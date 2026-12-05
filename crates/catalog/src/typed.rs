@@ -563,7 +563,10 @@ fn describe_user(o: &CatalogObject) -> Vec<Vec<Value>> {
                 Value::text(*key),
                 Value::text(shown.unwrap_or_else(|| "null".to_string())),
                 Value::text(default.unwrap_or("null")),
-                Value::Null,
+                // Snowflake describes each property here; snowmock leaves it
+                // empty (no documentation text copied) but never NULL, since
+                // drivers scan it into a plain string.
+                Value::text(""),
             ]
         })
         .collect()
