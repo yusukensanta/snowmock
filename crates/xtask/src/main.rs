@@ -3,12 +3,15 @@
 //! - `check-layers`     enforce crate ranks and restricted dependencies (`layers.toml`)
 //! - `registry check`   validate `registry/features.yaml` and its proof requirements
 //! - `registry stats`   print coverage per fidelity level
+//! - `registry seed`    add every documented command and function at L0
+//!   (`registry seed <commands-llms.txt> <functions-llms.txt>`)
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 mod layers;
 mod registry;
+mod seed;
 
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -18,7 +21,9 @@ fn workspace_root() -> PathBuf {
 }
 
 fn usage() -> ExitCode {
-    eprintln!("usage: cargo xtask <check-layers | registry check | registry stats>");
+    eprintln!(
+        "usage: cargo xtask <check-layers | registry check | registry stats | registry seed <commands> <functions>>"
+    );
     ExitCode::from(2)
 }
 
@@ -34,6 +39,9 @@ fn main() -> ExitCode {
         ["check-layers"] => layers::check(&root),
         ["registry", "check"] => registry::check(&root),
         ["registry", "stats"] => registry::stats(&root),
+        ["registry", "seed", commands, functions] => {
+            seed::run(&root, Path::new(commands), Path::new(functions))
+        }
         _ => return usage(),
     };
     match result {
