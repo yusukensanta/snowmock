@@ -1,0 +1,19 @@
+name: Feature
+description: Emulate a Snowflake feature, or raise its fidelity level.
+labels: ["type:feature", "needs-triage"]
+body:
+  - type: input
+    id: registry
+    attributes: { label: Registry id, placeholder: sql.create_masking_policy }
+  - type: dropdown
+    id: level
+    attributes:
+      label: Target level
+      options: [L1 accepted and stored, L2 behaviour emulated, L3 verified against Snowflake]
+  - type: input
+    id: docs
+    attributes: { label: Snowflake docs link }
+  - type: textarea
+    id: criteria
+    attributes: { label: Acceptance criteria }
+    validations: { required: true }

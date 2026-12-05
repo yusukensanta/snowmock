@@ -1,0 +1,15 @@
+[package]
+name = "snowmock-governance"
+description = "Role graph, privilege checks and policy resolution for masking, row access and tag-based policies (cloud services layer)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+snowmock-core.workspace = true
+
+[lints]
+workspace = true

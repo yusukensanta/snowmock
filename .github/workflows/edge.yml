@@ -1,0 +1,37 @@
+name: edge
+
+# Publishes ghcr.io/<repo>:edge from every commit on main (slim variant, amd64).
+on:
+  push:
+    branches: [main]
+    paths: ['crates/**', 'Cargo.*', 'docker/**']
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: edge
+  cancel-in-progress: true
+
+jobs:
+  image:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - uses: docker/bake-action@v6
+        env: { VERSION: edge, LATEST: 'false' }
+        with:
+          source: .
+          files: docker/docker-bake.hcl
+          targets: slim
+          push: true
+          set: |
+            *.cache-from=type=gha,scope=slim
+            *.cache-to=type=gha,scope=slim,mode=max

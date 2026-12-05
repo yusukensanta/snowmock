@@ -1,0 +1,50 @@
+{
+  $schema: 'https://docs.renovatebot.com/renovate-schema.json',
+  extends: [
+    'config:recommended',
+    'helpers:pinGitHubActionDigests',
+    'customManagers:dockerfileVersions', // `# renovate:` comments above ARG lines
+    ':semanticCommits',
+  ],
+  timezone: 'Asia/Tokyo',
+  schedule: ['before 9am on monday'],
+  labels: ['dependencies'],
+  dependencyDashboard: true,
+  customManagers: [
+    {
+      customType: 'regex',
+      description: 'Rust toolchain pinned in rust-toolchain.toml',
+      managerFilePatterns: ['/^rust-toolchain\\.toml$/'],
+      matchStrings: ['channel = "(?<currentValue>\\d+\\.\\d+)"'],
+      depNameTemplate: 'rust',
+      datasourceTemplate: 'docker',
+    },
+  ],
+  packageRules: [
+    {
+      description: 'DataFusion, Arrow, Parquet and object_store must move together',
+      groupName: 'datafusion stack',
+      matchPackageNames: ['datafusion', 'datafusion-*', 'arrow', 'arrow-*', 'parquet', 'object_store'],
+      schedule: ['at any time'],
+    },
+    {
+      description: 'Driver bumps are compatibility events: never automerge, run the conformance suite',
+      groupName: 'snowflake clients',
+      matchPackageNames: [
+        'snowflake-sdk',
+        'snowflake-connector-python',
+        'snowflake-cli',
+        'github.com/snowflakedb/gosnowflake',
+        'snowflakedb/snowflake',
+      ],
+      labels: ['dependencies', 'area:clients', 'run-conformance'],
+      schedule: ['at any time'],
+    },
+    {
+      description: 'Tooling only: safe to merge when CI is green',
+      matchUpdateTypes: ['patch', 'digest', 'pinDigest'],
+      matchManagers: ['github-actions'],
+      automerge: true,
+    },
+  ],
+}

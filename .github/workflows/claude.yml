@@ -1,0 +1,45 @@
+name: claude
+
+# Opt-in only: runs when the repository owner adds the `claude` label to an
+# issue, or mentions @claude in a comment. Every result is a normal PR that
+# goes through ci.yml and needs the owner's review.
+on:
+  issues:
+    types: [labeled]
+  issue_comment:
+    types: [created]
+  pull_request_review_comment:
+    types: [created]
+
+jobs:
+  claude:
+    if: >-
+      (github.event_name == 'issues'
+        && github.event.label.name == 'claude'
+        && github.event.sender.login == github.repository_owner)
+      || (github.event_name != 'issues'
+        && contains(github.event.comment.body, '@claude')
+        && github.event.comment.author_association == 'OWNER')
+    runs-on: ubuntu-24.04
+    environment: claude
+    timeout-minutes: 60
+    concurrency:
+      group: claude-${{ github.event.issue.number || github.event.pull_request.number }}
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+      id-token: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v6
+        with: { fetch-depth: 0 }
+      - uses: anthropics/claude-code-action@v1
+        with:
+          # Set ONE of these secrets in the `claude` environment.
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          label_trigger: claude
+          additional_permissions: |
+            actions: read
+          claude_args: --max-turns 40

@@ -1,0 +1,2 @@
+ignored:
+  - DL3008   # apt packages are not version-pinned; base images are pinned and updated by Renovate

@@ -1,0 +1,6 @@
+{
+  "name": "snowmock-smoke",
+  "private": true,
+  "type": "module",
+  "description": "Connects to snowmock with the official Node.js driver and runs SELECT 1. Works from M1 onwards."
+}

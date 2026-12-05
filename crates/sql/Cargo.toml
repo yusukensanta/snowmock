@@ -1,0 +1,15 @@
+[package]
+name = "snowmock-sql"
+description = "Parsing with the Snowflake dialect, name resolution, rewrite passes and logical planning (cloud services layer)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+snowmock-core.workspace = true
+
+[lints]
+workspace = true

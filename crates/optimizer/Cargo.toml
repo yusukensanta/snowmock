@@ -1,0 +1,15 @@
+[package]
+name = "snowmock-optimizer"
+description = "Snowflake-specific optimizer rules: partition pruning, metadata-only answers and the result cache (cloud services layer)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+snowmock-core.workspace = true
+
+[lints]
+workspace = true

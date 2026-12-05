@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Questions and ideas
+    url: https://github.com/yusukensanta/snowmock/discussions
+    about: Ask and discuss here instead of opening an issue.

@@ -1,0 +1,15 @@
+[package]
+name = "snowmock-service"
+description = "Sessions and the query lifecycle; wires the cloud services, compute and storage crates together."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+snowmock-core.workspace = true
+
+[lints]
+workspace = true
