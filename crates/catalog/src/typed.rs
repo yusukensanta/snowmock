@@ -1,0 +1,567 @@
+//! Type-specific behaviour (fidelity L2) for warehouses, roles and users,
+//! the objects the Terraform provider reads back first (issue #50).
+//!
+//! Generic objects (see `object_types.rs`) keep their `KEY = value` properties
+//! as written. For these three types snowmock also:
+//! - validates and normalises properties ([`normalize`]), so equivalent spellings
+//!   (`'x-small'`, `XSMALL`) store the same value and SHOW prints Snowflake's
+//!   form (`X-Small`) — otherwise Terraform would see drift;
+//! - fills in Snowflake's defaults for unset properties when showing them;
+//! - returns each command's real SHOW / DESCRIBE columns (golden lists in
+//!   `registry/schemas/`).
+//!
+//! State snowmock tracks itself (a warehouse's `STARTED`/`SUSPENDED` state and
+//! timestamps) lives under lower-case `snowmock.*` keys, which no statement can
+//! set: the parser upper-cases every user key.
+
+use std::collections::BTreeMap;
+
+use snowmock_core::{SfError, SfResult, Timestamp, Value};
+
+use crate::object::CatalogObject;
+use crate::show::{ShowColumn, ShowResult, ltz, number, text};
+
+/// Warehouse state key (`STARTED` or `SUSPENDED`).
+pub const STATE: &str = "snowmock.state";
+/// When the warehouse last resumed (micros since the epoch).
+pub const RESUMED_ON: &str = "snowmock.resumed_on";
+/// When the object was last altered (micros since the epoch).
+pub const UPDATED_ON: &str = "snowmock.updated_on";
+
+/// Whether `kind` (a storage type name) has type-specific behaviour.
+#[must_use]
+pub fn is_typed(kind: &str) -> bool {
+    matches!(kind, "WAREHOUSE" | "ROLE" | "USER")
+}
+
+fn invalid(key: &str, value: &str) -> SfError {
+    // Snowflake's code for this has not been recorded yet (#36).
+    SfError::new(
+        "SNOWMOCK-0400",
+        "22023",
+        format!("SQL compilation error:\ninvalid value [{value}] for parameter '{key}'"),
+    )
+}
+
+fn boolean(props: &mut BTreeMap<String, String>, key: &str) -> SfResult<()> {
+    if let Some(v) = props.get_mut(key) {
+        *v = match v.to_ascii_uppercase().as_str() {
+            "TRUE" => "TRUE".to_string(),
+            "FALSE" => "FALSE".to_string(),
+            _ => return Err(invalid(key, v)),
+        };
+    }
+    Ok(())
+}
+
+fn integer(props: &BTreeMap<String, String>, key: &str, min: i64, max: i64) -> SfResult<()> {
+    if let Some(v) = props.get(key) {
+        let n: i64 = v.parse().map_err(|_| invalid(key, v))?;
+        if !(min..=max).contains(&n) {
+            return Err(invalid(key, v));
+        }
+    }
+    Ok(())
+}
+
+fn one_of(props: &mut BTreeMap<String, String>, key: &str, allowed: &[&str]) -> SfResult<()> {
+    if let Some(v) = props.get_mut(key) {
+        let upper = v.to_ascii_uppercase();
+        if !allowed.contains(&upper.as_str()) {
+            return Err(invalid(key, v));
+        }
+        *v = upper;
+    }
+    Ok(())
+}
+
+/// Warehouse sizes: canonical key and how SHOW prints it.
+const SIZES: &[(&str, &str, &[&str])] = &[
+    ("XSMALL", "X-Small", &["XSMALL", "X-SMALL"]),
+    ("SMALL", "Small", &["SMALL"]),
+    ("MEDIUM", "Medium", &["MEDIUM"]),
+    ("LARGE", "Large", &["LARGE"]),
+    ("XLARGE", "X-Large", &["XLARGE", "X-LARGE"]),
+    ("XXLARGE", "2X-Large", &["XXLARGE", "X2LARGE", "2X-LARGE"]),
+    ("XXXLARGE", "3X-Large", &["XXXLARGE", "X3LARGE", "3X-LARGE"]),
+    ("X4LARGE", "4X-Large", &["X4LARGE", "4X-LARGE"]),
+    ("X5LARGE", "5X-Large", &["X5LARGE", "5X-LARGE"]),
+    ("X6LARGE", "6X-Large", &["X6LARGE", "6X-LARGE"]),
+];
+
+/// Validates and normalises the properties of a typed object, in place.
+/// Call it with the full property map after every CREATE or ALTER.
+///
+/// # Errors
+/// `SNOWMOCK-0400` for an invalid value (code to be replaced by Snowflake's, #36).
+pub fn normalize(kind: &str, props: &mut BTreeMap<String, String>) -> SfResult<()> {
+    match kind {
+        "WAREHOUSE" => warehouse(props),
+        "USER" => user(props),
+        _ => Ok(()),
+    }
+}
+
+fn warehouse(props: &mut BTreeMap<String, String>) -> SfResult<()> {
+    if let Some(v) = props.get_mut("WAREHOUSE_SIZE") {
+        let upper = v.to_ascii_uppercase();
+        let (key, _, _) = SIZES
+            .iter()
+            .find(|(_, _, spellings)| spellings.contains(&upper.as_str()))
+            .ok_or_else(|| invalid("WAREHOUSE_SIZE", v))?;
+        *v = (*key).to_string();
+    }
+    if let Some(v) = props.get_mut("WAREHOUSE_TYPE") {
+        let upper = v.to_ascii_uppercase().replace('_', "-");
+        if upper != "STANDARD" && upper != "SNOWPARK-OPTIMIZED" {
+            return Err(invalid("WAREHOUSE_TYPE", v));
+        }
+        *v = upper;
+    }
+    for key in [
+        "AUTO_RESUME",
+        "INITIALLY_SUSPENDED",
+        "ENABLE_QUERY_ACCELERATION",
+    ] {
+        boolean(props, key)?;
+    }
+    one_of(props, "SCALING_POLICY", &["STANDARD", "ECONOMY"])?;
+    one_of(props, "GENERATION", &["1", "2"])?;
+    integer(props, "AUTO_SUSPEND", 0, i64::from(i32::MAX))?;
+    integer(props, "MIN_CLUSTER_COUNT", 1, 300)?;
+    integer(props, "MAX_CLUSTER_COUNT", 1, 300)?;
+    integer(props, "QUERY_ACCELERATION_MAX_SCALE_FACTOR", 0, 100)?;
+    for key in [
+        "MAX_CONCURRENCY_LEVEL",
+        "STATEMENT_QUEUED_TIMEOUT_IN_SECONDS",
+        "STATEMENT_TIMEOUT_IN_SECONDS",
+    ] {
+        integer(props, key, 0, i64::from(i32::MAX))?;
+    }
+    let count = |k: &str| {
+        props
+            .get(k)
+            .and_then(|v| v.parse::<i64>().ok())
+            .unwrap_or(1)
+    };
+    if count("MIN_CLUSTER_COUNT") > count("MAX_CLUSTER_COUNT") {
+        return Err(invalid(
+            "MIN_CLUSTER_COUNT",
+            props.get("MIN_CLUSTER_COUNT").map_or("", String::as_str),
+        ));
+    }
+    // Only affects the resize itself; Snowflake does not keep it.
+    props.remove("WAIT_FOR_COMPLETION");
+    Ok(())
+}
+
+fn user(props: &mut BTreeMap<String, String>) -> SfResult<()> {
+    for key in ["MUST_CHANGE_PASSWORD", "DISABLED", "EXT_AUTHN_DUO"] {
+        boolean(props, key)?;
+    }
+    for key in ["DAYS_TO_EXPIRY", "MINS_TO_UNLOCK", "MINS_TO_BYPASS_MFA"] {
+        integer(props, key, 0, i64::from(i32::MAX))?;
+    }
+    one_of(
+        props,
+        "TYPE",
+        &["PERSON", "SERVICE", "LEGACY_SERVICE", "NULL"],
+    )?;
+    if props.get("TYPE").is_some_and(|t| t == "NULL") {
+        props.remove("TYPE");
+    }
+    Ok(())
+}
+
+fn prop<'a>(o: &'a CatalogObject, key: &str) -> Option<&'a str> {
+    o.properties.get(key).map(String::as_str)
+}
+
+fn flag(o: &CatalogObject, key: &str, default: bool) -> Value {
+    let on = prop(o, key).map_or(default, |v| v == "TRUE");
+    Value::text(if on { "true" } else { "false" })
+}
+
+fn int(v: i64) -> Value {
+    Value::Number {
+        unscaled: i128::from(v),
+        scale: 0,
+    }
+}
+
+fn int_prop(o: &CatalogObject, key: &str, default: i64) -> Value {
+    int(prop(o, key).and_then(|v| v.parse().ok()).unwrap_or(default))
+}
+
+fn micros(o: &CatalogObject, key: &str) -> Value {
+    prop(o, key)
+        .and_then(|v| v.parse().ok())
+        .map_or(Value::Null, |m| {
+            Value::timestamp_ltz(Timestamp::from_micros(m))
+        })
+}
+
+fn yn(b: bool) -> Value {
+    Value::text(if b { "Y" } else { "N" })
+}
+
+/// Whether a warehouse is Snowpark-optimized.
+fn snowpark(o: &CatalogObject) -> bool {
+    prop(o, "WAREHOUSE_TYPE") == Some("SNOWPARK-OPTIMIZED")
+}
+
+/// SHOW's size for a warehouse, with the type's default.
+fn size(o: &CatalogObject) -> &'static str {
+    let key = prop(o, "WAREHOUSE_SIZE").unwrap_or(if snowpark(o) { "MEDIUM" } else { "XSMALL" });
+    SIZES
+        .iter()
+        .find(|(k, _, _)| *k == key)
+        .map_or("X-Small", |(_, shown, _)| shown)
+}
+
+/// `SHOW WAREHOUSES` columns.
+pub const SHOW_WAREHOUSES: &[ShowColumn] = &[
+    text("name"),
+    text("state"),
+    text("type"),
+    text("size"),
+    number("min_cluster_count"),
+    number("max_cluster_count"),
+    number("started_clusters"),
+    number("running"),
+    number("queued"),
+    text("is_default"),
+    text("is_current"),
+    number("auto_suspend"),
+    text("auto_resume"),
+    text("available"),
+    text("provisioning"),
+    text("quiescing"),
+    text("other"),
+    ltz("created_on"),
+    ltz("resumed_on"),
+    ltz("updated_on"),
+    text("owner"),
+    text("comment"),
+    text("enable_query_acceleration"),
+    number("query_acceleration_max_scale_factor"),
+    text("resource_monitor"),
+    number("actives"),
+    number("pendings"),
+    number("failed"),
+    number("suspended"),
+    text("uuid"),
+    text("scaling_policy"),
+    text("owner_role_type"),
+    text("resource_constraint"),
+    text("generation"),
+    text("tables"),
+];
+
+/// `SHOW ROLES` columns.
+pub const SHOW_ROLES: &[ShowColumn] = &[
+    ltz("created_on"),
+    text("name"),
+    text("is_default"),
+    text("is_current"),
+    text("is_inherited"),
+    number("assigned_to_users"),
+    number("granted_to_roles"),
+    number("granted_roles"),
+    text("owner"),
+    text("comment"),
+];
+
+/// `SHOW USERS` columns.
+pub const SHOW_USERS: &[ShowColumn] = &[
+    text("name"),
+    ltz("created_on"),
+    text("login_name"),
+    text("display_name"),
+    text("first_name"),
+    text("last_name"),
+    text("email"),
+    text("mins_to_unlock"),
+    text("days_to_expiry"),
+    text("comment"),
+    text("disabled"),
+    text("must_change_password"),
+    text("snowflake_lock"),
+    text("default_warehouse"),
+    text("default_namespace"),
+    text("default_role"),
+    text("default_secondary_roles"),
+    text("ext_authn_duo"),
+    text("ext_authn_uid"),
+    text("mins_to_bypass_mfa"),
+    text("owner"),
+    ltz("last_success_login"),
+    ltz("expires_at_time"),
+    ltz("locked_until_time"),
+    text("has_password"),
+    text("has_rsa_public_key"),
+    text("type"),
+    text("has_mfa"),
+    text("has_pat"),
+    text("has_workload_identity"),
+    text("is_from_organization_user"),
+];
+
+/// `DESCRIBE USER` columns.
+pub const DESCRIBE_USER: &[ShowColumn] = &[
+    text("property"),
+    text("value"),
+    text("default"),
+    text("description"),
+];
+
+/// `DESCRIBE WAREHOUSE` columns.
+pub const DESCRIBE_WAREHOUSE: &[ShowColumn] = &[ltz("created_on"), text("name"), text("kind")];
+
+/// The session's current role and warehouse, for `is_current`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Session<'a> {
+    /// Current role.
+    pub role: Option<&'a str>,
+    /// Current warehouse.
+    pub warehouse: Option<&'a str>,
+}
+
+fn warehouse_row(o: &CatalogObject, s: Session<'_>) -> Vec<Value> {
+    let started = prop(o, STATE) != Some("SUSPENDED");
+    let opt = |k: &str| Value::opt_text(prop(o, k).map(str::to_string));
+    vec![
+        Value::text(&o.key.name),
+        Value::text(if started { "STARTED" } else { "SUSPENDED" }),
+        Value::text(prop(o, "WAREHOUSE_TYPE").unwrap_or("STANDARD")),
+        Value::text(size(o)),
+        int_prop(o, "MIN_CLUSTER_COUNT", 1),
+        int_prop(o, "MAX_CLUSTER_COUNT", 1),
+        int(i64::from(started)),
+        int(0),
+        int(0),
+        yn(false),
+        yn(s.warehouse == Some(o.key.name.as_str())),
+        int_prop(o, "AUTO_SUSPEND", 600),
+        flag(o, "AUTO_RESUME", true),
+        Value::text(if started { "100" } else { "" }),
+        Value::text(""),
+        Value::text(""),
+        Value::text(""),
+        Value::timestamp_ltz(o.created_on),
+        micros(o, RESUMED_ON),
+        prop(o, UPDATED_ON).map_or_else(
+            || Value::timestamp_ltz(o.created_on),
+            |_| micros(o, UPDATED_ON),
+        ),
+        Value::text(&o.owner),
+        Value::text(o.comment.clone().unwrap_or_default()),
+        flag(o, "ENABLE_QUERY_ACCELERATION", false),
+        int_prop(o, "QUERY_ACCELERATION_MAX_SCALE_FACTOR", 8),
+        Value::text(prop(o, "RESOURCE_MONITOR").unwrap_or("null")),
+        int(0),
+        int(0),
+        int(0),
+        int(0),
+        Value::Null,
+        Value::text(prop(o, "SCALING_POLICY").unwrap_or("STANDARD")),
+        Value::text("ROLE"),
+        if snowpark(o) {
+            Value::text(prop(o, "RESOURCE_CONSTRAINT").unwrap_or("MEMORY_16X"))
+        } else {
+            opt("RESOURCE_CONSTRAINT")
+        },
+        if snowpark(o) {
+            Value::Null
+        } else {
+            Value::text(prop(o, "GENERATION").unwrap_or("1"))
+        },
+        Value::Null,
+    ]
+}
+
+fn role_row(o: &CatalogObject, s: Session<'_>) -> Vec<Value> {
+    vec![
+        Value::timestamp_ltz(o.created_on),
+        Value::text(&o.key.name),
+        yn(false),
+        yn(s.role == Some(o.key.name.as_str())),
+        yn(false),
+        int(0),
+        int(0),
+        int(0),
+        Value::text(&o.owner),
+        Value::text(o.comment.clone().unwrap_or_default()),
+    ]
+}
+
+/// `DEFAULT_SECONDARY_ROLES = ('ALL')` is shown as `["ALL"]`.
+fn secondary_roles(o: &CatalogObject) -> String {
+    prop(o, "DEFAULT_SECONDARY_ROLES").map_or_else(
+        || r#"["ALL"]"#.to_string(),
+        |v| {
+            let inner: Vec<String> = v
+                .trim_matches(|c| c == '(' || c == ')')
+                .split(',')
+                .map(|r| r.trim().trim_matches('\'').to_ascii_uppercase())
+                .filter(|r| !r.is_empty())
+                .map(|r| format!("\"{r}\""))
+                .collect();
+            format!("[{}]", inner.join(","))
+        },
+    )
+}
+
+fn user_row(o: &CatalogObject) -> Vec<Value> {
+    let opt = |k: &str| Value::opt_text(prop(o, k).map(str::to_string));
+    let has = |k: &str| {
+        Value::text(if prop(o, k).is_some() {
+            "true"
+        } else {
+            "false"
+        })
+    };
+    vec![
+        Value::text(&o.key.name),
+        Value::timestamp_ltz(o.created_on),
+        Value::text(
+            prop(o, "LOGIN_NAME").map_or_else(|| o.key.name.clone(), str::to_ascii_uppercase),
+        ),
+        Value::text(prop(o, "DISPLAY_NAME").unwrap_or(&o.key.name)),
+        opt("FIRST_NAME"),
+        opt("LAST_NAME"),
+        opt("EMAIL"),
+        opt("MINS_TO_UNLOCK"),
+        opt("DAYS_TO_EXPIRY"),
+        Value::text(o.comment.clone().unwrap_or_default()),
+        flag(o, "DISABLED", false),
+        flag(o, "MUST_CHANGE_PASSWORD", false),
+        Value::text("false"),
+        opt("DEFAULT_WAREHOUSE"),
+        opt("DEFAULT_NAMESPACE"),
+        opt("DEFAULT_ROLE"),
+        Value::text(secondary_roles(o)),
+        flag(o, "EXT_AUTHN_DUO", false),
+        opt("EXT_AUTHN_UID"),
+        opt("MINS_TO_BYPASS_MFA"),
+        Value::text(&o.owner),
+        Value::Null,
+        Value::Null,
+        Value::Null,
+        has("PASSWORD"),
+        has("RSA_PUBLIC_KEY"),
+        opt("TYPE"),
+        Value::text("false"),
+        Value::text("false"),
+        Value::text("false"),
+        Value::text("false"),
+    ]
+}
+
+/// Type-specific `SHOW` output, or `None` for generic types.
+#[must_use]
+pub fn show(kind: &str, objects: &[CatalogObject], s: Session<'_>) -> Option<ShowResult> {
+    let (columns, rows): (&'static [ShowColumn], Vec<Vec<Value>>) = match kind {
+        "WAREHOUSE" => (
+            SHOW_WAREHOUSES,
+            objects.iter().map(|o| warehouse_row(o, s)).collect(),
+        ),
+        "ROLE" => (SHOW_ROLES, objects.iter().map(|o| role_row(o, s)).collect()),
+        "USER" => (SHOW_USERS, objects.iter().map(user_row).collect()),
+        _ => return None,
+    };
+    Some(ShowResult { columns, rows })
+}
+
+/// `DESCRIBE USER` properties in Snowflake's order, with their defaults.
+/// `None` as a default prints as `null`, as Snowflake does.
+const USER_PROPERTIES: &[(&str, Option<&str>)] = &[
+    ("NAME", None),
+    ("COMMENT", None),
+    ("DISPLAY_NAME", None),
+    ("TYPE", None),
+    ("LOGIN_NAME", None),
+    ("FIRST_NAME", None),
+    ("MIDDLE_NAME", None),
+    ("LAST_NAME", None),
+    ("EMAIL", None),
+    ("PASSWORD", None),
+    ("MUST_CHANGE_PASSWORD", Some("false")),
+    ("DISABLED", Some("false")),
+    ("SNOWFLAKE_LOCK", Some("false")),
+    ("SNOWFLAKE_SUPPORT", Some("false")),
+    ("DAYS_TO_EXPIRY", None),
+    ("MINS_TO_UNLOCK", None),
+    ("DEFAULT_WAREHOUSE", None),
+    ("DEFAULT_NAMESPACE", None),
+    ("DEFAULT_ROLE", None),
+    ("DEFAULT_SECONDARY_ROLES", None),
+    ("EXT_AUTHN_DUO", Some("false")),
+    ("EXT_AUTHN_UID", None),
+    ("DEFAULT_MFA_METHOD", None),
+    ("HAS_MFA", Some("false")),
+    ("HAS_PAT", Some("false")),
+    ("HAS_WORKLOAD_IDENTITY", Some("false")),
+    ("MINS_TO_BYPASS_MFA", Some("0")),
+    ("MINS_TO_BYPASS_NETWORK_POLICY", Some("0")),
+    ("RSA_PUBLIC_KEY", None),
+    ("RSA_PUBLIC_KEY_FP", None),
+    ("RSA_PUBLIC_KEY_LAST_SET_TIME", None),
+    ("RSA_PUBLIC_KEY_2", None),
+    ("RSA_PUBLIC_KEY_2_FP", None),
+    ("RSA_PUBLIC_KEY_2_LAST_SET_TIME", None),
+    ("PASSWORD_LAST_SET_TIME", None),
+    ("CUSTOM_LANDING_PAGE_URL", None),
+    ("CUSTOM_LANDING_PAGE_URL_FLUSH_NEXT_UI_LOAD", Some("false")),
+    ("IS_FROM_ORGANIZATION_USER", Some("false")),
+    ("ALLOWED_INTERFACES", Some("ALL")),
+];
+
+fn describe_user(o: &CatalogObject) -> Vec<Vec<Value>> {
+    USER_PROPERTIES
+        .iter()
+        .map(|(key, default)| {
+            let value = match *key {
+                "NAME" => Some(o.key.name.clone()),
+                "COMMENT" => o.comment.clone(),
+                "DISPLAY_NAME" => Some(prop(o, key).unwrap_or(&o.key.name).to_string()),
+                "LOGIN_NAME" => {
+                    Some(prop(o, key).map_or_else(|| o.key.name.clone(), str::to_ascii_uppercase))
+                }
+                "DEFAULT_SECONDARY_ROLES" => Some(secondary_roles(o)),
+                "MUST_CHANGE_PASSWORD" | "DISABLED" | "EXT_AUTHN_DUO" => {
+                    prop(o, key).map(str::to_ascii_lowercase)
+                }
+                _ => prop(o, key).map(str::to_string),
+            };
+            let shown = value.or_else(|| default.map(str::to_string));
+            vec![
+                Value::text(*key),
+                Value::text(shown.unwrap_or_else(|| "null".to_string())),
+                Value::text(default.unwrap_or("null")),
+                Value::Null,
+            ]
+        })
+        .collect()
+}
+
+/// Type-specific `DESCRIBE` output, or `None` for generic types (and roles,
+/// which Snowflake cannot describe).
+#[must_use]
+pub fn describe(o: &CatalogObject) -> Option<ShowResult> {
+    match o.key.kind.as_str() {
+        "USER" => Some(ShowResult {
+            columns: DESCRIBE_USER,
+            rows: describe_user(o),
+        }),
+        "WAREHOUSE" => Some(ShowResult {
+            columns: DESCRIBE_WAREHOUSE,
+            rows: vec![vec![
+                Value::timestamp_ltz(o.created_on),
+                Value::text(&o.key.name),
+                Value::text("WAREHOUSE"),
+            ]],
+        }),
+        _ => None,
+    }
+}

@@ -1,0 +1,39 @@
+# Golden output columns of SHOW USERS.
+# Column names and order come from Snowflake's documentation; types are snowmock's
+# best knowledge. `verified: false` until compared with recorded output (#36).
+command: SHOW USERS
+source: https://docs.snowflake.com/en/sql-reference/sql/show-users
+verified: false
+note: ""
+columns:
+  - { name: name, type: "VARCHAR(16777216)" }
+  - { name: created_on, type: "TIMESTAMP_LTZ(3)" }
+  - { name: login_name, type: "VARCHAR(16777216)" }
+  - { name: display_name, type: "VARCHAR(16777216)" }
+  - { name: first_name, type: "VARCHAR(16777216)" }
+  - { name: last_name, type: "VARCHAR(16777216)" }
+  - { name: email, type: "VARCHAR(16777216)" }
+  - { name: mins_to_unlock, type: "VARCHAR(16777216)" }
+  - { name: days_to_expiry, type: "VARCHAR(16777216)" }
+  - { name: comment, type: "VARCHAR(16777216)" }
+  - { name: disabled, type: "VARCHAR(16777216)" }
+  - { name: must_change_password, type: "VARCHAR(16777216)" }
+  - { name: snowflake_lock, type: "VARCHAR(16777216)" }
+  - { name: default_warehouse, type: "VARCHAR(16777216)" }
+  - { name: default_namespace, type: "VARCHAR(16777216)" }
+  - { name: default_role, type: "VARCHAR(16777216)" }
+  - { name: default_secondary_roles, type: "VARCHAR(16777216)" }
+  - { name: ext_authn_duo, type: "VARCHAR(16777216)" }
+  - { name: ext_authn_uid, type: "VARCHAR(16777216)" }
+  - { name: mins_to_bypass_mfa, type: "VARCHAR(16777216)" }
+  - { name: owner, type: "VARCHAR(16777216)" }
+  - { name: last_success_login, type: "TIMESTAMP_LTZ(3)" }
+  - { name: expires_at_time, type: "TIMESTAMP_LTZ(3)" }
+  - { name: locked_until_time, type: "TIMESTAMP_LTZ(3)" }
+  - { name: has_password, type: "VARCHAR(16777216)" }
+  - { name: has_rsa_public_key, type: "VARCHAR(16777216)" }
+  - { name: type, type: "VARCHAR(16777216)" }
+  - { name: has_mfa, type: "VARCHAR(16777216)" }
+  - { name: has_pat, type: "VARCHAR(16777216)" }
+  - { name: has_workload_identity, type: "VARCHAR(16777216)" }
+  - { name: is_from_organization_user, type: "VARCHAR(16777216)" }

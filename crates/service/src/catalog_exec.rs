@@ -8,6 +8,7 @@
 
 use snowmock_catalog::object_types::{ObjectType, Scope};
 use snowmock_catalog::show::{self, Current, ShowColumn, ShowFilter, ShowResult};
+use snowmock_catalog::typed;
 use snowmock_catalog::{
     CatalogObject, ColumnDef, CreateMode, Created, Database, MetadataStore, ObjectKey, Schema,
     Table, TableKind, already_exists, model::does_not_exist,
@@ -307,6 +308,22 @@ impl CatalogExec<'_> {
                 definition,
             } => {
                 let key = self.object_key(ty, &name, signature, "CREATE")?;
+                let mut properties = properties;
+                typed::normalize(&key.kind, &mut properties)?;
+                if key.kind == "WAREHOUSE" {
+                    // A new warehouse starts unless asked not to (metadata only:
+                    // no compute runs).
+                    let suspended = properties
+                        .get("INITIALLY_SUSPENDED")
+                        .is_some_and(|v| v == "TRUE");
+                    if suspended {
+                        properties.insert(typed::STATE.into(), "SUSPENDED".into());
+                    } else {
+                        properties.insert(typed::STATE.into(), "STARTED".into());
+                        properties
+                            .insert(typed::RESUMED_ON.into(), self.now.as_micros().to_string());
+                    }
+                }
                 let object = CatalogObject {
                     subtype: ty.stored_as.map(|_| ty.name.to_string()),
                     created_on: self.now,
@@ -383,12 +400,17 @@ impl CatalogExec<'_> {
             },
             Scope::Schema => self.show_location(scope, "SHOW")?,
         };
+        let session = typed::Session {
+            role: Some(self.context.role.as_str()),
+            warehouse: self.context.warehouse.as_deref(),
+        };
         Ok(Output::show(show::show_objects(
             self.store,
             ty,
             database.as_deref(),
             schema.as_deref(),
             filter,
+            session,
         )?))
     }
 
@@ -513,11 +535,52 @@ impl CatalogExec<'_> {
                     }
                 }
             }
-            // Runtime actions (SUSPEND, RESUME, ...) have no effect at L1.
-            ObjectAlter::Other(_) => return Ok(Output::status(SUCCESS)),
+            ObjectAlter::Other(action) => {
+                if key.kind != "WAREHOUSE" || !self.warehouse_state(&mut object, &action) {
+                    // Other runtime actions have no effect (generic objects are L1).
+                    return Ok(Output::status(SUCCESS));
+                }
+            }
+        }
+        typed::normalize(&key.kind, &mut object.properties)?;
+        if typed::is_typed(&key.kind) {
+            object
+                .properties
+                .insert(typed::UPDATED_ON.into(), self.now.as_micros().to_string());
         }
         self.store.update_object(&key, object)?;
         Ok(Output::status(SUCCESS))
+    }
+
+    /// Applies `ALTER WAREHOUSE ... SUSPEND | RESUME [IF SUSPENDED]` to the
+    /// stored state. Returns false for other actions. Both are idempotent here;
+    /// Snowflake's errors for suspending a suspended warehouse (or resuming a
+    /// started one without IF SUSPENDED) are not modelled yet (#36).
+    fn warehouse_state(&self, object: &mut CatalogObject, action: &str) -> bool {
+        let words: Vec<String> = action
+            .split_whitespace()
+            .map(str::to_ascii_uppercase)
+            .collect();
+        match words.first().map(String::as_str) {
+            Some("SUSPEND") => {
+                object
+                    .properties
+                    .insert(typed::STATE.into(), "SUSPENDED".into());
+                true
+            }
+            Some("RESUME") => {
+                if object.properties.get(typed::STATE).map(String::as_str) != Some("STARTED") {
+                    object
+                        .properties
+                        .insert(typed::STATE.into(), "STARTED".into());
+                    object
+                        .properties
+                        .insert(typed::RESUMED_ON.into(), self.now.as_micros().to_string());
+                }
+                true
+            }
+            _ => false,
+        }
     }
 
     fn current(&self) -> Current<'_> {

@@ -13,6 +13,7 @@ pub mod object_types;
 pub mod show;
 pub mod sqlite;
 pub mod store;
+pub mod typed;
 
 pub use memory::MemoryStore;
 pub use model::{

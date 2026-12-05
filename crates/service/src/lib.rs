@@ -567,15 +567,9 @@ mod tests {
             "alter warehouse compute_wh set warehouse_size = 'SMALL'",
         );
         status(&svc, &token, "alter warehouse compute_wh suspend");
-        let desc = run(&svc, &token, "describe warehouse compute_wh");
-        let props: Vec<(String, String)> = texts(&desc, "property")
-            .into_iter()
-            .zip(texts(&desc, "value"))
-            .collect();
-        assert!(
-            props.contains(&("warehouse_size".into(), "SMALL".into())),
-            "{props:?}"
-        );
+        let whs = run(&svc, &token, "show warehouses");
+        assert_eq!(texts(&whs, "size"), ["Small"]);
+        assert_eq!(texts(&whs, "state"), ["SUSPENDED"]);
 
         // Schema-level objects resolve against the session context.
         assert_eq!(
@@ -620,6 +614,114 @@ mod tests {
         );
         status(&svc, &token, "alter tag cost_center rename to cc");
         assert_eq!(texts(&run(&svc, &token, "show tags"), "name"), ["CC"]);
+    }
+
+    #[test]
+    fn warehouses_are_validated_normalised_and_shown_like_snowflake() {
+        let svc = service();
+        let token = login(&svc).session_token;
+        status(
+            &svc,
+            &token,
+            "create warehouse wh warehouse_size = 'x-small' auto_resume = false initially_suspended = true",
+        );
+        let show = run(&svc, &token, "show warehouses like 'WH'");
+        let col = |name: &str| texts(&show, name)[0].clone();
+        assert_eq!(col("size"), "X-Small");
+        assert_eq!(col("state"), "SUSPENDED");
+        assert_eq!(col("type"), "STANDARD");
+        assert_eq!(col("auto_resume"), "false");
+        assert_eq!(col("scaling_policy"), "STANDARD");
+        assert_eq!(col("generation"), "1");
+        let numbers: Vec<Value> = [
+            "auto_suspend",
+            "min_cluster_count",
+            "query_acceleration_max_scale_factor",
+        ]
+        .iter()
+        .map(|c| {
+            let i = show.columns.iter().position(|x| x.name == *c).unwrap();
+            show.rows[0][i].clone()
+        })
+        .collect();
+        assert_eq!(
+            numbers,
+            [600, 1, 8].map(|n| Value::Number {
+                unscaled: n,
+                scale: 0
+            })
+        );
+
+        status(&svc, &token, "alter warehouse wh resume");
+        status(&svc, &token, "use warehouse wh");
+        status(
+            &svc,
+            &token,
+            "alter warehouse wh set warehouse_size = '2X-LARGE' max_cluster_count = 3",
+        );
+        let show = run(&svc, &token, "show warehouses");
+        assert_eq!(texts(&show, "state"), ["STARTED"]);
+        assert_eq!(texts(&show, "size"), ["2X-Large"]);
+        assert_eq!(texts(&show, "is_current"), ["Y"]);
+
+        for bad in [
+            "alter warehouse wh set warehouse_size = 'HUGE'",
+            "alter warehouse wh set auto_resume = maybe",
+            "alter warehouse wh set min_cluster_count = 5",
+            "create warehouse wh2 warehouse_type = 'gpu'",
+        ] {
+            assert_eq!(
+                svc.execute(&token, bad).unwrap_err().error.code,
+                "SNOWMOCK-0400",
+                "{bad}"
+            );
+        }
+        let desc = run(&svc, &token, "describe warehouse wh");
+        assert_eq!(texts(&desc, "kind"), ["WAREHOUSE"]);
+    }
+
+    #[test]
+    fn users_and_roles_read_back_like_snowflake() {
+        let svc = service();
+        let token = login(&svc).session_token;
+        status(&svc, &token, "create role analyst comment = 'reads'");
+        status(&svc, &token, "use role analyst");
+        let roles = run(&svc, &token, "show roles");
+        assert_eq!(texts(&roles, "name"), ["ANALYST"]);
+        assert_eq!(texts(&roles, "is_current"), ["Y"]);
+        assert_eq!(texts(&roles, "owner"), ["PUBLIC"]);
+
+        status(
+            &svc,
+            &token,
+            "create user bob password = 'not-real' default_role = analyst must_change_password = TRUE default_secondary_roles = ('ALL')",
+        );
+        let users = run(&svc, &token, "show users");
+        let col = |name: &str| texts(&users, name)[0].clone();
+        assert_eq!(col("login_name"), "BOB");
+        assert_eq!(col("display_name"), "BOB");
+        assert_eq!(col("default_role"), "ANALYST");
+        assert_eq!(col("must_change_password"), "true");
+        assert_eq!(col("has_password"), "true");
+        assert_eq!(col("default_secondary_roles"), r#"["ALL"]"#);
+        assert_eq!(col("owner"), "ANALYST");
+
+        let desc = run(&svc, &token, "describe user bob");
+        let props: HashMap<String, String> = texts(&desc, "property")
+            .into_iter()
+            .zip(texts(&desc, "value"))
+            .collect();
+        assert_eq!(props["PASSWORD"], "********");
+        assert_eq!(props["DISABLED"], "false");
+        assert_eq!(props["EMAIL"], "null");
+        assert_eq!(props["MUST_CHANGE_PASSWORD"], "true");
+        assert_eq!(
+            svc.execute(&token, "alter user bob set disabled = sometimes")
+                .unwrap_err()
+                .error
+                .code,
+            "SNOWMOCK-0400"
+        );
     }
 
     #[test]

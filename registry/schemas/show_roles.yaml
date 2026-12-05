@@ -1,0 +1,18 @@
+# Golden output columns of SHOW ROLES.
+# Column names and order come from Snowflake's documentation; types are snowmock's
+# best knowledge. `verified: false` until compared with recorded output (#36).
+command: SHOW ROLES
+source: https://docs.snowflake.com/en/sql-reference/sql/show-roles
+verified: false
+note: The page has no Output section; columns are taken from its example output.
+columns:
+  - { name: created_on, type: "TIMESTAMP_LTZ(3)" }
+  - { name: name, type: "VARCHAR(16777216)" }
+  - { name: is_default, type: "VARCHAR(16777216)" }
+  - { name: is_current, type: "VARCHAR(16777216)" }
+  - { name: is_inherited, type: "VARCHAR(16777216)" }
+  - { name: assigned_to_users, type: "NUMBER(38,0)" }
+  - { name: granted_to_roles, type: "NUMBER(38,0)" }
+  - { name: granted_roles, type: "NUMBER(38,0)" }
+  - { name: owner, type: "VARCHAR(16777216)" }
+  - { name: comment, type: "VARCHAR(16777216)" }

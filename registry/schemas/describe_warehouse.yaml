@@ -1,0 +1,11 @@
+# Golden output columns of DESCRIBE WAREHOUSE.
+# Column names and order come from Snowflake's documentation; types are snowmock's
+# best knowledge. `verified: false` until compared with recorded output (#36).
+command: DESCRIBE WAREHOUSE
+source: https://docs.snowflake.com/en/sql-reference/sql/desc-warehouse
+verified: false
+note: ""
+columns:
+  - { name: created_on, type: "TIMESTAMP_LTZ(3)" }
+  - { name: name, type: "VARCHAR(16777216)" }
+  - { name: kind, type: "VARCHAR(16777216)" }
