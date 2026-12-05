@@ -79,6 +79,13 @@ pub enum ConstExpr {
     Literal(Value),
     /// A value from the session context.
     Context(ContextFunction),
+    /// A bind variable, supplied with the request.
+    Bind {
+        /// 1-based position in the request's bindings.
+        position: usize,
+        /// As written: `?` or `:n` (for error messages).
+        placeholder: String,
+    },
 }
 
 /// One item of a constant `SELECT`.
@@ -559,6 +566,24 @@ mod tests {
             compiled("describe table a.b.c"),
             Compiled::DescribeTable(name(&["A", "B", "C"]))
         );
+    }
+
+    #[test]
+    fn bind_placeholders_get_positions() {
+        let items = items("select ? as a, ?, :1 as c, (?) d");
+        let binds: Vec<(usize, &str)> = items
+            .iter()
+            .map(|i| match &i.expr {
+                ConstExpr::Bind {
+                    position,
+                    placeholder,
+                } => (*position, placeholder.as_str()),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(binds, [(1, "?"), (2, "?"), (1, ":1"), (3, "?")]);
+        assert_eq!(items[1].name, "?");
+        assert_eq!(compile("select -?").unwrap_err().code, "SNOWMOCK-0001");
     }
 
     #[test]

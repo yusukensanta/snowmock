@@ -107,12 +107,19 @@ pub(crate) async fn query(
         Ok(r) => r,
         Err(e) => return error_response(&e, None),
     };
+    let binds = match wire::binds(req.bindings.as_ref()) {
+        Ok(b) => b,
+        Err(e) => return error_response(&e, None),
+    };
     // Engine-free statements finish in microseconds, so running them on the
     // async thread is fine; data queries will move to warehouse workers in M2.
-    match state.service.execute(token, &req.sql_text) {
+    match state
+        .service
+        .execute_with_binds(token, &req.sql_text, &binds)
+    {
         Ok(out) => {
             tracing::info!(query_id = %out.query_id, rows = out.rows.len(), "query ok");
-            Json(Envelope::ok(wire::query_response(&out))).into_response()
+            Json(Envelope::ok(wire::query_response(&out, binds.len()))).into_response()
         }
         Err(e) => {
             tracing::info!(code = %e.error.code, query_id = ?e.query_id, "query failed");

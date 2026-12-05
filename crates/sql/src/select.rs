@@ -20,13 +20,15 @@ pub(crate) fn compile_query(query: &Query) -> SfResult<Compiled> {
         return Err(not_supported(query));
     }
     let mut items = Vec::with_capacity(select.projection.len());
+    // `?` placeholders are numbered by position; `:n` names its own position.
+    let mut next_bind = 1;
     for item in &select.projection {
         let (expr, alias) = match item {
             SelectItem::UnnamedExpr(expr) => (expr, None),
             SelectItem::ExprWithAlias { expr, alias } => (expr, Some(alias)),
             _ => return Err(not_supported(query)),
         };
-        let const_expr = const_expr(expr).ok_or_else(|| not_supported(query))?;
+        let const_expr = const_expr(expr, &mut next_bind).ok_or_else(|| not_supported(query))?;
         let name = match alias {
             // Aliases follow identifier rules: `as x` -> X, `as "x"` -> x.
             Some(alias) => Ident::normalize(&alias.to_string()).as_str().to_string(),
@@ -51,9 +53,12 @@ pub(crate) fn is_constant_select_shape(select: &Select) -> bool {
         && select.into.is_none()
 }
 
-fn const_expr(expr: &Expr) -> Option<ConstExpr> {
+fn const_expr(expr: &Expr, next_bind: &mut usize) -> Option<ConstExpr> {
     match expr {
-        Expr::Value(v) => literal(&v.value, false).map(ConstExpr::Literal),
+        Expr::Value(v) => match &v.value {
+            AstValue::Placeholder(p) => bind(p, next_bind),
+            other => literal(other, false).map(ConstExpr::Literal),
+        },
         Expr::UnaryOp {
             op: UnaryOperator::Minus,
             expr,
@@ -61,7 +66,7 @@ fn const_expr(expr: &Expr) -> Option<ConstExpr> {
             Expr::Value(v) => literal(&v.value, true).map(ConstExpr::Literal),
             _ => None,
         },
-        Expr::Nested(inner) => const_expr(inner),
+        Expr::Nested(inner) => const_expr(inner, next_bind),
         Expr::Function(f) => {
             let takes_no_args = match &f.args {
                 FunctionArguments::None => true,
@@ -84,6 +89,25 @@ fn const_expr(expr: &Expr) -> Option<ConstExpr> {
     }
 }
 
+/// A bind placeholder: `?` (the next position) or `:n`.
+fn bind(placeholder: &str, next_bind: &mut usize) -> Option<ConstExpr> {
+    let position = if placeholder == "?" {
+        let p = *next_bind;
+        *next_bind += 1;
+        p
+    } else {
+        placeholder
+            .strip_prefix(':')?
+            .parse()
+            .ok()
+            .filter(|n| *n > 0)?
+    };
+    Some(ConstExpr::Bind {
+        position,
+        placeholder: placeholder.to_string(),
+    })
+}
+
 fn literal(value: &AstValue, negate: bool) -> Option<Value> {
     match value {
         AstValue::Number(text, _) => number(text, negate),
@@ -99,22 +123,11 @@ fn literal(value: &AstValue, negate: bool) -> Option<Value> {
     }
 }
 
-/// Parses a numeric literal exactly. Exponent forms (`1e3`) are FLOAT in Snowflake.
+/// A numeric literal, exactly (see [`Value::parse_number`]).
 fn number(text: &str, negate: bool) -> Option<Value> {
-    if text.contains(['e', 'E']) {
-        let v: f64 = text.parse().ok()?;
-        return Some(Value::Float(if negate { -v } else { v }));
-    }
-    let (int_part, frac_part) = text.split_once('.').unwrap_or((text, ""));
-    let scale = u8::try_from(frac_part.len()).ok()?;
-    let digits = format!("{int_part}{frac_part}");
-    let mut unscaled: i128 = if digits.is_empty() {
-        0
-    } else {
-        digits.parse().ok()?
-    };
     if negate {
-        unscaled = -unscaled;
+        Value::parse_number(&format!("-{text}"))
+    } else {
+        Value::parse_number(text)
     }
-    Some(Value::Number { unscaled, scale })
 }

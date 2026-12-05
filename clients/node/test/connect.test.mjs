@@ -54,10 +54,22 @@ describe("literal values", () => {
     expect(Object.keys(rows[0])).toEqual(["'ABC'", "CURRENT_VERSION()"]);
   });
 
-  // Binds are parsed but not substituted yet: #40. Flip to `it` when it lands.
-  it.fails("substitutes bind variables", async () => {
+  it("substitutes bind variables", async () => {
     const { rows } = await query(conn, "select ? as a, ? as b", [42, "x"]);
     expect(rows).toEqual([{ A: 42, B: "x" }]);
+  });
+
+  it("types binds by the driver's bind type", async () => {
+    const { rows, statement } = await query(conn, "select ? i, ? r, ? t, ? n, :1 again", [7, 2.5, true, null]);
+    expect(rows).toEqual([{ I: 7, R: 2.5, T: true, N: null, AGAIN: 7 }]);
+    const types = Object.fromEntries(statement.getColumns().map((c) => [c.getName(), c.getType()]));
+    expect(types).toMatchObject({ I: "fixed", R: "real", T: "boolean", N: "text" });
+  });
+
+  it("reports a missing bind", async () => {
+    const err = await query(conn, "select ?, ?", [1]).catch((e) => e);
+    expect(err.code).toBe("002049");
+    expect(err.message).toMatch(/Bind variable \? not set/);
   });
 });
 

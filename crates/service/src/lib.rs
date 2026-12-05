@@ -9,7 +9,7 @@
 
 mod catalog_exec;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -130,6 +130,79 @@ impl From<SfError> for QueryError {
             error,
             query_id: None,
         }
+    }
+}
+
+/// A bind variable as clients send it: a Snowflake bind type and the value as
+/// text (`None` for NULL).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Bind {
+    /// `FIXED`, `REAL`, `TEXT`, `BOOLEAN`, ...
+    pub bind_type: String,
+    /// The value as text; `None` is NULL.
+    pub value: Option<String>,
+}
+
+impl Bind {
+    /// A bind of `bind_type` with `value`.
+    pub fn new(bind_type: impl Into<String>, value: Option<&str>) -> Self {
+        Self {
+            bind_type: bind_type.into(),
+            value: value.map(str::to_string),
+        }
+    }
+
+    /// The column type and value this bind stands for. The type comes from the
+    /// bind type, not the value, as in Snowflake.
+    fn to_value(&self) -> SfResult<(SfType, Value)> {
+        let bad = || {
+            SfError::new(
+                "100038",
+                "22018",
+                format!(
+                    "Numeric value '{}' is not recognized",
+                    self.value.as_deref().unwrap_or_default()
+                ),
+            )
+        };
+        let ty = match self.bind_type.as_str() {
+            "FIXED" => SfType::INTEGER,
+            "REAL" => SfType::Float,
+            "TEXT" => SfType::TEXT,
+            "BOOLEAN" => SfType::Boolean,
+            other => return Err(SfError::not_supported(format!("bind type {other}"))),
+        };
+        let Some(text) = self.value.as_deref() else {
+            return Ok((ty, Value::Null));
+        };
+        let value = match ty {
+            SfType::Float => Value::Float(text.trim().parse().map_err(|_| bad())?),
+            SfType::Boolean => match text.trim().to_ascii_lowercase().as_str() {
+                "true" | "1" => Value::Boolean(true),
+                "false" | "0" => Value::Boolean(false),
+                _ => {
+                    return Err(SfError::new(
+                        "100037",
+                        "22018",
+                        format!("Boolean value '{text}' is not recognized"),
+                    ));
+                }
+            },
+            SfType::Number { .. } => match Value::parse_number(text.trim()) {
+                Some(v @ Value::Number { .. }) => v,
+                _ => return Err(bad()),
+            },
+            _ => Value::text(text),
+        };
+        // A FIXED bind with decimals keeps them: NUMBER(38, scale).
+        let ty = match (&ty, &value) {
+            (SfType::Number { .. }, Value::Number { scale, .. }) => SfType::Number {
+                precision: 38,
+                scale: *scale,
+            },
+            _ => ty,
+        };
+        Ok((ty, value))
     }
 }
 
@@ -281,6 +354,19 @@ impl Service {
     /// `390111` for an unknown session; otherwise the compilation or execution
     /// error, with the query id when one was assigned.
     pub fn execute(&self, token: &str, sql: &str) -> Result<QueryOutcome, QueryError> {
+        self.execute_with_binds(token, sql, &BTreeMap::new())
+    }
+
+    /// Runs one SQL statement with bind variables, keyed by 1-based position.
+    ///
+    /// # Errors
+    /// As [`Self::execute`]; also `002049` when a placeholder has no bind.
+    pub fn execute_with_binds(
+        &self,
+        token: &str,
+        sql: &str,
+        binds: &BTreeMap<usize, Bind>,
+    ) -> Result<QueryOutcome, QueryError> {
         let session = self.session(token)?;
         let mut s = session
             .lock()
@@ -300,11 +386,29 @@ impl Service {
                 let mut columns = Vec::with_capacity(items.len());
                 let mut row = Vec::with_capacity(items.len());
                 for item in items {
-                    let value = match item.expr {
-                        ConstExpr::Literal(v) => v,
-                        ConstExpr::Context(f) => context_value(&s, f),
+                    let (value, bound_type) = match item.expr {
+                        ConstExpr::Literal(v) => (v, None),
+                        ConstExpr::Context(f) => (context_value(&s, f), None),
+                        ConstExpr::Bind {
+                            position,
+                            placeholder,
+                        } => {
+                            let bind = binds.get(&position).ok_or_else(|| {
+                                with_id(SfError::new(
+                                    "002049",
+                                    "42601",
+                                    format!(
+                                        "SQL compilation error: error line 1 at position 0\nBind variable {placeholder} not set."
+                                    ),
+                                ))
+                            })?;
+                            let (ty, v) = bind.to_value().map_err(with_id)?;
+                            (v, Some(ty))
+                        }
                     };
-                    let ty = value.literal_type().unwrap_or(SfType::TEXT);
+                    let ty = bound_type
+                        .or_else(|| value.literal_type())
+                        .unwrap_or(SfType::TEXT);
                     columns.push(Column {
                         name: item.name,
                         ty,
@@ -762,6 +866,78 @@ mod tests {
             ]
         );
         assert!(out.columns[2].nullable);
+    }
+
+    #[test]
+    fn binds_are_typed_by_bind_type() {
+        let svc = service();
+        let token = login(&svc).session_token;
+        let binds: BTreeMap<usize, Bind> = [
+            (1, Bind::new("FIXED", Some("42"))),
+            (2, Bind::new("TEXT", Some("x"))),
+            (3, Bind::new("REAL", Some("1.5"))),
+            (4, Bind::new("BOOLEAN", Some("true"))),
+            (5, Bind::new("TEXT", None)),
+        ]
+        .into();
+        let out = svc
+            .execute_with_binds(&token, "select ? a, ? b, ? c, ? d, ? e, :1 f", &binds)
+            .unwrap();
+        assert_eq!(
+            out.rows[0],
+            vec![
+                Value::Number {
+                    unscaled: 42,
+                    scale: 0
+                },
+                Value::text("x"),
+                Value::Float(1.5),
+                Value::Boolean(true),
+                Value::Null,
+                Value::Number {
+                    unscaled: 42,
+                    scale: 0
+                },
+            ]
+        );
+        let types: Vec<SfType> = out.columns.iter().map(|c| c.ty).collect();
+        assert_eq!(
+            types[..5],
+            [
+                SfType::INTEGER,
+                SfType::TEXT,
+                SfType::Float,
+                SfType::Boolean,
+                SfType::TEXT
+            ]
+        );
+        assert!(out.columns[4].nullable);
+
+        let err = svc
+            .execute_with_binds(
+                &token,
+                "select ?, ?",
+                &[(1, Bind::new("FIXED", Some("1")))].into(),
+            )
+            .unwrap_err();
+        assert_eq!(err.error.code, "002049");
+        assert!(err.query_id.is_some());
+        let err = svc
+            .execute_with_binds(
+                &token,
+                "select ?",
+                &[(1, Bind::new("FIXED", Some("x")))].into(),
+            )
+            .unwrap_err();
+        assert_eq!(err.error.code, "100038");
+        let err = svc
+            .execute_with_binds(
+                &token,
+                "select ?",
+                &[(1, Bind::new("VARIANT", Some("{}")))].into(),
+            )
+            .unwrap_err();
+        assert_eq!(err.error.code, "SNOWMOCK-0001");
     }
 
     #[test]
