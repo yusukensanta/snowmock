@@ -1,0 +1,480 @@
+//! SQLite-backed metadata store, used when the server has a data directory.
+
+use std::path::Path;
+use std::sync::Mutex;
+
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use snowmock_core::{SfError, SfResult, SfType, Timestamp};
+
+use crate::model::{
+    ColumnDef, CreateMode, Created, Database, Schema, Table, already_exists, does_not_exist,
+    parse_kind,
+};
+use crate::store::MetadataStore;
+
+const SCHEMA_SQL: &str = "
+PRAGMA foreign_keys = ON;
+CREATE TABLE IF NOT EXISTS databases (
+    name       TEXT PRIMARY KEY,
+    created_on INTEGER NOT NULL,
+    owner      TEXT NOT NULL,
+    comment    TEXT,
+    transient  INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS schemas (
+    database   TEXT NOT NULL REFERENCES databases(name) ON DELETE CASCADE,
+    name       TEXT NOT NULL,
+    created_on INTEGER NOT NULL,
+    owner      TEXT NOT NULL,
+    comment    TEXT,
+    transient  INTEGER NOT NULL,
+    PRIMARY KEY (database, name)
+);
+CREATE TABLE IF NOT EXISTS tables (
+    database   TEXT NOT NULL,
+    schema     TEXT NOT NULL,
+    name       TEXT NOT NULL,
+    kind       TEXT NOT NULL,
+    created_on INTEGER NOT NULL,
+    owner      TEXT NOT NULL,
+    comment    TEXT,
+    columns    TEXT NOT NULL,
+    PRIMARY KEY (database, schema, name),
+    FOREIGN KEY (database, schema) REFERENCES schemas(database, name) ON DELETE CASCADE
+);
+";
+
+/// Column definition as persisted (JSON inside the `tables.columns` field).
+#[derive(Serialize, Deserialize)]
+struct StoredColumn {
+    name: String,
+    #[serde(rename = "type")]
+    ty: String,
+    nullable: bool,
+    default: Option<String>,
+    primary_key: bool,
+    unique: bool,
+    comment: Option<String>,
+}
+
+fn sql_err(e: &rusqlite::Error) -> SfError {
+    SfError::internal(format!("metadata store: {e}"))
+}
+
+/// A [`MetadataStore`] in a SQLite database file (or in memory, for tests).
+#[derive(Debug)]
+pub struct SqliteStore {
+    conn: Mutex<Connection>,
+}
+
+impl SqliteStore {
+    /// Opens (or creates) the store at `path`.
+    ///
+    /// # Errors
+    /// When the file cannot be opened or initialised.
+    pub fn open(path: &Path) -> SfResult<Self> {
+        Self::init(Connection::open(path).map_err(|e| sql_err(&e))?)
+    }
+
+    /// A private in-memory SQLite database (for tests).
+    ///
+    /// # Errors
+    /// When SQLite cannot be initialised.
+    pub fn in_memory() -> SfResult<Self> {
+        Self::init(Connection::open_in_memory().map_err(|e| sql_err(&e))?)
+    }
+
+    fn init(conn: Connection) -> SfResult<Self> {
+        conn.execute_batch(SCHEMA_SQL).map_err(|e| sql_err(&e))?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    fn conn(&self) -> SfResult<std::sync::MutexGuard<'_, Connection>> {
+        self.conn
+            .lock()
+            .map_err(|_| SfError::internal("metadata store poisoned"))
+    }
+}
+
+fn exists(conn: &Connection, sql: &str, args: &[&dyn rusqlite::ToSql]) -> SfResult<bool> {
+    conn.query_row(sql, args, |_| Ok(()))
+        .optional()
+        .map(|r| r.is_some())
+        .map_err(|e| sql_err(&e))
+}
+
+fn decide(found: bool, mode: CreateMode, name: &str) -> SfResult<Option<Created>> {
+    match (found, mode) {
+        (false, _) => Ok(None),
+        (true, CreateMode::Fail) => Err(already_exists(name)),
+        (true, CreateMode::IfNotExists) => Ok(Some(Created::AlreadyExisted)),
+        (true, CreateMode::Replace) => Ok(Some(Created::Replaced)),
+    }
+}
+
+fn row_database(r: &rusqlite::Row<'_>) -> rusqlite::Result<Database> {
+    Ok(Database {
+        name: r.get(0)?,
+        created_on: Timestamp::from_micros(r.get(1)?),
+        owner: r.get(2)?,
+        comment: r.get(3)?,
+        transient: r.get(4)?,
+    })
+}
+
+fn row_schema(r: &rusqlite::Row<'_>) -> rusqlite::Result<Schema> {
+    Ok(Schema {
+        database: r.get(0)?,
+        name: r.get(1)?,
+        created_on: Timestamp::from_micros(r.get(2)?),
+        owner: r.get(3)?,
+        comment: r.get(4)?,
+        transient: r.get(5)?,
+    })
+}
+
+type RawTable = (
+    String,
+    String,
+    String,
+    String,
+    i64,
+    String,
+    Option<String>,
+    String,
+);
+
+fn row_table(r: &rusqlite::Row<'_>) -> rusqlite::Result<RawTable> {
+    Ok((
+        r.get(0)?,
+        r.get(1)?,
+        r.get(2)?,
+        r.get(3)?,
+        r.get(4)?,
+        r.get(5)?,
+        r.get(6)?,
+        r.get(7)?,
+    ))
+}
+
+fn table_from_raw(raw: RawTable) -> SfResult<Table> {
+    let (database, schema, name, kind, created_on, owner, comment, columns) = raw;
+    let stored: Vec<StoredColumn> = serde_json::from_str(&columns)
+        .map_err(|e| SfError::internal(format!("bad column JSON for {name}: {e}")))?;
+    let columns = stored
+        .into_iter()
+        .map(|c| {
+            Ok(ColumnDef {
+                ty: c.ty.parse::<SfType>().map_err(SfError::internal)?,
+                name: c.name,
+                nullable: c.nullable,
+                default: c.default,
+                primary_key: c.primary_key,
+                unique: c.unique,
+                comment: c.comment,
+            })
+        })
+        .collect::<SfResult<Vec<_>>>()?;
+    Ok(Table {
+        kind: parse_kind(&kind)?,
+        database,
+        schema,
+        name,
+        created_on: Timestamp::from_micros(created_on),
+        owner,
+        comment,
+        columns,
+    })
+}
+
+fn columns_json(table: &Table) -> SfResult<String> {
+    let stored: Vec<StoredColumn> = table
+        .columns
+        .iter()
+        .map(|c| StoredColumn {
+            name: c.name.clone(),
+            ty: c.ty.to_string(),
+            nullable: c.nullable,
+            default: c.default.clone(),
+            primary_key: c.primary_key,
+            unique: c.unique,
+            comment: c.comment.clone(),
+        })
+        .collect();
+    serde_json::to_string(&stored).map_err(|e| SfError::internal(e.to_string()))
+}
+
+const TABLE_COLUMNS: &str = "database, schema, name, kind, created_on, owner, comment, columns";
+
+fn insert_table(conn: &Connection, t: &Table) -> SfResult<()> {
+    conn.execute(
+        &format!("INSERT INTO tables ({TABLE_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)"),
+        params![
+            t.database,
+            t.schema,
+            t.name,
+            t.kind.as_show_kind(),
+            t.created_on.as_micros(),
+            t.owner,
+            t.comment,
+            columns_json(t)?
+        ],
+    )
+    .map_err(|e| sql_err(&e))?;
+    Ok(())
+}
+
+impl MetadataStore for SqliteStore {
+    fn create_database(&self, db: Database, mode: CreateMode) -> SfResult<Created> {
+        let conn = self.conn()?;
+        let found = exists(
+            &conn,
+            "SELECT 1 FROM databases WHERE name = ?1",
+            &[&db.name],
+        )?;
+        let outcome = decide(found, mode, &db.name)?;
+        match outcome {
+            Some(Created::AlreadyExisted) => return Ok(Created::AlreadyExisted),
+            Some(Created::Replaced) => {
+                conn.execute("DELETE FROM databases WHERE name = ?1", [&db.name])
+                    .map_err(|e| sql_err(&e))?;
+            }
+            _ => {}
+        }
+        conn.execute(
+            "INSERT INTO databases (name, created_on, owner, comment, transient) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![db.name, db.created_on.as_micros(), db.owner, db.comment, db.transient],
+        )
+        .map_err(|e| sql_err(&e))?;
+        Ok(outcome.unwrap_or(Created::New))
+    }
+
+    fn drop_database(&self, name: &str) -> SfResult<bool> {
+        let n = self
+            .conn()?
+            .execute("DELETE FROM databases WHERE name = ?1", [name])
+            .map_err(|e| sql_err(&e))?;
+        Ok(n > 0)
+    }
+
+    fn database(&self, name: &str) -> SfResult<Option<Database>> {
+        self.conn()?
+            .query_row(
+                "SELECT name, created_on, owner, comment, transient FROM databases WHERE name = ?1",
+                [name],
+                row_database,
+            )
+            .optional()
+            .map_err(|e| sql_err(&e))
+    }
+
+    fn databases(&self) -> SfResult<Vec<Database>> {
+        let conn = self.conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT name, created_on, owner, comment, transient FROM databases ORDER BY name",
+            )
+            .map_err(|e| sql_err(&e))?;
+        stmt.query_map([], row_database)
+            .and_then(Iterator::collect)
+            .map_err(|e| sql_err(&e))
+    }
+
+    fn create_schema(&self, schema: Schema, mode: CreateMode) -> SfResult<Created> {
+        let conn = self.conn()?;
+        if !exists(
+            &conn,
+            "SELECT 1 FROM databases WHERE name = ?1",
+            &[&schema.database],
+        )? {
+            return Err(does_not_exist("Database", &schema.database));
+        }
+        let found = exists(
+            &conn,
+            "SELECT 1 FROM schemas WHERE database = ?1 AND name = ?2",
+            &[&schema.database, &schema.name],
+        )?;
+        let outcome = decide(found, mode, &format!("{}.{}", schema.database, schema.name))?;
+        match outcome {
+            Some(Created::AlreadyExisted) => return Ok(Created::AlreadyExisted),
+            Some(Created::Replaced) => {
+                conn.execute(
+                    "DELETE FROM schemas WHERE database = ?1 AND name = ?2",
+                    [&schema.database, &schema.name],
+                )
+                .map_err(|e| sql_err(&e))?;
+            }
+            _ => {}
+        }
+        conn.execute(
+            "INSERT INTO schemas (database, name, created_on, owner, comment, transient) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                schema.database,
+                schema.name,
+                schema.created_on.as_micros(),
+                schema.owner,
+                schema.comment,
+                schema.transient
+            ],
+        )
+        .map_err(|e| sql_err(&e))?;
+        Ok(outcome.unwrap_or(Created::New))
+    }
+
+    fn drop_schema(&self, database: &str, name: &str) -> SfResult<bool> {
+        let n = self
+            .conn()?
+            .execute(
+                "DELETE FROM schemas WHERE database = ?1 AND name = ?2",
+                [database, name],
+            )
+            .map_err(|e| sql_err(&e))?;
+        Ok(n > 0)
+    }
+
+    fn schema(&self, database: &str, name: &str) -> SfResult<Option<Schema>> {
+        self.conn()?
+            .query_row(
+                "SELECT database, name, created_on, owner, comment, transient FROM schemas WHERE database = ?1 AND name = ?2",
+                [database, name],
+                row_schema,
+            )
+            .optional()
+            .map_err(|e| sql_err(&e))
+    }
+
+    fn schemas(&self, database: Option<&str>) -> SfResult<Vec<Schema>> {
+        let conn = self.conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT database, name, created_on, owner, comment, transient FROM schemas \
+                 WHERE ?1 IS NULL OR database = ?1 ORDER BY database, name",
+            )
+            .map_err(|e| sql_err(&e))?;
+        stmt.query_map([database], row_schema)
+            .and_then(Iterator::collect)
+            .map_err(|e| sql_err(&e))
+    }
+
+    fn create_table(&self, table: Table, mode: CreateMode) -> SfResult<Created> {
+        let conn = self.conn()?;
+        if !exists(
+            &conn,
+            "SELECT 1 FROM schemas WHERE database = ?1 AND name = ?2",
+            &[&table.database, &table.schema],
+        )? {
+            return Err(does_not_exist(
+                "Schema",
+                &format!("{}.{}", table.database, table.schema),
+            ));
+        }
+        let found = exists(
+            &conn,
+            "SELECT 1 FROM tables WHERE database = ?1 AND schema = ?2 AND name = ?3",
+            &[&table.database, &table.schema, &table.name],
+        )?;
+        let outcome = decide(found, mode, &table.name)?;
+        match outcome {
+            Some(Created::AlreadyExisted) => return Ok(Created::AlreadyExisted),
+            Some(Created::Replaced) => {
+                conn.execute(
+                    "DELETE FROM tables WHERE database = ?1 AND schema = ?2 AND name = ?3",
+                    [&table.database, &table.schema, &table.name],
+                )
+                .map_err(|e| sql_err(&e))?;
+            }
+            _ => {}
+        }
+        insert_table(&conn, &table)?;
+        Ok(outcome.unwrap_or(Created::New))
+    }
+
+    fn drop_table(&self, database: &str, schema: &str, name: &str) -> SfResult<bool> {
+        let n = self
+            .conn()?
+            .execute(
+                "DELETE FROM tables WHERE database = ?1 AND schema = ?2 AND name = ?3",
+                [database, schema, name],
+            )
+            .map_err(|e| sql_err(&e))?;
+        Ok(n > 0)
+    }
+
+    fn table(&self, database: &str, schema: &str, name: &str) -> SfResult<Option<Table>> {
+        let raw = self
+            .conn()?
+            .query_row(
+                &format!(
+                    "SELECT {TABLE_COLUMNS} FROM tables WHERE database = ?1 AND schema = ?2 AND name = ?3"
+                ),
+                [database, schema, name],
+                row_table,
+            )
+            .optional()
+            .map_err(|e| sql_err(&e))?;
+        raw.map(table_from_raw).transpose()
+    }
+
+    fn tables(&self, database: Option<&str>, schema: Option<&str>) -> SfResult<Vec<Table>> {
+        let conn = self.conn()?;
+        let mut stmt = conn
+            .prepare(&format!(
+                "SELECT {TABLE_COLUMNS} FROM tables \
+                 WHERE (?1 IS NULL OR database = ?1) AND (?2 IS NULL OR schema = ?2) \
+                 ORDER BY database, schema, name"
+            ))
+            .map_err(|e| sql_err(&e))?;
+        let raws: Vec<RawTable> = stmt
+            .query_map(params![database, schema], row_table)
+            .and_then(Iterator::collect)
+            .map_err(|e| sql_err(&e))?;
+        raws.into_iter().map(table_from_raw).collect()
+    }
+
+    fn update_table(&self, old: (&str, &str, &str), table: Table) -> SfResult<()> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction().map_err(|e| sql_err(&e))?;
+        let (db, sc, name) = old;
+        if !exists(
+            &tx,
+            "SELECT 1 FROM tables WHERE database = ?1 AND schema = ?2 AND name = ?3",
+            &[&db, &sc, &name],
+        )? {
+            return Err(does_not_exist("Table", name));
+        }
+        let renamed = (
+            table.database.as_str(),
+            table.schema.as_str(),
+            table.name.as_str(),
+        ) != old;
+        if renamed {
+            if !exists(
+                &tx,
+                "SELECT 1 FROM schemas WHERE database = ?1 AND name = ?2",
+                &[&table.database, &table.schema],
+            )? {
+                return Err(does_not_exist(
+                    "Schema",
+                    &format!("{}.{}", table.database, table.schema),
+                ));
+            }
+            if exists(
+                &tx,
+                "SELECT 1 FROM tables WHERE database = ?1 AND schema = ?2 AND name = ?3",
+                &[&table.database, &table.schema, &table.name],
+            )? {
+                return Err(already_exists(&table.name));
+            }
+        }
+        tx.execute(
+            "DELETE FROM tables WHERE database = ?1 AND schema = ?2 AND name = ?3",
+            [db, sc, name],
+        )
+        .map_err(|e| sql_err(&e))?;
+        insert_table(&tx, &table)?;
+        tx.commit().map_err(|e| sql_err(&e))
+    }
+}

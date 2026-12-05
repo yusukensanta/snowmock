@@ -19,7 +19,7 @@ References: [Context functions](https://docs.snowflake.com/en/sql-reference/func
 - Any password is accepted, and only the default (password) authenticator is supported.
 - Session and master tokens do not expire yet, and `/session/token-request` (renewal) is not implemented.
 - `CURRENT_VERSION()` returns snowmock's version, not a Snowflake release number.
-- Requested databases and schemas are not checked against the catalog until #18.
+- A requested database or schema that does not exist is ignored, as on Snowflake; with only a database requested, the schema defaults to `PUBLIC` when it exists (see [catalog.md](catalog.md)).
 - Column names and types for literals are derived from the driver source and still need checking against recorded traffic (#36).
 
 ## Try it

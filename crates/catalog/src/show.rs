@@ -1,0 +1,466 @@
+//! `SHOW` and `DESCRIBE` output.
+//!
+//! Tools such as the Terraform provider read objects back with SHOW and
+//! DESCRIBE and compare columns by name, so the column lists here must match
+//! Snowflake's exactly. They are checked against the golden files in
+//! `registry/schemas/` (see the tests at the bottom).
+
+use snowmock_core::{SfResult, SfType, Value};
+
+use crate::model::{Database, Schema, Table};
+use crate::store::MetadataStore;
+
+/// One output column of a SHOW or DESCRIBE command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShowColumn {
+    /// Column name (SHOW output columns are lower-case).
+    pub name: &'static str,
+    /// Column type.
+    pub ty: SfType,
+}
+
+const fn text(name: &'static str) -> ShowColumn {
+    ShowColumn {
+        name,
+        ty: SfType::TEXT,
+    }
+}
+
+const fn ltz(name: &'static str) -> ShowColumn {
+    ShowColumn {
+        name,
+        ty: SfType::TimestampLtz { scale: 3 },
+    }
+}
+
+const fn number(name: &'static str) -> ShowColumn {
+    ShowColumn {
+        name,
+        ty: SfType::INTEGER,
+    }
+}
+
+/// Columns of `SHOW DATABASES`.
+pub const SHOW_DATABASES: &[ShowColumn] = &[
+    ltz("created_on"),
+    text("name"),
+    text("is_default"),
+    text("is_current"),
+    text("origin"),
+    text("owner"),
+    text("comment"),
+    text("options"),
+    text("retention_time"),
+    text("kind"),
+    text("owner_role_type"),
+    text("object_visibility"),
+    text("data_quality_monitoring_settings"),
+];
+
+/// Columns of `SHOW SCHEMAS`.
+pub const SHOW_SCHEMAS: &[ShowColumn] = &[
+    ltz("created_on"),
+    text("name"),
+    text("is_default"),
+    text("is_current"),
+    text("database_name"),
+    text("owner"),
+    text("comment"),
+    text("options"),
+    text("retention_time"),
+    text("owner_role_type"),
+    text("object_visibility"),
+];
+
+/// Columns of `SHOW TABLES`.
+pub const SHOW_TABLES: &[ShowColumn] = &[
+    ltz("created_on"),
+    text("name"),
+    text("database_name"),
+    text("schema_name"),
+    text("kind"),
+    text("comment"),
+    text("cluster_by"),
+    number("rows"),
+    number("bytes"),
+    text("owner"),
+    text("retention_time"),
+    text("automatic_clustering"),
+    text("change_tracking"),
+    text("search_optimization"),
+    text("search_optimization_progress"),
+    text("search_optimization_bytes"),
+    text("is_external"),
+    text("enable_schema_evolution"),
+    text("owner_role_type"),
+    text("is_event"),
+    text("is_hybrid"),
+    text("is_iceberg"),
+    text("is_immutable"),
+    text("is_interactive"),
+    text("error_logging"),
+];
+
+/// Columns of `DESCRIBE TABLE` (`TYPE = COLUMNS`).
+pub const DESCRIBE_TABLE: &[ShowColumn] = &[
+    text("name"),
+    text("type"),
+    text("kind"),
+    text("null?"),
+    text("default"),
+    text("primary key"),
+    text("unique key"),
+    text("check"),
+    text("expression"),
+    text("comment"),
+    text("policy name"),
+    text("privacy domain"),
+    text("schema_evolution_record"),
+];
+
+/// Rows produced by a SHOW or DESCRIBE command.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ShowResult {
+    /// Output columns.
+    pub columns: &'static [ShowColumn],
+    /// Output rows, one value per column.
+    pub rows: Vec<Vec<Value>>,
+}
+
+/// `LIKE`, `STARTS WITH` and `LIMIT` options shared by SHOW commands.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ShowFilter {
+    /// Case-insensitive SQL pattern (`%` and `_` wildcards).
+    pub like: Option<String>,
+    /// Case-sensitive name prefix.
+    pub starts_with: Option<String>,
+    /// Maximum rows returned.
+    pub limit: Option<usize>,
+}
+
+impl ShowFilter {
+    fn keeps(&self, name: &str) -> bool {
+        self.like
+            .as_deref()
+            .is_none_or(|p| like_matches(&p.to_uppercase(), &name.to_uppercase()))
+            && self
+                .starts_with
+                .as_deref()
+                .is_none_or(|p| name.starts_with(p))
+    }
+
+    fn apply<T>(&self, items: Vec<T>, name: impl Fn(&T) -> &str) -> Vec<T> {
+        let kept = items.into_iter().filter(|i| self.keeps(name(i)));
+        match self.limit {
+            Some(n) => kept.take(n).collect(),
+            None => kept.collect(),
+        }
+    }
+}
+
+/// SQL `LIKE` with `%` (any run) and `_` (one character); no escape support yet.
+#[must_use]
+pub fn like_matches(pattern: &str, s: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let s: Vec<char> = s.chars().collect();
+    // Classic DP over pattern and string positions.
+    let mut prev = vec![false; s.len() + 1];
+    prev[0] = true;
+    for pc in &p {
+        let mut cur = vec![false; s.len() + 1];
+        if *pc == '%' {
+            cur[0] = prev[0];
+        }
+        for j in 1..=s.len() {
+            cur[j] = match pc {
+                '%' => cur[j - 1] || prev[j],
+                '_' => prev[j - 1],
+                c => prev[j - 1] && *c == s[j - 1],
+            };
+        }
+        prev = cur;
+    }
+    prev[s.len()]
+}
+
+fn yn(b: bool) -> Value {
+    Value::text(if b { "Y" } else { "N" })
+}
+
+/// The session context SHOW needs to fill `is_current`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Current<'a> {
+    /// Current database.
+    pub database: Option<&'a str>,
+    /// Current schema.
+    pub schema: Option<&'a str>,
+}
+
+/// Snowflake's default Time Travel retention, shown as text.
+const RETENTION: &str = "1";
+
+/// `SHOW DATABASES`.
+///
+/// # Errors
+/// Metadata store failures.
+pub fn show_databases(
+    store: &dyn MetadataStore,
+    current: Current<'_>,
+    filter: &ShowFilter,
+) -> SfResult<ShowResult> {
+    let rows = filter
+        .apply(store.databases()?, |d: &Database| &d.name)
+        .into_iter()
+        .map(|d| {
+            vec![
+                Value::timestamp_ltz(d.created_on),
+                Value::text(&d.name),
+                yn(false),
+                yn(current.database == Some(d.name.as_str())),
+                Value::text(""),
+                Value::text(&d.owner),
+                Value::text(d.comment.unwrap_or_default()),
+                Value::text(if d.transient { "TRANSIENT" } else { "" }),
+                Value::text(RETENTION),
+                Value::text("STANDARD"),
+                Value::text("ROLE"),
+                Value::Null,
+                Value::Null,
+            ]
+        })
+        .collect();
+    Ok(ShowResult {
+        columns: SHOW_DATABASES,
+        rows,
+    })
+}
+
+/// Snowflake lists a read-only `INFORMATION_SCHEMA` in every database.
+fn information_schema(db: &Database) -> Schema {
+    Schema {
+        database: db.name.clone(),
+        name: "INFORMATION_SCHEMA".to_string(),
+        created_on: db.created_on,
+        owner: String::new(),
+        comment: Some("Views describing the contents of schemas in this database".to_string()),
+        transient: false,
+    }
+}
+
+/// `SHOW SCHEMAS [IN DATABASE db]`; `database = None` means the whole account.
+///
+/// # Errors
+/// Metadata store failures.
+pub fn show_schemas(
+    store: &dyn MetadataStore,
+    database: Option<&str>,
+    current: Current<'_>,
+    filter: &ShowFilter,
+) -> SfResult<ShowResult> {
+    let mut schemas = Vec::new();
+    for db in store.databases()? {
+        if database.is_some_and(|d| d != db.name) {
+            continue;
+        }
+        let mut in_db = store.schemas(Some(&db.name))?;
+        in_db.push(information_schema(&db));
+        in_db.sort_by(|a, b| a.name.cmp(&b.name));
+        schemas.extend(in_db);
+    }
+    let rows = filter
+        .apply(schemas, |s: &Schema| &s.name)
+        .into_iter()
+        .map(|s| {
+            let is_current = current.database == Some(s.database.as_str())
+                && current.schema == Some(s.name.as_str());
+            vec![
+                Value::timestamp_ltz(s.created_on),
+                Value::text(&s.name),
+                yn(false),
+                yn(is_current),
+                Value::text(&s.database),
+                Value::text(&s.owner),
+                Value::text(s.comment.unwrap_or_default()),
+                Value::text(if s.transient { "TRANSIENT" } else { "" }),
+                Value::text(RETENTION),
+                Value::text(if s.owner.is_empty() { "" } else { "ROLE" }),
+                Value::Null,
+            ]
+        })
+        .collect();
+    Ok(ShowResult {
+        columns: SHOW_SCHEMAS,
+        rows,
+    })
+}
+
+/// `SHOW TABLES [IN ...]`; `None` scopes mean "all".
+///
+/// # Errors
+/// Metadata store failures.
+pub fn show_tables(
+    store: &dyn MetadataStore,
+    database: Option<&str>,
+    schema: Option<&str>,
+    filter: &ShowFilter,
+) -> SfResult<ShowResult> {
+    let rows = filter
+        .apply(store.tables(database, schema)?, |t: &Table| &t.name)
+        .into_iter()
+        .map(|t| {
+            vec![
+                Value::timestamp_ltz(t.created_on),
+                Value::text(&t.name),
+                Value::text(&t.database),
+                Value::text(&t.schema),
+                Value::text(t.kind.as_show_kind()),
+                Value::text(t.comment.unwrap_or_default()),
+                Value::text(""),
+                Value::Number {
+                    unscaled: 0,
+                    scale: 0,
+                },
+                Value::Number {
+                    unscaled: 0,
+                    scale: 0,
+                },
+                Value::text(&t.owner),
+                Value::text(RETENTION),
+                Value::text("OFF"),
+                Value::text("OFF"),
+                Value::text("OFF"),
+                Value::Null,
+                Value::Null,
+                yn(false),
+                yn(false),
+                Value::text("ROLE"),
+                yn(false),
+                yn(false),
+                yn(false),
+                yn(false),
+                yn(false),
+                yn(false),
+            ]
+        })
+        .collect();
+    Ok(ShowResult {
+        columns: SHOW_TABLES,
+        rows,
+    })
+}
+
+/// `DESCRIBE TABLE`.
+#[must_use]
+pub fn describe_table(table: &Table) -> ShowResult {
+    let rows = table
+        .columns
+        .iter()
+        .map(|c| {
+            vec![
+                Value::text(&c.name),
+                Value::text(c.ty.to_string()),
+                Value::text("COLUMN"),
+                yn(c.nullable),
+                Value::opt_text(c.default.clone()),
+                yn(c.primary_key),
+                yn(c.unique),
+                Value::Null,
+                Value::Null,
+                Value::opt_text(c.comment.clone()),
+                Value::Null,
+                Value::Null,
+                Value::Null,
+            ]
+        })
+        .collect();
+    ShowResult {
+        columns: DESCRIBE_TABLE,
+        rows,
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use serde::Deserialize;
+
+    #[derive(Deserialize)]
+    struct Golden {
+        columns: Vec<GoldenColumn>,
+    }
+
+    #[derive(Deserialize)]
+    struct GoldenColumn {
+        name: String,
+        #[serde(rename = "type")]
+        ty: String,
+    }
+
+    fn assert_matches_golden(columns: &[ShowColumn], yaml: &str) {
+        let golden: Golden = serde_yaml_ng::from_str(yaml).unwrap();
+        let ours: Vec<(String, String)> = columns
+            .iter()
+            .map(|c| (c.name.to_string(), c.ty.to_string()))
+            .collect();
+        let theirs: Vec<(String, String)> =
+            golden.columns.into_iter().map(|c| (c.name, c.ty)).collect();
+        assert_eq!(ours, theirs);
+    }
+
+    #[test]
+    fn show_databases_matches_golden() {
+        assert_matches_golden(
+            SHOW_DATABASES,
+            include_str!("../../../registry/schemas/show_databases.yaml"),
+        );
+    }
+
+    #[test]
+    fn show_schemas_matches_golden() {
+        assert_matches_golden(
+            SHOW_SCHEMAS,
+            include_str!("../../../registry/schemas/show_schemas.yaml"),
+        );
+    }
+
+    #[test]
+    fn show_tables_matches_golden() {
+        assert_matches_golden(
+            SHOW_TABLES,
+            include_str!("../../../registry/schemas/show_tables.yaml"),
+        );
+    }
+
+    #[test]
+    fn describe_table_matches_golden() {
+        assert_matches_golden(
+            DESCRIBE_TABLE,
+            include_str!("../../../registry/schemas/describe_table.yaml"),
+        );
+    }
+
+    #[test]
+    fn like_patterns() {
+        assert!(like_matches("%", ""));
+        assert!(like_matches("A%", "ANALYTICS"));
+        assert!(like_matches("%LY%", "ANALYTICS"));
+        assert!(like_matches("A_ALYTICS", "ANALYTICS"));
+        assert!(!like_matches("B%", "ANALYTICS"));
+        assert!(!like_matches("A_", "ABC"));
+    }
+
+    #[test]
+    fn filter_is_case_insensitive_for_like_only() {
+        let f = ShowFilter {
+            like: Some("%test%".into()),
+            ..ShowFilter::default()
+        };
+        assert!(f.keeps("MY_TEST_DB"));
+        let f = ShowFilter {
+            starts_with: Some("my".into()),
+            ..ShowFilter::default()
+        };
+        assert!(!f.keeps("MY_DB"));
+    }
+}

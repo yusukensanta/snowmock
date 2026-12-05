@@ -13,6 +13,13 @@ describe("connection lifecycle", () => {
   });
 
   it("applies the context requested at login", async () => {
+    // Snowflake ignores a requested database or schema that does not exist,
+    // so create them first (in another session).
+    const setup = await connect();
+    await query(setup, "create database if not exists analytics");
+    await query(setup, "create schema if not exists analytics.raw");
+    await destroy(setup);
+
     const conn = await connect({ username: "alice", role: "sysadmin", database: "analytics", schema: "raw" });
     const { rows } = await query(
       conn,
@@ -73,6 +80,13 @@ describe("errors", () => {
     expect(err.code).toBe("SNOWMOCK-0001");
     expect(err.sqlState).toBe("0A000");
     expect(err.data.queryId).toMatch(/^[0-9a-f-]{36}$/);
+  });
+
+  it("ignores a requested database that does not exist", async () => {
+    const other = await connect({ database: "no_such_db" });
+    const { rows } = await query(other, "select current_database() d");
+    expect(rows).toEqual([{ D: null }]);
+    await destroy(other);
   });
 
   it("rejects queries on a closed session", async () => {

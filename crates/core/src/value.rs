@@ -21,9 +21,27 @@ pub enum Value {
     Text(String),
     /// A BOOLEAN.
     Boolean(bool),
+    /// A `TIMESTAMP_LTZ` instant, in nanoseconds since the Unix epoch (UTC).
+    TimestampLtz(i128),
 }
 
 impl Value {
+    /// A VARCHAR value.
+    pub fn text(s: impl Into<String>) -> Self {
+        Self::Text(s.into())
+    }
+
+    /// A VARCHAR value, or NULL when `s` is `None`.
+    pub fn opt_text(s: Option<impl Into<String>>) -> Self {
+        s.map_or(Self::Null, |s| Self::Text(s.into()))
+    }
+
+    /// A `TIMESTAMP_LTZ` value from a [`crate::Timestamp`].
+    #[must_use]
+    pub fn timestamp_ltz(ts: crate::Timestamp) -> Self {
+        Self::TimestampLtz(i128::from(ts.as_micros()) * 1000)
+    }
+
     /// The narrowest type Snowflake gives this value as a literal, or `None` for NULL.
     ///
     /// `1` is `NUMBER(1, 0)`, `12.50` is `NUMBER(4, 2)`, `'abc'` is `VARCHAR(3)`.
@@ -45,6 +63,7 @@ impl Value {
                 length: u32::try_from(s.chars().count()).unwrap_or(u32::MAX).max(1),
             }),
             Self::Boolean(_) => Some(SfType::Boolean),
+            Self::TimestampLtz(_) => Some(SfType::TimestampLtz { scale: 9 }),
         }
     }
 }

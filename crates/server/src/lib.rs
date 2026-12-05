@@ -54,9 +54,37 @@ pub fn router(service: Arc<Service>) -> Router {
         .layer(TraceLayer::new_for_http())
 }
 
-/// Binds to `addr` and serves until Ctrl-C or SIGTERM.
-pub async fn serve(addr: SocketAddr) -> anyhow::Result<()> {
-    let service = Arc::new(Service::new(Arc::new(SystemClock)));
+/// File name of the metadata database inside `--data-dir`.
+pub const METADATA_FILE: &str = "metadata.sqlite3";
+
+/// Opens the metadata store: SQLite inside `data_dir` when one is given (so
+/// objects survive restarts), otherwise in memory.
+///
+/// # Errors
+/// When the directory cannot be created or the database cannot be opened.
+pub fn open_catalog(
+    data_dir: Option<&std::path::Path>,
+) -> anyhow::Result<Arc<dyn snowmock_catalog::MetadataStore>> {
+    Ok(match data_dir {
+        Some(dir) => {
+            std::fs::create_dir_all(dir)?;
+            let path = dir.join(METADATA_FILE);
+            tracing::info!(path = %path.display(), "using persistent metadata store");
+            Arc::new(
+                snowmock_catalog::SqliteStore::open(&path).map_err(|e| anyhow::anyhow!("{e}"))?,
+            )
+        }
+        None => Arc::new(snowmock_catalog::MemoryStore::default()),
+    })
+}
+
+/// Binds to `addr` and serves until Ctrl-C or SIGTERM. Metadata lives in
+/// `data_dir` when given, otherwise in memory.
+pub async fn serve(addr: SocketAddr, data_dir: Option<&std::path::Path>) -> anyhow::Result<()> {
+    let service = Arc::new(Service::with_catalog(
+        Arc::new(SystemClock),
+        open_catalog(data_dir)?,
+    ));
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!(address = %listener.local_addr()?, version = VERSION, "snowmock listening");
     axum::serve(listener, router(service))
@@ -139,7 +167,8 @@ mod tests {
         )
         .await;
         assert_eq!(res["success"], true, "{res}");
-        assert_eq!(res["data"]["sessionInfo"]["databaseName"], "ANALYTICS");
+        // ANALYTICS does not exist yet, so like Snowflake there is no current database.
+        assert_eq!(res["data"]["sessionInfo"]["databaseName"], Value::Null);
         res["data"]["token"].as_str().unwrap().to_string()
     }
 
@@ -173,7 +202,6 @@ mod tests {
         assert_eq!(res["data"]["rowtype"][0]["type"], "fixed");
         assert_eq!(res["data"]["rowtype"][0]["name"], "1");
         assert_eq!(res["data"]["statementTypeId"], 4096);
-        assert_eq!(res["data"]["finalDatabaseName"], "ANALYTICS");
         assert_eq!(res["data"]["sendResultTime"], 1_700_000_000_000_i64);
 
         let res = call(&app, "/session/heartbeat", Some(&token), None).await;
@@ -207,6 +235,51 @@ mod tests {
         assert_eq!(res["code"], "SNOWMOCK-0001");
         assert_eq!(res["data"]["sqlState"], "0A000");
         assert!(res["data"]["queryId"].is_string());
+    }
+
+    async fn sql(app: &Router, token: &str, text: &str) -> Value {
+        let res = call(
+            app,
+            "/queries/v1/query-request",
+            Some(token),
+            Some(json!({"sqlText": text})),
+        )
+        .await;
+        assert_eq!(res["success"], true, "{text}: {res}");
+        res
+    }
+
+    #[tokio::test]
+    async fn ddl_and_show_on_the_wire() {
+        let app = app();
+        let token = login(&app).await;
+        let res = sql(&app, &token, "create database analytics").await;
+        assert_eq!(res["data"]["statementTypeId"], 0x6000);
+        assert_eq!(res["data"]["rowtype"][0]["name"], "status");
+        assert_eq!(
+            res["data"]["rowset"],
+            json!([["Database ANALYTICS successfully created."]])
+        );
+        assert_eq!(res["data"]["finalDatabaseName"], "ANALYTICS");
+        assert_eq!(res["data"]["finalSchemaName"], "PUBLIC");
+
+        let res = sql(&app, &token, "show databases").await;
+        assert_eq!(res["data"]["statementTypeId"], 0x1000);
+        assert_eq!(res["data"]["rowtype"][0]["name"], "created_on");
+        assert_eq!(res["data"]["rowtype"][0]["type"], "timestamp_ltz");
+        assert_eq!(res["data"]["rowtype"][0]["scale"], 3);
+        // Seconds since the epoch with milliseconds (the test clock's start).
+        assert_eq!(res["data"]["rowset"][0][0], "1700000000.000");
+        assert_eq!(res["data"]["rowset"][0][1], "ANALYTICS");
+    }
+
+    #[test]
+    fn data_dir_selects_a_persistent_store() {
+        let dir = std::env::temp_dir().join(format!("snowmock-test-{}", std::process::id()));
+        let store = open_catalog(Some(&dir)).unwrap();
+        assert!(dir.join(METADATA_FILE).exists());
+        drop(store);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[tokio::test]

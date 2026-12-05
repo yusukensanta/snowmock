@@ -1,0 +1,19 @@
+# Golden output columns of SHOW SCHEMAS.
+# Column names and order come from Snowflake's documentation; types are snowmock's
+# best knowledge. `verified: false` until compared with recorded output (#36).
+command: SHOW SCHEMAS
+source: https://docs.snowflake.com/en/sql-reference/sql/show-schemas
+verified: false
+note: With HISTORY, Snowflake adds dropped_on before owner_role_type (HISTORY is not supported yet).
+columns:
+  - { name: created_on, type: "TIMESTAMP_LTZ(3)" }
+  - { name: name, type: "VARCHAR(16777216)" }
+  - { name: is_default, type: "VARCHAR(16777216)" }
+  - { name: is_current, type: "VARCHAR(16777216)" }
+  - { name: database_name, type: "VARCHAR(16777216)" }
+  - { name: owner, type: "VARCHAR(16777216)" }
+  - { name: comment, type: "VARCHAR(16777216)" }
+  - { name: options, type: "VARCHAR(16777216)" }
+  - { name: retention_time, type: "VARCHAR(16777216)" }
+  - { name: owner_role_type, type: "VARCHAR(16777216)" }
+  - { name: object_visibility, type: "VARCHAR(16777216)" }

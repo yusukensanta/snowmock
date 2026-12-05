@@ -1,0 +1,58 @@
+# Catalog: databases, schemas and tables
+
+## How Snowflake does it
+
+Snowflake keeps object metadata (databases, schemas, tables and their columns) in the cloud services layer, in a transactional key-value store (FoundationDB). DDL, `USE`, `SHOW` and `DESCRIBE` only touch that metadata, so they run without a warehouse and return straight away.
+
+Behaviour that clients notice:
+
+- Unquoted identifiers are stored upper-case; double-quoted ones keep their exact case.
+- A new database gets a `PUBLIC` schema, and `CREATE DATABASE` / `CREATE SCHEMA` make the new object the session's current one.
+- DDL returns a single `status` column with a sentence such as `Table ORDERS successfully created.`
+- `IF NOT EXISTS` and `IF EXISTS` turn the "already exists" (002002) and "does not exist" (002003) errors into status messages.
+- An unqualified name needs a current database (and, for tables, a current schema). Without one the statement fails with error 090105 or 090106.
+- `SHOW` commands return fixed column lists. Snowflake adds columns over time, so snowmock keeps the expected lists in `registry/schemas/` and tests against them.
+
+References: [CREATE DATABASE](https://docs.snowflake.com/en/sql-reference/sql/create-database), [CREATE TABLE](https://docs.snowflake.com/en/sql-reference/sql/create-table), [USE DATABASE](https://docs.snowflake.com/en/sql-reference/sql/use-database), [SHOW TABLES](https://docs.snowflake.com/en/sql-reference/sql/show-tables), [DESCRIBE TABLE](https://docs.snowflake.com/en/sql-reference/sql/desc-table), [Identifier requirements](https://docs.snowflake.com/en/sql-reference/identifiers-syntax).
+
+## How snowmock does it
+
+1. **Compile (`snowmock-sql`).** `compile` parses the SQL with sqlparser's `SnowflakeDialect`.
+   - `ddl.rs` and `show.rs` turn the AST into `Compiled::CreateTable`, `Compiled::ShowTables` and so on.
+   - Names are canonicalised in `names.rs`. Each part is upper-cased unless it was quoted.
+   - Type names map to `SfType` in `types.rs`. For example, `INT` becomes `NUMBER(38,0)` and `STRING` becomes `VARCHAR(16777216)`. An unknown type raises error 002040.
+   - This crate is pure. It resolves nothing against the session or the store.
+2. **Resolve and execute (`snowmock-service`, `catalog_exec.rs`).** `CatalogExec` resolves partial names against the session context, calls the store and applies the context side effects. It builds the status messages and errors.
+3. **Store (`snowmock-catalog`).** Everything goes through the `MetadataStore` trait.
+   - `MemoryStore` is the default.
+   - `SqliteStore` is used when `--data-dir` is set. It writes `metadata.sqlite3` with foreign keys and `ON DELETE CASCADE`, so dropping a database drops its schemas and tables.
+   - Column definitions are stored as JSON, with each type in its `DESCRIBE` text form.
+   - Both stores pass the same conformance suite in `lib.rs`.
+4. **SHOW / DESCRIBE rows (`snowmock-catalog::show`).**
+   - The column lists in `show.rs` are checked against `registry/schemas/*.yaml` by golden tests.
+   - `created_on` is `TIMESTAMP_LTZ(3)`. On the wire it goes out as epoch seconds with milliseconds, and drivers turn it into a date value.
+   - `LIKE` is case-insensitive and `STARTS WITH` is case-sensitive, as in Snowflake.
+5. **Wire (`snowmock-server`).** DDL responses use `statementTypeId` `0x6000`; SHOW and DESCRIBE use `0x1000`.
+
+## Differences
+
+- There is no RBAC yet. Owners are the current role, and `USE ROLE` and `USE WAREHOUSE` accept any name.
+- Temporary tables are stored like permanent ones: they are neither session-scoped nor dropped at logout.
+- `SHOW ... HISTORY`, `CLONE`, `CREATE TABLE ... AS SELECT`/`LIKE`, check constraints, and most `ALTER TABLE` actions other than add column, drop column and rename are not supported (`SNOWMOCK-0001`).
+- An unqualified target of `ALTER TABLE ... RENAME TO` stays in the table's own schema.
+- Dropping the session's current database leaves the session context unchanged. Later statements fail with "does not exist".
+- `SHOW` reports `rows` and `bytes` as 0, because there is no data yet. Retention, clustering and search-optimization columns show defaults.
+- The following have not yet been checked against recorded traffic: error codes for a duplicate column in `ALTER TABLE ADD COLUMN`, the `statementTypeId` for `USE`/`SHOW`, and the `SHOW` column lists (`verified: false` in `registry/schemas/`). That check is tracked in #36.
+- No conformance cases exist yet, so these features are L2 rather than L3.
+
+## Try it
+
+```sql
+CREATE DATABASE shop;                      -- also creates SHOP.PUBLIC and makes it current
+CREATE SCHEMA raw;                         -- SHOP.RAW becomes current
+CREATE TABLE orders (id INT PRIMARY KEY, note STRING COMMENT 'free text');
+DESCRIBE TABLE orders;
+SHOW TABLES LIKE 'ord%';
+ALTER TABLE orders ADD COLUMN amount NUMBER(10,2);
+DROP TABLE IF EXISTS orders;
+```
