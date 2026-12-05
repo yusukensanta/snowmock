@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.6.0](https://github.com/yusukensanta/snowmock/compare/v0.5.0...v0.6.0) (2026-12-05)
+
+
+### Features
+
+* **catalog:** warehouses, roles and users at L2 ([#51](https://github.com/yusukensanta/snowmock/issues/51)) ([fe854b6](https://github.com/yusukensanta/snowmock/commit/fe854b6414c8287de4404caa505add338b268315))
+* **service:** SHOW PARAMETERS and Terraform e2e for warehouse, role and user ([#55](https://github.com/yusukensanta/snowmock/issues/55)) ([41fa41a](https://github.com/yusukensanta/snowmock/commit/41fa41acf23c6a0120a46ae34ee5c459c546e3ec))
+
 ## [0.5.0](https://github.com/yusukensanta/snowmock/compare/v0.4.0...v0.5.0) (2026-12-05)
 
 
