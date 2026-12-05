@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.0](https://github.com/yusukensanta/snowmock/compare/v0.2.0...v0.3.0) (2026-12-05)
+
+
+### Features
+
+* **service:** sessions and query endpoints; Node driver runs SELECT 1 ([#39](https://github.com/yusukensanta/snowmock/issues/39)) ([ed07396](https://github.com/yusukensanta/snowmock/commit/ed07396e892777e209515669f567d5a3cadcc9f8)), closes [#17](https://github.com/yusukensanta/snowmock/issues/17)
+
 ## [0.2.0](https://github.com/yusukensanta/snowmock/compare/v0.1.1...v0.2.0) (2026-12-05)
 
 
