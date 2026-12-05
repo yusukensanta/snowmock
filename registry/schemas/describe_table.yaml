@@ -1,0 +1,20 @@
+# Golden output columns of DESCRIBE TABLE (TYPE = COLUMNS).
+# Column names and order come from Snowflake's documentation; types are snowmock's
+# best knowledge. `verified: false` until compared with recorded output (#36).
+command: DESCRIBE TABLE (TYPE = COLUMNS)
+source: https://docs.snowflake.com/en/sql-reference/sql/desc-table
+verified: false
+columns:
+  - { name: name, type: "VARCHAR(16777216)" }
+  - { name: type, type: "VARCHAR(16777216)" }
+  - { name: kind, type: "VARCHAR(16777216)" }
+  - { name: "null?", type: "VARCHAR(16777216)" }
+  - { name: default, type: "VARCHAR(16777216)" }
+  - { name: "primary key", type: "VARCHAR(16777216)" }
+  - { name: "unique key", type: "VARCHAR(16777216)" }
+  - { name: check, type: "VARCHAR(16777216)" }
+  - { name: expression, type: "VARCHAR(16777216)" }
+  - { name: comment, type: "VARCHAR(16777216)" }
+  - { name: "policy name", type: "VARCHAR(16777216)" }
+  - { name: "privacy domain", type: "VARCHAR(16777216)" }
+  - { name: schema_evolution_record, type: "VARCHAR(16777216)" }

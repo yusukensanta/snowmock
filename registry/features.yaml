@@ -11,20 +11,107 @@
 - id: sql.create_database
   kind: command
   docs: https://docs.snowflake.com/en/sql-reference/sql/create-database
-  level: L0
-  crate: null
+  level: L2
+  crate: snowmock-service
+  internals_note: docs/internals/catalog.md
 
 - id: sql.create_schema
   kind: command
   docs: https://docs.snowflake.com/en/sql-reference/sql/create-schema
-  level: L0
-  crate: null
+  level: L2
+  crate: snowmock-service
+  internals_note: docs/internals/catalog.md
 
 - id: sql.create_table
   kind: command
   docs: https://docs.snowflake.com/en/sql-reference/sql/create-table
-  level: L0
-  crate: null
+  level: L2
+  crate: snowmock-service
+  internals_note: docs/internals/catalog.md
+
+- id: sql.drop_database
+  kind: command
+  docs: https://docs.snowflake.com/en/sql-reference/sql/drop-database
+  level: L2
+  crate: snowmock-service
+  internals_note: docs/internals/catalog.md
+
+- id: sql.drop_schema
+  kind: command
+  docs: https://docs.snowflake.com/en/sql-reference/sql/drop-schema
+  level: L2
+  crate: snowmock-service
+  internals_note: docs/internals/catalog.md
+
+- id: sql.drop_table
+  kind: command
+  docs: https://docs.snowflake.com/en/sql-reference/sql/drop-table
+  level: L2
+  crate: snowmock-service
+  internals_note: docs/internals/catalog.md
+
+- id: sql.alter_table
+  kind: command
+  docs: https://docs.snowflake.com/en/sql-reference/sql/alter-table
+  level: L2
+  crate: snowmock-service
+  internals_note: docs/internals/catalog.md
+
+- id: sql.use_database
+  kind: command
+  docs: https://docs.snowflake.com/en/sql-reference/sql/use-database
+  level: L2
+  crate: snowmock-service
+  internals_note: docs/internals/catalog.md
+
+- id: sql.use_schema
+  kind: command
+  docs: https://docs.snowflake.com/en/sql-reference/sql/use-schema
+  level: L2
+  crate: snowmock-service
+  internals_note: docs/internals/catalog.md
+
+- id: sql.use_role
+  kind: command
+  docs: https://docs.snowflake.com/en/sql-reference/sql/use-role
+  level: L1
+  crate: snowmock-service
+  internals_note: docs/internals/catalog.md
+
+- id: sql.use_warehouse
+  kind: command
+  docs: https://docs.snowflake.com/en/sql-reference/sql/use-warehouse
+  level: L1
+  crate: snowmock-service
+  internals_note: docs/internals/catalog.md
+
+- id: sql.show_databases
+  kind: command
+  docs: https://docs.snowflake.com/en/sql-reference/sql/show-databases
+  level: L2
+  crate: snowmock-service
+  internals_note: docs/internals/catalog.md
+
+- id: sql.show_schemas
+  kind: command
+  docs: https://docs.snowflake.com/en/sql-reference/sql/show-schemas
+  level: L2
+  crate: snowmock-service
+  internals_note: docs/internals/catalog.md
+
+- id: sql.show_tables
+  kind: command
+  docs: https://docs.snowflake.com/en/sql-reference/sql/show-tables
+  level: L2
+  crate: snowmock-service
+  internals_note: docs/internals/catalog.md
+
+- id: sql.desc_table
+  kind: command
+  docs: https://docs.snowflake.com/en/sql-reference/sql/desc-table
+  level: L2
+  crate: snowmock-service
+  internals_note: docs/internals/catalog.md
 
 - id: sql.select
   kind: command

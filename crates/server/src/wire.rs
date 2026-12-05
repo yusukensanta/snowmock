@@ -3,7 +3,7 @@
 use snowmock_core::{SfType, Value};
 use snowmock_protocol::login::SessionInfo;
 use snowmock_protocol::query::{QueryResponseData, statement_type};
-use snowmock_protocol::{ColumnMeta, NameValue, encode};
+use snowmock_protocol::{ColumnMeta, NameValue, SfTypeName, encode};
 use snowmock_service::{Column, QueryOutcome, SessionContext, StatementKind};
 
 /// Session parameters reported to clients. Drivers use `TIMEZONE` to decode
@@ -30,18 +30,41 @@ fn column_meta(col: &Column) -> ColumnMeta {
         SfType::Number { precision, scale } => ColumnMeta::fixed(&col.name, precision, scale),
         SfType::Float => ColumnMeta::real(&col.name),
         SfType::Varchar { length } => ColumnMeta::text(&col.name, length),
+        SfType::Binary { length } => ColumnMeta::binary(&col.name, length),
         SfType::Boolean => ColumnMeta::boolean(&col.name),
+        SfType::Date => ColumnMeta::date(&col.name),
+        SfType::Time { scale } => ColumnMeta::time(&col.name, scale),
+        SfType::TimestampNtz { scale } => {
+            ColumnMeta::timestamp(&col.name, SfTypeName::TimestampNtz, scale)
+        }
+        SfType::TimestampLtz { scale } => {
+            ColumnMeta::timestamp(&col.name, SfTypeName::TimestampLtz, scale)
+        }
+        SfType::TimestampTz { scale } => {
+            ColumnMeta::timestamp(&col.name, SfTypeName::TimestampTz, scale)
+        }
+        SfType::Variant => ColumnMeta::semi_structured(&col.name, SfTypeName::Variant),
+        SfType::Object => ColumnMeta::semi_structured(&col.name, SfTypeName::Object),
+        SfType::Array => ColumnMeta::semi_structured(&col.name, SfTypeName::Array),
     };
     if col.nullable { meta } else { meta.not_null() }
 }
 
-fn encode_value(value: &Value) -> Option<String> {
+/// Encodes one value for a column of type `ty`.
+fn encode_value(ty: SfType, value: &Value) -> Option<String> {
     match value {
         Value::Null => None,
         Value::Number { unscaled, scale } => Some(encode::fixed(*unscaled, *scale)),
         Value::Float(f) => Some(encode::real(*f)),
         Value::Text(s) => Some(s.clone()),
         Value::Boolean(b) => Some(encode::boolean(*b)),
+        Value::TimestampLtz(nanos) => {
+            let scale = match ty {
+                SfType::TimestampLtz { scale } => scale,
+                _ => 9,
+            };
+            Some(encode::timestamp(*nanos, scale))
+        }
     }
 }
 
@@ -49,13 +72,19 @@ fn encode_value(value: &Value) -> Option<String> {
 pub(crate) fn query_response(out: &QueryOutcome) -> QueryResponseData {
     let statement_type_id = match out.kind {
         StatementKind::Select => statement_type::SELECT,
+        StatementKind::Ddl => statement_type::DDL,
     };
     let mut data = QueryResponseData::json(
         out.query_id.clone(),
         out.columns.iter().map(column_meta).collect(),
         out.rows
             .iter()
-            .map(|row| row.iter().map(encode_value).collect())
+            .map(|row| {
+                row.iter()
+                    .zip(&out.columns)
+                    .map(|(v, c)| encode_value(c.ty, v))
+                    .collect()
+            })
             .collect(),
         statement_type_id,
         session_info(&out.context),
@@ -72,15 +101,30 @@ mod tests {
     #[test]
     fn values_encode_by_type() {
         assert_eq!(
-            encode_value(&Value::Number {
-                unscaled: 1250,
-                scale: 2
-            })
+            encode_value(
+                SfType::TEXT,
+                &Value::Number {
+                    unscaled: 1250,
+                    scale: 2
+                }
+            )
             .as_deref(),
             Some("12.50")
         );
-        assert_eq!(encode_value(&Value::Boolean(true)).as_deref(), Some("1"));
-        assert_eq!(encode_value(&Value::Null), None);
+        assert_eq!(
+            encode_value(SfType::TEXT, &Value::Boolean(true)).as_deref(),
+            Some("1")
+        );
+        assert_eq!(encode_value(SfType::TEXT, &Value::Null), None);
+        // SHOW's created_on is TIMESTAMP_LTZ(3): seconds with three decimals.
+        assert_eq!(
+            encode_value(
+                SfType::TimestampLtz { scale: 3 },
+                &Value::TimestampLtz(1_700_000_000_123_456_789)
+            )
+            .as_deref(),
+            Some("1700000000.123")
+        );
     }
 
     #[test]

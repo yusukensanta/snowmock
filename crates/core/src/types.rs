@@ -1,11 +1,19 @@
 //! Snowflake's logical data types.
 //!
-//! Only the types that M1 needs are modelled so far; the rest arrive with the
-//! storage and SQL milestones. Every crate describes columns with [`SfType`],
-//! and the interface layer maps it to whatever the client speaks.
+//! Every crate describes columns with [`SfType`]; the interface layer maps it
+//! to what the client speaks, and `Display` prints it the way `DESCRIBE TABLE`
+//! does (`NUMBER(38,0)`, `VARCHAR(16777216)`, `TIMESTAMP_NTZ(9)`).
+
+use std::fmt;
 
 /// The largest precision a Snowflake NUMBER can have.
 pub const MAX_NUMBER_PRECISION: u8 = 38;
+/// Length of a VARCHAR declared without one (16 MiB characters).
+pub const MAX_VARCHAR_LENGTH: u32 = 16_777_216;
+/// Length of a BINARY declared without one (8 MiB bytes).
+pub const MAX_BINARY_LENGTH: u32 = 8_388_608;
+/// Fractional-second digits when TIME or TIMESTAMP is declared without a scale.
+pub const DEFAULT_TIME_SCALE: u8 = 9;
 
 /// A Snowflake column type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -24,8 +32,41 @@ pub enum SfType {
         /// Maximum length in characters.
         length: u32,
     },
+    /// `BINARY(length)`; length is in bytes.
+    Binary {
+        /// Maximum length in bytes.
+        length: u32,
+    },
     /// `BOOLEAN`.
     Boolean,
+    /// `DATE`.
+    Date,
+    /// `TIME(scale)`.
+    Time {
+        /// Fractional-second digits (0..=9).
+        scale: u8,
+    },
+    /// `TIMESTAMP_NTZ(scale)`: wall-clock time, no time zone.
+    TimestampNtz {
+        /// Fractional-second digits (0..=9).
+        scale: u8,
+    },
+    /// `TIMESTAMP_LTZ(scale)`: an instant, shown in the session time zone.
+    TimestampLtz {
+        /// Fractional-second digits (0..=9).
+        scale: u8,
+    },
+    /// `TIMESTAMP_TZ(scale)`: an instant with its own offset.
+    TimestampTz {
+        /// Fractional-second digits (0..=9).
+        scale: u8,
+    },
+    /// `VARIANT`.
+    Variant,
+    /// `OBJECT`.
+    Object,
+    /// `ARRAY`.
+    Array,
 }
 
 impl SfType {
@@ -34,4 +75,123 @@ impl SfType {
         precision: MAX_NUMBER_PRECISION,
         scale: 0,
     };
+    /// `VARCHAR(16777216)`, the type of an unbounded string.
+    pub const TEXT: Self = Self::Varchar {
+        length: MAX_VARCHAR_LENGTH,
+    };
+}
+
+impl fmt::Display for SfType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Number { precision, scale } => write!(f, "NUMBER({precision},{scale})"),
+            Self::Float => f.write_str("FLOAT"),
+            Self::Varchar { length } => write!(f, "VARCHAR({length})"),
+            Self::Binary { length } => write!(f, "BINARY({length})"),
+            Self::Boolean => f.write_str("BOOLEAN"),
+            Self::Date => f.write_str("DATE"),
+            Self::Time { scale } => write!(f, "TIME({scale})"),
+            Self::TimestampNtz { scale } => write!(f, "TIMESTAMP_NTZ({scale})"),
+            Self::TimestampLtz { scale } => write!(f, "TIMESTAMP_LTZ({scale})"),
+            Self::TimestampTz { scale } => write!(f, "TIMESTAMP_TZ({scale})"),
+            Self::Variant => f.write_str("VARIANT"),
+            Self::Object => f.write_str("OBJECT"),
+            Self::Array => f.write_str("ARRAY"),
+        }
+    }
+}
+
+impl std::str::FromStr for SfType {
+    type Err = String;
+
+    /// Parses the form produced by `Display` (used to persist column types).
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let (name, args) = match s.split_once('(') {
+            Some((n, rest)) => (
+                n,
+                rest.strip_suffix(')')
+                    .ok_or_else(|| format!("bad type {s}"))?,
+            ),
+            None => (s, ""),
+        };
+        let nums: Vec<u32> = if args.is_empty() {
+            Vec::new()
+        } else {
+            args.split(',')
+                .map(|a| {
+                    a.trim()
+                        .parse::<u32>()
+                        .map_err(|e| format!("bad type {s}: {e}"))
+                })
+                .collect::<Result<_, _>>()?
+        };
+        let small = |i: usize| -> Result<u8, String> {
+            nums.get(i)
+                .and_then(|n| u8::try_from(*n).ok())
+                .ok_or_else(|| format!("bad type {s}"))
+        };
+        let big = |i: usize| nums.get(i).copied().ok_or_else(|| format!("bad type {s}"));
+        Ok(match name {
+            "NUMBER" => Self::Number {
+                precision: small(0)?,
+                scale: small(1)?,
+            },
+            "FLOAT" => Self::Float,
+            "VARCHAR" => Self::Varchar { length: big(0)? },
+            "BINARY" => Self::Binary { length: big(0)? },
+            "BOOLEAN" => Self::Boolean,
+            "DATE" => Self::Date,
+            "TIME" => Self::Time { scale: small(0)? },
+            "TIMESTAMP_NTZ" => Self::TimestampNtz { scale: small(0)? },
+            "TIMESTAMP_LTZ" => Self::TimestampLtz { scale: small(0)? },
+            "TIMESTAMP_TZ" => Self::TimestampTz { scale: small(0)? },
+            "VARIANT" => Self::Variant,
+            "OBJECT" => Self::Object,
+            "ARRAY" => Self::Array,
+            _ => return Err(format!("unknown type {s}")),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn parses_what_it_displays() {
+        for t in [
+            SfType::INTEGER,
+            SfType::Number {
+                precision: 10,
+                scale: 2,
+            },
+            SfType::Float,
+            SfType::TEXT,
+            SfType::Binary { length: 16 },
+            SfType::Boolean,
+            SfType::Date,
+            SfType::Time { scale: 3 },
+            SfType::TimestampNtz { scale: 9 },
+            SfType::TimestampLtz { scale: 6 },
+            SfType::TimestampTz { scale: 0 },
+            SfType::Variant,
+            SfType::Object,
+            SfType::Array,
+        ] {
+            assert_eq!(t.to_string().parse::<SfType>().unwrap(), t);
+        }
+        assert!("NOPE".parse::<SfType>().is_err());
+    }
+
+    #[test]
+    fn displays_like_describe_table() {
+        assert_eq!(SfType::INTEGER.to_string(), "NUMBER(38,0)");
+        assert_eq!(SfType::TEXT.to_string(), "VARCHAR(16777216)");
+        assert_eq!(
+            SfType::TimestampNtz { scale: 9 }.to_string(),
+            "TIMESTAMP_NTZ(9)"
+        );
+        assert_eq!(SfType::Variant.to_string(), "VARIANT");
+    }
 }

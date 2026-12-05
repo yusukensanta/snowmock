@@ -43,6 +43,6 @@ async fn main() -> anyhow::Result<ExitCode> {
         LogFormat::Pretty => tracing_subscriber::fmt().with_env_filter(filter).init(),
     }
 
-    snowmock_server::serve(config.addr()).await?;
+    snowmock_server::serve(config.addr(), config.data_dir.as_deref()).await?;
     Ok(ExitCode::SUCCESS)
 }

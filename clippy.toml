@@ -4,3 +4,5 @@ disallowed-methods = [
   { path = "std::time::SystemTime::now", reason = "use snowmock_core::Clock" },
   { path = "std::time::Instant::now", reason = "use snowmock_core::Clock" },
 ]
+# Product names allowed in doc comments without backticks (".." keeps clippy's defaults).
+doc-valid-idents = ["SQLite", "FoundationDB", "DataFusion", ".."]

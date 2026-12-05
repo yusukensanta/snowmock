@@ -7,15 +7,15 @@
 //! Like Snowflake's cloud services layer, the service runs metadata-only work
 //! itself; queries that need data will be handed to a warehouse from M2 on.
 
+mod catalog_exec;
+
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
+use snowmock_catalog::{MemoryStore, MetadataStore};
 use snowmock_core::{Clock, Ident, SfError, SfResult, SfType, Timestamp, Value};
 use snowmock_sql::{Compiled, ConstExpr, ContextFunction};
-
-/// Length Snowflake reports for a VARCHAR with no declared length.
-const MAX_VARCHAR: u32 = 16_777_216;
 
 /// Who is logging in. snowmock accepts any password: it is a test tool, not a
 /// security boundary (see SECURITY.md).
@@ -92,8 +92,10 @@ pub struct Column {
 /// What kind of statement ran; clients use it to tell queries from DML/DDL.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StatementKind {
-    /// A row-returning query.
+    /// A row-returning query (including SHOW and DESCRIBE).
     Select,
+    /// DDL and session commands (CREATE, DROP, ALTER, USE).
+    Ddl,
 }
 
 /// Result of a successful statement.
@@ -144,16 +146,24 @@ fn gone_session() -> SfError {
 #[derive(Debug)]
 pub struct Service {
     clock: Arc<dyn Clock>,
+    catalog: Arc<dyn MetadataStore>,
     sessions: RwLock<HashMap<String, Arc<Mutex<Session>>>>,
     next_session_id: AtomicU64,
 }
 
 impl Service {
-    /// Creates a service that reads time from `clock`.
+    /// Creates a service that reads time from `clock` and keeps metadata in memory.
     #[must_use]
     pub fn new(clock: Arc<dyn Clock>) -> Self {
+        Self::with_catalog(clock, Arc::new(MemoryStore::default()))
+    }
+
+    /// Creates a service with the given metadata store.
+    #[must_use]
+    pub fn with_catalog(clock: Arc<dyn Clock>, catalog: Arc<dyn MetadataStore>) -> Self {
         Self {
             clock,
+            catalog,
             sessions: RwLock::new(HashMap::new()),
             next_session_id: AtomicU64::new(1),
         }
@@ -184,12 +194,22 @@ impl Service {
                 .filter(|n| !n.is_empty())
                 .map(|n| Ident::normalize(n).as_str().to_string())
         };
+        // Like Snowflake, a requested database or schema that does not exist is
+        // silently ignored: the session simply has no current one.
+        let database = canonical(&requested.database)
+            .map(|db| self.catalog.database(&db).map(|found| found.map(|_| db)))
+            .transpose()?
+            .flatten();
+        let schema = match (&database, canonical(&requested.schema)) {
+            (Some(db), Some(schema)) => self.catalog.schema(db, &schema)?.map(|_| schema),
+            (Some(db), None) => self.catalog.schema(db, "PUBLIC")?.map(|s| s.name),
+            (None, _) => None,
+        };
         let context = SessionContext {
             role: canonical(&requested.role).unwrap_or_else(|| "PUBLIC".to_string()),
             warehouse: canonical(&requested.warehouse),
-            database: canonical(&requested.database),
-            // A schema only makes sense inside a database.
-            schema: canonical(&requested.database).and(canonical(&requested.schema)),
+            database,
+            schema,
         };
         let session = Session {
             id: self.next_session_id.fetch_add(1, Ordering::Relaxed),
@@ -271,7 +291,11 @@ impl Service {
             error,
             query_id: Some(query_id.clone()),
         })?;
-        match compiled {
+        let with_id = |error: SfError| QueryError {
+            error,
+            query_id: Some(query_id.clone()),
+        };
+        let (kind, columns, rows) = match compiled {
             Compiled::ConstSelect(items) => {
                 let mut columns = Vec::with_capacity(items.len());
                 let mut row = Vec::with_capacity(items.len());
@@ -280,9 +304,7 @@ impl Service {
                         ConstExpr::Literal(v) => v,
                         ConstExpr::Context(f) => context_value(&s, f),
                     };
-                    let ty = value.literal_type().unwrap_or(SfType::Varchar {
-                        length: MAX_VARCHAR,
-                    });
+                    let ty = value.literal_type().unwrap_or(SfType::TEXT);
                     columns.push(Column {
                         name: item.name,
                         ty,
@@ -290,16 +312,27 @@ impl Service {
                     });
                     row.push(value);
                 }
-                Ok(QueryOutcome {
-                    query_id,
-                    kind: StatementKind::Select,
-                    columns,
-                    rows: vec![row],
-                    context: s.context.clone(),
-                    finished_at: self.clock.now(),
-                })
+                (StatementKind::Select, columns, vec![row])
             }
-        }
+            other => {
+                let out = catalog_exec::CatalogExec {
+                    store: self.catalog.as_ref(),
+                    context: &mut s.context,
+                    now: self.clock.now(),
+                }
+                .run(other)
+                .map_err(with_id)?;
+                (out.kind, out.columns, out.rows)
+            }
+        };
+        Ok(QueryOutcome {
+            query_id,
+            kind,
+            columns,
+            rows,
+            context: s.context.clone(),
+            finished_at: self.clock.now(),
+        })
     }
 }
 
@@ -338,6 +371,51 @@ mod tests {
         ))))
     }
 
+    /// A service where ANALYTICS."Raw" exists, so the default login sees it.
+    fn seeded() -> Service {
+        let svc = service();
+        let token = svc
+            .login(
+                &Credentials {
+                    account: None,
+                    user: Some("setup".into()),
+                },
+                &RequestedContext::default(),
+            )
+            .unwrap()
+            .session_token;
+        for sql in ["create database analytics", "create schema \"Raw\""] {
+            svc.execute(&token, sql).unwrap();
+        }
+        svc.close(&token).unwrap();
+        svc
+    }
+
+    fn run(svc: &Service, token: &str, sql: &str) -> QueryOutcome {
+        svc.execute(token, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {}", e.error))
+    }
+
+    fn status(svc: &Service, token: &str, sql: &str) -> String {
+        let out = run(svc, token, sql);
+        assert_eq!(out.kind, StatementKind::Ddl, "{sql}");
+        match &out.rows[0][0] {
+            Value::Text(t) => t.clone(),
+            other => panic!("{sql}: status is {other:?}"),
+        }
+    }
+
+    fn texts(out: &QueryOutcome, column: &str) -> Vec<String> {
+        let i = out.columns.iter().position(|c| c.name == column).unwrap();
+        out.rows
+            .iter()
+            .map(|r| match &r[i] {
+                Value::Text(t) => t.clone(),
+                other => format!("{other:?}"),
+            })
+            .collect()
+    }
+
     fn login(svc: &Service) -> LoginOutcome {
         svc.login(
             &Credentials {
@@ -355,7 +433,7 @@ mod tests {
 
     #[test]
     fn login_normalises_names_and_defaults_the_role() {
-        let svc = service();
+        let svc = seeded();
         let out = login(&svc);
         assert_eq!(out.user, "ALICE");
         assert_eq!(out.context.role, "PUBLIC");
@@ -363,6 +441,149 @@ mod tests {
         assert_eq!(out.context.schema.as_deref(), Some("Raw"));
         assert_ne!(out.session_token, out.master_token);
         assert_eq!(svc.open_sessions(), 1);
+    }
+
+    #[test]
+    fn login_ignores_a_database_that_does_not_exist() {
+        let out = login(&service());
+        assert_eq!(out.context.database, None);
+        assert_eq!(out.context.schema, None);
+    }
+
+    #[test]
+    fn ddl_round_trip_with_context_side_effects() {
+        let svc = service();
+        let token = login(&svc).session_token;
+        assert_eq!(
+            svc.execute(&token, "create table t (id int)")
+                .unwrap_err()
+                .error
+                .code,
+            "090105"
+        );
+        assert_eq!(
+            status(&svc, &token, "create database shop"),
+            "Database SHOP successfully created."
+        );
+        assert_eq!(
+            status(&svc, &token, "create database if not exists shop"),
+            "SHOP already exists, statement succeeded."
+        );
+        assert_eq!(
+            svc.execute(&token, "create database shop")
+                .unwrap_err()
+                .error
+                .code,
+            "002002"
+        );
+        let ctx = run(&svc, &token, "select current_database(), current_schema()");
+        assert_eq!(
+            ctx.rows[0],
+            vec![Value::text("SHOP"), Value::text("PUBLIC")]
+        );
+
+        assert_eq!(
+            status(&svc, &token, "create schema raw"),
+            "Schema RAW successfully created."
+        );
+        assert_eq!(
+            run(&svc, &token, "select current_schema()").rows[0][0],
+            Value::text("RAW")
+        );
+        assert_eq!(
+            status(
+                &svc,
+                &token,
+                "create table orders (id int primary key, note string)"
+            ),
+            "Table ORDERS successfully created."
+        );
+        assert_eq!(
+            status(
+                &svc,
+                &token,
+                "alter table orders add column amount number(10,2)"
+            ),
+            "Statement executed successfully."
+        );
+
+        let desc = run(&svc, &token, "describe table shop.raw.orders");
+        assert_eq!(desc.kind, StatementKind::Select);
+        assert_eq!(texts(&desc, "name"), ["ID", "NOTE", "AMOUNT"]);
+        assert_eq!(
+            texts(&desc, "type"),
+            ["NUMBER(38,0)", "VARCHAR(16777216)", "NUMBER(10,2)"]
+        );
+        assert_eq!(texts(&desc, "null?"), ["N", "Y", "Y"]);
+
+        let tables = run(&svc, &token, "show tables");
+        assert_eq!(texts(&tables, "name"), ["ORDERS"]);
+        assert_eq!(texts(&tables, "owner"), ["PUBLIC"]);
+        let schemas = run(&svc, &token, "show schemas");
+        assert_eq!(
+            texts(&schemas, "name"),
+            ["INFORMATION_SCHEMA", "PUBLIC", "RAW"]
+        );
+
+        assert_eq!(
+            status(&svc, &token, "alter table orders rename to orders_v2"),
+            "Statement executed successfully."
+        );
+        assert_eq!(
+            status(&svc, &token, "drop table orders_v2"),
+            "ORDERS_V2 successfully dropped."
+        );
+        assert_eq!(
+            status(&svc, &token, "drop table if exists orders_v2"),
+            "Drop statement executed successfully (ORDERS_V2 already dropped)."
+        );
+        assert_eq!(
+            svc.execute(&token, "drop table orders_v2")
+                .unwrap_err()
+                .error
+                .code,
+            "002003"
+        );
+    }
+
+    #[test]
+    fn use_switches_context_and_checks_existence() {
+        let svc = seeded();
+        let token = svc
+            .login(
+                &Credentials {
+                    account: None,
+                    user: Some("bob".into()),
+                },
+                &RequestedContext::default(),
+            )
+            .unwrap()
+            .session_token;
+        assert_eq!(
+            svc.execute(&token, "use database nope")
+                .unwrap_err()
+                .error
+                .code,
+            "002003"
+        );
+        status(&svc, &token, "use analytics");
+        let out = run(&svc, &token, "select current_database(), current_schema()");
+        assert_eq!(
+            out.rows[0],
+            vec![Value::text("ANALYTICS"), Value::text("PUBLIC")]
+        );
+        let out = svc.execute(&token, "use schema \"Raw\"").unwrap();
+        assert_eq!(out.context.schema.as_deref(), Some("Raw"));
+        status(&svc, &token, "use role sysadmin");
+        status(&svc, &token, "use warehouse compute_wh");
+        let out = run(&svc, &token, "select current_role(), current_warehouse()");
+        assert_eq!(
+            out.rows[0],
+            vec![Value::text("SYSADMIN"), Value::text("COMPUTE_WH")]
+        );
+        let dbs = run(&svc, &token, "show databases like 'ana%'");
+        assert_eq!(texts(&dbs, "name"), ["ANALYTICS"]);
+        assert_eq!(texts(&dbs, "is_current"), ["Y"]);
     }
 
     #[test]
