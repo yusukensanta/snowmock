@@ -1,0 +1,160 @@
+//! The Snowflake driver endpoints.
+//!
+//! Every endpoint answers HTTP 200 with the `{data, code, message, success}`
+//! envelope, including for SQL errors, because that is what drivers expect.
+//! Request bodies arrive gzip-compressed; the router's decompression layer
+//! takes care of that before these handlers run.
+
+use std::sync::Arc;
+
+use axum::Json;
+use axum::body::Bytes;
+use axum::extract::{Query, State};
+use axum::http::HeaderMap;
+use axum::response::{IntoResponse, Response};
+use serde::Deserialize;
+use snowmock_core::SfError;
+use snowmock_protocol::Envelope;
+use snowmock_protocol::login::{LoginQuery, LoginRequest, LoginResponseData};
+use snowmock_protocol::query::{QueryQuery, QueryRequest};
+use snowmock_service::{Credentials, RequestedContext, Service};
+
+use crate::wire;
+
+/// Shared state for all handlers.
+#[derive(Debug, Clone)]
+pub(crate) struct AppState {
+    pub(crate) service: Arc<Service>,
+}
+
+fn error_response(err: &SfError, query_id: Option<String>) -> Response {
+    Json(Envelope::error(err, query_id)).into_response()
+}
+
+fn parse_body<T: for<'de> Deserialize<'de>>(body: &Bytes) -> Result<T, SfError> {
+    serde_json::from_slice(body)
+        .map_err(|e| SfError::new("390201", "08001", format!("Malformed request body: {e}")))
+}
+
+/// Reads the session token from `Authorization: Snowflake Token="…"`.
+fn session_token(headers: &HeaderMap) -> Result<&str, SfError> {
+    headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Snowflake Token=\""))
+        .and_then(|v| v.strip_suffix('"'))
+        .ok_or_else(|| {
+            SfError::new(
+                "390101",
+                "08001",
+                "Authorization header not found in the request data.",
+            )
+        })
+}
+
+/// `POST /session/v1/login-request`
+pub(crate) async fn login(
+    State(state): State<AppState>,
+    Query(query): Query<LoginQuery>,
+    body: Bytes,
+) -> Response {
+    let req: LoginRequest = match parse_body(&body) {
+        Ok(r) => r,
+        Err(e) => return error_response(&e, None),
+    };
+    tracing::info!(
+        user = req.data.login_name.as_deref().unwrap_or(""),
+        client = req.data.client_app_id.as_deref().unwrap_or(""),
+        version = req.data.client_app_version.as_deref().unwrap_or(""),
+        "login"
+    );
+    let creds = Credentials {
+        account: req.data.account_name.clone(),
+        user: req.data.login_name.clone(),
+    };
+    let requested = RequestedContext {
+        role: query.role_name,
+        warehouse: query.warehouse,
+        database: query.database_name,
+        schema: query.schema_name,
+    };
+    match state.service.login(&creds, &requested) {
+        Ok(out) => Json(Envelope::ok(LoginResponseData::new(
+            out.session_token,
+            out.master_token,
+            out.session_id,
+            &out.user,
+            wire::session_info(&out.context),
+            wire::session_parameters(),
+        )))
+        .into_response(),
+        Err(e) => error_response(&e, None),
+    }
+}
+
+/// `POST /queries/v1/query-request`
+pub(crate) async fn query(
+    State(state): State<AppState>,
+    Query(_query): Query<QueryQuery>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let token = match session_token(&headers) {
+        Ok(t) => t,
+        Err(e) => return error_response(&e, None),
+    };
+    let req: QueryRequest = match parse_body(&body) {
+        Ok(r) => r,
+        Err(e) => return error_response(&e, None),
+    };
+    // Engine-free statements finish in microseconds, so running them on the
+    // async thread is fine; data queries will move to warehouse workers in M2.
+    match state.service.execute(token, &req.sql_text) {
+        Ok(out) => {
+            tracing::info!(query_id = %out.query_id, rows = out.rows.len(), "query ok");
+            Json(Envelope::ok(wire::query_response(&out))).into_response()
+        }
+        Err(e) => {
+            tracing::info!(code = %e.error.code, query_id = ?e.query_id, "query failed");
+            error_response(&e.error, e.query_id)
+        }
+    }
+}
+
+/// `POST /session/heartbeat`
+pub(crate) async fn heartbeat(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    match session_token(&headers).and_then(|t| state.service.heartbeat(t)) {
+        Ok(()) => Json(Envelope::empty_ok()).into_response(),
+        Err(e) => error_response(&e, None),
+    }
+}
+
+/// Query string of `POST /session`.
+#[derive(Debug, Deserialize)]
+pub(crate) struct SessionQuery {
+    #[serde(default)]
+    delete: bool,
+}
+
+/// `POST /session?delete=true` closes the session.
+pub(crate) async fn session(
+    State(state): State<AppState>,
+    Query(q): Query<SessionQuery>,
+    headers: HeaderMap,
+) -> Response {
+    if !q.delete {
+        return error_response(
+            &SfError::not_supported("POST /session without delete=true"),
+            None,
+        );
+    }
+    match session_token(&headers).and_then(|t| state.service.close(t)) {
+        Ok(()) => Json(Envelope::empty_ok()).into_response(),
+        Err(e) => error_response(&e, None),
+    }
+}
+
+/// `POST /telemetry/send`: drivers report client-side telemetry here. Accepted and dropped.
+pub(crate) async fn telemetry() -> Response {
+    Json(Envelope::empty_ok()).into_response()
+}
