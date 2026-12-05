@@ -1,0 +1,41 @@
+#!/usr/bin/env python3
+"""Runs SQL statements against snowmock the way drivers do (gzip JSON over HTTP).
+
+Used by run.sh to change objects *outside* Terraform. Standard library only.
+Usage: sfexec.py <port> <sql> [<sql> ...]
+"""
+
+import gzip
+import json
+import os
+import sys
+import urllib.request
+
+
+def post(port, path, body, token=None):
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{port}{path}",
+        data=gzip.compress(json.dumps(body).encode()),
+        headers={"Content-Type": "application/json", "Content-Encoding": "gzip", "Accept": "application/json"},
+        method="POST",
+    )
+    if token:
+        req.add_header("Authorization", f'Snowflake Token="{token}"')
+    with urllib.request.urlopen(req, timeout=10) as res:
+        out = json.load(res)
+    if not out.get("success"):
+        sys.exit(f"{path}: {out.get('code')} {out.get('message')}")
+    return out["data"]
+
+
+def main():
+    port, statements = sys.argv[1], sys.argv[2:]
+    login = {"data": {"LOGIN_NAME": "sfexec", "PASSWORD": os.environ.get("SNOWFLAKE_PASSWORD", ""), "ACCOUNT_NAME": "E2E"}}
+    token = post(port, "/session/v1/login-request?requestId=1", login)["token"]
+    for i, sql in enumerate(statements, start=2):
+        data = post(port, f"/queries/v1/query-request?requestId={i}", {"sqlText": sql}, token)
+        print(f"ok: {sql} -> {data.get('rowset')}")
+
+
+if __name__ == "__main__":
+    main()

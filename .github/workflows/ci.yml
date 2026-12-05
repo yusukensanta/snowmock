@@ -23,6 +23,7 @@ jobs:
       rust: ${{ steps.filter.outputs.rust }}
       docker: ${{ steps.filter.outputs.docker }}
       node: ${{ steps.filter.outputs.node }}
+      terraform: ${{ steps.filter.outputs.terraform }}
     steps:
       - uses: actions/checkout@v6
       - id: filter
@@ -41,6 +42,8 @@ jobs:
               - '.cargo/**'
             node:
               - 'clients/node/**'
+            terraform:
+              - 'clients/terraform/**'
             docker:
               - 'crates/**'
               - 'Cargo.*'
@@ -133,6 +136,26 @@ jobs:
         working-directory: clients/node
       - run: pnpm test
         working-directory: clients/node
+        env:
+          SNOWMOCK_BIN: ${{ github.workspace }}/target/debug/snowmock
+
+  # The Snowflake Terraform provider (Go driver) against snowmock (#54):
+  # apply, no-drift plan, external-change drift, destroy.
+  e2e-terraform:
+    needs: changes
+    if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.terraform == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - run: cargo build -p snowmock-server --locked
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.16.1
+          terraform_wrapper: false
+      - run: ./run.sh
+        working-directory: clients/terraform
         env:
           SNOWMOCK_BIN: ${{ github.workspace }}/target/debug/snowmock
 

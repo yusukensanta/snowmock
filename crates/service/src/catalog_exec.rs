@@ -7,6 +7,7 @@
 //! new database current).
 
 use snowmock_catalog::object_types::{ObjectType, Scope};
+use snowmock_catalog::parameters::{self, ParamLevel};
 use snowmock_catalog::show::{self, Current, ShowColumn, ShowFilter, ShowResult};
 use snowmock_catalog::typed;
 use snowmock_catalog::{
@@ -14,7 +15,9 @@ use snowmock_catalog::{
     Table, TableKind, already_exists, model::does_not_exist,
 };
 use snowmock_core::{SfError, SfResult, SfType, Timestamp, Value};
-use snowmock_sql::{Compiled, DropKind, ObjName, ObjectAlter, ShowScope, TableChange, UseTarget};
+use snowmock_sql::{
+    Compiled, DropKind, ObjName, ObjectAlter, ParamScope, ShowScope, TableChange, UseTarget,
+};
 
 use crate::{Column, SessionContext, StatementKind};
 
@@ -189,6 +192,7 @@ impl CatalogExec<'_> {
             }
             Compiled::ShowSchemas { scope, filter } => self.show_schemas(scope, &filter),
             Compiled::ShowTables { scope, filter } => self.show_tables(scope, &filter),
+            Compiled::ShowParameters { scope, filter } => self.show_parameters(scope, &filter),
             generic @ (Compiled::CreateObject { .. }
             | Compiled::AlterObject { .. }
             | Compiled::DropObject { .. }
@@ -581,6 +585,44 @@ impl CatalogExec<'_> {
             }
             _ => false,
         }
+    }
+
+    /// `SHOW PARAMETERS`. Values set on a user or warehouse (`CREATE`/`ALTER
+    /// ... SET`) report that level; everything else shows its default, since
+    /// `ALTER ACCOUNT` / `ALTER SESSION SET` are not supported yet.
+    fn show_parameters(&self, scope: ParamScope, filter: &ShowFilter) -> SfResult<Output> {
+        let object = |kind: &str, name: &ObjName| -> SfResult<CatalogObject> {
+            let key = ObjectKey {
+                kind: kind.to_string(),
+                database: None,
+                schema: None,
+                name: name.last().to_string(),
+                signature: String::new(),
+            };
+            let label = if kind == "USER" { "User" } else { "Warehouse" };
+            self.store
+                .object(&key)?
+                .ok_or_else(|| does_not_exist(label, &key.name))
+        };
+        let result = match scope {
+            ParamScope::Session => parameters::show_parameters(ParamLevel::Session, &[], filter),
+            ParamScope::Account => parameters::show_parameters(ParamLevel::Account, &[], filter),
+            // The logged-in user is not a catalog object yet: defaults only.
+            ParamScope::User(None) => parameters::show_parameters(ParamLevel::User, &[], filter),
+            ParamScope::User(Some(name)) => {
+                let user = object("USER", &name)?;
+                parameters::show_parameters(ParamLevel::User, &[("USER", &user.properties)], filter)
+            }
+            ParamScope::Warehouse(name) => {
+                let wh = object("WAREHOUSE", &name)?;
+                parameters::show_parameters(
+                    ParamLevel::Warehouse,
+                    &[("WAREHOUSE", &wh.properties)],
+                    filter,
+                )
+            }
+        };
+        Ok(Output::show(result))
     }
 
     fn current(&self) -> Current<'_> {

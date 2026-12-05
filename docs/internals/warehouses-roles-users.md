@@ -29,6 +29,7 @@ These three types build on the generic object store ([generic-objects.md](generi
 ## Differences
 
 - No compute runs. A `STARTED` warehouse executes nothing, and the cluster and query counters are always 0.
+- `uuid` is a stable id derived from the name and creation time. `resumed_on` is the creation time until the first resume. `resource_constraint` is always set (`STANDARD_GEN_<n>` for standard warehouses), following Snowflake's 2025_07 behaviour change. None of these are NULL, because the Terraform provider scans them into non-null Go values.
 - `SUSPEND` and `RESUME` can be repeated without error. Snowflake rejects suspending a suspended warehouse, and resuming a started one without `IF SUSPENDED`. Those errors aren't modelled yet.
 - Invalid values fail with `SNOWMOCK-0400`. Snowflake's code and wording for these errors haven't been recorded yet (#36).
 - There is no RBAC yet:
@@ -37,7 +38,7 @@ These three types build on the generic object store ([generic-objects.md](generi
   - The logged-in user does not appear in `SHOW USERS`.
 - `USE WAREHOUSE` / `USE ROLE` do not check that the object exists.
 - The last-login, expiry and lock columns are always NULL. The MFA and PAT flags are `false`.
-- `DESCRIBE USER` leaves `description` NULL, so no documentation text is copied. Its column names follow the docs' example output (`property`, `value`, `default`, `description`) rather than the Output section, which disagrees with it.
+- `DESCRIBE USER` leaves `description` empty (not NULL, which Go drivers can't scan), so no documentation text is copied. Its column names follow the docs' example output (`property`, `value`, `default`, `description`) rather than the Output section, which disagrees with it.
 - Unknown properties are kept but not validated, so new Snowflake parameters don't break existing scripts.
 
 ## Try it

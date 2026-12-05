@@ -152,7 +152,7 @@ impl ShowFilter {
                 .is_none_or(|p| name.starts_with(p))
     }
 
-    fn apply<T>(&self, items: Vec<T>, name: impl Fn(&T) -> &str) -> Vec<T> {
+    pub(crate) fn apply<T>(&self, items: Vec<T>, name: impl Fn(&T) -> &str) -> Vec<T> {
         let kept = items.into_iter().filter(|i| self.keeps(name(i)));
         match self.limit {
             Some(n) => kept.take(n).collect(),
@@ -564,6 +564,10 @@ mod tests {
             (
                 typed::DESCRIBE_WAREHOUSE,
                 include_str!("../../../registry/schemas/describe_warehouse.yaml"),
+            ),
+            (
+                crate::parameters::SHOW_PARAMETERS,
+                include_str!("../../../registry/schemas/show_parameters.yaml"),
             ),
         ] {
             assert_matches_golden(columns, yaml);

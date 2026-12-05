@@ -737,6 +737,16 @@ mod tests {
         assert_eq!(col("auto_resume"), "false");
         assert_eq!(col("scaling_policy"), "STANDARD");
         assert_eq!(col("generation"), "1");
+        // Suspended from the start, yet resumed_on is not NULL (Go drivers scan it
+        // into a non-null time; found by the Terraform e2e).
+        let resumed = show
+            .columns
+            .iter()
+            .position(|c| c.name == "resumed_on")
+            .unwrap();
+        assert_ne!(show.rows[0][resumed], Value::Null);
+        assert_eq!(col("resource_constraint"), "STANDARD_GEN_1");
+        assert!(col("uuid").parse::<u64>().is_ok());
         let numbers: Vec<Value> = [
             "auto_suspend",
             "min_cluster_count",
@@ -826,6 +836,65 @@ mod tests {
                 .code,
             "SNOWMOCK-0400"
         );
+    }
+
+    #[test]
+    fn show_parameters_reports_the_level_a_value_was_set_at() {
+        let svc = service();
+        let token = login(&svc).session_token;
+        status(
+            &svc,
+            &token,
+            "create warehouse pw statement_timeout_in_seconds = 60",
+        );
+        let out = run(
+            &svc,
+            &token,
+            "show parameters like 'STATEMENT_%' in warehouse pw",
+        );
+        assert_eq!(
+            texts(&out, "key"),
+            [
+                "STATEMENT_QUEUED_TIMEOUT_IN_SECONDS",
+                "STATEMENT_TIMEOUT_IN_SECONDS"
+            ]
+        );
+        assert_eq!(texts(&out, "value"), ["0", "60"]);
+        assert_eq!(texts(&out, "default"), ["0", "172800"]);
+        assert_eq!(texts(&out, "level"), ["", "WAREHOUSE"]);
+
+        status(
+            &svc,
+            &token,
+            "create user pu timezone = 'Asia/Tokyo' autocommit = FALSE",
+        );
+        let out = run(&svc, &token, "show parameters like 'TIMEZONE' for user pu");
+        assert_eq!(
+            (texts(&out, "value"), texts(&out, "level")),
+            (vec!["Asia/Tokyo".to_string()], vec!["USER".to_string()])
+        );
+        let out = run(&svc, &token, "show parameters like 'AUTOCOMMIT' in user pu");
+        assert_eq!(texts(&out, "value"), ["false"]);
+        status(&svc, &token, "alter user pu unset timezone");
+        let out = run(&svc, &token, "show parameters like 'TIMEZONE' in user pu");
+        assert_eq!(texts(&out, "level"), [""]);
+
+        assert_eq!(
+            svc.execute(&token, "show parameters in warehouse nope")
+                .unwrap_err()
+                .error
+                .code,
+            "002003"
+        );
+        assert_eq!(
+            svc.execute(&token, "alter user pu set lock_timeout = soon")
+                .unwrap_err()
+                .error
+                .code,
+            "SNOWMOCK-0400"
+        );
+        let session = run(&svc, &token, "show parameters");
+        assert!(texts(&session, "key").contains(&"TIMEZONE".to_string()));
     }
 
     #[test]

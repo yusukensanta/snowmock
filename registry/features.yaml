@@ -2248,7 +2248,7 @@
 - { id: 'sql.show_organization_users', kind: command, name: 'SHOW ORGANIZATION USERS', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-organization-users', level: L1, crate: snowmock-catalog }
 - { id: 'sql.show_packages_in_artifact_repository', kind: command, name: 'SHOW PACKAGES IN ARTIFACT REPOSITORY', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-packages-in-artifact-repository', level: L0, crate: null }
 - { id: 'sql.show_packages_policies', kind: command, name: 'SHOW PACKAGES POLICIES', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-packages-policies', level: L1, crate: snowmock-catalog }
-- { id: 'sql.show_parameters', kind: command, name: 'SHOW PARAMETERS', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-parameters', level: L0, crate: null }
+- { id: 'sql.show_parameters', kind: command, name: 'SHOW PARAMETERS', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-parameters', level: L2, crate: snowmock-service, internals_note: docs/internals/parameters.md }
 - { id: 'sql.show_password_policies', kind: command, name: 'SHOW PASSWORD POLICIES', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-password-policies', level: L1, crate: snowmock-catalog }
 - { id: 'sql.show_pipes', kind: command, name: 'SHOW PIPES', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-pipes', level: L1, crate: snowmock-catalog }
 - { id: 'sql.show_postgres_instances', kind: command, name: 'SHOW POSTGRES INSTANCES', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-postgres-instances', level: L1, crate: snowmock-catalog }
