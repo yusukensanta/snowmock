@@ -8,6 +8,8 @@
 use snowmock_core::{SfResult, SfType, Value};
 
 use crate::model::{Database, Schema, Table};
+use crate::object::CatalogObject;
+use crate::object_types::{ObjectType, Scope};
 use crate::store::MetadataStore;
 
 /// One output column of a SHOW or DESCRIBE command.
@@ -375,6 +377,119 @@ pub fn describe_table(table: &Table) -> ShowResult {
         .collect();
     ShowResult {
         columns: DESCRIBE_TABLE,
+        rows,
+    }
+}
+
+/// Generic `SHOW <objects>` columns for account-level objects (L1: the
+/// type-specific columns come with each type's L2 work).
+pub const SHOW_ACCOUNT_OBJECTS: &[ShowColumn] = &[
+    ltz("created_on"),
+    text("name"),
+    text("owner"),
+    text("comment"),
+    text("owner_role_type"),
+];
+
+/// Generic `SHOW <objects>` columns for database-level objects.
+pub const SHOW_DATABASE_OBJECTS: &[ShowColumn] = &[
+    ltz("created_on"),
+    text("name"),
+    text("database_name"),
+    text("owner"),
+    text("comment"),
+    text("owner_role_type"),
+];
+
+/// Generic `SHOW <objects>` columns for schema-level objects.
+pub const SHOW_SCHEMA_OBJECTS: &[ShowColumn] = &[
+    ltz("created_on"),
+    text("name"),
+    text("database_name"),
+    text("schema_name"),
+    text("owner"),
+    text("comment"),
+    text("owner_role_type"),
+];
+
+/// Generic `DESCRIBE <object>` columns: one row per property.
+pub const DESCRIBE_OBJECT: &[ShowColumn] = &[text("property"), text("value")];
+
+/// `SHOW <objects>` for a generic type. When `ty` shares storage with a broader
+/// type (`SHOW STORAGE INTEGRATIONS`), only objects created as `ty` are listed.
+///
+/// # Errors
+/// When the store fails.
+pub fn show_objects(
+    store: &dyn MetadataStore,
+    ty: &ObjectType,
+    database: Option<&str>,
+    schema: Option<&str>,
+    filter: &ShowFilter,
+) -> SfResult<ShowResult> {
+    let objects: Vec<CatalogObject> = store
+        .objects(ty.storage_name(), database, schema)?
+        .into_iter()
+        .filter(|o| ty.stored_as.is_none() || o.subtype.as_deref() == Some(ty.name))
+        .collect();
+    let columns = match ty.scope {
+        Scope::Account => SHOW_ACCOUNT_OBJECTS,
+        Scope::Database => SHOW_DATABASE_OBJECTS,
+        Scope::Schema => SHOW_SCHEMA_OBJECTS,
+    };
+    let rows = filter
+        .apply(objects, |o| &o.key.name)
+        .into_iter()
+        .map(|o| {
+            let name = format!("{}{}", o.key.name, o.key.signature);
+            let mut row = vec![Value::timestamp_ltz(o.created_on), Value::text(name)];
+            if ty.scope != Scope::Account {
+                row.push(Value::opt_text(o.key.database.clone()));
+            }
+            if ty.scope == Scope::Schema {
+                row.push(Value::opt_text(o.key.schema.clone()));
+            }
+            row.extend([
+                Value::text(o.owner),
+                Value::text(o.comment.unwrap_or_default()),
+                Value::text("ROLE"),
+            ]);
+            row
+        })
+        .collect();
+    Ok(ShowResult { columns, rows })
+}
+
+/// `DESCRIBE <object>` for a generic type: identity, owner, comment, then
+/// every property, then the definition if there is one.
+#[must_use]
+pub fn describe_object(o: &CatalogObject) -> ShowResult {
+    let mut rows = vec![vec![Value::text("name"), Value::text(&o.key.name)]];
+    let mut push = |k: &str, v: Option<String>| {
+        rows.push(vec![Value::text(k), Value::opt_text(v)]);
+    };
+    if let Some(db) = &o.key.database {
+        push("database_name", Some(db.clone()));
+    }
+    if let Some(sc) = &o.key.schema {
+        push("schema_name", Some(sc.clone()));
+    }
+    if !o.key.signature.is_empty() {
+        push("signature", Some(o.key.signature.clone()));
+    }
+    if let Some(t) = &o.subtype {
+        push("type", Some(t.clone()));
+    }
+    push("owner", Some(o.owner.clone()));
+    push("comment", o.comment.clone());
+    for (k, v) in &o.properties {
+        push(&k.to_ascii_lowercase(), Some(v.clone()));
+    }
+    if let Some(d) = &o.definition {
+        push("definition", Some(d.clone()));
+    }
+    ShowResult {
+        columns: DESCRIBE_OBJECT,
         rows,
     }
 }

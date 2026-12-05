@@ -11,6 +11,7 @@ use crate::model::{
     ColumnDef, CreateMode, Created, Database, Schema, Table, already_exists, does_not_exist,
     parse_kind,
 };
+use crate::object::{CatalogObject, ObjectKey};
 use crate::store::MetadataStore;
 
 const SCHEMA_SQL: &str = "
@@ -43,7 +44,34 @@ CREATE TABLE IF NOT EXISTS tables (
     PRIMARY KEY (database, schema, name),
     FOREIGN KEY (database, schema) REFERENCES schemas(database, name) ON DELETE CASCADE
 );
+-- Generic objects. Dropped versions stay (dropped_on set) for UNDROP; only one
+-- live version per key. Account-level objects have no database, so the foreign
+-- keys only apply when database/schema are set.
+CREATE TABLE IF NOT EXISTS objects (
+    id         INTEGER PRIMARY KEY,
+    kind       TEXT NOT NULL,
+    database   TEXT REFERENCES databases(name) ON DELETE CASCADE,
+    schema     TEXT,
+    name       TEXT NOT NULL,
+    signature  TEXT NOT NULL,
+    subtype    TEXT,
+    created_on INTEGER NOT NULL,
+    owner      TEXT NOT NULL,
+    comment    TEXT,
+    properties TEXT NOT NULL,
+    definition TEXT,
+    dropped_on INTEGER,
+    FOREIGN KEY (database, schema) REFERENCES schemas(database, name) ON DELETE CASCADE
+);
+CREATE UNIQUE INDEX IF NOT EXISTS objects_live
+    ON objects (kind, ifnull(database, ''), ifnull(schema, ''), name, signature)
+    WHERE dropped_on IS NULL;
 ";
+
+const OBJECT_COLUMNS: &str = "kind, database, schema, name, signature, subtype, created_on, owner, comment, properties, definition";
+/// Matches one key; `IS` compares NULLs as equal.
+const OBJECT_KEY_MATCH: &str =
+    "kind = ?1 AND database IS ?2 AND schema IS ?3 AND name = ?4 AND signature = ?5";
 
 /// Column definition as persisted (JSON inside the `tables.columns` field).
 #[derive(Serialize, Deserialize)]
@@ -225,6 +253,128 @@ fn insert_table(conn: &Connection, t: &Table) -> SfResult<()> {
     )
     .map_err(|e| sql_err(&e))?;
     Ok(())
+}
+
+type RawObject = (
+    (String, Option<String>, Option<String>, String, String),
+    Option<String>,
+    i64,
+    String,
+    Option<String>,
+    String,
+    Option<String>,
+);
+
+fn row_object(r: &rusqlite::Row<'_>) -> rusqlite::Result<RawObject> {
+    Ok((
+        (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?),
+        r.get(5)?,
+        r.get(6)?,
+        r.get(7)?,
+        r.get(8)?,
+        r.get(9)?,
+        r.get(10)?,
+    ))
+}
+
+fn object_from_raw(raw: RawObject) -> SfResult<CatalogObject> {
+    let (
+        (kind, database, schema, name, signature),
+        subtype,
+        created_on,
+        owner,
+        comment,
+        props,
+        definition,
+    ) = raw;
+    Ok(CatalogObject {
+        properties: serde_json::from_str(&props)
+            .map_err(|e| SfError::internal(format!("bad properties JSON for {name}: {e}")))?,
+        key: ObjectKey {
+            kind,
+            database,
+            schema,
+            name,
+            signature,
+        },
+        subtype,
+        created_on: Timestamp::from_micros(created_on),
+        owner,
+        comment,
+        definition,
+    })
+}
+
+fn key_params(k: &ObjectKey) -> [&dyn rusqlite::ToSql; 5] {
+    [&k.kind, &k.database, &k.schema, &k.name, &k.signature]
+}
+
+fn live_object(conn: &Connection, key: &ObjectKey) -> SfResult<Option<CatalogObject>> {
+    let raw = conn
+        .query_row(
+            &format!("SELECT {OBJECT_COLUMNS} FROM objects WHERE {OBJECT_KEY_MATCH} AND dropped_on IS NULL"),
+            key_params(key).as_slice(),
+            row_object,
+        )
+        .optional()
+        .map_err(|e| sql_err(&e))?;
+    raw.map(object_from_raw).transpose()
+}
+
+fn check_parent(conn: &Connection, key: &ObjectKey) -> SfResult<()> {
+    let Some(db) = key.database.as_deref() else {
+        return Ok(());
+    };
+    if !exists(conn, "SELECT 1 FROM databases WHERE name = ?1", &[&db])? {
+        return Err(does_not_exist("Database", db));
+    }
+    if let Some(schema) = key.schema.as_deref()
+        && !exists(
+            conn,
+            "SELECT 1 FROM schemas WHERE database = ?1 AND name = ?2",
+            &[&db, &schema],
+        )?
+    {
+        return Err(does_not_exist("Schema", &format!("{db}.{schema}")));
+    }
+    Ok(())
+}
+
+fn insert_object(conn: &Connection, o: &CatalogObject) -> SfResult<()> {
+    let props =
+        serde_json::to_string(&o.properties).map_err(|e| SfError::internal(e.to_string()))?;
+    conn.execute(
+        &format!("INSERT INTO objects ({OBJECT_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)"),
+        params![
+            o.key.kind,
+            o.key.database,
+            o.key.schema,
+            o.key.name,
+            o.key.signature,
+            o.subtype,
+            o.created_on.as_micros(),
+            o.owner,
+            o.comment,
+            props,
+            o.definition
+        ],
+    )
+    .map_err(|e| sql_err(&e))?;
+    Ok(())
+}
+
+fn mark_dropped(conn: &Connection, key: &ObjectKey, at: Timestamp) -> SfResult<bool> {
+    let k = key_params(key);
+    let at = at.as_micros();
+    let n = conn
+        .execute(
+            &format!(
+                "UPDATE objects SET dropped_on = ?6 WHERE {OBJECT_KEY_MATCH} AND dropped_on IS NULL"
+            ),
+            [k[0], k[1], k[2], k[3], k[4], &at],
+        )
+        .map_err(|e| sql_err(&e))?;
+    Ok(n > 0)
 }
 
 impl MetadataStore for SqliteStore {
@@ -475,6 +625,96 @@ impl MetadataStore for SqliteStore {
         )
         .map_err(|e| sql_err(&e))?;
         insert_table(&tx, &table)?;
+        tx.commit().map_err(|e| sql_err(&e))
+    }
+
+    fn create_object(&self, object: CatalogObject, mode: CreateMode) -> SfResult<Created> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction().map_err(|e| sql_err(&e))?;
+        check_parent(&tx, &object.key)?;
+        let found = live_object(&tx, &object.key)?.is_some();
+        let outcome = decide(found, mode, &object.key.qualified())?;
+        match outcome {
+            Some(Created::AlreadyExisted) => return Ok(Created::AlreadyExisted),
+            Some(Created::Replaced) => {
+                mark_dropped(&tx, &object.key, object.created_on)?;
+            }
+            _ => {}
+        }
+        insert_object(&tx, &object)?;
+        tx.commit().map_err(|e| sql_err(&e))?;
+        Ok(outcome.unwrap_or(Created::New))
+    }
+
+    fn object(&self, key: &ObjectKey) -> SfResult<Option<CatalogObject>> {
+        live_object(&*self.conn()?, key)
+    }
+
+    fn objects(
+        &self,
+        kind: &str,
+        database: Option<&str>,
+        schema: Option<&str>,
+    ) -> SfResult<Vec<CatalogObject>> {
+        let conn = self.conn()?;
+        let mut stmt = conn
+            .prepare(&format!(
+                "SELECT {OBJECT_COLUMNS} FROM objects \
+                 WHERE kind = ?1 AND dropped_on IS NULL \
+                 AND (?2 IS NULL OR database = ?2) AND (?3 IS NULL OR schema = ?3) \
+                 ORDER BY database, schema, name, signature"
+            ))
+            .map_err(|e| sql_err(&e))?;
+        let raws: Vec<RawObject> = stmt
+            .query_map(params![kind, database, schema], row_object)
+            .and_then(Iterator::collect)
+            .map_err(|e| sql_err(&e))?;
+        raws.into_iter().map(object_from_raw).collect()
+    }
+
+    fn drop_object(&self, key: &ObjectKey, at: Timestamp) -> SfResult<bool> {
+        mark_dropped(&*self.conn()?, key, at)
+    }
+
+    fn undrop_object(&self, key: &ObjectKey) -> SfResult<()> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction().map_err(|e| sql_err(&e))?;
+        if live_object(&tx, key)?.is_some() {
+            return Err(already_exists(&key.qualified()));
+        }
+        let id: Option<i64> = tx
+            .query_row(
+                &format!(
+                    "SELECT id FROM objects WHERE {OBJECT_KEY_MATCH} AND dropped_on IS NOT NULL \
+                     ORDER BY dropped_on DESC, id DESC LIMIT 1"
+                ),
+                key_params(key).as_slice(),
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| sql_err(&e))?;
+        let id = id.ok_or_else(|| does_not_exist("Object", &key.qualified()))?;
+        tx.execute("UPDATE objects SET dropped_on = NULL WHERE id = ?1", [id])
+            .map_err(|e| sql_err(&e))?;
+        tx.commit().map_err(|e| sql_err(&e))
+    }
+
+    fn update_object(&self, old: &ObjectKey, object: CatalogObject) -> SfResult<()> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction().map_err(|e| sql_err(&e))?;
+        check_parent(&tx, &object.key)?;
+        if live_object(&tx, old)?.is_none() {
+            return Err(does_not_exist("Object", &old.qualified()));
+        }
+        if &object.key != old && live_object(&tx, &object.key)?.is_some() {
+            return Err(already_exists(&object.key.qualified()));
+        }
+        tx.execute(
+            &format!("DELETE FROM objects WHERE {OBJECT_KEY_MATCH} AND dropped_on IS NULL"),
+            key_params(old).as_slice(),
+        )
+        .map_err(|e| sql_err(&e))?;
+        insert_object(&tx, &object)?;
         tx.commit().map_err(|e| sql_err(&e))
     }
 }

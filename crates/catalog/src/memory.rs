@@ -3,9 +3,10 @@
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
-use snowmock_core::{SfError, SfResult};
+use snowmock_core::{SfError, SfResult, Timestamp};
 
 use crate::model::{CreateMode, Created, Database, Schema, Table, already_exists, does_not_exist};
+use crate::object::{CatalogObject, ObjectKey};
 use crate::store::MetadataStore;
 
 #[derive(Debug, Default)]
@@ -20,10 +21,20 @@ struct DatabaseEntry {
     schemas: BTreeMap<String, SchemaEntry>,
 }
 
+/// A generic object and, once dropped, when.
+#[derive(Debug, Clone)]
+struct ObjectEntry {
+    object: CatalogObject,
+    dropped_on: Option<Timestamp>,
+}
+
 /// A [`MetadataStore`] that keeps everything in memory.
+///
+/// Lock order: `dbs` before `objects`.
 #[derive(Debug, Default)]
 pub struct MemoryStore {
     dbs: Mutex<BTreeMap<String, DatabaseEntry>>,
+    objects: Mutex<Vec<ObjectEntry>>,
 }
 
 impl MemoryStore {
@@ -38,6 +49,42 @@ impl MemoryStore {
             .lock()
             .map_err(|_| SfError::internal("metadata store poisoned"))
     }
+
+    fn lock_objects(&self) -> SfResult<std::sync::MutexGuard<'_, Vec<ObjectEntry>>> {
+        self.objects
+            .lock()
+            .map_err(|_| SfError::internal("metadata store poisoned"))
+    }
+
+    /// Removes every object (live or dropped) inside a database, or one schema of it.
+    fn purge_objects(&self, database: &str, schema: Option<&str>) -> SfResult<()> {
+        self.lock_objects()?.retain(|e| {
+            let k = &e.object.key;
+            !(k.database.as_deref() == Some(database)
+                && schema.is_none_or(|s| k.schema.as_deref() == Some(s)))
+        });
+        Ok(())
+    }
+}
+
+/// Checks that an object's database and schema exist.
+fn check_parent(dbs: &BTreeMap<String, DatabaseEntry>, key: &ObjectKey) -> SfResult<()> {
+    let Some(db) = key.database.as_deref() else {
+        return Ok(());
+    };
+    let entry = dbs.get(db).ok_or_else(|| does_not_exist("Database", db))?;
+    if let Some(schema) = key.schema.as_deref()
+        && entry.schemas.get(schema).is_none_or(|s| s.info.is_none())
+    {
+        return Err(does_not_exist("Schema", &format!("{db}.{schema}")));
+    }
+    Ok(())
+}
+
+fn live<'a>(objects: &'a mut [ObjectEntry], key: &ObjectKey) -> Option<&'a mut ObjectEntry> {
+    objects
+        .iter_mut()
+        .find(|e| e.dropped_on.is_none() && &e.object.key == key)
 }
 
 fn decide(exists: bool, mode: CreateMode, name: &str) -> SfResult<Option<Created>> {
@@ -56,6 +103,7 @@ impl MetadataStore for MemoryStore {
         if outcome == Some(Created::AlreadyExisted) {
             return Ok(Created::AlreadyExisted);
         }
+        self.purge_objects(&db.name, None)?;
         dbs.insert(
             db.name.clone(),
             DatabaseEntry {
@@ -67,7 +115,10 @@ impl MetadataStore for MemoryStore {
     }
 
     fn drop_database(&self, name: &str) -> SfResult<bool> {
-        Ok(self.lock()?.remove(name).is_some())
+        let mut dbs = self.lock()?;
+        let existed = dbs.remove(name).is_some();
+        self.purge_objects(name, None)?;
+        Ok(existed)
     }
 
     fn database(&self, name: &str) -> SfResult<Option<Database>> {
@@ -92,6 +143,7 @@ impl MetadataStore for MemoryStore {
         if outcome == Some(Created::AlreadyExisted) {
             return Ok(Created::AlreadyExisted);
         }
+        self.purge_objects(&schema.database, Some(&schema.name))?;
         db.schemas.insert(
             schema.name.clone(),
             SchemaEntry {
@@ -103,11 +155,13 @@ impl MetadataStore for MemoryStore {
     }
 
     fn drop_schema(&self, database: &str, name: &str) -> SfResult<bool> {
-        Ok(self
-            .lock()?
+        let mut dbs = self.lock()?;
+        let existed = dbs
             .get_mut(database)
             .and_then(|db| db.schemas.remove(name))
-            .is_some())
+            .is_some();
+        self.purge_objects(database, Some(name))?;
+        Ok(existed)
     }
 
     fn schema(&self, database: &str, name: &str) -> SfResult<Option<Schema>> {
@@ -208,6 +262,87 @@ impl MetadataStore for MemoryStore {
             .and_then(|d| d.schemas.get_mut(&table.schema))
         {
             s.tables.insert(table.name.clone(), table);
+        }
+        Ok(())
+    }
+
+    fn create_object(&self, object: CatalogObject, mode: CreateMode) -> SfResult<Created> {
+        let dbs = self.lock()?;
+        check_parent(&dbs, &object.key)?;
+        let mut objects = self.lock_objects()?;
+        let now = object.created_on;
+        let existing = live(&mut objects, &object.key);
+        let outcome = decide(existing.is_some(), mode, &object.key.qualified())?;
+        match (outcome, existing) {
+            (Some(Created::AlreadyExisted), _) => return Ok(Created::AlreadyExisted),
+            (Some(Created::Replaced), Some(old)) => old.dropped_on = Some(now),
+            _ => {}
+        }
+        objects.push(ObjectEntry {
+            object,
+            dropped_on: None,
+        });
+        Ok(outcome.unwrap_or(Created::New))
+    }
+
+    fn object(&self, key: &ObjectKey) -> SfResult<Option<CatalogObject>> {
+        Ok(live(&mut self.lock_objects()?, key).map(|e| e.object.clone()))
+    }
+
+    fn objects(
+        &self,
+        kind: &str,
+        database: Option<&str>,
+        schema: Option<&str>,
+    ) -> SfResult<Vec<CatalogObject>> {
+        let mut found: Vec<CatalogObject> = self
+            .lock_objects()?
+            .iter()
+            .filter(|e| {
+                let k = &e.object.key;
+                e.dropped_on.is_none()
+                    && k.kind == kind
+                    && database.is_none_or(|d| k.database.as_deref() == Some(d))
+                    && schema.is_none_or(|s| k.schema.as_deref() == Some(s))
+            })
+            .map(|e| e.object.clone())
+            .collect();
+        found.sort_by(|a, b| a.key.cmp(&b.key));
+        Ok(found)
+    }
+
+    fn drop_object(&self, key: &ObjectKey, at: Timestamp) -> SfResult<bool> {
+        Ok(live(&mut self.lock_objects()?, key)
+            .map(|e| e.dropped_on = Some(at))
+            .is_some())
+    }
+
+    fn undrop_object(&self, key: &ObjectKey) -> SfResult<()> {
+        let mut objects = self.lock_objects()?;
+        if live(&mut objects, key).is_some() {
+            return Err(already_exists(&key.qualified()));
+        }
+        let latest = objects
+            .iter_mut()
+            .filter(|e| &e.object.key == key && e.dropped_on.is_some())
+            .max_by_key(|e| e.dropped_on)
+            .ok_or_else(|| does_not_exist("Object", &key.qualified()))?;
+        latest.dropped_on = None;
+        Ok(())
+    }
+
+    fn update_object(&self, old: &ObjectKey, object: CatalogObject) -> SfResult<()> {
+        let dbs = self.lock()?;
+        check_parent(&dbs, &object.key)?;
+        let mut objects = self.lock_objects()?;
+        if live(&mut objects, old).is_none() {
+            return Err(does_not_exist("Object", &old.qualified()));
+        }
+        if &object.key != old && live(&mut objects, &object.key).is_some() {
+            return Err(already_exists(&object.key.qualified()));
+        }
+        if let Some(entry) = live(&mut objects, old) {
+            entry.object = object;
         }
         Ok(())
     }

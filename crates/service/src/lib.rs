@@ -547,6 +547,131 @@ mod tests {
     }
 
     #[test]
+    fn generic_objects_lifecycle() {
+        let svc = service();
+        let token = login(&svc).session_token;
+        assert_eq!(
+            status(
+                &svc,
+                &token,
+                "create warehouse compute_wh warehouse_size = 'XSMALL' comment = 'etl'"
+            ),
+            "Warehouse COMPUTE_WH successfully created."
+        );
+        let whs = run(&svc, &token, "show warehouses like 'compute%'");
+        assert_eq!(texts(&whs, "name"), ["COMPUTE_WH"]);
+        assert_eq!(texts(&whs, "comment"), ["etl"]);
+        status(
+            &svc,
+            &token,
+            "alter warehouse compute_wh set warehouse_size = 'SMALL'",
+        );
+        status(&svc, &token, "alter warehouse compute_wh suspend");
+        let desc = run(&svc, &token, "describe warehouse compute_wh");
+        let props: Vec<(String, String)> = texts(&desc, "property")
+            .into_iter()
+            .zip(texts(&desc, "value"))
+            .collect();
+        assert!(
+            props.contains(&("warehouse_size".into(), "SMALL".into())),
+            "{props:?}"
+        );
+
+        // Schema-level objects resolve against the session context.
+        assert_eq!(
+            svc.execute(&token, "create stage s1")
+                .unwrap_err()
+                .error
+                .code,
+            "090105"
+        );
+        status(&svc, &token, "create database shop");
+        assert_eq!(
+            status(&svc, &token, "create file format csv_ff type = csv"),
+            "File format CSV_FF successfully created."
+        );
+        let ffs = run(&svc, &token, "show file formats in schema shop.public");
+        assert_eq!(texts(&ffs, "name"), ["CSV_FF"]);
+        assert_eq!(texts(&ffs, "schema_name"), ["PUBLIC"]);
+
+        // DROP, UNDROP and rename.
+        status(&svc, &token, "create tag cost_center");
+        assert_eq!(
+            status(&svc, &token, "drop tag cost_center"),
+            "COST_CENTER successfully dropped."
+        );
+        assert_eq!(
+            svc.execute(&token, "describe stage nope")
+                .unwrap_err()
+                .error
+                .code,
+            "002003"
+        );
+        assert_eq!(
+            status(&svc, &token, "undrop tag cost_center"),
+            "Tag COST_CENTER successfully restored."
+        );
+        assert_eq!(
+            svc.execute(&token, "undrop tag cost_center")
+                .unwrap_err()
+                .error
+                .code,
+            "002002"
+        );
+        status(&svc, &token, "alter tag cost_center rename to cc");
+        assert_eq!(texts(&run(&svc, &token, "show tags"), "name"), ["CC"]);
+    }
+
+    #[test]
+    fn functions_and_shared_namespaces() {
+        let svc = service();
+        let token = login(&svc).session_token;
+        status(&svc, &token, "create database fdb");
+        status(&svc, &token, "create function f(x int) returns int as 'x'");
+        status(
+            &svc,
+            &token,
+            "create function f(x string) returns string as 'x'",
+        );
+        let fns = run(&svc, &token, "show functions");
+        assert_eq!(texts(&fns, "name"), ["F(NUMBER)", "F(VARCHAR)"]);
+        // Two overloads: the name alone is ambiguous, so it matches neither.
+        assert_eq!(
+            svc.execute(&token, "drop function f")
+                .unwrap_err()
+                .error
+                .code,
+            "002003"
+        );
+        status(&svc, &token, "drop function f(varchar)");
+        // One overload left: the name alone finds it.
+        assert_eq!(
+            status(&svc, &token, "drop function f"),
+            "F successfully dropped."
+        );
+
+        status(
+            &svc,
+            &token,
+            "create storage integration s3_int type = external_stage storage_provider = 'S3'",
+        );
+        status(
+            &svc,
+            &token,
+            "create api integration api_int api_provider = aws_api_gateway",
+        );
+        assert_eq!(
+            texts(&run(&svc, &token, "show integrations"), "name"),
+            ["API_INT", "S3_INT"]
+        );
+        status(&svc, &token, "drop integration s3_int");
+        assert_eq!(
+            texts(&run(&svc, &token, "show integrations"), "name"),
+            ["API_INT"]
+        );
+    }
+
+    #[test]
     fn use_switches_context_and_checks_existence() {
         let svc = seeded();
         let token = svc

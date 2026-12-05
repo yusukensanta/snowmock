@@ -6,13 +6,14 @@
 //! context side effects Snowflake has (for example, `CREATE DATABASE` makes the
 //! new database current).
 
+use snowmock_catalog::object_types::{ObjectType, Scope};
 use snowmock_catalog::show::{self, Current, ShowColumn, ShowFilter, ShowResult};
 use snowmock_catalog::{
-    ColumnDef, CreateMode, Created, Database, MetadataStore, Schema, Table, TableKind,
-    model::does_not_exist,
+    CatalogObject, ColumnDef, CreateMode, Created, Database, MetadataStore, ObjectKey, Schema,
+    Table, TableKind, already_exists, model::does_not_exist,
 };
 use snowmock_core::{SfError, SfResult, SfType, Timestamp, Value};
-use snowmock_sql::{Compiled, DropKind, ObjName, ShowScope, TableChange, UseTarget};
+use snowmock_sql::{Compiled, DropKind, ObjName, ObjectAlter, ShowScope, TableChange, UseTarget};
 
 use crate::{Column, SessionContext, StatementKind};
 
@@ -187,6 +188,12 @@ impl CatalogExec<'_> {
             }
             Compiled::ShowSchemas { scope, filter } => self.show_schemas(scope, &filter),
             Compiled::ShowTables { scope, filter } => self.show_tables(scope, &filter),
+            generic @ (Compiled::CreateObject { .. }
+            | Compiled::AlterObject { .. }
+            | Compiled::DropObject { .. }
+            | Compiled::UndropObject { .. }
+            | Compiled::DescribeObject { .. }
+            | Compiled::ShowObjects { .. }) => self.run_object(generic),
             Compiled::DescribeTable(name) => {
                 let (d, s, t) = self.resolve_table(&name, "DESCRIBE TABLE")?;
                 let table = self
@@ -243,23 +250,29 @@ impl CatalogExec<'_> {
         )?))
     }
 
-    fn show_tables(&self, scope: ShowScope, filter: &ShowFilter) -> SfResult<Output> {
+    /// Where a schema-object SHOW looks: `(database, schema)`, `None` meaning all.
+    /// Also checks that a named database or schema exists.
+    fn show_location(
+        &self,
+        scope: ShowScope,
+        action: &str,
+    ) -> SfResult<(Option<String>, Option<String>)> {
         let (database, schema) = match scope {
             ShowScope::Default => (self.context.database.clone(), None),
             ShowScope::Account => (None, None),
-            ShowScope::CurrentDatabase => (Some(self.current_database("SHOW TABLES")?), None),
+            ShowScope::CurrentDatabase => (Some(self.current_database(action)?), None),
             ShowScope::Database(n) => (Some(n.last().to_string()), None),
             ShowScope::CurrentSchema => {
-                let d = self.current_database("SHOW TABLES")?;
+                let d = self.current_database(action)?;
                 let s = self
                     .context
                     .schema
                     .clone()
-                    .ok_or_else(|| no_current_schema("SHOW TABLES"))?;
+                    .ok_or_else(|| no_current_schema(action))?;
                 (Some(d), Some(s))
             }
             ShowScope::Schema(n) => {
-                let (d, s) = self.resolve_schema(&n, "SHOW TABLES")?;
+                let (d, s) = self.resolve_schema(&n, action)?;
                 (Some(d), Some(s))
             }
         };
@@ -268,12 +281,243 @@ impl CatalogExec<'_> {
             (Some(d), None) => self.require_database(d)?,
             _ => {}
         }
+        Ok((database, schema))
+    }
+
+    fn show_tables(&self, scope: ShowScope, filter: &ShowFilter) -> SfResult<Output> {
+        let (database, schema) = self.show_location(scope, "SHOW TABLES")?;
         Ok(Output::show(show::show_tables(
             self.store,
             database.as_deref(),
             schema.as_deref(),
             filter,
         )?))
+    }
+
+    /// Runs DDL for a generic object type (see `docs/internals/generic-objects.md`).
+    fn run_object(&mut self, compiled: Compiled) -> SfResult<Output> {
+        match compiled {
+            Compiled::CreateObject {
+                ty,
+                name,
+                signature,
+                mode,
+                comment,
+                properties,
+                definition,
+            } => {
+                let key = self.object_key(ty, &name, signature, "CREATE")?;
+                let object = CatalogObject {
+                    subtype: ty.stored_as.map(|_| ty.name.to_string()),
+                    created_on: self.now,
+                    owner: self.context.role.clone(),
+                    comment,
+                    properties,
+                    definition,
+                    key,
+                };
+                let shown = object.key.name.clone();
+                let created = self.store.create_object(object, mode)?;
+                Ok(Self::created(created, &ty.display_name(), &shown))
+            }
+            Compiled::AlterObject {
+                ty,
+                name,
+                signature,
+                if_exists,
+                action,
+            } => self.alter_object(ty, &name, signature, if_exists, action),
+            Compiled::DropObject {
+                ty,
+                name,
+                signature,
+                if_exists,
+            } => {
+                let key = self.find_object(ty, &name, signature, "DROP")?;
+                let shown = key.name.clone();
+                match (self.store.drop_object(&key, self.now)?, if_exists) {
+                    (true, _) => Ok(Output::status(format!("{shown} successfully dropped."))),
+                    (false, true) => Ok(Output::status(format!(
+                        "Drop statement executed successfully ({shown} already dropped)."
+                    ))),
+                    (false, false) => Err(does_not_exist(&ty.display_name(), &key.qualified())),
+                }
+            }
+            Compiled::UndropObject {
+                ty,
+                name,
+                signature,
+            } => self.undrop_object(ty, &name, signature),
+            Compiled::DescribeObject {
+                ty,
+                name,
+                signature,
+            } => {
+                let key = self.find_object(ty, &name, signature, "DESCRIBE")?;
+                let object = self
+                    .store
+                    .object(&key)?
+                    .ok_or_else(|| does_not_exist(&ty.display_name(), &key.qualified()))?;
+                Ok(Output::show(show::describe_object(&object)))
+            }
+            Compiled::ShowObjects { ty, scope, filter } => self.show_objects(ty, scope, &filter),
+            _ => Err(SfError::internal("not a generic object statement")),
+        }
+    }
+
+    fn show_objects(
+        &self,
+        ty: &ObjectType,
+        scope: ShowScope,
+        filter: &ShowFilter,
+    ) -> SfResult<Output> {
+        let (database, schema) = match ty.scope {
+            Scope::Account => (None, None),
+            Scope::Database => match scope {
+                ShowScope::Account => (None, None),
+                ShowScope::Database(n) => (Some(n.last().to_string()), None),
+                _ => (
+                    Some(self.current_database(&format!("SHOW {}", ty.name))?),
+                    None,
+                ),
+            },
+            Scope::Schema => self.show_location(scope, "SHOW")?,
+        };
+        Ok(Output::show(show::show_objects(
+            self.store,
+            ty,
+            database.as_deref(),
+            schema.as_deref(),
+            filter,
+        )?))
+    }
+
+    fn undrop_object(
+        &mut self,
+        ty: &ObjectType,
+        name: &ObjName,
+        signature: String,
+    ) -> SfResult<Output> {
+        let key = self.object_key(ty, name, signature, "UNDROP")?;
+        if self.store.object(&key)?.is_some() {
+            return Err(already_exists(&key.qualified()));
+        }
+        self.store.undrop_object(&key).map_err(|e| {
+            if e.code == "002003" {
+                does_not_exist(&ty.display_name(), &key.qualified())
+            } else {
+                e
+            }
+        })?;
+        Ok(Output::status(format!(
+            "{} {} successfully restored.",
+            ty.display_name(),
+            key.name
+        )))
+    }
+
+    /// The key an object name refers to, resolved by the type's scope.
+    fn object_key(
+        &self,
+        ty: &ObjectType,
+        name: &ObjName,
+        signature: String,
+        verb: &str,
+    ) -> SfResult<ObjectKey> {
+        let action = format!("{verb} {}", ty.name);
+        let (database, schema, object) = match ty.scope {
+            Scope::Account => (None, None, name.last().to_string()),
+            Scope::Database => match name.0.as_slice() {
+                [n] => (Some(self.current_database(&action)?), None, n.clone()),
+                [d, n] => (Some(d.clone()), None, n.clone()),
+                _ => return Err(SfError::internal("database object name with >2 parts")),
+            },
+            Scope::Schema => {
+                let (d, s, n) = self.resolve_table(name, &action)?;
+                (Some(d), Some(s), n)
+            }
+        };
+        Ok(ObjectKey {
+            kind: ty.storage_name().to_string(),
+            database,
+            schema,
+            name: object,
+            signature,
+        })
+    }
+
+    /// Like [`Self::object_key`], but a function or procedure named without
+    /// argument types resolves to its only overload, when there is just one.
+    fn find_object(
+        &self,
+        ty: &ObjectType,
+        name: &ObjName,
+        signature: String,
+        verb: &str,
+    ) -> SfResult<ObjectKey> {
+        let key = self.object_key(ty, name, signature, verb)?;
+        if !ty.signature || !key.signature.is_empty() {
+            return Ok(key);
+        }
+        let overloads: Vec<ObjectKey> = self
+            .store
+            .objects(&key.kind, key.database.as_deref(), key.schema.as_deref())?
+            .into_iter()
+            .filter(|o| o.key.name == key.name)
+            .map(|o| o.key)
+            .collect();
+        Ok(match overloads.as_slice() {
+            [only] => only.clone(),
+            _ => key,
+        })
+    }
+
+    fn alter_object(
+        &mut self,
+        ty: &ObjectType,
+        name: &ObjName,
+        signature: String,
+        if_exists: bool,
+        action: ObjectAlter,
+    ) -> SfResult<Output> {
+        let key = self.find_object(ty, name, signature, "ALTER")?;
+        let Some(mut object) = self.store.object(&key)? else {
+            return if if_exists {
+                Ok(Output::status(SUCCESS))
+            } else {
+                Err(does_not_exist(&ty.display_name(), &key.qualified()))
+            };
+        };
+        match action {
+            ObjectAlter::RenameTo(new) => {
+                // An unqualified new name stays where the object is.
+                if new.0.len() == 1 {
+                    object.key.name = new.last().to_string();
+                } else {
+                    let resolved = self.object_key(ty, &new, key.signature.clone(), "ALTER")?;
+                    object.key = resolved;
+                }
+            }
+            ObjectAlter::Set(mut props) => {
+                if let Some(c) = props.remove("COMMENT") {
+                    object.comment = Some(c);
+                }
+                object.properties.append(&mut props);
+            }
+            ObjectAlter::Unset(keys) => {
+                for k in keys {
+                    if k == "COMMENT" {
+                        object.comment = None;
+                    } else {
+                        object.properties.remove(&k);
+                    }
+                }
+            }
+            // Runtime actions (SUSPEND, RESUME, ...) have no effect at L1.
+            ObjectAlter::Other(_) => return Ok(Output::status(SUCCESS)),
+        }
+        self.store.update_object(&key, object)?;
+        Ok(Output::status(SUCCESS))
     }
 
     fn current(&self) -> Current<'_> {
