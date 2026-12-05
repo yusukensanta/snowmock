@@ -1,0 +1,21 @@
+name: Behaviour differs from Snowflake
+description: snowmock returns something different from real Snowflake.
+labels: ["type:fidelity", "needs-triage"]
+body:
+  - type: textarea
+    id: sql
+    attributes: { label: SQL to reproduce, render: sql }
+    validations: { required: true }
+  - type: textarea
+    id: snowflake
+    attributes: { label: Output from real Snowflake }
+    validations: { required: true }
+  - type: textarea
+    id: snowmock
+    attributes: { label: Output from snowmock }
+    validations: { required: true }
+  - type: input
+    id: versions
+    attributes:
+      label: Versions
+      description: snowmock version, client and version, Snowflake edition if known

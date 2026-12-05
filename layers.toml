@@ -1,0 +1,28 @@
+# Crate ranks: a crate may depend only on snowmock crates of LOWER rank.
+# Checked by `cargo xtask check-layers`; see the Repository tab of the design doc.
+[ranks]
+snowmock-core = 0
+snowmock-catalog = 1
+snowmock-functions = 1
+snowmock-protocol = 1
+snowmock-storage = 2
+snowmock-sql = 2
+snowmock-optimizer = 2
+snowmock-governance = 2
+snowmock-txn = 2
+snowmock-scheduler = 2
+snowmock-telemetry = 2
+snowmock-exec = 3
+snowmock-warehouse = 4
+snowmock-service = 5
+snowmock-server = 6
+snowmock-node = 7
+
+# External crates that only the listed snowmock crates may depend on directly.
+[restricted]
+object_store = ["snowmock-storage"]
+parquet = ["snowmock-storage"]
+rusqlite = ["snowmock-catalog"]
+axum = ["snowmock-server"]
+tower-http = ["snowmock-server"]
+napi = ["snowmock-node"]

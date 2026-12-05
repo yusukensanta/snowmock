@@ -1,0 +1,15 @@
+[package]
+name = "snowmock-telemetry"
+description = "Event log, ACCOUNT_USAGE and INFORMATION_SCHEMA views, event tables, OpenTelemetry and metrics (cloud services layer)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+snowmock-core.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,46 @@
+# Feature registry: every Snowflake command, function, object type, view and parameter
+# with its fidelity level in snowmock. Validated by `cargo xtask registry check`.
+#
+#   L0  parsed, then rejected with SNOWMOCK-0001
+#   L1  accepted and stored; SHOW/DESCRIBE/ALTER/DROP work; no runtime effect
+#   L2  behaviour emulated (needs internals_note)
+#   L3  verified against real Snowflake (needs conformance cases)
+#
+# Seeded with a handful of entries in M0; issue #5 seeds the full SQL reference.
+
+- id: sql.create_database
+  kind: command
+  docs: https://docs.snowflake.com/en/sql-reference/sql/create-database
+  level: L0
+  crate: null
+
+- id: sql.create_schema
+  kind: command
+  docs: https://docs.snowflake.com/en/sql-reference/sql/create-schema
+  level: L0
+  crate: null
+
+- id: sql.create_table
+  kind: command
+  docs: https://docs.snowflake.com/en/sql-reference/sql/create-table
+  level: L0
+  crate: null
+
+- id: sql.select
+  kind: command
+  docs: https://docs.snowflake.com/en/sql-reference/sql/select
+  level: L0
+  crate: null
+
+- id: sql.create_masking_policy
+  kind: command
+  docs: https://docs.snowflake.com/en/sql-reference/sql/create-masking-policy
+  level: L0
+  crate: null
+  edition: enterprise
+
+- id: fn.current_version
+  kind: function
+  docs: https://docs.snowflake.com/en/sql-reference/functions/current_version
+  level: L0
+  crate: null

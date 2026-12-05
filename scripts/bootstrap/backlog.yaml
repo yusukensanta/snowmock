@@ -1,0 +1,337 @@
+# Initial milestones and issues, created once by scripts/bootstrap/create_backlog.py.
+# Kept in the repo as a record of the original plan; GitHub issues are the live source.
+
+milestones:
+  - title: "M0 Foundations"
+    description: "Repository, CI, slim image, release automation, release watcher, Claude workflow, feature registry. Exit: v0.1.0 published; coverage page live."
+  - title: "M1 Protocol and catalog"
+    description: "Node driver login, SELECT 1, sessions, databases/schemas/tables in the catalog, SHOW/DESC golden tests, generic L1 for object DDL. Exit: Node e2e green; 50% of commands at L1."
+  - title: "M2 Storage and execution"
+    description: "Micro-partitions on object_store, statistics, DataFusion TableProvider, pruning, metadata-only answers, INSERT/SELECT/COPY INTO from local stages. Exit: query profile shows pruned partitions."
+  - title: "M3 SQL breadth"
+    description: "Rewrite passes, core function library, VARIANT/OBJECT/ARRAY, FLATTEN, error codes. Exit: core conformance at 60% or more."
+  - title: "M4 Versions and transactions"
+    description: "Copy-on-write DML, Time Travel, UNDROP, CLONE, streams, transactions; Python and Go drivers. Exit: storage model tests and Python/Go e2e green."
+  - title: "M5 Governance and Terraform"
+    description: "RBAC, database roles, masking, row access, tags, context functions, access history; Terraform samples. Exit: apply then plan shows no changes on all samples."
+  - title: "M6 Compute and scheduler"
+    description: "Warehouses with queuing and metering, tasks, dynamic tables, alerts, Snowpipe. Exit: scheduler tests pass on the virtual clock."
+  - title: "M7 Monitoring"
+    description: "Event log, ACCOUNT_USAGE and INFORMATION_SCHEMA views, resource monitors, event tables, notifications, observability profile. Exit: bundled Grafana dashboards work unchanged."
+  - title: "M8 v1.0"
+    description: "In-process Node addon, dbt sample, docs site, all v1.0 success criteria met."
+
+issues:
+  # ---------------------------------------------------------------- M0
+  - title: "Cargo workspace with crate stubs and core foundations"
+    milestone: "M0 Foundations"
+    labels: [type:feature, area:infra]
+    body: |
+      ## Context
+      The design splits snowmock into 16 crates grouped by Snowflake layer (cloud services, compute, storage, interface) plus `xtask`.
+
+      ## Scope
+      - Root `Cargo.toml`: workspace package defaults, shared dependencies, lints, profiles (`dev` deps at opt-level 2, `release`, `dist`, `ci`).
+      - One stub crate per design entry under `crates/`, each with a crate-level doc comment.
+      - `snowmock-core`: `Clock` trait with `SystemClock` and `VirtualClock`, `SfError` (code + SQLSTATE), `Ident` (Snowflake identifier rules) with tests.
+
+      ## Acceptance criteria
+      - [ ] `cargo build --workspace` and `cargo nextest run --workspace` pass.
+      - [ ] `cargo clippy --workspace --all-targets -- -D warnings` passes.
+      - [ ] `Ident` round-trips quoted/unquoted names (property test).
+
+  - title: "Toolchain and lint configuration"
+    milestone: "M0 Foundations"
+    labels: [type:chore, area:infra]
+    body: |
+      ## Scope
+      `rust-toolchain.toml`, `rustfmt.toml`, `clippy.toml` (MSRV + `disallowed-methods` for the system clock), `.cargo/config.toml` aliases, `.config/nextest.toml` (default and ci profiles), `deny.toml`, `typos.toml`, `.editorconfig`.
+
+      ## Acceptance criteria
+      - [ ] A direct `SystemTime::now()` outside `snowmock_core::clock` fails clippy.
+      - [ ] `cargo deny check` passes.
+      - [ ] `cargo ci-test` runs the ci nextest profile.
+
+  - title: "Enforce crate layering with xtask check-layers"
+    milestone: "M0 Foundations"
+    labels: [type:feature, area:infra]
+    body: |
+      ## Context
+      Each crate has a rank (`layers.toml`); a crate may depend only on lower-ranked crates, and only `storage` may use `object_store`/`parquet` directly.
+
+      ## Scope
+      - `layers.toml` with ranks for every crate.
+      - `cargo xtask check-layers`: reads `cargo metadata`, fails on an upward or same-rank dependency, on a crate missing from `layers.toml`, and on direct `object_store`/`parquet` use outside `storage`.
+      - `deny.toml` `wrappers` for `rusqlite`, `axum`, `napi`.
+
+      ## Acceptance criteria
+      - [ ] Adding `snowmock-server` as a dependency of `snowmock-sql` makes the check fail with a clear message.
+      - [ ] Runs in CI as the required `layers` job.
+
+  - title: "Feature registry v0 and registry check"
+    milestone: "M0 Foundations"
+    labels: [type:feature, area:infra]
+    body: |
+      ## Context
+      Every Snowflake command/function/object gets a fidelity level (L0–L3) in `registry/features.yaml`; claims need proof.
+
+      ## Scope
+      - Registry schema (id, kind, docs, level, crate, edition, internals_note, conformance).
+      - `cargo xtask registry check`: schema validation, unique ids, L2+ needs an internals note that exists, L3 needs conformance cases that exist.
+      - `cargo xtask registry stats`: counts per level (used later by the README badge).
+
+      ## Acceptance criteria
+      - [ ] A malformed or unproven entry fails the check with the entry id in the message.
+
+  - title: "Seed the feature registry from Snowflake's SQL reference"
+    milestone: "M0 Foundations"
+    labels: [type:feature, area:infra]
+    body: |
+      ## Scope
+      `cargo xtask registry seed` (or a script) that reads the SQL command and function reference pages listed in Snowflake's `llms.txt` and adds every command/function at L0 with its docs link. Store links only; do not copy documentation text.
+
+      ## Acceptance criteria
+      - [ ] Registry lists all commands in the SQL command reference at L0 or higher.
+      - [ ] Re-running is idempotent.
+
+  - title: "Server skeleton: snowmock binary, config, health endpoint"
+    milestone: "M0 Foundations"
+    labels: [type:feature, area:protocol]
+    body: |
+      ## Scope
+      `snowmock` binary with clap config (`SNOWMOCK_HOST`, `SNOWMOCK_PORT`, `SNOWMOCK_DATA_DIR`, `SNOWMOCK_LOG`, `SNOWMOCK_LOG_FORMAT`, `SNOWMOCK_STRICT`), JSON/pretty logs via `tracing`, `/healthz`, graceful shutdown on SIGTERM/Ctrl-C.
+
+      ## Acceptance criteria
+      - [ ] `curl localhost:8080/healthz` returns `{"status":"ok","version":...}`.
+      - [ ] Router test without binding a port.
+
+  - title: "Dockerfile with component toggles, bake variants and compose"
+    milestone: "M0 Foundations"
+    labels: [type:feature, area:infra]
+    body: |
+      ## Scope
+      - Multi-stage `docker/Dockerfile` (cargo-chef caching; distroless runtime for `slim`; debian-slim for tool variants).
+      - Build args `WITH_NODE_SDK`, `WITH_PYTHON_CONNECTOR`, `WITH_GO_DRIVER`, `WITH_SNOW_CLI`, `WITH_TERRAFORM`, `WITH_MITMPROXY`, `WITH_CONFORMANCE`, each selecting a named stage so disabled tools are never built.
+      - Tool versions as `ARG`s with `# renovate:` comments.
+      - `docker/docker-bake.hcl` variants `slim`, `dev`, `record`, `ci`; multi-arch.
+      - `docker/compose.yaml` with the default service (profiles `s3`, `observability`, `notify` are added in later milestones).
+
+      ## Acceptance criteria
+      - [ ] `docker buildx bake slim` builds; container answers `/healthz`; runs as non-root; has a HEALTHCHECK.
+      - [ ] `docker buildx bake dev` builds with all tools.
+
+  - title: "CI workflows: ci.yml and pr-hygiene.yml"
+    milestone: "M0 Foundations"
+    labels: [type:feature, area:infra]
+    body: |
+      ## Scope
+      `ci.yml` jobs: changes, fmt, clippy, test (nextest + insta check), layers, registry, deny, msrv, docker-slim (+ hadolint). `e2e-node` is added in M1. `pr-hygiene.yml`: Conventional Commit PR title, actionlint, typos.
+      Least-privilege permissions, concurrency groups, actions pinned by SHA (Renovate).
+
+      ## Acceptance criteria
+      - [ ] All jobs green on the M0 PR.
+      - [ ] Documentation-only PRs are not blocked by skipped jobs.
+
+  - title: "Release automation: release-please, release.yml, edge.yml"
+    milestone: "M0 Foundations"
+    labels: [type:feature, area:infra]
+    body: |
+      ## Scope
+      - release-please (rust release type, cargo-workspace plugin, one version for the repo).
+      - `release.yml` on tag `v*`: binaries for Linux x86_64/aarch64, macOS arm64/x86_64, Windows x86_64 (`--profile dist`), checksums, images for all bake variants to GHCR, SBOM, build provenance attestation, cosign keyless signing; release stays draft unless every job succeeds.
+      - `edge.yml`: `:edge` image on every push to `main`.
+
+      ## Acceptance criteria
+      - [ ] `v0.1.0` release with binaries and `ghcr.io/yusukensanta/snowmock:0.1.0`.
+
+  - title: "Renovate configuration"
+    milestone: "M0 Foundations"
+    labels: [type:chore, area:infra]
+    body: |
+      ## Scope
+      `.github/renovate.json5`: recommended config, action digest pinning, Dockerfile `# renovate:` ARGs, DataFusion stack grouped, Snowflake client bumps grouped with `run-conformance`, automerge for tool patches. Install the Renovate app (maintainer).
+
+      ## Acceptance criteria
+      - [ ] Renovate onboarding PR or dashboard shows the expected groups.
+
+  - title: "Release watcher: Snowflake releases, behavior changes, drivers"
+    milestone: "M0 Foundations"
+    labels: [type:feature, area:infra]
+    body: |
+      ## Scope
+      `scripts/release-watch` (TypeScript) + `release-watch.yml` (daily). Sources: server release notes, behavior change log, GitHub releases of the Node/Python/Go drivers and the Terraform provider. One issue per new item, deduplicated by a hidden marker; a `watcher-broken` issue when a source parses to nothing. New SQL reference commands feed the registry (follow-up once the seed exists).
+
+      ## Acceptance criteria
+      - [ ] Dry-run mode prints what it would create.
+      - [ ] Re-running creates no duplicates.
+
+  - title: "Claude workflow, CLAUDE.md and contributor docs"
+    milestone: "M0 Foundations"
+    labels: [type:feature, area:infra]
+    body: |
+      ## Scope
+      `claude.yml` (owner-only `claude` label or `@claude` comment, `anthropics/claude-code-action@v1`, turn cap, per-issue concurrency), `CLAUDE.md`, `CONTRIBUTING.md`, PR template with the definition-of-done checklist, `SECURITY.md`.
+
+      ## Acceptance criteria
+      - [ ] Labelling a test issue `claude` starts a run only when the owner applies it.
+      - [ ] Secret configured (maintainer): `ANTHROPIC_API_KEY` or `CLAUDE_CODE_OAUTH_TOKEN` in the `claude` environment.
+
+  - title: "Repository settings: labels sync, templates, CODEOWNERS, ruleset"
+    milestone: "M0 Foundations"
+    labels: [type:chore, area:infra, needs-maintainer]
+    body: |
+      ## Scope
+      - `labels.yml` + a workflow that syncs labels.
+      - Issue templates (fidelity, feature, bug, release-watch, config), CODEOWNERS.
+      - Maintainer settings: ruleset on `main` (required checks, 1 CODEOWNERS approval, linear history, squash only), merge queue, auto-delete branches, environments `snowflake` / `claude` / `release`, Pages from Actions.
+
+      ## Acceptance criteria
+      - [ ] Direct pushes to `main` are rejected; PRs need the required checks.
+
+  - title: "Docs: README, ADRs 0001-0006, internals note template"
+    milestone: "M0 Foundations"
+    labels: [type:docs]
+    body: |
+      ## Scope
+      README (purpose, status, quick start with Docker, non-affiliation note), ADRs: rust-workspace, datafusion-not-duckdb, micro-partitions-as-parquet, sqlite-metadata-store, virtual-clock, fidelity-levels. `docs/internals/_template.md`.
+
+  # ---------------------------------------------------------------- M1
+  - title: "Record snowflake-sdk protocol fixtures from a real account"
+    milestone: "M1 Protocol and catalog"
+    labels: [type:feature, area:protocol, needs-maintainer]
+    body: |
+      ## Context
+      The driver protocol is undocumented; golden fixtures from real traffic are the reference.
+
+      ## Scope
+      Use the `record` image (mitmproxy) with a Snowflake trial account to capture login, `SELECT 1`, a query with binds, an error, heartbeat and session close for the pinned `snowflake-sdk` version. Sanitise tokens, account and user names. Store under `fixtures/protocol/node/<version>/`.
+
+      ## Acceptance criteria
+      - [ ] Fixtures committed with a README explaining how they were recorded and sanitised.
+
+  - title: "Protocol crate: login, query, close types and JSON row sets"
+    milestone: "M1 Protocol and catalog"
+    labels: [type:feature, area:protocol]
+    body: |
+      ## Scope
+      serde types for login request/response, query request/response, session close and heartbeat; error envelope with Snowflake codes; JSON row-set encoding with `rowtype` metadata.
+
+      ## Acceptance criteria
+      - [ ] Serialising responses matches the recorded fixtures field by field (snapshot tests).
+
+  - title: "Sessions and query endpoints in server and service"
+    milestone: "M1 Protocol and catalog"
+    labels: [type:feature, area:protocol]
+    body: |
+      ## Scope
+      `/session/v1/login-request`, `/queries/v1/query-request`, `/session?delete=true`, heartbeat; session store with tokens and context (role, warehouse, database, schema); query ids; `SELECT 1` and `SELECT CURRENT_VERSION()` answered without an engine.
+
+      ## Acceptance criteria
+      - [ ] Unmodified `snowflake-sdk` connects and runs `SELECT 1`.
+
+  - title: "Catalog v0: databases, schemas, tables, SHOW and DESCRIBE"
+    milestone: "M1 Protocol and catalog"
+    labels: [type:feature, area:catalog, level:L1]
+    body: |
+      ## Scope
+      `MetadataStore` trait with in-memory and SQLite implementations; CREATE/ALTER/DROP/SHOW/DESCRIBE for databases, schemas and tables (metadata only); `USE`; golden column lists per object type in `registry/schemas/`.
+
+      ## Acceptance criteria
+      - [ ] SHOW output columns match the golden lists exactly.
+
+  - title: "Generic L1 support for object DDL"
+    milestone: "M1 Protocol and catalog"
+    labels: [type:feature, area:catalog, level:L1]
+    body: |
+      ## Scope
+      A generic object store in the catalog so any `CREATE <object>` the parser accepts is stored with its properties and returned by SHOW/DESCRIBE/DROP, driven by registry entries.
+
+      ## Acceptance criteria
+      - [ ] 50% of commands in the registry at L1 or higher.
+
+  - title: "Node client e2e suite in CI"
+    milestone: "M1 Protocol and catalog"
+    labels: [type:feature, area:clients]
+    body: |
+      ## Scope
+      `clients/node` (pnpm, vitest, pinned `snowflake-sdk`) with a global setup that starts the built server on a free port; scenarios: connect, `SELECT 1`, binds, error codes, close. Add `e2e-node` to `ci.yml` as a required check.
+
+  # ---------------------------------------------------------------- Epics M2-M8
+  - title: "Epic: M2 Storage and execution"
+    milestone: "M2 Storage and execution"
+    labels: [type:epic, area:storage]
+    body: |
+      Break into issues when M1 is done.
+      - [ ] `PartitionStore` on object_store; Parquet micro-partitions with a size target
+      - [ ] Per-partition column statistics in the catalog
+      - [ ] Table versions as partition lists
+      - [ ] DataFusion `SnowTableProvider` with statistics-based pruning
+      - [ ] Metadata-only answers (`COUNT(*)`, MIN/MAX)
+      - [ ] INSERT, SELECT, COPY INTO from local stages
+      - [ ] `GET_QUERY_OPERATOR_STATS` with partitions scanned/total
+      - [ ] Internals notes: micro-partitions, pruning
+
+  - title: "Epic: M3 SQL breadth"
+    milestone: "M3 SQL breadth"
+    labels: [type:epic, area:sql]
+    body: |
+      - [ ] Rewrite passes: identifiers, IFF, `::`, DATEADD/DATEDIFF, QUALIFY, LATERAL FLATTEN
+      - [ ] Core function library (string, numeric, date/time, conditional)
+      - [ ] VARIANT/OBJECT/ARRAY types and path access
+      - [ ] Snowflake error codes for parse, name-resolution and type errors
+      - [ ] Conformance runner (`clients/conformance`) and the first case set
+      - [ ] Exit: core conformance at 60% or more
+
+  - title: "Epic: M4 Versions and transactions"
+    milestone: "M4 Versions and transactions"
+    labels: [type:epic, area:storage]
+    body: |
+      - [ ] Copy-on-write DELETE/UPDATE/MERGE
+      - [ ] Time Travel (`AT`/`BEFORE`), retention, UNDROP, fail-safe
+      - [ ] Zero-copy CLONE with partition reference counts
+      - [ ] Streams (offset = version; METADATA$ columns)
+      - [ ] Transactions with snapshot isolation
+      - [ ] Python and Go client suites
+      - [ ] proptest model tests for storage invariants
+
+  - title: "Epic: M5 Governance and Terraform"
+    milestone: "M5 Governance and Terraform"
+    labels: [type:epic, area:governance]
+    body: |
+      - [ ] Role graph, grants, ownership, future grants, secondary roles; error 003001
+      - [ ] Database roles
+      - [ ] Masking policies (column reference rewrite)
+      - [ ] Row access policies (owner-rights subquery)
+      - [ ] Tags and tag-based masking; SYSTEM$GET_TAG, TAG_REFERENCES
+      - [ ] Context functions; ACCESS_HISTORY
+      - [ ] Terraform provider v2 sample projects: apply, plan shows no changes, destroy
+
+  - title: "Epic: M6 Compute and scheduler"
+    milestone: "M6 Compute and scheduler"
+    labels: [type:epic, area:compute]
+    body: |
+      - [ ] Warehouse state machine, auto-suspend/resume, sizes
+      - [ ] Queuing, MAX_CONCURRENCY_LEVEL, multi-cluster
+      - [ ] Credit metering
+      - [ ] Scheduler on the virtual clock; SYSTEM$SNOWMOCK_ADVANCE_TIME
+      - [ ] Tasks and task graphs, dynamic tables, alerts, Snowpipe
+
+  - title: "Epic: M7 Monitoring"
+    milestone: "M7 Monitoring"
+    labels: [type:epic, area:telemetry]
+    body: |
+      - [ ] Event log written by the services layer
+      - [ ] ACCOUNT_USAGE and INFORMATION_SCHEMA views (+ simulated latency)
+      - [ ] Resource monitors enforced on simulated credits
+      - [ ] Event tables, LOG/TRACE/METRIC levels
+      - [ ] Notification integrations to Mailpit / webhook capture
+      - [ ] OTel traces, Prometheus metrics, compose `observability` profile with Grafana dashboards
+
+  - title: "Epic: M8 v1.0"
+    milestone: "M8 v1.0"
+    labels: [type:epic, area:clients]
+    body: |
+      - [ ] napi-rs addon `@snowmock/node` with a vitest helper
+      - [ ] dbt sample project
+      - [ ] Docs site and coverage page
+      - [ ] All v1.0 success criteria from the design doc met

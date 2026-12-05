@@ -1,0 +1,18 @@
+[package]
+name = "snowmock-core"
+description = "Foundation types for snowmock: errors, identifiers and the virtual clock. No async, no I/O."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

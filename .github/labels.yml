@@ -1,0 +1,32 @@
+# Source of truth for repository labels; synced by .github/workflows/labels.yml.
+- { name: "type:bug", color: "d73a4a", description: "Crash or wrong behaviour inside snowmock" }
+- { name: "type:feature", color: "a2eeef", description: "New emulated behaviour or tooling" }
+- { name: "type:fidelity", color: "e99695", description: "snowmock behaves differently from real Snowflake" }
+- { name: "type:chore", color: "cfd3d7", description: "Maintenance, refactoring, CI" }
+- { name: "type:docs", color: "0075ca", description: "Documentation, ADRs, internals notes" }
+- { name: "type:epic", color: "3e4b9e", description: "Milestone-level tracking issue" }
+- { name: "area:protocol", color: "c5def5", description: "Driver wire protocol, server endpoints" }
+- { name: "area:sql", color: "c5def5", description: "Parsing, rewriting, functions" }
+- { name: "area:storage", color: "c5def5", description: "Micro-partitions, versions, object store" }
+- { name: "area:compute", color: "c5def5", description: "Warehouses, execution, scheduler" }
+- { name: "area:governance", color: "c5def5", description: "RBAC, policies, tags" }
+- { name: "area:telemetry", color: "c5def5", description: "ACCOUNT_USAGE, event tables, observability" }
+- { name: "area:catalog", color: "c5def5", description: "Object metadata, SHOW/DESCRIBE" }
+- { name: "area:clients", color: "c5def5", description: "Driver, CLI, Terraform and dbt test suites" }
+- { name: "area:infra", color: "c5def5", description: "Workspace, CI/CD, Docker, release" }
+- { name: "level:L1", color: "fef2c0", description: "Target: accepted and stored" }
+- { name: "level:L2", color: "fbca04", description: "Target: behaviour emulated" }
+- { name: "level:L3", color: "0e8a16", description: "Target: verified against real Snowflake" }
+- { name: "release-watch", color: "5319e7", description: "Created by the release watcher" }
+- { name: "source:server", color: "d4c5f9", description: "Snowflake server release" }
+- { name: "source:behavior-change", color: "b60205", description: "Snowflake behavior change bundle" }
+- { name: "source:driver", color: "d4c5f9", description: "Driver or Terraform provider release" }
+- { name: "source:reference", color: "d4c5f9", description: "New command or function in the SQL reference" }
+- { name: "watcher-broken", color: "b60205", description: "The release watcher could not parse a source" }
+- { name: "dependencies", color: "0366d6", description: "Dependency updates" }
+- { name: "needs-triage", color: "ededed", description: "Not yet reviewed" }
+- { name: "not-relevant", color: "ffffff", description: "Reviewed; no change needed" }
+- { name: "needs-maintainer", color: "f9d0c4", description: "Needs the maintainer (account access, decisions)" }
+- { name: "claude", color: "d97757", description: "Hand this issue to Claude Code" }
+- { name: "run-conformance", color: "1d76db", description: "Run the conformance suite on this PR" }
+- { name: "good first issue", color: "7057ff", description: "Small and well-scoped" }

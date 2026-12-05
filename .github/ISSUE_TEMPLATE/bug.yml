@@ -1,0 +1,17 @@
+name: Bug
+description: snowmock crashes or misbehaves (not a Snowflake difference).
+labels: ["type:bug", "needs-triage"]
+body:
+  - type: textarea
+    id: steps
+    attributes: { label: Steps to reproduce }
+    validations: { required: true }
+  - type: textarea
+    id: expected
+    attributes: { label: Expected }
+  - type: textarea
+    id: actual
+    attributes: { label: Actual, description: Include logs (SNOWMOCK_LOG=debug) }
+  - type: input
+    id: version
+    attributes: { label: snowmock version and client }

@@ -1,0 +1,72 @@
+//! Server configuration from flags and `SNOWMOCK_*` environment variables.
+
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+use clap::{Parser, ValueEnum};
+
+/// Log output format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum LogFormat {
+    /// One JSON object per line (default; best for CI and containers).
+    Json,
+    /// Human-readable lines for local use.
+    Pretty,
+}
+
+/// Command-line and environment configuration for the `snowmock` binary.
+#[derive(Debug, Clone, Parser)]
+#[command(name = "snowmock", version, about = "A local Snowflake emulator")]
+pub struct Config {
+    /// Address to listen on.
+    #[arg(long, env = "SNOWMOCK_HOST", default_value_t = IpAddr::V4(Ipv4Addr::UNSPECIFIED))]
+    pub host: IpAddr,
+
+    /// Port to listen on.
+    #[arg(long, env = "SNOWMOCK_PORT", default_value_t = 8080)]
+    pub port: u16,
+
+    /// Directory for persistent data; in-memory when unset.
+    #[arg(long, env = "SNOWMOCK_DATA_DIR")]
+    pub data_dir: Option<std::path::PathBuf>,
+
+    /// Log filter, in `tracing` env-filter syntax (for example `info,snowmock_sql=debug`).
+    #[arg(long, env = "SNOWMOCK_LOG", default_value = "info")]
+    pub log: String,
+
+    /// Log output format.
+    #[arg(long, env = "SNOWMOCK_LOG_FORMAT", value_enum, default_value_t = LogFormat::Json)]
+    pub log_format: LogFormat,
+
+    /// Reject SQL that real Snowflake would reject, even if the engine could run it.
+    #[arg(long, env = "SNOWMOCK_STRICT", default_value_t = true, action = clap::ArgAction::Set)]
+    pub strict: bool,
+
+    /// Probe `/healthz` on `--port` and exit 0 if healthy (for container health checks).
+    #[arg(long)]
+    pub healthcheck: bool,
+}
+
+impl Config {
+    /// The socket address to bind.
+    #[must_use]
+    pub fn addr(&self) -> SocketAddr {
+        SocketAddr::new(self.host, self.port)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn defaults_and_flags() {
+        let cfg = Config::try_parse_from(["snowmock"]).unwrap();
+        assert_eq!(cfg.port, 8080);
+        assert!(cfg.strict);
+        let cfg =
+            Config::try_parse_from(["snowmock", "--port", "9999", "--strict", "false"]).unwrap();
+        assert_eq!(cfg.addr().port(), 9999);
+        assert!(!cfg.strict);
+    }
+}

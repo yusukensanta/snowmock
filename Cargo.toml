@@ -1,0 +1,93 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+default-members = ["crates/server"]
+
+[workspace.package]
+version = "0.1.0"          # x-release-please-version
+edition = "2024"
+rust-version = "1.91"      # MSRV: stable minus ~6 releases, checked in CI
+license = "Apache-2.0"
+repository = "https://github.com/yusukensanta/snowmock"
+publish = false            # until the library API is stable
+
+[workspace.dependencies]
+# internal crates
+snowmock-core = { path = "crates/core" }
+snowmock-catalog = { path = "crates/catalog" }
+snowmock-sql = { path = "crates/sql" }
+snowmock-optimizer = { path = "crates/optimizer" }
+snowmock-txn = { path = "crates/txn" }
+snowmock-governance = { path = "crates/governance" }
+snowmock-telemetry = { path = "crates/telemetry" }
+snowmock-service = { path = "crates/service" }
+snowmock-exec = { path = "crates/exec" }
+snowmock-functions = { path = "crates/functions" }
+snowmock-warehouse = { path = "crates/warehouse" }
+snowmock-scheduler = { path = "crates/scheduler" }
+snowmock-storage = { path = "crates/storage" }
+snowmock-protocol = { path = "crates/protocol" }
+snowmock-server = { path = "crates/server" }
+
+# engine and data (used from M1/M2 onwards)
+datafusion = { version = "56", default-features = false, features = ["nested_expressions", "parquet", "regex_expressions", "unicode_expressions"] }
+arrow = "60"
+parquet = { version = "60", features = ["async", "object_store"] }
+object_store = "0.14"
+sqlparser = { version = "0.64", features = ["visitor"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
+croner = "5"
+
+# runtime and server
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "signal", "net"] }
+axum = "0.8"
+tower-http = { version = "0.7", features = ["trace", "compression-gzip", "decompression-gzip", "timeout"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+clap = { version = "4", features = ["derive", "env"] }
+
+# errors and observability
+thiserror = "2"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+
+# tooling
+cargo_metadata = "0.23"
+serde_yaml_ng = "0.10"
+toml = "1"
+
+# testing
+insta = { version = "1", features = ["yaml", "redactions"] }
+proptest = "1"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+unreachable_pub = "warn"
+
+[workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "warn"
+dbg_macro = "deny"
+todo = "warn"
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+
+[profile.dev.package."*"]
+opt-level = 2              # DataFusion and Parquet are slow unoptimised
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+
+[profile.dist]             # used by release.yml
+inherits = "release"
+lto = "fat"
+
+[profile.ci]               # used by nextest in CI
+inherits = "dev"
+debug = "line-tables-only"
+incremental = false
