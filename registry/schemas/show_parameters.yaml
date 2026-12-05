@@ -1,0 +1,14 @@
+# Golden output columns of SHOW PARAMETERS.
+# Column names and order come from Snowflake's documentation; types are snowmock's
+# best knowledge. `verified: false` until compared with recorded output (#36).
+command: SHOW PARAMETERS
+source: https://docs.snowflake.com/en/sql-reference/sql/show-parameters
+verified: false
+note: The Output section lists key, value, default, level and description; the page also queries a lower-case "type" column, so it is included.
+columns:
+  - { name: key, type: "VARCHAR(16777216)" }
+  - { name: value, type: "VARCHAR(16777216)" }
+  - { name: default, type: "VARCHAR(16777216)" }
+  - { name: level, type: "VARCHAR(16777216)" }
+  - { name: description, type: "VARCHAR(16777216)" }
+  - { name: type, type: "VARCHAR(16777216)" }

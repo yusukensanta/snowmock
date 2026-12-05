@@ -10,6 +10,7 @@ pub mod memory;
 pub mod model;
 pub mod object;
 pub mod object_types;
+pub mod parameters;
 pub mod show;
 pub mod sqlite;
 pub mod store;

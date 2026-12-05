@@ -31,7 +31,7 @@ use sqlparser::tokenizer::{Token, Tokenizer};
 
 use crate::names::ObjName;
 use crate::types::sf_type;
-use crate::{Compiled, ShowScope};
+use crate::{Compiled, ParamScope, ShowScope};
 
 /// Words that may sit between `CREATE [OR REPLACE]` and the object type.
 const MODIFIERS: &[&str] = &[
@@ -532,8 +532,53 @@ fn string_lit(c: &mut Cursor<'_>) -> SfResult<String> {
     }
 }
 
+/// `SHOW PARAMETERS [LIKE '<p>'] [{ IN | FOR } { SESSION | ACCOUNT | USER [<u>] | WAREHOUSE <w> }]`
+fn show_parameters(c: &mut Cursor<'_>) -> SfResult<Compiled> {
+    let mut filter = ShowFilter::default();
+    if c.eat(&["LIKE"]) {
+        filter.like = Some(string_lit(c)?);
+    }
+    let scope = if c.eat(&["IN"]) || c.eat(&["FOR"]) {
+        match c.word_at(0).as_deref() {
+            Some("SESSION") => {
+                c.pos += 1;
+                ParamScope::Session
+            }
+            Some("ACCOUNT") => {
+                c.pos += 1;
+                ParamScope::Account
+            }
+            Some("USER") => {
+                c.pos += 1;
+                if c.done() {
+                    ParamScope::User(None)
+                } else {
+                    ParamScope::User(Some(name(c, 1)?))
+                }
+            }
+            Some("WAREHOUSE") => {
+                c.pos += 1;
+                ParamScope::Warehouse(name(c, 1)?)
+            }
+            Some(other @ ("DATABASE" | "SCHEMA" | "TABLE" | "TASK" | "PIPE")) => {
+                return Err(SfError::not_supported(format!(
+                    "SHOW PARAMETERS IN {other}"
+                )));
+            }
+            _ => return Err(syntax("expected SESSION, ACCOUNT, USER or WAREHOUSE")),
+        }
+    } else {
+        ParamScope::Session
+    };
+    end(c)?;
+    Ok(Compiled::ShowParameters { scope, filter })
+}
+
 fn show(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
     let _terse = c.eat(&["TERSE"]);
+    if c.eat(&["PARAMETERS"]) {
+        return Some(show_parameters(c));
+    }
     let words = c.upcoming_words();
     let refs: Vec<&str> = words.iter().map(String::as_str).collect();
     let (ty, n) = object_types::by_plural(&refs)?;

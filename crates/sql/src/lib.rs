@@ -159,6 +159,19 @@ pub enum ShowScope {
     Schema(ObjName),
 }
 
+/// Where `SHOW PARAMETERS` looks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ParamScope {
+    /// `IN SESSION` (the default).
+    Session,
+    /// `IN ACCOUNT`.
+    Account,
+    /// `IN USER [name]`; no name means the current user.
+    User(Option<ObjName>),
+    /// `IN WAREHOUSE name`.
+    Warehouse(ObjName),
+}
+
 /// A compiled statement.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Compiled {
@@ -291,6 +304,13 @@ pub enum Compiled {
         name: ObjName,
         /// Argument types, else empty.
         signature: String,
+    },
+    /// `SHOW PARAMETERS ...`
+    ShowParameters {
+        /// Where to look.
+        scope: ParamScope,
+        /// LIKE.
+        filter: ShowFilter,
     },
     /// `SHOW <plural>`
     ShowObjects {
@@ -740,6 +760,49 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn show_parameters_scopes() {
+        assert_eq!(
+            compiled("show parameters"),
+            Compiled::ShowParameters {
+                scope: ParamScope::Session,
+                filter: ShowFilter::default()
+            }
+        );
+        let Compiled::ShowParameters { scope, filter } =
+            compiled("show parameters like '%timeout%' in warehouse \"wh\"")
+        else {
+            panic!("not show parameters")
+        };
+        assert_eq!(scope, ParamScope::Warehouse(name(&["wh"])));
+        assert_eq!(filter.like.as_deref(), Some("%timeout%"));
+        assert!(matches!(
+            compiled("show parameters for user bob"),
+            Compiled::ShowParameters {
+                scope: ParamScope::User(Some(_)),
+                ..
+            }
+        ));
+        assert!(matches!(
+            compiled("show parameters in user"),
+            Compiled::ShowParameters {
+                scope: ParamScope::User(None),
+                ..
+            }
+        ));
+        assert!(matches!(
+            compiled("show parameters in account"),
+            Compiled::ShowParameters {
+                scope: ParamScope::Account,
+                ..
+            }
+        ));
+        assert_eq!(
+            compile("show parameters in database d").unwrap_err().code,
+            "SNOWMOCK-0001"
+        );
     }
 
     #[test]

@@ -829,6 +829,65 @@ mod tests {
     }
 
     #[test]
+    fn show_parameters_reports_the_level_a_value_was_set_at() {
+        let svc = service();
+        let token = login(&svc).session_token;
+        status(
+            &svc,
+            &token,
+            "create warehouse pw statement_timeout_in_seconds = 60",
+        );
+        let out = run(
+            &svc,
+            &token,
+            "show parameters like 'STATEMENT_%' in warehouse pw",
+        );
+        assert_eq!(
+            texts(&out, "key"),
+            [
+                "STATEMENT_QUEUED_TIMEOUT_IN_SECONDS",
+                "STATEMENT_TIMEOUT_IN_SECONDS"
+            ]
+        );
+        assert_eq!(texts(&out, "value"), ["0", "60"]);
+        assert_eq!(texts(&out, "default"), ["0", "172800"]);
+        assert_eq!(texts(&out, "level"), ["", "WAREHOUSE"]);
+
+        status(
+            &svc,
+            &token,
+            "create user pu timezone = 'Asia/Tokyo' autocommit = FALSE",
+        );
+        let out = run(&svc, &token, "show parameters like 'TIMEZONE' for user pu");
+        assert_eq!(
+            (texts(&out, "value"), texts(&out, "level")),
+            (vec!["Asia/Tokyo".to_string()], vec!["USER".to_string()])
+        );
+        let out = run(&svc, &token, "show parameters like 'AUTOCOMMIT' in user pu");
+        assert_eq!(texts(&out, "value"), ["false"]);
+        status(&svc, &token, "alter user pu unset timezone");
+        let out = run(&svc, &token, "show parameters like 'TIMEZONE' in user pu");
+        assert_eq!(texts(&out, "level"), [""]);
+
+        assert_eq!(
+            svc.execute(&token, "show parameters in warehouse nope")
+                .unwrap_err()
+                .error
+                .code,
+            "002003"
+        );
+        assert_eq!(
+            svc.execute(&token, "alter user pu set lock_timeout = soon")
+                .unwrap_err()
+                .error
+                .code,
+            "SNOWMOCK-0400"
+        );
+        let session = run(&svc, &token, "show parameters");
+        assert!(texts(&session, "key").contains(&"TIMEZONE".to_string()));
+    }
+
+    #[test]
     fn functions_and_shared_namespaces() {
         let svc = service();
         let token = login(&svc).session_token;

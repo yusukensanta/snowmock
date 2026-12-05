@@ -1,0 +1,97 @@
+#!/usr/bin/env bash
+# Terraform e2e (#54): apply, expect no drift, change something outside
+# Terraform, expect exactly that drift, destroy. Prints every statement the
+# provider sent (snowmock's debug query log) so gaps are easy to find.
+#
+# Needs: terraform, python3, a built snowmock binary (SNOWMOCK_BIN, default
+# target/debug/snowmock).
+set -euo pipefail
+cd "$(dirname "$0")"
+
+BIN="${SNOWMOCK_BIN:-../../target/debug/snowmock}"
+PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')"
+LOG="$PWD/snowmock.log"
+
+SNOWMOCK_LOG="info,snowmock_server=debug" "$BIN" --host 127.0.0.1 --port "$PORT" --log-format json >"$LOG" 2>&1 &
+SNOWMOCK_PID=$!
+
+statements() {
+  echo "::group::Statements the provider sent (distinct, in first-seen order)"
+  python3 - "$LOG" <<'PY'
+import json, sys
+seen = []
+for line in open(sys.argv[1]):
+    try:
+        rec = json.loads(line)
+    except ValueError:
+        continue
+    fields = rec.get("fields", {})
+    if fields.get("message") == "query" and fields.get("sql") not in seen:
+        seen.append(fields["sql"])
+    elif rec.get("level") in ("WARN", "ERROR"):
+        print(f"[{rec['level']}] {fields}")
+print("\n".join(seen))
+PY
+  echo "::endgroup::"
+}
+cleanup() {
+  status=$?
+  statements
+  kill "$SNOWMOCK_PID" 2>/dev/null || true
+  exit "$status"
+}
+trap cleanup EXIT
+
+for _ in $(seq 1 50); do
+  curl -fs "http://127.0.0.1:$PORT/healthz" >/dev/null && break
+  sleep 0.1
+done
+
+export TF_VAR_port="$PORT"
+export TF_IN_AUTOMATION=1
+export SNOWFLAKE_USER="terraform"
+# A throwaway value: snowmock accepts any password.
+SNOWFLAKE_PASSWORD="$(python3 -c 'import secrets; print(secrets.token_hex(8))')"
+export SNOWFLAKE_PASSWORD
+
+rm -rf .terraform.tfstate.lock.info terraform.tfstate terraform.tfstate.backup
+
+echo "::group::terraform init"
+terraform init -input=false -no-color
+echo "::endgroup::"
+
+echo "::group::terraform apply"
+terraform apply -input=false -no-color -auto-approve
+echo "::endgroup::"
+
+echo "::group::terraform plan (expect no changes)"
+set +e
+terraform plan -input=false -no-color -detailed-exitcode
+code=$?
+set -e
+echo "::endgroup::"
+if [ "$code" -ne 0 ]; then
+  echo "::error::plan after apply reported changes (exit $code): snowmock's read-back differs from what was applied"
+  exit 1
+fi
+
+echo "::group::change the warehouse outside Terraform"
+python3 sfexec.py "$PORT" "alter warehouse TF_E2E_WH set warehouse_size = 'SMALL'"
+echo "::endgroup::"
+
+echo "::group::terraform plan (expect drift on warehouse_size only)"
+set +e
+terraform plan -input=false -no-color -detailed-exitcode >plan.txt
+code=$?
+set -e
+cat plan.txt
+echo "::endgroup::"
+if [ "$code" -ne 2 ] || ! grep -q 'warehouse_size' plan.txt || ! grep -q '1 to change' plan.txt; then
+  echo "::error::expected exactly one change (warehouse_size) after the external ALTER (exit $code)"
+  exit 1
+fi
+
+echo "::group::terraform destroy"
+terraform destroy -input=false -no-color -auto-approve
+echo "::endgroup::"
+echo "Terraform e2e passed."

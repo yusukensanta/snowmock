@@ -107,6 +107,9 @@ pub(crate) async fn query(
         Ok(r) => r,
         Err(e) => return error_response(&e, None),
     };
+    // Debug level only: statement text can hold (test) credentials. The e2e
+    // harnesses turn it on to record what a client really sends.
+    tracing::debug!(sql = %req.sql_text, "query");
     let binds = match wire::binds(req.bindings.as_ref()) {
         Ok(b) => b,
         Err(e) => return error_response(&e, None),

@@ -96,10 +96,12 @@ const SIZES: &[(&str, &str, &[&str])] = &[
 /// `SNOWMOCK-0400` for an invalid value (code to be replaced by Snowflake's, #36).
 pub fn normalize(kind: &str, props: &mut BTreeMap<String, String>) -> SfResult<()> {
     match kind {
-        "WAREHOUSE" => warehouse(props),
-        "USER" => user(props),
-        _ => Ok(()),
+        "WAREHOUSE" => warehouse(props)?,
+        "USER" => user(props)?,
+        _ => return Ok(()),
     }
+    // Parameters set on the object (e.g. TIMEZONE on a user) are typed too.
+    crate::parameters::normalize(props)
 }
 
 fn warehouse(props: &mut BTreeMap<String, String>) -> SfResult<()> {
