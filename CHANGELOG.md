@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.5.0](https://github.com/yusukensanta/snowmock/compare/v0.4.0...v0.5.0) (2026-12-05)
+
+
+### Features
+
+* **catalog:** generic L1 objects for 106 object types ([#48](https://github.com/yusukensanta/snowmock/issues/48)) ([e4eb1de](https://github.com/yusukensanta/snowmock/commit/e4eb1ded7e01159bcec57ecaade50721b7dbb0f2))
+* **service:** bind variables in engine-free SELECTs ([#49](https://github.com/yusukensanta/snowmock/issues/49)) ([087adaa](https://github.com/yusukensanta/snowmock/commit/087adaa1d0827428434b9c5684af348f0c1c40ed)), closes [#40](https://github.com/yusukensanta/snowmock/issues/40)
+* **xtask:** registry seed from Snowflake's llms.txt indexes ([#45](https://github.com/yusukensanta/snowmock/issues/45)) ([363bca0](https://github.com/yusukensanta/snowmock/commit/363bca03941b9fa6d48b5c05806db00a47fbe534)), closes [#5](https://github.com/yusukensanta/snowmock/issues/5)
+
 ## [0.4.0](https://github.com/yusukensanta/snowmock/compare/v0.3.0...v0.4.0) (2026-12-05)
 
 
