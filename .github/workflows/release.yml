@@ -40,6 +40,14 @@ jobs:
         with: { ref: '${{ inputs.tag }}' }
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with: { target: '${{ matrix.target }}' }
+      # The release PR's lockfile refresh can lose a race with the merge (it did
+      # for v0.6.0), so sync the workspace's own versions here. Only workspace
+      # crates change; dependencies stay as locked and --locked still guards them.
+      - name: Sync workspace versions in Cargo.lock
+        shell: bash
+        run: |
+          cargo update --workspace
+          git diff --stat Cargo.lock
       - run: cargo build --profile dist --locked -p snowmock-server --target ${{ matrix.target }}
       - name: Package
         shell: bash
@@ -77,6 +85,13 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with: { ref: '${{ inputs.tag }}' }
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with: { cache: false }
+      # Same as for the binaries: the image builds from this checkout.
+      - name: Sync workspace versions in Cargo.lock
+        run: |
+          cargo update --workspace
+          git diff --stat Cargo.lock
       - uses: docker/setup-buildx-action@v3
       - uses: docker/login-action@v3
         with:
