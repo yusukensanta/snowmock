@@ -1,0 +1,46 @@
+---
+source: crates/protocol/src/query.rs
+expression: "Envelope::ok(data)"
+---
+{
+  "data": {
+    "parameters": [],
+    "rowtype": [
+      {
+        "name": "1",
+        "database": "",
+        "schema": "",
+        "table": "",
+        "byteLength": null,
+        "length": null,
+        "type": "fixed",
+        "scale": 0,
+        "precision": 1,
+        "nullable": false,
+        "collation": null
+      }
+    ],
+    "rowset": [
+      [
+        "1"
+      ]
+    ],
+    "total": 1,
+    "returned": 1,
+    "queryId": "01b9a2c4-0000-0000-0000-000000000001",
+    "databaseProvider": null,
+    "finalDatabaseName": null,
+    "finalSchemaName": null,
+    "finalWarehouseName": null,
+    "finalRoleName": "PUBLIC",
+    "numberOfBinds": 0,
+    "arrayBindSupported": false,
+    "statementTypeId": 4096,
+    "version": 1,
+    "sendResultTime": 1700000000000,
+    "queryResultFormat": "json"
+  },
+  "code": null,
+  "message": null,
+  "success": true
+}

@@ -1,0 +1,215 @@
+//! `POST /queries/v1/query-request`.
+//!
+//! The body carries the SQL text and optional bind values; the response carries
+//! the column metadata, the rows as a JSON `rowset`, and the session context
+//! after the statement ran (a `USE DATABASE` changes `finalDatabaseName`).
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+use crate::NameValue;
+use crate::login::SessionInfo;
+use crate::rowtype::ColumnMeta;
+
+/// URL query parameters of a query request.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueryQuery {
+    /// Client-generated id, reused when the driver retries the same request.
+    pub request_id: Option<String>,
+}
+
+/// One bind variable. Keys of the bindings map are positions as strings (`"1"`, `"2"`, …).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct Binding {
+    /// Snowflake bind type, for example `FIXED`, `TEXT`, `TIMESTAMP_NTZ`.
+    #[serde(rename = "type")]
+    pub bind_type: String,
+    /// A single value, or one value per row for array binds; `None` is SQL NULL.
+    pub value: BindValue,
+}
+
+/// The value of a [`Binding`].
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum BindValue {
+    /// One value. Drivers send everything as text.
+    Scalar(Option<String>),
+    /// One value per row (array binding, used for bulk INSERT).
+    Array(Vec<Option<String>>),
+}
+
+/// Query request body. Unknown fields are ignored.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueryRequest {
+    /// The SQL text (may contain several statements when multi-statement is enabled).
+    pub sql_text: String,
+    /// Return immediately with a query id instead of waiting for the result.
+    #[serde(default)]
+    pub async_exec: bool,
+    /// Only compile the statement and return its column metadata.
+    #[serde(default)]
+    pub describe_only: bool,
+    /// Bind variables by position.
+    #[serde(default)]
+    pub bindings: Option<BTreeMap<String, Binding>>,
+    /// Statement-level parameters, such as `MULTI_STATEMENT_COUNT`.
+    #[serde(default)]
+    pub parameters: BTreeMap<String, serde_json::Value>,
+    /// Set by drivers for their own internal queries.
+    #[serde(default)]
+    pub is_internal: bool,
+}
+
+/// `statementTypeId` values that drivers inspect (the Node.js driver's
+/// `statement_type.js`): DML is `0x3000..0x4000`, DDL is `0x6000` and above.
+pub mod statement_type {
+    /// SELECT and other row-returning queries.
+    pub const SELECT: u32 = 0x1000;
+    /// INSERT.
+    pub const INSERT: u32 = 0x3100;
+    /// UPDATE.
+    pub const UPDATE: u32 = 0x3200;
+    /// DELETE.
+    pub const DELETE: u32 = 0x3300;
+    /// MERGE.
+    pub const MERGE: u32 = 0x3400;
+    /// Multi-table INSERT.
+    pub const MULTI_TABLE_INSERT: u32 = 0x3500;
+    /// Generic DDL (CREATE, ALTER, DROP, …).
+    pub const DDL: u32 = 0x6000;
+}
+
+/// `data` of a successful query response in the JSON result format.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueryResponseData {
+    /// Session parameters that affect how the client decodes values.
+    pub parameters: Vec<NameValue>,
+    /// Column metadata.
+    pub rowtype: Vec<ColumnMeta>,
+    /// Rows; each value is a string in the column's encoding, or null.
+    pub rowset: Vec<Vec<Option<String>>>,
+    /// Total rows in the result.
+    pub total: u64,
+    /// Rows included in this response (all of them, until chunking is added).
+    pub returned: u64,
+    /// Query id, as shown in `QUERY_HISTORY`.
+    pub query_id: String,
+    /// Not used by snowmock.
+    pub database_provider: Option<String>,
+    /// Database after the statement ran.
+    pub final_database_name: Option<String>,
+    /// Schema after the statement ran.
+    pub final_schema_name: Option<String>,
+    /// Warehouse after the statement ran.
+    pub final_warehouse_name: Option<String>,
+    /// Role after the statement ran.
+    pub final_role_name: Option<String>,
+    /// Number of bind variables in the statement.
+    pub number_of_binds: u32,
+    /// Whether array binding can be used with this statement.
+    pub array_bind_supported: bool,
+    /// Kind of statement; see [`statement_type`].
+    pub statement_type_id: u32,
+    /// Result format version; 1 selects the current `TIMESTAMP_TZ` encoding.
+    pub version: u32,
+    /// Server time when the result was sent, in milliseconds since the epoch.
+    pub send_result_time: i64,
+    /// Always `json` for now; Arrow results come with the Python driver (M4).
+    pub query_result_format: String,
+}
+
+impl QueryResponseData {
+    /// A complete, single-chunk JSON result.
+    #[must_use]
+    pub fn json(
+        query_id: String,
+        rowtype: Vec<ColumnMeta>,
+        rowset: Vec<Vec<Option<String>>>,
+        statement_type_id: u32,
+        context: SessionInfo,
+        sent_at_millis: i64,
+    ) -> Self {
+        let rows = rowset.len() as u64;
+        Self {
+            parameters: Vec::new(),
+            rowtype,
+            rowset,
+            total: rows,
+            returned: rows,
+            query_id,
+            database_provider: None,
+            final_database_name: context.database_name,
+            final_schema_name: context.schema_name,
+            final_warehouse_name: context.warehouse_name,
+            final_role_name: context.role_name,
+            number_of_binds: 0,
+            array_bind_supported: false,
+            statement_type_id,
+            version: 1,
+            send_result_time: sent_at_millis,
+            query_result_format: "json".to_string(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Envelope, encode};
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn parses_node_query_body_with_binds() {
+        // Shape built by the Node.js driver's `sendRequestPreExec` and `buildBindsMap`.
+        let body = r#"{
+          "disableOfflineChunks": false,
+          "sqlText": "select ? as A, ? as B",
+          "bindings": {
+            "1": { "type": "FIXED", "value": "42" },
+            "2": { "type": "TEXT", "value": null }
+          },
+          "queryContextDTO": { "entries": [] }
+        }"#;
+        let req: QueryRequest = serde_json::from_str(body).unwrap();
+        assert_eq!(req.sql_text, "select ? as A, ? as B");
+        let b = req.bindings.unwrap();
+        assert_eq!(b["1"].value, BindValue::Scalar(Some("42".into())));
+        assert_eq!(b["2"].value, BindValue::Scalar(None));
+        assert!(!req.async_exec);
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn parses_array_binds() {
+        let req: QueryRequest = serde_json::from_str(
+            r#"{"sqlText":"insert into t values (?)","bindings":{"1":{"type":"TEXT","value":["a",null,"c"]}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            req.bindings.unwrap()["1"].value,
+            BindValue::Array(vec![Some("a".into()), None, Some("c".into())])
+        );
+    }
+
+    #[test]
+    fn select_one_response_shape() {
+        let data = QueryResponseData::json(
+            "01b9a2c4-0000-0000-0000-000000000001".into(),
+            vec![crate::ColumnMeta::fixed("1", 1, 0).not_null()],
+            vec![vec![Some(encode::fixed(1, 0))]],
+            statement_type::SELECT,
+            SessionInfo {
+                database_name: None,
+                schema_name: None,
+                warehouse_name: None,
+                role_name: Some("PUBLIC".into()),
+            },
+            1_700_000_000_000,
+        );
+        insta::assert_json_snapshot!(Envelope::ok(data));
+    }
+}
