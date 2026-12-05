@@ -3,3 +3,5 @@ node_modules/
 .DS_Store
 *.pending-snap
 .snowmock-data/
+# Written by snowflake-sdk when its log level is raised
+snowflake.log
