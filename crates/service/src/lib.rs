@@ -739,7 +739,11 @@ mod tests {
         assert_eq!(col("generation"), "1");
         // Suspended from the start, yet resumed_on is not NULL (Go drivers scan it
         // into a non-null time; found by the Terraform e2e).
-        let resumed = show.columns.iter().position(|c| c.name == "resumed_on").unwrap();
+        let resumed = show
+            .columns
+            .iter()
+            .position(|c| c.name == "resumed_on")
+            .unwrap();
         assert_ne!(show.rows[0][resumed], Value::Null);
         assert_eq!(col("resource_constraint"), "STANDARD_GEN_1");
         assert!(col("uuid").parse::<u64>().is_ok());

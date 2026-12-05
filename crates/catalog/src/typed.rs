@@ -334,7 +334,12 @@ pub struct Session<'a> {
 fn uuid(o: &CatalogObject) -> String {
     // FNV-1a: deterministic across runs and platforms, unlike std's hasher.
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in o.key.name.bytes().chain(o.created_on.as_micros().to_le_bytes()) {
+    for byte in o
+        .key
+        .name
+        .bytes()
+        .chain(o.created_on.as_micros().to_le_bytes())
+    {
         hash ^= u64::from(byte);
         hash = hash.wrapping_mul(0x0100_0000_01b3);
     }
@@ -364,8 +369,10 @@ fn warehouse_row(o: &CatalogObject, s: Session<'_>) -> Vec<Value> {
         Value::timestamp_ltz(o.created_on),
         // Never NULL: a warehouse that was never resumed reports its creation
         // time (the Terraform provider scans this into a non-null time).
-        prop(o, RESUMED_ON)
-            .map_or_else(|| Value::timestamp_ltz(o.created_on), |_| micros(o, RESUMED_ON)),
+        prop(o, RESUMED_ON).map_or_else(
+            || Value::timestamp_ltz(o.created_on),
+            |_| micros(o, RESUMED_ON),
+        ),
         prop(o, UPDATED_ON).map_or_else(
             || Value::timestamp_ltz(o.created_on),
             |_| micros(o, UPDATED_ON),
