@@ -1,0 +1,108 @@
+//! Single values, for results computed outside the engine (constants,
+//! context functions) and for bind variables.
+
+use crate::types::SfType;
+
+/// One Snowflake value.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Value {
+    /// SQL NULL.
+    Null,
+    /// A NUMBER, stored exactly: `unscaled / 10^scale`.
+    Number {
+        /// The value times 10^scale.
+        unscaled: i128,
+        /// Digits after the decimal point.
+        scale: u8,
+    },
+    /// A FLOAT.
+    Float(f64),
+    /// A VARCHAR.
+    Text(String),
+    /// A BOOLEAN.
+    Boolean(bool),
+}
+
+impl Value {
+    /// The narrowest type Snowflake gives this value as a literal, or `None` for NULL.
+    ///
+    /// `1` is `NUMBER(1, 0)`, `12.50` is `NUMBER(4, 2)`, `'abc'` is `VARCHAR(3)`.
+    #[must_use]
+    pub fn literal_type(&self) -> Option<SfType> {
+        match self {
+            Self::Null => None,
+            Self::Number { unscaled, scale } => {
+                let digits = u8::try_from(unscaled.unsigned_abs().to_string().len()).unwrap_or(38);
+                // A leading-zero value such as 0.5 has precision equal to its scale.
+                let precision = if *unscaled == 0 { 1 } else { digits }.max(*scale).max(1);
+                Some(SfType::Number {
+                    precision: precision.min(crate::types::MAX_NUMBER_PRECISION),
+                    scale: *scale,
+                })
+            }
+            Self::Float(_) => Some(SfType::Float),
+            Self::Text(s) => Some(SfType::Varchar {
+                length: u32::try_from(s.chars().count()).unwrap_or(u32::MAX).max(1),
+            }),
+            Self::Boolean(_) => Some(SfType::Boolean),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn num(unscaled: i128, scale: u8) -> Value {
+        Value::Number { unscaled, scale }
+    }
+
+    #[test]
+    fn literal_number_precision_and_scale() {
+        assert_eq!(
+            num(1, 0).literal_type(),
+            Some(SfType::Number {
+                precision: 1,
+                scale: 0
+            })
+        );
+        assert_eq!(
+            num(1250, 2).literal_type(),
+            Some(SfType::Number {
+                precision: 4,
+                scale: 2
+            })
+        );
+        assert_eq!(
+            num(5, 1).literal_type(),
+            Some(SfType::Number {
+                precision: 1,
+                scale: 1
+            })
+        );
+        assert_eq!(
+            num(-42, 0).literal_type(),
+            Some(SfType::Number {
+                precision: 2,
+                scale: 0
+            })
+        );
+        assert_eq!(
+            num(0, 0).literal_type(),
+            Some(SfType::Number {
+                precision: 1,
+                scale: 0
+            })
+        );
+    }
+
+    #[test]
+    fn literal_text_and_others() {
+        assert_eq!(
+            Value::Text("abc".into()).literal_type(),
+            Some(SfType::Varchar { length: 3 })
+        );
+        assert_eq!(Value::Boolean(true).literal_type(), Some(SfType::Boolean));
+        assert_eq!(Value::Null.literal_type(), None);
+    }
+}

@@ -1,16 +1,23 @@
 //! The snowmock HTTP server.
 //!
-//! In M0 the server only answers `/healthz` and identifies itself. The Snowflake
-//! driver endpoints (`/session/v1/login-request`, `/queries/v1/query-request`, …)
-//! arrive in M1.
+//! Serves the Snowflake driver endpoints (see [`snowmock_protocol`] for the
+//! wire format) plus `/healthz`. All the logic lives in [`snowmock_service`];
+//! this crate only translates between HTTP and the service.
 
 use std::net::SocketAddr;
+use std::sync::Arc;
 
-use axum::{Json, Router, routing::get};
+use axum::routing::{get, post};
+use axum::{Json, Router};
 use serde::Serialize;
+use snowmock_core::SystemClock;
+use snowmock_service::Service;
+use tower_http::decompression::RequestDecompressionLayer;
 use tower_http::trace::TraceLayer;
 
 pub mod config;
+mod routes;
+mod wire;
 
 pub use config::Config;
 
@@ -30,18 +37,29 @@ async fn healthz() -> Json<Health> {
     })
 }
 
-/// Builds the HTTP router. Kept separate from [`serve`] so tests can call it directly.
-pub fn router() -> Router {
+/// Builds the HTTP router around `service`. Kept separate from [`serve`] so
+/// tests can call it without binding a port.
+pub fn router(service: Arc<Service>) -> Router {
+    let state = routes::AppState { service };
     Router::new()
         .route("/healthz", get(healthz))
+        .route("/session/v1/login-request", post(routes::login))
+        .route("/queries/v1/query-request", post(routes::query))
+        .route("/session/heartbeat", post(routes::heartbeat))
+        .route("/session", post(routes::session))
+        .route("/telemetry/send", post(routes::telemetry))
+        .with_state(state)
+        // Drivers gzip every request body.
+        .layer(RequestDecompressionLayer::new())
         .layer(TraceLayer::new_for_http())
 }
 
 /// Binds to `addr` and serves until Ctrl-C or SIGTERM.
 pub async fn serve(addr: SocketAddr) -> anyhow::Result<()> {
+    let service = Arc::new(Service::new(Arc::new(SystemClock)));
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!(address = %listener.local_addr()?, version = VERSION, "snowmock listening");
-    axum::serve(listener, router())
+    axum::serve(listener, router(service))
         .with_graceful_shutdown(shutdown_signal())
         .await?;
     tracing::info!("snowmock stopped");
@@ -68,24 +86,139 @@ async fn shutdown_signal() {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
+    use std::io::Write as _;
+
     use super::*;
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
     use http_body_util::BodyExt;
+    use serde_json::{Value, json};
+    use snowmock_core::{Timestamp, VirtualClock};
     use tower::ServiceExt;
 
+    fn app() -> Router {
+        let clock = VirtualClock::starting_at(Timestamp::from_micros(1_700_000_000_000_000));
+        router(Arc::new(Service::new(Arc::new(clock))))
+    }
+
+    /// Sends a request the way the Node.js driver does: gzip-compressed JSON.
+    async fn call(app: &Router, uri: &str, token: Option<&str>, body: Option<Value>) -> Value {
+        let mut req = Request::post(uri).header("Accept", "application/json");
+        if let Some(t) = token {
+            req = req.header("Authorization", format!("Snowflake Token=\"{t}\""));
+        }
+        let body = match body {
+            Some(b) => {
+                let mut gz =
+                    flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+                gz.write_all(b.to_string().as_bytes()).unwrap();
+                req = req
+                    .header("Content-Type", "application/json")
+                    .header("Content-Encoding", "gzip");
+                Body::from(gz.finish().unwrap())
+            }
+            None => Body::empty(),
+        };
+        let res = app.clone().oneshot(req.body(body).unwrap()).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    async fn login(app: &Router) -> String {
+        let res = call(
+            app,
+            "/session/v1/login-request?requestId=1&databaseName=analytics",
+            None,
+            Some(json!({"data": {
+                "CLIENT_APP_ID": "JavaScript", "CLIENT_APP_VERSION": "3.4.1",
+                "ACCOUNT_NAME": "acme", "LOGIN_NAME": "alice", "PASSWORD": "x"
+            }})),
+        )
+        .await;
+        assert_eq!(res["success"], true, "{res}");
+        assert_eq!(res["data"]["sessionInfo"]["databaseName"], "ANALYTICS");
+        res["data"]["token"].as_str().unwrap().to_string()
+    }
+
     #[tokio::test]
-    #[allow(clippy::unwrap_used)]
     async fn healthz_reports_ok_and_version() {
-        let response = router()
+        let response = app()
             .oneshot(Request::get("/healthz").body(Body::empty()).unwrap())
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         let body = response.into_body().collect().await.unwrap().to_bytes();
-        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let json: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(json["status"], "ok");
         assert_eq!(json["version"], VERSION);
+    }
+
+    #[tokio::test]
+    async fn login_select_one_and_close() {
+        let app = app();
+        let token = login(&app).await;
+
+        let res = call(
+            &app,
+            "/queries/v1/query-request?requestId=2",
+            Some(&token),
+            Some(json!({"sqlText": "select 1", "disableOfflineChunks": false})),
+        )
+        .await;
+        assert_eq!(res["success"], true, "{res}");
+        assert_eq!(res["data"]["rowset"], json!([["1"]]));
+        assert_eq!(res["data"]["rowtype"][0]["type"], "fixed");
+        assert_eq!(res["data"]["rowtype"][0]["name"], "1");
+        assert_eq!(res["data"]["statementTypeId"], 4096);
+        assert_eq!(res["data"]["finalDatabaseName"], "ANALYTICS");
+        assert_eq!(res["data"]["sendResultTime"], 1_700_000_000_000_i64);
+
+        let res = call(&app, "/session/heartbeat", Some(&token), None).await;
+        assert_eq!(res["success"], true);
+        let res = call(&app, "/session?delete=true&requestId=3", Some(&token), None).await;
+        assert_eq!(res["success"], true);
+
+        let res = call(
+            &app,
+            "/queries/v1/query-request",
+            Some(&token),
+            Some(json!({"sqlText": "select 1"})),
+        )
+        .await;
+        assert_eq!(res["success"], false);
+        assert_eq!(res["code"], "390111");
+    }
+
+    #[tokio::test]
+    async fn sql_errors_come_back_as_failed_envelopes() {
+        let app = app();
+        let token = login(&app).await;
+        let res = call(
+            &app,
+            "/queries/v1/query-request",
+            Some(&token),
+            Some(json!({"sqlText": "select * from t"})),
+        )
+        .await;
+        assert_eq!(res["success"], false);
+        assert_eq!(res["code"], "SNOWMOCK-0001");
+        assert_eq!(res["data"]["sqlState"], "0A000");
+        assert!(res["data"]["queryId"].is_string());
+    }
+
+    #[tokio::test]
+    async fn missing_token_is_rejected() {
+        let res = call(
+            &app(),
+            "/queries/v1/query-request",
+            None,
+            Some(json!({"sqlText": "select 1"})),
+        )
+        .await;
+        assert_eq!(res["success"], false);
+        assert_eq!(res["code"], "390101");
     }
 }

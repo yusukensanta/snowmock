@@ -42,5 +42,55 @@
 - id: fn.current_version
   kind: function
   docs: https://docs.snowflake.com/en/sql-reference/functions/current_version
-  level: L0
-  crate: null
+  level: L2
+  crate: snowmock-service
+  internals_note: docs/internals/sessions.md
+
+- id: fn.current_account
+  kind: function
+  docs: https://docs.snowflake.com/en/sql-reference/functions/current_account
+  level: L2
+  crate: snowmock-service
+  internals_note: docs/internals/sessions.md
+
+- id: fn.current_user
+  kind: function
+  docs: https://docs.snowflake.com/en/sql-reference/functions/current_user
+  level: L2
+  crate: snowmock-service
+  internals_note: docs/internals/sessions.md
+
+- id: fn.current_role
+  kind: function
+  docs: https://docs.snowflake.com/en/sql-reference/functions/current_role
+  level: L2
+  crate: snowmock-service
+  internals_note: docs/internals/sessions.md
+
+- id: fn.current_warehouse
+  kind: function
+  docs: https://docs.snowflake.com/en/sql-reference/functions/current_warehouse
+  level: L2
+  crate: snowmock-service
+  internals_note: docs/internals/sessions.md
+
+- id: fn.current_database
+  kind: function
+  docs: https://docs.snowflake.com/en/sql-reference/functions/current_database
+  level: L2
+  crate: snowmock-service
+  internals_note: docs/internals/sessions.md
+
+- id: fn.current_schema
+  kind: function
+  docs: https://docs.snowflake.com/en/sql-reference/functions/current_schema
+  level: L2
+  crate: snowmock-service
+  internals_note: docs/internals/sessions.md
+
+- id: fn.current_session
+  kind: function
+  docs: https://docs.snowflake.com/en/sql-reference/functions/current_session
+  level: L2
+  crate: snowmock-service
+  internals_note: docs/internals/sessions.md
