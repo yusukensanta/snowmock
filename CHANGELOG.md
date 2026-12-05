@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.1](https://github.com/yusukensanta/snowmock/compare/v0.1.0...v0.1.1) (2026-12-05)
+
+
+### Bug Fixes
+
+* **ci:** exclude the generated CHANGELOG from typos ([#35](https://github.com/yusukensanta/snowmock/issues/35)) ([1b9a2a1](https://github.com/yusukensanta/snowmock/commit/1b9a2a115e9cb8d4c5d65ec9c6fc8de156e1358d))
+* **docker:** build tool variants on trixie for Python 3.12+ ([#33](https://github.com/yusukensanta/snowmock/issues/33)) ([06ba53c](https://github.com/yusukensanta/snowmock/commit/06ba53cbb5f42971a33ccdcc19f6111531bf7d1b))
+
 ## 0.1.0 (2026-12-05)
 
 
