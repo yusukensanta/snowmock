@@ -15,6 +15,8 @@
 //!        [STARTS WITH '<s>'] [LIMIT <n>]
 //! ```
 //!
+//! Secret values are masked before storage (see `is_secret`).
+//!
 //! [`compile`] returns `None` when the statement is not about a generic type
 //! (databases, schemas and tables go through sqlparser instead).
 
@@ -43,8 +45,21 @@ const MODIFIERS: &[&str] = &[
     "RECURSIVE",
 ];
 
-/// Property names whose values snowmock never stores (DESCRIBE shows a mask).
-const SECRET_KEYS: &[&str] = &["PASSWORD", "SECRET", "TOKEN", "PRIVATE_KEY", "CREDENTIALS"];
+/// Whether a property holds a secret that snowmock must never store
+/// (DESCRIBE shows a mask instead). Matching is by whole key or suffix, not
+/// substring: `MUST_CHANGE_PASSWORD` is a flag, not a password.
+fn is_secret(key: &str) -> bool {
+    const SUFFIXES: &[&str] = &[
+        "SECRET",
+        "_TOKEN",
+        "PRIVATE_KEY",
+        "PASSPHRASE",
+        "SECRET_KEY",
+        "CREDENTIALS",
+    ];
+    matches!(key, "PASSWORD" | "TOKEN" | "SECRET_STRING")
+        || SUFFIXES.iter().any(|s| key.ends_with(s))
+}
 
 /// What an `ALTER <type>` does.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -309,7 +324,7 @@ fn properties(c: &mut Cursor<'_>) -> SfResult<BTreeMap<String, String>> {
     while let (Some(key), Some(Token::Eq)) = (c.word_at(0), c.peek_at(1)) {
         c.pos += 2;
         let v = value(c)?;
-        let masked = SECRET_KEYS.iter().any(|s| key.contains(s));
+        let masked = is_secret(&key);
         props.insert(key, if masked { "********".to_string() } else { v });
         if c.peek() == Some(&Token::Comma) {
             c.next();
