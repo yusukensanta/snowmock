@@ -1,4 +1,4 @@
-//! `cargo xtask registry check|stats`: the feature registry (`registry/features.yaml`).
+//! `cargo xtask registry check|stats` (and `seed`, in `seed.rs`): the feature registry (`registry/features.yaml`).
 //!
 //! Every Snowflake command, function, object type, view and parameter has a
 //! fidelity level. A level is a claim, and each claim needs proof:
@@ -26,7 +26,7 @@ enum Level {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
-enum Kind {
+pub(crate) enum Kind {
     Command,
     Function,
     Object,
@@ -36,10 +36,13 @@ enum Kind {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Entry {
-    id: String,
+pub(crate) struct Entry {
+    pub(crate) id: String,
     kind: Kind,
-    docs: String,
+    /// Command or function name as Snowflake writes it (`CREATE TABLE`).
+    #[serde(default)]
+    pub(crate) name: Option<String>,
+    pub(crate) docs: String,
     level: Level,
     #[serde(rename = "crate")]
     krate: Option<String>,
@@ -51,7 +54,7 @@ struct Entry {
     conformance: Vec<String>,
 }
 
-fn load(root: &Path) -> anyhow::Result<Vec<Entry>> {
+pub(crate) fn load(root: &Path) -> anyhow::Result<Vec<Entry>> {
     let path = root.join("registry/features.yaml");
     let text =
         std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
@@ -65,6 +68,9 @@ fn problems(root: &Path, entries: &[Entry]) -> Vec<String> {
     for e in entries {
         if !seen.insert(e.id.as_str()) {
             out.push(format!("{}: duplicate id", e.id));
+        }
+        if e.name.as_deref().is_some_and(|n| n.trim().is_empty()) {
+            out.push(format!("{}: name must not be blank", e.id));
         }
         if !e.docs.starts_with("https://docs.snowflake.com/") {
             out.push(format!("{}: docs must link to docs.snowflake.com", e.id));
@@ -123,7 +129,14 @@ pub(crate) fn stats(root: &Path) -> anyhow::Result<()> {
         *by_level.entry(e.level).or_default() += 1;
     }
     let commands = entries.iter().filter(|e| e.kind == Kind::Command).count();
+    let commands_l1 = entries
+        .iter()
+        .filter(|e| e.kind == Kind::Command && e.level >= Level::L1)
+        .count();
     println!("entries: {} ({commands} commands)", entries.len());
+    if let Some(percent) = (commands_l1 * 100).checked_div(commands) {
+        println!("commands at L1+: {commands_l1}/{commands} ({percent}%)");
+    }
     for (level, count) in by_level {
         println!("{level:?}: {count}");
     }
@@ -138,6 +151,7 @@ mod tests {
         Entry {
             id: "sql.create_table".into(),
             kind: Kind::Command,
+            name: None,
             docs: "https://docs.snowflake.com/en/sql-reference/sql/create-table".into(),
             level,
             krate: None,

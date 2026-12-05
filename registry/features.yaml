@@ -6,7 +6,9 @@
 #   L2  behaviour emulated (needs internals_note)
 #   L3  verified against real Snowflake (needs conformance cases)
 #
-# Seeded with a handful of entries in M0; issue #5 seeds the full SQL reference.
+# Hand-written entries come first. Everything after the "Seeded" marker is added at
+# L0 by `cargo xtask registry seed` (workflow: registry-seed); raise its level by
+# editing the line in place. Seeding never changes existing entries.
 
 - id: sql.create_database
   kind: command

@@ -1,0 +1,58 @@
+name: registry-seed
+
+# Downloads Snowflake's SQL command and function indexes and adds any entry
+# missing from registry/features.yaml at L0 (`cargo xtask registry seed`).
+#
+# The result is pushed to the `chore/registry-seed` branch and NOT opened as a
+# pull request: branches pushed and PRs opened with GITHUB_TOKEN do not
+# trigger other workflows, so CI would never run on it. Open the PR from the
+# link in the job summary (as a person, or from a Claude session) and CI runs
+# as usual. The release watcher (#11) will run this on a schedule.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: registry-seed
+  cancel-in-progress: false
+
+jobs:
+  seed:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      BRANCH: chore/registry-seed
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          cache-shared-key: xtask
+
+      - name: Download the indexes
+        run: |
+          base=https://docs.snowflake.com/en/sql-reference
+          curl --fail --silent --show-error --location --retry 3 "$base/sql/llms.txt" -o "$RUNNER_TEMP/sql.txt"
+          curl --fail --silent --show-error --location --retry 3 "$base/functions/llms.txt" -o "$RUNNER_TEMP/functions.txt"
+          wc -l "$RUNNER_TEMP"/*.txt
+
+      - name: Seed and check
+        run: |
+          cargo xtask registry seed "$RUNNER_TEMP/sql.txt" "$RUNNER_TEMP/functions.txt"
+          cargo xtask registry check
+          cargo xtask registry stats | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Push the branch
+        run: |
+          if git diff --quiet registry/features.yaml; then
+            echo "Registry already up to date." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -C "$BRANCH"
+          git commit -am "chore(registry): seed commands and functions from Snowflake's docs index"
+          git push --force origin "$BRANCH"
+          url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/compare/main...$BRANCH?expand=1"
+          echo "Open the pull request: $url" >> "$GITHUB_STEP_SUMMARY"
