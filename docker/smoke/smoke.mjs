@@ -1,11 +1,14 @@
 // Usage (inside a tool image): node /opt/snowmock/smoke/smoke.mjs [host] [port]
 import snowflake from "snowflake-sdk";
 
+// snowmock accepts any credentials; real ones are never needed here.
 const [host = "localhost", port = "8080"] = process.argv.slice(2);
+const user = process.env.SNOWMOCK_USER ?? "snowmock";
+const credential = process.env.SNOWMOCK_PASSWORD ?? user;
 const connection = snowflake.createConnection({
   account: "snowmock",
-  username: "snowmock",
-  password: "snowmock",
+  username: user,
+  password: credential,
   host,
   port: Number(port),
   protocol: "http",
