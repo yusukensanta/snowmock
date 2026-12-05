@@ -351,7 +351,10 @@ fn warehouse_row(o: &CatalogObject, s: Session<'_>) -> Vec<Value> {
         Value::text(""),
         Value::text(""),
         Value::timestamp_ltz(o.created_on),
-        micros(o, RESUMED_ON),
+        // Never NULL: a warehouse that was never resumed reports its creation
+        // time (the Terraform provider scans this into a non-null time).
+        prop(o, RESUMED_ON)
+            .map_or_else(|| Value::timestamp_ltz(o.created_on), |_| micros(o, RESUMED_ON)),
         prop(o, UPDATED_ON).map_or_else(
             || Value::timestamp_ltz(o.created_on),
             |_| micros(o, UPDATED_ON),

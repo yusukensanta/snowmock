@@ -737,6 +737,10 @@ mod tests {
         assert_eq!(col("auto_resume"), "false");
         assert_eq!(col("scaling_policy"), "STANDARD");
         assert_eq!(col("generation"), "1");
+        // Suspended from the start, yet resumed_on is not NULL (Go drivers scan it
+        // into a non-null time; found by the Terraform e2e).
+        let resumed = show.columns.iter().position(|c| c.name == "resumed_on").unwrap();
+        assert_ne!(show.rows[0][resumed], Value::Null);
         let numbers: Vec<Value> = [
             "auto_suspend",
             "min_cluster_count",
