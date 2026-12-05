@@ -933,14 +933,14 @@ checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
 
 [[package]]
 name = "snowmock-catalog"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "snowmock-core",
 ]
 
 [[package]]
 name = "snowmock-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "proptest",
  "thiserror",
@@ -948,56 +948,56 @@ dependencies = [
 
 [[package]]
 name = "snowmock-exec"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "snowmock-core",
 ]
 
 [[package]]
 name = "snowmock-functions"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "snowmock-core",
 ]
 
 [[package]]
 name = "snowmock-governance"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "snowmock-core",
 ]
 
 [[package]]
 name = "snowmock-node"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "snowmock-core",
 ]
 
 [[package]]
 name = "snowmock-optimizer"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "snowmock-core",
 ]
 
 [[package]]
 name = "snowmock-protocol"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "snowmock-core",
 ]
 
 [[package]]
 name = "snowmock-scheduler"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "snowmock-core",
 ]
 
 [[package]]
 name = "snowmock-server"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -1017,42 +1017,42 @@ dependencies = [
 
 [[package]]
 name = "snowmock-service"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "snowmock-core",
 ]
 
 [[package]]
 name = "snowmock-sql"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "snowmock-core",
 ]
 
 [[package]]
 name = "snowmock-storage"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "snowmock-core",
 ]
 
 [[package]]
 name = "snowmock-telemetry"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "snowmock-core",
 ]
 
 [[package]]
 name = "snowmock-txn"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "snowmock-core",
 ]
 
 [[package]]
 name = "snowmock-warehouse"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "snowmock-core",
 ]
@@ -1444,7 +1444,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "cargo_metadata",
