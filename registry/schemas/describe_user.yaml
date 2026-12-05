@@ -1,0 +1,12 @@
+# Golden output columns of DESCRIBE USER.
+# Column names and order come from Snowflake's documentation; types are snowmock's
+# best knowledge. `verified: false` until compared with recorded output (#36).
+command: DESCRIBE USER
+source: https://docs.snowflake.com/en/sql-reference/sql/desc-user
+verified: false
+note: The Output section names property_type/property_value/property_default, but the example output (and the Terraform provider) use property/value/default/description; snowmock follows the example.
+columns:
+  - { name: property, type: "VARCHAR(16777216)" }
+  - { name: value, type: "VARCHAR(16777216)" }
+  - { name: default, type: "VARCHAR(16777216)" }
+  - { name: description, type: "VARCHAR(16777216)" }

@@ -11,6 +11,7 @@ use crate::model::{Database, Schema, Table};
 use crate::object::CatalogObject;
 use crate::object_types::{ObjectType, Scope};
 use crate::store::MetadataStore;
+use crate::typed;
 
 /// One output column of a SHOW or DESCRIBE command.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -21,21 +22,21 @@ pub struct ShowColumn {
     pub ty: SfType,
 }
 
-const fn text(name: &'static str) -> ShowColumn {
+pub(crate) const fn text(name: &'static str) -> ShowColumn {
     ShowColumn {
         name,
         ty: SfType::TEXT,
     }
 }
 
-const fn ltz(name: &'static str) -> ShowColumn {
+pub(crate) const fn ltz(name: &'static str) -> ShowColumn {
     ShowColumn {
         name,
         ty: SfType::TimestampLtz { scale: 3 },
     }
 }
 
-const fn number(name: &'static str) -> ShowColumn {
+pub(crate) const fn number(name: &'static str) -> ShowColumn {
     ShowColumn {
         name,
         ty: SfType::INTEGER,
@@ -426,12 +427,22 @@ pub fn show_objects(
     database: Option<&str>,
     schema: Option<&str>,
     filter: &ShowFilter,
+    session: typed::Session<'_>,
 ) -> SfResult<ShowResult> {
     let objects: Vec<CatalogObject> = store
         .objects(ty.storage_name(), database, schema)?
         .into_iter()
         .filter(|o| ty.stored_as.is_none() || o.subtype.as_deref() == Some(ty.name))
         .collect();
+    if typed::is_typed(ty.storage_name()) {
+        let kept = filter.apply(objects, |o| &o.key.name);
+        if let Some(result) = typed::show(ty.storage_name(), &kept, session) {
+            return Ok(result);
+        }
+        return Err(snowmock_core::SfError::internal(
+            "typed SHOW without output",
+        ));
+    }
     let columns = match ty.scope {
         Scope::Account => SHOW_ACCOUNT_OBJECTS,
         Scope::Database => SHOW_DATABASE_OBJECTS,
@@ -460,10 +471,14 @@ pub fn show_objects(
     Ok(ShowResult { columns, rows })
 }
 
-/// `DESCRIBE <object>` for a generic type: identity, owner, comment, then
-/// every property, then the definition if there is one.
+/// `DESCRIBE <object>`: the type-specific output for typed objects (see
+/// [`crate::typed`]), otherwise identity, owner, comment, every property
+/// (except snowmock's own `snowmock.*` state), and the definition if any.
 #[must_use]
 pub fn describe_object(o: &CatalogObject) -> ShowResult {
+    if let Some(typed) = typed::describe(o) {
+        return typed;
+    }
     let mut rows = vec![vec![Value::text("name"), Value::text(&o.key.name)]];
     let mut push = |k: &str, v: Option<String>| {
         rows.push(vec![Value::text(k), Value::opt_text(v)]);
@@ -482,7 +497,11 @@ pub fn describe_object(o: &CatalogObject) -> ShowResult {
     }
     push("owner", Some(o.owner.clone()));
     push("comment", o.comment.clone());
-    for (k, v) in &o.properties {
+    for (k, v) in o
+        .properties
+        .iter()
+        .filter(|(k, _)| !k.starts_with("snowmock."))
+    {
         push(&k.to_ascii_lowercase(), Some(v.clone()));
     }
     if let Some(d) = &o.definition {
@@ -521,6 +540,34 @@ mod tests {
         let theirs: Vec<(String, String)> =
             golden.columns.into_iter().map(|c| (c.name, c.ty)).collect();
         assert_eq!(ours, theirs);
+    }
+
+    #[test]
+    fn typed_outputs_match_golden() {
+        for (columns, yaml) in [
+            (
+                typed::SHOW_WAREHOUSES,
+                include_str!("../../../registry/schemas/show_warehouses.yaml"),
+            ),
+            (
+                typed::SHOW_ROLES,
+                include_str!("../../../registry/schemas/show_roles.yaml"),
+            ),
+            (
+                typed::SHOW_USERS,
+                include_str!("../../../registry/schemas/show_users.yaml"),
+            ),
+            (
+                typed::DESCRIBE_USER,
+                include_str!("../../../registry/schemas/describe_user.yaml"),
+            ),
+            (
+                typed::DESCRIBE_WAREHOUSE,
+                include_str!("../../../registry/schemas/describe_warehouse.yaml"),
+            ),
+        ] {
+            assert_matches_golden(columns, yaml);
+        }
     }
 
     #[test]

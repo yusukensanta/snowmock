@@ -16,8 +16,6 @@ describe("generic objects", () => {
   });
 
   const status = async (sql) => (await query(conn, sql)).rows[0].status;
-  const describeProps = async (sql) =>
-    Object.fromEntries((await query(conn, sql)).rows.map((r) => [r.property, r.value]));
 
   it("creates, reads back and alters an account-level object", async () => {
     expect(await status("create warehouse e2e_wh warehouse_size = 'XSMALL' auto_suspend = 60 comment = 'e2e'")).toBe(
@@ -28,12 +26,9 @@ describe("generic objects", () => {
 
     await query(conn, "alter warehouse e2e_wh set warehouse_size = 'SMALL'");
     await query(conn, "alter warehouse e2e_wh suspend");
-    expect(await describeProps("describe warehouse e2e_wh")).toMatchObject({
-      name: "E2E_WH",
-      warehouse_size: "SMALL",
-      auto_suspend: "60",
-      comment: "e2e",
-    });
+    // Warehouses have their own SHOW columns (L2, see terraform-readback.test.mjs).
+    const after = await query(conn, "show warehouses like 'E2E_WH'");
+    expect(after.rows.map((r) => [r.size, r.state])).toEqual([["Small", "SUSPENDED"]]);
   });
 
   it("resolves schema-level objects against the current schema", async () => {
@@ -56,7 +51,9 @@ describe("generic objects", () => {
 
   it("never stores secrets", async () => {
     await query(conn, "create user e2e_user password = 'not-a-real-password' default_role = public");
-    expect((await describeProps("describe user e2e_user")).password).toBe("********");
+    const desc = await query(conn, "describe user e2e_user");
+    const props = Object.fromEntries(desc.rows.map((r) => [r.property, r.value]));
+    expect(props.PASSWORD).toBe("********");
     await query(conn, "drop user e2e_user");
   });
 

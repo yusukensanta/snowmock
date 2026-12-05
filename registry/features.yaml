@@ -1682,7 +1682,7 @@
 - { id: 'sql.alter_replication_group', kind: command, name: 'ALTER REPLICATION GROUP', docs: 'https://docs.snowflake.com/en/sql-reference/sql/alter-replication-group', level: L1, crate: snowmock-catalog }
 - { id: 'sql.alter_resource_monitor', kind: command, name: 'ALTER RESOURCE MONITOR', docs: 'https://docs.snowflake.com/en/sql-reference/sql/alter-resource-monitor', level: L1, crate: snowmock-catalog }
 - { id: 'sql.alter_restricted_session_scope', kind: command, name: 'ALTER RESTRICTED SESSION SCOPE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/alter-restricted-session-scope', level: L1, crate: snowmock-catalog }
-- { id: 'sql.alter_role', kind: command, name: 'ALTER ROLE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/alter-role', level: L1, crate: snowmock-catalog }
+- { id: 'sql.alter_role', kind: command, name: 'ALTER ROLE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/alter-role', level: L2, crate: snowmock-catalog, internals_note: docs/internals/warehouses-roles-users.md }
 - { id: 'sql.alter_row_access_policy', kind: command, name: 'ALTER ROW ACCESS POLICY', docs: 'https://docs.snowflake.com/en/sql-reference/sql/alter-row-access-policy', level: L1, crate: snowmock-catalog }
 - { id: 'sql.alter_schema', kind: command, name: 'ALTER SCHEMA', docs: 'https://docs.snowflake.com/en/sql-reference/sql/alter-schema', level: L0, crate: null }
 - { id: 'sql.alter_secret', kind: command, name: 'ALTER SECRET', docs: 'https://docs.snowflake.com/en/sql-reference/sql/alter-secret', level: L1, crate: snowmock-catalog }
@@ -1715,7 +1715,7 @@
 - { id: 'sql.alter_task', kind: command, name: 'ALTER TASK', docs: 'https://docs.snowflake.com/en/sql-reference/sql/alter-task', level: L1, crate: snowmock-catalog }
 - { id: 'sql.alter_task_graph', kind: command, name: 'ALTER TASK GRAPH', docs: 'https://docs.snowflake.com/en/sql-reference/sql/alter-task-graph', level: L1, crate: snowmock-catalog }
 - { id: 'sql.alter_type', kind: command, name: 'ALTER TYPE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/alter-type', level: L1, crate: snowmock-catalog }
-- { id: 'sql.alter_user', kind: command, name: 'ALTER USER', docs: 'https://docs.snowflake.com/en/sql-reference/sql/alter-user', level: L1, crate: snowmock-catalog }
+- { id: 'sql.alter_user', kind: command, name: 'ALTER USER', docs: 'https://docs.snowflake.com/en/sql-reference/sql/alter-user', level: L2, crate: snowmock-catalog, internals_note: docs/internals/warehouses-roles-users.md }
 - { id: 'sql.alter_user_add_key_pair', kind: command, name: 'ALTER USER ... ADD KEY PAIR', docs: 'https://docs.snowflake.com/en/sql-reference/sql/alter-user-add-key-pair', level: L0, crate: null }
 - { id: 'sql.alter_user_add_programmatic_access_token', kind: command, name: 'ALTER USER ... ADD PROGRAMMATIC ACCESS TOKEN (PAT)', docs: 'https://docs.snowflake.com/en/sql-reference/sql/alter-user-add-programmatic-access-token', level: L0, crate: null }
 - { id: 'sql.alter_user_add_workload_identity', kind: command, name: 'ALTER USER ... ADD WORKLOAD IDENTITY', docs: 'https://docs.snowflake.com/en/sql-reference/sql/alter-user-add-workload-identity', level: L0, crate: null }
@@ -1730,7 +1730,7 @@
 - { id: 'sql.alter_user_set_ingress_policy', kind: command, name: 'ALTER USER SET INGRESS POLICY', docs: 'https://docs.snowflake.com/en/sql-reference/sql/alter-user-set-ingress-policy', level: L0, crate: null }
 - { id: 'sql.alter_variable', kind: command, name: 'ALTER VARIABLE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/alter-variable', level: L1, crate: snowmock-catalog }
 - { id: 'sql.alter_view', kind: command, name: 'ALTER VIEW', docs: 'https://docs.snowflake.com/en/sql-reference/sql/alter-view', level: L1, crate: snowmock-catalog }
-- { id: 'sql.alter_warehouse', kind: command, name: 'ALTER WAREHOUSE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/alter-warehouse', level: L1, crate: snowmock-catalog }
+- { id: 'sql.alter_warehouse', kind: command, name: 'ALTER WAREHOUSE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/alter-warehouse', level: L2, crate: snowmock-catalog, internals_note: docs/internals/warehouses-roles-users.md }
 - { id: 'sql.alter_zerocopy_connector', kind: command, name: 'ALTER ZEROCOPY CONNECTOR', docs: 'https://docs.snowflake.com/en/sql-reference/sql/alter-zerocopy-connector', level: L1, crate: snowmock-catalog }
 - { id: 'sql.begin', kind: command, name: 'BEGIN', docs: 'https://docs.snowflake.com/en/sql-reference/sql/begin', level: L0, crate: null }
 - { id: 'sql.call', kind: command, name: 'CALL', docs: 'https://docs.snowflake.com/en/sql-reference/sql/call', level: L0, crate: null }
@@ -1852,7 +1852,7 @@
 - { id: 'sql.create_replication_group', kind: command, name: 'CREATE REPLICATION GROUP', docs: 'https://docs.snowflake.com/en/sql-reference/sql/create-replication-group', level: L1, crate: snowmock-catalog }
 - { id: 'sql.create_resource_monitor', kind: command, name: 'CREATE RESOURCE MONITOR', docs: 'https://docs.snowflake.com/en/sql-reference/sql/create-resource-monitor', level: L1, crate: snowmock-catalog }
 - { id: 'sql.create_restricted_session_scope', kind: command, name: 'CREATE RESTRICTED SESSION SCOPE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/create-restricted-session-scope', level: L1, crate: snowmock-catalog }
-- { id: 'sql.create_role', kind: command, name: 'CREATE ROLE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/create-role', level: L1, crate: snowmock-catalog }
+- { id: 'sql.create_role', kind: command, name: 'CREATE ROLE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/create-role', level: L2, crate: snowmock-catalog, internals_note: docs/internals/warehouses-roles-users.md }
 - { id: 'sql.create_row_access_policy', kind: command, name: 'CREATE ROW ACCESS POLICY', docs: 'https://docs.snowflake.com/en/sql-reference/sql/create-row-access-policy', level: L1, crate: snowmock-catalog }
 - { id: 'sql.create_secret', kind: command, name: 'CREATE SECRET', docs: 'https://docs.snowflake.com/en/sql-reference/sql/create-secret', level: L1, crate: snowmock-catalog }
 - { id: 'sql.create_security_integration', kind: command, name: 'CREATE SECURITY INTEGRATION', docs: 'https://docs.snowflake.com/en/sql-reference/sql/create-security-integration', level: L1, crate: snowmock-catalog }
@@ -1883,11 +1883,11 @@
 - { id: 'sql.create_task', kind: command, name: 'CREATE TASK', docs: 'https://docs.snowflake.com/en/sql-reference/sql/create-task', level: L1, crate: snowmock-catalog }
 - { id: 'sql.create_task_graph', kind: command, name: 'CREATE TASK GRAPH', docs: 'https://docs.snowflake.com/en/sql-reference/sql/create-task-graph', level: L1, crate: snowmock-catalog }
 - { id: 'sql.create_type', kind: command, name: 'CREATE TYPE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/create-type', level: L1, crate: snowmock-catalog }
-- { id: 'sql.create_user', kind: command, name: 'CREATE USER', docs: 'https://docs.snowflake.com/en/sql-reference/sql/create-user', level: L1, crate: snowmock-catalog }
+- { id: 'sql.create_user', kind: command, name: 'CREATE USER', docs: 'https://docs.snowflake.com/en/sql-reference/sql/create-user', level: L2, crate: snowmock-catalog, internals_note: docs/internals/warehouses-roles-users.md }
 - { id: 'sql.create_variable', kind: command, name: 'CREATE VARIABLE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/create-variable', level: L1, crate: snowmock-catalog }
 - { id: 'sql.create_versioned_schema', kind: command, name: 'CREATE OR ALTER VERSIONED SCHEMA', docs: 'https://docs.snowflake.com/en/sql-reference/sql/create-versioned-schema', level: L0, crate: null }
 - { id: 'sql.create_view', kind: command, name: 'CREATE VIEW', docs: 'https://docs.snowflake.com/en/sql-reference/sql/create-view', level: L1, crate: snowmock-catalog }
-- { id: 'sql.create_warehouse', kind: command, name: 'CREATE WAREHOUSE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/create-warehouse', level: L1, crate: snowmock-catalog }
+- { id: 'sql.create_warehouse', kind: command, name: 'CREATE WAREHOUSE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/create-warehouse', level: L2, crate: snowmock-catalog, internals_note: docs/internals/warehouses-roles-users.md }
 - { id: 'sql.create_zerocopy_connector', kind: command, name: 'CREATE ZEROCOPY CONNECTOR', docs: 'https://docs.snowflake.com/en/sql-reference/sql/create-zerocopy-connector', level: L1, crate: snowmock-catalog }
 - { id: 'sql.delete', kind: command, name: 'DELETE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/delete', level: L0, crate: null }
 - { id: 'sql.desc', kind: command, name: 'DESCRIBE <object>', docs: 'https://docs.snowflake.com/en/sql-reference/sql/desc', level: L0, crate: null }
@@ -1980,10 +1980,10 @@
 - { id: 'sql.desc_task_graph', kind: command, name: 'DESCRIBE TASK GRAPH', docs: 'https://docs.snowflake.com/en/sql-reference/sql/desc-task-graph', level: L1, crate: snowmock-catalog }
 - { id: 'sql.desc_transaction', kind: command, name: 'DESCRIBE TRANSACTION', docs: 'https://docs.snowflake.com/en/sql-reference/sql/desc-transaction', level: L0, crate: null }
 - { id: 'sql.desc_type', kind: command, name: 'DESCRIBE TYPE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/desc-type', level: L1, crate: snowmock-catalog }
-- { id: 'sql.desc_user', kind: command, name: 'DESCRIBE USER', docs: 'https://docs.snowflake.com/en/sql-reference/sql/desc-user', level: L1, crate: snowmock-catalog }
+- { id: 'sql.desc_user', kind: command, name: 'DESCRIBE USER', docs: 'https://docs.snowflake.com/en/sql-reference/sql/desc-user', level: L2, crate: snowmock-catalog, internals_note: docs/internals/warehouses-roles-users.md }
 - { id: 'sql.desc_variable', kind: command, name: 'DESCRIBE VARIABLE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/desc-variable', level: L1, crate: snowmock-catalog }
 - { id: 'sql.desc_view', kind: command, name: 'DESCRIBE VIEW', docs: 'https://docs.snowflake.com/en/sql-reference/sql/desc-view', level: L1, crate: snowmock-catalog }
-- { id: 'sql.desc_warehouse', kind: command, name: 'DESCRIBE WAREHOUSE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/desc-warehouse', level: L1, crate: snowmock-catalog }
+- { id: 'sql.desc_warehouse', kind: command, name: 'DESCRIBE WAREHOUSE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/desc-warehouse', level: L2, crate: snowmock-catalog, internals_note: docs/internals/warehouses-roles-users.md }
 - { id: 'sql.desc_zerocopy_connector', kind: command, name: 'DESCRIBE ZEROCOPY CONNECTOR', docs: 'https://docs.snowflake.com/en/sql-reference/sql/desc-zerocopy-connector', level: L1, crate: snowmock-catalog }
 - { id: 'sql.drop', kind: command, name: 'DROP <object>', docs: 'https://docs.snowflake.com/en/sql-reference/sql/drop', level: L0, crate: null }
 - { id: 'sql.drop_account', kind: command, name: 'DROP ACCOUNT', docs: 'https://docs.snowflake.com/en/sql-reference/sql/drop-account', level: L1, crate: snowmock-catalog }
@@ -2061,7 +2061,7 @@
 - { id: 'sql.drop_replication_group', kind: command, name: 'DROP REPLICATION GROUP', docs: 'https://docs.snowflake.com/en/sql-reference/sql/drop-replication-group', level: L1, crate: snowmock-catalog }
 - { id: 'sql.drop_resource_monitor', kind: command, name: 'DROP RESOURCE MONITOR', docs: 'https://docs.snowflake.com/en/sql-reference/sql/drop-resource-monitor', level: L1, crate: snowmock-catalog }
 - { id: 'sql.drop_restricted_session_scope', kind: command, name: 'DROP RESTRICTED SESSION SCOPE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/drop-restricted-session-scope', level: L1, crate: snowmock-catalog }
-- { id: 'sql.drop_role', kind: command, name: 'DROP ROLE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/drop-role', level: L1, crate: snowmock-catalog }
+- { id: 'sql.drop_role', kind: command, name: 'DROP ROLE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/drop-role', level: L2, crate: snowmock-catalog, internals_note: docs/internals/warehouses-roles-users.md }
 - { id: 'sql.drop_row_access_policy', kind: command, name: 'DROP ROW ACCESS POLICY', docs: 'https://docs.snowflake.com/en/sql-reference/sql/drop-row-access-policy', level: L1, crate: snowmock-catalog }
 - { id: 'sql.drop_secret', kind: command, name: 'DROP SECRET', docs: 'https://docs.snowflake.com/en/sql-reference/sql/drop-secret', level: L1, crate: snowmock-catalog }
 - { id: 'sql.drop_semantic_view', kind: command, name: 'DROP SEMANTIC VIEW', docs: 'https://docs.snowflake.com/en/sql-reference/sql/drop-semantic-view', level: L1, crate: snowmock-catalog }
@@ -2080,10 +2080,10 @@
 - { id: 'sql.drop_task', kind: command, name: 'DROP TASK', docs: 'https://docs.snowflake.com/en/sql-reference/sql/drop-task', level: L1, crate: snowmock-catalog }
 - { id: 'sql.drop_task_graph', kind: command, name: 'DROP TASK GRAPH', docs: 'https://docs.snowflake.com/en/sql-reference/sql/drop-task-graph', level: L1, crate: snowmock-catalog }
 - { id: 'sql.drop_type', kind: command, name: 'DROP TYPE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/drop-type', level: L1, crate: snowmock-catalog }
-- { id: 'sql.drop_user', kind: command, name: 'DROP USER', docs: 'https://docs.snowflake.com/en/sql-reference/sql/drop-user', level: L1, crate: snowmock-catalog }
+- { id: 'sql.drop_user', kind: command, name: 'DROP USER', docs: 'https://docs.snowflake.com/en/sql-reference/sql/drop-user', level: L2, crate: snowmock-catalog, internals_note: docs/internals/warehouses-roles-users.md }
 - { id: 'sql.drop_variable', kind: command, name: 'DROP VARIABLE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/drop-variable', level: L1, crate: snowmock-catalog }
 - { id: 'sql.drop_view', kind: command, name: 'DROP VIEW', docs: 'https://docs.snowflake.com/en/sql-reference/sql/drop-view', level: L1, crate: snowmock-catalog }
-- { id: 'sql.drop_warehouse', kind: command, name: 'DROP WAREHOUSE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/drop-warehouse', level: L1, crate: snowmock-catalog }
+- { id: 'sql.drop_warehouse', kind: command, name: 'DROP WAREHOUSE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/drop-warehouse', level: L2, crate: snowmock-catalog, internals_note: docs/internals/warehouses-roles-users.md }
 - { id: 'sql.drop_zerocopy_connector', kind: command, name: 'DROP ZEROCOPY CONNECTOR', docs: 'https://docs.snowflake.com/en/sql-reference/sql/drop-zerocopy-connector', level: L1, crate: snowmock-catalog }
 - { id: 'sql.execute_alert', kind: command, name: 'EXECUTE ALERT', docs: 'https://docs.snowflake.com/en/sql-reference/sql/execute-alert', level: L0, crate: null }
 - { id: 'sql.execute_code_bundle', kind: command, name: 'EXECUTE CODE BUNDLE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/execute-code-bundle', level: L0, crate: null }
@@ -2267,7 +2267,7 @@
 - { id: 'sql.show_replication_groups', kind: command, name: 'SHOW REPLICATION GROUPS', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-replication-groups', level: L1, crate: snowmock-catalog }
 - { id: 'sql.show_resource_monitors', kind: command, name: 'SHOW RESOURCE MONITORS', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-resource-monitors', level: L1, crate: snowmock-catalog }
 - { id: 'sql.show_restricted_session_scopes', kind: command, name: 'SHOW RESTRICTED SESSION SCOPES', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-restricted-session-scopes', level: L1, crate: snowmock-catalog }
-- { id: 'sql.show_roles', kind: command, name: 'SHOW ROLES', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-roles', level: L1, crate: snowmock-catalog }
+- { id: 'sql.show_roles', kind: command, name: 'SHOW ROLES', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-roles', level: L2, crate: snowmock-catalog, internals_note: docs/internals/warehouses-roles-users.md }
 - { id: 'sql.show_roles_in_service', kind: command, name: 'SHOW ROLES IN SERVICE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-roles-in-service', level: L0, crate: null }
 - { id: 'sql.show_row_access_policies', kind: command, name: 'SHOW ROW ACCESS POLICIES', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-row-access-policies', level: L1, crate: snowmock-catalog }
 - { id: 'sql.show_rules_in_event_routing_table', kind: command, name: 'SHOW RULES IN EVENT ROUTING TABLE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-rules-in-event-routing-table', level: L0, crate: null }
@@ -2310,7 +2310,7 @@
 - { id: 'sql.show_user_procedures', kind: command, name: 'SHOW USER PROCEDURES', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-user-procedures', level: L0, crate: null }
 - { id: 'sql.show_user_programmatic_access_tokens', kind: command, name: 'SHOW USER PROGRAMMATIC ACCESS TOKENS', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-user-programmatic-access-tokens', level: L0, crate: null }
 - { id: 'sql.show_user_workload_identity_authentication_methods', kind: command, name: 'SHOW USER WORKLOAD IDENTITY AUTHENTICATION METHODS', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-user-workload-identity-authentication-methods', level: L0, crate: null }
-- { id: 'sql.show_users', kind: command, name: 'SHOW USERS', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-users', level: L1, crate: snowmock-catalog }
+- { id: 'sql.show_users', kind: command, name: 'SHOW USERS', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-users', level: L2, crate: snowmock-catalog, internals_note: docs/internals/warehouses-roles-users.md }
 - { id: 'sql.show_variables', kind: command, name: 'SHOW VARIABLES', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-variables', level: L1, crate: snowmock-catalog }
 - { id: 'sql.show_versions', kind: command, name: 'SHOW VERSIONS IN APPLICATION PACKAGE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-versions', level: L0, crate: null }
 - { id: 'sql.show_versions_in_artifact_repository', kind: command, name: 'SHOW VERSIONS IN ARTIFACT REPOSITORY', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-versions-in-artifact-repository', level: L0, crate: null }
@@ -2321,7 +2321,7 @@
 - { id: 'sql.show_versions_in_openflow_connector', kind: command, name: 'SHOW VERSIONS IN OPENFLOW CONNECTOR', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-versions-in-openflow-connector', level: L0, crate: null }
 - { id: 'sql.show_versions_in_organization_profile', kind: command, name: 'SHOW VERSIONS IN ORGANIZATION PROFILE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-versions-in-organization-profile', level: L0, crate: null }
 - { id: 'sql.show_views', kind: command, name: 'SHOW VIEWS', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-views', level: L1, crate: snowmock-catalog }
-- { id: 'sql.show_warehouses', kind: command, name: 'SHOW WAREHOUSES', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-warehouses', level: L1, crate: snowmock-catalog }
+- { id: 'sql.show_warehouses', kind: command, name: 'SHOW WAREHOUSES', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-warehouses', level: L2, crate: snowmock-catalog, internals_note: docs/internals/warehouses-roles-users.md }
 - { id: 'sql.show_workspaces', kind: command, name: 'SHOW WORKSPACES', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-workspaces', level: L0, crate: null }
 - { id: 'sql.show_zerocopy_connectors', kind: command, name: 'SHOW ZEROCOPY CONNECTORS', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-zerocopy-connectors', level: L1, crate: snowmock-catalog }
 - { id: 'sql.truncate_materialized_view', kind: command, name: 'TRUNCATE MATERIALIZED VIEW', docs: 'https://docs.snowflake.com/en/sql-reference/sql/truncate-materialized-view', level: L0, crate: null }

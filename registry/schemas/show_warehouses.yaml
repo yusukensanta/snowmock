@@ -1,0 +1,43 @@
+# Golden output columns of SHOW WAREHOUSES.
+# Column names and order come from Snowflake's documentation; types are snowmock's
+# best knowledge. `verified: false` until compared with recorded output (#36).
+command: SHOW WAREHOUSES
+source: https://docs.snowflake.com/en/sql-reference/sql/show-warehouses
+verified: false
+note: actives, pendings, failed, suspended and uuid are internal and due to be removed by Snowflake.
+columns:
+  - { name: name, type: "VARCHAR(16777216)" }
+  - { name: state, type: "VARCHAR(16777216)" }
+  - { name: type, type: "VARCHAR(16777216)" }
+  - { name: size, type: "VARCHAR(16777216)" }
+  - { name: min_cluster_count, type: "NUMBER(38,0)" }
+  - { name: max_cluster_count, type: "NUMBER(38,0)" }
+  - { name: started_clusters, type: "NUMBER(38,0)" }
+  - { name: running, type: "NUMBER(38,0)" }
+  - { name: queued, type: "NUMBER(38,0)" }
+  - { name: is_default, type: "VARCHAR(16777216)" }
+  - { name: is_current, type: "VARCHAR(16777216)" }
+  - { name: auto_suspend, type: "NUMBER(38,0)" }
+  - { name: auto_resume, type: "VARCHAR(16777216)" }
+  - { name: available, type: "VARCHAR(16777216)" }
+  - { name: provisioning, type: "VARCHAR(16777216)" }
+  - { name: quiescing, type: "VARCHAR(16777216)" }
+  - { name: other, type: "VARCHAR(16777216)" }
+  - { name: created_on, type: "TIMESTAMP_LTZ(3)" }
+  - { name: resumed_on, type: "TIMESTAMP_LTZ(3)" }
+  - { name: updated_on, type: "TIMESTAMP_LTZ(3)" }
+  - { name: owner, type: "VARCHAR(16777216)" }
+  - { name: comment, type: "VARCHAR(16777216)" }
+  - { name: enable_query_acceleration, type: "VARCHAR(16777216)" }
+  - { name: query_acceleration_max_scale_factor, type: "NUMBER(38,0)" }
+  - { name: resource_monitor, type: "VARCHAR(16777216)" }
+  - { name: actives, type: "NUMBER(38,0)" }
+  - { name: pendings, type: "NUMBER(38,0)" }
+  - { name: failed, type: "NUMBER(38,0)" }
+  - { name: suspended, type: "NUMBER(38,0)" }
+  - { name: uuid, type: "VARCHAR(16777216)" }
+  - { name: scaling_policy, type: "VARCHAR(16777216)" }
+  - { name: owner_role_type, type: "VARCHAR(16777216)" }
+  - { name: resource_constraint, type: "VARCHAR(16777216)" }
+  - { name: generation, type: "VARCHAR(16777216)" }
+  - { name: tables, type: "VARCHAR(16777216)" }
