@@ -59,7 +59,10 @@ HEALTHCHECK --interval=10s --timeout=3s --start-period=5s --retries=3 \
 ENTRYPOINT ["/usr/local/bin/snowmock"]
 
 # ================================================================ tool variants
-FROM debian:bookworm-slim AS tools-base
+# Tool variants run on trixie: mitmproxy 12 and newer Snowflake tooling need
+# Python >= 3.12 (bookworm ships 3.11). The binary is built on bookworm, and an
+# older glibc build runs fine on a newer one.
+FROM debian:trixie-slim AS tools-base
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates curl \
  && rm -rf /var/lib/apt/lists/* \
