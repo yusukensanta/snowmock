@@ -1,0 +1,18 @@
+---
+source: crates/protocol/src/envelope.rs
+expression: env
+---
+{
+  "data": {
+    "internalError": false,
+    "errorCode": "002003",
+    "age": 0,
+    "sqlState": "42S02",
+    "queryId": "01b0-0000",
+    "line": -1,
+    "pos": -1
+  },
+  "code": "002003",
+  "message": "SQL compilation error:\nObject 'T' does not exist or not authorized.",
+  "success": false
+}

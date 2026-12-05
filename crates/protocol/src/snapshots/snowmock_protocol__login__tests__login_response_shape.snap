@@ -1,0 +1,39 @@
+---
+source: crates/protocol/src/login.rs
+expression: "Envelope::ok(data)"
+---
+{
+  "data": {
+    "token": "session-token",
+    "validityInSeconds": 3600,
+    "masterToken": "master-token",
+    "masterValidityInSeconds": 14400,
+    "displayUserName": "ALICE",
+    "serverVersion": "[version]",
+    "firstLogin": false,
+    "remMeToken": null,
+    "remMeValidityInSeconds": 0,
+    "healthCheckInterval": 45,
+    "newClientForUpgrade": null,
+    "sessionId": 42,
+    "parameters": [
+      {
+        "name": "TIMEZONE",
+        "value": "America/Los_Angeles"
+      }
+    ],
+    "sessionInfo": {
+      "databaseName": "DB",
+      "schemaName": "PUBLIC",
+      "warehouseName": null,
+      "roleName": "PUBLIC"
+    },
+    "idToken": null,
+    "idTokenValidityInSeconds": 0,
+    "mfaToken": null,
+    "mfaTokenValidityInSeconds": 0
+  },
+  "code": null,
+  "message": null,
+  "success": true
+}
