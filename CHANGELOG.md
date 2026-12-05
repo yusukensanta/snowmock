@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.0](https://github.com/yusukensanta/snowmock/compare/v0.1.1...v0.2.0) (2026-12-05)
+
+
+### Features
+
+* **protocol:** driver wire types and JSON rowset encoding ([#37](https://github.com/yusukensanta/snowmock/issues/37)) ([38dbfbc](https://github.com/yusukensanta/snowmock/commit/38dbfbcda6babdcc6d95757f44a76dd1998eaa3d)), closes [#16](https://github.com/yusukensanta/snowmock/issues/16)
+
 ## [0.1.1](https://github.com/yusukensanta/snowmock/compare/v0.1.0...v0.1.1) (2026-12-05)
 
 
