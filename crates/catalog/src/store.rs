@@ -10,7 +10,10 @@
 
 use snowmock_core::SfResult;
 
+use snowmock_core::Timestamp;
+
 use crate::model::{CreateMode, Created, Database, Schema, Table};
+use crate::object::{CatalogObject, ObjectKey};
 
 /// Storage for catalog objects. Names passed in are canonical.
 pub trait MetadataStore: Send + Sync + std::fmt::Debug {
@@ -43,4 +46,26 @@ pub trait MetadataStore: Send + Sync + std::fmt::Debug {
     /// Replaces an existing table's definition (for `ALTER TABLE`), possibly under a new name.
     /// Errors with 002003 if the old table is missing and 002002 if the new name is taken.
     fn update_table(&self, old_name: (&str, &str, &str), table: Table) -> SfResult<()>;
+
+    /// Creates a generic object. Errors with 002003 if its database or schema
+    /// does not exist. `OR REPLACE` keeps the old version as dropped, like Time Travel.
+    fn create_object(&self, object: CatalogObject, mode: CreateMode) -> SfResult<Created>;
+    /// Looks up a live object.
+    fn object(&self, key: &ObjectKey) -> SfResult<Option<CatalogObject>>;
+    /// Live objects of a storage type, optionally limited to a database and/or
+    /// schema, ordered by database, schema, name and signature.
+    fn objects(
+        &self,
+        kind: &str,
+        database: Option<&str>,
+        schema: Option<&str>,
+    ) -> SfResult<Vec<CatalogObject>>;
+    /// Drops an object, keeping it for `UNDROP`. Returns whether it existed.
+    fn drop_object(&self, key: &ObjectKey, at: Timestamp) -> SfResult<bool>;
+    /// Restores the most recently dropped version. Errors with 002002 if a live
+    /// object has the name and 002003 if nothing was dropped.
+    fn undrop_object(&self, key: &ObjectKey) -> SfResult<()>;
+    /// Replaces a live object (for `ALTER`), possibly under a new key.
+    /// Errors with 002003 if it is missing and 002002 if the new key is taken.
+    fn update_object(&self, old: &ObjectKey, object: CatalogObject) -> SfResult<()>;
 }

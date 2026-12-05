@@ -1,5 +1,7 @@
 # Catalog: databases, schemas and tables
 
+Every other object type (warehouses, stages, tags, ...) is stored generically; see [generic-objects.md](generic-objects.md).
+
 ## How Snowflake does it
 
 Snowflake keeps object metadata (databases, schemas, tables and their columns) in the cloud services layer, in a transactional key-value store (FoundationDB). DDL, `USE`, `SHOW` and `DESCRIBE` only touch that metadata, so they run without a warehouse and return straight away.

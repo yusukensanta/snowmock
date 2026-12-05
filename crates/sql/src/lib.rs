@@ -10,22 +10,29 @@
 //! - `CREATE` / `DROP` for databases, schemas and tables; `ALTER TABLE` add/drop
 //!   column and rename
 //! - `USE`, `SHOW DATABASES | SCHEMAS | TABLES`, `DESCRIBE TABLE`
+//! - `CREATE` / `ALTER` / `DROP` / `UNDROP` / `DESCRIBE` / `SHOW` for every
+//!   generic object type (`generic.rs`, types from `snowmock_catalog::object_types`)
 //!
 //! Anything else is reported as not supported, with a Snowflake-style error.
 
 mod ddl;
+mod generic;
 pub mod names;
 mod select;
 mod show;
 mod types;
 
 use snowmock_catalog::show::ShowFilter;
+use std::collections::BTreeMap;
+
+use snowmock_catalog::object_types::ObjectType;
 use snowmock_catalog::{ColumnDef, CreateMode, TableKind};
 use snowmock_core::{SfError, SfResult, Value};
 use sqlparser::ast::Statement;
 use sqlparser::dialect::SnowflakeDialect;
 use sqlparser::parser::Parser;
 
+pub use generic::ObjectAlter;
 pub use names::ObjName;
 
 /// A context function: its value comes from the session, not the data.
@@ -219,6 +226,74 @@ pub enum Compiled {
     },
     /// `DESCRIBE TABLE name`
     DescribeTable(ObjName),
+    /// `CREATE <type> ...` for a generic object type.
+    CreateObject {
+        /// The object type.
+        ty: &'static ObjectType,
+        /// Name (parts allowed by the type's scope).
+        name: ObjName,
+        /// Argument types for functions and procedures, else empty.
+        signature: String,
+        /// What to do if it exists.
+        mode: CreateMode,
+        /// `COMMENT = '...'`.
+        comment: Option<String>,
+        /// Other `KEY = value` properties (secrets masked).
+        properties: BTreeMap<String, String>,
+        /// The rest of the statement, kept as written.
+        definition: Option<String>,
+    },
+    /// `ALTER <type> ...`
+    AlterObject {
+        /// The object type.
+        ty: &'static ObjectType,
+        /// Name.
+        name: ObjName,
+        /// Argument types, else empty.
+        signature: String,
+        /// Skip silently if missing.
+        if_exists: bool,
+        /// What to change.
+        action: ObjectAlter,
+    },
+    /// `DROP <type> ...`
+    DropObject {
+        /// The object type.
+        ty: &'static ObjectType,
+        /// Name.
+        name: ObjName,
+        /// Argument types, else empty.
+        signature: String,
+        /// Skip silently if missing.
+        if_exists: bool,
+    },
+    /// `UNDROP <type> name`
+    UndropObject {
+        /// The object type.
+        ty: &'static ObjectType,
+        /// Name.
+        name: ObjName,
+        /// Argument types, else empty.
+        signature: String,
+    },
+    /// `DESCRIBE <type> name`
+    DescribeObject {
+        /// The object type.
+        ty: &'static ObjectType,
+        /// Name.
+        name: ObjName,
+        /// Argument types, else empty.
+        signature: String,
+    },
+    /// `SHOW <plural>`
+    ShowObjects {
+        /// The object type (as named in the plural).
+        ty: &'static ObjectType,
+        /// Where to look.
+        scope: ShowScope,
+        /// LIKE / STARTS WITH / LIMIT.
+        filter: ShowFilter,
+    },
 }
 
 /// Compiles one SQL statement.
@@ -227,6 +302,9 @@ pub enum Compiled {
 /// - `001003` / `42000` when the text does not parse.
 /// - `SNOWMOCK-0001` / `0A000` for valid SQL that snowmock cannot run yet.
 pub fn compile(sql: &str) -> SfResult<Compiled> {
+    if let Some(generic) = generic::compile(sql) {
+        return generic;
+    }
     let mut statements = Parser::parse_sql(&SnowflakeDialect {}, sql).map_err(|e| {
         SfError::new(
             "001003",
@@ -484,11 +562,185 @@ mod tests {
     }
 
     #[test]
+    fn generic_create_with_properties_and_definition() {
+        let Compiled::CreateObject {
+            ty,
+            name: n,
+            mode,
+            comment,
+            properties,
+            definition,
+            ..
+        } = compiled(
+            "create or replace warehouse compute_wh warehouse_size = 'XSMALL' auto_suspend = 60 comment = 'etl';",
+        )
+        else {
+            panic!("not generic")
+        };
+        assert_eq!(ty.name, "WAREHOUSE");
+        assert_eq!(n, name(&["COMPUTE_WH"]));
+        assert_eq!(mode, CreateMode::Replace);
+        assert_eq!(comment.as_deref(), Some("etl"));
+        assert_eq!(
+            properties.get("WAREHOUSE_SIZE").map(String::as_str),
+            Some("XSMALL")
+        );
+        assert_eq!(
+            properties.get("AUTO_SUSPEND").map(String::as_str),
+            Some("60")
+        );
+        assert_eq!(definition, None);
+
+        let Compiled::CreateObject {
+            ty,
+            properties,
+            definition,
+            ..
+        } = compiled("create secure view db.s.v comment='x' as select 1")
+        else {
+            panic!("not generic")
+        };
+        assert_eq!(ty.name, "VIEW");
+        assert_eq!(
+            properties.get("MODIFIERS").map(String::as_str),
+            Some("SECURE")
+        );
+        assert_eq!(definition.as_deref(), Some("as select 1"));
+
+        let Compiled::CreateObject { properties, .. } =
+            compiled("create user bob password = 'hunter2' default_role = analyst")
+        else {
+            panic!("not generic")
+        };
+        assert_eq!(
+            properties.get("PASSWORD").map(String::as_str),
+            Some("********")
+        );
+        assert_eq!(
+            properties.get("DEFAULT_ROLE").map(String::as_str),
+            Some("ANALYST")
+        );
+    }
+
+    #[test]
+    fn generic_signatures_and_longest_type_match() {
+        let Compiled::CreateObject {
+            ty,
+            signature,
+            definition,
+            ..
+        } = compiled(
+            "create function add_one(x int, label string default 'a') returns int as 'x + 1'",
+        )
+        else {
+            panic!("not generic")
+        };
+        assert_eq!(ty.name, "FUNCTION");
+        assert_eq!(signature, "(NUMBER, VARCHAR)");
+        assert_eq!(definition.as_deref(), Some("returns int as 'x + 1'"));
+        let Compiled::DropObject { signature, .. } =
+            compiled("drop function add_one(number, varchar)")
+        else {
+            panic!("not generic")
+        };
+        assert_eq!(signature, "(NUMBER, VARCHAR)");
+
+        let Compiled::CreateObject { ty, .. } =
+            compiled("create storage integration s3 type = external_stage")
+        else {
+            panic!("not generic")
+        };
+        assert_eq!(
+            (ty.name, ty.storage_name()),
+            ("STORAGE INTEGRATION", "INTEGRATION")
+        );
+    }
+
+    #[test]
+    fn generic_alter_drop_show_describe() {
+        let alter = |sql| match compiled(sql) {
+            Compiled::AlterObject { action, .. } => action,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(
+            alter("alter warehouse w rename to w2"),
+            ObjectAlter::RenameTo(name(&["W2"]))
+        );
+        assert_eq!(
+            alter("alter warehouse w set warehouse_size = 'SMALL', comment = 'c'"),
+            ObjectAlter::Set(
+                [
+                    ("COMMENT".into(), "c".into()),
+                    ("WAREHOUSE_SIZE".into(), "SMALL".into())
+                ]
+                .into()
+            )
+        );
+        assert_eq!(
+            alter("alter warehouse w unset comment, auto_suspend"),
+            ObjectAlter::Unset(vec!["COMMENT".into(), "AUTO_SUSPEND".into()])
+        );
+        assert_eq!(
+            alter("alter warehouse if exists w suspend"),
+            ObjectAlter::Other("suspend".into())
+        );
+
+        assert!(matches!(
+            compiled("drop stage if exists s cascade"),
+            Compiled::DropObject {
+                if_exists: true,
+                ..
+            }
+        ));
+        assert!(matches!(
+            compiled("undrop tag a.b.t"),
+            Compiled::UndropObject { .. }
+        ));
+        assert!(matches!(
+            compiled("desc file format ff"),
+            Compiled::DescribeObject { .. }
+        ));
+        let Compiled::ShowObjects { ty, scope, filter } =
+            compiled("show terse file formats like 'csv%' in schema raw starts with 'CSV' limit 3")
+        else {
+            panic!("not show")
+        };
+        assert_eq!(ty.name, "FILE FORMAT");
+        assert_eq!(scope, ShowScope::Schema(name(&["RAW"])));
+        assert_eq!(filter.limit, Some(3));
+        assert!(matches!(
+            compiled("show warehouses"),
+            Compiled::ShowObjects {
+                scope: ShowScope::Default,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn generic_errors_and_fallthrough() {
+        // UNDROP is not documented for warehouses.
+        assert_eq!(compile("undrop warehouse w").unwrap_err().code, "001003");
+        assert_eq!(compile("create warehouse a.b").unwrap_err().code, "002003");
+        assert_eq!(compile("drop stage s extra").unwrap_err().code, "001003");
+        // Tables, databases and schemas keep their typed path.
+        assert!(matches!(
+            compiled("create table t (a int)"),
+            Compiled::CreateTable { .. }
+        ));
+        assert!(matches!(
+            compiled("show tables"),
+            Compiled::ShowTables { .. }
+        ));
+        assert!(matches!(compiled("drop database d"), Compiled::Drop { .. }));
+    }
+
+    #[test]
     fn unsupported_variants_say_so() {
         for sql in [
             "show databases history",
             "create table t2 clone t",
-            "drop view v",
+            "grant usage on database d to role r",
         ] {
             assert_eq!(compile(sql).unwrap_err().code, "SNOWMOCK-0001", "{sql}");
         }

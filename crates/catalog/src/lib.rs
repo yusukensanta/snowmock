@@ -1,4 +1,4 @@
-//! The catalog: metadata for databases, schemas and tables.
+//! The catalog: metadata for databases, schemas, tables and every other object type.
 //!
 //! Part of the cloud services layer. Objects live in a [`MetadataStore`]
 //! ([`MemoryStore`] or [`SqliteStore`]); [`show`] turns them into `SHOW` and
@@ -8,6 +8,8 @@
 
 pub mod memory;
 pub mod model;
+pub mod object;
+pub mod object_types;
 pub mod show;
 pub mod sqlite;
 pub mod store;
@@ -17,6 +19,8 @@ pub use model::{
     ColumnDef, CreateMode, Created, Database, Schema, Table, TableKind, already_exists,
     does_not_exist,
 };
+pub use object::{CatalogObject, ObjectKey};
+pub use object_types::{ObjectType, Scope, Verb};
 pub use sqlite::SqliteStore;
 pub use store::MetadataStore;
 
@@ -78,6 +82,8 @@ mod conformance {
         schemas_and_tables(store);
         replace_and_cascade(store);
         update_table(store);
+        objects(store);
+        object_cascade(store);
     }
 
     fn databases(store: &dyn MetadataStore) {
@@ -221,6 +227,157 @@ mod conformance {
                 .unwrap_err()
                 .code,
             "002003"
+        );
+    }
+
+    fn object(
+        kind: &str,
+        db: Option<&str>,
+        sc: Option<&str>,
+        name: &str,
+        at: i64,
+    ) -> CatalogObject {
+        CatalogObject {
+            key: ObjectKey {
+                kind: kind.into(),
+                database: db.map(Into::into),
+                schema: sc.map(Into::into),
+                name: name.into(),
+                signature: String::new(),
+            },
+            subtype: None,
+            created_on: Timestamp::from_micros(at),
+            owner: "SYSADMIN".into(),
+            comment: None,
+            properties: [("WAREHOUSE_SIZE".to_string(), "XSMALL".to_string())].into(),
+            definition: None,
+        }
+    }
+
+    fn objects(store: &dyn MetadataStore) {
+        let wh = object("WAREHOUSE", None, None, "WH", 10);
+        assert_eq!(
+            store.create_object(wh.clone(), CreateMode::Fail).unwrap(),
+            Created::New
+        );
+        assert_eq!(
+            store
+                .create_object(wh.clone(), CreateMode::Fail)
+                .unwrap_err()
+                .code,
+            "002002"
+        );
+        assert_eq!(
+            store
+                .create_object(wh.clone(), CreateMode::IfNotExists)
+                .unwrap(),
+            Created::AlreadyExisted
+        );
+        assert_eq!(store.object(&wh.key).unwrap(), Some(wh.clone()));
+
+        // A schema-level object needs its schema.
+        let stage = object("STAGE", Some("ODB"), Some("NOPE"), "S1", 11);
+        store.create_database(db("ODB"), CreateMode::Fail).unwrap();
+        assert_eq!(
+            store
+                .create_object(stage.clone(), CreateMode::Fail)
+                .unwrap_err()
+                .code,
+            "002003"
+        );
+        store
+            .create_schema(schema("ODB", "NOPE"), CreateMode::Fail)
+            .unwrap();
+        store
+            .create_object(stage.clone(), CreateMode::Fail)
+            .unwrap();
+        assert_eq!(
+            store.objects("STAGE", Some("ODB"), None).unwrap(),
+            vec![stage.clone()]
+        );
+        assert!(
+            store
+                .objects("STAGE", Some("OTHER"), None)
+                .unwrap()
+                .is_empty()
+        );
+
+        // OR REPLACE keeps the old version for UNDROP; UNDROP needs the name free.
+        let mut v2 = wh.clone();
+        v2.created_on = Timestamp::from_micros(20);
+        assert_eq!(
+            store
+                .create_object(v2.clone(), CreateMode::Replace)
+                .unwrap(),
+            Created::Replaced
+        );
+        assert_eq!(store.undrop_object(&wh.key).unwrap_err().code, "002002");
+        assert!(
+            store
+                .drop_object(&wh.key, Timestamp::from_micros(30))
+                .unwrap()
+        );
+        assert!(
+            !store
+                .drop_object(&wh.key, Timestamp::from_micros(31))
+                .unwrap()
+        );
+        assert_eq!(store.object(&wh.key).unwrap(), None);
+        store.undrop_object(&wh.key).unwrap();
+        assert_eq!(
+            store.object(&wh.key).unwrap(),
+            Some(v2),
+            "most recent drop comes back"
+        );
+
+        // Rename via update; the target must be free.
+        let mut renamed = wh.clone();
+        renamed.key.name = "WH2".into();
+        renamed.comment = Some("x".into());
+        store.update_object(&wh.key, renamed.clone()).unwrap();
+        assert_eq!(store.object(&wh.key).unwrap(), None);
+        assert_eq!(
+            store.objects("WAREHOUSE", None, None).unwrap(),
+            vec![renamed.clone()]
+        );
+        store.create_object(wh.clone(), CreateMode::Fail).unwrap();
+        assert_eq!(
+            store.update_object(&wh.key, renamed).unwrap_err().code,
+            "002002"
+        );
+        let missing = object("WAREHOUSE", None, None, "GONE", 1);
+        assert_eq!(
+            store
+                .update_object(&missing.key, missing.clone())
+                .unwrap_err()
+                .code,
+            "002003"
+        );
+        assert_eq!(
+            store.undrop_object(&missing.key).unwrap_err().code,
+            "002003"
+        );
+    }
+
+    fn object_cascade(store: &dyn MetadataStore) {
+        store.create_database(db("CDB"), CreateMode::Fail).unwrap();
+        store
+            .create_schema(schema("CDB", "S"), CreateMode::Fail)
+            .unwrap();
+        let tag = object("TAG", Some("CDB"), Some("S"), "T", 1);
+        let role = object("DATABASE ROLE", Some("CDB"), None, "R", 1);
+        store.create_object(tag.clone(), CreateMode::Fail).unwrap();
+        store.create_object(role.clone(), CreateMode::Fail).unwrap();
+        store.drop_schema("CDB", "S").unwrap();
+        assert_eq!(store.object(&tag.key).unwrap(), None);
+        assert_eq!(store.object(&role.key).unwrap(), Some(role.clone()));
+        store.drop_database("CDB").unwrap();
+        assert_eq!(store.object(&role.key).unwrap(), None);
+        store.create_database(db("CDB"), CreateMode::Fail).unwrap();
+        assert_eq!(
+            store.undrop_object(&role.key).unwrap_err().code,
+            "002003",
+            "gone with its database"
         );
     }
 
