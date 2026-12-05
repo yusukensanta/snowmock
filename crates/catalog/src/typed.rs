@@ -329,9 +329,20 @@ pub struct Session<'a> {
     pub warehouse: Option<&'a str>,
 }
 
+/// A stable numeric id for SHOW's (internal) `uuid` column, derived from the
+/// name and creation time. Never NULL: drivers scan it into a plain string.
+fn uuid(o: &CatalogObject) -> String {
+    // FNV-1a: deterministic across runs and platforms, unlike std's hasher.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in o.key.name.bytes().chain(o.created_on.as_micros().to_le_bytes()) {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    (hash % 10_000_000_000).to_string()
+}
+
 fn warehouse_row(o: &CatalogObject, s: Session<'_>) -> Vec<Value> {
     let started = prop(o, STATE) != Some("SUSPENDED");
-    let opt = |k: &str| Value::opt_text(prop(o, k).map(str::to_string));
     vec![
         Value::text(&o.key.name),
         Value::text(if started { "STARTED" } else { "SUSPENDED" }),
@@ -368,14 +379,22 @@ fn warehouse_row(o: &CatalogObject, s: Session<'_>) -> Vec<Value> {
         int(0),
         int(0),
         int(0),
-        Value::Null,
+        Value::text(uuid(o)),
         Value::text(prop(o, "SCALING_POLICY").unwrap_or("STANDARD")),
         Value::text("ROLE"),
-        if snowpark(o) {
-            Value::text(prop(o, "RESOURCE_CONSTRAINT").unwrap_or("MEMORY_16X"))
-        } else {
-            opt("RESOURCE_CONSTRAINT")
-        },
+        // Since Snowflake's 2025_07 behaviour change this is always set: the
+        // memory size for Snowpark-optimized warehouses, STANDARD_GEN_<n> for
+        // standard ones (the Terraform provider derives `generation` from it).
+        Value::text(prop(o, "RESOURCE_CONSTRAINT").map_or_else(
+            || {
+                if snowpark(o) {
+                    "MEMORY_16X".to_string()
+                } else {
+                    format!("STANDARD_GEN_{}", prop(o, "GENERATION").unwrap_or("1"))
+                }
+            },
+            str::to_string,
+        )),
         if snowpark(o) {
             Value::Null
         } else {
