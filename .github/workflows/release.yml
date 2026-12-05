@@ -43,16 +43,17 @@ jobs:
       - run: cargo build --profile dist --locked -p snowmock-server --target ${{ matrix.target }}
       - name: Package
         shell: bash
+        env: { TARGET: '${{ matrix.target }}' }
         run: |
-          name="snowmock-${TAG}-${{ matrix.target }}"
+          name="snowmock-${TAG}-${TARGET}"
           mkdir "$name"
           cp LICENSE README.md "$name/"
-          if [[ "${{ matrix.target }}" == *windows* ]]; then
-            cp "target/${{ matrix.target }}/dist/snowmock.exe" "$name/"
+          if [[ "$TARGET" == *windows* ]]; then
+            cp "target/${TARGET}/dist/snowmock.exe" "$name/"
             7z a "$name.zip" "$name" > /dev/null
             echo "ASSET=$name.zip" >> "$GITHUB_ENV"
           else
-            cp "target/${{ matrix.target }}/dist/snowmock" "$name/"
+            cp "target/${TARGET}/dist/snowmock" "$name/"
             tar czf "$name.tar.gz" "$name"
             echo "ASSET=$name.tar.gz" >> "$GITHUB_ENV"
           fi

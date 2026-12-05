@@ -1,2 +1,3 @@
 ignored:
   - DL3008   # apt packages are not version-pinned; base images are pinned and updated by Renovate
+  - DL3006   # false positive: `FROM node-${WITH_NODE_SDK}` refers to internal stages, not images
