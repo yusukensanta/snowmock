@@ -417,13 +417,13 @@ impl CatalogExec<'_> {
                 }
                 TableChange::RenameTo(new) => {
                     // An unqualified new name stays in the table's own schema.
-                    let (nd, ns, nt) = match new.0.as_slice() {
+                    let (new_db, new_schema, new_name) = match new.0.as_slice() {
                         [n] => (table.database.clone(), table.schema.clone(), n.clone()),
                         _ => self.resolve_table(&new, "ALTER TABLE")?,
                     };
-                    table.database = nd;
-                    table.schema = ns;
-                    table.name = nt;
+                    table.database = new_db;
+                    table.schema = new_schema;
+                    table.name = new_name;
                 }
             }
         }
