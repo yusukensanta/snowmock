@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.0](https://github.com/yusukensanta/snowmock/compare/v0.3.0...v0.4.0) (2026-12-05)
+
+
+### Features
+
+* **catalog:** databases, schemas and tables with DDL, USE, SHOW and DESCRIBE ([#43](https://github.com/yusukensanta/snowmock/issues/43)) ([c7994cc](https://github.com/yusukensanta/snowmock/commit/c7994cc1656cf1149b222037e0cd00f8d8401f41))
+
 ## [0.3.0](https://github.com/yusukensanta/snowmock/compare/v0.2.0...v0.3.0) (2026-12-05)
 
 
