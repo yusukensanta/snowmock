@@ -1,0 +1,14 @@
+{
+  "name": "snowmock-client-node",
+  "private": true,
+  "type": "module",
+  "description": "End-to-end tests: the unmodified official Snowflake Node.js driver against a running snowmock.",
+  "packageManager": "pnpm@12.26.0",
+  "scripts": {
+    "test": "vitest run"
+  },
+  "devDependencies": {
+    "snowflake-sdk": "3.4.1",
+    "vitest": "5.1.2"
+  }
+}
