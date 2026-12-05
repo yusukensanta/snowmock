@@ -4,7 +4,11 @@ use snowmock_core::{SfType, Value};
 use snowmock_protocol::login::SessionInfo;
 use snowmock_protocol::query::{QueryResponseData, statement_type};
 use snowmock_protocol::{ColumnMeta, NameValue, SfTypeName, encode};
-use snowmock_service::{Column, QueryOutcome, SessionContext, StatementKind};
+use std::collections::BTreeMap;
+
+use snowmock_core::{SfError, SfResult};
+use snowmock_protocol::query::{BindValue, Binding};
+use snowmock_service::{Bind, Column, QueryOutcome, SessionContext, StatementKind};
 
 /// Session parameters reported to clients. Drivers use `TIMEZONE` to decode
 /// `TIMESTAMP_LTZ` values; Snowflake's default is `America/Los_Angeles`.
@@ -68,8 +72,28 @@ fn encode_value(ty: SfType, value: &Value) -> Option<String> {
     }
 }
 
-/// Builds the JSON result for a finished statement.
-pub(crate) fn query_response(out: &QueryOutcome) -> QueryResponseData {
+/// Converts the request's `bindings` (keyed `"1"`, `"2"`, ...) to service binds.
+pub(crate) fn binds(
+    bindings: Option<&BTreeMap<String, Binding>>,
+) -> SfResult<BTreeMap<usize, Bind>> {
+    let mut out = BTreeMap::new();
+    for (key, b) in bindings.into_iter().flatten() {
+        let position: usize = key
+            .parse()
+            .map_err(|_| SfError::not_supported(format!("named bind variable '{key}'")))?;
+        let value = match &b.value {
+            BindValue::Scalar(v) => v.as_deref(),
+            BindValue::Array(_) => {
+                return Err(SfError::not_supported("array binding (bulk INSERT)"));
+            }
+        };
+        out.insert(position, Bind::new(&b.bind_type, value));
+    }
+    Ok(out)
+}
+
+/// Builds the JSON result for a finished statement that received `bind_count` binds.
+pub(crate) fn query_response(out: &QueryOutcome, bind_count: usize) -> QueryResponseData {
     let statement_type_id = match out.kind {
         StatementKind::Select => statement_type::SELECT,
         StatementKind::Ddl => statement_type::DDL,
@@ -91,6 +115,7 @@ pub(crate) fn query_response(out: &QueryOutcome) -> QueryResponseData {
         out.finished_at.as_micros() / 1000,
     );
     data.parameters = session_parameters();
+    data.number_of_binds = u32::try_from(bind_count).unwrap_or(u32::MAX);
     data
 }
 

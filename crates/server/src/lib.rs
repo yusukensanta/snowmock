@@ -273,6 +273,37 @@ mod tests {
         assert_eq!(res["data"]["rowset"][0][1], "ANALYTICS");
     }
 
+    #[tokio::test]
+    async fn binds_on_the_wire() {
+        let app = app();
+        let token = login(&app).await;
+        let res = call(
+            &app,
+            "/queries/v1/query-request",
+            Some(&token),
+            Some(json!({
+                "sqlText": "select ? as a, ? as b",
+                "bindings": {"1": {"type": "FIXED", "value": "42"}, "2": {"type": "TEXT", "value": "x"}}
+            })),
+        )
+        .await;
+        assert_eq!(res["success"], true, "{res}");
+        assert_eq!(res["data"]["rowset"], json!([["42", "x"]]));
+        assert_eq!(res["data"]["numberOfBinds"], 2);
+
+        let res = call(
+            &app,
+            "/queries/v1/query-request",
+            Some(&token),
+            Some(json!({
+                "sqlText": "select ?",
+                "bindings": {"1": {"type": "TEXT", "value": ["a", "b"]}}
+            })),
+        )
+        .await;
+        assert_eq!(res["code"], "SNOWMOCK-0001");
+    }
+
     #[test]
     fn data_dir_selects_a_persistent_store() {
         let dir = std::env::temp_dir().join(format!("snowmock-test-{}", std::process::id()));

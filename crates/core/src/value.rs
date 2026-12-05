@@ -26,6 +26,42 @@ pub enum Value {
 }
 
 impl Value {
+    /// Parses decimal text exactly (`12.50`, `-3`): a NUMBER, or a FLOAT when it
+    /// has an exponent (`1e3`), as Snowflake types numeric literals.
+    #[must_use]
+    pub fn parse_number(text: &str) -> Option<Self> {
+        let (negative, body) = match text.strip_prefix('-') {
+            Some(rest) => (true, rest),
+            None => (false, text.strip_prefix('+').unwrap_or(text)),
+        };
+        if body.is_empty()
+            || !body
+                .chars()
+                .all(|c| c.is_ascii_digit() || ".eE+-".contains(c))
+        {
+            return None;
+        }
+        if body.contains(['e', 'E']) {
+            let v: f64 = body.parse().ok()?;
+            return Some(Self::Float(if negative { -v } else { v }));
+        }
+        let (int_part, frac_part) = body.split_once('.').unwrap_or((body, ""));
+        if !(int_part.chars().chain(frac_part.chars())).all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        let scale = u8::try_from(frac_part.len()).ok()?;
+        let digits = format!("{int_part}{frac_part}");
+        let unscaled: i128 = if digits.is_empty() {
+            0
+        } else {
+            digits.parse().ok()?
+        };
+        Some(Self::Number {
+            unscaled: if negative { -unscaled } else { unscaled },
+            scale,
+        })
+    }
+
     /// A VARCHAR value.
     pub fn text(s: impl Into<String>) -> Self {
         Self::Text(s.into())
