@@ -26,7 +26,9 @@ jobs:
           manifest-file: .github/.release-please-manifest.json
 
   # release-please bumps the version in Cargo.toml but not Cargo.lock; refresh the
-  # lock file on the release PR so `--locked` builds keep working.
+  # lock file on the release PR so main stays consistent. The release build does
+  # not depend on this (release.yml syncs the lock itself): merging the PR
+  # before this job pushes loses the update, which broke v0.6.0's build.
   lockfile:
     needs: release-please
     if: needs.release-please.outputs.pr
