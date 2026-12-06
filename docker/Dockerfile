@@ -1,4 +1,4 @@
-# syntax=docker/dockerfile:1.10
+# syntax=docker/dockerfile:1.29
 #
 # One Dockerfile, many variants. Build args pick which tools are baked in; each
 # toggle selects a named stage (e.g. node-true / node-false), so BuildKit never
