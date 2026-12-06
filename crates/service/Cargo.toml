@@ -12,6 +12,8 @@ publish.workspace = true
 snowmock-core.workspace = true
 snowmock-catalog.workspace = true
 snowmock-sql.workspace = true
+snowmock-exec.workspace = true
+snowmock-storage.workspace = true
 uuid.workspace = true
 
 [lints]

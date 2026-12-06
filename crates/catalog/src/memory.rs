@@ -7,12 +7,15 @@ use snowmock_core::{SfError, SfResult, Timestamp};
 
 use crate::model::{CreateMode, Created, Database, Schema, Table, already_exists, does_not_exist};
 use crate::object::{CatalogObject, ObjectKey};
+use crate::partition::PartitionMeta;
 use crate::store::MetadataStore;
 
 #[derive(Debug, Default)]
 struct SchemaEntry {
     info: Option<Schema>,
     tables: BTreeMap<String, Table>,
+    /// Partitions per table name; dropped together with the table or schema.
+    partitions: BTreeMap<String, Vec<PartitionMeta>>,
 }
 
 #[derive(Debug)]
@@ -148,7 +151,7 @@ impl MetadataStore for MemoryStore {
             schema.name.clone(),
             SchemaEntry {
                 info: Some(schema),
-                tables: BTreeMap::new(),
+                ..SchemaEntry::default()
             },
         );
         Ok(outcome.unwrap_or(Created::New))
@@ -192,6 +195,8 @@ impl MetadataStore for MemoryStore {
         if outcome == Some(Created::AlreadyExisted) {
             return Ok(Created::AlreadyExisted);
         }
+        // A replaced table starts empty.
+        schema.partitions.remove(&table.name);
         schema.tables.insert(table.name.clone(), table);
         Ok(outcome.unwrap_or(Created::New))
     }
@@ -201,7 +206,10 @@ impl MetadataStore for MemoryStore {
             .lock()?
             .get_mut(database)
             .and_then(|db| db.schemas.get_mut(schema))
-            .and_then(|s| s.tables.remove(name))
+            .and_then(|s| {
+                s.partitions.remove(name);
+                s.tables.remove(name)
+            })
             .is_some())
     }
 
@@ -254,13 +262,19 @@ impl MetadataStore for MemoryStore {
                 return Err(already_exists(&table.name));
             }
         }
+        let mut parts = Vec::new();
         if let Some(s) = dbs.get_mut(db).and_then(|d| d.schemas.get_mut(sc)) {
             s.tables.remove(name);
+            parts = s.partitions.remove(name).unwrap_or_default();
         }
         if let Some(s) = dbs
             .get_mut(&table.database)
             .and_then(|d| d.schemas.get_mut(&table.schema))
         {
+            // Partitions follow the table when it is renamed or moved.
+            if !parts.is_empty() {
+                s.partitions.insert(table.name.clone(), parts);
+            }
             s.tables.insert(table.name.clone(), table);
         }
         Ok(())
@@ -345,5 +359,32 @@ impl MetadataStore for MemoryStore {
             entry.object = object;
         }
         Ok(())
+    }
+
+    fn add_partitions(&self, table: (&str, &str, &str), parts: Vec<PartitionMeta>) -> SfResult<()> {
+        let (db, sc, name) = table;
+        let mut dbs = self.lock()?;
+        let schema = dbs
+            .get_mut(db)
+            .and_then(|d| d.schemas.get_mut(sc))
+            .filter(|s| s.tables.contains_key(name))
+            .ok_or_else(|| does_not_exist("Table", &format!("{db}.{sc}.{name}")))?;
+        schema
+            .partitions
+            .entry(name.to_string())
+            .or_default()
+            .extend(parts);
+        Ok(())
+    }
+
+    fn partitions(&self, table: (&str, &str, &str)) -> SfResult<Vec<PartitionMeta>> {
+        let (db, sc, name) = table;
+        Ok(self
+            .lock()?
+            .get(db)
+            .and_then(|d| d.schemas.get(sc))
+            .and_then(|s| s.partitions.get(name))
+            .cloned()
+            .unwrap_or_default())
     }
 }

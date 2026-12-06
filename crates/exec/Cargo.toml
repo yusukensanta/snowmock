@@ -10,6 +10,11 @@ publish.workspace = true
 
 [dependencies]
 snowmock-core.workspace = true
+snowmock-catalog.workspace = true
+snowmock-storage.workspace = true
+datafusion.workspace = true
+arrow.workspace = true
+tokio.workspace = true
 
 [lints]
 workspace = true

@@ -30,7 +30,7 @@ snowmock-protocol = { path = "crates/protocol" }
 snowmock-server = { path = "crates/server" }
 
 # engine and data (used from M1/M2 onwards)
-datafusion = { version = "56", default-features = false, features = ["nested_expressions", "parquet", "regex_expressions", "unicode_expressions"] }
+datafusion = { version = "56", default-features = false, features = ["sql", "datetime_expressions", "math_expressions", "nested_expressions", "parquet", "regex_expressions", "string_expressions", "unicode_expressions"] }
 arrow = "60"
 parquet = { version = "60", features = ["async", "object_store"] }
 object_store = "0.14"

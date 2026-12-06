@@ -12,6 +12,7 @@ use crate::model::{
     parse_kind,
 };
 use crate::object::{CatalogObject, ObjectKey};
+use crate::partition::{ColumnStats, PartitionMeta};
 use crate::store::MetadataStore;
 
 const SCHEMA_SQL: &str = "
@@ -66,6 +67,21 @@ CREATE TABLE IF NOT EXISTS objects (
 CREATE UNIQUE INDEX IF NOT EXISTS objects_live
     ON objects (kind, ifnull(database, ''), ifnull(schema, ''), name, signature)
     WHERE dropped_on IS NULL;
+-- A table version is the ordered list of its micro-partitions (id order).
+-- Partitions follow a renamed table (ON UPDATE) and go with a dropped one.
+CREATE TABLE IF NOT EXISTS partitions (
+    id         INTEGER PRIMARY KEY,
+    database   TEXT NOT NULL,
+    schema     TEXT NOT NULL,
+    tbl        TEXT NOT NULL,
+    path       TEXT NOT NULL,
+    row_count  INTEGER NOT NULL,
+    bytes      INTEGER NOT NULL,
+    created_on INTEGER NOT NULL,
+    columns    TEXT NOT NULL,
+    FOREIGN KEY (database, schema, tbl) REFERENCES tables(database, schema, name)
+        ON DELETE CASCADE ON UPDATE CASCADE
+);
 ";
 
 const OBJECT_COLUMNS: &str = "kind, database, schema, name, signature, subtype, created_on, owner, comment, properties, definition";
@@ -619,12 +635,27 @@ impl MetadataStore for SqliteStore {
                 return Err(already_exists(&table.name));
             }
         }
+        // UPDATE (not delete + insert) so the partitions' foreign key follows
+        // the table instead of cascading a delete.
         tx.execute(
-            "DELETE FROM tables WHERE database = ?1 AND schema = ?2 AND name = ?3",
-            [db, sc, name],
+            "UPDATE tables SET database = ?1, schema = ?2, name = ?3, kind = ?4, created_on = ?5, \
+             owner = ?6, comment = ?7, columns = ?8 \
+             WHERE database = ?9 AND schema = ?10 AND name = ?11",
+            params![
+                table.database,
+                table.schema,
+                table.name,
+                table.kind.as_show_kind(),
+                table.created_on.as_micros(),
+                table.owner,
+                table.comment,
+                columns_json(&table)?,
+                db,
+                sc,
+                name
+            ],
         )
         .map_err(|e| sql_err(&e))?;
-        insert_table(&tx, &table)?;
         tx.commit().map_err(|e| sql_err(&e))
     }
 
@@ -716,5 +747,68 @@ impl MetadataStore for SqliteStore {
         .map_err(|e| sql_err(&e))?;
         insert_object(&tx, &object)?;
         tx.commit().map_err(|e| sql_err(&e))
+    }
+
+    fn add_partitions(&self, table: (&str, &str, &str), parts: Vec<PartitionMeta>) -> SfResult<()> {
+        let (db, sc, name) = table;
+        let mut conn = self.conn()?;
+        let tx = conn.transaction().map_err(|e| sql_err(&e))?;
+        if !exists(
+            &tx,
+            "SELECT 1 FROM tables WHERE database = ?1 AND schema = ?2 AND name = ?3",
+            &[&db, &sc, &name],
+        )? {
+            return Err(does_not_exist("Table", &format!("{db}.{sc}.{name}")));
+        }
+        for p in parts {
+            let columns =
+                serde_json::to_string(&p.columns).map_err(|e| SfError::internal(e.to_string()))?;
+            tx.execute(
+                "INSERT INTO partitions (database, schema, tbl, path, row_count, bytes, created_on, columns) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    db,
+                    sc,
+                    name,
+                    p.path,
+                    i64::try_from(p.row_count).unwrap_or(i64::MAX),
+                    i64::try_from(p.bytes).unwrap_or(i64::MAX),
+                    p.created_on.as_micros(),
+                    columns
+                ],
+            )
+            .map_err(|e| sql_err(&e))?;
+        }
+        tx.commit().map_err(|e| sql_err(&e))
+    }
+
+    fn partitions(&self, table: (&str, &str, &str)) -> SfResult<Vec<PartitionMeta>> {
+        let (db, sc, name) = table;
+        let conn = self.conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT path, row_count, bytes, created_on, columns FROM partitions \
+                 WHERE database = ?1 AND schema = ?2 AND tbl = ?3 ORDER BY id",
+            )
+            .map_err(|e| sql_err(&e))?;
+        let raws: Vec<(String, i64, i64, i64, String)> = stmt
+            .query_map(params![db, sc, name], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })
+            .and_then(Iterator::collect)
+            .map_err(|e| sql_err(&e))?;
+        raws.into_iter()
+            .map(|(path, rows, bytes, created, columns)| {
+                let columns: Vec<ColumnStats> = serde_json::from_str(&columns)
+                    .map_err(|e| SfError::internal(format!("bad partition stats JSON: {e}")))?;
+                Ok(PartitionMeta {
+                    path,
+                    row_count: u64::try_from(rows).unwrap_or_default(),
+                    bytes: u64::try_from(bytes).unwrap_or_default(),
+                    created_on: Timestamp::from_micros(created),
+                    columns,
+                })
+            })
+            .collect()
     }
 }
