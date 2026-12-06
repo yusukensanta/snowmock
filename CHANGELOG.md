@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.6.1](https://github.com/yusukensanta/snowmock/compare/v0.6.0...v0.6.1) (2026-12-06)
+
+
+### Bug Fixes
+
+* **release:** build releases even when the lock file refresh lost the race ([#57](https://github.com/yusukensanta/snowmock/issues/57)) ([6ed478a](https://github.com/yusukensanta/snowmock/commit/6ed478af716f38f2c1230c8cda71ff93f1893f58))
+
 ## [0.6.0](https://github.com/yusukensanta/snowmock/compare/v0.5.0...v0.6.0) (2026-12-05)
 
 

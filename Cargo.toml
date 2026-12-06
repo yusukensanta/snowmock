@@ -4,7 +4,7 @@ members = ["crates/*"]
 default-members = ["crates/server"]
 
 [workspace.package]
-version = "0.6.0"          # x-release-please-version
+version = "0.6.1"          # x-release-please-version
 edition = "2024"
 rust-version = "1.91"      # MSRV: stable minus ~6 releases, checked in CI
 license = "Apache-2.0"
