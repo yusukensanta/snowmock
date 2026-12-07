@@ -1,4 +1,4 @@
-msrv = "1.91"
+msrv = "1.95"
 # All time must come from snowmock_core::clock::Clock (virtual in tests).
 disallowed-methods = [
   { path = "std::time::SystemTime::now", reason = "use snowmock_core::Clock" },
