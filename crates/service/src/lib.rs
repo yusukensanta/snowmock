@@ -8,6 +8,7 @@
 //! itself; queries that need data will be handed to a warehouse from M2 on.
 
 mod catalog_exec;
+mod data_exec;
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -96,6 +97,8 @@ pub enum StatementKind {
     Select,
     /// DDL and session commands (CREATE, DROP, ALTER, USE).
     Ddl,
+    /// `INSERT`.
+    Insert,
 }
 
 /// Result of a successful statement.
@@ -220,6 +223,7 @@ fn gone_session() -> SfError {
 pub struct Service {
     clock: Arc<dyn Clock>,
     catalog: Arc<dyn MetadataStore>,
+    engine: snowmock_exec::Engine,
     sessions: RwLock<HashMap<String, Arc<Mutex<Session>>>>,
     next_session_id: AtomicU64,
 }
@@ -234,9 +238,25 @@ impl Service {
     /// Creates a service with the given metadata store.
     #[must_use]
     pub fn with_catalog(clock: Arc<dyn Clock>, catalog: Arc<dyn MetadataStore>) -> Self {
+        Self::with_storage(
+            clock,
+            catalog,
+            snowmock_storage::PartitionStore::in_memory(),
+        )
+    }
+
+    /// Creates a service with the given metadata store and partition storage
+    /// (table data).
+    #[must_use]
+    pub fn with_storage(
+        clock: Arc<dyn Clock>,
+        catalog: Arc<dyn MetadataStore>,
+        storage: snowmock_storage::PartitionStore,
+    ) -> Self {
         Self {
             clock,
             catalog,
+            engine: snowmock_exec::Engine::new(storage),
             sessions: RwLock::new(HashMap::new()),
             next_session_id: AtomicU64::new(1),
         }
@@ -421,6 +441,7 @@ impl Service {
             other => {
                 let out = catalog_exec::CatalogExec {
                     store: self.catalog.as_ref(),
+                    engine: &self.engine,
                     context: &mut s.context,
                     now: self.clock.now(),
                 }
@@ -898,6 +919,119 @@ mod tests {
     }
 
     #[test]
+    fn insert_and_select_round_trip() {
+        let svc = service();
+        let token = login(&svc).session_token;
+        status(&svc, &token, "create database d");
+        status(
+            &svc,
+            &token,
+            "create table t (id int not null, note varchar(5), added string default 'yes')",
+        );
+        let out = run(
+            &svc,
+            &token,
+            "insert into t (id, note) values (2, 'b'), (1, null)",
+        );
+        assert_eq!(out.kind, StatementKind::Insert);
+        assert_eq!(
+            out.rows,
+            [vec![Value::Number {
+                unscaled: 2,
+                scale: 0
+            }]]
+        );
+        let out = run(&svc, &token, "select id, note, added from t order by id");
+        assert_eq!(out.kind, StatementKind::Select);
+        assert_eq!(
+            out.columns
+                .iter()
+                .map(|c| (c.name.as_str(), c.ty))
+                .collect::<Vec<_>>(),
+            [
+                ("ID", SfType::INTEGER),
+                ("NOTE", SfType::Varchar { length: 5 }),
+                ("ADDED", SfType::TEXT)
+            ]
+        );
+        assert_eq!(
+            out.rows,
+            [
+                vec![
+                    Value::Number {
+                        unscaled: 1,
+                        scale: 0
+                    },
+                    Value::Null,
+                    Value::text("yes")
+                ],
+                vec![
+                    Value::Number {
+                        unscaled: 2,
+                        scale: 0
+                    },
+                    Value::text("b"),
+                    Value::text("yes")
+                ],
+            ]
+        );
+        let tables = run(&svc, &token, "show tables");
+        let rows_col = tables
+            .columns
+            .iter()
+            .position(|c| c.name == "rows")
+            .unwrap();
+        assert_eq!(
+            tables.rows[0][rows_col],
+            Value::Number {
+                unscaled: 2,
+                scale: 0
+            }
+        );
+        assert_eq!(
+            svc.execute(&token, "select * from missing")
+                .unwrap_err()
+                .error
+                .code,
+            "002003"
+        );
+    }
+
+    #[test]
+    fn table_data_survives_a_restart() {
+        let dir = std::env::temp_dir().join(format!("snowmock-svc-{}", std::process::id()));
+        let open = || {
+            Service::with_storage(
+                Arc::new(VirtualClock::starting_at(Timestamp::from_micros(0))),
+                Arc::new(
+                    snowmock_catalog::SqliteStore::open(&dir.join("metadata.sqlite3")).unwrap(),
+                ),
+                snowmock_storage::PartitionStore::local(&dir).unwrap(),
+            )
+        };
+        std::fs::create_dir_all(&dir).unwrap();
+        {
+            let svc = open();
+            let token = login(&svc).session_token;
+            status(&svc, &token, "create database d");
+            status(&svc, &token, "create table t (id int)");
+            run(&svc, &token, "insert into t values (1), (2), (3)");
+        }
+        let svc = open();
+        let token = login(&svc).session_token;
+        let out = run(&svc, &token, "select count(*) from d.public.t");
+        assert_eq!(
+            out.rows,
+            [vec![Value::Number {
+                unscaled: 3,
+                scale: 0
+            }]]
+        );
+        assert!(std::fs::read_dir(dir.join("partitions")).unwrap().count() >= 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn functions_and_shared_namespaces() {
         let svc = service();
         let token = login(&svc).session_token;
@@ -1115,8 +1249,9 @@ mod tests {
     fn errors_carry_the_query_id() {
         let svc = service();
         let token = login(&svc).session_token;
+        // No current database: Snowflake refuses an unqualified table name.
         let err = svc.execute(&token, "select * from t").unwrap_err();
-        assert_eq!(err.error.code, "SNOWMOCK-0001");
+        assert_eq!(err.error.code, "090105");
         assert!(err.query_id.is_some());
     }
 

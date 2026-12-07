@@ -23,6 +23,14 @@ pub enum Value {
     Boolean(bool),
     /// A `TIMESTAMP_LTZ` instant, in nanoseconds since the Unix epoch (UTC).
     TimestampLtz(i128),
+    /// A `TIMESTAMP_NTZ` wall-clock time, in nanoseconds since 1970-01-01 00:00.
+    TimestampNtz(i128),
+    /// A DATE, in days since 1970-01-01.
+    Date(i32),
+    /// A TIME, in nanoseconds since midnight.
+    Time(i64),
+    /// A BINARY value.
+    Binary(Vec<u8>),
 }
 
 impl Value {
@@ -100,6 +108,12 @@ impl Value {
             }),
             Self::Boolean(_) => Some(SfType::Boolean),
             Self::TimestampLtz(_) => Some(SfType::TimestampLtz { scale: 9 }),
+            Self::TimestampNtz(_) => Some(SfType::TimestampNtz { scale: 9 }),
+            Self::Date(_) => Some(SfType::Date),
+            Self::Time(_) => Some(SfType::Time { scale: 9 }),
+            Self::Binary(b) => Some(SfType::Binary {
+                length: u32::try_from(b.len()).unwrap_or(u32::MAX).max(1),
+            }),
         }
     }
 }

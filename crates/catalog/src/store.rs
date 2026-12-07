@@ -14,6 +14,7 @@ use snowmock_core::Timestamp;
 
 use crate::model::{CreateMode, Created, Database, Schema, Table};
 use crate::object::{CatalogObject, ObjectKey};
+use crate::partition::PartitionMeta;
 
 /// Storage for catalog objects. Names passed in are canonical.
 pub trait MetadataStore: Send + Sync + std::fmt::Debug {
@@ -68,4 +69,12 @@ pub trait MetadataStore: Send + Sync + std::fmt::Debug {
     /// Replaces a live object (for `ALTER`), possibly under a new key.
     /// Errors with 002003 if it is missing and 002002 if the new key is taken.
     fn update_object(&self, old: &ObjectKey, object: CatalogObject) -> SfResult<()>;
+
+    /// Appends partitions to a table (a new table version). Errors with 002003
+    /// if the table does not exist. Dropping, replacing or renaming the table
+    /// drops or carries its partitions with it.
+    fn add_partitions(&self, table: (&str, &str, &str), parts: Vec<PartitionMeta>) -> SfResult<()>;
+    /// A table's partitions in the order they were added (empty for a table
+    /// without data or one that does not exist).
+    fn partitions(&self, table: (&str, &str, &str)) -> SfResult<Vec<PartitionMeta>>;
 }

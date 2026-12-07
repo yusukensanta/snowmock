@@ -11,6 +11,7 @@ pub mod model;
 pub mod object;
 pub mod object_types;
 pub mod parameters;
+pub mod partition;
 pub mod show;
 pub mod sqlite;
 pub mod store;
@@ -23,6 +24,7 @@ pub use model::{
 };
 pub use object::{CatalogObject, ObjectKey};
 pub use object_types::{ObjectType, Scope, Verb};
+pub use partition::{ColumnStats, PartitionMeta};
 pub use sqlite::SqliteStore;
 pub use store::MetadataStore;
 
@@ -86,6 +88,7 @@ mod conformance {
         update_table(store);
         objects(store);
         object_cascade(store);
+        partitions(store);
     }
 
     fn databases(store: &dyn MetadataStore) {
@@ -254,6 +257,85 @@ mod conformance {
             properties: [("WAREHOUSE_SIZE".to_string(), "XSMALL".to_string())].into(),
             definition: None,
         }
+    }
+
+    fn part(path: &str, rows: u64) -> PartitionMeta {
+        PartitionMeta {
+            path: path.into(),
+            row_count: rows,
+            bytes: 100,
+            created_on: Timestamp::from_micros(1),
+            columns: vec![ColumnStats {
+                name: "ID".into(),
+                min: Some("1".into()),
+                max: Some("9".into()),
+                null_count: 0,
+            }],
+        }
+    }
+
+    fn partitions(store: &dyn MetadataStore) {
+        store.create_database(db("PDB"), CreateMode::Fail).unwrap();
+        store
+            .create_schema(schema("PDB", "S"), CreateMode::Fail)
+            .unwrap();
+        store
+            .create_table(table("PDB", "S", "T"), CreateMode::Fail)
+            .unwrap();
+        let key = ("PDB", "S", "T");
+        assert!(store.partitions(key).unwrap().is_empty());
+        store
+            .add_partitions(key, vec![part("a", 2), part("b", 3)])
+            .unwrap();
+        store.add_partitions(key, vec![part("c", 1)]).unwrap();
+        let paths: Vec<String> = store
+            .partitions(key)
+            .unwrap()
+            .into_iter()
+            .map(|p| p.path)
+            .collect();
+        assert_eq!(
+            paths,
+            ["a", "b", "c"],
+            "insertion order is the table version"
+        );
+        assert_eq!(
+            store.partitions(key).unwrap()[0],
+            part("a", 2),
+            "stats round-trip"
+        );
+        assert_eq!(
+            store
+                .add_partitions(("PDB", "S", "NOPE"), vec![part("x", 1)])
+                .unwrap_err()
+                .code,
+            "002003"
+        );
+
+        // Rename carries partitions; drop and replace remove them.
+        let mut renamed = store.table("PDB", "S", "T").unwrap().unwrap();
+        renamed.name = "T2".into();
+        store.update_table(key, renamed).unwrap();
+        assert!(store.partitions(key).unwrap().is_empty());
+        assert_eq!(store.partitions(("PDB", "S", "T2")).unwrap().len(), 3);
+        store
+            .create_table(table("PDB", "S", "T2"), CreateMode::Replace)
+            .unwrap();
+        assert!(store.partitions(("PDB", "S", "T2")).unwrap().is_empty());
+        store
+            .add_partitions(("PDB", "S", "T2"), vec![part("d", 1)])
+            .unwrap();
+        store.drop_schema("PDB", "S").unwrap();
+        store
+            .create_schema(schema("PDB", "S"), CreateMode::Fail)
+            .unwrap();
+        store
+            .create_table(table("PDB", "S", "T2"), CreateMode::Fail)
+            .unwrap();
+        assert!(
+            store.partitions(("PDB", "S", "T2")).unwrap().is_empty(),
+            "gone with the schema"
+        );
     }
 
     fn objects(store: &dyn MetadataStore) {

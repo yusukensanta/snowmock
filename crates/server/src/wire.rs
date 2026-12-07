@@ -54,6 +54,17 @@ fn column_meta(col: &Column) -> ColumnMeta {
     if col.nullable { meta } else { meta.not_null() }
 }
 
+/// The fractional-seconds scale of a time-like column type (9 otherwise).
+fn scale_of(ty: SfType) -> u8 {
+    match ty {
+        SfType::Time { scale }
+        | SfType::TimestampNtz { scale }
+        | SfType::TimestampLtz { scale }
+        | SfType::TimestampTz { scale } => scale,
+        _ => 9,
+    }
+}
+
 /// Encodes one value for a column of type `ty`.
 fn encode_value(ty: SfType, value: &Value) -> Option<String> {
     match value {
@@ -62,6 +73,10 @@ fn encode_value(ty: SfType, value: &Value) -> Option<String> {
         Value::Float(f) => Some(encode::real(*f)),
         Value::Text(s) => Some(s.clone()),
         Value::Boolean(b) => Some(encode::boolean(*b)),
+        Value::TimestampNtz(nanos) => Some(encode::timestamp(*nanos, scale_of(ty))),
+        Value::Date(days) => Some(encode::date(*days)),
+        Value::Time(nanos) => Some(encode::time(*nanos, scale_of(ty))),
+        Value::Binary(bytes) => Some(encode::binary(bytes)),
         Value::TimestampLtz(nanos) => {
             let scale = match ty {
                 SfType::TimestampLtz { scale } => scale,
@@ -97,6 +112,7 @@ pub(crate) fn query_response(out: &QueryOutcome, bind_count: usize) -> QueryResp
     let statement_type_id = match out.kind {
         StatementKind::Select => statement_type::SELECT,
         StatementKind::Ddl => statement_type::DDL,
+        StatementKind::Insert => statement_type::INSERT,
     };
     let mut data = QueryResponseData::json(
         out.query_id.clone(),

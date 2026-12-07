@@ -18,6 +18,7 @@
 mod ddl;
 mod generic;
 pub mod names;
+mod query;
 mod select;
 mod show;
 mod types;
@@ -34,6 +35,7 @@ use sqlparser::parser::Parser;
 
 pub use generic::ObjectAlter;
 pub use names::ObjName;
+pub use query::{SqlQuery, engine_expr};
 
 /// A context function: its value comes from the session, not the data.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -305,6 +307,17 @@ pub enum Compiled {
         /// Argument types, else empty.
         signature: String,
     },
+    /// A query over tables (`SELECT ... FROM`), run by the engine.
+    Query(SqlQuery),
+    /// `INSERT INTO t [(cols)] { VALUES ... | SELECT ... }`
+    Insert {
+        /// Target table.
+        table: ObjName,
+        /// Target columns, canonical; empty means all, in table order.
+        columns: Vec<String>,
+        /// The rows to insert.
+        source: SqlQuery,
+    },
     /// `SHOW PARAMETERS ...`
     ShowParameters {
         /// Where to look.
@@ -350,12 +363,60 @@ pub fn compile(sql: &str) -> SfResult<Compiled> {
         ));
     }
     let stmt = statements.remove(0);
-    if let Statement::Query(query) = &stmt {
-        return select::compile_query(query);
+    match stmt {
+        // Engine-free SELECT statements (constants, context functions, binds) first;
+        // anything else is a query for the engine.
+        Statement::Query(query) => {
+            return match select::compile_query(&query) {
+                Ok(c) => Ok(c),
+                Err(e) if e.code == "SNOWMOCK-0001" => {
+                    let q = SqlQuery::new(*query);
+                    if q.has_placeholders() {
+                        Err(SfError::not_supported(
+                            "bind variables in queries over tables (planned)",
+                        ))
+                    } else {
+                        Ok(Compiled::Query(q))
+                    }
+                }
+                Err(e) => Err(e),
+            };
+        }
+        Statement::Insert(insert) => return insert_statement(insert),
+        // Placeholders in INSERT sources are rejected in insert_statement.
+        _ => {}
     }
     ddl::compile(&stmt)
         .or_else(|| show::compile(&stmt))
         .unwrap_or_else(|| Err(not_supported(&stmt)))
+}
+
+fn insert_statement(insert: sqlparser::ast::Insert) -> SfResult<Compiled> {
+    let sqlparser::ast::TableObject::TableName(table) = &insert.table else {
+        return Err(SfError::not_supported("INSERT INTO TABLE(<function>)"));
+    };
+    if insert.overwrite {
+        return Err(SfError::not_supported("INSERT OVERWRITE"));
+    }
+    let Some(source) = insert.source else {
+        return Err(SfError::not_supported("INSERT without VALUES or SELECT"));
+    };
+    let source = SqlQuery::new(*source);
+    if source.has_placeholders() {
+        return Err(SfError::not_supported(
+            "bind variables in INSERT (planned, with array binding)",
+        ));
+    }
+    let columns = insert
+        .columns
+        .iter()
+        .map(|c| names::obj_name(c, 1).map(|n| n.last().to_string()))
+        .collect::<SfResult<Vec<_>>>()?;
+    Ok(Compiled::Insert {
+        table: names::obj_name(table, 3)?,
+        columns,
+        source,
+    })
 }
 
 pub(crate) fn not_supported(stmt: &impl std::fmt::Display) -> SfError {
@@ -835,10 +896,29 @@ mod tests {
     }
 
     #[test]
-    fn table_queries_are_not_supported_yet() {
-        let err = compile("select * from t").unwrap_err();
-        assert_eq!(err.code, "SNOWMOCK-0001");
-        assert_eq!(err.sqlstate, "0A000");
+    fn table_queries_and_inserts_compile() {
+        assert!(matches!(compiled("select a from t"), Compiled::Query(_)));
+        let Compiled::Insert {
+            table,
+            columns,
+            source,
+        } = compiled("insert into raw.t (a, \"b\") values (1, 'x'), (2, null)")
+        else {
+            panic!("not an insert")
+        };
+        assert_eq!(table, name(&["RAW", "T"]));
+        assert_eq!(columns, ["A", "b"]);
+        assert!(source.is_values());
+        assert!(matches!(
+            compiled("insert into t select * from u"),
+            Compiled::Insert { .. }
+        ));
+        assert_eq!(
+            compile("insert overwrite into t values (1)")
+                .unwrap_err()
+                .code,
+            "SNOWMOCK-0001"
+        );
     }
 
     #[test]

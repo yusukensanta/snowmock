@@ -88,7 +88,7 @@ describe("errors", () => {
   });
 
   it("reports unsupported statements clearly, with a query id", async () => {
-    const err = await query(conn, "select * from orders").catch((e) => e);
+    const err = await query(conn, "grant usage on database d to role r").catch((e) => e);
     expect(err.code).toBe("SNOWMOCK-0001");
     expect(err.sqlState).toBe("0A000");
     expect(err.data.queryId).toMatch(/^[0-9a-f-]{36}$/);

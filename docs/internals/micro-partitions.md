@@ -1,0 +1,62 @@
+# Micro-partitions, INSERT and SELECT (fidelity L2)
+
+## How Snowflake does it
+
+- **Storage.** Every table is stored as **micro-partitions**: immutable, compressed, columnar files, each holding roughly 50–500 MB of uncompressed data.
+  - Partitions are never modified. `INSERT` and `COPY` add new ones; `UPDATE`, `DELETE` and `MERGE` write replacements.
+  - A table *version* is the set of partitions that are current at a point in time. That is also what makes Time Travel and zero-copy cloning cheap: an old version is just an old list.
+- **Statistics.** For every partition the cloud services layer keeps metadata in its own store (FoundationDB): row count, size and per-column statistics (min, max, NULL count, distinct count).
+  - When planning a query, Snowflake compares the `WHERE` predicates with these ranges and skips partitions that cannot match. This is *pruning*, and it's why Snowflake needs no indexes.
+  - Some queries (`COUNT(*)`, `MIN`, `MAX`) are answered from metadata alone.
+- **Execution.** A virtual warehouse reads only the partitions that survived pruning and executes the plan.
+
+References: [Micro-partitions & data clustering](https://docs.snowflake.com/en/user-guide/tables-clustering-micropartitions), [INSERT](https://docs.snowflake.com/en/sql-reference/sql/insert), [SELECT](https://docs.snowflake.com/en/sql-reference/sql/select).
+
+## How snowmock does it
+
+The work follows Snowflake's three layers. Each layer's crate does only its own part:
+
+1. **`snowmock-storage` (storage).** `PartitionStore::write` splits rows into partitions of at most `rows_per_partition` rows (100 000 by default; snowmock counts rows instead of bytes, so tests can make many small partitions).
+   - Each partition is written as one Parquet file `partitions/<uuid>.parquet` in an `object_store`: files under `--data-dir`, otherwise memory.
+   - It returns each partition's statistics: min, max and NULL count per column, computed with Arrow's comparators and rendered as text.
+2. **`snowmock-catalog` (cloud services).** `add_partitions` appends partitions to a table, and `partitions` returns the current version in insertion order.
+   - In SQLite, partitions reference their table with `ON DELETE CASCADE ON UPDATE CASCADE`, so they disappear with a dropped or replaced table and follow a renamed one. The memory store does the same.
+3. **`snowmock-sql`.**
+   - **Identifier rules.** Snowflake upper-cases unquoted identifiers and DataFusion lower-cases them. Instead of translating at run time, `SqlQuery` normalises once: every identifier becomes canonical and quoted, function names are lower-cased (DataFusion's convention), and every projected expression gets an alias with the name Snowflake would give the column.
+   - Example: `select a, count(*) from t` becomes `SELECT "A" AS "A", count(*) AS "COUNT(*)" FROM "DB"."S"."T"`.
+   - **Routing.** Engine-free `SELECT`s (constants, context functions, binds) keep their own path. Anything else is a `Compiled::Query`.
+4. **`snowmock-service`** (`data_exec.rs`) resolves every table name through the session context, as DDL does, and loads the table's columns and current partitions from the catalog.
+   - It renders the SQL with fully qualified names and calls the engine.
+   - For `INSERT` it maps the target columns, adds `DEFAULT` expressions for omitted columns, and appends the engine's new partitions to the table.
+5. **`snowmock-exec` (compute)** registers each table with DataFusion under its three-part name and runs the SQL with identifier normalisation off.
+   - It holds each table's rows in memory for the query (`MemTable`), read from its partitions. Pruning will choose partitions here before reading.
+   - **Type mapping.** `NUMBER(p,s)` becomes `Decimal128(p,s)`, so values stay exact. `VARCHAR` → `Utf8`, `DATE` → `Date32`, `TIMESTAMP_NTZ` → nanosecond timestamps.
+   - **INSERT casting.** Each source column is cast to its target type with Arrow's strict casts. Failures become Snowflake's errors: `100038` for numbers, `100037` for booleans, `100040` for dates, `100074` for too-long strings, `100072` for NULL in a NOT NULL column, and `002020` for a wrong column count.
+   - **Result types.** A result column that is a plain table column keeps its declared type (`VARCHAR(20)`, `NUMBER(10,2)`). Computed columns get the type of their Arrow result.
+   - **Runtime.** The engine owns a small Tokio runtime and its API is synchronous. The server runs statements on a blocking thread.
+
+## Differences
+
+- No pruning yet: every partition of every table read is loaded. Pruning (and `GET_QUERY_OPERATOR_STATS`) is the next M2 issue. Metadata-only `COUNT(*)`/MIN/MAX comes after it.
+- Partition files of dropped or replaced tables stay in the store; there's no garbage collection or Time Travel retention yet.
+- No transactions: each INSERT is its own version, written immediately.
+- Unsupported so far, reported as `SNOWMOCK-0001`:
+  - `VARIANT`/`OBJECT`/`ARRAY`/`TIMESTAMP_TZ` columns with data;
+  - `INSERT OVERWRITE` and multi-table INSERT;
+  - views;
+  - `UPDATE`/`DELETE`/`MERGE`.
+- Functions and operators are DataFusion's. Many match Snowflake's names and behaviour, but not all.
+  - Unknown functions fail with `002140`. Context functions (`CURRENT_USER()`, …) only work in engine-free SELECT statements.
+  - Result types of arithmetic follow DataFusion's rules, not Snowflake's precision rules.
+- Error codes for conversion failures are snowmock's best knowledge until compared with recorded output (#36).
+
+## Try it
+
+```sql
+CREATE DATABASE shop;
+CREATE TABLE orders (id INT NOT NULL, price NUMBER(10,2), note VARCHAR(20), status STRING DEFAULT 'new');
+INSERT INTO orders (id, price, note) VALUES (1, 12.50, 'first'), (2, NULL, NULL);
+SELECT id, price, status FROM orders WHERE price IS NOT NULL;   -- 1, 12.50, new
+SELECT COUNT(*), SUM(price) FROM orders;
+SHOW TABLES;                                                     -- rows / bytes now reflect the data
+```
