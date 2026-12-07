@@ -1,0 +1,80 @@
+"""Bind variables, in the three ways Python code passes them.
+
+- pyformat (the connector's default): the connector itself formats values into
+  the SQL text, so the server sees plain literals.
+- qmark / numeric: the server binds; values travel with a Snowflake type.
+- executemany with qmark on INSERT: the connector first sends a describe-only
+  request and, if the server reports arrayBindSupported, one request with an
+  array per column (array binding).
+"""
+
+from decimal import Decimal
+
+import pytest
+from snowflake.connector import ProgrammingError
+
+EVIL = "x'); drop table people; --"
+
+
+@pytest.fixture(scope="module")
+def setup(connect):
+    with connect() as conn:
+        conn.cursor().execute("create or replace database py_binds")
+        conn.cursor().execute(
+            "create table people (id int not null, name varchar(60), score number(5,1), active boolean)"
+        )
+        yield
+        conn.cursor().execute("drop database if exists py_binds")
+
+
+@pytest.fixture
+def server_side(connect, setup, request):
+    """A cursor whose connection binds on the server with the given paramstyle."""
+    with connect(paramstyle=request.param, database="py_binds", schema="public") as conn:
+        yield conn.cursor()
+
+
+@pytest.mark.parametrize("server_side", ["qmark"], indirect=True)
+def test_types_binds_by_the_python_type(server_side):
+    row = server_side.execute("select ? i, ? r, ? t, ? s, ? d", (7, 2.5, True, "x", Decimal("1.25"))).fetchone()
+    assert row == (7, 2.5, True, "x", Decimal("1.25"))
+
+
+@pytest.mark.parametrize("server_side", ["qmark"], indirect=True)
+def test_inserts_from_qmark_binds_and_stores_text_exactly(server_side):
+    server_side.execute("insert into people values (?, ?, ?, ?)", (1, "Ada", Decimal("9.5"), True))
+    assert server_side.rowcount == 1
+    server_side.execute("insert into people (id, name) values (?, ?)", (2, EVIL))
+    assert server_side.execute("select name from people where id = ?", (2,)).fetchone() == (EVIL,)
+
+
+@pytest.mark.parametrize("server_side", ["numeric"], indirect=True)
+def test_numeric_binds_refer_to_positions(server_side):
+    assert server_side.execute("select :2, :1, :2", ("a", "b")).fetchone() == ("b", "a", "b")
+
+
+@pytest.mark.xfail(strict=True, reason="needs describeOnly support (#76)")
+@pytest.mark.parametrize("server_side", ["qmark"], indirect=True)
+def test_bulk_inserts_with_executemany(server_side):
+    server_side.executemany(
+        "insert into people (id, name, score) values (?, ?, ?)",
+        [(3, "Grace", Decimal("7.25")), (4, "Linus", None), (5, None, 3)],
+    )
+    assert server_side.rowcount == 3
+    rows = server_side.execute("select id, name, score from people where id >= ? order by id", (3,)).fetchall()
+    # 7.25 rounds half away from zero into NUMBER(5,1), as in Snowflake.
+    assert rows == [(3, "Grace", Decimal("7.3")), (4, "Linus", None), (5, None, Decimal("3.0"))]
+
+
+@pytest.mark.parametrize("server_side", ["qmark"], indirect=True)
+def test_reports_a_missing_bind(server_side):
+    with pytest.raises(ProgrammingError) as err:
+        server_side.execute("select ?, ?", (1,))
+    assert err.value.errno == 2049
+
+
+def test_pyformat_binds_are_formatted_by_the_connector(connect, setup):
+    with connect(database="py_binds", schema="public") as conn:
+        cur = conn.cursor()
+        cur.execute("insert into people (id, name) values (%s, %s)", (10, EVIL))
+        assert cur.execute("select name from people where id = %(id)s", {"id": 10}).fetchone() == (EVIL,)

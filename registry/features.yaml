@@ -1738,7 +1738,7 @@
 - { id: 'sql.call', kind: command, name: 'CALL', docs: 'https://docs.snowflake.com/en/sql-reference/sql/call', level: L0, crate: null }
 - { id: 'sql.call_with', kind: command, name: 'CALL (with anonymous procedure)', docs: 'https://docs.snowflake.com/en/sql-reference/sql/call-with', level: L0, crate: null }
 - { id: 'sql.comment', kind: command, name: 'COMMENT', docs: 'https://docs.snowflake.com/en/sql-reference/sql/comment', level: L0, crate: null }
-- { id: 'sql.commit', kind: command, name: 'COMMIT', docs: 'https://docs.snowflake.com/en/sql-reference/sql/commit', level: L0, crate: null }
+- { id: 'sql.commit', kind: command, name: 'COMMIT', docs: 'https://docs.snowflake.com/en/sql-reference/sql/commit', level: L1, crate: snowmock-service }
 - { id: 'sql.copy_files', kind: command, name: 'COPY FILES', docs: 'https://docs.snowflake.com/en/sql-reference/sql/copy-files', level: L0, crate: null }
 - { id: 'sql.copy_into_location', kind: command, name: 'COPY INTO <location>', docs: 'https://docs.snowflake.com/en/sql-reference/sql/copy-into-location', level: L0, crate: null }
 - { id: 'sql.copy_into_table', kind: command, name: 'COPY INTO <table>', docs: 'https://docs.snowflake.com/en/sql-reference/sql/copy-into-table', level: L0, crate: null }
@@ -2134,7 +2134,7 @@
 - { id: 'sql.revoke_privilege_user', kind: command, name: 'REVOKE <privileges> ... FROM USER', docs: 'https://docs.snowflake.com/en/sql-reference/sql/revoke-privilege-user', level: L0, crate: null }
 - { id: 'sql.revoke_role', kind: command, name: 'REVOKE ROLE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/revoke-role', level: L0, crate: null }
 - { id: 'sql.revoke_service_role', kind: command, name: 'REVOKE SERVICE ROLE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/revoke-service-role', level: L0, crate: null }
-- { id: 'sql.rollback', kind: command, name: 'ROLLBACK', docs: 'https://docs.snowflake.com/en/sql-reference/sql/rollback', level: L0, crate: null }
+- { id: 'sql.rollback', kind: command, name: 'ROLLBACK', docs: 'https://docs.snowflake.com/en/sql-reference/sql/rollback', level: L1, crate: snowmock-service }
 - { id: 'sql.set', kind: command, name: 'SET', docs: 'https://docs.snowflake.com/en/sql-reference/sql/set', level: L0, crate: null }
 - { id: 'sql.show', kind: command, name: 'SHOW <objects>', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show', level: L0, crate: null }
 - { id: 'sql.show_accounts', kind: command, name: 'SHOW ACCOUNTS', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-accounts', level: L1, crate: snowmock-catalog }

@@ -1,0 +1,18 @@
+[project]
+name = "snowmock-python-e2e"
+version = "0"
+description = "The official Snowflake Python connector, unmodified, against snowmock"
+requires-python = ">=3.12"
+# Pinned exactly: a connector bump is a compatibility event (Renovate group
+# "snowflake clients"); docker/Dockerfile pins the same version.
+dependencies = ["snowflake-connector-python==5.3.0"]
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[tool.uv]
+package = false
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra --strict-markers"
