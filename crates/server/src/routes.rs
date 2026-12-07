@@ -114,15 +114,27 @@ pub(crate) async fn query(
         Ok(b) => b,
         Err(e) => return error_response(&e, None),
     };
-    // Engine-free statements finish in microseconds, so running them on the
-    // async thread is fine; data queries will move to warehouse workers in M2.
-    match state
-        .service
-        .execute_with_binds(token, &req.sql_text, &binds)
-    {
+    // Statements can read and write table data now, so they run on a blocking
+    // thread instead of holding up the async workers.
+    let service = state.service.clone();
+    let token = token.to_string();
+    let sql = req.sql_text.clone();
+    let bind_count = binds.len();
+    let outcome =
+        tokio::task::spawn_blocking(move || service.execute_with_binds(&token, &sql, &binds)).await;
+    let outcome = match outcome {
+        Ok(o) => o,
+        Err(e) => {
+            return error_response(
+                &snowmock_core::SfError::internal(format!("statement task failed: {e}")),
+                None,
+            );
+        }
+    };
+    match outcome {
         Ok(out) => {
             tracing::info!(query_id = %out.query_id, rows = out.rows.len(), "query ok");
-            Json(Envelope::ok(wire::query_response(&out, binds.len()))).into_response()
+            Json(Envelope::ok(wire::query_response(&out, bind_count))).into_response()
         }
         Err(e) => {
             tracing::info!(code = %e.error.code, query_id = ?e.query_id, "query failed");

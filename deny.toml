@@ -17,6 +17,11 @@ allow = [
   "CDLA-Permissive-2.0",
 ]
 confidence-threshold = 0.9
+# Narrow exceptions instead of widening `allow`: each names one crate and why.
+exceptions = [
+  # Public-domain dedication; reached through Arrow (ahash -> const-random). #61
+  { crate = "tiny-keccak", allow = ["CC0-1.0"] },
+]
 
 [bans]
 multiple-versions = "warn"   # tightened to "deny" for arrow/datafusion in M2

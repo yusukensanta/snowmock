@@ -91,6 +91,7 @@ fn no_current_schema(action: &str) -> SfError {
 /// Statement execution against the catalog for one session.
 pub(crate) struct CatalogExec<'a> {
     pub store: &'a dyn MetadataStore,
+    pub engine: &'a snowmock_exec::Engine,
     pub context: &'a mut SessionContext,
     pub now: Timestamp,
 }
@@ -113,7 +114,11 @@ impl CatalogExec<'_> {
     }
 
     /// `[[db.]schema.]table` → `(db, schema, table)`.
-    fn resolve_table(&self, name: &ObjName, action: &str) -> SfResult<(String, String, String)> {
+    pub(crate) fn resolve_table(
+        &self,
+        name: &ObjName,
+        action: &str,
+    ) -> SfResult<(String, String, String)> {
         match name.0.as_slice() {
             [t] => {
                 let db = self.current_database(action)?;
@@ -193,6 +198,12 @@ impl CatalogExec<'_> {
             Compiled::ShowSchemas { scope, filter } => self.show_schemas(scope, &filter),
             Compiled::ShowTables { scope, filter } => self.show_tables(scope, &filter),
             Compiled::ShowParameters { scope, filter } => self.show_parameters(scope, &filter),
+            Compiled::Query(query) => self.run_query(&query),
+            Compiled::Insert {
+                table,
+                columns,
+                source,
+            } => self.run_insert(&table, &columns, &source),
             generic @ (Compiled::CreateObject { .. }
             | Compiled::AlterObject { .. }
             | Compiled::DropObject { .. }
