@@ -29,8 +29,11 @@ jobs:
       - id: filter
         uses: dorny/paths-filter@0e4a8c6effa4802afeda77dc8d303f8176d7dfad # v3
         with:
+          # This workflow is in every filter: a change to a job (a toolchain or
+          # tool version bump from Renovate) must run that job.
           filters: |
             rust:
+              - '.github/workflows/ci.yml'
               - 'crates/**'
               - 'Cargo.*'
               - 'rust-toolchain.toml'
@@ -41,10 +44,13 @@ jobs:
               - '.config/**'
               - '.cargo/**'
             node:
+              - '.github/workflows/ci.yml'
               - 'clients/node/**'
             terraform:
+              - '.github/workflows/ci.yml'
               - 'clients/terraform/**'
             docker:
+              - '.github/workflows/ci.yml'
               - 'crates/**'
               - 'Cargo.*'
               - 'docker/**'
@@ -104,7 +110,14 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
+      # Same toolchain setup as every other job. The cargo-deny container image
+      # only has its own toolchain, and rustup no longer installs the pinned one
+      # on demand, so it broke whenever rust-toolchain.toml moved.
+      - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1
+        with: { cache: false }
+      - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2
+        with: { tool: cargo-deny }
+      - run: cargo deny check
 
   msrv:
     needs: changes
