@@ -300,12 +300,9 @@ mod tests {
     #[tokio::test]
     async fn empty_batch_writes_nothing() {
         let empty = batch().slice(0, 0);
-        assert!(
-            PartitionStore::in_memory()
-                .write(&empty)
-                .await
-                .unwrap()
-                .is_empty()
+        assert_eq!(
+            PartitionStore::in_memory().write(&empty).await.unwrap(),
+            Vec::new()
         );
     }
 }
