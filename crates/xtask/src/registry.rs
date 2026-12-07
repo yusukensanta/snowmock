@@ -163,7 +163,7 @@ mod tests {
 
     #[test]
     fn l0_needs_no_proof() {
-        assert!(problems(Path::new("."), &[entry(Level::L0)]).is_empty());
+        assert_eq!(problems(Path::new("."), &[entry(Level::L0)]), Vec::<String>::new());
     }
 
     #[test]
