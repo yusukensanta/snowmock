@@ -86,7 +86,10 @@ strip = "symbols"
 
 [profile.dist]             # used by release.yml
 inherits = "release"
-lto = "fat"
+# Thin, not fat: with DataFusion, fat LTO's single whole-program link needs
+# more memory than the arm64 runners have (v0.7.0's aarch64 binary was killed
+# in the final link). Thin LTO keeps most of the speed and links in parallel.
+lto = "thin"
 
 [profile.ci]               # used by nextest in CI
 inherits = "dev"
