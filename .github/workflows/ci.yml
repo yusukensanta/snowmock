@@ -113,7 +113,7 @@ jobs:
       # Same toolchain setup as every other job. The cargo-deny container image
       # only has its own toolchain, and rustup no longer installs the pinned one
       # on demand, so it broke whenever rust-toolchain.toml moved.
-      - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2
         with: { cache: false }
       - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2
         with: { tool: cargo-deny }
@@ -126,7 +126,7 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2
-        with: { toolchain: '1.95' }
+        with: { toolchain: '1.95' }  # MSRV (Cargo.toml rust-version): not bumped with the pinned toolchain
       - run: cargo +1.95 check --workspace --all-features --locked
 
   # The unmodified official Node.js driver against the freshly built server.
@@ -165,7 +165,7 @@ jobs:
       - run: cargo build -p snowmock-server --locked
       - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3
         with:
-          terraform_version: 1.16.1
+          terraform_version: v1.17.3
           terraform_wrapper: false
       - run: ./run.sh
         working-directory: clients/terraform

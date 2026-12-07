@@ -13,7 +13,7 @@ ARG WITH_MITMPROXY=false
 
 # ---------------------------------------------------------------- versions
 # renovate: datasource=docker depName=rust
-ARG RUST_VERSION=1.97
+ARG RUST_VERSION=1.100
 # renovate: datasource=crate depName=cargo-chef
 ARG CARGO_CHEF_VERSION=0.1.78
 # renovate: datasource=docker depName=node
@@ -25,7 +25,7 @@ ARG SNOWFLAKE_CONNECTOR_PYTHON_VERSION=5.2.0
 # renovate: datasource=pypi depName=snowflake-cli
 ARG SNOWFLAKE_CLI_VERSION=3.35.0
 # renovate: datasource=docker depName=hashicorp/terraform
-ARG TERRAFORM_VERSION=1.14.0
+ARG TERRAFORM_VERSION=1.17.3
 # renovate: datasource=pypi depName=mitmproxy
 ARG MITMPROXY_VERSION=12.3.1
 

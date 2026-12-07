@@ -283,7 +283,7 @@ mod conformance {
             .create_table(table("PDB", "S", "T"), CreateMode::Fail)
             .unwrap();
         let key = ("PDB", "S", "T");
-        assert!(store.partitions(key).unwrap().is_empty());
+        assert_eq!(store.partitions(key).unwrap(), Vec::new());
         store
             .add_partitions(key, vec![part("a", 2), part("b", 3)])
             .unwrap();
@@ -316,12 +316,12 @@ mod conformance {
         let mut renamed = store.table("PDB", "S", "T").unwrap().unwrap();
         renamed.name = "T2".into();
         store.update_table(key, renamed).unwrap();
-        assert!(store.partitions(key).unwrap().is_empty());
+        assert_eq!(store.partitions(key).unwrap(), Vec::new());
         assert_eq!(store.partitions(("PDB", "S", "T2")).unwrap().len(), 3);
         store
             .create_table(table("PDB", "S", "T2"), CreateMode::Replace)
             .unwrap();
-        assert!(store.partitions(("PDB", "S", "T2")).unwrap().is_empty());
+        assert_eq!(store.partitions(("PDB", "S", "T2")).unwrap(), Vec::new());
         store
             .add_partitions(("PDB", "S", "T2"), vec![part("d", 1)])
             .unwrap();
@@ -332,8 +332,9 @@ mod conformance {
         store
             .create_table(table("PDB", "S", "T2"), CreateMode::Fail)
             .unwrap();
-        assert!(
-            store.partitions(("PDB", "S", "T2")).unwrap().is_empty(),
+        assert_eq!(
+            store.partitions(("PDB", "S", "T2")).unwrap(),
+            Vec::new(),
             "gone with the schema"
         );
     }
@@ -379,11 +380,9 @@ mod conformance {
             store.objects("STAGE", Some("ODB"), None).unwrap(),
             vec![stage.clone()]
         );
-        assert!(
-            store
-                .objects("STAGE", Some("OTHER"), None)
-                .unwrap()
-                .is_empty()
+        assert_eq!(
+            store.objects("STAGE", Some("OTHER"), None).unwrap(),
+            Vec::new()
         );
 
         // OR REPLACE keeps the old version for UNDROP; UNDROP needs the name free.

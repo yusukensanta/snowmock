@@ -131,7 +131,7 @@ mod tests {
             ("snowmock-sql", &["snowmock-core"]),
             ("snowmock-server", &["snowmock-sql", "axum"]),
         ]);
-        assert!(find_violations(&layers(), &d).is_empty());
+        assert_eq!(find_violations(&layers(), &d), Vec::new());
     }
 
     #[test]
