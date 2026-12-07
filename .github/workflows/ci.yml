@@ -15,6 +15,10 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # setup-rust-toolchain v2 defaults to build-warnings: deny, which fails on
+  # cargo's manifest warnings (e.g. 1.100's unused placeholder dependencies).
+  # Keep v1's behaviour: cargo warnings don't fail; clippy denies code warnings.
+  CARGO_BUILD_WARNINGS: warn
 
 jobs:
   changes:
