@@ -53,7 +53,9 @@ FROM gcr.io/distroless/cc-debian12:nonroot AS slim
 COPY --from=builder /usr/local/bin/snowmock /usr/local/bin/snowmock
 ENV SNOWMOCK_HOST=0.0.0.0 SNOWMOCK_PORT=8080
 EXPOSE 8080
-USER nonroot
+# Numeric IDs (hadolint DL3066) let runtimes such as Kubernetes `runAsNonRoot`
+# verify the user without resolving names; 65532 is distroless's `nonroot`.
+USER 65532:65532
 HEALTHCHECK --interval=10s --timeout=3s --start-period=5s --retries=3 \
   CMD ["/usr/local/bin/snowmock", "--healthcheck"]
 ENTRYPOINT ["/usr/local/bin/snowmock"]
@@ -119,7 +121,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends python3 python3
 
 FROM mitm-${WITH_MITMPROXY} AS tools
 EXPOSE 8080
-USER snowmock
+# Numeric UID (hadolint DL3066); the group comes from /etc/passwd.
+USER 10001
 WORKDIR /home/snowmock
 HEALTHCHECK --interval=10s --timeout=3s --start-period=5s --retries=3 \
   CMD ["/usr/local/bin/snowmock", "--healthcheck"]
