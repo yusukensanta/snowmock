@@ -165,7 +165,7 @@ jobs:
       - run: cargo build -p snowmock-server --locked
       - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3
         with:
-          terraform_version: 1.16.1
+          terraform_version: v1.17.3
           terraform_wrapper: false
       - run: ./run.sh
         working-directory: clients/terraform
