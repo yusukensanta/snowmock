@@ -78,12 +78,20 @@ pub fn open_catalog(
     })
 }
 
-/// Binds to `addr` and serves until Ctrl-C or SIGTERM. Metadata lives in
-/// `data_dir` when given, otherwise in memory.
+/// Binds to `addr` and serves until Ctrl-C or SIGTERM. Metadata and table data
+/// (Parquet micro-partitions under `partitions/`) live in `data_dir` when
+/// given, otherwise in memory.
 pub async fn serve(addr: SocketAddr, data_dir: Option<&std::path::Path>) -> anyhow::Result<()> {
-    let service = Arc::new(Service::with_catalog(
+    let storage = match data_dir {
+        Some(dir) => {
+            snowmock_storage::PartitionStore::local(dir).map_err(|e| anyhow::anyhow!("{e}"))?
+        }
+        None => snowmock_storage::PartitionStore::in_memory(),
+    };
+    let service = Arc::new(Service::with_storage(
         Arc::new(SystemClock),
         open_catalog(data_dir)?,
+        storage,
     ));
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!(address = %listener.local_addr()?, version = VERSION, "snowmock listening");
@@ -228,7 +236,7 @@ mod tests {
             &app,
             "/queries/v1/query-request",
             Some(&token),
-            Some(json!({"sqlText": "select * from t"})),
+            Some(json!({"sqlText": "grant usage on database d to role r"})),
         )
         .await;
         assert_eq!(res["success"], false);

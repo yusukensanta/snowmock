@@ -117,9 +117,11 @@
 
 - id: sql.select
   kind: command
+  name: SELECT
   docs: https://docs.snowflake.com/en/sql-reference/sql/select
-  level: L0
-  crate: null
+  level: L2
+  crate: snowmock-exec
+  internals_note: docs/internals/micro-partitions.md
 
 - id: sql.create_masking_policy
   kind: command
@@ -2115,7 +2117,7 @@
 - { id: 'sql.grant_privilege_user', kind: command, name: 'GRANT <privileges> ... TO USER', docs: 'https://docs.snowflake.com/en/sql-reference/sql/grant-privilege-user', level: L0, crate: null }
 - { id: 'sql.grant_role', kind: command, name: 'GRANT ROLE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/grant-role', level: L0, crate: null }
 - { id: 'sql.grant_service_role', kind: command, name: 'GRANT SERVICE ROLE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/grant-service-role', level: L0, crate: null }
-- { id: 'sql.insert', kind: command, name: 'INSERT', docs: 'https://docs.snowflake.com/en/sql-reference/sql/insert', level: L0, crate: null }
+- { id: 'sql.insert', kind: command, name: 'INSERT', docs: 'https://docs.snowflake.com/en/sql-reference/sql/insert', level: L2, crate: snowmock-exec, internals_note: docs/internals/micro-partitions.md }
 - { id: 'sql.insert_multi_table', kind: command, name: 'INSERT (multi-table)', docs: 'https://docs.snowflake.com/en/sql-reference/sql/insert-multi-table', level: L0, crate: null }
 - { id: 'sql.list', kind: command, name: 'LIST', docs: 'https://docs.snowflake.com/en/sql-reference/sql/list', level: L0, crate: null }
 - { id: 'sql.merge', kind: command, name: 'MERGE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/merge', level: L0, crate: null }

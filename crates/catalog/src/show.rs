@@ -311,7 +311,13 @@ pub fn show_tables(
         .apply(store.tables(database, schema)?, |t: &Table| &t.name)
         .into_iter()
         .map(|t| {
-            vec![
+            // rows / bytes: totals over the current version's partitions.
+            let parts = store.partitions((&t.database, &t.schema, &t.name))?;
+            let total = |f: fn(&crate::PartitionMeta) -> u64| Value::Number {
+                unscaled: parts.iter().map(|p| i128::from(f(p))).sum(),
+                scale: 0,
+            };
+            Ok(vec![
                 Value::timestamp_ltz(t.created_on),
                 Value::text(&t.name),
                 Value::text(&t.database),
@@ -319,14 +325,8 @@ pub fn show_tables(
                 Value::text(t.kind.as_show_kind()),
                 Value::text(t.comment.unwrap_or_default()),
                 Value::text(""),
-                Value::Number {
-                    unscaled: 0,
-                    scale: 0,
-                },
-                Value::Number {
-                    unscaled: 0,
-                    scale: 0,
-                },
+                total(|p| p.row_count),
+                total(|p| p.bytes),
                 Value::text(&t.owner),
                 Value::text(RETENTION),
                 Value::text("OFF"),
@@ -343,9 +343,9 @@ pub fn show_tables(
                 yn(false),
                 yn(false),
                 yn(false),
-            ]
+            ])
         })
-        .collect();
+        .collect::<SfResult<Vec<_>>>()?;
     Ok(ShowResult {
         columns: SHOW_TABLES,
         rows,

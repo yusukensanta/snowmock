@@ -10,6 +10,12 @@ publish.workspace = true
 
 [dependencies]
 snowmock-core.workspace = true
+arrow.workspace = true
+parquet.workspace = true
+object_store.workspace = true
+bytes = "1"
+tokio.workspace = true
+uuid.workspace = true
 
 [lints]
 workspace = true
