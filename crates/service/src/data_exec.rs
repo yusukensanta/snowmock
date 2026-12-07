@@ -9,10 +9,54 @@
 use snowmock_catalog::{ColumnStats, PartitionMeta, Table, model::does_not_exist};
 use snowmock_core::{SfError, SfResult, SfType, Value};
 use snowmock_exec::{ColumnSpec, TableInput};
-use snowmock_sql::{ObjName, SqlQuery, engine_expr};
+use snowmock_sql::{BindLiteral, ObjName, SqlQuery, engine_expr};
 
 use crate::catalog_exec::{CatalogExec, Output};
-use crate::{Column, StatementKind};
+use crate::{Bind, Column, StatementKind};
+
+/// Snowflake's error for a placeholder without a bind.
+fn missing_bind(placeholder: &str) -> SfError {
+    SfError::new(
+        "002049",
+        "42601",
+        format!(
+            "SQL compilation error: error line 1 at position 0\nBind variable {placeholder} not set."
+        ),
+    )
+}
+
+/// A converted bind value as a SQL literal (rendered and quoted by the parser).
+fn literal(value: Value) -> SfResult<BindLiteral> {
+    Ok(match value {
+        Value::Null => BindLiteral::Null,
+        Value::Boolean(b) => BindLiteral::Boolean(b),
+        Value::Text(t) => BindLiteral::Text(t),
+        Value::Float(f) if f.is_finite() => BindLiteral::Number(format!("{f:?}")),
+        Value::Number { unscaled, scale } => {
+            let digits = unscaled.unsigned_abs().to_string();
+            let scale = usize::from(scale);
+            let padded = format!("{digits:0>width$}", width = scale + 1);
+            let (int, frac) = padded.split_at(padded.len() - scale);
+            let sign = if unscaled < 0 { "-" } else { "" };
+            BindLiteral::Number(if frac.is_empty() {
+                format!("{sign}{int}")
+            } else {
+                format!("{sign}{int}.{frac}")
+            })
+        }
+        other => return Err(SfError::not_supported(format!("bind value {other:?}"))),
+    })
+}
+
+/// The literal for one bind (scalar binds) or one row of it (array binds).
+fn bind_literal(bind: &Bind, row: Option<usize>) -> SfResult<BindLiteral> {
+    let value = match (row, &bind.array) {
+        (Some(r), Some(values)) => values.get(r).cloned().flatten(),
+        _ => bind.value.clone(),
+    };
+    let (_, v) = bind.convert(value.as_deref())?;
+    literal(v)
+}
 
 fn spec(t: &Table) -> Vec<ColumnSpec> {
     t.columns
@@ -68,8 +112,52 @@ impl CatalogExec<'_> {
         Ok((sql, inputs.into_iter().map(|(_, t)| t).collect()))
     }
 
+    /// Fills in placeholders from scalar binds.
+    fn bound(&self, query: &SqlQuery) -> SfResult<SqlQuery> {
+        query.bind(&|pos, placeholder| {
+            let bind = self
+                .binds
+                .get(&pos)
+                .ok_or_else(|| missing_bind(placeholder))?;
+            if bind.array.is_some() {
+                return Err(SfError::not_supported(
+                    "array binding outside INSERT ... VALUES",
+                ));
+            }
+            bind_literal(bind, None)
+        })
+    }
+
+    /// Fills in an INSERT's placeholders: one row per element when the binds
+    /// are arrays (bulk INSERT), otherwise as scalars.
+    fn bound_rows(&self, source: &SqlQuery) -> SfResult<SqlQuery> {
+        let lengths: Vec<usize> = self
+            .binds
+            .values()
+            .filter_map(|b| b.array.as_ref().map(Vec::len))
+            .collect();
+        let Some(&rows) = lengths.first() else {
+            return self.bound(source);
+        };
+        if lengths.iter().any(|&n| n != rows) {
+            return Err(SfError::new(
+                "002049",
+                "42601",
+                "SQL compilation error:\nArray bind variables must all have the same length.",
+            ));
+        }
+        source.bind_rows(rows, &|row, pos, placeholder| {
+            let bind = self
+                .binds
+                .get(&pos)
+                .ok_or_else(|| missing_bind(placeholder))?;
+            bind_literal(bind, Some(row))
+        })
+    }
+
     pub(crate) fn run_query(&self, query: &SqlQuery) -> SfResult<Output> {
-        let (sql, tables) = self.prepare(query, "SELECT")?;
+        let query = self.bound(query)?;
+        let (sql, tables) = self.prepare(&query, "SELECT")?;
         let result = self.engine.query(&sql, tables)?;
         Ok(Output {
             kind: StatementKind::Select,
@@ -108,7 +196,8 @@ impl CatalogExec<'_> {
                 positions.push(idx);
             }
         }
-        let (mut sql, tables) = self.prepare(source, "INSERT")?;
+        let source = self.bound_rows(source)?;
+        let (mut sql, tables) = self.prepare(&source, "INSERT")?;
         if let Some(text_rows) = source.values_as_text() {
             sql = text_rows;
         }

@@ -92,6 +92,8 @@ fn no_current_schema(action: &str) -> SfError {
 pub(crate) struct CatalogExec<'a> {
     pub store: &'a dyn MetadataStore,
     pub engine: &'a snowmock_exec::Engine,
+    /// Bind variables sent with the statement, by position.
+    pub binds: &'a std::collections::BTreeMap<usize, crate::Bind>,
     pub context: &'a mut SessionContext,
     pub now: Timestamp,
 }

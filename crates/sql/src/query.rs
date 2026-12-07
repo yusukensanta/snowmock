@@ -155,6 +155,71 @@ impl Visitor for CteNames {
     }
 }
 
+/// A bind value as a SQL literal. Built from the bind's type and value by the
+/// service; rendered by sqlparser, which does the quoting, so a value can never
+/// change the statement's structure.
+#[derive(Debug, Clone, PartialEq)]
+pub enum BindLiteral {
+    /// NULL.
+    Null,
+    /// A number, already validated, as decimal text (`12.50`, `-3`, `1e3`).
+    Number(String),
+    /// Text (quoted when rendered).
+    Text(String),
+    /// TRUE / FALSE.
+    Boolean(bool),
+}
+
+impl BindLiteral {
+    fn into_expr(self) -> Expr {
+        use sqlparser::ast::Value as V;
+        Expr::value(match self {
+            Self::Null => V::Null,
+            Self::Number(n) => V::Number(n, false),
+            Self::Text(t) => V::SingleQuotedString(t),
+            Self::Boolean(b) => V::Boolean(b),
+        })
+    }
+}
+
+/// Replaces placeholders in `node` with literals from `value(position,
+/// placeholder)`; `?` is numbered in order of appearance, `:n` names `n`.
+fn substitute<T: VisitMut>(
+    node: &mut T,
+    value: &dyn Fn(usize, &str) -> snowmock_core::SfResult<BindLiteral>,
+) -> snowmock_core::SfResult<()> {
+    let mut next = 1usize;
+    let mut failure = None;
+    let _ = sqlparser::ast::visit_expressions_mut(node, |e| {
+        let Expr::Value(v) = e else {
+            return ControlFlow::Continue(());
+        };
+        let sqlparser::ast::Value::Placeholder(p) = &v.value else {
+            return ControlFlow::Continue(());
+        };
+        let position = if p == "?" {
+            next += 1;
+            Some(next - 1)
+        } else {
+            p.strip_prefix(':').and_then(|n| n.parse().ok())
+        };
+        let literal = position
+            .ok_or_else(|| snowmock_core::SfError::not_supported(format!("bind placeholder {p}")))
+            .and_then(|pos| value(pos, p));
+        match literal {
+            Ok(l) => {
+                *e = l.into_expr();
+                ControlFlow::Continue(())
+            }
+            Err(err) => {
+                failure = Some(err);
+                ControlFlow::Break(())
+            }
+        }
+    });
+    failure.map_or(Ok(()), Err)
+}
+
 /// A query over tables, normalised for the engine.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SqlQuery {
@@ -227,17 +292,52 @@ impl SqlQuery {
         query.to_string()
     }
 
-    /// Whether the query contains a bind placeholder (`?`, `:n`).
-    #[must_use]
-    pub fn has_placeholders(&self) -> bool {
-        sqlparser::ast::visit_expressions(&self.query, |e| {
-            if matches!(e, Expr::Value(v) if matches!(v.value, sqlparser::ast::Value::Placeholder(_))) {
-                ControlFlow::Break(())
-            } else {
-                ControlFlow::Continue(())
-            }
-        })
-        .is_break()
+    /// The query with every placeholder replaced by its bind's literal.
+    ///
+    /// # Errors
+    /// Whatever `value` returns (e.g. `002049` for a missing bind).
+    pub fn bind(
+        &self,
+        value: &dyn Fn(usize, &str) -> snowmock_core::SfResult<BindLiteral>,
+    ) -> snowmock_core::SfResult<Self> {
+        let mut out = self.clone();
+        substitute(&mut *out.query, value)?;
+        Ok(out)
+    }
+
+    /// Array binding (bulk INSERT): a one-row `VALUES (?, ...)` repeated
+    /// `rows` times, row `r` taking its values from `value(r, position,
+    /// placeholder)`.
+    ///
+    /// # Errors
+    /// `SNOWMOCK-0001` unless the query is a one-row `VALUES` list; whatever
+    /// `value` returns.
+    pub fn bind_rows(
+        &self,
+        rows: usize,
+        value: &dyn Fn(usize, usize, &str) -> snowmock_core::SfResult<BindLiteral>,
+    ) -> snowmock_core::SfResult<Self> {
+        let SetExpr::Values(values) = self.query.body.as_ref() else {
+            return Err(snowmock_core::SfError::not_supported(
+                "array binding outside INSERT ... VALUES",
+            ));
+        };
+        let [template] = values.rows.as_slice() else {
+            return Err(snowmock_core::SfError::not_supported(
+                "array binding with more than one VALUES row",
+            ));
+        };
+        let mut expanded = Vec::with_capacity(rows);
+        for r in 0..rows {
+            let mut row = template.clone();
+            substitute(&mut row, &|pos, p| value(r, pos, p))?;
+            expanded.push(row);
+        }
+        let mut out = self.clone();
+        if let SetExpr::Values(v) = out.query.body.as_mut() {
+            v.rows = expanded;
+        }
+        Ok(out)
     }
 
     /// For a `VALUES` list: the same rows with every value cast to text.
@@ -357,6 +457,60 @@ mod tests {
             "current_timestamp()"
         );
         assert_eq!(engine_expr("'n/a'").unwrap(), "'n/a'");
+    }
+
+    #[test]
+    fn binds_become_quoted_literals() {
+        let q = query("select a from t where b = ? and c = :1 and d = ?");
+        let bound = q
+            .bind(&|pos, _| {
+                Ok(match pos {
+                    1 => BindLiteral::Text("x'); drop table t; --".into()),
+                    _ => BindLiteral::Number("42".into()),
+                })
+            })
+            .unwrap();
+        assert_eq!(
+            bound.render(&qualify),
+            r#"SELECT "A" AS "A" FROM "DB"."S"."T" WHERE "B" = 'x''); drop table t; --' AND "C" = 'x''); drop table t; --' AND "D" = 42"#
+        );
+        let missing = q.bind(&|pos, p| {
+            if pos == 2 {
+                Err(snowmock_core::SfError::new(
+                    "002049",
+                    "42601",
+                    format!("Bind variable {p} not set."),
+                ))
+            } else {
+                Ok(BindLiteral::Null)
+            }
+        });
+        assert_eq!(missing.unwrap_err().code, "002049");
+    }
+
+    #[test]
+    fn array_binding_expands_one_values_row() {
+        let q = query("values (?, ?, 'k')");
+        let bound = q
+            .bind_rows(3, &|row, pos, _| {
+                Ok(if pos == 1 {
+                    BindLiteral::Number(row.to_string())
+                } else {
+                    BindLiteral::Null
+                })
+            })
+            .unwrap();
+        assert_eq!(
+            bound.values_as_text().unwrap(),
+            "VALUES (CAST(0 AS VARCHAR), CAST(NULL AS VARCHAR), CAST('k' AS VARCHAR)), (CAST(1 AS VARCHAR), CAST(NULL AS VARCHAR), CAST('k' AS VARCHAR)), (CAST(2 AS VARCHAR), CAST(NULL AS VARCHAR), CAST('k' AS VARCHAR))"
+        );
+        assert_eq!(
+            query("select ?")
+                .bind_rows(2, &|_, _, _| Ok(BindLiteral::Null))
+                .unwrap_err()
+                .code,
+            "SNOWMOCK-0001"
+        );
     }
 
     #[test]

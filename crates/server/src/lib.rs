@@ -299,6 +299,7 @@ mod tests {
         assert_eq!(res["data"]["rowset"], json!([["42", "x"]]));
         assert_eq!(res["data"]["numberOfBinds"], 2);
 
+        // Array binds only make sense for INSERT ... VALUES.
         let res = call(
             &app,
             "/queries/v1/query-request",
