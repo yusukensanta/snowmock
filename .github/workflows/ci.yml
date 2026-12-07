@@ -29,8 +29,11 @@ jobs:
       - id: filter
         uses: dorny/paths-filter@0e4a8c6effa4802afeda77dc8d303f8176d7dfad # v3
         with:
+          # This workflow is in every filter: a change to a job (a toolchain or
+          # tool version bump from Renovate) must run that job.
           filters: |
             rust:
+              - '.github/workflows/ci.yml'
               - 'crates/**'
               - 'Cargo.*'
               - 'rust-toolchain.toml'
@@ -41,10 +44,13 @@ jobs:
               - '.config/**'
               - '.cargo/**'
             node:
+              - '.github/workflows/ci.yml'
               - 'clients/node/**'
             terraform:
+              - '.github/workflows/ci.yml'
               - 'clients/terraform/**'
             docker:
+              - '.github/workflows/ci.yml'
               - 'crates/**'
               - 'Cargo.*'
               - 'docker/**'
