@@ -96,13 +96,12 @@ pub(crate) fn binds(
         let position: usize = key
             .parse()
             .map_err(|_| SfError::not_supported(format!("named bind variable '{key}'")))?;
-        let value = match &b.value {
-            BindValue::Scalar(v) => v.as_deref(),
-            BindValue::Array(_) => {
-                return Err(SfError::not_supported("array binding (bulk INSERT)"));
-            }
+        let bind = match &b.value {
+            BindValue::Scalar(v) => Bind::new(&b.bind_type, v.as_deref()),
+            // Array binding (bulk INSERT): one value per row.
+            BindValue::Array(values) => Bind::array(&b.bind_type, values.clone()),
         };
-        out.insert(position, Bind::new(&b.bind_type, value));
+        out.insert(position, bind);
     }
     Ok(out)
 }

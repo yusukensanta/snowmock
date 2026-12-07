@@ -35,7 +35,7 @@ use sqlparser::parser::Parser;
 
 pub use generic::ObjectAlter;
 pub use names::ObjName;
-pub use query::{SqlQuery, engine_expr};
+pub use query::{BindLiteral, SqlQuery, engine_expr};
 
 /// A context function: its value comes from the session, not the data.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -369,21 +369,13 @@ pub fn compile(sql: &str) -> SfResult<Compiled> {
         Statement::Query(query) => {
             return match select::compile_query(&query) {
                 Ok(c) => Ok(c),
-                Err(e) if e.code == "SNOWMOCK-0001" => {
-                    let q = SqlQuery::new(*query);
-                    if q.has_placeholders() {
-                        Err(SfError::not_supported(
-                            "bind variables in queries over tables (planned)",
-                        ))
-                    } else {
-                        Ok(Compiled::Query(q))
-                    }
-                }
+                // Anything else goes to the engine; the service fills in any
+                // placeholders from the binds.
+                Err(e) if e.code == "SNOWMOCK-0001" => Ok(Compiled::Query(SqlQuery::new(*query))),
                 Err(e) => Err(e),
             };
         }
         Statement::Insert(insert) => return insert_statement(insert),
-        // Placeholders in INSERT sources are rejected in insert_statement.
         _ => {}
     }
     ddl::compile(&stmt)
@@ -402,11 +394,6 @@ fn insert_statement(insert: sqlparser::ast::Insert) -> SfResult<Compiled> {
         return Err(SfError::not_supported("INSERT without VALUES or SELECT"));
     };
     let source = SqlQuery::new(*source);
-    if source.has_placeholders() {
-        return Err(SfError::not_supported(
-            "bind variables in INSERT (planned, with array binding)",
-        ));
-    }
     let columns = insert
         .columns
         .iter()
@@ -664,7 +651,8 @@ mod tests {
             .collect();
         assert_eq!(binds, [(1, "?"), (2, "?"), (1, ":1"), (3, "?")]);
         assert_eq!(items[1].name, "?");
-        assert_eq!(compile("select -?").unwrap_err().code, "SNOWMOCK-0001");
+        // `-?` is not a constant SELECT, so it goes to the engine with its bind.
+        assert!(matches!(compiled("select -?"), Compiled::Query(_)));
     }
 
     #[test]

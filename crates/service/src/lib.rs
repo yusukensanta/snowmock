@@ -137,13 +137,16 @@ impl From<SfError> for QueryError {
 }
 
 /// A bind variable as clients send it: a Snowflake bind type and the value as
-/// text (`None` for NULL).
+/// text (`None` for NULL), or, for array binding (bulk INSERT), one value per
+/// row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Bind {
     /// `FIXED`, `REAL`, `TEXT`, `BOOLEAN`, ...
     pub bind_type: String,
     /// The value as text; `None` is NULL.
     pub value: Option<String>,
+    /// For array binding: the values, one per row.
+    pub array: Option<Vec<Option<String>>>,
 }
 
 impl Bind {
@@ -152,19 +155,39 @@ impl Bind {
         Self {
             bind_type: bind_type.into(),
             value: value.map(str::to_string),
+            array: None,
         }
     }
 
-    /// The column type and value this bind stands for. The type comes from the
-    /// bind type, not the value, as in Snowflake.
+    /// An array bind: `values[r]` is the value for row `r`.
+    pub fn array(bind_type: impl Into<String>, values: Vec<Option<String>>) -> Self {
+        Self {
+            bind_type: bind_type.into(),
+            value: None,
+            array: Some(values),
+        }
+    }
+
+    /// The column type and value this (scalar) bind stands for.
     fn to_value(&self) -> SfResult<(SfType, Value)> {
+        if self.array.is_some() {
+            return Err(SfError::not_supported(
+                "array binding outside INSERT ... VALUES",
+            ));
+        }
+        self.convert(self.value.as_deref())
+    }
+
+    /// Converts one value of this bind's type. The type comes from the bind
+    /// type, not the value, as in Snowflake.
+    pub(crate) fn convert(&self, value: Option<&str>) -> SfResult<(SfType, Value)> {
         let bad = || {
             SfError::new(
                 "100038",
                 "22018",
                 format!(
                     "Numeric value '{}' is not recognized",
-                    self.value.as_deref().unwrap_or_default()
+                    value.unwrap_or_default()
                 ),
             )
         };
@@ -175,7 +198,7 @@ impl Bind {
             "BOOLEAN" => SfType::Boolean,
             other => return Err(SfError::not_supported(format!("bind type {other}"))),
         };
-        let Some(text) = self.value.as_deref() else {
+        let Some(text) = value else {
             return Ok((ty, Value::Null));
         };
         let value = match ty {
@@ -442,6 +465,7 @@ impl Service {
                 let out = catalog_exec::CatalogExec {
                     store: self.catalog.as_ref(),
                     engine: &self.engine,
+                    binds,
                     context: &mut s.context,
                     now: self.clock.now(),
                 }
@@ -995,6 +1019,141 @@ mod tests {
                 .code,
             "002003"
         );
+    }
+
+    /// A session with table `t` ready for the bind tests.
+    fn bind_table() -> (Service, String) {
+        let svc = service();
+        let token = login(&svc).session_token;
+        status(&svc, &token, "create database d");
+        status(
+            &svc,
+            &token,
+            "create table t (id int not null, note varchar(40), price number(10,2))",
+        );
+        (svc, token)
+    }
+
+    #[test]
+    fn binds_in_table_statements_and_bulk_insert() {
+        let (svc, token) = bind_table();
+        let binds = |b: Vec<(usize, Bind)>| b.into_iter().collect::<BTreeMap<_, _>>();
+
+        // Scalar binds, including text that tries to break out of its literal.
+        let evil = "x'); drop table t; --";
+        let out = svc
+            .execute_with_binds(
+                &token,
+                "insert into t values (?, ?, ?)",
+                &binds(vec![
+                    (1, Bind::new("FIXED", Some("1"))),
+                    (2, Bind::new("TEXT", Some(evil))),
+                    (3, Bind::new("FIXED", Some("12.50"))),
+                ]),
+            )
+            .unwrap();
+        assert_eq!(
+            out.rows,
+            [vec![Value::Number {
+                unscaled: 1,
+                scale: 0
+            }]]
+        );
+
+        // Bulk INSERT: array binds, one value per row; NULLs allowed.
+        let out = svc
+            .execute_with_binds(
+                &token,
+                "insert into t (id, note) values (?, ?)",
+                &binds(vec![
+                    (
+                        1,
+                        Bind::array("FIXED", vec![Some("2".into()), Some("3".into())]),
+                    ),
+                    (2, Bind::array("TEXT", vec![Some("b".into()), None])),
+                ]),
+            )
+            .unwrap();
+        assert_eq!(
+            out.rows,
+            [vec![Value::Number {
+                unscaled: 2,
+                scale: 0
+            }]]
+        );
+
+        let out = svc
+            .execute_with_binds(
+                &token,
+                "select id, note, price from t where id >= :1 order by id",
+                &binds(vec![(1, Bind::new("FIXED", Some("1")))]),
+            )
+            .unwrap();
+        assert_eq!(
+            out.rows,
+            [
+                vec![
+                    Value::Number {
+                        unscaled: 1,
+                        scale: 0
+                    },
+                    Value::text(evil),
+                    Value::Number {
+                        unscaled: 1250,
+                        scale: 2
+                    },
+                ],
+                vec![
+                    Value::Number {
+                        unscaled: 2,
+                        scale: 0
+                    },
+                    Value::text("b"),
+                    Value::Null
+                ],
+                vec![
+                    Value::Number {
+                        unscaled: 3,
+                        scale: 0
+                    },
+                    Value::Null,
+                    Value::Null
+                ],
+            ]
+        );
+    }
+
+    #[test]
+    fn bind_errors_in_table_statements() {
+        let (svc, token) = bind_table();
+        let binds = |b: Vec<(usize, Bind)>| b.into_iter().collect::<BTreeMap<_, _>>();
+
+        let err = svc
+            .execute_with_binds(&token, "select id from t where id = ?", &BTreeMap::new())
+            .unwrap_err();
+        assert_eq!(err.error.code, "002049");
+        let err = svc
+            .execute_with_binds(
+                &token,
+                "insert into t (id) values (?)",
+                &binds(vec![(1, Bind::new("FIXED", Some("abc")))]),
+            )
+            .unwrap_err();
+        assert_eq!(err.error.code, "100038");
+        let err = svc
+            .execute_with_binds(
+                &token,
+                "insert into t (id, note) values (?, ?)",
+                &binds(vec![
+                    (1, Bind::array("FIXED", vec![Some("4".into())])),
+                    (
+                        2,
+                        Bind::array("TEXT", vec![Some("d".into()), Some("e".into())]),
+                    ),
+                ]),
+            )
+            .unwrap_err();
+        assert_eq!(err.error.code, "002049");
     }
 
     #[test]
