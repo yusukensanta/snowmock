@@ -126,7 +126,7 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1
-        with: { toolchain: '1.95' }
+        with: { toolchain: '1.95' }  # MSRV (Cargo.toml rust-version): not bumped with the pinned toolchain
       - run: cargo +1.95 check --workspace --all-features --locked
 
   # The unmodified official Node.js driver against the freshly built server.
@@ -165,7 +165,7 @@ jobs:
       - run: cargo build -p snowmock-server --locked
       - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3
         with:
-          terraform_version: 1.16.1
+          terraform_version: v1.17.3
           terraform_wrapper: false
       - run: ./run.sh
         working-directory: clients/terraform
