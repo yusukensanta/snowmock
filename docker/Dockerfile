@@ -13,7 +13,7 @@ ARG WITH_MITMPROXY=false
 
 # ---------------------------------------------------------------- versions
 # renovate: datasource=docker depName=rust
-ARG RUST_VERSION=1.97
+ARG RUST_VERSION=1.100
 # renovate: datasource=crate depName=cargo-chef
 ARG CARGO_CHEF_VERSION=0.1.78
 # renovate: datasource=docker depName=node
