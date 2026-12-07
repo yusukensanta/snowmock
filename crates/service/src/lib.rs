@@ -18,6 +18,8 @@ use snowmock_catalog::{MemoryStore, MetadataStore};
 use snowmock_core::{Clock, Ident, SfError, SfResult, SfType, Timestamp, Value};
 use snowmock_sql::{Compiled, ConstExpr, ContextFunction};
 
+pub use snowmock_exec::ScanStats;
+
 /// Who is logging in. snowmock accepts any password: it is a test tool, not a
 /// security boundary (see SECURITY.md).
 #[derive(Debug, Clone, Default)]
@@ -116,6 +118,8 @@ pub struct QueryOutcome {
     pub context: SessionContext,
     /// When the result was ready.
     pub finished_at: Timestamp,
+    /// Partitions considered and read, for statements that read tables.
+    pub scan: Option<ScanStats>,
 }
 
 /// A failed statement: the error plus the query id, which clients show to users.
@@ -424,7 +428,7 @@ impl Service {
             error,
             query_id: Some(query_id.clone()),
         };
-        let (kind, columns, rows) = match compiled {
+        let (kind, columns, rows, scan) = match compiled {
             Compiled::ConstSelect(items) => {
                 let mut columns = Vec::with_capacity(items.len());
                 let mut row = Vec::with_capacity(items.len());
@@ -459,7 +463,7 @@ impl Service {
                     });
                     row.push(value);
                 }
-                (StatementKind::Select, columns, vec![row])
+                (StatementKind::Select, columns, vec![row], None)
             }
             other => {
                 let out = catalog_exec::CatalogExec {
@@ -471,7 +475,7 @@ impl Service {
                 }
                 .run(other)
                 .map_err(with_id)?;
-                (out.kind, out.columns, out.rows)
+                (out.kind, out.columns, out.rows, out.scan)
             }
         };
         Ok(QueryOutcome {
@@ -481,6 +485,7 @@ impl Service {
             rows,
             context: s.context.clone(),
             finished_at: self.clock.now(),
+            scan,
         })
     }
 }
@@ -1154,6 +1159,38 @@ mod tests {
             )
             .unwrap_err();
         assert_eq!(err.error.code, "002049");
+    }
+
+    #[test]
+    fn filters_prune_the_partitions_of_earlier_inserts() {
+        let svc = service();
+        let token = login(&svc).session_token;
+        status(&svc, &token, "create database d");
+        status(&svc, &token, "create table t (id int, note varchar(10))");
+        // One INSERT, one partition: ids 1-2, 3-4, 5-6.
+        for (a, b) in [(1, 2), (3, 4), (5, 6)] {
+            run(
+                &svc,
+                &token,
+                &format!("insert into t values ({a}, 'n{a}'), ({b}, 'n{b}')"),
+            );
+        }
+        let scan = |sql: &str| run(&svc, &token, sql).scan.unwrap();
+        assert_eq!(
+            scan("select id from t where id >= 5"),
+            ScanStats {
+                partitions_total: 3,
+                partitions_scanned: 1
+            }
+        );
+        assert_eq!(scan("select count(*) from t").partitions_scanned, 3);
+        status(&svc, &token, "create table u (id int)");
+        assert_eq!(
+            scan("insert into u select id from t where id between 3 and 4").partitions_scanned,
+            1
+        );
+        assert_eq!(run(&svc, &token, "insert into u values (9)").scan, None);
+        assert_eq!(run(&svc, &token, "select 1").scan, None);
     }
 
     #[test]

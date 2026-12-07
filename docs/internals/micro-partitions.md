@@ -29,7 +29,7 @@ The work follows Snowflake's three layers. Each layer's crate does only its own 
    - It renders the SQL with fully qualified names and calls the engine.
    - For `INSERT` it maps the target columns, adds `DEFAULT` expressions for omitted columns, and appends the engine's new partitions to the table.
 5. **`snowmock-exec` (compute)** registers each table with DataFusion under its three-part name and runs the SQL with identifier normalisation off.
-   - It holds each table's rows in memory for the query (`MemTable`), read from its partitions. Pruning will choose partitions here before reading.
+   - Each table is a `SnowTable` provider. When a query scans it, the provider first prunes partitions with their statistics, then reads only the rest. See [pruning](pruning.md).
    - **Type mapping.** `NUMBER(p,s)` becomes `Decimal128(p,s)`, so values stay exact. `VARCHAR` → `Utf8`, `DATE` → `Date32`, `TIMESTAMP_NTZ` → nanosecond timestamps.
    - **INSERT casting.** Each source column is cast to its target type with Arrow's strict casts. Failures become Snowflake's errors: `100038` for numbers, `100037` for booleans, `100040` for dates, `100074` for too-long strings, `100072` for NULL in a NOT NULL column, and `002020` for a wrong column count.
    - **Result types.** A result column that is a plain table column keeps its declared type (`VARCHAR(20)`, `NUMBER(10,2)`). Computed columns get the type of their Arrow result.
@@ -37,7 +37,7 @@ The work follows Snowflake's three layers. Each layer's crate does only its own 
 
 ## Differences
 
-- No pruning yet: every partition of every table read is loaded. Pruning (and `GET_QUERY_OPERATOR_STATS`) is the next M2 issue. Metadata-only `COUNT(*)`/MIN/MAX comes after it.
+- Pruning uses min, max and NULL count only, and its numbers are in the server log rather than a query profile (see [pruning](pruning.md)). Metadata-only `COUNT(*)`/MIN/MAX and `GET_QUERY_OPERATOR_STATS` come next.
 - Partition files of dropped or replaced tables stay in the store; there's no garbage collection or Time Travel retention yet.
 - No transactions: each INSERT is its own version, written immediately.
 - Unsupported so far, reported as `SNOWMOCK-0001`:

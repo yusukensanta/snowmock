@@ -82,12 +82,7 @@ impl CatalogExec<'_> {
                 ),
             )
         })?;
-        let partitions = self
-            .store
-            .partitions((&d, &s, &t))?
-            .into_iter()
-            .map(|p| p.path)
-            .collect();
+        let partitions = self.store.partitions((&d, &s, &t))?;
         let input = TableInput {
             name: [d, s, t],
             columns: spec(&table),
@@ -171,6 +166,7 @@ impl CatalogExec<'_> {
                 })
                 .collect(),
             rows: result.rows,
+            scan: Some(result.scan),
         })
     }
 
@@ -263,6 +259,8 @@ impl CatalogExec<'_> {
                 unscaled: i128::from(inserted.rows),
                 scale: 0,
             }]],
+            // INSERT ... VALUES reads no table.
+            scan: (inserted.scan.partitions_total > 0).then_some(inserted.scan),
         })
     }
 }

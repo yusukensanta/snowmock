@@ -15,6 +15,7 @@ use snowmock_catalog::{
     Table, TableKind, already_exists, model::does_not_exist,
 };
 use snowmock_core::{SfError, SfResult, SfType, Timestamp, Value};
+use snowmock_exec::ScanStats;
 use snowmock_sql::{
     Compiled, DropKind, ObjName, ObjectAlter, ParamScope, ShowScope, TableChange, UseTarget,
 };
@@ -29,6 +30,8 @@ pub(crate) struct Output {
     pub kind: StatementKind,
     pub columns: Vec<Column>,
     pub rows: Vec<Vec<Value>>,
+    /// Partition pruning, for statements that read tables.
+    pub scan: Option<ScanStats>,
 }
 
 impl Output {
@@ -42,6 +45,7 @@ impl Output {
                 nullable: true,
             }],
             rows: vec![vec![Value::text(message)]],
+            scan: None,
         }
     }
 
@@ -50,6 +54,7 @@ impl Output {
             kind: StatementKind::Select,
             columns: result.columns.iter().map(column).collect(),
             rows: result.rows,
+            scan: None,
         }
     }
 }
