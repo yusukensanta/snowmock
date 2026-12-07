@@ -6,7 +6,7 @@ default-members = ["crates/server"]
 [workspace.package]
 version = "0.7.0"          # x-release-please-version
 edition = "2024"
-rust-version = "1.95"      # MSRV: stable minus ~6 releases, or what DataFusion needs (1.95 for v56); checked in CI
+rust-version = "1.95"      # MSRV, the only copy: Renovate bumps it (ADR 0007); CI and clippy read it
 license = "Apache-2.0"
 repository = "https://github.com/yusukensanta/snowmock"
 publish = false            # until the library API is stable
