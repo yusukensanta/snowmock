@@ -19,8 +19,27 @@
       depNameTemplate: 'rust',
       datasourceTemplate: 'docker',
     },
+    {
+      customType: 'regex',
+      description: 'MSRV: workspace rust-version, the only copy (ADR 0007)',
+      managerFilePatterns: ['/^Cargo\\.toml$/'],
+      matchStrings: ['\\nrust-version = "(?<currentValue>\\d+\\.\\d+)"'],
+      depNameTemplate: 'msrv',
+      packageNameTemplate: 'rust-lang/rust',
+      datasourceTemplate: 'github-releases',
+    },
   ],
   packageRules: [
+    {
+      description: 'Rolling MSRV: newest Rust release that is 3 releases old (ADR 0007)',
+      matchManagers: ['custom.regex'],
+      matchDepNames: ['msrv'],
+      commitMessageTopic: 'MSRV',
+      extractVersion: '^(?<version>\\d+\\.\\d+)', // Cargo.toml keeps major.minor
+      minimumReleaseAge: '127 days', // 3 releases back * 6 weeks * 7 days + 1
+      internalChecksFilter: 'strict', // propose the newest version old enough, never a younger one
+      schedule: ['before 9am on the first day of the month'],
+    },
     {
       description: 'DataFusion, Arrow, Parquet and object_store must move together',
       groupName: 'datafusion stack',
