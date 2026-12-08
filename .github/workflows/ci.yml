@@ -20,6 +20,10 @@ env:
   # Keep v1's behaviour: cargo warnings don't fail; clippy denies code warnings.
   CARGO_BUILD_WARNINGS: warn
 
+# Caches (#80): only main saves Rust and Docker caches; PRs restore main's.
+# GitHub keeps 10 GB of cache per repository, and a PR's cache can't be used
+# by other PRs, so saving one per PR and per job only evicted main's.
+
 jobs:
   changes:
     runs-on: ubuntu-24.04
@@ -29,6 +33,10 @@ jobs:
       node: ${{ steps.filter.outputs.node }}
       terraform: ${{ steps.filter.outputs.terraform }}
       python: ${{ steps.filter.outputs.python }}
+      docker-tools: ${{ steps.filter.outputs.docker-tools }}
+      # A release-please PR only bumps versions and the changelog: its code is
+      # main's, which passed everything. It gets the quick checks only.
+      release: ${{ startsWith(github.head_ref, 'release-please--') }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - id: filter
@@ -57,10 +65,16 @@ jobs:
             python:
               - '.github/workflows/ci.yml'
               - 'clients/python/**'
+            # The slim image on PRs: its build, or the dependency set it
+            # compiles, changed. Code-only changes are built on main.
             docker:
               - '.github/workflows/ci.yml'
-              - 'crates/**'
               - 'Cargo.*'
+              - 'rust-toolchain.toml'
+              - 'docker/**'
+              - '.dockerignore'
+            docker-tools:
+              - '.github/workflows/ci.yml'
               - 'docker/**'
               - '.dockerignore'
 
@@ -79,7 +93,7 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2
-        with: { components: clippy }
+        with: { components: clippy, cache-save-if: "${{ github.ref == 'refs/heads/main' }}" }
       - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 
   test:
@@ -89,9 +103,12 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2
+        with: { cache-save-if: "${{ github.ref == 'refs/heads/main' }}" }
       - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2
         with: { tool: cargo-nextest }
-      - run: cargo nextest run --profile ci --workspace --all-features --locked
+      # --profile picks nextest's ci profile; --cargo-profile Cargo's (line
+      # tables only for debug info: much less to compile, link and cache).
+      - run: cargo nextest run --profile ci --cargo-profile ci --workspace --all-features --locked
         env: { INSTA_UPDATE: 'no' }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
@@ -105,6 +122,7 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2
+        with: { cache-save-if: "${{ github.ref == 'refs/heads/main' }}" }
       - run: cargo xtask check-layers
 
   registry:
@@ -112,6 +130,7 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2
+        with: { cache-save-if: "${{ github.ref == 'refs/heads/main' }}" }
       - run: cargo xtask registry check
 
   deny:
@@ -140,20 +159,44 @@ jobs:
           test -n "$msrv" || { echo "::error file=Cargo.toml::workspace rust-version not found"; exit 1; }
           echo "version=$msrv" >> "$GITHUB_OUTPUT"
       - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2
-        with: { toolchain: '${{ steps.msrv.outputs.version }}' }
+        with: { toolchain: '${{ steps.msrv.outputs.version }}', cache-save-if: "${{ github.ref == 'refs/heads/main' }}" }
       # `+` overrides rust-toolchain.toml, which pins the newer development toolchain.
       - run: cargo "+$MSRV" check --workspace --all-features --locked
         env: { MSRV: '${{ steps.msrv.outputs.version }}' }
 
-  # The unmodified official Node.js driver against the freshly built server.
-  e2e-node:
+  # Builds the server once for every e2e job (#80). The ci profile keeps line
+  # tables only, so the binary is small enough to hand on as an artifact.
+  build:
     needs: changes
-    if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.node == 'true'
+    if: >-
+      needs.changes.outputs.release != 'true' && (needs.changes.outputs.rust == 'true'
+      || needs.changes.outputs.node == 'true' || needs.changes.outputs.terraform == 'true'
+      || needs.changes.outputs.python == 'true')
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2
-      - run: cargo build -p snowmock-server --locked
+        with: { cache-save-if: "${{ github.ref == 'refs/heads/main' }}" }
+      - run: cargo build --profile ci -p snowmock-server --locked
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: snowmock-bin
+          path: target/ci/snowmock
+          retention-days: 1
+          if-no-files-found: error
+
+  # The unmodified official Node.js driver against the freshly built server.
+  e2e-node:
+    needs: [changes, build]
+    if: needs.changes.outputs.release != 'true' && (needs.changes.outputs.rust == 'true' || needs.changes.outputs.node == 'true')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with: { name: snowmock-bin, path: bin }
+      - run: chmod +x bin/snowmock  # artifacts don't keep the executable bit
       - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
         with: { package_json_file: clients/node/package.json }
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
@@ -166,19 +209,20 @@ jobs:
       - run: pnpm test
         working-directory: clients/node
         env:
-          SNOWMOCK_BIN: ${{ github.workspace }}/target/debug/snowmock
+          SNOWMOCK_BIN: ${{ github.workspace }}/bin/snowmock
 
   # The Snowflake Terraform provider (Go driver) against snowmock (#54):
   # apply, no-drift plan, external-change drift, destroy.
   e2e-terraform:
-    needs: changes
-    if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.terraform == 'true'
+    needs: [changes, build]
+    if: needs.changes.outputs.release != 'true' && (needs.changes.outputs.rust == 'true' || needs.changes.outputs.terraform == 'true')
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2
-      - run: cargo build -p snowmock-server --locked
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with: { name: snowmock-bin, path: bin }
+      - run: chmod +x bin/snowmock  # artifacts don't keep the executable bit
       - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3
         with:
           terraform_version: v1.17.3
@@ -186,18 +230,19 @@ jobs:
       - run: ./run.sh
         working-directory: clients/terraform
         env:
-          SNOWMOCK_BIN: ${{ github.workspace }}/target/debug/snowmock
+          SNOWMOCK_BIN: ${{ github.workspace }}/bin/snowmock
 
   # The official Python connector, unmodified, against snowmock (#75).
   e2e-python:
-    needs: changes
-    if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.python == 'true'
+    needs: [changes, build]
+    if: needs.changes.outputs.release != 'true' && (needs.changes.outputs.rust == 'true' || needs.changes.outputs.python == 'true')
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2
-      - run: cargo build -p snowmock-server --locked
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with: { name: snowmock-bin, path: bin }
+      - run: chmod +x bin/snowmock  # artifacts don't keep the executable bit
       # uv installs the Python from .python-version and the locked connector.
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
@@ -207,11 +252,13 @@ jobs:
       - run: uv run pytest
         working-directory: clients/python
         env:
-          SNOWMOCK_BIN: ${{ github.workspace }}/target/debug/snowmock
+          SNOWMOCK_BIN: ${{ github.workspace }}/bin/snowmock
 
   docker-slim:
     needs: changes
-    if: needs.changes.outputs.docker == 'true'
+    if: >-
+      needs.changes.outputs.release != 'true' && (needs.changes.outputs.docker == 'true'
+      || (github.event_name == 'push' && needs.changes.outputs.rust == 'true'))
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -226,7 +273,7 @@ jobs:
           load: true
           set: |
             *.cache-from=type=gha,scope=slim
-            *.cache-to=type=gha,scope=slim,mode=max
+            ${{ github.ref == 'refs/heads/main' && '*.cache-to=type=gha,scope=slim,mode=max' || '' }}
       - name: Container answers /healthz
         run: |
           docker run -d --name snowmock -p 8080:8080 ghcr.io/yusukensanta/snowmock:dev
@@ -234,10 +281,11 @@ jobs:
           docker logs snowmock; exit 1
 
   # Builds every tool variant (dev, record, ci) when Docker files change, so
-  # tool-version problems show up in the PR instead of at release time.
+  # tool-version problems show up in the PR instead of at release time. The
+  # snowmock binary in them is the slim image's builder stage: reuse its cache.
   docker-variants:
     needs: changes
-    if: needs.changes.outputs.docker == 'true'
+    if: needs.changes.outputs.release != 'true' && needs.changes.outputs.docker-tools == 'true'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -248,5 +296,6 @@ jobs:
           files: docker/docker-bake.hcl
           targets: dev,record,ci
           set: |
+            *.cache-from=type=gha,scope=slim
             *.cache-from=type=gha,scope=variants
-            *.cache-to=type=gha,scope=variants,mode=max
+            ${{ github.ref == 'refs/heads/main' && '*.cache-to=type=gha,scope=variants,mode=max' || '' }}
