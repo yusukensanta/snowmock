@@ -3077,9 +3077,6 @@ version = "0.8.0"
 [[package]]
 name = "snowmock-node"
 version = "0.8.0"
-dependencies = [
- "snowmock-core",
-]
 
 [[package]]
 name = "snowmock-optimizer"
