@@ -28,6 +28,7 @@ jobs:
       docker: ${{ steps.filter.outputs.docker }}
       node: ${{ steps.filter.outputs.node }}
       terraform: ${{ steps.filter.outputs.terraform }}
+      python: ${{ steps.filter.outputs.python }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - id: filter
@@ -53,6 +54,9 @@ jobs:
             terraform:
               - '.github/workflows/ci.yml'
               - 'clients/terraform/**'
+            python:
+              - '.github/workflows/ci.yml'
+              - 'clients/python/**'
             docker:
               - '.github/workflows/ci.yml'
               - 'crates/**'
@@ -181,6 +185,27 @@ jobs:
           terraform_wrapper: false
       - run: ./run.sh
         working-directory: clients/terraform
+        env:
+          SNOWMOCK_BIN: ${{ github.workspace }}/target/debug/snowmock
+
+  # The official Python connector, unmodified, against snowmock (#75).
+  e2e-python:
+    needs: changes
+    if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.python == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2
+      - run: cargo build -p snowmock-server --locked
+      # uv installs the Python from .python-version and the locked connector.
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          working-directory: clients/python
+      - run: uv sync --locked
+        working-directory: clients/python
+      - run: uv run pytest
+        working-directory: clients/python
         env:
           SNOWMOCK_BIN: ${{ github.workspace }}/target/debug/snowmock
 

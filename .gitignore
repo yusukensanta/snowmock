@@ -5,3 +5,5 @@ node_modules/
 .snowmock-data/
 # Written by snowflake-sdk when its log level is raised
 snowflake.log
+# Python bytecode (clients/python)
+__pycache__/

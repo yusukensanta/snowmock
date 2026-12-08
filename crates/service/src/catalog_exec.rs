@@ -191,6 +191,8 @@ impl CatalogExec<'_> {
                 changes,
             } => self.alter_table(&name, if_exists, changes),
             Compiled::Use(target) => self.use_(target),
+            // No transaction is ever open (no BEGIN yet): nothing to end.
+            Compiled::EndTransaction { .. } => Ok(Output::status(SUCCESS)),
             Compiled::ShowDatabases(filter) => {
                 let current = self.current();
                 Ok(Output::show(show::show_databases(

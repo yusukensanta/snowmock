@@ -230,6 +230,13 @@ pub enum Compiled {
     },
     /// `USE ...`
     Use(UseTarget),
+    /// `COMMIT` or `ROLLBACK`. snowmock has no explicit transactions yet
+    /// (`BEGIN` is not supported), so there is never one open and both succeed
+    /// without doing anything, as Snowflake does outside a transaction.
+    EndTransaction {
+        /// `COMMIT` (true) or `ROLLBACK` (false).
+        commit: bool,
+    },
     /// `SHOW DATABASES`
     ShowDatabases(ShowFilter),
     /// `SHOW SCHEMAS`
@@ -376,6 +383,11 @@ pub fn compile(sql: &str) -> SfResult<Compiled> {
             };
         }
         Statement::Insert(insert) => return insert_statement(insert),
+        // Drivers send COMMIT when a connection's context manager exits.
+        Statement::Commit { .. } => return Ok(Compiled::EndTransaction { commit: true }),
+        Statement::Rollback {
+            savepoint: None, ..
+        } => return Ok(Compiled::EndTransaction { commit: false }),
         _ => {}
     }
     ddl::compile(&stmt)
@@ -653,6 +665,23 @@ mod tests {
         assert_eq!(items[1].name, "?");
         // `-?` is not a constant SELECT, so it goes to the engine with its bind.
         assert!(matches!(compiled("select -?"), Compiled::Query(_)));
+    }
+
+    #[test]
+    fn commit_and_rollback_end_the_transaction() {
+        assert_eq!(
+            compiled("commit"),
+            Compiled::EndTransaction { commit: true }
+        );
+        assert_eq!(
+            compiled("COMMIT WORK"),
+            Compiled::EndTransaction { commit: true }
+        );
+        assert_eq!(
+            compiled("rollback"),
+            Compiled::EndTransaction { commit: false }
+        );
+        assert_eq!(compile("begin").unwrap_err().code, "SNOWMOCK-0001");
     }
 
     #[test]
