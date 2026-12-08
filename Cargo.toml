@@ -4,7 +4,7 @@ members = ["crates/*"]
 default-members = ["crates/server"]
 
 [workspace.package]
-version = "0.7.0"          # x-release-please-version
+version = "0.8.0"          # x-release-please-version
 edition = "2024"
 rust-version = "1.95"      # MSRV, the only copy: Renovate bumps it (ADR 0007); CI and clippy read it
 license = "Apache-2.0"

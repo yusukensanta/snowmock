@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.8.0](https://github.com/yusukensanta/snowmock/compare/v0.7.0...v0.8.0) (2026-12-08)
+
+
+### Features
+
+* **exec:** prune micro-partitions with catalog statistics ([#79](https://github.com/yusukensanta/snowmock/issues/79)) ([0b5aa9a](https://github.com/yusukensanta/snowmock/commit/0b5aa9a57e5467d5e2005800219c5cc4a3476ba8)), closes [#78](https://github.com/yusukensanta/snowmock/issues/78)
+* **sql:** binds in table statements and array binding ([#70](https://github.com/yusukensanta/snowmock/issues/70)) ([8fa8324](https://github.com/yusukensanta/snowmock/commit/8fa8324802611ec14218a9fa9092e708a9193c45)), closes [#68](https://github.com/yusukensanta/snowmock/issues/68)
+
+
+### Bug Fixes
+
+* **release:** thin LTO for release binaries ([#69](https://github.com/yusukensanta/snowmock/issues/69)) ([5830493](https://github.com/yusukensanta/snowmock/commit/583049337b7f64c9b5289284639fc89a7d2f9189))
+
 ## [0.7.0](https://github.com/yusukensanta/snowmock/compare/v0.6.0...v0.7.0) (2026-12-07)
 
 
