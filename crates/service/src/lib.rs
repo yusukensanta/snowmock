@@ -1228,7 +1228,7 @@ mod tests {
         assert_eq!(ins.kind, StatementKind::Insert);
         assert_eq!(names(&ins), ["number of rows inserted"]);
         assert_eq!((ins.bind_count, ins.array_bind_supported), (2, true));
-        assert!(ins.rows.is_empty());
+        assert_eq!(ins.rows, Vec::<Vec<Value>>::new());
         assert!(!describe("insert into t values (1, 'a'), (2, 'b')").array_bind_supported);
         assert!(!describe("insert into t select id, note from t").array_bind_supported);
 
@@ -1240,7 +1240,7 @@ mod tests {
         assert_eq!(sel.scan, None, "planned, so no partition was read");
         let konst = describe("select ?, 'x'");
         assert_eq!(konst.columns[0].ty, SfType::TEXT);
-        assert!(konst.rows.is_empty());
+        assert_eq!(konst.rows, Vec::<Vec<Value>>::new());
         assert_eq!(
             names(&describe("show tables")).first().map(String::as_str),
             Some("created_on")

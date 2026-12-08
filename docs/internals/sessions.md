@@ -15,7 +15,7 @@ References: [Context functions](https://docs.snowflake.com/en/sql-reference/func
 - **Bind variables.** Drivers send binds next to the SQL text, never spliced into it, keyed by position (`"1"`, `"2"`, …). Each bind has a type (`FIXED`, `REAL`, `TEXT`, `BOOLEAN`) and a value, always sent as text.
   - Positions come from one place, `snowmock-sql`'s `placeholder` module: each `?` takes the next position in order of appearance, and `:n` is position *n* (`:0` is not one).
   - `Service::execute_with_binds` converts each value according to its *bind type*, not the shape of its text: a `FIXED` bind is a `NUMBER(38, s)` column, and a NULL `TEXT` bind is a nullable VARCHAR.
-  - Binds work in constant SELECTs, queries over tables and INSERT. In a table statement each bind becomes a quoted literal in the parsed statement, so a text bind can never change the SQL.
+  - Binds work in constant SELECT statements, queries over tables and INSERT. In a table statement each bind becomes a quoted literal in the parsed statement, so a text bind can never change the SQL.
   - **Array binding** (bulk INSERT): each bind carries one value per row, and a one-row `INSERT ... VALUES` becomes one row per element. Arrays must all be the same length.
   - A placeholder without a bind fails with `002049`.
   - The response's `numberOfBinds` is the number of positions the statement uses, not the number of binds sent.
