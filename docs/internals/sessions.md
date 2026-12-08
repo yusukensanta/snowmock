@@ -13,15 +13,27 @@ References: [Context functions](https://docs.snowflake.com/en/sql-reference/func
 - `Service::execute` compiles the SQL with `snowmock-sql`. A `SELECT` with no `FROM` whose items are literals or context functions is evaluated directly from the session, without an engine, mirroring how cloud services answers these on Snowflake.
 - Every statement gets a query id, also returned with errors.
 - **Bind variables.** Drivers send binds next to the SQL text, never spliced into it, keyed by position (`"1"`, `"2"`, …). Each bind has a type (`FIXED`, `REAL`, `TEXT`, `BOOLEAN`) and a value, always sent as text.
-  - `snowmock-sql` numbers each `?` by its position and reads `:n` as position *n*.
+  - Positions come from one place, `snowmock-sql`'s `placeholder` module: each `?` takes the next position in order of appearance, and `:n` is position *n* (`:0` is not one).
   - `Service::execute_with_binds` converts each value according to its *bind type*, not the shape of its text: a `FIXED` bind is a `NUMBER(38, s)` column, and a NULL `TEXT` bind is a nullable VARCHAR.
+  - Binds work in constant SELECTs, queries over tables and INSERT. In a table statement each bind becomes a quoted literal in the parsed statement, so a text bind can never change the SQL.
+  - **Array binding** (bulk INSERT): each bind carries one value per row, and a one-row `INSERT ... VALUES` becomes one row per element. Arrays must all be the same length.
   - A placeholder without a bind fails with `002049`.
-  - The response's `numberOfBinds` reports how many binds arrived.
+  - The response's `numberOfBinds` is the number of positions the statement uses, not the number of binds sent.
+- **Describe-only requests.** A request with `describeOnly: true` asks for a statement's result shape without running it. Drivers send one to prepare a statement: the Python connector before every qmark `executemany`, and JDBC and ODBC for prepared statements. `Service::describe` handles it.
+  - The reply has the columns, no rows, `numberOfBinds`, and `arrayBindSupported`. `arrayBindSupported` is true only for `INSERT ... VALUES` with one row, which tells the driver it may send every row in one array-bound request instead of one request per row.
+  - Nothing changes:
+    - Reads (SHOW, DESCRIBE) run, and their rows are dropped.
+    - Queries are planned by the engine but not executed, so no partition is read.
+    - INSERT checks the table and columns exist, and writes nothing.
+    - Every other statement (DDL, USE, and anything added later) returns its `status` column without running.
+  - Binds may be missing when describing; they describe as NULL.
 - `Service::close` removes the session; later requests with that token fail with `390111`.
 
 ## Differences
 
-- Binds work only in engine-free `SELECT`s for now. Bind types other than `FIXED`, `REAL`, `TEXT` and `BOOLEAN` (for example `VARIANT`, dates and timestamps), array binding (bulk `INSERT`) and named binds are reported as not supported. The `002049` message wording has not been checked against recorded traffic yet (#36).
+- Bind types other than `FIXED`, `REAL`, `TEXT` and `BOOLEAN` (for example `VARIANT`, dates and timestamps) and named binds are reported as not supported. The `002049` message wording has not been checked against recorded traffic yet (#36).
+- Large array binds that a driver uploads to a stage first (above `CLIENT_STAGE_ARRAY_BINDING_THRESHOLD` cells) need stages, which snowmock doesn't have yet.
+- Describe-only replies don't include per-bind metadata (`metaDataOfBinds`), and a describe doesn't report errors that Snowflake would only find at run time.
 
 - Any password is accepted, and only the default (password) authenticator is supported.
 - Session and master tokens do not expire yet, and `/session/token-request` (renewal) is not implemented.

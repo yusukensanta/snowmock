@@ -168,6 +168,33 @@ impl CatalogExec<'_> {
     }
 
     /// Runs a compiled catalog statement. `ConstSelect` is not handled here.
+    /// The result shape `compiled` would have, without changing anything: what
+    /// a describe-only request (a driver preparing a statement) gets back.
+    /// Reads (SHOW, DESCRIBE) run, minus their rows; queries are planned but
+    /// not run; INSERT is checked; everything else, including any statement
+    /// added later, reports its status column and never runs.
+    pub(crate) fn describe(&mut self, compiled: Compiled) -> SfResult<Output> {
+        let output = match compiled {
+            Compiled::ConstSelect(_) => {
+                return Err(SfError::internal("constant SELECT sent to catalog"));
+            }
+            Compiled::Query(query) => self.describe_query(&query)?,
+            Compiled::Insert { table, columns, .. } => self.describe_insert(&table, &columns)?,
+            read @ (Compiled::ShowDatabases(_)
+            | Compiled::ShowSchemas { .. }
+            | Compiled::ShowTables { .. }
+            | Compiled::ShowParameters { .. }
+            | Compiled::ShowObjects { .. }
+            | Compiled::DescribeTable(_)
+            | Compiled::DescribeObject { .. }) => self.run(read)?,
+            _ => Output::status(String::new()),
+        };
+        Ok(Output {
+            rows: Vec::new(),
+            ..output
+        })
+    }
+
     pub(crate) fn run(&mut self, compiled: Compiled) -> SfResult<Output> {
         match compiled {
             Compiled::ConstSelect(_) => Err(SfError::internal("constant SELECT sent to catalog")),

@@ -313,6 +313,49 @@ mod tests {
         assert_eq!(res["code"], "SNOWMOCK-0001");
     }
 
+    #[tokio::test]
+    async fn describe_only_answers_with_the_shape_and_runs_nothing() {
+        let app = app();
+        let token = login(&app).await;
+        sql(&app, &token, "create database d").await;
+        sql(&app, &token, "create table t (id int, note varchar(10))").await;
+        // What the Python connector's executemany sends first: no bindings.
+        let describe = |text: &'static str| {
+            let app = app.clone();
+            let token = token.clone();
+            async move {
+                call(
+                    &app,
+                    "/queries/v1/query-request",
+                    Some(&token),
+                    Some(json!({"sqlText": text, "describeOnly": true})),
+                )
+                .await
+            }
+        };
+        let res = describe("insert into t values (?, ?)").await;
+        assert_eq!(res["success"], true, "{res}");
+        assert_eq!(res["data"]["arrayBindSupported"], true);
+        assert_eq!(res["data"]["numberOfBinds"], 2);
+        assert_eq!(res["data"]["statementTypeId"], 0x3100);
+        assert_eq!(res["data"]["rowset"], json!([]));
+        assert_eq!(res["data"]["rowtype"][0]["name"], "number of rows inserted");
+
+        let res = describe("select note from t where id = ?").await;
+        assert_eq!(res["data"]["arrayBindSupported"], false);
+        assert_eq!(res["data"]["rowtype"][0]["name"], "NOTE");
+        assert_eq!(res["data"]["rowtype"][0]["length"], 10);
+
+        let res = describe("drop table t").await;
+        assert_eq!(res["data"]["rowtype"][0]["name"], "status");
+        let res = sql(&app, &token, "select count(*) from t").await;
+        assert_eq!(
+            res["data"]["rowset"],
+            json!([["0"]]),
+            "nothing inserted or dropped"
+        );
+    }
+
     #[test]
     fn data_dir_selects_a_persistent_store() {
         let dir = std::env::temp_dir().join(format!("snowmock-test-{}", std::process::id()));

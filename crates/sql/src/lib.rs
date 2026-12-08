@@ -18,6 +18,7 @@
 mod ddl;
 mod generic;
 pub mod names;
+mod placeholder;
 mod query;
 mod select;
 mod show;
@@ -343,6 +344,24 @@ pub enum Compiled {
     },
 }
 
+/// How many bind positions `sql` uses (its highest `?` or `:n` position), as a
+/// describe request reports it; 0 when there are none or it does not parse.
+#[must_use]
+pub fn bind_count(sql: &str) -> usize {
+    Parser::parse_sql(&SnowflakeDialect {}, sql).map_or(0, |statements| {
+        statements.iter().map(placeholder::count).max().unwrap_or(0)
+    })
+}
+
+impl Compiled {
+    /// Whether array binding works for this statement: only `INSERT ... VALUES`
+    /// with exactly one row, which each array element repeats.
+    #[must_use]
+    pub fn supports_array_binding(&self) -> bool {
+        matches!(self, Compiled::Insert { source, .. } if source.is_single_row_values())
+    }
+}
+
 /// Compiles one SQL statement.
 ///
 /// # Errors
@@ -665,6 +684,26 @@ mod tests {
         assert_eq!(items[1].name, "?");
         // `-?` is not a constant SELECT, so it goes to the engine with its bind.
         assert!(matches!(compiled("select -?"), Compiled::Query(_)));
+    }
+
+    #[test]
+    fn bind_count_is_the_highest_position() {
+        assert_eq!(bind_count("select 1"), 0);
+        assert_eq!(bind_count("insert into t values (?, ?, ?)"), 3);
+        assert_eq!(bind_count("select :2, :1, :2"), 2);
+        assert_eq!(bind_count("select * from t where a = ? and b in (?, ?)"), 3);
+        assert_eq!(bind_count("create table t (a int)"), 0);
+        assert_eq!(bind_count("not sql at all ?"), 0);
+    }
+
+    #[test]
+    fn array_binding_is_for_one_row_inserts() {
+        assert!(compiled("insert into t values (?, ?)").supports_array_binding());
+        assert!(compiled("insert into t (a) values (:1)").supports_array_binding());
+        assert!(!compiled("insert into t values (1), (2)").supports_array_binding());
+        assert!(!compiled("insert into t select a from u").supports_array_binding());
+        assert!(!compiled("select ?").supports_array_binding());
+        assert!(!compiled("create table t (a int)").supports_array_binding());
     }
 
     #[test]

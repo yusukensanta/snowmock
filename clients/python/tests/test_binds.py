@@ -53,7 +53,6 @@ def test_numeric_binds_refer_to_positions(server_side):
     assert server_side.execute("select :2, :1, :2", ("a", "b")).fetchone() == ("b", "a", "b")
 
 
-@pytest.mark.xfail(strict=True, reason="needs describeOnly support (#76)")
 @pytest.mark.parametrize("server_side", ["qmark"], indirect=True)
 def test_bulk_inserts_with_executemany(server_side):
     server_side.executemany(
