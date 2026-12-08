@@ -25,7 +25,22 @@ jobs:
       tag_name: ${{ steps.rp.outputs.tag_name }}
       pr: ${{ steps.rp.outputs.pr }}
     steps:
+      # A newer push to main queues its own run (concurrency group above). If
+      # main has already moved past this run's commit, leave the work to that
+      # run: release-please reading main mid-change once built the release
+      # commit from an older Cargo.toml on top of a newer main, dropping a
+      # dependency (#74).
+      - id: current
+        env: { GH_TOKEN: '${{ github.token }}' }
+        run: |
+          head=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)
+          if [ "$head" = "$GITHUB_SHA" ]; then
+            echo "latest=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::main moved on to ${head::7}; the run for that push does the release work"
+          fi
       - id: rp
+        if: steps.current.outputs.latest == 'true'
         uses: googleapis/release-please-action@5c625bfb5d1ff62eadeeb3772007f7f66fdcf071 # v4
         with:
           config-file: .github/release-please-config.json
