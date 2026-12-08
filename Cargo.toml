@@ -12,22 +12,15 @@ repository = "https://github.com/yusukensanta/snowmock"
 publish = false            # until the library API is stable
 
 [workspace.dependencies]
-# internal crates
+# Internal crates that another crate depends on. Add a crate here when the
+# first crate starts using it: cargo warns about unused entries.
 snowmock-core = { path = "crates/core" }
 snowmock-catalog = { path = "crates/catalog" }
 snowmock-sql = { path = "crates/sql" }
-snowmock-optimizer = { path = "crates/optimizer" }
-snowmock-txn = { path = "crates/txn" }
-snowmock-governance = { path = "crates/governance" }
-snowmock-telemetry = { path = "crates/telemetry" }
 snowmock-service = { path = "crates/service" }
 snowmock-exec = { path = "crates/exec" }
-snowmock-functions = { path = "crates/functions" }
-snowmock-warehouse = { path = "crates/warehouse" }
-snowmock-scheduler = { path = "crates/scheduler" }
 snowmock-storage = { path = "crates/storage" }
 snowmock-protocol = { path = "crates/protocol" }
-snowmock-server = { path = "crates/server" }
 
 # engine and data (used from M1/M2 onwards)
 datafusion = { version = "56", default-features = false, features = ["sql", "datetime_expressions", "math_expressions", "nested_expressions", "parquet", "regex_expressions", "string_expressions", "unicode_expressions"] }
@@ -36,7 +29,6 @@ parquet = { version = "60", features = ["async", "object_store"] }
 object_store = "0.14"
 sqlparser = { version = "0.64", features = ["visitor"] }
 rusqlite = { version = "0.43", features = ["bundled"] }
-croner = "5"
 
 # runtime and server
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "signal", "net"] }

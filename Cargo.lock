@@ -3069,16 +3069,10 @@ dependencies = [
 [[package]]
 name = "snowmock-functions"
 version = "0.8.0"
-dependencies = [
- "snowmock-core",
-]
 
 [[package]]
 name = "snowmock-governance"
 version = "0.8.0"
-dependencies = [
- "snowmock-core",
-]
 
 [[package]]
 name = "snowmock-node"
@@ -3090,9 +3084,6 @@ dependencies = [
 [[package]]
 name = "snowmock-optimizer"
 version = "0.8.0"
-dependencies = [
- "snowmock-core",
-]
 
 [[package]]
 name = "snowmock-protocol"
@@ -3108,9 +3099,6 @@ dependencies = [
 [[package]]
 name = "snowmock-scheduler"
 version = "0.8.0"
-dependencies = [
- "snowmock-core",
-]
 
 [[package]]
 name = "snowmock-server"
@@ -3173,23 +3161,14 @@ dependencies = [
 [[package]]
 name = "snowmock-telemetry"
 version = "0.8.0"
-dependencies = [
- "snowmock-core",
-]
 
 [[package]]
 name = "snowmock-txn"
 version = "0.8.0"
-dependencies = [
- "snowmock-core",
-]
 
 [[package]]
 name = "snowmock-warehouse"
 version = "0.8.0"
-dependencies = [
- "snowmock-core",
-]
 
 [[package]]
 name = "socket2"

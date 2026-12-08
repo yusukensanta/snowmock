@@ -15,10 +15,10 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  # setup-rust-toolchain v2 defaults to build-warnings: deny, which fails on
-  # cargo's manifest warnings (e.g. 1.100's unused placeholder dependencies).
-  # Keep v1's behaviour: cargo warnings don't fail; clippy denies code warnings.
-  CARGO_BUILD_WARNINGS: warn
+  # No CARGO_BUILD_WARNINGS override: setup-rust-toolchain v2 denies cargo and
+  # rustc warnings, so a new one (an unused dependency, say) fails here instead
+  # of piling up as annotations. Release workflows keep `warn`: a harmless
+  # warning must not block a release.
 
 # Caches (#80): only main saves Rust and Docker caches; PRs restore main's.
 # GitHub keeps 10 GB of cache per repository, and a PR's cache can't be used
