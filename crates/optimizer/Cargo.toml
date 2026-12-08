@@ -1,6 +1,6 @@
 [package]
 name = "snowmock-optimizer"
-description = "Snowflake-specific optimizer rules: partition pruning, metadata-only answers and the result cache (cloud services layer)."
+description = "Snowflake-specific optimizer rules on catalog metadata: metadata-only answers and the result cache (cloud services layer). Partition pruning is in snowmock-exec (ADR 0008)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

@@ -14,6 +14,8 @@
 //! for each job over a channel; that works from any thread without nesting
 //! runtimes. Callers in async code should call it from a blocking task.
 
+mod table;
+
 use std::sync::{Arc, Mutex, mpsc};
 
 use arrow::array::{Array, ArrayRef, AsArray, RecordBatch, new_null_array};
@@ -25,11 +27,14 @@ use arrow::datatypes::{
     TimestampSecondType, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
 };
 use datafusion::catalog::{MemoryCatalogProvider, MemorySchemaProvider};
-use datafusion::datasource::MemTable;
 use datafusion::error::DataFusionError;
 use datafusion::prelude::{SessionConfig, SessionContext};
+use snowmock_catalog::PartitionMeta;
 use snowmock_core::{SfError, SfResult, SfType, Value};
 use snowmock_storage::{PartitionInfo, PartitionStore};
+
+pub use table::ScanStats;
+use table::{ScanCounter, SnowTable};
 
 /// A table column, as the engine needs it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,8 +55,8 @@ pub struct TableInput {
     pub name: [String; 3],
     /// Columns in table order.
     pub columns: Vec<ColumnSpec>,
-    /// Partition paths, in table-version order.
-    pub partitions: Vec<String>,
+    /// The version's partitions, in order, with the statistics used to prune them.
+    pub partitions: Vec<PartitionMeta>,
 }
 
 /// A query result.
@@ -61,6 +66,8 @@ pub struct QueryResult {
     pub columns: Vec<(String, SfType)>,
     /// Rows.
     pub rows: Vec<Vec<Value>>,
+    /// Partitions considered and read by the statement's table scans.
+    pub scan: ScanStats,
 }
 
 /// What an INSERT wrote.
@@ -70,6 +77,8 @@ pub struct Inserted {
     pub rows: u64,
     /// New partitions, for the catalog.
     pub partitions: Vec<PartitionInfo>,
+    /// Partitions the source query considered and read.
+    pub scan: ScanStats,
 }
 
 /// The execution engine (see the crate docs).
@@ -147,9 +156,12 @@ impl Engine {
         let storage = self.storage.clone();
         let sql = sql.to_string();
         self.run(async move {
-            let ctx = context(&storage, &tables).await?;
+            let counter = Arc::new(ScanCounter::default());
+            let ctx = context(&storage, &tables, &counter)?;
             let (schema, batches) = collect(&ctx, &sql).await?;
-            result(&schema, &batches, &tables)
+            let mut res = result(&schema, &batches, &tables)?;
+            res.scan = counter.stats();
+            Ok(res)
         })
     }
 
@@ -172,7 +184,8 @@ impl Engine {
         let storage = self.storage.clone();
         let sql = source_sql.to_string();
         self.run(async move {
-            let ctx = context(&storage, &tables).await?;
+            let counter = Arc::new(ScanCounter::default());
+            let ctx = context(&storage, &tables, &counter)?;
             let (schema, batches) = collect(&ctx, &sql).await?;
             if schema.fields().len() != positions.len() {
                 return Err(SfError::new(
@@ -190,7 +203,11 @@ impl Engine {
             let batch = shape(&target, &positions, &source)?;
             let rows = u64::try_from(batch.num_rows()).unwrap_or(u64::MAX);
             let partitions = storage.write(&batch).await?;
-            Ok(Inserted { rows, partitions })
+            Ok(Inserted {
+                rows,
+                partitions,
+                scan: counter.stats(),
+            })
         })
     }
 }
@@ -234,26 +251,24 @@ fn table_schema(columns: &[ColumnSpec]) -> SfResult<SchemaRef> {
 
 /// A DataFusion session with every input table registered under its
 /// three-part name, holding the rows of its partitions.
-async fn context(storage: &PartitionStore, tables: &[TableInput]) -> SfResult<SessionContext> {
+/// A session that sees `tables` under their three-part names. Nothing is read
+/// here: each table reads (and prunes) its partitions when a query scans it.
+fn context(
+    storage: &PartitionStore,
+    tables: &[TableInput],
+    counter: &Arc<ScanCounter>,
+) -> SfResult<SessionContext> {
     let config = SessionConfig::new()
         .set_bool("datafusion.sql_parser.enable_ident_normalization", false)
         .set_str("datafusion.sql_parser.dialect", "snowflake");
     let ctx = SessionContext::new_with_config(config);
     for t in tables {
-        let schema = table_schema(&t.columns)?;
-        let mut batches = Vec::new();
-        for path in &t.partitions {
-            for b in storage.read(path).await? {
-                // Same columns; re-wrap so the schema (nullability, metadata)
-                // is exactly the table's.
-                batches.push(
-                    RecordBatch::try_new(schema.clone(), b.columns().to_vec())
-                        .map_err(|e| SfError::internal(format!("partition {path}: {e}")))?,
-                );
-            }
-        }
-        let table = MemTable::try_new(schema, vec![batches])
-            .map_err(|e| SfError::internal(format!("mem table: {e}")))?;
+        let table = SnowTable::new(
+            table_schema(&t.columns)?,
+            t.partitions.clone(),
+            storage.clone(),
+            counter.clone(),
+        );
         let [db, sc, name] = &t.name;
         let catalog = ctx.catalog(db).unwrap_or_else(|| {
             let c = Arc::new(MemoryCatalogProvider::new());
@@ -346,7 +361,11 @@ fn result(
             );
         }
     }
-    Ok(QueryResult { columns, rows })
+    Ok(QueryResult {
+        columns,
+        rows,
+        scan: ScanStats::default(),
+    })
 }
 
 /// The Snowflake type of a computed (non-column) result.
@@ -562,7 +581,27 @@ mod tests {
         ]
     }
 
-    fn table(partitions: Vec<String>) -> TableInput {
+    /// The catalog's record of written partitions, as the service keeps it.
+    fn table(partitions: &[PartitionInfo]) -> TableInput {
+        let partitions = partitions
+            .iter()
+            .map(|p| PartitionMeta {
+                path: p.path.clone(),
+                row_count: p.row_count,
+                bytes: p.bytes,
+                created_on: snowmock_core::Timestamp::from_micros(0),
+                columns: p
+                    .columns
+                    .iter()
+                    .map(|c| snowmock_catalog::ColumnStats {
+                        name: c.name.clone(),
+                        min: c.min.clone(),
+                        max: c.max.clone(),
+                        null_count: c.null_count,
+                    })
+                    .collect(),
+            })
+            .collect();
         TableInput {
             name: ["DB".into(), "S".into(), "T".into()],
             columns: cols(),
@@ -584,12 +623,12 @@ mod tests {
             .unwrap();
         assert_eq!(ins.rows, 3);
         assert_eq!(ins.partitions.len(), 2, "two rows per partition");
-        let parts: Vec<String> = ins.partitions.iter().map(|p| p.path.clone()).collect();
+        let parts = ins.partitions;
 
         let res = engine
             .query(
                 r#"SELECT "ID" AS "ID", "PRICE" AS "PRICE", "NAME" AS "NAME", "DAY" AS "DAY" FROM "DB"."S"."T" WHERE "ID" >= 2 ORDER BY "ID""#,
-                vec![table(parts.clone())],
+                vec![table(&parts)],
             )
             .unwrap();
         assert_eq!(
@@ -643,7 +682,7 @@ mod tests {
         let agg = engine
             .query(
                 r#"SELECT count(*) AS "COUNT(*)", sum("PRICE") AS "S" FROM "DB"."S"."T""#,
-                vec![table(parts)],
+                vec![table(&parts)],
             )
             .unwrap();
         assert_eq!(agg.columns[0].1, SfType::INTEGER);
@@ -688,7 +727,7 @@ mod tests {
         let err = engine
             .query(
                 r#"SELECT "NOPE" AS "NOPE" FROM "DB"."S"."T""#,
-                vec![table(vec![])],
+                vec![table(&[])],
             )
             .unwrap_err();
         assert_eq!(err.code, "000904");
@@ -697,5 +736,84 @@ mod tests {
             .query(r#"SELECT no_such_fn(1) AS "X""#, vec![])
             .unwrap_err();
         assert_eq!(err.code, "002140");
+    }
+
+    /// Six rows in id order, two per partition: ids 1-2, 3-4 and 5-6.
+    fn pruning_table(engine: &Engine) -> TableInput {
+        let ins = engine
+            .insert(
+                cols(),
+                vec![0, 1, 2, 3],
+                "VALUES ('1', '10', 'ab', '2024-01-01'), ('2', '20', 'ac', '2024-01-02'), \
+                        ('3', NULL, 'mm', '2024-02-01'), ('4', NULL, 'mn', '2024-02-02'), \
+                        ('5', '50', 'yy', '2024-03-01'), ('6', '60', NULL, '2024-03-02')",
+                vec![],
+            )
+            .unwrap();
+        assert_eq!(ins.partitions.len(), 3);
+        table(&ins.partitions)
+    }
+
+    #[test]
+    fn filters_prune_partitions_by_their_statistics() {
+        let engine = Engine::new(PartitionStore::in_memory().with_rows_per_partition(2));
+        let input = pruning_table(&engine);
+        // (filter, ids returned, partitions scanned of 3)
+        let cases: [(&str, &[i128], u64); 10] = [
+            ("TRUE", &[1, 2, 3, 4, 5, 6], 3),
+            (r#""ID" >= 5"#, &[5, 6], 1),
+            (r#""ID" = 3 OR "ID" = 6"#, &[3, 6], 2),
+            (r#""ID" BETWEEN 2 AND 3"#, &[2, 3], 2),
+            (r#""ID" > 100"#, &[], 0),
+            (r#""NAME" = 'mm'"#, &[3], 1),
+            (r#""DAY" < DATE '2024-01-15'"#, &[1, 2], 1),
+            // NULL counts: the middle partition is all NULL prices.
+            (r#""PRICE" IS NOT NULL"#, &[1, 2, 5, 6], 2),
+            (r#""PRICE" > 15"#, &[2, 5, 6], 2),
+            // Not expressible as a range check: nothing is pruned, rows still filtered.
+            (r#""ID" % 2 = 0"#, &[2, 4, 6], 3),
+        ];
+        for (filter, ids, scanned) in cases {
+            let sql =
+                format!(r#"SELECT "ID" AS "ID" FROM "DB"."S"."T" WHERE {filter} ORDER BY "ID""#);
+            let res = engine.query(&sql, vec![input.clone()]).unwrap();
+            let got: Vec<i128> = res
+                .rows
+                .iter()
+                .map(|r| match r[0] {
+                    Value::Number { unscaled, .. } => unscaled,
+                    ref other => panic!("{other:?}"),
+                })
+                .collect();
+            assert_eq!(got, ids, "{filter}");
+            assert_eq!(
+                res.scan,
+                ScanStats {
+                    partitions_total: 3,
+                    partitions_scanned: scanned
+                },
+                "{filter}"
+            );
+        }
+    }
+
+    #[test]
+    fn missing_statistics_keep_the_partition() {
+        let engine = Engine::new(PartitionStore::in_memory().with_rows_per_partition(2));
+        let mut input = pruning_table(&engine);
+        // Lose the ID bounds of the last partition, and corrupt the first one's.
+        input.partitions[2].columns.retain(|c| c.name != "ID");
+        input.partitions[0].columns[0].max = Some("not a number".into());
+        let res = engine
+            .query(
+                r#"SELECT "ID" AS "ID" FROM "DB"."S"."T" WHERE "ID" >= 5"#,
+                vec![input],
+            )
+            .unwrap();
+        assert_eq!(res.rows.len(), 2);
+        assert_eq!(
+            res.scan.partitions_scanned, 2,
+            "unknown bounds are kept, known ones pruned"
+        );
     }
 }

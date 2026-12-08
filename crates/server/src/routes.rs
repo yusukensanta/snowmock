@@ -133,7 +133,14 @@ pub(crate) async fn query(
     };
     match outcome {
         Ok(out) => {
-            tracing::info!(query_id = %out.query_id, rows = out.rows.len(), "query ok");
+            // Partition pruning, as a query profile would show it (absent when no table was read).
+            tracing::info!(
+                query_id = %out.query_id,
+                rows = out.rows.len(),
+                partitions_scanned = out.scan.map(|s| s.partitions_scanned),
+                partitions_total = out.scan.map(|s| s.partitions_total),
+                "query ok"
+            );
             Json(Envelope::ok(wire::query_response(&out, bind_count))).into_response()
         }
         Err(e) => {
