@@ -22,9 +22,9 @@ concurrency:
 env:
   TAG: ${{ inputs.tag }}
   IMAGE: ghcr.io/${{ github.repository }}
-  # setup-rust-toolchain v2 defaults to build-warnings: deny, which fails on
-  # cargo's manifest warnings (e.g. 1.100's unused placeholder dependencies).
-  # Keep v1's behaviour: cargo warnings don't fail; clippy denies code warnings.
+  # setup-rust-toolchain v2 denies cargo and rustc warnings by default. CI (ci.yml)
+  # keeps that; here a harmless warning (a new toolchain's lint, say) must not
+  # block a release or a scheduled job, so warnings only warn.
   CARGO_BUILD_WARNINGS: warn
 
 jobs:
