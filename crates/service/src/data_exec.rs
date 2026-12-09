@@ -8,14 +8,14 @@
 
 use snowmock_catalog::{ColumnStats, PartitionMeta, Table, model::does_not_exist};
 use snowmock_core::{SfError, SfResult, SfType, Value};
-use snowmock_exec::{ColumnSpec, TableInput};
+use snowmock_exec::{ColumnSpec, ScanStats, TableInput};
 use snowmock_sql::{BindLiteral, ObjName, SqlQuery, engine_expr};
 
 use crate::catalog_exec::{CatalogExec, Output};
 use crate::{Bind, Column, StatementKind};
 
 /// Snowflake's error for a placeholder without a bind.
-fn missing_bind(placeholder: &str) -> SfError {
+pub(crate) fn missing_bind(placeholder: &str) -> SfError {
     SfError::new(
         "002049",
         "42601",
@@ -150,23 +150,45 @@ impl CatalogExec<'_> {
         })
     }
 
+    /// Fills in placeholders for a describe request: the binds that were
+    /// sent (an array's first element), NULL for the rest. Only the result's
+    /// shape is wanted, and drivers describe before they have values.
+    fn described(&self, query: &SqlQuery) -> SfResult<SqlQuery> {
+        query.bind(&|pos, _| match self.binds.get(&pos) {
+            Some(bind) => bind_literal(bind, bind.array.as_ref().map(|_| 0)),
+            None => Ok(BindLiteral::Null),
+        })
+    }
+
     pub(crate) fn run_query(&self, query: &SqlQuery) -> SfResult<Output> {
         let query = self.bound(query)?;
         let (sql, tables) = self.prepare(&query, "SELECT")?;
         let result = self.engine.query(&sql, tables)?;
+        Ok(select_output(
+            result.columns,
+            result.rows,
+            Some(result.scan),
+        ))
+    }
+
+    /// The columns `query` would return, planned but not run.
+    pub(crate) fn describe_query(&self, query: &SqlQuery) -> SfResult<Output> {
+        let query = self.described(query)?;
+        let (sql, tables) = self.prepare(&query, "SELECT")?;
+        let columns = self.engine.describe(&sql, tables)?;
+        Ok(select_output(columns, Vec::new(), None))
+    }
+
+    /// An INSERT's result shape, after the checks compiling it does (the
+    /// table and the named columns exist). Nothing is written.
+    pub(crate) fn describe_insert(&self, table: &ObjName, columns: &[String]) -> SfResult<Output> {
+        let (target, _) = self.table_input(table, "INSERT")?;
+        insert_positions(&target, columns)?;
         Ok(Output {
-            kind: StatementKind::Select,
-            columns: result
-                .columns
-                .into_iter()
-                .map(|(name, ty)| Column {
-                    name,
-                    ty,
-                    nullable: true,
-                })
-                .collect(),
-            rows: result.rows,
-            scan: Some(result.scan),
+            kind: StatementKind::Insert,
+            columns: vec![rows_inserted_column()],
+            rows: Vec::new(),
+            scan: None,
         })
     }
 
@@ -177,21 +199,7 @@ impl CatalogExec<'_> {
         source: &SqlQuery,
     ) -> SfResult<Output> {
         let (target, input) = self.table_input(table, "INSERT")?;
-        let mut positions = Vec::with_capacity(target.columns.len());
-        if columns.is_empty() {
-            positions.extend(0..target.columns.len());
-        } else {
-            for c in columns {
-                let idx = target.columns.iter().position(|col| col.name == *c).ok_or_else(|| {
-                    SfError::new(
-                        "000904",
-                        "42000",
-                        format!("SQL compilation error: error line 0 at position 0\ninvalid identifier '{c}'"),
-                    )
-                })?;
-                positions.push(idx);
-            }
-        }
+        let mut positions = insert_positions(&target, columns)?;
         let source = self.bound_rows(source)?;
         let (mut sql, tables) = self.prepare(&source, "INSERT")?;
         if let Some(text_rows) = source.values_as_text() {
@@ -250,11 +258,7 @@ impl CatalogExec<'_> {
         })?;
         Ok(Output {
             kind: StatementKind::Insert,
-            columns: vec![Column {
-                name: "number of rows inserted".to_string(),
-                ty: SfType::INTEGER,
-                nullable: false,
-            }],
+            columns: vec![rows_inserted_column()],
             rows: vec![vec![Value::Number {
                 unscaled: i128::from(inserted.rows),
                 scale: 0,
@@ -263,4 +267,54 @@ impl CatalogExec<'_> {
             scan: (inserted.scan.partitions_total > 0).then_some(inserted.scan),
         })
     }
+}
+
+/// A row-returning statement's output; table columns are reported nullable.
+fn select_output(
+    columns: Vec<(String, SfType)>,
+    rows: Vec<Vec<Value>>,
+    scan: Option<ScanStats>,
+) -> Output {
+    Output {
+        kind: StatementKind::Select,
+        columns: columns
+            .into_iter()
+            .map(|(name, ty)| Column {
+                name,
+                ty,
+                nullable: true,
+            })
+            .collect(),
+        rows,
+        scan,
+    }
+}
+
+/// The one column an INSERT returns.
+fn rows_inserted_column() -> Column {
+    Column {
+        name: "number of rows inserted".to_string(),
+        ty: SfType::INTEGER,
+        nullable: false,
+    }
+}
+
+/// For each INSERT column (all of the table's when none are named, in order),
+/// its index in `target`.
+fn insert_positions(target: &Table, columns: &[String]) -> SfResult<Vec<usize>> {
+    if columns.is_empty() {
+        return Ok((0..target.columns.len()).collect());
+    }
+    columns
+        .iter()
+        .map(|c| {
+            target.columns.iter().position(|col| col.name == *c).ok_or_else(|| {
+                SfError::new(
+                    "000904",
+                    "42000",
+                    format!("SQL compilation error: error line 0 at position 0\ninvalid identifier '{c}'"),
+                )
+            })
+        })
+        .collect()
 }

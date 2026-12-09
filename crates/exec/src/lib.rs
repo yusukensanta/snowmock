@@ -165,6 +165,21 @@ impl Engine {
         })
     }
 
+    /// The result columns `sql` would have over `tables`, from planning alone:
+    /// no partition is read (tables read theirs only when a plan executes).
+    ///
+    /// # Errors
+    /// As [`Self::query`], for what fails at planning time.
+    pub fn describe(&self, sql: &str, tables: Vec<TableInput>) -> SfResult<Vec<(String, SfType)>> {
+        let storage = self.storage.clone();
+        let sql = sql.to_string();
+        self.run(async move {
+            let ctx = context(&storage, &tables, &Arc::new(ScanCounter::default()))?;
+            let df = ctx.sql(&sql).await.map_err(|e| engine_error(&e))?;
+            columns(df.schema().as_arrow(), &tables)
+        })
+    }
+
     /// Runs `source_sql` and writes its rows into new partitions shaped like
     /// `target` (the table's columns, in order). `positions[i]` is the target
     /// column index for source column `i`; target columns no source column
@@ -333,23 +348,7 @@ fn result(
     batches: &[RecordBatch],
     tables: &[TableInput],
 ) -> SfResult<QueryResult> {
-    let columns = schema
-        .fields()
-        .iter()
-        .map(|f| {
-            let declared = tables
-                .iter()
-                .flat_map(|t| &t.columns)
-                .find(|c| {
-                    c.name == *f.name() && arrow_type(c.ty).is_ok_and(|a| a == *f.data_type())
-                })
-                .map(|c| c.ty);
-            Ok((
-                f.name().clone(),
-                declared.map_or_else(|| sf_type_of(f.data_type()), Ok)?,
-            ))
-        })
-        .collect::<SfResult<Vec<_>>>()?;
+    let columns = columns(schema, tables)?;
     let mut rows = Vec::new();
     for b in batches {
         for i in 0..b.num_rows() {
@@ -366,6 +365,29 @@ fn result(
         rows,
         scan: ScanStats::default(),
     })
+}
+
+/// Each result column's name and Snowflake type. A column passed through from a
+/// table keeps its declared type (say `VARCHAR(20)`, which Arrow can't tell
+/// apart from other lengths); a computed one gets the type of its Arrow type.
+fn columns(schema: &Schema, tables: &[TableInput]) -> SfResult<Vec<(String, SfType)>> {
+    schema
+        .fields()
+        .iter()
+        .map(|f| {
+            let declared = tables
+                .iter()
+                .flat_map(|t| &t.columns)
+                .find(|c| {
+                    c.name == *f.name() && arrow_type(c.ty).is_ok_and(|a| a == *f.data_type())
+                })
+                .map(|c| c.ty);
+            Ok((
+                f.name().clone(),
+                declared.map_or_else(|| sf_type_of(f.data_type()), Ok)?,
+            ))
+        })
+        .collect()
 }
 
 /// The Snowflake type of a computed (non-column) result.
@@ -815,5 +837,34 @@ mod tests {
             res.scan.partitions_scanned, 2,
             "unknown bounds are kept, known ones pruned"
         );
+    }
+
+    #[test]
+    fn describe_plans_without_reading_partitions() {
+        let engine = Engine::new(PartitionStore::in_memory());
+        let mut input = table(&[]);
+        input.partitions.push(PartitionMeta {
+            path: "partitions/does-not-exist.parquet".into(),
+            row_count: 1,
+            bytes: 1,
+            created_on: snowmock_core::Timestamp::from_micros(0),
+            columns: vec![],
+        });
+        let sql = r#"SELECT "NAME" AS "NAME", "ID" + 1 AS "NEXT" FROM "DB"."S"."T""#;
+        assert!(
+            engine.query(sql, vec![input.clone()]).is_err(),
+            "query reads the partition"
+        );
+        let described = engine.describe(sql, vec![input.clone()]).unwrap();
+        assert_eq!(
+            described[0],
+            ("NAME".to_string(), cols()[2].ty),
+            "declared type kept"
+        );
+        assert_eq!(described[1].0, "NEXT");
+        let err = engine
+            .describe(r#"SELECT "NOPE" AS "NOPE" FROM "DB"."S"."T""#, vec![input])
+            .unwrap_err();
+        assert_eq!(err.code, "000904");
     }
 }

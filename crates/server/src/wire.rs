@@ -106,8 +106,8 @@ pub(crate) fn binds(
     Ok(out)
 }
 
-/// Builds the JSON result for a finished statement that received `bind_count` binds.
-pub(crate) fn query_response(out: &QueryOutcome, bind_count: usize) -> QueryResponseData {
+/// Builds the JSON result for a finished (or described) statement.
+pub(crate) fn query_response(out: &QueryOutcome) -> QueryResponseData {
     let statement_type_id = match out.kind {
         StatementKind::Select => statement_type::SELECT,
         StatementKind::Ddl => statement_type::DDL,
@@ -130,7 +130,8 @@ pub(crate) fn query_response(out: &QueryOutcome, bind_count: usize) -> QueryResp
         out.finished_at.as_micros() / 1000,
     );
     data.parameters = session_parameters();
-    data.number_of_binds = u32::try_from(bind_count).unwrap_or(u32::MAX);
+    data.number_of_binds = u32::try_from(out.bind_count).unwrap_or(u32::MAX);
+    data.array_bind_supported = out.array_bind_supported;
     data
 }
 

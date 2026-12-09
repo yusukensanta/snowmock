@@ -1,5 +1,6 @@
 //! Engine-free `SELECT`: literals and context functions, no `FROM`.
 
+use crate::placeholder::Positions;
 use snowmock_core::{Ident, SfResult, Value};
 use sqlparser::ast::{
     Expr, FunctionArguments, ObjectNamePart, Query, Select, SelectItem, SetExpr, UnaryOperator,
@@ -21,14 +22,14 @@ pub(crate) fn compile_query(query: &Query) -> SfResult<Compiled> {
     }
     let mut items = Vec::with_capacity(select.projection.len());
     // `?` placeholders are numbered by position; `:n` names its own position.
-    let mut next_bind = 1;
+    let mut positions = Positions::new();
     for item in &select.projection {
         let (expr, alias) = match item {
             SelectItem::UnnamedExpr(expr) => (expr, None),
             SelectItem::ExprWithAlias { expr, alias } => (expr, Some(alias)),
             _ => return Err(not_supported(query)),
         };
-        let const_expr = const_expr(expr, &mut next_bind).ok_or_else(|| not_supported(query))?;
+        let const_expr = const_expr(expr, &mut positions).ok_or_else(|| not_supported(query))?;
         let name = match alias {
             // Aliases follow identifier rules: `as x` -> X, `as "x"` -> x.
             Some(alias) => Ident::normalize(&alias.to_string()).as_str().to_string(),
@@ -53,10 +54,10 @@ pub(crate) fn is_constant_select_shape(select: &Select) -> bool {
         && select.into.is_none()
 }
 
-fn const_expr(expr: &Expr, next_bind: &mut usize) -> Option<ConstExpr> {
+fn const_expr(expr: &Expr, positions: &mut Positions) -> Option<ConstExpr> {
     match expr {
         Expr::Value(v) => match &v.value {
-            AstValue::Placeholder(p) => bind(p, next_bind),
+            AstValue::Placeholder(p) => bind(p, positions),
             other => literal(other, false).map(ConstExpr::Literal),
         },
         Expr::UnaryOp {
@@ -66,7 +67,7 @@ fn const_expr(expr: &Expr, next_bind: &mut usize) -> Option<ConstExpr> {
             Expr::Value(v) => literal(&v.value, true).map(ConstExpr::Literal),
             _ => None,
         },
-        Expr::Nested(inner) => const_expr(inner, next_bind),
+        Expr::Nested(inner) => const_expr(inner, positions),
         Expr::Function(f) => {
             let takes_no_args = match &f.args {
                 FunctionArguments::None => true,
@@ -90,18 +91,8 @@ fn const_expr(expr: &Expr, next_bind: &mut usize) -> Option<ConstExpr> {
 }
 
 /// A bind placeholder: `?` (the next position) or `:n`.
-fn bind(placeholder: &str, next_bind: &mut usize) -> Option<ConstExpr> {
-    let position = if placeholder == "?" {
-        let p = *next_bind;
-        *next_bind += 1;
-        p
-    } else {
-        placeholder
-            .strip_prefix(':')?
-            .parse()
-            .ok()
-            .filter(|n| *n > 0)?
-    };
+fn bind(placeholder: &str, positions: &mut Positions) -> Option<ConstExpr> {
+    let position = positions.position(placeholder)?;
     Some(ConstExpr::Bind {
         position,
         placeholder: placeholder.to_string(),

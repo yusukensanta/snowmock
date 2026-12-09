@@ -12,6 +12,7 @@
 //! Every projected expression also gets an explicit alias carrying the name
 //! Snowflake would give the column, so result names need no fixing later.
 
+use crate::placeholder::Positions;
 use std::collections::BTreeSet;
 use std::ops::ControlFlow;
 
@@ -188,7 +189,7 @@ fn substitute<T: VisitMut>(
     node: &mut T,
     value: &dyn Fn(usize, &str) -> snowmock_core::SfResult<BindLiteral>,
 ) -> snowmock_core::SfResult<()> {
-    let mut next = 1usize;
+    let mut positions = Positions::new();
     let mut failure = None;
     let _ = sqlparser::ast::visit_expressions_mut(node, |e| {
         let Expr::Value(v) = e else {
@@ -197,13 +198,8 @@ fn substitute<T: VisitMut>(
         let sqlparser::ast::Value::Placeholder(p) = &v.value else {
             return ControlFlow::Continue(());
         };
-        let position = if p == "?" {
-            next += 1;
-            Some(next - 1)
-        } else {
-            p.strip_prefix(':').and_then(|n| n.parse().ok())
-        };
-        let literal = position
+        let literal = positions
+            .position(p)
             .ok_or_else(|| snowmock_core::SfError::not_supported(format!("bind placeholder {p}")))
             .and_then(|pos| value(pos, p));
         match literal {
@@ -370,6 +366,13 @@ impl SqlQuery {
     #[must_use]
     pub fn is_values(&self) -> bool {
         matches!(self.query.body.as_ref(), SetExpr::Values(_))
+    }
+
+    /// Whether the query is a `VALUES` list with exactly one row (the shape
+    /// [`Self::bind_rows`] expands).
+    #[must_use]
+    pub fn is_single_row_values(&self) -> bool {
+        matches!(self.query.body.as_ref(), SetExpr::Values(v) if v.rows.len() == 1)
     }
 }
 

@@ -1,0 +1,70 @@
+//! Bind placeholder positions: the single place that numbers them.
+//!
+//! Snowflake numbers binds by position, starting at 1. Each `?` takes the next
+//! position in the order the placeholders appear in the statement text, and
+//! `:n` names position `n` directly (`:1`, `:2`, ...; `:0` is not a position).
+//! Constant SELECT statements, table queries and the bind count a describe
+//! request reports must all agree, so they all number through [`Positions`].
+
+use std::ops::ControlFlow;
+
+use sqlparser::ast::{Expr, Statement, Value as AstValue, visit_expressions};
+
+/// Assigns positions to placeholders in the order they are met.
+#[derive(Debug)]
+pub(crate) struct Positions {
+    next: usize,
+}
+
+impl Positions {
+    pub(crate) fn new() -> Self {
+        Self { next: 1 }
+    }
+
+    /// The position `placeholder` (`?` or `:n`) stands for; `None` if it is not one.
+    pub(crate) fn position(&mut self, placeholder: &str) -> Option<usize> {
+        if placeholder == "?" {
+            let p = self.next;
+            self.next += 1;
+            return Some(p);
+        }
+        placeholder
+            .strip_prefix(':')?
+            .parse()
+            .ok()
+            .filter(|n| *n > 0)
+    }
+}
+
+/// The number of bind positions `statement` uses: its highest position, so
+/// `:2` alone counts 2 (a driver must send binds 1 and 2).
+pub(crate) fn count(statement: &Statement) -> usize {
+    let mut positions = Positions::new();
+    let mut highest = 0;
+    let _ = visit_expressions(statement, |e| {
+        if let Expr::Value(v) = e
+            && let AstValue::Placeholder(p) = &v.value
+            && let Some(n) = positions.position(p)
+        {
+            highest = highest.max(n);
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    highest
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn question_marks_count_up_and_colons_name_positions() {
+        let mut p = Positions::new();
+        assert_eq!(p.position("?"), Some(1));
+        assert_eq!(p.position(":5"), Some(5));
+        assert_eq!(p.position("?"), Some(2), "`:n` does not move `?` on");
+        assert_eq!(p.position(":0"), None);
+        assert_eq!(p.position(":x"), None);
+        assert_eq!(p.position("$1"), None);
+    }
+}

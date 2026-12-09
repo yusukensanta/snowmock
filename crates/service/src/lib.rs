@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use snowmock_catalog::{MemoryStore, MetadataStore};
 use snowmock_core::{Clock, Ident, SfError, SfResult, SfType, Timestamp, Value};
-use snowmock_sql::{Compiled, ConstExpr, ContextFunction};
+use snowmock_sql::{Compiled, ConstExpr, ConstItem, ContextFunction};
 
 pub use snowmock_exec::ScanStats;
 
@@ -120,6 +120,17 @@ pub struct QueryOutcome {
     pub finished_at: Timestamp,
     /// Partitions considered and read, for statements that read tables.
     pub scan: Option<ScanStats>,
+    /// Bind positions the statement uses (not how many binds were sent).
+    pub bind_count: usize,
+    /// Whether a driver may send array binds for this statement.
+    pub array_bind_supported: bool,
+}
+
+/// Whether a statement runs or is only described (see [`Service::describe`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Execute,
+    Describe,
 }
 
 /// A failed statement: the error plus the query id, which clients show to users.
@@ -414,66 +425,65 @@ impl Service {
         sql: &str,
         binds: &BTreeMap<usize, Bind>,
     ) -> Result<QueryOutcome, QueryError> {
+        self.statement(token, sql, binds, Mode::Execute)
+    }
+
+    /// Compiles one statement and returns its result shape (columns, bind
+    /// count, whether array binding works) with no rows, changing nothing:
+    /// Snowflake's describe-only request, which drivers send to prepare a
+    /// statement. Missing binds are fine here; they describe as NULL.
+    ///
+    /// # Errors
+    /// As [`Self::execute`], for errors found at compile time.
+    pub fn describe(
+        &self,
+        token: &str,
+        sql: &str,
+        binds: &BTreeMap<usize, Bind>,
+    ) -> Result<QueryOutcome, QueryError> {
+        self.statement(token, sql, binds, Mode::Describe)
+    }
+
+    fn statement(
+        &self,
+        token: &str,
+        sql: &str,
+        binds: &BTreeMap<usize, Bind>,
+        mode: Mode,
+    ) -> Result<QueryOutcome, QueryError> {
         let session = self.session(token)?;
         let mut s = session
             .lock()
             .map_err(|_| SfError::internal("session poisoned"))?;
         s.last_seen = self.clock.now();
         let query_id = new_query_id();
-        let compiled = snowmock_sql::compile(sql).map_err(|error| QueryError {
-            error,
-            query_id: Some(query_id.clone()),
-        })?;
         let with_id = |error: SfError| QueryError {
             error,
             query_id: Some(query_id.clone()),
         };
+        let compiled = snowmock_sql::compile(sql).map_err(with_id)?;
+        let array_bind_supported = compiled.supports_array_binding();
         let (kind, columns, rows, scan) = match compiled {
             Compiled::ConstSelect(items) => {
-                let mut columns = Vec::with_capacity(items.len());
-                let mut row = Vec::with_capacity(items.len());
-                for item in items {
-                    let (value, bound_type) = match item.expr {
-                        ConstExpr::Literal(v) => (v, None),
-                        ConstExpr::Context(f) => (context_value(&s, f), None),
-                        ConstExpr::Bind {
-                            position,
-                            placeholder,
-                        } => {
-                            let bind = binds.get(&position).ok_or_else(|| {
-                                with_id(SfError::new(
-                                    "002049",
-                                    "42601",
-                                    format!(
-                                        "SQL compilation error: error line 1 at position 0\nBind variable {placeholder} not set."
-                                    ),
-                                ))
-                            })?;
-                            let (ty, v) = bind.to_value().map_err(with_id)?;
-                            (v, Some(ty))
-                        }
-                    };
-                    let ty = bound_type
-                        .or_else(|| value.literal_type())
-                        .unwrap_or(SfType::TEXT);
-                    columns.push(Column {
-                        name: item.name,
-                        ty,
-                        nullable: matches!(value, Value::Null),
-                    });
-                    row.push(value);
-                }
-                (StatementKind::Select, columns, vec![row], None)
+                let (columns, row) = const_select(&s, items, binds, mode).map_err(with_id)?;
+                let rows = match mode {
+                    Mode::Execute => vec![row],
+                    Mode::Describe => Vec::new(),
+                };
+                (StatementKind::Select, columns, rows, None)
             }
             other => {
-                let out = catalog_exec::CatalogExec {
+                let mut exec = catalog_exec::CatalogExec {
                     store: self.catalog.as_ref(),
                     engine: &self.engine,
                     binds,
                     context: &mut s.context,
                     now: self.clock.now(),
+                };
+                let out = match mode {
+                    Mode::Execute => exec.run(other),
+                    Mode::Describe => exec.describe(other),
                 }
-                .run(other)
                 .map_err(with_id)?;
                 (out.kind, out.columns, out.rows, out.scan)
             }
@@ -486,8 +496,50 @@ impl Service {
             context: s.context.clone(),
             finished_at: self.clock.now(),
             scan,
+            bind_count: snowmock_sql::bind_count(sql),
+            array_bind_supported,
         })
     }
+}
+
+/// Evaluates a constant SELECT (literals, context functions, binds) to its
+/// columns and its one row. A missing bind is `002049` when executing; when
+/// describing it is a NULL of type TEXT.
+fn const_select(
+    s: &Session,
+    items: Vec<ConstItem>,
+    binds: &BTreeMap<usize, Bind>,
+    mode: Mode,
+) -> SfResult<(Vec<Column>, Vec<Value>)> {
+    let mut columns = Vec::with_capacity(items.len());
+    let mut row = Vec::with_capacity(items.len());
+    for item in items {
+        let (value, bound_type) = match item.expr {
+            ConstExpr::Literal(v) => (v, None),
+            ConstExpr::Context(f) => (context_value(s, f), None),
+            ConstExpr::Bind {
+                position,
+                placeholder,
+            } => match (binds.get(&position), mode) {
+                (Some(bind), _) => {
+                    let (ty, v) = bind.to_value()?;
+                    (v, Some(ty))
+                }
+                (None, Mode::Execute) => return Err(data_exec::missing_bind(&placeholder)),
+                (None, Mode::Describe) => (Value::Null, Some(SfType::TEXT)),
+            },
+        };
+        let ty = bound_type
+            .or_else(|| value.literal_type())
+            .unwrap_or(SfType::TEXT);
+        columns.push(Column {
+            name: item.name,
+            ty,
+            nullable: matches!(value, Value::Null),
+        });
+        row.push(value);
+    }
+    Ok((columns, row))
 }
 
 fn context_value(s: &Session, f: ContextFunction) -> Value {
@@ -1159,6 +1211,74 @@ mod tests {
             )
             .unwrap_err();
         assert_eq!(err.error.code, "002049");
+    }
+
+    #[test]
+    fn describe_reports_the_shape_and_changes_nothing() {
+        let svc = service();
+        let token = login(&svc).session_token;
+        status(&svc, &token, "create database d");
+        status(&svc, &token, "create table t (id int, note varchar(10))");
+        let none = BTreeMap::new();
+        let describe = |sql: &str| svc.describe(&token, sql, &none).unwrap();
+        let names = |o: &QueryOutcome| o.columns.iter().map(|c| c.name.clone()).collect::<Vec<_>>();
+
+        // executemany's question: one-row INSERT ... VALUES takes array binds.
+        let ins = describe("insert into t values (?, ?)");
+        assert_eq!(ins.kind, StatementKind::Insert);
+        assert_eq!(names(&ins), ["number of rows inserted"]);
+        assert_eq!((ins.bind_count, ins.array_bind_supported), (2, true));
+        assert_eq!(ins.rows, Vec::<Vec<Value>>::new());
+        assert!(!describe("insert into t values (1, 'a'), (2, 'b')").array_bind_supported);
+        assert!(!describe("insert into t select id, note from t").array_bind_supported);
+
+        // Queries are planned, not run; missing binds describe as NULL.
+        let sel = describe("select note, id + ? as next from t where id = :1");
+        assert_eq!(names(&sel), ["NOTE", "NEXT"]);
+        assert_eq!(sel.columns[0].ty, SfType::Varchar { length: 10 });
+        assert_eq!((sel.bind_count, sel.array_bind_supported), (1, false));
+        assert_eq!(sel.scan, None, "planned, so no partition was read");
+        let konst = describe("select ?, 'x'");
+        assert_eq!(konst.columns[0].ty, SfType::TEXT);
+        assert_eq!(konst.rows, Vec::<Vec<Value>>::new());
+        assert_eq!(
+            names(&describe("show tables")).first().map(String::as_str),
+            Some("created_on")
+        );
+
+        // Nothing changed: no rows, no table, same database.
+        status(&svc, &token, "create database other");
+        status(&svc, &token, "use database d");
+        for sql in [
+            "create table u (a int)",
+            "use database other",
+            "drop table t",
+        ] {
+            assert_eq!(names(&describe(sql)), ["status"], "{sql}");
+        }
+        let count = run(&svc, &token, "select count(*) from t");
+        assert_eq!(
+            count.rows,
+            vec![vec![Value::Number {
+                unscaled: 0,
+                scale: 0
+            }]]
+        );
+        assert!(
+            svc.execute(&token, "select * from u").is_err(),
+            "u was not created"
+        );
+        assert_eq!(count.context.database.as_deref(), Some("D"));
+
+        // Compile-time checks still apply.
+        let missing = svc
+            .describe(&token, "insert into nope values (?)", &none)
+            .unwrap_err();
+        assert_eq!(missing.error.code, "002003");
+        let column = svc
+            .describe(&token, "insert into t (nope) values (?)", &none)
+            .unwrap_err();
+        assert_eq!(column.error.code, "000904");
     }
 
     #[test]

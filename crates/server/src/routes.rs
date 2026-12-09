@@ -119,9 +119,17 @@ pub(crate) async fn query(
     let service = state.service.clone();
     let token = token.to_string();
     let sql = req.sql_text.clone();
-    let bind_count = binds.len();
-    let outcome =
-        tokio::task::spawn_blocking(move || service.execute_with_binds(&token, &sql, &binds)).await;
+    // describeOnly: drivers preparing a statement (executemany, prepared
+    // statements) want its result shape and arrayBindSupported, not a run.
+    let describe_only = req.describe_only;
+    let outcome = tokio::task::spawn_blocking(move || {
+        if describe_only {
+            service.describe(&token, &sql, &binds)
+        } else {
+            service.execute_with_binds(&token, &sql, &binds)
+        }
+    })
+    .await;
     let outcome = match outcome {
         Ok(o) => o,
         Err(e) => {
@@ -139,9 +147,10 @@ pub(crate) async fn query(
                 rows = out.rows.len(),
                 partitions_scanned = out.scan.map(|s| s.partitions_scanned),
                 partitions_total = out.scan.map(|s| s.partitions_total),
+                describe_only,
                 "query ok"
             );
-            Json(Envelope::ok(wire::query_response(&out, bind_count))).into_response()
+            Json(Envelope::ok(wire::query_response(&out))).into_response()
         }
         Err(e) => {
             tracing::info!(code = %e.error.code, query_id = ?e.query_id, "query failed");
