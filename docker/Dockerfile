@@ -19,11 +19,11 @@ ARG CARGO_CHEF_VERSION=0.1.78
 # renovate: datasource=docker depName=node
 ARG NODE_VERSION=24
 # renovate: datasource=npm depName=snowflake-sdk
-ARG SNOWFLAKE_SDK_VERSION=3.4.1
+ARG SNOWFLAKE_SDK_VERSION=3.5.0
 # renovate: datasource=pypi depName=snowflake-connector-python
 ARG SNOWFLAKE_CONNECTOR_PYTHON_VERSION=5.3.0
 # renovate: datasource=pypi depName=snowflake-cli
-ARG SNOWFLAKE_CLI_VERSION=3.35.0
+ARG SNOWFLAKE_CLI_VERSION=3.36.0
 # renovate: datasource=docker depName=hashicorp/terraform
 ARG TERRAFORM_VERSION=1.17.3
 # renovate: datasource=pypi depName=mitmproxy
