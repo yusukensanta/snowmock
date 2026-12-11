@@ -5,7 +5,7 @@ description = "The official Snowflake Python connector, unmodified, against snow
 requires-python = ">=3.12"
 # Pinned exactly: a connector bump is a compatibility event (Renovate group
 # "snowflake clients"); docker/Dockerfile pins the same version.
-dependencies = ["snowflake-connector-python==5.3.0"]
+dependencies = ["snowflake-connector-python==5.4.0"]
 
 [dependency-groups]
 dev = ["pytest>=8"]
