@@ -21,7 +21,7 @@ ARG NODE_VERSION=24
 # renovate: datasource=npm depName=snowflake-sdk
 ARG SNOWFLAKE_SDK_VERSION=3.5.0
 # renovate: datasource=pypi depName=snowflake-connector-python
-ARG SNOWFLAKE_CONNECTOR_PYTHON_VERSION=5.3.0
+ARG SNOWFLAKE_CONNECTOR_PYTHON_VERSION=5.4.0
 # renovate: datasource=pypi depName=snowflake-cli
 ARG SNOWFLAKE_CLI_VERSION=3.36.0
 # renovate: datasource=docker depName=hashicorp/terraform
