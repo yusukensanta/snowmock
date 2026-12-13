@@ -228,6 +228,20 @@ pub fn show_parameters(
     }
 }
 
+/// A parameter value in the form SHOW prints it (`true`/`false` for
+/// booleans), or `None` when it does not fit the parameter's type.
+fn normalized(param: &Parameter, value: &str) -> Option<String> {
+    match param.ty {
+        ParamType::Boolean => match value.to_ascii_lowercase().as_str() {
+            "true" => Some("true".to_string()),
+            "false" => Some("false".to_string()),
+            _ => None,
+        },
+        ParamType::Number => value.parse::<i64>().ok().map(|_| value.to_string()),
+        ParamType::String => Some(value.to_string()),
+    }
+}
+
 /// Validates and normalises known parameters in a property map (booleans to
 /// `true`/`false`, numbers checked). Unknown keys are left alone.
 ///
@@ -237,28 +251,55 @@ pub fn show_parameters(
 pub fn normalize(props: &mut BTreeMap<String, String>) -> SfResult<()> {
     for (key, value) in props.iter_mut() {
         let Some(param) = find(key) else { continue };
-        let bad = || {
+        *value = normalized(param, value).ok_or_else(|| {
             SfError::new(
                 "SNOWMOCK-0400",
                 "22023",
                 format!("SQL compilation error:\ninvalid value [{value}] for parameter '{key}'"),
             )
-        };
-        match param.ty {
-            ParamType::Boolean => {
-                *value = match value.to_ascii_lowercase().as_str() {
-                    "true" => "true".to_string(),
-                    "false" => "false".to_string(),
-                    _ => return Err(bad()),
-                };
-            }
-            ParamType::Number => {
-                value.parse::<i64>().map_err(|_| bad())?;
-            }
-            ParamType::String => {}
-        }
+        })?;
     }
     Ok(())
+}
+
+/// The session-level values among parameters a client sent at login, keyed by
+/// upper-case name and normalised like [`normalize`]. Names match
+/// case-insensitively, and when one is sent twice the later value counts.
+/// Unknown names, parameters that cannot be set for a session, and values that
+/// do not parse as the parameter's type are dropped without an error, as
+/// Snowflake does at login: drivers send client-side settings here too.
+///
+/// Booleans also accept `yes`/`no` and `1`/`0` here. Values are only checked
+/// against their type, not against a parameter's own rules (a valid time zone,
+/// a range), which on Snowflake fail the login.
+#[must_use]
+pub fn session_values<K, V>(sent: impl IntoIterator<Item = (K, V)>) -> BTreeMap<String, String>
+where
+    K: AsRef<str>,
+    V: AsRef<str>,
+{
+    sent.into_iter()
+        .filter_map(|(name, value)| {
+            let param = find(&name.as_ref().to_ascii_uppercase())?;
+            if !ParamLevel::Session.applies(param) {
+                return None;
+            }
+            let value = match param.ty {
+                ParamType::Boolean => login_boolean(value.as_ref())?.to_string(),
+                _ => normalized(param, value.as_ref())?,
+            };
+            Some((param.name.to_string(), value))
+        })
+        .collect()
+}
+
+/// A boolean as a client may send it at login, as SHOW prints it.
+fn login_boolean(value: &str) -> Option<&'static str> {
+    match value.to_ascii_lowercase().as_str() {
+        "true" | "yes" | "1" => Some("true"),
+        "false" | "no" | "0" => Some("false"),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -387,6 +428,90 @@ mod tests {
                 .iter()
                 .any(|r| r[0] == Value::text("MAX_CONCURRENCY_LEVEL"))
         );
+    }
+
+    #[test]
+    fn session_values_keep_known_session_parameters_only() {
+        let sent = [
+            ("timezone", "Europe/Paris"),
+            ("QUERY_TAG", ""),
+            ("AUTOCOMMIT", "FALSE"),
+            ("Client_Prefetch_Threads", "7"),
+            // Warehouse parameters can be set for a session too.
+            ("STATEMENT_TIMEOUT_IN_SECONDS", "60"),
+            // Dropped: unknown, not a whole number, not a boolean, or not a
+            // session parameter.
+            ("NOT_A_PARAMETER_XYZ", "x"),
+            ("LOCK_TIMEOUT", "soon"),
+            ("CLIENT_RESULT_CHUNK_SIZE", "2.5"),
+            ("USE_CACHED_RESULT", "maybe"),
+            ("NETWORK_POLICY", "p"),
+        ];
+        let values = session_values(sent);
+        let expected: BTreeMap<String, String> = [
+            ("AUTOCOMMIT", "false"),
+            ("CLIENT_PREFETCH_THREADS", "7"),
+            ("QUERY_TAG", ""),
+            ("STATEMENT_TIMEOUT_IN_SECONDS", "60"),
+            ("TIMEZONE", "Europe/Paris"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        assert_eq!(values, expected);
+
+        let show = show_parameters(
+            ParamLevel::Session,
+            &[("SESSION", &values)],
+            &ShowFilter {
+                like: Some("autocommit".into()),
+                ..ShowFilter::default()
+            },
+        );
+        assert_eq!(
+            show.rows,
+            [vec![
+                Value::text("AUTOCOMMIT"),
+                Value::text("false"),
+                Value::text("true"),
+                Value::text("SESSION"),
+                Value::text(""),
+                Value::text("BOOLEAN"),
+            ]]
+        );
+    }
+
+    #[test]
+    fn session_values_accept_boolean_spellings_at_login() {
+        for (sent, shown) in [
+            ("false", "false"),
+            ("No", "false"),
+            ("0", "false"),
+            ("TRUE", "true"),
+            ("yes", "true"),
+            ("1", "true"),
+        ] {
+            let values = session_values([("AUTOCOMMIT", sent)]);
+            assert_eq!(values["AUTOCOMMIT"], shown, "{sent}");
+        }
+        assert_eq!(session_values([("AUTOCOMMIT", "2")]), BTreeMap::new());
+        // DDL stays strict: only true/false.
+        let mut ddl: BTreeMap<String, String> = [("AUTOCOMMIT".into(), "no".into())].into();
+        assert!(normalize(&mut ddl).is_err());
+    }
+
+    #[test]
+    fn session_values_keep_the_later_of_two_spellings() {
+        let values = session_values([("TIMEZONE", "Asia/Tokyo"), ("timezone", "Europe/Paris")]);
+        assert_eq!(values["TIMEZONE"], "Europe/Paris");
+        let values = session_values([("timezone", "Europe/Paris"), ("TIMEZONE", "Asia/Tokyo")]);
+        assert_eq!(values["TIMEZONE"], "Asia/Tokyo");
+        // A wrongly typed later value is dropped, so the earlier one stays.
+        let values = session_values([
+            ("CLIENT_PREFETCH_THREADS", "7"),
+            ("client_prefetch_threads", "abc"),
+        ]);
+        assert_eq!(values["CLIENT_PREFETCH_THREADS"], "7");
     }
 
     #[test]

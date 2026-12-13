@@ -41,6 +41,10 @@ pub struct RequestedContext {
     pub database: Option<String>,
     /// Schema to use.
     pub schema: Option<String>,
+    /// Session parameters the client sent (`SESSION_PARAMETERS`) in the order
+    /// sent, names as sent and values as text. Unknown names and values of the
+    /// wrong type are dropped at login without an error.
+    pub parameters: Vec<(String, String)>,
 }
 
 /// The current role, warehouse, database and schema of a session.
@@ -63,6 +67,8 @@ struct Session {
     user: String,
     master_token: String,
     context: SessionContext,
+    /// Session-level parameter values, by upper-case name.
+    parameters: BTreeMap<String, String>,
     last_seen: Timestamp,
 }
 
@@ -350,6 +356,12 @@ impl Service {
             user: Ident::normalize(user).as_str().to_string(),
             master_token: new_token(),
             context: context.clone(),
+            parameters: snowmock_catalog::parameters::session_values(
+                requested
+                    .parameters
+                    .iter()
+                    .map(|(name, value)| (name, value)),
+            ),
             last_seen: self.clock.now(),
         };
         let outcome = LoginOutcome {
@@ -473,11 +485,13 @@ impl Service {
                 (StatementKind::Select, columns, rows, None)
             }
             other => {
+                let session = &mut *s;
                 let mut exec = catalog_exec::CatalogExec {
                     store: self.catalog.as_ref(),
                     engine: &self.engine,
                     binds,
-                    context: &mut s.context,
+                    context: &mut session.context,
+                    session_parameters: &session.parameters,
                     now: self.clock.now(),
                 };
                 let out = match mode {
@@ -938,6 +952,63 @@ mod tests {
                 .code,
             "SNOWMOCK-0400"
         );
+    }
+
+    #[test]
+    fn parameters_sent_at_login_show_at_session_level() {
+        let svc = service();
+        let sent = [
+            ("TIMEZONE", "Europe/Paris"),
+            ("timezone", "Asia/Tokyo"),
+            ("AUTOCOMMIT", "no"),
+            ("CLIENT_PREFETCH_THREADS", "abc"),
+            ("NOT_A_PARAMETER_XYZ", "x"),
+        ];
+        let token = svc
+            .login(
+                &Credentials {
+                    account: None,
+                    user: Some("alice".into()),
+                },
+                &RequestedContext {
+                    parameters: sent
+                        .into_iter()
+                        .map(|(k, v)| (k.to_string(), v.to_string()))
+                        .collect(),
+                    ..RequestedContext::default()
+                },
+            )
+            .unwrap()
+            .session_token;
+        for sql in ["show parameters in session", "show parameters"] {
+            let out = run(&svc, &token, sql);
+            let (keys, values, levels) = (
+                texts(&out, "key"),
+                texts(&out, "value"),
+                texts(&out, "level"),
+            );
+            let shown = |key: &str| {
+                let i = keys.iter().position(|k| k == key).unwrap();
+                (values[i].as_str(), levels[i].as_str())
+            };
+            assert_eq!(shown("TIMEZONE"), ("Asia/Tokyo", "SESSION"), "{sql}");
+            assert_eq!(shown("AUTOCOMMIT"), ("false", "SESSION"), "{sql}");
+            assert_eq!(shown("CLIENT_PREFETCH_THREADS"), ("4", ""), "{sql}");
+            assert!(!keys.contains(&"NOT_A_PARAMETER_XYZ".to_string()));
+        }
+        // Other sessions and other scopes keep their defaults.
+        let other = login(&svc).session_token;
+        let out = run(&svc, &other, "show parameters like 'TIMEZONE' in session");
+        assert_eq!(texts(&out, "level"), [""]);
+        for scope in ["in account", "in user"] {
+            let out = run(
+                &svc,
+                &token,
+                &format!("show parameters like 'TIMEZONE' {scope}"),
+            );
+            assert_eq!(texts(&out, "value"), ["America/Los_Angeles"], "{scope}");
+            assert_eq!(texts(&out, "level"), [""], "{scope}");
+        }
     }
 
     #[test]

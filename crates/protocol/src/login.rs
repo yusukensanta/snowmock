@@ -4,7 +4,6 @@
 //! `databaseName`, `schemaName`, `roleName`) plus a `requestId`; the body
 //! carries the client identity and credentials under `data`.
 
-use std::collections::BTreeMap;
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
@@ -50,9 +49,11 @@ pub struct LoginRequestData {
     pub password: Option<String>,
     /// Authenticator; absent means user and password.
     pub authenticator: Option<String>,
-    /// Session parameters the client wants set (for example `QUERY_TAG`).
-    #[serde(default)]
-    pub session_parameters: BTreeMap<String, serde_json::Value>,
+    /// Session parameters the client wants set (for example `QUERY_TAG`), in
+    /// the order they were sent: when a name appears twice (in any case), the
+    /// later one counts.
+    #[serde(default, deserialize_with = "entries_in_order")]
+    pub session_parameters: Vec<(String, serde_json::Value)>,
     /// Client platform details; kept for logging and `LOGIN_HISTORY`.
     #[serde(default)]
     pub client_environment: serde_json::Value,
@@ -71,6 +72,34 @@ impl fmt::Debug for LoginRequestData {
             .field("session_parameters", &self.session_parameters)
             .finish_non_exhaustive()
     }
+}
+
+/// A JSON object as its entries in the order they were sent. A map type would
+/// sort them (or keep only one per key), losing which came last.
+fn entries_in_order<'de, D>(deserializer: D) -> Result<Vec<(String, serde_json::Value)>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct Entries;
+    impl<'de> serde::de::Visitor<'de> for Entries {
+        type Value = Vec<(String, serde_json::Value)>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("an object of session parameters")
+        }
+
+        fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::MapAccess<'de>,
+        {
+            let mut entries = Vec::with_capacity(map.size_hint().unwrap_or(0));
+            while let Some(entry) = map.next_entry()? {
+                entries.push(entry);
+            }
+            Ok(entries)
+        }
+    }
+    deserializer.deserialize_map(Entries)
 }
 
 /// The session context reported back after login.
@@ -189,9 +218,30 @@ mod tests {
         assert_eq!(req.data.login_name.as_deref(), Some("alice"));
         assert_eq!(req.data.client_app_id.as_deref(), Some("JavaScript"));
         assert_eq!(
-            req.data.session_parameters["CLIENT_SESSION_KEEP_ALIVE"],
-            serde_json::json!(false)
+            req.data.session_parameters,
+            [(
+                "CLIENT_SESSION_KEEP_ALIVE".to_string(),
+                serde_json::json!(false)
+            )]
         );
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn keeps_session_parameters_in_the_order_sent() {
+        let body = r#"{"data": {"SESSION_PARAMETERS":
+            {"timezone": "Asia/Tokyo", "TIMEZONE": "Europe/Paris", "timezone": "UTC"}}}"#;
+        let req: LoginRequest = serde_json::from_str(body).unwrap();
+        let names: Vec<&str> = req
+            .data
+            .session_parameters
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect();
+        assert_eq!(names, ["timezone", "TIMEZONE", "timezone"]);
+        assert_eq!(req.data.session_parameters[2].1, serde_json::json!("UTC"));
+        let none: LoginRequest = serde_json::from_str(r#"{"data": {}}"#).unwrap();
+        assert_eq!(none.data.session_parameters, Vec::new());
     }
 
     #[test]

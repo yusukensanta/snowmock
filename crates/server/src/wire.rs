@@ -30,6 +30,24 @@ pub(crate) fn session_parameters() -> Vec<NameValue> {
     ]
 }
 
+/// Session parameters sent at login as text, the form the service checks them
+/// in: strings as they are, numbers and booleans spelled out. The order is
+/// kept. Nulls, arrays and objects fit no parameter type, so they are dropped
+/// here.
+pub(crate) fn parameter_texts(sent: &[(String, serde_json::Value)]) -> Vec<(String, String)> {
+    sent.iter()
+        .filter_map(|(name, value)| {
+            let text = match value {
+                serde_json::Value::String(s) => s.clone(),
+                serde_json::Value::Number(n) => n.to_string(),
+                serde_json::Value::Bool(b) => b.to_string(),
+                _ => return None,
+            };
+            Some((name.clone(), text))
+        })
+        .collect()
+}
+
 pub(crate) fn session_info(ctx: &SessionContext) -> SessionInfo {
     SessionInfo {
         database_name: ctx.database.clone(),
@@ -148,6 +166,28 @@ pub(crate) fn query_response(out: &QueryOutcome) -> QueryResponseData {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn login_parameters_become_text() {
+        let sent = [
+            ("TIMEZONE", serde_json::json!("Asia/Tokyo")),
+            ("CLIENT_PREFETCH_THREADS", serde_json::json!(7)),
+            ("AUTOCOMMIT", serde_json::json!(false)),
+            ("QUERY_TAG", serde_json::Value::Null),
+            ("LIST", serde_json::json!([1])),
+            ("timezone", serde_json::json!("UTC")),
+        ]
+        .map(|(k, v)| (k.to_string(), v));
+        let texts = parameter_texts(&sent);
+        let expected = [
+            ("TIMEZONE", "Asia/Tokyo"),
+            ("CLIENT_PREFETCH_THREADS", "7"),
+            ("AUTOCOMMIT", "false"),
+            ("timezone", "UTC"),
+        ]
+        .map(|(k, v)| (k.to_string(), v.to_string()));
+        assert_eq!(texts, expected);
+    }
 
     #[test]
     fn values_encode_by_type() {

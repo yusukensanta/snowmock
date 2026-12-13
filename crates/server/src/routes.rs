@@ -77,6 +77,7 @@ pub(crate) async fn login(
         warehouse: query.warehouse,
         database: query.database_name,
         schema: query.schema_name,
+        parameters: wire::parameter_texts(&req.data.session_parameters),
     };
     match state.service.login(&creds, &requested) {
         Ok(out) => Json(Envelope::ok(LoginResponseData::new(

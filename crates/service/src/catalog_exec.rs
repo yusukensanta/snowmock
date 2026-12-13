@@ -100,6 +100,8 @@ pub(crate) struct CatalogExec<'a> {
     /// Bind variables sent with the statement, by position.
     pub binds: &'a std::collections::BTreeMap<usize, crate::Bind>,
     pub context: &'a mut SessionContext,
+    /// Session-level parameter values (set at login), by upper-case name.
+    pub session_parameters: &'a std::collections::BTreeMap<String, String>,
     pub now: Timestamp,
 }
 
@@ -635,8 +637,9 @@ impl CatalogExec<'_> {
     }
 
     /// `SHOW PARAMETERS`. Values set on a user or warehouse (`CREATE`/`ALTER
-    /// ... SET`) report that level; everything else shows its default, since
-    /// `ALTER ACCOUNT` / `ALTER SESSION SET` are not supported yet.
+    /// ... SET`) or sent at login for the session report that level;
+    /// everything else shows its default, since `ALTER ACCOUNT` / `ALTER
+    /// SESSION SET` are not supported yet.
     fn show_parameters(&self, scope: ParamScope, filter: &ShowFilter) -> SfResult<Output> {
         let object = |kind: &str, name: &ObjName| -> SfResult<CatalogObject> {
             let key = ObjectKey {
@@ -652,7 +655,11 @@ impl CatalogExec<'_> {
                 .ok_or_else(|| does_not_exist(label, &key.name))
         };
         let result = match scope {
-            ParamScope::Session => parameters::show_parameters(ParamLevel::Session, &[], filter),
+            ParamScope::Session => parameters::show_parameters(
+                ParamLevel::Session,
+                &[("SESSION", self.session_parameters)],
+                filter,
+            ),
             ParamScope::Account => parameters::show_parameters(ParamLevel::Account, &[], filter),
             // The logged-in user is not a catalog object yet: defaults only.
             ParamScope::User(None) => parameters::show_parameters(ParamLevel::User, &[], filter),
