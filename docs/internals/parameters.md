@@ -26,7 +26,7 @@ References: [Parameters](https://docs.snowflake.com/en/sql-reference/parameters)
 - `ALTER ACCOUNT SET …` and `ALTER SESSION SET …` are not supported yet, so the account and session levels always show defaults.
 - `IN USER` without a name (the current user) shows defaults, because the logged-in user is not a catalog object yet.
 - `IN DATABASE`, `SCHEMA`, `TABLE`, `TASK` and `PIPE` are not supported yet (`SNOWMOCK-0001`).
-- Only parameters in the table are listed. Defaults are snowmock's best knowledge until they are compared with recorded output (#36).
+- Only parameters in the table are listed. The `CLIENT_*` parameters (names, types and defaults) were compared with a real account's `SHOW PARAMETERS LIKE 'CLIENT_%' IN SESSION` (#94); the other defaults are snowmock's best knowledge until they are compared with recorded output (#36).
 - `description` is empty, so no documentation text is copied.
 - A wrongly typed value fails with `SNOWMOCK-0400`; Snowflake's code has not been recorded yet.
 
