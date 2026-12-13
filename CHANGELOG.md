@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.10.0](https://github.com/yusukensanta/snowmock/compare/v0.9.0...v0.10.0) (2026-12-13)
+
+
+### Features
+
+* **service:** apply session parameters sent at login ([#100](https://github.com/yusukensanta/snowmock/issues/100)) ([b2d024a](https://github.com/yusukensanta/snowmock/commit/b2d024a065293fac5d29c34c308a19a3f6ff4529)), closes [#95](https://github.com/yusukensanta/snowmock/issues/95)
+
+
+### Bug Fixes
+
+* **catalog:** add the five CLIENT_* parameters Snowflake lists ([#96](https://github.com/yusukensanta/snowmock/issues/96)) ([7eb7100](https://github.com/yusukensanta/snowmock/commit/7eb7100e23d19e252d08d0e8237e9c03410f7e99)), closes [#94](https://github.com/yusukensanta/snowmock/issues/94)
+
 ## [0.9.0](https://github.com/yusukensanta/snowmock/compare/v0.8.0...v0.9.0) (2026-12-13)
 
 
