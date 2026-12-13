@@ -9,7 +9,7 @@ References: [Context functions](https://docs.snowflake.com/en/sql-reference/func
 ## How snowmock does it
 
 - `snowmock-server` decompresses the gzip request body, parses it with the `snowmock-protocol` types and calls `snowmock-service`.
-- `Service::login` checks that a user name is present (any password is accepted), upper-cases unquoted names with `Ident::normalize`, defaults the role to `PUBLIC`, and stores a `Session` under a random session token.
+- `Service::login` checks that a user name is present (any password is accepted), upper-cases unquoted names with `Ident::normalize`, defaults the role to `PUBLIC`, and stores a `Session` under a random session token. Parameters the client sent in `SESSION_PARAMETERS` are kept on the session when snowmock knows them, they can be set for a session and the value has the right type. Others are ignored, as on Snowflake (see [parameters.md](parameters.md)). They can only be set at login: `ALTER SESSION SET` is not supported yet.
 - `Service::execute` compiles the SQL with `snowmock-sql`. A `SELECT` with no `FROM` whose items are literals or context functions is evaluated directly from the session, without an engine, mirroring how cloud services answers these on Snowflake.
 - Every statement gets a query id, also returned with errors.
 - **Bind variables.** Drivers send binds next to the SQL text, never spliced into it, keyed by position (`"1"`, `"2"`, …). Each bind has a type (`FIXED`, `REAL`, `TEXT`, `BOOLEAN`) and a value, always sent as text.

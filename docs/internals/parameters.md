@@ -19,11 +19,18 @@ References: [Parameters](https://docs.snowflake.com/en/sql-reference/parameters)
   - The column list is checked against `registry/schemas/show_parameters.yaml`.
 - **Values** are the object's own properties. `CREATE WAREHOUSE w STATEMENT_TIMEOUT_IN_SECONDS = 60` or `ALTER USER u SET TIMEZONE = '…'` sets the value at that level. `UNSET` returns to the default.
   - `parameters::normalize` checks types: booleans become `true`/`false`, and numbers must parse.
-- **Scopes**: `SESSION` and `ACCOUNT` show defaults. `IN USER u` / `IN WAREHOUSE w` look the object up (`002003` when it is missing) and report its overrides.
+- **Login**: drivers may send parameters in the login request (`SESSION_PARAMETERS`). Snowflake sets each known one for the session, so `SHOW PARAMETERS` reports it at level `SESSION`. Recorded behaviour is in issue #95.
+  - `snowmock-protocol` keeps the parameters in the order they were sent, and the server turns each JSON value into text (`7` → `7`, `false` → `false`). Nulls, arrays and objects are dropped.
+  - `parameters::session_values` matches names case-insensitively and keeps the ones that can be set for a session. That includes warehouse parameters such as `STATEMENT_TIMEOUT_IN_SECONDS`, but not user object parameters such as `NETWORK_POLICY`. When a name comes twice in different case, the later value counts.
+  - Values are checked against the parameter's type only. Numbers must be whole (`"7"` as text is fine, `"abc"` or `2.5` is not). Booleans take `true`/`false`, `yes`/`no` or `1`/`0` in any case and are stored as `true`/`false`. A value that does not fit is dropped without an error, like an unknown name, and the login still succeeds.
+  - `Service::login` stores the result on the session.
+- **Scopes**: `SESSION` (and `SHOW PARAMETERS` with no scope) reports the values sent at login with level `SESSION` and defaults for the rest. `ACCOUNT` shows defaults. `IN USER u` / `IN WAREHOUSE w` look the object up (`002003` when it is missing) and report its overrides.
 
 ## Differences
 
-- `ALTER ACCOUNT SET …` and `ALTER SESSION SET …` are not supported yet, so the account and session levels always show defaults.
+- `ALTER ACCOUNT SET …` and `ALTER SESSION SET …` are not supported yet, so the account level always shows defaults and the session level shows only what the client sent at login.
+- Parameters sent at login only change what `SHOW PARAMETERS` reports. They do not change behaviour (for example `TIMEZONE` for `TIMESTAMP_LTZ`), and the `parameters` list in the login response stays the same.
+- At login Snowflake also applies each parameter's own rules: an unknown time zone or an out-of-range number fails the whole login (`001008` or `001817`, SQLSTATE `08001`). snowmock checks only the type, so it accepts and reports such values.
 - `IN USER` without a name (the current user) shows defaults, because the logged-in user is not a catalog object yet.
 - `IN DATABASE`, `SCHEMA`, `TABLE`, `TASK` and `PIPE` are not supported yet (`SNOWMOCK-0001`).
 - Only parameters in the table are listed. Defaults are snowmock's best knowledge until they are compared with recorded output (#36).
@@ -37,4 +44,11 @@ CREATE WAREHOUSE wh STATEMENT_TIMEOUT_IN_SECONDS = 60;
 SHOW PARAMETERS LIKE 'STATEMENT_%' IN WAREHOUSE wh;   -- level WAREHOUSE for the timeout
 CREATE USER u TIMEZONE = 'Asia/Tokyo';
 SHOW PARAMETERS LIKE 'TIMEZONE' FOR USER u;           -- Asia/Tokyo, level USER
+```
+
+From Python, parameters sent at login show at session level:
+
+```python
+conn = snowflake.connector.connect(..., session_parameters={"QUERY_TAG": "probe"})
+conn.cursor().execute("SHOW PARAMETERS LIKE 'QUERY_TAG' IN SESSION")  # probe, level SESSION
 ```

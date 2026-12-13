@@ -29,6 +29,47 @@ def test_applies_the_context_requested_at_login(connect):
     assert row == ("ALICE", "SYSADMIN", "PY_ANALYTICS", "RAW", None)
 
 
+def test_session_parameters_sent_at_login_show_at_session_level(connect):
+    sent = {
+        "timezone": "Asia/Tokyo",  # names are case-insensitive
+        "QUERY_TAG": "probe",
+        "CLIENT_PREFETCH_THREADS": "7",  # a number as text
+        "AUTOCOMMIT": False,
+        "STATEMENT_TIMEOUT_IN_SECONDS": 60,  # a warehouse parameter
+        "CLIENT_RESULT_CHUNK_SIZE": "abc",  # wrong type: ignored
+        "LOCK_TIMEOUT": 2.5,  # not a whole number: ignored
+        "NETWORK_POLICY": "nope",  # a user object parameter: ignored
+        "NOT_A_PARAMETER_XYZ": "x",  # unknown: ignored
+    }
+    with connect(session_parameters=sent) as conn:
+        cur = conn.cursor()
+        cur.execute("show parameters in session")
+        names = [d.name for d in cur.description]
+        rows = {r[0]: dict(zip(names, r)) for r in cur.fetchall()}
+        no_scope = cur.execute("show parameters like 'TIMEZONE'").fetchall()
+        in_account = cur.execute("show parameters like 'TIMEZONE' in account").fetchall()
+
+    def shown(key):
+        return rows[key]["value"], rows[key]["default"], rows[key]["level"]
+
+    assert shown("TIMEZONE") == ("Asia/Tokyo", "America/Los_Angeles", "SESSION")
+    assert shown("QUERY_TAG") == ("probe", "", "SESSION")
+    assert shown("CLIENT_PREFETCH_THREADS") == ("7", "4", "SESSION")
+    assert shown("AUTOCOMMIT") == ("false", "true", "SESSION")
+    assert shown("STATEMENT_TIMEOUT_IN_SECONDS") == ("60", "172800", "SESSION")
+    assert shown("CLIENT_RESULT_CHUNK_SIZE") == ("160", "160", "")
+    assert shown("LOCK_TIMEOUT") == ("43200", "43200", "")
+    assert "NETWORK_POLICY" not in rows
+    assert "NOT_A_PARAMETER_XYZ" not in rows
+    assert [(r[1], r[3]) for r in no_scope] == [("Asia/Tokyo", "SESSION")]
+    assert [(r[1], r[3]) for r in in_account] == [("America/Los_Angeles", "")]
+
+
+def test_session_parameters_default_without_any_sent(conn):
+    rows = conn.cursor().execute("show parameters like 'TIMEZONE' in session").fetchall()
+    assert [(r[0], r[1], r[3]) for r in rows] == [("TIMEZONE", "America/Los_Angeles", "")]
+
+
 def test_decodes_each_type_the_way_snowflake_sends_it(conn):
     cur = conn.cursor()
     row = cur.execute(

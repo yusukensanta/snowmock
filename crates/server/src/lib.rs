@@ -326,6 +326,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn session_parameters_sent_at_login_show_at_session_level() {
+        let app = app();
+        let res = call(
+            &app,
+            "/session/v1/login-request?requestId=1",
+            None,
+            Some(json!({"data": {
+                "LOGIN_NAME": "alice", "PASSWORD": "x",
+                "SESSION_PARAMETERS": {
+                    "timezone": "Asia/Tokyo",
+                    "QUERY_TAG": "probe",
+                    "CLIENT_PREFETCH_THREADS": "7",
+                    "AUTOCOMMIT": 0,
+                    "STATEMENT_TIMEOUT_IN_SECONDS": 60,
+                    "CLIENT_RESULT_CHUNK_SIZE": "abc",
+                    "LOCK_TIMEOUT": 2.5,
+                    "NETWORK_POLICY": "nope",
+                    "NOT_A_PARAMETER_XYZ": "x"
+                }
+            }})),
+        )
+        .await;
+        assert_eq!(res["success"], true, "{res}");
+        let token = res["data"]["token"].as_str().unwrap().to_string();
+        let res = sql(&app, &token, "show parameters in session").await;
+        let names: Vec<&str> = res["data"]["rowtype"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names[..4], ["key", "value", "default", "level"]);
+        let row = |key: &str| -> Value {
+            res["data"]["rowset"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r[0] == key)
+                .map_or(Value::Null, |r| json!([r[1], r[2], r[3]]))
+        };
+        assert_eq!(
+            row("TIMEZONE"),
+            json!(["Asia/Tokyo", "America/Los_Angeles", "SESSION"])
+        );
+        assert_eq!(row("QUERY_TAG"), json!(["probe", "", "SESSION"]));
+        assert_eq!(row("CLIENT_PREFETCH_THREADS"), json!(["7", "4", "SESSION"]));
+        assert_eq!(row("AUTOCOMMIT"), json!(["false", "true", "SESSION"]));
+        assert_eq!(
+            row("STATEMENT_TIMEOUT_IN_SECONDS"),
+            json!(["60", "172800", "SESSION"])
+        );
+        assert_eq!(row("CLIENT_RESULT_CHUNK_SIZE"), json!(["160", "160", ""]));
+        assert_eq!(row("LOCK_TIMEOUT"), json!(["43200", "43200", ""]));
+        assert_eq!(row("NETWORK_POLICY"), Value::Null);
+        assert_eq!(row("NOT_A_PARAMETER_XYZ"), Value::Null);
+    }
+
+    #[tokio::test]
     async fn binds_on_the_wire() {
         let app = app();
         let token = login(&app).await;
