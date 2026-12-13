@@ -89,11 +89,16 @@ pub const PARAMETERS: &[Parameter] = &[
     p("AUTOCOMMIT", B, "true", S),
     p("BINARY_INPUT_FORMAT", T, "HEX", S),
     p("BINARY_OUTPUT_FORMAT", T, "HEX", S),
+    p("CLIENT_ENABLE_CONSERVATIVE_MEMORY_USAGE", B, "true", S),
+    p("CLIENT_ENABLE_DEFAULT_OVERWRITE_IN_PUT", B, "false", S),
+    p("CLIENT_ENABLE_LOG_INFO_STATEMENT_PARAMETERS", B, "false", S),
     p("CLIENT_MEMORY_LIMIT", N, "1536", S),
     p("CLIENT_METADATA_REQUEST_USE_CONNECTION_CTX", B, "false", S),
+    p("CLIENT_METADATA_USE_SESSION_DATABASE", B, "false", S),
     p("CLIENT_PREFETCH_THREADS", N, "4", S),
     p("CLIENT_RESULT_CHUNK_SIZE", N, "160", S),
     p("CLIENT_RESULT_COLUMN_CASE_INSENSITIVE", B, "false", S),
+    p("CLIENT_SESSION_CLONE", B, "false", S),
     p("CLIENT_SESSION_KEEP_ALIVE", B, "false", S),
     p("CLIENT_SESSION_KEEP_ALIVE_HEARTBEAT_FREQUENCY", N, "3600", S),
     p("CLIENT_TIMESTAMP_TYPE_MAPPING", T, "TIMESTAMP_LTZ", S),
@@ -271,6 +276,55 @@ mod tests {
                 ParamType::String => {}
             }
         }
+    }
+
+    #[test]
+    fn session_client_parameters_match_snowflake() {
+        // `show parameters like 'CLIENT_%' in session` on a real account
+        // (2026-12-13, #94): every key, its type and its default.
+        let expected = [
+            ("CLIENT_ENABLE_CONSERVATIVE_MEMORY_USAGE", "true", "BOOLEAN"),
+            ("CLIENT_ENABLE_DEFAULT_OVERWRITE_IN_PUT", "false", "BOOLEAN"),
+            (
+                "CLIENT_ENABLE_LOG_INFO_STATEMENT_PARAMETERS",
+                "false",
+                "BOOLEAN",
+            ),
+            ("CLIENT_MEMORY_LIMIT", "1536", "NUMBER"),
+            (
+                "CLIENT_METADATA_REQUEST_USE_CONNECTION_CTX",
+                "false",
+                "BOOLEAN",
+            ),
+            ("CLIENT_METADATA_USE_SESSION_DATABASE", "false", "BOOLEAN"),
+            ("CLIENT_PREFETCH_THREADS", "4", "NUMBER"),
+            ("CLIENT_RESULT_CHUNK_SIZE", "160", "NUMBER"),
+            ("CLIENT_RESULT_COLUMN_CASE_INSENSITIVE", "false", "BOOLEAN"),
+            ("CLIENT_SESSION_CLONE", "false", "BOOLEAN"),
+            ("CLIENT_SESSION_KEEP_ALIVE", "false", "BOOLEAN"),
+            (
+                "CLIENT_SESSION_KEEP_ALIVE_HEARTBEAT_FREQUENCY",
+                "3600",
+                "NUMBER",
+            ),
+            ("CLIENT_TIMESTAMP_TYPE_MAPPING", "TIMESTAMP_LTZ", "STRING"),
+        ];
+        let none = BTreeMap::new();
+        let filter = ShowFilter {
+            like: Some("CLIENT_%".into()),
+            ..ShowFilter::default()
+        };
+        let shown = show_parameters(ParamLevel::Session, &[("SESSION", &none)], &filter);
+        let rows: Vec<(Value, Value, Value)> = shown
+            .rows
+            .iter()
+            .map(|r| (r[0].clone(), r[2].clone(), r[5].clone()))
+            .collect();
+        let expected: Vec<(Value, Value, Value)> = expected
+            .iter()
+            .map(|(k, d, t)| (Value::text(*k), Value::text(*d), Value::text(*t)))
+            .collect();
+        assert_eq!(rows, expected);
     }
 
     #[test]
