@@ -10,6 +10,12 @@ use snowmock_core::{SfError, SfResult};
 use snowmock_protocol::query::{BindValue, Binding};
 use snowmock_service::{Bind, Column, QueryOutcome, SessionContext, StatementKind};
 
+/// Reported as `CLIENT_STAGE_ARRAY_BINDING_THRESHOLD`. Above that many bound
+/// cells (rows × columns) drivers upload array binds to a temporary stage
+/// instead of sending them inline. snowmock has no stages yet, so it reports a
+/// threshold no request reaches. `i32::MAX` because JDBC reads it as an `int`.
+const STAGE_ARRAY_BINDING_THRESHOLD: i32 = i32::MAX;
+
 /// Session parameters reported to clients. Drivers use `TIMEZONE` to decode
 /// `TIMESTAMP_LTZ` values; Snowflake's default is `America/Los_Angeles`.
 pub(crate) fn session_parameters() -> Vec<NameValue> {
@@ -17,6 +23,10 @@ pub(crate) fn session_parameters() -> Vec<NameValue> {
         NameValue::new("TIMEZONE", "America/Los_Angeles"),
         NameValue::new("CLIENT_SESSION_KEEP_ALIVE", false),
         NameValue::new("CLIENT_SESSION_KEEP_ALIVE_HEARTBEAT_FREQUENCY", 3600),
+        NameValue::new(
+            "CLIENT_STAGE_ARRAY_BINDING_THRESHOLD",
+            STAGE_ARRAY_BINDING_THRESHOLD,
+        ),
     ]
 }
 

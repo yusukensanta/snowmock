@@ -65,6 +65,26 @@ def test_bulk_inserts_with_executemany(server_side):
     assert rows == [(3, "Grace", Decimal("7.3")), (4, "Linus", None), (5, None, Decimal("3.0"))]
 
 
+# The connector's own default for CLIENT_STAGE_ARRAY_BINDING_THRESHOLD. At or
+# above it, it uploads the binds to a stage unless the server reports a higher
+# threshold at login (#86).
+DRIVER_DEFAULT_STAGE_THRESHOLD = 65280
+
+
+@pytest.mark.parametrize("server_side", ["qmark"], indirect=True)
+def test_executemany_above_the_stage_threshold_binds_inline(server_side):
+    server_side.execute("create table bulk (id int, name varchar)")
+    rows = [(i, f"n{i}") for i in range(DRIVER_DEFAULT_STAGE_THRESHOLD // 2 + 1)]
+    server_side.executemany("insert into bulk (id, name) values (?, ?)", rows)
+    assert server_side.rowcount == len(rows)
+    # The stage path creates this before uploading (and falls back to inline
+    # binds when the upload fails), so its absence shows binds went inline.
+    assert server_side.execute("show stages like 'SYSTEM$BIND'").fetchall() == []
+    last = rows[-1]
+    assert server_side.execute("select count(*), max(id) from bulk").fetchone() == (len(rows), last[0])
+    assert server_side.execute("select name from bulk where id = ?", (last[0],)).fetchone() == (last[1],)
+
+
 @pytest.mark.parametrize("server_side", ["qmark"], indirect=True)
 def test_reports_a_missing_bind(server_side):
     with pytest.raises(ProgrammingError) as err:
