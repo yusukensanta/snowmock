@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.9.0](https://github.com/yusukensanta/snowmock/compare/v0.8.0...v0.9.0) (2026-12-13)
+
+
+### Features
+
+* **server:** honour describeOnly requests ([#87](https://github.com/yusukensanta/snowmock/issues/87)) ([677e255](https://github.com/yusukensanta/snowmock/commit/677e2556da394aabfe29b4717d60736b9c42cb70))
+
+
+### Bug Fixes
+
+* **deps:** update dependency snowflake-connector-python to v5.4.0 ([#90](https://github.com/yusukensanta/snowmock/issues/90)) ([f210138](https://github.com/yusukensanta/snowmock/commit/f21013821cdce7b3dd695ed28ce73c886ca3b3c9))
+* **server:** report a stage binding threshold no driver reaches ([#92](https://github.com/yusukensanta/snowmock/issues/92)) ([844b267](https://github.com/yusukensanta/snowmock/commit/844b267e1acd2c61e037d5d880def01a9406f108)), closes [#86](https://github.com/yusukensanta/snowmock/issues/86)
+
 ## [0.8.0](https://github.com/yusukensanta/snowmock/compare/v0.7.0...v0.8.0) (2026-12-08)
 
 
