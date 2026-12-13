@@ -193,6 +193,50 @@ mod tests {
         assert_eq!(json["version"], VERSION);
     }
 
+    /// The value of the named parameter in a response's `data.parameters`.
+    fn parameter<'a>(res: &'a Value, name: &str) -> Option<&'a Value> {
+        res["data"]["parameters"]
+            .as_array()?
+            .iter()
+            .find(|p| p["name"] == name)
+            .map(|p| &p["value"])
+    }
+
+    #[tokio::test]
+    async fn reports_a_stage_binding_threshold_no_driver_reaches() {
+        // Drivers upload array binds above this many cells to a stage, which
+        // snowmock doesn't have (#86). They read it at login and, for Node,
+        // again from every query response.
+        let app = app();
+        let res = call(
+            &app,
+            "/session/v1/login-request?requestId=1",
+            None,
+            Some(json!({"data": {"LOGIN_NAME": "alice", "PASSWORD": "x"}})),
+        )
+        .await;
+        let threshold = json!(i32::MAX);
+        assert_eq!(
+            parameter(&res, "CLIENT_STAGE_ARRAY_BINDING_THRESHOLD"),
+            Some(&threshold),
+            "{res}"
+        );
+
+        let token = res["data"]["token"].as_str().unwrap().to_string();
+        let res = call(
+            &app,
+            "/queries/v1/query-request?requestId=2",
+            Some(&token),
+            Some(json!({"sqlText": "select 1"})),
+        )
+        .await;
+        assert_eq!(
+            parameter(&res, "CLIENT_STAGE_ARRAY_BINDING_THRESHOLD"),
+            Some(&threshold),
+            "{res}"
+        );
+    }
+
     #[tokio::test]
     async fn login_select_one_and_close() {
         let app = app();
