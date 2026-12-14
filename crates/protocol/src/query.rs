@@ -63,10 +63,17 @@ pub struct QueryRequest {
     pub is_internal: bool,
 }
 
-/// `statementTypeId` values that drivers inspect (the Node.js driver's
-/// `statement_type.js`): DML is `0x3000..0x4000`, DDL is `0x6000` and above.
+/// `statementTypeId` values. The top hex digit is the statement's family
+/// (`0x1000` query, `0x3000` DML, `0x4000` session commands, `0x5000`
+/// transaction control, `0x6000` DDL), and the next digit its class within
+/// the family. Drivers branch on both: the Python connector 5.x uses the
+/// family and the SHOW/DESCRIBE classes to decide whether a statement returns
+/// rows; the Node.js driver checks for DML.
+///
+/// Values documented as recorded were captured from Snowflake (#99); the
+/// others are not verified (see `docs/internals/catalog.md`).
 pub mod statement_type {
-    /// SELECT and other row-returning queries.
+    /// SELECT and other row-returning queries. Recorded.
     pub const SELECT: u32 = 0x1000;
     /// INSERT.
     pub const INSERT: u32 = 0x3100;
@@ -78,8 +85,33 @@ pub mod statement_type {
     pub const MERGE: u32 = 0x3400;
     /// Multi-table INSERT.
     pub const MULTI_TABLE_INSERT: u32 = 0x3500;
-    /// Generic DDL (CREATE, ALTER, DROP, …).
+    /// `ALTER SESSION`. Recorded; snowmock does not support the statement yet.
+    pub const ALTER_SESSION: u32 = 0x4100;
+    /// `USE` (recorded for DATABASE and SCHEMA).
+    pub const USE: u32 = 0x4300;
+    /// `SHOW` (recorded for TABLES and DATABASES).
+    pub const SHOW: u32 = 0x4400;
+    /// `DESCRIBE` (recorded for TABLE).
+    pub const DESCRIBE: u32 = 0x4500;
+    /// Transaction control family, for statements without a recorded id.
+    pub const TRANSACTION: u32 = 0x5000;
+    /// `COMMIT`. Recorded.
+    pub const COMMIT: u32 = 0x5100;
+    /// `BEGIN`. Recorded; snowmock does not support the statement yet.
+    pub const BEGIN: u32 = 0x5400;
+    /// DDL family, for DDL without a recorded id.
     pub const DDL: u32 = 0x6000;
+    /// `CREATE DATABASE`. Recorded.
+    pub const CREATE_DATABASE: u32 = 0x6100;
+    /// `CREATE TABLE`. Recorded.
+    pub const CREATE_TABLE: u32 = 0x6101;
+    /// `ALTER TABLE ... ADD COLUMN`. Recorded.
+    pub const ALTER_TABLE_ADD_COLUMN: u32 = 0x6202;
+    /// `DROP` (recorded for TABLE and DATABASE).
+    pub const DROP: u32 = 0x6300;
+    /// `SET` of a session variable. Recorded; snowmock does not support the
+    /// statement yet.
+    pub const SET_VARIABLE: u32 = 0x6901;
 }
 
 /// `data` of a successful query response in the JSON result format.

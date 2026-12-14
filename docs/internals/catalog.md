@@ -35,7 +35,26 @@ References: [CREATE DATABASE](https://docs.snowflake.com/en/sql-reference/sql/cr
    - Snowflake reports `object_visibility`, `data_quality_monitoring_settings`, `resharing_settings` and `privacy domain` as `OBJECT`, and `search_optimization_progress`/`search_optimization_bytes` as `NUMBER(38,0)`; snowmock uses the same types.
    - `created_on` is `TIMESTAMP_LTZ(3)`. On the wire it goes out as epoch seconds with milliseconds, and drivers turn it into a date value.
    - `LIKE` is case-insensitive and `STARTS WITH` is case-sensitive, as in Snowflake.
-5. **Wire (`snowmock-server`).** DDL responses use `statementTypeId` `0x6000`; SHOW and DESCRIBE use `0x1000`.
+5. **Wire (`snowmock-server`).** Every response carries a `statementTypeId`. `snowmock-service` derives a `StatementKind` from the compiled statement (so a describe-only request reports the same value as running the statement), and `wire.rs` maps it to the id. Drivers use the id to decide whether a statement returns rows: the Python connector 5.x reads the family (`id & 0xF000`) and treats the SHOW and DESCRIBE classes (`0x4400`, `0x4500`) as row-returning.
+
+   | Statement | `statementTypeId` | Source |
+   |---|---|---|
+   | `SELECT` | `0x1000` | recorded |
+   | `INSERT` | `0x3100` | not recorded |
+   | `USE` (any target) | `0x4300` | recorded for DATABASE and SCHEMA |
+   | `SHOW` (any) | `0x4400` | recorded for TABLES and DATABASES |
+   | `DESCRIBE` (any) | `0x4500` | recorded for TABLE |
+   | `COMMIT` | `0x5100` | recorded |
+   | `ROLLBACK` | `0x5000` (transaction family) | not recorded |
+   | `CREATE DATABASE` | `0x6100` | recorded |
+   | `CREATE TABLE` | `0x6101` | recorded |
+   | `CREATE` of other types (schema, warehouse, ...) | `0x6000` (DDL family) | not recorded |
+   | `ALTER TABLE ... ADD COLUMN` | `0x6202` | recorded |
+   | Other `ALTER` (table drop column or rename, other types) | `0x6000` (DDL family) | not recorded |
+   | `DROP` (any type) | `0x6300` | recorded for TABLE and DATABASE |
+   | `UNDROP` | `0x6000` (DDL family) | not recorded |
+
+   Recordings: Python connector 5.4.0 against Snowflake, table in #36. Where two recorded variants of a statement share one id (USE, SHOW, DROP), the other variants get it too; where the id varies (CREATE by object type, transaction statements), the unrecorded ones get their family value. `ALTER SESSION` (`0x4100`), `SET` of a variable (`0x6901`) and `BEGIN` (`0x5400`) were recorded too, and their constants are in `snowmock-protocol`, but snowmock does not support those statements yet.
 
 ## Differences
 
@@ -51,7 +70,8 @@ References: [CREATE DATABASE](https://docs.snowflake.com/en/sql-reference/sql/cr
   - `SHOW TABLES`: `is_dynamic` and `is_cluster_by_auto` are `N`; `row_timestamp` is `OFF` (the Terraform provider reads `ON` as enabled).
   - `DESCRIBE TABLE`: `write default` is NULL, as in the recording for plain columns.
   - Which of these Snowflake leaves NULL and which it fills hasn't been recorded for every column, so the values above are snowmock's choice.
-- Error codes for a duplicate column in `ALTER TABLE ADD COLUMN` have been recorded (#36) but not yet compared with snowmock's, and the `statementTypeId` for `USE`/`SHOW` hasn't been checked against recorded traffic.
+- Error codes for a duplicate column in `ALTER TABLE ADD COLUMN` have been recorded (#36) but not yet compared with snowmock's.
+- The `statementTypeId` values marked "not recorded" above, and the values given to unrecorded variants of USE, SHOW, DESCRIBE and DROP, have not been checked against recorded traffic: `INSERT`, `ROLLBACK`, `CREATE` of types other than database and table, `ALTER` other than `ALTER TABLE ... ADD COLUMN`, `UNDROP`, `USE WAREHOUSE`/`USE ROLE`, `SHOW` other than TABLES and DATABASES, `DESCRIBE` other than TABLE, and `DROP` of types other than table and database. UPDATE, DELETE and MERGE are not supported yet; their constants (`0x3200`, `0x3300`, `0x3400`) are not recorded either.
 - No conformance cases exist yet, so these features are L2 rather than L3.
 
 ## Try it

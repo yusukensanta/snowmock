@@ -41,7 +41,12 @@ These are L1 differences: the object is accepted and stored, and has no runtime 
 - Dropped versions are kept forever, with no retention period and no purge. `UNDROP` brings back the most recent version.
 - Specialised tables (`DYNAMIC`, `ICEBERG`, `EXTERNAL`, `EVENT`, `HYBRID`, `INTERACTIVE`) are generic objects, so they don't share a namespace with tables and don't appear in `SHOW TABLES`. Views don't appear in `SHOW OBJECTS`.
 - `SHOW FUNCTIONS` and `SHOW PROCEDURES` list only user-created objects, not built-ins.
-- Some scopes were assigned by hand and still need checking against real Snowflake (#36). Several newer types are affected (`GATEWAY`, `EXTERNAL AGENT`, `RESTRICTED SESSION SCOPE` and others).
+- Scopes were first assigned by hand. They have since been compared with a real account by running `SHOW <plural>` with each `IN` form (#36, #98), and the table follows that probe. Three types are still unsettled:
+  - `ZEROCOPY CONNECTOR` stays account-level. Snowflake accepts `SHOW ZEROCOPY CONNECTORS IN SCHEMA`, but its output has no database or schema columns.
+  - `APPLICATION ROLE` stays database-level. In Snowflake these roles belong to an application and are listed with `IN APPLICATION`, which snowmock does not support.
+  - `ORGANIZATION USER` stays account-level. The probe account could not run its `SHOW`.
+- Snowflake accepts only a plain `SHOW EVENT ROUTING TABLES` (`IN ACCOUNT` fails with `000904`). snowmock also accepts the `IN` forms and ignores them, as it does for other account-level types.
+- `SHOW VARIABLES` lists snowmock's stored `VARIABLE` objects. In Snowflake it lists the session's `SET` variables, with different columns (recorded in #36). snowmock has no session variables yet. The command reference lists `VARIABLE` objects with a separate `SHOW SCHEMA VARIABLES` command, which snowmock does not parse; that has not been probed.
 - `CREATE OR ALTER`, `IDENTIFIER(...)` names, and `WITH TAG (...)` are not handled specially. `WITH TAG` ends up in the definition.
 
 ## Try it

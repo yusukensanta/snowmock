@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use snowmock_catalog::{MemoryStore, MetadataStore};
 use snowmock_core::{Clock, Ident, SfError, SfResult, SfType, Timestamp, Value};
-use snowmock_sql::{Compiled, ConstExpr, ConstItem, ContextFunction};
+use snowmock_sql::{Compiled, ConstExpr, ConstItem, ContextFunction, TableChange};
 
 pub use snowmock_exec::ScanStats;
 
@@ -98,15 +98,71 @@ pub struct Column {
     pub nullable: bool,
 }
 
-/// What kind of statement ran; clients use it to tell queries from DML/DDL.
+/// What kind of statement ran. The server reports it as the response's
+/// `statementTypeId`, which clients use to tell queries from DML and DDL.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StatementKind {
-    /// A row-returning query (including SHOW and DESCRIBE).
+    /// A query (`SELECT`).
     Select,
-    /// DDL and session commands (CREATE, DROP, ALTER, USE).
-    Ddl,
     /// `INSERT`.
     Insert,
+    /// `CREATE DATABASE`.
+    CreateDatabase,
+    /// `CREATE TABLE`.
+    CreateTable,
+    /// `CREATE` of any other object type (schema, warehouse, ...).
+    CreateOther,
+    /// `ALTER TABLE` whose every change is `ADD COLUMN`.
+    AlterTableAddColumn,
+    /// Any other `ALTER`.
+    AlterOther,
+    /// `DROP` of any object type.
+    Drop,
+    /// `UNDROP`.
+    Undrop,
+    /// `USE` of any target.
+    Use,
+    /// `SHOW`.
+    Show,
+    /// `DESCRIBE`.
+    Describe,
+    /// `COMMIT`.
+    Commit,
+    /// `ROLLBACK`.
+    Rollback,
+}
+
+impl StatementKind {
+    /// The kind of a compiled statement.
+    pub(crate) fn of(compiled: &Compiled) -> Self {
+        match compiled {
+            Compiled::ConstSelect(_) | Compiled::Query(_) => Self::Select,
+            Compiled::Insert { .. } => Self::Insert,
+            Compiled::CreateDatabase { .. } => Self::CreateDatabase,
+            Compiled::CreateTable { .. } => Self::CreateTable,
+            Compiled::CreateSchema { .. } | Compiled::CreateObject { .. } => Self::CreateOther,
+            Compiled::AlterTable { changes, .. }
+                if !changes.is_empty()
+                    && changes
+                        .iter()
+                        .all(|c| matches!(c, TableChange::AddColumn { .. })) =>
+            {
+                Self::AlterTableAddColumn
+            }
+            Compiled::AlterTable { .. } | Compiled::AlterObject { .. } => Self::AlterOther,
+            Compiled::Drop { .. } | Compiled::DropObject { .. } => Self::Drop,
+            Compiled::UndropObject { .. } => Self::Undrop,
+            Compiled::Use(_) => Self::Use,
+            Compiled::ShowDatabases(_)
+            | Compiled::ShowSchemas { .. }
+            | Compiled::ShowTables { .. }
+            | Compiled::ShowParameters { .. }
+            | Compiled::ShowObjects { .. } => Self::Show,
+            Compiled::DescribeTable(_) | Compiled::DescribeObject { .. } => Self::Describe,
+            Compiled::EndTransaction { commit: true } => Self::Commit,
+            Compiled::EndTransaction { commit: false } => Self::Rollback,
+        }
+    }
 }
 
 /// Result of a successful statement.
@@ -475,14 +531,17 @@ impl Service {
         };
         let compiled = snowmock_sql::compile(sql).map_err(with_id)?;
         let array_bind_supported = compiled.supports_array_binding();
-        let (kind, columns, rows, scan) = match compiled {
+        // From the statement, not its output: a describe-only request reports
+        // the same kind as running the statement would.
+        let kind = StatementKind::of(&compiled);
+        let (columns, rows, scan) = match compiled {
             Compiled::ConstSelect(items) => {
                 let (columns, row) = const_select(&s, items, binds, mode).map_err(with_id)?;
                 let rows = match mode {
                     Mode::Execute => vec![row],
                     Mode::Describe => Vec::new(),
                 };
-                (StatementKind::Select, columns, rows, None)
+                (columns, rows, None)
             }
             other => {
                 let session = &mut *s;
@@ -499,7 +558,7 @@ impl Service {
                     Mode::Describe => exec.describe(other),
                 }
                 .map_err(with_id)?;
-                (out.kind, out.columns, out.rows, out.scan)
+                (out.columns, out.rows, out.scan)
             }
         };
         Ok(QueryOutcome {
@@ -616,6 +675,23 @@ mod tests {
         svc
     }
 
+    #[test]
+    fn statement_kind_follows_the_compiled_statement() {
+        let kind = |sql: &str| StatementKind::of(&snowmock_sql::compile(sql).unwrap());
+        assert_eq!(kind("select 1"), StatementKind::Select);
+        assert_eq!(
+            kind("alter table t add column a int"),
+            StatementKind::AlterTableAddColumn
+        );
+        assert_eq!(
+            kind("alter table t drop column a"),
+            StatementKind::AlterOther
+        );
+        assert_eq!(kind("undrop dynamic table t"), StatementKind::Undrop);
+        assert_eq!(kind("commit"), StatementKind::Commit);
+        assert_eq!(kind("rollback"), StatementKind::Rollback);
+    }
+
     fn run(svc: &Service, token: &str, sql: &str) -> QueryOutcome {
         svc.execute(token, sql)
             .unwrap_or_else(|e| panic!("{sql}: {}", e.error))
@@ -623,7 +699,17 @@ mod tests {
 
     fn status(svc: &Service, token: &str, sql: &str) -> String {
         let out = run(svc, token, sql);
-        assert_eq!(out.kind, StatementKind::Ddl, "{sql}");
+        assert!(
+            !matches!(
+                out.kind,
+                StatementKind::Select
+                    | StatementKind::Insert
+                    | StatementKind::Show
+                    | StatementKind::Describe
+            ),
+            "{sql}: {:?}",
+            out.kind
+        );
         match &out.rows[0][0] {
             Value::Text(t) => t.clone(),
             other => panic!("{sql}: status is {other:?}"),
@@ -733,7 +819,7 @@ mod tests {
         );
 
         let desc = run(&svc, &token, "describe table shop.raw.orders");
-        assert_eq!(desc.kind, StatementKind::Select);
+        assert_eq!(desc.kind, StatementKind::Describe);
         assert_eq!(texts(&desc, "name"), ["ID", "NOTE", "AMOUNT"]);
         assert_eq!(
             texts(&desc, "type"),
@@ -839,6 +925,55 @@ mod tests {
         );
         status(&svc, &token, "alter tag cost_center rename to cc");
         assert_eq!(texts(&run(&svc, &token, "show tags"), "name"), ["CC"]);
+    }
+
+    /// Scopes recorded from real Snowflake (#98).
+    #[test]
+    fn generic_object_scopes_match_snowflake() {
+        let svc = service();
+        let token = login(&svc).session_token;
+
+        // Event routing tables are account-level: no database is needed.
+        assert_eq!(
+            status(&svc, &token, "create event routing table ert"),
+            "Event routing table ERT successfully created."
+        );
+        let ert = run(&svc, &token, "show event routing tables");
+        assert_eq!(texts(&ert, "name"), ["ERT"]);
+
+        // Gateways, external agents and restricted session scopes live in a
+        // schema, so a one-part name needs a current schema.
+        for ty in ["gateway", "external agent", "restricted session scope"] {
+            assert_eq!(
+                svc.execute(&token, &format!("create {ty} g"))
+                    .unwrap_err()
+                    .error
+                    .code,
+                "090105",
+                "{ty}"
+            );
+        }
+        status(&svc, &token, "create database db");
+        status(&svc, &token, "create schema db.s");
+        status(&svc, &token, "create database other");
+        for (ty, plural) in [
+            ("gateway", "gateways"),
+            ("external agent", "external agents"),
+            ("restricted session scope", "restricted session scopes"),
+        ] {
+            status(&svc, &token, &format!("create {ty} db.s.g"));
+            let shown = run(&svc, &token, &format!("show {plural} in schema db.s"));
+            assert_eq!(texts(&shown, "name"), ["G"], "{ty}");
+            assert_eq!(texts(&shown, "database_name"), ["DB"], "{ty}");
+            assert_eq!(texts(&shown, "schema_name"), ["S"], "{ty}");
+            let elsewhere = run(
+                &svc,
+                &token,
+                &format!("show {plural} in schema other.public"),
+            );
+            assert!(elsewhere.rows.is_empty(), "{ty}");
+            status(&svc, &token, &format!("drop {ty} db.s.g"));
+        }
     }
 
     #[test]

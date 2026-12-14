@@ -152,11 +152,11 @@ pub const OBJECT_TYPES: &[ObjectType] = &[
     ObjectType { name: "DBT PROJECT", plural: Some("DBT PROJECTS"), scope: Scope::Schema, stored_as: None, signature: false, verbs: &[Verb::Alter, Verb::Drop, Verb::Show, Verb::Describe] },
     ObjectType { name: "DCM PROJECT", plural: Some("DCM PROJECTS"), scope: Scope::Schema, stored_as: None, signature: false, verbs: &[Verb::Alter, Verb::Drop, Verb::Show, Verb::Describe] },
     ObjectType { name: "DYNAMIC TABLE", plural: Some("DYNAMIC TABLES"), scope: Scope::Schema, stored_as: None, signature: false, verbs: &[Verb::Alter, Verb::Drop, Verb::Show, Verb::Describe, Verb::Undrop] },
-    ObjectType { name: "EVENT ROUTING TABLE", plural: Some("EVENT ROUTING TABLES"), scope: Scope::Schema, stored_as: None, signature: false, verbs: &[Verb::Alter, Verb::Drop, Verb::Show] },
+    ObjectType { name: "EVENT ROUTING TABLE", plural: Some("EVENT ROUTING TABLES"), scope: Scope::Account, stored_as: None, signature: false, verbs: &[Verb::Alter, Verb::Drop, Verb::Show] },
     ObjectType { name: "EVENT TABLE", plural: Some("EVENT TABLES"), scope: Scope::Schema, stored_as: None, signature: false, verbs: &[Verb::Show, Verb::Describe] },
     ObjectType { name: "EXPERIMENT", plural: Some("EXPERIMENTS"), scope: Scope::Schema, stored_as: None, signature: false, verbs: &[Verb::Alter, Verb::Drop, Verb::Show] },
     ObjectType { name: "EXTERNAL ACCESS INTEGRATION", plural: None, scope: Scope::Account, stored_as: Some("INTEGRATION"), signature: false, verbs: &[Verb::Alter] },
-    ObjectType { name: "EXTERNAL AGENT", plural: Some("EXTERNAL AGENTS"), scope: Scope::Account, stored_as: None, signature: false, verbs: &[Verb::Alter, Verb::Drop, Verb::Show, Verb::Describe] },
+    ObjectType { name: "EXTERNAL AGENT", plural: Some("EXTERNAL AGENTS"), scope: Scope::Schema, stored_as: None, signature: false, verbs: &[Verb::Alter, Verb::Drop, Verb::Show, Verb::Describe] },
     ObjectType { name: "EXTERNAL CONSUMER", plural: Some("EXTERNAL CONSUMERS"), scope: Scope::Account, stored_as: None, signature: false, verbs: &[Verb::Alter, Verb::Drop, Verb::Show, Verb::Describe] },
     ObjectType { name: "EXTERNAL FUNCTION", plural: Some("EXTERNAL FUNCTIONS"), scope: Scope::Schema, stored_as: Some("FUNCTION"), signature: true, verbs: &[Verb::Show] },
     ObjectType { name: "EXTERNAL TABLE", plural: Some("EXTERNAL TABLES"), scope: Scope::Schema, stored_as: None, signature: false, verbs: &[Verb::Alter, Verb::Drop, Verb::Show, Verb::Describe] },
@@ -165,7 +165,7 @@ pub const OBJECT_TYPES: &[ObjectType] = &[
     ObjectType { name: "FEATURE POLICY", plural: Some("FEATURE POLICIES"), scope: Scope::Schema, stored_as: None, signature: false, verbs: &[Verb::Alter, Verb::Drop, Verb::Show, Verb::Describe] },
     ObjectType { name: "FILE FORMAT", plural: Some("FILE FORMATS"), scope: Scope::Schema, stored_as: None, signature: false, verbs: &[Verb::Alter, Verb::Drop, Verb::Show, Verb::Describe] },
     ObjectType { name: "FUNCTION", plural: Some("FUNCTIONS"), scope: Scope::Schema, stored_as: None, signature: true, verbs: &[Verb::Alter, Verb::Drop, Verb::Show, Verb::Describe] },
-    ObjectType { name: "GATEWAY", plural: Some("GATEWAYS"), scope: Scope::Account, stored_as: None, signature: false, verbs: &[Verb::Alter, Verb::Drop, Verb::Show, Verb::Describe] },
+    ObjectType { name: "GATEWAY", plural: Some("GATEWAYS"), scope: Scope::Schema, stored_as: None, signature: false, verbs: &[Verb::Alter, Verb::Drop, Verb::Show, Verb::Describe] },
     ObjectType { name: "GIT REPOSITORY", plural: Some("GIT REPOSITORIES"), scope: Scope::Schema, stored_as: None, signature: false, verbs: &[Verb::Alter, Verb::Drop, Verb::Show, Verb::Describe] },
     ObjectType { name: "HTTP RULE", plural: Some("HTTP RULES"), scope: Scope::Schema, stored_as: None, signature: false, verbs: &[Verb::Alter, Verb::Drop, Verb::Show, Verb::Describe] },
     ObjectType { name: "HYBRID TABLE", plural: Some("HYBRID TABLES"), scope: Scope::Schema, stored_as: None, signature: false, verbs: &[Verb::Show] },
@@ -206,7 +206,7 @@ pub const OBJECT_TYPES: &[ObjectType] = &[
     ObjectType { name: "PROJECTION POLICY", plural: Some("PROJECTION POLICIES"), scope: Scope::Schema, stored_as: None, signature: false, verbs: &[Verb::Alter, Verb::Drop, Verb::Show, Verb::Describe] },
     ObjectType { name: "REPLICATION GROUP", plural: Some("REPLICATION GROUPS"), scope: Scope::Account, stored_as: None, signature: false, verbs: &[Verb::Alter, Verb::Drop, Verb::Show] },
     ObjectType { name: "RESOURCE MONITOR", plural: Some("RESOURCE MONITORS"), scope: Scope::Account, stored_as: None, signature: false, verbs: &[Verb::Alter, Verb::Drop, Verb::Show] },
-    ObjectType { name: "RESTRICTED SESSION SCOPE", plural: Some("RESTRICTED SESSION SCOPES"), scope: Scope::Account, stored_as: None, signature: false, verbs: &[Verb::Alter, Verb::Drop, Verb::Show, Verb::Describe] },
+    ObjectType { name: "RESTRICTED SESSION SCOPE", plural: Some("RESTRICTED SESSION SCOPES"), scope: Scope::Schema, stored_as: None, signature: false, verbs: &[Verb::Alter, Verb::Drop, Verb::Show, Verb::Describe] },
     ObjectType { name: "ROLE", plural: Some("ROLES"), scope: Scope::Account, stored_as: None, signature: false, verbs: &[Verb::Alter, Verb::Drop, Verb::Show] },
     ObjectType { name: "ROW ACCESS POLICY", plural: Some("ROW ACCESS POLICIES"), scope: Scope::Schema, stored_as: None, signature: false, verbs: &[Verb::Alter, Verb::Drop, Verb::Show, Verb::Describe] },
     ObjectType { name: "SECRET", plural: Some("SECRETS"), scope: Scope::Schema, stored_as: None, signature: false, verbs: &[Verb::Alter, Verb::Drop, Verb::Show, Verb::Describe] },
@@ -227,6 +227,8 @@ pub const OBJECT_TYPES: &[ObjectType] = &[
     ObjectType { name: "TASK GRAPH", plural: Some("TASK GRAPHS"), scope: Scope::Schema, stored_as: None, signature: false, verbs: &[Verb::Alter, Verb::Drop, Verb::Show, Verb::Describe] },
     ObjectType { name: "TYPE", plural: Some("TYPES"), scope: Scope::Schema, stored_as: None, signature: false, verbs: &[Verb::Alter, Verb::Drop, Verb::Show, Verb::Describe, Verb::Undrop] },
     ObjectType { name: "USER", plural: Some("USERS"), scope: Scope::Account, stored_as: None, signature: false, verbs: &[Verb::Alter, Verb::Drop, Verb::Show, Verb::Describe] },
+    // In Snowflake `SHOW VARIABLES` lists session variables, not these objects
+    // (#98); see docs/internals/generic-objects.md.
     ObjectType { name: "VARIABLE", plural: Some("VARIABLES"), scope: Scope::Schema, stored_as: None, signature: false, verbs: &[Verb::Alter, Verb::Drop, Verb::Show, Verb::Describe, Verb::Undrop] },
     ObjectType { name: "VIEW", plural: Some("VIEWS"), scope: Scope::Schema, stored_as: None, signature: false, verbs: &[Verb::Alter, Verb::Drop, Verb::Show, Verb::Describe] },
     ObjectType { name: "WAREHOUSE", plural: Some("WAREHOUSES"), scope: Scope::Account, stored_as: None, signature: false, verbs: &[Verb::Alter, Verb::Drop, Verb::Show, Verb::Describe] },
@@ -300,6 +302,25 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Scopes that differed from snowmock's first guess, as recorded on a
+    /// real account (#98): `SHOW <plural> IN SCHEMA` is accepted and lists
+    /// database and schema names for the schema-level types, while event
+    /// routing tables accept only a plain `SHOW`.
+    #[test]
+    fn scopes_recorded_from_snowflake() {
+        let scope = |name: &str| {
+            OBJECT_TYPES
+                .iter()
+                .find(|t| t.name == name)
+                .unwrap_or_else(|| panic!("{name}"))
+                .scope
+        };
+        for name in ["GATEWAY", "EXTERNAL AGENT", "RESTRICTED SESSION SCOPE"] {
+            assert_eq!(scope(name), Scope::Schema, "{name}");
+        }
+        assert_eq!(scope("EVENT ROUTING TABLE"), Scope::Account);
     }
 
     #[test]
