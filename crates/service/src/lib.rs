@@ -587,8 +587,13 @@ fn const_select(
     let mut columns = Vec::with_capacity(items.len());
     let mut row = Vec::with_capacity(items.len());
     for item in items {
-        let (value, bound_type) = match item.expr {
+        // Boolean literals are nullable on the wire, as on Snowflake; a bare
+        // NULL literal is a zero-length VARCHAR.
+        let literal_nullable = matches!(item.expr, ConstExpr::Literal(Value::Boolean(_)));
+        let (value, known_type) = match item.expr {
+            ConstExpr::Literal(Value::Null) => (Value::Null, Some(SfType::Varchar { length: 0 })),
             ConstExpr::Literal(v) => (v, None),
+            ConstExpr::Typed { value, ty } => (value, Some(ty)),
             ConstExpr::Context(f) => (context_value(s, f), None),
             ConstExpr::Bind {
                 position,
@@ -602,13 +607,13 @@ fn const_select(
                 (None, Mode::Describe) => (Value::Null, Some(SfType::TEXT)),
             },
         };
-        let ty = bound_type
+        let ty = known_type
             .or_else(|| value.literal_type())
             .unwrap_or(SfType::TEXT);
         columns.push(Column {
             name: item.name,
             ty,
-            nullable: matches!(value, Value::Null),
+            nullable: literal_nullable || matches!(value, Value::Null),
         });
         row.push(value);
     }
@@ -1623,6 +1628,114 @@ mod tests {
             }]]
         );
         assert_eq!(out.kind, StatementKind::Select);
+    }
+
+    #[test]
+    fn literal_edge_cases_are_typed_like_snowflake() {
+        // Recorded from Snowflake (#93).
+        let svc = service();
+        let token = login(&svc).session_token;
+        let out = svc
+            .execute(&token, "select +5, -(2.50), 1e38, 1e400, ''")
+            .unwrap();
+        let columns: Vec<(&str, SfType, bool)> = out
+            .columns
+            .iter()
+            .map(|c| (c.name.as_str(), c.ty, c.nullable))
+            .collect();
+        assert_eq!(
+            columns,
+            [
+                (
+                    "+5",
+                    SfType::Number {
+                        precision: 2,
+                        scale: 0
+                    },
+                    false
+                ),
+                (
+                    "-(2.50)",
+                    SfType::Number {
+                        precision: 2,
+                        scale: 1
+                    },
+                    false
+                ),
+                ("1E38", SfType::Float, false),
+                ("1E400", SfType::Float, false),
+                ("''", SfType::Varchar { length: 1 }, false),
+            ]
+        );
+        assert_eq!(out.rows[0][3], Value::Float(f64::INFINITY));
+        let err = svc
+            .execute(&token, "select 123456789012345678901234567890123456789")
+            .unwrap_err()
+            .error;
+        assert_eq!(
+            (err.code.as_str(), err.sqlstate.as_str()),
+            ("001067", "42601")
+        );
+    }
+
+    #[test]
+    fn literals_are_typed_like_snowflake() {
+        // Recorded from Snowflake (#93).
+        let svc = service();
+        let token = login(&svc).session_token;
+        let out = svc
+            .execute(&token, "select 1, -2.50, 'ab', true, null, 1.5e3, false")
+            .unwrap();
+        let names: Vec<&str> = out.columns.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["1", "-2.50", "'AB'", "TRUE", "NULL", "1.5E3", "FALSE"]
+        );
+        let types: Vec<SfType> = out.columns.iter().map(|c| c.ty).collect();
+        assert_eq!(
+            types,
+            [
+                SfType::Number {
+                    precision: 1,
+                    scale: 0
+                },
+                SfType::Number {
+                    precision: 2,
+                    scale: 1
+                },
+                SfType::Varchar { length: 2 },
+                SfType::Boolean,
+                SfType::Varchar { length: 0 },
+                SfType::Number {
+                    precision: 4,
+                    scale: 0
+                },
+                SfType::Boolean,
+            ]
+        );
+        let nullable: Vec<bool> = out.columns.iter().map(|c| c.nullable).collect();
+        assert_eq!(nullable, [false, false, false, true, true, false, true]);
+        assert_eq!(
+            out.rows[0],
+            vec![
+                Value::Number {
+                    unscaled: 1,
+                    scale: 0
+                },
+                Value::Number {
+                    unscaled: -25,
+                    scale: 1
+                },
+                Value::text("ab"),
+                Value::Boolean(true),
+                Value::Null,
+                Value::Number {
+                    unscaled: 1500,
+                    scale: 0
+                },
+                Value::Boolean(false),
+            ]
+        );
     }
 
     #[test]

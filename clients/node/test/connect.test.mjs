@@ -44,9 +44,10 @@ describe("literal values", () => {
     );
     expect(rows).toEqual([{ I: 42, D: 12.5, N: -0.005, F: 1000, T: true, FF: false, S: "héllo", Z: null }]);
     const types = Object.fromEntries(statement.getColumns().map((c) => [c.getName(), c.getType()]));
-    expect(types).toMatchObject({ I: "fixed", D: "fixed", F: "real", T: "boolean", S: "text" });
+    // A numeric literal is typed by its value: 12.50 is NUMBER(2,1), 1e3 is NUMBER(4,0).
+    expect(types).toMatchObject({ I: "fixed", D: "fixed", F: "fixed", T: "boolean", S: "text" });
     const scales = Object.fromEntries(statement.getColumns().map((c) => [c.getName(), c.getScale()]));
-    expect(scales).toMatchObject({ I: 0, D: 2, N: 3 });
+    expect(scales).toMatchObject({ I: 0, D: 1, N: 3, F: 0 });
   });
 
   it("names unaliased columns after the upper-cased expression", async () => {
