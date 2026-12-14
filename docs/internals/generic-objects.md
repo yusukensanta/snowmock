@@ -45,7 +45,8 @@ These are L1 differences: the object is accepted and stored, and has no runtime 
   - `ZEROCOPY CONNECTOR` stays account-level. Snowflake accepts `SHOW ZEROCOPY CONNECTORS IN SCHEMA`, but its output has no database or schema columns.
   - `APPLICATION ROLE` stays database-level. In Snowflake these roles belong to an application and are listed with `IN APPLICATION`, which snowmock does not support.
   - `ORGANIZATION USER` stays account-level. The probe account could not run its `SHOW`.
-- Snowflake accepts only a plain `SHOW EVENT ROUTING TABLES` (`IN ACCOUNT` fails with `000904`). snowmock also accepts the `IN` forms and ignores them, as it does for other account-level types.
+- `SHOW EVENT ROUTING TABLES` takes no `IN` clause (the type's `show_in` is false). As recorded on a real account (#115), every `IN` form fails with `000904` naming `TOK_IN` at the token after `IN`, and a bare trailing `IN` is a `001003` syntax error. One recorded exception isn't copied: for `IN APPLICATION <name>` Snowflake reports line 0, position 0. Other account-level types still accept the `IN` forms and ignore them.
+- Two more recorded differences for `SHOW EVENT ROUTING TABLES` are not modelled yet: Snowflake rejects `STARTS WITH` (`000904`, `TOK_STARTS_WITH`), and it reads `LIMIT 5` as an object name (`002003`). snowmock applies both as filters.
 - `SHOW VARIABLES` lists snowmock's stored `VARIABLE` objects. In Snowflake it lists the session's `SET` variables, with different columns (recorded in #36). snowmock has no session variables yet. The command reference lists `VARIABLE` objects with a separate `SHOW SCHEMA VARIABLES` command, which snowmock does not parse; that has not been probed.
 - `CREATE OR ALTER`, `IDENTIFIER(...)` names, and `WITH TAG (...)` are not handled specially. `WITH TAG` ends up in the definition.
 

@@ -123,6 +123,19 @@ impl<'a> Cursor<'a> {
         }
     }
 
+    /// Where the next token starts, as Snowflake reports it in errors:
+    /// 1-based line and 0-based column of the statement text.
+    fn location(&self) -> (usize, usize) {
+        let end = self.idx.get(self.pos).copied().unwrap_or(self.all.len());
+        let before: String = self.all[..end].iter().map(ToString::to_string).collect();
+        let line = before.matches('\n').count() + 1;
+        let column = before
+            .rsplit('\n')
+            .next()
+            .map_or(0, |last| last.chars().count());
+        (line, column)
+    }
+
     /// Consumes `words` if they come next.
     fn eat(&mut self, words: &[&str]) -> bool {
         let matches = words
@@ -588,6 +601,28 @@ fn show(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
         let mut scope = ShowScope::Default;
         if c.eat(&["LIKE"]) {
             filter.like = Some(string_lit(c)?);
+        }
+        if !ty.show_in && c.word_at(0).as_deref() == Some("IN") {
+            // Recorded (#115): Snowflake's parser has no IN clause for this
+            // type. It names IN but points at the token after it.
+            c.pos += 1;
+            let (line, position) = c.location();
+            if c.done() {
+                return Err(SfError::new(
+                    "001003",
+                    "42000",
+                    format!(
+                        "SQL compilation error:\nsyntax error line {line} at position {position} unexpected '<EOF>'."
+                    ),
+                ));
+            }
+            return Err(SfError::new(
+                "000904",
+                "42000",
+                format!(
+                    "SQL compilation error: error line {line} at position {position}\ninvalid identifier 'TOK_IN'"
+                ),
+            ));
         }
         if c.eat(&["IN"]) {
             scope = if c.eat(&["ACCOUNT"]) {
