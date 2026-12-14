@@ -321,8 +321,9 @@ pub fn show_schemas(
                 Value::Null,
                 Value::Null,
                 Value::Null,
-                // is_nested
-                yn(false),
+                // is_nested: snowmock has no nested schemas. Snowflake renders
+                // this as true/false text, not Y/N.
+                Value::text("false"),
             ]
         })
         .collect();

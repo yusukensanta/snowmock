@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.10.2](https://github.com/yusukensanta/snowmock/compare/v0.10.1...v0.10.2) (2026-12-14)
+
+
+### Bug Fixes
+
+* **registry:** SHOW/DESCRIBE columns recorded from Snowflake ([#117](https://github.com/yusukensanta/snowmock/issues/117)) ([98a5590](https://github.com/yusukensanta/snowmock/commit/98a5590a7a4a3dcf5da058012fe825044c234a72)), closes [#97](https://github.com/yusukensanta/snowmock/issues/97)
+
 ## [0.10.1](https://github.com/yusukensanta/snowmock/compare/v0.10.0...v0.10.1) (2026-12-14)
 
 

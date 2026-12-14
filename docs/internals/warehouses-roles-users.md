@@ -38,9 +38,9 @@ These three types build on the generic object store ([generic-objects.md](generi
   - The logged-in user does not appear in `SHOW USERS`.
 - `USE WAREHOUSE` / `USE ROLE` do not check that the object exists.
 - The last-login, expiry and lock columns are always NULL. The MFA and PAT flags are `false`.
+- `SHOW USERS` `allowed_interfaces` is the `ALLOWED_INTERFACES` property, upper-cased in brackets: `[ALL]` by default (recorded). A lowercase value is upper-cased (`streamlit` shows as `[STREAMLIT]`, recorded). A list renders as `[A, B]`, the form Snowflake uses in its `001422` error message. Only `ALL` and `STREAMLIT` were accepted when recorded, and `ALL` can't be combined, so no list display could be recorded.
 - Columns for features snowmock doesn't model show fixed values, chosen by snowmock rather than recorded:
   - `SHOW WAREHOUSES`: `query_throughput_multiplier`, `max_query_performance_level` and `disabled_reasons` are NULL. The Terraform provider reads all three as nullable.
-  - `SHOW USERS`: `allowed_interfaces` is NULL; the `ALLOWED_INTERFACES` property isn't shown.
   - `SHOW ROLES`: `is_from_organization_user_group` is `N` (no organization users).
 - `DESCRIBE USER` leaves `description` empty (not NULL, which Go drivers can't scan), so no documentation text is copied. Its column names (`property`, `value`, `default`, `description`) match the recorded output, which follows the docs' example rather than the Output section.
 - Unknown properties are kept but not validated, so new Snowflake parameters don't break existing scripts.
