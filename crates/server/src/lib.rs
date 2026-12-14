@@ -427,6 +427,63 @@ mod tests {
         assert_eq!(row("NOT_A_PARAMETER_XYZ"), Value::Null);
     }
 
+    /// Recorded on a real account (2026-12-14, #121): only `true` (any case,
+    /// or JSON `true`) is a true boolean, anything else is false; whole numbers
+    /// are normalised, and JSON null is dropped.
+    #[tokio::test]
+    async fn login_parameters_are_parsed_as_snowflake_does() {
+        let app = app();
+        let res = call(
+            &app,
+            "/session/v1/login-request?requestId=1",
+            None,
+            Some(json!({"data": {
+                "LOGIN_NAME": "alice", "PASSWORD": "x",
+                "SESSION_PARAMETERS": {
+                    "ABORT_DETACHED_QUERY": "1",
+                    "TIMESTAMP_DAY_IS_ALWAYS_24H": "TRUE",
+                    "STRICT_JSON_OUTPUT": true,
+                    "USE_CACHED_RESULT": 1,
+                    "STATEMENT_TIMEOUT_IN_SECONDS": "+7",
+                    "LOCK_TIMEOUT": null
+                }
+            }})),
+        )
+        .await;
+        assert_eq!(res["success"], true, "{res}");
+        let token = res["data"]["token"].as_str().unwrap().to_string();
+        let res = sql(&app, &token, "show parameters in session").await;
+        let row = |key: &str| -> Value {
+            res["data"]["rowset"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r[0] == key)
+                .map_or(Value::Null, |r| json!([r[1], r[2], r[3]]))
+        };
+        assert_eq!(
+            row("ABORT_DETACHED_QUERY"),
+            json!(["false", "false", "SESSION"])
+        );
+        assert_eq!(
+            row("TIMESTAMP_DAY_IS_ALWAYS_24H"),
+            json!(["true", "false", "SESSION"])
+        );
+        assert_eq!(
+            row("STRICT_JSON_OUTPUT"),
+            json!(["true", "false", "SESSION"])
+        );
+        assert_eq!(
+            row("USE_CACHED_RESULT"),
+            json!(["false", "true", "SESSION"])
+        );
+        assert_eq!(
+            row("STATEMENT_TIMEOUT_IN_SECONDS"),
+            json!(["7", "172800", "SESSION"])
+        );
+        assert_eq!(row("LOCK_TIMEOUT"), json!(["43200", "43200", ""]));
+    }
+
     #[tokio::test]
     async fn statement_type_ids_match_recorded_snowflake_traffic() {
         // Ids recorded from Snowflake with the Python connector 5.4.0 (#99).
