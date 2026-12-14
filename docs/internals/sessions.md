@@ -29,7 +29,7 @@ References: [Context functions](https://docs.snowflake.com/en/sql-reference/func
   - A placeholder without a bind fails with `002049`.
   - The response's `numberOfBinds` is the number of positions the statement uses, not the number of binds sent.
 - **Describe-only requests.** A request with `describeOnly: true` asks for a statement's result shape without running it. Drivers send one to prepare a statement: the Python connector before every qmark `executemany`, and JDBC and ODBC for prepared statements. `Service::describe` handles it.
-  - The reply has the columns, no rows, `numberOfBinds`, and `arrayBindSupported`. `arrayBindSupported` is true only for `INSERT ... VALUES` with one row, which tells the driver it may send every row in one array-bound request instead of one request per row.
+  - The reply has the columns, no rows, `numberOfBinds`, `arrayBindSupported`, and the statement's own `statementTypeId` (see [catalog.md](catalog.md)). `arrayBindSupported` is true only for `INSERT ... VALUES` with one row, which tells the driver it may send every row in one array-bound request instead of one request per row.
   - Nothing changes:
     - Reads (SHOW, DESCRIBE) run, and their rows are dropped.
     - Queries are planned by the engine but not executed, so no partition is read.

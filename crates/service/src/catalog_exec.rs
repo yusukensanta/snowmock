@@ -20,14 +20,13 @@ use snowmock_sql::{
     Compiled, DropKind, ObjName, ObjectAlter, ParamScope, ShowScope, TableChange, UseTarget,
 };
 
-use crate::{Column, SessionContext, StatementKind};
+use crate::{Column, SessionContext};
 
 /// Every database gets this schema when it is created.
 const PUBLIC: &str = "PUBLIC";
 
 /// What a catalog statement produced.
 pub(crate) struct Output {
-    pub kind: StatementKind,
     pub columns: Vec<Column>,
     pub rows: Vec<Vec<Value>>,
     /// Partition pruning, for statements that read tables.
@@ -38,7 +37,6 @@ impl Output {
     /// A DDL result: one `status` column with one row.
     fn status(message: impl Into<String>) -> Self {
         Self {
-            kind: StatementKind::Ddl,
             columns: vec![Column {
                 name: "status".to_string(),
                 ty: SfType::TEXT,
@@ -51,7 +49,6 @@ impl Output {
 
     fn show(result: ShowResult) -> Self {
         Self {
-            kind: StatementKind::Select,
             columns: result.columns.iter().map(column).collect(),
             rows: result.rows,
             scan: None,

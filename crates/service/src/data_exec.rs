@@ -12,7 +12,7 @@ use snowmock_exec::{ColumnSpec, ScanStats, TableInput};
 use snowmock_sql::{BindLiteral, ObjName, SqlQuery, engine_expr};
 
 use crate::catalog_exec::{CatalogExec, Output};
-use crate::{Bind, Column, StatementKind};
+use crate::{Bind, Column};
 
 /// Snowflake's error for a placeholder without a bind.
 pub(crate) fn missing_bind(placeholder: &str) -> SfError {
@@ -185,7 +185,6 @@ impl CatalogExec<'_> {
         let (target, _) = self.table_input(table, "INSERT")?;
         insert_positions(&target, columns)?;
         Ok(Output {
-            kind: StatementKind::Insert,
             columns: vec![rows_inserted_column()],
             rows: Vec::new(),
             scan: None,
@@ -257,7 +256,6 @@ impl CatalogExec<'_> {
             }
         })?;
         Ok(Output {
-            kind: StatementKind::Insert,
             columns: vec![rows_inserted_column()],
             rows: vec![vec![Value::Number {
                 unscaled: i128::from(inserted.rows),
@@ -276,7 +274,6 @@ fn select_output(
     scan: Option<ScanStats>,
 ) -> Output {
     Output {
-        kind: StatementKind::Select,
         columns: columns
             .into_iter()
             .map(|(name, ty)| Column {

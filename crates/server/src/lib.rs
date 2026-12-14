@@ -350,7 +350,7 @@ mod tests {
         let app = app();
         let token = login(&app).await;
         let res = sql(&app, &token, "create database analytics").await;
-        assert_eq!(res["data"]["statementTypeId"], 0x6000);
+        assert_eq!(res["data"]["statementTypeId"], 0x6100);
         assert_eq!(res["data"]["rowtype"][0]["name"], "status");
         assert_eq!(
             res["data"]["rowset"],
@@ -360,7 +360,7 @@ mod tests {
         assert_eq!(res["data"]["finalSchemaName"], "PUBLIC");
 
         let res = sql(&app, &token, "show databases").await;
-        assert_eq!(res["data"]["statementTypeId"], 0x1000);
+        assert_eq!(res["data"]["statementTypeId"], 0x4400);
         assert_eq!(res["data"]["rowtype"][0]["name"], "created_on");
         assert_eq!(res["data"]["rowtype"][0]["type"], "timestamp_ltz");
         assert_eq!(res["data"]["rowtype"][0]["scale"], 3);
@@ -425,6 +425,78 @@ mod tests {
         assert_eq!(row("LOCK_TIMEOUT"), json!(["43200", "43200", ""]));
         assert_eq!(row("NETWORK_POLICY"), Value::Null);
         assert_eq!(row("NOT_A_PARAMETER_XYZ"), Value::Null);
+    }
+
+    #[tokio::test]
+    async fn statement_type_ids_match_recorded_snowflake_traffic() {
+        // Ids recorded from Snowflake with the Python connector 5.4.0 (#99).
+        let app = app();
+        let token = login(&app).await;
+        for (text, id) in [
+            ("select 1", 0x1000),
+            ("create database d", 0x6100),
+            ("create table t (id int)", 0x6101),
+            ("alter table t add column note varchar", 0x6202),
+            ("show tables", 0x4400),
+            ("show databases", 0x4400),
+            ("describe table t", 0x4500),
+            ("use database d", 0x4300),
+            ("use schema d.public", 0x4300),
+            ("commit", 0x5100),
+            ("drop table t", 0x6300),
+            ("drop database d", 0x6300),
+        ] {
+            let res = sql(&app, &token, text).await;
+            assert_eq!(res["data"]["statementTypeId"], id, "{text}: {res}");
+        }
+    }
+
+    #[tokio::test]
+    async fn unrecorded_statement_kinds_report_a_family_or_shared_value() {
+        // Not recorded (#99); the choices are listed in docs/internals/catalog.md.
+        let app = app();
+        let token = login(&app).await;
+        for (text, id) in [
+            ("create database d", 0x6100),
+            ("create schema s", 0x6000),
+            ("create warehouse w", 0x6000),
+            ("create table t (id int)", 0x6101),
+            ("insert into t values (1)", 0x3100),
+            ("alter table t rename to t2", 0x6000),
+            ("alter warehouse w set comment = 'x'", 0x6000),
+            ("show schemas", 0x4400),
+            ("describe warehouse w", 0x4500),
+            ("use warehouse w", 0x4300),
+            ("rollback", 0x5000),
+            ("drop schema s", 0x6300),
+            ("drop warehouse w", 0x6300),
+        ] {
+            let res = sql(&app, &token, text).await;
+            assert_eq!(res["data"]["statementTypeId"], id, "{text}: {res}");
+        }
+    }
+
+    #[tokio::test]
+    async fn describe_only_reports_the_statement_type_id_of_the_statement() {
+        let app = app();
+        let token = login(&app).await;
+        sql(&app, &token, "create database d").await;
+        sql(&app, &token, "create table t (id int)").await;
+        for (text, id) in [
+            ("drop table t", 0x6300),
+            ("show tables", 0x4400),
+            ("describe table t", 0x4500),
+            ("use database d", 0x4300),
+        ] {
+            let res = call(
+                &app,
+                "/queries/v1/query-request",
+                Some(&token),
+                Some(json!({"sqlText": text, "describeOnly": true})),
+            )
+            .await;
+            assert_eq!(res["data"]["statementTypeId"], id, "{text}: {res}");
+        }
     }
 
     #[tokio::test]
