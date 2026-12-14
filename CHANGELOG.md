@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.10.1](https://github.com/yusukensanta/snowmock/compare/v0.10.0...v0.10.1) (2026-12-14)
+
+
+### Bug Fixes
+
+* **catalog:** object scopes recorded from Snowflake ([#110](https://github.com/yusukensanta/snowmock/issues/110)) ([9573c69](https://github.com/yusukensanta/snowmock/commit/9573c69b4526fa88423996cb23acb6b15efbcd54)), closes [#98](https://github.com/yusukensanta/snowmock/issues/98)
+* **server:** report Snowflake's statementTypeId per statement kind ([#111](https://github.com/yusukensanta/snowmock/issues/111)) ([85dc474](https://github.com/yusukensanta/snowmock/commit/85dc474901043a989936a8a37e5767c6b21b582b)), closes [#99](https://github.com/yusukensanta/snowmock/issues/99)
+* **sql:** type numeric literals by value as Snowflake does ([#108](https://github.com/yusukensanta/snowmock/issues/108)) ([535ba7c](https://github.com/yusukensanta/snowmock/commit/535ba7c58fbd28ee4ed822ff30aba9daccdaf574)), closes [#93](https://github.com/yusukensanta/snowmock/issues/93)
+
 ## [0.10.0](https://github.com/yusukensanta/snowmock/compare/v0.9.0...v0.10.0) (2026-12-13)
 
 
