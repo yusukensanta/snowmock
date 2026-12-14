@@ -270,21 +270,96 @@ pub(crate) fn invalid_value(key: &str, shown: &str) -> SfError {
 }
 
 /// Validates and normalises known parameters in a property map (booleans to
-/// `true`/`false`, numbers checked, `TIMEZONE` a time zone name). Unknown keys
-/// are left alone.
+/// `true`/`false`, numbers checked, then each parameter's own rules, see
+/// [`check`]). Unknown keys are left alone.
 ///
 /// # Errors
-/// `001008` for a value of the wrong type, as Snowflake reports it (#118).
+/// `001008` for a value of the wrong type or one a parameter does not allow,
+/// `001817` for a statement timeout out of range, as Snowflake reports them
+/// (#118, #102).
 pub fn normalize(props: &mut BTreeMap<String, String>) -> SfResult<()> {
     for (key, value) in props.iter_mut() {
         let Some(param) = find(key) else { continue };
-        if param.name == "TIMEZONE" && !is_time_zone(value) {
-            // A string parameter: Snowflake prints the value without quotes.
-            return Err(invalid_value(key, value));
+        if param.ty != ParamType::String {
+            *value =
+                normalized(param, value).ok_or_else(|| invalid_value(key, &as_written(value)))?;
         }
-        *value = normalized(param, value).ok_or_else(|| invalid_value(key, &as_written(value)))?;
+        check(param, value)?;
     }
     Ok(())
+}
+
+/// The longest `QUERY_TAG`, in characters (recorded, #102).
+const MAX_QUERY_TAG: usize = 2000;
+
+/// Inclusive ranges for numeric parameters (recorded, #102: the first value
+/// outside each bound fails). `i64::MAX` marks an upper bound not recorded.
+const RANGES: &[(&str, i64, i64)] = &[
+    ("CLIENT_PREFETCH_THREADS", 1, 10),
+    ("CLIENT_RESULT_CHUNK_SIZE", 16, 160),
+    ("CLIENT_SESSION_KEEP_ALIVE_HEARTBEAT_FREQUENCY", 900, 3600),
+    ("MAX_CONCURRENCY_LEVEL", 0, i64::MAX),
+    ("STATEMENT_QUEUED_TIMEOUT_IN_SECONDS", 0, i64::MAX),
+    ("STATEMENT_TIMEOUT_IN_SECONDS", 0, 604_800),
+    ("TWO_DIGIT_CENTURY_START", 1900, 2100),
+    ("WEEK_OF_YEAR_POLICY", 0, 1),
+    ("WEEK_START", 0, 7),
+];
+
+/// Checks a value that already fits the parameter's type against the
+/// parameter's own rules: a time zone name, a length, a numeric range.
+///
+/// # Errors
+/// `001008` (SQLSTATE `22023`) with the value echoed, numbers with grouping
+/// commas (`[1,000]`); `001817` (`42601`) for `STATEMENT_TIMEOUT_IN_SECONDS`,
+/// whose message names the range.
+pub fn check(param: &Parameter, value: &str) -> SfResult<()> {
+    let name = param.name;
+    let allowed = match name {
+        "TIMEZONE" => is_time_zone(value),
+        "QUERY_TAG" => value.chars().count() <= MAX_QUERY_TAG,
+        _ => true,
+    };
+    if !allowed {
+        // A string parameter: Snowflake prints the value without quotes.
+        return Err(invalid_value(name, value));
+    }
+    let Some(&(_, min, max)) = RANGES.iter().find(|(n, _, _)| *n == name) else {
+        return Ok(());
+    };
+    let Ok(n) = value.parse::<i64>() else {
+        return Ok(());
+    };
+    if (min..=max).contains(&n) {
+        return Ok(());
+    }
+    if name == "STATEMENT_TIMEOUT_IN_SECONDS" {
+        return Err(SfError::new(
+            "001817",
+            "42601",
+            format!(
+                "SQL compilation error: \nparameter value out of range: {}. Must be between {} and {}.",
+                grouped(n),
+                grouped(min),
+                grouped(max)
+            ),
+        ));
+    }
+    Err(invalid_value(name, &grouped(n)))
+}
+
+/// `n` with a comma between groups of three digits, as Snowflake prints
+/// numbers in parameter errors (`604,800`).
+pub(crate) fn grouped(n: i64) -> String {
+    let digits = n.unsigned_abs().to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    if n < 0 { format!("-{out}") } else { out }
 }
 
 /// Whether `name` is a time zone Snowflake accepts: a name from the tz
@@ -305,16 +380,21 @@ fn is_time_zone(name: &str) -> bool {
 /// Login parses values more loosely than DDL ([`normalize`]), as recorded on
 /// Snowflake (#121): a boolean is true only for `true` in any case and false
 /// for any other value, and a number may carry a sign or leading zeros
-/// (`+7` and `007` are stored as `7`). Values are only checked against their
-/// type, not against a parameter's own rules (a valid time zone, a range),
-/// which on Snowflake fail the login.
-#[must_use]
-pub fn session_values<K, V>(sent: impl IntoIterator<Item = (K, V)>) -> BTreeMap<String, String>
+/// (`+7` and `007` are stored as `7`).
+///
+/// # Errors
+/// A value that fits its type but breaks the parameter's own rules ([`check`])
+/// fails the whole login, with the code [`check`] gives and SQLSTATE `08001`
+/// (recorded, #102).
+pub fn session_values<K, V>(
+    sent: impl IntoIterator<Item = (K, V)>,
+) -> SfResult<BTreeMap<String, String>>
 where
     K: AsRef<str>,
     V: AsRef<str>,
 {
-    sent.into_iter()
+    let values: BTreeMap<String, String> = sent
+        .into_iter()
         .filter_map(|(name, value)| {
             let param = find(&name.as_ref().to_ascii_uppercase())?;
             if !ParamLevel::Session.applies(param) {
@@ -328,7 +408,13 @@ where
             };
             Some((param.name.to_string(), value))
         })
-        .collect()
+        .collect();
+    for (name, value) in &values {
+        if let Some(param) = find(name) {
+            check(param, value).map_err(|e| SfError::new(e.code, "08001", e.message))?;
+        }
+    }
+    Ok(values)
 }
 
 #[cfg(test)]
@@ -476,7 +562,7 @@ mod tests {
             ("CLIENT_RESULT_CHUNK_SIZE", "2.5"),
             ("NETWORK_POLICY", "p"),
         ];
-        let values = session_values(sent);
+        let values = session_values(sent).unwrap();
         let expected: BTreeMap<String, String> = [
             ("AUTOCOMMIT", "false"),
             ("CLIENT_PREFETCH_THREADS", "7"),
@@ -519,7 +605,7 @@ mod tests {
     #[test]
     fn session_values_store_only_true_as_a_true_boolean() {
         for sent in ["true", "TRUE", "True"] {
-            let values = session_values([("ABORT_DETACHED_QUERY", sent)]);
+            let values = session_values([("ABORT_DETACHED_QUERY", sent)]).unwrap();
             assert_eq!(values["ABORT_DETACHED_QUERY"], "true", "{sent}");
         }
     }
@@ -527,7 +613,7 @@ mod tests {
     #[test]
     fn session_values_store_any_other_boolean_as_false() {
         for sent in ["1", "yes", "on", "abc", "0", "false", "No"] {
-            let values = session_values([("ABORT_DETACHED_QUERY", sent)]);
+            let values = session_values([("ABORT_DETACHED_QUERY", sent)]).unwrap();
             assert_eq!(values["ABORT_DETACHED_QUERY"], "false", "{sent:?}");
         }
         // DDL stays strict: only true/false.
@@ -538,11 +624,11 @@ mod tests {
     #[test]
     fn session_values_normalise_whole_numbers() {
         for (sent, stored) in [("+7", "7"), ("007", "7"), ("7", "7")] {
-            let values = session_values([("STATEMENT_TIMEOUT_IN_SECONDS", sent)]);
+            let values = session_values([("STATEMENT_TIMEOUT_IN_SECONDS", sent)]).unwrap();
             assert_eq!(values["STATEMENT_TIMEOUT_IN_SECONDS"], stored, "{sent}");
         }
         for sent in ["7.0", " 7", "abc"] {
-            let values = session_values([("STATEMENT_TIMEOUT_IN_SECONDS", sent)]);
+            let values = session_values([("STATEMENT_TIMEOUT_IN_SECONDS", sent)]).unwrap();
             assert_eq!(values, BTreeMap::new(), "{sent:?}");
         }
         // DDL keeps the number as written.
@@ -554,20 +640,24 @@ mod tests {
 
     #[test]
     fn session_values_keep_the_later_of_two_spellings() {
-        let values = session_values([("TIMEZONE", "Asia/Tokyo"), ("timezone", "Europe/Paris")]);
+        let values =
+            session_values([("TIMEZONE", "Asia/Tokyo"), ("timezone", "Europe/Paris")]).unwrap();
         assert_eq!(values["TIMEZONE"], "Europe/Paris");
-        let values = session_values([("timezone", "Europe/Paris"), ("TIMEZONE", "Asia/Tokyo")]);
+        let values =
+            session_values([("timezone", "Europe/Paris"), ("TIMEZONE", "Asia/Tokyo")]).unwrap();
         assert_eq!(values["TIMEZONE"], "Asia/Tokyo");
         // A wrongly typed later value is dropped, so the earlier one stays.
         let values = session_values([
             ("CLIENT_PREFETCH_THREADS", "7"),
             ("client_prefetch_threads", "abc"),
-        ]);
+        ])
+        .unwrap();
         assert_eq!(values["CLIENT_PREFETCH_THREADS"], "7");
         let values = session_values([
             ("statement_timeout_in_seconds", "7"),
             ("STATEMENT_TIMEOUT_IN_SECONDS", "abc"),
-        ]);
+        ])
+        .unwrap();
         assert_eq!(values["STATEMENT_TIMEOUT_IN_SECONDS"], "7");
     }
 
@@ -647,6 +737,157 @@ mod tests {
                 err.message,
                 format!("SQL compilation error:\ninvalid value [{bad}] for parameter 'TIMEZONE'")
             );
+        }
+    }
+
+    // Recorded on a real account (#102), at login and with `ALTER USER … SET`:
+    // (parameter, value, value as the message echoes it).
+    const RULE_FAILURES: &[(&str, &str, &str)] = &[
+        ("TIMEZONE", "Not/AZone", "Not/AZone"),
+        ("TIMEZONE", "5", "5"),
+        ("TIMEZONE", "utc", "utc"),
+        ("CLIENT_PREFETCH_THREADS", "0", "0"),
+        ("CLIENT_PREFETCH_THREADS", "-3", "-3"),
+        ("CLIENT_PREFETCH_THREADS", "11", "11"),
+        ("CLIENT_PREFETCH_THREADS", "1000", "1,000"),
+        ("STATEMENT_QUEUED_TIMEOUT_IN_SECONDS", "-1", "-1"),
+        (
+            "CLIENT_SESSION_KEEP_ALIVE_HEARTBEAT_FREQUENCY",
+            "899",
+            "899",
+        ),
+        (
+            "CLIENT_SESSION_KEEP_ALIVE_HEARTBEAT_FREQUENCY",
+            "3601",
+            "3,601",
+        ),
+        (
+            "CLIENT_SESSION_KEEP_ALIVE_HEARTBEAT_FREQUENCY",
+            "99999",
+            "99,999",
+        ),
+        ("CLIENT_RESULT_CHUNK_SIZE", "15", "15"),
+        ("CLIENT_RESULT_CHUNK_SIZE", "161", "161"),
+        ("CLIENT_RESULT_CHUNK_SIZE", "1000", "1,000"),
+        ("WEEK_START", "-1", "-1"),
+        ("WEEK_START", "8", "8"),
+        ("WEEK_OF_YEAR_POLICY", "-1", "-1"),
+        ("WEEK_OF_YEAR_POLICY", "2", "2"),
+        ("TWO_DIGIT_CENTURY_START", "1899", "1,899"),
+        ("TWO_DIGIT_CENTURY_START", "2101", "2,101"),
+        ("TWO_DIGIT_CENTURY_START", "1000", "1,000"),
+    ];
+
+    // Accepted on the same account (#102).
+    const RULE_PASSES: &[(&str, &str)] = &[
+        ("TIMEZONE", "UTC"),
+        ("CLIENT_PREFETCH_THREADS", "1"),
+        ("CLIENT_PREFETCH_THREADS", "10"),
+        ("STATEMENT_TIMEOUT_IN_SECONDS", "0"),
+        ("STATEMENT_TIMEOUT_IN_SECONDS", "604800"),
+        ("STATEMENT_QUEUED_TIMEOUT_IN_SECONDS", "0"),
+        ("CLIENT_SESSION_KEEP_ALIVE_HEARTBEAT_FREQUENCY", "900"),
+        ("CLIENT_SESSION_KEEP_ALIVE_HEARTBEAT_FREQUENCY", "3600"),
+        ("CLIENT_RESULT_CHUNK_SIZE", "16"),
+        ("CLIENT_RESULT_CHUNK_SIZE", "160"),
+        ("TWO_DIGIT_CENTURY_START", "1900"),
+        ("TWO_DIGIT_CENTURY_START", "2100"),
+        ("WEEK_START", "0"),
+        ("WEEK_START", "7"),
+        ("WEEK_OF_YEAR_POLICY", "0"),
+        ("WEEK_OF_YEAR_POLICY", "1"),
+        ("LOCK_TIMEOUT", "-1"),
+        ("ROWS_PER_RESULTSET", "-1"),
+        ("JSON_INDENT", "17"),
+    ];
+
+    #[test]
+    fn values_breaking_a_parameter_rule_fail_in_ddl_and_at_login() {
+        for &(key, value, shown) in RULE_FAILURES {
+            let message =
+                format!("SQL compilation error:\ninvalid value [{shown}] for parameter '{key}'");
+            let err = error(key, value);
+            assert_eq!(
+                (
+                    err.code.as_str(),
+                    err.sqlstate.as_str(),
+                    err.message.as_str()
+                ),
+                ("001008", "22023", message.as_str()),
+                "{key}={value}"
+            );
+            let err = session_values([(key, value)]).unwrap_err();
+            assert_eq!(
+                (
+                    err.code.as_str(),
+                    err.sqlstate.as_str(),
+                    err.message.as_str()
+                ),
+                ("001008", "08001", message.as_str()),
+                "login {key}={value}"
+            );
+        }
+        for &(key, value) in RULE_PASSES {
+            let mut props: BTreeMap<String, String> = [(key.into(), value.into())].into();
+            normalize(&mut props).unwrap();
+            assert_eq!(session_values([(key, value)]).unwrap()[key], value);
+        }
+    }
+
+    #[test]
+    fn a_statement_timeout_out_of_range_names_the_range() {
+        for (value, shown) in [("-1", "-1"), ("604801", "604,801")] {
+            let message = format!(
+                "SQL compilation error: \nparameter value out of range: {shown}. Must be between 0 and 604,800."
+            );
+            let err = error("STATEMENT_TIMEOUT_IN_SECONDS", value);
+            assert_eq!(
+                (
+                    err.code.as_str(),
+                    err.sqlstate.as_str(),
+                    err.message.as_str()
+                ),
+                ("001817", "42601", message.as_str())
+            );
+            let err = session_values([("STATEMENT_TIMEOUT_IN_SECONDS", value)]).unwrap_err();
+            assert_eq!(
+                (
+                    err.code.as_str(),
+                    err.sqlstate.as_str(),
+                    err.message.as_str()
+                ),
+                ("001817", "08001", message.as_str())
+            );
+        }
+    }
+
+    #[test]
+    fn a_query_tag_holds_at_most_2000_characters() {
+        let longest = "x".repeat(2000);
+        assert_eq!(
+            session_values([("QUERY_TAG", &longest)]).unwrap()["QUERY_TAG"],
+            longest
+        );
+        let longer = "x".repeat(2001);
+        let err = session_values([("QUERY_TAG", &longer)]).unwrap_err();
+        assert_eq!(
+            err.message,
+            format!("SQL compilation error:\ninvalid value [{longer}] for parameter 'QUERY_TAG'")
+        );
+        assert_eq!(error("QUERY_TAG", &longer).code, "001008");
+    }
+
+    #[test]
+    fn grouped_puts_commas_between_thousands() {
+        for (n, text) in [
+            (0, "0"),
+            (999, "999"),
+            (1000, "1,000"),
+            (604_800, "604,800"),
+            (-1000, "-1,000"),
+            (1_234_567, "1,234,567"),
+        ] {
+            assert_eq!(grouped(n), text);
         }
     }
 

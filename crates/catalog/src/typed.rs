@@ -96,20 +96,6 @@ fn one_of(props: &mut BTreeMap<String, String>, key: &str, allowed: &[&str]) -> 
     Ok(())
 }
 
-/// `n` with a comma between groups of three digits, as Snowflake prints
-/// numbers in range errors (`604,800`).
-fn grouped(n: i64) -> String {
-    let digits = n.unsigned_abs().to_string();
-    let mut out = String::new();
-    for (i, c) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(c);
-    }
-    if n < 0 { format!("-{out}") } else { out }
-}
-
 /// Warehouse sizes: canonical key and how SHOW prints it.
 const SIZES: &[(&str, &str, &[&str])] = &[
     ("XSMALL", "X-Small", &["XSMALL", "X-SMALL"]),
@@ -144,8 +130,6 @@ pub fn normalize(kind: &str, name: &str, props: &mut BTreeMap<String, String>) -
 
 /// The most clusters a warehouse may have.
 const MAX_CLUSTERS: i64 = 300;
-/// The longest statement timeout, in seconds (seven days).
-const MAX_STATEMENT_TIMEOUT: i64 = 604_800;
 
 fn warehouse(name: &str, props: &mut BTreeMap<String, String>) -> SfResult<()> {
     if let Some(v) = props.get_mut("WAREHOUSE_SIZE") {
@@ -224,30 +208,14 @@ fn warehouse(name: &str, props: &mut BTreeMap<String, String>) -> SfResult<()> {
         ));
     }
     bounded(props, "QUERY_ACCELERATION_MAX_SCALE_FACTOR", 0, 100)?;
-    // A negative value is reported like a wrongly typed one (recorded for
-    // MAX_CONCURRENCY_LEVEL; assumed for the queued timeout).
+    // 32-bit integers; their ranges are parameter rules
+    // (`parameters::check`), shared with ALTER USER and login.
     for key in [
         "MAX_CONCURRENCY_LEVEL",
         "STATEMENT_QUEUED_TIMEOUT_IN_SECONDS",
+        "STATEMENT_TIMEOUT_IN_SECONDS",
     ] {
-        if let Some(n) = integer(props, key)?
-            && n < 0
-        {
-            return Err(wrong_type(key, &n.to_string()));
-        }
-    }
-    if let Some(n) = integer(props, "STATEMENT_TIMEOUT_IN_SECONDS")?
-        && !(0..=MAX_STATEMENT_TIMEOUT).contains(&n)
-    {
-        return Err(SfError::new(
-            "001817",
-            "42601",
-            format!(
-                "SQL compilation error: \nparameter value out of range: {}. Must be between 0 and {}.",
-                grouped(n),
-                grouped(MAX_STATEMENT_TIMEOUT)
-            ),
-        ));
+        integer(props, key)?;
     }
     // Only affects the resize itself; Snowflake does not keep it.
     props.remove("WAIT_FOR_COMPLETION");
