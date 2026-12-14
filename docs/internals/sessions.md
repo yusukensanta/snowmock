@@ -11,6 +11,14 @@ References: [Context functions](https://docs.snowflake.com/en/sql-reference/func
 - `snowmock-server` decompresses the gzip request body, parses it with the `snowmock-protocol` types and calls `snowmock-service`.
 - `Service::login` checks that a user name is present (any password is accepted), upper-cases unquoted names with `Ident::normalize`, defaults the role to `PUBLIC`, and stores a `Session` under a random session token. Parameters the client sent in `SESSION_PARAMETERS` are kept on the session when snowmock knows them, they can be set for a session and the value has the right type. Others are ignored, as on Snowflake (see [parameters.md](parameters.md)). They can only be set at login: `ALTER SESSION SET` is not supported yet.
 - `Service::execute` compiles the SQL with `snowmock-sql`. A `SELECT` with no `FROM` whose items are literals or context functions is evaluated directly from the session, without an engine, mirroring how cloud services answers these on Snowflake.
+- **Literal types** in a constant SELECT follow what Snowflake reports (recorded in #93):
+  - A numeric literal, exponent form included, is an exact NUMBER whose type comes from its value, not from how it is written. Trailing zeros after the decimal point are dropped, so the remaining fractional digits are the scale; the precision is the scale plus the integer digits, counting a lone leading `0` as one digit. `-2.50` is `NUMBER(2,1)` with value `-2.5`, `0.5` is `NUMBER(2,1)`, `1.5e3` is `NUMBER(4,0)` with value `1500`, and `1.5e-3` is `NUMBER(5,4)`. `Value::numeric_literal` in `snowmock-core` does the parsing; `Value::literal_type` does the typing.
+  - This holds only while the precision fits in 38 digits. Past that, a decimal or exponent literal becomes a FLOAT (`1e38`, `1e-38`, a decimal with 39 significant digits), and one too large for a FLOAT is infinite (`1e400`). A plain integer literal with more than 38 digits is not converted: it fails to compile with `001067` / `42601`.
+  - A leading `-` does not change the type, and it may wrap parentheses: `-(2.50)` is `NUMBER(2,1)` like `(1.50)`. A leading `+` adds one to the precision (`+5` is `NUMBER(2,0)`), which `snowmock-sql` reports with `ConstExpr::Typed`.
+  - A string literal is a `VARCHAR` as long as its character count, at least 1: `''` is `VARCHAR(1)`, `'日本'` is `VARCHAR(2)`.
+  - A bare `NULL` is a `VARCHAR` of length 0.
+  - On the wire, boolean and NULL literals are nullable and every other literal is not. (`DESCRIBE RESULT` on Snowflake calls every column nullable; drivers read the wire flag.)
+  - The column name is the expression as written, upper-cased (`1.5e3` is named `1.5E3`, `'héllo'` is named `'HÉLLO'`).
 - Every statement gets a query id, also returned with errors.
 - **Bind variables.** Drivers send binds next to the SQL text, never spliced into it, keyed by position (`"1"`, `"2"`, …). Each bind has a type (`FIXED`, `REAL`, `TEXT`, `BOOLEAN`) and a value, always sent as text.
   - Positions come from one place, `snowmock-sql`'s `placeholder` module: each `?` takes the next position in order of appearance, and `:n` is position *n* (`:0` is not one).
@@ -40,7 +48,7 @@ References: [Context functions](https://docs.snowflake.com/en/sql-reference/func
 - Session and master tokens do not expire yet, and `/session/token-request` (renewal) is not implemented.
 - `CURRENT_VERSION()` returns snowmock's version, not a Snowflake release number.
 - A requested database or schema that does not exist is ignored, as on Snowflake; with only a database requested, the schema defaults to `PUBLIC` when it exists (see [catalog.md](catalog.md)).
-- Column names and types for literals are derived from the driver source and still need checking against recorded traffic (#36).
+- Column names and types of numeric, string, boolean and NULL literals in a constant SELECT match recorded traffic (#93). Everything else in a SELECT list goes to the engine, which types it its own way: binary, date, time and timestamp literals, casts and arithmetic, as well as literals in queries over tables and in INSERT. Those do not follow these rules yet (their sizes and nullability differ from Snowflake).
 
 ## Try it
 
