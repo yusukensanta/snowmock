@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.10.3](https://github.com/yusukensanta/snowmock/compare/v0.10.2...v0.10.3) (2026-12-14)
+
+
+### Bug Fixes
+
+* **catalog:** is_nested and allowed_interfaces values recorded from Snowflake ([#124](https://github.com/yusukensanta/snowmock/issues/124)) ([aeca4dd](https://github.com/yusukensanta/snowmock/commit/aeca4dd39292ee189b2321c64ec09e0a65a32dd7))
+* **catalog:** parse login parameters as Snowflake does ([#126](https://github.com/yusukensanta/snowmock/issues/126)) ([1033b72](https://github.com/yusukensanta/snowmock/commit/1033b72b9d64ecfa47037e4cfff83ec5de469ce0))
+* **server:** statementTypeIds recorded for every supported statement ([#128](https://github.com/yusukensanta/snowmock/issues/128)) ([99e164b](https://github.com/yusukensanta/snowmock/commit/99e164b1f36c9063b97112ca2e7fe839eb9e9470)), closes [#116](https://github.com/yusukensanta/snowmock/issues/116)
+* **sql:** unary sign errors and 001067 text recorded from Snowflake ([#127](https://github.com/yusukensanta/snowmock/issues/127)) ([eb8db5d](https://github.com/yusukensanta/snowmock/commit/eb8db5d2e86764164aad3754e203aebb23678200))
+
 ## [0.10.2](https://github.com/yusukensanta/snowmock/compare/v0.10.1...v0.10.2) (2026-12-14)
 
 
