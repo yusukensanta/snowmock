@@ -33,12 +33,13 @@ A local Snowflake emulator in Rust with two purposes: let unmodified Snowflake c
    - `cargo xtask check-layers`
    - `cargo xtask registry check`
 6. Commit with Conventional Commits, scope = crate or area: `feat(storage): copy-on-write DELETE`. PR title uses the same format. Fill in the PR template checklist.
-7. Merge it yourself. The maintainer has given standing permission for Claude to branch, commit, push, open the PR and merge it without asking, provided that:
-   - every required check is green (`gh pr checks <n>`). Never merge on red or pending;
-   - a fresh-context review of the diff found nothing left to fix;
-   - it is a squash merge, `gh pr merge <n> --squash --admin --delete-branch`. `--admin` bypasses only the code-owner approval rule; the checks must already be green.
-   - Never merge release-please PRs (`chore(main): release …`) or Renovate PRs. Leave those to the maintainer.
-   - After merging, remove the worktree and its `target/`, delete the local branch, and `git pull --ff-only` on `main`.
+7. Merge the PR yourself. In this repo the maintainer has given standing permission ("explicitly asked", for the merge rule in their global instructions) for Claude to branch, commit, push, open a PR and merge it without asking. This covers only PRs Claude opened. Merge only when both hold:
+   - every required check is green (`gh pr checks <n> --required`). Never merge on red or pending.
+   - a fresh-context review of the diff found nothing left to fix.
+
+   Then run `gh pr merge <n> --squash --admin --delete-branch`. `--admin` bypasses the whole `main` ruleset, required checks included, so only the first condition keeps a red PR out of `main`. Afterwards remove the worktree and its `target/`, delete the local branch, and `git pull --ff-only` on `main`.
+
+   Never merge release-please PRs (`chore(main): release …`) or Renovate PRs; leave those to the maintainer.
 
 ## Where things are
 
