@@ -1,19 +1,25 @@
 # Golden output columns of SHOW SCHEMAS.
-# Column names and order come from Snowflake's documentation; types are snowmock's
-# best knowledge. `verified: false` until compared with recorded output (#36).
+# Recorded from a real Snowflake account on 2026-12-13 (Python connector 5.4.0,
+# cursor.description); see `source`. The recording has no fractional-second
+# scale for TIMESTAMP_LTZ, so the (3) is snowmock's.
 command: SHOW SCHEMAS
-source: https://docs.snowflake.com/en/sql-reference/sql/show-schemas
-verified: false
+source: https://github.com/yusukensanta/snowmock/issues/36#issuecomment-7674339718
+docs: https://docs.snowflake.com/en/sql-reference/sql/show-schemas
+verified: true
 note: With HISTORY, Snowflake adds dropped_on before owner_role_type (HISTORY is not supported yet).
 columns:
-  - { name: created_on, type: "TIMESTAMP_LTZ(3)" }
-  - { name: name, type: "VARCHAR(16777216)" }
-  - { name: is_default, type: "VARCHAR(16777216)" }
-  - { name: is_current, type: "VARCHAR(16777216)" }
-  - { name: database_name, type: "VARCHAR(16777216)" }
-  - { name: owner, type: "VARCHAR(16777216)" }
-  - { name: comment, type: "VARCHAR(16777216)" }
-  - { name: options, type: "VARCHAR(16777216)" }
-  - { name: retention_time, type: "VARCHAR(16777216)" }
-  - { name: owner_role_type, type: "VARCHAR(16777216)" }
-  - { name: object_visibility, type: "VARCHAR(16777216)" }
+  - { name: created_on, type: "TIMESTAMP_LTZ(3)", nullable: true }
+  - { name: name, type: "VARCHAR(16777216)", nullable: true }
+  - { name: is_default, type: "VARCHAR(16777216)", nullable: true }
+  - { name: is_current, type: "VARCHAR(16777216)", nullable: true }
+  - { name: database_name, type: "VARCHAR(16777216)", nullable: true }
+  - { name: owner, type: "VARCHAR(16777216)", nullable: true }
+  - { name: comment, type: "VARCHAR(16777216)", nullable: true }
+  - { name: options, type: "VARCHAR(16777216)", nullable: true }
+  - { name: retention_time, type: "VARCHAR(16777216)", nullable: true }
+  - { name: owner_role_type, type: "VARCHAR(16777216)", nullable: true }
+  - { name: classification_profile_database, type: "VARCHAR(16777216)", nullable: true }
+  - { name: classification_profile_schema, type: "VARCHAR(16777216)", nullable: true }
+  - { name: classification_profile, type: "VARCHAR(16777216)", nullable: true }
+  - { name: object_visibility, type: "OBJECT", nullable: true }
+  - { name: is_nested, type: "VARCHAR(16777216)", nullable: true }

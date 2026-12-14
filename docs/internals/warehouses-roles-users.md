@@ -23,7 +23,7 @@ These three types build on the generic object store ([generic-objects.md](generi
   - A user's login and display names default to the user name.
   - Unset `DESCRIBE USER` values print as `null`.
 - **State snowmock tracks itself** (`STARTED`/`SUSPENDED`, `resumed_on`, `updated_on`) is stored under lower-case `snowmock.*` keys. The parser upper-cases every user key, so no statement can set them.
-- **Real columns.** `SHOW WAREHOUSES`, `SHOW ROLES`, `SHOW USERS`, `DESCRIBE USER` and `DESCRIBE WAREHOUSE` return the documented columns. Golden tests check them against `registry/schemas/*.yaml`.
+- **Real columns.** `SHOW WAREHOUSES`, `SHOW ROLES`, `SHOW USERS`, `DESCRIBE USER` and `DESCRIBE WAREHOUSE` return the columns recorded from a real account (#36), in Snowflake's order. Golden tests check them against `registry/schemas/*.yaml`. `SHOW WAREHOUSES` reports its counters and sizes as `NUMBER(9,0)`, as Snowflake does.
 - **`is_current`** compares each row with the session's current role or warehouse, which the service passes in.
 
 ## Differences
@@ -38,7 +38,11 @@ These three types build on the generic object store ([generic-objects.md](generi
   - The logged-in user does not appear in `SHOW USERS`.
 - `USE WAREHOUSE` / `USE ROLE` do not check that the object exists.
 - The last-login, expiry and lock columns are always NULL. The MFA and PAT flags are `false`.
-- `DESCRIBE USER` leaves `description` empty (not NULL, which Go drivers can't scan), so no documentation text is copied. Its column names follow the docs' example output (`property`, `value`, `default`, `description`) rather than the Output section, which disagrees with it.
+- Columns for features snowmock doesn't model show fixed values, chosen by snowmock rather than recorded:
+  - `SHOW WAREHOUSES`: `query_throughput_multiplier`, `max_query_performance_level` and `disabled_reasons` are NULL. The Terraform provider reads all three as nullable.
+  - `SHOW USERS`: `allowed_interfaces` is NULL; the `ALLOWED_INTERFACES` property isn't shown.
+  - `SHOW ROLES`: `is_from_organization_user_group` is `N` (no organization users).
+- `DESCRIBE USER` leaves `description` empty (not NULL, which Go drivers can't scan), so no documentation text is copied. Its column names (`property`, `value`, `default`, `description`) match the recorded output, which follows the docs' example rather than the Output section.
 - Unknown properties are kept but not validated, so new Snowflake parameters don't break existing scripts.
 
 ## Try it

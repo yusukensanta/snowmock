@@ -31,7 +31,8 @@ References: [CREATE DATABASE](https://docs.snowflake.com/en/sql-reference/sql/cr
    - Column definitions are stored as JSON, with each type in its `DESCRIBE` text form.
    - Both stores pass the same conformance suite in `lib.rs`.
 4. **SHOW / DESCRIBE rows (`snowmock-catalog::show`).**
-   - The column lists in `show.rs` are checked against `registry/schemas/*.yaml` by golden tests.
+   - The column lists in `show.rs` are checked against `registry/schemas/*.yaml` by golden tests. Those files hold names, types and nullability in the order recorded from a real account (#36).
+   - Snowflake reports `object_visibility`, `data_quality_monitoring_settings`, `resharing_settings` and `privacy domain` as `OBJECT`, and `search_optimization_progress`/`search_optimization_bytes` as `NUMBER(38,0)`; snowmock uses the same types.
    - `created_on` is `TIMESTAMP_LTZ(3)`. On the wire it goes out as epoch seconds with milliseconds, and drivers turn it into a date value.
    - `LIKE` is case-insensitive and `STARTS WITH` is case-sensitive, as in Snowflake.
 5. **Wire (`snowmock-server`).** DDL responses use `statementTypeId` `0x6000`; SHOW and DESCRIBE use `0x1000`.
@@ -44,7 +45,13 @@ References: [CREATE DATABASE](https://docs.snowflake.com/en/sql-reference/sql/cr
 - An unqualified target of `ALTER TABLE ... RENAME TO` stays in the table's own schema.
 - Dropping the session's current database leaves the session context unchanged. Later statements fail with "does not exist".
 - `SHOW` reports `rows` and `bytes` as 0, because there is no data yet. Retention, clustering and search-optimization columns show defaults.
-- The following have not yet been checked against recorded traffic: error codes for a duplicate column in `ALTER TABLE ADD COLUMN`, the `statementTypeId` for `USE`/`SHOW`, and the `SHOW` column lists (`verified: false` in `registry/schemas/`). That check is tracked in #36.
+- Columns for features snowmock doesn't model show fixed values:
+  - `SHOW DATABASES`: `resharing_settings` is NULL, like `object_visibility` and `data_quality_monitoring_settings`.
+  - `SHOW SCHEMAS`: `classification_profile_database`, `classification_profile_schema` and `classification_profile` are NULL (no classification profiles); `is_nested` is `N`.
+  - `SHOW TABLES`: `is_dynamic` and `is_cluster_by_auto` are `N`; `row_timestamp` is `OFF` (the Terraform provider reads `ON` as enabled).
+  - `DESCRIBE TABLE`: `write default` is NULL, as in the recording for plain columns.
+  - Which of these Snowflake leaves NULL and which it fills hasn't been recorded for every column, so the values above are snowmock's choice.
+- Error codes for a duplicate column in `ALTER TABLE ADD COLUMN` have been recorded (#36) but not yet compared with snowmock's, and the `statementTypeId` for `USE`/`SHOW` hasn't been checked against recorded traffic.
 - No conformance cases exist yet, so these features are L2 rather than L3.
 
 ## Try it

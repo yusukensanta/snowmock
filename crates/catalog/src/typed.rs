@@ -19,7 +19,7 @@ use std::collections::BTreeMap;
 use snowmock_core::{SfError, SfResult, Timestamp, Value};
 
 use crate::object::CatalogObject;
-use crate::show::{ShowColumn, ShowResult, ltz, number, text};
+use crate::show::{ShowColumn, ShowResult, ltz, number, number9, text};
 
 /// Warehouse state key (`STARTED` or `SUSPENDED`).
 pub const STATE: &str = "snowmock.state";
@@ -227,14 +227,14 @@ pub const SHOW_WAREHOUSES: &[ShowColumn] = &[
     text("state"),
     text("type"),
     text("size"),
-    number("min_cluster_count"),
-    number("max_cluster_count"),
-    number("started_clusters"),
-    number("running"),
-    number("queued"),
+    number9("min_cluster_count"),
+    number9("max_cluster_count"),
+    number9("started_clusters"),
+    number9("running"),
+    number9("queued"),
     text("is_default"),
     text("is_current"),
-    number("auto_suspend"),
+    number9("auto_suspend"),
     text("auto_resume"),
     text("available"),
     text("provisioning"),
@@ -246,17 +246,20 @@ pub const SHOW_WAREHOUSES: &[ShowColumn] = &[
     text("owner"),
     text("comment"),
     text("enable_query_acceleration"),
-    number("query_acceleration_max_scale_factor"),
+    number9("query_acceleration_max_scale_factor"),
     text("resource_monitor"),
-    number("actives"),
-    number("pendings"),
-    number("failed"),
-    number("suspended"),
+    number9("actives"),
+    number9("pendings"),
+    number9("failed"),
+    number9("suspended"),
     text("uuid"),
     text("scaling_policy"),
     text("owner_role_type"),
     text("resource_constraint"),
     text("generation"),
+    number9("query_throughput_multiplier"),
+    text("max_query_performance_level"),
+    text("disabled_reasons"),
     text("tables"),
 ];
 
@@ -272,6 +275,7 @@ pub const SHOW_ROLES: &[ShowColumn] = &[
     number("granted_roles"),
     text("owner"),
     text("comment"),
+    text("is_from_organization_user_group"),
 ];
 
 /// `SHOW USERS` columns.
@@ -306,6 +310,7 @@ pub const SHOW_USERS: &[ShowColumn] = &[
     text("has_mfa"),
     text("has_pat"),
     text("has_workload_identity"),
+    text("allowed_interfaces"),
     text("is_from_organization_user"),
 ];
 
@@ -407,6 +412,12 @@ fn warehouse_row(o: &CatalogObject, s: Session<'_>) -> Vec<Value> {
         } else {
             Value::text(prop(o, "GENERATION").unwrap_or("1"))
         },
+        // query_throughput_multiplier, max_query_performance_level and
+        // disabled_reasons: features snowmock doesn't model.
+        Value::Null,
+        Value::Null,
+        Value::Null,
+        // tables
         Value::Null,
     ]
 }
@@ -423,6 +434,8 @@ fn role_row(o: &CatalogObject, s: Session<'_>) -> Vec<Value> {
         int(0),
         Value::text(&o.owner),
         Value::text(o.comment.clone().unwrap_or_default()),
+        // is_from_organization_user_group: no organization users.
+        yn(false),
     ]
 }
 
@@ -485,6 +498,8 @@ fn user_row(o: &CatalogObject) -> Vec<Value> {
         Value::text("false"),
         Value::text("false"),
         Value::text("false"),
+        // allowed_interfaces: not modelled.
+        Value::Null,
         Value::text("false"),
     ]
 }

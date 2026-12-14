@@ -959,6 +959,241 @@ mod tests {
         );
     }
 
+    // Column names and order recorded from a real account (#36, #97). Clients
+    // such as the Terraform provider read SHOW output by position, so order matters.
+    const SHOW_DATABASES: &[&str] = &[
+        "created_on",
+        "name",
+        "is_default",
+        "is_current",
+        "origin",
+        "owner",
+        "comment",
+        "options",
+        "retention_time",
+        "kind",
+        "owner_role_type",
+        "object_visibility",
+        "data_quality_monitoring_settings",
+        "resharing_settings",
+    ];
+    const SHOW_SCHEMAS: &[&str] = &[
+        "created_on",
+        "name",
+        "is_default",
+        "is_current",
+        "database_name",
+        "owner",
+        "comment",
+        "options",
+        "retention_time",
+        "owner_role_type",
+        "classification_profile_database",
+        "classification_profile_schema",
+        "classification_profile",
+        "object_visibility",
+        "is_nested",
+    ];
+    const SHOW_TABLES: &[&str] = &[
+        "created_on",
+        "name",
+        "database_name",
+        "schema_name",
+        "kind",
+        "comment",
+        "cluster_by",
+        "rows",
+        "bytes",
+        "owner",
+        "retention_time",
+        "automatic_clustering",
+        "change_tracking",
+        "search_optimization",
+        "search_optimization_progress",
+        "search_optimization_bytes",
+        "is_external",
+        "enable_schema_evolution",
+        "owner_role_type",
+        "is_event",
+        "is_hybrid",
+        "is_iceberg",
+        "is_dynamic",
+        "is_immutable",
+        "is_interactive",
+        "row_timestamp",
+        "error_logging",
+        "is_cluster_by_auto",
+    ];
+    const DESCRIBE_TABLE: &[&str] = &[
+        "name",
+        "type",
+        "kind",
+        "null?",
+        "default",
+        "primary key",
+        "unique key",
+        "check",
+        "expression",
+        "comment",
+        "policy name",
+        "privacy domain",
+        "write default",
+    ];
+    const SHOW_USERS: &[&str] = &[
+        "name",
+        "created_on",
+        "login_name",
+        "display_name",
+        "first_name",
+        "last_name",
+        "email",
+        "mins_to_unlock",
+        "days_to_expiry",
+        "comment",
+        "disabled",
+        "must_change_password",
+        "snowflake_lock",
+        "default_warehouse",
+        "default_namespace",
+        "default_role",
+        "default_secondary_roles",
+        "ext_authn_duo",
+        "ext_authn_uid",
+        "mins_to_bypass_mfa",
+        "owner",
+        "last_success_login",
+        "expires_at_time",
+        "locked_until_time",
+        "has_password",
+        "has_rsa_public_key",
+        "type",
+        "has_mfa",
+        "has_pat",
+        "has_workload_identity",
+        "allowed_interfaces",
+        "is_from_organization_user",
+    ];
+    const SHOW_ROLES: &[&str] = &[
+        "created_on",
+        "name",
+        "is_default",
+        "is_current",
+        "is_inherited",
+        "assigned_to_users",
+        "granted_to_roles",
+        "granted_roles",
+        "owner",
+        "comment",
+        "is_from_organization_user_group",
+    ];
+    const SHOW_WAREHOUSES: &[&str] = &[
+        "name",
+        "state",
+        "type",
+        "size",
+        "min_cluster_count",
+        "max_cluster_count",
+        "started_clusters",
+        "running",
+        "queued",
+        "is_default",
+        "is_current",
+        "auto_suspend",
+        "auto_resume",
+        "available",
+        "provisioning",
+        "quiescing",
+        "other",
+        "created_on",
+        "resumed_on",
+        "updated_on",
+        "owner",
+        "comment",
+        "enable_query_acceleration",
+        "query_acceleration_max_scale_factor",
+        "resource_monitor",
+        "actives",
+        "pendings",
+        "failed",
+        "suspended",
+        "uuid",
+        "scaling_policy",
+        "owner_role_type",
+        "resource_constraint",
+        "generation",
+        "query_throughput_multiplier",
+        "max_query_performance_level",
+        "disabled_reasons",
+        "tables",
+    ];
+
+    #[test]
+    fn show_and_describe_return_the_recorded_columns_in_order() {
+        let svc = seeded();
+        let token = login(&svc).session_token;
+        for sql in [
+            "create table t (id int)",
+            "create warehouse wh initially_suspended = true",
+            "create role analyst",
+            "create user bob",
+        ] {
+            status(&svc, &token, sql);
+        }
+        let mut outputs = HashMap::new();
+        for (sql, expected) in [
+            ("show databases like 'ANALYTICS'", SHOW_DATABASES),
+            ("show schemas like 'Raw'", SHOW_SCHEMAS),
+            ("show tables like 'T'", SHOW_TABLES),
+            ("describe table t", DESCRIBE_TABLE),
+            ("show users like 'BOB'", SHOW_USERS),
+            ("show roles like 'ANALYST'", SHOW_ROLES),
+            ("show warehouses like 'WH'", SHOW_WAREHOUSES),
+        ] {
+            let out = run(&svc, &token, sql);
+            let names: Vec<&str> = out.columns.iter().map(|c| c.name.as_str()).collect();
+            assert_eq!(names, expected, "{sql}");
+            assert!(out.columns.iter().all(|c| c.nullable), "{sql}");
+            assert_eq!(out.rows.len(), 1, "{sql}");
+            assert_eq!(out.rows[0].len(), expected.len(), "{sql}");
+            outputs.insert(sql, out);
+        }
+
+        // Values for the columns this change adds (see the internals notes).
+        let value = |sql: &str, column: &str| {
+            let out = &outputs[sql];
+            let i = out.columns.iter().position(|c| c.name == column).unwrap();
+            out.rows[0][i].clone()
+        };
+        let nulls = [
+            ("show databases like 'ANALYTICS'", "resharing_settings"),
+            ("show schemas like 'Raw'", "classification_profile_database"),
+            ("show schemas like 'Raw'", "classification_profile_schema"),
+            ("show schemas like 'Raw'", "classification_profile"),
+            ("describe table t", "write default"),
+            ("show users like 'BOB'", "allowed_interfaces"),
+            ("show warehouses like 'WH'", "query_throughput_multiplier"),
+            ("show warehouses like 'WH'", "max_query_performance_level"),
+            ("show warehouses like 'WH'", "disabled_reasons"),
+        ];
+        for (sql, column) in nulls {
+            assert_eq!(value(sql, column), Value::Null, "{sql}: {column}");
+        }
+        let texts = [
+            ("show schemas like 'Raw'", "is_nested", "N"),
+            ("show tables like 'T'", "is_dynamic", "N"),
+            ("show tables like 'T'", "row_timestamp", "OFF"),
+            ("show tables like 'T'", "is_cluster_by_auto", "N"),
+            (
+                "show roles like 'ANALYST'",
+                "is_from_organization_user_group",
+                "N",
+            ),
+        ];
+        for (sql, column, text) in texts {
+            assert_eq!(value(sql, column), Value::text(text), "{sql}: {column}");
+        }
+    }
+
     #[test]
     fn parameters_sent_at_login_show_at_session_level() {
         let svc = service();
