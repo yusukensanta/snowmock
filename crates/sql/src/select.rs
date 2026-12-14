@@ -7,6 +7,7 @@ use sqlparser::ast::{
     Expr, FunctionArguments, ObjectNamePart, Query, Select, SelectItem, SetExpr, UnaryOperator,
     Value as AstValue,
 };
+use sqlparser::tokenizer::Location;
 
 use crate::{Compiled, ConstExpr, ConstItem, ContextFunction, not_supported};
 
@@ -61,8 +62,25 @@ fn const_expr(expr: &Expr, positions: &mut Positions) -> SfResult<Option<ConstEx
     Ok(match expr {
         Expr::Value(v) => match &v.value {
             AstValue::Placeholder(p) => bind(p, positions),
-            other => literal(other)?.map(ConstExpr::Literal),
+            other => literal(other, v.span.start)?.map(ConstExpr::Literal),
         },
+        // `-+5` is a compilation error on Snowflake. `+-5` and `- -5` compile
+        // there (recorded); other sign stacks such as `-+(5)` are not recorded.
+        Expr::UnaryOp {
+            op: UnaryOperator::Minus,
+            expr,
+        } if matches!(
+            expr.as_ref(),
+            Expr::UnaryOp { op: UnaryOperator::Plus, expr: inner }
+                if matches!(inner.as_ref(), Expr::Value(v) if matches!(v.value, AstValue::Number(..)))
+        ) =>
+        {
+            return Err(SfError::new(
+                "001005",
+                "42P13",
+                "SQL compilation error:\ninvalid function '-'",
+            ));
+        }
         // `-5`, `-(2.50)`: the negated number, typed like the number itself.
         Expr::UnaryOp {
             op: UnaryOperator::Minus,
@@ -81,8 +99,8 @@ fn const_expr(expr: &Expr, positions: &mut Positions) -> SfResult<Option<ConstEx
         Expr::UnaryOp {
             op: UnaryOperator::Plus,
             expr,
-        } => match expr.as_ref() {
-            Expr::Value(v) => match literal(&v.value)? {
+        } => match unparenthesized(expr) {
+            Expr::Value(v) => match literal(&v.value, v.span.start)? {
                 Some(value @ Value::Number { .. }) => {
                     let ty = match value.literal_type() {
                         Some(SfType::Number { precision, scale }) => SfType::Number {
@@ -121,6 +139,14 @@ fn const_expr(expr: &Expr, positions: &mut Positions) -> SfResult<Option<ConstEx
     })
 }
 
+/// `expr` without any enclosing parentheses: `+(5)` types like `+5`.
+fn unparenthesized(mut expr: &Expr) -> &Expr {
+    while let Expr::Nested(inner) = expr {
+        expr = inner;
+    }
+    expr
+}
+
 /// A bind placeholder: `?` (the next position) or `:n`.
 fn bind(placeholder: &str, positions: &mut Positions) -> Option<ConstExpr> {
     let position = positions.position(placeholder)?;
@@ -130,9 +156,9 @@ fn bind(placeholder: &str, positions: &mut Positions) -> Option<ConstExpr> {
     })
 }
 
-fn literal(value: &AstValue) -> SfResult<Option<Value>> {
+fn literal(value: &AstValue, at: Location) -> SfResult<Option<Value>> {
     Ok(match value {
-        AstValue::Number(text, _) => number(text)?,
+        AstValue::Number(text, _) => number(text, at)?,
         AstValue::SingleQuotedString(s)
         | AstValue::DollarQuotedString(sqlparser::ast::DollarQuotedString { value: s, .. }) => {
             Some(Value::Text(s.clone()))
@@ -149,14 +175,17 @@ fn literal(value: &AstValue) -> SfResult<Option<Value>> {
 /// # Errors
 /// `001067` / `42601` for an integer literal with more than 38 digits: unlike
 /// a decimal or exponent literal, it does not fall back to FLOAT.
-fn number(text: &str) -> SfResult<Option<Value>> {
+fn number(text: &str, at: Location) -> SfResult<Option<Value>> {
     let value = Value::numeric_literal(text);
     if matches!(value, Some(Value::Float(_))) && text.bytes().all(|b| b.is_ascii_digit()) {
         return Err(SfError::new(
             "001067",
             "42601",
+            // Snowflake counts the position from 0; sqlparser's column starts at 1.
             format!(
-                "SQL compilation error:\ninteger literal '{text}' needs more than {MAX_NUMBER_PRECISION} digits"
+                "SQL compilation error: Error line {} at position {}\nInteger literal is out of representable range: {text}",
+                at.line,
+                at.column.saturating_sub(1)
             ),
         ));
     }

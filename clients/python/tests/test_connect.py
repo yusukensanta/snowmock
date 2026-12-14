@@ -127,6 +127,7 @@ RECORDED_LITERALS = [
     # Edge cases from the second recording.
     ("-5", "-5", "FIXED", 1, 0, None, False, -5),
     ("+5", "+5", "FIXED", 2, 0, None, False, 5),
+    ("+(5)", "+(5)", "FIXED", 2, 0, None, False, 5),
     ("-0", "-0", "FIXED", 1, 0, None, False, 0),
     ("-0.0", "-0.0", "FIXED", 1, 0, None, False, 0),
     (".5", ".5", "FIXED", 2, 1, None, False, Decimal("0.5")),
@@ -184,6 +185,16 @@ def test_rejects_an_integer_literal_over_38_digits(conn):
     with pytest.raises(ProgrammingError) as err:
         conn.cursor().execute("select 123456789012345678901234567890123456789")
     assert (err.value.errno, err.value.sqlstate) == (1067, "42601")
+    assert "Error line 1 at position 7" in err.value.msg
+    assert "Integer literal is out of representable range: 1234" in err.value.msg
+
+
+def test_rejects_minus_plus_literal(conn):
+    # Recorded from Snowflake (#123); other sign stacks are unverified.
+    with pytest.raises(ProgrammingError) as err:
+        conn.cursor().execute("select -+5")
+    assert (err.value.errno, err.value.sqlstate) == (1005, "42P13")
+    assert "invalid function '-'" in err.value.msg
 
 
 def test_types_literals_in_one_select_like_snowflake(conn):
