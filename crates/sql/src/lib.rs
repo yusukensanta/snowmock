@@ -1053,6 +1053,13 @@ mod tests {
             ("show event routing tables like 'X%' in account", 1, 39),
             ("show event routing tables\n  in account", 2, 5),
             ("show event routing tables  in account", 1, 30),
+            // Positions count the text as written, escapes included.
+            (r"show event routing tables like 'a\\b' in account", 1, 41),
+            (r"show event routing tables like 'a\nb' in account", 1, 41),
+            ("show event routing tables like 'it''s' in account", 1, 42),
+            // Characters, not bytes.
+            ("show event routing tables like 'éé' in account", 1, 39),
+            ("show event routing tables\t-- note\n in account", 2, 4),
         ] {
             let err = compile(sql).unwrap_err();
             assert_eq!(
