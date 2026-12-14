@@ -27,7 +27,7 @@ use snowmock_catalog::object_types::{self, ObjectType, Verb};
 use snowmock_catalog::show::ShowFilter;
 use snowmock_core::{Ident, SfError, SfResult};
 use sqlparser::dialect::SnowflakeDialect;
-use sqlparser::tokenizer::{Token, Tokenizer};
+use sqlparser::tokenizer::{Span, Token, Tokenizer};
 
 use crate::names::ObjName;
 use crate::types::sf_type;
@@ -79,20 +79,27 @@ pub enum ObjectAlter {
 struct Cursor<'a> {
     /// Every token, whitespace included (for keeping text as written).
     all: &'a [Token],
+    /// Where each token of `all` is in the statement text.
+    spans: &'a [Span],
     /// Indexes of the meaningful (non-whitespace) tokens in `all`.
     idx: Vec<usize>,
     pos: usize,
 }
 
 impl<'a> Cursor<'a> {
-    fn new(all: &'a [Token]) -> Self {
+    fn new(all: &'a [Token], spans: &'a [Span]) -> Self {
         let idx = all
             .iter()
             .enumerate()
             .filter(|(_, t)| !matches!(t, Token::Whitespace(_)))
             .map(|(i, _)| i)
             .collect();
-        Self { all, idx, pos: 0 }
+        Self {
+            all,
+            spans,
+            idx,
+            pos: 0,
+        }
     }
 
     fn peek_at(&self, ahead: usize) -> Option<&'a Token> {
@@ -121,6 +128,16 @@ impl<'a> Cursor<'a> {
             Some(Token::Word(w)) if w.quote_style.is_none() => Some(w.value.to_ascii_uppercase()),
             _ => None,
         }
+    }
+
+    /// Where the next token starts (or the text ends), as Snowflake reports
+    /// it in errors: 1-based line and 0-based column of the statement text.
+    fn location(&self) -> (u64, u64) {
+        let at = match self.idx.get(self.pos) {
+            Some(&i) => self.spans.get(i).map(|s| s.start),
+            None => self.spans.last().map(|s| s.end),
+        };
+        at.map_or((1, 0), |l| (l.line, l.column.saturating_sub(1)))
     }
 
     /// Consumes `words` if they come next.
@@ -589,6 +606,28 @@ fn show(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
         if c.eat(&["LIKE"]) {
             filter.like = Some(string_lit(c)?);
         }
+        if !ty.show_in && c.word_at(0).as_deref() == Some("IN") {
+            // Recorded (#115): Snowflake's parser has no IN clause for this
+            // type. It names IN but points at the token after it.
+            c.pos += 1;
+            let (line, position) = c.location();
+            if c.done() {
+                return Err(SfError::new(
+                    "001003",
+                    "42000",
+                    format!(
+                        "SQL compilation error:\nsyntax error line {line} at position {position} unexpected '<EOF>'."
+                    ),
+                ));
+            }
+            return Err(SfError::new(
+                "000904",
+                "42000",
+                format!(
+                    "SQL compilation error: error line {line} at position {position}\ninvalid identifier 'TOK_IN'"
+                ),
+            ));
+        }
         if c.eat(&["IN"]) {
             scope = if c.eat(&["ACCOUNT"]) {
                 ShowScope::Account
@@ -631,16 +670,23 @@ fn show(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
 /// Compiles generic-object DDL, or returns `None` when `sql` is not about a
 /// generic object type.
 pub(crate) fn compile(sql: &str) -> Option<SfResult<Compiled>> {
-    let mut tokens = Tokenizer::new(&SnowflakeDialect {}, sql).tokenize().ok()?;
+    let (mut tokens, mut spans): (Vec<Token>, Vec<Span>) =
+        Tokenizer::new(&SnowflakeDialect {}, sql)
+            .tokenize_with_location()
+            .ok()?
+            .into_iter()
+            .map(|t| (t.token, t.span))
+            .unzip();
     // Trailing semicolons (and whitespace) belong to no statement.
     while matches!(tokens.last(), Some(Token::SemiColon | Token::Whitespace(_))) {
         tokens.pop();
+        spans.pop();
     }
     // Several statements: let the main path report the count error.
     if tokens.contains(&Token::SemiColon) {
         return None;
     }
-    let mut c = Cursor::new(&tokens);
+    let mut c = Cursor::new(&tokens, &spans);
     let verb = c.word_at(0)?;
     c.pos += 1;
     match verb.as_str() {
