@@ -16,6 +16,7 @@ checksum = "df3ca8d1551af9c10613a1d38022524dc2ea76206f87b36e9d273bbe8e3e8d05"
 dependencies = [
  "cfg-if",
  "const-random",
+ "getrandom 0.3.4",
  "getrandom 0.4.3",
  "once_cell",
  "version_check",
@@ -869,7 +870,7 @@ dependencies = [
  "itertools",
  "log",
  "object_store",
- "parking_lot 0.13.0",
+ "parking_lot",
  "parquet",
  "sqlparser 0.63.0",
  "tempfile",
@@ -899,7 +900,7 @@ dependencies = [
  "itertools",
  "log",
  "object_store",
- "parking_lot 0.13.0",
+ "parking_lot",
  "tokio",
 ]
 
@@ -988,7 +989,7 @@ dependencies = [
  "itertools",
  "log",
  "object_store",
- "parking_lot 0.13.0",
+ "parking_lot",
  "pin-project-lite",
  "rand 0.9.5",
  "tokio",
@@ -1092,7 +1093,7 @@ dependencies = [
  "itertools",
  "log",
  "object_store",
- "parking_lot 0.13.0",
+ "parking_lot",
  "parquet",
  "tokio",
 ]
@@ -1120,7 +1121,7 @@ dependencies = [
  "futures",
  "log",
  "object_store",
- "parking_lot 0.13.0",
+ "parking_lot",
  "pin-project-lite",
  "rand 0.9.5",
  "tempfile",
@@ -1266,7 +1267,7 @@ dependencies = [
  "datafusion-expr",
  "datafusion-physical-expr",
  "datafusion-physical-plan",
- "parking_lot 0.13.0",
+ "parking_lot",
 ]
 
 [[package]]
@@ -1343,7 +1344,7 @@ dependencies = [
  "hashbrown 0.17.2",
  "indexmap",
  "itertools",
- "parking_lot 0.13.0",
+ "parking_lot",
  "petgraph",
  "regex",
  "tokio",
@@ -1377,7 +1378,7 @@ dependencies = [
  "hashbrown 0.17.2",
  "indexmap",
  "itertools",
- "parking_lot 0.13.0",
+ "parking_lot",
  "pin-project",
  "regex",
 ]
@@ -1433,7 +1434,7 @@ dependencies = [
  "itertools",
  "log",
  "num-traits",
- "parking_lot 0.13.0",
+ "parking_lot",
  "pin-project-lite",
  "serde",
  "serde_json",
@@ -1469,7 +1470,7 @@ dependencies = [
  "datafusion-expr",
  "datafusion-physical-plan",
  "futures",
- "parking_lot 0.13.0",
+ "parking_lot",
 ]
 
 [[package]]
@@ -1831,12 +1832,6 @@ name = "httpdate"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "df3b46402a9d5adb4c86a0cf463f42e19994e3ee891101b1841f30a545cb49a9"
-
-[[package]]
-name = "humantime"
-version = "2.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "15cdd26707701c53297e2fa6afb323d55fbc1d0810c3aec078ae3ef0424c3c15"
 
 [[package]]
 name = "hyper"
@@ -2248,9 +2243,9 @@ dependencies = [
 
 [[package]]
 name = "nix"
-version = "0.31.4"
+version = "0.32.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2bc81ce8148d3b4f3274da811f11cdd824ae661ee4ef732cdb229825cf5be7f7"
+checksum = "77730ed34f01f4990cb2ea67fec715ecebc6fab9a6396cf83c5529b13f581bdc"
 dependencies = [
  "bitflags",
  "cfg-if",
@@ -2326,9 +2321,9 @@ dependencies = [
 
 [[package]]
 name = "object_store"
-version = "0.14.2"
+version = "0.14.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f1796bc93603f78c5760a69f2d58badc9618d22adade0a95385bb2adbae4eb94"
+checksum = "051c2a7c924939feca727590c50b06d1dbe6cd3842f017c5229980cfabbf9c89"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2337,10 +2332,9 @@ dependencies = [
  "futures-core",
  "futures-util",
  "http",
- "humantime",
  "itertools",
  "nix",
- "parking_lot 0.12.5",
+ "parking_lot",
  "percent-encoding",
  "thiserror",
  "tokio",
@@ -2349,7 +2343,7 @@ dependencies = [
  "walkdir",
  "wasm-bindgen-futures",
  "web-time",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -2363,16 +2357,6 @@ name = "once_cell_polyfill"
 version = "1.70.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
-
-[[package]]
-name = "parking_lot"
-version = "0.12.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "93857453250e3077bd71ff98b6a65ea6621a19bb0f559a85248955ac12c45a1a"
-dependencies = [
- "lock_api 0.4.14",
- "parking_lot_core 0.9.12",
-]
 
 [[package]]
 name = "parking_lot"
@@ -3301,7 +3285,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.3",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
