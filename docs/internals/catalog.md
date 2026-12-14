@@ -40,21 +40,23 @@ References: [CREATE DATABASE](https://docs.snowflake.com/en/sql-reference/sql/cr
    | Statement | `statementTypeId` | Source |
    |---|---|---|
    | `SELECT` | `0x1000` | recorded |
-   | `INSERT` | `0x3100` | not recorded |
-   | `USE` (any target) | `0x4300` | recorded for DATABASE and SCHEMA |
-   | `SHOW` (any) | `0x4400` | recorded for TABLES and DATABASES |
-   | `DESCRIBE` (any) | `0x4500` | recorded for TABLE |
+   | `INSERT` | `0x3100` | recorded |
+   | `USE` (any target) | `0x4300` | recorded for DATABASE, SCHEMA, ROLE and WAREHOUSE |
+   | `SHOW` (any) | `0x4400` | recorded for eight object types |
+   | `DESCRIBE` (any) | `0x4500` | recorded for TABLE, WAREHOUSE, DATABASE, SCHEMA and VIEW |
    | `COMMIT` | `0x5100` | recorded |
-   | `ROLLBACK` | `0x5000` (transaction family) | not recorded |
-   | `CREATE DATABASE` | `0x6100` | recorded |
+   | `ROLLBACK` | `0x5200` | recorded |
    | `CREATE TABLE` | `0x6101` | recorded |
-   | `CREATE` of other types (schema, warehouse, ...) | `0x6000` (DDL family) | not recorded |
+   | `CREATE ROLE` | `0x6105` | recorded |
+   | `CREATE VIEW` (secure or not) | `0x6114` | recorded for a plain view |
+   | `CREATE` of other types (database, schema, warehouse, ...) | `0x6100` | recorded for DATABASE, SCHEMA and WAREHOUSE |
    | `ALTER TABLE ... ADD COLUMN` | `0x6202` | recorded |
-   | Other `ALTER` (table drop column or rename, other types) | `0x6000` (DDL family) | not recorded |
-   | `DROP` (any type) | `0x6300` | recorded for TABLE and DATABASE |
-   | `UNDROP` | `0x6000` (DDL family) | not recorded |
+   | `ALTER TABLE ... DROP COLUMN` | `0x6203` | recorded |
+   | Other `ALTER` (table rename, mixed table changes, other types) | `0x6200` | recorded for `ALTER WAREHOUSE`/`ALTER DATABASE ... SET` |
+   | `DROP` (any type) | `0x6300` | recorded for TABLE, DATABASE, SCHEMA and VIEW |
+   | `UNDROP` (any type) | `0x6800` | recorded for TABLE and SCHEMA |
 
-   Recordings: Python connector 5.4.0 against Snowflake, table in #36. Where two recorded variants of a statement share one id (USE, SHOW, DROP), the other variants get it too; where the id varies (CREATE by object type, transaction statements), the unrecorded ones get their family value. `ALTER SESSION` (`0x4100`), `SET` of a variable (`0x6901`) and `BEGIN` (`0x5400`) were recorded too, and their constants are in `snowmock-protocol`, but snowmock does not support those statements yet.
+   Recordings: Python connector 5.4.0 against Snowflake, tables in #36 and #116. Where every recorded variant of a statement shares one id (USE, SHOW, DESCRIBE, DROP, UNDROP), the other variants get it too. CREATE and ALTER ids vary with the object type or the action, so variants snowmock does not tell apart get the value recorded for most types (`0x6100`, `0x6200`); some unrecorded ones (a materialized view, a database role) may differ on Snowflake. `ALTER SESSION` (`0x4100`), `BEGIN` (`0x5400`), `UPDATE`/`DELETE`/`MERGE` (`0x3200`/`0x3300`/`0x3400`), `TRUNCATE TABLE` (`0x6210`), `ALTER TABLE ... RENAME COLUMN` (`0x6402`), `GRANT`/`REVOKE` (`0x6600`/`0x6700`) and `SET`/`UNSET` of a variable (`0x6901`/`0x6902`) were recorded too, and their constants are in `snowmock-protocol`, but snowmock does not support those statements yet.
 
 ## Differences
 
@@ -71,7 +73,7 @@ References: [CREATE DATABASE](https://docs.snowflake.com/en/sql-reference/sql/cr
   - `DESCRIBE TABLE`: `write default` is NULL, as in the recording for plain columns.
   - Which of these Snowflake leaves NULL and which it fills hasn't been recorded for every column, so the values above are snowmock's choice.
 - Error codes for a duplicate column in `ALTER TABLE ADD COLUMN` have been recorded (#36) but not yet compared with snowmock's.
-- The `statementTypeId` values marked "not recorded" above, and the values given to unrecorded variants of USE, SHOW, DESCRIBE and DROP, have not been checked against recorded traffic: `INSERT`, `ROLLBACK`, `CREATE` of types other than database and table, `ALTER` other than `ALTER TABLE ... ADD COLUMN`, `UNDROP`, `USE WAREHOUSE`/`USE ROLE`, `SHOW` other than TABLES and DATABASES, `DESCRIBE` other than TABLE, and `DROP` of types other than table and database. UPDATE, DELETE and MERGE are not supported yet; their constants (`0x3200`, `0x3300`, `0x3400`) are not recorded either.
+- `statementTypeId` values for variants that have not been recorded follow the rule above and are not checked against Snowflake: `CREATE` of types other than database, schema, warehouse, table, role and view; `ALTER` other than the recorded ones; and `SHOW`, `DESCRIBE`, `DROP`, `UNDROP` and `USE` of unrecorded types.
 - No conformance cases exist yet, so these features are L2 rather than L3.
 
 ## Try it

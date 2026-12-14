@@ -134,25 +134,27 @@ pub(crate) fn binds(
     Ok(out)
 }
 
-/// The `statementTypeId` Snowflake reports for a kind of statement. Kinds
-/// whose id varies with details snowmock does not track (other object types
-/// or actions) get their family value; see `docs/internals/catalog.md`.
+/// The `statementTypeId` Snowflake reports for a kind of statement. Variants
+/// snowmock does not tell apart (other object types or ALTER actions) get the
+/// value recorded for the common case; see `docs/internals/catalog.md`.
 fn statement_type_id(kind: StatementKind) -> u32 {
     match kind {
         StatementKind::Select => statement_type::SELECT,
         StatementKind::Insert => statement_type::INSERT,
-        StatementKind::CreateDatabase => statement_type::CREATE_DATABASE,
+        StatementKind::CreateDatabase | StatementKind::CreateOther => statement_type::CREATE,
         StatementKind::CreateTable => statement_type::CREATE_TABLE,
+        StatementKind::CreateRole => statement_type::CREATE_ROLE,
+        StatementKind::CreateView => statement_type::CREATE_VIEW,
         StatementKind::AlterTableAddColumn => statement_type::ALTER_TABLE_ADD_COLUMN,
-        StatementKind::CreateOther | StatementKind::AlterOther | StatementKind::Undrop => {
-            statement_type::DDL
-        }
+        StatementKind::AlterTableDropColumn => statement_type::ALTER_TABLE_DROP_COLUMN,
+        StatementKind::AlterOther => statement_type::ALTER,
         StatementKind::Drop => statement_type::DROP,
+        StatementKind::Undrop => statement_type::UNDROP,
         StatementKind::Use => statement_type::USE,
         StatementKind::Show => statement_type::SHOW,
         StatementKind::Describe => statement_type::DESCRIBE,
         StatementKind::Commit => statement_type::COMMIT,
-        StatementKind::Rollback => statement_type::TRANSACTION,
+        StatementKind::Rollback => statement_type::ROLLBACK,
     }
 }
 

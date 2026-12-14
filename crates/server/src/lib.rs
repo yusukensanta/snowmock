@@ -486,21 +486,42 @@ mod tests {
 
     #[tokio::test]
     async fn statement_type_ids_match_recorded_snowflake_traffic() {
-        // Ids recorded from Snowflake with the Python connector 5.4.0 (#99).
+        // Ids recorded from Snowflake with the Python connector 5.4.0: #99,
+        // and the table in #116 (recorded 2026-12-14).
         let app = app();
         let token = login(&app).await;
         for (text, id) in [
             ("select 1", 0x1000),
             ("create database d", 0x6100),
+            ("create warehouse w", 0x6100),
             ("create table t (id int)", 0x6101),
+            ("create role r", 0x6105),
+            ("create view v as select 1 as a", 0x6114),
+            ("alter warehouse w set comment = 'x'", 0x6200),
             ("alter table t add column note varchar", 0x6202),
+            ("alter table t drop column note", 0x6203),
+            ("insert into t values (1)", 0x3100),
             ("show tables", 0x4400),
             ("show databases", 0x4400),
+            ("show schemas", 0x4400),
+            ("show warehouses", 0x4400),
+            ("show parameters", 0x4400),
+            ("show users", 0x4400),
+            ("show roles", 0x4400),
+            ("show views", 0x4400),
             ("describe table t", 0x4500),
+            ("describe warehouse w", 0x4500),
+            ("describe view v", 0x4500),
             ("use database d", 0x4300),
             ("use schema d.public", 0x4300),
+            ("use role r", 0x4300),
+            ("use warehouse w", 0x4300),
             ("commit", 0x5100),
+            ("rollback", 0x5200),
+            ("drop view v", 0x6300),
             ("drop table t", 0x6300),
+            ("create schema s", 0x6100),
+            ("drop schema s", 0x6300),
             ("drop database d", 0x6300),
         ] {
             let res = sql(&app, &token, text).await;
@@ -509,24 +530,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unrecorded_statement_kinds_report_a_family_or_shared_value() {
-        // Not recorded (#99); the choices are listed in docs/internals/catalog.md.
+    async fn unrecorded_statement_variants_share_the_recorded_value() {
+        // Not recorded; the choices are listed in docs/internals/catalog.md.
         let app = app();
         let token = login(&app).await;
         for (text, id) in [
             ("create database d", 0x6100),
-            ("create schema s", 0x6000),
-            ("create warehouse w", 0x6000),
             ("create table t (id int)", 0x6101),
-            ("insert into t values (1)", 0x3100),
-            ("alter table t rename to t2", 0x6000),
-            ("alter warehouse w set comment = 'x'", 0x6000),
-            ("show schemas", 0x4400),
-            ("describe warehouse w", 0x4500),
-            ("use warehouse w", 0x4300),
-            ("rollback", 0x5000),
-            ("drop schema s", 0x6300),
-            ("drop warehouse w", 0x6300),
+            ("create stage st", 0x6100),
+            ("create database role dr", 0x6100),
+            ("create materialized view mv as select 1 as a", 0x6100),
+            ("alter table t rename to t2", 0x6200),
+            ("alter stage st set comment = 'x'", 0x6200),
+            ("alter stage st unset comment", 0x6200),
+            ("show stages", 0x4400),
+            ("describe stage st", 0x4500),
+            ("drop stage st", 0x6300),
+            ("undrop stage st", 0x6800),
         ] {
             let res = sql(&app, &token, text).await;
             assert_eq!(res["data"]["statementTypeId"], id, "{text}: {res}");
@@ -544,6 +564,9 @@ mod tests {
             ("show tables", 0x4400),
             ("describe table t", 0x4500),
             ("use database d", 0x4300),
+            ("create role r", 0x6105),
+            ("alter table t drop column id", 0x6203),
+            ("rollback", 0x5200),
         ] {
             let res = call(
                 &app,
