@@ -29,7 +29,7 @@ use std::collections::BTreeMap;
 
 use snowmock_catalog::object_types::ObjectType;
 use snowmock_catalog::{ColumnDef, CreateMode, TableKind};
-use snowmock_core::{SfError, SfResult, Value};
+use snowmock_core::{SfError, SfResult, SfType, Value};
 use sqlparser::ast::Statement;
 use sqlparser::dialect::SnowflakeDialect;
 use sqlparser::parser::Parser;
@@ -78,8 +78,16 @@ impl ContextFunction {
 /// An expression that needs no table data.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ConstExpr {
-    /// A literal value.
+    /// A literal value, of the type its value implies ([`Value::literal_type`]).
     Literal(Value),
+    /// A literal whose type is not the one its value implies: `+5` is
+    /// `NUMBER(2, 0)`.
+    Typed {
+        /// The value.
+        value: Value,
+        /// The column type to report.
+        ty: SfType,
+    },
     /// A value from the session context.
     Context(ContextFunction),
     /// A bind variable, supplied with the request.
@@ -489,26 +497,118 @@ mod tests {
     }
 
     #[test]
-    fn literals_keep_exact_values() {
-        let it = items("select 12.50, -0.005, 1e3, true, null, 'x'");
+    fn numeric_literals_are_exact_values_without_trailing_zeros() {
+        let it = items("select 12.50, -0.005, 1e3, -1.5e-3, true, null, 'x'");
+        let names: Vec<&str> = it.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["12.50", "-0.005", "1E3", "-1.5E-3", "TRUE", "NULL", "'X'"]
+        );
         let exprs: Vec<ConstExpr> = it.into_iter().map(|i| i.expr).collect();
         assert_eq!(
             exprs,
             [
                 ConstExpr::Literal(Value::Number {
-                    unscaled: 1250,
-                    scale: 2
+                    unscaled: 125,
+                    scale: 1
                 }),
                 ConstExpr::Literal(Value::Number {
                     unscaled: -5,
                     scale: 3
                 }),
-                ConstExpr::Literal(Value::Float(1000.0)),
+                ConstExpr::Literal(Value::Number {
+                    unscaled: 1000,
+                    scale: 0
+                }),
+                ConstExpr::Literal(Value::Number {
+                    unscaled: -15,
+                    scale: 4
+                }),
                 ConstExpr::Literal(Value::Boolean(true)),
                 ConstExpr::Literal(Value::Null),
                 ConstExpr::Literal(Value::Text("x".into())),
             ]
         );
+    }
+
+    /// Edge cases recorded from Snowflake (#93).
+    #[test]
+    fn signed_and_parenthesized_numeric_literals() {
+        let it = items("select -5, +5, -0.0, (1.50), -(2.50), +2.50, +1e400");
+        let names: Vec<&str> = it.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["-5", "+5", "-0.0", "(1.50)", "-(2.50)", "+2.50", "+1E400"]
+        );
+        let exprs: Vec<ConstExpr> = it.into_iter().map(|i| i.expr).collect();
+        let num = |unscaled, scale| Value::Number { unscaled, scale };
+        assert_eq!(
+            exprs,
+            [
+                ConstExpr::Literal(num(-5, 0)),
+                // The `+` counts as a digit; `-` does not.
+                ConstExpr::Typed {
+                    value: num(5, 0),
+                    ty: SfType::Number {
+                        precision: 2,
+                        scale: 0
+                    }
+                },
+                ConstExpr::Literal(num(0, 0)),
+                ConstExpr::Literal(num(15, 1)),
+                ConstExpr::Literal(num(-25, 1)),
+                ConstExpr::Typed {
+                    value: num(25, 1),
+                    ty: SfType::Number {
+                        precision: 3,
+                        scale: 1
+                    }
+                },
+                ConstExpr::Literal(Value::Float(f64::INFINITY)),
+            ]
+        );
+    }
+
+    #[test]
+    fn numeric_literals_beyond_38_digits() {
+        let it = items("select 1e38, 1e-38, 1.23456789012345678901234567890123456789, 1e400");
+        let exprs: Vec<ConstExpr> = it.into_iter().map(|i| i.expr).collect();
+        assert_eq!(
+            exprs,
+            [
+                ConstExpr::Literal(Value::Float(1e38)),
+                ConstExpr::Literal(Value::Float(1e-38)),
+                ConstExpr::Literal(Value::Float(1.234_567_890_123_456_7)),
+                ConstExpr::Literal(Value::Float(f64::INFINITY)),
+            ]
+        );
+        // 38 digits still fit a NUMBER.
+        assert_eq!(
+            items("select 99999999999999999999999999999999999999")[0].expr,
+            ConstExpr::Literal(Value::Number {
+                unscaled: 99_999_999_999_999_999_999_999_999_999_999_999_999,
+                scale: 0
+            })
+        );
+        // An integer literal does not fall back to FLOAT: it is an error.
+        for sql in [
+            "select 123456789012345678901234567890123456789",
+            "select -123456789012345678901234567890123456789",
+        ] {
+            let err = compile(sql).unwrap_err();
+            assert_eq!(
+                (err.code.as_str(), err.sqlstate.as_str()),
+                ("001067", "42601"),
+                "{sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn negating_a_non_number_is_left_to_the_engine() {
+        for sql in ["select -'a'", "select -true", "select -current_user()"] {
+            assert!(matches!(compiled(sql), Compiled::Query(_)), "{sql}");
+        }
     }
 
     #[test]
@@ -610,7 +710,7 @@ mod tests {
                 name: name(&["ORDERS"]),
                 if_exists: false,
                 changes: vec![TableChange::AddColumn {
-                    column: ColumnDef::new("STATUS", snowmock_core::SfType::TEXT),
+                    column: ColumnDef::new("STATUS", SfType::TEXT),
                     if_not_exists: false,
                 }],
             }
