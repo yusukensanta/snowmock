@@ -51,7 +51,7 @@ describe("warehouses, roles and users read back like Snowflake", () => {
     expect(desc.rows.map((r) => [r.name, r.kind])).toEqual([["TF_WH", "WAREHOUSE"]]);
 
     const err = await query(conn, "alter warehouse tf_wh set warehouse_size = 'HUGE'").catch((e) => e);
-    expect(err.code).toBe("SNOWMOCK-0400");
+    expect(err.code).toBe("001421"); // recorded (#118)
   });
 
   it("role: create, show", async () => {
