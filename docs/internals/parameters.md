@@ -18,11 +18,13 @@ References: [Parameters](https://docs.snowflake.com/en/sql-reference/parameters)
   - `show_parameters` takes a scope and a list of overrides, most specific first, and reports the first override that sets each parameter together with its level.
   - The column list is checked against `registry/schemas/show_parameters.yaml`.
 - **Values** are the object's own properties. `CREATE WAREHOUSE w STATEMENT_TIMEOUT_IN_SECONDS = 60` or `ALTER USER u SET TIMEZONE = '…'` sets the value at that level. `UNSET` returns to the default.
-  - `parameters::normalize` checks types: booleans become `true`/`false`, and numbers must parse.
+  - `parameters::normalize` checks types: booleans must be `true` or `false` in any case and become lower case, and numbers must parse and are kept as written.
 - **Login**: drivers may send parameters in the login request (`SESSION_PARAMETERS`). Snowflake sets each known one for the session, so `SHOW PARAMETERS` reports it at level `SESSION`. Recorded behaviour is in issue #95.
   - `snowmock-protocol` keeps the parameters in the order they were sent, and the server turns each JSON value into text (`7` → `7`, `false` → `false`). Nulls, arrays and objects are dropped.
   - `parameters::session_values` matches names case-insensitively and keeps the ones that can be set for a session. That includes warehouse parameters such as `STATEMENT_TIMEOUT_IN_SECONDS`, but not user object parameters such as `NETWORK_POLICY`. When a name comes twice in different case, the later value counts.
-  - Values are checked against the parameter's type only. Numbers must be whole (`"7"` as text is fine, `"abc"` or `2.5` is not). Booleans take `true`/`false`, `yes`/`no` or `1`/`0` in any case and are stored as `true`/`false`. A value that does not fit is dropped without an error, like an unknown name, and the login still succeeds.
+  - Values are checked against the parameter's type only, more loosely than in DDL (recorded in issue #121).
+    - A boolean is `true` only when the text is `true` in any case (JSON `true` arrives as that text). Every other value, such as `1`, `yes`, `on`, `0`, `abc` or JSON `1`, is stored as `false` at level `SESSION`; none is dropped.
+    - A number must be written as an integer: digits with an optional sign. It is stored without a `+` or leading zeros (`"+7"` and `"007"` become `7`, `"7"` as text is fine). Anything else (`"7.0"`, `2.5`, `" 7"`, `"abc"`, JSON null) is dropped without an error, like an unknown name, and the login still succeeds. When a later duplicate is dropped this way, an earlier valid value stays.
   - `Service::login` stores the result on the session.
 - **Scopes**: `SESSION` (and `SHOW PARAMETERS` with no scope) reports the values sent at login with level `SESSION` and defaults for the rest. `ACCOUNT` shows defaults. `IN USER u` / `IN WAREHOUSE w` look the object up (`002003` when it is missing) and report its overrides.
 

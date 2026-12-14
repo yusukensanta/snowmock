@@ -456,6 +456,21 @@ fn secondary_roles(o: &CatalogObject) -> String {
     )
 }
 
+/// `ALLOWED_INTERFACES` shown upper-cased in brackets: the default is `[ALL]`.
+/// A list value (`('A', 'B')`) renders as `[A, B]`, the form Snowflake uses in its
+/// 001422 error message; no valid multi-value list was found to record, so this is an
+/// assumption, not recorded from Snowflake.
+fn allowed_interfaces(o: &CatalogObject) -> String {
+    let items: Vec<String> = prop(o, "ALLOWED_INTERFACES")
+        .unwrap_or("ALL")
+        .trim_matches(|c| c == '(' || c == ')')
+        .split(',')
+        .map(|r| r.trim().trim_matches('\'').to_ascii_uppercase())
+        .filter(|r| !r.is_empty())
+        .collect();
+    format!("[{}]", items.join(", "))
+}
+
 fn user_row(o: &CatalogObject) -> Vec<Value> {
     let opt = |k: &str| Value::opt_text(prop(o, k).map(str::to_string));
     let has = |k: &str| {
@@ -498,8 +513,7 @@ fn user_row(o: &CatalogObject) -> Vec<Value> {
         Value::text("false"),
         Value::text("false"),
         Value::text("false"),
-        // allowed_interfaces: not modelled.
-        Value::Null,
+        Value::text(allowed_interfaces(o)),
         Value::text("false"),
     ]
 }

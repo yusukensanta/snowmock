@@ -263,15 +263,18 @@ pub fn normalize(props: &mut BTreeMap<String, String>) -> SfResult<()> {
 }
 
 /// The session-level values among parameters a client sent at login, keyed by
-/// upper-case name and normalised like [`normalize`]. Names match
-/// case-insensitively, and when one is sent twice the later value counts.
-/// Unknown names, parameters that cannot be set for a session, and values that
-/// do not parse as the parameter's type are dropped without an error, as
-/// Snowflake does at login: drivers send client-side settings here too.
+/// upper-case name in the form SHOW prints them. Names match case-insensitively,
+/// and when one is sent twice the later value counts. Unknown names, parameters
+/// that cannot be set for a session, and numbers not written as integers are
+/// dropped without an error, as Snowflake does at login: drivers send client-side
+/// settings here too.
 ///
-/// Booleans also accept `yes`/`no` and `1`/`0` here. Values are only checked
-/// against their type, not against a parameter's own rules (a valid time zone,
-/// a range), which on Snowflake fail the login.
+/// Login parses values more loosely than DDL ([`normalize`]), as recorded on
+/// Snowflake (#121): a boolean is true only for `true` in any case and false
+/// for any other value, and a number may carry a sign or leading zeros
+/// (`+7` and `007` are stored as `7`). Values are only checked against their
+/// type, not against a parameter's own rules (a valid time zone, a range),
+/// which on Snowflake fail the login.
 #[must_use]
 pub fn session_values<K, V>(sent: impl IntoIterator<Item = (K, V)>) -> BTreeMap<String, String>
 where
@@ -284,22 +287,15 @@ where
             if !ParamLevel::Session.applies(param) {
                 return None;
             }
+            let value = value.as_ref();
             let value = match param.ty {
-                ParamType::Boolean => login_boolean(value.as_ref())?.to_string(),
-                _ => normalized(param, value.as_ref())?,
+                ParamType::Boolean => value.eq_ignore_ascii_case("true").to_string(),
+                ParamType::Number => value.parse::<i64>().ok()?.to_string(),
+                ParamType::String => value.to_string(),
             };
             Some((param.name.to_string(), value))
         })
         .collect()
-}
-
-/// A boolean as a client may send it at login, as SHOW prints it.
-fn login_boolean(value: &str) -> Option<&'static str> {
-    match value.to_ascii_lowercase().as_str() {
-        "true" | "yes" | "1" => Some("true"),
-        "false" | "no" | "0" => Some("false"),
-        _ => None,
-    }
 }
 
 #[cfg(test)]
@@ -439,12 +435,12 @@ mod tests {
             ("Client_Prefetch_Threads", "7"),
             // Warehouse parameters can be set for a session too.
             ("STATEMENT_TIMEOUT_IN_SECONDS", "60"),
-            // Dropped: unknown, not a whole number, not a boolean, or not a
-            // session parameter.
+            // Any boolean other than `true` is false.
+            ("USE_CACHED_RESULT", "maybe"),
+            // Dropped: unknown, not a whole number, or not a session parameter.
             ("NOT_A_PARAMETER_XYZ", "x"),
             ("LOCK_TIMEOUT", "soon"),
             ("CLIENT_RESULT_CHUNK_SIZE", "2.5"),
-            ("USE_CACHED_RESULT", "maybe"),
             ("NETWORK_POLICY", "p"),
         ];
         let values = session_values(sent);
@@ -454,6 +450,7 @@ mod tests {
             ("QUERY_TAG", ""),
             ("STATEMENT_TIMEOUT_IN_SECONDS", "60"),
             ("TIMEZONE", "Europe/Paris"),
+            ("USE_CACHED_RESULT", "false"),
         ]
         .into_iter()
         .map(|(k, v)| (k.to_string(), v.to_string()))
@@ -481,23 +478,45 @@ mod tests {
         );
     }
 
+    // The tables below were recorded on a real account (2026-12-14, #121):
+    // `SESSION_PARAMETERS` sent at login, read back with `SHOW PARAMETERS … IN
+    // SESSION`. JSON `true` and `1` reach `session_values` as the text `true`
+    // and `1` (the server spells them out); JSON null never reaches it.
+
     #[test]
-    fn session_values_accept_boolean_spellings_at_login() {
-        for (sent, shown) in [
-            ("false", "false"),
-            ("No", "false"),
-            ("0", "false"),
-            ("TRUE", "true"),
-            ("yes", "true"),
-            ("1", "true"),
-        ] {
-            let values = session_values([("AUTOCOMMIT", sent)]);
-            assert_eq!(values["AUTOCOMMIT"], shown, "{sent}");
+    fn session_values_store_only_true_as_a_true_boolean() {
+        for sent in ["true", "TRUE", "True"] {
+            let values = session_values([("ABORT_DETACHED_QUERY", sent)]);
+            assert_eq!(values["ABORT_DETACHED_QUERY"], "true", "{sent}");
         }
-        assert_eq!(session_values([("AUTOCOMMIT", "2")]), BTreeMap::new());
+    }
+
+    #[test]
+    fn session_values_store_any_other_boolean_as_false() {
+        for sent in ["1", "yes", "on", "abc", "0", "false", "No"] {
+            let values = session_values([("ABORT_DETACHED_QUERY", sent)]);
+            assert_eq!(values["ABORT_DETACHED_QUERY"], "false", "{sent:?}");
+        }
         // DDL stays strict: only true/false.
         let mut ddl: BTreeMap<String, String> = [("AUTOCOMMIT".into(), "no".into())].into();
         assert!(normalize(&mut ddl).is_err());
+    }
+
+    #[test]
+    fn session_values_normalise_whole_numbers() {
+        for (sent, stored) in [("+7", "7"), ("007", "7"), ("7", "7")] {
+            let values = session_values([("STATEMENT_TIMEOUT_IN_SECONDS", sent)]);
+            assert_eq!(values["STATEMENT_TIMEOUT_IN_SECONDS"], stored, "{sent}");
+        }
+        for sent in ["7.0", " 7", "abc"] {
+            let values = session_values([("STATEMENT_TIMEOUT_IN_SECONDS", sent)]);
+            assert_eq!(values, BTreeMap::new(), "{sent:?}");
+        }
+        // DDL keeps the number as written.
+        let mut ddl: BTreeMap<String, String> =
+            [("STATEMENT_TIMEOUT_IN_SECONDS".into(), "+7".into())].into();
+        normalize(&mut ddl).unwrap();
+        assert_eq!(ddl["STATEMENT_TIMEOUT_IN_SECONDS"], "+7");
     }
 
     #[test]
@@ -512,6 +531,11 @@ mod tests {
             ("client_prefetch_threads", "abc"),
         ]);
         assert_eq!(values["CLIENT_PREFETCH_THREADS"], "7");
+        let values = session_values([
+            ("statement_timeout_in_seconds", "7"),
+            ("STATEMENT_TIMEOUT_IN_SECONDS", "abc"),
+        ]);
+        assert_eq!(values["STATEMENT_TIMEOUT_IN_SECONDS"], "7");
     }
 
     #[test]
