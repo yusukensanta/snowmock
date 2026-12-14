@@ -65,7 +65,7 @@ References: [CREATE DATABASE](https://docs.snowflake.com/en/sql-reference/sql/cr
 - `SHOW ... HISTORY`, `CLONE`, `CREATE TABLE ... AS SELECT`/`LIKE`, check constraints, and most `ALTER TABLE` actions other than add column, drop column and rename are not supported (`SNOWMOCK-0001`).
 - An unqualified target of `ALTER TABLE ... RENAME TO` stays in the table's own schema.
 - Dropping the session's current database leaves the session context unchanged. Later statements fail with "does not exist".
-- `SHOW` reports `rows` and `bytes` as 0, because there is no data yet. Retention, clustering and search-optimization columns show defaults.
+- `SHOW TABLES` sums `rows` and `bytes` over the partitions of the table's current version. `bytes` is the size of snowmock's Parquet files, so it differs from the figure Snowflake reports for the same data. Retention, clustering and search-optimization columns show defaults.
 - Columns for features snowmock doesn't model show fixed values:
   - `SHOW DATABASES`: `resharing_settings` is NULL, like `object_visibility` and `data_quality_monitoring_settings`.
   - `SHOW SCHEMAS`: `classification_profile_database`, `classification_profile_schema` and `classification_profile` are NULL (no classification profiles); `is_nested` is the text `false` (recorded; snowmock has no nested schemas).

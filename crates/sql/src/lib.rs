@@ -1035,6 +1035,64 @@ mod tests {
         ));
     }
 
+    // Recorded on a real account (#98, #115).
+    #[test]
+    fn show_without_a_scope_clause_rejects_in() {
+        assert!(matches!(
+            compiled("show event routing tables like 'x%'"),
+            Compiled::ShowObjects {
+                scope: ShowScope::Default,
+                ..
+            }
+        ));
+        for (sql, line, position) in [
+            ("show event routing tables in account", 1, 29),
+            ("show event routing tables in database", 1, 29),
+            ("show event routing tables in database d", 1, 29),
+            ("show event routing tables in schema d.s", 1, 29),
+            ("show event routing tables in d", 1, 29),
+            ("show event routing tables like 'X%' in account", 1, 39),
+            ("show event routing tables\n  in account", 2, 5),
+            ("show event routing tables  in account", 1, 30),
+            // Positions count the text as written, escapes included.
+            (r"show event routing tables like 'a\\b' in account", 1, 41),
+            (r"show event routing tables like 'a\nb' in account", 1, 41),
+            ("show event routing tables like 'it''s' in account", 1, 42),
+            // Characters, not bytes.
+            ("show event routing tables like 'éé' in account", 1, 39),
+            ("show event routing tables\t-- note\n in account", 2, 4),
+        ] {
+            let err = compile(sql).unwrap_err();
+            assert_eq!(
+                (err.code.as_str(), err.sqlstate.as_str(), err.message),
+                (
+                    "000904",
+                    "42000",
+                    format!(
+                        "SQL compilation error: error line {line} at position {position}\ninvalid identifier 'TOK_IN'"
+                    )
+                ),
+                "{sql}"
+            );
+        }
+        let err = compile("show event routing tables in").unwrap_err();
+        assert_eq!(
+            (err.code.as_str(), err.message.as_str()),
+            (
+                "001003",
+                "SQL compilation error:\nsyntax error line 1 at position 28 unexpected '<EOF>'."
+            )
+        );
+        // Types whose SHOW has a scope clause keep it.
+        assert!(matches!(
+            compiled("show warehouses in account"),
+            Compiled::ShowObjects {
+                scope: ShowScope::Account,
+                ..
+            }
+        ));
+    }
+
     #[test]
     fn show_parameters_scopes() {
         assert_eq!(
