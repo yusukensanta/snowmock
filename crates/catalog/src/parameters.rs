@@ -242,24 +242,56 @@ fn normalized(param: &Parameter, value: &str) -> Option<String> {
     }
 }
 
+/// How a value was probably written, for echoing it in an error: numbers
+/// bare, anything else in quotes. Snowflake echoes the literal as written
+/// (`['abc']`, `[1.5]`, an unquoted word bare); the parser keeps only the
+/// value, so an unquoted word comes out quoted here.
+pub(crate) fn as_written(value: &str) -> String {
+    let digits = value.strip_prefix(['-', '+']).unwrap_or(value);
+    let numeric = !digits.is_empty()
+        && digits.chars().all(|c| c.is_ascii_digit() || c == '.')
+        && digits.chars().filter(|&c| c == '.').count() <= 1
+        && digits != ".";
+    if numeric {
+        value.to_string()
+    } else {
+        format!("'{value}'")
+    }
+}
+
+/// `001008`: a value that does not fit the parameter or property (recorded,
+/// #118). `shown` is the value as the message prints it.
+pub(crate) fn invalid_value(key: &str, shown: &str) -> SfError {
+    SfError::new(
+        "001008",
+        "22023",
+        format!("SQL compilation error:\ninvalid value [{shown}] for parameter '{key}'"),
+    )
+}
+
 /// Validates and normalises known parameters in a property map (booleans to
-/// `true`/`false`, numbers checked). Unknown keys are left alone.
+/// `true`/`false`, numbers checked, `TIMEZONE` a time zone name). Unknown keys
+/// are left alone.
 ///
 /// # Errors
-/// `SNOWMOCK-0400` for a value of the wrong type (Snowflake's code is to be
-/// recorded, #36).
+/// `001008` for a value of the wrong type, as Snowflake reports it (#118).
 pub fn normalize(props: &mut BTreeMap<String, String>) -> SfResult<()> {
     for (key, value) in props.iter_mut() {
         let Some(param) = find(key) else { continue };
-        *value = normalized(param, value).ok_or_else(|| {
-            SfError::new(
-                "SNOWMOCK-0400",
-                "22023",
-                format!("SQL compilation error:\ninvalid value [{value}] for parameter '{key}'"),
-            )
-        })?;
+        if param.name == "TIMEZONE" && !is_time_zone(value) {
+            // A string parameter: Snowflake prints the value without quotes.
+            return Err(invalid_value(key, value));
+        }
+        *value = normalized(param, value).ok_or_else(|| invalid_value(key, &as_written(value)))?;
     }
     Ok(())
+}
+
+/// Whether `name` is a time zone Snowflake accepts: a name from the tz
+/// database, spelled exactly (recorded, #118: `UTC`, `EST` and `Etc/GMT+9`
+/// pass; `utc`, `JST` and `+09:00` fail).
+fn is_time_zone(name: &str) -> bool {
+    name.parse::<chrono_tz::Tz>().is_ok()
 }
 
 /// The session-level values among parameters a client sent at login, keyed by
@@ -548,6 +580,82 @@ mod tests {
         normalize(&mut ok).unwrap();
         assert_eq!(ok["AUTOCOMMIT"], "false");
         let mut bad: BTreeMap<String, String> = [("LOCK_TIMEOUT".into(), "soon".into())].into();
-        assert_eq!(normalize(&mut bad).unwrap_err().code, "SNOWMOCK-0400");
+        assert_eq!(normalize(&mut bad).unwrap_err().code, "001008");
+    }
+
+    fn error(key: &str, value: &str) -> SfError {
+        let mut props: BTreeMap<String, String> = [(key.into(), value.into())].into();
+        normalize(&mut props).unwrap_err()
+    }
+
+    // Recorded on a real account (#118).
+    #[test]
+    fn wrongly_typed_values_fail_with_001008() {
+        for (key, value, message) in [
+            (
+                "LOCK_TIMEOUT",
+                "abc",
+                "invalid value ['abc'] for parameter 'LOCK_TIMEOUT'",
+            ),
+            (
+                "STATEMENT_TIMEOUT_IN_SECONDS",
+                "1.5",
+                "invalid value [1.5] for parameter 'STATEMENT_TIMEOUT_IN_SECONDS'",
+            ),
+            (
+                "ABORT_DETACHED_QUERY",
+                "maybe",
+                "invalid value ['maybe'] for parameter 'ABORT_DETACHED_QUERY'",
+            ),
+        ] {
+            let err = error(key, value);
+            assert_eq!(
+                (err.code.as_str(), err.sqlstate.as_str()),
+                ("001008", "22023")
+            );
+            assert_eq!(err.message, format!("SQL compilation error:\n{message}"));
+        }
+    }
+
+    #[test]
+    fn time_zones_are_tz_database_names_spelled_exactly() {
+        for good in [
+            "America/Los_Angeles",
+            "Asia/Tokyo",
+            "UTC",
+            "EST",
+            "Etc/GMT+9",
+        ] {
+            let mut props: BTreeMap<String, String> = [("TIMEZONE".into(), good.into())].into();
+            normalize(&mut props).unwrap();
+            assert_eq!(props["TIMEZONE"], good);
+        }
+        for bad in [
+            "Not/AZone",
+            "asia/tokyo",
+            "utc",
+            "JST",
+            "+09:00",
+            "Asia/Tokyo ",
+            "",
+            "123",
+        ] {
+            let err = error("TIMEZONE", bad);
+            assert_eq!(err.code, "001008", "{bad}");
+            assert_eq!(
+                err.message,
+                format!("SQL compilation error:\ninvalid value [{bad}] for parameter 'TIMEZONE'")
+            );
+        }
+    }
+
+    #[test]
+    fn values_are_echoed_as_probably_written() {
+        assert_eq!(as_written("1.5"), "1.5");
+        assert_eq!(as_written("-1"), "-1");
+        assert_eq!(as_written("abc"), "'abc'");
+        assert_eq!(as_written("."), "'.'");
+        assert_eq!(as_written("1.2.3"), "'1.2.3'");
+        assert_eq!(as_written(""), "''");
     }
 }

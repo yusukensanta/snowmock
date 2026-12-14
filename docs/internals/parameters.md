@@ -37,7 +37,7 @@ References: [Parameters](https://docs.snowflake.com/en/sql-reference/parameters)
 - `IN DATABASE`, `SCHEMA`, `TABLE`, `TASK` and `PIPE` are not supported yet (`SNOWMOCK-0001`).
 - Only parameters in the table are listed. The `CLIENT_*` parameters (names, types and defaults) were compared with a real account's `SHOW PARAMETERS LIKE 'CLIENT_%' IN SESSION` (#94); the other defaults are snowmock's best knowledge until they are compared with recorded output (#36).
 - `description` is empty, so no documentation text is copied.
-- A wrongly typed value fails with `SNOWMOCK-0400`; Snowflake's code has not been recorded yet.
+- In DDL (`ALTER USER … SET`, a warehouse's parameters), a value of the wrong type fails with `001008` (recorded, #118). So does a `TIMEZONE` that isn't a tz database name spelled exactly: `UTC` and `EST` pass, `utc` and `JST` don't. Other per-parameter rules (ranges) are only checked for warehouses (see warehouses-roles-users.md).
 
 ## Try it
 

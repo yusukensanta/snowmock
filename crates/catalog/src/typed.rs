@@ -34,12 +34,22 @@ pub fn is_typed(kind: &str) -> bool {
     matches!(kind, "WAREHOUSE" | "ROLE" | "USER")
 }
 
-fn invalid(key: &str, value: &str) -> SfError {
-    // Snowflake's code for this has not been recorded yet (#36).
+// Errors for invalid values, as recorded on a real account (#118). Each kind
+// of failure has its own code. Messages name the key upper-cased: Snowflake
+// echoes some keys as the statement spelled them, which the parser does not keep.
+
+/// `001008`: a value of the wrong type (`'abc'` for a number, `'maybe'` for a
+/// boolean), or a number outside the 32-bit range.
+fn wrong_type(key: &str, value: &str) -> SfError {
+    crate::parameters::invalid_value(key, &crate::parameters::as_written(value))
+}
+
+/// `001422`: a value of the right type that the property does not allow.
+fn not_allowed(key: &str, value: &str) -> SfError {
     SfError::new(
-        "SNOWMOCK-0400",
+        "001422",
         "22023",
-        format!("SQL compilation error:\ninvalid value [{value}] for parameter '{key}'"),
+        format!("SQL compilation error:\ninvalid value '{value}' for property '{key}'"),
     )
 }
 
@@ -48,31 +58,56 @@ fn boolean(props: &mut BTreeMap<String, String>, key: &str) -> SfResult<()> {
         *v = match v.to_ascii_uppercase().as_str() {
             "TRUE" => "TRUE".to_string(),
             "FALSE" => "FALSE".to_string(),
-            _ => return Err(invalid(key, v)),
+            _ => return Err(wrong_type(key, v)),
         };
     }
     Ok(())
 }
 
-fn integer(props: &BTreeMap<String, String>, key: &str, min: i64, max: i64) -> SfResult<()> {
-    if let Some(v) = props.get(key) {
-        let n: i64 = v.parse().map_err(|_| invalid(key, v))?;
-        if !(min..=max).contains(&n) {
-            return Err(invalid(key, v));
-        }
+/// The value of an integer property, if set. Snowflake takes any 32-bit
+/// integer here; ranges are checked by the caller.
+fn integer(props: &BTreeMap<String, String>, key: &str) -> SfResult<Option<i64>> {
+    props
+        .get(key)
+        .map(|v| {
+            v.parse::<i32>()
+                .map(i64::from)
+                .map_err(|_| wrong_type(key, v))
+        })
+        .transpose()
+}
+
+/// An integer property that must lie in `min..=max` (`001422` otherwise).
+fn bounded(props: &BTreeMap<String, String>, key: &str, min: i64, max: i64) -> SfResult<()> {
+    match integer(props, key)? {
+        Some(n) if !(min..=max).contains(&n) => Err(not_allowed(key, &n.to_string())),
+        _ => Ok(()),
     }
-    Ok(())
 }
 
 fn one_of(props: &mut BTreeMap<String, String>, key: &str, allowed: &[&str]) -> SfResult<()> {
     if let Some(v) = props.get_mut(key) {
         let upper = v.to_ascii_uppercase();
         if !allowed.contains(&upper.as_str()) {
-            return Err(invalid(key, v));
+            return Err(not_allowed(key, v));
         }
         *v = upper;
     }
     Ok(())
+}
+
+/// `n` with a comma between groups of three digits, as Snowflake prints
+/// numbers in range errors (`604,800`).
+fn grouped(n: i64) -> String {
+    let digits = n.unsigned_abs().to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    if n < 0 { format!("-{out}") } else { out }
 }
 
 /// Warehouse sizes: canonical key and how SHOW prints it.
@@ -89,14 +124,17 @@ const SIZES: &[(&str, &str, &[&str])] = &[
     ("X6LARGE", "6X-Large", &["X6LARGE", "6X-LARGE"]),
 ];
 
-/// Validates and normalises the properties of a typed object, in place.
-/// Call it with the full property map after every CREATE or ALTER.
+/// Validates and normalises the properties of a typed object named `name`,
+/// in place. Call it with the full property map after every CREATE or ALTER.
 ///
 /// # Errors
-/// `SNOWMOCK-0400` for an invalid value (code to be replaced by Snowflake's, #36).
-pub fn normalize(kind: &str, props: &mut BTreeMap<String, String>) -> SfResult<()> {
+/// Snowflake's code for each kind of invalid value (recorded, #118):
+/// `001008` (wrong type), `001420`/`001421` (warehouse type and size),
+/// `001422` (value not allowed), `001817` (statement timeout out of range),
+/// `090074`/`090075` (cluster counts).
+pub fn normalize(kind: &str, name: &str, props: &mut BTreeMap<String, String>) -> SfResult<()> {
     match kind {
-        "WAREHOUSE" => warehouse(props)?,
+        "WAREHOUSE" => warehouse(name, props)?,
         "USER" => user(props)?,
         _ => return Ok(()),
     }
@@ -104,19 +142,36 @@ pub fn normalize(kind: &str, props: &mut BTreeMap<String, String>) -> SfResult<(
     crate::parameters::normalize(props)
 }
 
-fn warehouse(props: &mut BTreeMap<String, String>) -> SfResult<()> {
+/// The most clusters a warehouse may have.
+const MAX_CLUSTERS: i64 = 300;
+/// The longest statement timeout, in seconds (seven days).
+const MAX_STATEMENT_TIMEOUT: i64 = 604_800;
+
+fn warehouse(name: &str, props: &mut BTreeMap<String, String>) -> SfResult<()> {
     if let Some(v) = props.get_mut("WAREHOUSE_SIZE") {
         let upper = v.to_ascii_uppercase();
         let (key, _, _) = SIZES
             .iter()
             .find(|(_, _, spellings)| spellings.contains(&upper.as_str()))
-            .ok_or_else(|| invalid("WAREHOUSE_SIZE", v))?;
+            .ok_or_else(|| {
+                SfError::new(
+                    "001421",
+                    "22023",
+                    format!(
+                        "SQL compilation error:\ninvalid type of property '{v}' for 'WAREHOUSE_SIZE'"
+                    ),
+                )
+            })?;
         *v = (*key).to_string();
     }
     if let Some(v) = props.get_mut("WAREHOUSE_TYPE") {
         let upper = v.to_ascii_uppercase().replace('_', "-");
         if upper != "STANDARD" && upper != "SNOWPARK-OPTIMIZED" {
-            return Err(invalid("WAREHOUSE_TYPE", v));
+            return Err(SfError::new(
+                "001420",
+                "22023",
+                format!("SQL compilation error:\ninvalid property '{v}' for 'WAREHOUSE_TYPE'"),
+            ));
         }
         *v = upper;
     }
@@ -128,28 +183,70 @@ fn warehouse(props: &mut BTreeMap<String, String>) -> SfResult<()> {
         boolean(props, key)?;
     }
     one_of(props, "SCALING_POLICY", &["STANDARD", "ECONOMY"])?;
-    one_of(props, "GENERATION", &["1", "2"])?;
-    integer(props, "AUTO_SUSPEND", 0, i64::from(i32::MAX))?;
-    integer(props, "MIN_CLUSTER_COUNT", 1, 300)?;
-    integer(props, "MAX_CLUSTER_COUNT", 1, 300)?;
-    integer(props, "QUERY_ACCELERATION_MAX_SCALE_FACTOR", 0, 100)?;
+    if let Some(v) = props.get("GENERATION")
+        && v != "1"
+        && v != "2"
+    {
+        // Snowflake swaps the value and the key in this message (recorded).
+        return Err(not_allowed(v, "GENERATION"));
+    }
+    // Any 32-bit integer, negative ones included (recorded).
+    integer(props, "AUTO_SUSPEND")?;
+    let mut counts = [1, 1];
+    for (count, key) in counts
+        .iter_mut()
+        .zip(["MIN_CLUSTER_COUNT", "MAX_CLUSTER_COUNT"])
+    {
+        let Some(n) = integer(props, key)? else {
+            continue;
+        };
+        if n < 1 {
+            return Err(not_allowed(key, &n.to_string()));
+        }
+        if n > MAX_CLUSTERS {
+            return Err(SfError::new(
+                "090074",
+                "22000",
+                format!(
+                    "Maximum number of clusters for warehouse '{name}' exceeded, requested {n} and limit is {MAX_CLUSTERS}."
+                ),
+            ));
+        }
+        *count = n;
+    }
+    if counts[0] > counts[1] {
+        return Err(SfError::new(
+            "090075",
+            "22000",
+            format!(
+                "Maximum cluster count of warehouse '{name}' cannot be lower than minimum cluster count"
+            ),
+        ));
+    }
+    bounded(props, "QUERY_ACCELERATION_MAX_SCALE_FACTOR", 0, 100)?;
+    // A negative value is reported like a wrongly typed one (recorded for
+    // MAX_CONCURRENCY_LEVEL; assumed for the queued timeout).
     for key in [
         "MAX_CONCURRENCY_LEVEL",
         "STATEMENT_QUEUED_TIMEOUT_IN_SECONDS",
-        "STATEMENT_TIMEOUT_IN_SECONDS",
     ] {
-        integer(props, key, 0, i64::from(i32::MAX))?;
+        if let Some(n) = integer(props, key)?
+            && n < 0
+        {
+            return Err(wrong_type(key, &n.to_string()));
+        }
     }
-    let count = |k: &str| {
-        props
-            .get(k)
-            .and_then(|v| v.parse::<i64>().ok())
-            .unwrap_or(1)
-    };
-    if count("MIN_CLUSTER_COUNT") > count("MAX_CLUSTER_COUNT") {
-        return Err(invalid(
-            "MIN_CLUSTER_COUNT",
-            props.get("MIN_CLUSTER_COUNT").map_or("", String::as_str),
+    if let Some(n) = integer(props, "STATEMENT_TIMEOUT_IN_SECONDS")?
+        && !(0..=MAX_STATEMENT_TIMEOUT).contains(&n)
+    {
+        return Err(SfError::new(
+            "001817",
+            "42601",
+            format!(
+                "SQL compilation error: \nparameter value out of range: {}. Must be between 0 and {}.",
+                grouped(n),
+                grouped(MAX_STATEMENT_TIMEOUT)
+            ),
         ));
     }
     // Only affects the resize itself; Snowflake does not keep it.
@@ -161,8 +258,10 @@ fn user(props: &mut BTreeMap<String, String>) -> SfResult<()> {
     for key in ["MUST_CHANGE_PASSWORD", "DISABLED", "EXT_AUTHN_DUO"] {
         boolean(props, key)?;
     }
+    // Negative DAYS_TO_EXPIRY is accepted (recorded); the other two are
+    // assumed to be the same.
     for key in ["DAYS_TO_EXPIRY", "MINS_TO_UNLOCK", "MINS_TO_BYPASS_MFA"] {
-        integer(props, key, 0, i64::from(i32::MAX))?;
+        integer(props, key)?;
     }
     one_of(
         props,

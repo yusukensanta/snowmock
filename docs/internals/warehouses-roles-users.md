@@ -31,7 +31,10 @@ These three types build on the generic object store ([generic-objects.md](generi
 - No compute runs. A `STARTED` warehouse executes nothing, and the cluster and query counters are always 0.
 - `uuid` is a stable id derived from the name and creation time. `resumed_on` is the creation time until the first resume. `resource_constraint` is always set (`STANDARD_GEN_<n>` for standard warehouses), following Snowflake's 2025_07 behaviour change. None of these are NULL, because the Terraform provider scans them into non-null Go values.
 - `SUSPEND` and `RESUME` can be repeated without error. Snowflake rejects suspending a suspended warehouse, and resuming a started one without `IF SUSPENDED`. Those errors aren't modelled yet.
-- Invalid values fail with `SNOWMOCK-0400`. Snowflake's code and wording for these errors haven't been recorded yet (#36).
+- Invalid values fail with the codes recorded on a real account (#118). Each kind of failure has its own code: `001008` for a value of the wrong type, `001421` for an unknown size, `001420` for an unknown warehouse type, `001422` for a value the property doesn't allow, `001817` for a statement timeout out of range, and `090074` or `090075` for cluster counts. Wording differs in two ways:
+  - Snowflake echoes the value as written, so a bare word appears unquoted. snowmock's parser keeps only the value, so the message quotes anything that isn't a number.
+  - Snowflake names some keys as the statement spelled them (`'auto_suspend'`). snowmock always upper-cases the key.
+- Which negative values are allowed is recorded only for `AUTO_SUSPEND`, `DAYS_TO_EXPIRY` and `MAX_CONCURRENCY_LEVEL`. snowmock treats `MINS_TO_UNLOCK` and `MINS_TO_BYPASS_MFA` like `DAYS_TO_EXPIRY` (any 32-bit integer), and `STATEMENT_QUEUED_TIMEOUT_IN_SECONDS` like `MAX_CONCURRENCY_LEVEL`.
 - There is no RBAC yet:
   - System roles (`ACCOUNTADMIN`, `SYSADMIN`, …) are not listed.
   - `is_default`, `is_inherited` and the grant counts are always `N`/0.

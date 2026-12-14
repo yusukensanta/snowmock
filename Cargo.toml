@@ -29,6 +29,7 @@ parquet = { version = "60", features = ["async", "object_store"] }
 object_store = "0.14"
 sqlparser = { version = "0.64", features = ["visitor"] }
 rusqlite = { version = "0.43", features = ["bundled"] }
+chrono-tz = "0.10"
 
 # runtime and server
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "signal", "net"] }

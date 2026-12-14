@@ -26,7 +26,7 @@ References: [Context functions](https://docs.snowflake.com/en/sql-reference/func
   - Binds work in constant SELECT statements, queries over tables and INSERT. In a table statement each bind becomes a quoted literal in the parsed statement, so a text bind can never change the SQL.
   - **Array binding** (bulk INSERT): each bind carries one value per row, and a one-row `INSERT ... VALUES` becomes one row per element. Arrays must all be the same length.
   - **Stage binding threshold.** On Snowflake, an array bind with at least `CLIENT_STAGE_ARRAY_BINDING_THRESHOLD` cells (rows × columns) does not travel in the request. The driver writes it as CSV, creates a temporary stage `SYSTEM$BIND`, `PUT`s the file there, and the server reads the binds from the stage. Each driver has its own default (Python connector 5.x: 65280, `>=`; Node 3.x: 100000, `>`) and uses the value the server sends with the login response and, for Node, every query response. snowmock sends `i32::MAX` (JDBC reads the value as an `int`), so drivers always bind inline.
-  - A placeholder without a bind fails with `002049`.
+  - A placeholder without a bind fails with `002049`. As recorded (#118), the message gives the line (from 1) and column (from 0) of the first such placeholder.
   - The response's `numberOfBinds` is the number of positions the statement uses, not the number of binds sent.
 - **Describe-only requests.** A request with `describeOnly: true` asks for a statement's result shape without running it. Drivers send one to prepare a statement: the Python connector before every qmark `executemany`, and JDBC and ODBC for prepared statements. `Service::describe` handles it.
   - The reply has the columns, no rows, `numberOfBinds`, `arrayBindSupported`, and the statement's own `statementTypeId` (see [catalog.md](catalog.md)). `arrayBindSupported` is true only for `INSERT ... VALUES` with one row, which tells the driver it may send every row in one array-bound request instead of one request per row.
@@ -40,7 +40,7 @@ References: [Context functions](https://docs.snowflake.com/en/sql-reference/func
 
 ## Differences
 
-- Bind types other than `FIXED`, `REAL`, `TEXT` and `BOOLEAN` (for example `VARIANT`, dates and timestamps) and named binds are reported as not supported. The `002049` message wording has not been checked against recorded traffic yet (#36).
+- Bind types other than `FIXED`, `REAL`, `TEXT` and `BOOLEAN` (for example `VARIANT`, dates and timestamps) and named binds are reported as not supported.
 - `CLIENT_STAGE_ARRAY_BINDING_THRESHOLD` is `i32::MAX` rather than Snowflake's value, so large array binds are always sent inline and never through a `SYSTEM$BIND` stage. Reading binds from a stage needs `PUT`, which snowmock doesn't have yet (#91). A client that sets its own threshold (Node's `arrayBindingThreshold` connection option) still takes the stage path; the `PUT` fails and current Python and Node drivers then retry inline.
 - Describe-only replies don't include per-bind metadata (`metaDataOfBinds`), and a describe doesn't report errors that Snowflake would only find at run time.
 

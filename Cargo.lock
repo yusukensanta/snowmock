@@ -3022,6 +3022,7 @@ checksum = "199905e6153d6405f9728fe44daace35f8f837bbf830bb6e85fbd5828709a886"
 name = "snowmock-catalog"
 version = "0.10.3"
 dependencies = [
+ "chrono-tz",
  "rusqlite",
  "serde",
  "serde_json",

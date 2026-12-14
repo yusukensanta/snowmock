@@ -72,7 +72,6 @@ References: [CREATE DATABASE](https://docs.snowflake.com/en/sql-reference/sql/cr
   - `SHOW TABLES`: `is_dynamic` and `is_cluster_by_auto` are `N`; `row_timestamp` is `OFF` (the Terraform provider reads `ON` as enabled).
   - `DESCRIBE TABLE`: `write default` is NULL, as in the recording for plain columns.
   - Which of these Snowflake leaves NULL and which it fills hasn't been recorded for every column, so the values above are snowmock's choice.
-- Error codes for a duplicate column in `ALTER TABLE ADD COLUMN` have been recorded (#36) but not yet compared with snowmock's.
 - `statementTypeId` values for variants that have not been recorded follow the rule above and are not checked against Snowflake: `CREATE` of types other than database, schema, warehouse, table, role and view; `ALTER` other than the recorded ones; and `SHOW`, `DESCRIBE`, `DROP`, `UNDROP` and `USE` of unrecorded types.
 - No conformance cases exist yet, so these features are L2 rather than L3.
 

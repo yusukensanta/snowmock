@@ -12,7 +12,7 @@
 //! Every projected expression also gets an explicit alias carrying the name
 //! Snowflake would give the column, so result names need no fixing later.
 
-use crate::placeholder::Positions;
+use crate::placeholder::{Placeholder, Positions};
 use std::collections::BTreeSet;
 use std::ops::ControlFlow;
 
@@ -187,7 +187,7 @@ impl BindLiteral {
 /// placeholder)`; `?` is numbered in order of appearance, `:n` names `n`.
 fn substitute<T: VisitMut>(
     node: &mut T,
-    value: &dyn Fn(usize, &str) -> snowmock_core::SfResult<BindLiteral>,
+    value: &dyn Fn(usize, &Placeholder) -> snowmock_core::SfResult<BindLiteral>,
 ) -> snowmock_core::SfResult<()> {
     let mut positions = Positions::new();
     let mut failure = None;
@@ -201,7 +201,7 @@ fn substitute<T: VisitMut>(
         let literal = positions
             .position(p)
             .ok_or_else(|| snowmock_core::SfError::not_supported(format!("bind placeholder {p}")))
-            .and_then(|pos| value(pos, p));
+            .and_then(|pos| value(pos, &Placeholder::new(p, v.span.start)));
         match literal {
             Ok(l) => {
                 *e = l.into_expr();
@@ -294,7 +294,7 @@ impl SqlQuery {
     /// Whatever `value` returns (e.g. `002049` for a missing bind).
     pub fn bind(
         &self,
-        value: &dyn Fn(usize, &str) -> snowmock_core::SfResult<BindLiteral>,
+        value: &dyn Fn(usize, &Placeholder) -> snowmock_core::SfResult<BindLiteral>,
     ) -> snowmock_core::SfResult<Self> {
         let mut out = self.clone();
         substitute(&mut *out.query, value)?;
@@ -311,7 +311,7 @@ impl SqlQuery {
     pub fn bind_rows(
         &self,
         rows: usize,
-        value: &dyn Fn(usize, usize, &str) -> snowmock_core::SfResult<BindLiteral>,
+        value: &dyn Fn(usize, usize, &Placeholder) -> snowmock_core::SfResult<BindLiteral>,
     ) -> snowmock_core::SfResult<Self> {
         let SetExpr::Values(values) = self.query.body.as_ref() else {
             return Err(snowmock_core::SfError::not_supported(
@@ -479,16 +479,21 @@ mod tests {
         );
         let missing = q.bind(&|pos, p| {
             if pos == 2 {
-                Err(snowmock_core::SfError::new(
-                    "002049",
-                    "42601",
-                    format!("Bind variable {p} not set."),
-                ))
+                Err(p.missing_bind())
             } else {
                 Ok(BindLiteral::Null)
             }
         });
-        assert_eq!(missing.unwrap_err().code, "002049");
+        let err = missing.unwrap_err();
+        assert_eq!(
+            (err.code.as_str(), err.sqlstate.as_str()),
+            ("002049", "42601")
+        );
+        // The second `?` is at 0-based column 47 of line 1.
+        assert_eq!(
+            err.message,
+            "SQL compilation error: error line 1 at position 47\nBind variable ? not set."
+        );
     }
 
     #[test]

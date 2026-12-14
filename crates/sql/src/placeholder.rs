@@ -8,7 +8,44 @@
 
 use std::ops::ControlFlow;
 
+use snowmock_core::SfError;
 use sqlparser::ast::{Expr, Statement, Value as AstValue, visit_expressions};
+use sqlparser::tokenizer::Location;
+
+/// A bind placeholder as written, and where it is in the statement text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Placeholder {
+    /// As written: `?` or `:n`.
+    pub text: String,
+    /// 1-based line.
+    pub line: u64,
+    /// 0-based column, as Snowflake counts it in error messages.
+    pub position: u64,
+}
+
+impl Placeholder {
+    pub(crate) fn new(text: &str, at: Location) -> Self {
+        Self {
+            text: text.to_string(),
+            line: at.line,
+            position: at.column.saturating_sub(1),
+        }
+    }
+
+    /// Snowflake's error when this placeholder has no bind (`002049`). It
+    /// points at the first such placeholder (recorded in #118).
+    #[must_use]
+    pub fn missing_bind(&self) -> SfError {
+        SfError::new(
+            "002049",
+            "42601",
+            format!(
+                "SQL compilation error: error line {} at position {}\nBind variable {} not set.",
+                self.line, self.position, self.text
+            ),
+        )
+    }
+}
 
 /// Assigns positions to placeholders in the order they are met.
 #[derive(Debug)]
