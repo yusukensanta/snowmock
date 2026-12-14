@@ -66,7 +66,7 @@ References: [CREATE DATABASE](https://docs.snowflake.com/en/sql-reference/sql/cr
 - `SHOW` reports `rows` and `bytes` as 0, because there is no data yet. Retention, clustering and search-optimization columns show defaults.
 - Columns for features snowmock doesn't model show fixed values:
   - `SHOW DATABASES`: `resharing_settings` is NULL, like `object_visibility` and `data_quality_monitoring_settings`.
-  - `SHOW SCHEMAS`: `classification_profile_database`, `classification_profile_schema` and `classification_profile` are NULL (no classification profiles); `is_nested` is `N`.
+  - `SHOW SCHEMAS`: `classification_profile_database`, `classification_profile_schema` and `classification_profile` are NULL (no classification profiles); `is_nested` is the text `false` (recorded; snowmock has no nested schemas).
   - `SHOW TABLES`: `is_dynamic` and `is_cluster_by_auto` are `N`; `row_timestamp` is `OFF` (the Terraform provider reads `ON` as enabled).
   - `DESCRIBE TABLE`: `write default` is NULL, as in the recording for plain columns.
   - Which of these Snowflake leaves NULL and which it fills hasn't been recorded for every column, so the values above are snowmock's choice.
