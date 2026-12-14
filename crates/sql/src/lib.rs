@@ -569,6 +569,61 @@ mod tests {
         );
     }
 
+    /// Recorded from Snowflake (#123).
+    #[test]
+    fn minus_plus_literal_is_a_compilation_error() {
+        let err = compile("select -+5").unwrap_err();
+        assert_eq!(
+            (
+                err.code.as_str(),
+                err.sqlstate.as_str(),
+                err.message.as_str()
+            ),
+            (
+                "001005",
+                "42P13",
+                "SQL compilation error:\ninvalid function '-'"
+            )
+        );
+        // Only `-+5` is recorded; other stacks are left to the engine.
+        for sql in ["select +-5", "select - -5"] {
+            assert!(compile(sql).is_ok(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn parenthesized_plus_literal_is_typed_like_plus_literal() {
+        assert_eq!(
+            items("select +(5)")[0].expr,
+            ConstExpr::Typed {
+                value: Value::Number {
+                    unscaled: 5,
+                    scale: 0
+                },
+                ty: SfType::Number {
+                    precision: 2,
+                    scale: 0
+                }
+            }
+        );
+    }
+
+    #[test]
+    fn out_of_range_integer_literal_reports_its_position() {
+        let err = compile("select 123456789012345678901234567890123456789").unwrap_err();
+        assert_eq!(
+            err.message,
+            "SQL compilation error: Error line 1 at position 7\nInteger literal is out of representable range: 123456789012345678901234567890123456789"
+        );
+        let err = compile("select 1,\n  123456789012345678901234567890123456789").unwrap_err();
+        assert!(
+            err.message
+                .starts_with("SQL compilation error: Error line 2 at position 2\n"),
+            "{}",
+            err.message
+        );
+    }
+
     #[test]
     fn numeric_literals_beyond_38_digits() {
         let it = items("select 1e38, 1e-38, 1.23456789012345678901234567890123456789, 1e400");
