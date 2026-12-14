@@ -1,14 +1,15 @@
 # Golden output columns of SHOW PARAMETERS.
-# Column names and order come from Snowflake's documentation; types are snowmock's
-# best knowledge. `verified: false` until compared with recorded output (#36).
+# Recorded from a real Snowflake account on 2026-12-13 (Python connector 5.4.0,
+# cursor.description); see `source`.
 command: SHOW PARAMETERS
-source: https://docs.snowflake.com/en/sql-reference/sql/show-parameters
-verified: false
-note: The Output section lists key, value, default, level and description; the page also queries a lower-case "type" column, so it is included.
+source: https://github.com/yusukensanta/snowmock/issues/36#issuecomment-7674339718
+docs: https://docs.snowflake.com/en/sql-reference/sql/show-parameters
+verified: true
+note: ""
 columns:
-  - { name: key, type: "VARCHAR(16777216)" }
-  - { name: value, type: "VARCHAR(16777216)" }
-  - { name: default, type: "VARCHAR(16777216)" }
-  - { name: level, type: "VARCHAR(16777216)" }
-  - { name: description, type: "VARCHAR(16777216)" }
-  - { name: type, type: "VARCHAR(16777216)" }
+  - { name: key, type: "VARCHAR(16777216)", nullable: true }
+  - { name: value, type: "VARCHAR(16777216)", nullable: true }
+  - { name: default, type: "VARCHAR(16777216)", nullable: true }
+  - { name: level, type: "VARCHAR(16777216)", nullable: true }
+  - { name: description, type: "VARCHAR(16777216)", nullable: true }
+  - { name: type, type: "VARCHAR(16777216)", nullable: true }

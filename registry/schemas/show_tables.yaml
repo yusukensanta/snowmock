@@ -1,33 +1,38 @@
 # Golden output columns of SHOW TABLES.
-# Column names and order come from Snowflake's documentation; types are snowmock's
-# best knowledge. `verified: false` until compared with recorded output (#36).
+# Recorded from a real Snowflake account on 2026-12-13 (Python connector 5.4.0,
+# cursor.description); see `source`. The recording has no fractional-second
+# scale for TIMESTAMP_LTZ, so the (3) is snowmock's.
 command: SHOW TABLES
-source: https://docs.snowflake.com/en/sql-reference/sql/show-tables
-verified: false
+source: https://github.com/yusukensanta/snowmock/issues/36#issuecomment-7674339718
+docs: https://docs.snowflake.com/en/sql-reference/sql/show-tables
+verified: true
 note: With HISTORY, Snowflake adds dropped_on after retention_time (HISTORY is not supported yet).
 columns:
-  - { name: created_on, type: "TIMESTAMP_LTZ(3)" }
-  - { name: name, type: "VARCHAR(16777216)" }
-  - { name: database_name, type: "VARCHAR(16777216)" }
-  - { name: schema_name, type: "VARCHAR(16777216)" }
-  - { name: kind, type: "VARCHAR(16777216)" }
-  - { name: comment, type: "VARCHAR(16777216)" }
-  - { name: cluster_by, type: "VARCHAR(16777216)" }
-  - { name: rows, type: "NUMBER(38,0)" }
-  - { name: bytes, type: "NUMBER(38,0)" }
-  - { name: owner, type: "VARCHAR(16777216)" }
-  - { name: retention_time, type: "VARCHAR(16777216)" }
-  - { name: automatic_clustering, type: "VARCHAR(16777216)" }
-  - { name: change_tracking, type: "VARCHAR(16777216)" }
-  - { name: search_optimization, type: "VARCHAR(16777216)" }
-  - { name: search_optimization_progress, type: "VARCHAR(16777216)" }
-  - { name: search_optimization_bytes, type: "VARCHAR(16777216)" }
-  - { name: is_external, type: "VARCHAR(16777216)" }
-  - { name: enable_schema_evolution, type: "VARCHAR(16777216)" }
-  - { name: owner_role_type, type: "VARCHAR(16777216)" }
-  - { name: is_event, type: "VARCHAR(16777216)" }
-  - { name: is_hybrid, type: "VARCHAR(16777216)" }
-  - { name: is_iceberg, type: "VARCHAR(16777216)" }
-  - { name: is_immutable, type: "VARCHAR(16777216)" }
-  - { name: is_interactive, type: "VARCHAR(16777216)" }
-  - { name: error_logging, type: "VARCHAR(16777216)" }
+  - { name: created_on, type: "TIMESTAMP_LTZ(3)", nullable: true }
+  - { name: name, type: "VARCHAR(16777216)", nullable: true }
+  - { name: database_name, type: "VARCHAR(16777216)", nullable: true }
+  - { name: schema_name, type: "VARCHAR(16777216)", nullable: true }
+  - { name: kind, type: "VARCHAR(16777216)", nullable: true }
+  - { name: comment, type: "VARCHAR(16777216)", nullable: true }
+  - { name: cluster_by, type: "VARCHAR(16777216)", nullable: true }
+  - { name: rows, type: "NUMBER(38,0)", nullable: true }
+  - { name: bytes, type: "NUMBER(38,0)", nullable: true }
+  - { name: owner, type: "VARCHAR(16777216)", nullable: true }
+  - { name: retention_time, type: "VARCHAR(16777216)", nullable: true }
+  - { name: automatic_clustering, type: "VARCHAR(16777216)", nullable: true }
+  - { name: change_tracking, type: "VARCHAR(16777216)", nullable: true }
+  - { name: search_optimization, type: "VARCHAR(16777216)", nullable: true }
+  - { name: search_optimization_progress, type: "NUMBER(38,0)", nullable: true }
+  - { name: search_optimization_bytes, type: "NUMBER(38,0)", nullable: true }
+  - { name: is_external, type: "VARCHAR(16777216)", nullable: true }
+  - { name: enable_schema_evolution, type: "VARCHAR(16777216)", nullable: true }
+  - { name: owner_role_type, type: "VARCHAR(16777216)", nullable: true }
+  - { name: is_event, type: "VARCHAR(16777216)", nullable: true }
+  - { name: is_hybrid, type: "VARCHAR(16777216)", nullable: true }
+  - { name: is_iceberg, type: "VARCHAR(16777216)", nullable: true }
+  - { name: is_dynamic, type: "VARCHAR(16777216)", nullable: true }
+  - { name: is_immutable, type: "VARCHAR(16777216)", nullable: true }
+  - { name: is_interactive, type: "VARCHAR(16777216)", nullable: true }
+  - { name: row_timestamp, type: "VARCHAR(16777216)", nullable: true }
+  - { name: error_logging, type: "VARCHAR(16777216)", nullable: true }
+  - { name: is_cluster_by_auto, type: "VARCHAR(16777216)", nullable: true }

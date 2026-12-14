@@ -1,18 +1,21 @@
 # Golden output columns of SHOW ROLES.
-# Column names and order come from Snowflake's documentation; types are snowmock's
-# best knowledge. `verified: false` until compared with recorded output (#36).
+# Recorded from a real Snowflake account on 2026-12-13 (Python connector 5.4.0,
+# cursor.description); see `source`. The recording has no fractional-second
+# scale for TIMESTAMP_LTZ, so the (3) is snowmock's.
 command: SHOW ROLES
-source: https://docs.snowflake.com/en/sql-reference/sql/show-roles
-verified: false
-note: The page has no Output section; columns are taken from its example output.
+source: https://github.com/yusukensanta/snowmock/issues/36#issuecomment-7674339718
+docs: https://docs.snowflake.com/en/sql-reference/sql/show-roles
+verified: true
+note: ""
 columns:
-  - { name: created_on, type: "TIMESTAMP_LTZ(3)" }
-  - { name: name, type: "VARCHAR(16777216)" }
-  - { name: is_default, type: "VARCHAR(16777216)" }
-  - { name: is_current, type: "VARCHAR(16777216)" }
-  - { name: is_inherited, type: "VARCHAR(16777216)" }
-  - { name: assigned_to_users, type: "NUMBER(38,0)" }
-  - { name: granted_to_roles, type: "NUMBER(38,0)" }
-  - { name: granted_roles, type: "NUMBER(38,0)" }
-  - { name: owner, type: "VARCHAR(16777216)" }
-  - { name: comment, type: "VARCHAR(16777216)" }
+  - { name: created_on, type: "TIMESTAMP_LTZ(3)", nullable: true }
+  - { name: name, type: "VARCHAR(16777216)", nullable: true }
+  - { name: is_default, type: "VARCHAR(16777216)", nullable: true }
+  - { name: is_current, type: "VARCHAR(16777216)", nullable: true }
+  - { name: is_inherited, type: "VARCHAR(16777216)", nullable: true }
+  - { name: assigned_to_users, type: "NUMBER(38,0)", nullable: true }
+  - { name: granted_to_roles, type: "NUMBER(38,0)", nullable: true }
+  - { name: granted_roles, type: "NUMBER(38,0)", nullable: true }
+  - { name: owner, type: "VARCHAR(16777216)", nullable: true }
+  - { name: comment, type: "VARCHAR(16777216)", nullable: true }
+  - { name: is_from_organization_user_group, type: "VARCHAR(16777216)", nullable: true }

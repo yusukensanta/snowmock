@@ -43,6 +43,24 @@ pub(crate) const fn number(name: &'static str) -> ShowColumn {
     }
 }
 
+/// `NUMBER(9,0)`, which `SHOW WAREHOUSES` uses for its counters and sizes.
+pub(crate) const fn number9(name: &'static str) -> ShowColumn {
+    ShowColumn {
+        name,
+        ty: SfType::Number {
+            precision: 9,
+            scale: 0,
+        },
+    }
+}
+
+pub(crate) const fn object(name: &'static str) -> ShowColumn {
+    ShowColumn {
+        name,
+        ty: SfType::Object,
+    }
+}
+
 /// Columns of `SHOW DATABASES`.
 pub const SHOW_DATABASES: &[ShowColumn] = &[
     ltz("created_on"),
@@ -56,8 +74,9 @@ pub const SHOW_DATABASES: &[ShowColumn] = &[
     text("retention_time"),
     text("kind"),
     text("owner_role_type"),
-    text("object_visibility"),
-    text("data_quality_monitoring_settings"),
+    object("object_visibility"),
+    object("data_quality_monitoring_settings"),
+    object("resharing_settings"),
 ];
 
 /// Columns of `SHOW SCHEMAS`.
@@ -72,7 +91,11 @@ pub const SHOW_SCHEMAS: &[ShowColumn] = &[
     text("options"),
     text("retention_time"),
     text("owner_role_type"),
-    text("object_visibility"),
+    text("classification_profile_database"),
+    text("classification_profile_schema"),
+    text("classification_profile"),
+    object("object_visibility"),
+    text("is_nested"),
 ];
 
 /// Columns of `SHOW TABLES`.
@@ -91,17 +114,20 @@ pub const SHOW_TABLES: &[ShowColumn] = &[
     text("automatic_clustering"),
     text("change_tracking"),
     text("search_optimization"),
-    text("search_optimization_progress"),
-    text("search_optimization_bytes"),
+    number("search_optimization_progress"),
+    number("search_optimization_bytes"),
     text("is_external"),
     text("enable_schema_evolution"),
     text("owner_role_type"),
     text("is_event"),
     text("is_hybrid"),
     text("is_iceberg"),
+    text("is_dynamic"),
     text("is_immutable"),
     text("is_interactive"),
+    text("row_timestamp"),
     text("error_logging"),
+    text("is_cluster_by_auto"),
 ];
 
 /// Columns of `DESCRIBE TABLE` (`TYPE = COLUMNS`).
@@ -117,8 +143,8 @@ pub const DESCRIBE_TABLE: &[ShowColumn] = &[
     text("expression"),
     text("comment"),
     text("policy name"),
-    text("privacy domain"),
-    text("schema_evolution_record"),
+    object("privacy domain"),
+    text("write default"),
 ];
 
 /// Rows produced by a SHOW or DESCRIBE command.
@@ -229,6 +255,8 @@ pub fn show_databases(
                 Value::text("ROLE"),
                 Value::Null,
                 Value::Null,
+                // resharing_settings: no data sharing.
+                Value::Null,
             ]
         })
         .collect();
@@ -287,7 +315,14 @@ pub fn show_schemas(
                 Value::text(if s.transient { "TRANSIENT" } else { "" }),
                 Value::text(RETENTION),
                 Value::text(if s.owner.is_empty() { "" } else { "ROLE" }),
+                // The three classification_profile columns (no classification),
+                // then object_visibility.
                 Value::Null,
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                // is_nested
+                yn(false),
             ]
         })
         .collect();
@@ -337,10 +372,16 @@ pub fn show_tables(
                 yn(false),
                 yn(false),
                 Value::text("ROLE"),
+                // is_event, is_hybrid, is_iceberg, is_dynamic, is_immutable, is_interactive
                 yn(false),
                 yn(false),
                 yn(false),
                 yn(false),
+                yn(false),
+                yn(false),
+                // row_timestamp (the Terraform provider reads ON as enabled)
+                Value::text("OFF"),
+                // error_logging, is_cluster_by_auto
                 yn(false),
                 yn(false),
             ])
@@ -521,6 +562,8 @@ mod tests {
 
     #[derive(Deserialize)]
     struct Golden {
+        command: String,
+        verified: bool,
         columns: Vec<GoldenColumn>,
     }
 
@@ -529,17 +572,24 @@ mod tests {
         name: String,
         #[serde(rename = "type")]
         ty: String,
+        nullable: bool,
     }
 
+    /// Compares names, types and nullability in order. snowmock reports every
+    /// SHOW / DESCRIBE column as nullable (see `snowmock-service`), as Snowflake does.
     fn assert_matches_golden(columns: &[ShowColumn], yaml: &str) {
         let golden: Golden = serde_yaml_ng::from_str(yaml).unwrap();
-        let ours: Vec<(String, String)> = columns
+        assert!(golden.verified, "{}: not verified", golden.command);
+        let ours: Vec<(String, String, bool)> = columns
             .iter()
-            .map(|c| (c.name.to_string(), c.ty.to_string()))
+            .map(|c| (c.name.to_string(), c.ty.to_string(), true))
             .collect();
-        let theirs: Vec<(String, String)> =
-            golden.columns.into_iter().map(|c| (c.name, c.ty)).collect();
-        assert_eq!(ours, theirs);
+        let theirs: Vec<(String, String, bool)> = golden
+            .columns
+            .into_iter()
+            .map(|c| (c.name, c.ty, c.nullable))
+            .collect();
+        assert_eq!(ours, theirs, "{}", golden.command);
     }
 
     #[test]
