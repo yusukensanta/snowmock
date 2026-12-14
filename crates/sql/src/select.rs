@@ -64,8 +64,8 @@ fn const_expr(expr: &Expr, positions: &mut Positions) -> SfResult<Option<ConstEx
             AstValue::Placeholder(p) => bind(p, positions),
             other => literal(other, v.span.start)?.map(ConstExpr::Literal),
         },
-        // `-+5` is a compilation error on Snowflake (recorded for this one stack
-        // only; `+-5` and `- -5` are not verified and go to the engine).
+        // `-+5` is a compilation error on Snowflake. `+-5` and `- -5` compile
+        // there (recorded); other sign stacks such as `-+(5)` are not recorded.
         Expr::UnaryOp {
             op: UnaryOperator::Minus,
             expr,
