@@ -18,13 +18,20 @@ References: [Parameters](https://docs.snowflake.com/en/sql-reference/parameters)
   - `show_parameters` takes a scope and a list of overrides, most specific first, and reports the first override that sets each parameter together with its level.
   - The column list is checked against `registry/schemas/show_parameters.yaml`.
 - **Values** are the object's own properties. `CREATE WAREHOUSE w STATEMENT_TIMEOUT_IN_SECONDS = 60` or `ALTER USER u SET TIMEZONE = '…'` sets the value at that level. `UNSET` returns to the default.
-  - `parameters::normalize` checks types: booleans must be `true` or `false` in any case and become lower case, and numbers must parse and are kept as written.
+  - `parameters::normalize` checks types: booleans must be `true` or `false` in any case and become lower case, and numbers must parse and are kept as written. Then it applies the parameter's own rules (`parameters::check`, below).
+- **Rules** beyond the type, recorded on a real account (#102). The same rules apply in DDL and at login.
+  - `TIMEZONE` must be a tz database name spelled exactly: `UTC` and `EST` pass; `utc`, `JST` and `5` don't.
+  - `QUERY_TAG` holds at most 2000 characters.
+  - Numeric ranges (inclusive): `CLIENT_PREFETCH_THREADS` 1–10, `CLIENT_RESULT_CHUNK_SIZE` 16–160, `CLIENT_SESSION_KEEP_ALIVE_HEARTBEAT_FREQUENCY` 900–3600, `TWO_DIGIT_CENTURY_START` 1900–2100, `WEEK_START` 0–7, `WEEK_OF_YEAR_POLICY` 0–1, `STATEMENT_TIMEOUT_IN_SECONDS` 0–604800. `STATEMENT_QUEUED_TIMEOUT_IN_SECONDS` and `MAX_CONCURRENCY_LEVEL` must not be negative; their upper bounds are unverified.
+  - `LOCK_TIMEOUT` and `ROWS_PER_RESULTSET` accept `-1`, and `JSON_INDENT` accepts `17`. Other parameters have no recorded rules, so any value of the right type passes.
+  - A failure is `001008` (`invalid value [v] for parameter 'K'`, numbers echoed with grouping commas such as `[1,000]`). `STATEMENT_TIMEOUT_IN_SECONDS` fails with `001817` instead (`parameter value out of range: … Must be between 0 and 604,800.`). The SQLSTATE is `22023`, or `42601` for `001817`, in DDL, and `08001` at login.
 - **Login**: drivers may send parameters in the login request (`SESSION_PARAMETERS`). Snowflake sets each known one for the session, so `SHOW PARAMETERS` reports it at level `SESSION`. Recorded behaviour is in issue #95.
   - `snowmock-protocol` keeps the parameters in the order they were sent, and the server turns each JSON value into text (`7` → `7`, `false` → `false`). Nulls, arrays and objects are dropped.
   - `parameters::session_values` matches names case-insensitively and keeps the ones that can be set for a session. That includes warehouse parameters such as `STATEMENT_TIMEOUT_IN_SECONDS`, but not user object parameters such as `NETWORK_POLICY`. When a name comes twice in different case, the later value counts.
-  - Values are checked against the parameter's type only, more loosely than in DDL (recorded in issue #121).
+  - Values are checked against the parameter's type more loosely than in DDL (recorded in issue #121):
     - A boolean is `true` only when the text is `true` in any case (JSON `true` arrives as that text). Every other value, such as `1`, `yes`, `on`, `0`, `abc` or JSON `1`, is stored as `false` at level `SESSION`; none is dropped.
     - A number must be written as an integer: digits with an optional sign. It is stored without a `+` or leading zeros (`"+7"` and `"007"` become `7`, `"7"` as text is fine). Anything else (`"7.0"`, `2.5`, `" 7"`, `"abc"`, JSON null) is dropped without an error, like an unknown name, and the login still succeeds. When a later duplicate is dropped this way, an earlier valid value stays.
+  - A value that fits its type is then checked against the parameter's rules. One failure fails the whole login, and no session is created. The connector itself wraps the message (`Failed to login: Login error: …, code: 1008`). Which parameter is reported when several break a rule is not recorded; snowmock reports the first by name.
   - `Service::login` stores the result on the session.
 - **Scopes**: `SESSION` (and `SHOW PARAMETERS` with no scope) reports the values sent at login with level `SESSION` and defaults for the rest. `ACCOUNT` shows defaults. `IN USER u` / `IN WAREHOUSE w` look the object up (`002003` when it is missing) and report its overrides.
 
@@ -32,12 +39,11 @@ References: [Parameters](https://docs.snowflake.com/en/sql-reference/parameters)
 
 - `ALTER ACCOUNT SET …` and `ALTER SESSION SET …` are not supported yet, so the account level always shows defaults and the session level shows only what the client sent at login.
 - Parameters sent at login only change what `SHOW PARAMETERS` reports. They do not change behaviour (for example `TIMEZONE` for `TIMESTAMP_LTZ`), and the `parameters` list in the login response stays the same.
-- At login Snowflake also applies each parameter's own rules: an unknown time zone or an out-of-range number fails the whole login (`001008` or `001817`, SQLSTATE `08001`). snowmock checks only the type, so it accepts and reports such values.
 - `IN USER` without a name (the current user) shows defaults, because the logged-in user is not a catalog object yet.
 - `IN DATABASE`, `SCHEMA`, `TABLE`, `TASK` and `PIPE` are not supported yet (`SNOWMOCK-0001`).
 - Only parameters in the table are listed. The `CLIENT_*` parameters (names, types and defaults) were compared with a real account's `SHOW PARAMETERS LIKE 'CLIENT_%' IN SESSION` (#94); the other defaults are snowmock's best knowledge until they are compared with recorded output (#36).
 - `description` is empty, so no documentation text is copied.
-- In DDL (`ALTER USER … SET`, a warehouse's parameters), a value of the wrong type fails with `001008` (recorded, #118). So does a `TIMEZONE` that isn't a tz database name spelled exactly: `UTC` and `EST` pass, `utc` and `JST` don't. Other per-parameter rules (ranges) are only checked for warehouses (see warehouses-roles-users.md).
+- In DDL (`ALTER USER … SET`, a warehouse's parameters), a value of the wrong type fails with `001008` (recorded, #118). Snowflake echoes the value as written; snowmock quotes anything that is not a number, because its parser keeps only the value.
 
 ## Try it
 

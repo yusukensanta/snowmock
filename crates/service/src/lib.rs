@@ -433,7 +433,7 @@ impl Service {
                     .parameters
                     .iter()
                     .map(|(name, value)| (name, value)),
-            ),
+            )?,
             last_seen: self.clock.now(),
         };
         let outcome = LoginOutcome {
@@ -1182,6 +1182,25 @@ mod tests {
             "001422",
             "22023",
             "SQL compilation error:\ninvalid value 'robot' for property 'TYPE'",
+        ),
+        // Parameter rules, shared with login (#102).
+        (
+            "alter user pu set client_prefetch_threads = 11",
+            "001008",
+            "22023",
+            "SQL compilation error:\ninvalid value [11] for parameter 'CLIENT_PREFETCH_THREADS'",
+        ),
+        (
+            "alter user pu set two_digit_century_start = 1000",
+            "001008",
+            "22023",
+            "SQL compilation error:\ninvalid value [1,000] for parameter 'TWO_DIGIT_CENTURY_START'",
+        ),
+        (
+            "alter user pu set statement_timeout_in_seconds = -1",
+            "001817",
+            "42601",
+            "SQL compilation error: \nparameter value out of range: -1. Must be between 0 and 604,800.",
         ),
     ];
 
@@ -2096,6 +2115,40 @@ mod tests {
         let dbs = run(&svc, &token, "show databases like 'ana%'");
         assert_eq!(texts(&dbs, "name"), ["ANALYTICS"]);
         assert_eq!(texts(&dbs, "is_current"), ["Y"]);
+    }
+
+    // Recorded (#102): the whole login fails, and no session is created.
+    #[test]
+    fn login_fails_on_a_value_breaking_a_parameter_rule() {
+        let svc = service();
+        let err = svc
+            .login(
+                &Credentials {
+                    account: None,
+                    user: Some("alice".into()),
+                },
+                &RequestedContext {
+                    parameters: vec![
+                        ("AUTOCOMMIT".into(), "false".into()),
+                        ("TIMEZONE".into(), "Not/AZone".into()),
+                    ],
+                    ..RequestedContext::default()
+                },
+            )
+            .unwrap_err();
+        assert_eq!(
+            (
+                err.code.as_str(),
+                err.sqlstate.as_str(),
+                err.message.as_str()
+            ),
+            (
+                "001008",
+                "08001",
+                "SQL compilation error:\ninvalid value [Not/AZone] for parameter 'TIMEZONE'"
+            )
+        );
+        assert!(svc.sessions.read().unwrap().is_empty());
     }
 
     #[test]
