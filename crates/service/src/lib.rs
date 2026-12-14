@@ -836,6 +836,55 @@ mod tests {
         assert_eq!(texts(&run(&svc, &token, "show tags"), "name"), ["CC"]);
     }
 
+    /// Scopes recorded from real Snowflake (#98).
+    #[test]
+    fn generic_object_scopes_match_snowflake() {
+        let svc = service();
+        let token = login(&svc).session_token;
+
+        // Event routing tables are account-level: no database is needed.
+        assert_eq!(
+            status(&svc, &token, "create event routing table ert"),
+            "Event routing table ERT successfully created."
+        );
+        let ert = run(&svc, &token, "show event routing tables");
+        assert_eq!(texts(&ert, "name"), ["ERT"]);
+
+        // Gateways, external agents and restricted session scopes live in a
+        // schema, so a one-part name needs a current schema.
+        for ty in ["gateway", "external agent", "restricted session scope"] {
+            assert_eq!(
+                svc.execute(&token, &format!("create {ty} g"))
+                    .unwrap_err()
+                    .error
+                    .code,
+                "090105",
+                "{ty}"
+            );
+        }
+        status(&svc, &token, "create database db");
+        status(&svc, &token, "create schema db.s");
+        status(&svc, &token, "create database other");
+        for (ty, plural) in [
+            ("gateway", "gateways"),
+            ("external agent", "external agents"),
+            ("restricted session scope", "restricted session scopes"),
+        ] {
+            status(&svc, &token, &format!("create {ty} db.s.g"));
+            let shown = run(&svc, &token, &format!("show {plural} in schema db.s"));
+            assert_eq!(texts(&shown, "name"), ["G"], "{ty}");
+            assert_eq!(texts(&shown, "database_name"), ["DB"], "{ty}");
+            assert_eq!(texts(&shown, "schema_name"), ["S"], "{ty}");
+            let elsewhere = run(
+                &svc,
+                &token,
+                &format!("show {plural} in schema other.public"),
+            );
+            assert!(elsewhere.rows.is_empty(), "{ty}");
+            status(&svc, &token, &format!("drop {ty} db.s.g"));
+        }
+    }
+
     #[test]
     fn warehouses_are_validated_normalised_and_shown_like_snowflake() {
         let svc = service();
