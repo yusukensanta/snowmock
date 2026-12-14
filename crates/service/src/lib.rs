@@ -619,7 +619,7 @@ fn const_select(
                     let (ty, v) = bind.to_value()?;
                     (v, Some(ty))
                 }
-                (None, Mode::Execute) => return Err(data_exec::missing_bind(&placeholder)),
+                (None, Mode::Execute) => return Err(placeholder.missing_bind()),
                 (None, Mode::Describe) => (Value::Null, Some(SfType::TEXT)),
             },
         };
@@ -1061,20 +1061,184 @@ mod tests {
         assert_eq!(texts(&show, "size"), ["2X-Large"]);
         assert_eq!(texts(&show, "is_current"), ["Y"]);
 
-        for bad in [
-            "alter warehouse wh set warehouse_size = 'HUGE'",
-            "alter warehouse wh set auto_resume = maybe",
-            "alter warehouse wh set min_cluster_count = 5",
-            "create warehouse wh2 warehouse_type = 'gpu'",
+        for (bad, code) in [
+            ("alter warehouse wh set warehouse_size = 'HUGE'", "001421"),
+            ("alter warehouse wh set auto_resume = maybe", "001008"),
+            ("alter warehouse wh set min_cluster_count = 5", "090075"),
+            ("create warehouse wh2 warehouse_type = 'gpu'", "001420"),
         ] {
             assert_eq!(
                 svc.execute(&token, bad).unwrap_err().error.code,
-                "SNOWMOCK-0400",
+                code,
                 "{bad}"
             );
         }
         let desc = run(&svc, &token, "describe warehouse wh");
         assert_eq!(texts(&desc, "kind"), ["WAREHOUSE"]);
+    }
+
+    /// Invalid property values and the errors recorded for them on a real
+    /// account (#36, #118): statement, code, SQLSTATE, message. Messages name
+    /// keys upper-cased; Snowflake echoes some as the statement spelled them.
+    const INVALID_PROPERTY_VALUES: &[(&str, &str, &str, &str)] = &[
+        (
+            "create warehouse w warehouse_size = 'HUGE' initially_suspended = true",
+            "001421",
+            "22023",
+            "SQL compilation error:\ninvalid type of property 'HUGE' for 'WAREHOUSE_SIZE'",
+        ),
+        (
+            "create warehouse w warehouse_type = 'bogus' initially_suspended = true",
+            "001420",
+            "22023",
+            "SQL compilation error:\ninvalid property 'bogus' for 'WAREHOUSE_TYPE'",
+        ),
+        (
+            "create warehouse w auto_suspend = 'abc' initially_suspended = true",
+            "001008",
+            "22023",
+            "SQL compilation error:\ninvalid value ['abc'] for parameter 'AUTO_SUSPEND'",
+        ),
+        (
+            "create warehouse w auto_suspend = 1.5 initially_suspended = true",
+            "001008",
+            "22023",
+            "SQL compilation error:\ninvalid value [1.5] for parameter 'AUTO_SUSPEND'",
+        ),
+        (
+            "create warehouse w auto_suspend = 2147483648 initially_suspended = true",
+            "001008",
+            "22023",
+            "SQL compilation error:\ninvalid value [2147483648] for parameter 'AUTO_SUSPEND'",
+        ),
+        (
+            "create warehouse w auto_resume = 'maybe' initially_suspended = true",
+            "001008",
+            "22023",
+            "SQL compilation error:\ninvalid value ['maybe'] for parameter 'AUTO_RESUME'",
+        ),
+        (
+            "create warehouse w scaling_policy = 'fast' initially_suspended = true",
+            "001422",
+            "22023",
+            "SQL compilation error:\ninvalid value 'fast' for property 'SCALING_POLICY'",
+        ),
+        (
+            "create warehouse w generation = '3' initially_suspended = true",
+            "001422",
+            "22023",
+            "SQL compilation error:\ninvalid value 'GENERATION' for property '3'",
+        ),
+        (
+            "create warehouse w min_cluster_count = 0 initially_suspended = true",
+            "001422",
+            "22023",
+            "SQL compilation error:\ninvalid value '0' for property 'MIN_CLUSTER_COUNT'",
+        ),
+        (
+            "create warehouse w query_acceleration_max_scale_factor = 101 initially_suspended = true",
+            "001422",
+            "22023",
+            "SQL compilation error:\ninvalid value '101' for property 'QUERY_ACCELERATION_MAX_SCALE_FACTOR'",
+        ),
+        (
+            "create warehouse w max_cluster_count = 400 initially_suspended = true",
+            "090074",
+            "22000",
+            "Maximum number of clusters for warehouse 'W' exceeded, requested 400 and limit is 300.",
+        ),
+        (
+            "create warehouse w min_cluster_count = 3 max_cluster_count = 2 initially_suspended = true",
+            "090075",
+            "22000",
+            "Maximum cluster count of warehouse 'W' cannot be lower than minimum cluster count",
+        ),
+        (
+            "create warehouse w max_concurrency_level = -1 initially_suspended = true",
+            "001008",
+            "22023",
+            "SQL compilation error:\ninvalid value [-1] for parameter 'MAX_CONCURRENCY_LEVEL'",
+        ),
+        (
+            "create warehouse w statement_timeout_in_seconds = 999999999 initially_suspended = true",
+            "001817",
+            "42601",
+            "SQL compilation error: \nparameter value out of range: 999,999,999. Must be between 0 and 604,800.",
+        ),
+        (
+            "alter user pu set timezone = 'Not/AZone'",
+            "001008",
+            "22023",
+            "SQL compilation error:\ninvalid value [Not/AZone] for parameter 'TIMEZONE'",
+        ),
+        (
+            "alter user pu set lock_timeout = 'abc'",
+            "001008",
+            "22023",
+            "SQL compilation error:\ninvalid value ['abc'] for parameter 'LOCK_TIMEOUT'",
+        ),
+        (
+            "alter user pu set type = 'robot'",
+            "001422",
+            "22023",
+            "SQL compilation error:\ninvalid value 'robot' for property 'TYPE'",
+        ),
+    ];
+
+    #[test]
+    fn invalid_property_values_fail_as_on_snowflake() {
+        let svc = service();
+        let token = login(&svc).session_token;
+        run(&svc, &token, "create user pu");
+        for &(sql, code, sqlstate, message) in INVALID_PROPERTY_VALUES {
+            let err = svc.execute(&token, sql).unwrap_err().error;
+            assert_eq!(
+                (
+                    err.code.as_str(),
+                    err.sqlstate.as_str(),
+                    err.message.as_str()
+                ),
+                (code, sqlstate, message),
+                "{sql}"
+            );
+        }
+        // Accepted on Snowflake (recorded).
+        run(
+            &svc,
+            &token,
+            "create warehouse neg auto_suspend = -5 initially_suspended = true",
+        );
+        let show = run(&svc, &token, "show warehouses like 'NEG'");
+        assert_eq!(show.rows.len(), 1);
+        run(&svc, &token, "alter user pu set days_to_expiry = -1");
+        run(&svc, &token, "alter user pu set lock_timeout = -1");
+        run(&svc, &token, "alter user pu set timezone = 'Etc/GMT+9'");
+    }
+
+    // Recorded (#36, #118).
+    #[test]
+    fn adding_an_existing_column_fails_as_on_snowflake() {
+        let svc = service();
+        let token = login(&svc).session_token;
+        for sql in ["create database d", "create table t (note string)"] {
+            run(&svc, &token, sql);
+        }
+        let err = svc
+            .execute(&token, "alter table t add column note varchar")
+            .unwrap_err()
+            .error;
+        assert_eq!(
+            (
+                err.code.as_str(),
+                err.sqlstate.as_str(),
+                err.message.as_str()
+            ),
+            (
+                "001430",
+                "42601",
+                "SQL compilation error:\ncolumn 'NOTE' already exists"
+            )
+        );
     }
 
     #[test]
@@ -1117,7 +1281,7 @@ mod tests {
                 .unwrap_err()
                 .error
                 .code,
-            "SNOWMOCK-0400"
+            "001008"
         );
     }
 
@@ -1485,7 +1649,7 @@ mod tests {
                 .unwrap_err()
                 .error
                 .code,
-            "SNOWMOCK-0400"
+            "001008"
         );
         let session = run(&svc, &token, "show parameters");
         assert!(texts(&session, "key").contains(&"TIMEZONE".to_string()));
@@ -1681,6 +1845,12 @@ mod tests {
             .execute_with_binds(&token, "select id from t where id = ?", &BTreeMap::new())
             .unwrap_err();
         assert_eq!(err.error.code, "002049");
+        // Recorded (#118): the first `?` without a bind, 1-based line and
+        // 0-based column.
+        assert_eq!(
+            err.error.message,
+            "SQL compilation error: error line 1 at position 28\nBind variable ? not set."
+        );
         let err = svc
             .execute_with_binds(
                 &token,
@@ -2143,6 +2313,19 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.error.code, "002049");
         assert!(err.query_id.is_some());
+        assert!(
+            err.error.message.contains("error line 1 at position 10\n"),
+            "{}",
+            err.error.message
+        );
+        // Recorded (#118): `select 1,\n ?` with no binds points at line 2, position 1.
+        let err = svc
+            .execute_with_binds(&token, "select 1,\n ?", &BTreeMap::new())
+            .unwrap_err();
+        assert_eq!(
+            err.error.message,
+            "SQL compilation error: error line 2 at position 1\nBind variable ? not set."
+        );
         let err = svc
             .execute_with_binds(
                 &token,

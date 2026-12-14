@@ -359,7 +359,7 @@ impl CatalogExec<'_> {
             } => {
                 let key = self.object_key(ty, &name, signature, "CREATE")?;
                 let mut properties = properties;
-                typed::normalize(&key.kind, &mut properties)?;
+                typed::normalize(&key.kind, &key.name, &mut properties)?;
                 if key.kind == "WAREHOUSE" {
                     // A new warehouse starts unless asked not to (metadata only:
                     // no compute runs).
@@ -592,7 +592,7 @@ impl CatalogExec<'_> {
                 }
             }
         }
-        typed::normalize(&key.kind, &mut object.properties)?;
+        typed::normalize(&key.kind, &key.name, &mut object.properties)?;
         if typed::is_typed(&key.kind) {
             object
                 .properties
@@ -788,9 +788,10 @@ impl CatalogExec<'_> {
                         if if_not_exists {
                             continue;
                         }
+                        // Recorded (#36): not 002002, which is for objects.
                         return Err(SfError::new(
-                            "002002",
-                            "42710",
+                            "001430",
+                            "42601",
                             format!(
                                 "SQL compilation error:\ncolumn '{}' already exists",
                                 column.name

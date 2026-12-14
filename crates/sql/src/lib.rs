@@ -36,6 +36,7 @@ use sqlparser::parser::Parser;
 
 pub use generic::ObjectAlter;
 pub use names::ObjName;
+pub use placeholder::Placeholder;
 pub use query::{BindLiteral, SqlQuery, engine_expr};
 
 /// A context function: its value comes from the session, not the data.
@@ -94,8 +95,8 @@ pub enum ConstExpr {
     Bind {
         /// 1-based position in the request's bindings.
         position: usize,
-        /// As written: `?` or `:n` (for error messages).
-        placeholder: String,
+        /// As written, and where (for error messages).
+        placeholder: Placeholder,
     },
 }
 
@@ -831,7 +832,7 @@ mod tests {
                 ConstExpr::Bind {
                     position,
                     placeholder,
-                } => (*position, placeholder.as_str()),
+                } => (*position, placeholder.text.as_str()),
                 other => panic!("{other:?}"),
             })
             .collect();

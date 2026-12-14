@@ -1,6 +1,6 @@
 //! Engine-free `SELECT`: literals and context functions, no `FROM`.
 
-use crate::placeholder::Positions;
+use crate::placeholder::{Placeholder, Positions};
 use snowmock_core::types::MAX_NUMBER_PRECISION;
 use snowmock_core::{Ident, SfError, SfResult, SfType, Value};
 use sqlparser::ast::{
@@ -61,7 +61,7 @@ pub(crate) fn is_constant_select_shape(select: &Select) -> bool {
 fn const_expr(expr: &Expr, positions: &mut Positions) -> SfResult<Option<ConstExpr>> {
     Ok(match expr {
         Expr::Value(v) => match &v.value {
-            AstValue::Placeholder(p) => bind(p, positions),
+            AstValue::Placeholder(p) => bind(p, v.span.start, positions),
             other => literal(other, v.span.start)?.map(ConstExpr::Literal),
         },
         // `-+5` is a compilation error on Snowflake. `+-5` and `- -5` compile
@@ -148,11 +148,11 @@ fn unparenthesized(mut expr: &Expr) -> &Expr {
 }
 
 /// A bind placeholder: `?` (the next position) or `:n`.
-fn bind(placeholder: &str, positions: &mut Positions) -> Option<ConstExpr> {
+fn bind(placeholder: &str, at: Location, positions: &mut Positions) -> Option<ConstExpr> {
     let position = positions.position(placeholder)?;
     Some(ConstExpr::Bind {
         position,
-        placeholder: placeholder.to_string(),
+        placeholder: Placeholder::new(placeholder, at),
     })
 }
 

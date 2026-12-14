@@ -14,17 +14,6 @@ use snowmock_sql::{BindLiteral, ObjName, SqlQuery, engine_expr};
 use crate::catalog_exec::{CatalogExec, Output};
 use crate::{Bind, Column};
 
-/// Snowflake's error for a placeholder without a bind.
-pub(crate) fn missing_bind(placeholder: &str) -> SfError {
-    SfError::new(
-        "002049",
-        "42601",
-        format!(
-            "SQL compilation error: error line 1 at position 0\nBind variable {placeholder} not set."
-        ),
-    )
-}
-
 /// A converted bind value as a SQL literal (rendered and quoted by the parser).
 fn literal(value: Value) -> SfResult<BindLiteral> {
     Ok(match value {
@@ -113,7 +102,7 @@ impl CatalogExec<'_> {
             let bind = self
                 .binds
                 .get(&pos)
-                .ok_or_else(|| missing_bind(placeholder))?;
+                .ok_or_else(|| placeholder.missing_bind())?;
             if bind.array.is_some() {
                 return Err(SfError::not_supported(
                     "array binding outside INSERT ... VALUES",
@@ -145,7 +134,7 @@ impl CatalogExec<'_> {
             let bind = self
                 .binds
                 .get(&pos)
-                .ok_or_else(|| missing_bind(placeholder))?;
+                .ok_or_else(|| placeholder.missing_bind())?;
             bind_literal(bind, Some(row))
         })
     }
