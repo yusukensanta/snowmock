@@ -134,13 +134,31 @@ pub(crate) fn binds(
     Ok(out)
 }
 
+/// The `statementTypeId` Snowflake reports for a kind of statement. Kinds
+/// whose id varies with details snowmock does not track (other object types
+/// or actions) get their family value; see `docs/internals/catalog.md`.
+fn statement_type_id(kind: StatementKind) -> u32 {
+    match kind {
+        StatementKind::Select => statement_type::SELECT,
+        StatementKind::Insert => statement_type::INSERT,
+        StatementKind::CreateDatabase => statement_type::CREATE_DATABASE,
+        StatementKind::CreateTable => statement_type::CREATE_TABLE,
+        StatementKind::AlterTableAddColumn => statement_type::ALTER_TABLE_ADD_COLUMN,
+        StatementKind::CreateOther | StatementKind::AlterOther | StatementKind::Undrop => {
+            statement_type::DDL
+        }
+        StatementKind::Drop => statement_type::DROP,
+        StatementKind::Use => statement_type::USE,
+        StatementKind::Show => statement_type::SHOW,
+        StatementKind::Describe => statement_type::DESCRIBE,
+        StatementKind::Commit => statement_type::COMMIT,
+        StatementKind::Rollback => statement_type::TRANSACTION,
+    }
+}
+
 /// Builds the JSON result for a finished (or described) statement.
 pub(crate) fn query_response(out: &QueryOutcome) -> QueryResponseData {
-    let statement_type_id = match out.kind {
-        StatementKind::Select => statement_type::SELECT,
-        StatementKind::Ddl => statement_type::DDL,
-        StatementKind::Insert => statement_type::INSERT,
-    };
+    let statement_type_id = statement_type_id(out.kind);
     let mut data = QueryResponseData::json(
         out.query_id.clone(),
         out.columns.iter().map(column_meta).collect(),
