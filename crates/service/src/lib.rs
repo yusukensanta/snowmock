@@ -1305,7 +1305,6 @@ mod tests {
             ("show schemas like 'Raw'", "classification_profile_schema"),
             ("show schemas like 'Raw'", "classification_profile"),
             ("describe table t", "write default"),
-            ("show users like 'BOB'", "allowed_interfaces"),
             ("show warehouses like 'WH'", "query_throughput_multiplier"),
             ("show warehouses like 'WH'", "max_query_performance_level"),
             ("show warehouses like 'WH'", "disabled_reasons"),
@@ -1314,7 +1313,8 @@ mod tests {
             assert_eq!(value(sql, column), Value::Null, "{sql}: {column}");
         }
         let texts = [
-            ("show schemas like 'Raw'", "is_nested", "N"),
+            ("show schemas like 'Raw'", "is_nested", "false"),
+            ("show users like 'BOB'", "allowed_interfaces", "[ALL]"),
             ("show tables like 'T'", "is_dynamic", "N"),
             ("show tables like 'T'", "row_timestamp", "OFF"),
             ("show tables like 'T'", "is_cluster_by_auto", "N"),
@@ -1327,6 +1327,25 @@ mod tests {
         for (sql, column, text) in texts {
             assert_eq!(value(sql, column), Value::text(text), "{sql}: {column}");
         }
+    }
+
+    #[test]
+    fn show_users_upper_cases_allowed_interfaces() {
+        // Recorded: `('streamlit')` shows as `[STREAMLIT]`.
+        let svc = seeded();
+        let token = login(&svc).session_token;
+        status(
+            &svc,
+            &token,
+            "create user carol allowed_interfaces = ('streamlit')",
+        );
+        let out = run(&svc, &token, "show users like 'CAROL'");
+        let i = out
+            .columns
+            .iter()
+            .position(|c| c.name == "allowed_interfaces")
+            .unwrap();
+        assert_eq!(out.rows[0][i], Value::text("[STREAMLIT]"));
     }
 
     #[test]
