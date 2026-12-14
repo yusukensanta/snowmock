@@ -110,10 +110,16 @@ pub enum StatementKind {
     CreateDatabase,
     /// `CREATE TABLE`.
     CreateTable,
+    /// `CREATE ROLE`.
+    CreateRole,
+    /// `CREATE VIEW` (secure or not).
+    CreateView,
     /// `CREATE` of any other object type (schema, warehouse, ...).
     CreateOther,
     /// `ALTER TABLE` whose every change is `ADD COLUMN`.
     AlterTableAddColumn,
+    /// `ALTER TABLE` whose every change is `DROP COLUMN`.
+    AlterTableDropColumn,
     /// Any other `ALTER`.
     AlterOther,
     /// `DROP` of any object type.
@@ -140,6 +146,8 @@ impl StatementKind {
             Compiled::Insert { .. } => Self::Insert,
             Compiled::CreateDatabase { .. } => Self::CreateDatabase,
             Compiled::CreateTable { .. } => Self::CreateTable,
+            Compiled::CreateObject { ty, .. } if ty.name == "ROLE" => Self::CreateRole,
+            Compiled::CreateObject { ty, .. } if ty.name == "VIEW" => Self::CreateView,
             Compiled::CreateSchema { .. } | Compiled::CreateObject { .. } => Self::CreateOther,
             Compiled::AlterTable { changes, .. }
                 if !changes.is_empty()
@@ -148,6 +156,14 @@ impl StatementKind {
                         .all(|c| matches!(c, TableChange::AddColumn { .. })) =>
             {
                 Self::AlterTableAddColumn
+            }
+            Compiled::AlterTable { changes, .. }
+                if !changes.is_empty()
+                    && changes
+                        .iter()
+                        .all(|c| matches!(c, TableChange::DropColumns { .. })) =>
+            {
+                Self::AlterTableDropColumn
             }
             Compiled::AlterTable { .. } | Compiled::AlterObject { .. } => Self::AlterOther,
             Compiled::Drop { .. } | Compiled::DropObject { .. } => Self::Drop,
@@ -685,8 +701,19 @@ mod tests {
         );
         assert_eq!(
             kind("alter table t drop column a"),
-            StatementKind::AlterOther
+            StatementKind::AlterTableDropColumn
         );
+        assert_eq!(kind("alter table t rename to u"), StatementKind::AlterOther);
+        assert_eq!(kind("create role r"), StatementKind::CreateRole);
+        assert_eq!(
+            kind("create or replace secure view v as select 1 as a"),
+            StatementKind::CreateView
+        );
+        assert_eq!(
+            kind("create materialized view v as select 1 as a"),
+            StatementKind::CreateOther
+        );
+        assert_eq!(kind("create database role r"), StatementKind::CreateOther);
         assert_eq!(kind("undrop dynamic table t"), StatementKind::Undrop);
         assert_eq!(kind("commit"), StatementKind::Commit);
         assert_eq!(kind("rollback"), StatementKind::Rollback);

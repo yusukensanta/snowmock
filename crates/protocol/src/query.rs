@@ -70,48 +70,74 @@ pub struct QueryRequest {
 /// family and the SHOW/DESCRIBE classes to decide whether a statement returns
 /// rows; the Node.js driver checks for DML.
 ///
-/// Values documented as recorded were captured from Snowflake (#99); the
-/// others are not verified (see `docs/internals/catalog.md`).
+/// Values documented as recorded were captured from Snowflake (#99, #116);
+/// the others are not verified (see `docs/internals/catalog.md`).
 pub mod statement_type {
     /// SELECT and other row-returning queries. Recorded.
     pub const SELECT: u32 = 0x1000;
-    /// INSERT.
+    /// INSERT. Recorded.
     pub const INSERT: u32 = 0x3100;
-    /// UPDATE.
+    /// UPDATE. Recorded; snowmock does not support the statement yet.
     pub const UPDATE: u32 = 0x3200;
-    /// DELETE.
+    /// DELETE. Recorded; snowmock does not support the statement yet.
     pub const DELETE: u32 = 0x3300;
-    /// MERGE.
+    /// MERGE. Recorded; snowmock does not support the statement yet.
     pub const MERGE: u32 = 0x3400;
     /// Multi-table INSERT.
     pub const MULTI_TABLE_INSERT: u32 = 0x3500;
     /// `ALTER SESSION`. Recorded; snowmock does not support the statement yet.
     pub const ALTER_SESSION: u32 = 0x4100;
-    /// `USE` (recorded for DATABASE and SCHEMA).
+    /// `USE` (recorded for DATABASE, SCHEMA, ROLE and WAREHOUSE).
     pub const USE: u32 = 0x4300;
-    /// `SHOW` (recorded for TABLES and DATABASES).
+    /// `SHOW` (recorded for TABLES, DATABASES, SCHEMAS, WAREHOUSES,
+    /// PARAMETERS, USERS, ROLES and VIEWS).
     pub const SHOW: u32 = 0x4400;
-    /// `DESCRIBE` (recorded for TABLE).
+    /// `DESCRIBE` (recorded for TABLE, WAREHOUSE, DATABASE, SCHEMA and VIEW).
     pub const DESCRIBE: u32 = 0x4500;
-    /// Transaction control family, for statements without a recorded id.
-    pub const TRANSACTION: u32 = 0x5000;
     /// `COMMIT`. Recorded.
     pub const COMMIT: u32 = 0x5100;
+    /// `ROLLBACK`. Recorded.
+    pub const ROLLBACK: u32 = 0x5200;
     /// `BEGIN`. Recorded; snowmock does not support the statement yet.
     pub const BEGIN: u32 = 0x5400;
-    /// DDL family, for DDL without a recorded id.
-    pub const DDL: u32 = 0x6000;
-    /// `CREATE DATABASE`. Recorded.
-    pub const CREATE_DATABASE: u32 = 0x6100;
+    /// `CREATE` of most object types (recorded for DATABASE, SCHEMA and
+    /// WAREHOUSE).
+    pub const CREATE: u32 = 0x6100;
     /// `CREATE TABLE`. Recorded.
     pub const CREATE_TABLE: u32 = 0x6101;
+    /// `CREATE ROLE`. Recorded.
+    pub const CREATE_ROLE: u32 = 0x6105;
+    /// `CREATE VIEW`. Recorded.
+    pub const CREATE_VIEW: u32 = 0x6114;
+    /// `ALTER` of most object types (recorded for `ALTER WAREHOUSE ... SET`
+    /// and `ALTER DATABASE ... SET`).
+    pub const ALTER: u32 = 0x6200;
     /// `ALTER TABLE ... ADD COLUMN`. Recorded.
     pub const ALTER_TABLE_ADD_COLUMN: u32 = 0x6202;
-    /// `DROP` (recorded for TABLE and DATABASE).
+    /// `ALTER TABLE ... DROP COLUMN`. Recorded.
+    pub const ALTER_TABLE_DROP_COLUMN: u32 = 0x6203;
+    /// `TRUNCATE TABLE`. Recorded; snowmock does not support the statement
+    /// yet.
+    pub const TRUNCATE_TABLE: u32 = 0x6210;
+    /// `ALTER TABLE ... RENAME COLUMN`. Recorded; snowmock does not support
+    /// the statement yet.
+    pub const ALTER_TABLE_RENAME_COLUMN: u32 = 0x6402;
+    /// `DROP` (recorded for TABLE, DATABASE, SCHEMA and VIEW).
     pub const DROP: u32 = 0x6300;
+    /// `GRANT` (recorded for GRANT ROLE); snowmock does not support the
+    /// statement yet.
+    pub const GRANT: u32 = 0x6600;
+    /// `REVOKE` (recorded for REVOKE ROLE); snowmock does not support the
+    /// statement yet.
+    pub const REVOKE: u32 = 0x6700;
+    /// `UNDROP` (recorded for TABLE and SCHEMA).
+    pub const UNDROP: u32 = 0x6800;
     /// `SET` of a session variable. Recorded; snowmock does not support the
     /// statement yet.
     pub const SET_VARIABLE: u32 = 0x6901;
+    /// `UNSET` of a session variable. Recorded; snowmock does not support the
+    /// statement yet.
+    pub const UNSET_VARIABLE: u32 = 0x6902;
 }
 
 /// `data` of a successful query response in the JSON result format.
