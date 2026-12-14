@@ -1,7 +1,8 @@
 //! Engine-free `SELECT`: literals and context functions, no `FROM`.
 
 use crate::placeholder::Positions;
-use snowmock_core::{Ident, SfResult, Value};
+use snowmock_core::types::MAX_NUMBER_PRECISION;
+use snowmock_core::{Ident, SfError, SfResult, SfType, Value};
 use sqlparser::ast::{
     Expr, FunctionArguments, ObjectNamePart, Query, Select, SelectItem, SetExpr, UnaryOperator,
     Value as AstValue,
@@ -29,7 +30,7 @@ pub(crate) fn compile_query(query: &Query) -> SfResult<Compiled> {
             SelectItem::ExprWithAlias { expr, alias } => (expr, Some(alias)),
             _ => return Err(not_supported(query)),
         };
-        let const_expr = const_expr(expr, &mut positions).ok_or_else(|| not_supported(query))?;
+        let const_expr = const_expr(expr, &mut positions)?.ok_or_else(|| not_supported(query))?;
         let name = match alias {
             // Aliases follow identifier rules: `as x` -> X, `as "x"` -> x.
             Some(alias) => Ident::normalize(&alias.to_string()).as_str().to_string(),
@@ -54,20 +55,50 @@ pub(crate) fn is_constant_select_shape(select: &Select) -> bool {
         && select.into.is_none()
 }
 
-fn const_expr(expr: &Expr, positions: &mut Positions) -> Option<ConstExpr> {
-    match expr {
+/// The constant `expr` computes, `None` when it needs the engine, or an error
+/// for a literal Snowflake rejects at compile time.
+fn const_expr(expr: &Expr, positions: &mut Positions) -> SfResult<Option<ConstExpr>> {
+    Ok(match expr {
         Expr::Value(v) => match &v.value {
             AstValue::Placeholder(p) => bind(p, positions),
-            other => literal(other, false).map(ConstExpr::Literal),
+            other => literal(other)?.map(ConstExpr::Literal),
         },
+        // `-5`, `-(2.50)`: the negated number, typed like the number itself.
         Expr::UnaryOp {
             op: UnaryOperator::Minus,
             expr,
-        } => match expr.as_ref() {
-            Expr::Value(v) => literal(&v.value, true).map(ConstExpr::Literal),
+        } => match const_expr(expr, positions)? {
+            Some(ConstExpr::Literal(Value::Number { unscaled, scale })) => {
+                Some(ConstExpr::Literal(Value::Number {
+                    unscaled: -unscaled,
+                    scale,
+                }))
+            }
+            Some(ConstExpr::Literal(Value::Float(f))) => Some(ConstExpr::Literal(Value::Float(-f))),
             _ => None,
         },
-        Expr::Nested(inner) => const_expr(inner, positions),
+        // `+5` is NUMBER(2, 0) on Snowflake: the sign counts as a digit.
+        Expr::UnaryOp {
+            op: UnaryOperator::Plus,
+            expr,
+        } => match expr.as_ref() {
+            Expr::Value(v) => match literal(&v.value)? {
+                Some(value @ Value::Number { .. }) => {
+                    let ty = match value.literal_type() {
+                        Some(SfType::Number { precision, scale }) => SfType::Number {
+                            precision: (precision + 1).min(MAX_NUMBER_PRECISION),
+                            scale,
+                        },
+                        _ => return Ok(None),
+                    };
+                    Some(ConstExpr::Typed { value, ty })
+                }
+                Some(value @ Value::Float(_)) => Some(ConstExpr::Literal(value)),
+                _ => None,
+            },
+            _ => None,
+        },
+        Expr::Nested(inner) => const_expr(inner, positions)?,
         Expr::Function(f) => {
             let takes_no_args = match &f.args {
                 FunctionArguments::None => true,
@@ -75,10 +106,10 @@ fn const_expr(expr: &Expr, positions: &mut Positions) -> Option<ConstExpr> {
                 FunctionArguments::Subquery(_) => false,
             };
             let [ObjectNamePart::Identifier(name)] = f.name.0.as_slice() else {
-                return None;
+                return Ok(None);
             };
             if !takes_no_args {
-                return None;
+                return Ok(None);
             }
             ContextFunction::from_name(&name.value).map(ConstExpr::Context)
         }
@@ -87,7 +118,7 @@ fn const_expr(expr: &Expr, positions: &mut Positions) -> Option<ConstExpr> {
             ContextFunction::from_name(&ident.value).map(ConstExpr::Context)
         }
         _ => None,
-    }
+    })
 }
 
 /// A bind placeholder: `?` (the next position) or `:n`.
@@ -99,26 +130,35 @@ fn bind(placeholder: &str, positions: &mut Positions) -> Option<ConstExpr> {
     })
 }
 
-fn literal(value: &AstValue, negate: bool) -> Option<Value> {
-    match value {
-        AstValue::Number(text, _) => number(text, negate),
+fn literal(value: &AstValue) -> SfResult<Option<Value>> {
+    Ok(match value {
+        AstValue::Number(text, _) => number(text)?,
         AstValue::SingleQuotedString(s)
-        | AstValue::DollarQuotedString(sqlparser::ast::DollarQuotedString { value: s, .. })
-            if !negate =>
-        {
+        | AstValue::DollarQuotedString(sqlparser::ast::DollarQuotedString { value: s, .. }) => {
             Some(Value::Text(s.clone()))
         }
-        AstValue::Boolean(b) if !negate => Some(Value::Boolean(*b)),
-        AstValue::Null if !negate => Some(Value::Null),
+        AstValue::Boolean(b) => Some(Value::Boolean(*b)),
+        AstValue::Null => Some(Value::Null),
         _ => None,
-    }
+    })
 }
 
-/// A numeric literal, exactly (see [`Value::parse_number`]).
-fn number(text: &str, negate: bool) -> Option<Value> {
-    if negate {
-        Value::parse_number(&format!("-{text}"))
-    } else {
-        Value::parse_number(text)
+/// A numeric literal, typed by its value (see [`Value::numeric_literal`]);
+/// `None` for text that is not a number, left to the engine.
+///
+/// # Errors
+/// `001067` / `42601` for an integer literal with more than 38 digits: unlike
+/// a decimal or exponent literal, it does not fall back to FLOAT.
+fn number(text: &str) -> SfResult<Option<Value>> {
+    let value = Value::numeric_literal(text);
+    if matches!(value, Some(Value::Float(_))) && text.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(SfError::new(
+            "001067",
+            "42601",
+            format!(
+                "SQL compilation error:\ninteger literal '{text}' needs more than {MAX_NUMBER_PRECISION} digits"
+            ),
+        ));
     }
+    Ok(value)
 }

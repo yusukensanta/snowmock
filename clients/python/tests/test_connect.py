@@ -75,17 +75,132 @@ def test_decodes_each_type_the_way_snowflake_sends_it(conn):
     row = cur.execute(
         "select 42 as i, 12.50 as d, -0.005 as n, 1e3 as f, true as t, false as ff, 'héllo' as s, null as z"
     ).fetchone()
-    # NUMBER with a scale comes back as Decimal, exactly; REAL as float.
-    assert row == (42, Decimal("12.50"), Decimal("-0.005"), 1000.0, True, False, "héllo", None)
-    assert type(row[1]) is Decimal and type(row[3]) is float
+    # NUMBER with a scale comes back as Decimal, exactly. A numeric literal is
+    # typed by its value: 12.50 is 12.5, and 1e3 is the integer 1000.
+    assert row == (42, Decimal("12.5"), Decimal("-0.005"), 1000, True, False, "héllo", None)
+    assert type(row[1]) is Decimal and type(row[3]) is int
 
     described = {d.name: (FIELD_ID_TO_NAME[d.type_code], d.scale) for d in cur.description}
     assert described["I"] == ("FIXED", 0)
-    assert described["D"] == ("FIXED", 2)
+    assert described["D"] == ("FIXED", 1)
     assert described["N"] == ("FIXED", 3)
-    assert described["F"][0] == "REAL"
+    assert described["F"] == ("FIXED", 0)
     assert described["T"][0] == "BOOLEAN"
     assert described["S"][0] == "TEXT"
+
+
+# Recorded from Snowflake with the Python connector 5.4.0 (#93):
+# (literal, column name, type, precision, scale, internal_size, nullable, value).
+# A numeric literal is an exact NUMBER typed by its value while it fits 38
+# digits, otherwise a FLOAT; only boolean and NULL literals are nullable; a
+# bare NULL is a zero-length VARCHAR and an empty string a VARCHAR(1).
+RECORDED_LITERALS = [
+    ("1", "1", "FIXED", 1, 0, None, False, 1),
+    ("-2.50", "-2.50", "FIXED", 2, 1, None, False, Decimal("-2.5")),
+    ("'ab'", "'AB'", "TEXT", None, None, 2, False, "ab"),
+    ("true", "TRUE", "BOOLEAN", None, None, None, True, True),
+    ("null", "NULL", "TEXT", None, None, 0, True, None),
+    ("1.5e3", "1.5E3", "FIXED", 4, 0, None, False, 1500),
+    ("0.0", "0.0", "FIXED", 1, 0, None, False, 0),
+    ("100.00", "100.00", "FIXED", 3, 0, None, False, 100),
+    ("-0.10", "-0.10", "FIXED", 2, 1, None, False, Decimal("-0.1")),
+    ("0.5", "0.5", "FIXED", 2, 1, None, False, Decimal("0.5")),
+    ("1.50", "1.50", "FIXED", 2, 1, None, False, Decimal("1.5")),
+    ("1.0", "1.0", "FIXED", 1, 0, None, False, 1),
+    ("007", "007", "FIXED", 1, 0, None, False, 7),
+    ("1e3", "1E3", "FIXED", 4, 0, None, False, 1000),
+    ("1.5e-3", "1.5E-3", "FIXED", 5, 4, None, False, Decimal("0.0015")),
+    ("1.0e0", "1.0E0", "FIXED", 1, 0, None, False, 1),
+    ("2.5e1", "2.5E1", "FIXED", 2, 0, None, False, 25),
+    ("1e20", "1E20", "FIXED", 21, 0, None, False, 100000000000000000000),
+    (
+        "12345678901234567890123",
+        "12345678901234567890123",
+        "FIXED",
+        23,
+        0,
+        None,
+        False,
+        12345678901234567890123,
+    ),
+    ("false", "FALSE", "BOOLEAN", None, None, None, True, False),
+    # Edge cases from the second recording.
+    ("-5", "-5", "FIXED", 1, 0, None, False, -5),
+    ("+5", "+5", "FIXED", 2, 0, None, False, 5),
+    ("-0", "-0", "FIXED", 1, 0, None, False, 0),
+    ("-0.0", "-0.0", "FIXED", 1, 0, None, False, 0),
+    (".5", ".5", "FIXED", 2, 1, None, False, Decimal("0.5")),
+    ("5.", "5.", "FIXED", 1, 0, None, False, 5),
+    ("0e0", "0E0", "FIXED", 1, 0, None, False, 0),
+    ("-1.5e3", "-1.5E3", "FIXED", 4, 0, None, False, -1500),
+    ("0.000001", "0.000001", "FIXED", 7, 6, None, False, Decimal("0.000001")),
+    ("1e37", "1E37", "FIXED", 38, 0, None, False, 10**37),
+    ("9" * 38, "9" * 38, "FIXED", 38, 0, None, False, int("9" * 38)),
+    ("1e38", "1E38", "REAL", None, None, None, False, 1e38),
+    ("1e40", "1E40", "REAL", None, None, None, False, 1e40),
+    ("1e-38", "1E-38", "REAL", None, None, None, False, 1e-38),
+    ("1E-40", "1E-40", "REAL", None, None, None, False, 1e-40),
+    ("1e400", "1E400", "REAL", None, None, None, False, float("inf")),
+    (
+        "1.23456789012345678901234567890123456789",
+        "1.23456789012345678901234567890123456789",
+        "REAL",
+        None,
+        None,
+        None,
+        False,
+        1.2345678901234567,
+    ),
+    ("''", "''", "TEXT", None, None, 1, False, ""),
+    ("'héllo'", "'HÉLLO'", "TEXT", None, None, 5, False, "héllo"),
+    ("'日本'", "'日本'", "TEXT", None, None, 2, False, "日本"),
+    ("'it''s'", "'IT''S'", "TEXT", None, None, 4, False, "it's"),
+    ("(1.50)", "(1.50)", "FIXED", 2, 1, None, False, Decimal("1.5")),
+    ("-(2.50)", "-(2.50)", "FIXED", 2, 1, None, False, Decimal("-2.5")),
+]
+
+
+@pytest.mark.parametrize("recorded", RECORDED_LITERALS, ids=[r[0] for r in RECORDED_LITERALS])
+def test_types_literals_the_way_snowflake_does(conn, recorded):
+    literal, name, type_name, precision, scale, internal_size, nullable, value = recorded
+    cur = conn.cursor()
+    (fetched,) = cur.execute(f"select {literal}").fetchone()
+    (d,) = cur.description
+    assert (d.name, FIELD_ID_TO_NAME[d.type_code], d.precision, d.scale, d.internal_size, d.is_nullable) == (
+        name,
+        type_name,
+        precision,
+        scale,
+        internal_size,
+        nullable,
+    )
+    assert fetched == value
+    assert type(fetched) is type(value)
+
+
+def test_rejects_an_integer_literal_over_38_digits(conn):
+    # Recorded from Snowflake (#93): a decimal or exponent literal this large
+    # becomes a FLOAT, but a plain integer literal is a compilation error.
+    with pytest.raises(ProgrammingError) as err:
+        conn.cursor().execute("select 123456789012345678901234567890123456789")
+    assert (err.value.errno, err.value.sqlstate) == (1067, "42601")
+
+
+def test_types_literals_in_one_select_like_snowflake(conn):
+    cur = conn.cursor()
+    row = cur.execute("select 1, -2.50, 'ab', true, null, 1.5e3").fetchone()
+    assert row == (1, Decimal("-2.5"), "ab", True, None, 1500)
+    assert [
+        (d.name, FIELD_ID_TO_NAME[d.type_code], d.precision, d.scale, d.internal_size, d.is_nullable)
+        for d in cur.description
+    ] == [
+        ("1", "FIXED", 1, 0, None, False),
+        ("-2.50", "FIXED", 2, 1, None, False),
+        ("'AB'", "TEXT", None, None, 2, False),
+        ("TRUE", "BOOLEAN", None, None, None, True),
+        ("NULL", "TEXT", None, None, 0, True),
+        ("1.5E3", "FIXED", 4, 0, None, False),
+    ]
 
 
 def test_names_unaliased_columns_after_the_upper_cased_expression(conn):

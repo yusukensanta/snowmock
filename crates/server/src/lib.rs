@@ -273,6 +273,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn literal_metadata_matches_snowflake() {
+        // Recorded from Snowflake with the Python connector (#93).
+        let app = app();
+        let token = login(&app).await;
+        let res = call(
+            &app,
+            "/queries/v1/query-request",
+            Some(&token),
+            Some(json!({"sqlText": "select 1, -2.50, 'ab', true, null, 1.5e3"})),
+        )
+        .await;
+        assert_eq!(res["success"], true, "{res}");
+        assert_eq!(
+            res["data"]["rowset"],
+            json!([["1", "-2.5", "ab", "1", null, "1500"]])
+        );
+        let rowtype = res["data"]["rowtype"].as_array().unwrap();
+        let summary: Vec<Value> = rowtype
+            .iter()
+            .map(|c| {
+                json!([
+                    c["name"],
+                    c["type"],
+                    c["precision"],
+                    c["scale"],
+                    c["length"],
+                    c["nullable"]
+                ])
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                json!(["1", "fixed", 1, 0, null, false]),
+                json!(["-2.50", "fixed", 2, 1, null, false]),
+                json!(["'AB'", "text", null, null, 2, false]),
+                json!(["TRUE", "boolean", null, null, null, true]),
+                json!(["NULL", "text", null, null, 0, true]),
+                json!(["1.5E3", "fixed", 4, 0, null, false]),
+            ]
+        );
+    }
+
+    #[tokio::test]
     async fn sql_errors_come_back_as_failed_envelopes() {
         let app = app();
         let token = login(&app).await;
