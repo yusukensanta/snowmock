@@ -16,6 +16,7 @@ How far each Snowflake command and function is supported is tracked in `registry
 | Other object types (tasks, stages, …) | Stored only (L1) | [generic-objects](internals/generic-objects.md) |
 | `SELECT`, `INSERT` over tables | Works; the engine is DataFusion | [micro-partitions](internals/micro-partitions.md) |
 | Casts | Types, rounding, lengths and errors match recordings | [casts](internals/casts.md) |
+| Number literals, arithmetic | Types, rounding and errors match recordings; strings as operands fail | [arithmetic](internals/arithmetic.md) |
 | Pruning | min/max/NULL-count only | [pruning](internals/pruning.md) |
 | Session parameters | Set at login only | [parameters](internals/parameters.md) |
 | `UPDATE`, `DELETE`, `MERGE`, views, transactions, Time Travel | Not yet | |
@@ -33,7 +34,7 @@ How far each Snowflake command and function is supported is tracked in `registry
 ### SQL and types
 
 - Functions and operators are DataFusion's. Many share Snowflake's names and behaviour; many don't. Unknown functions fail with `002140`.
-- Result types of arithmetic and typed literals follow DataFusion's rules, not Snowflake's precision rules. Casts to `NUMBER`, the integer names and `FLOAT` type, round and fail as Snowflake does; casts to `VARCHAR(n)`, `CHAR(n)` and `BINARY(n)` keep and check their length; an integer cast holds only 64 bits, and a `UNION` of string casts takes the last branch's length ([casts](internals/casts.md), #109). Nullability follows the engine, which tracks `NOT NULL` columns through expressions, joins and unions as Snowflake does, but snowmock reports every BOOLEAN result, and many built-in functions over `NOT NULL` arguments, nullable where Snowflake does not (#109, #152). Constant `SELECT`s of numeric, string, boolean and `NULL` literals are the exception: their names and types match recordings (#93). Binary, date and time literals are not covered.
+- Number literals and `+ - * / %` over numbers have Snowflake's result types, values and errors ([arithmetic](internals/arithmetic.md), #109). Arithmetic on strings fails (#159), and functions and aggregates keep the engine's result types (#152, #160). Casts to `NUMBER`, the integer names and `FLOAT` type, round and fail as Snowflake does; casts to `VARCHAR(n)`, `CHAR(n)` and `BINARY(n)` keep and check their length; an integer cast holds only 64 bits, and a `UNION` of string casts takes the last branch's length ([casts](internals/casts.md), #109). Nullability follows the engine, which tracks `NOT NULL` columns through expressions, joins and unions as Snowflake does, but snowmock reports every BOOLEAN result, and many built-in functions over `NOT NULL` arguments, nullable where Snowflake does not (#109, #152). Constant `SELECT`s of numeric, string, boolean and `NULL` literals are the exception: their names and types match recordings (#93). Binary, date and time literals are not covered.
 - A reference to a column name that a result repeats picks the first column. On Snowflake it fails with `002028` (ambiguous column name). A wildcard that repeats a name (`select *, a from t`) fails in the engine (#142).
 - `SELECT * RENAME …` is rejected (#145).
 - There are no session variables: `SET`, `UNSET` and `$var` don't work. `SHOW VARIABLES` lists stored `VARIABLE` objects instead (#114).
@@ -104,6 +105,11 @@ These recorded behaviours are easy to get wrong, so each is listed here with the
   - Each target type has its own code for a string that doesn't parse: `100038` for numbers, `100037` for booleans, `100040` for dates, `100108` for times and `100035` for timestamps.
   - Too many digits fail with `100046`, or `100039` when the source is a string.
   - `::` binds tighter than unary minus.
+- **Arithmetic** (#109); see [arithmetic](internals/arithmetic.md):
+  - A number literal takes the smallest type for its value: `1.50` is `NUMBER(2,1)`, `1e2` is `NUMBER(3,0)`.
+  - `10 / 4` is `2.500000` (`NUMBER(8,6)`): division is never integer division, and it rounds half away from zero.
+  - When the two scales differ, a sum has at least three digits before the point: `1.5 + 1` is `NUMBER(4,1)`. This isn't in the documentation.
+  - Division or modulo by zero fails with `100051`.
 - **A cast to `VARCHAR` without a length** (`x::VARCHAR`, `x::STRING`) is `VARCHAR(134217728)`, and one to `BINARY` is `BINARY(67108864)`. Table columns declared without a length are `VARCHAR(16777216)` and `BINARY(8388608)` (#109).
 - **String and binary casts check their length**: `100078` for text and `100145` for bytes, with NULL under `TRY_CAST`. A string cast to `BINARY` is read as hex (`100115` if it isn't), and its length isn't checked (#109).
 - **Warehouse property errors** use a separate code for each kind of failure (#118); see [warehouses-roles-users](internals/warehouses-roles-users.md).

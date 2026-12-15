@@ -120,6 +120,107 @@ impl VisitorMut for Normalize {
         }
         ControlFlow::Continue(())
     }
+
+    fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+        number_literal(expr);
+        ControlFlow::Continue(())
+    }
+}
+
+/// A number literal as Snowflake types it: the smallest `NUMBER(p,s)` that
+/// holds its value, so `1.50` is `NUMBER(2,1)`, `1e2` is `NUMBER(3,0)` and
+/// `0.5` is `NUMBER(2,1)`. The engine reads a number with a point as a
+/// `DECIMAL` of the digits written, so the literal is rewritten in its
+/// shortest form (`1.5`, `100`); a fraction under one also gets a cast, as
+/// the engine doesn't count the zero before the point. A number with more
+/// than 38 digits is a `DOUBLE`.
+///
+/// It runs after the expression's children are visited: the cast it adds
+/// holds a literal that would otherwise be visited again.
+fn number_literal(expr: &mut Expr) {
+    let Expr::Value(value) = expr else {
+        return;
+    };
+    let sqlparser::ast::Value::Number(text, long) = &mut value.value else {
+        return;
+    };
+    let Some((digits, scale)) = canonical_number(text) else {
+        if is_number(text) {
+            let source = sqlparser::ast::Value::SingleQuotedString(text.clone());
+            *expr = Expr::Cast {
+                kind: CastKind::Cast,
+                expr: Box::new(Expr::value(source)),
+                data_type: DataType::Double(ExactNumberInfo::None),
+                format: None,
+            };
+        }
+        return;
+    };
+    let whole = digits.len().saturating_sub(scale);
+    *text = if scale == 0 {
+        digits
+    } else if whole == 0 {
+        format!("0.{digits:0>scale$}")
+    } else {
+        format!("{}.{}", &digits[..whole], &digits[whole..])
+    };
+    if whole == 0
+        && let (Ok(s), Ok(p)) = (i64::try_from(scale), u64::try_from(scale + 1))
+        && (1..38).contains(&s)
+    {
+        let literal = Expr::value(sqlparser::ast::Value::Number(text.clone(), *long));
+        *expr = Expr::Cast {
+            kind: CastKind::Cast,
+            expr: Box::new(literal),
+            data_type: DataType::Decimal(ExactNumberInfo::PrecisionAndScale(p, s)),
+            format: None,
+        };
+    }
+}
+
+/// Whether `text` is a number: digits with an optional point and exponent.
+fn is_number(text: &str) -> bool {
+    let mantissa = text.split(['e', 'E']).next().unwrap_or_default();
+    let exponent = text.split_once(['e', 'E']).map(|(_, e)| e);
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    !(whole.is_empty() && fraction.is_empty())
+        && whole
+            .bytes()
+            .chain(fraction.bytes())
+            .all(|b| b.is_ascii_digit())
+        && exponent.is_none_or(|e| e.parse::<i32>().is_ok())
+}
+
+/// `text` (`007.10`, `1.5e3`) as the digits of its value, without leading
+/// zeros or trailing zeros after the point, and the number of those digits
+/// after the point: `("71", 1)`, `("1500", 0)`. `None` unless `text` is a
+/// number of at most 38 digits.
+fn canonical_number(text: &str) -> Option<(String, usize)> {
+    if !is_number(text) {
+        return None;
+    }
+    let (mantissa, exponent) = match text.split_once(['e', 'E']) {
+        Some((m, e)) => (m, e.parse::<i64>().ok()?),
+        None => (text, 0),
+    };
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let mut digits = format!("{whole}{fraction}");
+    let mut scale = i64::try_from(fraction.len()).ok()? - exponent;
+    while scale > 0 && digits.ends_with('0') {
+        digits.pop();
+        scale -= 1;
+    }
+    let digits = digits.trim_start_matches('0');
+    if digits.is_empty() {
+        return Some(("0".into(), 0));
+    }
+    let mut digits = digits.to_string();
+    if scale < 0 {
+        digits.push_str(&"0".repeat(usize::try_from(-scale).ok().filter(|n| *n <= 38)?));
+        scale = 0;
+    }
+    let scale = usize::try_from(scale).ok()?;
+    (digits.len().max(scale) <= 38).then_some((digits, scale))
 }
 
 /// A cast as the engine runs it. Snowflake's fixed-point types (`NUMBER`,
@@ -715,6 +816,17 @@ mod tests {
         assert_eq!(
             q.render(&qualify),
             r#"SELECT "A"::DECIMAL(10,2) AS "A::NUMBER(10, 2)", CAST("A" AS DECIMAL(38,0))::BIGINT AS "A::INT", CAST("A" AS DECIMAL(38,0)) AS "CAST(A AS NUMBER)", TRY_CAST("A" AS DECIMAL(38,0)) AS "TRY_CAST(A AS DECIMAL)", "A"::DOUBLE AS "A::FLOAT", snowmock_cast_varchar("A", 3, false) AS "A::VARCHAR(3)", TRY_CAST(TRY_CAST("A" AS DECIMAL(38,0)) AS BIGINT) AS "TRY_CAST(A AS INT)", snowmock_cast_varchar("A", 134217728, false) AS "A::STRING", snowmock_cast_varchar("A", 1, false) AS "A::CHAR", snowmock_cast_binary("A", 4, true) AS "TRY_CAST(A AS BINARY(4))", snowmock_cast_binary("A", 67108864, false) AS "A::VARBINARY" FROM "DB"."S"."T""#
+        );
+    }
+
+    #[test]
+    fn number_literals_are_written_as_snowflake_types_them() {
+        let q = query(
+            "select 1.50, 007.10, 1.0, 0.000, 1e2, 1.5E-3, .5, 100.250, 12, 1e40, a + 2.50 from t",
+        );
+        assert_eq!(
+            q.render(&qualify),
+            r#"SELECT 1.5 AS "1.50", 7.1 AS "007.10", 1 AS "1.0", 0 AS "0.000", 100 AS "1E2", CAST(0.0015 AS DECIMAL(5,4)) AS "1.5E-3", CAST(0.5 AS DECIMAL(2,1)) AS ".5", 100.25 AS "100.250", 12 AS "12", CAST('1e40' AS DOUBLE) AS "1E40", "A" + 2.5 AS "A + 2.50" FROM "DB"."S"."T""#
         );
     }
 
