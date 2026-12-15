@@ -337,6 +337,10 @@ fn sf(e: SfError) -> DataFusionError {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+    /// Any fixed statement start time; these tests do not read the clock.
+    const T0: snowmock_core::Timestamp =
+        snowmock_core::Timestamp::from_micros(1_709_296_496_789_012);
+
     use super::*;
 
     #[test]
@@ -426,7 +430,7 @@ mod tests {
     /// The single value `SELECT {expr}` gives, or the error code.
     fn value(engine: &crate::Engine, expr: &str) -> Result<snowmock_core::Value, String> {
         engine
-            .query(&format!(r#"SELECT {expr} AS "X""#), vec![])
+            .query(&format!(r#"SELECT {expr} AS "X""#), vec![], T0)
             .map(|r| r.rows[0][0].clone())
             .map_err(|e| e.code)
     }
@@ -547,6 +551,7 @@ mod tests {
                           lpad('a', "A", '-') AS "P", round(1.25, "A") AS "N"
                    FROM (SELECT CAST(column1 AS DECIMAL(38,0)) AS "A" FROM (VALUES (2), (NULL)))"#,
                 vec![],
+                T0,
             )
             .unwrap();
         let n = snowmock_core::Value::Null;
@@ -572,7 +577,7 @@ mod tests {
     fn not_null_arguments_keep_the_result_not_null() {
         let e = engine();
         let sql = r#"SELECT round("A", "A") AS "X" FROM (SELECT CAST(2 AS DECIMAL(38,0)) AS "A")"#;
-        let cols = e.describe(sql, vec![]).unwrap();
+        let cols = e.describe(sql, vec![], T0).unwrap();
         assert!(!cols[0].nullable);
     }
     #[test]
@@ -587,8 +592,8 @@ mod tests {
             ("round(1.234, 100)", 3),
         ] {
             let sql = format!(r#"SELECT {expr} AS "X""#);
-            let described = e.describe(&sql, vec![]).unwrap();
-            let res = e.query(&sql, vec![]).unwrap();
+            let described = e.describe(&sql, vec![], T0).unwrap();
+            let res = e.query(&sql, vec![], T0).unwrap();
             assert_eq!(described, res.columns, "{expr}");
             let snowmock_core::SfType::Number { scale: got, .. } = res.columns[0].ty else {
                 panic!("{expr}: {:?}", res.columns[0].ty);

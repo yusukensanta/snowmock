@@ -38,7 +38,8 @@ jobs:
       # workspace version. A separate lock commit pushed after release-please could
       # be dropped when the release PR was regenerated and then merged (v0.6.0,
       # v0.10.0; #107). This holds while every crate in the workspace inherits
-      # `version.workspace = true` and no path dependency lives outside it.
+      # `version.workspace = true` and no path dependency lives outside it;
+      # `cargo xtask check-layers` (CI job `layers`) fails on PRs when either breaks.
       - id: rp
         if: steps.current.outputs.latest == 'true'
         uses: googleapis/release-please-action@5c625bfb5d1ff62eadeeb3772007f7f66fdcf071 # v4

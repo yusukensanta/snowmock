@@ -156,7 +156,7 @@ impl CatalogExec<'_> {
     pub(crate) fn run_query(&self, query: &SqlQuery) -> SfResult<Output> {
         let query = self.bound(query)?;
         let (sql, tables) = self.prepare(&query, "SELECT")?;
-        let result = self.engine.query(&sql, tables)?;
+        let result = self.engine.query(&sql, tables, self.now)?;
         Ok(select_output(
             result.columns,
             result.rows,
@@ -168,7 +168,7 @@ impl CatalogExec<'_> {
     pub(crate) fn describe_query(&self, query: &SqlQuery) -> SfResult<Output> {
         let query = self.described(query)?;
         let (sql, tables) = self.prepare(&query, "SELECT")?;
-        let columns = self.engine.describe(&sql, tables)?;
+        let columns = self.engine.describe(&sql, tables, self.now)?;
         Ok(select_output(columns, Vec::new(), None))
     }
 
@@ -219,7 +219,9 @@ impl CatalogExec<'_> {
             );
             positions.extend(defaults.iter().map(|(i, _)| *i));
         }
-        let inserted = self.engine.insert(input.columns, positions, &sql, tables)?;
+        let inserted = self
+            .engine
+            .insert(input.columns, positions, &sql, tables, self.now)?;
         let [d, s, t] = &input.name;
         let parts = inserted
             .partitions

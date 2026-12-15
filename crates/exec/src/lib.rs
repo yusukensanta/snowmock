@@ -34,15 +34,18 @@ use arrow::datatypes::{
     TimestampMicrosecondType, TimestampMillisecondType, TimestampNanosecondType,
     TimestampSecondType, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
 };
+use arrow::temporal_conversions;
 use datafusion::catalog::{MemoryCatalogProvider, MemorySchemaProvider};
 use datafusion::common::{DFSchema, ScalarValue};
 use datafusion::error::DataFusionError;
 use datafusion::execution::FunctionRegistry as _;
 use datafusion::execution::SessionStateBuilder;
 use datafusion::logical_expr::ColumnarValue;
+use datafusion::logical_expr::simplify::SimplifyContext;
+use datafusion::optimizer::simplify_expressions::ExprSimplifier;
 use datafusion::prelude::{DataFrame, SessionConfig, SessionContext};
 use snowmock_catalog::PartitionMeta;
-use snowmock_core::{SfError, SfResult, SfType, Value};
+use snowmock_core::{SfError, SfResult, SfType, Timestamp, Value};
 use snowmock_storage::{PartitionInfo, PartitionStore};
 
 pub use table::ScanStats;
@@ -176,17 +179,24 @@ impl Engine {
             .map_err(|_| SfError::internal("engine job panicked"))?
     }
 
-    /// Runs `sql` (already normalised) over `tables`.
+    /// Runs `sql` (already normalised) over `tables`. `start` is the
+    /// statement's start time from the service's clock: what the current-time
+    /// functions return.
     ///
     /// # Errors
     /// Snowflake-style errors for unknown columns and functions; `SNOWMOCK-0001`
     /// for what the engine cannot run yet.
-    pub fn query(&self, sql: &str, tables: Vec<TableInput>) -> SfResult<QueryResult> {
+    pub fn query(
+        &self,
+        sql: &str,
+        tables: Vec<TableInput>,
+        start: Timestamp,
+    ) -> SfResult<QueryResult> {
         let storage = self.storage.clone();
         let sql = sql.to_string();
         self.run(async move {
             let counter = Arc::new(ScanCounter::default());
-            let ctx = context(&storage, &tables, &counter)?;
+            let ctx = context(&storage, &tables, &counter, start)?;
             let (schema, batches) = collect(&ctx, &sql).await?;
             let mut res = result(&schema, &batches, &tables)?;
             res.scan = counter.stats();
@@ -199,11 +209,16 @@ impl Engine {
     ///
     /// # Errors
     /// As [`Self::query`], for what fails at planning time.
-    pub fn describe(&self, sql: &str, tables: Vec<TableInput>) -> SfResult<Vec<ResultColumn>> {
+    pub fn describe(
+        &self,
+        sql: &str,
+        tables: Vec<TableInput>,
+        start: Timestamp,
+    ) -> SfResult<Vec<ResultColumn>> {
         let storage = self.storage.clone();
         let sql = sql.to_string();
         self.run(async move {
-            let ctx = context(&storage, &tables, &Arc::new(ScanCounter::default()))?;
+            let ctx = context(&storage, &tables, &Arc::new(ScanCounter::default()), start)?;
             let df = plan(&ctx, &sql).await?;
             columns(df.schema().as_arrow(), &tables)
         })
@@ -212,7 +227,7 @@ impl Engine {
     /// Runs `source_sql` and writes its rows into new partitions shaped like
     /// `target` (the table's columns, in order). `positions[i]` is the target
     /// column index for source column `i`; target columns no source column
-    /// maps to are NULL.
+    /// maps to are NULL. `start` is as for [`Self::query`].
     ///
     /// # Errors
     /// `002020` when the source has the wrong number of columns, `100038` /
@@ -224,12 +239,13 @@ impl Engine {
         positions: Vec<usize>,
         source_sql: &str,
         tables: Vec<TableInput>,
+        start: Timestamp,
     ) -> SfResult<Inserted> {
         let storage = self.storage.clone();
         let sql = source_sql.to_string();
         self.run(async move {
             let counter = Arc::new(ScanCounter::default());
-            let ctx = context(&storage, &tables, &counter)?;
+            let ctx = context(&storage, &tables, &counter, start)?;
             let (schema, batches) = collect(&ctx, &sql).await?;
             if schema.fields().len() != positions.len() {
                 return Err(SfError::new(
@@ -315,19 +331,26 @@ fn file_schema(columns: &[ColumnSpec]) -> SfResult<SchemaRef> {
     )))
 }
 
-/// A DataFusion session with every input table registered under its
-/// three-part name, holding the rows of its partitions.
 /// A session that sees `tables` under their three-part names. Nothing is read
 /// here: each table reads (and prunes) its partitions when a query scans it.
+///
+/// Its current time is `start`, the statement's start time from snowmock's
+/// clock. The engine folds `now()`, `CURRENT_DATE` and the other current-time
+/// functions to a query's start time while planning, and would otherwise take
+/// that time from the system clock; [`plan`] carries it to each statement.
 fn context(
     storage: &PartitionStore,
     tables: &[TableInput],
     counter: &Arc<ScanCounter>,
+    start: Timestamp,
 ) -> SfResult<SessionContext> {
     let config = SessionConfig::new()
         .set_bool("datafusion.sql_parser.enable_ident_normalization", false)
         .set_str("datafusion.sql_parser.dialect", "snowflake")
         .set_bool("datafusion.sql_parser.parse_float_as_decimal", true);
+    let start = temporal_conversions::timestamp_us_to_datetime(start.as_micros())
+        .ok_or_else(|| SfError::internal(format!("clock time out of range: {start:?}")))?
+        .and_utc();
     // The integer-argument planner comes before the engine's own, which plan
     // `SUBSTR` without asking the others.
     let state = SessionStateBuilder::new()
@@ -336,6 +359,11 @@ fn context(
         .with_default_features()
         .build();
     let mut ctx = SessionContext::new_with_state(state);
+    // Column fills are planned with this state, statements with a copy.
+    ctx.state_ref()
+        .write()
+        .execution_props_mut()
+        .query_execution_start_time = Some(start);
     ctx.register_expr_planner(Arc::new(arith::Planner::new()))
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
     ctx.register_expr_planner(Arc::new(iff::Planner::new()))
@@ -388,9 +416,28 @@ fn fill(ctx: &SessionContext, column: &ColumnSpec) -> Result<Option<ScalarValue>
     };
     let ty = arrow_type(column.ty)?;
     let sql = snowmock_sql::engine_expr(sql)?;
-    let schema = DFSchema::empty();
+    let schema = Arc::new(DFSchema::empty());
+    // Planning an expression alone does not fold the current-time functions;
+    // simplifying it with the session's start time does.
+    let (config, start) = {
+        let state = ctx.state_ref();
+        let state = state.read();
+        (
+            Arc::clone(state.config_options()),
+            state.execution_props().query_execution_start_time,
+        )
+    };
+    let simplifier = ExprSimplifier::new(
+        SimplifyContext::builder()
+            .with_schema(Arc::clone(&schema))
+            .with_config_options(config)
+            .with_query_execution_start_time(start)
+            .build(),
+    );
     let expr = ctx
         .parse_sql_expr(&sql, &schema)
+        .and_then(|e| simplifier.coerce(e, &schema))
+        .and_then(|e| simplifier.simplify(e))
         .and_then(|e| ctx.create_physical_expr(e, &schema))
         .map_err(|e| engine_error(&e))?;
     let one_row = RecordBatch::try_new_with_options(
@@ -410,12 +457,23 @@ fn fill(ctx: &SessionContext, column: &ColumnSpec) -> Result<Option<ScalarValue>
 
 /// The engine's plan for `sql`, with Snowflake's lengths on its literals
 /// ([`literal`]).
+///
+/// The engine plans each statement with a copy of the session's state that
+/// it stamps with the system clock's time. The plan gets the session's start
+/// time ([`context`]) instead, before anything folds the current-time
+/// functions (that happens when the plan is optimised, as it runs).
 async fn plan(ctx: &SessionContext, sql: &str) -> SfResult<DataFrame> {
-    let (state, plan) = ctx
+    let start = ctx
+        .state_ref()
+        .read()
+        .execution_props()
+        .query_execution_start_time;
+    let (mut state, plan) = ctx
         .sql(sql)
         .await
         .map_err(|e| engine_error(&e))?
         .into_parts();
+    state.execution_props_mut().query_execution_start_time = start;
     let plan = literal::with_lengths(plan).map_err(|e| engine_error(&e))?;
     Ok(DataFrame::new(state, plan))
 }
@@ -707,6 +765,10 @@ fn shape(
 mod tests {
     use super::*;
 
+    /// The statement start time tests run with: 2024-03-01 12:34:56.789012 UTC.
+    const T0: Timestamp = Timestamp::from_micros(1_709_296_496_789_012);
+    const DAY_MICROS: i64 = 86_400 * 1_000_000;
+
     fn pairs(columns: &[ResultColumn]) -> Vec<(String, SfType)> {
         columns.iter().map(|c| (c.name.clone(), c.ty)).collect()
     }
@@ -796,7 +858,7 @@ mod tests {
         let engine = Engine::new(PartitionStore::in_memory());
         let written = vec![spec(1, "A", None), spec(2, "Z", None)];
         let old = engine
-            .insert(written, vec![0, 1], "SELECT 1, 9", vec![])
+            .insert(written, vec![0, 1], "SELECT 1, 9", vec![], T0)
             .unwrap()
             .partitions;
         // Z (id 2) dropped, then Z (id 3), B with a DEFAULT and C added.
@@ -813,6 +875,7 @@ mod tests {
                 vec![0, 1, 2, 3],
                 "SELECT 2, 8, 7, 6",
                 vec![],
+                T0,
             )
             .unwrap()
             .partitions;
@@ -824,7 +887,7 @@ mod tests {
         let res = engine
             .query(
                 r#"SELECT "A" AS "A", "Z" AS "Z", "B" AS "B", "C" AS "C" FROM "DB"."S"."T" ORDER BY "A""#,
-                vec![t.clone()],
+                vec![t.clone()], T0,
             )
             .unwrap();
         assert_eq!(
@@ -840,6 +903,7 @@ mod tests {
             .query(
                 r#"SELECT "A" AS "A" FROM "DB"."S"."T" WHERE "Z" IS NULL"#,
                 vec![t.clone()],
+                T0,
             )
             .unwrap();
         assert_eq!(res.rows, [vec![int(1)]]);
@@ -847,6 +911,7 @@ mod tests {
             .query(
                 r#"SELECT "A" AS "A" FROM "DB"."S"."T" WHERE "Z" = 9"#,
                 vec![t.clone()],
+                T0,
             )
             .unwrap();
         assert!(res.rows.is_empty(), "{:?}", res.rows);
@@ -857,6 +922,7 @@ mod tests {
                 vec![0, 1],
                 "SELECT 3, 4",
                 vec![],
+                T0,
             )
             .unwrap()
             .partitions;
@@ -866,6 +932,7 @@ mod tests {
             .query(
                 r#"SELECT "A" AS "A", "Z" AS "Z", "B" AS "B" FROM "DB"."S"."T""#,
                 vec![t],
+                T0,
             )
             .unwrap();
         assert_eq!(res.rows, [vec![int(3), int(4), Value::Null]]);
@@ -875,7 +942,7 @@ mod tests {
     fn a_fill_that_fails_only_fails_scans_that_need_it() {
         let engine = Engine::new(PartitionStore::in_memory());
         let old = engine
-            .insert(vec![spec(1, "A", None)], vec![0], "SELECT 1", vec![])
+            .insert(vec![spec(1, "A", None)], vec![0], "SELECT 1", vec![], T0)
             .unwrap()
             .partitions;
         let mut t = table(&old);
@@ -886,15 +953,19 @@ mod tests {
             spec(3, "C", Some("(((")),
         ];
         let sql = r#"SELECT "B" AS "B", "C" AS "C" FROM "DB"."S"."T""#;
-        assert!(engine.query(sql, vec![t.clone()]).is_ok());
+        assert!(engine.query(sql, vec![t.clone()], T0).is_ok());
         t.partitions = table(&old).partitions;
-        let code = |sql: &str| engine.query(sql, vec![t.clone()]).unwrap_err().code;
+        let code = |sql: &str| engine.query(sql, vec![t.clone()], T0).unwrap_err().code;
         assert_eq!(code(r#"SELECT "B" AS "B" FROM "DB"."S"."T""#), "002140");
         assert_eq!(code(r#"SELECT "C" AS "C" FROM "DB"."S"."T""#), "001003");
         // Columns the partition has don't need a fill.
         assert!(
             engine
-                .query(r#"SELECT "A" AS "A" FROM "DB"."S"."T""#, vec![t.clone()])
+                .query(
+                    r#"SELECT "A" AS "A" FROM "DB"."S"."T""#,
+                    vec![t.clone()],
+                    T0
+                )
                 .is_ok()
         );
     }
@@ -908,7 +979,7 @@ mod tests {
                 vec![0, 1, 2, 3],
                 // As the service sends VALUES: every value as text, typed by the cast.
                 "VALUES ('1', '12.50', 'ab', '2024-02-29'), ('2', NULL, NULL, NULL), ('3', '7', 'xyz', '2024-01-01')",
-                vec![],
+                vec![], T0,
             )
             .unwrap();
         assert_eq!(ins.rows, 3);
@@ -918,7 +989,7 @@ mod tests {
         let res = engine
             .query(
                 r#"SELECT "ID" AS "ID", "PRICE" AS "PRICE", "NAME" AS "NAME", "DAY" AS "DAY" FROM "DB"."S"."T" WHERE "ID" >= 2 ORDER BY "ID""#,
-                vec![table(&parts)],
+                vec![table(&parts)], T0,
             )
             .unwrap();
         assert_eq!(
@@ -973,6 +1044,7 @@ mod tests {
             .query(
                 r#"SELECT count(*) AS "COUNT(*)", sum("PRICE") AS "S" FROM "DB"."S"."T""#,
                 vec![table(&parts)],
+                T0,
             )
             .unwrap();
         assert_eq!(agg.columns[0].ty, SfType::INTEGER);
@@ -988,8 +1060,12 @@ mod tests {
     #[test]
     fn insert_errors_follow_snowflake() {
         let engine = Engine::new(PartitionStore::in_memory());
-        let code =
-            |sql: &str, pos: Vec<usize>| engine.insert(cols(), pos, sql, vec![]).unwrap_err().code;
+        let code = |sql: &str, pos: Vec<usize>| {
+            engine
+                .insert(cols(), pos, sql, vec![], T0)
+                .unwrap_err()
+                .code
+        };
         assert_eq!(
             code("VALUES ('1', 'x', 'a', NULL)", vec![0, 1, 2, 3]),
             "100038"
@@ -1018,12 +1094,13 @@ mod tests {
             .query(
                 r#"SELECT "NOPE" AS "NOPE" FROM "DB"."S"."T""#,
                 vec![table(&[])],
+                T0,
             )
             .unwrap_err();
         assert_eq!(err.code, "000904");
         assert!(err.message.contains("'NOPE'"), "{}", err.message);
         let err = engine
-            .query(r#"SELECT no_such_fn(1) AS "X""#, vec![])
+            .query(r#"SELECT no_such_fn(1) AS "X""#, vec![], T0)
             .unwrap_err();
         assert_eq!(err.code, "002140");
     }
@@ -1038,6 +1115,7 @@ mod tests {
                         ('3', NULL, 'mm', '2024-02-01'), ('4', NULL, 'mn', '2024-02-02'), \
                         ('5', '50', 'yy', '2024-03-01'), ('6', '60', NULL, '2024-03-02')",
                 vec![],
+                T0,
             )
             .unwrap();
         assert_eq!(ins.partitions.len(), 3);
@@ -1066,7 +1144,7 @@ mod tests {
         for (filter, ids, scanned) in cases {
             let sql =
                 format!(r#"SELECT "ID" AS "ID" FROM "DB"."S"."T" WHERE {filter} ORDER BY "ID""#);
-            let res = engine.query(&sql, vec![input.clone()]).unwrap();
+            let res = engine.query(&sql, vec![input.clone()], T0).unwrap();
             let got: Vec<i128> = res
                 .rows
                 .iter()
@@ -1098,6 +1176,7 @@ mod tests {
             .query(
                 r#"SELECT "ID" AS "ID" FROM "DB"."S"."T" WHERE "ID" >= 5"#,
                 vec![input],
+                T0,
             )
             .unwrap();
         assert_eq!(res.rows.len(), 2);
@@ -1114,6 +1193,7 @@ mod tests {
             .query(
                 r#"SELECT current_timestamp() AS "A", CURRENT_TIMESTAMP AS "B", now() AS "C""#,
                 vec![],
+                T0,
             )
             .unwrap();
         for c in &res.columns {
@@ -1130,12 +1210,68 @@ mod tests {
     }
 
     #[test]
+    fn current_time_functions_return_the_start_time() {
+        let engine = Engine::new(PartitionStore::in_memory());
+        let sql = r#"SELECT current_timestamp() AS "A", CURRENT_TIMESTAMP AS "B", now() AS "C", localtimestamp() AS "D", getdate() AS "E", systimestamp() AS "F", current_timestamp(3) AS "G", sysdate() AS "H", current_date() AS "I", CURRENT_DATE AS "J""#;
+        // A second start a day and a microsecond later: each statement plans
+        // with its own start, never the system clock's time.
+        for start in [T0, T0.add_micros(DAY_MICROS + 1)] {
+            let row = engine.query(sql, vec![], start).unwrap().rows.remove(0);
+            let nanos = i128::from(start.as_micros()) * 1000;
+            assert_eq!(row[..7], vec![Value::TimestampLtz(nanos); 7], "{row:?}");
+            assert_eq!(row[7], Value::TimestampNtz(nanos));
+            let day = i32::try_from(start.as_micros().div_euclid(DAY_MICROS)).unwrap();
+            assert_eq!(row[8..], [Value::Date(day), Value::Date(day)]);
+        }
+    }
+
+    #[test]
+    fn the_start_time_reaches_filters_inserts_and_fills() {
+        let engine = Engine::new(PartitionStore::in_memory());
+        let ltz = |name: &str, id, fill: Option<&str>| ColumnSpec {
+            ty: SfType::TimestampLtz { scale: 9 },
+            ..spec(id, name, fill)
+        };
+        let nanos = |ts: Timestamp| Value::TimestampLtz(i128::from(ts.as_micros()) * 1000);
+        // An INSERT's source rows.
+        let written = engine
+            .insert(
+                vec![ltz("TS", 1, None)],
+                vec![0],
+                "SELECT current_timestamp()",
+                vec![],
+                T0,
+            )
+            .unwrap()
+            .partitions;
+        let mut t = table(&written);
+        t.columns = vec![ltz("TS", 1, None)];
+        let read = |sql: &str, t: &TableInput, start| {
+            engine.query(sql, vec![t.clone()], start).unwrap().rows
+        };
+        let all = r#"SELECT "TS" AS "TS" FROM "DB"."S"."T""#;
+        assert_eq!(read(all, &t, T0), [vec![nanos(T0)]]);
+        // A filter, planned with the reading statement's start.
+        let earlier = r#"SELECT "TS" AS "TS" FROM "DB"."S"."T" WHERE "TS" < current_timestamp()"#;
+        let rows = read(earlier, &t, T0);
+        assert!(rows.is_empty(), "{rows:?}");
+        assert_eq!(read(earlier, &t, T0.add_micros(1)), [vec![nanos(T0)]]);
+        // A column added later, read from partitions written before it.
+        t.columns.push(ltz("ADDED", 2, Some("CURRENT_TIMESTAMP()")));
+        let later = T0.add_micros(DAY_MICROS);
+        assert_eq!(
+            read(r#"SELECT "ADDED" AS "ADDED" FROM "DB"."S"."T""#, &t, later),
+            [vec![nanos(later)]]
+        );
+    }
+
+    #[test]
     fn current_time_functions_have_snowflake_types() {
         let engine = Engine::new(PartitionStore::in_memory());
         let res = engine
             .query(
                 r#"SELECT current_timestamp(3) AS "A", current_timestamp(0) AS "B", localtimestamp() AS "C", LOCALTIMESTAMP AS "D", localtimestamp(2) AS "E", getdate() AS "F", systimestamp() AS "G", sysdate() AS "H", current_timestamp(9.0) AS "I", current_timestamp(-0) AS "J""#,
-                vec![],
+                vec![], T0,
             )
             .unwrap();
         let ltz = |scale| SfType::TimestampLtz { scale };
@@ -1168,6 +1304,7 @@ mod tests {
         let described = engine.describe(
             r#"SELECT current_timestamp(3) AS "A" FROM (SELECT 1) AS "X""#,
             vec![],
+            T0,
         );
         assert_eq!(pairs(&described.unwrap()), [("A".to_string(), ltz(3))]);
         // A cast takes the target type's default scale (recorded in #138).
@@ -1175,6 +1312,7 @@ mod tests {
             .describe(
                 r#"SELECT CAST(current_timestamp(3) AS TIMESTAMP) AS "A""#,
                 vec![],
+                T0,
             )
             .unwrap();
         assert_eq!(
@@ -1193,7 +1331,7 @@ mod tests {
         let shadowed = engine
             .describe(
                 "SELECT current_timestamp(0) AS \"TS\", getdate() AS \"TS\u{1f}2\" FROM \"DB\".\"S\".\"T\"",
-                vec![t],
+                vec![t], T0,
             )
             .unwrap();
         assert_eq!(
@@ -1207,7 +1345,7 @@ mod tests {
         let engine = Engine::new(PartitionStore::in_memory());
         let code = |sql: &str| {
             engine
-                .query(&format!(r#"SELECT {sql} AS "A""#), vec![])
+                .query(&format!(r#"SELECT {sql} AS "A""#), vec![], T0)
                 .unwrap_err()
         };
         for (sql, expected, sqlstate) in [
@@ -1246,7 +1384,7 @@ mod tests {
         let engine = Engine::new(PartitionStore::in_memory());
         // How snowmock-sql aliases `select name, name, 7, 7 from t`.
         let sql = "SELECT \"NAME\" AS \"NAME\", \"NAME\" AS \"NAME\u{1f}2\", 7 AS \"7\", 7 AS \"7\u{1f}2\" FROM \"DB\".\"S\".\"T\"";
-        let res = engine.query(sql, vec![table(&[])]).unwrap();
+        let res = engine.query(sql, vec![table(&[])], T0).unwrap();
         let names: Vec<_> = res.columns.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(names, ["NAME", "NAME", "7", "7"]);
         assert_eq!(
@@ -1254,7 +1392,7 @@ mod tests {
             SfType::Varchar { length: 5 },
             "declared type kept"
         );
-        let described = engine.describe(sql, vec![table(&[])]).unwrap();
+        let described = engine.describe(sql, vec![table(&[])], T0).unwrap();
         assert_eq!(described, res.columns);
     }
 
@@ -1286,7 +1424,7 @@ mod tests {
             (r#"row_number() OVER (ORDER BY "ID")"#, false),
         ] {
             let sql = format!(r#"SELECT {expr} AS "X" FROM {t}"#);
-            let cols = engine.describe(&sql, vec![table(&[])]).unwrap();
+            let cols = engine.describe(&sql, vec![table(&[])], T0).unwrap();
             assert_eq!(cols[0].nullable, nullable, "{expr}");
         }
         for (sql, nullable) in [
@@ -1312,7 +1450,7 @@ mod tests {
                 &[false, true],
             ),
         ] {
-            let cols = engine.describe(&sql, vec![table(&[])]).unwrap();
+            let cols = engine.describe(&sql, vec![table(&[])], T0).unwrap();
             let got: Vec<bool> = cols.iter().map(|c| c.nullable).collect();
             assert_eq!(got, nullable, "{sql}");
         }
@@ -1321,6 +1459,7 @@ mod tests {
             .query(
                 &format!(r#"SELECT "ID" AS "ID", "PRICE" AS "PRICE" FROM {t}"#),
                 vec![table(&[])],
+                T0,
             )
             .unwrap();
         let got: Vec<bool> = res.columns.iter().map(|c| c.nullable).collect();
@@ -1340,10 +1479,10 @@ mod tests {
         });
         let sql = r#"SELECT "NAME" AS "NAME", "ID" + 1 AS "NEXT" FROM "DB"."S"."T""#;
         assert!(
-            engine.query(sql, vec![input.clone()]).is_err(),
+            engine.query(sql, vec![input.clone()], T0).is_err(),
             "query reads the partition"
         );
-        let described = engine.describe(sql, vec![input.clone()]).unwrap();
+        let described = engine.describe(sql, vec![input.clone()], T0).unwrap();
         assert_eq!(
             pairs(&described)[0],
             ("NAME".to_string(), cols()[2].ty),
@@ -1351,7 +1490,11 @@ mod tests {
         );
         assert_eq!(described[1].name, "NEXT");
         let err = engine
-            .describe(r#"SELECT "NOPE" AS "NOPE" FROM "DB"."S"."T""#, vec![input])
+            .describe(
+                r#"SELECT "NOPE" AS "NOPE" FROM "DB"."S"."T""#,
+                vec![input],
+                T0,
+            )
             .unwrap_err();
         assert_eq!(err.code, "000904");
     }

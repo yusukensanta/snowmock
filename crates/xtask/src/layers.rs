@@ -3,6 +3,7 @@
 //! Rule 1: a snowmock crate may depend only on snowmock crates of lower rank.
 //! Rule 2: every workspace crate (except `xtask`) must have a rank.
 //! Rule 3: restricted external crates may be used directly only by the listed crates.
+//! Rule 4: the release commit's `Cargo.lock` bump stays correct (see `release_lock`).
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -46,16 +47,22 @@ pub(crate) fn check(root: &Path) -> anyhow::Result<()> {
     }
 
     let violations = find_violations(&layers, &deps);
-    if violations.is_empty() {
-        println!("check-layers: {} crates OK", deps.len());
+    let release = crate::release_lock::check(root, &metadata)?;
+    if violations.is_empty() && release.is_empty() {
+        println!(
+            "check-layers: {} crates OK; Cargo.lock local entries match the workspace",
+            deps.len()
+        );
         return Ok(());
     }
-    for v in &violations {
+    for v in violations.iter().chain(&release) {
         eprintln!("  - {}", v.0);
     }
     bail!(
-        "{} layering violation(s); see layers.toml",
-        violations.len()
+        "{} layering violation(s) (see layers.toml), {} release lock violation(s) \
+         (see .github/release-please-config.json)",
+        violations.len(),
+        release.len()
     )
 }
 
