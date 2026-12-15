@@ -21,6 +21,13 @@ Recorded on a trial account (#109, 2026-12-14 and 2026-12-15):
 - A string that parses but has too many digits for `NUMBER(p,s)` fails with `100039` / `22003`: `Numeric value '123456' is out of range`.
 - A number with too many digits fails with `100046` / `22003`: `Number out of representable range: type FIXED[SB4](3,0){not null}, value 123456`. `SB<n>` is the 1, 2, 4, 8 or 16 bytes that the value scaled to the target needs. For a FLOAT source it is the target precision's width. `{not null}` or `{nullable}` describes the source. The value is the source value as written.
 
+- A function that needs an integer (a position, count or scale) takes any `NUMBER` and rounds it half away from zero, as a cast to `INT` does (recorded 2026-12-15, #156): `SUBSTR('abcd', 2.5)` is `'cd'`, `LPAD('abc', 5.5, 'x')` is `'xxxabc'`, and an `INT` column works anywhere an integer literal does. A value out of range does what the function makes of it:
+  - `SUBSTR`, `LEFT` and `RIGHT` accept any value: `SUBSTR('abcd', 1e20::NUMBER(38,0))` is `''` and `LEFT('abc', 1e20::NUMBER(38,0))` is `'abc'`.
+  - `LPAD`, `RPAD`, `ROUND` and `TRUNC` need 32 bits: a value past 64 bits fails with `100038` / `22018` (`Numeric value '100000000000000000000' is not recognized`), one past 32 bits with `100039` / `22003` (`Numeric value '2147483648' is out of range`).
+  - `REGEXP_COUNT` and `REGEXP_INSTR` take 64 bits: a position or occurrence past them fails with `100038`, and a larger one than the string has gives 0.
+  - `REPEAT` fails with `100046` when the count times the string's length is past 32 bits. The message's type is `FIXED[SB4](p,0)` with `p` the count's precision plus 18, at most 38.
+  - `SPLIT_PART` rejects at compile time (`001016`) a constant part number that isn't an integer or is past 32 bits: `SPLIT_PART(s, ',', 2.5)` fails, but `2.0` works.
+  - `CHR` fails with `100062` for a code point it can't encode.
 - String and binary casts keep their length (recorded 2026-12-15):
   - `x::VARCHAR(n)` is `VARCHAR(n)`, and so are `CHAR(n)`, `STRING(n)` and `NVARCHAR(n)`. `CHAR` without a length is `CHAR(1)`.
   - A cast to `VARCHAR`, `STRING` or `TEXT` without a length is `VARCHAR(134217728)`, though a table column declared that way is `VARCHAR(16777216)`. Likewise `BINARY` is `BINARY(67108864)` in a cast and `BINARY(8388608)` in a table.
@@ -34,7 +41,8 @@ Recorded on a trial account (#109, 2026-12-14 and 2026-12-15):
 ## How snowmock does it
 
 - `snowmock-sql` (`query.rs`, `engine_cast`) rewrites each cast's target while it normalises a query. A fixed-point name becomes the engine's `DECIMAL(p,s)`. Those names are `NUMBER`, `DECIMAL`, `NUMERIC` and `DEC`, with or without precision, plus `INT` and the other integer names. Tables store numbers as `DECIMAL` too. The engine knows no `NUMBER`, reads bare `DECIMAL` as `(38,10)`, and truncates when it casts to an integer; `DECIMAL(p,s)` rounds and checks precision as Snowflake does. `FLOAT` and its synonyms become `DOUBLE`, since the engine reads `FLOAT` and `REAL` as 32-bit.
-- An integer name casts on from `DECIMAL(38,0)` to the engine's 64-bit integer (`CAST(CAST(x AS DECIMAL(38,0)) AS BIGINT)`). The engine's string functions (`SUBSTR`, `REPEAT`, `LEFT`, `LPAD`) take a 64-bit integer where they don't take a `DECIMAL`. The result is still reported as `NUMBER(38,0)`.
+- An integer name casts on from `DECIMAL(38,0)` to the engine's 64-bit integer (`CAST(CAST(x AS DECIMAL(38,0)) AS BIGINT)`). The result is still reported as `NUMBER(38,0)`.
+- The engine's functions take a 64-bit integer for a position, count or scale and reject a `DECIMAL`. `snowmock-exec` (`int_args.rs`) wraps those arguments of `SUBSTR`, `LEFT`, `RIGHT`, `LPAD`, `RPAD`, `REPEAT`, `ROUND`, `TRUNC`, `SPLIT_PART`, `CHR`, `REGEXP_COUNT` and `REGEXP_INSTR` in a function that rounds a number half away from zero and checks its range for that function. A constant argument is converted while the query is planned, so the function still sees a literal (the engine's `ROUND` takes its result scale from a literal scale). Other types pass through unchanged.
 - The result column's name comes from the cast as written, before the rewrite (`'AB'::VARCHAR(10)`, `1.5::INT`).
 - A cast to a string or binary type becomes an engine function (`query.rs`, `sized_cast`): `snowmock_cast_varchar(x, n, try)` or `snowmock_cast_binary(x, n, try)`, with the length the cast gives or implies. The engine's casts to text and bytes have no length. `snowmock-exec` (`sized.rs`) runs them. They check the length, read text as hex for `BINARY` and write bytes as hex for `VARCHAR`. They also put the length in the result field's metadata, which the result's column types read.
 - A literal has no length in the engine either. Before a query runs, `snowmock-exec` (`literal.rs`) puts the length in the field metadata of each string, binary or `NULL` literal that a projection returns as it is or that the query groups by, using the same key as the sized casts. Metadata is part of a literal's name in the engine's plan, so an unaliased literal is aliased to its old name. The metadata follows the column through subqueries and CTEs. A query with a recursive CTE is left untagged, since its rows may grow past the anchor's literal.
@@ -43,7 +51,13 @@ Recorded on a trial account (#109, 2026-12-14 and 2026-12-15):
 ## Differences
 
 - A cast to an integer name holds 64 bits in the engine: a value of more than 18 digits fails with `SNOWMOCK-0001`. On Snowflake it fits up to 38 digits.
-- `NUMBER` casts without an integer name stay `DECIMAL` in the engine, as `INT` columns do. String functions that need an integer argument reject them: `SUBSTR(s, a)` over an `INT` column, or `SUBSTR(s, 2::NUMBER)` (#156).
+- Integer arguments (#156):
+  - A `FLOAT` or a string where a function needs an integer fails with `SNOWMOCK-0001` (`SUBSTR(s, f)`, `SUBSTR('abcd', '2')`). Snowflake rounds it.
+  - Negative values follow the engine: `SUBSTR('abcd', -2)` is `'abcd'` and `LEFT('abc', -1)` is `'ab'`, where Snowflake gives `'cd'` and `''`. A negative `SUBSTR` length fails, where Snowflake gives `''`.
+  - `SPLIT_PART` takes any number, where Snowflake rejects a constant that isn't an integer with `001016`. A part number past 32 bits fails with `100038` or `100039` as for `LPAD`; Snowflake's behaviour for a column value isn't recorded.
+  - `ROUND` and `TRUNC` don't check the scale's range at compile time: Snowflake fails a constant scale below -38 or past 32 bits with `001040`.
+  - `REPEAT`'s `100046` message shows the count, where Snowflake shows the count times the string's length.
+  - `CHR` of a value it can't encode fails with `SNOWMOCK-0001`, not `100062`.
 - In the `100046` message:
   - the value is shown at the target scale (`999.5::NUMBER(3,0)` shows `1000`, where Snowflake shows `999.5`);
   - a FLOAT source is shown as an integer where Snowflake writes `1e+10`;
@@ -64,5 +78,7 @@ SELECT 'abc'::INT;           -- 100038
 SELECT 123456::NUMBER(3,0);  -- 100046
 SELECT 'ab'::VARCHAR(10), '4142'::BINARY, TRY_CAST('abcdef' AS VARCHAR(3));
 SELECT 'abcdef'::VARCHAR(3); -- 100078
+SELECT SUBSTR('abcd', 2.5), LPAD('abc', 5.5, 'x');  -- 'cd', 'xxxabc'
+SELECT REPEAT('a', 2147483648);                      -- 100046
 SELECT 'abc', x'4142', NULL, TIME '03:04:05' FROM t;  -- VARCHAR(3), BINARY(2), VARCHAR(0), TIME(9)
 ```
