@@ -19,6 +19,7 @@ The work follows Snowflake's three layers. Each layer's crate does only its own 
 1. **`snowmock-storage` (storage).** `PartitionStore::write` splits rows into partitions of at most `rows_per_partition` rows (100 000 by default; snowmock counts rows instead of bytes, so tests can make many small partitions).
    - Each partition is written as one Parquet file `partitions/<uuid>.parquet` in an `object_store`: files under `--data-dir`, otherwise memory.
    - It returns each partition's statistics: min, max and NULL count per column, computed with Arrow's comparators and rendered as text.
+   - **Column ids.** Each file column carries the catalog's column id as its Parquet field id, and the statistics record it too ([ADR 0009](../adr/0009-column-ids-in-partitions.md)). A partition keeps the columns it was written with; `ADD COLUMN` and `DROP COLUMN` only change the catalog.
 2. **`snowmock-catalog` (cloud services).** `add_partitions` appends partitions to a table, and `partitions` returns the current version in insertion order.
    - In SQLite, partitions reference their table with `ON DELETE CASCADE ON UPDATE CASCADE`, so they disappear with a dropped or replaced table and follow a renamed one. The memory store does the same.
 3. **`snowmock-sql`.**
@@ -32,6 +33,7 @@ The work follows Snowflake's three layers. Each layer's crate does only its own 
    - For `INSERT` it maps the target columns, adds `DEFAULT` expressions for omitted columns, and appends the engine's new partitions to the table.
 5. **`snowmock-exec` (compute)** registers each table with DataFusion under its three-part name and runs the SQL with identifier normalisation off.
    - Each table is a `SnowTable` provider. When a query scans it, the provider first prunes partitions with their statistics, then reads only the rest. See [pruning](pruning.md).
+   - **Older partitions.** The provider matches the table's columns to a file's by column id (by name in files written before ids existed). A column the file doesn't have was added later, and its rows read the column's DEFAULT, or NULL. A column that was dropped and added again therefore reads NULL in old rows, as recorded on Snowflake (#153).
    - **Type mapping.** `NUMBER(p,s)` becomes `Decimal128(p,s)`, so values stay exact. `VARCHAR` → `Utf8`, `DATE` → `Date32`, `TIMESTAMP_NTZ` → nanosecond timestamps.
    - **INSERT casting.** Each source column is cast to its target type with Arrow's strict casts. Failures become Snowflake's errors: `100038` for numbers, `100037` for booleans, `100040` for dates, `100074` for too-long strings, `100072` for NULL in a NOT NULL column, and `002020` for a wrong column count.
    - **Result types.** A result column that is a plain table column keeps its declared type (`VARCHAR(20)`, `NUMBER(10,2)`). Computed columns get the type of their Arrow result.

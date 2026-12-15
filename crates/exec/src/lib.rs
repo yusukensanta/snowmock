@@ -19,7 +19,7 @@ mod table;
 
 use std::sync::{Arc, Mutex, mpsc};
 
-use arrow::array::{Array, ArrayRef, AsArray, RecordBatch, new_null_array};
+use arrow::array::{Array, ArrayRef, AsArray, RecordBatch, RecordBatchOptions, new_null_array};
 use arrow::compute::{CastOptions, cast_with_options, concat_batches};
 use arrow::datatypes::{
     DataType, Date32Type, Decimal128Type, Field, Float32Type, Float64Type, Int8Type, Int16Type,
@@ -28,7 +28,9 @@ use arrow::datatypes::{
     TimestampSecondType, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
 };
 use datafusion::catalog::{MemoryCatalogProvider, MemorySchemaProvider};
+use datafusion::common::{DFSchema, ScalarValue};
 use datafusion::error::DataFusionError;
+use datafusion::logical_expr::ColumnarValue;
 use datafusion::prelude::{SessionConfig, SessionContext};
 use snowmock_catalog::PartitionMeta;
 use snowmock_core::{SfError, SfResult, SfType, Value};
@@ -40,12 +42,18 @@ use table::{ScanCounter, SnowTable};
 /// A table column, as the engine needs it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ColumnSpec {
+    /// The catalog's column id, written into each partition as the Parquet
+    /// field id; 0 writes none, and partitions without ids are read by name.
+    pub id: u32,
     /// Canonical name.
     pub name: String,
     /// Declared type.
     pub ty: SfType,
     /// Whether NULL is allowed.
     pub nullable: bool,
+    /// The value, as Snowflake SQL, of rows in partitions written before the
+    /// column was added: its DEFAULT, or NULL when `None`.
+    pub fill: Option<String>,
 }
 
 /// One table a query reads: its fully qualified name, columns and the
@@ -276,6 +284,28 @@ fn table_schema(columns: &[ColumnSpec]) -> SfResult<SchemaRef> {
     )))
 }
 
+/// The schema a partition is written with: the table's, with each column's id
+/// as its Parquet field id. The engine plans with [`table_schema`] instead, so
+/// the ids never meet in a join or a union.
+fn file_schema(columns: &[ColumnSpec]) -> SfResult<SchemaRef> {
+    Ok(Arc::new(Schema::new(
+        columns
+            .iter()
+            .map(|c| {
+                let field = Field::new(&c.name, arrow_type(c.ty)?, c.nullable);
+                Ok(if c.id == 0 {
+                    field
+                } else {
+                    field.with_metadata(std::collections::HashMap::from([(
+                        snowmock_storage::FIELD_ID_KEY.to_string(),
+                        c.id.to_string(),
+                    )]))
+                })
+            })
+            .collect::<SfResult<Vec<_>>>()?,
+    )))
+}
+
 /// A DataFusion session with every input table registered under its
 /// three-part name, holding the rows of its partitions.
 /// A session that sees `tables` under their three-part names. Nothing is read
@@ -293,8 +323,11 @@ fn context(
         ctx.register_udf(f);
     }
     for t in tables {
+        let fills = t.columns.iter().map(|c| fill(&ctx, c)).collect();
         let table = SnowTable::new(
             table_schema(&t.columns)?,
+            t.columns.iter().map(|c| (c.id, c.name.clone())).collect(),
+            fills,
             t.partitions.clone(),
             storage.clone(),
             counter.clone(),
@@ -319,6 +352,34 @@ fn context(
             .map_err(|e| SfError::internal(format!("register table: {e}")))?;
     }
     Ok(ctx)
+}
+
+/// What a partition written before `column` existed holds in it. An error
+/// only fails the scans that need the value.
+fn fill(ctx: &SessionContext, column: &ColumnSpec) -> Result<Option<ScalarValue>, SfError> {
+    let Some(sql) = &column.fill else {
+        return Ok(None);
+    };
+    let ty = arrow_type(column.ty)?;
+    let sql = snowmock_sql::engine_expr(sql)?;
+    let schema = DFSchema::empty();
+    let expr = ctx
+        .parse_sql_expr(&sql, &schema)
+        .and_then(|e| ctx.create_physical_expr(e, &schema))
+        .map_err(|e| engine_error(&e))?;
+    let one_row = RecordBatch::try_new_with_options(
+        Arc::new(Schema::empty()),
+        vec![],
+        &RecordBatchOptions::new().with_row_count(Some(1)),
+    )
+    .map_err(|e| SfError::internal(format!("batch: {e}")))?;
+    let value = match expr.evaluate(&one_row).map_err(|e| engine_error(&e))? {
+        ColumnarValue::Scalar(v) => v,
+        ColumnarValue::Array(a) => {
+            ScalarValue::try_from_array(&a, 0).map_err(|e| engine_error(&e))?
+        }
+    };
+    value.cast_to(&ty).map(Some).map_err(|e| engine_error(&e))
 }
 
 async fn collect(ctx: &SessionContext, sql: &str) -> SfResult<(SchemaRef, Vec<RecordBatch>)> {
@@ -540,7 +601,7 @@ fn shape(
     positions: &[usize],
     source: &RecordBatch,
 ) -> SfResult<RecordBatch> {
-    let schema = table_schema(target)?;
+    let schema = file_schema(target)?;
     let rows = source.num_rows();
     let mut columns: Vec<ArrayRef> = schema
         .fields()
@@ -618,6 +679,8 @@ mod tests {
                     scale: 0,
                 },
                 nullable: false,
+                id: 0,
+                fill: None,
             },
             ColumnSpec {
                 name: "PRICE".into(),
@@ -626,16 +689,22 @@ mod tests {
                     scale: 2,
                 },
                 nullable: true,
+                id: 0,
+                fill: None,
             },
             ColumnSpec {
                 name: "NAME".into(),
                 ty: SfType::Varchar { length: 5 },
                 nullable: true,
+                id: 0,
+                fill: None,
             },
             ColumnSpec {
                 name: "DAY".into(),
                 ty: SfType::Date,
                 nullable: true,
+                id: 0,
+                fill: None,
             },
         ]
     }
@@ -653,6 +722,7 @@ mod tests {
                     .columns
                     .iter()
                     .map(|c| snowmock_catalog::ColumnStats {
+                        id: c.id,
                         name: c.name.clone(),
                         min: c.min.clone(),
                         max: c.max.clone(),
@@ -666,6 +736,126 @@ mod tests {
             columns: cols(),
             partitions,
         }
+    }
+
+    fn spec(id: u32, name: &str, fill: Option<&str>) -> ColumnSpec {
+        ColumnSpec {
+            id,
+            name: name.into(),
+            ty: SfType::INTEGER,
+            nullable: true,
+            fill: fill.map(Into::into),
+        }
+    }
+
+    #[test]
+    fn partitions_keep_the_columns_they_were_written_with() {
+        // Recorded on Snowflake (#153): rows written before ADD COLUMN read its
+        // DEFAULT (or NULL), and a column dropped and added again reads NULL.
+        let engine = Engine::new(PartitionStore::in_memory());
+        let written = vec![spec(1, "A", None), spec(2, "Z", None)];
+        let old = engine
+            .insert(written, vec![0, 1], "SELECT 1, 9", vec![])
+            .unwrap()
+            .partitions;
+        // Z (id 2) dropped, then Z (id 3), B with a DEFAULT and C added.
+        let mut t = table(&old);
+        t.columns = vec![
+            spec(1, "A", None),
+            spec(3, "Z", None),
+            spec(4, "B", Some("5")),
+            spec(5, "C", None),
+        ];
+        let new = engine
+            .insert(
+                t.columns.clone(),
+                vec![0, 1, 2, 3],
+                "SELECT 2, 8, 7, 6",
+                vec![],
+            )
+            .unwrap()
+            .partitions;
+        t.partitions.extend(table(&new).partitions);
+        let int = |v| Value::Number {
+            unscaled: v,
+            scale: 0,
+        };
+        let res = engine
+            .query(
+                r#"SELECT "A" AS "A", "Z" AS "Z", "B" AS "B", "C" AS "C" FROM "DB"."S"."T" ORDER BY "A""#,
+                vec![t.clone()],
+            )
+            .unwrap();
+        assert_eq!(
+            res.rows,
+            [
+                vec![int(1), Value::Null, int(5), Value::Null],
+                vec![int(2), int(8), int(7), int(6)],
+            ]
+        );
+        // Pruning reads the same columns: the old partition's Z (id 2) had no
+        // NULLs, but the new Z is NULL there.
+        let res = engine
+            .query(
+                r#"SELECT "A" AS "A" FROM "DB"."S"."T" WHERE "Z" IS NULL"#,
+                vec![t.clone()],
+            )
+            .unwrap();
+        assert_eq!(res.rows, [vec![int(1)]]);
+        let res = engine
+            .query(
+                r#"SELECT "A" AS "A" FROM "DB"."S"."T" WHERE "Z" = 9"#,
+                vec![t.clone()],
+            )
+            .unwrap();
+        assert!(res.rows.is_empty(), "{:?}", res.rows);
+        // Partitions written without ids are matched by name.
+        let legacy = engine
+            .insert(
+                vec![spec(0, "A", None), spec(0, "Z", None)],
+                vec![0, 1],
+                "SELECT 3, 4",
+                vec![],
+            )
+            .unwrap()
+            .partitions;
+        let mut t = table(&legacy);
+        t.columns = vec![spec(1, "Z", None), spec(2, "A", None), spec(3, "B", None)];
+        let res = engine
+            .query(
+                r#"SELECT "A" AS "A", "Z" AS "Z", "B" AS "B" FROM "DB"."S"."T""#,
+                vec![t],
+            )
+            .unwrap();
+        assert_eq!(res.rows, [vec![int(3), int(4), Value::Null]]);
+    }
+
+    #[test]
+    fn a_fill_that_fails_only_fails_scans_that_need_it() {
+        let engine = Engine::new(PartitionStore::in_memory());
+        let old = engine
+            .insert(vec![spec(1, "A", None)], vec![0], "SELECT 1", vec![])
+            .unwrap()
+            .partitions;
+        let mut t = table(&old);
+        t.partitions.clear();
+        t.columns = vec![
+            spec(1, "A", None),
+            spec(2, "B", Some("no_such_fn()")),
+            spec(3, "C", Some("(((")),
+        ];
+        let sql = r#"SELECT "B" AS "B", "C" AS "C" FROM "DB"."S"."T""#;
+        assert!(engine.query(sql, vec![t.clone()]).is_ok());
+        t.partitions = table(&old).partitions;
+        let code = |sql: &str| engine.query(sql, vec![t.clone()]).unwrap_err().code;
+        assert_eq!(code(r#"SELECT "B" AS "B" FROM "DB"."S"."T""#), "002140");
+        assert_eq!(code(r#"SELECT "C" AS "C" FROM "DB"."S"."T""#), "001003");
+        // Columns the partition has don't need a fill.
+        assert!(
+            engine
+                .query(r#"SELECT "A" AS "A" FROM "DB"."S"."T""#, vec![t.clone()])
+                .is_ok()
+        );
     }
 
     #[test]
@@ -956,6 +1146,8 @@ mod tests {
             name: "TS".into(),
             ty: SfType::TimestampLtz { scale: 3 },
             nullable: true,
+            id: 0,
+            fill: None,
         }];
         let shadowed = engine
             .describe(

@@ -28,6 +28,9 @@ use object_store::memory::InMemory;
 use object_store::path::Path as ObjectPath;
 use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
 use parquet::arrow::ArrowWriter;
+/// The Arrow field metadata key whose value is written as the Parquet field id
+/// and read back from it.
+pub use parquet::arrow::PARQUET_FIELD_ID_META_KEY as FIELD_ID_KEY;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use snowmock_core::{SfError, SfResult};
 
@@ -39,6 +42,8 @@ pub const DEFAULT_ROWS_PER_PARTITION: usize = 100_000;
 /// (Arrow's display format), as the catalog stores them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ColumnStats {
+    /// The field's id ([`FIELD_ID_KEY`] in its metadata), 0 when it has none.
+    pub id: u32,
     /// Column name.
     pub name: String,
     /// Smallest non-NULL value, if any.
@@ -145,7 +150,14 @@ impl PartitionStore {
                 .fields()
                 .iter()
                 .zip(batch.columns())
-                .map(|(f, col)| column_stats(f.name(), col))
+                .map(|(f, col)| ColumnStats {
+                    id: f
+                        .metadata()
+                        .get(FIELD_ID_KEY)
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(0),
+                    ..column_stats(f.name(), col)
+                })
                 .collect(),
         })
     }
@@ -199,6 +211,7 @@ fn column_stats(name: &str, col: &ArrayRef) -> ColumnStats {
             .map(|f| f.value(i).to_string())
     };
     ColumnStats {
+        id: 0,
         name: name.to_string(),
         min: extremes.and_then(|(lo, _)| render(lo)),
         max: extremes.and_then(|(_, hi)| render(hi)),

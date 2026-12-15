@@ -1,13 +1,14 @@
 //! CREATE, DROP and ALTER for databases, schemas and tables.
 
 use snowmock_catalog::{ColumnDef, CreateMode, TableKind};
-use snowmock_core::{SfError, SfResult};
+use snowmock_core::{SfError, SfResult, SfType, Value};
 use sqlparser::ast::{
-    AlterTableOperation, ColumnOption, CommentDef, CreateTable, ObjectName, ObjectType,
-    RenameTableNameKind, SchemaName, Statement, TableConstraint,
+    AlterTableOperation, ColumnOption, CommentDef, CreateTable, Expr, ObjectName, ObjectType,
+    RenameTableNameKind, SchemaName, Statement, TableConstraint, UnaryOperator,
 };
 
 use crate::names::{ObjName, canon, obj_name};
+use crate::select::literal;
 use crate::types::sf_type;
 use crate::{Compiled, DropKind, TableChange, not_supported};
 
@@ -27,6 +28,73 @@ fn mode(or_replace: bool, if_not_exists: bool) -> SfResult<CreateMode> {
 fn comment_text(c: &CommentDef) -> String {
     match c {
         CommentDef::WithEq(s) | CommentDef::WithoutEq(s) => s.clone(),
+    }
+}
+
+/// An added column's DEFAULT fills the rows already in the table, so it must
+/// be a literal of the column's type (recorded in #153): `002263` for any
+/// other expression, `002023` for a literal of another type (NULL fits every
+/// type), `002260` for a BINARY column.
+fn check_added_default(col: &ColumnDef, expr: &Expr) -> SfResult<()> {
+    let invalid = || {
+        SfError::new(
+            "002263",
+            "22000",
+            format!("SQL compilation error:\nInvalid column default expression [{expr}]"),
+        )
+    };
+    if matches!(col.ty, SfType::Binary { .. }) {
+        return Err(SfError::new(
+            "002260",
+            "22000",
+            "SQL compilation error: Default values are not allowed on 'BINARY' columns.",
+        ));
+    }
+    let mut inner = expr;
+    while let Expr::Nested(e) = inner {
+        inner = e;
+    }
+    let value = match inner {
+        Expr::Value(v) => literal(&v.value, v.span.start)?,
+        Expr::UnaryOp {
+            op: UnaryOperator::Minus,
+            expr,
+        } => match expr.as_ref() {
+            Expr::Value(v) => match literal(&v.value, v.span.start)? {
+                Some(Value::Number { unscaled, scale }) => Some(Value::Number {
+                    unscaled: -unscaled,
+                    scale,
+                }),
+                Some(Value::Float(f)) => Some(Value::Float(-f)),
+                _ => None,
+            },
+            _ => None,
+        },
+        _ => None,
+    };
+    let value = value.ok_or_else(invalid)?;
+    let Some(got) = value.literal_type() else {
+        return Ok(()); // NULL
+    };
+    let fits = match got {
+        SfType::Number { .. } | SfType::Float => {
+            matches!(col.ty, SfType::Number { .. } | SfType::Float)
+        }
+        SfType::Varchar { .. } => matches!(col.ty, SfType::Varchar { .. } | SfType::Variant),
+        SfType::Boolean => col.ty == SfType::Boolean,
+        _ => false,
+    };
+    if fits {
+        Ok(())
+    } else {
+        Err(SfError::new(
+            "002023",
+            "22000",
+            format!(
+                "SQL compilation error:\nExpression type does not match column data type, expecting {} but got {got} for column {}",
+                col.ty, col.name
+            ),
+        ))
     }
 }
 
@@ -184,10 +252,18 @@ pub(crate) fn compile(stmt: &Statement) -> Option<SfResult<Compiled>> {
                         column_def,
                         if_not_exists,
                         ..
-                    } => TableChange::AddColumn {
-                        column: column(column_def)?,
-                        if_not_exists: *if_not_exists,
-                    },
+                    } => {
+                        let column = column(column_def)?;
+                        for opt in &column_def.options {
+                            if let ColumnOption::Default(expr) = &opt.option {
+                                check_added_default(&column, expr)?;
+                            }
+                        }
+                        TableChange::AddColumn {
+                            column,
+                            if_not_exists: *if_not_exists,
+                        }
+                    }
                     AlterTableOperation::DropColumn {
                         column_names,
                         if_exists,
