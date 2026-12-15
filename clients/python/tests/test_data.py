@@ -113,3 +113,21 @@ def test_reports_snowflakes_errors_for_bad_data(cur, sql, errno):
     with pytest.raises(DatabaseError) as err:
         cur.execute(sql)
     assert err.value.errno == errno
+
+
+@pytest.mark.parametrize(
+    ("sql", "nullable"),
+    [
+        # Recorded on a real account (#109): `id` is NOT NULL, `price` is not.
+        ("select id, price from orders", [False, True]),
+        ("select id + 1, price + 1, id / 2, coalesce(price, 0) from orders", [False, True, False, False]),
+        ("select 1, 'x', null, id = 1 from orders", [False, False, True, True]),
+        ("select count(*), sum(id), max(id) from orders", [False, True, True]),
+        ("select case when id > 0 then 1 end, case when id > 0 then 1 else 2 end from orders", [True, False]),
+        ("select x.id, y.id from orders x left join orders y on x.id = y.id", [False, True]),
+        ("select id from orders union all select price from orders", [True]),
+    ],
+)
+def test_result_nullability_follows_not_null_columns(cur, sql, nullable):
+    assert [d.is_nullable for d in cur.execute(sql).description] == nullable
+    assert [d.is_nullable for d in cur.describe(sql)] == nullable

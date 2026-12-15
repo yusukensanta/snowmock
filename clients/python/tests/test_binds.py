@@ -38,6 +38,8 @@ def server_side(connect, setup, request):
 def test_types_binds_by_the_python_type(server_side):
     row = server_side.execute("select ? i, ? r, ? t, ? s, ? d", (7, 2.5, True, "x", Decimal("1.25"))).fetchone()
     assert row == (7, 2.5, True, "x", Decimal("1.25"))
+    # Recorded on Snowflake (#109): only the boolean bind is nullable.
+    assert [d.is_nullable for d in server_side.description] == [False, False, True, False, False]
 
 
 @pytest.mark.parametrize("server_side", ["qmark"], indirect=True)

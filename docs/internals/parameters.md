@@ -48,7 +48,6 @@ References: [Parameters](https://docs.snowflake.com/en/sql-reference/parameters)
 - `ALTER ACCOUNT SET …` and `ALTER SESSION SET …` are not supported yet, so the account level always shows defaults and the session level shows only what the client sent at login.
 - Of the parameters sent at login, only `TIMEZONE` changes behaviour. The others only change what `SHOW PARAMETERS` reports. The `TIMEZONE` part is described under **Time zone** above. Recorded on Snowflake but not yet in snowmock:
   - The server renders `TIMESTAMP_LTZ` in the session's time zone too (`TO_VARCHAR` gives `… +0900`). snowmock has no timestamp casts or `TO_VARCHAR` for them yet.
-  - `CURRENT_TIMESTAMP` is not nullable on Snowflake; snowmock reports every engine result column as nullable (#109). The same holds for the functions above.
   - `NOW()` is accepted as `CURRENT_TIMESTAMP`; Snowflake has no `NOW` (`002139`).
   - `CURRENT_TIME` gives the UTC time of day, and `LOCALTIME` is rejected. On Snowflake both give the time in the session zone (#147).
   - A precision too large for 32 bits wraps around on Snowflake: `current_timestamp(4294967296)` is `TIMESTAMP_LTZ(0)`, and `99999999999999999999` is reported as `1,661,992,959`. snowmock rejects any whole number outside 0–9 with `001813` and shows its integer value (`10.0` shows as `10`); one beyond 38 digits fails with `001046`.

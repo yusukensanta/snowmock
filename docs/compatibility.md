@@ -32,7 +32,7 @@ How far each Snowflake command and function is supported is tracked in `registry
 ### SQL and types
 
 - Functions and operators are DataFusion's. Many share Snowflake's names and behaviour; many don't. Unknown functions fail with `002140`.
-- Result types of casts, arithmetic and typed literals follow DataFusion's rules, not Snowflake's precision rules. Every result column the engine computes is reported nullable (#109). Constant `SELECT`s of numeric, string, boolean and `NULL` literals are the exception: their names and types match recordings (#93). Binary, date and time literals are not covered.
+- Result types of casts, arithmetic and typed literals follow DataFusion's rules, not Snowflake's precision rules. Nullability follows the engine, which tracks `NOT NULL` columns through expressions, joins and unions as Snowflake does, but snowmock reports every BOOLEAN result, and many built-in functions over `NOT NULL` arguments, nullable where Snowflake does not (#109, #152). Constant `SELECT`s of numeric, string, boolean and `NULL` literals are the exception: their names and types match recordings (#93). Binary, date and time literals are not covered.
 - A reference to a column name that a result repeats picks the first column. On Snowflake it fails with `002028` (ambiguous column name). A wildcard that repeats a name (`select *, a from t`) fails in the engine (#142).
 - `SELECT * RENAME …` is rejected (#145).
 - There are no session variables: `SET`, `UNSET` and `$var` don't work. `SHOW VARIABLES` lists stored `VARIABLE` objects instead (#114).
