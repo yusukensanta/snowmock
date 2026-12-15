@@ -2657,6 +2657,47 @@ mod tests {
     /// that the engine copies through some expressions; one copied from the
     /// wrong argument would report a type narrower than the data.
     #[test]
+    fn recursive_cte_columns_have_no_length_or_scale() {
+        // A recursive step may grow past the anchor's length (`v || 'b'` over a
+        // `VARCHAR(5)` anchor), so the columns are unsized, as before table
+        // columns carried their declared length.
+        let (svc, token) = sized_table();
+        for (sql, ty, values) in [
+            (
+                "with recursive r (n, v) as (select 1, u from t where u = 'vwxyz' \
+                 union all select n + 1, v || 'b' from r where n < 3) select v from r order by n",
+                SfType::TEXT,
+                vec!["vwxyz", "vwxyzb", "vwxyzbb"],
+            ),
+            (
+                "with recursive r (n, v) as (select 1, 'a' union all select n + 1, \
+                 case when n < 3 then v || 'b' else v end from r where n < 5) select v from r order by n",
+                SfType::TEXT,
+                vec!["a", "ab", "abb", "abb", "abb"],
+            ),
+            (
+                "with recursive r (n, v) as (select 1, 'a' union all select n + 1, \
+                 coalesce(v, 'zz') from r where n < 3) select v from r order by n",
+                SfType::TEXT,
+                vec!["a", "a", "a"],
+            ),
+        ] {
+            let out = run(&svc, &token, sql);
+            assert_eq!(out.columns[0].ty, ty, "{sql}");
+            let got: Vec<_> = out.rows.iter().map(|r| r[0].clone()).collect();
+            let want: Vec<_> = values.into_iter().map(|v| Value::Text(v.into())).collect();
+            assert_eq!(got, want, "{sql}");
+        }
+        let out = run(
+            &svc,
+            &token,
+            "with recursive r (n, v) as (select 1, t2 from t where t2 is not null \
+             union all select n + 1, '01:02:03.45678'::time(5) from r where n < 2) select v from r",
+        );
+        assert_eq!(out.columns[0].ty, SfType::Time { scale: 9 });
+    }
+
+    #[test]
     fn values_fit_the_reported_types() {
         let (svc, token) = sized_table();
         let exprs = [
@@ -2726,26 +2767,54 @@ mod tests {
             "select u from t except select s from t".to_string(),
             "select max(u), min(s), max(t2), min(t5), max(l3) from t".to_string(),
             "select x from (select coalesce(u, s) x from t) union all select 'y'".to_string(),
+            // A recursive step may grow past the anchor's length or scale.
+            "with recursive r (n, v) as (select 1, u from t where u is not null \
+             union all select n + 1, v || 'b' from r where n < 3) select v from r"
+                .to_string(),
+            "with recursive r (n, v) as (select 1, 'a' union all select n + 1, \
+             case when n < 3 then v || 'b' else v end from r where n < 5) select v from r"
+                .to_string(),
+            "with recursive r (n, v) as (select 1, 'abc' union all select n + 1, \
+             case when n < 3 then 'a' else v end from r where n < 3) select v from r"
+                .to_string(),
+            "with recursive r (n, v) as (select 1, 'a' union all select n + 1, \
+             coalesce(v, 'zz') from r where n < 3) select v from r"
+                .to_string(),
+            "with recursive r (n, v) as (select 1, 'a' union all select n + 1, \
+             nvl(v, 'zz') || 'x' from r where n < 3) select v from r"
+                .to_string(),
+            "with recursive r (n, v) as (select 1, u from t where u is not null \
+             union all select n + 1, coalesce(v, 'abcdefgh') || 'x' from r where n < 3) select v from r"
+                .to_string(),
+            "with recursive r (n, v) as (select 1, t2 from t where t2 is not null \
+             union all select n + 1, case when n < 3 then '01:02:03.45678'::time(5) else v end from r where n < 3) \
+             select v from r"
+                .to_string(),
         ]);
         for sql in sqls {
-            let out = run(&svc, &token, &sql);
-            for (i, column) in out.columns.iter().enumerate() {
-                for row in &out.rows {
-                    let fits = match (column.ty, &row[i]) {
-                        (SfType::Varchar { length }, Value::Text(t)) => {
-                            t.chars().count() <= length as usize
-                        }
-                        (SfType::Binary { length }, Value::Binary(b)) => b.len() <= length as usize,
-                        (SfType::Time { scale }, Value::Time(n)) => {
-                            n % 10_i64.pow(9 - u32::from(scale)) == 0
-                        }
-                        (SfType::TimestampLtz { scale }, Value::TimestampLtz(n)) => {
-                            n % 10_i128.pow(9 - u32::from(scale)) == 0
-                        }
-                        _ => true,
-                    };
-                    assert!(fits, "{sql}: {:?} holds {:?}", column.ty, row[i]);
-                }
+            assert_values_fit(&sql, &run(&svc, &token, &sql));
+        }
+    }
+
+    /// Asserts that no value of `out` is longer or more precise than its
+    /// column's reported type.
+    fn assert_values_fit(sql: &str, out: &QueryOutcome) {
+        for (i, column) in out.columns.iter().enumerate() {
+            for row in &out.rows {
+                let fits = match (column.ty, &row[i]) {
+                    (SfType::Varchar { length }, Value::Text(t)) => {
+                        t.chars().count() <= length as usize
+                    }
+                    (SfType::Binary { length }, Value::Binary(b)) => b.len() <= length as usize,
+                    (SfType::Time { scale }, Value::Time(n)) => {
+                        n % 10_i64.pow(9 - u32::from(scale)) == 0
+                    }
+                    (SfType::TimestampLtz { scale }, Value::TimestampLtz(n)) => {
+                        n % 10_i128.pow(9 - u32::from(scale)) == 0
+                    }
+                    _ => true,
+                };
+                assert!(fits, "{sql}: {:?} holds {:?}", column.ty, row[i]);
             }
         }
     }
