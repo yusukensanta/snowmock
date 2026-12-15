@@ -85,6 +85,18 @@ def test_results_may_repeat_a_column_name(cur):
     assert [d.name for d in cur.description] == ["A", "A"]
 
 
+def test_qualified_wildcards_and_exclude(cur):
+    # Recorded on Snowflake (#143): the qualifier and EXCLUDE names follow the
+    # identifier rules like any other name.
+    cur.execute("select o.* exclude (price, ratio, paid, day, placed_at, status) from orders o where id = 1")
+    assert [d.name for d in cur.description] == ["ID", "NOTE"]
+    assert cur.fetchall() == [(1, "first")]
+    cur.execute("select orders.* exclude (price, ratio, paid, day, placed_at, status) from orders where id = 1")
+    assert cur.fetchall() == [(1, "first")]
+    cur.execute("select x.* from (select id from orders where id = 1) x")
+    assert cur.fetchall() == [(1,)]
+
+
 @pytest.mark.parametrize(
     ("sql", "errno"),
     [

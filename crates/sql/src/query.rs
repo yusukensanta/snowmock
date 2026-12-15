@@ -19,8 +19,9 @@ use std::ops::ControlFlow;
 
 use snowmock_core::Ident as SfIdent;
 use sqlparser::ast::{
-    Expr, Ident, ObjectName, ObjectNamePart, Query, SelectItem, SetExpr, TableFactor, Visit,
-    VisitMut, Visitor, VisitorMut, WildcardAdditionalOptions, visit_relations,
+    ExcludeSelectItem, Expr, Ident, ObjectName, ObjectNamePart, Query, SelectItem,
+    SelectItemQualifiedWildcardKind, SetExpr, TableFactor, Visit, VisitMut, Visitor, VisitorMut,
+    WildcardAdditionalOptions, visit_relations,
 };
 
 use crate::names::ObjName;
@@ -112,6 +113,26 @@ impl VisitorMut for Normalize {
     }
 }
 
+/// A wildcard's qualifier (`t.*`) and `EXCLUDE` names, which the visitor
+/// doesn't reach, made canonical like every other identifier (#143).
+fn canon_wildcard(item: &mut SelectItem) {
+    let options = match item {
+        SelectItem::QualifiedWildcard(kind, options) => {
+            if let SelectItemQualifiedWildcardKind::ObjectName(name) = kind {
+                canon_name(name);
+            }
+            options
+        }
+        SelectItem::Wildcard(options) => options,
+        _ => return,
+    };
+    match &mut options.opt_exclude {
+        Some(ExcludeSelectItem::Single(name)) => canon_name(name),
+        Some(ExcludeSelectItem::Multiple(names)) => names.iter_mut().for_each(canon_name),
+        None => {}
+    }
+}
+
 /// Separates a column name from the number that keeps a repeat of it
 /// distinct in the engine (see [`column_name`]).
 const REPEAT: char = '\u{1f}';
@@ -134,6 +155,7 @@ fn alias_projection(body: &mut SetExpr) {
         SetExpr::Select(select) => {
             let mut seen: BTreeMap<String, usize> = BTreeMap::new();
             for item in &mut select.projection {
+                canon_wildcard(item);
                 let Some(name) = output_name(item) else {
                     continue;
                 };
@@ -161,6 +183,120 @@ fn alias_projection(body: &mut SetExpr) {
         }
         SetExpr::Query(q) => alias_projection(&mut q.body),
         _ => {}
+    }
+}
+
+/// The parts of a name as written (already canonical).
+fn parts(name: &ObjectName) -> Vec<String> {
+    name.0
+        .iter()
+        .filter_map(|p| p.as_ident().map(|i| i.value.clone()))
+        .collect()
+}
+
+/// Turns a wildcard qualifier that names an unaliased table of its own FROM
+/// (`t.*`, `s.t.*`) into the table's full name. The engine matches a
+/// wildcard's qualifier exactly, unlike a column's, and `render` gives the
+/// table its full name. A qualifier that is an alias or a CTE name of that
+/// FROM stays. Runs before `render` rewrites the table names.
+struct QualifyWildcards<'a> {
+    sql: &'a SqlQuery,
+    resolve: &'a dyn Fn(&ObjName) -> ObjName,
+}
+
+/// What one FROM clause exposes to its SELECT list.
+#[derive(Default)]
+struct Scope {
+    /// Aliases and CTE names.
+    names: BTreeSet<String>,
+    /// Full names of the tables without an alias.
+    tables: Vec<Vec<String>>,
+}
+
+impl QualifyWildcards<'_> {
+    fn scope(&self, factor: &TableFactor, scope: &mut Scope) {
+        match factor {
+            TableFactor::Table { name, alias, .. } => {
+                if let Some(alias) = alias {
+                    scope.names.insert(alias.name.value.clone());
+                } else if self.sql.is_cte(name) {
+                    scope.names.extend(parts(name));
+                } else {
+                    scope.tables.push((self.resolve)(&ObjName(parts(name))).0);
+                }
+            }
+            TableFactor::NestedJoin {
+                table_with_joins,
+                alias,
+            } => {
+                if let Some(alias) = alias {
+                    scope.names.insert(alias.name.value.clone());
+                }
+                self.scope(&table_with_joins.relation, scope);
+                for join in &table_with_joins.joins {
+                    self.scope(&join.relation, scope);
+                }
+            }
+            TableFactor::Derived {
+                alias: Some(alias), ..
+            } => {
+                scope.names.insert(alias.name.value.clone());
+            }
+            _ => {}
+        }
+    }
+
+    fn qualify(&self, body: &mut SetExpr) {
+        match body {
+            SetExpr::Select(select) => {
+                let mut scope = Scope::default();
+                for from in &select.from {
+                    self.scope(&from.relation, &mut scope);
+                    for join in &from.joins {
+                        self.scope(&join.relation, &mut scope);
+                    }
+                }
+                for item in &mut select.projection {
+                    let SelectItem::QualifiedWildcard(
+                        SelectItemQualifiedWildcardKind::ObjectName(name),
+                        _,
+                    ) = item
+                    else {
+                        continue;
+                    };
+                    let written = parts(name);
+                    if matches!(written.as_slice(), [one] if scope.names.contains(one)) {
+                        continue;
+                    }
+                    if let Some(full) = scope
+                        .tables
+                        .iter()
+                        .find(|full| full.len() > written.len() && full.ends_with(&written))
+                    {
+                        *name = ObjectName::from(
+                            full.iter()
+                                .map(|part| Ident::with_quote('"', part))
+                                .collect::<Vec<_>>(),
+                        );
+                    }
+                }
+            }
+            SetExpr::SetOperation { left, right, .. } => {
+                self.qualify(left);
+                self.qualify(right);
+            }
+            SetExpr::Query(q) => self.qualify(&mut q.body),
+            _ => {}
+        }
+    }
+}
+
+impl VisitorMut for QualifyWildcards<'_> {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
+        self.qualify(&mut query.body);
+        ControlFlow::Continue(())
     }
 }
 
@@ -290,6 +426,7 @@ impl SqlQuery {
     #[must_use]
     pub fn render(&self, resolve: &dyn Fn(&ObjName) -> ObjName) -> String {
         let mut query = self.query.clone();
+        let _ = VisitMut::visit(&mut *query, &mut QualifyWildcards { sql: self, resolve });
         let _ = sqlparser::ast::visit_relations_mut(&mut *query, |rel| {
             if !self.is_cte(rel) {
                 let name = ObjName(
@@ -556,6 +693,45 @@ mod tests {
         );
         for (engine, name) in [("7", "7"), ("7\u{1f}2", "7"), ("A\u{1f}2", "A"), ("a", "a")] {
             assert_eq!(column_name(engine), name);
+        }
+    }
+
+    #[test]
+    fn wildcard_qualifiers_and_exclusions_are_canonical() {
+        let q = query(
+            "select t.*, \"u\".* exclude (a, \"b\"), * exclude c from t join u \"u\" on t.a = \"u\".a",
+        );
+        assert_eq!(
+            q.render(&qualify),
+            r#"SELECT "DB"."S"."T".*, "u".* EXCLUDE ("A", "b"), * EXCLUDE "C" FROM "DB"."S"."T" JOIN "DB"."S"."U" "u" ON "T"."A" = "u"."A""#
+        );
+        // A qualifier naming an unaliased table becomes the table's full name,
+        // which is what the engine matches a wildcard against; aliases and CTE
+        // names stay.
+        let q = query(
+            "with c as (select 1 as a) select s.t.*, c.*, x.* from s.t, c, (select 2 as b) x",
+        );
+        assert_eq!(
+            q.render(&qualify),
+            r#"WITH "C" AS (SELECT 1 AS "A") SELECT "DB"."S"."T".*, "C".*, "X".* FROM "DB"."S"."T", "C", (SELECT 2 AS "B") "X""#
+        );
+        // Only the tables of the wildcard's own FROM count: here `t` is an
+        // alias or a CTE, and the table `s.t` is in another scope.
+        for (sql, rendered) in [
+            (
+                "select t.* from (select 1 a from s.t) y, t2 as t",
+                r#"SELECT "T".* FROM (SELECT 1 AS "A" FROM "DB"."S"."T") "Y", "DB"."S"."T2" AS "T""#,
+            ),
+            (
+                "with t as (select 1 a) select t.* from t where exists (select 1 from s.t)",
+                r#"WITH "T" AS (SELECT 1 AS "A") SELECT "T".* FROM "T" WHERE EXISTS (SELECT 1 AS "1" FROM "DB"."S"."T")"#,
+            ),
+            (
+                "select t.* from a join (b join s.t on true) on true",
+                r#"SELECT "DB"."S"."T".* FROM "DB"."S"."A" JOIN ("DB"."S"."B" JOIN "DB"."S"."T" ON true) ON true"#,
+            ),
+        ] {
+            assert_eq!(query(sql).render(&qualify), rendered, "{sql}");
         }
     }
 

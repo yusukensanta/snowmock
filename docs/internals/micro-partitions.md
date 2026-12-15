@@ -24,6 +24,7 @@ The work follows Snowflake's three layers. Each layer's crate does only its own 
 3. **`snowmock-sql`.**
    - **Identifier rules.** Snowflake upper-cases unquoted identifiers and DataFusion lower-cases them. Instead of translating at run time, `SqlQuery` normalises once: every identifier becomes canonical and quoted, function names are lower-cased (DataFusion's convention), and every projected expression gets an alias with the name Snowflake would give the column.
    - Example: `select a, count(*) from t` becomes `SELECT "A" AS "A", count(*) AS "COUNT(*)" FROM "DB"."S"."T"`.
+   - A wildcard's qualifier and its `EXCLUDE` names follow the same rules. A qualifier that names an unaliased table also becomes the table's full name, because the engine matches a wildcard's qualifier exactly (a column's qualifier may be partial): `select t.* exclude a from t` becomes `SELECT "DB"."S"."T".* EXCLUDE "A" FROM "DB"."S"."T"` (#143).
    - **Repeated names.** A Snowflake result may repeat a column name (`select 7, 7` gives two columns named `7`; recorded in #139), but the engine needs distinct names within a projection. So the second `7` is aliased `7` followed by U+001F and `2`, the third by U+001F and `3`, and so on. `snowmock_sql::column_name` drops that suffix when `exec` names the result columns. Repeats come back under Snowflake's names, also through a subquery's `*` and in `UNION ALL`, and `INSERT … SELECT` accepts them.
    - **Routing.** Engine-free `SELECT`s (constants, context functions, binds) keep their own path. Anything else is a `Compiled::Query`.
 4. **`snowmock-service`** (`data_exec.rs`) resolves every table name through the session context, as DDL does, and loads the table's columns and current partitions from the catalog.
@@ -45,6 +46,7 @@ The work follows Snowflake's three layers. Each layer's crate does only its own 
   - `VARIANT`/`OBJECT`/`ARRAY`/`TIMESTAMP_TZ` columns with data;
   - `INSERT OVERWRITE` and multi-table INSERT;
   - views;
+  - `* RENAME …`, which the engine doesn't implement (#145);
   - `UPDATE`/`DELETE`/`MERGE`.
 - Functions and operators are DataFusion's. Many match Snowflake's names and behaviour, but not all.
   - Unknown functions fail with `002140`. Context functions (`CURRENT_USER()`, …) only work in engine-free SELECT statements.
