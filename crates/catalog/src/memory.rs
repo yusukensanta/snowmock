@@ -184,7 +184,8 @@ impl MetadataStore for MemoryStore {
             .collect())
     }
 
-    fn create_table(&self, table: Table, mode: CreateMode) -> SfResult<Created> {
+    fn create_table(&self, mut table: Table, mode: CreateMode) -> SfResult<Created> {
+        table.assign_column_ids();
         let mut dbs = self.lock()?;
         let qualified = format!("{}.{}", table.database, table.schema);
         let schema = dbs
@@ -236,7 +237,8 @@ impl MetadataStore for MemoryStore {
             .collect())
     }
 
-    fn update_table(&self, old: (&str, &str, &str), table: Table) -> SfResult<()> {
+    fn update_table(&self, old: (&str, &str, &str), mut table: Table) -> SfResult<()> {
+        table.assign_column_ids();
         let mut dbs = self.lock()?;
         let (db, sc, name) = old;
         let exists = dbs

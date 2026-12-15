@@ -68,11 +68,13 @@ mod conformance {
             comment: None,
             columns: vec![
                 ColumnDef {
+                    id: 1,
                     nullable: false,
                     primary_key: true,
                     ..ColumnDef::new("ID", SfType::INTEGER)
                 },
                 ColumnDef {
+                    id: 2,
                     default: Some("'n/a'".into()),
                     comment: Some("free text".into()),
                     ..ColumnDef::new("NOTE", SfType::Varchar { length: 30 })
@@ -266,6 +268,7 @@ mod conformance {
             bytes: 100,
             created_on: Timestamp::from_micros(1),
             columns: vec![ColumnStats {
+                id: 1,
                 name: "ID".into(),
                 min: Some("1".into()),
                 max: Some("9".into()),

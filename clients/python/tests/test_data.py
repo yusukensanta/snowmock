@@ -131,3 +131,25 @@ def test_reports_snowflakes_errors_for_bad_data(cur, sql, errno):
 def test_result_nullability_follows_not_null_columns(cur, sql, nullable):
     assert [d.is_nullable for d in cur.execute(sql).description] == nullable
     assert [d.is_nullable for d in cur.describe(sql)] == nullable
+
+
+def test_added_columns_fill_existing_rows(cur):
+    # Recorded on Snowflake (#153).
+    cur.execute("create table widen (a int)")
+    cur.execute("insert into widen values (1)")
+    cur.execute("alter table widen add column b int")
+    cur.execute("alter table widen add column c number(10,1) default 1.5")
+    cur.execute("alter table widen add column z varchar(3) default 'x'")
+    cur.execute("alter table widen drop column z")
+    cur.execute("alter table widen add column z varchar(3)")
+    cur.execute("insert into widen (a, z) values (2, 'new')")
+    assert cur.execute("select a, b, c, z from widen order by a").fetchall() == [
+        (1, None, Decimal("1.5"), None),
+        (2, None, Decimal("1.5"), "new"),
+    ]
+    with pytest.raises(DatabaseError) as e:
+        cur.execute("alter table widen add column d int not null")
+    assert (e.value.errno, e.value.sqlstate) == (2200, "22023")
+    with pytest.raises(DatabaseError) as e:
+        cur.execute("alter table widen add column d int default 1+1")
+    assert (e.value.errno, e.value.sqlstate) == (2263, "22000")

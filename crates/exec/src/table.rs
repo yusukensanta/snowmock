@@ -13,12 +13,22 @@
 //! statistics are missing or cannot be decoded is kept. Wrong statistics could
 //! drop rows, which is why the bounds come from the partition's own data
 //! (`snowmock-storage` computes them when it writes the file).
+//!
+//! A partition keeps the columns it was written with. Each file column carries
+//! the catalog's column id as its Parquet field id, and a scan matches the
+//! table's columns to the file's by id (by name in files written before ids
+//! existed). A column the file doesn't have was added later: its rows hold the
+//! DEFAULT it was added with, or NULL. Matching by id means a dropped column's
+//! data never shows through a later column of the same name.
 
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use arrow::array::{ArrayRef, BooleanArray, RecordBatch, StringArray, UInt64Array};
+use arrow::array::{
+    ArrayRef, BooleanArray, RecordBatch, RecordBatchOptions, StringArray, UInt64Array,
+    new_null_array,
+};
 use arrow::compute::{CastOptions, cast_with_options};
 use arrow::datatypes::SchemaRef;
 use datafusion::catalog::{Session, TableProvider};
@@ -30,7 +40,8 @@ use datafusion::logical_expr::utils::conjunction;
 use datafusion::logical_expr::{Expr, TableProviderFilterPushDown, TableType};
 use datafusion::physical_optimizer::pruning::PruningPredicateBuilder;
 use datafusion::physical_plan::ExecutionPlan;
-use snowmock_catalog::PartitionMeta;
+use snowmock_catalog::{ColumnStats, PartitionMeta};
+use snowmock_core::SfError;
 use snowmock_storage::PartitionStore;
 
 /// How many partitions the scans of one statement considered and read.
@@ -65,6 +76,11 @@ impl ScanCounter {
 #[derive(Debug)]
 pub(crate) struct SnowTable {
     schema: SchemaRef,
+    /// Each column's catalog id and name, in schema order.
+    columns: Vec<(u32, String)>,
+    /// Each column's value in partitions written before it existed (`None`:
+    /// NULL), or why that value can't be computed.
+    fills: Vec<Result<Option<ScalarValue>, SfError>>,
     partitions: Vec<PartitionMeta>,
     storage: PartitionStore,
     counter: Arc<ScanCounter>,
@@ -73,12 +89,16 @@ pub(crate) struct SnowTable {
 impl SnowTable {
     pub(crate) fn new(
         schema: SchemaRef,
+        columns: Vec<(u32, String)>,
+        fills: Vec<Result<Option<ScalarValue>, SfError>>,
         partitions: Vec<PartitionMeta>,
         storage: PartitionStore,
         counter: Arc<ScanCounter>,
     ) -> Self {
         Self {
             schema,
+            columns,
+            fills,
             partitions,
             storage,
             counter,
@@ -105,8 +125,61 @@ impl SnowTable {
             return all;
         };
         pruning
-            .prune(&PartitionStatistics::new(&self.schema, &self.partitions))
+            .prune(&PartitionStatistics {
+                schema: &self.schema,
+                columns: &self.columns,
+                partitions: &self.partitions,
+            })
             .unwrap_or(all)
+    }
+
+    /// A batch read from a partition, with the table columns `wanted` (indices,
+    /// in `schema`'s order): the file's own where it has them, the fill value
+    /// where not.
+    fn arrange(
+        &self,
+        batch: &RecordBatch,
+        wanted: &[usize],
+        schema: &SchemaRef,
+    ) -> DfResult<RecordBatch> {
+        let file = batch.schema();
+        let file_ids: Vec<Option<u32>> = file
+            .fields()
+            .iter()
+            .map(|f| {
+                f.metadata()
+                    .get(snowmock_storage::FIELD_ID_KEY)
+                    .and_then(|v| v.parse().ok())
+            })
+            .collect();
+        let by_id = file_ids.iter().any(Option::is_some);
+        let rows = batch.num_rows();
+        let columns = wanted
+            .iter()
+            .map(|&w| {
+                let field = self.schema.field(w);
+                let (id, name) = &self.columns[w];
+                let missing = &self.fills[w];
+                let found = if by_id {
+                    file_ids.iter().position(|f| *f == Some(*id))
+                } else {
+                    file.fields().iter().position(|f| f.name() == name)
+                };
+                if let Some(i) = found {
+                    return Ok(batch.column(i).clone());
+                }
+                match missing {
+                    Ok(Some(value)) => value.to_array_of_size(rows),
+                    Ok(None) => Ok(new_null_array(field.data_type(), rows)),
+                    Err(e) => Err(DataFusionError::External(Box::new(e.clone()))),
+                }
+            })
+            .collect::<DfResult<Vec<_>>>()?;
+        Ok(RecordBatch::try_new_with_options(
+            schema.clone(),
+            columns,
+            &RecordBatchOptions::new().with_row_count(Some(rows)),
+        )?)
     }
 }
 
@@ -136,6 +209,11 @@ impl TableProvider for SnowTable {
         limit: Option<usize>,
     ) -> DfResult<Arc<dyn ExecutionPlan>> {
         let keep = self.keep(state, filters);
+        // Only the projected columns are built, so a column's fill is computed
+        // (and can fail) only when the query reads that column.
+        let wanted: Vec<usize> =
+            projection.map_or_else(|| (0..self.columns.len()).collect(), <[usize]>::to_vec);
+        let schema = Arc::new(self.schema.project(&wanted)?);
         let mut batches = Vec::new();
         let mut scanned = 0u64;
         for (partition, _) in self.partitions.iter().zip(&keep).filter(|(_, k)| **k) {
@@ -146,19 +224,14 @@ impl TableProvider for SnowTable {
                 .await
                 .map_err(|e| DataFusionError::External(Box::new(e)))?;
             for b in read {
-                // Same columns; re-wrap so the schema (nullability, metadata)
-                // is exactly the table's.
-                batches.push(RecordBatch::try_new(
-                    self.schema.clone(),
-                    b.columns().to_vec(),
-                )?);
+                batches.push(self.arrange(&b, &wanted, &schema)?);
             }
         }
         let total = u64::try_from(self.partitions.len()).unwrap_or(u64::MAX);
         self.counter.total.fetch_add(total, Ordering::Relaxed);
         self.counter.scanned.fetch_add(scanned, Ordering::Relaxed);
-        MemTable::try_new(self.schema.clone(), vec![batches])?
-            .scan(state, projection, &[], limit)
+        MemTable::try_new(schema, vec![batches])?
+            .scan(state, None, &[], limit)
             .await
     }
 }
@@ -167,12 +240,22 @@ impl TableProvider for SnowTable {
 /// one array per column, one row per partition.
 struct PartitionStatistics<'a> {
     schema: &'a SchemaRef,
+    /// The table's column ids and names.
+    columns: &'a [(u32, String)],
     partitions: &'a [PartitionMeta],
 }
 
-impl<'a> PartitionStatistics<'a> {
-    fn new(schema: &'a SchemaRef, partitions: &'a [PartitionMeta]) -> Self {
-        Self { schema, partitions }
+impl PartitionStatistics<'_> {
+    /// `column`'s statistics in `partition`: matched by id like the data
+    /// ([`SnowTable::arrange`]), by name in partitions without ids. `None` for
+    /// a partition written before the column existed, so it is kept.
+    fn stats<'p>(&self, partition: &'p PartitionMeta, column: &Column) -> Option<&'p ColumnStats> {
+        if partition.columns.iter().any(|c| c.id != 0) {
+            let id = self.columns.iter().find(|(_, n)| *n == column.name)?.0;
+            partition.columns.iter().find(|c| c.id == id)
+        } else {
+            partition.columns.iter().find(|c| c.name == column.name)
+        }
     }
 
     /// The bound (`min` or `max`) of `column` in each partition, decoded from
@@ -187,13 +270,7 @@ impl<'a> PartitionStatistics<'a> {
         let text: StringArray = self
             .partitions
             .iter()
-            .map(|p| {
-                p.columns
-                    .iter()
-                    .find(|c| c.name == column.name)
-                    .and_then(&pick)
-                    .map(String::as_str)
-            })
+            .map(|p| self.stats(p, column).and_then(&pick).map(String::as_str))
             .collect();
         // `safe`: a value that does not parse becomes NULL (unknown), never an error.
         cast_with_options(&text, field.data_type(), &CastOptions::default()).ok()
@@ -217,12 +294,7 @@ impl PruningStatistics for PartitionStatistics<'_> {
         let counts: UInt64Array = self
             .partitions
             .iter()
-            .map(|p| {
-                p.columns
-                    .iter()
-                    .find(|c| c.name == column.name)
-                    .map(|c| c.null_count)
-            })
+            .map(|p| self.stats(p, column).map(|c| c.null_count))
             .collect();
         Some(Arc::new(counts))
     }

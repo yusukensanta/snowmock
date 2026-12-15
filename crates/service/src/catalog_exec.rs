@@ -778,10 +778,11 @@ impl CatalogExec<'_> {
                 Err(does_not_exist("Table", &name.to_string()))
             };
         };
+        let partitions = self.store.partitions((&d, &s, &t))?;
         for change in changes {
             match change {
                 TableChange::AddColumn {
-                    column,
+                    mut column,
                     if_not_exists,
                 } => {
                     if table.columns.iter().any(|c| c.name == column.name) {
@@ -798,6 +799,36 @@ impl CatalogExec<'_> {
                             ),
                         ));
                     }
+                    // Recorded (#153): rows already there would be NULL.
+                    let no_default = column
+                        .default
+                        .as_deref()
+                        .is_none_or(|d| d.eq_ignore_ascii_case("NULL"));
+                    if !column.nullable && no_default && partitions.iter().any(|p| p.row_count > 0)
+                    {
+                        return Err(SfError::new(
+                            "002200",
+                            "22023",
+                            format!(
+                                "SQL compilation error: Non-nullable column '{}' cannot be added to non-empty table '{}' unless it has a non-null default value.",
+                                column.name, table.name
+                            ),
+                        ));
+                    }
+                    // A fresh id, also unused by any partition: a dropped
+                    // column's data must not show through this one.
+                    column.id = table
+                        .columns
+                        .iter()
+                        .map(|c| c.id)
+                        .chain(
+                            partitions
+                                .iter()
+                                .flat_map(|p| p.columns.iter().map(|c| c.id)),
+                        )
+                        .max()
+                        .unwrap_or(0)
+                        + 1;
                     table.columns.push(column);
                 }
                 TableChange::DropColumns { names, if_exists } => {

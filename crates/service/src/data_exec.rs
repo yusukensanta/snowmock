@@ -47,13 +47,17 @@ fn bind_literal(bind: &Bind, row: Option<usize>) -> SfResult<BindLiteral> {
     literal(v)
 }
 
+/// The engine's view of a table's columns. A column's DEFAULT is also what
+/// partitions written before the column was added hold in it.
 fn spec(t: &Table) -> Vec<ColumnSpec> {
     t.columns
         .iter()
         .map(|c| ColumnSpec {
+            id: c.id,
             name: c.name.clone(),
             ty: c.ty,
             nullable: c.nullable,
+            fill: c.default.clone(),
         })
         .collect()
 }
@@ -229,6 +233,7 @@ impl CatalogExec<'_> {
                     .columns
                     .into_iter()
                     .map(|c| ColumnStats {
+                        id: c.id,
                         name: c.name,
                         min: c.min,
                         max: c.max,

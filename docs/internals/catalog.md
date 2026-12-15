@@ -64,6 +64,12 @@ References: [CREATE DATABASE](https://docs.snowflake.com/en/sql-reference/sql/cr
 - Temporary tables are stored like permanent ones: they are neither session-scoped nor dropped at logout.
 - `SHOW ... HISTORY`, `CLONE`, `CREATE TABLE ... AS SELECT`/`LIKE`, check constraints, and most `ALTER TABLE` actions other than add column, drop column and rename are not supported (`SNOWMOCK-0001`).
 - An unqualified target of `ALTER TABLE ... RENAME TO` stays in the table's own schema.
+- `ADD COLUMN` follows the recorded rules (#153). See [micro-partitions](micro-partitions.md) for how existing rows read the new column.
+  - Its DEFAULT must be a literal, possibly in parentheses or with a minus sign (`002263` otherwise).
+  - The literal's type must fit the column (`002023`): numbers fit `NUMBER` and `FLOAT`, strings fit `VARCHAR` of any length and `VARIANT`, booleans fit `BOOLEAN`, and NULL fits everything. A BINARY column takes no default (`002260`).
+  - A `NOT NULL` column without a non-NULL default can't be added to a table with rows (`002200`).
+  - The `002263` message shows the expression as written. Snowflake shows its own rendering (`UPPER('x')`, `UNARY PLUS(3)`, `CAST('2024-01-01' AS DATE)`), and reports `- -1` as `001005`.
+- Tables changed before column ids existed, that already had a column dropped and added again, can still read the dropped column's old data ([ADR 0009](../adr/0009-column-ids-in-partitions.md)).
 - Dropping the session's current database leaves the session context unchanged. Later statements fail with "does not exist".
 - `SHOW TABLES` sums `rows` and `bytes` over the partitions of the table's current version. `bytes` is the size of snowmock's Parquet files, so it differs from the figure Snowflake reports for the same data. Retention, clustering and search-optimization columns show defaults.
 - Columns for features snowmock doesn't model show fixed values:

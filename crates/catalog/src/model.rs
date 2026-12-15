@@ -72,6 +72,10 @@ impl TableKind {
 /// One column of a table.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ColumnDef {
+    /// The column's id in its table: never reused there, so partitions written
+    /// before a column was dropped and another of the same name added don't
+    /// lend it their data. 0 until the catalog assigns one.
+    pub id: u32,
     /// Canonical name.
     pub name: String,
     /// Data type.
@@ -92,6 +96,7 @@ impl ColumnDef {
     /// A nullable column with no constraints.
     pub fn new(name: impl Into<String>, ty: SfType) -> Self {
         Self {
+            id: 0,
             name: name.into(),
             ty,
             nullable: true,
@@ -122,6 +127,18 @@ pub struct Table {
     pub comment: Option<String>,
     /// Columns in order.
     pub columns: Vec<ColumnDef>,
+}
+
+impl Table {
+    /// Gives each column without an id the next one after the largest in use,
+    /// in column order. A table whose ids were never stored gets `1..=n`.
+    pub fn assign_column_ids(&mut self) {
+        let mut next = self.columns.iter().map(|c| c.id).max().unwrap_or(0);
+        for c in self.columns.iter_mut().filter(|c| c.id == 0) {
+            next += 1;
+            c.id = next;
+        }
+    }
 }
 
 /// What to do when an object being created already exists.
@@ -169,4 +186,34 @@ pub fn does_not_exist(kind: &str, name: &str) -> SfError {
 pub(crate) fn parse_kind(s: &str) -> Result<TableKind, SfError> {
     TableKind::from_show_kind(s)
         .ok_or_else(|| SfError::internal(format!("unknown table kind {s} in metadata store")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn column_ids_are_assigned_after_the_largest_in_use() {
+        let mut t = Table {
+            database: "D".into(),
+            schema: "S".into(),
+            name: "T".into(),
+            kind: TableKind::Permanent,
+            created_on: Timestamp::from_micros(0),
+            owner: "SYSADMIN".into(),
+            comment: None,
+            columns: vec![
+                ColumnDef::new("A", SfType::INTEGER),
+                ColumnDef::new("B", SfType::INTEGER),
+            ],
+        };
+        t.assign_column_ids();
+        let ids = |t: &Table| t.columns.iter().map(|c| c.id).collect::<Vec<_>>();
+        assert_eq!(ids(&t), [1, 2]);
+        // Dropping the first and adding one gives the new column a fresh id.
+        t.columns.remove(0);
+        t.columns.push(ColumnDef::new("A", SfType::INTEGER));
+        t.assign_column_ids();
+        assert_eq!(ids(&t), [2, 3]);
+    }
 }

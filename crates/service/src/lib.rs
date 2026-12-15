@@ -905,6 +905,153 @@ mod tests {
     }
 
     #[test]
+    fn added_columns_read_their_default_in_existing_rows() {
+        // Recorded on Snowflake (#153).
+        let svc = service();
+        let token = login(&svc).session_token;
+        for sql in [
+            "create database d",
+            "create table t (a int)",
+            "insert into t values (1)",
+            "alter table t add column b int",
+            "alter table t add column c int default 5",
+            "alter table t add column d int not null default 7",
+            "alter table t add column f varchar(3) default 'x'",
+            "insert into t (a) values (2)",
+        ] {
+            run(&svc, &token, sql);
+        }
+        let int = |v| Value::Number {
+            unscaled: v,
+            scale: 0,
+        };
+        let out = run(&svc, &token, "select * from t order by a");
+        let both = [Value::Null, int(5), int(7), Value::text("x")];
+        assert_eq!(out.rows[0][1..], both);
+        assert_eq!(out.rows[1][1..], both);
+        let nullable: Vec<bool> = out.columns.iter().map(|c| c.nullable).collect();
+        assert_eq!(nullable, [true, true, true, false, true]);
+        // A column dropped and added again doesn't bring its data back.
+        for sql in [
+            "create table u (a int, z int)",
+            "insert into u values (1, 9)",
+            "alter table u drop column z",
+            "alter table u add column z int",
+        ] {
+            run(&svc, &token, sql);
+        }
+        let out = run(&svc, &token, "select z from u where z is null");
+        assert_eq!(out.rows, [vec![Value::Null]]);
+        // A parenthesised literal is a literal; the value takes the column's
+        // scale in old rows.
+        run(&svc, &token, "alter table t add column g int default (1)");
+        run(
+            &svc,
+            &token,
+            "alter table t add column h number(3,1) default 12.345",
+        );
+        let out = run(&svc, &token, "select g, h from t order by a");
+        assert_eq!(
+            out.rows[0],
+            [
+                int(1),
+                Value::Number {
+                    unscaled: 123,
+                    scale: 1
+                }
+            ]
+        );
+    }
+
+    #[test]
+    fn added_column_defaults_follow_snowflake_rules() {
+        // Recorded on Snowflake (#153).
+        let svc = service();
+        let token = login(&svc).session_token;
+        for sql in [
+            "create database d",
+            "create table t (a int)",
+            "insert into t values (1)",
+        ] {
+            run(&svc, &token, sql);
+        }
+        let code = |sql: &str| {
+            let e = svc.execute(&token, sql).unwrap_err().error;
+            (e.code, e.sqlstate, e.message)
+        };
+        assert_eq!(
+            code("alter table t add column e int not null"),
+            (
+                "002200".into(),
+                "22023".into(),
+                "SQL compilation error: Non-nullable column 'E' cannot be added to non-empty table 'T' unless it has a non-null default value.".into()
+            )
+        );
+        assert_eq!(
+            code("alter table t add column e int not null default null").0,
+            "002200"
+        );
+        assert_eq!(
+            code("alter table t add column g int default 1+1"),
+            (
+                "002263".into(),
+                "22000".into(),
+                "SQL compilation error:\nInvalid column default expression [1 + 1]".into()
+            )
+        );
+        // An empty table takes a NOT NULL column without a default.
+        run(&svc, &token, "create table e (a int)");
+        run(&svc, &token, "alter table e add column b int not null");
+        run(&svc, &token, "alter table e add column c int default -5");
+        assert_eq!(
+            code("alter table t add column i date default date '2024-01-01'").0,
+            "002263"
+        );
+        assert_eq!(
+            code("alter table t add column i int default +3").0,
+            "002263"
+        );
+        // The literal's type must fit the column's.
+        assert_eq!(
+            code("alter table t add column i int default 'abc'"),
+            (
+                "002023".into(),
+                "22000".into(),
+                "SQL compilation error:\nExpression type does not match column data type, expecting NUMBER(38,0) but got VARCHAR(3) for column I".into()
+            )
+        );
+        for (i, (ty, default, fits)) in [
+            ("float", "1", true),
+            ("int", "1.5", true),
+            ("varchar(2)", "'toolong'", true),
+            ("variant", "'x'", true),
+            ("date", "null", true),
+            ("varchar(2)", "-1.5", false),
+            ("boolean", "1", false),
+            ("varchar(3)", "true", false),
+            ("timestamp_ntz", "'2024-01-01'", false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let sql = format!("alter table e add column x{i} {ty} default {default}");
+            let result = svc.execute(&token, &sql);
+            assert_eq!(result.is_ok(), fits, "{sql}");
+            if !fits {
+                assert_eq!(result.unwrap_err().error.code, "002023", "{sql}");
+            }
+        }
+        assert_eq!(
+            code("alter table t add column i binary default 'ab'"),
+            (
+                "002260".into(),
+                "22000".into(),
+                "SQL compilation error: Default values are not allowed on 'BINARY' columns.".into()
+            )
+        );
+    }
+
+    #[test]
     fn generic_objects_lifecycle() {
         let svc = service();
         let token = login(&svc).session_token;

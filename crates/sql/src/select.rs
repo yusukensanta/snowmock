@@ -156,7 +156,7 @@ fn bind(placeholder: &str, at: Location, positions: &mut Positions) -> Option<Co
     })
 }
 
-fn literal(value: &AstValue, at: Location) -> SfResult<Option<Value>> {
+pub(crate) fn literal(value: &AstValue, at: Location) -> SfResult<Option<Value>> {
     Ok(match value {
         AstValue::Number(text, _) => number(text, at)?,
         AstValue::SingleQuotedString(s)

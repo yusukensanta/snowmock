@@ -92,6 +92,9 @@ const OBJECT_KEY_MATCH: &str =
 /// Column definition as persisted (JSON inside the `tables.columns` field).
 #[derive(Serialize, Deserialize)]
 struct StoredColumn {
+    /// Absent in tables stored before column ids existed.
+    #[serde(default)]
+    id: u32,
     name: String,
     #[serde(rename = "type")]
     ty: String,
@@ -212,6 +215,7 @@ fn table_from_raw(raw: RawTable) -> SfResult<Table> {
         .into_iter()
         .map(|c| {
             Ok(ColumnDef {
+                id: c.id,
                 ty: c.ty.parse::<SfType>().map_err(SfError::internal)?,
                 name: c.name,
                 nullable: c.nullable,
@@ -222,7 +226,7 @@ fn table_from_raw(raw: RawTable) -> SfResult<Table> {
             })
         })
         .collect::<SfResult<Vec<_>>>()?;
-    Ok(Table {
+    let mut table = Table {
         kind: parse_kind(&kind)?,
         database,
         schema,
@@ -231,7 +235,9 @@ fn table_from_raw(raw: RawTable) -> SfResult<Table> {
         owner,
         comment,
         columns,
-    })
+    };
+    table.assign_column_ids();
+    Ok(table)
 }
 
 fn columns_json(table: &Table) -> SfResult<String> {
@@ -239,6 +245,7 @@ fn columns_json(table: &Table) -> SfResult<String> {
         .columns
         .iter()
         .map(|c| StoredColumn {
+            id: c.id,
             name: c.name.clone(),
             ty: c.ty.to_string(),
             nullable: c.nullable,
@@ -525,7 +532,8 @@ impl MetadataStore for SqliteStore {
             .map_err(|e| sql_err(&e))
     }
 
-    fn create_table(&self, table: Table, mode: CreateMode) -> SfResult<Created> {
+    fn create_table(&self, mut table: Table, mode: CreateMode) -> SfResult<Created> {
+        table.assign_column_ids();
         let conn = self.conn()?;
         if !exists(
             &conn,
@@ -600,7 +608,8 @@ impl MetadataStore for SqliteStore {
         raws.into_iter().map(table_from_raw).collect()
     }
 
-    fn update_table(&self, old: (&str, &str, &str), table: Table) -> SfResult<()> {
+    fn update_table(&self, old: (&str, &str, &str), mut table: Table) -> SfResult<()> {
+        table.assign_column_ids();
         let mut conn = self.conn()?;
         let tx = conn.transaction().map_err(|e| sql_err(&e))?;
         let (db, sc, name) = old;
@@ -810,5 +819,51 @@ impl MetadataStore for SqliteStore {
                 })
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn columns_stored_without_ids_load_with_positional_ids() {
+        // Tables written before column ids existed have none in their JSON.
+        let raw = (
+            "D".to_string(),
+            "S".to_string(),
+            "T".to_string(),
+            "TABLE".to_string(),
+            0,
+            "SYSADMIN".to_string(),
+            None,
+            r#"[{"name":"A","type":"NUMBER(38,0)","nullable":true,"default":null,"primary_key":false,"unique":false,"comment":null},
+                {"name":"B","type":"VARCHAR(5)","nullable":false,"default":"'x'","primary_key":false,"unique":false,"comment":null}]"#
+                .to_string(),
+        );
+        let table = table_from_raw(raw).unwrap();
+        let ids: Vec<(u32, &str)> = table
+            .columns
+            .iter()
+            .map(|c| (c.id, c.name.as_str()))
+            .collect();
+        assert_eq!(ids, [(1, "A"), (2, "B")]);
+        // Stored ids are kept as they are.
+        let again = table_from_raw((
+            "D".into(),
+            "S".into(),
+            "T".into(),
+            "TABLE".into(),
+            0,
+            "SYSADMIN".into(),
+            None,
+            columns_json(&table)
+                .unwrap()
+                .replace("\"id\":1", "\"id\":7"),
+        ))
+        .unwrap();
+        assert_eq!(again.columns[0].id, 7);
+        assert_eq!(again.columns[1].id, 2);
     }
 }

@@ -94,6 +94,10 @@ These recorded behaviours are easy to get wrong, so each is listed here with the
 - **Qualified wildcards**: `t.*`, `schema.t.*` and `t.* EXCLUDE …` follow the same identifier rules as other names (#143).
 - **`SHOW EVENT ROUTING TABLES`** takes no `IN` clause and fails with a `TOK_IN` error (#115).
 - **`DESCRIBE USER`** columns are `property`, `value`, `default` and `description`. That matches the docs' example, not their Output section.
+- **`ALTER TABLE … ADD COLUMN`** on a table with rows (#153):
+  - Existing rows read the new column's DEFAULT, or NULL.
+  - A column dropped and added again reads NULL in old rows.
+  - The DEFAULT must be a literal (`002263`) of a type that fits the column (`002023`), and a `NOT NULL` column needs a non-NULL default (`002200`).
 - **Warehouse property errors** use a separate code for each kind of failure (#118); see [warehouses-roles-users](internals/warehouses-roles-users.md).
 
 ## Keeping this page current
