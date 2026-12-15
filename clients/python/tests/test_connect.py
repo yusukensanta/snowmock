@@ -130,6 +130,7 @@ def test_current_time_functions_have_snowflake_types(conn):
         ("select current_timestamp(10)", 1813),
         ("select current_timestamp(1+2)", 1046),
         ("select getdate(3)", 939),
+        ("select getdate", 904),  # a column name without parentheses
     ],
 )
 def test_current_time_functions_reject_bad_arguments(conn, sql, errno):

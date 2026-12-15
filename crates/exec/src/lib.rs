@@ -912,6 +912,14 @@ mod tests {
             vec![],
         );
         assert_eq!(described.unwrap(), [("A".to_string(), ltz(3))]);
+        // A cast takes the target type's default scale (recorded in #138).
+        let cast = engine
+            .describe(
+                r#"SELECT CAST(current_timestamp(3) AS TIMESTAMP) AS "A""#,
+                vec![],
+            )
+            .unwrap();
+        assert_eq!(cast, [("A".to_string(), SfType::TimestampNtz { scale: 9 })]);
     }
 
     #[test]
@@ -925,6 +933,7 @@ mod tests {
         for (sql, expected, sqlstate) in [
             ("current_timestamp(10)", "001813", "42601"),
             ("current_timestamp(-1)", "001813", "42601"),
+            ("current_timestamp(99999999999999999999)", "001813", "42601"),
             ("localtimestamp(10)", "001813", "42601"),
             ("current_timestamp(1+2)", "001046", "22023"),
             ("current_timestamp('3')", "001046", "22023"),

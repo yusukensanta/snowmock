@@ -55,14 +55,15 @@ pub(crate) fn functions() -> Vec<ScalarUDF> {
 }
 
 /// `ty` with the scale `field`'s metadata records, if it has one.
+///
+/// Only `CURRENT_TIMESTAMP(p)` sets one, and its result is `TIMESTAMP_LTZ`.
+/// The engine copies field metadata through a cast, so the scale applies to
+/// `TIMESTAMP_LTZ` alone: `current_timestamp(3)::timestamp` is
+/// `TIMESTAMP_NTZ(9)` on Snowflake, not `(3)`.
 pub(crate) fn with_scale(ty: SfType, field: &Field) -> SfType {
-    let Some(scale) = field.metadata().get(SCALE).and_then(|s| s.parse().ok()) else {
-        return ty;
-    };
-    match ty {
-        SfType::TimestampLtz { .. } => SfType::TimestampLtz { scale },
-        SfType::TimestampNtz { .. } => SfType::TimestampNtz { scale },
-        other => other,
+    match (ty, field.metadata().get(SCALE).and_then(|s| s.parse().ok())) {
+        (SfType::TimestampLtz { .. }, Some(scale)) => SfType::TimestampLtz { scale },
+        (other, _) => other,
     }
 }
 
@@ -137,17 +138,19 @@ impl Now {
 /// The precision argument: an integer constant from 0 to 9. A whole number
 /// written as a decimal (`3.0`) counts, as in Snowflake.
 fn scale_arg(arg: Option<&ScalarValue>) -> Result<u8, SfError> {
+    // Whole if it survives a round trip through a 38-digit integer, so
+    // `3.0` counts and `3.5` does not.
     let whole = arg
         .filter(|v| v.data_type().is_numeric() && !v.is_null())
         .and_then(|v| {
-            let int = v.cast_to(&DataType::Int64).ok()?;
+            let int = v.cast_to(&DataType::Decimal128(38, 0)).ok()?;
             (int.cast_to(&v.data_type()).ok()? == *v).then_some(int)
         })
         .and_then(|int| match int {
-            ScalarValue::Int64(Some(i)) => Some(i),
+            ScalarValue::Decimal128(Some(i), _, _) => Some(i),
             _ => None,
-        })
-        .ok_or_else(|| {
+        });
+    let whole = whole.ok_or_else(|| {
             // Named CURRENT_TIMESTAMP for its alias too, as in Snowflake.
             SfError::new(
                 "001046",
