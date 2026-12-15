@@ -232,3 +232,13 @@ def test_literals_in_table_queries_have_their_lengths(cur):
     assert [c.internal_size for c in cur.description[:3]] == [3, 2, 0]
     assert [(c.precision, c.scale) for c in cur.description[3:]] == [(0, 9), (0, 9)]
     assert cur.fetchone()[:3] == ("abc", b"AB", None)
+
+
+def test_recursive_ctes_widen_numbers(cur):
+    # Recorded on Snowflake (#163).
+    cur.execute(
+        "with recursive r as (select 1 n union all select n + 1 from r where n < 3) "
+        "select n from r order by n"
+    )
+    assert [(c.precision, c.scale) for c in cur.description] == [(38, 0)]
+    assert cur.fetchall() == [(1,), (2,), (3,)]
