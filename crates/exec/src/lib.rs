@@ -17,6 +17,7 @@
 mod arith;
 mod cast;
 mod iff;
+mod int_args;
 mod literal;
 mod now;
 mod sized;
@@ -37,6 +38,7 @@ use datafusion::catalog::{MemoryCatalogProvider, MemorySchemaProvider};
 use datafusion::common::{DFSchema, ScalarValue};
 use datafusion::error::DataFusionError;
 use datafusion::execution::FunctionRegistry as _;
+use datafusion::execution::SessionStateBuilder;
 use datafusion::logical_expr::ColumnarValue;
 use datafusion::prelude::{DataFrame, SessionConfig, SessionContext};
 use snowmock_catalog::PartitionMeta;
@@ -326,7 +328,14 @@ fn context(
         .set_bool("datafusion.sql_parser.enable_ident_normalization", false)
         .set_str("datafusion.sql_parser.dialect", "snowflake")
         .set_bool("datafusion.sql_parser.parse_float_as_decimal", true);
-    let mut ctx = SessionContext::new_with_config(config);
+    // The integer-argument planner comes before the engine's own, which plan
+    // `SUBSTR` without asking the others.
+    let state = SessionStateBuilder::new()
+        .with_config(config)
+        .with_expr_planners(vec![Arc::new(int_args::Planner::new())])
+        .with_default_features()
+        .build();
+    let mut ctx = SessionContext::new_with_state(state);
     ctx.register_expr_planner(Arc::new(arith::Planner::new()))
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
     ctx.register_expr_planner(Arc::new(iff::Planner::new()))
