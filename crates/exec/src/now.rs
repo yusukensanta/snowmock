@@ -37,8 +37,9 @@ use datafusion::logical_expr::{
 };
 use snowmock_core::{SfError, SfType};
 
-/// Result-field metadata key holding a current-time function's scale.
-const SCALE: &str = "snowmock.scale";
+/// Result-field metadata key holding a current-time function's scale, or a
+/// `TIME(n)` cast's ([`crate::time_scale`]).
+pub(crate) const SCALE: &str = "snowmock.scale";
 
 /// The functions to register in an engine session whose time zone is
 /// `time_zone` (a tz database name).
@@ -72,11 +73,12 @@ pub(crate) fn is_current_time(field: &Field) -> bool {
 
 /// `ty` with the scale `field`'s metadata records, if it has one.
 ///
-/// Only `CURRENT_TIMESTAMP(p)` and `CURRENT_TIME(p)` set one other than 9,
-/// and their results are `TIMESTAMP_LTZ` and `TIME`.
+/// Only `CURRENT_TIMESTAMP(p)`, `CURRENT_TIME(p)` and a cast to `TIME(p)`
+/// set one other than 9, and their results are `TIMESTAMP_LTZ` and `TIME`.
 /// The engine copies field metadata through a cast, so the scale applies to
 /// those types alone: `current_timestamp(3)::timestamp` is
-/// `TIMESTAMP_NTZ(9)` on Snowflake, not `(3)`.
+/// `TIMESTAMP_NTZ(9)` on Snowflake, not `(3)`. A cast to `TIME` sets its own
+/// scale ([`crate::time_scale`]).
 pub(crate) fn with_scale(ty: SfType, field: &Field) -> SfType {
     match (ty, field.metadata().get(SCALE).and_then(|s| s.parse().ok())) {
         (SfType::TimestampLtz { .. }, Some(scale)) => SfType::TimestampLtz { scale },

@@ -1,4 +1,5 @@
 import re
+import datetime
 from datetime import timedelta
 from decimal import Decimal
 from zoneinfo import ZoneInfo
@@ -321,3 +322,21 @@ def test_dict_cursor_uses_column_names(conn):
 
     row = conn.cursor(DictCursor).execute("select 1 as a, 'x' as b").fetchone()
     assert row == {"A": 1, "B": "x"}
+
+
+def test_casts_to_time_take_the_targets_scale(conn):
+    # Recorded on Snowflake (#187): a cast to TIME(n) truncates to n digits and
+    # has scale n; TIME is TIME(9), whatever the input's scale.
+    cur = conn.cursor()
+    row = cur.execute(
+        "select '12:34:56.987654321'::time(9)::time(3), '23:59:59.9999'::time(4)::time(0),"
+        " current_time(3)::time, try_cast('01:02:03.456789' as time(3))"
+    ).fetchone()
+    assert row[:2] == (datetime.time(12, 34, 56, 987000), datetime.time(23, 59, 59))
+    assert row[3] == datetime.time(1, 2, 3, 456000)
+    assert [(d.type_code, d.scale, d.is_nullable) for d in cur.description] == [
+        (12, 3, False),
+        (12, 0, False),
+        (12, 9, False),
+        (12, 3, True),
+    ]

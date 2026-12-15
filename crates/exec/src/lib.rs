@@ -22,6 +22,7 @@ mod literal;
 mod now;
 mod sized;
 mod table;
+mod time_scale;
 mod widen;
 
 use std::sync::{Arc, Mutex, mpsc};
@@ -398,6 +399,7 @@ fn context(
         .chain(iff::functions())
         .chain(sized::functions())
         .chain(widen::functions())
+        .chain([time_scale::function()])
     {
         ctx.register_udf(f);
     }

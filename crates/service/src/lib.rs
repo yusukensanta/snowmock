@@ -2457,6 +2457,91 @@ mod tests {
     }
 
     #[test]
+    fn casts_to_time_take_the_targets_scale_and_truncate() {
+        // 2024-03-01 12:34:56.789012 UTC: the current time has a fraction.
+        let start = Timestamp::from_micros(1_709_296_496_789_012);
+        let svc = Service::new(Arc::new(VirtualClock::starting_at(start)));
+        let token = login(&svc).session_token;
+        let nanos = |h: i64, m: i64, s: i64, n: i64| {
+            Value::Time(((h * 60 + m) * 60 + s) * 1_000_000_000 + n)
+        };
+        // Recorded on Snowflake in #187.
+        let out = run(
+            &svc,
+            &token,
+            "select '12:34:56.987654321'::time(9)::time(3), '23:59:59.9999'::time(4)::time(0), \
+             '12:34:56.987654321'::time, cast('12:34:56.987654321' as time(3)), \
+             current_time(3)::time, current_time(9)::time(2), try_cast('01:02:03.456789' as time(3)), \
+             current_time()",
+        );
+        let Value::Time(now) = out.rows[0][7] else {
+            panic!("{:?}", out.rows)
+        };
+        assert_eq!(now % 1_000_000_000, 789_012_000);
+        assert_eq!(
+            out.rows,
+            [vec![
+                nanos(12, 34, 56, 987_000_000),
+                nanos(23, 59, 59, 0),
+                nanos(12, 34, 56, 987_654_321),
+                nanos(12, 34, 56, 987_000_000),
+                // The current time keeps every digit through `::time`.
+                Value::Time(now),
+                Value::Time(now / 10_000_000 * 10_000_000),
+                nanos(1, 2, 3, 456_000_000),
+                Value::Time(now),
+            ]]
+        );
+        let types: Vec<_> = out.columns.iter().map(|c| (c.ty, c.nullable)).collect();
+        let t = |scale| SfType::Time { scale };
+        assert_eq!(
+            types,
+            [
+                (t(3), false),
+                (t(0), false),
+                (t(9), false),
+                (t(3), false),
+                (t(9), false),
+                (t(2), false),
+                (t(3), true),
+                (t(9), false),
+            ]
+        );
+        // Column values, nullable or not, row by row.
+        status(&svc, &token, "create database d");
+        status(&svc, &token, "create table tt (a time, b time not null)");
+        run(
+            &svc,
+            &token,
+            "insert into tt values ('01:00:00.123456', '02:00:00.999999999'), (null, '03:00:00')",
+        );
+        let out = run(
+            &svc,
+            &token,
+            "select a::time(1), b::time(0), b::time from tt order by b",
+        );
+        assert_eq!(
+            out.rows,
+            [
+                vec![
+                    nanos(1, 0, 0, 100_000_000),
+                    nanos(2, 0, 0, 0),
+                    nanos(2, 0, 0, 999_999_999)
+                ],
+                vec![Value::Null, nanos(3, 0, 0, 0), nanos(3, 0, 0, 0)],
+            ]
+        );
+        let types: Vec<_> = out.columns.iter().map(|c| (c.ty, c.nullable)).collect();
+        assert_eq!(types, [(t(1), true), (t(0), false), (t(9), false)]);
+        // A string that isn't a time still fails as before.
+        let e = svc
+            .execute(&token, "select 'nope'::time(3)")
+            .unwrap_err()
+            .error;
+        assert_eq!((e.code.as_str(), e.sqlstate.as_str()), ("100108", "22007"));
+    }
+
+    #[test]
     fn insert_and_select_round_trip() {
         let svc = service();
         let token = login(&svc).session_token;
