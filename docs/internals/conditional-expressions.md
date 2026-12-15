@@ -37,6 +37,7 @@ Recorded on a trial account (#150, 2026-12-15), with `cursor.describe` for table
 - A branch cast that overflows the result type at planning time, such as `IFF(c, 99999999999999999999999999999999999999, 0.5)` (`NUMBER(38,1)`), fails with `SNOWMOCK-0001`. Snowflake fails with `100046` only when that branch is taken. A plain cast that overflows the same way (`99999999999999999999999999999999999999::NUMBER(38,1)`) fails the same way.
 - Error messages show `[IFF]` where Snowflake echoes the call as written.
 - `CASE`, `COALESCE`, `NVL` and `NVL2` keep the engine's number types and nullability: `CASE WHEN c THEN 1 ELSE 2 END` is `NUMBER(38,0)` where Snowflake gives `NUMBER(1,0)`, as for `IFF` (#175), and their nullability is the engine's: `COALESCE(s, u)` over a `NOT NULL` `s` is not nullable, where Snowflake reports it nullable.
+- `LAG` and `LEAD` take only a literal default (the engine's limit); `LAG(u, 1, s)` fails with `SNOWMOCK-0001`.
 - Snowflake's `DECODE(expr, search, result, …)` isn't supported: the name is the engine's two-argument decoding function, so it fails with `000013`.
 - Functions that build a string report an unsized `VARCHAR`: Snowflake gives `UPPER(COALESCE(u, s))` `VARCHAR(60)` and `COALESCE(u, s) || 'x'` `VARCHAR(21)`, and `GREATEST(u, s)` and `NULLIF(u, s)` `VARCHAR(20)`. snowmock's types are never narrower than the values.
 

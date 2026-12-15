@@ -36,6 +36,7 @@ Recorded on a trial account (#109, 2026-12-14 and 2026-12-15):
   - A string cast to `BINARY` is read as hex (the default `BINARY_INPUT_FORMAT`), and its length isn't checked (`'4142'::BINARY(1)` gives two bytes). A string that isn't hex fails with `100115` / `22000`: `The following string is not a legal hex-encoded value: 'abc'`. Binary cast to `VARCHAR` is written as upper-case hex.
   - A `UNION` of two casts takes the longer length.
 - Literals have the length of what they hold, in any query (recorded 2026-12-15): `'abc'` is `VARCHAR(3)` and `x'4142'` is `BINARY(2)`. An empty one has length 1, and a bare `NULL` is `VARCHAR(0)`. A `UNION` of literals takes the longest. Date, time and timestamp literals are `DATE`, `TIME(9)` and `TIMESTAMP_NTZ(9)`, not nullable.
+- A cast to `TIME(n)` has scale `n`, and `TIME` alone is `TIME(9)`, whatever the input's scale (recorded 2026-12-16, #187). The value is truncated to `n` digits, not rounded: `'23:59:59.9999'::TIME(4)::TIME(0)` is `23:59:59`, and `CURRENT_TIME(3)::TIME` is `TIME(9)`. A plain cast is nullable when its input is; `TRY_CAST` is always nullable.
 - Drivers see precision 0 for `TIME` and timestamp columns, and none for other non-numeric types.
 
 ## How snowmock does it
@@ -46,7 +47,8 @@ Recorded on a trial account (#109, 2026-12-14 and 2026-12-15):
 - The result column's name comes from the cast as written, before the rewrite (`'AB'::VARCHAR(10)`, `1.5::INT`).
 - A cast to a string or binary type becomes an engine function (`query.rs`, `sized_cast`): `snowmock_cast_varchar(x, n, try)` or `snowmock_cast_binary(x, n, try)`, with the length the cast gives or implies. The engine's casts to text and bytes have no length. `snowmock-exec` (`sized.rs`) runs them. They check the length, read text as hex for `BINARY` and write bytes as hex for `VARCHAR`. They also put the length in the result field's metadata, which the result's column types read.
 - A literal has no length in the engine either. Before a query runs, `snowmock-exec` (`literal.rs`) puts the length in the field metadata of each string, binary or `NULL` literal that a projection returns as it is or that the query groups by, using the same key as the sized casts. Metadata is part of a literal's name in the engine's plan, so an unaliased literal is aliased to its old name. The metadata follows the column through subqueries and CTEs. A query with a recursive CTE is left untagged, since its rows may grow past the anchor's literal.
-- A table column carries its declared length (or a `TIME` or `TIMESTAMP_LTZ` column its scale) in its field metadata, under the same keys (`snowmock-exec`, `unions.rs`, `declared`). A `UNION` column gets the widest of its branches' lengths or scales, counting a branch without one as its type's default (`unions.rs`, `widest`): the engine keeps only one branch's metadata. Snowflake does the same, in either order (recorded in #191).
+- A cast to `TIME(n)` or `TIME` keeps the engine's cast to `TIME`, inside `snowmock_time_scale(…, n)` (`query.rs`, `time_cast`; `snowmock-exec`, `time_scale.rs`). The engine's `TIME` has no scale. The function cuts the value to `n` digits and puts `n` in the result field's metadata, under the key the current-time functions use. The rewrite runs after a cast's operand is rewritten, so the cast it adds isn't rewritten again.
+- A table column carries its declared length (or a `TIME` or `TIMESTAMP_LTZ` column its scale) in its field metadata, under the same keys (`snowmock-exec`, `widths.rs`, `declared`). A `UNION` column gets the widest of its branches' lengths or scales, counting a branch without one as its type's default (`unions.rs`, `widest`): the engine keeps only one branch's metadata. `INTERSECT` and `EXCEPT`, which the engine plans as semi and anti joins keeping the left side's metadata, widen the same way. Snowflake does the same, in either order (recorded in #191).
 - `snowmock-exec` (`cast.rs`) reads a failed cast's Arrow error text back into Snowflake's code, SQLSTATE and message.
 
 ## Differences
@@ -64,7 +66,7 @@ Recorded on a trial account (#109, 2026-12-14 and 2026-12-15):
   - a FLOAT source is shown as an integer where Snowflake writes `1e+10`;
   - the source counts as `{not null}` only for a constant the engine folded, and `{nullable}` otherwise.
 - Any string column of a query with a recursive CTE reports `VARCHAR(16777216)`.
-- Casts to `TIME(n)`, `TIMESTAMP_NTZ(n)`, `TIMESTAMP_LTZ` and `TIMESTAMP_TZ` fail with `SNOWMOCK-0001` (#162).
+- Casts to `TIMESTAMP_NTZ(n)`, `TIMESTAMP_LTZ` and `TIMESTAMP_TZ` fail with `SNOWMOCK-0001` (#162).
 - A string function over a sized cast (`UPPER(x::VARCHAR(3))`, `x::VARCHAR(3) || 'y'`) reports `VARCHAR(16777216)`. Snowflake derives a length from its arguments (`9` and `7` there).
 - A cast in `INSERT … VALUES` that fails its length check fails with `100078`; Snowflake rejects it at compile time with `002014` (`Invalid expression … in VALUES clause`).
 - Timestamps cast to `VARCHAR` are formatted by the engine (`2024-01-02T03:04:05`), not by Snowflake's output format parameters (`2024-01-02 03:04:05.000`). Dates and times match.

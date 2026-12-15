@@ -1,4 +1,5 @@
 import re
+import datetime
 from datetime import timedelta
 from decimal import Decimal
 from zoneinfo import ZoneInfo
@@ -133,6 +134,7 @@ def test_current_time_functions_have_snowflake_types(conn):
         ("select getdate", 904),  # a column name without parentheses
         ("select current_time(10)", 1815),
         ("select localtime(1+1)", 1046),
+        ("select current_date(1)", 939),
     ],
 )
 def test_current_time_functions_reject_bad_arguments(conn, sql, errno):
@@ -334,3 +336,58 @@ def test_unions_take_the_widest_branch(conn):
     ]:
         cur.execute(sql)
         assert [(d.type_code, d.internal_size, d.scale) for d in cur.description] == [expected], sql
+
+
+def test_casts_to_time_take_the_targets_scale(conn):
+    # Recorded on Snowflake (#187): a cast to TIME(n) truncates to n digits and
+    # has scale n; TIME is TIME(9), whatever the input's scale.
+    cur = conn.cursor()
+    row = cur.execute(
+        "select '12:34:56.987654321'::time(9)::time(3), '23:59:59.9999'::time(4)::time(0),"
+        " current_time(3)::time, try_cast('01:02:03.456789' as time(3))"
+    ).fetchone()
+    assert row[:2] == (datetime.time(12, 34, 56, 987000), datetime.time(23, 59, 59))
+    assert row[3] == datetime.time(1, 2, 3, 456000)
+    assert [(d.type_code, d.scale, d.is_nullable) for d in cur.description] == [
+        (12, 3, False),
+        (12, 0, False),
+        (12, 9, False),
+        (12, 3, True),
+    ]
+
+
+def test_current_date_is_the_date_in_the_session_time_zone(connect):
+    # Recorded on Snowflake (#186): CURRENT_DATE is a non-null DATE (type
+    # code 3) in the session's TIMEZONE. UTC+14 and UTC-12 are 26 hours
+    # apart, so at any instant one of them is on a different date from UTC.
+    dates = {}
+    for time_zone in ["Pacific/Kiritimati", "Etc/GMT+12", "UTC"]:
+        with connect(session_parameters={"TIMEZONE": time_zone}) as conn:
+            cur = conn.cursor()
+            row = cur.execute("select current_timestamp(), current_date, current_date()").fetchone()
+            assert [(d.type_code, d.is_nullable) for d in cur.description[1:]] == [(3, False), (3, False)]
+        assert row[1] == row[2] == row[0].date()
+        dates[time_zone] = row[1]
+    assert dates["Pacific/Kiritimati"] != dates["UTC"] or dates["Etc/GMT+12"] != dates["UTC"]
+
+
+def test_conditionals_take_the_widest_branch(conn):
+    # Recorded on Snowflake (#177): CASE, COALESCE, NVL and IFF are as long or
+    # as precise as their widest branch; a NULL beside a string is unsized.
+    cur = conn.cursor()
+    cur.execute("create database if not exists py_widths")
+    cur.execute("create or replace table py_widths.public.t (c boolean, s varchar(20) not null, u varchar(5), t2 time(2), t5 time(5))")
+    cur.execute("insert into py_widths.public.t values (true, 'abcdefghijklmnopqrst', null, null, '01:02:03.45678')")
+    row = cur.execute(
+        "select coalesce(u, s), nvl(u, s), case when c then u else s end, case when c then u end,"
+        " iff(c, t2, t5), coalesce(t2, t5) from py_widths.public.t"
+    ).fetchone()
+    assert row[:2] == ("abcdefghijklmnopqrst", "abcdefghijklmnopqrst")
+    assert [(d.type_code, d.internal_size, d.scale) for d in cur.description] == [
+        (2, 20, None),
+        (2, 20, None),
+        (2, 20, None),
+        (2, 134217728, None),
+        (12, None, 5),
+        (12, None, 5),
+    ]

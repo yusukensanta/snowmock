@@ -14,6 +14,8 @@
 //! - `CURRENT_TIME` (alias `LOCALTIME`): the wall-clock time of day in the
 //!   session's time zone as `TIME`, with an optional precision like
 //!   `CURRENT_TIMESTAMP`'s.
+//! - `CURRENT_DATE`: the date in the session's time zone as `DATE`, no
+//!   argument.
 //!
 //! Arrow timestamps and times carry no scale, so the scale rides in the
 //! result field's metadata under [`SCALE`]; aliases and subqueries keep it.
@@ -37,7 +39,9 @@ use datafusion::logical_expr::{
 };
 use snowmock_core::{SfError, SfType};
 
-/// Result-field metadata key holding a current-time function's scale.
+/// Result-field metadata key holding a current-time function's scale, a
+/// `TIME(n)` cast's ([`crate::time_scale`]) or a table column's declared one
+/// ([`crate::widths`]).
 pub(crate) const SCALE: &str = "snowmock.scale";
 
 /// The functions to register in an engine session whose time zone is
@@ -59,6 +63,12 @@ pub(crate) fn functions(time_zone: &str) -> Vec<ScalarUDF> {
             Returns::LocalTime(Arc::from(time_zone)),
             true,
         ),
+        Now::new(
+            "current_date",
+            &[],
+            Returns::LocalDate(Arc::from(time_zone)),
+            false,
+        ),
     ]
     .into_iter()
     .map(ScalarUDF::from)
@@ -72,11 +82,12 @@ pub(crate) fn is_current_time(field: &Field) -> bool {
 
 /// `ty` with the scale `field`'s metadata records, if it has one.
 ///
-/// Only `CURRENT_TIMESTAMP(p)` and `CURRENT_TIME(p)` set one other than 9,
-/// and their results are `TIMESTAMP_LTZ` and `TIME`.
+/// Only `CURRENT_TIMESTAMP(p)`, `CURRENT_TIME(p)` and a cast to `TIME(p)`
+/// set one other than 9, and their results are `TIMESTAMP_LTZ` and `TIME`.
 /// The engine copies field metadata through a cast, so the scale applies to
 /// those types alone: `current_timestamp(3)::timestamp` is
-/// `TIMESTAMP_NTZ(9)` on Snowflake, not `(3)`.
+/// `TIMESTAMP_NTZ(9)` on Snowflake, not `(3)`. A cast to `TIME` sets its own
+/// scale ([`crate::time_scale`]).
 pub(crate) fn with_scale(ty: SfType, field: &Field) -> SfType {
     match (ty, field.metadata().get(SCALE).and_then(|s| s.parse().ok())) {
         (SfType::TimestampLtz { .. }, Some(scale)) => SfType::TimestampLtz { scale },
@@ -106,6 +117,8 @@ enum Returns {
     UtcWall,
     /// The wall-clock time of day in this tz database zone, as `TIME`.
     LocalTime(Arc<str>),
+    /// The date in this tz database zone, as `DATE`.
+    LocalDate(Arc<str>),
 }
 
 impl Returns {
@@ -114,11 +127,15 @@ impl Returns {
             Self::Instant => DataType::Timestamp(TimeUnit::Nanosecond, Some(Arc::from("UTC"))),
             Self::UtcWall => DataType::Timestamp(TimeUnit::Nanosecond, None),
             Self::LocalTime(_) => DataType::Time64(TimeUnit::Nanosecond),
+            Self::LocalDate(_) => DataType::Date32,
         }
     }
 
     /// The value at `start`, in nanoseconds since the epoch (NULL when the
     /// instant does not fit).
+    ///
+    /// The zone of a local result is looked up here and when planning
+    /// ([`Returns::zone`]).
     fn value(&self, start: Option<i64>) -> Result<ScalarValue, SfError> {
         Ok(match self {
             Self::Instant => ScalarValue::TimestampNanosecond(start, Some("UTC".into())),
@@ -131,6 +148,17 @@ impl Returns {
                         .map(|local| time_to_time64ns(local.time())),
                 )
             }
+            Self::LocalDate(zone) => {
+                let tz = time_zone(zone)?;
+                ScalarValue::Date32(
+                    start
+                        .and_then(|n| as_datetime_with_timezone::<TimestampNanosecondType>(n, tz))
+                        .and_then(|local| {
+                            let days = local.naive_local().and_utc().timestamp().div_euclid(86_400);
+                            i32::try_from(days).ok()
+                        }),
+                )
+            }
         })
     }
 
@@ -140,6 +168,16 @@ impl Returns {
         match self {
             Self::Instant | Self::UtcWall => ("CURRENT_TIMESTAMP", "001813", "timestamp"),
             Self::LocalTime(_) => ("CURRENT_TIME", "001815", "time"),
+            // Takes no argument, so this is never used.
+            Self::LocalDate(_) => ("CURRENT_DATE", "001815", "date"),
+        }
+    }
+
+    /// The session zone a local result is taken in.
+    fn zone(&self) -> Option<&str> {
+        match self {
+            Self::LocalTime(zone) | Self::LocalDate(zone) => Some(zone),
+            Self::Instant | Self::UtcWall => None,
         }
     }
 }
@@ -261,7 +299,7 @@ impl ScalarUDFImpl for Now {
 
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
         let scale = self.scale(args.scalar_arguments).map_err(external)?;
-        if let Returns::LocalTime(zone) = &self.returns {
+        if let Some(zone) = self.returns.zone() {
             // Fail at planning, before anything runs.
             time_zone(zone).map_err(external)?;
         }
