@@ -390,20 +390,20 @@ fn result(
 /// Each result column's name and Snowflake type. A column passed through from a
 /// table keeps its declared type (say `VARCHAR(20)`, which Arrow can't tell
 /// apart from other lengths); a computed one gets the type of its Arrow type.
+/// Names are Snowflake's, which may repeat ([`snowmock_sql::column_name`]).
 fn columns(schema: &Schema, tables: &[TableInput]) -> SfResult<Vec<(String, SfType)>> {
     schema
         .fields()
         .iter()
         .map(|f| {
+            let name = snowmock_sql::column_name(f.name());
             let declared = tables
                 .iter()
                 .flat_map(|t| &t.columns)
-                .find(|c| {
-                    c.name == *f.name() && arrow_type(c.ty).is_ok_and(|a| a == *f.data_type())
-                })
+                .find(|c| c.name == name && arrow_type(c.ty).is_ok_and(|a| a == *f.data_type()))
                 .map(|c| c.ty);
             Ok((
-                f.name().clone(),
+                name.to_string(),
                 declared.map_or_else(|| sf_type_of(f.data_type()), Ok)?,
             ))
         })
@@ -879,6 +879,23 @@ mod tests {
             res.rows[0]
         );
         assert_eq!(res.rows[0][0], res.rows[0][1], "one instant per statement");
+    }
+
+    #[test]
+    fn repeated_names_come_back_as_snowflake_names_with_declared_types() {
+        let engine = Engine::new(PartitionStore::in_memory());
+        // How snowmock-sql aliases `select name, name, 7, 7 from t`.
+        let sql = "SELECT \"NAME\" AS \"NAME\", \"NAME\" AS \"NAME\u{1f}2\", 7 AS \"7\", 7 AS \"7\u{1f}2\" FROM \"DB\".\"S\".\"T\"";
+        let res = engine.query(sql, vec![table(&[])]).unwrap();
+        let names: Vec<_> = res.columns.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, ["NAME", "NAME", "7", "7"]);
+        assert_eq!(
+            res.columns[1].1,
+            SfType::Varchar { length: 5 },
+            "declared type kept"
+        );
+        let described = engine.describe(sql, vec![table(&[])]).unwrap();
+        assert_eq!(described, res.columns);
     }
 
     #[test]
