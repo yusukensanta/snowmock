@@ -14,6 +14,7 @@
 //! a suffix the engine needs and [`column_name`] removes.
 
 use crate::placeholder::{Placeholder, Positions};
+use crate::source::{Source, computed_name};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::ControlFlow;
 
@@ -45,9 +46,27 @@ fn canon_name(name: &mut ObjectName) {
     }
 }
 
+/// The column an item names when it is a column reference, also in
+/// parentheses: Snowflake names `(a)` and `((t.a))` `A` (recorded in #149).
+fn column_ref(expr: &Expr) -> Option<&Ident> {
+    match expr {
+        Expr::Identifier(id) => Some(id),
+        Expr::CompoundIdentifier(ids) => ids.last(),
+        Expr::Nested(inner) => column_ref(inner),
+        _ => None,
+    }
+}
+
+/// Whether Snowflake names `item` after its text: an unaliased expression
+/// that is not a column reference.
+fn named_by_text(item: &SelectItem) -> bool {
+    matches!(item, SelectItem::UnnamedExpr(expr) if column_ref(expr).is_none())
+}
+
 /// Names a projected column the way Snowflake does: the alias, the column
-/// name, or the expression text upper-cased.
-fn output_name(item: &SelectItem) -> Option<String> {
+/// name, or the item's `text` as written, upper-cased (see
+/// [`computed_name`]). Without the text, the expression is reprinted.
+fn output_name(item: &SelectItem, text: Option<&str>) -> Option<String> {
     let canon = |id: &Ident| {
         let mut id = id.clone();
         canon_ident(&mut id);
@@ -55,17 +74,21 @@ fn output_name(item: &SelectItem) -> Option<String> {
     };
     match item {
         SelectItem::ExprWithAlias { alias, .. } => Some(canon(alias)),
-        SelectItem::UnnamedExpr(Expr::Identifier(id)) => Some(canon(id)),
-        SelectItem::UnnamedExpr(Expr::CompoundIdentifier(ids)) => ids.last().map(canon),
-        SelectItem::UnnamedExpr(expr) => Some(expr.to_string().to_uppercase()),
+        SelectItem::UnnamedExpr(expr) => Some(match column_ref(expr) {
+            Some(id) => canon(id),
+            None => computed_name(&text.map_or_else(|| expr.to_string(), str::to_string)),
+        }),
         _ => None,
     }
 }
 
-/// Normalises identifiers in place and aliases every projected expression.
-struct Normalize;
+/// Normalises identifiers in place and aliases every projected expression,
+/// naming computed items from `source`, the statement text, when there is one.
+struct Normalize<'a> {
+    source: Option<Source<'a>>,
+}
 
-impl VisitorMut for Normalize {
+impl VisitorMut for Normalize<'_> {
     type Break = ();
 
     fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
@@ -76,11 +99,11 @@ impl VisitorMut for Normalize {
                     canon_ident(&mut col.name);
                 }
                 if with.recursive && refers_to(&cte.query, &cte.alias.name) {
-                    widen_anchor(&mut cte.query.body);
+                    widen_anchor(&mut cte.query.body, self.source.as_ref());
                 }
             }
         }
-        alias_projection(&mut query.body);
+        alias_projection(&mut query.body, self.source.as_ref());
         ControlFlow::Continue(())
     }
 
@@ -370,13 +393,19 @@ pub fn column_name(engine: &str) -> &str {
 /// Gives every projected expression of every SELECT in `body` an alias with
 /// its Snowflake column name, made distinct within the projection as
 /// [`column_name`] describes. Wildcards keep the table's column names.
-fn alias_projection(body: &mut SetExpr) {
+fn alias_projection(body: &mut SetExpr, source: Option<&Source>) {
     match body {
         SetExpr::Select(select) => {
+            // Only parsed again when an item needs it: a SELECT already
+            // aliased here (a recursive CTE's anchor) has no unaliased items.
+            let texts = source
+                .filter(|_| select.projection.iter().any(named_by_text))
+                .and_then(|source| source.items(select));
             let mut seen: BTreeMap<String, usize> = BTreeMap::new();
-            for item in &mut select.projection {
+            for (i, item) in select.projection.iter_mut().enumerate() {
                 canon_wildcard(item);
-                let Some(name) = output_name(item) else {
+                let text = texts.as_ref().and_then(|t| t.get(i)).copied();
+                let Some(name) = output_name(item, text) else {
                     continue;
                 };
                 let count = seen.entry(name.clone()).or_insert(0);
@@ -398,10 +427,10 @@ fn alias_projection(body: &mut SetExpr) {
             }
         }
         SetExpr::SetOperation { left, right, .. } => {
-            alias_projection(left);
-            alias_projection(right);
+            alias_projection(left, source);
+            alias_projection(right, source);
         }
-        SetExpr::Query(q) => alias_projection(&mut q.body),
+        SetExpr::Query(q) => alias_projection(&mut q.body, source),
         _ => {}
     }
 }
@@ -424,11 +453,11 @@ fn refers_to(query: &Query, name: &Ident) -> bool {
 /// `UNION`) in `snowmock_widen`, which types a number as `NUMBER(38,s)`, as
 /// Snowflake types the CTE's column. The columns are aliased first, so their
 /// names are those of the expressions as written.
-fn widen_anchor(body: &mut SetExpr) {
+fn widen_anchor(body: &mut SetExpr, source: Option<&Source>) {
     let SetExpr::SetOperation { left, .. } = body else {
         return;
     };
-    alias_projection(left);
+    alias_projection(left, source);
     widen_selects(left);
 }
 
@@ -662,10 +691,16 @@ pub struct SqlQuery {
 }
 
 impl SqlQuery {
-    /// Normalises `query` (see the module docs).
+    /// Normalises `query`, parsed from `sql` (see the module docs). Computed
+    /// items are named from `sql`, the text the client sent.
     #[must_use]
-    pub fn new(mut query: Query) -> Self {
-        let _ = VisitMut::visit(&mut query, &mut Normalize);
+    pub fn new(mut query: Query, sql: &str) -> Self {
+        let _ = VisitMut::visit(
+            &mut query,
+            &mut Normalize {
+                source: Source::new(sql),
+            },
+        );
         let mut ctes = CteNames(BTreeSet::new());
         let _ = Visit::visit(&query, &mut ctes);
         Self {
@@ -831,7 +866,7 @@ pub fn engine_expr(text: &str) -> snowmock_core::SfResult<String> {
                 format!("SQL compilation error:\nsyntax error in default expression: {e}"),
             )
         })?;
-    let _ = VisitMut::visit(&mut expr, &mut Normalize);
+    let _ = VisitMut::visit(&mut expr, &mut Normalize { source: None });
     Ok(expr.to_string())
 }
 
@@ -851,7 +886,7 @@ mod tests {
         else {
             panic!("not a query")
         };
-        SqlQuery::new(*q)
+        SqlQuery::new(*q, sql)
     }
 
     fn qualify(name: &ObjName) -> ObjName {
@@ -879,8 +914,90 @@ mod tests {
         );
         assert_eq!(
             q.render(&qualify),
-            r#"SELECT "A"::DECIMAL(10,2) AS "A::NUMBER(10, 2)", CAST("A" AS DECIMAL(38,0))::BIGINT AS "A::INT", CAST("A" AS DECIMAL(38,0)) AS "CAST(A AS NUMBER)", TRY_CAST("A" AS DECIMAL(38,0)) AS "TRY_CAST(A AS DECIMAL)", "A"::DOUBLE AS "A::FLOAT", snowmock_cast_varchar("A", 3, false) AS "A::VARCHAR(3)", TRY_CAST(TRY_CAST("A" AS DECIMAL(38,0)) AS BIGINT) AS "TRY_CAST(A AS INT)", snowmock_cast_varchar("A", 134217728, false) AS "A::STRING", snowmock_cast_varchar("A", 1, false) AS "A::CHAR", snowmock_cast_binary("A", 4, true) AS "TRY_CAST(A AS BINARY(4))", snowmock_cast_binary("A", 67108864, false) AS "A::VARBINARY" FROM "DB"."S"."T""#
+            r#"SELECT "A"::DECIMAL(10,2) AS "A::NUMBER(10,2)", CAST("A" AS DECIMAL(38,0))::BIGINT AS "A::INT", CAST("A" AS DECIMAL(38,0)) AS "CAST(A AS NUMBER)", TRY_CAST("A" AS DECIMAL(38,0)) AS "TRY_CAST(A AS DECIMAL)", "A"::DOUBLE AS "A::FLOAT", snowmock_cast_varchar("A", 3, false) AS "A::VARCHAR(3)", TRY_CAST(TRY_CAST("A" AS DECIMAL(38,0)) AS BIGINT) AS "TRY_CAST(A AS INT)", snowmock_cast_varchar("A", 134217728, false) AS "A::STRING", snowmock_cast_varchar("A", 1, false) AS "A::CHAR", snowmock_cast_binary("A", 4, true) AS "TRY_CAST(A AS BINARY(4))", snowmock_cast_binary("A", 67108864, false) AS "A::VARBINARY" FROM "DB"."S"."T""#
         );
+    }
+
+    /// The Snowflake name of each projected item of the outermost SELECT.
+    fn names(sql: &str) -> Vec<String> {
+        let SetExpr::Select(select) = query(sql).query.body.as_ref().clone() else {
+            panic!("not a SELECT")
+        };
+        select
+            .projection
+            .iter()
+            .map(|item| match item {
+                SelectItem::ExprWithAlias { alias, .. } => column_name(&alias.value).to_string(),
+                other => panic!("not aliased: {other}"),
+            })
+            .collect()
+    }
+
+    /// Recorded on Snowflake in #149.
+    #[test]
+    fn computed_names_come_from_the_statement_text() {
+        assert_eq!(
+            names(
+                "select a+1, a  +  b, - a, (a+1), ((a)) + 1, 'x'||s, \"a\"+1, \"Mixed\"+1, t.a + 1, \
+                 a /* c */ + 1, a\n+\n1, a::number(10,2), a :: int, cast(a as number(4, 2)), abs( a ), \
+                 case when a>0 then 'yes' end, count( * ), ?+1, a in (1,2) /* trailing */ from t"
+            ),
+            [
+                "A+1",
+                "A  +  B",
+                "- A",
+                "(A+1)",
+                "((A)) + 1",
+                "'X'||S",
+                "\"A\"+1",
+                "\"MIXED\"+1",
+                "T.A + 1",
+                "A /* C */ + 1",
+                "A\n+\n1",
+                "A::NUMBER(10,2)",
+                "A :: INT",
+                "CAST(A AS NUMBER(4, 2))",
+                "ABS( A )",
+                "CASE WHEN A>0 THEN 'YES' END",
+                "COUNT( * )",
+                "?+1",
+                "A IN (1,2)",
+            ]
+        );
+    }
+
+    #[test]
+    fn column_references_and_aliases_keep_their_names() {
+        assert_eq!(
+            names("select a, t.b, (a), ((t.c)), (\"m\"), a+1 x, a+1 as \"y\", \"Mixed\" from t"),
+            ["A", "B", "A", "C", "m", "X", "y", "Mixed"]
+        );
+    }
+
+    #[test]
+    fn computed_names_in_subqueries_ctes_and_set_operations() {
+        let sql = query(
+            "with c as (select a+1 from t) select b*2 from (select b  +1 b from c) \
+             union all select distinct top 2 ?+?, :1 from t",
+        )
+        .render(&qualify);
+        for alias in [
+            r#"AS "A+1""#,
+            r#"AS "B*2""#,
+            r#"AS "B""#,
+            r#"AS "?+?""#,
+            r#"AS ":1""#,
+        ] {
+            assert!(sql.contains(alias), "{alias} in {sql}");
+        }
+    }
+
+    #[test]
+    fn computed_names_stop_at_255_characters() {
+        let expr = format!("a{}", "+1".repeat(200));
+        let name = &names(&format!("select {expr} from t"))[0];
+        assert_eq!(name.chars().count(), 255);
+        assert!(expr.to_uppercase().starts_with(name.as_str()));
     }
 
     #[test]

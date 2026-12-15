@@ -22,6 +22,7 @@ mod placeholder;
 mod query;
 mod select;
 mod show;
+mod source;
 mod types;
 
 use snowmock_catalog::show::ShowFilter;
@@ -402,15 +403,17 @@ pub fn compile(sql: &str) -> SfResult<Compiled> {
         // Engine-free SELECT statements (constants, context functions, binds) first;
         // anything else is a query for the engine.
         Statement::Query(query) => {
-            return match select::compile_query(&query) {
+            return match select::compile_query(&query, sql) {
                 Ok(c) => Ok(c),
                 // Anything else goes to the engine; the service fills in any
                 // placeholders from the binds.
-                Err(e) if e.code == "SNOWMOCK-0001" => Ok(Compiled::Query(SqlQuery::new(*query))),
+                Err(e) if e.code == "SNOWMOCK-0001" => {
+                    Ok(Compiled::Query(SqlQuery::new(*query, sql)))
+                }
                 Err(e) => Err(e),
             };
         }
-        Statement::Insert(insert) => return insert_statement(insert),
+        Statement::Insert(insert) => return insert_statement(insert, sql),
         // Drivers send COMMIT when a connection's context manager exits.
         Statement::Commit { .. } => return Ok(Compiled::EndTransaction { commit: true }),
         Statement::Rollback {
@@ -423,7 +426,7 @@ pub fn compile(sql: &str) -> SfResult<Compiled> {
         .unwrap_or_else(|| Err(not_supported(&stmt)))
 }
 
-fn insert_statement(insert: sqlparser::ast::Insert) -> SfResult<Compiled> {
+fn insert_statement(insert: sqlparser::ast::Insert, sql: &str) -> SfResult<Compiled> {
     let sqlparser::ast::TableObject::TableName(table) = &insert.table else {
         return Err(SfError::not_supported("INSERT INTO TABLE(<function>)"));
     };
@@ -433,7 +436,7 @@ fn insert_statement(insert: sqlparser::ast::Insert) -> SfResult<Compiled> {
     let Some(source) = insert.source else {
         return Err(SfError::not_supported("INSERT without VALUES or SELECT"));
     };
-    let source = SqlQuery::new(*source);
+    let source = SqlQuery::new(*source, sql);
     let columns = insert
         .columns
         .iter()
@@ -494,6 +497,20 @@ mod tests {
         assert_eq!(
             names,
             ["ONE", "Two", "'ABC'", "CURRENT_VERSION()", "CURRENT_ROLE()"]
+        );
+    }
+
+    /// Recorded on Snowflake in #149.
+    #[test]
+    fn constant_names_come_from_the_statement_text() {
+        let names: Vec<String> =
+            items("select  'straße' , 1.50  /* c */, ( 1 ), ? , current_role( )")
+                .into_iter()
+                .map(|i| i.name)
+                .collect();
+        assert_eq!(
+            names,
+            ["'STRASSE'", "1.50", "( 1 )", "?", "CURRENT_ROLE( )"]
         );
     }
 

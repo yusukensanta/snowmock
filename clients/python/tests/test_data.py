@@ -85,6 +85,21 @@ def test_results_may_repeat_a_column_name(cur):
     assert [d.name for d in cur.description] == ["A", "A"]
 
 
+def test_computed_columns_are_named_from_the_text(cur, connect):
+    # Recorded on Snowflake (#149): an unaliased computed item is named after
+    # its text as written, upper-cased; a column in parentheses keeps its name.
+    cur.execute("select id+1, (id), price * 2 /* x */, note||'é', 1+1 , id::number(10,2) from orders where id = 1")
+    assert [d.name for d in cur.description] == ["ID+1", "ID", "PRICE * 2", "NOTE||'É'", "1+1", "ID::NUMBER(10,2)"]
+    assert cur.execute("select note  ||  'x' from orders where id = 1").fetchone() == ("firstx",)
+    assert [d.name for d in cur.describe("select id+1 from orders")] == ["ID+1"]
+    # CRLF line breaks inside an item stay in the name; 'ß' upper-cases to 'SS'.
+    assert [d.name for d in cur.describe("select\r\n 'é',\r\n 1+\r\n 2, 'straße'")] == ["'É'", "1+\r\n 2", "'STRASSE'"]
+    with connect(paramstyle="qmark", database="py_data", schema="public") as conn:
+        bound = conn.cursor().execute("select id+? from orders where id = 1", (2,))
+        assert [d.name for d in bound.description] == ["ID+?"]
+        assert bound.fetchall() == [(3,)]
+
+
 def test_qualified_wildcards_and_exclude(cur):
     # Recorded on Snowflake (#143): the qualifier and EXCLUDE names follow the
     # identifier rules like any other name.

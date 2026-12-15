@@ -67,7 +67,6 @@ Recorded on a trial account (#109, 2026-12-14 and 2026-12-15):
 - A string function over a sized cast (`UPPER(x::VARCHAR(3))`, `x::VARCHAR(3) || 'y'`) reports `VARCHAR(16777216)`. Snowflake derives a length from its arguments (`9` and `7` there).
 - A cast in `INSERT … VALUES` that fails its length check fails with `100078`; Snowflake rejects it at compile time with `002014` (`Invalid expression … in VALUES clause`).
 - Timestamps cast to `VARCHAR` are formatted by the engine (`2024-01-02T03:04:05`), not by Snowflake's output format parameters (`2024-01-02 03:04:05.000`). Dates and times match.
-- Column names of casts with two type arguments read `NUMBER(10, 2)`; Snowflake writes `NUMBER(10,2)` (#149).
 - `TO_NUMBER` and the other conversion functions are not implemented.
 
 ## Try it
