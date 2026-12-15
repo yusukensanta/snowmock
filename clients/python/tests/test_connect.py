@@ -321,3 +321,16 @@ def test_dict_cursor_uses_column_names(conn):
 
     row = conn.cursor(DictCursor).execute("select 1 as a, 'x' as b").fetchone()
     assert row == {"A": 1, "B": "x"}
+
+
+def test_unions_take_the_widest_branch(conn):
+    # Recorded on Snowflake (#191): a UNION takes the largest scale and the
+    # longest length of its branches, in either order.
+    cur = conn.cursor()
+    for sql, expected in [
+        ("select current_time(2) union all select current_time(5)", (12, None, 5)),
+        ("select current_timestamp(6) union all select current_timestamp(3)", (6, None, 6)),
+        ("select 'abc' union all select 'abcdef'", (2, 6, None)),
+    ]:
+        cur.execute(sql)
+        assert [(d.type_code, d.internal_size, d.scale) for d in cur.description] == [expected], sql

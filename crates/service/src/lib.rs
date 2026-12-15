@@ -2456,6 +2456,104 @@ mod tests {
         }
     }
 
+    /// Recorded on Snowflake in #191: a UNION takes the largest scale and
+    /// the longest length of its branches, in either order.
+    #[test]
+    fn unions_take_the_widest_branch() {
+        let svc = service();
+        let token = login(&svc).session_token;
+        status(&svc, &token, "create database d");
+        status(
+            &svc,
+            &token,
+            "create table t (c boolean, s varchar(20) not null, u varchar(5), b binary(4), \
+             b8 binary(8), t2 time(2), t5 time(5) not null, l3 timestamp_ltz(3), l6 timestamp_ltz(6))",
+        );
+        let ty = |sql: &str| {
+            let out = run(&svc, &token, sql);
+            let [c] = out.columns.as_slice() else {
+                panic!("{sql}: {:?}", out.columns)
+            };
+            (c.ty, c.nullable)
+        };
+        let time = |scale| SfType::Time { scale };
+        let ltz = |scale| SfType::TimestampLtz { scale };
+        let varchar = |length| SfType::Varchar { length };
+        let binary = |length| SfType::Binary { length };
+        for (sql, expected) in [
+            (
+                "select t5 from t union all select t2 from t",
+                (time(5), true),
+            ),
+            (
+                "select t2 from t union all select t5 from t",
+                (time(5), true),
+            ),
+            ("select t2 from t union select t5 from t", (time(5), true)),
+            (
+                "select current_time(5) union all select current_time(2)",
+                (time(5), false),
+            ),
+            (
+                "select current_time(2) union all select current_time(5)",
+                (time(5), false),
+            ),
+            (
+                "select t2 from t union all select current_time(0)",
+                (time(2), true),
+            ),
+            (
+                "select l3 from t union all select l6 from t",
+                (ltz(6), true),
+            ),
+            (
+                "select l6 from t union all select l3 from t",
+                (ltz(6), true),
+            ),
+            (
+                "select current_timestamp(3) union all select current_timestamp(6)",
+                (ltz(6), false),
+            ),
+            (
+                "select s from t union all select u from t",
+                (varchar(20), true),
+            ),
+            (
+                "select u from t union all select s from t",
+                (varchar(20), true),
+            ),
+            (
+                "select b from t union all select b8 from t",
+                (binary(8), true),
+            ),
+            (
+                "select b8 from t union all select b from t",
+                (binary(8), true),
+            ),
+            // Literals and casts take the longest too (recorded in #109).
+            (
+                "select 'abcdef' union all select 'abc'",
+                (varchar(6), false),
+            ),
+            (
+                "select 'abc' union all select 'abcdef'",
+                (varchar(6), false),
+            ),
+            (
+                "select 'a'::varchar(10) union all select 'a'::varchar(3)",
+                (varchar(10), false),
+            ),
+            ("select s from t union all select 'x'", (varchar(20), false)),
+            // Through a subquery, and with a third branch.
+            (
+                "select x from (select t2 x from t union all select t5 from t) union all select current_time(0)",
+                (time(5), true),
+            ),
+        ] {
+            assert_eq!(ty(sql), expected, "{sql}");
+        }
+    }
+
     #[test]
     fn insert_and_select_round_trip() {
         let svc = service();

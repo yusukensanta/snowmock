@@ -22,6 +22,7 @@ mod literal;
 mod now;
 mod sized;
 mod table;
+mod unions;
 mod widen;
 
 use std::sync::{Arc, Mutex, mpsc};
@@ -326,7 +327,10 @@ fn table_schema(columns: &[ColumnSpec]) -> SfResult<SchemaRef> {
     Ok(Arc::new(Schema::new(
         columns
             .iter()
-            .map(|c| Ok(Field::new(&c.name, arrow_type(c.ty)?, c.nullable)))
+            .map(|c| {
+                Ok(Field::new(&c.name, arrow_type(c.ty)?, c.nullable)
+                    .with_metadata(unions::declared(c.ty)))
+            })
             .collect::<SfResult<Vec<_>>>()?,
     )))
 }
@@ -499,7 +503,9 @@ async fn plan(ctx: &SessionContext, sql: &str) -> SfResult<DataFrame> {
         .map_err(|e| engine_error(&e))?
         .into_parts();
     state.execution_props_mut().query_execution_start_time = start;
-    let plan = literal::with_lengths(plan).map_err(|e| engine_error(&e))?;
+    let plan = literal::with_lengths(plan)
+        .and_then(unions::widest)
+        .map_err(|e| engine_error(&e))?;
     Ok(DataFrame::new(state, plan))
 }
 
