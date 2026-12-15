@@ -111,6 +111,26 @@ pub struct Inserted {
     pub scan: ScanStats,
 }
 
+/// When and where a statement runs: what the current-time functions read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatementTime {
+    /// The statement's start instant, from the service's clock.
+    pub start: Timestamp,
+    /// The session's `TIMEZONE`, a tz database name. `CURRENT_TIME` gives
+    /// the wall-clock time there.
+    pub time_zone: String,
+}
+
+impl From<Timestamp> for StatementTime {
+    /// `start` in UTC.
+    fn from(start: Timestamp) -> Self {
+        Self {
+            start,
+            time_zone: "UTC".into(),
+        }
+    }
+}
+
 /// The execution engine (see the crate docs).
 pub struct Engine {
     /// Started on first use, so creating an engine cannot fail.
@@ -177,9 +197,8 @@ impl Engine {
             .map_err(|_| SfError::internal("engine job panicked"))?
     }
 
-    /// Runs `sql` (already normalised) over `tables`. `start` is the
-    /// statement's start time from the service's clock: what the current-time
-    /// functions return.
+    /// Runs `sql` (already normalised) over `tables`. `time` is when and
+    /// where the statement runs: what the current-time functions return.
     ///
     /// # Errors
     /// Snowflake-style errors for unknown columns and functions; `SNOWMOCK-0001`
@@ -188,13 +207,14 @@ impl Engine {
         &self,
         sql: &str,
         tables: Vec<TableInput>,
-        start: Timestamp,
+        time: impl Into<StatementTime>,
     ) -> SfResult<QueryResult> {
         let storage = self.storage.clone();
         let sql = sql.to_string();
+        let time = time.into();
         self.run(async move {
             let counter = Arc::new(ScanCounter::default());
-            let ctx = context(&storage, &tables, &counter, start)?;
+            let ctx = context(&storage, &tables, &counter, &time)?;
             let (schema, batches) = collect(&ctx, &sql).await?;
             let mut res = result(&schema, &batches, &tables)?;
             res.scan = counter.stats();
@@ -211,12 +231,13 @@ impl Engine {
         &self,
         sql: &str,
         tables: Vec<TableInput>,
-        start: Timestamp,
+        time: impl Into<StatementTime>,
     ) -> SfResult<Vec<ResultColumn>> {
         let storage = self.storage.clone();
         let sql = sql.to_string();
+        let time = time.into();
         self.run(async move {
-            let ctx = context(&storage, &tables, &Arc::new(ScanCounter::default()), start)?;
+            let ctx = context(&storage, &tables, &Arc::new(ScanCounter::default()), &time)?;
             let df = plan(&ctx, &sql).await?;
             columns(df.schema().as_arrow(), &tables)
         })
@@ -225,7 +246,7 @@ impl Engine {
     /// Runs `source_sql` and writes its rows into new partitions shaped like
     /// `target` (the table's columns, in order). `positions[i]` is the target
     /// column index for source column `i`; target columns no source column
-    /// maps to are NULL. `start` is as for [`Self::query`].
+    /// maps to are NULL. `time` is as for [`Self::query`].
     ///
     /// # Errors
     /// `002020` when the source has the wrong number of columns, `100038` /
@@ -237,13 +258,14 @@ impl Engine {
         positions: Vec<usize>,
         source_sql: &str,
         tables: Vec<TableInput>,
-        start: Timestamp,
+        time: impl Into<StatementTime>,
     ) -> SfResult<Inserted> {
         let storage = self.storage.clone();
         let sql = source_sql.to_string();
+        let time = time.into();
         self.run(async move {
             let counter = Arc::new(ScanCounter::default());
-            let ctx = context(&storage, &tables, &counter, start)?;
+            let ctx = context(&storage, &tables, &counter, &time)?;
             let (schema, batches) = collect(&ctx, &sql).await?;
             if schema.fields().len() != positions.len() {
                 return Err(SfError::new(
@@ -332,16 +354,19 @@ fn file_schema(columns: &[ColumnSpec]) -> SfResult<SchemaRef> {
 /// A session that sees `tables` under their three-part names. Nothing is read
 /// here: each table reads (and prunes) its partitions when a query scans it.
 ///
-/// Its current time is `start`, the statement's start time from snowmock's
-/// clock. The engine folds `now()`, `CURRENT_DATE` and the other current-time
-/// functions to a query's start time while planning, and would otherwise take
-/// that time from the system clock; [`plan`] carries it to each statement.
+/// Its current time is `time.start`, the statement's start time from
+/// snowmock's clock. The engine folds `now()`, `CURRENT_DATE` and the other
+/// current-time functions to a query's start time while planning, and would
+/// otherwise take that time from the system clock; [`plan`] carries it to
+/// each statement. `CURRENT_TIME` also takes `time.time_zone`
+/// ([`now::functions`]).
 fn context(
     storage: &PartitionStore,
     tables: &[TableInput],
     counter: &Arc<ScanCounter>,
-    start: Timestamp,
+    time: &StatementTime,
 ) -> SfResult<SessionContext> {
+    let start = time.start;
     let config = SessionConfig::new()
         .set_bool("datafusion.sql_parser.enable_ident_normalization", false)
         .set_str("datafusion.sql_parser.dialect", "snowflake")
@@ -359,7 +384,7 @@ fn context(
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
     ctx.register_expr_planner(Arc::new(iff::Planner::new()))
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
-    for f in now::functions()
+    for f in now::functions(&time.time_zone)
         .into_iter()
         .chain(iff::functions())
         .chain(sized::functions())
@@ -1368,6 +1393,202 @@ mod tests {
         );
         let err = code("localtimestamp(1+1)");
         assert!(err.message.contains("'CURRENT_TIMESTAMP'"), "{err:?}");
+    }
+
+    /// `start` as a statement time in `zone`.
+    fn in_zone(start: Timestamp, zone: &str) -> StatementTime {
+        StatementTime {
+            start,
+            time_zone: zone.into(),
+        }
+    }
+
+    /// `h:m:s` plus `nanos` as a `TIME` value.
+    fn time(h: i64, m: i64, s: i64, nanos: i64) -> Value {
+        Value::Time(((h * 60 + m) * 60 + s) * 1_000_000_000 + nanos)
+    }
+
+    #[test]
+    fn current_time_is_the_wall_clock_time_in_the_session_zone() {
+        let engine = Engine::new(PartitionStore::in_memory());
+        let sql = r#"SELECT current_time() AS "A", CURRENT_TIME AS "B", localtime() AS "C", LOCALTIME AS "D", current_time(3) AS "E""#;
+        let at = |start, zone| {
+            let row = engine
+                .query(sql, vec![], in_zone(start, zone))
+                .unwrap()
+                .rows
+                .remove(0);
+            assert!(row.iter().all(|v| *v == row[0]), "{zone}: {row:?}");
+            row[0].clone()
+        };
+        let frac = 789_012_000;
+        assert_eq!(at(T0, "UTC"), time(12, 34, 56, frac));
+        // A bare start time is in UTC.
+        let row = engine.query(sql, vec![], T0).unwrap().rows.remove(0);
+        assert_eq!(row[0], time(12, 34, 56, frac));
+        assert_eq!(at(T0, "Asia/Tokyo"), time(21, 34, 56, frac));
+        assert_eq!(at(T0, "America/Los_Angeles"), time(4, 34, 56, frac));
+        assert_eq!(at(T0, "Etc/GMT+9"), time(3, 34, 56, frac));
+        // Offsets that are not whole hours (recorded in #147 at this instant).
+        let probed = Timestamp::from_micros(1_797_335_981_118_000);
+        assert_eq!(at(probed, "Asia/Kathmandu"), time(17, 44, 41, 118_000_000));
+        assert_eq!(at(probed, "America/St_Johns"), time(8, 29, 41, 118_000_000));
+        // Past midnight, in daylight saving time (+13:45).
+        assert_eq!(at(probed, "Pacific/Chatham"), time(1, 44, 41, 118_000_000));
+        // Either side of the 2024 spring change in Los Angeles (10:00 UTC).
+        let before = Timestamp::from_micros(1_710_063_000_000_000);
+        assert_eq!(at(before, "America/Los_Angeles"), time(1, 30, 0, 0));
+        let after = before.add_micros(3_600_000_000);
+        assert_eq!(at(after, "America/Los_Angeles"), time(3, 30, 0, 0));
+        // Inserted rows, and a column added later read from partitions
+        // written before it, use the zone of the statement that runs.
+        let tokyo = in_zone(T0, "Asia/Tokyo");
+        let at_col = |id, fill: Option<&str>| ColumnSpec {
+            ty: SfType::Time { scale: 9 },
+            ..spec(id, "AT", fill)
+        };
+        let written = engine
+            .insert(
+                vec![at_col(1, None)],
+                vec![0],
+                "SELECT current_time()",
+                vec![],
+                tokyo.clone(),
+            )
+            .unwrap()
+            .partitions;
+        let mut t = table(&written);
+        t.columns = vec![
+            at_col(1, None),
+            ColumnSpec {
+                name: "ADDED".into(),
+                ..at_col(2, Some("LOCALTIME"))
+            },
+        ];
+        let rows = engine
+            .query(
+                r#"SELECT "AT" AS "AT", "ADDED" AS "ADDED" FROM "DB"."S"."T""#,
+                vec![t],
+                in_zone(T0, "Asia/Kathmandu"),
+            )
+            .unwrap()
+            .rows;
+        assert_eq!(rows, [vec![time(21, 34, 56, frac), time(18, 19, 56, frac)]]);
+    }
+
+    #[test]
+    fn current_time_has_snowflake_types() {
+        let engine = Engine::new(PartitionStore::in_memory());
+        let res = engine
+            .query(
+                r#"SELECT current_time() AS "A", localtime() AS "B", CURRENT_TIME AS "C", LOCALTIME AS "D", current_time(3) AS "E", localtime(0) AS "F", current_time(3.0) AS "G", current_time(-0) AS "H", "X" AS "I" FROM (SELECT current_time(3) AS "X") AS "S""#,
+                vec![],
+                in_zone(T0, "Asia/Tokyo"),
+            )
+            .unwrap();
+        let t = |scale| SfType::Time { scale };
+        let types: Vec<_> = res.columns.iter().map(|c| (c.ty, c.nullable)).collect();
+        assert_eq!(
+            types,
+            [9, 9, 9, 9, 3, 0, 3, 0, 3].map(|s| (t(s), false)),
+            "{:?}",
+            res.columns
+        );
+        // The precision is the type's: the value keeps every digit.
+        let row = &res.rows[0];
+        assert!(row.iter().all(|v| *v == row[0]), "{row:?}");
+        let described = engine
+            .describe(
+                r#"SELECT localtime(2) AS "A""#,
+                vec![],
+                in_zone(T0, "Asia/Tokyo"),
+            )
+            .unwrap();
+        assert_eq!(
+            described,
+            [ResultColumn {
+                name: "A".into(),
+                ty: t(2),
+                nullable: false
+            }]
+        );
+    }
+
+    #[test]
+    fn current_time_rejects_bad_arguments() {
+        let engine = Engine::new(PartitionStore::in_memory());
+        let err = |sql: &str| {
+            engine
+                .query(&format!(r#"SELECT {sql} AS "A""#), vec![], T0)
+                .unwrap_err()
+        };
+        // Recorded in #147.
+        for (sql, code, sqlstate, message) in [
+            (
+                "current_time(10)",
+                "001815",
+                "42601",
+                "Invalid time scale: 10. Must be between 0 and 9.",
+            ),
+            (
+                "current_time(-1)",
+                "001815",
+                "42601",
+                "Invalid time scale: -1. Must be between 0 and 9.",
+            ),
+            (
+                "localtime(10)",
+                "001815",
+                "42601",
+                "Invalid time scale: 10. Must be between 0 and 9.",
+            ),
+            (
+                "current_time(10.0)",
+                "001815",
+                "42601",
+                "Invalid time scale: 10. Must be between 0 and 9.",
+            ),
+            (
+                "current_time(1+1)",
+                "001046",
+                "22023",
+                "for function 'CURRENT_TIME', parameter 1: must be an integer constant",
+            ),
+            (
+                "localtime(1+1)",
+                "001046",
+                "22023",
+                "for function 'CURRENT_TIME', parameter 1: must be an integer constant",
+            ),
+            (
+                "current_time('3')",
+                "001046",
+                "22023",
+                "must be an integer constant",
+            ),
+            (
+                "current_time(3.5)",
+                "001046",
+                "22023",
+                "must be an integer constant",
+            ),
+            (
+                "current_time(null)",
+                "001046",
+                "22023",
+                "must be an integer constant",
+            ),
+            ("current_time(3, 4)", "000939", "22023", "expected 1, got 2"),
+            ("localtime(3, 4)", "000939", "22023", "expected 1, got 2"),
+        ] {
+            let e = err(sql);
+            assert_eq!(
+                (e.code.as_str(), e.sqlstate.as_str()),
+                (code, sqlstate),
+                "{sql}: {e:?}"
+            );
+            assert!(e.message.ends_with(message), "{sql}: {e:?}");
+        }
     }
 
     #[test]

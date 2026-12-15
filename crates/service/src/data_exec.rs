@@ -8,7 +8,7 @@
 
 use snowmock_catalog::{ColumnStats, PartitionMeta, Table, model::does_not_exist};
 use snowmock_core::{SfError, SfResult, SfType, Value};
-use snowmock_exec::{ColumnSpec, ResultColumn, ScanStats, TableInput};
+use snowmock_exec::{ColumnSpec, ResultColumn, ScanStats, StatementTime, TableInput};
 use snowmock_sql::{BindLiteral, ObjName, SqlQuery, engine_expr};
 
 use crate::catalog_exec::{CatalogExec, Output};
@@ -153,10 +153,19 @@ impl CatalogExec<'_> {
         })
     }
 
+    /// When and where the statement runs, for the engine's current-time
+    /// functions: its start time and the session's time zone.
+    fn statement_time(&self) -> StatementTime {
+        StatementTime {
+            start: self.now,
+            time_zone: crate::time_zone(self.session_parameters),
+        }
+    }
+
     pub(crate) fn run_query(&self, query: &SqlQuery) -> SfResult<Output> {
         let query = self.bound(query)?;
         let (sql, tables) = self.prepare(&query, "SELECT")?;
-        let result = self.engine.query(&sql, tables, self.now)?;
+        let result = self.engine.query(&sql, tables, self.statement_time())?;
         Ok(select_output(
             result.columns,
             result.rows,
@@ -168,7 +177,7 @@ impl CatalogExec<'_> {
     pub(crate) fn describe_query(&self, query: &SqlQuery) -> SfResult<Output> {
         let query = self.described(query)?;
         let (sql, tables) = self.prepare(&query, "SELECT")?;
-        let columns = self.engine.describe(&sql, tables, self.now)?;
+        let columns = self.engine.describe(&sql, tables, self.statement_time())?;
         Ok(select_output(columns, Vec::new(), None))
     }
 
@@ -219,9 +228,13 @@ impl CatalogExec<'_> {
             );
             positions.extend(defaults.iter().map(|(i, _)| *i));
         }
-        let inserted = self
-            .engine
-            .insert(input.columns, positions, &sql, tables, self.now)?;
+        let inserted = self.engine.insert(
+            input.columns,
+            positions,
+            &sql,
+            tables,
+            self.statement_time(),
+        )?;
         let [d, s, t] = &input.name;
         let parts = inserted
             .partitions

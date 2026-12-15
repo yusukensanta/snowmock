@@ -77,8 +77,14 @@ impl Session {
     /// User and account levels are not consulted: the logged-in user is not a
     /// catalog object, and `ALTER ACCOUNT SET` is not supported.
     fn time_zone(&self) -> String {
-        snowmock_catalog::parameters::effective(&self.parameters, "TIMEZONE").unwrap_or_default()
+        time_zone(&self.parameters)
     }
+}
+
+/// The effective `TIMEZONE` among session-level `parameters`: the value sent
+/// at login, or the default.
+pub(crate) fn time_zone(parameters: &BTreeMap<String, String>) -> String {
+    snowmock_catalog::parameters::effective(parameters, "TIMEZONE").unwrap_or_default()
 }
 
 /// Result of a successful login.
@@ -2402,6 +2408,52 @@ mod tests {
                 scale: 0
             }]]
         );
+    }
+
+    #[test]
+    fn current_time_is_in_the_session_time_zone() {
+        // 2024-03-01 12:34:56.789012 UTC.
+        let start = Timestamp::from_micros(1_709_296_496_789_012);
+        let svc = Service::new(Arc::new(VirtualClock::starting_at(start)));
+        let token_in = |zone: Option<&str>| {
+            svc.login(
+                &Credentials {
+                    account: None,
+                    user: Some("alice".into()),
+                },
+                &RequestedContext {
+                    parameters: zone
+                        .map(|z| ("TIMEZONE".to_string(), z.to_string()))
+                        .into_iter()
+                        .collect(),
+                    ..RequestedContext::default()
+                },
+            )
+            .unwrap()
+            .session_token
+        };
+        let time =
+            |h: i64, m: i64| Value::Time(((h * 60 + m) * 60 + 56) * 1_000_000_000 + 789_012_000);
+        // The default zone is America/Los_Angeles (UTC-8 on this day).
+        for (zone, expected) in [
+            (None, time(4, 34)),
+            (Some("Asia/Tokyo"), time(21, 34)),
+            (Some("Asia/Kathmandu"), time(18, 19)),
+        ] {
+            let token = token_in(zone);
+            let out = run(
+                &svc,
+                &token,
+                "select current_time(), localtime, current_time(3)",
+            );
+            assert_eq!(out.rows, [vec![expected.clone(); 3]], "{zone:?}");
+            let types: Vec<_> = out.columns.iter().map(|c| c.ty).collect();
+            assert_eq!(
+                types,
+                [9, 9, 3].map(|scale| SfType::Time { scale }),
+                "{zone:?}"
+            );
+        }
     }
 
     #[test]

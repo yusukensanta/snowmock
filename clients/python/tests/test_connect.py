@@ -131,12 +131,31 @@ def test_current_time_functions_have_snowflake_types(conn):
         ("select current_timestamp(1+2)", 1046),
         ("select getdate(3)", 939),
         ("select getdate", 904),  # a column name without parentheses
+        ("select current_time(10)", 1815),
+        ("select localtime(1+1)", 1046),
     ],
 )
 def test_current_time_functions_reject_bad_arguments(conn, sql, errno):
     with pytest.raises(ProgrammingError) as err:
         conn.cursor().execute(sql)
     assert err.value.errno == errno
+
+
+@pytest.mark.parametrize("time_zone", ["Asia/Tokyo", "Asia/Kathmandu"])
+def test_current_time_is_the_time_of_day_in_the_session_time_zone(connect, time_zone):
+    # Recorded on Snowflake (#147): CURRENT_TIME and LOCALTIME are TIME (type
+    # code 12) in the session's TIMEZONE, with an optional precision.
+    with connect(session_parameters={"TIMEZONE": time_zone}) as conn:
+        cur = conn.cursor()
+        row = cur.execute(
+            "select current_timestamp(), current_time(), localtime, current_time(3), localtime(0)"
+        ).fetchone()
+        assert [(d.type_code, d.scale) for d in cur.description[1:]] == [(12, 9), (12, 9), (12, 3), (12, 0)]
+    now = row[0]
+    assert str(now.tzinfo) == time_zone
+    assert row[1] == row[2] == now.time()
+    assert row[3] == now.time().replace(microsecond=now.microsecond // 1000 * 1000)
+    assert row[4] == now.time().replace(microsecond=0)
 
 
 def test_decodes_each_type_the_way_snowflake_sends_it(conn):

@@ -376,7 +376,7 @@
 - { id: 'fn.current_secondary_roles', kind: function, name: 'CURRENT_SECONDARY_ROLES', docs: 'https://docs.snowflake.com/en/sql-reference/functions/current_secondary_roles', level: L0, crate: null }
 - { id: 'fn.current_statement', kind: function, name: 'CURRENT_STATEMENT', docs: 'https://docs.snowflake.com/en/sql-reference/functions/current_statement', level: L0, crate: null }
 - { id: 'fn.current_task_graphs', kind: function, name: 'CURRENT_TASK_GRAPHS', docs: 'https://docs.snowflake.com/en/sql-reference/functions/current_task_graphs', level: L0, crate: null }
-- { id: 'fn.current_time', kind: function, name: 'CURRENT_TIME', docs: 'https://docs.snowflake.com/en/sql-reference/functions/current_time', level: L0, crate: null }
+- { id: 'fn.current_time', kind: function, name: 'CURRENT_TIME', docs: 'https://docs.snowflake.com/en/sql-reference/functions/current_time', level: L2, crate: snowmock-exec, internals_note: docs/internals/parameters.md }
 - { id: 'fn.current_timestamp', kind: function, name: 'CURRENT_TIMESTAMP', docs: 'https://docs.snowflake.com/en/sql-reference/functions/current_timestamp', level: L2, crate: snowmock-exec, internals_note: docs/internals/parameters.md }
 - { id: 'fn.current_transaction', kind: function, name: 'CURRENT_TRANSACTION', docs: 'https://docs.snowflake.com/en/sql-reference/functions/current_transaction', level: L0, crate: null }
 - { id: 'fn.data_agent_run_snowflake_cortex', kind: function, name: 'DATA_AGENT_RUN (SNOWFLAKE.CORTEX)', docs: 'https://docs.snowflake.com/en/sql-reference/functions/data_agent_run-snowflake-cortex', level: L0, crate: null }
@@ -932,7 +932,7 @@
 - { id: 'fn.listagg', kind: function, name: 'LISTAGG', docs: 'https://docs.snowflake.com/en/sql-reference/functions/listagg', level: L0, crate: null }
 - { id: 'fn.listing_refresh_history', kind: function, name: 'LISTING_REFRESH_HISTORY', docs: 'https://docs.snowflake.com/en/sql-reference/functions/listing_refresh_history', level: L0, crate: null }
 - { id: 'fn.ln', kind: function, name: 'LN', docs: 'https://docs.snowflake.com/en/sql-reference/functions/ln', level: L0, crate: null }
-- { id: 'fn.localtime', kind: function, name: 'LOCALTIME', docs: 'https://docs.snowflake.com/en/sql-reference/functions/localtime', level: L0, crate: null }
+- { id: 'fn.localtime', kind: function, name: 'LOCALTIME', docs: 'https://docs.snowflake.com/en/sql-reference/functions/localtime', level: L2, crate: snowmock-exec, internals_note: docs/internals/parameters.md }
 - { id: 'fn.localtimestamp', kind: function, name: 'LOCALTIMESTAMP', docs: 'https://docs.snowflake.com/en/sql-reference/functions/localtimestamp', level: L2, crate: snowmock-exec, internals_note: docs/internals/parameters.md }
 - { id: 'fn.log', kind: function, name: 'LOG', docs: 'https://docs.snowflake.com/en/sql-reference/functions/log', level: L0, crate: null }
 - { id: 'fn.login_history', kind: function, name: 'LOGIN_HISTORY , LOGIN_HISTORY_BY_USER', docs: 'https://docs.snowflake.com/en/sql-reference/functions/login_history', level: L0, crate: null }
