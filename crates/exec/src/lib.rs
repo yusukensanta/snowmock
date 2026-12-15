@@ -20,6 +20,7 @@ mod literal;
 mod now;
 mod sized;
 mod table;
+mod widen;
 
 use std::sync::{Arc, Mutex, mpsc};
 
@@ -327,7 +328,11 @@ fn context(
     let mut ctx = SessionContext::new_with_config(config);
     ctx.register_expr_planner(Arc::new(arith::Planner::new()))
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
-    for f in now::functions().into_iter().chain(sized::functions()) {
+    for f in now::functions()
+        .into_iter()
+        .chain(sized::functions())
+        .chain(widen::functions())
+    {
         ctx.register_udf(f);
     }
     for t in tables {

@@ -72,6 +72,12 @@ impl VisitorMut for Normalize {
         if let Some(with) = &mut query.with {
             for cte in &mut with.cte_tables {
                 canon_ident(&mut cte.alias.name);
+                for col in &mut cte.alias.columns {
+                    canon_ident(&mut col.name);
+                }
+                if with.recursive {
+                    widen_anchor(&mut cte.query.body);
+                }
             }
         }
         alias_projection(&mut query.body);
@@ -396,6 +402,50 @@ fn alias_projection(body: &mut SetExpr) {
             alias_projection(right);
         }
         SetExpr::Query(q) => alias_projection(&mut q.body),
+        _ => {}
+    }
+}
+
+/// Wraps each column of a recursive CTE's anchor (the left side of its
+/// `UNION`) in `snowmock_widen`, which types a number as `NUMBER(38,s)`, as
+/// Snowflake types the CTE's column. The columns are aliased first, so their
+/// names are those of the expressions as written.
+fn widen_anchor(body: &mut SetExpr) {
+    let SetExpr::SetOperation { left, .. } = body else {
+        return;
+    };
+    alias_projection(left);
+    widen_selects(left);
+}
+
+fn widen_selects(body: &mut SetExpr) {
+    match body {
+        SetExpr::Select(select) => {
+            for item in &mut select.projection {
+                if let SelectItem::ExprWithAlias { expr, .. } = item {
+                    let inner = std::mem::replace(expr, Expr::value(sqlparser::ast::Value::Null));
+                    *expr = Expr::Function(Function {
+                        name: ObjectName::from(vec![Ident::new("snowmock_widen")]),
+                        uses_odbc_syntax: false,
+                        parameters: FunctionArguments::None,
+                        args: FunctionArguments::List(FunctionArgumentList {
+                            duplicate_treatment: None,
+                            args: vec![FunctionArg::Unnamed(FunctionArgExpr::Expr(inner))],
+                            clauses: vec![],
+                        }),
+                        filter: None,
+                        null_treatment: None,
+                        over: None,
+                        within_group: vec![],
+                    });
+                }
+            }
+        }
+        SetExpr::SetOperation { left, right, .. } => {
+            widen_selects(left);
+            widen_selects(right);
+        }
+        SetExpr::Query(q) => widen_selects(&mut q.body),
         _ => {}
     }
 }
@@ -828,6 +878,19 @@ mod tests {
             q.render(&qualify),
             r#"SELECT 1.5 AS "1.50", 7.1 AS "007.10", 1 AS "1.0", 0 AS "0.000", 100 AS "1E2", CAST(0.0015 AS DECIMAL(5,4)) AS "1.5E-3", CAST(0.5 AS DECIMAL(2,1)) AS ".5", 100.25 AS "100.250", 12 AS "12", CAST('1e40' AS DOUBLE) AS "1E40", "A" + 2.5 AS "A + 2.50" FROM "DB"."S"."T""#
         );
+    }
+
+    #[test]
+    fn recursive_cte_anchors_widen_their_columns() {
+        let q = query(
+            "with recursive r(n, s) as (select 1, 'a' union all select n + 1, s from r where n < 3) select n from r",
+        );
+        assert_eq!(
+            q.render(&qualify),
+            r#"WITH RECURSIVE "R" ("N", "S") AS (SELECT snowmock_widen(1) AS "1", snowmock_widen('a') AS "'A'" UNION ALL SELECT "N" + 1 AS "N + 1", "S" AS "S" FROM "R" WHERE "N" < 3) SELECT "N" AS "N" FROM "R""#
+        );
+        let plain = query("with r as (select 1 n) select n from r");
+        assert!(!plain.render(&qualify).contains("snowmock_widen"));
     }
 
     #[test]

@@ -1184,6 +1184,40 @@ mod tests {
     }
 
     #[test]
+    fn recursive_ctes_widen_numbers_as_snowflake_does() {
+        // Recorded on Snowflake (#163).
+        let svc = service();
+        let token = login(&svc).session_token;
+        let num = |unscaled, scale| Value::Number { unscaled, scale };
+        for (sql, ty, rows) in [
+            (
+                "with recursive r(n) as (select 1 union all select n + 1 from r where n < 3) select * from r",
+                "NUMBER(38,0)",
+                vec![num(1, 0), num(2, 0), num(3, 0)],
+            ),
+            (
+                "with recursive r as (select 1 n union all select n + 1 from r where n < 3) select * from r",
+                "NUMBER(38,0)",
+                vec![num(1, 0), num(2, 0), num(3, 0)],
+            ),
+            (
+                "with recursive r as (select 1.5 n union all select n * 2 from r where n < 10) select * from r",
+                "NUMBER(38,1)",
+                vec![num(15, 1), num(30, 1), num(60, 1), num(120, 1)],
+            ),
+        ] {
+            let out = run(&svc, &token, sql);
+            assert_eq!(out.columns[0].ty.to_string(), ty, "{sql}");
+            let mut got: Vec<Value> = out.rows.into_iter().map(|r| r[0].clone()).collect();
+            got.sort_by_key(|v| match v {
+                Value::Number { unscaled, .. } => *unscaled,
+                _ => 0,
+            });
+            assert_eq!(got, rows, "{sql}");
+        }
+    }
+
+    #[test]
     fn string_and_binary_casts_keep_their_length() {
         // Recorded on Snowflake (#109).
         let svc = service();

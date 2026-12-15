@@ -14,6 +14,7 @@ Recorded on a trial account (#109, 2026-12-15). Below, `L` is the number of digi
 - Division or modulo by zero fails with `100051` / `22012`: `Division by zero`.
 - A product or quotient too large fails with `100046` / `22003`: `Number out of representable range: type FIXED[SB16](38,0){not null}, value 1e+39`. A sum may reach `10^38` (`99999999999999999999999999999999999999 + 1` works).
 - The result is nullable when an operand is.
+- A recursive CTE's number column is `NUMBER(38,s)`, with the anchor's scale: `select 1 n union all select n + 1 …` is `NUMBER(38,0)`, and `select 1.5 n union all select n * 2 …` is `NUMBER(38,1)` (recorded 2026-12-15, #163).
 
 ## How snowmock does it
 
@@ -23,6 +24,8 @@ Recorded on a trial account (#109, 2026-12-15). Below, `L` is the number of digi
 - An integer literal operand counts as its digits (`7` is `NUMBER(1,0)`). Any other integer counts as `NUMBER(38,0)`, the type snowmock reports for it.
 - The functions compute on 256-bit integers, round half away from zero, and fail as Snowflake does. Other operands (a `FLOAT`, a date, a string) are left to the engine's own operators.
 
+- The engine gives a recursive CTE's columns its anchor's types and casts each step to them, so an anchor `1` (a 64-bit integer) would not take `n + 1` (a `DECIMAL`). `snowmock-sql` (`query.rs`, `widen_anchor`) wraps each column of a recursive CTE's anchor in `snowmock_widen`, which `snowmock-exec` (`widen.rs`) runs: an integer or `DECIMAL(p,s)` becomes `DECIMAL(38,s)`, and other types pass through. A CTE's column list is normalised like other names.
+
 ## Differences
 
 - An integer from a function counts as `NUMBER(38,0)` in arithmetic: `COUNT(*) + 1` is `NUMBER(38,0)`, where Snowflake has `NUMBER(19,0)` (`COUNT(*)` is `NUMBER(18,0)` there).
@@ -30,6 +33,7 @@ Recorded on a trial account (#109, 2026-12-15). Below, `L` is the number of digi
 - When a product overflows at scale 37 (`9.5::NUMBER(38,37) * 9.5::NUMBER(38,37)`), snowmock reports `100046`. Snowflake reports `100038` there.
 - A date minus a date is `NUMBER(38,0)`; Snowflake has `NUMBER(9,0)`.
 - Functions and aggregates keep the engine's result types: `ROUND(1.25, 1)` is `NUMBER(3,1)` (Snowflake `NUMBER(4,1)`), `SUM` of a `NUMBER(10,2)` is `NUMBER(20,2)` (Snowflake `NUMBER(22,2)`), and `AVG` of an `INT` column fails (#152, #160).
+- `UNION` columns, and recursive CTE columns' nullability and string lengths, keep the engine's types: `select 1 union all select 1.5` is `NUMBER(21,1)` where Snowflake has `NUMBER(2,1)` (#165).
 - Column names reprint the expression (`10 / 4` where Snowflake keeps `10/4`, #149).
 
 ## Try it
