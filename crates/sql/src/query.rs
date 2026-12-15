@@ -133,8 +133,9 @@ impl VisitorMut for Normalize {
 /// `FLOAT` and `REAL` as 32-bit; each becomes `DOUBLE`.
 fn engine_cast(kind: &CastKind, inner: &mut Box<Expr>, data_type: &mut DataType) {
     let text = data_type.to_string();
+    let name = text.split('(').next().unwrap_or_default().trim();
     let integer = matches!(
-        text.to_ascii_uppercase().as_str(),
+        name.to_ascii_uppercase().as_str(),
         "INT" | "INTEGER" | "BIGINT" | "SMALLINT" | "TINYINT" | "BYTEINT"
     );
     match crate::types::sf_type(&text) {

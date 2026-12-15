@@ -57,24 +57,28 @@ fn not_recognized(code: &str, what: &str, value: &str) -> SfError {
 /// (`12345.67 is too large to store in a Decimal128 of precision 5. Max is
 /// 999.99`), or, when scaling itself overflows, the multiplication.
 fn out_of_range(text: &str) -> Option<SfError> {
-    let (value, precision, scale) =
-        if let Some((head, tail)) = text.split_once(" is too large to store in a Decimal128") {
-            let value = trim_zeros(head.rsplit([' ', '\n']).next()?);
-            let max: String = tail
-                .split_once("Max is ")?
-                .1
-                .chars()
-                .take_while(|c| c.is_ascii_digit() || *c == '.')
-                .collect();
-            let scale = max.split_once('.').map_or(0, |(_, f)| f.len());
-            (value, max.matches('9').count(), scale)
-        } else if text.contains("Failed to cast field") {
-            let value = between(text, "Overflow happened on: ", " * ")?;
-            let (p, s) = between(text, " to Decimal128(", ")")?.split_once(", ")?;
-            (value, p.parse().ok()?, s.parse().ok()?)
-        } else {
-            return None;
-        };
+    let (value, precision, scale) = if let Some((head, tail)) = text
+        .split_once(" is too large to store in a Decimal128")
+        .or_else(|| text.split_once(" is too small to store in a Decimal128"))
+    {
+        let value = trim_zeros(head.rsplit([' ', '\n']).next()?);
+        let bound = tail
+            .split_once("Max is ")
+            .or_else(|| tail.split_once("Min is -"))?;
+        let max: String = bound
+            .1
+            .chars()
+            .take_while(|c| c.is_ascii_digit() || *c == '.')
+            .collect();
+        let scale = max.split_once('.').map_or(0, |(_, f)| f.len());
+        (value, max.matches('9').count(), scale)
+    } else if text.contains("Failed to cast field") {
+        let value = between(text, "Overflow happened on: ", " * ")?;
+        let (p, s) = between(text, " to Decimal128(", ")")?.split_once(", ")?;
+        (value, p.parse().ok()?, s.parse().ok()?)
+    } else {
+        return None;
+    };
     let from_float =
         between(text, " from ", " to Decimal128").is_some_and(|from| from.starts_with("Float"));
     let width = if from_float {
@@ -110,7 +114,7 @@ fn width_of_precision(precision: usize) -> u8 {
 /// The bytes `value`, scaled to `scale` digits after the point, needs.
 fn width_of_scaled(value: &str, scale: usize) -> u8 {
     let (whole, fraction) = value.split_once('.').unwrap_or((value, ""));
-    let digits = format!("{}{fraction}", whole.trim_start_matches('-'));
+    let digits = format!("{whole}{fraction}");
     let scaled = digits.parse::<i128>().ok().and_then(|v| {
         let shift = u32::try_from(scale.checked_sub(fraction.len())?).ok()?;
         v.checked_mul(10_i128.checked_pow(shift)?)
@@ -227,6 +231,14 @@ mod tests {
             (
                 "Failed to cast field 'N' from Decimal128(10, 2) to Decimal128(2, 2)\ncaused by\nArrow error: Invalid argument error: 1.25 is too large to store in a Decimal128 of precision 2. Max is 0.99",
                 "FIXED[SB1](2,2){nullable}, value 1.25",
+            ),
+            (
+                "Failed to cast field 'A' from Decimal128(38, 0) to Decimal128(3, 0)\ncaused by\nArrow error: Invalid argument error: -123456 is too small to store in a Decimal128 of precision 3. Min is -999",
+                "FIXED[SB4](3,0){nullable}, value -123456",
+            ),
+            (
+                "Failed to cast field 'A' from Decimal128(38, 0) to Decimal128(2, 0)\ncaused by\nArrow error: Invalid argument error: -128 is too small to store in a Decimal128 of precision 2. Min is -99",
+                "FIXED[SB1](2,0){nullable}, value -128",
             ),
         ];
         for (text, detail) in cases {
