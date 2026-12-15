@@ -11,16 +11,21 @@
 //!   sees.
 //! - `GETDATE`, `SYSTIMESTAMP`: `TIMESTAMP_LTZ(9)`, no argument.
 //! - `SYSDATE`: the UTC wall time as `TIMESTAMP_NTZ(9)`, no argument.
+//! - `CURRENT_TIME` (alias `LOCALTIME`): the wall-clock time of day in the
+//!   session's time zone as `TIME`, with an optional precision like
+//!   `CURRENT_TIMESTAMP`'s.
 //!
-//! Arrow timestamps carry no scale, so the scale rides in the result
-//! field's metadata under [`SCALE`]; aliases and subqueries keep it.
+//! Arrow timestamps and times carry no scale, so the scale rides in the
+//! result field's metadata under [`SCALE`]; aliases and subqueries keep it.
 //! Errors are [`SfError`]s wrapped in the engine's error, so the codes reach
 //! the client unchanged.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use arrow::datatypes::{DataType, Field, FieldRef, TimeUnit};
+use arrow::array::timezone::Tz;
+use arrow::datatypes::{DataType, Field, FieldRef, TimeUnit, TimestampNanosecondType};
+use arrow::temporal_conversions::{as_datetime_with_timezone, time_to_time64ns};
 use datafusion::common::ScalarValue;
 use datafusion::common::internal_err;
 use datafusion::common::metadata::FieldMetadata;
@@ -35,19 +40,25 @@ use snowmock_core::{SfError, SfType};
 /// Result-field metadata key holding a current-time function's scale.
 const SCALE: &str = "snowmock.scale";
 
-/// The functions to register in every engine session.
-pub(crate) fn functions() -> Vec<ScalarUDF> {
-    let utc: Option<Arc<str>> = Some(Arc::from("UTC"));
+/// The functions to register in an engine session whose time zone is
+/// `time_zone` (a tz database name).
+pub(crate) fn functions(time_zone: &str) -> Vec<ScalarUDF> {
     [
         Now::new(
             "current_timestamp",
             &["now", "localtimestamp"],
-            utc.clone(),
+            Returns::Instant,
             true,
         ),
-        Now::new("getdate", &[], utc.clone(), false),
-        Now::new("systimestamp", &[], utc, false),
-        Now::new("sysdate", &[], None, false),
+        Now::new("getdate", &[], Returns::Instant, false),
+        Now::new("systimestamp", &[], Returns::Instant, false),
+        Now::new("sysdate", &[], Returns::UtcWall, false),
+        Now::new(
+            "current_time",
+            &["localtime"],
+            Returns::LocalTime(Arc::from(time_zone)),
+            true,
+        ),
     ]
     .into_iter()
     .map(ScalarUDF::from)
@@ -61,14 +72,15 @@ pub(crate) fn is_current_time(field: &Field) -> bool {
 
 /// `ty` with the scale `field`'s metadata records, if it has one.
 ///
-/// Only `CURRENT_TIMESTAMP(p)` sets one other than 9, and its result is
-/// `TIMESTAMP_LTZ`.
+/// Only `CURRENT_TIMESTAMP(p)` and `CURRENT_TIME(p)` set one other than 9,
+/// and their results are `TIMESTAMP_LTZ` and `TIME`.
 /// The engine copies field metadata through a cast, so the scale applies to
-/// `TIMESTAMP_LTZ` alone: `current_timestamp(3)::timestamp` is
+/// those types alone: `current_timestamp(3)::timestamp` is
 /// `TIMESTAMP_NTZ(9)` on Snowflake, not `(3)`.
 pub(crate) fn with_scale(ty: SfType, field: &Field) -> SfType {
     match (ty, field.metadata().get(SCALE).and_then(|s| s.parse().ok())) {
         (SfType::TimestampLtz { .. }, Some(scale)) => SfType::TimestampLtz { scale },
+        (SfType::Time { .. }, Some(scale)) => SfType::Time { scale },
         (other, _) => other,
     }
 }
@@ -85,29 +97,77 @@ pub(crate) fn sf_cause(e: &DataFusionError) -> Option<&SfError> {
     None
 }
 
+/// What a current-time function gives for the start instant.
+#[derive(Debug, PartialEq, Eq, Hash)]
+enum Returns {
+    /// The instant, as `TIMESTAMP_LTZ` (an Arrow timestamp in UTC).
+    Instant,
+    /// The UTC wall-clock time, as `TIMESTAMP_NTZ`.
+    UtcWall,
+    /// The wall-clock time of day in this tz database zone, as `TIME`.
+    LocalTime(Arc<str>),
+}
+
+impl Returns {
+    fn data_type(&self) -> DataType {
+        match self {
+            Self::Instant => DataType::Timestamp(TimeUnit::Nanosecond, Some(Arc::from("UTC"))),
+            Self::UtcWall => DataType::Timestamp(TimeUnit::Nanosecond, None),
+            Self::LocalTime(_) => DataType::Time64(TimeUnit::Nanosecond),
+        }
+    }
+
+    /// The value at `start`, in nanoseconds since the epoch (NULL when the
+    /// instant does not fit).
+    fn value(&self, start: Option<i64>) -> Result<ScalarValue, SfError> {
+        Ok(match self {
+            Self::Instant => ScalarValue::TimestampNanosecond(start, Some("UTC".into())),
+            Self::UtcWall => ScalarValue::TimestampNanosecond(start, None),
+            Self::LocalTime(zone) => {
+                let tz = time_zone(zone)?;
+                ScalarValue::Time64Nanosecond(
+                    start
+                        .and_then(|n| as_datetime_with_timezone::<TimestampNanosecondType>(n, tz))
+                        .map(|local| time_to_time64ns(local.time())),
+                )
+            }
+        })
+    }
+
+    /// How a scale argument is named in errors: the function (the same for
+    /// an alias, as in Snowflake), and the error for one outside 0-9.
+    fn scale_error(&self) -> (&'static str, &'static str, &'static str) {
+        match self {
+            Self::Instant | Self::UtcWall => ("CURRENT_TIMESTAMP", "001813", "timestamp"),
+            Self::LocalTime(_) => ("CURRENT_TIME", "001815", "time"),
+        }
+    }
+}
+
+/// The zone named `name`. Every session's `TIMEZONE` was checked against the
+/// tz database when it was set, so failing here means the engine's copy of
+/// the database lacks a name the catalog's has.
+fn time_zone(name: &str) -> Result<Tz, SfError> {
+    name.parse()
+        .map_err(|e| SfError::internal(format!("time zone {name}: {e}")))
+}
+
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct Now {
     name: &'static str,
     aliases: Vec<String>,
-    /// `Some("UTC")` for an instant (`TIMESTAMP_LTZ`), `None` for UTC wall
-    /// time (`TIMESTAMP_NTZ`).
-    zone: Option<Arc<str>>,
+    returns: Returns,
     /// Whether an optional precision argument is allowed.
     takes_scale: bool,
     signature: Signature,
 }
 
 impl Now {
-    fn new(
-        name: &'static str,
-        aliases: &[&str],
-        zone: Option<Arc<str>>,
-        takes_scale: bool,
-    ) -> Self {
+    fn new(name: &'static str, aliases: &[&str], returns: Returns, takes_scale: bool) -> Self {
         Self {
             name,
             aliases: aliases.iter().map(ToString::to_string).collect(),
-            zone,
+            returns,
             takes_scale,
             // Arity and argument checks happen in `return_field_from_args`,
             // so they fail with Snowflake's codes.
@@ -122,7 +182,7 @@ impl Now {
     fn scale(&self, args: &[Option<&ScalarValue>]) -> Result<u8, SfError> {
         match args {
             [] => Ok(9),
-            [arg] if self.takes_scale => scale_arg(*arg),
+            [arg] if self.takes_scale => scale_arg(*arg, &self.returns),
             _ => Err(SfError::new(
                 "000939",
                 "22023",
@@ -145,7 +205,8 @@ impl Now {
 
 /// The precision argument: an integer constant from 0 to 9. A whole number
 /// written as a decimal (`3.0`) counts, as in Snowflake.
-fn scale_arg(arg: Option<&ScalarValue>) -> Result<u8, SfError> {
+fn scale_arg(arg: Option<&ScalarValue>, returns: &Returns) -> Result<u8, SfError> {
+    let (function, out_of_range, kind) = returns.scale_error();
     // Whole if it survives a round trip through a 38-digit integer, so
     // `3.0` counts and `3.5` does not.
     let whole = arg
@@ -159,22 +220,23 @@ fn scale_arg(arg: Option<&ScalarValue>) -> Result<u8, SfError> {
             _ => None,
         });
     let whole = whole.ok_or_else(|| {
-            // Named CURRENT_TIMESTAMP for its alias too, as in Snowflake.
-            SfError::new(
-                "001046",
-                "22023",
-                "SQL compilation error:\nInvalid value for function 'CURRENT_TIMESTAMP', parameter 1: must be an integer constant",
-            )
-        })?;
+        SfError::new(
+            "001046",
+            "22023",
+            format!(
+                "SQL compilation error:\nInvalid value for function '{function}', parameter 1: must be an integer constant"
+            ),
+        )
+    })?;
     u8::try_from(whole)
         .ok()
         .filter(|s| *s <= 9)
         .ok_or_else(|| {
             SfError::new(
-                "001813",
+                out_of_range,
                 "42601",
                 format!(
-                    "SQL compilation error: error line 0 at position 0\nInvalid timestamp scale: {whole}. Must be between 0 and 9."
+                    "SQL compilation error: error line 0 at position 0\nInvalid {kind} scale: {whole}. Must be between 0 and 9."
                 ),
             )
         })
@@ -198,14 +260,12 @@ impl ScalarUDFImpl for Now {
     }
 
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
-        let scale = self
-            .scale(args.scalar_arguments)
-            .map_err(|e| DataFusionError::External(Box::new(e)))?;
-        let field = Field::new(
-            self.name,
-            DataType::Timestamp(TimeUnit::Nanosecond, self.zone.clone()),
-            false,
-        );
+        let scale = self.scale(args.scalar_arguments).map_err(external)?;
+        if let Returns::LocalTime(zone) = &self.returns {
+            // Fail at planning, before anything runs.
+            time_zone(zone).map_err(external)?;
+        }
+        let field = Field::new(self.name, self.returns.data_type(), false);
         Ok(Arc::new(Self::metadata(scale).add_to_field(field)))
     }
 
@@ -220,12 +280,18 @@ impl ScalarUDFImpl for Now {
         // Arguments were checked at planning; the literal keeps the scale so
         // the plan's schema does not change.
         let scale = match args.first() {
-            Some(Expr::Literal(v, _)) => scale_arg(Some(v)).unwrap_or(9),
+            Some(Expr::Literal(v, _)) => scale_arg(Some(v), &self.returns).unwrap_or(9),
             _ => 9,
         };
         Ok(ExprSimplifyResult::Simplified(Expr::Literal(
-            ScalarValue::TimestampNanosecond(start.timestamp_nanos_opt(), self.zone.clone()),
+            self.returns
+                .value(start.timestamp_nanos_opt())
+                .map_err(external)?,
             Some(Self::metadata(scale)),
         )))
     }
+}
+
+fn external(e: SfError) -> DataFusionError {
+    DataFusionError::External(Box::new(e))
 }

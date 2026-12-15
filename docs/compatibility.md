@@ -54,7 +54,7 @@ How far each Snowflake command and function is supported is tracked in `registry
 
 - `TIMEZONE` and the other session parameters can only be set at login. `ALTER SESSION SET` and `ALTER ACCOUNT SET` aren't supported yet.
 - `CURRENT_TIMESTAMP`, `LOCALTIMESTAMP`, `GETDATE`, `SYSTIMESTAMP` and `SYSDATE` have Snowflake's types (#138).
-- `CURRENT_TIME` gives the UTC time of day, and `LOCALTIME` is rejected. On Snowflake both give the time in the session zone (#147).
+- `CURRENT_TIME` and `LOCALTIME` give the time of day in the session zone, with Snowflake's types (#147). `CURRENT_DATE` is still the UTC date; Snowflake gives the date in the session zone.
 - Storing `CURRENT_TIMESTAMP` in a `TIMESTAMP_NTZ` column keeps the UTC wall-clock time. Snowflake converts it in the session zone.
 - `NOW()` is accepted. Snowflake has no such function.
 
