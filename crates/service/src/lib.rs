@@ -964,6 +964,85 @@ mod tests {
     }
 
     #[test]
+    fn casts_round_and_type_as_snowflake_does() {
+        // Recorded on Snowflake (#109).
+        let svc = service();
+        let token = login(&svc).session_token;
+        for sql in [
+            "create database d",
+            "create table t (a int not null, n number(10,2), s varchar)",
+            "insert into t values (5, 1.25, '12')",
+        ] {
+            run(&svc, &token, sql);
+        }
+        let num = |unscaled, scale| Value::Number { unscaled, scale };
+        let out = run(
+            &svc,
+            &token,
+            "select 1.5::int, -2.5::int, 2.5::float::int, -2.50::number(10,2), \
+             cast('12.345' as number(5,2)), a::number(10,2), n::number(4,1), s::number, \
+             '1.1'::float, try_cast('abc' as number) from t",
+        );
+        assert_eq!(
+            out.rows[0],
+            [
+                num(2, 0),
+                num(-3, 0),
+                num(3, 0),
+                num(-250, 2),
+                num(1235, 2),
+                num(500, 2),
+                num(13, 1),
+                num(12, 0),
+                Value::Float(1.1),
+                Value::Null,
+            ]
+        );
+        let types: Vec<String> = out.columns.iter().map(|c| c.ty.to_string()).collect();
+        assert_eq!(
+            types,
+            [
+                "NUMBER(38,0)",
+                "NUMBER(38,0)",
+                "NUMBER(38,0)",
+                "NUMBER(10,2)",
+                "NUMBER(5,2)",
+                "NUMBER(10,2)",
+                "NUMBER(4,1)",
+                "NUMBER(38,0)",
+                "FLOAT",
+                "NUMBER(38,0)",
+            ]
+        );
+        let code = |sql: &str| {
+            let e = svc.execute(&token, sql).unwrap_err().error;
+            (e.code, e.sqlstate, e.message)
+        };
+        assert_eq!(
+            code("select 'abc'::int"),
+            (
+                "100038".into(),
+                "22018".into(),
+                "Numeric value 'abc' is not recognized".into()
+            )
+        );
+        assert_eq!(
+            code("select 123456::number(3,0)"),
+            (
+                "100046".into(),
+                "22003".into(),
+                "Number out of representable range: type FIXED[SB4](3,0){not null}, value 123456"
+                    .into()
+            )
+        );
+        assert_eq!(
+            code("select n::number(2,2) from t").2,
+            "Number out of representable range: type FIXED[SB1](2,2){nullable}, value 1.25"
+        );
+        assert_eq!(code("select s::date from t").0, "100040");
+    }
+
+    #[test]
     fn added_column_defaults_follow_snowflake_rules() {
         // Recorded on Snowflake (#153).
         let svc = service();

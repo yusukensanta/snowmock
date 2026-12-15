@@ -326,7 +326,7 @@
 - { id: 'fn.build_scoped_file_url', kind: function, name: 'BUILD_SCOPED_FILE_URL', docs: 'https://docs.snowflake.com/en/sql-reference/functions/build_scoped_file_url', level: L0, crate: null }
 - { id: 'fn.build_stage_file_url', kind: function, name: 'BUILD_STAGE_FILE_URL', docs: 'https://docs.snowflake.com/en/sql-reference/functions/build_stage_file_url', level: L0, crate: null }
 - { id: 'fn.case', kind: function, name: 'CASE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/case', level: L0, crate: null }
-- { id: 'fn.cast', kind: function, name: 'CAST , `::`', docs: 'https://docs.snowflake.com/en/sql-reference/functions/cast', level: L0, crate: null }
+- { id: 'fn.cast', kind: function, name: 'CAST , `::`', docs: 'https://docs.snowflake.com/en/sql-reference/functions/cast', level: L2, crate: snowmock-exec, internals_note: docs/internals/casts.md }
 - { id: 'fn.cbrt', kind: function, name: 'CBRT', docs: 'https://docs.snowflake.com/en/sql-reference/functions/cbrt', level: L0, crate: null }
 - { id: 'fn.ceil', kind: function, name: 'CEIL', docs: 'https://docs.snowflake.com/en/sql-reference/functions/ceil', level: L0, crate: null }
 - { id: 'fn.charindex', kind: function, name: 'CHARINDEX', docs: 'https://docs.snowflake.com/en/sql-reference/functions/charindex', level: L0, crate: null }
@@ -1518,7 +1518,7 @@
 - { id: 'fn.trunc2', kind: function, name: 'TRUNCATE, TRUNC', docs: 'https://docs.snowflake.com/en/sql-reference/functions/trunc2', level: L0, crate: null }
 - { id: 'fn.try_base64_decode_binary', kind: function, name: 'TRY_BASE64_DECODE_BINARY', docs: 'https://docs.snowflake.com/en/sql-reference/functions/try_base64_decode_binary', level: L0, crate: null }
 - { id: 'fn.try_base64_decode_string', kind: function, name: 'TRY_BASE64_DECODE_STRING', docs: 'https://docs.snowflake.com/en/sql-reference/functions/try_base64_decode_string', level: L0, crate: null }
-- { id: 'fn.try_cast', kind: function, name: 'TRY_CAST', docs: 'https://docs.snowflake.com/en/sql-reference/functions/try_cast', level: L0, crate: null }
+- { id: 'fn.try_cast', kind: function, name: 'TRY_CAST', docs: 'https://docs.snowflake.com/en/sql-reference/functions/try_cast', level: L2, crate: snowmock-exec, internals_note: docs/internals/casts.md }
 - { id: 'fn.try_complete_snowflake_cortex', kind: function, name: 'TRY_COMPLETE (SNOWFLAKE.CORTEX)', docs: 'https://docs.snowflake.com/en/sql-reference/functions/try_complete-snowflake-cortex', level: L0, crate: null }
 - { id: 'fn.try_decrypt', kind: function, name: 'TRY_DECRYPT', docs: 'https://docs.snowflake.com/en/sql-reference/functions/try_decrypt', level: L0, crate: null }
 - { id: 'fn.try_decrypt_raw', kind: function, name: 'TRY_DECRYPT_RAW', docs: 'https://docs.snowflake.com/en/sql-reference/functions/try_decrypt_raw', level: L0, crate: null }

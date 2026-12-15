@@ -153,3 +153,32 @@ def test_added_columns_fill_existing_rows(cur):
     with pytest.raises(DatabaseError) as e:
         cur.execute("alter table widen add column d int default 1+1")
     assert (e.value.errno, e.value.sqlstate) == (2263, "22000")
+
+
+def test_casts_round_and_type_as_snowflake_does(cur):
+    # Recorded on Snowflake (#109).
+    cur.execute(
+        "select 1.5::int, -2.5::int, -2.50::number(10,2), '12.345'::number(5,2), "
+        "try_cast('abc' as int), '1.1'::float, substr('abcd', 2::int)"
+    )
+    assert cur.fetchone() == (2, -3, Decimal("-2.50"), Decimal("12.35"), None, 1.1, "bcd")
+    meta = [(c.precision, c.scale) for c in cur.description[:4]]
+    assert meta == [(38, 0), (38, 0), (10, 2), (5, 2)]
+
+
+@pytest.mark.parametrize(
+    ("sql", "errno", "sqlstate"),
+    [
+        ("select 'abc'::number", 100038, "22018"),
+        ("select 'x'::boolean", 100037, "22018"),
+        ("select 'nope'::date", 100040, "22007"),
+        ("select 'nope'::time", 100108, "22007"),
+        ("select 'nope'::timestamp", 100035, "22007"),
+        ("select '123456'::number(3,0)", 100039, "22003"),
+        ("select 123456::number(3,0)", 100046, "22003"),
+    ],
+)
+def test_failed_casts_report_snowflakes_codes(cur, sql, errno, sqlstate):
+    with pytest.raises(DatabaseError) as e:
+        cur.execute(sql)
+    assert (e.value.errno, e.value.sqlstate) == (errno, sqlstate)

@@ -18,10 +18,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::ControlFlow;
 
 use snowmock_core::Ident as SfIdent;
+use snowmock_core::SfType;
 use sqlparser::ast::{
-    ExcludeSelectItem, Expr, Ident, ObjectName, ObjectNamePart, Query, SelectItem,
-    SelectItemQualifiedWildcardKind, SetExpr, TableFactor, Visit, VisitMut, Visitor, VisitorMut,
-    WildcardAdditionalOptions, visit_relations,
+    CastKind, DataType, ExactNumberInfo, ExcludeSelectItem, Expr, Ident, ObjectName,
+    ObjectNamePart, Query, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, TableFactor,
+    Visit, VisitMut, Visitor, VisitorMut, WildcardAdditionalOptions, visit_relations,
 };
 
 use crate::names::ObjName;
@@ -107,9 +108,61 @@ impl VisitorMut for Normalize {
                     }
                 }
             }
+            Expr::Cast {
+                kind,
+                expr: inner,
+                data_type,
+                ..
+            } => engine_cast(kind, inner, data_type),
             _ => {}
         }
         ControlFlow::Continue(())
+    }
+}
+
+/// A cast as the engine runs it. Snowflake's fixed-point types (`NUMBER`,
+/// `DECIMAL` without arguments, `INT` and the other integer names) all mean
+/// `NUMBER(p,s)`, `(38,0)` by default: a cast to one rounds half away from
+/// zero and fails on a value with too many digits. The engine knows no
+/// `NUMBER`, reads `DECIMAL` as `(38,10)` and truncates when it casts to an
+/// integer, so each becomes the engine's `DECIMAL(p,s)`, the type tables store
+/// numbers as. An integer name then casts on to the engine's 64-bit integer,
+/// which its string functions take where they don't take a `DECIMAL`.
+///
+/// `FLOAT` and its synonyms are 64-bit in Snowflake, where the engine reads
+/// `FLOAT` and `REAL` as 32-bit; each becomes `DOUBLE`.
+fn engine_cast(kind: &CastKind, inner: &mut Box<Expr>, data_type: &mut DataType) {
+    let text = data_type.to_string();
+    let integer = matches!(
+        text.to_ascii_uppercase().as_str(),
+        "INT" | "INTEGER" | "BIGINT" | "SMALLINT" | "TINYINT" | "BYTEINT"
+    );
+    match crate::types::sf_type(&text) {
+        Ok(SfType::Number { precision, scale }) => {
+            let decimal = DataType::Decimal(ExactNumberInfo::PrecisionAndScale(
+                u64::from(precision),
+                i64::from(scale),
+            ));
+            if integer {
+                let kind = match kind {
+                    CastKind::TryCast | CastKind::SafeCast => kind.clone(),
+                    CastKind::Cast | CastKind::DoubleColon => CastKind::Cast,
+                };
+                let source =
+                    std::mem::replace(&mut **inner, Expr::value(sqlparser::ast::Value::Null));
+                **inner = Expr::Cast {
+                    kind,
+                    expr: Box::new(source),
+                    data_type: decimal,
+                    format: None,
+                };
+                *data_type = DataType::BigInt(None);
+            } else {
+                *data_type = decimal;
+            }
+        }
+        Ok(SfType::Float) => *data_type = DataType::Double(ExactNumberInfo::None),
+        _ => {}
     }
 }
 
@@ -590,6 +643,17 @@ mod tests {
         assert_eq!(
             q.render(&qualify),
             r#"SELECT "A" AS "A", "T"."Mixed" AS "Mixed", count(*) AS "COUNT(*)", "B" + 1 AS "TOTAL" FROM "DB"."S"."T" WHERE "A" > 1 ORDER BY "A""#
+        );
+    }
+
+    #[test]
+    fn cast_types_are_spelled_for_the_engine() {
+        let q = query(
+            "select a::number(10,2), a::int, cast(a as number), try_cast(a as decimal), a::float, a::varchar(3), try_cast(a as int) from t",
+        );
+        assert_eq!(
+            q.render(&qualify),
+            r#"SELECT "A"::DECIMAL(10,2) AS "A::NUMBER(10, 2)", CAST("A" AS DECIMAL(38,0))::BIGINT AS "A::INT", CAST("A" AS DECIMAL(38,0)) AS "CAST(A AS NUMBER)", TRY_CAST("A" AS DECIMAL(38,0)) AS "TRY_CAST(A AS DECIMAL)", "A"::DOUBLE AS "A::FLOAT", "A"::VARCHAR(3) AS "A::VARCHAR(3)", TRY_CAST(TRY_CAST("A" AS DECIMAL(38,0)) AS BIGINT) AS "TRY_CAST(A AS INT)" FROM "DB"."S"."T""#
         );
     }
 
