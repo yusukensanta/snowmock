@@ -37,7 +37,7 @@ use sqlparser::parser::Parser;
 pub use generic::ObjectAlter;
 pub use names::ObjName;
 pub use placeholder::Placeholder;
-pub use query::{BindLiteral, SqlQuery, engine_expr};
+pub use query::{BindLiteral, SqlQuery, column_name, engine_expr};
 
 /// A context function: its value comes from the session, not the data.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

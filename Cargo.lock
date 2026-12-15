@@ -3052,6 +3052,7 @@ dependencies = [
  "datafusion",
  "snowmock-catalog",
  "snowmock-core",
+ "snowmock-sql",
  "snowmock-storage",
  "tokio",
 ]

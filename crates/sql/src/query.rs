@@ -10,10 +10,11 @@
 //! exception: they are lower-cased, which is how DataFusion registers them.
 //!
 //! Every projected expression also gets an explicit alias carrying the name
-//! Snowflake would give the column, so result names need no fixing later.
+//! Snowflake would give the column. A name repeated within one projection gets
+//! a suffix the engine needs and [`column_name`] removes.
 
 use crate::placeholder::{Placeholder, Positions};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::ControlFlow;
 
 use snowmock_core::Ident as SfIdent;
@@ -111,16 +112,38 @@ impl VisitorMut for Normalize {
     }
 }
 
+/// Separates a column name from the number that keeps a repeat of it
+/// distinct in the engine (see [`column_name`]).
+const REPEAT: char = '\u{1f}';
+
+/// The Snowflake name of an engine result column. Snowflake lets a result
+/// repeat a name (`select 7, 7`; recorded in #139) but the engine does not, so
+/// within one projection the second `A` is aliased `A` + U+001F + `2`, the
+/// third `A` + U+001F + `3`, and so on. The separator is a control character
+/// so that it can't clash with a name someone wrote.
+#[must_use]
+pub fn column_name(engine: &str) -> &str {
+    engine.split_once(REPEAT).map_or(engine, |(name, _)| name)
+}
+
 /// Gives every projected expression of every SELECT in `body` an alias with
-/// its Snowflake column name. Wildcards keep the table's column names.
+/// its Snowflake column name, made distinct within the projection as
+/// [`column_name`] describes. Wildcards keep the table's column names.
 fn alias_projection(body: &mut SetExpr) {
     match body {
         SetExpr::Select(select) => {
+            let mut seen: BTreeMap<String, usize> = BTreeMap::new();
             for item in &mut select.projection {
                 let Some(name) = output_name(item) else {
                     continue;
                 };
-                let alias = Ident::with_quote('"', name);
+                let count = seen.entry(name.clone()).or_insert(0);
+                *count += 1;
+                let alias = if *count == 1 {
+                    Ident::with_quote('"', name)
+                } else {
+                    Ident::with_quote('"', format!("{name}{REPEAT}{count}"))
+                };
                 *item = match std::mem::replace(
                     item,
                     SelectItem::Wildcard(WildcardAdditionalOptions::default()),
@@ -519,6 +542,21 @@ mod tests {
                 .code,
             "SNOWMOCK-0001"
         );
+    }
+
+    #[test]
+    fn repeated_output_names_get_distinct_engine_aliases() {
+        let q =
+            query("select 7, 7, 1 as a, 2 as a, 3 as \"a\", 7 union all select 1, 2, 3, 4, 5, 6");
+        let sql = q.render(&qualify);
+        assert_eq!(
+            sql,
+            "SELECT 7 AS \"7\", 7 AS \"7\u{1f}2\", 1 AS \"A\", 2 AS \"A\u{1f}2\", 3 AS \"a\", 7 AS \"7\u{1f}3\" \
+             UNION ALL SELECT 1 AS \"1\", 2 AS \"2\", 3 AS \"3\", 4 AS \"4\", 5 AS \"5\", 6 AS \"6\""
+        );
+        for (engine, name) in [("7", "7"), ("7\u{1f}2", "7"), ("A\u{1f}2", "A"), ("a", "a")] {
+            assert_eq!(column_name(engine), name);
+        }
     }
 
     #[test]

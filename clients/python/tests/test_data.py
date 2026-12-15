@@ -73,6 +73,18 @@ def test_filters_aggregates_and_copies_with_insert_select(cur):
     assert cur.execute("select id, note from archive order by id").fetchall() == [(2, None), (3, "third")]
 
 
+def test_results_may_repeat_a_column_name(cur):
+    # Recorded on Snowflake (#139): repeated names come back as written.
+    cur.execute("select id, id, note, note, 7, 7 from orders where id = 1")
+    assert [d.name for d in cur.description] == ["ID", "ID", "NOTE", "NOTE", "7", "7"]
+    assert [d.internal_size for d in cur.description][2:4] == [20, 20]
+    assert cur.fetchall() == [(1, 1, "first", "first", 7, 7)]
+    cur.execute("create table pairs (a int, b int)")
+    cur.execute("insert into pairs select id, id from orders where id = 1")
+    assert cur.execute("select * from (select a, a from pairs)").fetchall() == [(1, 1)]
+    assert [d.name for d in cur.description] == ["A", "A"]
+
+
 @pytest.mark.parametrize(
     ("sql", "errno"),
     [
