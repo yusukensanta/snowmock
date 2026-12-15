@@ -100,6 +100,45 @@ def test_current_timestamp_is_ltz_in_the_session_time_zone(connect):
         assert value.utcoffset() == timedelta(hours=9)
 
 
+def test_current_time_functions_have_snowflake_types(conn):
+    # Recorded on Snowflake (#138). Type codes: 6 TIMESTAMP_LTZ, 8 TIMESTAMP_NTZ.
+    cur = conn.cursor()
+    row = cur.execute(
+        "select current_timestamp(3), current_timestamp(0), localtimestamp(), localtimestamp,"
+        " getdate(), systimestamp(), sysdate()"
+    ).fetchone()
+    assert [(d.type_code, d.scale) for d in cur.description] == [
+        (6, 3),
+        (6, 0),
+        (6, 9),
+        (6, 9),
+        (6, 9),
+        (6, 9),
+        (8, 9),
+    ]
+    # The scale is how many fractional digits a client gets.
+    assert row[1].microsecond == 0
+    assert row[0].microsecond % 1000 == 0
+    # SYSDATE is the statement's instant as UTC wall time.
+    assert row[6].tzinfo is None
+    assert row[6] == row[2].astimezone(ZoneInfo("UTC")).replace(tzinfo=None)
+
+
+@pytest.mark.parametrize(
+    ("sql", "errno"),
+    [
+        ("select current_timestamp(10)", 1813),
+        ("select current_timestamp(1+2)", 1046),
+        ("select getdate(3)", 939),
+        ("select getdate", 904),  # a column name without parentheses
+    ],
+)
+def test_current_time_functions_reject_bad_arguments(conn, sql, errno):
+    with pytest.raises(ProgrammingError) as err:
+        conn.cursor().execute(sql)
+    assert err.value.errno == errno
+
+
 def test_decodes_each_type_the_way_snowflake_sends_it(conn):
     cur = conn.cursor()
     row = cur.execute(
