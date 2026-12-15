@@ -20,9 +20,10 @@ use std::ops::ControlFlow;
 use snowmock_core::Ident as SfIdent;
 use snowmock_core::SfType;
 use sqlparser::ast::{
-    CastKind, DataType, ExactNumberInfo, ExcludeSelectItem, Expr, Ident, ObjectName,
-    ObjectNamePart, Query, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, TableFactor,
-    Visit, VisitMut, Visitor, VisitorMut, WildcardAdditionalOptions, visit_relations,
+    CastKind, DataType, ExactNumberInfo, ExcludeSelectItem, Expr, Function, FunctionArg,
+    FunctionArgExpr, FunctionArgumentList, FunctionArguments, Ident, ObjectName, ObjectNamePart,
+    Query, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, TableFactor, Visit, VisitMut,
+    Visitor, VisitorMut, WildcardAdditionalOptions, visit_relations,
 };
 
 use crate::names::ObjName;
@@ -96,6 +97,7 @@ impl VisitorMut for Normalize {
     }
 
     fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+        sized_cast(expr);
         match expr {
             Expr::Identifier(id) => canon_ident(id),
             Expr::CompoundIdentifier(ids) => ids.iter_mut().for_each(canon_ident),
@@ -165,6 +167,63 @@ fn engine_cast(kind: &CastKind, inner: &mut Box<Expr>, data_type: &mut DataType)
         Ok(SfType::Float) => *data_type = DataType::Double(ExactNumberInfo::None),
         _ => {}
     }
+}
+
+/// The length of a cast to `VARCHAR` (or `STRING`, `TEXT`) written without
+/// one. A table column declared that way is `VARCHAR(16777216)`.
+const CAST_VARCHAR_LENGTH: u32 = 134_217_728;
+
+/// The length of a cast to `BINARY` written without one. A table column
+/// declared that way is `BINARY(8388608)`.
+const CAST_BINARY_LENGTH: u32 = 67_108_864;
+
+/// A cast to a string or binary type, as the engine function that keeps its
+/// length (`snowmock_cast_varchar(x, n, try)`, `snowmock_cast_binary(…)`): the
+/// engine's own casts to text and bytes have none. `CHAR` without a length is
+/// `CHAR(1)`.
+fn sized_cast(expr: &mut Expr) {
+    let Expr::Cast {
+        kind,
+        expr: inner,
+        data_type,
+        ..
+    } = expr
+    else {
+        return;
+    };
+    let text = data_type.to_string();
+    let (function, length) = match crate::types::sf_type(&text) {
+        Ok(SfType::Varchar { length }) if text.contains('(') => ("snowmock_cast_varchar", length),
+        Ok(SfType::Varchar { length: 1 }) => ("snowmock_cast_varchar", 1),
+        Ok(SfType::Varchar { .. }) => ("snowmock_cast_varchar", CAST_VARCHAR_LENGTH),
+        Ok(SfType::Binary { length }) if text.contains('(') => ("snowmock_cast_binary", length),
+        Ok(SfType::Binary { .. }) => ("snowmock_cast_binary", CAST_BINARY_LENGTH),
+        _ => return,
+    };
+    let try_ = matches!(kind, CastKind::TryCast | CastKind::SafeCast);
+    let source = std::mem::replace(&mut **inner, Expr::value(sqlparser::ast::Value::Null));
+    let arg = |e: Expr| FunctionArg::Unnamed(FunctionArgExpr::Expr(e));
+    *expr = Expr::Function(Function {
+        name: ObjectName::from(vec![Ident::new(function)]),
+        uses_odbc_syntax: false,
+        parameters: FunctionArguments::None,
+        args: FunctionArguments::List(FunctionArgumentList {
+            duplicate_treatment: None,
+            args: vec![
+                arg(source),
+                arg(Expr::value(sqlparser::ast::Value::Number(
+                    length.to_string(),
+                    false,
+                ))),
+                arg(Expr::value(sqlparser::ast::Value::Boolean(try_))),
+            ],
+            clauses: Vec::new(),
+        }),
+        within_group: Vec::new(),
+        filter: None,
+        null_treatment: None,
+        over: None,
+    });
 }
 
 /// A wildcard's qualifier (`t.*`) and `EXCLUDE` names, which the visitor
@@ -650,11 +709,12 @@ mod tests {
     #[test]
     fn cast_types_are_spelled_for_the_engine() {
         let q = query(
-            "select a::number(10,2), a::int, cast(a as number), try_cast(a as decimal), a::float, a::varchar(3), try_cast(a as int) from t",
+            "select a::number(10,2), a::int, cast(a as number), try_cast(a as decimal), a::float, a::varchar(3), try_cast(a as int), a::string, \
+             a::char, try_cast(a as binary(4)), a::varbinary from t",
         );
         assert_eq!(
             q.render(&qualify),
-            r#"SELECT "A"::DECIMAL(10,2) AS "A::NUMBER(10, 2)", CAST("A" AS DECIMAL(38,0))::BIGINT AS "A::INT", CAST("A" AS DECIMAL(38,0)) AS "CAST(A AS NUMBER)", TRY_CAST("A" AS DECIMAL(38,0)) AS "TRY_CAST(A AS DECIMAL)", "A"::DOUBLE AS "A::FLOAT", "A"::VARCHAR(3) AS "A::VARCHAR(3)", TRY_CAST(TRY_CAST("A" AS DECIMAL(38,0)) AS BIGINT) AS "TRY_CAST(A AS INT)" FROM "DB"."S"."T""#
+            r#"SELECT "A"::DECIMAL(10,2) AS "A::NUMBER(10, 2)", CAST("A" AS DECIMAL(38,0))::BIGINT AS "A::INT", CAST("A" AS DECIMAL(38,0)) AS "CAST(A AS NUMBER)", TRY_CAST("A" AS DECIMAL(38,0)) AS "TRY_CAST(A AS DECIMAL)", "A"::DOUBLE AS "A::FLOAT", snowmock_cast_varchar("A", 3, false) AS "A::VARCHAR(3)", TRY_CAST(TRY_CAST("A" AS DECIMAL(38,0)) AS BIGINT) AS "TRY_CAST(A AS INT)", snowmock_cast_varchar("A", 134217728, false) AS "A::STRING", snowmock_cast_varchar("A", 1, false) AS "A::CHAR", snowmock_cast_binary("A", 4, true) AS "TRY_CAST(A AS BINARY(4))", snowmock_cast_binary("A", 67108864, false) AS "A::VARBINARY" FROM "DB"."S"."T""#
         );
     }
 

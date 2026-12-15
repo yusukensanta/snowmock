@@ -182,3 +182,19 @@ def test_failed_casts_report_snowflakes_codes(cur, sql, errno, sqlstate):
     with pytest.raises(DatabaseError) as e:
         cur.execute(sql)
     assert (e.value.errno, e.value.sqlstate) == (errno, sqlstate)
+
+
+def test_string_and_binary_casts_keep_their_length(cur):
+    # Recorded on Snowflake (#109).
+    cur.execute("select 'ab'::varchar(10), 'ab'::varchar, x'4142'::binary(5), '4142'::binary")
+    assert [c.internal_size for c in cur.description] == [10, 134217728, 5, 67108864]
+    assert cur.fetchone() == ("ab", "ab", b"AB", b"AB")
+    assert cur.execute("select try_cast('abcdef' as varchar(3))").fetchone() == (None,)
+    for sql, errno in [
+        ("select 'abcdef'::varchar(3)", 100078),
+        ("select x'41424344'::binary(2)", 100145),
+        ("select 'abc'::binary", 100115),
+    ]:
+        with pytest.raises(DatabaseError) as e:
+            cur.execute(sql)
+        assert (e.value.errno, e.value.sqlstate) == (errno, "22000")
