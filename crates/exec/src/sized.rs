@@ -31,7 +31,7 @@ use datafusion::logical_expr::{
 use snowmock_core::{SfError, SfType};
 
 /// Result-field metadata key holding a sized cast's length.
-const LENGTH: &str = "snowmock.length";
+pub(crate) const LENGTH: &str = "snowmock.length";
 
 /// The functions to register in every engine session.
 pub(crate) fn functions() -> Vec<ScalarUDF> {

@@ -62,7 +62,7 @@ pub struct ColumnMeta {
     pub type_name: SfTypeName,
     /// Digits after the decimal point (NUMBER) or fractional-second digits (TIME, TIMESTAMP).
     pub scale: Option<u8>,
-    /// Total digits, for NUMBER.
+    /// Total digits, for NUMBER; 0 for TIME and the timestamps.
     pub precision: Option<u8>,
     /// Whether the column may contain NULL.
     pub nullable: bool,
@@ -134,6 +134,8 @@ impl ColumnMeta {
     pub fn time(name: impl Into<String>, scale: u8) -> Self {
         Self {
             scale: Some(scale),
+            // Snowflake reports precision 0 for TIME and the timestamps.
+            precision: Some(0),
             ..Self::base(name, SfTypeName::Time)
         }
     }
@@ -149,6 +151,7 @@ impl ColumnMeta {
         ));
         Self {
             scale: Some(scale),
+            precision: Some(0),
             ..Self::base(name, kind)
         }
     }
@@ -241,5 +244,21 @@ mod tests {
         let c = ColumnMeta::text("NAME", MAX_TEXT_LENGTH);
         assert_eq!(c.length, Some(MAX_TEXT_LENGTH));
         assert_eq!(c.byte_length, Some(MAX_TEXT_LENGTH));
+    }
+
+    #[test]
+    fn times_report_precision_zero() {
+        // Recorded on Snowflake (#109): drivers read 0, not null.
+        assert_eq!(ColumnMeta::time("T", 9).precision, Some(0));
+        for kind in [
+            SfTypeName::TimestampLtz,
+            SfTypeName::TimestampNtz,
+            SfTypeName::TimestampTz,
+        ] {
+            let c = ColumnMeta::timestamp("T", kind, 3);
+            assert_eq!((c.precision, c.scale), (Some(0), Some(3)));
+        }
+        assert_eq!(ColumnMeta::date("D").precision, None);
+        assert_eq!(ColumnMeta::real("F").precision, None);
     }
 }

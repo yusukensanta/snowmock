@@ -16,6 +16,7 @@
 
 mod arith;
 mod cast;
+mod literal;
 mod now;
 mod sized;
 mod table;
@@ -35,7 +36,7 @@ use datafusion::common::{DFSchema, ScalarValue};
 use datafusion::error::DataFusionError;
 use datafusion::execution::FunctionRegistry as _;
 use datafusion::logical_expr::ColumnarValue;
-use datafusion::prelude::{SessionConfig, SessionContext};
+use datafusion::prelude::{DataFrame, SessionConfig, SessionContext};
 use snowmock_catalog::PartitionMeta;
 use snowmock_core::{SfError, SfResult, SfType, Value};
 use snowmock_storage::{PartitionInfo, PartitionStore};
@@ -199,7 +200,7 @@ impl Engine {
         let sql = sql.to_string();
         self.run(async move {
             let ctx = context(&storage, &tables, &Arc::new(ScanCounter::default()))?;
-            let df = ctx.sql(&sql).await.map_err(|e| engine_error(&e))?;
+            let df = plan(&ctx, &sql).await?;
             columns(df.schema().as_arrow(), &tables)
         })
     }
@@ -389,8 +390,20 @@ fn fill(ctx: &SessionContext, column: &ColumnSpec) -> Result<Option<ScalarValue>
     value.cast_to(&ty).map(Some).map_err(|e| engine_error(&e))
 }
 
+/// The engine's plan for `sql`, with Snowflake's lengths on its literals
+/// ([`literal`]).
+async fn plan(ctx: &SessionContext, sql: &str) -> SfResult<DataFrame> {
+    let (state, plan) = ctx
+        .sql(sql)
+        .await
+        .map_err(|e| engine_error(&e))?
+        .into_parts();
+    let plan = literal::with_lengths(plan).map_err(|e| engine_error(&e))?;
+    Ok(DataFrame::new(state, plan))
+}
+
 async fn collect(ctx: &SessionContext, sql: &str) -> SfResult<(SchemaRef, Vec<RecordBatch>)> {
-    let df = ctx.sql(sql).await.map_err(|e| engine_error(&e))?;
+    let df = plan(ctx, sql).await?;
     let schema: SchemaRef = Arc::new(df.schema().as_arrow().clone());
     let batches = df.collect().await.map_err(|e| engine_error(&e))?;
     Ok((schema, batches))
