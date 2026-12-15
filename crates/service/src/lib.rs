@@ -2169,6 +2169,75 @@ mod tests {
     }
 
     #[test]
+    fn current_time_functions_follow_the_service_clock() {
+        // 2024-03-01 12:34:56.789012 UTC.
+        let start = Timestamp::from_micros(1_709_296_496_789_012);
+        let clock = VirtualClock::starting_at(start);
+        let svc = Service::new(Arc::new(clock.clone()));
+        let token = login(&svc).session_token;
+        let ltz = |ts: Timestamp| Value::TimestampLtz(i128::from(ts.as_micros()) * 1000);
+        let day = |ts: Timestamp| {
+            Value::Date(i32::try_from(ts.as_micros().div_euclid(86_400_000_000)).unwrap())
+        };
+        status(&svc, &token, "create database d");
+        status(
+            &svc,
+            &token,
+            "create table t (id int, at timestamp_ltz default current_timestamp())",
+        );
+        run(&svc, &token, "insert into t (id) values (1)");
+        let later = start.add_micros(86_400_000_000 + 1);
+        clock.set(later);
+        run(&svc, &token, "insert into t select 2, current_timestamp()");
+        let out = run(
+            &svc,
+            &token,
+            "select current_timestamp(), now(), sysdate(), current_date()",
+        );
+        assert_eq!(
+            out.rows,
+            [vec![
+                ltz(later),
+                ltz(later),
+                Value::TimestampNtz(i128::from(later.as_micros()) * 1000),
+                day(later),
+            ]]
+        );
+        let out = run(&svc, &token, "select id, at from t order by id");
+        assert_eq!(
+            out.rows,
+            [
+                vec![
+                    Value::Number {
+                        unscaled: 1,
+                        scale: 0
+                    },
+                    ltz(start)
+                ],
+                vec![
+                    Value::Number {
+                        unscaled: 2,
+                        scale: 0
+                    },
+                    ltz(later)
+                ],
+            ]
+        );
+        let out = run(
+            &svc,
+            &token,
+            "select id from t where at < current_timestamp()",
+        );
+        assert_eq!(
+            out.rows,
+            [vec![Value::Number {
+                unscaled: 1,
+                scale: 0
+            }]]
+        );
+    }
+
+    #[test]
     fn insert_and_select_round_trip() {
         let svc = service();
         let token = login(&svc).session_token;
