@@ -44,9 +44,10 @@ jobs:
         with: { ref: '${{ inputs.tag }}' }
       - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2
         with: { target: '${{ matrix.target }}' }
-      # The release PR's lockfile refresh can lose a race with the merge (it did
-      # for v0.6.0), so sync the workspace's own versions here. Only workspace
-      # crates change; dependencies stay as locked and --locked still guards them.
+      # The release commit already bumps the workspace versions in Cargo.lock
+      # (release-please-config.json); this sync is a fallback in case that ever
+      # misses a crate. Only workspace crates change; dependencies stay as
+      # locked and --locked still guards them.
       - name: Sync workspace versions in Cargo.lock
         shell: bash
         run: |
