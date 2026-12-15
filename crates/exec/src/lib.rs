@@ -16,6 +16,7 @@
 
 mod cast;
 mod now;
+mod sized;
 mod table;
 
 use std::sync::{Arc, Mutex, mpsc};
@@ -320,7 +321,7 @@ fn context(
         .set_bool("datafusion.sql_parser.enable_ident_normalization", false)
         .set_str("datafusion.sql_parser.dialect", "snowflake");
     let ctx = SessionContext::new_with_config(config);
-    for f in now::functions() {
+    for f in now::functions().into_iter().chain(sized::functions()) {
         ctx.register_udf(f);
     }
     for t in tables {
@@ -472,11 +473,11 @@ fn columns(schema: &Schema, tables: &[TableInput]) -> SfResult<Vec<ResultColumn>
             let declared = tables
                 .iter()
                 .flat_map(|t| &t.columns)
-                .filter(|_| !now::is_current_time(f))
+                .filter(|_| !now::is_current_time(f) && !sized::is_sized(f))
                 .find(|c| c.name == name && arrow_type(c.ty).is_ok_and(|a| a == *f.data_type()))
                 .map(|c| c.ty);
             let ty = declared.map_or_else(
-                || sf_type_of(f.data_type()).map(|t| now::with_scale(t, f)),
+                || sf_type_of(f.data_type()).map(|t| sized::with_length(now::with_scale(t, f), f)),
                 Ok,
             )?;
             Ok(ResultColumn {

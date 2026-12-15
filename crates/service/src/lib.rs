@@ -1043,6 +1043,79 @@ mod tests {
     }
 
     #[test]
+    fn string_and_binary_casts_keep_their_length() {
+        // Recorded on Snowflake (#109).
+        let svc = service();
+        let token = login(&svc).session_token;
+        for sql in [
+            "create database d",
+            "create table t (s varchar, c varchar(10) not null)",
+            "insert into t values ('abcdef', 'xy')",
+        ] {
+            run(&svc, &token, sql);
+        }
+        let out = run(
+            &svc,
+            &token,
+            "select c::varchar(3), c::varchar(20) as c, s::varchar, 'a'::char, \
+             try_cast(s as varchar(3)), '4142'::binary, x'4142'::binary(5), x'41ab'::varchar from t",
+        );
+        let types: Vec<String> = out.columns.iter().map(|c| c.ty.to_string()).collect();
+        assert_eq!(
+            types,
+            [
+                "VARCHAR(3)",
+                "VARCHAR(20)",
+                "VARCHAR(134217728)",
+                "VARCHAR(1)",
+                "VARCHAR(3)",
+                "BINARY(67108864)",
+                "BINARY(5)",
+                "VARCHAR(134217728)",
+            ]
+        );
+        assert_eq!(
+            out.rows[0],
+            [
+                Value::text("xy"),
+                Value::text("xy"),
+                Value::text("abcdef"),
+                Value::text("a"),
+                Value::Null,
+                Value::Binary(b"AB".to_vec()),
+                Value::Binary(b"AB".to_vec()),
+                Value::text("41AB"),
+            ]
+        );
+        let nullable: Vec<bool> = out.columns.iter().map(|c| c.nullable).collect();
+        assert_eq!(
+            nullable,
+            [false, false, true, false, true, false, false, false]
+        );
+        let code = |sql: &str| {
+            let e = svc.execute(&token, sql).unwrap_err().error;
+            (e.code, e.sqlstate, e.message)
+        };
+        assert_eq!(
+            code("select s::varchar(3) from t"),
+            (
+                "100078".into(),
+                "22000".into(),
+                "String 'abcdef' is too long and would be truncated".into()
+            )
+        );
+        assert_eq!(code("select 'ab'::char").0, "100078");
+        assert_eq!(
+            code("select x'41424344'::binary(2)").2,
+            "Binary value '41424344' is too long and would be truncated"
+        );
+        assert_eq!(
+            code("select 'abc'::binary").2,
+            "The following string is not a legal hex-encoded value: 'abc'"
+        );
+    }
+
+    #[test]
     fn added_column_defaults_follow_snowflake_rules() {
         // Recorded on Snowflake (#153).
         let svc = service();

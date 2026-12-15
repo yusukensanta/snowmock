@@ -21,11 +21,20 @@ Recorded on a trial account (#109, 2026-12-14 and 2026-12-15):
 - A string that parses but has too many digits for `NUMBER(p,s)` fails with `100039` / `22003`: `Numeric value '123456' is out of range`.
 - A number with too many digits fails with `100046` / `22003`: `Number out of representable range: type FIXED[SB4](3,0){not null}, value 123456`. `SB<n>` is the 1, 2, 4, 8 or 16 bytes that the value scaled to the target needs. For a FLOAT source it is the target precision's width. `{not null}` or `{nullable}` describes the source. The value is the source value as written.
 
+- String and binary casts keep their length (recorded 2026-12-15):
+  - `x::VARCHAR(n)` is `VARCHAR(n)`, and so are `CHAR(n)`, `STRING(n)` and `NVARCHAR(n)`. `CHAR` without a length is `CHAR(1)`.
+  - A cast to `VARCHAR`, `STRING` or `TEXT` without a length is `VARCHAR(134217728)`, though a table column declared that way is `VARCHAR(16777216)`. Likewise `BINARY` is `BINARY(67108864)` in a cast and `BINARY(8388608)` in a table.
+  - A string with more characters than the length fails with `100078` / `22000`: `String 'abcdef' is too long and would be truncated`. Characters count, not bytes, and trailing spaces count too. A number, boolean or date is checked as its text (`123456::VARCHAR(3)` fails). `TRY_CAST` gives NULL instead.
+  - A binary value with more bytes than the length fails with `100145` / `22000`: `Binary value '41424344' is too long and would be truncated`.
+  - A string cast to `BINARY` is read as hex (the default `BINARY_INPUT_FORMAT`), and its length isn't checked (`'4142'::BINARY(1)` gives two bytes). A string that isn't hex fails with `100115` / `22000`: `The following string is not a legal hex-encoded value: 'abc'`. Binary cast to `VARCHAR` is written as upper-case hex.
+  - A `UNION` of two casts takes the longer length.
+
 ## How snowmock does it
 
 - `snowmock-sql` (`query.rs`, `engine_cast`) rewrites each cast's target while it normalises a query. A fixed-point name becomes the engine's `DECIMAL(p,s)`. Those names are `NUMBER`, `DECIMAL`, `NUMERIC` and `DEC`, with or without precision, plus `INT` and the other integer names. Tables store numbers as `DECIMAL` too. The engine knows no `NUMBER`, reads bare `DECIMAL` as `(38,10)`, and truncates when it casts to an integer; `DECIMAL(p,s)` rounds and checks precision as Snowflake does. `FLOAT` and its synonyms become `DOUBLE`, since the engine reads `FLOAT` and `REAL` as 32-bit.
 - An integer name casts on from `DECIMAL(38,0)` to the engine's 64-bit integer (`CAST(CAST(x AS DECIMAL(38,0)) AS BIGINT)`). The engine's string functions (`SUBSTR`, `REPEAT`, `LEFT`, `LPAD`) take a 64-bit integer where they don't take a `DECIMAL`. The result is still reported as `NUMBER(38,0)`.
 - The result column's name comes from the cast as written, before the rewrite (`'AB'::VARCHAR(10)`, `1.5::INT`).
+- A cast to a string or binary type becomes an engine function (`query.rs`, `sized_cast`): `snowmock_cast_varchar(x, n, try)` or `snowmock_cast_binary(x, n, try)`, with the length the cast gives or implies. The engine's casts to text and bytes have no length. `snowmock-exec` (`sized.rs`) runs them. They check the length, read text as hex for `BINARY` and write bytes as hex for `VARCHAR`. They also put the length in the result field's metadata, which the result's column types read.
 - `snowmock-exec` (`cast.rs`) reads a failed cast's Arrow error text back into Snowflake's code, SQLSTATE and message.
 
 ## Differences
@@ -37,10 +46,10 @@ Recorded on a trial account (#109, 2026-12-14 and 2026-12-15):
   - a FLOAT source is shown as an integer where Snowflake writes `1e+10`;
   - the source counts as `{not null}` only for a constant the engine folded, and `{nullable}` otherwise.
 - Decimal literals with a fraction are FLOAT in the engine (#109). `12345678901234567890123::NUMBER(20,0)` loses digits before the cast.
-- `VARCHAR(n)`, `CHAR(n)` and `BINARY(n)` casts don't carry their length (#109):
-  - the result reports the default length, `16777216`. A cast to `VARCHAR` without a length is `VARCHAR(134217728)` on Snowflake, while a table column declared `VARCHAR` is `VARCHAR(16777216)`;
-  - a longer string isn't rejected with `100078`;
-  - `x::BINARY(n)` fails in the engine.
+- A `UNION` of string casts reports the length of its last branch's cast, where Snowflake reports the longest.
+- A string function over a sized cast (`UPPER(x::VARCHAR(3))`, `x::VARCHAR(3) || 'y'`) reports `VARCHAR(16777216)`. Snowflake derives a length from its arguments (`9` and `7` there).
+- A cast in `INSERT … VALUES` that fails its length check fails with `100078`; Snowflake rejects it at compile time with `002014` (`Invalid expression … in VALUES clause`).
+- Timestamps cast to `VARCHAR` are formatted by the engine (`2024-01-02T03:04:05`), not by Snowflake's output format parameters (`2024-01-02 03:04:05.000`). Dates and times match.
 - Column names of casts with two type arguments read `NUMBER(10, 2)`; Snowflake writes `NUMBER(10,2)` (#149).
 - `TO_NUMBER` and the other conversion functions are not implemented.
 
@@ -50,4 +59,6 @@ Recorded on a trial account (#109, 2026-12-14 and 2026-12-15):
 SELECT 1.5::INT, -2.50::NUMBER(10,2), '12.345'::NUMBER(5,2), TRY_CAST('abc' AS NUMBER);
 SELECT 'abc'::INT;           -- 100038
 SELECT 123456::NUMBER(3,0);  -- 100046
+SELECT 'ab'::VARCHAR(10), '4142'::BINARY, TRY_CAST('abcdef' AS VARCHAR(3));
+SELECT 'abcdef'::VARCHAR(3); -- 100078
 ```
