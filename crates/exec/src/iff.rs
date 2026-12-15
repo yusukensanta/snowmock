@@ -20,9 +20,9 @@
 //! Each number branch is cast to the result type, and a string or binary
 //! result is wrapped in a sized cast ([`crate::sized`]) that carries its
 //! length. Other types are left to the engine's `CASE`, which finds a common
-//! type itself; its result gets the larger scale of two `TIME` or
-//! `TIMESTAMP_LTZ` branches, and no length or scale otherwise
-//! ([`crate::widths`], recorded in #177).
+//! type itself; its result gets its branches' widest length or scale by the
+//! same rules, such as the larger scale of two `TIME` or `TIMESTAMP_LTZ`
+//! branches ([`crate::widths`], recorded in #177).
 //!
 //! The result may be NULL when either branch may, even where the condition
 //! rules that out: `IFF(x IS NOT NULL, x, 0)` is nullable on Snowflake. The

@@ -28,7 +28,7 @@ Recorded on a trial account (#150, 2026-12-15), with `cursor.describe` for table
 - It types the branches as above. A number literal counts by its digits and any other integer as `NUMBER(38,0)` ([arithmetic](arithmetic.md)). Number branches are cast to the result's `DECIMAL(p,s)`. A string or binary result is wrapped in the sized cast (`snowmock_cast_varchar` / `snowmock_cast_binary`, see [casts](casts.md)), which carries its length to the result column. The length of a branch is known for a literal, a sized cast, a table column and any expression that carries one. Other combinations are left to the engine's `CASE`, wrapped as below.
 - Lengths and scales ride in field metadata (`snowmock.length`, `snowmock.scale`), and a table column carries its declared one. The width rule above is in `widths.rs`: a branch counts as the type snowmock would report for it alone. `snowmock_width(x, n)` returns `x` unchanged and gives its field that length or scale, or none when `n` is `NULL`.
 - `branches.rs` registers a second planner hook. It wraps `COALESCE`, `NVL` (and `IFNULL`) and `NVL2` calls in `snowmock_width` once their arguments are planned, always: the engine's own versions copy the first argument's metadata, which would report `COALESCE(u, s)` as `VARCHAR(5)`. The engine plans `CASE` without a hook, so the query rewrite (`snowmock-sql`, `query.rs`, `case_marker`) wraps each `CASE` in `snowmock_case(…)`, which the hook replaces with the `CASE`, tagged. Planning goes from the inside out, so nested calls see their arguments' widths.
-- `unions.rs` widens `LAG` and `LEAD` with a default after planning: the engine types them as their first argument, and their window has no planner hook that sees the schema.
+- `plan_widths.rs` widens `LAG` and `LEAD` with a default after planning: the engine types them as their first argument, and their window has no planner hook that sees the schema.
 - The engine works out a `CASE`'s nullability from its conditions (`CASE WHEN n IS NOT NULL THEN n ELSE 0 END` is not nullable there). To report Snowflake's simpler rule, the hook passes the condition through `snowmock_iff_condition`, which returns it unchanged and which the engine's analysis can't see into.
 
 ## Differences
@@ -38,7 +38,7 @@ Recorded on a trial account (#150, 2026-12-15), with `cursor.describe` for table
 - Error messages show `[IFF]` where Snowflake echoes the call as written.
 - `CASE`, `COALESCE`, `NVL` and `NVL2` keep the engine's number types and nullability: `CASE WHEN c THEN 1 ELSE 2 END` is `NUMBER(38,0)` where Snowflake gives `NUMBER(1,0)`, as for `IFF` (#175), and their nullability is the engine's: `COALESCE(s, u)` over a `NOT NULL` `s` is not nullable, where Snowflake reports it nullable (#152).
 - `LAG` and `LEAD` take only a literal default (the engine's limit); `LAG(u, 1, s)` fails with `SNOWMOCK-0001` (#194).
-- Snowflake's `DECODE(expr, search, result, …)` isn't supported: the name is the engine's two-argument decoding function, so it fails with `000013` (#193).
+- Snowflake's `DECODE(expr, search, result, …)` isn't supported: the name is the engine's two-argument decoding function, so it fails with `SNOWMOCK-0001` (#193).
 - Functions that build a string report an unsized `VARCHAR`: Snowflake gives `UPPER(COALESCE(u, s))` `VARCHAR(60)` and `COALESCE(u, s) || 'x'` `VARCHAR(21)`, and `GREATEST(u, s)` and `NULLIF(u, s)` `VARCHAR(20)`. snowmock's types are never narrower than the values (#192).
 
 ## Try it

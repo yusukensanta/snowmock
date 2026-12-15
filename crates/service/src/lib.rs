@@ -2652,10 +2652,6 @@ mod tests {
         }
     }
 
-    /// No value is longer, or more precise, than the type its column reports,
-    /// whatever expression produced it. Lengths and scales ride in metadata
-    /// that the engine copies through some expressions; one copied from the
-    /// wrong argument would report a type narrower than the data.
     #[test]
     fn recursive_cte_columns_have_no_length_or_scale() {
         // A recursive step may grow past the anchor's length (`v || 'b'` over a
@@ -2697,6 +2693,10 @@ mod tests {
         assert_eq!(out.columns[0].ty, SfType::Time { scale: 9 });
     }
 
+    /// No value is longer, or more precise, than the type its column reports,
+    /// whatever expression produced it. Lengths and scales ride in metadata
+    /// that the engine copies through some expressions; one copied from the
+    /// wrong argument would report a type narrower than the data.
     #[test]
     fn values_fit_the_reported_types() {
         let (svc, token) = sized_table();
@@ -2767,6 +2767,19 @@ mod tests {
             "select u from t except select s from t".to_string(),
             "select max(u), min(s), max(t2), min(t5), max(l3) from t".to_string(),
             "select x from (select coalesce(u, s) x from t) union all select 'y'".to_string(),
+        ]);
+        for sql in sqls {
+            assert_values_fit(&sql, &run(&svc, &token, &sql));
+        }
+    }
+
+    /// As [`values_fit_the_reported_types`], through recursive CTEs, whose
+    /// steps may grow past the anchor's length or scale, and subqueries in
+    /// expressions.
+    #[test]
+    fn values_fit_through_recursion_and_subqueries() {
+        let (svc, token) = sized_table();
+        for sql in [
             // A recursive step may grow past the anchor's length or scale.
             "with recursive r (n, v) as (select 1, u from t where u is not null \
              union all select n + 1, v || 'b' from r where n < 3) select v from r"
@@ -2786,12 +2799,32 @@ mod tests {
             "with recursive r (n, v) as (select 1, u from t where u is not null \
              union all select n + 1, coalesce(v, 'abcdefgh') || 'x' from r where n < 3) select v from r"
                 .to_string(),
+            // The same inside subqueries in expressions.
+            "select (select max(x) from (select t5 x from t union all select t2 from t) \
+             where x < '05:00:00')"
+                .to_string(),
+            "select (select min(x) from (select lag(u, 1, 'abcdefghij') over (order by s) x from t))"
+                .to_string(),
+            "with recursive r (n, v) as (select 1, u from t where u = 'vwxyz' \
+             union all select n + 1, v || 'b' from r where n < 3) \
+             select s, (select max(v) from r) from t"
+                .to_string(),
+            "with recursive r (n, v) as (select 1, u from t where u = 'vwxyz' \
+             union all select n + 1, v || 'b' from r where n < 3) \
+             select v from r where v in (select v from r where n > 1)"
+                .to_string(),
+            "select s from t where s in (with recursive r (n, v) as (select 1, u from t \
+             where u = 'vwxyz' union all select n + 1, v || 'b' from r where n < 3) select v from r)"
+                .to_string(),
+            "with recursive r (n, v) as (select 1, 'a' union all select n + 1, \
+             case when n < 3 then v || 'b' else v end from r where n < 5) \
+             select s from t where exists (select 1 from r where v = t.u)"
+                .to_string(),
             "with recursive r (n, v) as (select 1, t2 from t where t2 is not null \
              union all select n + 1, case when n < 3 then '01:02:03.45678'::time(5) else v end from r where n < 3) \
              select v from r"
                 .to_string(),
-        ]);
-        for sql in sqls {
+        ] {
             assert_values_fit(&sql, &run(&svc, &token, &sql));
         }
     }

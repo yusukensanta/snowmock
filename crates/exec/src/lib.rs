@@ -21,10 +21,10 @@ mod iff;
 mod int_args;
 mod literal;
 mod now;
+mod plan_widths;
 mod sized;
 mod table;
 mod time_scale;
-mod unions;
 mod widen;
 mod widths;
 
@@ -511,7 +511,7 @@ async fn plan(ctx: &SessionContext, sql: &str) -> SfResult<DataFrame> {
         .into_parts();
     state.execution_props_mut().query_execution_start_time = start;
     let plan = literal::with_lengths(plan)
-        .and_then(unions::widest)
+        .and_then(plan_widths::widest)
         .map_err(|e| engine_error(&e))?;
     Ok(DataFrame::new(state, plan))
 }

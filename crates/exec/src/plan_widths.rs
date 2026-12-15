@@ -1,4 +1,5 @@
-//! The length and scale of set operations' columns, and of `LAG` and `LEAD`.
+//! The lengths and scales of plan nodes with several branches: set
+//! operations, `LAG` and `LEAD` with a default, and recursive CTEs.
 //!
 //! The engine builds the fields of a `UNION` from its branches by position and
 //! keeps the metadata of only one of them; an `INTERSECT` or `EXCEPT` (planned
@@ -8,8 +9,9 @@
 //! and `TIME(5)` columns is `TIME(5)`, and so is `t2 INTERSECT t5`;
 //! `LAG(u, 1, 'abcdefghij')` over a `VARCHAR(5)` is `VARCHAR(10)`.
 //!
-//! [`widest`] rewrites those nodes' schemas after planning ([`crate::widths`]);
-//! their parents rebuild theirs from them, so the types reach the result.
+//! [`widest`] rewrites those nodes' schemas after planning ([`crate::widths`]),
+//! in subqueries too; their parents rebuild theirs from them, so the types
+//! reach the result.
 //!
 //! A recursive CTE's columns have no length or scale: a recursive step may
 //! grow past the anchor's (`v || 'b'`), and the engine requires both terms'
@@ -18,7 +20,7 @@
 
 use std::sync::Arc;
 
-use datafusion::common::tree_node::{Transformed, TreeNode};
+use datafusion::common::tree_node::{Transformed, TreeNodeRecursion};
 use datafusion::common::{Column, DFSchema, DFSchemaRef, JoinType, NullEquality};
 use datafusion::error::Result;
 use datafusion::logical_expr::expr::{Alias, WindowFunction};
@@ -32,11 +34,22 @@ use crate::widths::{self, Rule, Width};
 /// `plan` with each set operation's columns, and each `LAG` and `LEAD`, as
 /// wide as its widest branch, and each recursive CTE's columns unsized.
 pub(crate) fn widest(plan: LogicalPlan) -> Result<LogicalPlan> {
-    if !plan.exists(|node| Ok(touched(node)))? {
+    // Subqueries in expressions (`IN`, `EXISTS`, scalar) are plans of their
+    // own, which the plain walks don't enter.
+    let mut any = false;
+    plan.apply_with_subqueries(|node| {
+        any = touched(node);
+        Ok(if any {
+            TreeNodeRecursion::Stop
+        } else {
+            TreeNodeRecursion::Continue
+        })
+    })?;
+    if !any {
         return Ok(plan);
     }
     let tag = Arc::new(widths::tag_function());
-    plan.transform_up(|node| {
+    plan.transform_up_with_subqueries(|node| {
         Ok(Transformed::yes(match node.recompute_schema()? {
             LogicalPlan::Union(union) => LogicalPlan::Union(Union {
                 schema: widened(&union.schema, |i| {
