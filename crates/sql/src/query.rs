@@ -152,6 +152,7 @@ impl VisitorMut for Normalize<'_> {
 
     fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
         number_literal(expr);
+        case_marker(expr);
         ControlFlow::Continue(())
     }
 }
@@ -347,6 +348,34 @@ fn sized_cast(expr: &mut Expr) {
                 ))),
                 arg(Expr::value(sqlparser::ast::Value::Boolean(try_))),
             ],
+            clauses: Vec::new(),
+        }),
+        within_group: Vec::new(),
+        filter: None,
+        null_treatment: None,
+        over: None,
+    });
+}
+
+/// A `CASE`, inside `snowmock_case(…)`: the engine plans `CASE` without
+/// asking a planner, and snowmock's (`snowmock-exec`, `branches.rs`) gives the
+/// result the longest length or largest scale of its branches, as Snowflake
+/// does.
+///
+/// It runs after the expression's children are visited, so the `CASE` it
+/// wraps is not wrapped again.
+fn case_marker(expr: &mut Expr) {
+    if !matches!(expr, Expr::Case { .. }) {
+        return;
+    }
+    let case = std::mem::replace(expr, Expr::value(sqlparser::ast::Value::Null));
+    *expr = Expr::Function(Function {
+        name: ObjectName::from(vec![Ident::new("snowmock_case")]),
+        uses_odbc_syntax: false,
+        parameters: FunctionArguments::None,
+        args: FunctionArguments::List(FunctionArgumentList {
+            duplicate_treatment: None,
+            args: vec![FunctionArg::Unnamed(FunctionArgExpr::Expr(case))],
             clauses: Vec::new(),
         }),
         within_group: Vec::new(),

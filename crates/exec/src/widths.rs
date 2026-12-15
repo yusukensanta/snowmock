@@ -1,0 +1,272 @@
+//! The length or scale of a result that comes from one of several branches.
+//!
+//! A string or binary value's length, and a `TIME` or `TIMESTAMP_LTZ` value's
+//! scale, ride in field metadata ([`crate::sized`], [`crate::now`]); a table
+//! column carries its declared one ([`declared`]). Where a result is one of
+//! several branches (a `UNION`, `INTERSECT` or `EXCEPT` column, a `CASE`,
+//! `IFF`, `COALESCE`, `NVL`, `NVL2`, a `LAG` or `LEAD` with a default),
+//! Snowflake gives it the longest length or the largest scale of the branches
+//! (recorded in #177 and #191). The engine instead keeps one branch's
+//! metadata or none, so it could report a type narrower than the values.
+//!
+//! [`Width`] is what one branch contributes, [`widest`] the result's, and
+//! [`tag`] the engine function that gives an expression that result. A
+//! branch's width is its type as snowmock would report it alone, so one
+//! without metadata counts as its type's default (`TIME(9)`, an unsized
+//! `VARCHAR`).
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+
+use arrow::datatypes::{DataType, Field, FieldRef};
+use datafusion::common::metadata::FieldMetadata;
+use datafusion::common::{DFSchema, ScalarValue, internal_err};
+use datafusion::error::Result;
+use datafusion::logical_expr::{
+    ColumnarValue, Expr, ExprSchemable, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF,
+    ScalarUDFImpl, Signature, Volatility, lit,
+};
+use snowmock_core::SfType;
+
+use crate::{literal, now, sized};
+
+/// What one branch contributes to the result's type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Width {
+    /// An untyped `NULL`.
+    Null,
+    /// Text of this length.
+    Text(u32),
+    /// Bytes of this length.
+    Binary(u32),
+    /// A `TIME` of this scale.
+    Time(u8),
+    /// A `TIMESTAMP_LTZ` of this scale.
+    Ltz(u8),
+    /// A type with neither.
+    Other,
+}
+
+/// How `NULL` branches count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Rule {
+    /// `CASE`, `IFF`, `COALESCE`, `NVL`, `NVL2`: a `NULL` beside text makes it
+    /// `VARCHAR(134217728)`, beside anything else it doesn't count, and only
+    /// `NULL`s give `VARCHAR(0)`.
+    Conditional,
+    /// `UNION`, `INTERSECT`, `EXCEPT`, `LAG` and `LEAD`: a `NULL` branch
+    /// doesn't count.
+    Union,
+}
+
+/// The length of text beside a `NULL` branch of a conditional.
+const TEXT_BESIDE_NULL: u32 = snowmock_sql::CAST_VARCHAR_LENGTH;
+
+impl Width {
+    /// The width of a value in `field`.
+    pub(crate) fn of_field(field: &Field) -> Self {
+        if field.data_type().is_null() {
+            return Self::Null;
+        }
+        let Ok(ty) = crate::sf_type_of(field.data_type()) else {
+            return Self::Other;
+        };
+        match sized::with_length(now::with_scale(ty, field), field) {
+            SfType::Varchar { length } => Self::Text(length),
+            SfType::Binary { length } => Self::Binary(length),
+            SfType::Time { scale } => Self::Time(scale),
+            SfType::TimestampLtz { scale } => Self::Ltz(scale),
+            _ => Self::Other,
+        }
+    }
+
+    /// The width of `expr`, planned over `schema`. A string or binary literal
+    /// has its own length, which it carries only once the plan is finished
+    /// ([`literal::with_lengths`]).
+    pub(crate) fn of_expr(expr: &Expr, schema: &DFSchema) -> Result<Self> {
+        if let Expr::Literal(value, None) = expr {
+            if value.is_null() && value.data_type().is_null() {
+                return Ok(Self::Null);
+            }
+            match (literal::length(value), value.data_type()) {
+                (Some(n), DataType::Binary | DataType::LargeBinary | DataType::BinaryView) => {
+                    return Ok(Self::Binary(u32::try_from(n).unwrap_or(u32::MAX)));
+                }
+                (Some(n), _) => return Ok(Self::Text(u32::try_from(n).unwrap_or(u32::MAX))),
+                (None, _) => {}
+            }
+        }
+        let (_, field) = expr.to_field(schema)?;
+        Ok(Self::of_field(&field))
+    }
+}
+
+/// The result's width, when every branch is `NULL` or of one kind; `None`
+/// otherwise (the engine's type then stands, without a length or scale).
+pub(crate) fn widest(branches: &[Width], rule: Rule) -> Option<Width> {
+    let mut kind: Option<Width> = None;
+    let mut null = false;
+    for branch in branches {
+        kind = match (kind, *branch) {
+            (_, Width::Other) => return None,
+            (k, Width::Null) => {
+                null = true;
+                k
+            }
+            (None, w) => Some(w),
+            (Some(Width::Text(a)), Width::Text(b)) => Some(Width::Text(a.max(b))),
+            (Some(Width::Binary(a)), Width::Binary(b)) => Some(Width::Binary(a.max(b))),
+            (Some(Width::Time(a)), Width::Time(b)) => Some(Width::Time(a.max(b))),
+            (Some(Width::Ltz(a)), Width::Ltz(b)) => Some(Width::Ltz(a.max(b))),
+            (Some(_), _) => return None,
+        };
+    }
+    match (kind, rule, null) {
+        (Some(Width::Text(_)), Rule::Conditional, true) => Some(Width::Text(TEXT_BESIDE_NULL)),
+        (None, Rule::Conditional, true) => Some(Width::Text(0)),
+        (k, _, _) => k,
+    }
+}
+
+/// The metadata entry recording `width`; `None` for a type without one.
+fn entry(width: Width) -> Option<(&'static str, String)> {
+    match width {
+        Width::Text(n) | Width::Binary(n) => Some((sized::LENGTH, n.to_string())),
+        Width::Time(s) | Width::Ltz(s) => Some((now::SCALE, s.to_string())),
+        Width::Null | Width::Other => None,
+    }
+}
+
+/// `metadata` without a length or scale, then with `width`'s.
+fn with_width(
+    mut metadata: HashMap<String, String>,
+    width: Option<Width>,
+) -> HashMap<String, String> {
+    metadata.remove(sized::LENGTH);
+    metadata.remove(now::SCALE);
+    if let Some((key, value)) = width.and_then(entry) {
+        metadata.insert(key.to_string(), value);
+    }
+    metadata
+}
+
+/// `field` with `width`'s length or scale in place of its own.
+pub(crate) fn field_with(field: &Field, width: Option<Width>) -> Field {
+    field
+        .clone()
+        .with_metadata(with_width(HashMap::from(field.metadata()), width))
+}
+
+/// Field metadata recording a table column's declared length or scale, so
+/// expressions and unions over it see the type it was declared with.
+pub(crate) fn declared(ty: SfType) -> HashMap<String, String> {
+    let width = match ty {
+        SfType::Varchar { length } => Some(Width::Text(length)),
+        SfType::Binary { length } => Some(Width::Binary(length)),
+        SfType::Time { scale } => Some(Width::Time(scale)),
+        SfType::TimestampLtz { scale } => Some(Width::Ltz(scale)),
+        _ => None,
+    };
+    with_width(HashMap::new(), width)
+}
+
+/// The name of the engine function [`tag`] calls.
+const TAG: &str = "snowmock_width";
+
+/// `expr` with `width`'s length or scale, and no other: `None` removes any it
+/// carries (from one branch, say). The value is unchanged.
+pub(crate) fn tag(udf: &Arc<ScalarUDF>, expr: Expr, width: Option<Width>) -> Expr {
+    let value = width
+        .and_then(entry)
+        .and_then(|(_, v)| v.parse::<i64>().ok());
+    udf.call(vec![expr, lit(ScalarValue::Int64(value))])
+}
+
+/// The engine function behind [`tag`].
+pub(crate) fn tag_function() -> ScalarUDF {
+    ScalarUDF::from(Tag {
+        signature: Signature::any(2, Volatility::Immutable),
+    })
+}
+
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct Tag {
+    signature: Signature,
+}
+
+impl ScalarUDFImpl for Tag {
+    fn name(&self) -> &'static str {
+        TAG
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        internal_err!("return_field_from_args is used instead")
+    }
+
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
+        let Some(input) = args.arg_fields.first() else {
+            return internal_err!("{TAG} takes two arguments");
+        };
+        let value = match args.scalar_arguments.get(1).copied().flatten() {
+            Some(ScalarValue::Int64(v)) => *v,
+            _ => return internal_err!("{TAG} takes a constant width"),
+        };
+        let width = value.and_then(|v| {
+            let n = u32::try_from(v).ok()?;
+            Some(match input.data_type() {
+                DataType::Binary | DataType::LargeBinary | DataType::BinaryView => Width::Binary(n),
+                DataType::Time32(_) | DataType::Time64(_) => Width::Time(u8::try_from(n).ok()?),
+                DataType::Timestamp(_, _) => Width::Ltz(u8::try_from(n).ok()?),
+                _ => Width::Text(n),
+            })
+        });
+        let metadata: BTreeMap<String, String> = with_width(HashMap::from(input.metadata()), width)
+            .into_iter()
+            .collect();
+        Ok(Arc::new(FieldMetadata::from(metadata).add_to_field(
+            Field::new(TAG, input.data_type().clone(), input.is_nullable()),
+        )))
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let Some(value) = args.args.into_iter().next() else {
+            return internal_err!("{TAG} takes two arguments");
+        };
+        Ok(value)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use Width::{Binary, Ltz, Null, Other, Text, Time};
+
+    #[test]
+    fn conditionals_widen_and_text_beside_null_is_unsized() {
+        let c = |b: &[Width]| widest(b, Rule::Conditional);
+        assert_eq!(c(&[Text(5), Text(20), Text(1)]), Some(Text(20)));
+        assert_eq!(c(&[Text(5), Null]), Some(Text(TEXT_BESIDE_NULL)));
+        assert_eq!(c(&[Null, Null]), Some(Text(0)));
+        assert_eq!(c(&[Binary(4), Null, Binary(8)]), Some(Binary(8)));
+        assert_eq!(c(&[Time(2), Null]), Some(Time(2)));
+        assert_eq!(c(&[Time(2), Time(5)]), Some(Time(5)));
+        assert_eq!(c(&[Ltz(3), Ltz(6)]), Some(Ltz(6)));
+        assert_eq!(c(&[Text(5), Other]), None);
+        assert_eq!(c(&[Time(2), Ltz(6)]), None);
+        assert_eq!(c(&[Text(5), Binary(4)]), None);
+    }
+
+    #[test]
+    fn unions_ignore_null_branches() {
+        let u = |b: &[Width]| widest(b, Rule::Union);
+        assert_eq!(u(&[Text(5), Null]), Some(Text(5)));
+        assert_eq!(u(&[Null, Time(2), Time(5)]), Some(Time(5)));
+        assert_eq!(u(&[Null, Null]), None);
+        assert_eq!(u(&[Text(5), Other]), None);
+    }
+}

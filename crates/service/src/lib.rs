@@ -2554,6 +2554,204 @@ mod tests {
         }
     }
 
+    /// A table with a column of each sized type, for the length and scale
+    /// tests (the table recorded on Snowflake in #177 and #191), filled with
+    /// values as long and as precise as each column allows.
+    fn sized_table() -> (Service, String) {
+        let svc = service();
+        let token = login(&svc).session_token;
+        status(&svc, &token, "create database d");
+        status(
+            &svc,
+            &token,
+            "create table t (c boolean, s varchar(20) not null, u varchar(5), b binary(4), \
+             b8 binary(8), t2 time(2), t5 time(5) not null, l3 timestamp_ltz(3), l6 timestamp_ltz(6))",
+        );
+        run(
+            &svc,
+            &token,
+            "insert into t values \
+             (true, 'abcdefghijklmnopqrst', 'vwxyz', x'01020304', x'0102030405060708', \
+              '01:02:03.45', '04:05:06.78901', '2024-01-02 03:04:05.678', '2024-01-02 03:04:05.678901'), \
+             (false, 'ABCDEFGHIJKLMNOPQRST', null, null, x'0807060504030201', \
+              null, '07:08:09.12345', null, '2024-05-06 07:08:09.123456'), \
+             (null, 'short', 'v', x'01', x'01', '10:11:12', '13:14:15', null, null)",
+        );
+        (svc, token)
+    }
+
+    /// Recorded on Snowflake in #177: a conditional is as long, or as precise,
+    /// as its widest branch. A NULL branch beside a string makes it
+    /// `VARCHAR(134217728)`; beside a time or binary value it doesn't count.
+    #[test]
+    fn conditionals_take_the_widest_branch() {
+        let (svc, token) = sized_table();
+        let time = |scale| SfType::Time { scale };
+        let ltz = |scale| SfType::TimestampLtz { scale };
+        let varchar = |length| SfType::Varchar { length };
+        let binary = |length| SfType::Binary { length };
+        let any_null = varchar(134_217_728);
+        for (expr, expected) in [
+            ("iff(c, s, 'x')", varchar(20)),
+            ("iff(c, u, s)", varchar(20)),
+            ("iff(c, s, null)", any_null),
+            ("iff(c, b, b8)", binary(8)),
+            ("iff(c, t2, t5)", time(5)),
+            ("iff(c, t2, null)", time(2)),
+            ("iff(c, t2::time(3), null)", time(3)),
+            ("iff(c, t2, '01:02:03'::time)", time(9)),
+            ("iff(c, l3, l6)", ltz(6)),
+            ("iff(c, null, null)", varchar(0)),
+            ("iff(c, coalesce(u, s), 'x')", varchar(20)),
+            ("case when c then s else u end", varchar(20)),
+            ("case when c then u end", any_null),
+            (
+                "case when c then s when not c then u else 'abc' end",
+                varchar(20),
+            ),
+            ("case when c then 'a' else 'abc' end", varchar(3)),
+            ("case when c then 'abc' end", any_null),
+            ("case when c then null else 'abc' end", any_null),
+            ("case when c then u when c is null then s end", any_null),
+            ("case c when true then u else s end", varchar(20)),
+            ("case when c then t2 else t5 end", time(5)),
+            ("case when c then l3 else null end", ltz(3)),
+            ("case when c then null end", varchar(0)),
+            ("coalesce(s, u)", varchar(20)),
+            ("coalesce(u, s)", varchar(20)),
+            ("coalesce(u, 'abcdefghijklmnopqrstuvwxyz0123')", varchar(30)),
+            ("coalesce(u, s, 'x')", varchar(20)),
+            ("coalesce(u, null)", any_null),
+            ("coalesce(null, u)", any_null),
+            ("coalesce(u, 1::varchar)", any_null),
+            ("coalesce(null, null)", varchar(0)),
+            ("coalesce(b, b8)", binary(8)),
+            ("coalesce(b, x'01')", binary(4)),
+            ("coalesce(t2, t5)", time(5)),
+            ("nvl(u, s)", varchar(20)),
+            ("nvl(u, null)", any_null),
+            ("ifnull(u, s)", varchar(20)),
+            ("ifnull(null, u)", any_null),
+            ("nvl(t2, t5)", time(5)),
+            ("nvl(l3, l6)", ltz(6)),
+            ("nvl2(c, s, u)", varchar(20)),
+            ("nvl2(c, u, null)", any_null),
+            ("nvl2(c, null, null)", varchar(0)),
+            ("nvl2(c, t2, t5)", time(5)),
+            ("nvl2(c, l3, null)", ltz(3)),
+            ("lag(u, 1, 'abcdefghij') over (order by s)", varchar(10)),
+            ("lag(u) over (order by s)", varchar(5)),
+            ("lead(u, 1, s) over (order by s)", varchar(20)),
+            ("lag(t2, 1, t5) over (order by s)", time(5)),
+            ("lag(b, 1, b8) over (order by s)", binary(8)),
+        ] {
+            let sql = format!("select {expr} from t");
+            let out = run(&svc, &token, &sql);
+            assert_eq!(out.columns[0].ty, expected, "{sql}");
+        }
+    }
+
+    /// No value is longer, or more precise, than the type its column reports,
+    /// whatever expression produced it. Lengths and scales ride in metadata
+    /// that the engine copies through some expressions; one copied from the
+    /// wrong argument would report a type narrower than the data.
+    #[test]
+    fn values_fit_the_reported_types() {
+        let (svc, token) = sized_table();
+        let exprs = [
+            "s",
+            "u",
+            "b",
+            "b8",
+            "t2",
+            "t5",
+            "l3",
+            "l6",
+            "upper(u)",
+            "lower(s)",
+            "u || s",
+            "concat(u, s)",
+            "substr(s, 2)",
+            "trim(u)",
+            "replace(u, 'v', 'vvvvvvvv')",
+            "lpad(u, 12, '*')",
+            "repeat(u, 3)",
+            "reverse(s)",
+            "regexp_replace(u, 'v', 'vvvv')",
+            "nullif(u, s)",
+            "greatest(u, s)",
+            "least(u, s)",
+            "iff(c, u, s)",
+            "iff(c, s, u)",
+            "iff(c, u, 'abcdefghijklmnop')",
+            "iff(c, b, b8)",
+            "iff(c, t2, t5)",
+            "iff(c, t5, t2)",
+            "iff(c, l3, l6)",
+            "case when c then u else s end",
+            "case when c then u end",
+            "case c when true then u else s end",
+            "case when c then t2 else t5 end",
+            "case when c then l3 else l6 end",
+            "coalesce(u, s)",
+            "coalesce(u, 'abcdefghijklmnop')",
+            "coalesce(u, 12345678::varchar)",
+            "coalesce(b, b8)",
+            "coalesce(t2, t5)",
+            "coalesce(l3, l6)",
+            "coalesce(u, upper(s))",
+            "nvl(u, s)",
+            "ifnull(u, s)",
+            "nvl2(c, u, s)",
+            "nvl2(c, t2, t5)",
+            "lag(u, 1, 'abcdefghijklmnop') over (order by s)",
+            "lead(u, 1, s) over (order by s)",
+            "lag(t2, 1, t5) over (order by s)",
+            "lag(b, 1, b8) over (order by s)",
+            "first_value(s) over (order by s)",
+            "max(u) over ()",
+            "min(t5) over ()",
+            "u::varchar",
+            "u::varchar(30)",
+            "s::binary",
+            "t5::time",
+            "t5::time(1)",
+            "l6::time",
+            "t2::varchar",
+            "l3::varchar",
+        ];
+        let sqls = exprs.iter().map(|e| format!("select {e} from t")).chain([
+            "select u from t union all select s from t".to_string(),
+            "select t2 from t union all select t5 from t".to_string(),
+            "select u from t intersect select s from t".to_string(),
+            "select u from t except select s from t".to_string(),
+            "select max(u), min(s), max(t2), min(t5), max(l3) from t".to_string(),
+            "select x from (select coalesce(u, s) x from t) union all select 'y'".to_string(),
+        ]);
+        for sql in sqls {
+            let out = run(&svc, &token, &sql);
+            for (i, column) in out.columns.iter().enumerate() {
+                for row in &out.rows {
+                    let fits = match (column.ty, &row[i]) {
+                        (_, Value::Null) => true,
+                        (SfType::Varchar { length }, Value::Text(t)) => {
+                            t.chars().count() <= length as usize
+                        }
+                        (SfType::Binary { length }, Value::Binary(b)) => b.len() <= length as usize,
+                        (SfType::Time { scale }, Value::Time(n)) => {
+                            n % 10_i64.pow(9 - u32::from(scale)) == 0
+                        }
+                        (SfType::TimestampLtz { scale }, Value::TimestampLtz(n)) => {
+                            n % 10_i128.pow(9 - u32::from(scale)) == 0
+                        }
+                        _ => true,
+                    };
+                    assert!(fits, "{sql}: {:?} holds {:?}", column.ty, row[i]);
+                }
+            }
+        }
+    }
+
     #[test]
     fn insert_and_select_round_trip() {
         let svc = service();

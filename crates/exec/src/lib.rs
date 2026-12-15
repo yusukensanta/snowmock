@@ -15,6 +15,7 @@
 //! runtimes. Callers in async code should call it from a blocking task.
 
 mod arith;
+mod branches;
 mod cast;
 mod iff;
 mod int_args;
@@ -24,6 +25,7 @@ mod sized;
 mod table;
 mod unions;
 mod widen;
+mod widths;
 
 use std::sync::{Arc, Mutex, mpsc};
 
@@ -329,7 +331,7 @@ fn table_schema(columns: &[ColumnSpec]) -> SfResult<SchemaRef> {
             .iter()
             .map(|c| {
                 Ok(Field::new(&c.name, arrow_type(c.ty)?, c.nullable)
-                    .with_metadata(unions::declared(c.ty)))
+                    .with_metadata(widths::declared(c.ty)))
             })
             .collect::<SfResult<Vec<_>>>()?,
     )))
@@ -397,11 +399,14 @@ fn context(
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
     ctx.register_expr_planner(Arc::new(iff::Planner::new()))
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
+    ctx.register_expr_planner(Arc::new(branches::Planner::new()))
+        .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
     for f in now::functions(&time.time_zone)
         .into_iter()
         .chain(iff::functions())
         .chain(sized::functions())
         .chain(widen::functions())
+        .chain(branches::functions())
     {
         ctx.register_udf(f);
     }
