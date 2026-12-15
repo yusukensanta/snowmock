@@ -17,6 +17,7 @@ How far each Snowflake command and function is supported is tracked in `registry
 | `SELECT`, `INSERT` over tables | Works; the engine is DataFusion | [micro-partitions](internals/micro-partitions.md) |
 | Casts, string literals | Types, rounding, lengths and errors match recordings; casts to sized or zoned times fail | [casts](internals/casts.md) |
 | Number literals, arithmetic | Types, rounding and errors match recordings; strings as operands fail | [arithmetic](internals/arithmetic.md) |
+| `IFF` | Types, nullability and errors match recordings for number, string and binary branches; `CASE` keeps the engine's types | [conditional-expressions](internals/conditional-expressions.md) |
 | Pruning | min/max/NULL-count only | [pruning](internals/pruning.md) |
 | Session parameters | Set at login only | [parameters](internals/parameters.md) |
 | `UPDATE`, `DELETE`, `MERGE`, views, transactions, Time Travel | Not yet | |
@@ -35,6 +36,7 @@ How far each Snowflake command and function is supported is tracked in `registry
 
 - Functions and operators are DataFusion's. Many share Snowflake's names and behaviour; many don't. Unknown functions fail with `002140`.
 - Number literals and `+ - * / %` over numbers have Snowflake's result types, values and errors ([arithmetic](internals/arithmetic.md), #109). Arithmetic on strings fails (#159), and functions and aggregates keep the engine's result types (#152, #160). Recursive CTEs widen a number column to `NUMBER(38,s)` as Snowflake does, but `UNION` columns keep the engine's precision and nullability (#163, #165). Casts to `NUMBER`, the integer names and `FLOAT` type, round and fail as Snowflake does; casts to `VARCHAR(n)`, `CHAR(n)` and `BINARY(n)` keep and check their length; an integer cast holds only 64 bits, and a `UNION` of string casts takes the last branch's length ([casts](internals/casts.md), #109). Nullability follows the engine, which tracks `NOT NULL` columns through expressions, joins and unions as Snowflake does, but snowmock reports every BOOLEAN result, and many built-in functions over `NOT NULL` arguments, nullable where Snowflake does not (#109, #152). Constant `SELECT`s of numeric, string, boolean and `NULL` literals are the exception: their names and types match recordings (#93). String, binary and `NULL` literals have Snowflake's lengths in any query, and date and time literals its types, but a `UNION` of string literals is `VARCHAR(16777216)` ([casts](internals/casts.md), #109). Casts to `TIME(n)`, `TIMESTAMP_NTZ(n)`, `TIMESTAMP_LTZ` and `TIMESTAMP_TZ` fail (#162).
+- `IFF` is planned as a `CASE` and typed as Snowflake types it, but a string column's declared length is lost inside it (`IFF(c, s, 'x')` is `VARCHAR(16777216)`), mixed branches (a string and a number, a number and a boolean) follow the engine, and `CASE` itself keeps the engine's types ([conditional-expressions](internals/conditional-expressions.md), #150).
 - A reference to a column name that a result repeats picks the first column. On Snowflake it fails with `002028` (ambiguous column name). A wildcard that repeats a name (`select *, a from t`) fails in the engine (#142).
 - `SELECT * RENAME …` is rejected (#145).
 - There are no session variables: `SET`, `UNSET` and `$var` don't work. `SHOW VARIABLES` lists stored `VARIABLE` objects instead (#114).
@@ -111,6 +113,11 @@ These recorded behaviours are easy to get wrong, so each is listed here with the
   - When the two scales differ, a sum has at least three digits before the point: `1.5 + 1` is `NUMBER(4,1)`. This isn't in the documentation.
   - Division or modulo by zero fails with `100051`.
   - A recursive CTE's number column is `NUMBER(38,s)` at the anchor's scale (#163).
+- **`IFF`** (#150); see [conditional-expressions](internals/conditional-expressions.md):
+  - Two numbers give the larger scale and the larger number of digits before the point (`IFF(c, 1, 1.5)` is `NUMBER(2,1)`); two strings the longer length; a string and a `NULL` give `VARCHAR(134217728)`.
+  - The result is nullable when either branch is, even when the condition rules the NULL out (`IFF(n IS NOT NULL, n, 0)`).
+  - A NULL condition takes the second branch; any other non-`BOOLEAN` condition fails with `001044`, even a typed `NULL`.
+  - Only the branch taken is evaluated: `IFF(1 > 0, 1, 1/0)` doesn't fail.
 - **A cast to `VARCHAR` without a length** (`x::VARCHAR`, `x::STRING`) is `VARCHAR(134217728)`, and one to `BINARY` is `BINARY(67108864)`. Table columns declared without a length are `VARCHAR(16777216)` and `BINARY(8388608)` (#109).
 - **Literal lengths** (#109): `'abc'` is `VARCHAR(3)`, `x'4142'` is `BINARY(2)`, an empty literal has length 1 and a bare `NULL` is `VARCHAR(0)`, in table queries too. Drivers see precision 0 for `TIME` and timestamp columns.
 - **String and binary casts check their length**: `100078` for text and `100145` for bytes, with NULL under `TRY_CAST`. A string cast to `BINARY` is read as hex (`100115` if it isn't), and its length isn't checked (#109).

@@ -278,7 +278,7 @@ fn engine_cast(kind: &CastKind, inner: &mut Box<Expr>, data_type: &mut DataType)
 
 /// The length of a cast to `VARCHAR` (or `STRING`, `TEXT`) written without
 /// one. A table column declared that way is `VARCHAR(16777216)`.
-const CAST_VARCHAR_LENGTH: u32 = 134_217_728;
+pub const CAST_VARCHAR_LENGTH: u32 = 134_217_728;
 
 /// The length of a cast to `BINARY` written without one. A table column
 /// declared that way is `BINARY(8388608)`.

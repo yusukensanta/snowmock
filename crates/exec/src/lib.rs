@@ -16,6 +16,7 @@
 
 mod arith;
 mod cast;
+mod iff;
 mod literal;
 mod now;
 mod sized;
@@ -328,8 +329,11 @@ fn context(
     let mut ctx = SessionContext::new_with_config(config);
     ctx.register_expr_planner(Arc::new(arith::Planner::new()))
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
+    ctx.register_expr_planner(Arc::new(iff::Planner::new()))
+        .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
     for f in now::functions()
         .into_iter()
+        .chain(iff::functions())
         .chain(sized::functions())
         .chain(widen::functions())
     {

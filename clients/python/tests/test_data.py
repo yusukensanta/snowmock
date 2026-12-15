@@ -242,3 +242,27 @@ def test_recursive_ctes_widen_numbers(cur):
     )
     assert [(c.precision, c.scale) for c in cur.description] == [(38, 0)]
     assert cur.fetchall() == [(1,), (2,), (3,)]
+
+
+def test_iff_types_and_evaluates_as_snowflake_does(cur):
+    # Recorded on Snowflake (#150).
+    cur.execute(
+        "select iff(id > 1, 1, 1.5), iff(paid, 'yes', 'no'), iff(id = 2, null, 10 / id), "
+        "iff(id > 0, 'a', 'bcd') from orders order by id"
+    )
+    assert [(c.precision, c.scale) for c in cur.description[:1]] == [(2, 1)]
+    assert [c.is_nullable for c in cur.description] == [False, False, True, False]
+    assert cur.description[3].internal_size == 3
+    assert cur.fetchall() == [
+        (Decimal("1.5"), "yes", Decimal("10.000000"), "a"),
+        (Decimal("1.0"), "no", None, "a"),
+        (Decimal("1.0"), "no", Decimal("3.333333"), "a"),
+    ]
+    for sql, errno, sqlstate in [
+        ("select iff(id, 1, 2) from orders", 1044, "42P13"),
+        ("select iff(true, 1)", 938, "22023"),
+        ("select iff(true, 1, 2, 3)", 939, "22023"),
+    ]:
+        with pytest.raises(DatabaseError) as e:
+            cur.execute(sql)
+        assert (e.value.errno, e.value.sqlstate) == (errno, sqlstate)
