@@ -32,20 +32,19 @@ jobs:
           else
             echo "::notice::main moved on to ${head::7}; the run for that push does the release work"
           fi
+      # The release commit bumps Cargo.lock together with Cargo.toml: the `toml`
+      # extra-file in release-please-config.json sets the version of every lock
+      # entry without a `source`, which are exactly the workspace crates, all on the
+      # workspace version. A separate lock commit pushed after release-please could
+      # be dropped when the release PR was regenerated and then merged (v0.6.0,
+      # v0.10.0; #107). This holds while every crate in the workspace inherits
+      # `version.workspace = true` and no path dependency lives outside it.
       - id: rp
         if: steps.current.outputs.latest == 'true'
         uses: googleapis/release-please-action@5c625bfb5d1ff62eadeeb3772007f7f66fdcf071 # v4
         with:
           config-file: .github/release-please-config.json
           manifest-file: .github/.release-please-manifest.json
-
-  # The release commit bumps Cargo.lock together with Cargo.toml: the `toml`
-  # extra-file in release-please-config.json sets the version of every lock
-  # entry without a `source`, which are exactly the workspace crates, all on the
-  # workspace version. A separate lock commit pushed after release-please could
-  # be dropped when the release PR was regenerated and then merged (v0.6.0,
-  # v0.10.0; #107). This holds while every crate in the workspace inherits
-  # `version.workspace = true` and no path dependency lives outside it.
 
   # Tags created with GITHUB_TOKEN do not trigger other workflows, so the
   # release build is called directly instead of listening for the tag.
