@@ -1,0 +1,41 @@
+# Number literals and arithmetic (fidelity L2)
+
+## How Snowflake does it
+
+A number literal and the result of `+`, `-`, `*`, `/` and `%` on fixed-point numbers are `NUMBER(p,s)`. Snowflake derives `p` and `s` from the operands ([numeric types](https://docs.snowflake.com/en/sql-reference/data-types-numeric), [arithmetic operators](https://docs.snowflake.com/en/sql-reference/operators-arithmetic)). A `FLOAT` operand makes the result `FLOAT`.
+
+Recorded on a trial account (#109, 2026-12-15). Below, `L` is the number of digits before the point (`p - s`), `S` is the result scale, and the result precision is `L + S`, capped at 38 with the scale kept.
+
+- **Literals** take the smallest type that holds their value. Trailing zeros after the point don't count: `1.50` and `0.5` are `NUMBER(2,1)`, `1.0` is `NUMBER(1,0)`, `100.250` is `NUMBER(5,2)` and `1e2` is `NUMBER(3,0)`. An integer literal is `NUMBER(d,0)` for its `d` digits. `NULL` counts as `NUMBER(18,0)` in arithmetic.
+- **`+` and `-`**: `S = max(s1, s2)` and `L = max(L1, L2) + 1`. When the two scales differ, `L` is at least 3: `1.5 + 1` is `NUMBER(4,1)`, and so is `0::NUMBER(1,1) + 0::NUMBER(1,0)`. That floor isn't in the documentation.
+- **`*`**: `S = min(s1 + s2, max(s1, s2, 12))` and `L = L1 + L2`. The product is rounded half away from zero to `S` (`1.123456789 * 1.123456789` is `1.262155156750`).
+- **`/`**: `S = max(s1, min(s1 + 6, 12))` and `L = L1 + s2`. The quotient is rounded half away from zero (`10 / 4` is `2.500000`, `2 / 3` is `0.666667`). Integers divide exactly, never as integers.
+- **`%`**: `S = max(s1, s2)` and `L = max(L1, L2, 2)`. A `NULL` operand doesn't count. The result takes the dividend's sign (`-7 % 3` is `-1`).
+- Division or modulo by zero fails with `100051` / `22012`: `Division by zero`.
+- A product or quotient too large fails with `100046` / `22003`: `Number out of representable range: type FIXED[SB16](38,0){not null}, value 1e+39`. A sum may reach `10^38` (`99999999999999999999999999999999999999 + 1` works).
+- The result is nullable when an operand is.
+
+## How snowmock does it
+
+- `snowmock-sql` (`query.rs`, `number_literal`) writes each number literal in its shortest form while it normalises a query: `1.50` becomes `1.5` and `1e2` becomes `100`. A fraction under one also gets a cast (`CAST(0.5 AS DECIMAL(2,1))`), because the engine leaves out the zero before the point. A number of more than 38 digits becomes a `DOUBLE`.
+- The engine session reads a number with a point as a `DECIMAL` of the digits written (`parse_float_as_decimal`), not as a `DOUBLE`.
+- `snowmock-exec` (`arith.rs`) registers a planner hook (`Planner`, a DataFusion `ExprPlanner`) that sees each binary operator as the engine plans it, with its operands' types known. For `+ - * / %` over two fixed-point operands it works out Snowflake's result type. Fixed-point means `DECIMAL`, an integer or `NULL`. It then plans an engine function (`snowmock_add`, `snowmock_subtract`, `snowmock_multiply`, `snowmock_divide`, `snowmock_modulo`) with that precision and scale as literal arguments. The type therefore stays fixed when the optimizer folds a constant operand.
+- An integer literal operand counts as its digits (`7` is `NUMBER(1,0)`). Any other integer counts as `NUMBER(38,0)`, the type snowmock reports for it.
+- The functions compute on 256-bit integers, round half away from zero, and fail as Snowflake does. Other operands (a `FLOAT`, a date, a string) are left to the engine's own operators.
+
+## Differences
+
+- An integer from a function counts as `NUMBER(38,0)` in arithmetic: `COUNT(*) + 1` is `NUMBER(38,0)`, where Snowflake has `NUMBER(19,0)` (`COUNT(*)` is `NUMBER(18,0)` there).
+- Arithmetic on a string (`'1' + 1`) fails with `000013`. Snowflake converts the string to a number. `TRUE + 1` fails with `000013` too, where Snowflake reports `001044` (#159).
+- When a product overflows at scale 37 (`9.5::NUMBER(38,37) * 9.5::NUMBER(38,37)`), snowmock reports `100046`. Snowflake reports `100038` there.
+- A date minus a date is `NUMBER(38,0)`; Snowflake has `NUMBER(9,0)`.
+- Functions and aggregates keep the engine's result types: `ROUND(1.25, 1)` is `NUMBER(3,1)` (Snowflake `NUMBER(4,1)`), `SUM` of a `NUMBER(10,2)` is `NUMBER(20,2)` (Snowflake `NUMBER(22,2)`), and `AVG` of an `INT` column fails (#152, #160).
+- Column names reprint the expression (`10 / 4` where Snowflake keeps `10/4`, #149).
+
+## Try it
+
+```sql
+SELECT 1.50 + 1, 2 * 3.5, 10 / 4, -7 % 3;  -- 2.5 NUMBER(4,1), 7.0 NUMBER(3,1), 2.500000 NUMBER(8,6), -1
+SELECT 1 / 0;                              -- 100051
+SELECT 99999999999999999999999999999999999999 * 10;  -- 100046
+```

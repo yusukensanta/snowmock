@@ -184,6 +184,30 @@ def test_failed_casts_report_snowflakes_codes(cur, sql, errno, sqlstate):
     assert (e.value.errno, e.value.sqlstate) == (errno, sqlstate)
 
 
+def test_arithmetic_types_and_rounds_as_snowflake_does(cur):
+    # Recorded on Snowflake (#109).
+    cur.execute("select 1 + 1, 1.50 + 1, 2 * 3.5, 10 / 4, 2 / 3 * 3, -7 % 3, 0.5, 1.5::float + 1")
+    assert cur.fetchone() == (
+        2,
+        Decimal("2.5"),
+        Decimal("7.0"),
+        Decimal("2.500000"),
+        Decimal("2.000001"),
+        -1,
+        Decimal("0.5"),
+        2.5,
+    )
+    meta = [(c.precision, c.scale) for c in cur.description[:7]]
+    assert meta == [(2, 0), (4, 1), (3, 1), (8, 6), (8, 6), (2, 0), (2, 1)]
+    for sql, errno, sqlstate in [
+        ("select 1 / 0", 100051, "22012"),
+        ("select 99999999999999999999999999999999999999 * 10", 100046, "22003"),
+    ]:
+        with pytest.raises(DatabaseError) as e:
+            cur.execute(sql)
+        assert (e.value.errno, e.value.sqlstate) == (errno, sqlstate)
+
+
 def test_string_and_binary_casts_keep_their_length(cur):
     # Recorded on Snowflake (#109).
     cur.execute("select 'ab'::varchar(10), 'ab'::varchar, x'4142'::binary(5), '4142'::binary")

@@ -1,0 +1,617 @@
+//! Fixed-point arithmetic (`+ - * / %`) typed and computed as Snowflake does.
+//!
+//! Snowflake gives the result of an operation on two `NUMBER`s a precision
+//! and scale derived from the operands' (`1 + 1` is `NUMBER(2,0)`, `10 / 4`
+//! is `NUMBER(8,6)` holding `2.500000`). The engine's own decimal rules
+//! differ, and it divides integers as integers (`10 / 4` is `2`). So the
+//! planner hands each such operation to [`Planner`], which works out the
+//! Snowflake type and plans an engine function (`snowmock_add` and so on)
+//! that computes the exact value at that type. The precision and scale ride
+//! along as literal arguments, so the result type can't change when the
+//! optimizer folds an operand into a constant.
+//!
+//! Operands count as fixed-point when they are `DECIMAL` (what `NUMBER`
+//! columns and casts are), integers or `NULL`. An integer literal is
+//! `NUMBER(d,0)` for its `d` digits, another integer `NUMBER(38,0)`, `NULL`
+//! `NUMBER(18,0)`. Anything else (a `FLOAT`, a date, a string) is left to the
+//! engine.
+//!
+//! The rules, recorded on Snowflake (#109), with `L` the digits before the
+//! point (`precision - scale`), `S` the result scale and `P = min(38, L + S)`:
+//!
+//! - `+`, `-`: `S = max(s1, s2)`, `L = max(L1, L2) + 1`; when the scales
+//!   differ, `L` is at least 3.
+//! - `*`: `S = min(s1 + s2, max(s1, s2, 12))`, `L = L1 + L2`; the product is
+//!   rounded half away from zero to `S`.
+//! - `/`: `S = max(s1, min(s1 + 6, 12))`, `L = L1 + s2`; the quotient is
+//!   rounded half away from zero to `S`.
+//! - `%`: `S = max(s1, s2)`, `L = max(L1, L2, 2)`; a `NULL` operand doesn't
+//!   count.
+//!
+//! Dividing by zero fails with `100051`; a result too large for the engine's
+//! 128-bit decimals with `100046`.
+
+use std::cmp::{max, min};
+use std::sync::Arc;
+
+use arrow::array::{Array, ArrayRef, AsArray, Decimal128Array, Decimal128Builder};
+use arrow::datatypes::{DataType, Decimal128Type, Field, FieldRef, i256};
+use datafusion::common::{DFSchema, ScalarValue, internal_err};
+use datafusion::error::{DataFusionError, Result};
+use datafusion::logical_expr::expr::ScalarFunction;
+use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawBinaryExpr};
+use datafusion::logical_expr::{
+    ColumnarValue, Expr, ExprSchemable, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF,
+    ScalarUDFImpl, Signature, Volatility, lit,
+};
+use datafusion::sql::sqlparser::ast::BinaryOperator;
+use snowmock_core::SfError;
+
+/// An arithmetic operator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Op {
+    Add,
+    Subtract,
+    Multiply,
+    Divide,
+    Modulo,
+}
+
+impl Op {
+    const ALL: [Op; 5] = [Op::Add, Op::Subtract, Op::Multiply, Op::Divide, Op::Modulo];
+
+    fn of(op: &BinaryOperator) -> Option<Self> {
+        Some(match op {
+            BinaryOperator::Plus => Op::Add,
+            BinaryOperator::Minus => Op::Subtract,
+            BinaryOperator::Multiply => Op::Multiply,
+            BinaryOperator::Divide => Op::Divide,
+            BinaryOperator::Modulo => Op::Modulo,
+            _ => return None,
+        })
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Op::Add => "snowmock_add",
+            Op::Subtract => "snowmock_subtract",
+            Op::Multiply => "snowmock_multiply",
+            Op::Divide => "snowmock_divide",
+            Op::Modulo => "snowmock_modulo",
+        }
+    }
+}
+
+/// A `NUMBER`'s precision and scale.
+type Fixed = (u8, u8);
+
+/// The type `NULL` takes in arithmetic.
+const NULL_TYPE: Fixed = (18, 0);
+
+/// The highest precision.
+const MAX_PRECISION: u8 = 38;
+
+/// The result type of `l op r`, each operand `None` for `NULL`.
+fn result_type(op: Op, l: Option<Fixed>, r: Option<Fixed>) -> Fixed {
+    let (l, r) = if op == Op::Modulo {
+        (l.or(r), r.or(l))
+    } else {
+        (l, r)
+    };
+    let (l, r) = (l.unwrap_or(NULL_TYPE), r.unwrap_or(NULL_TYPE));
+    let lead = |(p, s): Fixed| p.saturating_sub(s);
+    let (lead, scale) = match op {
+        Op::Add | Op::Subtract => {
+            let floor = if l.1 == r.1 { 0 } else { 2 };
+            (max(max(lead(l), lead(r)), floor) + 1, max(l.1, r.1))
+        }
+        Op::Multiply => (lead(l) + lead(r), min(l.1 + r.1, max(max(l.1, r.1), 12))),
+        Op::Divide => (lead(l) + r.1, max(l.1, min(l.1 + 6, 12))),
+        Op::Modulo => (max(max(lead(l), lead(r)), 2), max(l.1, r.1)),
+    };
+    ((lead + scale).clamp(1, MAX_PRECISION), scale)
+}
+
+/// Plans `+ - * / %` over fixed-point operands as the functions of
+/// [`functions`].
+#[derive(Debug)]
+pub(crate) struct Planner {
+    functions: Vec<(Op, Arc<ScalarUDF>)>,
+}
+
+impl Planner {
+    pub(crate) fn new() -> Self {
+        Self {
+            functions: Op::ALL
+                .into_iter()
+                .map(|op| (op, Arc::new(ScalarUDF::from(Arith::new(op)))))
+                .collect(),
+        }
+    }
+}
+
+/// A fixed-point operand.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Operand {
+    Null,
+    Number(Fixed),
+}
+
+impl Operand {
+    fn fixed(self) -> Option<Fixed> {
+        match self {
+            Operand::Null => None,
+            Operand::Number(f) => Some(f),
+        }
+    }
+}
+
+/// The Snowflake type of `expr` in arithmetic; `None` when it isn't
+/// fixed-point (or its type can't be told).
+fn operand(expr: &Expr, schema: &DFSchema) -> Option<Operand> {
+    match expr {
+        Expr::Literal(value, _) => {
+            if let Some(digits) = integer_digits(value) {
+                return Some(Operand::Number((digits, 0)));
+            }
+            if value.is_null() && value.data_type() == DataType::Null {
+                return Some(Operand::Null);
+            }
+        }
+        Expr::Negative(inner) => return operand(inner, schema),
+        _ => {}
+    }
+    match expr.get_type(schema).ok()? {
+        DataType::Decimal128(p, s) => Some(Operand::Number((p, u8::try_from(s).ok()?))),
+        DataType::Int8
+        | DataType::Int16
+        | DataType::Int32
+        | DataType::Int64
+        | DataType::UInt8
+        | DataType::UInt16
+        | DataType::UInt32
+        | DataType::UInt64 => Some(Operand::Number((MAX_PRECISION, 0))),
+        DataType::Null => Some(Operand::Null),
+        _ => None,
+    }
+}
+
+/// The number of digits of an integer literal.
+fn integer_digits(value: &ScalarValue) -> Option<u8> {
+    let v: i128 = match value {
+        ScalarValue::Int8(Some(v)) => (*v).into(),
+        ScalarValue::Int16(Some(v)) => (*v).into(),
+        ScalarValue::Int32(Some(v)) => (*v).into(),
+        ScalarValue::Int64(Some(v)) => (*v).into(),
+        ScalarValue::UInt8(Some(v)) => (*v).into(),
+        ScalarValue::UInt16(Some(v)) => (*v).into(),
+        ScalarValue::UInt32(Some(v)) => (*v).into(),
+        ScalarValue::UInt64(Some(v)) => (*v).into(),
+        _ => return None,
+    };
+    let digits = v.unsigned_abs().checked_ilog10().map_or(1, |d| d + 1);
+    u8::try_from(digits).ok()
+}
+
+impl ExprPlanner for Planner {
+    fn plan_binary_op(
+        &self,
+        expr: RawBinaryExpr,
+        schema: &DFSchema,
+    ) -> Result<PlannerResult<RawBinaryExpr>> {
+        let Some(op) = Op::of(&expr.op) else {
+            return Ok(PlannerResult::Original(expr));
+        };
+        let (Some(l), Some(r)) = (operand(&expr.left, schema), operand(&expr.right, schema)) else {
+            return Ok(PlannerResult::Original(expr));
+        };
+        let Some((_, udf)) = self.functions.iter().find(|(o, _)| *o == op) else {
+            return Ok(PlannerResult::Original(expr));
+        };
+        let (precision, scale) = result_type(op, l.fixed(), r.fixed());
+        Ok(PlannerResult::Planned(Expr::ScalarFunction(
+            ScalarFunction::new_udf(
+                udf.clone(),
+                vec![
+                    expr.left,
+                    expr.right,
+                    lit(i64::from(precision)),
+                    lit(i64::from(scale)),
+                ],
+            ),
+        )))
+    }
+}
+
+/// `snowmock_add(l, r, precision, scale)` and the other operators: `l op r`
+/// as `NUMBER(precision, scale)`.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct Arith {
+    op: Op,
+    signature: Signature,
+}
+
+impl Arith {
+    fn new(op: Op) -> Self {
+        Self {
+            op,
+            signature: Signature::any(4, Volatility::Immutable),
+        }
+    }
+}
+
+/// The precision and scale arguments, which the planner writes as literals.
+fn result_args(precision: Option<&ScalarValue>, scale: Option<&ScalarValue>) -> Result<Fixed> {
+    let digits = |v: Option<&ScalarValue>| match v {
+        Some(ScalarValue::Int64(Some(n))) => u8::try_from(*n).ok(),
+        _ => None,
+    };
+    let (Some(p), Some(s)) = (digits(precision), digits(scale)) else {
+        return internal_err!("arithmetic takes a constant precision and scale");
+    };
+    Ok((p, s))
+}
+
+fn sf(e: SfError) -> DataFusionError {
+    DataFusionError::External(Box::new(e))
+}
+
+impl ScalarUDFImpl for Arith {
+    fn name(&self) -> &str {
+        self.op.name()
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        internal_err!("return_field_from_args is used instead")
+    }
+
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
+        let (p, s) = result_args(
+            args.scalar_arguments.get(2).copied().flatten(),
+            args.scalar_arguments.get(3).copied().flatten(),
+        )?;
+        let nullable = args.arg_fields.iter().take(2).any(|f| f.is_nullable());
+        let scale = i8::try_from(s).map_err(|e| DataFusionError::Internal(e.to_string()))?;
+        Ok(Arc::new(Field::new(
+            self.name(),
+            DataType::Decimal128(p, scale),
+            nullable,
+        )))
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let [l, r, _, _] = args.args.as_slice() else {
+            return internal_err!("{} takes four arguments", self.name());
+        };
+        let DataType::Decimal128(precision, scale) = *args.return_field.data_type() else {
+            return internal_err!("{} returns a decimal", self.name());
+        };
+        let nullable = args.return_field.is_nullable();
+        let scalar = matches!((l, r), (ColumnarValue::Scalar(_), ColumnarValue::Scalar(_)));
+        let rows = if scalar { 1 } else { args.number_rows };
+        let (l, ls) = decimals(&l.to_array(rows)?)?;
+        let (r, rs) = decimals(&r.to_array(rows)?)?;
+        let result = Target {
+            precision,
+            scale: u8::try_from(scale).unwrap_or(0),
+            nullable,
+        };
+        let mut out = Decimal128Builder::with_capacity(rows);
+        for i in 0..rows {
+            if l.is_null(i) || r.is_null(i) {
+                out.append_null();
+            } else {
+                let v = compute(self.op, (l.value(i), ls), (r.value(i), rs), result.scale)
+                    .map_err(|failure| {
+                        sf(result.error(failure, self.op, (l.value(i), ls), (r.value(i), rs)))
+                    })?;
+                out.append_value(v);
+            }
+        }
+        let out: ArrayRef = Arc::new(out.finish().with_precision_and_scale(precision, scale)?);
+        Ok(if scalar {
+            ColumnarValue::Scalar(ScalarValue::try_from_array(&out, 0)?)
+        } else {
+            ColumnarValue::Array(out)
+        })
+    }
+}
+
+/// An operand as decimals and their scale. Integers and `NULL` are scale 0.
+fn decimals(array: &ArrayRef) -> Result<(Decimal128Array, u8)> {
+    let array = match array.data_type() {
+        DataType::Decimal128(..) => array.clone(),
+        _ => arrow::compute::cast(array, &DataType::Decimal128(MAX_PRECISION, 0))?,
+    };
+    let DataType::Decimal128(_, scale) = *array.data_type() else {
+        return internal_err!("arithmetic on {}", array.data_type());
+    };
+    let Ok(scale) = u8::try_from(scale) else {
+        return internal_err!("arithmetic on a negative scale");
+    };
+    Ok((array.as_primitive::<Decimal128Type>().clone(), scale))
+}
+
+/// Why a value couldn't be computed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Failure {
+    DivisionByZero,
+    Overflow,
+}
+
+/// The result type, for error messages.
+struct Target {
+    precision: u8,
+    scale: u8,
+    nullable: bool,
+}
+
+impl Target {
+    fn error(&self, failure: Failure, op: Op, l: (i128, u8), r: (i128, u8)) -> SfError {
+        match failure {
+            Failure::DivisionByZero => SfError::new("100051", "22012", "Division by zero"),
+            Failure::Overflow => SfError::new(
+                "100046",
+                "22003",
+                format!(
+                    "Number out of representable range: type FIXED[SB16]({},{}){{{}}}, value {}",
+                    self.precision,
+                    self.scale,
+                    if self.nullable {
+                        "nullable"
+                    } else {
+                        "not null"
+                    },
+                    general(approximate(op, l, r)),
+                ),
+            ),
+        }
+    }
+}
+
+/// `10^n`.
+fn pow10(n: u8) -> Option<i256> {
+    i256::from_i128(10).checked_pow(u32::from(n))
+}
+
+/// `n / d` rounded half away from zero.
+fn divide_rounded(n: i256, d: i256) -> Option<i256> {
+    let (q, r) = n.checked_div_rem(d)?;
+    let twice = r.wrapping_abs().checked_mul(i256::from_i128(2))?;
+    Some(if twice >= d.wrapping_abs() {
+        q.checked_add(n.signum().checked_mul(d.signum())?)?
+    } else {
+        q
+    })
+}
+
+/// `l op r` at `scale`, each operand an unscaled value and its scale.
+fn compute(op: Op, l: (i128, u8), r: (i128, u8), scale: u8) -> Result<i128, Failure> {
+    let (a, b) = (i256::from_i128(l.0), i256::from_i128(r.0));
+    let up = |v: i256, from: u8| {
+        scale
+            .checked_sub(from)
+            .and_then(pow10)
+            .and_then(|f| v.checked_mul(f))
+    };
+    let exact = match op {
+        Op::Add | Op::Subtract | Op::Modulo => {
+            let (a, b) = (up(a, l.1), up(b, r.1));
+            let (Some(a), Some(b)) = (a, b) else {
+                return Err(Failure::Overflow);
+            };
+            match op {
+                Op::Add => a.checked_add(b),
+                Op::Subtract => a.checked_sub(b),
+                _ if b == i256::ZERO => return Err(Failure::DivisionByZero),
+                _ => a.checked_rem(b),
+            }
+        }
+        Op::Multiply => a.checked_mul(b).and_then(|p| {
+            (l.1 + r.1)
+                .checked_sub(scale)
+                .and_then(pow10)
+                .and_then(|f| divide_rounded(p, f))
+        }),
+        Op::Divide => {
+            if b == i256::ZERO {
+                return Err(Failure::DivisionByZero);
+            }
+            (scale + r.1)
+                .checked_sub(l.1)
+                .and_then(pow10)
+                .and_then(|f| a.checked_mul(f))
+                .and_then(|n| divide_rounded(n, b))
+        }
+    };
+    exact.and_then(i256::to_i128).ok_or(Failure::Overflow)
+}
+
+/// `l op r` as a float, for an overflow message.
+#[allow(clippy::cast_precision_loss)]
+fn approximate(op: Op, l: (i128, u8), r: (i128, u8)) -> f64 {
+    let value = |(v, s): (i128, u8)| v as f64 / 10_f64.powi(i32::from(s));
+    let (a, b) = (value(l), value(r));
+    match op {
+        Op::Add => a + b,
+        Op::Subtract => a - b,
+        Op::Multiply => a * b,
+        Op::Divide => a / b,
+        Op::Modulo => a % b,
+    }
+}
+
+/// `v` as C's `%g` writes it (`1e+39`), as Snowflake's messages show values.
+fn general(v: f64) -> String {
+    let text = format!("{v:.5e}");
+    let Some((mantissa, exponent)) = text.split_once('e') else {
+        return text;
+    };
+    let exponent: i32 = exponent.parse().unwrap_or(0);
+    if (-4..6).contains(&exponent) {
+        let fixed = format!("{v:.*}", usize::try_from(5 - exponent).unwrap_or(0));
+        return if fixed.contains('.') {
+            fixed
+                .trim_end_matches('0')
+                .trim_end_matches('.')
+                .to_string()
+        } else {
+            fixed
+        };
+    }
+    let mantissa = mantissa.trim_end_matches('0').trim_end_matches('.');
+    let sign = if exponent < 0 { '-' } else { '+' };
+    format!("{mantissa}e{sign}{:02}", exponent.unsigned_abs())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn result_types_follow_snowflake() {
+        // (op, left, right, Snowflake's result), recorded on Snowflake (#109).
+        let n = |p, s| Some((p, s));
+        let cases = [
+            (Op::Add, n(1, 0), n(1, 0), (2, 0)),
+            (Op::Add, n(2, 0), n(1, 0), (3, 0)),
+            (Op::Add, n(2, 1), n(1, 0), (4, 1)),
+            (Op::Add, n(1, 0), n(2, 1), (4, 1)),
+            (Op::Add, n(2, 1), n(2, 0), (4, 1)),
+            (Op::Add, n(2, 1), n(3, 0), (5, 1)),
+            (Op::Add, n(3, 1), n(1, 0), (4, 1)),
+            (Op::Add, n(5, 1), n(4, 0), (6, 1)),
+            (Op::Add, n(5, 1), n(5, 0), (7, 1)),
+            (Op::Add, n(3, 2), n(1, 0), (5, 2)),
+            (Op::Add, n(3, 2), n(2, 1), (5, 2)),
+            (Op::Add, n(2, 1), n(2, 1), (3, 1)),
+            (Op::Add, n(1, 1), n(1, 1), (2, 1)),
+            (Op::Add, n(3, 3), n(3, 3), (4, 3)),
+            (Op::Add, n(1, 1), n(1, 0), (4, 1)),
+            (Op::Add, n(2, 2), n(1, 1), (5, 2)),
+            (Op::Add, n(4, 3), n(2, 1), (6, 3)),
+            (Op::Add, n(4, 3), n(3, 0), (7, 3)),
+            (Op::Add, n(6, 5), n(3, 0), (9, 5)),
+            (Op::Add, n(10, 2), n(1, 0), (11, 2)),
+            (Op::Add, n(38, 10), n(10, 2), (38, 10)),
+            (Op::Add, n(36, 35), n(1, 0), (38, 35)),
+            (Op::Add, n(37, 36), n(1, 0), (38, 36)),
+            (Op::Add, n(38, 37), n(1, 0), (38, 37)),
+            (Op::Add, None, None, (19, 0)),
+            (Op::Add, n(1, 0), None, (19, 0)),
+            (Op::Subtract, n(2, 1), n(1, 0), (4, 1)),
+            (Op::Subtract, n(4, 0), n(1, 0), (5, 0)),
+            (Op::Multiply, n(1, 0), n(1, 0), (2, 0)),
+            (Op::Multiply, n(2, 1), n(1, 0), (3, 1)),
+            (Op::Multiply, n(2, 1), n(2, 1), (4, 2)),
+            (Op::Multiply, n(10, 9), n(10, 9), (14, 12)),
+            (Op::Multiply, n(15, 14), n(1, 0), (16, 14)),
+            (Op::Multiply, n(10, 2), n(10, 2), (20, 4)),
+            (Op::Multiply, n(30, 10), n(30, 10), (38, 12)),
+            (Op::Multiply, n(10, 2), n(2, 1), (12, 3)),
+            (Op::Multiply, n(38, 0), n(10, 2), (38, 2)),
+            (Op::Multiply, n(2, 1), n(38, 37), (38, 37)),
+            (Op::Multiply, n(12, 8), n(3, 2), (15, 10)),
+            (Op::Multiply, n(2, 1), None, (20, 1)),
+            (Op::Divide, n(2, 0), n(1, 0), (8, 6)),
+            (Op::Divide, n(1, 0), n(1, 0), (7, 6)),
+            (Op::Divide, n(2, 1), n(1, 0), (8, 7)),
+            (Op::Divide, n(10, 9), n(1, 0), (13, 12)),
+            (Op::Divide, n(1, 0), n(2, 1), (8, 6)),
+            (Op::Divide, n(3, 0), n(3, 2), (11, 6)),
+            (Op::Divide, n(38, 0), n(1, 0), (38, 6)),
+            (Op::Divide, n(38, 10), n(1, 0), (38, 12)),
+            (Op::Divide, n(38, 30), n(1, 0), (38, 30)),
+            (Op::Divide, n(10, 2), n(10, 2), (18, 8)),
+            (Op::Divide, n(10, 2), n(38, 0), (16, 8)),
+            (Op::Divide, n(20, 10), n(20, 10), (32, 12)),
+            (Op::Divide, n(38, 0), n(38, 30), (38, 6)),
+            (Op::Divide, n(7, 6), n(1, 0), (13, 12)),
+            (Op::Divide, None, n(1, 0), (24, 6)),
+            (Op::Modulo, n(1, 0), n(1, 0), (2, 0)),
+            (Op::Modulo, n(5, 0), n(1, 0), (5, 0)),
+            (Op::Modulo, n(1, 0), n(5, 0), (5, 0)),
+            (Op::Modulo, n(2, 1), n(1, 0), (3, 1)),
+            (Op::Modulo, n(1, 1), n(1, 1), (3, 1)),
+            (Op::Modulo, n(3, 3), n(3, 3), (5, 3)),
+            (Op::Modulo, n(3, 2), n(1, 0), (4, 2)),
+            (Op::Modulo, n(4, 3), n(3, 0), (6, 3)),
+            (Op::Modulo, n(10, 2), n(1, 0), (10, 2)),
+            (Op::Modulo, n(36, 35), n(1, 0), (37, 35)),
+            (Op::Modulo, n(38, 1), n(38, 0), (38, 1)),
+            (Op::Modulo, None, n(1, 0), (2, 0)),
+        ];
+        for (op, l, r, want) in cases {
+            assert_eq!(result_type(op, l, r), want, "{op:?} {l:?} {r:?}");
+        }
+    }
+
+    #[test]
+    fn values_round_half_away_from_zero() {
+        let c = |op, l, r, s| compute(op, l, r, s);
+        assert_eq!(c(Op::Divide, (10, 0), (4, 0), 6), Ok(2_500_000));
+        assert_eq!(c(Op::Divide, (2, 0), (3, 0), 6), Ok(666_667));
+        assert_eq!(c(Op::Divide, (-2, 0), (3, 0), 6), Ok(-666_667));
+        assert_eq!(c(Op::Divide, (-5, 0), (10_000_000, 0), 6), Ok(-1));
+        assert_eq!(c(Op::Divide, (15, 1), (3, 0), 7), Ok(5_000_000));
+        assert_eq!(c(Op::Divide, (333_333, 6), (3, 0), 12), Ok(111_111_000_000));
+        assert_eq!(
+            c(Op::Divide, (1, 0), (0, 0), 6),
+            Err(Failure::DivisionByZero)
+        );
+        assert_eq!(
+            c(Op::Multiply, (1_123_456_789, 9), (1_123_456_789, 9), 12),
+            Ok(1_262_155_156_750)
+        );
+        assert_eq!(c(Op::Multiply, (-5, 1), (1, 0), 1), Ok(-5));
+        assert_eq!(c(Op::Add, (15, 1), (1, 0), 1), Ok(25));
+        assert_eq!(c(Op::Subtract, (15, 1), (1, 0), 1), Ok(5));
+        assert_eq!(c(Op::Modulo, (-7, 0), (3, 0), 0), Ok(-1));
+        assert_eq!(c(Op::Modulo, (7, 0), (-3, 0), 0), Ok(1));
+        assert_eq!(c(Op::Modulo, (123_456, 3), (1, 0), 3), Ok(456));
+        assert_eq!(
+            c(Op::Modulo, (7, 0), (0, 0), 0),
+            Err(Failure::DivisionByZero)
+        );
+        let big = 10_i128.pow(38) - 1;
+        assert_eq!(c(Op::Add, (big, 0), (1, 0), 0), Ok(10_i128.pow(38)));
+        assert_eq!(
+            c(Op::Multiply, (big, 0), (10, 0), 0),
+            Err(Failure::Overflow)
+        );
+        // 1.5 * 1.5 at scale 37: the product needs more than 128 bits
+        // before it is scaled back.
+        let one_and_a_half = 15 * 10_i128.pow(36);
+        assert_eq!(
+            c(Op::Multiply, (one_and_a_half, 37), (one_and_a_half, 37), 37),
+            Ok(225 * 10_i128.pow(35))
+        );
+    }
+
+    #[test]
+    fn overflow_values_print_as_snowflake_does() {
+        assert_eq!(general(1e39), "1e+39");
+        assert_eq!(general(9.025e38), "9.025e+38");
+        assert_eq!(general(-1.5e40), "-1.5e+40");
+        assert_eq!(general(123_456.0), "123456");
+        assert_eq!(general(1.5), "1.5");
+    }
+
+    #[test]
+    fn literals_have_their_digits() {
+        assert_eq!(integer_digits(&ScalarValue::Int64(Some(0))), Some(1));
+        assert_eq!(integer_digits(&ScalarValue::Int64(Some(-7))), Some(1));
+        assert_eq!(integer_digits(&ScalarValue::Int64(Some(999))), Some(3));
+        assert_eq!(integer_digits(&ScalarValue::Int64(Some(1000))), Some(4));
+        assert_eq!(
+            integer_digits(&ScalarValue::UInt64(Some(u64::MAX))),
+            Some(20)
+        );
+        assert_eq!(integer_digits(&ScalarValue::Int64(None)), None);
+    }
+}

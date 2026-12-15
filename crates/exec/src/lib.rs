@@ -14,6 +14,7 @@
 //! for each job over a channel; that works from any thread without nesting
 //! runtimes. Callers in async code should call it from a blocking task.
 
+mod arith;
 mod cast;
 mod now;
 mod sized;
@@ -32,6 +33,7 @@ use arrow::datatypes::{
 use datafusion::catalog::{MemoryCatalogProvider, MemorySchemaProvider};
 use datafusion::common::{DFSchema, ScalarValue};
 use datafusion::error::DataFusionError;
+use datafusion::execution::FunctionRegistry as _;
 use datafusion::logical_expr::ColumnarValue;
 use datafusion::prelude::{SessionConfig, SessionContext};
 use snowmock_catalog::PartitionMeta;
@@ -319,8 +321,11 @@ fn context(
 ) -> SfResult<SessionContext> {
     let config = SessionConfig::new()
         .set_bool("datafusion.sql_parser.enable_ident_normalization", false)
-        .set_str("datafusion.sql_parser.dialect", "snowflake");
-    let ctx = SessionContext::new_with_config(config);
+        .set_str("datafusion.sql_parser.dialect", "snowflake")
+        .set_bool("datafusion.sql_parser.parse_float_as_decimal", true);
+    let mut ctx = SessionContext::new_with_config(config);
+    ctx.register_expr_planner(Arc::new(arith::Planner::new()))
+        .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
     for f in now::functions().into_iter().chain(sized::functions()) {
         ctx.register_udf(f);
     }

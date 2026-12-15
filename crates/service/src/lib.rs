@@ -1043,6 +1043,91 @@ mod tests {
     }
 
     #[test]
+    fn arithmetic_types_and_rounds_as_snowflake_does() {
+        // Recorded on Snowflake (#109).
+        let svc = service();
+        let token = login(&svc).session_token;
+        for sql in [
+            "create database d",
+            "create table t (a int not null, b number(10,2), c number(38,10), f float, i int)",
+            "insert into t values (7, 2.50, 1.1234567890, 1.5, 2)",
+        ] {
+            run(&svc, &token, sql);
+        }
+        let num = |unscaled, scale| Value::Number { unscaled, scale };
+        let out = run(
+            &svc,
+            &token,
+            "select 1 + 1, 1.50 + 1, 2 * 3.5, 10 / 4, 2 / 3 * 3, -7 % 3, 1.123456789 * 1.123456789, \
+             0.5, a / 3, b / i, c * c, a * b, b % 2, f + a, 1 + null from t",
+        );
+        assert_eq!(
+            out.rows[0],
+            [
+                num(2, 0),
+                num(25, 1),
+                num(70, 1),
+                num(2_500_000, 6),
+                num(2_000_001, 6),
+                num(-1, 0),
+                num(1_262_155_156_750, 12),
+                num(5, 1),
+                num(2_333_333, 6),
+                num(125_000_000, 8),
+                num(1_262_155_156_750, 12),
+                num(1750, 2),
+                num(50, 2),
+                Value::Float(8.5),
+                Value::Null,
+            ]
+        );
+        let types: Vec<(String, bool)> = out
+            .columns
+            .iter()
+            .map(|c| (c.ty.to_string(), c.nullable))
+            .collect();
+        let t = |ty: &str, nullable| (ty.to_string(), nullable);
+        assert_eq!(
+            types,
+            [
+                t("NUMBER(2,0)", false),
+                t("NUMBER(4,1)", false),
+                t("NUMBER(3,1)", false),
+                t("NUMBER(8,6)", false),
+                t("NUMBER(8,6)", false),
+                t("NUMBER(2,0)", false),
+                t("NUMBER(14,12)", false),
+                t("NUMBER(2,1)", false),
+                t("NUMBER(38,6)", false),
+                t("NUMBER(16,8)", true),
+                t("NUMBER(38,12)", true),
+                t("NUMBER(38,2)", true),
+                t("NUMBER(10,2)", true),
+                t("FLOAT", true),
+                t("NUMBER(19,0)", true),
+            ]
+        );
+        let code = |sql: &str| {
+            let e = svc.execute(&token, sql).unwrap_err().error;
+            (e.code, e.sqlstate, e.message)
+        };
+        assert_eq!(
+            code("select a / (i - 2) from t"),
+            ("100051".into(), "22012".into(), "Division by zero".into())
+        );
+        assert_eq!(code("select 7 % 0").0, "100051");
+        assert_eq!(
+            code("select 99999999999999999999999999999999999999 * 10"),
+            (
+                "100046".into(),
+                "22003".into(),
+                "Number out of representable range: type FIXED[SB16](38,0){not null}, value 1e+39"
+                    .into()
+            )
+        );
+    }
+
+    #[test]
     fn string_and_binary_casts_keep_their_length() {
         // Recorded on Snowflake (#109).
         let svc = service();
