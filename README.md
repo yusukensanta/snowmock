@@ -9,6 +9,7 @@ A local Snowflake emulator written in Rust: run unmodified Snowflake clients wit
 - **Test without an account or credits.** Point the official Node.js, Python or Go driver, the Snowflake CLI, or the Terraform provider at `localhost`.
 - **Learn the internals.** snowmock copies Snowflake's three layers: cloud services (metadata, planning, policies), compute (virtual warehouses) and storage (immutable micro-partitions). Time Travel, zero-copy clone, streams and pruning fall out of the same storage design, and each feature ships with a note on how Snowflake does it.
 - **Measured fidelity.** Every Snowflake command has a level (L0–L3) in `registry/features.yaml`; L3 means verified against real Snowflake.
+- **Known differences are written down.** [docs/compatibility.md](docs/compatibility.md) lists what doesn't match Snowflake yet and what recordings from a real account showed.
 
 ## Quick start
 

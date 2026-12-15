@@ -26,6 +26,7 @@ A local Snowflake emulator in Rust with two purposes: let unmodified Snowflake c
 2. Write the failing test first: snapshot test, unit test, or conformance case (`clients/conformance/cases/`) for behaviour that must match Snowflake.
 3. Implement.
 4. Update the registry level and the internals note when behaviour changes (L2+ needs a note; L3 needs conformance cases).
+   When a change adds, removes or fixes a difference from Snowflake, update the note's **Differences** section and `docs/compatibility.md` too.
 5. Run before pushing:
    - `cargo fmt --all`
    - `cargo clippy --workspace --all-targets --all-features -- -D warnings`
@@ -44,5 +45,6 @@ A local Snowflake emulator in Rust with two purposes: let unmodified Snowflake c
 ## Where things are
 
 - Design document: linked from README; crate responsibilities are in each crate's `lib.rs` doc comment.
+- `docs/compatibility.md`: known differences from Snowflake and recorded findings, summarising the internals notes.
 - `docs/adr/`: architecture decisions. Add one for any decision that would surprise a newcomer.
 - `docker/`: Dockerfile with `WITH_*` build-arg toggles, `docker-bake.hcl` variants.
