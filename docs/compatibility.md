@@ -96,6 +96,7 @@ These recorded behaviours are easy to get wrong, so each is listed here with the
   - Any boolean that isn't `true` is stored as `false`.
   - A malformed number is dropped without an error, and the login still succeeds.
 - **Duplicate result names** are allowed (`select 7, 7`, `select 1 as a, 2 as a`), and drivers see both columns (#139, #142). snowmock still fails when a wildcard repeats a name (`select *, a from t`, #142).
+- **Computed column names** come from the item's text as written, upper-cased, including string literals and quoted identifiers inside it (`'x'||"b"` is named `'X'||"B"`, `'straße'` is `'STRASSE'`). Comments inside an item are kept, and a name stops at 255 characters. `(a)` is named `A` (#149).
 - **Qualified wildcards**: `t.*`, `schema.t.*` and `t.* EXCLUDE …` follow the same identifier rules as other names (#143).
 - **`SHOW EVENT ROUTING TABLES`** takes no `IN` clause and fails with a `TOK_IN` error (#115).
 - **`DESCRIBE USER`** columns are `property`, `value`, `default` and `description`. That matches the docs' example, not their Output section.

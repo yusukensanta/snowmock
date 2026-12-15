@@ -34,7 +34,6 @@ Recorded on a trial account (#109, 2026-12-15). Below, `L` is the number of digi
 - A date minus a date is `NUMBER(38,0)`; Snowflake has `NUMBER(9,0)`.
 - Functions and aggregates keep the engine's result types: `ROUND(1.25, 1)` is `NUMBER(3,1)` (Snowflake `NUMBER(4,1)`), `SUM` of a `NUMBER(10,2)` is `NUMBER(20,2)` (Snowflake `NUMBER(22,2)`), and `AVG` of an `INT` column fails (#152, #160).
 - `UNION` columns, and recursive CTE columns' nullability and string lengths, keep the engine's types: `select 1 union all select 1.5` is `NUMBER(21,1)` where Snowflake has `NUMBER(2,1)` (#165).
-- Column names reprint the expression (`10 / 4` where Snowflake keeps `10/4`, #149).
 
 ## Try it
 

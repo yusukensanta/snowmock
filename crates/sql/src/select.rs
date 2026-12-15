@@ -9,9 +9,11 @@ use sqlparser::ast::{
 };
 use sqlparser::tokenizer::Location;
 
+use crate::source::{Source, computed_name};
 use crate::{Compiled, ConstExpr, ConstItem, ContextFunction, not_supported};
 
-pub(crate) fn compile_query(query: &Query) -> SfResult<Compiled> {
+/// Compiles `query`, parsed from `sql`, when it needs no engine.
+pub(crate) fn compile_query(query: &Query, sql: &str) -> SfResult<Compiled> {
     let SetExpr::Select(select) = query.body.as_ref() else {
         return Err(not_supported(query));
     };
@@ -22,10 +24,19 @@ pub(crate) fn compile_query(query: &Query) -> SfResult<Compiled> {
     {
         return Err(not_supported(query));
     }
+    let texts = if select
+        .projection
+        .iter()
+        .any(|item| matches!(item, SelectItem::UnnamedExpr(_)))
+    {
+        Source::new(sql).and_then(|source| source.items(select))
+    } else {
+        None
+    };
     let mut items = Vec::with_capacity(select.projection.len());
     // `?` placeholders are numbered by position; `:n` names its own position.
     let mut positions = Positions::new();
-    for item in &select.projection {
+    for (i, item) in select.projection.iter().enumerate() {
         let (expr, alias) = match item {
             SelectItem::UnnamedExpr(expr) => (expr, None),
             SelectItem::ExprWithAlias { expr, alias } => (expr, Some(alias)),
@@ -35,9 +46,12 @@ pub(crate) fn compile_query(query: &Query) -> SfResult<Compiled> {
         let name = match alias {
             // Aliases follow identifier rules: `as x` -> X, `as "x"` -> x.
             Some(alias) => Ident::normalize(&alias.to_string()).as_str().to_string(),
-            // Without an alias, Snowflake names the column after the expression
+            // Without an alias, Snowflake names the column after the item's
             // text, upper-cased: `select 1` -> 1, `current_role()` -> CURRENT_ROLE().
-            None => expr.to_string().to_uppercase(),
+            None => match texts.as_ref().and_then(|t| t.get(i)) {
+                Some(text) => computed_name(text),
+                None => computed_name(&expr.to_string()),
+            },
         };
         items.push(ConstItem {
             name,
