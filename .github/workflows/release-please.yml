@@ -11,19 +11,12 @@ permissions:
 concurrency:
   group: release-please
 
-env:
-  # setup-rust-toolchain v2 denies cargo and rustc warnings by default. CI (ci.yml)
-  # keeps that; here a harmless warning (a new toolchain's lint, say) must not
-  # block a release or a scheduled job, so warnings only warn.
-  CARGO_BUILD_WARNINGS: warn
-
 jobs:
   release-please:
     runs-on: ubuntu-24.04
     outputs:
       release_created: ${{ steps.rp.outputs.release_created }}
       tag_name: ${{ steps.rp.outputs.tag_name }}
-      pr: ${{ steps.rp.outputs.pr }}
     steps:
       # A newer push to main queues its own run (concurrency group above). If
       # main has already moved past this run's commit, leave the work to that
@@ -46,28 +39,13 @@ jobs:
           config-file: .github/release-please-config.json
           manifest-file: .github/.release-please-manifest.json
 
-  # release-please bumps the version in Cargo.toml but not Cargo.lock; refresh the
-  # lock file on the release PR so main stays consistent. The release build does
-  # not depend on this (release.yml syncs the lock itself): merging the PR
-  # before this job pushes loses the update, which broke v0.6.0's build.
-  lockfile:
-    needs: release-please
-    if: needs.release-please.outputs.pr
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with: { ref: '${{ fromJSON(needs.release-please.outputs.pr).headBranchName }}' }
-      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2
-        with: { cache: false }
-      - name: Update workspace versions in Cargo.lock
-        run: |
-          cargo update --workspace
-          if ! git diff --quiet Cargo.lock; then
-            git config user.name "github-actions[bot]"
-            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git commit -am "chore: update Cargo.lock for release"
-            git push
-          fi
+  # The release commit bumps Cargo.lock together with Cargo.toml: the `toml`
+  # extra-file in release-please-config.json sets the version of every lock
+  # entry without a `source`, which are exactly the workspace crates, all on the
+  # workspace version. A separate lock commit pushed after release-please could
+  # be dropped when the release PR was regenerated and then merged (v0.6.0,
+  # v0.10.0; #107). This holds while every crate in the workspace inherits
+  # `version.workspace = true` and no path dependency lives outside it.
 
   # Tags created with GITHUB_TOKEN do not trigger other workflows, so the
   # release build is called directly instead of listening for the tag.
