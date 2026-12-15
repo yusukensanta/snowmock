@@ -377,7 +377,7 @@
 - { id: 'fn.current_statement', kind: function, name: 'CURRENT_STATEMENT', docs: 'https://docs.snowflake.com/en/sql-reference/functions/current_statement', level: L0, crate: null }
 - { id: 'fn.current_task_graphs', kind: function, name: 'CURRENT_TASK_GRAPHS', docs: 'https://docs.snowflake.com/en/sql-reference/functions/current_task_graphs', level: L0, crate: null }
 - { id: 'fn.current_time', kind: function, name: 'CURRENT_TIME', docs: 'https://docs.snowflake.com/en/sql-reference/functions/current_time', level: L0, crate: null }
-- { id: 'fn.current_timestamp', kind: function, name: 'CURRENT_TIMESTAMP', docs: 'https://docs.snowflake.com/en/sql-reference/functions/current_timestamp', level: L0, crate: null }
+- { id: 'fn.current_timestamp', kind: function, name: 'CURRENT_TIMESTAMP', docs: 'https://docs.snowflake.com/en/sql-reference/functions/current_timestamp', level: L2, crate: snowmock-exec, internals_note: docs/internals/parameters.md }
 - { id: 'fn.current_transaction', kind: function, name: 'CURRENT_TRANSACTION', docs: 'https://docs.snowflake.com/en/sql-reference/functions/current_transaction', level: L0, crate: null }
 - { id: 'fn.data_agent_run_snowflake_cortex', kind: function, name: 'DATA_AGENT_RUN (SNOWFLAKE.CORTEX)', docs: 'https://docs.snowflake.com/en/sql-reference/functions/data_agent_run-snowflake-cortex', level: L0, crate: null }
 - { id: 'fn.data_metric_function_expectations', kind: function, name: 'DATA_METRIC_FUNCTION_EXPECTATIONS', docs: 'https://docs.snowflake.com/en/sql-reference/functions/data_metric_function_expectations', level: L0, crate: null }
@@ -815,7 +815,7 @@
 - { id: 'fn.get_table_version_refs', kind: function, name: 'GET_TABLE_VERSION_REFS', docs: 'https://docs.snowflake.com/en/sql-reference/functions/get_table_version_refs', level: L0, crate: null }
 - { id: 'fn.get_table_versions', kind: function, name: 'GET_TABLE_VERSIONS', docs: 'https://docs.snowflake.com/en/sql-reference/functions/get_table_versions', level: L0, crate: null }
 - { id: 'fn.getbit', kind: function, name: 'GETBIT', docs: 'https://docs.snowflake.com/en/sql-reference/functions/getbit', level: L0, crate: null }
-- { id: 'fn.getdate', kind: function, name: 'GETDATE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/getdate', level: L0, crate: null }
+- { id: 'fn.getdate', kind: function, name: 'GETDATE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/getdate', level: L2, crate: snowmock-exec, internals_note: docs/internals/parameters.md }
 - { id: 'fn.getvariable', kind: function, name: 'GETVARIABLE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/getvariable', level: L0, crate: null }
 - { id: 'fn.greatest', kind: function, name: 'GREATEST', docs: 'https://docs.snowflake.com/en/sql-reference/functions/greatest', level: L0, crate: null }
 - { id: 'fn.greatest_ignore_nulls', kind: function, name: 'GREATEST_IGNORE_NULLS', docs: 'https://docs.snowflake.com/en/sql-reference/functions/greatest_ignore_nulls', level: L0, crate: null }
@@ -933,7 +933,7 @@
 - { id: 'fn.listing_refresh_history', kind: function, name: 'LISTING_REFRESH_HISTORY', docs: 'https://docs.snowflake.com/en/sql-reference/functions/listing_refresh_history', level: L0, crate: null }
 - { id: 'fn.ln', kind: function, name: 'LN', docs: 'https://docs.snowflake.com/en/sql-reference/functions/ln', level: L0, crate: null }
 - { id: 'fn.localtime', kind: function, name: 'LOCALTIME', docs: 'https://docs.snowflake.com/en/sql-reference/functions/localtime', level: L0, crate: null }
-- { id: 'fn.localtimestamp', kind: function, name: 'LOCALTIMESTAMP', docs: 'https://docs.snowflake.com/en/sql-reference/functions/localtimestamp', level: L0, crate: null }
+- { id: 'fn.localtimestamp', kind: function, name: 'LOCALTIMESTAMP', docs: 'https://docs.snowflake.com/en/sql-reference/functions/localtimestamp', level: L2, crate: snowmock-exec, internals_note: docs/internals/parameters.md }
 - { id: 'fn.log', kind: function, name: 'LOG', docs: 'https://docs.snowflake.com/en/sql-reference/functions/log', level: L0, crate: null }
 - { id: 'fn.login_history', kind: function, name: 'LOGIN_HISTORY , LOGIN_HISTORY_BY_USER', docs: 'https://docs.snowflake.com/en/sql-reference/functions/login_history', level: L0, crate: null }
 - { id: 'fn.lower', kind: function, name: 'LOWER', docs: 'https://docs.snowflake.com/en/sql-reference/functions/lower', level: L0, crate: null }
@@ -1179,7 +1179,7 @@
 - { id: 'fn.sys_context_snowflake_organization_sharing', kind: function, name: 'SYS_CONTEXT (SNOWFLAKE$ORGANIZATION_SHARING namespace)', docs: 'https://docs.snowflake.com/en/sql-reference/functions/sys_context_snowflake_organization_sharing', level: L0, crate: null }
 - { id: 'fn.sys_context_snowflake_session', kind: function, name: 'SYS_CONTEXT (SNOWFLAKE$SESSION namespace)', docs: 'https://docs.snowflake.com/en/sql-reference/functions/sys_context_snowflake_session', level: L0, crate: null }
 - { id: 'fn.sys_context_snowflake_session_attributes', kind: function, name: 'SYS_CONTEXT (SNOWFLAKE$SESSION_ATTRIBUTES namespace)', docs: 'https://docs.snowflake.com/en/sql-reference/functions/sys_context_snowflake_session_attributes', level: L0, crate: null }
-- { id: 'fn.sysdate', kind: function, name: 'SYSDATE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/sysdate', level: L0, crate: null }
+- { id: 'fn.sysdate', kind: function, name: 'SYSDATE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/sysdate', level: L2, crate: snowmock-exec, internals_note: docs/internals/parameters.md }
 - { id: 'fn.system_abort_session', kind: function, name: 'SYSTEM$ABORT_SESSION', docs: 'https://docs.snowflake.com/en/sql-reference/functions/system_abort_session', level: L0, crate: null }
 - { id: 'fn.system_abort_transaction', kind: function, name: 'SYSTEM$ABORT_TRANSACTION', docs: 'https://docs.snowflake.com/en/sql-reference/functions/system_abort_transaction', level: L0, crate: null }
 - { id: 'fn.system_activate_cmk_info', kind: function, name: 'SYSTEM$ACTIVATE_CMK_INFO', docs: 'https://docs.snowflake.com/en/sql-reference/functions/system_activate_cmk_info', level: L0, crate: null }
@@ -1471,7 +1471,7 @@
 - { id: 'fn.system_zerocopy_connector_list_shares', kind: function, name: 'SYSTEM$ZEROCOPY_CONNECTOR_LIST_SHARES', docs: 'https://docs.snowflake.com/en/sql-reference/functions/system_zerocopy_connector_list_shares', level: L0, crate: null }
 - { id: 'fn.system_zerocopy_refresh_semantic_view', kind: function, name: 'SYSTEM$ZEROCOPY_REFRESH_SEMANTIC_VIEW', docs: 'https://docs.snowflake.com/en/sql-reference/functions/system_zerocopy_refresh_semantic_view', level: L0, crate: null }
 - { id: 'fn.system_zerocopy_swap_imported_db_with_cld', kind: function, name: 'SYSTEM$ZEROCOPY_SWAP_IMPORTED_DB_WITH_CLD', docs: 'https://docs.snowflake.com/en/sql-reference/functions/system_zerocopy_swap_imported_db_with_cld', level: L0, crate: null }
-- { id: 'fn.systimestamp', kind: function, name: 'SYSTIMESTAMP', docs: 'https://docs.snowflake.com/en/sql-reference/functions/systimestamp', level: L0, crate: null }
+- { id: 'fn.systimestamp', kind: function, name: 'SYSTIMESTAMP', docs: 'https://docs.snowflake.com/en/sql-reference/functions/systimestamp', level: L2, crate: snowmock-exec, internals_note: docs/internals/parameters.md }
 - { id: 'fn.tag_references', kind: function, name: 'TAG_REFERENCES', docs: 'https://docs.snowflake.com/en/sql-reference/functions/tag_references', level: L0, crate: null }
 - { id: 'fn.tag_references_all_columns', kind: function, name: 'TAG_REFERENCES_ALL_COLUMNS', docs: 'https://docs.snowflake.com/en/sql-reference/functions/tag_references_all_columns', level: L0, crate: null }
 - { id: 'fn.tag_references_with_lineage', kind: function, name: 'TAG_REFERENCES_WITH_LINEAGE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/tag_references_with_lineage', level: L0, crate: null }

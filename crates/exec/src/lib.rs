@@ -14,6 +14,7 @@
 //! for each job over a channel; that works from any thread without nesting
 //! runtimes. Callers in async code should call it from a blocking task.
 
+mod now;
 mod table;
 
 use std::sync::{Arc, Mutex, mpsc};
@@ -27,10 +28,7 @@ use arrow::datatypes::{
     TimestampSecondType, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
 };
 use datafusion::catalog::{MemoryCatalogProvider, MemorySchemaProvider};
-use datafusion::common::config::ConfigOptions;
 use datafusion::error::DataFusionError;
-use datafusion::functions::datetime::now::NowFunc;
-use datafusion::logical_expr::ScalarUDF;
 use datafusion::prelude::{SessionConfig, SessionContext};
 use snowmock_catalog::PartitionMeta;
 use snowmock_core::{SfError, SfResult, SfType, Value};
@@ -280,7 +278,9 @@ fn context(
         .set_bool("datafusion.sql_parser.enable_ident_normalization", false)
         .set_str("datafusion.sql_parser.dialect", "snowflake");
     let ctx = SessionContext::new_with_config(config);
-    ctx.register_udf(current_timestamp()?);
+    for f in now::functions() {
+        ctx.register_udf(f);
+    }
     for t in tables {
         let table = SnowTable::new(
             table_schema(&t.columns)?,
@@ -310,22 +310,6 @@ fn context(
     Ok(ctx)
 }
 
-/// `CURRENT_TIMESTAMP` (and the engine's `now()`), as Snowflake types it: an
-/// instant, `TIMESTAMP_LTZ`. The engine's own `now()` is zone-less (it reads
-/// the session time zone, which is unset), so it would come out
-/// `TIMESTAMP_NTZ`. Only this function gets a zone: setting the session time
-/// zone would also zone `to_timestamp` and friends, which Snowflake leaves
-/// `TIMESTAMP_NTZ`. UTC matches how `TIMESTAMP_LTZ` columns are stored.
-fn current_timestamp() -> SfResult<ScalarUDF> {
-    let mut options = ConfigOptions::default();
-    options.execution.time_zone = Some(
-        "UTC"
-            .parse()
-            .map_err(|e| SfError::internal(format!("engine time zone: {e}")))?,
-    );
-    Ok(NowFunc::new_with_config(&options).into())
-}
-
 async fn collect(ctx: &SessionContext, sql: &str) -> SfResult<(SchemaRef, Vec<RecordBatch>)> {
     let df = ctx.sql(sql).await.map_err(|e| engine_error(&e))?;
     let schema: SchemaRef = Arc::new(df.schema().as_arrow().clone());
@@ -335,6 +319,9 @@ async fn collect(ctx: &SessionContext, sql: &str) -> SfResult<(SchemaRef, Vec<Re
 
 /// Maps engine errors to Snowflake's where there is a clear equivalent.
 fn engine_error(e: &DataFusionError) -> SfError {
+    if let Some(sf) = now::sf_cause(e) {
+        return sf.clone();
+    }
     let text = e.to_string();
     if let Some(rest) = text.split("No field named ").nth(1) {
         let name = rest
@@ -404,7 +391,10 @@ fn columns(schema: &Schema, tables: &[TableInput]) -> SfResult<Vec<(String, SfTy
                 .map(|c| c.ty);
             Ok((
                 name.to_string(),
-                declared.map_or_else(|| sf_type_of(f.data_type()), Ok)?,
+                declared.map_or_else(
+                    || sf_type_of(f.data_type()).map(|t| now::with_scale(t, f)),
+                    Ok,
+                )?,
             ))
         })
         .collect()
@@ -879,6 +869,87 @@ mod tests {
             res.rows[0]
         );
         assert_eq!(res.rows[0][0], res.rows[0][1], "one instant per statement");
+    }
+
+    #[test]
+    fn current_time_functions_have_snowflake_types() {
+        let engine = Engine::new(PartitionStore::in_memory());
+        let res = engine
+            .query(
+                r#"SELECT current_timestamp(3) AS "A", current_timestamp(0) AS "B", localtimestamp() AS "C", LOCALTIMESTAMP AS "D", localtimestamp(2) AS "E", getdate() AS "F", systimestamp() AS "G", sysdate() AS "H", current_timestamp(9.0) AS "I", current_timestamp(-0) AS "J""#,
+                vec![],
+            )
+            .unwrap();
+        let ltz = |scale| SfType::TimestampLtz { scale };
+        let types: Vec<_> = res.columns.iter().map(|(_, t)| *t).collect();
+        assert_eq!(
+            types,
+            [
+                ltz(3),
+                ltz(0),
+                ltz(9),
+                ltz(9),
+                ltz(2),
+                ltz(9),
+                ltz(9),
+                SfType::TimestampNtz { scale: 9 },
+                ltz(9),
+                ltz(0),
+            ]
+        );
+        let row = &res.rows[0];
+        // The precision is the type's: the value is the statement's instant.
+        assert!(row[..7].iter().all(|v| *v == row[0]), "{row:?}");
+        let (Value::TimestampLtz(instant), Value::TimestampNtz(wall)) = (&row[0], &row[7]) else {
+            panic!("{row:?}");
+        };
+        assert_eq!(
+            instant, wall,
+            "SYSDATE is the same instant as UTC wall time"
+        );
+        let described = engine.describe(
+            r#"SELECT current_timestamp(3) AS "A" FROM (SELECT 1) AS "X""#,
+            vec![],
+        );
+        assert_eq!(described.unwrap(), [("A".to_string(), ltz(3))]);
+    }
+
+    #[test]
+    fn current_time_functions_reject_bad_arguments() {
+        let engine = Engine::new(PartitionStore::in_memory());
+        let code = |sql: &str| {
+            engine
+                .query(&format!(r#"SELECT {sql} AS "A""#), vec![])
+                .unwrap_err()
+        };
+        for (sql, expected, sqlstate) in [
+            ("current_timestamp(10)", "001813", "42601"),
+            ("current_timestamp(-1)", "001813", "42601"),
+            ("localtimestamp(10)", "001813", "42601"),
+            ("current_timestamp(1+2)", "001046", "22023"),
+            ("current_timestamp('3')", "001046", "22023"),
+            ("current_timestamp(3.5)", "001046", "22023"),
+            ("current_timestamp(null)", "001046", "22023"),
+            ("current_timestamp(3, 4)", "000939", "22023"),
+            ("getdate(3)", "000939", "22023"),
+            ("systimestamp(1)", "000939", "22023"),
+            ("sysdate(3)", "000939", "22023"),
+        ] {
+            let err = code(sql);
+            assert_eq!(
+                (err.code.as_str(), err.sqlstate.as_str()),
+                (expected, sqlstate),
+                "{sql}: {err:?}"
+            );
+        }
+        let err = code("current_timestamp(10)");
+        assert!(
+            err.message
+                .ends_with("Invalid timestamp scale: 10. Must be between 0 and 9."),
+            "{err:?}"
+        );
+        let err = code("localtimestamp(1+1)");
+        assert!(err.message.contains("'CURRENT_TIMESTAMP'"), "{err:?}");
     }
 
     #[test]
