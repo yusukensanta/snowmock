@@ -17,6 +17,7 @@
 mod arith;
 mod cast;
 mod iff;
+mod int_args;
 mod literal;
 mod now;
 mod sized;
@@ -38,6 +39,7 @@ use datafusion::catalog::{MemoryCatalogProvider, MemorySchemaProvider};
 use datafusion::common::{DFSchema, ScalarValue};
 use datafusion::error::DataFusionError;
 use datafusion::execution::FunctionRegistry as _;
+use datafusion::execution::SessionStateBuilder;
 use datafusion::logical_expr::ColumnarValue;
 use datafusion::logical_expr::simplify::SimplifyContext;
 use datafusion::optimizer::simplify_expressions::ExprSimplifier;
@@ -374,7 +376,14 @@ fn context(
     let start = temporal_conversions::timestamp_us_to_datetime(start.as_micros())
         .ok_or_else(|| SfError::internal(format!("clock time out of range: {start:?}")))?
         .and_utc();
-    let mut ctx = SessionContext::new_with_config(config);
+    // The integer-argument planner comes before the engine's own, which plan
+    // `SUBSTR` without asking the others.
+    let state = SessionStateBuilder::new()
+        .with_config(config)
+        .with_expr_planners(vec![Arc::new(int_args::Planner::new())])
+        .with_default_features()
+        .build();
+    let mut ctx = SessionContext::new_with_state(state);
     // Column fills are planned with this state, statements with a copy.
     ctx.state_ref()
         .write()

@@ -1,0 +1,608 @@
+//! Integer arguments of the engine's functions: a count, position or scale.
+//!
+//! Snowflake takes any number where a function needs an integer
+//! (`SUBSTR(s, a)` over an `INT` column, `LPAD(s, 2.5, 'x')`) and rounds it
+//! half away from zero, as a cast to `INT` does. The engine's functions take a
+//! 64-bit integer there and reject a `DECIMAL`, which is how the engine holds
+//! every `NUMBER`, `INT` columns included.
+//!
+//! [`Planner`] wraps each such argument in an engine function that rounds a
+//! fixed-point value and passes it on as a 64-bit integer. Integer values go
+//! through it too, so that a value out of range fails the same way whatever
+//! its type. Other types pass through unchanged and fail, or not, as before.
+//! A constant argument (`2`, `2.5`, `2::NUMBER`) is converted while the query
+//! is planned instead, so the function still sees a literal: the engine's
+//! `round` takes its result scale from a literal scale.
+//!
+//! What a value out of range does depends on the function (recorded on
+//! Snowflake, #156):
+//!
+//! - `SUBSTR`, `LEFT`, `RIGHT` and `CHR` take any value: a position past the
+//!   end gives an empty string or the whole string, so a value past the 64-bit
+//!   range is clamped to it (to `i64::MIN + 1` below, which the engine's
+//!   `substr` can still make 0-based).
+//! - `LPAD`, `RPAD`, `ROUND`, `TRUNC` and `SPLIT_PART` need a 32-bit value: a
+//!   value past 64 bits fails with `100038` (not recognized), one past 32 bits
+//!   with `100039` (out of range).
+//! - `REGEXP_COUNT` and `REGEXP_INSTR` take 64 bits: a value past them fails
+//!   with `100038`.
+//! - `REPEAT` fails with `100046` when the count is past 32 bits.
+//!
+//! The functions and argument positions are listed in [`integer_args`].
+
+use std::sync::Arc;
+
+use arrow::array::{Array, ArrayRef, AsArray, Int64Array};
+use arrow::datatypes::{DataType, Decimal128Type, Field, FieldRef};
+use datafusion::common::{DFSchema, ScalarValue, internal_err};
+use datafusion::error::{DataFusionError, Result};
+use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawScalarExpr};
+use datafusion::logical_expr::{
+    ColumnarValue, Expr, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature,
+    Volatility, lit,
+};
+use datafusion::optimizer::simplify_expressions::{ExprSimplifier, SimplifyContext};
+use snowmock_core::SfError;
+
+/// What a value outside the range a function takes does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Range {
+    /// Any value: one past 64 bits is clamped to the nearest 64-bit value.
+    Any,
+    /// 64 bits: `100038` past them.
+    Int64,
+    /// 32 bits: `100038` past 64 bits, `100039` past 32.
+    Int32,
+    /// `REPEAT`'s count: `100046` past 32 bits.
+    Count,
+}
+
+/// The smallest value [`Range::Any`] passes on.
+const MIN_ANY: i64 = i64::MIN + 1;
+
+/// The integer argument positions of an engine function, by its engine name.
+fn integer_args(name: &str) -> Option<(&'static [usize], Range)> {
+    Some(match name {
+        "substr" => (&[1, 2], Range::Any),
+        "left" | "right" => (&[1], Range::Any),
+        "chr" => (&[0], Range::Any),
+        "regexp_count" => (&[2], Range::Int64),
+        "regexp_instr" => (&[2, 3], Range::Int64),
+        "lpad" | "rpad" | "round" | "trunc" => (&[1], Range::Int32),
+        "split_part" => (&[2], Range::Int32),
+        "repeat" => (&[1], Range::Count),
+        _ => return None,
+    })
+}
+
+/// Wraps a function's integer arguments (see the module docs).
+#[derive(Debug)]
+pub(crate) struct Planner {
+    any: Arc<ScalarUDF>,
+    int64: Arc<ScalarUDF>,
+    int32: Arc<ScalarUDF>,
+    count: Arc<ScalarUDF>,
+}
+
+impl Planner {
+    pub(crate) fn new() -> Self {
+        let udf = |range| Arc::new(ScalarUDF::from(IntegerArg::new(range)));
+        Self {
+            any: udf(Range::Any),
+            int64: udf(Range::Int64),
+            int32: udf(Range::Int32),
+            count: udf(Range::Count),
+        }
+    }
+
+    fn wrap(&self, args: Vec<Expr>, positions: &[usize], range: Range) -> Result<Vec<Expr>> {
+        let udf = match range {
+            Range::Any => &self.any,
+            Range::Int64 => &self.int64,
+            Range::Int32 => &self.int32,
+            Range::Count => &self.count,
+        };
+        args.into_iter()
+            .enumerate()
+            .map(|(i, arg)| {
+                if !positions.contains(&i) {
+                    return Ok(arg);
+                }
+                match constant_number(&arg) {
+                    Some(value) => {
+                        let out = IntegerArg::new(range).to_int64(&value.to_array()?, false)?;
+                        Ok(lit(ScalarValue::try_from_array(&out, 0)?))
+                    }
+                    None => Ok(udf.call(vec![arg])),
+                }
+            })
+            .collect()
+    }
+}
+
+/// The value of `expr` if it is a constant number.
+///
+/// A constant is converted while the query is planned, so the function sees
+/// a literal: `round` types its result by a literal scale, and by the input's
+/// scale otherwise.
+fn constant_number(expr: &Expr) -> Option<ScalarValue> {
+    let folded = match expr {
+        Expr::Literal(..) => expr.clone(),
+        _ if expr.column_refs().is_empty() => {
+            // Anything that doesn't fold (a bind, a failing cast) is left to
+            // run with the query.
+            ExprSimplifier::new(SimplifyContext::default())
+                .simplify(expr.clone())
+                .ok()?
+        }
+        _ => return None,
+    };
+    match folded {
+        Expr::Literal(value, _) if is_number(&value.data_type()) => Some(value),
+        _ => None,
+    }
+}
+
+impl ExprPlanner for Planner {
+    fn plan_scalar(
+        &self,
+        mut expr: RawScalarExpr,
+        _schema: &DFSchema,
+    ) -> Result<PlannerResult<RawScalarExpr>> {
+        if let Some((positions, range)) = integer_args(expr.func.name()) {
+            expr.args = self.wrap(expr.args, positions, range)?;
+        }
+        Ok(PlannerResult::Original(expr))
+    }
+
+    /// `SUBSTR` and `SUBSTRING` are parsed as their own expression, which
+    /// the engine's own planner turns into `substr`. This planner must come
+    /// before it.
+    fn plan_substring(&self, args: Vec<Expr>) -> Result<PlannerResult<Vec<Expr>>> {
+        Ok(PlannerResult::Original(self.wrap(
+            args,
+            &[1, 2],
+            Range::Any,
+        )?))
+    }
+}
+
+/// `snowmock_int_arg(x)` (and its 32-bit and count forms): `x` rounded to a
+/// 64-bit integer when it is a number, else `x` unchanged.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct IntegerArg {
+    range: Range,
+    signature: Signature,
+}
+
+impl IntegerArg {
+    fn new(range: Range) -> Self {
+        Self {
+            range,
+            signature: Signature::any(1, Volatility::Immutable),
+        }
+    }
+}
+
+/// Whether `ty` is a number this rounds to a 64-bit integer.
+fn is_number(ty: &DataType) -> bool {
+    ty.is_integer() || matches!(ty, DataType::Decimal128(..))
+}
+
+impl ScalarUDFImpl for IntegerArg {
+    fn name(&self) -> &str {
+        match self.range {
+            Range::Any => "snowmock_int_arg",
+            Range::Int64 => "snowmock_int64_arg",
+            Range::Int32 => "snowmock_int32_arg",
+            Range::Count => "snowmock_count_arg",
+        }
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        internal_err!("return_field_from_args is used instead")
+    }
+
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
+        let [arg] = args.arg_fields else {
+            return internal_err!("{} takes one argument", self.name());
+        };
+        let ty = if is_number(arg.data_type()) {
+            DataType::Int64
+        } else {
+            arg.data_type().clone()
+        };
+        Ok(Arc::new(Field::new(self.name(), ty, arg.is_nullable())))
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let ([value], [field]) = (args.args.as_slice(), args.arg_fields.as_slice()) else {
+            return internal_err!("{} takes one argument", self.name());
+        };
+        if !is_number(field.data_type()) {
+            return Ok(value.clone());
+        }
+        let is_scalar = matches!(value, ColumnarValue::Scalar(_));
+        let array = value.to_array(args.number_rows)?;
+        let out = self.to_int64(&array, field.is_nullable())?;
+        Ok(if is_scalar {
+            ColumnarValue::Scalar(ScalarValue::try_from_array(&out, 0)?)
+        } else {
+            ColumnarValue::Array(out)
+        })
+    }
+}
+
+impl IntegerArg {
+    /// `array`'s numbers, rounded, as 64-bit integers.
+    fn to_int64(&self, array: &ArrayRef, nullable: bool) -> Result<ArrayRef> {
+        let (array, precision, scale) = match array.data_type() {
+            DataType::Decimal128(p, s) => (array.clone(), Some(*p), *s),
+            // Every integer type fits 38 digits.
+            _ => (
+                arrow::compute::cast(array, &DataType::Decimal128(38, 0))?,
+                None,
+                0,
+            ),
+        };
+        let decimals = array.as_primitive::<Decimal128Type>();
+        let out = decimals
+            .iter()
+            .map(|v| {
+                v.map(|v| {
+                    // Only a negative scale overflows; keep the sign.
+                    let n = round(v, scale).or(Some(if v < 0 { i128::MIN } else { i128::MAX }));
+                    self.check(n, precision, nullable)
+                })
+                .transpose()
+            })
+            .collect::<Result<Int64Array>>()?;
+        Ok(Arc::new(out))
+    }
+
+    /// `n` as the function takes it, or Snowflake's error.
+    fn check(&self, n: Option<i128>, precision: Option<u8>, nullable: bool) -> Result<i64> {
+        let fits = |lo: i128, hi: i128| n.filter(|n| (lo..=hi).contains(n));
+        let shown = || n.map_or_else(|| "?".to_string(), |n| n.to_string());
+        match self.range {
+            // The engine's `substr` fails on a start of `i64::MIN`, which it
+            // can't make 0-based.
+            Range::Any => Ok(n.map_or(i64::MAX, |n| {
+                i64::try_from(n.clamp(MIN_ANY.into(), i64::MAX.into())).unwrap_or(MIN_ANY)
+            })),
+            Range::Int64 | Range::Int32 => {
+                if fits(i64::MIN.into(), i64::MAX.into()).is_none() {
+                    Err(sf(SfError::new(
+                        "100038",
+                        "22018",
+                        format!("Numeric value '{}' is not recognized", shown()),
+                    )))
+                } else if self.range == Range::Int64 {
+                    Ok(n.and_then(|n| i64::try_from(n).ok()).unwrap_or_default())
+                } else if let Some(n) = fits(i32::MIN.into(), i32::MAX.into()) {
+                    Ok(i64::try_from(n).unwrap_or_default())
+                } else {
+                    Err(sf(SfError::new(
+                        "100039",
+                        "22003",
+                        format!("Numeric value '{}' is out of range", shown()),
+                    )))
+                }
+            }
+            Range::Count => {
+                if let Some(n) = fits(i32::MIN.into(), i32::MAX.into()) {
+                    return Ok(i64::try_from(n).unwrap_or_default());
+                }
+                // Snowflake checks the count times the string's length,
+                // typed NUMBER(p + 18, 0).
+                let digits =
+                    precision.map_or_else(|| shown().trim_start_matches('-').len(), usize::from);
+                let null = if nullable { "nullable" } else { "not null" };
+                Err(sf(SfError::new(
+                    "100046",
+                    "22003",
+                    format!(
+                        "Number out of representable range: type FIXED[SB4]({},0){{{null}}}, value {}",
+                        (digits + 18).min(38),
+                        shown()
+                    ),
+                )))
+            }
+        }
+    }
+}
+
+/// `v / 10^scale` rounded half away from zero, or `None` if it overflows.
+fn round(v: i128, scale: i8) -> Option<i128> {
+    let factor = 10_i128.checked_pow(u32::from(scale.unsigned_abs()))?;
+    if scale <= 0 {
+        return v.checked_mul(factor);
+    }
+    let (q, r) = (v / factor, v % factor);
+    Some(if r.unsigned_abs() * 2 >= factor.unsigned_abs() {
+        q + v.signum()
+    } else {
+        q
+    })
+}
+
+fn sf(e: SfError) -> DataFusionError {
+    DataFusionError::External(Box::new(e))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    /// Any fixed statement start time; these tests do not read the clock.
+    const T0: snowmock_core::Timestamp =
+        snowmock_core::Timestamp::from_micros(1_709_296_496_789_012);
+
+    use super::*;
+
+    #[test]
+    fn rounds_half_away_from_zero() {
+        // Recorded on Snowflake (#156): `SUBSTR('abcd', 2.5)` starts at 3,
+        // `SUBSTR('abcd', -1.5)` at -2.
+        for (v, scale, want) in [
+            (25, 1, 3),
+            (24, 1, 2),
+            (-15, 1, -2),
+            (-14, 1, -1),
+            (249_999, 5, 2),
+            (7, 0, 7),
+            (5, 1, 1),
+            (4, 1, 0),
+        ] {
+            assert_eq!(round(v, scale), Some(want), "{v}e-{scale}");
+        }
+        assert_eq!(round(3, -2), Some(300));
+        assert_eq!(round(i128::MAX, -1), None);
+    }
+
+    #[test]
+    fn out_of_range_follows_the_function() {
+        let any = IntegerArg::new(Range::Any);
+        assert_eq!(
+            any.check(Some(10_i128.pow(20)), Some(38), true).ok(),
+            Some(i64::MAX)
+        );
+        assert_eq!(
+            any.check(Some(-(10_i128.pow(20))), Some(38), true).ok(),
+            Some(MIN_ANY)
+        );
+        assert_eq!(any.check(Some(-5), Some(38), true).ok(), Some(-5));
+
+        let code = |range, n: i128, precision| {
+            IntegerArg::new(range)
+                .check(Some(n), precision, false)
+                .map_err(|e| crate::now::sf_cause(&e).cloned())
+        };
+        let int32 = |n| code(Range::Int32, n, Some(38));
+        assert_eq!(int32(2_147_483_647).ok(), Some(2_147_483_647));
+        assert_eq!(int32(-2_147_483_648).ok(), Some(-2_147_483_648));
+        let e = int32(2_147_483_648).unwrap_err().unwrap();
+        assert_eq!(
+            (e.code.as_str(), e.message.as_str()),
+            ("100039", "Numeric value '2147483648' is out of range")
+        );
+        let e = int32(-(10_i128.pow(20))).unwrap_err().unwrap();
+        assert_eq!(
+            (e.code.as_str(), e.message.as_str()),
+            (
+                "100038",
+                "Numeric value '-100000000000000000000' is not recognized"
+            )
+        );
+
+        assert_eq!(
+            code(Range::Count, -2_147_483_648, None).ok(),
+            Some(-2_147_483_648)
+        );
+        // Recorded: `REPEAT('a', 2147483648)` and `REPEAT('a', 1e20::NUMBER(38,0))`.
+        let e = code(Range::Count, 2_147_483_648, None)
+            .unwrap_err()
+            .unwrap();
+        assert_eq!(
+            (e.code.as_str(), e.message.as_str()),
+            (
+                "100046",
+                "Number out of representable range: type FIXED[SB4](28,0){not null}, value 2147483648"
+            )
+        );
+        let e = code(Range::Count, 10_i128.pow(20), Some(38))
+            .unwrap_err()
+            .unwrap();
+        assert!(
+            e.message
+                .ends_with("FIXED[SB4](38,0){not null}, value 100000000000000000000"),
+            "{}",
+            e.message
+        );
+    }
+    fn engine() -> crate::Engine {
+        crate::Engine::new(snowmock_storage::PartitionStore::in_memory())
+    }
+
+    /// The single value `SELECT {expr}` gives, or the error code.
+    fn value(engine: &crate::Engine, expr: &str) -> Result<snowmock_core::Value, String> {
+        engine
+            .query(&format!(r#"SELECT {expr} AS "X""#), vec![], T0)
+            .map(|r| r.rows[0][0].clone())
+            .map_err(|e| e.code)
+    }
+
+    #[allow(clippy::unnecessary_wraps)]
+    fn text(s: &str) -> Result<snowmock_core::Value, String> {
+        Ok(snowmock_core::Value::Text(s.into()))
+    }
+
+    #[test]
+    fn numbers_are_integer_arguments() {
+        // Recorded on Snowflake (#156). How snowmock-sql writes
+        // `2::NUMBER(38,0)`, `2.5` and `NULL::INT` for the engine.
+        let e = engine();
+        let d = |v: &str, p: u8, s: u8| format!("CAST({v} AS DECIMAL({p},{s}))");
+        for (expr, want) in [
+            (format!("substr('abcd', {})", d("2", 38, 0)), text("bcd")),
+            (format!("substr('abcd', {})", d("2", 10, 0)), text("bcd")),
+            ("substr('abcd', 2.5)".into(), text("cd")),
+            ("substr('abcd', 2.4)".into(), text("bcd")),
+            ("substring('abcd', 2.5)".into(), text("cd")),
+            ("substr('abcd', 1, 2.5)".into(), text("abc")),
+            ("substr('abcd', 1, 0.4)".into(), text("")),
+            (format!("substr('abcd', {})", d("1e20", 38, 0)), text("")),
+            (
+                format!("substr('abcd', 1, {})", d("1e20", 38, 0)),
+                text("abcd"),
+            ),
+            ("substr('abcd', 9223372036854775808)".into(), text("")),
+            (
+                "substr('abcd', CAST(NULL AS DECIMAL(38,0)))".to_string(),
+                Ok(snowmock_core::Value::Null),
+            ),
+            ("left('abc', 2.5)".into(), text("abc")),
+            ("left('abc', 1.4)".into(), text("a")),
+            (format!("left('abc', {})", d("1e20", 38, 0)), text("abc")),
+            ("right('abc', 2.5)".into(), text("abc")),
+            (format!("right('abc', {})", d("1e20", 38, 0)), text("abc")),
+            ("lpad('abc', 5.5, 'x')".into(), text("xxxabc")),
+            ("lpad('abc', 4.4, 'x')".into(), text("xabc")),
+            ("rpad('abc', 5.5, 'x')".into(), text("abcxxx")),
+            ("repeat('a', 2.5)".into(), text("aaa")),
+            ("repeat('a', 2.4)".into(), text("aa")),
+            ("split_part('a,b,c', ',', 2.5)".into(), text("c")),
+            (
+                format!("split_part('a,b,c', ',', {})", d("2", 38, 0)),
+                text("b"),
+            ),
+            ("chr(65.6)".into(), text("B")),
+            (
+                "regexp_count('aaa', 'a', 2.5)".into(),
+                Ok(snowmock_core::Value::Number {
+                    unscaled: 1,
+                    scale: 0,
+                }),
+            ),
+            (
+                "regexp_instr('abcb', 'b', 1, 1.4)".into(),
+                Ok(snowmock_core::Value::Number {
+                    unscaled: 2,
+                    scale: 0,
+                }),
+            ),
+            (
+                "round(1.234, 1.6)".into(),
+                Ok(snowmock_core::Value::Number {
+                    unscaled: 123,
+                    scale: 2,
+                }),
+            ),
+            (
+                format!("trunc(1.234, {})", d("2", 38, 0)),
+                Ok(snowmock_core::Value::Number {
+                    unscaled: 1230,
+                    scale: 3,
+                }),
+            ),
+            (
+                format!("round(CAST(1.234 AS DOUBLE), {})", d("2", 38, 0)),
+                Ok(snowmock_core::Value::Float(1.23)),
+            ),
+        ] {
+            assert_eq!(value(&e, &expr), want, "{expr}");
+        }
+    }
+
+    #[test]
+    fn values_out_of_range_fail_as_snowflake_does() {
+        // Recorded on Snowflake (#156).
+        let e = engine();
+        let big = "CAST(1e20 AS DECIMAL(38,0))";
+        for (expr, code) in [
+            (format!("repeat('a', {big})"), "100046"),
+            ("repeat('a', 2147483648)".into(), "100046"),
+            ("repeat('a', 9223372036854775808)".into(), "100046"),
+            (format!("lpad('abc', {big}, 'x')"), "100038"),
+            ("lpad('abc', -2147483649, 'x')".into(), "100039"),
+            ("rpad('abc', 9223372036854775808, 'x')".into(), "100038"),
+            (format!("round(1.234, {big})"), "100038"),
+            ("round(1.234, 2147483648)".into(), "100039"),
+            (format!("trunc(1.234, {big})"), "100038"),
+            (format!("split_part('a,b,c', ',', {big})"), "100038"),
+            (format!("regexp_count('aaa', 'a', {big})"), "100038"),
+            (format!("regexp_instr('abcb', 'b', 1, {big})"), "100038"),
+        ] {
+            assert_eq!(value(&e, &expr), Err(code.to_string()), "{expr}");
+        }
+        assert_eq!(value(&e, "repeat('a', -2147483648)"), text(""));
+    }
+
+    #[test]
+    fn integer_columns_are_integer_arguments() {
+        // `INT` columns are `DECIMAL(38,0)` in the engine (#156).
+        let e = engine();
+        let res = e
+            .query(
+                r#"SELECT substr('abcd', "A") AS "S", left('abcd', "A") AS "L", repeat('x', "A") AS "R",
+                          lpad('a', "A", '-') AS "P", round(1.25, "A") AS "N"
+                   FROM (SELECT CAST(column1 AS DECIMAL(38,0)) AS "A" FROM (VALUES (2), (NULL)))"#,
+                vec![],
+                T0,
+            )
+            .unwrap();
+        let n = snowmock_core::Value::Null;
+        assert_eq!(
+            res.rows,
+            [
+                vec![
+                    snowmock_core::Value::Text("bcd".into()),
+                    snowmock_core::Value::Text("ab".into()),
+                    snowmock_core::Value::Text("xx".into()),
+                    snowmock_core::Value::Text("-a".into()),
+                    snowmock_core::Value::Number {
+                        unscaled: 125,
+                        scale: 2
+                    },
+                ],
+                vec![n.clone(), n.clone(), n.clone(), n.clone(), n],
+            ]
+        );
+    }
+
+    #[test]
+    fn not_null_arguments_keep_the_result_not_null() {
+        let e = engine();
+        let sql = r#"SELECT round("A", "A") AS "X" FROM (SELECT CAST(2 AS DECIMAL(38,0)) AS "A")"#;
+        let cols = e.describe(sql, vec![], T0).unwrap();
+        assert!(!cols[0].nullable);
+    }
+    #[test]
+    fn a_constant_scale_keeps_rounds_result_type() {
+        // The column type must have the scale the values have. Before #156 a
+        // literal scale typed `round` by it; a wrapped one would not.
+        let e = engine();
+        for (expr, scale) in [
+            ("round(1.234, 2)", 2),
+            ("round(1.234, CAST(2 AS DECIMAL(38,0)))", 2),
+            ("round(1.234, 1.6)", 2),
+            ("round(1.234, 100)", 3),
+        ] {
+            let sql = format!(r#"SELECT {expr} AS "X""#);
+            let described = e.describe(&sql, vec![], T0).unwrap();
+            let res = e.query(&sql, vec![], T0).unwrap();
+            assert_eq!(described, res.columns, "{expr}");
+            let snowmock_core::SfType::Number { scale: got, .. } = res.columns[0].ty else {
+                panic!("{expr}: {:?}", res.columns[0].ty);
+            };
+            assert_eq!(got, scale, "{expr}");
+            let snowmock_core::Value::Number { scale: value, .. } = res.rows[0][0] else {
+                panic!("{expr}: {:?}", res.rows[0][0]);
+            };
+            assert_eq!(value, scale, "{expr}");
+        }
+    }
+}
