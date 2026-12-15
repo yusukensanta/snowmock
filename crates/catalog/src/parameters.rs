@@ -157,6 +157,20 @@ pub fn find(name: &str) -> Option<&'static Parameter> {
     PARAMETERS.iter().find(|p| p.name == name)
 }
 
+/// A parameter's effective value given the values set at one level (for
+/// example a session's): the value set there, or else the default. `None` for
+/// an unknown name.
+#[must_use]
+pub fn effective(values: &BTreeMap<String, String>, name: &str) -> Option<String> {
+    let param = find(name)?;
+    Some(
+        values
+            .get(param.name)
+            .cloned()
+            .unwrap_or_else(|| param.default.to_string()),
+    )
+}
+
 /// Where `SHOW PARAMETERS` looks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ParamLevel {
@@ -889,6 +903,18 @@ mod tests {
         ] {
             assert_eq!(grouped(n), text);
         }
+    }
+
+    #[test]
+    fn effective_values_fall_back_to_the_default() {
+        let set: BTreeMap<String, String> = [("TIMEZONE".into(), "Asia/Tokyo".into())].into();
+        assert_eq!(effective(&set, "TIMEZONE").as_deref(), Some("Asia/Tokyo"));
+        let none = BTreeMap::new();
+        assert_eq!(
+            effective(&none, "TIMEZONE").as_deref(),
+            Some("America/Los_Angeles")
+        );
+        assert_eq!(effective(&none, "NOT_A_PARAMETER_XYZ"), None);
     }
 
     #[test]

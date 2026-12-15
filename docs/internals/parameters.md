@@ -33,12 +33,16 @@ References: [Parameters](https://docs.snowflake.com/en/sql-reference/parameters)
     - A number must be written as an integer: digits with an optional sign. It is stored without a `+` or leading zeros (`"+7"` and `"007"` become `7`, `"7"` as text is fine). Anything else (`"7.0"`, `2.5`, `" 7"`, `"abc"`, JSON null) is dropped without an error, like an unknown name, and the login still succeeds. When a later duplicate is dropped this way, an earlier valid value stays.
   - A value that fits its type is then checked against the parameter's rules. One failure fails the whole login, and no session is created. The connector itself wraps the message (`Failed to login: Login error: …, code: 1008`). Which parameter is reported when several break a rule is not recorded; snowmock reports the first by name.
   - `Service::login` stores the result on the session.
+- **Time zone**: the login response and every query response carry a `parameters` list. Its `TIMEZONE` is the session's effective one: the value sent at login, or else the default (`parameters::effective`). Drivers render `TIMESTAMP_LTZ` values in that zone. Snowflake sends them as instants, and so does snowmock. Recorded in issue #103: with `TIMEZONE=Asia/Tokyo` the Python connector returns `2024-01-01 00:00 +0000` as 09:00 in `Asia/Tokyo`. `TIMESTAMP_NTZ` and `TIMESTAMP_TZ` don't depend on it.
 - **Scopes**: `SESSION` (and `SHOW PARAMETERS` with no scope) reports the values sent at login with level `SESSION` and defaults for the rest. `ACCOUNT` shows defaults. `IN USER u` / `IN WAREHOUSE w` look the object up (`002003` when it is missing) and report its overrides.
 
 ## Differences
 
 - `ALTER ACCOUNT SET …` and `ALTER SESSION SET …` are not supported yet, so the account level always shows defaults and the session level shows only what the client sent at login.
-- Parameters sent at login only change what `SHOW PARAMETERS` reports. They do not change behaviour (for example `TIMEZONE` for `TIMESTAMP_LTZ`), and the `parameters` list in the login response stays the same.
+- Of the parameters sent at login, only `TIMEZONE` changes behaviour. The others only change what `SHOW PARAMETERS` reports. The `TIMEZONE` part is described under **Time zone** above. Recorded on Snowflake but not yet in snowmock:
+  - The server renders `TIMESTAMP_LTZ` in the session's time zone too (`TO_VARCHAR` gives `… +0900`). snowmock has no timestamp casts or `TO_VARCHAR` for them yet.
+  - `CURRENT_TIMESTAMP()` is a `TIMESTAMP_LTZ`; snowmock types it `TIMESTAMP_NTZ`.
+  - A user's own `TIMEZONE` applies to their sessions. In snowmock the logged-in user is not a catalog object, so only the value sent at login and the default count.
 - `IN USER` without a name (the current user) shows defaults, because the logged-in user is not a catalog object yet.
 - `IN DATABASE`, `SCHEMA`, `TABLE`, `TASK` and `PIPE` are not supported yet (`SNOWMOCK-0001`).
 - Only parameters in the table are listed. The `CLIENT_*` parameters (names, types and defaults) were compared with a real account's `SHOW PARAMETERS LIKE 'CLIENT_%' IN SESSION` (#94); the other defaults are snowmock's best knowledge until they are compared with recorded output (#36).
