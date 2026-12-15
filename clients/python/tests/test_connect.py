@@ -1,4 +1,5 @@
 import re
+from datetime import timedelta
 from decimal import Decimal
 from zoneinfo import ZoneInfo
 
@@ -85,6 +86,18 @@ def test_timestamp_ltz_renders_in_the_session_time_zone(connect, time_zone):
     expected = time_zone or "America/Los_Angeles"
     assert str(created.tzinfo) == expected
     assert created.utcoffset() == created.astimezone(ZoneInfo(expected)).utcoffset()
+
+
+def test_current_timestamp_is_ltz_in_the_session_time_zone(connect):
+    # Recorded on Snowflake (#136): CURRENT_TIMESTAMP is TIMESTAMP_LTZ (type
+    # code 6) with scale 9, with or without parentheses.
+    with connect(session_parameters={"TIMEZONE": "Asia/Tokyo"}) as conn:
+        cur = conn.cursor()
+        row = cur.execute("select current_timestamp(), current_timestamp").fetchone()
+        assert [(d.type_code, d.scale) for d in cur.description] == [(6, 9), (6, 9)]
+    for value in row:
+        assert str(value.tzinfo) == "Asia/Tokyo"
+        assert value.utcoffset() == timedelta(hours=9)
 
 
 def test_decodes_each_type_the_way_snowflake_sends_it(conn):
