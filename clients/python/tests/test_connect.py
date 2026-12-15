@@ -1,5 +1,6 @@
 import re
 from decimal import Decimal
+from zoneinfo import ZoneInfo
 
 import pytest
 from snowflake.connector import ProgrammingError
@@ -68,6 +69,22 @@ def test_session_parameters_sent_at_login_show_at_session_level(connect):
 def test_session_parameters_default_without_any_sent(conn):
     rows = conn.cursor().execute("show parameters like 'TIMEZONE' in session").fetchall()
     assert [(r[0], r[1], r[3]) for r in rows] == [("TIMEZONE", "America/Los_Angeles", "")]
+
+
+@pytest.mark.parametrize("time_zone", [None, "Asia/Tokyo", "UTC", "Europe/Paris"])
+def test_timestamp_ltz_renders_in_the_session_time_zone(connect, time_zone):
+    # Recorded on Snowflake (#103): the connector renders TIMESTAMP_LTZ in the
+    # TIMEZONE the server reports, which is the one sent at login.
+    sent = {"TIMEZONE": time_zone} if time_zone else {}
+    with connect(session_parameters=sent) as conn:
+        cur = conn.cursor()
+        cur.execute("create database if not exists py_tz")
+        cur.execute("show databases like 'PY_TZ'")
+        names = [d.name for d in cur.description]
+        created = dict(zip(names, cur.fetchone()))["created_on"]
+    expected = time_zone or "America/Los_Angeles"
+    assert str(created.tzinfo) == expected
+    assert created.utcoffset() == created.astimezone(ZoneInfo(expected)).utcoffset()
 
 
 def test_decodes_each_type_the_way_snowflake_sends_it(conn):

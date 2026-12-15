@@ -72,6 +72,15 @@ struct Session {
     last_seen: Timestamp,
 }
 
+impl Session {
+    /// The effective `TIMEZONE`: the value sent at login, or the default.
+    /// User and account levels are not consulted: the logged-in user is not a
+    /// catalog object, and `ALTER ACCOUNT SET` is not supported.
+    fn time_zone(&self) -> String {
+        snowmock_catalog::parameters::effective(&self.parameters, "TIMEZONE").unwrap_or_default()
+    }
+}
+
 /// Result of a successful login.
 #[derive(Debug, Clone)]
 pub struct LoginOutcome {
@@ -85,6 +94,9 @@ pub struct LoginOutcome {
     pub user: String,
     /// Context after login.
     pub context: SessionContext,
+    /// The session's effective `TIMEZONE`, which drivers use to render
+    /// `TIMESTAMP_LTZ` values.
+    pub time_zone: String,
 }
 
 /// One result column.
@@ -202,6 +214,9 @@ pub struct QueryOutcome {
     pub bind_count: usize,
     /// Whether a driver may send array binds for this statement.
     pub array_bind_supported: bool,
+    /// The session's effective `TIMEZONE`, which drivers use to render
+    /// `TIMESTAMP_LTZ` values.
+    pub time_zone: String,
 }
 
 /// Whether a statement runs or is only described (see [`Service::describe`]).
@@ -442,6 +457,7 @@ impl Service {
             session_id: session.id,
             user: session.user.clone(),
             context,
+            time_zone: session.time_zone(),
         };
         self.sessions
             .write()
@@ -587,6 +603,7 @@ impl Service {
             scan,
             bind_count: snowmock_sql::bind_count(sql),
             array_bind_supported,
+            time_zone: s.time_zone(),
         })
     }
 }

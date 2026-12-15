@@ -86,7 +86,7 @@ pub(crate) async fn login(
             out.session_id,
             &out.user,
             wire::session_info(&out.context),
-            wire::session_parameters(),
+            wire::session_parameters(&out.time_zone),
         )))
         .into_response(),
         Err(e) => error_response(&e, None),

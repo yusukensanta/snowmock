@@ -16,11 +16,11 @@ use snowmock_service::{Bind, Column, QueryOutcome, SessionContext, StatementKind
 /// threshold no request reaches. `i32::MAX` because JDBC reads it as an `int`.
 const STAGE_ARRAY_BINDING_THRESHOLD: i32 = i32::MAX;
 
-/// Session parameters reported to clients. Drivers use `TIMEZONE` to decode
-/// `TIMESTAMP_LTZ` values; Snowflake's default is `America/Los_Angeles`.
-pub(crate) fn session_parameters() -> Vec<NameValue> {
+/// Session parameters reported to clients. Drivers use `TIMEZONE`, the
+/// session's effective time zone, to render `TIMESTAMP_LTZ` values.
+pub(crate) fn session_parameters(time_zone: &str) -> Vec<NameValue> {
     vec![
-        NameValue::new("TIMEZONE", "America/Los_Angeles"),
+        NameValue::new("TIMEZONE", time_zone),
         NameValue::new("CLIENT_SESSION_KEEP_ALIVE", false),
         NameValue::new("CLIENT_SESSION_KEEP_ALIVE_HEARTBEAT_FREQUENCY", 3600),
         NameValue::new(
@@ -177,7 +177,7 @@ pub(crate) fn query_response(out: &QueryOutcome) -> QueryResponseData {
         session_info(&out.context),
         out.finished_at.as_micros() / 1000,
     );
-    data.parameters = session_parameters();
+    data.parameters = session_parameters(&out.time_zone);
     data.number_of_binds = u32::try_from(out.bind_count).unwrap_or(u32::MAX);
     data.array_bind_supported = out.array_bind_supported;
     data

@@ -369,6 +369,51 @@ mod tests {
         assert_eq!(res["data"]["rowset"][0][1], "ANALYTICS");
     }
 
+    /// The `TIMEZONE` a response's `parameters` list reports.
+    fn reported_time_zone(res: &Value) -> Value {
+        res["data"]["parameters"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["name"] == "TIMEZONE")
+            .map_or(Value::Null, |p| p["value"].clone())
+    }
+
+    // Drivers render TIMESTAMP_LTZ in the time zone the response reports
+    // (recorded, #103: with TIMEZONE=Asia/Tokyo sent at login, LTZ values come
+    // back in Asia/Tokyo).
+    #[tokio::test]
+    async fn responses_report_the_session_time_zone() {
+        let app = app();
+        let login = |params: Value| {
+            let app = app.clone();
+            async move {
+                call(
+                    &app,
+                    "/session/v1/login-request?requestId=1",
+                    None,
+                    Some(json!({"data": {
+                        "LOGIN_NAME": "alice", "PASSWORD": "x",
+                        "SESSION_PARAMETERS": params
+                    }})),
+                )
+                .await
+            }
+        };
+        for (params, expected) in [
+            (json!({"timezone": "Asia/Tokyo"}), "Asia/Tokyo"),
+            (json!({"TIMEZONE": "UTC"}), "UTC"),
+            (json!({}), "America/Los_Angeles"),
+        ] {
+            let res = login(params.clone()).await;
+            assert_eq!(res["success"], true, "{res}");
+            assert_eq!(reported_time_zone(&res), expected, "login {params}");
+            let token = res["data"]["token"].as_str().unwrap().to_string();
+            let res = sql(&app, &token, "select 1").await;
+            assert_eq!(reported_time_zone(&res), expected, "query {params}");
+        }
+    }
+
     #[tokio::test]
     async fn session_parameters_sent_at_login_show_at_session_level() {
         let app = app();
