@@ -1,0 +1,101 @@
+# Compatibility with Snowflake
+
+What to expect when you point a Snowflake client at snowmock: what is known to differ, and what recordings from a real account showed. The details and the code path for each area are in the internals notes (`docs/internals/`). Each note's **Differences** section is the authoritative list, and this page summarises those sections. Where a gap has an issue, the issue number is given.
+
+A behaviour counts as *recorded* when it was run against a real Snowflake account, usually with the Python connector. The issue or note that cites a recording gives its date and the exact statements. Anything else is snowmock's best knowledge.
+
+How far each Snowflake command and function is supported is tracked in `registry/features.yaml` (L0 rejected, L1 accepted, L2 emulated, L3 verified against Snowflake).
+
+## At a glance
+
+| Area | State | Notes |
+|---|---|---|
+| Driver protocol, login, query, binds | Works for the official drivers | [sessions](internals/sessions.md) |
+| Databases, schemas, tables, `SHOW`/`DESCRIBE` | Works; some columns have fixed values | [catalog](internals/catalog.md) |
+| Warehouses, roles, users | Stored; no compute and no RBAC | [warehouses-roles-users](internals/warehouses-roles-users.md) |
+| Other object types (tasks, stages, …) | Stored only (L1) | [generic-objects](internals/generic-objects.md) |
+| `SELECT`, `INSERT` over tables | Works; the engine is DataFusion | [micro-partitions](internals/micro-partitions.md) |
+| Pruning | min/max/NULL-count only | [pruning](internals/pruning.md) |
+| Session parameters | Set at login only | [parameters](internals/parameters.md) |
+| `UPDATE`, `DELETE`, `MERGE`, views, transactions, Time Travel | Not yet | |
+
+## Limitations
+
+### Clients and protocol
+
+- Any password is accepted. Only the default (password) authenticator works.
+- Session and master tokens never expire, and token renewal (`/session/token-request`) isn't implemented.
+- Binds are supported only for `FIXED`, `REAL`, `TEXT` and `BOOLEAN`; named binds are not. With the default threshold, large array binds are sent inline and never through a `SYSTEM$BIND` stage, which needs `PUT`. A client that sets its own `arrayBindingThreshold` (Node, for one) still tries the stage; the `PUT` fails and the driver falls back to inline binds (#91).
+- `CURRENT_VERSION()` returns snowmock's version.
+- Errors snowmock doesn't support yet come back as `SNOWMOCK-0001` with SQLSTATE `0A000`. The Python connector shows a code that isn't a number as `000013`.
+
+### SQL and types
+
+- Functions and operators are DataFusion's. Many share Snowflake's names and behaviour; many don't. Unknown functions fail with `002140`.
+- Result types of casts, arithmetic and typed literals follow DataFusion's rules, not Snowflake's precision rules. Every result column the engine computes is reported nullable (#109). Constant `SELECT`s of numeric, string, boolean and `NULL` literals are the exception: their names and types match recordings (#93). Binary, date and time literals are not covered.
+- A reference to a column name that a result repeats picks the first column. On Snowflake it fails with `002028` (ambiguous column name). A wildcard that repeats a name (`select *, a from t`) fails in the engine (#142).
+- `SELECT * RENAME …` is rejected (#145).
+- There are no session variables: `SET`, `UNSET` and `$var` don't work. `SHOW VARIABLES` lists stored `VARIABLE` objects instead (#114).
+- Not supported yet (`SNOWMOCK-0001`):
+  - `UPDATE`, `DELETE` and `MERGE`;
+  - `INSERT OVERWRITE` and multi-table `INSERT`;
+  - views;
+  - `CREATE TABLE … AS SELECT` / `LIKE`, and `CLONE`;
+  - `VARIANT`, `OBJECT`, `ARRAY` and `TIMESTAMP_TZ` columns holding data;
+  - most `ALTER TABLE` actions.
+- Context functions (`CURRENT_USER()`, …) work only in statements that need no table.
+
+### Time and time zones
+
+- `TIMEZONE` and the other session parameters can only be set at login. `ALTER SESSION SET` and `ALTER ACCOUNT SET` aren't supported yet.
+- `CURRENT_TIMESTAMP`, `LOCALTIMESTAMP`, `GETDATE`, `SYSTIMESTAMP` and `SYSDATE` have Snowflake's types (#138). They, like `CURRENT_DATE` and `CURRENT_TIME`, take the statement start time from the engine, which reads the system clock rather than snowmock's virtual clock (#140).
+- `CURRENT_TIME` gives the UTC time of day, and `LOCALTIME` is rejected. On Snowflake both give the time in the session zone (#147).
+- Storing `CURRENT_TIMESTAMP` in a `TIMESTAMP_NTZ` column keeps the UTC wall-clock time. Snowflake converts it in the session zone.
+- `NOW()` is accepted. Snowflake has no such function.
+
+### Catalog and objects
+
+- There is no RBAC: owners are the current role, system roles aren't listed, and `USE ROLE` / `USE WAREHOUSE` accept any name.
+- Temporary tables are stored like permanent ones: they aren't session-scoped and aren't dropped at logout.
+- Object types without their own model are stored as written, without validating their properties. `SHOW` for them returns generic columns, and their runtime actions do nothing: tasks don't run, alerts don't fire, stages hold no files.
+- Columns for features snowmock doesn't model have fixed values. A few match a recording (`SHOW SCHEMAS` `is_nested`, `DESCRIBE TABLE` `write default`); the rest are snowmock's choice. `SHOW TABLES` `bytes` is the size of snowmock's Parquet files.
+- Dropped objects are kept forever; there is no retention period.
+
+### Storage and execution
+
+- No transactions: each `INSERT` is its own table version, written at once.
+- No Time Travel retention and no garbage collection of old partitions.
+- Partitions are sized by rows (100 000 by default), not megabytes, and are never reclustered. Pruning uses min, max and NULL count only. There is no join or `LIMIT` pruning. Its numbers are in the server log, not a query profile.
+- Warehouses run nothing: no compute is started or sized, whatever warehouse is current.
+
+### Error messages
+
+Codes and SQLSTATEs follow recordings where a note says so; elsewhere they are snowmock's best knowledge (#36). Message text often differs:
+- Line and position are 0.
+- Snowflake echoes values and calls as written (`[GETDATE(3)]`); snowmock shows the parsed name or value.
+
+## Findings from recordings
+
+These recorded behaviours are easy to get wrong, so each is listed here with the issue that recorded it.
+
+- **Time zones** (#103, #136):
+  - `TIMESTAMP_LTZ` values travel as instants, and the driver renders them in the session's `TIMEZONE`. The login and query responses carry that zone.
+  - `CURRENT_TIMESTAMP` is `TIMESTAMP_LTZ(9)`.
+- **Timestamp precision** (#138):
+  - `SYSDATE()` is the UTC wall time as `TIMESTAMP_NTZ(9)`; `GETDATE()` and `SYSTIMESTAMP()` are `TIMESTAMP_LTZ(9)`.
+  - `CURRENT_TIMESTAMP(p)` changes only the column's scale; the value keeps its full precision.
+  - `LOCALTIMESTAMP` is an alias of `CURRENT_TIMESTAMP`: its errors name `CURRENT_TIMESTAMP`.
+  - `p` must be an integer constant, but `3.0` counts.
+  - A `p` too large for 32 bits wraps around instead of failing. snowmock rejects it.
+- **Login parameters** are parsed loosely (#121):
+  - Any boolean that isn't `true` is stored as `false`.
+  - A malformed number is dropped without an error, and the login still succeeds.
+- **Duplicate result names** are allowed (`select 7, 7`, `select 1 as a, 2 as a`), and drivers see both columns (#139, #142). snowmock still fails when a wildcard repeats a name (`select *, a from t`, #142).
+- **Qualified wildcards**: `t.*`, `schema.t.*` and `t.* EXCLUDE …` follow the same identifier rules as other names (#143).
+- **`SHOW EVENT ROUTING TABLES`** takes no `IN` clause and fails with a `TOK_IN` error (#115).
+- **`DESCRIBE USER`** columns are `property`, `value`, `default` and `description`. That matches the docs' example, not their Output section.
+- **Warehouse property errors** use a separate code for each kind of failure (#118); see [warehouses-roles-users](internals/warehouses-roles-users.md).
+
+## Keeping this page current
+
+When a change adds, removes or fixes a difference, update the internals note's **Differences** section, and update this page in the same PR.
