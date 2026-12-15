@@ -23,8 +23,8 @@ use snowmock_core::SfType;
 use sqlparser::ast::{
     CastKind, DataType, ExactNumberInfo, ExcludeSelectItem, Expr, Function, FunctionArg,
     FunctionArgExpr, FunctionArgumentList, FunctionArguments, Ident, ObjectName, ObjectNamePart,
-    Query, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, TableFactor, Visit, VisitMut,
-    Visitor, VisitorMut, WildcardAdditionalOptions, visit_relations,
+    Query, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, TableFactor, TimezoneInfo, Visit,
+    VisitMut, Visitor, VisitorMut, WildcardAdditionalOptions, visit_relations,
 };
 
 use crate::names::ObjName;
@@ -152,6 +152,7 @@ impl VisitorMut for Normalize<'_> {
 
     fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
         number_literal(expr);
+        time_cast(expr);
         ControlFlow::Continue(())
     }
 }
@@ -332,28 +333,70 @@ fn sized_cast(expr: &mut Expr) {
     };
     let try_ = matches!(kind, CastKind::TryCast | CastKind::SafeCast);
     let source = std::mem::replace(&mut **inner, Expr::value(sqlparser::ast::Value::Null));
-    let arg = |e: Expr| FunctionArg::Unnamed(FunctionArgExpr::Expr(e));
-    *expr = Expr::Function(Function {
-        name: ObjectName::from(vec![Ident::new(function)]),
+    *expr = call(
+        function,
+        vec![
+            source,
+            Expr::value(sqlparser::ast::Value::Number(length.to_string(), false)),
+            Expr::value(sqlparser::ast::Value::Boolean(try_)),
+        ],
+    );
+}
+
+/// A cast to `TIME(n)` (`TIME` is `TIME(9)`), as the engine's cast to `TIME`
+/// inside `snowmock_time_scale(…, n)`, which cuts the value to `n` digits and
+/// gives the result that scale: the engine's `TIME` has none.
+///
+/// It runs after the expression's children are visited, so the cast it adds
+/// is not rewritten again.
+fn time_cast(expr: &mut Expr) {
+    let Expr::Cast {
+        kind,
+        expr: inner,
+        data_type,
+        format,
+    } = expr
+    else {
+        return;
+    };
+    let Ok(SfType::Time { scale }) = crate::types::sf_type(&data_type.to_string()) else {
+        return;
+    };
+    let source = std::mem::replace(&mut **inner, Expr::value(sqlparser::ast::Value::Null));
+    let cast = Expr::Cast {
+        kind: kind.clone(),
+        expr: Box::new(source),
+        data_type: DataType::Time(None, TimezoneInfo::None),
+        format: format.take(),
+    };
+    *expr = call(
+        "snowmock_time_scale",
+        vec![
+            cast,
+            Expr::value(sqlparser::ast::Value::Number(scale.to_string(), false)),
+        ],
+    );
+}
+
+/// A call to the engine function `name` with `args`.
+fn call(name: &str, args: Vec<Expr>) -> Expr {
+    Expr::Function(Function {
+        name: ObjectName::from(vec![Ident::new(name)]),
         uses_odbc_syntax: false,
         parameters: FunctionArguments::None,
         args: FunctionArguments::List(FunctionArgumentList {
             duplicate_treatment: None,
-            args: vec![
-                arg(source),
-                arg(Expr::value(sqlparser::ast::Value::Number(
-                    length.to_string(),
-                    false,
-                ))),
-                arg(Expr::value(sqlparser::ast::Value::Boolean(try_))),
-            ],
+            args: args
+                .into_iter()
+                .map(|e| FunctionArg::Unnamed(FunctionArgExpr::Expr(e)))
+                .collect(),
             clauses: Vec::new(),
         }),
         within_group: Vec::new(),
         filter: None,
         null_treatment: None,
         over: None,
-    });
+    })
 }
 
 /// A wildcard's qualifier (`t.*`) and `EXCLUDE` names, which the visitor
@@ -915,6 +958,17 @@ mod tests {
         assert_eq!(
             q.render(&qualify),
             r#"SELECT "A"::DECIMAL(10,2) AS "A::NUMBER(10,2)", CAST("A" AS DECIMAL(38,0))::BIGINT AS "A::INT", CAST("A" AS DECIMAL(38,0)) AS "CAST(A AS NUMBER)", TRY_CAST("A" AS DECIMAL(38,0)) AS "TRY_CAST(A AS DECIMAL)", "A"::DOUBLE AS "A::FLOAT", snowmock_cast_varchar("A", 3, false) AS "A::VARCHAR(3)", TRY_CAST(TRY_CAST("A" AS DECIMAL(38,0)) AS BIGINT) AS "TRY_CAST(A AS INT)", snowmock_cast_varchar("A", 134217728, false) AS "A::STRING", snowmock_cast_varchar("A", 1, false) AS "A::CHAR", snowmock_cast_binary("A", 4, true) AS "TRY_CAST(A AS BINARY(4))", snowmock_cast_binary("A", 67108864, false) AS "A::VARBINARY" FROM "DB"."S"."T""#
+        );
+    }
+
+    #[test]
+    fn casts_to_time_carry_their_scale() {
+        let q = query(
+            "select a::time(3), cast(a as time), try_cast(a as time(0)), a::time::time(2) from t",
+        );
+        assert_eq!(
+            q.render(&qualify),
+            r#"SELECT snowmock_time_scale("A"::TIME, 3) AS "A::TIME(3)", snowmock_time_scale(CAST("A" AS TIME), 9) AS "CAST(A AS TIME)", snowmock_time_scale(TRY_CAST("A" AS TIME), 0) AS "TRY_CAST(A AS TIME(0))", snowmock_time_scale(snowmock_time_scale("A"::TIME, 9)::TIME, 2) AS "A::TIME::TIME(2)" FROM "DB"."S"."T""#
         );
     }
 
