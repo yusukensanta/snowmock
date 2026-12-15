@@ -99,6 +99,8 @@ pub(crate) struct CatalogExec<'a> {
     pub context: &'a mut SessionContext,
     /// Session-level parameter values (set at login), by upper-case name.
     pub session_parameters: &'a std::collections::BTreeMap<String, String>,
+    /// The statement's start time, from the service's clock. The engine's
+    /// current-time functions return it too.
     pub now: Timestamp,
 }
 
