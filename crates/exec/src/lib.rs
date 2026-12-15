@@ -60,11 +60,22 @@ pub struct TableInput {
     pub partitions: Vec<PartitionMeta>,
 }
 
+/// One result column as a client sees it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResultColumn {
+    /// Snowflake's name for the column; names may repeat.
+    pub name: String,
+    /// Snowflake type.
+    pub ty: SfType,
+    /// Whether the column may hold NULL.
+    pub nullable: bool,
+}
+
 /// A query result.
 #[derive(Debug, Clone, PartialEq)]
 pub struct QueryResult {
-    /// Output columns: name and Snowflake type.
-    pub columns: Vec<(String, SfType)>,
+    /// Output columns.
+    pub columns: Vec<ResultColumn>,
     /// Rows.
     pub rows: Vec<Vec<Value>>,
     /// Partitions considered and read by the statement's table scans.
@@ -171,7 +182,7 @@ impl Engine {
     ///
     /// # Errors
     /// As [`Self::query`], for what fails at planning time.
-    pub fn describe(&self, sql: &str, tables: Vec<TableInput>) -> SfResult<Vec<(String, SfType)>> {
+    pub fn describe(&self, sql: &str, tables: Vec<TableInput>) -> SfResult<Vec<ResultColumn>> {
         let storage = self.storage.clone();
         let sql = sql.to_string();
         self.run(async move {
@@ -260,7 +271,7 @@ fn table_schema(columns: &[ColumnSpec]) -> SfResult<SchemaRef> {
     Ok(Arc::new(Schema::new(
         columns
             .iter()
-            .map(|c| Ok(Field::new(&c.name, arrow_type(c.ty)?, true)))
+            .map(|c| Ok(Field::new(&c.name, arrow_type(c.ty)?, c.nullable)))
             .collect::<SfResult<Vec<_>>>()?,
     )))
 }
@@ -374,11 +385,20 @@ fn result(
     })
 }
 
-/// Each result column's name and Snowflake type. A column passed through from a
-/// table keeps its declared type (say `VARCHAR(20)`, which Arrow can't tell
-/// apart from other lengths); a computed one gets the type of its Arrow type.
-/// Names are Snowflake's, which may repeat ([`snowmock_sql::column_name`]).
-fn columns(schema: &Schema, tables: &[TableInput]) -> SfResult<Vec<(String, SfType)>> {
+/// Each result column's name, Snowflake type and nullability. A column passed
+/// through from a table keeps its declared type (say `VARCHAR(20)`, which Arrow
+/// can't tell apart from other lengths); a computed one gets the type of its
+/// Arrow type. Names are Snowflake's, which may repeat
+/// ([`snowmock_sql::column_name`]).
+///
+/// Nullability is the engine's: table fields carry the declared `NOT NULL`,
+/// and the planner derives it through expressions, joins and unions much as
+/// Snowflake does. Snowflake reports comparisons, predicates and boolean
+/// literals nullable, even `a = 1` over a `NOT NULL` column. A field alone
+/// doesn't show which expression made it, so every BOOLEAN result is
+/// reported nullable: a `NOT NULL` BOOLEAN column, `NOT` and `AND` over one,
+/// and casts to BOOLEAN are nullable here but not on Snowflake.
+fn columns(schema: &Schema, tables: &[TableInput]) -> SfResult<Vec<ResultColumn>> {
     schema
         .fields()
         .iter()
@@ -390,13 +410,15 @@ fn columns(schema: &Schema, tables: &[TableInput]) -> SfResult<Vec<(String, SfTy
                 .filter(|_| !now::is_current_time(f))
                 .find(|c| c.name == name && arrow_type(c.ty).is_ok_and(|a| a == *f.data_type()))
                 .map(|c| c.ty);
-            Ok((
-                name.to_string(),
-                declared.map_or_else(
-                    || sf_type_of(f.data_type()).map(|t| now::with_scale(t, f)),
-                    Ok,
-                )?,
-            ))
+            let ty = declared.map_or_else(
+                || sf_type_of(f.data_type()).map(|t| now::with_scale(t, f)),
+                Ok,
+            )?;
+            Ok(ResultColumn {
+                name: name.to_string(),
+                nullable: f.is_nullable() || ty == SfType::Boolean,
+                ty,
+            })
         })
         .collect()
 }
@@ -583,6 +605,10 @@ fn shape(
 mod tests {
     use super::*;
 
+    fn pairs(columns: &[ResultColumn]) -> Vec<(String, SfType)> {
+        columns.iter().map(|c| (c.name.clone(), c.ty)).collect()
+    }
+
     fn cols() -> Vec<ColumnSpec> {
         vec![
             ColumnSpec {
@@ -665,7 +691,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(
-            res.columns,
+            pairs(&res.columns),
             [
                 (
                     "ID".to_string(),
@@ -718,7 +744,7 @@ mod tests {
                 vec![table(&parts)],
             )
             .unwrap();
-        assert_eq!(agg.columns[0].1, SfType::INTEGER);
+        assert_eq!(agg.columns[0].ty, SfType::INTEGER);
         assert_eq!(
             agg.rows[0][0],
             Value::Number {
@@ -859,8 +885,8 @@ mod tests {
                 vec![],
             )
             .unwrap();
-        for (name, ty) in &res.columns {
-            assert_eq!(*ty, SfType::TimestampLtz { scale: 9 }, "{name}");
+        for c in &res.columns {
+            assert_eq!(c.ty, SfType::TimestampLtz { scale: 9 }, "{}", c.name);
         }
         assert!(
             res.rows[0]
@@ -882,7 +908,7 @@ mod tests {
             )
             .unwrap();
         let ltz = |scale| SfType::TimestampLtz { scale };
-        let types: Vec<_> = res.columns.iter().map(|(_, t)| *t).collect();
+        let types: Vec<_> = res.columns.iter().map(|c| c.ty).collect();
         assert_eq!(
             types,
             [
@@ -912,7 +938,7 @@ mod tests {
             r#"SELECT current_timestamp(3) AS "A" FROM (SELECT 1) AS "X""#,
             vec![],
         );
-        assert_eq!(described.unwrap(), [("A".to_string(), ltz(3))]);
+        assert_eq!(pairs(&described.unwrap()), [("A".to_string(), ltz(3))]);
         // A cast takes the target type's default scale (recorded in #138).
         let cast = engine
             .describe(
@@ -920,7 +946,10 @@ mod tests {
                 vec![],
             )
             .unwrap();
-        assert_eq!(cast, [("A".to_string(), SfType::TimestampNtz { scale: 9 })]);
+        assert_eq!(
+            pairs(&cast),
+            [("A".to_string(), SfType::TimestampNtz { scale: 9 })]
+        );
         // A table column of the same name and type doesn't take over.
         let mut t = table(&[]);
         t.columns = vec![ColumnSpec {
@@ -935,7 +964,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(
-            shadowed,
+            pairs(&shadowed),
             [("TS".to_string(), ltz(0)), ("TS".to_string(), ltz(9))]
         );
     }
@@ -985,15 +1014,84 @@ mod tests {
         // How snowmock-sql aliases `select name, name, 7, 7 from t`.
         let sql = "SELECT \"NAME\" AS \"NAME\", \"NAME\" AS \"NAME\u{1f}2\", 7 AS \"7\", 7 AS \"7\u{1f}2\" FROM \"DB\".\"S\".\"T\"";
         let res = engine.query(sql, vec![table(&[])]).unwrap();
-        let names: Vec<_> = res.columns.iter().map(|(n, _)| n.as_str()).collect();
+        let names: Vec<_> = res.columns.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(names, ["NAME", "NAME", "7", "7"]);
         assert_eq!(
-            res.columns[1].1,
+            res.columns[1].ty,
             SfType::Varchar { length: 5 },
             "declared type kept"
         );
         let described = engine.describe(sql, vec![table(&[])]).unwrap();
         assert_eq!(described, res.columns);
+    }
+
+    #[test]
+    fn nullability_follows_snowflake() {
+        // Recorded on a real account (#109): `ID` is NOT NULL, `PRICE` is not.
+        let engine = Engine::new(PartitionStore::in_memory());
+        let t = r#""DB"."S"."T""#;
+        for (expr, nullable) in [
+            (r#""ID""#, false),
+            (r#""PRICE""#, true),
+            (r#""ID" + 1"#, false),
+            (r#""PRICE" + 1"#, true),
+            (r#""ID" + "PRICE""#, true),
+            (r#""ID" / 2"#, false),
+            ("1", false),
+            ("'x'", false),
+            ("NULL", true),
+            ("true", true),
+            (r#""ID" = 1"#, true),
+            (r#"coalesce("PRICE", 0)"#, false),
+            (r#"CAST("ID" AS VARCHAR)"#, false),
+            (r#"CASE WHEN "ID" > 0 THEN 1 END"#, true),
+            (r#"CASE WHEN "ID" > 0 THEN 1 ELSE 2 END"#, false),
+            ("current_timestamp()", false),
+            ("count(*)", false),
+            (r#"sum("ID")"#, true),
+            (r#"max("ID")"#, true),
+            (r#"row_number() OVER (ORDER BY "ID")"#, false),
+        ] {
+            let sql = format!(r#"SELECT {expr} AS "X" FROM {t}"#);
+            let cols = engine.describe(&sql, vec![table(&[])]).unwrap();
+            assert_eq!(cols[0].nullable, nullable, "{expr}");
+        }
+        for (sql, nullable) in [
+            (
+                format!(
+                    r#"SELECT "ID" AS "ID" FROM {t} UNION ALL SELECT "PRICE" AS "PRICE" FROM {t}"#
+                ),
+                [true].as_slice(),
+            ),
+            (
+                format!(r#"SELECT "ID" AS "ID" FROM {t} UNION ALL SELECT "ID" AS "ID" FROM {t}"#),
+                &[false],
+            ),
+            (
+                format!(
+                    r#"SELECT "X"."ID" AS "ID", "Y"."ID" AS "ID{sep}2" FROM {t} AS "X" LEFT JOIN {t} AS "Y" ON "X"."ID" = "Y"."ID""#,
+                    sep = '\u{1f}'
+                ),
+                &[false, true],
+            ),
+            (
+                format!(r#"SELECT * FROM (SELECT "ID" AS "ID", "PRICE" AS "PRICE" FROM {t})"#),
+                &[false, true],
+            ),
+        ] {
+            let cols = engine.describe(&sql, vec![table(&[])]).unwrap();
+            let got: Vec<bool> = cols.iter().map(|c| c.nullable).collect();
+            assert_eq!(got, nullable, "{sql}");
+        }
+        // A query reports the same as a describe.
+        let res = engine
+            .query(
+                &format!(r#"SELECT "ID" AS "ID", "PRICE" AS "PRICE" FROM {t}"#),
+                vec![table(&[])],
+            )
+            .unwrap();
+        let got: Vec<bool> = res.columns.iter().map(|c| c.nullable).collect();
+        assert_eq!(got, [false, true]);
     }
 
     #[test]
@@ -1014,11 +1112,11 @@ mod tests {
         );
         let described = engine.describe(sql, vec![input.clone()]).unwrap();
         assert_eq!(
-            described[0],
+            pairs(&described)[0],
             ("NAME".to_string(), cols()[2].ty),
             "declared type kept"
         );
-        assert_eq!(described[1].0, "NEXT");
+        assert_eq!(described[1].name, "NEXT");
         let err = engine
             .describe(r#"SELECT "NOPE" AS "NOPE" FROM "DB"."S"."T""#, vec![input])
             .unwrap_err();

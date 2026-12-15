@@ -8,7 +8,7 @@
 
 use snowmock_catalog::{ColumnStats, PartitionMeta, Table, model::does_not_exist};
 use snowmock_core::{SfError, SfResult, SfType, Value};
-use snowmock_exec::{ColumnSpec, ScanStats, TableInput};
+use snowmock_exec::{ColumnSpec, ResultColumn, ScanStats, TableInput};
 use snowmock_sql::{BindLiteral, ObjName, SqlQuery, engine_expr};
 
 use crate::catalog_exec::{CatalogExec, Output};
@@ -256,19 +256,19 @@ impl CatalogExec<'_> {
     }
 }
 
-/// A row-returning statement's output; table columns are reported nullable.
+/// A row-returning statement's output.
 fn select_output(
-    columns: Vec<(String, SfType)>,
+    columns: Vec<ResultColumn>,
     rows: Vec<Vec<Value>>,
     scan: Option<ScanStats>,
 ) -> Output {
     Output {
         columns: columns
             .into_iter()
-            .map(|(name, ty)| Column {
-                name,
-                ty,
-                nullable: true,
+            .map(|c| Column {
+                name: c.name,
+                ty: c.ty,
+                nullable: c.nullable,
             })
             .collect(),
         rows,

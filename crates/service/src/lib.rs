@@ -620,9 +620,12 @@ fn const_select(
     let mut columns = Vec::with_capacity(items.len());
     let mut row = Vec::with_capacity(items.len());
     for item in items {
-        // Boolean literals are nullable on the wire, as on Snowflake; a bare
-        // NULL literal is a zero-length VARCHAR.
-        let literal_nullable = matches!(item.expr, ConstExpr::Literal(Value::Boolean(_)));
+        // Boolean literals and boolean binds are nullable on the wire, as on
+        // Snowflake (#109); a bare NULL literal is a zero-length VARCHAR.
+        let boolean_nullable = matches!(
+            item.expr,
+            ConstExpr::Literal(Value::Boolean(_)) | ConstExpr::Bind { .. }
+        );
         let (value, known_type) = match item.expr {
             ConstExpr::Literal(Value::Null) => (Value::Null, Some(SfType::Varchar { length: 0 })),
             ConstExpr::Literal(v) => (v, None),
@@ -646,7 +649,7 @@ fn const_select(
         columns.push(Column {
             name: item.name,
             ty,
-            nullable: literal_nullable || matches!(value, Value::Null),
+            nullable: (boolean_nullable && ty == SfType::Boolean) || matches!(value, Value::Null),
         });
         row.push(value);
     }
@@ -2372,7 +2375,9 @@ mod tests {
                 SfType::TEXT
             ]
         );
-        assert!(out.columns[4].nullable);
+        let nullable: Vec<bool> = out.columns.iter().map(|c| c.nullable).collect();
+        // Recorded on Snowflake (#109): a boolean bind is nullable.
+        assert_eq!(nullable, [false, false, false, true, true, false]);
 
         let err = svc
             .execute_with_binds(
