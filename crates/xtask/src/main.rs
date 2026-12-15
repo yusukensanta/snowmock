@@ -1,6 +1,7 @@
 //! Developer tasks: `cargo xtask <command>`.
 //!
-//! - `check-layers`     enforce crate ranks and restricted dependencies (`layers.toml`)
+//! - `check-layers`     enforce crate ranks and restricted dependencies (`layers.toml`),
+//!   and the workspace facts the release commit's `Cargo.lock` bump relies on
 //! - `registry check`   validate `registry/features.yaml` and its proof requirements
 //! - `registry stats`   print coverage per fidelity level
 //! - `registry seed`    add every documented command and function at L0
@@ -11,6 +12,7 @@ use std::process::ExitCode;
 
 mod layers;
 mod registry;
+mod release_lock;
 mod seed;
 
 fn workspace_root() -> PathBuf {
