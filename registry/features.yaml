@@ -868,7 +868,7 @@
 - { id: 'fn.iceberg_table_file_registration_history', kind: function, name: 'ICEBERG_TABLE_FILE_REGISTRATION_HISTORY', docs: 'https://docs.snowflake.com/en/sql-reference/functions/iceberg_table_file_registration_history', level: L0, crate: null }
 - { id: 'fn.iceberg_table_files', kind: function, name: 'ICEBERG_TABLE_FILES', docs: 'https://docs.snowflake.com/en/sql-reference/functions/iceberg_table_files', level: L0, crate: null }
 - { id: 'fn.iceberg_table_snapshot_refresh_history', kind: function, name: 'ICEBERG_TABLE_SNAPSHOT_REFRESH_HISTORY', docs: 'https://docs.snowflake.com/en/sql-reference/functions/iceberg_table_snapshot_refresh_history', level: L0, crate: null }
-- { id: 'fn.iff', kind: function, name: 'IFF', docs: 'https://docs.snowflake.com/en/sql-reference/functions/iff', level: L0, crate: null }
+- { id: 'fn.iff', kind: function, name: 'IFF', docs: 'https://docs.snowflake.com/en/sql-reference/functions/iff', level: L2, crate: snowmock-exec, internals_note: docs/internals/conditional-expressions.md }
 - { id: 'fn.ifnull', kind: function, name: 'IFNULL', docs: 'https://docs.snowflake.com/en/sql-reference/functions/ifnull', level: L0, crate: null }
 - { id: 'fn.ilike', kind: function, name: '[ NOT ] ILIKE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/ilike', level: L0, crate: null }
 - { id: 'fn.ilike_any', kind: function, name: 'ILIKE ANY', docs: 'https://docs.snowflake.com/en/sql-reference/functions/ilike_any', level: L0, crate: null }

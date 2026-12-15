@@ -84,7 +84,7 @@ fn tagged(value: ScalarValue) -> Expr {
 
 /// Snowflake's length for a literal: characters for text, bytes for binary,
 /// at least 1; 0 for an untyped `NULL`. `None` when the type has no length.
-fn length(value: &ScalarValue) -> Option<usize> {
+pub(crate) fn length(value: &ScalarValue) -> Option<usize> {
     match value {
         ScalarValue::Null => Some(0),
         ScalarValue::Utf8(Some(s))

@@ -83,13 +83,13 @@ impl Op {
 }
 
 /// A `NUMBER`'s precision and scale.
-type Fixed = (u8, u8);
+pub(crate) type Fixed = (u8, u8);
 
 /// The type `NULL` takes in arithmetic.
 const NULL_TYPE: Fixed = (18, 0);
 
 /// The highest precision.
-const MAX_PRECISION: u8 = 38;
+pub(crate) const MAX_PRECISION: u8 = 38;
 
 /// The result type of `l op r`, each operand `None` for `NULL`.
 fn result_type(op: Op, l: Option<Fixed>, r: Option<Fixed>) -> Fixed {
@@ -132,13 +132,13 @@ impl Planner {
 
 /// A fixed-point operand.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Operand {
+pub(crate) enum Operand {
     Null,
     Number(Fixed),
 }
 
 impl Operand {
-    fn fixed(self) -> Option<Fixed> {
+    pub(crate) fn fixed(self) -> Option<Fixed> {
         match self {
             Operand::Null => None,
             Operand::Number(f) => Some(f),
@@ -148,7 +148,7 @@ impl Operand {
 
 /// The Snowflake type of `expr` in arithmetic; `None` when it isn't
 /// fixed-point (or its type can't be told).
-fn operand(expr: &Expr, schema: &DFSchema) -> Option<Operand> {
+pub(crate) fn operand(expr: &Expr, schema: &DFSchema) -> Option<Operand> {
     match expr {
         Expr::Literal(value, _) => {
             if let Some(digits) = integer_digits(value) {

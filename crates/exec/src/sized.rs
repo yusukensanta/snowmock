@@ -41,6 +41,16 @@ pub(crate) fn functions() -> Vec<ScalarUDF> {
     ]
 }
 
+/// `snowmock_cast_varchar`, for planners that size a result.
+pub(crate) fn varchar_cast() -> ScalarUDF {
+    ScalarUDF::from(Sized::new(Kind::Varchar))
+}
+
+/// `snowmock_cast_binary`, for planners that size a result.
+pub(crate) fn binary_cast() -> ScalarUDF {
+    ScalarUDF::from(Sized::new(Kind::Binary))
+}
+
 /// Whether `field` is (derived from) a sized cast's result.
 pub(crate) fn is_sized(field: &Field) -> bool {
     field.metadata().contains_key(LENGTH)

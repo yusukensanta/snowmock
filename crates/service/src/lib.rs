@@ -1217,6 +1217,173 @@ mod tests {
         }
     }
 
+    /// A session over the table the `IFF` tests read.
+    fn iff_table() -> (Service, String) {
+        let svc = service();
+        let token = login(&svc).session_token;
+        for sql in [
+            "create database d",
+            "create table t (a int not null, n int, b boolean, s varchar(20), d number(10,2), f float)",
+            "insert into t values (0, null, null, 'x', 1.25, 1.5), (3, 4, true, 'y', 2.50, 2.5)",
+        ] {
+            run(&svc, &token, sql);
+        }
+        (svc, token)
+    }
+
+    #[test]
+    fn iff_types_follow_snowflake() {
+        // Recorded on Snowflake (#150).
+        let (svc, token) = iff_table();
+        let types = |sql: &str| -> Vec<(String, bool)> {
+            run(&svc, &token, sql)
+                .columns
+                .iter()
+                .map(|c| (c.ty.to_string(), c.nullable))
+                .collect()
+        };
+        let t = |ty: &str, nullable| (ty.to_string(), nullable);
+        assert_eq!(
+            types(
+                "select iff(a>0, 1, 2), iff(a>0, 1, null), iff(a>0, null, 1), iff(a>0, 1, 1.5), \
+                 iff(a>0, 1, 123.45), iff(a>0, 1, d), iff(a>0, a, d), iff(a>0, a, n), \
+                 iff(a>0, a, 2), iff(a>0, 1, f), iff(b, 1, 2), iff(null, 1, 2), \
+                 iff(a>0, iff(a>1, 1, 22), 333), iff(n > 0, n, -1), iff(n is not null, n, 0) \
+                 from t"
+            ),
+            [
+                t("NUMBER(1,0)", false),
+                t("NUMBER(1,0)", true),
+                t("NUMBER(1,0)", true),
+                t("NUMBER(2,1)", false),
+                t("NUMBER(5,2)", false),
+                t("NUMBER(10,2)", true),
+                t("NUMBER(38,2)", true),
+                t("NUMBER(38,0)", true),
+                t("NUMBER(38,0)", false),
+                t("FLOAT", true),
+                t("NUMBER(1,0)", false),
+                t("NUMBER(1,0)", false),
+                t("NUMBER(3,0)", false),
+                t("NUMBER(38,0)", true),
+                t("NUMBER(38,0)", true),
+            ]
+        );
+        assert_eq!(
+            types(
+                "select iff(a>0, 'a', 'bcd'), iff(a>0, 'a', null), iff(a>0, s, null), \
+                 iff(a>0, null, null), iff(a>0, 'abc'::varchar(5), 'x'), \
+                 iff(a>0, 'x', iff(a>1, 'yy', 'zzz')), iff(a>0, x'01', x'020304'), \
+                 iff(a>0, x'01', null), iff(a>0, true, null), iff(a>0, current_date, null) from t"
+            ),
+            [
+                t("VARCHAR(3)", false),
+                t("VARCHAR(134217728)", true),
+                t("VARCHAR(134217728)", true),
+                t("VARCHAR(0)", true),
+                t("VARCHAR(5)", false),
+                t("VARCHAR(3)", false),
+                t("BINARY(3)", false),
+                t("BINARY(1)", true),
+                t("BOOLEAN", true),
+                t("DATE", true),
+            ]
+        );
+    }
+
+    #[test]
+    fn iff_evaluates_and_fails_as_snowflake_does() {
+        // Recorded on Snowflake (#150). A NULL condition takes the ELSE
+        // branch, and only the branch taken is evaluated.
+        let (svc, token) = iff_table();
+        let num = |unscaled, scale| Value::Number { unscaled, scale };
+        let mut out = run(
+            &svc,
+            &token,
+            "select a, iff(a>0, 1, 1.5), iff(b, 'yes', 'no'), iff(a = 0, null, 10 / a), \
+             iff(n > 0, n, -1) from t",
+        );
+        out.rows.sort_by_key(|r| match r[0] {
+            Value::Number { unscaled, .. } => unscaled,
+            _ => 0,
+        });
+        assert_eq!(
+            out.rows,
+            [
+                vec![
+                    num(0, 0),
+                    num(15, 1),
+                    Value::Text("no".into()),
+                    Value::Null,
+                    num(-1, 0),
+                ],
+                vec![
+                    num(3, 0),
+                    num(10, 1),
+                    Value::Text("yes".into()),
+                    num(3_333_333, 6),
+                    num(4, 0),
+                ],
+            ]
+        );
+        assert_eq!(
+            run(&svc, &token, "select iff(1 > 0, 1, 1/0), iff(null, 1, 2)").rows[0],
+            [num(1_000_000, 6), num(2, 0)]
+        );
+        // The planned CASE is the same wherever the call appears.
+        let out = run(
+            &svc,
+            &token,
+            "select iff(a > 0, 'p', 'z') k, count(*) from t where iff(b, true, a = 0) \
+             group by iff(a > 0, 'p', 'z') order by iff(a > 0, 'p', 'z')",
+        );
+        assert_eq!(out.columns[0].ty.to_string(), "VARCHAR(1)");
+        assert_eq!(
+            out.rows,
+            [
+                vec![Value::Text("p".into()), num(1, 0)],
+                vec![Value::Text("z".into()), num(1, 0)],
+            ]
+        );
+
+        let code = |sql: &str| {
+            let e = svc.execute(&token, sql).unwrap_err().error;
+            (e.code, e.sqlstate, e.message)
+        };
+        assert_eq!(
+            code("select iff(n, 1, 2) from t"),
+            (
+                "001044".into(),
+                "42P13".into(),
+                "SQL compilation error: error line 0 at position 0\nInvalid argument types for \
+                 function 'IFF': (NUMBER(38,0), NUMBER(1,0), NUMBER(1,0))"
+                    .into()
+            )
+        );
+        assert_eq!(code("select iff('true', 'yes', 'no')").0, "001044");
+        assert_eq!(code("select iff(current_date, 1, 2)").0, "001044");
+        assert_eq!(
+            code("select iff(true, 1)"),
+            (
+                "000938".into(),
+                "22023".into(),
+                "SQL compilation error: error line 0 at position 0\nnot enough arguments for \
+                 function [IFF], expected 3, got 2"
+                    .into()
+            )
+        );
+        assert_eq!(
+            code("select iff(true, 1, 2, 3)"),
+            (
+                "000939".into(),
+                "22023".into(),
+                "SQL compilation error: error line 0 at position 0\ntoo many arguments for \
+                 function [IFF] expected 3, got 4"
+                    .into()
+            )
+        );
+    }
+
     #[test]
     fn string_and_binary_casts_keep_their_length() {
         // Recorded on Snowflake (#109).
