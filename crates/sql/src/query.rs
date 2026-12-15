@@ -75,7 +75,7 @@ impl VisitorMut for Normalize {
                 for col in &mut cte.alias.columns {
                     canon_ident(&mut col.name);
                 }
-                if with.recursive {
+                if with.recursive && refers_to(&cte.query, &cte.alias.name) {
                     widen_anchor(&mut cte.query.body);
                 }
             }
@@ -404,6 +404,20 @@ fn alias_projection(body: &mut SetExpr) {
         SetExpr::Query(q) => alias_projection(&mut q.body),
         _ => {}
     }
+}
+
+/// Whether `query` reads the table `name` (canonical) unqualified: a CTE
+/// under `WITH RECURSIVE` is recursive only if it reads itself.
+fn refers_to(query: &Query, name: &Ident) -> bool {
+    visit_relations(query, |rel| {
+        let mut rel = rel.clone();
+        canon_name(&mut rel);
+        match rel.0.as_slice() {
+            [ObjectNamePart::Identifier(id)] if id.value == name.value => ControlFlow::Break(()),
+            _ => ControlFlow::Continue(()),
+        }
+    })
+    .is_break()
 }
 
 /// Wraps each column of a recursive CTE's anchor (the left side of its
@@ -889,8 +903,15 @@ mod tests {
             q.render(&qualify),
             r#"WITH RECURSIVE "R" ("N", "S") AS (SELECT snowmock_widen(1) AS "1", snowmock_widen('a') AS "'A'" UNION ALL SELECT "N" + 1 AS "N + 1", "S" AS "S" FROM "R" WHERE "N" < 3) SELECT "N" AS "N" FROM "R""#
         );
-        let plain = query("with r as (select 1 n) select n from r");
-        assert!(!plain.render(&qualify).contains("snowmock_widen"));
+        for sql in [
+            "with r as (select 1 n union all select 2) select n from r",
+            "with recursive a as (select 1 x union all select 2) select x from a",
+        ] {
+            assert!(
+                !query(sql).render(&qualify).contains("snowmock_widen"),
+                "{sql}"
+            );
+        }
     }
 
     #[test]
