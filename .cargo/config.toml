@@ -1,3 +1,9 @@
 [alias]
 xtask = "run --quiet -p xtask --"
 ci-test = "nextest run --profile ci --workspace --all-features"
+
+[env]
+# Worktrees that share a target directory reuse each other's test binaries,
+# and insta would look for snapshots in the worktree that built them (#168).
+# `relative` resolves "." against this file's checkout.
+INSTA_WORKSPACE_ROOT = { value = ".", relative = true }
