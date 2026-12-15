@@ -5,5 +5,6 @@ ci-test = "nextest run --profile ci --workspace --all-features"
 [env]
 # Worktrees that share a target directory reuse each other's test binaries,
 # and insta would look for snapshots in the worktree that built them (#168).
-# `relative` resolves "." against this file's checkout.
+# `relative` resolves "." against this file's checkout. A value already set
+# in the environment wins (even an empty one), so leave it unset.
 INSTA_WORKSPACE_ROOT = { value = ".", relative = true }
