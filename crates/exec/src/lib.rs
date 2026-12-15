@@ -14,6 +14,7 @@
 //! for each job over a channel; that works from any thread without nesting
 //! runtimes. Callers in async code should call it from a blocking task.
 
+mod cast;
 mod now;
 mod table;
 
@@ -395,6 +396,9 @@ fn engine_error(e: &DataFusionError) -> SfError {
         return sf.clone();
     }
     let text = e.to_string();
+    if let Some(sf) = cast::error(&text) {
+        return sf;
+    }
     if let Some(rest) = text.split("No field named ").nth(1) {
         let name = rest
             .split(['.', ' '])

@@ -15,6 +15,7 @@ How far each Snowflake command and function is supported is tracked in `registry
 | Warehouses, roles, users | Stored; no compute and no RBAC | [warehouses-roles-users](internals/warehouses-roles-users.md) |
 | Other object types (tasks, stages, …) | Stored only (L1) | [generic-objects](internals/generic-objects.md) |
 | `SELECT`, `INSERT` over tables | Works; the engine is DataFusion | [micro-partitions](internals/micro-partitions.md) |
+| Casts | `NUMBER` and `FLOAT` casts match; string lengths don't | [casts](internals/casts.md) |
 | Pruning | min/max/NULL-count only | [pruning](internals/pruning.md) |
 | Session parameters | Set at login only | [parameters](internals/parameters.md) |
 | `UPDATE`, `DELETE`, `MERGE`, views, transactions, Time Travel | Not yet | |
@@ -32,7 +33,7 @@ How far each Snowflake command and function is supported is tracked in `registry
 ### SQL and types
 
 - Functions and operators are DataFusion's. Many share Snowflake's names and behaviour; many don't. Unknown functions fail with `002140`.
-- Result types of casts, arithmetic and typed literals follow DataFusion's rules, not Snowflake's precision rules. Nullability follows the engine, which tracks `NOT NULL` columns through expressions, joins and unions as Snowflake does, but snowmock reports every BOOLEAN result, and many built-in functions over `NOT NULL` arguments, nullable where Snowflake does not (#109, #152). Constant `SELECT`s of numeric, string, boolean and `NULL` literals are the exception: their names and types match recordings (#93). Binary, date and time literals are not covered.
+- Result types of arithmetic and typed literals follow DataFusion's rules, not Snowflake's precision rules. Casts to `NUMBER`, the integer names and `FLOAT` type, round and fail as Snowflake does; casts to `VARCHAR(n)`, `CHAR(n)` and `BINARY(n)` don't keep their length, and an integer cast holds only 64 bits ([casts](internals/casts.md), #109). Nullability follows the engine, which tracks `NOT NULL` columns through expressions, joins and unions as Snowflake does, but snowmock reports every BOOLEAN result, and many built-in functions over `NOT NULL` arguments, nullable where Snowflake does not (#109, #152). Constant `SELECT`s of numeric, string, boolean and `NULL` literals are the exception: their names and types match recordings (#93). Binary, date and time literals are not covered.
 - A reference to a column name that a result repeats picks the first column. On Snowflake it fails with `002028` (ambiguous column name). A wildcard that repeats a name (`select *, a from t`) fails in the engine (#142).
 - `SELECT * RENAME …` is rejected (#145).
 - There are no session variables: `SET`, `UNSET` and `$var` don't work. `SHOW VARIABLES` lists stored `VARIABLE` objects instead (#114).
@@ -98,6 +99,12 @@ These recorded behaviours are easy to get wrong, so each is listed here with the
   - Existing rows read the new column's DEFAULT, or NULL.
   - A column dropped and added again reads NULL in old rows.
   - The DEFAULT must be a literal (`002263`) of a type that fits the column (`002023`), and a `NOT NULL` column needs a non-NULL default (`002200`).
+- **Casts** (#109); see [casts](internals/casts.md):
+  - A cast to a fixed-point type rounds half away from zero (`1.5::INT` is 2, `-2.5::INT` is -3).
+  - Each target type has its own code for a string that doesn't parse: `100038` for numbers, `100037` for booleans, `100040` for dates, `100108` for times and `100035` for timestamps.
+  - Too many digits fail with `100046`, or `100039` when the source is a string.
+  - `::` binds tighter than unary minus.
+- **A cast to `VARCHAR` without a length** (`x::VARCHAR`, `x::STRING`) is `VARCHAR(134217728)` on the trial account. snowmock reports `16777216`. A table column declared `VARCHAR` is `VARCHAR(16777216)` on both (#109).
 - **Warehouse property errors** use a separate code for each kind of failure (#118); see [warehouses-roles-users](internals/warehouses-roles-users.md).
 
 ## Keeping this page current
