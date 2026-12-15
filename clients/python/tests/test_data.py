@@ -222,3 +222,13 @@ def test_string_and_binary_casts_keep_their_length(cur):
         with pytest.raises(DatabaseError) as e:
             cur.execute(sql)
         assert (e.value.errno, e.value.sqlstate) == (errno, "22000")
+
+
+def test_literals_in_table_queries_have_their_lengths(cur):
+    # Recorded on Snowflake (#109).
+    cur.execute(
+        "select 'abc', x'4142', null, time '03:04:05', placed_at from orders where id = 1"
+    )
+    assert [c.internal_size for c in cur.description[:3]] == [3, 2, 0]
+    assert [(c.precision, c.scale) for c in cur.description[3:]] == [(0, 9), (0, 9)]
+    assert cur.fetchone()[:3] == ("abc", b"AB", None)

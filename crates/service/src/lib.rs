@@ -1128,6 +1128,53 @@ mod tests {
     }
 
     #[test]
+    fn literals_in_table_queries_have_their_lengths() {
+        // Recorded on Snowflake (#109).
+        let svc = service();
+        let token = login(&svc).session_token;
+        for sql in [
+            "create database d",
+            "create table t (a int, name varchar(20))",
+            "insert into t values (1, 'x')",
+        ] {
+            run(&svc, &token, sql);
+        }
+        let types = |sql: &str| -> Vec<(String, bool)> {
+            run(&svc, &token, sql)
+                .columns
+                .iter()
+                .map(|c| (c.ty.to_string(), c.nullable))
+                .collect()
+        };
+        let t = |ty: &str, nullable| (ty.to_string(), nullable);
+        assert_eq!(
+            types(
+                "select 'abc', x'4142', x'', '', null, 'abc' as name, date '2024-01-02', \
+                 time '03:04:05', timestamp '2024-01-02 03:04:05' from t"
+            ),
+            [
+                t("VARCHAR(3)", false),
+                t("BINARY(2)", false),
+                t("BINARY(1)", false),
+                t("VARCHAR(1)", false),
+                t("VARCHAR(0)", true),
+                t("VARCHAR(3)", false),
+                t("DATE", false),
+                t("TIME(9)", false),
+                t("TIMESTAMP_NTZ(9)", false),
+            ]
+        );
+        assert_eq!(
+            types("select x from (select 'ab' x from t)"),
+            [t("VARCHAR(2)", false)]
+        );
+        assert_eq!(
+            types("select 'abc' x, count(*) from t group by 1")[0],
+            t("VARCHAR(3)", false)
+        );
+    }
+
+    #[test]
     fn string_and_binary_casts_keep_their_length() {
         // Recorded on Snowflake (#109).
         let svc = service();
