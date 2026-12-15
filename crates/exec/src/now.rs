@@ -12,8 +12,8 @@
 //! - `GETDATE`, `SYSTIMESTAMP`: `TIMESTAMP_LTZ(9)`, no argument.
 //! - `SYSDATE`: the UTC wall time as `TIMESTAMP_NTZ(9)`, no argument.
 //!
-//! Arrow timestamps carry no scale, so a scale other than 9 rides in the
-//! result field's metadata under [`SCALE`]; aliases and subqueries keep it.
+//! Arrow timestamps carry no scale, so the scale rides in the result
+//! field's metadata under [`SCALE`]; aliases and subqueries keep it.
 //! Errors are [`SfError`]s wrapped in the engine's error, so the codes reach
 //! the client unchanged.
 
@@ -32,7 +32,7 @@ use datafusion::logical_expr::{
 };
 use snowmock_core::{SfError, SfType};
 
-/// Result-field metadata key holding a fractional-seconds scale other than 9.
+/// Result-field metadata key holding a current-time function's scale.
 const SCALE: &str = "snowmock.scale";
 
 /// The functions to register in every engine session.
@@ -54,9 +54,15 @@ pub(crate) fn functions() -> Vec<ScalarUDF> {
     .collect()
 }
 
+/// Whether `field` is (derived from) a current-time function's result.
+pub(crate) fn is_current_time(field: &Field) -> bool {
+    field.metadata().contains_key(SCALE)
+}
+
 /// `ty` with the scale `field`'s metadata records, if it has one.
 ///
-/// Only `CURRENT_TIMESTAMP(p)` sets one, and its result is `TIMESTAMP_LTZ`.
+/// Only `CURRENT_TIMESTAMP(p)` sets one other than 9, and its result is
+/// `TIMESTAMP_LTZ`.
 /// The engine copies field metadata through a cast, so the scale applies to
 /// `TIMESTAMP_LTZ` alone: `current_timestamp(3)::timestamp` is
 /// `TIMESTAMP_NTZ(9)` on Snowflake, not `(3)`.
@@ -130,8 +136,10 @@ impl Now {
         }
     }
 
-    fn metadata(scale: u8) -> Option<FieldMetadata> {
-        (scale != 9).then(|| BTreeMap::from([(SCALE.to_string(), scale.to_string())]).into())
+    /// Every result carries its scale, 9 included, so it is never taken for
+    /// a table column of the same name and type.
+    fn metadata(scale: u8) -> FieldMetadata {
+        BTreeMap::from([(SCALE.to_string(), scale.to_string())]).into()
     }
 }
 
@@ -198,10 +206,7 @@ impl ScalarUDFImpl for Now {
             DataType::Timestamp(TimeUnit::Nanosecond, self.zone.clone()),
             false,
         );
-        Ok(Arc::new(match Self::metadata(scale) {
-            Some(m) => m.add_to_field(field),
-            None => field,
-        }))
+        Ok(Arc::new(Self::metadata(scale).add_to_field(field)))
     }
 
     fn invoke_with_args(&self, _args: ScalarFunctionArgs) -> Result<ColumnarValue> {
@@ -220,7 +225,7 @@ impl ScalarUDFImpl for Now {
         };
         Ok(ExprSimplifyResult::Simplified(Expr::Literal(
             ScalarValue::TimestampNanosecond(start.timestamp_nanos_opt(), self.zone.clone()),
-            Self::metadata(scale),
+            Some(Self::metadata(scale)),
         )))
     }
 }

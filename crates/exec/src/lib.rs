@@ -387,6 +387,7 @@ fn columns(schema: &Schema, tables: &[TableInput]) -> SfResult<Vec<(String, SfTy
             let declared = tables
                 .iter()
                 .flat_map(|t| &t.columns)
+                .filter(|_| !now::is_current_time(f))
                 .find(|c| c.name == name && arrow_type(c.ty).is_ok_and(|a| a == *f.data_type()))
                 .map(|c| c.ty);
             Ok((
@@ -920,6 +921,23 @@ mod tests {
             )
             .unwrap();
         assert_eq!(cast, [("A".to_string(), SfType::TimestampNtz { scale: 9 })]);
+        // A table column of the same name and type doesn't take over.
+        let mut t = table(&[]);
+        t.columns = vec![ColumnSpec {
+            name: "TS".into(),
+            ty: SfType::TimestampLtz { scale: 3 },
+            nullable: true,
+        }];
+        let shadowed = engine
+            .describe(
+                "SELECT current_timestamp(0) AS \"TS\", getdate() AS \"TS\u{1f}2\" FROM \"DB\".\"S\".\"T\"",
+                vec![t],
+            )
+            .unwrap();
+        assert_eq!(
+            shadowed,
+            [("TS".to_string(), ltz(0)), ("TS".to_string(), ltz(9))]
+        );
     }
 
     #[test]

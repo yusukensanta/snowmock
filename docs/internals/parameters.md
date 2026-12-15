@@ -38,7 +38,7 @@ References: [Parameters](https://docs.snowflake.com/en/sql-reference/parameters)
   - `CURRENT_TIMESTAMP` and its alias `LOCALTIMESTAMP` (Snowflake's errors for the alias name `CURRENT_TIMESTAMP`) take an optional precision. The result is `TIMESTAMP_LTZ(p)`.
   - The precision must be an integer constant (`3.0` and `-0` count). A wrong one fails with `001046`; `1+2`, `'3'`, `NULL` and `3.5` are wrong. Outside 0–9 it fails with `001813`.
   - The precision changes only the column's scale. `TO_CHAR(CURRENT_TIMESTAMP(0), …FF9)` still shows milliseconds on Snowflake, and the wire encoding cuts the value to the scale.
-  - Arrow timestamps have no scale. So a scale other than 9 rides in the result field's metadata (`snowmock.scale`), which aliases and subqueries keep. The engine copies it through a cast too, so it counts only for a `TIMESTAMP_LTZ` result: `current_timestamp(3)::timestamp` is `TIMESTAMP_NTZ(9)`, as on Snowflake.
+  - Arrow timestamps have no scale. So the scale rides in the result field's metadata (`snowmock.scale`), which aliases and subqueries keep. It also keeps a table column of the same name and type from lending its declared type. The engine copies it through a cast too, so it counts only for a `TIMESTAMP_LTZ` result: `current_timestamp(3)::timestamp` is `TIMESTAMP_NTZ(9)`, as on Snowflake.
   - `GETDATE()` and `SYSTIMESTAMP()` are `TIMESTAMP_LTZ(9)`. `SYSDATE()` is the UTC wall time as `TIMESTAMP_NTZ(9)`.
   - None of these three takes an argument (`000939`). Without parentheses they are column names (`000904`).
 - **Scopes**: `SESSION` (and `SHOW PARAMETERS` with no scope) reports the values sent at login with level `SESSION` and defaults for the rest. `ACCOUNT` shows defaults. `IN USER u` / `IN WAREHOUSE w` look the object up (`002003` when it is missing) and report its overrides.
@@ -51,7 +51,7 @@ References: [Parameters](https://docs.snowflake.com/en/sql-reference/parameters)
   - `CURRENT_TIMESTAMP` is not nullable on Snowflake; snowmock reports every engine result column as nullable (#109). The same holds for the functions above.
   - `NOW()` is accepted as `CURRENT_TIMESTAMP`; Snowflake has no `NOW` (`002139`).
   - `CURRENT_TIME` gives the UTC time of day, and `LOCALTIME` is rejected. On Snowflake both give the time in the session zone (#147).
-  - A precision too large for 32 bits wraps around on Snowflake: `current_timestamp(4294967296)` is `TIMESTAMP_LTZ(0)`, and `99999999999999999999` is reported as `1,661,992,959`. snowmock rejects any whole number outside 0–9 with `001813`, showing it as written.
+  - A precision too large for 32 bits wraps around on Snowflake: `current_timestamp(4294967296)` is `TIMESTAMP_LTZ(0)`, and `99999999999999999999` is reported as `1,661,992,959`. snowmock rejects any whole number outside 0–9 with `001813` and shows its integer value (`10.0` shows as `10`); one beyond 38 digits fails with `001046`.
   - A cast from `TIMESTAMP_LTZ` to `TIMESTAMP_LTZ` would keep the scale: Snowflake gives `current_timestamp(0)::timestamp_ltz` scale 9. Such casts are rejected for now (#109).
   - Error messages show the function name where Snowflake shows the call as written (`[GETDATE(3)]`, `[1 + 2]`), and line and position are 0.
   - Storing `CURRENT_TIMESTAMP` in a `TIMESTAMP_NTZ` column keeps the UTC wall-clock time. Snowflake converts in the session time zone: with `Asia/Tokyo`, `2024-01-01 00:00 +0000` becomes `09:00` (recorded in #136; #109 covers casts).
