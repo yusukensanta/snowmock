@@ -134,6 +134,7 @@ def test_current_time_functions_have_snowflake_types(conn):
         ("select getdate", 904),  # a column name without parentheses
         ("select current_time(10)", 1815),
         ("select localtime(1+1)", 1046),
+        ("select current_date(1)", 939),
     ],
 )
 def test_current_time_functions_reject_bad_arguments(conn, sql, errno):
@@ -340,3 +341,18 @@ def test_casts_to_time_take_the_targets_scale(conn):
         (12, 9, False),
         (12, 3, True),
     ]
+
+
+def test_current_date_is_the_date_in_the_session_time_zone(connect):
+    # Recorded on Snowflake (#186): CURRENT_DATE is a non-null DATE (type
+    # code 3) in the session's TIMEZONE. UTC+14 and UTC-12 are 26 hours
+    # apart, so at any instant one of them is on a different date from UTC.
+    dates = {}
+    for time_zone in ["Pacific/Kiritimati", "Etc/GMT+12", "UTC"]:
+        with connect(session_parameters={"TIMEZONE": time_zone}) as conn:
+            cur = conn.cursor()
+            row = cur.execute("select current_timestamp(), current_date, current_date()").fetchone()
+            assert [(d.type_code, d.is_nullable) for d in cur.description[1:]] == [(3, False), (3, False)]
+        assert row[1] == row[2] == row[0].date()
+        dates[time_zone] = row[1]
+    assert dates["Pacific/Kiritimati"] != dates["UTC"] or dates["Etc/GMT+12"] != dates["UTC"]

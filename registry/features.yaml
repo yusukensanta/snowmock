@@ -366,7 +366,7 @@
 - { id: 'fn.current_account_name', kind: function, name: 'CURRENT_ACCOUNT_NAME', docs: 'https://docs.snowflake.com/en/sql-reference/functions/current_account_name', level: L0, crate: null }
 - { id: 'fn.current_available_roles', kind: function, name: 'CURRENT_AVAILABLE_ROLES', docs: 'https://docs.snowflake.com/en/sql-reference/functions/current_available_roles', level: L0, crate: null }
 - { id: 'fn.current_client', kind: function, name: 'CURRENT_CLIENT', docs: 'https://docs.snowflake.com/en/sql-reference/functions/current_client', level: L0, crate: null }
-- { id: 'fn.current_date', kind: function, name: 'CURRENT_DATE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/current_date', level: L0, crate: null }
+- { id: 'fn.current_date', kind: function, name: 'CURRENT_DATE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/current_date', level: L2, crate: snowmock-exec, internals_note: docs/internals/parameters.md }
 - { id: 'fn.current_ip_address', kind: function, name: 'CURRENT_IP_ADDRESS', docs: 'https://docs.snowflake.com/en/sql-reference/functions/current_ip_address', level: L0, crate: null }
 - { id: 'fn.current_organization_name', kind: function, name: 'CURRENT_ORGANIZATION_NAME', docs: 'https://docs.snowflake.com/en/sql-reference/functions/current_organization_name', level: L0, crate: null }
 - { id: 'fn.current_organization_user', kind: function, name: 'CURRENT_ORGANIZATION_USER', docs: 'https://docs.snowflake.com/en/sql-reference/functions/current_organization_user', level: L0, crate: null }

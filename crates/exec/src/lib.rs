@@ -1488,6 +1488,41 @@ mod tests {
     }
 
     #[test]
+    fn current_date_is_the_date_in_the_session_zone() {
+        let engine = Engine::new(PartitionStore::in_memory());
+        let sql = r#"SELECT current_date() AS "A", CURRENT_DATE AS "B""#;
+        let at = |start, zone| {
+            let res = engine.query(sql, vec![], in_zone(start, zone)).unwrap();
+            let types: Vec<_> = res.columns.iter().map(|c| (c.ty, c.nullable)).collect();
+            assert_eq!(types, [(SfType::Date, false); 2], "{zone}");
+            let row = res.rows[0].clone();
+            assert_eq!(row[0], row[1], "{zone}");
+            row[0].clone()
+        };
+        // T0 is 2024-03-01 12:34:56 UTC (day 19783).
+        let mar1 = Value::Date(19_783);
+        assert_eq!(at(T0, "UTC"), mar1);
+        assert_eq!(at(T0, "Asia/Tokyo"), mar1);
+        // UTC+14 is already past midnight; UTC+13:45 in its summer too.
+        assert_eq!(at(T0, "Pacific/Kiritimati"), Value::Date(19_784));
+        assert_eq!(at(T0, "Pacific/Chatham"), Value::Date(19_784));
+        // At 05:00 UTC, Los Angeles (UTC-8) is still on 29 February.
+        let early = Timestamp::from_micros(1_709_269_200_000_000);
+        assert_eq!(at(early, "America/Los_Angeles"), Value::Date(19_782));
+        assert_eq!(at(early, "UTC"), mar1);
+        // A filter and an inserted row see the session's date too.
+        let rows = engine
+            .query(
+                r#"SELECT 1 AS "A" WHERE current_date = '2024-03-02'::date"#,
+                vec![],
+                in_zone(T0, "Pacific/Kiritimati"),
+            )
+            .unwrap()
+            .rows;
+        assert_eq!(rows.len(), 1);
+    }
+
+    #[test]
     fn current_time_has_snowflake_types() {
         let engine = Engine::new(PartitionStore::in_memory());
         let res = engine
@@ -1591,6 +1626,9 @@ mod tests {
             ),
             ("current_time(3, 4)", "000939", "22023", "expected 1, got 2"),
             ("localtime(3, 4)", "000939", "22023", "expected 1, got 2"),
+            // Recorded on Snowflake in #186.
+            ("current_date(1)", "000939", "22023", "expected 0, got 1"),
+            ("current_date(null)", "000939", "22023", "expected 0, got 1"),
         ] {
             let e = err(sql);
             assert_eq!(
