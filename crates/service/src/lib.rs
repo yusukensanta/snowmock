@@ -1172,6 +1172,15 @@ mod tests {
             types("select 'abc' x, count(*) from t group by 1")[0],
             t("VARCHAR(3)", false)
         );
+        // Rows of a recursive CTE grow past the anchor's literal.
+        let out = run(
+            &svc,
+            &token,
+            "with recursive r as (select 'a' s union all select s || 'b' from r \
+             where length(s) < 3) select s from r",
+        );
+        assert_eq!(out.rows.len(), 3);
+        assert_eq!(out.columns[0].ty.to_string(), "VARCHAR(16777216)");
     }
 
     #[test]

@@ -7,7 +7,8 @@
 //! projection returns as it is (aliased or not) or that a query groups by,
 //! under the key a sized cast uses ([`crate::sized`]). The metadata follows
 //! the column through subqueries; a literal inside a larger expression keeps
-//! the engine's type, and so does a UNION of literals.
+//! the engine's type, and so does a UNION of literals or a query with a
+//! recursive CTE.
 
 use std::collections::BTreeMap;
 
@@ -22,6 +23,11 @@ use crate::sized;
 
 /// `plan` with each projected literal's length in its field metadata.
 pub(crate) fn with_lengths(plan: LogicalPlan) -> Result<LogicalPlan> {
+    // A recursive query's columns take the anchor's fields, but later rows
+    // may grow past an anchor literal's length, so such a plan is left as is.
+    if plan.exists(|node| Ok(matches!(node, LogicalPlan::RecursiveQuery(_))))? {
+        return Ok(plan);
+    }
     plan.transform_up(|node| {
         Ok(Transformed::yes(match node {
             LogicalPlan::Projection(p) => LogicalPlan::Projection(Projection::try_new(
