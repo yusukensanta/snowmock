@@ -27,7 +27,10 @@ use arrow::datatypes::{
     TimestampSecondType, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
 };
 use datafusion::catalog::{MemoryCatalogProvider, MemorySchemaProvider};
+use datafusion::common::config::ConfigOptions;
 use datafusion::error::DataFusionError;
+use datafusion::functions::datetime::now::NowFunc;
+use datafusion::logical_expr::ScalarUDF;
 use datafusion::prelude::{SessionConfig, SessionContext};
 use snowmock_catalog::PartitionMeta;
 use snowmock_core::{SfError, SfResult, SfType, Value};
@@ -277,6 +280,7 @@ fn context(
         .set_bool("datafusion.sql_parser.enable_ident_normalization", false)
         .set_str("datafusion.sql_parser.dialect", "snowflake");
     let ctx = SessionContext::new_with_config(config);
+    ctx.register_udf(current_timestamp()?);
     for t in tables {
         let table = SnowTable::new(
             table_schema(&t.columns)?,
@@ -304,6 +308,22 @@ fn context(
             .map_err(|e| SfError::internal(format!("register table: {e}")))?;
     }
     Ok(ctx)
+}
+
+/// `CURRENT_TIMESTAMP` (and the engine's `now()`), as Snowflake types it: an
+/// instant, `TIMESTAMP_LTZ`. The engine's own `now()` is zone-less (it reads
+/// the session time zone, which is unset), so it would come out
+/// `TIMESTAMP_NTZ`. Only this function gets a zone: setting the session time
+/// zone would also zone `to_timestamp` and friends, which Snowflake leaves
+/// `TIMESTAMP_NTZ`. UTC matches how `TIMESTAMP_LTZ` columns are stored.
+fn current_timestamp() -> SfResult<ScalarUDF> {
+    let mut options = ConfigOptions::default();
+    options.execution.time_zone = Some(
+        "UTC"
+            .parse()
+            .map_err(|e| SfError::internal(format!("engine time zone: {e}")))?,
+    );
+    Ok(NowFunc::new_with_config(&options).into())
 }
 
 async fn collect(ctx: &SessionContext, sql: &str) -> SfResult<(SchemaRef, Vec<RecordBatch>)> {
@@ -837,6 +857,28 @@ mod tests {
             res.scan.partitions_scanned, 2,
             "unknown bounds are kept, known ones pruned"
         );
+    }
+
+    #[test]
+    fn current_timestamp_is_an_ltz_instant() {
+        let engine = Engine::new(PartitionStore::in_memory());
+        let res = engine
+            .query(
+                r#"SELECT current_timestamp() AS "A", CURRENT_TIMESTAMP AS "B", now() AS "C""#,
+                vec![],
+            )
+            .unwrap();
+        for (name, ty) in &res.columns {
+            assert_eq!(*ty, SfType::TimestampLtz { scale: 9 }, "{name}");
+        }
+        assert!(
+            res.rows[0]
+                .iter()
+                .all(|v| matches!(v, Value::TimestampLtz(_))),
+            "{:?}",
+            res.rows[0]
+        );
+        assert_eq!(res.rows[0][0], res.rows[0][1], "one instant per statement");
     }
 
     #[test]
