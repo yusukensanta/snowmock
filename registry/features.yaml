@@ -937,7 +937,7 @@
 - { id: 'fn.log', kind: function, name: 'LOG', docs: 'https://docs.snowflake.com/en/sql-reference/functions/log', level: L0, crate: null }
 - { id: 'fn.login_history', kind: function, name: 'LOGIN_HISTORY , LOGIN_HISTORY_BY_USER', docs: 'https://docs.snowflake.com/en/sql-reference/functions/login_history', level: L0, crate: null }
 - { id: 'fn.lower', kind: function, name: 'LOWER', docs: 'https://docs.snowflake.com/en/sql-reference/functions/lower', level: L0, crate: null }
-- { id: 'fn.lpad', kind: function, name: 'LPAD', docs: 'https://docs.snowflake.com/en/sql-reference/functions/lpad', level: L0, crate: null }
+- { id: 'fn.lpad', kind: function, name: 'LPAD', docs: 'https://docs.snowflake.com/en/sql-reference/functions/lpad', level: L2, crate: snowmock-exec, internals_note: docs/internals/casts.md }
 - { id: 'fn.ltrim', kind: function, name: 'LTRIM', docs: 'https://docs.snowflake.com/en/sql-reference/functions/ltrim', level: L0, crate: null }
 - { id: 'fn.map_cat', kind: function, name: 'MAP_CAT', docs: 'https://docs.snowflake.com/en/sql-reference/functions/map_cat', level: L0, crate: null }
 - { id: 'fn.map_construct', kind: function, name: 'MAP_CONSTRUCT', docs: 'https://docs.snowflake.com/en/sql-reference/functions/map_construct', level: L0, crate: null }
@@ -1045,7 +1045,7 @@
 - { id: 'fn.regr_syy', kind: function, name: 'REGR_SYY', docs: 'https://docs.snowflake.com/en/sql-reference/functions/regr_syy', level: L0, crate: null }
 - { id: 'fn.regr_valx', kind: function, name: 'REGR_VALX', docs: 'https://docs.snowflake.com/en/sql-reference/functions/regr_valx', level: L0, crate: null }
 - { id: 'fn.regr_valy', kind: function, name: 'REGR_VALY', docs: 'https://docs.snowflake.com/en/sql-reference/functions/regr_valy', level: L0, crate: null }
-- { id: 'fn.repeat', kind: function, name: 'REPEAT', docs: 'https://docs.snowflake.com/en/sql-reference/functions/repeat', level: L0, crate: null }
+- { id: 'fn.repeat', kind: function, name: 'REPEAT', docs: 'https://docs.snowflake.com/en/sql-reference/functions/repeat', level: L2, crate: snowmock-exec, internals_note: docs/internals/casts.md }
 - { id: 'fn.replace', kind: function, name: 'REPLACE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/replace', level: L0, crate: null }
 - { id: 'fn.replication_group_dangling_references', kind: function, name: 'REPLICATION_GROUP_DANGLING_REFERENCES', docs: 'https://docs.snowflake.com/en/sql-reference/functions/replication_group_dangling_references', level: L0, crate: null }
 - { id: 'fn.replication_group_lag_history', kind: function, name: 'REPLICATION_GROUP_LAG_HISTORY', docs: 'https://docs.snowflake.com/en/sql-reference/functions/replication_group_lag_history', level: L0, crate: null }
@@ -1060,7 +1060,7 @@
 - { id: 'fn.rlike', kind: function, name: '[ NOT ] RLIKE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/rlike', level: L0, crate: null }
 - { id: 'fn.round', kind: function, name: 'ROUND', docs: 'https://docs.snowflake.com/en/sql-reference/functions/round', level: L0, crate: null }
 - { id: 'fn.row_number', kind: function, name: 'ROW_NUMBER', docs: 'https://docs.snowflake.com/en/sql-reference/functions/row_number', level: L0, crate: null }
-- { id: 'fn.rpad', kind: function, name: 'RPAD', docs: 'https://docs.snowflake.com/en/sql-reference/functions/rpad', level: L0, crate: null }
+- { id: 'fn.rpad', kind: function, name: 'RPAD', docs: 'https://docs.snowflake.com/en/sql-reference/functions/rpad', level: L2, crate: snowmock-exec, internals_note: docs/internals/casts.md }
 - { id: 'fn.rtrim', kind: function, name: 'RTRIM', docs: 'https://docs.snowflake.com/en/sql-reference/functions/rtrim', level: L0, crate: null }
 - { id: 'fn.rtrimmed_length', kind: function, name: 'RTRIMMED_LENGTH', docs: 'https://docs.snowflake.com/en/sql-reference/functions/rtrimmed_length', level: L0, crate: null }
 - { id: 'fn.sanitize_webhook_content', kind: function, name: 'SANITIZE_WEBHOOK_CONTENT', docs: 'https://docs.snowflake.com/en/sql-reference/functions/sanitize_webhook_content', level: L0, crate: null }

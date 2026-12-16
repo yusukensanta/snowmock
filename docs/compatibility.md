@@ -112,6 +112,7 @@ These recorded behaviours are easy to get wrong, so each is listed here with the
 - **Integer arguments** (#156); see [casts](internals/casts.md):
   - A function that needs an integer rounds any number half away from zero: `SUBSTR('abcd', 2.5)` is `'cd'`.
   - Out of range, `SUBSTR`, `LEFT` and `RIGHT` give an empty or whole string; `LPAD`, `RPAD`, `ROUND` and `TRUNC` fail with `100038` past 64 bits and `100039` past 32; `REPEAT` fails with `100046`.
+  - `REPEAT`, `LPAD` and `RPAD` fail with `100078` when their result would be longer than 134217728 characters, before building it (#184). A concatenation that long works, where Snowflake fails (#202).
 - **Arithmetic** (#109); see [arithmetic](internals/arithmetic.md):
   - A number literal takes the smallest type for its value: `1.50` is `NUMBER(2,1)`, `1e2` is `NUMBER(3,0)`.
   - `10 / 4` is `2.500000` (`NUMBER(8,6)`): division is never integer division, and it rounds half away from zero.

@@ -25,10 +25,16 @@ def test_applies_the_context_requested_at_login(connect):
         setup.cursor().execute("create database if not exists py_analytics")
         setup.cursor().execute("create schema if not exists py_analytics.raw")
 
-    with connect(user="alice", role="sysadmin", database="py_analytics", schema="raw") as conn:
-        row = conn.cursor().execute(
-            "select current_user(), current_role(), current_database(), current_schema(), current_warehouse()"
-        ).fetchone()
+    with connect(
+        user="alice", role="sysadmin", database="py_analytics", schema="raw"
+    ) as conn:
+        row = (
+            conn.cursor()
+            .execute(
+                "select current_user(), current_role(), current_database(), current_schema(), current_warehouse()"
+            )
+            .fetchone()
+        )
     assert row == ("ALICE", "SYSADMIN", "PY_ANALYTICS", "RAW", None)
 
 
@@ -50,12 +56,18 @@ def test_session_parameters_sent_at_login_show_at_session_level(connect):
         names = [d.name for d in cur.description]
         rows = {r[0]: dict(zip(names, r)) for r in cur.fetchall()}
         no_scope = cur.execute("show parameters like 'TIMEZONE'").fetchall()
-        in_account = cur.execute("show parameters like 'TIMEZONE' in account").fetchall()
+        in_account = cur.execute(
+            "show parameters like 'TIMEZONE' in account"
+        ).fetchall()
 
     def shown(key):
         return rows[key]["value"], rows[key]["default"], rows[key]["level"]
 
-    assert shown("TIMEZONE") == ("Asia/Tokyo", "America/Los_Angeles", "SESSION")
+    assert shown("TIMEZONE") == (
+        "Asia/Tokyo",
+        "America/Los_Angeles",
+        "SESSION",
+    )
     assert shown("QUERY_TAG") == ("probe", "", "SESSION")
     assert shown("CLIENT_PREFETCH_THREADS") == ("7", "4", "SESSION")
     assert shown("AUTOCOMMIT") == ("false", "true", "SESSION")
@@ -69,11 +81,19 @@ def test_session_parameters_sent_at_login_show_at_session_level(connect):
 
 
 def test_session_parameters_default_without_any_sent(conn):
-    rows = conn.cursor().execute("show parameters like 'TIMEZONE' in session").fetchall()
-    assert [(r[0], r[1], r[3]) for r in rows] == [("TIMEZONE", "America/Los_Angeles", "")]
+    rows = (
+        conn.cursor()
+        .execute("show parameters like 'TIMEZONE' in session")
+        .fetchall()
+    )
+    assert [(r[0], r[1], r[3]) for r in rows] == [
+        ("TIMEZONE", "America/Los_Angeles", "")
+    ]
 
 
-@pytest.mark.parametrize("time_zone", [None, "Asia/Tokyo", "UTC", "Europe/Paris"])
+@pytest.mark.parametrize(
+    "time_zone", [None, "Asia/Tokyo", "UTC", "Europe/Paris"]
+)
 def test_timestamp_ltz_renders_in_the_session_time_zone(connect, time_zone):
     # Recorded on Snowflake (#103): the connector renders TIMESTAMP_LTZ in the
     # TIMEZONE the server reports, which is the one sent at login.
@@ -86,7 +106,10 @@ def test_timestamp_ltz_renders_in_the_session_time_zone(connect, time_zone):
         created = dict(zip(names, cur.fetchone()))["created_on"]
     expected = time_zone or "America/Los_Angeles"
     assert str(created.tzinfo) == expected
-    assert created.utcoffset() == created.astimezone(ZoneInfo(expected)).utcoffset()
+    assert (
+        created.utcoffset()
+        == created.astimezone(ZoneInfo(expected)).utcoffset()
+    )
 
 
 def test_current_timestamp_is_ltz_in_the_session_time_zone(connect):
@@ -94,8 +117,13 @@ def test_current_timestamp_is_ltz_in_the_session_time_zone(connect):
     # code 6) with scale 9, with or without parentheses.
     with connect(session_parameters={"TIMEZONE": "Asia/Tokyo"}) as conn:
         cur = conn.cursor()
-        row = cur.execute("select current_timestamp(), current_timestamp").fetchone()
-        assert [(d.type_code, d.scale) for d in cur.description] == [(6, 9), (6, 9)]
+        row = cur.execute(
+            "select current_timestamp(), current_timestamp"
+        ).fetchone()
+        assert [(d.type_code, d.scale) for d in cur.description] == [
+            (6, 9),
+            (6, 9),
+        ]
     for value in row:
         assert str(value.tzinfo) == "Asia/Tokyo"
         assert value.utcoffset() == timedelta(hours=9)
@@ -144,7 +172,9 @@ def test_current_time_functions_reject_bad_arguments(conn, sql, errno):
 
 
 @pytest.mark.parametrize("time_zone", ["Asia/Tokyo", "Asia/Kathmandu"])
-def test_current_time_is_the_time_of_day_in_the_session_time_zone(connect, time_zone):
+def test_current_time_is_the_time_of_day_in_the_session_time_zone(
+    connect, time_zone
+):
     # Recorded on Snowflake (#147): CURRENT_TIME and LOCALTIME are TIME (type
     # code 12) in the session's TIMEZONE, with an optional precision.
     with connect(session_parameters={"TIMEZONE": time_zone}) as conn:
@@ -152,11 +182,18 @@ def test_current_time_is_the_time_of_day_in_the_session_time_zone(connect, time_
         row = cur.execute(
             "select current_timestamp(), current_time(), localtime, current_time(3), localtime(0)"
         ).fetchone()
-        assert [(d.type_code, d.scale) for d in cur.description[1:]] == [(12, 9), (12, 9), (12, 3), (12, 0)]
+        assert [(d.type_code, d.scale) for d in cur.description[1:]] == [
+            (12, 9),
+            (12, 9),
+            (12, 3),
+            (12, 0),
+        ]
     now = row[0]
     assert str(now.tzinfo) == time_zone
     assert row[1] == row[2] == now.time()
-    assert row[3] == now.time().replace(microsecond=now.microsecond // 1000 * 1000)
+    assert row[3] == now.time().replace(
+        microsecond=now.microsecond // 1000 * 1000
+    )
     assert row[4] == now.time().replace(microsecond=0)
 
 
@@ -167,10 +204,22 @@ def test_decodes_each_type_the_way_snowflake_sends_it(conn):
     ).fetchone()
     # NUMBER with a scale comes back as Decimal, exactly. A numeric literal is
     # typed by its value: 12.50 is 12.5, and 1e3 is the integer 1000.
-    assert row == (42, Decimal("12.5"), Decimal("-0.005"), 1000, True, False, "héllo", None)
+    assert row == (
+        42,
+        Decimal("12.5"),
+        Decimal("-0.005"),
+        1000,
+        True,
+        False,
+        "héllo",
+        None,
+    )
     assert type(row[1]) is Decimal and type(row[3]) is int
 
-    described = {d.name: (FIELD_ID_TO_NAME[d.type_code], d.scale) for d in cur.description}
+    described = {
+        d.name: (FIELD_ID_TO_NAME[d.type_code], d.scale)
+        for d in cur.description
+    }
     assert described["I"] == ("FIXED", 0)
     assert described["D"] == ("FIXED", 1)
     assert described["N"] == ("FIXED", 3)
@@ -251,13 +300,31 @@ RECORDED_LITERALS = [
 ]
 
 
-@pytest.mark.parametrize("recorded", RECORDED_LITERALS, ids=[r[0] for r in RECORDED_LITERALS])
+@pytest.mark.parametrize(
+    "recorded", RECORDED_LITERALS, ids=[r[0] for r in RECORDED_LITERALS]
+)
 def test_types_literals_the_way_snowflake_does(conn, recorded):
-    literal, name, type_name, precision, scale, internal_size, nullable, value = recorded
+    (
+        literal,
+        name,
+        type_name,
+        precision,
+        scale,
+        internal_size,
+        nullable,
+        value,
+    ) = recorded
     cur = conn.cursor()
     (fetched,) = cur.execute(f"select {literal}").fetchone()
     (d,) = cur.description
-    assert (d.name, FIELD_ID_TO_NAME[d.type_code], d.precision, d.scale, d.internal_size, d.is_nullable) == (
+    assert (
+        d.name,
+        FIELD_ID_TO_NAME[d.type_code],
+        d.precision,
+        d.scale,
+        d.internal_size,
+        d.is_nullable,
+    ) == (
         name,
         type_name,
         precision,
@@ -276,7 +343,9 @@ def test_rejects_an_integer_literal_over_38_digits(conn):
         conn.cursor().execute("select 123456789012345678901234567890123456789")
     assert (err.value.errno, err.value.sqlstate) == (1067, "42601")
     assert "Error line 1 at position 7" in err.value.msg
-    assert "Integer literal is out of representable range: 1234" in err.value.msg
+    assert (
+        "Integer literal is out of representable range: 1234" in err.value.msg
+    )
 
 
 def test_rejects_minus_plus_literal(conn):
@@ -292,7 +361,14 @@ def test_types_literals_in_one_select_like_snowflake(conn):
     row = cur.execute("select 1, -2.50, 'ab', true, null, 1.5e3").fetchone()
     assert row == (1, Decimal("-2.5"), "ab", True, None, 1500)
     assert [
-        (d.name, FIELD_ID_TO_NAME[d.type_code], d.precision, d.scale, d.internal_size, d.is_nullable)
+        (
+            d.name,
+            FIELD_ID_TO_NAME[d.type_code],
+            d.precision,
+            d.scale,
+            d.internal_size,
+            d.is_nullable,
+        )
         for d in cur.description
     ] == [
         ("1", "FIXED", 1, 0, None, False),
@@ -330,12 +406,20 @@ def test_unions_take_the_widest_branch(conn):
     # longest length of its branches, in either order.
     cur = conn.cursor()
     for sql, expected in [
-        ("select current_time(2) union all select current_time(5)", (12, None, 5)),
-        ("select current_timestamp(6) union all select current_timestamp(3)", (6, None, 6)),
+        (
+            "select current_time(2) union all select current_time(5)",
+            (12, None, 5),
+        ),
+        (
+            "select current_timestamp(6) union all select current_timestamp(3)",
+            (6, None, 6),
+        ),
         ("select 'abc' union all select 'abcdef'", (2, 6, None)),
     ]:
         cur.execute(sql)
-        assert [(d.type_code, d.internal_size, d.scale) for d in cur.description] == [expected], sql
+        assert [
+            (d.type_code, d.internal_size, d.scale) for d in cur.description
+        ] == [expected], sql
 
 
 def test_casts_to_time_take_the_targets_scale(conn):
@@ -346,9 +430,14 @@ def test_casts_to_time_take_the_targets_scale(conn):
         "select '12:34:56.987654321'::time(9)::time(3), '23:59:59.9999'::time(4)::time(0),"
         " current_time(3)::time, try_cast('01:02:03.456789' as time(3))"
     ).fetchone()
-    assert row[:2] == (datetime.time(12, 34, 56, 987000), datetime.time(23, 59, 59))
+    assert row[:2] == (
+        datetime.time(12, 34, 56, 987000),
+        datetime.time(23, 59, 59),
+    )
     assert row[3] == datetime.time(1, 2, 3, 456000)
-    assert [(d.type_code, d.scale, d.is_nullable) for d in cur.description] == [
+    assert [
+        (d.type_code, d.scale, d.is_nullable) for d in cur.description
+    ] == [
         (12, 3, False),
         (12, 0, False),
         (12, 9, False),
@@ -364,11 +453,18 @@ def test_current_date_is_the_date_in_the_session_time_zone(connect):
     for time_zone in ["Pacific/Kiritimati", "Etc/GMT+12", "UTC"]:
         with connect(session_parameters={"TIMEZONE": time_zone}) as conn:
             cur = conn.cursor()
-            row = cur.execute("select current_timestamp(), current_date, current_date()").fetchone()
-            assert [(d.type_code, d.is_nullable) for d in cur.description[1:]] == [(3, False), (3, False)]
+            row = cur.execute(
+                "select current_timestamp(), current_date, current_date()"
+            ).fetchone()
+            assert [
+                (d.type_code, d.is_nullable) for d in cur.description[1:]
+            ] == [(3, False), (3, False)]
         assert row[1] == row[2] == row[0].date()
         dates[time_zone] = row[1]
-    assert dates["Pacific/Kiritimati"] != dates["UTC"] or dates["Etc/GMT+12"] != dates["UTC"]
+    assert (
+        dates["Pacific/Kiritimati"] != dates["UTC"]
+        or dates["Etc/GMT+12"] != dates["UTC"]
+    )
 
 
 def test_conditionals_take_the_widest_branch(conn):
@@ -376,14 +472,20 @@ def test_conditionals_take_the_widest_branch(conn):
     # as precise as their widest branch; a NULL beside a string is unsized.
     cur = conn.cursor()
     cur.execute("create database if not exists py_widths")
-    cur.execute("create or replace table py_widths.public.t (c boolean, s varchar(20) not null, u varchar(5), t2 time(2), t5 time(5))")
-    cur.execute("insert into py_widths.public.t values (true, 'abcdefghijklmnopqrst', null, null, '01:02:03.45678')")
+    cur.execute(
+        "create or replace table py_widths.public.t (c boolean, s varchar(20) not null, u varchar(5), t2 time(2), t5 time(5))"
+    )
+    cur.execute(
+        "insert into py_widths.public.t values (true, 'abcdefghijklmnopqrst', null, null, '01:02:03.45678')"
+    )
     row = cur.execute(
         "select coalesce(u, s), nvl(u, s), case when c then u else s end, case when c then u end,"
         " iff(c, t2, t5), coalesce(t2, t5) from py_widths.public.t"
     ).fetchone()
     assert row[:2] == ("abcdefghijklmnopqrst", "abcdefghijklmnopqrst")
-    assert [(d.type_code, d.internal_size, d.scale) for d in cur.description] == [
+    assert [
+        (d.type_code, d.internal_size, d.scale) for d in cur.description
+    ] == [
         (2, 20, None),
         (2, 20, None),
         (2, 20, None),
@@ -413,11 +515,36 @@ def test_truncate_is_trunc(conn):
     # Recorded on Snowflake (#185): TRUNCATE gives TRUNC's values, named as
     # written. The result scale is still the engine's (#197).
     cur = conn.cursor()
-    cur.execute("select truncate(1.567, 1), trunc(1.567, 1), truncate(-1.567), truncate(1.567, 2.5)")
+    cur.execute(
+        "select truncate(1.567, 1), trunc(1.567, 1), truncate(-1.567), truncate(1.567, 2.5)"
+    )
     assert [d.name for d in cur.description] == [
         "TRUNCATE(1.567, 1)",
         "TRUNC(1.567, 1)",
         "TRUNCATE(-1.567)",
         "TRUNCATE(1.567, 2.5)",
     ]
-    assert cur.fetchone() == (Decimal("1.5"), Decimal("1.5"), Decimal("-1"), Decimal("1.567"))
+    assert cur.fetchone() == (
+        Decimal("1.5"),
+        Decimal("1.5"),
+        Decimal("-1"),
+        Decimal("1.567"),
+    )
+
+
+def test_repeat_and_pad_stop_at_the_longest_string(conn):
+    # Recorded on Snowflake (#184): past 134217728 characters REPEAT, LPAD and
+    # RPAD fail with 100078; a NULL result doesn't fail.
+    cur = conn.cursor()
+    for sql in [
+        "select repeat('a', 200000000)",
+        "select lpad('a', 134217729, 'x')",
+        "select rpad('a', 200000000)",
+    ]:
+        with pytest.raises(ProgrammingError) as e:
+            cur.execute(sql)
+        assert (e.value.errno, e.value.sqlstate) == (100078, "22000"), sql
+    cur.execute(
+        "select repeat('', 200000000), repeat(null, 200000000), lpad('a', 200000000, null)"
+    )
+    assert cur.fetchone() == ("", None, None)
