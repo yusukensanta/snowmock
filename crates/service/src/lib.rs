@@ -796,6 +796,36 @@ mod tests {
     }
 
     #[test]
+    fn wildcard_rename_names_the_result_columns() {
+        // Recorded on Snowflake (#145): unquoted new names are upper-cased,
+        // quoted ones kept.
+        let svc = service();
+        let token = login(&svc).session_token;
+        for sql in [
+            "create database d",
+            "create table t (a int, b int, c int)",
+            "insert into t values (1, 2, 3)",
+        ] {
+            run(&svc, &token, sql);
+        }
+        let names = |sql: &str| -> Vec<String> {
+            run(&svc, &token, sql)
+                .columns
+                .iter()
+                .map(|c| c.name.clone())
+                .collect()
+        };
+        assert_eq!(names("select * rename a as z from t"), ["Z", "B", "C"]);
+        assert_eq!(
+            names(r#"select * rename (a as z, b as "y") from t"#),
+            ["Z", "y", "C"]
+        );
+        assert_eq!(names("select t.* rename c as k from t"), ["A", "B", "K"]);
+        let out = run(&svc, &token, "select * rename a as z from t");
+        assert_eq!(out.rows[0].len(), 3);
+    }
+
+    #[test]
     fn login_normalises_names_and_defaults_the_role() {
         let svc = seeded();
         let out = login(&svc);

@@ -91,12 +91,20 @@ impl CatalogExec<'_> {
             let (_, input) = self.table_input(&name, action)?;
             inputs.push((name, input));
         }
-        let sql = query.render(&|name| {
-            inputs
-                .iter()
-                .find(|(n, _)| n == name)
-                .map_or_else(|| name.clone(), |(_, t)| ObjName(t.name.to_vec()))
-        });
+        let sql = query.render_with_columns(
+            &|name| {
+                inputs
+                    .iter()
+                    .find(|(n, _)| n == name)
+                    .map_or_else(|| name.clone(), |(_, t)| ObjName(t.name.to_vec()))
+            },
+            &|full| {
+                inputs
+                    .iter()
+                    .find(|(_, t)| t.name.as_slice() == full)
+                    .map(|(_, t)| t.columns.iter().map(|c| c.name.clone()).collect())
+            },
+        );
         Ok((sql, inputs.into_iter().map(|(_, t)| t).collect()))
     }
 

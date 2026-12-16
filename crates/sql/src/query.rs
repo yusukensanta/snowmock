@@ -23,9 +23,9 @@ use snowmock_core::SfType;
 use sqlparser::ast::{
     CastKind, DataType, ExactNumberInfo, ExcludeSelectItem, Expr, Function, FunctionArg,
     FunctionArgExpr, FunctionArgumentList, FunctionArguments, Ident, ObjectName, ObjectNamePart,
-    Query, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, TableAlias, TableAliasColumnDef,
-    TableFactor, TimezoneInfo, Visit, VisitMut, Visitor, VisitorMut, WildcardAdditionalOptions,
-    visit_relations,
+    Query, RenameSelectItem, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, TableAlias,
+    TableAliasColumnDef, TableFactor, TimezoneInfo, Visit, VisitMut, Visitor, VisitorMut,
+    WildcardAdditionalOptions, visit_relations,
 };
 
 use crate::names::ObjName;
@@ -472,6 +472,19 @@ fn canon_wildcard(item: &mut SelectItem) {
         Some(ExcludeSelectItem::Multiple(names)) => names.iter_mut().for_each(canon_name),
         None => {}
     }
+    match &mut options.opt_rename {
+        Some(RenameSelectItem::Single(r)) => {
+            canon_ident(&mut r.ident);
+            canon_ident(&mut r.alias);
+        }
+        Some(RenameSelectItem::Multiple(renames)) => {
+            for r in renames {
+                canon_ident(&mut r.ident);
+                canon_ident(&mut r.alias);
+            }
+        }
+        None => {}
+    }
 }
 
 /// Separates a column name from the number that keeps a repeat of it
@@ -607,7 +620,11 @@ fn parts(name: &ObjectName) -> Vec<String> {
 struct QualifyWildcards<'a> {
     sql: &'a SqlQuery,
     resolve: &'a dyn Fn(&ObjName) -> ObjName,
+    columns: &'a ColumnsOf<'a>,
 }
+
+/// The column names of a table, given its full name, when the caller knows it.
+pub type ColumnsOf<'a> = dyn Fn(&[String]) -> Option<Vec<String>> + 'a;
 
 /// What one FROM clause exposes to its SELECT list.
 #[derive(Default)]
@@ -616,6 +633,10 @@ struct Scope {
     names: BTreeSet<String>,
     /// Full names of the tables without an alias.
     tables: Vec<Vec<String>>,
+    /// Full names of the tables with an alias, by alias.
+    aliased: BTreeMap<String, Vec<String>>,
+    /// The full name of the one table the FROM reads, when it is one table.
+    sole: Option<Vec<String>>,
 }
 
 impl QualifyWildcards<'_> {
@@ -624,6 +645,12 @@ impl QualifyWildcards<'_> {
             TableFactor::Table { name, alias, .. } => {
                 if let Some(alias) = alias {
                     scope.names.insert(alias.name.value.clone());
+                    if !self.sql.is_cte(name) {
+                        scope.aliased.insert(
+                            alias.name.value.clone(),
+                            (self.resolve)(&ObjName(parts(name))).0,
+                        );
+                    }
                 } else if self.sql.is_cte(name) {
                     scope.names.extend(parts(name));
                 } else {
@@ -651,6 +678,84 @@ impl QualifyWildcards<'_> {
         }
     }
 
+    /// `* RENAME …` and `t.* RENAME …` as the table's columns, each aliased
+    /// with its new name: the engine has no `RENAME`, and only the service
+    /// knows a table's columns (#145). Any other item, and a wildcard over
+    /// something that isn't a table, stays as it is.
+    fn expand_rename(&self, item: SelectItem, scope: &Scope) -> Vec<SelectItem> {
+        let (qualifier, options) = match &item {
+            SelectItem::Wildcard(o) if o.opt_rename.is_some() => (None, o),
+            SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(n), o)
+                if o.opt_rename.is_some() =>
+            {
+                (Some(n), o)
+            }
+            _ => return vec![item],
+        };
+        let table = match qualifier {
+            None => scope.sole.clone(),
+            Some(name) => {
+                let written = parts(name);
+                match written.as_slice() {
+                    [one] if scope.aliased.contains_key(one) => scope.aliased.get(one).cloned(),
+                    _ => scope
+                        .tables
+                        .iter()
+                        .find(|full| full.ends_with(&written))
+                        .cloned(),
+                }
+            }
+        };
+        let Some(columns) = table.and_then(|t| (self.columns)(&t)) else {
+            return vec![item];
+        };
+        let renames: Vec<(&Ident, &Ident)> = match &options.opt_rename {
+            Some(RenameSelectItem::Single(r)) => vec![(&r.ident, &r.alias)],
+            Some(RenameSelectItem::Multiple(rs)) => {
+                rs.iter().map(|r| (&r.ident, &r.alias)).collect()
+            }
+            None => Vec::new(),
+        };
+        let excluded: Vec<&Ident> = match &options.opt_exclude {
+            Some(ExcludeSelectItem::Single(n)) => n.0.iter().filter_map(|p| p.as_ident()).collect(),
+            Some(ExcludeSelectItem::Multiple(ns)) => ns
+                .iter()
+                .flat_map(|n| n.0.iter().filter_map(|p| p.as_ident()))
+                .collect(),
+            None => Vec::new(),
+        };
+        // A name that isn't a column is the engine's to reject.
+        if renames.iter().any(|(old, _)| !columns.contains(&old.value)) {
+            return vec![item];
+        }
+        columns
+            .iter()
+            .filter(|c| !excluded.iter().any(|e| e.value == **c))
+            .map(|c| {
+                let column = Ident::with_quote('"', c);
+                let expr = match qualifier {
+                    None => Expr::Identifier(column),
+                    Some(name) => {
+                        let mut ids: Vec<Ident> = name
+                            .0
+                            .iter()
+                            .filter_map(|p| p.as_ident().cloned())
+                            .collect();
+                        ids.push(column);
+                        Expr::CompoundIdentifier(ids)
+                    }
+                };
+                match renames.iter().find(|(old, _)| old.value == *c) {
+                    Some((_, new)) => SelectItem::ExprWithAlias {
+                        expr,
+                        alias: (*new).clone(),
+                    },
+                    None => SelectItem::UnnamedExpr(expr),
+                }
+            })
+            .collect()
+    }
+
     fn qualify(&self, body: &mut SetExpr) {
         match body {
             SetExpr::Select(select) => {
@@ -660,6 +765,17 @@ impl QualifyWildcards<'_> {
                     for join in &from.joins {
                         self.scope(&join.relation, &mut scope);
                     }
+                }
+                if let [from] = select.from.as_slice()
+                    && from.joins.is_empty()
+                    && let TableFactor::Table { name, .. } = &from.relation
+                    && !self.sql.is_cte(name)
+                {
+                    scope.sole = Some((self.resolve)(&ObjName(parts(name))).0);
+                }
+                let projection = std::mem::take(&mut select.projection);
+                for item in projection {
+                    select.projection.extend(self.expand_rename(item, &scope));
                 }
                 for item in &mut select.projection {
                     let SelectItem::QualifiedWildcard(
@@ -837,8 +953,26 @@ impl SqlQuery {
     /// fully qualified name `resolve` returns for it.
     #[must_use]
     pub fn render(&self, resolve: &dyn Fn(&ObjName) -> ObjName) -> String {
+        self.render_with_columns(resolve, &|_| None)
+    }
+
+    /// [`render`](Self::render), with the columns of a table (by the full name
+    /// `resolve` gives it) so that `* RENAME` can be expanded.
+    #[must_use]
+    pub fn render_with_columns(
+        &self,
+        resolve: &dyn Fn(&ObjName) -> ObjName,
+        columns: &ColumnsOf<'_>,
+    ) -> String {
         let mut query = self.query.clone();
-        let _ = VisitMut::visit(&mut *query, &mut QualifyWildcards { sql: self, resolve });
+        let _ = VisitMut::visit(
+            &mut *query,
+            &mut QualifyWildcards {
+                sql: self,
+                resolve,
+                columns,
+            },
+        );
         let _ = sqlparser::ast::visit_relations_mut(&mut *query, |rel| {
             if !self.is_cte(rel) {
                 let name = ObjName(
@@ -1323,6 +1457,35 @@ mod tests {
             ),
         ] {
             assert_eq!(query(sql).render(&qualify), rendered, "{sql}");
+        }
+    }
+
+    #[test]
+    fn wildcard_rename_expands_to_the_tables_columns() {
+        let cols = |t: &[String]| {
+            (t.last().map(String::as_str) == Some("T"))
+                .then(|| vec!["A".to_string(), "B".to_string(), "C".to_string()])
+        };
+        let render = |sql: &str| query(sql).render_with_columns(&qualify, &cols);
+        assert_eq!(
+            render("select * rename a as z from t"),
+            r#"SELECT "A" AS "Z", "B", "C" FROM "DB"."S"."T""#
+        );
+        assert_eq!(
+            render(r#"select * rename (a as z, b as "y") from t"#),
+            r#"SELECT "A" AS "Z", "B" AS "y", "C" FROM "DB"."S"."T""#
+        );
+        assert_eq!(
+            render("select x.* exclude c rename a as z from t x"),
+            r#"SELECT "X"."A" AS "Z", "X"."B" FROM "DB"."S"."T" "X""#
+        );
+        // Not a table, or not a column: left to the engine to reject.
+        for sql in [
+            "select * rename a as z from (select 1 a) d",
+            "select * rename q as z from t",
+            "select * rename a as z from t join t2 on true",
+        ] {
+            assert!(render(sql).contains("RENAME"), "{sql}");
         }
     }
 

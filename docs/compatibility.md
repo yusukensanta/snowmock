@@ -39,7 +39,7 @@ How far each Snowflake command and function is supported is tracked in `registry
 - A `NUMBER` (an `INT` column, `2.5`) works where `SUBSTR`, `LEFT`, `RIGHT`, `LPAD`, `RPAD`, `REPEAT`, `ROUND`, `TRUNC`, `SPLIT_PART`, `CHR`, `REGEXP_COUNT` or `REGEXP_INSTR` needs an integer, rounded and range-checked as Snowflake does. A `FLOAT` or string there fails ([casts](internals/casts.md), #156). Zero and negative `SUBSTR` positions and lengths, and `LEFT`/`RIGHT` counts, follow Snowflake (#182); `SUBSTR` of a binary value fails. `TRUNCATE` is `TRUNC` (#185), but both keep the engine's result types (#197) and take only numbers (#198).
 - `IFF` is planned as a `CASE` and typed as Snowflake types it, but mixed branches (a string and a number, a number and a boolean) follow the engine, and `CASE` itself keeps the engine's number types ([conditional-expressions](internals/conditional-expressions.md), #150). `CASE`, `IFF`, `COALESCE`, `NVL`, `NVL2`, and `LAG`/`LEAD` with a default, take the longest length or largest scale of their branches, as Snowflake does; a `NULL` beside a string gives `VARCHAR(134217728)` (#177).
 - A reference to a column name that a result repeats picks the first column. On Snowflake it fails with `002028` (ambiguous column name). A wildcard that repeats a name (`select *, a from t`) fails in the engine (#142).
-- `SELECT * RENAME …` is rejected (#145).
+- `* RENAME` and `t.* RENAME` work over a plain table. Over a join, a subquery or a CTE they are rejected, and so is a rename of a name that isn't a column (#145).
 - There are no session variables: `SET`, `UNSET` and `$var` don't work. `SHOW VARIABLES` lists stored `VARIABLE` objects instead (#114).
 - Not supported yet (`SNOWMOCK-0001`):
   - `UPDATE`, `DELETE` and `MERGE`;
