@@ -391,3 +391,19 @@ def test_conditionals_take_the_widest_branch(conn):
         (12, None, 5),
         (12, None, 5),
     ]
+
+
+def test_substr_left_and_right_take_negative_arguments_like_snowflake(conn):
+    # Recorded on Snowflake (#182): a negative position counts from the end,
+    # 0 is 1, and a negative length or count gives an empty string.
+    cur = conn.cursor()
+    cur.execute(
+        "select substr('abcd', -2), substr('abcd', -3, 2), substr('abcd', -5), substr('abcd', 0, 2), "
+        "substr('abcd', 2, -1), substring('héllo', -3, 2), left('abc', -1), right('abc', -1)"
+    )
+    assert cur.fetchone() == ("cd", "bc", "", "ab", "", "ll", "", "")
+    cur.execute(
+        "select substr(s, p) from (select 'abcd' s, -2 p union all select 'xy', -2 "
+        "union all select 'xy', -3 union all select 'abc', 0) order by 1"
+    )
+    assert [r[0] for r in cur.fetchall()] == ["", "abc", "cd", "xy"]

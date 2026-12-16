@@ -924,7 +924,7 @@
 - { id: 'fn.lead', kind: function, name: 'LEAD', docs: 'https://docs.snowflake.com/en/sql-reference/functions/lead', level: L0, crate: null }
 - { id: 'fn.least', kind: function, name: 'LEAST', docs: 'https://docs.snowflake.com/en/sql-reference/functions/least', level: L0, crate: null }
 - { id: 'fn.least_ignore_nulls', kind: function, name: 'LEAST_IGNORE_NULLS', docs: 'https://docs.snowflake.com/en/sql-reference/functions/least_ignore_nulls', level: L0, crate: null }
-- { id: 'fn.left', kind: function, name: 'LEFT', docs: 'https://docs.snowflake.com/en/sql-reference/functions/left', level: L0, crate: null }
+- { id: 'fn.left', kind: function, name: 'LEFT', docs: 'https://docs.snowflake.com/en/sql-reference/functions/left', level: L2, crate: snowmock-exec, internals_note: docs/internals/casts.md }
 - { id: 'fn.length', kind: function, name: 'LENGTH, LEN', docs: 'https://docs.snowflake.com/en/sql-reference/functions/length', level: L0, crate: null }
 - { id: 'fn.like', kind: function, name: '[ NOT ] LIKE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/like', level: L0, crate: null }
 - { id: 'fn.like_all', kind: function, name: 'LIKE ALL', docs: 'https://docs.snowflake.com/en/sql-reference/functions/like_all', level: L0, crate: null }
@@ -1056,7 +1056,7 @@
 - { id: 'fn.rest_event_history', kind: function, name: 'REST_EVENT_HISTORY', docs: 'https://docs.snowflake.com/en/sql-reference/functions/rest_event_history', level: L0, crate: null }
 - { id: 'fn.result_scan', kind: function, name: 'RESULT_SCAN', docs: 'https://docs.snowflake.com/en/sql-reference/functions/result_scan', level: L0, crate: null }
 - { id: 'fn.reverse', kind: function, name: 'REVERSE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/reverse', level: L0, crate: null }
-- { id: 'fn.right', kind: function, name: 'RIGHT', docs: 'https://docs.snowflake.com/en/sql-reference/functions/right', level: L0, crate: null }
+- { id: 'fn.right', kind: function, name: 'RIGHT', docs: 'https://docs.snowflake.com/en/sql-reference/functions/right', level: L2, crate: snowmock-exec, internals_note: docs/internals/casts.md }
 - { id: 'fn.rlike', kind: function, name: '[ NOT ] RLIKE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/rlike', level: L0, crate: null }
 - { id: 'fn.round', kind: function, name: 'ROUND', docs: 'https://docs.snowflake.com/en/sql-reference/functions/round', level: L0, crate: null }
 - { id: 'fn.row_number', kind: function, name: 'ROW_NUMBER', docs: 'https://docs.snowflake.com/en/sql-reference/functions/row_number', level: L0, crate: null }
@@ -1168,7 +1168,7 @@
 - { id: 'fn.strtok', kind: function, name: 'STRTOK', docs: 'https://docs.snowflake.com/en/sql-reference/functions/strtok', level: L0, crate: null }
 - { id: 'fn.strtok_split_to_table', kind: function, name: 'STRTOK_SPLIT_TO_TABLE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/strtok_split_to_table', level: L0, crate: null }
 - { id: 'fn.strtok_to_array', kind: function, name: 'STRTOK_TO_ARRAY', docs: 'https://docs.snowflake.com/en/sql-reference/functions/strtok_to_array', level: L0, crate: null }
-- { id: 'fn.substr', kind: function, name: 'SUBSTR , SUBSTRING', docs: 'https://docs.snowflake.com/en/sql-reference/functions/substr', level: L0, crate: null }
+- { id: 'fn.substr', kind: function, name: 'SUBSTR , SUBSTRING', docs: 'https://docs.snowflake.com/en/sql-reference/functions/substr', level: L2, crate: snowmock-exec, internals_note: docs/internals/casts.md }
 - { id: 'fn.sum', kind: function, name: 'SUM', docs: 'https://docs.snowflake.com/en/sql-reference/functions/sum', level: L0, crate: null }
 - { id: 'fn.sys_context', kind: function, name: 'SYS_CONTEXT', docs: 'https://docs.snowflake.com/en/sql-reference/functions/sys_context', level: L0, crate: null }
 - { id: 'fn.sys_context_snowflake_application', kind: function, name: 'SYS_CONTEXT (SNOWFLAKE$APPLICATION namespace)', docs: 'https://docs.snowflake.com/en/sql-reference/functions/sys_context_snowflake_application', level: L0, crate: null }

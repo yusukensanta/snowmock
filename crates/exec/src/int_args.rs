@@ -28,6 +28,15 @@
 //!   with `100038`.
 //! - `REPEAT` fails with `100046` when the count is past 32 bits.
 //!
+//! Negative and zero values follow Snowflake, not the engine's
+//! PostgreSQL-style rules (recorded on Snowflake, #182):
+//!
+//! - A `SUBSTR` position of 0 is 1, and a negative one counts from the end:
+//!   `SUBSTR('abcd', -2)` is `'cd'`, and one before the start gives `''`.
+//!   [`SubstrStart`] works it out from each row's length.
+//! - A negative `SUBSTR` length, or `LEFT` or `RIGHT` count, is 0, which
+//!   gives `''` ([`Range::Length`]).
+//!
 //! The functions and argument positions are listed in [`integer_args`].
 
 use std::sync::Arc;
@@ -49,6 +58,8 @@ use snowmock_core::SfError;
 enum Range {
     /// Any value: one past 64 bits is clamped to the nearest 64-bit value.
     Any,
+    /// A length: as [`Range::Any`], and a negative value is 0.
+    Length,
     /// 64 bits: `100038` past them.
     Int64,
     /// 32 bits: `100038` past 64 bits, `100039` past 32.
@@ -63,8 +74,8 @@ const MIN_ANY: i64 = i64::MIN + 1;
 /// The integer argument positions of an engine function, by its engine name.
 fn integer_args(name: &str) -> Option<(&'static [usize], Range)> {
     Some(match name {
-        "substr" => (&[1, 2], Range::Any),
-        "left" | "right" => (&[1], Range::Any),
+        "substr" => (&[1], Range::Any),
+        "left" | "right" => (&[1], Range::Length),
         "chr" => (&[0], Range::Any),
         "regexp_count" => (&[2], Range::Int64),
         "regexp_instr" => (&[2, 3], Range::Int64),
@@ -79,6 +90,8 @@ fn integer_args(name: &str) -> Option<(&'static [usize], Range)> {
 #[derive(Debug)]
 pub(crate) struct Planner {
     any: Arc<ScalarUDF>,
+    length: Arc<ScalarUDF>,
+    start: Arc<ScalarUDF>,
     int64: Arc<ScalarUDF>,
     int32: Arc<ScalarUDF>,
     count: Arc<ScalarUDF>,
@@ -89,6 +102,8 @@ impl Planner {
         let udf = |range| Arc::new(ScalarUDF::from(IntegerArg::new(range)));
         Self {
             any: udf(Range::Any),
+            length: udf(Range::Length),
+            start: Arc::new(ScalarUDF::from(SubstrStart::new())),
             int64: udf(Range::Int64),
             int32: udf(Range::Int32),
             count: udf(Range::Count),
@@ -98,6 +113,7 @@ impl Planner {
     fn wrap(&self, args: Vec<Expr>, positions: &[usize], range: Range) -> Result<Vec<Expr>> {
         let udf = match range {
             Range::Any => &self.any,
+            Range::Length => &self.length,
             Range::Int64 => &self.int64,
             Range::Int32 => &self.int32,
             Range::Count => &self.count,
@@ -117,6 +133,26 @@ impl Planner {
                 }
             })
             .collect()
+    }
+
+    /// `SUBSTR(s, position [, length])`'s arguments: the length as a
+    /// [`Range::Length`], and the position made one the engine's `substr`
+    /// reads as Snowflake's (see [`SubstrStart`]).
+    fn substr(&self, args: Vec<Expr>) -> Result<Vec<Expr>> {
+        let mut args = self.wrap(args, &[1], Range::Any)?;
+        args = self.wrap(args, &[2], Range::Length)?;
+        if let [string, position, ..] = args.as_mut_slice() {
+            let start = match &*position {
+                Expr::Literal(ScalarValue::Int64(Some(p)), _) if *p > 0 => None,
+                Expr::Literal(ScalarValue::Int64(Some(0)), _) => Some(lit(1_i64)),
+                Expr::Literal(ScalarValue::Int64(None) | ScalarValue::Null, _) => None,
+                _ => Some(self.start.call(vec![string.clone(), position.clone()])),
+            };
+            if let Some(start) = start {
+                *position = start;
+            }
+        }
+        Ok(args)
     }
 }
 
@@ -149,7 +185,9 @@ impl ExprPlanner for Planner {
         mut expr: RawScalarExpr,
         _schema: &DFSchema,
     ) -> Result<PlannerResult<RawScalarExpr>> {
-        if let Some((positions, range)) = integer_args(expr.func.name()) {
+        if expr.func.name() == "substr" {
+            expr.args = self.substr(expr.args)?;
+        } else if let Some((positions, range)) = integer_args(expr.func.name()) {
             expr.args = self.wrap(expr.args, positions, range)?;
         }
         Ok(PlannerResult::Original(expr))
@@ -159,11 +197,7 @@ impl ExprPlanner for Planner {
     /// the engine's own planner turns into `substr`. This planner must come
     /// before it.
     fn plan_substring(&self, args: Vec<Expr>) -> Result<PlannerResult<Vec<Expr>>> {
-        Ok(PlannerResult::Original(self.wrap(
-            args,
-            &[1, 2],
-            Range::Any,
-        )?))
+        Ok(PlannerResult::Original(self.substr(args)?))
     }
 }
 
@@ -193,6 +227,7 @@ impl ScalarUDFImpl for IntegerArg {
     fn name(&self) -> &str {
         match self.range {
             Range::Any => "snowmock_int_arg",
+            Range::Length => "snowmock_length_arg",
             Range::Int64 => "snowmock_int64_arg",
             Range::Int32 => "snowmock_int32_arg",
             Range::Count => "snowmock_count_arg",
@@ -274,6 +309,9 @@ impl IntegerArg {
             Range::Any => Ok(n.map_or(i64::MAX, |n| {
                 i64::try_from(n.clamp(MIN_ANY.into(), i64::MAX.into())).unwrap_or(MIN_ANY)
             })),
+            Range::Length => Ok(n.map_or(i64::MAX, |n| {
+                i64::try_from(n.clamp(0, i64::MAX.into())).unwrap_or_default()
+            })),
             Range::Int64 | Range::Int32 => {
                 if fits(i64::MIN.into(), i64::MAX.into()).is_none() {
                     Err(sf(SfError::new(
@@ -314,6 +352,122 @@ impl IntegerArg {
             }
         }
     }
+}
+
+/// `snowmock_substr_start(s, position)`: Snowflake's `SUBSTR` position as
+/// the engine's `substr` reads it.
+///
+/// Snowflake reads a position of 0 as 1 and counts a negative one from the
+/// end of `s`, giving an empty string when that falls before its start. The
+/// engine counts every position from the start, PostgreSQL-style, so the
+/// negative ones depend on each row's length: characters for a string,
+/// bytes for a binary value. A position that isn't a 64-bit integer (a
+/// `FLOAT`, a string) passes through unchanged.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct SubstrStart {
+    signature: Signature,
+}
+
+impl SubstrStart {
+    fn new() -> Self {
+        Self {
+            signature: Signature::any(2, Volatility::Immutable),
+        }
+    }
+}
+
+/// Snowflake's 1-based `position` in a value `len` long, as the engine's.
+fn substr_start(len: usize, position: i64) -> i64 {
+    match position {
+        1.. => position,
+        0 => 1,
+        _ => {
+            let len = i64::try_from(len).unwrap_or(i64::MAX);
+            // Before the first character: past the last, which is empty.
+            match len.saturating_add(position).saturating_add(1) {
+                start @ 1.. => start,
+                _ => len.saturating_add(1),
+            }
+        }
+    }
+}
+
+impl ScalarUDFImpl for SubstrStart {
+    fn name(&self) -> &'static str {
+        "snowmock_substr_start"
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        internal_err!("return_field_from_args is used instead")
+    }
+
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
+        let [_, position] = args.arg_fields else {
+            return internal_err!("{} takes two arguments", self.name());
+        };
+        Ok(Arc::new(Field::new(
+            self.name(),
+            position.data_type().clone(),
+            position.is_nullable(),
+        )))
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let [string, position] = args.args.as_slice() else {
+            return internal_err!("{} takes two arguments", self.name());
+        };
+        if position.data_type() != DataType::Int64 {
+            return Ok(position.clone());
+        }
+        let is_scalar = matches!(
+            (string, position),
+            (ColumnarValue::Scalar(_), ColumnarValue::Scalar(_))
+        );
+        let strings = string.to_array(args.number_rows)?;
+        let positions = position.to_array(args.number_rows)?;
+        let positions = positions.as_primitive::<arrow::datatypes::Int64Type>();
+        let Some(lengths) = lengths(&strings) else {
+            return Ok(position.clone());
+        };
+        let out: Int64Array = positions
+            .iter()
+            .zip(lengths)
+            .map(|(p, len)| p.map(|p| substr_start(len.unwrap_or_default(), p)))
+            .collect();
+        let out: ArrayRef = Arc::new(out);
+        Ok(if is_scalar {
+            ColumnarValue::Scalar(ScalarValue::try_from_array(&out, 0)?)
+        } else {
+            ColumnarValue::Array(out)
+        })
+    }
+}
+
+/// Each value's length: characters for a string, bytes for a binary value,
+/// `None` for a NULL. Another type counts the characters of its text, as the
+/// engine's `substr` reads it; `None` if it has none.
+fn lengths(array: &ArrayRef) -> Option<Vec<Option<usize>>> {
+    let chars = |s: Option<&str>| s.map(|s| s.chars().count());
+    let bytes = |b: Option<&[u8]>| b.map(<[u8]>::len);
+    Some(match array.data_type() {
+        DataType::Utf8 => array.as_string::<i32>().iter().map(chars).collect(),
+        DataType::LargeUtf8 => array.as_string::<i64>().iter().map(chars).collect(),
+        DataType::Utf8View => array.as_string_view().iter().map(chars).collect(),
+        DataType::Binary => array.as_binary::<i32>().iter().map(bytes).collect(),
+        DataType::LargeBinary => array.as_binary::<i64>().iter().map(bytes).collect(),
+        DataType::BinaryView => array.as_binary_view().iter().map(bytes).collect(),
+        DataType::Null => vec![None; array.len()],
+        _ => arrow::compute::cast(array, &DataType::Utf8)
+            .ok()?
+            .as_string::<i32>()
+            .iter()
+            .map(chars)
+            .collect(),
+    })
 }
 
 /// `v / 10^scale` rounded half away from zero, or `None` if it overflows.
@@ -539,6 +693,80 @@ mod tests {
             assert_eq!(value(&e, &expr), Err(code.to_string()), "{expr}");
         }
         assert_eq!(value(&e, "repeat('a', -2147483648)"), text(""));
+    }
+
+    #[test]
+    fn negative_positions_and_lengths_follow_snowflake() {
+        // Recorded on Snowflake (#182).
+        let e = engine();
+        let big = "CAST(1e20 AS DECIMAL(38,0))";
+        for (expr, want) in [
+            ("substr('abcd', -2)".to_string(), "cd"),
+            ("substr('abcd', -4)".into(), "abcd"),
+            ("substr('abcd', -5)".into(), ""),
+            ("substr('abcd', -100)".into(), ""),
+            ("substr('abcd', 0)".into(), "abcd"),
+            ("substr('abcd', 0, 2)".into(), "ab"),
+            ("substr('abcd', 1, 0)".into(), ""),
+            ("substr('abcd', 2, -1)".into(), ""),
+            ("substr('abcd', -2, 1)".into(), "c"),
+            ("substr('abcd', -3, 2)".into(), "bc"),
+            ("substr('abcd', -2, 5)".into(), "cd"),
+            ("substr('abcd', -5, 2)".into(), ""),
+            ("substr('abcd', -6, 3)".into(), ""),
+            ("substr('abcd', -1, 0)".into(), ""),
+            ("substr('abcd', 0, 0)".into(), ""),
+            ("substr('', -1)".into(), ""),
+            ("substring('abcd', -2)".into(), "cd"),
+            ("substr('héllo', -3, 2)".into(), "ll"),
+            ("substr('abcd', -9223372036854775807)".into(), ""),
+            ("substr('abcd', -1.5)".into(), "cd"),
+            (format!("substr('abcd', -{big})"), ""),
+            (format!("substr('abcd', 1, -{big})"), ""),
+            (format!("substr('abcd', -5, {big})"), ""),
+            (format!("substr('abcd', -2, {big})"), "cd"),
+            ("left('abc', 0)".into(), ""),
+            ("left('abc', -1)".into(), ""),
+            ("left('abc', -100)".into(), ""),
+            (format!("left('abc', -{big})"), ""),
+            ("right('abc', 0)".into(), ""),
+            ("right('abc', -1)".into(), ""),
+            ("right('abc', -100)".into(), ""),
+            ("left('héllo', 2)".into(), "hé"),
+            ("right('héllo', 4)".into(), "éllo"),
+        ] {
+            assert_eq!(value(&e, &expr), text(want), "{expr}");
+        }
+    }
+
+    #[test]
+    fn substr_counts_from_the_end_of_each_row() {
+        // A position from a column, over strings of different lengths.
+        let e = engine();
+        let res = e
+            .query(
+                r#"SELECT substr("S", "P") AS "A", substr("S", "P", 2) AS "B", substring("S", "P") AS "C"
+                   FROM (SELECT column1 AS "S", CAST(column2 AS DECIMAL(38,0)) AS "P"
+                         FROM (VALUES ('abcd', -2), ('xy', -2), ('xy', -3), ('héllo', -4), ('abc', 0),
+                                      (NULL, -1), ('abc', NULL)))"#,
+                vec![],
+                T0,
+            )
+            .unwrap();
+        let t = |s: &str| snowmock_core::Value::Text(s.into());
+        let n = snowmock_core::Value::Null;
+        assert_eq!(
+            res.rows,
+            [
+                vec![t("cd"), t("cd"), t("cd")],
+                vec![t("xy"), t("xy"), t("xy")],
+                vec![t(""), t(""), t("")],
+                vec![t("éllo"), t("él"), t("éllo")],
+                vec![t("abc"), t("ab"), t("abc")],
+                vec![n.clone(), n.clone(), n.clone()],
+                vec![n.clone(), n.clone(), n],
+            ]
+        );
     }
 
     #[test]
