@@ -1514,7 +1514,7 @@
 - { id: 'fn.translate', kind: function, name: 'TRANSLATE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/translate', level: L0, crate: null }
 - { id: 'fn.translate_snowflake_cortex', kind: function, name: 'TRANSLATE (SNOWFLAKE.CORTEX)', docs: 'https://docs.snowflake.com/en/sql-reference/functions/translate-snowflake-cortex', level: L0, crate: null }
 - { id: 'fn.trim', kind: function, name: 'TRIM', docs: 'https://docs.snowflake.com/en/sql-reference/functions/trim', level: L0, crate: null }
-- { id: 'fn.trunc', kind: function, name: 'TRUNCATE , TRUNC', docs: 'https://docs.snowflake.com/en/sql-reference/functions/trunc', level: L0, crate: null }
+- { id: 'fn.trunc', kind: function, name: 'TRUNCATE , TRUNC', docs: 'https://docs.snowflake.com/en/sql-reference/functions/trunc', level: L2, crate: snowmock-exec, internals_note: docs/internals/casts.md }
 - { id: 'fn.trunc2', kind: function, name: 'TRUNCATE, TRUNC', docs: 'https://docs.snowflake.com/en/sql-reference/functions/trunc2', level: L0, crate: null }
 - { id: 'fn.try_base64_decode_binary', kind: function, name: 'TRY_BASE64_DECODE_BINARY', docs: 'https://docs.snowflake.com/en/sql-reference/functions/try_base64_decode_binary', level: L0, crate: null }
 - { id: 'fn.try_base64_decode_string', kind: function, name: 'TRY_BASE64_DECODE_STRING', docs: 'https://docs.snowflake.com/en/sql-reference/functions/try_base64_decode_string', level: L0, crate: null }

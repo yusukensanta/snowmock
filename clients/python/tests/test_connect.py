@@ -407,3 +407,17 @@ def test_substr_left_and_right_take_negative_arguments_like_snowflake(conn):
         "union all select 'xy', -3 union all select 'abc', 0) order by 1"
     )
     assert [r[0] for r in cur.fetchall()] == ["", "abc", "cd", "xy"]
+
+
+def test_truncate_is_trunc(conn):
+    # Recorded on Snowflake (#185): TRUNCATE gives TRUNC's values, named as
+    # written. The result scale is still the engine's (#197).
+    cur = conn.cursor()
+    cur.execute("select truncate(1.567, 1), trunc(1.567, 1), truncate(-1.567), truncate(1.567, 2.5)")
+    assert [d.name for d in cur.description] == [
+        "TRUNCATE(1.567, 1)",
+        "TRUNC(1.567, 1)",
+        "TRUNCATE(-1.567)",
+        "TRUNCATE(1.567, 2.5)",
+    ]
+    assert cur.fetchone() == (Decimal("1.5"), Decimal("1.5"), Decimal("-1"), Decimal("1.567"))
