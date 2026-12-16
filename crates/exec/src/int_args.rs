@@ -33,13 +33,13 @@
 //!
 //! - A `SUBSTR` position of 0 is 1, and a negative one counts from the end:
 //!   `SUBSTR('abcd', -2)` is `'cd'`, and one before the start gives `''`.
-//!   [`SubstrStart`] works it out from each row's length.
+//!   [`substr_start_arg`] works it out from each row's length.
 //! - A negative `SUBSTR` length, or `LEFT` or `RIGHT` count, is 0, which
 //!   gives `''` ([`Range::Length`]).
 //!
 //! `REPEAT`, `LPAD` and `RPAD` fail with `100078` when their result would be
 //! longer than 134217728 characters, Snowflake's longest string (recorded on
-//! Snowflake, #184). [`ResultLength`] checks each row's count before the
+//! Snowflake, #184). [`check_result_length`] checks each row's count before the
 //! function builds the string; the engine itself goes up to 2 GB.
 //!
 //! The functions and argument positions are listed in [`integer_args`].
@@ -50,10 +50,11 @@ use arrow::array::{Array, ArrayRef, AsArray, Int64Array};
 use arrow::datatypes::{DataType, Decimal128Type, Field, FieldRef};
 use datafusion::common::{DFSchema, ScalarValue, internal_err};
 use datafusion::error::{DataFusionError, Result};
+use datafusion::logical_expr::expr::ScalarFunction;
 use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawScalarExpr};
 use datafusion::logical_expr::{
     ColumnarValue, Expr, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature,
-    TypeSignature, Volatility, lit,
+    Volatility, lit,
 };
 use datafusion::optimizer::simplify_expressions::{ExprSimplifier, SimplifyContext};
 use snowmock_core::SfError;
@@ -96,12 +97,9 @@ fn integer_args(name: &str) -> Option<(&'static [usize], Range)> {
 pub(crate) struct Planner {
     any: Arc<ScalarUDF>,
     length: Arc<ScalarUDF>,
-    start: Arc<ScalarUDF>,
     int64: Arc<ScalarUDF>,
     int32: Arc<ScalarUDF>,
     count: Arc<ScalarUDF>,
-    repeat_length: Arc<ScalarUDF>,
-    pad_length: Arc<ScalarUDF>,
 }
 
 impl Planner {
@@ -110,12 +108,9 @@ impl Planner {
         Self {
             any: udf(Range::Any),
             length: udf(Range::Length),
-            start: Arc::new(ScalarUDF::from(SubstrStart::new())),
             int64: udf(Range::Int64),
             int32: udf(Range::Int32),
             count: udf(Range::Count),
-            repeat_length: Arc::new(ScalarUDF::from(ResultLength::new(Grow::Repeat))),
-            pad_length: Arc::new(ScalarUDF::from(ResultLength::new(Grow::Pad))),
         }
     }
 
@@ -145,49 +140,39 @@ impl Planner {
     }
 
     /// `SUBSTR(s, position [, length])`'s arguments: the length as a
-    /// [`Range::Length`], and the position made one the engine's `substr`
-    /// reads as Snowflake's (see [`SubstrStart`]).
-    fn substr(&self, args: Vec<Expr>) -> Result<Vec<Expr>> {
+    /// [`Range::Length`], and the position as Snowflake reads it. A constant
+    /// position of 0 becomes 1 here; one that may be negative needs each
+    /// row's string, so the call needs [`Step::SubstrStart`].
+    fn substr(&self, args: Vec<Expr>) -> Result<(Vec<Expr>, Option<Step>)> {
         let mut args = self.wrap(args, &[1], Range::Any)?;
         args = self.wrap(args, &[2], Range::Length)?;
-        if let [string, position, ..] = args.as_mut_slice() {
-            let start = match &*position {
-                Expr::Literal(ScalarValue::Int64(Some(p)), _) if *p > 0 => None,
-                Expr::Literal(ScalarValue::Int64(Some(0)), _) => Some(lit(1_i64)),
-                Expr::Literal(ScalarValue::Int64(None) | ScalarValue::Null, _) => None,
-                _ => Some(self.start.call(vec![string.clone(), position.clone()])),
-            };
-            if let Some(start) = start {
-                *position = start;
+        let step = match args.get_mut(1) {
+            None | Some(Expr::Literal(ScalarValue::Int64(None) | ScalarValue::Null, _)) => None,
+            Some(Expr::Literal(ScalarValue::Int64(Some(p)), _)) if *p > 0 => None,
+            Some(position @ Expr::Literal(ScalarValue::Int64(Some(0)), _)) => {
+                *position = lit(1_i64);
+                None
             }
-        }
-        Ok(args)
-    }
-
-    /// `REPEAT`, `LPAD` and `RPAD`'s count, checked against the longest
-    /// string before the function builds its result (see [`ResultLength`]).
-    /// A constant count that can't be too long (1 or less for `REPEAT`, up to
-    /// the longest string for a pad) is left as it is.
-    fn result_length(&self, mut args: Vec<Expr>, grow: Grow) -> Vec<Expr> {
-        let udf = match grow {
-            Grow::Repeat => &self.repeat_length,
-            Grow::Pad => &self.pad_length,
+            Some(_) => Some(Step::SubstrStart),
         };
-        if let Some(count) = args.get(1) {
-            let fits = match count {
-                Expr::Literal(ScalarValue::Int64(None) | ScalarValue::Null, _) => true,
-                Expr::Literal(ScalarValue::Int64(Some(n)), _) => match grow {
-                    Grow::Repeat => *n <= 1,
-                    Grow::Pad => *n <= i64::from(MAX_STRING),
-                },
-                _ => false,
-            };
-            if !fits {
-                args[1] = udf.call(args.clone());
-            }
-        }
-        args
+        Ok((args, step))
     }
+}
+
+/// Whether a `REPEAT`, `LPAD` or `RPAD` call needs its count checked against
+/// the longest string (see [`Step::ResultLength`]). A constant count that
+/// can't be too long (1 or less for `REPEAT`, up to the longest string for a
+/// pad) needs no check.
+fn result_length_step(args: &[Expr], grow: Grow) -> Option<Step> {
+    let fits = match args.get(1)? {
+        Expr::Literal(ScalarValue::Int64(None) | ScalarValue::Null, _) => true,
+        Expr::Literal(ScalarValue::Int64(Some(n)), _) => match grow {
+            Grow::Repeat => *n <= 1,
+            Grow::Pad => *n <= i64::from(MAX_STRING),
+        },
+        _ => false,
+    };
+    (!fits).then_some(Step::ResultLength(grow))
 }
 
 /// The value of `expr` if it is a constant number.
@@ -219,24 +204,39 @@ impl ExprPlanner for Planner {
         mut expr: RawScalarExpr,
         _schema: &DFSchema,
     ) -> Result<PlannerResult<RawScalarExpr>> {
-        if expr.func.name() == "substr" {
-            expr.args = self.substr(expr.args)?;
+        let step = if expr.func.name() == "substr" {
+            let (args, step) = self.substr(expr.args)?;
+            expr.args = args;
+            step
         } else if let Some((positions, range)) = integer_args(expr.func.name()) {
             expr.args = self.wrap(expr.args, positions, range)?;
             match expr.func.name() {
-                "repeat" => expr.args = self.result_length(expr.args, Grow::Repeat),
-                "lpad" | "rpad" => expr.args = self.result_length(expr.args, Grow::Pad),
-                _ => {}
+                "repeat" => result_length_step(&expr.args, Grow::Repeat),
+                "lpad" | "rpad" => result_length_step(&expr.args, Grow::Pad),
+                _ => None,
             }
-        }
-        Ok(PlannerResult::Original(expr))
+        } else {
+            None
+        };
+        Ok(match step {
+            Some(step) => PlannerResult::Planned(ReadOnce::call(expr.func, step, expr.args)),
+            None => PlannerResult::Original(expr),
+        })
     }
 
     /// `SUBSTR` and `SUBSTRING` are parsed as their own expression, which
     /// the engine's own planner turns into `substr`. This planner must come
     /// before it.
     fn plan_substring(&self, args: Vec<Expr>) -> Result<PlannerResult<Vec<Expr>>> {
-        Ok(PlannerResult::Original(self.substr(args)?))
+        let (args, step) = self.substr(args)?;
+        Ok(match step {
+            Some(step) => PlannerResult::Planned(ReadOnce::call(
+                datafusion::functions::unicode::substr(),
+                step,
+                args,
+            )),
+            None => PlannerResult::Original(args),
+        })
     }
 }
 
@@ -393,26 +393,116 @@ impl IntegerArg {
     }
 }
 
-/// `snowmock_substr_start(s, position)`: Snowflake's `SUBSTR` position as
-/// the engine's `substr` reads it.
-///
-/// Snowflake reads a position of 0 as 1 and counts a negative one from the
-/// end of `s`, giving an empty string when that falls before its start. The
-/// engine counts every position from the start, PostgreSQL-style, so the
-/// negative ones depend on each row's length: characters for a string,
-/// bytes for a binary value. A position that isn't a 64-bit integer (a
-/// `FLOAT`, a string) passes through unchanged.
-#[derive(Debug, PartialEq, Eq, Hash)]
-struct SubstrStart {
-    signature: Signature,
+/// What [`ReadOnce`] does with its evaluated arguments before it calls the
+/// engine's function.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Step {
+    /// `SUBSTR`'s position made the one the engine reads as Snowflake's,
+    /// from each row's string (see [`substr_start_arg`]).
+    SubstrStart,
+    /// `REPEAT`, `LPAD` or `RPAD`'s count checked against the longest
+    /// string, before the function builds its result (see
+    /// [`check_result_length`]).
+    ResultLength(Grow),
 }
 
-impl SubstrStart {
-    fn new() -> Self {
-        Self {
-            signature: Signature::any(2, Volatility::Immutable),
-        }
+/// An engine function that needs its string argument for a [`Step`] before
+/// it runs, and evaluates that string once.
+///
+/// It takes the engine function's arguments, signature and result type.
+/// Each batch's arguments arrive evaluated; the step reads or changes them,
+/// then the engine's function runs on the same values. A helper beside the
+/// function would take the string as an argument of its own, so the plan
+/// would hold it twice: the engine would evaluate it twice, and a volatile
+/// string could differ between the two (#204). The engine's
+/// common-subexpression elimination leaves volatile expressions alone.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct ReadOnce {
+    inner: Arc<ScalarUDF>,
+    step: Step,
+}
+
+impl ReadOnce {
+    /// `inner(args)`, with `step` before it.
+    fn call(inner: Arc<ScalarUDF>, step: Step, args: Vec<Expr>) -> Expr {
+        let udf = ScalarUDF::from(Self { inner, step });
+        Expr::ScalarFunction(ScalarFunction::new_udf(Arc::new(udf), args))
     }
+}
+
+impl ScalarUDFImpl for ReadOnce {
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    fn signature(&self) -> &Signature {
+        self.inner.signature()
+    }
+
+    fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
+        self.inner.coerce_types(arg_types)
+    }
+
+    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
+        self.inner.return_type(arg_types)
+    }
+
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
+        self.inner.return_field_from_args(args)
+    }
+
+    fn invoke_with_args(&self, mut args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let rows = args.number_rows;
+        match self.step {
+            Step::SubstrStart => {
+                if let [string, position, ..] = args.args.as_mut_slice() {
+                    *position = substr_start_arg(string, position, rows)?;
+                }
+            }
+            Step::ResultLength(grow) => check_result_length(grow, &args.args, rows)?,
+        }
+        self.inner.invoke_with_args(args)
+    }
+}
+
+/// Snowflake's `SUBSTR` positions as the engine's `substr` reads them, for
+/// each row's `string`.
+///
+/// Snowflake reads a position of 0 as 1 and counts a negative one from the
+/// end of the string, giving an empty string when that falls before its
+/// start. The engine counts every position from the start, PostgreSQL-style,
+/// so the negative ones depend on each row's length: characters for a
+/// string, bytes for a binary value. A position that isn't a 64-bit integer
+/// (a `FLOAT`, a string) passes through unchanged.
+fn substr_start_arg(
+    string: &ColumnarValue,
+    position: &ColumnarValue,
+    rows: usize,
+) -> Result<ColumnarValue> {
+    if position.data_type() != DataType::Int64 {
+        return Ok(position.clone());
+    }
+    let is_scalar = matches!(
+        (string, position),
+        (ColumnarValue::Scalar(_), ColumnarValue::Scalar(_))
+    );
+    let strings = string.to_array(rows)?;
+    let positions = position.to_array(rows)?;
+    let positions = positions.as_primitive::<arrow::datatypes::Int64Type>();
+    let Some(lengths) = lengths(&strings) else {
+        return Ok(position.clone());
+    };
+    let out: Int64Array = positions
+        .iter()
+        .zip(lengths)
+        .map(|(p, len)| p.map(|p| substr_start(len.unwrap_or_default(), p)))
+        .collect();
+    let out: ArrayRef = Arc::new(out);
+    Ok(if is_scalar {
+        ColumnarValue::Scalar(ScalarValue::try_from_array(&out, 0)?)
+    } else {
+        ColumnarValue::Array(out)
+    })
 }
 
 /// Snowflake's 1-based `position` in a value `len` long, as the engine's.
@@ -428,61 +518,6 @@ fn substr_start(len: usize, position: i64) -> i64 {
                 _ => len.saturating_add(1),
             }
         }
-    }
-}
-
-impl ScalarUDFImpl for SubstrStart {
-    fn name(&self) -> &'static str {
-        "snowmock_substr_start"
-    }
-
-    fn signature(&self) -> &Signature {
-        &self.signature
-    }
-
-    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
-        internal_err!("return_field_from_args is used instead")
-    }
-
-    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
-        let [_, position] = args.arg_fields else {
-            return internal_err!("{} takes two arguments", self.name());
-        };
-        Ok(Arc::new(Field::new(
-            self.name(),
-            position.data_type().clone(),
-            position.is_nullable(),
-        )))
-    }
-
-    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let [string, position] = args.args.as_slice() else {
-            return internal_err!("{} takes two arguments", self.name());
-        };
-        if position.data_type() != DataType::Int64 {
-            return Ok(position.clone());
-        }
-        let is_scalar = matches!(
-            (string, position),
-            (ColumnarValue::Scalar(_), ColumnarValue::Scalar(_))
-        );
-        let strings = string.to_array(args.number_rows)?;
-        let positions = position.to_array(args.number_rows)?;
-        let positions = positions.as_primitive::<arrow::datatypes::Int64Type>();
-        let Some(lengths) = lengths(&strings) else {
-            return Ok(position.clone());
-        };
-        let out: Int64Array = positions
-            .iter()
-            .zip(lengths)
-            .map(|(p, len)| p.map(|p| substr_start(len.unwrap_or_default(), p)))
-            .collect();
-        let out: ArrayRef = Arc::new(out);
-        Ok(if is_scalar {
-            ColumnarValue::Scalar(ScalarValue::try_from_array(&out, 0)?)
-        } else {
-            ColumnarValue::Array(out)
-        })
     }
 }
 
@@ -516,97 +551,50 @@ fn result_length(grow: Grow, chars: usize, n: i64) -> Result<()> {
     )))
 }
 
-/// `snowmock_repeat_length(s, n)` and `snowmock_pad_length(s, n [, pad])`:
-/// the count `n`, once each row's result is known to fit the longest string.
+/// Fails if a row of `REPEAT(s, n)`, `LPAD(s, n [, pad])` or
+/// `RPAD(s, n [, pad])`, given its evaluated arguments, would be longer than
+/// the longest string.
 ///
 /// The engine builds strings of up to 2 GB; Snowflake fails past 134217728
 /// characters. This runs before the function, so a result that is too long
 /// fails before it is built. Rows whose result is NULL don't fail. A count
-/// that isn't a 64-bit integer passes through unchanged.
-#[derive(Debug, PartialEq, Eq, Hash)]
-struct ResultLength {
-    grow: Grow,
-    signature: Signature,
-}
-
-impl ResultLength {
-    fn new(grow: Grow) -> Self {
-        let args = match grow {
-            Grow::Repeat => vec![TypeSignature::Any(2)],
-            Grow::Pad => vec![TypeSignature::Any(2), TypeSignature::Any(3)],
-        };
-        Self {
-            grow,
-            signature: Signature::one_of(args, Volatility::Immutable),
+/// that isn't a 64-bit integer isn't checked.
+fn check_result_length(grow: Grow, args: &[ColumnarValue], rows: usize) -> Result<()> {
+    let [string, count, rest @ ..] = args else {
+        return internal_err!("{grow:?} takes a string and a count");
+    };
+    if count.data_type() != DataType::Int64 {
+        return Ok(());
+    }
+    let counts = count.to_array(rows)?;
+    let counts = counts.as_primitive::<arrow::datatypes::Int64Type>();
+    let strings = string.to_array(rows)?;
+    // A NULL literal's array has no null buffer: read its logical nulls.
+    let pad_nulls = rest
+        .first()
+        .map(|p| p.to_array(rows))
+        .transpose()?
+        .and_then(|p| p.logical_nulls());
+    let chars = match grow {
+        Grow::Repeat => match lengths(&strings) {
+            Some(chars) => chars,
+            None => return Ok(()),
+        },
+        // A pad's result is `n` characters long, whatever `s` is.
+        Grow::Pad => {
+            let nulls = strings.logical_nulls();
+            (0..rows)
+                .map(|i| nulls.as_ref().is_none_or(|n| n.is_valid(i)).then_some(0))
+                .collect()
+        }
+    };
+    for (i, (n, chars)) in counts.iter().zip(chars).enumerate() {
+        let pad_is_null = pad_nulls.as_ref().is_some_and(|n| n.is_null(i));
+        if let (Some(n), Some(chars), false) = (n, chars, pad_is_null) {
+            result_length(grow, chars, n)?;
         }
     }
-}
-
-impl ScalarUDFImpl for ResultLength {
-    fn name(&self) -> &'static str {
-        match self.grow {
-            Grow::Repeat => "snowmock_repeat_length",
-            Grow::Pad => "snowmock_pad_length",
-        }
-    }
-
-    fn signature(&self) -> &Signature {
-        &self.signature
-    }
-
-    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
-        internal_err!("return_field_from_args is used instead")
-    }
-
-    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
-        let [_, count, ..] = args.arg_fields else {
-            return internal_err!("{} takes a string and a count", self.name());
-        };
-        Ok(Arc::new(Field::new(
-            self.name(),
-            count.data_type().clone(),
-            count.is_nullable(),
-        )))
-    }
-
-    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let [string, count, rest @ ..] = args.args.as_slice() else {
-            return internal_err!("{} takes a string and a count", self.name());
-        };
-        if count.data_type() != DataType::Int64 {
-            return Ok(count.clone());
-        }
-        let rows = args.number_rows;
-        let counts = count.to_array(rows)?;
-        let counts = counts.as_primitive::<arrow::datatypes::Int64Type>();
-        let strings = string.to_array(rows)?;
-        // A NULL literal's array has no null buffer: read its logical nulls.
-        let pad_nulls = rest
-            .first()
-            .map(|p| p.to_array(rows))
-            .transpose()?
-            .and_then(|p| p.logical_nulls());
-        let chars = match self.grow {
-            Grow::Repeat => match lengths(&strings) {
-                Some(chars) => chars,
-                None => return Ok(count.clone()),
-            },
-            // A pad's result is `n` characters long, whatever `s` is.
-            Grow::Pad => {
-                let nulls = strings.logical_nulls();
-                (0..rows)
-                    .map(|i| nulls.as_ref().is_none_or(|n| n.is_valid(i)).then_some(0))
-                    .collect()
-            }
-        };
-        for (i, (n, chars)) in counts.iter().zip(chars).enumerate() {
-            let pad_is_null = pad_nulls.as_ref().is_some_and(|n| n.is_null(i));
-            if let (Some(n), Some(chars), false) = (n, chars, pad_is_null) {
-                result_length(self.grow, chars, n)?;
-            }
-        }
-        Ok(count.clone())
-    }
+    Ok(())
 }
 
 /// Each value's length: characters for a string, bytes for a binary value,
@@ -1028,6 +1016,66 @@ mod tests {
                 vec![n.clone(), n.clone(), n],
             ]
         );
+    }
+
+    /// 1000 rows, for queries whose outcome depends on `random()`.
+    const THOUSAND_ROWS: &str = "(VALUES (0),(1),(2),(3),(4),(5),(6),(7),(8),(9)) AS a, \
+         (VALUES (0),(1),(2),(3),(4),(5),(6),(7),(8),(9)) AS b, \
+         (VALUES (0),(1),(2),(3),(4),(5),(6),(7),(8),(9)) AS c";
+
+    #[test]
+    fn a_volatile_string_is_read_once_by_substr() {
+        // `S` is 5 to 24 characters long, different on each evaluation. If
+        // the position were worked out from one evaluation and the string cut
+        // from another, the result would not be 3 characters long (#204).
+        let e = engine();
+        let res = e
+            .query(
+                &format!(
+                    r#"SELECT count(*) AS "N" FROM (
+                         SELECT substr(repeat('x', CAST(5 + floor(random() * 20) AS BIGINT)), -3) AS "R"
+                         FROM {THOUSAND_ROWS})
+                       WHERE length("R") <> 3"#
+                ),
+                vec![],
+                T0,
+            )
+            .unwrap();
+        assert_eq!(
+            res.rows,
+            [vec![snowmock_core::Value::Number {
+                unscaled: 0,
+                scale: 0
+            }]]
+        );
+    }
+
+    #[test]
+    fn a_volatile_string_is_read_once_by_repeat_and_pad() {
+        // `S` is NULL or 'x', different on each evaluation, and the result
+        // would be one character past the longest string. A NULL `S` gives
+        // NULL and an 'x' fails, so no run may give a string: one would mean
+        // the check read a NULL and the function an 'x' (#204).
+        let e = engine();
+        let s = "CASE WHEN random() < 0.5 THEN 'x' END";
+        let n = MAX_STRING + 1;
+        for f in [
+            format!("repeat({s}, {n})"),
+            format!("lpad({s}, {n}, 'y')"),
+            format!("rpad({s}, {n})"),
+        ] {
+            for _ in 0..16 {
+                let got = e
+                    .query(&format!(r#"SELECT {f} IS NULL AS "X""#), vec![], T0)
+                    .map(|r| r.rows[0][0].clone())
+                    .map_err(|e| e.code);
+                assert!(
+                    matches!(&got, Ok(snowmock_core::Value::Boolean(true)))
+                        || got == Err("100078".to_string()),
+                    "{f}: {got:?}"
+                );
+            }
+        }
     }
 
     #[test]
