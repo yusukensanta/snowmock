@@ -25,7 +25,7 @@ Recorded on a trial account (#109, 2026-12-15). Below, `L` is the number of digi
 - The functions compute on 256-bit integers, round half away from zero, and fail as Snowflake does. Other operands (a `FLOAT`, a date, a string) are left to the engine's own operators.
 
 - The engine gives a recursive CTE's columns its anchor's types and casts each step to them, so an anchor `1` (a 64-bit integer) would not take `n + 1` (a `DECIMAL`). `snowmock-sql` (`query.rs`, `widen_anchor`) wraps each column of a recursive CTE's anchor in `snowmock_widen`, which `snowmock-exec` (`widen.rs`) runs: an integer or `DECIMAL(p,s)` becomes `DECIMAL(38,s)`, and other types pass through. A CTE's column list is normalised like other names.
-- The engine names a `VALUES` table's columns `column1`, `column2`, …, in lower case, so a quoted upper-case reference would miss them. `snowmock-sql` (`query.rs`, `name_values_columns`) gives each `VALUES` in a `FROM` a column list `COLUMN1`, `COLUMN2`, … unless the query wrote one. A list with no alias gets the made-up alias `$VALUES`.
+- The engine names a `VALUES` table's columns `column1`, `column2`, …, in lower case, so a quoted upper-case reference would miss them. `snowmock-sql` (`query.rs`, `name_values_columns`) gives each `VALUES` in a `FROM` a column list `COLUMN1`, `COLUMN2`, … unless the query wrote one. A list with no alias gets a made-up one (`$VALUES1`, `$VALUES2`, …).
 
 ## Differences
 

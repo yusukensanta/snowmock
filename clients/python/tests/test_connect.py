@@ -565,3 +565,9 @@ def test_values_tables_name_columns_column1_upwards(conn):
     cur.execute("select column1 from (values (1), (2)) order by 1")
     assert [d.name for d in cur.description] == ["COLUMN1"]
     assert cur.fetchall() == [(1,), (2,)]
+
+
+def test_values_tables_can_be_joined_without_aliases(conn):
+    cur = conn.cursor()
+    cur.execute("select * from values (1) cross join values (2)")
+    assert cur.fetchall() == [(1, 2)]
