@@ -153,6 +153,7 @@ impl VisitorMut for Normalize<'_> {
     fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
         number_literal(expr);
         time_cast(expr);
+        case_marker(expr);
         ControlFlow::Continue(())
     }
 }
@@ -397,6 +398,21 @@ fn call(name: &str, args: Vec<Expr>) -> Expr {
         null_treatment: None,
         over: None,
     })
+}
+
+/// A `CASE`, inside `snowmock_case(…)`: the engine plans `CASE` without
+/// asking a planner, and snowmock's (`snowmock-exec`, `branches.rs`) gives the
+/// result the longest length or largest scale of its branches, as Snowflake
+/// does.
+///
+/// It runs after the expression's children are visited, so the `CASE` it
+/// wraps is not wrapped again.
+fn case_marker(expr: &mut Expr) {
+    if !matches!(expr, Expr::Case { .. }) {
+        return;
+    }
+    let case = std::mem::replace(expr, Expr::value(sqlparser::ast::Value::Null));
+    *expr = call("snowmock_case", vec![case]);
 }
 
 /// A wildcard's qualifier (`t.*`) and `EXCLUDE` names, which the visitor
@@ -958,6 +974,17 @@ mod tests {
         assert_eq!(
             q.render(&qualify),
             r#"SELECT "A"::DECIMAL(10,2) AS "A::NUMBER(10,2)", CAST("A" AS DECIMAL(38,0))::BIGINT AS "A::INT", CAST("A" AS DECIMAL(38,0)) AS "CAST(A AS NUMBER)", TRY_CAST("A" AS DECIMAL(38,0)) AS "TRY_CAST(A AS DECIMAL)", "A"::DOUBLE AS "A::FLOAT", snowmock_cast_varchar("A", 3, false) AS "A::VARCHAR(3)", TRY_CAST(TRY_CAST("A" AS DECIMAL(38,0)) AS BIGINT) AS "TRY_CAST(A AS INT)", snowmock_cast_varchar("A", 134217728, false) AS "A::STRING", snowmock_cast_varchar("A", 1, false) AS "A::CHAR", snowmock_cast_binary("A", 4, true) AS "TRY_CAST(A AS BINARY(4))", snowmock_cast_binary("A", 67108864, false) AS "A::VARBINARY" FROM "DB"."S"."T""#
+        );
+    }
+
+    #[test]
+    fn case_is_marked_for_the_engine() {
+        let q = query(
+            "select case when a > 1 then 'x' else b end, case a when 1 then case when b then 2 end end from t group by 1, 2",
+        );
+        assert_eq!(
+            q.render(&qualify),
+            r#"SELECT snowmock_case(CASE WHEN "A" > 1 THEN 'x' ELSE "B" END) AS "CASE WHEN A > 1 THEN 'X' ELSE B END", snowmock_case(CASE "A" WHEN 1 THEN snowmock_case(CASE WHEN "B" THEN 2 END) END) AS "CASE A WHEN 1 THEN CASE WHEN B THEN 2 END END" FROM "DB"."S"."T" GROUP BY 1, 2"#
         );
     }
 

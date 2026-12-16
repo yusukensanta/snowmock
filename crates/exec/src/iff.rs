@@ -20,7 +20,9 @@
 //! Each number branch is cast to the result type, and a string or binary
 //! result is wrapped in a sized cast ([`crate::sized`]) that carries its
 //! length. Other types are left to the engine's `CASE`, which finds a common
-//! type itself.
+//! type itself; its result gets its branches' widest length or scale by the
+//! same rules, such as the larger scale of two `TIME` or `TIMESTAMP_LTZ`
+//! branches ([`crate::widths`], recorded in #177).
 //!
 //! The result may be NULL when either branch may, even where the condition
 //! rules that out: `IFF(x IS NOT NULL, x, 0)` is nullable on Snowflake. The
@@ -46,6 +48,7 @@ use datafusion::logical_expr::{
 use snowmock_core::SfError;
 
 use crate::arith::{Fixed, MAX_PRECISION, Operand, operand};
+use crate::widths::{self, Rule, Width};
 use crate::{literal, sized};
 
 /// The engine name of `IFF`.
@@ -143,6 +146,7 @@ pub(crate) struct Planner {
     condition: Arc<ScalarUDF>,
     varchar: Arc<ScalarUDF>,
     binary: Arc<ScalarUDF>,
+    width: Arc<ScalarUDF>,
 }
 
 impl Planner {
@@ -151,6 +155,7 @@ impl Planner {
             condition: Arc::new(ScalarUDF::from(Condition::new())),
             varchar: Arc::new(sized::varchar_cast()),
             binary: Arc::new(sized::binary_cast()),
+            width: Arc::new(widths::tag_function()),
         }
     }
 }
@@ -173,6 +178,10 @@ impl ExprPlanner for Planner {
             return Err(sf(argument_error(&[&condition, &a, &b], schema)?));
         }
         let result = result_type(branch(&a, schema)?, branch(&b, schema)?);
+        let width = widths::widest(
+            &[Width::of_expr(&a, schema)?, Width::of_expr(&b, schema)?],
+            Rule::Conditional,
+        );
         let (a, b) = match result {
             Typing::Number((p, s)) => {
                 let ty = DataType::Decimal128(p, i8::try_from(s).unwrap_or(0));
@@ -195,7 +204,8 @@ impl ExprPlanner for Planner {
         Ok(PlannerResult::Planned(match result {
             Typing::Text(length) => sized(&self.varchar, length),
             Typing::Binary(length) => sized(&self.binary, length),
-            Typing::Number(_) | Typing::Engine => case,
+            Typing::Number(_) => case,
+            Typing::Engine => widths::tag(&self.width, case, width),
         }))
     }
 }

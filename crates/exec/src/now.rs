@@ -39,8 +39,9 @@ use datafusion::logical_expr::{
 };
 use snowmock_core::{SfError, SfType};
 
-/// Result-field metadata key holding a current-time function's scale, or a
-/// `TIME(n)` cast's ([`crate::time_scale`]).
+/// Result-field metadata key holding a current-time function's scale, a
+/// `TIME(n)` cast's ([`crate::time_scale`]) or a table column's declared one
+/// ([`crate::widths`]).
 pub(crate) const SCALE: &str = "snowmock.scale";
 
 /// The functions to register in an engine session whose time zone is

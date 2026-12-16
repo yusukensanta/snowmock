@@ -2456,6 +2456,402 @@ mod tests {
         }
     }
 
+    /// Recorded on Snowflake in #191: a UNION takes the largest scale and
+    /// the longest length of its branches, in either order.
+    #[test]
+    fn unions_take_the_widest_branch() {
+        let svc = service();
+        let token = login(&svc).session_token;
+        status(&svc, &token, "create database d");
+        status(
+            &svc,
+            &token,
+            "create table t (c boolean, s varchar(20) not null, u varchar(5), b binary(4), \
+             b8 binary(8), t2 time(2), t5 time(5) not null, l3 timestamp_ltz(3), l6 timestamp_ltz(6))",
+        );
+        let ty = |sql: &str| {
+            let out = run(&svc, &token, sql);
+            let [c] = out.columns.as_slice() else {
+                panic!("{sql}: {:?}", out.columns)
+            };
+            (c.ty, c.nullable)
+        };
+        let time = |scale| SfType::Time { scale };
+        let ltz = |scale| SfType::TimestampLtz { scale };
+        let varchar = |length| SfType::Varchar { length };
+        let binary = |length| SfType::Binary { length };
+        for (sql, expected) in [
+            (
+                "select t5 from t union all select t2 from t",
+                (time(5), true),
+            ),
+            (
+                "select t2 from t union all select t5 from t",
+                (time(5), true),
+            ),
+            ("select t2 from t union select t5 from t", (time(5), true)),
+            (
+                "select current_time(5) union all select current_time(2)",
+                (time(5), false),
+            ),
+            (
+                "select current_time(2) union all select current_time(5)",
+                (time(5), false),
+            ),
+            (
+                "select t2 from t union all select current_time(0)",
+                (time(2), true),
+            ),
+            (
+                "select l3 from t union all select l6 from t",
+                (ltz(6), true),
+            ),
+            (
+                "select l6 from t union all select l3 from t",
+                (ltz(6), true),
+            ),
+            (
+                "select current_timestamp(3) union all select current_timestamp(6)",
+                (ltz(6), false),
+            ),
+            (
+                "select s from t union all select u from t",
+                (varchar(20), true),
+            ),
+            (
+                "select u from t union all select s from t",
+                (varchar(20), true),
+            ),
+            (
+                "select b from t union all select b8 from t",
+                (binary(8), true),
+            ),
+            (
+                "select b8 from t union all select b from t",
+                (binary(8), true),
+            ),
+            // Literals and casts take the longest too (recorded in #109).
+            (
+                "select 'abcdef' union all select 'abc'",
+                (varchar(6), false),
+            ),
+            (
+                "select 'abc' union all select 'abcdef'",
+                (varchar(6), false),
+            ),
+            (
+                "select 'a'::varchar(10) union all select 'a'::varchar(3)",
+                (varchar(10), false),
+            ),
+            ("select s from t union all select 'x'", (varchar(20), false)),
+            // Through a subquery, and with a third branch.
+            (
+                "select x from (select t2 x from t union all select t5 from t) union all select current_time(0)",
+                (time(5), true),
+            ),
+        ] {
+            assert_eq!(ty(sql), expected, "{sql}");
+        }
+    }
+
+    /// A table with a column of each sized type, for the length and scale
+    /// tests (the table recorded on Snowflake in #177 and #191), filled with
+    /// values as long and as precise as each column allows.
+    fn sized_table() -> (Service, String) {
+        let svc = service();
+        let token = login(&svc).session_token;
+        status(&svc, &token, "create database d");
+        status(
+            &svc,
+            &token,
+            "create table t (c boolean, s varchar(20) not null, u varchar(5), b binary(4), \
+             b8 binary(8), t2 time(2), t5 time(5) not null, l3 timestamp_ltz(3), l6 timestamp_ltz(6))",
+        );
+        run(
+            &svc,
+            &token,
+            "insert into t values \
+             (true, 'abcdefghijklmnopqrst', 'vwxyz', x'01020304', x'0102030405060708', \
+              '01:02:03.45', '04:05:06.78901', '2024-01-02 03:04:05.678', '2024-01-02 03:04:05.678901'), \
+             (false, 'ABCDEFGHIJKLMNOPQRST', null, null, x'0807060504030201', \
+              null, '07:08:09.12345', null, '2024-05-06 07:08:09.123456'), \
+             (null, 'short', 'v', x'01', x'01', '10:11:12', '13:14:15', null, null)",
+        );
+        (svc, token)
+    }
+
+    /// Recorded on Snowflake in #177: a conditional is as long, or as precise,
+    /// as its widest branch. A NULL branch beside a string makes it
+    /// `VARCHAR(134217728)`; beside a time or binary value it doesn't count.
+    #[test]
+    fn conditionals_take_the_widest_branch() {
+        let (svc, token) = sized_table();
+        let time = |scale| SfType::Time { scale };
+        let ltz = |scale| SfType::TimestampLtz { scale };
+        let varchar = |length| SfType::Varchar { length };
+        let binary = |length| SfType::Binary { length };
+        let any_null = varchar(134_217_728);
+        for (expr, expected) in [
+            ("iff(c, s, 'x')", varchar(20)),
+            ("iff(c, u, s)", varchar(20)),
+            ("iff(c, s, null)", any_null),
+            ("iff(c, b, b8)", binary(8)),
+            ("iff(c, t2, t5)", time(5)),
+            ("iff(c, t2, null)", time(2)),
+            ("iff(c, t2::time(3), null)", time(3)),
+            ("iff(c, t2, '01:02:03'::time)", time(9)),
+            ("iff(c, l3, l6)", ltz(6)),
+            ("iff(c, null, null)", varchar(0)),
+            ("iff(c, coalesce(u, s), 'x')", varchar(20)),
+            ("case when c then s else u end", varchar(20)),
+            ("case when c then u end", any_null),
+            (
+                "case when c then s when not c then u else 'abc' end",
+                varchar(20),
+            ),
+            ("case when c then 'a' else 'abc' end", varchar(3)),
+            ("case when c then 'abc' end", any_null),
+            ("case when c then null else 'abc' end", any_null),
+            ("case when c then u when c is null then s end", any_null),
+            ("case c when true then u else s end", varchar(20)),
+            ("case when c then t2 else t5 end", time(5)),
+            ("case when c then l3 else null end", ltz(3)),
+            ("case when c then null end", varchar(0)),
+            ("coalesce(s, u)", varchar(20)),
+            ("coalesce(u, s)", varchar(20)),
+            ("coalesce(u, 'abcdefghijklmnopqrstuvwxyz0123')", varchar(30)),
+            ("coalesce(u, s, 'x')", varchar(20)),
+            ("coalesce(u, null)", any_null),
+            ("coalesce(null, u)", any_null),
+            ("coalesce(u, 1::varchar)", any_null),
+            ("coalesce(null, null)", varchar(0)),
+            ("coalesce(b, b8)", binary(8)),
+            ("coalesce(b, x'01')", binary(4)),
+            ("coalesce(t2, t5)", time(5)),
+            ("nvl(u, s)", varchar(20)),
+            ("nvl(u, null)", any_null),
+            ("ifnull(u, s)", varchar(20)),
+            ("ifnull(null, u)", any_null),
+            ("nvl(t2, t5)", time(5)),
+            ("nvl(l3, l6)", ltz(6)),
+            ("nvl2(c, s, u)", varchar(20)),
+            ("nvl2(c, u, null)", any_null),
+            ("nvl2(c, null, null)", varchar(0)),
+            ("nvl2(c, t2, t5)", time(5)),
+            ("nvl2(c, l3, null)", ltz(3)),
+            ("lag(u, 1, 'abcdefghij') over (order by s)", varchar(10)),
+            ("lag(u) over (order by s)", varchar(5)),
+            (
+                "lead(u, 1, 'abcdefghijklmnopqrstuvwxyz') over (order by s)",
+                varchar(26),
+            ),
+        ] {
+            let sql = format!("select {expr} from t");
+            let out = run(&svc, &token, &sql);
+            assert_eq!(out.columns[0].ty, expected, "{sql}");
+        }
+    }
+
+    #[test]
+    fn recursive_cte_columns_have_no_length_or_scale() {
+        // A recursive step may grow past the anchor's length (`v || 'b'` over a
+        // `VARCHAR(5)` anchor), so the columns are unsized, as before table
+        // columns carried their declared length.
+        let (svc, token) = sized_table();
+        for (sql, ty, values) in [
+            (
+                "with recursive r (n, v) as (select 1, u from t where u = 'vwxyz' \
+                 union all select n + 1, v || 'b' from r where n < 3) select v from r order by n",
+                SfType::TEXT,
+                vec!["vwxyz", "vwxyzb", "vwxyzbb"],
+            ),
+            (
+                "with recursive r (n, v) as (select 1, 'a' union all select n + 1, \
+                 case when n < 3 then v || 'b' else v end from r where n < 5) select v from r order by n",
+                SfType::TEXT,
+                vec!["a", "ab", "abb", "abb", "abb"],
+            ),
+            (
+                "with recursive r (n, v) as (select 1, 'a' union all select n + 1, \
+                 coalesce(v, 'zz') from r where n < 3) select v from r order by n",
+                SfType::TEXT,
+                vec!["a", "a", "a"],
+            ),
+        ] {
+            let out = run(&svc, &token, sql);
+            assert_eq!(out.columns[0].ty, ty, "{sql}");
+            let got: Vec<_> = out.rows.iter().map(|r| r[0].clone()).collect();
+            let want: Vec<_> = values.into_iter().map(|v| Value::Text(v.into())).collect();
+            assert_eq!(got, want, "{sql}");
+        }
+        let out = run(
+            &svc,
+            &token,
+            "with recursive r (n, v) as (select 1, t2 from t where t2 is not null \
+             union all select n + 1, '01:02:03.45678'::time(5) from r where n < 2) select v from r",
+        );
+        assert_eq!(out.columns[0].ty, SfType::Time { scale: 9 });
+    }
+
+    /// No value is longer, or more precise, than the type its column reports,
+    /// whatever expression produced it. Lengths and scales ride in metadata
+    /// that the engine copies through some expressions; one copied from the
+    /// wrong argument would report a type narrower than the data.
+    #[test]
+    fn values_fit_the_reported_types() {
+        let (svc, token) = sized_table();
+        let exprs = [
+            "s",
+            "u",
+            "b",
+            "b8",
+            "t2",
+            "t5",
+            "l3",
+            "l6",
+            "upper(u)",
+            "lower(s)",
+            "u || s",
+            "concat(u, s)",
+            "substr(s, 2)",
+            "trim(u)",
+            "replace(u, 'v', 'vvvvvvvv')",
+            "lpad(u, 12, '*')",
+            "repeat(u, 3)",
+            "reverse(s)",
+            "regexp_replace(u, 'v', 'vvvv')",
+            "nullif(u, s)",
+            "greatest(u, s)",
+            "least(u, s)",
+            "iff(c, u, s)",
+            "iff(c, s, u)",
+            "iff(c, u, 'abcdefghijklmnop')",
+            "iff(c, b, b8)",
+            "iff(c, t2, t5)",
+            "iff(c, t5, t2)",
+            "iff(c, l3, l6)",
+            "case when c then u else s end",
+            "case when c then u end",
+            "case c when true then u else s end",
+            "case when c then t2 else t5 end",
+            "case when c then l3 else l6 end",
+            "coalesce(u, s)",
+            "coalesce(u, 'abcdefghijklmnop')",
+            "coalesce(u, 12345678::varchar)",
+            "coalesce(b, b8)",
+            "coalesce(t2, t5)",
+            "coalesce(l3, l6)",
+            "coalesce(u, upper(s))",
+            "nvl(u, s)",
+            "ifnull(u, s)",
+            "nvl2(c, u, s)",
+            "nvl2(c, t2, t5)",
+            "lag(u, 1, 'abcdefghijklmnop') over (order by s)",
+            "lead(u, 2, 'abcdefghijklmnop') over (order by s)",
+            "lag(b, 1, x'0102030405060708090a') over (order by s)",
+            "first_value(s) over (order by s)",
+            "max(u) over ()",
+            "min(t5) over ()",
+            "u::varchar",
+            "u::varchar(30)",
+            "t5::time",
+            "t5::time(1)",
+            "l6::time",
+            "t2::varchar",
+            "l3::varchar",
+        ];
+        let sqls = exprs.iter().map(|e| format!("select {e} from t")).chain([
+            "select u from t union all select s from t".to_string(),
+            "select t2 from t union all select t5 from t".to_string(),
+            "select u from t intersect select s from t".to_string(),
+            "select u from t except select s from t".to_string(),
+            "select max(u), min(s), max(t2), min(t5), max(l3) from t".to_string(),
+            "select x from (select coalesce(u, s) x from t) union all select 'y'".to_string(),
+        ]);
+        for sql in sqls {
+            assert_values_fit(&sql, &run(&svc, &token, &sql));
+        }
+    }
+
+    /// As [`values_fit_the_reported_types`], through recursive CTEs, whose
+    /// steps may grow past the anchor's length or scale, and subqueries in
+    /// expressions.
+    #[test]
+    fn values_fit_through_recursion_and_subqueries() {
+        let (svc, token) = sized_table();
+        for sql in [
+            // A recursive step may grow past the anchor's length or scale.
+            "with recursive r (n, v) as (select 1, u from t where u is not null \
+             union all select n + 1, v || 'b' from r where n < 3) select v from r"
+                .to_string(),
+            "with recursive r (n, v) as (select 1, 'a' union all select n + 1, \
+             case when n < 3 then v || 'b' else v end from r where n < 5) select v from r"
+                .to_string(),
+            "with recursive r (n, v) as (select 1, 'abc' union all select n + 1, \
+             case when n < 3 then 'a' else v end from r where n < 3) select v from r"
+                .to_string(),
+            "with recursive r (n, v) as (select 1, 'a' union all select n + 1, \
+             coalesce(v, 'zz') from r where n < 3) select v from r"
+                .to_string(),
+            "with recursive r (n, v) as (select 1, 'a' union all select n + 1, \
+             nvl(v, 'zz') || 'x' from r where n < 3) select v from r"
+                .to_string(),
+            "with recursive r (n, v) as (select 1, u from t where u is not null \
+             union all select n + 1, coalesce(v, 'abcdefgh') || 'x' from r where n < 3) select v from r"
+                .to_string(),
+            // The same inside subqueries in expressions.
+            "select (select max(x) from (select t5 x from t union all select t2 from t) \
+             where x < '05:00:00')"
+                .to_string(),
+            "select (select min(x) from (select lag(u, 1, 'abcdefghij') over (order by s) x from t))"
+                .to_string(),
+            "with recursive r (n, v) as (select 1, u from t where u = 'vwxyz' \
+             union all select n + 1, v || 'b' from r where n < 3) \
+             select s, (select max(v) from r) from t"
+                .to_string(),
+            "with recursive r (n, v) as (select 1, u from t where u = 'vwxyz' \
+             union all select n + 1, v || 'b' from r where n < 3) \
+             select v from r where v in (select v from r where n > 1)"
+                .to_string(),
+            "select s from t where s in (with recursive r (n, v) as (select 1, u from t \
+             where u = 'vwxyz' union all select n + 1, v || 'b' from r where n < 3) select v from r)"
+                .to_string(),
+            "with recursive r (n, v) as (select 1, 'a' union all select n + 1, \
+             case when n < 3 then v || 'b' else v end from r where n < 5) \
+             select s from t where exists (select 1 from r where v = t.u)"
+                .to_string(),
+            "with recursive r (n, v) as (select 1, t2 from t where t2 is not null \
+             union all select n + 1, case when n < 3 then '01:02:03.45678'::time(5) else v end from r where n < 3) \
+             select v from r"
+                .to_string(),
+        ] {
+            assert_values_fit(&sql, &run(&svc, &token, &sql));
+        }
+    }
+
+    /// Asserts that no value of `out` is longer or more precise than its
+    /// column's reported type.
+    fn assert_values_fit(sql: &str, out: &QueryOutcome) {
+        for (i, column) in out.columns.iter().enumerate() {
+            for row in &out.rows {
+                let fits = match (column.ty, &row[i]) {
+                    (SfType::Varchar { length }, Value::Text(t)) => {
+                        t.chars().count() <= length as usize
+                    }
+                    (SfType::Binary { length }, Value::Binary(b)) => b.len() <= length as usize,
+                    (SfType::Time { scale }, Value::Time(n)) => {
+                        n % 10_i64.pow(9 - u32::from(scale)) == 0
+                    }
+                    (SfType::TimestampLtz { scale }, Value::TimestampLtz(n)) => {
+                        n % 10_i128.pow(9 - u32::from(scale)) == 0
+                    }
+                    _ => true,
+                };
+                assert!(fits, "{sql}: {:?} holds {:?}", column.ty, row[i]);
+            }
+        }
+    }
+
     #[test]
     fn casts_to_time_take_the_targets_scale_and_truncate() {
         // 2024-03-01 12:34:56.789012 UTC: the current time has a fraction.

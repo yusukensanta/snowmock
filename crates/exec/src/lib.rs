@@ -15,15 +15,18 @@
 //! runtimes. Callers in async code should call it from a blocking task.
 
 mod arith;
+mod branches;
 mod cast;
 mod iff;
 mod int_args;
 mod literal;
 mod now;
+mod plan_widths;
 mod sized;
 mod table;
 mod time_scale;
 mod widen;
+mod widths;
 
 use std::sync::{Arc, Mutex, mpsc};
 
@@ -327,7 +330,10 @@ fn table_schema(columns: &[ColumnSpec]) -> SfResult<SchemaRef> {
     Ok(Arc::new(Schema::new(
         columns
             .iter()
-            .map(|c| Ok(Field::new(&c.name, arrow_type(c.ty)?, c.nullable)))
+            .map(|c| {
+                Ok(Field::new(&c.name, arrow_type(c.ty)?, c.nullable)
+                    .with_metadata(widths::declared(c.ty)))
+            })
             .collect::<SfResult<Vec<_>>>()?,
     )))
 }
@@ -394,12 +400,15 @@ fn context(
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
     ctx.register_expr_planner(Arc::new(iff::Planner::new()))
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
+    ctx.register_expr_planner(Arc::new(branches::Planner::new()))
+        .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
     for f in now::functions(&time.time_zone)
         .into_iter()
         .chain(iff::functions())
         .chain(sized::functions())
         .chain(widen::functions())
         .chain([time_scale::function()])
+        .chain(branches::functions())
     {
         ctx.register_udf(f);
     }
@@ -501,7 +510,9 @@ async fn plan(ctx: &SessionContext, sql: &str) -> SfResult<DataFrame> {
         .map_err(|e| engine_error(&e))?
         .into_parts();
     state.execution_props_mut().query_execution_start_time = start;
-    let plan = literal::with_lengths(plan).map_err(|e| engine_error(&e))?;
+    let plan = literal::with_lengths(plan)
+        .and_then(plan_widths::widest)
+        .map_err(|e| engine_error(&e))?;
     Ok(DataFrame::new(state, plan))
 }
 

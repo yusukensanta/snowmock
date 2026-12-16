@@ -325,6 +325,19 @@ def test_dict_cursor_uses_column_names(conn):
     assert row == {"A": 1, "B": "x"}
 
 
+def test_unions_take_the_widest_branch(conn):
+    # Recorded on Snowflake (#191): a UNION takes the largest scale and the
+    # longest length of its branches, in either order.
+    cur = conn.cursor()
+    for sql, expected in [
+        ("select current_time(2) union all select current_time(5)", (12, None, 5)),
+        ("select current_timestamp(6) union all select current_timestamp(3)", (6, None, 6)),
+        ("select 'abc' union all select 'abcdef'", (2, 6, None)),
+    ]:
+        cur.execute(sql)
+        assert [(d.type_code, d.internal_size, d.scale) for d in cur.description] == [expected], sql
+
+
 def test_casts_to_time_take_the_targets_scale(conn):
     # Recorded on Snowflake (#187): a cast to TIME(n) truncates to n digits and
     # has scale n; TIME is TIME(9), whatever the input's scale.
@@ -356,3 +369,25 @@ def test_current_date_is_the_date_in_the_session_time_zone(connect):
         assert row[1] == row[2] == row[0].date()
         dates[time_zone] = row[1]
     assert dates["Pacific/Kiritimati"] != dates["UTC"] or dates["Etc/GMT+12"] != dates["UTC"]
+
+
+def test_conditionals_take_the_widest_branch(conn):
+    # Recorded on Snowflake (#177): CASE, COALESCE, NVL and IFF are as long or
+    # as precise as their widest branch; a NULL beside a string is unsized.
+    cur = conn.cursor()
+    cur.execute("create database if not exists py_widths")
+    cur.execute("create or replace table py_widths.public.t (c boolean, s varchar(20) not null, u varchar(5), t2 time(2), t5 time(5))")
+    cur.execute("insert into py_widths.public.t values (true, 'abcdefghijklmnopqrst', null, null, '01:02:03.45678')")
+    row = cur.execute(
+        "select coalesce(u, s), nvl(u, s), case when c then u else s end, case when c then u end,"
+        " iff(c, t2, t5), coalesce(t2, t5) from py_widths.public.t"
+    ).fetchone()
+    assert row[:2] == ("abcdefghijklmnopqrst", "abcdefghijklmnopqrst")
+    assert [(d.type_code, d.internal_size, d.scale) for d in cur.description] == [
+        (2, 20, None),
+        (2, 20, None),
+        (2, 20, None),
+        (2, 134217728, None),
+        (12, None, 5),
+        (12, None, 5),
+    ]
