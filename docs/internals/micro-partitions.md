@@ -26,6 +26,7 @@ The work follows Snowflake's three layers. Each layer's crate does only its own 
    - **Identifier rules.** Snowflake upper-cases unquoted identifiers and DataFusion lower-cases them. Instead of translating at run time, `SqlQuery` normalises once: every identifier becomes canonical and quoted, function names are lower-cased (DataFusion's convention), and every projected expression gets an alias with the name Snowflake would give the column.
    - Example: `select a, count(*) from t` becomes `SELECT "A" AS "A", count(*) AS "COUNT(*)" FROM "DB"."S"."T"`.
    - A wildcard's qualifier and its `EXCLUDE` names follow the same rules. A qualifier that names an unaliased table also becomes the table's full name, because the engine matches a wildcard's qualifier exactly (a column's qualifier may be partial): `select t.* exclude a from t` becomes `SELECT "DB"."S"."T".* EXCLUDE "A" FROM "DB"."S"."T"` (#143).
+   - `* RENAME` and `t.* RENAME` over a plain table are expanded by `SqlQuery::render_with_columns`, which the service gives each table's columns: `select * rename a as z from t` becomes `SELECT "A" AS "Z", "B" FROM …` (#145).
    - **Repeated names.** A Snowflake result may repeat a column name (`select 7, 7` gives two columns named `7`; recorded in #139), but the engine needs distinct names within a projection. So the second `7` is aliased `7` followed by U+001F and `2`, the third by U+001F and `3`, and so on. `snowmock_sql::column_name` drops that suffix when `exec` names the result columns. Repeats come back under Snowflake's names, also through a subquery's `*` and in `UNION ALL`, and `INSERT … SELECT` accepts them.
    - **Computed names.** An unaliased item that is not a column reference is named after its text in the statement, upper-cased (recorded in #149): `a+1` stays `A+1`, `abs( a )` stays `ABS( A )`, and string literals and quoted identifiers inside are upper-cased too (`'x'||"b"` is `'X'||"B"`). Comments, spaces and line breaks inside the item are kept; those around it are dropped. A name stops at 255 characters. A column in parentheses, `(a)`, is still named `A`. The parser's spans leave out parts of some expressions (a unary minus, parentheses, a cast's type), so `source.rs` finds each item by parsing the projection again from the statement's tokens. A bind keeps its placeholder in the name (`a+?` is `A+?`), because binds are substituted into the parsed query, not into the text.
    - **Routing.** Engine-free `SELECT`s (constants, context functions, binds) keep their own path. Anything else is a `Compiled::Query`.
@@ -49,7 +50,7 @@ The work follows Snowflake's three layers. Each layer's crate does only its own 
   - `VARIANT`/`OBJECT`/`ARRAY`/`TIMESTAMP_TZ` columns with data;
   - `INSERT OVERWRITE` and multi-table INSERT;
   - views;
-  - `* RENAME …`, which the engine doesn't implement (#145);
+  - `* RENAME …` over anything but one plain table, which the engine doesn't implement (#145);
   - `UPDATE`/`DELETE`/`MERGE`.
 - Functions and operators are DataFusion's. Many match Snowflake's names and behaviour, but not all.
   - Unknown functions fail with `002140`. Context functions (`CURRENT_USER()`, …) only work in engine-free SELECT statements.
