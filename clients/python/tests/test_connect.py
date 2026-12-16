@@ -548,3 +548,20 @@ def test_repeat_and_pad_stop_at_the_longest_string(conn):
         "select repeat('', 200000000), repeat(null, 200000000), lpad('a', 200000000, null)"
     )
     assert cur.fetchone() == ("", None, None)
+
+
+def test_values_tables_name_columns_column1_upwards(conn):
+    # Recorded on Snowflake (#200): a VALUES table's columns are COLUMN1, …
+    cur = conn.cursor()
+    cur.execute("select column1, column2 from values ('a', 1), ('b', 2) order by 1")
+    assert [d.name for d in cur.description] == ["COLUMN1", "COLUMN2"]
+    assert cur.fetchall() == [("a", 1), ("b", 2)]
+    cur.execute("select * from values ('a', 1), ('b', 2) order by 1")
+    assert [d.name for d in cur.description] == ["COLUMN1", "COLUMN2"]
+    cur.execute("select v.column1 from values (1), (2) as v order by 1")
+    assert cur.fetchall() == [(1,), (2,)]
+    cur.execute("select x from values (1), (2) as v(x) order by 1")
+    assert [d.name for d in cur.description] == ["X"]
+    cur.execute("select column1 from (values (1), (2)) order by 1")
+    assert [d.name for d in cur.description] == ["COLUMN1"]
+    assert cur.fetchall() == [(1,), (2,)]

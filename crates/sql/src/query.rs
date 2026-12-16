@@ -23,8 +23,9 @@ use snowmock_core::SfType;
 use sqlparser::ast::{
     CastKind, DataType, ExactNumberInfo, ExcludeSelectItem, Expr, Function, FunctionArg,
     FunctionArgExpr, FunctionArgumentList, FunctionArguments, Ident, ObjectName, ObjectNamePart,
-    Query, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, TableFactor, TimezoneInfo, Visit,
-    VisitMut, Visitor, VisitorMut, WildcardAdditionalOptions, visit_relations,
+    Query, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, TableAlias, TableAliasColumnDef,
+    TableFactor, TimezoneInfo, Visit, VisitMut, Visitor, VisitorMut, WildcardAdditionalOptions,
+    visit_relations,
 };
 
 use crate::names::ObjName;
@@ -113,6 +114,7 @@ impl VisitorMut for Normalize<'_> {
     }
 
     fn pre_visit_table_factor(&mut self, factor: &mut TableFactor) -> ControlFlow<()> {
+        name_values_columns(factor);
         let (TableFactor::Table { alias, .. } | TableFactor::Derived { alias, .. }) = factor else {
             return ControlFlow::Continue(());
         };
@@ -155,6 +157,41 @@ impl VisitorMut for Normalize<'_> {
         time_cast(expr);
         case_marker(expr);
         ControlFlow::Continue(())
+    }
+}
+
+/// A `VALUES` list used as a table names its columns `COLUMN1`, `COLUMN2`, …
+/// in Snowflake; the engine uses the lower-case `column1`, which no quoted,
+/// upper-cased reference would match. Give the list a column list of the
+/// Snowflake names unless the query wrote one. An alias the query didn't
+/// write is made up (`$VALUES`), as the engine needs one to rename columns.
+fn name_values_columns(factor: &mut TableFactor) {
+    let TableFactor::Derived {
+        subquery, alias, ..
+    } = factor
+    else {
+        return;
+    };
+    let SetExpr::Values(values) = subquery.body.as_ref() else {
+        return;
+    };
+    if alias.as_ref().is_some_and(|a| !a.columns.is_empty()) {
+        return;
+    }
+    let width = values.rows.first().map_or(0, |row| row.content.len());
+    let columns = (1..=width)
+        .map(|n| TableAliasColumnDef::from_name(format!("COLUMN{n}")))
+        .collect();
+    match alias {
+        Some(alias) => alias.columns = columns,
+        None => {
+            *alias = Some(TableAlias {
+                explicit: true,
+                name: Ident::new("$VALUES"),
+                columns,
+                at: None,
+            });
+        }
     }
 }
 
@@ -1089,6 +1126,26 @@ mod tests {
         assert_eq!(
             q.render(&qualify),
             r#"SELECT 1.5 AS "1.50", 7.1 AS "007.10", 1 AS "1.0", 0 AS "0.000", 100 AS "1E2", CAST(0.0015 AS DECIMAL(5,4)) AS "1.5E-3", CAST(0.5 AS DECIMAL(2,1)) AS ".5", 100.25 AS "100.250", 12 AS "12", CAST('1e40' AS DOUBLE) AS "1E40", "A" + 2.5 AS "A + 2.50" FROM "DB"."S"."T""#
+        );
+    }
+
+    #[test]
+    fn values_tables_name_their_columns_column1_upwards() {
+        let render = |sql: &str| query(sql).render(&qualify);
+        // No alias, a bare alias and a derived table all get COLUMN1.. names.
+        for sql in [
+            "select column1, column2 from values ('a', 1), ('b', 2)",
+            "select v.column1 from values ('a', 1) as v",
+            "select column1 from (values ('a', 1))",
+        ] {
+            let out = render(sql);
+            assert!(out.contains(r#"("COLUMN1", "COLUMN2")"#), "{sql}: {out}");
+        }
+        // A column list the query wrote is kept.
+        let out = render("select x from values (1), (2) as v(x)");
+        assert!(
+            out.contains(r#"AS "V" ("X")"#) && !out.contains("COLUMN1"),
+            "{out}"
         );
     }
 
