@@ -724,7 +724,19 @@ impl QualifyWildcards<'_> {
                 .collect(),
             None => Vec::new(),
         };
-        // A name that isn't a column is the engine's to reject.
+        // Options this expansion doesn't apply (`REPLACE`, `ILIKE`, `EXCEPT`),
+        // and names that aren't columns or are both excluded and renamed, are
+        // the engine's to reject.
+        if options.opt_replace.is_some()
+            || options.opt_ilike.is_some()
+            || options.opt_except.is_some()
+            || excluded.iter().any(|e| !columns.contains(&e.value))
+            || renames
+                .iter()
+                .any(|(old, _)| excluded.iter().any(|e| e.value == old.value))
+        {
+            return vec![item];
+        }
         if renames.iter().any(|(old, _)| !columns.contains(&old.value)) {
             return vec![item];
         }
@@ -1483,6 +1495,9 @@ mod tests {
         for sql in [
             "select * rename a as z from (select 1 a) d",
             "select * rename q as z from t",
+            "select * replace (a + 1 as a) rename b as z from t",
+            "select * exclude a rename a as z from t",
+            "select * exclude q rename a as z from t",
             "select * rename a as z from t join t2 on true",
         ] {
             assert!(render(sql).contains("RENAME"), "{sql}");
