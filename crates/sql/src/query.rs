@@ -23,8 +23,9 @@ use snowmock_core::SfType;
 use sqlparser::ast::{
     CastKind, DataType, ExactNumberInfo, ExcludeSelectItem, Expr, Function, FunctionArg,
     FunctionArgExpr, FunctionArgumentList, FunctionArguments, Ident, ObjectName, ObjectNamePart,
-    Query, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, TableFactor, TimezoneInfo, Visit,
-    VisitMut, Visitor, VisitorMut, WildcardAdditionalOptions, visit_relations,
+    Query, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, TableAlias, TableAliasColumnDef,
+    TableFactor, TimezoneInfo, Visit, VisitMut, Visitor, VisitorMut, WildcardAdditionalOptions,
+    visit_relations,
 };
 
 use crate::names::ObjName;
@@ -86,6 +87,8 @@ fn output_name(item: &SelectItem, text: Option<&str>) -> Option<String> {
 /// naming computed items from `source`, the statement text, when there is one.
 struct Normalize<'a> {
     source: Option<Source<'a>>,
+    /// `VALUES` lists given a made-up alias so far; keeps the aliases apart.
+    values_seen: usize,
 }
 
 impl VisitorMut for Normalize<'_> {
@@ -113,6 +116,7 @@ impl VisitorMut for Normalize<'_> {
     }
 
     fn pre_visit_table_factor(&mut self, factor: &mut TableFactor) -> ControlFlow<()> {
+        name_values_columns(factor, &mut self.values_seen);
         let (TableFactor::Table { alias, .. } | TableFactor::Derived { alias, .. }) = factor else {
             return ControlFlow::Continue(());
         };
@@ -156,6 +160,41 @@ impl VisitorMut for Normalize<'_> {
         case_marker(expr);
         ControlFlow::Continue(())
     }
+}
+
+/// A `VALUES` list used as a table names its columns `COLUMN1`, `COLUMN2`, …
+/// in Snowflake; the engine uses the lower-case `column1`, which no quoted,
+/// upper-cased reference would match. Give the list a column list of the
+/// Snowflake names unless the query wrote one. An alias the query didn't
+/// write is made up (`$VALUES1`, `$VALUES2`, …), as the engine needs one to rename columns.
+fn name_values_columns(factor: &mut TableFactor, seen: &mut usize) {
+    let TableFactor::Derived {
+        subquery, alias, ..
+    } = factor
+    else {
+        return;
+    };
+    let SetExpr::Values(values) = subquery.body.as_ref() else {
+        return;
+    };
+    if alias.as_ref().is_some_and(|a| !a.columns.is_empty()) {
+        return;
+    }
+    let width = values.rows.first().map_or(0, |row| row.content.len());
+    let columns = (1..=width)
+        .map(|n| TableAliasColumnDef::from_name(format!("COLUMN{n}")))
+        .collect();
+    if let Some(alias) = alias {
+        alias.columns = columns;
+        return;
+    }
+    *seen += 1;
+    *alias = Some(TableAlias {
+        explicit: true,
+        name: Ident::new(format!("$VALUES{seen}")),
+        columns,
+        at: None,
+    });
 }
 
 /// A number literal as Snowflake types it: the smallest `NUMBER(p,s)` that
@@ -758,6 +797,7 @@ impl SqlQuery {
             &mut query,
             &mut Normalize {
                 source: Source::new(sql),
+                values_seen: 0,
             },
         );
         let mut ctes = CteNames(BTreeSet::new());
@@ -925,7 +965,13 @@ pub fn engine_expr(text: &str) -> snowmock_core::SfResult<String> {
                 format!("SQL compilation error:\nsyntax error in default expression: {e}"),
             )
         })?;
-    let _ = VisitMut::visit(&mut expr, &mut Normalize { source: None });
+    let _ = VisitMut::visit(
+        &mut expr,
+        &mut Normalize {
+            source: None,
+            values_seen: 0,
+        },
+    );
     Ok(expr.to_string())
 }
 
@@ -1089,6 +1135,32 @@ mod tests {
         assert_eq!(
             q.render(&qualify),
             r#"SELECT 1.5 AS "1.50", 7.1 AS "007.10", 1 AS "1.0", 0 AS "0.000", 100 AS "1E2", CAST(0.0015 AS DECIMAL(5,4)) AS "1.5E-3", CAST(0.5 AS DECIMAL(2,1)) AS ".5", 100.25 AS "100.250", 12 AS "12", CAST('1e40' AS DOUBLE) AS "1E40", "A" + 2.5 AS "A + 2.50" FROM "DB"."S"."T""#
+        );
+    }
+
+    #[test]
+    fn values_tables_name_their_columns_column1_upwards() {
+        let render = |sql: &str| query(sql).render(&qualify);
+        // No alias, a bare alias and a derived table all get COLUMN1.. names.
+        for sql in [
+            "select column1, column2 from values ('a', 1), ('b', 2)",
+            "select v.column1 from values ('a', 1) as v",
+            "select column1 from (values ('a', 1))",
+        ] {
+            let out = render(sql);
+            assert!(out.contains(r#"("COLUMN1", "COLUMN2")"#), "{sql}: {out}");
+        }
+        // Two lists without an alias get different made-up aliases.
+        let out = render("select * from values (1) cross join values (2)");
+        assert!(
+            out.contains(r#""$VALUES1""#) && out.contains(r#""$VALUES2""#),
+            "{out}"
+        );
+        // A column list the query wrote is kept.
+        let out = render("select x from values (1), (2) as v(x)");
+        assert!(
+            out.contains(r#"AS "V" ("X")"#) && !out.contains("COLUMN1"),
+            "{out}"
         );
     }
 
