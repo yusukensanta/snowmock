@@ -522,7 +522,7 @@ fn substr_start(len: usize, position: i64) -> i64 {
 }
 
 /// The longest string Snowflake makes, in characters.
-const MAX_STRING: u32 = snowmock_sql::CAST_VARCHAR_LENGTH;
+pub(crate) const MAX_STRING: u32 = snowmock_sql::CAST_VARCHAR_LENGTH;
 
 /// How a function's result grows with its count.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -600,7 +600,7 @@ fn check_result_length(grow: Grow, args: &[ColumnarValue], rows: usize) -> Resul
 /// Each value's length: characters for a string, bytes for a binary value,
 /// `None` for a NULL. Another type counts the characters of its text, as the
 /// engine's `substr` reads it; `None` if it has none.
-fn lengths(array: &ArrayRef) -> Option<Vec<Option<usize>>> {
+pub(crate) fn lengths(array: &ArrayRef) -> Option<Vec<Option<usize>>> {
     let chars = |s: Option<&str>| s.map(|s| s.chars().count());
     let bytes = |b: Option<&[u8]>| b.map(<[u8]>::len);
     Some(match array.data_type() {

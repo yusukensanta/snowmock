@@ -17,6 +17,7 @@
 mod arith;
 mod branches;
 mod cast;
+mod concat;
 mod iff;
 mod int_args;
 mod literal;
@@ -397,6 +398,8 @@ fn context(
         .execution_props_mut()
         .query_execution_start_time = Some(start);
     ctx.register_expr_planner(Arc::new(arith::Planner::new()))
+        .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
+    ctx.register_expr_planner(Arc::new(concat::Planner::new()))
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
     ctx.register_expr_planner(Arc::new(iff::Planner::new()))
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
