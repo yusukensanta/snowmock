@@ -412,6 +412,14 @@ fn context(
     {
         ctx.register_udf(f);
     }
+    // Snowflake's `TRUNCATE` is its `TRUNC`. An alias keeps the engine name
+    // `trunc`, which the integer-argument planner looks for.
+    ctx.register_udf(
+        datafusion::functions::math::trunc()
+            .as_ref()
+            .clone()
+            .with_aliases(["truncate"]),
+    );
     for t in tables {
         let fills = t.columns.iter().map(|c| fill(&ctx, c)).collect();
         let table = SnowTable::new(

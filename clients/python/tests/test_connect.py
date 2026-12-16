@@ -391,3 +391,17 @@ def test_conditionals_take_the_widest_branch(conn):
         (12, None, 5),
         (12, None, 5),
     ]
+
+
+def test_truncate_is_trunc(conn):
+    # Recorded on Snowflake (#185): TRUNCATE gives TRUNC's values, named as
+    # written. The result scale is still the engine's (#197).
+    cur = conn.cursor()
+    cur.execute("select truncate(1.567, 1), trunc(1.567, 1), truncate(-1.567), truncate(1.567, 2.5)")
+    assert [d.name for d in cur.description] == [
+        "TRUNCATE(1.567, 1)",
+        "TRUNC(1.567, 1)",
+        "TRUNCATE(-1.567)",
+        "TRUNCATE(1.567, 2.5)",
+    ]
+    assert cur.fetchone() == (Decimal("1.5"), Decimal("1.5"), Decimal("-1"), Decimal("1.567"))

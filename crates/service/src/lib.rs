@@ -2853,6 +2853,44 @@ mod tests {
     }
 
     #[test]
+    fn truncate_is_trunc() {
+        let svc = service();
+        let token = login(&svc).session_token;
+        // Recorded on Snowflake in #185: the same values as TRUNC, each
+        // column named as written. Their types are the engine's (#197).
+        let out = run(
+            &svc,
+            &token,
+            "select truncate(1.567, 1), TRUNCATE(-1.567), trunc(1.567, 1), truncate(1567, -2), \
+             truncate(1.567, 2.5), Truncate(1.567::number(10,3), 1)",
+        );
+        let names: Vec<_> = out.columns.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "TRUNCATE(1.567, 1)",
+                "TRUNCATE(-1.567)",
+                "TRUNC(1.567, 1)",
+                "TRUNCATE(1567, -2)",
+                "TRUNCATE(1.567, 2.5)",
+                "TRUNCATE(1.567::NUMBER(10,3), 1)",
+            ]
+        );
+        let n = |unscaled, scale| Value::Number { unscaled, scale };
+        assert_eq!(
+            out.rows,
+            [vec![
+                n(1500, 3),
+                n(-1000, 3),
+                n(1500, 3),
+                Value::Float(1500.0),
+                n(1567, 3),
+                n(1500, 3),
+            ]]
+        );
+    }
+
+    #[test]
     fn casts_to_time_take_the_targets_scale_and_truncate() {
         // 2024-03-01 12:34:56.789012 UTC: the current time has a fraction.
         let start = Timestamp::from_micros(1_709_296_496_789_012);
