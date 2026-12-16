@@ -542,6 +542,34 @@ mod tests {
     }
 
     #[test]
+    fn truncate_is_trunc() {
+        // Recorded on Snowflake (#185): `TRUNCATE` is `TRUNC`, integer
+        // arguments included. The values are Snowflake's; their types are the
+        // engine's: Snowflake's `1.5` is `1.500` here, and an integer input
+        // gives a FLOAT (#197).
+        let e = engine();
+        let n = |unscaled, scale| Ok(snowmock_core::Value::Number { unscaled, scale });
+        for (expr, want) in [
+            ("truncate(1.567, 1)", n(1500, 3)),
+            ("TRUNCATE(1.567, 1)", n(1500, 3)),
+            ("truncate(-1.567)", n(-1000, 3)),
+            (
+                "truncate(1567, -2)",
+                Ok(snowmock_core::Value::Float(1500.0)),
+            ),
+            ("truncate(1.567, 2.5)", n(1567, 3)),
+            ("truncate(1.567, CAST(1 AS DECIMAL(38,0)))", n(1500, 3)),
+            ("truncate(1.567, NULL)", Ok(snowmock_core::Value::Null)),
+        ] {
+            assert_eq!(value(&e, expr), want, "{expr}");
+        }
+        assert_eq!(
+            value(&e, "truncate(1.5, CAST(1e20 AS DECIMAL(38,0)))"),
+            Err("100038".to_string())
+        );
+    }
+
+    #[test]
     fn integer_columns_are_integer_arguments() {
         // `INT` columns are `DECIMAL(38,0)` in the engine (#156).
         let e = engine();
