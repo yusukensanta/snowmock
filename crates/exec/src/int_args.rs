@@ -37,6 +37,11 @@
 //! - A negative `SUBSTR` length, or `LEFT` or `RIGHT` count, is 0, which
 //!   gives `''` ([`Range::Length`]).
 //!
+//! `REPEAT`, `LPAD` and `RPAD` fail with `100078` when their result would be
+//! longer than 134217728 characters, Snowflake's longest string (recorded on
+//! Snowflake, #184). [`ResultLength`] checks each row's count before the
+//! function builds the string; the engine itself goes up to 2 GB.
+//!
 //! The functions and argument positions are listed in [`integer_args`].
 
 use std::sync::Arc;
@@ -48,7 +53,7 @@ use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawScalarExpr};
 use datafusion::logical_expr::{
     ColumnarValue, Expr, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature,
-    Volatility, lit,
+    TypeSignature, Volatility, lit,
 };
 use datafusion::optimizer::simplify_expressions::{ExprSimplifier, SimplifyContext};
 use snowmock_core::SfError;
@@ -95,6 +100,8 @@ pub(crate) struct Planner {
     int64: Arc<ScalarUDF>,
     int32: Arc<ScalarUDF>,
     count: Arc<ScalarUDF>,
+    repeat_length: Arc<ScalarUDF>,
+    pad_length: Arc<ScalarUDF>,
 }
 
 impl Planner {
@@ -107,6 +114,8 @@ impl Planner {
             int64: udf(Range::Int64),
             int32: udf(Range::Int32),
             count: udf(Range::Count),
+            repeat_length: Arc::new(ScalarUDF::from(ResultLength::new(Grow::Repeat))),
+            pad_length: Arc::new(ScalarUDF::from(ResultLength::new(Grow::Pad))),
         }
     }
 
@@ -154,6 +163,31 @@ impl Planner {
         }
         Ok(args)
     }
+
+    /// `REPEAT`, `LPAD` and `RPAD`'s count, checked against the longest
+    /// string before the function builds its result (see [`ResultLength`]).
+    /// A constant count that can't be too long (1 or less for `REPEAT`, up to
+    /// the longest string for a pad) is left as it is.
+    fn result_length(&self, mut args: Vec<Expr>, grow: Grow) -> Vec<Expr> {
+        let udf = match grow {
+            Grow::Repeat => &self.repeat_length,
+            Grow::Pad => &self.pad_length,
+        };
+        if let Some(count) = args.get(1) {
+            let fits = match count {
+                Expr::Literal(ScalarValue::Int64(None) | ScalarValue::Null, _) => true,
+                Expr::Literal(ScalarValue::Int64(Some(n)), _) => match grow {
+                    Grow::Repeat => *n <= 1,
+                    Grow::Pad => *n <= i64::from(MAX_STRING),
+                },
+                _ => false,
+            };
+            if !fits {
+                args[1] = udf.call(args.clone());
+            }
+        }
+        args
+    }
 }
 
 /// The value of `expr` if it is a constant number.
@@ -189,6 +223,11 @@ impl ExprPlanner for Planner {
             expr.args = self.substr(expr.args)?;
         } else if let Some((positions, range)) = integer_args(expr.func.name()) {
             expr.args = self.wrap(expr.args, positions, range)?;
+            match expr.func.name() {
+                "repeat" => expr.args = self.result_length(expr.args, Grow::Repeat),
+                "lpad" | "rpad" => expr.args = self.result_length(expr.args, Grow::Pad),
+                _ => {}
+            }
         }
         Ok(PlannerResult::Original(expr))
     }
@@ -447,6 +486,129 @@ impl ScalarUDFImpl for SubstrStart {
     }
 }
 
+/// The longest string Snowflake makes, in characters.
+const MAX_STRING: u32 = snowmock_sql::CAST_VARCHAR_LENGTH;
+
+/// How a function's result grows with its count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Grow {
+    /// `REPEAT(s, n)`: `n` times `s`.
+    Repeat,
+    /// `LPAD` and `RPAD(s, n [, pad])`: `n` characters, whatever the pad.
+    Pad,
+}
+
+/// Snowflake's error when a result of count `n` over a string of `chars`
+/// characters would be longer than the longest string.
+fn result_length(grow: Grow, chars: usize, n: i64) -> Result<()> {
+    let n = u128::try_from(n).unwrap_or_default();
+    let len = match grow {
+        Grow::Repeat => n.saturating_mul(u128::try_from(chars).unwrap_or(u128::MAX)),
+        Grow::Pad => n,
+    };
+    if len <= u128::from(MAX_STRING) {
+        return Ok(());
+    }
+    Err(sf(SfError::new(
+        "100078",
+        "22000",
+        "String '(padded string)' is too long and would be truncated",
+    )))
+}
+
+/// `snowmock_repeat_length(s, n)` and `snowmock_pad_length(s, n [, pad])`:
+/// the count `n`, once each row's result is known to fit the longest string.
+///
+/// The engine builds strings of up to 2 GB; Snowflake fails past 134217728
+/// characters. This runs before the function, so a result that is too long
+/// fails before it is built. Rows whose result is NULL don't fail. A count
+/// that isn't a 64-bit integer passes through unchanged.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct ResultLength {
+    grow: Grow,
+    signature: Signature,
+}
+
+impl ResultLength {
+    fn new(grow: Grow) -> Self {
+        let args = match grow {
+            Grow::Repeat => vec![TypeSignature::Any(2)],
+            Grow::Pad => vec![TypeSignature::Any(2), TypeSignature::Any(3)],
+        };
+        Self {
+            grow,
+            signature: Signature::one_of(args, Volatility::Immutable),
+        }
+    }
+}
+
+impl ScalarUDFImpl for ResultLength {
+    fn name(&self) -> &'static str {
+        match self.grow {
+            Grow::Repeat => "snowmock_repeat_length",
+            Grow::Pad => "snowmock_pad_length",
+        }
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        internal_err!("return_field_from_args is used instead")
+    }
+
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
+        let [_, count, ..] = args.arg_fields else {
+            return internal_err!("{} takes a string and a count", self.name());
+        };
+        Ok(Arc::new(Field::new(
+            self.name(),
+            count.data_type().clone(),
+            count.is_nullable(),
+        )))
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let [string, count, rest @ ..] = args.args.as_slice() else {
+            return internal_err!("{} takes a string and a count", self.name());
+        };
+        if count.data_type() != DataType::Int64 {
+            return Ok(count.clone());
+        }
+        let rows = args.number_rows;
+        let counts = count.to_array(rows)?;
+        let counts = counts.as_primitive::<arrow::datatypes::Int64Type>();
+        let strings = string.to_array(rows)?;
+        // A NULL literal's array has no null buffer: read its logical nulls.
+        let pad_nulls = rest
+            .first()
+            .map(|p| p.to_array(rows))
+            .transpose()?
+            .and_then(|p| p.logical_nulls());
+        let chars = match self.grow {
+            Grow::Repeat => match lengths(&strings) {
+                Some(chars) => chars,
+                None => return Ok(count.clone()),
+            },
+            // A pad's result is `n` characters long, whatever `s` is.
+            Grow::Pad => {
+                let nulls = strings.logical_nulls();
+                (0..rows)
+                    .map(|i| nulls.as_ref().is_none_or(|n| n.is_valid(i)).then_some(0))
+                    .collect()
+            }
+        };
+        for (i, (n, chars)) in counts.iter().zip(chars).enumerate() {
+            let pad_is_null = pad_nulls.as_ref().is_some_and(|n| n.is_null(i));
+            if let (Some(n), Some(chars), false) = (n, chars, pad_is_null) {
+                result_length(self.grow, chars, n)?;
+            }
+        }
+        Ok(count.clone())
+    }
+}
+
 /// Each value's length: characters for a string, bytes for a binary value,
 /// `None` for a NULL. Another type counts the characters of its text, as the
 /// engine's `substr` reads it; `None` if it has none.
@@ -577,6 +739,105 @@ mod tests {
             e.message
         );
     }
+    #[test]
+    fn results_past_the_longest_string_fail() {
+        // Recorded on Snowflake (#184): the longest string is 134217728
+        // characters, whatever their bytes.
+        let max = 134_217_728;
+        assert!(result_length(Grow::Repeat, 1, max).is_ok());
+        assert!(result_length(Grow::Repeat, 2, max / 2).is_ok());
+        assert!(result_length(Grow::Repeat, 0, i64::from(i32::MAX)).is_ok());
+        assert!(result_length(Grow::Repeat, 5, -3).is_ok());
+        assert!(result_length(Grow::Pad, 0, max).is_ok());
+        let e = result_length(Grow::Repeat, 1, max + 1).unwrap_err();
+        let e = crate::now::sf_cause(&e).unwrap();
+        assert_eq!(
+            (e.code.as_str(), e.sqlstate.as_str(), e.message.as_str()),
+            (
+                "100078",
+                "22000",
+                "String '(padded string)' is too long and would be truncated"
+            )
+        );
+        assert!(result_length(Grow::Repeat, 2, max / 2 + 1).is_err());
+        assert!(result_length(Grow::Repeat, usize::MAX, 2).is_err());
+        assert!(result_length(Grow::Pad, 0, max + 1).is_err());
+        assert!(result_length(Grow::Pad, 5, i64::from(i32::MAX)).is_err());
+    }
+
+    #[test]
+    fn repeat_and_pad_stop_at_the_longest_string() {
+        // Recorded on Snowflake (#184). Each failing case fails before the
+        // string is built.
+        let e = engine();
+        for expr in [
+            "repeat('a', 134217729)",
+            "repeat('ab', 67108865)",
+            "repeat('a', 200000000)",
+            "repeat('😀', 134217729)",
+            "repeat('a', CAST(200000000 AS DECIMAL(38,0)))",
+            "lpad('a', 134217729, 'x')",
+            "rpad('a', 134217729, 'x')",
+            "lpad('a', 200000000)",
+            "lpad('a', 200000000, '')",
+            "lpad('', 134217729, '')",
+            "rpad('abc', 134217729, '')",
+        ] {
+            assert_eq!(value(&e, expr), Err("100078".to_string()), "{expr}");
+        }
+        let null = Ok(snowmock_core::Value::Null);
+        for (expr, want) in [
+            ("repeat(NULL, 200000000)", null.clone()),
+            ("repeat('', 200000000)", text("")),
+            ("lpad(NULL, 200000000, 'x')", null.clone()),
+            ("lpad('a', 200000000, NULL)", null),
+            ("repeat('ab', -3)", text("")),
+            // Past the longest string in bytes, not in characters.
+            (
+                "length(repeat('é', 67108865)) = 67108865",
+                Ok(snowmock_core::Value::Boolean(true)),
+            ),
+        ] {
+            assert_eq!(value(&e, expr), want, "{expr}");
+        }
+        // Still 100046 past 32 bits.
+        assert_eq!(
+            value(&e, "repeat('a', 2147483648)"),
+            Err("100046".to_string())
+        );
+    }
+
+    #[test]
+    fn the_longest_string_is_checked_per_row() {
+        // Recorded on Snowflake (#184): rows that are filtered out, or give
+        // NULL, don't fail.
+        let e = engine();
+        let rows = |sql: &str| e.query(sql, vec![], T0).map(|r| r.rows).map_err(|e| e.code);
+        let from = r#"FROM (SELECT column1 AS "S", CAST(column2 AS DECIMAL(38,0)) AS "N"
+                       FROM (VALUES ('a', 200000000), ('b', 1), (NULL, 200000000)))"#;
+        let t = |s: &str| vec![snowmock_core::Value::Text(s.into())];
+        assert_eq!(
+            rows(&format!(
+                r#"SELECT repeat("S", "N") AS "R" {from} WHERE "S" = 'b'"#
+            )),
+            Ok(vec![t("b")])
+        );
+        assert_eq!(
+            rows(&format!(
+                r#"SELECT lpad("S", "N", 'x') AS "R" {from} WHERE "S" IS NULL"#
+            )),
+            Ok(vec![vec![snowmock_core::Value::Null]])
+        );
+        assert_eq!(
+            rows(&format!(r#"SELECT repeat("S", "N") AS "R" {from}"#)),
+            Err("100078".to_string())
+        );
+        assert_eq!(
+            rows(&format!(r#"SELECT rpad("S", "N") AS "R" {from}"#)),
+            Err("100078".to_string())
+        );
+    }
+
     fn engine() -> crate::Engine {
         crate::Engine::new(snowmock_storage::PartitionStore::in_memory())
     }
