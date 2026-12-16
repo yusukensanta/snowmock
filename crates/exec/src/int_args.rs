@@ -166,7 +166,8 @@ impl Planner {
 
     /// `REPEAT`, `LPAD` and `RPAD`'s count, checked against the longest
     /// string before the function builds its result (see [`ResultLength`]).
-    /// A constant count that can't be too long is left as it is.
+    /// A constant count that can't be too long (1 or less for `REPEAT`, up to
+    /// the longest string for a pad) is left as it is.
     fn result_length(&self, mut args: Vec<Expr>, grow: Grow) -> Vec<Expr> {
         let udf = match grow {
             Grow::Repeat => &self.repeat_length,
