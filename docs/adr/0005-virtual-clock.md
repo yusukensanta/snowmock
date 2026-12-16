@@ -8,7 +8,7 @@ Time Travel retention, task schedules, resource-monitor resets and ACCOUNT_USAGE
 
 ## Decision
 
-All code reads time through `snowmock_core::Clock`. Clippy forbids `SystemTime::now` and `Instant::now` elsewhere. Tests and `SYSTEM$SNOWMOCK_ADVANCE_TIME` move a `VirtualClock`.
+All code reads time through `snowmock_core::Clock`. Clippy forbids `SystemTime::now`, `Instant::now`, `chrono::Utc::now` and `chrono::Local::now` elsewhere. Tests and `SYSTEM$SNOWMOCK_ADVANCE_TIME` move a `VirtualClock`.
 
 ## Consequences
 
