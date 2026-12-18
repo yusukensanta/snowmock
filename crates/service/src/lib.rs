@@ -1079,6 +1079,32 @@ mod tests {
     }
 
     #[test]
+    fn number_cast_overflowing_the_target_scale_fails_with_100046() {
+        // #176: the engine's "Cannot cast to Decimal128(p, s). Overflowing on"
+        // is Snowflake's "out of representable range".
+        let svc = service();
+        let token = login(&svc).session_token;
+        for sql in [
+            "select 99999999999999999999999999999999999999::number(38,1)",
+            "select iff(true, 99999999999999999999999999999999999999, 0.5)",
+        ] {
+            let e = svc.execute(&token, sql).unwrap_err().error;
+            assert_eq!(
+                (e.code.as_str(), e.sqlstate.as_str()),
+                ("100046", "22003"),
+                "{sql}: {}",
+                e.message
+            );
+            assert!(
+                e.message
+                    .starts_with("Number out of representable range: type FIXED[SB16]("),
+                "{}",
+                e.message
+            );
+        }
+    }
+
+    #[test]
     fn arithmetic_types_and_rounds_as_snowflake_does() {
         // Recorded on Snowflake (#109).
         let svc = service();
