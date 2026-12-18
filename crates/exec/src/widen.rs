@@ -19,6 +19,9 @@ use datafusion::logical_expr::{
     Volatility,
 };
 
+/// The name of the engine function.
+pub(crate) const NAME: &str = "snowmock_widen";
+
 /// The functions to register in every engine session.
 pub(crate) fn functions() -> Vec<ScalarUDF> {
     vec![ScalarUDF::from(Widen::new())]
@@ -48,7 +51,7 @@ impl Widen {
 
 impl ScalarUDFImpl for Widen {
     fn name(&self) -> &'static str {
-        "snowmock_widen"
+        NAME
     }
 
     fn signature(&self) -> &Signature {
