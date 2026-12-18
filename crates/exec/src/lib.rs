@@ -32,6 +32,7 @@ mod set_numbers;
 mod shift;
 mod sized;
 mod table;
+mod text_lengths;
 mod time_scale;
 mod timestamp_scale;
 mod timestamp_tz;
@@ -541,6 +542,7 @@ async fn plan(ctx: &SessionContext, sql: &str) -> SfResult<DataFrame> {
     state.execution_props_mut().query_execution_start_time = start;
     let plan = shift::rewrite(plan)
         .and_then(literal::with_lengths)
+        .and_then(text_lengths::with_lengths)
         .and_then(aggregates::retype)
         .and_then(plan_widths::widest)
         .map_err(|e| engine_error(&e))?;
