@@ -223,6 +223,15 @@ impl ExprPlanner for Planner {
     }
 }
 
+/// `l / r` as `NUMBER(precision, scale)`, rounded half away from zero.
+pub(crate) fn divide(l: Expr, r: Expr, (precision, scale): Fixed) -> Expr {
+    let udf = Arc::new(ScalarUDF::from(Arith::new(Op::Divide)));
+    Expr::ScalarFunction(ScalarFunction::new_udf(
+        udf,
+        vec![l, r, lit(i64::from(precision)), lit(i64::from(scale))],
+    ))
+}
+
 /// `snowmock_add(l, r, precision, scale)` and the other operators: `l op r`
 /// as `NUMBER(precision, scale)`.
 #[derive(Debug, PartialEq, Eq, Hash)]
