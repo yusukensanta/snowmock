@@ -77,18 +77,29 @@ fn out_of_range(text: &str) -> Option<SfError> {
         // `Cannot cast to Decimal128(38, 1). Overflowing on <raw source value>`:
         // the value is the source's unscaled integer.
         let (p, s) = rest.split_once(')')?.0.split_once(", ")?;
-        let raw: String = rest
-            .split_once("Overflowing on ")?
-            .1
+        let token = rest.split_once("Overflowing on ")?.1;
+        let raw: String = token
             .chars()
             .take_while(|c| c.is_ascii_digit() || *c == '-')
             .collect();
-        let from_scale = text
-            .split_once(" from Decimal128(")
-            .and_then(|(_, f)| f.split_once(')'))
-            .and_then(|(f, _)| f.split_once(", "))
-            .and_then(|(_, s)| s.parse::<usize>().ok())
-            .unwrap_or(0);
+        // Only a whole integer is the unscaled value: a float (`1e40`) or a
+        // longer decimal is left to the generic error.
+        let whole = token[raw.len()..]
+            .chars()
+            .next()
+            .is_none_or(char::is_whitespace);
+        if raw.trim_start_matches('-').is_empty() || !whole {
+            return None;
+        }
+        // A decimal source has its own scale; an integer source has none.
+        let from_scale = match text.split_once(" from ") {
+            Some((_, f)) if f.starts_with("Decimal128(") => f
+                .split_once(", ")
+                .and_then(|(_, s)| s.split_once(')'))
+                .and_then(|(s, _)| s.parse::<usize>().ok())?,
+            Some((_, f)) if f.starts_with("Int") || f.starts_with("UInt") => 0,
+            _ => return None,
+        };
         shown = decimal_text(&raw, from_scale);
         (shown.as_str(), p.parse().ok()?, s.parse().ok()?)
     } else if text.contains("Failed to cast field") {
@@ -295,6 +306,11 @@ mod tests {
     #[test]
     fn other_errors_are_left_alone() {
         assert!(error("Invalid function 'iff'").is_none());
+        // A float or an unknown source has no unscaled integer to show.
+        assert!(
+            error("Failed to cast field 'A' from Float64 to Decimal128(38, 1)\ncaused by\nArrow error: Cast error: Cannot cast to Decimal128(38, 1). Overflowing on 1e40")
+                .is_none()
+        );
         assert!(error("Arithmetic overflow: Overflow happened on: 1 + 2").is_none());
     }
 }
