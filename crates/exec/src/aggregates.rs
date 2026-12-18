@@ -13,20 +13,29 @@
 //!
 //! [`retype`] rewrites each such aggregate after planning. `SUM` takes its
 //! argument cast two digits wider, so the engine's own rule gives the
-//! Snowflake precision. `AVG` takes its argument cast to the result's scale
-//! (as far as 38 digits allow), and a projection above the aggregate rounds
-//! the engine's average to the result type and gives the column back its
-//! name.
+//! Snowflake precision. `AVG` becomes a sum (cast to 38 digits at the
+//! argument's scale) and a count, and a projection above the aggregate
+//! divides them exactly, rounding half away from zero to the result scale
+//! ([`crate::arith::divide`]), gives NULL for no rows, and restores the
+//! column's name. The average therefore has all its result places. A sum
+//! that passes 38 digits fails, as it does for `SUM`.
 
 use std::cmp::{max, min};
 use std::sync::Arc;
 
 use arrow::datatypes::DataType;
 use datafusion::common::Column;
+use datafusion::common::ScalarValue;
 use datafusion::common::tree_node::Transformed;
 use datafusion::error::Result;
+use datafusion::functions_aggregate::count::count_udaf;
+use datafusion::functions_aggregate::sum::sum_udaf;
 use datafusion::logical_expr::expr::AggregateFunction;
-use datafusion::logical_expr::{Aggregate, Expr, ExprSchemable, LogicalPlan, Projection, cast};
+use datafusion::logical_expr::{
+    Aggregate, Expr, ExprSchemable, LogicalPlan, Projection, cast, lit, when,
+};
+
+use crate::arith::divide;
 
 /// The most digits a `NUMBER` holds.
 const MAX_PRECISION: u8 = 38;
@@ -81,53 +90,71 @@ fn aggregate(expr: &Expr) -> Option<(&AggregateFunction, Kind)> {
     (f.params.args.len() == 1).then_some((f, kind))
 }
 
+/// Where a column of the rewritten aggregate comes from.
+enum Out {
+    /// The aggregate at this index of the new call list, as it is.
+    Call(usize),
+    /// The sum and the count at these indexes, divided into this type.
+    Average(usize, usize, (u8, i8)),
+}
+
 fn rewritten(agg: Aggregate) -> Result<LogicalPlan> {
     let input_schema = agg.input.schema().clone();
-    // Per aggregate: the new call and the type to cast its result to.
     let mut changed = false;
-    let mut calls = Vec::with_capacity(agg.aggr_expr.len());
-    let mut targets: Vec<Option<DataType>> = Vec::with_capacity(agg.aggr_expr.len());
+    let mut calls: Vec<Expr> = Vec::with_capacity(agg.aggr_expr.len());
+    let mut outs = Vec::with_capacity(agg.aggr_expr.len());
     for expr in &agg.aggr_expr {
-        let mut call = expr.clone();
-        let mut target = None;
-        if let Some((f, kind)) = aggregate(expr)
-            && let Some((p, s, held)) = operand(&f.params.args[0].get_type(&input_schema)?)
-        {
-            let arg = f.params.args[0].clone();
-            let (arg_type, result) = match kind {
-                // An integer sums as an integer already.
-                Kind::Sum if held != p => (None, None),
-                Kind::Sum => (
-                    Some(DataType::Decimal128(min(MAX_PRECISION, p + 2), s)),
-                    None,
-                ),
-                Kind::Avg => {
-                    let (rp, rs) = avg_type(p, s);
-                    // Digits before the point, then as many places as fit.
-                    let whole = held.saturating_sub(u8::try_from(s).unwrap_or(0));
-                    let places = min(
-                        i8::try_from(MAX_PRECISION.saturating_sub(whole)).unwrap_or(0),
-                        rs,
-                    );
-                    (
-                        Some(DataType::Decimal128(
-                            whole + u8::try_from(places).unwrap_or(0),
-                            places,
-                        )),
-                        Some(DataType::Decimal128(rp, rs)),
-                    )
-                }
-            };
-            if let Some(t) = arg_type {
+        let found = aggregate(expr).and_then(|(f, kind)| {
+            let t = f.params.args[0].get_type(&input_schema).ok()?;
+            operand(&t).map(|o| (f, kind, o))
+        });
+        let Some((f, kind, (p, s, held))) = found else {
+            outs.push(Out::Call(calls.len()));
+            calls.push(expr.clone());
+            continue;
+        };
+        let arg = f.params.args[0].clone();
+        match kind {
+            // An integer sums as an integer already.
+            Kind::Sum if held != p => {
+                outs.push(Out::Call(calls.len()));
+                calls.push(expr.clone());
+            }
+            Kind::Sum => {
                 let mut new = f.clone();
-                new.params.args = vec![cast(arg, t)];
-                call = Expr::AggregateFunction(new);
+                new.params.args = vec![cast(
+                    arg,
+                    DataType::Decimal128(min(MAX_PRECISION, p + 2), s),
+                )];
+                outs.push(Out::Call(calls.len()));
+                calls.push(Expr::AggregateFunction(new));
                 changed = true;
             }
-            target = result;
+            Kind::Avg => {
+                // The engine's own average keeps only 4 more places than its
+                // argument, so take the sum (kept at the argument's scale,
+                // 38 digits) and the count and divide them exactly.
+                let mut sum = f.clone();
+                sum.params.args = vec![cast(arg.clone(), DataType::Decimal128(MAX_PRECISION, s))];
+                sum.func = sum_udaf();
+                let count = AggregateFunction::new_udf(
+                    count_udaf(),
+                    vec![arg],
+                    f.params.distinct,
+                    f.params.filter.clone(),
+                    vec![],
+                    None,
+                );
+                // Named apart: the engine names a cast argument like its
+                // inner column, so a plain `SUM(x)` would clash.
+                let n = calls.len();
+                calls.push(Expr::AggregateFunction(sum).alias(format!("$avg_sum{n}")));
+                calls.push(Expr::AggregateFunction(count).alias(format!("$avg_count{n}")));
+                let (sum, count) = (n, n + 1);
+                outs.push(Out::Average(sum, count, avg_type(p, s)));
+                changed = true;
+            }
         }
-        calls.push(call);
-        targets.push(target);
     }
     if !changed {
         return Ok(LogicalPlan::Aggregate(agg));
@@ -136,18 +163,34 @@ fn rewritten(agg: Aggregate) -> Result<LogicalPlan> {
     let groups = old.fields().len() - agg.aggr_expr.len();
     let new = Aggregate::try_new(agg.input, agg.group_expr, calls)?;
     let schema = new.schema.clone();
-    let mut exprs = Vec::with_capacity(old.fields().len());
-    for i in 0..old.fields().len() {
+    let column = |i: usize| {
         let (qualifier, field) = schema.qualified_field(i);
-        let mut e = Expr::Column(Column::new(qualifier.cloned(), field.name()));
-        if i >= groups {
-            if let Some(t) = &targets[i - groups] {
-                e = cast(e, t.clone());
+        Expr::Column(Column::new(qualifier.cloned(), field.name()))
+    };
+    let mut exprs = Vec::with_capacity(old.fields().len());
+    for i in 0..groups {
+        exprs.push(column(i));
+    }
+    for (k, out) in outs.iter().enumerate() {
+        let e = match out {
+            Out::Call(j) => column(groups + j),
+            Out::Average(sum, count, (rp, rs)) => {
+                let count = column(groups + count);
+                let target = DataType::Decimal128(*rp, *rs);
+                // No rows (or only NULLs) average to NULL, not a division by zero.
+                when(
+                    count.clone().eq(lit(0_i64)),
+                    cast(lit(ScalarValue::Null), target),
+                )
+                .otherwise(divide(
+                    column(groups + sum),
+                    count,
+                    (*rp, u8::try_from(*rs).unwrap_or(0)),
+                ))?
             }
-            let (q, f) = old.qualified_field(i);
-            e = e.alias_qualified(q.cloned(), f.name());
-        }
-        exprs.push(e);
+        };
+        let (q, f) = old.qualified_field(groups + k);
+        exprs.push(e.alias_qualified(q.cloned(), f.name()));
     }
     Ok(LogicalPlan::Projection(Projection::try_new(
         exprs,

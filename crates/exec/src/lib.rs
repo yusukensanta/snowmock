@@ -1750,6 +1750,33 @@ mod tests {
     }
 
     #[test]
+    fn avg_of_number_38_keeps_all_six_places() {
+        // `AVG` of 1, 1, 2 over NUMBER(38,0) is 1.333333 (not 1.333300).
+        let engine = Engine::new(PartitionStore::in_memory());
+        let from = "FROM (SELECT 1 AS x UNION ALL SELECT 1 UNION ALL SELECT 2) q";
+        let sql = format!("SELECT AVG(CAST(x AS DECIMAL(38,0))) {from}");
+        let res = engine.query(&sql, vec![], T0).unwrap();
+        assert_eq!(
+            res.columns[0].ty,
+            SfType::Number {
+                precision: 38,
+                scale: 6
+            }
+        );
+        assert_eq!(
+            res.rows,
+            [vec![Value::Number {
+                unscaled: 1_333_333,
+                scale: 6
+            }]]
+        );
+        // No rows average to NULL.
+        let sql = format!("SELECT AVG(CAST(x AS DECIMAL(38,0))) {from} WHERE x > 5");
+        let res = engine.query(&sql, vec![], T0).unwrap();
+        assert_eq!(res.rows, [vec![Value::Null]]);
+    }
+
+    #[test]
     fn nullability_follows_snowflake() {
         // Recorded on a real account (#109): `ID` is NOT NULL, `PRICE` is not.
         let engine = Engine::new(PartitionStore::in_memory());
