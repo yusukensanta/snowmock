@@ -32,13 +32,17 @@ Recorded on a trial account (#150, 2026-12-15), with `cursor.describe` for table
 - `plan_widths.rs` widens `LAG` and `LEAD` with a default after planning: the engine types them as their first argument, and their window has no planner hook that sees the schema.
 - The engine works out a `CASE`'s nullability from its conditions (`CASE WHEN n IS NOT NULL THEN n ELSE 0 END` is not nullable there). To report Snowflake's simpler rule, the hook passes the condition through `snowmock_iff_condition`, which returns it unchanged and which the engine's analysis can't see into.
 
+## DECODE
+
+`DECODE(expr, search1, result1, …[, default])` is a conditional (#193). The query rewrite turns it into `CASE WHEN expr IS NOT DISTINCT FROM search1 THEN result1 … ELSE default END` (a NULL matches a NULL, the first match wins, no default gives NULL), which is typed and evaluated as any `CASE` above. Recorded on Snowflake (2026-12-19): `DECODE(1, 1, 'a')` is `VARCHAR(134217728)` (no `ELSE`, like `CASE`), `DECODE(TRUE, TRUE, 'abc'::VARCHAR(20), 'u'::VARCHAR(5))` is `VARCHAR(20)`, `DECODE(1, 1, 1, 2, 1.5)` is `NUMBER(2,1)`, `DECODE(1, 1, NULL, 2, NULL)` is `VARCHAR(0)`, and it is nullable under the `CASE` rule. `DECODE()`, `DECODE(x)` and `DECODE(x, y)` fail with `000938` (SQLSTATE `22023`, "not enough arguments … expected 3"). The engine's own `decode(binary, format)` is replaced by a planner (`decode.rs`) that raises that error.
+
 ## Differences
 
 - Mixed branches follow the engine: a string and a number give a `VARCHAR` (Snowflake converts to `NUMBER`), and a number with a boolean fails with `SNOWMOCK-0001` (Snowflake gives `BOOLEAN`).
 - A branch cast that overflows the result type at planning time, such as `IFF(c, 99999999999999999999999999999999999999, 0.5)` (`NUMBER(38,1)`), fails with `100046` as Snowflake does, but whichever branch is taken: Snowflake fails only when that branch is taken (#176). A plain overflowing cast (`99999999999999999999999999999999999999::NUMBER(38,1)`) fails the same way.
 - Error messages show `[IFF]` where Snowflake echoes the call as written.
 - `COALESCE`, `NVL` and `NVL2` keep the engine's number types and nullability, where Snowflake probably types them like `IFF` (unrecorded, #175), and their nullability is the engine's: `COALESCE(s, u)` over a `NOT NULL` `s` is not nullable, where Snowflake reports it nullable (#152). A `CASE` with a string or other non-number branch beside a number follows the engine.
-- Snowflake's `DECODE(expr, search, result, …)` isn't supported: the name is the engine's two-argument decoding function, so it fails with `SNOWMOCK-0001` (#193).
+- `DECODE` is planned as a `CASE`, so a search value compares with the engine's rules: `DECODE(1, '1', …)` matches, but a boolean beside a number (`DECODE(TRUE, 1, …)`, a match on Snowflake) fails with `SNOWMOCK-0001`. The expression is repeated in each `WHEN`, so a volatile one such as `RANDOM()` is drawn once per search value. A call with fewer than three arguments fails with `000938` but names `[DECODE]` where Snowflake echoes the call as written (#193).
 - Functions that build a string report an unsized `VARCHAR`: Snowflake gives `UPPER(COALESCE(u, s))` `VARCHAR(60)` and `COALESCE(u, s) || 'x'` `VARCHAR(21)`, and `GREATEST(u, s)` and `NULLIF(u, s)` `VARCHAR(20)`. snowmock's types are never narrower than the values (#192).
 
 ## Try it
@@ -47,4 +51,6 @@ Recorded on a trial account (#150, 2026-12-15), with `cursor.describe` for table
 SELECT IFF(TRUE, 1, 1.5), IFF(NULL, 'yes', 'no'), IFF(1 > 0, 1, 1/0);  -- 1.0 NUMBER(2,1), 'no', 1.000000
 SELECT IFF(1, 'yes', 'no');                                             -- 001044
 SELECT IFF(TRUE, 1);                                                    -- 000938
+SELECT DECODE(NULL, 1, 'a', NULL, 'b', 'c'), DECODE(1, 2, 'a');         -- 'b', NULL (VARCHAR(134217728))
+SELECT DECODE(1, 2);                                                    -- 000938
 ```

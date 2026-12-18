@@ -19,6 +19,7 @@ mod arith;
 mod branches;
 mod cast;
 mod concat;
+mod decode;
 mod iff;
 mod int_args;
 mod literal;
@@ -405,6 +406,8 @@ fn context(
     ctx.register_expr_planner(Arc::new(arith::Planner::new()))
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
     ctx.register_expr_planner(Arc::new(concat::Planner::new()))
+        .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
+    ctx.register_expr_planner(Arc::new(decode::Planner))
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
     ctx.register_expr_planner(Arc::new(iff::Planner::new()))
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
