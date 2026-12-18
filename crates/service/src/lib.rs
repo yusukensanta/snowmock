@@ -3079,6 +3079,56 @@ mod tests {
     }
 
     #[test]
+    fn casts_to_timestamps_take_the_targets_scale() {
+        let svc = service();
+        let token = login(&svc).session_token;
+        let ns = |s: &str| {
+            let secs: i128 = match s {
+                "2024-01-02 03:04:05" => 1_704_164_645,
+                _ => panic!("{s}"),
+            };
+            secs * 1_000_000_000
+        };
+        // Types recorded on Snowflake in #162; the value is cut to the scale
+        // (not recorded there, assumed to match TIME's, #187).
+        let out = run(
+            &svc,
+            &token,
+            "select '2024-01-02 03:04:05.987654321'::timestamp_ntz(3), \
+             '2024-01-02 03:04:05'::timestamp_ltz, \
+             cast('2024-01-02 03:04:05.987654321' as timestamp(0)), \
+             try_cast('2024-01-02 03:04:05.987654321' as timestamp_ltz(6)), \
+             '2024-01-02 03:04:05'::timestamp_ntz(3)::timestamp, \
+             try_cast('nope' as timestamp_ntz(3))",
+        );
+        assert_eq!(
+            out.rows,
+            [vec![
+                Value::TimestampNtz(ns("2024-01-02 03:04:05") + 987_000_000),
+                Value::TimestampLtz(ns("2024-01-02 03:04:05")),
+                Value::TimestampNtz(ns("2024-01-02 03:04:05")),
+                Value::TimestampLtz(ns("2024-01-02 03:04:05") + 987_654_000),
+                Value::TimestampNtz(ns("2024-01-02 03:04:05")),
+                Value::Null,
+            ]]
+        );
+        let types: Vec<_> = out.columns.iter().map(|c| (c.ty, c.nullable)).collect();
+        let ntz = |scale| SfType::TimestampNtz { scale };
+        let ltz = |scale| SfType::TimestampLtz { scale };
+        assert_eq!(
+            types,
+            [
+                (ntz(3), false),
+                (ltz(9), false),
+                (ntz(0), false),
+                (ltz(6), true),
+                (ntz(9), false),
+                (ntz(3), true),
+            ]
+        );
+    }
+
+    #[test]
     fn insert_and_select_round_trip() {
         let svc = service();
         let token = login(&svc).session_token;

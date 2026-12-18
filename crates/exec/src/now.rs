@@ -44,6 +44,12 @@ use snowmock_core::{SfError, SfType};
 /// ([`crate::widths`]).
 pub(crate) const SCALE: &str = "snowmock.scale";
 
+/// Result-field metadata key holding a cast to `TIMESTAMP_NTZ(n)`'s scale
+/// ([`crate::timestamp_scale`]). It is separate from [`SCALE`] because the
+/// engine copies metadata through a cast: `current_timestamp(3)::timestamp`
+/// carries `SCALE` 3 but is `TIMESTAMP_NTZ(9)`.
+pub(crate) const NTZ_SCALE: &str = "snowmock.ntz_scale";
+
 /// The functions to register in an engine session whose time zone is
 /// `time_zone` (a tz database name).
 pub(crate) fn functions(time_zone: &str) -> Vec<ScalarUDF> {
@@ -82,15 +88,21 @@ pub(crate) fn is_current_time(field: &Field) -> bool {
 
 /// `ty` with the scale `field`'s metadata records, if it has one.
 ///
-/// Only `CURRENT_TIMESTAMP(p)`, `CURRENT_TIME(p)` and a cast to `TIME(p)`
-/// set one other than 9, and their results are `TIMESTAMP_LTZ` and `TIME`.
-/// The engine copies field metadata through a cast, so the scale applies to
-/// those types alone: `current_timestamp(3)::timestamp` is
-/// `TIMESTAMP_NTZ(9)` on Snowflake, not `(3)`. A cast to `TIME` sets its own
-/// scale ([`crate::time_scale`]).
+/// Only `CURRENT_TIMESTAMP(p)`, `CURRENT_TIME(p)` and a cast to `TIME(p)` or
+/// a timestamp type set one other than 9. The engine copies field metadata
+/// through a cast, so the scale applies to the types of those results alone:
+/// `current_timestamp(3)::timestamp` is `TIMESTAMP_NTZ(9)` on Snowflake, not
+/// `(3)`, and a cast to a timestamp or `TIME` type sets its own scale
+/// ([`crate::timestamp_scale`], [`crate::time_scale`]).
 pub(crate) fn with_scale(ty: SfType, field: &Field) -> SfType {
     match (ty, field.metadata().get(SCALE).and_then(|s| s.parse().ok())) {
         (SfType::TimestampLtz { .. }, Some(scale)) => SfType::TimestampLtz { scale },
+        (ty @ SfType::TimestampNtz { .. }, _) => {
+            match field.metadata().get(NTZ_SCALE).and_then(|s| s.parse().ok()) {
+                Some(scale) => SfType::TimestampNtz { scale },
+                None => ty,
+            }
+        }
         (SfType::Time { .. }, Some(scale)) => SfType::Time { scale },
         (other, _) => other,
     }
