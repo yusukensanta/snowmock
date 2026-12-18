@@ -105,7 +105,7 @@ fn set(tokens: &[&Token]) -> SfResult<Compiled> {
     }
     let text = value
         .iter()
-        .map(ToString::to_string)
+        .map(|t| token_text(t))
         .collect::<Vec<_>>()
         .join(" ");
     let exprs = values(&text)?;
@@ -154,6 +154,17 @@ fn wraps(tokens: &[&Token]) -> bool {
         }
     }
     false
+}
+
+/// A token as SQL text. The tokenizer unescapes string literals, so they are
+/// quoted again; every other token prints as it was written.
+fn token_text(token: &Token) -> String {
+    match token {
+        Token::SingleQuotedString(s) => {
+            format!("'{}'", s.replace('\\', "\\\\").replace('\'', "''"))
+        }
+        other => other.to_string(),
+    }
 }
 
 /// The constant expressions of a comma-separated list.
@@ -287,6 +298,23 @@ mod tests {
             crate::compile("select $1"),
             Ok(Compiled::ConstSelect(_))
         ));
+    }
+
+    fn text(s: &str) -> ConstExpr {
+        ConstExpr::Literal(Value::Text(s.into()))
+    }
+
+    /// String literals survive the trip through the tokenizer.
+    #[test]
+    fn string_literals_keep_quotes_commas_comments_and_backslashes() {
+        assert_eq!(set_of("set a = 'it''s'")[0].1, text("it's"));
+        assert_eq!(set_of("set a = 'a\\\\b'")[0].1, text("a\\b"));
+        let v = set_of("set (a, b, c) = ('x'', 2 --', 'p)(,;', 3)");
+        assert_eq!(v[0].1, text("x', 2 --"));
+        assert_eq!(v[1].1, text("p)(,;"));
+        assert_eq!(v[2].1, one(3));
+        let e = crate::compile("set (a, b) = ('x'', 2 --')").unwrap_err();
+        assert_eq!(e.code, "002123");
     }
 
     #[test]
