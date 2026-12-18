@@ -2675,11 +2675,46 @@ mod tests {
                 "lead(u, 1, 'abcdefghijklmnopqrstuvwxyz') over (order by s)",
                 varchar(26),
             ),
+            // Recorded on Snowflake in #194: any expression is a default.
+            ("lead(u, 1, s) over (order by s)", varchar(20)),
+            ("lag(t2, 1, t5) over (order by s)", time(5)),
+            ("lag(b, 1, b8) over (order by s)", binary(8)),
         ] {
             let sql = format!("select {expr} from t");
             let out = run(&svc, &token, &sql);
             assert_eq!(out.columns[0].ty, expected, "{sql}");
         }
+    }
+
+    /// A default that is not a literal is used only where the offset falls
+    /// outside the partition, never where the value at the offset is NULL.
+    #[test]
+    fn lag_and_lead_default_may_be_an_expression() {
+        let (svc, token) = sized_table();
+        // Ordered by `s`: ABCDEFGHIJKLMNOPQRST (u NULL), abcdefghijklmnopqrst
+        // (u vwxyz), short (u v).
+        for (expr, expected) in [
+            ("lag(u, 1, s)", ["ABCDEFGHIJKLMNOPQRST", "Null", "vwxyz"]),
+            ("lead(u, 1, s)", ["vwxyz", "v", "short"]),
+            (
+                "lag(u, 2, upper(s))",
+                ["ABCDEFGHIJKLMNOPQRST", "ABCDEFGHIJKLMNOPQRST", "Null"],
+            ),
+        ] {
+            let sql = format!("select {expr} over (order by s) x from t order by s");
+            let out = run(&svc, &token, &sql);
+            assert_eq!(texts(&out, "X"), expected, "{sql}");
+        }
+        // IGNORE NULLS skips the NULL, so the second row has no value to take.
+        let out = run(
+            &svc,
+            &token,
+            "select lag(u, 1, s) ignore nulls over (order by s) x from t order by s",
+        );
+        assert_eq!(
+            texts(&out, "X"),
+            ["ABCDEFGHIJKLMNOPQRST", "abcdefghijklmnopqrst", "vwxyz"]
+        );
     }
 
     #[test]
