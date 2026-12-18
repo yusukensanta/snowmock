@@ -1110,6 +1110,46 @@ mod tests {
         ));
     }
 
+    // Recorded on a real account (#132).
+    #[test]
+    fn show_event_routing_tables_rejects_starts_with_and_limit() {
+        for (sql, position) in [
+            ("show event routing tables starts with 'X'", 38),
+            ("show event routing tables like 'x%' starts with 'X'", 48),
+        ] {
+            let err = compile(sql).unwrap_err();
+            assert_eq!(
+                (err.code.as_str(), err.sqlstate.as_str(), err.message),
+                (
+                    "000904",
+                    "42000",
+                    format!(
+                        "SQL compilation error: error line 1 at position {position}\ninvalid identifier 'TOK_STARTS_WITH'"
+                    )
+                ),
+                "{sql}"
+            );
+        }
+        let err = compile("show event routing tables limit 5").unwrap_err();
+        assert_eq!(
+            (
+                err.code.as_str(),
+                err.sqlstate.as_str(),
+                err.message.as_str()
+            ),
+            (
+                "002003",
+                "02000",
+                "SQL compilation error:\nEvent Routing Table 'LIMIT' does not exist or not authorized."
+            )
+        );
+        // Other types keep both filters.
+        assert!(matches!(
+            compiled("show warehouses starts with 'a' limit 5"),
+            Compiled::ShowObjects { .. }
+        ));
+    }
+
     #[test]
     fn show_parameters_scopes() {
         assert_eq!(

@@ -591,6 +591,22 @@ fn show_parameters(c: &mut Cursor<'_>) -> SfResult<Compiled> {
     Ok(Compiled::ShowParameters { scope, filter })
 }
 
+/// `EVENT ROUTING TABLE` as `Event Routing Table`, as Snowflake names a type
+/// in object-not-found errors.
+fn title_case(name: &str) -> String {
+    name.split(' ')
+        .map(|w| {
+            let mut ch = w.chars();
+            ch.next().map_or_else(String::new, |f| {
+                f.to_uppercase()
+                    .chain(ch.flat_map(char::to_lowercase))
+                    .collect()
+            })
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 fn show(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
     let _terse = c.eat(&["TERSE"]);
     if c.eat(&["PARAMETERS"]) {
@@ -650,6 +666,35 @@ fn show(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
             } else {
                 ShowScope::Schema(name(c, 2)?)
             };
+        }
+        if !ty.show_filters {
+            if c.eat(&["STARTS", "WITH"]) {
+                // Recorded (#132): like IN, it points at the token after.
+                let (line, position) = c.location();
+                if c.done() {
+                    return Err(SfError::new(
+                        "001003",
+                        "42000",
+                        format!(
+                            "SQL compilation error:\nsyntax error line {line} at position {position} unexpected '<EOF>'."
+                        ),
+                    ));
+                }
+                return Err(SfError::new(
+                    "000904",
+                    "42000",
+                    format!(
+                        "SQL compilation error: error line {line} at position {position}\ninvalid identifier 'TOK_STARTS_WITH'"
+                    ),
+                ));
+            }
+            if c.word_at(0).as_deref() == Some("LIMIT") {
+                // Recorded (#132): LIMIT is read as an object name.
+                return Err(snowmock_catalog::does_not_exist(
+                    &title_case(ty.name),
+                    "LIMIT",
+                ));
+            }
         }
         if c.eat(&["STARTS", "WITH"]) {
             filter.starts_with = Some(string_lit(c)?);
