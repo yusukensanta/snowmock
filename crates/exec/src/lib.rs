@@ -20,6 +20,7 @@ mod branches;
 mod cast;
 mod concat;
 mod date_trunc;
+mod decode;
 mod iff;
 mod int_args;
 mod literal;
@@ -31,6 +32,7 @@ mod sized;
 mod table;
 mod time_scale;
 mod timestamp_scale;
+mod timestamp_tz;
 mod widen;
 mod widths;
 
@@ -409,6 +411,8 @@ fn context(
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
     ctx.register_expr_planner(Arc::new(concat::Planner::new()))
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
+    ctx.register_expr_planner(Arc::new(decode::Planner))
+        .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
     ctx.register_expr_planner(Arc::new(iff::Planner::new()))
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
     ctx.register_expr_planner(Arc::new(branches::Planner::new()))
@@ -418,7 +422,11 @@ fn context(
         .chain(iff::functions())
         .chain(sized::functions())
         .chain(widen::functions())
-        .chain([time_scale::function(), timestamp_scale::function()])
+        .chain([
+            time_scale::function(),
+            timestamp_scale::function(),
+            timestamp_tz::function(),
+        ])
         .chain(branches::functions())
     {
         ctx.register_udf(f);
@@ -667,6 +675,7 @@ fn sf_type_of(t: &DataType) -> SfResult<SfType> {
         DataType::Time64(_) | DataType::Time32(_) => SfType::Time { scale: 9 },
         DataType::Timestamp(_, None) => SfType::TimestampNtz { scale: 9 },
         DataType::Timestamp(_, Some(_)) => SfType::TimestampLtz { scale: 9 },
+        t if timestamp_tz::is_timestamp_tz(t) => SfType::TimestampTz { scale: 9 },
         other => {
             return Err(SfError::not_supported(format!("result type {other}")));
         }
@@ -731,6 +740,19 @@ fn value_at(col: &ArrayRef, i: usize) -> SfResult<Value> {
             }
         }
         DataType::Null => Value::Null,
+        t if timestamp_tz::is_timestamp_tz(t) => {
+            let s = col.as_struct();
+            let instant = s.column(0).as_primitive::<TimestampNanosecondType>();
+            let offset = s.column(1).as_primitive::<Int16Type>();
+            if instant.is_null(i) || offset.is_null(i) {
+                Value::Null
+            } else {
+                Value::TimestampTz {
+                    nanos: i128::from(instant.value(i)),
+                    offset_minutes: offset.value(i),
+                }
+            }
+        }
         other => return Err(SfError::not_supported(format!("result type {other}"))),
     })
 }

@@ -1461,6 +1461,112 @@ mod tests {
     }
 
     #[test]
+    fn decode_is_a_conditional_typed_like_case() {
+        // Recorded on Snowflake (#193): `DECODE(e, s1, r1, …, default)` is a
+        // `CASE e WHEN s1 …` in which NULL matches NULL.
+        let (svc, token) = iff_table();
+        let type_of = |sql: &str| -> (String, bool) {
+            let out = run(&svc, &token, sql);
+            (out.columns[0].ty.to_string(), out.columns[0].nullable)
+        };
+        let t = |ty: &str, nullable| (ty.to_string(), nullable);
+        assert_eq!(
+            type_of("select decode(1, 1, 'a')"),
+            t("VARCHAR(134217728)", true)
+        );
+        assert_eq!(
+            type_of("select decode(1, 2, 'a', 'b')"),
+            t("VARCHAR(1)", false)
+        );
+        assert_eq!(
+            type_of("select decode(true, true, 'abc'::varchar(20), 'u'::varchar(5))"),
+            t("VARCHAR(20)", false)
+        );
+        assert_eq!(
+            type_of("select decode(1, 1, 1, 2, 1.5)"),
+            t("NUMBER(2,1)", true)
+        );
+        assert_eq!(
+            type_of("select decode(1, 1, 2, 3, 4, 5, 6)"),
+            t("NUMBER(1,0)", true)
+        );
+        assert_eq!(
+            type_of("select decode(1, 1, null, 2, null)"),
+            t("VARCHAR(0)", true)
+        );
+        assert_eq!(
+            type_of("select decode(a, 0, s, 'zz') from t").0,
+            "VARCHAR(20)"
+        );
+
+        let texts = |sql: &str| -> Vec<Option<String>> {
+            run(&svc, &token, sql)
+                .rows
+                .into_iter()
+                .map(|r| match &r[0] {
+                    Value::Text(s) => Some(s.clone()),
+                    Value::Null => None,
+                    other => panic!("{other:?}"),
+                })
+                .collect()
+        };
+        let one = |s: &str| vec![Some(s.to_string())];
+        assert_eq!(texts("select decode(1, 1, 'a')"), one("a"));
+        assert_eq!(texts("select decode(1, 2, 'a')"), vec![None]);
+        assert_eq!(texts("select decode(1, 2, 'a', 'b')"), one("b"));
+        // NULL matches NULL, in the expression or in a search value.
+        assert_eq!(texts("select decode(null, null, 'x', 'y')"), one("x"));
+        assert_eq!(
+            texts("select decode(null, 1, 'a', null, 'b', 'c')"),
+            one("b")
+        );
+        assert_eq!(texts("select decode(1, null, 'a', 1, 'b')"), one("b"));
+        assert_eq!(texts("select decode(1, 2, 'a', null, 'b', 'c')"), one("c"));
+        // The first match wins; a search value is converted to the expression's type.
+        assert_eq!(texts("select decode(1, '1', 'x', 'y')"), one("x"));
+        assert_eq!(
+            texts("select decode(to_date('2024-01-02'), '2024-01-02'::date, 'd', 'n')"),
+            one("d")
+        );
+        assert_eq!(
+            texts("select decode(a, 0, 'zero', 3, 'three', 'other') from t order by a"),
+            vec![Some("zero".into()), Some("three".into())]
+        );
+        assert_eq!(
+            texts("select decode(n, null, 'none', 'some') from t order by a"),
+            vec![Some("none".into()), Some("some".into())]
+        );
+        // Only the result taken is evaluated.
+        let out = run(&svc, &token, "select decode(2, 1, 1/0, 2, 5)");
+        assert_eq!(
+            out.rows[0][0],
+            Value::Number {
+                unscaled: 5_000_000,
+                scale: 6
+            }
+        );
+        assert_eq!(out.columns[0].ty.to_string(), "NUMBER(7,6)");
+
+        let code = |sql: &str| {
+            let e = svc.execute(&token, sql).unwrap_err().error;
+            (e.code, e.sqlstate)
+        };
+        // A string that isn't a number beside a number fails as on Snowflake.
+        assert_eq!(code("select decode('a', 1, 'x', 'y')").0, "100038");
+
+        // The column is named after the call.
+        assert_eq!(
+            run(&svc, &token, "select decode(1, 1, 'a')").columns[0].name,
+            "DECODE(1, 1, 'A')"
+        );
+
+        // Fewer than three arguments fail as on Snowflake.
+        for sql in ["select decode()", "select decode(1)", "select decode(1, 2)"] {
+            assert_eq!(code(sql), ("000938".into(), "22023".into()), "{sql}");
+        }
+    }
+
+    #[test]
     fn iff_evaluates_and_fails_as_snowflake_does() {
         // Recorded on Snowflake (#150). A NULL condition takes the ELSE
         // branch, and only the branch taken is evaluated.
@@ -3278,6 +3384,67 @@ mod tests {
                 (ntz(3), true),
             ]
         );
+    }
+
+    #[test]
+    fn casts_to_timestamp_tz_carry_the_offset_and_scale() {
+        let svc = service();
+        let token = login(&svc).session_token;
+        let secs = 1_704_164_645_i128 * 1_000_000_000;
+        let tz = |nanos, offset_minutes| Value::TimestampTz {
+            nanos,
+            offset_minutes,
+        };
+        // Types and values recorded on Snowflake (#214): the value keeps its
+        // offset, the scale cuts, and a string without an offset is UTC here.
+        let out = run(
+            &svc,
+            &token,
+            "select '2024-01-02 03:04:05 +01:00'::timestamp_tz, \
+             '2024-01-02 03:04:05.987654321 -08:00'::timestamp_tz(3), \
+             cast('2024-01-02 03:04:05.987654321 +05:30' as timestamp_tz(0)), \
+             '2024-01-02 03:04:05'::timestamp_tz, \
+             '2024-01-02 03:04:05 Z'::timestamp_tz, \
+             '2024-01-02 03:04:05'::timestamp_ntz::timestamp_tz, \
+             '2024-01-02 03:04:05 +01:00'::timestamp_tz::timestamp_tz(3), \
+             try_cast('nope' as timestamp_tz), \
+             try_cast('2024-01-02 03:04:05 +01:00' as timestamp_tz(6))",
+        );
+        assert_eq!(
+            out.rows,
+            [vec![
+                tz(secs - 3_600_000_000_000, 60),
+                tz(secs + 8 * 3_600_000_000_000 + 987_000_000, -480),
+                tz(secs - 19_800_000_000_000, 330),
+                tz(secs, 0),
+                tz(secs, 0),
+                tz(secs, 0),
+                tz(secs - 3_600_000_000_000, 60),
+                Value::Null,
+                tz(secs - 3_600_000_000_000, 60),
+            ]]
+        );
+        let types: Vec<_> = out.columns.iter().map(|c| (c.ty, c.nullable)).collect();
+        let t = |scale| SfType::TimestampTz { scale };
+        assert_eq!(
+            types,
+            [
+                (t(9), false),
+                (t(3), false),
+                (t(0), false),
+                (t(9), false),
+                (t(9), false),
+                (t(9), false),
+                (t(3), false),
+                (t(9), true),
+                (t(6), true),
+            ]
+        );
+        let e = svc
+            .execute(&token, "select 'nope'::timestamp_tz")
+            .unwrap_err()
+            .error;
+        assert_eq!((e.code.as_str(), e.sqlstate.as_str()), ("100035", "22007"));
     }
 
     #[test]

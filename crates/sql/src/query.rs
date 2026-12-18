@@ -21,7 +21,7 @@ use std::ops::ControlFlow;
 use snowmock_core::Ident as SfIdent;
 use snowmock_core::SfType;
 use sqlparser::ast::{
-    CastKind, DataType, ExactNumberInfo, ExcludeSelectItem, Expr, Function, FunctionArg,
+    CaseWhen, CastKind, DataType, ExactNumberInfo, ExcludeSelectItem, Expr, Function, FunctionArg,
     FunctionArgExpr, FunctionArgumentList, FunctionArguments, Ident, ObjectName, ObjectNamePart,
     Query, RenameSelectItem, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, TableAlias,
     TableAliasColumnDef, TableFactor, TimezoneInfo, Visit, VisitMut, Visitor, VisitorMut,
@@ -158,6 +158,8 @@ impl VisitorMut for Normalize<'_> {
         number_literal(expr);
         time_cast(expr);
         timestamp_cast(expr);
+        timestamp_tz_cast(expr);
+        decode_case(expr);
         case_marker(expr);
         ControlFlow::Continue(())
     }
@@ -424,7 +426,7 @@ fn time_cast(expr: &mut Expr) {
 /// to `TIMESTAMP` inside `snowmock_timestamp_scale(…, n, ltz)`, which cuts the
 /// value to `n` digits and gives the result its scale and zone: the engine
 /// does not read Snowflake's spellings and has no scale. `TIMESTAMP_TZ` is
-/// not rewritten.
+/// rewritten by [`timestamp_tz_cast`].
 ///
 /// It runs after the expression's children are visited, so the cast it adds
 /// is not rewritten again.
@@ -460,6 +462,38 @@ fn timestamp_cast(expr: &mut Expr) {
     );
 }
 
+/// A cast to `TIMESTAMP_TZ(n)` (`TIMESTAMP_TZ` is `(9)`), as the engine
+/// function `snowmock_timestamp_tz(x, n, try)`: the engine's own cast to a
+/// timestamp drops an offset, so the function reads the source itself, keeps
+/// the offset and cuts the value to `n` digits.
+///
+/// It runs after the expression's children are visited, so a cast inside it
+/// has already been rewritten.
+fn timestamp_tz_cast(expr: &mut Expr) {
+    let Expr::Cast {
+        kind,
+        expr: inner,
+        data_type,
+        ..
+    } = expr
+    else {
+        return;
+    };
+    let Ok(SfType::TimestampTz { scale }) = crate::types::sf_type(&data_type.to_string()) else {
+        return;
+    };
+    let try_ = matches!(kind, CastKind::TryCast | CastKind::SafeCast);
+    let source = std::mem::replace(&mut **inner, Expr::value(sqlparser::ast::Value::Null));
+    *expr = call(
+        "snowmock_timestamp_tz",
+        vec![
+            source,
+            Expr::value(sqlparser::ast::Value::Number(scale.to_string(), false)),
+            Expr::value(sqlparser::ast::Value::Boolean(try_)),
+        ],
+    );
+}
+
 /// A call to the engine function `name` with `args`.
 fn call(name: &str, args: Vec<Expr>) -> Expr {
     Expr::Function(Function {
@@ -479,6 +513,74 @@ fn call(name: &str, args: Vec<Expr>) -> Expr {
         null_treatment: None,
         over: None,
     })
+}
+
+/// `DECODE(e, s1, r1, …[, default])` as `CASE WHEN e IS NOT DISTINCT FROM s1
+/// THEN r1 … ELSE default END`: Snowflake's `DECODE` is that conditional (a
+/// NULL matches a NULL), typed like a `CASE`; the name is otherwise the
+/// engine's two-argument decoding function. It runs before [`case_marker`],
+/// which then wraps the `CASE`. A call with fewer than three arguments is left
+/// for the engine, which fails it as Snowflake does (`snowmock-exec`,
+/// `decode.rs`).
+fn decode_case(expr: &mut Expr) {
+    let Expr::Function(f) = expr else {
+        return;
+    };
+    let [ObjectNamePart::Identifier(name)] = f.name.0.as_slice() else {
+        return;
+    };
+    if name.quote_style.is_some()
+        || !name.value.eq_ignore_ascii_case("decode")
+        || f.over.is_some()
+        || f.filter.is_some()
+        || !f.within_group.is_empty()
+    {
+        return;
+    }
+    let FunctionArguments::List(list) = &mut f.args else {
+        return;
+    };
+    if list.args.len() < 3 || !list.clauses.is_empty() || list.duplicate_treatment.is_some() {
+        return;
+    }
+    let Some(args) = list
+        .args
+        .iter()
+        .map(|arg| match arg {
+            FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => Some(e.clone()),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()
+    else {
+        return;
+    };
+    let mut args = args.into_iter();
+    let Some(subject) = args.next() else {
+        return;
+    };
+    let mut rest: Vec<Expr> = args.collect();
+    let else_result = if rest.len() % 2 == 1 {
+        rest.pop().map(Box::new)
+    } else {
+        None
+    };
+    let mut conditions = Vec::with_capacity(rest.len() / 2);
+    let mut pairs = rest.into_iter();
+    while let (Some(search), Some(result)) = (pairs.next(), pairs.next()) {
+        conditions.push(CaseWhen {
+            condition: Expr::IsNotDistinctFrom(Box::new(subject.clone()), Box::new(search)),
+            result,
+        });
+    }
+    *expr = Expr::Case {
+        case_token: sqlparser::tokenizer::TokenWithSpan::wrap(sqlparser::tokenizer::Token::EOF)
+            .into(),
+        end_token: sqlparser::tokenizer::TokenWithSpan::wrap(sqlparser::tokenizer::Token::EOF)
+            .into(),
+        operand: None,
+        conditions,
+        else_result,
+    };
 }
 
 /// A `CASE`, inside `snowmock_case(…)`: the engine plans `CASE` without
@@ -1223,6 +1325,17 @@ mod tests {
     }
 
     #[test]
+    fn decode_is_a_case_where_null_matches_null() {
+        let q = query(
+            "select decode(a, 1, 'x', null, 'n', 'z'), decode(a, 1, 'x'), decode(a, 1) from t",
+        );
+        assert_eq!(
+            q.render(&qualify),
+            r#"SELECT snowmock_case(CASE WHEN "A" IS NOT DISTINCT FROM 1 THEN 'x' WHEN "A" IS NOT DISTINCT FROM NULL THEN 'n' ELSE 'z' END) AS "DECODE(A, 1, 'X', NULL, 'N', 'Z')", snowmock_case(CASE WHEN "A" IS NOT DISTINCT FROM 1 THEN 'x' END) AS "DECODE(A, 1, 'X')", decode("A", 1) AS "DECODE(A, 1)" FROM "DB"."S"."T""#
+        );
+    }
+
+    #[test]
     fn casts_to_time_carry_their_scale() {
         let q = query(
             "select a::time(3), cast(a as time), try_cast(a as time(0)), a::time::time(2) from t",
@@ -1251,6 +1364,20 @@ mod tests {
         );
         assert!(
             sql.contains(r#"snowmock_timestamp_scale(TRY_CAST("A" AS TIMESTAMP), 9, true)"#),
+            "{sql}"
+        );
+        // TIMESTAMP_TZ goes to its own function, which reads the offset.
+        assert!(
+            sql.contains(r#"snowmock_timestamp_tz("A", 6, false)"#),
+            "{sql}"
+        );
+        assert!(
+            sql.contains(r#"snowmock_timestamp_tz("A", 9, false) AS "A::TIMESTAMP_TZ""#),
+            "{sql}"
+        );
+        let sql = query("select try_cast(a as timestamp_tz(3)) from t").render(&qualify);
+        assert!(
+            sql.contains(r#"snowmock_timestamp_tz("A", 3, true)"#),
             "{sql}"
         );
     }

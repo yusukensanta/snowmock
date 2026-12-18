@@ -400,7 +400,7 @@
 - { id: 'fn.datediff', kind: function, name: 'DATEDIFF', docs: 'https://docs.snowflake.com/en/sql-reference/functions/datediff', level: L0, crate: null }
 - { id: 'fn.dayname', kind: function, name: 'DAYNAME', docs: 'https://docs.snowflake.com/en/sql-reference/functions/dayname', level: L0, crate: null }
 - { id: 'fn.dbt_project_execution_history', kind: function, name: 'DBT_PROJECT_EXECUTION_HISTORY', docs: 'https://docs.snowflake.com/en/sql-reference/functions/dbt_project_execution_history', level: L0, crate: null }
-- { id: 'fn.decode', kind: function, name: 'DECODE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/decode', level: L0, crate: null }
+- { id: 'fn.decode', kind: function, name: 'DECODE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/decode', level: L2, crate: snowmock-exec, internals_note: docs/internals/conditional-expressions.md }
 - { id: 'fn.decompress_binary', kind: function, name: 'DECOMPRESS_BINARY', docs: 'https://docs.snowflake.com/en/sql-reference/functions/decompress_binary', level: L0, crate: null }
 - { id: 'fn.decompress_string', kind: function, name: 'DECOMPRESS_STRING', docs: 'https://docs.snowflake.com/en/sql-reference/functions/decompress_string', level: L0, crate: null }
 - { id: 'fn.decrypt', kind: function, name: 'DECRYPT', docs: 'https://docs.snowflake.com/en/sql-reference/functions/decrypt', level: L0, crate: null }
