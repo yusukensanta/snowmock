@@ -41,8 +41,8 @@ use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::expr::ScalarFunction;
 use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawBinaryExpr};
 use datafusion::logical_expr::{
-    ColumnarValue, Expr, ExprSchemable, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF,
-    ScalarUDFImpl, Signature, Volatility, lit,
+    BinaryExpr, ColumnarValue, Expr, ExprSchemable, Operator, ReturnFieldArgs, ScalarFunctionArgs,
+    ScalarUDF, ScalarUDFImpl, Signature, Volatility, lit,
 };
 use datafusion::sql::sqlparser::ast::BinaryOperator;
 use snowmock_core::SfError;
@@ -69,6 +69,26 @@ impl Op {
             BinaryOperator::Modulo => Op::Modulo,
             _ => return None,
         })
+    }
+
+    fn symbol(self) -> &'static str {
+        match self {
+            Op::Add => "+",
+            Op::Subtract => "-",
+            Op::Multiply => "*",
+            Op::Divide => "/",
+            Op::Modulo => "%",
+        }
+    }
+
+    fn operator(self) -> Operator {
+        match self {
+            Op::Add => Operator::Plus,
+            Op::Subtract => Operator::Minus,
+            Op::Multiply => Operator::Multiply,
+            Op::Divide => Operator::Divide,
+            Op::Modulo => Operator::Modulo,
+        }
     }
 
     fn name(self) -> &'static str {
@@ -202,13 +222,24 @@ impl ExprPlanner for Planner {
         let Some(op) = Op::of(&expr.op) else {
             return Ok(PlannerResult::Original(expr));
         };
+        let (left, right) = (expr.left, expr.right);
+        let (left, right, tweak) = match convert_strings(op, left, right, schema)? {
+            Converted::Planned(planned) => return Ok(PlannerResult::Planned(planned)),
+            Converted::Operands(l, r, tweak) => (l, r, tweak),
+        };
+        let expr = RawBinaryExpr {
+            op: expr.op,
+            left,
+            right,
+        };
         let (Some(l), Some(r)) = (operand(&expr.left, schema), operand(&expr.right, schema)) else {
             return Ok(PlannerResult::Original(expr));
         };
         let Some((_, udf)) = self.functions.iter().find(|(o, _)| *o == op) else {
             return Ok(PlannerResult::Original(expr));
         };
-        let (precision, scale) = result_type(op, l.fixed(), r.fixed());
+        let (l, r) = (tweak.0.or(l.fixed()), tweak.1.or(r.fixed()));
+        let (precision, scale) = result_type(op, l, r);
         Ok(PlannerResult::Planned(Expr::ScalarFunction(
             ScalarFunction::new_udf(
                 udf.clone(),
@@ -221,6 +252,199 @@ impl ExprPlanner for Planner {
             ),
         )))
     }
+}
+
+/// What [`convert_strings`] made of the operands.
+enum Converted {
+    /// The whole operation, planned.
+    Planned(Expr),
+    /// The operands to plan, with a type to use in place of a converted
+    /// string operand's own (see [`string_type`]).
+    Operands(Expr, Expr, (Option<Fixed>, Option<Fixed>)),
+}
+
+/// A string literal's text.
+fn string_literal(expr: &Expr) -> Option<&str> {
+    match expr {
+        Expr::Literal(
+            ScalarValue::Utf8(Some(s))
+            | ScalarValue::LargeUtf8(Some(s))
+            | ScalarValue::Utf8View(Some(s)),
+            _,
+        ) => Some(s),
+        _ => None,
+    }
+}
+
+/// A string converted to a number.
+enum Parsed {
+    /// A plain decimal: unscaled digits and scale.
+    Decimal(i128, u8, u8, f64),
+    /// Any other number (`1e2`).
+    Float(f64),
+}
+
+/// Reads `text` as Snowflake converts a string operand: a decimal number
+/// stays exact (`'1.5'` is 15 at scale 1), another form of number is a
+/// `FLOAT`.
+fn parse_number(text: &str) -> Option<Parsed> {
+    let t = text.trim();
+    let digits = t.strip_prefix(['+', '-']).unwrap_or(t);
+    let (whole, fraction) = digits.split_once('.').unwrap_or((digits, ""));
+    let plain = !(whole.is_empty() && fraction.is_empty())
+        && whole
+            .bytes()
+            .chain(fraction.bytes())
+            .all(|b| b.is_ascii_digit());
+    if plain {
+        let kept = fraction.trim_end_matches('0');
+        let scale = u8::try_from(kept.len()).ok()?;
+        let all = format!("{whole}{kept}");
+        // The digits the number needs: its significant ones, or its places
+        // when it is a fraction of many leading zeros.
+        let count = u8::try_from(all.trim_start_matches('0').len().max(1))
+            .ok()?
+            .max(scale);
+        if count <= MAX_PRECISION {
+            let v: i128 = all.parse().ok()?;
+            return Some(Parsed::Decimal(
+                if t.starts_with('-') { -v } else { v },
+                count,
+                scale,
+                t.parse().ok()?,
+            ));
+        }
+    }
+    t.parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite())
+        .map(Parsed::Float)
+}
+
+/// The type a converted string has in arithmetic. It is `NUMBER(18,s)` like
+/// `NULL` is, so `'1.5' + 1` is `NUMBER(19,1)`; `%` doesn't count it
+/// (`'7' % 2` is `NUMBER(2,0)`).
+fn string_type(op: Op, digits: u8, scale: u8) -> Fixed {
+    if op == Op::Modulo {
+        (digits.max(1), scale)
+    } else {
+        (digits.max(NULL_TYPE.0), scale)
+    }
+}
+
+/// Whether a number literal is zero.
+fn literal_is_zero(value: &ScalarValue) -> bool {
+    match value {
+        ScalarValue::Float32(Some(v)) => *v == 0.0,
+        ScalarValue::Float64(Some(v)) => *v == 0.0,
+        ScalarValue::Decimal128(Some(v), ..) => *v == 0,
+        other => integer_digits(other).is_some() && other.to_string() == "0",
+    }
+}
+
+/// The SQL name of an operand's type in an error message.
+fn type_name(operand: Operand) -> String {
+    match operand {
+        Operand::Null => "NUMBER(18,0)".into(),
+        Operand::Number((p, s)) => format!("NUMBER({p},{s})"),
+    }
+}
+
+/// Converts a string literal operand to a number, as Snowflake does, and
+/// fails for a boolean.
+///
+/// - A string that reads as a decimal becomes a `DECIMAL` literal, typed by
+///   [`string_type`] in the arithmetic.
+/// - A string that reads as another number, or that meets a `FLOAT` or
+///   another string, makes the operation `FLOAT`.
+/// - Any other string fails with `100038`, and a boolean beside a number
+///   with `001044`.
+fn convert_strings(op: Op, left: Expr, right: Expr, schema: &DFSchema) -> Result<Converted> {
+    let boolean = |e: &Expr| e.get_type(schema).is_ok_and(|t| t == DataType::Boolean);
+    if boolean(&left) || boolean(&right) {
+        if let (Some(l), Some(r)) = (
+            if boolean(&left) {
+                Some("BOOLEAN".to_string())
+            } else {
+                operand(&left, schema).map(type_name)
+            },
+            if boolean(&right) {
+                Some("BOOLEAN".to_string())
+            } else {
+                operand(&right, schema).map(type_name)
+            },
+        ) {
+            return Err(sf(SfError::new(
+                "001044",
+                "42P13",
+                format!(
+                    "Invalid argument types for function '{}': ({l}, {r})",
+                    op.symbol()
+                ),
+            )));
+        }
+        return Ok(Converted::Operands(left, right, (None, None)));
+    }
+    let (ls, rs) = (string_literal(&left), string_literal(&right));
+    if ls.is_none() && rs.is_none() {
+        return Ok(Converted::Operands(left, right, (None, None)));
+    }
+    let parse = |text: &str| {
+        parse_number(text).ok_or_else(|| {
+            sf(SfError::new(
+                "100038",
+                "22018",
+                format!("Numeric value '{text}' is not recognized"),
+            ))
+        })
+    };
+    let (pl, pr) = (ls.map(parse).transpose()?, rs.map(parse).transpose()?);
+    let float = |p: &Parsed| match p {
+        Parsed::Float(v) => *v,
+        Parsed::Decimal(.., f) => *f,
+    };
+    let is_float = |e: &Expr| e.get_type(schema).is_ok_and(|t| t.is_floating());
+    let usable =
+        |p: &Option<Parsed>, e: &Expr| p.is_some() || operand(e, schema).is_some() || is_float(e);
+    if !usable(&pl, &left) || !usable(&pr, &right) {
+        return Ok(Converted::Operands(left, right, (None, None)));
+    }
+    let zero = |p: &Option<Parsed>, e: &Expr| match p {
+        Some(Parsed::Decimal(v, ..)) => *v == 0,
+        Some(Parsed::Float(v)) => *v == 0.0,
+        None => matches!(e, Expr::Literal(v, _) if literal_is_zero(v)),
+    };
+    let any_float = matches!(pl, Some(Parsed::Float(_))) || matches!(pr, Some(Parsed::Float(_)));
+    if (pl.is_some() && pr.is_some()) || any_float || is_float(&left) || is_float(&right) {
+        // Two strings, a FLOAT, or a number that isn't exact: a FLOAT. The
+        // engine would give `inf` or `NaN` for a zero divisor.
+        if matches!(op, Op::Divide | Op::Modulo) && zero(&pr, &right) {
+            return Err(sf(SfError::new("100051", "22012", "Division by zero")));
+        }
+        let side = |p: &Option<Parsed>, e: Expr| p.as_ref().map_or(e, |p| lit(float(p)));
+        return Ok(Converted::Planned(Expr::BinaryExpr(BinaryExpr::new(
+            Box::new(side(&pl, left)),
+            op.operator(),
+            Box::new(side(&pr, right)),
+        ))));
+    }
+    let decimal = |p: &Option<Parsed>, e: Expr| match p {
+        Some(Parsed::Decimal(v, count, scale, _)) => (
+            Expr::Literal(
+                ScalarValue::Decimal128(
+                    Some(*v),
+                    (*count).max(NULL_TYPE.0),
+                    i8::try_from(*scale).unwrap_or(0),
+                ),
+                None,
+            ),
+            Some(string_type(op, *count, *scale)),
+        ),
+        _ => (e, None),
+    };
+    let (l, lt) = decimal(&pl, left);
+    let (r, rt) = decimal(&pr, right);
+    Ok(Converted::Operands(l, r, (lt, rt)))
 }
 
 /// `l / r` as `NUMBER(precision, scale)`, rounded half away from zero.
@@ -622,5 +846,46 @@ mod tests {
             Some(20)
         );
         assert_eq!(integer_digits(&ScalarValue::Int64(None)), None);
+    }
+
+    #[test]
+    fn strings_read_as_snowflake_converts_them() {
+        let decimal = |t| match parse_number(t) {
+            Some(Parsed::Decimal(v, p, s, _)) => Some((v, p, s)),
+            _ => None,
+        };
+        assert_eq!(decimal("1"), Some((1, 1, 0)));
+        assert_eq!(decimal(" -1.50 "), Some((-15, 2, 1)));
+        assert_eq!(decimal("007"), Some((7, 1, 0)));
+        assert!(matches!(parse_number("1e2"), Some(Parsed::Float(v)) if (v - 100.0).abs() < 1e-9));
+        assert!(parse_number("a").is_none());
+        assert!(parse_number("").is_none());
+        assert!(parse_number(".").is_none());
+        assert!(parse_number("inf").is_none());
+    }
+
+    #[test]
+    fn long_strings_keep_their_digits_or_become_float() {
+        let decimal = |t| match parse_number(t) {
+            Some(Parsed::Decimal(_, p, s, _)) => Some((p, s)),
+            _ => None,
+        };
+        // Precision covers the scale as well as the significant digits.
+        assert_eq!(decimal("0.0000000000000000001"), Some((19, 19)));
+        assert_eq!(decimal("12345678901234567890123"), Some((23, 0)));
+        // More than 38 places in all is no NUMBER.
+        assert!(matches!(
+            parse_number("0.000000000000000000000000000000000000001"),
+            Some(Parsed::Float(_))
+        ));
+        assert!(matches!(
+            parse_number("1234567890123456789012345678901234567890"),
+            Some(Parsed::Float(_))
+        ));
+        // A string counts for its digits, at least 18 (`%` ignores the 18).
+        assert_eq!(string_type(Op::Add, 23, 0), (23, 0));
+        assert_eq!(string_type(Op::Add, 1, 0), (18, 0));
+        assert_eq!(string_type(Op::Modulo, 2, 0), (2, 0));
+        assert_eq!(string_type(Op::Modulo, 1, 1), (1, 1));
     }
 }

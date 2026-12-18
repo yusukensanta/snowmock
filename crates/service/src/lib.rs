@@ -1190,6 +1190,78 @@ mod tests {
     }
 
     #[test]
+    fn arithmetic_on_strings_and_booleans_is_as_snowflake_does() {
+        // Recorded on Snowflake (#159).
+        let svc = service();
+        let token = login(&svc).session_token;
+        let num = |unscaled, scale| Value::Number { unscaled, scale };
+        let out = run(
+            &svc,
+            &token,
+            "select '1' + 1, '1.5' + 1, 1 + '2', '7' % 2, 10 / '4', '1' * '2'",
+        );
+        assert_eq!(
+            out.rows[0],
+            [
+                num(2, 0),
+                num(25, 1),
+                num(3, 0),
+                num(1, 0),
+                num(2_500_000, 6),
+                Value::Float(2.0),
+            ]
+        );
+        let types: Vec<String> = out.columns.iter().map(|c| c.ty.to_string()).collect();
+        assert_eq!(
+            types,
+            [
+                "NUMBER(19,0)",
+                "NUMBER(19,1)",
+                "NUMBER(19,0)",
+                "NUMBER(2,0)",
+                "NUMBER(8,6)",
+                "FLOAT"
+            ]
+        );
+        let code = |sql: &str| {
+            let e = svc.execute(&token, sql).unwrap_err().error;
+            (e.code, e.sqlstate, e.message)
+        };
+        assert_eq!(
+            code("select 'a' + 1"),
+            (
+                "100038".into(),
+                "22018".into(),
+                "Numeric value 'a' is not recognized".into()
+            )
+        );
+        for sql in [
+            "select '1' / '0'",
+            "select '1e0' / 0",
+            "select 1.5 % '0'",
+            "select '1' % 0e0",
+        ] {
+            assert_eq!(code(sql).0, "100051", "{sql}");
+        }
+        let out = run(
+            &svc,
+            &token,
+            "select '12345' % 100, '0.0000000000000000001' * 1",
+        );
+        assert_eq!(out.rows[0][0], num(45, 0));
+        assert_eq!(out.columns[0].ty.to_string(), "NUMBER(5,0)");
+        assert_eq!(out.columns[1].ty.to_string(), "NUMBER(20,19)");
+        assert_eq!(
+            code("select true + 1"),
+            (
+                "001044".into(),
+                "42P13".into(),
+                "Invalid argument types for function '+': (BOOLEAN, NUMBER(1,0))".into()
+            )
+        );
+    }
+
+    #[test]
     fn literals_in_table_queries_have_their_lengths() {
         // Recorded on Snowflake (#109).
         let svc = service();
