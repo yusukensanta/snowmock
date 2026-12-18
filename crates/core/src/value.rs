@@ -25,6 +25,14 @@ pub enum Value {
     TimestampLtz(i128),
     /// A `TIMESTAMP_NTZ` wall-clock time, in nanoseconds since 1970-01-01 00:00.
     TimestampNtz(i128),
+    /// A `TIMESTAMP_TZ`: the UTC instant in nanoseconds since the Unix epoch and
+    /// the offset from UTC the value was written with, in minutes.
+    TimestampTz {
+        /// The instant, in nanoseconds since the Unix epoch (UTC).
+        nanos: i128,
+        /// The value's offset from UTC, in minutes (`+01:00` is `60`).
+        offset_minutes: i16,
+    },
     /// A DATE, in days since 1970-01-01.
     Date(i32),
     /// A TIME, in nanoseconds since midnight.
@@ -189,6 +197,7 @@ impl Value {
             Self::Boolean(_) => Some(SfType::Boolean),
             Self::TimestampLtz(_) => Some(SfType::TimestampLtz { scale: 9 }),
             Self::TimestampNtz(_) => Some(SfType::TimestampNtz { scale: 9 }),
+            Self::TimestampTz { .. } => Some(SfType::TimestampTz { scale: 9 }),
             Self::Date(_) => Some(SfType::Date),
             Self::Time(_) => Some(SfType::Time { scale: 9 }),
             Self::Binary(b) => Some(SfType::Binary {

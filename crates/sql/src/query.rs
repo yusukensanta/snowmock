@@ -158,6 +158,7 @@ impl VisitorMut for Normalize<'_> {
         number_literal(expr);
         time_cast(expr);
         timestamp_cast(expr);
+        timestamp_tz_cast(expr);
         case_marker(expr);
         ControlFlow::Continue(())
     }
@@ -424,7 +425,7 @@ fn time_cast(expr: &mut Expr) {
 /// to `TIMESTAMP` inside `snowmock_timestamp_scale(…, n, ltz)`, which cuts the
 /// value to `n` digits and gives the result its scale and zone: the engine
 /// does not read Snowflake's spellings and has no scale. `TIMESTAMP_TZ` is
-/// not rewritten.
+/// rewritten by [`timestamp_tz_cast`].
 ///
 /// It runs after the expression's children are visited, so the cast it adds
 /// is not rewritten again.
@@ -456,6 +457,38 @@ fn timestamp_cast(expr: &mut Expr) {
             cast,
             Expr::value(sqlparser::ast::Value::Number(scale.to_string(), false)),
             Expr::value(sqlparser::ast::Value::Boolean(ltz)),
+        ],
+    );
+}
+
+/// A cast to `TIMESTAMP_TZ(n)` (`TIMESTAMP_TZ` is `(9)`), as the engine
+/// function `snowmock_timestamp_tz(x, n, try)`: the engine's own cast to a
+/// timestamp drops an offset, so the function reads the source itself, keeps
+/// the offset and cuts the value to `n` digits.
+///
+/// It runs after the expression's children are visited, so a cast inside it
+/// has already been rewritten.
+fn timestamp_tz_cast(expr: &mut Expr) {
+    let Expr::Cast {
+        kind,
+        expr: inner,
+        data_type,
+        ..
+    } = expr
+    else {
+        return;
+    };
+    let Ok(SfType::TimestampTz { scale }) = crate::types::sf_type(&data_type.to_string()) else {
+        return;
+    };
+    let try_ = matches!(kind, CastKind::TryCast | CastKind::SafeCast);
+    let source = std::mem::replace(&mut **inner, Expr::value(sqlparser::ast::Value::Null));
+    *expr = call(
+        "snowmock_timestamp_tz",
+        vec![
+            source,
+            Expr::value(sqlparser::ast::Value::Number(scale.to_string(), false)),
+            Expr::value(sqlparser::ast::Value::Boolean(try_)),
         ],
     );
 }
@@ -1251,6 +1284,20 @@ mod tests {
         );
         assert!(
             sql.contains(r#"snowmock_timestamp_scale(TRY_CAST("A" AS TIMESTAMP), 9, true)"#),
+            "{sql}"
+        );
+        // TIMESTAMP_TZ goes to its own function, which reads the offset.
+        assert!(
+            sql.contains(r#"snowmock_timestamp_tz("A", 6, false)"#),
+            "{sql}"
+        );
+        assert!(
+            sql.contains(r#"snowmock_timestamp_tz("A", 9, false) AS "A::TIMESTAMP_TZ""#),
+            "{sql}"
+        );
+        let sql = query("select try_cast(a as timestamp_tz(3)) from t").render(&qualify);
+        assert!(
+            sql.contains(r#"snowmock_timestamp_tz("A", 3, true)"#),
             "{sql}"
         );
     }

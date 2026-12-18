@@ -12,8 +12,7 @@
 //! does ([`crate::time_scale`]).
 //!
 //! The scale is the cast's, whatever the input's. The value is cut, not
-//! rounded: Snowflake's choice was not recorded for timestamps (#162), so this
-//! follows what #187 recorded for `TIME`.
+//! rounded, as Snowflake does (recorded in #214, as for `TIME` in #187).
 //!
 //! The session time zone is UTC here, so a wall time and an instant are the
 //! same number of nanoseconds.

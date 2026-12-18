@@ -105,6 +105,10 @@ fn encode_value(ty: SfType, value: &Value) -> Option<String> {
         Value::Date(days) => Some(encode::date(*days)),
         Value::Time(nanos) => Some(encode::time(*nanos, scale_of(ty))),
         Value::Binary(bytes) => Some(encode::binary(bytes)),
+        Value::TimestampTz {
+            nanos,
+            offset_minutes,
+        } => Some(encode::timestamp_tz(*nanos, *offset_minutes, scale_of(ty))),
         Value::TimestampLtz(nanos) => {
             let scale = match ty {
                 SfType::TimestampLtz { scale } => scale,
@@ -235,6 +239,18 @@ mod tests {
             )
             .as_deref(),
             Some("1700000000.123")
+        );
+        // TIMESTAMP_TZ: the instant, then the offset in minutes plus 1440.
+        assert_eq!(
+            encode_value(
+                SfType::TimestampTz { scale: 3 },
+                &Value::TimestampTz {
+                    nanos: 1_700_000_000_123_456_789,
+                    offset_minutes: -480
+                }
+            )
+            .as_deref(),
+            Some("1700000000.123 960")
         );
     }
 
