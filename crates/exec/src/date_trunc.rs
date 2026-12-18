@@ -1,0 +1,715 @@
+//! `TRUNC(<date or timestamp or time>, <part>)` and its alias `TRUNCATE`.
+//!
+//! The engine's `trunc` takes only numbers. [`Planner`] turns a call whose
+//! first argument is a `DATE`, `TIMESTAMP_*` or `TIME` into the engine
+//! function `snowmock_trunc_part(value, part)`, with `part` rewritten to one
+//! canonical name. Recorded on Snowflake 2026-12-19 (#198):
+//!
+//! - The part is a string literal, in any case and with no spaces around it.
+//!   Anything else that isn't a string literal fails with `002150`, an
+//!   unknown name with `002151`, and a part a `TIME` has no use for (`MONTH`)
+//!   with `002152`; all three are compile errors, so `WHERE FALSE` doesn't
+//!   avoid them. A `NULL` part gives a `NULL` `VARCHAR`.
+//! - Each part has aliases (`MM`, `MON`, `MONTHS` for `MONTH`); the table is
+//!   [`Part::parse`].
+//! - A `DATE` stays a `DATE`: `HOUR` and smaller parts return it unchanged. A
+//!   timestamp or `TIME` keeps its kind, and its scale is 9 whatever the
+//!   input's.
+//! - `WEEK` starts on Monday. `MILLISECOND` and `MICROSECOND` cut to 3 and 6
+//!   digits; `NANOSECOND` keeps them all.
+//! - A `TIMESTAMP_LTZ` is cut by its wall-clock time in the session zone, and
+//!   the result is the earlier instant of an hour that happens twice: the
+//!   second `01:30` of a clock-change night truncated to the hour is `01:00`
+//!   of the first pass.
+//!
+//! snowmock reads no `WEEK_START` setting: weeks always start on Monday.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use arrow::array::timezone::Tz;
+use arrow::array::{Array, ArrayRef, AsArray};
+use arrow::datatypes::{
+    DataType, Date32Type, Field, FieldRef, Time64NanosecondType, TimeUnit, TimestampNanosecondType,
+};
+use arrow::temporal_conversions::as_datetime_with_timezone;
+use datafusion::common::metadata::FieldMetadata;
+use datafusion::common::{DFSchema, ScalarValue, internal_err};
+use datafusion::error::{DataFusionError, Result};
+use datafusion::logical_expr::expr::ScalarFunction;
+use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawScalarExpr};
+use datafusion::logical_expr::{
+    ColumnarValue, Expr, ExprSchemable, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF,
+    ScalarUDFImpl, Signature, Volatility, lit,
+};
+use snowmock_core::SfError;
+
+use crate::now::{NTZ_SCALE, SCALE};
+
+const NAME: &str = "snowmock_trunc_part";
+
+/// A date or time part to cut to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Part {
+    Year,
+    Quarter,
+    Month,
+    Week,
+    Day,
+    Hour,
+    Minute,
+    Second,
+    Millisecond,
+    Microsecond,
+    Nanosecond,
+}
+
+impl Part {
+    /// The part a name stands for, in any case.
+    pub(crate) fn parse(name: &str) -> Option<Self> {
+        Some(match name.to_ascii_lowercase().as_str() {
+            "year" | "years" | "y" | "yy" | "yyy" | "yyyy" | "yr" | "yrs" => Self::Year,
+            "quarter" | "quarters" | "q" | "qtr" | "qtrs" => Self::Quarter,
+            "month" | "months" | "mm" | "mon" | "mons" => Self::Month,
+            "week" | "weeks" | "w" | "wk" => Self::Week,
+            "day" | "days" | "d" | "dd" | "dayofmonth" => Self::Day,
+            "hour" | "hours" | "h" | "hh" | "hr" | "hrs" => Self::Hour,
+            "minute" | "minutes" | "m" | "mi" | "min" | "mins" => Self::Minute,
+            "second" | "seconds" | "s" | "sec" | "secs" => Self::Second,
+            "millisecond" | "milliseconds" | "ms" | "msec" | "msecs" | "mseconds"
+            | "millisecon" => Self::Millisecond,
+            "microsecond" | "microseconds" | "us" | "usec" | "usecs" | "useconds" => {
+                Self::Microsecond
+            }
+            "nanosecond" | "nanoseconds" | "ns" | "nsec" | "nsecs" | "nsecond" | "nseconds"
+            | "nanosec" | "nanosecs" => Self::Nanosecond,
+            _ => return None,
+        })
+    }
+
+    /// The name [`Self::parse`] takes back, which the engine function gets.
+    fn canonical(self) -> &'static str {
+        match self {
+            Self::Year => "year",
+            Self::Quarter => "quarter",
+            Self::Month => "month",
+            Self::Week => "week",
+            Self::Day => "day",
+            Self::Hour => "hour",
+            Self::Minute => "minute",
+            Self::Second => "second",
+            Self::Millisecond => "millisecond",
+            Self::Microsecond => "microsecond",
+            Self::Nanosecond => "nanosecond",
+        }
+    }
+
+    /// Nanoseconds in a part shorter than a day.
+    fn step(self) -> Option<i64> {
+        Some(match self {
+            Self::Hour => 3_600_000_000_000,
+            Self::Minute => 60_000_000_000,
+            Self::Second => 1_000_000_000,
+            Self::Millisecond => 1_000_000,
+            Self::Microsecond => 1_000,
+            Self::Nanosecond => 1,
+            _ => return None,
+        })
+    }
+}
+
+const DAY: i64 = 86_400_000_000_000;
+
+/// Days since the epoch of a proleptic Gregorian date.
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// The `(year, month, day)` of a day since the epoch.
+fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (yoe + era * 400 + i64::from(m <= 2), m, d)
+}
+
+/// A day since the epoch cut to the start of its year, quarter, month or
+/// week (Monday); a part under a month leaves a day (a week is cut by
+/// weekday, and 1970-01-01 was a Thursday).
+fn cut_day(days: i64, part: Part) -> i64 {
+    let (y, m, _) = civil_from_days(days);
+    match part {
+        Part::Year => days_from_civil(y, 1, 1),
+        Part::Quarter => days_from_civil(y, (m - 1) / 3 * 3 + 1, 1),
+        Part::Month => days_from_civil(y, m, 1),
+        Part::Week => days - (days + 3).rem_euclid(7),
+        _ => days,
+    }
+}
+
+/// A wall-clock time (nanoseconds since the epoch, as if in UTC) cut to `part`.
+fn cut_wall(wall: i64, part: Part) -> Option<i64> {
+    match part.step() {
+        None => cut_day(wall.div_euclid(DAY), part).checked_mul(DAY),
+        Some(step) => Some(wall.div_euclid(step) * step),
+    }
+}
+
+/// A `DATE` (days since the epoch) cut to `part`; a part under a day leaves it.
+fn cut_days(days: i32, part: Part) -> Option<i32> {
+    i32::try_from(cut_day(i64::from(days), part)).ok()
+}
+
+/// The wall-clock time of an instant, as nanoseconds since the epoch in `tz`
+/// (UTC for a `TIMESTAMP_NTZ`, whose value is its wall clock).
+fn local(ns: i64, tz: Option<&Tz>) -> Option<i64> {
+    let Some(tz) = tz else { return Some(ns) };
+    let wall = as_datetime_with_timezone::<TimestampNanosecondType>(ns, *tz)?.naive_local();
+    wall.and_utc()
+        .timestamp()
+        .checked_mul(1_000_000_000)?
+        .checked_add(i64::from(wall.and_utc().timestamp_subsec_nanos()))
+}
+
+/// The instant of a wall-clock time in `tz`, the earlier of two when the
+/// clock repeats it. A time the clock skips takes the offset before the gap.
+fn instant(wall: i64, tz: Option<&Tz>) -> Option<i64> {
+    let Some(tz) = tz else { return Some(wall) };
+    let offset = |t: i64| Some(local(t, Some(tz))? - t);
+    let before = offset(wall.checked_sub(DAY)?)?;
+    let after = offset(wall.checked_add(DAY)?)?;
+    [before, after]
+        .into_iter()
+        .filter_map(|o| {
+            let t = wall.checked_sub(o)?;
+            (offset(t)? == o).then_some(t)
+        })
+        .min()
+        .or_else(|| wall.checked_sub(before))
+}
+
+/// A timestamp (nanoseconds since the epoch) cut to `part` in `tz`.
+fn cut_timestamp(ns: i64, part: Part, tz: Option<&Tz>) -> Option<i64> {
+    instant(cut_wall(local(ns, tz)?, part)?, tz)
+}
+
+/// A `TIME` (nanoseconds since midnight) cut to `part`, which is under a day.
+fn cut_time(ns: i64, part: Part) -> Option<i64> {
+    let step = part.step()?;
+    Some(ns.div_euclid(step) * step)
+}
+
+/// The kinds of value [`Planner`] takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Date,
+    Time,
+    Ntz,
+    Ltz,
+}
+
+impl Kind {
+    fn of(ty: &DataType) -> Option<Self> {
+        match ty {
+            DataType::Date32 => Some(Self::Date),
+            DataType::Time64(TimeUnit::Nanosecond) => Some(Self::Time),
+            DataType::Timestamp(TimeUnit::Nanosecond, None) => Some(Self::Ntz),
+            DataType::Timestamp(TimeUnit::Nanosecond, Some(_)) => Some(Self::Ltz),
+            _ => None,
+        }
+    }
+}
+
+fn compile_error(code: &str, message: &str) -> DataFusionError {
+    DataFusionError::External(Box::new(SfError::new(
+        code,
+        if code == "002150" { "42601" } else { "22023" },
+        format!("SQL compilation error: {message}"),
+    )))
+}
+
+/// Plans `TRUNC` and `TRUNCATE` over dates, times and timestamps.
+#[derive(Debug)]
+pub(crate) struct Planner {
+    udf: Arc<ScalarUDF>,
+}
+
+impl Planner {
+    /// A planner whose `TIMESTAMP_LTZ` values are cut in `time_zone`.
+    pub(crate) fn new(time_zone: &str) -> Self {
+        Self {
+            udf: Arc::new(function(time_zone)),
+        }
+    }
+}
+
+/// The engine function [`Planner`] calls, for a session whose zone is `time_zone`.
+pub(crate) fn function(time_zone: &str) -> ScalarUDF {
+    ScalarUDF::from(TruncPart {
+        signature: Signature::any(2, Volatility::Immutable),
+        time_zone: time_zone.to_string(),
+    })
+}
+
+impl ExprPlanner for Planner {
+    fn plan_scalar(
+        &self,
+        expr: RawScalarExpr,
+        schema: &DFSchema,
+    ) -> Result<PlannerResult<RawScalarExpr>> {
+        let [value, part] = expr.args.as_slice() else {
+            return Ok(PlannerResult::Original(expr));
+        };
+        if expr.func.name() != "trunc" {
+            return Ok(PlannerResult::Original(expr));
+        }
+        let Some(kind) = value.get_type(schema).ok().as_ref().and_then(Kind::of) else {
+            return Ok(PlannerResult::Original(expr));
+        };
+        let name = match part {
+            Expr::Literal(
+                ScalarValue::Utf8(Some(s))
+                | ScalarValue::LargeUtf8(Some(s))
+                | ScalarValue::Utf8View(Some(s)),
+                _,
+            ) => s,
+            Expr::Literal(v, _) if v.is_null() => {
+                return Ok(PlannerResult::Planned(lit(ScalarValue::Utf8(None))));
+            }
+            other => {
+                return Err(compile_error(
+                    "002150",
+                    &format!(
+                        "Date/time component [{other} ]for function TRUNC needs to be an identifier or a string literal."
+                    ),
+                ));
+            }
+        };
+        let Some(part) = Part::parse(name) else {
+            return Err(compile_error(
+                "002151",
+                &format!("['{name}'] is not a valid date/time component for function TRUNC."),
+            ));
+        };
+        if kind == Kind::Time && part.step().is_none_or(|s| s > 3_600_000_000_000) {
+            return Err(compile_error(
+                "002152",
+                &format!(
+                    "[{}] is not a valid date/time component for function TRUNC and type TIME.",
+                    name.to_ascii_uppercase()
+                ),
+            ));
+        }
+        Ok(PlannerResult::Planned(Expr::ScalarFunction(
+            ScalarFunction::new_udf(self.udf.clone(), vec![value.clone(), lit(part.canonical())]),
+        )))
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct TruncPart {
+    signature: Signature,
+    time_zone: String,
+}
+
+impl ScalarUDFImpl for TruncPart {
+    fn name(&self) -> &'static str {
+        NAME
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        internal_err!("return_field_from_args is used instead")
+    }
+
+    /// The input's type, with scale 9 whatever the input's.
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
+        let Some(input) = args.arg_fields.first() else {
+            return internal_err!("{NAME} takes two arguments");
+        };
+        let Some(kind) = Kind::of(input.data_type()) else {
+            return internal_err!("{NAME} takes a date, time or timestamp");
+        };
+        let mut entries = BTreeMap::from([(SCALE.to_string(), "9".to_string())]);
+        if kind == Kind::Ntz {
+            entries.insert(NTZ_SCALE.to_string(), "9".to_string());
+        }
+        let metadata: FieldMetadata = entries.into();
+        Ok(Arc::new(metadata.add_to_field(Field::new(
+            NAME,
+            input.data_type().clone(),
+            input.is_nullable(),
+        ))))
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let [value, part] = args.args.as_slice() else {
+            return internal_err!("{NAME} takes two arguments");
+        };
+        let ColumnarValue::Scalar(ScalarValue::Utf8(Some(part))) = part else {
+            return internal_err!("{NAME} takes a constant part");
+        };
+        let Some(part) = Part::parse(part) else {
+            return internal_err!("{NAME}: no part {part}");
+        };
+        let array = value.to_array(args.number_rows)?;
+        let out: ArrayRef = match array.data_type() {
+            DataType::Date32 => Arc::new(
+                array
+                    .as_primitive::<Date32Type>()
+                    .unary_opt::<_, Date32Type>(|v| cut_days(v, part)),
+            ),
+            DataType::Time64(TimeUnit::Nanosecond) => Arc::new(
+                array
+                    .as_primitive::<Time64NanosecondType>()
+                    .unary_opt::<_, Time64NanosecondType>(|v| cut_time(v, part)),
+            ),
+            DataType::Timestamp(TimeUnit::Nanosecond, zone) => {
+                let tz: Option<Tz> = zone
+                    .as_ref()
+                    .map(|_| {
+                        self.time_zone
+                            .parse()
+                            .map_err(|e| DataFusionError::Internal(format!("{e}")))
+                    })
+                    .transpose()?;
+                let cut = array
+                    .as_primitive::<TimestampNanosecondType>()
+                    .unary_opt::<_, TimestampNanosecondType>(|v| {
+                        cut_timestamp(v, part, tz.as_ref())
+                    })
+                    .with_timezone_opt(zone.clone());
+                Arc::new(cut)
+            }
+            other => return internal_err!("{NAME} takes a date, time or timestamp, not {other}"),
+        };
+        Ok(match value {
+            ColumnarValue::Scalar(_) => {
+                ColumnarValue::Scalar(ScalarValue::try_from_array(out.as_ref(), 0)?)
+            }
+            ColumnarValue::Array(_) => ColumnarValue::Array(out),
+        })
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use snowmock_core::Value;
+
+    const T0: snowmock_core::Timestamp =
+        snowmock_core::Timestamp::from_micros(1_709_296_496_789_012);
+
+    fn engine() -> crate::Engine {
+        crate::Engine::new(snowmock_storage::PartitionStore::in_memory())
+    }
+
+    fn time(zone: &str) -> crate::StatementTime {
+        crate::StatementTime {
+            start: T0,
+            time_zone: zone.into(),
+        }
+    }
+
+    /// The single value and column type of `SELECT {expr}`, or the error.
+    fn run(zone: &str, expr: &str) -> Result<(Value, snowmock_core::SfType), (String, String)> {
+        let sql = format!(r#"SELECT {expr} AS "X""#);
+        let engine = engine();
+        let res = engine
+            .query(&sql, vec![], time(zone))
+            .map_err(|e| (e.code, e.message))?;
+        let described = engine.describe(&sql, vec![], time(zone)).unwrap();
+        assert_eq!(described, res.columns, "{expr}");
+        Ok((res.rows[0][0].clone(), res.columns[0].ty))
+    }
+
+    fn days(date: &str) -> i32 {
+        let p: Vec<i64> = date.split('-').map(|n| n.parse().unwrap()).collect();
+        i32::try_from(days_from_civil(p[0], p[1], p[2])).unwrap()
+    }
+
+    fn nanos(wall: &str) -> i128 {
+        let (date, time) = wall.split_once(' ').unwrap();
+        let (hms, frac) = time.split_once('.').unwrap_or((time, ""));
+        let p: Vec<i128> = hms.split(':').map(|n| n.parse().unwrap()).collect();
+        let frac: i128 = format!("{frac:0<9}").parse().unwrap();
+        i128::from(days(date)) * 86_400_000_000_000
+            + ((p[0] * 60 + p[1]) * 60 + p[2]) * 1_000_000_000
+            + frac
+    }
+
+    const DATE: &str = "CAST('2024-05-17' AS DATE)";
+    const NTZ: &str = "CAST('2024-05-17 13:14:15.123456789' AS TIMESTAMP)";
+    const LTZ: &str =
+        "snowmock_timestamp_scale(CAST('2024-05-17 13:14:15.123456789' AS TIMESTAMP), 9, true)";
+
+    #[test]
+    fn dates_are_cut_to_the_part() {
+        // Recorded on Snowflake (#198). Parts under a day leave a date as it is.
+        for (part, want) in [
+            ("year", "2024-01-01"),
+            ("quarter", "2024-04-01"),
+            ("month", "2024-05-01"),
+            ("week", "2024-05-13"),
+            ("day", "2024-05-17"),
+            ("hour", "2024-05-17"),
+            ("minute", "2024-05-17"),
+            ("second", "2024-05-17"),
+            ("millisecond", "2024-05-17"),
+            ("microsecond", "2024-05-17"),
+            ("nanosecond", "2024-05-17"),
+        ] {
+            for f in ["trunc", "truncate"] {
+                let got = run("UTC", &format!("{f}({DATE}, '{part}')")).unwrap();
+                assert_eq!(
+                    got,
+                    (Value::Date(days(want)), snowmock_core::SfType::Date),
+                    "{f} {part}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn weeks_start_on_monday_and_cross_year_ends() {
+        for (date, part, want) in [
+            ("2024-01-07", "week", "2024-01-01"),
+            ("2024-01-01", "week", "2024-01-01"),
+            ("2024-12-30", "year", "2024-01-01"),
+            ("2024-02-29", "quarter", "2024-01-01"),
+            ("0001-01-01", "week", "0001-01-01"),
+            ("1969-07-20", "week", "1969-07-14"),
+            ("1969-07-20", "month", "1969-07-01"),
+            ("9999-12-31", "year", "9999-01-01"),
+        ] {
+            let got = run("UTC", &format!("trunc(CAST('{date}' AS DATE), '{part}')")).unwrap();
+            assert_eq!(got.0, Value::Date(days(want)), "{date} {part}");
+        }
+    }
+
+    #[test]
+    fn part_names_and_aliases_ignore_case() {
+        for part in ["mm", "MON", "Months", "MONTH", "mons", "Month"] {
+            let got = run("UTC", &format!("trunc({DATE}, '{part}')")).unwrap();
+            assert_eq!(got.0, Value::Date(days("2024-05-01")), "{part}");
+        }
+        for (alias, want) in [
+            ("yyyy", Part::Year),
+            ("qtr", Part::Quarter),
+            ("wk", Part::Week),
+            ("dayofmonth", Part::Day),
+            ("hrs", Part::Hour),
+            ("m", Part::Minute),
+            ("mi", Part::Minute),
+            ("secs", Part::Second),
+            ("msecs", Part::Millisecond),
+            ("us", Part::Microsecond),
+            ("nsecond", Part::Nanosecond),
+            ("millisecon", Part::Millisecond),
+        ] {
+            assert_eq!(Part::parse(alias), Some(want), "{alias}");
+        }
+        for bad in [
+            "",
+            " month",
+            "week ",
+            "woy",
+            "dayofweek",
+            "dow",
+            "doy",
+            "epoch",
+            "wy",
+            "dy",
+            "millisecons",
+        ] {
+            assert_eq!(Part::parse(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn timestamps_are_cut_and_keep_their_kind() {
+        use snowmock_core::SfType::{TimestampLtz, TimestampNtz};
+        let want = |s: &str| nanos(s);
+        for (part, wall) in [
+            ("year", "2024-01-01 00:00:00"),
+            ("quarter", "2024-04-01 00:00:00"),
+            ("month", "2024-05-01 00:00:00"),
+            ("week", "2024-05-13 00:00:00"),
+            ("day", "2024-05-17 00:00:00"),
+            ("hour", "2024-05-17 13:00:00"),
+            ("minute", "2024-05-17 13:14:00"),
+            ("second", "2024-05-17 13:14:15"),
+            ("millisecond", "2024-05-17 13:14:15.123"),
+            ("microsecond", "2024-05-17 13:14:15.123456"),
+            ("nanosecond", "2024-05-17 13:14:15.123456789"),
+        ] {
+            let (v, ty) = run("UTC", &format!("trunc({NTZ}, '{part}')")).unwrap();
+            assert_eq!(v, Value::TimestampNtz(want(wall)), "ntz {part}");
+            assert_eq!(ty, TimestampNtz { scale: 9 });
+            let (v, ty) = run("UTC", &format!("truncate({LTZ}, '{part}')")).unwrap();
+            assert_eq!(v, Value::TimestampLtz(want(wall)), "ltz {part}");
+            assert_eq!(ty, TimestampLtz { scale: 9 });
+        }
+    }
+
+    #[test]
+    fn timestamps_before_the_epoch_cut_toward_the_past() {
+        let got = run(
+            "UTC",
+            "trunc(CAST('1969-12-31 23:59:59.999' AS TIMESTAMP), 'second')",
+        )
+        .unwrap();
+        assert_eq!(got.0, Value::TimestampNtz(nanos("1969-12-31 23:59:59")));
+    }
+
+    #[test]
+    fn ltz_is_cut_in_the_session_zone() {
+        // `2024-05-17 13:14:15` UTC is `2024-05-17 22:14:15` in Tokyo and
+        // `2024-05-17 06:14:15` in Los Angeles (recorded on Snowflake).
+        let ltz = "snowmock_timestamp_scale(CAST('2024-05-17 13:14:15' AS TIMESTAMP), 9, true)";
+        for (zone, part, utc) in [
+            ("Asia/Tokyo", "day", "2024-05-16 15:00:00"),
+            ("Asia/Tokyo", "month", "2024-04-30 15:00:00"),
+            ("Asia/Kolkata", "hour", "2024-05-17 12:30:00"),
+            ("Asia/Kolkata", "day", "2024-05-16 18:30:00"),
+            ("America/Los_Angeles", "day", "2024-05-17 07:00:00"),
+            ("America/Los_Angeles", "week", "2024-05-13 07:00:00"),
+            ("America/Los_Angeles", "year", "2024-01-01 08:00:00"),
+            ("UTC", "day", "2024-05-17 00:00:00"),
+        ] {
+            let got = run(zone, &format!("trunc({ltz}, '{part}')")).unwrap();
+            assert_eq!(got.0, Value::TimestampLtz(nanos(utc)), "{zone} {part}");
+        }
+    }
+
+    #[test]
+    fn a_repeated_hour_takes_the_earlier_pass() {
+        // On 2024-11-03 Los Angeles repeats 01:00-02:00. The second 01:30
+        // (09:30 UTC) cut to the hour is the first 01:00 (08:00 UTC), as
+        // recorded on Snowflake; the minute is cut on the wall clock too.
+        let ltz = "snowmock_timestamp_scale(CAST('2024-11-03 09:30:00' AS TIMESTAMP), 9, true)";
+        for (part, utc) in [
+            ("hour", "2024-11-03 08:00:00"),
+            ("minute", "2024-11-03 08:30:00"),
+            ("day", "2024-11-03 07:00:00"),
+        ] {
+            let got = run("America/Los_Angeles", &format!("trunc({ltz}, '{part}')")).unwrap();
+            assert_eq!(got.0, Value::TimestampLtz(nanos(utc)), "{part}");
+        }
+    }
+
+    #[test]
+    fn times_take_only_parts_under_a_day() {
+        let time = "CAST('13:14:15.123456789' AS TIME)";
+        let t = |h: i64, m: i64, s: i64, ns: i64| ((h * 60 + m) * 60 + s) * 1_000_000_000 + ns;
+        for (part, want) in [
+            ("hour", t(13, 0, 0, 0)),
+            ("minute", t(13, 14, 0, 0)),
+            ("second", t(13, 14, 15, 0)),
+            ("ms", t(13, 14, 15, 123_000_000)),
+            ("us", t(13, 14, 15, 123_456_000)),
+            ("nanosecond", t(13, 14, 15, 123_456_789)),
+        ] {
+            let got = run("UTC", &format!("trunc({time}, '{part}')")).unwrap();
+            assert_eq!(
+                got,
+                (Value::Time(want), snowmock_core::SfType::Time { scale: 9 }),
+                "{part}"
+            );
+        }
+        for part in ["day", "week", "month", "quarter", "year"] {
+            let err = run("UTC", &format!("trunc({time}, '{part}')")).unwrap_err();
+            assert_eq!(err.0, "002152", "{part}");
+            assert!(err.1.contains(&part.to_uppercase()), "{err:?}");
+        }
+        assert_eq!(
+            run("UTC", &format!("trunc({time}, 'bogus')"))
+                .unwrap_err()
+                .0,
+            "002151"
+        );
+    }
+
+    #[test]
+    fn bad_parts_fail_when_the_query_is_planned() {
+        for (part, code) in [
+            ("'bogus'", "002151"),
+            ("'woy'", "002151"),
+            ("''", "002151"),
+            ("' month'", "002151"),
+            ("1", "002150"),
+            ("upper('month')", "002150"),
+            ("CAST('month' AS VARCHAR)", "002150"),
+        ] {
+            let err = run("UTC", &format!("trunc({DATE}, {part})")).unwrap_err();
+            assert_eq!(err.0, code, "{part}: {err:?}");
+            assert!(err.1.starts_with("SQL compilation error: "), "{err:?}");
+        }
+        let err = run("UTC", &format!("trunc({DATE}, 'bogus')")).unwrap_err();
+        assert!(
+            err.1
+                .contains("['bogus'] is not a valid date/time component for function TRUNC.")
+        );
+        // Planned even where no row is read.
+        let e = engine();
+        let err = e
+            .query(
+                &format!(r#"SELECT 1 AS "X" WHERE trunc({DATE}, 'bogus') IS NULL"#),
+                vec![],
+                T0,
+            )
+            .unwrap_err();
+        assert_eq!(err.code, "002151");
+    }
+
+    #[test]
+    fn null_values_and_parts() {
+        assert_eq!(
+            run("UTC", "trunc(CAST(NULL AS DATE), 'month')").unwrap(),
+            (Value::Null, snowmock_core::SfType::Date)
+        );
+        assert_eq!(
+            run("UTC", &format!("trunc({DATE}, NULL)")).unwrap(),
+            (Value::Null, snowmock_core::SfType::TEXT)
+        );
+    }
+
+    #[test]
+    fn numbers_still_truncate_to_a_scale() {
+        let got = run("UTC", "trunc(1.567, 1)").unwrap();
+        assert_eq!(
+            got.0,
+            Value::Number {
+                unscaled: 15,
+                scale: 1
+            }
+        );
+    }
+
+    #[test]
+    fn cut_helpers() {
+        assert_eq!(
+            cut_time(86_399_999_999_999, Part::Hour),
+            Some(82_800_000_000_000)
+        );
+        assert_eq!(cut_time(5, Part::Day), None);
+        assert_eq!(
+            cut_days(days("2024-05-17"), Part::Hour),
+            Some(days("2024-05-17"))
+        );
+    }
+}
