@@ -40,6 +40,7 @@ Recorded on a trial account (#109, 2026-12-14 and 2026-12-15):
   - A `UNION` of two casts takes the longer length.
 - Literals have the length of what they hold, in any query (recorded 2026-12-15): `'abc'` is `VARCHAR(3)` and `x'4142'` is `BINARY(2)`. An empty one has length 1, and a bare `NULL` is `VARCHAR(0)`. A `UNION` of literals takes the longest. Date, time and timestamp literals are `DATE`, `TIME(9)` and `TIMESTAMP_NTZ(9)`, not nullable.
 - A cast to `TIME(n)` has scale `n`, and `TIME` alone is `TIME(9)`, whatever the input's scale (recorded 2026-12-16, #187). The value is truncated to `n` digits, not rounded: `'23:59:59.9999'::TIME(4)::TIME(0)` is `23:59:59`, and `CURRENT_TIME(3)::TIME` is `TIME(9)`. A plain cast is nullable when its input is; `TRY_CAST` is always nullable.
+- A cast to `TIMESTAMP_NTZ(n)` or `TIMESTAMP_LTZ(n)` has scale `n` (`TIMESTAMP` alone is `TIMESTAMP_NTZ(9)`, the others `(9)`), not nullable, as recorded 2026-12-15 (#162). snowmock cuts the value to `n` digits like `TIME`'s; Snowflake's truncate-or-round choice for timestamps is not recorded, so it is a difference to check. The session zone is UTC, so an LTZ cast reads a string without an offset as UTC. `TIMESTAMP_TZ` casts still fail with `002040`: the engine has no zoned value to hold the offset.
 - Drivers see precision 0 for `TIME` and timestamp columns, and none for other non-numeric types.
 
 ## How snowmock does it
@@ -62,6 +63,7 @@ Recorded on a trial account (#109, 2026-12-14 and 2026-12-15):
 ## Differences
 
 - A cast to an integer name holds 64 bits in the engine: a value of more than 18 digits fails with `SNOWMOCK-0001`. On Snowflake it fits up to 38 digits.
+- Casts to `TIMESTAMP_TZ` fail with `002040` (#162), and casts to `TIMESTAMP_NTZ(n)` and `TIMESTAMP_LTZ(n)` truncate to the scale where Snowflake may round (not recorded).
 - Integer arguments (#156):
   - A `FLOAT` or a string where a function needs an integer fails with `SNOWMOCK-0001` (`SUBSTR(s, f)`, `SUBSTR('abcd', '2')`). Snowflake rounds it.
   - `SUBSTR` of a binary value or a number fails with `SNOWMOCK-0001`, as the engine's `substr` takes only strings. Snowflake takes both.

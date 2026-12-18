@@ -27,6 +27,7 @@ mod shift;
 mod sized;
 mod table;
 mod time_scale;
+mod timestamp_scale;
 mod widen;
 mod widths;
 
@@ -411,7 +412,7 @@ fn context(
         .chain(iff::functions())
         .chain(sized::functions())
         .chain(widen::functions())
-        .chain([time_scale::function()])
+        .chain([time_scale::function(), timestamp_scale::function()])
         .chain(branches::functions())
     {
         ctx.register_udf(f);

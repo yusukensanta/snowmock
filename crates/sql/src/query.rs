@@ -157,6 +157,7 @@ impl VisitorMut for Normalize<'_> {
     fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
         number_literal(expr);
         time_cast(expr);
+        timestamp_cast(expr);
         case_marker(expr);
         ControlFlow::Continue(())
     }
@@ -414,6 +415,47 @@ fn time_cast(expr: &mut Expr) {
         vec![
             cast,
             Expr::value(sqlparser::ast::Value::Number(scale.to_string(), false)),
+        ],
+    );
+}
+
+/// A cast to `TIMESTAMP_NTZ(n)` or `TIMESTAMP_LTZ(n)` (`TIMESTAMP` is
+/// `TIMESTAMP_NTZ(9)`, a type without a scale is `(9)`), as the engine's cast
+/// to `TIMESTAMP` inside `snowmock_timestamp_scale(…, n, ltz)`, which cuts the
+/// value to `n` digits and gives the result its scale and zone: the engine
+/// does not read Snowflake's spellings and has no scale. `TIMESTAMP_TZ` is
+/// not rewritten.
+///
+/// It runs after the expression's children are visited, so the cast it adds
+/// is not rewritten again.
+fn timestamp_cast(expr: &mut Expr) {
+    let Expr::Cast {
+        kind,
+        expr: inner,
+        data_type,
+        format,
+    } = expr
+    else {
+        return;
+    };
+    let (scale, ltz) = match crate::types::sf_type(&data_type.to_string()) {
+        Ok(SfType::TimestampNtz { scale }) => (scale, false),
+        Ok(SfType::TimestampLtz { scale }) => (scale, true),
+        _ => return,
+    };
+    let source = std::mem::replace(&mut **inner, Expr::value(sqlparser::ast::Value::Null));
+    let cast = Expr::Cast {
+        kind: kind.clone(),
+        expr: Box::new(source),
+        data_type: DataType::Timestamp(None, TimezoneInfo::None),
+        format: format.take(),
+    };
+    *expr = call(
+        "snowmock_timestamp_scale",
+        vec![
+            cast,
+            Expr::value(sqlparser::ast::Value::Number(scale.to_string(), false)),
+            Expr::value(sqlparser::ast::Value::Boolean(ltz)),
         ],
     );
 }
@@ -1188,6 +1230,28 @@ mod tests {
         assert_eq!(
             q.render(&qualify),
             r#"SELECT snowmock_time_scale("A"::TIME, 3) AS "A::TIME(3)", snowmock_time_scale(CAST("A" AS TIME), 9) AS "CAST(A AS TIME)", snowmock_time_scale(TRY_CAST("A" AS TIME), 0) AS "TRY_CAST(A AS TIME(0))", snowmock_time_scale(snowmock_time_scale("A"::TIME, 9)::TIME, 2) AS "A::TIME::TIME(2)" FROM "DB"."S"."T""#
+        );
+    }
+
+    #[test]
+    fn casts_to_timestamps_carry_their_scale() {
+        let q = query(
+            "select a::timestamp_ntz(3), cast(a as timestamp), try_cast(a as timestamp_ltz), a::timestamp(6) with time zone, a::timestamp_tz from t",
+        );
+        let sql = q.render(&qualify);
+        assert!(
+            sql.contains(
+                r#"snowmock_timestamp_scale("A"::TIMESTAMP, 3, false) AS "A::TIMESTAMP_NTZ(3)""#
+            ),
+            "{sql}"
+        );
+        assert!(
+            sql.contains(r#"snowmock_timestamp_scale(CAST("A" AS TIMESTAMP), 9, false)"#),
+            "{sql}"
+        );
+        assert!(
+            sql.contains(r#"snowmock_timestamp_scale(TRY_CAST("A" AS TIMESTAMP), 9, true)"#),
+            "{sql}"
         );
     }
 
