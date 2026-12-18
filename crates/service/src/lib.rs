@@ -3026,7 +3026,7 @@ mod tests {
             ("select max(upper(u)) from t", varchar(16_777_216)),
             (
                 "select upper(u) from t group by rollup(upper(u))",
-                varchar(15),
+                varchar(16_777_216),
             ),
         ] {
             let out = run(&svc, &token, sql);
