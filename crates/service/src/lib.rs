@@ -3236,6 +3236,67 @@ mod tests {
     }
 
     #[test]
+    fn casts_to_timestamp_tz_carry_the_offset_and_scale() {
+        let svc = service();
+        let token = login(&svc).session_token;
+        let secs = 1_704_164_645_i128 * 1_000_000_000;
+        let tz = |nanos, offset_minutes| Value::TimestampTz {
+            nanos,
+            offset_minutes,
+        };
+        // Types and values recorded on Snowflake (#214): the value keeps its
+        // offset, the scale cuts, and a string without an offset is UTC here.
+        let out = run(
+            &svc,
+            &token,
+            "select '2024-01-02 03:04:05 +01:00'::timestamp_tz, \
+             '2024-01-02 03:04:05.987654321 -08:00'::timestamp_tz(3), \
+             cast('2024-01-02 03:04:05.987654321 +05:30' as timestamp_tz(0)), \
+             '2024-01-02 03:04:05'::timestamp_tz, \
+             '2024-01-02 03:04:05 Z'::timestamp_tz, \
+             '2024-01-02 03:04:05'::timestamp_ntz::timestamp_tz, \
+             '2024-01-02 03:04:05 +01:00'::timestamp_tz::timestamp_tz(3), \
+             try_cast('nope' as timestamp_tz), \
+             try_cast('2024-01-02 03:04:05 +01:00' as timestamp_tz(6))",
+        );
+        assert_eq!(
+            out.rows,
+            [vec![
+                tz(secs - 3_600_000_000_000, 60),
+                tz(secs + 8 * 3_600_000_000_000 + 987_000_000, -480),
+                tz(secs - 19_800_000_000_000, 330),
+                tz(secs, 0),
+                tz(secs, 0),
+                tz(secs, 0),
+                tz(secs - 3_600_000_000_000, 60),
+                Value::Null,
+                tz(secs - 3_600_000_000_000, 60),
+            ]]
+        );
+        let types: Vec<_> = out.columns.iter().map(|c| (c.ty, c.nullable)).collect();
+        let t = |scale| SfType::TimestampTz { scale };
+        assert_eq!(
+            types,
+            [
+                (t(9), false),
+                (t(3), false),
+                (t(0), false),
+                (t(9), false),
+                (t(9), false),
+                (t(9), false),
+                (t(3), false),
+                (t(9), true),
+                (t(6), true),
+            ]
+        );
+        let e = svc
+            .execute(&token, "select 'nope'::timestamp_tz")
+            .unwrap_err()
+            .error;
+        assert_eq!((e.code.as_str(), e.sqlstate.as_str()), ("100035", "22007"));
+    }
+
+    #[test]
     fn insert_and_select_round_trip() {
         let svc = service();
         let token = login(&svc).session_token;

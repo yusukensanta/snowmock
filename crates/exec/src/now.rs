@@ -97,6 +97,7 @@ pub(crate) fn is_current_time(field: &Field) -> bool {
 pub(crate) fn with_scale(ty: SfType, field: &Field) -> SfType {
     match (ty, field.metadata().get(SCALE).and_then(|s| s.parse().ok())) {
         (SfType::TimestampLtz { .. }, Some(scale)) => SfType::TimestampLtz { scale },
+        (SfType::TimestampTz { .. }, Some(scale)) => SfType::TimestampTz { scale },
         (ty @ SfType::TimestampNtz { .. }, _) => {
             match field.metadata().get(NTZ_SCALE).and_then(|s| s.parse().ok()) {
                 Some(scale) => SfType::TimestampNtz { scale },
