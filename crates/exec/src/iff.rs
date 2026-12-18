@@ -64,7 +64,7 @@ const CONDITION: &str = "snowmock_iff_condition";
 
 /// What a branch contributes to the result type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Branch {
+pub(crate) enum Branch {
     /// An untyped `NULL`.
     Null,
     /// A fixed-point number.
@@ -91,7 +91,7 @@ enum Typing {
 }
 
 /// What `expr` contributes to an `IFF`'s type.
-fn branch(expr: &Expr, schema: &DFSchema) -> Result<Branch> {
+pub(crate) fn branch(expr: &Expr, schema: &DFSchema) -> Result<Branch> {
     match operand(expr, schema) {
         Some(Operand::Null) => return Ok(Branch::Null),
         Some(Operand::Number(f)) => return Ok(Branch::Number(f)),
@@ -131,7 +131,7 @@ fn result_type(a: Branch, b: Branch) -> Typing {
 
 /// The type both of two numbers fit: the larger scale and the larger number
 /// of digits before the point, with the scale kept when that passes 38 digits.
-fn common((p1, s1): Fixed, (p2, s2): Fixed) -> Fixed {
+pub(crate) fn common((p1, s1): Fixed, (p2, s2): Fixed) -> Fixed {
     let lead = p1.saturating_sub(s1).max(p2.saturating_sub(s2));
     let scale = s1.max(s2);
     (
