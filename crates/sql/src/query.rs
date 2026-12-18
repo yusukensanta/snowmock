@@ -21,7 +21,7 @@ use std::ops::ControlFlow;
 use snowmock_core::Ident as SfIdent;
 use snowmock_core::SfType;
 use sqlparser::ast::{
-    CastKind, DataType, ExactNumberInfo, ExcludeSelectItem, Expr, Function, FunctionArg,
+    CaseWhen, CastKind, DataType, ExactNumberInfo, ExcludeSelectItem, Expr, Function, FunctionArg,
     FunctionArgExpr, FunctionArgumentList, FunctionArguments, Ident, ObjectName, ObjectNamePart,
     Query, RenameSelectItem, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, TableAlias,
     TableAliasColumnDef, TableFactor, TimezoneInfo, Visit, VisitMut, Visitor, VisitorMut,
@@ -159,6 +159,7 @@ impl VisitorMut for Normalize<'_> {
         time_cast(expr);
         timestamp_cast(expr);
         timestamp_tz_cast(expr);
+        decode_case(expr);
         case_marker(expr);
         ControlFlow::Continue(())
     }
@@ -512,6 +513,74 @@ fn call(name: &str, args: Vec<Expr>) -> Expr {
         null_treatment: None,
         over: None,
     })
+}
+
+/// `DECODE(e, s1, r1, …[, default])` as `CASE WHEN e IS NOT DISTINCT FROM s1
+/// THEN r1 … ELSE default END`: Snowflake's `DECODE` is that conditional (a
+/// NULL matches a NULL), typed like a `CASE`; the name is otherwise the
+/// engine's two-argument decoding function. It runs before [`case_marker`],
+/// which then wraps the `CASE`. A call with fewer than three arguments is left
+/// for the engine, which fails it as Snowflake does (`snowmock-exec`,
+/// `decode.rs`).
+fn decode_case(expr: &mut Expr) {
+    let Expr::Function(f) = expr else {
+        return;
+    };
+    let [ObjectNamePart::Identifier(name)] = f.name.0.as_slice() else {
+        return;
+    };
+    if name.quote_style.is_some()
+        || !name.value.eq_ignore_ascii_case("decode")
+        || f.over.is_some()
+        || f.filter.is_some()
+        || !f.within_group.is_empty()
+    {
+        return;
+    }
+    let FunctionArguments::List(list) = &mut f.args else {
+        return;
+    };
+    if list.args.len() < 3 || !list.clauses.is_empty() || list.duplicate_treatment.is_some() {
+        return;
+    }
+    let Some(args) = list
+        .args
+        .iter()
+        .map(|arg| match arg {
+            FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => Some(e.clone()),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()
+    else {
+        return;
+    };
+    let mut args = args.into_iter();
+    let Some(subject) = args.next() else {
+        return;
+    };
+    let mut rest: Vec<Expr> = args.collect();
+    let else_result = if rest.len() % 2 == 1 {
+        rest.pop().map(Box::new)
+    } else {
+        None
+    };
+    let mut conditions = Vec::with_capacity(rest.len() / 2);
+    let mut pairs = rest.into_iter();
+    while let (Some(search), Some(result)) = (pairs.next(), pairs.next()) {
+        conditions.push(CaseWhen {
+            condition: Expr::IsNotDistinctFrom(Box::new(subject.clone()), Box::new(search)),
+            result,
+        });
+    }
+    *expr = Expr::Case {
+        case_token: sqlparser::tokenizer::TokenWithSpan::wrap(sqlparser::tokenizer::Token::EOF)
+            .into(),
+        end_token: sqlparser::tokenizer::TokenWithSpan::wrap(sqlparser::tokenizer::Token::EOF)
+            .into(),
+        operand: None,
+        conditions,
+        else_result,
+    };
 }
 
 /// A `CASE`, inside `snowmock_case(…)`: the engine plans `CASE` without
@@ -1252,6 +1321,17 @@ mod tests {
         assert_eq!(
             q.render(&qualify),
             r#"SELECT snowmock_case(CASE WHEN "A" > 1 THEN 'x' ELSE "B" END) AS "CASE WHEN A > 1 THEN 'X' ELSE B END", snowmock_case(CASE "A" WHEN 1 THEN snowmock_case(CASE WHEN "B" THEN 2 END) END) AS "CASE A WHEN 1 THEN CASE WHEN B THEN 2 END END" FROM "DB"."S"."T" GROUP BY 1, 2"#
+        );
+    }
+
+    #[test]
+    fn decode_is_a_case_where_null_matches_null() {
+        let q = query(
+            "select decode(a, 1, 'x', null, 'n', 'z'), decode(a, 1, 'x'), decode(a, 1) from t",
+        );
+        assert_eq!(
+            q.render(&qualify),
+            r#"SELECT snowmock_case(CASE WHEN "A" IS NOT DISTINCT FROM 1 THEN 'x' WHEN "A" IS NOT DISTINCT FROM NULL THEN 'n' ELSE 'z' END) AS "DECODE(A, 1, 'X', NULL, 'N', 'Z')", snowmock_case(CASE WHEN "A" IS NOT DISTINCT FROM 1 THEN 'x' END) AS "DECODE(A, 1, 'X')", decode("A", 1) AS "DECODE(A, 1)" FROM "DB"."S"."T""#
         );
     }
 
