@@ -234,8 +234,8 @@ pub const OBJECT_TYPES: &[ObjectType] = &[
     ObjectType { name: "TYPE", plural: Some("TYPES"), scope: Scope::Schema, stored_as: None, signature: false, verbs: &[Verb::Alter, Verb::Drop, Verb::Show, Verb::Describe, Verb::Undrop], show_in: true, show_filters: true },
     ObjectType { name: "USER", plural: Some("USERS"), scope: Scope::Account, stored_as: None, signature: false, verbs: &[Verb::Alter, Verb::Drop, Verb::Show, Verb::Describe], show_in: true, show_filters: true },
     // In Snowflake `SHOW VARIABLES` lists session variables, not these objects
-    // (#98); see docs/internals/generic-objects.md.
-    ObjectType { name: "VARIABLE", plural: Some("VARIABLES"), scope: Scope::Schema, stored_as: None, signature: false, verbs: &[Verb::Alter, Verb::Drop, Verb::Show, Verb::Describe, Verb::Undrop], show_in: true, show_filters: true },
+    // (#98, #114); these are listed by `SHOW SCHEMA VARIABLES`.
+    ObjectType { name: "VARIABLE", plural: Some("SCHEMA VARIABLES"), scope: Scope::Schema, stored_as: None, signature: false, verbs: &[Verb::Alter, Verb::Drop, Verb::Show, Verb::Describe, Verb::Undrop], show_in: true, show_filters: true },
     ObjectType { name: "VIEW", plural: Some("VIEWS"), scope: Scope::Schema, stored_as: None, signature: false, verbs: &[Verb::Alter, Verb::Drop, Verb::Show, Verb::Describe], show_in: true, show_filters: true },
     ObjectType { name: "WAREHOUSE", plural: Some("WAREHOUSES"), scope: Scope::Account, stored_as: None, signature: false, verbs: &[Verb::Alter, Verb::Drop, Verb::Show, Verb::Describe], show_in: true, show_filters: true },
     ObjectType { name: "ZEROCOPY CONNECTOR", plural: Some("ZEROCOPY CONNECTORS"), scope: Scope::Account, stored_as: None, signature: false, verbs: &[Verb::Alter, Verb::Drop, Verb::Show, Verb::Describe], show_in: true, show_filters: true },

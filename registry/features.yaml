@@ -816,7 +816,7 @@
 - { id: 'fn.get_table_versions', kind: function, name: 'GET_TABLE_VERSIONS', docs: 'https://docs.snowflake.com/en/sql-reference/functions/get_table_versions', level: L0, crate: null }
 - { id: 'fn.getbit', kind: function, name: 'GETBIT', docs: 'https://docs.snowflake.com/en/sql-reference/functions/getbit', level: L0, crate: null }
 - { id: 'fn.getdate', kind: function, name: 'GETDATE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/getdate', level: L2, crate: snowmock-exec, internals_note: docs/internals/parameters.md }
-- { id: 'fn.getvariable', kind: function, name: 'GETVARIABLE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/getvariable', level: L0, crate: null }
+- { id: 'fn.getvariable', kind: function, name: 'GETVARIABLE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/getvariable', level: L2, crate: snowmock-service, internals_note: docs/internals/sessions.md }
 - { id: 'fn.greatest', kind: function, name: 'GREATEST', docs: 'https://docs.snowflake.com/en/sql-reference/functions/greatest', level: L0, crate: null }
 - { id: 'fn.greatest_ignore_nulls', kind: function, name: 'GREATEST_IGNORE_NULLS', docs: 'https://docs.snowflake.com/en/sql-reference/functions/greatest_ignore_nulls', level: L0, crate: null }
 - { id: 'fn.grouping', kind: function, name: 'GROUPING', docs: 'https://docs.snowflake.com/en/sql-reference/functions/grouping', level: L0, crate: null }
@@ -2135,7 +2135,7 @@
 - { id: 'sql.revoke_role', kind: command, name: 'REVOKE ROLE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/revoke-role', level: L0, crate: null }
 - { id: 'sql.revoke_service_role', kind: command, name: 'REVOKE SERVICE ROLE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/revoke-service-role', level: L0, crate: null }
 - { id: 'sql.rollback', kind: command, name: 'ROLLBACK', docs: 'https://docs.snowflake.com/en/sql-reference/sql/rollback', level: L1, crate: snowmock-service }
-- { id: 'sql.set', kind: command, name: 'SET', docs: 'https://docs.snowflake.com/en/sql-reference/sql/set', level: L0, crate: null }
+- { id: 'sql.set', kind: command, name: 'SET', docs: 'https://docs.snowflake.com/en/sql-reference/sql/set', level: L2, crate: snowmock-service, internals_note: docs/internals/sessions.md }
 - { id: 'sql.show', kind: command, name: 'SHOW <objects>', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show', level: L0, crate: null }
 - { id: 'sql.show_accounts', kind: command, name: 'SHOW ACCOUNTS', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-accounts', level: L1, crate: snowmock-catalog }
 - { id: 'sql.show_agents', kind: command, name: 'SHOW AGENTS', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-agents', level: L1, crate: snowmock-catalog }
@@ -2275,7 +2275,7 @@
 - { id: 'sql.show_rules_in_event_routing_table', kind: command, name: 'SHOW RULES IN EVENT ROUTING TABLE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-rules-in-event-routing-table', level: L0, crate: null }
 - { id: 'sql.show_run_in_experiment', kind: command, name: 'SHOW RUN ... IN EXPERIMENT', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-run-in-experiment', level: L0, crate: null }
 - { id: 'sql.show_runs_in_experiment', kind: command, name: 'SHOW RUNS IN EXPERIMENT', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-runs-in-experiment', level: L0, crate: null }
-- { id: 'sql.show_schema_variables', kind: command, name: 'SHOW SCHEMA VARIABLES IN SCHEMA', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-schema-variables', level: L0, crate: null }
+- { id: 'sql.show_schema_variables', kind: command, name: 'SHOW SCHEMA VARIABLES', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-schema-variables', level: L1, crate: snowmock-catalog }
 - { id: 'sql.show_secrets', kind: command, name: 'SHOW SECRETS', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-secrets', level: L1, crate: snowmock-catalog }
 - { id: 'sql.show_semantic_dimensions', kind: command, name: 'SHOW SEMANTIC DIMENSIONS', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-semantic-dimensions', level: L0, crate: null }
 - { id: 'sql.show_semantic_dimensions_for_metric', kind: command, name: 'SHOW SEMANTIC DIMENSIONS FOR METRIC', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-semantic-dimensions-for-metric', level: L0, crate: null }
@@ -2313,7 +2313,7 @@
 - { id: 'sql.show_user_programmatic_access_tokens', kind: command, name: 'SHOW USER PROGRAMMATIC ACCESS TOKENS', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-user-programmatic-access-tokens', level: L0, crate: null }
 - { id: 'sql.show_user_workload_identity_authentication_methods', kind: command, name: 'SHOW USER WORKLOAD IDENTITY AUTHENTICATION METHODS', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-user-workload-identity-authentication-methods', level: L0, crate: null }
 - { id: 'sql.show_users', kind: command, name: 'SHOW USERS', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-users', level: L2, crate: snowmock-catalog, internals_note: docs/internals/warehouses-roles-users.md }
-- { id: 'sql.show_variables', kind: command, name: 'SHOW VARIABLES', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-variables', level: L1, crate: snowmock-catalog }
+- { id: 'sql.show_variables', kind: command, name: 'SHOW VARIABLES', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-variables', level: L2, crate: snowmock-service, internals_note: docs/internals/sessions.md }
 - { id: 'sql.show_versions', kind: command, name: 'SHOW VERSIONS IN APPLICATION PACKAGE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-versions', level: L0, crate: null }
 - { id: 'sql.show_versions_in_artifact_repository', kind: command, name: 'SHOW VERSIONS IN ARTIFACT REPOSITORY', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-versions-in-artifact-repository', level: L0, crate: null }
 - { id: 'sql.show_versions_in_dataset', kind: command, name: 'SHOW VERSIONS IN DATASET', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-versions-in-dataset', level: L0, crate: null }
@@ -2344,7 +2344,7 @@
 - { id: 'sql.undrop_tag', kind: command, name: 'UNDROP TAG', docs: 'https://docs.snowflake.com/en/sql-reference/sql/undrop-tag', level: L1, crate: snowmock-catalog }
 - { id: 'sql.undrop_type', kind: command, name: 'UNDROP TYPE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/undrop-type', level: L1, crate: snowmock-catalog }
 - { id: 'sql.undrop_variable', kind: command, name: 'UNDROP VARIABLE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/undrop-variable', level: L1, crate: snowmock-catalog }
-- { id: 'sql.unset', kind: command, name: 'UNSET', docs: 'https://docs.snowflake.com/en/sql-reference/sql/unset', level: L0, crate: null }
+- { id: 'sql.unset', kind: command, name: 'UNSET', docs: 'https://docs.snowflake.com/en/sql-reference/sql/unset', level: L2, crate: snowmock-service, internals_note: docs/internals/sessions.md }
 - { id: 'sql.update', kind: command, name: 'UPDATE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/update', level: L0, crate: null }
 - { id: 'sql.use', kind: command, name: 'USE <object>', docs: 'https://docs.snowflake.com/en/sql-reference/sql/use', level: L0, crate: null }
 - { id: 'sql.use_secondary_roles', kind: command, name: 'USE SECONDARY ROLES', docs: 'https://docs.snowflake.com/en/sql-reference/sql/use-secondary-roles', level: L0, crate: null }
