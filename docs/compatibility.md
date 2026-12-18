@@ -98,7 +98,7 @@ These recorded behaviours are easy to get wrong, so each is listed here with the
 - **Duplicate result names** are allowed (`select 7, 7`, `select 1 as a, 2 as a`), and drivers see both columns (#139, #142). snowmock still fails when a wildcard repeats a name (`select *, a from t`, #142).
 - **Computed column names** come from the item's text as written, upper-cased, including string literals and quoted identifiers inside it (`'x'||"b"` is named `'X'||"B"`, `'straße'` is `'STRASSE'`). Comments inside an item are kept, and a name stops at 255 characters. `(a)` is named `A` (#149).
 - **Qualified wildcards**: `t.*`, `schema.t.*` and `t.* EXCLUDE …` follow the same identifier rules as other names (#143).
-- **`SHOW EVENT ROUTING TABLES`** takes no `IN` clause and fails with a `TOK_IN` error (#115).
+- **`SHOW EVENT ROUTING TABLES`** takes no `IN` clause, `STARTS WITH` or `LIMIT`. `IN` and `STARTS WITH` fail with a `TOK_IN` or `TOK_STARTS_WITH` error, and `LIMIT` is read as an object name (#115, #132).
 - **`DESCRIBE USER`** columns are `property`, `value`, `default` and `description`. That matches the docs' example, not their Output section.
 - **`ALTER TABLE … ADD COLUMN`** on a table with rows (#153):
   - Existing rows read the new column's DEFAULT, or NULL.
