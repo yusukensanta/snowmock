@@ -14,6 +14,7 @@ Recorded on a trial account (#109, 2026-12-15). Below, `L` is the number of digi
 - Division or modulo by zero fails with `100051` / `22012`: `Division by zero`.
 - A product or quotient too large fails with `100046` / `22003`: `Number out of representable range: type FIXED[SB16](38,0){not null}, value 1e+39`. A sum may reach `10^38` (`99999999999999999999999999999999999999 + 1` works).
 - The result is nullable when an operand is.
+- `SUM` of a `NUMBER(p,s)` is `NUMBER(min(38, p+12), s)`: `NUMBER(10,2)` gives `NUMBER(22,2)` and `n * 2` over `NUMBER(10,2)` gives `NUMBER(23,2)`. `AVG` has the division's scale, `max(s, min(s+6, 12))`, and precision `min(38, p+18)`: `NUMBER(10,2)` gives `NUMBER(28,8)` (`2.50000000`) and `NUMBER(38,0)` (an `INT` column) gives `NUMBER(38,6)` (`7.000000`). Recorded in #160 (2026-12-15); the precision rule for `AVG` is fitted to those two recordings only.
 - A recursive CTE's number column is `NUMBER(38,s)`, with the anchor's scale: `select 1 n union all select n + 1 …` is `NUMBER(38,0)`, and `select 1.5 n union all select n * 2 …` is `NUMBER(38,1)` (recorded 2026-12-15, #163).
 
 ## How snowmock does it
@@ -29,11 +30,12 @@ Recorded on a trial account (#109, 2026-12-15). Below, `L` is the number of digi
 
 ## Differences
 
+- `snowmock-exec` (`aggregates.rs`) rewrites each `SUM` and `AVG` over a `DECIMAL` or integer after planning. `SUM` takes its argument cast two digits wider, so the engine's own rule (`p+10`) gives `p+12`. `AVG` becomes a sum (cast to 38 digits at the argument's scale) and a count, and a projection above the aggregate divides them exactly, rounding half away from zero to the result scale, gives NULL for no rows and restores the column's name, so the average has all its result places.
 - An integer from a function counts as `NUMBER(38,0)` in arithmetic: `COUNT(*) + 1` is `NUMBER(38,0)`, where Snowflake has `NUMBER(19,0)` (`COUNT(*)` is `NUMBER(18,0)` there).
 - Arithmetic on a string (`'1' + 1`) fails with `000013`. Snowflake converts the string to a number. `TRUE + 1` fails with `000013` too, where Snowflake reports `001044` (#159).
 - When a product overflows at scale 37 (`9.5::NUMBER(38,37) * 9.5::NUMBER(38,37)`), snowmock reports `100046`. Snowflake reports `100038` there.
 - A date minus a date is `NUMBER(38,0)`; Snowflake has `NUMBER(9,0)`.
-- Functions and aggregates keep the engine's result types: `ROUND(1.25, 1)` is `NUMBER(3,1)` (Snowflake `NUMBER(4,1)`), `SUM` of a `NUMBER(10,2)` is `NUMBER(20,2)` (Snowflake `NUMBER(22,2)`), and `AVG` of an `INT` column fails (#152, #160).
+- Other functions and aggregates keep the engine's result types: `ROUND(1.25, 1)` is `NUMBER(3,1)` (Snowflake `NUMBER(4,1)`) (#152). `MIN`, `MAX` and `MEDIAN` weren't checked against Snowflake (#160). `AVG` fails when the sum of a `NUMBER(38,s)` column passes 38 digits (the engine's sum is `DECIMAL(38,s)`); it doesn't lose fractional digits.
 - `UNION` columns, and recursive CTE columns' nullability and string lengths, keep the engine's types: `select 1 union all select 1.5` is `NUMBER(21,1)` where Snowflake has `NUMBER(2,1)` (#165).
 
 ## Try it

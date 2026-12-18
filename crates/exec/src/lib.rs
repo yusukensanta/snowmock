@@ -14,6 +14,7 @@
 //! for each job over a channel; that works from any thread without nesting
 //! runtimes. Callers in async code should call it from a blocking task.
 
+mod aggregates;
 mod arith;
 mod branches;
 mod cast;
@@ -524,6 +525,7 @@ async fn plan(ctx: &SessionContext, sql: &str) -> SfResult<DataFrame> {
     state.execution_props_mut().query_execution_start_time = start;
     let plan = shift::rewrite(plan)
         .and_then(literal::with_lengths)
+        .and_then(aggregates::retype)
         .and_then(plan_widths::widest)
         .map_err(|e| engine_error(&e))?;
     Ok(DataFrame::new(state, plan))
@@ -1679,6 +1681,99 @@ mod tests {
         );
         let described = engine.describe(sql, vec![table(&[])], T0).unwrap();
         assert_eq!(described, res.columns);
+    }
+
+    #[test]
+    fn sum_and_avg_have_snowflake_types_and_values() {
+        // Recorded in #160 (2026-12-15): `PRICE` is NUMBER(10,2).
+        let engine = Engine::new(PartitionStore::in_memory());
+        let t = r#""DB"."S"."T""#;
+        let types = |sql: &str| {
+            let res = engine.describe(sql, vec![table(&[])], T0).unwrap();
+            pairs(&res)
+                .into_iter()
+                .map(|(_, ty)| ty)
+                .collect::<Vec<_>>()
+        };
+        let n = |precision, scale| SfType::Number { precision, scale };
+        assert_eq!(
+            types(&format!(r#"SELECT SUM("PRICE") FROM {t}"#)),
+            [n(22, 2)]
+        );
+        assert_eq!(
+            types(&format!(r#"SELECT AVG("PRICE") FROM {t}"#)),
+            [n(28, 8)]
+        );
+        assert_eq!(
+            types(&format!(r#"SELECT SUM("PRICE" * 2) FROM {t}"#)),
+            [n(23, 2)]
+        );
+        assert_eq!(
+            types(&format!(
+                r#"SELECT AVG(CAST("ID" AS DECIMAL(38,0))) FROM {t}"#
+            )),
+            [n(38, 6)]
+        );
+        // The name and the group column survive the rewrite.
+        let res = engine
+            .describe(
+                &format!(r#"SELECT "NAME", SUM("PRICE") AS "S", AVG("ID") FROM {t} GROUP BY "NAME" ORDER BY "NAME""#),
+                vec![table(&[])],
+                T0,
+            )
+            .unwrap();
+        assert_eq!(res.len(), 3);
+        assert_eq!(res[1].name, "S");
+    }
+
+    #[test]
+    fn avg_of_integers_is_exact_to_six_places() {
+        let engine = Engine::new(PartitionStore::in_memory());
+        let sql = "SELECT AVG(x), SUM(x), AVG(CAST(y AS DECIMAL(10,2))) FROM (SELECT 1 AS x, 1.25 AS y UNION ALL SELECT 2, 2.5 UNION ALL SELECT 2, 2.5) q";
+        let res = engine.query(sql, vec![], T0).unwrap();
+        assert_eq!(
+            res.columns[0].ty,
+            SfType::Number {
+                precision: 38,
+                scale: 6
+            }
+        );
+        let number = |unscaled, scale| Value::Number { unscaled, scale };
+        assert_eq!(
+            res.rows,
+            [vec![
+                number(1_666_667, 6),
+                number(5, 0),
+                number(208_333_333, 8)
+            ]]
+        );
+    }
+
+    #[test]
+    fn avg_of_number_38_keeps_all_six_places() {
+        // `AVG` of 1, 1, 2 over NUMBER(38,0) is 1.333333 (not 1.333300).
+        let engine = Engine::new(PartitionStore::in_memory());
+        let from = "FROM (SELECT 1 AS x UNION ALL SELECT 1 UNION ALL SELECT 2) q";
+        let sql = format!("SELECT AVG(CAST(x AS DECIMAL(38,0))) {from}");
+        let res = engine.query(&sql, vec![], T0).unwrap();
+        assert_eq!(
+            res.columns[0].ty,
+            SfType::Number {
+                precision: 38,
+                scale: 6
+            }
+        );
+        assert_eq!(
+            res.rows,
+            [vec![Value::Number {
+                unscaled: 1_333_333,
+                scale: 6
+            }]]
+        );
+        // No rows average to NULL.
+        let sql = format!("SELECT AVG(CAST(x AS DECIMAL(38,0))) {from} WHERE x > 5");
+        let res = engine.query(&sql, vec![], T0).unwrap();
+        assert_eq!(res.rows, [vec![Value::Null]]);
     }
 
     #[test]
