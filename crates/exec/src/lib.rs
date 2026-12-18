@@ -24,6 +24,7 @@ mod int_args;
 mod literal;
 mod now;
 mod plan_widths;
+mod round_types;
 mod shift;
 mod sized;
 mod table;
