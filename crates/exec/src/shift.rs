@@ -22,7 +22,9 @@ use std::sync::Arc;
 
 use datafusion::common::tree_node::Transformed;
 use datafusion::error::Result;
-use datafusion::logical_expr::expr::{Alias, Case, WindowFunction, WindowFunctionParams};
+use datafusion::logical_expr::expr::{
+    Alias, Case, NullTreatment, WindowFunction, WindowFunctionParams,
+};
 use datafusion::logical_expr::{
     Expr, LogicalPlan, Projection, Window, WindowFunctionDefinition, col, lit,
 };
@@ -92,7 +94,7 @@ fn window_rewritten(
                 },
             }))
         };
-        let marker_value = if call.params.null_treatment.is_some() {
+        let marker_value = if call.params.null_treatment == Some(NullTreatment::IgnoreNulls) {
             Expr::Case(Case {
                 expr: None,
                 when_then_expr: vec![(

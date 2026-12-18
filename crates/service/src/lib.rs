@@ -2705,6 +2705,18 @@ mod tests {
             let out = run(&svc, &token, &sql);
             assert_eq!(texts(&out, "X"), expected, "{sql}");
         }
+        // An explicit RESPECT NULLS is the default: the same rows as without it.
+        let plain = run(
+            &svc,
+            &token,
+            "select lag(u, 1, s) over (order by s) x from t order by s",
+        );
+        let respect = run(
+            &svc,
+            &token,
+            "select lag(u, 1, s) respect nulls over (order by s) x from t order by s",
+        );
+        assert_eq!(texts(&respect, "X"), texts(&plain, "X"));
         // IGNORE NULLS skips the NULL, so the second row has no value to take.
         let out = run(
             &svc,
