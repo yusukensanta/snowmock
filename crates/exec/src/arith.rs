@@ -300,7 +300,11 @@ fn parse_number(text: &str) -> Option<Parsed> {
         let kept = fraction.trim_end_matches('0');
         let scale = u8::try_from(kept.len()).ok()?;
         let all = format!("{whole}{kept}");
-        let count = u8::try_from(all.trim_start_matches('0').len().max(1)).ok()?;
+        // The digits the number needs: its significant ones, or its places
+        // when it is a fraction of many leading zeros.
+        let count = u8::try_from(all.trim_start_matches('0').len().max(1))
+            .ok()?
+            .max(scale);
         if count <= MAX_PRECISION {
             let v: i128 = all.parse().ok()?;
             return Some(Parsed::Decimal(
@@ -320,11 +324,21 @@ fn parse_number(text: &str) -> Option<Parsed> {
 /// The type a converted string has in arithmetic. It is `NUMBER(18,s)` like
 /// `NULL` is, so `'1.5' + 1` is `NUMBER(19,1)`; `%` doesn't count it
 /// (`'7' % 2` is `NUMBER(2,0)`).
-fn string_type(op: Op, scale: u8) -> Fixed {
+fn string_type(op: Op, digits: u8, scale: u8) -> Fixed {
     if op == Op::Modulo {
-        (scale.max(1), scale)
+        (digits.max(1), scale)
     } else {
-        (NULL_TYPE.0, scale)
+        (digits.max(NULL_TYPE.0), scale)
+    }
+}
+
+/// Whether a number literal is zero.
+fn literal_is_zero(value: &ScalarValue) -> bool {
+    match value {
+        ScalarValue::Float32(Some(v)) => *v == 0.0,
+        ScalarValue::Float64(Some(v)) => *v == 0.0,
+        ScalarValue::Decimal128(Some(v), ..) => *v == 0,
+        other => integer_digits(other).is_some() && other.to_string() == "0",
     }
 }
 
@@ -395,9 +409,18 @@ fn convert_strings(op: Op, left: Expr, right: Expr, schema: &DFSchema) -> Result
     if !usable(&pl, &left) || !usable(&pr, &right) {
         return Ok(Converted::Operands(left, right, (None, None)));
     }
+    let zero = |p: &Option<Parsed>, e: &Expr| match p {
+        Some(Parsed::Decimal(v, ..)) => *v == 0,
+        Some(Parsed::Float(v)) => *v == 0.0,
+        None => matches!(e, Expr::Literal(v, _) if literal_is_zero(v)),
+    };
     let any_float = matches!(pl, Some(Parsed::Float(_))) || matches!(pr, Some(Parsed::Float(_)));
     if (pl.is_some() && pr.is_some()) || any_float || is_float(&left) || is_float(&right) {
-        // Two strings, a FLOAT, or a number that isn't exact: a FLOAT.
+        // Two strings, a FLOAT, or a number that isn't exact: a FLOAT. The
+        // engine would give `inf` or `NaN` for a zero divisor.
+        if matches!(op, Op::Divide | Op::Modulo) && zero(&pr, &right) {
+            return Err(sf(SfError::new("100051", "22012", "Division by zero")));
+        }
         let side = |p: &Option<Parsed>, e: Expr| p.as_ref().map_or(e, |p| lit(float(p)));
         return Ok(Converted::Planned(Expr::BinaryExpr(BinaryExpr::new(
             Box::new(side(&pl, left)),
@@ -415,7 +438,7 @@ fn convert_strings(op: Op, left: Expr, right: Expr, schema: &DFSchema) -> Result
                 ),
                 None,
             ),
-            Some(string_type(op, *scale)),
+            Some(string_type(op, *count, *scale)),
         ),
         _ => (e, None),
     };
@@ -839,5 +862,30 @@ mod tests {
         assert!(parse_number("").is_none());
         assert!(parse_number(".").is_none());
         assert!(parse_number("inf").is_none());
+    }
+
+    #[test]
+    fn long_strings_keep_their_digits_or_become_float() {
+        let decimal = |t| match parse_number(t) {
+            Some(Parsed::Decimal(_, p, s, _)) => Some((p, s)),
+            _ => None,
+        };
+        // Precision covers the scale as well as the significant digits.
+        assert_eq!(decimal("0.0000000000000000001"), Some((19, 19)));
+        assert_eq!(decimal("12345678901234567890123"), Some((23, 0)));
+        // More than 38 places in all is no NUMBER.
+        assert!(matches!(
+            parse_number("0.000000000000000000000000000000000000001"),
+            Some(Parsed::Float(_))
+        ));
+        assert!(matches!(
+            parse_number("1234567890123456789012345678901234567890"),
+            Some(Parsed::Float(_))
+        ));
+        // A string counts for its digits, at least 18 (`%` ignores the 18).
+        assert_eq!(string_type(Op::Add, 23, 0), (23, 0));
+        assert_eq!(string_type(Op::Add, 1, 0), (18, 0));
+        assert_eq!(string_type(Op::Modulo, 2, 0), (2, 0));
+        assert_eq!(string_type(Op::Modulo, 1, 1), (1, 1));
     }
 }

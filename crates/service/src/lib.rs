@@ -1235,6 +1235,22 @@ mod tests {
                 "Numeric value 'a' is not recognized".into()
             )
         );
+        for sql in [
+            "select '1' / '0'",
+            "select '1e0' / 0",
+            "select 1.5 % '0'",
+            "select '1' % 0e0",
+        ] {
+            assert_eq!(code(sql).0, "100051", "{sql}");
+        }
+        let out = run(
+            &svc,
+            &token,
+            "select '12345' % 100, '0.0000000000000000001' * 1",
+        );
+        assert_eq!(out.rows[0][0], num(45, 0));
+        assert_eq!(out.columns[0].ty.to_string(), "NUMBER(5,0)");
+        assert_eq!(out.columns[1].ty.to_string(), "NUMBER(20,19)");
         assert_eq!(
             code("select true + 1"),
             (
