@@ -3101,6 +3101,51 @@ mod tests {
     }
 
     #[test]
+    fn trunc_cuts_dates_and_timestamps_to_a_part() {
+        let svc = service();
+        let token = login(&svc).session_token;
+        // Recorded on Snowflake in #198: a `DATE` stays a `DATE`, and a
+        // timestamp keeps its kind, at scale 9.
+        let out = run(
+            &svc,
+            &token,
+            "select truncate(to_date('2024-05-17'), 'month'), trunc(to_date('2024-05-17'), 'WEEK'), \
+             trunc('2024-05-17 13:14:15.123456'::timestamp_ntz, 'hour'), \
+             trunc('2024-05-17 13:14:15.123456'::timestamp_ltz, 'millisecond'), \
+             trunc('13:14:15.123456'::time, 'MINUTE')",
+        );
+        let names: Vec<_> = out.columns.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "TRUNCATE(TO_DATE('2024-05-17'), 'MONTH')",
+                "TRUNC(TO_DATE('2024-05-17'), 'WEEK')",
+                "TRUNC('2024-05-17 13:14:15.123456'::TIMESTAMP_NTZ, 'HOUR')",
+                "TRUNC('2024-05-17 13:14:15.123456'::TIMESTAMP_LTZ, 'MILLISECOND')",
+                "TRUNC('13:14:15.123456'::TIME, 'MINUTE')",
+            ]
+        );
+        let types: Vec<_> = out.columns.iter().map(|c| c.ty).collect();
+        assert_eq!(
+            types,
+            [
+                SfType::Date,
+                SfType::Date,
+                SfType::TimestampNtz { scale: 9 },
+                SfType::TimestampLtz { scale: 9 },
+                SfType::Time { scale: 9 },
+            ]
+        );
+        // Days since the epoch: 2024-05-01 is 19844.
+        assert_eq!(out.rows[0][0], Value::Date(19_844));
+        assert_eq!(out.rows[0][1], Value::Date(19_856));
+        let err = svc
+            .execute(&token, "select trunc(to_date('2024-05-17'), 'bogus')")
+            .unwrap_err();
+        assert_eq!(err.error.code, "002151");
+    }
+
+    #[test]
     fn casts_to_time_take_the_targets_scale_and_truncate() {
         // 2024-03-01 12:34:56.789012 UTC: the current time has a fraction.
         let start = Timestamp::from_micros(1_709_296_496_789_012);

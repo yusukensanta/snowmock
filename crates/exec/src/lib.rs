@@ -19,6 +19,7 @@ mod arith;
 mod branches;
 mod cast;
 mod concat;
+mod date_trunc;
 mod iff;
 mod int_args;
 mod literal;
@@ -392,7 +393,10 @@ fn context(
     // `SUBSTR` without asking the others.
     let state = SessionStateBuilder::new()
         .with_config(config)
-        .with_expr_planners(vec![Arc::new(int_args::Planner::new())])
+        .with_expr_planners(vec![
+            Arc::new(date_trunc::Planner::new(&time.time_zone)),
+            Arc::new(int_args::Planner::new()),
+        ])
         .with_default_features()
         .build();
     let mut ctx = SessionContext::new_with_state(state);
