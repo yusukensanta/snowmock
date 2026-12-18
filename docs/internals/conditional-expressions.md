@@ -35,7 +35,7 @@ Recorded on a trial account (#150, 2026-12-15), with `cursor.describe` for table
 ## Differences
 
 - Mixed branches follow the engine: a string and a number give a `VARCHAR` (Snowflake converts to `NUMBER`), and a number with a boolean fails with `SNOWMOCK-0001` (Snowflake gives `BOOLEAN`).
-- A branch cast that overflows the result type at planning time, such as `IFF(c, 99999999999999999999999999999999999999, 0.5)` (`NUMBER(38,1)`), fails with `SNOWMOCK-0001`. Snowflake fails with `100046` only when that branch is taken. A plain cast that overflows the same way (`99999999999999999999999999999999999999::NUMBER(38,1)`) fails the same way.
+- A branch cast that overflows the result type at planning time, such as `IFF(c, 99999999999999999999999999999999999999, 0.5)` (`NUMBER(38,1)`), fails with `100046` as Snowflake does, but whichever branch is taken: Snowflake fails only when that branch is taken (#176). A plain overflowing cast (`99999999999999999999999999999999999999::NUMBER(38,1)`) fails the same way.
 - Error messages show `[IFF]` where Snowflake echoes the call as written.
 - `CASE`, `COALESCE`, `NVL` and `NVL2` keep the engine's number types and nullability: `CASE WHEN c THEN 1 ELSE 2 END` is `NUMBER(38,0)` where Snowflake gives `NUMBER(1,0)`, as for `IFF` (#175), and their nullability is the engine's: `COALESCE(s, u)` over a `NOT NULL` `s` is not nullable, where Snowflake reports it nullable (#152).
 - Snowflake's `DECODE(expr, search, result, …)` isn't supported: the name is the engine's two-argument decoding function, so it fails with `SNOWMOCK-0001` (#193).

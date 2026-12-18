@@ -74,6 +74,7 @@ Recorded on a trial account (#109, 2026-12-14 and 2026-12-15):
   - the value is shown at the target scale (`999.5::NUMBER(3,0)` shows `1000`, where Snowflake shows `999.5`);
   - a FLOAT source is shown as an integer where Snowflake writes `1e+10`;
   - the source counts as `{not null}` only for a constant the engine folded, and `{nullable}` otherwise.
+  - a cast whose scaling overflows 38 digits (`99999999999999999999999999999999999999::NUMBER(38,1)`) shows the source value and `SB16`; the text there is recorded from the engine, not from Snowflake (#176).
 - A recursive CTE's columns have no length or scale: a string column reports `VARCHAR(16777216)`, a binary one `BINARY(8388608)`, a `TIME` one `TIME(9)`, whatever the anchor's. A string literal returned as it is (`select 'abc' from r`) by a query with a recursive CTE also reports `VARCHAR(16777216)`.
 - Casts to `TIMESTAMP_NTZ(n)`, `TIMESTAMP_LTZ` and `TIMESTAMP_TZ` fail with `SNOWMOCK-0001` (#162).
 - A string function over a sized cast (`UPPER(x::VARCHAR(3))`, `x::VARCHAR(3) || 'y'`) reports `VARCHAR(16777216)`. Snowflake derives a length from its arguments (`9` and `7` there).
