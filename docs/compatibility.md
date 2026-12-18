@@ -15,7 +15,7 @@ How far each Snowflake command and function is supported is tracked in `registry
 | Warehouses, roles, users | Stored; no compute and no RBAC | [warehouses-roles-users](internals/warehouses-roles-users.md) |
 | Other object types (tasks, stages, …) | Stored only (L1) | [generic-objects](internals/generic-objects.md) |
 | `SELECT`, `INSERT` over tables | Works; the engine is DataFusion | [micro-partitions](internals/micro-partitions.md) |
-| Casts, string literals | Types, rounding, lengths and errors match recordings; casts to `TIMESTAMP_TZ` give a value that no other function takes yet | [casts](internals/casts.md) |
+| Casts, string literals | Types, rounding, lengths and errors match recordings; `UPPER`, `LOWER`, `SUBSTR`, `LEFT`, `RIGHT`, `TRIM`, `LPAD`, `RPAD`, `REPLACE`, `REPEAT`, `\|\|`, `CONCAT`, `GREATEST`, `LEAST` and `NULLIF` have Snowflake's result lengths; casts to `TIMESTAMP_TZ` give a value that no other function takes yet | [casts](internals/casts.md) |
 | Number literals, arithmetic | Types, rounding and errors match recordings; strings as operands fail | [arithmetic](internals/arithmetic.md) |
 | `IFF`, `CASE`, `DECODE`, `COALESCE`, `NVL`, `NVL2` | `IFF` types, nullability and errors match recordings; all take the widest branch's length or scale; `COALESCE`, `NVL`, `NVL2` keep the engine's number types | [conditional-expressions](internals/conditional-expressions.md) |
 | Pruning | min/max/NULL-count only | [pruning](internals/pruning.md) |

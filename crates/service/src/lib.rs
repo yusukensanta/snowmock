@@ -2925,6 +2925,115 @@ mod tests {
         }
     }
 
+    /// Recorded on Snowflake (#192): a string function's length comes from its
+    /// arguments. A NULL or a non-string argument counts as
+    /// `VARCHAR(134217728)`, and no result is longer than that.
+    #[test]
+    fn string_functions_have_lengths() {
+        let (svc, token) = sized_table();
+        let varchar = |length| SfType::Varchar { length };
+        let any = varchar(134_217_728);
+        for (expr, expected) in [
+            ("upper(u)", varchar(15)),
+            ("upper(s)", varchar(60)),
+            ("lower(s)", varchar(20)),
+            ("upper('abc')", varchar(9)),
+            ("upper('')", varchar(3)),
+            ("lower('ABC')", varchar(3)),
+            ("lower('ab'::varchar(3))", varchar(3)),
+            ("upper(repeat(u, 3))", any),
+            ("upper(null)", any),
+            ("lower(null)", any),
+            ("upper(coalesce(u, s))", varchar(60)),
+            ("coalesce(u, s) || 'x'", varchar(21)),
+            ("u || s", varchar(25)),
+            ("u || 'x'", varchar(6)),
+            ("s || u || 'zz'", varchar(27)),
+            ("concat(u, s)", varchar(25)),
+            ("concat(u, s, 'abc')", varchar(28)),
+            ("concat(u)", varchar(5)),
+            ("concat(u, null)", any),
+            ("u || null", any),
+            ("concat(u, 1)", any),
+            ("repeat(u, 3) || s", any),
+            ("substr(s, 2)", varchar(20)),
+            ("substr(s, 2, 3)", varchar(20)),
+            ("substr(s, -3)", varchar(20)),
+            ("substr('abcdef', 2, 3)", varchar(6)),
+            ("substr(null, 1, 2)", any),
+            ("left(s, 3)", varchar(20)),
+            ("left('abc', 1)", varchar(3)),
+            ("right(s, 30)", varchar(20)),
+            ("left(null, 2)", any),
+            ("lpad(u, 10)", any),
+            ("lpad(u, 3, 'ab')", any),
+            ("rpad(u, 10, 'abc')", any),
+            ("rpad(s, 3)", any),
+            ("replace(s, 'a', 'bcd')", any),
+            ("replace(u, 'ab', 'xyzxyz')", any),
+            ("repeat(u, 3)", any),
+            ("repeat('ab', 4)", any),
+            ("trim(s)", varchar(20)),
+            ("trim(u, 'a')", varchar(5)),
+            ("ltrim(s)", varchar(20)),
+            ("ltrim(s, 'ab')", varchar(20)),
+            ("rtrim(s)", varchar(20)),
+            ("trim('  a  ')", varchar(5)),
+            ("trim(null)", any),
+            ("greatest(u, s)", varchar(20)),
+            ("least(u, s)", varchar(20)),
+            ("greatest(u, 'abc')", varchar(5)),
+            ("least(s, 'xyzxyzxyzxyzxyzxyzxyzxyz')", varchar(24)),
+            ("greatest('a', 'bcd')", varchar(3)),
+            ("greatest(u, null)", any),
+            ("least(null, null)", varchar(0)),
+            ("nullif(u, s)", varchar(20)),
+            ("nullif(s, u)", varchar(20)),
+            ("nullif(u, 'q')", varchar(5)),
+            ("nullif(u, u)", varchar(5)),
+            ("nullif(u, null)", any),
+            ("nullif(null, u)", varchar(0)),
+        ] {
+            let sql = format!("select {expr} from t");
+            let out = run(&svc, &token, &sql);
+            assert_eq!(out.columns[0].ty, expected, "{sql}");
+        }
+    }
+
+    /// The length survives the shapes a function call can sit in: a group
+    /// key, an unselected sort key, a subquery, a CTE and an aggregate's
+    /// argument (which keeps the engine's type).
+    #[test]
+    fn string_function_lengths_survive_query_shapes() {
+        let (svc, token) = sized_table();
+        let varchar = |length| SfType::Varchar { length };
+        for (sql, expected) in [
+            ("select upper(u) from t group by upper(u)", varchar(15)),
+            (
+                "select upper(u) x from t group by 1 order by 1",
+                varchar(15),
+            ),
+            ("select s || u from t group by s || u", varchar(25)),
+            ("select lower(s) from t order by upper(s)", varchar(20)),
+            ("select x from (select upper(u) x from t)", varchar(15)),
+            (
+                "with c as (select u || s x from t) select x || 'y' from c",
+                varchar(26),
+            ),
+            ("select upper(x) from (select u || s x from t)", varchar(75)),
+            ("select upper(u) from t union all select 'abc'", varchar(15)),
+            ("select upper(u) from t where upper(u) = 'V'", varchar(15)),
+            ("select max(upper(u)) from t", varchar(16_777_216)),
+            (
+                "select upper(u) from t group by rollup(upper(u))",
+                varchar(15),
+            ),
+        ] {
+            let out = run(&svc, &token, sql);
+            assert_eq!(out.columns[0].ty, expected, "{sql}");
+        }
+    }
+
     /// A default that is not a literal is used only where the offset falls
     /// outside the partition, never where the value at the offset is NULL.
     #[test]
@@ -3027,7 +3136,14 @@ mod tests {
             "l6",
             "upper(u)",
             "lower(s)",
+            "upper(s)",
             "u || s",
+            "s || u || 'zz'",
+            "substr(s, 2, 3)",
+            "left(u, 3)",
+            "right(s, 30)",
+            "ltrim(s, 'a')",
+            "upper(coalesce(u, s))",
             "concat(u, s)",
             "substr(s, 2)",
             "trim(u)",
