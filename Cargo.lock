@@ -3049,7 +3049,6 @@ version = "0.10.3"
 dependencies = [
  "arrow",
  "async-trait",
- "chrono",
  "datafusion",
  "snowmock-catalog",
  "snowmock-core",

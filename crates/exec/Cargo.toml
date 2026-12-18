@@ -15,7 +15,6 @@ snowmock-sql.workspace = true
 snowmock-storage.workspace = true
 datafusion.workspace = true
 arrow.workspace = true
-chrono.workspace = true
 tokio.workspace = true
 async-trait.workspace = true
 

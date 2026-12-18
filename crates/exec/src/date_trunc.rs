@@ -32,7 +32,7 @@ use arrow::array::{Array, ArrayRef, AsArray};
 use arrow::datatypes::{
     DataType, Date32Type, Field, FieldRef, Time64NanosecondType, TimeUnit, TimestampNanosecondType,
 };
-use chrono::{Datelike, NaiveDate, NaiveDateTime, TimeDelta, TimeZone, Timelike};
+use arrow::temporal_conversions::as_datetime_with_timezone;
 use datafusion::common::metadata::FieldMetadata;
 use datafusion::common::{DFSchema, ScalarValue, internal_err};
 use datafusion::error::{DataFusionError, Result};
@@ -118,73 +118,89 @@ impl Part {
     }
 }
 
-/// The date `date` cut to the start of its year, quarter, month or week.
-fn cut_date(date: NaiveDate, part: Part) -> Option<NaiveDate> {
+const DAY: i64 = 86_400_000_000_000;
+
+/// Days since the epoch of a proleptic Gregorian date.
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// The `(year, month, day)` of a day since the epoch.
+fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (yoe + era * 400 + i64::from(m <= 2), m, d)
+}
+
+/// A day since the epoch cut to the start of its year, quarter, month or
+/// week (Monday); a part under a month leaves a day (a week is cut by
+/// weekday, and 1970-01-01 was a Thursday).
+fn cut_day(days: i64, part: Part) -> i64 {
+    let (y, m, _) = civil_from_days(days);
     match part {
-        Part::Year => NaiveDate::from_ymd_opt(date.year(), 1, 1),
-        Part::Quarter => NaiveDate::from_ymd_opt(date.year(), (date.month() - 1) / 3 * 3 + 1, 1),
-        Part::Month => date.with_day(1),
-        Part::Week => date.checked_sub_signed(TimeDelta::days(i64::from(
-            date.weekday().num_days_from_monday(),
-        ))),
-        _ => Some(date),
+        Part::Year => days_from_civil(y, 1, 1),
+        Part::Quarter => days_from_civil(y, (m - 1) / 3 * 3 + 1, 1),
+        Part::Month => days_from_civil(y, m, 1),
+        Part::Week => days - (days + 3).rem_euclid(7),
+        _ => days,
     }
 }
 
-/// The wall-clock time `dt` cut to `part`.
-fn cut_naive(dt: NaiveDateTime, part: Part) -> Option<NaiveDateTime> {
-    let midnight = |d: NaiveDate| d.and_hms_opt(0, 0, 0);
+/// A wall-clock time (nanoseconds since the epoch, as if in UTC) cut to `part`.
+fn cut_wall(wall: i64, part: Part) -> Option<i64> {
     match part.step() {
-        None => midnight(cut_date(dt.date(), part)?),
-        Some(step) => {
-            let of_day = i64::from(dt.num_seconds_from_midnight()) * 1_000_000_000
-                + i64::from(dt.nanosecond());
-            midnight(dt.date())?.checked_add_signed(TimeDelta::nanoseconds(of_day / step * step))
-        }
+        None => cut_day(wall.div_euclid(DAY), part).checked_mul(DAY),
+        Some(step) => Some(wall.div_euclid(step) * step),
     }
 }
-
-const DAYS_FROM_CE_TO_EPOCH: i32 = 719_163;
 
 /// A `DATE` (days since the epoch) cut to `part`; a part under a day leaves it.
 fn cut_days(days: i32, part: Part) -> Option<i32> {
-    let date = NaiveDate::from_num_days_from_ce_opt(days.checked_add(DAYS_FROM_CE_TO_EPOCH)?)?;
-    Some(cut_date(date, part)?.num_days_from_ce() - DAYS_FROM_CE_TO_EPOCH)
+    i32::try_from(cut_day(i64::from(days), part)).ok()
 }
 
-/// The wall-clock time of an instant, nanoseconds since the epoch, in `tz`
+/// The wall-clock time of an instant, as nanoseconds since the epoch in `tz`
 /// (UTC for a `TIMESTAMP_NTZ`, whose value is its wall clock).
-fn local(ns: i64, tz: Option<&Tz>) -> Option<NaiveDateTime> {
-    let utc = chrono::DateTime::from_timestamp(
-        ns.div_euclid(1_000_000_000),
-        u32::try_from(ns.rem_euclid(1_000_000_000)).ok()?,
-    )?
-    .naive_utc();
-    Some(match tz {
-        Some(tz) => tz.from_utc_datetime(&utc).naive_local(),
-        None => utc,
-    })
-}
-
-/// The instant of a wall-clock time in `tz`, the earlier of two. A time the
-/// clock skips is moved on by the hour until one exists.
-fn instant(wall: NaiveDateTime, tz: Option<&Tz>) -> Option<i64> {
-    let utc = match tz {
-        None => wall,
-        Some(tz) => (0..24).find_map(|hours| {
-            let t = wall.checked_add_signed(TimeDelta::hours(hours))?;
-            tz.from_local_datetime(&t).earliest().map(|d| d.naive_utc())
-        })?,
-    };
-    utc.and_utc()
+fn local(ns: i64, tz: Option<&Tz>) -> Option<i64> {
+    let Some(tz) = tz else { return Some(ns) };
+    let wall = as_datetime_with_timezone::<TimestampNanosecondType>(ns, *tz)?.naive_local();
+    wall.and_utc()
         .timestamp()
         .checked_mul(1_000_000_000)?
-        .checked_add(i64::from(utc.nanosecond()))
+        .checked_add(i64::from(wall.and_utc().timestamp_subsec_nanos()))
+}
+
+/// The instant of a wall-clock time in `tz`, the earlier of two when the
+/// clock repeats it. A time the clock skips takes the offset before the gap.
+fn instant(wall: i64, tz: Option<&Tz>) -> Option<i64> {
+    let Some(tz) = tz else { return Some(wall) };
+    let offset = |t: i64| Some(local(t, Some(tz))? - t);
+    let before = offset(wall.checked_sub(DAY)?)?;
+    let after = offset(wall.checked_add(DAY)?)?;
+    [before, after]
+        .into_iter()
+        .filter_map(|o| {
+            let t = wall.checked_sub(o)?;
+            (offset(t)? == o).then_some(t)
+        })
+        .min()
+        .or_else(|| wall.checked_sub(before))
 }
 
 /// A timestamp (nanoseconds since the epoch) cut to `part` in `tz`.
 fn cut_timestamp(ns: i64, part: Part, tz: Option<&Tz>) -> Option<i64> {
-    instant(cut_naive(local(ns, tz)?, part)?, tz)
+    instant(cut_wall(local(ns, tz)?, part)?, tz)
 }
 
 /// A `TIME` (nanoseconds since midnight) cut to `part`, which is under a day.
@@ -422,13 +438,18 @@ mod tests {
     }
 
     fn days(date: &str) -> i32 {
-        let d = NaiveDate::parse_from_str(date, "%Y-%m-%d").unwrap();
-        d.num_days_from_ce() - DAYS_FROM_CE_TO_EPOCH
+        let p: Vec<i64> = date.split('-').map(|n| n.parse().unwrap()).collect();
+        i32::try_from(days_from_civil(p[0], p[1], p[2])).unwrap()
     }
 
     fn nanos(wall: &str) -> i128 {
-        let t = NaiveDateTime::parse_from_str(wall, "%Y-%m-%d %H:%M:%S%.f").unwrap();
-        i128::from(t.and_utc().timestamp()) * 1_000_000_000 + i128::from(t.nanosecond())
+        let (date, time) = wall.split_once(' ').unwrap();
+        let (hms, frac) = time.split_once('.').unwrap_or((time, ""));
+        let p: Vec<i128> = hms.split(':').map(|n| n.parse().unwrap()).collect();
+        let frac: i128 = format!("{frac:0<9}").parse().unwrap();
+        i128::from(days(date)) * 86_400_000_000_000
+            + ((p[0] * 60 + p[1]) * 60 + p[2]) * 1_000_000_000
+            + frac
     }
 
     const DATE: &str = "CAST('2024-05-17' AS DATE)";
