@@ -264,7 +264,7 @@ enum Converted {
 }
 
 /// A string literal's text.
-fn string_literal(expr: &Expr) -> Option<&str> {
+pub(crate) fn string_literal(expr: &Expr) -> Option<&str> {
     match expr {
         Expr::Literal(
             ScalarValue::Utf8(Some(s))
@@ -277,7 +277,7 @@ fn string_literal(expr: &Expr) -> Option<&str> {
 }
 
 /// A string converted to a number.
-enum Parsed {
+pub(crate) enum Parsed {
     /// A plain decimal: unscaled digits and scale.
     Decimal(i128, u8, u8, f64),
     /// Any other number (`1e2`).
@@ -287,7 +287,7 @@ enum Parsed {
 /// Reads `text` as Snowflake converts a string operand: a decimal number
 /// stays exact (`'1.5'` is 15 at scale 1), another form of number is a
 /// `FLOAT`.
-fn parse_number(text: &str) -> Option<Parsed> {
+pub(crate) fn parse_number(text: &str) -> Option<Parsed> {
     let t = text.trim();
     let digits = t.strip_prefix(['+', '-']).unwrap_or(t);
     let (whole, fraction) = digits.split_once('.').unwrap_or((digits, ""));

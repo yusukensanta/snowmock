@@ -202,14 +202,23 @@ impl ExprPlanner for Planner {
     fn plan_scalar(
         &self,
         mut expr: RawScalarExpr,
-        _schema: &DFSchema,
+        schema: &DFSchema,
     ) -> Result<PlannerResult<RawScalarExpr>> {
         let step = if expr.func.name() == "substr" {
             let (args, step) = self.substr(expr.args)?;
             expr.args = args;
             step
         } else if let Some((positions, range)) = integer_args(expr.func.name()) {
+            // The scale as written decides the result type of `ROUND` and
+            // `TRUNC`, before it is converted for the engine.
+            let raw_scale = expr.args.get(1).cloned();
             expr.args = self.wrap(expr.args, positions, range)?;
+            if matches!(expr.func.name(), "round" | "trunc")
+                && let Some(typed) =
+                    crate::round_types::plan(&expr.func, &expr.args, raw_scale.as_ref(), schema)?
+            {
+                return Ok(PlannerResult::Planned(typed));
+            }
             match expr.func.name() {
                 "repeat" => result_length_step(&expr.args, Grow::Repeat),
                 "lpad" | "rpad" => result_length_step(&expr.args, Grow::Pad),
@@ -899,9 +908,11 @@ mod tests {
             ),
             (
                 "round(1.234, 1.6)".into(),
+                // A fraction is not a constant scale: the type stays at
+                // scale 3 (#197).
                 Ok(snowmock_core::Value::Number {
-                    unscaled: 123,
-                    scale: 2,
+                    unscaled: 1230,
+                    scale: 3,
                 }),
             ),
             (
@@ -1080,20 +1091,15 @@ mod tests {
 
     #[test]
     fn truncate_is_trunc() {
-        // Recorded on Snowflake (#185): `TRUNCATE` is `TRUNC`, integer
-        // arguments included. The values are Snowflake's; their types are the
-        // engine's: Snowflake's `1.5` is `1.500` here, and an integer input
-        // gives a FLOAT (#197).
+        // Recorded on Snowflake (#185, #197): `TRUNCATE` is `TRUNC`, integer
+        // arguments included.
         let e = engine();
         let n = |unscaled, scale| Ok(snowmock_core::Value::Number { unscaled, scale });
         for (expr, want) in [
-            ("truncate(1.567, 1)", n(1500, 3)),
-            ("TRUNCATE(1.567, 1)", n(1500, 3)),
-            ("truncate(-1.567)", n(-1000, 3)),
-            (
-                "truncate(1567, -2)",
-                Ok(snowmock_core::Value::Float(1500.0)),
-            ),
+            ("truncate(1.567, 1)", n(15, 1)),
+            ("TRUNCATE(1.567, 1)", n(15, 1)),
+            ("truncate(-1.567)", n(-1, 0)),
+            ("truncate(1567, -2)", n(1500, 0)),
             ("truncate(1.567, 2.5)", n(1567, 3)),
             ("truncate(1.567, CAST(1 AS DECIMAL(38,0)))", n(1500, 3)),
             ("truncate(1.567, NULL)", Ok(snowmock_core::Value::Null)),
@@ -1103,6 +1109,104 @@ mod tests {
         assert_eq!(
             value(&e, "truncate(1.5, CAST(1e20 AS DECIMAL(38,0)))"),
             Err("100038".to_string())
+        );
+    }
+
+    /// The `(precision, scale)` of `SELECT {expr}` over a table of one row.
+    fn number_type(e: &crate::Engine, expr: &str) -> (u8, u8) {
+        let sql = format!(
+            r#"SELECT {expr} AS "X" FROM (SELECT CAST(1.567 AS DECIMAL(10,3)) AS "A",
+                  CAST(1 AS DECIMAL(5,0)) AS "S", CAST(1.5 AS DECIMAL(20,5)) AS "B")"#
+        );
+        let described = e.describe(&sql, vec![], T0).unwrap();
+        let res = e.query(&sql, vec![], T0).unwrap();
+        assert_eq!(described, res.columns, "{expr}");
+        let snowmock_core::SfType::Number { precision, scale } = res.columns[0].ty else {
+            panic!("{expr}: {:?}", res.columns[0].ty);
+        };
+        (precision, scale)
+    }
+
+    #[test]
+    fn rounding_results_have_snowflakes_types() {
+        // Recorded on Snowflake (#197).
+        let e = engine();
+        for (expr, want) in [
+            ("trunc(1.567, 1)", (5, 1)),
+            ("trunc(\"A\", 1)", (11, 1)),
+            ("trunc(\"A\")", (11, 0)),
+            ("trunc(-1.567)", (5, 0)),
+            ("trunc(1567, -2)", (5, 0)),
+            ("trunc(1.5, 40)", (2, 1)),
+            ("trunc(123.4, -5)", (7, 0)),
+            ("trunc(1.567, 2.5)", (18, 3)),
+            ("trunc(1.567, \"S\")", (18, 3)),
+            ("trunc(\"B\", \"S\")", (38, 5)),
+            ("trunc(1.567, 1 + 1)", (18, 3)),
+            ("trunc(1.567, CAST(1 AS DECIMAL(10,0)))", (18, 3)),
+            ("trunc(1.5, 1.0)", (2, 1)),
+            ("truncate(1.567, 1)", (5, 1)),
+            ("trunc(5)", (1, 0)),
+            ("trunc(CAST(1.5 AS DECIMAL(3,1)))", (4, 0)),
+            ("round(1.567, 1)", (5, 1)),
+            ("round(1567)", (4, 0)),
+            ("round(1567, -2)", (5, 0)),
+            ("round(999.99, 1)", (6, 1)),
+            ("round(\"A\", -2)", (11, 0)),
+            ("trunc('1.567', 1)", (19, 1)),
+            ("round('1.567', 1)", (19, 1)),
+            ("trunc('12', 1)", (18, 0)),
+            ("trunc('12.5', 2)", (18, 1)),
+            ("trunc('1234567.5678', 1)", (19, 1)),
+        ] {
+            assert_eq!(number_type(&e, expr), want, "{expr}");
+        }
+    }
+
+    #[test]
+    fn rounding_values_keep_their_digits() {
+        let e = engine();
+        let n = |unscaled, scale| Ok(snowmock_core::Value::Number { unscaled, scale });
+        for (expr, want) in [
+            ("trunc(123.4, -5)", n(0, 0)),
+            ("round(1567, -2)", n(1600, 0)),
+            ("round(999.99, 1)", n(10000, 1)),
+            ("trunc(999.99, 1)", n(9999, 1)),
+            ("round(-2.5)", n(-3, 0)),
+            ("trunc(1.567, 2.5)", n(1567, 3)),
+        ] {
+            assert_eq!(value(&e, expr), want, "{expr}");
+        }
+        for (expr, want) in [
+            ("trunc('1.567', 1)", n(15, 1)),
+            ("round('1.567', 1)", n(16, 1)),
+            ("trunc('1234567.5678', 1)", n(12_345_675, 1)),
+        ] {
+            assert_eq!(value(&e, expr), want, "{expr}");
+        }
+        assert_eq!(value(&e, "trunc('abc', 1)"), Err("100038".to_string()));
+        // Without a scale a string is a FLOAT, as is a FLOAT.
+        assert_eq!(
+            value(&e, "trunc('1.567')"),
+            Ok(snowmock_core::Value::Float(1.0))
+        );
+        // A NULL input or scale gives a VARCHAR NULL.
+        for expr in ["trunc(1.567, NULL)", "round(NULL)", "trunc(NULL, 1)"] {
+            let res = e
+                .query(&format!(r#"SELECT {expr} AS "X""#), vec![], T0)
+                .unwrap();
+            assert_eq!(res.rows[0][0], snowmock_core::Value::Null, "{expr}");
+            assert!(
+                matches!(res.columns[0].ty, snowmock_core::SfType::Varchar { .. }),
+                "{expr}: {:?}",
+                res.columns[0].ty
+            );
+            assert!(res.columns[0].nullable, "{expr}");
+        }
+        // A FLOAT stays a FLOAT.
+        assert_eq!(
+            value(&e, "trunc(CAST(1.567 AS DOUBLE), 1)"),
+            Ok(snowmock_core::Value::Float(1.5))
         );
     }
 
@@ -1152,8 +1256,9 @@ mod tests {
         let e = engine();
         for (expr, scale) in [
             ("round(1.234, 2)", 2),
-            ("round(1.234, CAST(2 AS DECIMAL(38,0)))", 2),
-            ("round(1.234, 1.6)", 2),
+            // Only a plain literal is a constant scale (#197).
+            ("round(1.234, CAST(2 AS DECIMAL(38,0)))", 3),
+            ("round(1.234, 1.6)", 3),
             ("round(1.234, 100)", 3),
         ] {
             let sql = format!(r#"SELECT {expr} AS "X""#);
