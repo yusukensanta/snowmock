@@ -21,9 +21,11 @@ use datafusion::error::Result;
 use datafusion::logical_expr::expr::{Case, ScalarFunction};
 use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawScalarExpr};
 use datafusion::logical_expr::{
-    ColumnarValue, Expr, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility,
+    ColumnarValue, Expr, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility, cast,
 };
 
+use crate::arith::Fixed;
+use crate::iff::{self, Branch};
 use crate::widths::{self, Rule, Width};
 
 /// The name of the function the query rewrite wraps each `CASE` in.
@@ -76,6 +78,34 @@ fn width_of(branches: &[Expr], schema: &DFSchema) -> Result<Option<Width>> {
     Ok(widths::widest(&widths, Rule::Conditional))
 }
 
+/// The `NUMBER(p,s)` a `CASE` returns when every branch is a number or an
+/// untyped `NULL` and at least one is a number: the same rule as for `IFF`
+/// (#175). Other branches leave the engine's type.
+fn number_type(branches: &[Expr], schema: &DFSchema) -> Result<Option<Fixed>> {
+    let mut result: Option<Fixed> = None;
+    for b in branches {
+        match iff::branch(b, schema)? {
+            Branch::Null => {}
+            Branch::Number(f) => result = Some(result.map_or(f, |r| iff::common(r, f))),
+            _ => return Ok(None),
+        }
+    }
+    Ok(result)
+}
+
+/// `case` with its number branches cast to `ty`.
+fn cast_branches(case: Case, ty: &DataType) -> Case {
+    let to = |e: Box<Expr>| Box::new(cast(*e, ty.clone()));
+    Case::new(
+        case.expr,
+        case.when_then_expr
+            .into_iter()
+            .map(|(w, t)| (w, to(t)))
+            .collect(),
+        case.else_expr.map(to),
+    )
+}
+
 impl ExprPlanner for Planner {
     fn plan_scalar(
         &self,
@@ -84,9 +114,18 @@ impl ExprPlanner for Planner {
     ) -> Result<PlannerResult<RawScalarExpr>> {
         let branches = match (expr.func.name(), expr.args.as_slice()) {
             (CASE, [Expr::Case(case)]) => {
-                let width = width_of(&case_branches(case), schema)?;
+                let branches = case_branches(case);
+                let width = width_of(&branches, schema)?;
+                let number = number_type(&branches, schema)?;
                 let [case] = <[Expr; 1]>::try_from(expr.args)
                     .map_err(|_| datafusion::error::DataFusionError::Internal(CASE.into()))?;
+                let case = match (number, case) {
+                    (Some((p, s)), Expr::Case(c)) => {
+                        let ty = DataType::Decimal128(p, i8::try_from(s).unwrap_or(0));
+                        Expr::Case(cast_branches(c, &ty))
+                    }
+                    (_, case) => case,
+                };
                 return Ok(PlannerResult::Planned(match width {
                     Some(_) => widths::tag(&self.width, case, width),
                     None => case,

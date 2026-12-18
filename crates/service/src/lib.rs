@@ -1354,6 +1354,41 @@ mod tests {
     }
 
     #[test]
+    fn case_number_types_follow_iff() {
+        // Recorded on Snowflake for `CASE WHEN c THEN 1 ELSE 2 END` (#175); the
+        // other rows apply the rules recorded for `IFF` (#150).
+        let (svc, token) = iff_table();
+        let types: Vec<String> = run(
+            &svc,
+            &token,
+            "select case when a>0 then 1 else 2 end, case when a>0 then 1 end, \
+             case when a>0 then 1 else 1.5 end, case when a>0 then 1 else d end, \
+             case when a>0 then a else d end, case when a>0 then 1 when a>1 then 22 else 333 end, \
+             case a when 1 then 1 else 1.5 end, case when a>0 then 1 else f end, \
+             case when a>0 then 1 else null end, case when a>0 then 'a' else 'bcd' end from t",
+        )
+        .columns
+        .iter()
+        .map(|c| c.ty.to_string())
+        .collect();
+        assert_eq!(
+            types,
+            [
+                "NUMBER(1,0)",
+                "NUMBER(1,0)",
+                "NUMBER(2,1)",
+                "NUMBER(10,2)",
+                "NUMBER(38,2)",
+                "NUMBER(3,0)",
+                "NUMBER(2,1)",
+                "FLOAT",
+                "NUMBER(1,0)",
+                "VARCHAR(3)",
+            ]
+        );
+    }
+
+    #[test]
     fn iff_evaluates_and_fails_as_snowflake_does() {
         // Recorded on Snowflake (#150). A NULL condition takes the ELSE
         // branch, and only the branch taken is evaluated.
