@@ -7,8 +7,10 @@
 //! projection returns as it is (aliased or not) or that a query groups by,
 //! under the key a sized cast uses ([`crate::sized`]). The metadata follows
 //! the column through subqueries; a literal inside a larger expression keeps
-//! the engine's type, and so does a UNION of literals or a query with a
-//! recursive CTE.
+//! the engine's type. A recursive CTE's anchor literal, which its query
+//! rewrite wraps in `snowmock_widen`, has its length recorded too; the CTE's
+//! own columns take the longest of the anchor's and the step's
+//! ([`crate::recursive_types`]).
 
 use std::collections::BTreeMap;
 
@@ -16,18 +18,13 @@ use datafusion::common::ScalarValue;
 use datafusion::common::metadata::FieldMetadata;
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::error::Result;
-use datafusion::logical_expr::expr::Alias;
+use datafusion::logical_expr::expr::{Alias, ScalarFunction};
 use datafusion::logical_expr::{Aggregate, Expr, LogicalPlan, Projection};
 
-use crate::sized;
+use crate::{sized, widen};
 
 /// `plan` with each projected literal's length in its field metadata.
 pub(crate) fn with_lengths(plan: LogicalPlan) -> Result<LogicalPlan> {
-    // A recursive query's columns take the anchor's fields, but later rows
-    // may grow past an anchor literal's length, so such a plan is left as is.
-    if plan.exists(|node| Ok(matches!(node, LogicalPlan::RecursiveQuery(_))))? {
-        return Ok(plan);
-    }
     plan.transform_up(|node| {
         Ok(Transformed::yes(match node {
             LogicalPlan::Projection(p) => LogicalPlan::Projection(Projection::try_new(
@@ -61,6 +58,9 @@ fn sized_literal(expr: Expr) -> Expr {
         }) => Expr::Alias(Alias {
             expr: Box::new(match *expr {
                 Expr::Literal(value, None) => tagged(value),
+                Expr::ScalarFunction(f) if f.name() == widen::NAME => {
+                    Expr::ScalarFunction(widened_literal(f))
+                }
                 other => other,
             }),
             relation,
@@ -73,6 +73,19 @@ fn sized_literal(expr: Expr) -> Expr {
         }
         other => other,
     }
+}
+
+/// `snowmock_widen(literal)` with the literal's length recorded.
+fn widened_literal(f: ScalarFunction) -> ScalarFunction {
+    let args = f
+        .args
+        .into_iter()
+        .map(|arg| match arg {
+            Expr::Literal(value, None) => tagged(value),
+            other => other,
+        })
+        .collect();
+    ScalarFunction { args, ..f }
 }
 
 /// The literal `value`, with its length in its metadata if it has one.

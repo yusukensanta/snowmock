@@ -1314,7 +1314,7 @@ mod tests {
              where length(s) < 3) select s from r",
         );
         assert_eq!(out.rows.len(), 3);
-        assert_eq!(out.columns[0].ty.to_string(), "VARCHAR(16777216)");
+        assert_eq!(out.columns[0].ty.to_string(), "VARCHAR(134217728)");
     }
 
     #[test]
@@ -2823,6 +2823,260 @@ mod tests {
         }
     }
 
+    /// A session over the table the set operation tests read, and a function
+    /// giving a query's one column as its type and nullability.
+    fn set_operation_session() -> (Service, String) {
+        let svc = service();
+        let token = login(&svc).session_token;
+        status(&svc, &token, "create database d");
+        status(
+            &svc,
+            &token,
+            "create table t (n38 number(38,0), n10_2 number(10,2), n5_0 number(5,0), \
+             nn number(5,0) not null, s varchar(5) not null)",
+        );
+        (svc, token)
+    }
+
+    /// The type and nullability of the one column `sql` returns.
+    fn one_column(svc: &Service, token: &str, sql: &str) -> (String, bool) {
+        let out = run(svc, token, sql);
+        let [c] = out.columns.as_slice() else {
+            panic!("{sql}: {:?}", out.columns)
+        };
+        (c.ty.to_string(), c.nullable)
+    }
+
+    /// Recorded on Snowflake in #165: a set operation's number column holds
+    /// every branch's type (the most digits before the point and the largest
+    /// scale, 38 digits at most, the scale kept), and is as long as the
+    /// longest branch. `INTERSECT` and `EXCEPT` type their columns the same
+    /// way; they are nullable when the left branch is.
+    #[test]
+    fn set_operations_type_numbers_as_snowflake_does() {
+        let (svc, token) = set_operation_session();
+        for (sql, expected) in [
+            ("select 1 union all select 1.5", ("NUMBER(2,1)", false)),
+            ("select 1.5 union all select 1", ("NUMBER(2,1)", false)),
+            ("select 1 x union all select 100000", ("NUMBER(6,0)", false)),
+            (
+                "select 100000 union all select 1.25",
+                ("NUMBER(8,2)", false),
+            ),
+            ("select 1 union select 1.5", ("NUMBER(2,1)", false)),
+            ("select 1 intersect select 1.5", ("NUMBER(2,1)", false)),
+            ("select 1.5 intersect select 1", ("NUMBER(2,1)", false)),
+            ("select 1 except select 1.5", ("NUMBER(2,1)", false)),
+            ("select 100000 intersect select 1", ("NUMBER(6,0)", false)),
+            ("select 1 intersect select 100000", ("NUMBER(6,0)", false)),
+            ("select 100000 except select 1", ("NUMBER(6,0)", false)),
+            (
+                "select 1 union all select 1.5 union all select 123.456",
+                ("NUMBER(6,3)", false),
+            ),
+            (
+                "select 1 from t union all select 1.5 from t",
+                ("NUMBER(2,1)", false),
+            ),
+            ("select 1 union all select null", ("NUMBER(1,0)", true)),
+            ("select null union all select 1", ("NUMBER(1,0)", true)),
+            ("select 1 union all select 1::float", ("FLOAT", false)),
+            (
+                "select 1.5::number(5,2) union all select 100",
+                ("NUMBER(5,2)", false),
+            ),
+            (
+                "select 1::number(38,0) union all select 1.5::number(38,10)",
+                ("NUMBER(38,10)", false),
+            ),
+            (
+                "select n38 from t union all select 1",
+                ("NUMBER(38,0)", true),
+            ),
+            (
+                "select n38 from t union all select 1.5",
+                ("NUMBER(38,1)", true),
+            ),
+            (
+                "select n10_2 from t union all select n5_0 from t",
+                ("NUMBER(10,2)", true),
+            ),
+            (
+                "select n5_0 from t union all select 1.5",
+                ("NUMBER(6,1)", true),
+            ),
+            (
+                "select n10_2 from t intersect select n5_0 from t",
+                ("NUMBER(10,2)", true),
+            ),
+            (
+                "select n5_0 from t intersect select n10_2 from t",
+                ("NUMBER(10,2)", true),
+            ),
+            (
+                "select n10_2 from t except select n5_0 from t",
+                ("NUMBER(10,2)", true),
+            ),
+            // Through a subquery, and under ORDER BY and LIMIT.
+            (
+                "select * from (select 1.5 a union all select 2) union all select 100000",
+                ("NUMBER(7,1)", false),
+            ),
+            (
+                "(select 1 a order by 1 limit 1) union all select 1.5",
+                ("NUMBER(2,1)", false),
+            ),
+            (
+                "select 1 x union all select 2 intersect select 3",
+                ("NUMBER(1,0)", false),
+            ),
+        ] {
+            assert_eq!(
+                one_column(&svc, &token, sql),
+                (expected.0.to_string(), expected.1),
+                "{sql}"
+            );
+        }
+    }
+
+    /// Recorded on Snowflake in #165: a set operation's column is nullable
+    /// when a branch's is; `INTERSECT` and `EXCEPT` follow the left branch.
+    /// A string column is as long as the longest branch.
+    #[test]
+    fn set_operations_type_nullability_and_strings_as_snowflake_does() {
+        let (svc, token) = set_operation_session();
+        for (sql, expected) in [
+            (
+                "select nn from t union all select nn from t",
+                ("NUMBER(5,0)", false),
+            ),
+            (
+                "select nn from t union all select n5_0 from t",
+                ("NUMBER(5,0)", true),
+            ),
+            (
+                "select n5_0 from t union all select nn from t",
+                ("NUMBER(5,0)", true),
+            ),
+            (
+                "select nn from t union all select 1",
+                ("NUMBER(5,0)", false),
+            ),
+            (
+                "select nn from t union select n5_0 from t",
+                ("NUMBER(5,0)", true),
+            ),
+            (
+                "select nn from t intersect select n5_0 from t",
+                ("NUMBER(5,0)", false),
+            ),
+            (
+                "select n5_0 from t intersect select nn from t",
+                ("NUMBER(5,0)", true),
+            ),
+            (
+                "select nn from t except select n5_0 from t",
+                ("NUMBER(5,0)", false),
+            ),
+            (
+                "select n5_0 from t except select nn from t",
+                ("NUMBER(5,0)", true),
+            ),
+            // Strings are as long as the longest branch.
+            (
+                "select 'abc' x from t union all select 'de' from t",
+                ("VARCHAR(3)", false),
+            ),
+            ("select 'abc' intersect select 'de'", ("VARCHAR(3)", false)),
+            ("select 'abc' except select 'de'", ("VARCHAR(3)", false)),
+            ("select 'abc' union all select null", ("VARCHAR(3)", true)),
+            (
+                "select s from t union all select 'abcdefgh'",
+                ("VARCHAR(8)", false),
+            ),
+        ] {
+            assert_eq!(
+                one_column(&svc, &token, sql),
+                (expected.0.to_string(), expected.1),
+                "{sql}"
+            );
+        }
+    }
+
+    /// Recorded on Snowflake in #165: a recursive CTE's column is as long as
+    /// its anchor and its recursive step, `VARCHAR(134217728)` when the step
+    /// makes a string longer than the anchor's, and nullable only when a
+    /// term's column may be NULL.
+    #[test]
+    fn recursive_ctes_have_snowflakes_lengths_and_nullability() {
+        let svc = service();
+        let token = login(&svc).session_token;
+        status(&svc, &token, "create database d");
+        status(
+            &svc,
+            &token,
+            "create table t (n5_0 number(5,0), nn number(5,0) not null, s varchar(5) not null, u varchar(7))",
+        );
+        let tys = |sql: &str| {
+            let out = run(&svc, &token, sql);
+            out.columns
+                .iter()
+                .map(|c| (c.ty.to_string(), c.nullable))
+                .collect::<Vec<_>>()
+        };
+        let cte = |anchor: &str, step: &str| {
+            format!(
+                "with recursive r as (select {anchor} union all select {step} from r where n < 3) select * from r"
+            )
+        };
+        let t = |ty: &str, nullable| (ty.to_string(), nullable);
+        for (sql, expected) in [
+            (cte("1 n", "n + 1"), vec![t("NUMBER(38,0)", false)]),
+            (
+                cte("1 n, 'a' s", "n + 1, s || 'b'"),
+                vec![t("NUMBER(38,0)", false), t("VARCHAR(134217728)", false)],
+            ),
+            (
+                cte("1 n, 'a' s", "n + 1, s"),
+                vec![t("NUMBER(38,0)", false), t("VARCHAR(1)", false)],
+            ),
+            (
+                cte("1 n, 'abc' s", "n + 1, 'zzzzzzzz'"),
+                vec![t("NUMBER(38,0)", false), t("VARCHAR(8)", false)],
+            ),
+            (
+                cte("1 n, 'abc' s", "n + 1, case when n > 1 then s end"),
+                vec![t("NUMBER(38,0)", false), t("VARCHAR(134217728)", true)],
+            ),
+            (
+                cte("1 n, 'abc' s", "n + 1, s || s"),
+                vec![t("NUMBER(38,0)", false), t("VARCHAR(134217728)", false)],
+            ),
+            (
+                cte("nn n, s from t", "n + 1, s"),
+                vec![t("NUMBER(38,0)", false), t("VARCHAR(5)", false)],
+            ),
+            (
+                cte("n5_0 n, u from t", "n + 1, u"),
+                vec![t("NUMBER(38,0)", true), t("VARCHAR(7)", true)],
+            ),
+            (
+                cte("1 n, null x", "n + 1, x"),
+                vec![t("NUMBER(38,0)", false), t("VARCHAR(0)", true)],
+            ),
+            (
+                cte("1 n, 'a' s", "n + 1, null"),
+                vec![t("NUMBER(38,0)", false), t("VARCHAR(1)", true)],
+            ),
+            (
+                cte("1 n, true b", "n + 1, b"),
+                vec![t("NUMBER(38,0)", false), t("BOOLEAN", true)],
+            ),
+        ] {
+            assert_eq!(tys(&sql), expected, "{sql}");
+        }
+    }
+
     /// A table with a column of each sized type, for the length and scale
     /// tests (the table recorded on Snowflake in #177 and #191), filled with
     /// values as long and as precise as each column allows.
@@ -3078,16 +3332,19 @@ mod tests {
     }
 
     #[test]
-    fn recursive_cte_columns_have_no_length_or_scale() {
+    fn recursive_cte_columns_hold_what_a_step_grows_to() {
         // A recursive step may grow past the anchor's length (`v || 'b'` over a
-        // `VARCHAR(5)` anchor), so the columns are unsized, as before table
-        // columns carried their declared length.
+        // `VARCHAR(5)` anchor), which makes the column as long as it can be.
+        // A length the step doesn't change stays the engine's.
         let (svc, token) = sized_table();
+        let longest = SfType::Varchar {
+            length: 134_217_728,
+        };
         for (sql, ty, values) in [
             (
                 "with recursive r (n, v) as (select 1, u from t where u = 'vwxyz' \
                  union all select n + 1, v || 'b' from r where n < 3) select v from r order by n",
-                SfType::TEXT,
+                longest,
                 vec!["vwxyz", "vwxyzb", "vwxyzbb"],
             ),
             (
@@ -3109,13 +3366,6 @@ mod tests {
             let want: Vec<_> = values.into_iter().map(|v| Value::Text(v.into())).collect();
             assert_eq!(got, want, "{sql}");
         }
-        let out = run(
-            &svc,
-            &token,
-            "with recursive r (n, v) as (select 1, t2 from t where t2 is not null \
-             union all select n + 1, '01:02:03.45678'::time(5) from r where n < 2) select v from r",
-        );
-        assert_eq!(out.columns[0].ty, SfType::Time { scale: 9 });
     }
 
     /// No value is longer, or more precise, than the type its column reports,

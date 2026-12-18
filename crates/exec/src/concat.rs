@@ -220,6 +220,25 @@ impl ScalarUDFImpl for ConcatOperator {
         })
     }
 
+    /// NULL when either operand may be, so that a column built from
+    /// `||` over `NOT NULL` ones is `NOT NULL` (#165).
+    fn return_field_from_args(
+        &self,
+        args: datafusion::logical_expr::ReturnFieldArgs,
+    ) -> Result<arrow::datatypes::FieldRef> {
+        let types: Vec<DataType> = args
+            .arg_fields
+            .iter()
+            .map(|f| f.data_type().clone())
+            .collect();
+        let nullable = args.arg_fields.iter().any(|f| f.is_nullable());
+        Ok(Arc::new(arrow::datatypes::Field::new(
+            self.name(),
+            self.return_type(&types)?,
+            nullable,
+        )))
+    }
+
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         check_length(&args.args, args.number_rows)?;
         let [l, r] = args.args.as_slice() else {

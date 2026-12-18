@@ -13,26 +13,23 @@
 //! in subqueries too; their parents rebuild theirs from them, so the types
 //! reach the result.
 //!
-//! A recursive CTE's columns have no length or scale: a recursive step may
-//! grow past the anchor's (`v || 'b'`), and the engine requires both terms'
-//! fields, metadata included, to be the same. So [`widest`] clears them from
-//! the output of both terms.
+//! The number columns of set operations ([`crate::set_numbers`]) and the
+//! lengths and nullability of recursive CTEs' columns
+//! ([`crate::recursive_types`]) are typed by the same walk.
 
 use std::sync::Arc;
 
 use datafusion::common::tree_node::{Transformed, TreeNodeRecursion};
-use datafusion::common::{Column, DFSchema, DFSchemaRef, JoinType, NullEquality};
+use datafusion::common::{DFSchema, DFSchemaRef, JoinType, NullEquality};
 use datafusion::error::Result;
 use datafusion::logical_expr::expr::{Alias, WindowFunction};
-use datafusion::logical_expr::{
-    Expr, Join, LogicalPlan, Projection, RecursiveQuery, ScalarUDF, Union, Window,
-    WindowFunctionDefinition,
-};
+use datafusion::logical_expr::{Expr, Join, LogicalPlan, Union, Window, WindowFunctionDefinition};
 
 use crate::widths::{self, Rule, Width};
+use crate::{recursive_types, set_numbers};
 
 /// `plan` with each set operation's columns, and each `LAG` and `LEAD`, as
-/// wide as its widest branch, and each recursive CTE's columns unsized.
+/// wide as its widest branch, and each recursive CTE's columns typed.
 pub(crate) fn widest(plan: LogicalPlan) -> Result<LogicalPlan> {
     // Subqueries in expressions (`IN`, `EXISTS`, scalar) are plans of their
     // own, which the plain walks don't enter.
@@ -51,17 +48,21 @@ pub(crate) fn widest(plan: LogicalPlan) -> Result<LogicalPlan> {
     let tag = Arc::new(widths::tag_function());
     plan.transform_up_with_subqueries(|node| {
         Ok(Transformed::yes(match node.recompute_schema()? {
-            LogicalPlan::Union(union) => LogicalPlan::Union(Union {
-                schema: widened(&union.schema, |i| {
-                    union
-                        .inputs
-                        .iter()
-                        .map(|p| p.schema().field(i).as_ref())
-                        .collect()
-                })?,
-                inputs: union.inputs,
-            }),
+            LogicalPlan::Union(union) => {
+                let union = set_numbers::union(union)?;
+                LogicalPlan::Union(Union {
+                    schema: widened(&union.schema, |i| {
+                        union
+                            .inputs
+                            .iter()
+                            .map(|p| p.schema().field(i).as_ref())
+                            .collect()
+                    })?,
+                    inputs: union.inputs,
+                })
+            }
             LogicalPlan::Join(join) if set_operation(&join) => {
+                let join = set_numbers::join(join)?;
                 let schema = widened(&join.schema, |i| {
                     vec![
                         join.left.schema().field(i).as_ref(),
@@ -72,12 +73,7 @@ pub(crate) fn widest(plan: LogicalPlan) -> Result<LogicalPlan> {
             }
             LogicalPlan::Window(window) => LogicalPlan::Window(window_widened(window)?),
             LogicalPlan::RecursiveQuery(query) => {
-                LogicalPlan::RecursiveQuery(RecursiveQuery::try_new(
-                    query.name,
-                    cleared(&tag, query.static_term)?,
-                    cleared(&tag, query.recursive_term)?,
-                    query.is_distinct,
-                )?)
+                LogicalPlan::RecursiveQuery(recursive_types::typed(&tag, query)?)
             }
             other => other,
         }))
@@ -103,21 +99,6 @@ fn set_operation(join: &Join) -> bool {
         && join.filter.is_none()
         && join.left.schema().fields().len() == join.right.schema().fields().len()
         && join.on.len() == join.left.schema().fields().len()
-}
-
-/// `term` with its columns' lengths and scales cleared.
-fn cleared(tag: &Arc<ScalarUDF>, term: Arc<LogicalPlan>) -> Result<Arc<LogicalPlan>> {
-    let exprs = term
-        .schema()
-        .iter()
-        .map(|(qualifier, field)| {
-            let column = Expr::Column(Column::new(qualifier.cloned(), field.name()));
-            widths::tag(tag, column, None).alias_qualified(qualifier.cloned(), field.name())
-        })
-        .collect();
-    Ok(Arc::new(LogicalPlan::Projection(Projection::try_new(
-        exprs, term,
-    )?)))
 }
 
 /// `schema` with column `i` as wide as the widest of `branches(i)`.
