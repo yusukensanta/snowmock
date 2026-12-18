@@ -3067,7 +3067,7 @@ mod tests {
         let svc = service();
         let token = login(&svc).session_token;
         // Recorded on Snowflake in #185: the same values as TRUNC, each
-        // column named as written. Their types are the engine's (#197).
+        // column named as written, typed as Snowflake does (#197).
         let out = run(
             &svc,
             &token,
@@ -3090,12 +3090,12 @@ mod tests {
         assert_eq!(
             out.rows,
             [vec![
-                n(1500, 3),
-                n(-1000, 3),
-                n(1500, 3),
-                Value::Float(1500.0),
+                n(15, 1),
+                n(-1, 0),
+                n(15, 1),
+                n(1500, 0),
                 n(1567, 3),
-                n(1500, 3),
+                n(15, 1),
             ]]
         );
     }

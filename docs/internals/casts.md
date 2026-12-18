@@ -30,6 +30,13 @@ Recorded on a trial account (#109, 2026-12-14 and 2026-12-15):
   - `CHR` fails with `100062` for a code point it can't encode.
 - `SUBSTR` reads a position of 0 as 1 and counts a negative position back from the end, characters for a string and bytes for a binary value (recorded 2026-12-16, #182): `SUBSTR('abcd', -2)` is `'cd'` and `SUBSTR('abcd', -3, 2)` is `'bc'`. A negative position that reaches before the first character gives `''` (`SUBSTR('abcd', -5)`, `SUBSTR('abcd', -5, 2)`); it is not moved to the start. A length of 0 or less gives `''`, and so does a `LEFT` or `RIGHT` count of 0 or less.
 - `TRUNCATE` is another name for `TRUNC` (recorded 2026-12-16, #185): `TRUNCATE(1.567, 1)` is `1.5`, as `TRUNC(1.567, 1)` is, and the column is named as written. An integer argument is handled as for `TRUNC`.
+- `ROUND`, `TRUNC` and `TRUNCATE` over a number type their result from the input's `NUMBER(p,s)` and the scale `k` (recorded 2026-12-16 and 2026-12-19, #197). `snowmock-exec` (`round_types.rs`) plans them as the engine's function cast to that type:
+  - A constant scale (a plain literal, `-2` and `1.0` included) of `s` or more changes nothing: `TRUNC(1.5, 40)` is `NUMBER(2,1)`.
+  - A smaller one has scale `max(k, 0)` and precision `min(38, max(p + 1, s + 1 - k))`: `TRUNC(1.567, 1)` is `1.5`, `NUMBER(5,1)`, `TRUNC(1567, -2)` is `1500`, `NUMBER(5,0)`, and `TRUNC(123.4, -5)` is `0`, `NUMBER(7,0)`. Without a scale, `k` is 0. An integer literal is `NUMBER(d,0)` for its `d` digits, so `TRUNC(5)` is `NUMBER(1,0)`.
+  - Any other scale keeps the input's scale `s`, with precision 18 for an input of up to 11 digits, else 38: a column, `1 + 1`, a cast (`1::NUMBER(10,0)`) and a fraction (`2.5`, rounded half away from zero to 3) all count, so `TRUNC(1.567, 2.5)` is `1.567`, `NUMBER(18,3)`, and `TRUNC(1.567, 1.9)` is `1.560`.
+  - A `FLOAT` input gives a `FLOAT`. A `NULL` input or scale gives a `NULL` the client sees as `VARCHAR`.
+  - A string literal is a number (`TRUNC('1.567', 1)` is `1.5`, `NUMBER(19,1)`: the string is `NUMBER(18,3)` at least, as in arithmetic); without a scale it is a `FLOAT`. One that isn't a number fails with `100038`.
+  - `ROUND` follows the same rule, an integer input included (`ROUND(1567, -2)` is `1600`, `NUMBER(5,0)`).
 - `REPEAT`, `LPAD` and `RPAD` fail with `100078` / `22000` (`String '(padded string)' is too long and would be truncated`) when their result would be longer than 134217728 characters, Snowflake's longest string (recorded 2026-12-16, #184). Characters count, not bytes: `REPEAT('é', 134217728)` works. `REPEAT` counts the string's length times the count, so `REPEAT('', 200000000)` is `''`. `LPAD` and `RPAD` count the length asked for, even with an empty pad. A row whose result is NULL doesn't fail, and neither does a query whose rows are all filtered out.
 - String and binary casts keep their length (recorded 2026-12-15):
   - `x::VARCHAR(n)` is `VARCHAR(n)`, and so are `CHAR(n)`, `STRING(n)` and `NVARCHAR(n)`. `CHAR` without a length is `CHAR(1)`.
@@ -71,7 +78,12 @@ Recorded on a trial account (#109, 2026-12-14 and 2026-12-15):
   - `ROUND` and `TRUNC` don't check the scale's range at compile time: Snowflake fails a constant scale below -38 or past 32 bits with `001040`.
   - `REPEAT`'s `100046` message shows the count, where Snowflake shows the count times the string's length.
   - `CHR` of a value it can't encode fails with `SNOWMOCK-0001`, not `100062`.
-- `TRUNC` and `TRUNCATE` results have the engine's types: the input's scale (`1.500` where Snowflake gives `1.5`, `NUMBER(5,1)`), and `FLOAT` for an integer input (`TRUNC(1567, -2)` is `1500.0`) (#197). The date and timestamp forms (`TRUNC(<date>, 'MONTH')`) fail with `SNOWMOCK-0001` (#198).
+- `ROUND`, `TRUNC` and `TRUNCATE` (#197):
+  - The date and timestamp forms (`TRUNC(<date>, 'MONTH')`) fail with `SNOWMOCK-0001` (#198).
+  - A string column or expression (not a literal) and a `FLOAT` scale (`TRUNC(1.567, 1::FLOAT)`) fail with `SNOWMOCK-0001`. Snowflake reads a string column as about `NUMBER(18,5)`.
+  - The result of a call with a constant `NOT NULL` input is nullable for `TRUNC`, as the engine's function is; Snowflake's is not.
+  - A number literal with a fraction is typed by its digits (`0.5` is `NUMBER(1,1)`), where Snowflake keeps a leading `0` (`NUMBER(2,1)`), so `TRUNC(0.5)` is `NUMBER(2,0)` here and `NUMBER(3,0)` there.
+  - A constant scale of -38 fails at run time with `100050` on Snowflake, and one below -38 at compile time with `001040`; snowmock gives 0 (see also above).
 - In the `100046` message:
   - the value is shown at the target scale (`999.5::NUMBER(3,0)` shows `1000`, where Snowflake shows `999.5`);
   - a FLOAT source is shown as an integer where Snowflake writes `1e+10`;

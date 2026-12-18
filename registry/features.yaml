@@ -1058,7 +1058,7 @@
 - { id: 'fn.reverse', kind: function, name: 'REVERSE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/reverse', level: L0, crate: null }
 - { id: 'fn.right', kind: function, name: 'RIGHT', docs: 'https://docs.snowflake.com/en/sql-reference/functions/right', level: L2, crate: snowmock-exec, internals_note: docs/internals/casts.md }
 - { id: 'fn.rlike', kind: function, name: '[ NOT ] RLIKE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/rlike', level: L0, crate: null }
-- { id: 'fn.round', kind: function, name: 'ROUND', docs: 'https://docs.snowflake.com/en/sql-reference/functions/round', level: L0, crate: null }
+- { id: 'fn.round', kind: function, name: 'ROUND', docs: 'https://docs.snowflake.com/en/sql-reference/functions/round', level: L2, crate: snowmock-exec, internals_note: docs/internals/casts.md }
 - { id: 'fn.row_number', kind: function, name: 'ROW_NUMBER', docs: 'https://docs.snowflake.com/en/sql-reference/functions/row_number', level: L0, crate: null }
 - { id: 'fn.rpad', kind: function, name: 'RPAD', docs: 'https://docs.snowflake.com/en/sql-reference/functions/rpad', level: L2, crate: snowmock-exec, internals_note: docs/internals/casts.md }
 - { id: 'fn.rtrim', kind: function, name: 'RTRIM', docs: 'https://docs.snowflake.com/en/sql-reference/functions/rtrim', level: L0, crate: null }

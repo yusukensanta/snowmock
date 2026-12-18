@@ -513,7 +513,7 @@ def test_substr_left_and_right_take_negative_arguments_like_snowflake(conn):
 
 def test_truncate_is_trunc(conn):
     # Recorded on Snowflake (#185): TRUNCATE gives TRUNC's values, named as
-    # written. The result scale is still the engine's (#197).
+    # written, typed as Snowflake does (#197).
     cur = conn.cursor()
     cur.execute(
         "select truncate(1.567, 1), trunc(1.567, 1), truncate(-1.567), truncate(1.567, 2.5)"
@@ -530,6 +530,13 @@ def test_truncate_is_trunc(conn):
         Decimal("-1"),
         Decimal("1.567"),
     )
+    # NUMBER(5,1), NUMBER(5,1), NUMBER(5,0), NUMBER(18,3)
+    assert [(d.precision, d.scale) for d in cur.description] == [
+        (5, 1),
+        (5, 1),
+        (5, 0),
+        (18, 3),
+    ]
 
 
 def test_repeat_and_pad_stop_at_the_longest_string(conn):
