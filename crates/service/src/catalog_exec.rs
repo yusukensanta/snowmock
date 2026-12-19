@@ -99,6 +99,8 @@ pub(crate) struct CatalogExec<'a> {
     pub context: &'a mut SessionContext,
     /// Session-level parameter values (set at login), by upper-case name.
     pub session_parameters: &'a std::collections::BTreeMap<String, String>,
+    /// The session's variables, for `$name` inside queries.
+    pub variables: &'a crate::variables::Variables,
     /// The statement's start time, from the service's clock. The engine's
     /// current-time functions return it too.
     pub now: Timestamp,
@@ -200,6 +202,7 @@ impl CatalogExec<'_> {
         match compiled {
             Compiled::ConstSelect(_) => Err(SfError::internal("constant SELECT sent to catalog")),
             Compiled::SetVariables(_)
+            | Compiled::SetVariablesFromQuery { .. }
             | Compiled::UnsetVariables(_)
             | Compiled::ShowVariables(_) => Err(SfError::internal(
                 "session variable statement sent to catalog",

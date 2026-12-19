@@ -39,7 +39,10 @@ use sqlparser::parser::Parser;
 pub use generic::ObjectAlter;
 pub use names::ObjName;
 pub use placeholder::Placeholder;
-pub use query::{BindLiteral, CAST_VARCHAR_LENGTH, ColumnsOf, SqlQuery, column_name, engine_expr};
+pub use query::{
+    BindLiteral, CAST_VARCHAR_LENGTH, ColumnsOf, SqlQuery, VariableRef, column_name, engine_expr,
+};
+pub use variable::count_mismatch as variable_count_mismatch;
 
 /// A context function: its value comes from the session, not the data.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -356,6 +359,14 @@ pub enum Compiled {
     },
     /// `SET name = value` and `SET (a, b) = (1, 2)`: session variables.
     SetVariables(Vec<(String, ConstExpr)>),
+    /// `SET` of a value that is not a constant (`1 + 2`, `(SELECT ...)`,
+    /// `CURRENT_DATE()`): the query's one row, one column per name.
+    SetVariablesFromQuery {
+        /// The variables, in order.
+        names: Vec<String>,
+        /// What produces their values.
+        query: SqlQuery,
+    },
     /// `UNSET name` and `UNSET (a, b)`: missing variables are ignored.
     UnsetVariables(Vec<String>),
     /// `SHOW VARIABLES [LIKE '<p>']`: the session's variables.

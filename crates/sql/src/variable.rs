@@ -1,8 +1,9 @@
 //! `SET` and `UNSET` of session variables.
 //!
 //! The value of each assignment is compiled as the item of a constant
-//! `SELECT`, so it accepts what a constant `SELECT` does (literals, context
-//! functions, binds, earlier variables) and nothing else yet.
+//! `SELECT` when it can be (literals, context functions, binds, earlier
+//! variables). Anything else (arithmetic, functions, a subquery) becomes a
+//! query the service runs and takes its one row from.
 
 use snowmock_core::{Ident, SfError, SfResult};
 use sqlparser::ast::Statement;
@@ -10,7 +11,7 @@ use sqlparser::dialect::SnowflakeDialect;
 use sqlparser::parser::Parser;
 use sqlparser::tokenizer::Token;
 
-use crate::{Compiled, ConstExpr, select};
+use crate::{Compiled, ConstExpr, SqlQuery, select};
 
 /// Compiles `SET` or `UNSET` (`verb`), given every token of the statement
 /// after the verb, whitespace included.
@@ -97,31 +98,66 @@ fn set(tokens: &[&Token]) -> SfResult<Compiled> {
     if !multiple && has_top_level_comma(value) {
         return Err(syntax("unexpected ','"));
     }
-    if let [Token::Word(w), ..] = value
-        && w.quote_style.is_none()
-        && matches!(w.value.to_ascii_uppercase().as_str(), "SELECT" | "WITH")
-    {
-        return Err(SfError::not_supported("SET from a query"));
+    if let Some(error) = (0..value.len()).find_map(|i| unsupported_literal(&value[i..])) {
+        return Err(error);
     }
     let text = value
         .iter()
         .map(|t| token_text(t))
         .collect::<Vec<_>>()
         .join(" ");
-    let exprs = values(&text)?;
-    if exprs.len() != names.len() {
-        return Err(SfError::new(
-            "002123",
-            "42601",
-            format!(
-                "SQL compilation error: Number of variables on left-hand side of assignment ({}) is not equal to the number of values on right-hand side ({}).",
-                names.len(),
-                exprs.len()
-            ),
-        ));
+    // `SET (a, b) = (SELECT 1, 2)` is the query itself; any other value is
+    // an item list (`SELECT <value>`, so `SET a = (SELECT 1)` is a scalar
+    // subquery).
+    let is_query = multiple
+        && matches!(value, [Token::Word(w), ..]
+            if w.quote_style.is_none()
+                && matches!(w.value.to_ascii_uppercase().as_str(), "SELECT" | "WITH"));
+    match values(&text, is_query)? {
+        Values::Constants(exprs) => {
+            if exprs.len() != names.len() {
+                return Err(count_mismatch(names.len(), exprs.len()));
+            }
+            Ok(Compiled::SetVariables(
+                names.into_iter().zip(exprs).collect(),
+            ))
+        }
+        Values::Query(query) => Ok(Compiled::SetVariablesFromQuery { names, query }),
     }
-    Ok(Compiled::SetVariables(
-        names.into_iter().zip(exprs).collect(),
+}
+
+/// Snowflake's error when the left-hand side names a different number of
+/// variables than the right-hand side gives values (recorded in #114).
+#[must_use]
+pub fn count_mismatch(names: usize, values: usize) -> SfError {
+    SfError::new(
+        "002123",
+        "42601",
+        format!(
+            "SQL compilation error: Number of variables on left-hand side of assignment ({names}) is not equal to the number of values on right-hand side ({values})."
+        ),
+    )
+}
+
+/// `N'..'` and `E'..'` are not literals Snowflake accepts here (recorded in
+/// #233). The tokenizer reads the prefix as a name, so look for a bare `N`
+/// or `E` before a string.
+fn unsupported_literal(tokens: &[&Token]) -> Option<SfError> {
+    let shown = match tokens {
+        [Token::NationalStringLiteral(s), ..] => format!("N '{s}'"),
+        [Token::EscapedStringLiteral(s), ..] => format!("E '{s}'"),
+        [Token::Word(w), Token::SingleQuotedString(s), ..]
+            if w.quote_style.is_none()
+                && matches!(w.value.to_ascii_uppercase().as_str(), "N" | "E") =>
+        {
+            format!("{} '{s}'", w.value.to_ascii_uppercase())
+        }
+        _ => return None,
+    };
+    Some(SfError::new(
+        "002121",
+        "42601",
+        format!("SQL compilation error:\nUnsupported data type literal '{shown}'."),
     ))
 }
 
@@ -167,9 +203,22 @@ fn token_text(token: &Token) -> String {
     }
 }
 
-/// The constant expressions of a comma-separated list.
-fn values(text: &str) -> SfResult<Vec<ConstExpr>> {
-    let sql = format!("SELECT {text}");
+/// What the right-hand side of a `SET` is.
+enum Values {
+    /// Constant expressions, one per item.
+    Constants(Vec<ConstExpr>),
+    /// A query to run for its one row.
+    Query(SqlQuery),
+}
+
+/// The values of `text`: a comma-separated list of items, or, for
+/// `is_query`, a query.
+fn values(text: &str, is_query: bool) -> SfResult<Values> {
+    let sql = if is_query {
+        text.to_string()
+    } else {
+        format!("SELECT {text}")
+    };
     let mut statements = Parser::parse_sql(&SnowflakeDialect {}, &sql).map_err(|e| {
         SfError::new(
             "001003",
@@ -181,11 +230,11 @@ fn values(text: &str) -> SfResult<Vec<ConstExpr>> {
         return Err(syntax("expected a list of values"));
     };
     match select::compile_query(&query, &sql) {
-        Ok(Compiled::ConstSelect(items)) => Ok(items.into_iter().map(|i| i.expr).collect()),
-        Ok(_) => Err(SfError::not_supported("SET from a query")),
-        Err(e) if e.code == "SNOWMOCK-0001" => Err(SfError::not_supported(
-            "SET with a value that is not a constant",
+        Ok(Compiled::ConstSelect(items)) => Ok(Values::Constants(
+            items.into_iter().map(|i| i.expr).collect(),
         )),
+        Ok(_) => Err(SfError::not_supported("SET from a query")),
+        Err(e) if e.code == "SNOWMOCK-0001" => Ok(Values::Query(SqlQuery::new(*query, &sql))),
         Err(e) => Err(e),
     }
 }
@@ -245,13 +294,43 @@ mod tests {
     }
 
     #[test]
-    fn set_from_a_query_is_not_supported_yet() {
-        for sql in ["set a = (select 1)", "set (a, b) = (select 1, 2)"] {
+    fn set_from_an_expression_or_a_query_runs_the_engine() {
+        for (sql, count) in [
+            ("set a = (select 1)", 1),
+            ("set a = 1 + 2", 1),
+            ("set a = current_date()", 1),
+            ("set a = $b + 1", 1),
+            ("set (a, b) = (select 1, 2 + 1)", 2),
+            (
+                "set (a, b) = (with t as (select 1 as x) select x, x from t)",
+                2,
+            ),
+            ("set (a, b) = (1 + 1, to_binary('abc', 'utf-8'))", 2),
+        ] {
+            match crate::compile(sql) {
+                Ok(Compiled::SetVariablesFromQuery { names, .. }) => {
+                    assert_eq!(names.len(), count, "{sql}");
+                }
+                other => panic!("{sql}: {other:?}"),
+            }
+        }
+    }
+
+    /// Recorded on Snowflake (#233): neither literal is accepted.
+    #[test]
+    fn set_rejects_national_and_escaped_strings() {
+        for sql in [
+            "set a = N'abc'",
+            "set a = E'a\\nb'",
+            "set (a, b) = (1, N'x')",
+        ] {
+            let e = crate::compile(sql).unwrap_err();
             assert_eq!(
-                crate::compile(sql).unwrap_err().code,
-                "SNOWMOCK-0001",
+                (e.code.as_str(), e.sqlstate.as_str()),
+                ("002121", "42601"),
                 "{sql}"
             );
+            assert!(e.message.contains("Unsupported data type literal"), "{sql}");
         }
     }
 

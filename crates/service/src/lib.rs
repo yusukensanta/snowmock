@@ -200,7 +200,7 @@ impl StatementKind {
             | Compiled::ShowParameters { .. }
             | Compiled::ShowVariables(_)
             | Compiled::ShowObjects { .. } => Self::Show,
-            Compiled::SetVariables(_) => Self::SetVariable,
+            Compiled::SetVariables(_) | Compiled::SetVariablesFromQuery { .. } => Self::SetVariable,
             Compiled::UnsetVariables(_) => Self::UnsetVariable,
             Compiled::DescribeTable(_) | Compiled::DescribeObject { .. } => Self::Describe,
             Compiled::EndTransaction { commit: true } => Self::Commit,
@@ -597,6 +597,29 @@ impl Service {
                     .map_err(with_id)?;
                 (out.0, out.1, None)
             }
+            Compiled::SetVariablesFromQuery { names, query } => {
+                let session = &mut *s;
+                let exec = catalog_exec::CatalogExec {
+                    store: self.catalog.as_ref(),
+                    engine: &self.engine,
+                    binds,
+                    context: &mut session.context,
+                    session_parameters: &session.parameters,
+                    variables: &session.variables,
+                    now: self.clock.now(),
+                };
+                let evaluated = exec
+                    .set_values(&query, names.len(), mode)
+                    .map_err(with_id)?;
+                if let Some(values) = evaluated {
+                    let now = self.clock.now();
+                    for (name, (value, ty)) in names.into_iter().zip(values) {
+                        variables::set(&mut session.variables, name, value, ty, now);
+                    }
+                }
+                let out = catalog_exec::Output::status("Statement executed successfully.");
+                (out.columns, out.rows, None)
+            }
             Compiled::UnsetVariables(names) => {
                 if mode == Mode::Execute {
                     for name in &names {
@@ -621,6 +644,7 @@ impl Service {
                     binds,
                     context: &mut session.context,
                     session_parameters: &session.parameters,
+                    variables: &session.variables,
                     now: self.clock.now(),
                 };
                 let out = match mode {
@@ -707,7 +731,7 @@ fn const_item(
             let text = s
                 .variables
                 .get(&name)
-                .and_then(|v| variables::text(&v.value));
+                .and_then(|v| variables::getvariable_text(&v.value));
             return Ok((
                 Value::opt_text(text),
                 SfType::Varchar {
@@ -914,10 +938,6 @@ mod tests {
         );
         let nullable: Vec<bool> = out.columns.iter().map(|c| c.nullable).collect();
         assert_eq!(nullable, [false, false, false, true, true, false]);
-        // Inside an expression a variable is not supported yet.
-        let e = svc.execute(&token, "select $a + 1").unwrap_err().error;
-        assert_eq!(e.code, "SNOWMOCK-0001");
-
         let shown = run(&svc, &token, "show variables");
         assert_eq!(shown.kind, StatementKind::Show);
         let cols: Vec<&str> = shown.columns.iter().map(|c| c.name.as_str()).collect();
@@ -960,6 +980,253 @@ mod tests {
             texts(&run(&svc, &token, "show variables"), "name"),
             ["C", "D", "E"]
         );
+    }
+
+    /// Recorded on Snowflake (#233): a variable inside an expression is its
+    /// value as a literal of the stored type.
+    #[test]
+    fn variables_work_inside_expressions() {
+        let svc = service();
+        let token = login(&svc).session_token;
+        run(&svc, &token, "set a = 1");
+        run(&svc, &token, "set s = 'hi'");
+        let out = run(
+            &svc,
+            &token,
+            "select $a + 1, $a + $a, $s || 'x', -$a, $a = 1, cast($a as varchar), getvariable('S') || '!'",
+        );
+        let names: Vec<&str> = out.columns.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "$A + 1",
+                "$A + $A",
+                "$S || 'X'",
+                "-$A",
+                "$A = 1",
+                "CAST($A AS VARCHAR)",
+                "GETVARIABLE('S') || '!'"
+            ]
+        );
+        let number = |precision| SfType::Number {
+            precision,
+            scale: 0,
+        };
+        assert_eq!(out.columns[0].ty, number(2));
+        assert_eq!(out.columns[1].ty, number(2));
+        assert_eq!(out.columns[2].ty, SfType::Varchar { length: 3 });
+        assert_eq!(out.columns[4].ty, SfType::Boolean);
+        let n = |v: i128| Value::Number {
+            unscaled: v,
+            scale: 0,
+        };
+        assert_eq!(out.rows[0][0], n(2));
+        assert_eq!(out.rows[0][1], n(2));
+        assert_eq!(out.rows[0][2], Value::Text("hix".into()));
+        assert_eq!(out.rows[0][3], n(-1));
+        assert_eq!(out.rows[0][4], Value::Boolean(true));
+        assert_eq!(out.rows[0][5], Value::Text("1".into()));
+        assert_eq!(out.rows[0][6], Value::Text("hi!".into()));
+        // A clause that is not the select list.
+        let out = run(&svc, &token, "select $a + 1 as x where $a = 1");
+        assert_eq!(out.rows, [[n(2)]]);
+        // `getvariable` matches the name exactly.
+        let out = run(&svc, &token, "select getvariable('s') || 'x'");
+        assert_eq!(out.rows[0][0], Value::Null);
+    }
+
+    #[test]
+    fn a_missing_variable_in_an_expression_points_at_the_dollar() {
+        let svc = service();
+        let token = login(&svc).session_token;
+        run(&svc, &token, "set a = 1");
+        let e = svc
+            .execute(&token, "select $a + $missing")
+            .unwrap_err()
+            .error;
+        assert_eq!((e.code.as_str(), e.sqlstate.as_str()), ("002211", "02000"));
+        assert!(e.message.contains("line 1 at position 12"), "{}", e.message);
+        assert!(e.message.contains("'$MISSING'"), "{}", e.message);
+        let e = svc
+            .describe(&token, "select $a + $missing", &BTreeMap::new())
+            .unwrap_err()
+            .error;
+        assert_eq!(e.code, "002211");
+    }
+
+    /// Recorded on Snowflake (#233).
+    #[test]
+    fn set_takes_expressions_functions_and_queries() {
+        let svc = service();
+        let token = login(&svc).session_token;
+        let n = |v: i128| Value::Number {
+            unscaled: v,
+            scale: 0,
+        };
+        run(&svc, &token, "set a = 1 + 2");
+        run(&svc, &token, "set (b, c) = (select 7, 'x')");
+        run(&svc, &token, "set d = (select 12::number(10, 2))");
+        run(&svc, &token, "set e = (select 1 where false)");
+        run(&svc, &token, "set f = 'abc'::varchar(10)");
+        let out = run(&svc, &token, "select $a, $b, $c, $d, $e, $f");
+        assert_eq!(out.rows[0][0], n(3));
+        assert_eq!(out.rows[0][1], n(7));
+        assert_eq!(out.rows[0][2], Value::Text("x".into()));
+        // Trailing zeros of the fraction are dropped: a number has the type
+        // its digits give it.
+        assert_eq!(out.rows[0][3], n(12));
+        assert_eq!(
+            out.columns[3].ty,
+            SfType::Number {
+                precision: 2,
+                scale: 0
+            }
+        );
+        assert_eq!(out.rows[0][4], Value::Null);
+        assert_eq!(out.columns[4].ty, SfType::Varchar { length: 0 });
+        assert_eq!(out.columns[5].ty, SfType::Varchar { length: 10 });
+        // Reads another variable.
+        run(&svc, &token, "set g = $a * 2");
+        assert_eq!(run(&svc, &token, "select $g").rows[0][0], n(6));
+        // Wrong number of values, and too many rows.
+        let e = svc
+            .execute(&token, "set (x, y) = (select 1)")
+            .unwrap_err()
+            .error;
+        assert_eq!(e.code, "002123");
+        let e = svc
+            .execute(&token, "set x = (select 1 union all select 2)")
+            .unwrap_err()
+            .error;
+        assert_eq!(e.code, "090150", "{}", e.message);
+        assert!(!texts(&run(&svc, &token, "show variables"), "name").contains(&"X".to_string()));
+        // Describing sets nothing.
+        svc.describe(&token, "set z = 1 + 1", &BTreeMap::new())
+            .unwrap();
+        assert!(!texts(&run(&svc, &token, "show variables"), "name").contains(&"Z".to_string()));
+    }
+
+    /// Recorded on Snowflake (#233): types and texts of date and time
+    /// variables.
+    #[test]
+    fn date_time_and_binary_variables() {
+        let svc = service();
+        let token = login(&svc).session_token;
+        for sql in [
+            "set c = '2026-12-18'::date",
+            "set d = '2020-01-02 03:04:05.123'::timestamp_ntz",
+            "set e = '414243'::binary",
+            "set g = '01:02:03'::time",
+            "set k = '2020-01-02 03:04:05 -0330'::timestamp_tz",
+            "set l = '2020-01-02 03:04:05 +0000'::timestamp_ltz",
+        ] {
+            run(&svc, &token, sql);
+        }
+        let shown = run(&svc, &token, "show variables");
+        assert_eq!(
+            texts(&shown, "type"),
+            [
+                "date",
+                "timestamp_ntz",
+                "binary",
+                "time",
+                "timestamp_tz",
+                "timestamp_ltz"
+            ]
+        );
+        assert_eq!(
+            texts(&shown, "value"),
+            [
+                "2026-12-18",
+                "2020-01-02 03:04:05.123000000Z",
+                "414243",
+                "01:02:03.000000000",
+                "2020-01-02 06:34:05.000000000Ztz=1230",
+                "2020-01-02 03:04:05.000000000Z"
+            ]
+        );
+        let out = run(
+            &svc,
+            &token,
+            "select getvariable('C'), getvariable('E'), getvariable('K')",
+        );
+        assert_eq!(texts(&out, "GETVARIABLE('E')"), ["X'414243'"]);
+        // Read back with the stored types.
+        let out = run(&svc, &token, "select $c, $d, $e, $g, $k, $l");
+        assert_eq!(
+            out.columns.iter().map(|c| c.ty).collect::<Vec<_>>(),
+            [
+                SfType::Date,
+                SfType::TimestampNtz { scale: 9 },
+                SfType::Binary { length: 67_108_864 },
+                SfType::Time { scale: 9 },
+                SfType::TimestampTz { scale: 9 },
+                SfType::TimestampLtz { scale: 9 },
+            ]
+        );
+        assert_eq!(out.rows[0][0], Value::Date(20_805));
+        // Inside an expression they keep their value and type.
+        let out = run(&svc, &token, "select $c + 1, $d = $d, $e = $e, $k, $l, $g");
+        assert_eq!(out.rows[0][0], Value::Date(20_806));
+        assert_eq!(out.rows[0][1], Value::Boolean(true));
+        assert_eq!(out.rows[0][2], Value::Boolean(true));
+        assert_eq!(
+            out.rows[0][3],
+            Value::TimestampTz {
+                nanos: 1_577_934_245_000_000_000 + 210 * 60_000_000_000,
+                offset_minutes: -210
+            }
+        );
+        assert_eq!(
+            out.rows[0][4],
+            Value::TimestampLtz(1_577_934_245_000_000_000)
+        );
+        assert_eq!(out.rows[0][5], Value::Time(3_723_000_000_000));
+    }
+
+    #[test]
+    fn variables_work_in_queries_over_tables() {
+        let svc = seeded();
+        let token = login(&svc).session_token;
+        run(
+            &svc,
+            &token,
+            "create table t (c number(10, 2), s varchar, d date)",
+        );
+        run(
+            &svc,
+            &token,
+            "insert into t values (1, 'a', null), (2, 'b', null)",
+        );
+        run(&svc, &token, "set y = 12::number(10, 2)");
+        run(&svc, &token, "set x = 'abc'");
+        run(&svc, &token, "set dd = '2026-12-18'::date");
+        let out = run(
+            &svc,
+            &token,
+            "select c + $y, s || $x, $dd from t order by c",
+        );
+        assert_eq!(texts(&out, "S || $X"), ["aabc", "babc"]);
+        assert_eq!(out.rows[0][2], Value::Date(20_805));
+        run(&svc, &token, "insert into t select $y, $x, $dd");
+        let out = run(&svc, &token, "select count(*) from t where d = $dd");
+        assert_eq!(
+            out.rows[0][0],
+            Value::Number {
+                unscaled: 1,
+                scale: 0
+            }
+        );
+        let e = svc
+            .execute(&token, "select * from t where c = $nope")
+            .unwrap_err()
+            .error;
+        assert_eq!(e.code, "002211");
+        // Describing resolves them too.
+        let d = svc
+            .describe(&token, "select c + $y from t", &BTreeMap::new())
+            .unwrap();
+        assert_eq!(d.columns.len(), 1);
     }
 
     #[test]

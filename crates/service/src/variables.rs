@@ -5,7 +5,9 @@
 use std::collections::BTreeMap;
 
 use snowmock_catalog::show::ShowFilter;
-use snowmock_core::{SfType, Timestamp, Value};
+use snowmock_core::civil;
+use snowmock_core::{SfError, SfResult, SfType, Timestamp, Value};
+use snowmock_sql::{BindLiteral, Placeholder, VariableRef};
 
 use crate::Column;
 
@@ -45,8 +47,36 @@ pub(crate) fn set(
     );
 }
 
-/// The value as text, as `SHOW VARIABLES` and `GETVARIABLE` give it; `None`
-/// for NULL.
+/// The most bytes a BINARY holds (what a stored binary variable reports as
+/// its length).
+const MAX_BINARY: u32 = 67_108_864;
+
+/// The type and value a variable keeps for a `SET` result of type `ty`.
+///
+/// A number has the type its digits give it (`12::NUMBER(10, 2)` is stored as
+/// `12`, `NUMBER(2, 0)`); a NULL is a zero-length `VARCHAR` and a binary has
+/// the largest length; every other type is the expression's.
+pub(crate) fn stored(value: Value, ty: SfType) -> (Value, SfType) {
+    match value {
+        Value::Null => (Value::Null, SfType::Varchar { length: 0 }),
+        Value::Number {
+            mut unscaled,
+            mut scale,
+        } => {
+            while scale > 0 && unscaled % 10 == 0 {
+                unscaled /= 10;
+                scale -= 1;
+            }
+            let value = Value::Number { unscaled, scale };
+            let ty = value.literal_type().unwrap_or(ty);
+            (value, ty)
+        }
+        Value::Binary(b) => (Value::Binary(b), SfType::Binary { length: MAX_BINARY }),
+        other => (other, ty),
+    }
+}
+
+/// The value as text, as `SHOW VARIABLES` gives it; `None` for NULL.
 pub(crate) fn text(value: &Value) -> Option<String> {
     Some(match value {
         Value::Null => return None,
@@ -54,10 +84,95 @@ pub(crate) fn text(value: &Value) -> Option<String> {
         Value::Boolean(b) => if *b { "TRUE" } else { "FALSE" }.to_string(),
         Value::Float(f) => f.to_string(),
         Value::Number { unscaled, scale } => number_text(*unscaled, *scale),
-        // SET only accepts the types above (literals, binds, context
-        // functions); nothing else can be stored.
-        other => format!("{other:?}"),
+        Value::Date(days) => civil::date_text(*days),
+        Value::Time(nanos) => civil::time_text(*nanos),
+        // Timestamps print the UTC instant (a wall-clock value as if in UTC)
+        // with a trailing `Z`; a TIMESTAMP_TZ adds its offset as minutes
+        // past 24 hours (`tz=1980` is +09:00).
+        Value::TimestampNtz(nanos) | Value::TimestampLtz(nanos) => {
+            format!("{}Z", civil::timestamp_text(*nanos))
+        }
+        Value::TimestampTz {
+            nanos,
+            offset_minutes,
+        } => format!(
+            "{}Ztz={}",
+            civil::timestamp_text(*nanos),
+            i32::from(*offset_minutes) + 1440
+        ),
+        Value::Binary(b) => civil::hex_text(b),
     })
+}
+
+/// The value as `GETVARIABLE` gives it: like [`text`], except that binary
+/// values read as `X'<hex>'`.
+pub(crate) fn getvariable_text(value: &Value) -> Option<String> {
+    match value {
+        Value::Binary(b) => Some(format!("X'{}'", civil::hex_text(b))),
+        other => text(other),
+    }
+}
+
+/// The literal that stands for a variable's value inside a query. Dates,
+/// times, timestamps and binary values become casts of their text, so the
+/// query sees the stored type.
+pub(crate) fn literal(v: &Variable) -> SfResult<BindLiteral> {
+    let cast = |text: String, ty: &str| BindLiteral::Cast {
+        text: Some(text),
+        ty: ty.to_string(),
+    };
+    Ok(match &v.value {
+        Value::Null => BindLiteral::Null,
+        Value::Boolean(b) => BindLiteral::Boolean(*b),
+        Value::Text(t) => BindLiteral::Text(t.clone()),
+        Value::Float(f) if f.is_finite() => BindLiteral::Number(format!("{f:?}")),
+        Value::Float(_) => return Err(SfError::not_supported("a non-finite FLOAT variable")),
+        Value::Number { unscaled, scale } => BindLiteral::Number(number_text(*unscaled, *scale)),
+        Value::Date(days) => cast(civil::date_text(*days), "DATE"),
+        Value::Time(nanos) => cast(civil::time_text(*nanos), "TIME(9)"),
+        Value::TimestampNtz(nanos) => cast(civil::timestamp_text(*nanos), "TIMESTAMP_NTZ(9)"),
+        Value::TimestampLtz(nanos) => cast(
+            format!("{} +0000", civil::timestamp_text(*nanos)),
+            "TIMESTAMP_LTZ(9)",
+        ),
+        Value::TimestampTz {
+            nanos,
+            offset_minutes,
+        } => {
+            let local = nanos + i128::from(*offset_minutes) * 60_000_000_000;
+            let sign = if *offset_minutes < 0 { '-' } else { '+' };
+            let minutes = offset_minutes.unsigned_abs();
+            cast(
+                format!(
+                    "{} {sign}{:02}:{:02}",
+                    civil::timestamp_text(local),
+                    minutes / 60,
+                    minutes % 60
+                ),
+                "TIMESTAMP_TZ(9)",
+            )
+        }
+        Value::Binary(b) => cast(civil::hex_text(b), "BINARY"),
+    })
+}
+
+/// What `$name` or `GETVARIABLE('name')` stands for inside a query.
+pub(crate) fn reference(
+    variables: &Variables,
+    reference: VariableRef<'_>,
+    at: &Placeholder,
+) -> SfResult<BindLiteral> {
+    match reference {
+        VariableRef::Dollar(name) => match variables.get(name) {
+            Some(v) => literal(v),
+            None => Err(at.missing_variable(name)),
+        },
+        // The name is matched as given: `'a'` does not find `A`.
+        VariableRef::Get(name) => Ok(BindLiteral::Cast {
+            text: variables.get(name).and_then(|v| getvariable_text(&v.value)),
+            ty: "VARCHAR(134217728)".to_string(),
+        }),
+    }
 }
 
 fn number_text(unscaled: i128, scale: u8) -> String {
