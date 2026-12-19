@@ -15,14 +15,15 @@
 //! - A `DATE` stays a `DATE`: `HOUR` and smaller parts return it unchanged. A
 //!   timestamp or `TIME` keeps its kind, and its scale is 9 whatever the
 //!   input's.
-//! - `WEEK` starts on Monday. `MILLISECOND` and `MICROSECOND` cut to 3 and 6
+//! - `WEEK` starts on the day the session's `WEEK_START` names (0 and 1
+//!   Monday, 2 Tuesday ... 7 Sunday; recorded 2026-12-19 for 0 to 7, #223).
+//!   `MILLISECOND` and `MICROSECOND` cut to 3 and 6
 //!   digits; `NANOSECOND` keeps them all.
 //! - A `TIMESTAMP_LTZ` is cut by its wall-clock time in the session zone, and
 //!   the result is the earlier instant of an hour that happens twice: the
 //!   second `01:30` of a clock-change night truncated to the hour is `01:00`
 //!   of the first pass.
 //!
-//! snowmock reads no `WEEK_START` setting: weeks always start on Monday.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -144,30 +145,31 @@ fn civil_from_days(days: i64) -> (i64, i64, i64) {
 }
 
 /// A day since the epoch cut to the start of its year, quarter, month or
-/// week (Monday); a part under a month leaves a day (a week is cut by
-/// weekday, and 1970-01-01 was a Thursday).
-fn cut_day(days: i64, part: Part) -> i64 {
+/// week; a part under a month leaves a day (a week is cut by weekday, and
+/// 1970-01-01 was a Thursday). `week_start` is the session's `WEEK_START`:
+/// 0 and 1 mean Monday, 2 to 7 the following days up to Sunday.
+fn cut_day(days: i64, part: Part, week_start: u8) -> i64 {
     let (y, m, _) = civil_from_days(days);
     match part {
         Part::Year => days_from_civil(y, 1, 1),
         Part::Quarter => days_from_civil(y, (m - 1) / 3 * 3 + 1, 1),
         Part::Month => days_from_civil(y, m, 1),
-        Part::Week => days - (days + 3).rem_euclid(7),
+        Part::Week => days - (days + 3 - i64::from(week_start.max(1) - 1)).rem_euclid(7),
         _ => days,
     }
 }
 
 /// A wall-clock time (nanoseconds since the epoch, as if in UTC) cut to `part`.
-fn cut_wall(wall: i64, part: Part) -> Option<i64> {
+fn cut_wall(wall: i64, part: Part, week_start: u8) -> Option<i64> {
     match part.step() {
-        None => cut_day(wall.div_euclid(DAY), part).checked_mul(DAY),
+        None => cut_day(wall.div_euclid(DAY), part, week_start).checked_mul(DAY),
         Some(step) => Some(wall.div_euclid(step) * step),
     }
 }
 
 /// A `DATE` (days since the epoch) cut to `part`; a part under a day leaves it.
-fn cut_days(days: i32, part: Part) -> Option<i32> {
-    i32::try_from(cut_day(i64::from(days), part)).ok()
+fn cut_days(days: i32, part: Part, week_start: u8) -> Option<i32> {
+    i32::try_from(cut_day(i64::from(days), part, week_start)).ok()
 }
 
 /// The wall-clock time of an instant, as nanoseconds since the epoch in `tz`
@@ -199,8 +201,8 @@ fn instant(wall: i64, tz: Option<&Tz>) -> Option<i64> {
 }
 
 /// A timestamp (nanoseconds since the epoch) cut to `part` in `tz`.
-fn cut_timestamp(ns: i64, part: Part, tz: Option<&Tz>) -> Option<i64> {
-    instant(cut_wall(local(ns, tz)?, part)?, tz)
+fn cut_timestamp(ns: i64, part: Part, tz: Option<&Tz>, week_start: u8) -> Option<i64> {
+    instant(cut_wall(local(ns, tz)?, part, week_start)?, tz)
 }
 
 /// A `TIME` (nanoseconds since midnight) cut to `part`, which is under a day.
@@ -245,19 +247,22 @@ pub(crate) struct Planner {
 }
 
 impl Planner {
-    /// A planner whose `TIMESTAMP_LTZ` values are cut in `time_zone`.
-    pub(crate) fn new(time_zone: &str) -> Self {
+    /// A planner whose `TIMESTAMP_LTZ` values are cut in `time_zone` and
+    /// whose weeks start as `week_start` (the session's `WEEK_START`) says.
+    pub(crate) fn new(time_zone: &str, week_start: u8) -> Self {
         Self {
-            udf: Arc::new(function(time_zone)),
+            udf: Arc::new(function(time_zone, week_start)),
         }
     }
 }
 
-/// The engine function [`Planner`] calls, for a session whose zone is `time_zone`.
-pub(crate) fn function(time_zone: &str) -> ScalarUDF {
+/// The engine function [`Planner`] calls, for a session whose zone is
+/// `time_zone` and `WEEK_START` is `week_start`.
+pub(crate) fn function(time_zone: &str, week_start: u8) -> ScalarUDF {
     ScalarUDF::from(TruncPart {
         signature: Signature::any(2, Volatility::Immutable),
         time_zone: time_zone.to_string(),
+        week_start,
     })
 }
 
@@ -320,6 +325,7 @@ impl ExprPlanner for Planner {
 struct TruncPart {
     signature: Signature,
     time_zone: String,
+    week_start: u8,
 }
 
 impl ScalarUDFImpl for TruncPart {
@@ -370,7 +376,7 @@ impl ScalarUDFImpl for TruncPart {
             DataType::Date32 => Arc::new(
                 array
                     .as_primitive::<Date32Type>()
-                    .unary_opt::<_, Date32Type>(|v| cut_days(v, part)),
+                    .unary_opt::<_, Date32Type>(|v| cut_days(v, part, self.week_start)),
             ),
             DataType::Time64(TimeUnit::Nanosecond) => Arc::new(
                 array
@@ -389,7 +395,7 @@ impl ScalarUDFImpl for TruncPart {
                 let cut = array
                     .as_primitive::<TimestampNanosecondType>()
                     .unary_opt::<_, TimestampNanosecondType>(|v| {
-                        cut_timestamp(v, part, tz.as_ref())
+                        cut_timestamp(v, part, tz.as_ref(), self.week_start)
                     })
                     .with_timezone_opt(zone.clone());
                 Arc::new(cut)
@@ -419,9 +425,14 @@ mod tests {
     }
 
     fn time(zone: &str) -> crate::StatementTime {
+        week_time(zone, 0)
+    }
+
+    fn week_time(zone: &str, week_start: u8) -> crate::StatementTime {
         crate::StatementTime {
             start: T0,
             time_zone: zone.into(),
+            week_start,
         }
     }
 
@@ -498,6 +509,41 @@ mod tests {
         ] {
             let got = run("UTC", &format!("trunc(CAST('{date}' AS DATE), '{part}')")).unwrap();
             assert_eq!(got.0, Value::Date(days(want)), "{date} {part}");
+        }
+    }
+
+    #[test]
+    fn weeks_start_on_the_day_week_start_names() {
+        // Recorded on Snowflake (#223): 2024-05-17 is a Friday, 2024-05-15 a
+        // Wednesday; 0 and 1 both mean Monday.
+        let engine = engine();
+        let sql = "SELECT trunc(CAST('2024-05-17' AS DATE), 'week')::VARCHAR, \
+            trunc(CAST('2024-05-15' AS DATE), 'wk')::VARCHAR, \
+            trunc(CAST('2024-05-17 13:14:15' AS TIMESTAMP), 'week')::VARCHAR, \
+            trunc(CAST('2024-05-17' AS DATE), 'month')::VARCHAR";
+        for (n, friday, wednesday, ts) in [
+            (0, "2024-05-13", "2024-05-13", "2024-05-13T00:00:00"),
+            (1, "2024-05-13", "2024-05-13", "2024-05-13T00:00:00"),
+            (2, "2024-05-14", "2024-05-14", "2024-05-14T00:00:00"),
+            (3, "2024-05-15", "2024-05-15", "2024-05-15T00:00:00"),
+            (4, "2024-05-16", "2024-05-09", "2024-05-16T00:00:00"),
+            (5, "2024-05-17", "2024-05-10", "2024-05-17T00:00:00"),
+            (6, "2024-05-11", "2024-05-11", "2024-05-11T00:00:00"),
+            (7, "2024-05-12", "2024-05-12", "2024-05-12T00:00:00"),
+        ] {
+            let row = &engine.query(sql, vec![], week_time("UTC", n)).unwrap().rows[0];
+            let text = |i: usize| match &row[i] {
+                Value::Text(s) => s.clone(),
+                other => panic!("{other:?}"),
+            };
+            assert_eq!(text(0), friday, "WEEK_START {n}");
+            assert_eq!(text(1), wednesday, "WEEK_START {n}");
+            assert_eq!(text(2), ts, "WEEK_START {n}");
+            assert_eq!(
+                text(3),
+                "2024-05-01",
+                "WEEK_START {n}: other parts ignore it"
+            );
         }
     }
 
@@ -708,7 +754,7 @@ mod tests {
         );
         assert_eq!(cut_time(5, Part::Day), None);
         assert_eq!(
-            cut_days(days("2024-05-17"), Part::Hour),
+            cut_days(days("2024-05-17"), Part::Hour, 0),
             Some(days("2024-05-17"))
         );
     }

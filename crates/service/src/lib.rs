@@ -90,6 +90,14 @@ pub(crate) fn time_zone(parameters: &BTreeMap<String, String>) -> String {
     snowmock_catalog::parameters::effective(parameters, "TIMEZONE").unwrap_or_default()
 }
 
+/// The effective `WEEK_START` among session-level `parameters`: 0 to 7, as
+/// the parameter rules already keep it, or the default 0.
+pub(crate) fn week_start(parameters: &BTreeMap<String, String>) -> u8 {
+    snowmock_catalog::parameters::effective(parameters, "WEEK_START")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0)
+}
+
 /// Result of a successful login.
 #[derive(Debug, Clone)]
 pub struct LoginOutcome {
@@ -3447,6 +3455,50 @@ mod tests {
                 scale: 0
             }]]
         );
+    }
+
+    #[test]
+    fn trunc_to_week_reads_the_session_week_start() {
+        // Recorded on Snowflake (#223): 2024-05-17 is a Friday.
+        let svc = service();
+        let login = |parameters: Vec<(String, String)>| {
+            svc.login(
+                &Credentials {
+                    account: None,
+                    user: Some("alice".into()),
+                },
+                &RequestedContext {
+                    parameters,
+                    ..RequestedContext::default()
+                },
+            )
+            .unwrap()
+            .session_token
+        };
+        let week = |token: &str| {
+            let out = run(
+                &svc,
+                token,
+                "select trunc(to_date('2024-05-17'), 'week')::varchar as \"d\"",
+            );
+            texts(&out, "d")
+        };
+        // Only login can set a parameter for now (`ALTER SESSION SET` is not
+        // supported), so each value is a login of its own.
+        assert_eq!(week(&login(vec![])), ["2024-05-13"]);
+        for (n, want) in [
+            ("0", "2024-05-13"),
+            ("1", "2024-05-13"),
+            ("2", "2024-05-14"),
+            ("3", "2024-05-15"),
+            ("4", "2024-05-16"),
+            ("5", "2024-05-17"),
+            ("6", "2024-05-11"),
+            ("7", "2024-05-12"),
+        ] {
+            let token = login(vec![("WEEK_START".into(), n.into())]);
+            assert_eq!(week(&token), [want], "WEEK_START {n}");
+        }
     }
 
     #[test]
