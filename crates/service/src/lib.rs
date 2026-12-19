@@ -4178,6 +4178,18 @@ mod tests {
             ("nullif(u, u)", varchar(5)),
             ("nullif(u, null)", any),
             ("nullif(null, u)", varchar(0)),
+            ("initcap(u)", varchar(15)),
+            ("initcap(s)", varchar(60)),
+            ("initcap('abc')", varchar(9)),
+            ("reverse(u)", varchar(5)),
+            ("reverse(s)", varchar(20)),
+            ("reverse('abc')", varchar(3)),
+            ("split_part(u, ',', 1)", varchar(5)),
+            ("split_part(s, ',', 2)", varchar(20)),
+            ("regexp_replace(u, 'a', 'bb')", any),
+            ("regexp_replace(s, 'a', 'b', 'i')", any),
+            ("translate(u, 'a', 'b')", any),
+            ("upper(reverse(u))", varchar(15)),
         ] {
             let sql = format!("select {expr} from t");
             let out = run(&svc, &token, &sql);
