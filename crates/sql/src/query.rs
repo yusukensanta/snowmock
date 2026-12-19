@@ -720,6 +720,27 @@ fn repeated_outputs(body: &SetExpr) -> BTreeSet<String> {
     }
 }
 
+/// The names a CTE repeats: those of its column list when it has one
+/// (`c(b, a) as (…)`; a list can repeat a name itself), otherwise those
+/// `inner` repeats. A column list on a derived table or on a reference
+/// (`d(b, a)`) doesn't count: Snowflake checks the inner names first (recorded
+/// 2026-12-19, #142).
+fn source_repeats(alias: Option<&TableAlias>, inner: BTreeSet<String>) -> BTreeSet<String> {
+    let Some(alias) = alias.filter(|a| !a.columns.is_empty()) else {
+        return inner;
+    };
+    let mut seen = BTreeSet::new();
+    let mut repeated = BTreeSet::new();
+    for column in &alias.columns {
+        let mut id = column.name.clone();
+        canon_ident(&mut id);
+        if !seen.insert(id.value.clone()) {
+            repeated.insert(id.value);
+        }
+    }
+    repeated
+}
+
 /// The column references of an expression tree, not those of the subqueries
 /// inside it: unqualified ones, and the qualifier of qualified ones.
 #[derive(Default)]
@@ -877,7 +898,7 @@ fn check_ambiguous(query: &Query) -> snowmock_core::SfResult<()> {
                 for cte in &with.cte_tables {
                     self.0.insert(
                         cte.alias.name.value.clone(),
-                        repeated_outputs(&cte.query.body),
+                        source_repeats(Some(&cte.alias), repeated_outputs(&cte.query.body)),
                     );
                 }
             }
@@ -2026,6 +2047,10 @@ mod tests {
             "select a, a from t order by a + 1",
             "select a as b, b from t order by b",
             "select a from t, (select 1 as a, 2 as a) x",
+            "with c(a, a) as (select 1, 2) select a from c",
+            "select a from (select 1 as a, 2 as a) d(b, a)",
+            "select a from (select 1 as a, 2 as a) d(x, y)",
+            "with c as (select 1 as a, 2 as a) select a from c d(b, a)",
         ] {
             let Err(err) = check(sql) else {
                 panic!("{sql} should be ambiguous");
@@ -2054,6 +2079,9 @@ mod tests {
             "select b from (select 1 as a, 2 as a, 3 as b)",
             "select t.a from t, (select 1 as a, 2 as a) x",
             "select 1 as a, 2 as b order by a",
+            "with c(b, a) as (select 1 as a, 2 as a) select a from c",
+            "select a from (select 1 as x, 2 as y) d(a, a)",
+            "select b from (select 1 as a, 2 as a) d(b, c)",
         ] {
             assert!(check(sql).is_ok(), "{sql}");
         }

@@ -107,6 +107,11 @@ def test_wildcards_may_repeat_names_but_naming_a_repeat_is_ambiguous(cur):
         assert err.value.errno == 2028, sql
         assert err.value.sqlstate == "42601", sql
     assert cur.execute("select 1 as a, 2 as a order by 1").fetchall() == [(1, 2)]
+    # A CTE's column list renames what it repeats; a derived table's doesn't.
+    assert cur.execute("with c(b, a) as (select 1 as a, 2 as a) select a from c").fetchall() == [(2,)]
+    with pytest.raises(DatabaseError) as err:
+        cur.execute("select a from (select 1 as a, 2 as a) d(b, a)")
+    assert err.value.errno == 2028
 
 
 def test_computed_columns_are_named_from_the_text(cur, connect):
