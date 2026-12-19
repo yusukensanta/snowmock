@@ -85,6 +85,35 @@ def test_results_may_repeat_a_column_name(cur):
     assert [d.name for d in cur.description] == ["A", "A"]
 
 
+def test_wildcards_may_repeat_names_but_naming_a_repeat_is_ambiguous(cur):
+    # Recorded on Snowflake (#142).
+    cur.execute("create table pairs2 (a int, b varchar(5))")
+    cur.execute("insert into pairs2 values (1, 'x')")
+    cur.execute("select *, a from pairs2")
+    assert [d.name for d in cur.description] == ["A", "B", "A"]
+    assert cur.fetchall() == [(1, "x", 1)]
+    cur.execute("select t.*, t.* from pairs2 t")
+    assert [d.name for d in cur.description] == ["A", "B", "A", "B"]
+    assert cur.fetchall() == [(1, "x", 1, "x")]
+    assert cur.execute("select * from (select *, a from pairs2)").fetchall() == [(1, "x", 1)]
+    for sql in [
+        "select a from (select 1 as a, 2 as a)",
+        "select a from (select *, a from pairs2)",
+        "with c as (select 1 as a, 2 as a) select a from c",
+        "select 1 as a, 2 as a order by a",
+    ]:
+        with pytest.raises(DatabaseError) as err:
+            cur.execute(sql)
+        assert err.value.errno == 2028, sql
+        assert err.value.sqlstate == "42601", sql
+    assert cur.execute("select 1 as a, 2 as a order by 1").fetchall() == [(1, 2)]
+    # A CTE's column list renames what it repeats; a derived table's doesn't.
+    assert cur.execute("with c(b, a) as (select 1 as a, 2 as a) select a from c").fetchall() == [(2,)]
+    with pytest.raises(DatabaseError) as err:
+        cur.execute("select a from (select 1 as a, 2 as a) d(b, a)")
+    assert err.value.errno == 2028
+
+
 def test_computed_columns_are_named_from_the_text(cur, connect):
     # Recorded on Snowflake (#149): an unaliased computed item is named after
     # its text as written, upper-cased; a column in parentheses keeps its name.

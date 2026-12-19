@@ -91,7 +91,7 @@ impl CatalogExec<'_> {
             let (_, input) = self.table_input(&name, action)?;
             inputs.push((name, input));
         }
-        let sql = query.render_with_columns(
+        let sql = query.render_checked(
             &|name| {
                 inputs
                     .iter()
@@ -104,7 +104,7 @@ impl CatalogExec<'_> {
                     .find(|(_, t)| t.name.as_slice() == full)
                     .map(|(_, t)| t.columns.iter().map(|c| c.name.clone()).collect())
             },
-        );
+        )?;
         Ok((sql, inputs.into_iter().map(|(_, t)| t).collect()))
     }
 
