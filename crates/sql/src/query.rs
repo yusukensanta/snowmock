@@ -106,6 +106,7 @@ impl VisitorMut for Normalize<'_> {
                 }
             }
         }
+        drop_plus_in_limits(query);
         alias_projection(&mut query.body, self.source.as_ref());
         ControlFlow::Continue(())
     }
@@ -494,6 +495,41 @@ fn timestamp_tz_cast(expr: &mut Expr) {
             Expr::value(sqlparser::ast::Value::Boolean(try_)),
         ],
     );
+}
+
+/// A `+` before a `LIMIT` or `OFFSET` count is dropped before [`unary_plus`]
+/// sees it: the engine needs an integer there, and `snowmock_plus` gives a
+/// `DECIMAL`. (Snowflake itself rejects such a sign with a syntax error.)
+fn drop_plus_in_limits(query: &mut Query) {
+    use sqlparser::ast::{LimitClause, UnaryOperator};
+    fn strip(expr: &mut Expr) {
+        while let Expr::UnaryOp {
+            op: UnaryOperator::Plus,
+            expr: inner,
+        } = expr
+        {
+            let inner = std::mem::replace(
+                inner.as_mut(),
+                Expr::Value(sqlparser::ast::Value::Null.into()),
+            );
+            *expr = inner;
+        }
+    }
+    match &mut query.limit_clause {
+        Some(LimitClause::LimitOffset { limit, offset, .. }) => {
+            if let Some(limit) = limit {
+                strip(limit);
+            }
+            if let Some(offset) = offset {
+                strip(&mut offset.value);
+            }
+        }
+        Some(LimitClause::OffsetCommaLimit { offset, limit }) => {
+            strip(offset);
+            strip(limit);
+        }
+        None => {}
+    }
 }
 
 /// `+x` as `snowmock_plus(x)`: the engine drops a unary plus, but Snowflake
@@ -1781,6 +1817,29 @@ mod tests {
             q.render(&qualify),
             r#"SELECT "A" AS "A", "T"."Mixed" AS "Mixed", count(*) AS "COUNT(*)", "B" + 1 AS "TOTAL" FROM "DB"."S"."T" WHERE "A" > 1 ORDER BY "A""#
         );
+    }
+
+    #[test]
+    fn unary_plus_ceil_and_floor_are_renamed_for_the_engine() {
+        let q = query(
+            "select +5, +a, ceil(a), floor(a), ceil(a, 1), ceil(a to day), \"CEIL\"(a) from t limit 1 offset +2",
+        );
+        let sql = q.render(&qualify);
+        // The names are as written; only the engine call changes.
+        for want in [
+            r#"snowmock_plus(5) AS "+5""#,
+            r#"snowmock_plus("A") AS "+A""#,
+            r#"snowmock_ceil("A") AS "CEIL(A)""#,
+            r#"snowmock_floor("A") AS "FLOOR(A)""#,
+        ] {
+            assert!(sql.contains(want), "{want} in {sql}");
+        }
+        // A scale or a date part is left for the engine to refuse; a quoted
+        // name is another function.
+        assert!(sql.contains("CEIL(\"A\", 1)"), "{sql}");
+        assert!(sql.contains("TO DAY"), "{sql}");
+        assert!(sql.contains("\"CEIL\"(\"A\")"), "{sql}");
+        assert!(sql.ends_with("LIMIT 1 OFFSET 2"), "{sql}");
     }
 
     #[test]

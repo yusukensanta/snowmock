@@ -1756,6 +1756,37 @@ mod tests {
     }
 
     #[test]
+    fn abs_sign_ceil_floor_nullability_follows_arguments() {
+        // #152 for #239's functions: NOT NULL in, NOT NULL out.
+        let svc = service();
+        let token = login(&svc).session_token;
+        for sql in [
+            "create database d",
+            "create table t (a number(5,2) not null, b number(5,2))",
+            "insert into t values (1.5, 2.5)",
+        ] {
+            run(&svc, &token, sql);
+        }
+        for f in ["abs", "sign", "ceil", "floor", "+"] {
+            let nullable = |arg: &str| {
+                let sql = if f == "+" {
+                    format!("select +{arg} from t")
+                } else {
+                    format!("select {f}({arg}) from t")
+                };
+                run(&svc, &token, &sql).columns[0].nullable
+            };
+            assert!(!nullable("a"), "{f}(a)");
+            assert!(nullable("b"), "{f}(b)");
+            assert!(!nullable("5"), "{f}(5)");
+            assert!(!nullable("-5"), "{f}(-5)");
+        }
+        // Not a rewrite of LIMIT and OFFSET counts.
+        let out = run(&svc, &token, "select a from t limit 1 offset +0");
+        assert_eq!(out.rows.len(), 1);
+    }
+
+    #[test]
     fn arithmetic_types_and_rounds_as_snowflake_does() {
         // Recorded on Snowflake (#109).
         let svc = service();

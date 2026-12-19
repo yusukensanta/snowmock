@@ -181,7 +181,8 @@ fn typed(
     Ok(Expr::Cast(Cast::new(Box::new(result), decimal(out))))
 }
 
-/// `-1`, `0` or `1` by the sign of `x`, NULL for NULL.
+/// `-1`, `0` or `1` by the sign of `x`, NULL for NULL. The result is NOT NULL
+/// when `x` is: the last comparison then becomes the `ELSE`.
 fn sign(x: &Expr, schema: &DFSchema) -> Result<Expr> {
     let zero = Expr::Cast(Cast::new(Box::new(lit(0_i64)), x.get_type(schema)?));
     let compare = |op| {
@@ -191,15 +192,17 @@ fn sign(x: &Expr, schema: &DFSchema) -> Result<Expr> {
             Box::new(zero.clone()),
         ))
     };
-    Ok(Expr::Case(Case::new(
-        None,
-        vec![
-            (Box::new(compare(Operator::Gt)), Box::new(lit(1_i64))),
-            (Box::new(compare(Operator::Lt)), Box::new(lit(-1_i64))),
-            (Box::new(compare(Operator::Eq)), Box::new(lit(0_i64))),
-        ],
-        None,
-    )))
+    let mut arms = vec![
+        (Box::new(compare(Operator::Gt)), Box::new(lit(1_i64))),
+        (Box::new(compare(Operator::Lt)), Box::new(lit(-1_i64))),
+    ];
+    let otherwise = if x.nullable(schema)? {
+        arms.push((Box::new(compare(Operator::Eq)), Box::new(lit(0_i64))));
+        None
+    } else {
+        Some(Box::new(lit(0_i64)))
+    };
+    Ok(Expr::Case(Case::new(None, arms, otherwise)))
 }
 
 /// A `FLOAT` or a string: `SIGN` and unary plus give a `FLOAT`. Anything
