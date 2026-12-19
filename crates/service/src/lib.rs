@@ -2196,6 +2196,64 @@ mod tests {
     }
 
     #[test]
+    fn round_and_trunc_over_string_columns_and_float_scales() {
+        // Recorded on Snowflake (#218, #220, 2026-12-19): a string column is
+        // about `NUMBER(18,5)`, a `FLOAT` scale gives a `FLOAT`, a constant
+        // scale of -38 fails at run time and one below it at compile time,
+        // and `TRUNC` over a constant is `NOT NULL`.
+        let (svc, token) = iff_table();
+        run(&svc, &token, "create table sv (v varchar(10))");
+        run(&svc, &token, "insert into sv values ('1.567'), ('3.25')");
+        let types = |sql: &str| -> Vec<(String, bool)> {
+            run(&svc, &token, sql)
+                .columns
+                .iter()
+                .map(|c| (c.ty.to_string(), c.nullable))
+                .collect()
+        };
+        let t = |ty: &str, nullable| (ty.to_string(), nullable);
+        assert_eq!(
+            types("select trunc(v, 1), trunc(v), round(v, 1), round(v) from sv"),
+            [
+                t("NUMBER(19,1)", true),
+                t("FLOAT", true),
+                t("NUMBER(19,1)", true),
+                t("FLOAT", true)
+            ]
+        );
+        assert_eq!(
+            types("select trunc(v, s0) from (select v, 0 s0 from sv)"),
+            [t("NUMBER(38,5)", true)]
+        );
+        assert_eq!(
+            types("select trunc(1.567, 1::float), round(1.567, 1::float), trunc(1.5, 1)"),
+            [
+                t("FLOAT", false),
+                t("FLOAT", false),
+                t("NUMBER(2,1)", false)
+            ]
+        );
+        let out = run(&svc, &token, "select trunc(v, 1) from sv order by 1");
+        assert_eq!(
+            out.rows,
+            [
+                [Value::Number {
+                    unscaled: 15,
+                    scale: 1
+                }],
+                [Value::Number {
+                    unscaled: 32,
+                    scale: 1
+                }]
+            ]
+        );
+        let code = |sql: &str| svc.execute(&token, sql).unwrap_err().error.to_string();
+        assert!(code("select trunc(1.5, -38)").starts_with("100050"));
+        assert!(code("select round(1.5, -39)").starts_with("001040"));
+        assert!(code("select trunc(s, 1) from t").starts_with("100038"));
+    }
+
+    #[test]
     fn case_number_types_follow_iff() {
         // Recorded on Snowflake for `CASE WHEN c THEN 1 ELSE 2 END` (#175); the
         // other rows apply the rules recorded for `IFF` (#150).

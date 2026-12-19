@@ -129,6 +129,26 @@ pub(crate) fn plan(
             }
         }
     }
+    // A string column or expression: Snowflake reads it as about
+    // `NUMBER(18,5)` (a `FLOAT` without a scale), recorded in #218.
+    if !matches!(args[0], Expr::Literal(..))
+        && matches!(
+            args[0].get_type(schema)?,
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+        )
+    {
+        if raw_scale.is_none() {
+            args[0] = Expr::Cast(Cast::new(Box::new(args[0].clone()), DataType::Float64));
+            return Ok(Some(Expr::ScalarFunction(ScalarFunction::new_udf(
+                func.clone(),
+                args,
+            ))));
+        }
+        args[0] = Expr::Cast(Cast::new(
+            Box::new(args[0].clone()),
+            DataType::Decimal128(18, 5),
+        ));
+    }
     let Some(Operand::Number(input)) = operand(&args[0], schema) else {
         return Ok(None);
     };

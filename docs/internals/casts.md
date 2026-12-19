@@ -99,7 +99,7 @@ Recorded on a trial account (#109, 2026-12-14 and 2026-12-15):
 - The offset forms snowmock reads after a space are `±hh:mm`, `±hhmm`, `±hh` and `Z`; only `±hh:mm` and `Z` are recorded. An ISO string with `T` and an offset glued on (`…T03:04:05-0800`) fails on Snowflake but the engine's reader may accept some forms.
 - Integer arguments (#156):
   - `ROUND(1.5, -37::INT)` fails on Snowflake with `100050` too (shows -37); the rule for a cast scale isn't known, snowmock gives a result (#251).
-  - A `FLOAT` scale of `ROUND` or `TRUNC` isn't rounded: Snowflake gives an odd float (`ROUND(1.234, 1.6::FLOAT)` is `1.2308243514...`), snowmock the engine's result (#251).
+  - A `FLOAT` scale of `ROUND` or `TRUNC` is rounded half away from zero to an integer and the result is a `FLOAT`, as on Snowflake; Snowflake's value is an odd float (`ROUND(1.234, 1.6::FLOAT)` is `1.2308243514...`), snowmock's is the rounded scale's (`1.23`) (#251).
   - A string count of `REPEAT` is typed from 18 digits in the `100046` message; Snowflake's precision rule for it isn't known beyond `'3000000000'` (36) and `'1e30'` (38).
   - `SUBSTR` of a binary value or a number fails with `SNOWMOCK-0001`, as the engine's `substr` takes only strings. Snowflake takes both.
   - `SPLIT_PART` takes any number from a column, where Snowflake fails any `NUMBER` that isn't a literal integer with `001016` (even `NUMBER(38,0)`; the rule for its type isn't known). The message's `found:` shows the constant's value, where Snowflake shows a cast or a column as written (#251).
@@ -109,8 +109,7 @@ Recorded on a trial account (#109, 2026-12-14 and 2026-12-15):
     - A `TIMESTAMP_TZ` input is not cut: the value #214 added is not accepted by other functions yet, so the call fails in the engine.
     - The messages of `002151` and `002152` name `TRUNC` for a call written `TRUNCATE`, and the `002150` message shows the expression as the engine prints it.
     - A string, a boolean, one argument or three fail with the engine's errors, not `002016`, `001044` and `000939`.
-  - A string column or expression (not a literal) fails with `SNOWMOCK-0001`. A `FLOAT` scale (`TRUNC(1.567, 1::FLOAT)`) is left to the engine, which gives a result (#251). Snowflake reads a string column as about `NUMBER(18,5)`.
-  - The result of a call with a constant `NOT NULL` input is nullable for `TRUNC`, as the engine's function is; Snowflake's is not.
+  - A string column or expression (not a literal) is read as `NUMBER(18,5)` (a `FLOAT` without a scale), recorded 2026-12-19 (#218): `TRUNC(v, 1)` is `NUMBER(19,1)`, `TRUNC(v)` a `FLOAT`, `TRUNC(v, s0)` over a non-constant scale `NUMBER(38,5)`. A value with more than 5 places is rounded to 5 before the call, a guess; one that isn't a number fails with `100038`. A `FLOAT` scale gives a `FLOAT` (`TRUNC(1.567, 1::FLOAT)`).
   - A constant scale of -38 or below fails at run time with `100050` and one below -38 written as a literal at compile time with `001040`, as on Snowflake (see above, #237, #252).
 - In the `100046` message:
   - the value is shown at the target scale (`999.5::NUMBER(3,0)` shows `1000`, where Snowflake shows `999.5`);
