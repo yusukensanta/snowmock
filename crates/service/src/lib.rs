@@ -1035,6 +1035,39 @@ mod tests {
         assert_eq!(out.rows[0][0], Value::Null);
     }
 
+    /// Backslashes and quotes in a value survive the trip into a query.
+    #[test]
+    fn variable_values_with_backslashes_and_quotes_reach_queries_intact() {
+        let svc = service();
+        let token = login(&svc).session_token;
+        for (set, expected) in [
+            ("set a = 'x\\\\y'", "x\\y"),
+            ("set a = 'a\\\\'", "a\\"),
+            ("set a = 'a\\\\''b'", "a\\'b"),
+            ("set a = 'a\\\\$$b'", "a\\$$b"),
+        ] {
+            run(&svc, &token, set);
+            let out = run(&svc, &token, "select getvariable('A') || 'z', $a || 'z'");
+            let want = Value::Text(format!("{expected}z"));
+            assert_eq!(out.rows[0][0], want, "{set}");
+            assert_eq!(out.rows[0][1], want, "{set}");
+        }
+    }
+
+    /// Recorded on Snowflake (#233): a FLOAT variable stays FLOAT in
+    /// expressions.
+    #[test]
+    fn float_variables_stay_float_inside_expressions() {
+        let svc = service();
+        let token = login(&svc).session_token;
+        run(&svc, &token, "set a = 1.5::float");
+        let out = run(&svc, &token, "select $a + 1, $a * 2, $a");
+        assert_eq!(out.columns[0].ty, SfType::Float);
+        assert_eq!(out.columns[1].ty, SfType::Float);
+        assert_eq!(out.rows[0][0], Value::Float(2.5));
+        assert_eq!(out.rows[0][1], Value::Float(3.0));
+    }
+
     #[test]
     fn a_missing_variable_in_an_expression_points_at_the_dollar() {
         let svc = service();

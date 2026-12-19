@@ -125,7 +125,8 @@ pub(crate) fn literal(v: &Variable) -> SfResult<BindLiteral> {
         Value::Null => BindLiteral::Null,
         Value::Boolean(b) => BindLiteral::Boolean(*b),
         Value::Text(t) => BindLiteral::Text(t.clone()),
-        Value::Float(f) if f.is_finite() => BindLiteral::Number(format!("{f:?}")),
+        // A plain number literal would be a NUMBER; the variable is a FLOAT.
+        Value::Float(f) if f.is_finite() => cast(format!("{f:?}"), "FLOAT"),
         Value::Float(_) => return Err(SfError::not_supported("a non-finite FLOAT variable")),
         Value::Number { unscaled, scale } => BindLiteral::Number(number_text(*unscaled, *scale)),
         Value::Date(days) => cast(civil::date_text(*days), "DATE"),

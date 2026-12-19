@@ -1313,24 +1313,44 @@ impl BindLiteral {
         Ok(Expr::value(match self {
             Self::Null => V::Null,
             Self::Number(n) => V::Number(n, false),
-            Self::Text(t) => V::SingleQuotedString(t),
+            Self::Text(t) => string_literal(t),
             Self::Boolean(b) => V::Boolean(b),
             Self::Cast { text, ty } => return cast_expr(text, &ty),
         }))
     }
 }
 
-/// `CAST(<text> AS <ty>)`, normalised like any cast in a query.
+/// A string value as a literal that prints back the same text. sqlparser
+/// prints a quoted string with only the quote doubled, and the engine's SQL
+/// reader treats a backslash as an escape, so a text with a backslash goes in
+/// dollar quotes, which have no escapes.
+fn string_literal(text: String) -> sqlparser::ast::Value {
+    use sqlparser::ast::{DollarQuotedString, Value as V};
+    if !text.contains('\\') {
+        return V::SingleQuotedString(text);
+    }
+    let mut tag = String::new();
+    while text.contains(&format!("${tag}$")) {
+        tag.push('t');
+    }
+    V::DollarQuotedString(DollarQuotedString {
+        value: text,
+        tag: (!tag.is_empty()).then_some(tag),
+    })
+}
+
+/// `CAST(<text> AS <ty>)`, normalised like any cast in a query. The text is
+/// put into the tree as a value, never re-read as SQL, so no character in it
+/// (quotes, backslashes) can change its meaning.
 fn cast_expr(text: Option<String>, ty: &str) -> snowmock_core::SfResult<Expr> {
-    let value = text.map_or_else(
-        || "NULL".to_string(),
-        |t| format!("'{}'", t.replace('\'', "''")),
-    );
-    let sql = format!("CAST({value} AS {ty})");
+    let sql = format!("CAST(NULL AS {ty})");
     let mut expr = sqlparser::parser::Parser::new(&sqlparser::dialect::SnowflakeDialect {})
         .try_with_sql(&sql)
         .and_then(|mut p| p.parse_expr())
         .map_err(|e| snowmock_core::SfError::internal(format!("{sql}: {e}")))?;
+    if let (Some(text), Expr::Cast { expr: inner, .. }) = (text, &mut expr) {
+        **inner = Expr::value(string_literal(text));
+    }
     let _ = VisitMut::visit(
         &mut expr,
         &mut Normalize {
