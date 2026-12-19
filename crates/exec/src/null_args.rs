@@ -14,6 +14,7 @@ use arrow::datatypes::{DataType, Field, FieldRef};
 use datafusion::common::Result;
 use datafusion::common::ScalarValue;
 use datafusion::common::config::ConfigOptions;
+use datafusion::error::DataFusionError;
 use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult};
 use datafusion::logical_expr::simplify::{ExprSimplifyResult, SimplifyContext};
 use datafusion::logical_expr::sort_properties::{ExprProperties, SortProperties};
@@ -22,6 +23,7 @@ use datafusion::logical_expr::{
     ScalarUDFImpl, Signature,
 };
 use datafusion::prelude::SessionContext;
+use snowmock_core::SfError;
 
 /// Functions (by name prefix) that keep the engine's nullability: they can
 /// return NULL for non-NULL input (`NULLIF`, `TRY_*`, regular-expression
@@ -55,6 +57,18 @@ fn lowered(field: FieldRef, arg_fields: &[FieldRef]) -> FieldRef {
         return field;
     }
     Arc::new(Field::clone(&field).with_nullable(false))
+}
+
+/// Functions that give NULL for a timestamp outside the calendar's range
+/// (the engine reads it with `unary_opt`). Their result is NOT NULL over
+/// NOT NULL arguments, so NULL there would break the declared field.
+const CAN_FAIL_TO_NULL: &[&str] = &["date_part", "date_bin", "date_trunc"];
+
+fn has_null(v: &ColumnarValue) -> bool {
+    match v {
+        ColumnarValue::Scalar(s) => s.is_null(),
+        ColumnarValue::Array(a) => a.null_count() > 0,
+    }
 }
 
 fn kept(name: &str) -> bool {
@@ -128,7 +142,19 @@ impl ScalarUDFImpl for NullFromArgs {
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        self.inner.invoke_with_args(args)
+        let not_null = !args.return_field.is_nullable();
+        let out = self.inner.invoke_with_args(args)?;
+        if not_null && CAN_FAIL_TO_NULL.contains(&self.name()) && has_null(&out) {
+            return Err(DataFusionError::External(Box::new(SfError::new(
+                "SNOWMOCK-0001",
+                "0A000",
+                format!(
+                    "{} can't read a timestamp this far from the epoch",
+                    self.name().to_uppercase()
+                ),
+            ))));
+        }
+        Ok(out)
     }
 
     fn should_evaluate_const(&self, args: &[&ScalarValue]) -> bool {
