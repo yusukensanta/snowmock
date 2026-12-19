@@ -11,12 +11,13 @@
 //! - `CEIL` and `FLOOR` with no scale: scale 0 and one more digit when the
 //!   input has a scale (`ceil(1.55)` is `NUMBER(4,0)` from `NUMBER(3,2)`);
 //!   this is what `ROUND` and `TRUNC` give for a scale of 0
-//!   ([`crate::round_types`]).
+//!   ([`crate::round_types`]). With a constant scale of 0 or more (#243) it
+//!   is the type `ROUND` gives for that scale.
 //!
 //! A `NULL` argument gives `NUMBER(2,0)` (`NUMBER(18,0)` for `CEIL` and
 //! `FLOOR`). A `FLOAT` stays one, and so does a string, which Snowflake
-//! converts to a `FLOAT`. `ABS`, `CEIL` and `FLOOR` over a string, and the
-//! scale argument of `CEIL` and `FLOOR`, are left to the engine.
+//! converts to a `FLOAT`. `ABS`, `CEIL` and `FLOOR` over a string, and a
+//! non-literal scale of `CEIL` and `FLOOR`, are left to the engine.
 //!
 //! `SIGN` and unary plus are not engine functions, and the engine plans
 //! `CEIL` and `FLOOR` itself, without asking [`Planner`]. The SQL rewrite
@@ -27,18 +28,18 @@
 use std::sync::Arc;
 
 use arrow::datatypes::DataType;
-use datafusion::common::{DFSchema, ScalarValue, internal_err};
+use datafusion::common::{DFSchema, ScalarValue};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::expr::{Case, ScalarFunction};
 use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawScalarExpr};
 use datafusion::logical_expr::{
     Cast, ColumnarValue, Expr, ExprSchemable, Operator, ScalarFunctionArgs, ScalarUDF,
-    ScalarUDFImpl, Signature, Volatility, lit,
+    ScalarUDFImpl, Signature, Volatility, lit, when,
 };
 use snowmock_core::SfError;
 
 use crate::arith::{Fixed, MAX_PRECISION, Operand, operand};
-use crate::round_types::{Scale, result_type as round_type};
+use crate::round_types::{Scale, result_type as round_type, scale_of};
 
 /// The engine name of unary plus.
 pub(crate) const PLUS: &str = "snowmock_plus";
@@ -72,7 +73,7 @@ impl Placeholder {
     fn new(name: &'static str) -> Self {
         Self {
             name,
-            signature: Signature::any(1, Volatility::Immutable),
+            signature: Signature::variadic_any(Volatility::Immutable),
         }
     }
 }
@@ -92,7 +93,8 @@ impl ScalarUDFImpl for Placeholder {
         if let (PLUS, Some(v)) = (self.name, args.args.into_iter().next()) {
             Ok(v)
         } else {
-            internal_err!("{} is planned away", self.name)
+            // A call the planner could not plan, such as `CEIL(x, 1.5)`.
+            datafusion::common::not_impl_err!("{} with these arguments", self.name)
         }
     }
 }
@@ -102,6 +104,7 @@ impl ScalarUDFImpl for Placeholder {
 pub(crate) struct Planner {
     ceil: Arc<ScalarUDF>,
     floor: Arc<ScalarUDF>,
+    trunc: Arc<ScalarUDF>,
 }
 
 impl Planner {
@@ -110,6 +113,7 @@ impl Planner {
         Self {
             ceil: wrap(datafusion::functions::math::ceil()),
             floor: wrap(datafusion::functions::math::floor()),
+            trunc: wrap(datafusion::functions::math::trunc()),
         }
     }
 }
@@ -124,11 +128,20 @@ impl ExprPlanner for Planner {
         if !matches!(name.as_str(), "abs" | CEIL | FLOOR | "sign" | PLUS) {
             return Ok(PlannerResult::Original(expr));
         }
+        let rounding = matches!(name.as_str(), CEIL | FLOOR);
+        // `CEIL(x, k)` and `FLOOR(x, k)` with a constant `k` of 0 or more.
+        if let (true, [arg, scale]) = (rounding, expr.args.as_slice()) {
+            return match scale_of(scale) {
+                Some(Scale::Constant(k)) if k >= 0 => {
+                    self.with_scale(name == CEIL, arg, k, schema, expr.clone())
+                }
+                _ => Ok(PlannerResult::Original(expr)),
+            };
+        }
         // Other arities are the engine's to judge.
         let [arg] = expr.args.as_slice() else {
             return Ok(PlannerResult::Original(expr));
         };
-        let rounding = matches!(name.as_str(), CEIL | FLOOR);
         let func = match name.as_str() {
             CEIL => self.ceil.clone(),
             FLOOR => self.floor.clone(),
@@ -155,6 +168,131 @@ impl ExprPlanner for Planner {
             None => other(name.as_str(), &func, expr, schema),
         }
     }
+}
+
+impl Planner {
+    /// `CEIL` or `FLOOR` of `arg` to `k` decimal places. A number is typed as
+    /// `ROUND` is ([`round_type`]); a `FLOAT` or a string gives a `FLOAT`.
+    fn with_scale(
+        &self,
+        ceil: bool,
+        arg: &Expr,
+        k: i64,
+        schema: &DFSchema,
+        expr: RawScalarExpr,
+    ) -> Result<PlannerResult<RawScalarExpr>> {
+        let func = if ceil { &self.ceil } else { &self.floor };
+        match operand(arg, schema) {
+            Some(Operand::Number(input)) => {
+                let out = round_type(input, Scale::Constant(k));
+                let wide = (input.0.max(out.0).min(MAX_PRECISION), input.1);
+                let x = Expr::Cast(Cast::new(Box::new(arg.clone()), decimal(wide)));
+                let result = if k >= i64::from(input.1) {
+                    x
+                } else {
+                    decimal_to(ceil, &self.trunc, x, wide, k)
+                };
+                Ok(PlannerResult::Planned(Expr::Cast(Cast::new(
+                    Box::new(result),
+                    decimal(out),
+                ))))
+            }
+            Some(Operand::Null) => Ok(PlannerResult::Planned(Expr::Cast(Cast::new(
+                Box::new(lit(ScalarValue::Null)),
+                decimal((18, 0)),
+            )))),
+            None => {
+                let ty = arg.get_type(schema)?;
+                let text = matches!(
+                    ty,
+                    DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+                );
+                let (Ok(places), true) = (i32::try_from(k), ty.is_floating() || text) else {
+                    return Ok(PlannerResult::Original(expr));
+                };
+                let x = Expr::Cast(Cast::new(Box::new(arg.clone()), DataType::Float64));
+                // Past the range of a double every value has no digit below
+                // the place: the value stays as it is.
+                if places > 300 {
+                    return Ok(PlannerResult::Planned(x));
+                }
+                let factor = lit(10_f64.powi(places));
+                let binary = |l: Expr, op, r: Expr| {
+                    Expr::BinaryExpr(datafusion::logical_expr::BinaryExpr::new(
+                        Box::new(l),
+                        op,
+                        Box::new(r),
+                    ))
+                };
+                let rounded =
+                    |v: Expr| Expr::ScalarFunction(ScalarFunction::new_udf(func.clone(), vec![v]));
+                let scaled = binary(x.clone(), Operator::Multiply, factor.clone());
+                let result = binary(rounded(scaled), Operator::Divide, factor.clone());
+                // The product can land a hair past a whole number
+                // (1.1 * 10 is 11.000000000000002); then the place one unit
+                // nearer x is already on the right side of it.
+                let (step, side) = if ceil {
+                    (Operator::Minus, Operator::GtEq)
+                } else {
+                    (Operator::Plus, Operator::LtEq)
+                };
+                let nearer = binary(
+                    binary(
+                        rounded(binary(x.clone(), Operator::Multiply, factor.clone())),
+                        step,
+                        lit(1_f64),
+                    ),
+                    Operator::Divide,
+                    factor,
+                );
+                Ok(PlannerResult::Planned(
+                    when(binary(nearer.clone(), side, x), nearer).otherwise(result)?,
+                ))
+            }
+        }
+    }
+}
+
+/// `x`, a `DECIMAL(wide)`, ceiled or floored to `k` places below its scale:
+/// cut towards zero, then one unit of the `k`th place away from zero when
+/// the cut value is on the wrong side of `x`.
+fn decimal_to(ceil: bool, trunc: &Arc<ScalarUDF>, x: Expr, wide: Fixed, k: i64) -> Expr {
+    let cut = Expr::Cast(Cast::new(
+        Box::new(Expr::ScalarFunction(ScalarFunction::new_udf(
+            trunc.clone(),
+            vec![x.clone(), lit(k)],
+        ))),
+        decimal(wide),
+    ));
+    let unit = 10_i128.pow(u32::from(wide.1).saturating_sub(u32::try_from(k).unwrap_or(0)));
+    let unit = lit(ScalarValue::Decimal128(
+        Some(unit),
+        wide.0,
+        i8::try_from(wide.1).unwrap_or(0),
+    ));
+    let binary = |l: Expr, op, r: Expr| {
+        Expr::BinaryExpr(datafusion::logical_expr::BinaryExpr::new(
+            Box::new(l),
+            op,
+            Box::new(r),
+        ))
+    };
+    let (test, step) = if ceil {
+        (Operator::Gt, Operator::Plus)
+    } else {
+        (Operator::Lt, Operator::Minus)
+    };
+    Expr::Case(Case::new(
+        None,
+        vec![(
+            Box::new(binary(x, test, cut.clone())),
+            Box::new(Expr::Cast(Cast::new(
+                Box::new(binary(cut.clone(), step, unit)),
+                decimal(wide),
+            ))),
+        )],
+        Some(Box::new(cut)),
+    ))
 }
 
 fn decimal((p, s): Fixed) -> DataType {

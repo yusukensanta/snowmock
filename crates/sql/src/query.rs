@@ -561,25 +561,30 @@ fn unary_plus(expr: &mut Expr) {
 
 /// `CEIL(x)` and `FLOOR(x)` as `snowmock_ceil(x)` and `snowmock_floor(x)`: the
 /// engine plans them without asking the planners that type the result as
-/// Snowflake does. A scale (`CEIL(x, 1)`) is left for the engine to refuse.
+/// Snowflake does. A scale (`CEIL(x, 1)`) is passed on as a second argument.
+/// The parser takes only a plain number there, so a negative scale or one
+/// from a column or expression is a parse error (#243).
 fn ceil_floor(expr: &mut Expr) {
     let (name, field) = match expr {
         Expr::Ceil { field, .. } => ("snowmock_ceil", field),
         Expr::Floor { field, .. } => ("snowmock_floor", field),
         _ => return,
     };
-    if !matches!(
-        field,
-        sqlparser::ast::CeilFloorKind::DateTimeField(sqlparser::ast::DateTimeField::NoDateTime)
-    ) {
-        return;
-    }
+    let scale = match field {
+        sqlparser::ast::CeilFloorKind::DateTimeField(sqlparser::ast::DateTimeField::NoDateTime) => {
+            None
+        }
+        sqlparser::ast::CeilFloorKind::Scale(value) => Some(Expr::Value(value.clone())),
+        sqlparser::ast::CeilFloorKind::DateTimeField(_) => return,
+    };
     if let Expr::Ceil { expr: inner, .. } | Expr::Floor { expr: inner, .. } = expr {
         let inner = std::mem::replace(
             inner.as_mut(),
             Expr::Value(sqlparser::ast::Value::Null.into()),
         );
-        *expr = call(name, vec![inner]);
+        let mut args = vec![inner];
+        args.extend(scale);
+        *expr = call(name, args);
     }
 }
 
@@ -2225,9 +2230,9 @@ mod tests {
         ] {
             assert!(sql.contains(want), "{want} in {sql}");
         }
-        // A scale or a date part is left for the engine to refuse; a quoted
-        // name is another function.
-        assert!(sql.contains("CEIL(\"A\", 1)"), "{sql}");
+        // A scale is passed on; a date part is left for the engine to refuse;
+        // a quoted name is another function.
+        assert!(sql.contains("snowmock_ceil(\"A\", 1)"), "{sql}");
         assert!(sql.contains("TO DAY"), "{sql}");
         assert!(sql.contains("\"CEIL\"(\"A\")"), "{sql}");
         assert!(sql.ends_with("LIMIT 1 OFFSET 2"), "{sql}");

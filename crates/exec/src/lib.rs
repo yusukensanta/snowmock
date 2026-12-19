@@ -957,6 +957,95 @@ mod tests {
         );
     }
 
+    #[test]
+    fn ceil_floor_with_a_scale_types_follow_snowflake() {
+        // Same rule as ROUND, recorded on Snowflake 2026-12-19 (#243).
+        let engine = Engine::new(PartitionStore::in_memory());
+        let x = "cast(12.34 as decimal(5,2))";
+        let cases = [
+            (format!("snowmock_ceil({x}, 1)"), "NUMBER(6,1)"),
+            (format!("snowmock_floor({x}, 1)"), "NUMBER(6,1)"),
+            (format!("snowmock_ceil({x}, 0)"), "NUMBER(6,0)"),
+            (format!("snowmock_ceil({x}, 2)"), "NUMBER(5,2)"),
+            (format!("snowmock_floor({x}, 7)"), "NUMBER(5,2)"),
+            ("snowmock_ceil(5, 1)".to_string(), "NUMBER(1,0)"),
+            ("snowmock_ceil(cast(1.5 as double), 1)".to_string(), "FLOAT"),
+        ];
+        for (expr, want) in cases {
+            let cols = engine
+                .describe(&format!("select {expr}"), vec![], T0)
+                .unwrap();
+            assert_eq!(cols[0].ty.to_string(), want, "select {expr}");
+        }
+    }
+
+    #[test]
+    fn ceil_floor_with_a_scale_values() {
+        let engine = Engine::new(PartitionStore::in_memory());
+        let res = engine
+            .query(
+                "select snowmock_ceil(1.234, 1), snowmock_ceil(-1.234, 1), snowmock_floor(1.234, 1), snowmock_floor(-1.234, 1), \
+                 snowmock_ceil(1.200, 1), snowmock_floor(-1.200, 1), snowmock_ceil(99.99, 1), snowmock_floor(-99.99, 0), \
+                 snowmock_ceil(1.234, 3), snowmock_ceil(cast(1.234 as double), 1), snowmock_floor(cast(-1.234 as double), 2), \
+                 snowmock_ceil(null, 1)",
+                vec![],
+                T0,
+            )
+            .unwrap();
+        let n = |unscaled, scale| Value::Number { unscaled, scale };
+        assert_eq!(
+            res.rows[0],
+            vec![
+                n(13, 1),
+                n(-12, 1),
+                n(12, 1),
+                n(-13, 1),
+                n(12, 1),
+                n(-12, 1),
+                n(1000, 1),
+                n(-100, 0),
+                n(1234, 3),
+                Value::Float(1.3),
+                Value::Float(-1.24),
+                Value::Null,
+            ]
+        );
+    }
+
+    #[test]
+    fn ceil_floor_of_a_float_to_a_scale_ignores_multiplication_error() {
+        let engine = Engine::new(PartitionStore::in_memory());
+        // 1.1 * 10 is 11.000000000000002 and 0.29 * 100 is 28.999999999999996.
+        let res = engine
+            .query(
+                "select snowmock_ceil(cast(1.1 as double), 1), snowmock_ceil(cast(0.7 as double), 1), \
+                 snowmock_floor(cast(0.29 as double), 2), snowmock_ceil(cast(1.15 as double), 1), \
+                 snowmock_floor(cast(-1.15 as double), 1), snowmock_ceil(cast(1.5 as double), 400)",
+                vec![],
+                T0,
+            )
+            .unwrap();
+        assert_eq!(
+            res.rows[0],
+            vec![
+                Value::Float(1.1),
+                Value::Float(0.7),
+                Value::Float(0.29),
+                Value::Float(1.2),
+                Value::Float(-1.2),
+                Value::Float(1.5),
+            ]
+        );
+        // A scale the planner cannot use is an error, not a panic.
+        for q in [
+            "select snowmock_ceil(1.234, 1.5)",
+            "select snowmock_floor(1.234, 99999999999999999999)",
+        ] {
+            let err = engine.query(q, vec![], T0).unwrap_err();
+            assert_eq!(err.code, "SNOWMOCK-0001", "{q}");
+        }
+    }
+
     /// The statement start time tests run with: 2024-03-01 12:34:56.789012 UTC.
     const T0: Timestamp = Timestamp::from_micros(1_709_296_496_789_012);
     const DAY_MICROS: i64 = 86_400 * 1_000_000;
