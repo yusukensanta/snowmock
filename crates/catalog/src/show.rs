@@ -456,6 +456,21 @@ pub const SHOW_SCHEMA_OBJECTS: &[ShowColumn] = &[
     text("owner_role_type"),
 ];
 
+/// Columns of `SHOW SCHEMA VARIABLES` (recorded in #241).
+pub const SHOW_SCHEMA_VARIABLES: &[ShowColumn] = &[
+    ltz("created_on"),
+    text("name"),
+    text("database_name"),
+    text("schema_name"),
+    text("data_type"),
+    text("value"),
+    text("default"),
+    text("is_constant"),
+    text("owner"),
+    text("comment"),
+    text("owner_role_type"),
+];
+
 /// Generic `DESCRIBE <object>` columns: one row per property.
 pub const DESCRIBE_OBJECT: &[ShowColumn] = &[text("property"), text("value")];
 
@@ -486,6 +501,11 @@ pub fn show_objects(
             "typed SHOW without output",
         ));
     }
+    if ty.name == "VARIABLE" {
+        return Ok(show_schema_variables(
+            filter.apply(objects, |o| &o.key.name),
+        ));
+    }
     let columns = match ty.scope {
         Scope::Account => SHOW_ACCOUNT_OBJECTS,
         Scope::Database => SHOW_DATABASE_OBJECTS,
@@ -512,6 +532,33 @@ pub fn show_objects(
         })
         .collect();
     Ok(ShowResult { columns, rows })
+}
+
+/// `SHOW SCHEMA VARIABLES`. snowmock stores no data type, value or default
+/// for these objects, so those columns are NULL.
+fn show_schema_variables(objects: Vec<CatalogObject>) -> ShowResult {
+    let rows = objects
+        .into_iter()
+        .map(|o| {
+            vec![
+                Value::timestamp_ltz(o.created_on),
+                Value::text(&o.key.name),
+                Value::opt_text(o.key.database.clone()),
+                Value::opt_text(o.key.schema.clone()),
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                Value::text(o.owner),
+                Value::text(o.comment.unwrap_or_default()),
+                Value::text("ROLE"),
+            ]
+        })
+        .collect();
+    ShowResult {
+        columns: SHOW_SCHEMA_VARIABLES,
+        rows,
+    }
 }
 
 /// `DESCRIBE <object>`: the type-specific output for typed objects (see
@@ -624,6 +671,14 @@ mod tests {
         ] {
             assert_matches_golden(columns, yaml);
         }
+    }
+
+    #[test]
+    fn show_schema_variables_matches_golden() {
+        assert_matches_golden(
+            SHOW_SCHEMA_VARIABLES,
+            include_str!("../../../registry/schemas/show_schema_variables.yaml"),
+        );
     }
 
     #[test]

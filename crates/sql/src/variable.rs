@@ -9,19 +9,26 @@ use snowmock_core::{Ident, SfError, SfResult};
 use sqlparser::ast::Statement;
 use sqlparser::dialect::SnowflakeDialect;
 use sqlparser::parser::Parser;
-use sqlparser::tokenizer::Token;
+use sqlparser::tokenizer::{Location, Span, Token};
 
 use crate::{Compiled, ConstExpr, SqlQuery, select};
 
 /// Compiles `SET` or `UNSET` (`verb`), given every token of the statement
 /// after the verb, whitespace included.
-pub(crate) fn compile(verb: &str, tokens: &[Token]) -> SfResult<Compiled> {
-    let tokens: Vec<&Token> = tokens
+pub(crate) fn compile(
+    verb: &str,
+    sql: &str,
+    tokens: &[Token],
+    spans: &[Span],
+) -> SfResult<Compiled> {
+    let (tokens, spans): (Vec<&Token>, Vec<Span>) = tokens
         .iter()
-        .filter(|t| !matches!(t, Token::Whitespace(_)))
-        .collect();
+        .zip(spans)
+        .filter(|(t, _)| !matches!(t, Token::Whitespace(_)))
+        .map(|(t, s)| (t, *s))
+        .unzip();
     if verb == "SET" {
-        set(&tokens)
+        set(sql, &tokens, &spans)
     } else {
         unset(&tokens)
     }
@@ -78,7 +85,7 @@ fn unset(tokens: &[&Token]) -> SfResult<Compiled> {
     }
 }
 
-fn set(tokens: &[&Token]) -> SfResult<Compiled> {
+fn set(sql: &str, tokens: &[&Token], spans: &[Span]) -> SfResult<Compiled> {
     let (names, rest) = names(tokens)?;
     let [Token::Eq, value @ ..] = rest else {
         return Err(match rest {
@@ -91,8 +98,14 @@ fn set(tokens: &[&Token]) -> SfResult<Compiled> {
     }
     // `SET (a, b) = (1, 2)`: the values sit inside one pair of parentheses.
     let multiple = tokens.first() == Some(&&Token::LParen);
+    let mut first = tokens.len() - value.len();
+    let mut end = tokens.len();
     let value = match value {
-        [Token::LParen, inner @ .., Token::RParen] if multiple && wraps(value) => inner,
+        [Token::LParen, inner @ .., Token::RParen] if multiple && wraps(value) => {
+            first += 1;
+            end -= 1;
+            inner
+        }
         _ => value,
     };
     if !multiple && has_top_level_comma(value) {
@@ -106,14 +119,25 @@ fn set(tokens: &[&Token]) -> SfResult<Compiled> {
         .map(|t| token_text(t))
         .collect::<Vec<_>>()
         .join(" ");
+    // The value as written, behind blanks that keep every line and column.
+    let positioned = match (spans.get(first), spans.get(end.wrapping_sub(1))) {
+        (Some(start), Some(last)) if first < end => {
+            padded(sql, start.start, last.end, !is_query_value(multiple, value))
+        }
+        _ => None,
+    };
     // `SET (a, b) = (SELECT 1, 2)` is the query itself; any other value is
     // an item list (`SELECT <value>`, so `SET a = (SELECT 1)` is a scalar
     // subquery).
-    let is_query = multiple
-        && matches!(value, [Token::Word(w), ..]
-            if w.quote_style.is_none()
-                && matches!(w.value.to_ascii_uppercase().as_str(), "SELECT" | "WITH"));
-    match values(&text, is_query)? {
+    let is_query = is_query_value(multiple, value);
+    let sql = positioned.unwrap_or_else(|| {
+        if is_query {
+            text
+        } else {
+            format!("SELECT {text}")
+        }
+    });
+    match values(&sql)? {
         Values::Constants(exprs) => {
             if exprs.len() != names.len() {
                 return Err(count_mismatch(names.len(), exprs.len()));
@@ -124,6 +148,54 @@ fn set(tokens: &[&Token]) -> SfResult<Compiled> {
         }
         Values::Query(query) => Ok(Compiled::SetVariablesFromQuery { names, query }),
     }
+}
+
+fn is_query_value(multiple: bool, value: &[&Token]) -> bool {
+    multiple
+        && matches!(value, [Token::Word(w), ..]
+            if w.quote_style.is_none()
+                && matches!(w.value.to_ascii_uppercase().as_str(), "SELECT" | "WITH"))
+}
+
+/// The text of `sql` from `start` to `end`, behind as many blanks as precede
+/// it, so that a line and column in the result are the same in `sql`. With
+/// `select`, the word `SELECT` stands in the first blanks; `None` when they
+/// are too few for that.
+fn padded(sql: &str, start: Location, end: Location, select: bool) -> Option<String> {
+    let mut out = String::new();
+    let (mut line, mut column) = (1u64, 1u64);
+    let mut value = String::new();
+    for c in sql.chars() {
+        let at = (line, column);
+        if at >= (end.line, end.column) {
+            break;
+        }
+        if at >= (start.line, start.column) {
+            value.push(c);
+        } else {
+            out.push(if c == '\n' { '\n' } else { ' ' });
+        }
+        if c == '\n' {
+            line += 1;
+            column = 1;
+        } else {
+            column += 1;
+        }
+    }
+    if select {
+        // `SELECT` takes six blanks of one line, with one more after it.
+        let at = out
+            .split('\n')
+            .scan(0, |offset, part| {
+                let start = *offset;
+                *offset += part.len() + 1;
+                Some((start, part.len()))
+            })
+            .find_map(|(start, len)| (len >= 7).then_some(start))?;
+        out.replace_range(at..at + 6, "SELECT");
+    }
+    out.push_str(&value);
+    Some(out)
 }
 
 /// Snowflake's error when the left-hand side names a different number of
@@ -211,15 +283,10 @@ enum Values {
     Query(SqlQuery),
 }
 
-/// The values of `text`: a comma-separated list of items, or, for
-/// `is_query`, a query.
-fn values(text: &str, is_query: bool) -> SfResult<Values> {
-    let sql = if is_query {
-        text.to_string()
-    } else {
-        format!("SELECT {text}")
-    };
-    let mut statements = Parser::parse_sql(&SnowflakeDialect {}, &sql).map_err(|e| {
+/// The values of `sql`: a `SELECT` of a comma-separated list of items, or a
+/// query.
+fn values(sql: &str) -> SfResult<Values> {
+    let mut statements = Parser::parse_sql(&SnowflakeDialect {}, sql).map_err(|e| {
         SfError::new(
             "001003",
             "42000",
@@ -229,12 +296,12 @@ fn values(text: &str, is_query: bool) -> SfResult<Values> {
     let (1, Some(Statement::Query(query))) = (statements.len(), statements.pop()) else {
         return Err(syntax("expected a list of values"));
     };
-    match select::compile_query(&query, &sql) {
+    match select::compile_query(&query, sql) {
         Ok(Compiled::ConstSelect(items)) => Ok(Values::Constants(
             items.into_iter().map(|i| i.expr).collect(),
         )),
         Ok(_) => Err(SfError::not_supported("SET from a query")),
-        Err(e) if e.code == "SNOWMOCK-0001" => Ok(Values::Query(SqlQuery::new(*query, &sql))),
+        Err(e) if e.code == "SNOWMOCK-0001" => Ok(Values::Query(SqlQuery::new(*query, sql))),
         Err(e) => Err(e),
     }
 }
@@ -274,6 +341,23 @@ mod tests {
         );
         assert_eq!(set_of("set (a) = (1)"), [("A".to_string(), one(1))]);
         assert_eq!(set_of("set a = (1)"), [("A".to_string(), one(1))]);
+    }
+
+    fn bind_position(sql: &str) -> (u64, u64) {
+        match set_of(sql).pop().unwrap().1 {
+            ConstExpr::Bind { placeholder, .. } => (placeholder.line, placeholder.position),
+            other => panic!("{sql}: {other:?}"),
+        }
+    }
+
+    /// Recorded on Snowflake (#241): positions in a `SET` value count in the
+    /// text of the `SET`, not in the `SELECT` it is compiled as.
+    #[test]
+    fn set_error_positions_count_in_the_set_text() {
+        assert_eq!(bind_position("set b = ?"), (1, 8));
+        assert_eq!(bind_position("set  b  =  ?"), (1, 11));
+        assert_eq!(bind_position("set (a, b) = (1, ?)"), (1, 17));
+        assert_eq!(bind_position("set b =\n  ?"), (2, 2));
     }
 
     /// Recorded on Snowflake (#114).

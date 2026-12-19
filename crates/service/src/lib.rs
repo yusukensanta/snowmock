@@ -878,6 +878,14 @@ mod tests {
         }
     }
 
+    fn texts_or_null(out: &QueryOutcome, column: usize) -> Option<String> {
+        match &out.rows[0][column] {
+            Value::Text(t) => Some(t.clone()),
+            Value::Null => None,
+            other => panic!("{other:?}"),
+        }
+    }
+
     fn texts(out: &QueryOutcome, column: &str) -> Vec<String> {
         let i = out.columns.iter().position(|c| c.name == column).unwrap();
         out.rows
@@ -1360,6 +1368,28 @@ mod tests {
         run(&svc, &token, "set a = 1");
         assert_eq!(run(&svc, &token, "show schema variables").rows.len(), 0);
         assert_eq!(texts(&run(&svc, &token, "show variables"), "name"), ["A"]);
+        // Recorded on Snowflake (#241): the columns are not those of SHOW VARIABLES.
+        run(&svc, &token, "create variable v comment = 'c'");
+        let shown = run(&svc, &token, "show schema variables");
+        let names: Vec<&str> = shown.columns.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "created_on",
+                "name",
+                "database_name",
+                "schema_name",
+                "data_type",
+                "value",
+                "default",
+                "is_constant",
+                "owner",
+                "comment",
+                "owner_role_type"
+            ]
+        );
+        assert_eq!(texts(&shown, "name"), ["V"]);
+        assert_eq!(texts(&shown, "comment"), ["c"]);
     }
 
     #[test]
@@ -1871,6 +1901,64 @@ mod tests {
                 "42P13".into(),
                 "Invalid argument types for function '+': (BOOLEAN, NUMBER(1,0))".into()
             )
+        );
+    }
+
+    /// Recorded on Snowflake (#241): errors in a `SET` value point into the
+    /// `SET` text.
+    #[test]
+    fn set_errors_point_into_the_set_text() {
+        let svc = service();
+        let token = login(&svc).session_token;
+        let message = |sql: &str| svc.execute(&token, sql).unwrap_err().error.message;
+        assert!(message("set b = ?").contains("error line 1 at position 8\n"));
+        assert!(message("set  b = 1 + ?").contains("error line 1 at position 13\n"));
+        assert!(message("set (a, b) = (1, ?)").contains("error line 1 at position 17\n"));
+        assert!(message("set b = $nope").contains("error line 1 at position 8\n"));
+    }
+
+    /// Recorded on Snowflake (#241): the argument is evaluated, and the
+    /// result is looked up as it is, so `'a'` does not find `A`.
+    #[test]
+    fn getvariable_takes_a_computed_argument() {
+        let svc = service();
+        let token = login(&svc).session_token;
+        for sql in [
+            "set s = 'A'",
+            "set A = 7",
+            "create database d",
+            "create table t (a int)",
+            "insert into t values (1)",
+        ] {
+            run(&svc, &token, sql);
+        }
+        let one = |sql: &str| -> Option<String> {
+            let out = run(&svc, &token, sql);
+            texts_or_null(&out, 0)
+        };
+        assert_eq!(one("select getvariable('S' || '')").as_deref(), Some("A"));
+        assert_eq!(one("select getvariable($s)").as_deref(), Some("7"));
+        assert_eq!(one("select getvariable(upper('a'))").as_deref(), Some("7"));
+        assert_eq!(one("select getvariable(lower('A'))"), None);
+        assert_eq!(one("select getvariable(null)"), None);
+        assert_eq!(one("select getvariable('nope' || '') || 'x'"), None);
+        assert_eq!(
+            one("select getvariable('S' || '') || '!' from t").as_deref(),
+            Some("A!")
+        );
+        let out = run(&svc, &token, "select getvariable('S' || '')");
+        assert_eq!(out.columns[0].name, "GETVARIABLE('S' || '')");
+        let err = svc
+            .execute(&token, "select getvariable(1)")
+            .unwrap_err()
+            .error;
+        assert_eq!(
+            (err.code.as_str(), err.sqlstate.as_str()),
+            ("001015", "22023")
+        );
+        assert!(
+            err.message
+                .contains("argument 0 to function GETVARIABLE needs to be constant")
         );
     }
 

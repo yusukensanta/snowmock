@@ -1407,6 +1407,9 @@ pub enum VariableRef<'a> {
     Dollar(&'a str),
     /// `GETVARIABLE('name')`, with the name as written.
     Get(&'a str),
+    /// `GETVARIABLE(<expression>)`, with the expression as SQL text (any
+    /// `$name` in it already replaced). The caller computes the name.
+    GetComputed(&'a str),
 }
 
 /// Replaces `$name` and `GETVARIABLE('name')` in `node` with literals from
@@ -1417,6 +1420,7 @@ fn substitute_variables<T: VisitMut>(
 ) -> snowmock_core::SfResult<()> {
     let mut failure = None;
     let _ = sqlparser::ast::visit_expressions_mut(node, |e| {
+        let mut computed = None;
         let (name, get, at) = match &*e {
             Expr::Value(v) => {
                 let sqlparser::ast::Value::Placeholder(p) = &v.value else {
@@ -1428,19 +1432,25 @@ fn substitute_variables<T: VisitMut>(
                 (name, false, Placeholder::new(p, v.span.start))
             }
             Expr::Function(f) => {
-                let Some(name) = crate::select::getvariable_literal(f) else {
-                    return ControlFlow::Continue(());
-                };
                 let at = Placeholder {
                     text: "GETVARIABLE".to_string(),
                     line: 1,
                     position: 0,
                 };
-                (name, true, at)
+                if let Some(name) = crate::select::getvariable_literal(f) {
+                    (name, true, at)
+                } else if let Some(arg) = crate::select::getvariable_computed(f) {
+                    computed = Some(arg);
+                    (String::new(), true, at)
+                } else {
+                    return ControlFlow::Continue(());
+                }
             }
             _ => return ControlFlow::Continue(()),
         };
-        let reference = if get {
+        let reference = if let Some(arg) = &computed {
+            VariableRef::GetComputed(arg)
+        } else if get {
             VariableRef::Get(&name)
         } else {
             VariableRef::Dollar(&name)
@@ -2005,7 +2015,7 @@ mod tests {
                         text: Some("2026-12-18".into()),
                         ty: "DATE".into(),
                     },
-                    VariableRef::Get(_) => BindLiteral::Cast {
+                    VariableRef::Get(_) | VariableRef::GetComputed(_) => BindLiteral::Cast {
                         text: None,
                         ty: "VARCHAR(134217728)".into(),
                     },
@@ -2022,6 +2032,32 @@ mod tests {
         assert!(sql.contains("CAST('2026-12-18' AS DATE)"), "{sql}");
         assert!(sql.contains("CAST(NULL AS VARCHAR(134217728))"), "{sql}");
         assert!(sql.contains('?') && sql.contains("$1"), "{sql}");
+    }
+
+    #[test]
+    fn getvariable_of_an_expression_is_computed_by_the_caller() {
+        let q = query("select getvariable('A' || $x), getvariable('B'), getvariable($x) from t");
+        let seen = std::cell::RefCell::new(Vec::new());
+        q.with_variables(&|r, _| {
+            seen.borrow_mut().push(format!("{r:?}"));
+            Ok(match r {
+                VariableRef::Dollar(_) => BindLiteral::Text("c".into()),
+                _ => BindLiteral::Null,
+            })
+        })
+        .unwrap();
+        // The text of a computed argument has its variables replaced; a
+        // variable that is a literal by then is looked up by name.
+        assert_eq!(
+            seen.into_inner(),
+            [
+                "Dollar(\"X\")",
+                "GetComputed(\"'A' || 'c'\")",
+                "Get(\"B\")",
+                "Dollar(\"X\")",
+                "Get(\"c\")"
+            ]
+        );
     }
 
     #[test]
