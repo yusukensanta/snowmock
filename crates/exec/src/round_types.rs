@@ -63,7 +63,7 @@ pub(crate) fn result_type((p, s): Fixed, scale: Scale) -> Fixed {
 
 /// How `scale`, as the query wrote it, counts. `None` for a `NULL` or a
 /// `FLOAT` scale, which are left to the engine.
-fn scale_of(scale: &Expr) -> Option<Scale> {
+pub(crate) fn scale_of(scale: &Expr) -> Option<Scale> {
     match scale {
         Expr::Literal(value, _) => match value {
             ScalarValue::Int8(Some(v)) => Some(Scale::Constant((*v).into())),
