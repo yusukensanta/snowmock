@@ -26,6 +26,7 @@ mod int_args;
 mod literal;
 mod now;
 mod null_args;
+mod number_funcs;
 mod plan_widths;
 mod recursive_types;
 mod round_types;
@@ -403,6 +404,7 @@ fn context(
             Arc::new(date_trunc::Planner::new(&time.time_zone)),
             Arc::new(int_args::Planner::new()),
             Arc::new(null_args::Planner::new()),
+            Arc::new(number_funcs::Planner::new()),
         ])
         .with_default_features()
         .build();
@@ -425,6 +427,7 @@ fn context(
     for f in now::functions(&time.time_zone)
         .into_iter()
         .chain(iff::functions())
+        .chain(number_funcs::functions())
         .chain(sized::functions())
         .chain(widen::functions())
         .chain([
@@ -852,6 +855,103 @@ fn shape(
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn abs_sign_ceil_floor_types_follow_snowflake() {
+        // Recorded on Snowflake (#239). A fraction under one is cast the way
+        // the SQL rewrite writes it, as `0.5` alone is an engine `(1,1)`.
+        let engine = Engine::new(PartitionStore::in_memory());
+        let half = "cast(0.5 as decimal(2,1))";
+        let cases = [
+            (format!("abs({half})"), "NUMBER(3,1)"),
+            (format!("abs(-{half})"), "NUMBER(3,1)"),
+            ("abs(12.5)".to_string(), "NUMBER(3,1)"),
+            ("abs(5)".to_string(), "NUMBER(2,0)"),
+            ("abs(-5)".to_string(), "NUMBER(2,0)"),
+            ("abs(55)".to_string(), "NUMBER(2,0)"),
+            ("abs(1.5)".to_string(), "NUMBER(3,1)"),
+            (
+                "abs(cast(5 as decimal(38,37)))".to_string(),
+                "NUMBER(38,37)",
+            ),
+            ("abs(cast(7 as decimal(3,2)))".to_string(), "NUMBER(4,2)"),
+            ("abs(cast(7 as decimal(38,0)))".to_string(), "NUMBER(38,0)"),
+            ("abs(1.5e0)".to_string(), "NUMBER(3,1)"),
+            ("abs(cast(1.5 as double))".to_string(), "FLOAT"),
+            ("abs(null)".to_string(), "NUMBER(2,0)"),
+            (format!("snowmock_plus({half})"), "NUMBER(3,1)"),
+            ("snowmock_plus(5)".to_string(), "NUMBER(2,0)"),
+            ("snowmock_plus(1.5)".to_string(), "NUMBER(3,1)"),
+            ("snowmock_plus(cast(1.5 as double))".to_string(), "FLOAT"),
+            ("snowmock_plus('3')".to_string(), "FLOAT"),
+            (format!("sign({half})"), "NUMBER(2,0)"),
+            ("sign(5)".to_string(), "NUMBER(2,0)"),
+            ("sign(-12345)".to_string(), "NUMBER(2,0)"),
+            ("sign(cast(7 as decimal(38,10)))".to_string(), "NUMBER(2,0)"),
+            ("sign(cast(1.5 as double))".to_string(), "FLOAT"),
+            ("sign('2')".to_string(), "FLOAT"),
+            ("sign(null)".to_string(), "NUMBER(2,0)"),
+            (format!("snowmock_ceil({half})"), "NUMBER(3,0)"),
+            (format!("snowmock_floor({half})"), "NUMBER(3,0)"),
+            ("snowmock_ceil(1.55)".to_string(), "NUMBER(4,0)"),
+            ("snowmock_floor(-1.55)".to_string(), "NUMBER(4,0)"),
+            ("snowmock_ceil(5)".to_string(), "NUMBER(1,0)"),
+            ("snowmock_floor(25)".to_string(), "NUMBER(2,0)"),
+            (
+                "snowmock_ceil(cast(7 as decimal(10,3)))".to_string(),
+                "NUMBER(11,0)",
+            ),
+            (
+                "snowmock_floor(cast(7 as decimal(38,10)))".to_string(),
+                "NUMBER(38,0)",
+            ),
+            ("snowmock_ceil(cast(1.5 as double))".to_string(), "FLOAT"),
+            ("snowmock_ceil(null)".to_string(), "NUMBER(18,0)"),
+            ("snowmock_floor(null)".to_string(), "NUMBER(18,0)"),
+        ];
+        for (expr, want) in cases {
+            let cols = engine
+                .describe(&format!("select {expr}"), vec![], T0)
+                .unwrap();
+            assert_eq!(cols[0].ty.to_string(), want, "select {expr}");
+        }
+    }
+
+    #[test]
+    fn abs_sign_ceil_floor_values() {
+        let engine = Engine::new(PartitionStore::in_memory());
+        let res = engine
+            .query(
+                "select abs(-12.5), abs(-5), snowmock_plus(-5), sign(-2.5), sign(0), sign(7), \
+                 sign(null), snowmock_ceil(1.55), snowmock_ceil(-1.55), snowmock_floor(1.55), snowmock_floor(-1.55), snowmock_ceil(99.5), \
+                 snowmock_floor(-99.5), sign(cast(-3.5 as double)), snowmock_ceil(7), snowmock_floor(-7)",
+                vec![],
+                T0,
+            )
+            .unwrap();
+        let n = |unscaled, scale| Value::Number { unscaled, scale };
+        assert_eq!(
+            res.rows[0],
+            vec![
+                n(125, 1),
+                n(5, 0),
+                n(-5, 0),
+                n(-1, 0),
+                n(0, 0),
+                n(1, 0),
+                Value::Null,
+                n(2, 0),
+                n(-1, 0),
+                n(1, 0),
+                n(-2, 0),
+                n(100, 0),
+                n(-100, 0),
+                Value::Float(-1.0),
+                n(7, 0),
+                n(-7, 0),
+            ]
+        );
+    }
 
     /// The statement start time tests run with: 2024-03-01 12:34:56.789012 UTC.
     const T0: Timestamp = Timestamp::from_micros(1_709_296_496_789_012);
