@@ -1,5 +1,70 @@
 # Changelog
 
+## [0.11.0](https://github.com/yusukensanta/snowmock/compare/v0.10.3...v0.11.0) (2026-12-19)
+
+
+### Features
+
+* **exec:** CURRENT_TIMESTAMP(p), LOCALTIMESTAMP, GETDATE, SYSTIMESTAMP and SYSDATE ([#148](https://github.com/yusukensanta/snowmock/issues/148)) ([3b3504f](https://github.com/yusukensanta/snowmock/commit/3b3504ffaa22d99016c1840f3640b61153c0af66))
+* **exec:** DECODE is a conditional planned as a CASE ([#193](https://github.com/yusukensanta/snowmock/issues/193)) ([#226](https://github.com/yusukensanta/snowmock/issues/226)) ([d4c8382](https://github.com/yusukensanta/snowmock/commit/d4c83826d9e0565bfba6b0964e4e0937cadf5638))
+* **exec:** FLOAT and string integer arguments, compile-time checks and remaining error codes ([#183](https://github.com/yusukensanta/snowmock/issues/183)) ([#238](https://github.com/yusukensanta/snowmock/issues/238)) ([f70210e](https://github.com/yusukensanta/snowmock/commit/f70210ea47b766b42796e21fe4b4f990426ca04c))
+* **exec:** IFF planned as CASE with Snowflake's result types ([#174](https://github.com/yusukensanta/snowmock/issues/174)) ([f8b99cd](https://github.com/yusukensanta/snowmock/commit/f8b99cd6c89bbe6921ba83da75a8a359f950a053)), closes [#150](https://github.com/yusukensanta/snowmock/issues/150)
+* **exec:** scalar function results are nullable only when an argument is ([#152](https://github.com/yusukensanta/snowmock/issues/152)) ([#234](https://github.com/yusukensanta/snowmock/issues/234)) ([4fe9fe8](https://github.com/yusukensanta/snowmock/commit/4fe9fe8b6e8bb485d0c491ad9422c791693e3dca))
+* **exec:** string functions have Snowflake's result lengths ([#227](https://github.com/yusukensanta/snowmock/issues/227)) ([f66f402](https://github.com/yusukensanta/snowmock/commit/f66f402489dc321f46df085d57b82e2d0f061f2d))
+* **exec:** TRUNC and TRUNCATE cut a date, time or timestamp to a part ([#224](https://github.com/yusukensanta/snowmock/issues/224)) ([d960453](https://github.com/yusukensanta/snowmock/commit/d960453d7f5dce3c38784001b2bfe2b2a5befce2))
+* **exec:** UNION and recursive CTE columns have Snowflake's types ([#165](https://github.com/yusukensanta/snowmock/issues/165)) ([#229](https://github.com/yusukensanta/snowmock/issues/229)) ([54e2f92](https://github.com/yusukensanta/snowmock/commit/54e2f9241babef87ff541ddec1b48555e938bcb6))
+* **service:** session variables in expressions and queries, SET from expressions and queries ([#242](https://github.com/yusukensanta/snowmock/issues/242)) ([272435d](https://github.com/yusukensanta/snowmock/commit/272435de1a3de2a82f3e80a9d3039542853cc97e))
+* **service:** session variables with SET, UNSET, SHOW VARIABLES and $name ([#232](https://github.com/yusukensanta/snowmock/issues/232)) ([e3382f1](https://github.com/yusukensanta/snowmock/commit/e3382f177f21f5582ecb88d148145ce587cb15de))
+* **sql:** repeated result names are ambiguous to reference; wildcards may repeat them ([#235](https://github.com/yusukensanta/snowmock/issues/235)) ([0666a12](https://github.com/yusukensanta/snowmock/commit/0666a12c2124c26837747e6247d80593eee7551e))
+* **sql:** support * RENAME and t.* RENAME over a plain table ([#208](https://github.com/yusukensanta/snowmock/issues/208)) ([655af81](https://github.com/yusukensanta/snowmock/commit/655af81b3c648e986038b3a82d8102b354d75eaf))
+
+
+### Bug Fixes
+
+* **catalog:** error codes recorded from Snowflake for invalid values ([#131](https://github.com/yusukensanta/snowmock/issues/131)) ([5eeb147](https://github.com/yusukensanta/snowmock/commit/5eeb147569b8053b53bec0a96ce037e05522e9a7))
+* **catalog:** parameter rules shared by DDL and login ([#135](https://github.com/yusukensanta/snowmock/issues/135)) ([5729086](https://github.com/yusukensanta/snowmock/commit/5729086a84ad9a52fb116a35d90992ee6560ea10))
+* **catalog:** SHOW EVENT ROUTING TABLES rejects STARTS WITH and LIMIT ([#209](https://github.com/yusukensanta/snowmock/issues/209)) ([89398dd](https://github.com/yusukensanta/snowmock/commit/89398dda640e7f1fe295b7784469d8309f0ee445)), closes [#132](https://github.com/yusukensanta/snowmock/issues/132)
+* **exec:** `||` and CONCAT fail past Snowflake's longest string ([#206](https://github.com/yusukensanta/snowmock/issues/206)) ([f9af7f9](https://github.com/yusukensanta/snowmock/commit/f9af7f938c2b9f9dda3af023990dddcb2c82d9f1)), closes [#202](https://github.com/yusukensanta/snowmock/issues/202)
+* **exec:** accept TRUNCATE as TRUNC ([#199](https://github.com/yusukensanta/snowmock/issues/199)) ([2ef8418](https://github.com/yusukensanta/snowmock/commit/2ef8418b7df8d590797db871485a4634766b9f7b)), closes [#185](https://github.com/yusukensanta/snowmock/issues/185)
+* **exec:** arithmetic converts string literals and rejects booleans as Snowflake does ([#215](https://github.com/yusukensanta/snowmock/issues/215)) ([8026314](https://github.com/yusukensanta/snowmock/commit/80263143e921252830c7fff9f549a61341e8613a))
+* **exec:** CASE number branches take the same result type as IFF ([#175](https://github.com/yusukensanta/snowmock/issues/175)) ([#216](https://github.com/yusukensanta/snowmock/issues/216)) ([9eea924](https://github.com/yusukensanta/snowmock/commit/9eea924d658a1af8c0e31c0f326abf3faf80291c))
+* **exec:** casts to NUMBER, INT and FLOAT round and fail as Snowflake does ([#157](https://github.com/yusukensanta/snowmock/issues/157)) ([92e0060](https://github.com/yusukensanta/snowmock/commit/92e00601aef834f5ec4a5420f7c26c622c46dc03))
+* **exec:** casts to TIME take the target's scale ([#190](https://github.com/yusukensanta/snowmock/issues/190)) ([ac85e06](https://github.com/yusukensanta/snowmock/commit/ac85e06ade21da595b770e082698eb7c0721d93a)), closes [#187](https://github.com/yusukensanta/snowmock/issues/187)
+* **exec:** casts to TIMESTAMP_NTZ(n) and TIMESTAMP_LTZ(n) take their scale ([#162](https://github.com/yusukensanta/snowmock/issues/162)) ([#213](https://github.com/yusukensanta/snowmock/issues/213)) ([89eb5d2](https://github.com/yusukensanta/snowmock/commit/89eb5d20f85cde59a4063bc1b82900a75091c65a))
+* **exec:** casts to TIMESTAMP_TZ keep the offset and take their scale ([#214](https://github.com/yusukensanta/snowmock/issues/214)) ([#222](https://github.com/yusukensanta/snowmock/issues/222)) ([7d6de60](https://github.com/yusukensanta/snowmock/commit/7d6de60f11e90eff2f0547103fd61071f58f6683))
+* **exec:** CURRENT_DATE in the session time zone ([#189](https://github.com/yusukensanta/snowmock/issues/189)) ([3f10ba2](https://github.com/yusukensanta/snowmock/commit/3f10ba2ab7a48f7f0509796430ddaf236e7f9657)), closes [#186](https://github.com/yusukensanta/snowmock/issues/186)
+* **exec:** CURRENT_TIME and LOCALTIME in the session time zone ([#181](https://github.com/yusukensanta/snowmock/issues/181)) ([fccb732](https://github.com/yusukensanta/snowmock/commit/fccb73254d6631921b77190aeebe8d2f30a9108b)), closes [#147](https://github.com/yusukensanta/snowmock/issues/147)
+* **exec:** current-time functions use snowmock's clock ([#178](https://github.com/yusukensanta/snowmock/issues/178)) ([c85523e](https://github.com/yusukensanta/snowmock/commit/c85523e6ce83e51a5f855e15187586e456e197fc)), closes [#140](https://github.com/yusukensanta/snowmock/issues/140)
+* **exec:** LAG and LEAD accept a default that is not a literal ([#210](https://github.com/yusukensanta/snowmock/issues/210)) ([d204987](https://github.com/yusukensanta/snowmock/commit/d2049876fed5bb7bc3d93c62eda46b6cea993c18))
+* **exec:** lengths and scales across set operations and conditional expressions ([#195](https://github.com/yusukensanta/snowmock/issues/195)) ([d51d188](https://github.com/yusukensanta/snowmock/commit/d51d1888347c62ff6b19da1a2942d712c8188dfb))
+* **exec:** number cast overflow fails with 100046 ([#176](https://github.com/yusukensanta/snowmock/issues/176)) ([#211](https://github.com/yusukensanta/snowmock/issues/211)) ([3078e3f](https://github.com/yusukensanta/snowmock/commit/3078e3f5f7f263f0008b8e6fd911abee4189b043))
+* **exec:** number literals and arithmetic typed and rounded as Snowflake does ([#161](https://github.com/yusukensanta/snowmock/issues/161)) ([c037928](https://github.com/yusukensanta/snowmock/commit/c037928e4c0fb21bc8b62cc929aac61b1ef12608)), closes [#109](https://github.com/yusukensanta/snowmock/issues/109)
+* **exec:** NUMBER values as integer arguments of string and math functions ([#179](https://github.com/yusukensanta/snowmock/issues/179)) ([a6edc1a](https://github.com/yusukensanta/snowmock/commit/a6edc1ace75b9b4817668e5d68a78e8d2eedfc5a)), closes [#156](https://github.com/yusukensanta/snowmock/issues/156)
+* **exec:** read partitions written before ADD COLUMN by column id ([#155](https://github.com/yusukensanta/snowmock/issues/155)) ([8cfffa4](https://github.com/yusukensanta/snowmock/commit/8cfffa4adfb291dea3a28ba11e767d70a5912658)), closes [#153](https://github.com/yusukensanta/snowmock/issues/153)
+* **exec:** recursive CTEs widen number columns to NUMBER(38,s) ([#166](https://github.com/yusukensanta/snowmock/issues/166)) ([57d975d](https://github.com/yusukensanta/snowmock/commit/57d975d13c8ce85b05adde26f5447f94a072ebfc))
+* **exec:** REPEAT, LPAD and RPAD stop at Snowflake's longest string ([#203](https://github.com/yusukensanta/snowmock/issues/203)) ([25d2e50](https://github.com/yusukensanta/snowmock/commit/25d2e50bd2adeece26ac3aaa2d04e95fbdf40782))
+* **exec:** report result nullability from NOT NULL columns ([#154](https://github.com/yusukensanta/snowmock/issues/154)) ([3edab74](https://github.com/yusukensanta/snowmock/commit/3edab744fc76afee363a5d2bf0edf5e5a7ac85f5)), closes [#109](https://github.com/yusukensanta/snowmock/issues/109)
+* **exec:** ROUND, TRUNC and TRUNCATE have Snowflake's result types ([#197](https://github.com/yusukensanta/snowmock/issues/197)) ([#217](https://github.com/yusukensanta/snowmock/issues/217)) ([611fbb0](https://github.com/yusukensanta/snowmock/commit/611fbb06fa622439aa6c996a304d857d9dd8837c))
+* **exec:** string and binary casts keep and check their length ([#158](https://github.com/yusukensanta/snowmock/issues/158)) ([642b87e](https://github.com/yusukensanta/snowmock/commit/642b87e218e81fb9dbf9cb80ca181cdef7c1638c)), closes [#109](https://github.com/yusukensanta/snowmock/issues/109)
+* **exec:** string and binary literals keep their length in table queries ([#164](https://github.com/yusukensanta/snowmock/issues/164)) ([7ba266e](https://github.com/yusukensanta/snowmock/commit/7ba266ed46cec79062be53375f69a61cc9fe3a90))
+* **exec:** SUBSTR, LEFT and RIGHT take negative arguments as Snowflake does ([#201](https://github.com/yusukensanta/snowmock/issues/201)) ([1eee8a2](https://github.com/yusukensanta/snowmock/commit/1eee8a2d6970736d4b96755cd5d790a5c6403c36)), closes [#182](https://github.com/yusukensanta/snowmock/issues/182)
+* **exec:** SUBSTR, REPEAT, LPAD and RPAD evaluate their string once ([#205](https://github.com/yusukensanta/snowmock/issues/205)) ([4d17099](https://github.com/yusukensanta/snowmock/commit/4d1709942e887c230d3037b267c112349c90bda4)), closes [#204](https://github.com/yusukensanta/snowmock/issues/204)
+* **exec:** SUM and AVG have Snowflake's result types, and AVG of an integer works ([#212](https://github.com/yusukensanta/snowmock/issues/212)) ([7aa1f99](https://github.com/yusukensanta/snowmock/commit/7aa1f9935e5c0ac531489535a95c732ffb7f6e98))
+* **exec:** type CURRENT_TIMESTAMP as TIMESTAMP_LTZ ([#141](https://github.com/yusukensanta/snowmock/issues/141)) ([4c627fa](https://github.com/yusukensanta/snowmock/commit/4c627faf0a57e52b26e2ed0d56ee2eeab30dc266)), closes [#136](https://github.com/yusukensanta/snowmock/issues/136)
+* **infra:** release commit updates Cargo.lock itself ([#171](https://github.com/yusukensanta/snowmock/issues/171)) ([8fdf8e5](https://github.com/yusukensanta/snowmock/commit/8fdf8e5829b3de8326a2116002d265371be321e0))
+* **infra:** resolve insta snapshots against the current checkout ([#170](https://github.com/yusukensanta/snowmock/issues/170)) ([4184e1f](https://github.com/yusukensanta/snowmock/commit/4184e1f2eab51d240b88d750bf645942724e6ce9))
+* **server:** report the session's TIMEZONE so drivers render LTZ in it ([#137](https://github.com/yusukensanta/snowmock/issues/137)) ([2d54baa](https://github.com/yusukensanta/snowmock/commit/2d54baaf0fb2be0469a3443097d3f04138c551dc)), closes [#103](https://github.com/yusukensanta/snowmock/issues/103)
+* **sql:** let a result repeat a column name ([#144](https://github.com/yusukensanta/snowmock/issues/144)) ([99a1a46](https://github.com/yusukensanta/snowmock/commit/99a1a467ef03e39c9e327cd4ea7519a4a9d965b7)), closes [#139](https://github.com/yusukensanta/snowmock/issues/139)
+* **sql:** name a VALUES table's columns COLUMN1, COLUMN2, … ([#200](https://github.com/yusukensanta/snowmock/issues/200)) ([#207](https://github.com/yusukensanta/snowmock/issues/207)) ([8973f73](https://github.com/yusukensanta/snowmock/commit/8973f7350a63efac899c8607fbfa1b6bd3df93b4))
+* **sql:** name computed columns from the statement text ([#188](https://github.com/yusukensanta/snowmock/issues/188)) ([d8a7fcc](https://github.com/yusukensanta/snowmock/commit/d8a7fccbbdcddc6775c2b0fb45719eb32cadc589)), closes [#149](https://github.com/yusukensanta/snowmock/issues/149)
+* **sql:** resolve qualified wildcards like other names ([#146](https://github.com/yusukensanta/snowmock/issues/146)) ([3b52526](https://github.com/yusukensanta/snowmock/commit/3b525262824b63a393a90ef2b51cc3b024d638b1)), closes [#143](https://github.com/yusukensanta/snowmock/issues/143)
+* **sql:** SHOW EVENT ROUTING TABLES rejects IN as Snowflake does ([#133](https://github.com/yusukensanta/snowmock/issues/133)) ([99e221a](https://github.com/yusukensanta/snowmock/commit/99e221a82907e079f72787bb7181c700258bdc29))
+
+
+### Performance Improvements
+
+* **infra:** line-tables-only debuginfo for dependencies in dev builds ([#169](https://github.com/yusukensanta/snowmock/issues/169)) ([b4aa1ee](https://github.com/yusukensanta/snowmock/commit/b4aa1ee8e3719b33cccd57a7ec409496c6bc037a)), closes [#167](https://github.com/yusukensanta/snowmock/issues/167)
+
 ## [0.10.3](https://github.com/yusukensanta/snowmock/compare/v0.10.2...v0.10.3) (2026-12-14)
 
 
