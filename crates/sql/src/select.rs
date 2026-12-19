@@ -13,6 +13,55 @@ use std::ops::ControlFlow;
 use crate::source::{Source, computed_name};
 use crate::{Compiled, ConstExpr, ConstItem, ContextFunction, not_supported};
 
+/// Fails a sign directly before another sign over a number (`-+5`, `+-5`,
+/// `- -5`) anywhere in `query`, as Snowflake does: `001005` / `42P13`, invalid
+/// function, naming the outer sign (recorded in #123 and #247). A parenthesis
+/// between the signs (`-(-5)`) is fine. Stacks over anything but a number
+/// literal were not recorded and are left alone.
+pub(crate) fn reject_sign_stacks(query: &Query) -> SfResult<()> {
+    struct Stacks(Option<&'static str>);
+    impl Visitor for Stacks {
+        type Break = ();
+        fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+            if let Expr::UnaryOp { op, expr: inner } = expr
+                && let Some(name) = sign_name(*op)
+                && sign_over_number(inner)
+            {
+                self.0 = Some(name);
+                return ControlFlow::Break(());
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    fn sign_name(op: UnaryOperator) -> Option<&'static str> {
+        match op {
+            UnaryOperator::Plus => Some("+"),
+            UnaryOperator::Minus => Some("-"),
+            _ => None,
+        }
+    }
+    /// A sign (or a stack of them) directly over a number literal.
+    fn sign_over_number(expr: &Expr) -> bool {
+        match expr {
+            Expr::UnaryOp { op, expr } if sign_name(*op).is_some() => {
+                matches!(expr.as_ref(), Expr::Value(v) if matches!(v.value, AstValue::Number(..)))
+                    || sign_over_number(expr)
+            }
+            _ => false,
+        }
+    }
+    let mut stacks = Stacks(None);
+    let _ = Visit::visit(query, &mut stacks);
+    match stacks.0 {
+        Some(name) => Err(SfError::new(
+            "001005",
+            "42P13",
+            format!("SQL compilation error:\ninvalid function '{name}'"),
+        )),
+        None => Ok(()),
+    }
+}
+
 /// Compiles `query`, parsed from `sql`, when it needs no engine.
 pub(crate) fn compile_query(query: &Query, sql: &str) -> SfResult<Compiled> {
     let SetExpr::Select(select) = query.body.as_ref() else {
@@ -105,24 +154,6 @@ fn const_expr(expr: &Expr, positions: &mut Positions) -> SfResult<Option<ConstEx
             },
             other => literal(other, v.span.start)?.map(ConstExpr::Literal),
         },
-        // `-+5` is a compilation error on Snowflake. So are `+-5` and `- -5`
-        // (recorded 2026-12-19; they used to compile), which snowmock still
-        // accepts (#247). Other sign stacks such as `-+(5)` are not recorded.
-        Expr::UnaryOp {
-            op: UnaryOperator::Minus,
-            expr,
-        } if matches!(
-            expr.as_ref(),
-            Expr::UnaryOp { op: UnaryOperator::Plus, expr: inner }
-                if matches!(inner.as_ref(), Expr::Value(v) if matches!(v.value, AstValue::Number(..)))
-        ) =>
-        {
-            return Err(SfError::new(
-                "001005",
-                "42P13",
-                "SQL compilation error:\ninvalid function '-'",
-            ));
-        }
         // `-5`, `-(2.50)`: the negated number, typed like the number itself.
         Expr::UnaryOp {
             op: UnaryOperator::Minus,

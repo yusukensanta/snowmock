@@ -431,6 +431,7 @@ pub fn compile(sql: &str) -> SfResult<Compiled> {
         // Engine-free SELECT statements (constants, context functions, binds) first;
         // anything else is a query for the engine.
         Statement::Query(query) => {
+            select::reject_sign_stacks(&query)?;
             return match select::compile_query(&query, sql) {
                 Ok(c) => Ok(c),
                 // Anything else goes to the engine; the service fills in any
@@ -637,24 +638,34 @@ mod tests {
         );
     }
 
-    /// Recorded from Snowflake (#123).
+    /// Recorded from Snowflake (#123, #247): a sign directly before another
+    /// sign over a number is `invalid function` naming the outer sign.
     #[test]
-    fn minus_plus_literal_is_a_compilation_error() {
-        let err = compile("select -+5").unwrap_err();
-        assert_eq!(
-            (
-                err.code.as_str(),
-                err.sqlstate.as_str(),
-                err.message.as_str()
-            ),
-            (
-                "001005",
-                "42P13",
-                "SQL compilation error:\ninvalid function '-'"
-            )
-        );
-        // Only `-+5` is recorded; other stacks are left to the engine.
-        for sql in ["select +-5", "select - -5"] {
+    fn stacked_signs_over_a_literal_are_a_compilation_error() {
+        for (sql, op) in [
+            ("select -+5", "-"),
+            ("select +-5", "+"),
+            ("select - -5", "-"),
+            ("select +-5 from (select 1)", "+"),
+            ("select 1 from (select 1) where +-5 = 1", "+"),
+        ] {
+            let err = compile(sql).unwrap_err();
+            assert_eq!(
+                (
+                    err.code.as_str(),
+                    err.sqlstate.as_str(),
+                    err.message.as_str()
+                ),
+                (
+                    "001005",
+                    "42P13",
+                    format!("SQL compilation error:\ninvalid function '{op}'").as_str()
+                ),
+                "{sql}"
+            );
+        }
+        // A parenthesis between the signs is fine on Snowflake.
+        for sql in ["select -(-5)", "select +(-5)", "select -(+5)"] {
             assert!(compile(sql).is_ok(), "{sql}");
         }
     }

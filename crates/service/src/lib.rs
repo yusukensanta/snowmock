@@ -1808,7 +1808,7 @@ mod tests {
         for f in ["abs", "sign", "ceil", "floor", "+"] {
             let nullable = |arg: &str| {
                 let sql = if f == "+" {
-                    format!("select +{arg} from t")
+                    format!("select +({arg}) from t")
                 } else {
                     format!("select {f}({arg}) from t")
                 };
