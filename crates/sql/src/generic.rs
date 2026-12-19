@@ -31,6 +31,7 @@ use sqlparser::tokenizer::{Span, Token, Tokenizer};
 
 use crate::names::ObjName;
 use crate::types::sf_type;
+use crate::variable;
 use crate::{Compiled, ParamScope, ShowScope};
 
 /// Words that may sit between `CREATE [OR REPLACE]` and the object type.
@@ -591,6 +592,29 @@ fn show_parameters(c: &mut Cursor<'_>) -> SfResult<Compiled> {
     Ok(Compiled::ShowParameters { scope, filter })
 }
 
+/// `SHOW PARAMETERS` and `SHOW VARIABLES`, which describe the session and not
+/// a generic object type.
+fn show_session(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
+    if c.eat(&["PARAMETERS"]) {
+        Some(show_parameters(c))
+    } else if c.eat(&["VARIABLES"]) {
+        Some(show_variables(c))
+    } else {
+        None
+    }
+}
+
+/// `SHOW VARIABLES [LIKE '<p>']`. Snowflake's parser has no other clause here
+/// (recorded in #114: `IN` is a syntax error).
+fn show_variables(c: &mut Cursor<'_>) -> SfResult<Compiled> {
+    let mut filter = ShowFilter::default();
+    if c.eat(&["LIKE"]) {
+        filter.like = Some(string_lit(c)?);
+    }
+    end(c)?;
+    Ok(Compiled::ShowVariables(filter))
+}
+
 /// `EVENT ROUTING TABLE` as `Event Routing Table`, as Snowflake names a type
 /// in object-not-found errors.
 fn title_case(name: &str) -> String {
@@ -609,8 +633,8 @@ fn title_case(name: &str) -> String {
 
 fn show(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
     let _terse = c.eat(&["TERSE"]);
-    if c.eat(&["PARAMETERS"]) {
-        return Some(show_parameters(c));
+    if let Some(session) = show_session(c) {
+        return Some(session);
     }
     let words = c.upcoming_words();
     let refs: Vec<&str> = words.iter().map(String::as_str).collect();
@@ -741,6 +765,10 @@ pub(crate) fn compile(sql: &str) -> Option<SfResult<Compiled>> {
         "UNDROP" => undrop(&mut c),
         "DESCRIBE" | "DESC" => describe(&mut c),
         "SHOW" => show(&mut c),
+        "SET" | "UNSET" => Some(variable::compile(
+            &verb,
+            c.idx.get(c.pos).map_or(&[][..], |&i| &tokens[i..]),
+        )),
         _ => None,
     }
 }

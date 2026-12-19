@@ -178,7 +178,8 @@ impl ShowFilter {
                 .is_none_or(|p| name.starts_with(p))
     }
 
-    pub(crate) fn apply<T>(&self, items: Vec<T>, name: impl Fn(&T) -> &str) -> Vec<T> {
+    /// The items whose name passes `LIKE` and `STARTS WITH`, up to `LIMIT`.
+    pub fn apply<T>(&self, items: Vec<T>, name: impl Fn(&T) -> &str) -> Vec<T> {
         let kept = items.into_iter().filter(|i| self.keeps(name(i)));
         match self.limit {
             Some(n) => kept.take(n).collect(),

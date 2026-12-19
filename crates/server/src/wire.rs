@@ -159,6 +159,8 @@ fn statement_type_id(kind: StatementKind) -> u32 {
         StatementKind::Describe => statement_type::DESCRIBE,
         StatementKind::Commit => statement_type::COMMIT,
         StatementKind::Rollback => statement_type::ROLLBACK,
+        StatementKind::SetVariable => statement_type::SET_VARIABLE,
+        StatementKind::UnsetVariable => statement_type::UNSET_VARIABLE,
     }
 }
 

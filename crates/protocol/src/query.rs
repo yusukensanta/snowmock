@@ -132,11 +132,9 @@ pub mod statement_type {
     pub const REVOKE: u32 = 0x6700;
     /// `UNDROP` (recorded for TABLE and SCHEMA).
     pub const UNDROP: u32 = 0x6800;
-    /// `SET` of a session variable. Recorded; snowmock does not support the
-    /// statement yet.
+    /// `SET` of a session variable.
     pub const SET_VARIABLE: u32 = 0x6901;
-    /// `UNSET` of a session variable. Recorded; snowmock does not support the
-    /// statement yet.
+    /// `UNSET` of a session variable.
     pub const UNSET_VARIABLE: u32 = 0x6902;
 }
 

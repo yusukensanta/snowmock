@@ -9,6 +9,7 @@
 
 mod catalog_exec;
 mod data_exec;
+mod variables;
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -69,6 +70,8 @@ struct Session {
     context: SessionContext,
     /// Session-level parameter values, by upper-case name.
     parameters: BTreeMap<String, String>,
+    /// Variables made with `SET`, by canonical name.
+    variables: variables::Variables,
     last_seen: Timestamp,
 }
 
@@ -154,6 +157,10 @@ pub enum StatementKind {
     Commit,
     /// `ROLLBACK`.
     Rollback,
+    /// `SET` of session variables.
+    SetVariable,
+    /// `UNSET` of session variables.
+    UnsetVariable,
 }
 
 impl StatementKind {
@@ -191,7 +198,10 @@ impl StatementKind {
             | Compiled::ShowSchemas { .. }
             | Compiled::ShowTables { .. }
             | Compiled::ShowParameters { .. }
+            | Compiled::ShowVariables(_)
             | Compiled::ShowObjects { .. } => Self::Show,
+            Compiled::SetVariables(_) => Self::SetVariable,
+            Compiled::UnsetVariables(_) => Self::UnsetVariable,
             Compiled::DescribeTable(_) | Compiled::DescribeObject { .. } => Self::Describe,
             Compiled::EndTransaction { commit: true } => Self::Commit,
             Compiled::EndTransaction { commit: false } => Self::Rollback,
@@ -455,6 +465,7 @@ impl Service {
                     .iter()
                     .map(|(name, value)| (name, value)),
             )?,
+            variables: variables::Variables::new(),
             last_seen: self.clock.now(),
         };
         let outcome = LoginOutcome {
@@ -581,6 +592,27 @@ impl Service {
                 };
                 (columns, rows, None)
             }
+            Compiled::SetVariables(assignments) => {
+                let out = set_variables(&mut s, assignments, binds, mode, self.clock.now())
+                    .map_err(with_id)?;
+                (out.0, out.1, None)
+            }
+            Compiled::UnsetVariables(names) => {
+                if mode == Mode::Execute {
+                    for name in &names {
+                        s.variables.remove(name);
+                    }
+                }
+                let out = catalog_exec::Output::status("Statement executed successfully.");
+                (out.columns, out.rows, None)
+            }
+            Compiled::ShowVariables(filter) => {
+                let rows = match mode {
+                    Mode::Execute => variables::show_rows(&s.variables, s.id, &filter),
+                    Mode::Describe => Vec::new(),
+                };
+                (variables::show_columns(), rows, None)
+            }
             other => {
                 let session = &mut *s;
                 let mut exec = catalog_exec::CatalogExec {
@@ -626,40 +658,93 @@ fn const_select(
     let mut columns = Vec::with_capacity(items.len());
     let mut row = Vec::with_capacity(items.len());
     for item in items {
-        // Boolean literals and boolean binds are nullable on the wire, as on
-        // Snowflake (#109); a bare NULL literal is a zero-length VARCHAR.
-        let boolean_nullable = matches!(
-            item.expr,
-            ConstExpr::Literal(Value::Boolean(_)) | ConstExpr::Bind { .. }
-        );
-        let (value, known_type) = match item.expr {
-            ConstExpr::Literal(Value::Null) => (Value::Null, Some(SfType::Varchar { length: 0 })),
-            ConstExpr::Literal(v) => (v, None),
-            ConstExpr::Typed { value, ty } => (value, Some(ty)),
-            ConstExpr::Context(f) => (context_value(s, f), None),
-            ConstExpr::Bind {
-                position,
-                placeholder,
-            } => match (binds.get(&position), mode) {
-                (Some(bind), _) => {
-                    let (ty, v) = bind.to_value()?;
-                    (v, Some(ty))
-                }
-                (None, Mode::Execute) => return Err(placeholder.missing_bind()),
-                (None, Mode::Describe) => (Value::Null, Some(SfType::TEXT)),
-            },
-        };
-        let ty = known_type
-            .or_else(|| value.literal_type())
-            .unwrap_or(SfType::TEXT);
+        let (value, ty, nullable) = const_item(s, item.expr, binds, mode)?;
         columns.push(Column {
             name: item.name,
             ty,
-            nullable: (boolean_nullable && ty == SfType::Boolean) || matches!(value, Value::Null),
+            nullable,
         });
         row.push(value);
     }
     Ok((columns, row))
+}
+
+/// One constant expression's value, type and wire nullability.
+fn const_item(
+    s: &Session,
+    expr: ConstExpr,
+    binds: &BTreeMap<usize, Bind>,
+    mode: Mode,
+) -> SfResult<(Value, SfType, bool)> {
+    // Boolean literals, binds and variables are nullable on the wire, as on
+    // Snowflake (#109, #114); a bare NULL literal is a zero-length VARCHAR.
+    let boolean_nullable = matches!(
+        expr,
+        ConstExpr::Literal(Value::Boolean(_)) | ConstExpr::Bind { .. } | ConstExpr::Variable { .. }
+    );
+    let (value, known_type) = match expr {
+        ConstExpr::Literal(Value::Null) => (Value::Null, Some(SfType::Varchar { length: 0 })),
+        ConstExpr::Literal(v) => (v, None),
+        ConstExpr::Typed { value, ty } => (value, Some(ty)),
+        ConstExpr::Context(f) => (context_value(s, f), None),
+        ConstExpr::Bind {
+            position,
+            placeholder,
+        } => match (binds.get(&position), mode) {
+            (Some(bind), _) => {
+                let (ty, v) = bind.to_value()?;
+                (v, Some(ty))
+            }
+            (None, Mode::Execute) => return Err(placeholder.missing_bind()),
+            (None, Mode::Describe) => (Value::Null, Some(SfType::TEXT)),
+        },
+        ConstExpr::Variable { name, at } => match s.variables.get(&name) {
+            Some(v) => (v.value.clone(), Some(v.ty)),
+            None => return Err(at.missing_variable(&name)),
+        },
+        // The name is matched as given: `'a'` does not find `A`.
+        ConstExpr::GetVariable(name) => {
+            let text = s
+                .variables
+                .get(&name)
+                .and_then(|v| variables::text(&v.value));
+            return Ok((
+                Value::opt_text(text),
+                SfType::Varchar {
+                    length: 134_217_728,
+                },
+                true,
+            ));
+        }
+    };
+    let ty = known_type
+        .or_else(|| value.literal_type())
+        .unwrap_or(SfType::TEXT);
+    let nullable = (boolean_nullable && ty == SfType::Boolean) || matches!(value, Value::Null);
+    Ok((value, ty, nullable))
+}
+
+/// `SET`: evaluates every value first, so a failure sets nothing. Describing
+/// only checks the values.
+fn set_variables(
+    s: &mut Session,
+    assignments: Vec<(String, ConstExpr)>,
+    binds: &BTreeMap<usize, Bind>,
+    mode: Mode,
+    now: Timestamp,
+) -> SfResult<(Vec<Column>, Vec<Vec<Value>>)> {
+    let mut evaluated = Vec::with_capacity(assignments.len());
+    for (name, expr) in assignments {
+        let (value, ty, _) = const_item(s, expr, binds, mode)?;
+        evaluated.push((name, value, ty));
+    }
+    if mode == Mode::Execute {
+        for (name, value, ty) in evaluated {
+            variables::set(&mut s.variables, name, value, ty, now);
+        }
+    }
+    let out = catalog_exec::Output::status("Statement executed successfully.");
+    Ok((out.columns, out.rows))
 }
 
 fn context_value(s: &Session, f: ContextFunction) -> Value {
@@ -793,6 +878,188 @@ mod tests {
             },
         )
         .unwrap()
+    }
+
+    /// Session variables, as recorded on Snowflake (#114).
+    #[test]
+    fn session_variables_are_set_read_listed_and_unset() {
+        let svc = service();
+        let logged_in = login(&svc);
+        let token = logged_in.session_token;
+        let ok = "Statement executed successfully.";
+        assert_eq!(status(&svc, &token, "set a = 1"), ok);
+        assert_eq!(status(&svc, &token, "set (b, c) = ('hi', null)"), ok);
+        assert_eq!(status(&svc, &token, "set d = true"), ok);
+        assert_eq!(status(&svc, &token, "set e = 1.50"), ok);
+
+        let out = run(&svc, &token, "select $a, $A as x, $b, $c, $d, $e");
+        let names: Vec<&str> = out.columns.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["$A", "X", "$B", "$C", "$D", "$E"]);
+        let types: Vec<SfType> = out.columns.iter().map(|c| c.ty).collect();
+        assert_eq!(
+            types[0],
+            SfType::Number {
+                precision: 1,
+                scale: 0
+            }
+        );
+        assert_eq!(types[2], SfType::Varchar { length: 2 });
+        assert_eq!(types[3], SfType::Varchar { length: 0 });
+        assert_eq!(
+            types[5],
+            SfType::Number {
+                precision: 2,
+                scale: 1
+            }
+        );
+        let nullable: Vec<bool> = out.columns.iter().map(|c| c.nullable).collect();
+        assert_eq!(nullable, [false, false, false, true, true, false]);
+        // Inside an expression a variable is not supported yet.
+        let e = svc.execute(&token, "select $a + 1").unwrap_err().error;
+        assert_eq!(e.code, "SNOWMOCK-0001");
+
+        let shown = run(&svc, &token, "show variables");
+        assert_eq!(shown.kind, StatementKind::Show);
+        let cols: Vec<&str> = shown.columns.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(
+            cols,
+            [
+                "session_id",
+                "created_on",
+                "updated_on",
+                "name",
+                "value",
+                "type",
+                "comment"
+            ]
+        );
+        assert_eq!(texts(&shown, "name"), ["A", "B", "C", "D", "E"]);
+        assert_eq!(shown.rows[3][4], Value::Text("TRUE".into()));
+        assert_eq!(
+            texts(&shown, "type")[..4],
+            ["fixed", "text", "text", "boolean"]
+        );
+        assert_eq!(texts(&shown, "value")[4], "1.5");
+        assert_eq!(shown.rows[2][4], Value::Null);
+        assert_eq!(shown.rows[0][6], Value::Text(String::new()));
+        assert_eq!(
+            shown.rows[0][0],
+            Value::Number {
+                unscaled: logged_in.session_id.into(),
+                scale: 0
+            }
+        );
+
+        let like = run(&svc, &token, "show variables like 'b'");
+        assert_eq!(texts(&like, "name"), ["B"]);
+
+        assert_eq!(status(&svc, &token, "unset a"), ok);
+        assert_eq!(status(&svc, &token, "unset (b, nope)"), ok);
+        assert_eq!(status(&svc, &token, "unset nope"), ok);
+        assert_eq!(
+            texts(&run(&svc, &token, "show variables"), "name"),
+            ["C", "D", "E"]
+        );
+    }
+
+    #[test]
+    fn set_again_keeps_created_on_and_moves_updated_on() {
+        let clock = Arc::new(VirtualClock::starting_at(Timestamp::from_micros(0)));
+        let svc = Service::new(clock.clone());
+        let token = login(&svc).session_token;
+        run(&svc, &token, "set a = 1");
+        clock.advance_micros(5_000_000);
+        run(&svc, &token, "set a = 'x'");
+        let shown = run(&svc, &token, "show variables");
+        assert_eq!(shown.rows[0][1], Value::TimestampLtz(0));
+        assert_eq!(shown.rows[0][2], Value::TimestampLtz(5_000_000_000));
+        assert_eq!(shown.rows[0][4], Value::Text("x".into()));
+        assert_eq!(shown.rows[0][5], Value::Text("text".into()));
+    }
+
+    #[test]
+    fn variables_belong_to_one_session() {
+        let svc = service();
+        let one = login(&svc).session_token;
+        let two = login(&svc).session_token;
+        run(&svc, &one, "set a = 1");
+        assert_eq!(run(&svc, &two, "show variables").rows.len(), 0);
+        let e = svc.execute(&two, "select $a").unwrap_err().error;
+        assert_eq!((e.code.as_str(), e.sqlstate.as_str()), ("002211", "02000"));
+        assert_eq!(
+            e.message,
+            "SQL compilation error: error line 1 at position 7\nSession variable '$A' does not exist"
+        );
+    }
+
+    #[test]
+    fn variables_feed_other_variables_binds_and_getvariable() {
+        let svc = service();
+        let token = login(&svc).session_token;
+        run(&svc, &token, "set a = 1");
+        run(&svc, &token, "set b = $a");
+        run(&svc, &token, "set \"lower\" = 'q'");
+        let mut binds = BTreeMap::new();
+        binds.insert(1, Bind::new("FIXED", Some("7")));
+        svc.execute_with_binds(&token, "set c = ?", &binds).unwrap();
+        let out = run(
+            &svc,
+            &token,
+            "select $b, $c, getvariable('B'), getvariable('b'), getvariable('lower'), getvariable('lower')",
+        );
+        assert_eq!(
+            out.rows[0][0],
+            Value::Number {
+                unscaled: 1,
+                scale: 0
+            }
+        );
+        assert_eq!(
+            out.rows[0][1],
+            Value::Number {
+                unscaled: 7,
+                scale: 0
+            }
+        );
+        assert_eq!(out.rows[0][2], Value::Text("1".into()));
+        // GETVARIABLE matches the name exactly, so an unquoted lower-case
+        // name finds nothing.
+        assert_eq!(out.rows[0][3], Value::Null);
+        assert_eq!(out.rows[0][4], Value::Text("q".into()));
+        assert_eq!(
+            out.columns[2].ty,
+            SfType::Varchar {
+                length: 134_217_728
+            }
+        );
+        assert!(out.columns[2].nullable);
+        assert_eq!(out.columns[2].name, "GETVARIABLE('B')");
+    }
+
+    #[test]
+    fn set_failures_change_nothing_and_describe_does_not_run() {
+        let svc = service();
+        let token = login(&svc).session_token;
+        run(&svc, &token, "set a = 1");
+        assert!(svc.execute(&token, "set (a, b) = (2, $missing)").is_err());
+        assert!(svc.execute(&token, "set (a, b) = (2)").is_err());
+        assert_eq!(texts(&run(&svc, &token, "show variables"), "value"), ["1"]);
+        let described = svc
+            .describe(&token, "set a = 99", &BTreeMap::new())
+            .unwrap();
+        assert_eq!(described.kind, StatementKind::SetVariable);
+        svc.describe(&token, "unset a", &BTreeMap::new()).unwrap();
+        assert_eq!(texts(&run(&svc, &token, "show variables"), "value"), ["1"]);
+    }
+
+    #[test]
+    fn show_schema_variables_lists_the_stored_objects() {
+        let svc = seeded();
+        let token = login(&svc).session_token;
+        assert_eq!(run(&svc, &token, "show schema variables").rows.len(), 0);
+        run(&svc, &token, "set a = 1");
+        assert_eq!(run(&svc, &token, "show schema variables").rows.len(), 0);
+        assert_eq!(texts(&run(&svc, &token, "show variables"), "name"), ["A"]);
     }
 
     #[test]

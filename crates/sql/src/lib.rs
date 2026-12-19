@@ -24,6 +24,7 @@ mod select;
 mod show;
 mod source;
 mod types;
+mod variable;
 
 use snowmock_catalog::show::ShowFilter;
 use std::collections::BTreeMap;
@@ -99,6 +100,16 @@ pub enum ConstExpr {
         /// As written, and where (for error messages).
         placeholder: Placeholder,
     },
+    /// `$name`: the value of a session variable.
+    Variable {
+        /// Canonical variable name.
+        name: String,
+        /// As written, and where (for the error when it is not set).
+        at: Placeholder,
+    },
+    /// `GETVARIABLE('name')`: the variable's value as text, NULL when it is
+    /// not set. The name is matched exactly: `'a'` is not `A`.
+    GetVariable(String),
 }
 
 /// One item of a constant `SELECT`.
@@ -343,6 +354,12 @@ pub enum Compiled {
         /// LIKE.
         filter: ShowFilter,
     },
+    /// `SET name = value` and `SET (a, b) = (1, 2)`: session variables.
+    SetVariables(Vec<(String, ConstExpr)>),
+    /// `UNSET name` and `UNSET (a, b)`: missing variables are ignored.
+    UnsetVariables(Vec<String>),
+    /// `SHOW VARIABLES [LIKE '<p>']`: the session's variables.
+    ShowVariables(ShowFilter),
     /// `SHOW <plural>`
     ShowObjects {
         /// The object type (as named in the plural).

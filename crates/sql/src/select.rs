@@ -4,8 +4,8 @@ use crate::placeholder::{Placeholder, Positions};
 use snowmock_core::types::MAX_NUMBER_PRECISION;
 use snowmock_core::{Ident, SfError, SfResult, SfType, Value};
 use sqlparser::ast::{
-    Expr, FunctionArguments, ObjectNamePart, Query, Select, SelectItem, SetExpr, UnaryOperator,
-    Value as AstValue,
+    Expr, FunctionArg, FunctionArgExpr, FunctionArguments, ObjectNamePart, Query, Select,
+    SelectItem, SetExpr, UnaryOperator, Value as AstValue,
 };
 use sqlparser::tokenizer::Location;
 
@@ -75,7 +75,13 @@ pub(crate) fn is_constant_select_shape(select: &Select) -> bool {
 fn const_expr(expr: &Expr, positions: &mut Positions) -> SfResult<Option<ConstExpr>> {
     Ok(match expr {
         Expr::Value(v) => match &v.value {
-            AstValue::Placeholder(p) => bind(p, v.span.start, positions),
+            AstValue::Placeholder(p) => match variable_name(p) {
+                Some(name) => Some(ConstExpr::Variable {
+                    name,
+                    at: Placeholder::new(p, v.span.start),
+                }),
+                None => bind(p, v.span.start, positions),
+            },
             other => literal(other, v.span.start)?.map(ConstExpr::Literal),
         },
         // `-+5` is a compilation error on Snowflake. `+-5` and `- -5` compile
@@ -140,6 +146,9 @@ fn const_expr(expr: &Expr, positions: &mut Positions) -> SfResult<Option<ConstEx
             let [ObjectNamePart::Identifier(name)] = f.name.0.as_slice() else {
                 return Ok(None);
             };
+            if name.value.eq_ignore_ascii_case("GETVARIABLE") {
+                return Ok(get_variable(&f.args));
+            }
             if !takes_no_args {
                 return Ok(None);
             }
@@ -151,6 +160,29 @@ fn const_expr(expr: &Expr, positions: &mut Positions) -> SfResult<Option<ConstEx
         }
         _ => None,
     })
+}
+
+/// The variable `$name` stands for; `None` for `?`, `:n` and `$1` (a column).
+fn variable_name(placeholder: &str) -> Option<String> {
+    let name = placeholder.strip_prefix('$')?;
+    let mut chars = name.chars();
+    let first = chars.next()?;
+    (!first.is_ascii_digit() && (first.is_alphabetic() || first == '_'))
+        .then(|| Ident::normalize(name).as_str().to_string())
+}
+
+/// `GETVARIABLE('name')`; `None` for any other argument.
+fn get_variable(args: &FunctionArguments) -> Option<ConstExpr> {
+    let FunctionArguments::List(list) = args else {
+        return None;
+    };
+    let [FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Value(v)))] = list.args.as_slice() else {
+        return None;
+    };
+    match &v.value {
+        AstValue::SingleQuotedString(name) => Some(ConstExpr::GetVariable(name.clone())),
+        _ => None,
+    }
 }
 
 /// `expr` without any enclosing parentheses: `+(5)` types like `+5`.
