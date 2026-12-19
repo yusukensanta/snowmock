@@ -1372,6 +1372,52 @@ mod tests {
     }
 
     #[test]
+    fn number_literal_types_match_snowflake() {
+        // Recorded on Snowflake (#219): a literal is as wide as its digits
+        // (a zero before the point counts as one digit, extra leading zeros
+        // and trailing zeros after the point don't).
+        let svc = service();
+        let token = login(&svc).session_token;
+        let cases = [
+            ("0.5", "NUMBER(2,1)"),
+            ("0.05", "NUMBER(3,2)"),
+            ("1.50", "NUMBER(2,1)"),
+            ("100.5", "NUMBER(4,1)"),
+            ("0.0", "NUMBER(1,0)"),
+            ("0.000", "NUMBER(1,0)"),
+            ("00.5", "NUMBER(2,1)"),
+            ("1e2", "NUMBER(3,0)"),
+            ("1.5e-3", "NUMBER(5,4)"),
+            ("1e-5", "NUMBER(6,5)"),
+            ("1E0", "NUMBER(1,0)"),
+            (".5", "NUMBER(2,1)"),
+            ("5.", "NUMBER(1,0)"),
+            ("5.0", "NUMBER(1,0)"),
+            ("-0.5", "NUMBER(2,1)"),
+            ("-1.50", "NUMBER(2,1)"),
+            ("0.5 + 0.5", "NUMBER(3,1)"),
+            ("0.5 * 0.5", "NUMBER(4,2)"),
+            ("0.5 / 0.5", "NUMBER(9,7)"),
+            ("1.50 + 1", "NUMBER(4,1)"),
+            ("trunc(0.5)", "NUMBER(3,0)"),
+            ("round(0.5)", "NUMBER(3,0)"),
+            ("round(0.55, 1)", "NUMBER(4,1)"),
+            ("round(1.50, 1)", "NUMBER(2,1)"),
+            ("trunc(1.50, 1)", "NUMBER(2,1)"),
+            ("-(0.5)", "NUMBER(2,1)"),
+            ("1.5e0", "NUMBER(2,1)"),
+            ("100.250", "NUMBER(5,2)"),
+            ("00123", "NUMBER(3,0)"),
+            ("0.123456789012345678901234567890123456789", "FLOAT"),
+            ("1.5e38", "FLOAT"),
+        ];
+        for (expr, want) in cases {
+            let out = run(&svc, &token, &format!("select {expr}"));
+            assert_eq!(out.columns[0].ty.to_string(), want, "select {expr}");
+        }
+    }
+
+    #[test]
     fn arithmetic_types_and_rounds_as_snowflake_does() {
         // Recorded on Snowflake (#109).
         let svc = service();
