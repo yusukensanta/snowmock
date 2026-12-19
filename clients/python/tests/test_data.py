@@ -107,6 +107,33 @@ def test_wildcards_may_repeat_names_but_naming_a_repeat_is_ambiguous(cur):
         assert err.value.errno == 2028, sql
         assert err.value.sqlstate == "42601", sql
     assert cur.execute("select 1 as a, 2 as a order by 1").fetchall() == [(1, 2)]
+    # Over a subquery or CTE, GROUP BY and a subquery of the outer query
+    # (recorded on Snowflake, #236).
+    for sql, names, rows in [
+        ("select *, a from (select 1 a)", ["A", "A"], [(1, 1)]),
+        ("select d.*, a from (select 1 a) d", ["A", "A"], [(1, 1)]),
+        ("with c as (select 1 a, 2 b) select b, *, a from c", ["B", "A", "B", "A"], [(2, 1, 2, 1)]),
+        ("select * from (select *, a from (select 1 a))", ["A", "A"], [(1, 1)]),
+        ("select 1 as a, 2 as a from (select 5 a) group by a", ["A", "A"], [(1, 2)]),
+        ("select 1 as a, 2 as a group by 1", ["A", "A"], [(1, 2)]),
+        ("select (select a from (select 9 a)) from (select 1 a, 2 a) x", None, [(9,)]),
+    ]:
+        cur.execute(sql)
+        if names:
+            assert [d.name for d in cur.description] == names, sql
+        assert cur.fetchall() == rows, sql
+    for sql in [
+        "select a from (select *, a from (select 1 a))",
+        "with c as (select 1 a) select a from (select *, a from c)",
+        "select 1 as a, 2 as a group by a",
+        "select a as x, b as x from pairs2 group by x",
+        "select (select a) from (select 1 a, 2 a)",
+        "select (select x.a) from (select 1 a, 2 a) x",
+        "select (select 1 where a = 1) from (select 1 a, 2 a)",
+    ]:
+        with pytest.raises(DatabaseError) as err:
+            cur.execute(sql)
+        assert err.value.errno == 2028, sql
     # A CTE's column list renames what it repeats; a derived table's doesn't.
     assert cur.execute("with c(b, a) as (select 1 as a, 2 as a) select a from c").fetchall() == [(2,)]
     with pytest.raises(DatabaseError) as err:

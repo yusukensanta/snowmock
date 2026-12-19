@@ -4,8 +4,8 @@ use crate::placeholder::{Placeholder, Positions};
 use snowmock_core::types::MAX_NUMBER_PRECISION;
 use snowmock_core::{Ident, SfError, SfResult, SfType, Value};
 use sqlparser::ast::{
-    Expr, FunctionArg, FunctionArgExpr, FunctionArguments, ObjectNamePart, Query, Select,
-    SelectItem, SetExpr, UnaryOperator, Value as AstValue,
+    Expr, FunctionArg, FunctionArgExpr, FunctionArguments, GroupByExpr, ObjectNamePart, Query,
+    Select, SelectItem, SetExpr, UnaryOperator, Value as AstValue,
 };
 use sqlparser::tokenizer::Location;
 
@@ -65,6 +65,8 @@ pub(crate) fn is_constant_select_shape(select: &Select) -> bool {
     select.from.is_empty()
         && select.selection.is_none()
         && select.having.is_none()
+        && matches!(&select.group_by,
+            GroupByExpr::Expressions(e, m) if e.is_empty() && m.is_empty())
         && select.distinct.is_none()
         && select.top.is_none()
         && select.into.is_none()

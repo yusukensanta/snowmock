@@ -502,6 +502,18 @@ mod tests {
     }
 
     #[test]
+    fn a_group_by_sends_a_constant_select_to_the_engine() {
+        assert!(matches!(
+            compile("select 1 as a, 2 as a group by a").unwrap(),
+            Compiled::Query(_)
+        ));
+        assert!(matches!(
+            compile("select 1 as a, 2 as a").unwrap(),
+            Compiled::ConstSelect(_)
+        ));
+    }
+
+    #[test]
     fn select_one() {
         let it = items("select 1");
         assert_eq!(it.len(), 1);
