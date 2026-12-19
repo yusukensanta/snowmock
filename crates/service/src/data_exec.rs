@@ -14,6 +14,15 @@ use snowmock_sql::{BindLiteral, ObjName, SqlQuery, engine_expr};
 use crate::catalog_exec::{CatalogExec, Output};
 use crate::{Bind, Column};
 
+/// Snowflake's error for a single-row subquery that returns several rows.
+fn single_row_error() -> SfError {
+    SfError::new(
+        "090150",
+        "22000",
+        "Single-row subquery returns more than one row.",
+    )
+}
+
 /// A converted bind value as a SQL literal (rendered and quoted by the parser).
 fn literal(value: Value) -> SfResult<BindLiteral> {
     Ok(match value {
@@ -108,8 +117,17 @@ impl CatalogExec<'_> {
         Ok((sql, inputs.into_iter().map(|(_, t)| t).collect()))
     }
 
+    /// The query with `$name` and `GETVARIABLE('name')` replaced by the
+    /// session's variables.
+    fn with_variables(&self, query: &SqlQuery) -> SfResult<SqlQuery> {
+        query.with_variables(&|reference, at| {
+            crate::variables::reference(self.variables, reference, at)
+        })
+    }
+
     /// Fills in placeholders from scalar binds.
     fn bound(&self, query: &SqlQuery) -> SfResult<SqlQuery> {
+        let query = &self.with_variables(query)?;
         query.bind(&|pos, placeholder| {
             let bind = self
                 .binds
@@ -127,6 +145,7 @@ impl CatalogExec<'_> {
     /// Fills in an INSERT's placeholders: one row per element when the binds
     /// are arrays (bulk INSERT), otherwise as scalars.
     fn bound_rows(&self, source: &SqlQuery) -> SfResult<SqlQuery> {
+        let source = &self.with_variables(source)?;
         let lengths: Vec<usize> = self
             .binds
             .values()
@@ -155,6 +174,7 @@ impl CatalogExec<'_> {
     /// sent (an array's first element), NULL for the rest. Only the result's
     /// shape is wanted, and drivers describe before they have values.
     fn described(&self, query: &SqlQuery) -> SfResult<SqlQuery> {
+        let query = &self.with_variables(query)?;
         query.bind(&|pos, _| match self.binds.get(&pos) {
             Some(bind) => bind_literal(bind, bind.array.as_ref().map(|_| 0)),
             None => Ok(BindLiteral::Null),
@@ -178,6 +198,67 @@ impl CatalogExec<'_> {
             result.columns,
             result.rows,
             Some(result.scan),
+        ))
+    }
+
+    /// `SET` from a query: the one row of `query` as `count` variables' types
+    /// and values. Describing only plans the query and returns `None`.
+    ///
+    /// # Errors
+    /// `002123` when the query has another number of columns, `090150` when
+    /// it returns more than one row.
+    pub(crate) fn set_values(
+        &self,
+        query: &SqlQuery,
+        count: usize,
+        mode: crate::Mode,
+    ) -> SfResult<Option<Vec<(Value, SfType)>>> {
+        if mode == crate::Mode::Describe {
+            let described = self.describe_query(query)?;
+            if described.columns.len() != count {
+                return Err(snowmock_sql::variable_count_mismatch(
+                    count,
+                    described.columns.len(),
+                ));
+            }
+            return Ok(None);
+        }
+        let query = self.bound(query)?;
+        let (sql, tables) = self.prepare(&query, "SELECT")?;
+        let result = self
+            .engine
+            .query(&sql, tables, self.statement_time())
+            .map_err(|e| {
+                // The engine's scalar subquery check is Snowflake's `090150`.
+                if e.message
+                    .contains("Scalar subquery returned more than one row")
+                {
+                    single_row_error()
+                } else {
+                    e
+                }
+            })?;
+        if result.columns.len() != count {
+            return Err(snowmock_sql::variable_count_mismatch(
+                count,
+                result.columns.len(),
+            ));
+        }
+        let mut rows = result.rows.into_iter();
+        let row = match (rows.next(), rows.next()) {
+            (_, Some(_)) => return Err(single_row_error()),
+            (Some(row), None) => row,
+            // A scalar subquery with no rows is NULL.
+            (None, None) if count == 1 => vec![Value::Null],
+            (None, None) => {
+                return Err(SfError::not_supported("SET from a query with no rows"));
+            }
+        };
+        Ok(Some(
+            row.into_iter()
+                .zip(result.columns)
+                .map(|(value, column)| crate::variables::stored(value, column.ty))
+                .collect(),
         ))
     }
 

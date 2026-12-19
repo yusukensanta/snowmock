@@ -163,7 +163,7 @@ fn const_expr(expr: &Expr, positions: &mut Positions) -> SfResult<Option<ConstEx
 }
 
 /// The variable `$name` stands for; `None` for `?`, `:n` and `$1` (a column).
-fn variable_name(placeholder: &str) -> Option<String> {
+pub(crate) fn variable_name(placeholder: &str) -> Option<String> {
     let name = placeholder.strip_prefix('$')?;
     let mut chars = name.chars();
     let first = chars.next()?;
@@ -173,6 +173,10 @@ fn variable_name(placeholder: &str) -> Option<String> {
 
 /// `GETVARIABLE('name')`; `None` for any other argument.
 fn get_variable(args: &FunctionArguments) -> Option<ConstExpr> {
+    getvariable_name(args).map(ConstExpr::GetVariable)
+}
+
+fn getvariable_name(args: &FunctionArguments) -> Option<String> {
     let FunctionArguments::List(list) = args else {
         return None;
     };
@@ -180,9 +184,19 @@ fn get_variable(args: &FunctionArguments) -> Option<ConstExpr> {
         return None;
     };
     match &v.value {
-        AstValue::SingleQuotedString(name) => Some(ConstExpr::GetVariable(name.clone())),
+        AstValue::SingleQuotedString(name) => Some(name.clone()),
         _ => None,
     }
+}
+
+/// The name in a call `GETVARIABLE('name')`; `None` for any other call.
+pub(crate) fn getvariable_literal(f: &sqlparser::ast::Function) -> Option<String> {
+    let [sqlparser::ast::ObjectNamePart::Identifier(id)] = f.name.0.as_slice() else {
+        return None;
+    };
+    (id.quote_style.is_none() && id.value.eq_ignore_ascii_case("getvariable"))
+        .then(|| getvariable_name(&f.args))
+        .flatten()
 }
 
 /// `expr` without any enclosing parentheses: `+(5)` types like `+5`.

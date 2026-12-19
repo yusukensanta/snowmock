@@ -8,6 +8,7 @@
 //! - [`ident`]: Snowflake identifier rules (unquoted names are upper-cased).
 //! - [`types`] and [`value`]: Snowflake data types and single values.
 
+pub mod civil;
 pub mod clock;
 pub mod error;
 pub mod ident;

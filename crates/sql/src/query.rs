@@ -1296,18 +1296,69 @@ pub enum BindLiteral {
     Text(String),
     /// TRUE / FALSE.
     Boolean(bool),
+    /// `CAST('<text>' AS <ty>)`, or `CAST(NULL AS <ty>)` without text: a value
+    /// whose type is not one a plain literal has (dates, times, timestamps,
+    /// binary). `ty` is a type name the service builds, such as `DATE`.
+    Cast {
+        /// The value as text.
+        text: Option<String>,
+        /// The type to cast to.
+        ty: String,
+    },
 }
 
 impl BindLiteral {
-    fn into_expr(self) -> Expr {
+    fn into_expr(self) -> snowmock_core::SfResult<Expr> {
         use sqlparser::ast::Value as V;
-        Expr::value(match self {
+        Ok(Expr::value(match self {
             Self::Null => V::Null,
             Self::Number(n) => V::Number(n, false),
-            Self::Text(t) => V::SingleQuotedString(t),
+            Self::Text(t) => string_literal(t),
             Self::Boolean(b) => V::Boolean(b),
-        })
+            Self::Cast { text, ty } => return cast_expr(text, &ty),
+        }))
     }
+}
+
+/// A string value as a literal that prints back the same text. sqlparser
+/// prints a quoted string with only the quote doubled, and the engine's SQL
+/// reader treats a backslash as an escape, so a text with a backslash goes in
+/// dollar quotes, which have no escapes.
+fn string_literal(text: String) -> sqlparser::ast::Value {
+    use sqlparser::ast::{DollarQuotedString, Value as V};
+    if !text.contains('\\') {
+        return V::SingleQuotedString(text);
+    }
+    let mut tag = String::new();
+    while text.contains(&format!("${tag}$")) {
+        tag.push('t');
+    }
+    V::DollarQuotedString(DollarQuotedString {
+        value: text,
+        tag: (!tag.is_empty()).then_some(tag),
+    })
+}
+
+/// `CAST(<text> AS <ty>)`, normalised like any cast in a query. The text is
+/// put into the tree as a value, never re-read as SQL, so no character in it
+/// (quotes, backslashes) can change its meaning.
+fn cast_expr(text: Option<String>, ty: &str) -> snowmock_core::SfResult<Expr> {
+    let sql = format!("CAST(NULL AS {ty})");
+    let mut expr = sqlparser::parser::Parser::new(&sqlparser::dialect::SnowflakeDialect {})
+        .try_with_sql(&sql)
+        .and_then(|mut p| p.parse_expr())
+        .map_err(|e| snowmock_core::SfError::internal(format!("{sql}: {e}")))?;
+    if let (Some(text), Expr::Cast { expr: inner, .. }) = (text, &mut expr) {
+        **inner = Expr::value(string_literal(text));
+    }
+    let _ = VisitMut::visit(
+        &mut expr,
+        &mut Normalize {
+            source: Source::new(&sql),
+            values_seen: 0,
+        },
+    );
+    Ok(expr)
 }
 
 /// Replaces placeholders in `node` with literals from `value(position,
@@ -1330,8 +1381,73 @@ fn substitute<T: VisitMut>(
             .ok_or_else(|| snowmock_core::SfError::not_supported(format!("bind placeholder {p}")))
             .and_then(|pos| value(pos, &Placeholder::new(p, v.span.start)));
         match literal {
-            Ok(l) => {
-                *e = l.into_expr();
+            Ok(l) => match l.into_expr() {
+                Ok(expr) => {
+                    *e = expr;
+                    ControlFlow::Continue(())
+                }
+                Err(err) => {
+                    failure = Some(err);
+                    ControlFlow::Break(())
+                }
+            },
+            Err(err) => {
+                failure = Some(err);
+                ControlFlow::Break(())
+            }
+        }
+    });
+    failure.map_or(Ok(()), Err)
+}
+
+/// A reference to a session variable inside a query.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VariableRef<'a> {
+    /// `$name`, with the canonical name.
+    Dollar(&'a str),
+    /// `GETVARIABLE('name')`, with the name as written.
+    Get(&'a str),
+}
+
+/// Replaces `$name` and `GETVARIABLE('name')` in `node` with literals from
+/// `value(reference, placeholder)`.
+fn substitute_variables<T: VisitMut>(
+    node: &mut T,
+    value: &dyn Fn(VariableRef<'_>, &Placeholder) -> snowmock_core::SfResult<BindLiteral>,
+) -> snowmock_core::SfResult<()> {
+    let mut failure = None;
+    let _ = sqlparser::ast::visit_expressions_mut(node, |e| {
+        let (name, get, at) = match &*e {
+            Expr::Value(v) => {
+                let sqlparser::ast::Value::Placeholder(p) = &v.value else {
+                    return ControlFlow::Continue(());
+                };
+                let Some(name) = crate::select::variable_name(p) else {
+                    return ControlFlow::Continue(());
+                };
+                (name, false, Placeholder::new(p, v.span.start))
+            }
+            Expr::Function(f) => {
+                let Some(name) = crate::select::getvariable_literal(f) else {
+                    return ControlFlow::Continue(());
+                };
+                let at = Placeholder {
+                    text: "GETVARIABLE".to_string(),
+                    line: 1,
+                    position: 0,
+                };
+                (name, true, at)
+            }
+            _ => return ControlFlow::Continue(()),
+        };
+        let reference = if get {
+            VariableRef::Get(&name)
+        } else {
+            VariableRef::Dollar(&name)
+        };
+        match value(reference, &at).and_then(BindLiteral::into_expr) {
+            Ok(expr) => {
+                *e = expr;
                 ControlFlow::Continue(())
             }
             Err(err) => {
@@ -1458,6 +1574,20 @@ impl SqlQuery {
             ControlFlow::<()>::Continue(())
         });
         *query
+    }
+
+    /// The query with every session variable (`$name`, `GETVARIABLE('name')`)
+    /// replaced by the literal `value` returns for it.
+    ///
+    /// # Errors
+    /// Whatever `value` returns (e.g. `002211` for a variable that is not set).
+    pub fn with_variables(
+        &self,
+        value: &dyn Fn(VariableRef<'_>, &Placeholder) -> snowmock_core::SfResult<BindLiteral>,
+    ) -> snowmock_core::SfResult<Self> {
+        let mut out = self.clone();
+        substitute_variables(&mut *out.query, value)?;
+        Ok(out)
     }
 
     /// The query with every placeholder replaced by its bind's literal.
@@ -1858,6 +1988,40 @@ mod tests {
             "current_timestamp()"
         );
         assert_eq!(engine_expr("'n/a'").unwrap(), "'n/a'");
+    }
+
+    #[test]
+    fn variables_become_literals_and_casts() {
+        let q = query(
+            "select a + $x from t where b = $Y and c = getvariable('Z') and d = ? and e = $1",
+        );
+        let seen = std::cell::RefCell::new(Vec::new());
+        let out = q
+            .with_variables(&|r, _| {
+                seen.borrow_mut().push(format!("{r:?}"));
+                Ok(match r {
+                    VariableRef::Dollar("X") => BindLiteral::Number("5".into()),
+                    VariableRef::Dollar(_) => BindLiteral::Cast {
+                        text: Some("2026-12-18".into()),
+                        ty: "DATE".into(),
+                    },
+                    VariableRef::Get(_) => BindLiteral::Cast {
+                        text: None,
+                        ty: "VARCHAR(134217728)".into(),
+                    },
+                })
+            })
+            .unwrap();
+        // `?` and `$1` are not variables.
+        assert_eq!(
+            seen.into_inner(),
+            ["Dollar(\"X\")", "Dollar(\"Y\")", "Get(\"Z\")"]
+        );
+        let sql = out.render(&qualify);
+        assert!(sql.contains(r#""A" + 5"#), "{sql}");
+        assert!(sql.contains("CAST('2026-12-18' AS DATE)"), "{sql}");
+        assert!(sql.contains("CAST(NULL AS VARCHAR(134217728))"), "{sql}");
+        assert!(sql.contains('?') && sql.contains("$1"), "{sql}");
     }
 
     #[test]
