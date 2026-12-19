@@ -330,7 +330,9 @@ mod tests {
     #[test]
     fn set_rejects_a_stacked_sign_like_a_select() {
         for sql in ["set v = -+5", "set v = +-5", "set v = - -5"] {
-            let err = crate::compile(sql).expect_err(sql);
+            let Err(err) = crate::compile(sql) else {
+                panic!("{sql} should fail");
+            };
             assert_eq!(
                 (err.code.as_str(), err.sqlstate.as_str()),
                 ("001005", "42P13"),
