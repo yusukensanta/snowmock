@@ -1,4 +1,4 @@
-# Partition pruning
+# Partition pruning (fidelity L2)
 
 ## How Snowflake does it
 

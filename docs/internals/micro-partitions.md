@@ -54,8 +54,8 @@ The work follows Snowflake's three layers. Each layer's crate does only its own 
   - `UPDATE`/`DELETE`/`MERGE`.
 - Functions and operators are DataFusion's. Many match Snowflake's names and behaviour, but not all.
   - Unknown functions fail with `002140`. Context functions (`CURRENT_USER()`, …) only work in engine-free SELECT statements.
-  - Result types of arithmetic follow DataFusion's rules, not Snowflake's precision rules.
-- Repeated result names: a reference to a repeated name is `002028` as on Snowflake, but only where the SQL layer sees the repeat. A wildcard over a subquery or CTE is expanded only when that query's SELECT list names every column (no wildcard in it, no column list on it), and only when it is the one source of the FROM: `select *, a from (select * from t)` and `select *, a from (select 1 a) d, (select 2 b) e` still fail in the engine (`000013`), and a reference through them isn't ambiguous. `HAVING` over a repeated alias isn't checked (#142, #236).
+  - Result types of arithmetic follow Snowflake's rules for number literals and `+ - * / %`; see [arithmetic](arithmetic.md).
+- Repeated result names: a reference to a repeated name is `002028` as on Snowflake, but only where the SQL layer sees the repeat. A wildcard over a subquery or CTE is expanded only when that query's SELECT list names every column (no wildcard in it, no column list on it), and only when it is the one source of the FROM: `select *, a from (select * from t)` and `select *, a from (select 1 a) d, (select 2 b) e` still fail in the engine (`000013`), and a reference through them isn't ambiguous. `HAVING` over a repeated alias isn't checked (#249).
 - Error codes for conversion failures are snowmock's best knowledge until compared with recorded output (#36).
 
 ## Try it
