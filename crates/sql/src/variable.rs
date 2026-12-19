@@ -296,6 +296,7 @@ fn values(sql: &str) -> SfResult<Values> {
     let (1, Some(Statement::Query(query))) = (statements.len(), statements.pop()) else {
         return Err(syntax("expected a list of values"));
     };
+    select::reject_sign_stacks(&query)?;
     match select::compile_query(&query, sql) {
         Ok(Compiled::ConstSelect(items)) => Ok(Values::Constants(
             items.into_iter().map(|i| i.expr).collect(),
@@ -324,6 +325,19 @@ mod tests {
             unscaled: n,
             scale: 0,
         })
+    }
+
+    #[test]
+    fn set_rejects_a_stacked_sign_like_a_select() {
+        for sql in ["set v = -+5", "set v = +-5", "set v = - -5"] {
+            let err = crate::compile(sql).expect_err(sql);
+            assert_eq!(
+                (err.code.as_str(), err.sqlstate.as_str()),
+                ("001005", "42P13"),
+                "{sql}"
+            );
+        }
+        assert_eq!(set_of("set v = -(-5)"), [("V".to_string(), one(5))]);
     }
 
     #[test]
