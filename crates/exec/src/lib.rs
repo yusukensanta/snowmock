@@ -138,6 +138,9 @@ pub struct StatementTime {
     /// The session's `TIMEZONE`, a tz database name. `CURRENT_TIME` gives
     /// the wall-clock time there.
     pub time_zone: String,
+    /// The session's `WEEK_START`: 0 and 1 start a week on Monday, 2 to 7 on
+    /// Tuesday to Sunday. `TRUNC(..., 'WEEK')` reads it.
+    pub week_start: u8,
 }
 
 impl From<Timestamp> for StatementTime {
@@ -146,6 +149,7 @@ impl From<Timestamp> for StatementTime {
         Self {
             start,
             time_zone: "UTC".into(),
+            week_start: 0,
         }
     }
 }
@@ -401,7 +405,7 @@ fn context(
     let state = SessionStateBuilder::new()
         .with_config(config)
         .with_expr_planners(vec![
-            Arc::new(date_trunc::Planner::new(&time.time_zone)),
+            Arc::new(date_trunc::Planner::new(&time.time_zone, time.week_start)),
             Arc::new(int_args::Planner::new()),
             Arc::new(null_args::Planner::new()),
             Arc::new(number_funcs::Planner::new()),
@@ -1572,6 +1576,7 @@ mod tests {
         StatementTime {
             start,
             time_zone: zone.into(),
+            week_start: 0,
         }
     }
 
