@@ -776,7 +776,7 @@ fn conversion_error(ty: SfType, sample: &str) -> SfError {
         SfType::TimestampNtz { .. } | SfType::TimestampLtz { .. } | SfType::TimestampTz { .. } => {
             ("100035", "Timestamp")
         }
-        _ => ("100038", "Numeric value"),
+        _ => return cast::numeric_not_recognized(sample),
     };
     SfError::new(
         code,

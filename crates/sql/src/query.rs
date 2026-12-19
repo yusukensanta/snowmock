@@ -20,6 +20,7 @@ use std::ops::ControlFlow;
 
 use snowmock_core::Ident as SfIdent;
 use snowmock_core::SfType;
+use snowmock_core::types::MAX_NUMBER_PRECISION;
 use sqlparser::ast::{
     CaseWhen, CastKind, DataType, ExactNumberInfo, ExcludeSelectItem, Expr, Function, FunctionArg,
     FunctionArgExpr, FunctionArgumentList, FunctionArguments, GroupByExpr, Ident, ObjectName,
@@ -30,6 +31,9 @@ use sqlparser::ast::{
 use sqlparser::tokenizer::Span;
 
 use crate::names::ObjName;
+
+/// `MAX_NUMBER_PRECISION` as a digit count.
+const MAX_PRECISION: usize = MAX_NUMBER_PRECISION as usize;
 
 /// Canonical and quoted: unquoted identifiers are upper-cased, then every
 /// identifier is double-quoted so the engine matches it exactly.
@@ -243,7 +247,7 @@ fn number_literal(expr: &mut Expr) {
     };
     if whole == 0
         && let (Ok(s), Ok(p)) = (i64::try_from(scale), u64::try_from(scale + 1))
-        && (1..38).contains(&s)
+        && (1..i64::from(MAX_NUMBER_PRECISION)).contains(&s)
     {
         let literal = Expr::value(sqlparser::ast::Value::Number(text.clone(), *long));
         *expr = Expr::Cast {
@@ -293,11 +297,17 @@ fn canonical_number(text: &str) -> Option<(String, usize)> {
     }
     let mut digits = digits.to_string();
     if scale < 0 {
-        digits.push_str(&"0".repeat(usize::try_from(-scale).ok().filter(|n| *n <= 38)?));
+        digits.push_str(
+            &"0".repeat(
+                usize::try_from(-scale)
+                    .ok()
+                    .filter(|n| *n <= MAX_PRECISION)?,
+            ),
+        );
         scale = 0;
     }
     let scale = usize::try_from(scale).ok()?;
-    (digits.len().max(scale) <= 38).then_some((digits, scale))
+    (digits.len().max(scale) <= MAX_PRECISION).then_some((digits, scale))
 }
 
 /// A cast as the engine runs it. Snowflake's fixed-point types (`NUMBER`,

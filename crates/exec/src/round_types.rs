@@ -30,9 +30,9 @@ use std::sync::Arc;
 
 use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::lit;
-use snowmock_core::SfError;
 
 use crate::arith::{Fixed, MAX_PRECISION, Operand, Parsed, operand, parse_number, string_literal};
+use crate::cast::numeric_not_recognized;
 
 /// The scale argument of a call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -108,13 +108,8 @@ pub(crate) fn plan(
         return Ok(None);
     };
     if let Some(text) = string_literal(first) {
-        let parsed = parse_number(text).ok_or_else(|| {
-            DataFusionError::External(Box::new(SfError::new(
-                "100038",
-                "22018",
-                format!("Numeric value '{text}' is not recognized"),
-            )))
-        })?;
+        let parsed = parse_number(text)
+            .ok_or_else(|| DataFusionError::External(Box::new(numeric_not_recognized(text))))?;
         match parsed {
             // Exact, at least `NUMBER(18,s)`.
             Parsed::Decimal(v, digits, scale, _) if raw_scale.is_some() => {

@@ -18,7 +18,7 @@
 use std::sync::Arc;
 
 use arrow::datatypes::DataType;
-use datafusion::common::Column;
+use datafusion::common::{Column, internal_err};
 use datafusion::error::Result;
 use datafusion::logical_expr::{
     Distinct, Expr, Join, Limit, LogicalPlan, Projection, Sort, Union, cast,
@@ -59,7 +59,7 @@ pub(crate) fn join(join: Join) -> Result<Join> {
     .recompute_schema()?;
     match schema {
         LogicalPlan::Join(join) => Ok(join),
-        _ => unreachable!("a join stays a join"),
+        other => internal_err!("a join stays a join, got {}", other.display()),
     }
 }
 

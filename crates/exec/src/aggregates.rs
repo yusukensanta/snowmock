@@ -35,10 +35,7 @@ use datafusion::logical_expr::{
     Aggregate, Expr, ExprSchemable, LogicalPlan, Projection, cast, lit, when,
 };
 
-use crate::arith::divide;
-
-/// The most digits a `NUMBER` holds.
-const MAX_PRECISION: u8 = 38;
+use crate::arith::{MAX_PRECISION, divide};
 
 /// `plan` with each `SUM` and `AVG` over a number typed as Snowflake types it.
 pub(crate) fn retype(plan: LogicalPlan) -> Result<LogicalPlan> {

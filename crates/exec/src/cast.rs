@@ -37,11 +37,16 @@ pub(crate) fn error(text: &str) -> Option<SfError> {
             } else if target.starts_with("Timestamp") {
                 not_recognized("100035", "Timestamp", value)
             } else {
-                not_recognized("100038", "Numeric value", value)
+                numeric_not_recognized(value)
             },
         );
     }
     out_of_range(text)
+}
+
+/// `100038`: a string that is not a number.
+pub(crate) fn numeric_not_recognized(value: &str) -> SfError {
+    not_recognized("100038", "Numeric value", value)
 }
 
 fn not_recognized(code: &str, what: &str, value: &str) -> SfError {
