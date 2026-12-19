@@ -1718,6 +1718,44 @@ mod tests {
     }
 
     #[test]
+    fn abs_sign_ceil_floor_literal_types_match_snowflake() {
+        // Recorded on Snowflake (#239): ABS and unary plus add a digit when
+        // the value is narrower than its scale plus two; SIGN is NUMBER(2,0);
+        // CEIL and FLOOR drop the scale and add a digit when there was one.
+        let svc = service();
+        let token = login(&svc).session_token;
+        let cases = [
+            ("abs(0.5)", "NUMBER(3,1)"),
+            ("abs(-0.5)", "NUMBER(3,1)"),
+            ("abs(12.5)", "NUMBER(3,1)"),
+            ("abs(5)", "NUMBER(2,0)"),
+            ("+0.5", "NUMBER(3,1)"),
+            ("+5", "NUMBER(2,0)"),
+            ("+1.50", "NUMBER(3,1)"),
+            ("+(0.5)", "NUMBER(3,1)"),
+            ("1 + +0.5", "NUMBER(4,1)"),
+            ("+(+5)", "NUMBER(2,0)"),
+            ("-(+5)", "NUMBER(2,0)"),
+            ("abs(abs(0.5))", "NUMBER(3,1)"),
+            ("ceil(abs(0.5))", "NUMBER(4,0)"),
+            ("sign(abs(0.5))", "NUMBER(2,0)"),
+            ("sign(0.5)", "NUMBER(2,0)"),
+            ("sign(-5)", "NUMBER(2,0)"),
+            ("ceil(0.5)", "NUMBER(3,0)"),
+            ("floor(0.5)", "NUMBER(3,0)"),
+            ("ceil(1.55)", "NUMBER(4,0)"),
+            ("floor(-1.55)", "NUMBER(4,0)"),
+            ("ceil(5)", "NUMBER(1,0)"),
+            ("abs(null)", "NUMBER(2,0)"),
+            ("ceil(null)", "NUMBER(18,0)"),
+        ];
+        for (expr, want) in cases {
+            let out = run(&svc, &token, &format!("select {expr}"));
+            assert_eq!(out.columns[0].ty.to_string(), want, "select {expr}");
+        }
+    }
+
+    #[test]
     fn arithmetic_types_and_rounds_as_snowflake_does() {
         // Recorded on Snowflake (#109).
         let svc = service();

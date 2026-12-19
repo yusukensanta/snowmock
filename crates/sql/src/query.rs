@@ -156,6 +156,8 @@ impl VisitorMut for Normalize<'_> {
 
     fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
         number_literal(expr);
+        unary_plus(expr);
+        ceil_floor(expr);
         time_cast(expr);
         timestamp_cast(expr);
         timestamp_tz_cast(expr);
@@ -492,6 +494,46 @@ fn timestamp_tz_cast(expr: &mut Expr) {
             Expr::value(sqlparser::ast::Value::Boolean(try_)),
         ],
     );
+}
+
+/// `+x` as `snowmock_plus(x)`: the engine drops a unary plus, but Snowflake
+/// types the result one digit wider, as `ABS` does (`+5` is `NUMBER(2,0)`).
+fn unary_plus(expr: &mut Expr) {
+    if let Expr::UnaryOp {
+        op: sqlparser::ast::UnaryOperator::Plus,
+        expr: inner,
+    } = expr
+    {
+        let inner = std::mem::replace(
+            inner.as_mut(),
+            Expr::Value(sqlparser::ast::Value::Null.into()),
+        );
+        *expr = call("snowmock_plus", vec![inner]);
+    }
+}
+
+/// `CEIL(x)` and `FLOOR(x)` as `snowmock_ceil(x)` and `snowmock_floor(x)`: the
+/// engine plans them without asking the planners that type the result as
+/// Snowflake does. A scale (`CEIL(x, 1)`) is left for the engine to refuse.
+fn ceil_floor(expr: &mut Expr) {
+    let (name, field) = match expr {
+        Expr::Ceil { field, .. } => ("snowmock_ceil", field),
+        Expr::Floor { field, .. } => ("snowmock_floor", field),
+        _ => return,
+    };
+    if !matches!(
+        field,
+        sqlparser::ast::CeilFloorKind::DateTimeField(sqlparser::ast::DateTimeField::NoDateTime)
+    ) {
+        return;
+    }
+    if let Expr::Ceil { expr: inner, .. } | Expr::Floor { expr: inner, .. } = expr {
+        let inner = std::mem::replace(
+            inner.as_mut(),
+            Expr::Value(sqlparser::ast::Value::Null.into()),
+        );
+        *expr = call(name, vec![inner]);
+    }
 }
 
 /// A call to the engine function `name` with `args`.
