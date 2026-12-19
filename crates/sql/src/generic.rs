@@ -765,10 +765,15 @@ pub(crate) fn compile(sql: &str) -> Option<SfResult<Compiled>> {
         "UNDROP" => undrop(&mut c),
         "DESCRIBE" | "DESC" => describe(&mut c),
         "SHOW" => show(&mut c),
-        "SET" | "UNSET" => Some(variable::compile(
-            &verb,
-            c.idx.get(c.pos).map_or(&[][..], |&i| &tokens[i..]),
-        )),
+        "SET" | "UNSET" => {
+            let from = c.idx.get(c.pos).copied().unwrap_or(tokens.len());
+            Some(variable::compile(
+                &verb,
+                sql,
+                &tokens[from..],
+                &spans[from..],
+            ))
+        }
         _ => None,
     }
 }

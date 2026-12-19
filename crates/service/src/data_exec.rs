@@ -9,7 +9,7 @@
 use snowmock_catalog::{ColumnStats, PartitionMeta, Table, model::does_not_exist};
 use snowmock_core::{SfError, SfResult, SfType, Value};
 use snowmock_exec::{ColumnSpec, ResultColumn, ScanStats, StatementTime, TableInput};
-use snowmock_sql::{BindLiteral, ObjName, SqlQuery, engine_expr};
+use snowmock_sql::{BindLiteral, ObjName, SqlQuery, VariableRef, engine_expr};
 
 use crate::catalog_exec::{CatalogExec, Output};
 use crate::{Bind, Column};
@@ -120,9 +120,39 @@ impl CatalogExec<'_> {
     /// The query with `$name` and `GETVARIABLE('name')` replaced by the
     /// session's variables.
     fn with_variables(&self, query: &SqlQuery) -> SfResult<SqlQuery> {
-        query.with_variables(&|reference, at| {
-            crate::variables::reference(self.variables, reference, at)
+        query.with_variables(&|reference, at| match reference {
+            VariableRef::GetComputed(arg) => {
+                let name = self.constant_text(arg)?;
+                Ok(crate::variables::get_literal(
+                    self.variables,
+                    name.as_deref(),
+                ))
+            }
+            other => crate::variables::reference(self.variables, other, at),
         })
+    }
+
+    /// The text `arg`, the argument of `GETVARIABLE`, computes: the engine
+    /// evaluates it. `None` for NULL.
+    fn constant_text(&self, arg: &str) -> SfResult<Option<String>> {
+        let not_constant = |found: &str| {
+            SfError::new(
+                "001015",
+                "22023",
+                format!(
+                    "SQL compilation error:\nargument 0 to function GETVARIABLE needs to be constant, found '{found}'"
+                ),
+            )
+        };
+        let result = self
+            .engine
+            .query(&format!("SELECT {arg}"), Vec::new(), self.statement_time())
+            .map_err(|_| not_constant(arg))?;
+        match result.rows.first().and_then(|row| row.first()) {
+            Some(Value::Text(name)) => Ok(Some(name.clone())),
+            Some(Value::Null) => Ok(None),
+            _ => Err(not_constant(&format!("CAST({arg} AS VARCHAR(134217728))"))),
+        }
     }
 
     /// Fills in placeholders from scalar binds.
