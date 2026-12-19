@@ -1,0 +1,22 @@
+# Golden output columns of SHOW SCHEMA VARIABLES.
+# Recorded from a real Snowflake account on 2026-12-19 (Python connector 5.x,
+# cursor.description) with no variables present; see `source`. The recording has
+# no fractional-second scale for TIMESTAMP_LTZ, so the (3) is snowmock's, and no
+# length for VARCHAR, so the length is Snowflake's default.
+command: SHOW SCHEMA VARIABLES
+source: https://github.com/yusukensanta/snowmock/issues/241
+docs: https://docs.snowflake.com/en/sql-reference/sql/show-schema-variables
+verified: true
+note: "Snowflake's CREATE VARIABLE syntax was not found, so no row was recorded."
+columns:
+  - { name: created_on, type: "TIMESTAMP_LTZ(3)", nullable: true }
+  - { name: name, type: "VARCHAR(16777216)", nullable: true }
+  - { name: database_name, type: "VARCHAR(16777216)", nullable: true }
+  - { name: schema_name, type: "VARCHAR(16777216)", nullable: true }
+  - { name: data_type, type: "VARCHAR(16777216)", nullable: true }
+  - { name: value, type: "VARCHAR(16777216)", nullable: true }
+  - { name: default, type: "VARCHAR(16777216)", nullable: true }
+  - { name: is_constant, type: "VARCHAR(16777216)", nullable: true }
+  - { name: owner, type: "VARCHAR(16777216)", nullable: true }
+  - { name: comment, type: "VARCHAR(16777216)", nullable: true }
+  - { name: owner_role_type, type: "VARCHAR(16777216)", nullable: true }

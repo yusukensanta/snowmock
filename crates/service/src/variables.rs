@@ -168,11 +168,20 @@ pub(crate) fn reference(
             Some(v) => literal(v),
             None => Err(at.missing_variable(name)),
         },
-        // The name is matched as given: `'a'` does not find `A`.
-        VariableRef::Get(name) => Ok(BindLiteral::Cast {
-            text: variables.get(name).and_then(|v| getvariable_text(&v.value)),
-            ty: "VARCHAR(134217728)".to_string(),
-        }),
+        VariableRef::Get(name) => Ok(get_literal(variables, Some(name))),
+        // The caller computes the name first, see `get_literal`.
+        VariableRef::GetComputed(_) => Err(SfError::internal("GETVARIABLE of an expression")),
+    }
+}
+
+/// What `GETVARIABLE(name)` stands for inside a query: the variable's text,
+/// or NULL. The name is matched as given: `'a'` does not find `A`.
+pub(crate) fn get_literal(variables: &Variables, name: Option<&str>) -> BindLiteral {
+    BindLiteral::Cast {
+        text: name
+            .and_then(|n| variables.get(n))
+            .and_then(|v| getvariable_text(&v.value)),
+        ty: "VARCHAR(134217728)".to_string(),
     }
 }
 

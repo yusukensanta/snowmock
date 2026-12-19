@@ -200,6 +200,24 @@ pub(crate) fn getvariable_literal(f: &sqlparser::ast::Function) -> Option<String
         .flatten()
 }
 
+/// The argument of a call `GETVARIABLE(<expression>)` that is not a string
+/// literal, as SQL text; `None` for any other call.
+pub(crate) fn getvariable_computed(f: &sqlparser::ast::Function) -> Option<String> {
+    let [sqlparser::ast::ObjectNamePart::Identifier(id)] = f.name.0.as_slice() else {
+        return None;
+    };
+    if id.quote_style.is_some() || !id.value.eq_ignore_ascii_case("getvariable") {
+        return None;
+    }
+    let FunctionArguments::List(list) = &f.args else {
+        return None;
+    };
+    let [FunctionArg::Unnamed(FunctionArgExpr::Expr(arg))] = list.args.as_slice() else {
+        return None;
+    };
+    Some(arg.to_string())
+}
+
 /// `expr` without any enclosing parentheses: `+(5)` types like `+5`.
 fn unparenthesized(mut expr: &Expr) -> &Expr {
     while let Expr::Nested(inner) = expr {
