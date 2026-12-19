@@ -5,9 +5,10 @@ use snowmock_core::types::MAX_NUMBER_PRECISION;
 use snowmock_core::{Ident, SfError, SfResult, SfType, Value};
 use sqlparser::ast::{
     Expr, FunctionArg, FunctionArgExpr, FunctionArguments, GroupByExpr, ObjectNamePart, Query,
-    Select, SelectItem, SetExpr, UnaryOperator, Value as AstValue,
+    Select, SelectItem, SetExpr, UnaryOperator, Value as AstValue, Visit, Visitor,
 };
 use sqlparser::tokenizer::Location;
+use std::ops::ControlFlow;
 
 use crate::source::{Source, computed_name};
 use crate::{Compiled, ConstExpr, ConstItem, ContextFunction, not_supported};
@@ -61,12 +62,30 @@ pub(crate) fn compile_query(query: &Query, sql: &str) -> SfResult<Compiled> {
     Ok(Compiled::ConstSelect(items))
 }
 
+/// Whether a GROUP BY names something. Without a FROM the only thing it can
+/// name is an alias of the SELECT list, which the engine path checks for a
+/// repeat (`002028`); a GROUP BY of constants (`group by 1`) changes nothing.
+fn groups_by_name(group_by: &GroupByExpr) -> bool {
+    struct Names(bool);
+    impl Visitor for Names {
+        type Break = ();
+        fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+            if matches!(expr, Expr::Identifier(_) | Expr::CompoundIdentifier(_)) {
+                self.0 = true;
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    let mut names = Names(false);
+    let _ = group_by.visit(&mut names);
+    names.0
+}
+
 pub(crate) fn is_constant_select_shape(select: &Select) -> bool {
     select.from.is_empty()
         && select.selection.is_none()
         && select.having.is_none()
-        && matches!(&select.group_by,
-            GroupByExpr::Expressions(e, m) if e.is_empty() && m.is_empty())
+        && !groups_by_name(&select.group_by)
         && select.distinct.is_none()
         && select.top.is_none()
         && select.into.is_none()

@@ -838,7 +838,23 @@ impl Visitor for Correlated<'_> {
 
     fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
         self.scopes.push(match &*query.body {
-            SetExpr::Select(select) => self.ambiguity.inputs(select),
+            SetExpr::Select(select) => {
+                let mut inputs = self.ambiguity.inputs(select);
+                // The subquery's own aliases are names too (ORDER BY, WHERE,
+                // GROUP BY and HAVING may use them), but not an unaliased
+                // column, which only repeats the name of its input.
+                if let Some(columns) = &mut inputs.columns {
+                    columns.extend(select.projection.iter().filter_map(|item| match item {
+                        SelectItem::ExprWithAlias { expr, alias }
+                            if column_ref(expr).is_none_or(|c| c.value != alias.value) =>
+                        {
+                            Some(column_name(&alias.value).to_string())
+                        }
+                        _ => None,
+                    }));
+                }
+                inputs
+            }
             _ => Inputs {
                 columns: None,
                 qualifiers: BTreeSet::new(),
@@ -2692,6 +2708,11 @@ mod tests {
             "select (select y.a from (select 9 a) y) from (select 1 a, 2 a) x",
             "select (select x.a from (select 7 a) x) from (select 1 a, 2 a) x",
             "select (select a) from (select 1 a, 2 b)",
+            // The subquery's own alias is the name it means.
+            "select (select 5 a order by a) from (select 1 a, 2 a)",
+            "select (select 5 a where a = 5) from (select 1 a, 2 a)",
+            "select (select 5 a group by a) from (select 1 a, 2 a)",
+            "select (select 5 a having a = 5) from (select 1 a, 2 a)",
         ] {
             assert!(check(sql).is_ok(), "{sql}");
         }

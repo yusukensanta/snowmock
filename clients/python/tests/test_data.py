@@ -117,11 +117,16 @@ def test_wildcards_may_repeat_names_but_naming_a_repeat_is_ambiguous(cur):
         ("select 1 as a, 2 as a from (select 5 a) group by a", ["A", "A"], [(1, 2)]),
         ("select 1 as a, 2 as a group by 1", ["A", "A"], [(1, 2)]),
         ("select (select a from (select 9 a)) from (select 1 a, 2 a) x", None, [(9,)]),
+        ("select (select 5 a order by a) from (select 1 a, 2 a)", None, [(5,)]),
+        ("select 1 group by 1", ["1"], [(1,)]),
     ]:
         cur.execute(sql)
         if names:
             assert [d.name for d in cur.description] == names, sql
-        assert cur.fetchall() == rows, sql
+        if rows is not None:
+            assert cur.fetchall() == rows, sql
+    cur.execute("select current_user() group by 1")
+    assert len(cur.fetchall()) == 1
     for sql in [
         "select a from (select *, a from (select 1 a))",
         "with c as (select 1 a) select a from (select *, a from c)",
