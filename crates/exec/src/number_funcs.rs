@@ -28,13 +28,13 @@
 use std::sync::Arc;
 
 use arrow::datatypes::DataType;
-use datafusion::common::{DFSchema, ScalarValue, internal_err};
+use datafusion::common::{DFSchema, ScalarValue};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::expr::{Case, ScalarFunction};
 use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawScalarExpr};
 use datafusion::logical_expr::{
     Cast, ColumnarValue, Expr, ExprSchemable, Operator, ScalarFunctionArgs, ScalarUDF,
-    ScalarUDFImpl, Signature, Volatility, lit,
+    ScalarUDFImpl, Signature, Volatility, lit, when,
 };
 use snowmock_core::SfError;
 
@@ -93,7 +93,8 @@ impl ScalarUDFImpl for Placeholder {
         if let (PLUS, Some(v)) = (self.name, args.args.into_iter().next()) {
             Ok(v)
         } else {
-            internal_err!("{} is planned away", self.name)
+            // A call the planner could not plan, such as `CEIL(x, 1.5)`.
+            datafusion::common::not_impl_err!("{} with these arguments", self.name)
         }
     }
 }
@@ -209,22 +210,44 @@ impl Planner {
                 let (Ok(places), true) = (i32::try_from(k), ty.is_floating() || text) else {
                     return Ok(PlannerResult::Original(expr));
                 };
-                let factor = lit(10_f64.powi(places));
                 let x = Expr::Cast(Cast::new(Box::new(arg.clone()), DataType::Float64));
-                let scaled = Expr::BinaryExpr(datafusion::logical_expr::BinaryExpr::new(
-                    Box::new(x),
-                    Operator::Multiply,
-                    Box::new(factor.clone()),
-                ));
+                // Past the range of a double every value has no digit below
+                // the place: the value stays as it is.
+                if places > 300 {
+                    return Ok(PlannerResult::Planned(x));
+                }
+                let factor = lit(10_f64.powi(places));
+                let binary = |l: Expr, op, r: Expr| {
+                    Expr::BinaryExpr(datafusion::logical_expr::BinaryExpr::new(
+                        Box::new(l),
+                        op,
+                        Box::new(r),
+                    ))
+                };
                 let rounded =
-                    Expr::ScalarFunction(ScalarFunction::new_udf(func.clone(), vec![scaled]));
-                Ok(PlannerResult::Planned(Expr::BinaryExpr(
-                    datafusion::logical_expr::BinaryExpr::new(
-                        Box::new(rounded),
-                        Operator::Divide,
-                        Box::new(factor),
+                    |v: Expr| Expr::ScalarFunction(ScalarFunction::new_udf(func.clone(), vec![v]));
+                let scaled = binary(x.clone(), Operator::Multiply, factor.clone());
+                let result = binary(rounded(scaled), Operator::Divide, factor.clone());
+                // The product can land a hair past a whole number
+                // (1.1 * 10 is 11.000000000000002); then the place one unit
+                // nearer x is already on the right side of it.
+                let (step, side) = if ceil {
+                    (Operator::Minus, Operator::GtEq)
+                } else {
+                    (Operator::Plus, Operator::LtEq)
+                };
+                let nearer = binary(
+                    binary(
+                        rounded(binary(x.clone(), Operator::Multiply, factor.clone())),
+                        step,
+                        lit(1_f64),
                     ),
-                )))
+                    Operator::Divide,
+                    factor,
+                );
+                Ok(PlannerResult::Planned(
+                    when(binary(nearer.clone(), side, x), nearer).otherwise(result)?,
+                ))
             }
         }
     }

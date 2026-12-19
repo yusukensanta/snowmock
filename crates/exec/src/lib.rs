@@ -1012,6 +1012,40 @@ mod tests {
         );
     }
 
+    #[test]
+    fn ceil_floor_of_a_float_to_a_scale_ignores_multiplication_error() {
+        let engine = Engine::new(PartitionStore::in_memory());
+        // 1.1 * 10 is 11.000000000000002 and 0.29 * 100 is 28.999999999999996.
+        let res = engine
+            .query(
+                "select snowmock_ceil(cast(1.1 as double), 1), snowmock_ceil(cast(0.7 as double), 1), \
+                 snowmock_floor(cast(0.29 as double), 2), snowmock_ceil(cast(1.15 as double), 1), \
+                 snowmock_floor(cast(-1.15 as double), 1), snowmock_ceil(cast(1.5 as double), 400)",
+                vec![],
+                T0,
+            )
+            .unwrap();
+        assert_eq!(
+            res.rows[0],
+            vec![
+                Value::Float(1.1),
+                Value::Float(0.7),
+                Value::Float(0.29),
+                Value::Float(1.2),
+                Value::Float(-1.2),
+                Value::Float(1.5),
+            ]
+        );
+        // A scale the planner cannot use is an error, not a panic.
+        for q in [
+            "select snowmock_ceil(1.234, 1.5)",
+            "select snowmock_floor(1.234, 99999999999999999999)",
+        ] {
+            let err = engine.query(q, vec![], T0).unwrap_err();
+            assert_eq!(err.code, "SNOWMOCK-0001", "{q}");
+        }
+    }
+
     /// The statement start time tests run with: 2024-03-01 12:34:56.789012 UTC.
     const T0: Timestamp = Timestamp::from_micros(1_709_296_496_789_012);
     const DAY_MICROS: i64 = 86_400 * 1_000_000;
