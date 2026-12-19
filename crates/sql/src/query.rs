@@ -106,6 +106,7 @@ impl VisitorMut for Normalize<'_> {
                 }
             }
         }
+        drop_plus_in_limits(query);
         alias_projection(&mut query.body, self.source.as_ref());
         ControlFlow::Continue(())
     }
@@ -156,6 +157,8 @@ impl VisitorMut for Normalize<'_> {
 
     fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
         number_literal(expr);
+        unary_plus(expr);
+        ceil_floor(expr);
         time_cast(expr);
         timestamp_cast(expr);
         timestamp_tz_cast(expr);
@@ -492,6 +495,81 @@ fn timestamp_tz_cast(expr: &mut Expr) {
             Expr::value(sqlparser::ast::Value::Boolean(try_)),
         ],
     );
+}
+
+/// A `+` before a `LIMIT` or `OFFSET` count is dropped before [`unary_plus`]
+/// sees it: the engine needs an integer there, and `snowmock_plus` gives a
+/// `DECIMAL`. (Snowflake itself rejects such a sign with a syntax error.)
+fn drop_plus_in_limits(query: &mut Query) {
+    use sqlparser::ast::{LimitClause, UnaryOperator};
+    fn strip(expr: &mut Expr) {
+        while let Expr::UnaryOp {
+            op: UnaryOperator::Plus,
+            expr: inner,
+        } = expr
+        {
+            let inner = std::mem::replace(
+                inner.as_mut(),
+                Expr::Value(sqlparser::ast::Value::Null.into()),
+            );
+            *expr = inner;
+        }
+    }
+    match &mut query.limit_clause {
+        Some(LimitClause::LimitOffset { limit, offset, .. }) => {
+            if let Some(limit) = limit {
+                strip(limit);
+            }
+            if let Some(offset) = offset {
+                strip(&mut offset.value);
+            }
+        }
+        Some(LimitClause::OffsetCommaLimit { offset, limit }) => {
+            strip(offset);
+            strip(limit);
+        }
+        None => {}
+    }
+}
+
+/// `+x` as `snowmock_plus(x)`: the engine drops a unary plus, but Snowflake
+/// types the result one digit wider, as `ABS` does (`+5` is `NUMBER(2,0)`).
+fn unary_plus(expr: &mut Expr) {
+    if let Expr::UnaryOp {
+        op: sqlparser::ast::UnaryOperator::Plus,
+        expr: inner,
+    } = expr
+    {
+        let inner = std::mem::replace(
+            inner.as_mut(),
+            Expr::Value(sqlparser::ast::Value::Null.into()),
+        );
+        *expr = call("snowmock_plus", vec![inner]);
+    }
+}
+
+/// `CEIL(x)` and `FLOOR(x)` as `snowmock_ceil(x)` and `snowmock_floor(x)`: the
+/// engine plans them without asking the planners that type the result as
+/// Snowflake does. A scale (`CEIL(x, 1)`) is left for the engine to refuse.
+fn ceil_floor(expr: &mut Expr) {
+    let (name, field) = match expr {
+        Expr::Ceil { field, .. } => ("snowmock_ceil", field),
+        Expr::Floor { field, .. } => ("snowmock_floor", field),
+        _ => return,
+    };
+    if !matches!(
+        field,
+        sqlparser::ast::CeilFloorKind::DateTimeField(sqlparser::ast::DateTimeField::NoDateTime)
+    ) {
+        return;
+    }
+    if let Expr::Ceil { expr: inner, .. } | Expr::Floor { expr: inner, .. } = expr {
+        let inner = std::mem::replace(
+            inner.as_mut(),
+            Expr::Value(sqlparser::ast::Value::Null.into()),
+        );
+        *expr = call(name, vec![inner]);
+    }
 }
 
 /// A call to the engine function `name` with `args`.
@@ -1749,6 +1827,29 @@ mod tests {
             q.render(&qualify),
             r#"SELECT "A" AS "A", "T"."Mixed" AS "Mixed", count(*) AS "COUNT(*)", "B" + 1 AS "TOTAL" FROM "DB"."S"."T" WHERE "A" > 1 ORDER BY "A""#
         );
+    }
+
+    #[test]
+    fn unary_plus_ceil_and_floor_are_renamed_for_the_engine() {
+        let q = query(
+            "select +5, +a, ceil(a), floor(a), ceil(a, 1), ceil(a to day), \"CEIL\"(a) from t limit 1 offset +2",
+        );
+        let sql = q.render(&qualify);
+        // The names are as written; only the engine call changes.
+        for want in [
+            r#"snowmock_plus(5) AS "+5""#,
+            r#"snowmock_plus("A") AS "+A""#,
+            r#"snowmock_ceil("A") AS "CEIL(A)""#,
+            r#"snowmock_floor("A") AS "FLOOR(A)""#,
+        ] {
+            assert!(sql.contains(want), "{want} in {sql}");
+        }
+        // A scale or a date part is left for the engine to refuse; a quoted
+        // name is another function.
+        assert!(sql.contains("CEIL(\"A\", 1)"), "{sql}");
+        assert!(sql.contains("TO DAY"), "{sql}");
+        assert!(sql.contains("\"CEIL\"(\"A\")"), "{sql}");
+        assert!(sql.ends_with("LIMIT 1 OFFSET 2"), "{sql}");
     }
 
     #[test]

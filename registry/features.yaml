@@ -188,7 +188,7 @@
   internals_note: docs/internals/sessions.md
 
 # ---- Seeded from Snowflake's llms.txt indexes by `cargo xtask registry seed`. ----
-- { id: 'fn.abs', kind: function, name: 'ABS', docs: 'https://docs.snowflake.com/en/sql-reference/functions/abs', level: L0, crate: null }
+- { id: 'fn.abs', kind: function, name: 'ABS', docs: 'https://docs.snowflake.com/en/sql-reference/functions/abs', level: L2, crate: snowmock-exec, internals_note: docs/internals/arithmetic.md }
 - { id: 'fn.accumulate', kind: function, name: 'ACCUMULATE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/accumulate', level: L0, crate: null }
 - { id: 'fn.acos', kind: function, name: 'ACOS', docs: 'https://docs.snowflake.com/en/sql-reference/functions/acos', level: L0, crate: null }
 - { id: 'fn.acosh', kind: function, name: 'ACOSH', docs: 'https://docs.snowflake.com/en/sql-reference/functions/acosh', level: L0, crate: null }
@@ -328,7 +328,7 @@
 - { id: 'fn.case', kind: function, name: 'CASE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/case', level: L2, crate: snowmock-exec, internals_note: docs/internals/conditional-expressions.md }
 - { id: 'fn.cast', kind: function, name: 'CAST , `::`', docs: 'https://docs.snowflake.com/en/sql-reference/functions/cast', level: L2, crate: snowmock-exec, internals_note: docs/internals/casts.md }
 - { id: 'fn.cbrt', kind: function, name: 'CBRT', docs: 'https://docs.snowflake.com/en/sql-reference/functions/cbrt', level: L0, crate: null }
-- { id: 'fn.ceil', kind: function, name: 'CEIL', docs: 'https://docs.snowflake.com/en/sql-reference/functions/ceil', level: L0, crate: null }
+- { id: 'fn.ceil', kind: function, name: 'CEIL', docs: 'https://docs.snowflake.com/en/sql-reference/functions/ceil', level: L2, crate: snowmock-exec, internals_note: docs/internals/arithmetic.md }
 - { id: 'fn.charindex', kind: function, name: 'CHARINDEX', docs: 'https://docs.snowflake.com/en/sql-reference/functions/charindex', level: L0, crate: null }
 - { id: 'fn.check_json', kind: function, name: 'CHECK_JSON', docs: 'https://docs.snowflake.com/en/sql-reference/functions/check_json', level: L0, crate: null }
 - { id: 'fn.check_xml', kind: function, name: 'CHECK_XML', docs: 'https://docs.snowflake.com/en/sql-reference/functions/check_xml', level: L0, crate: null }
@@ -785,7 +785,7 @@
 - { id: 'fn.fl_is_image', kind: function, name: 'FL_IS_IMAGE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/fl_is_image', level: L0, crate: null }
 - { id: 'fn.fl_is_video', kind: function, name: 'FL_IS_VIDEO', docs: 'https://docs.snowflake.com/en/sql-reference/functions/fl_is_video', level: L0, crate: null }
 - { id: 'fn.flatten', kind: function, name: 'FLATTEN', docs: 'https://docs.snowflake.com/en/sql-reference/functions/flatten', level: L0, crate: null }
-- { id: 'fn.floor', kind: function, name: 'FLOOR', docs: 'https://docs.snowflake.com/en/sql-reference/functions/floor', level: L0, crate: null }
+- { id: 'fn.floor', kind: function, name: 'FLOOR', docs: 'https://docs.snowflake.com/en/sql-reference/functions/floor', level: L2, crate: snowmock-exec, internals_note: docs/internals/arithmetic.md }
 - { id: 'fn.format_string_template', kind: function, name: 'FORMAT_STRING_TEMPLATE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/format_string_template', level: L0, crate: null }
 - { id: 'fn.generate_column_description', kind: function, name: 'GENERATE_COLUMN_DESCRIPTION', docs: 'https://docs.snowflake.com/en/sql-reference/functions/generate_column_description', level: L0, crate: null }
 - { id: 'fn.generate_postgres_access_token_for_user', kind: function, name: 'GENERATE_POSTGRES_ACCESS_TOKEN_FOR_USER', docs: 'https://docs.snowflake.com/en/sql-reference/functions/generate_postgres_access_token_for_user', level: L0, crate: null }
@@ -1080,7 +1080,7 @@
 - { id: 'fn.sha2', kind: function, name: 'SHA2 , SHA2_HEX', docs: 'https://docs.snowflake.com/en/sql-reference/functions/sha2', level: L0, crate: null }
 - { id: 'fn.sha2_binary', kind: function, name: 'SHA2_BINARY', docs: 'https://docs.snowflake.com/en/sql-reference/functions/sha2_binary', level: L0, crate: null }
 - { id: 'fn.show_python_packages_dependencies', kind: function, name: 'SHOW_PYTHON_PACKAGES_DEPENDENCIES', docs: 'https://docs.snowflake.com/en/sql-reference/functions/show_python_packages_dependencies', level: L0, crate: null }
-- { id: 'fn.sign', kind: function, name: 'SIGN', docs: 'https://docs.snowflake.com/en/sql-reference/functions/sign', level: L0, crate: null }
+- { id: 'fn.sign', kind: function, name: 'SIGN', docs: 'https://docs.snowflake.com/en/sql-reference/functions/sign', level: L2, crate: snowmock-exec, internals_note: docs/internals/arithmetic.md }
 - { id: 'fn.sin', kind: function, name: 'SIN', docs: 'https://docs.snowflake.com/en/sql-reference/functions/sin', level: L0, crate: null }
 - { id: 'fn.sinh', kind: function, name: 'SINH', docs: 'https://docs.snowflake.com/en/sql-reference/functions/sinh', level: L0, crate: null }
 - { id: 'fn.skew', kind: function, name: 'SKEW', docs: 'https://docs.snowflake.com/en/sql-reference/functions/skew', level: L0, crate: null }
