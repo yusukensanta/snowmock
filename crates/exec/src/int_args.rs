@@ -42,19 +42,31 @@
 //! Snowflake, #184). [`check_result_length`] checks each row's count before the
 //! function builds the string; the engine itself goes up to 2 GB.
 //!
+//! A `FLOAT` and a string are read the same way (recorded on Snowflake, #183):
+//! a `FLOAT` that doesn't fit 18 digits (9 for the 32-bit functions) fails with
+//! `100046`, and a string that isn't a number, or is past 64 bits, with
+//! `100038`. `REPEAT`'s count is read with its string ([`Step::Repeat`]),
+//! because its `100046` message shows the product of the two.
+//!
+//! `REGEXP_COUNT` and `REGEXP_INSTR` fail with `100050` for a position or
+//! occurrence below 1, and `CHR` with `100062` for a code that isn't a Unicode
+//! scalar value. `SPLIT_PART`'s constant index (`001016`) and a literal
+//! `ROUND` or `TRUNC` scale (`001040`) are checked when the call is planned.
+//!
 //! The functions and argument positions are listed in [`integer_args`].
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use arrow::array::{Array, ArrayRef, AsArray, Int64Array};
-use arrow::datatypes::{DataType, Decimal128Type, Field, FieldRef};
+use arrow::datatypes::{DataType, Decimal128Type, Field, FieldRef, Float64Type};
 use datafusion::common::{DFSchema, ScalarValue, internal_err};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::expr::ScalarFunction;
 use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawScalarExpr};
 use datafusion::logical_expr::{
-    ColumnarValue, Expr, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature,
-    Volatility, lit,
+    ColumnarValue, Expr, ExprSchemable, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF,
+    ScalarUDFImpl, Signature, Volatility, lit,
 };
 use datafusion::optimizer::simplify_expressions::{ExprSimplifier, SimplifyContext};
 use snowmock_core::SfError;
@@ -70,24 +82,50 @@ enum Range {
     Int64,
     /// 32 bits: `100038` past 64 bits, `100039` past 32.
     Int32,
-    /// `REPEAT`'s count: `100046` past 32 bits.
-    Count,
+    /// `SPLIT_PART`'s index: as [`Range::Int32`], and its result type is
+    /// nullable.
+    Part,
+    /// A regular expression's start position: 64 bits, and `100050` below 1.
+    Position,
+    /// A regular expression's occurrence: as [`Range::Position`].
+    Occurrence,
+    /// `CHR`'s code: `100062` unless it is a Unicode scalar value.
+    Code,
+}
+
+const RANGES: [Range; 8] = [
+    Range::Any,
+    Range::Length,
+    Range::Int64,
+    Range::Int32,
+    Range::Part,
+    Range::Position,
+    Range::Occurrence,
+    Range::Code,
+];
+
+impl Range {
+    /// Whether the function takes 32 bits, which is also what a `FLOAT`
+    /// argument is limited to (9 digits, not 64 bits' 18).
+    fn is_32_bit(self) -> bool {
+        matches!(self, Self::Int32 | Self::Part)
+    }
 }
 
 /// The smallest value [`Range::Any`] passes on.
 const MIN_ANY: i64 = i64::MIN + 1;
 
 /// The integer argument positions of an engine function, by its engine name.
-fn integer_args(name: &str) -> Option<(&'static [usize], Range)> {
+/// `REPEAT`'s count is read with its string ([`Step::Repeat`]).
+fn integer_args(name: &str) -> Option<&'static [(usize, Range)]> {
     Some(match name {
-        "substr" => (&[1], Range::Any),
-        "left" | "right" => (&[1], Range::Length),
-        "chr" => (&[0], Range::Any),
-        "regexp_count" => (&[2], Range::Int64),
-        "regexp_instr" => (&[2, 3], Range::Int64),
-        "lpad" | "rpad" | "round" | "trunc" => (&[1], Range::Int32),
-        "split_part" => (&[2], Range::Int32),
-        "repeat" => (&[1], Range::Count),
+        "left" | "right" => &[(1, Range::Length)],
+        "chr" => &[(0, Range::Code)],
+        "regexp_count" => &[(2, Range::Position)],
+        "regexp_instr" => &[(2, Range::Position), (3, Range::Occurrence)],
+        "lpad" | "rpad" | "round" | "trunc" => &[(1, Range::Int32)],
+        "split_part" => &[(2, Range::Part)],
+        "repeat" => &[],
         _ => return None,
     })
 }
@@ -95,46 +133,34 @@ fn integer_args(name: &str) -> Option<(&'static [usize], Range)> {
 /// Wraps a function's integer arguments (see the module docs).
 #[derive(Debug)]
 pub(crate) struct Planner {
-    any: Arc<ScalarUDF>,
-    length: Arc<ScalarUDF>,
-    int64: Arc<ScalarUDF>,
-    int32: Arc<ScalarUDF>,
-    count: Arc<ScalarUDF>,
+    udfs: HashMap<Range, Arc<ScalarUDF>>,
 }
 
 impl Planner {
     pub(crate) fn new() -> Self {
-        let udf = |range| Arc::new(ScalarUDF::from(IntegerArg::new(range)));
         Self {
-            any: udf(Range::Any),
-            length: udf(Range::Length),
-            int64: udf(Range::Int64),
-            int32: udf(Range::Int32),
-            count: udf(Range::Count),
+            udfs: RANGES
+                .into_iter()
+                .map(|range| (range, Arc::new(ScalarUDF::from(IntegerArg::new(range)))))
+                .collect(),
         }
     }
 
-    fn wrap(&self, args: Vec<Expr>, positions: &[usize], range: Range) -> Result<Vec<Expr>> {
-        let udf = match range {
-            Range::Any => &self.any,
-            Range::Length => &self.length,
-            Range::Int64 => &self.int64,
-            Range::Int32 => &self.int32,
-            Range::Count => &self.count,
-        };
+    fn wrap(&self, args: Vec<Expr>, positions: &[(usize, Range)]) -> Result<Vec<Expr>> {
         args.into_iter()
             .enumerate()
             .map(|(i, arg)| {
-                if !positions.contains(&i) {
+                let Some(&(_, range)) = positions.iter().find(|(p, _)| *p == i) else {
                     return Ok(arg);
+                };
+                if let Some(value) = constant_number(&arg) {
+                    let out = IntegerArg::new(range).to_int64(&value.to_array()?, false)?;
+                    return Ok(lit(ScalarValue::try_from_array(&out, 0)?));
                 }
-                match constant_number(&arg) {
-                    Some(value) => {
-                        let out = IntegerArg::new(range).to_int64(&value.to_array()?, false)?;
-                        Ok(lit(ScalarValue::try_from_array(&out, 0)?))
-                    }
-                    None => Ok(udf.call(vec![arg])),
-                }
+                let Some(udf) = self.udfs.get(&range) else {
+                    return internal_err!("no integer argument function for {range:?}");
+                };
+                Ok(udf.call(vec![arg]))
             })
             .collect()
     }
@@ -144,8 +170,7 @@ impl Planner {
     /// position of 0 becomes 1 here; one that may be negative needs each
     /// row's string, so the call needs [`Step::SubstrStart`].
     fn substr(&self, args: Vec<Expr>) -> Result<(Vec<Expr>, Option<Step>)> {
-        let mut args = self.wrap(args, &[1], Range::Any)?;
-        args = self.wrap(args, &[2], Range::Length)?;
+        let mut args = self.wrap(args, &[(1, Range::Any), (2, Range::Length)])?;
         let step = match args.get_mut(1) {
             None | Some(Expr::Literal(ScalarValue::Int64(None) | ScalarValue::Null, _)) => None,
             Some(Expr::Literal(ScalarValue::Int64(Some(p)), _)) if *p > 0 => None,
@@ -159,20 +184,16 @@ impl Planner {
     }
 }
 
-/// Whether a `REPEAT`, `LPAD` or `RPAD` call needs its count checked against
-/// the longest string (see [`Step::ResultLength`]). A constant count that
-/// can't be too long (1 or less for `REPEAT`, up to the longest string for a
-/// pad) needs no check.
-fn result_length_step(args: &[Expr], grow: Grow) -> Option<Step> {
+/// Whether an `LPAD` or `RPAD` call needs its count checked against the
+/// longest string (see [`Step::ResultLength`]). A constant count up to the
+/// longest string can't be too long.
+fn result_length_step(args: &[Expr]) -> Option<Step> {
     let fits = match args.get(1)? {
         Expr::Literal(ScalarValue::Int64(None) | ScalarValue::Null, _) => true,
-        Expr::Literal(ScalarValue::Int64(Some(n)), _) => match grow {
-            Grow::Repeat => *n <= 1,
-            Grow::Pad => *n <= i64::from(MAX_STRING),
-        },
+        Expr::Literal(ScalarValue::Int64(Some(n)), _) => *n <= i64::from(MAX_STRING),
         _ => false,
     };
-    (!fits).then_some(Step::ResultLength(grow))
+    (!fits).then_some(Step::ResultLength(Grow::Pad))
 }
 
 /// The value of `expr` if it is a constant number.
@@ -208,20 +229,34 @@ impl ExprPlanner for Planner {
             let (args, step) = self.substr(expr.args)?;
             expr.args = args;
             step
-        } else if let Some((positions, range)) = integer_args(expr.func.name()) {
+        } else if let Some(positions) = integer_args(expr.func.name()) {
+            let name = expr.func.name().to_string();
             // The scale as written decides the result type of `ROUND` and
             // `TRUNC`, before it is converted for the engine.
             let raw_scale = expr.args.get(1).cloned();
-            expr.args = self.wrap(expr.args, positions, range)?;
-            if matches!(expr.func.name(), "round" | "trunc")
+            match name.as_str() {
+                "split_part" => check_split_part_index(&expr.args)?,
+                "round" | "trunc" => check_scale(raw_scale.as_ref())?,
+                _ => {}
+            }
+            // A `FLOAT` scale isn't an integer: the engine keeps it.
+            let float_scale = matches!(name.as_str(), "round" | "trunc")
+                && raw_scale
+                    .as_ref()
+                    .and_then(|s| s.get_type(schema).ok())
+                    .is_some_and(|t| t.is_floating());
+            if !float_scale {
+                expr.args = self.wrap(expr.args, positions)?;
+            }
+            if matches!(name.as_str(), "round" | "trunc")
                 && let Some(typed) =
                     crate::round_types::plan(&expr.func, &expr.args, raw_scale.as_ref(), schema)?
             {
                 return Ok(PlannerResult::Planned(typed));
             }
-            match expr.func.name() {
-                "repeat" => result_length_step(&expr.args, Grow::Repeat),
-                "lpad" | "rpad" => result_length_step(&expr.args, Grow::Pad),
+            match name.as_str() {
+                "repeat" => Some(Step::Repeat),
+                "lpad" | "rpad" => result_length_step(&expr.args),
                 _ => None,
             }
         } else {
@@ -267,9 +302,16 @@ impl IntegerArg {
     }
 }
 
-/// Whether `ty` is a number this rounds to a 64-bit integer.
+/// Whether `ty` is a number or a string this rounds to a 64-bit integer.
 fn is_number(ty: &DataType) -> bool {
-    ty.is_integer() || matches!(ty, DataType::Decimal128(..))
+    ty.is_integer() || ty.is_floating() || is_text(ty) || matches!(ty, DataType::Decimal128(..))
+}
+
+fn is_text(ty: &DataType) -> bool {
+    matches!(
+        ty,
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+    )
 }
 
 impl ScalarUDFImpl for IntegerArg {
@@ -279,7 +321,10 @@ impl ScalarUDFImpl for IntegerArg {
             Range::Length => "snowmock_length_arg",
             Range::Int64 => "snowmock_int64_arg",
             Range::Int32 => "snowmock_int32_arg",
-            Range::Count => "snowmock_count_arg",
+            Range::Part => "snowmock_part_arg",
+            Range::Position => "snowmock_position_arg",
+            Range::Occurrence => "snowmock_occurrence_arg",
+            Range::Code => "snowmock_code_arg",
         }
     }
 
@@ -324,23 +369,13 @@ impl ScalarUDFImpl for IntegerArg {
 impl IntegerArg {
     /// `array`'s numbers, rounded, as 64-bit integers.
     fn to_int64(&self, array: &ArrayRef, nullable: bool) -> Result<ArrayRef> {
-        let (array, precision, scale) = match array.data_type() {
-            DataType::Decimal128(p, s) => (array.clone(), Some(*p), *s),
-            // Every integer type fits 38 digits.
-            _ => (
-                arrow::compute::cast(array, &DataType::Decimal128(38, 0))?,
-                None,
-                0,
-            ),
-        };
-        let decimals = array.as_primitive::<Decimal128Type>();
-        let out = decimals
-            .iter()
-            .map(|v| {
-                v.map(|v| {
-                    // Only a negative scale overflows; keep the sign.
-                    let n = round(v, scale).or(Some(if v < 0 { i128::MIN } else { i128::MAX }));
-                    self.check(n, precision, nullable)
+        let out = read_numbers(array)?
+            .into_iter()
+            .map(|n| {
+                n.map(|n| match n {
+                    Num::Fixed(n, _) => self.check(n),
+                    Num::Float(x) => self.check_float(x, nullable),
+                    Num::Text(n) => self.check_text(n),
                 })
                 .transpose()
             })
@@ -348,59 +383,211 @@ impl IntegerArg {
         Ok(Arc::new(out))
     }
 
+    /// A number read from a string: one that doesn't fit 64 bits isn't
+    /// recognized, whatever the function.
+    fn check_text(&self, n: i128) -> Result<i64> {
+        if i64::try_from(n).is_err() && !self.range.is_32_bit() {
+            return Err(not_recognized(&n.to_string()));
+        }
+        self.check(n)
+    }
+
+    /// A `FLOAT`, rounded: it must fit 18 digits, or 9 for a 32-bit
+    /// function, else `100046`.
+    fn check_float(&self, x: f64, nullable: bool) -> Result<i64> {
+        let (limit, bits) = if self.range.is_32_bit() {
+            (1e9, "SB4](9")
+        } else {
+            (1e18, "SB8](18")
+        };
+        let rounded = x.round();
+        if rounded.is_nan() || rounded.abs() >= limit {
+            let null = if nullable || self.range == Range::Part {
+                "nullable"
+            } else {
+                "not null"
+            };
+            return Err(out_of_range(bits, null, &format_g(x)));
+        }
+        self.check(float_to_i128(rounded))
+    }
+
     /// `n` as the function takes it, or Snowflake's error.
-    fn check(&self, n: Option<i128>, precision: Option<u8>, nullable: bool) -> Result<i64> {
-        let fits = |lo: i128, hi: i128| n.filter(|n| (lo..=hi).contains(n));
-        let shown = || n.map_or_else(|| "?".to_string(), |n| n.to_string());
+    fn check(&self, n: i128) -> Result<i64> {
+        let fits = |lo: i128, hi: i128| (lo..=hi).contains(&n);
         match self.range {
             // The engine's `substr` fails on a start of `i64::MIN`, which it
             // can't make 0-based.
-            Range::Any => Ok(n.map_or(i64::MAX, |n| {
-                i64::try_from(n.clamp(MIN_ANY.into(), i64::MAX.into())).unwrap_or(MIN_ANY)
-            })),
-            Range::Length => Ok(n.map_or(i64::MAX, |n| {
-                i64::try_from(n.clamp(0, i64::MAX.into())).unwrap_or_default()
-            })),
-            Range::Int64 | Range::Int32 => {
-                if fits(i64::MIN.into(), i64::MAX.into()).is_none() {
-                    Err(sf(SfError::new(
-                        "100038",
-                        "22018",
-                        format!("Numeric value '{}' is not recognized", shown()),
-                    )))
-                } else if self.range == Range::Int64 {
-                    Ok(n.and_then(|n| i64::try_from(n).ok()).unwrap_or_default())
-                } else if let Some(n) = fits(i32::MIN.into(), i32::MAX.into()) {
-                    Ok(i64::try_from(n).unwrap_or_default())
+            Range::Any => {
+                Ok(i64::try_from(n.clamp(MIN_ANY.into(), i64::MAX.into())).unwrap_or(MIN_ANY))
+            }
+            Range::Length => Ok(i64::try_from(n.clamp(0, i64::MAX.into())).unwrap_or_default()),
+            Range::Int64 | Range::Position | Range::Occurrence => {
+                let Ok(n64) = i64::try_from(n) else {
+                    return Err(not_recognized(&n.to_string()));
+                };
+                match self.range {
+                    Range::Position | Range::Occurrence if n64 < 1 => Err(sf(SfError::new(
+                        "100050",
+                        "22023",
+                        format!(
+                            "Invalid parameter value: {n64}. Reason: {} must be positive",
+                            if self.range == Range::Position {
+                                "Position"
+                            } else {
+                                "Occurrence"
+                            }
+                        ),
+                    ))),
+                    _ => Ok(n64),
+                }
+            }
+            Range::Int32 | Range::Part => {
+                if !fits(i64::MIN.into(), i64::MAX.into()) {
+                    Err(not_recognized(&n.to_string()))
+                } else if let Ok(n) = i32::try_from(n) {
+                    Ok(n.into())
                 } else {
                     Err(sf(SfError::new(
                         "100039",
                         "22003",
-                        format!("Numeric value '{}' is out of range", shown()),
+                        format!("Numeric value '{n}' is out of range"),
                     )))
                 }
             }
-            Range::Count => {
-                if let Some(n) = fits(i32::MIN.into(), i32::MAX.into()) {
-                    return Ok(i64::try_from(n).unwrap_or_default());
-                }
-                // Snowflake checks the count times the string's length,
-                // typed NUMBER(p + 18, 0).
-                let digits =
-                    precision.map_or_else(|| shown().trim_start_matches('-').len(), usize::from);
-                let null = if nullable { "nullable" } else { "not null" };
-                Err(sf(SfError::new(
-                    "100046",
-                    "22003",
-                    format!(
-                        "Number out of representable range: type FIXED[SB4]({},0){{{null}}}, value {}",
-                        (digits + 18).min(38),
-                        shown()
-                    ),
-                )))
-            }
+            Range::Code => match u32::try_from(n).ok().and_then(char::from_u32) {
+                Some(_) => Ok(i64::try_from(n).unwrap_or_default()),
+                None => Err(sf(SfError::new(
+                    "100062",
+                    "22021",
+                    format!("Invalid character code {n} in the CHR input"),
+                ))),
+            },
         }
     }
+}
+
+/// A number as an integer argument reads it.
+#[derive(Debug, Clone, Copy)]
+enum Num {
+    /// A fixed-point value, rounded, and the precision of its type if known.
+    Fixed(i128, Option<u8>),
+    /// A `FLOAT`.
+    Float(f64),
+    /// A number read from a string, rounded.
+    Text(i128),
+}
+
+/// The numbers in `array`, which is a number or a string.
+fn read_numbers(array: &ArrayRef) -> Result<Vec<Option<Num>>> {
+    match array.data_type() {
+        DataType::Float16 | DataType::Float32 | DataType::Float64 => {
+            let floats = arrow::compute::cast(array, &DataType::Float64)?;
+            Ok(floats
+                .as_primitive::<Float64Type>()
+                .iter()
+                .map(|v| v.map(Num::Float))
+                .collect())
+        }
+        ty if is_text(ty) => {
+            let texts = arrow::compute::cast(array, &DataType::Utf8)?;
+            texts
+                .as_string::<i32>()
+                .iter()
+                .map(|v| v.map(parse_text).transpose())
+                .collect()
+        }
+        ty => {
+            let (array, precision, scale) = match ty {
+                DataType::Decimal128(p, s) => (array.clone(), Some(*p), *s),
+                // Every integer type fits 38 digits.
+                _ => (
+                    arrow::compute::cast(array, &DataType::Decimal128(38, 0))?,
+                    None,
+                    0,
+                ),
+            };
+            Ok(array
+                .as_primitive::<Decimal128Type>()
+                .iter()
+                .map(|v| {
+                    v.map(|v| {
+                        // Only a negative scale overflows; keep the sign.
+                        let n =
+                            round(v, scale).unwrap_or(if v < 0 { i128::MIN } else { i128::MAX });
+                        Num::Fixed(n, precision)
+                    })
+                })
+                .collect())
+        }
+    }
+}
+
+/// A number written in a string (`'2'`, `' 2.5 '`, `'1e2'`), or `100038`.
+fn parse_text(text: &str) -> Result<Num> {
+    let trimmed = text.trim();
+    if let Ok(n) = trimmed.parse::<i128>() {
+        return Ok(Num::Text(n));
+    }
+    match trimmed.parse::<f64>() {
+        Ok(x) if x.is_finite() && x.round().abs() < 1.7e38 => {
+            Ok(Num::Text(float_to_i128(x.round())))
+        }
+        _ => Err(not_recognized(text)),
+    }
+}
+
+/// `x`, which is whole and under 2^127, as an integer.
+#[allow(clippy::cast_possible_truncation)]
+fn float_to_i128(x: f64) -> i128 {
+    x as i128
+}
+
+fn not_recognized(text: &str) -> DataFusionError {
+    sf(SfError::new(
+        "100038",
+        "22018",
+        format!("Numeric value '{text}' is not recognized"),
+    ))
+}
+
+/// `100046`: `bits` is `SB8](18` or `SB4](9`.
+fn out_of_range(bits: &str, null: &str, value: &str) -> DataFusionError {
+    sf(SfError::new(
+        "100046",
+        "22003",
+        format!("Number out of representable range: type FIXED[{bits},0){{{null}}}, value {value}"),
+    ))
+}
+
+/// `x` as C's `%g` writes it: 6 significant digits, trailing zeros dropped,
+/// an exponent below -4 or from 6.
+fn format_g(x: f64) -> String {
+    if x.is_nan() {
+        return "nan".into();
+    }
+    if x.is_infinite() {
+        return if x < 0.0 { "-inf" } else { "inf" }.into();
+    }
+    if x == 0.0 {
+        return "0".into();
+    }
+    let sci = format!("{x:.5e}");
+    let (mantissa, exponent) = sci.split_once('e').unwrap_or((&sci, "0"));
+    let exponent: i32 = exponent.parse().unwrap_or_default();
+    let trim = |s: &str| {
+        if s.contains('.') {
+            s.trim_end_matches('0').trim_end_matches('.').to_string()
+        } else {
+            s.to_string()
+        }
+    };
+    if !(-4..6).contains(&exponent) {
+        let sign = if exponent < 0 { '-' } else { '+' };
+        return format!("{}e{sign}{:02}", trim(mantissa), exponent.unsigned_abs());
+    }
+    let decimals = usize::try_from(5 - exponent).unwrap_or_default();
+    trim(&format!("{x:.decimals$}"))
 }
 
 /// What [`ReadOnce`] does with its evaluated arguments before it calls the
@@ -410,10 +597,12 @@ enum Step {
     /// `SUBSTR`'s position made the one the engine reads as Snowflake's,
     /// from each row's string (see [`substr_start_arg`]).
     SubstrStart,
-    /// `REPEAT`, `LPAD` or `RPAD`'s count checked against the longest
-    /// string, before the function builds its result (see
-    /// [`check_result_length`]).
+    /// `LPAD` or `RPAD`'s count checked against the longest string, before
+    /// the function builds its result (see [`check_result_length`]).
     ResultLength(Grow),
+    /// `REPEAT`'s count read with its string (see [`repeat_counts`]), then
+    /// checked against the longest string.
+    Repeat,
 }
 
 /// An engine function that needs its string argument for a [`Step`] before
@@ -430,12 +619,23 @@ enum Step {
 struct ReadOnce {
     inner: Arc<ScalarUDF>,
     step: Step,
+    signature: Signature,
 }
 
 impl ReadOnce {
     /// `inner(args)`, with `step` before it.
     fn call(inner: Arc<ScalarUDF>, step: Step, args: Vec<Expr>) -> Expr {
-        let udf = ScalarUDF::from(Self { inner, step });
+        // `REPEAT` reads its own count, which the engine would cast to a
+        // 64-bit integer first.
+        let signature = match step {
+            Step::Repeat => Signature::user_defined(Volatility::Immutable),
+            _ => inner.signature().clone(),
+        };
+        let udf = ScalarUDF::from(Self {
+            inner,
+            step,
+            signature,
+        });
         Expr::ScalarFunction(ScalarFunction::new_udf(Arc::new(udf), args))
     }
 }
@@ -446,11 +646,29 @@ impl ScalarUDFImpl for ReadOnce {
     }
 
     fn signature(&self) -> &Signature {
-        self.inner.signature()
+        &self.signature
     }
 
     fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
-        self.inner.coerce_types(arg_types)
+        if self.step != Step::Repeat {
+            return self.inner.coerce_types(arg_types);
+        }
+        // The string is read as text and the count stays as it is when it
+        // is a number.
+        let [string, count] = arg_types else {
+            return internal_err!("repeat takes a string and a count");
+        };
+        let string = if is_text(string) || *string == DataType::Null {
+            string.clone()
+        } else {
+            DataType::Utf8
+        };
+        let count = if is_number(count) || *count == DataType::Null {
+            count.clone()
+        } else {
+            DataType::Int64
+        };
+        Ok(vec![string, count])
     }
 
     fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
@@ -458,7 +676,14 @@ impl ScalarUDFImpl for ReadOnce {
     }
 
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
-        self.inner.return_field_from_args(args)
+        if self.step != Step::Repeat {
+            return self.inner.return_field_from_args(args);
+        }
+        let fields = repeat_fields(args.arg_fields);
+        self.inner.return_field_from_args(ReturnFieldArgs {
+            arg_fields: &fields,
+            scalar_arguments: args.scalar_arguments,
+        })
     }
 
     fn invoke_with_args(&self, mut args: ScalarFunctionArgs) -> Result<ColumnarValue> {
@@ -470,9 +695,123 @@ impl ScalarUDFImpl for ReadOnce {
                 }
             }
             Step::ResultLength(grow) => check_result_length(grow, &args.args, rows)?,
+            Step::Repeat => {
+                let nullable = args.arg_fields.iter().any(|f| f.is_nullable());
+                if let [string, count, ..] = args.args.as_mut_slice() {
+                    *count = repeat_counts(string, count, nullable, rows)?;
+                }
+                args.arg_fields = repeat_fields(&args.arg_fields);
+                check_result_length(Grow::Repeat, &args.args, rows)?;
+            }
         }
         self.inner.invoke_with_args(args)
     }
+}
+
+/// `REPEAT`'s argument fields with the count as the 64-bit integer
+/// [`repeat_counts`] makes of it.
+fn repeat_fields(fields: &[FieldRef]) -> Vec<FieldRef> {
+    fields
+        .iter()
+        .enumerate()
+        .map(|(i, f)| {
+            if i == 1 && is_number(f.data_type()) {
+                Arc::new(Field::new(f.name(), DataType::Int64, f.is_nullable()))
+            } else {
+                f.clone()
+            }
+        })
+        .collect()
+}
+
+/// `REPEAT`'s counts as 64-bit integers, rounded, for each row's `string`.
+///
+/// Snowflake fails with `100046` when the count times the string's length
+/// leaves 32 bits, and shows that product (recorded on Snowflake, #183):
+/// `REPEAT('ab', 3000000000)` shows 6000000000, and a string that is empty
+/// has a result of 0 whatever the count. A `FLOAT` count fails from 9 digits
+/// and shows the product as `%g` writes it. A count that isn't a number is
+/// left to the engine.
+fn repeat_counts(
+    string: &ColumnarValue,
+    count: &ColumnarValue,
+    nullable: bool,
+    rows: usize,
+) -> Result<ColumnarValue> {
+    if !is_number(&count.data_type()) {
+        return Ok(count.clone());
+    }
+    let is_scalar = matches!(
+        (string, count),
+        (ColumnarValue::Scalar(_), ColumnarValue::Scalar(_))
+    );
+    let counts = read_numbers(&count.to_array(rows)?)?;
+    let chars = lengths(&string.to_array(rows)?).unwrap_or_else(|| vec![Some(0); rows]);
+    let null = if nullable { "nullable" } else { "not null" };
+    let clamp = |n: i128| i64::try_from(n).unwrap_or(if n < 0 { i64::MIN } else { i64::MAX });
+    let out = counts
+        .into_iter()
+        .zip(chars)
+        .map(|(n, chars)| {
+            let (Some(n), Some(chars)) = (n, chars) else {
+                // A NULL string or count: the result is NULL.
+                return Ok(n.map(|_| 0));
+            };
+            let chars = i128::try_from(chars).unwrap_or(i128::MAX);
+            let fixed = |n: i128, digits: usize| {
+                let product = n.saturating_mul(chars);
+                if i32::try_from(product).is_ok() {
+                    return Ok(Some(clamp(n)));
+                }
+                let precision = (digits + 18).min(usize::from(MAX_DIGITS));
+                Err(out_of_range(
+                    &format!("SB4]({precision}"),
+                    null,
+                    &product.to_string(),
+                ))
+            };
+            match n {
+                Num::Fixed(n, precision) => {
+                    fixed(n, precision.map_or_else(|| digits(n), usize::from))
+                }
+                Num::Text(n) => fixed(
+                    n,
+                    if n.unsigned_abs() < 10_u128.pow(18) {
+                        18
+                    } else {
+                        digits(n)
+                    },
+                ),
+                Num::Float(x) => {
+                    let product = x * float_of(chars);
+                    // `chars` is 0 for the empty string: whatever the count.
+                    if !product.is_nan() && product.abs() < 1e9 {
+                        return Ok(Some(clamp(float_to_i128(x.round().clamp(-1e18, 1e18)))));
+                    }
+                    Err(out_of_range("SB4](9", null, &format_g(product)))
+                }
+            }
+        })
+        .collect::<Result<Int64Array>>()?;
+    let out: ArrayRef = Arc::new(out);
+    Ok(if is_scalar {
+        ColumnarValue::Scalar(ScalarValue::try_from_array(&out, 0)?)
+    } else {
+        ColumnarValue::Array(out)
+    })
+}
+
+/// The most digits of a `NUMBER`.
+const MAX_DIGITS: u8 = 38;
+
+/// How many digits `n` has.
+fn digits(n: i128) -> usize {
+    n.unsigned_abs().to_string().len()
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn float_of(n: i128) -> f64 {
+    n as f64
 }
 
 /// Snowflake's `SUBSTR` positions as the engine's `substr` reads them, for
@@ -630,6 +969,117 @@ pub(crate) fn lengths(array: &ArrayRef) -> Option<Vec<Option<usize>>> {
     })
 }
 
+/// A constant exact number as `(digits, scale)`: its `10^scale`th parts.
+/// `None` for anything else (a `FLOAT`, a string, a column).
+fn exact_constant(expr: &Expr) -> Option<(i128, i8)> {
+    let value = constant_number(expr)?;
+    let ty = value.data_type();
+    if !ty.is_integer() && !matches!(ty, DataType::Decimal128(..)) {
+        return None;
+    }
+    match value.cast_to(&DataType::Decimal128(38, 0)) {
+        Ok(ScalarValue::Decimal128(Some(v), _, 0)) if ty.is_integer() => Some((v, 0)),
+        _ => match value {
+            ScalarValue::Decimal128(Some(v), _, s) => Some((v, s)),
+            _ => None,
+        },
+    }
+}
+
+/// `v` with `scale` decimals, as it is written.
+fn decimal_text(v: i128, scale: i8) -> String {
+    let Ok(scale) = usize::try_from(scale) else {
+        return format!("{v}{}", "0".repeat(usize::from(scale.unsigned_abs())));
+    };
+    if scale == 0 {
+        return v.to_string();
+    }
+    let digits = format!("{:0>width$}", v.unsigned_abs(), width = scale + 1);
+    let (whole, fraction) = digits.split_at(digits.len() - scale);
+    let sign = if v < 0 { "-" } else { "" };
+    let fraction = fraction.trim_end_matches('0');
+    if fraction.is_empty() {
+        format!("{sign}{whole}")
+    } else {
+        format!("{sign}{whole}.{fraction}")
+    }
+}
+
+/// The whole number `v` with `scale` decimals is, if it is one.
+fn whole_number(v: i128, scale: i8) -> Option<i128> {
+    match u32::try_from(scale) {
+        Ok(0) => Some(v),
+        Ok(scale) => {
+            let unit = 10_i128.checked_pow(scale)?;
+            (v % unit == 0).then_some(v / unit)
+        }
+        Err(_) => v.checked_mul(10_i128.checked_pow(u32::from(scale.unsigned_abs()))?),
+    }
+}
+
+fn compile_error(code: &str, sqlstate: &str, message: &str) -> DataFusionError {
+    sf(SfError::new(
+        code,
+        sqlstate,
+        format!("SQL compilation error:\n{message}"),
+    ))
+}
+
+/// `SPLIT_PART`'s index, when it is a constant number, must be an integer of
+/// 32 bits: `001016` at compile time (`2.0` is accepted), even where the
+/// query would not run the call. A `FLOAT` or a string is read at run time.
+fn check_split_part_index(args: &[Expr]) -> Result<()> {
+    let Some((v, scale)) = args.get(2).and_then(exact_constant) else {
+        return Ok(());
+    };
+    if whole_number(v, scale).is_some_and(|n| i32::try_from(n).is_ok()) {
+        return Ok(());
+    }
+    let found = match whole_number(v, scale) {
+        Some(n) => n.to_string(),
+        None => decimal_text(v, scale),
+    };
+    Err(compile_error(
+        "001016",
+        "22023",
+        &format!("argument 3 to function SPLIT_PART needs to be an integer, found: '{found}'"),
+    ))
+}
+
+/// `ROUND` and `TRUNC`'s scale, when it is a plain literal, must not be
+/// below -38 once cut to 32 bits: `001040` at compile time. A cast or an
+/// expression is read at run time.
+fn check_scale(scale: Option<&Expr>) -> Result<()> {
+    let Some(Expr::Literal(..)) = scale else {
+        return Ok(());
+    };
+    let Some((v, s)) = scale.and_then(exact_constant) else {
+        return Ok(());
+    };
+    let Some(n) = whole_number(v, s) else {
+        return Ok(());
+    };
+    // Cut to 32 bits, as Snowflake does.
+    let low = n.rem_euclid(1 << 32);
+    let cut = if low >= 1 << 31 { low - (1 << 32) } else { low };
+    if i64::try_from(n).is_err() || cut >= -38 {
+        return Ok(());
+    }
+    let digits = cut.unsigned_abs().to_string();
+    let mut grouped = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            grouped.push(',');
+        }
+        grouped.push(c);
+    }
+    Err(compile_error(
+        "001040",
+        "22023",
+        &format!("Invalid value [-{grouped}] for function 'ROUND' at position 2"),
+    ))
+}
+
 /// `v / 10^scale` rounded half away from zero, or `None` if it overflows.
 fn round(v: i128, scale: i8) -> Option<i128> {
     let factor = 10_i128.checked_pow(u32::from(scale.unsigned_abs()))?;
@@ -680,22 +1130,16 @@ mod tests {
     #[test]
     fn out_of_range_follows_the_function() {
         let any = IntegerArg::new(Range::Any);
-        assert_eq!(
-            any.check(Some(10_i128.pow(20)), Some(38), true).ok(),
-            Some(i64::MAX)
-        );
-        assert_eq!(
-            any.check(Some(-(10_i128.pow(20))), Some(38), true).ok(),
-            Some(MIN_ANY)
-        );
-        assert_eq!(any.check(Some(-5), Some(38), true).ok(), Some(-5));
+        assert_eq!(any.check(10_i128.pow(20)).ok(), Some(i64::MAX));
+        assert_eq!(any.check(-(10_i128.pow(20))).ok(), Some(MIN_ANY));
+        assert_eq!(any.check(-5).ok(), Some(-5));
 
-        let code = |range, n: i128, precision| {
+        let code = |range, n: i128| {
             IntegerArg::new(range)
-                .check(Some(n), precision, false)
+                .check(n)
                 .map_err(|e| crate::now::sf_cause(&e).cloned())
         };
-        let int32 = |n| code(Range::Int32, n, Some(38));
+        let int32 = |n| code(Range::Int32, n);
         assert_eq!(int32(2_147_483_647).ok(), Some(2_147_483_647));
         assert_eq!(int32(-2_147_483_648).ok(), Some(-2_147_483_648));
         let e = int32(2_147_483_648).unwrap_err().unwrap();
@@ -711,32 +1155,28 @@ mod tests {
                 "Numeric value '-100000000000000000000' is not recognized"
             )
         );
-
-        assert_eq!(
-            code(Range::Count, -2_147_483_648, None).ok(),
-            Some(-2_147_483_648)
-        );
-        // Recorded: `REPEAT('a', 2147483648)` and `REPEAT('a', 1e20::NUMBER(38,0))`.
-        let e = code(Range::Count, 2_147_483_648, None)
-            .unwrap_err()
-            .unwrap();
-        assert_eq!(
-            (e.code.as_str(), e.message.as_str()),
-            (
-                "100046",
-                "Number out of representable range: type FIXED[SB4](28,0){not null}, value 2147483648"
-            )
-        );
-        let e = code(Range::Count, 10_i128.pow(20), Some(38))
-            .unwrap_err()
-            .unwrap();
-        assert!(
-            e.message
-                .ends_with("FIXED[SB4](38,0){not null}, value 100000000000000000000"),
-            "{}",
-            e.message
-        );
     }
+
+    #[test]
+    fn floats_print_as_c_does() {
+        for (x, want) in [
+            (1e30, "1e+30"),
+            (6e10, "6e+10"),
+            (3e9, "3e+09"),
+            (-3e9, "-3e+09"),
+            (2.2e9, "2.2e+09"),
+            (9.3e18, "9.3e+18"),
+            (123_456.0, "123456"),
+            (1_234_567.0, "1.23457e+06"),
+            (0.5, "0.5"),
+            (0.0001, "0.0001"),
+            (0.00001, "1e-05"),
+            (f64::NAN, "nan"),
+        ] {
+            assert_eq!(format_g(x), want, "{x}");
+        }
+    }
+
     #[test]
     fn results_past_the_longest_string_fail() {
         // Recorded on Snowflake (#184): the longest string is 134217728
@@ -887,7 +1327,11 @@ mod tests {
             ("rpad('abc', 5.5, 'x')".into(), text("abcxxx")),
             ("repeat('a', 2.5)".into(), text("aaa")),
             ("repeat('a', 2.4)".into(), text("aa")),
-            ("split_part('a,b,c', ',', 2.5)".into(), text("c")),
+            ("split_part('a,b,c', ',', 2.0)".into(), text("b")),
+            (
+                "split_part('a,b,c', ',', CAST(2.5 AS DOUBLE))".into(),
+                text("c"),
+            ),
             (
                 format!("split_part('a,b,c', ',', {})", d("2", 38, 0)),
                 text("b"),
@@ -945,9 +1389,10 @@ mod tests {
             ("lpad('abc', -2147483649, 'x')".into(), "100039"),
             ("rpad('abc', 9223372036854775808, 'x')".into(), "100038"),
             (format!("round(1.234, {big})"), "100038"),
-            ("round(1.234, 2147483648)".into(), "100039"),
+            ("round(1.234, 4294967296)".into(), "100039"),
+            ("round(1.234, 2147483648)".into(), "001040"),
             (format!("trunc(1.234, {big})"), "100038"),
-            (format!("split_part('a,b,c', ',', {big})"), "100038"),
+            (format!("split_part('a,b,c', ',', {big})"), "001016"),
             (format!("regexp_count('aaa', 'a', {big})"), "100038"),
             (format!("regexp_instr('abcb', 'b', 1, {big})"), "100038"),
         ] {
@@ -1275,5 +1720,220 @@ mod tests {
             };
             assert_eq!(value, scale, "{expr}");
         }
+    }
+    /// The error `SELECT {expr}` fails with, as code and message.
+    fn failure(engine: &crate::Engine, expr: &str) -> (String, String) {
+        let err = engine
+            .query(&format!(r#"SELECT {expr} AS "X""#), vec![], T0)
+            .err()
+            .unwrap();
+        (err.code, err.message)
+    }
+
+    #[test]
+    fn floats_and_strings_are_rounded_as_integer_arguments() {
+        // Recorded on Snowflake (#183).
+        let e = engine();
+        let f = |v: &str| format!("CAST({v} AS DOUBLE)");
+        for (expr, want) in [
+            (format!("substr('abcd', {})", f("2.5")), "cd"),
+            (format!("substr('abcd', {})", f("2.4")), "bcd"),
+            ("substr('abcd', '2.5')".to_string(), "cd"),
+            ("substr('abcd', '2')".into(), "bcd"),
+            (format!("left('abcd', {})", f("2.5")), "abc"),
+            ("left('abcd', '2')".into(), "ab"),
+            (format!("right('abcd', {})", f("2.5")), "bcd"),
+            (format!("lpad('a', {}, 'x')", f("3.5")), "xxxa"),
+            ("lpad('a', '3', 'x')".into(), "xxa"),
+            (format!("repeat('a', {})", f("2.5")), "aaa"),
+            ("repeat('ab', '2')".into(), "abab"),
+            ("repeat('ab', ' 2 ')".into(), "abab"),
+            (format!("split_part('a,b,c', ',', {})", f("2.5")), "c"),
+            ("split_part('a,b,c', ',', '2')".into(), "b"),
+            ("chr('65')".into(), "A"),
+            (format!("chr({})", f("65.5")), "B"),
+        ] {
+            assert_eq!(value(&e, &expr), text(want), "{expr}");
+        }
+        let n = |unscaled| Ok(snowmock_core::Value::Number { unscaled, scale: 0 });
+        assert_eq!(
+            value(&e, &format!("regexp_count('aaa', 'a', {})", f("1.5"))),
+            n(2)
+        );
+        assert_eq!(value(&e, "regexp_count('aaa', 'a', '2')"), n(2));
+    }
+
+    #[test]
+    fn floats_out_of_range_and_other_strings_fail() {
+        // Recorded on Snowflake (#183).
+        let e = engine();
+        let f = |v: &str| format!("CAST({v} AS DOUBLE)");
+        for (expr, code, message) in [
+            (
+                "substr('abcd', 'x')".to_string(),
+                "100038",
+                "Numeric value 'x' is not recognized",
+            ),
+            (
+                format!("substr('abcd', {})", f("1e30")),
+                "100046",
+                "Number out of representable range: type FIXED[SB8](18,0){not null}, value 1e+30",
+            ),
+            (
+                format!("lpad('a', {}, 'x')", f("3e10")),
+                "100046",
+                "Number out of representable range: type FIXED[SB4](9,0){not null}, value 3e+10",
+            ),
+            (
+                format!("repeat('ab', {})", f("3e10")),
+                "100046",
+                "Number out of representable range: type FIXED[SB4](9,0){not null}, value 6e+10",
+            ),
+            (
+                format!("split_part('a,b,c', ',', {})", f("3e10")),
+                "100046",
+                "Number out of representable range: type FIXED[SB4](9,0){nullable}, value 3e+10",
+            ),
+            // The message shows the count times the string's length.
+            (
+                "repeat('ab', 3000000000)".into(),
+                "100046",
+                "Number out of representable range: type FIXED[SB4](28,0){not null}, value 6000000000",
+            ),
+            (
+                "repeat('abc', 3000000000)".into(),
+                "100046",
+                "Number out of representable range: type FIXED[SB4](28,0){not null}, value 9000000000",
+            ),
+        ] {
+            let (got_code, got_message) = failure(&e, &expr);
+            assert_eq!(
+                (got_code.as_str(), got_message.as_str()),
+                (code, message),
+                "{expr}"
+            );
+        }
+    }
+
+    #[test]
+    fn constants_that_are_not_integers_fail_to_compile() {
+        // Recorded on Snowflake (#183).
+        let e = engine();
+        assert_eq!(value(&e, "split_part('a,b,c', ',', 2.0)"), text("b"));
+        for expr in [
+            "split_part('a,b,c', ',', 2.5)",
+            "split_part('a,b,c', ',', 3000000000)",
+            "split_part('a,b,c', ',', 3000000000.0)",
+        ] {
+            let (code, message) = failure(&e, expr);
+            assert_eq!(code, "001016", "{expr}");
+            assert!(
+                message.contains("argument 3 to function SPLIT_PART needs to be an integer"),
+                "{message}"
+            );
+        }
+        for expr in [
+            "round(1.234, -39)",
+            "round(1.234, 3000000000)",
+            "trunc(1.234, -39)",
+            "truncate(1.234, 3000000000)",
+        ] {
+            let (code, message) = failure(&e, expr);
+            assert_eq!(code, "001040", "{expr}");
+            assert!(
+                message.contains("for function 'ROUND' at position 2"),
+                "{message}"
+            );
+        }
+        assert!(
+            failure(&e, "round(1.234, 3000000000)")
+                .1
+                .contains("Invalid value [-1,294,967,296]")
+        );
+        assert!(
+            failure(&e, "round(1.234, -39)")
+                .1
+                .contains("Invalid value [-39]")
+        );
+    }
+
+    #[test]
+    fn regexp_positions_must_be_positive() {
+        // Recorded on Snowflake (#183).
+        let e = engine();
+        for (expr, message) in [
+            (
+                "regexp_count('aaa', 'a', 0)",
+                "Invalid parameter value: 0. Reason: Position must be positive",
+            ),
+            (
+                "regexp_count('aaa', 'a', -1)",
+                "Invalid parameter value: -1. Reason: Position must be positive",
+            ),
+            (
+                "regexp_instr('aaa', 'a', 0)",
+                "Invalid parameter value: 0. Reason: Position must be positive",
+            ),
+            (
+                "regexp_instr('aaa', 'a', 1, 0)",
+                "Invalid parameter value: 0. Reason: Occurrence must be positive",
+            ),
+        ] {
+            let (code, got) = failure(&e, expr);
+            assert_eq!((code.as_str(), got.as_str()), ("100050", message), "{expr}");
+        }
+    }
+
+    #[test]
+    fn chr_codes_out_of_range_fail() {
+        // Recorded on Snowflake (#183).
+        let e = engine();
+        for (expr, shown) in [
+            ("chr(-1)", "-1"),
+            ("chr(1114112)", "1114112"),
+            ("chr(55296)", "55296"),
+            ("chr(3000000000)", "3000000000"),
+            ("chr(CAST(3e10 AS DOUBLE))", "30000000000"),
+        ] {
+            let (code, message) = failure(&e, expr);
+            assert_eq!(code, "100062", "{expr}");
+            assert_eq!(
+                message,
+                format!("Invalid character code {shown} in the CHR input")
+            );
+        }
+        assert_eq!(value(&e, "chr(1114111)"), text("\u{10ffff}"));
+        assert_eq!(value(&e, "chr(256)"), text("\u{100}"));
+    }
+
+    #[test]
+    fn float_and_string_columns_are_integer_arguments() {
+        // Recorded on Snowflake (#183): each row is read on its own.
+        let e = engine();
+        let res = e
+            .query(
+                r#"SELECT substr('abcd', "F") AS "S", repeat('ab', "T") AS "R", lpad('a', "F", '-') AS "P"
+                   FROM (SELECT CAST(column1 AS DOUBLE) AS "F", CAST(column2 AS VARCHAR) AS "T"
+                         FROM (VALUES (2.5, '2'), (NULL, NULL), (1.4, ' 1 ')))"#,
+                vec![],
+                T0,
+            )
+            .unwrap();
+        let t = |s: &str| snowmock_core::Value::Text(s.into());
+        let n = snowmock_core::Value::Null;
+        assert_eq!(
+            res.rows,
+            [
+                vec![t("cd"), t("abab"), t("--a")],
+                vec![n.clone(), n.clone(), n],
+                vec![t("abcd"), t("ab"), t("a")],
+            ]
+        );
+        let bad = e.query(
+            r#"SELECT repeat('ab', "T") AS "R" FROM (SELECT CAST(column1 AS VARCHAR) AS "T" FROM (VALUES ('2'), ('x')))"#,
+            vec![],
+            T0,
+        );
+        assert_eq!(bad.unwrap_err().code, "100038");
     }
 }
