@@ -43,7 +43,7 @@ Recorded on a trial account (#150, 2026-12-15), with `cursor.describe` for table
 - Error messages show `[IFF]` where Snowflake echoes the call as written.
 - `COALESCE`, `NVL` and `NVL2` keep the engine's number types and nullability, where Snowflake probably types them like `IFF` (unrecorded, #175), and their nullability is the engine's: `COALESCE(s, u)` over a `NOT NULL` `s` is not nullable, where Snowflake reports it nullable (#152). A `CASE` with a string or other non-number branch beside a number follows the engine.
 - `DECODE` is planned as a `CASE`, so a search value compares with the engine's rules: `DECODE(1, '1', …)` matches, but a boolean beside a number (`DECODE(TRUE, 1, …)`, a match on Snowflake) fails with `SNOWMOCK-0001`. The expression is repeated in each `WHEN`, so a volatile one such as `RANDOM()` is drawn once per search value. A call with fewer than three arguments fails with `000938` but names `[DECODE]` where Snowflake echoes the call as written (#193).
-- Functions that build a string report an unsized `VARCHAR`: Snowflake gives `UPPER(COALESCE(u, s))` `VARCHAR(60)` and `COALESCE(u, s) || 'x'` `VARCHAR(21)`, and `GREATEST(u, s)` and `NULLIF(u, s)` `VARCHAR(20)`. snowmock's types are never narrower than the values (#192).
+- `UPPER`, `||`, `GREATEST`, `LEAST` and `NULLIF` over a conditional have Snowflake's lengths ([casts](casts.md), #192). A string function without a recorded rule reports the engine's `VARCHAR(16777216)`, never narrower than the values.
 
 ## Try it
 

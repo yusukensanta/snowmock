@@ -1,4 +1,4 @@
-# Catalog: databases, schemas and tables
+# Catalog: databases, schemas and tables (fidelity L2)
 
 Every other object type (warehouses, stages, tags, ...) is stored generically; see [generic-objects.md](generic-objects.md).
 
