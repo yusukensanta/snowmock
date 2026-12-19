@@ -35,7 +35,7 @@ pub(crate) struct Output {
 
 impl Output {
     /// A DDL result: one `status` column with one row.
-    fn status(message: impl Into<String>) -> Self {
+    pub(crate) fn status(message: impl Into<String>) -> Self {
         Self {
             columns: vec![Column {
                 name: "status".to_string(),
@@ -199,6 +199,11 @@ impl CatalogExec<'_> {
     pub(crate) fn run(&mut self, compiled: Compiled) -> SfResult<Output> {
         match compiled {
             Compiled::ConstSelect(_) => Err(SfError::internal("constant SELECT sent to catalog")),
+            Compiled::SetVariables(_)
+            | Compiled::UnsetVariables(_)
+            | Compiled::ShowVariables(_) => Err(SfError::internal(
+                "session variable statement sent to catalog",
+            )),
             Compiled::CreateDatabase {
                 name,
                 mode,

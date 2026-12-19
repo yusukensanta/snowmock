@@ -47,6 +47,22 @@ impl Placeholder {
     }
 }
 
+impl Placeholder {
+    /// Snowflake's error when `$name` names no session variable (`002211`,
+    /// recorded in #114).
+    #[must_use]
+    pub fn missing_variable(&self, name: &str) -> SfError {
+        SfError::new(
+            "002211",
+            "02000",
+            format!(
+                "SQL compilation error: error line {} at position {}\nSession variable '${}' does not exist",
+                self.line, self.position, name
+            ),
+        )
+    }
+}
+
 /// Assigns positions to placeholders in the order they are met.
 #[derive(Debug)]
 pub(crate) struct Positions {
