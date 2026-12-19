@@ -348,12 +348,21 @@ def test_rejects_an_integer_literal_over_38_digits(conn):
     )
 
 
-def test_rejects_minus_plus_literal(conn):
-    # Recorded from Snowflake (#123); other sign stacks are unverified.
+@pytest.mark.parametrize(
+    ("sql", "op"),
+    [
+        ("select -+5", "-"),
+        ("select +-5", "+"),
+        ("select - -5", "-"),
+        ("select +-5 from (select 1)", "+"),
+    ],
+)
+def test_rejects_stacked_signs_over_a_literal(conn, sql, op):
+    # Recorded from Snowflake (#123, #247); `-(-5)` is fine.
     with pytest.raises(ProgrammingError) as err:
-        conn.cursor().execute("select -+5")
+        conn.cursor().execute(sql)
     assert (err.value.errno, err.value.sqlstate) == (1005, "42P13")
-    assert "invalid function '-'" in err.value.msg
+    assert f"invalid function '{op}'" in err.value.msg
 
 
 def test_types_literals_in_one_select_like_snowflake(conn):
