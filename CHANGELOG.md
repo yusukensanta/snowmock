@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.12.0](https://github.com/yusukensanta/snowmock/compare/v0.11.0...v0.12.0) (2026-12-19)
+
+
+### Features
+
+* **exec:** CEIL and FLOOR with a scale ([#243](https://github.com/yusukensanta/snowmock/issues/243)) ([#262](https://github.com/yusukensanta/snowmock/issues/262)) ([86d5539](https://github.com/yusukensanta/snowmock/commit/86d55392cddaa0a864608b8a4352a80813315cfa))
+* **exec:** result lengths for INITCAP, REVERSE, SPLIT_PART, REGEXP_REPLACE and TRANSLATE ([#261](https://github.com/yusukensanta/snowmock/issues/261)) ([a6381f3](https://github.com/yusukensanta/snowmock/commit/a6381f3f52ca490f2430471ba0207cca8d1bd46f))
+* **exec:** Snowflake result types for ABS, unary plus, SIGN, CEIL and FLOOR ([#244](https://github.com/yusukensanta/snowmock/issues/244)) ([02de7f6](https://github.com/yusukensanta/snowmock/commit/02de7f6d0ab65e44583528117db400b73b5a0b31))
+* **exec:** TRUNC to WEEK starts the week on the session's WEEK_START ([#256](https://github.com/yusukensanta/snowmock/issues/256)) ([daab62d](https://github.com/yusukensanta/snowmock/commit/daab62d9bf661b9ff342e508d850e56a3114e5c4)), closes [#223](https://github.com/yusukensanta/snowmock/issues/223)
+* **service:** GETVARIABLE computed argument, SET error positions, SHOW SCHEMA VARIABLES columns ([#246](https://github.com/yusukensanta/snowmock/issues/246)) ([3b34146](https://github.com/yusukensanta/snowmock/commit/3b341461c9ecebb42a3294c0c129a94eeddf20f8))
+
+
+### Bug Fixes
+
+* **exec:** REPEAT with a fractional count and ROUND/TRUNC scale of -38 or lower ([#252](https://github.com/yusukensanta/snowmock/issues/252)) ([4717a08](https://github.com/yusukensanta/snowmock/commit/4717a08c6da8b0d3b78a2f9024c32c81971f8f2a))
+* **exec:** ROUND and TRUNC over a string column or FLOAT scale ([#218](https://github.com/yusukensanta/snowmock/issues/218), [#220](https://github.com/yusukensanta/snowmock/issues/220)) ([#259](https://github.com/yusukensanta/snowmock/issues/259)) ([d217e6c](https://github.com/yusukensanta/snowmock/commit/d217e6c95527456f90966a6ea74e591cda482985))
+* **sql:** reject a sign directly before another sign over a number ([#263](https://github.com/yusukensanta/snowmock/issues/263)) ([a133f3f](https://github.com/yusukensanta/snowmock/commit/a133f3f89d1a2bf0b83d0ae7521f03482ca3b9f3))
+* **sql:** wildcards over subqueries and CTEs that repeat a name, GROUP BY and outer references to repeated names ([#250](https://github.com/yusukensanta/snowmock/issues/250)) ([9eca5fa](https://github.com/yusukensanta/snowmock/commit/9eca5fa231cff2c9c051e1b6ff6f3e7065cc790e))
+
 ## [0.11.0](https://github.com/yusukensanta/snowmock/compare/v0.10.3...v0.11.0) (2026-12-19)
 
 
