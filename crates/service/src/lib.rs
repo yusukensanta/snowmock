@@ -2204,6 +2204,115 @@ mod tests {
     }
 
     #[test]
+    fn round_and_trunc_over_string_columns_and_float_scales() {
+        // The types come from the recordings in #218 and #220; the values and
+        // errors of a string column were probed on Snowflake on 2026-12-19.
+        let (svc, token) = iff_table();
+        run(
+            &svc,
+            &token,
+            "create table sv (v varchar(30), w varchar(30) not null)",
+        );
+        run(
+            &svc,
+            &token,
+            "insert into sv values ('1.567', '1.567'), ('1.2345650', '1.2345650'), \
+             ('-1.2345650', '-1.2345650'), (' 1.5 ', ' 1.5 '), ('1e2', '1e2'), (null, '2')",
+        );
+        let types = |sql: &str| -> Vec<(String, bool)> {
+            run(&svc, &token, sql)
+                .columns
+                .iter()
+                .map(|c| (c.ty.to_string(), c.nullable))
+                .collect()
+        };
+        let t = |ty: &str, nullable| (ty.to_string(), nullable);
+        assert_eq!(
+            types(
+                "select trunc(v, 1), trunc(v), round(v, 1), round(v), trunc(w, 1), trunc(w) from sv"
+            ),
+            [
+                t("NUMBER(19,1)", true),
+                t("FLOAT", true),
+                t("NUMBER(19,1)", true),
+                t("FLOAT", true),
+                t("NUMBER(19,1)", false),
+                t("FLOAT", false)
+            ]
+        );
+        assert_eq!(
+            types("select trunc(v, s0) from (select v, 0 s0 from sv)"),
+            [t("NUMBER(38,5)", true)]
+        );
+        assert_eq!(
+            types("select trunc(1.567, 1::float), round(1.567, 1::float), trunc(1.5, 1)"),
+            [
+                t("FLOAT", false),
+                t("FLOAT", false),
+                t("NUMBER(2,1)", false)
+            ]
+        );
+        let rows = |sql: &str| -> Vec<String> {
+            run(&svc, &token, sql)
+                .rows
+                .iter()
+                .map(|r| format!("{:?}", r[0]))
+                .collect()
+        };
+        // Whitespace, an exponent and a NULL are read as Snowflake reads them;
+        // a value of 6 or 7 places is rounded half away from zero to 5.
+        assert_eq!(
+            rows("select trunc(w, s7) from (select w, 7 s7 from sv) order by 1"),
+            [
+                "Number { unscaled: -123457, scale: 5 }",
+                "Number { unscaled: 123457, scale: 5 }",
+                "Number { unscaled: 150000, scale: 5 }",
+                "Number { unscaled: 156700, scale: 5 }",
+                "Number { unscaled: 200000, scale: 5 }",
+                "Number { unscaled: 10000000, scale: 5 }"
+            ]
+        );
+        let out = run(
+            &svc,
+            &token,
+            "select trunc(v, 1) from sv order by 1 limit 1",
+        );
+        assert_eq!(
+            out.rows,
+            [[Value::Number {
+                unscaled: -12,
+                scale: 1
+            }]]
+        );
+        let code = |sql: &str| svc.execute(&token, sql).unwrap_err().error.to_string();
+        assert!(code("select trunc(1.5, -38)").starts_with("100050"));
+        assert!(code("select round(1.5, -39)").starts_with("001040"));
+        assert!(code("select trunc(s, 1) from t").starts_with("100038"));
+        run(&svc, &token, "create table bad (v varchar(30))");
+        run(
+            &svc,
+            &token,
+            "insert into bad values (''), ('abc'), ('12345678901234.5')",
+        );
+        assert!(code("select trunc(v, 1) from bad where v = ''").starts_with("100038"));
+        assert!(code("select trunc(v, 1) from bad where v = 'abc'").starts_with("100038"));
+        assert!(
+            code("select trunc(v, 1) from bad where v like '1234%'").starts_with("100039"),
+            "14 integer digits are out of range"
+        );
+        // A FLOAT scale beyond the range of an integer fails with 100046
+        // (Snowflake gives nan, #251). A literal such as 1.6e0 is a number
+        // on Snowflake too, so it gives a NUMBER.
+        assert!(code("select round(1.234, 3e10::float)").starts_with("100046"));
+        assert_eq!(
+            rows("select trunc(1.567, 1.6e0)"),
+            ["Number { unscaled: 1560, scale: 3 }"]
+        );
+        // Snowflake gives a NUMBER of scale 3 here; its precision is unprobed.
+        assert_eq!(types("select trunc(1.567, 1.6e0)")[0].0, "NUMBER(18,3)");
+    }
+
+    #[test]
     fn case_number_types_follow_iff() {
         // Recorded on Snowflake for `CASE WHEN c THEN 1 ELSE 2 END` (#175); the
         // other rows apply the rules recorded for `IFF` (#150).

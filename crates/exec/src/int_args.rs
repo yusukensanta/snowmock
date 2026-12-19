@@ -257,13 +257,21 @@ impl ExprPlanner for Planner {
                     .as_ref()
                     .and_then(|s| s.get_type(schema).ok())
                     .is_some_and(|t| t.is_floating());
-            if !float_scale {
-                expr.args = self.wrap(expr.args, positions)?;
-            }
+            expr.args = self.wrap(expr.args, positions)?;
             if matches!(name.as_str(), "round" | "trunc")
                 && let Some(typed) =
                     crate::round_types::plan(&expr.func, &expr.args, raw_scale.as_ref(), schema)?
             {
+                // A `FLOAT` scale gives a `FLOAT` (#218).
+                let typed =
+                    if float_scale && matches!(typed.get_type(schema)?, DataType::Decimal128(..)) {
+                        Expr::Cast(datafusion::logical_expr::Cast::new(
+                            Box::new(typed),
+                            DataType::Float64,
+                        ))
+                    } else {
+                        typed
+                    };
                 return Ok(PlannerResult::Planned(typed));
             }
             match name.as_str() {

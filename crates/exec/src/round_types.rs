@@ -19,8 +19,11 @@
 //! An integer input is `NUMBER(d,0)`, `d` being a literal's digits. A string
 //! literal is converted as arithmetic does (`NUMBER(18,s)` at least); with no
 //! scale it is a `FLOAT`. A `NULL` input or scale gives a `VARCHAR` `NULL`.
-//! A `FLOAT` input or scale, and a string that isn't a literal, are left to
-//! the engine.
+//! A string that isn't a literal is read as `NUMBER(18,5)`, or as a `FLOAT`
+//! without a scale. A `FLOAT` input is left to the engine. A `FLOAT` scale
+//! that isn't a literal (`1::FLOAT`) is rounded to an integer by
+//! `int_args.rs`, which also casts the result to `FLOAT`; a literal such as
+//! `1.6e0` is a number and takes the path of a non-constant scale.
 
 use datafusion::arrow::datatypes::DataType;
 use datafusion::common::{DFSchema, ScalarValue};
@@ -128,6 +131,26 @@ pub(crate) fn plan(
                 ))));
             }
         }
+    }
+    // A string column or expression: Snowflake reads it as about
+    // `NUMBER(18,5)` (a `FLOAT` without a scale), recorded in #218.
+    if !matches!(args[0], Expr::Literal(..))
+        && matches!(
+            args[0].get_type(schema)?,
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+        )
+    {
+        if raw_scale.is_none() {
+            args[0] = Expr::Cast(Cast::new(Box::new(args[0].clone()), DataType::Float64));
+            return Ok(Some(Expr::ScalarFunction(ScalarFunction::new_udf(
+                func.clone(),
+                args,
+            ))));
+        }
+        args[0] = Expr::Cast(Cast::new(
+            Box::new(args[0].clone()),
+            DataType::Decimal128(18, 5),
+        ));
     }
     let Some(Operand::Number(input)) = operand(&args[0], schema) else {
         return Ok(None);
