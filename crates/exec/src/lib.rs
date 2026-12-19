@@ -25,6 +25,7 @@ mod iff;
 mod int_args;
 mod literal;
 mod now;
+mod null_args;
 mod plan_widths;
 mod recursive_types;
 mod round_types;
@@ -401,6 +402,7 @@ fn context(
         .with_expr_planners(vec![
             Arc::new(date_trunc::Planner::new(&time.time_zone)),
             Arc::new(int_args::Planner::new()),
+            Arc::new(null_args::Planner::new()),
         ])
         .with_default_features()
         .build();
@@ -442,6 +444,7 @@ fn context(
             .clone()
             .with_aliases(["truncate"]),
     );
+    null_args::wrap_all(&ctx);
     for t in tables {
         let fills = t.columns.iter().map(|c| fill(&ctx, c)).collect();
         let table = SnowTable::new(
@@ -1876,6 +1879,143 @@ mod tests {
             .unwrap();
         let got: Vec<bool> = res.columns.iter().map(|c| c.nullable).collect();
         assert_eq!(got, [false, true]);
+    }
+
+    #[test]
+    fn scalar_functions_are_nullable_when_an_argument_is() {
+        // Recorded on a real account (#152): over `A INT NOT NULL`,
+        // `S VARCHAR(10) NOT NULL`, `D DATE NOT NULL` and a nullable `N`.
+        let engine = Engine::new(PartitionStore::in_memory());
+        let col = |name: &str, ty, nullable| ColumnSpec {
+            id: 0,
+            name: name.into(),
+            ty,
+            nullable,
+            fill: None,
+        };
+        let int = SfType::Number {
+            precision: 38,
+            scale: 0,
+        };
+        let input = TableInput {
+            name: ["DB".into(), "S".into(), "T".into()],
+            columns: vec![
+                col("A", int, false),
+                col("S", SfType::Varchar { length: 10 }, false),
+                col("D", SfType::Date, false),
+                col("N", int, true),
+            ],
+            partitions: vec![],
+        };
+        for (expr, nullable) in [
+            (r#"abs("A")"#, false),
+            ("abs(-1)", false),
+            (r#"length("S")"#, false),
+            (r#"concat("S", 'x')"#, false),
+            (r#"trim("S")"#, false),
+            (r#"substr("S", 1, 2)"#, false),
+            (r#"floor("A")"#, false),
+            ("current_date()", false),
+            ("current_date", false),
+            (r#"greatest("A", 1)"#, false),
+            (r#"replace("S", 'a', 'b')"#, false),
+            (r#"upper("S")"#, false),
+            (r#"round("A")"#, false),
+            (r#"left("S", 2)"#, false),
+            (r#"lpad("S", 5, 'x')"#, false),
+            (r#"extract(year FROM "D")"#, false),
+            (r#"position('a' IN "S")"#, false),
+            (r#"date_trunc('month', "D")"#, false),
+            (r#"nullif("A", 1)"#, true),
+            (r#"abs("N")"#, true),
+            (r#"substr("S", "N")"#, true),
+            (r#"substr("S", 1, "N")"#, true),
+            ("length(NULL)", true),
+            (r#"concat("S", "N")"#, true),
+            (r#"greatest("A", "N")"#, true),
+        ] {
+            let sql = format!(r#"SELECT {expr} AS "X" FROM "DB"."S"."T""#);
+            let cols = engine.describe(&sql, vec![input.clone()], T0).unwrap();
+            assert_eq!(cols[0].nullable, nullable, "{expr}");
+        }
+    }
+
+    #[test]
+    fn scalar_functions_over_not_null_columns_run_with_their_metadata() {
+        // #152 with #227 (string lengths) and #229 (widths): the nullability
+        // wrapper keeps what the functions' result fields carry, and a
+        // timestamp outside the calendar's range doesn't put NULL in a NOT
+        // NULL result.
+        let engine = Engine::new(PartitionStore::in_memory());
+        let col = |name: &str, ty| ColumnSpec {
+            id: 0,
+            name: name.into(),
+            ty,
+            nullable: false,
+            fill: None,
+        };
+        let target = vec![
+            col("S", SfType::Varchar { length: 10 }),
+            col("TS", SfType::TimestampNtz { scale: 9 }),
+        ];
+        let ins = engine
+            .insert(
+                target.clone(),
+                vec![0, 1],
+                "VALUES ('abcd', '2024-02-29 01:02:03')",
+                vec![],
+                T0,
+            )
+            .unwrap();
+        let input = TableInput {
+            name: ["DB".into(), "S".into(), "T".into()],
+            columns: target,
+            partitions: table(&ins.partitions).partitions,
+        };
+        let sql = r#"SELECT substr("S", 1, 2) AS "A", length("S") AS "B", upper("S") AS "C", "S" || 'xy' AS "D", extract(year FROM "TS") AS "E" FROM "DB"."S"."T""#;
+        let res = engine.query(sql, vec![input.clone()], T0).unwrap();
+        let got: Vec<_> = res.columns.iter().map(|c| (c.ty, c.nullable)).collect();
+        let int = SfType::Number {
+            precision: 38,
+            scale: 0,
+        };
+        assert_eq!(
+            got,
+            [
+                (SfType::Varchar { length: 10 }, false),
+                (int, false),
+                (SfType::Varchar { length: 30 }, false),
+                (SfType::Varchar { length: 12 }, false),
+                (int, false),
+            ]
+        );
+        assert_eq!(
+            res.rows,
+            [vec![
+                Value::text("ab"),
+                Value::Number {
+                    unscaled: 4,
+                    scale: 0
+                },
+                Value::text("ABCD"),
+                Value::text("abcdxy"),
+                Value::Number {
+                    unscaled: 2024,
+                    scale: 0
+                },
+            ]]
+        );
+        // A describe reports the same.
+        assert_eq!(engine.describe(sql, vec![input], T0).unwrap(), res.columns);
+        // A timestamp past the calendar's range reads as NULL in the engine;
+        // under a NOT NULL result that is an error instead.
+        for q in [
+            r#"SELECT extract(year FROM to_timestamp_micros(9000000000000000000)) AS "X""#,
+            r#"SELECT extract(year FROM to_timestamp_micros(9223372036854775807)) AS "X""#,
+        ] {
+            let err = engine.query(q, vec![], T0).unwrap_err();
+            assert_eq!(err.code, "SNOWMOCK-0001", "{q}");
+        }
     }
 
     #[test]

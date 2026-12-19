@@ -238,14 +238,15 @@ impl ExprPlanner for Planner {
     /// before it.
     fn plan_substring(&self, args: Vec<Expr>) -> Result<PlannerResult<Vec<Expr>>> {
         let (args, step) = self.substr(args)?;
-        Ok(match step {
-            Some(step) => PlannerResult::Planned(ReadOnce::call(
-                datafusion::functions::unicode::substr(),
-                step,
-                args,
-            )),
-            None => PlannerResult::Original(args),
-        })
+        // Planned here with the nullability wrapper (#152): the engine's own
+        // planner would call its `substr` directly.
+        let substr = Arc::new(crate::null_args::wrap(
+            datafusion::functions::unicode::substr(),
+        ));
+        Ok(PlannerResult::Planned(match step {
+            Some(step) => ReadOnce::call(substr, step, args),
+            None => substr.call(args),
+        }))
     }
 }
 
