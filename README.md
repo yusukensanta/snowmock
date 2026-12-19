@@ -2,7 +2,7 @@
 
 A local Snowflake emulator written in Rust: run unmodified Snowflake clients without an account, and learn how Snowflake works inside by building its architecture.
 
-> **Status: early releases (0.x).** The Snowflake driver protocol works for the official drivers, with a growing SQL surface; see the compatibility notes for what differs. Not affiliated with or endorsed by Snowflake Inc.
+> **Status: early releases (0.x).** The Snowflake driver protocol works for the Node.js and Python drivers and the Terraform provider (the clients under `clients/` that are tested), with a growing SQL surface; see the compatibility notes for what differs. Not affiliated with or endorsed by Snowflake Inc.
 
 ## Why
 

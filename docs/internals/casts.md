@@ -109,7 +109,7 @@ Recorded on a trial account (#109, 2026-12-14 and 2026-12-15):
     - A `TIMESTAMP_TZ` input is not cut: the value #214 added is not accepted by other functions yet, so the call fails in the engine.
     - The messages of `002151` and `002152` name `TRUNC` for a call written `TRUNCATE`, and the `002150` message shows the expression as the engine prints it.
     - A string, a boolean, one argument or three fail with the engine's errors, not `002016`, `001044` and `000939`.
-  - A string column or expression (not a literal) and a `FLOAT` scale (`TRUNC(1.567, 1::FLOAT)`) fail with `SNOWMOCK-0001`. Snowflake reads a string column as about `NUMBER(18,5)`.
+  - A string column or expression (not a literal) fails with `SNOWMOCK-0001`. A `FLOAT` scale (`TRUNC(1.567, 1::FLOAT)`) is left to the engine, which gives a result (#251). Snowflake reads a string column as about `NUMBER(18,5)`.
   - The result of a call with a constant `NOT NULL` input is nullable for `TRUNC`, as the engine's function is; Snowflake's is not.
   - A constant scale of -38 or below fails at run time with `100050` and one below -38 written as a literal at compile time with `001040`, as on Snowflake (see above, #237, #252).
 - In the `100046` message:

@@ -936,7 +936,7 @@
 - { id: 'fn.localtimestamp', kind: function, name: 'LOCALTIMESTAMP', docs: 'https://docs.snowflake.com/en/sql-reference/functions/localtimestamp', level: L2, crate: snowmock-exec, internals_note: docs/internals/parameters.md }
 - { id: 'fn.log', kind: function, name: 'LOG', docs: 'https://docs.snowflake.com/en/sql-reference/functions/log', level: L0, crate: null }
 - { id: 'fn.login_history', kind: function, name: 'LOGIN_HISTORY , LOGIN_HISTORY_BY_USER', docs: 'https://docs.snowflake.com/en/sql-reference/functions/login_history', level: L0, crate: null }
-- { id: 'fn.lower', kind: function, name: 'LOWER', docs: 'https://docs.snowflake.com/en/sql-reference/functions/lower', level: L0, crate: null }
+- { id: 'fn.lower', kind: function, name: 'LOWER', docs: 'https://docs.snowflake.com/en/sql-reference/functions/lower', level: L2, crate: snowmock-exec, internals_note: docs/internals/casts.md }
 - { id: 'fn.lpad', kind: function, name: 'LPAD', docs: 'https://docs.snowflake.com/en/sql-reference/functions/lpad', level: L2, crate: snowmock-exec, internals_note: docs/internals/casts.md }
 - { id: 'fn.ltrim', kind: function, name: 'LTRIM', docs: 'https://docs.snowflake.com/en/sql-reference/functions/ltrim', level: L0, crate: null }
 - { id: 'fn.map_cat', kind: function, name: 'MAP_CAT', docs: 'https://docs.snowflake.com/en/sql-reference/functions/map_cat', level: L0, crate: null }
