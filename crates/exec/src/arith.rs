@@ -34,6 +34,7 @@
 use std::cmp::{max, min};
 use std::sync::Arc;
 
+use crate::cast::numeric_not_recognized;
 use arrow::array::{Array, ArrayRef, AsArray, Decimal128Array, Decimal128Builder};
 use arrow::datatypes::{DataType, Decimal128Type, Field, FieldRef, i256};
 use datafusion::common::{DFSchema, ScalarValue, internal_err};
@@ -109,7 +110,7 @@ pub(crate) type Fixed = (u8, u8);
 const NULL_TYPE: Fixed = (18, 0);
 
 /// The highest precision.
-pub(crate) const MAX_PRECISION: u8 = 38;
+pub(crate) const MAX_PRECISION: u8 = snowmock_core::types::MAX_NUMBER_PRECISION;
 
 /// The result type of `l op r`, each operand `None` for `NULL`.
 fn result_type(op: Op, l: Option<Fixed>, r: Option<Fixed>) -> Fixed {
@@ -389,15 +390,7 @@ fn convert_strings(op: Op, left: Expr, right: Expr, schema: &DFSchema) -> Result
     if ls.is_none() && rs.is_none() {
         return Ok(Converted::Operands(left, right, (None, None)));
     }
-    let parse = |text: &str| {
-        parse_number(text).ok_or_else(|| {
-            sf(SfError::new(
-                "100038",
-                "22018",
-                format!("Numeric value '{text}' is not recognized"),
-            ))
-        })
-    };
+    let parse = |text: &str| parse_number(text).ok_or_else(|| sf(numeric_not_recognized(text)));
     let (pl, pr) = (ls.map(parse).transpose()?, rs.map(parse).transpose()?);
     let float = |p: &Parsed| match p {
         Parsed::Float(v) => *v,

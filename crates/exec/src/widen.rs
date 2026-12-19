@@ -19,6 +19,8 @@ use datafusion::logical_expr::{
     Volatility,
 };
 
+use crate::arith::MAX_PRECISION;
+
 /// The name of the engine function.
 pub(crate) const NAME: &str = "snowmock_widen";
 
@@ -30,8 +32,8 @@ pub(crate) fn functions() -> Vec<ScalarUDF> {
 /// The type `ty` widens to.
 fn widened(ty: &DataType) -> DataType {
     match ty {
-        DataType::Decimal128(_, s) if *s >= 0 => DataType::Decimal128(38, *s),
-        t if t.is_integer() => DataType::Decimal128(38, 0),
+        DataType::Decimal128(_, s) if *s >= 0 => DataType::Decimal128(MAX_PRECISION, *s),
+        t if t.is_integer() => DataType::Decimal128(MAX_PRECISION, 0),
         other => other.clone(),
     }
 }

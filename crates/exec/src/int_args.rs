@@ -64,6 +64,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use crate::cast::numeric_not_recognized;
 use arrow::array::{Array, ArrayRef, AsArray, Int64Array};
 use arrow::datatypes::{DataType, Decimal128Type, Field, FieldRef, Float64Type};
 use datafusion::common::{DFSchema, ScalarValue, internal_err};
@@ -563,11 +564,7 @@ fn float_to_i128(x: f64) -> i128 {
 }
 
 fn not_recognized(text: &str) -> DataFusionError {
-    sf(SfError::new(
-        "100038",
-        "22018",
-        format!("Numeric value '{text}' is not recognized"),
-    ))
+    sf(numeric_not_recognized(text))
 }
 
 /// `100046`: `bits` is `SB8](18` or `SB4](9`.
