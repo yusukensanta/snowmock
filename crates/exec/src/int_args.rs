@@ -48,6 +48,12 @@
 //! `100038`. `REPEAT`'s count is read with its string ([`Step::Repeat`]),
 //! because its `100046` message shows the product of the two.
 //!
+//! `REPEAT` with a count that isn't whole makes a result as long as the count
+//! times the string's length, rounded half up (recorded on Snowflake, #237):
+//! the engine repeats to the next whole count and [`cut_rows`] cuts the result.
+//! A `ROUND` or `TRUNC` scale of -38 or below fails with `100050`
+//! ([`Range::Scale`]).
+//!
 //! `REGEXP_COUNT` and `REGEXP_INSTR` fail with `100050` for a position or
 //! occurrence below 1, and `CHR` with `100062` for a code that isn't a Unicode
 //! scalar value. `SPLIT_PART`'s constant index (`001016`) and a literal
@@ -82,6 +88,9 @@ enum Range {
     Int64,
     /// 32 bits: `100038` past 64 bits, `100039` past 32.
     Int32,
+    /// `ROUND` and `TRUNC`'s scale: as [`Range::Int32`], and `100050` at -38
+    /// or below.
+    Scale,
     /// `SPLIT_PART`'s index: as [`Range::Int32`], and its result type is
     /// nullable.
     Part,
@@ -93,11 +102,12 @@ enum Range {
     Code,
 }
 
-const RANGES: [Range; 8] = [
+const RANGES: [Range; 9] = [
     Range::Any,
     Range::Length,
     Range::Int64,
     Range::Int32,
+    Range::Scale,
     Range::Part,
     Range::Position,
     Range::Occurrence,
@@ -108,7 +118,7 @@ impl Range {
     /// Whether the function takes 32 bits, which is also what a `FLOAT`
     /// argument is limited to (9 digits, not 64 bits' 18).
     fn is_32_bit(self) -> bool {
-        matches!(self, Self::Int32 | Self::Part)
+        matches!(self, Self::Int32 | Self::Scale | Self::Part)
     }
 }
 
@@ -123,7 +133,8 @@ fn integer_args(name: &str) -> Option<&'static [(usize, Range)]> {
         "chr" => &[(0, Range::Code)],
         "regexp_count" => &[(2, Range::Position)],
         "regexp_instr" => &[(2, Range::Position), (3, Range::Occurrence)],
-        "lpad" | "rpad" | "round" | "trunc" => &[(1, Range::Int32)],
+        "lpad" | "rpad" => &[(1, Range::Int32)],
+        "round" | "trunc" => &[(1, Range::Scale)],
         "split_part" => &[(2, Range::Part)],
         "repeat" => &[],
         _ => return None,
@@ -321,6 +332,7 @@ impl ScalarUDFImpl for IntegerArg {
             Range::Length => "snowmock_length_arg",
             Range::Int64 => "snowmock_int64_arg",
             Range::Int32 => "snowmock_int32_arg",
+            Range::Scale => "snowmock_scale_arg",
             Range::Part => "snowmock_part_arg",
             Range::Position => "snowmock_position_arg",
             Range::Occurrence => "snowmock_occurrence_arg",
@@ -442,10 +454,17 @@ impl IntegerArg {
                     _ => Ok(n64),
                 }
             }
-            Range::Int32 | Range::Part => {
+            Range::Int32 | Range::Scale | Range::Part => {
                 if !fits(i64::MIN.into(), i64::MAX.into()) {
                     Err(not_recognized(&n.to_string()))
                 } else if let Ok(n) = i32::try_from(n) {
+                    if self.range == Range::Scale && n <= -38 {
+                        return Err(sf(SfError::new(
+                            "100050",
+                            "22023",
+                            format!("Invalid parameter value: {n}. Reason: Scale too large"),
+                        )));
+                    }
                     Ok(n.into())
                 } else {
                     Err(sf(SfError::new(
@@ -688,6 +707,8 @@ impl ScalarUDFImpl for ReadOnce {
 
     fn invoke_with_args(&self, mut args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         let rows = args.number_rows;
+        // For `REPEAT`: the length each row's result is cut to.
+        let mut cut = None;
         match self.step {
             Step::SubstrStart => {
                 if let [string, position, ..] = args.args.as_mut_slice() {
@@ -698,13 +719,19 @@ impl ScalarUDFImpl for ReadOnce {
             Step::Repeat => {
                 let nullable = args.arg_fields.iter().any(|f| f.is_nullable());
                 if let [string, count, ..] = args.args.as_mut_slice() {
-                    *count = repeat_counts(string, count, nullable, rows)?;
+                    let (counts, limits) = repeat_counts(string, count, nullable, rows)?;
+                    *count = counts;
+                    cut = limits;
                 }
                 args.arg_fields = repeat_fields(&args.arg_fields);
                 check_result_length(Grow::Repeat, &args.args, rows)?;
             }
         }
-        self.inner.invoke_with_args(args)
+        let result = self.inner.invoke_with_args(args)?;
+        match cut {
+            Some(limits) => cut_rows(&result, &limits, rows),
+            None => Ok(result),
+        }
     }
 }
 
@@ -737,16 +764,18 @@ fn repeat_counts(
     count: &ColumnarValue,
     nullable: bool,
     rows: usize,
-) -> Result<ColumnarValue> {
+) -> Result<(ColumnarValue, Option<Vec<Option<usize>>>)> {
     if !is_number(&count.data_type()) {
-        return Ok(count.clone());
+        return Ok((count.clone(), None));
     }
     let is_scalar = matches!(
         (string, count),
         (ColumnarValue::Scalar(_), ColumnarValue::Scalar(_))
     );
-    let counts = read_numbers(&count.to_array(rows)?)?;
+    let count_array = count.to_array(rows)?;
+    let counts = read_numbers(&count_array)?;
     let chars = lengths(&string.to_array(rows)?).unwrap_or_else(|| vec![Some(0); rows]);
+    let fractions = fractional_counts(&count_array, &chars);
     let null = if nullable { "nullable" } else { "not null" };
     let clamp = |n: i128| i64::try_from(n).unwrap_or(if n < 0 { i64::MIN } else { i64::MAX });
     let out = counts
@@ -793,8 +822,120 @@ fn repeat_counts(
             }
         })
         .collect::<Result<Int64Array>>()?;
+    // A count that isn't whole makes the engine repeat to the next whole
+    // count, and the result is cut to the length asked for.
+    let out: Int64Array = out
+        .iter()
+        .zip(&fractions)
+        .map(|(n, f)| f.map_or(n, |(ceil, _)| Some(ceil)))
+        .collect();
+    let limits = fractions
+        .iter()
+        .any(Option::is_some)
+        .then(|| fractions.iter().map(|f| f.map(|(_, len)| len)).collect());
     let out: ArrayRef = Arc::new(out);
-    Ok(if is_scalar {
+    let counts = if is_scalar {
+        ColumnarValue::Scalar(ScalarValue::try_from_array(&out, 0)?)
+    } else {
+        ColumnarValue::Array(out)
+    };
+    Ok((counts, limits))
+}
+
+/// For each row whose count isn't a whole number above 0: the whole count
+/// above it, and the length of the result, the count times the string's
+/// length rounded half up (recorded on Snowflake, #237: `REPEAT('ab', 2.4)` is
+/// `'ababa'` and `REPEAT('abc', 0.5)` is `'ab'`). A `FLOAT` and a string work
+/// the same as a decimal.
+fn fractional_counts(count: &ArrayRef, chars: &[Option<usize>]) -> Vec<Option<(i64, usize)>> {
+    let none = || vec![None; chars.len()];
+    // The result's length from a count as a fraction, half up.
+    let from_float = |x: f64, chars: usize| {
+        let len = x * float_of(i128::try_from(chars).unwrap_or(i128::MAX));
+        (x.is_finite() && x > 0.0 && x.fract() != 0.0 && len < 1e9).then(|| {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            (x.ceil() as i64, (len + 0.5).floor() as usize)
+        })
+    };
+    match count.data_type() {
+        DataType::Decimal128(_, scale) if *scale > 0 => {
+            let Some(unit) = 10_i128.checked_pow(u32::from(scale.unsigned_abs())) else {
+                return none();
+            };
+            count
+                .as_primitive::<Decimal128Type>()
+                .iter()
+                .zip(chars)
+                .map(|(v, chars)| {
+                    let (v, chars) = (v?, i128::try_from((*chars)?).ok()?);
+                    if v <= 0 || v % unit == 0 {
+                        return None;
+                    }
+                    let len =
+                        (v.checked_mul(chars)?.checked_mul(2)?.checked_add(unit)?) / (2 * unit);
+                    Some((
+                        i64::try_from(v / unit + 1).ok()?,
+                        usize::try_from(len).ok()?,
+                    ))
+                })
+                .collect()
+        }
+        DataType::Float16 | DataType::Float32 | DataType::Float64 => {
+            let Ok(floats) = arrow::compute::cast(count, &DataType::Float64) else {
+                return none();
+            };
+            floats
+                .as_primitive::<Float64Type>()
+                .iter()
+                .zip(chars)
+                .map(|(x, chars)| from_float(x?, (*chars)?))
+                .collect()
+        }
+        ty if is_text(ty) => {
+            let Ok(texts) = arrow::compute::cast(count, &DataType::Utf8) else {
+                return none();
+            };
+            texts
+                .as_string::<i32>()
+                .iter()
+                .zip(chars)
+                .map(|(t, chars)| {
+                    let t = t?.trim();
+                    if t.parse::<i128>().is_ok() {
+                        return None;
+                    }
+                    from_float(t.parse::<f64>().ok()?, (*chars)?)
+                })
+                .collect()
+        }
+        _ => none(),
+    }
+}
+
+/// `result`'s rows cut to the lengths in `limits` (characters), where there
+/// is one. A result that isn't text is left as it is.
+fn cut_rows(
+    result: &ColumnarValue,
+    limits: &[Option<usize>],
+    rows: usize,
+) -> Result<ColumnarValue> {
+    let array = result.to_array(rows)?;
+    let ty = array.data_type().clone();
+    if !is_text(&ty) {
+        return Ok(result.clone());
+    }
+    let texts = arrow::compute::cast(&array, &DataType::Utf8)?;
+    let cut: arrow::array::StringArray = texts
+        .as_string::<i32>()
+        .iter()
+        .zip(limits)
+        .map(|(t, limit)| match (t, limit) {
+            (Some(t), Some(limit)) => Some(t.chars().take(*limit).collect::<String>()),
+            (t, _) => t.map(str::to_string),
+        })
+        .collect();
+    let out = arrow::compute::cast(&cut, &ty)?;
+    Ok(if matches!(result, ColumnarValue::Scalar(_)) {
         ColumnarValue::Scalar(ScalarValue::try_from_array(&out, 0)?)
     } else {
         ColumnarValue::Array(out)
@@ -1935,5 +2076,77 @@ mod tests {
             T0,
         );
         assert_eq!(bad.unwrap_err().code, "100038");
+    }
+
+    #[test]
+    fn a_fractional_repeat_count_sets_the_length() {
+        // Recorded on Snowflake (#237): the result is as long as the count
+        // times the string's length, rounded half up.
+        let e = engine();
+        for (expr, want) in [
+            ("repeat('ab', 2.4)", "ababa"),
+            ("repeat('abc', 0.5)", "ab"),
+            ("repeat('ab', 2.5)", "ababa"),
+            ("repeat('ab', 1.25)", "aba"),
+            ("repeat('abc', 1.5)", "abcab"),
+            ("repeat('ab', 0.2)", ""),
+            ("repeat('abc', 0.1)", ""),
+            ("repeat('abc', -0.5)", ""),
+            ("repeat('ab', 2.4::DOUBLE)", "ababa"),
+            ("repeat('abc', 0.5::DOUBLE)", "ab"),
+            ("repeat('ab', '2.4')", "ababa"),
+            ("repeat('ab', 2)", "abab"),
+            ("repeat('ab', 2.0)", "abab"),
+        ] {
+            assert_eq!(value(&e, expr), text(want), "{expr}");
+        }
+        let res = e
+            .query(
+                r#"SELECT repeat("S", "N") FROM (SELECT column1 AS "S", CAST(column2 AS DECIMAL(10,1)) AS "N"
+                   FROM (VALUES ('ab', 2.4), ('abc', 0.5), ('abc', 2), (NULL, 1.5)))"#,
+                vec![],
+                T0,
+            )
+            .unwrap();
+        let got: Vec<_> = res.rows.iter().map(|r| r[0].clone()).collect();
+        assert_eq!(
+            got,
+            [
+                snowmock_core::Value::Text("ababa".into()),
+                snowmock_core::Value::Text("ab".into()),
+                snowmock_core::Value::Text("abcabc".into()),
+                snowmock_core::Value::Null,
+            ]
+        );
+    }
+
+    #[test]
+    fn a_scale_of_minus_38_or_below_fails_at_run_time() {
+        // Recorded on Snowflake (#237).
+        let e = engine();
+        for expr in [
+            "round(1.5, -38)",
+            "round(1.5, '-38')",
+            "trunc(5, '-39')",
+            "round(1.5, -39.5)",
+            "round(5, CAST(-40 AS DECIMAL(5,0)))",
+        ] {
+            let (code, _) = failure(&e, expr);
+            assert_eq!(code, "100050", "{expr}");
+        }
+        let (_, message) = failure(&e, "round(1.5, -38)");
+        assert_eq!(
+            message,
+            "Invalid parameter value: -38. Reason: Scale too large"
+        );
+        let res = e
+            .query(
+                r#"SELECT round(1.5, "N") FROM (SELECT CAST(column1 AS DECIMAL(38,0)) AS "N" FROM (VALUES (-38)))"#,
+                vec![],
+                T0,
+            )
+            .unwrap_err();
+        assert_eq!(res.code, "100050");
+        assert!(value(&e, "round(1.5, -37)").is_ok());
     }
 }
