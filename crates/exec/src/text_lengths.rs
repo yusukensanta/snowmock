@@ -6,12 +6,12 @@
 //!
 //! | Function | Length |
 //! |---|---|
-//! | `UPPER` | 3 times `n` |
-//! | `LOWER`, `SUBSTR`, `LEFT`, `RIGHT`, `TRIM`, `LTRIM`, `RTRIM` | `n` |
+//! | `UPPER`, `INITCAP` | 3 times `n` |
+//! | `LOWER`, `SUBSTR`, `LEFT`, `RIGHT`, `TRIM`, `LTRIM`, `RTRIM`, `REVERSE`, `SPLIT_PART` | `n` |
 //! | `\|\|`, `CONCAT` | the sum of the arguments' |
 //! | `GREATEST`, `LEAST` | the longest argument's, as a `COALESCE` ([`crate::branches`]) |
 //! | `NULLIF` | the same, but `VARCHAR(0)` for a `NULL` first argument |
-//! | `LPAD`, `RPAD`, `REPLACE`, `REPEAT` | 134217728 |
+//! | `LPAD`, `RPAD`, `REPLACE`, `REPEAT`, `REGEXP_REPLACE`, `TRANSLATE` | 134217728 |
 //!
 //! No result is longer than 134217728. The engine's functions have no length,
 //! so [`with_lengths`] wraps each such call that a projection returns or a
@@ -133,12 +133,13 @@ fn length_of(expr: &Expr, schema: &DFSchema) -> Result<Option<u32>> {
             .map_or(Ok(UNBOUNDED), |a| text_length(a, schema))
     };
     let length = match name {
-        "upper" => first()?.saturating_mul(3),
-        "lower" | "substr" | "left" | "right" | "btrim" | "ltrim" | "rtrim" => first()?,
+        "upper" | "initcap" => first()?.saturating_mul(3),
+        "lower" | "substr" | "left" | "right" | "btrim" | "ltrim" | "rtrim" | "reverse"
+        | "split_part" => first()?,
         "concat" | "snowmock_concat" => args.iter().try_fold(0_u32, |sum, a| {
             text_length(a, schema).map(|n| sum.saturating_add(n))
         })?,
-        "lpad" | "rpad" | "repeat" | "replace" => UNBOUNDED,
+        "lpad" | "rpad" | "repeat" | "replace" | "regexp_replace" | "translate" => UNBOUNDED,
         "greatest" | "least" | "nullif" => {
             let widths = args
                 .iter()
