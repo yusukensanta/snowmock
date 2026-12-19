@@ -502,6 +502,28 @@ mod tests {
     }
 
     #[test]
+    fn a_group_by_of_a_name_sends_a_constant_select_to_the_engine() {
+        // Naming an alias may be ambiguous, which only the engine path checks.
+        assert!(matches!(
+            compile("select 1 as a, 2 as a group by a").unwrap(),
+            Compiled::Query(_)
+        ));
+        // A GROUP BY of constants leaves it engine-free: context functions,
+        // binds and variables still work.
+        for sql in [
+            "select current_user() group by 1",
+            "select $x group by 1",
+            "select ? group by 1",
+            "select 1 as a, 2 as a",
+        ] {
+            assert!(
+                matches!(compile(sql).unwrap(), Compiled::ConstSelect(_)),
+                "{sql}"
+            );
+        }
+    }
+
+    #[test]
     fn select_one() {
         let it = items("select 1");
         assert_eq!(it.len(), 1);

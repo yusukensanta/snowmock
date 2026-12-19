@@ -22,11 +22,12 @@ use snowmock_core::Ident as SfIdent;
 use snowmock_core::SfType;
 use sqlparser::ast::{
     CaseWhen, CastKind, DataType, ExactNumberInfo, ExcludeSelectItem, Expr, Function, FunctionArg,
-    FunctionArgExpr, FunctionArgumentList, FunctionArguments, Ident, ObjectName, ObjectNamePart,
-    Query, RenameSelectItem, Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr,
-    TableAlias, TableAliasColumnDef, TableFactor, TimezoneInfo, Visit, VisitMut, Visitor,
+    FunctionArgExpr, FunctionArgumentList, FunctionArguments, GroupByExpr, Ident, ObjectName,
+    ObjectNamePart, Query, RenameSelectItem, Select, SelectItem, SelectItemQualifiedWildcardKind,
+    SetExpr, TableAlias, TableAliasColumnDef, TableFactor, TimezoneInfo, Visit, VisitMut, Visitor,
     VisitorMut, WildcardAdditionalOptions, visit_relations,
 };
+use sqlparser::tokenizer::Span;
 
 use crate::names::ObjName;
 
@@ -773,25 +774,51 @@ fn alias_projection(body: &mut SetExpr, source: Option<&Source>) {
 fn result_name(item: &SelectItem) -> Option<String> {
     match item {
         SelectItem::ExprWithAlias { alias, .. } => Some(column_name(&alias.value).to_string()),
-        SelectItem::UnnamedExpr(expr) => column_ref(expr).map(|id| id.value.clone()),
+        SelectItem::UnnamedExpr(expr) => {
+            column_ref(expr).map(|id| column_name(&id.value).to_string())
+        }
         _ => None,
     }
+}
+
+/// The engine names of the columns a query gives, when its SELECT list
+/// names them all (no wildcard); a set operation has those of its left side.
+fn known_columns(body: &SetExpr) -> Option<Vec<String>> {
+    match body {
+        SetExpr::Select(select) => select
+            .projection
+            .iter()
+            .map(|item| match item {
+                SelectItem::ExprWithAlias { alias, .. } => Some(alias.value.clone()),
+                SelectItem::UnnamedExpr(expr) => column_ref(expr).map(|id| id.value.clone()),
+                _ => None,
+            })
+            .collect(),
+        SetExpr::SetOperation { left, .. } => known_columns(left),
+        SetExpr::Query(q) => known_columns(&q.body),
+        _ => None,
+    }
+}
+
+/// The names of the repeats in one SELECT list, as [`repeated_outputs`].
+fn repeated_in(select: &Select) -> BTreeSet<String> {
+    select
+        .projection
+        .iter()
+        .filter_map(|item| match item {
+            SelectItem::ExprWithAlias { alias, .. } if alias.value.contains(REPEAT) => {
+                Some(column_name(&alias.value).to_string())
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 /// The names a query's result repeats: those of the aliases that carry a
 /// repeat suffix. A set operation has the names of its left side.
 fn repeated_outputs(body: &SetExpr) -> BTreeSet<String> {
     match body {
-        SetExpr::Select(select) => select
-            .projection
-            .iter()
-            .filter_map(|item| match item {
-                SelectItem::ExprWithAlias { alias, .. } if alias.value.contains(REPEAT) => {
-                    Some(column_name(&alias.value).to_string())
-                }
-                _ => None,
-            })
-            .collect(),
+        SetExpr::Select(select) => repeated_in(select),
         SetExpr::SetOperation { left, .. } => repeated_outputs(left),
         SetExpr::Query(q) => repeated_outputs(&q.body),
         _ => BTreeSet::new(),
@@ -819,6 +846,12 @@ fn source_repeats(alias: Option<&TableAlias>, inner: BTreeSet<String>) -> BTreeS
     repeated
 }
 
+/// Whether the identifier comes from the statement text. The columns a
+/// wildcard is expanded to don't: they name what the user didn't.
+fn written(id: &Ident) -> bool {
+    id.span != Span::empty()
+}
+
 /// The column references of an expression tree, not those of the subqueries
 /// inside it: unqualified ones, and the qualifier of qualified ones.
 #[derive(Default)]
@@ -843,11 +876,13 @@ impl Visitor for References {
     fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
         if self.depth == 0 {
             match expr {
-                Expr::Identifier(id) => self.found.push((None, id.value.clone())),
-                Expr::CompoundIdentifier(ids) if ids.len() >= 2 => self.found.push((
-                    Some(ids[ids.len() - 2].value.clone()),
-                    ids[ids.len() - 1].value.clone(),
-                )),
+                Expr::Identifier(id) if written(id) => self.found.push((None, id.value.clone())),
+                Expr::CompoundIdentifier(ids) if ids.len() >= 2 && written(&ids[ids.len() - 1]) => {
+                    self.found.push((
+                        Some(ids[ids.len() - 2].value.clone()),
+                        ids[ids.len() - 1].value.clone(),
+                    ));
+                }
                 _ => {}
             }
         }
@@ -855,14 +890,201 @@ impl Visitor for References {
     }
 }
 
+/// What a SELECT reads from its FROM: the columns its sources give, `None`
+/// when some source's columns aren't known, and the names a column can be
+/// qualified by.
+struct Inputs {
+    columns: Option<BTreeSet<String>>,
+    qualifiers: BTreeSet<String>,
+}
+
+/// Finds a reference from a subquery to a name that the outer query repeats
+/// (`002028`, #236): one that no FROM between them gives.
+struct Correlated<'a> {
+    /// What the outer query's FROM gives with a repeated name.
+    sources: &'a [(Vec<String>, BTreeSet<String>)],
+    ambiguity: &'a Ambiguity<'a>,
+    /// The subqueries around the reference, outermost first.
+    scopes: Vec<Inputs>,
+    /// How many subqueries in a FROM clause (they can't see the outer query).
+    derived: usize,
+    found: Option<String>,
+}
+
+impl Visitor for Correlated<'_> {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
+        self.scopes.push(match &*query.body {
+            SetExpr::Select(select) => {
+                let mut inputs = self.ambiguity.inputs(select);
+                // The subquery's own aliases are names too (ORDER BY, WHERE,
+                // GROUP BY and HAVING may use them), but not an unaliased
+                // column, which only repeats the name of its input.
+                if let Some(columns) = &mut inputs.columns {
+                    columns.extend(select.projection.iter().filter_map(|item| match item {
+                        SelectItem::ExprWithAlias { expr, alias }
+                            if column_ref(expr).is_none_or(|c| c.value != alias.value) =>
+                        {
+                            Some(column_name(&alias.value).to_string())
+                        }
+                        _ => None,
+                    }));
+                }
+                inputs
+            }
+            _ => Inputs {
+                columns: None,
+                qualifiers: BTreeSet::new(),
+            },
+        });
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, _: &Query) -> ControlFlow<()> {
+        self.scopes.pop();
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<()> {
+        if matches!(factor, TableFactor::Derived { .. }) {
+            self.derived += 1;
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<()> {
+        if matches!(factor, TableFactor::Derived { .. }) {
+            self.derived -= 1;
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+        if self.derived > 0 || self.scopes.is_empty() {
+            return ControlFlow::Continue(());
+        }
+        let (qualifier, name) = match expr {
+            Expr::Identifier(id) if written(id) => (None, &id.value),
+            Expr::CompoundIdentifier(ids) if ids.len() >= 2 && written(&ids[ids.len() - 1]) => {
+                (Some(&ids[ids.len() - 2].value), &ids[ids.len() - 1].value)
+            }
+            _ => return ControlFlow::Continue(()),
+        };
+        // The nearest FROM that gives the name decides; one whose columns
+        // aren't known might.
+        for scope in self.scopes.iter().rev() {
+            let gives = match qualifier {
+                Some(q) => scope.qualifiers.contains(q),
+                None => scope
+                    .columns
+                    .as_ref()
+                    .is_none_or(|columns| columns.contains(name)),
+            };
+            if gives {
+                return ControlFlow::Continue(());
+            }
+        }
+        let hit = self.sources.iter().any(|(quals, names)| {
+            names.contains(name) && qualifier.is_none_or(|q| quals.contains(q))
+        });
+        if hit {
+            self.found.get_or_insert_with(|| name.clone());
+        }
+        ControlFlow::Continue(())
+    }
+}
+
 /// Finds a reference to a name that some result repeats (`002028`, #142).
-struct Ambiguity {
+struct Ambiguity<'a> {
     /// The repeated names of each CTE.
     ctes: BTreeMap<String, BTreeSet<String>>,
+    /// The column names of each CTE, when known.
+    cte_columns: BTreeMap<String, BTreeSet<String>>,
+    /// The columns of a table, by its full name, when known.
+    columns: &'a ColumnsOf<'a>,
     error: Option<snowmock_core::SfError>,
 }
 
-impl Ambiguity {
+impl Ambiguity<'_> {
+    /// What `select`'s FROM gives.
+    fn inputs(&self, select: &Select) -> Inputs {
+        let mut inputs = Inputs {
+            columns: Some(BTreeSet::new()),
+            qualifiers: BTreeSet::new(),
+        };
+        for from in &select.from {
+            self.add_inputs(&from.relation, &mut inputs);
+            for join in &from.joins {
+                self.add_inputs(&join.relation, &mut inputs);
+            }
+        }
+        inputs
+    }
+
+    fn add_inputs(&self, factor: &TableFactor, inputs: &mut Inputs) {
+        let alias = |alias: &Option<TableAlias>| alias.as_ref().map(|a| a.name.value.clone());
+        let mut known: Option<BTreeSet<String>> = None;
+        match factor {
+            TableFactor::Derived {
+                lateral: false,
+                subquery,
+                alias: a,
+                ..
+            } => {
+                inputs.qualifiers.extend(alias(a));
+                if a.as_ref().is_none_or(|a| a.columns.is_empty()) {
+                    known = known_columns(&subquery.body).map(|columns| {
+                        columns.iter().map(|c| column_name(c).to_string()).collect()
+                    });
+                }
+            }
+            TableFactor::Table {
+                name,
+                alias: a,
+                args: None,
+                ..
+            } => {
+                let names: Vec<String> = name
+                    .0
+                    .iter()
+                    .filter_map(|p| p.as_ident().map(|i| i.value.clone()))
+                    .collect();
+                inputs
+                    .qualifiers
+                    .extend(alias(a).or_else(|| names.last().cloned()));
+                if a.as_ref().is_none_or(|a| a.columns.is_empty()) {
+                    known = match names.as_slice() {
+                        [one] if self.ctes.contains_key(one) => self.cte_columns.get(one).cloned(),
+                        _ => (self.columns)(&names).map(|c| c.into_iter().collect()),
+                    };
+                }
+            }
+            TableFactor::NestedJoin {
+                table_with_joins,
+                alias: a,
+            } => {
+                inputs.qualifiers.extend(alias(a));
+                self.add_inputs(&table_with_joins.relation, inputs);
+                for join in &table_with_joins.joins {
+                    self.add_inputs(&join.relation, inputs);
+                }
+                return;
+            }
+            TableFactor::Derived { alias: a, .. } | TableFactor::Table { alias: a, .. } => {
+                inputs.qualifiers.extend(alias(a));
+            }
+            _ => {}
+        }
+        inputs.columns = match (inputs.columns.take(), known) {
+            (Some(mut all), Some(columns)) => {
+                all.extend(columns);
+                Some(all)
+            }
+            _ => None,
+        };
+    }
+
     fn fail(name: &str) -> snowmock_core::SfError {
         snowmock_core::SfError::new(
             "002028",
@@ -906,9 +1128,33 @@ impl Ambiguity {
         }
     }
 
+    /// A GROUP BY that names an alias this SELECT list repeats: an input
+    /// column of that name would be the one meant, so it counts only when
+    /// the FROM is known not to give one (recorded 2026-12-19, #236).
+    fn group_by(&mut self, select: &Select) {
+        let GroupByExpr::Expressions(exprs, _) = &select.group_by else {
+            return;
+        };
+        let repeated = repeated_in(select);
+        if repeated.is_empty() {
+            return;
+        }
+        let Some(inputs) = self.inputs(select).columns else {
+            return;
+        };
+        let mut refs = References::default();
+        let _ = Visit::visit(exprs, &mut refs);
+        for (qualifier, name) in refs.found {
+            if qualifier.is_none() && repeated.contains(&name) && !inputs.contains(&name) {
+                self.error.get_or_insert_with(|| Self::fail(&name));
+            }
+        }
+    }
+
     fn select(&mut self, body: &SetExpr) {
         match body {
             SetExpr::Select(select) => {
+                self.group_by(select);
                 let mut sources = Vec::new();
                 for from in &select.from {
                     self.sources(&from.relation, &mut sources);
@@ -930,6 +1176,17 @@ impl Ambiguity {
                         self.error.get_or_insert_with(|| Self::fail(&name));
                     }
                 }
+                let mut outer = Correlated {
+                    sources: &sources,
+                    ambiguity: self,
+                    scopes: Vec::new(),
+                    derived: 0,
+                    found: None,
+                };
+                let _ = Visit::visit(&**select, &mut outer);
+                if let Some(name) = outer.found {
+                    self.error.get_or_insert_with(|| Self::fail(&name));
+                }
             }
             SetExpr::SetOperation { left, right, .. } => {
                 self.select(left);
@@ -941,7 +1198,7 @@ impl Ambiguity {
     }
 }
 
-impl Visitor for Ambiguity {
+impl Visitor for Ambiguity<'_> {
     type Break = ();
 
     fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
@@ -967,15 +1224,28 @@ impl Visitor for Ambiguity {
 /// `002028` when `query` names a column that a subquery, a CTE or its own
 /// SELECT list repeats. Runs on the query as the engine gets it, so that
 /// repeats made by wildcards count.
-fn check_ambiguous(query: &Query) -> snowmock_core::SfResult<()> {
-    struct Ctes(BTreeMap<String, BTreeSet<String>>);
+fn check_ambiguous(query: &Query, columns: &ColumnsOf<'_>) -> snowmock_core::SfResult<()> {
+    #[derive(Default)]
+    struct Ctes {
+        repeated: BTreeMap<String, BTreeSet<String>>,
+        columns: BTreeMap<String, BTreeSet<String>>,
+    }
     impl Visitor for Ctes {
         type Break = ();
         fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
             if let Some(with) = &query.with {
                 for cte in &with.cte_tables {
-                    self.0.insert(
-                        cte.alias.name.value.clone(),
+                    let name = cte.alias.name.value.clone();
+                    if cte.alias.columns.is_empty()
+                        && let Some(known) = known_columns(&cte.query.body)
+                    {
+                        self.columns.insert(
+                            name.clone(),
+                            known.iter().map(|c| column_name(c).to_string()).collect(),
+                        );
+                    }
+                    self.repeated.insert(
+                        name,
                         source_repeats(Some(&cte.alias), repeated_outputs(&cte.query.body)),
                     );
                 }
@@ -983,10 +1253,12 @@ fn check_ambiguous(query: &Query) -> snowmock_core::SfResult<()> {
             ControlFlow::Continue(())
         }
     }
-    let mut ctes = Ctes(BTreeMap::new());
+    let mut ctes = Ctes::default();
     let _ = Visit::visit(query, &mut ctes);
     let mut check = Ambiguity {
-        ctes: ctes.0,
+        ctes: ctes.repeated,
+        cte_columns: ctes.columns,
+        columns,
         error: None,
     };
     let _ = Visit::visit(query, &mut check);
@@ -1068,6 +1340,8 @@ struct QualifyWildcards<'a> {
     sql: &'a SqlQuery,
     resolve: &'a dyn Fn(&ObjName) -> ObjName,
     columns: &'a ColumnsOf<'a>,
+    /// The columns of each CTE seen so far whose SELECT list names them all.
+    cte_columns: BTreeMap<String, Vec<String>>,
 }
 
 /// The column names of a table, given its full name, when the caller knows it.
@@ -1084,10 +1358,52 @@ struct Scope {
     aliased: BTreeMap<String, Vec<String>>,
     /// The full name of the one table the FROM reads, when it is one table.
     sole: Option<Vec<String>>,
+    /// The engine names of the columns of each subquery or CTE the FROM
+    /// reads with a name, when the SELECT list of that query names them all.
+    derived: BTreeMap<String, Vec<String>>,
+    /// The same for the one subquery or CTE the FROM reads, when it is the
+    /// only source: its name (none for an unnamed subquery) and columns.
+    sole_derived: Option<(Option<String>, Vec<String>)>,
 }
 
 impl QualifyWildcards<'_> {
+    /// The name and columns of a subquery, or of a reference to a CTE, when
+    /// the columns are known. A column list on it (`d(b, a)`) renames them,
+    /// which this doesn't follow.
+    fn derived_source(&self, factor: &TableFactor) -> Option<(Option<String>, Vec<String>)> {
+        match factor {
+            TableFactor::Derived {
+                lateral: false,
+                subquery,
+                alias,
+                ..
+            } if alias.as_ref().is_none_or(|a| a.columns.is_empty()) => Some((
+                alias.as_ref().map(|a| a.name.value.clone()),
+                known_columns(&subquery.body)?,
+            )),
+            TableFactor::Table {
+                name,
+                alias,
+                args: None,
+                ..
+            } if alias.as_ref().is_none_or(|a| a.columns.is_empty()) => {
+                let [ObjectNamePart::Identifier(id)] = name.0.as_slice() else {
+                    return None;
+                };
+                let columns = self.cte_columns.get(&id.value)?.clone();
+                Some((
+                    Some(alias.as_ref().map_or(&id.value, |a| &a.name.value).clone()),
+                    columns,
+                ))
+            }
+            _ => None,
+        }
+    }
+
     fn scope(&self, factor: &TableFactor, scope: &mut Scope) {
+        if let Some((Some(name), columns)) = self.derived_source(factor) {
+            scope.derived.insert(name, columns);
+        }
         match factor {
             TableFactor::Table { name, alias, .. } => {
                 if let Some(alias) = alias {
@@ -1135,13 +1451,36 @@ impl QualifyWildcards<'_> {
         if !has_rename {
             return vec![item];
         }
-        self.expand(&item, scope).unwrap_or_else(|| vec![item])
+        self.expand(&item, scope, false)
+            .unwrap_or_else(|| vec![item])
+    }
+
+    /// The columns of the subquery or CTE a wildcard reads, and the
+    /// qualifier to name them by.
+    fn derived_columns(
+        qualifier: Option<&ObjectName>,
+        scope: &Scope,
+    ) -> Option<(Vec<String>, Vec<Ident>)> {
+        let (name, columns) = match qualifier {
+            None => scope.sole_derived.clone()?,
+            Some(name) => match parts(name).as_slice() {
+                [one] => (Some(one.clone()), scope.derived.get(one)?.clone()),
+                _ => return None,
+            },
+        };
+        Some((
+            columns,
+            name.into_iter()
+                .map(|n| Ident::with_quote('"', n))
+                .collect(),
+        ))
     }
 
     /// A wildcard as the table's columns (less the excluded ones, with the
     /// renames applied), when the table is one the caller knows the columns
     /// of and the wildcard has no other option. `None` leaves it to the engine.
-    fn expand(&self, item: &SelectItem, scope: &Scope) -> Option<Vec<SelectItem>> {
+    /// A subquery or CTE counts only when `derived` is set.
+    fn expand(&self, item: &SelectItem, scope: &Scope, derived: bool) -> Option<Vec<SelectItem>> {
         let (qualifier, options) = match item {
             SelectItem::Wildcard(o) => (None, o),
             SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(n), o) => {
@@ -1149,7 +1488,13 @@ impl QualifyWildcards<'_> {
             }
             _ => return None,
         };
+        let named = if derived {
+            Self::derived_columns(qualifier, scope)
+        } else {
+            None
+        };
         let table = match qualifier {
+            _ if named.is_some() => None,
             None => scope.sole.clone(),
             Some(name) => {
                 let written = parts(name);
@@ -1163,7 +1508,20 @@ impl QualifyWildcards<'_> {
                 }
             }
         };
-        let columns = table.and_then(|t| (self.columns)(&t))?;
+        let (columns, qualifier_ids) = match named {
+            Some(named) => named,
+            None => (
+                table.and_then(|t| (self.columns)(&t))?,
+                qualifier
+                    .map(|name| {
+                        name.0
+                            .iter()
+                            .filter_map(|p| p.as_ident().cloned())
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+            ),
+        };
         let renames: Vec<(&Ident, &Ident)> = match &options.opt_rename {
             Some(RenameSelectItem::Single(r)) => vec![(&r.ident, &r.alias)],
             Some(RenameSelectItem::Multiple(rs)) => {
@@ -1201,17 +1559,12 @@ impl QualifyWildcards<'_> {
                 .filter(|c| !excluded.iter().any(|e| e.value == **c))
                 .map(|c| {
                     let column = Ident::with_quote('"', c);
-                    let expr = match qualifier {
-                        None => Expr::Identifier(column),
-                        Some(name) => {
-                            let mut ids: Vec<Ident> = name
-                                .0
-                                .iter()
-                                .filter_map(|p| p.as_ident().cloned())
-                                .collect();
-                            ids.push(column);
-                            Expr::CompoundIdentifier(ids)
-                        }
+                    let expr = if qualifier_ids.is_empty() {
+                        Expr::Identifier(column)
+                    } else {
+                        let mut ids = qualifier_ids.clone();
+                        ids.push(column);
+                        Expr::CompoundIdentifier(ids)
                     };
                     match renames.iter().find(|(old, _)| old.value == *c) {
                         Some((_, new)) => SelectItem::ExprWithAlias {
@@ -1243,7 +1596,7 @@ impl QualifyWildcards<'_> {
             .projection
             .iter()
             .flat_map(|item| {
-                self.expand(item, scope)
+                self.expand(item, scope, true)
                     .unwrap_or_else(|| vec![item.clone()])
             })
             .collect();
@@ -1297,6 +1650,11 @@ impl QualifyWildcards<'_> {
                 {
                     scope.sole = Some((self.resolve)(&ObjName(parts(name))).0);
                 }
+                if let [from] = select.from.as_slice()
+                    && from.joins.is_empty()
+                {
+                    scope.sole_derived = self.derived_source(&from.relation);
+                }
                 let projection = std::mem::take(&mut select.projection);
                 for item in projection {
                     select.projection.extend(self.expand_rename(item, &scope));
@@ -1341,6 +1699,18 @@ impl VisitorMut for QualifyWildcards<'_> {
     type Break = ();
 
     fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
+        if let Some(with) = &query.with {
+            for cte in &with.cte_tables {
+                if cte.alias.columns.is_empty()
+                    && let Some(columns) = known_columns(&cte.query.body)
+                {
+                    self.cte_columns
+                        .insert(cte.alias.name.value.clone(), columns);
+                } else {
+                    self.cte_columns.remove(&cte.alias.name.value);
+                }
+            }
+        }
         self.qualify(&mut query.body);
         ControlFlow::Continue(())
     }
@@ -1629,7 +1999,7 @@ impl SqlQuery {
         columns: &ColumnsOf<'_>,
     ) -> snowmock_core::SfResult<String> {
         let query = self.rendered(resolve, columns);
-        check_ambiguous(&query)?;
+        check_ambiguous(&query, columns)?;
         Ok(query.to_string())
     }
 
@@ -1641,6 +2011,7 @@ impl SqlQuery {
                 sql: self,
                 resolve,
                 columns,
+                cte_columns: BTreeMap::new(),
             },
         );
         let _ = sqlparser::ast::visit_relations_mut(&mut *query, |rel| {
@@ -2326,9 +2697,37 @@ mod tests {
             "SELECT \"X\".\"A\" AS \"A\", \"X\".\"B\" AS \"B\", \"X\".\"A\" AS \"A\u{1f}2\" FROM \"DB\".\"S\".\"T\" \"X\""
         );
         // No repeat, or columns not known: the wildcard stays.
-        for sql in ["select *, 1 from t", "select *, a from (select 1 a) d"] {
+        for sql in [
+            "select *, 1 from t",
+            "select *, a from (select * from t) d",
+            "select *, a from (select 1 a) d(x)",
+            "select *, a from (select 1 a) d, (select 2 b) e",
+        ] {
             assert!(render(sql).contains('*'), "{sql}");
         }
+    }
+
+    #[test]
+    fn a_wildcard_over_a_subquery_or_cte_that_repeats_a_name_is_expanded() {
+        let render = |sql: &str| query(sql).render(&qualify);
+        assert_eq!(
+            render("select *, a from (select 1 a) d"),
+            "SELECT \"D\".\"A\" AS \"A\", \"A\" AS \"A\u{1f}2\" FROM (SELECT 1 AS \"A\") \"D\""
+        );
+        assert_eq!(
+            render("select d.*, a from (select 1 a) d"),
+            "SELECT \"D\".\"A\" AS \"A\", \"A\" AS \"A\u{1f}2\" FROM (SELECT 1 AS \"A\") \"D\""
+        );
+        assert_eq!(
+            render("with c as (select 1 a, 2 b) select b, *, a from c"),
+            "WITH \"C\" AS (SELECT 1 AS \"A\", 2 AS \"B\") SELECT \"B\" AS \"B\", \"C\".\"A\" AS \"A\", \"C\".\"B\" AS \"B\u{1f}2\", \"A\" AS \"A\u{1f}2\" FROM \"C\""
+        );
+        // A column the subquery repeats keeps its engine name inside, and its
+        // Snowflake name outside.
+        assert_eq!(
+            render("select *, b from (select 1 a, 2 b, 3 b) d"),
+            "SELECT \"D\".\"A\" AS \"A\", \"D\".\"B\" AS \"B\", \"D\".\"B\u{1f}2\" AS \"B\u{1f}2\", \"B\" AS \"B\u{1f}3\" FROM (SELECT 1 AS \"A\", 2 AS \"B\", 3 AS \"B\u{1f}2\") \"D\""
+        );
     }
 
     #[test]
@@ -2352,6 +2751,23 @@ mod tests {
             "select a from (select 1 as a, 2 as a) d(b, a)",
             "select a from (select 1 as a, 2 as a) d(x, y)",
             "with c as (select 1 as a, 2 as a) select a from c d(b, a)",
+            // Through a wildcard over a subquery or CTE (#236).
+            "select a from (select *, a from (select 1 a))",
+            "with c as (select 1 a) select a from (select *, a from c)",
+            // GROUP BY a repeated alias that no input column has (#236).
+            "select 1 as a, 2 as a group by a",
+            "select 1 as a, 2 as a group by a + 1",
+            "select 1 as a, 2 as a group by a, 1",
+            "select a as x, b as x from (select 1 a, 2 b) group by x",
+            // A subquery naming the outer query's repeated name (#236).
+            "select (select a) from (select 1 a, 2 a)",
+            "select (select x.a) from (select 1 a, 2 a) x",
+            "select (select 1 where a = 1) from (select 1 a, 2 a)",
+            "select (select a + 1) from (select 1 a, 2 a) x",
+            "select (select (select a)) from (select 1 a, 2 a) x",
+            "select (select a from (select 9 b)) from (select 1 a, 2 a) x",
+            "select 1 from (select 1 a, 2 a) x where x.a in (select 1)",
+            "with c as (select 1 a, 2 a) select (select a) from c",
         ] {
             let Err(err) = check(sql) else {
                 panic!("{sql} should be ambiguous");
@@ -2383,6 +2799,21 @@ mod tests {
             "with c(b, a) as (select 1 as a, 2 as a) select a from c",
             "select a from (select 1 as x, 2 as y) d(a, a)",
             "select b from (select 1 as a, 2 as a) d(b, c)",
+            // GROUP BY an input column, an index or an unrepeated alias.
+            "select 1 as a, 2 as a from (select 5 a) group by a",
+            "select 1 as x, 2 as x from (select 5 a) group by a",
+            "select 1 as a, 2 as a group by 1",
+            "select 1 as a, 2 as a, 3 as b group by b",
+            // The subquery finds the name in its own FROM or qualifier.
+            "select (select a from (select 9 a)) from (select 1 a, 2 a) x",
+            "select (select y.a from (select 9 a) y) from (select 1 a, 2 a) x",
+            "select (select x.a from (select 7 a) x) from (select 1 a, 2 a) x",
+            "select (select a) from (select 1 a, 2 b)",
+            // The subquery's own alias is the name it means.
+            "select (select 5 a order by a) from (select 1 a, 2 a)",
+            "select (select 5 a where a = 5) from (select 1 a, 2 a)",
+            "select (select 5 a group by a) from (select 1 a, 2 a)",
+            "select (select 5 a having a = 5) from (select 1 a, 2 a)",
         ] {
             assert!(check(sql).is_ok(), "{sql}");
         }
