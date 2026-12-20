@@ -921,6 +921,49 @@ mod tests {
         }
     }
 
+    /// `ABS`, `CEIL` and `FLOOR` over a string are a `FLOAT`, recorded on
+    /// Snowflake 2026-12-20 (#243).
+    #[test]
+    fn abs_ceil_floor_over_a_string_are_float() {
+        let engine = Engine::new(PartitionStore::in_memory());
+        let from = "from (select '-2.25' s)";
+        for f in ["abs", "snowmock_ceil", "snowmock_floor"] {
+            for arg in ["s", "'-2.25'", "s || ''", "null::varchar"] {
+                let cols = engine
+                    .describe(&format!("select {f}({arg}) {from}"), vec![], T0)
+                    .unwrap();
+                assert_eq!(cols[0].ty.to_string(), "FLOAT", "{f}({arg})");
+            }
+        }
+        let res = engine
+            .query(
+                &format!(
+                    "select abs(s), snowmock_ceil(s), snowmock_floor(s), abs('-3'), \
+                     snowmock_ceil('1.5'), snowmock_floor('-1.5'), abs('1e2'), \
+                     abs(null::varchar) {from}"
+                ),
+                vec![],
+                T0,
+            )
+            .unwrap();
+        let f = Value::Float;
+        assert_eq!(
+            res.rows[0],
+            vec![
+                f(2.25),
+                f(-2.0),
+                f(-3.0),
+                f(3.0),
+                f(2.0),
+                f(-2.0),
+                f(100.0),
+                Value::Null
+            ]
+        );
+        let err = engine.query("select abs('abc')", vec![], T0).unwrap_err();
+        assert_eq!(err.code, "100038", "{err:?}");
+    }
+
     #[test]
     fn abs_sign_ceil_floor_values() {
         let engine = Engine::new(PartitionStore::in_memory());
