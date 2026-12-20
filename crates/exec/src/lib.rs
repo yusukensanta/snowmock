@@ -2106,6 +2106,43 @@ mod tests {
         assert_eq!(res.rows, [vec![Value::Null]]);
     }
 
+    /// COALESCE, NVL, IFNULL and NVL2 are typed like IFF and CASE, and are
+    /// nullable by their last argument (NVL2: either branch), recorded on
+    /// Snowflake 2026-12-21 (#258). `ID` is NUMBER(10,0) NOT NULL, `PRICE`
+    /// NUMBER(10,2), `NAME` VARCHAR(5).
+    #[test]
+    fn coalesce_nvl_and_nvl2_are_typed_and_nullable_as_snowflake() {
+        let engine = Engine::new(PartitionStore::in_memory());
+        let t = r#""DB"."S"."T""#;
+        for (expr, ty, nullable) in [
+            (r#"coalesce("PRICE", 1)"#, "NUMBER(10,2)", false),
+            (r#"coalesce("PRICE", 1.5)"#, "NUMBER(10,2)", false),
+            (r#"coalesce("PRICE", "ID")"#, "NUMBER(12,2)", false),
+            (r#"coalesce("ID", "PRICE")"#, "NUMBER(12,2)", true),
+            (r#"coalesce("ID", 1)"#, "NUMBER(10,0)", false),
+            (r#"coalesce("PRICE", 1, 2.5)"#, "NUMBER(10,2)", false),
+            (r#"coalesce("PRICE", 1, NULL)"#, "NUMBER(10,2)", true),
+            ("coalesce(NULL, 1)", "NUMBER(1,0)", false),
+            (r#"nvl("PRICE", 1)"#, "NUMBER(10,2)", false),
+            (r#"nvl("ID", "PRICE")"#, "NUMBER(12,2)", true),
+            (r#"ifnull("PRICE", 2)"#, "NUMBER(10,2)", false),
+            (r#"nvl2("PRICE", 1, 1.5)"#, "NUMBER(2,1)", false),
+            (r#"nvl2("PRICE", "ID", 1.5)"#, "NUMBER(11,1)", false),
+            (r#"nvl2("ID", "PRICE", 1)"#, "NUMBER(10,2)", true),
+            (r#"nvl2("PRICE", 1, NULL)"#, "NUMBER(1,0)", true),
+            (r#"coalesce("NAME", 'x')"#, "VARCHAR(5)", false),
+            (r#"coalesce('x', "NAME")"#, "VARCHAR(5)", true),
+        ] {
+            let sql = format!(r#"SELECT {expr} AS "X" FROM {t}"#);
+            let cols = engine.describe(&sql, vec![table(&[])], T0).unwrap();
+            assert_eq!(
+                (cols[0].ty.to_string(), cols[0].nullable),
+                (ty.to_string(), nullable),
+                "{expr}"
+            );
+        }
+    }
+
     #[test]
     fn nullability_follows_snowflake() {
         // Recorded on a real account (#109): `ID` is NOT NULL, `PRICE` is not.

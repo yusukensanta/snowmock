@@ -1,5 +1,7 @@
 //! `CASE`, `COALESCE`, `NVL` (alias `IFNULL`) and `NVL2`, typed as their
-//! widest branch.
+//! widest branch. A number result is the `NUMBER(p,s)` of the branches
+//! ([`iff::common`], #258), and `COALESCE` and `NVL` are nullable by their last
+//! argument, `NVL2` by either branch (recorded on Snowflake, #258).
 //!
 //! The engine's `CASE` has no length or scale, and its `COALESCE`, `NVL` and
 //! `NVL2` keep the first argument's that has one, so `COALESCE(u, s)` over a
@@ -15,13 +17,14 @@
 
 use std::sync::Arc;
 
-use arrow::datatypes::DataType;
-use datafusion::common::{DFSchema, internal_err};
+use arrow::datatypes::{DataType, Field, FieldRef};
+use datafusion::common::{DFSchema, ScalarValue, internal_err};
 use datafusion::error::Result;
 use datafusion::logical_expr::expr::{Case, ScalarFunction};
 use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawScalarExpr};
 use datafusion::logical_expr::{
-    ColumnarValue, Expr, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility, cast,
+    ColumnarValue, Expr, ExprSchemable, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF,
+    ScalarUDFImpl, Signature, Volatility, cast, lit,
 };
 
 use crate::arith::Fixed;
@@ -38,6 +41,9 @@ pub(crate) fn functions() -> Vec<ScalarUDF> {
             signature: Signature::any(1, Volatility::Immutable),
         }),
         widths::tag_function(),
+        ScalarUDF::from(Nullable {
+            signature: Signature::any(2, Volatility::Immutable),
+        }),
     ]
 }
 
@@ -45,12 +51,16 @@ pub(crate) fn functions() -> Vec<ScalarUDF> {
 #[derive(Debug)]
 pub(crate) struct Planner {
     width: Arc<ScalarUDF>,
+    nullable: Arc<ScalarUDF>,
 }
 
 impl Planner {
     pub(crate) fn new() -> Self {
         Self {
             width: Arc::new(widths::tag_function()),
+            nullable: Arc::new(ScalarUDF::from(Nullable {
+                signature: Signature::any(2, Volatility::Immutable),
+            })),
         }
     }
 }
@@ -112,7 +122,7 @@ impl ExprPlanner for Planner {
         expr: RawScalarExpr,
         schema: &DFSchema,
     ) -> Result<PlannerResult<RawScalarExpr>> {
-        let branches = match (expr.func.name(), expr.args.as_slice()) {
+        let skip = match (expr.func.name(), expr.args.as_slice()) {
             (CASE, [Expr::Case(case)]) => {
                 let branches = case_branches(case);
                 let width = width_of(&branches, schema)?;
@@ -131,18 +141,76 @@ impl ExprPlanner for Planner {
                     None => case,
                 }));
             }
-            ("coalesce" | "nvl", args) => args,
-            ("nvl2", [_, rest @ ..]) => rest,
+            ("coalesce" | "nvl", [_, ..]) => 0,
+            ("nvl2", [_, _, ..]) => 1,
             _ => return Ok(PlannerResult::Original(expr)),
         };
-        let width = width_of(branches, schema)?;
-        let call = Expr::ScalarFunction(ScalarFunction::new_udf(expr.func, expr.args));
+        let mut args = expr.args;
+        let width = width_of(&args[skip..], schema)?;
+        // `COALESCE` and `NVL` are nullable by their last argument, `NVL2` by
+        // either branch (#258).
+        let nullable = if skip == 0 {
+            args.last().map_or(Ok(true), |a| a.nullable(schema))?
+        } else {
+            let mut any = false;
+            for a in &args[skip..] {
+                any |= a.nullable(schema)?;
+            }
+            any
+        };
+        if let Some((p, s)) = number_type(&args[skip..], schema)? {
+            let ty = DataType::Decimal128(p, i8::try_from(s).unwrap_or(0));
+            for a in &mut args[skip..] {
+                *a = cast(a.clone(), ty.clone());
+            }
+        }
+        let call = Expr::ScalarFunction(ScalarFunction::new_udf(expr.func, args));
         // Tagged even without a width, which drops any one branch's.
-        Ok(PlannerResult::Planned(widths::tag(
-            &self.width,
-            call,
-            width,
-        )))
+        let tagged = widths::tag(&self.width, call, width);
+        Ok(PlannerResult::Planned(
+            self.nullable.call(vec![tagged, lit(nullable)]),
+        ))
+    }
+}
+
+/// `snowmock_nullable(x, flag)`: `x`, reported nullable or not as `flag` says.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct Nullable {
+    signature: Signature,
+}
+
+impl ScalarUDFImpl for Nullable {
+    fn name(&self) -> &'static str {
+        "snowmock_nullable"
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        internal_err!("return_field_from_args is used instead")
+    }
+
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
+        let Some(input) = args.arg_fields.first() else {
+            return internal_err!("snowmock_nullable takes two arguments");
+        };
+        let nullable = match args.scalar_arguments.get(1).copied().flatten() {
+            Some(ScalarValue::Boolean(Some(b))) => *b,
+            _ => return internal_err!("snowmock_nullable takes a constant flag"),
+        };
+        Ok(Arc::new(
+            Field::new(self.name(), input.data_type().clone(), nullable)
+                .with_metadata(input.metadata().clone()),
+        ))
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let Some(value) = args.args.into_iter().next() else {
+            return internal_err!("snowmock_nullable takes two arguments");
+        };
+        Ok(value)
     }
 }
 
