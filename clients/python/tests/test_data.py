@@ -284,6 +284,21 @@ def test_arithmetic_types_and_rounds_as_snowflake_does(cur):
         assert (e.value.errno, e.value.sqlstate) == (errno, sqlstate)
 
 
+def test_string_columns_in_arithmetic_and_under_minus(cur):
+    # Recorded on a Snowflake table column (#257, #268): a string column beside
+    # a number is NUMBER(18,5), beside a string a FLOAT; unary minus is a FLOAT.
+    cur.execute("create or replace temporary table sc (s varchar, t varchar)")
+    cur.execute("insert into sc values ('1.5', '4')")
+    cur.execute("select s + 1, s / 2, s * t, -s, abs(s) from sc")
+    assert cur.fetchone() == (Decimal("2.50000"), Decimal("0.75000000000"), 6.0, -1.5, 1.5)
+    assert [c.name for c in cur.description] == ["S + 1", "S / 2", "S * T", "-S", "ABS(S)"]
+    assert [(c.precision, c.scale) for c in cur.description[:2]] == [(19, 5), (24, 11)]
+    cur.execute("insert into sc values ('abc', '1')")
+    with pytest.raises(DatabaseError) as e:
+        cur.execute("select s + 1 from sc")
+    assert (e.value.errno, e.value.sqlstate) == (100038, "22018")
+
+
 def test_string_and_binary_casts_keep_their_length(cur):
     # Recorded on Snowflake (#109).
     cur.execute("select 'ab'::varchar(10), 'ab'::varchar, x'4142'::binary(5), '4142'::binary")

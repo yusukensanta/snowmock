@@ -979,6 +979,48 @@ mod tests {
         assert_eq!(err.code, "100038", "{err:?}");
     }
 
+    /// Unary minus over a string column or expression is a `FLOAT`, recorded
+    /// on Snowflake 2026-12-20 (#268). The SQL layer writes `-x` as
+    /// `snowmock_neg(x)` for anything that isn't a literal.
+    #[test]
+    fn unary_minus_over_a_string_is_float() {
+        let engine = Engine::new(PartitionStore::in_memory());
+        let from = "from (select '1.5' s, cast(2.5 as decimal(5,2)) d, cast(null as varchar) nv)";
+        for (expr, want) in [
+            ("snowmock_neg(s)", "FLOAT"),
+            ("snowmock_neg(nv)", "FLOAT"),
+            ("snowmock_neg(d)", "NUMBER(5,2)"),
+            ("snowmock_neg(cast(1.5 as double))", "FLOAT"),
+        ] {
+            let cols = engine
+                .describe(&format!("select {expr} {from}"), vec![], T0)
+                .unwrap();
+            assert_eq!(cols[0].ty.to_string(), want, "select {expr}");
+        }
+        let res = engine
+            .query(
+                &format!("select snowmock_neg(s), snowmock_neg(nv), snowmock_neg(d) {from}"),
+                vec![],
+                T0,
+            )
+            .unwrap();
+        assert_eq!(
+            res.rows[0],
+            vec![
+                Value::Float(-1.5),
+                Value::Null,
+                Value::Number {
+                    unscaled: -250,
+                    scale: 2
+                }
+            ]
+        );
+        let err = engine
+            .query("select snowmock_neg(s) from (select 'abc' s)", vec![], T0)
+            .unwrap_err();
+        assert_eq!(err.code, "100038", "{err:?}");
+    }
+
     /// `ABS`, `CEIL` and `FLOOR` over a string are a `FLOAT`, recorded on
     /// Snowflake 2026-12-20 (#243).
     #[test]
