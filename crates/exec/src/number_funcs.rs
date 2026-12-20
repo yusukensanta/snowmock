@@ -20,7 +20,8 @@
 //! `NUMBER(18,0)`, so `ceil(null, -1)` is `NUMBER(19,0)`. A `FLOAT` stays
 //! one, and so does a string, which Snowflake converts to a `FLOAT`
 //! (recorded 2026-12-20, #243): `ABS`, `CEIL` and `FLOOR` cast a string to
-//! `FLOAT`, and `abs('abc')` fails 100038. A `FLOAT` with a negative constant
+//! `FLOAT` (but `CEIL(s, k)` is a `NUMBER` on Snowflake, #274), and
+//! `abs('abc')` fails 100038. A `FLOAT` with a negative constant
 //! scale is planned; a `FLOAT` or a string with a scale from a column, and a
 //! string with a negative scale, are left to the engine (#264).
 //!
@@ -380,7 +381,8 @@ fn unit_of(scale: Scale, places: &Expr, wide: Fixed, power: &Arc<ScalarUDF>) -> 
             )))
         }
         // Only rows that need a unit compute it (it sits in a CASE branch),
-        // as a double, which holds a power of ten up to 10^22 exactly.
+        // as a double, which holds a power of ten up to 10^22 exactly: a unit of
+        // more digits than that (scale minus place above 22) is inexact (#274).
         Scale::Variable => Some(Expr::Cast(Cast::new(
             Box::new(Expr::ScalarFunction(ScalarFunction::new_udf(
                 power.clone(),

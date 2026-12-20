@@ -1203,6 +1203,13 @@ mod tests {
                 .unwrap();
             assert_eq!(cols[0].ty.to_string(), want, "select {expr}");
         }
+        // A scale far out of range is an error, not an overflow panic.
+        for q in [
+            format!("select snowmock_ceil({x}, -9223372036854775807)"),
+            "select snowmock_ceil(null, -9223372036854775807)".to_string(),
+        ] {
+            let _ = engine.describe(&q, vec![], T0);
+        }
         // NOT NULL in, NOT NULL out; a NULL scale makes it nullable.
         for (expr, nullable) in [
             (format!("snowmock_ceil({x}, cast(1 as int))"), false),
