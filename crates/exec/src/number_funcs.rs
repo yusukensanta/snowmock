@@ -16,8 +16,9 @@
 //!
 //! A `NULL` argument gives `NUMBER(2,0)` (`NUMBER(18,0)` for `CEIL` and
 //! `FLOOR`). A `FLOAT` stays one, and so does a string, which Snowflake
-//! converts to a `FLOAT`. `ABS`, `CEIL` and `FLOOR` over a string, and a
-//! non-literal scale of `CEIL` and `FLOOR`, are left to the engine.
+//! converts to a `FLOAT` (recorded 2026-12-20, #243): `ABS`, `CEIL` and
+//! `FLOOR` cast a string to `FLOAT`, and `abs('abc')` fails 100038. A
+//! non-literal scale of `CEIL` and `FLOOR` is left to the engine.
 //!
 //! `SIGN` and unary plus are not engine functions, and the engine plans
 //! `CEIL` and `FLOOR` itself, without asking [`Planner`]. The SQL rewrite
@@ -356,6 +357,14 @@ fn other(
         ty,
         DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
     );
+    // `ABS`, `CEIL` and `FLOOR` of a string read it as a `FLOAT` (#243).
+    if text && !matches!(name, "sign" | PLUS) {
+        let mut args = expr.args;
+        args[0] = Expr::Cast(Cast::new(Box::new(args[0].clone()), DataType::Float64));
+        return Ok(PlannerResult::Planned(Expr::ScalarFunction(
+            ScalarFunction::new_udf(func.clone(), args),
+        )));
+    }
     if !(ty.is_floating() || text) || !matches!(name, "sign" | PLUS) {
         return match name {
             "sign" | PLUS => Err(DataFusionError::External(Box::new(SfError::new(
