@@ -1156,6 +1156,129 @@ mod tests {
     }
 
     #[test]
+    fn ceil_floor_with_a_negative_or_variable_scale_types_follow_snowflake() {
+        // Recorded on Snowflake 2026-12-21 (#264). A negative constant scale
+        // is as for ROUND; a scale from a cast or column keeps the input's
+        // scale and widens the precision to 18 (38 from 12 digits up).
+        let engine = Engine::new(PartitionStore::in_memory());
+        let x = "cast(1.55 as decimal(5,2))";
+        let cases = [
+            (format!("snowmock_ceil({x}, -1)"), "NUMBER(6,0)"),
+            (format!("snowmock_floor({x}, -1)"), "NUMBER(6,0)"),
+            (format!("snowmock_ceil({x}, -5)"), "NUMBER(8,0)"),
+            (
+                "snowmock_ceil(cast(1555 as decimal(4,0)), -2)".to_string(),
+                "NUMBER(5,0)",
+            ),
+            (
+                "snowmock_ceil(cast(1555 as decimal(38,0)), -2)".to_string(),
+                "NUMBER(38,0)",
+            ),
+            ("snowmock_ceil(null, -1)".to_string(), "NUMBER(19,0)"),
+            (
+                "snowmock_ceil(cast(1.5 as double), -1)".to_string(),
+                "FLOAT",
+            ),
+            (
+                format!("snowmock_ceil({x}, cast(1 as int))"),
+                "NUMBER(18,2)",
+            ),
+            (
+                format!("snowmock_floor({x}, cast(0 as int))"),
+                "NUMBER(18,2)",
+            ),
+            (
+                format!("snowmock_ceil({x}, cast(-1 as int))"),
+                "NUMBER(18,2)",
+            ),
+            (format!("snowmock_ceil({x}, 1 + 1)"), "NUMBER(18,2)"),
+            (
+                "snowmock_ceil(null, cast(1 as int))".to_string(),
+                "NUMBER(38,0)",
+            ),
+        ];
+        for (expr, want) in cases {
+            let cols = engine
+                .describe(&format!("select {expr}"), vec![], T0)
+                .unwrap();
+            assert_eq!(cols[0].ty.to_string(), want, "select {expr}");
+        }
+        // A scale far out of range is an error, not an overflow panic.
+        for q in [
+            format!("select snowmock_ceil({x}, -9223372036854775807)"),
+            "select snowmock_ceil(null, -9223372036854775807)".to_string(),
+        ] {
+            let _ = engine.describe(&q, vec![], T0);
+        }
+        // NOT NULL in, NOT NULL out; a NULL scale makes it nullable.
+        for (expr, nullable) in [
+            (format!("snowmock_ceil({x}, cast(1 as int))"), false),
+            (format!("snowmock_floor({x}, -1)"), false),
+            (format!("snowmock_ceil({x}, cast(null as int))"), true),
+        ] {
+            let cols = engine
+                .describe(&format!("select {expr}"), vec![], T0)
+                .unwrap();
+            assert_eq!(cols[0].nullable, nullable, "select {expr}");
+        }
+    }
+
+    #[test]
+    fn ceil_floor_with_a_negative_or_variable_scale_values() {
+        let engine = Engine::new(PartitionStore::in_memory());
+        let res = engine
+            .query(
+                "select snowmock_ceil(cast(1.55 as decimal(5,2)), -1), snowmock_floor(cast(155.5 as decimal(5,2)), -1), \
+                 snowmock_ceil(cast(1.55 as decimal(5,2)), -5), snowmock_floor(cast(-155.5 as decimal(5,2)), -2), \
+                 snowmock_ceil(cast(-1.55 as decimal(5,2)), -1), snowmock_floor(cast(1.55 as decimal(5,2)), -1), \
+                 snowmock_ceil(cast(1555 as decimal(4,0)), -2), snowmock_ceil(cast(1555 as decimal(4,0)), -4), \
+                 snowmock_ceil(cast(155.55 as double), -2), snowmock_floor(cast(155.55 as double), -2), \
+                 snowmock_ceil(null, -1)",
+                vec![],
+                T0,
+            )
+            .unwrap();
+        let n = |unscaled, scale| Value::Number { unscaled, scale };
+        assert_eq!(
+            res.rows[0],
+            vec![
+                n(10, 0),
+                n(150, 0),
+                n(100_000, 0),
+                n(-200, 0),
+                n(0, 0),
+                n(0, 0),
+                n(1600, 0),
+                n(10_000, 0),
+                Value::Float(200.0),
+                Value::Float(100.0),
+                Value::Null,
+            ]
+        );
+        // A scale from a column is applied row by row; a NULL scale gives NULL.
+        let res = engine
+            .query(
+                "select snowmock_ceil(x, k), snowmock_floor(x, k) \
+                 from (values (cast(1.55 as decimal(5,2)), 1), (cast(1.55 as decimal(5,2)), 3), \
+                 (cast(-1.55 as decimal(5,2)), 0), (cast(155.55 as decimal(5,2)), -1), \
+                 (cast(1.55 as decimal(5,2)), null)) as t(x, k)",
+                vec![],
+                T0,
+            )
+            .unwrap();
+        assert_eq!(
+            res.rows,
+            vec![
+                vec![n(160, 2), n(150, 2)],
+                vec![n(155, 2), n(155, 2)],
+                vec![n(-100, 2), n(-200, 2)],
+                vec![n(16000, 2), n(15000, 2)],
+                vec![Value::Null, Value::Null],
+            ]
+        );
+    }
+
+    #[test]
     fn ceil_floor_of_a_float_to_a_scale_ignores_multiplication_error() {
         let engine = Engine::new(PartitionStore::in_memory());
         // 1.1 * 10 is 11.000000000000002 and 0.29 * 100 is 28.999999999999996.

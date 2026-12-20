@@ -589,9 +589,14 @@ fn unary_minus(expr: &mut Expr) {
 /// `CEIL(x)` and `FLOOR(x)` as `snowmock_ceil(x)` and `snowmock_floor(x)`: the
 /// engine plans them without asking the planners that type the result as
 /// Snowflake does. A scale (`CEIL(x, 1)`) is passed on as a second argument.
-/// The parser takes only a plain number there, so a negative scale or one
-/// from a column or expression is a parse error (#243).
+/// The parser takes only a plain number there; any other scale (a negative
+/// number, a cast, a column) makes it a call of an ordinary function, which
+/// [`scaled_ceil_floor`] renames (#264).
 fn ceil_floor(expr: &mut Expr) {
+    if let Expr::Function(f) = expr {
+        scaled_ceil_floor(f);
+        return;
+    }
     let (name, field) = match expr {
         Expr::Ceil { field, .. } => ("snowmock_ceil", field),
         Expr::Floor { field, .. } => ("snowmock_floor", field),
@@ -612,6 +617,36 @@ fn ceil_floor(expr: &mut Expr) {
         let mut args = vec![inner];
         args.extend(scale);
         *expr = call(name, args);
+    }
+}
+
+/// `CEIL(x, k)` and `FLOOR(x, k)` with a scale that is not a plain number
+/// (`-1`, `y::int`, a column) are read as calls of a function named `ceil` or
+/// `floor`: rename them like the form with a plain number.
+fn scaled_ceil_floor(f: &mut Function) {
+    let [ObjectNamePart::Identifier(name)] = f.name.0.as_slice() else {
+        return;
+    };
+    let engine = match name.value.to_ascii_lowercase().as_str() {
+        "ceil" if name.quote_style.is_none() => "snowmock_ceil",
+        "floor" if name.quote_style.is_none() => "snowmock_floor",
+        _ => return,
+    };
+    let FunctionArguments::List(list) = &f.args else {
+        return;
+    };
+    let plain = f.over.is_none()
+        && f.filter.is_none()
+        && f.within_group.is_empty()
+        && list.clauses.is_empty()
+        && list.duplicate_treatment.is_none()
+        && list.args.len() == 2
+        && list
+            .args
+            .iter()
+            .all(|arg| matches!(arg, FunctionArg::Unnamed(FunctionArgExpr::Expr(_))));
+    if plain {
+        f.name = ObjectName::from(vec![Ident::new(engine)]);
     }
 }
 
@@ -2245,7 +2280,7 @@ mod tests {
     #[test]
     fn unary_plus_ceil_and_floor_are_renamed_for_the_engine() {
         let q = query(
-            "select +5, +a, ceil(a), floor(a), ceil(a, 1), ceil(a to day), \"CEIL\"(a) from t limit 1 offset +2",
+            "select +5, +a, ceil(a), floor(a), ceil(a, 1), ceil(a to day), \"CEIL\"(a), ceil(a, -1), floor(a, b::int) from t limit 1 offset +2",
         );
         let sql = q.render(&qualify);
         // The names are as written; only the engine call changes.
@@ -2260,6 +2295,17 @@ mod tests {
         // A scale is passed on; a date part is left for the engine to refuse;
         // a quoted name is another function.
         assert!(sql.contains("snowmock_ceil(\"A\", 1)"), "{sql}");
+        // Any other scale, with the name as written.
+        assert!(
+            sql.contains(r#"snowmock_ceil("A", -1) AS "CEIL(A, -1)""#),
+            "{sql}"
+        );
+        assert!(
+            sql.contains(
+                r#"snowmock_floor("A", CAST("B" AS DECIMAL(38,0))::BIGINT) AS "FLOOR(A, B::INT)""#
+            ),
+            "{sql}"
+        );
         assert!(sql.contains("TO DAY"), "{sql}");
         assert!(sql.contains("\"CEIL\"(\"A\")"), "{sql}");
         assert!(sql.ends_with("LIMIT 1 OFFSET 2"), "{sql}");

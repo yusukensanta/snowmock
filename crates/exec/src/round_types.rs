@@ -51,7 +51,7 @@ pub(crate) fn result_type((p, s): Fixed, scale: Scale) -> Fixed {
     match scale {
         Scale::Constant(k) if k >= i64::from(s) => (p, s),
         Scale::Constant(k) => {
-            let precision = i64::from(p + 1).max(i64::from(s) + 1 - k);
+            let precision = i64::from(p + 1).max((i64::from(s) + 1).saturating_sub(k));
             (
                 u8::try_from(precision.min(i64::from(MAX_PRECISION))).unwrap_or(MAX_PRECISION),
                 u8::try_from(k.max(0)).unwrap_or(0),
