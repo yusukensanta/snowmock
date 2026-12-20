@@ -44,6 +44,8 @@ use crate::round_types::{Scale, result_type as round_type, scale_of};
 
 /// The engine name of unary plus.
 pub(crate) const PLUS: &str = "snowmock_plus";
+/// The engine name of unary minus over a non-literal.
+const NEG: &str = "snowmock_neg";
 /// The engine names of `CEIL` and `FLOOR`.
 const CEIL: &str = "snowmock_ceil";
 const FLOOR: &str = "snowmock_floor";
@@ -53,6 +55,7 @@ pub(crate) fn functions() -> Vec<ScalarUDF> {
     vec![
         ScalarUDF::from(Placeholder::new("sign")),
         ScalarUDF::from(Placeholder::new(PLUS)),
+        ScalarUDF::from(Placeholder::new(NEG)),
         ScalarUDF::from(Placeholder::new(CEIL)),
         ScalarUDF::from(Placeholder::new(FLOOR)),
     ]
@@ -126,6 +129,9 @@ impl ExprPlanner for Planner {
         schema: &DFSchema,
     ) -> Result<PlannerResult<RawScalarExpr>> {
         let name = expr.func.name().to_string();
+        if name == NEG {
+            return negate(expr, schema);
+        }
         if !matches!(name.as_str(), "abs" | CEIL | FLOOR | "sign" | PLUS) {
             return Ok(PlannerResult::Original(expr));
         }
@@ -342,6 +348,24 @@ fn sign(x: &Expr, schema: &DFSchema) -> Result<Expr> {
         Some(Box::new(lit(0_i64)))
     };
     Ok(Expr::Case(Case::new(None, arms, otherwise)))
+}
+
+/// `-x`: a string is read as a `FLOAT` (recorded 2026-12-20, #268); anything
+/// else is the engine's own negation.
+fn negate(expr: RawScalarExpr, schema: &DFSchema) -> Result<PlannerResult<RawScalarExpr>> {
+    let [arg] = expr.args.as_slice() else {
+        return Ok(PlannerResult::Original(expr));
+    };
+    let text = matches!(
+        arg.get_type(schema)?,
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+    );
+    let arg = if text {
+        Expr::Cast(Cast::new(Box::new(arg.clone()), DataType::Float64))
+    } else {
+        arg.clone()
+    };
+    Ok(PlannerResult::Planned(Expr::Negative(Box::new(arg))))
 }
 
 /// A `FLOAT` or a string: `SIGN` and unary plus give a `FLOAT`. Anything

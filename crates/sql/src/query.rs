@@ -163,6 +163,7 @@ impl VisitorMut for Normalize<'_> {
     fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
         number_literal(expr);
         unary_plus(expr);
+        unary_minus(expr);
         ceil_floor(expr);
         time_cast(expr);
         timestamp_cast(expr);
@@ -556,6 +557,32 @@ fn unary_plus(expr: &mut Expr) {
             Expr::Value(sqlparser::ast::Value::Null.into()),
         );
         *expr = call("snowmock_plus", vec![inner]);
+    }
+}
+
+/// `-x` as `snowmock_neg(x)` for anything but a literal: the engine refuses a
+/// minus over a string, which Snowflake reads as a `FLOAT` (#268). A literal
+/// (`-5`, `-(2.50)`, `-'1'`) and a stack of signs keep the engine's own
+/// handling, and the number literal types and the `001005` check apply.
+fn unary_minus(expr: &mut Expr) {
+    fn literal_or_sign(e: &Expr) -> bool {
+        match e {
+            Expr::Value(_) | Expr::UnaryOp { .. } => true,
+            Expr::Nested(inner) => literal_or_sign(inner),
+            _ => false,
+        }
+    }
+    if let Expr::UnaryOp {
+        op: sqlparser::ast::UnaryOperator::Minus,
+        expr: inner,
+    } = expr
+        && !literal_or_sign(inner)
+    {
+        let inner = std::mem::replace(
+            inner.as_mut(),
+            Expr::Value(sqlparser::ast::Value::Null.into()),
+        );
+        *expr = call("snowmock_neg", vec![inner]);
     }
 }
 
@@ -2236,6 +2263,19 @@ mod tests {
         assert!(sql.contains("TO DAY"), "{sql}");
         assert!(sql.contains("\"CEIL\"(\"A\")"), "{sql}");
         assert!(sql.ends_with("LIMIT 1 OFFSET 2"), "{sql}");
+    }
+
+    #[test]
+    fn unary_minus_over_a_non_literal_is_renamed_for_the_engine() {
+        let q = query("select -a, -(a + 1), -5, -(2.50), - -a, -'1' from t");
+        let sql = q.render(&qualify);
+        for want in [r#"snowmock_neg("A") AS "-A""#, "snowmock_neg((\"A\" + 1))"] {
+            assert!(sql.contains(want), "{want} in {sql}");
+        }
+        // A literal keeps its sign for the engine's own constant handling.
+        assert!(sql.contains("-5"), "{sql}");
+        assert!(!sql.contains("snowmock_neg(5)"), "{sql}");
+        assert!(!sql.contains("snowmock_neg('1')"), "{sql}");
     }
 
     #[test]
