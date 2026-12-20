@@ -1786,6 +1786,10 @@ mod tests {
             ("ceil(5)", "NUMBER(1,0)"),
             ("abs(null)", "NUMBER(2,0)"),
             ("ceil(null)", "NUMBER(18,0)"),
+            // A negative scale, and one from a cast (#264).
+            ("ceil(1.55::number(5,2), -1)", "NUMBER(6,0)"),
+            ("floor(1.55::number(5,2), 1::int)", "NUMBER(18,2)"),
+            ("ceil(null, -1)", "NUMBER(19,0)"),
         ];
         for (expr, want) in cases {
             let out = run(&svc, &token, &format!("select {expr}"));
