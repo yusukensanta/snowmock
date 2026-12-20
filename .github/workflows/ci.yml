@@ -5,6 +5,8 @@ on:
   merge_group:
   push:
     branches: [main]
+  # The end-to-end jobs run only from here (see the `build` job).
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -146,9 +148,12 @@ jobs:
         with: { tool: cargo-deny }
       - run: cargo deny check
 
+  # Not on pull requests, to save runner minutes: `cargo check` on main (and in
+  # the merge queue) catches an MSRV break, and a PR's own code is built by
+  # clippy and test. A skipped required check counts as passed.
   msrv:
     needs: changes
-    if: needs.changes.outputs.rust == 'true'
+    if: needs.changes.outputs.rust == 'true' && github.event_name != 'pull_request'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -166,12 +171,13 @@ jobs:
 
   # Builds the server once for every e2e job (#80). The ci profile keeps line
   # tables only, so the binary is small enough to hand on as an artifact.
+  # The e2e jobs (Node, Terraform, Python) run only when started by hand
+  # (Actions > ci > Run workflow) to save runner minutes. Run them on Linux
+  # before pushing a change that touches the protocol, server or SQL
+  # behaviour (see CLAUDE.md). Release workflows are unchanged.
   build:
     needs: changes
-    if: >-
-      needs.changes.outputs.release != 'true' && (needs.changes.outputs.rust == 'true'
-      || needs.changes.outputs.node == 'true' || needs.changes.outputs.terraform == 'true'
-      || needs.changes.outputs.python == 'true')
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -189,7 +195,7 @@ jobs:
   # The unmodified official Node.js driver against the freshly built server.
   e2e-node:
     needs: [changes, build]
-    if: needs.changes.outputs.release != 'true' && (needs.changes.outputs.rust == 'true' || needs.changes.outputs.node == 'true')
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -215,7 +221,7 @@ jobs:
   # apply, no-drift plan, external-change drift, destroy.
   e2e-terraform:
     needs: [changes, build]
-    if: needs.changes.outputs.release != 'true' && (needs.changes.outputs.rust == 'true' || needs.changes.outputs.terraform == 'true')
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -235,7 +241,7 @@ jobs:
   # The official Python connector, unmodified, against snowmock (#75).
   e2e-python:
     needs: [changes, build]
-    if: needs.changes.outputs.release != 'true' && (needs.changes.outputs.rust == 'true' || needs.changes.outputs.python == 'true')
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:

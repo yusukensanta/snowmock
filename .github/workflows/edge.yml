@@ -1,10 +1,15 @@
 name: edge
 
-# Publishes ghcr.io/<repo>:edge from every commit on main (slim variant, amd64).
+# Publishes ghcr.io/<repo>:edge (slim variant, amd64) when a commit on main
+# changes the Docker build or the dependencies. A code-only commit doesn't
+# rebuild it, to save runner minutes: the image lags main until the next
+# release or a Docker or dependency change, or a manual run.
+
 on:
   push:
     branches: [main]
-    paths: ['crates/**', 'Cargo.*', 'docker/**']
+    paths: ['Cargo.*', 'rust-toolchain.toml', 'docker/**', '.dockerignore', '.github/workflows/edge.yml']
+  workflow_dispatch:
 
 permissions:
   contents: read
