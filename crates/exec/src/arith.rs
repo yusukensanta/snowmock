@@ -42,8 +42,8 @@ use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::expr::ScalarFunction;
 use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawBinaryExpr};
 use datafusion::logical_expr::{
-    BinaryExpr, ColumnarValue, Expr, ExprSchemable, Operator, ReturnFieldArgs, ScalarFunctionArgs,
-    ScalarUDF, ScalarUDFImpl, Signature, Volatility, lit,
+    BinaryExpr, Cast, ColumnarValue, Expr, ExprSchemable, Operator, ReturnFieldArgs,
+    ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility, lit,
 };
 use datafusion::sql::sqlparser::ast::BinaryOperator;
 use snowmock_core::SfError;
@@ -223,7 +223,7 @@ impl ExprPlanner for Planner {
         let Some(op) = Op::of(&expr.op) else {
             return Ok(PlannerResult::Original(expr));
         };
-        let (left, right) = (expr.left, expr.right);
+        let (left, right) = read_string_columns(expr.left, expr.right, schema);
         let (left, right, tweak) = match convert_strings(op, left, right, schema)? {
             Converted::Planned(planned) => return Ok(PlannerResult::Planned(planned)),
             Converted::Operands(l, r, tweak) => (l, r, tweak),
@@ -253,6 +253,45 @@ impl ExprPlanner for Planner {
             ),
         )))
     }
+}
+
+/// A string column or expression is read as a number (recorded on Snowflake
+/// 2026-12-20, #257): `NUMBER(18,5)` beside a number, and a `FLOAT` beside a
+/// string (literal or not) or a `FLOAT`. A bad value fails `100038` when cast.
+/// A boolean or `NULL` beside it is left to [`convert_strings`].
+fn read_string_columns(left: Expr, right: Expr, schema: &DFSchema) -> (Expr, Expr) {
+    let text = |e: &Expr| {
+        !matches!(e, Expr::Literal(..))
+            && matches!(
+                e.get_type(schema),
+                Ok(DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View)
+            )
+    };
+    let (lt, rt) = (text(&left), text(&right));
+    if !lt && !rt {
+        return (left, right);
+    }
+    let float = |e: &Expr| e.get_type(schema).is_ok_and(|t| t.is_floating());
+    let to_float = |this_text: bool, other: &Expr, other_text: bool| {
+        this_text && (other_text || string_literal(other).is_some() || float(other))
+    };
+    let ty = if to_float(lt, &right, rt) || to_float(rt, &left, lt) {
+        DataType::Float64
+    } else if (lt && matches!(operand(&right, schema), Some(Operand::Number(_))))
+        || (rt && matches!(operand(&left, schema), Some(Operand::Number(_))))
+    {
+        DataType::Decimal128(18, 5)
+    } else {
+        return (left, right);
+    };
+    let read = |e: Expr, is_text: bool| {
+        if is_text {
+            Expr::Cast(Cast::new(Box::new(e), ty.clone()))
+        } else {
+            e
+        }
+    };
+    (read(left, lt), read(right, rt))
 }
 
 /// What [`convert_strings`] made of the operands.

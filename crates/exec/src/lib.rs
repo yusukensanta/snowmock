@@ -921,6 +921,64 @@ mod tests {
         }
     }
 
+    /// Arithmetic over a string column or expression, recorded on Snowflake
+    /// 2026-12-20 (#257): a string beside a number is `NUMBER(18,5)`, a
+    /// string beside a string or a `FLOAT` gives a `FLOAT`.
+    #[test]
+    fn arithmetic_over_string_columns_follows_snowflake() {
+        let engine = Engine::new(PartitionStore::in_memory());
+        let from = "from (select '1.5' s, '4' t, '7' u, cast(2 as decimal(1,0)) n, cast(2.5 as decimal(5,2)) d, \
+                    cast(1.5 as double) f, cast(null as varchar) nv)";
+        let cases = [
+            ("s + 1", "NUMBER(19,5)"),
+            ("1 + s", "NUMBER(19,5)"),
+            ("s + n", "NUMBER(19,5)"),
+            ("s + d", "NUMBER(19,5)"),
+            ("s + 1.25", "NUMBER(19,5)"),
+            ("s * 2", "NUMBER(19,5)"),
+            ("s / 2", "NUMBER(24,11)"),
+            ("2 / t", "NUMBER(12,6)"),
+            ("u % 4", "NUMBER(18,5)"),
+            ("s + f", "FLOAT"),
+            ("s + t", "FLOAT"),
+            ("s - t", "FLOAT"),
+            ("s * t", "FLOAT"),
+            ("s / t", "FLOAT"),
+            ("s % t", "FLOAT"),
+            ("s + nv", "FLOAT"),
+        ];
+        for (expr, want) in cases {
+            let cols = engine
+                .describe(&format!("select {expr} {from}"), vec![], T0)
+                .unwrap();
+            assert_eq!(cols[0].ty.to_string(), want, "select {expr}");
+        }
+        let res = engine
+            .query(
+                &format!("select s + 1, s / 2, s + t, s * t, s % t, u % 4, s + nv {from}"),
+                vec![],
+                T0,
+            )
+            .unwrap();
+        let n = |unscaled, scale| Value::Number { unscaled, scale };
+        assert_eq!(
+            res.rows[0],
+            vec![
+                n(250_000, 5),
+                n(75_000_000_000, 11),
+                Value::Float(5.5),
+                Value::Float(6.0),
+                Value::Float(1.5),
+                n(300_000, 5),
+                Value::Null,
+            ]
+        );
+        let err = engine
+            .query("select s + 1 from (select 'abc' s)", vec![], T0)
+            .unwrap_err();
+        assert_eq!(err.code, "100038", "{err:?}");
+    }
+
     /// `ABS`, `CEIL` and `FLOOR` over a string are a `FLOAT`, recorded on
     /// Snowflake 2026-12-20 (#243).
     #[test]
