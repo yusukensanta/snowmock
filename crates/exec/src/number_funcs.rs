@@ -291,7 +291,7 @@ impl Planner {
                         )?;
                         // Out of the range of a double the value stays as it
                         // is; a NULL scale matches no branch and gives NULL
-                        // through `above`.
+                        // through `below`.
                         when(compare(Operator::Gt, 300.0), x.clone())
                             .when(compare(Operator::Lt, -300.0), x.clone())
                             .when(compare(Operator::GtEq, 0.0), above)
@@ -370,7 +370,7 @@ fn string_as_number(arg: &Expr, schema: &DFSchema) -> Result<Option<Expr>> {
         arg.get_type(schema)?,
         DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
     );
-    Ok((text && !matches!(arg, Expr::Literal(..))).then(|| {
+    Ok(text.then(|| {
         Expr::Cast(Cast::new(
             Box::new(arg.clone()),
             DataType::Decimal128(18, 5),
