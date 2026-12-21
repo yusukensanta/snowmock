@@ -1065,6 +1065,75 @@ mod tests {
     }
 
     #[test]
+    fn ceil_floor_of_a_string_or_float_with_a_scale_follow_snowflake() {
+        // Recorded on Snowflake 2026-12-21 (#264, #274): with a scale a string
+        // is a NUMBER typed as ROUND types it (a column is read as
+        // NUMBER(18,5), a literal by its digits), and a FLOAT stays a FLOAT.
+        let engine = Engine::new(PartitionStore::in_memory());
+        let from = "from (select '155.55' s, cast(155.55 as double) f, cast(1 as int) k)";
+        for (expr, want) in [
+            ("snowmock_ceil('155.5', -1)", "NUMBER(19,0)"),
+            ("snowmock_ceil('155.55', -1)", "NUMBER(19,0)"),
+            ("snowmock_ceil('155.5', 1)", "NUMBER(18,1)"),
+            ("snowmock_ceil('155.5', 0)", "NUMBER(19,0)"),
+            ("snowmock_floor('155.5', k)", "NUMBER(38,1)"),
+            ("snowmock_ceil(s, -1)", "NUMBER(19,0)"),
+            ("snowmock_ceil(s, 1)", "NUMBER(19,1)"),
+            ("snowmock_ceil(s, k)", "NUMBER(38,5)"),
+            ("snowmock_floor(s, cast(1 as int))", "NUMBER(38,5)"),
+            ("snowmock_ceil(f, k)", "FLOAT"),
+            ("snowmock_floor(f, cast(-1 as int))", "FLOAT"),
+        ] {
+            let cols = engine
+                .describe(&format!("select {expr} {from}"), vec![], T0)
+                .unwrap();
+            assert_eq!(cols[0].ty.to_string(), want, "select {expr}");
+        }
+        let res = engine
+            .query(
+                &format!(
+                    "select snowmock_ceil('155.5', -1), snowmock_floor('155.55', 1), \
+                     snowmock_ceil(s, k), snowmock_floor(s, k), snowmock_ceil(s, -2), \
+                     snowmock_ceil(f, k), snowmock_floor(f, k), snowmock_ceil(f, -k - 1), \
+                     snowmock_floor(f, k - 2) {from}"
+                ),
+                vec![],
+                T0,
+            )
+            .unwrap();
+        let n = |unscaled, scale| Value::Number { unscaled, scale };
+        assert_eq!(
+            res.rows[0],
+            vec![
+                n(160, 0),
+                n(1555, 1),
+                n(15_560_000, 5),
+                n(15_550_000, 5),
+                n(200, 0),
+                Value::Float(155.6),
+                Value::Float(155.5),
+                Value::Float(200.0),
+                Value::Float(150.0),
+            ]
+        );
+        // A NULL scale column gives NULL for a string and for a FLOAT.
+        let res = engine
+            .query(
+                "select snowmock_ceil(s, k), snowmock_ceil(f, k) \
+                 from (select '1.5' s, cast(1.5 as double) f, cast(null as int) k)",
+                vec![],
+                T0,
+            )
+            .unwrap();
+        assert_eq!(res.rows[0], vec![Value::Null, Value::Null]);
+        // A string that is not a number fails as it does without a scale.
+        let err = engine
+            .query("select snowmock_ceil('abc', 1)", vec![], T0)
+            .unwrap_err();
+        assert_eq!(err.code, "100038", "{err:?}");
+    }
+
+    #[test]
     fn abs_sign_ceil_floor_values() {
         let engine = Engine::new(PartitionStore::in_memory());
         let res = engine
