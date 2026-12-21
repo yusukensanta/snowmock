@@ -20,10 +20,10 @@
 //! `NUMBER(18,0)`, so `ceil(null, -1)` is `NUMBER(19,0)`. A `FLOAT` stays
 //! one, and so does a string, which Snowflake converts to a `FLOAT`
 //! (recorded 2026-12-20, #243): `ABS`, `CEIL` and `FLOOR` cast a string to
-//! `FLOAT` (but `CEIL(s, k)` is a `NUMBER` on Snowflake, #274), and
-//! `abs('abc')` fails 100038. A `FLOAT` with a negative constant
-//! scale is planned; a `FLOAT` or a string with a scale from a column, and a
-//! string with a negative scale, are left to the engine (#264).
+//! `FLOAT`, but with a scale a string is a `NUMBER` read as `ROUND` reads
+//! it (#274), and `abs('abc')` fails 100038. A `FLOAT` stays a `FLOAT` for any
+//! whole-number scale. A `NULL` or fractional scale is left to the engine
+//! (#264).
 //!
 //! `SIGN` and unary plus are not engine functions, and the engine plans
 //! `CEIL` and `FLOOR` itself, without asking [`Planner`]. The SQL rewrite
@@ -44,7 +44,8 @@ use datafusion::logical_expr::{
 };
 use snowmock_core::SfError;
 
-use crate::arith::{Fixed, MAX_PRECISION, Operand, operand};
+use crate::arith::{Fixed, MAX_PRECISION, Operand, Parsed, operand, parse_number, string_literal};
+use crate::cast::numeric_not_recognized;
 use crate::round_types::{Scale, result_type as round_type, scale_of};
 
 /// The engine name of unary plus.
@@ -198,6 +199,14 @@ impl Planner {
         expr: RawScalarExpr,
     ) -> Result<PlannerResult<RawScalarExpr>> {
         let func = if ceil { &self.ceil } else { &self.floor };
+        let converted;
+        let arg = match string_as_number(arg, schema)? {
+            Some(number) => {
+                converted = number;
+                &converted
+            }
+            None => arg,
+        };
         match operand(arg, schema) {
             Some(Operand::Number(input)) => {
                 let out = round_type(input, scale);
@@ -226,73 +235,147 @@ impl Planner {
                 decimal(round_type((18, 0), scale)),
             )))),
             None => {
-                let ty = arg.get_type(schema)?;
-                let text = matches!(
-                    ty,
-                    DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
-                );
-                // A string with a negative scale is a NUMBER on Snowflake
-                // (#264), not planned here.
-                let Scale::Constant(k) = scale else {
-                    return Ok(PlannerResult::Original(expr));
-                };
-                if !(ty.is_floating() || (text && k >= 0)) {
+                // A FLOAT (or a string that is not a plain decimal).
+                if !arg.get_type(schema)?.is_floating() {
                     return Ok(PlannerResult::Original(expr));
                 }
-                let Ok(places) = i32::try_from(k) else {
-                    return Ok(PlannerResult::Original(expr));
-                };
                 let x = Expr::Cast(Cast::new(Box::new(arg.clone()), DataType::Float64));
-                // Past the range of a double every value has no digit below
-                // the place: the value stays as it is.
-                if places > 300 {
-                    return Ok(PlannerResult::Planned(x));
-                }
-                if places < -300 {
-                    return Ok(PlannerResult::Original(expr));
-                }
-                // A place above the point divides and multiplies back, so no
-                // power of ten below one (inexact in a double) is used.
-                let (up, down) = if places >= 0 {
-                    (Operator::Multiply, Operator::Divide)
-                } else {
-                    (Operator::Divide, Operator::Multiply)
-                };
-                let factor = lit(10_f64.powi(places.abs()));
-                let binary = |l: Expr, op, r: Expr| {
-                    Expr::BinaryExpr(datafusion::logical_expr::BinaryExpr::new(
-                        Box::new(l),
-                        op,
-                        Box::new(r),
-                    ))
-                };
                 let rounded =
                     |v: Expr| Expr::ScalarFunction(ScalarFunction::new_udf(func.clone(), vec![v]));
-                let scaled = binary(x.clone(), up, factor.clone());
-                let result = binary(rounded(scaled), down, factor.clone());
-                // The product can land a hair past a whole number
-                // (1.1 * 10 is 11.000000000000002); then the place one unit
-                // nearer x is already on the right side of it.
-                let (step, side) = if ceil {
-                    (Operator::Minus, Operator::GtEq)
-                } else {
-                    (Operator::Plus, Operator::LtEq)
+                let planned = match scale {
+                    Scale::Constant(k) => {
+                        let Ok(places) = i32::try_from(k) else {
+                            return Ok(PlannerResult::Original(expr));
+                        };
+                        // Past the range of a double every value has no digit
+                        // below the place: the value stays as it is.
+                        if places > 300 {
+                            x
+                        } else if places < -300 {
+                            return Ok(PlannerResult::Original(expr));
+                        } else {
+                            float_to(
+                                ceil,
+                                &rounded,
+                                &x,
+                                places >= 0,
+                                lit(10_f64.powi(places.abs())),
+                            )?
+                        }
+                    }
+                    Scale::Variable => {
+                        let Some(places) = scale_places(scale, written, schema)? else {
+                            return Ok(PlannerResult::Original(expr));
+                        };
+                        let places = Expr::Cast(Cast::new(Box::new(places), DataType::Float64));
+                        let power = |exponent: Expr| {
+                            Expr::ScalarFunction(ScalarFunction::new_udf(
+                                self.power.clone(),
+                                vec![lit(10_f64), exponent],
+                            ))
+                        };
+                        let compare = |op, k: f64| {
+                            Expr::BinaryExpr(datafusion::logical_expr::BinaryExpr::new(
+                                Box::new(places.clone()),
+                                op,
+                                Box::new(lit(k)),
+                            ))
+                        };
+                        let above = float_to(ceil, &rounded, &x, true, power(places.clone()))?;
+                        let below = float_to(
+                            ceil,
+                            &rounded,
+                            &x,
+                            false,
+                            power(Expr::Negative(Box::new(places.clone()))),
+                        )?;
+                        // Out of the range of a double the value stays as it
+                        // is; a NULL scale matches no branch and gives NULL
+                        // through `below`.
+                        when(compare(Operator::Gt, 300.0), x.clone())
+                            .when(compare(Operator::Lt, -300.0), x.clone())
+                            .when(compare(Operator::GtEq, 0.0), above)
+                            .otherwise(below)?
+                    }
                 };
-                let nearer = binary(
-                    binary(
-                        rounded(binary(x.clone(), up, factor.clone())),
-                        step,
-                        lit(1_f64),
-                    ),
-                    down,
-                    factor,
-                );
-                Ok(PlannerResult::Planned(
-                    when(binary(nearer.clone(), side, x), nearer).otherwise(result)?,
-                ))
+                Ok(PlannerResult::Planned(planned))
             }
         }
     }
+}
+
+/// `x`, a `FLOAT`, ceiled or floored (`rounded`) at the place whose power of
+/// ten is `factor` (a `FLOAT`), below the point when `fraction`. A place above
+/// the point divides and multiplies back, so no power of ten below one
+/// (inexact in a double) is used.
+fn float_to(
+    ceil: bool,
+    rounded: &dyn Fn(Expr) -> Expr,
+    x: &Expr,
+    fraction: bool,
+    factor: Expr,
+) -> Result<Expr> {
+    let (up, down) = if fraction {
+        (Operator::Multiply, Operator::Divide)
+    } else {
+        (Operator::Divide, Operator::Multiply)
+    };
+    let binary = |l: Expr, op, r: Expr| {
+        Expr::BinaryExpr(datafusion::logical_expr::BinaryExpr::new(
+            Box::new(l),
+            op,
+            Box::new(r),
+        ))
+    };
+    let scaled = binary(x.clone(), up, factor.clone());
+    let result = binary(rounded(scaled), down, factor.clone());
+    // The product can land a hair past a whole number (1.1 * 10 is
+    // 11.000000000000002); then the place one unit nearer x is already on the
+    // right side of it.
+    let (step, side) = if ceil {
+        (Operator::Minus, Operator::GtEq)
+    } else {
+        (Operator::Plus, Operator::LtEq)
+    };
+    let nearer = binary(
+        binary(
+            rounded(binary(x.clone(), up, factor.clone())),
+            step,
+            lit(1_f64),
+        ),
+        down,
+        factor,
+    );
+    when(binary(nearer.clone(), side, x.clone()), nearer).otherwise(result)
+}
+
+/// A string given with a scale is a number on Snowflake, as it is for `ROUND`
+/// (#274): a literal by its digits (`NUMBER(18,s)` at least; a form that is
+/// not a plain decimal is a `FLOAT`), anything else as `NUMBER(18,5)`.
+/// `None` for an argument that is not a string.
+fn string_as_number(arg: &Expr, schema: &DFSchema) -> Result<Option<Expr>> {
+    if let Some(text) = string_literal(arg) {
+        let parsed = parse_number(text)
+            .ok_or_else(|| DataFusionError::External(Box::new(numeric_not_recognized(text))))?;
+        return Ok(Some(match parsed {
+            Parsed::Decimal(v, digits, scale, _) => lit(ScalarValue::Decimal128(
+                Some(v),
+                digits.max(18),
+                i8::try_from(scale).unwrap_or(0),
+            )),
+            Parsed::Float(f) => lit(f),
+        }));
+    }
+    let text = matches!(
+        arg.get_type(schema)?,
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+    );
+    Ok(text.then(|| {
+        Expr::Cast(Cast::new(
+            Box::new(arg.clone()),
+            DataType::Decimal128(18, 5),
+        ))
+    }))
 }
 
 /// `x`, a `DECIMAL(wide)`, ceiled or floored to `places` places below its
