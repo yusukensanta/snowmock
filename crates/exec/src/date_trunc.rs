@@ -1,4 +1,5 @@
-//! `TRUNC(<date or timestamp or time>, <part>)` and its alias `TRUNCATE`.
+//! `TRUNC(<date or timestamp or time>, <part>)`, its alias `TRUNCATE` and
+//! `DATE_TRUNC(<part>, <date or timestamp or time>)`.
 //!
 //! The engine's `trunc` takes only numbers. [`Planner`] turns a call whose
 //! first argument is a `DATE`, `TIMESTAMP_*` or `TIME` into the engine
@@ -24,6 +25,11 @@
 //!   second `01:30` of a clock-change night truncated to the hour is `01:00`
 //!   of the first pass.
 //!
+//! `DATE_TRUNC` gives the same values (recorded 2026-12-23, #255) with its
+//! arguments the other way round. It also takes the part as a bare or quoted
+//! word (`DATE_TRUNC(week, d)`), which wins over a column of that name. A
+//! value that isn't a date, time or timestamp fails with `002016`, and an
+//! untyped `NULL` value gives a `NULL` `VARCHAR`.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -41,13 +47,49 @@ use datafusion::logical_expr::expr::ScalarFunction;
 use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawScalarExpr};
 use datafusion::logical_expr::{
     ColumnarValue, Expr, ExprSchemable, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF,
-    ScalarUDFImpl, Signature, Volatility, lit,
+    ScalarUDFImpl, Signature, TypeSignature, Volatility, lit,
 };
 use snowmock_core::SfError;
 
 use crate::now::{NTZ_SCALE, SCALE};
+use crate::week::{arity_error, type_error};
 
 const NAME: &str = "snowmock_trunc_part";
+const DATE_TRUNC: &str = "date_trunc";
+
+/// `DATE_TRUNC` as the planner finds it, in place of the engine's own;
+/// [`Planner`] replaces every call.
+pub(crate) fn date_trunc_function() -> ScalarUDF {
+    ScalarUDF::from(DateTrunc {
+        signature: Signature::one_of(
+            vec![TypeSignature::Nullary, TypeSignature::VariadicAny],
+            Volatility::Immutable,
+        ),
+    })
+}
+
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct DateTrunc {
+    signature: Signature,
+}
+
+impl ScalarUDFImpl for DateTrunc {
+    fn name(&self) -> &'static str {
+        DATE_TRUNC
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        internal_err!("date_trunc is planned as {NAME}")
+    }
+
+    fn invoke_with_args(&self, _args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        internal_err!("date_trunc is planned as {NAME}")
+    }
+}
 
 /// A date or time part to cut to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -122,7 +164,7 @@ impl Part {
 const DAY: i64 = 86_400_000_000_000;
 
 /// Days since the epoch of a proleptic Gregorian date.
-fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+pub(crate) fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };
     let era = y.div_euclid(400);
     let yoe = y - era * 400;
@@ -132,7 +174,7 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
 }
 
 /// The `(year, month, day)` of a day since the epoch.
-fn civil_from_days(days: i64) -> (i64, i64, i64) {
+pub(crate) fn civil_from_days(days: i64) -> (i64, i64, i64) {
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z - era * 146_097;
@@ -148,7 +190,7 @@ fn civil_from_days(days: i64) -> (i64, i64, i64) {
 /// week; a part under a month leaves a day (a week is cut by weekday, and
 /// 1970-01-01 was a Thursday). `week_start` is the session's `WEEK_START`:
 /// 0 and 1 mean Monday, 2 to 7 the following days up to Sunday.
-fn cut_day(days: i64, part: Part, week_start: u8) -> i64 {
+pub(crate) fn cut_day(days: i64, part: Part, week_start: u8) -> i64 {
     let (y, m, _) = civil_from_days(days);
     match part {
         Part::Year => days_from_civil(y, 1, 1),
@@ -174,7 +216,7 @@ fn cut_days(days: i32, part: Part, week_start: u8) -> Option<i32> {
 
 /// The wall-clock time of an instant, as nanoseconds since the epoch in `tz`
 /// (UTC for a `TIMESTAMP_NTZ`, whose value is its wall clock).
-fn local(ns: i64, tz: Option<&Tz>) -> Option<i64> {
+pub(crate) fn local(ns: i64, tz: Option<&Tz>) -> Option<i64> {
     let Some(tz) = tz else { return Some(ns) };
     let wall = as_datetime_with_timezone::<TimestampNanosecondType>(ns, *tz)?.naive_local();
     wall.and_utc()
@@ -272,15 +314,19 @@ impl ExprPlanner for Planner {
         expr: RawScalarExpr,
         schema: &DFSchema,
     ) -> Result<PlannerResult<RawScalarExpr>> {
-        let [value, part] = expr.args.as_slice() else {
-            return Ok(PlannerResult::Original(expr));
+        let (function, value, part) = match (expr.func.name(), expr.args.as_slice()) {
+            ("trunc", [value, part]) => ("TRUNC", value, part),
+            (DATE_TRUNC, [part, value]) => ("DATE_TRUNC", value, part),
+            (DATE_TRUNC, args) => return Err(arity_error("DATE_TRUNC", 2, args.len())),
+            _ => return Ok(PlannerResult::Original(expr)),
         };
-        if expr.func.name() != "trunc" {
+        let date_trunc = function == "DATE_TRUNC";
+        let kind = value.get_type(schema).ok().as_ref().and_then(Kind::of);
+        // `TRUNC` of anything else is the numeric function.
+        if kind.is_none() && !date_trunc {
             return Ok(PlannerResult::Original(expr));
         }
-        let Some(kind) = value.get_type(schema).ok().as_ref().and_then(Kind::of) else {
-            return Ok(PlannerResult::Original(expr));
-        };
+        let null = || Ok(PlannerResult::Planned(lit(ScalarValue::Utf8(None))));
         let name = match part {
             Expr::Literal(
                 ScalarValue::Utf8(Some(s))
@@ -288,29 +334,36 @@ impl ExprPlanner for Planner {
                 | ScalarValue::Utf8View(Some(s)),
                 _,
             ) => s,
-            Expr::Literal(v, _) if v.is_null() => {
-                return Ok(PlannerResult::Planned(lit(ScalarValue::Utf8(None))));
-            }
+            Expr::Literal(v, _) if v.is_null() => return null(),
+            // `DATE_TRUNC` also takes the part as a bare word, which reaches
+            // the engine as a column of that name.
+            Expr::Column(column) if date_trunc => &column.name,
             other => {
                 return Err(compile_error(
                     "002150",
                     &format!(
-                        "Date/time component [{other} ]for function TRUNC needs to be an identifier or a string literal."
+                        "Date/time component [{other} ]for function {function} needs to be an identifier or a string literal."
                     ),
                 ));
             }
         };
+        if value.get_type(schema)? == DataType::Null {
+            return null();
+        }
         let Some(part) = Part::parse(name) else {
             return Err(compile_error(
                 "002151",
-                &format!("['{name}'] is not a valid date/time component for function TRUNC."),
+                &format!("['{name}'] is not a valid date/time component for function {function}."),
             ));
+        };
+        let Some(kind) = kind else {
+            return Err(type_error("DATE_TRUNC", value, schema));
         };
         if kind == Kind::Time && part.step().is_none_or(|s| s > 3_600_000_000_000) {
             return Err(compile_error(
                 "002152",
                 &format!(
-                    "[{}] is not a valid date/time component for function TRUNC and type TIME.",
+                    "[{}] is not a valid date/time component for function {function} and type TIME.",
                     name.to_ascii_uppercase()
                 ),
             ));
@@ -433,6 +486,7 @@ mod tests {
             start: T0,
             time_zone: zone.into(),
             week_start,
+            week_of_year_policy: 0,
         }
     }
 

@@ -252,7 +252,7 @@ fn argument_error(args: &[&Expr], schema: &DFSchema) -> Result<SfError> {
 }
 
 /// The Snowflake type of `expr`, for a message.
-fn type_name(expr: &Expr, schema: &DFSchema) -> Result<String> {
+pub(crate) fn type_name(expr: &Expr, schema: &DFSchema) -> Result<String> {
     Ok(match branch(expr, schema)? {
         Branch::Null => "NULL".to_string(),
         Branch::Number((p, s)) => format!("NUMBER({p},{s})"),

@@ -395,7 +395,7 @@
 - { id: 'fn.datasketches_hll_estimate', kind: function, name: 'DATASKETCHES_HLL_ESTIMATE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/datasketches_hll_estimate', level: L0, crate: null }
 - { id: 'fn.date_from_parts', kind: function, name: 'DATE_FROM_PARTS', docs: 'https://docs.snowflake.com/en/sql-reference/functions/date_from_parts', level: L0, crate: null }
 - { id: 'fn.date_part', kind: function, name: 'DATE_PART', docs: 'https://docs.snowflake.com/en/sql-reference/functions/date_part', level: L0, crate: null }
-- { id: 'fn.date_trunc', kind: function, name: 'DATE_TRUNC', docs: 'https://docs.snowflake.com/en/sql-reference/functions/date_trunc', level: L0, crate: null }
+- { id: 'fn.date_trunc', kind: function, name: 'DATE_TRUNC', docs: 'https://docs.snowflake.com/en/sql-reference/functions/date_trunc', level: L2, crate: snowmock-exec, internals_note: docs/internals/weeks.md }
 - { id: 'fn.dateadd', kind: function, name: 'DATEADD', docs: 'https://docs.snowflake.com/en/sql-reference/functions/dateadd', level: L0, crate: null }
 - { id: 'fn.datediff', kind: function, name: 'DATEDIFF', docs: 'https://docs.snowflake.com/en/sql-reference/functions/datediff', level: L0, crate: null }
 - { id: 'fn.dayname', kind: function, name: 'DAYNAME', docs: 'https://docs.snowflake.com/en/sql-reference/functions/dayname', level: L0, crate: null }
@@ -1563,7 +1563,7 @@
 - { id: 'fn.warehouse_metering_history', kind: function, name: 'WAREHOUSE_METERING_HISTORY', docs: 'https://docs.snowflake.com/en/sql-reference/functions/warehouse_metering_history', level: L0, crate: null }
 - { id: 'fn.width_bucket', kind: function, name: 'WIDTH_BUCKET', docs: 'https://docs.snowflake.com/en/sql-reference/functions/width_bucket', level: L0, crate: null }
 - { id: 'fn.xmlget', kind: function, name: 'XMLGET', docs: 'https://docs.snowflake.com/en/sql-reference/functions/xmlget', level: L0, crate: null }
-- { id: 'fn.year', kind: function, name: 'YEAR / DAY / WEEK / MONTH / QUARTER', docs: 'https://docs.snowflake.com/en/sql-reference/functions/year', level: L0, crate: null }
+- { id: 'fn.year', kind: function, name: 'YEAR / DAY / WEEK / MONTH / QUARTER', docs: 'https://docs.snowflake.com/en/sql-reference/functions/year', level: L2, crate: snowmock-exec, internals_note: docs/internals/weeks.md }
 - { id: 'fn.zeroifnull', kind: function, name: 'ZEROIFNULL', docs: 'https://docs.snowflake.com/en/sql-reference/functions/zeroifnull', level: L0, crate: null }
 - { id: 'fn.zipf', kind: function, name: 'ZIPF', docs: 'https://docs.snowflake.com/en/sql-reference/functions/zipf', level: L0, crate: null }
 - { id: 'sql.alter', kind: command, name: 'ALTER <object>', docs: 'https://docs.snowflake.com/en/sql-reference/sql/alter', level: L0, crate: null }

@@ -19,7 +19,7 @@ How far each Snowflake command and function is supported is tracked in `registry
 | Number literals, arithmetic | Types, rounding and errors match recordings; strings as operands fail | [arithmetic](internals/arithmetic.md) |
 | `IFF`, `CASE`, `DECODE`, `COALESCE`, `NVL`, `NVL2` | `IFF` types, nullability and errors match recordings; all take the widest branch's length or scale; `COALESCE`, `NVL`, `NVL2` are typed and nullable as Snowflake does for numbers (#258) | [conditional-expressions](internals/conditional-expressions.md) |
 | Pruning | min/max/NULL-count only | [pruning](internals/pruning.md) |
-| Session parameters | Set at login or by `ALTER SESSION`; only `TIMEZONE` and `WEEK_START` have an effect | [parameters](internals/parameters.md) |
+| Session parameters | Set at login or by `ALTER SESSION`; only `TIMEZONE`, `WEEK_START` and `WEEK_OF_YEAR_POLICY` have an effect | [parameters](internals/parameters.md) |
 | `UPDATE`, `DELETE`, `MERGE`, views, transactions, Time Travel | Not yet | |
 
 ## Limitations
@@ -52,7 +52,8 @@ How far each Snowflake command and function is supported is tracked in `registry
 
 ### Time and time zones
 
-- `ALTER SESSION SET` and `UNSET` work, but only `TIMEZONE` and `WEEK_START` change behaviour, a few parameters' own value rules aren't checked, and `ALTER ACCOUNT SET` isn't supported yet ([parameters](internals/parameters.md), #255).
+- `ALTER SESSION SET` and `UNSET` work, but only `TIMEZONE`, `WEEK_START` and `WEEK_OF_YEAR_POLICY` change behaviour, a few parameters' own value rules aren't checked, and `ALTER ACCOUNT SET` isn't supported yet ([parameters](internals/parameters.md), #255).
+- `DATE_TRUNC`, `DAYOFWEEK`, `WEEK`, `WEEKOFYEAR`, `YEAROFWEEK` and their ISO forms follow `WEEK_START` and `WEEK_OF_YEAR_POLICY` as recorded, but take no `TIMESTAMP_TZ`; `YEAR`, `MONTH`, `DAY` and `QUARTER` are not implemented, and `DATE_PART` and `EXTRACT` don't read the week parameters ([weeks](internals/weeks.md), #255).
 - `CURRENT_TIMESTAMP`, `LOCALTIMESTAMP`, `GETDATE`, `SYSTIMESTAMP` and `SYSDATE` have Snowflake's types (#138).
 - `CURRENT_TIME` and `LOCALTIME` give the time of day in the session zone, with Snowflake's types (#147). `CURRENT_DATE` is the date in the session zone (#186).
 - Storing `CURRENT_TIMESTAMP` in a `TIMESTAMP_NTZ` column keeps the UTC wall-clock time. Snowflake converts it in the session zone.
