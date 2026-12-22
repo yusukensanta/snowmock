@@ -8,7 +8,10 @@
 //! rounded half away from zero when it is not whole (`1.5` is 2, `-0.5` is
 //! -1, recorded on Snowflake 2026-12-21, #278). A result that needs more than
 //! `p` digits fails with `100046`, as Snowflake does (`CEIL(55, -38)` over
-//! `NUMBER(38,0)`); a `NULL` argument gives `NULL`.
+//! `NUMBER(38,0)`). A place whose unit has more zeros than `p` digits (`p` is
+//! the widened precision the planner passes: 18 or 38 for a place that isn't a
+//! constant) fails with `100050`, "Scale too large", whatever `x` is, `0`
+//! included (recorded 2026-12-21, #280). A `NULL` argument gives `NULL`.
 
 use std::sync::Arc;
 
@@ -56,6 +59,9 @@ impl DecimalStep {
 enum Failure {
     /// The result has more digits than the type holds.
     Overflow,
+    /// The unit of the place has more zeros than the type has digits; the
+    /// whole place, as Snowflake reports it.
+    ScaleTooLarge(i128),
     /// An argument is not a decimal the function can read.
     Unsupported,
 }
@@ -136,24 +142,21 @@ fn step(
 ) -> Result<i128, Failure> {
     let places = whole_places(k, k_scale)?;
     let exponent = i128::from(scale).saturating_sub(places);
+    // Checked before the value is read: `CEIL(0, -39::int)` fails too.
+    if exponent > i128::from(precision) {
+        return Err(Failure::ScaleTooLarge(places));
+    }
     if exponent <= 0 || x == 0 {
         return Ok(x);
     }
     let bound = 10_i128
         .checked_pow(u32::from(precision))
         .ok_or(Failure::Unsupported)?;
-    // A place above every digit of `x`: the result is 0, or one unit of the
-    // place away from it, which is more digits than the type holds.
-    let Some(unit) = u32::try_from(exponent)
+    // `exponent` is at most `precision`, so the unit is an `i128`.
+    let unit = u32::try_from(exponent)
         .ok()
         .and_then(|e| 10_i128.checked_pow(e))
-    else {
-        return if (x > 0) == ceil {
-            Err(Failure::Overflow)
-        } else {
-            Ok(0)
-        };
-    };
+        .ok_or(Failure::Unsupported)?;
     let (floor, rest) = (x.div_euclid(unit), x.rem_euclid(unit));
     let cut = if ceil && rest != 0 { floor + 1 } else { floor };
     match cut.checked_mul(unit) {
@@ -170,6 +173,11 @@ fn error(failure: &Failure, precision: u8, scale: i8) -> DataFusionError {
             format!(
                 "Number out of representable range: type FIXED[SB16]({precision},{scale}){{not null}}"
             ),
+        ),
+        Failure::ScaleTooLarge(places) => SfError::new(
+            "100050",
+            "22023",
+            format!("Invalid parameter value: {places}. Reason: Scale too large"),
         ),
         Failure::Unsupported => SfError::new(
             "SNOWMOCK-0001",
@@ -233,8 +241,14 @@ mod tests {
         assert_eq!(step(true, (-55, 0, P), (-38, 0)), Ok(0));
         assert_eq!(step(true, (0, 0, P), (-38, 0)), Ok(0));
         // The place is above 10^38, and so is the unit.
-        assert_eq!(step(true, (55, 0, P), (-60, 0)), Err(Failure::Overflow));
-        assert_eq!(step(false, (55, 0, P), (-60, 0)), Ok(0));
+        assert_eq!(
+            step(true, (55, 0, P), (-60, 0)),
+            Err(Failure::ScaleTooLarge(-60))
+        );
+        assert_eq!(
+            step(false, (55, 0, P), (-60, 0)),
+            Err(Failure::ScaleTooLarge(-60))
+        );
         // 99 + 1 is 100: three digits in a NUMBER(2,0).
         assert_eq!(step(true, (91, 0, 2), (-1, 0)), Err(Failure::Overflow));
     }
@@ -251,6 +265,61 @@ mod tests {
     fn a_place_below_the_scale_changes_nothing() {
         assert_eq!(step(true, (155, 2, P), (40, 0)), Ok(155));
         assert_eq!(step(false, (155, 2, P), (i128::MAX, 0)), Ok(155));
-        assert_eq!(step(false, (155, 2, P), (i128::MIN, 0)), Ok(0));
+    }
+
+    #[test]
+    fn a_unit_with_more_zeros_than_digits_is_a_scale_too_large() {
+        // Recorded on Snowflake 2026-12-21 (#280): the exponent is
+        // `scale - place`; one more than the digits is `100050`, exactly the
+        // digits is `100046`, for any value, 0 included.
+        for (x, want38, want39) in [
+            (
+                55_i128,
+                Err(Failure::Overflow),
+                Err(Failure::ScaleTooLarge(-39)),
+            ),
+            (0, Ok(0), Err(Failure::ScaleTooLarge(-39))),
+        ] {
+            assert_eq!(step(true, (x, 0, P), (-38, 0)), want38);
+            assert_eq!(step(true, (x, 0, P), (-39, 0)), want39);
+        }
+        // NUMBER(18,1): the exponent is the scale plus the place.
+        assert_eq!(step(true, (55, 1, P), (-37, 0)), Err(Failure::Overflow));
+        assert_eq!(
+            step(true, (55, 1, P), (-38, 0)),
+            Err(Failure::ScaleTooLarge(-38))
+        );
+        // A widened NUMBER(18,0) (a small input, a place that isn't a constant).
+        assert_eq!(step(true, (55, 0, 18), (-17, 0)), Ok(10_i128.pow(17)));
+        assert_eq!(step(true, (55, 0, 18), (-18, 0)), Err(Failure::Overflow));
+        assert_eq!(
+            step(true, (55, 0, 18), (-19, 0)),
+            Err(Failure::ScaleTooLarge(-19))
+        );
+        // A fraction is rounded first, and reported as the whole place.
+        assert_eq!(
+            step(true, (55, 0, P), (-385, 1)),
+            Err(Failure::ScaleTooLarge(-39))
+        );
+        assert_eq!(step(true, (55, 0, P), (-375, 1)), Err(Failure::Overflow));
+        assert_eq!(
+            step(true, (55, 0, P), (-395, 1)),
+            Err(Failure::ScaleTooLarge(-40))
+        );
+    }
+
+    #[test]
+    fn scale_too_large_is_100050() {
+        let DataFusionError::External(e) = error(&Failure::ScaleTooLarge(-39), P, 0) else {
+            panic!("not an external error");
+        };
+        let Some(e) = e.downcast_ref::<SfError>() else {
+            panic!("not an SfError");
+        };
+        assert_eq!((e.code.as_str(), e.sqlstate.as_str()), ("100050", "22023"));
+        assert_eq!(
+            e.message,
+            "Invalid parameter value: -39. Reason: Scale too large"
+        );
     }
 }

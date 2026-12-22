@@ -1294,8 +1294,7 @@ mod tests {
                 n(0, 0),
             ]
         );
-        // A negative value with a fraction scale; a constant place past the
-        // digits is not planned.
+        // A negative value with a fraction scale.
         let res = engine
             .query(
                 "select snowmock_floor(-1.55, 0.5), snowmock_ceil(-1.55, 0.5)",
@@ -1304,23 +1303,87 @@ mod tests {
             )
             .unwrap();
         assert_eq!(res.rows[0], vec![n(-160, 2), n(-150, 2)]);
-        let err = engine
+    }
+
+    #[test]
+    fn ceil_floor_a_place_far_below_the_digits() {
+        let engine = Engine::new(PartitionStore::in_memory());
+        let n = |unscaled, scale| Value::Number { unscaled, scale };
+        // A place past the type's digits fails as it does on Snowflake
+        // (recorded 2026-12-21, #280): a unit of exactly the digits is
+        // `100046`, one more zero is `100050` (a place from a cast), and a
+        // literal place below -38 does not compile (`001040`).
+        for (q, code) in [
+            ("snowmock_ceil(cast(55 as decimal(38,0)), -38)", "100046"),
+            (
+                "snowmock_ceil(cast(55 as decimal(38,0)), cast(-38 as int))",
+                "100046",
+            ),
+            ("snowmock_floor(cast(-55 as decimal(38,0)), -38)", "100046"),
+            (
+                "snowmock_ceil(cast(55 as decimal(38,0)), cast(-39 as int))",
+                "100050",
+            ),
+            (
+                "snowmock_floor(cast(55 as decimal(38,0)), cast(-39 as int))",
+                "100050",
+            ),
+            (
+                "snowmock_ceil(cast(0 as decimal(38,0)), cast(-39 as int))",
+                "100050",
+            ),
+            ("snowmock_ceil(5.5, cast(-38 as int))", "100050"),
+            ("snowmock_ceil(5.5, -38)", "100050"),
+            ("snowmock_ceil(5.5, cast(-99 as int))", "100050"),
+            (
+                "snowmock_ceil(cast(55 as decimal(5,0)), cast(-19 as int))",
+                "100050",
+            ),
+            (
+                "snowmock_ceil(cast(55 as decimal(5,0)), cast(-18 as int))",
+                "100046",
+            ),
+            ("snowmock_ceil(cast(55 as decimal(38,0)), -38.5)", "100050"),
+            ("snowmock_ceil(cast(55 as decimal(38,0)), -39)", "001040"),
+            ("snowmock_floor(5.5, -40)", "001040"),
+            ("snowmock_ceil(null, -40)", "001040"),
+            ("snowmock_ceil('5.5', -40)", "001040"),
+        ] {
+            let err = engine
+                .query(&format!("select {q}"), vec![], T0)
+                .unwrap_err();
+            assert_eq!(err.code, code, "{q}: {err:?}");
+        }
+        // Not a failure: the unit is one more than the digits, but the result
+        // is 0 (a floor of a positive value), or the place is above the
+        // scale.
+        let res = engine
             .query(
-                "select snowmock_ceil(cast(55 as decimal(38,0)), -38)",
+                "select snowmock_floor(cast(55 as decimal(38,0)), -38), \
+                 snowmock_ceil(cast(0 as decimal(38,0)), -38), \
+                 snowmock_ceil(cast(55 as decimal(5,0)), cast(-17 as int)), \
+                 snowmock_ceil(5.5, cast(99 as int))",
                 vec![],
                 T0,
             )
-            .unwrap_err();
-        assert_eq!(err.code, "SNOWMOCK-0001", "{err:?}");
-        // A place past the type's digits overflows as it does on Snowflake.
-        let err = engine
+            .unwrap();
+        assert_eq!(
+            res.rows[0],
+            vec![n(0, 0), n(0, 0), n(10_i128.pow(17), 0), n(55, 1)]
+        );
+        // A FLOAT takes any literal place, and a NULL value or place is NULL.
+        engine
+            .query("select snowmock_ceil(cast(5.5 as double), -40)", vec![], T0)
+            .unwrap();
+        let res = engine
             .query(
-                "select snowmock_ceil(cast(55 as decimal(38,0)), cast(-38 as int))",
+                "select snowmock_ceil(cast(null as decimal(38,0)), cast(-39 as int)), \
+                 snowmock_ceil(cast(55 as decimal(38,0)), cast(null as int))",
                 vec![],
                 T0,
             )
-            .unwrap_err();
-        assert_eq!(err.code, "100046", "{err:?}");
+            .unwrap();
+        assert_eq!(res.rows[0], vec![Value::Null, Value::Null]);
     }
 
     #[test]

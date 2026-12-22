@@ -152,6 +152,11 @@ impl ExprPlanner for Planner {
         let rounding = matches!(name.as_str(), CEIL | FLOOR);
         // `CEIL(x, k)` and `FLOOR(x, k)`.
         if let (true, [arg, scale]) = (rounding, expr.args.as_slice()) {
+            // A literal place below -38 fails to compile, except over a FLOAT,
+            // which takes any place (`ceil(5.5::float, -40)` is 1e40, #280).
+            if !arg.get_type(schema)?.is_floating() {
+                crate::int_args::check_scale(Some(scale))?;
+            }
             // A NULL, FLOAT or string scale is `ROUND`'s `None`; `CEIL` and
             // `FLOOR` read it as any other expression.
             let kind = if let Some(kind) = scale_of(scale) {
@@ -237,14 +242,6 @@ impl Planner {
                 let result = match scale {
                     Scale::Constant(k) if k >= i64::from(input.1) => x,
                     _ => {
-                        // A constant place with no digit of `x` in reach is
-                        // not planned (a unit past the type's digits).
-                        if let Scale::Constant(k) = scale {
-                            let reach = i64::from(wide.1).checked_sub(k);
-                            if reach.is_none_or(|e| e >= i64::from(wide.0)) {
-                                return Ok(PlannerResult::Original(expr));
-                            }
-                        }
                         let Some(places) = scale_arg(scale, written, &scale_type) else {
                             return Ok(PlannerResult::Original(expr));
                         };
