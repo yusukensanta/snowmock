@@ -85,7 +85,7 @@ pub mod statement_type {
     pub const MERGE: u32 = 0x3400;
     /// Multi-table INSERT.
     pub const MULTI_TABLE_INSERT: u32 = 0x3500;
-    /// `ALTER SESSION`. Recorded; snowmock does not support the statement yet.
+    /// `ALTER SESSION`.
     pub const ALTER_SESSION: u32 = 0x4100;
     /// `USE` (recorded for DATABASE, SCHEMA, ROLE and WAREHOUSE).
     pub const USE: u32 = 0x4300;

@@ -97,7 +97,8 @@ pub(crate) struct CatalogExec<'a> {
     /// Bind variables sent with the statement, by position.
     pub binds: &'a std::collections::BTreeMap<usize, crate::Bind>,
     pub context: &'a mut SessionContext,
-    /// Session-level parameter values (set at login), by upper-case name.
+    /// Session-level parameter values (sent at login or set by `ALTER
+    /// SESSION`), by upper-case name.
     pub session_parameters: &'a std::collections::BTreeMap<String, String>,
     /// The session's variables, for `$name` inside queries.
     pub variables: &'a crate::variables::Variables,
@@ -204,7 +205,8 @@ impl CatalogExec<'_> {
             Compiled::SetVariables(_)
             | Compiled::SetVariablesFromQuery { .. }
             | Compiled::UnsetVariables(_)
-            | Compiled::ShowVariables(_) => Err(SfError::internal(
+            | Compiled::ShowVariables(_)
+            | Compiled::AlterSession(_) => Err(SfError::internal(
                 "session variable statement sent to catalog",
             )),
             Compiled::CreateDatabase {
@@ -644,9 +646,9 @@ impl CatalogExec<'_> {
     }
 
     /// `SHOW PARAMETERS`. Values set on a user or warehouse (`CREATE`/`ALTER
-    /// ... SET`) or sent at login for the session report that level;
-    /// everything else shows its default, since `ALTER ACCOUNT` / `ALTER
-    /// SESSION SET` are not supported yet.
+    /// ... SET`), sent at login or set by `ALTER SESSION` report that level;
+    /// everything else shows its default, since `ALTER ACCOUNT SET` is not
+    /// supported yet.
     fn show_parameters(&self, scope: ParamScope, filter: &ShowFilter) -> SfResult<Output> {
         let object = |kind: &str, name: &ObjName| -> SfResult<CatalogObject> {
             let key = ObjectKey {

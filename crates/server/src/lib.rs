@@ -411,6 +411,12 @@ mod tests {
             let token = res["data"]["token"].as_str().unwrap().to_string();
             let res = sql(&app, &token, "select 1").await;
             assert_eq!(reported_time_zone(&res), expected, "query {params}");
+            // The response to ALTER SESSION already reports the new zone
+            // (recorded, #255).
+            let res = sql(&app, &token, "alter session set timezone = 'Asia/Kolkata'").await;
+            assert_eq!(reported_time_zone(&res), "Asia/Kolkata", "{res}");
+            let res = sql(&app, &token, "alter session unset timezone").await;
+            assert_eq!(reported_time_zone(&res), "America/Los_Angeles", "{res}");
         }
     }
 
@@ -568,6 +574,9 @@ mod tests {
             ("create schema s", 0x6100),
             ("drop schema s", 0x6300),
             ("drop database d", 0x6300),
+            // Recorded 2026-12-23 (#255).
+            ("alter session set query_tag = 'x'", 0x4100),
+            ("alter session unset query_tag", 0x4100),
         ] {
             let res = sql(&app, &token, text).await;
             assert_eq!(res["data"]["statementTypeId"], id, "{text}: {res}");

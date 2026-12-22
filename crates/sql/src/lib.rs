@@ -21,6 +21,7 @@ pub mod names;
 mod placeholder;
 mod query;
 mod select;
+mod session;
 mod show;
 mod source;
 mod types;
@@ -42,6 +43,7 @@ pub use placeholder::Placeholder;
 pub use query::{
     BindLiteral, CAST_VARCHAR_LENGTH, ColumnsOf, SqlQuery, VariableRef, column_name, engine_expr,
 };
+pub use session::{SessionChange, SessionValue};
 pub use variable::count_mismatch as variable_count_mismatch;
 
 /// A context function: its value comes from the session, not the data.
@@ -371,6 +373,8 @@ pub enum Compiled {
     UnsetVariables(Vec<String>),
     /// `SHOW VARIABLES [LIKE '<p>']`: the session's variables.
     ShowVariables(ShowFilter),
+    /// `ALTER SESSION SET` and `ALTER SESSION UNSET`: session parameters.
+    AlterSession(SessionChange),
     /// `SHOW <plural>`
     ShowObjects {
         /// The object type (as named in the plural).

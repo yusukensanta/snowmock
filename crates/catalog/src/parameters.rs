@@ -171,6 +171,137 @@ pub fn effective(values: &BTreeMap<String, String>, name: &str) -> Option<String
     )
 }
 
+/// A value written in `ALTER SESSION SET`, or read from the session variable
+/// it names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Literal {
+    /// How it was written.
+    pub kind: LiteralKind,
+    /// The value it stands for.
+    pub value: String,
+    /// As written, quotes and escapes included: the form a type error echoes
+    /// it in.
+    pub written: String,
+}
+
+/// How a [`Literal`] was written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LiteralKind {
+    /// A number.
+    Number,
+    /// A string or a word.
+    Text,
+    /// `TRUE` or `FALSE`.
+    Boolean,
+}
+
+/// The parameter `ALTER SESSION` names with `written`, in any case. A quoted
+/// name matches nothing. A user object parameter other than `NETWORK_POLICY`
+/// and the warehouse's own `MAX_CONCURRENCY_LEVEL` are as unknown here as a
+/// misspelling; `NETWORK_POLICY` is refused later, by [`session_changes`]
+/// (recorded, #255).
+///
+/// # Errors
+/// `001006` when a session has no such parameter.
+pub fn session_parameter(written: &str) -> SfResult<&'static Parameter> {
+    let invalid = |name: &str| {
+        SfError::new(
+            "001006",
+            "22023",
+            format!("SQL compilation error:\ninvalid parameter '{name}'"),
+        )
+    };
+    let param = find(&written.to_ascii_uppercase()).ok_or_else(|| invalid(written))?;
+    let elsewhere = match param.applies {
+        Applies::Session => false,
+        Applies::Warehouse => param.name == "MAX_CONCURRENCY_LEVEL",
+        Applies::UserObject => param.name != "NETWORK_POLICY",
+    };
+    if elsewhere {
+        return Err(invalid(param.name));
+    }
+    Ok(param)
+}
+
+/// Refuses a name written twice in one `ALTER SESSION`. Names are compared as
+/// written: two spellings of a parameter pass (recorded, #255).
+///
+/// # Errors
+/// `001424`.
+pub fn check_unique<'a>(names: impl IntoIterator<Item = &'a str>) -> SfResult<()> {
+    let mut seen = std::collections::BTreeSet::new();
+    for name in names {
+        if !seen.insert(name) {
+            return Err(SfError::new(
+                "001424",
+                "22023",
+                format!("SQL compilation error:\nduplicate property '{name}';"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Checks the changes of one `ALTER SESSION`, a parameter without a value
+/// being unset, and gives each value in the form SHOW prints it. Nothing may
+/// be applied unless all pass.
+///
+/// Unlike login ([`session_values`]), a value must be written as the
+/// parameter's type: `TRUE` or `FALSE`, an integer, or a string or word. As
+/// recorded (#255), a wrong type anywhere is reported first, then a parameter
+/// that no session can set, then the parameters' own rules by name.
+///
+/// # Errors
+/// `001008` for a wrong type, `001009` for `NETWORK_POLICY`, and what
+/// [`check`] gives.
+pub fn session_changes(
+    mut changes: Vec<(&'static Parameter, Option<Literal>)>,
+) -> SfResult<Vec<(&'static str, Option<String>)>> {
+    // Stable: of two spellings of one parameter, the later still wins.
+    changes.sort_by_key(|(param, _)| param.name);
+    let mut out = Vec::with_capacity(changes.len());
+    for (param, literal) in &changes {
+        let value = match literal {
+            Some(literal) => Some(typed(param, literal)?),
+            None => None,
+        };
+        out.push((param.name, value));
+    }
+    if let Some((param, _)) = changes
+        .iter()
+        .find(|(param, _)| param.applies == Applies::UserObject)
+    {
+        return Err(SfError::new(
+            "001009",
+            "22023",
+            format!(
+                "SQL compilation error:\ncannot set parameter '{}' at 'SESSION'",
+                param.name
+            ),
+        ));
+    }
+    for ((param, _), (_, value)) in changes.iter().zip(&out) {
+        if let Some(value) = value {
+            check(param, value)?;
+        }
+    }
+    Ok(out)
+}
+
+/// `literal` as `param`'s value, when it is written as the parameter's type.
+fn typed(param: &Parameter, literal: &Literal) -> SfResult<String> {
+    let value = literal.value.as_str();
+    let typed = match (param.ty, literal.kind) {
+        (ParamType::Boolean, LiteralKind::Boolean) => normalized(param, value),
+        (ParamType::Number, LiteralKind::Number) => {
+            value.parse::<i64>().ok().map(|n| n.to_string())
+        }
+        (ParamType::String, LiteralKind::Text) => Some(value.to_string()),
+        _ => None,
+    };
+    typed.ok_or_else(|| invalid_value(param.name, &literal.written))
+}
+
 /// Where `SHOW PARAMETERS` looks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ParamLevel {

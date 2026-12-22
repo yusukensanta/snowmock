@@ -15,9 +15,12 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
+use snowmock_catalog::parameters::{self, Literal, LiteralKind};
 use snowmock_catalog::{MemoryStore, MetadataStore};
 use snowmock_core::{Clock, Ident, SfError, SfResult, SfType, Timestamp, Value};
-use snowmock_sql::{Compiled, ConstExpr, ConstItem, ContextFunction, TableChange};
+use snowmock_sql::{
+    Compiled, ConstExpr, ConstItem, ContextFunction, SessionChange, SessionValue, TableChange,
+};
 
 pub use snowmock_exec::ScanStats;
 
@@ -76,7 +79,7 @@ struct Session {
 }
 
 impl Session {
-    /// The effective `TIMEZONE`: the value sent at login, or the default.
+    /// The effective `TIMEZONE`: the value set for the session, or the default.
     /// User and account levels are not consulted: the logged-in user is not a
     /// catalog object, and `ALTER ACCOUNT SET` is not supported.
     fn time_zone(&self) -> String {
@@ -85,7 +88,7 @@ impl Session {
 }
 
 /// The effective `TIMEZONE` among session-level `parameters`: the value sent
-/// at login, or the default.
+/// at login or set by `ALTER SESSION`, or the default.
 pub(crate) fn time_zone(parameters: &BTreeMap<String, String>) -> String {
     snowmock_catalog::parameters::effective(parameters, "TIMEZONE").unwrap_or_default()
 }
@@ -169,6 +172,8 @@ pub enum StatementKind {
     SetVariable,
     /// `UNSET` of session variables.
     UnsetVariable,
+    /// `ALTER SESSION`.
+    AlterSession,
 }
 
 impl StatementKind {
@@ -210,6 +215,7 @@ impl StatementKind {
             | Compiled::ShowObjects { .. } => Self::Show,
             Compiled::SetVariables(_) | Compiled::SetVariablesFromQuery { .. } => Self::SetVariable,
             Compiled::UnsetVariables(_) => Self::UnsetVariable,
+            Compiled::AlterSession(_) => Self::AlterSession,
             Compiled::DescribeTable(_) | Compiled::DescribeObject { .. } => Self::Describe,
             Compiled::EndTransaction { commit: true } => Self::Commit,
             Compiled::EndTransaction { commit: false } => Self::Rollback,
@@ -637,6 +643,7 @@ impl Service {
                 let out = catalog_exec::Output::status("Statement executed successfully.");
                 (out.columns, out.rows, None)
             }
+            Compiled::AlterSession(c) => alter_session(&mut s, c, mode).map_err(with_id)?,
             Compiled::ShowVariables(filter) => {
                 let rows = match mode {
                     Mode::Execute => variables::show_rows(&s.variables, s.id, &filter),
@@ -777,6 +784,92 @@ fn set_variables(
     }
     let out = catalog_exec::Output::status("Statement executed successfully.");
     Ok((out.columns, out.rows))
+}
+
+/// A statement's columns and rows, and what it scanned.
+type StatementOutput = (Vec<Column>, Vec<Vec<Value>>, Option<ScanStats>);
+
+/// `ALTER SESSION SET` and `UNSET`: every change is checked before any is
+/// made. Describing checks the names and is then refused, as on Snowflake
+/// (recorded, #255).
+fn alter_session(s: &mut Session, change: SessionChange, mode: Mode) -> SfResult<StatementOutput> {
+    let changes: Vec<(String, Option<SessionValue>)> = match change {
+        SessionChange::Set(set) => set.into_iter().map(|(n, v)| (n, Some(v))).collect(),
+        SessionChange::Unset(names) => names.into_iter().map(|n| (n, None)).collect(),
+    };
+    parameters::check_unique(changes.iter().map(|(name, _)| name.as_str()))?;
+    // Every name is checked, and every variable read, before any value is.
+    let mut read = Vec::with_capacity(changes.len());
+    for (name, value) in changes {
+        let param = parameters::session_parameter(&name)?;
+        let literal = match value {
+            None | Some(SessionValue::Default) => None,
+            Some(SessionValue::Literal(literal)) => Some(literal),
+            Some(SessionValue::Variable(_)) if mode == Mode::Describe => None,
+            Some(SessionValue::Variable(variable)) => {
+                Some(variable_literal(&s.variables, &variable, &name)?)
+            }
+        };
+        read.push((param, literal));
+    }
+    if mode == Mode::Describe {
+        return Err(SfError::new(
+            "000007",
+            "0A000",
+            "Statement provided can not be prepared.",
+        ));
+    }
+    for (name, value) in parameters::session_changes(read)? {
+        match value {
+            Some(value) => s.parameters.insert(name.to_string(), value),
+            None => s.parameters.remove(name),
+        };
+    }
+    let out = catalog_exec::Output::status("Statement executed successfully.");
+    Ok((out.columns, out.rows, None))
+}
+
+/// The literal a session variable stands for as the value of `parameter`.
+fn variable_literal(
+    variables: &variables::Variables,
+    variable: &str,
+    parameter: &str,
+) -> SfResult<Literal> {
+    let Some(v) = variables.get(variable) else {
+        // Snowflake gives no position here.
+        return Err(SfError::new(
+            "002211",
+            "02000",
+            format!(
+                "SQL compilation error: error line -1 at position -1\nSession variable '${variable}' does not exist"
+            ),
+        ));
+    };
+    let kind = match v.value {
+        Value::Null => {
+            return Err(SfError::new(
+                "001110",
+                "42601",
+                format!(
+                    "SQL compilation error:\nUnsupported type NULL for parameter {parameter} specified with session variable"
+                ),
+            ));
+        }
+        Value::Text(_) => LiteralKind::Text,
+        Value::Boolean(_) => LiteralKind::Boolean,
+        Value::Number { .. } => LiteralKind::Number,
+        _ => {
+            return Err(SfError::not_supported(
+                "ALTER SESSION SET from a variable of this type",
+            ));
+        }
+    };
+    let text = variables::text(&v.value).unwrap_or_default();
+    Ok(Literal {
+        kind,
+        value: text.clone(),
+        written: text,
+    })
 }
 
 fn context_value(s: &Session, f: ContextFunction) -> Value {
@@ -3628,8 +3721,6 @@ mod tests {
             );
             texts(&out, "d")
         };
-        // Only login can set a parameter for now (`ALTER SESSION SET` is not
-        // supported), so each value is a login of its own.
         assert_eq!(week(&login(vec![])), ["2024-05-13"]);
         for (n, want) in [
             ("0", "2024-05-13"),
@@ -3644,6 +3735,362 @@ mod tests {
             let token = login(vec![("WEEK_START".into(), n.into())]);
             assert_eq!(week(&token), [want], "WEEK_START {n}");
         }
+    }
+
+    fn failure(svc: &Service, token: &str, sql: &str) -> (String, String, String) {
+        let e = svc.execute(token, sql).unwrap_err().error;
+        (e.code.clone(), e.sqlstate.clone(), e.message)
+    }
+
+    /// `key`'s value and level as `SHOW PARAMETERS` reports them.
+    fn parameter(svc: &Service, token: &str, key: &str) -> (String, String) {
+        let out = run(
+            svc,
+            token,
+            &format!("show parameters like '{key}' in session"),
+        );
+        (
+            texts(&out, "value").remove(0),
+            texts(&out, "level").remove(0),
+        )
+    }
+
+    fn set_to(value: &str) -> (String, String) {
+        (value.to_string(), "SESSION".to_string())
+    }
+
+    /// Recorded on Snowflake (#255).
+    #[test]
+    fn alter_session_sets_and_unsets_parameters() {
+        let svc = service();
+        let token = login(&svc).session_token;
+        let out = run(
+            &svc,
+            &token,
+            "ALTER SESSION SET timezone = 'Asia/Tokyo' Week_Start = 007, query_tag == abc;",
+        );
+        assert_eq!(out.kind, StatementKind::AlterSession);
+        assert_eq!(texts(&out, "status"), ["Statement executed successfully."]);
+        assert_eq!(out.time_zone, "Asia/Tokyo");
+        assert_eq!(parameter(&svc, &token, "TIMEZONE"), set_to("Asia/Tokyo"));
+        assert_eq!(parameter(&svc, &token, "WEEK_START"), set_to("7"));
+        assert_eq!(parameter(&svc, &token, "QUERY_TAG"), set_to("ABC"));
+
+        let out = run(&svc, &token, "alter session unset timezone, week_start");
+        assert_eq!(out.kind, StatementKind::AlterSession);
+        assert_eq!(out.time_zone, "America/Los_Angeles");
+        let default = ("0".to_string(), String::new());
+        assert_eq!(parameter(&svc, &token, "WEEK_START"), default);
+        assert_eq!(parameter(&svc, &token, "QUERY_TAG"), set_to("ABC"));
+        for sql in [
+            "alter session set query_tag = null",
+            "alter session set query_tag = Default",
+            "alter session unset query_tag",
+        ] {
+            run(&svc, &token, "alter session set query_tag = 'x'");
+            run(&svc, &token, sql);
+            assert_eq!(parameter(&svc, &token, "QUERY_TAG").1, "", "{sql}");
+        }
+        // Another session sees none of it.
+        let other = login(&svc).session_token;
+        run(&svc, &token, "alter session set query_tag = 'x'");
+        assert_eq!(parameter(&svc, &other, "QUERY_TAG").1, "");
+    }
+
+    #[test]
+    fn alter_session_reads_values_as_snowflake_does() {
+        let svc = service();
+        let token = login(&svc).session_token;
+        for (value, key, want) in [
+            ("query_tag = 'it''s'", "QUERY_TAG", "it's"),
+            ("query_tag = 'a\\\\b'", "QUERY_TAG", "a\\b"),
+            ("query_tag = \"a\"\"b\"", "QUERY_TAG", "a\"b"),
+            ("query_tag = $$x y$$", "QUERY_TAG", "x y"),
+            ("query_tag = \"AbC\"", "QUERY_TAG", "AbC"),
+            ("query_tag = Ab.cD", "QUERY_TAG", "Ab.cD"),
+            ("query_tag = \"Ab\".cD", "QUERY_TAG", "\"Ab\".cD"),
+            ("query_tag = ?", "QUERY_TAG", "?"),
+            ("query_tag = ''", "QUERY_TAG", ""),
+            ("timezone = utc", "TIMEZONE", "UTC"),
+            ("autocommit = fAlSe", "AUTOCOMMIT", "false"),
+            ("lock_timeout = - 5", "LOCK_TIMEOUT", "-5"),
+            (
+                "statement_timeout_in_seconds = 0",
+                "STATEMENT_TIMEOUT_IN_SECONDS",
+                "0",
+            ),
+            // Two spellings are not a duplicate; the later value counts.
+            ("Week_Start = 1 WEEK_START = 2", "WEEK_START", "2"),
+        ] {
+            run(&svc, &token, &format!("alter session set {value}"));
+            assert_eq!(parameter(&svc, &token, key), set_to(want), "{value}");
+        }
+    }
+
+    #[test]
+    fn alter_session_reads_session_variables() {
+        let svc = service();
+        let token = login(&svc).session_token;
+        for sql in [
+            "set zone = 'Asia/Tokyo'",
+            "set n = 3",
+            "set b = false",
+            "set s = '7'",
+            "set d = 1.5",
+            "set nn = null",
+            "alter session set timezone = $zone week_start = $N autocommit = $b",
+        ] {
+            run(&svc, &token, sql);
+        }
+        assert_eq!(parameter(&svc, &token, "TIMEZONE"), set_to("Asia/Tokyo"));
+        assert_eq!(parameter(&svc, &token, "WEEK_START"), set_to("3"));
+        assert_eq!(parameter(&svc, &token, "AUTOCOMMIT"), set_to("false"));
+        let invalid = |v: &str, key: &str| {
+            (
+                "001008".to_string(),
+                "22023".to_string(),
+                format!("SQL compilation error:\ninvalid value [{v}] for parameter '{key}'"),
+            )
+        };
+        for (value, v, key) in [
+            ("week_start = $s", "7", "WEEK_START"),
+            ("week_start = $d", "1.5", "WEEK_START"),
+            ("query_tag = $n", "3", "QUERY_TAG"),
+            ("query_tag = $b", "FALSE", "QUERY_TAG"),
+        ] {
+            let sql = format!("alter session set {value}");
+            assert_eq!(failure(&svc, &token, &sql), invalid(v, key), "{sql}");
+        }
+        assert_eq!(
+            failure(&svc, &token, "alter session set Query_Tag = $nn"),
+            (
+                "001110".into(),
+                "42601".into(),
+                "SQL compilation error:\nUnsupported type NULL for parameter Query_Tag specified with session variable".into()
+            )
+        );
+        assert_eq!(
+            failure(&svc, &token, "alter session set query_tag = $gone, nope = 1"),
+            (
+                "002211".into(),
+                "02000".into(),
+                "SQL compilation error: error line -1 at position -1\nSession variable '$GONE' does not exist".into()
+            )
+        );
+        // The name is checked before the variable is read.
+        assert_eq!(
+            failure(&svc, &token, "alter session set nope = $gone").0,
+            "001006"
+        );
+    }
+
+    #[test]
+    fn a_failed_alter_session_changes_nothing() {
+        let svc = service();
+        let token = login(&svc).session_token;
+        run(&svc, &token, "alter session set query_tag = 'kept'");
+        let value = |v: &str, key: &str| {
+            (
+                "001008",
+                format!("SQL compilation error:\ninvalid value [{v}] for parameter '{key}'"),
+            )
+        };
+        let unknown = |name: &str| {
+            (
+                "001006",
+                format!("SQL compilation error:\ninvalid parameter '{name}'"),
+            )
+        };
+        let session = (
+            "001009",
+            "SQL compilation error:\ncannot set parameter 'NETWORK_POLICY' at 'SESSION'"
+                .to_string(),
+        );
+        let duplicate = |name: &str| {
+            (
+                "001424",
+                format!("SQL compilation error:\nduplicate property '{name}';"),
+            )
+        };
+        let timeout = (
+            "001817",
+            "SQL compilation error: \nparameter value out of range: 604,801. Must be between 0 and 604,800.".to_string(),
+        );
+        for (change, (code, message)) in [
+            ("set week_start = 8", value("8", "WEEK_START")),
+            ("set week_start = 1000", value("1,000", "WEEK_START")),
+            ("set week_start = -1", value("-1", "WEEK_START")),
+            ("set week_start = '3'", value("'3'", "WEEK_START")),
+            ("set week_start = \"3\"", value("\"3\"", "WEEK_START")),
+            ("set week_start = Abc", value("Abc", "WEEK_START")),
+            ("set week_start = 2.0", value("2.0", "WEEK_START")),
+            ("set week_start = 'it''s'", value("'it''s'", "WEEK_START")),
+            ("set autocommit = 'it\\'s'", value("'it\\'s'", "AUTOCOMMIT")),
+            ("set autocommit = $$it's$$", value("$$it's$$", "AUTOCOMMIT")),
+            (
+                "set week_start = \"a\"\"b\"",
+                value("\"a\"\"b\"", "WEEK_START"),
+            ),
+            ("set timezone = 'it''s'", value("it's", "TIMEZONE")),
+            ("set week_start = 1e0", value("1e0", "WEEK_START")),
+            ("set week_start = true", value("true", "WEEK_START")),
+            ("set week_start = ?", value("?", "WEEK_START")),
+            ("set autocommit = 1", value("1", "AUTOCOMMIT")),
+            ("set autocommit = 'false'", value("'false'", "AUTOCOMMIT")),
+            ("set query_tag = 007", value("007", "QUERY_TAG")),
+            ("set query_tag = TRUE", value("TRUE", "QUERY_TAG")),
+            ("set timezone = 'utc'", value("utc", "TIMEZONE")),
+            ("set statement_timeout_in_seconds = 604801", timeout),
+            ("set nope = 1", unknown("nope")),
+            ("set \"QUERY_TAG\" = 'q'", unknown("\"QUERY_TAG\"")),
+            (
+                "set max_concurrency_level = 4",
+                unknown("MAX_CONCURRENCY_LEVEL"),
+            ),
+            (
+                "set prevent_unload_to_internal_stages = true",
+                unknown("PREVENT_UNLOAD_TO_INTERNAL_STAGES"),
+            ),
+            ("set network_policy = 'x'", session.clone()),
+            ("set network_policy = null", session.clone()),
+            ("set network_policy = 1", value("1", "NETWORK_POLICY")),
+            ("unset network_policy", session.clone()),
+            ("unset query_tag, nope", unknown("nope")),
+            ("unset query_tag, query_tag", duplicate("query_tag")),
+            // Several failures: duplicates, then names, then types, then
+            // scope, then the parameters' own rules by name.
+            (
+                "set query_tag = 'a' query_tag = 'b' nope = 1",
+                duplicate("query_tag"),
+            ),
+            ("set week_start = 'a' nope = 1", unknown("nope")),
+            (
+                "set network_policy = 'x', week_start = 'abc'",
+                value("'abc'", "WEEK_START"),
+            ),
+            ("set week_start = 8, network_policy = 'x'", session.clone()),
+            ("set week_start = 8, timezone = 'x'", value("x", "TIMEZONE")),
+            (
+                "set query_tag = 'new', week_start = 8",
+                value("8", "WEEK_START"),
+            ),
+        ] {
+            let sql = format!("alter session {change}");
+            let got = failure(&svc, &token, &sql);
+            assert_eq!((got.0.as_str(), got.2), (code, message), "{sql}");
+            assert_eq!(
+                parameter(&svc, &token, "QUERY_TAG"),
+                set_to("kept"),
+                "{sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn alter_session_syntax_errors_point_where_snowflake_does() {
+        let svc = service();
+        let token = login(&svc).session_token;
+        for (sql, position, found) in [
+            ("alter session", 13, "<EOF>"),
+            ("alter session foo", 14, "foo"),
+            ("alter session if exists set query_tag='x'", 14, "if"),
+            ("alter session set", 17, "<EOF>"),
+            ("alter session set query_tag", 27, "<EOF>"),
+            ("alter session set query_tag =", 29, "<EOF>"),
+            ("alter session set query_tag 'x'", 28, "'x'"),
+            ("alter session set query_tag = 'x' junk", 38, "<EOF>"),
+            ("alter session set query_tag = a b", 33, "<EOF>"),
+            ("alter session set (query_tag = 'x')", 18, "("),
+            ("alter session set = 1", 18, "="),
+            ("alter session set 'query_tag' = 'x'", 18, "'query_tag'"),
+            ("alter session set s.timezone = 'UTC'", 19, "."),
+            ("alter session set query_tag = 'd',", 34, "<EOF>"),
+            ("alter session set , query_tag = 'd'", 18, ","),
+            ("alter session set query_tag = 'd',, week_start=1", 34, ","),
+            ("alter session set week_start = +3", 31, "+"),
+            ("alter session set week_start = 1 + 2", 33, "+"),
+            ("alter session set week_start = - -3", 33, "-"),
+            ("alter session set autocommit = on", 31, "on"),
+            ("alter session set query_tag = select", 30, "select"),
+            ("alter session set query_tag = current_user()", 42, "("),
+            ("alter session unset", 19, "<EOF>"),
+            ("alter session unset query_tag = 1", 30, "="),
+            ("alter session unset (query_tag)", 20, "("),
+            ("alter session unset query_tag,", 30, "<EOF>"),
+            ("alter session unset query_tag week_start", 40, "<EOF>"),
+            // An `L` suffix is read as the next parameter's name.
+            ("alter session set lock_timeout = 3L", 35, "<EOF>"),
+            ("alter session set lock_timeout = -3L", 36, "<EOF>"),
+            ("alter session set lock_timeout = -3 L", 37, "<EOF>"),
+            (
+                "alter session set lock_timeout = 3L, week_start = 1",
+                35,
+                ",",
+            ),
+        ] {
+            let message = format!(
+                "SQL compilation error:\nsyntax error line 1 at position {position} unexpected '{found}'."
+            );
+            assert_eq!(
+                failure(&svc, &token, sql),
+                ("001003".into(), "42000".into(), message),
+                "{sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn describing_alter_session_is_refused_and_changes_nothing() {
+        let svc = service();
+        let token = login(&svc).session_token;
+        let describe = |sql: &str| {
+            let e = svc
+                .describe(&token, sql, &BTreeMap::new())
+                .unwrap_err()
+                .error;
+            (e.code.clone(), e.message)
+        };
+        for sql in [
+            "alter session set week_start = 9",
+            "alter session unset week_start",
+        ] {
+            assert_eq!(
+                describe(sql),
+                (
+                    "000007".into(),
+                    "Statement provided can not be prepared.".into()
+                )
+            );
+        }
+        assert_eq!(describe("alter session set nope = 1").0, "001006");
+        assert_eq!(parameter(&svc, &token, "WEEK_START").1, "");
+    }
+
+    #[test]
+    fn alter_session_changes_what_later_statements_compute() {
+        // 2024-05-19 20:00 UTC: Sunday in Los Angeles, Monday in Tokyo.
+        let clock = VirtualClock::starting_at(Timestamp::from_micros(1_716_148_800_000_000));
+        let svc = Service::new(Arc::new(clock));
+        let token = login(&svc).session_token;
+        let now = || {
+            let out = run(
+                &svc,
+                &token,
+                "select current_date()::varchar as \"d\", \
+                 trunc(current_date(), 'week')::varchar as \"w\", \
+                 current_time()::varchar as \"t\"",
+            );
+            ["d", "w", "t"].map(|column| texts(&out, column).remove(0))
+        };
+        assert_eq!(now(), ["2024-05-19", "2024-05-13", "13:00:00"]);
+        run(&svc, &token, "alter session set week_start = 7");
+        assert_eq!(now(), ["2024-05-19", "2024-05-19", "13:00:00"]);
+        run(&svc, &token, "alter session set timezone = 'Asia/Tokyo'");
+        assert_eq!(now(), ["2024-05-20", "2024-05-19", "05:00:00"]);
+        run(&svc, &token, "alter session unset week_start");
+        assert_eq!(now(), ["2024-05-20", "2024-05-20", "05:00:00"]);
+        run(&svc, &token, "alter session unset timezone");
+        assert_eq!(now(), ["2024-05-19", "2024-05-13", "13:00:00"]);
     }
 
     #[test]
