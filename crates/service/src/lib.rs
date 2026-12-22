@@ -101,6 +101,13 @@ pub(crate) fn week_start(parameters: &BTreeMap<String, String>) -> u8 {
         .unwrap_or(0)
 }
 
+/// The effective `WEEK_OF_YEAR_POLICY`: 0 or 1, by default 0.
+pub(crate) fn week_of_year_policy(parameters: &BTreeMap<String, String>) -> u8 {
+    snowmock_catalog::parameters::effective(parameters, "WEEK_OF_YEAR_POLICY")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0)
+}
+
 /// Result of a successful login.
 #[derive(Debug, Clone)]
 pub struct LoginOutcome {
@@ -3734,6 +3741,112 @@ mod tests {
         ] {
             let token = login(vec![("WEEK_START".into(), n.into())]);
             assert_eq!(week(&token), [want], "WEEK_START {n}");
+        }
+    }
+
+    #[test]
+    fn week_functions_follow_the_session_week_parameters() {
+        // Recorded on Snowflake (#255): 2024-12-31 is a Tuesday.
+        let svc = service();
+        let token = login(&svc).session_token;
+        let read = |want: [&str; 4]| {
+            let out = run(
+                &svc,
+                &token,
+                "select dayofweek(d)::varchar, week(d)::varchar, yearofweek(d)::varchar, \
+                 date_trunc(week, d)::varchar from (select to_date('2024-12-31') as d, 1 as week)",
+            );
+            assert_eq!(
+                out.columns
+                    .iter()
+                    .map(|c| c.name.as_str())
+                    .collect::<Vec<_>>(),
+                [
+                    "DAYOFWEEK(D)::VARCHAR",
+                    "WEEK(D)::VARCHAR",
+                    "YEAROFWEEK(D)::VARCHAR",
+                    "DATE_TRUNC(WEEK, D)::VARCHAR",
+                ]
+            );
+            assert_eq!(out.rows, [want.map(|w| Value::Text(w.into())).to_vec()]);
+        };
+        read(["2", "1", "2025", "2024-12-30"]);
+        run(
+            &svc,
+            &token,
+            "alter session set week_start = 2, week_of_year_policy = 1",
+        );
+        read(["1", "54", "2024", "2024-12-31"]);
+        run(
+            &svc,
+            &token,
+            "alter session unset week_start, week_of_year_policy",
+        );
+        read(["2", "1", "2025", "2024-12-30"]);
+        // A column name and a comparison over the functions.
+        let out = run(
+            &svc,
+            &token,
+            "select date_trunc('Month', d) from (select to_date('2024-12-31') as d) \
+             where week(d) = 1",
+        );
+        assert_eq!(out.columns[0].name, "DATE_TRUNC('MONTH', D)");
+        for (sql, code) in [
+            ("select dayofweek('2024-12-31')", "002016"),
+            ("select date_trunc(bogus, to_date('2024-12-31'))", "002151"),
+            ("select week()", "000938"),
+        ] {
+            assert_eq!(failure(&svc, &token, sql).0, code, "{sql}");
+        }
+    }
+
+    /// Recorded on Snowflake (#255): any column, qualified or not and also
+    /// one of an outer query, names the part by its last name.
+    #[test]
+    fn date_trunc_reads_the_part_from_a_column_name() {
+        let svc = service();
+        let token = login(&svc).session_token;
+        let w = "with w as (select to_date('2024-01-01') as d, 1 as week) ";
+        let x = "from (select to_date('2024-12-31') as d2) as x";
+        for sql in [
+            format!("{w}select (select max(date_trunc(week, x.d2))::varchar {x}) as \"r\" from w"),
+            format!(
+                "{w}select (select max(date_trunc(w.week, x.d2))::varchar {x}) as \"r\" from w"
+            ),
+            format!(
+                "{w}select '2024-12-30' as \"r\" from w where exists \
+                 (select 1 {x} where date_trunc(week, x.d2) = to_date('2024-12-30'))"
+            ),
+            format!(
+                "select date_trunc(t.week, x.d2)::varchar as \"r\" {x}, (select 1 as week) as t"
+            ),
+            format!("select date_trunc(t.week, x.d2)::varchar as \"r\" {x}, (select 1 as a) as t"),
+            format!("select date_trunc(zz.week, x.d2)::varchar as \"r\" {x}"),
+            format!("select date_trunc(a.b.week, x.d2)::varchar as \"r\" {x}"),
+        ] {
+            let out = run(&svc, &token, &sql);
+            assert_eq!(texts(&out, "r"), ["2024-12-30"], "{sql}");
+        }
+        // With the arguments swapped the value's name is taken as the part.
+        for (sql, code) in [
+            (
+                "select date_trunc(d, week) from (select to_date('2024-05-17') as d)",
+                "000904",
+            ),
+            (
+                "select date_trunc(d, week) from (select to_date('2024-05-17') as d, 1 as week)",
+                "002016",
+            ),
+            (
+                "select date_trunc(x, week) from (select to_date('2024-05-17') as x, 1 as week)",
+                "002151",
+            ),
+            (
+                "select date_trunc(t.bogus, to_date('2024-05-17')) from (select 1 as bogus) as t",
+                "002151",
+            ),
+        ] {
+            assert_eq!(failure(&svc, &token, sql).0, code, "{sql}");
         }
     }
 

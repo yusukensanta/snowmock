@@ -1,0 +1,668 @@
+//! `DAYOFWEEK`, `WEEK`/`WEEKOFYEAR`, `YEAROFWEEK` and their ISO forms, over a
+//! `DATE`, `TIMESTAMP_NTZ` or `TIMESTAMP_LTZ` (by its date in the session
+//! zone). Recorded on Snowflake 2026-12-23 for `WEEK_START` 0 to 7 with
+//! `WEEK_OF_YEAR_POLICY` 0 and 1 (#255):
+//!
+//! - A week starts on the day `WEEK_START` names (1 Monday to 7 Sunday); 0,
+//!   the default, starts it on Monday.
+//! - `DAYOFWEEK` is 1 on the week's first day and up to 7. With `WEEK_START`
+//!   0 it is instead 0 for Sunday to 6 for Saturday.
+//! - With `WEEK_OF_YEAR_POLICY` 0 a week belongs to the year of its fourth
+//!   day, as ISO 8601 does, and `WEEK` counts from that year's first such
+//!   week. With 1 a week is cut at New Year: `YEAROFWEEK` is the date's own
+//!   year and week 1 is the one holding January 1, so `WEEK` reaches 54.
+//! - The `ISO` forms are those with Monday weeks and policy 0, whatever the
+//!   session says.
+//! - The results are `NUMBER(2,0)`, and `NUMBER(4,0)` for the year. An
+//!   untyped `NULL` gives a `NULL` `VARCHAR`; a `TIME` fails with `001008`
+//!   and any other type with `002016`, both compile errors.
+//! - Snowflake has no `DAYOFWEEK_ISO` or `WEEK_ISO` function: those are part
+//!   names of `DATE_PART` only.
+
+use std::sync::Arc;
+
+use arrow::array::timezone::Tz;
+use arrow::array::{Array, ArrayRef, AsArray, Decimal128Array};
+use arrow::datatypes::{DataType, Date32Type, Field, FieldRef, TimeUnit, TimestampNanosecondType};
+use datafusion::common::{DFSchema, ScalarValue, internal_err};
+use datafusion::error::{DataFusionError, Result};
+use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawScalarExpr};
+use datafusion::logical_expr::{
+    ColumnarValue, Expr, ExprSchemable, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF,
+    ScalarUDFImpl, Signature, TypeSignature, Volatility,
+};
+use snowmock_core::SfError;
+
+use crate::date_trunc::{Part, civil_from_days, cut_day, days_from_civil, local};
+
+const DAY: i64 = 86_400_000_000_000;
+
+/// What a function reads off a date.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Measure {
+    DayOfWeek,
+    Week,
+    YearOfWeek,
+}
+
+/// Each function's name, what it reads and whether it is an ISO form.
+const FUNCTIONS: [(&str, Measure, bool); 7] = [
+    ("dayofweek", Measure::DayOfWeek, false),
+    ("week", Measure::Week, false),
+    ("weekofyear", Measure::Week, false),
+    ("yearofweek", Measure::YearOfWeek, false),
+    ("dayofweekiso", Measure::DayOfWeek, true),
+    ("weekiso", Measure::Week, true),
+    ("yearofweekiso", Measure::YearOfWeek, true),
+];
+
+/// The session's `WEEK_START` and `WEEK_OF_YEAR_POLICY`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct Calendar {
+    week_start: u8,
+    policy: u8,
+}
+
+/// What the ISO forms use whatever the session says.
+const ISO: Calendar = Calendar {
+    week_start: 1,
+    policy: 0,
+};
+
+impl Calendar {
+    /// `measure` of a day since the epoch.
+    fn read(self, days: i64, measure: Measure) -> i64 {
+        // 0 is Monday: 1970-01-01 was a Thursday.
+        let weekday = (days + 3).rem_euclid(7);
+        let first = cut_day(days, Part::Week, self.week_start);
+        if measure == Measure::DayOfWeek {
+            return if self.week_start == 0 {
+                (weekday + 1) % 7
+            } else {
+                days - first + 1
+            };
+        }
+        // The day whose year the week belongs to.
+        let anchor = if self.policy == 0 { first + 3 } else { days };
+        let (year, _, _) = civil_from_days(anchor);
+        if measure == Measure::YearOfWeek {
+            return year;
+        }
+        let new_year = days_from_civil(year, 1, 1);
+        if self.policy == 0 {
+            (anchor - new_year) / 7 + 1
+        } else {
+            (days - cut_day(new_year, Part::Week, self.week_start)) / 7 + 1
+        }
+    }
+}
+
+/// An [`SfError`] as the engine carries it to the client.
+pub(crate) fn sf(e: SfError) -> DataFusionError {
+    DataFusionError::External(Box::new(e))
+}
+
+/// A call of `function` with other than `expected` arguments.
+pub(crate) fn arity_error(function: &str, expected: usize, got: usize) -> DataFusionError {
+    let (code, message) = if got < expected {
+        (
+            "000938",
+            format!(
+                "not enough arguments for function [{function}], expected {expected}, got {got}"
+            ),
+        )
+    } else {
+        (
+            "000939",
+            format!("too many arguments for function [{function}] expected {expected}, got {got}"),
+        )
+    };
+    sf(SfError::new(
+        code,
+        "22023",
+        format!("SQL compilation error: error line 0 at position 0\n{message}"),
+    ))
+}
+
+/// An argument of a type `function` doesn't take. A `TIMESTAMP_TZ`, which
+/// Snowflake does take, is a feature snowmock lacks.
+pub(crate) fn type_error(function: &str, value: &Expr, schema: &DFSchema) -> DataFusionError {
+    match crate::iff::type_name(value, schema) {
+        Err(e) => e,
+        Ok(ty) if ty.starts_with("TIMESTAMP") => {
+            sf(SfError::not_supported(format!("{function} over {ty}")))
+        }
+        Ok(ty) => sf(SfError::new(
+            "002016",
+            "22000",
+            format!(
+                "SQL compilation error: Function {function} does not support {ty} argument type"
+            ),
+        )),
+    }
+}
+
+/// Checks the arguments of the week functions when the call is planned.
+#[derive(Debug)]
+pub(crate) struct Planner;
+
+impl ExprPlanner for Planner {
+    fn plan_scalar(
+        &self,
+        expr: RawScalarExpr,
+        schema: &DFSchema,
+    ) -> Result<PlannerResult<RawScalarExpr>> {
+        if !FUNCTIONS.iter().any(|f| f.0 == expr.func.name()) {
+            return Ok(PlannerResult::Original(expr));
+        }
+        let function = expr.func.name().to_ascii_uppercase();
+        let [value] = expr.args.as_slice() else {
+            return Err(arity_error(&function, 1, expr.args.len()));
+        };
+        match value.get_type(schema)? {
+            DataType::Null | DataType::Date32 | DataType::Timestamp(TimeUnit::Nanosecond, _) => {
+                Ok(PlannerResult::Original(expr))
+            }
+            DataType::Time64(_) => Err(sf(SfError::new(
+                "001008",
+                "22023",
+                format!(
+                    "SQL compilation error: invalid value [{function}] for parameter '{function} date/time part'"
+                ),
+            ))),
+            // `EXTRACT` is what Snowflake's message names.
+            _ => Err(type_error("EXTRACT", value, schema)),
+        }
+    }
+}
+
+/// The functions to register in an engine session whose zone is `time_zone`
+/// and whose week parameters are `week_start` and `policy`.
+pub(crate) fn functions(time_zone: &str, week_start: u8, policy: u8) -> Vec<ScalarUDF> {
+    FUNCTIONS
+        .into_iter()
+        .map(|(name, measure, iso)| {
+            ScalarUDF::from(WeekFunction {
+                name,
+                measure,
+                calendar: if iso {
+                    ISO
+                } else {
+                    Calendar { week_start, policy }
+                },
+                signature: Signature::one_of(
+                    vec![TypeSignature::Nullary, TypeSignature::VariadicAny],
+                    Volatility::Immutable,
+                ),
+                time_zone: time_zone.to_string(),
+            })
+        })
+        .collect()
+}
+
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct WeekFunction {
+    name: &'static str,
+    measure: Measure,
+    calendar: Calendar,
+    signature: Signature,
+    time_zone: String,
+}
+
+impl WeekFunction {
+    fn precision(&self) -> u8 {
+        if self.measure == Measure::YearOfWeek {
+            4
+        } else {
+            2
+        }
+    }
+}
+
+impl ScalarUDFImpl for WeekFunction {
+    fn name(&self) -> &'static str {
+        self.name
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        internal_err!("return_field_from_args is used instead")
+    }
+
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
+        let [input] = args.arg_fields else {
+            return internal_err!("{} takes one argument", self.name);
+        };
+        let (ty, nullable) = match input.data_type() {
+            DataType::Null => (DataType::Utf8, true),
+            _ => (
+                DataType::Decimal128(self.precision(), 0),
+                input.is_nullable(),
+            ),
+        };
+        Ok(Arc::new(Field::new(self.name, ty, nullable)))
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let [value] = args.args.as_slice() else {
+            return internal_err!("{} takes one argument", self.name);
+        };
+        if value.data_type() == DataType::Null {
+            return Ok(ColumnarValue::Scalar(ScalarValue::Utf8(None)));
+        }
+        let array = value.to_array(args.number_rows)?;
+        let read = |days: i64| i128::from(self.calendar.read(days, self.measure));
+        let out: Decimal128Array = match array.data_type() {
+            DataType::Date32 => array
+                .as_primitive::<Date32Type>()
+                .unary(|v| read(i64::from(v))),
+            DataType::Timestamp(TimeUnit::Nanosecond, zone) => {
+                let tz: Option<Tz> = zone
+                    .as_ref()
+                    .map(|_| {
+                        self.time_zone
+                            .parse()
+                            .map_err(|e| DataFusionError::Internal(format!("{e}")))
+                    })
+                    .transpose()?;
+                array
+                    .as_primitive::<TimestampNanosecondType>()
+                    .try_unary(|v| {
+                        let wall = local(v, tz.as_ref()).ok_or_else(|| {
+                            DataFusionError::Internal(format!("no local time for {v}"))
+                        })?;
+                        let day = i64::try_from(wall.div_euclid(i128::from(DAY)))
+                            .map_err(|e| DataFusionError::Internal(format!("day of {v}: {e}")))?;
+                        Ok::<_, DataFusionError>(read(day))
+                    })?
+            }
+            other => return internal_err!("{} takes a date or timestamp, not {other}", self.name),
+        };
+        let out: ArrayRef = Arc::new(out.with_precision_and_scale(self.precision(), 0)?);
+        Ok(match value {
+            ColumnarValue::Scalar(_) => {
+                ColumnarValue::Scalar(ScalarValue::try_from_array(out.as_ref(), 0)?)
+            }
+            ColumnarValue::Array(_) => ColumnarValue::Array(out),
+        })
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use snowmock_core::{SfType, Value};
+
+    fn time(week_start: u8, week_of_year_policy: u8) -> crate::StatementTime {
+        crate::StatementTime {
+            start: snowmock_core::Timestamp::from_micros(1_709_296_496_789_012),
+            time_zone: "America/Los_Angeles".into(),
+            week_start,
+            week_of_year_policy,
+        }
+    }
+
+    fn engine() -> crate::Engine {
+        crate::Engine::new(snowmock_storage::PartitionStore::in_memory())
+    }
+
+    /// The first row of `sql` as text, and the column types.
+    fn row(sql: &str, t: crate::StatementTime) -> (Vec<String>, Vec<(SfType, bool)>) {
+        let engine = engine();
+        let res = engine.query(sql, vec![], t.clone()).unwrap();
+        assert_eq!(
+            engine.describe(sql, vec![], t).unwrap(),
+            res.columns,
+            "{sql}"
+        );
+        let row = res.rows[0].iter().map(|v| match v {
+            Value::Null => "NULL".to_string(),
+            Value::Text(s) => s.clone(),
+            Value::Number { unscaled, .. } => unscaled.to_string(),
+            other => format!("{other:?}"),
+        });
+        (
+            row.collect(),
+            res.columns.iter().map(|c| (c.ty, c.nullable)).collect(),
+        )
+    }
+
+    fn error(sql: &str) -> (String, String, String) {
+        let e = engine().query(sql, vec![], time(0, 0)).unwrap_err();
+        (e.code, e.sqlstate, e.message)
+    }
+
+    const DATES: [&str; 4] = ["2021-01-01", "2023-12-31", "2024-12-31", "2026-01-01"];
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn the_session_parameters_number_days_and_weeks() {
+        // Recorded on Snowflake (#255). Per date: DAYOFWEEK / WEEK /
+        // YEAROFWEEK / the month and day DATE_TRUNC to the week gives.
+        for (week_start, policy, want) in [
+            (
+                0,
+                0,
+                "5/53/2020/12-28 0/52/2023/12-25 2/1/2025/12-30 4/1/2026/12-29",
+            ),
+            (
+                0,
+                1,
+                "5/1/2021/12-28 0/53/2023/12-25 2/53/2024/12-30 4/1/2026/12-29",
+            ),
+            (
+                1,
+                0,
+                "5/53/2020/12-28 7/52/2023/12-25 2/1/2025/12-30 4/1/2026/12-29",
+            ),
+            (
+                1,
+                1,
+                "5/1/2021/12-28 7/53/2023/12-25 2/53/2024/12-30 4/1/2026/12-29",
+            ),
+            (
+                2,
+                0,
+                "4/1/2021/12-29 6/52/2023/12-26 1/1/2025/12-31 3/1/2026/12-30",
+            ),
+            (
+                2,
+                1,
+                "4/1/2021/12-29 6/53/2023/12-26 1/54/2024/12-31 3/1/2026/12-30",
+            ),
+            (
+                3,
+                0,
+                "3/1/2021/12-30 5/52/2023/12-27 7/52/2024/12-25 2/1/2026/12-31",
+            ),
+            (
+                3,
+                1,
+                "3/1/2021/12-30 5/53/2023/12-27 7/53/2024/12-25 2/1/2026/12-31",
+            ),
+            (
+                4,
+                0,
+                "2/1/2021/12-31 4/53/2023/12-28 6/52/2024/12-26 1/1/2026/01-01",
+            ),
+            (
+                4,
+                1,
+                "2/1/2021/12-31 4/53/2023/12-28 6/53/2024/12-26 1/1/2026/01-01",
+            ),
+            (
+                5,
+                0,
+                "1/1/2021/01-01 3/1/2024/12-29 5/53/2024/12-27 7/52/2025/12-26",
+            ),
+            (
+                5,
+                1,
+                "1/1/2021/01-01 3/53/2023/12-29 5/53/2024/12-27 7/1/2026/12-26",
+            ),
+            (
+                6,
+                0,
+                "7/52/2020/12-26 2/1/2024/12-30 4/53/2024/12-28 6/52/2025/12-27",
+            ),
+            (
+                6,
+                1,
+                "7/1/2021/12-26 2/53/2023/12-30 4/53/2024/12-28 6/1/2026/12-27",
+            ),
+            (
+                7,
+                0,
+                "6/53/2020/12-27 1/1/2024/12-31 3/1/2025/12-29 5/53/2025/12-28",
+            ),
+            (
+                7,
+                1,
+                "6/1/2021/12-27 1/53/2023/12-31 3/53/2024/12-29 5/1/2026/12-28",
+            ),
+        ] {
+            let got: Vec<String> = DATES
+                .iter()
+                .map(|d| {
+                    let d = format!("CAST('{d}' AS DATE)");
+                    let sql = format!(
+                        "SELECT dayofweek({d}), week({d}), yearofweek({d}), \
+                         date_trunc('week', {d})::VARCHAR AS \"T\", weekofyear({d}), trunc({d}, 'week')::VARCHAR AS \"U\""
+                    );
+                    let (r, _) = row(&sql, time(week_start, policy));
+                    assert_eq!(r[4], r[1], "WEEKOFYEAR is WEEK");
+                    assert_eq!(r[5], r[3], "TRUNC is DATE_TRUNC");
+                    format!("{}/{}/{}/{}", r[0], r[1], r[2], &r[3][5..])
+                })
+                .collect();
+            assert_eq!(
+                got.join(" "),
+                want,
+                "WEEK_START {week_start}, WEEK_OF_YEAR_POLICY {policy}"
+            );
+        }
+    }
+
+    #[test]
+    fn iso_forms_ignore_both_parameters() {
+        for (week_start, policy) in [(0, 0), (7, 1), (3, 1)] {
+            let got: Vec<String> = DATES
+                .iter()
+                .map(|d| {
+                    let d = format!("CAST('{d}' AS DATE)");
+                    let sql = format!("SELECT dayofweekiso({d}), weekiso({d}), yearofweekiso({d})");
+                    row(&sql, time(week_start, policy)).0.join("/")
+                })
+                .collect();
+            assert_eq!(got.join(" "), "5/53/2020 7/52/2023 2/1/2025 4/1/2026");
+        }
+    }
+
+    #[test]
+    fn result_types_follow_the_argument() {
+        let ntz = "CAST('2024-01-01 23:00:00' AS TIMESTAMP)";
+        // 05:00 UTC on New Year's Day is still 2023 in Los Angeles.
+        let ltz = "snowmock_timestamp_scale(CAST('2024-01-01 05:00:00' AS TIMESTAMP), 9, true)";
+        let small = SfType::Number {
+            precision: 2,
+            scale: 0,
+        };
+        let year = SfType::Number {
+            precision: 4,
+            scale: 0,
+        };
+        let sql = format!(
+            "SELECT dayofweek({ntz}), yearofweek({ntz}), dayofweek({ltz}), yearofweek({ltz}), week({ltz})"
+        );
+        let (values, types) = row(&sql, time(0, 0));
+        assert_eq!(values, ["1", "2024", "0", "2023", "52"]);
+        assert_eq!(
+            types,
+            [
+                (small, false),
+                (year, false),
+                (small, false),
+                (year, false),
+                (small, false)
+            ]
+        );
+        let (values, types) = row(
+            r#"SELECT week("D"), date_trunc('week', "D")::VARCHAR FROM (VALUES (CAST('2024-05-17' AS DATE)), (NULL)) AS t("D")"#,
+            time(0, 0),
+        );
+        assert_eq!(values, ["20", "2024-05-13"]);
+        assert!(types.iter().all(|t| t.1), "{types:?}");
+        assert_eq!(
+            row(r#"SELECT dayofweek(NULL) AS "A", date_trunc('week', NULL) AS "B", date_trunc(NULL, CAST('2024-05-17' AS DATE)) AS "C""#, time(0, 0)).0,
+            ["NULL", "NULL", "NULL"]
+        );
+    }
+
+    #[test]
+    fn date_trunc_takes_trunc_parts_in_any_spelling() {
+        let d = "CAST('2024-05-17' AS DATE)";
+        for part in [r#""MM""#, r#""MONTH""#, r#""mon""#, "'Month'", "'mons'"] {
+            let got = row(
+                &format!("SELECT date_trunc({part}, {d})::VARCHAR"),
+                time(0, 0),
+            );
+            assert_eq!(got.0, ["2024-05-01"], "{part}");
+        }
+        let ts = "CAST('2024-05-17 13:14:15.123456789' AS TIMESTAMP)";
+        let (values, types) = row(
+            &format!(
+                "SELECT date_trunc('hour', {ts})::VARCHAR, date_trunc(\"WEEK\", {ts}), \
+                 date_trunc('hour', {d}), date_trunc('second', CAST('13:14:15.5' AS TIME))"
+            ),
+            time(0, 0),
+        );
+        assert_eq!(values[0], "2024-05-17T13:00:00");
+        assert_eq!(
+            types,
+            [
+                (types[0].0, false),
+                (SfType::TimestampNtz { scale: 9 }, false),
+                (SfType::Date, false),
+                (SfType::Time { scale: 9 }, false),
+            ]
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn bad_calls_fail_as_on_snowflake() {
+        let d = "CAST('2024-05-17' AS DATE)";
+        let t = "CAST('13:14:15' AS TIME)";
+        for (expr, code, state, message) in [
+            (
+                "dayofweek()".to_string(),
+                "000938",
+                "22023",
+                "not enough arguments for function [DAYOFWEEK], expected 1, got 0",
+            ),
+            (
+                format!("week({d}, 1)"),
+                "000939",
+                "22023",
+                "too many arguments for function [WEEK] expected 1, got 2",
+            ),
+            (
+                "weekofyear('2024-01-01')".to_string(),
+                "002016",
+                "22000",
+                "Function EXTRACT does not support VARCHAR(10) argument type",
+            ),
+            (
+                "yearofweek(5)".to_string(),
+                "002016",
+                "22000",
+                "Function EXTRACT does not support NUMBER(1,0) argument type",
+            ),
+            (
+                "dayofweekiso(TRUE)".to_string(),
+                "002016",
+                "22000",
+                "Function EXTRACT does not support BOOLEAN argument type",
+            ),
+            (
+                format!("weekiso({t})"),
+                "001008",
+                "22023",
+                "invalid value [WEEKISO] for parameter 'WEEKISO date/time part'",
+            ),
+            (
+                "date_trunc('week')".to_string(),
+                "000938",
+                "22023",
+                "not enough arguments for function [DATE_TRUNC], expected 2, got 1",
+            ),
+            (
+                format!("date_trunc('week', {d}, 1)"),
+                "000939",
+                "22023",
+                "too many arguments for function [DATE_TRUNC] expected 2, got 3",
+            ),
+            (
+                format!("date_trunc('bogus', {d})"),
+                "002151",
+                "22023",
+                "['bogus'] is not a valid date/time component for function DATE_TRUNC.",
+            ),
+            (
+                format!("date_trunc(\"BOGUS\", {d})"),
+                "002151",
+                "22023",
+                "['BOGUS'] is not a valid date/time component for function DATE_TRUNC.",
+            ),
+            (
+                "date_trunc('bogus', 'abc')".to_string(),
+                "002151",
+                "22023",
+                "['bogus']",
+            ),
+            (
+                format!("date_trunc({d}, 'week')"),
+                "002150",
+                "42601",
+                "for function DATE_TRUNC needs to be an identifier or a string literal.",
+            ),
+            (
+                format!("date_trunc(1, {d})"),
+                "002150",
+                "42601",
+                "for function DATE_TRUNC",
+            ),
+            (
+                "date_trunc('week', '2024-05-17')".to_string(),
+                "002016",
+                "22000",
+                "Function DATE_TRUNC does not support VARCHAR(10) argument type",
+            ),
+            (
+                format!("date_trunc('day', {t})"),
+                "002152",
+                "22023",
+                "[DAY] is not a valid date/time component for function DATE_TRUNC and type TIME.",
+            ),
+        ] {
+            // A compile error, so no row is needed to raise it.
+            let got = error(&format!("SELECT {expr} WHERE FALSE"));
+            assert_eq!(
+                (got.0.as_str(), got.1.as_str()),
+                (code, state),
+                "{expr}: {got:?}"
+            );
+            assert!(got.2.contains(message), "{expr}: {got:?}");
+        }
+    }
+
+    #[test]
+    fn the_first_instants_of_the_range_have_a_week() {
+        // In Los Angeles the wall clock of this instant is before the range.
+        let ltz = "snowmock_timestamp_scale(CAST('1677-09-21 00:12:44' AS TIMESTAMP), 9, true)";
+        let ntz = "CAST('1677-09-21 00:12:44' AS TIMESTAMP)";
+        let sql = format!("SELECT week({ltz}), dayofweek({ltz}), yearofweek({ltz}), week({ntz})");
+        assert_eq!(row(&sql, time(0, 0)).0, ["38", "1", "1677", "38"]);
+    }
+
+    #[test]
+    fn timestamp_tz_is_not_supported_yet() {
+        let tz = "snowmock_timestamp_tz(CAST('2024-05-17 13:00:00' AS TIMESTAMP), 9, false)";
+        for expr in [format!("week({tz})"), format!("date_trunc('day', {tz})")] {
+            let got = error(&format!("SELECT {expr}"));
+            assert_eq!(got.0, "SNOWMOCK-0001", "{expr}: {got:?}");
+            assert!(got.2.contains("over TIMESTAMP_TZ"), "{expr}: {got:?}");
+        }
+    }
+
+    #[test]
+    fn names_snowflake_has_no_function_for_are_unknown() {
+        for name in ["dayofweek_iso", "week_iso", "datetrunc"] {
+            let got = error(&format!("SELECT {name}(CAST('2024-05-17' AS DATE))"));
+            assert_eq!(got.0, "002140", "{name}: {got:?}");
+        }
+    }
+}

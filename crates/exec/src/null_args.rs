@@ -62,7 +62,7 @@ fn lowered(field: FieldRef, arg_fields: &[FieldRef]) -> FieldRef {
 /// Functions that give NULL for a timestamp outside the calendar's range
 /// (the engine reads it with `unary_opt`). Their result is NOT NULL over
 /// NOT NULL arguments, so NULL there would break the declared field.
-const CAN_FAIL_TO_NULL: &[&str] = &["date_part", "date_bin", "date_trunc"];
+const CAN_FAIL_TO_NULL: &[&str] = &["date_part", "date_bin"];
 
 fn has_null(v: &ColumnarValue) -> bool {
     match v {

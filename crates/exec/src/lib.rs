@@ -40,6 +40,7 @@ mod text_lengths;
 mod time_scale;
 mod timestamp_scale;
 mod timestamp_tz;
+mod week;
 mod widen;
 mod widths;
 
@@ -141,8 +142,12 @@ pub struct StatementTime {
     /// the wall-clock time there.
     pub time_zone: String,
     /// The session's `WEEK_START`: 0 and 1 start a week on Monday, 2 to 7 on
-    /// Tuesday to Sunday. `TRUNC(..., 'WEEK')` reads it.
+    /// Tuesday to Sunday. `TRUNC` and `DATE_TRUNC` to `WEEK`, `DAYOFWEEK`,
+    /// `WEEK` and `YEAROFWEEK` read it.
     pub week_start: u8,
+    /// The session's `WEEK_OF_YEAR_POLICY`, 0 or 1. `WEEK` and `YEAROFWEEK`
+    /// read it.
+    pub week_of_year_policy: u8,
 }
 
 impl From<Timestamp> for StatementTime {
@@ -152,6 +157,7 @@ impl From<Timestamp> for StatementTime {
             start,
             time_zone: "UTC".into(),
             week_start: 0,
+            week_of_year_policy: 0,
         }
     }
 }
@@ -408,6 +414,7 @@ fn context(
         .with_config(config)
         .with_expr_planners(vec![
             Arc::new(date_trunc::Planner::new(&time.time_zone, time.week_start)),
+            Arc::new(week::Planner),
             Arc::new(int_args::Planner::new()),
             Arc::new(null_args::Planner::new()),
             Arc::new(number_funcs::Planner::new()),
@@ -444,6 +451,11 @@ fn context(
             timestamp_tz::function(),
         ])
         .chain(branches::functions())
+        .chain(week::functions(
+            &time.time_zone,
+            time.week_start,
+            time.week_of_year_policy,
+        ))
     {
         ctx.register_udf(f);
     }
@@ -455,6 +467,10 @@ fn context(
             .clone()
             .with_aliases(["truncate"]),
     );
+    // The engine's own `DATE_TRUNC` (and `datetrunc`) goes: it ignores
+    // `WEEK_START` and gives other types than Snowflake's.
+    ctx.deregister_udf("date_trunc");
+    ctx.register_udf(date_trunc::date_trunc_function());
     strict_nulls::wrap_all(&ctx);
     null_args::wrap_all(&ctx);
     for t in tables {
@@ -2258,6 +2274,7 @@ mod tests {
             start,
             time_zone: zone.into(),
             week_start: 0,
+            week_of_year_policy: 0,
         }
     }
 

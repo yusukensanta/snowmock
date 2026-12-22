@@ -1,4 +1,5 @@
-//! `TRUNC(<date or timestamp or time>, <part>)` and its alias `TRUNCATE`.
+//! `TRUNC(<date or timestamp or time>, <part>)`, its alias `TRUNCATE` and
+//! `DATE_TRUNC(<part>, <date or timestamp or time>)`.
 //!
 //! The engine's `trunc` takes only numbers. [`Planner`] turns a call whose
 //! first argument is a `DATE`, `TIMESTAMP_*` or `TIME` into the engine
@@ -24,6 +25,12 @@
 //!   second `01:30` of a clock-change night truncated to the hour is `01:00`
 //!   of the first pass.
 //!
+//! `DATE_TRUNC` gives the same values (recorded 2026-12-23, #255) with its
+//! arguments the other way round. It also takes the part as a bare or quoted
+//! word (`DATE_TRUNC(week, d)`), which wins over a column of that name; a
+//! qualified column gives its last name. A
+//! value that isn't a date, time or timestamp fails with `002016`, and an
+//! untyped `NULL` value gives a `NULL` `VARCHAR`.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -32,6 +39,7 @@ use arrow::array::timezone::Tz;
 use arrow::array::{Array, ArrayRef, AsArray};
 use arrow::datatypes::{
     DataType, Date32Type, Field, FieldRef, Time64NanosecondType, TimeUnit, TimestampNanosecondType,
+    TimestampSecondType,
 };
 use arrow::temporal_conversions::as_datetime_with_timezone;
 use datafusion::common::metadata::FieldMetadata;
@@ -41,13 +49,49 @@ use datafusion::logical_expr::expr::ScalarFunction;
 use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawScalarExpr};
 use datafusion::logical_expr::{
     ColumnarValue, Expr, ExprSchemable, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF,
-    ScalarUDFImpl, Signature, Volatility, lit,
+    ScalarUDFImpl, Signature, TypeSignature, Volatility, lit,
 };
 use snowmock_core::SfError;
 
 use crate::now::{NTZ_SCALE, SCALE};
+use crate::week::{arity_error, type_error};
 
 const NAME: &str = "snowmock_trunc_part";
+const DATE_TRUNC: &str = "date_trunc";
+
+/// `DATE_TRUNC` as the planner finds it, in place of the engine's own;
+/// [`Planner`] replaces every call.
+pub(crate) fn date_trunc_function() -> ScalarUDF {
+    ScalarUDF::from(DateTrunc {
+        signature: Signature::one_of(
+            vec![TypeSignature::Nullary, TypeSignature::VariadicAny],
+            Volatility::Immutable,
+        ),
+    })
+}
+
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct DateTrunc {
+    signature: Signature,
+}
+
+impl ScalarUDFImpl for DateTrunc {
+    fn name(&self) -> &'static str {
+        DATE_TRUNC
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        internal_err!("date_trunc is planned as {NAME}")
+    }
+
+    fn invoke_with_args(&self, _args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        internal_err!("date_trunc is planned as {NAME}")
+    }
+}
 
 /// A date or time part to cut to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -122,7 +166,7 @@ impl Part {
 const DAY: i64 = 86_400_000_000_000;
 
 /// Days since the epoch of a proleptic Gregorian date.
-fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+pub(crate) fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };
     let era = y.div_euclid(400);
     let yoe = y - era * 400;
@@ -132,7 +176,7 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
 }
 
 /// The `(year, month, day)` of a day since the epoch.
-fn civil_from_days(days: i64) -> (i64, i64, i64) {
+pub(crate) fn civil_from_days(days: i64) -> (i64, i64, i64) {
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z - era * 146_097;
@@ -148,7 +192,7 @@ fn civil_from_days(days: i64) -> (i64, i64, i64) {
 /// week; a part under a month leaves a day (a week is cut by weekday, and
 /// 1970-01-01 was a Thursday). `week_start` is the session's `WEEK_START`:
 /// 0 and 1 mean Monday, 2 to 7 the following days up to Sunday.
-fn cut_day(days: i64, part: Part, week_start: u8) -> i64 {
+pub(crate) fn cut_day(days: i64, part: Part, week_start: u8) -> i64 {
     let (y, m, _) = civil_from_days(days);
     match part {
         Part::Year => days_from_civil(y, 1, 1),
@@ -159,11 +203,17 @@ fn cut_day(days: i64, part: Part, week_start: u8) -> i64 {
     }
 }
 
+// Wall clocks are `i128` nanoseconds: at the ends of the `i64` range a zone's
+// wall clock, or a step on the way to the result, lies outside it.
+
 /// A wall-clock time (nanoseconds since the epoch, as if in UTC) cut to `part`.
-fn cut_wall(wall: i64, part: Part, week_start: u8) -> Option<i64> {
+fn cut_wall(wall: i128, part: Part, week_start: u8) -> Option<i128> {
     match part.step() {
-        None => cut_day(wall.div_euclid(DAY), part, week_start).checked_mul(DAY),
-        Some(step) => Some(wall.div_euclid(step) * step),
+        None => {
+            let days = i64::try_from(wall.div_euclid(i128::from(DAY))).ok()?;
+            Some(i128::from(cut_day(days, part, week_start)) * i128::from(DAY))
+        }
+        Some(step) => Some(wall.div_euclid(i128::from(step)) * i128::from(step)),
     }
 }
 
@@ -172,37 +222,43 @@ fn cut_days(days: i32, part: Part, week_start: u8) -> Option<i32> {
     i32::try_from(cut_day(i64::from(days), part, week_start)).ok()
 }
 
+/// How far the wall clock in `tz` is ahead of UTC at `instant`, in nanoseconds.
+fn offset(instant: i128, tz: Tz) -> Option<i128> {
+    // Offsets are whole seconds and change on one, and seconds cover any
+    // instant asked for here.
+    let secs = i64::try_from(instant.div_euclid(1_000_000_000)).ok()?;
+    let wall = as_datetime_with_timezone::<TimestampSecondType>(secs, tz)?.naive_local();
+    Some(i128::from(wall.and_utc().timestamp() - secs) * 1_000_000_000)
+}
+
 /// The wall-clock time of an instant, as nanoseconds since the epoch in `tz`
 /// (UTC for a `TIMESTAMP_NTZ`, whose value is its wall clock).
-fn local(ns: i64, tz: Option<&Tz>) -> Option<i64> {
-    let Some(tz) = tz else { return Some(ns) };
-    let wall = as_datetime_with_timezone::<TimestampNanosecondType>(ns, *tz)?.naive_local();
-    wall.and_utc()
-        .timestamp()
-        .checked_mul(1_000_000_000)?
-        .checked_add(i64::from(wall.and_utc().timestamp_subsec_nanos()))
+pub(crate) fn local(ns: i64, tz: Option<&Tz>) -> Option<i128> {
+    let ns = i128::from(ns);
+    match tz {
+        Some(tz) => Some(ns + offset(ns, *tz)?),
+        None => Some(ns),
+    }
 }
 
 /// The instant of a wall-clock time in `tz`, the earlier of two when the
 /// clock repeats it. A time the clock skips takes the offset before the gap.
-fn instant(wall: i64, tz: Option<&Tz>) -> Option<i64> {
-    let Some(tz) = tz else { return Some(wall) };
-    let offset = |t: i64| Some(local(t, Some(tz))? - t);
-    let before = offset(wall.checked_sub(DAY)?)?;
-    let after = offset(wall.checked_add(DAY)?)?;
+fn instant(wall: i128, tz: Option<&Tz>) -> Option<i128> {
+    let Some(&tz) = tz else { return Some(wall) };
+    let before = offset(wall - i128::from(DAY), tz)?;
+    let after = offset(wall + i128::from(DAY), tz)?;
     [before, after]
         .into_iter()
-        .filter_map(|o| {
-            let t = wall.checked_sub(o)?;
-            (offset(t)? == o).then_some(t)
-        })
+        .filter_map(|o| (offset(wall - o, tz)? == o).then_some(wall - o))
         .min()
-        .or_else(|| wall.checked_sub(before))
+        .or(Some(wall - before))
 }
 
-/// A timestamp (nanoseconds since the epoch) cut to `part` in `tz`.
+/// A timestamp (nanoseconds since the epoch) cut to `part` in `tz`; `None`
+/// when the result is outside the range of nanoseconds.
 fn cut_timestamp(ns: i64, part: Part, tz: Option<&Tz>, week_start: u8) -> Option<i64> {
-    instant(cut_wall(local(ns, tz)?, part, week_start)?, tz)
+    let wall = cut_wall(local(ns, tz)?, part, week_start)?;
+    i64::try_from(instant(wall, tz)?).ok()
 }
 
 /// A `TIME` (nanoseconds since midnight) cut to `part`, which is under a day.
@@ -240,6 +296,12 @@ fn compile_error(code: &str, message: &str) -> DataFusionError {
     )))
 }
 
+fn out_of_range() -> DataFusionError {
+    DataFusionError::External(Box::new(SfError::not_supported(
+        "a timestamp out of range after truncating",
+    )))
+}
+
 /// Plans `TRUNC` and `TRUNCATE` over dates, times and timestamps.
 #[derive(Debug)]
 pub(crate) struct Planner {
@@ -272,15 +334,19 @@ impl ExprPlanner for Planner {
         expr: RawScalarExpr,
         schema: &DFSchema,
     ) -> Result<PlannerResult<RawScalarExpr>> {
-        let [value, part] = expr.args.as_slice() else {
-            return Ok(PlannerResult::Original(expr));
+        let (function, value, part) = match (expr.func.name(), expr.args.as_slice()) {
+            ("trunc", [value, part]) => ("TRUNC", value, part),
+            (DATE_TRUNC, [part, value]) => ("DATE_TRUNC", value, part),
+            (DATE_TRUNC, args) => return Err(arity_error("DATE_TRUNC", 2, args.len())),
+            _ => return Ok(PlannerResult::Original(expr)),
         };
-        if expr.func.name() != "trunc" {
+        let date_trunc = function == "DATE_TRUNC";
+        let kind = value.get_type(schema).ok().as_ref().and_then(Kind::of);
+        // `TRUNC` of anything else is the numeric function.
+        if kind.is_none() && !date_trunc {
             return Ok(PlannerResult::Original(expr));
         }
-        let Some(kind) = value.get_type(schema).ok().as_ref().and_then(Kind::of) else {
-            return Ok(PlannerResult::Original(expr));
-        };
+        let null = || Ok(PlannerResult::Planned(lit(ScalarValue::Utf8(None))));
         let name = match part {
             Expr::Literal(
                 ScalarValue::Utf8(Some(s))
@@ -288,29 +354,38 @@ impl ExprPlanner for Planner {
                 | ScalarValue::Utf8View(Some(s)),
                 _,
             ) => s,
-            Expr::Literal(v, _) if v.is_null() => {
-                return Ok(PlannerResult::Planned(lit(ScalarValue::Utf8(None))));
+            Expr::Literal(v, _) if v.is_null() => return null(),
+            // `DATE_TRUNC` also takes the part as a bare word, which reaches
+            // the engine as a column of that name.
+            Expr::Column(column) | Expr::OuterReferenceColumn(_, column) if date_trunc => {
+                &column.name
             }
             other => {
                 return Err(compile_error(
                     "002150",
                     &format!(
-                        "Date/time component [{other} ]for function TRUNC needs to be an identifier or a string literal."
+                        "Date/time component [{other} ]for function {function} needs to be an identifier or a string literal."
                     ),
                 ));
             }
         };
+        if value.get_type(schema)? == DataType::Null {
+            return null();
+        }
         let Some(part) = Part::parse(name) else {
             return Err(compile_error(
                 "002151",
-                &format!("['{name}'] is not a valid date/time component for function TRUNC."),
+                &format!("['{name}'] is not a valid date/time component for function {function}."),
             ));
+        };
+        let Some(kind) = kind else {
+            return Err(type_error("DATE_TRUNC", value, schema));
         };
         if kind == Kind::Time && part.step().is_none_or(|s| s > 3_600_000_000_000) {
             return Err(compile_error(
                 "002152",
                 &format!(
-                    "[{}] is not a valid date/time component for function TRUNC and type TIME.",
+                    "[{}] is not a valid date/time component for function {function} and type TIME.",
                     name.to_ascii_uppercase()
                 ),
             ));
@@ -372,16 +447,22 @@ impl ScalarUDFImpl for TruncPart {
             return internal_err!("{NAME}: no part {part}");
         };
         let array = value.to_array(args.number_rows)?;
+        // A NULL is left out of these; a value whose cut can't be held fails
+        // rather than turning into NULL in a NOT NULL column.
         let out: ArrayRef = match array.data_type() {
             DataType::Date32 => Arc::new(
                 array
                     .as_primitive::<Date32Type>()
-                    .unary_opt::<_, Date32Type>(|v| cut_days(v, part, self.week_start)),
+                    .try_unary::<_, Date32Type, _>(|v| {
+                        cut_days(v, part, self.week_start).ok_or_else(out_of_range)
+                    })?,
             ),
             DataType::Time64(TimeUnit::Nanosecond) => Arc::new(
                 array
                     .as_primitive::<Time64NanosecondType>()
-                    .unary_opt::<_, Time64NanosecondType>(|v| cut_time(v, part)),
+                    .try_unary::<_, Time64NanosecondType, _>(|v| {
+                        cut_time(v, part).ok_or_else(out_of_range)
+                    })?,
             ),
             DataType::Timestamp(TimeUnit::Nanosecond, zone) => {
                 let tz: Option<Tz> = zone
@@ -394,9 +475,10 @@ impl ScalarUDFImpl for TruncPart {
                     .transpose()?;
                 let cut = array
                     .as_primitive::<TimestampNanosecondType>()
-                    .unary_opt::<_, TimestampNanosecondType>(|v| {
+                    .try_unary::<_, TimestampNanosecondType, _>(|v| {
                         cut_timestamp(v, part, tz.as_ref(), self.week_start)
-                    })
+                            .ok_or_else(out_of_range)
+                    })?
                     .with_timezone_opt(zone.clone());
                 Arc::new(cut)
             }
@@ -433,6 +515,7 @@ mod tests {
             start: T0,
             time_zone: zone.into(),
             week_start,
+            week_of_year_policy: 0,
         }
     }
 
@@ -620,6 +703,52 @@ mod tests {
         )
         .unwrap();
         assert_eq!(got.0, Value::TimestampNtz(nanos("1969-12-31 23:59:59")));
+    }
+
+    fn ltz_at(utc: &str) -> String {
+        format!("snowmock_timestamp_scale(CAST('{utc}' AS TIMESTAMP), 9, true)")
+    }
+
+    #[test]
+    fn a_result_past_the_range_fails_instead_of_being_null() {
+        // Snowflake gives 1677-01-01, which nanoseconds can't hold.
+        let ntz = "CAST('1677-10-01 00:00:00' AS TIMESTAMP)";
+        for expr in [
+            format!("date_trunc('year', {ntz})"),
+            format!("trunc({ntz}, 'year')"),
+            format!("truncate({ntz}, 'year')"),
+            format!("coalesce(date_trunc('year', {ntz}), {ntz})"),
+            format!("trunc({}, 'year')", ltz_at("1677-10-01 00:00:00")),
+        ] {
+            let err = run("UTC", &expr).unwrap_err();
+            assert_eq!(err.0, "SNOWMOCK-0001", "{expr}: {err:?}");
+            assert!(err.1.contains("out of range after truncating"), "{err:?}");
+        }
+        for expr in [
+            "date_trunc('year', CAST(NULL AS TIMESTAMP))",
+            "trunc(CAST(NULL AS TIMESTAMP), 'year')",
+        ] {
+            assert_eq!(run("UTC", expr).unwrap().0, Value::Null, "{expr}");
+        }
+    }
+
+    #[test]
+    fn ltz_at_the_ends_of_the_range_is_cut() {
+        for (zone, part, utc, want) in [
+            ("UTC", "hour", "2262-04-11 12:30:00", "2262-04-11 12:00:00"),
+            ("UTC", "hour", "1677-09-21 12:30:00", "1677-09-21 12:00:00"),
+            // The wall clock in Los Angeles is before the range, the
+            // instant isn't.
+            (
+                "America/Los_Angeles",
+                "second",
+                "1677-09-21 01:00:00.5",
+                "1677-09-21 01:00:00",
+            ),
+        ] {
+            let got = run(zone, &format!("date_trunc('{part}', {})", ltz_at(utc))).unwrap();
+            assert_eq!(got.0, Value::TimestampLtz(nanos(want)), "{zone} {utc}");
+        }
     }
 
     #[test]
