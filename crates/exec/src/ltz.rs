@@ -198,15 +198,22 @@ pub(crate) fn convert(array: &ArrayRef, to: &DataType, tz: Tz, safe: bool) -> Re
 fn zulu(array: &ArrayRef) -> Result<ArrayRef> {
     let options = CastOptions::default();
     let text = cast_with_options(array, &DataType::Utf8, &options)?;
+    let utc = zone("UTC")?;
     let out: StringArray = text
         .as_string::<i32>()
         .iter()
         .map(|v| {
             v.map(|v| match v.strip_suffix(" Z") {
-                Some(time) if time.ends_with(|c: char| c.is_ascii_digit()) => {
-                    Cow::Owned(format!("{time}Z"))
+                // Only where that makes it readable, so an error shows the
+                // text as it is.
+                Some(time) => {
+                    let joined = format!("{time}Z");
+                    match string_to_datetime(&utc, &joined) {
+                        Ok(_) => Cow::Owned(joined),
+                        Err(_) => Cow::Borrowed(v),
+                    }
                 }
-                _ => Cow::Borrowed(v),
+                None => Cow::Borrowed(v),
             })
         })
         .collect();
@@ -571,10 +578,13 @@ fn read_zulu(node: LogicalPlan, time_zone: &str) -> Result<Transformed<LogicalPl
     })
 }
 
-/// The engine turns a correlated subquery into a join only when its filter
-/// compares the subquery's columns themselves (or casts of them), so each value
-/// a filter converts is computed below it and compared as a column. `next`
-/// numbers the columns, named after `prefix`.
+/// The engine turns a correlated subquery over an aggregate into a join only
+/// when its filter compares columns or casts of them, so a side of an `=` that
+/// converts the subquery's values is computed below the filter and compared as a
+/// column. Only a whole side moves, never part of one: a `CASE`, `IFF` or
+/// `COALESCE` still decides which rows a conversion inside it reads. The
+/// filter's conditions on the subquery alone run first, as the guards of an
+/// `AND`. `next` numbers the columns, named after `prefix`.
 fn converted_below(
     node: LogicalPlan,
     prefix: &str,
@@ -583,46 +593,43 @@ fn converted_below(
     let LogicalPlan::Filter(filter) = &node else {
         return Ok(Transformed::no(node));
     };
-    if !filter.predicate.contains_outer() {
-        return Ok(Transformed::no(node));
-    }
-    let mut converted = Vec::new();
-    let conjuncts = split_conjunction_owned(filter.predicate.clone())
+    let (mut outer, own): (Vec<_>, Vec<_>) = split_conjunction_owned(filter.predicate.clone())
         .into_iter()
-        .map(|conjunct| {
-            if !conjunct.contains_outer() {
-                return Ok(conjunct);
+        .partition(Expr::contains_outer);
+    let mut converted = Vec::new();
+    for conjunct in &mut outer {
+        let Expr::BinaryExpr(equals) = conjunct else {
+            continue;
+        };
+        if equals.op != Operator::Eq {
+            continue;
+        }
+        for side in [&mut equals.left, &mut equals.right] {
+            if side.contains_outer() || side.column_refs().is_empty() || !converts(side)? {
+                continue;
             }
-            conjunct
-                .transform_down(|e| {
-                    if e.contains_outer() || e.column_refs().is_empty() || !converts(&e)? {
-                        return Ok(Transformed::no(e));
-                    }
-                    let name = format!("{prefix}_{next}");
-                    *next += 1;
-                    converted.push(e.alias(&name));
-                    Ok(Transformed::new(
-                        Expr::Column(Column::new_unqualified(name)),
-                        true,
-                        TreeNodeRecursion::Jump,
-                    ))
-                })
-                .map(|t| t.data)
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let Some(predicate) = conjunction(conjuncts).filter(|_| !converted.is_empty()) else {
+            let name = format!("{prefix}_{next}");
+            *next += 1;
+            let column = Expr::Column(Column::new_unqualified(&name));
+            converted.push(std::mem::replace(side.as_mut(), column).alias(name));
+        }
+    }
+    let Some(predicate) = conjunction(outer).filter(|_| !converted.is_empty()) else {
         return Ok(Transformed::no(node));
     };
-    let columns: Vec<Expr> = filter
-        .input
+    let input = match conjunction(own) {
+        Some(own) => Arc::new(LogicalPlan::Filter(Filter::try_new(
+            own,
+            Arc::clone(&filter.input),
+        )?)),
+        None => Arc::clone(&filter.input),
+    };
+    let columns: Vec<Expr> = input
         .schema()
         .iter()
         .map(|(qualifier, f)| Expr::Column(Column::new(qualifier.cloned(), f.name())))
         .collect();
-    let below = Projection::try_new(
-        columns.iter().cloned().chain(converted).collect(),
-        Arc::clone(&filter.input),
-    )?;
+    let below = Projection::try_new(columns.iter().cloned().chain(converted).collect(), input)?;
     let filtered = Filter::try_new(predicate, Arc::new(LogicalPlan::Projection(below)))?;
     // The nodes above see the columns they did before.
     Projection::try_new(columns, Arc::new(LogicalPlan::Filter(filtered)))

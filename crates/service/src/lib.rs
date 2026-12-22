@@ -5399,6 +5399,10 @@ mod tests {
         // Snowflake reads no offset in a TIME.
         let failed = failure(&svc, &token, "select v::time from v where v is not null");
         assert_eq!(failed.0, "100108");
+        run(&svc, &token, "create table u (v varchar)");
+        run(&svc, &token, "insert into u values ('2024-05-18 Z')");
+        let failed = failure(&svc, &token, "select v::date from u");
+        assert_eq!(failed.2, "Date '2024-05-18 Z' is not recognized");
     }
 
     #[test]
@@ -5431,6 +5435,55 @@ mod tests {
             strings(&svc, &token, "select l::varchar from z"),
             text_row(&["1970-01-01 09:00:05.000 +0900"])
         );
+    }
+
+    #[test]
+    fn a_guard_in_a_correlated_filter_still_guards_a_conversion() {
+        for zone in ["UTC", "Asia/Tokyo"] {
+            let (svc, token) = temporal(zone);
+            for sql in [
+                "create table bad (id int, k varchar, s varchar)",
+                "insert into bad values (1, 'd', '2024-05-18'), (2, 'x', 'abc'), \
+                 (3, 'd', null), (4, 'x', 'zzz')",
+                "create table x (id int, d date, l timestamp_ltz)",
+                "insert into x values (1, '2024-05-18', '2024-05-18'), \
+                 (2, '2024-05-17', '2024-05-17'), (3, null, null)",
+            ] {
+                run(&svc, &token, sql);
+            }
+            // What the filter keeps of `bad` is only the text that parses.
+            for filter in [
+                "case when y.k = 'd' then y.s::date = x.d else false end",
+                "iff(y.k = 'd', y.s::date = x.d, false)",
+                "case when y.k = 'd' then y.s::date <= x.d else false end",
+                "case when x.id > 1 then false when y.k = 'd' then x.d = y.s::date else false end",
+                "case when y.k = 'd' then y.s = x.l else false end",
+                "y.k = 'd' and y.s::date = x.d",
+                "y.s = x.l and y.k = 'd'",
+                "iff(y.k = 'd', y.s::date, null) = x.d",
+                "case when y.k = 'd' then y.s::date end = x.d",
+            ] {
+                for (not, want) in [("", &["1"][..]), ("not", &["2", "3"][..])] {
+                    let sql = format!(
+                        "select id::varchar from x where id {not} in \
+                         (select y.id from bad y where {filter}) order by id"
+                    );
+                    let want: Vec<_> = want.iter().map(|w| vec![Some(w.to_string())]).collect();
+                    assert_eq!(strings(&svc, &token, &sql), want, "{zone}: {sql}");
+                }
+            }
+            for filter in [
+                "y.k = 'd' and y.s::date = x.d",
+                "y.s = x.l and y.k = 'd'",
+                "iff(y.k = 'd', y.s::date, null) = x.d",
+            ] {
+                let sql = format!(
+                    "select (select count(*) from bad y where {filter})::varchar from x order by id"
+                );
+                let want = ["1", "0", "0"].map(|w| vec![Some(w.to_string())]);
+                assert_eq!(strings(&svc, &token, &sql), want, "{zone}: {sql}");
+            }
+        }
     }
 
     #[test]
