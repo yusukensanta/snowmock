@@ -5475,7 +5475,7 @@ mod tests {
             for filter in [
                 "y.k = 'd' and y.s::date = x.d",
                 "y.s = x.l and y.k = 'd'",
-                "iff(y.k = 'd', y.s::date, null) = x.d",
+                "iff(y.k = 'd', y.s, null) = x.l",
             ] {
                 let sql = format!(
                     "select (select count(*) from bad y where {filter})::varchar from x order by id"
@@ -5531,6 +5531,97 @@ mod tests {
             // `DATE` against the column: the same instant only at midnight.
             let sql = "select id, (select count(*) from c b where b.d = a.l) c from c a";
             assert_eq!(rows(&svc, &token, sql), 2, "{zone}");
+        }
+    }
+
+    #[test]
+    fn correlated_filters_that_simplify_to_an_equality_run() {
+        for zone in ["UTC", "Asia/Tokyo"] {
+            let (svc, token) = temporal(zone);
+            for sql in [
+                "create table g0 (id int, k varchar, s varchar)",
+                "insert into g0 values (1, 'd', '2024-05-18'), (1, 'd', '2024-05-18'), \
+                 (2, 'x', '2024-05-17'), (3, 'd', null), (4, null, '2024-05-17')",
+                "create table x0 (id int, d date)",
+                "insert into x0 values (1, '2024-05-18'), (2, '2024-05-17'), (3, null)",
+                "create table g1 (id int, k varchar, s varchar, l timestamp_ltz, \
+                 n timestamp_ntz, d date)",
+                "insert into g1 select id, k, s, s::timestamp_ltz, s::timestamp_ntz, s::date \
+                 from g0",
+                "create table x1 (id int, d date, l timestamp_ltz)",
+                "insert into x1 select id, d, d::timestamp_ltz from x0",
+            ] {
+                run(&svc, &token, sql);
+            }
+            // Text without a `TIMESTAMP_LTZ`, then each pair that has one.
+            for (y, x, g, outer) in [
+                ("y.s::date", "x.d", "g0", "x0"),
+                ("y.s::date", "x.d", "g1", "x1"),
+                ("y.l::date", "x.d", "g1", "x1"),
+                ("y.s", "x.l", "g1", "x1"),
+                ("y.n", "x.l", "g1", "x1"),
+                ("y.d", "x.l", "g1", "x1"),
+            ] {
+                let eq = format!("{y} = {x}");
+                for filter in [
+                    eq.clone(),
+                    format!("{y} in ({x})"),
+                    format!("{x} in ({y})"),
+                    format!("({eq} and y.k = 'd') or ({eq} and y.k = 'x')"),
+                    format!("{eq} or {eq}"),
+                    format!("{y} >= {x} and {y} <= {x}"),
+                    format!("{y} between {x} and {x}"),
+                    format!("not ({y} <> {x})"),
+                    format!("not not ({eq})"),
+                    format!("({eq}) = true"),
+                ] {
+                    // The row with a NULL `k` passes only where `k` is not read.
+                    let two = if filter.contains("y.k") { 1 } else { 2 };
+                    let max = [Some("1"), Some(if two == 1 { "2" } else { "4" }), None];
+                    let sql = format!(
+                        "select (select count(*) from {g} y where {filter})::varchar, \
+                         (select max(y.id) from {g} y where {filter})::varchar \
+                         from {outer} x order by x.id"
+                    );
+                    let got = strings(&svc, &token, &sql);
+                    let counts: Vec<_> = got.iter().map(|r| r[0].as_deref()).collect();
+                    let maxima: Vec<_> = got.iter().map(|r| r[1].as_deref()).collect();
+                    let two = two.to_string();
+                    assert_eq!(
+                        counts,
+                        [Some("2"), Some(two.as_str()), Some("0")],
+                        "{zone}: {sql}"
+                    );
+                    assert_eq!(maxima, max, "{zone}: {sql}");
+                    for (predicate, found) in [
+                        (
+                            format!("x.id <= (select max(y.id) from {g} y where {filter})"),
+                            2,
+                        ),
+                        (
+                            format!("x.id in (select max(y.id) from {g} y where {filter})"),
+                            if two == "1" { 2 } else { 1 },
+                        ),
+                        (
+                            format!(
+                                "exists (select y.k from {g} y where {filter} \
+                                 group by y.k having count(*) > 0)"
+                            ),
+                            2,
+                        ),
+                        (
+                            format!(
+                                "(select count(*) from (select distinct y.id from {g} y \
+                                 where {filter})) > 0"
+                            ),
+                            2,
+                        ),
+                    ] {
+                        let sql = format!("select 1 from {outer} x where {predicate}");
+                        assert_eq!(rows(&svc, &token, &sql), found, "{zone}: {sql}");
+                    }
+                }
+            }
         }
     }
 

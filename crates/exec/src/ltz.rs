@@ -22,6 +22,8 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
+use async_trait::async_trait;
+
 use arrow::array::timezone::Tz;
 use arrow::array::{
     Array, ArrayRef, AsArray, Date32Array, StringArray, Time64NanosecondArray,
@@ -30,12 +32,15 @@ use arrow::array::{
 use arrow::compute::kernels::cast_utils::string_to_datetime;
 use arrow::compute::{CastOptions, cast_with_options};
 use arrow::datatypes::{DataType, Field, FieldRef, TimeUnit, TimestampNanosecondType};
+use datafusion::catalog::Session;
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{Column, DFSchema, ScalarValue, internal_err};
 use datafusion::error::{DataFusionError, Result};
+use datafusion::execution::context::QueryPlanner;
 use datafusion::logical_expr::expr::{Case, Cast, ScalarFunction};
 use datafusion::logical_expr::expr_rewriter::NamePreserver;
+use datafusion::logical_expr::simplify::SimplifyContext;
 use datafusion::logical_expr::utils::{conjunction, split_conjunction_owned};
 use datafusion::logical_expr::{
     ColumnarValue, Expr, ExprSchemable, Filter, LogicalPlan, Operator, Projection, ReturnFieldArgs,
@@ -44,6 +49,9 @@ use datafusion::logical_expr::{
 };
 use datafusion::optimizer::AnalyzerRule;
 use datafusion::optimizer::analyzer::type_coercion::TypeCoercion;
+use datafusion::optimizer::simplify_expressions::ExprSimplifier;
+use datafusion::physical_plan::ExecutionPlan;
+use datafusion::physical_planner::{DefaultPhysicalPlanner, PhysicalPlanner};
 use snowmock_core::SfError;
 
 use crate::date_trunc::{civil_from_days, instant, local};
@@ -505,17 +513,23 @@ pub(crate) fn rewrite(
     if !rewritten.transformed && !promoted.transformed {
         return Ok(plan);
     }
+    // Here the text read from a `TIMESTAMP_LTZ` must be readable before the
+    // engine folds it into a literal.
+    let read = rewritten
+        .data
+        .transform_up_with_subqueries(|node| read_zulu(node, time_zone))?;
     let mut computed = 0;
-    let rewritten = rewritten.data.transform_up_with_subqueries(|node| {
-        converted_below(node, "__snowmock_ltz", &mut computed)
-    })?;
+    let rewritten = read
+        .data
+        .transform_up_with_subqueries(|node| converted_below(node, &mut computed))?;
     // Coercion rebuilds a `UNION`'s columns, so give them their widths again.
     crate::plan_widths::widest(rewritten.data)
 }
 
-/// Makes text read as a date or timestamp readable to the engine ([`zulu`]),
-/// wherever a cast does that. The engine adds its implied casts as it analyzes a
-/// plan, so this runs after those rules and sees them beside the written ones.
+/// Plans a statement with the text it reads as a date or timestamp made
+/// readable to the engine ([`zulu`]). The engine has optimized the plan by now,
+/// implied casts and all, so it simplifies and decorrelates a statement as it
+/// would without this: an earlier function call would hide the columns from it.
 #[derive(Debug)]
 pub(crate) struct ReadZulu {
     time_zone: String,
@@ -529,22 +543,19 @@ impl ReadZulu {
     }
 }
 
-impl AnalyzerRule for ReadZulu {
-    fn name(&self) -> &'static str {
-        "snowmock_read_zulu"
-    }
-
-    fn analyze(&self, plan: LogicalPlan, _: &ConfigOptions) -> Result<LogicalPlan> {
-        let read = plan.transform_up_with_subqueries(|node| read_zulu(node, &self.time_zone))?;
-        if !read.transformed {
-            return Ok(read.data);
-        }
-        let mut computed = 0;
-        read.data
-            .transform_up_with_subqueries(|node| {
-                converted_below(node, "__snowmock_text", &mut computed)
-            })
-            .map(|t| t.data)
+#[async_trait]
+impl QueryPlanner for ReadZulu {
+    async fn create_physical_plan(
+        &self,
+        plan: &LogicalPlan,
+        session: &dyn Session,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let read = plan
+            .clone()
+            .transform_up_with_subqueries(|node| read_zulu(node, &self.time_zone))?;
+        DefaultPhysicalPlanner::default()
+            .create_physical_plan(&read.data, session)
+            .await
     }
 }
 
@@ -552,7 +563,8 @@ impl AnalyzerRule for ReadZulu {
 fn read_zulu(node: LogicalPlan, time_zone: &str) -> Result<Transformed<LogicalPlan>> {
     let schema = input_schema(&node)?;
     let wrap = |arg: &mut Expr| -> Result<bool> {
-        if matches!(arg, Expr::Literal(..)) || !is_text(&arg.get_type(&schema)?) {
+        let read = matches!(arg, Expr::ScalarFunction(f) if f.func.name() == "snowmock_zulu");
+        if read || matches!(arg, Expr::Literal(..)) || !is_text(&arg.get_type(&schema)?) {
             return Ok(false);
         }
         let value = std::mem::take(arg);
@@ -581,19 +593,23 @@ fn read_zulu(node: LogicalPlan, time_zone: &str) -> Result<Transformed<LogicalPl
 /// The engine turns a correlated subquery over an aggregate into a join only
 /// when its filter compares columns or casts of them, so a side of an `=` that
 /// converts the subquery's values is computed below the filter and compared as a
-/// column. Only a whole side moves, never part of one: a `CASE`, `IFF` or
-/// `COALESCE` still decides which rows a conversion inside it reads. The
-/// filter's conditions on the subquery alone run first, as the guards of an
-/// `AND`. `next` numbers the columns, named after `prefix`.
-fn converted_below(
-    node: LogicalPlan,
-    prefix: &str,
-    next: &mut usize,
-) -> Result<Transformed<LogicalPlan>> {
+/// column. The engine's simplifier runs first, so that what it can reduce to
+/// such an `=` is one. Only a whole side moves, never part of one: a `CASE`,
+/// `IFF`, `OR` or `COALESCE` still decides which rows a conversion inside it
+/// reads. The filter's conditions on the subquery alone run first, as the guards
+/// of an `AND`. `next` numbers the columns.
+fn converted_below(node: LogicalPlan, next: &mut usize) -> Result<Transformed<LogicalPlan>> {
     let LogicalPlan::Filter(filter) = &node else {
         return Ok(Transformed::no(node));
     };
-    let (mut outer, own): (Vec<_>, Vec<_>) = split_conjunction_owned(filter.predicate.clone())
+    if !filter.predicate.contains_outer() || !converts(&filter.predicate)? {
+        return Ok(Transformed::no(node));
+    }
+    let context = SimplifyContext::builder()
+        .with_schema(Arc::clone(filter.input.schema()))
+        .build();
+    let predicate = ExprSimplifier::new(context).simplify(filter.predicate.clone())?;
+    let (mut outer, own): (Vec<_>, Vec<_>) = split_conjunction_owned(predicate)
         .into_iter()
         .partition(Expr::contains_outer);
     let mut converted = Vec::new();
@@ -608,7 +624,7 @@ fn converted_below(
             if side.contains_outer() || side.column_refs().is_empty() || !converts(side)? {
                 continue;
             }
-            let name = format!("{prefix}_{next}");
+            let name = format!("__snowmock_ltz_{next}");
             *next += 1;
             let column = Expr::Column(Column::new_unqualified(&name));
             converted.push(std::mem::replace(side.as_mut(), column).alias(name));

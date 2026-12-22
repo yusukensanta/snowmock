@@ -428,7 +428,7 @@ fn context(
             Arc::new(number_funcs::Planner::new()),
         ])
         .with_default_features()
-        .with_analyzer_rule(Arc::new(ltz::ReadZulu::new(&time.time_zone)))
+        .with_query_planner(Arc::new(ltz::ReadZulu::new(&time.time_zone)))
         .build();
     let mut ctx = SessionContext::new_with_state(state);
     // Column fills are planned with this state, statements with a copy.
@@ -898,6 +898,35 @@ fn shape(
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    /// Without a `TIMESTAMP_LTZ` the engine optimizes the statement as it
+    /// would alone: the functions that read text come only after that.
+    #[tokio::test]
+    async fn a_text_cast_in_a_correlated_filter_does_not_change_the_optimized_plan() {
+        let time = StatementTime::from(T0);
+        let ctx = context(
+            &PartitionStore::in_memory(),
+            &[],
+            &Arc::new(ScanCounter::default()),
+            &time,
+        )
+        .unwrap();
+        let sql = "select (select count(*) from (values ('2024-05-18')) y(s) \
+                   where y.s::date in (x.d)) from (select current_date d) x";
+        let plan = plan(&ctx, sql, "UTC", &[]).await.unwrap();
+        let plan = plan
+            .into_optimized_plan()
+            .unwrap()
+            .display_indent()
+            .to_string();
+        assert!(plan.contains("Left Join"), "{plan}");
+        assert!(
+            plan.contains("x.d = CAST(__scalar_sq_1.s AS Date32)"),
+            "{plan}"
+        );
+        assert!(!plan.contains("snowmock_zulu"), "{plan}");
+        assert!(!plan.contains("Subquery:"), "{plan}");
+    }
 
     #[test]
     fn abs_sign_ceil_floor_types_follow_snowflake() {
