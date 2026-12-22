@@ -20,6 +20,7 @@ mod branches;
 mod cast;
 mod concat;
 mod date_trunc;
+mod decimal_step;
 mod decode;
 mod iff;
 mod int_args;
@@ -1066,8 +1067,8 @@ mod tests {
 
     #[test]
     fn ceil_floor_of_a_string_or_float_with_a_scale_follow_snowflake() {
-        // Recorded on Snowflake 2026-12-21 (#264, #274): with a scale a string
-        // is a NUMBER typed as ROUND types it (a column is read as
+        // Recorded on Snowflake 2026-12-21 (#264, #274): with a scale (not a
+        // string or NULL) a string is a NUMBER typed as ROUND types it (a column is read as
         // NUMBER(18,5), a literal by its digits), and a FLOAT stays a FLOAT.
         let engine = Engine::new(PartitionStore::in_memory());
         let from = "from (select '155.55' s, cast(155.55 as double) f, cast(1 as int) k)";
@@ -1131,6 +1132,195 @@ mod tests {
             .query("select snowmock_ceil('abc', 1)", vec![], T0)
             .unwrap_err();
         assert_eq!(err.code, "100038", "{err:?}");
+    }
+
+    #[test]
+    fn ceil_floor_with_a_fractional_or_null_scale_follow_snowflake() {
+        // Recorded on Snowflake 2026-12-21 (#278): a fractional scale of a
+        // NUMBER or a string is rounded half away from zero (`1.5` is 2), a
+        // FLOAT scale (or a FLOAT input) is a real exponent (`ceil(1.55, 1.5ecast(0 as double))`
+        // is 50 / 10^1.5), a NULL scale gives NULL typed as the input.
+        let engine = Engine::new(PartitionStore::in_memory());
+        let from = "from (select '1.5' s, '-1' m, cast(1.55 as double) f, cast(null as int) n)";
+        for (expr, want) in [
+            ("snowmock_ceil(1.55, 1.5)", "NUMBER(18,2)"),
+            ("snowmock_ceil(155.55, -1.5)", "NUMBER(18,2)"),
+            ("snowmock_ceil(1.55, '1')", "NUMBER(18,2)"),
+            ("snowmock_ceil(1.55, s)", "NUMBER(18,2)"),
+            ("snowmock_ceil(5, 1.5)", "NUMBER(18,0)"),
+            ("snowmock_ceil(1.55, null)", "NUMBER(18,2)"),
+            ("snowmock_ceil(5, null)", "NUMBER(18,0)"),
+            ("snowmock_ceil(1.55, n)", "NUMBER(18,2)"),
+            ("snowmock_ceil(1.55, cast(null as double))", "FLOAT"),
+            ("snowmock_ceil(f, null)", "FLOAT"),
+            ("snowmock_ceil(f, 1.5)", "FLOAT"),
+            ("snowmock_ceil(f, '1.5')", "FLOAT"),
+            ("snowmock_ceil(1.55, cast(1.5 as double))", "FLOAT"),
+            ("snowmock_ceil(1.55, cast(1 as double))", "FLOAT"),
+            ("snowmock_ceil(5, cast(1.5 as double))", "FLOAT"),
+            ("snowmock_ceil('1.55', null)", "FLOAT"),
+            ("snowmock_ceil('1.55', cast(1.5 as double))", "FLOAT"),
+            ("snowmock_ceil('1.55', '1.5')", "FLOAT"),
+            ("snowmock_ceil(s, s)", "FLOAT"),
+            ("snowmock_ceil(cast(null as varchar), 1)", "NUMBER(18,0)"),
+        ] {
+            let cols = engine
+                .describe(&format!("select {expr} {from}"), vec![], T0)
+                .unwrap();
+            assert_eq!(cols[0].ty.to_string(), want, "select {expr}");
+        }
+    }
+
+    #[test]
+    fn ceil_floor_with_a_fractional_or_null_scale_values() {
+        // Recorded on Snowflake 2026-12-21 (#278).
+        let engine = Engine::new(PartitionStore::in_memory());
+        let from = "from (select '1.5' s, '-1' m, cast(1.55 as double) f, cast(null as int) n)";
+        let n = |unscaled, scale| Value::Number { unscaled, scale };
+        let res = engine
+            .query(
+                &format!(
+                    "select snowmock_ceil(1.55, 1.5), snowmock_ceil(1.55, 1.4), \
+                     snowmock_ceil(1.55, 0.5), snowmock_ceil(1.55, 0.4), \
+                     snowmock_ceil(1.55, -0.5), snowmock_ceil(1.55, -1.5), \
+                     snowmock_floor(155.55, -1.5), snowmock_floor(155.55, -0.5), \
+                     snowmock_ceil(1.55, '1'), snowmock_ceil(1.55, s), \
+                     snowmock_ceil(155.55, m), snowmock_floor(1.55, 1.5), \
+                     snowmock_ceil(5, 1.5) {from}"
+                ),
+                vec![],
+                T0,
+            )
+            .unwrap();
+        assert_eq!(
+            res.rows[0],
+            vec![
+                n(155, 2),
+                n(160, 2),
+                n(160, 2),
+                n(200, 2),
+                n(1000, 2),
+                n(10_000, 2),
+                n(10_000, 2),
+                n(15_000, 2),
+                n(160, 2),
+                n(155, 2),
+                n(16_000, 2),
+                n(155, 2),
+                n(5, 0),
+            ]
+        );
+        // NULL gives NULL; a string that is not a number fails 100038.
+        let res = engine
+            .query(
+                &format!(
+                    "select snowmock_ceil(1.55, null), snowmock_ceil(f, null), \
+                     snowmock_ceil('1.55', null), snowmock_ceil(1.55, n), \
+                     snowmock_ceil(cast(null as varchar), 1) {from}"
+                ),
+                vec![],
+                T0,
+            )
+            .unwrap();
+        assert_eq!(res.rows[0], vec![Value::Null; 5]);
+        let err = engine
+            .query("select snowmock_ceil(1.55, 'x')", vec![], T0)
+            .unwrap_err();
+        assert_eq!(err.code, "100038", "{err:?}");
+        // A FLOAT, or a FLOAT scale, takes the scale as a real exponent.
+        let res = engine
+            .query(
+                &format!(
+                    "select snowmock_ceil(1.55, cast(1.5 as double)), snowmock_ceil(f, 1.4), \
+                     snowmock_ceil(cast(155.55 as double), -1.5), snowmock_floor(cast(155.55 as double), -1.5), \
+                     snowmock_ceil(1.55, cast(1 as double)), snowmock_ceil(5, cast(1.5 as double)), \
+                     snowmock_ceil('1.55', '1.5'), snowmock_floor(f, '1.5') {from}"
+                ),
+                vec![],
+                T0,
+            )
+            .unwrap();
+        let want = [
+            1.581_138_830_084_189_8,
+            1.552_617_965_158_639_6,
+            158.113_883_008_418_98,
+            126.491_106_406_735_18,
+            1.6,
+            5.028_021_479_667_723,
+            1.581_138_830_084_189_8,
+            1.549_516_053_482_505_9,
+        ];
+        for (got, want) in res.rows[0].iter().zip(want) {
+            let Value::Float(got) = got else {
+                panic!("not a float: {got:?}")
+            };
+            assert!((got - want).abs() < 1e-12 * want.abs(), "{got} != {want}");
+        }
+    }
+
+    #[test]
+    fn ceil_floor_with_a_scale_from_a_column_are_exact() {
+        // Recorded on Snowflake 2026-12-21 (#278): no double is involved in the
+        // unit of the place or in cutting a NUMBER of many digits.
+        let engine = Engine::new(PartitionStore::in_memory());
+        let n = |unscaled, scale| Value::Number { unscaled, scale };
+        let res = engine
+            .query(
+                "select \
+                 snowmock_ceil(cast(123456789012345678901234567.55 as decimal(38,2)), k), \
+                 snowmock_floor(cast(-123456789012345678901234567.55 as decimal(38,2)), k), \
+                 snowmock_ceil(cast(0.1234567890123456789012345678901234567 as decimal(38,37)), \
+                               cast(30 as int)), \
+                 snowmock_ceil(cast(0.0000000000000000000000012 as decimal(38,30)), \
+                               cast(25 as int)), \
+                 snowmock_ceil(cast(0.0000000000000000000000012 as decimal(38,30)), \
+                               cast(24 as int)), \
+                 snowmock_ceil(cast(55 as decimal(38,0)), cast(-37 as int)), \
+                 snowmock_floor(cast(55 as decimal(38,0)), cast(-38 as int)) \
+                 from (select cast(1 as int) k)",
+                vec![],
+                T0,
+            )
+            .unwrap();
+        assert_eq!(
+            res.rows[0],
+            vec![
+                n(12_345_678_901_234_567_890_123_456_760, 2),
+                n(-12_345_678_901_234_567_890_123_456_760, 2),
+                n(1_234_567_890_123_456_789_012_345_678_910_000_000, 37),
+                n(1_200_000, 30),
+                n(2_000_000, 30),
+                n(10_i128.pow(37), 0),
+                n(0, 0),
+            ]
+        );
+        // A negative value with a fraction scale; a constant place past the
+        // digits is not planned.
+        let res = engine
+            .query(
+                "select snowmock_floor(-1.55, 0.5), snowmock_ceil(-1.55, 0.5)",
+                vec![],
+                T0,
+            )
+            .unwrap();
+        assert_eq!(res.rows[0], vec![n(-160, 2), n(-150, 2)]);
+        let err = engine
+            .query(
+                "select snowmock_ceil(cast(55 as decimal(38,0)), -38)",
+                vec![],
+                T0,
+            )
+            .unwrap_err();
+        assert_eq!(err.code, "SNOWMOCK-0001", "{err:?}");
+        // A place past the type's digits overflows as it does on Snowflake.
+        let err = engine
+            .query(
+                "select snowmock_ceil(cast(55 as decimal(38,0)), cast(-38 as int))",
+                vec![],
+                T0,
+            )
+            .unwrap_err();
+        assert_eq!(err.code, "100046", "{err:?}");
     }
 
     #[test]
@@ -1373,7 +1563,7 @@ mod tests {
         );
         // A scale the planner cannot use is an error, not a panic.
         for q in [
-            "select snowmock_ceil(1.234, 1.5)",
+            "select snowmock_ceil(1.234, true)",
             "select snowmock_floor(1.234, 99999999999999999999)",
         ] {
             let err = engine.query(q, vec![], T0).unwrap_err();
