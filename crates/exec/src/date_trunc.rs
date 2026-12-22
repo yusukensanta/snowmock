@@ -38,7 +38,8 @@ use std::sync::Arc;
 use arrow::array::timezone::Tz;
 use arrow::array::{Array, ArrayRef, AsArray};
 use arrow::datatypes::{
-    DataType, Date32Type, Field, FieldRef, Time64NanosecondType, TimeUnit, TimestampNanosecondType, TimestampSecondType,
+    DataType, Date32Type, Field, FieldRef, Time64NanosecondType, TimeUnit, TimestampNanosecondType,
+    TimestampSecondType,
 };
 use arrow::temporal_conversions::as_datetime_with_timezone;
 use datafusion::common::metadata::FieldMetadata;
@@ -222,11 +223,11 @@ fn cut_days(days: i32, part: Part, week_start: u8) -> Option<i32> {
 }
 
 /// How far the wall clock in `tz` is ahead of UTC at `instant`, in nanoseconds.
-fn offset(instant: i128, tz: &Tz) -> Option<i128> {
+fn offset(instant: i128, tz: Tz) -> Option<i128> {
     // Offsets are whole seconds and change on one, and seconds cover any
     // instant asked for here.
     let secs = i64::try_from(instant.div_euclid(1_000_000_000)).ok()?;
-    let wall = as_datetime_with_timezone::<TimestampSecondType>(secs, *tz)?.naive_local();
+    let wall = as_datetime_with_timezone::<TimestampSecondType>(secs, tz)?.naive_local();
     Some(i128::from(wall.and_utc().timestamp() - secs) * 1_000_000_000)
 }
 
@@ -235,7 +236,7 @@ fn offset(instant: i128, tz: &Tz) -> Option<i128> {
 pub(crate) fn local(ns: i64, tz: Option<&Tz>) -> Option<i128> {
     let ns = i128::from(ns);
     match tz {
-        Some(tz) => Some(ns + offset(ns, tz)?),
+        Some(tz) => Some(ns + offset(ns, *tz)?),
         None => Some(ns),
     }
 }
@@ -243,7 +244,7 @@ pub(crate) fn local(ns: i64, tz: Option<&Tz>) -> Option<i128> {
 /// The instant of a wall-clock time in `tz`, the earlier of two when the
 /// clock repeats it. A time the clock skips takes the offset before the gap.
 fn instant(wall: i128, tz: Option<&Tz>) -> Option<i128> {
-    let Some(tz) = tz else { return Some(wall) };
+    let Some(&tz) = tz else { return Some(wall) };
     let before = offset(wall - i128::from(DAY), tz)?;
     let after = offset(wall + i128::from(DAY), tz)?;
     [before, after]
