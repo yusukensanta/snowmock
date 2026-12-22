@@ -1563,7 +1563,7 @@
 - { id: 'fn.warehouse_metering_history', kind: function, name: 'WAREHOUSE_METERING_HISTORY', docs: 'https://docs.snowflake.com/en/sql-reference/functions/warehouse_metering_history', level: L0, crate: null }
 - { id: 'fn.width_bucket', kind: function, name: 'WIDTH_BUCKET', docs: 'https://docs.snowflake.com/en/sql-reference/functions/width_bucket', level: L0, crate: null }
 - { id: 'fn.xmlget', kind: function, name: 'XMLGET', docs: 'https://docs.snowflake.com/en/sql-reference/functions/xmlget', level: L0, crate: null }
-- { id: 'fn.year', kind: function, name: 'YEAR / DAY / WEEK / MONTH / QUARTER', docs: 'https://docs.snowflake.com/en/sql-reference/functions/year', level: L2, crate: snowmock-exec, internals_note: docs/internals/weeks.md }
+- { id: 'fn.year', kind: function, name: 'YEAR / DAY / WEEK / MONTH / QUARTER', docs: 'https://docs.snowflake.com/en/sql-reference/functions/year', level: L0, crate: null }
 - { id: 'fn.zeroifnull', kind: function, name: 'ZEROIFNULL', docs: 'https://docs.snowflake.com/en/sql-reference/functions/zeroifnull', level: L0, crate: null }
 - { id: 'fn.zipf', kind: function, name: 'ZIPF', docs: 'https://docs.snowflake.com/en/sql-reference/functions/zipf', level: L0, crate: null }
 - { id: 'sql.alter', kind: command, name: 'ALTER <object>', docs: 'https://docs.snowflake.com/en/sql-reference/sql/alter', level: L0, crate: null }

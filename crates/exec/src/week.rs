@@ -274,7 +274,10 @@ impl ScalarUDFImpl for WeekFunction {
                         let wall = local(v, tz.as_ref()).ok_or_else(|| {
                             DataFusionError::Internal(format!("no local time for {v}"))
                         })?;
-                        Ok::<_, DataFusionError>(read(wall.div_euclid(DAY)))
+                        let day = i64::try_from(wall.div_euclid(i128::from(DAY))).map_err(|e| {
+                            DataFusionError::Internal(format!("day of {v}: {e}"))
+                        })?;
+                        Ok::<_, DataFusionError>(read(day))
                     })?
             }
             other => return internal_err!("{} takes a date or timestamp, not {other}", self.name),
@@ -635,6 +638,17 @@ mod tests {
             );
             assert!(got.2.contains(message), "{expr}: {got:?}");
         }
+    }
+
+    #[test]
+    fn the_first_instants_of_the_range_have_a_week() {
+        // In Los Angeles the wall clock of this instant is before the range.
+        let ltz = "snowmock_timestamp_scale(CAST('1677-09-21 00:12:44' AS TIMESTAMP), 9, true)";
+        let ntz = "CAST('1677-09-21 00:12:44' AS TIMESTAMP)";
+        let sql = format!(
+            "SELECT week({ltz}), dayofweek({ltz}), yearofweek({ltz}), week({ntz})"
+        );
+        assert_eq!(row(&sql, time(0, 0)).0, ["38", "1", "1677", "38"]);
     }
 
     #[test]

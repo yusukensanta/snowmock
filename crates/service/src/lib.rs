@@ -3800,6 +3800,40 @@ mod tests {
         }
     }
 
+    /// Recorded on Snowflake (#255): any column, qualified or not and also
+    /// one of an outer query, names the part by its last name.
+    #[test]
+    fn date_trunc_reads_the_part_from_a_column_name() {
+        let svc = service();
+        let token = login(&svc).session_token;
+        let w = "with w as (select to_date('2024-01-01') as d, 1 as week) ";
+        let x = "from (select to_date('2024-12-31') as d2) as x";
+        for sql in [
+            format!("{w}select (select max(date_trunc(week, x.d2))::varchar {x}) as \"r\" from w"),
+            format!("{w}select (select max(date_trunc(w.week, x.d2))::varchar {x}) as \"r\" from w"),
+            format!(
+                "{w}select '2024-12-30' as \"r\" from w where exists \
+                 (select 1 {x} where date_trunc(week, x.d2) = to_date('2024-12-30'))"
+            ),
+            format!("select date_trunc(t.week, x.d2)::varchar as \"r\" {x}, (select 1 as week) as t"),
+            format!("select date_trunc(t.week, x.d2)::varchar as \"r\" {x}, (select 1 as a) as t"),
+            format!("select date_trunc(zz.week, x.d2)::varchar as \"r\" {x}"),
+            format!("select date_trunc(a.b.week, x.d2)::varchar as \"r\" {x}"),
+        ] {
+            let out = run(&svc, &token, &sql);
+            assert_eq!(texts(&out, "r"), ["2024-12-30"], "{sql}");
+        }
+        // With the arguments swapped the value's name is taken as the part.
+        for (sql, code) in [
+            ("select date_trunc(d, week) from (select to_date('2024-05-17') as d)", "000904"),
+            ("select date_trunc(d, week) from (select to_date('2024-05-17') as d, 1 as week)", "002016"),
+            ("select date_trunc(x, week) from (select to_date('2024-05-17') as x, 1 as week)", "002151"),
+            ("select date_trunc(t.bogus, to_date('2024-05-17')) from (select 1 as bogus) as t", "002151"),
+        ] {
+            assert_eq!(failure(&svc, &token, sql).0, code, "{sql}");
+        }
+    }
+
     fn failure(svc: &Service, token: &str, sql: &str) -> (String, String, String) {
         let e = svc.execute(token, sql).unwrap_err().error;
         (e.code.clone(), e.sqlstate.clone(), e.message)

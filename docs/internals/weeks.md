@@ -12,7 +12,7 @@ Two session parameters shape the week functions: [`WEEK_START` and `WEEK_OF_YEAR
 - With `WEEK_OF_YEAR_POLICY = 1` weeks are cut at New Year: `YEAROFWEEK` is the date's own year and week 1 is the week holding January 1. A year can then reach week 54 (2024-12-31 with `WEEK_START = 2`).
 - `DAYOFWEEKISO`, `WEEKISO` and `YEAROFWEEKISO` ignore both parameters: Monday is 1 and weeks are ISO weeks. There is no `DAYOFWEEK_ISO` or `WEEK_ISO` function (`002139`); those spellings are part names of `DATE_PART` and `EXTRACT`.
 - The functions take a `DATE`, `TIMESTAMP_NTZ`, `TIMESTAMP_LTZ` (read in the session zone) or `TIMESTAMP_TZ`. The result is `NUMBER(2,0)`, or `NUMBER(4,0)` for the year, and nullable only when the argument is. An untyped `NULL` gives a `NULL` `VARCHAR`. A string, number or boolean fails with `002016` (the message names `EXTRACT`), a `TIME` with `001008`.
-- `DATE_TRUNC(part, value)` takes the parts, aliases and values of [`TRUNC`](casts.md) and gives the same results and types. The part is a string literal or a word, quoted or not (`DATE_TRUNC(week, d)`), which wins over a column of that name; the arguments can't be swapped. Errors are `002150` for another expression as the part, `002151` for an unknown part, `002152` for a part a `TIME` has no use for and `002016` for a value of another type. `DATETRUNC` is not a function.
+- `DATE_TRUNC(part, value)` takes the parts, aliases and values of [`TRUNC`](casts.md) and gives the same results and types. The part is a string literal or a word, quoted or not (`DATE_TRUNC(week, d)`), which wins over a column of that name; a qualified column, of any qualifier, gives its last name (`DATE_TRUNC(t.week, d)`). The arguments can't be swapped. Errors are `002150` for another expression as the part, `002151` for an unknown part, `002152` for a part a `TIME` has no use for and `002016` for a value of another type. `DATETRUNC` is not a function.
 
 ## How snowmock does it
 
@@ -23,7 +23,8 @@ The service fills `StatementTime` with the session's `WEEK_START` and `WEEK_OF_Y
 - `TIMESTAMP_TZ` arguments fail with `SNOWMOCK-0001` (#221).
 - `YEAR`, `MONTH`, `DAY`, `QUARTER` and the other functions of that family are not implemented.
 - `DATE_PART` and `EXTRACT` are the engine's own and don't read these parameters.
-- `DATE_TRUNC(value, week)` fails with `002150`; Snowflake reports `week` as an invalid identifier (`000904`).
+- With the arguments swapped, a value that is an expression (`DATE_TRUNC(TO_DATE('2024-05-17'), week)`) fails with `002150`, where Snowflake reports `week` as an invalid identifier (`000904`). With a column as the value the errors match: `000904`, or `002016` for a column `d` (an alias of `DAY`) beside a column `week`.
+- A `TRUNC` or `DATE_TRUNC` result outside the range of nanoseconds (about 1677-09-21 to 2262-04-11) fails with `SNOWMOCK-0001`; Snowflake holds it (#228).
 
 ## Try it
 
