@@ -1192,10 +1192,11 @@ fn check_split_part_index(args: &[Expr]) -> Result<()> {
     ))
 }
 
-/// `ROUND` and `TRUNC`'s scale, when it is a plain literal, must not be
-/// below -38 once cut to 32 bits: `001040` at compile time. A cast or an
-/// expression is read at run time.
-fn check_scale(scale: Option<&Expr>) -> Result<()> {
+/// `ROUND`, `TRUNC`, `CEIL` and `FLOOR`'s scale, when it is a plain literal,
+/// must not be below -38 once cut to 32 bits: `001040` at compile time (the
+/// message names `ROUND` for all four, #280). A cast or an expression is read
+/// at run time.
+pub(crate) fn check_scale(scale: Option<&Expr>) -> Result<()> {
     let Some(Expr::Literal(..)) = scale else {
         return Ok(());
     };
