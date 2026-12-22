@@ -34,6 +34,7 @@ mod round_types;
 mod set_numbers;
 mod shift;
 mod sized;
+mod strict_nulls;
 mod table;
 mod text_lengths;
 mod time_scale;
@@ -428,6 +429,8 @@ fn context(
         .query_execution_start_time = Some(start);
     ctx.register_expr_planner(Arc::new(arith::Planner::new()))
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
+    ctx.register_expr_planner(Arc::new(strict_nulls::Planner))
+        .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
     ctx.register_expr_planner(Arc::new(concat::Planner::new()))
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
     ctx.register_expr_planner(Arc::new(decode::Planner))
@@ -468,6 +471,7 @@ fn context(
     // `WEEK_START` and gives other types than Snowflake's.
     ctx.deregister_udf("date_trunc");
     ctx.register_udf(date_trunc::date_trunc_function());
+    strict_nulls::wrap_all(&ctx);
     null_args::wrap_all(&ctx);
     for t in tables {
         let fills = t.columns.iter().map(|c| fill(&ctx, c)).collect();

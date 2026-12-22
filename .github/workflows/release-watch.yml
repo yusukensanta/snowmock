@@ -1,0 +1,42 @@
+name: release-watch
+
+# Files an issue for each new Snowflake server release, behavior change and
+# driver or provider release. See scripts/release-watch/README.md.
+on:
+  schedule:
+    - cron: '23 21 * * *' # daily, 06:23 in Asia/Tokyo
+  workflow_dispatch:
+    inputs:
+      dry-run:
+        description: Print what would be created, create nothing
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  issues: write
+
+# Two runs at once could both file the same item.
+concurrency:
+  group: release-watch
+
+jobs:
+  watch:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version-file: clients/node/.nvmrc
+          package-manager-cache: false
+      - run: |
+          if [ "$CREATE" = "true" ]; then
+            node src/main.ts --create
+          else
+            node src/main.ts
+          fi
+        working-directory: scripts/release-watch
+        env:
+          CREATE: ${{ github.event_name == 'schedule' || inputs.dry-run == false }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
