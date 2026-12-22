@@ -249,7 +249,7 @@ impl Engine {
         self.run(async move {
             let counter = Arc::new(ScanCounter::default());
             let ctx = context(&storage, &tables, &counter, &time)?;
-            let (schema, batches) = collect(&ctx, &sql, &time.time_zone).await?;
+            let (schema, batches) = collect(&ctx, &sql, &time.time_zone, &[]).await?;
             let mut res = result(&schema, &batches, &tables)?;
             res.scan = counter.stats();
             Ok(res)
@@ -272,7 +272,7 @@ impl Engine {
         let time = time.into();
         self.run(async move {
             let ctx = context(&storage, &tables, &Arc::new(ScanCounter::default()), &time)?;
-            let df = plan(&ctx, &sql, &time.time_zone).await?;
+            let df = plan(&ctx, &sql, &time.time_zone, &[]).await?;
             columns(df.schema().as_arrow(), &tables)
         })
     }
@@ -300,7 +300,11 @@ impl Engine {
         self.run(async move {
             let counter = Arc::new(ScanCounter::default());
             let ctx = context(&storage, &tables, &counter, &time)?;
-            let (schema, batches) = collect(&ctx, &sql, &time.time_zone).await?;
+            let written = positions
+                .iter()
+                .map(|&i| arrow_type(target[i].ty))
+                .collect::<SfResult<Vec<_>>>()?;
+            let (schema, batches) = collect(&ctx, &sql, &time.time_zone, &written).await?;
             if schema.fields().len() != positions.len() {
                 return Err(SfError::new(
                     "002020",
@@ -564,7 +568,12 @@ fn fill(ctx: &SessionContext, column: &ColumnSpec) -> Result<Option<ScalarValue>
 /// it stamps with the system clock's time. The plan gets the session's start
 /// time ([`context`]) instead, before anything folds the current-time
 /// functions (that happens when the plan is optimised, as it runs).
-async fn plan(ctx: &SessionContext, sql: &str, time_zone: &str) -> SfResult<DataFrame> {
+async fn plan(
+    ctx: &SessionContext,
+    sql: &str,
+    time_zone: &str,
+    columns: &[DataType],
+) -> SfResult<DataFrame> {
     let start = ctx
         .state_ref()
         .read()
@@ -581,7 +590,7 @@ async fn plan(ctx: &SessionContext, sql: &str, time_zone: &str) -> SfResult<Data
         .and_then(text_lengths::with_lengths)
         .and_then(aggregates::retype)
         .and_then(plan_widths::widest)
-        .and_then(|p| ltz::rewrite(p, time_zone))
+        .and_then(|p| ltz::rewrite(p, time_zone, columns))
         .map_err(|e| engine_error(&e))?;
     Ok(DataFrame::new(state, plan))
 }
@@ -590,8 +599,9 @@ async fn collect(
     ctx: &SessionContext,
     sql: &str,
     time_zone: &str,
+    columns: &[DataType],
 ) -> SfResult<(SchemaRef, Vec<RecordBatch>)> {
-    let df = plan(ctx, sql, time_zone).await?;
+    let df = plan(ctx, sql, time_zone, columns).await?;
     let schema: SchemaRef = Arc::new(df.schema().as_arrow().clone());
     let batches = df.collect().await.map_err(|e| engine_error(&e))?;
     Ok((schema, batches))
@@ -837,8 +847,8 @@ fn shape(
     for (src_idx, &dst_idx) in positions.iter().enumerate() {
         let spec = &target[dst_idx];
         let to = schema.field(dst_idx).data_type();
-        let from = ltz::unmark(source.column(src_idx), to, zone).map_err(|e| engine_error(&e))?;
-        let cast = ltz::convert(&from, to, zone, false).map_err(|_| {
+        let from = source.column(src_idx);
+        let cast = ltz::convert(from, to, zone, false).map_err(|_| {
             // Find the first offending value for the message.
             let sample = (0..from.len())
                 .find(|&i| {

@@ -2204,7 +2204,7 @@ impl SqlQuery {
             .map(|row| {
                 let cells: Vec<String> = row
                     .iter()
-                    .map(|e| format!("snowmock_values_text({e})"))
+                    .map(|e| format!("CAST({e} AS VARCHAR)"))
                     .collect();
                 format!("({})", cells.join(", "))
             })
@@ -2693,7 +2693,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             bound.values_as_text().unwrap(),
-            "VALUES (snowmock_values_text(0), snowmock_values_text(NULL), snowmock_values_text('k')), (snowmock_values_text(1), snowmock_values_text(NULL), snowmock_values_text('k')), (snowmock_values_text(2), snowmock_values_text(NULL), snowmock_values_text('k'))"
+            "VALUES (CAST(0 AS VARCHAR), CAST(NULL AS VARCHAR), CAST('k' AS VARCHAR)), (CAST(1 AS VARCHAR), CAST(NULL AS VARCHAR), CAST('k' AS VARCHAR)), (CAST(2 AS VARCHAR), CAST(NULL AS VARCHAR), CAST('k' AS VARCHAR))"
         );
         assert_eq!(
             query("select ?")
@@ -2939,7 +2939,7 @@ mod tests {
             query("values (1, 'a'), (2 + x, null)")
                 .values_as_text()
                 .unwrap(),
-            r#"VALUES (snowmock_values_text(1), snowmock_values_text('a')), (snowmock_values_text(2 + "X"), snowmock_values_text(NULL))"#
+            r#"VALUES (CAST(1 AS VARCHAR), CAST('a' AS VARCHAR)), (CAST(2 + "X" AS VARCHAR), CAST(NULL AS VARCHAR))"#
         );
         assert!(!query("select 1").is_values());
     }

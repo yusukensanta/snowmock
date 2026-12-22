@@ -15,7 +15,9 @@
 //! The engine's timestamps are UTC instants, and its casts read a zoneless
 //! value as UTC. [`rewrite`] replaces each cast between the two kinds, written
 //! or implied by a comparison or a `UNION`, with an engine function that knows
-//! the zone. `INSERT` converts to the column's type with [`convert`].
+//! the zone. `INSERT` converts to the column's type with [`convert`]; a
+//! `VALUES` list passes its cells as text, so a `TIMESTAMP_LTZ` cell is written
+//! there as the column reads it.
 
 use std::sync::Arc;
 
@@ -35,24 +37,21 @@ use datafusion::logical_expr::expr::{Cast, ScalarFunction};
 use datafusion::logical_expr::expr_rewriter::NamePreserver;
 use datafusion::logical_expr::{
     ColumnarValue, Expr, ExprSchemable, LogicalPlan, Projection, ReturnFieldArgs,
-    ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Union, Volatility,
+    ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Union, Values, Volatility,
 };
 use datafusion::optimizer::AnalyzerRule;
 use datafusion::optimizer::analyzer::type_coercion::TypeCoercion;
 use snowmock_core::SfError;
 
 use crate::date_trunc::{civil_from_days, instant, local};
+use crate::widths::{self, Width};
 
 const DAY: i128 = 86_400_000_000_000;
 const SECOND: i128 = 1_000_000_000;
 
-/// Starts a value [`values_text`] wrote for a `TIMESTAMP_LTZ`, followed by its
-/// nanoseconds.
-const MARK: &str = "\u{1}ltz:";
-
 /// The functions to register in every engine session.
 pub(crate) fn functions(time_zone: &str) -> Vec<ScalarUDF> {
-    [Op::ToLtz, Op::TryToLtz, Op::ValuesText]
+    [Op::ToLtz, Op::TryToLtz]
         .into_iter()
         .map(|op| udf(op, time_zone))
         .collect()
@@ -127,7 +126,7 @@ pub(crate) fn convert(array: &ArrayRef, to: &DataType, tz: Tz, safe: bool) -> Re
             .map(|(i, v)| {
                 let Some(v) = v else { return Ok(None) };
                 let out = match text {
-                    Some(text) if has_offset(text.value(i)) => Some(v),
+                    Some(text) if has_offset(text.value(i), v) => Some(v),
                     text => from_wall(i128::from(v), tz, text.is_some()),
                 };
                 match out {
@@ -183,14 +182,13 @@ pub(crate) fn convert(array: &ArrayRef, to: &DataType, tz: Tz, safe: bool) -> Re
     })
 }
 
-/// Whether the timestamp string names its offset: one that doesn't is read
-/// differently in two zones.
-fn has_offset(text: &str) -> bool {
-    let read = |tz: &str| {
-        let tz: Tz = tz.parse().ok()?;
-        Some(string_to_datetime(&tz, text).ok()?.timestamp())
-    };
-    read("+00:00") == read("+01:00")
+/// Whether the timestamp string names its offset, given its nanoseconds as
+/// read in UTC: one that doesn't is read differently an hour to the east.
+fn has_offset(text: &str, in_utc: i64) -> bool {
+    let east: Option<Tz> = "+01:00".parse().ok();
+    east.and_then(|tz| string_to_datetime(&tz, text).ok())
+        .and_then(|t| t.timestamp_nanos_opt())
+        == Some(in_utc)
 }
 
 /// The instant of a wall clock in `tz`; `None` outside the range of
@@ -198,10 +196,11 @@ fn has_offset(text: &str) -> bool {
 fn from_wall(wall: i128, tz: Tz, string: bool) -> Option<i64> {
     let at = |ns: i128| local(i64::try_from(ns).ok()?, Some(&tz)).map(|w| w - ns);
     let mut out = instant(wall, Some(&tz))?;
-    // A string in a skipped time, west of UTC and past its start.
+    // A string in a skipped time, west of UTC and past its first second.
     if string && at(out)? + out != wall {
         let before = at(wall - DAY)?;
-        if before < 0 && at(wall - before - SECOND)? != before {
+        let second = wall - wall.rem_euclid(SECOND);
+        if before < 0 && at(second - before - SECOND)? != before {
             out = wall - at(wall + DAY)?;
         }
     }
@@ -231,47 +230,8 @@ fn format_ltz(wall: i128, offset: i128) -> String {
     format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}.{milli:03} {offset}")
 }
 
-/// `array` as the text an `INSERT ... VALUES` passes its cells as, which
-/// [`unmark`] reads once the column's type is known.
-fn values_text(array: &ArrayRef) -> Result<ArrayRef> {
-    if !zoned(array.data_type()) {
-        return Ok(arrow::compute::cast(array, &DataType::Utf8)?);
-    }
-    let ns = arrow::compute::cast(array, &ltz_type())?;
-    Ok(Arc::new(
-        ns.as_primitive::<TimestampNanosecondType>()
-            .iter()
-            .map(|v| v.map(|v| format!("{MARK}{v}")))
-            .collect::<StringArray>(),
-    ))
-}
-
-/// `array` with each marked `TIMESTAMP_LTZ` written as a column of type `to`
-/// reads it.
-pub(crate) fn unmark(array: &ArrayRef, to: &DataType, tz: Tz) -> Result<ArrayRef> {
-    let Some(text) = array.as_string_opt::<i32>() else {
-        return Ok(Arc::clone(array));
-    };
-    if !text.iter().flatten().any(|s| s.starts_with(MARK)) {
-        return Ok(Arc::clone(array));
-    }
-    let out = text
-        .iter()
-        .map(|s| {
-            let Some(ns) = s
-                .and_then(|s| s.strip_prefix(MARK))
-                .and_then(|s| s.parse::<i64>().ok())
-            else {
-                return Ok(s.map(str::to_string));
-            };
-            marked_text(ns, to, tz).map(Some)
-        })
-        .collect::<Result<StringArray>>()?;
-    Ok(Arc::new(out))
-}
-
 /// The instant `ns` as text a column of type `to` reads.
-fn marked_text(ns: i64, to: &DataType, tz: Tz) -> Result<String> {
+fn cell_text(ns: i64, to: &DataType, tz: Tz) -> Result<String> {
     let wall = local(ns, Some(&tz)).ok_or_else(overflow)?;
     let days = i64::try_from(wall.div_euclid(DAY)).map_err(|_| overflow())?;
     let (year, month, day) = civil_from_days(days);
@@ -305,8 +265,9 @@ enum Op {
     ToLtz,
     /// The same for `TRY_CAST`.
     TryToLtz,
-    /// `snowmock_values_text(x)`.
-    ValuesText,
+    /// A `TIMESTAMP_LTZ` cell of an `INSERT ... VALUES`, as text for a column
+    /// of this type.
+    Cell(DataType),
     /// A cast [`rewrite`] replaced: the target, and whether it was a
     /// `TRY_CAST`.
     Cast(DataType, bool),
@@ -332,7 +293,7 @@ impl ScalarUDFImpl for Ltz {
         match self.op {
             Op::ToLtz => "snowmock_to_ltz",
             Op::TryToLtz => "snowmock_try_to_ltz",
-            Op::ValuesText => "snowmock_values_text",
+            Op::Cell(_) => "snowmock_ltz_cell",
             Op::Cast(..) => "snowmock_ltz_cast",
         }
     }
@@ -352,17 +313,12 @@ impl ScalarUDFImpl for Ltz {
         let (ty, try_) = match &self.op {
             Op::ToLtz => (ltz_type(), false),
             Op::TryToLtz => (ltz_type(), true),
-            Op::ValuesText => (DataType::Utf8, false),
+            Op::Cell(_) => (DataType::Utf8, false),
             Op::Cast(to, try_) => (to.clone(), *try_),
         };
         let field = Field::new(self.name(), ty, try_ || input.is_nullable());
-        // As through the engine's cast, the field's metadata stays. The text of
-        // a `VALUES` cell has none, so that the rows of a column agree.
-        Ok(Arc::new(if self.op == Op::ValuesText {
-            field
-        } else {
-            field.with_metadata(input.metadata().clone())
-        }))
+        // As through the engine's cast, the field's metadata stays.
+        Ok(Arc::new(field.with_metadata(input.metadata().clone())))
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
@@ -373,7 +329,7 @@ impl ScalarUDFImpl for Ltz {
         let array = value.to_array(if is_scalar { 1 } else { args.number_rows })?;
         let tz = zone(&self.time_zone)?;
         let out = match &self.op {
-            Op::ValuesText => values_text(&array)?,
+            Op::Cell(to) => cells(&array, to, tz)?,
             Op::Cast(to, try_) => convert(&array, to, tz, *try_)?,
             op => {
                 let try_ = *op == Op::TryToLtz;
@@ -407,6 +363,24 @@ fn convert_instant(ns: &ArrayRef) -> ArrayRef {
             .clone()
             .with_timezone("UTC"),
     )
+}
+
+/// Each instant of `array` as text a column of type `to` reads.
+fn cells(array: &ArrayRef, to: &DataType, tz: Tz) -> Result<ArrayRef> {
+    let ns = cast_with_options(
+        array,
+        &ltz_type(),
+        &CastOptions {
+            safe: false,
+            ..CastOptions::default()
+        },
+    )?;
+    Ok(Arc::new(
+        ns.as_primitive::<TimestampNanosecondType>()
+            .iter()
+            .map(|v| v.map(|v| cell_text(v, to, tz)).transpose())
+            .collect::<Result<StringArray>>()?,
+    ))
 }
 
 /// Whether any column or expression of `plan` is a zoned timestamp.
@@ -444,67 +418,100 @@ fn input_schema(node: &LogicalPlan) -> Result<DFSchema> {
 }
 
 /// `plan` with its casts between `TIMESTAMP_LTZ` and zoneless types made in
-/// `time_zone`, the implied ones included.
-pub(crate) fn rewrite(plan: LogicalPlan, time_zone: &str) -> Result<LogicalPlan> {
+/// `time_zone`, the implied ones included. `columns` are the types an
+/// `INSERT` writes a `VALUES` list's cells to; a query has none.
+pub(crate) fn rewrite(
+    plan: LogicalPlan,
+    time_zone: &str,
+    columns: &[DataType],
+) -> Result<LogicalPlan> {
+    // A statement without a `TIMESTAMP_LTZ` is left as it is.
     if !mentions_zoned(&plan)? {
         return Ok(plan);
     }
-    let united = plan
-        .clone()
-        .transform_up_with_subqueries(zoned_union)?
-        .transform_data(|plan| plan.transform_up_with_subqueries(zoned_branches))?;
+    // One walk from the leaves up, so that each node sees the types the ones
+    // below it have taken.
+    let promoted = plan.clone().transform_up_with_subqueries(promote)?;
     // The engine adds its implied casts while it optimizes; add them now.
-    let coerced = TypeCoercion::new().analyze(united.data, &ConfigOptions::default())?;
+    let coerced = TypeCoercion::new().analyze(promoted.data, &ConfigOptions::default())?;
     let rewritten = coerced.transform_up_with_subqueries(|node| {
         let schema = input_schema(&node)?;
-        let names = NamePreserver::new(&node);
-        let node = node.map_expressions(|expr| {
-            let name = names.save(&expr);
-            let expr = expr.transform_up(|e| rewrite_expr(e, &schema, time_zone))?;
-            Ok(expr.update_data(|e| name.restore(e)))
-        })?;
-        node.map_data(LogicalPlan::recompute_schema)
+        let node = match node {
+            LogicalPlan::Values(values) => cells_to_text(values, &schema, time_zone, columns)?,
+            node => Transformed::no(node),
+        };
+        node.transform_data(|node| {
+            map_named(node, |e| {
+                e.transform_up(|e| rewrite_expr(e, &schema, time_zone))
+            })
+        })?
+        .map_data(LogicalPlan::recompute_schema)
     })?;
     // A plan with no cast to replace stays as the engine would coerce it later.
-    if !rewritten.transformed && !united.transformed {
+    if !rewritten.transformed && !promoted.transformed {
         return Ok(plan);
     }
     // Coercion rebuilds a `UNION`'s columns, so give them their widths again.
     crate::plan_widths::widest(rewritten.data)
 }
 
-/// `node` with each `DATE` that shares a conditional's or `COALESCE`'s result with
-/// a `TIMESTAMP_LTZ` cast to it, as for a `UNION` ([`zoned_union`]).
-fn zoned_branches(node: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
-    let schema = input_schema(&node)?;
+/// `f` over each of `node`'s expressions, which keep their names, those inside
+/// a `ROLLUP`, `CUBE` or `GROUPING SETS` too: the nodes above refer to them.
+fn map_named(
+    node: LogicalPlan,
+    mut f: impl FnMut(Expr) -> Result<Transformed<Expr>>,
+) -> Result<Transformed<LogicalPlan>> {
     let names = NamePreserver::new(&node);
-    let node = node.map_expressions(|expr| {
+    let mut rewrite_named = |expr: Expr| {
         let name = names.save(&expr);
-        let expr = expr.transform_up(|e| dates_to_ltz(e, &schema))?;
-        Ok(expr.update_data(|e| name.restore(e)))
-    })?;
-    if !node.transformed {
-        return Ok(node);
-    }
-    node.data.recompute_schema().map(Transformed::yes)
+        // `GROUPING` finds its argument among the group's keys by equality, so
+        // that has to be named as they are.
+        let expr = expr.transform_down(|e| match e {
+            Expr::AggregateFunction(mut a) if a.func.name() == "grouping" => {
+                let mut changed = false;
+                for arg in &mut a.params.args {
+                    let name = names.save(arg);
+                    let new = f(std::mem::take(arg))?;
+                    changed |= new.transformed;
+                    *arg = new.update_data(|e| name.restore(e)).data;
+                }
+                Ok(Transformed::new(
+                    Expr::AggregateFunction(a),
+                    changed,
+                    TreeNodeRecursion::Jump,
+                ))
+            }
+            e => Ok(Transformed::no(e)),
+        })?;
+        Ok(expr
+            .transform_data(&mut f)?
+            .update_data(|e| name.restore(e)))
+    };
+    node.map_expressions(|expr| match expr {
+        Expr::GroupingSet(_) => expr.map_children(&mut rewrite_named),
+        expr => rewrite_named(expr),
+    })
 }
 
-fn dates_to_ltz(mut expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
-    // The values the result is one of.
-    let mut values: Vec<&mut Expr> = match &mut expr {
-        Expr::Case(case) => case
-            .when_then_expr
-            .iter_mut()
-            .map(|(_, then)| then.as_mut())
-            .chain(case.else_expr.as_deref_mut())
-            .collect(),
-        Expr::ScalarFunction(f) => match f.func.name() {
-            "coalesce" | "nvl" | "ifnull" | "greatest" | "least" => f.args.iter_mut().collect(),
-            "nvl2" => f.args.iter_mut().skip(1).collect(),
-            _ => return Ok(Transformed::no(expr)),
-        },
-        _ => return Ok(Transformed::no(expr)),
-    };
+/// `node`, over inputs already promoted, with each zoneless value that meets a
+/// `TIMESTAMP_LTZ` where the engine would settle on the zoneless type cast to it.
+fn promote(node: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
+    if let LogicalPlan::Union(union) = node {
+        return zoned_union(union);
+    }
+    let schema = input_schema(&node)?;
+    let mut node = map_named(node, |e| e.transform_up(|e| promote_expr(e, &schema)))?;
+    // A join's keys are pairs of expressions, compared with each other.
+    if let LogicalPlan::Join(join) = &mut node.data {
+        for (left, right) in &mut join.on {
+            node.transformed |= dates_to_ltz(&mut [left, right], &schema)?;
+        }
+    }
+    node.map_data(LogicalPlan::recompute_schema)
+}
+
+/// Casts each `DATE` among `values` to `TIMESTAMP_LTZ` if one of them is that.
+fn dates_to_ltz(values: &mut [&mut Expr], schema: &DFSchema) -> Result<bool> {
     let types = values
         .iter()
         .map(|v| v.get_type(schema))
@@ -519,6 +526,52 @@ fn dates_to_ltz(mut expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> 
             }
         }
     }
+    Ok(changed)
+}
+
+/// Casts what `expr` compares, or picks its result from.
+fn promote_expr(mut expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
+    let changed = match &mut expr {
+        Expr::BinaryExpr(b) if b.op.supports_propagation() => {
+            dates_to_ltz(&mut [b.left.as_mut(), b.right.as_mut()], schema)?
+        }
+        Expr::Between(b) => dates_to_ltz(
+            &mut [b.expr.as_mut(), b.low.as_mut(), b.high.as_mut()],
+            schema,
+        )?,
+        Expr::InList(list) => {
+            let mut values: Vec<&mut Expr> = std::iter::once(list.expr.as_mut())
+                .chain(&mut list.list)
+                .collect();
+            dates_to_ltz(&mut values, schema)?
+        }
+        Expr::Case(case) => {
+            let mut compared: Vec<&mut Expr> = Vec::new();
+            let mut results: Vec<&mut Expr> = Vec::new();
+            if let Some(operand) = &mut case.expr {
+                compared.push(operand);
+            }
+            let operand = !compared.is_empty();
+            for (when, then) in &mut case.when_then_expr {
+                if operand {
+                    compared.push(when);
+                }
+                results.push(then);
+            }
+            results.extend(case.else_expr.as_deref_mut());
+            let compared = dates_to_ltz(&mut compared, schema)?;
+            dates_to_ltz(&mut results, schema)? || compared
+        }
+        Expr::ScalarFunction(f) if f.func.name() == "nullif" => return nullif(expr, schema),
+        Expr::ScalarFunction(f) => match f.func.name() {
+            "coalesce" | "nvl" | "ifnull" | "greatest" | "least" => {
+                dates_to_ltz(&mut f.args.iter_mut().collect::<Vec<_>>(), schema)?
+            }
+            "nvl2" => dates_to_ltz(&mut f.args.iter_mut().skip(1).collect::<Vec<_>>(), schema)?,
+            _ => false,
+        },
+        _ => false,
+    };
     Ok(if changed {
         Transformed::yes(expr)
     } else {
@@ -526,14 +579,36 @@ fn dates_to_ltz(mut expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> 
     })
 }
 
+/// `NULLIF` compares the two as instants and has its first argument's type.
+fn nullif(expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
+    let Expr::ScalarFunction(mut f) = expr else {
+        return Ok(Transformed::no(expr));
+    };
+    let [first, second] = f.args.as_mut_slice() else {
+        return Ok(Transformed::no(Expr::ScalarFunction(f)));
+    };
+    let (a, b) = (first.get_type(schema)?, second.get_type(schema)?);
+    let zoneless = |t: &DataType| matches!(t, DataType::Date32 | DataType::Timestamp(_, None));
+    let cast = |e: &mut Expr, to: DataType| {
+        *e = Expr::Cast(Cast::new(Box::new(std::mem::take(e)), to));
+    };
+    if zoned(&a) && zoneless(&b) {
+        cast(second, ltz_type());
+        Ok(Transformed::yes(Expr::ScalarFunction(f)))
+    } else if zoneless(&a) && zoned(&b) {
+        cast(first, ltz_type());
+        let mut out = Expr::ScalarFunction(f);
+        cast(&mut out, a);
+        Ok(Transformed::yes(out))
+    } else {
+        Ok(Transformed::no(Expr::ScalarFunction(f)))
+    }
+}
+
 /// A `UNION` with a `TIMESTAMP_LTZ` column in any branch is `TIMESTAMP_LTZ`
 /// (the engine would settle on the zoneless type).
-fn zoned_union(node: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
-    let LogicalPlan::Union(union) = &node else {
-        return Ok(Transformed::no(node));
-    };
-    let columns = union.schema.fields().len();
-    let is_zoned: Vec<bool> = (0..columns)
+fn zoned_union(union: Union) -> Result<Transformed<LogicalPlan>> {
+    let is_zoned: Vec<bool> = (0..union.schema.fields().len())
         .map(|i| {
             union
                 .inputs
@@ -549,9 +624,18 @@ fn zoned_union(node: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
             .zip(&is_zoned)
             .any(|(f, z)| *z && needs_zone(f.data_type(), &ltz_type()))
     };
-    if !union.inputs.iter().any(|input| lacks(input)) {
-        return Ok(Transformed::no(node));
+    // A branch may have become `TIMESTAMP_LTZ` since the `UNION` was typed.
+    let stale = union
+        .schema
+        .fields()
+        .iter()
+        .zip(&is_zoned)
+        .any(|(f, z)| *z && !zoned(f.data_type()));
+    if !stale && !union.inputs.iter().any(|input| lacks(input)) {
+        return Ok(Transformed::no(LogicalPlan::Union(union)));
     }
+    // A `DATE` has no fraction digits, so the other branches' scale stands.
+    let tag = Arc::new(widths::tag_function());
     let inputs = union
         .inputs
         .iter()
@@ -566,8 +650,11 @@ fn zoned_union(node: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
                 .map(|((qualifier, f), z)| {
                     let column = Expr::Column(Column::new(qualifier.cloned(), f.name()));
                     if *z && needs_zone(f.data_type(), &ltz_type()) {
-                        Expr::Cast(Cast::new(Box::new(column), ltz_type()))
-                            .alias_qualified(qualifier.cloned(), f.name())
+                        let mut cast = Expr::Cast(Cast::new(Box::new(column), ltz_type()));
+                        if *f.data_type() == DataType::Date32 {
+                            cast = widths::tag(&tag, cast, Some(Width::Ltz(0)));
+                        }
+                        cast.alias_qualified(qualifier.cloned(), f.name())
                     } else {
                         column
                     }
@@ -578,6 +665,39 @@ fn zoned_union(node: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
         })
         .collect::<Result<Vec<_>>>()?;
     Union::try_new_with_loose_types(inputs).map(|u| Transformed::yes(LogicalPlan::Union(u)))
+}
+
+/// An `INSERT ... VALUES` casts each cell to text; a `TIMESTAMP_LTZ` one is
+/// written as its column reads it instead.
+fn cells_to_text(
+    mut values: Values,
+    schema: &DFSchema,
+    time_zone: &str,
+    columns: &[DataType],
+) -> Result<Transformed<LogicalPlan>> {
+    let mut changed = false;
+    for row in &mut values.values {
+        for (cell, to) in row.iter_mut().zip(columns) {
+            let Expr::Cast(cast) = cell else { continue };
+            if is_text(cast.field.data_type()) && zoned(&cast.expr.get_type(schema)?) {
+                let value = std::mem::take(cast.expr.as_mut())
+                    .transform_up(|e| rewrite_expr(e, schema, time_zone))?
+                    .data;
+                // Inside the engine's cast, which gives the list's text type.
+                *cast.expr = Expr::ScalarFunction(ScalarFunction::new_udf(
+                    Arc::new(udf(Op::Cell(to.clone()), time_zone)),
+                    vec![value],
+                ));
+                changed = true;
+            }
+        }
+    }
+    let values = LogicalPlan::Values(values);
+    Ok(if changed {
+        Transformed::yes(values)
+    } else {
+        Transformed::no(values)
+    })
 }
 
 fn rewrite_expr(expr: Expr, schema: &DFSchema, time_zone: &str) -> Result<Transformed<Expr>> {
@@ -634,15 +754,20 @@ mod tests {
 
     #[test]
     fn a_string_names_its_offset_or_not() {
+        let utc: Tz = zone("+00:00").unwrap();
+        let named = |s: &str| {
+            let read = string_to_datetime(&utc, s).unwrap();
+            has_offset(s, read.timestamp_nanos_opt().unwrap())
+        };
         for s in [
             "2024-05-17 00:30:00Z",
             "2024-05-17T00:30:00+01:00",
             "2024-05-17 00:30:00 +0000",
         ] {
-            assert!(has_offset(s), "{s}");
+            assert!(named(s), "{s}");
         }
         for s in ["2024-05-17", "2024-05-17 00:30:00", "2024-05-17T00:30:00.5"] {
-            assert!(!has_offset(s), "{s}");
+            assert!(!named(s), "{s}");
         }
     }
 
@@ -661,13 +786,8 @@ mod tests {
     }
 
     #[test]
-    fn marked_values_are_read_by_the_target() {
+    fn a_values_cell_is_written_as_its_column_reads_it() {
         let tz = zone("Asia/Tokyo").unwrap();
-        let text: ArrayRef = Arc::new(StringArray::from(vec![
-            Some(format!("{MARK}1")),
-            Some("kept".to_string()),
-            None,
-        ]));
         for (to, want) in [
             (DataType::Date32, "1970-01-01"),
             (DataType::Utf8, "1970-01-01 09:00:00.000 +0900"),
@@ -677,11 +797,7 @@ mod tests {
             ),
             (ltz_type(), "1970-01-01T00:00:00.000000001Z"),
         ] {
-            let out = unmark(&text, &to, tz).unwrap();
-            let out = out.as_string::<i32>();
-            assert_eq!(out.value(0), want);
-            assert_eq!(out.value(1), "kept");
-            assert!(out.is_null(2));
+            assert_eq!(cell_text(1, &to, tz).unwrap(), want);
         }
     }
 }
