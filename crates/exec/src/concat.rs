@@ -14,11 +14,12 @@
 //! call as a function that adds up each row's lengths before it builds the
 //! result. A row with a NULL argument gives NULL and doesn't fail.
 //!
-//! `CONCAT` runs the engine's function after the check. `||` has no engine
-//! function to wrap: it is planned as [`ConcatOperator`], which joins two
-//! strings the way the engine's operator does (NULL if either is NULL) and
-//! only when both are strings or NULL, so other operand types keep the
-//! engine's behaviour.
+//! `CONCAT` runs the registered function (the engine's, made to return NULL
+//! for a NULL argument by [`crate::strict_nulls`]) after the check. `||` has
+//! no engine function to wrap: it is planned as [`ConcatOperator`], which
+//! joins two strings the way the engine's operator does (NULL if either is
+//! NULL) and only when both are strings or NULL, so other operand types keep
+//! the engine's behaviour.
 
 use std::sync::Arc;
 

@@ -342,8 +342,8 @@
 - { id: 'fn.complete_snowflake_cortex_multimodal', kind: function, name: 'COMPLETE (SNOWFLAKE.CORTEX) (multimodal)', docs: 'https://docs.snowflake.com/en/sql-reference/functions/complete-snowflake-cortex-multimodal', level: L0, crate: null }
 - { id: 'fn.complete_task_graphs', kind: function, name: 'COMPLETE_TASK_GRAPHS', docs: 'https://docs.snowflake.com/en/sql-reference/functions/complete_task_graphs', level: L0, crate: null }
 - { id: 'fn.compress', kind: function, name: 'COMPRESS', docs: 'https://docs.snowflake.com/en/sql-reference/functions/compress', level: L0, crate: null }
-- { id: 'fn.concat', kind: function, name: 'CONCAT , `||`', docs: 'https://docs.snowflake.com/en/sql-reference/functions/concat', level: L0, crate: null }
-- { id: 'fn.concat_ws', kind: function, name: 'CONCAT_WS', docs: 'https://docs.snowflake.com/en/sql-reference/functions/concat_ws', level: L0, crate: null }
+- { id: 'fn.concat', kind: function, name: 'CONCAT , `||`', docs: 'https://docs.snowflake.com/en/sql-reference/functions/concat', level: L2, crate: snowmock-exec, internals_note: docs/internals/casts.md }
+- { id: 'fn.concat_ws', kind: function, name: 'CONCAT_WS', docs: 'https://docs.snowflake.com/en/sql-reference/functions/concat_ws', level: L2, crate: snowmock-exec, internals_note: docs/internals/casts.md }
 - { id: 'fn.conditional_change_event', kind: function, name: 'CONDITIONAL_CHANGE_EVENT', docs: 'https://docs.snowflake.com/en/sql-reference/functions/conditional_change_event', level: L0, crate: null }
 - { id: 'fn.conditional_true_event', kind: function, name: 'CONDITIONAL_TRUE_EVENT', docs: 'https://docs.snowflake.com/en/sql-reference/functions/conditional_true_event', level: L0, crate: null }
 - { id: 'fn.contains', kind: function, name: 'CONTAINS', docs: 'https://docs.snowflake.com/en/sql-reference/functions/contains', level: L0, crate: null }
