@@ -428,6 +428,7 @@ fn context(
             Arc::new(number_funcs::Planner::new()),
         ])
         .with_default_features()
+        .with_analyzer_rule(Arc::new(ltz::ReadZulu::new(&time.time_zone)))
         .build();
     let mut ctx = SessionContext::new_with_state(state);
     // Column fills are planned with this state, statements with a copy.
