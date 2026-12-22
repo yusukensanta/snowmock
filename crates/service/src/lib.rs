@@ -1790,11 +1790,43 @@ mod tests {
             ("ceil(1.55::number(5,2), -1)", "NUMBER(6,0)"),
             ("floor(1.55::number(5,2), 1::int)", "NUMBER(18,2)"),
             ("ceil(null, -1)", "NUMBER(19,0)"),
+            // Recorded on Snowflake 2026-12-21 (#278).
+            ("ceil(1.55, 1.5)", "NUMBER(18,2)"),
+            ("ceil(1.55, 1e0)", "NUMBER(4,1)"),
+            ("ceil(1.55, 1.5e0)", "NUMBER(18,2)"),
+            ("ceil(1.55, '1')", "NUMBER(18,2)"),
+            ("ceil(1.55, null)", "NUMBER(18,2)"),
+            ("ceil(5, null)", "NUMBER(18,0)"),
+            ("ceil('1.55', null)", "FLOAT"),
+            ("ceil('1.55', '1.5')", "FLOAT"),
+            ("ceil(null::varchar, 1)", "NUMBER(18,0)"),
+            ("ceil(1.55, 1.5::float)", "FLOAT"),
+            ("ceil(1.55, 1::float)", "FLOAT"),
+            ("ceil(1.55::float, null)", "FLOAT"),
         ];
         for (expr, want) in cases {
             let out = run(&svc, &token, &format!("select {expr}"));
             assert_eq!(out.columns[0].ty.to_string(), want, "select {expr}");
         }
+        let out = run(
+            &svc,
+            &token,
+            "select ceil(1.55, 1.4), ceil(1.55, 0.4), floor(155.55, -1.5), ceil(1.55, '1.5'), \
+             ceil(1.55, 1e0), ceil(1.55, null), ceil(1.55, 1::float)",
+        );
+        let num = |unscaled, scale| Value::Number { unscaled, scale };
+        assert_eq!(
+            out.rows[0],
+            vec![
+                num(160, 2),
+                num(200, 2),
+                num(10_000, 2),
+                num(155, 2),
+                num(16, 1),
+                Value::Null,
+                Value::Float(1.6),
+            ]
+        );
     }
 
     #[test]
