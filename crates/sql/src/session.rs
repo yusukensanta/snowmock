@@ -35,6 +35,12 @@ struct Tokens<'a> {
     sql: &'a str,
     rest: Vec<(&'a Token, Span)>,
     pos: usize,
+    /// How far into `sql` [`Tokens::offset`] has read: the byte offset and its
+    /// line and column.
+    read: (usize, u64, u64),
+    /// The `L` of a number such as `3L`, which Snowflake reads as the next
+    /// parameter's name.
+    suffix: Option<String>,
     /// Where the statement ends.
     end: Location,
 }
@@ -56,6 +62,8 @@ pub(crate) fn compile(
             .map(|(t, s)| (t, *s))
             .collect(),
         pos: 0,
+        read: (0, 1, 1),
+        suffix: None,
         end,
     };
     let change = if t.keyword("SET") {
@@ -71,12 +79,18 @@ pub(crate) fn compile(
 fn set(t: &mut Tokens<'_>) -> SfResult<SessionChange> {
     let mut out = Vec::new();
     loop {
-        let name = t.name()?;
+        let name = match t.suffix.take() {
+            Some(name) => name,
+            None => t.name()?,
+        };
         if !matches!(t.peek(), Some(Token::Eq | Token::DoubleEq)) {
             return Err(t.unexpected());
         }
         t.pos += 1;
         out.push((name, value(t)?));
+        if t.suffix.is_some() {
+            continue;
+        }
         let comma = t.peek() == Some(&Token::Comma);
         if comma {
             t.pos += 1;
@@ -117,21 +131,28 @@ fn value(t: &mut Tokens<'_>) -> SfResult<SessionValue> {
     let Some(token) = t.peek() else {
         return Err(t.unexpected());
     };
-    let written = token.to_string();
     let out = match token {
-        Token::SingleQuotedString(s) => literal(LiteralKind::Text, s.clone(), written),
-        Token::DollarQuotedString(s) => literal(LiteralKind::Text, s.value.clone(), written),
-        Token::Number(..) => literal(LiteralKind::Number, written.clone(), written),
-        Token::Minus => {
-            t.pos += 1;
-            let Some(Token::Number(n, _)) = t.peek() else {
+        // Echoed as written, quotes and escapes included.
+        Token::SingleQuotedString(s) => literal(LiteralKind::Text, s.clone(), t.written()),
+        Token::DollarQuotedString(s) => literal(LiteralKind::Text, s.value.clone(), t.written()),
+        Token::Number(..) | Token::Minus => {
+            let sign = if *token == Token::Minus {
+                t.pos += 1;
+                "-"
+            } else {
+                ""
+            };
+            let Some(Token::Number(n, long)) = t.peek() else {
                 return Err(t.unexpected());
             };
-            let n = format!("-{n}");
+            if *long {
+                t.suffix = Some("L".to_string());
+            }
+            let n = format!("{sign}{n}");
             literal(LiteralKind::Number, n.clone(), n)
         }
         // A bind placeholder is not bound here: it is the text `?`.
-        Token::Placeholder(p) if p == "?" => literal(LiteralKind::Text, p.clone(), written),
+        Token::Placeholder(p) if p == "?" => literal(LiteralKind::Text, p.clone(), p.clone()),
         Token::Placeholder(p) => match select::variable_name(p) {
             Some(name) => SessionValue::Variable(name),
             None => return Err(t.unexpected()),
@@ -209,29 +230,44 @@ impl<'a> Tokens<'a> {
         }
     }
 
+    /// The next token as written.
+    fn written(&mut self) -> String {
+        self.pos += 1;
+        let written = self.text(self.pos - 1);
+        self.pos -= 1;
+        written
+    }
+
     /// The statement text from token `first` to the one before `pos`.
-    fn text(&self, first: usize) -> String {
-        let (Some((_, start)), Some((_, end))) =
+    fn text(&mut self, first: usize) -> String {
+        let (Some(&(_, start)), Some(&(_, end))) =
             (self.rest.get(first), self.rest.get(self.pos - 1))
         else {
             return String::new();
         };
-        let mut at = (1u64, 1u64);
-        let mut out = String::new();
-        for c in self.sql.chars() {
-            if at >= (end.end.line, end.end.column) {
+        let from = self.offset(start.start);
+        let to = self.offset(end.end);
+        self.sql[from..to].to_string()
+    }
+
+    /// The byte offset of `at`. It reads on from the last one asked for, so
+    /// that all of them together read the statement once: `at` must not be
+    /// before it.
+    fn offset(&mut self, at: Location) -> usize {
+        let (mut offset, mut line, mut column) = self.read;
+        for c in self.sql[offset..].chars() {
+            if (line, column) >= (at.line, at.column) {
                 break;
             }
-            if at >= (start.start.line, start.start.column) {
-                out.push(c);
-            }
-            at = if c == '\n' {
-                (at.0 + 1, 1)
+            offset += c.len_utf8();
+            (line, column) = if c == '\n' {
+                (line + 1, 1)
             } else {
-                (at.0, at.1 + 1)
+                (line, column + 1)
             };
         }
-        out
+        self.read = (offset, line, column);
+        offset
     }
 
     /// Snowflake's syntax error at the next token.
@@ -284,6 +320,39 @@ mod tests {
             change("alter /* c */ session\nunset a, B;"),
             SessionChange::Unset(vec!["a".into(), "B".into()])
         );
+    }
+
+    #[test]
+    fn text_is_cut_as_written_across_lines_and_wide_characters() {
+        let SessionChange::Set(set) =
+            change("alter session set a = 'é''s'\n  b = Ab.\n\"é x\" c = 'a\\'b'")
+        else {
+            panic!("not SET");
+        };
+        let written: Vec<_> = set
+            .into_iter()
+            .map(|(_, value)| match value {
+                SessionValue::Literal(l) => (l.value, l.written),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        let pair = |v: &str, w: &str| (v.to_string(), w.to_string());
+        assert_eq!(
+            written,
+            [
+                pair("é's", "'é''s'"),
+                pair("Ab.\n\"é x\"", "Ab.\n\"é x\""),
+                pair("a'b", "'a\\'b'"),
+            ]
+        );
+    }
+
+    /// Reading a value's text once rescanned the statement from its start, so
+    /// this took minutes.
+    #[test]
+    fn a_long_list_of_words_is_read_once() {
+        let sql = format!("alter session set {}", "query_tag = a ".repeat(50_000));
+        assert!(matches!(change(&sql), SessionChange::Set(set) if set.len() == 50_000));
     }
 
     #[test]

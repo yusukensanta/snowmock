@@ -19,7 +19,7 @@ How far each Snowflake command and function is supported is tracked in `registry
 | Number literals, arithmetic | Types, rounding and errors match recordings; strings as operands fail | [arithmetic](internals/arithmetic.md) |
 | `IFF`, `CASE`, `DECODE`, `COALESCE`, `NVL`, `NVL2` | `IFF` types, nullability and errors match recordings; all take the widest branch's length or scale; `COALESCE`, `NVL`, `NVL2` are typed and nullable as Snowflake does for numbers (#258) | [conditional-expressions](internals/conditional-expressions.md) |
 | Pruning | min/max/NULL-count only | [pruning](internals/pruning.md) |
-| Session parameters | Set at login only | [parameters](internals/parameters.md) |
+| Session parameters | Set at login or by `ALTER SESSION`; only `TIMEZONE` and `WEEK_START` have an effect | [parameters](internals/parameters.md) |
 | `UPDATE`, `DELETE`, `MERGE`, views, transactions, Time Travel | Not yet | |
 
 ## Limitations

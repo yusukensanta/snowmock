@@ -3803,6 +3803,8 @@ mod tests {
         let token = login(&svc).session_token;
         for (value, key, want) in [
             ("query_tag = 'it''s'", "QUERY_TAG", "it's"),
+            ("query_tag = 'a\\\\b'", "QUERY_TAG", "a\\b"),
+            ("query_tag = \"a\"\"b\"", "QUERY_TAG", "a\"b"),
             ("query_tag = $$x y$$", "QUERY_TAG", "x y"),
             ("query_tag = \"AbC\"", "QUERY_TAG", "AbC"),
             ("query_tag = Ab.cD", "QUERY_TAG", "Ab.cD"),
@@ -3922,6 +3924,14 @@ mod tests {
             ("set week_start = \"3\"", value("\"3\"", "WEEK_START")),
             ("set week_start = Abc", value("Abc", "WEEK_START")),
             ("set week_start = 2.0", value("2.0", "WEEK_START")),
+            ("set week_start = 'it''s'", value("'it''s'", "WEEK_START")),
+            ("set autocommit = 'it\\'s'", value("'it\\'s'", "AUTOCOMMIT")),
+            ("set autocommit = $$it's$$", value("$$it's$$", "AUTOCOMMIT")),
+            (
+                "set week_start = \"a\"\"b\"",
+                value("\"a\"\"b\"", "WEEK_START"),
+            ),
+            ("set timezone = 'it''s'", value("it's", "TIMEZONE")),
             ("set week_start = 1e0", value("1e0", "WEEK_START")),
             ("set week_start = true", value("true", "WEEK_START")),
             ("set week_start = ?", value("?", "WEEK_START")),
@@ -4008,6 +4018,15 @@ mod tests {
             ("alter session unset (query_tag)", 20, "("),
             ("alter session unset query_tag,", 30, "<EOF>"),
             ("alter session unset query_tag week_start", 40, "<EOF>"),
+            // An `L` suffix is read as the next parameter's name.
+            ("alter session set lock_timeout = 3L", 35, "<EOF>"),
+            ("alter session set lock_timeout = -3L", 36, "<EOF>"),
+            ("alter session set lock_timeout = -3 L", 37, "<EOF>"),
+            (
+                "alter session set lock_timeout = 3L, week_start = 1",
+                35,
+                ",",
+            ),
         ] {
             let message = format!(
                 "SQL compilation error:\nsyntax error line 1 at position {position} unexpected '{found}'."
@@ -4045,6 +4064,33 @@ mod tests {
         }
         assert_eq!(describe("alter session set nope = 1").0, "001006");
         assert_eq!(parameter(&svc, &token, "WEEK_START").1, "");
+    }
+
+    #[test]
+    fn alter_session_changes_what_later_statements_compute() {
+        // 2024-05-19 20:00 UTC: Sunday in Los Angeles, Monday in Tokyo.
+        let clock = VirtualClock::starting_at(Timestamp::from_micros(1_716_148_800_000_000));
+        let svc = Service::new(Arc::new(clock));
+        let token = login(&svc).session_token;
+        let now = || {
+            let out = run(
+                &svc,
+                &token,
+                "select current_date()::varchar as \"d\", \
+                 trunc(current_date(), 'week')::varchar as \"w\", \
+                 current_time()::varchar as \"t\"",
+            );
+            ["d", "w", "t"].map(|column| texts(&out, column).remove(0))
+        };
+        assert_eq!(now(), ["2024-05-19", "2024-05-13", "13:00:00"]);
+        run(&svc, &token, "alter session set week_start = 7");
+        assert_eq!(now(), ["2024-05-19", "2024-05-19", "13:00:00"]);
+        run(&svc, &token, "alter session set timezone = 'Asia/Tokyo'");
+        assert_eq!(now(), ["2024-05-20", "2024-05-19", "05:00:00"]);
+        run(&svc, &token, "alter session unset week_start");
+        assert_eq!(now(), ["2024-05-20", "2024-05-20", "05:00:00"]);
+        run(&svc, &token, "alter session unset timezone");
+        assert_eq!(now(), ["2024-05-19", "2024-05-13", "13:00:00"]);
     }
 
     #[test]

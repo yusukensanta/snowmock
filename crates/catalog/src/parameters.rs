@@ -179,7 +179,8 @@ pub struct Literal {
     pub kind: LiteralKind,
     /// The value it stands for.
     pub value: String,
-    /// As written, the form a type error echoes it in.
+    /// As written, quotes and escapes included: the form a type error echoes
+    /// it in.
     pub written: String,
 }
 
