@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.13.0](https://github.com/yusukensanta/snowmock/compare/v0.12.0...v0.13.0) (2026-12-22)
+
+
+### Features
+
+* **exec:** DATE_TRUNC, DAYOFWEEK, WEEK and YEAROFWEEK follow the session's week parameters ([#292](https://github.com/yusukensanta/snowmock/issues/292)) ([c42b849](https://github.com/yusukensanta/snowmock/commit/c42b8496d37fdc7095c5f3c246d20a8e962956a4))
+* **infra:** release watcher for Snowflake releases and drivers ([#288](https://github.com/yusukensanta/snowmock/issues/288)) ([01d0516](https://github.com/yusukensanta/snowmock/commit/01d0516a1dd34a7cf9a81f2abe139b6231e6b36b))
+
+
+### Bug Fixes
+
+* **exec:** CONCAT, CONCAT_WS, GREATEST and LEAST return NULL for a NULL argument ([#289](https://github.com/yusukensanta/snowmock/issues/289)) ([5df9152](https://github.com/yusukensanta/snowmock/commit/5df9152c43cd3d7a4942a0686f36a1bf6d68a442))
+
 ## [0.12.0](https://github.com/yusukensanta/snowmock/compare/v0.11.0...v0.12.0) (2026-12-22)
 
 
