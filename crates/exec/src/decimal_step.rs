@@ -240,6 +240,14 @@ mod tests {
     }
 
     #[test]
+    fn a_scale_reads_as_a_whole_place() {
+        assert_eq!(whole_places(-25, 1), Ok(-3));
+        assert_eq!(whole_places(-24, 1), Ok(-2));
+        assert_eq!(whole_places(7, 0), Ok(7));
+        assert_eq!(whole_places(1, 39), Err(Failure::Unsupported));
+    }
+
+    #[test]
     fn a_place_below_the_scale_changes_nothing() {
         assert_eq!(step(true, (155, 2, P), (40, 0)), Ok(155));
         assert_eq!(step(false, (155, 2, P), (i128::MAX, 0)), Ok(155));

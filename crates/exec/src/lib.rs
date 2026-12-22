@@ -1067,8 +1067,8 @@ mod tests {
 
     #[test]
     fn ceil_floor_of_a_string_or_float_with_a_scale_follow_snowflake() {
-        // Recorded on Snowflake 2026-12-21 (#264, #274): with a scale a string
-        // is a NUMBER typed as ROUND types it (a column is read as
+        // Recorded on Snowflake 2026-12-21 (#264, #274): with a scale (not a
+        // string or NULL) a string is a NUMBER typed as ROUND types it (a column is read as
         // NUMBER(18,5), a literal by its digits), and a FLOAT stays a FLOAT.
         let engine = Engine::new(PartitionStore::in_memory());
         let from = "from (select '155.55' s, cast(155.55 as double) f, cast(1 as int) k)";
@@ -1294,6 +1294,24 @@ mod tests {
                 n(0, 0),
             ]
         );
+        // A negative value with a fraction scale; a constant place past the
+        // digits is not planned.
+        let res = engine
+            .query(
+                "select snowmock_floor(-1.55, 0.5), snowmock_ceil(-1.55, 0.5)",
+                vec![],
+                T0,
+            )
+            .unwrap();
+        assert_eq!(res.rows[0], vec![n(-160, 2), n(-150, 2)]);
+        let err = engine
+            .query(
+                "select snowmock_ceil(cast(55 as decimal(38,0)), -38)",
+                vec![],
+                T0,
+            )
+            .unwrap_err();
+        assert_eq!(err.code, "SNOWMOCK-0001", "{err:?}");
         // A place past the type's digits overflows as it does on Snowflake.
         let err = engine
             .query(
