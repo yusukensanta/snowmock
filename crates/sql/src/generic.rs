@@ -27,12 +27,12 @@ use snowmock_catalog::object_types::{self, ObjectType, Verb};
 use snowmock_catalog::show::ShowFilter;
 use snowmock_core::{Ident, SfError, SfResult};
 use sqlparser::dialect::SnowflakeDialect;
-use sqlparser::tokenizer::{Span, Token, Tokenizer};
+use sqlparser::tokenizer::{Location, Span, Token, Tokenizer};
 
 use crate::names::ObjName;
 use crate::types::sf_type;
-use crate::variable;
 use crate::{Compiled, ParamScope, ShowScope};
+use crate::{session, variable};
 
 /// Words that may sit between `CREATE [OR REPLACE]` and the object type.
 const MODIFIERS: &[&str] = &[
@@ -430,6 +430,12 @@ fn create(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
     })())
 }
 
+/// Whether `ALTER` is followed by `SESSION`, and not by the object type
+/// `SESSION POLICY`.
+fn is_session(c: &Cursor<'_>) -> bool {
+    c.word_at(0).as_deref() == Some("SESSION") && c.word_at(1).as_deref() != Some("POLICY")
+}
+
 fn alter(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
     let ty = match type_after(c, Verb::Alter)? {
         Ok(ty) => ty,
@@ -760,6 +766,12 @@ pub(crate) fn compile(sql: &str) -> Option<SfResult<Compiled>> {
     c.pos += 1;
     match verb.as_str() {
         "CREATE" => create(&mut c),
+        "ALTER" if is_session(&c) => {
+            c.pos += 1;
+            let end = spans.last().map_or(Location::new(1, 1), |s| s.end);
+            let from = c.idx.get(c.pos).copied().unwrap_or(tokens.len());
+            Some(session::compile(sql, &tokens[from..], &spans[from..], end))
+        }
         "ALTER" => alter(&mut c),
         "DROP" => drop(&mut c),
         "UNDROP" => undrop(&mut c),

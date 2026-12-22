@@ -112,6 +112,30 @@ def test_timestamp_ltz_renders_in_the_session_time_zone(connect, time_zone):
     )
 
 
+def test_alter_session_set_timezone_changes_how_timestamps_render(conn):
+    # Recorded on Snowflake (#255): the statement's own response already
+    # reports the new zone, and UNSET goes back to the default.
+    cur = conn.cursor()
+
+    def now():
+        return cur.execute("select current_timestamp()").fetchone()[0]
+
+    cur.execute("alter session set timezone = 'Asia/Tokyo' query_tag = 'e2e'")
+    assert cur.fetchall() == [("Statement executed successfully.",)]
+    assert str(now().tzinfo) == "Asia/Tokyo"
+    assert now().utcoffset() == timedelta(hours=9)
+    shown = cur.execute("show parameters like 'QUERY_TAG' in session").fetchall()
+    assert [(r[1], r[3]) for r in shown] == [("e2e", "SESSION")]
+
+    with pytest.raises(ProgrammingError) as error:
+        cur.execute("alter session set timezone = 'UTC', week_start = 8")
+    assert (error.value.errno, error.value.sqlstate) == (1008, "22023")
+    assert str(now().tzinfo) == "Asia/Tokyo"
+
+    cur.execute("alter session unset timezone, query_tag")
+    assert str(now().tzinfo) == "America/Los_Angeles"
+
+
 def test_current_timestamp_is_ltz_in_the_session_time_zone(connect):
     # Recorded on Snowflake (#136): CURRENT_TIMESTAMP is TIMESTAMP_LTZ (type
     # code 6) with scale 9, with or without parentheses.
