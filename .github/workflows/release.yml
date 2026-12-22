@@ -36,9 +36,9 @@ jobs:
           - { target: x86_64-unknown-linux-gnu, os: ubuntu-24.04 }
           - { target: aarch64-unknown-linux-gnu, os: ubuntu-24.04-arm }
           - { target: aarch64-apple-darwin, os: macos-15 }
-          # Cross-compiled on Apple silicon: Homebrew has no prebuilt packages for
-          # Intel any more, so toolchain setup on an Intel runner builds them from
-          # source and can fail (v0.12.0), and GitHub retires those runners in 2027.
+          # Cross-compiled on Apple silicon: Homebrew no longer builds new packages
+          # for Intel, so toolchain setup on an Intel runner may compile them from
+          # source and can fail (v0.12.0).
           - { target: x86_64-apple-darwin, os: macos-15 }
           - { target: x86_64-pc-windows-msvc, os: windows-2025 }
     runs-on: ${{ matrix.os }}
@@ -46,7 +46,9 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with: { ref: '${{ inputs.tag }}' }
       - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2
-        with: { target: '${{ matrix.target }}' }
+        # The automatic cache key has the runner's CPU but not the target, which
+        # the two macOS jobs would otherwise share.
+        with: { target: '${{ matrix.target }}', cache-key: '${{ matrix.target }}' }
       # The release commit already bumps the workspace versions in Cargo.lock
       # (release-please-config.json); this sync is a fallback in case that ever
       # misses a crate. Only workspace crates change; dependencies stay as
