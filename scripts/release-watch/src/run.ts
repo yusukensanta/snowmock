@@ -9,7 +9,7 @@ export interface Options {
   tracker: IssueTracker | undefined;
   /** Items dated before this day are never filed. */
   since: string;
-  /** `source/id` of undated items that already existed at the baseline. */
+  /** `source/id` of old items to leave out for as long as they carry no date. */
   skip?: ReadonlySet<string>;
   /** Most item issues one run files. */
   max: number;
@@ -58,7 +58,7 @@ export async function run({ sources, tracker, since, max, skip, create, fetchTex
   // An undated item is news only while it is still pending.
   const recent = items
     .filter((i) => (i.date === undefined ? i.pending : i.date >= since))
-    .filter((i) => !skip?.has(`${i.source}/${i.id}`));
+    .filter((i) => i.date !== undefined || !skip?.has(`${i.source}/${i.id}`));
   log(`Baseline: left out ${items.length - recent.length} entries (older than ${since}, or known old and undated).`);
   const unique = new Map(recent.map((i) => [marker(i.source, i.id), i]));
   const fresh = [...unique].filter(([key]) => !filed(key)).map(([, item]) => item);
@@ -71,17 +71,24 @@ export async function run({ sources, tracker, since, max, skip, create, fetchTex
   }
 
   const planned = [...broken, ...fresh.slice(0, max).map(renderIssue)];
+  let done = 0;
   for (const [n, issue] of planned.entries()) {
     const link = /^- Link: (.*)$/m.exec(issue.body)?.[1] ?? '';
     log(`${create ? 'creating' : 'would create'} [${issue.labels.join(', ')}] ${issue.title} ${link}`.trimEnd());
     if (!create) continue;
     try {
       await tracker?.create(issue);
+      done++;
     } catch (error) {
-      log(`Stopped after ${n} of ${planned.length}: ${message(error)}`);
-      return { planned, failed: true };
+      failed = true;
+      // 422 is about this one issue; anything else would hit the next as well.
+      if ((error as { status?: unknown }).status !== 422) {
+        log(`Stopped after ${n} of ${planned.length}: ${message(error)}`);
+        return { planned, failed };
+      }
+      log(`Skipped ${issue.title}: ${message(error)}`);
     }
   }
-  log(`${create ? 'Created' : 'Dry run, would create'}: ${planned.length}`);
+  log(create ? `Created: ${done}` : `Dry run, would create: ${planned.length}`);
   return { planned, failed };
 }

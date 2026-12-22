@@ -35,6 +35,5 @@ ${table(row(['**December 9, 2026**', 'Widgets', '[Widgets: the \`frob\` column [
 ${table(
   row(['**TBD**', 'Gadgets', '[Gadgets get a knob (Pending)](/release-notes/bcr-bundles/un-bundled/bcr-made-up-slug)', '']),
   row(['**January 18, 2027**', 'Gizmos', '[Gizmos default to on](/release-notes/bcr-bundles/un-bundled/bcr-9002)', 'None']),
-  row(['**Soon**', 'Nothing linked yet', 'Unannounced', '']),
 )}
 `;

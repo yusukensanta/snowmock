@@ -11,6 +11,15 @@ export interface ExistingIssue {
   open: boolean;
 }
 
+export class HttpError extends Error {
+  readonly status: number;
+
+  constructor(message: string, status: number) {
+    super(message);
+    this.status = status;
+  }
+}
+
 export interface IssueTracker {
   /** Every issue that can carry one of our markers, open and closed. */
   list(): Promise<ExistingIssue[]>;
@@ -71,7 +80,7 @@ export class GitHubTracker implements IssueTracker {
     };
     if (this.#token !== undefined) headers.authorization = `Bearer ${this.#token}`;
     const response = await this.#fetch(url, { ...init, headers, signal: AbortSignal.timeout(30_000) });
-    if (!response.ok) throw new Error(`GitHub ${init.method ?? 'GET'} issues: HTTP ${response.status}`);
+    if (!response.ok) throw new HttpError(`GitHub ${init.method ?? 'GET'} issues: HTTP ${response.status}`, response.status);
     return response;
   }
 }

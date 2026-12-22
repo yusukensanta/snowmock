@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
+import * as fetching from '../src/fetch.ts';
 import { fetchText } from '../src/fetch.ts';
 import { GitHubTracker } from '../src/github.ts';
 import { main } from '../src/main.ts';
@@ -96,6 +98,33 @@ test('main rejects a bad command line, and --create without a token', async () =
   }
   await assert.rejects(main(['--create'], {}, world.fetch, quiet), /GITHUB_TOKEN/);
   await assert.rejects(main(['--create', '--repo', 'o/r'], {}, world.fetch, quiet), /GITHUB_TOKEN/);
+});
+
+test('the baseline ids reach the run from main', async () => {
+  const page = unbundledPage.replace('bcr-made-up-slug', 'bcr-2118');
+  const f = fakeFetch((url) => {
+    if (url.includes('/releases')) return json(releases);
+    if (url.endsWith('llms.txt')) return new Response(serverIndex);
+    return new Response(url.includes('unbundled') ? page : bundlesPage);
+  });
+  const lines: string[] = [];
+  assert.equal(await main(['--max', '100'], {}, f.fetch, (l) => { lines.push(l); }), 0);
+  assert.match(lines.join('\n'), /bcr-9001/);
+  assert.doesNotMatch(lines.join('\n'), /bcr-2118/);
+});
+
+test('a response over the size limit is refused, and not retried', async () => {
+  const big = fakeFetch(() => new Response('x'.repeat(11 * 1024 * 1024)));
+  await assert.rejects(fetchText('https://docs.snowflake.com/a', { fetch: big.fetch, sleep: noSleep }), /larger than/);
+  assert.equal(big.calls.length, 1);
+  const fine = fakeFetch(() => new Response('é'.repeat(1024 * 1024)));
+  assert.equal((await fetchText('https://docs.snowflake.com/a', { fetch: fine.fetch })).length, 1024 * 1024);
+});
+
+test('every source hanging still ends two minutes before the job is killed', () => {
+  const workflow = readFileSync(new URL('../../../.github/workflows/release-watch.yml', import.meta.url), 'utf8');
+  const jobMs = Number(/timeout-minutes: (\d+)/.exec(workflow)?.[1]) * 60_000;
+  assert.ok(SOURCES.length * fetching.WORST_CASE_MS <= jobMs - 120_000, String(fetching.WORST_CASE_MS));
 });
 
 test('every source is https on the two hosts we expect', () => {

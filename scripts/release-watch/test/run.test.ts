@@ -76,6 +76,13 @@ test('an item named in the baseline list is never filed', async () => {
   assert.deepEqual(tracker.created.map((i) => i.title), ['Server release: Release new (no date yet)']);
 });
 
+test('a baseline id is skipped only while it has no date', async () => {
+  const tracker = new FakeTracker();
+  const { opts } = setup({ 'https://x/server': [item('old', '2027-03-01', { pending: true })] }, tracker);
+  await run({ ...opts, skip: new Set(['server/old']) });
+  assert.deepEqual(tracker.created.map((i) => i.title), ['Server release: Release old (2027-03-01)']);
+});
+
 test('the cap keeps the oldest and reports the rest', async () => {
   const tracker = new FakeTracker();
   const { opts, lines } = setup({ 'https://x/server': [item('c', '2026-12-04'), item('a', '2026-12-02'), item('b', '2026-12-03')] }, tracker);
@@ -144,6 +151,42 @@ test('a failed create stops further creation and fails the run', async () => {
   const { opts, lines } = setup({ 'https://x/server': [item('1', '2026-12-02'), item('2', '2026-12-02')] }, tracker);
   assert.equal((await run(opts)).failed, true);
   assert.equal(lines.filter((l) => l.includes('HTTP 403')).length, 1);
+});
+
+const httpError = (status: number) => Object.assign(new Error(`HTTP ${status}`), { status });
+
+test('an issue GitHub rejects as invalid does not stop the others', async () => {
+  const tracker = new FakeTracker();
+  const create = tracker.create.bind(tracker);
+  tracker.create = async (issue) => {
+    if (issue.title.includes('Release 1')) throw httpError(422);
+    await create(issue);
+  };
+  const { opts, lines } = setup({ 'https://x/server': [item('1', '2026-12-02'), item('2', '2026-12-03')] }, tracker);
+  assert.equal((await run(opts)).failed, true);
+  assert.deepEqual(tracker.created.map((i) => i.title), ['Server release: Release 2 (2026-12-03)']);
+  assert.match(lines.join('\n'), /Release 1.*HTTP 422/);
+  assert.ok(lines.includes('Created: 1'));
+});
+
+test('any other create error stops the run', async () => {
+  for (const status of [401, 403, 429, 500, 503]) {
+    let calls = 0;
+    const tracker = new FakeTracker();
+    tracker.create = async () => { calls++; throw httpError(status); };
+    const { opts } = setup({ 'https://x/server': [item('1', '2026-12-02'), item('2', '2026-12-03')] }, tracker);
+    assert.equal((await run(opts)).failed, true);
+    assert.equal(calls, 1, String(status));
+  }
+});
+
+test('a title stays within GitHub\'s 256 characters after escaping, and keeps its date', () => {
+  for (const long of ['@'.repeat(300), '#1 '.repeat(100), '\u{1F600}'.repeat(300)]) {
+    const { title, body } = renderIssue(item('1', '2026-12-02', { title: long }));
+    assert.ok([...title].length <= 256, `${[...title].length}`);
+    assert.ok(title.endsWith(' (2026-12-02)'));
+    assert.ok(title.isWellFormed() && body.isWellFormed());
+  }
 });
 
 test('fetched titles notify nobody and cannot forge a marker', () => {

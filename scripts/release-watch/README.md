@@ -34,8 +34,9 @@ Tests and type check: `pnpm install && pnpm typecheck && pnpm test`.
 - **Baseline:** items dated before `2026-12-01` are never filed (`SINCE` in
   `src/main.ts`). A server release is dated by its last day, a bundle by the
   release that introduced it, an unbundled change by the date in its table row.
-  An undated item is filed only while it is pending; eight old undated changes
-  are listed in `UNDATED_AT_BASELINE`.
+  An undated item is filed only while it is pending. Nine old undated changes
+  are listed in `UNDATED_AT_BASELINE`; one of them is filed after all if the
+  page gives it a date on or after the baseline.
 - **Cap:** at most 10 item issues per run, oldest first. The run prints what it
   left out, and later runs file it.
 - **No duplicates:** each issue body ends with a hidden marker such as
@@ -45,4 +46,9 @@ Tests and type check: `pnpm install && pnpm typecheck && pnpm test`.
   issue rather than delete it, and keep the marker.
 - **Broken source:** a source that cannot be fetched or parses to nothing gets
   one `watcher-broken` issue while one is open. The other sources still run and
-  the run fails.
+  the run fails. A response over 10 MB counts as not fetched.
+- **Partly read source:** an entry that cannot be read (an unrecognised link, a
+  missing date, a table with other columns, a renamed section) is printed as a
+  problem. The run files the other items and then fails. No issue is opened.
+- **Create errors:** an issue GitHub rejects as invalid (HTTP 422) is skipped
+  and the rest are filed; any other error stops the run. Either way it fails.

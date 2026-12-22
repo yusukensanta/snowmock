@@ -11,7 +11,7 @@ export const MAX_PER_RUN = 10;
  * Pending unbundled changes that carry no date although they are old, as the
  * page listed them on 2026-12-23. A date cannot keep these out.
  */
-const UNDATED_AT_BASELINE = ['792', '1321', '1944', '1960', '2117', '2118', '2241', '209969'].map(
+const UNDATED_AT_BASELINE = ['792', '908', '1321', '1944', '1960', '2117', '2118', '2241', '209969'].map(
   (n) => `behavior-unbundled/bcr-${n}`,
 );
 

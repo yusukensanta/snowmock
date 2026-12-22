@@ -15,7 +15,7 @@ export function parseReleases(text: string, { source, repo, product }: ReleaseFe
   for (const release of releases as Record<string, unknown>[]) {
     if (release.draft === true || release.prerelease === true) continue;
     const { tag_name: tag, published_at: published } = release;
-    if (typeof tag !== 'string' || !/^[\w.+-]{1,60}$/.test(tag) || typeof published !== 'string') {
+    if (typeof tag !== 'string' || !/^[\w.+-]{1,60}$/.test(tag) || typeof published !== 'string' || !/^\d{4}-\d{2}-\d{2}T/.test(published)) {
       problems.push(`a ${product} release has an unreadable tag or date`);
       continue;
     }

@@ -19,7 +19,11 @@ export const brokenMarker = (source: SourceId): string => `<!-- release-watch:br
 
 /** One line of fetched text, with nothing that could open a comment or code span. */
 const oneLine = (text: string): string =>
-  text.replace(/[\p{Cc}\p{Cf}\s]+/gu, ' ').replace(/[`<>]/g, '').trim().slice(0, 200);
+  cut(text.replace(/[\p{Cc}\p{Cf}\s]+/gu, ' ').replace(/[`<>]/g, '').trim(), 200);
+
+/** The first `max` characters, counted as code points so that none is split. */
+const cut = (text: string, max: number): string => [...text].slice(0, max).join('');
+const TITLE_LIMIT = 256; // GitHub's, for an issue title
 
 /** A zero-width space keeps GitHub from reading a mention or an issue reference. */
 const ZERO_WIDTH_SPACE = String.fromCharCode(0x200b);
@@ -29,8 +33,10 @@ export function renderIssue(item: Item): NewIssue {
   const { prefix, label, line } = KIND[item.source];
   const title = oneLine(item.title);
   const date = item.date ?? 'no date yet';
+  const suffix = ` (${date})`;
   return {
-    title: `${prefix}: ${inert(title)} (${date})`,
+    // Cut after escaping, which lengthens the text.
+    title: cut(`${prefix}: ${inert(title)}`, TITLE_LIMIT - suffix.length) + suffix,
     body: [
       // In a code span GitHub links and notifies nothing.
       `\`${title}\``,
