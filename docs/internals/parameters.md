@@ -33,7 +33,18 @@ References: [Parameters](https://docs.snowflake.com/en/sql-reference/parameters)
     - A number must be written as an integer: digits with an optional sign. It is stored without a `+` or leading zeros (`"+7"` and `"007"` become `7`, `"7"` as text is fine). Anything else (`"7.0"`, `2.5`, `" 7"`, `"abc"`, JSON null) is dropped without an error, like an unknown name, and the login still succeeds. When a later duplicate is dropped this way, an earlier valid value stays.
   - A value that fits its type is then checked against the parameter's rules. One failure fails the whole login, and no session is created. The connector itself wraps the message (`Failed to login: Login error: …, code: 1008`). Which parameter is reported when several break a rule is not recorded; snowmock reports the first by name.
   - `Service::login` stores the result on the session.
-- **Time zone**: the login response and every query response carry a `parameters` list. Its `TIMEZONE` is the session's effective one: the value sent at login, or else the default (`parameters::effective`). Drivers render `TIMESTAMP_LTZ` values in that zone. Snowflake sends them as instants, and so does snowmock. Recorded in issue #103: with `TIMEZONE=Asia/Tokyo` the Python connector returns `2024-01-01 00:00 +0000` as 09:00 in `Asia/Tokyo`. `TIMESTAMP_NTZ` and `TIMESTAMP_TZ` don't depend on it. `CURRENT_TIMESTAMP` (with or without parentheses) is a `TIMESTAMP_LTZ(9)` as well, so it too renders in the session zone (recorded in #136). The engine's own `now()` has no zone and would come out `TIMESTAMP_NTZ`. So `exec` registers its own current-time functions (`crates/exec/src/now.rs`). They return UTC instants, the way `TIMESTAMP_LTZ` columns are stored. The engine's session time zone stays unset, because setting it would also give a zone to `TO_TIMESTAMP`, which Snowflake types `TIMESTAMP_NTZ`. Recorded in #138:
+- **`ALTER SESSION SET` and `UNSET`** (recorded 2026-12-23, #255) change the same session map. `snowmock-sql` (`session.rs`) reads the statement, `parameters::session_changes` checks it and `snowmock-service` applies it. The result is the `status` row `Statement executed successfully.`, statement type `0x4100`.
+  - `SET name = value` takes one or several assignments, with or without commas. `UNSET name, ...` needs the commas. Neither takes parentheses or `IF EXISTS`.
+  - All changes are applied or none.
+  - Unlike login, a value must be written as the parameter's type. A boolean is `TRUE` or `FALSE` in any case (not `'true'`, `1` or `on`). A number is an integer literal, `-` allowed (not `'3'`, `2.0` or `+3`). A string is a string literal or a word: an unquoted word is upper-cased (`utc` is `UTC`), a quoted or dotted one kept. A number or a boolean is not a string. A wrong type fails with `001008`, echoing the value as written.
+  - `$name` takes the session variable's value, which must have the parameter's type: a variable holding `'7'` is not a number. A NULL variable fails with `001110`, an unset one with `002211`. No other expression is accepted, and `?` is the text `?`, not a bind.
+  - `NULL`, `DEFAULT` and `UNSET` remove the session's value. The default applies again, not the value sent at login.
+  - Names match in any case; a quoted name never matches. An unknown parameter fails with `001006`, and so do `MAX_CONCURRENCY_LEVEL` and the user parameters other than `NETWORK_POLICY`, which fails with `001009`. `STATEMENT_TIMEOUT_IN_SECONDS` and `STATEMENT_QUEUED_TIMEOUT_IN_SECONDS` can be set.
+  - A name written twice fails with `001424`. Two spellings of one name pass, and the later one counts.
+  - When several things are wrong, the order is: a repeated name, then an unknown name or variable (in statement order), then a wrong type, then `NETWORK_POLICY`, then the parameters' own rules (by parameter name).
+  - A describe-only request checks the names and then fails with `000007`.
+  - The response to the statement already reports the new `TIMEZONE`.
+- **Time zone**: the login response and every query response carry a `parameters` list. Its `TIMEZONE` is the session's effective one: the value sent at login or set by `ALTER SESSION`, or else the default (`parameters::effective`). Drivers render `TIMESTAMP_LTZ` values in that zone. Snowflake sends them as instants, and so does snowmock. Recorded in issue #103: with `TIMEZONE=Asia/Tokyo` the Python connector returns `2024-01-01 00:00 +0000` as 09:00 in `Asia/Tokyo`. `TIMESTAMP_NTZ` and `TIMESTAMP_TZ` don't depend on it. `CURRENT_TIMESTAMP` (with or without parentheses) is a `TIMESTAMP_LTZ(9)` as well, so it too renders in the session zone (recorded in #136). The engine's own `now()` has no zone and would come out `TIMESTAMP_NTZ`. So `exec` registers its own current-time functions (`crates/exec/src/now.rs`). They return UTC instants, the way `TIMESTAMP_LTZ` columns are stored. The engine's session time zone stays unset, because setting it would also give a zone to `TO_TIMESTAMP`, which Snowflake types `TIMESTAMP_NTZ`. Recorded in #138:
   - Each one is the statement's single start instant; only the type differs.
   - The start instant comes from the service's clock (`snowmock_core::Clock`), so a virtual clock sets it. The engine would take it from the system clock each time it plans a statement; `exec` gives every plan the time the service passed instead (#140). `CURRENT_DATE`, `CURRENT_TIME` and the `DEFAULT`s an `INSERT` fills in use the same instant.
   - `CURRENT_TIMESTAMP` and its alias `LOCALTIMESTAMP` (Snowflake's errors for the alias name `CURRENT_TIMESTAMP`) take an optional precision. The result is `TIMESTAMP_LTZ(p)`.
@@ -48,19 +59,29 @@ References: [Parameters](https://docs.snowflake.com/en/sql-reference/parameters)
   - Outside 0–9 it fails with `001815` (`Invalid time scale: 10. …`). A precision that isn't an integer constant fails with `001046`, naming `CURRENT_TIME` for the alias too. More than one argument fails with `000939`.
   - The engine learns the zone with the start time: `Engine::query`, `describe` and `insert` take a `StatementTime` (start instant and zone), which the service fills from `CatalogExec.now` and the session's effective `TIMEZONE`. `exec` registers `current_time` per statement with that zone. It converts the start instant with the tz database Arrow ships (`chrono-tz`); the catalog checks names against `jiff-tzdb`, so a name only one of them knows fails at planning with an internal error.
 - **`CURRENT_DATE`** (with or without parentheses) is the date in the session's `TIMEZONE`, as a `DATE` that is not nullable. With `Pacific/Chatham` (#147) and `Pacific/Kiritimati` (#186) it was already the next day while UTC was not. It takes no argument: `current_date(1)` and `current_date(null)` fail with `000939`. `exec` registers it next to `current_time`, with the same zone and start instant.
-- **Scopes**: `SESSION` (and `SHOW PARAMETERS` with no scope) reports the values sent at login with level `SESSION` and defaults for the rest. `ACCOUNT` shows defaults. `IN USER u` / `IN WAREHOUSE w` look the object up (`002003` when it is missing) and report its overrides.
+- **Scopes**: `SESSION` (and `SHOW PARAMETERS` with no scope) reports the values sent at login or set by `ALTER SESSION` with level `SESSION` and defaults for the rest. `ACCOUNT` shows defaults. `IN USER u` / `IN WAREHOUSE w` look the object up (`002003` when it is missing) and report its overrides.
 
 ## Differences
 
-- `ALTER ACCOUNT SET …` and `ALTER SESSION SET …` are not supported yet, so the account level always shows defaults and the session level shows only what the client sent at login.
-- Of the parameters sent at login, only `TIMEZONE` changes behaviour. The others only change what `SHOW PARAMETERS` reports. The `TIMEZONE` part is described under **Time zone** above. Recorded on Snowflake but not yet in snowmock:
+- `ALTER ACCOUNT SET …` is not supported yet, so the account level always shows defaults.
+- Of the session's parameters, only `TIMEZONE` and `WEEK_START` change behaviour. The others (`AUTOCOMMIT` and `QUERY_TAG` included) only change what `SHOW PARAMETERS` reports.
+- `ALTER SESSION` (#255):
+  - Some parameters have rules on Snowflake that snowmock does not check, so it accepts any string: `BINARY_OUTPUT_FORMAT` (`002104`), `LOG_LEVEL` (`394007`), `TIMESTAMP_TYPE_MAPPING` and `S3_STAGE_VPCE_DNS_NAME` (`001008`). Login and DDL don't check them either.
+  - Snowflake stores some odd values that snowmock rejects as syntax errors: `('x')` is stored as `TOK_CONSTANT_LIST`, `:1` as `:` and `x'41'` as written.
+  - A variable of another type than text, number or boolean fails with `SNOWMOCK-0001`; Snowflake's behaviour is not recorded.
+  - With two wrong types in one statement, which one Snowflake names follows no order we could tell; snowmock names the first by parameter name.
+  - For two spellings of one name, Snowflake's winner was not always the later one.
+  - Words other than `ON` and `SELECT` that Snowflake reserves are read as strings. A path written without quotes (`America/New_York`) is a syntax error on both, with fewer lines in snowmock's message.
+  - A response reports `TIMEZONE` but not `AUTOCOMMIT`, which Snowflake also sends.
+  - `SHOW PARAMETERS IN SESSION` lists `MAX_CONCURRENCY_LEVEL`, which Snowflake doesn't list there (not new).
+- The `TIMEZONE` part is described under **Time zone** above. Recorded on Snowflake but not yet in snowmock:
   - The server renders `TIMESTAMP_LTZ` in the session's time zone too (`TO_VARCHAR` gives `… +0900`). snowmock has no timestamp casts or `TO_VARCHAR` for them yet.
   - `NOW()` is accepted as `CURRENT_TIMESTAMP`; Snowflake has no `NOW` (`002139`).
   - A precision too large for 32 bits wraps around on Snowflake: `current_timestamp(4294967296)` is `TIMESTAMP_LTZ(0)`, and `99999999999999999999` is reported as `1,661,992,959`; `CURRENT_TIME` does the same (#147). snowmock rejects any whole number outside 0–9 with `001813` (`001815` for `CURRENT_TIME`) and shows its integer value (`10.0` shows as `10`); one beyond 38 digits fails with `001046`.
   - A cast from `TIMESTAMP_LTZ` to `TIMESTAMP_LTZ` would keep the scale: Snowflake gives `current_timestamp(0)::timestamp_ltz` scale 9. Such casts are rejected for now (#109).
   - Error messages show the function name where Snowflake shows the call as written (`[GETDATE(3)]`, `[1 + 2]`), and line and position are 0.
   - Storing `CURRENT_TIMESTAMP` in a `TIMESTAMP_NTZ` column keeps the UTC wall-clock time. Snowflake converts in the session time zone: with `Asia/Tokyo`, `2024-01-01 00:00 +0000` becomes `09:00` (recorded in #136; #109 covers casts).
-  - A user's own `TIMEZONE` applies to their sessions. In snowmock the logged-in user is not a catalog object, so only the value sent at login and the default count.
+  - A user's own `TIMEZONE` applies to their sessions. In snowmock the logged-in user is not a catalog object, so only the session's value and the default count.
 - `IN USER` without a name (the current user) shows defaults, because the logged-in user is not a catalog object yet.
 - `IN DATABASE`, `SCHEMA`, `TABLE`, `TASK` and `PIPE` are not supported yet (`SNOWMOCK-0001`).
 - Only parameters in the table are listed. The `CLIENT_*` parameters (names, types and defaults) were compared with a real account's `SHOW PARAMETERS LIKE 'CLIENT_%' IN SESSION` (#94); the other defaults are snowmock's best knowledge until they are compared with recorded output (#36).
@@ -81,4 +102,12 @@ From Python, parameters sent at login show at session level:
 ```python
 conn = snowflake.connector.connect(..., session_parameters={"QUERY_TAG": "probe"})
 conn.cursor().execute("SHOW PARAMETERS LIKE 'QUERY_TAG' IN SESSION")  # probe, level SESSION
+```
+
+Or in the session:
+
+```sql
+ALTER SESSION SET TIMEZONE = 'Asia/Tokyo' WEEK_START = 7;
+SELECT CURRENT_TIMESTAMP();  -- rendered in Asia/Tokyo
+ALTER SESSION UNSET TIMEZONE, WEEK_START;
 ```

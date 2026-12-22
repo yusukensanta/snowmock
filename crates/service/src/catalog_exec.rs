@@ -204,7 +204,8 @@ impl CatalogExec<'_> {
             Compiled::SetVariables(_)
             | Compiled::SetVariablesFromQuery { .. }
             | Compiled::UnsetVariables(_)
-            | Compiled::ShowVariables(_) => Err(SfError::internal(
+            | Compiled::ShowVariables(_)
+            | Compiled::AlterSession(_) => Err(SfError::internal(
                 "session variable statement sent to catalog",
             )),
             Compiled::CreateDatabase {

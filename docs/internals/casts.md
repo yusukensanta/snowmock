@@ -105,7 +105,6 @@ Recorded on a trial account (#109, 2026-12-14 and 2026-12-15):
   - `SPLIT_PART` takes any number from a column, where Snowflake fails any `NUMBER` that isn't a literal integer with `001016` (even `NUMBER(38,0)`; the rule for its type isn't known). The message's `found:` shows the constant's value, where Snowflake shows a cast or a column as written (#251).
 - `ROUND`, `TRUNC` and `TRUNCATE` (#197):
   - The date, time and timestamp forms (`TRUNC(<date>, 'MONTH')`, #198) work for `DATE`, `TIME`, `TIMESTAMP_NTZ` and `TIMESTAMP_LTZ`, with these differences:
-    - `WEEK_START` can only be set at login, since `ALTER SESSION SET` is not supported (#255).
     - A `TIMESTAMP_TZ` input is not cut: the value #214 added is not accepted by other functions yet, so the call fails in the engine.
     - The messages of `002151` and `002152` name `TRUNC` for a call written `TRUNCATE`, and the `002150` message shows the expression as the engine prints it.
     - A string, a boolean, one argument or three fail with the engine's errors, not `002016`, `001044` and `000939`.

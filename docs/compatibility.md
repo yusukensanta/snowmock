@@ -52,7 +52,7 @@ How far each Snowflake command and function is supported is tracked in `registry
 
 ### Time and time zones
 
-- `TIMEZONE` and the other session parameters can only be set at login. `ALTER SESSION SET` and `ALTER ACCOUNT SET` aren't supported yet.
+- `ALTER SESSION SET` and `UNSET` work, but only `TIMEZONE` and `WEEK_START` change behaviour, a few parameters' own value rules aren't checked, and `ALTER ACCOUNT SET` isn't supported yet ([parameters](internals/parameters.md), #255).
 - `CURRENT_TIMESTAMP`, `LOCALTIMESTAMP`, `GETDATE`, `SYSTIMESTAMP` and `SYSDATE` have Snowflake's types (#138).
 - `CURRENT_TIME` and `LOCALTIME` give the time of day in the session zone, with Snowflake's types (#147). `CURRENT_DATE` is the date in the session zone (#186).
 - Storing `CURRENT_TIMESTAMP` in a `TIMESTAMP_NTZ` column keeps the UTC wall-clock time. Snowflake converts it in the session zone.
