@@ -5798,6 +5798,79 @@ mod tests {
     }
 
     #[test]
+    fn grouping_pairs_each_argument_with_the_key_it_was_written_as() {
+        // Coercion makes `1` and `'1'` the same literal.
+        let (svc, token) = temporal("UTC");
+        for (sql, want) in [
+            (
+                "select nullif(id, 1), nullif(id, '1'), grouping(nullif(id, 1)), \
+                 grouping(nullif(id, '1')), count(*) from t \
+                 group by grouping sets ((nullif(id, 1)), (nullif(id, '1')), (l::date))",
+                &[
+                    "- - 0 1 1",
+                    "- - 1 0 1",
+                    "- - 1 1 1",
+                    "- - 1 1 1",
+                    "- 2 1 0 1",
+                    "2 - 0 1 1",
+                ][..],
+            ),
+            (
+                "select nullif(id, 1), nullif(id, '1'), grouping(nullif(id, 1)), \
+                 grouping(nullif(id, '1')), count(*) from t where l::date is null or id > 0 \
+                 group by rollup(nullif(id, 1), nullif(id, '1'))",
+                &[
+                    "- - 0 0 1",
+                    "- - 0 1 1",
+                    "- - 1 1 2",
+                    "2 - 0 1 1",
+                    "2 2 0 0 1",
+                ],
+            ),
+            (
+                "select nullif(id, 1), nullif(id, '1'), \
+                 grouping(nullif(id, 1), nullif(id, '1')), count(*) from t \
+                 group by grouping sets ((nullif(id, 1)), (nullif(id, '1')), (l::date))",
+                &[
+                    "- - 1 1", "- - 2 1", "- - 3 1", "- - 3 1", "- 2 2 1", "2 - 1 1",
+                ],
+            ),
+            (
+                "select concat(s, 1), concat(s, '1'), grouping(concat(s, 1)), \
+                 grouping(concat(s, '1')), count(*) from t \
+                 group by grouping sets ((concat(s, 1)), (concat(s, '1')), (l::date))",
+                &[
+                    "- - 0 1 1",
+                    "- - 1 0 1",
+                    "- - 1 1 1",
+                    "- - 1 1 1",
+                    "- x1 1 0 1",
+                    "x1 - 0 1 1",
+                ],
+            ),
+        ] {
+            assert_eq!(sorted(&svc, &token, sql), want, "{sql}");
+        }
+        // An argument that is no key stays the engine's error.
+        let (code, _, message) = failure(
+            &svc,
+            &token,
+            "select nullif(id, 1), grouping(nullif(id, '1')) from t \
+             group by rollup(l::date, nullif(id, 1))",
+        );
+        // Drivers see this as 000013.
+        assert_eq!(code, "SNOWMOCK-0001", "{message}");
+        assert!(message.contains("not in grouping columns"), "{message}");
+    }
+
+    #[test]
+    fn to_time_reads_the_session_wall_clock() {
+        let (svc, token) = temporal("Asia/Tokyo");
+        let sql = "select to_time(l)::varchar from t where id = 1";
+        assert_eq!(strings(&svc, &token, sql), text_row(&["08:30:00"]));
+    }
+
+    #[test]
     fn insert_values_converts_only_timestamp_ltz_cells() {
         let (svc, token) = temporal("Asia/Tokyo");
         run(

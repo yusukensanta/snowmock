@@ -1,7 +1,7 @@
 //! Casts between `TIMESTAMP_LTZ` and types without a zone, which go through the
 //! session's `TIMEZONE`. Recorded on Snowflake (#294):
 //!
-//! - From `TIMESTAMP_LTZ`, a `DATE` (`TO_DATE` too), `TIME` or `TIMESTAMP_NTZ` is the wall
+//! - From `TIMESTAMP_LTZ`, a `DATE`, `TIME` (`TO_DATE` and `TO_TIME` too) or `TIMESTAMP_NTZ` is the wall
 //!   clock in the session zone, and a `VARCHAR` is that wall clock with three
 //!   fraction digits and the offset (`2024-05-18 08:30:00.123 +0900`; `Z` for a
 //!   zero offset).
@@ -41,13 +41,11 @@ use datafusion::execution::context::QueryPlanner;
 use datafusion::logical_expr::expr::{Case, Cast, ScalarFunction};
 use datafusion::logical_expr::expr_rewriter::NamePreserver;
 use datafusion::logical_expr::simplify::SimplifyContext;
-use datafusion::logical_expr::utils::{
-    conjunction, grouping_set_to_exprlist, split_conjunction_owned,
-};
+use datafusion::logical_expr::utils::{conjunction, split_conjunction_owned};
 use datafusion::logical_expr::{
-    ColumnarValue, Expr, ExprSchemable, Filter, LogicalPlan, Operator, Projection, ReturnFieldArgs,
-    ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Subquery, Union, Values, Volatility,
-    binary_expr, lit,
+    ColumnarValue, Expr, ExprSchemable, Filter, GroupingSet, LogicalPlan, Operator, Projection,
+    ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Subquery, Union,
+    Values, Volatility, binary_expr, lit,
 };
 use datafusion::optimizer::AnalyzerRule;
 use datafusion::optimizer::analyzer::type_coercion::TypeCoercion;
@@ -493,9 +491,12 @@ pub(crate) fn rewrite(
     if !mentions_zoned(&plan)? {
         return Ok(plan);
     }
+    let Some(marked) = keys_as_positions(plan.clone())? else {
+        return Ok(plan);
+    };
     // One walk from the leaves up, so that each node sees the types the ones
     // below it have taken.
-    let promoted = plan.clone().transform_up_with_subqueries(promote)?;
+    let promoted = marked.transform_up_with_subqueries(promote)?;
     // The engine adds its implied casts while it optimizes; add them now.
     let coerced = TypeCoercion::new().analyze(promoted.data, &ConfigOptions::default())?;
     let rewritten = coerced.transform_up_with_subqueries(|node| {
@@ -520,7 +521,7 @@ pub(crate) fn rewrite(
     let read = rewritten
         .data
         .transform_up_with_subqueries(|node| read_zulu(node, time_zone))?;
-    let read = read.data.transform_up_with_subqueries(grouping_keys)?;
+    let read = read.data.transform_up_with_subqueries(positions_as_keys)?;
     let mut computed = 0;
     let rewritten = read
         .data
@@ -529,17 +530,31 @@ pub(crate) fn rewrite(
     crate::plan_widths::widest(rewritten.data)
 }
 
-/// `GROUPING` finds its argument among the group's keys by equality, and
-/// coercion casts an argument inside a key without giving the two the same
-/// name. Each argument becomes its key.
-fn grouping_keys(node: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
+/// An aggregate's keys, those of a `ROLLUP`, `CUBE` or `GROUPING SETS` as they
+/// are written, so that rewriting casts leaves each one in its place.
+fn group_keys(group_expr: &[Expr]) -> Vec<&Expr> {
+    group_expr
+        .iter()
+        .flat_map(|e| match e {
+            Expr::GroupingSet(GroupingSet::Rollup(keys) | GroupingSet::Cube(keys)) => {
+                keys.iter().collect()
+            }
+            Expr::GroupingSet(GroupingSet::GroupingSets(sets)) => sets.iter().flatten().collect(),
+            key => vec![key],
+        })
+        .collect()
+}
+
+/// `f` over each argument of `GROUPING` in an aggregate, beside its keys.
+fn map_grouping_arguments(
+    node: LogicalPlan,
+    mut f: impl FnMut(&mut Expr, &[&Expr]) -> Result<()>,
+) -> Result<Transformed<LogicalPlan>> {
     let LogicalPlan::Aggregate(aggregate) = &node else {
         return Ok(Transformed::no(node));
     };
-    let keys: Vec<Expr> = grouping_set_to_exprlist(&aggregate.group_expr)?
-        .into_iter()
-        .cloned()
-        .collect();
+    let group_expr = aggregate.group_expr.clone();
+    let keys = group_keys(&group_expr);
     map_named(node, |e| {
         e.transform_down(|mut e| {
             let mut changed = false;
@@ -547,18 +562,45 @@ fn grouping_keys(node: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
                 && a.func.name() == "grouping"
             {
                 for arg in &mut a.params.args {
-                    let bare = arg.clone().unalias_nested().data;
-                    let key = keys
-                        .iter()
-                        .find(|k| (*k).clone().unalias_nested().data == bare);
-                    if let Some(key) = key.filter(|k| *k != arg) {
-                        *arg = key.clone();
-                        changed = true;
-                    }
+                    f(arg, &keys)?;
+                    changed = true;
                 }
             }
             Ok(Transformed::new_transformed(e, changed))
         })
+    })
+}
+
+/// `GROUPING` finds its argument among the group's keys by equality, which
+/// rewriting casts breaks, and coercion can make two keys look alike (`1` and
+/// `'1'`). So while the plan is as written, each argument becomes the position
+/// of the key it equals. `None` if one equals no key: the engine rejects that.
+fn keys_as_positions(plan: LogicalPlan) -> Result<Option<LogicalPlan>> {
+    let mut unmatched = false;
+    let marked = plan.transform_up_with_subqueries(|node| {
+        map_grouping_arguments(node, |arg, keys| {
+            match keys.iter().position(|key| *key == arg) {
+                Some(position) => *arg = lit(position as u64),
+                None => unmatched = true,
+            }
+            Ok(())
+        })
+    })?;
+    Ok((!unmatched).then_some(marked.data))
+}
+
+/// Puts each `GROUPING` argument's key, as rewritten, back in place of its
+/// position ([`keys_as_positions`]).
+fn positions_as_keys(node: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
+    map_grouping_arguments(node, |arg, keys| {
+        let Expr::Literal(ScalarValue::UInt64(Some(position)), _) = arg else {
+            return internal_err!("GROUPING argument {arg} is not a key's position");
+        };
+        let Some(key) = usize::try_from(*position).ok().and_then(|p| keys.get(p)) else {
+            return internal_err!("no key at {position}");
+        };
+        *arg = (*key).clone();
+        Ok(())
     })
 }
 
@@ -711,28 +753,7 @@ fn map_named(
     let names = NamePreserver::new(&node);
     let mut rewrite_named = |expr: Expr| {
         let name = names.save(&expr);
-        // `GROUPING` finds its argument among the group's keys by equality, so
-        // that has to be named as they are.
-        let expr = expr.transform_down(|e| match e {
-            Expr::AggregateFunction(mut a) if a.func.name() == "grouping" => {
-                let mut changed = false;
-                for arg in &mut a.params.args {
-                    let name = names.save(arg);
-                    let new = f(std::mem::take(arg))?;
-                    changed |= new.transformed;
-                    *arg = new.update_data(|e| name.restore(e)).data;
-                }
-                Ok(Transformed::new(
-                    Expr::AggregateFunction(a),
-                    changed,
-                    TreeNodeRecursion::Jump,
-                ))
-            }
-            e => Ok(Transformed::no(e)),
-        })?;
-        Ok(expr
-            .transform_data(&mut f)?
-            .update_data(|e| name.restore(e)))
+        Ok(f(expr)?.update_data(|e| name.restore(e)))
     };
     node.map_expressions(|expr| match expr {
         Expr::GroupingSet(_) => expr.map_children(&mut rewrite_named),
@@ -1018,10 +1039,10 @@ fn rewrite_expr(expr: Expr, schema: &DFSchema, time_zone: &str) -> Result<Transf
             f.args.insert(0, call(DataType::Utf8, false, value));
             Transformed::yes(Expr::ScalarFunction(f))
         }
-        // The engine's `TO_DATE` takes the instant's UTC date; give it the wall
-        // clock.
+        // The engine's `TO_DATE` and `TO_TIME` take the instant's UTC date and
+        // time; give them the wall clock.
         Expr::ScalarFunction(mut f)
-            if f.func.name() == "to_date"
+            if matches!(f.func.name(), "to_date" | "to_time")
                 && f.args.len() == 1
                 && zoned(&f.args[0].get_type(schema)?) =>
         {
