@@ -1,5 +1,34 @@
 # Changelog
 
+## [0.12.0](https://github.com/yusukensanta/snowmock/compare/v0.11.0...v0.12.0) (2026-12-22)
+
+
+### Features
+
+* **exec:** ABS, CEIL and FLOOR over a string give a FLOAT ([#243](https://github.com/yusukensanta/snowmock/issues/243)) ([#265](https://github.com/yusukensanta/snowmock/issues/265)) ([b640d04](https://github.com/yusukensanta/snowmock/commit/b640d04348ff72c43019d1c6a843c0ce1c0b76f5))
+* **exec:** CEIL and FLOOR with a scale ([#243](https://github.com/yusukensanta/snowmock/issues/243)) ([#262](https://github.com/yusukensanta/snowmock/issues/262)) ([86d5539](https://github.com/yusukensanta/snowmock/commit/86d55392cddaa0a864608b8a4352a80813315cfa))
+* **exec:** CEIL/FLOOR of a string or FLOAT with a scale ([#279](https://github.com/yusukensanta/snowmock/issues/279)) ([8d77c08](https://github.com/yusukensanta/snowmock/commit/8d77c088b8ddb4fb5e30ea1f49c0735c35a3186f))
+* **exec:** CEIL/FLOOR with a negative scale or a scale from a cast or column ([#275](https://github.com/yusukensanta/snowmock/issues/275)) ([665e253](https://github.com/yusukensanta/snowmock/commit/665e253ddc9890e013e19a59f8243c3cc701d5a8))
+* **exec:** CEIL/FLOOR with a NULL or fractional scale, exact cuts ([#281](https://github.com/yusukensanta/snowmock/issues/281)) ([18c974c](https://github.com/yusukensanta/snowmock/commit/18c974cef44280b63d31f5fda72521b2f4e01fd1))
+* **exec:** CEIL/FLOOR with a place far below the digits: 100050 and 001040 ([#280](https://github.com/yusukensanta/snowmock/issues/280)) ([#282](https://github.com/yusukensanta/snowmock/issues/282)) ([5cbe555](https://github.com/yusukensanta/snowmock/commit/5cbe55536848b5abe660fecd18f108213968d40f))
+* **exec:** result lengths for INITCAP, REVERSE, SPLIT_PART, REGEXP_REPLACE and TRANSLATE ([#261](https://github.com/yusukensanta/snowmock/issues/261)) ([a6381f3](https://github.com/yusukensanta/snowmock/commit/a6381f3f52ca490f2430471ba0207cca8d1bd46f))
+* **exec:** result sizes of CHR, CONCAT_WS, TO_CHAR and binary concatenation ([#284](https://github.com/yusukensanta/snowmock/issues/284)) ([f24b47e](https://github.com/yusukensanta/snowmock/commit/f24b47e56832c924ea98ec4626f07c37319f3064))
+* **exec:** Snowflake result types for ABS, unary plus, SIGN, CEIL and FLOOR ([#244](https://github.com/yusukensanta/snowmock/issues/244)) ([02de7f6](https://github.com/yusukensanta/snowmock/commit/02de7f6d0ab65e44583528117db400b73b5a0b31))
+* **exec:** TRUNC to WEEK starts the week on the session's WEEK_START ([#256](https://github.com/yusukensanta/snowmock/issues/256)) ([daab62d](https://github.com/yusukensanta/snowmock/commit/daab62d9bf661b9ff342e508d850e56a3114e5c4)), closes [#223](https://github.com/yusukensanta/snowmock/issues/223)
+* **service:** ALTER SESSION SET and UNSET ([#285](https://github.com/yusukensanta/snowmock/issues/285)) ([1eeaed3](https://github.com/yusukensanta/snowmock/commit/1eeaed3565a98a35f3d499e3557919a629c7efa6))
+* **service:** GETVARIABLE computed argument, SET error positions, SHOW SCHEMA VARIABLES columns ([#246](https://github.com/yusukensanta/snowmock/issues/246)) ([3b34146](https://github.com/yusukensanta/snowmock/commit/3b341461c9ecebb42a3294c0c129a94eeddf20f8))
+
+
+### Bug Fixes
+
+* **exec:** arithmetic over a string column reads it as NUMBER(18,5) or FLOAT ([#257](https://github.com/yusukensanta/snowmock/issues/257)) ([#269](https://github.com/yusukensanta/snowmock/issues/269)) ([9575e4d](https://github.com/yusukensanta/snowmock/commit/9575e4d2390e947146d9df3d7ed3eb3189809ce4))
+* **exec:** COALESCE, NVL, IFNULL and NVL2 result types and nullability ([#258](https://github.com/yusukensanta/snowmock/issues/258)) ([#271](https://github.com/yusukensanta/snowmock/issues/271)) ([6079d6f](https://github.com/yusukensanta/snowmock/commit/6079d6f5dfc9d02bca11d40882fac33b00b5ff3e))
+* **exec:** REPEAT with a fractional count and ROUND/TRUNC scale of -38 or lower ([#252](https://github.com/yusukensanta/snowmock/issues/252)) ([4717a08](https://github.com/yusukensanta/snowmock/commit/4717a08c6da8b0d3b78a2f9024c32c81971f8f2a))
+* **exec:** ROUND and TRUNC over a string column or FLOAT scale ([#218](https://github.com/yusukensanta/snowmock/issues/218), [#220](https://github.com/yusukensanta/snowmock/issues/220)) ([#259](https://github.com/yusukensanta/snowmock/issues/259)) ([d217e6c](https://github.com/yusukensanta/snowmock/commit/d217e6c95527456f90966a6ea74e591cda482985))
+* **sql:** reject a sign directly before another sign over a number ([#263](https://github.com/yusukensanta/snowmock/issues/263)) ([a133f3f](https://github.com/yusukensanta/snowmock/commit/a133f3f89d1a2bf0b83d0ae7521f03482ca3b9f3))
+* **sql:** unary minus over a string column or expression is a FLOAT ([#268](https://github.com/yusukensanta/snowmock/issues/268)) ([#270](https://github.com/yusukensanta/snowmock/issues/270)) ([4f7e4bd](https://github.com/yusukensanta/snowmock/commit/4f7e4bd7e51484339ccc9e4892e56ca12e9462c0))
+* **sql:** wildcards over subqueries and CTEs that repeat a name, GROUP BY and outer references to repeated names ([#250](https://github.com/yusukensanta/snowmock/issues/250)) ([9eca5fa](https://github.com/yusukensanta/snowmock/commit/9eca5fa231cff2c9c051e1b6ff6f3e7065cc790e))
+
 ## [0.11.0](https://github.com/yusukensanta/snowmock/compare/v0.10.3...v0.11.0) (2026-12-19)
 
 
