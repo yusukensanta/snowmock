@@ -22,7 +22,7 @@ Thanks for helping. snowmock is a learning-driven project, so explanations are a
 
 ## How work flows
 
-1. Every change starts as an issue. Upstream Snowflake changes become issues automatically (release watcher).
+1. Every change starts as an issue. Upstream Snowflake changes become issues automatically ([release watcher](scripts/release-watch/README.md)).
 2. Pick an issue, or add the `claude` label to hand it to Claude Code (owner only).
 3. Branch `<type>/<issue>-<slug>`, open a PR with a Conventional Commit title, fill in the checklist.
 4. CI must be green and the CODEOWNER must approve. PRs are squash-merged.

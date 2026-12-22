@@ -1,0 +1,19 @@
+{
+  "name": "snowmock-release-watch",
+  "private": true,
+  "type": "module",
+  "description": "Files an issue for each new Snowflake server release, behavior change and driver release.",
+  "packageManager": "pnpm@12.26.0",
+  "engines": {
+    "node": ">=24.12"
+  },
+  "scripts": {
+    "start": "node src/main.ts",
+    "test": "node --test --experimental-test-coverage --test-coverage-include='src/**' --test-coverage-lines=80 --test-coverage-branches=80 --test-coverage-functions=80 'test/*.test.ts'",
+    "typecheck": "tsc -p tsconfig.json"
+  },
+  "devDependencies": {
+    "@types/node": "24.19.5",
+    "typescript": "7.1.2"
+  }
+}
