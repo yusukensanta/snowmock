@@ -243,7 +243,7 @@ pub(crate) fn local(ns: i64, tz: Option<&Tz>) -> Option<i128> {
 
 /// The instant of a wall-clock time in `tz`, the earlier of two when the
 /// clock repeats it. A time the clock skips takes the offset before the gap.
-fn instant(wall: i128, tz: Option<&Tz>) -> Option<i128> {
+pub(crate) fn instant(wall: i128, tz: Option<&Tz>) -> Option<i128> {
     let Some(&tz) = tz else { return Some(wall) };
     let before = offset(wall - i128::from(DAY), tz)?;
     let after = offset(wall + i128::from(DAY), tz)?;

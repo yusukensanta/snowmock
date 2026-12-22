@@ -4,18 +4,18 @@
 //! cast fails on Snowflake's `TIMESTAMP_NTZ(n)` and `TIMESTAMP_LTZ` spellings.
 //! The query rewrite (`snowmock_sql`) turns `x::TIMESTAMP_NTZ(n)` into
 //! `snowmock_timestamp_scale(CAST(x AS TIMESTAMP), n, false)`, and
-//! `TIMESTAMP_LTZ(n)` likewise with `true`; `TIMESTAMP` alone is
-//! `TIMESTAMP_NTZ(9)`. The engine's cast does the conversion and fails the way
-//! it always has. This function then cuts the value to `n` fractional digits,
-//! gives an LTZ result the UTC zone the engine's instants carry, and records
-//! `n` in the result field's metadata under [`SCALE`], as a `TIME(n)` cast
-//! does ([`crate::time_scale`]).
+//! `TIMESTAMP_LTZ(n)` into `snowmock_timestamp_scale(snowmock_to_ltz(x), n,
+//! true)`; `TIMESTAMP` alone is `TIMESTAMP_NTZ(9)`. The inner cast does the
+//! conversion and fails the way the engine always has. This function then cuts
+//! the value to `n` fractional digits, gives an LTZ result the UTC zone the
+//! engine's instants carry, and records `n` in the result field's metadata
+//! under [`SCALE`], as a `TIME(n)` cast does ([`crate::time_scale`]).
 //!
 //! The scale is the cast's, whatever the input's. The value is cut, not
 //! rounded, as Snowflake does (recorded in #214, as for `TIME` in #187).
 //!
-//! The session time zone is UTC here, so a wall time and an instant are the
-//! same number of nanoseconds.
+//! Where the session zone comes in, for a cast to or from `TIMESTAMP_LTZ`, is
+//! [`crate::ltz`].
 
 use std::collections::BTreeMap;
 use std::sync::Arc;

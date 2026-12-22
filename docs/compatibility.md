@@ -56,7 +56,7 @@ How far each Snowflake command and function is supported is tracked in `registry
 - `DATE_TRUNC`, `DAYOFWEEK`, `WEEK`, `WEEKOFYEAR`, `YEAROFWEEK` and their ISO forms follow `WEEK_START` and `WEEK_OF_YEAR_POLICY` as recorded, but take no `TIMESTAMP_TZ`; `YEAR`, `MONTH`, `DAY` and `QUARTER` are not implemented, and `DATE_PART` and `EXTRACT` don't read the week parameters ([weeks](internals/weeks.md), #255).
 - `CURRENT_TIMESTAMP`, `LOCALTIMESTAMP`, `GETDATE`, `SYSTIMESTAMP` and `SYSDATE` have Snowflake's types (#138).
 - `CURRENT_TIME` and `LOCALTIME` give the time of day in the session zone, with Snowflake's types (#147). `CURRENT_DATE` is the date in the session zone (#186).
-- Storing `CURRENT_TIMESTAMP` in a `TIMESTAMP_NTZ` column keeps the UTC wall-clock time. Snowflake converts it in the session zone.
+- Casts between `TIMESTAMP_LTZ` and `DATE`, `TIME`, `TIMESTAMP_NTZ` and strings use the session zone, written or implied by a comparison, `UNION`, a conditional or `INSERT`; so `CURRENT_TIMESTAMP` stored in a `TIMESTAMP_NTZ` column keeps the session's wall clock ([casts](internals/casts.md), #294). `EXTRACT`, `DATE_PART` and `TO_CHAR` with a format still read UTC, the output format parameters have no effect on `::VARCHAR`, and `TRY_CAST` of a timestamp or date works where Snowflake rejects it. A string with an offset in a `TIMESTAMP_NTZ` column is converted to UTC, where Snowflake keeps its wall clock.
 - `NOW()` is accepted. Snowflake has no such function.
 
 ### Catalog and objects

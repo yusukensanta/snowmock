@@ -5245,6 +5245,8 @@ mod tests {
     fn casts_to_timestamps_take_the_targets_scale() {
         let svc = service();
         let token = login(&svc).session_token;
+        // The strings name no offset, so read them as UTC.
+        run(&svc, &token, "alter session set timezone = 'UTC'");
         let ns = |s: &str| {
             let secs: i128 = match s {
                 "2024-01-02 03:04:05" => 1_704_164_645,
@@ -5288,6 +5290,362 @@ mod tests {
                 (ntz(9), false),
                 (ntz(3), true),
             ]
+        );
+    }
+
+    fn strings(svc: &Service, token: &str, sql: &str) -> Vec<Vec<Option<String>>> {
+        run(svc, token, sql)
+            .rows
+            .iter()
+            .map(|r| {
+                r.iter()
+                    .map(|v| match v {
+                        Value::Null => None,
+                        Value::Text(s) => Some(s.clone()),
+                        other => panic!("{other:?}"),
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    fn text_row(values: &[&str]) -> Vec<Vec<Option<String>>> {
+        vec![values.iter().map(|s| Some((*s).to_string())).collect()]
+    }
+
+    #[test]
+    fn casts_from_timestamp_ltz_use_the_session_zone() {
+        // Recorded on Snowflake (#294).
+        let svc = service();
+        let token = login(&svc).session_token;
+        let ltz = "'2024-05-17 23:30:00.123456789 +0000'::timestamp_ltz";
+        let sql = format!(
+            "select {ltz}::date::varchar, cast({ltz} as time)::varchar, \
+             {ltz}::timestamp_ntz::varchar, {ltz}::varchar, cast({ltz} as string), \
+             to_date({ltz})::varchar"
+        );
+        for (zone, date, time, offset) in [
+            ("UTC", "2024-05-17", "23:30:00.123456789", "Z"),
+            ("Asia/Tokyo", "2024-05-18", "08:30:00.123456789", "+0900"),
+            (
+                "America/Los_Angeles",
+                "2024-05-17",
+                "16:30:00.123456789",
+                "-0700",
+            ),
+            ("Asia/Kolkata", "2024-05-18", "05:00:00.123456789", "+0530"),
+        ] {
+            run(
+                &svc,
+                &token,
+                &format!("alter session set timezone = '{zone}'"),
+            );
+            let text = format!("{date} {} {offset}", &time[..12]);
+            let got = strings(&svc, &token, &sql);
+            assert_eq!(got[0][0].as_deref(), Some(date), "{zone}");
+            assert_eq!(got[0][1].as_deref(), Some(time), "{zone}");
+            assert_eq!(got[0][3].as_deref(), Some(text.as_str()), "{zone}");
+            assert_eq!(got[0][4].as_deref(), Some(text.as_str()), "{zone}");
+            assert_eq!(got[0][5].as_deref(), Some(date), "{zone}");
+            let out = run(
+                &svc,
+                &token,
+                &format!("select {ltz}::date, {ltz}::time(3), {ltz}::timestamp_ntz(3)"),
+            );
+            let types: Vec<_> = out.columns.iter().map(|c| (c.ty, c.nullable)).collect();
+            assert_eq!(
+                types,
+                [
+                    (SfType::Date, false),
+                    (SfType::Time { scale: 3 }, false),
+                    (SfType::TimestampNtz { scale: 3 }, false),
+                ]
+            );
+        }
+        // The issue's example.
+        run(&svc, &token, "alter session set timezone = 'Asia/Tokyo'");
+        assert_eq!(
+            strings(
+                &svc,
+                &token,
+                "select date_trunc('day', '2024-05-17 03:00:00'::timestamp_ltz)::date::varchar"
+            ),
+            text_row(&["2024-05-17"])
+        );
+        let e = svc
+            .execute(&token, &format!("select {ltz}::varchar(10)"))
+            .unwrap_err()
+            .error;
+        assert_eq!(
+            (e.code.as_str(), e.message.as_str()),
+            (
+                "100078",
+                "String '2024-05-18 08:30:00.123 +0900' is too long and would be truncated"
+            )
+        );
+        assert_eq!(
+            strings(
+                &svc,
+                &token,
+                "select 'x' || '2024-05-17 23:30:00 +0000'::timestamp_ltz, \
+                 concat('x', '2024-05-17 23:30:00 +0000'::timestamp_ltz)"
+            ),
+            text_row(&["x2024-05-18 08:30:00.000 +0900"; 2])
+        );
+    }
+
+    #[test]
+    fn casts_to_timestamp_ltz_read_the_wall_clock_in_the_session_zone() {
+        // Recorded on Snowflake (#294).
+        let svc = service();
+        let token = login(&svc).session_token;
+        run(&svc, &token, "alter session set timezone = 'Asia/Tokyo'");
+        let midnight = "2024-05-17 00:00:00.000 +0900";
+        let half = "2024-05-17 00:30:00.000 +0900";
+        assert_eq!(
+            strings(
+                &svc,
+                &token,
+                "select '2024-05-17'::date::timestamp_ltz::varchar, \
+                 '2024-05-17'::timestamp_ltz::varchar, \
+                 '2024-05-17 00:30:00'::timestamp_ntz::timestamp_ltz::varchar, \
+                 '2024-05-17 00:30:00'::timestamp_ltz::varchar, \
+                 try_cast('2024-05-17 00:30:00' as timestamp_ltz)::varchar, \
+                 '2024-05-17 00:30:00 +0000'::timestamp_ltz::varchar, \
+                 '2024-05-17T00:30:00Z'::timestamp_ltz::varchar, \
+                 '2024-05-17 00:30:00 +01:00'::timestamp_ltz(3)::varchar"
+            ),
+            text_row(&[
+                midnight,
+                midnight,
+                half,
+                half,
+                half,
+                "2024-05-17 09:30:00.000 +0900",
+                "2024-05-17 09:30:00.000 +0900",
+                "2024-05-17 08:30:00.000 +0900",
+            ])
+        );
+        assert_eq!(
+            run(&svc, &token, "select try_cast('x' as timestamp_ltz)").rows,
+            [vec![Value::Null]]
+        );
+        // A time the clock skips or repeats: (zone, wall time, as a string,
+        // as a TIMESTAMP_NTZ).
+        for (zone, wall, string, ntz) in [
+            (
+                "America/Los_Angeles",
+                "2024-03-10 02:00:00",
+                "2024-03-10 03:00:00.000 -0700",
+                "2024-03-10 03:00:00.000 -0700",
+            ),
+            (
+                "America/Los_Angeles",
+                "2024-03-10 02:30:00",
+                "2024-03-10 01:30:00.000 -0800",
+                "2024-03-10 03:30:00.000 -0700",
+            ),
+            (
+                "America/Havana",
+                "2024-03-10 00:30:00",
+                "2024-03-09 23:30:00.000 -0500",
+                "2024-03-10 01:30:00.000 -0400",
+            ),
+            (
+                "Europe/London",
+                "2024-03-31 01:30:00",
+                "2024-03-31 02:30:00.000 +0100",
+                "2024-03-31 02:30:00.000 +0100",
+            ),
+            (
+                "Australia/Lord_Howe",
+                "2024-10-06 02:15:00",
+                "2024-10-06 02:45:00.000 +1100",
+                "2024-10-06 02:45:00.000 +1100",
+            ),
+            (
+                "America/Los_Angeles",
+                "2024-11-03 01:30:00",
+                "2024-11-03 01:30:00.000 -0700",
+                "2024-11-03 01:30:00.000 -0700",
+            ),
+        ] {
+            run(
+                &svc,
+                &token,
+                &format!("alter session set timezone = '{zone}'"),
+            );
+            let sql = format!(
+                "select '{wall}'::timestamp_ltz::varchar, \
+                 '{wall}'::timestamp_ntz::timestamp_ltz::varchar"
+            );
+            assert_eq!(
+                strings(&svc, &token, &sql),
+                text_row(&[string, ntz]),
+                "{zone} {wall}"
+            );
+        }
+    }
+
+    #[test]
+    fn timestamp_ltz_meets_zoneless_values_in_the_session_zone() {
+        // Recorded on Snowflake (#294).
+        let svc = service();
+        let token = login(&svc).session_token;
+        run(&svc, &token, "alter session set timezone = 'Asia/Tokyo'");
+        let l = "'2024-05-17 23:30:00 +0000'::timestamp_ltz";
+        let out = run(
+            &svc,
+            &token,
+            &format!(
+                "select {l} = '2024-05-18 08:30:00'::timestamp_ntz, {l} > '2024-05-18'::date, \
+                 {l} = '2024-05-18 08:30:00', {l} in ('2024-05-18 08:30:00'::timestamp_ntz), \
+                 {l} between '2024-05-18'::date and '2024-05-19'::date"
+            ),
+        );
+        assert_eq!(out.rows, [vec![Value::Boolean(true); 5]]);
+        assert_eq!(
+            strings(
+                &svc,
+                &token,
+                &format!(
+                    "select u::varchar from (select '2024-05-18'::date as u union all select {l}) \
+                     order by 1"
+                )
+            ),
+            [
+                [Some("2024-05-18 00:00:00.000 +0900".to_string())],
+                [Some("2024-05-18 08:30:00.000 +0900".to_string())]
+            ]
+        );
+        // A conditional over a DATE and a TIMESTAMP_LTZ is TIMESTAMP_LTZ.
+        let day = "2024-05-18 00:00:00.000 +0900";
+        let at = "2024-05-18 08:30:00.000 +0900";
+        let d = "'2024-05-18'::date";
+        assert_eq!(
+            strings(
+                &svc,
+                &token,
+                &format!(
+                    "select coalesce(null::timestamp_ltz, '2024-05-18'::timestamp_ntz)::varchar, \
+                     iff(true, {d}, {l})::varchar, \
+                     case when false then {d} else {l} end::varchar, \
+                     least({l}, {d})::varchar, greatest({l}, {d})::varchar, \
+                     nvl2(1, {l}, {d})::varchar, nvl(null::date, {l})::varchar"
+                )
+            ),
+            text_row(&[day, day, at, day, at, at, at])
+        );
+        let e = svc
+            .execute(&token, "select 'nope'::timestamp_ltz")
+            .unwrap_err()
+            .error;
+        assert_eq!(e.code, "100035");
+    }
+
+    #[test]
+    fn inserts_convert_between_timestamp_ltz_and_zoneless_columns() {
+        // Recorded on Snowflake (#294).
+        let svc = service();
+        let token = login(&svc).session_token;
+        status(&svc, &token, "create database d");
+        status(
+            &svc,
+            &token,
+            "create table t (k varchar, l timestamp_ltz, n timestamp_ntz, d date, w time, s varchar)",
+        );
+        run(&svc, &token, "alter session set timezone = 'Asia/Tokyo'");
+        let x = "'2024-05-17 23:30:00.123456 +0000'::timestamp_ltz";
+        run(
+            &svc,
+            &token,
+            &format!("insert into t select 'select', {x}, {x}, {x}, {x}, {x}"),
+        );
+        run(
+            &svc,
+            &token,
+            &format!("insert into t values ('values', {x}, {x}, {x}, {x}, {x})"),
+        );
+        run(
+            &svc,
+            &token,
+            "insert into t (k, l) select 'ntz', '2024-05-18'::timestamp_ntz",
+        );
+        run(
+            &svc,
+            &token,
+            "insert into t (k, l) select 'date', '2024-05-18'::date",
+        );
+        run(
+            &svc,
+            &token,
+            "insert into t (k, l) values ('string', '2024-05-18 00:00:00'), \
+             ('offset', '2024-05-18 00:00:00 +0000')",
+        );
+        // Rows of one VALUES list, a NULL beside a cast.
+        status(&svc, &token, "create table u (l timestamp_ltz)");
+        run(
+            &svc,
+            &token,
+            "insert into u values ('2024-05-18 08:30:00'::timestamp_ntz), (null)",
+        );
+        // What is stored stays: the zone changes only what reads it.
+        run(
+            &svc,
+            &token,
+            "alter session set timezone = 'America/Los_Angeles'",
+        );
+        let out = strings(
+            &svc,
+            &token,
+            "select k, l::varchar, n::varchar, d::varchar, w::varchar, s, l::date::varchar \
+             from t order by k",
+        );
+        let row = |values: [&str; 7]| {
+            values
+                .iter()
+                .map(|s| (!s.is_empty()).then(|| (*s).to_string()))
+                .collect::<Vec<_>>()
+        };
+        let ntz = "2024-05-18T08:30:00.123456";
+        let cast = |k| {
+            row([
+                k,
+                "2024-05-17 16:30:00.123 -0700",
+                ntz,
+                "2024-05-18",
+                "08:30:00.123456",
+                "2024-05-18 08:30:00.123 +0900",
+                "2024-05-17",
+            ])
+        };
+        let only_l = |k, l| row([k, l, "", "", "", "", "2024-05-17"]);
+        let tokyo_midnight = "2024-05-17 08:00:00.000 -0700";
+        assert_eq!(
+            out,
+            [
+                only_l("date", tokyo_midnight),
+                only_l("ntz", tokyo_midnight),
+                only_l("offset", "2024-05-17 17:00:00.000 -0700"),
+                cast("select"),
+                only_l("string", tokyo_midnight),
+                cast("values"),
+            ]
+        );
+        // CURRENT_TIMESTAMP keeps the session's wall clock in a zoneless column.
+        run(&svc, &token, "alter session set timezone = 'Asia/Tokyo'");
+        run(
+            &svc,
+            &token,
+            "insert into t (k, n) values ('now', current_timestamp())",
+        );
+        assert_eq!(
+            strings(
+                &svc,
+                &token,
+                "select (n = current_timestamp()::timestamp_ntz)::varchar from t where k = 'now'"
+            ),
+            text_row(&["true"])
         );
     }
 
