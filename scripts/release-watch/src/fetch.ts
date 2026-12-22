@@ -4,7 +4,7 @@ const TIMEOUT_MS = 20_000;
 const BACKOFF_MS = 2_000; // times the attempt that just failed
 /** Longest one URL can take. All sources together must fit the job's timeout. */
 export const WORST_CASE_MS = ATTEMPTS * TIMEOUT_MS + (BACKOFF_MS * ATTEMPTS * (ATTEMPTS - 1)) / 2;
-/** Far above the largest source today (about 1 MB at most). */
+/** Far above the largest source today (about 2 MB). */
 const MAX_BYTES = 10 * 1024 * 1024;
 
 export interface FetchOptions {
