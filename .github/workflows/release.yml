@@ -36,7 +36,10 @@ jobs:
           - { target: x86_64-unknown-linux-gnu, os: ubuntu-24.04 }
           - { target: aarch64-unknown-linux-gnu, os: ubuntu-24.04-arm }
           - { target: aarch64-apple-darwin, os: macos-15 }
-          - { target: x86_64-apple-darwin, os: macos-15-intel }
+          # Cross-compiled on Apple silicon: Homebrew has no prebuilt packages for
+          # Intel any more, so toolchain setup on an Intel runner builds them from
+          # source and can fail (v0.12.0), and GitHub retires those runners in 2027.
+          - { target: x86_64-apple-darwin, os: macos-15 }
           - { target: x86_64-pc-windows-msvc, os: windows-2025 }
     runs-on: ${{ matrix.os }}
     steps:
