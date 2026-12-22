@@ -5757,6 +5757,41 @@ mod tests {
                 "select l::date, grouping(l::date) from t group by l::date",
                 &["- 0", "d19861 0"],
             ),
+            // `GROUPING`'s argument has to stay equal to its group key, which
+            // coercion rewrites when it casts an argument of it.
+            (
+                "select l::date, round(id, 1), grouping(round(id, 1)), count(*) from t \
+                 group by rollup(l::date, round(id, 1))",
+                &[
+                    "- - 1 1",
+                    "- - 1 2",
+                    "- 2 0 1",
+                    "d19861 - 1 1",
+                    "d19861 1 0 1",
+                ],
+            ),
+            (
+                "select l::date, id + 1, grouping(id + 1), count(*) from t \
+                 group by cube(l::date, id + 1)",
+                &[
+                    "- - 1 1",
+                    "- - 1 2",
+                    "- 2 0 1",
+                    "- 3 0 1",
+                    "- 3 0 1",
+                    "d19861 - 1 1",
+                    "d19861 2 0 1",
+                ],
+            ),
+            (
+                "select d + 1, id, grouping(d + 1), l::date from t group by d + 1, id, l::date",
+                &["- 2 0 -", "d19862 1 0 d19861"],
+            ),
+            (
+                "select nullif(id, 1), grouping(nullif(id, 1)), (select max(l::date) from t) \
+                 from t group by rollup(nullif(id, 1))",
+                &["- 0 d19861", "- 1 d19861", "2 0 d19861"],
+            ),
         ] {
             assert_eq!(sorted(&svc, &token, sql), want, "{sql}");
         }

@@ -41,7 +41,9 @@ use datafusion::execution::context::QueryPlanner;
 use datafusion::logical_expr::expr::{Case, Cast, ScalarFunction};
 use datafusion::logical_expr::expr_rewriter::NamePreserver;
 use datafusion::logical_expr::simplify::SimplifyContext;
-use datafusion::logical_expr::utils::{conjunction, split_conjunction_owned};
+use datafusion::logical_expr::utils::{
+    conjunction, grouping_set_to_exprlist, split_conjunction_owned,
+};
 use datafusion::logical_expr::{
     ColumnarValue, Expr, ExprSchemable, Filter, LogicalPlan, Operator, Projection, ReturnFieldArgs,
     ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Subquery, Union, Values, Volatility,
@@ -518,12 +520,46 @@ pub(crate) fn rewrite(
     let read = rewritten
         .data
         .transform_up_with_subqueries(|node| read_zulu(node, time_zone))?;
+    let read = read.data.transform_up_with_subqueries(grouping_keys)?;
     let mut computed = 0;
     let rewritten = read
         .data
         .transform_up_with_subqueries(|node| converted_below(node, &mut computed))?;
     // Coercion rebuilds a `UNION`'s columns, so give them their widths again.
     crate::plan_widths::widest(rewritten.data)
+}
+
+/// `GROUPING` finds its argument among the group's keys by equality, and
+/// coercion casts an argument inside a key without giving the two the same
+/// name. Each argument becomes its key.
+fn grouping_keys(node: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
+    let LogicalPlan::Aggregate(aggregate) = &node else {
+        return Ok(Transformed::no(node));
+    };
+    let keys: Vec<Expr> = grouping_set_to_exprlist(&aggregate.group_expr)?
+        .into_iter()
+        .cloned()
+        .collect();
+    map_named(node, |e| {
+        e.transform_down(|mut e| {
+            let mut changed = false;
+            if let Expr::AggregateFunction(a) = &mut e
+                && a.func.name() == "grouping"
+            {
+                for arg in &mut a.params.args {
+                    let bare = arg.clone().unalias_nested().data;
+                    let key = keys
+                        .iter()
+                        .find(|k| (*k).clone().unalias_nested().data == bare);
+                    if let Some(key) = key.filter(|k| *k != arg) {
+                        *arg = key.clone();
+                        changed = true;
+                    }
+                }
+            }
+            Ok(Transformed::new_transformed(e, changed))
+        })
+    })
 }
 
 /// Plans a statement with the text it reads as a date or timestamp made
