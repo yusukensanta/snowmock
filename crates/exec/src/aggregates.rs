@@ -37,10 +37,11 @@ use datafusion::logical_expr::{
 };
 
 use crate::arith::{MAX_PRECISION, divide};
+use crate::outer_refs;
 
 /// `plan` with each `SUM` and `AVG` over a number typed as Snowflake types it.
 pub(crate) fn retype(plan: LogicalPlan) -> Result<LogicalPlan> {
-    plan.transform_up_with_subqueries(|node| match node.recompute_schema()? {
+    outer_refs::transform_up(plan, |node| match node.recompute_schema()? {
         LogicalPlan::Aggregate(agg) => rewritten(agg).map(Transformed::yes),
         other => Ok(Transformed::no(other)),
     })

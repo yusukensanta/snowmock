@@ -14,6 +14,12 @@
 //! the branches to a common one, and cast every branch of a number column to
 //! the result type. A column with a branch that isn't a number or an untyped
 //! `NULL` keeps the engine's type.
+//!
+//! That is the type the statement was planned with. The engine works it out
+//! again from the branches when it runs the plan, and a branch that is a set
+//! operation itself may have another type by then: beside a `FLOAT`, an integer
+//! makes a `FLOAT` but the `NUMBER` it becomes here a `DECIMAL(30,15)`. [`union`]
+//! settles such a column, so that nothing above it was typed for another one.
 
 use std::sync::Arc;
 
@@ -27,12 +33,25 @@ use datafusion::logical_expr::{
 use crate::arith::{Fixed, Operand, operand};
 use crate::iff;
 
-/// `union` with each number column cast to the type Snowflake gives it.
+/// `union` with each number column cast to the type Snowflake gives it, and
+/// its other columns' types settled.
 pub(crate) fn union(union: Union) -> Result<Union> {
     let inputs: Vec<&LogicalPlan> = union.inputs.iter().map(AsRef::as_ref).collect();
-    let targets = targets(&inputs);
+    let mut targets = targets(&inputs);
+    let now = Union::try_new_with_loose_types(union.inputs.clone())?;
+    let mut settled = true;
+    let columns = union.schema.fields().iter().zip(now.schema.fields());
+    for (target, (planned, now)) in targets.iter_mut().zip(columns) {
+        let (planned, now) = (planned.data_type(), now.data_type());
+        if target.is_none() && planned != now {
+            settled = false;
+            if planned.is_floating() {
+                *target = Some(planned.clone());
+            }
+        }
+    }
     if targets.iter().all(Option::is_none) {
-        return Ok(union);
+        return Ok(if settled { union } else { now });
     }
     let inputs = union
         .inputs
@@ -65,7 +84,7 @@ pub(crate) fn join(join: Join) -> Result<Join> {
 
 /// The number type of each column of the branches, `None` for a column that is
 /// not a number in every branch (or only `NULL`).
-fn targets(branches: &[&LogicalPlan]) -> Vec<Option<Fixed>> {
+fn targets(branches: &[&LogicalPlan]) -> Vec<Option<DataType>> {
     let columns = branches.first().map_or(0, |p| p.schema().fields().len());
     (0..columns)
         .map(|i| {
@@ -76,7 +95,7 @@ fn targets(branches: &[&LogicalPlan]) -> Vec<Option<Fixed>> {
                     Operand::Number(f) => target = Some(target.map_or(f, |t| iff::common(t, f))),
                 }
             }
-            target
+            target.map(|(p, s)| DataType::Decimal128(p, i8::try_from(s).unwrap_or(0)))
         })
         .collect()
 }
@@ -106,7 +125,7 @@ fn original(plan: &LogicalPlan, i: usize) -> Option<Operand> {
 }
 
 /// `plan` with each column that has a target cast to it.
-fn cast_columns(plan: Arc<LogicalPlan>, targets: &[Option<Fixed>]) -> Result<Arc<LogicalPlan>> {
+fn cast_columns(plan: Arc<LogicalPlan>, targets: &[Option<DataType>]) -> Result<Arc<LogicalPlan>> {
     let exprs = plan
         .schema()
         .iter()
@@ -114,15 +133,8 @@ fn cast_columns(plan: Arc<LogicalPlan>, targets: &[Option<Fixed>]) -> Result<Arc
         .map(|((qualifier, field), target)| {
             let column = Expr::Column(Column::new(qualifier.cloned(), field.name()));
             let expr = match target {
-                Some((p, s)) => {
-                    let ty = DataType::Decimal128(*p, i8::try_from(*s).unwrap_or(0));
-                    if field.data_type() == &ty {
-                        column
-                    } else {
-                        cast(column, ty)
-                    }
-                }
-                None => column,
+                Some(ty) if field.data_type() != ty => cast(column, ty.clone()),
+                _ => column,
             };
             expr.alias_qualified(qualifier.cloned(), field.name())
         })
