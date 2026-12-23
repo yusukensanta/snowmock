@@ -127,6 +127,11 @@ pub(crate) fn convert(array: &ArrayRef, to: &DataType, tz: Tz, safe: bool) -> Re
         };
     let from = array.data_type();
     if !needs_zone(from, to) {
+        // The engine casts a `FLOAT` to `BOOLEAN`, but not a `NUMBER`.
+        if *to == DataType::Boolean && matches!(from, DataType::Decimal128(..)) {
+            let float = cast_with_options(array, &DataType::Float64, &options)?;
+            return Ok(cast_with_options(&float, to, &options)?);
+        }
         return Ok(cast_with_options(array, to, &options)?);
     }
     let ns_type = DataType::Timestamp(TimeUnit::Nanosecond, None);
@@ -467,7 +472,7 @@ fn mentions_zoned(plan: &LogicalPlan) -> Result<bool> {
 }
 
 /// The columns `node`'s expressions read.
-fn input_schema(node: &LogicalPlan) -> Result<DFSchema> {
+pub(crate) fn input_schema(node: &LogicalPlan) -> Result<DFSchema> {
     let mut schema = DFSchema::empty();
     if let LogicalPlan::TableScan(scan) = node {
         schema =
@@ -746,7 +751,7 @@ fn converts(expr: &Expr) -> Result<bool> {
 
 /// `f` over each of `node`'s expressions, which keep their names, those inside
 /// a `ROLLUP`, `CUBE` or `GROUPING SETS` too: the nodes above refer to them.
-fn map_named(
+pub(crate) fn map_named(
     node: LogicalPlan,
     mut f: impl FnMut(Expr) -> Result<Transformed<Expr>>,
 ) -> Result<Transformed<LogicalPlan>> {

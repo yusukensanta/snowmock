@@ -23,7 +23,7 @@ Two session parameters shape the week functions and the week parts: [`WEEK_START
 
 The service fills `StatementTime` with the session's `TIMEZONE`, `WEEK_START` and `WEEK_OF_YEAR_POLICY` for each statement. In `snowmock-exec`, `week.rs` reads the fields, registers the named functions and checks their arguments when a call is planned, and `date_trunc.rs` replaces the engine's `date_trunc` with the function `TRUNC` uses.
 
-`date_part.rs` registers a function under the engine's name `date_part`, to which the engine also plans `EXTRACT`. It computes the parts above over `DATE`, `TIME` and nanosecond timestamps and hands every other call to the engine's `date_part`, so calls that ran before still run. Nothing is rewritten before planning, so the planner treats it like any function call in `GROUP BY`, `GROUPING` and subqueries.
+`date_part.rs` registers a function under the engine's name `date_part`, to which the engine also plans `EXTRACT`. It computes the parts above over `DATE`, `TIME` and nanosecond timestamps and hands every other call to the engine's `date_part`. Nothing is rewritten before planning, so the planner treats it like any function call in `GROUP BY`, `GROUPING` and subqueries.
 
 ## Differences
 
@@ -33,6 +33,9 @@ The service fills `StatementTime` with the session's `TIMEZONE`, `WEEK_START` an
 - `EXTRACT` of a number or boolean, a part that is a number or an expression, and a wrong number of `DATE_PART` arguments fail with `SNOWMOCK-0001`, where Snowflake reports `002016`, `001008`, `001006` and a syntax error.
 - The arity errors of the named functions don't list the arguments inside the brackets as Snowflake's message does.
 - With the arguments swapped, a value that is an expression (`DATE_TRUNC(TO_DATE('2024-05-17'), week)`) fails with `002150`, where Snowflake reports `week` as an invalid identifier (`000904`). With a column as the value the errors match: `000904`, or `002016` for a column `d` (an alias of `DAY`) beside a column `week`.
+- A part is a `NUMBER`, where the engine's was an integer, so some statements that ran before fail now. Snowflake rejects each of them too, mostly with another code: a part compared or combined with a `DATE` (`=`, `IN`, `BETWEEN`, `CASE`, `IFF`, `GREATEST`, `NULLIF`, set operations), cast or inserted to `DATE` or `BINARY`, used as a condition (`CASE WHEN` a part), `SUM(DISTINCT part)` over a sliding window frame, and `BIT_AND` or `BIT_OR` of one part.
+- For the same reason a part no longer works where the engine wants one of its own integers in a function Snowflake doesn't have: `TO_HEX`, `TO_UNIXTIME`, `MAKE_DATE`, `FROM_UNIXTIME`, `SUBSTR_INDEX` and `OVERLAY … FROM`.
+- The zone offsets of a `TIMESTAMP_LTZ` ignore summer time after 2099: in `America/Los_Angeles`, `HOUR` of a July 2100 value is one less than Snowflake's and `timezone_hour` is `-8`, not `-7`.
 - A `TRUNC` or `DATE_TRUNC` result outside the range of nanoseconds (about 1677-09-21 to 2262-04-11) fails with `SNOWMOCK-0001`; Snowflake holds it (#228).
 
 ## Try it

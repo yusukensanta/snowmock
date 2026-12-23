@@ -16,8 +16,10 @@
 
 mod aggregates;
 mod arith;
+mod average;
 mod branches;
 mod cast;
+mod coerce;
 mod concat;
 mod date_part;
 mod date_trunc;
@@ -27,6 +29,7 @@ mod iff;
 mod int_args;
 mod literal;
 mod ltz;
+mod median;
 mod now;
 mod null_args;
 mod number_funcs;
@@ -453,6 +456,7 @@ fn context(
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
     ctx.register_expr_planner(Arc::new(branches::Planner::new()))
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
+    register_aggregates(&mut ctx)?;
     for f in now::functions(&time.time_zone)
         .into_iter()
         .chain(iff::functions())
@@ -515,6 +519,15 @@ fn context(
             .map_err(|e| SfError::internal(format!("register table: {e}")))?;
     }
     Ok(ctx)
+}
+
+/// Snowflake's `AVG` and `MEDIAN`, in place of the engine's.
+fn register_aggregates(ctx: &mut SessionContext) -> SfResult<()> {
+    ctx.register_expr_planner(Arc::new(average::Planner::new()))
+        .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
+    SessionContext::register_udaf(ctx, average::function());
+    SessionContext::register_udaf(ctx, median::function());
+    Ok(())
 }
 
 /// What a partition written before `column` existed holds in it. An error
@@ -593,6 +606,7 @@ async fn plan(
         .and_then(text_lengths::with_lengths)
         .and_then(aggregates::retype)
         .and_then(plan_widths::widest)
+        .and_then(coerce::rewrite)
         .and_then(|p| ltz::rewrite(p, time_zone, columns))
         .map_err(|e| engine_error(&e))?;
     Ok(DataFrame::new(state, plan))
@@ -2910,6 +2924,204 @@ mod tests {
         ] {
             let err = engine.query(q, vec![], T0).unwrap_err();
             assert_eq!(err.code, "SNOWMOCK-0001", "{q}");
+        }
+    }
+
+    /// The type of each of `exprs` over `from`, and its value as text.
+    fn typed(engine: &Engine, from: &str, exprs: &[&str]) -> Vec<(String, String)> {
+        exprs
+            .iter()
+            .map(|expr| {
+                let cols = engine
+                    .describe(&format!("select {expr} {from}"), vec![], T0)
+                    .unwrap_or_else(|e| panic!("describe {expr}: {e:?}"));
+                let res = engine
+                    .query(
+                        &format!("select cast({expr} as varchar) {from}"),
+                        vec![],
+                        T0,
+                    )
+                    .unwrap_or_else(|e| panic!("query {expr}: {e:?}"));
+                let value = match &res.rows[0][0] {
+                    Value::Null => "NULL".to_string(),
+                    Value::Text(s) => s.clone(),
+                    other => panic!("{expr}: {other:?}"),
+                };
+                (cols[0].ty.to_string(), value)
+            })
+            .collect()
+    }
+
+    fn check_typed(from: &str, cases: &[(&str, &str, &str)]) {
+        let engine = Engine::new(PartitionStore::in_memory());
+        let exprs: Vec<&str> = cases.iter().map(|c| c.0).collect();
+        let got = typed(&engine, from, &exprs);
+        for ((expr, ty, value), got) in cases.iter().zip(got) {
+            assert_eq!(got, ((*ty).to_string(), (*value).to_string()), "{expr}");
+        }
+    }
+
+    /// A `DATE` plus or minus a number of scale 0 is that many days, recorded
+    /// on Snowflake 2026-12-23.
+    #[test]
+    fn date_plus_or_minus_a_whole_number_is_a_date() {
+        check_typed(
+            "from (select cast('2024-05-17' as date) d, cast(2 as decimal(38,0)) i, \
+             cast(2024 as decimal(4,0)) y, cast(null as decimal(38,0)) nn)",
+            &[
+                ("d + i", "DATE", "2024-05-19"),
+                ("d - i", "DATE", "2024-05-15"),
+                ("i + d", "DATE", "2024-05-19"),
+                ("d + (y + 1) - 2024", "DATE", "2024-05-18"),
+                ("d + nn", "DATE", "NULL"),
+                ("d - extract(day from d) + 1", "DATE", "2024-05-01"),
+                ("d - day(d) + 1", "DATE", "2024-05-01"),
+                ("d - date_part('dow', d)", "DATE", "2024-05-12"),
+                ("d + dayofweek(d)", "DATE", "2024-05-22"),
+                ("d + 1", "DATE", "2024-05-18"),
+                (
+                    "cast('2024-06-01' as date) - extract(day from d)",
+                    "DATE",
+                    "2024-05-15",
+                ),
+            ],
+        );
+    }
+
+    /// Expressions around an `AVG` see its final type, recorded on Snowflake
+    /// 2026-12-23.
+    #[test]
+    fn expressions_over_an_average_see_its_type() {
+        check_typed(
+            "from (select cast(2022 as decimal(4,0)) y union all select cast(2023 as decimal(4,0)) \
+             union all select cast(2023 as decimal(4,0)))",
+            &[
+                ("avg(y)", "NUMBER(22,6)", "2022.666667"),
+                ("avg(y) - 1", "NUMBER(23,6)", "2021.666667"),
+                ("avg(y) + 0", "NUMBER(23,6)", "2022.666667"),
+                ("avg(y) * 2", "NUMBER(23,6)", "4045.333334"),
+                ("avg(y) / 2", "NUMBER(28,12)", "1011.333333500000"),
+                ("coalesce(avg(y), 0)", "NUMBER(22,6)", "2022.666667"),
+                ("iff(true, avg(y), 0)", "NUMBER(22,6)", "2022.666667"),
+                ("abs(avg(y))", "NUMBER(22,6)", "2022.666667"),
+                ("avg(distinct y) - 1", "NUMBER(23,6)", "2021.500000"),
+            ],
+        );
+    }
+
+    /// A window `AVG` over a whole partition or a `ROWS` frame has 3 more
+    /// places, cut; a cumulative one has the aggregate's type, recorded on
+    /// Snowflake 2026-12-23.
+    #[test]
+    fn window_averages_follow_their_frame() {
+        check_typed(
+            "from (select cast(2022 as decimal(4,0)) y, 1 k union all select cast(2023 as decimal(4,0)), 2 \
+             union all select cast(2023 as decimal(4,0)), 3) order by 1 desc",
+            &[
+                ("avg(y) over ()", "NUMBER(19,3)", "2022.666"),
+                ("avg(y) over () - 1", "NUMBER(20,3)", "2021.666"),
+                ("coalesce(avg(y) over (), 0)", "NUMBER(19,3)", "2022.666"),
+                (
+                    "avg(y) over (order by k rows between unbounded preceding and unbounded following)",
+                    "NUMBER(19,3)",
+                    "2022.666",
+                ),
+                (
+                    "avg(y) over (order by k desc)",
+                    "NUMBER(22,6)",
+                    "2023.000000",
+                ),
+            ],
+        );
+    }
+
+    #[test]
+    fn factorial_takes_a_number() {
+        check_typed(
+            "from (select cast(2.5 as decimal(2,1)) x, cast('2024-05-17' as date) d)",
+            &[
+                ("cast(factorial(x) as bigint)", "NUMBER(38,0)", "6"),
+                (
+                    "cast(factorial(extract(day from d)) as bigint)",
+                    "NUMBER(38,0)",
+                    "355687428096000",
+                ),
+            ],
+        );
+    }
+
+    /// `MEDIAN` of `NUMBER(p,s)` is `NUMBER(p+3,s+3)`, recorded on Snowflake
+    /// 2026-12-23.
+    #[test]
+    fn median_has_three_more_places() {
+        check_typed(
+            "from (select cast(2022 as decimal(4,0)) y union all select cast(2023 as decimal(4,0)))",
+            &[
+                ("median(y)", "NUMBER(7,3)", "2022.500"),
+                ("median(y) - 1", "NUMBER(8,3)", "2021.500"),
+                ("median(distinct y)", "NUMBER(7,3)", "2022.500"),
+            ],
+        );
+        check_typed(
+            "from (select cast(2022 as decimal(4,0)) y union all select cast(2023 as decimal(4,0))) limit 1",
+            &[("median(y) over ()", "NUMBER(7,3)", "2022.500")],
+        );
+    }
+
+    #[test]
+    fn a_number_converts_to_a_boolean() {
+        check_typed(
+            "from (select cast(2 as decimal(38,0)) i, cast(0.00 as decimal(10,2)) z, \
+             cast('2024-05-17' as date) d)",
+            &[
+                ("cast(i as boolean)", "BOOLEAN", "true"),
+                ("cast(z as boolean)", "BOOLEAN", "false"),
+                ("cast(extract(day from d) as boolean)", "BOOLEAN", "true"),
+            ],
+        );
+    }
+
+    /// A number beside a `FLOAT` is a `FLOAT`, recorded on Snowflake
+    /// 2026-12-23.
+    #[test]
+    fn a_number_beside_a_float_is_a_float() {
+        check_typed(
+            "from (select cast(1e30 as double) f, cast(2024 as decimal(4,0)) y)",
+            &[
+                ("coalesce(y, f)", "FLOAT", "2024.0"),
+                ("coalesce(f, y)", "FLOAT", "1e30"),
+                ("nvl(y, f)", "FLOAT", "2024.0"),
+                ("iff(false, y, f)", "FLOAT", "1e30"),
+                (
+                    "snowmock_case(case when true then y else f end)",
+                    "FLOAT",
+                    "2024.0",
+                ),
+                ("greatest(y, f)", "FLOAT", "1e30"),
+                ("least(y, f)", "FLOAT", "2024.0"),
+                ("y = f", "BOOLEAN", "false"),
+                ("y < f", "BOOLEAN", "true"),
+                ("y in (f)", "BOOLEAN", "false"),
+                ("y between 0 and f", "BOOLEAN", "true"),
+                (
+                    "snowmock_case(case y when f then 1 else 0 end)",
+                    "NUMBER(1,0)",
+                    "0",
+                ),
+                ("nullif(y, f) is null", "BOOLEAN", "false"),
+            ],
+        );
+        let engine = Engine::new(PartitionStore::in_memory());
+        for q in [
+            "select cast(1 as decimal(4,0)) union all select cast(1e30 as double)",
+            "select cast(1 as decimal(4,0)) in (select cast(1e30 as double))",
+            "select cast(1e30 as double) in (select cast(1 as decimal(4,0)))",
+            "select 1 from (select cast(1 as decimal(4,0)) y) a \
+             join (select cast(1e30 as double) f) b on a.y < b.f",
+        ] {
+            engine
+                .query(q, vec![], T0)
+                .unwrap_or_else(|e| panic!("{q}: {e:?}"));
         }
     }
 

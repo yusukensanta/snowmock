@@ -43,7 +43,7 @@ use datafusion::logical_expr::expr::ScalarFunction;
 use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawBinaryExpr};
 use datafusion::logical_expr::{
     BinaryExpr, Cast, ColumnarValue, Expr, ExprSchemable, Operator, ReturnFieldArgs,
-    ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility, lit,
+    ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility, binary_expr, lit,
 };
 use datafusion::sql::sqlparser::ast::BinaryOperator;
 use snowmock_core::SfError;
@@ -233,6 +233,9 @@ impl ExprPlanner for Planner {
             left,
             right,
         };
+        if let Some(planned) = date_and_days(op, &expr.left, &expr.right, schema) {
+            return Ok(PlannerResult::Planned(planned));
+        }
         let (Some(l), Some(r)) = (operand(&expr.left, schema), operand(&expr.right, schema)) else {
             return Ok(PlannerResult::Original(expr));
         };
@@ -253,6 +256,33 @@ impl ExprPlanner for Planner {
             ),
         )))
     }
+}
+
+/// A `DATE` plus or minus a number of scale 0 is that many days later or
+/// earlier, and the number may come first in a sum (recorded on Snowflake
+/// 2026-12-23). The engine adds only its own integers to a date, so such a
+/// number becomes one; an integer literal already is.
+fn date_and_days(op: Op, left: &Expr, right: &Expr, schema: &DFSchema) -> Option<Expr> {
+    let operator = match op {
+        Op::Add => Operator::Plus,
+        Op::Subtract => Operator::Minus,
+        _ => return None,
+    };
+    let date = |e: &Expr| e.get_type(schema).is_ok_and(|t| t == DataType::Date32);
+    let number = |e: &Expr| {
+        !matches!(e, Expr::Literal(..))
+            && e.get_type(schema)
+                .is_ok_and(|t| matches!(t, DataType::Decimal128(_, 0) | DataType::Int64))
+    };
+    let days = |e: &Expr| Expr::Cast(Cast::new(Box::new(e.clone()), DataType::Int32));
+    let (left, right) = if date(left) && number(right) {
+        (left.clone(), days(right))
+    } else if matches!(op, Op::Add) && number(left) && date(right) {
+        (days(left), right.clone())
+    } else {
+        return None;
+    };
+    Some(binary_expr(left, operator, right))
 }
 
 /// A string column or expression is read as a number (recorded on Snowflake
