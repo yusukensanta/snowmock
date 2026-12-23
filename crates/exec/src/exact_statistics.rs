@@ -2,20 +2,25 @@
 //!
 //! The engine replaces an aggregate without `GROUP BY` by a literal when its
 //! input's statistics give the result exactly. A constant column has exact
-//! statistics: its sum is the constant times the row count, and it has one
-//! distinct value. The engine then loses the condition they hold under:
+//! statistics: its sum is the constant times the row count, it has one distinct
+//! value, and its extremes are the constant. The engine then loses the condition
+//! they hold under:
 //!
 //! - an inner or outer join passes on its inputs' sums and distinct counts, still
 //!   marked exact, although it repeats and drops rows
 //!   (<https://github.com/apache/datafusion/issues/22761>);
 //! - over no rows the sum is 0, where `SUM` is NULL, and a cross join with an
-//!   empty input keeps the other input's distinct counts.
+//!   empty input keeps the other input's distinct counts;
+//! - over no rows the extremes are still the constant. `MIN` and `MAX` check the
+//!   row count themselves, but a `UNION ALL` adds up the row counts of its
+//!   branches and merges the extremes of the empty ones too.
 //!
-//! In each case the row count is an estimate or zero, and `MIN`, `MAX` and
-//! `COUNT` already check it. [`ExactStatistics`] makes the same check for the
-//! other two: without an exact row count above zero they become estimates, so the
-//! engine computes the aggregate. Estimates keep their values, which is all the
-//! choice of join sides reads.
+//! In each case the row count, of the operator or of the union's branch, is an
+//! estimate or zero. Without an exact row count above zero, [`ExactStatistics`]
+//! makes sums, distinct counts and extremes estimates, so the engine computes the
+//! aggregate. Null counts stay as they are: `COUNT` reads them only with an exact
+//! row count, and over no rows they are zero. Estimates keep their values, which
+//! is all the choice of join sides reads.
 
 use std::sync::Arc;
 
@@ -53,6 +58,8 @@ impl StatisticsProvider for ExactStatistics {
             for column in &mut Arc::make_mut(&mut stats).column_statistics {
                 column.sum_value = std::mem::take(&mut column.sum_value).to_inexact();
                 column.distinct_count = column.distinct_count.to_inexact();
+                column.min_value = std::mem::take(&mut column.min_value).to_inexact();
+                column.max_value = std::mem::take(&mut column.max_value).to_inexact();
             }
         }
         Ok(StatisticsResult::Computed(ExtendedStatistics::new_arc(
@@ -74,6 +81,7 @@ impl StatisticsProvider for ExactStatistics {
 mod tests {
     use datafusion::execution::SessionStateBuilder;
     use datafusion::physical_plan::displayable;
+    use snowmock_catalog::PartitionMeta;
     use snowmock_core::{SfType, Timestamp, Value};
     use snowmock_storage::PartitionStore;
 
@@ -177,6 +185,46 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_union_branch_adds_no_extremes() {
+        let five = format!("(select 5 x from {T})");
+        let union = |empty: &str| format!("({five} union all (select {empty} x from d.s.e))");
+        for (sql, want) in [
+            (format!("select min(x) from {} u", union("1")), 5),
+            (format!("select max(x) from {} u", union("9")), 5),
+            (
+                format!(
+                    "select min(p.x) from {} p cross join (values (1), (2)) q",
+                    union("1")
+                ),
+                5,
+            ),
+            (
+                format!(
+                    "select max(x) from ({five} union all (select 9 x from d.s.e) \
+                     union all (select 7 x from {T})) u"
+                ),
+                7,
+            ),
+            // One group when the latest date is that of the branch with rows.
+            (
+                format!(
+                    "select count(*) from (select cast('2024-01-01' as date) x from {T} \
+                     union all select cast('9999-12-31' as date) x from d.s.e) u \
+                     having max(x) = cast('2024-01-01' as date)"
+                ),
+                3,
+            ),
+        ] {
+            assert_eq!(rows(&sql), [[Some(want)]], "{sql}");
+        }
+        // `COUNT` of a column reads the null count, which an empty branch leaves alone.
+        for empty in ["1", "cast(null as int)"] {
+            let sql = format!("select count(x), min(x), max(x) from {} u", union(empty));
+            assert_eq!(rows(&sql), [[Some(3), Some(5), Some(5)]], "{sql}");
+        }
+    }
+
+    #[test]
     fn several_distinct_counts_over_a_join_count_the_joined_rows() {
         let one = one();
         let count = "select count(distinct p.x), count(distinct q.x)";
@@ -192,6 +240,54 @@ mod tests {
                 rows(&format!("{count} from {from}")),
                 [want.map(Some)],
                 "{from}"
+            );
+        }
+    }
+
+    /// `COUNT(*)` of a table and the extremes of a constant over it are still
+    /// answered without reading the rows.
+    #[tokio::test]
+    async fn a_table_s_count_and_constant_extremes_stay_literals() {
+        let store = PartitionStore::in_memory();
+        let mut table = empty();
+        let columns = table.columns.clone();
+        let store_for_insert = store.clone();
+        let written = std::thread::spawn(move || {
+            let engine = Engine::new(store_for_insert);
+            let source = "select * from (values (1), (2), (3)) v(id)";
+            engine.insert(columns, vec![0], source, vec![], T0).unwrap()
+        });
+        let written = written.join().unwrap().partitions;
+        table.partitions = written
+            .into_iter()
+            .map(|p| PartitionMeta {
+                path: p.path,
+                row_count: p.row_count,
+                bytes: p.bytes,
+                created_on: T0,
+                columns: vec![],
+            })
+            .collect();
+        for (select, literals) in [
+            ("count(*)", "3 as "),
+            ("min(x)", "7 as "),
+            ("max(x)", "7 as "),
+            ("count(*), min(x), max(x)", "3 as "),
+        ] {
+            let sql = format!("select {select} from (select id, 7 x from d.s.e) p");
+            let ctx = crate::context(
+                &store,
+                std::slice::from_ref(&table),
+                &Arc::new(ScanCounter::default()),
+                &StatementTime::from(T0),
+            )
+            .unwrap();
+            let plan = crate::plan(&ctx, &sql, "UTC", &[]).await.unwrap();
+            let plan = plan.create_physical_plan().await.unwrap();
+            let plan = displayable(plan.as_ref()).indent(false).to_string();
+            assert!(
+                plan.contains("PlaceholderRowExec") && plan.contains(literals),
+                "{sql}: {plan}"
             );
         }
     }
