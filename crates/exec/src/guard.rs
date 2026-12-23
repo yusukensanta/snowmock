@@ -2858,7 +2858,7 @@ mod tests {
                     wide_ids(&sql),
                     want,
                     "{count}: {}",
-                    &sql[w.len()..].chars().take(200).collect::<String>()
+                    sql[w.len()..].chars().take(200).collect::<String>()
                 );
             }
         }
@@ -2876,7 +2876,7 @@ mod tests {
         for side in sides {
             for op in [" or ", " and "] {
                 for from in ["w where", "w left join (values (1)) u(r) on w.id > u.r and"] {
-                    let mut sizes = Vec::new();
+                    let mut nodes_of = Vec::new();
                     for count in [15, 30, 60] {
                         let (w, any) = wide(count, side);
                         let condition = any
@@ -2914,9 +2914,9 @@ mod tests {
                         .unwrap();
                         assert!(filters <= 1, "{filters} filters");
                         assert!(nodes > count, "{nodes}: {from} {condition}");
-                        sizes.push(nodes);
+                        nodes_of.push(nodes);
                     }
-                    assert!(sizes[2] <= sizes[0] * 5, "{sizes:?}: {from} {op}");
+                    assert!(nodes_of[2] <= nodes_of[0] * 5, "{nodes_of:?}: {from} {op}");
                 }
             }
         }
@@ -2992,5 +2992,77 @@ mod tests {
             ))),
             [1]
         );
+    }
+
+    /// A condition above a total keeps its guards, those without a column too, and
+    /// leaves the row that the total returns over no input alone (#330).
+    #[test]
+    fn conditions_above_a_total_keep_their_guards() {
+        // One group: the text of row 3 is no number. No group: rows of one more are.
+        let total = "(select max(k) k, max(n) n, count(*) c from y where n = 'zz')";
+        let none = "(select max(k) k, max(n) n, count(*) c from y where k = 'none')";
+        for (sql, want) in [
+            (
+                format!("select c from {total} where k = 'd' and n::int > 5"),
+                vec![],
+            ),
+            (
+                format!("select c from {total} where n::int > 5 and k = 'd'"),
+                vec![],
+            ),
+            (
+                format!("select c from {total} where (select max(q) from y) > 100 and n::int > 5"),
+                vec![],
+            ),
+            (
+                format!(
+                    "select c from {total} where (select max(q) from y) = 5 and (k = 'x' or n::int > 5)"
+                ),
+                vec![2],
+            ),
+            (
+                format!(
+                    "select c from (select c, n::int m from {total} where k = 'd') where m > 5"
+                ),
+                vec![],
+            ),
+            (
+                format!(
+                    "select c from {none} where (select max(q) from y) = 5 and nvl(n::int, 1) = 1"
+                ),
+                vec![0],
+            ),
+            (
+                format!(
+                    "select c from {none} where (select max(q) from y) > 100 and nvl(n::int, 1) = 1"
+                ),
+                vec![],
+            ),
+            (
+                format!(
+                    "select t.c from {none} t join x on x.id = t.c + 1 where (select max(q) from y) > 100 and nvl(t.n::int, 1) = 1"
+                ),
+                vec![],
+            ),
+        ] {
+            assert_eq!(ids(&sql), Ok(want), "{sql}");
+        }
+        for by in ["rollup(n)", "cube(n)", "grouping sets ((n), ())"] {
+            let sets = format!("(select n, count(*) c from y group by {by})");
+            for (condition, want) in [
+                ("(select max(q) from y) > 100 and n::int > 5", vec![]),
+                (
+                    "(select max(q) from y) = 5 and c < 2 and n::int > 5",
+                    vec![1],
+                ),
+                (
+                    "(select max(q) from y) = 5 and (n is null or c = 1 and n::int = 1)",
+                    vec![1, 6],
+                ),
+            ] {
+                let sql = format!("select c from {sets} where {condition}");
+                assert_eq!(ids(&sql), Ok(want), "{sql}");
+            }
+        }
     }
 }

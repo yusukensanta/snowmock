@@ -19,6 +19,7 @@ use datafusion::common::{exec_datafusion_err, internal_err};
 use datafusion::error::Result;
 use datafusion::logical_expr::{ColumnarValue, Operator};
 use datafusion::physical_expr::PhysicalExpr;
+use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_expr::utils::collect_columns;
 
 /// The sides of an `AND` or `OR`, evaluated in order. Only for a condition whose
@@ -37,7 +38,7 @@ impl InOrder {
         let columns = sides
             .iter()
             .map(|side| {
-                let mut columns: Vec<_> = collect_columns(side).iter().map(|c| c.index()).collect();
+                let mut columns: Vec<_> = collect_columns(side).iter().map(Column::index).collect();
                 columns.sort_unstable();
                 columns
             })
