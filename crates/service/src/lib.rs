@@ -5823,6 +5823,15 @@ mod tests {
              (select count(*) from g where g.s::date = x.d) > 1",
             "select x.id::varchar from x join x z on z.d = x.d and z.d >= '2024-05-01' \
              where (select count(*) from y where y.k = 'd' and y.s::date = x.d) > 1",
+            // The engine moves a projection of several columns below a filter
+            // over an aggregate.
+            "select x.id::varchar from x, lateral (select distinct y.id from \
+             (select k, s, min(id) id from y group by k, s) y \
+             where y.id = 1 and concat(y.k, y.s)::varchar <> 'dabc' and \
+             iff(y.k = 'd', y.s, y.k)::date = x.d) q",
+            "select x.id::varchar from x where (select count(*) from \
+             (select k, s, min(id) id from y group by k, s) y \
+             where y.id < 4 and right(y.k || y.s, length(y.s))::date = x.d) = 2",
             // The outer column in another condition of the subquery.
             "select x.id::varchar from x, lateral (select distinct y.k from y \
              where nvl(y.d, x.d) = x.d and y.k = 'd' and y.s::date = x.d) q where x.id = 1",

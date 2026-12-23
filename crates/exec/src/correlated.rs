@@ -19,12 +19,16 @@
 //! condition on the outer column (`x.d >= '2024-05-01'`) to hold for the key as
 //! well, and pushes it through the projection into the subquery's own filter,
 //! where the conversion could read a row before that filter's guard excludes it.
-//! It pushes nothing through a volatile expression, in the logical plan or the
-//! physical one.
+//! It pushes no filter through a volatile expression, in the logical plan or the
+//! physical one. It can still move the whole projection below that filter in the
+//! physical plan, volatile or not, but leaves one that adds field metadata where
+//! it is, so the key has some.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use arrow::datatypes::{DataType, FieldRef};
+use datafusion::common::metadata::FieldMetadata;
 use datafusion::common::nested_struct::is_injective_cast;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{Column, DFSchema, ExprSchema, internal_err};
@@ -311,7 +315,7 @@ impl Scope<'_> {
                 let column = Column::new_unqualified(&name);
                 keys.push(column.clone());
                 let side = std::mem::replace(side, Expr::Column(column));
-                computed.push(Key::call(side).alias(name));
+                computed.push(Key::call(side, name));
             }
         }
         let Some(predicate) = conjunction(outer).filter(|_| !computed.is_empty()) else {
@@ -351,11 +355,15 @@ struct Key {
 }
 
 impl Key {
-    fn call(value: Expr) -> Expr {
+    /// `value` as the computed key `name`.
+    fn call(value: Expr, name: String) -> Expr {
         let udf = ScalarUDF::from(Self {
             signature: Signature::any(1, Volatility::Volatile),
         });
+        // The name says nothing to the engine; that there is metadata does.
+        let metadata = FieldMetadata::from(BTreeMap::from([(KEY.to_string(), String::new())]));
         Expr::ScalarFunction(ScalarFunction::new_udf(Arc::new(udf), vec![value]))
+            .alias_with_metadata(name, Some(metadata))
     }
 }
 
