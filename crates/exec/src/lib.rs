@@ -27,7 +27,9 @@ mod date_trunc;
 mod decimal_step;
 mod decode;
 mod exact_statistics;
+mod grand_totals;
 mod iff;
+mod in_names;
 mod int_args;
 mod literal;
 mod ltz;
@@ -440,7 +442,9 @@ fn context(
             Arc::new(number_funcs::Planner::new()),
         ])
         .with_default_features()
-        .with_optimizer_rules(unions::optimizer_rules(correlated::optimizer_rules()))
+        .with_optimizer_rules(grand_totals::optimizer_rules(unions::optimizer_rules(
+            correlated::optimizer_rules(),
+        )))
         .with_statistics_registry(exact_statistics::registry())
         .with_query_planner(Arc::new(ltz::ReadZulu::new(&time.time_zone)))
         .build();
@@ -921,7 +925,7 @@ fn shape(
 mod tests {
     use super::*;
 
-    fn empty_context() -> SessionContext {
+    pub(crate) fn empty_context() -> SessionContext {
         context(
             &PartitionStore::in_memory(),
             &[],

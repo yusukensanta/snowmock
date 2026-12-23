@@ -44,8 +44,10 @@ use datafusion::optimizer::decorrelate::PullUpCorrelatedExpr;
 use datafusion::optimizer::optimizer::{ApplyOrder, Optimizer};
 use datafusion::optimizer::{OptimizerConfig, OptimizerRule};
 
-/// The engine's rules, with [`ComputeCorrelatedKeys`] before the first one that
-/// decorrelates.
+use crate::in_names::NameInOutputs;
+
+/// The engine's rules, with [`NameInOutputs`] and [`ComputeCorrelatedKeys`] before
+/// the first one that decorrelates.
 pub(crate) fn optimizer_rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
     let mut rules = Optimizer::new().rules;
     let at = rules
@@ -53,6 +55,7 @@ pub(crate) fn optimizer_rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
         .position(|rule| rule.name() == "decorrelate_predicate_subquery")
         .unwrap_or(rules.len());
     rules.insert(at, Arc::new(ComputeCorrelatedKeys));
+    rules.insert(at, Arc::new(NameInOutputs));
     rules
 }
 
