@@ -758,8 +758,8 @@ const LONGEST_SPLIT: usize = 1000;
 /// `condition` with each long `IN` list as an `OR` of lists short enough to prune
 /// with: [`equal_to_any`] makes a long one of conditions that prune one by one.
 /// Only lists that are sides of the condition's `AND`s and `OR`s, and only those of
-/// a column, its casts and their negations: the pruner has no use for others, and a list inside the
-/// operand of another would be copied once for each part of that one.
+/// a column, its casts and their negations: the pruner has no use for others, and a
+/// list inside the operand of another would be copied once for each part of that one.
 fn in_short_lists(condition: Expr) -> Expr {
     match condition {
         Expr::BinaryExpr(mut b) if matches!(b.op, Operator::And | Operator::Or) => {
