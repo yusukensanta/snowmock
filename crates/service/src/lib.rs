@@ -7114,6 +7114,20 @@ mod tests {
         );
         assert_eq!(run(&svc, &token, "insert into u values (9)").scan, None);
         assert_eq!(run(&svc, &token, "select 1").scan, None);
+        // A filter on the key of a USING join prunes as one on the table's column.
+        for (using, on) in [
+            (
+                "select id from t join u using (id) where id = 4",
+                "select t.id from t join u on t.id = u.id where t.id = 4",
+            ),
+            (
+                "select id from t natural left join u where id >= 5",
+                "select t.id from t left join u on t.id = u.id where t.id >= 5",
+            ),
+        ] {
+            assert_eq!(scan(using), scan(on), "{using}");
+            assert!(scan(using).partitions_scanned < scan(using).partitions_total);
+        }
     }
 
     #[test]
