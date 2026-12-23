@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.14.8](https://github.com/yusukensanta/snowmock/compare/v0.14.7...v0.14.8) (2026-12-23)
+
+
+### Bug Fixes
+
+* **sql:** USING and NATURAL joins merge the key as Snowflake does ([#353](https://github.com/yusukensanta/snowmock/issues/353)) ([82b6652](https://github.com/yusukensanta/snowmock/commit/82b66522747cc688aea73f5863d7815b33947cf5))
+
+## [0.14.7](https://github.com/yusukensanta/snowmock/compare/v0.14.6...v0.14.7) (2026-12-23)
+
+
+### Bug Fixes
+
+* **exec:** conditions that can fail read only the rows before them keep ([#322](https://github.com/yusukensanta/snowmock/issues/322)) ([d4ad688](https://github.com/yusukensanta/snowmock/commit/d4ad688cc13befb433021cfcbca19485f0266dd6))
+
 ## [0.14.6](https://github.com/yusukensanta/snowmock/compare/v0.14.5...v0.14.6) (2026-12-23)
 
 
