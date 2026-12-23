@@ -1,0 +1,1637 @@
+//! The key of `JOIN … USING` and `NATURAL JOIN` (#350).
+//!
+//! In Snowflake the unqualified key is the first value that isn't NULL over
+//! the joined tables, `a.id` is that table's own value, and `*` gives the
+//! keys first. The engine keeps one side's column instead, chosen by name, so
+//! the joins are rewritten before the engine sees them: `USING (id)` becomes
+//! `ON a.id = b.id`, and each unqualified key and each wildcard becomes the
+//! columns it stands for. Inner, left and `ASOF` joins have the left side's key
+//! and right joins the right side's, as a plain column, so filters on it still
+//! reach the scans; only a full join needs a `COALESCE`.
+//!
+//! The rewrite has to know which table gives a name. Where it doesn't (a table
+//! function, for one), it fails instead of guessing.
+//!
+//! A statement without such a join isn't touched.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::ControlFlow;
+use std::rc::Rc;
+
+use snowmock_core::{SfError, SfResult};
+use sqlparser::ast::{
+    BinaryOperator, ExcludeSelectItem, Expr, Function, FunctionArg, FunctionArgExpr,
+    FunctionArgumentList, FunctionArguments, Ident, JoinConstraint, JoinOperator, ObjectName,
+    Query, RenameSelectItem, Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr,
+    Statement, TableAlias, TableFactor, TableWithJoins, Value, Visit, VisitMut, Visitor,
+    VisitorMut, WildcardAdditionalOptions,
+};
+use sqlparser::dialect::SnowflakeDialect;
+use sqlparser::parser::Parser;
+
+use crate::names::ObjName;
+use crate::query::{
+    ColumnsOf, SqlQuery, canon_ident, column_name, column_ref, number_repeats, parts, refers_to,
+};
+
+/// Rewrites the `USING` and `NATURAL` joins of `query`, already normalised.
+///
+/// # Errors
+/// `002004` for a key that a side doesn't have, `002028` for a name that more
+/// than one column could mean, and not supported where the columns that decide
+/// aren't known.
+pub(crate) fn rewrite(
+    query: &mut Query,
+    sql: &SqlQuery,
+    resolve: &dyn Fn(&ObjName) -> ObjName,
+    columns: &ColumnsOf<'_>,
+) -> SfResult<()> {
+    if Visit::visit(&*query, &mut FindMerge).is_continue() {
+        return Ok(());
+    }
+    let mut rewriter = Rewriter {
+        sql,
+        resolve,
+        columns,
+        empty: empty_query()?,
+        ctes: Vec::new(),
+        sources: Vec::new(),
+        scopes: Vec::new(),
+        outputs: None,
+        unnamed: 0,
+    };
+    rewriter.query(query).map(|_| ())
+}
+
+/// Fails on a join that merges columns in the parts of `query` that aren't
+/// rewritten: `LIMIT`, and the `ORDER BY` of anything but a SELECT.
+fn check_clauses(query: &Query) -> SfResult<()> {
+    let order_by = match &*query.body {
+        SetExpr::Select(_) => &None,
+        _ => &query.order_by,
+    };
+    if order_by.visit(&mut FindMerge).is_break()
+        || query.limit_clause.visit(&mut FindMerge).is_break()
+        || query.fetch.visit(&mut FindMerge).is_break()
+    {
+        return Err(SfError::not_supported(
+            "a USING or NATURAL join in LIMIT or in the ORDER BY of a set operation",
+        ));
+    }
+    Ok(())
+}
+
+/// Stops at the first join that merges columns.
+struct FindMerge;
+
+impl Visitor for FindMerge {
+    type Break = ();
+
+    fn pre_visit_select(&mut self, select: &Select) -> ControlFlow<()> {
+        if select.from.iter().any(merges) {
+            return ControlFlow::Break(());
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<()> {
+        match factor {
+            TableFactor::NestedJoin {
+                table_with_joins, ..
+            } if merges(table_with_joins) => ControlFlow::Break(()),
+            _ => ControlFlow::Continue(()),
+        }
+    }
+}
+
+/// The constraint of a join that can have one.
+fn constraint(operator: &JoinOperator) -> Option<&JoinConstraint> {
+    match operator {
+        JoinOperator::Join(c)
+        | JoinOperator::Inner(c)
+        | JoinOperator::Left(c)
+        | JoinOperator::LeftOuter(c)
+        | JoinOperator::Right(c)
+        | JoinOperator::RightOuter(c)
+        | JoinOperator::FullOuter(c)
+        | JoinOperator::CrossJoin(c)
+        | JoinOperator::Semi(c)
+        | JoinOperator::LeftSemi(c)
+        | JoinOperator::RightSemi(c)
+        | JoinOperator::Anti(c)
+        | JoinOperator::LeftAnti(c)
+        | JoinOperator::RightAnti(c)
+        | JoinOperator::StraightJoin(c)
+        | JoinOperator::AsOf { constraint: c, .. } => Some(c),
+        _ => None,
+    }
+}
+
+/// Whether a join of `tables`, also in parentheses, merges columns.
+fn merges(tables: &TableWithJoins) -> bool {
+    let nested = |factor: &TableFactor| matches!(factor, TableFactor::NestedJoin { table_with_joins, .. } if merges(table_with_joins));
+    nested(&tables.relation)
+        || tables.joins.iter().any(|join| {
+            nested(&join.relation)
+                || matches!(
+                    constraint(&join.join_operator),
+                    Some(
+                        JoinConstraint::Using(_)
+                            | JoinConstraint::UsingAlias(..)
+                            | JoinConstraint::Natural
+                    )
+                )
+        })
+}
+
+/// The alias of an item: every named item has one by now.
+fn item_alias(item: &SelectItem) -> Option<&Ident> {
+    match item {
+        SelectItem::ExprWithAlias { alias, .. } => Some(alias),
+        _ => None,
+    }
+}
+
+/// The alias as a qualifier, empty without one.
+fn alias_name(alias: Option<&TableAlias>) -> Vec<Ident> {
+    alias.iter().map(|a| quoted(&a.name.value)).collect()
+}
+
+fn new_alias(name: &str) -> TableAlias {
+    TableAlias {
+        explicit: true,
+        name: quoted(name),
+        columns: Vec::new(),
+        at: None,
+    }
+}
+
+fn quoted(name: &str) -> Ident {
+    Ident::with_quote('"', name)
+}
+
+/// `SELECT 1`: takes the place of a query while a visitor passes it, and is the
+/// start of the SELECT that names a join in parentheses.
+fn empty_query() -> SfResult<Query> {
+    match Parser::parse_sql(&SnowflakeDialect {}, "SELECT 1")
+        .ok()
+        .and_then(|mut statements| statements.pop())
+    {
+        Some(Statement::Query(query)) => Ok(*query),
+        _ => Err(SfError::internal("SELECT 1 is no query")),
+    }
+}
+
+fn ambiguous(name: &str) -> SfError {
+    SfError::new(
+        "002028",
+        "42601",
+        format!("SQL compilation error:\nambiguous column name '{name}'"),
+    )
+}
+
+fn invalid_key(name: &str) -> SfError {
+    SfError::new(
+        "002004",
+        "42601",
+        format!("SQL compilation error:\nInvalid identifier {name}"),
+    )
+}
+
+/// `name` can't be placed because the columns of a table aren't known.
+fn unknown(name: &str) -> SfError {
+    SfError::not_supported(format!(
+        "the column {name} in a query with a USING or NATURAL join over a source whose columns aren't known"
+    ))
+}
+
+/// A table, subquery or CTE of a FROM.
+struct Source {
+    /// The name that reaches it: an alias, a CTE's name or a table's full name.
+    /// Empty when it can't be named.
+    qualifier: Vec<Ident>,
+    /// Whether `qualifier` is a table's full name.
+    full: bool,
+    /// The engine names of its columns, when known.
+    columns: Option<Rc<Vec<String>>>,
+}
+
+/// A column by its source and its engine name.
+#[derive(Clone)]
+struct Part {
+    source: usize,
+    column: String,
+}
+
+/// What a FROM gives, in the order of `*`.
+#[derive(Clone)]
+enum Entry {
+    /// A column by its Snowflake name.
+    Column {
+        name: String,
+        /// The first of these that isn't NULL is the value.
+        parts: Vec<Part>,
+        /// Whether a join merged it.
+        key: bool,
+    },
+    /// The columns of a source that aren't known, less the keys taken from it.
+    Rest { source: usize, less: Vec<String> },
+}
+
+/// The columns a name can mean in a FROM.
+struct Found {
+    columns: Vec<usize>,
+    /// The entries that might give it.
+    maybe: Vec<usize>,
+}
+
+fn find(entries: &[Entry], wanted: &str) -> Found {
+    let mut found = Found {
+        columns: Vec::new(),
+        maybe: Vec::new(),
+    };
+    for (i, entry) in entries.iter().enumerate() {
+        match entry {
+            Entry::Column { name, .. } if name == wanted => found.columns.push(i),
+            Entry::Rest { less, .. } if !less.iter().any(|l| l == wanted) => found.maybe.push(i),
+            _ => {}
+        }
+    }
+    found
+}
+
+/// What an expression of a SELECT can name.
+#[derive(Default)]
+struct Scope {
+    /// What the FROM gives, in pieces that together are one scope.
+    entries: Vec<Vec<Entry>>,
+    /// The names the SELECT list makes up, which its other clauses can use.
+    aliases: BTreeSet<String>,
+}
+
+/// The names a SELECT list gives, which `ORDER BY` reads first.
+struct Outputs {
+    names: BTreeSet<String>,
+    /// Whether `names` is all of them.
+    complete: bool,
+    /// Whether the SELECT is a `SELECT DISTINCT`.
+    distinct: bool,
+    /// The SELECT list, when the FROM merges.
+    items: Vec<SelectItem>,
+}
+
+impl Outputs {
+    /// The output column whose value is `expr`.
+    fn of(&self, expr: &Expr) -> Option<&Ident> {
+        self.items.iter().find_map(|item| match item {
+            SelectItem::ExprWithAlias { expr: e, alias } if e == expr => Some(alias),
+            _ => None,
+        })
+    }
+}
+
+/// Which side of a join its key comes from.
+#[derive(Clone, Copy, PartialEq)]
+enum Keeps {
+    Left,
+    Right,
+    Both,
+}
+
+/// An item of an expanded wildcard.
+enum Item {
+    Column(String, Box<Expr>),
+    /// The wildcard of a source whose columns aren't known.
+    Wildcard(Box<SelectItem>),
+}
+
+struct Rewriter<'a> {
+    sql: &'a SqlQuery,
+    resolve: &'a dyn Fn(&ObjName) -> ObjName,
+    columns: &'a ColumnsOf<'a>,
+    empty: Query,
+    /// The CTEs in scope, innermost last, with their columns when known.
+    ctes: Vec<(String, Option<Rc<Vec<String>>>)>,
+    /// The sources of the FROMs in progress, outermost first.
+    sources: Vec<Source>,
+    /// The scopes around the current expression, outermost first.
+    scopes: Vec<Scope>,
+    /// Set while an `ORDER BY` is visited.
+    outputs: Option<Outputs>,
+    /// The subqueries given a made-up name so far.
+    unnamed: usize,
+}
+
+impl Rewriter<'_> {
+    /// Rewrites `query`; returns the engine names of its columns when known.
+    fn query(&mut self, query: &mut Query) -> SfResult<Option<Rc<Vec<String>>>> {
+        check_clauses(query)?;
+        let outputs = self.outputs.take();
+        let (ctes, sources) = (self.ctes.len(), self.sources.len());
+        if let Some(with) = &mut query.with {
+            // A CTE doesn't see the query around it.
+            let scopes = std::mem::take(&mut self.scopes);
+            for cte in &mut with.cte_tables {
+                let name = cte.alias.name.value.clone();
+                let list = alias_columns(Some(&cte.alias));
+                let recursive = with.recursive && refers_to(&cte.query, &cte.alias.name);
+                let columns = if recursive {
+                    self.recursive(&name, list.as_ref(), &mut cte.query)?
+                } else {
+                    self.query(&mut cte.query)?
+                };
+                self.ctes.push((name, list.or(columns)));
+            }
+            self.scopes = scopes;
+        }
+        let columns = self.body(&mut query.body, query.order_by.as_mut())?;
+        self.ctes.truncate(ctes);
+        self.sources.truncate(sources);
+        self.outputs = outputs;
+        Ok(columns)
+    }
+
+    /// A recursive CTE: its first branch gives the columns that the others read.
+    fn recursive(
+        &mut self,
+        name: &str,
+        list: Option<&Rc<Vec<String>>>,
+        query: &mut Query,
+    ) -> SfResult<Option<Rc<Vec<String>>>> {
+        check_clauses(query)?;
+        let ctes = self.ctes.len();
+        let columns = match &mut *query.body {
+            SetExpr::SetOperation { left, right, .. } if query.with.is_none() => {
+                let columns = self.body(left, None)?;
+                self.ctes
+                    .push((name.to_string(), list.cloned().or_else(|| columns.clone())));
+                self.body(right, None)?;
+                columns
+            }
+            _ => {
+                self.ctes.push((name.to_string(), list.cloned()));
+                self.query(query)?
+            }
+        };
+        self.ctes.truncate(ctes);
+        Ok(columns)
+    }
+
+    fn body(
+        &mut self,
+        body: &mut SetExpr,
+        order_by: Option<&mut sqlparser::ast::OrderBy>,
+    ) -> SfResult<Option<Rc<Vec<String>>>> {
+        match body {
+            SetExpr::Select(select) => {
+                let (columns, outputs) = self.select(select, order_by.is_some())?;
+                if let Some(order_by) = order_by {
+                    self.outputs = Some(outputs);
+                    self.visit(order_by)?;
+                    self.outputs = None;
+                }
+                self.scopes.pop();
+                Ok(columns.map(Rc::new))
+            }
+            SetExpr::SetOperation { left, right, .. } => {
+                let columns = self.body(left, None)?;
+                self.body(right, None)?;
+                Ok(columns)
+            }
+            SetExpr::Query(query) => self.query(query),
+            SetExpr::Values(values) => {
+                self.visit(values)?;
+                Ok(None)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Resolves the names in `node` and rewrites the subqueries in it.
+    fn visit<T: VisitMut>(&mut self, node: &mut T) -> SfResult<()> {
+        let mut names = Names {
+            rewriter: self,
+            calls: 0,
+            queries: Vec::new(),
+        };
+        match VisitMut::visit(node, &mut names) {
+            ControlFlow::Break(e) => Err(e),
+            ControlFlow::Continue(()) => Ok(()),
+        }
+    }
+
+    /// Rewrites `select` and leaves its scope on the stack. Returns the engine
+    /// names of its columns when known, and what `ORDER BY` can name.
+    fn select(
+        &mut self,
+        select: &mut Select,
+        ordered: bool,
+    ) -> SfResult<(Option<Vec<String>>, Outputs)> {
+        let mut from = std::mem::take(&mut select.from);
+        let merged = from.iter().any(merges);
+        let first = self.sources.len();
+        let mut entries = Vec::new();
+        for tables in &mut from {
+            let given = self.tables(tables, merged, &mut entries)?;
+            entries.push(given);
+        }
+        let sources = first..self.sources.len();
+        if merged {
+            self.check_names(sources.clone())?;
+        }
+        let aliases = select.projection.iter().filter_map(|item| match item {
+            SelectItem::ExprWithAlias { expr, alias }
+                if column_ref(expr).is_none_or(|c| c.value != alias.value) =>
+            {
+                Some(column_name(&alias.value).to_string())
+            }
+            _ => None,
+        });
+        self.scopes.push(Scope {
+            entries,
+            aliases: aliases.collect(),
+        });
+
+        // With the FROM set aside, this reaches the select list and every clause.
+        self.visit(select)?;
+        select.from = from;
+
+        let names = self.expand(&mut select.projection, merged, sources)?;
+        let outputs = Outputs {
+            distinct: select.distinct.is_some(),
+            items: if merged && ordered {
+                select.projection.clone()
+            } else {
+                Vec::new()
+            },
+            complete: names.is_some(),
+            names: match &names {
+                Some(names) => names.iter().map(|n| column_name(n).to_string()).collect(),
+                None => select
+                    .projection
+                    .iter()
+                    .filter_map(item_alias)
+                    .map(|alias| column_name(&alias.value).to_string())
+                    .collect(),
+            },
+        };
+        Ok((names.map(distinct), outputs))
+    }
+
+    /// Expands the wildcards of a SELECT list whose FROM merges. Returns the
+    /// names the list gives, when known.
+    fn expand(
+        &self,
+        projection: &mut Vec<SelectItem>,
+        merged: bool,
+        sources: std::ops::Range<usize>,
+    ) -> SfResult<Option<Vec<String>>> {
+        let mut items = Vec::with_capacity(projection.len());
+        let mut names = Some(Vec::new());
+        let mut expanded = false;
+        for item in std::mem::take(projection) {
+            let list = match &item {
+                SelectItem::Wildcard(options) => Some((self.all(), options)),
+                SelectItem::QualifiedWildcard(
+                    SelectItemQualifiedWildcardKind::ObjectName(name),
+                    options,
+                ) => self
+                    .named(name, sources.clone())
+                    .map(|source| (self.of(source), options)),
+                _ => None,
+            };
+            // Outside a FROM that merges, only the names are of interest, and
+            // options that can't be applied make them unknown.
+            let list = match list {
+                Some((list, options)) if merged => Some(apply(list, options)?),
+                Some((list, options)) => apply(list, options).ok(),
+                None => None,
+            };
+            let Some(list) = list else {
+                match (item_alias(&item), &mut names) {
+                    (Some(alias), Some(names)) => names.push(alias.value.clone()),
+                    _ => names = None,
+                }
+                items.push(item);
+                continue;
+            };
+            for column in &list {
+                match (column, &mut names) {
+                    (Item::Column(name, _), Some(names)) => names.push(name.clone()),
+                    _ => names = None,
+                }
+            }
+            if merged {
+                expanded = true;
+                items.extend(list.into_iter().map(|column| match column {
+                    Item::Column(name, expr) => SelectItem::ExprWithAlias {
+                        expr: *expr,
+                        alias: quoted(&name),
+                    },
+                    Item::Wildcard(item) => *item,
+                }));
+            } else {
+                items.push(item);
+            }
+        }
+        *projection = if expanded {
+            number_repeats(items)
+        } else {
+            items
+        };
+        Ok(names)
+    }
+
+    /// Two sources by one name would make a qualified key mean either.
+    fn check_names(&self, sources: std::ops::Range<usize>) -> SfResult<()> {
+        let mut seen: BTreeMap<&str, &Source> = BTreeMap::new();
+        for source in &self.sources[sources] {
+            let Some(last) = source.qualifier.last() else {
+                continue;
+            };
+            if let Some(other) = seen.insert(&last.value, source)
+                && !(other.full && source.full && other.qualifier != source.qualifier)
+            {
+                return Err(SfError::not_supported(format!(
+                    "a USING or NATURAL join of two tables named {}",
+                    last.value
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// The source of the current FROM that `name.*` names.
+    fn named(&self, name: &ObjectName, mut sources: std::ops::Range<usize>) -> Option<usize> {
+        let written = parts(name);
+        sources.find(|&i| {
+            let source = &self.sources[i];
+            source.qualifier.len() >= written.len()
+                && source
+                    .qualifier
+                    .iter()
+                    .rev()
+                    .zip(written.iter().rev())
+                    .all(|(id, part)| id.value == *part)
+        })
+    }
+
+    /// The columns of `*` in the innermost scope.
+    fn all(&self) -> Option<Vec<Item>> {
+        self.scopes
+            .last()?
+            .entries
+            .iter()
+            .flatten()
+            .map(|entry| match entry {
+                Entry::Column { name, parts, .. } => {
+                    Some(Item::Column(name.clone(), Box::new(self.value(parts)?)))
+                }
+                Entry::Rest { source, less } => self.rest(*source, less),
+            })
+            .collect()
+    }
+
+    /// The columns of `t.*`.
+    fn of(&self, source: usize) -> Option<Vec<Item>> {
+        match &self.sources[source].columns {
+            Some(columns) => columns
+                .iter()
+                .map(|column| {
+                    let part = Part {
+                        source,
+                        column: column.clone(),
+                    };
+                    Some(Item::Column(
+                        column_name(column).to_string(),
+                        Box::new(self.value(&[part])?),
+                    ))
+                })
+                .collect(),
+            None => Some(vec![self.rest(source, &[])?]),
+        }
+    }
+
+    fn rest(&self, source: usize, less: &[String]) -> Option<Item> {
+        let qualifier = &self.sources[source].qualifier;
+        if qualifier.is_empty() {
+            return None;
+        }
+        let exclude = less
+            .iter()
+            .map(|name| ObjectName::from(vec![quoted(name)]))
+            .collect::<Vec<_>>();
+        Some(Item::Wildcard(Box::new(SelectItem::QualifiedWildcard(
+            SelectItemQualifiedWildcardKind::ObjectName(ObjectName::from(qualifier.clone())),
+            WildcardAdditionalOptions {
+                opt_exclude: (!exclude.is_empty()).then_some(ExcludeSelectItem::Multiple(exclude)),
+                ..WildcardAdditionalOptions::default()
+            },
+        ))))
+    }
+
+    /// The first of `parts` that isn't NULL. `None` when one can't be named.
+    fn value(&self, parts: &[Part]) -> Option<Expr> {
+        let mut columns = parts
+            .iter()
+            .map(|part| {
+                let mut ids = self.sources[part.source].qualifier.clone();
+                if ids.is_empty() {
+                    return None;
+                }
+                ids.push(quoted(&part.column));
+                Some(Expr::CompoundIdentifier(ids))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        if columns.len() == 1 {
+            return columns.pop();
+        }
+        Some(Expr::Function(Function {
+            name: ObjectName::from(vec![Ident::new("coalesce")]),
+            uses_odbc_syntax: false,
+            parameters: FunctionArguments::None,
+            args: FunctionArguments::List(FunctionArgumentList {
+                duplicate_treatment: None,
+                args: columns
+                    .into_iter()
+                    .map(|column| FunctionArg::Unnamed(FunctionArgExpr::Expr(column)))
+                    .collect(),
+                clauses: vec![],
+            }),
+            filter: None,
+            null_treatment: None,
+            over: None,
+            within_group: vec![],
+        }))
+    }
+
+    /// What an unqualified name stands for, or `None` when it can stay.
+    /// `in_call` says whether it is inside a function's arguments or window.
+    fn name(&self, name: &str, in_call: bool) -> SfResult<Option<Expr>> {
+        let Some(outputs) = &self.outputs else {
+            return self.input(name);
+        };
+        if outputs.names.contains(name) {
+            // The engine reads the argument of an aggregate from the FROM, so
+            // where the output is the key itself, the key is put in.
+            return if in_call && !outputs.distinct {
+                Ok(self
+                    .input(name)
+                    .ok()
+                    .flatten()
+                    .filter(|key| outputs.of(key).is_some_and(|alias| alias.value == name)))
+            } else {
+                Ok(None)
+            };
+        }
+        if !outputs.complete && self.merged(self.scopes.len(), name) {
+            return Err(unknown(name));
+        }
+        let key = self.input(name)?;
+        // The engine sorts a `SELECT DISTINCT` by its outputs only.
+        Ok(key.map(|key| match outputs.of(&key) {
+            Some(alias) if outputs.distinct => Expr::Identifier(alias.clone()),
+            _ => key,
+        }))
+    }
+
+    /// What an unqualified name stands for in the FROMs around it.
+    fn input(&self, name: &str) -> SfResult<Option<Expr>> {
+        for (depth, scope) in self.scopes.iter().enumerate().rev() {
+            let mut keys = None;
+            let (mut found, mut maybe) = (0, 0);
+            for entries in &scope.entries {
+                let here = find(entries, name);
+                found += here.columns.len();
+                maybe += here.maybe.len();
+                for i in here.columns {
+                    if let Entry::Column {
+                        parts, key: true, ..
+                    } = &entries[i]
+                    {
+                        keys = Some(parts);
+                    }
+                }
+            }
+            if let Some(parts) = keys {
+                if found > 1 {
+                    return Err(ambiguous(name));
+                }
+                if maybe > 0 {
+                    return Err(unknown(name));
+                }
+                return self.value(parts).map(Some).ok_or_else(|| unknown(name));
+            }
+            if found > 0 {
+                return Ok(None);
+            }
+            if maybe > 0 {
+                return if self.merged(depth, name) {
+                    Err(unknown(name))
+                } else {
+                    Ok(None)
+                };
+            }
+            if scope.aliases.contains(name) {
+                return Ok(None);
+            }
+        }
+        Ok(None)
+    }
+
+    /// Whether `name` is a key in one of the outermost `depth` scopes.
+    fn merged(&self, depth: usize, wanted: &str) -> bool {
+        self.scopes[..depth]
+            .iter()
+            .flat_map(|scope| scope.entries.iter().flatten())
+            .any(|entry| matches!(entry, Entry::Column { name, key: true, .. } if name == wanted))
+    }
+
+    /// Rewrites the joins of `tables`; returns what they give. `prior` is what the
+    /// FROM gives before them, which a `LATERAL` subquery sees.
+    fn tables(
+        &mut self,
+        tables: &mut TableWithJoins,
+        merged: bool,
+        prior: &mut Vec<Vec<Entry>>,
+    ) -> SfResult<Vec<Entry>> {
+        let mut left = self.factor(&mut tables.relation, merged, false, prior)?;
+        for join in &mut tables.joins {
+            let apply = matches!(
+                join.join_operator,
+                JoinOperator::CrossApply | JoinOperator::OuterApply
+            );
+            prior.push(left);
+            let right = self.factor(&mut join.relation, merged, apply, prior);
+            left = prior.pop().unwrap_or_default();
+            left = self.join(&mut join.join_operator, left, right?)?;
+        }
+        Ok(left)
+    }
+
+    /// Runs `f` with `entries` as the innermost scope.
+    fn within<T>(
+        &mut self,
+        entries: &mut Vec<Vec<Entry>>,
+        f: impl FnOnce(&mut Self) -> SfResult<T>,
+    ) -> SfResult<T> {
+        self.scopes.push(Scope {
+            entries: std::mem::take(entries),
+            aliases: BTreeSet::new(),
+        });
+        let result = f(self);
+        if let Some(scope) = self.scopes.pop() {
+            *entries = scope.entries;
+        }
+        result
+    }
+
+    /// Rewrites one table, subquery or join in parentheses; returns what it
+    /// gives. `merged` says whether its columns may have to be qualified.
+    fn factor(
+        &mut self,
+        factor: &mut TableFactor,
+        merged: bool,
+        apply: bool,
+        prior: &mut Vec<Vec<Entry>>,
+    ) -> SfResult<Vec<Entry>> {
+        let source = match factor {
+            TableFactor::Table {
+                name,
+                alias,
+                args: None,
+                ..
+            } => self.table(name, alias, merged),
+            TableFactor::Derived {
+                lateral,
+                subquery,
+                alias,
+                ..
+            } => {
+                let columns = if *lateral || apply {
+                    self.within(prior, |this| this.query(subquery))?
+                } else {
+                    // It sees neither its neighbours nor the outer query.
+                    let scopes = std::mem::take(&mut self.scopes);
+                    let columns = self.query(subquery)?;
+                    self.scopes = scopes;
+                    columns
+                };
+                if merged && alias.is_none() {
+                    self.unnamed += 1;
+                    *alias = Some(new_alias(&format!("$USING{}", self.unnamed)));
+                }
+                Source {
+                    qualifier: alias_name(alias.as_ref()),
+                    full: false,
+                    columns: alias_columns(alias.as_ref()).or(columns),
+                }
+            }
+            TableFactor::NestedJoin {
+                table_with_joins,
+                alias: None,
+            } => return self.tables(table_with_joins, merged, prior),
+            TableFactor::NestedJoin { .. } => self.named_join(factor, prior)?,
+            other => {
+                self.within(prior, |this| this.visit(other))?;
+                let (alias, columns) = match other {
+                    TableFactor::Table { alias, .. }
+                    | TableFactor::Function { alias, .. }
+                    | TableFactor::TableFunction { alias, .. } => {
+                        (alias.as_ref(), alias_columns(alias.as_ref()))
+                    }
+                    TableFactor::UNNEST { alias, .. }
+                    | TableFactor::Pivot { alias, .. }
+                    | TableFactor::Unpivot { alias, .. }
+                    | TableFactor::MatchRecognize { alias, .. } => (alias.as_ref(), None),
+                    _ => (None, None),
+                };
+                Source {
+                    qualifier: alias_name(alias),
+                    full: false,
+                    columns,
+                }
+            }
+        };
+        let id = self.sources.len();
+        let entries = match &source.columns {
+            Some(columns) => columns
+                .iter()
+                .map(|column| Entry::Column {
+                    name: column_name(column).to_string(),
+                    parts: vec![Part {
+                        source: id,
+                        column: column.clone(),
+                    }],
+                    key: false,
+                })
+                .collect(),
+            None => vec![Entry::Rest {
+                source: id,
+                less: Vec::new(),
+            }],
+        };
+        self.sources.push(source);
+        Ok(entries)
+    }
+
+    /// A table or a CTE.
+    fn table(&self, name: &ObjectName, alias: &mut Option<TableAlias>, merged: bool) -> Source {
+        let written = parts(name);
+        let cte = match written.as_slice() {
+            [one] => self.ctes.iter().rev().find(|(cte, _)| cte == one),
+            _ => None,
+        };
+        let (full, columns) = match cte {
+            Some((cte, columns)) => {
+                if merged && alias.is_none() {
+                    // The engine can't qualify the columns of a recursive CTE by
+                    // its name inside the CTE itself, only by an alias (#352).
+                    *alias = Some(new_alias(cte));
+                }
+                (None, columns.clone())
+            }
+            // A CTE that isn't in scope here: the engine decides.
+            None if self.sql.is_cte(name) => (None, None),
+            None => {
+                let full = (self.resolve)(&ObjName(written.clone())).0;
+                let columns = (self.columns)(&full).map(Rc::new);
+                (Some(full), columns)
+            }
+        };
+        let columns = alias_columns(alias.as_ref()).or(columns);
+        if alias.is_some() {
+            return Source {
+                qualifier: alias_name(alias.as_ref()),
+                full: false,
+                columns,
+            };
+        }
+        let path = full.as_ref().unwrap_or(&written);
+        Source {
+            qualifier: path.iter().map(|part| quoted(part)).collect(),
+            full: full.is_some(),
+            columns,
+        }
+    }
+
+    /// A join in parentheses with an alias, which hides the tables inside. One
+    /// that merges becomes a subquery that gives the merged columns.
+    fn named_join(
+        &mut self,
+        factor: &mut TableFactor,
+        prior: &mut Vec<Vec<Entry>>,
+    ) -> SfResult<Source> {
+        let TableFactor::NestedJoin {
+            table_with_joins,
+            alias: Some(alias),
+        } = factor
+        else {
+            return Err(SfError::internal("not a join with an alias"));
+        };
+        let merging = merges(table_with_joins);
+        let first = self.sources.len();
+        let entries = self.tables(table_with_joins, true, prior)?;
+        let items = entries
+            .iter()
+            .map(|entry| match entry {
+                Entry::Column { name, parts, .. } => Some(SelectItem::ExprWithAlias {
+                    expr: self.value(parts)?,
+                    alias: quoted(name),
+                }),
+                Entry::Rest { .. } => None,
+            })
+            .collect::<Option<Vec<_>>>()
+            .map(number_repeats);
+        if merging {
+            canon_ident(&mut alias.name);
+            self.check_names(first..self.sources.len())?;
+        }
+        self.sources.truncate(first);
+        let columns = items.as_ref().map(|items| {
+            let columns = items.iter().filter_map(item_alias);
+            Rc::new(columns.map(|alias| alias.value.clone()).collect())
+        });
+        let source = Source {
+            qualifier: alias_name(Some(alias)),
+            full: false,
+            columns: alias_columns(Some(alias)).or(columns),
+        };
+        if merging {
+            let mut subquery = self.empty.clone();
+            if let SetExpr::Select(select) = &mut *subquery.body {
+                select.projection = items.ok_or_else(|| unknown(&alias.name.value))?;
+                select.from = vec![(**table_with_joins).clone()];
+            }
+            *factor = TableFactor::Derived {
+                lateral: false,
+                subquery: Box::new(subquery),
+                alias: Some(alias.clone()),
+                sample: None,
+            };
+        }
+        Ok(source)
+    }
+
+    /// Rewrites one join; returns what it gives.
+    fn join(
+        &mut self,
+        operator: &mut JoinOperator,
+        left: Vec<Entry>,
+        right: Vec<Entry>,
+    ) -> SfResult<Vec<Entry>> {
+        let keeps = match operator {
+            JoinOperator::Join(_)
+            | JoinOperator::Inner(_)
+            | JoinOperator::Left(_)
+            | JoinOperator::LeftOuter(_)
+            | JoinOperator::AsOf { .. } => Some(Keeps::Left),
+            JoinOperator::Right(_) | JoinOperator::RightOuter(_) => Some(Keeps::Right),
+            JoinOperator::FullOuter(_) => Some(Keeps::Both),
+            _ => None,
+        };
+        // A semi or anti join gives one side's columns as they are.
+        let only = match operator {
+            JoinOperator::LeftSemi(_) | JoinOperator::LeftAnti(_) => Some(Keeps::Left),
+            JoinOperator::RightSemi(_) | JoinOperator::RightAnti(_) => Some(Keeps::Right),
+            _ => None,
+        };
+        let asof = matches!(operator, JoinOperator::AsOf { .. });
+        let written = match constraint(operator) {
+            Some(JoinConstraint::Using(columns)) => Some(Some(columns.clone())),
+            Some(JoinConstraint::Natural) if !asof => Some(None),
+            Some(JoinConstraint::UsingAlias(..)) => {
+                return Err(SfError::not_supported("USING (…) AS"));
+            }
+            _ => None,
+        };
+        let Some(written) = written else {
+            let mut entries = vec![left, right];
+            self.within(&mut entries, |this| this.visit(operator))?;
+            if let Some(only) = only {
+                return Ok(entries.swap_remove(usize::from(only == Keeps::Right)));
+            }
+            return Ok(entries.into_iter().flatten().collect());
+        };
+        let Some(keeps) = keeps.or(only) else {
+            return Err(SfError::not_supported(
+                "USING or NATURAL with this kind of join",
+            ));
+        };
+        let keys = match written {
+            Some(columns) => self.listed(&columns, &left, &right)?,
+            None => common(&left, &right)?,
+        };
+        let kept = only.map(|only| if only == Keeps::Left { &left } else { &right }.clone());
+        let (on, entries) = self.merge(&keys, keeps, left, right)?;
+        let on = JoinConstraint::On(on);
+        match operator {
+            JoinOperator::Join(c)
+            | JoinOperator::Inner(c)
+            | JoinOperator::Left(c)
+            | JoinOperator::LeftOuter(c)
+            | JoinOperator::Right(c)
+            | JoinOperator::RightOuter(c)
+            | JoinOperator::FullOuter(c)
+            | JoinOperator::LeftSemi(c)
+            | JoinOperator::LeftAnti(c)
+            | JoinOperator::RightSemi(c)
+            | JoinOperator::RightAnti(c)
+            | JoinOperator::AsOf { constraint: c, .. } => *c = on,
+            _ => {}
+        }
+        if let Some(kept) = kept {
+            return Ok(kept);
+        }
+        let mut entries = vec![entries];
+        if let JoinOperator::AsOf {
+            match_condition, ..
+        } = operator
+        {
+            self.within(&mut entries, |this| this.visit(match_condition))?;
+        }
+        Ok(entries.pop().unwrap_or_default())
+    }
+
+    /// The names in a `USING` list. A name can be qualified by one of the tables
+    /// joined (`using (a.id)`, recorded in #350), which changes nothing.
+    fn listed(
+        &self,
+        columns: &[ObjectName],
+        left: &[Entry],
+        right: &[Entry],
+    ) -> SfResult<Vec<String>> {
+        let mut keys: Vec<String> = Vec::new();
+        for column in columns {
+            let mut path = parts(column);
+            let written = path.join(".");
+            let Some(key) = path.pop() else {
+                return Err(invalid_key(&written));
+            };
+            if !path.is_empty() {
+                let qualifier =
+                    ObjectName::from(path.iter().map(|p| quoted(p)).collect::<Vec<_>>());
+                let known = left.iter().chain(right).any(|entry| {
+                    let sources: Vec<usize> = match entry {
+                        Entry::Column { parts, .. } => parts.iter().map(|p| p.source).collect(),
+                        Entry::Rest { source, .. } => vec![*source],
+                    };
+                    sources
+                        .iter()
+                        .any(|&s| self.named(&qualifier, s..s + 1).is_some())
+                });
+                if !known {
+                    return Err(invalid_key(&written));
+                }
+            }
+            if keys.contains(&key) {
+                return Err(SfError::not_supported(format!(
+                    "the column {key} twice in a USING list"
+                )));
+            }
+            keys.push(key);
+        }
+        Ok(keys)
+    }
+
+    /// Takes the column `key` out of one side of a join.
+    fn take(key: &str, side: &mut [Option<Entry>], found: &Found) -> SfResult<Vec<Part>> {
+        match (found.columns.as_slice(), found.maybe.as_slice()) {
+            ([], []) => Err(invalid_key(key)),
+            ([one], []) => match side[*one].take() {
+                Some(Entry::Column { parts, .. }) => Ok(parts),
+                _ => Err(invalid_key(key)),
+            },
+            // Only this source can have it; the engine will say if it doesn't.
+            ([], [one]) => match &mut side[*one] {
+                Some(Entry::Rest { source, less }) => {
+                    less.push(key.to_string());
+                    Ok(vec![Part {
+                        source: *source,
+                        column: key.to_string(),
+                    }])
+                }
+                _ => Err(unknown(key)),
+            },
+            ([_, _, ..], _) => Err(ambiguous(key)),
+            _ => Err(unknown(key)),
+        }
+    }
+
+    /// Merges `keys`: the join condition, and what the join gives.
+    fn merge(
+        &self,
+        keys: &[String],
+        keeps: Keeps,
+        left: Vec<Entry>,
+        right: Vec<Entry>,
+    ) -> SfResult<(Expr, Vec<Entry>)> {
+        // Found before any is taken out, so that the positions hold.
+        let places: Vec<(Found, Found)> = keys
+            .iter()
+            .map(|key| (find(&left, key), find(&right, key)))
+            .collect();
+        let mut left: Vec<Option<Entry>> = left.into_iter().map(Some).collect();
+        let mut right: Vec<Option<Entry>> = right.into_iter().map(Some).collect();
+        let mut merged = Vec::with_capacity(left.len() + right.len());
+        let mut conditions = Vec::with_capacity(keys.len());
+        for (key, (in_left, in_right)) in keys.iter().zip(&places) {
+            let mut l = Self::take(key, &mut left, in_left)?;
+            let r = Self::take(key, &mut right, in_right)?;
+            conditions.push(Expr::BinaryOp {
+                left: Box::new(self.value(&l).ok_or_else(|| unknown(key))?),
+                op: BinaryOperator::Eq,
+                right: Box::new(self.value(&r).ok_or_else(|| unknown(key))?),
+            });
+            merged.push(Entry::Column {
+                name: key.clone(),
+                parts: match keeps {
+                    Keeps::Left => l,
+                    Keeps::Right => r,
+                    Keeps::Both => {
+                        l.extend(r);
+                        l
+                    }
+                },
+                key: true,
+            });
+        }
+        merged.extend(left.into_iter().chain(right).flatten());
+        Ok((all_of(conditions), merged))
+    }
+}
+
+/// The column list of an alias (`t(a, b)`), when it has one.
+fn alias_columns(alias: Option<&TableAlias>) -> Option<Rc<Vec<String>>> {
+    let columns = &alias?.columns;
+    if columns.is_empty() {
+        return None;
+    }
+    let names = columns.iter().map(|column| {
+        let mut id = column.name.clone();
+        canon_ident(&mut id);
+        id.value
+    });
+    Some(Rc::new(names.collect()))
+}
+
+/// The keys of a `NATURAL` join: the names both sides have, in the order of the
+/// left side.
+fn common(left: &[Entry], right: &[Entry]) -> SfResult<Vec<String>> {
+    let mut there = BTreeSet::new();
+    for entry in right {
+        match entry {
+            Entry::Column { name, .. } => there.insert(name.as_str()),
+            Entry::Rest { .. } => return Err(natural()),
+        };
+    }
+    let mut keys: Vec<String> = Vec::new();
+    let mut seen = BTreeSet::new();
+    for entry in left {
+        match entry {
+            Entry::Column { name, .. } => {
+                if there.contains(name.as_str()) && seen.insert(name.as_str()) {
+                    keys.push(name.clone());
+                }
+            }
+            Entry::Rest { .. } => return Err(natural()),
+        }
+    }
+    Ok(keys)
+}
+
+fn natural() -> SfError {
+    SfError::not_supported("a NATURAL join over a source whose columns aren't known")
+}
+
+/// `conditions` joined by `AND` as a balanced tree, which stays shallow however
+/// many there are; `TRUE` for none.
+fn all_of(mut conditions: Vec<Expr>) -> Expr {
+    while conditions.len() > 1 {
+        let mut pairs = Vec::with_capacity(conditions.len().div_ceil(2));
+        let mut rest = conditions.into_iter();
+        while let Some(left) = rest.next() {
+            pairs.push(match rest.next() {
+                Some(right) => Expr::Nested(Box::new(Expr::BinaryOp {
+                    left: Box::new(left),
+                    op: BinaryOperator::And,
+                    right: Box::new(right),
+                })),
+                None => left,
+            });
+        }
+        conditions = pairs;
+    }
+    match conditions.pop() {
+        Some(Expr::Nested(inner)) => *inner,
+        Some(one) => one,
+        None => Expr::value(Value::Boolean(true)),
+    }
+}
+
+/// The engine names of a SELECT list: the second `A` gets the suffix that
+/// [`number_repeats`] gives it.
+fn distinct(names: Vec<String>) -> Vec<String> {
+    let mut seen: BTreeMap<String, usize> = BTreeMap::new();
+    names
+        .into_iter()
+        .map(|name| {
+            let name = column_name(&name).to_string();
+            let count = seen.entry(name.clone()).or_insert(0);
+            *count += 1;
+            crate::query::repeat_name(name, *count)
+        })
+        .collect()
+}
+
+/// The columns of a wildcard with its options applied.
+fn apply(list: Option<Vec<Item>>, options: &WildcardAdditionalOptions) -> SfResult<Vec<Item>> {
+    let unsupported = |what: &str| {
+        SfError::not_supported(format!("{what} in a wildcard over a USING or NATURAL join"))
+    };
+    if options.opt_ilike.is_some() {
+        return Err(unsupported("ILIKE"));
+    }
+    if options.opt_except.is_some() || options.opt_alias.is_some() {
+        return Err(unsupported("EXCEPT or AS"));
+    }
+    let Some(list) = list else {
+        return Err(unsupported("a table without a name"));
+    };
+    let excluded = match &options.opt_exclude {
+        Some(ExcludeSelectItem::Single(name)) => std::slice::from_ref(name),
+        Some(ExcludeSelectItem::Multiple(names)) => names,
+        None => &[],
+    };
+    let excluded = excluded
+        .iter()
+        .map(|name| match parts(name).as_slice() {
+            [one] => Ok(one.clone()),
+            _ => Err(unsupported("EXCLUDE of a qualified name")),
+        })
+        .collect::<SfResult<BTreeSet<String>>>()?;
+    let renamed: BTreeMap<String, String> = match &options.opt_rename {
+        Some(RenameSelectItem::Single(r)) => {
+            [(r.ident.value.clone(), r.alias.value.clone())].into()
+        }
+        Some(RenameSelectItem::Multiple(rs)) => rs
+            .iter()
+            .map(|r| (r.ident.value.clone(), r.alias.value.clone()))
+            .collect(),
+        None => BTreeMap::new(),
+    };
+    let mut replaced: BTreeMap<String, &Expr> = BTreeMap::new();
+    for item in options.opt_replace.iter().flat_map(|r| &r.items) {
+        let mut id = item.column_name.clone();
+        canon_ident(&mut id);
+        replaced.insert(id.value, &item.expr);
+    }
+    let named: BTreeSet<&String> = excluded
+        .iter()
+        .chain(renamed.keys())
+        .chain(replaced.keys())
+        .collect();
+    if named.is_empty() {
+        return Ok(list);
+    }
+    let mut seen: BTreeMap<&String, usize> = named.iter().map(|name| (*name, 0)).collect();
+    for item in &list {
+        match item {
+            Item::Column(name, _) => {
+                if let Some(count) = seen.get_mut(name) {
+                    *count += 1;
+                }
+            }
+            Item::Wildcard(_) => {
+                return Err(unsupported(
+                    "EXCLUDE, RENAME or REPLACE of columns that aren't known",
+                ));
+            }
+        }
+    }
+    if let Some((name, _)) = seen.iter().find(|(_, count)| **count > 1) {
+        return Err(ambiguous(name));
+    }
+    // The engine would ignore a REPLACE of these.
+    if let Some((name, _)) = seen.iter().find(|(_, count)| **count == 0) {
+        return Err(unsupported(&format!(
+            "EXCLUDE, RENAME or REPLACE of {name}, which isn't a column,"
+        )));
+    }
+    if let Some(name) = excluded
+        .iter()
+        .find(|name| renamed.contains_key(*name) || replaced.contains_key(*name))
+    {
+        return Err(unsupported(&format!(
+            "RENAME or REPLACE of {name}, which is excluded,"
+        )));
+    }
+    Ok(list
+        .into_iter()
+        .filter_map(|item| match item {
+            Item::Column(name, _) if excluded.contains(&name) => None,
+            Item::Column(name, expr) => {
+                let expr = replaced
+                    .get(&name)
+                    .map_or(expr, |new| Box::new((*new).clone()));
+                let name = renamed.get(&name).cloned().unwrap_or(name);
+                Some(Item::Column(name, expr))
+            }
+            other @ Item::Wildcard(_) => Some(other),
+        })
+        .collect())
+}
+
+/// Replaces the unqualified names that stand for a key, and rewrites the
+/// subqueries it meets with the scopes they see.
+struct Names<'r, 'a> {
+    rewriter: &'r mut Rewriter<'a>,
+    /// How many function calls are around the expression.
+    calls: usize,
+    /// The subqueries being passed, already rewritten: the visitor gets an
+    /// empty query in their place, as their names are not of this scope.
+    queries: Vec<Query>,
+}
+
+impl Names<'_, '_> {
+    /// The first argument of `DATE_TRUNC(day, …)` is a part's name even where a
+    /// column has that name, so it doesn't stand for a key. As a string it means
+    /// the same.
+    fn keep_date_part(&self, function: &mut Function) {
+        let name = parts(&function.name);
+        if !matches!(name.as_slice(), [n] if matches!(n.as_str(), "date_trunc" | "date_part" | "datepart"))
+        {
+            return;
+        }
+        if let FunctionArguments::List(list) = &mut function.args
+            && let Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(part))) = list.args.first_mut()
+            && let Expr::Identifier(id) = part
+            && self.rewriter.merged(self.rewriter.scopes.len(), &id.value)
+        {
+            *part = Expr::value(Value::SingleQuotedString(id.value.clone()));
+        }
+    }
+}
+
+impl VisitorMut for Names<'_, '_> {
+    type Break = SfError;
+
+    fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<SfError> {
+        if let Err(e) = self.rewriter.query(query) {
+            return ControlFlow::Break(e);
+        }
+        let empty = self.rewriter.empty.clone();
+        self.queries.push(std::mem::replace(query, empty));
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, query: &mut Query) -> ControlFlow<SfError> {
+        if let Some(rewritten) = self.queries.pop() {
+            *query = rewritten;
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<SfError> {
+        match expr {
+            Expr::Function(function) => {
+                self.calls += 1;
+                self.keep_date_part(function);
+            }
+            // A parameter could have the name of a key.
+            Expr::Lambda(_) => {
+                return ControlFlow::Break(SfError::not_supported(
+                    "a lambda in a query with a USING or NATURAL join",
+                ));
+            }
+            _ => {}
+        }
+        ControlFlow::Continue(())
+    }
+
+    // After its children, so that the columns put in aren't visited.
+    fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<SfError> {
+        if let Expr::Function(_) = expr {
+            self.calls -= 1;
+        }
+        let Expr::Identifier(id) = expr else {
+            return ControlFlow::Continue(());
+        };
+        match self.rewriter.name(&id.value, self.calls > 0) {
+            Ok(Some(value)) => *expr = value,
+            Ok(None) => {}
+            Err(e) => return ControlFlow::Break(e),
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    /// The engine SQL of `sql`. Tables: `A(ID, X)`, `Z(ID, Y)`, `M(ID, K, X)`,
+    /// `K(ID, K)`, `W(W)`; the columns of `U` aren't known.
+    fn engine(sql: &str) -> SfResult<String> {
+        let Statement::Query(query) = Parser::parse_sql(&SnowflakeDialect {}, sql)
+            .unwrap()
+            .remove(0)
+        else {
+            panic!("not a query")
+        };
+        SqlQuery::new(*query, sql).render_checked(&Clone::clone, &|full| {
+            let columns: &[&str] = match full.last()?.as_str() {
+                "A" => &["ID", "X"],
+                "Z" => &["ID", "Y"],
+                "M" => &["ID", "K", "X"],
+                "K" => &["ID", "K"],
+                "W" => &["W"],
+                _ => return None,
+            };
+            Some(columns.iter().map(ToString::to_string).collect())
+        })
+    }
+
+    fn check(cases: &[(&str, &str)]) {
+        for (sql, want) in cases {
+            assert_eq!(engine(sql).unwrap().replace('"', ""), *want, "{sql}");
+        }
+    }
+
+    fn code(sql: &str) -> String {
+        engine(sql).map_or_else(|e| e.code, |text| format!("no error: {text}"))
+    }
+
+    #[test]
+    fn the_key_is_the_side_that_is_kept() {
+        check(&[
+            (
+                "select id from a join z using (id) where id = 1",
+                "SELECT A.ID AS ID FROM A JOIN Z ON A.ID = Z.ID WHERE A.ID = 1",
+            ),
+            (
+                "select * from z left join a using (id)",
+                "SELECT Z.ID AS ID, Z.Y AS Y, A.X AS X FROM Z LEFT JOIN A ON Z.ID = A.ID",
+            ),
+            (
+                "select id from a right join z using (id)",
+                "SELECT Z.ID AS ID FROM A RIGHT JOIN Z ON A.ID = Z.ID",
+            ),
+            (
+                "select id, a.id from a full join z using (id) full join k using (id)",
+                "SELECT coalesce(A.ID, Z.ID, K.ID) AS ID, A.ID AS ID\u{1f}2 FROM A \
+                 FULL JOIN Z ON A.ID = Z.ID FULL JOIN K ON coalesce(A.ID, Z.ID) = K.ID",
+            ),
+        ]);
+    }
+
+    #[test]
+    fn wildcards_give_the_keys_first() {
+        check(&[
+            (
+                "select * from k join m using (k, id)",
+                "SELECT K.K AS K, K.ID AS ID, M.X AS X FROM K JOIN M ON K.K = M.K AND K.ID = M.ID",
+            ),
+            (
+                "select * from m natural join k",
+                "SELECT M.ID AS ID, M.K AS K, M.X AS X FROM M JOIN K ON M.ID = K.ID AND M.K = K.K",
+            ),
+            (
+                "select a.*, z.* from a join z using (id)",
+                "SELECT A.ID AS ID, A.X AS X, Z.ID AS ID\u{1f}2, Z.Y AS Y FROM A JOIN Z ON A.ID = Z.ID",
+            ),
+            (
+                "select * exclude (x) replace (y + 1 as y) rename (id as i) from a join z using (id)",
+                "SELECT A.ID AS I, Y + 1 AS Y FROM A JOIN Z ON A.ID = Z.ID",
+            ),
+            (
+                "select * from a join (z join k using (id)) using (id)",
+                "SELECT A.ID AS ID, A.X AS X, Z.Y AS Y, K.K AS K FROM A \
+                 JOIN (Z JOIN K ON Z.ID = K.ID) ON A.ID = Z.ID",
+            ),
+        ]);
+    }
+
+    #[test]
+    fn subqueries_read_the_key_from_outside() {
+        check(&[
+            (
+                "select x from a full join z using (id) where exists (select 1 from w where w = id)",
+                "SELECT X AS X FROM A FULL JOIN Z ON A.ID = Z.ID \
+                 WHERE EXISTS (SELECT 1 AS 1 FROM W WHERE W = coalesce(A.ID, Z.ID))",
+            ),
+            // The subquery's own column comes first.
+            (
+                "select x from a join z using (id) where x in (select k from k where id = 1)",
+                "SELECT X AS X FROM A JOIN Z ON A.ID = Z.ID WHERE X IN (SELECT K AS K FROM K WHERE ID = 1)",
+            ),
+        ]);
+    }
+
+    #[test]
+    fn order_by_reads_the_outputs_first() {
+        check(&[
+            (
+                "select x as id from a full join z using (id) order by id, y",
+                "SELECT X AS ID FROM A FULL JOIN Z ON A.ID = Z.ID ORDER BY ID, Y",
+            ),
+            (
+                "select x from a full join z using (id) order by id",
+                "SELECT X AS X FROM A FULL JOIN Z ON A.ID = Z.ID ORDER BY coalesce(A.ID, Z.ID)",
+            ),
+            (
+                "select distinct id as k from a full join z using (id) order by id",
+                "SELECT DISTINCT coalesce(A.ID, Z.ID) AS K FROM A FULL JOIN Z ON A.ID = Z.ID ORDER BY K",
+            ),
+            (
+                "select id from a join z using (id) group by id order by max(id)",
+                "SELECT A.ID AS ID FROM A JOIN Z ON A.ID = Z.ID GROUP BY A.ID ORDER BY max(A.ID)",
+            ),
+        ]);
+    }
+
+    #[test]
+    fn a_date_part_is_no_key() {
+        check(&[(
+            "select date_trunc(id, id) from a full join z using (id)",
+            "SELECT date_trunc('ID', coalesce(A.ID, Z.ID)) AS DATE_TRUNC(ID, ID) FROM A \
+             FULL JOIN Z ON A.ID = Z.ID",
+        )]);
+    }
+
+    #[test]
+    fn unknown_columns_are_used_only_where_the_meaning_is_certain() {
+        check(&[
+            (
+                "select * from u join a using (id)",
+                "SELECT U.ID AS ID, U.* EXCLUDE (ID), A.X AS X FROM U JOIN A ON U.ID = A.ID",
+            ),
+            (
+                "select id from u join a using (id)",
+                "SELECT U.ID AS ID FROM U JOIN A ON U.ID = A.ID",
+            ),
+        ]);
+        for sql in [
+            "select * from u natural join a",
+            "select * from a join u on a.id = u.id join z using (id)",
+            "select id from a join z using (id) join u on a.x = u.x",
+            "select * exclude (x) from u join a using (id)",
+            "select 1 from a join z using (id) where exists (select 1 from u where id = 1)",
+        ] {
+            assert_eq!(code(sql), "SNOWMOCK-0001", "{sql}");
+        }
+    }
+
+    #[test]
+    fn errors_for_keys_that_are_missing_or_ambiguous() {
+        for (sql, want) in [
+            ("select * from a join z using (nope)", "002004"),
+            ("select * from a join z using (x)", "002004"),
+            ("select * from a join z using (w.id)", "002004"),
+            (
+                "select * from a join z on a.x = z.y join k using (id)",
+                "002028",
+            ),
+            (
+                "select id from a join z using (id) join k on a.x = k.k",
+                "002028",
+            ),
+            ("select * from a join a using (id)", "SNOWMOCK-0001"),
+            ("select * from a join z using (id, id)", "SNOWMOCK-0001"),
+            (
+                "select * ilike 'x' from a join z using (id)",
+                "SNOWMOCK-0001",
+            ),
+            // The engine would ignore the REPLACE.
+            (
+                "select * replace (0 as nope) from a join z using (id)",
+                "SNOWMOCK-0001",
+            ),
+            (
+                "select * exclude (x) replace (0 as x) from a join z using (id)",
+                "SNOWMOCK-0001",
+            ),
+            (
+                "select * exclude (z.x) from a join z using (id)",
+                "SNOWMOCK-0001",
+            ),
+            (
+                "select x from a union all select y from z \
+                 order by x * (select id from a join z using (id))",
+                "SNOWMOCK-0001",
+            ),
+        ] {
+            assert_eq!(code(sql), want, "{sql}");
+        }
+        assert!(engine("select * from a join z using (a.id)").is_ok());
+    }
+
+    #[test]
+    fn statements_without_such_a_join_stay_as_they_are() {
+        check(&[(
+            "select * from a join z on a.id = z.id where x in (select x from m)",
+            "SELECT * FROM A JOIN Z ON A.ID = Z.ID WHERE X IN (SELECT X AS X FROM M)",
+        )]);
+    }
+}

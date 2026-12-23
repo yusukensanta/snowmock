@@ -372,3 +372,51 @@ def test_join_using_reads_unquoted_names_in_upper_case(cur):
         ('select "x" from (select 1 "x") a join (select 1 "x") b using ("x")', [(1,)]),
     ]:
         assert cur.execute(sql).fetchall() == want, sql
+
+
+def test_using_and_natural_joins_merge_the_key(cur):
+    # Recorded on Snowflake 2026-12-24 (#350), with the same rows in CTEs.
+    ctes = """with a1 as (select column1 id, column2 x from values (1, 11), (2, 12)),
+        z1 as (select column1 id, column2 y from values (1, 21), (3, 23)),
+        k1 as (select column1 id, column2 k from values (1, 2)),
+        m1 as (select column1 id, column2 k, column3 x from values (1, 2, 3)) """
+    left = (["ID", "Y", "X"], [(1, 21, 11), (3, 23, None)])
+    for sql, names, rows in [
+        ("select * from z1 left join a1 using (id) order by y", *left),
+        ("select * from z1 natural left join a1 order by y", *left),
+        (
+            "select * from z1 full join a1 using (id) order by y, x",
+            ["ID", "Y", "X"],
+            [(1, 21, 11), (3, 23, None), (2, None, 12)],
+        ),
+        ("select id from a1 right join z1 using (id) order by y", ["ID"], [(1,), (3,)]),
+        ("select id from a1 full join z1 using (id) order by y", ["ID"], [(1,), (3,), (2,)]),
+        ("select * from k1 join m1 using (k, id)", ["K", "ID", "X"], [(2, 1, 3)]),
+        ("select id from a1 join z1 using (id) where id = 1", ["ID"], [(1,)]),
+        ("select * exclude (id) from a1 join z1 using (id)", ["X", "Y"], [(11, 21)]),
+        ("select x from a1 where id in (select id from z1 join z1 zz using (id))", ["X"], [(11,)]),
+        (
+            "select * from a1 full join z1 using (id) full join m1 using (id) order by id",
+            ["ID", "X", "Y", "K", "X"],
+            [(1, 11, 21, 2, 3), (2, 12, None, None, None), (3, None, 23, None, None)],
+        ),
+        (
+            "select id, a1.id, z1.id from a1 full join z1 using (id) order by y",
+            ["ID", "ID", "ID"],
+            [(1, 1, 1), (3, None, 3), (2, 2, None)],
+        ),
+        (
+            "select id, count(*) from a1 full join z1 using (id) group by id order by id",
+            ["ID", "COUNT(*)"],
+            [(1, 1), (2, 1), (3, 1)],
+        ),
+        ("select id from a1 full join z1 using (id) where id = 3", ["ID"], [(3,)]),
+        ("select a1.*, z1.* from a1 join z1 using (id)", ["ID", "X", "ID", "Y"], [(1, 11, 1, 21)]),
+        ("select * from a1 join z1 using (a1.id)", ["ID", "X", "Y"], [(1, 11, 21)]),
+    ]:
+        cur.execute(ctes + sql)
+        assert ([c.name for c in cur.description], cur.fetchall()) == (names, rows), sql
+    with pytest.raises(DatabaseError) as e:
+        cur.execute(ctes + "select * from a1 join z1 using (nope)")
+    assert (e.value.errno, e.value.sqlstate) == (2004, "42601")
+    assert "Invalid identifier NOPE" in e.value.msg

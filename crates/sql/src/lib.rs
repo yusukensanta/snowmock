@@ -25,6 +25,7 @@ mod session;
 mod show;
 mod source;
 mod types;
+mod using;
 mod variable;
 
 use snowmock_catalog::show::ShowFilter;

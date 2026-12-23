@@ -38,7 +38,7 @@ const MAX_PRECISION: usize = MAX_NUMBER_PRECISION as usize;
 
 /// Canonical and quoted: unquoted identifiers are upper-cased, then every
 /// identifier is double-quoted so the engine matches it exactly.
-fn canon_ident(id: &mut Ident) {
+pub(crate) fn canon_ident(id: &mut Ident) {
     if id.quote_style.is_none() {
         id.value = SfIdent::normalize(&id.value).as_str().to_string();
     }
@@ -64,6 +64,10 @@ fn canon_using(tables: &mut TableWithJoins) {
         | JoinOperator::Right(constraint)
         | JoinOperator::RightOuter(constraint)
         | JoinOperator::FullOuter(constraint)
+        | JoinOperator::LeftSemi(constraint)
+        | JoinOperator::LeftAnti(constraint)
+        | JoinOperator::RightSemi(constraint)
+        | JoinOperator::RightAnti(constraint)
         | JoinOperator::AsOf { constraint, .. }) = &mut join.join_operator
         else {
             continue;
@@ -76,7 +80,7 @@ fn canon_using(tables: &mut TableWithJoins) {
 
 /// The column an item names when it is a column reference, also in
 /// parentheses: Snowflake names `(a)` and `((t.a))` `A` (recorded in #149).
-fn column_ref(expr: &Expr) -> Option<&Ident> {
+pub(crate) fn column_ref(expr: &Expr) -> Option<&Ident> {
     match expr {
         Expr::Identifier(id) => Some(id),
         Expr::CompoundIdentifier(ids) => ids.last(),
@@ -868,11 +872,7 @@ fn alias_projection(body: &mut SetExpr, source: Option<&Source>) {
                 };
                 let count = seen.entry(name.clone()).or_insert(0);
                 *count += 1;
-                let alias = if *count == 1 {
-                    Ident::with_quote('"', name)
-                } else {
-                    Ident::with_quote('"', format!("{name}{REPEAT}{count}"))
-                };
+                let alias = Ident::with_quote('"', repeat_name(name, *count));
                 *item = match std::mem::replace(
                     item,
                     SelectItem::Wildcard(WildcardAdditionalOptions::default()),
@@ -891,6 +891,37 @@ fn alias_projection(body: &mut SetExpr, source: Option<&Source>) {
         SetExpr::Query(q) => alias_projection(&mut q.body, source),
         _ => {}
     }
+}
+
+/// The engine name of the `count`th column called `name` in a projection.
+pub(crate) fn repeat_name(name: String, count: usize) -> String {
+    if count == 1 {
+        name
+    } else {
+        format!("{name}{REPEAT}{count}")
+    }
+}
+
+/// Aliases every named item, the repeats as [`column_name`] describes.
+pub(crate) fn number_repeats(items: Vec<SelectItem>) -> Vec<SelectItem> {
+    let mut seen: BTreeMap<String, usize> = BTreeMap::new();
+    items
+        .into_iter()
+        .map(|item| {
+            let Some(name) = result_name(&item) else {
+                return item;
+            };
+            let count = seen.entry(name.clone()).or_insert(0);
+            *count += 1;
+            let alias = Ident::with_quote('"', repeat_name(name, *count));
+            match item {
+                SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => {
+                    SelectItem::ExprWithAlias { expr, alias }
+                }
+                other => other,
+            }
+        })
+        .collect()
 }
 
 /// The Snowflake name of a projected item that is a column or has an alias:
@@ -1391,7 +1422,7 @@ fn check_ambiguous(query: &Query, columns: &ColumnsOf<'_>) -> snowmock_core::SfR
 
 /// Whether `query` reads the table `name` (canonical) unqualified: a CTE
 /// under `WITH RECURSIVE` is recursive only if it reads itself.
-fn refers_to(query: &Query, name: &Ident) -> bool {
+pub(crate) fn refers_to(query: &Query, name: &Ident) -> bool {
     visit_relations(query, |rel| {
         let mut rel = rel.clone();
         canon_name(&mut rel);
@@ -1448,7 +1479,7 @@ fn widen_selects(body: &mut SetExpr) {
 }
 
 /// The parts of a name as written (already canonical).
-fn parts(name: &ObjectName) -> Vec<String> {
+pub(crate) fn parts(name: &ObjectName) -> Vec<String> {
     name.0
         .iter()
         .filter_map(|p| p.as_ident().map(|i| i.value.clone()))
@@ -1733,28 +1764,7 @@ impl QualifyWildcards<'_> {
         if seen.values().all(|&n| n == 1) {
             return;
         }
-        seen.clear();
-        select.projection = items
-            .into_iter()
-            .map(|item| {
-                let Some(name) = result_name(&item) else {
-                    return item;
-                };
-                let count = seen.entry(name.clone()).or_insert(0);
-                *count += 1;
-                let alias = if *count == 1 {
-                    Ident::with_quote('"', name)
-                } else {
-                    Ident::with_quote('"', format!("{name}{REPEAT}{count}"))
-                };
-                match item {
-                    SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => {
-                        SelectItem::ExprWithAlias { expr, alias }
-                    }
-                    other => other,
-                }
-            })
-            .collect();
+        select.projection = number_repeats(items);
     }
 
     fn qualify(&self, body: &mut SetExpr) {
@@ -2069,7 +2079,7 @@ impl SqlQuery {
         }
     }
 
-    fn is_cte(&self, name: &ObjectName) -> bool {
+    pub(crate) fn is_cte(&self, name: &ObjectName) -> bool {
         matches!(name.0.as_slice(), [ObjectNamePart::Identifier(id)] if self.ctes.contains(&id.value))
     }
 
@@ -2095,7 +2105,9 @@ impl SqlQuery {
     }
 
     /// SQL text for the engine, with every table reference replaced by the
-    /// fully qualified name `resolve` returns for it.
+    /// fully qualified name `resolve` returns for it. A `USING` or `NATURAL`
+    /// join stays as written, and the engine gives it another key than
+    /// Snowflake: queries are run from [`render_checked`](Self::render_checked).
     #[must_use]
     pub fn render(&self, resolve: &dyn Fn(&ObjName) -> ObjName) -> String {
         self.render_with_columns(resolve, &|_| None)
@@ -2112,17 +2124,21 @@ impl SqlQuery {
         self.rendered(resolve, columns).to_string()
     }
 
-    /// [`render_with_columns`](Self::render_with_columns), failing as Snowflake
-    /// does when the query names a column that a result repeats.
+    /// [`render_with_columns`](Self::render_with_columns), with the keys of
+    /// `USING` and `NATURAL` joins as Snowflake has them (`using.rs`), failing
+    /// as Snowflake does when the query names a column that a result repeats.
     ///
     /// # Errors
-    /// `002028` / `42601` for an ambiguous column name.
+    /// `002028` / `42601` for an ambiguous column name, `002004` / `42601` for
+    /// a key that a side of a join doesn't have.
     pub fn render_checked(
         &self,
         resolve: &dyn Fn(&ObjName) -> ObjName,
         columns: &ColumnsOf<'_>,
     ) -> snowmock_core::SfResult<String> {
-        let query = self.rendered(resolve, columns);
+        let mut merged = self.clone();
+        crate::using::rewrite(&mut merged.query, self, resolve, columns)?;
+        let query = merged.rendered(resolve, columns);
         check_ambiguous(&query, columns)?;
         Ok(query.to_string())
     }
