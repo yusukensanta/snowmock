@@ -22,7 +22,8 @@ A parsed statement is a tree, and the parser, snowmock's own passes and the engi
 | Other operators, casts, names and subscripts of an access (`a.b.c`), set operations, joins and derived tables on each other | 1,000 | `SNOWMOCK-0001` |
 | Levels of the select lists on the way to a table (the engine merges them into one) | 2,000 | `SNOWMOCK-0001` |
 | Tables and `SELECT`s without one, each counted as often as the statement reads it through its `WITH` queries | 50,000 | `SNOWMOCK-0001` |
-| Columns that `USING` and `NATURAL` joins are written out to. The key of a full join is one for each of its tables, wherever it is read | 50,000 | `SNOWMOCK-0001` |
+| Columns that the keys of full joins with `USING` or `NATURAL` become: one for each of the tables, wherever a key is read | 50,000 | `SNOWMOCK-0001` |
+| Other columns in a statement with such a join, once its wildcards and keys are written out | 200,000 | `SNOWMOCK-0001` |
 | Copies of expressions that reading `WITH` queries more than once makes | 1,000,000 | `SNOWMOCK-0001` |
 | Brackets, calls, `CASE`s, `NOT`s and subqueries inside each other | about 50 | `SNOWMOCK-0001` |
 
@@ -38,6 +39,16 @@ The last one is the parser's own limit. The process stays alive because of the s
 The scan doesn't tell a word from a name with the same spelling, as in `SELECT t.as UNION …`: a name can make a count too high, never too low. So a text with 10,000 columns called `union` in one bracket fails. A test compares the scan with the parser over random chains. An element of a list isn't a level below the one before it, so long `IN` and `VALUES` lists aren't limited here. A `WITH` query counts at each place that reads it, because the engine plans it anew there: 20 queries that each read the one before twice are a million tables. About 310 full joins with one `USING` key reach the limit on columns; the engine needs a gigabyte to plan them.
 
 The levels were chosen by measuring the stack that a debug build needs, which is several times that of a release build. The most for one level was about 120 KB, for nested casts, and every shape that was measured also ran near its limit with half of the stack.
+
+Joins and set operations, measured on a debug and a release build with 4 GB of address space (#341). Larger ones, up to about 10 times the size at which older versions ended, fail with `SNOWMOCK-0001`:
+
+| Shape | Largest tried that ran | v0.14.8, release build, ends at |
+|---|---|---|
+| `t JOIN … JOIN …` | 900 joins, 2 s | 250 |
+| `a JOIN (b JOIN (…))` | 46 levels in debug, 39 in release | not at 39 |
+| `a JOIN b JOIN c ON … ON …` | 390 joins | between 100 and 390 |
+| Subqueries in `FROM` that each join | 22 levels | not at 20 |
+| `UNION ALL` of queries that each join | 970 queries, 12 s (22 s in debug) | between 300 and 600 |
 
 ## Differences
 

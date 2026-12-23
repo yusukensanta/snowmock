@@ -66,9 +66,13 @@ const TABLES: usize = 50_000;
 /// more than once.
 const COPIES: usize = 1_000_000;
 
-/// The most columns that the rewrite of `USING` and `NATURAL` joins writes out. The key
-/// of a full join is one for each table, wherever it is read.
+/// The most columns that the keys of full joins become, one for each table wherever a key
+/// is read. The engine needs a gigabyte to plan these.
 pub(crate) const MERGED: usize = 50_000;
+
+/// The most other columns that a statement with a `USING` or `NATURAL` join names once its
+/// wildcards and keys are written out.
+pub(crate) const WRITTEN: usize = 200_000;
 
 /// The conditions from which a chain is balanced. Shorter ones stay as they are
 /// written.
@@ -161,6 +165,13 @@ pub(crate) fn too_many_keys() -> SfError {
     SfError::not_supported(format!(
         "a statement that reads the keys of USING and NATURAL joins so often (more than \
          {MERGED} columns in all)"
+    ))
+}
+
+pub(crate) fn too_many_columns() -> SfError {
+    SfError::not_supported(format!(
+        "a statement with a USING or NATURAL join whose wildcards and keys name more than \
+         {WRITTEN} columns"
     ))
 }
 

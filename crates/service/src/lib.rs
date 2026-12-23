@@ -1102,6 +1102,20 @@ mod tests {
             2
         );
 
+        // The columns of these sources aren't known, so a wildcard lists the keys to leave out.
+        let f = "table(flatten(input => parse_json('[1]')))";
+        let list = (0..79)
+            .map(|i| format!("k{i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let joins: Vec<_> = (0..157)
+            .map(|i| format!(" join {f} f{i} using ({list})"))
+            .collect();
+        let joins = joins.concat();
+        let wildcards = |count| format!("select {} 1 from {f} f{joins}", "*, ".repeat(count));
+        let e = svc.execute(&token, &wildcards(40)).unwrap_err().error;
+        assert!(e.message.contains("wildcards"), "{}", e.message);
+
         let full = chain(" full join deep using (a)", 400);
         let keys = "a, ".repeat(10_000);
         for sql in [
@@ -1109,6 +1123,57 @@ mod tests {
             format!("select 1 {}", chain(" join deep using (a)", 1001)),
             format!("select {keys} 1 {}", chain(" full join deep using (a)", 10)),
         ] {
+            let e = svc.execute(&token, &sql).unwrap_err().error;
+            assert_eq!(e.code, "SNOWMOCK-0001", "{}", &sql[..60]);
+            run(&svc, &token, "select 1");
+        }
+    }
+
+    /// Each of these ended the process at the size in the comment or a little above it, in a
+    /// debug build.
+    #[test]
+    fn joins_and_unions_run_or_fail_alone() {
+        let svc = seeded();
+        let token = login(&svc).session_token;
+        run(&svc, &token, "create table deep (a int, b int)");
+        run(&svc, &token, "insert into deep values (1, 1), (2, 2)");
+        let each = |count: usize, item: &dyn Fn(usize) -> String| -> String {
+            (0..count).map(item).collect()
+        };
+        // 260
+        let joins = |count| {
+            let joins = each(count, &|i| format!(" join deep t{i} on t{i}.a = t.a"));
+            format!("select t.a from deep t{joins}")
+        };
+        // 39
+        let right_nested = |count| {
+            let open = each(count, &|i| format!("deep t{i} join ("));
+            let close = each(count, &|i| format!(") on t{}.a = t.a", count - 1 - i));
+            format!("select t.a from {open}deep t{close}")
+        };
+        // 14
+        let nested = |count| {
+            let (open, close) = ("(select x.a from ", " x join deep y on x.a = y.a)");
+            format!(
+                "select a from {}deep{}",
+                open.repeat(count),
+                close.repeat(count)
+            )
+        };
+        // 97
+        let unions = |count| {
+            let query = "select x.a from deep x join deep y on x.a = y.a";
+            vec![query; count].join(" union all ")
+        };
+        for (sql, rows) in [
+            (joins(300), 2),
+            (right_nested(39), 2),
+            (nested(20), 2),
+            (unions(200), 400),
+        ] {
+            assert_eq!(run(&svc, &token, &sql).rows.len(), rows, "{}", &sql[..60]);
+        }
+        for sql in [joins(2600), right_nested(390), nested(140), unions(1001)] {
             let e = svc.execute(&token, &sql).unwrap_err().error;
             assert_eq!(e.code, "SNOWMOCK-0001", "{}", &sql[..60]);
             run(&svc, &token, "select 1");

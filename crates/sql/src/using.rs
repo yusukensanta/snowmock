@@ -66,12 +66,11 @@ pub(crate) fn rewrite(
         unnamed: 0,
         names: ReadBy::Nobody,
         named: false,
+        merged: Cell::new(0),
         written: Cell::new(0),
     };
     let result = rewriter.query(query);
-    if rewriter.written.get() > limits::MERGED {
-        return Err(limits::too_many_keys());
-    }
+    rewriter.check_size()?;
     result?;
     limits::check(query)
 }
@@ -418,8 +417,10 @@ struct Rewriter<'a> {
     /// Whether the sources of the current FROM need a name, to write out a
     /// wildcard with.
     named: bool,
-    /// The columns written out so far, up to [`limits::MERGED`]. Nothing more is written
+    /// The columns that keys of full joins became so far, up to [`limits::MERGED`], and
+    /// the others that were named, up to [`limits::WRITTEN`]. Nothing more is written
     /// then, and the rewrite fails.
+    merged: Cell<usize>,
     written: Cell<usize>,
 }
 
@@ -802,9 +803,7 @@ impl Rewriter<'_> {
                 continue;
             };
             wildcards = true;
-            if self.is_too_long(list.len()) {
-                return Err(limits::too_many_keys());
-            }
+            self.check_size()?;
             for column in list {
                 match (&column, &mut names) {
                     (Item::Column { engine, .. }, Some(names)) => names.push(engine.clone()),
@@ -931,7 +930,7 @@ impl Rewriter<'_> {
 
     fn rest(&self, source: usize, less: &[String]) -> Option<Item> {
         let qualifier = &self.sources[source].qualifier;
-        if qualifier.is_empty() {
+        if qualifier.is_empty() || !self.fits(1 + less.len()) {
             return None;
         }
         let exclude = less
@@ -947,15 +946,30 @@ impl Rewriter<'_> {
         ))))
     }
 
-    /// Counts `more` columns to write out. Whether they are too many.
-    fn is_too_long(&self, more: usize) -> bool {
+    /// Counts `more` columns before they are written out. Whether they are not too many.
+    fn fits(&self, more: usize) -> bool {
         self.written.set(self.written.get().saturating_add(more));
-        self.written.get() > limits::MERGED
+        self.check_size().is_ok()
+    }
+
+    /// Fails when there were too many columns to write out.
+    fn check_size(&self) -> SfResult<()> {
+        if self.merged.get() > limits::MERGED {
+            return Err(limits::too_many_keys());
+        }
+        if self.written.get() > limits::WRITTEN {
+            return Err(limits::too_many_columns());
+        }
+        Ok(())
     }
 
     /// The first of `parts` that isn't NULL. `None` when one can't be named.
     fn value(&self, parts: &[Part]) -> Option<Expr> {
-        if self.is_too_long(parts.len()) {
+        if parts.len() > 1 {
+            self.merged
+                .set(self.merged.get().saturating_add(parts.len()));
+        }
+        if !self.fits(1) {
             return None;
         }
         let mut columns = parts
