@@ -125,7 +125,7 @@ Recorded on a trial account (#109, 2026-12-14 and 2026-12-15):
   - `::VARCHAR` always uses the default format: `TIMESTAMP_LTZ_OUTPUT_FORMAT` and `TIMESTAMP_OUTPUT_FORMAT` have no effect. A `TIMESTAMP_NTZ` as `VARCHAR` still has the engine's form (`2024-05-18T08:30:00`).
   - `TO_CHAR`, `TO_DATE` and `TO_TIME` with a format still read a `TIMESTAMP_LTZ` in UTC (whether Snowflake accepts a format for a timestamp in the last two is not recorded).
   - A string with an offset stored in a `TIMESTAMP_NTZ` column is converted to UTC, where Snowflake drops the offset and keeps the wall clock.
-  - A `NUMBER` column, a decimal and a `FLOAT` cast to `TIMESTAMP_LTZ` are read as nanoseconds, where Snowflake reads seconds and rejects a `FLOAT`.
+  - A whole `NUMBER` cast to a timestamp counts seconds. A decimal with places and a `FLOAT`, and any number inserted into a timestamp column, are read as nanoseconds, where Snowflake reads seconds (with the fraction) and rejects a `FLOAT`.
   - Text with an offset cast to `DATE` or `TIMESTAMP_NTZ` is converted to UTC first, so `l::VARCHAR::DATE` is the UTC date, where Snowflake gives the session's.
   - A literal ending in ` Z` cast to `DATE` fails with `100040` and to `TIMESTAMP_NTZ` with `000013`, and `TRY_CAST` to `DATE` gives NULL. Cast to `TIMESTAMP_LTZ`, compared with one or inserted, it is read. In a statement that converts no `TIMESTAMP_LTZ`, other constant text is folded to a literal first and fails the same way, such as `CONCAT('2024-05-18 00:00:00.000', ' Z')::DATE` or a cast over `SELECT '… Z' x`.
   - `COALESCE` of a `TIMESTAMP_LTZ` column and a string fails with `000013`; `NVL` works.

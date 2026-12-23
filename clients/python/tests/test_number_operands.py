@@ -1,6 +1,9 @@
 import datetime as dt
 from decimal import Decimal
 
+import pytest
+from snowflake.connector.errors import ProgrammingError
+
 
 def test_numbers_beside_dates_averages_floats_and_booleans(conn):
     # Recorded on Snowflake 2026-12-23 (#293).
@@ -38,3 +41,38 @@ def test_numbers_beside_dates_averages_floats_and_booleans(conn):
         " from averages where y = 2022"
     ) == [(2022.0, 2022.0, False, None)]
     cur.execute("drop database number_operands")
+
+
+def test_nothing_above_a_set_operation_is_rounded_and_median_drops_no_value(conn):
+    # A set operation of FLOAT and NUMBER columns, and MEDIAN at high precision
+    # (errors recorded on Snowflake 2026-12-23, #293).
+    cur = conn.cursor()
+
+    def rows(sql):
+        cur.execute(sql)
+        return cur.fetchall()
+
+    cur.execute("create or replace database set_operands")
+    cur.execute("create or replace table t (n number(10,2), f float)")
+    cur.execute("insert into t values (1.5, 0.25), (2.5, 0.1)")
+    cur.execute("create or replace table halves (v number(10,4))")
+    union = "(select f as x from t union all select n from t)"
+    cur.execute(f"insert into halves select x / 2 from {union}")
+    assert [float(v) for (v,) in rows("select v from halves order by v")] == [0.05, 0.125, 0.75, 1.25]
+    assert [float(v) for v in rows(f"select max(x) + 1, sum(x * 2), sum(x - 1) from {union}")[0]] == [3.5, 8.7, 0.35]
+
+    def error(sql):
+        with pytest.raises(ProgrammingError) as raised:
+            cur.execute(sql)
+        return raised.value.errno
+
+    big = " union all ".join(
+        f"select '{v}'::number(38,20) as x" for v in ("1", "2", "5000000000000000.5")
+    )
+    assert rows(f"select median(x) from ({big})") == [(Decimal("2"),)]
+    assert error("select median(x) from (select '2'::number(36,35) as x)") == 100046
+    assert error("select median(x) from (select '2'::number(38,37) as x)") == 1814
+    seconds = "select d::timestamp_ntz from (select extract(day from '2024-05-03'::date) as d)"
+    assert rows(seconds)[0][0].second == 3
+    assert rows("select sum(x)::timestamp_ltz from (select 3::number(2,0) as x)")[0][0].second == 3
+    cur.execute("drop database set_operands")

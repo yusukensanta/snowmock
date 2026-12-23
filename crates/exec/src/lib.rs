@@ -3113,7 +3113,6 @@ mod tests {
         );
         let engine = Engine::new(PartitionStore::in_memory());
         for q in [
-            "select cast(1 as decimal(4,0)) union all select cast(1e30 as double)",
             "select cast(1 as decimal(4,0)) in (select cast(1e30 as double))",
             "select cast(1e30 as double) in (select cast(1 as decimal(4,0)))",
             "select 1 from (select cast(1 as decimal(4,0)) y) a \
@@ -3122,6 +3121,154 @@ mod tests {
             engine
                 .query(q, vec![], T0)
                 .unwrap_or_else(|e| panic!("{q}: {e:?}"));
+        }
+    }
+
+    /// A whole `NUMBER` cast to a timestamp counts seconds, as recorded on
+    /// Snowflake 2026-12-23; a date part was an integer, which the engine
+    /// converted right.
+    #[test]
+    fn a_whole_number_cast_to_a_timestamp_counts_seconds() {
+        let engine = Engine::new(PartitionStore::in_memory());
+        for (from, x) in [
+            ("from (select cast(3 as decimal(2,0)) x)", "x"),
+            (
+                "from (select cast('2024-05-03' as date) d)",
+                "extract(day from d)",
+            ),
+            (
+                "from (select extract(day from cast('2024-05-03' as date)) x union all select 3)",
+                "x",
+            ),
+        ] {
+            let expr = format!("extract(epoch_second from cast({x} as timestamp))");
+            let got = typed(&engine, from, &[&expr]);
+            assert_eq!(got[0].1, "3", "{expr} {from}");
+            // `::TIMESTAMP_LTZ` as the rewrite gives it to the engine.
+            let ltz = format!(
+                "extract(epoch_second from \
+                 snowmock_timestamp_scale(snowmock_to_ltz({x}), 9, true))"
+            );
+            let got = typed(&engine, from, &[&ltz]);
+            assert_eq!(got[0].1, "3", "{ltz} {from}");
+        }
+    }
+
+    /// The doubles `expr` gives over the set operation `source`, sorted.
+    fn doubles(engine: &Engine, source: &str, expr: &str) -> Vec<String> {
+        let q =
+            format!("with u as ({source}) select cast(cast({expr} as double) as varchar) from u");
+        let res = engine
+            .query(&q, vec![], T0)
+            .unwrap_or_else(|e| panic!("{q}: {e:?}"));
+        res.rows
+            .iter()
+            .map(|row| match &row[0] {
+                Value::Text(s) => s.clone(),
+                Value::Null => "NULL".to_string(),
+                other => panic!("{q}: {other:?}"),
+            })
+            .collect()
+    }
+
+    /// What is computed above a set operation of a `FLOAT` and a `NUMBER`
+    /// column must not round its operand.
+    #[test]
+    fn arithmetic_over_a_set_of_floats_and_numbers_keeps_fractions() {
+        const F: &str = "select cast(0.25 as double) x union all select cast(2.5 as double)";
+        const N: &str =
+            "select cast(1.5 as decimal(10,2)) x union all select cast(2.5 as decimal(10,2))";
+        let engine = Engine::new(PartitionStore::in_memory());
+        let union = format!("{F} union all {N}");
+        let reversed = format!("{N} union all {F}");
+        let with_null = format!("{union} union all select null");
+        let with_zero = format!("{union} union all select 0");
+        let intersect = format!("select * from ({F}) intersect select * from ({N})");
+        let except = format!("select * from ({F}) except select * from ({N})");
+        let cases: &[(&str, &str, &[&str])] = &[
+            (&union, "x + 1", &["1.25", "2.5", "3.5", "3.5"]),
+            (&union, "x - 1", &["-0.75", "0.5", "1.5", "1.5"]),
+            (&union, "x * x", &["0.0625", "2.25", "6.25", "6.25"]),
+            (&union, "x / 2", &["0.125", "0.75", "1.25", "1.25"]),
+            (&union, "x % 2", &["0.25", "0.5", "0.5", "1.5"]),
+            (&reversed, "x / 2", &["0.125", "0.75", "1.25", "1.25"]),
+            (&with_null, "x + 1", &["1.25", "2.5", "3.5", "3.5", "NULL"]),
+            (&with_zero, "x + 1", &["1.0", "1.25", "2.5", "3.5", "3.5"]),
+            (&intersect, "x / 2", &["1.25"]),
+            (&except, "x / 2", &["0.125"]),
+        ];
+        for (source, expr, expected) in cases {
+            let mut got = doubles(&engine, source, expr);
+            got.sort();
+            // Sorted here: the engine can't order by a computed column.
+            assert_eq!(got, *expected, "{expr} over {source}");
+        }
+        for (expr, expected) in [
+            ("max(x) + 1", "3.5"),
+            ("sum(x * 2)", "13.5"),
+            ("sum(x - 1)", "2.75"),
+            ("sum(x) * 2", "13.5"),
+            ("avg(x) * 4", "6.75"),
+            ("median(x) * 2", "4.0"),
+        ] {
+            let got = doubles(&engine, &union, expr);
+            assert_eq!(got, [expected], "{expr}");
+        }
+        let res = engine
+            .query(
+                &format!("select x from ({union}) where x / 2 = 0.125"),
+                vec![],
+                T0,
+            )
+            .unwrap();
+        assert_eq!(res.rows.len(), 1);
+    }
+
+    /// `MEDIAN` reads every value, or fails as Snowflake does (recorded
+    /// 2026-12-23).
+    #[test]
+    fn median_drops_no_value() {
+        let from = |ty: &str, values: &[&str]| {
+            let rows: Vec<String> = values
+                .iter()
+                .map(|v| format!("select cast('{v}' as {ty}) x"))
+                .collect();
+            format!("from ({})", rows.join(" union all "))
+        };
+        let engine = Engine::new(PartitionStore::in_memory());
+        let nines = "10000000000000000000000000000000000";
+        let thirty = "30000000000000000000000000000000000";
+        for (ty, values, expected) in [
+            ("decimal(38,0)", &["1", "2"][..], "1.500"),
+            (
+                "decimal(38,0)",
+                &[nines, thirty],
+                "20000000000000000000000000000000000.000",
+            ),
+            (
+                "decimal(36,34)",
+                &["1", "2"],
+                "1.5000000000000000000000000000000000000",
+            ),
+        ] {
+            let got = typed(&engine, &from(ty, values), &["median(x)"]);
+            assert_eq!(got[0].1, expected, "{ty} {values:?}");
+        }
+        let big = [
+            "1",
+            "2",
+            "5000000000000000.5",
+            "6000000000000000.5",
+            "7000000000000000.5",
+        ];
+        for (ty, values, code) in [
+            ("decimal(38,20)", &big[..], "100046"),
+            ("decimal(36,35)", &["1", "2"], "100046"),
+            ("decimal(38,37)", &["1", "2", "3"], "001814"),
+        ] {
+            let q = format!("select median(x) {}", from(ty, values));
+            let err = engine.query(&q, vec![], T0).unwrap_err();
+            assert_eq!(err.code, code, "{q}: {err:?}");
         }
     }
 

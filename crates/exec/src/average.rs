@@ -20,7 +20,7 @@ use std::sync::Arc;
 use arrow::array::{ArrayRef, AsArray};
 use arrow::compute::cast;
 use arrow::datatypes::{DataType, Decimal128Type, Field, FieldRef, i256};
-use datafusion::common::{ScalarValue, not_impl_err};
+use datafusion::common::{ScalarValue, internal_err, not_impl_err};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::functions_aggregate::average::avg_udaf;
 use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
@@ -181,6 +181,11 @@ impl Exact {
         let Some(array) = values.first() else {
             return Ok(Vec::new());
         };
+        // Any other type would be rounded to the argument's scale.
+        if !matches!(array.data_type(), DataType::Decimal128(..)) && !array.data_type().is_integer()
+        {
+            return internal_err!("AVG of fixed-point numbers given {}", array.data_type());
+        }
         let array = cast(array, &DataType::Decimal128(MAX_PRECISION, self.scale))?;
         Ok(array
             .as_primitive::<Decimal128Type>()

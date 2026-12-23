@@ -7,10 +7,13 @@
 //! - A `NUMBER` compared with a `FLOAT` is compared as a `FLOAT` (recorded on
 //!   Snowflake 2026-12-23). The engine would take both to `DECIMAL(30,15)`,
 //!   which fails for a large `FLOAT`.
+//! - A whole `NUMBER` cast to a timestamp counts seconds (recorded on
+//!   Snowflake 2026-12-23). The engine gives the epoch for a `DECIMAL`, so it
+//!   goes through a 64-bit integer of seconds.
 
 use std::sync::Arc;
 
-use arrow::datatypes::DataType;
+use arrow::datatypes::{DataType, TimeUnit};
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::{Column, DFSchema};
 use datafusion::error::Result;
@@ -44,8 +47,12 @@ pub(crate) fn to_floats(values: &mut [&mut Expr], schema: &DFSchema) -> Result<b
     Ok(true)
 }
 
+fn wrap(expr: &mut Expr, to: DataType) {
+    *expr = Expr::Cast(Cast::new(Box::new(std::mem::take(expr)), to));
+}
+
 fn float(expr: &mut Expr) {
-    *expr = Expr::Cast(Cast::new(Box::new(std::mem::take(expr)), DataType::Float64));
+    wrap(expr, DataType::Float64);
 }
 
 /// `plan` with the conversions added.
@@ -96,17 +103,23 @@ fn subquery_to_floats(
 }
 
 fn coerce(mut expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
-    let through_float = |to: &DataType, from: &mut Expr| -> Result<bool> {
-        let number =
-            *to == DataType::Boolean && matches!(from.get_type(schema)?, DataType::Decimal128(..));
-        if number {
-            float(from);
-        }
-        Ok(number)
+    let through_another = |to: &DataType, from: &mut Expr| -> Result<bool> {
+        let through = match (from.get_type(schema)?, to) {
+            (DataType::Decimal128(..), DataType::Boolean) => DataType::Float64,
+            // The engine gives the epoch for a decimal, and reads a 64-bit
+            // integer as seconds only while it plans.
+            (DataType::Decimal128(_, 0), DataType::Timestamp(_, zone)) => {
+                wrap(from, DataType::Int64);
+                DataType::Timestamp(TimeUnit::Second, zone.clone())
+            }
+            _ => return Ok(false),
+        };
+        wrap(from, through);
+        Ok(true)
     };
     let changed = match &mut expr {
-        Expr::Cast(c) => through_float(c.field.data_type(), &mut c.expr)?,
-        Expr::TryCast(c) => through_float(c.field.data_type(), &mut c.expr)?,
+        Expr::Cast(c) => through_another(c.field.data_type(), &mut c.expr)?,
+        Expr::TryCast(c) => through_another(c.field.data_type(), &mut c.expr)?,
         Expr::BinaryExpr(b)
             if b.op.supports_propagation() && !matches!(b.op, Operator::And | Operator::Or) =>
         {

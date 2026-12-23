@@ -617,10 +617,14 @@ impl ScalarUDFImpl for Arith {
 }
 
 /// An operand as decimals and their scale. Integers and `NULL` are scale 0.
+/// Any other type is a planning error: casting it would round it.
 fn decimals(array: &ArrayRef) -> Result<(Decimal128Array, u8)> {
     let array = match array.data_type() {
         DataType::Decimal128(..) => array.clone(),
-        _ => arrow::compute::cast(array, &DataType::Decimal128(MAX_PRECISION, 0))?,
+        t if t.is_integer() || *t == DataType::Null => {
+            arrow::compute::cast(array, &DataType::Decimal128(MAX_PRECISION, 0))?
+        }
+        t => return internal_err!("fixed-point arithmetic on {t}"),
     };
     let DataType::Decimal128(_, scale) = *array.data_type() else {
         return internal_err!("arithmetic on {}", array.data_type());

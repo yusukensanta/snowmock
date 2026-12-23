@@ -25,7 +25,6 @@ use datafusion::logical_expr::{
 };
 
 use crate::arith::{Fixed, Operand, operand};
-use crate::coerce;
 use crate::iff;
 
 /// `union` with each number column cast to the type Snowflake gives it.
@@ -66,17 +65,10 @@ pub(crate) fn join(join: Join) -> Result<Join> {
 
 /// The number type of each column of the branches, `None` for a column that is
 /// not a number in every branch (or only `NULL`).
-fn targets(branches: &[&LogicalPlan]) -> Vec<Option<DataType>> {
+fn targets(branches: &[&LogicalPlan]) -> Vec<Option<Fixed>> {
     let columns = branches.first().map_or(0, |p| p.schema().fields().len());
     (0..columns)
         .map(|i| {
-            let types: Vec<DataType> = branches
-                .iter()
-                .map(|b| b.schema().field(i).data_type().clone())
-                .collect();
-            if coerce::float_meets_number(&types) {
-                return Some(DataType::Float64);
-            }
             let mut target: Option<Fixed> = None;
             for branch in branches {
                 match original(branch, i)? {
@@ -84,7 +76,7 @@ fn targets(branches: &[&LogicalPlan]) -> Vec<Option<DataType>> {
                     Operand::Number(f) => target = Some(target.map_or(f, |t| iff::common(t, f))),
                 }
             }
-            target.map(|(p, s)| DataType::Decimal128(p, i8::try_from(s).unwrap_or(0)))
+            target
         })
         .collect()
 }
@@ -114,7 +106,7 @@ fn original(plan: &LogicalPlan, i: usize) -> Option<Operand> {
 }
 
 /// `plan` with each column that has a target cast to it.
-fn cast_columns(plan: Arc<LogicalPlan>, targets: &[Option<DataType>]) -> Result<Arc<LogicalPlan>> {
+fn cast_columns(plan: Arc<LogicalPlan>, targets: &[Option<Fixed>]) -> Result<Arc<LogicalPlan>> {
     let exprs = plan
         .schema()
         .iter()
@@ -122,11 +114,12 @@ fn cast_columns(plan: Arc<LogicalPlan>, targets: &[Option<DataType>]) -> Result<
         .map(|((qualifier, field), target)| {
             let column = Expr::Column(Column::new(qualifier.cloned(), field.name()));
             let expr = match target {
-                Some(ty) => {
-                    if field.data_type() == ty {
+                Some((p, s)) => {
+                    let ty = DataType::Decimal128(*p, i8::try_from(*s).unwrap_or(0));
+                    if field.data_type() == &ty {
                         column
                     } else {
-                        cast(column, ty.clone())
+                        cast(column, ty)
                     }
                 }
                 None => column,
