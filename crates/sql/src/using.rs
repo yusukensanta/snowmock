@@ -37,9 +37,10 @@ use crate::query::{
 /// Rewrites the `USING` and `NATURAL` joins of `query`, already normalised.
 ///
 /// # Errors
-/// `002004` for a key that a side doesn't have, `002028` for a name that more
-/// than one column could mean, and not supported where the columns that decide
-/// aren't known.
+/// `002004` for a key that a side doesn't have, `002025` for one listed twice,
+/// `002027` for an alias given to two tables, `002028` for a name that more than
+/// one column could mean, and not supported where the columns that decide aren't
+/// known.
 pub(crate) fn rewrite(
     query: &mut Query,
     sql: &SqlQuery,
@@ -212,6 +213,8 @@ struct Source {
     qualifier: Vec<Ident>,
     /// Whether `qualifier` is a table's full name.
     full: bool,
+    /// Whether it is the alias written for a table or a CTE.
+    aliased: bool,
     /// The engine names of its columns, when known.
     columns: Option<Rc<Vec<String>>>,
 }
@@ -552,6 +555,13 @@ impl Rewriter<'_> {
             if let Some(other) = seen.insert(&last.value, source)
                 && !(other.full && source.full && other.qualifier != source.qualifier)
             {
+                if other.aliased && source.aliased {
+                    return Err(SfError::new(
+                        "002027",
+                        "42601",
+                        format!("SQL compilation error:\nduplicate alias '{}'", last.value),
+                    ));
+                }
                 return Err(SfError::not_supported(format!(
                     "a USING or NATURAL join of two tables named {}",
                     last.value
@@ -824,6 +834,7 @@ impl Rewriter<'_> {
                 Source {
                     qualifier: alias_name(alias.as_ref()),
                     full: false,
+                    aliased: false,
                     columns: alias_columns(alias.as_ref()).or(columns),
                 }
             }
@@ -849,6 +860,7 @@ impl Rewriter<'_> {
                 Source {
                     qualifier: alias_name(alias),
                     full: false,
+                    aliased: false,
                     columns,
                 }
             }
@@ -878,6 +890,7 @@ impl Rewriter<'_> {
     /// A table or a CTE.
     fn table(&self, name: &ObjectName, alias: &mut Option<TableAlias>, merged: bool) -> Source {
         let written = parts(name);
+        let aliased = alias.is_some();
         let cte = match written.as_slice() {
             [one] => self.ctes.iter().rev().find(|(cte, _)| cte == one),
             _ => None,
@@ -904,6 +917,7 @@ impl Rewriter<'_> {
             return Source {
                 qualifier: alias_name(alias.as_ref()),
                 full: false,
+                aliased,
                 columns,
             };
         }
@@ -911,6 +925,7 @@ impl Rewriter<'_> {
         Source {
             qualifier: path.iter().map(|part| quoted(part)).collect(),
             full: full.is_some(),
+            aliased: false,
             columns,
         }
     }
@@ -955,6 +970,7 @@ impl Rewriter<'_> {
         let source = Source {
             qualifier: alias_name(Some(alias)),
             full: false,
+            aliased: false,
             columns: alias_columns(Some(alias)).or(columns),
         };
         if merging {
@@ -1019,7 +1035,7 @@ impl Rewriter<'_> {
             ));
         };
         let keys = match written {
-            Some(columns) => self.listed(&columns, &left, &right)?,
+            Some(columns) => Self::listed(&columns)?,
             None => common(&left, &right)?,
         };
         let kept = only.map(|only| if only == Keeps::Left { &left } else { &right }.clone());
@@ -1053,41 +1069,20 @@ impl Rewriter<'_> {
         Ok(entries.pop().unwrap_or_default())
     }
 
-    /// The names in a `USING` list. A name can be qualified by one of the tables
-    /// joined (`using (a.id)`, recorded in #350), which changes nothing.
-    fn listed(
-        &self,
-        columns: &[ObjectName],
-        left: &[Entry],
-        right: &[Entry],
-    ) -> SfResult<Vec<String>> {
+    /// The names in a `USING` list. A qualifier changes nothing, not even one that
+    /// names no table (`using (zz.id)`, recorded 2026-12-24).
+    fn listed(columns: &[ObjectName]) -> SfResult<Vec<String>> {
         let mut keys: Vec<String> = Vec::new();
         for column in columns {
-            let mut path = parts(column);
-            let written = path.join(".");
-            let Some(key) = path.pop() else {
-                return Err(invalid_key(&written));
+            let Some(key) = parts(column).pop() else {
+                return Err(invalid_key(&column.to_string()));
             };
-            if !path.is_empty() {
-                let qualifier =
-                    ObjectName::from(path.iter().map(|p| quoted(p)).collect::<Vec<_>>());
-                let known = left.iter().chain(right).any(|entry| {
-                    let sources: Vec<usize> = match entry {
-                        Entry::Column { parts, .. } => parts.iter().map(|p| p.source).collect(),
-                        Entry::Rest { source, .. } => vec![*source],
-                    };
-                    sources
-                        .iter()
-                        .any(|&s| self.named(&qualifier, s..s + 1).is_some())
-                });
-                if !known {
-                    return Err(invalid_key(&written));
-                }
-            }
             if keys.contains(&key) {
-                return Err(SfError::not_supported(format!(
-                    "the column {key} twice in a USING list"
-                )));
+                return Err(SfError::new(
+                    "002025",
+                    "42S21",
+                    format!("SQL compilation error:\nduplicate column name '{key}'"),
+                ));
             }
             keys.push(key);
         }
@@ -1588,7 +1583,6 @@ mod tests {
         for (sql, want) in [
             ("select * from a join z using (nope)", "002004"),
             ("select * from a join z using (x)", "002004"),
-            ("select * from a join z using (w.id)", "002004"),
             (
                 "select * from a join z on a.x = z.y join k using (id)",
                 "002028",
@@ -1597,8 +1591,17 @@ mod tests {
                 "select id from a join z using (id) join k on a.x = k.k",
                 "002028",
             ),
+            ("select * from a q join a q using (id)", "002027"),
+            ("select * from a q join z q using (id)", "002027"),
+            // Only two written aliases are recorded.
             ("select * from a join a using (id)", "SNOWMOCK-0001"),
-            ("select * from a join z using (id, id)", "SNOWMOCK-0001"),
+            ("select * from a join z a using (id)", "SNOWMOCK-0001"),
+            (
+                "select * from (select 1 as id) q join a q using (id)",
+                "SNOWMOCK-0001",
+            ),
+            ("select * from a join z using (id, id)", "002025"),
+            ("select * from a join z using (w.nope)", "002004"),
             (
                 "select * ilike 'x' from a join z using (id)",
                 "SNOWMOCK-0001",
@@ -1624,7 +1627,17 @@ mod tests {
         ] {
             assert_eq!(code(sql), want, "{sql}");
         }
-        assert!(engine("select * from a join z using (a.id)").is_ok());
+    }
+
+    #[test]
+    fn a_qualifier_in_the_list_is_ignored() {
+        for list in ["a.id", "z.id", "nowhere.id"] {
+            assert_eq!(
+                engine(&format!("select * from a join z using ({list})")).unwrap(),
+                engine("select * from a join z using (id)").unwrap(),
+                "{list}"
+            );
+        }
     }
 
     #[test]

@@ -413,10 +413,30 @@ def test_using_and_natural_joins_merge_the_key(cur):
         ("select id from a1 full join z1 using (id) where id = 3", ["ID"], [(3,)]),
         ("select a1.*, z1.* from a1 join z1 using (id)", ["ID", "X", "ID", "Y"], [(1, 11, 1, 21)]),
         ("select * from a1 join z1 using (a1.id)", ["ID", "X", "Y"], [(1, 11, 21)]),
+        ("select * from a1 join z1 using (zz.id)", ["ID", "X", "Y"], [(1, 11, 21)]),
+        ("select * from m1 natural join k1", ["ID", "K", "X"], [(1, 2, 3)]),
+        ("select * from k1 natural join m1", ["ID", "K", "X"], [(1, 2, 3)]),
     ]:
         cur.execute(ctes + sql)
         assert ([c.name for c in cur.description], cur.fetchall()) == (names, rows), sql
-    with pytest.raises(DatabaseError) as e:
-        cur.execute(ctes + "select * from a1 join z1 using (nope)")
-    assert (e.value.errno, e.value.sqlstate) == (2004, "42601")
-    assert "Invalid identifier NOPE" in e.value.msg
+    for sql, errno, sqlstate, message in [
+        ("select * from a1 join z1 using (nope)", 2004, "42601", "Invalid identifier NOPE"),
+        ("select * from a1 join z1 using (id, id)", 2025, "42S21", "duplicate column name 'ID'"),
+        ("select * from a1 a join a1 a using (id)", 2027, "42601", "duplicate alias 'A'"),
+        (
+            "select * from a1 join z1 on a1.id = z1.id join k1 using (id)",
+            2028,
+            "42601",
+            "ambiguous column name 'ID'",
+        ),
+        (
+            "select * exclude (x) from a1 join m1 using (id)",
+            2028,
+            "42601",
+            "ambiguous column name 'X'",
+        ),
+    ]:
+        with pytest.raises(DatabaseError) as e:
+            cur.execute(ctes + sql)
+        assert (e.value.errno, e.value.sqlstate) == (errno, sqlstate), sql
+        assert message in e.value.msg, sql
