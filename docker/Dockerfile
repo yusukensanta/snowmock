@@ -27,7 +27,7 @@ ARG SNOWFLAKE_CLI_VERSION=3.36.0
 # renovate: datasource=docker depName=hashicorp/terraform
 ARG TERRAFORM_VERSION=1.17.3
 # renovate: datasource=pypi depName=mitmproxy
-ARG MITMPROXY_VERSION=12.3.1
+ARG MITMPROXY_VERSION=12.3.2
 
 # ================================================================ build
 FROM rust:${RUST_VERSION}-bookworm AS chef
