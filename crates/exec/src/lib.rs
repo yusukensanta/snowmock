@@ -26,6 +26,7 @@ mod date_part;
 mod date_trunc;
 mod decimal_step;
 mod decode;
+mod exact_statistics;
 mod guard;
 mod iff;
 mod int_args;
@@ -401,6 +402,14 @@ fn file_schema(columns: &[ColumnSpec]) -> SfResult<SchemaRef> {
     )))
 }
 
+/// How the engine's parser reads a statement.
+fn parser_config() -> SessionConfig {
+    SessionConfig::new()
+        .set_bool("datafusion.sql_parser.enable_ident_normalization", false)
+        .set_str("datafusion.sql_parser.dialect", "snowflake")
+        .set_bool("datafusion.sql_parser.parse_float_as_decimal", true)
+}
+
 /// A session that sees `tables` under their three-part names. Nothing is read
 /// here: each table reads (and prunes) its partitions when a query scans it.
 ///
@@ -417,10 +426,6 @@ fn context(
     time: &StatementTime,
 ) -> SfResult<SessionContext> {
     let start = time.start;
-    let config = SessionConfig::new()
-        .set_bool("datafusion.sql_parser.enable_ident_normalization", false)
-        .set_str("datafusion.sql_parser.dialect", "snowflake")
-        .set_bool("datafusion.sql_parser.parse_float_as_decimal", true);
     let start = temporal_conversions::timestamp_us_to_datetime(start.as_micros())
         .ok_or_else(|| SfError::internal(format!("clock time out of range: {start:?}")))?
         .and_utc();
@@ -428,7 +433,7 @@ fn context(
     // `SUBSTR` without asking the others.
     let date_part = date_part::function(&time.time_zone, time.week_start, time.week_of_year_policy);
     let state = SessionStateBuilder::new()
-        .with_config(config)
+        .with_config(parser_config())
         .with_expr_planners(vec![
             Arc::new(date_trunc::Planner::new(&time.time_zone, time.week_start)),
             Arc::new(week::Planner),
@@ -440,6 +445,7 @@ fn context(
         .with_default_features()
         .with_optimizer_rules(guard::optimizer_rules(correlated::optimizer_rules()))
         .with_physical_optimizer_rules(guard::physical_optimizer_rules())
+        .with_statistics_registry(exact_statistics::registry())
         .with_query_planner(Arc::new(ltz::ReadZulu::new(&time.time_zone)))
         .build();
     let mut ctx = SessionContext::new_with_state(state);
