@@ -25,6 +25,7 @@ mod decode;
 mod iff;
 mod int_args;
 mod literal;
+mod ltz;
 mod now;
 mod null_args;
 mod number_funcs;
@@ -46,8 +47,9 @@ mod widths;
 
 use std::sync::{Arc, Mutex, mpsc};
 
+use arrow::array::timezone::Tz;
 use arrow::array::{Array, ArrayRef, AsArray, RecordBatch, RecordBatchOptions, new_null_array};
-use arrow::compute::{CastOptions, cast_with_options, concat_batches};
+use arrow::compute::concat_batches;
 use arrow::datatypes::{
     DataType, Date32Type, Decimal128Type, Field, Float32Type, Float64Type, Int8Type, Int16Type,
     Int32Type, Int64Type, Schema, SchemaRef, Time64NanosecondType, TimeUnit,
@@ -139,7 +141,8 @@ pub struct StatementTime {
     /// The statement's start instant, from the service's clock.
     pub start: Timestamp,
     /// The session's `TIMEZONE`, a tz database name. `CURRENT_TIME` gives
-    /// the wall-clock time there.
+    /// the wall-clock time there, and casts between `TIMESTAMP_LTZ` and
+    /// zoneless types read and write wall clocks in it ([`ltz`]).
     pub time_zone: String,
     /// The session's `WEEK_START`: 0 and 1 start a week on Monday, 2 to 7 on
     /// Tuesday to Sunday. `TRUNC` and `DATE_TRUNC` to `WEEK`, `DAYOFWEEK`,
@@ -246,7 +249,7 @@ impl Engine {
         self.run(async move {
             let counter = Arc::new(ScanCounter::default());
             let ctx = context(&storage, &tables, &counter, &time)?;
-            let (schema, batches) = collect(&ctx, &sql).await?;
+            let (schema, batches) = collect(&ctx, &sql, &time.time_zone, &[]).await?;
             let mut res = result(&schema, &batches, &tables)?;
             res.scan = counter.stats();
             Ok(res)
@@ -269,7 +272,7 @@ impl Engine {
         let time = time.into();
         self.run(async move {
             let ctx = context(&storage, &tables, &Arc::new(ScanCounter::default()), &time)?;
-            let df = plan(&ctx, &sql).await?;
+            let df = plan(&ctx, &sql, &time.time_zone, &[]).await?;
             columns(df.schema().as_arrow(), &tables)
         })
     }
@@ -297,7 +300,11 @@ impl Engine {
         self.run(async move {
             let counter = Arc::new(ScanCounter::default());
             let ctx = context(&storage, &tables, &counter, &time)?;
-            let (schema, batches) = collect(&ctx, &sql).await?;
+            let written = positions
+                .iter()
+                .map(|&i| arrow_type(target[i].ty))
+                .collect::<SfResult<Vec<_>>>()?;
+            let (schema, batches) = collect(&ctx, &sql, &time.time_zone, &written).await?;
             if schema.fields().len() != positions.len() {
                 return Err(SfError::new(
                     "002020",
@@ -311,7 +318,8 @@ impl Engine {
             }
             let source = concat_batches(&schema, &batches)
                 .map_err(|e| SfError::internal(format!("concat: {e}")))?;
-            let batch = shape(&target, &positions, &source)?;
+            let zone = ltz::zone(&time.time_zone).map_err(|e| engine_error(&e))?;
+            let batch = shape(&target, &positions, &source, zone)?;
             let rows = u64::try_from(batch.num_rows()).unwrap_or(u64::MAX);
             let partitions = storage.write(&batch).await?;
             Ok(Inserted {
@@ -420,6 +428,7 @@ fn context(
             Arc::new(number_funcs::Planner::new()),
         ])
         .with_default_features()
+        .with_query_planner(Arc::new(ltz::ReadZulu::new(&time.time_zone)))
         .build();
     let mut ctx = SessionContext::new_with_state(state);
     // Column fills are planned with this state, statements with a copy.
@@ -451,6 +460,7 @@ fn context(
             timestamp_tz::function(),
         ])
         .chain(branches::functions())
+        .chain(ltz::functions(&time.time_zone))
         .chain(week::functions(
             &time.time_zone,
             time.week_start,
@@ -559,7 +569,12 @@ fn fill(ctx: &SessionContext, column: &ColumnSpec) -> Result<Option<ScalarValue>
 /// it stamps with the system clock's time. The plan gets the session's start
 /// time ([`context`]) instead, before anything folds the current-time
 /// functions (that happens when the plan is optimised, as it runs).
-async fn plan(ctx: &SessionContext, sql: &str) -> SfResult<DataFrame> {
+async fn plan(
+    ctx: &SessionContext,
+    sql: &str,
+    time_zone: &str,
+    columns: &[DataType],
+) -> SfResult<DataFrame> {
     let start = ctx
         .state_ref()
         .read()
@@ -576,12 +591,18 @@ async fn plan(ctx: &SessionContext, sql: &str) -> SfResult<DataFrame> {
         .and_then(text_lengths::with_lengths)
         .and_then(aggregates::retype)
         .and_then(plan_widths::widest)
+        .and_then(|p| ltz::rewrite(p, time_zone, columns))
         .map_err(|e| engine_error(&e))?;
     Ok(DataFrame::new(state, plan))
 }
 
-async fn collect(ctx: &SessionContext, sql: &str) -> SfResult<(SchemaRef, Vec<RecordBatch>)> {
-    let df = plan(ctx, sql).await?;
+async fn collect(
+    ctx: &SessionContext,
+    sql: &str,
+    time_zone: &str,
+    columns: &[DataType],
+) -> SfResult<(SchemaRef, Vec<RecordBatch>)> {
+    let df = plan(ctx, sql, time_zone, columns).await?;
     let schema: SchemaRef = Arc::new(df.schema().as_arrow().clone());
     let batches = df.collect().await.map_err(|e| engine_error(&e))?;
     Ok((schema, batches))
@@ -815,6 +836,7 @@ fn shape(
     target: &[ColumnSpec],
     positions: &[usize],
     source: &RecordBatch,
+    zone: Tz,
 ) -> SfResult<RecordBatch> {
     let schema = file_schema(target)?;
     let rows = source.num_rows();
@@ -823,19 +845,15 @@ fn shape(
         .iter()
         .map(|f| new_null_array(f.data_type(), rows))
         .collect();
-    let strict = CastOptions {
-        safe: false,
-        ..CastOptions::default()
-    };
     for (src_idx, &dst_idx) in positions.iter().enumerate() {
         let spec = &target[dst_idx];
         let to = schema.field(dst_idx).data_type();
         let from = source.column(src_idx);
-        let cast = cast_with_options(from, to, &strict).map_err(|_| {
+        let cast = ltz::convert(from, to, zone, false).map_err(|_| {
             // Find the first offending value for the message.
             let sample = (0..from.len())
                 .find(|&i| {
-                    from.is_valid(i) && cast_with_options(&from.slice(i, 1), to, &strict).is_err()
+                    from.is_valid(i) && ltz::convert(&from.slice(i, 1), to, zone, false).is_err()
                 })
                 .and_then(|i| {
                     arrow::util::display::ArrayFormatter::try_new(
@@ -880,6 +898,35 @@ fn shape(
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    /// Without a `TIMESTAMP_LTZ` the engine optimizes the statement as it
+    /// would alone: the functions that read text come only after that.
+    #[tokio::test]
+    async fn a_text_cast_in_a_correlated_filter_does_not_change_the_optimized_plan() {
+        let time = StatementTime::from(T0);
+        let ctx = context(
+            &PartitionStore::in_memory(),
+            &[],
+            &Arc::new(ScanCounter::default()),
+            &time,
+        )
+        .unwrap();
+        let sql = "select (select count(*) from (values ('2024-05-18')) y(s) \
+                   where y.s::date in (x.d)) from (select current_date d) x";
+        let plan = plan(&ctx, sql, "UTC", &[]).await.unwrap();
+        let plan = plan
+            .into_optimized_plan()
+            .unwrap()
+            .display_indent()
+            .to_string();
+        assert!(plan.contains("Left Join"), "{plan}");
+        assert!(
+            plan.contains("x.d = CAST(__scalar_sq_1.s AS Date32)"),
+            "{plan}"
+        );
+        assert!(!plan.contains("snowmock_zulu"), "{plan}");
+        assert!(!plan.contains("Subquery:"), "{plan}");
+    }
 
     #[test]
     fn abs_sign_ceil_floor_types_follow_snowflake() {

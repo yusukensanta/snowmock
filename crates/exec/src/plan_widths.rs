@@ -19,6 +19,7 @@
 
 use std::sync::Arc;
 
+use arrow::datatypes::DataType;
 use datafusion::common::tree_node::{Transformed, TreeNodeRecursion};
 use datafusion::common::{DFSchema, DFSchemaRef, JoinType, NullEquality};
 use datafusion::error::Result;
@@ -110,9 +111,18 @@ fn widened<'a>(
         .iter()
         .enumerate()
         .map(|(i, (qualifier, field))| {
-            let widths: Vec<_> = branches(i).into_iter().map(Width::of_field).collect();
-            // Without a common width, no branch's length or scale stands.
-            let field = widths::field_with(field, widths::widest(&widths, Rule::Union));
+            let branches = branches(i);
+            // `TIMESTAMP_LTZ` branches that record no scale have the default
+            // one. Recording it here alone would give the engine's plan of
+            // the node a schema its branches don't have.
+            let zoned = matches!(field.data_type(), DataType::Timestamp(_, Some(_)));
+            let field = if zoned && branches.iter().all(|f| !widths::recorded(f)) {
+                field.as_ref().clone()
+            } else {
+                let widths: Vec<_> = branches.into_iter().map(Width::of_field).collect();
+                // Without a common width, no branch's length or scale stands.
+                widths::field_with(field, widths::widest(&widths, Rule::Union))
+            };
             (qualifier.cloned(), Arc::new(field))
         })
         .collect();

@@ -43,6 +43,9 @@ pub(crate) enum Width {
     Time(u8),
     /// A `TIMESTAMP_LTZ` of this scale.
     Ltz(u8),
+    /// A `DATE`, which has neither, and beside a `TIMESTAMP_LTZ` takes its
+    /// scale.
+    Date,
     /// A type with neither.
     Other,
 }
@@ -76,6 +79,7 @@ impl Width {
             SfType::Binary { length } => Self::Binary(length),
             SfType::Time { scale } => Self::Time(scale),
             SfType::TimestampLtz { scale } => Self::Ltz(scale),
+            SfType::Date => Self::Date,
             _ => Self::Other,
         }
     }
@@ -118,6 +122,10 @@ pub(crate) fn widest(branches: &[Width], rule: Rule) -> Option<Width> {
             (Some(Width::Binary(a)), Width::Binary(b)) => Some(Width::Binary(a.max(b))),
             (Some(Width::Time(a)), Width::Time(b)) => Some(Width::Time(a.max(b))),
             (Some(Width::Ltz(a)), Width::Ltz(b)) => Some(Width::Ltz(a.max(b))),
+            (Some(Width::Ltz(s)), Width::Date) | (Some(Width::Date), Width::Ltz(s)) => {
+                Some(Width::Ltz(s))
+            }
+            (Some(Width::Date), Width::Date) => Some(Width::Date),
             (Some(_), _) => return None,
         };
     }
@@ -133,8 +141,15 @@ fn entry(width: Width) -> Option<(&'static str, String)> {
     match width {
         Width::Text(n) | Width::Binary(n) => Some((sized::LENGTH, n.to_string())),
         Width::Time(s) | Width::Ltz(s) => Some((now::SCALE, s.to_string())),
-        Width::Null | Width::Other => None,
+        Width::Null | Width::Date | Width::Other => None,
     }
+}
+
+/// Whether `field` records a length or a scale.
+pub(crate) fn recorded(field: &Field) -> bool {
+    [sized::LENGTH, now::SCALE]
+        .iter()
+        .any(|key| field.metadata().contains_key(key))
 }
 
 /// `metadata` without a length or scale, then with `width`'s.

@@ -11,7 +11,7 @@
 //! The source is read here, not by the engine's own cast, because that cast
 //! drops the offset. A string with an offset after a space (`+01:00`, `+0100`
 //! or `Z`) keeps it. A string without one, a date and a `TIMESTAMP_NTZ` or
-//! `TIMESTAMP_LTZ` value take the session's offset, which is UTC here. A
+//! `TIMESTAMP_LTZ` value get offset `+00:00`, not yet the session's (#221). A
 //! `TIMESTAMP_TZ` source keeps its offset and takes the new scale.
 //!
 //! The value is cut to `n` fractional digits, as for the other timestamp types

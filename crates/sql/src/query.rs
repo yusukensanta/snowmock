@@ -440,7 +440,9 @@ fn time_cast(expr: &mut Expr) {
 /// `TIMESTAMP_NTZ(9)`, a type without a scale is `(9)`), as the engine's cast
 /// to `TIMESTAMP` inside `snowmock_timestamp_scale(…, n, ltz)`, which cuts the
 /// value to `n` digits and gives the result its scale and zone: the engine
-/// does not read Snowflake's spellings and has no scale. `TIMESTAMP_TZ` is
+/// does not read Snowflake's spellings and has no scale. A cast to
+/// `TIMESTAMP_LTZ` has `snowmock_to_ltz` (or `snowmock_try_to_ltz`) inside
+/// instead, which reads the value in the session zone. `TIMESTAMP_TZ` is
 /// rewritten by [`timestamp_tz_cast`].
 ///
 /// It runs after the expression's children are visited, so the cast it adds
@@ -461,11 +463,21 @@ fn timestamp_cast(expr: &mut Expr) {
         _ => return,
     };
     let source = std::mem::replace(&mut **inner, Expr::value(sqlparser::ast::Value::Null));
-    let cast = Expr::Cast {
-        kind: kind.clone(),
-        expr: Box::new(source),
-        data_type: DataType::Timestamp(None, TimezoneInfo::None),
-        format: format.take(),
+    // A zoneless value is read as a wall clock in the session zone, which the
+    // engine's cast doesn't know, and a string's offset is lost in it.
+    let cast = if ltz && format.is_none() {
+        let function = match kind {
+            CastKind::TryCast | CastKind::SafeCast => "snowmock_try_to_ltz",
+            CastKind::Cast | CastKind::DoubleColon => "snowmock_to_ltz",
+        };
+        call(function, vec![source])
+    } else {
+        Expr::Cast {
+            kind: kind.clone(),
+            expr: Box::new(source),
+            data_type: DataType::Timestamp(None, TimezoneInfo::None),
+            format: format.take(),
+        }
     };
     *expr = call(
         "snowmock_timestamp_scale",
@@ -2386,7 +2398,7 @@ mod tests {
             "{sql}"
         );
         assert!(
-            sql.contains(r#"snowmock_timestamp_scale(TRY_CAST("A" AS TIMESTAMP), 9, true)"#),
+            sql.contains(r#"snowmock_timestamp_scale(snowmock_try_to_ltz("A"), 9, true)"#),
             "{sql}"
         );
         // TIMESTAMP_TZ goes to its own function, which reads the offset.

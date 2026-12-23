@@ -5245,6 +5245,8 @@ mod tests {
     fn casts_to_timestamps_take_the_targets_scale() {
         let svc = service();
         let token = login(&svc).session_token;
+        // The strings name no offset, so read them as UTC.
+        run(&svc, &token, "alter session set timezone = 'UTC'");
         let ns = |s: &str| {
             let secs: i128 = match s {
                 "2024-01-02 03:04:05" => 1_704_164_645,
@@ -5288,6 +5290,1123 @@ mod tests {
                 (ntz(9), false),
                 (ntz(3), true),
             ]
+        );
+    }
+
+    fn strings(svc: &Service, token: &str, sql: &str) -> Vec<Vec<Option<String>>> {
+        run(svc, token, sql)
+            .rows
+            .iter()
+            .map(|r| {
+                r.iter()
+                    .map(|v| match v {
+                        Value::Null => None,
+                        Value::Text(s) => Some(s.clone()),
+                        other => panic!("{other:?}"),
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    fn text_row(values: &[&str]) -> Vec<Vec<Option<String>>> {
+        vec![values.iter().map(|s| Some((*s).to_string())).collect()]
+    }
+
+    /// A session in `zone` with a table of every temporal kind: row 1 has
+    /// `l` at 08:30 on `d` and `n` in Tokyo, row 2 is NULLs.
+    fn temporal(zone: &str) -> (Service, String) {
+        let svc = service();
+        let token = login(&svc).session_token;
+        for sql in [
+            "create database db".to_string(),
+            "use schema db.public".to_string(),
+            format!("alter session set timezone = '{zone}'"),
+            "create table t (id int, l timestamp_ltz, n timestamp_ntz, d date, s varchar)"
+                .to_string(),
+            "insert into t values (1, '2024-05-18 08:30:00', '2024-05-18 07:00:00', \
+             '2024-05-18', 'x'), (2, null, null, null, null)"
+                .to_string(),
+        ] {
+            run(&svc, &token, &sql);
+        }
+        (svc, token)
+    }
+
+    fn rows(svc: &Service, token: &str, sql: &str) -> usize {
+        run(svc, token, sql).rows.len()
+    }
+
+    #[test]
+    fn the_text_of_a_utc_timestamp_ltz_reads_back() {
+        let (svc, token) = temporal("UTC");
+        run(
+            &svc,
+            &token,
+            "create table v (v varchar, d date, n timestamp_ntz)",
+        );
+        run(
+            &svc,
+            &token,
+            "insert into v (v) select l from t where id = 1",
+        );
+        for sql in [
+            "select v::date::varchar from v",
+            "select to_date(v)::varchar from v",
+            "select l::varchar::date::varchar from t where id = 1",
+        ] {
+            assert_eq!(
+                strings(&svc, &token, sql),
+                text_row(&["2024-05-18"]),
+                "{sql}"
+            );
+        }
+        for to in ["timestamp_ntz", "timestamp_ltz"] {
+            let sql = format!("select count(*) from v join t on v.v::{to} = t.l::{to}");
+            assert_eq!(
+                rows(&svc, &token, &format!("{sql} having count(*) = 1")),
+                1,
+                "{sql}"
+            );
+        }
+        for sql in [
+            "select 1 from v where v::date in (select d from t)",
+            "select 1 from t a where exists (select 1 from v where v.v::date = a.d)",
+            "select 1 from v where v::date = (select max(d) from t)",
+        ] {
+            assert_eq!(rows(&svc, &token, sql), 1, "{sql}");
+        }
+        // Without a `TIMESTAMP_LTZ` in the statement, implied conversions too.
+        for sql in [
+            "select 1 from v a, v b where b.v::date in (a.v)",
+            "select 1 from v a, v b where b.v::date between a.v and a.v",
+            "select 1 from v where '2024-05-18'::date in (select v from v)",
+            "select 1 from v where '2024-05-18'::date = v",
+        ] {
+            assert_eq!(rows(&svc, &token, sql), 1, "{sql}");
+        }
+        let both = "select '2024-05-18'::date u from v union all select v from v";
+        assert_eq!(rows(&svc, &token, both), 2);
+        run(
+            &svc,
+            &token,
+            "insert into v (d, n) select v, v from v where v is not null",
+        );
+        assert_eq!(
+            rows(&svc, &token, "select 1 from v where d = '2024-05-18'"),
+            1
+        );
+        // Snowflake reads no offset in a TIME.
+        let failed = failure(&svc, &token, "select v::time from v where v is not null");
+        assert_eq!(failed.0, "100108");
+        run(&svc, &token, "create table u (v varchar)");
+        run(&svc, &token, "insert into u values ('2024-05-18 Z')");
+        let failed = failure(&svc, &token, "select v::date from u");
+        assert_eq!(failed.2, "Date '2024-05-18 Z' is not recognized");
+    }
+
+    #[test]
+    fn an_integer_cast_to_timestamp_ltz_is_seconds() {
+        // Recorded on Snowflake (#294).
+        let (svc, token) = temporal("Asia/Tokyo");
+        for (sql, want) in [
+            (
+                "select 1716000000::timestamp_ltz::varchar",
+                "2024-05-18 11:40:00.000 +0900",
+            ),
+            (
+                "select id::int::timestamp_ltz::varchar from t where id = 1",
+                "1970-01-01 09:00:01.000 +0900",
+            ),
+            (
+                "select count(*)::timestamp_ltz::varchar from t",
+                "1970-01-01 09:00:02.000 +0900",
+            ),
+        ] {
+            assert_eq!(strings(&svc, &token, sql), text_row(&[want]), "{sql}");
+        }
+        run(&svc, &token, "create table z (i int, l timestamp_ltz)");
+        run(
+            &svc,
+            &token,
+            "insert into z (i, l) values (46, 5::timestamp_ltz)",
+        );
+        assert_eq!(
+            strings(&svc, &token, "select l::varchar from z"),
+            text_row(&["1970-01-01 09:00:05.000 +0900"])
+        );
+    }
+
+    #[test]
+    fn a_guard_in_a_correlated_filter_still_guards_a_conversion() {
+        for zone in ["UTC", "Asia/Tokyo"] {
+            let (svc, token) = temporal(zone);
+            for sql in [
+                "create table bad (id int, k varchar, s varchar)",
+                "insert into bad values (1, 'd', '2024-05-18'), (2, 'x', 'abc'), \
+                 (3, 'd', null), (4, 'x', 'zzz')",
+                "create table x (id int, d date, l timestamp_ltz)",
+                "insert into x values (1, '2024-05-18', '2024-05-18'), \
+                 (2, '2024-05-17', '2024-05-17'), (3, null, null)",
+            ] {
+                run(&svc, &token, sql);
+            }
+            // What the filter keeps of `bad` is only the text that parses.
+            for filter in [
+                "case when y.k = 'd' then y.s::date = x.d else false end",
+                "iff(y.k = 'd', y.s::date = x.d, false)",
+                "case when y.k = 'd' then y.s::date <= x.d else false end",
+                "case when x.id > 1 then false when y.k = 'd' then x.d = y.s::date else false end",
+                "case when y.k = 'd' then y.s = x.l else false end",
+                "y.k = 'd' and y.s::date = x.d",
+                "y.s = x.l and y.k = 'd'",
+                "iff(y.k = 'd', y.s::date, null) = x.d",
+                "case when y.k = 'd' then y.s::date end = x.d",
+            ] {
+                for (not, want) in [("", &["1"][..]), ("not", &["2", "3"][..])] {
+                    let sql = format!(
+                        "select id::varchar from x where id {not} in \
+                         (select y.id from bad y where {filter}) order by id"
+                    );
+                    let want: Vec<_> = want.iter().map(|w| vec![Some(w.to_string())]).collect();
+                    assert_eq!(strings(&svc, &token, &sql), want, "{zone}: {sql}");
+                }
+            }
+            for filter in [
+                "y.k = 'd' and y.s::date = x.d",
+                "y.s = x.l and y.k = 'd'",
+                "iff(y.k = 'd', y.s, null) = x.l",
+            ] {
+                let sql = format!(
+                    "select (select count(*) from bad y where {filter})::varchar from x order by id"
+                );
+                let want = ["1", "0", "0"].map(|w| vec![Some(w.to_string())]);
+                assert_eq!(strings(&svc, &token, &sql), want, "{zone}: {sql}");
+            }
+        }
+    }
+
+    #[test]
+    fn correlated_subqueries_over_converted_columns_run() {
+        for zone in ["UTC", "Asia/Tokyo"] {
+            let (svc, token) = temporal(zone);
+            run(
+                &svc,
+                &token,
+                "create table c (id int, l timestamp_ltz, n timestamp_ntz, d date, s varchar)",
+            );
+            run(
+                &svc,
+                &token,
+                "insert into c values (1, '2024-05-18 08:30:00', '2024-05-18 08:30:00', \
+                 '2024-05-18', '2024-05-18 08:30:00'), (2, null, null, null, null)",
+            );
+            for filter in [
+                "b.l::date = a.d",
+                "b.d = a.l::date",
+                "b.n = a.l",
+                "b.s = a.l",
+                "b.l::varchar = a.l::varchar",
+                "b.l::timestamp_ntz = a.n and b.id = a.id",
+            ] {
+                let sql = format!(
+                    "select id, (select count(*) from c b where {filter}) c from c a order by id"
+                );
+                let out = run(&svc, &token, &sql);
+                let counts: Vec<_> = out.rows.iter().map(|r| r[1].clone()).collect();
+                let want = [1, 0].map(|n| Value::Number {
+                    unscaled: n,
+                    scale: 0,
+                });
+                assert_eq!(counts, want, "{zone}: {sql}");
+                for sql in [
+                    format!("select 1 from c a where exists (select 1 from c b where {filter})"),
+                    format!(
+                        "select 1 from c a where a.id >= (select max(b.id) from c b where {filter})"
+                    ),
+                ] {
+                    assert_eq!(rows(&svc, &token, &sql), 1, "{zone}: {sql}");
+                }
+            }
+            // `DATE` against the column: the same instant only at midnight.
+            let sql = "select id, (select count(*) from c b where b.d = a.l) c from c a";
+            assert_eq!(rows(&svc, &token, sql), 2, "{zone}");
+        }
+    }
+
+    #[test]
+    fn correlated_filters_that_simplify_to_an_equality_run() {
+        for zone in ["UTC", "Asia/Tokyo"] {
+            let (svc, token) = temporal(zone);
+            for sql in [
+                "create table g0 (id int, k varchar, s varchar)",
+                "insert into g0 values (1, 'd', '2024-05-18'), (1, 'd', '2024-05-18'), \
+                 (2, 'x', '2024-05-17'), (3, 'd', null), (4, null, '2024-05-17')",
+                "create table x0 (id int, d date)",
+                "insert into x0 values (1, '2024-05-18'), (2, '2024-05-17'), (3, null)",
+                "create table g1 (id int, k varchar, s varchar, l timestamp_ltz, \
+                 n timestamp_ntz, d date)",
+                "insert into g1 select id, k, s, s::timestamp_ltz, s::timestamp_ntz, s::date \
+                 from g0",
+                "create table x1 (id int, d date, l timestamp_ltz)",
+                "insert into x1 select id, d, d::timestamp_ltz from x0",
+            ] {
+                run(&svc, &token, sql);
+            }
+            // Text without a `TIMESTAMP_LTZ`, then each pair that has one.
+            for (y, x, g, outer) in [
+                ("y.s::date", "x.d", "g0", "x0"),
+                ("y.s::date", "x.d", "g1", "x1"),
+                ("y.l::date", "x.d", "g1", "x1"),
+                ("y.s", "x.l", "g1", "x1"),
+                ("y.n", "x.l", "g1", "x1"),
+                ("y.d", "x.l", "g1", "x1"),
+            ] {
+                let eq = format!("{y} = {x}");
+                for filter in [
+                    eq.clone(),
+                    format!("{y} in ({x})"),
+                    format!("{x} in ({y})"),
+                    format!("({eq} and y.k = 'd') or ({eq} and y.k = 'x')"),
+                    format!("{eq} or {eq}"),
+                    format!("{y} >= {x} and {y} <= {x}"),
+                    format!("{y} between {x} and {x}"),
+                    format!("not ({y} <> {x})"),
+                    format!("not not ({eq})"),
+                    format!("({eq}) = true"),
+                ] {
+                    // The row with a NULL `k` passes only where `k` is not read.
+                    let two = if filter.contains("y.k") { 1 } else { 2 };
+                    let max = [Some("1"), Some(if two == 1 { "2" } else { "4" }), None];
+                    let sql = format!(
+                        "select (select count(*) from {g} y where {filter})::varchar, \
+                         (select max(y.id) from {g} y where {filter})::varchar \
+                         from {outer} x order by x.id"
+                    );
+                    let got = strings(&svc, &token, &sql);
+                    let counts: Vec<_> = got.iter().map(|r| r[0].as_deref()).collect();
+                    let maxima: Vec<_> = got.iter().map(|r| r[1].as_deref()).collect();
+                    let two = two.to_string();
+                    assert_eq!(
+                        counts,
+                        [Some("2"), Some(two.as_str()), Some("0")],
+                        "{zone}: {sql}"
+                    );
+                    assert_eq!(maxima, max, "{zone}: {sql}");
+                    for (predicate, found) in [
+                        (
+                            format!("x.id <= (select max(y.id) from {g} y where {filter})"),
+                            2,
+                        ),
+                        (
+                            format!("x.id in (select max(y.id) from {g} y where {filter})"),
+                            if two == "1" { 2 } else { 1 },
+                        ),
+                        (
+                            format!(
+                                "exists (select y.k from {g} y where {filter} \
+                                 group by y.k having count(*) > 0)"
+                            ),
+                            2,
+                        ),
+                        (
+                            format!(
+                                "(select count(*) from (select distinct y.id from {g} y \
+                                 where {filter})) > 0"
+                            ),
+                            2,
+                        ),
+                    ] {
+                        let sql = format!("select 1 from {outer} x where {predicate}");
+                        assert_eq!(rows(&svc, &token, &sql), found, "{zone}: {sql}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn subquery_predicates_compare_timestamp_ltz_as_instants() {
+        // Recorded on Snowflake (#294).
+        let svc = service();
+        let token = login(&svc).session_token;
+        run(
+            &svc,
+            &token,
+            "alter session set timezone = 'America/Havana'",
+        );
+        for (day, equal) in [("2024-11-03", false), ("2024-03-10", true)] {
+            let l = format!("(select '{day} 05:00:00 +0000'::timestamp_ltz l)");
+            let d = format!("(select '{day}'::date d)");
+            for (outer, predicate, found) in [
+                (&l, format!("l in (select d from {d})"), equal),
+                (&l, format!("l not in (select d from {d})"), !equal),
+                (&l, format!("l = any (select d from {d})"), equal),
+                (&l, format!("l <> all (select d from {d})"), !equal),
+                (&l, format!("l = (select d from {d})"), equal),
+                (&d, format!("d in (select l from {l})"), equal),
+                (&d, format!("d not in (select l from {l})"), !equal),
+                (&d, format!("d = any (select l from {l})"), equal),
+            ] {
+                let sql = format!("select 1 from {outer} a where {predicate}");
+                assert_eq!(rows(&svc, &token, &sql), usize::from(found), "{sql}");
+            }
+        }
+    }
+
+    #[test]
+    fn strings_beside_timestamp_ltz_in_conditionals_are_read_in_the_session_zone() {
+        // Recorded on Snowflake (#294).
+        let (svc, token) = temporal("Asia/Tokyo");
+        let l = "'2024-05-17 23:30:00 +0000'::timestamp_ltz";
+        let out = run(
+            &svc,
+            &token,
+            &format!(
+                "select greatest({l}, '2024-05-18 09:00:00'), \
+                 least({l}, '2024-05-18 09:00:00'), nvl2(null, {l}, '2024-05-18'), \
+                 nullif({l}, '2024-05-18'), nullif({l}, '2024-05-18 08:30:00'), \
+                 nullif('2024-05-18 08:30:00', {l}), nullif('2024-05-18', {l})"
+            ),
+        );
+        let types: Vec<_> = out.columns.iter().map(|c| c.ty).collect();
+        assert!(
+            types[..5]
+                .iter()
+                .all(|t| *t == SfType::TimestampLtz { scale: 9 }),
+            "{types:?}"
+        );
+        assert!(
+            types[5..]
+                .iter()
+                .all(|t| matches!(t, SfType::Varchar { .. })),
+            "{types:?}"
+        );
+        // 09:00, 08:30 and midnight in Tokyo.
+        let at = |micros: i128| Value::TimestampLtz(micros * 1_000);
+        assert_eq!(
+            out.rows[0],
+            [
+                at(1_715_990_400_000_000),
+                at(1_715_988_600_000_000),
+                at(1_715_958_000_000_000),
+                at(1_715_988_600_000_000),
+                Value::Null,
+                Value::Null,
+                Value::Text("2024-05-18".into()),
+            ]
+        );
+    }
+
+    /// Each row's values, `-` for NULL, in sorted order.
+    fn sorted(svc: &Service, token: &str, sql: &str) -> Vec<String> {
+        let mut rows: Vec<String> = run(svc, token, sql)
+            .rows
+            .iter()
+            .map(|r| {
+                r.iter()
+                    .map(|v| match v {
+                        Value::Null => "-".to_string(),
+                        Value::Number { unscaled, .. } => unscaled.to_string(),
+                        Value::Date(days) => format!("d{days}"),
+                        Value::Text(s) => s.clone(),
+                        other => panic!("{other:?}"),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .collect();
+        rows.sort();
+        rows
+    }
+
+    #[test]
+    fn timestamp_ltz_casts_work_inside_grouping_sets() {
+        let (svc, token) = temporal("Asia/Tokyo");
+        let day: &[&str] = &["- 1", "- 2", "d19861 1"];
+        for (sql, want) in [
+            (
+                "select l::date, count(*) from t group by rollup(l::date)",
+                day,
+            ),
+            (
+                "select l::date, count(*) from t group by cube(l::date)",
+                day,
+            ),
+            (
+                "select to_date(l), count(*) from t group by rollup(to_date(l))",
+                day,
+            ),
+            (
+                "select id, l::date, count(*) from t group by grouping sets ((id), (l::date))",
+                &["- - 1", "- d19861 1", "1 - 1", "2 - 1"],
+            ),
+            (
+                "select l::varchar, count(*) from t group by rollup(l::varchar)",
+                &["- 1", "- 2", "2024-05-18 08:30:00.000 +0900 1"],
+            ),
+            (
+                "select iff(l > n, 1, 0), count(*) from t group by rollup(iff(l > n, 1, 0))",
+                &["- 2", "0 1", "1 1"],
+            ),
+            (
+                "select l::date, grouping(l::date) from t group by rollup(l::date)",
+                &["- 0", "- 1", "d19861 0"],
+            ),
+            (
+                "select l::date, grouping(l::date) from t group by l::date",
+                &["- 0", "d19861 0"],
+            ),
+            // `GROUPING`'s argument has to stay equal to its group key, which
+            // coercion rewrites when it casts an argument of it.
+            (
+                "select l::date, round(id, 1), grouping(round(id, 1)), count(*) from t \
+                 group by rollup(l::date, round(id, 1))",
+                &[
+                    "- - 1 1",
+                    "- - 1 2",
+                    "- 2 0 1",
+                    "d19861 - 1 1",
+                    "d19861 1 0 1",
+                ],
+            ),
+            (
+                "select l::date, id + 1, grouping(id + 1), count(*) from t \
+                 group by cube(l::date, id + 1)",
+                &[
+                    "- - 1 1",
+                    "- - 1 2",
+                    "- 2 0 1",
+                    "- 3 0 1",
+                    "- 3 0 1",
+                    "d19861 - 1 1",
+                    "d19861 2 0 1",
+                ],
+            ),
+            (
+                "select d + 1, id, grouping(d + 1), l::date from t group by d + 1, id, l::date",
+                &["- 2 0 -", "d19862 1 0 d19861"],
+            ),
+            (
+                "select nullif(id, 1), grouping(nullif(id, 1)), (select max(l::date) from t) \
+                 from t group by rollup(nullif(id, 1))",
+                &["- 0 d19861", "- 1 d19861", "2 0 d19861"],
+            ),
+        ] {
+            assert_eq!(sorted(&svc, &token, sql), want, "{sql}");
+        }
+    }
+
+    #[test]
+    fn grouping_pairs_each_argument_with_the_key_it_was_written_as() {
+        // Coercion makes `1` and `'1'` the same literal.
+        let (svc, token) = temporal("UTC");
+        for (sql, want) in [
+            (
+                "select nullif(id, 1), nullif(id, '1'), grouping(nullif(id, 1)), \
+                 grouping(nullif(id, '1')), count(*) from t \
+                 group by grouping sets ((nullif(id, 1)), (nullif(id, '1')), (l::date))",
+                &[
+                    "- - 0 1 1",
+                    "- - 1 0 1",
+                    "- - 1 1 1",
+                    "- - 1 1 1",
+                    "- 2 1 0 1",
+                    "2 - 0 1 1",
+                ][..],
+            ),
+            (
+                "select nullif(id, 1), nullif(id, '1'), grouping(nullif(id, 1)), \
+                 grouping(nullif(id, '1')), count(*) from t where l::date is null or id > 0 \
+                 group by rollup(nullif(id, 1), nullif(id, '1'))",
+                &[
+                    "- - 0 0 1",
+                    "- - 0 1 1",
+                    "- - 1 1 2",
+                    "2 - 0 1 1",
+                    "2 2 0 0 1",
+                ],
+            ),
+            (
+                "select nullif(id, 1), nullif(id, '1'), \
+                 grouping(nullif(id, 1), nullif(id, '1')), count(*) from t \
+                 group by grouping sets ((nullif(id, 1)), (nullif(id, '1')), (l::date))",
+                &[
+                    "- - 1 1", "- - 2 1", "- - 3 1", "- - 3 1", "- 2 2 1", "2 - 1 1",
+                ],
+            ),
+            (
+                "select concat(s, 1), concat(s, '1'), grouping(concat(s, 1)), \
+                 grouping(concat(s, '1')), count(*) from t \
+                 group by grouping sets ((concat(s, 1)), (concat(s, '1')), (l::date))",
+                &[
+                    "- - 0 1 1",
+                    "- - 1 0 1",
+                    "- - 1 1 1",
+                    "- - 1 1 1",
+                    "- x1 1 0 1",
+                    "x1 - 0 1 1",
+                ],
+            ),
+        ] {
+            assert_eq!(sorted(&svc, &token, sql), want, "{sql}");
+        }
+        // An argument that is no key stays the engine's error.
+        let (code, _, message) = failure(
+            &svc,
+            &token,
+            "select nullif(id, 1), grouping(nullif(id, '1')) from t \
+             group by rollup(l::date, nullif(id, 1))",
+        );
+        // Drivers see this as 000013.
+        assert_eq!(code, "SNOWMOCK-0001", "{message}");
+        assert!(message.contains("not in grouping columns"), "{message}");
+    }
+
+    #[test]
+    fn to_time_reads_the_session_wall_clock() {
+        let (svc, token) = temporal("Asia/Tokyo");
+        let sql = "select to_time(l)::varchar from t where id = 1";
+        assert_eq!(strings(&svc, &token, sql), text_row(&["08:30:00"]));
+    }
+
+    #[test]
+    fn insert_values_converts_only_timestamp_ltz_cells() {
+        let (svc, token) = temporal("Asia/Tokyo");
+        run(
+            &svc,
+            &token,
+            "create table w (a varchar, l timestamp_ltz, b binary)",
+        );
+        for sql in [
+            "insert into w (b) values (x'ff'), (null)",
+            "insert into w (a) values (x'ff'), (null)",
+        ] {
+            let err = svc.execute(&token, sql).unwrap_err().error;
+            assert!(!err.code.is_empty(), "{sql}");
+        }
+        // Text cannot pass for an instant.
+        let err = svc
+            .execute(&token, "insert into w (l) values (chr(1) || 'ltz:123')")
+            .unwrap_err()
+            .error;
+        assert_eq!(err.code, "100035", "{}", err.message);
+        assert_eq!(rows(&svc, &token, "select * from w"), 0);
+    }
+
+    #[test]
+    fn unions_of_conditionals_over_timestamp_ltz_and_date_run() {
+        let (svc, token) = temporal("Asia/Tokyo");
+        for (sql, count) in [
+            (
+                "select coalesce(l, d) from t union select coalesce(l, d) from t",
+                2,
+            ),
+            ("select n from t union select iff(id = 1, l, d) from t", 3),
+            (
+                "select x, count(*) from (select coalesce(l, d) x from t union all \
+                 select coalesce(l, d) from t) group by x",
+                2,
+            ),
+            (
+                "select coalesce(l, n) from t union select coalesce(l, n) from t",
+                2,
+            ),
+        ] {
+            assert_eq!(rows(&svc, &token, sql), count, "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_union_and_a_conditional_over_timestamp_ltz_stay_timestamp_ltz() {
+        // Recorded on Snowflake (#294).
+        let (svc, token) = temporal("Asia/Tokyo");
+        let date = "'2024-05-18'::date";
+        let ltz = "'2024-05-17 23:30:00 +0000'::timestamp_ltz(3)";
+        for sql in [
+            format!(
+                "with a as (select {date} as u union all select {ltz}) \
+                 select coalesce(u, '2020-01-01'::date) from a"
+            ),
+            "select coalesce(l, d) x from t union select d from t".to_string(),
+            format!("select {ltz} union all select {date}"),
+            format!("select iff(true, {ltz}, {date})"),
+            format!("select iff(true, {date}, {ltz})"),
+        ] {
+            let out = run(&svc, &token, &sql);
+            assert!(
+                matches!(out.columns[0].ty, SfType::TimestampLtz { .. }),
+                "{sql}: {:?}",
+                out.columns[0].ty
+            );
+        }
+        for sql in [
+            format!("select {ltz} union all select {date}"),
+            format!("select {date} union all select {ltz}"),
+            format!("select iff(true, {ltz}, {date})"),
+            format!("select iff(true, {date}, {ltz})"),
+        ] {
+            let out = run(&svc, &token, &sql);
+            assert_eq!(
+                out.columns[0].ty,
+                SfType::TimestampLtz { scale: 3 },
+                "{sql}"
+            );
+        }
+        for sql in [
+            format!("select {ltz} union select {date}"),
+            format!("select {date} union select {ltz}"),
+        ] {
+            assert_eq!(rows(&svc, &token, &sql), 2, "{sql}");
+        }
+        // As columns too.
+        run(&svc, &token, "create table s (l timestamp_ltz(3), d date)");
+        run(
+            &svc,
+            &token,
+            "insert into s values ('2024-05-18 08:30:00', '2024-05-18')",
+        );
+        for sql in [
+            "select l from s union select d from s",
+            "select d from s union select l from s",
+            "select iff(true, l, d) from s union select iff(true, l, d) from s",
+        ] {
+            let out = run(&svc, &token, sql);
+            assert_eq!(
+                out.columns[0].ty,
+                SfType::TimestampLtz { scale: 3 },
+                "{sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn timestamp_ltz_and_date_compare_as_instants() {
+        // Recorded on Snowflake (#294): Havana has no midnight on 2024-03-10
+        // and two on 2024-11-03.
+        let svc = service();
+        let token = login(&svc).session_token;
+        run(
+            &svc,
+            &token,
+            "alter session set timezone = 'America/Havana'",
+        );
+        for (day, at, equal) in [
+            ("2024-11-03", "05:00:00", false),
+            ("2024-03-10", "05:00:00", true),
+        ] {
+            let l = format!("'{day} {at} +0000'::timestamp_ltz");
+            let d = format!("'{day}'::date");
+            let sql = format!(
+                "select ({l} = {d})::varchar, ({d} = {l})::varchar, ({l} < {d})::varchar, \
+                 ({l} in ({d}))::varchar, ({l} between {d} and {d})::varchar"
+            );
+            let eq = equal.to_string();
+            assert_eq!(
+                strings(&svc, &token, &sql),
+                text_row(&[&eq, &eq, "false", &eq, &eq]),
+                "{day}"
+            );
+            let join = format!("select 1 from (select {l} l) a join (select {d} d) b on a.l = b.d");
+            assert_eq!(rows(&svc, &token, &join), usize::from(equal), "{join}");
+        }
+    }
+
+    #[test]
+    fn a_date_bound_prunes_a_timestamp_ltz_column() {
+        let svc = service();
+        let token = login(&svc).session_token;
+        for sql in [
+            "create database db",
+            "use schema db.public",
+            "create table p (l timestamp_ltz)",
+            "insert into p values ('2024-05-17 12:00:00')",
+            "insert into p values ('2024-05-18 12:00:00')",
+            "insert into p values ('2024-05-19 12:00:00')",
+            "insert into p values ('2024-05-20 12:00:00')",
+        ] {
+            run(&svc, &token, sql);
+        }
+        for filter in [
+            "l >= '2024-05-18'::date and l < '2024-05-19'::date",
+            "l between '2024-05-18'::date and '2024-05-18 23:00:00'",
+        ] {
+            let out = run(&svc, &token, &format!("select * from p where {filter}"));
+            assert_eq!(out.rows.len(), 1, "{filter}");
+            assert_eq!(out.scan.unwrap().partitions_scanned, 1, "{filter}");
+        }
+    }
+
+    #[test]
+    fn nullif_over_timestamp_ltz_takes_the_first_arguments_type() {
+        // Recorded on Snowflake (#294).
+        let (svc, token) = temporal("Asia/Tokyo");
+        let out = run(
+            &svc,
+            &token,
+            "select nullif(l, d), nullif(d, l), nullif(l, n), nullif(n, l) from t where id = 1",
+        );
+        let types: Vec<_> = out.columns.iter().map(|c| c.ty).collect();
+        assert_eq!(
+            types,
+            [
+                SfType::TimestampLtz { scale: 9 },
+                SfType::Date,
+                SfType::TimestampLtz { scale: 9 },
+                SfType::TimestampNtz { scale: 9 },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_fraction_past_the_start_of_a_skipped_time_is_still_its_start() {
+        // Recorded on Snowflake (#294).
+        let svc = service();
+        let token = login(&svc).session_token;
+        for (written, want) in [
+            ("02:00:00.5", "2024-03-10 03:00:00.500 -0700"),
+            ("02:00:00.999", "2024-03-10 03:00:00.999 -0700"),
+            ("02:00:01.5", "2024-03-10 01:00:01.500 -0800"),
+        ] {
+            let sql = format!("select '2024-03-10 {written}'::timestamp_ltz::varchar");
+            assert_eq!(strings(&svc, &token, &sql), text_row(&[want]), "{written}");
+        }
+    }
+
+    #[test]
+    fn casts_from_timestamp_ltz_use_the_session_zone() {
+        // Recorded on Snowflake (#294).
+        let svc = service();
+        let token = login(&svc).session_token;
+        let ltz = "'2024-05-17 23:30:00.123456789 +0000'::timestamp_ltz";
+        let sql = format!(
+            "select {ltz}::date::varchar, cast({ltz} as time)::varchar, \
+             {ltz}::timestamp_ntz::varchar, {ltz}::varchar, cast({ltz} as string), \
+             to_date({ltz})::varchar"
+        );
+        for (zone, date, time, offset) in [
+            ("UTC", "2024-05-17", "23:30:00.123456789", "Z"),
+            ("Asia/Tokyo", "2024-05-18", "08:30:00.123456789", "+0900"),
+            (
+                "America/Los_Angeles",
+                "2024-05-17",
+                "16:30:00.123456789",
+                "-0700",
+            ),
+            ("Asia/Kolkata", "2024-05-18", "05:00:00.123456789", "+0530"),
+        ] {
+            run(
+                &svc,
+                &token,
+                &format!("alter session set timezone = '{zone}'"),
+            );
+            let text = format!("{date} {} {offset}", &time[..12]);
+            let got = strings(&svc, &token, &sql);
+            assert_eq!(got[0][0].as_deref(), Some(date), "{zone}");
+            assert_eq!(got[0][1].as_deref(), Some(time), "{zone}");
+            assert_eq!(got[0][3].as_deref(), Some(text.as_str()), "{zone}");
+            assert_eq!(got[0][4].as_deref(), Some(text.as_str()), "{zone}");
+            assert_eq!(got[0][5].as_deref(), Some(date), "{zone}");
+            let out = run(
+                &svc,
+                &token,
+                &format!("select {ltz}::date, {ltz}::time(3), {ltz}::timestamp_ntz(3)"),
+            );
+            let types: Vec<_> = out.columns.iter().map(|c| (c.ty, c.nullable)).collect();
+            assert_eq!(
+                types,
+                [
+                    (SfType::Date, false),
+                    (SfType::Time { scale: 3 }, false),
+                    (SfType::TimestampNtz { scale: 3 }, false),
+                ]
+            );
+        }
+        // The issue's example.
+        run(&svc, &token, "alter session set timezone = 'Asia/Tokyo'");
+        assert_eq!(
+            strings(
+                &svc,
+                &token,
+                "select date_trunc('day', '2024-05-17 03:00:00'::timestamp_ltz)::date::varchar"
+            ),
+            text_row(&["2024-05-17"])
+        );
+        let e = svc
+            .execute(&token, &format!("select {ltz}::varchar(10)"))
+            .unwrap_err()
+            .error;
+        assert_eq!(
+            (e.code.as_str(), e.message.as_str()),
+            (
+                "100078",
+                "String '2024-05-18 08:30:00.123 +0900' is too long and would be truncated"
+            )
+        );
+        assert_eq!(
+            strings(
+                &svc,
+                &token,
+                "select 'x' || '2024-05-17 23:30:00 +0000'::timestamp_ltz, \
+                 concat('x', '2024-05-17 23:30:00 +0000'::timestamp_ltz)"
+            ),
+            text_row(&["x2024-05-18 08:30:00.000 +0900"; 2])
+        );
+    }
+
+    #[test]
+    fn casts_to_timestamp_ltz_read_the_wall_clock_in_the_session_zone() {
+        // Recorded on Snowflake (#294).
+        let svc = service();
+        let token = login(&svc).session_token;
+        run(&svc, &token, "alter session set timezone = 'Asia/Tokyo'");
+        let midnight = "2024-05-17 00:00:00.000 +0900";
+        let half = "2024-05-17 00:30:00.000 +0900";
+        assert_eq!(
+            strings(
+                &svc,
+                &token,
+                "select '2024-05-17'::date::timestamp_ltz::varchar, \
+                 '2024-05-17'::timestamp_ltz::varchar, \
+                 '2024-05-17 00:30:00'::timestamp_ntz::timestamp_ltz::varchar, \
+                 '2024-05-17 00:30:00'::timestamp_ltz::varchar, \
+                 try_cast('2024-05-17 00:30:00' as timestamp_ltz)::varchar, \
+                 '2024-05-17 00:30:00 +0000'::timestamp_ltz::varchar, \
+                 '2024-05-17T00:30:00Z'::timestamp_ltz::varchar, \
+                 '2024-05-17 00:30:00 +01:00'::timestamp_ltz(3)::varchar"
+            ),
+            text_row(&[
+                midnight,
+                midnight,
+                half,
+                half,
+                half,
+                "2024-05-17 09:30:00.000 +0900",
+                "2024-05-17 09:30:00.000 +0900",
+                "2024-05-17 08:30:00.000 +0900",
+            ])
+        );
+        assert_eq!(
+            run(&svc, &token, "select try_cast('x' as timestamp_ltz)").rows,
+            [vec![Value::Null]]
+        );
+        // A time the clock skips or repeats: (zone, wall time, as a string,
+        // as a TIMESTAMP_NTZ).
+        for (zone, wall, string, ntz) in [
+            (
+                "America/Los_Angeles",
+                "2024-03-10 02:00:00",
+                "2024-03-10 03:00:00.000 -0700",
+                "2024-03-10 03:00:00.000 -0700",
+            ),
+            (
+                "America/Los_Angeles",
+                "2024-03-10 02:30:00",
+                "2024-03-10 01:30:00.000 -0800",
+                "2024-03-10 03:30:00.000 -0700",
+            ),
+            (
+                "America/Havana",
+                "2024-03-10 00:30:00",
+                "2024-03-09 23:30:00.000 -0500",
+                "2024-03-10 01:30:00.000 -0400",
+            ),
+            (
+                "Europe/London",
+                "2024-03-31 01:30:00",
+                "2024-03-31 02:30:00.000 +0100",
+                "2024-03-31 02:30:00.000 +0100",
+            ),
+            (
+                "Australia/Lord_Howe",
+                "2024-10-06 02:15:00",
+                "2024-10-06 02:45:00.000 +1100",
+                "2024-10-06 02:45:00.000 +1100",
+            ),
+            (
+                "America/Los_Angeles",
+                "2024-11-03 01:30:00",
+                "2024-11-03 01:30:00.000 -0700",
+                "2024-11-03 01:30:00.000 -0700",
+            ),
+        ] {
+            run(
+                &svc,
+                &token,
+                &format!("alter session set timezone = '{zone}'"),
+            );
+            let sql = format!(
+                "select '{wall}'::timestamp_ltz::varchar, \
+                 '{wall}'::timestamp_ntz::timestamp_ltz::varchar"
+            );
+            assert_eq!(
+                strings(&svc, &token, &sql),
+                text_row(&[string, ntz]),
+                "{zone} {wall}"
+            );
+        }
+    }
+
+    #[test]
+    fn timestamp_ltz_meets_zoneless_values_in_the_session_zone() {
+        // Recorded on Snowflake (#294).
+        let svc = service();
+        let token = login(&svc).session_token;
+        run(&svc, &token, "alter session set timezone = 'Asia/Tokyo'");
+        let l = "'2024-05-17 23:30:00 +0000'::timestamp_ltz";
+        let out = run(
+            &svc,
+            &token,
+            &format!(
+                "select {l} = '2024-05-18 08:30:00'::timestamp_ntz, {l} > '2024-05-18'::date, \
+                 {l} = '2024-05-18 08:30:00', {l} in ('2024-05-18 08:30:00'::timestamp_ntz), \
+                 {l} between '2024-05-18'::date and '2024-05-19'::date"
+            ),
+        );
+        assert_eq!(out.rows, [vec![Value::Boolean(true); 5]]);
+        assert_eq!(
+            strings(
+                &svc,
+                &token,
+                &format!(
+                    "select u::varchar from (select '2024-05-18'::date as u union all select {l}) \
+                     order by 1"
+                )
+            ),
+            [
+                [Some("2024-05-18 00:00:00.000 +0900".to_string())],
+                [Some("2024-05-18 08:30:00.000 +0900".to_string())]
+            ]
+        );
+        // A conditional over a DATE and a TIMESTAMP_LTZ is TIMESTAMP_LTZ.
+        let day = "2024-05-18 00:00:00.000 +0900";
+        let at = "2024-05-18 08:30:00.000 +0900";
+        let d = "'2024-05-18'::date";
+        assert_eq!(
+            strings(
+                &svc,
+                &token,
+                &format!(
+                    "select coalesce(null::timestamp_ltz, '2024-05-18'::timestamp_ntz)::varchar, \
+                     iff(true, {d}, {l})::varchar, \
+                     case when false then {d} else {l} end::varchar, \
+                     least({l}, {d})::varchar, greatest({l}, {d})::varchar, \
+                     nvl2(1, {l}, {d})::varchar, nvl(null::date, {l})::varchar"
+                )
+            ),
+            text_row(&[day, day, at, day, at, at, at])
+        );
+        let e = svc
+            .execute(&token, "select 'nope'::timestamp_ltz")
+            .unwrap_err()
+            .error;
+        assert_eq!(e.code, "100035");
+    }
+
+    #[test]
+    fn inserts_convert_between_timestamp_ltz_and_zoneless_columns() {
+        // Recorded on Snowflake (#294).
+        let svc = service();
+        let token = login(&svc).session_token;
+        status(&svc, &token, "create database d");
+        status(
+            &svc,
+            &token,
+            "create table t (k varchar, l timestamp_ltz, n timestamp_ntz, d date, w time, s varchar)",
+        );
+        run(&svc, &token, "alter session set timezone = 'Asia/Tokyo'");
+        let x = "'2024-05-17 23:30:00.123456 +0000'::timestamp_ltz";
+        run(
+            &svc,
+            &token,
+            &format!("insert into t select 'select', {x}, {x}, {x}, {x}, {x}"),
+        );
+        run(
+            &svc,
+            &token,
+            &format!("insert into t values ('values', {x}, {x}, {x}, {x}, {x})"),
+        );
+        run(
+            &svc,
+            &token,
+            "insert into t (k, l) select 'ntz', '2024-05-18'::timestamp_ntz",
+        );
+        run(
+            &svc,
+            &token,
+            "insert into t (k, l) select 'date', '2024-05-18'::date",
+        );
+        run(
+            &svc,
+            &token,
+            "insert into t (k, l) values ('string', '2024-05-18 00:00:00'), \
+             ('offset', '2024-05-18 00:00:00 +0000')",
+        );
+        // Rows of one VALUES list, both casts.
+        status(&svc, &token, "create table u (l timestamp_ltz)");
+        run(
+            &svc,
+            &token,
+            "insert into u values ('2024-05-18 08:30:00'::timestamp_ntz), \
+             ('2024-05-19 08:30:00'::timestamp_ntz)",
+        );
+        // What is stored stays: the zone changes only what reads it.
+        run(
+            &svc,
+            &token,
+            "alter session set timezone = 'America/Los_Angeles'",
+        );
+        let out = strings(
+            &svc,
+            &token,
+            "select k, l::varchar, n::varchar, d::varchar, w::varchar, s, l::date::varchar \
+             from t order by k",
+        );
+        let row = |values: [&str; 7]| {
+            values
+                .iter()
+                .map(|s| (!s.is_empty()).then(|| (*s).to_string()))
+                .collect::<Vec<_>>()
+        };
+        let ntz = "2024-05-18T08:30:00.123456";
+        let cast = |k| {
+            row([
+                k,
+                "2024-05-17 16:30:00.123 -0700",
+                ntz,
+                "2024-05-18",
+                "08:30:00.123456",
+                "2024-05-18 08:30:00.123 +0900",
+                "2024-05-17",
+            ])
+        };
+        let only_l = |k, l| row([k, l, "", "", "", "", "2024-05-17"]);
+        let tokyo_midnight = "2024-05-17 08:00:00.000 -0700";
+        assert_eq!(
+            out,
+            [
+                only_l("date", tokyo_midnight),
+                only_l("ntz", tokyo_midnight),
+                only_l("offset", "2024-05-17 17:00:00.000 -0700"),
+                cast("select"),
+                only_l("string", tokyo_midnight),
+                cast("values"),
+            ]
+        );
+        // CURRENT_TIMESTAMP keeps the session's wall clock in a zoneless column.
+        run(&svc, &token, "alter session set timezone = 'Asia/Tokyo'");
+        run(
+            &svc,
+            &token,
+            "insert into t (k, n) values ('now', current_timestamp())",
+        );
+        assert_eq!(
+            strings(
+                &svc,
+                &token,
+                "select (n = current_timestamp()::timestamp_ntz)::varchar from t where k = 'now'"
+            ),
+            text_row(&["true"])
         );
     }
 
