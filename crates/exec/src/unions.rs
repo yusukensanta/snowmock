@@ -15,6 +15,12 @@
 //!
 //! [`FlattenUnions`] gives the branches the inner union's column names first, by
 //! position, so that the copies read what the projection read.
+//!
+//! [`KeepMetadata`] is about the lengths and scales in the metadata of a union's
+//! columns, which come from all branches. The engine's `propagate_empty_relation`
+//! drops a branch without rows but not what its columns added, and the operator
+//! that runs an aggregate checks the two against each other and fails (#328).
+//! Such a branch stays: it costs nothing to run.
 
 use std::sync::Arc;
 
@@ -26,13 +32,16 @@ use datafusion::logical_expr::{Expr, LogicalPlan, Projection, Union};
 use datafusion::optimizer::optimizer::ApplyOrder;
 use datafusion::optimizer::{OptimizerConfig, OptimizerRule};
 
-/// `rules` with [`FlattenUnions`] in place of the engine's `optimize_unions`.
+/// `rules` with [`FlattenUnions`] in place of the engine's `optimize_unions`, and
+/// [`KeepMetadata`] in place of its `propagate_empty_relation`.
 pub(crate) fn optimizer_rules(
     mut rules: Vec<Arc<dyn OptimizerRule + Send + Sync>>,
 ) -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
     for rule in &mut rules {
         if rule.name() == "optimize_unions" {
             *rule = Arc::new(FlattenUnions(Arc::clone(rule)));
+        } else if rule.name() == "propagate_empty_relation" {
+            *rule = Arc::new(KeepMetadata(Arc::clone(rule)));
         }
     }
     rules
@@ -79,6 +88,54 @@ impl OptimizerRule for FlattenUnions {
         }
         self.0.rewrite(plan, config)
     }
+}
+
+/// The engine's `propagate_empty_relation`, except on unions whose columns would
+/// have other metadata without their empty branches.
+#[derive(Debug)]
+struct KeepMetadata(Arc<dyn OptimizerRule + Send + Sync>);
+
+impl OptimizerRule for KeepMetadata {
+    fn name(&self) -> &str {
+        self.0.name()
+    }
+
+    fn apply_order(&self) -> Option<ApplyOrder> {
+        self.0.apply_order()
+    }
+
+    fn rewrite(
+        &self,
+        plan: LogicalPlan,
+        config: &dyn OptimizerConfig,
+    ) -> Result<Transformed<LogicalPlan>> {
+        if let LogicalPlan::Union(union) = &plan
+            && needs_empty_branches(union)?
+        {
+            return Ok(Transformed::no(plan));
+        }
+        self.0.rewrite(plan, config)
+    }
+}
+
+/// Whether `union` has empty branches, and columns whose metadata isn't that of
+/// its other branches.
+fn needs_empty_branches(union: &Union) -> Result<bool> {
+    let filled = union.inputs.iter().filter(|branch| match branch.as_ref() {
+        LogicalPlan::EmptyRelation(empty) => empty.produce_one_row,
+        _ => true,
+    });
+    let filled: Vec<_> = filled.map(Arc::clone).collect();
+    if filled.len() == union.inputs.len() {
+        return Ok(false);
+    }
+    let without = match filled.as_slice() {
+        [] => return Ok(false),
+        [branch] => Arc::clone(branch.schema()),
+        _ => Union::try_new_with_loose_types(filled)?.schema,
+    };
+    let mut columns = union.schema.fields().iter().zip(without.fields());
+    Ok(columns.any(|(with, without)| with.metadata() != without.metadata()))
 }
 
 /// Whether the columns of `branch` have the names of `schema`'s, and no table.
@@ -283,6 +340,62 @@ mod tests {
             assert_eq!(all, ["a p", "b q", "p a", "q b", "x y"], "{second}");
             let kept = rows(&format!("{z} select a from z where b = 'a'"));
             assert_eq!(kept, ["p"], "{second}");
+        }
+    }
+
+    /// The statements of #328, and others with a branch that the condition
+    /// leaves empty and that has columns of another length or scale.
+    #[test]
+    fn a_branch_without_rows_can_have_other_lengths_and_scales() {
+        let cases: [(&str, &[&str]); 8] = [
+            (
+                "select x, count(*) from (select id, null x from s union all select id, v from s \
+                 union all select v, id from s) z where x = 5 group by x",
+                &["5 2"],
+            ),
+            (
+                "select distinct x from (select distinct v, null x from s union all \
+                 select id, id i from s union all select v, id from s) z where v <> x",
+                &["1", "2", "3"],
+            ),
+            (
+                "select x, count(*) from (select 'abc' x from s union all select 'z' from s \
+                 union all select 'yy' from s) z where x <> 'yy' group by x",
+                &["abc 4", "z 4"],
+            ),
+            (
+                "select x, max(y) from (select null x, 1 y union all select 'a', 2 union all \
+                 select 'bcd', 3 union all select 'bcd', 5) z where y > 1 group by x",
+                &["a 2", "bcd 5"],
+            ),
+            (
+                "select x::varchar, count(*) from (select '2024-05-01'::timestamp x, 1 y \
+                 union select '2024-05-02'::date, 2 union select '2024-05-03'::date, 3) z \
+                 where y > 1 group by x",
+                &["2024-05-02T00:00:00 1", "2024-05-03T00:00:00 1"],
+            ),
+            (
+                "select x, y from (select 'zz' x, 1 y union select null, 2 from s where 1 = 0 \
+                 union select 'a', 3) z",
+                &["a 3", "zz 1"],
+            ),
+            (
+                "select x, count(*) from (select null x, 1 y union all select 'a', 1) z \
+                 where y > 1 group by x",
+                &[],
+            ),
+            (
+                "select x, count(*) from (select null x, 1 y union all select 'a', 2) z \
+                 where y > 1 group by x",
+                &["a 1"],
+            ),
+        ];
+        for (query, expected) in cases {
+            assert_eq!(
+                rows(&format!("o as (select 1) {query}")),
+                expected,
+                "{query}"
+            );
         }
     }
 }

@@ -35,6 +35,7 @@ mod median;
 mod now;
 mod null_args;
 mod number_funcs;
+mod outer_refs;
 mod plan_widths;
 mod recursive_types;
 mod round_types;
@@ -2212,6 +2213,28 @@ mod tests {
             }];
             assert_eq!(res.rows, vec![six; rows], "{union}");
             assert_eq!(res.scan.partitions_scanned, scanned, "{union}");
+        }
+    }
+
+    /// A condition on a set operation prunes its branches when a subquery
+    /// reads its columns too.
+    #[test]
+    fn filters_over_a_set_operation_read_by_a_subquery_prune_its_branches() {
+        let engine = Engine::new(PartitionStore::in_memory().with_rows_per_partition(2));
+        let input = pruning_table(&engine);
+        let id = r#"SELECT "ID" FROM "DB"."S"."T""#;
+        let price = r#"SELECT "PRICE" FROM "DB"."S"."T" WHERE "ID" > 100"#;
+        for op in ["UNION ALL", "UNION", "EXCEPT"] {
+            let sql = format!(
+                r#"SELECT p."ID" FROM ({id} {op} {price}) p WHERE p."ID" = 6
+                AND EXISTS (SELECT 1 FROM "DB"."S"."T" z WHERE z."ID" = p."ID")"#
+            );
+            let res = engine.query(&sql, vec![input.clone()], T0).unwrap();
+            assert_eq!(res.rows.len(), 1, "{op}");
+            // One partition for `p` and all three for `z`: the set operation
+            // has more digits than "ID", and a condition isn't carried over to
+            // the other side of a join through a cast.
+            assert_eq!(res.scan.partitions_scanned, 4, "{op}");
         }
     }
 
