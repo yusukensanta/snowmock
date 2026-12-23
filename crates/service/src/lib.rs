@@ -5829,6 +5829,11 @@ mod tests {
              (select k, s, min(id) id from y group by k, s) y \
              where y.id = 1 and concat(y.k, y.s)::varchar <> 'dabc' and \
              iff(y.k = 'd', y.s, y.k)::date = x.d) q",
+            // Two keys share a conversion.
+            "select x.id::varchar from x, lateral (select distinct y.id from \
+             (select k, s, min(id) id from y group by k, s) y \
+             where y.id = 1 and concat(y.s, left(y.k, 0))::date = x.d and \
+             date_trunc('month', concat(y.s, left(y.k, 0))::date) = date_trunc('month', x.d)) q",
             "select x.id::varchar from x where (select count(*) from \
              (select k, s, min(id) id from y group by k, s) y \
              where y.id < 4 and right(y.k || y.s, length(y.s))::date = x.d) = 2",

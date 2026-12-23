@@ -376,6 +376,12 @@ impl ScalarUDFImpl for Key {
         &self.signature
     }
 
+    /// Not so, but it stops the engine from moving a conversion that two keys
+    /// share into a projection of its own, which could go below the filter.
+    fn short_circuits(&self) -> bool {
+        true
+    }
+
     fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
         internal_err!("return_field_from_args is used instead")
     }
