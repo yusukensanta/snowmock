@@ -30,14 +30,15 @@ use arrow::array::{
     new_null_array,
 };
 use arrow::compute::{CastOptions, cast_with_options};
-use arrow::datatypes::SchemaRef;
+use arrow::datatypes::{DataType, SchemaRef};
 use datafusion::catalog::{Session, TableProvider};
 use datafusion::common::pruning::PruningStatistics;
+use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode};
 use datafusion::common::{Column, DFSchema, ScalarValue};
 use datafusion::datasource::MemTable;
 use datafusion::error::{DataFusionError, Result as DfResult};
 use datafusion::logical_expr::utils::conjunction;
-use datafusion::logical_expr::{Expr, TableProviderFilterPushDown, TableType};
+use datafusion::logical_expr::{Expr, ExprSchemable, TableProviderFilterPushDown, TableType};
 use datafusion::physical_optimizer::pruning::PruningPredicateBuilder;
 use datafusion::physical_plan::ExecutionPlan;
 use snowmock_catalog::{ColumnStats, PartitionMeta};
@@ -112,9 +113,10 @@ impl SnowTable {
             return all;
         };
         // A filter the pruner cannot use is not an error: scan everything.
-        let Ok(expr) = DFSchema::try_from(self.schema.as_ref().clone())
-            .and_then(|df_schema| state.create_physical_expr(predicate, &df_schema))
-        else {
+        let Ok(expr) = DFSchema::try_from(self.schema.as_ref().clone()).and_then(|df_schema| {
+            let predicate = null_tests_of_columns(predicate, &df_schema)?;
+            state.create_physical_expr(predicate, &df_schema)
+        }) else {
             return all;
         };
         // `None` when the filter says nothing about any column's range.
@@ -181,6 +183,44 @@ impl SnowTable {
             &RecordBatchOptions::new().with_row_count(Some(rows)),
         )?)
     }
+}
+
+/// Whether a cast of numbers is one that set operations put above their number
+/// columns: to a type with room for every digit, or to the widest one.
+fn widens(from: &DataType, to: &DataType) -> bool {
+    let (precision, scale) = match from {
+        DataType::Int64 => (19, 0),
+        DataType::Decimal128(precision, scale) => (i16::from(*precision), i16::from(*scale)),
+        _ => return false,
+    };
+    let DataType::Decimal128(to_precision, to_scale) = to else {
+        return false;
+    };
+    let (to_precision, to_scale) = (i16::from(*to_precision), i16::from(*to_scale));
+    to_scale >= scale && (to_precision == 38 || to_precision - to_scale >= precision - scale)
+}
+
+/// `filter` with `CAST(x AS …) IS [NOT] NULL` written as a test of `x` itself
+/// where the cast [`widens`] a number. A cast is NULL exactly when its input is,
+/// but the engine's pruner takes a NULL test of a bare column only.
+fn null_tests_of_columns(filter: Expr, schema: &DFSchema) -> DfResult<Expr> {
+    let uncast = |mut tested: Box<Expr>| -> DfResult<Box<Expr>> {
+        while let Expr::Cast(cast) = tested.as_ref()
+            && widens(&cast.expr.get_type(schema)?, cast.field.data_type())
+        {
+            tested = cast.expr.clone();
+        }
+        Ok(tested)
+    };
+    filter
+        .transform_up(|e| {
+            Ok(match e {
+                Expr::IsNull(x) => Transformed::yes(Expr::IsNull(uncast(x)?)),
+                Expr::IsNotNull(x) => Transformed::yes(Expr::IsNotNull(uncast(x)?)),
+                other => Transformed::no(other),
+            })
+        })
+        .data()
 }
 
 #[async_trait::async_trait]

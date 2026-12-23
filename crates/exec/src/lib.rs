@@ -2215,6 +2215,39 @@ mod tests {
         }
     }
 
+    /// A union casts its number columns to one type, which hides neither which
+    /// partitions have NULLs nor which have only NULLs.
+    #[test]
+    fn null_tests_over_a_union_of_numbers_prune_every_branch() {
+        let engine = Engine::new(PartitionStore::in_memory().with_rows_per_partition(2));
+        let input = pruning_table(&engine);
+        let id = r#"SELECT "NAME", "ID" AS "N" FROM "DB"."S"."T""#;
+        let price = r#"SELECT "NAME", "PRICE" FROM "DB"."S"."T""#;
+        // (union, condition, rows, partitions scanned). ID has no NULL, and
+        // PRICE is NULL in the whole middle partition and nowhere else.
+        for (union, test, rows, scanned) in [
+            (format!("{id} UNION ALL {price}"), "IS NULL", 2, 1),
+            (format!("{id} UNION ALL {price}"), "IS NOT NULL", 10, 5),
+            (
+                format!("{id} UNION ALL ({price} UNION ALL {id})"),
+                "IS NULL",
+                2,
+                1,
+            ),
+            (
+                format!("{id} UNION ALL ({price} UNION ALL {id})"),
+                "IS NOT NULL",
+                16,
+                8,
+            ),
+        ] {
+            let sql = format!(r#"SELECT z."N" FROM ({union}) z WHERE z."N" {test}"#);
+            let res = engine.query(&sql, vec![input.clone()], T0).unwrap();
+            assert_eq!(res.rows.len(), rows, "{union} {test}");
+            assert_eq!(res.scan.partitions_scanned, scanned, "{union} {test}");
+        }
+    }
+
     #[test]
     fn missing_statistics_keep_the_partition() {
         let engine = Engine::new(PartitionStore::in_memory().with_rows_per_partition(2));
