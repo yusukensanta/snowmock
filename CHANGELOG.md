@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.14.2](https://github.com/yusukensanta/snowmock/compare/v0.14.1...v0.14.2) (2026-12-23)
+
+
+### Bug Fixes
+
+* **exec:** columns of nested unions are matched by position ([#327](https://github.com/yusukensanta/snowmock/issues/327)) ([523ea66](https://github.com/yusukensanta/snowmock/commit/523ea661d966ab5cd74fd926241dd480ce70470b))
+
 ## [0.14.1](https://github.com/yusukensanta/snowmock/compare/v0.14.0...v0.14.1) (2026-12-23)
 
 
