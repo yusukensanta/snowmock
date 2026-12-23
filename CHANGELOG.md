@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.13.1](https://github.com/yusukensanta/snowmock/compare/v0.13.0...v0.13.1) (2026-12-23)
+
+
+### Bug Fixes
+
+* **exec:** casts between TIMESTAMP_LTZ and zoneless types use the session time zone ([#297](https://github.com/yusukensanta/snowmock/issues/297)) ([44987a7](https://github.com/yusukensanta/snowmock/commit/44987a73ca9cf713589c0a2e62c464fa62ce2921))
+
 ## [0.13.0](https://github.com/yusukensanta/snowmock/compare/v0.12.0...v0.13.0) (2026-12-22)
 
 
