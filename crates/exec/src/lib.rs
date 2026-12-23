@@ -21,6 +21,7 @@ mod branches;
 mod cast;
 mod coerce;
 mod concat;
+mod correlated;
 mod date_part;
 mod date_trunc;
 mod decimal_step;
@@ -436,6 +437,7 @@ fn context(
             Arc::new(number_funcs::Planner::new()),
         ])
         .with_default_features()
+        .with_optimizer_rules(correlated::optimizer_rules())
         .with_query_planner(Arc::new(ltz::ReadZulu::new(&time.time_zone)))
         .build();
     let mut ctx = SessionContext::new_with_state(state);
@@ -915,18 +917,21 @@ fn shape(
 mod tests {
     use super::*;
 
-    /// Without a `TIMESTAMP_LTZ` the engine optimizes the statement as it
-    /// would alone: the functions that read text come only after that.
-    #[tokio::test]
-    async fn a_text_cast_in_a_correlated_filter_does_not_change_the_optimized_plan() {
-        let time = StatementTime::from(T0);
-        let ctx = context(
+    fn empty_context() -> SessionContext {
+        context(
             &PartitionStore::in_memory(),
             &[],
             &Arc::new(ScanCounter::default()),
-            &time,
+            &StatementTime::from(T0),
         )
-        .unwrap();
+        .unwrap()
+    }
+
+    /// The functions that read text come only after the engine has optimized
+    /// the statement, and a correlated cast is computed below the aggregate.
+    #[tokio::test]
+    async fn a_text_cast_in_a_correlated_filter_becomes_a_group_key() {
+        let ctx = empty_context();
         let sql = "select (select count(*) from (values ('2024-05-18')) y(s) \
                    where y.s::date in (x.d)) from (select current_date d) x";
         let plan = plan(&ctx, sql, "UTC", &[]).await.unwrap();
@@ -937,11 +942,68 @@ mod tests {
             .to_string();
         assert!(plan.contains("Left Join"), "{plan}");
         assert!(
-            plan.contains("x.d = CAST(__scalar_sq_1.s AS Date32)"),
+            plan.contains("snowmock_correlated_key(CAST(y.s AS Date32)) AS __snowmock_key_"),
             "{plan}"
         );
         assert!(!plan.contains("snowmock_zulu"), "{plan}");
         assert!(!plan.contains("Subquery:"), "{plan}");
+    }
+
+    /// The outer condition holds for the computed key too, and the engine may
+    /// test it there, but not in the filter that guards the conversion.
+    #[tokio::test]
+    async fn an_outer_condition_stays_above_a_computed_key() {
+        let ctx = empty_context();
+        let sql = "select x.id from (select id, d::date d from \
+                   (values (1, '2024-05-18'), (2, '2024-05-17')) v(id, d)) x where x.d >= '2024-05-01' and \
+                   (select count(*) from (values ('d', '2024-05-18'), ('x', 'abc')) y(k, s) \
+                    where y.k = 'd' and y.s::date = x.d) > 0";
+        let plan = plan(&ctx, sql, "UTC", &[]).await.unwrap();
+        let logical = plan.clone().into_optimized_plan().unwrap();
+        let logical = logical.display_indent().to_string();
+        let physical = plan.create_physical_plan().await.unwrap();
+        let physical = datafusion::physical_plan::displayable(physical.as_ref())
+            .indent(false)
+            .to_string();
+        for (plan, above, guard) in [
+            (
+                logical,
+                "Filter: __snowmock_key_",
+                "Filter: column1 = Utf8(\"d\")\n",
+            ),
+            (
+                physical,
+                "FilterExec: __snowmock_key_",
+                "FilterExec: column1@0 = d, projection",
+            ),
+        ] {
+            assert!(plan.contains(above) && plan.contains(guard), "{plan}");
+        }
+    }
+
+    /// A statement whose correlated filters are right as the engine handles
+    /// them keeps the engine's plan.
+    #[tokio::test]
+    async fn other_correlated_filters_keep_the_engine_s_plan() {
+        let y = "(values (1, '2024-05-18', cast(1.5 as decimal(4,1)))) y(id, s, m)";
+        let x = "(select cast('2024-05-18' as date) d, 1 id, cast(2.25 as decimal(6,2)) m) x";
+        for sql in [
+            format!("select (select count(*) from {y} where y.id = x.id) from {x}"),
+            format!("select (select max(y.id) from {y} where y.m = x.m) from {x}"),
+            format!("select 1 from {x} where exists (select 1 from {y} where y.s::date = x.d)"),
+            format!("select 1 from {x} where x.id in (select y.id from {y} where y.s::date = x.d)"),
+            format!("select count(*) from {y}, {x} where y.s::date = x.d"),
+        ] {
+            let ctx = empty_context();
+            let (state, plan) = plan(&ctx, &sql, "UTC", &[]).await.unwrap().into_parts();
+            let ours = state.optimize(&plan).unwrap().display_indent().to_string();
+            let ctx = empty_context();
+            let state = SessionStateBuilder::new_from_existing(ctx.state())
+                .with_optimizer_rules(datafusion::optimizer::Optimizer::new().rules)
+                .build();
+            let engine = state.optimize(&plan).unwrap().display_indent().to_string();
+            assert_eq!(ours, engine, "{sql}");
+        }
     }
 
     #[test]
@@ -3151,6 +3213,25 @@ mod tests {
             );
             let got = typed(&engine, from, &[&ltz]);
             assert_eq!(got[0].1, "3", "{ltz} {from}");
+        }
+    }
+
+    /// Snowflake rejects `TRY_CAST` of a number (recorded 2026-12-23), so it
+    /// does what it did up to v0.13.1: the number counts nanoseconds, and one
+    /// too large is NULL.
+    #[test]
+    fn try_cast_of_a_number_to_a_timestamp_counts_nanoseconds() {
+        let engine = Engine::new(PartitionStore::in_memory());
+        let huge = "cast('99999999999999999999' as decimal(38,0))";
+        for (x, epoch) in [("cast(5 as decimal(5,0))", "0"), ("5", "0"), (huge, "NULL")] {
+            for cast in [
+                format!("try_cast({x} as timestamp)"),
+                format!("snowmock_timestamp_scale(snowmock_try_to_ltz({x}), 9, true)"),
+            ] {
+                let expr = format!("extract(epoch_second from {cast})");
+                let got = typed(&engine, "", &[&expr]);
+                assert_eq!(got[0].1, epoch, "{expr}");
+            }
         }
     }
 

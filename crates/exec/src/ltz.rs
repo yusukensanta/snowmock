@@ -40,16 +40,13 @@ use datafusion::error::{DataFusionError, Result};
 use datafusion::execution::context::QueryPlanner;
 use datafusion::logical_expr::expr::{Case, Cast, ScalarFunction};
 use datafusion::logical_expr::expr_rewriter::NamePreserver;
-use datafusion::logical_expr::simplify::SimplifyContext;
-use datafusion::logical_expr::utils::{conjunction, split_conjunction_owned};
 use datafusion::logical_expr::{
-    ColumnarValue, Expr, ExprSchemable, Filter, GroupingSet, LogicalPlan, Operator, Projection,
+    ColumnarValue, Expr, ExprSchemable, GroupingSet, LogicalPlan, Operator, Projection,
     ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Subquery, Union,
     Values, Volatility, binary_expr, lit,
 };
 use datafusion::optimizer::AnalyzerRule;
 use datafusion::optimizer::analyzer::type_coercion::TypeCoercion;
-use datafusion::optimizer::simplify_expressions::ExprSimplifier;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_planner::{DefaultPhysicalPlanner, PhysicalPlanner};
 use snowmock_core::SfError;
@@ -530,12 +527,8 @@ pub(crate) fn rewrite(
         .data
         .transform_up_with_subqueries(|node| read_zulu(node, time_zone))?;
     let read = read.data.transform_up_with_subqueries(positions_as_keys)?;
-    let mut computed = 0;
-    let rewritten = read
-        .data
-        .transform_up_with_subqueries(|node| converted_below(node, &mut computed))?;
     // Coercion rebuilds a `UNION`'s columns, so give them their widths again.
-    crate::plan_widths::widest(rewritten.data)
+    crate::plan_widths::widest(read.data)
 }
 
 /// An aggregate's keys, those of a `ROLLUP`, `CUBE` or `GROUPING SETS` as they
@@ -673,82 +666,6 @@ fn read_zulu(node: LogicalPlan, time_zone: &str) -> Result<Transformed<LogicalPl
             };
             Ok(Transformed::new_transformed(e, changed))
         })
-    })
-}
-
-/// The engine turns a correlated subquery over an aggregate into a join only
-/// when its filter compares columns or casts of them, so a side of an `=` that
-/// converts the subquery's values is computed below the filter and compared as a
-/// column. The engine's simplifier runs first, so that what it can reduce to
-/// such an `=` is one. Only a whole side moves, never part of one: a `CASE`,
-/// `IFF`, `OR` or `COALESCE` still decides which rows a conversion inside it
-/// reads. The filter's conditions on the subquery alone run first, as the guards
-/// of an `AND`. `next` numbers the columns.
-fn converted_below(node: LogicalPlan, next: &mut usize) -> Result<Transformed<LogicalPlan>> {
-    let LogicalPlan::Filter(filter) = &node else {
-        return Ok(Transformed::no(node));
-    };
-    if !filter.predicate.contains_outer() || !converts(&filter.predicate)? {
-        return Ok(Transformed::no(node));
-    }
-    let context = SimplifyContext::builder()
-        .with_schema(Arc::clone(filter.input.schema()))
-        .build();
-    let predicate = ExprSimplifier::new(context).simplify(filter.predicate.clone())?;
-    let (mut outer, own): (Vec<_>, Vec<_>) = split_conjunction_owned(predicate)
-        .into_iter()
-        .partition(Expr::contains_outer);
-    let mut converted = Vec::new();
-    for conjunct in &mut outer {
-        let Expr::BinaryExpr(equals) = conjunct else {
-            continue;
-        };
-        if equals.op != Operator::Eq {
-            continue;
-        }
-        for side in [&mut equals.left, &mut equals.right] {
-            if side.contains_outer() || side.column_refs().is_empty() || !converts(side)? {
-                continue;
-            }
-            let name = format!("__snowmock_ltz_{next}");
-            *next += 1;
-            let column = Expr::Column(Column::new_unqualified(&name));
-            converted.push(std::mem::replace(side.as_mut(), column).alias(name));
-        }
-    }
-    let Some(predicate) = conjunction(outer).filter(|_| !converted.is_empty()) else {
-        return Ok(Transformed::no(node));
-    };
-    let input = match conjunction(own) {
-        Some(own) => Arc::new(LogicalPlan::Filter(Filter::try_new(
-            own,
-            Arc::clone(&filter.input),
-        )?)),
-        None => Arc::clone(&filter.input),
-    };
-    let columns: Vec<Expr> = input
-        .schema()
-        .iter()
-        .map(|(qualifier, f)| Expr::Column(Column::new(qualifier.cloned(), f.name())))
-        .collect();
-    let below = Projection::try_new(columns.iter().cloned().chain(converted).collect(), input)?;
-    let filtered = Filter::try_new(predicate, Arc::new(LogicalPlan::Projection(below)))?;
-    // The nodes above see the columns they did before.
-    Projection::try_new(columns, Arc::new(LogicalPlan::Filter(filtered)))
-        .map(|p| Transformed::yes(LogicalPlan::Projection(p)))
-}
-
-/// Whether `expr` converts to or from `TIMESTAMP_LTZ`.
-fn converts(expr: &Expr) -> Result<bool> {
-    expr.exists(|e| {
-        Ok(matches!(
-            e,
-            Expr::ScalarFunction(f)
-                if matches!(
-                    f.func.name(),
-                    "snowmock_ltz_cast" | "snowmock_to_ltz" | "snowmock_try_to_ltz" | "snowmock_zulu"
-                )
-        ))
     })
 }
 
