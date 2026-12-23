@@ -125,7 +125,7 @@ impl OptimizerRule for PushDownFilters {
             }
         }
         // The engine leaves the order alone when there is nothing to simplify.
-        let mut pushed = in_order(simplify_predicates(once.clone())?, &once);
+        let mut pushed = in_order(&simplify_predicates(once.clone())?, &once);
         let mut held = Vec::new();
         if let LogicalPlan::Join(join) = input.as_ref() {
             for condition in std::mem::take(&mut pushed) {
@@ -314,17 +314,19 @@ pub(crate) fn prunable(filter: &Expr) -> Result<Expr> {
 }
 
 /// `simplified` in the order the conditions had in `written`. One the simplifier
-/// rewrote takes the place of the first that reads the same columns, or more.
-fn in_order(mut simplified: Vec<Expr>, written: &[Expr]) -> Vec<Expr> {
-    simplified.sort_by_cached_key(|condition| {
+/// rewrote takes the place of the last it can come from: one that is gone and
+/// reads the same columns, or more.
+fn in_order(simplified: &[Expr], written: &[Expr]) -> Vec<Expr> {
+    let place = |condition: &Expr| {
         let columns = condition.column_refs();
-        let at = |found: &dyn Fn(&Expr) -> bool| written.iter().position(found);
-        at(&|w| w == condition)
-            .or_else(|| at(&|w| w.column_refs() == columns))
-            .or_else(|| at(&|w| columns.is_subset(&w.column_refs())))
+        let source = |w: &Expr| !simplified.contains(w) && columns.is_subset(&w.column_refs());
+        let same = written.iter().position(|w| w == condition);
+        same.or_else(|| written.iter().rposition(source))
             .unwrap_or(written.len())
-    });
-    simplified
+    };
+    let mut places: Vec<_> = simplified.iter().map(|c| (place(c), c.clone())).collect();
+    places.sort_by_key(|(place, _)| *place);
+    places.into_iter().map(|(_, condition)| condition).collect()
 }
 
 /// The class of a condition before it is planned. Conditions the engine has no
@@ -853,7 +855,7 @@ mod tests {
     #[test]
     #[allow(clippy::too_many_lines)] // a list of statements
     fn a_condition_that_can_fail_reads_only_the_rows_kept_before_it() {
-        let cases: [(&str, &[i128]); 41] = [
+        let cases: [(&str, &[i128]); 42] = [
             // A CTE, a derived table, two of them.
             (
                 "with c as (select id, s::date dd from y where k = 'd') select id from c where dd >= '2024-05-01'",
@@ -940,6 +942,10 @@ mod tests {
             // The engine simplifies the OR to its second side.
             (
                 "select id from y where k = 'd' and id >= 2 and (id < 1 or s::date >= '2024-05-01')",
+                &[4, 5],
+            ),
+            (
+                "select id from y where s <> '' and k = 'd' and id >= 2 and (id < 1 or s::date >= '2024-05-01')",
                 &[4, 5],
             ),
             // OR, and AND inside it.
