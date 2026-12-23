@@ -16,15 +16,17 @@
 //! [`FlattenUnions`] gives the branches the inner union's column names first, by
 //! position, so that the copies read what the projection read.
 //!
-//! [`KeepMetadata`] is about the lengths and scales in the metadata of a union's
-//! columns, which come from all branches. The engine's `propagate_empty_relation`
+//! A union's columns have the lengths and scales of all branches in their
+//! metadata. The engine's `propagate_empty_relation`
 //! drops a branch without rows but not what its columns added, and the operator
 //! that runs an aggregate checks the two against each other and fails (#328).
-//! Such a branch stays: it costs nothing to run.
+//! [`KeepMetadata`] puts a projection with the metadata over what is left.
 
 use std::sync::Arc;
 
+use arrow::datatypes::FieldRef;
 use datafusion::common::DFSchema;
+use datafusion::common::metadata::FieldMetadata;
 use datafusion::common::tree_node::Transformed;
 use datafusion::error::Result;
 use datafusion::logical_expr::expr::Alias;
@@ -90,8 +92,8 @@ impl OptimizerRule for FlattenUnions {
     }
 }
 
-/// The engine's `propagate_empty_relation`, except on unions whose columns would
-/// have other metadata without their empty branches.
+/// The engine's `propagate_empty_relation`, which keeps the metadata of a union's
+/// columns when it drops branches.
 #[derive(Debug)]
 struct KeepMetadata(Arc<dyn OptimizerRule + Send + Sync>);
 
@@ -110,32 +112,48 @@ impl OptimizerRule for KeepMetadata {
         config: &dyn OptimizerConfig,
     ) -> Result<Transformed<LogicalPlan>> {
         if let LogicalPlan::Union(union) = &plan
-            && needs_empty_branches(union)?
+            && let Some(kept) = without_empty_branches(union)?
         {
-            return Ok(Transformed::no(plan));
+            return Ok(Transformed::yes(kept));
         }
         self.0.rewrite(plan, config)
     }
 }
 
-/// Whether `union` has empty branches, and columns whose metadata isn't that of
-/// its other branches.
-fn needs_empty_branches(union: &Union) -> Result<bool> {
+/// `union` without its empty branches, under a projection that gives the columns
+/// the metadata they had. `None` if there is nothing to drop or to give back.
+fn without_empty_branches(union: &Union) -> Result<Option<LogicalPlan>> {
     let filled = union.inputs.iter().filter(|branch| match branch.as_ref() {
         LogicalPlan::EmptyRelation(empty) => empty.produce_one_row,
         _ => true,
     });
     let filled: Vec<_> = filled.map(Arc::clone).collect();
     if filled.len() == union.inputs.len() {
-        return Ok(false);
+        return Ok(None);
     }
-    let without = match filled.as_slice() {
-        [] => return Ok(false),
-        [branch] => Arc::clone(branch.schema()),
-        _ => Union::try_new_with_loose_types(filled)?.schema,
+    let rest = match filled.as_slice() {
+        [] => return Ok(None),
+        [branch] => Arc::clone(branch),
+        _ => Arc::new(LogicalPlan::Union(Union::try_new_with_loose_types(filled)?)),
     };
-    let mut columns = union.schema.fields().iter().zip(without.fields());
-    Ok(columns.any(|(with, without)| with.metadata() != without.metadata()))
+    let same = |(had, has): (&FieldRef, &FieldRef)| had.metadata() == has.metadata();
+    let has = rest.schema().fields().iter();
+    if union.schema.fields().iter().zip(has).all(same) {
+        return Ok(None);
+    }
+    let columns = rest.schema().columns().into_iter();
+    let columns = columns
+        .zip(union.schema.iter())
+        .map(|(column, (table, had))| {
+            let metadata = FieldMetadata::from(had.as_ref());
+            Expr::Column(column).alias_qualified_with_metadata(
+                table.cloned(),
+                had.name(),
+                Some(metadata),
+            )
+        });
+    let columns = columns.collect();
+    Projection::try_new(columns, rest).map(|p| Some(LogicalPlan::Projection(p)))
 }
 
 /// Whether the columns of `branch` have the names of `schema`'s, and no table.
@@ -347,7 +365,13 @@ mod tests {
     /// leaves empty and that has columns of another length or scale.
     #[test]
     fn a_branch_without_rows_can_have_other_lengths_and_scales() {
-        let cases: [(&str, &[&str]); 8] = [
+        let cases: [(&str, &[&str]); 9] = [
+            (
+                "select p.x from (select null x from s where 1 = 0 union all select id from s) p \
+                 where p.x in (select z.x from (select min(id) x from s union all \
+                 select distinct id from s where 1 = 0) z)",
+                &["1"],
+            ),
             (
                 "select x, count(*) from (select id, null x from s union all select id, v from s \
                  union all select v, id from s) z where x = 5 group by x",
