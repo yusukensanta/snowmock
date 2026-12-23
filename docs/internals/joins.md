@@ -13,7 +13,7 @@ A join with `USING` or `NATURAL` merges each key column of the two sides ([JOIN]
 - A `NATURAL` join's keys come in the left table's order. In `a JOIN b USING (id) JOIN c USING (x)` `*` gives the last join's key first: `X`, then `ID`.
 - A `NATURAL` join without a common column pairs every row of one side with every row of the other. An outer one keeps the rows of its outer side when the other side is empty.
 - A qualifier in the list is ignored, even one that names no table (`USING (zz.id)`).
-- A key that one side doesn't have fails with `002004`, one that a side has twice (`a JOIN b ON … JOIN c USING (id)`) with `002028`, and one listed twice with `002025`. `002028` also reports an unqualified key that a later table has too, and an `EXCLUDE` of a name that two tables have. Two tables with one alias fail with `002027`, also when the tables differ. A join in parentheses takes no alias (`000989`).
+- A key that one side doesn't have fails with `002004`, one that a side has twice (`a JOIN b ON … JOIN c USING (id)`) with `002028`, and one listed twice with `002025`. `002028` also reports an unqualified key that a later table has too, and an `EXCLUDE`, `REPLACE` or `RENAME` of a name that two tables have. Two tables with one alias fail with `002027`, also when the tables differ. A join in parentheses takes no alias (`000989`).
 - In `SELECT a.id … ORDER BY ABS(id)` the `id` is the output column, `a.id`, not the key. The same holds with `DISTINCT` or `GROUP BY a.id`, in `RANK() OVER (ORDER BY id)`, and for a computed output (`-y AS id`). In the SELECT list and in `WHERE`, `id` is the key even beside `-y AS id`.
 
 ## How snowmock does it
