@@ -74,6 +74,7 @@ use datafusion::execution::FunctionRegistry as _;
 use datafusion::execution::SessionStateBuilder;
 use datafusion::logical_expr::ColumnarValue;
 use datafusion::logical_expr::simplify::SimplifyContext;
+use datafusion::optimizer::OptimizerRule;
 use datafusion::optimizer::simplify_expressions::ExprSimplifier;
 use datafusion::prelude::{DataFrame, SessionConfig, SessionContext};
 use snowmock_catalog::PartitionMeta;
@@ -405,6 +406,11 @@ fn file_schema(columns: &[ColumnSpec]) -> SfResult<SchemaRef> {
     )))
 }
 
+/// The engine's logical rules, with snowmock's.
+fn optimizer_rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
+    grand_totals::optimizer_rules(unions::optimizer_rules(correlated::optimizer_rules()))
+}
+
 /// A session that sees `tables` under their three-part names. Nothing is read
 /// here: each table reads (and prunes) its partitions when a query scans it.
 ///
@@ -442,9 +448,7 @@ fn context(
             Arc::new(number_funcs::Planner::new()),
         ])
         .with_default_features()
-        .with_optimizer_rules(grand_totals::optimizer_rules(unions::optimizer_rules(
-            correlated::optimizer_rules(),
-        )))
+        .with_optimizer_rules(optimizer_rules())
         .with_statistics_registry(exact_statistics::registry())
         .with_query_planner(Arc::new(ltz::ReadZulu::new(&time.time_zone)))
         .build();

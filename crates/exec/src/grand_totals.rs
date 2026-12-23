@@ -75,9 +75,8 @@ impl OptimizerRule for KeepAboveTotals {
 /// Whether an aggregate grouped by `keys` returns a row over no input.
 fn has_grand_total(keys: &[Expr]) -> bool {
     match keys.first() {
-        None => true,
         Some(Expr::GroupingSet(GroupingSet::GroupingSets(sets))) => sets.iter().any(Vec::is_empty),
-        Some(Expr::GroupingSet(GroupingSet::Rollup(_) | GroupingSet::Cube(_))) => true,
+        None | Some(Expr::GroupingSet(GroupingSet::Rollup(_) | GroupingSet::Cube(_))) => true,
         Some(_) => false,
     }
 }
@@ -95,6 +94,8 @@ mod tests {
 
     const T: &str = "with t as (select * from (values (1, 5), (2, 6), (3, null)) t(id, v)), \
          e as (select id from t where 1 = 0)";
+
+    const NONE: [&str; 0] = [];
 
     /// The rows of `query`, sorted, as text.
     fn rows(query: &str) -> Vec<String> {
@@ -128,10 +129,7 @@ mod tests {
             "(select sum(z.id) from e z where z.id = p.x) = p.x",
             "(select min(z.id) from e z where z.id = p.x) > 0",
         ] {
-            assert!(
-                rows(&format!("{from} {condition}")).is_empty(),
-                "{condition}"
-            );
+            assert_eq!(rows(&format!("{from} {condition}")), NONE, "{condition}");
         }
         let kept = "(select count(*) from e z where z.id = p.x) = 0";
         assert_eq!(rows(&format!("{from} {kept}")), ["6"]);
@@ -159,7 +157,7 @@ mod tests {
                 "k = 'a' and (select max(id) from e) = 1",
             ] {
                 let query = format!("{from} where {never}");
-                assert!(rows(&query).is_empty(), "{query}");
+                assert_eq!(rows(&query), NONE, "{query}");
             }
             for always in ["k = 'a'", "(select max(v) from t) < 100"] {
                 let query = format!("{from} where {always}");
@@ -195,7 +193,10 @@ mod tests {
     fn a_condition_without_a_column_tests_the_total_of_grouping_sets() {
         for by in ["rollup(v)", "cube(v)", "grouping sets ((v), ())"] {
             let from = format!("select v, count(*) c from t group by {by}");
-            assert!(rows(&format!("{from} having (select max(v) from t) > 100")).is_empty());
+            assert_eq!(
+                rows(&format!("{from} having (select max(v) from t) > 100")),
+                NONE
+            );
             assert_eq!(
                 rows(&format!("{from} having (select max(v) from t) = 6")),
                 ["5 1", "6 1", "null 1", "null 3"]
