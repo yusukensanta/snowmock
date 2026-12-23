@@ -210,10 +210,11 @@ pub(crate) struct Planner {
 }
 
 impl Planner {
-    pub(crate) fn new() -> Self {
+    /// `EXTRACT` plans to `date_part`, the session's `DATE_PART`.
+    pub(crate) fn new(date_part: ScalarUDF) -> Self {
         let w = |f| Arc::new(wrap(f));
         Self {
-            date_part: w(datafusion::functions::datetime::date_part()),
+            date_part: w(Arc::new(date_part)),
             timezone: w(datafusion::functions::datetime::timezone()),
             strpos: w(datafusion::functions::unicode::strpos()),
             overlay: w(datafusion::functions::core::overlay()),

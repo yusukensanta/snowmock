@@ -132,6 +132,8 @@ fn integer_args(name: &str) -> Option<&'static [(usize, Range)]> {
     Some(match name {
         "left" | "right" => &[(1, Range::Length)],
         "chr" => &[(0, Range::Code)],
+        // `FACTORIAL(2.5)` is 3! (recorded on Snowflake 2026-12-23).
+        "factorial" => &[(0, Range::Int32)],
         "regexp_count" => &[(2, Range::Position)],
         "regexp_instr" => &[(2, Range::Position), (3, Range::Occurrence)],
         "lpad" | "rpad" => &[(1, Range::Int32)],
