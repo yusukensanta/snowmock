@@ -23,7 +23,7 @@ use sqlparser::ast::{
     BinaryOperator, ExcludeSelectItem, Expr, Function, FunctionArg, FunctionArgExpr,
     FunctionArgumentList, FunctionArguments, GroupByExpr, Ident, JoinConstraint, JoinOperator,
     ObjectName, OrderBy, Query, RenameSelectItem, Select, SelectItem,
-    SelectItemQualifiedWildcardKind, SetExpr, SetQuantifier, Statement, TableAlias,
+    SelectItemQualifiedWildcardKind, SetExpr, SetOperator, SetQuantifier, Statement, TableAlias,
     TableAliasColumnDef, TableFactor, TableWithJoins, Value, Visit, VisitMut, Visitor, VisitorMut,
     WildcardAdditionalOptions,
 };
@@ -380,6 +380,9 @@ enum Item {
 enum ReadBy {
     /// Nothing in the statement. The result's names go through [`column_name`].
     Nobody,
+    /// Only the engine, which joins the sides of an `INTERSECT` or `EXCEPT` by
+    /// name.
+    Engine,
     /// The FROM that the query, or the CTE it defines, is in: the names can be
     /// given in its alias.
     Alias,
@@ -473,7 +476,9 @@ impl Rewriter<'_> {
     /// [`column_name`] turns back in the result.
     fn hide_keys(&self, select: &mut Select, order_by: &mut OrderBy, read_by: ReadBy) {
         let items = &mut select.projection;
-        if read_by != ReadBy::Nobody && items.iter().any(|item| item_alias(item).is_none()) {
+        if matches!(read_by, ReadBy::Alias | ReadBy::Clause)
+            && items.iter().any(|item| item_alias(item).is_none())
+        {
             // The names couldn't all be given back.
             return;
         }
@@ -613,10 +618,10 @@ impl Rewriter<'_> {
                 Ok(columns.map(Rc::new))
             }
             SetExpr::SetOperation {
+                op,
                 left,
                 right,
                 set_quantifier,
-                ..
             } => {
                 let by_place = !matches!(
                     set_quantifier,
@@ -624,11 +629,16 @@ impl Rewriter<'_> {
                         | SetQuantifier::AllByName
                         | SetQuantifier::DistinctByName
                 );
+                let unread = match op {
+                    SetOperator::Union => ReadBy::Nobody,
+                    _ => ReadBy::Engine,
+                };
                 // The result has the names of the left side.
                 let (left_names, right_names) = match (by_place, order_by) {
                     (false, _) => (ReadBy::Clause, ReadBy::Clause),
-                    (true, Some(_)) => (ReadBy::Clause, ReadBy::Nobody),
-                    (true, None) => (names, ReadBy::Nobody),
+                    (true, Some(_)) => (ReadBy::Clause, unread),
+                    (true, None) if names == ReadBy::Nobody => (unread, unread),
+                    (true, None) => (names, unread),
                 };
                 let columns = self.body(left, None, left_names)?;
                 self.body(right, None, right_names)?;
@@ -766,7 +776,7 @@ impl Rewriter<'_> {
             let list = match list {
                 Some((list, options)) if merged => Some(apply(list, options)?),
                 Some((list, options)) => match apply(list, options) {
-                    Err(e) if e.code == NOT_A_COLUMN => return Err(e),
+                    Err(e) if [NOT_A_COLUMN, "002028"].contains(&&*e.code) => return Err(e),
                     applied => applied.ok(),
                 },
                 None => None,
@@ -2043,6 +2053,19 @@ mod tests {
                      $USING1.ID\u{1f}2 AS ID\u{1f}2, $USING1.Y AS Y FROM ({q}) AS $USING1) Q JOIN W ON true"
                 ),
             ),
+            // The engine compares the sides of these by name.
+            (
+                "select id, x, id as j, y from a natural join z intersect select * from a join z on a.id = z.id",
+                format!(
+                    "SELECT A.ID AS ID, X AS X, A.ID AS J, Y AS Y FROM A JOIN Z ON A.ID = Z.ID INTERSECT {q}"
+                ),
+            ),
+            (
+                "select * from a join z on a.id = z.id except select id, x, id as j, y from a natural join z",
+                format!(
+                    "{q} EXCEPT SELECT A.ID AS ID, X AS X, A.ID AS J, Y AS Y FROM A JOIN Z ON A.ID = Z.ID"
+                ),
+            ),
             // Not where no name is read.
             (
                 "select * from a join z on a.id = z.id where exists (select id from a natural join z)",
@@ -2144,6 +2167,12 @@ mod tests {
             ),
             // As over one table.
             ("select * exclude (nope) from a join z using (id)", "000904"),
+            // In a CTE of such a statement too.
+            (
+                "with r as (select * from a join z on a.id = z.id), s as (select * exclude (id) from r) \
+                 select x, y from s natural join (select 7 as o)",
+                "002028",
+            ),
             (
                 "select * from (select * exclude (nope) from (select * from a)) q natural join z",
                 "000904",

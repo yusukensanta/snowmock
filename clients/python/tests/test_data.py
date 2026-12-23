@@ -463,6 +463,19 @@ def test_using_and_natural_joins_merge_the_key(cur):
             ["ID"],
             [(3,)],
         ),
+        # Beside a wildcard that repeats a name.
+        (
+            "(select id, x, id as j, y from a1 full join z1 using (id) order by z1.id, x limit 3) "
+            "intersect select * from a1 join z1 on a1.id = z1.id order by x",
+            ["ID", "X", "J", "Y"],
+            [(1, 11, 1, 21)],
+        ),
+        (
+            "select * from a1 join z1 on a1.id = z1.id "
+            "except (select id, x, id as j, y from a1 full join z1 using (id) order by z1.id desc nulls last limit 1) order by x",
+            ["ID", "X", "ID", "Y"],
+            [(1, 11, 1, 21)],
+        ),
         # A subquery whose wildcard repeats a name.
         (
             "select * from (select * from a1 join z1 on a1.id = z1.id) q natural join (select 7 as o)",
