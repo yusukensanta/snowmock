@@ -23,6 +23,7 @@ mod correlated;
 mod date_trunc;
 mod decimal_step;
 mod decode;
+mod guard;
 mod iff;
 mod int_args;
 mod literal;
@@ -429,7 +430,8 @@ fn context(
             Arc::new(number_funcs::Planner::new()),
         ])
         .with_default_features()
-        .with_optimizer_rules(correlated::optimizer_rules())
+        .with_optimizer_rules(guard::optimizer_rules(correlated::optimizer_rules()))
+        .with_physical_optimizer_rules(guard::physical_optimizer_rules())
         .with_query_planner(Arc::new(ltz::ReadZulu::new(&time.time_zone)))
         .build();
     let mut ctx = SessionContext::new_with_state(state);
@@ -901,7 +903,7 @@ fn shape(
 mod tests {
     use super::*;
 
-    fn empty_context() -> SessionContext {
+    pub(crate) fn empty_context() -> SessionContext {
         context(
             &PartitionStore::in_memory(),
             &[],
@@ -2125,7 +2127,7 @@ mod tests {
         let engine = Engine::new(PartitionStore::in_memory().with_rows_per_partition(2));
         let input = pruning_table(&engine);
         // (filter, ids returned, partitions scanned of 3)
-        let cases: [(&str, &[i128], u64); 10] = [
+        let cases: [(&str, &[i128], u64); 13] = [
             ("TRUE", &[1, 2, 3, 4, 5, 6], 3),
             (r#""ID" >= 5"#, &[5, 6], 1),
             (r#""ID" = 3 OR "ID" = 6"#, &[3, 6], 2),
@@ -2138,6 +2140,18 @@ mod tests {
             (r#""PRICE" > 15"#, &[2, 5, 6], 2),
             // Not expressible as a range check: nothing is pruned, rows still filtered.
             (r#""ID" % 2 = 0"#, &[2, 4, 6], 3),
+            // Beside a condition that can fail (#318), before it or after it.
+            (
+                r#""ID" >= 5 AND CAST(CAST("PRICE" AS VARCHAR) AS DECIMAL(10,2)) >= 60"#,
+                &[6],
+                1,
+            ),
+            (
+                r#"CAST(CAST("PRICE" AS VARCHAR) AS DECIMAL(10,2)) >= 60 AND "ID" >= 5"#,
+                &[6],
+                1,
+            ),
+            (r#"CAST("ID" AS DECIMAL(38,0)) >= 5"#, &[5, 6], 1),
         ];
         for (filter, ids, scanned) in cases {
             let sql =
