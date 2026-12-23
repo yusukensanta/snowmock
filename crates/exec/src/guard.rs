@@ -733,10 +733,7 @@ pub(crate) fn prunable(filter: &Expr) -> Result<Expr> {
             && let [Expr::Case(case)] = f.args.as_slice()
             && let Some(tried) = &case.expr
         {
-            let tried = tried.as_ref().clone();
-            return Ok(Transformed::yes(
-                tried.transform_up(|e| Ok(in_short_lists(e)))?.data,
-            ));
+            return Ok(Transformed::yes(in_short_lists(tried.as_ref().clone())));
         }
         Ok(Transformed::no(e))
     })?;
@@ -746,18 +743,47 @@ pub(crate) fn prunable(filter: &Expr) -> Result<Expr> {
 /// The longest list that the engine's pruner reads.
 const PRUNED: usize = 20;
 
-/// An `IN` list as an `OR` of lists short enough to prune with: [`equal_to_any`]
-/// makes a long one of conditions that prune one by one.
-fn in_short_lists(expr: Expr) -> Transformed<Expr> {
-    let Expr::InList(i) = &expr else {
-        return Transformed::no(expr);
-    };
-    if i.negated || i.list.len() <= PRUNED {
-        return Transformed::no(expr);
+/// The longest list that is split: checking 10,000 values against the partitions
+/// takes longer than it is likely to save.
+const LONGEST_SPLIT: usize = 1000;
+
+/// The most casts around a column for which a list is split.
+const PRUNED_CASTS: usize = 4;
+
+/// `condition` with each long `IN` list as an `OR` of lists short enough to prune
+/// with: [`equal_to_any`] makes a long one of conditions that prune one by one.
+/// Only lists that are sides of the condition's `AND`s and `OR`s, and only those of
+/// a column or its casts: the pruner has no use for others, and a list inside the
+/// operand of another would be copied once for each part of that one.
+fn in_short_lists(condition: Expr) -> Expr {
+    match condition {
+        Expr::BinaryExpr(mut b) if matches!(b.op, Operator::And | Operator::Or) => {
+            *b.left = in_short_lists(std::mem::take(&mut *b.left));
+            *b.right = in_short_lists(std::mem::take(&mut *b.right));
+            Expr::BinaryExpr(b)
+        }
+        Expr::InList(i)
+            if !i.negated
+                && (PRUNED + 1..=LONGEST_SPLIT).contains(&i.list.len())
+                && is_cast_column(&i.expr, PRUNED_CASTS) =>
+        {
+            let lists = i.list.chunks(PRUNED);
+            let lists = lists.map(|list| i.expr.as_ref().clone().in_list(list.to_vec(), false));
+            disjunction(lists).unwrap_or_default()
+        }
+        condition => condition,
     }
-    let lists = i.list.chunks(PRUNED);
-    let lists = lists.map(|list| i.expr.as_ref().clone().in_list(list.to_vec(), false));
-    disjunction(lists).map_or_else(|| Transformed::no(expr.clone()), Transformed::yes)
+}
+
+/// Whether `expr` is a column inside at most `casts` casts.
+fn is_cast_column(expr: &Expr, casts: usize) -> bool {
+    match expr {
+        Expr::Column(_) => true,
+        Expr::Cast(Cast { expr, .. }) | Expr::TryCast(TryCast { expr, .. }) => {
+            casts > 0 && is_cast_column(expr, casts - 1)
+        }
+        _ => false,
+    }
 }
 
 /// `conditions` without the comparisons of a column that others make redundant,
@@ -2385,6 +2411,53 @@ mod tests {
         }
     }
 
+    /// A list is split only for the pruner, and not one inside another's operand.
+    #[test]
+    fn nested_long_lists_are_not_copied_to_prune_with() {
+        let schema = Schema::new(vec![arrow::datatypes::Field::new(
+            "s",
+            DataType::Utf8,
+            true,
+        )]);
+        let schema = DFSchema::try_from(schema).unwrap();
+        let nodes = |e: &Expr| {
+            let mut nodes = 0;
+            e.apply(|_| {
+                nodes += 1;
+                Ok(TreeNodeRecursion::Continue)
+            })
+            .unwrap();
+            nodes
+        };
+        let list = |of: Expr, count: i64| of.in_list((0..count).map(lit_i64).collect(), false);
+        let number = Expr::Cast(Cast::new(Box::new(logical_expr::col("s")), DataType::Int64));
+        let split = |condition: &Expr| {
+            let copy = early(condition, &schema).unwrap().unwrap();
+            (nodes(&copy), prunable(&copy).unwrap())
+        };
+        let mut nested = number.clone();
+        for level in 1..=3 {
+            nested = logical_expr::when(list(nested, 100), lit_i64(1))
+                .otherwise(lit_i64(0))
+                .unwrap();
+            let (copy, pruned) = split(&list(nested.clone(), 100));
+            assert!(
+                nodes(&pruned) <= copy,
+                "{level}: {} > {copy}",
+                nodes(&pruned)
+            );
+        }
+        // One of a cast is, into lists of 20.
+        for (count, lists) in [(20, 1), (100, 5), (1000, 50), (1001, 1)] {
+            let (_, pruned) = split(&list(number.clone(), count));
+            assert_eq!(split_binary_owned(pruned, Operator::Or).len(), lists);
+        }
+    }
+
+    fn lit_i64(value: i64) -> Expr {
+        Expr::Literal(ScalarValue::Int64(Some(value)), None)
+    }
+
     /// The statement for `condition` on `y` above a join that can fail in its `ON`.
     fn joined(condition: &str) -> String {
         format!(
@@ -2450,6 +2523,23 @@ mod tests {
             let sql = format!("with {Y} select y.id from y join x on y.r = x.id where {condition}");
             let plan = physical(&sql, true).await;
             assert_eq!(plan.matches(COPY).count(), copies, "{condition}: {plan}");
+        }
+    }
+
+    /// Rows are looked up in one set of all values, below the join and above it.
+    #[tokio::test]
+    async fn a_long_list_is_one_set_to_look_up() {
+        let sides = (1..=60).map(|n| format!("y.n::int = {n}"));
+        for condition in [
+            format!("y.n::int in ({})", long_list(10_000)),
+            sides.collect::<Vec<_>>().join(" or "),
+        ] {
+            let sql =
+                format!("with {Y} select y.id from y join x on y.r = x.id where ({condition})");
+            let plan = physical(&sql, true).await;
+            let filters = plan.lines().filter(|l| l.contains("FilterExec"));
+            let filters = filters.map(|l| (l.matches(" IN ").count(), l.matches("(SET)").count()));
+            assert_eq!(filters.collect::<Vec<_>>(), [(1, 1), (1, 1)]);
         }
     }
 

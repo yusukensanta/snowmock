@@ -2207,11 +2207,26 @@ mod tests {
     fn conditions_above_a_join_prune_partitions() {
         let engine = Engine::new(PartitionStore::in_memory().with_rows_per_partition(2));
         let input = pruning_table(&engine);
+        // 5 and 6 are ids, 50 is a price.
+        let numbers = |count: usize| {
+            let numbers = [5, 6].into_iter().chain(50..).take(count);
+            numbers
+                .map(|n| n.to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
         let sides: Vec<String> = (50..95)
             .map(|price| format!(r#"CAST(T."PRICE" AS DECIMAL(4,0)) = {price}"#))
             .collect();
         for (filter, scanned) in [
             (sides.join(" OR ").as_str(), 1),
+            // The engine prunes with a list of a column up to 20 values.
+            (format!(r#"T."ID" IN ({})"#, numbers(20)).as_str(), 1),
+            (format!(r#"T."ID" IN ({})"#, numbers(45)).as_str(), 3),
+            (
+                format!(r#"CAST(T."PRICE" AS DECIMAL(4,0)) IN ({})"#, numbers(45)).as_str(),
+                1,
+            ),
             (r#"-CAST(T."PRICE" AS DECIMAL(4,0)) <= -40"#, 1),
             (r#"CAST(T."PRICE" AS DECIMAL(4,0)) >= 40"#, 1),
             (
