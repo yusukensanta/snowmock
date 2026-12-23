@@ -1,7 +1,10 @@
-//! `DAYOFWEEK`, `WEEK`/`WEEKOFYEAR`, `YEAROFWEEK` and their ISO forms, over a
-//! `DATE`, `TIMESTAMP_NTZ` or `TIMESTAMP_LTZ` (by its date in the session
-//! zone). Recorded on Snowflake 2026-12-23 for `WEEK_START` 0 to 7 with
-//! `WEEK_OF_YEAR_POLICY` 0 and 1 (#255):
+//! The fields read off a date, time or timestamp: the functions `YEAR`,
+//! `QUARTER`, `MONTH`, `DAY`/`DAYOFMONTH`, `DAYOFYEAR`, `HOUR`, `MINUTE`,
+//! `SECOND`, `DAYOFWEEK`, `WEEK`/`WEEKOFYEAR`, `YEAROFWEEK` and their ISO
+//! forms, and the reading [`crate::date_part`] shares with them. A
+//! `TIMESTAMP_NTZ` is read as it is and a `TIMESTAMP_LTZ` by its wall clock in
+//! the session zone. Recorded on Snowflake 2026-12-23 (#255, #293) for
+//! `WEEK_START` 0 to 7 with `WEEK_OF_YEAR_POLICY` 0 and 1:
 //!
 //! - A week starts on the day `WEEK_START` names (1 Monday to 7 Sunday); 0,
 //!   the default, starts it on Monday.
@@ -13,9 +16,10 @@
 //!   year and week 1 is the one holding January 1, so `WEEK` reaches 54.
 //! - The `ISO` forms are those with Monday weeks and policy 0, whatever the
 //!   session says.
-//! - The results are `NUMBER(2,0)`, and `NUMBER(4,0)` for the year. An
-//!   untyped `NULL` gives a `NULL` `VARCHAR`; a `TIME` fails with `001008`
-//!   and any other type with `002016`, both compile errors.
+//! - The results are `NUMBER(2,0)`, and `NUMBER(4,0)` for a year and the day
+//!   of the year. An untyped `NULL` gives a `NULL` `VARCHAR`. A field the
+//!   value doesn't have (the hour of a `DATE`, the year of a `TIME`) fails
+//!   with `001008` and any other type with `002016`, both compile errors.
 //! - Snowflake has no `DAYOFWEEK_ISO` or `WEEK_ISO` function: those are part
 //!   names of `DATE_PART` only.
 
@@ -23,7 +27,9 @@ use std::sync::Arc;
 
 use arrow::array::timezone::Tz;
 use arrow::array::{Array, ArrayRef, AsArray, Decimal128Array};
-use arrow::datatypes::{DataType, Date32Type, Field, FieldRef, TimeUnit, TimestampNanosecondType};
+use arrow::datatypes::{
+    DataType, Date32Type, Field, FieldRef, Time64NanosecondType, TimeUnit, TimestampNanosecondType,
+};
 use datafusion::common::{DFSchema, ScalarValue, internal_err};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawScalarExpr};
@@ -33,20 +39,85 @@ use datafusion::logical_expr::{
 };
 use snowmock_core::SfError;
 
+use crate::StatementTime;
 use crate::date_trunc::{Part, civil_from_days, cut_day, days_from_civil, local};
 
-const DAY: i64 = 86_400_000_000_000;
+const DAY: i128 = 86_400_000_000_000;
+const SECOND: i128 = 1_000_000_000;
 
-/// What a function reads off a date.
+/// A field of a date, time or timestamp.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum Measure {
+pub(crate) enum Measure {
+    Year,
+    Quarter,
+    Month,
+    Day,
+    DayOfYear,
     DayOfWeek,
     Week,
     YearOfWeek,
+    Hour,
+    Minute,
+    Second,
+    /// The fraction of the second, in nanoseconds.
+    Nanosecond,
+    EpochSecond,
+    EpochMillisecond,
+    EpochMicrosecond,
+    EpochNanosecond,
+    TimezoneHour,
+    TimezoneMinute,
+}
+
+impl Measure {
+    /// The digits of the `NUMBER(p,0)` that holds it.
+    pub(crate) fn precision(self) -> u8 {
+        match self {
+            Self::Year | Self::YearOfWeek | Self::DayOfYear => 4,
+            Self::Nanosecond | Self::TimezoneHour | Self::TimezoneMinute => 9,
+            Self::EpochSecond => 18,
+            Self::EpochMillisecond | Self::EpochMicrosecond | Self::EpochNanosecond => 38,
+            _ => 2,
+        }
+    }
+
+    /// Whether a value of type `ty` has this field.
+    pub(crate) fn is_of(self, ty: &DataType) -> bool {
+        let clock = matches!(
+            self,
+            Self::Hour | Self::Minute | Self::Second | Self::Nanosecond
+        );
+        match ty {
+            DataType::Date32 => {
+                self == Self::EpochSecond
+                    || !(clock
+                        || matches!(
+                            self,
+                            Self::EpochMillisecond
+                                | Self::EpochMicrosecond
+                                | Self::EpochNanosecond
+                                | Self::TimezoneHour
+                                | Self::TimezoneMinute
+                        ))
+            }
+            DataType::Time64(TimeUnit::Nanosecond) => clock,
+            DataType::Timestamp(TimeUnit::Nanosecond, _) => true,
+            _ => false,
+        }
+    }
 }
 
 /// Each function's name, what it reads and whether it is an ISO form.
-const FUNCTIONS: [(&str, Measure, bool); 7] = [
+const FUNCTIONS: [(&str, Measure, bool); 16] = [
+    ("year", Measure::Year, false),
+    ("quarter", Measure::Quarter, false),
+    ("month", Measure::Month, false),
+    ("day", Measure::Day, false),
+    ("dayofmonth", Measure::Day, false),
+    ("dayofyear", Measure::DayOfYear, false),
+    ("hour", Measure::Hour, false),
+    ("minute", Measure::Minute, false),
+    ("second", Measure::Second, false),
     ("dayofweek", Measure::DayOfWeek, false),
     ("week", Measure::Week, false),
     ("weekofyear", Measure::Week, false),
@@ -58,20 +129,20 @@ const FUNCTIONS: [(&str, Measure, bool); 7] = [
 
 /// The session's `WEEK_START` and `WEEK_OF_YEAR_POLICY`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct Calendar {
-    week_start: u8,
-    policy: u8,
+pub(crate) struct Calendar {
+    pub(crate) week_start: u8,
+    pub(crate) policy: u8,
 }
 
 /// What the ISO forms use whatever the session says.
-const ISO: Calendar = Calendar {
+pub(crate) const ISO: Calendar = Calendar {
     week_start: 1,
     policy: 0,
 };
 
 impl Calendar {
-    /// `measure` of a day since the epoch.
-    fn read(self, days: i64, measure: Measure) -> i64 {
+    /// `measure`, one of the week fields, of a day since the epoch.
+    fn of_week(self, days: i64, measure: Measure) -> i64 {
         // 0 is Monday: 1970-01-01 was a Thursday.
         let weekday = (days + 3).rem_euclid(7);
         let first = cut_day(days, Part::Week, self.week_start);
@@ -95,6 +166,95 @@ impl Calendar {
             (days - cut_day(new_year, Part::Week, self.week_start)) / 7 + 1
         }
     }
+
+    /// `measure` of a value whose wall clock is `wall` and whose instant is
+    /// `instant`, both in nanoseconds since the epoch.
+    fn read(self, measure: Measure, wall: i128, instant: i128) -> Option<i128> {
+        let of_day = wall.rem_euclid(DAY);
+        let offset = (wall - instant) / SECOND;
+        Some(match measure {
+            Measure::Hour => of_day / (3_600 * SECOND),
+            Measure::Minute => of_day / (60 * SECOND) % 60,
+            Measure::Second => of_day / SECOND % 60,
+            Measure::Nanosecond => of_day % SECOND,
+            // The epoch counts from the instant, rounding toward the past.
+            Measure::EpochSecond => instant.div_euclid(SECOND),
+            Measure::EpochMillisecond => instant.div_euclid(1_000_000),
+            Measure::EpochMicrosecond => instant.div_euclid(1_000),
+            Measure::EpochNanosecond => instant,
+            // Both carry the offset's sign.
+            Measure::TimezoneHour => offset / 3_600,
+            Measure::TimezoneMinute => offset % 3_600 / 60,
+            _ => {
+                let days = i64::try_from(wall.div_euclid(DAY)).ok()?;
+                let (year, month, day) = civil_from_days(days);
+                i128::from(match measure {
+                    Measure::Year => year,
+                    Measure::Quarter => (month - 1) / 3 + 1,
+                    Measure::Month => month,
+                    Measure::Day => day,
+                    Measure::DayOfYear => days - days_from_civil(year, 1, 1) + 1,
+                    _ => self.of_week(days, measure),
+                })
+            }
+        })
+    }
+
+    /// `measure` of each value of `array`, a `DATE`, `TIME` or timestamp that
+    /// has it ([`Measure::is_of`]).
+    pub(crate) fn read_array(
+        self,
+        measure: Measure,
+        array: &dyn Array,
+        time_zone: &str,
+    ) -> Result<ArrayRef> {
+        let read = |wall: i128, instant: i128| {
+            self.read(measure, wall, instant)
+                .ok_or_else(|| DataFusionError::Internal(format!("{measure:?} of {wall}")))
+        };
+        let out: Decimal128Array = match array.data_type() {
+            DataType::Date32 => array.as_primitive::<Date32Type>().try_unary(|v| {
+                let at = i128::from(v) * DAY;
+                read(at, at)
+            })?,
+            DataType::Time64(TimeUnit::Nanosecond) => array
+                .as_primitive::<Time64NanosecondType>()
+                .try_unary(|v| read(i128::from(v), i128::from(v)))?,
+            DataType::Timestamp(TimeUnit::Nanosecond, zone) => {
+                let tz: Option<Tz> = zone
+                    .as_ref()
+                    .map(|_| {
+                        time_zone
+                            .parse()
+                            .map_err(|e| DataFusionError::Internal(format!("{e}")))
+                    })
+                    .transpose()?;
+                array
+                    .as_primitive::<TimestampNanosecondType>()
+                    .try_unary(|v| {
+                        let wall = local(v, tz.as_ref()).ok_or_else(|| {
+                            DataFusionError::Internal(format!("no local time for {v}"))
+                        })?;
+                        read(wall, i128::from(v))
+                    })?
+            }
+            other => return internal_err!("{measure:?} of a {other}"),
+        };
+        Ok(Arc::new(
+            out.with_precision_and_scale(measure.precision(), 0)?,
+        ))
+    }
+}
+
+/// `function` asked for a field its argument doesn't have.
+pub(crate) fn part_error(function: &str, part: &str) -> DataFusionError {
+    sf(SfError::new(
+        "001008",
+        "22023",
+        format!(
+            "SQL compilation error: invalid value [{part}] for parameter '{function} date/time part'"
+        ),
+    ))
 }
 
 /// An [`SfError`] as the engine carries it to the client.
@@ -142,7 +302,7 @@ pub(crate) fn type_error(function: &str, value: &Expr, schema: &DFSchema) -> Dat
     }
 }
 
-/// Checks the arguments of the week functions when the call is planned.
+/// Checks the arguments of these functions when the call is planned.
 #[derive(Debug)]
 pub(crate) struct Planner;
 
@@ -152,24 +312,17 @@ impl ExprPlanner for Planner {
         expr: RawScalarExpr,
         schema: &DFSchema,
     ) -> Result<PlannerResult<RawScalarExpr>> {
-        if !FUNCTIONS.iter().any(|f| f.0 == expr.func.name()) {
+        let Some(&(_, measure, _)) = FUNCTIONS.iter().find(|f| f.0 == expr.func.name()) else {
             return Ok(PlannerResult::Original(expr));
-        }
+        };
         let function = expr.func.name().to_ascii_uppercase();
         let [value] = expr.args.as_slice() else {
             return Err(arity_error(&function, 1, expr.args.len()));
         };
         match value.get_type(schema)? {
-            DataType::Null | DataType::Date32 | DataType::Timestamp(TimeUnit::Nanosecond, _) => {
-                Ok(PlannerResult::Original(expr))
-            }
-            DataType::Time64(_) => Err(sf(SfError::new(
-                "001008",
-                "22023",
-                format!(
-                    "SQL compilation error: invalid value [{function}] for parameter '{function} date/time part'"
-                ),
-            ))),
+            DataType::Null => Ok(PlannerResult::Original(expr)),
+            ty if measure.is_of(&ty) => Ok(PlannerResult::Original(expr)),
+            DataType::Date32 | DataType::Time64(_) => Err(part_error(&function, &function)),
             // `EXTRACT` is what Snowflake's message names.
             _ => Err(type_error("EXTRACT", value, schema)),
         }
@@ -178,30 +331,33 @@ impl ExprPlanner for Planner {
 
 /// The functions to register in an engine session whose zone is `time_zone`
 /// and whose week parameters are `week_start` and `policy`.
-pub(crate) fn functions(time_zone: &str, week_start: u8, policy: u8) -> Vec<ScalarUDF> {
+pub(crate) fn functions(time: &StatementTime) -> Vec<ScalarUDF> {
     FUNCTIONS
         .into_iter()
         .map(|(name, measure, iso)| {
-            ScalarUDF::from(WeekFunction {
+            ScalarUDF::from(FieldFunction {
                 name,
                 measure,
                 calendar: if iso {
                     ISO
                 } else {
-                    Calendar { week_start, policy }
+                    Calendar {
+                        week_start: time.week_start,
+                        policy: time.week_of_year_policy,
+                    }
                 },
                 signature: Signature::one_of(
                     vec![TypeSignature::Nullary, TypeSignature::VariadicAny],
                     Volatility::Immutable,
                 ),
-                time_zone: time_zone.to_string(),
+                time_zone: time.time_zone.clone(),
             })
         })
         .collect()
 }
 
 #[derive(Debug, PartialEq, Eq, Hash)]
-struct WeekFunction {
+struct FieldFunction {
     name: &'static str,
     measure: Measure,
     calendar: Calendar,
@@ -209,17 +365,7 @@ struct WeekFunction {
     time_zone: String,
 }
 
-impl WeekFunction {
-    fn precision(&self) -> u8 {
-        if self.measure == Measure::YearOfWeek {
-            4
-        } else {
-            2
-        }
-    }
-}
-
-impl ScalarUDFImpl for WeekFunction {
+impl ScalarUDFImpl for FieldFunction {
     fn name(&self) -> &'static str {
         self.name
     }
@@ -239,7 +385,7 @@ impl ScalarUDFImpl for WeekFunction {
         let (ty, nullable) = match input.data_type() {
             DataType::Null => (DataType::Utf8, true),
             _ => (
-                DataType::Decimal128(self.precision(), 0),
+                DataType::Decimal128(self.measure.precision(), 0),
                 input.is_nullable(),
             ),
         };
@@ -254,34 +400,9 @@ impl ScalarUDFImpl for WeekFunction {
             return Ok(ColumnarValue::Scalar(ScalarValue::Utf8(None)));
         }
         let array = value.to_array(args.number_rows)?;
-        let read = |days: i64| i128::from(self.calendar.read(days, self.measure));
-        let out: Decimal128Array = match array.data_type() {
-            DataType::Date32 => array
-                .as_primitive::<Date32Type>()
-                .unary(|v| read(i64::from(v))),
-            DataType::Timestamp(TimeUnit::Nanosecond, zone) => {
-                let tz: Option<Tz> = zone
-                    .as_ref()
-                    .map(|_| {
-                        self.time_zone
-                            .parse()
-                            .map_err(|e| DataFusionError::Internal(format!("{e}")))
-                    })
-                    .transpose()?;
-                array
-                    .as_primitive::<TimestampNanosecondType>()
-                    .try_unary(|v| {
-                        let wall = local(v, tz.as_ref()).ok_or_else(|| {
-                            DataFusionError::Internal(format!("no local time for {v}"))
-                        })?;
-                        let day = i64::try_from(wall.div_euclid(i128::from(DAY)))
-                            .map_err(|e| DataFusionError::Internal(format!("day of {v}: {e}")))?;
-                        Ok::<_, DataFusionError>(read(day))
-                    })?
-            }
-            other => return internal_err!("{} takes a date or timestamp, not {other}", self.name),
-        };
-        let out: ArrayRef = Arc::new(out.with_precision_and_scale(self.precision(), 0)?);
+        let out = self
+            .calendar
+            .read_array(self.measure, array.as_ref(), &self.time_zone)?;
         Ok(match value {
             ColumnarValue::Scalar(_) => {
                 ColumnarValue::Scalar(ScalarValue::try_from_array(out.as_ref(), 0)?)

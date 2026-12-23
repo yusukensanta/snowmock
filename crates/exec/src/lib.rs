@@ -19,6 +19,7 @@ mod arith;
 mod branches;
 mod cast;
 mod concat;
+mod date_part;
 mod date_trunc;
 mod decimal_step;
 mod decode;
@@ -141,15 +142,17 @@ pub struct StatementTime {
     /// The statement's start instant, from the service's clock.
     pub start: Timestamp,
     /// The session's `TIMEZONE`, a tz database name. `CURRENT_TIME` gives
-    /// the wall-clock time there, and casts between `TIMESTAMP_LTZ` and
-    /// zoneless types read and write wall clocks in it ([`ltz`]).
+    /// the wall-clock time there, casts between `TIMESTAMP_LTZ` and
+    /// zoneless types read and write wall clocks in it ([`ltz`]), and the
+    /// date part functions read a `TIMESTAMP_LTZ` there.
     pub time_zone: String,
     /// The session's `WEEK_START`: 0 and 1 start a week on Monday, 2 to 7 on
     /// Tuesday to Sunday. `TRUNC` and `DATE_TRUNC` to `WEEK`, `DAYOFWEEK`,
-    /// `WEEK` and `YEAROFWEEK` read it.
-    pub week_start: u8,
-    /// The session's `WEEK_OF_YEAR_POLICY`, 0 or 1. `WEEK` and `YEAROFWEEK`
+    /// `WEEK`, `YEAROFWEEK` and these parts of `DATE_PART` and `EXTRACT`
     /// read it.
+    pub week_start: u8,
+    /// The session's `WEEK_OF_YEAR_POLICY`, 0 or 1. `WEEK` and `YEAROFWEEK`,
+    /// as functions or parts, read it.
     pub week_of_year_policy: u8,
 }
 
@@ -418,13 +421,15 @@ fn context(
         .and_utc();
     // The integer-argument planner comes before the engine's own, which plan
     // `SUBSTR` without asking the others.
+    let date_part = date_part::function(&time.time_zone, time.week_start, time.week_of_year_policy);
     let state = SessionStateBuilder::new()
         .with_config(config)
         .with_expr_planners(vec![
             Arc::new(date_trunc::Planner::new(&time.time_zone, time.week_start)),
             Arc::new(week::Planner),
+            Arc::new(date_part::Planner),
             Arc::new(int_args::Planner::new()),
-            Arc::new(null_args::Planner::new()),
+            Arc::new(null_args::Planner::new(date_part.clone())),
             Arc::new(number_funcs::Planner::new()),
         ])
         .with_default_features()
@@ -458,14 +463,11 @@ fn context(
             time_scale::function(),
             timestamp_scale::function(),
             timestamp_tz::function(),
+            date_part,
         ])
         .chain(branches::functions())
         .chain(ltz::functions(&time.time_zone))
-        .chain(week::functions(
-            &time.time_zone,
-            time.week_start,
-            time.week_of_year_policy,
-        ))
+        .chain(week::functions(time))
     {
         ctx.register_udf(f);
     }
@@ -2873,7 +2875,13 @@ mod tests {
                 (int, false),
                 (SfType::Varchar { length: 30 }, false),
                 (SfType::Varchar { length: 12 }, false),
-                (int, false),
+                (
+                    SfType::Number {
+                        precision: 4,
+                        scale: 0
+                    },
+                    false
+                ),
             ]
         );
         assert_eq!(

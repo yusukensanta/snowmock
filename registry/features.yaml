@@ -394,7 +394,7 @@
 - { id: 'fn.datasketches_hll_combine', kind: function, name: 'DATASKETCHES_HLL_COMBINE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/datasketches_hll_combine', level: L0, crate: null }
 - { id: 'fn.datasketches_hll_estimate', kind: function, name: 'DATASKETCHES_HLL_ESTIMATE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/datasketches_hll_estimate', level: L0, crate: null }
 - { id: 'fn.date_from_parts', kind: function, name: 'DATE_FROM_PARTS', docs: 'https://docs.snowflake.com/en/sql-reference/functions/date_from_parts', level: L0, crate: null }
-- { id: 'fn.date_part', kind: function, name: 'DATE_PART', docs: 'https://docs.snowflake.com/en/sql-reference/functions/date_part', level: L0, crate: null }
+- { id: 'fn.date_part', kind: function, name: 'DATE_PART', docs: 'https://docs.snowflake.com/en/sql-reference/functions/date_part', level: L2, crate: snowmock-exec, internals_note: docs/internals/weeks.md }
 - { id: 'fn.date_trunc', kind: function, name: 'DATE_TRUNC', docs: 'https://docs.snowflake.com/en/sql-reference/functions/date_trunc', level: L2, crate: snowmock-exec, internals_note: docs/internals/weeks.md }
 - { id: 'fn.dateadd', kind: function, name: 'DATEADD', docs: 'https://docs.snowflake.com/en/sql-reference/functions/dateadd', level: L0, crate: null }
 - { id: 'fn.datediff', kind: function, name: 'DATEDIFF', docs: 'https://docs.snowflake.com/en/sql-reference/functions/datediff', level: L0, crate: null }
@@ -758,7 +758,7 @@
 - { id: 'fn.external_functions_history', kind: function, name: 'EXTERNAL_FUNCTIONS_HISTORY', docs: 'https://docs.snowflake.com/en/sql-reference/functions/external_functions_history', level: L0, crate: null }
 - { id: 'fn.external_table_files', kind: function, name: 'EXTERNAL_TABLE_FILES', docs: 'https://docs.snowflake.com/en/sql-reference/functions/external_table_files', level: L0, crate: null }
 - { id: 'fn.external_table_registration_history', kind: function, name: 'EXTERNAL_TABLE_FILE_REGISTRATION_HISTORY', docs: 'https://docs.snowflake.com/en/sql-reference/functions/external_table_registration_history', level: L0, crate: null }
-- { id: 'fn.extract', kind: function, name: 'EXTRACT', docs: 'https://docs.snowflake.com/en/sql-reference/functions/extract', level: L0, crate: null }
+- { id: 'fn.extract', kind: function, name: 'EXTRACT', docs: 'https://docs.snowflake.com/en/sql-reference/functions/extract', level: L2, crate: snowmock-exec, internals_note: docs/internals/weeks.md }
 - { id: 'fn.extract_answer_snowflake_cortex', kind: function, name: 'EXTRACT_ANSWER (SNOWFLAKE.CORTEX)', docs: 'https://docs.snowflake.com/en/sql-reference/functions/extract_answer-snowflake-cortex', level: L0, crate: null }
 - { id: 'fn.extract_semantic_categories', kind: function, name: 'EXTRACT_SEMANTIC_CATEGORIES', docs: 'https://docs.snowflake.com/en/sql-reference/functions/extract_semantic_categories', level: L0, crate: null }
 - { id: 'fn.factorial', kind: function, name: 'FACTORIAL', docs: 'https://docs.snowflake.com/en/sql-reference/functions/factorial', level: L0, crate: null }
@@ -864,7 +864,7 @@
 - { id: 'fn.hll_estimate', kind: function, name: 'HLL_ESTIMATE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/hll_estimate', level: L0, crate: null }
 - { id: 'fn.hll_export', kind: function, name: 'HLL_EXPORT', docs: 'https://docs.snowflake.com/en/sql-reference/functions/hll_export', level: L0, crate: null }
 - { id: 'fn.hll_import', kind: function, name: 'HLL_IMPORT', docs: 'https://docs.snowflake.com/en/sql-reference/functions/hll_import', level: L0, crate: null }
-- { id: 'fn.hour_minute_second', kind: function, name: 'HOUR / MINUTE / SECOND', docs: 'https://docs.snowflake.com/en/sql-reference/functions/hour-minute-second', level: L0, crate: null }
+- { id: 'fn.hour_minute_second', kind: function, name: 'HOUR / MINUTE / SECOND', docs: 'https://docs.snowflake.com/en/sql-reference/functions/hour-minute-second', level: L2, crate: snowmock-exec, internals_note: docs/internals/weeks.md }
 - { id: 'fn.iceberg_table_file_registration_history', kind: function, name: 'ICEBERG_TABLE_FILE_REGISTRATION_HISTORY', docs: 'https://docs.snowflake.com/en/sql-reference/functions/iceberg_table_file_registration_history', level: L0, crate: null }
 - { id: 'fn.iceberg_table_files', kind: function, name: 'ICEBERG_TABLE_FILES', docs: 'https://docs.snowflake.com/en/sql-reference/functions/iceberg_table_files', level: L0, crate: null }
 - { id: 'fn.iceberg_table_snapshot_refresh_history', kind: function, name: 'ICEBERG_TABLE_SNAPSHOT_REFRESH_HISTORY', docs: 'https://docs.snowflake.com/en/sql-reference/functions/iceberg_table_snapshot_refresh_history', level: L0, crate: null }
@@ -1563,7 +1563,7 @@
 - { id: 'fn.warehouse_metering_history', kind: function, name: 'WAREHOUSE_METERING_HISTORY', docs: 'https://docs.snowflake.com/en/sql-reference/functions/warehouse_metering_history', level: L0, crate: null }
 - { id: 'fn.width_bucket', kind: function, name: 'WIDTH_BUCKET', docs: 'https://docs.snowflake.com/en/sql-reference/functions/width_bucket', level: L0, crate: null }
 - { id: 'fn.xmlget', kind: function, name: 'XMLGET', docs: 'https://docs.snowflake.com/en/sql-reference/functions/xmlget', level: L0, crate: null }
-- { id: 'fn.year', kind: function, name: 'YEAR / DAY / WEEK / MONTH / QUARTER', docs: 'https://docs.snowflake.com/en/sql-reference/functions/year', level: L0, crate: null }
+- { id: 'fn.year', kind: function, name: 'YEAR / DAY / WEEK / MONTH / QUARTER', docs: 'https://docs.snowflake.com/en/sql-reference/functions/year', level: L2, crate: snowmock-exec, internals_note: docs/internals/weeks.md }
 - { id: 'fn.zeroifnull', kind: function, name: 'ZEROIFNULL', docs: 'https://docs.snowflake.com/en/sql-reference/functions/zeroifnull', level: L0, crate: null }
 - { id: 'fn.zipf', kind: function, name: 'ZIPF', docs: 'https://docs.snowflake.com/en/sql-reference/functions/zipf', level: L0, crate: null }
 - { id: 'sql.alter', kind: command, name: 'ALTER <object>', docs: 'https://docs.snowflake.com/en/sql-reference/sql/alter', level: L0, crate: null }
