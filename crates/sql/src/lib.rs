@@ -41,7 +41,8 @@ pub use generic::ObjectAlter;
 pub use names::ObjName;
 pub use placeholder::Placeholder;
 pub use query::{
-    BindLiteral, CAST_VARCHAR_LENGTH, ColumnsOf, SqlQuery, VariableRef, column_name, engine_expr,
+    BindLiteral, CAST_BINARY_LENGTH, CAST_VARCHAR_LENGTH, ColumnsOf, SqlQuery, VariableRef,
+    column_name, engine_expr,
 };
 pub use session::{SessionChange, SessionValue};
 pub use variable::count_mismatch as variable_count_mismatch;

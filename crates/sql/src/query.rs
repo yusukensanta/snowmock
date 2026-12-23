@@ -399,7 +399,7 @@ pub const CAST_VARCHAR_LENGTH: u32 = 134_217_728;
 
 /// The length of a cast to `BINARY` written without one. A table column
 /// declared that way is `BINARY(8388608)`.
-const CAST_BINARY_LENGTH: u32 = 67_108_864;
+pub const CAST_BINARY_LENGTH: u32 = 67_108_864;
 
 /// A cast to a string or binary type, as the engine function that keeps its
 /// length (`snowmock_cast_varchar(x, n, try)`, `snowmock_cast_binary(…)`): the

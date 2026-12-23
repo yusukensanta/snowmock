@@ -250,7 +250,8 @@ impl TableProvider for SnowTable {
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DfResult<Arc<dyn ExecutionPlan>> {
-        let keep = self.keep(state, filters);
+        let prunable = filters.iter().map(crate::guard::prunable);
+        let keep = self.keep(state, &prunable.collect::<DfResult<Vec<_>>>()?);
         // Only the projected columns are built, so a column's fill is computed
         // (and can fail) only when the query reads that column.
         let wanted: Vec<usize> =
