@@ -1,4 +1,5 @@
-//! Correlated subqueries that group by a converted value.
+//! Correlated subqueries that group by a converted value, or compare columns of
+//! one name.
 //!
 //! The engine turns a correlated subquery over an aggregate into a join: it
 //! moves the `=` that compares the subquery's rows with the outer row above the
@@ -23,22 +24,29 @@
 //! physical one. It can still move the whole projection below that filter in the
 //! physical plan, volatile or not, but leaves one that adds field metadata where
 //! it is, so the key has some.
+//!
+//! The engine also finds the columns of a moved filter by name alone, without
+//! the table (<https://github.com/apache/datafusion/issues/26234>). In `FROM y a,
+//! y b WHERE a.n = x.n AND b.n = x.m` it compared `a.n` with both. The rule gives
+//! such columns ([`repeated_names`]) a name of their own in the same projection.
+//! They are plain columns there, not a [`Key`], so the engine moves conditions on
+//! them as before (#338).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use arrow::datatypes::{DataType, FieldRef};
 use datafusion::common::metadata::FieldMetadata;
 use datafusion::common::nested_struct::is_injective_cast;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
-use datafusion::common::{Column, DFSchema, ExprSchema, internal_err};
+use datafusion::common::{Column, DFSchema, ExprSchema, ScalarValue, internal_err};
 use datafusion::error::Result;
-use datafusion::logical_expr::expr::ScalarFunction;
-use datafusion::logical_expr::utils::{conjunction, split_conjunction_owned};
+use datafusion::logical_expr::expr::{GroupingSet, ScalarFunction};
+use datafusion::logical_expr::utils::{conjunction, split_conjunction, split_conjunction_owned};
 use datafusion::logical_expr::{
     Aggregate, BinaryExpr, ColumnarValue, Expr, ExprSchemable, Filter, LogicalPlan, Operator,
     Projection, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Subquery,
-    Volatility, check_subquery_expr,
+    Volatility, Window, check_subquery_expr,
 };
 use datafusion::optimizer::decorrelate::PullUpCorrelatedExpr;
 use datafusion::optimizer::optimizer::{ApplyOrder, Optimizer};
@@ -46,8 +54,8 @@ use datafusion::optimizer::{OptimizerConfig, OptimizerRule};
 
 use crate::in_names::NameInOutputs;
 
-/// The engine's rules, with [`NameInOutputs`] and [`ComputeCorrelatedKeys`] before
-/// the first one that decorrelates.
+/// The engine's rules, with [`DropTrueFilters`], [`NameInOutputs`] and
+/// [`ComputeCorrelatedKeys`] before the first one that decorrelates.
 pub(crate) fn optimizer_rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
     let mut rules = Optimizer::new().rules;
     let at = rules
@@ -56,7 +64,42 @@ pub(crate) fn optimizer_rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
         .unwrap_or(rules.len());
     rules.insert(at, Arc::new(ComputeCorrelatedKeys));
     rules.insert(at, Arc::new(NameInOutputs));
+    rules.insert(at, Arc::new(DropTrueFilters));
     rules
+}
+
+/// Removes filters that are always true, such as a `HAVING 1 = 1`.
+///
+/// The engine does so only after decorrelation, which forgets that a `COUNT` of
+/// no rows is 0 when there is a `HAVING` that reads no aggregate (#339). An
+/// always false filter has to stay: the empty relation the engine makes of it
+/// has no outer column, and the engine can't plan such a `LATERAL`.
+#[derive(Debug)]
+struct DropTrueFilters;
+
+impl OptimizerRule for DropTrueFilters {
+    fn name(&self) -> &'static str {
+        "snowmock_drop_true_filters"
+    }
+
+    fn apply_order(&self) -> Option<ApplyOrder> {
+        Some(ApplyOrder::TopDown)
+    }
+
+    fn rewrite(
+        &self,
+        plan: LogicalPlan,
+        _config: &dyn OptimizerConfig,
+    ) -> Result<Transformed<LogicalPlan>> {
+        Ok(match plan {
+            LogicalPlan::Filter(Filter {
+                predicate: Expr::Literal(ScalarValue::Boolean(Some(true)), _),
+                input,
+                ..
+            }) => Transformed::yes(Arc::unwrap_or_clone(input)),
+            plan => Transformed::no(plan),
+        })
+    }
 }
 
 /// See the module's documentation.
@@ -165,8 +208,10 @@ fn computed(
         return Ok(None);
     }
     let written = subquery.subquery.as_ref();
+    let repeated = repeated_names(written);
     let scope = Scope {
         kind,
+        repeated: &repeated,
         taken: decorrelates(written, kind),
         above: Above::NoAggregate,
         one_group: false,
@@ -200,6 +245,8 @@ enum Above {
 #[derive(Clone, Copy)]
 struct Scope<'a> {
     kind: Kind,
+    /// See [`repeated_names`].
+    repeated: &'a BTreeSet<String>,
     /// The engine can turn the subquery into a join as it is written. If it
     /// can't, computed keys may help: a window function above the filter takes
     /// only a bare column.
@@ -215,7 +262,7 @@ impl Scope<'_> {
     /// outputs beside its own columns. They have to be there wherever they can:
     /// the engine moves a filter above a join without adding the filter's
     /// columns to the join's output.
-    fn compute(self, plan: LogicalPlan) -> Result<(Transformed<LogicalPlan>, Vec<Column>)> {
+    fn compute(self, plan: LogicalPlan) -> Result<(Transformed<LogicalPlan>, Vec<Added>)> {
         let mut inputs = self;
         let passes = match &plan {
             // A scope of its own.
@@ -247,21 +294,26 @@ impl Scope<'_> {
             _ => false,
         };
         let mut keys = Vec::new();
+        let written = match &plan {
+            LogicalPlan::Aggregate(aggregate) => aggregate.group_expr.clone(),
+            _ => vec![],
+        };
         let plan = plan.map_children(|input| {
             let (input, computed) = inputs.compute(input)?;
-            if passes {
+            if passes || in_each_grouping_set(&written, &computed) {
                 keys.extend(computed);
                 Ok(input)
             } else {
                 input.map_data(|input| without(input, &computed))
             }
         })?;
+        let value = self.kind == Kind::Scalar && self.above == Above::NoAggregate;
         let mut plan = if plan.transformed {
-            Transformed::yes(with_keys(plan.data, &mut keys)?)
+            Transformed::yes(with_keys(plan.data, &mut keys, value)?)
         } else {
             plan
         };
-        if self.needs_keys()
+        if (self.needs_keys() || !self.repeated.is_empty())
             && let LogicalPlan::Filter(filter) = plan.data
         {
             let filter = self.compute_filter(filter, &mut keys)?;
@@ -289,7 +341,7 @@ impl Scope<'_> {
     fn compute_filter(
         self,
         filter: Filter,
-        keys: &mut Vec<Column>,
+        keys: &mut Vec<Added>,
     ) -> Result<Transformed<LogicalPlan>> {
         let unchanged = |filter| Ok(Transformed::no(LogicalPlan::Filter(filter)));
         if !filter.predicate.contains_outer() {
@@ -307,7 +359,8 @@ impl Scope<'_> {
                 // The engine can't move this one, and rejects the statement.
                 return unchanged(filter);
             }
-            if let Some(side) = side
+            if self.needs_keys()
+                && let Some(side) = side
                 // The engine reads an `IS NOT DISTINCT FROM` beside an `=` only
                 // for the rows that meet the `=`, which may exclude a value
                 // that fails.
@@ -316,12 +369,44 @@ impl Scope<'_> {
             {
                 let name = self.config.alias_generator().next("__snowmock_key");
                 let column = Column::new_unqualified(&name);
-                keys.push(column.clone());
+                keys.push(Added {
+                    key: column.clone(),
+                    copy_of: None,
+                });
                 let side = std::mem::replace(side, Expr::Column(column));
                 computed.push(Key::call(side, name));
             }
         }
-        let Some(predicate) = conjunction(outer).filter(|_| !computed.is_empty()) else {
+        // The other columns keep a plain name for a plain column, so that the
+        // engine moves conditions on them as before. A column copied for a filter
+        // below has its name already.
+        let mut named = BTreeMap::new();
+        let mut renamed = false;
+        for conjunct in &mut outer {
+            let changed = std::mem::take(conjunct).transform(|expr| match expr {
+                Expr::Column(column) if self.repeated.contains(&column.name) => {
+                    if let Some(key) = key_of(&column, keys) {
+                        return Ok(Transformed::yes(Expr::Column(key.clone())));
+                    }
+                    let name = named
+                        .entry(column)
+                        .or_insert_with(|| self.config.alias_generator().next("__snowmock_key"));
+                    let key = Column::new_unqualified(name.as_str());
+                    Ok(Transformed::yes(Expr::Column(key)))
+                }
+                expr => Ok(Transformed::no(expr)),
+            })?;
+            renamed |= changed.transformed;
+            *conjunct = changed.data;
+        }
+        for (column, name) in named {
+            keys.push(Added {
+                key: Column::new_unqualified(&name),
+                copy_of: Some(column.clone()),
+            });
+            computed.push(Expr::Column(column).alias(name));
+        }
+        let Some(predicate) = conjunction(outer).filter(|_| renamed || !computed.is_empty()) else {
             return unchanged(filter);
         };
         let input = match conjunction(own) {
@@ -339,12 +424,107 @@ impl Scope<'_> {
         Ok(match side {
             Expr::Column(_) => true,
             // Under `EXISTS` the engine takes an aggregate over no rows for no
-            // row unless the filter compares a bare column.
-            Expr::Cast(cast) if !self.one_group && matches!(*cast.expr, Expr::Column(_)) => {
+            // row unless the filter compares a bare column. A window function
+            // takes no other either.
+            Expr::Cast(cast)
+                if self.taken && !self.one_group && matches!(*cast.expr, Expr::Column(_)) =>
+            {
                 keeps_apart(&cast.expr.get_type(schema)?, cast.field.data_type())
             }
             _ => false,
         })
+    }
+}
+
+/// The names of the columns read by correlated filters of `subquery` that the
+/// engine would take for another column.
+///
+/// It moves these filters to a join with the subquery and finds their columns
+/// there by name alone, without the table: `a.id` and `b.id` are one column
+/// `id` to it, and so are a column and another output of that name
+/// (<https://github.com/apache/datafusion/issues/26234>, an error since version
+/// 57). It also takes two equal inputs of a join for one.
+fn repeated_names(subquery: &LogicalPlan) -> BTreeSet<String> {
+    let mut repeated = BTreeSet::new();
+    let read = correlated_columns(subquery, &mut repeated);
+    add_outputs_named_as(&read, subquery, &mut repeated);
+    repeated
+}
+
+/// The columns that the correlated filters of `plan` read, as its output calls
+/// them. Adds the names that are not unique on the way up to `repeated`.
+fn correlated_columns(plan: &LogicalPlan, repeated: &mut BTreeSet<String>) -> BTreeSet<Column> {
+    // A scope of its own.
+    if matches!(plan, LogicalPlan::Subquery(_)) {
+        return BTreeSet::new();
+    }
+    let inputs = plan.inputs();
+    let mut read = BTreeSet::new();
+    for (i, input) in inputs.iter().enumerate() {
+        let columns = correlated_columns(input, repeated);
+        for (_, other) in inputs.iter().enumerate().filter(|(j, _)| *j != i) {
+            let names = columns.iter().map(|c| &c.name);
+            repeated.extend(
+                names
+                    .filter(|name| other.schema().has_column_with_unqualified_name(name))
+                    .cloned(),
+            );
+        }
+        read.extend(columns);
+    }
+    match plan {
+        LogicalPlan::Filter(filter) => {
+            let conjuncts = split_conjunction(&filter.predicate).into_iter();
+            for conjunct in conjuncts.filter(|c| c.contains_outer()) {
+                read.extend(conjunct.column_refs().into_iter().cloned());
+            }
+        }
+        LogicalPlan::Projection(_) | LogicalPlan::Aggregate(_) => {
+            add_outputs_named_as(&read, plan, repeated);
+        }
+        LogicalPlan::SubqueryAlias(alias) => {
+            add_outputs_named_as(&read, &alias.input, repeated);
+            read = read
+                .into_iter()
+                .map(|c| Column::new(Some(alias.alias.clone()), c.name))
+                .collect();
+        }
+        _ => {}
+    }
+    let mut names = BTreeSet::new();
+    let twice = read.iter().filter(|c| !names.insert(&c.name));
+    repeated.extend(twice.map(|c| c.name.clone()));
+    read
+}
+
+/// Adds the names of `read` that `plan` gives to another output.
+fn add_outputs_named_as(
+    read: &BTreeSet<Column>,
+    plan: &LogicalPlan,
+    repeated: &mut BTreeSet<String>,
+) {
+    for column in read {
+        // An expression without an alias, such as a cast, can have the full name
+        // of the column it reads.
+        let full = column.flat_name();
+        let taken = plan
+            .schema()
+            .iter()
+            .enumerate()
+            .any(|(i, (table, output))| {
+                let computed = || match plan {
+                    LogicalPlan::Projection(p) => !matches!(p.expr.get(i), Some(Expr::Column(_))),
+                    _ => false,
+                };
+                if output.name() == &column.name {
+                    table != column.relation.as_ref() || computed()
+                } else {
+                    output.name() == &full
+                }
+            });
+        if taken {
+            repeated.insert(column.name.clone());
+        }
     }
 }
 
@@ -404,39 +584,179 @@ impl ScalarUDFImpl for Key {
     }
 }
 
+/// A key in the output of a node, beside the node's own columns.
+struct Added {
+    key: Column,
+    /// The other column of the output with the same values, if there is one.
+    copy_of: Option<Column>,
+}
+
+/// Whether `group_by` is a list of grouping sets that all have the column that
+/// each of `keys` copies.
+fn in_each_grouping_set(group_by: &[Expr], keys: &[Added]) -> bool {
+    let [Expr::GroupingSet(GroupingSet::GroupingSets(sets))] = group_by else {
+        return false;
+    };
+    keys.iter().all(|added| {
+        added.copy_of.as_ref().is_some_and(|column| {
+            let grouped = |e: &Expr| matches!(e, Expr::Column(c) if c == column);
+            sets.iter().all(|set| set.iter().any(grouped))
+        })
+    })
+}
+
+/// Puts the key in the place of each of `exprs` that is the column it copies.
+fn read_keys(exprs: &mut [Expr], keys: &[Added]) -> bool {
+    let mut changed = false;
+    for expr in exprs {
+        let Expr::Column(column) = expr else { continue };
+        if let Some(key) = key_of(column, keys) {
+            *column = key.clone();
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// The key that is a copy of `column`.
+fn key_of<'a>(column: &Column, keys: &'a [Added]) -> Option<&'a Column> {
+    let copy = keys.iter().find(|a| a.copy_of.as_ref() == Some(column));
+    copy.map(|added| &added.key)
+}
+
+/// `expr` of a `GROUP BY`, reading keys instead of the columns they copy, under
+/// its own name.
+fn group_by_key(expr: Expr, keys: &[Added]) -> Result<Expr> {
+    if let Expr::Column(column) = expr {
+        return Ok(match key_of(&column, keys) {
+            Some(key) => Expr::Column(key.clone()).alias_qualified(column.relation, column.name),
+            None => Expr::Column(column),
+        });
+    }
+    let name = expr.schema_name().to_string();
+    let read = expr.transform(|expr| {
+        Ok(match &expr {
+            Expr::Column(column) => match key_of(column, keys) {
+                Some(key) => Transformed::yes(Expr::Column(key.clone())),
+                None => Transformed::no(expr),
+            },
+            _ => Transformed::no(expr),
+        })
+    })?;
+    if read.transformed {
+        read.data.alias_if_changed(name)
+    } else {
+        Ok(read.data)
+    }
+}
+
 /// `plan`, whose inputs have changed, with `keys` in its output. They become the
-/// names it gives them, less those it does not output.
-fn with_keys(plan: LogicalPlan, keys: &mut Vec<Column>) -> Result<LogicalPlan> {
-    let columns = keys.iter().cloned().map(Expr::Column);
+/// names it gives them, less those it does not output. `value` is whether the
+/// plan is in a scalar subquery with no aggregate above it.
+fn with_keys(plan: LogicalPlan, keys: &mut Vec<Added>, value: bool) -> Result<LogicalPlan> {
+    let columns = keys.iter().map(|added| Expr::Column(added.key.clone()));
     let plan = match plan {
-        LogicalPlan::Projection(p) => LogicalPlan::Projection(Projection::try_new(
-            p.expr.into_iter().chain(columns).collect(),
-            p.input,
-        )?),
-        LogicalPlan::Aggregate(a) => LogicalPlan::Aggregate(Aggregate::try_new(
-            a.input,
-            a.group_expr.into_iter().chain(columns).collect(),
-            a.aggr_expr,
-        )?),
+        LogicalPlan::Projection(p) => {
+            let columns = p.expr.iter().cloned().chain(columns).collect();
+            let plan = Projection::try_new(columns, p.input)?;
+            for added in keys.iter_mut() {
+                let copied = added.copy_of.take().map(Expr::Column);
+                let at = p
+                    .expr
+                    .iter()
+                    .position(|e| Some(e.clone().unalias()) == copied);
+                added.copy_of = at.map(|i| Column::from(plan.schema.qualified_field(i)));
+            }
+            LogicalPlan::Projection(plan)
+        }
+        LogicalPlan::Aggregate(a) if matches!(a.group_expr[..], [Expr::GroupingSet(_)]) => {
+            group_by_keys(a, keys)?
+        }
+        LogicalPlan::Aggregate(a) => {
+            let mut group_by = a.group_expr;
+            if value {
+                // The engine takes only a `GROUP BY` of columns that the
+                // correlated filters read, by the names they have there. It
+                // adds the other keys itself.
+                let read_keys = |expr| group_by_key(expr, keys);
+                group_by = group_by.into_iter().map(read_keys).collect::<Result<_>>()?;
+            } else {
+                group_by.extend(columns);
+            }
+            LogicalPlan::Aggregate(Aggregate::try_new(a.input, group_by, a.aggr_expr)?)
+        }
+        LogicalPlan::Window(w) => {
+            // The engine moves a filter above a window function that has the
+            // filter's columns in its `PARTITION BY`.
+            let partition_by_keys = |expr: Expr| {
+                let name = expr.schema_name().to_string();
+                let read = expr.transform(|mut expr| {
+                    let changed = match &mut expr {
+                        Expr::WindowFunction(f) => read_keys(&mut f.params.partition_by, keys),
+                        _ => false,
+                    };
+                    Ok(Transformed::new_transformed(expr, changed))
+                })?;
+                if read.transformed {
+                    read.data.alias_if_changed(name)
+                } else {
+                    Ok(read.data)
+                }
+            };
+            let exprs = w.window_expr.into_iter().map(partition_by_keys);
+            LogicalPlan::Window(Window::try_new(exprs.collect::<Result<_>>()?, w.input)?)
+        }
         plan => plan.recompute_schema()?,
     };
     if let LogicalPlan::SubqueryAlias(alias) = &plan {
-        for key in keys.iter_mut() {
-            key.relation = Some(alias.alias.clone());
+        for added in keys.iter_mut() {
+            added.key.relation = Some(alias.alias.clone());
+            if let Some(column) = &mut added.copy_of {
+                column.relation = Some(alias.alias.clone());
+            }
         }
     }
-    keys.retain(|key| plan.schema().has_column(key));
+    keys.retain(|added| plan.schema().has_column(&added.key));
     Ok(plan)
 }
 
+/// `aggregate` with the `keys` in its grouping sets, each in the place of the
+/// column it copies, so that `GROUPING` still counts the same columns. The output
+/// has the columns under their own names as well.
+fn group_by_keys(aggregate: Aggregate, keys: &[Added]) -> Result<LogicalPlan> {
+    if keys.is_empty() {
+        return LogicalPlan::Aggregate(aggregate).recompute_schema();
+    }
+    let written = aggregate.schema.columns();
+    let mut group_by = aggregate.group_expr;
+    for expr in &mut group_by {
+        if let Expr::GroupingSet(GroupingSet::GroupingSets(sets)) = expr {
+            for set in sets {
+                read_keys(set, keys);
+            }
+        }
+    }
+    let grouped = Aggregate::try_new(aggregate.input, group_by, aggregate.aggr_expr)?;
+    let own = written
+        .into_iter()
+        .map(|column| match key_of(&column, keys) {
+            Some(key) => Expr::Column(key.clone()).alias_qualified(column.relation, column.name),
+            None => Expr::Column(column),
+        });
+    let columns = own.chain(keys.iter().map(|added| Expr::Column(added.key.clone())));
+    Projection::try_new(columns.collect(), Arc::new(LogicalPlan::Aggregate(grouped)))
+        .map(LogicalPlan::Projection)
+}
+
 /// `plan` without `keys` in its output.
-fn without(plan: LogicalPlan, keys: &[Column]) -> Result<LogicalPlan> {
+fn without(plan: LogicalPlan, keys: &[Added]) -> Result<LogicalPlan> {
     if keys.is_empty() {
         return Ok(plan);
     }
     let columns = plan.schema().columns().into_iter();
-    let columns = columns.filter(|c| !keys.contains(c)).map(Expr::from);
-    Projection::try_new(columns.collect(), Arc::new(plan)).map(LogicalPlan::Projection)
+    let columns = columns.filter(|c| !keys.iter().any(|added| added.key == *c));
+    let columns = columns.map(Expr::from).collect();
+    Projection::try_new(columns, Arc::new(plan)).map(LogicalPlan::Projection)
 }
 
 /// The side of the equality `conjunct` that reads the subquery's columns, if the
@@ -491,6 +811,386 @@ fn keeps_apart(from: &DataType, to: &DataType) -> bool {
             let digits = |p: u8, s: i8| i16::from(p) - i16::from(s);
             to_s >= s && digits(*to_p, *to_s) >= digits(*p, *s)
         }
+        (from, DataType::Decimal128(to_p, to_s)) if from.is_integer() => {
+            // An `i64` has 19 digits, a `u64` 20.
+            *to_s >= 0 && i16::from(*to_p) - i16::from(*to_s) >= 20
+        }
         _ => is_injective_cast(from, to),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use snowmock_core::{Timestamp, Value};
+    use snowmock_storage::PartitionStore;
+
+    use crate::{Engine, tests::empty_context};
+
+    const T0: Timestamp = Timestamp::from_micros(1_715_000_000_000_000);
+
+    const T: &str = "with t as (select * from (values (1, 5), (2, 6), (3, null), (4, 5)) t(id, v)), \
+         u as (select * from (values (1, 1), (2, 2), (3, 3), (3, null)) u(id, w))";
+
+    const NONE: &[&str] = &[];
+
+    /// The rows of `query`, sorted, as text.
+    fn rows(query: &str) -> Vec<String> {
+        let engine = Engine::new(PartitionStore::in_memory());
+        let result = engine.query(&format!("{T} {query}"), vec![], T0);
+        let result = result.unwrap_or_else(|e| panic!("{query}: {e:?}"));
+        let text = |value: &Value| match value {
+            Value::Number { unscaled, scale: 0 } => unscaled.to_string(),
+            Value::Null => "null".to_string(),
+            other => format!("{other:?}"),
+        };
+        let row = |row: &Vec<Value>| row.iter().map(text).collect::<Vec<_>>().join(" ");
+        let mut rows: Vec<String> = result.rows.iter().map(row).collect();
+        rows.sort_unstable();
+        rows
+    }
+
+    fn check(cases: &[(&str, &[&str])]) {
+        for (query, expected) in cases {
+            assert_eq!(rows(query), *expected, "{query}");
+        }
+    }
+
+    /// Two tables in the subquery, whose `id` columns are never equal.
+    const APART: &str = "from t a join t b on a.id = b.id + 1";
+
+    /// The statements of #338.
+    #[test]
+    fn a_subquery_compares_columns_of_one_name_from_two_tables() {
+        check(&[
+            (
+                "select id from t where exists (select 1 from t a, u b \
+                 where b.id = t.id and a.id = t.id and a.v = 5)",
+                &["1"],
+            ),
+            (
+                &format!(
+                    "select id from t where exists (select 1 {APART} \
+                     where b.id = t.id and a.id = t.id)"
+                ),
+                NONE,
+            ),
+            (
+                &format!("select id from t where id in (select a.id {APART} where b.id = t.id)"),
+                NONE,
+            ),
+            (
+                &format!(
+                    "select id, (select count(*) {APART} where b.id = t.id and a.id = t.id) from t"
+                ),
+                &["1 0", "2 0", "3 0", "4 0"],
+            ),
+        ]);
+    }
+
+    /// Each kind of subquery, with an `=` and a range on the two columns. For
+    /// `t.id` 1 to 3 there is one pair with `b.id = t.id` and `a.id = t.id + 1`.
+    #[test]
+    fn each_kind_of_subquery_keeps_the_columns_apart() {
+        let on = format!("{APART} where b.id = t.id and a.id > t.id");
+        let never = format!("{APART} where b.id = t.id and a.id < t.id");
+        let equal = format!("{APART} where b.id = t.id and a.id = t.id + 1");
+        for (condition, expected) in [
+            (format!("exists (select 1 {on})"), &["1", "2", "3"][..]),
+            (format!("exists (select 1 {never})"), NONE),
+            (format!("exists (select a.id, b.id {on})"), &["1", "2", "3"]),
+            (
+                format!("exists (select a.id {APART} where b.id = t.id)"),
+                &["1", "2", "3"],
+            ),
+            (format!("not exists (select 1 {on})"), &["4"]),
+            (
+                format!("not exists (select 1 {never})"),
+                &["1", "2", "3", "4"],
+            ),
+            (format!("exists (select 1 {never}) or id = 4"), &["4"]),
+            (format!("id + 1 in (select a.id {on})"), &["1", "2", "3"]),
+            (format!("id in (select a.id {on})"), NONE),
+            (
+                format!("id not in (select a.id {on})"),
+                &["1", "2", "3", "4"],
+            ),
+            (format!("id + 1 not in (select a.id {on})"), &["4"]),
+            (format!("id in (select a.id {on}) or id = 4"), &["4"]),
+            (format!("(select count(*) {equal}) = 1"), &["1", "2", "3"]),
+            (
+                format!("(select max(a.id) id {equal}) = id + 1"),
+                &["1", "2", "3"],
+            ),
+            (
+                format!("exists (select a.id {on} group by a.id)"),
+                &["1", "2", "3"],
+            ),
+            (format!("exists (select distinct a.id {never})"), NONE),
+            (
+                format!("exists (select count(*) {equal} having count(*) = 0)"),
+                &["4"],
+            ),
+        ] {
+            let query = format!("select id from t where {condition}");
+            assert_eq!(rows(&query), expected, "{query}");
+        }
+    }
+
+    #[test]
+    fn a_lateral_keeps_the_columns_apart() {
+        check(&[
+            (
+                &format!(
+                    "select t.id, n.id from t, lateral (select a.id {APART} where b.id = t.id) n"
+                ),
+                &["1 2", "2 3", "3 4"],
+            ),
+            (
+                &format!(
+                    "select t.id, n.c from t, lateral \
+                     (select count(*) c {APART} where b.id = t.id and a.id = t.id + 1) n"
+                ),
+                &["1 1", "2 1", "3 1", "4 0"],
+            ),
+            (
+                &format!(
+                    "select t.id, n.id from t left join lateral \
+                     (select a.id {APART} where b.id = t.id and a.id > t.id) n on true"
+                ),
+                &["1 2", "2 3", "3 4", "4 null"],
+            ),
+        ]);
+    }
+
+    #[test]
+    fn any_relation_can_repeat_a_name() {
+        check(&[
+            // Three tables, and NULLs.
+            (
+                "select id from t where exists (select 1 from t a, t b, u c \
+                 where a.id = t.id and b.id = t.id + 1 and c.id = t.id + 1)",
+                &["1", "2"],
+            ),
+            (
+                "select id from t where exists (select 1 from t a, t b \
+                 where a.v = t.v and b.v > t.v)",
+                &["1", "4"],
+            ),
+            // USING and NATURAL.
+            (
+                "select id from t where exists (select 1 from t a join u b using (id) \
+                 where b.id = t.id and a.id = t.id and a.v = 5)",
+                &["1"],
+            ),
+            (
+                "select id from t where exists (select 1 from t a natural join u b \
+                 where b.id = t.id and a.id < t.id)",
+                NONE,
+            ),
+            // Derived tables, with a filter in each or above both.
+            (
+                "select id from t where exists (select 1 from \
+                 (select a.id x from t a where a.id = t.id) p join \
+                 (select a.id y from t a where a.id = t.id + 1) q on p.x < q.y)",
+                &["1", "2", "3"],
+            ),
+            (
+                "select id from t where exists (select 1 from \
+                 (select a.id x, a.v from t a where a.id = t.id) p join \
+                 (select a.id y, a.v from t a where a.id = t.id) q on p.v <> q.v)",
+                NONE,
+            ),
+            (
+                "select id from t where exists (select 1 from (select * from u a where a.id = t.id) p \
+                 join u a on a.id = 1 and p.id = 3)",
+                &["3"],
+            ),
+            (
+                "select id from t where exists (select 1 from \
+                 (select w id from u b where b.id = t.id) p where p.id is null)",
+                &["3"],
+            ),
+            (
+                "select id from t where exists (with p as (select * from t) \
+                 select 1 from p a join p b on a.id = b.id + 1 where b.id = t.id and a.id = t.id)",
+                NONE,
+            ),
+            (
+                "select id from t where exists (select 1 from (select id from t union all \
+                 select id from u) a, u b where a.id = t.id and b.id = t.id - 1)",
+                &["2", "3", "4"],
+            ),
+            // The outer table has the name of one inside.
+            (
+                "select a.id from t a where exists (select 1 from u a, u b \
+                 where b.id = 2 and a.id = b.id + 1) and exists \
+                 (select 1 from t x, t y where x.id = a.id and y.id = a.id + 3)",
+                &["1"],
+            ),
+        ]);
+    }
+
+    /// A window function and grouping sets over the two columns.
+    #[test]
+    fn a_partition_or_grouping_set_keeps_the_columns_apart() {
+        let sets = "group by grouping sets ((a.id, b.id), (a.id, b.id, a.v))";
+        check(&[
+            (
+                "select id from t where id in (select row_number() over \
+                 (partition by a.id, b.id order by a.v) from t a, t b \
+                 where a.id < t.id and b.id > t.id)",
+                NONE,
+            ),
+            (
+                "select id from t where id - 1 in (select row_number() over \
+                 (partition by a.id, b.id order by a.v) from t a, t b \
+                 where a.id < t.id and b.id > t.id)",
+                &["2"],
+            ),
+            (
+                &format!(
+                    "select id from t where exists (select a.id, b.id, count(*) from t a, t b \
+                     where a.id = t.id and b.id = t.id + 1 {sets} having b.id > 2)"
+                ),
+                &["2", "3"],
+            ),
+            (
+                &format!(
+                    "select id from t where exists (select grouping(a.v) from t a, t b \
+                     where a.id = t.id and b.id = t.id + 1 {sets} having grouping(a.v) = 1)"
+                ),
+                &["1", "2", "3"],
+            ),
+            // The engine adds a compared column to `PARTITION BY`, but not a cast.
+            (
+                ", x as (select id::decimal(10, 0) id from t) select id from x where 1 in \
+                 (select row_number() over (order by u.w) from u where u.id = x.id)",
+                &["1", "2", "3"],
+            ),
+            // One column compared at two levels has one other name.
+            (
+                "select id from t where exists (select p.id, count(*) from \
+                 (select a.id from t a where a.id = t.id) p, u q where p.id = t.id \
+                 group by grouping sets ((p.id), (p.id, q.w)))",
+                &["1", "2", "3", "4"],
+            ),
+            (
+                "select id from t where id - 2 in (select row_number() over \
+                 (partition by p.id, q.id order by q.v) from \
+                 (select a.id from t a where a.id < t.id) p, t q \
+                 where p.id < t.id and q.id > t.id)",
+                &["3"],
+            ),
+        ]);
+    }
+
+    /// The engine takes a `GROUP BY` here only of columns the filter compares.
+    #[test]
+    fn a_scalar_subquery_can_group_by_the_columns() {
+        let count = |group_by: &str| {
+            format!(
+                "select id, (select count(*) from t a, t b \
+                 where a.id = t.id and b.id = t.id + 1 group by {group_by}) from t"
+            )
+        };
+        let expected: &[&str] = &["1 1", "2 1", "3 1", "4 null"];
+        check(&[
+            (&count("a.id, b.id"), expected),
+            (&count("b.id"), expected),
+            (&count("a.id + 1"), expected),
+            (
+                &count("a.id, b.id having b.id > 2"),
+                &["1 null", "2 1", "3 1", "4 null"],
+            ),
+            (
+                "select id, (select count(*) from (select a.id from t a where a.id = t.id) p, t q \
+                 where q.id = t.id + 1 group by q.id) from t",
+                expected,
+            ),
+        ]);
+    }
+
+    #[test]
+    fn a_nested_subquery_keeps_the_columns_apart() {
+        check(&[
+            (
+                "select id from t where exists (select 1 from t a, t b \
+                 where a.id = t.id and b.id = t.id + 1 and exists \
+                 (select 1 from u c, u d where c.id = a.id and d.id = b.id))",
+                &["1", "2"],
+            ),
+            (
+                "select id from t where exists (select 1 from t a, t b \
+                 where a.id = t.id and b.id = t.id + 1 and \
+                 (select count(*) from u c, u d where c.id = a.id and d.id = b.id) = 2)",
+                &["2"],
+            ),
+        ]);
+    }
+
+    /// The statement of #339.
+    #[test]
+    fn a_count_of_no_rows_is_0_under_a_constant_having() {
+        let count = |having: &str| {
+            format!("select id, (select count(*) from u where u.id = t.id having {having}) from t")
+        };
+        check(&[
+            (&count("1 = 1"), &["1 1", "2 1", "3 2", "4 0"]),
+            (&count("count(*) >= 0"), &["1 1", "2 1", "3 2", "4 0"]),
+            (&count("1 = 0"), &["1 null", "2 null", "3 null", "4 null"]),
+            (
+                "select id from t where (select count(*) from u where u.id = t.id having 1 = 1) = 0",
+                &["4"],
+            ),
+        ]);
+    }
+
+    /// The engine can't plan a `LATERAL` that lost its outer column.
+    #[test]
+    fn an_always_false_filter_over_a_correlated_one_gives_no_row() {
+        check(&[(
+            "select t.id, n.w from t, lateral \
+             (select p.w from (select * from u where u.id = t.id) p where 1 = 0) n",
+            NONE,
+        )]);
+    }
+
+    /// Without a repeated name, or where the engine finds the right column
+    /// anyway, no column gets another name.
+    #[tokio::test]
+    async fn columns_with_a_name_of_their_own_keep_it() {
+        let ctx = empty_context();
+        let tables = "with t as (select * from (values (1, 2)) t(id, v)), \
+                      u as (select * from (values (1, 2)) u(id, w))";
+        for (condition, renamed) in [
+            ("exists (select 1 from u where u.id = t.id)", false),
+            (
+                "exists (select 1 from u a join u b on a.id = b.id where b.id = t.id)",
+                false,
+            ),
+            (
+                "t.id in (select a.id from u a, u b where a.id = b.w and a.w = t.v)",
+                false,
+            ),
+            (
+                "(select count(*) from u a, u b where a.id = t.id and b.w = t.v) > 0",
+                false,
+            ),
+            (
+                "exists (select 1 from u a, u b where a.id = t.id and b.id = t.id)",
+                true,
+            ),
+        ] {
+            let sql = format!("{tables} select t.id from t where {condition}");
+            let plan = ctx.sql(&sql).await.unwrap().into_optimized_plan().unwrap();
+            let plan = plan.display_indent().to_string();
+            assert_eq!(
+                plan.contains("__snowmock_key"),
+                renamed,
+                "{condition}\n{plan}"
+            );
+        }
     }
 }

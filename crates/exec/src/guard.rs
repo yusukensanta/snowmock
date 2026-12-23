@@ -1476,9 +1476,9 @@ impl PhysicalOptimizerRule for PinProjections {
 }
 
 /// Evaluates each condition of a filter that can fail only on the rows that those
-/// before it keep. No rule after it looks at conditions, and the plan keeps all its properties, so nothing the
-/// engine relied on when it planned sorts and repartitioning is lost
-/// ([`GuardedFilter`]).
+/// before it keep. No rule after it looks at conditions, and the plan keeps all its
+/// properties, so nothing the engine relied on when it planned sorts and
+/// repartitioning is lost ([`GuardedFilter`]).
 #[derive(Debug)]
 struct GuardFilters;
 

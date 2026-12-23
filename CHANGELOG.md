@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.14.5](https://github.com/yusukensanta/snowmock/compare/v0.14.4...v0.14.5) (2026-12-23)
+
+
+### Bug Fixes
+
+* **exec:** correlated subqueries tell same-named columns apart ([#343](https://github.com/yusukensanta/snowmock/issues/343)) ([cb671bb](https://github.com/yusukensanta/snowmock/commit/cb671bb3ffcb29f860a0dcd441ad3f935e80438a))
+
 ## [0.14.4](https://github.com/yusukensanta/snowmock/compare/v0.14.3...v0.14.4) (2026-12-23)
 
 

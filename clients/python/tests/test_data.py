@@ -357,3 +357,18 @@ def test_iff_types_and_evaluates_as_snowflake_does(cur):
         with pytest.raises(DatabaseError) as e:
             cur.execute(sql)
         assert (e.value.errno, e.value.sqlstate) == (errno, sqlstate)
+
+
+def test_join_using_reads_unquoted_names_in_upper_case(cur):
+    t = "(select column1 id, column2 k from values (1, 'a'), (2, 'b'), (3, 'c')) t"
+    u = "(select column1 id, column2 v from values (1, 10), (3, 30), (4, 40)) u"
+    w = "(select column1 id, column2 w from values (3, 300)) w"
+    for sql, want in [
+        (f"select id, k, v from {t} join {u} using (id) order by id", [(1, "a", 10), (3, "c", 30)]),
+        (f"select id, v from {t} left join {u} using (Id) order by id", [(1, 10), (2, None), (3, 30)]),
+        (f"select * from {t} join {u} using (id) join {w} using (id)", [(3, "c", 30, 300)]),
+        (f"select k from {t} join ({u} join {w} using (id)) on t.id = u.id", [("c",)]),
+        (f"select id from {t} where exists (select 1 from {u} join {w} using (id) where u.id = t.id)", [(3,)]),
+        ('select "x" from (select 1 "x") a join (select 1 "x") b using ("x")', [(1,)]),
+    ]:
+        assert cur.execute(sql).fetchall() == want, sql

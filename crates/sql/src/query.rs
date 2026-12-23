@@ -23,10 +23,11 @@ use snowmock_core::SfType;
 use snowmock_core::types::MAX_NUMBER_PRECISION;
 use sqlparser::ast::{
     CaseWhen, CastKind, DataType, ExactNumberInfo, ExcludeSelectItem, Expr, Function, FunctionArg,
-    FunctionArgExpr, FunctionArgumentList, FunctionArguments, GroupByExpr, Ident, ObjectName,
-    ObjectNamePart, Query, RenameSelectItem, Select, SelectItem, SelectItemQualifiedWildcardKind,
-    SetExpr, TableAlias, TableAliasColumnDef, TableFactor, TimezoneInfo, Visit, VisitMut, Visitor,
-    VisitorMut, WildcardAdditionalOptions, visit_relations,
+    FunctionArgExpr, FunctionArgumentList, FunctionArguments, GroupByExpr, Ident, JoinConstraint,
+    JoinOperator, ObjectName, ObjectNamePart, Query, RenameSelectItem, Select, SelectItem,
+    SelectItemQualifiedWildcardKind, SetExpr, TableAlias, TableAliasColumnDef, TableFactor,
+    TableWithJoins, TimezoneInfo, Visit, VisitMut, Visitor, VisitorMut, WildcardAdditionalOptions,
+    visit_relations,
 };
 use sqlparser::tokenizer::Span;
 
@@ -48,6 +49,27 @@ fn canon_name(name: &mut ObjectName) {
     for part in &mut name.0 {
         if let ObjectNamePart::Identifier(id) = part {
             canon_ident(id);
+        }
+    }
+}
+
+/// Normalises the column names in the `USING` of each join in `tables`, which a
+/// visitor doesn't get to see.
+fn canon_using(tables: &mut TableWithJoins) {
+    for join in &mut tables.joins {
+        let (JoinOperator::Join(constraint)
+        | JoinOperator::Inner(constraint)
+        | JoinOperator::Left(constraint)
+        | JoinOperator::LeftOuter(constraint)
+        | JoinOperator::Right(constraint)
+        | JoinOperator::RightOuter(constraint)
+        | JoinOperator::FullOuter(constraint)
+        | JoinOperator::AsOf { constraint, .. }) = &mut join.join_operator
+        else {
+            continue;
+        };
+        if let JoinConstraint::Using(columns) = constraint {
+            columns.iter_mut().for_each(canon_name);
         }
     }
 }
@@ -116,12 +138,25 @@ impl VisitorMut for Normalize<'_> {
         ControlFlow::Continue(())
     }
 
+    fn pre_visit_select(&mut self, select: &mut Select) -> ControlFlow<()> {
+        for from in &mut select.from {
+            canon_using(from);
+        }
+        ControlFlow::Continue(())
+    }
+
     fn pre_visit_relation(&mut self, relation: &mut ObjectName) -> ControlFlow<()> {
         canon_name(relation);
         ControlFlow::Continue(())
     }
 
     fn pre_visit_table_factor(&mut self, factor: &mut TableFactor) -> ControlFlow<()> {
+        if let TableFactor::NestedJoin {
+            table_with_joins, ..
+        } = factor
+        {
+            canon_using(table_with_joins);
+        }
         name_values_columns(factor, &mut self.values_seen);
         let (TableFactor::Table { alias, .. } | TableFactor::Derived { alias, .. }) = factor else {
             return ControlFlow::Continue(());
@@ -2716,6 +2751,31 @@ mod tests {
         );
         for (engine, name) in [("7", "7"), ("7\u{1f}2", "7"), ("A\u{1f}2", "A"), ("a", "a")] {
             assert_eq!(column_name(engine), name);
+        }
+    }
+
+    #[test]
+    fn columns_in_using_are_canonical() {
+        for (sql, from) in [
+            (
+                "select * from t join u using (id, \"k\")",
+                r#""DB"."S"."T" JOIN "DB"."S"."U" USING("ID", "k")"#,
+            ),
+            (
+                "select * from t left join u using (Id) full outer join v using (id)",
+                r#""DB"."S"."T" LEFT JOIN "DB"."S"."U" USING("ID") FULL JOIN "DB"."S"."V" USING("ID")"#,
+            ),
+            (
+                "select * from t join (u join v using (id)) using (id)",
+                r#""DB"."S"."T" JOIN ("DB"."S"."U" JOIN "DB"."S"."V" USING("ID")) USING("ID")"#,
+            ),
+            (
+                "select * from t where exists (select * from u join v using (id))",
+                r#""DB"."S"."T" WHERE EXISTS (SELECT * FROM "DB"."S"."U" JOIN "DB"."S"."V" USING("ID"))"#,
+            ),
+        ] {
+            let rendered = format!("SELECT * FROM {from}");
+            assert_eq!(query(sql).render(&qualify), rendered, "{sql}");
         }
     }
 
