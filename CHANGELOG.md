@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.14.4](https://github.com/yusukensanta/snowmock/compare/v0.14.3...v0.14.4) (2026-12-23)
+
+
+### Bug Fixes
+
+* **exec:** conditions without a column stay above a grand total ([#337](https://github.com/yusukensanta/snowmock/issues/337)) ([5d7b91b](https://github.com/yusukensanta/snowmock/commit/5d7b91b28bdfb10f5bce4a913f81c55f8c4144c9))
+
 ## [0.14.3](https://github.com/yusukensanta/snowmock/compare/v0.14.2...v0.14.3) (2026-12-23)
 
 
