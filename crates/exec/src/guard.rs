@@ -58,6 +58,8 @@ use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::filter::{FilterExec, FilterExecBuilder};
 use datafusion::physical_plan::projection::ProjectionExec;
 
+use crate::week::FUNCTIONS;
+
 /// `rules` with this module's in place of the engine's.
 pub(crate) fn optimizer_rules(
     mut rules: Vec<Arc<dyn OptimizerRule + Send + Sync>>,
@@ -408,7 +410,7 @@ fn guard_first(filter: Filter) -> Result<Transformed<LogicalPlan>> {
 
 /// Functions that have a result for all arguments and that Snowflake evaluates
 /// where they are written.
-const PLAIN: [&str; 20] = [
+const PLAIN: [&str; 19] = [
     EARLY,
     "coalesce",
     "nullif",
@@ -420,7 +422,6 @@ const PLAIN: [&str; 20] = [
     "signum",
     "floor",
     "ceil",
-    "date_part",
     "snowmock_iff_condition",
     "snowmock_nullable",
     "snowmock_case",
@@ -554,14 +555,8 @@ fn call_class(call: &ScalarFunctionExpr, schema: &Schema) -> Class {
         {
             Class::Plain
         }
-        "snowmock_trunc_part"
-        | "dayofweek"
-        | "week"
-        | "weekofyear"
-        | "yearofweek"
-        | "dayofweekiso"
-        | "weekiso"
-        | "yearofweekiso" => Class::Edge,
+        "snowmock_trunc_part" | "date_part" => Class::Edge,
+        _ if FUNCTIONS.iter().any(|f| f.0 == name) => Class::Edge,
         "snowmock_neg" | "snowmock_plus" if call.args().iter().all(numeric) => Class::Plain,
         "snowmock_add" | "snowmock_subtract" if call.args().iter().all(numeric) => Class::Edge,
         _ if PLAIN.contains(&name) => Class::Plain,
@@ -858,7 +853,7 @@ mod tests {
     #[test]
     #[allow(clippy::too_many_lines)] // a list of statements
     fn a_condition_that_can_fail_reads_only_the_rows_kept_before_it() {
-        let cases: [(&str, &[i128]); 44] = [
+        let cases: [(&str, &[i128]); 47] = [
             // A CTE, a derived table, two of them.
             (
                 "with c as (select id, s::date dd from y where k = 'd') select id from c where dd >= '2024-05-01'",
@@ -927,6 +922,19 @@ mod tests {
             ),
             (
                 "with c as (select id, s::date dd from y where iff(k = 'd', 1, 0) % 2 = 1) select id from c where dd >= '2024-05-01'",
+                &[1, 4, 5],
+            ),
+            // Parts of dates count as guards wherever they are written.
+            (
+                "with c as (select id, s::date dd from y where year(iff(k = 'd', '2024-05-17'::date, null)) = 2024) select id from c where dd >= '2024-05-01'",
+                &[1, 4, 5],
+            ),
+            (
+                "select id from y where s::date >= '2024-05-01' and month(iff(k = 'd', '2024-05-17'::date, null)) = 5",
+                &[1, 4, 5],
+            ),
+            (
+                "select id from y where s::date >= '2024-05-01' and date_part('hour', iff(k = 'd', '2024-05-17 01:00:00'::timestamp, null)) = 1",
                 &[1, 4, 5],
             ),
             // The outer condition makes the inner one redundant.

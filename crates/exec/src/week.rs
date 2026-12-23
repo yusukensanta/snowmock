@@ -108,7 +108,7 @@ impl Measure {
 }
 
 /// Each function's name, what it reads and whether it is an ISO form.
-const FUNCTIONS: [(&str, Measure, bool); 16] = [
+pub(crate) const FUNCTIONS: [(&str, Measure, bool); 16] = [
     ("year", Measure::Year, false),
     ("quarter", Measure::Quarter, false),
     ("month", Measure::Month, false),
