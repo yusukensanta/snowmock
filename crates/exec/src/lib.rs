@@ -29,6 +29,7 @@ mod decode;
 mod exact_statistics;
 mod guard;
 mod iff;
+mod in_order;
 mod int_args;
 mod literal;
 mod ltz;
@@ -2219,8 +2220,17 @@ mod tests {
         let sides: Vec<String> = (50..95)
             .map(|price| format!(r#"CAST(T."PRICE" AS DECIMAL(4,0)) = {price}"#))
             .collect();
+        // The pruner looks through casts and signs.
+        let negated: Vec<String> = (50..95)
+            .map(|price| format!(r#"-CAST(T."PRICE" AS DECIMAL(5,1)) = -{price}.0"#))
+            .collect();
+        let casts = (5..10).fold(r#"T."PRICE""#.to_string(), |value, digits| {
+            format!("CAST({value} AS DECIMAL({digits},1))")
+        });
         for (filter, scanned) in [
             (sides.join(" OR ").as_str(), 1),
+            (negated.join(" OR ").as_str(), 1),
+            (format!("{casts} IN ({})", numbers(45)).as_str(), 1),
             // The engine prunes with a list of a column up to 20 values.
             (format!(r#"T."ID" IN ({})"#, numbers(20)).as_str(), 1),
             (format!(r#"T."ID" IN ({})"#, numbers(45)).as_str(), 3),

@@ -19,8 +19,8 @@
 //! This module corrects each where it happens. The filter pushdown and the
 //! elimination are wrapped ([`PushDownFilters`], [`EliminateCommon`]), a
 //! projection that can fail is pinned above its input ([`PinProjections`]), and
-//! as the last step a filter is split so that each condition that can fail has
-//! a filter of its own ([`SplitFilters`]).
+//! as the last step a filter evaluates each condition that can fail on the rows
+//! that those before it keep ([`GuardFilters`]).
 //!
 //! A condition that can fail stays above a join, and a copy that can't goes
 //! below it ([`early`]), so table scans still prune with it. Not every condition
@@ -30,7 +30,7 @@
 //! ([`Class::Edge`]).
 
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use arrow::datatypes::{DataType, Schema, TimeUnit};
@@ -57,10 +57,10 @@ use datafusion::optimizer::push_down_filter::PushDownFilter;
 use datafusion::optimizer::simplify_expressions::simplify_predicates;
 use datafusion::physical_expr::expressions::{
     BinaryExpr, CaseExpr, CastExpr, Column, InListExpr, IsNotNullExpr, IsNullExpr, LikeExpr,
-    Literal, NegativeExpr, NotExpr, TryCastExpr, case, lit,
+    Literal, NegativeExpr, NotExpr, TryCastExpr,
 };
 use datafusion::physical_expr::scalar_subquery::ScalarSubqueryExpr;
-use datafusion::physical_expr::utils::split_conjunction;
+use datafusion::physical_expr::utils::{collect_columns, split_conjunction};
 use datafusion::physical_expr::{PhysicalExpr, ScalarFunctionExpr, create_physical_expr};
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_optimizer::optimizer::PhysicalOptimizer;
@@ -71,6 +71,7 @@ use datafusion::physical_plan::joins::{HashJoinExec, NestedLoopJoinExec};
 use datafusion::physical_plan::projection::ProjectionExec;
 use snowmock_sql::{CAST_BINARY_LENGTH, CAST_VARCHAR_LENGTH};
 
+use crate::in_order::InOrder;
 use crate::week::FUNCTIONS;
 
 /// `rules` with this module's in place of the engine's.
@@ -100,7 +101,7 @@ pub(crate) fn physical_optimizer_rules() -> Vec<Arc<dyn PhysicalOptimizerRule + 
     }
     let at = rules.iter().position(|r| r.name() == "ProjectionPushdown");
     rules.insert(at.unwrap_or(rules.len()), Arc::new(PinProjections));
-    rules.push(Arc::new(SplitFilters));
+    rules.push(Arc::new(GuardFilters));
     rules
 }
 
@@ -133,20 +134,16 @@ impl OptimizerRule for PushDownFilters {
             conditions.splice(0..0, split_conjunction_owned(below.predicate.clone()));
             input = Arc::clone(&below.input);
         }
-        let mut once = Vec::new();
-        for condition in conditions {
-            let is_known = |c: &Expr| Early::same(c, &condition);
-            if condition.is_volatile() || !once.iter().any(is_known) {
-                once.push(condition);
-            }
-        }
+        let mut known = HashSet::new();
+        conditions.retain(|c| c.is_volatile() || known.insert(Early::key(c)));
         // The engine leaves the order alone when there is nothing to simplify.
-        let mut pushed = simplify(once, &[])?;
+        let mut pushed = simplify(conditions, &[])?;
         // With filters below joined to it, this one must not be passed on as it was,
         // or the engine joins them in its own order.
         let merged = !Arc::ptr_eq(&input, &filter.input);
         let mut held = Vec::new();
         if let LogicalPlan::Join(join) = input.as_ref() {
+            let mut copied = Vec::new();
             for condition in std::mem::take(&mut pushed) {
                 let side = side_of(&condition, join);
                 let class = side.and_then(|_| class_of(&condition, input.schema()));
@@ -157,9 +154,12 @@ impl OptimizerRule for PushDownFilters {
                 // A join can return each row many times, so drop below it what
                 // the condition is sure to drop above it.
                 if side.is_some_and(|side| keeps_rows(join.join_type, side)) {
-                    pushed.extend(early(&condition, input.schema())?);
+                    copied.push(condition.clone());
                 }
                 held.push(condition);
+            }
+            for condition in equal_to_any(copied, true, input.schema())? {
+                pushed.extend(early(&condition, input.schema())?);
             }
         }
         let mut plan = match conjunction(pushed) {
@@ -234,7 +234,7 @@ fn early(condition: &Expr, schema: &DFSchema) -> Result<Option<Expr>> {
         }
         if b.op == Operator::Or {
             let sides = split_binary_owned(condition.clone(), Operator::Or);
-            let sides = equal_to_any(sides, schema)?;
+            let sides = equal_to_any(sides, false, schema)?;
             let sides = sides.iter().map(side).collect::<Result<Option<Vec<_>>>>()?;
             return Ok(sides.and_then(disjunction));
         }
@@ -266,25 +266,32 @@ fn never_fails(expr: &Expr, schema: &DFSchema) -> bool {
 
 /// `sides` of an `OR`, with those that compare one conversion with constants of
 /// its type as one `IN` list in the place of the first, which converts once. The
-/// engine makes the same list of the condition itself, but later.
-fn equal_to_any(sides: Vec<Expr>, schema: &DFSchema) -> Result<Vec<Expr>> {
+/// engine makes the same list of the condition itself, but later. If `negated`,
+/// sides of an `AND`, and a `NOT IN` list of those with `<>`.
+fn equal_to_any(sides: Vec<Expr>, negated: bool, schema: &DFSchema) -> Result<Vec<Expr>> {
+    let op = if negated {
+        Operator::NotEq
+    } else {
+        Operator::Eq
+    };
     let mut lists: HashMap<Expr, usize> = HashMap::new();
     let mut result: Vec<Expr> = Vec::with_capacity(sides.len());
     for side in sides {
         if let Expr::BinaryExpr(b) = &side
-            && b.op == Operator::Eq
+            && b.op == op
             && !matches!(b.left.as_ref(), Expr::Column(_))
             && is_exact(b, schema)?
         {
             let at = *lists.entry(b.left.as_ref().clone()).or_insert(result.len());
+            let value = b.right.as_ref().clone();
             match result.get_mut(at) {
-                Some(Expr::InList(i)) => i.list.push(b.right.as_ref().clone()),
-                _ => result.push(
-                    b.left
-                        .as_ref()
-                        .clone()
-                        .in_list(vec![b.right.as_ref().clone()], false),
-                ),
+                None => result.push(side),
+                Some(Expr::InList(i)) => i.list.push(value),
+                Some(first) => {
+                    if let Expr::BinaryExpr(f) = std::mem::take(first) {
+                        *first = f.left.in_list(vec![*f.right, value], negated);
+                    }
+                }
             }
         } else {
             result.push(side);
@@ -680,20 +687,21 @@ impl Early {
         Ok(Expr::ScalarFunction(call))
     }
 
-    /// Whether `a` and `b` are one condition, or early copies of one on the same
-    /// columns, also as sides of an `OR` or `AND`: the engine's rules run several times
-    /// and simplify the first copy between.
-    fn same(a: &Expr, b: &Expr) -> bool {
-        if let (Expr::BinaryExpr(a), Expr::BinaryExpr(b)) = (a, b)
-            && matches!(a.op, Operator::And | Operator::Or)
-        {
-            return a.op == b.op && Self::same(&a.left, &b.left) && Self::same(&a.right, &b.right);
+    /// What two conditions have in common if they are one, or are early copies of one
+    /// on the same columns, also as sides of an `OR` or `AND`: the engine's rules run
+    /// several times and simplify the first copy between.
+    fn key(condition: &Expr) -> Expr {
+        match condition {
+            Expr::BinaryExpr(b) if matches!(b.op, Operator::And | Operator::Or) => {
+                logical_expr::binary_expr(Self::key(&b.left), b.op, Self::key(&b.right))
+            }
+            Expr::ScalarFunction(f) if f.func.name() == EARLY => {
+                let columns: BTreeSet<_> = condition.column_refs().into_iter().cloned().collect();
+                let columns = columns.into_iter().map(Expr::Column).collect();
+                Expr::ScalarFunction(ScalarFunction::new_udf(Arc::clone(&f.func), columns))
+            }
+            _ => condition.clone(),
         }
-        let of = |e: &Expr| match e {
-            Expr::ScalarFunction(f) => Some(f.func.inner().downcast_ref::<Self>()?.of.clone()),
-            _ => None,
-        };
-        a == b || of(a).is_some_and(|a| of(b) == Some(a)) && a.column_refs() == b.column_refs()
     }
 }
 
@@ -747,13 +755,10 @@ const PRUNED: usize = 20;
 /// takes longer than it is likely to save.
 const LONGEST_SPLIT: usize = 1000;
 
-/// The most casts around a column for which a list is split.
-const PRUNED_CASTS: usize = 4;
-
 /// `condition` with each long `IN` list as an `OR` of lists short enough to prune
 /// with: [`equal_to_any`] makes a long one of conditions that prune one by one.
 /// Only lists that are sides of the condition's `AND`s and `OR`s, and only those of
-/// a column or its casts: the pruner has no use for others, and a list inside the
+/// a column, its casts and their negations: the pruner has no use for others, and a list inside the
 /// operand of another would be copied once for each part of that one.
 fn in_short_lists(condition: Expr) -> Expr {
     match condition {
@@ -765,7 +770,7 @@ fn in_short_lists(condition: Expr) -> Expr {
         Expr::InList(i)
             if !i.negated
                 && (PRUNED + 1..=LONGEST_SPLIT).contains(&i.list.len())
-                && is_cast_column(&i.expr, PRUNED_CASTS) =>
+                && is_cast_column(&i.expr) =>
         {
             let lists = i.list.chunks(PRUNED);
             let lists = lists.map(|list| i.expr.as_ref().clone().in_list(list.to_vec(), false));
@@ -775,13 +780,13 @@ fn in_short_lists(condition: Expr) -> Expr {
     }
 }
 
-/// Whether `expr` is a column inside at most `casts` casts.
-fn is_cast_column(expr: &Expr, casts: usize) -> bool {
+/// Whether `expr` is a column inside any casts and negations.
+fn is_cast_column(expr: &Expr) -> bool {
     match expr {
         Expr::Column(_) => true,
-        Expr::Cast(Cast { expr, .. }) | Expr::TryCast(TryCast { expr, .. }) => {
-            casts > 0 && is_cast_column(expr, casts - 1)
-        }
+        Expr::Cast(Cast { expr, .. })
+        | Expr::TryCast(TryCast { expr, .. })
+        | Expr::Negative(expr) => is_cast_column(expr),
         _ => false,
     }
 }
@@ -794,16 +799,22 @@ fn is_cast_column(expr: &Expr, casts: usize) -> bool {
 /// ones may rely on them.
 fn simplify(mut conditions: Vec<Expr>, known: &[Expr]) -> Result<Vec<Expr>> {
     // What is left of an `OR` can be a comparison that makes others redundant.
-    loop {
-        let simplified = simplify_once(conditions.clone(), known)?;
+    for _ in 0..PASSES {
+        let simplified = simplify_once(conditions.clone(), known, true)?;
         if simplified == conditions {
             return Ok(simplified);
         }
         conditions = simplified;
     }
+    simplify_once(conditions, known, false)
 }
 
-fn simplify_once(conditions: Vec<Expr>, known: &[Expr]) -> Result<Vec<Expr>> {
+/// How many times an `OR` is simplified. Each could decide the next one in a list of
+/// any length.
+const PASSES: usize = 8;
+
+/// [`simplify`] once, with the sides of each `OR` only if `sides`.
+fn simplify_once(conditions: Vec<Expr>, known: &[Expr], sides: bool) -> Result<Vec<Expr>> {
     let compared = conditions.iter().filter(|c| compared_column(c).is_some());
     let mut left = simplify_predicates(compared.cloned().collect())?;
     let known = simplify_predicates(known.iter().chain(&left).cloned().collect())?;
@@ -816,8 +827,10 @@ fn simplify_once(conditions: Vec<Expr>, known: &[Expr]) -> Result<Vec<Expr>> {
         let is_compared = compared_column(&condition).is_some();
         let simplified = if is_compared {
             left.contains(&condition).then(|| condition.clone())
-        } else {
+        } else if sides {
             Some(simplify_sides(&condition, &known)?)
+        } else {
+            Some(condition.clone())
         };
         if simplified.as_ref() == Some(&never[0]) {
             return Ok(never);
@@ -904,6 +917,17 @@ fn compared_column(condition: &Expr) -> Option<&datafusion::common::Column> {
 /// The class of a condition before it is planned. Conditions the engine has no
 /// physical form for yet, such as those with a subquery, have none.
 fn class_of(condition: &Expr, schema: &DFSchema) -> Option<(Class, bool)> {
+    match condition {
+        Expr::BinaryExpr(b) if matches!(b.op, Operator::And | Operator::Or) => {
+            let (left, right) = (class_of(&b.left, schema)?, class_of(&b.right, schema)?);
+            return Some((left.0.max(right.0), left.1 | right.1));
+        }
+        // Planning a list takes long, as it makes a set of the values.
+        Expr::InList(i) if i.list.iter().all(|value| value.as_literal().is_some()) => {
+            return class_of(&i.expr, schema);
+        }
+        _ => {}
+    }
     let planned = create_physical_expr(
         condition,
         schema,
@@ -1164,6 +1188,7 @@ fn classify(expr: &Arc<dyn PhysicalExpr>, schema: &Schema) -> (Class, bool) {
         || expr.is::<IsNotNullExpr>()
         || expr.is::<InListExpr>()
         || expr.is::<CaseExpr>()
+        || expr.is::<InOrder>()
     {
         Class::Plain
     } else {
@@ -1447,14 +1472,14 @@ impl PhysicalOptimizerRule for PinProjections {
     }
 }
 
-/// Gives each condition that can fail a filter of its own, above one with the
-/// conditions before it.
+/// Evaluates each condition of a filter that can fail only on the rows that those
+/// before it keep.
 #[derive(Debug)]
-struct SplitFilters;
+struct GuardFilters;
 
-impl PhysicalOptimizerRule for SplitFilters {
+impl PhysicalOptimizerRule for GuardFilters {
     fn name(&self) -> &'static str {
-        "snowmock_split_filters"
+        "snowmock_guard_filters"
     }
 
     fn schema_check(&self) -> bool {
@@ -1473,32 +1498,15 @@ impl PhysicalOptimizerRule for SplitFilters {
             let schema = filter.input().schema();
             let conditions = split_conjunction(filter.predicate()).into_iter();
             let conditions = conditions
-                .map(|c| guard_branches(Arc::clone(c), &schema))
-                .collect::<Result<Vec<_>>>()?;
-            let conditions = ordered(conditions, &schema);
-            let mut steps: Vec<Arc<dyn PhysicalExpr>> = Vec::new();
-            for (condition, class) in conditions {
-                let condition = without_early(condition)?;
-                match steps.last_mut() {
-                    Some(step) if !class.can_fail() => *step = and(Arc::clone(step), condition),
-                    _ => steps.push(condition),
-                }
-            }
-            let Some(last) = steps.pop() else {
+                .map(|c| guard_branches(Arc::clone(c), &schema, &|_| None))
+                .collect();
+            let guarded = in_order(ordered(conditions, &schema), Operator::And);
+            let guarded = guarded.map(without_early).transpose()?;
+            let Some(guarded) = guarded.filter(|guarded| !guarded.eq(filter.predicate())) else {
                 return Ok(Transformed::no(plan));
             };
-            if steps.is_empty() && last.eq(filter.predicate()) {
-                return Ok(Transformed::no(plan));
-            }
-            let mut input = Arc::clone(filter.input());
-            for step in steps {
-                input = Arc::new(FilterExecBuilder::new(step, input).build()?);
-            }
-            let split = FilterExecBuilder::from(filter)
-                .with_input(input)
-                .with_predicate(last)
-                .build()?;
-            Ok(Transformed::yes(Arc::new(split)))
+            let filter = FilterExecBuilder::from(filter).with_predicate(guarded);
+            Ok(Transformed::yes(Arc::new(filter.build()?)))
         })
         .data()
     }
@@ -1526,14 +1534,18 @@ fn without_early(condition: Arc<dyn PhysicalExpr>) -> Result<Arc<dyn PhysicalExp
 fn guarded_join(plan: &Arc<dyn ExecutionPlan>) -> Result<Option<Arc<dyn ExecutionPlan>>> {
     if let Some(join) = plan.downcast_ref::<HashJoinExec>()
         && let Some(filter) = join.filter()
-        && let Some(filter) = guarded_pairs(filter)?
+        && let Some(filter) = guarded_pairs(filter, false)
     {
         let join = join.builder().with_filter(Some(filter)).build()?;
         return Ok(Some(Arc::new(join)));
     }
     if let Some(join) = plan.downcast_ref::<NestedLoopJoinExec>()
         && let Some(filter) = join.filter()
-        && let Some(filter) = guarded_pairs(filter)?
+        && let Some(filter) = guarded_pairs(
+            filter,
+            // The engine doesn't move these conditions.
+            !matches!(join.join_type(), JoinType::LeftMark | JoinType::RightMark),
+        )
     {
         let join = NestedLoopJoinExec::try_new(
             Arc::clone(join.left()),
@@ -1549,30 +1561,71 @@ fn guarded_join(plan: &Arc<dyn ExecutionPlan>) -> Result<Option<Arc<dyn Executio
 
 /// `filter` with each condition that can fail evaluated only on the pairs that
 /// those before it keep. `None` if there is only one, or if none can fail but at
-/// the end of a type's range: a `CASE` is slow on this many rows.
-fn guarded_pairs(filter: &JoinFilter) -> Result<Option<JoinFilter>> {
+/// the end of a type's range: [`InOrder`] is slow on this many rows.
+///
+/// If `moves`, the engine will move each part that reads one input of the join
+/// below it, where nothing guards that part but what moves with it.
+fn guarded_pairs(filter: &JoinFilter, moves: bool) -> Option<JoinFilter> {
     let schema = filter.schema();
     let joined = filter
         .expression()
         .downcast_ref::<BinaryExpr>()
         .is_some_and(|b| matches!(b.op(), Operator::And | Operator::Or));
     if !joined || classify(filter.expression(), schema).0 < Class::Number {
-        return Ok(None);
+        return None;
     }
+    let input = |e: &Arc<dyn PhysicalExpr>| {
+        let columns = collect_columns(e);
+        let mut inputs = columns
+            .iter()
+            .map(|c| filter.column_indices()[c.index()].side);
+        let first = inputs.next().filter(|_| moves)?;
+        inputs.all(|input| input == first).then_some(first)
+    };
     let conditions = split_conjunction(filter.expression()).into_iter();
     let conditions = conditions
-        .map(|c| guard_branches(Arc::clone(c), schema))
-        .collect::<Result<Vec<_>>>()?;
-    let conditions = ordered(conditions, schema).into_iter().map(|(c, _)| c);
-    let guarded = nested(conditions.collect(), Operator::And)?;
-    Ok(guarded.map(|guarded| {
-        JoinFilter::new(
-            guarded,
-            filter.column_indices().to_vec(),
-            Arc::clone(schema),
-        )
-    }))
+        .map(|c| guard_branches(Arc::clone(c), schema, &input))
+        .collect();
+    let conditions = by_input(ordered(conditions, schema), Operator::And, &input);
+    let guarded = in_order(conditions, Operator::And)?;
+    Some(JoinFilter::new(
+        guarded,
+        filter.column_indices().to_vec(),
+        Arc::clone(schema),
+    ))
 }
+
+/// `sides` of an `op` with those that read the same `input` of a join as one side, in
+/// the place of the first.
+fn by_input(
+    sides: Vec<(Arc<dyn PhysicalExpr>, Class)>,
+    op: Operator,
+    input: Input,
+) -> Vec<(Arc<dyn PhysicalExpr>, Class)> {
+    let mut groups: Vec<(Option<JoinSide>, Vec<_>)> = Vec::new();
+    for side in sides {
+        let of = input(&side.0);
+        match groups
+            .iter_mut()
+            .find(|group| of.is_some() && group.0 == of)
+        {
+            Some(group) => group.1.push(side),
+            None => groups.push((of, vec![side])),
+        }
+    }
+    let join = |group: Vec<(_, Class)>| {
+        let class = group.iter().map(|(_, class)| *class).max()?;
+        Some((in_order(group, op)?, class))
+    };
+    groups
+        .into_iter()
+        .filter_map(|group| join(group.1))
+        .collect()
+}
+
+/// The input of a join that a condition reads, if it reads only one and the engine
+/// may move it there.
+type Input<'a> = &'a dyn Fn(&Arc<dyn PhysicalExpr>) -> Option<JoinSide>;
 
 /// The conditions of a filter, in the order Snowflake evaluates them.
 fn ordered(
@@ -1618,49 +1671,49 @@ fn numbers_last<T>(conditions: &mut [(T, Class)]) {
 }
 
 /// `condition` with each side of an `OR`, and of an `AND` inside one, evaluated only
-/// on the rows that the sides before it leave undecided. The engine's `CASE` does
-/// that. A filter treats NULL as false, and so does this.
+/// on the rows that the sides before it leave undecided. For a condition of a filter
+/// or a join, or a side of one's `AND`s and `OR`s: there NULL is as good as false.
 fn guard_branches(
     condition: Arc<dyn PhysicalExpr>,
     schema: &Schema,
-) -> Result<Arc<dyn PhysicalExpr>> {
+    input: Input,
+) -> Arc<dyn PhysicalExpr> {
     let Some(binary) = condition.downcast_ref::<BinaryExpr>() else {
-        return Ok(condition);
+        return condition;
     };
     let op = *binary.op();
     if !matches!(op, Operator::Or | Operator::And) || !classify(&condition, schema).0.can_fail() {
-        return Ok(condition);
+        return condition;
     }
     let mut sides = Vec::new();
     for side in sides_of(&condition, op) {
-        let side = guard_branches(side, schema)?;
+        let side = guard_branches(side, schema, input);
         let class = classify(&side, schema).0;
         sides.push((side, class));
     }
     numbers_last(&mut sides);
-    let sides = sides.into_iter().map(|(side, _)| side).collect();
-    Ok(nested(sides, op)?.unwrap_or(condition))
+    in_order(by_input(sides, op, input), op).unwrap_or(condition)
 }
 
-/// `sides` joined by `op` (`AND` or `OR`) as a `CASE` in a `CASE`.
-fn nested(
-    sides: Vec<Arc<dyn PhysicalExpr>>,
+/// `sides` joined by `op` (`AND` or `OR`), each that can fail evaluated only on the
+/// rows that those before it leave undecided.
+fn in_order(
+    sides: Vec<(Arc<dyn PhysicalExpr>, Class)>,
     op: Operator,
-) -> Result<Option<Arc<dyn PhysicalExpr>>> {
-    let mut sides = sides.into_iter().rev();
-    let Some(mut guarded) = sides.next() else {
-        return Ok(None);
-    };
-    for side in sides {
-        let decided = lit(ScalarValue::from(op == Operator::Or));
-        let (then, otherwise) = if op == Operator::Or {
-            (decided, guarded)
-        } else {
-            (guarded, decided)
-        };
-        guarded = case(None, vec![(side, then)], Some(otherwise))?;
+) -> Option<Arc<dyn PhysicalExpr>> {
+    let mut steps: Vec<Arc<dyn PhysicalExpr>> = Vec::new();
+    for (side, class) in sides {
+        match steps.last_mut() {
+            Some(step) if !class.can_fail() => {
+                *step = Arc::new(BinaryExpr::new(Arc::clone(step), op, side));
+            }
+            _ => steps.push(side),
+        }
     }
-    Ok(Some(guarded))
+    if steps.len() > 1 {
+        return Some(Arc::new(InOrder::new(op, steps)));
+    }
+    steps.pop()
 }
 
 /// The sides of nested `op`s, in order.
@@ -1675,14 +1728,12 @@ fn sides_of(expr: &Arc<dyn PhysicalExpr>, op: Operator) -> Vec<Arc<dyn PhysicalE
     }
 }
 
-fn and(left: Arc<dyn PhysicalExpr>, right: Arc<dyn PhysicalExpr>) -> Arc<dyn PhysicalExpr> {
-    Arc::new(BinaryExpr::new(left, Operator::And, right))
-}
-
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
 
+    use arrow::array::AsArray;
+    use arrow::datatypes::Int64Type;
     use datafusion::execution::session_state::SessionStateBuilder;
     use datafusion::physical_optimizer::optimizer::PhysicalOptimizer;
     use datafusion::physical_plan::displayable;
@@ -2676,23 +2727,270 @@ mod tests {
         }
     }
 
-    /// One that can fail has its own filter, above the one it relies on.
+    /// One that can fail comes after the one it relies on, in the same filter.
     #[tokio::test]
-    async fn a_condition_that_can_fail_has_its_own_filter() {
+    async fn a_condition_that_can_fail_is_evaluated_in_order() {
         let y = "(values (1, 'd', '2024-05-17'), (2, 'x', 'abc')) y(id, k, s)";
         let sql = format!(
             "select id from (select id, s::date dd from {y} where k = 'd') c where dd >= '2024-05-01'"
         );
         let plan = physical(&sql, true).await;
-        let filters: Vec<&str> = plan.lines().filter(|l| l.contains("FilterExec")).collect();
-        assert_eq!(filters.len(), 2, "{plan}");
+        assert_eq!(plan.matches("FilterExec").count(), 1, "{plan}");
+        let (guard, guarded) = plan.split_once(" = d AND ").unwrap();
+        assert!(guard.contains("FilterExec: IN ORDER ("), "{plan}");
         assert!(
-            filters[0].contains("CAST") && !filters[0].contains("= d"),
+            !guard.contains("CAST") && guarded.starts_with("CAST"),
             "{plan}"
         );
-        assert!(
-            filters[1].contains("= d") && !filters[1].contains("CAST"),
-            "{plan}"
+    }
+
+    /// A table with `count` columns of text, and the `OR` of `side` for each of them.
+    fn wide(count: usize, side: impl Fn(usize) -> String) -> (String, String) {
+        let row = |id: usize, q: usize, first: &str, others: &str, last: &str| {
+            let mut texts = vec![others; count];
+            texts[0] = first;
+            texts[count - 1] = last;
+            format!("({id}, {q}, {})", texts.join(", "))
+        };
+        let rows = [
+            row(1, 1, "'7'", "'7'", "'100'"),
+            row(2, 1, "'7'", "'7'", "'7'"),
+            row(3, 0, "'100'", "'zz'", "'zz'"),
+            row(4, 1, "null", "null", "null"),
+            row(5, 0, "'zz'", "'zz'", "'zz'"),
+        ];
+        let names: Vec<String> = (0..count).map(|n| format!("c{n}")).collect();
+        let table = format!(
+            "with w as (select * from (values {}) w(id, q, {}))",
+            rows.join(", "),
+            names.join(", ")
+        );
+        let sides: Vec<String> = (0..count).map(side).collect();
+        (table, format!("({})", sides.join(" or ")))
+    }
+
+    /// The ids that the statement `sql` returns, sorted. In a debug build the engine's
+    /// own planning of 100 sides takes more stack than a thread has by default.
+    fn wide_ids(sql: &str) -> Vec<i64> {
+        let sql = sql.to_string();
+        let run = move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let plan = physical_plan(&sql, true).await;
+                let batches = datafusion::physical_plan::collect(plan, Arc::default());
+                let mut ids = Vec::new();
+                for batch in batches.await.unwrap() {
+                    let column = arrow::compute::cast(batch.column(0), &DataType::Int64).unwrap();
+                    ids.extend(column.as_primitive::<Int64Type>().values());
+                }
+                ids.sort_unstable();
+                ids
+            })
+        };
+        let thread = std::thread::Builder::new().stack_size(64 << 20);
+        thread.spawn(run).unwrap().join().unwrap()
+    }
+
+    /// Each side reads only the rows that no side before it decides, of any number of
+    /// columns. NULL is not false under a `NOT` and an `IS NULL`.
+    #[test]
+    fn conditions_on_many_columns_keep_the_same_rows() {
+        for count in [2, 30, 200] {
+            let (w, any) = wide(count, |n| format!("c{n}::int = 100"));
+            let (_, guarded) = wide(count, |n| format!("(q > 0 and c{n}::int = 100)"));
+            let (_, pair) = wide(count, |n| format!("w.c{n}::int + u.q = 101"));
+            let (_, guarded_pair) = wide(count, |n| {
+                format!("(w.q >= u.q and w.c{n}::int + u.q = 101)")
+            });
+            let all = any.replace(" or ", " and ").replace("= 100", "< 100");
+            let all_pairs = pair.replace(" or ", " and ").replace("= 101", "< 101");
+            // On keys, and on pairs of any rows.
+            let on = |on: &str| {
+                format!(
+                    "select iff(u.r is null, 0, w.id) from w \
+                     left join (values (1, 1), (2, 1), (3, 1), (4, 1)) u(r, q) on w.id = u.r and {on}"
+                )
+            };
+            let on_any = |on: &str| {
+                format!(
+                    "select iff(u.r is null, 0, w.id) from w \
+                     left join (values (0)) u(r) on w.id > u.r and {on}"
+                )
+            };
+            for (sql, want) in [
+                (
+                    format!("select id from w where id < 5 and {any}"),
+                    vec![1, 3],
+                ),
+                (
+                    format!("select id from w where id < 5 and not {any}"),
+                    vec![2],
+                ),
+                (format!("select id from w where id < 5 and {all}"), vec![2]),
+                (
+                    format!("select id from w where id < 5 and (id = 1 or {all})"),
+                    vec![1, 2],
+                ),
+                (
+                    format!("select id from w where id in (1, 2, 4) and {any} is null"),
+                    vec![4],
+                ),
+                (
+                    format!("select id from w where id in (1, 2, 4) and not ({any} is null)"),
+                    vec![1, 2],
+                ),
+                (format!("select id from w where {guarded}"), vec![1]),
+                (
+                    format!(
+                        "select w.id from w join (values (1), (3)) u(r) on w.id = u.r where {any}"
+                    ),
+                    vec![1, 3],
+                ),
+                (on(&pair), vec![0, 0, 0, 1, 3]),
+                (on(&guarded_pair), vec![0, 0, 0, 0, 1]),
+                (on(&all_pairs), vec![0, 0, 0, 0, 2]),
+                (on_any(&guarded), vec![0, 0, 0, 0, 1]),
+            ] {
+                let sql = format!("{w} {sql}");
+                assert_eq!(
+                    wide_ids(&sql),
+                    want,
+                    "{count}: {}",
+                    &sql[w.len()..].chars().take(200).collect::<String>()
+                );
+            }
+        }
+    }
+
+    /// An expression that repeated its sides, or an operator for each of them, would
+    /// make planning grow faster than the condition.
+    #[tokio::test]
+    async fn a_plan_grows_with_the_number_of_columns() {
+        let sides: [fn(usize) -> String; 3] = [
+            |n| format!("w.c{n}::int = 100"),
+            |n| format!("(w.q > 0 and w.c{n}::int = 100)"),
+            |n| format!("(w.id = 1 or w.c{n}::int < 100 and w.q > w.c{n}::int)"),
+        ];
+        for side in sides {
+            for op in [" or ", " and "] {
+                for from in ["w where", "w left join (values (1)) u(r) on w.id > u.r and"] {
+                    let mut sizes = Vec::new();
+                    for count in [15, 30, 60] {
+                        let (w, any) = wide(count, side);
+                        let condition = any
+                            .replace(") or (", &format!("){op}("))
+                            .replace("100 or w", &format!("100{op}w"));
+                        let plan = physical_plan(
+                            &format!("{w} select w.id from {from} {condition}"),
+                            true,
+                        )
+                        .await;
+                        let (mut nodes, mut filters) = (0, 0);
+                        plan.apply(|node| {
+                            filters += usize::from(node.is::<FilterExec>());
+                            let mut count = |e: &Arc<dyn PhysicalExpr>| {
+                                e.apply(|_| {
+                                    nodes += 1;
+                                    Ok(TreeNodeRecursion::Continue)
+                                })
+                            };
+                            if let Some(filter) = node.downcast_ref::<FilterExec>() {
+                                count(filter.predicate())?;
+                            }
+                            if let Some(projection) = node.downcast_ref::<ProjectionExec>() {
+                                for e in projection.expr() {
+                                    count(&e.expr)?;
+                                }
+                            }
+                            if let Some(join) = node.downcast_ref::<NestedLoopJoinExec>()
+                                && let Some(filter) = join.filter()
+                            {
+                                count(filter.expression())?;
+                            }
+                            Ok(TreeNodeRecursion::Continue)
+                        })
+                        .unwrap();
+                        assert!(filters <= 1, "{filters} filters");
+                        assert!(nodes > count, "{nodes}: {from} {condition}");
+                        sizes.push(nodes);
+                    }
+                    assert!(sizes[2] <= sizes[0] * 5, "{sizes:?}: {from} {op}");
+                }
+            }
+        }
+    }
+
+    /// A comparison with NaN stays what it is, beside a list of the other values.
+    #[test]
+    fn nan_is_not_in_a_list_of_equal_values() {
+        let field = arrow::datatypes::Field::new("n", DataType::Utf8, true);
+        let schema = DFSchema::try_from(Schema::new(vec![field])).unwrap();
+        let number = Expr::Cast(Cast::new(
+            Box::new(Expr::Column("n".into())),
+            DataType::Float64,
+        ));
+        let float = |value: f64| Expr::Literal(ScalarValue::Float64(Some(value)), None);
+        let sides = [f64::NAN, 1.0, 0.0, 2.0].map(|v| number.clone().eq(float(v)));
+        assert_eq!(
+            equal_to_any(sides.to_vec(), false, &schema).unwrap(),
+            [
+                sides[0].clone(),
+                number.clone().in_list(vec![float(1.0), float(2.0)], false),
+                sides[2].clone(),
+            ]
+        );
+        let value = "iff(y.id = 4, 'nan', y.id::varchar)::float";
+        let any = |values: &[&str]| {
+            let sides = values.iter().map(|v| format!("{value} = {v}"));
+            format!("({})", sides.collect::<Vec<_>>().join(" or "))
+        };
+        for (condition, want) in [
+            (any(&["'nan'::float", "1", "0", "2"]), vec![1, 2, 4]),
+            (any(&["1", "2", "'nan'::float"]), vec![1, 2, 4]),
+            (any(&["1", "0", "2"]), vec![1, 2]),
+        ] {
+            assert_eq!(ids(&joined(&condition)), Ok(want), "{condition}");
+        }
+    }
+
+    /// A list of one conversion's `<>` has one copy, as one of its `=` has.
+    #[tokio::test]
+    async fn conditions_that_exclude_many_values_have_one_copy_below_a_join() {
+        let excluded = |values: &[i32]| {
+            let sides = values.iter().map(|n| format!("y.id::varchar::int <> {n}"));
+            sides.collect::<Vec<_>>().join(" and ")
+        };
+        let others: Vec<i32> = (100..140).collect();
+        let all = excluded(&[&[3, 6, 4], others.as_slice()].concat());
+        let sql = format!("with {Y} {}", joined(&all));
+        let plan = physical(&sql, true).await;
+        assert_eq!(plan.matches(COPY).count(), 1, "{plan}");
+        // Without the copy the `ON` reads the text of rows 3 and 6.
+        assert_eq!(ids(&joined(&all)), Ok(vec![1, 2]));
+        let null = format!("{all} and y.id::varchar::int <> null");
+        assert_eq!(ids(&joined(&null)), Ok(vec![]));
+    }
+
+    /// Each `OR` is decided by the one before it, more of them than are simplified.
+    #[test]
+    fn a_chain_of_conditions_keeps_the_same_rows() {
+        let count = 3 * PASSES;
+        let (w, _) = wide(count, |_| String::new());
+        let chain = |last: &str| {
+            let sides = (1..count - 1).map(|n| format!("(c{} = '1' or c{n} = '7')", n - 1));
+            let sides = sides.collect::<Vec<_>>().join(" and ");
+            format!("{w} select id from w where c0 = '7' and {sides} and {last}")
+        };
+        let last = count - 1;
+        assert_eq!(wide_ids(&chain(&format!("c{last}::int >= 7"))), [1, 2]);
+        assert_eq!(
+            wide_ids(&chain(&format!(
+                "(c{} = '1' or c{last}::int > 7)",
+                last - 1
+            ))),
+            [1]
         );
     }
 }
