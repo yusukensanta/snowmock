@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.14.0](https://github.com/yusukensanta/snowmock/compare/v0.13.2...v0.14.0) (2026-12-23)
+
+
+### Features
+
+* **exec:** date part functions follow the session's week parameters and time zone ([#305](https://github.com/yusukensanta/snowmock/issues/305)) ([13c3ca3](https://github.com/yusukensanta/snowmock/commit/13c3ca39b1357e66ae1d3a38a389e4de461cbdf6))
+
 ## [0.13.2](https://github.com/yusukensanta/snowmock/compare/v0.13.1...v0.13.2) (2026-12-23)
 
 
