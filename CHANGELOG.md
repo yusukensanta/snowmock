@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.14.7](https://github.com/yusukensanta/snowmock/compare/v0.14.6...v0.14.7) (2026-12-23)
+
+
+### Bug Fixes
+
+* **exec:** conditions that can fail read only the rows before them keep ([#322](https://github.com/yusukensanta/snowmock/issues/322)) ([d4ad688](https://github.com/yusukensanta/snowmock/commit/d4ad688cc13befb433021cfcbca19485f0266dd6))
+
 ## [0.14.6](https://github.com/yusukensanta/snowmock/compare/v0.14.5...v0.14.6) (2026-12-23)
 
 
