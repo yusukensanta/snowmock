@@ -38,6 +38,7 @@ use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, Tr
 use datafusion::common::{DFSchema, JoinSide, ScalarValue, internal_err};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::functions::core::nullif;
+use datafusion::functions::math::abs;
 use datafusion::logical_expr;
 use datafusion::logical_expr::execution_props::ExecutionProps;
 use datafusion::logical_expr::expr::{Case, ScalarFunction};
@@ -229,15 +230,13 @@ fn early(condition: &Expr, schema: &DFSchema) -> Result<Option<Expr>> {
     if never_fails(condition, Class::Number) {
         return Ok(Some(condition.clone()));
     }
-    if !null_if_any_fails(condition, schema)? {
-        return Ok(None);
-    }
     let tried = tried(condition, schema)?.data;
     if !never_fails(&tried, Class::Number) {
         return Ok(None);
     }
     let failed = failed(condition, schema)?.unwrap_or_else(|| constant(false));
-    Early::call(condition, tried, failed).map(Some)
+    let strict = null_if_any_fails(condition, schema)?;
+    Early::call(condition, tried, failed, strict).map(Some)
 }
 
 /// `expr` with NULL where a conversion or division in it would fail.
@@ -262,20 +261,29 @@ fn tried_here(expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
 /// never does.
 fn failed(expr: &Expr, schema: &DFSchema) -> Result<Option<Expr>> {
     if let Expr::Case(case) = expr {
-        // Only the branch that is chosen counts.
+        let mut failures = Vec::new();
+        let mut decides = |e: &Expr| {
+            failures.extend(failed(e, schema)?);
+            Ok::<_, DataFusionError>(Box::new(tried(e, schema)?.data))
+        };
+        let base = case.expr.as_deref().map(&mut decides).transpose()?;
+        let whens = case.when_then_expr.iter();
+        let whens = whens.map(|(when, _)| decides(when));
+        let whens = whens.collect::<Result<Vec<_>>>()?;
+        // If none of those fails, only the branch that is chosen counts.
         let branch = |then: &Expr| {
             let failed = failed(then, schema)?.unwrap_or_else(|| constant(false));
             Ok::<_, DataFusionError>(Box::new(failed))
         };
-        let whens = case.when_then_expr.iter();
-        let whens = whens.map(|(when, then)| Ok((when.clone(), branch(then)?)));
+        let thens = case.when_then_expr.iter().map(|(_, then)| branch(then));
+        let thens = thens.collect::<Result<Vec<_>>>()?;
         let otherwise = case.else_expr.as_ref().map_or_else(
             || Ok(Box::new(constant(false))),
             |otherwise| branch(otherwise),
         );
-        let whens = whens.collect::<Result<Vec<_>>>()?;
-        let case = Case::new(case.expr.clone(), whens, Some(otherwise?));
-        return Ok(Some(Expr::Case(case)));
+        let whens = whens.into_iter().zip(thens).collect();
+        failures.push(Expr::Case(Case::new(base, whens, Some(otherwise?))));
+        return Ok(disjunction(failures));
     }
     let mut failures = Vec::new();
     let mut inputs = Vec::new();
@@ -297,8 +305,8 @@ fn failed(expr: &Expr, schema: &DFSchema) -> Result<Option<Expr>> {
 }
 
 /// `call` with NULL where it would fail: a cast that is a function, `TO_DATE`
-/// of a text, which reads it as a cast does, a division by zero, and the root of
-/// a negative number.
+/// of a text, which reads it as a cast does, a division by zero, the root of a
+/// negative number, and a power of zero.
 fn tried_call(mut call: ScalarFunction, schema: &DFSchema) -> Result<Transformed<Expr>> {
     let types = call.args.iter().map(|a| a.get_type(schema));
     let types = types.collect::<Result<Vec<_>>>()?;
@@ -347,6 +355,18 @@ fn tried_call(mut call: ScalarFunction, schema: &DFSchema) -> Result<Transformed
             let zero = Expr::Literal(ScalarValue::new_zero(ty)?, None);
             let root = when(value.clone().gt_eq(zero), value).end()?;
             call.args.push(root);
+            Transformed::yes(Expr::ScalarFunction(call))
+        }
+        // As [`not_zero`] knows it. `NULLIF` doesn't take -0 for 0.
+        ("power", [ty, _])
+            if ty.is_floating()
+                && call.args[0].as_literal().is_none()
+                && !call.args[1].as_literal().is_some_and(at_least_zero) =>
+        {
+            let base = call.args.remove(0);
+            let zero = Expr::Literal(ScalarValue::new_zero(ty)?, None);
+            let size = abs().call(vec![base.clone()]);
+            call.args.insert(0, when(size.gt(zero), base).end()?);
             Transformed::yes(Expr::ScalarFunction(call))
         }
         _ => Transformed::no(Expr::ScalarFunction(call)),
@@ -408,7 +428,8 @@ fn null_if_any_fails(expr: &Expr, schema: &DFSchema) -> Result<bool> {
 }
 
 /// Functions that are NULL if an argument is, beside the parts of dates.
-const STRICT: [&str; 24] = [
+const STRICT: [&str; 25] = [
+    "power",
     "split_part",
     "snowmock_cast_varchar",
     "snowmock_cast_binary",
@@ -446,12 +467,14 @@ struct Early {
 }
 
 impl Early {
-    /// `tried`, or `failed` where that is NULL and only there.
-    fn call(of: &Expr, tried: Expr, failed: Expr) -> Result<Expr> {
-        let condition = logical_expr::case(tried)
-            .when(constant(true), constant(true))
-            .when(constant(false), constant(false))
-            .otherwise(failed)?;
+    /// `tried`, or `failed` where that is not true. With `strict`, `tried` is
+    /// NULL where a conversion fails, so `failed` is needed only there.
+    fn call(of: &Expr, tried: Expr, failed: Expr, strict: bool) -> Result<Expr> {
+        let mut condition = logical_expr::case(tried).when(constant(true), constant(true));
+        if strict {
+            condition = condition.when(constant(false), constant(false));
+        }
+        let condition = condition.otherwise(failed)?;
         let udf = ScalarUDF::from(Self {
             signature: Signature::exact(vec![DataType::Boolean], Volatility::Immutable),
             of: of.clone(),
@@ -845,9 +868,12 @@ fn classify(expr: &Arc<dyn PhysicalExpr>, schema: &Schema) -> (Class, bool) {
             LikeMatch, Minus, Modulo, Multiply, Plus, RegexMatch, StringConcat,
         };
         match binary.op() {
-            Divide | Modulo if !nonzero(binary.right()) => Class::Number,
             Divide | Modulo | Plus | Minus | Multiply => match binary.data_type(schema) {
+                // By zero too: that gives infinity or NaN.
                 Ok(ty) if ty.is_floating() => Class::Plain,
+                _ if matches!(binary.op(), Divide | Modulo) && !nonzero(binary.right()) => {
+                    Class::Number
+                }
                 _ => Class::Edge,
             },
             LikeMatch | StringConcat => {
@@ -925,7 +951,12 @@ fn call_class(call: &ScalarFunctionExpr, schema: &Schema) -> Class {
         // They fail for a zero divisor, a negative number, zero to a negative
         // power, and part 0.
         "sqrt" if call.args().first().is_some_and(not_negative) => Class::Plain,
-        "power" if call.args().get(1).is_some_and(not_negative) => Class::Edge,
+        "power"
+            if call.args().first().is_some_and(not_zero)
+                || call.args().get(1).is_some_and(not_negative) =>
+        {
+            Class::Edge
+        }
         "split_part" if call.args().get(2).is_some_and(nonzero) => Class::Text,
         "snowmock_divide" | "snowmock_modulo" | "sqrt" | "power" | "split_part" => Class::Number,
         // With digits to spare the result fits.
@@ -984,29 +1015,52 @@ fn is_zero(expr: &Arc<dyn PhysicalExpr>) -> Option<bool> {
     (!value.is_null()).then(|| *value == zero || negated == Some(zero))
 }
 
-/// Whether `expr` is a constant that isn't negative, or NULL for a negative
-/// number, as in an early copy ([`tried_call`]).
+/// Whether `expr` is a constant that isn't negative, an `ABS`, or NULL for a
+/// negative number, as in an early copy ([`tried_call`]).
 fn not_negative(expr: &Arc<dyn PhysicalExpr>) -> bool {
-    let at_least_zero = |value: &ScalarValue| {
-        let zero = ScalarValue::new_zero(&value.data_type());
-        !value.is_null() && zero.is_ok_and(|zero| *value >= zero)
-    };
     if let Some(literal) = expr.downcast_ref::<Literal>() {
         return at_least_zero(literal.value());
     }
-    let Some(case) = expr.downcast_ref::<CaseExpr>() else {
-        return false;
-    };
-    let ([(when, then)], None, None) = (case.when_then_expr(), case.expr(), case.else_expr())
-    else {
-        return false;
-    };
-    when.downcast_ref::<BinaryExpr>().is_some_and(|when| {
+    if let Some(cast) = expr.downcast_ref::<CastExpr>() {
+        return not_negative(cast.expr());
+    }
+    if let Some(call) = expr.downcast_ref::<ScalarFunctionExpr>() {
+        return call.name() == "abs";
+    }
+    only_when(expr).is_some_and(|(when, then)| {
         let from = when.right().downcast_ref::<Literal>();
         *when.op() == Operator::GtEq
             && when.left().eq(then)
             && from.is_some_and(|from| at_least_zero(from.value()))
     })
+}
+
+/// Whether `expr` is a constant other than zero, or NULL for zero, as in the
+/// early copy of a power ([`tried_call`]).
+fn not_zero(expr: &Arc<dyn PhysicalExpr>) -> bool {
+    is_zero(expr) == Some(false)
+        || only_when(expr).is_some_and(|(when, then)| {
+            let size = when.left().downcast_ref::<ScalarFunctionExpr>();
+            *when.op() == Operator::Gt
+                && is_zero(when.right()) == Some(true)
+                && size
+                    .is_some_and(|size| size.name() == "abs" && size.args().first() == Some(then))
+        })
+}
+
+/// The comparison and the value of a `CASE` with one branch and no `ELSE`.
+fn only_when(expr: &Arc<dyn PhysicalExpr>) -> Option<(&BinaryExpr, &Arc<dyn PhysicalExpr>)> {
+    let case = expr.downcast_ref::<CaseExpr>()?;
+    let ([(when, then)], None, None) = (case.when_then_expr(), case.expr(), case.else_expr())
+    else {
+        return None;
+    };
+    Some((when.downcast_ref::<BinaryExpr>()?, then))
+}
+
+fn at_least_zero(value: &ScalarValue) -> bool {
+    let zero = ScalarValue::new_zero(&value.data_type());
+    !value.is_null() && zero.is_ok_and(|zero| *value >= zero)
 }
 
 fn cast_class(from: &DataType, to: &DataType) -> Class {
@@ -1706,6 +1760,7 @@ mod tests {
             (format!("select id from y where k::text = 'd' and {dated}"), &[1, 4, 5]),
             (format!("select id from y where try_cast(q as varchar) = '2' and {dated}"), &[1, 4]),
             (format!("select id from y where q::int > 0 and {dated}"), &[1, 4, 5]),
+            (format!("select id from y where sqrt(abs(q)) > 0 and {dated}"), &[1, 4, 5]),
             (format!("select id from y where q::float / 2 > 0.1 and {dated}"), &[1, 4, 5]),
             (format!("select id from y where q * r > 0.5 and {dated}"), &[1, 4, 5]),
             (format!("select id from y where q + q > 0.5::number(10,2) and {dated}"), &[1, 4, 5]),
@@ -1715,6 +1770,10 @@ mod tests {
             (format!("{number_join} y.k::string <> 'x'"), &[1, 2, 4]),
             (format!("{number_join} y.k::varchar(1) = 'd'"), &[1, 2, 4]),
             (format!("{number_join} sqrt(y.q) > 1"), &[1, 2, 4]),
+            (format!("{number_join} y.q::float / y.r > 0.4"), &[1, 2, 4]),
+            (format!("{number_join} 1 / (y.q::float - 1) > 0.1 and y.q > 0"), &[1, 2, 4]),
+            (format!("{number_join} power(y.q + 1, -1) < 0.6"), &[1, 2, 4]),
+            (format!("{number_join} coalesce(y.q::varchar(9), '0') <> '0'"), &[1, 2, 4]),
             (format!("{number_join} iff(y.q = 0, 0, 10 / y.q) > 1"), &[1, 2, 4]),
             (format!("{number_join} case when y.q > 0 then 10 / y.q end > 1"), &[1, 2, 4]),
             (
@@ -1724,6 +1783,8 @@ mod tests {
             // Functions with no value for some numbers.
             ("select id from y where q > 0 and sqrt(q - 1) >= 1".into(), &[1, 2, 4]),
             ("select id from y where q > 0 and power(q, -1) > 0.4".into(), &[1, 4, 5]),
+            // A zero divisor of a FLOAT gives infinity or NaN.
+            ("select id from y where q > 0 and 1 / q::float > 0.4 and 1::float / (q - q) > 1".into(), &[1, 4, 5]),
             ("select id from y where r > 1 and split_part(s, '-', r - 1) = '2024'".into(), &[2]),
             // The condition of an outer join that only the join can evaluate.
             (
@@ -1815,12 +1876,16 @@ mod tests {
             ("+q > 1", Plain),
             ("f * 2 > 1", Plain),
             ("f / 2 > 1", Plain),
-            ("f / 0 > 1", Number),
+            ("f / 0 > 1", Plain),
             ("q / 2 > 1", Edge),
             ("q / r > 1", Number),
             ("q % 2 = 1", Edge),
             ("q % r = 1", Number),
-            ("q / f > 1", Number),
+            ("q / f > 1", Plain),
+            ("f / q > 1", Plain),
+            ("p % f > 1", Plain),
+            ("f % q > 1", Plain),
+            ("s / f > 1", Number),
             ("ceil(p) > 1", Plain),
             ("floor(p, 1) > 1", Edge),
             ("round(p) > 1", Edge),
@@ -1828,10 +1893,13 @@ mod tests {
             ("abs(q) > 1", Plain),
             ("sign(q) > 0", Plain),
             ("sqrt(q) > 1", Number),
+            ("sqrt(abs(q)) > 1", Plain),
             ("ln(q) > 1", Plain),
             ("power(q, 2) > 1", Edge),
             ("power(q, -1) > 1", Number),
             ("power(q, r) > 1", Number),
+            ("power(2, r) > 1", Edge),
+            ("power(0, r) > 1", Number),
             // Conditionals.
             ("iff(q = 0, 0, 10 / q) > 1", Number),
             ("iff(q = 0, 0, 1) = 1", Plain),
@@ -1968,7 +2036,7 @@ mod tests {
     /// fail. One that fails only at the end of a type's range goes below whole.
     #[tokio::test]
     async fn conditions_below_a_join_drop_rows_without_failing() {
-        let y = "(select column1 id, column2 q, column3 s from (values (1, 2, '2024-05-17'), (2, 0, 'abc')))";
+        let y = "(select column1 id, column2 q, column3 s from (values (1, 2, '2024-05-17'), (2, 0, 'abc'), (3, null, null)))";
         for (condition, below, held) in [
             ("10 / y.q > 3", "nullif", true),
             ("10 % y.q > 3", "nullif", true),
@@ -1984,6 +2052,16 @@ mod tests {
             ("case when y.q > 0 then 10 / y.q end > 1", "nullif", true),
             ("sqrt(y.q) > 1", "sqrt(CASE", true),
             ("split_part(y.s, '-', y.q) = '05'", "nullif", true),
+            ("power(y.q, -1) > 0.1", "power(CASE", true),
+            ("power(y.q, y.id) > 0.1", "power(CASE", true),
+            (
+                "coalesce(y.s::date, y.s::date) > '2024-05-01'",
+                "TRY_CAST",
+                true,
+            ),
+            ("y.s::date is not null", "TRY_CAST", true),
+            ("y.s::date::varchar like '2024%'", "TRY_CAST", true),
+            ("y.q::float / y.q > 0.5", " / ", false),
             ("y.q::varchar = '2'", "snowmock_cast_varchar", false),
             ("y.q * y.id > 0.5", "snowmock_multiply", false),
             ("y.q::float / 2 > 0.5", " / 2", false),

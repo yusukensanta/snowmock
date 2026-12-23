@@ -2202,7 +2202,6 @@ mod tests {
         }
     }
 
-<<<<<<< HEAD
     /// A condition above a join prunes, also one that can fail (#318).
     #[test]
     fn conditions_above_a_join_prune_partitions() {
@@ -2232,8 +2231,6 @@ mod tests {
         }
     }
 
-||||||| 37b208d
-=======
     /// A condition above unions, nested ones and joins in them included, prunes
     /// the partitions of every branch.
     #[test]
@@ -2300,7 +2297,6 @@ mod tests {
         }
     }
 
->>>>>>> origin/main
     #[test]
     fn missing_statistics_keep_the_partition() {
         let engine = Engine::new(PartitionStore::in_memory().with_rows_per_partition(2));
