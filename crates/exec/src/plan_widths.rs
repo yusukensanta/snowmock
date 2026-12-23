@@ -19,7 +19,6 @@
 
 use std::sync::Arc;
 
-use arrow::datatypes::DataType;
 use datafusion::common::tree_node::{Transformed, TreeNodeRecursion};
 use datafusion::common::{DFSchema, DFSchemaRef, JoinType, NullEquality};
 use datafusion::error::Result;
@@ -27,7 +26,7 @@ use datafusion::logical_expr::expr::{Alias, WindowFunction};
 use datafusion::logical_expr::{Expr, Join, LogicalPlan, Union, Window, WindowFunctionDefinition};
 
 use crate::widths::{self, Rule, Width};
-use crate::{recursive_types, set_numbers};
+use crate::{outer_refs, recursive_types, set_numbers};
 
 /// `plan` with each set operation's columns, and each `LAG` and `LEAD`, as
 /// wide as its widest branch, and each recursive CTE's columns typed.
@@ -47,7 +46,7 @@ pub(crate) fn widest(plan: LogicalPlan) -> Result<LogicalPlan> {
         return Ok(plan);
     }
     let tag = Arc::new(widths::tag_function());
-    plan.transform_up_with_subqueries(|node| {
+    outer_refs::transform_up(plan, |node| {
         Ok(Transformed::yes(match node.recompute_schema()? {
             LogicalPlan::Union(union) => {
                 let union = set_numbers::union(union)?;
@@ -112,11 +111,10 @@ fn widened<'a>(
         .enumerate()
         .map(|(i, (qualifier, field))| {
             let branches = branches(i);
-            // `TIMESTAMP_LTZ` branches that record no scale have the default
-            // one. Recording it here alone would give the engine's plan of
-            // the node a schema its branches don't have.
-            let zoned = matches!(field.data_type(), DataType::Timestamp(_, Some(_)));
-            let field = if zoned && branches.iter().all(|f| !widths::recorded(f)) {
+            // Branches that record no length or scale have the default one.
+            // Recording it here alone would give the engine's plan of the
+            // node a schema its branches don't have.
+            let field = if branches.iter().all(|f| !widths::recorded(f)) {
                 field.as_ref().clone()
             } else {
                 let widths: Vec<_> = branches.into_iter().map(Width::of_field).collect();

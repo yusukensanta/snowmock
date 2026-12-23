@@ -52,6 +52,7 @@ use datafusion::physical_planner::{DefaultPhysicalPlanner, PhysicalPlanner};
 use snowmock_core::SfError;
 
 use crate::date_trunc::{civil_from_days, instant, local};
+use crate::outer_refs;
 use crate::widths::{self, Width};
 
 const DAY: i128 = 86_400_000_000_000;
@@ -518,7 +519,7 @@ pub(crate) fn rewrite(
     };
     // One walk from the leaves up, so that each node sees the types the ones
     // below it have taken.
-    let promoted = marked.transform_up_with_subqueries(promote)?;
+    let promoted = outer_refs::transform_up(marked, promote)?;
     // The engine adds its implied casts while it optimizes; add them now.
     let coerced = TypeCoercion::new().analyze(promoted.data, &ConfigOptions::default())?;
     let rewritten = coerced.transform_up_with_subqueries(|node| {
