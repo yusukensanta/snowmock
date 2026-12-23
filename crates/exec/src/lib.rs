@@ -46,6 +46,7 @@ mod text_lengths;
 mod time_scale;
 mod timestamp_scale;
 mod timestamp_tz;
+mod unions;
 mod week;
 mod widen;
 mod widths;
@@ -437,7 +438,7 @@ fn context(
             Arc::new(number_funcs::Planner::new()),
         ])
         .with_default_features()
-        .with_optimizer_rules(correlated::optimizer_rules())
+        .with_optimizer_rules(unions::optimizer_rules(correlated::optimizer_rules()))
         .with_query_planner(Arc::new(ltz::ReadZulu::new(&time.time_zone)))
         .build();
     let mut ctx = SessionContext::new_with_state(state);
@@ -2176,6 +2177,39 @@ mod tests {
                 },
                 "{filter}"
             );
+        }
+    }
+
+    /// A condition above unions, nested ones and joins in them included, prunes
+    /// the partitions of every branch.
+    #[test]
+    fn filters_over_a_union_prune_every_branch() {
+        let engine = Engine::new(PartitionStore::in_memory().with_rows_per_partition(2));
+        let input = pruning_table(&engine);
+        let plain = r#"SELECT "NAME", "ID" FROM "DB"."S"."T""#;
+        let join = r#"SELECT a."NAME", b."ID" FROM "DB"."S"."T" a
+            JOIN "DB"."S"."T" b ON a."ID" + b."ID" = 7"#;
+        // (union, rows, partitions scanned). A plain branch reads one of its
+        // three partitions, and a join one for `b` and three for `a`.
+        for (union, rows, scanned) in [
+            (format!("{plain} UNION ALL {plain}"), 2, 2),
+            (format!("{plain} UNION ALL {plain} UNION ALL {plain}"), 3, 3),
+            (format!("{join} UNION ALL {plain} UNION ALL {plain}"), 3, 6),
+            (format!("{plain} UNION ALL {plain} UNION ALL {join}"), 3, 6),
+            (
+                format!("{join} UNION ALL ({plain} UNION ALL ({plain} UNION ALL {join}))"),
+                4,
+                10,
+            ),
+        ] {
+            let sql = format!(r#"SELECT z."ID" FROM ({union}) z WHERE z."ID" = 6"#);
+            let res = engine.query(&sql, vec![input.clone()], T0).unwrap();
+            let six = vec![Value::Number {
+                unscaled: 6,
+                scale: 0,
+            }];
+            assert_eq!(res.rows, vec![six; rows], "{union}");
+            assert_eq!(res.scan.partitions_scanned, scanned, "{union}");
         }
     }
 
