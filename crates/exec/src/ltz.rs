@@ -124,6 +124,11 @@ pub(crate) fn convert(array: &ArrayRef, to: &DataType, tz: Tz, safe: bool) -> Re
         };
     let from = array.data_type();
     if !needs_zone(from, to) {
+        // The engine casts a `FLOAT` to `BOOLEAN`, but not a `NUMBER`.
+        if *to == DataType::Boolean && matches!(from, DataType::Decimal128(..)) {
+            let float = cast_with_options(array, &DataType::Float64, &options)?;
+            return Ok(cast_with_options(&float, to, &options)?);
+        }
         return Ok(cast_with_options(array, to, &options)?);
     }
     let ns_type = DataType::Timestamp(TimeUnit::Nanosecond, None);
@@ -394,10 +399,16 @@ impl ScalarUDFImpl for Ltz {
                         ..CastOptions::default()
                     };
                     // As the engine's planner reads it: a `CAST` of a
-                    // 64-bit integer counts seconds, not nanoseconds.
-                    let source = if !try_ && *array.data_type() == DataType::Int64 {
+                    // 64-bit integer counts seconds, not nanoseconds. So does
+                    // a whole `DECIMAL`, which the engine reads as the epoch.
+                    let counts_seconds = matches!(
+                        array.data_type(),
+                        DataType::Int64 | DataType::Decimal128(_, 0)
+                    );
+                    let source = if !try_ && counts_seconds {
+                        let integers = cast_with_options(&array, &DataType::Int64, &options)?;
                         let seconds = DataType::Timestamp(TimeUnit::Second, None);
-                        cast_with_options(&array, &seconds, &options)?
+                        cast_with_options(&integers, &seconds, &options)?
                     } else {
                         Arc::clone(&array)
                     };
@@ -464,7 +475,7 @@ fn mentions_zoned(plan: &LogicalPlan) -> Result<bool> {
 }
 
 /// The columns `node`'s expressions read.
-fn input_schema(node: &LogicalPlan) -> Result<DFSchema> {
+pub(crate) fn input_schema(node: &LogicalPlan) -> Result<DFSchema> {
     let mut schema = DFSchema::empty();
     if let LogicalPlan::TableScan(scan) = node {
         schema =
@@ -663,7 +674,7 @@ fn read_zulu(node: LogicalPlan, time_zone: &str) -> Result<Transformed<LogicalPl
 
 /// `f` over each of `node`'s expressions, which keep their names, those inside
 /// a `ROLLUP`, `CUBE` or `GROUPING SETS` too: the nodes above refer to them.
-fn map_named(
+pub(crate) fn map_named(
     node: LogicalPlan,
     mut f: impl FnMut(Expr) -> Result<Transformed<Expr>>,
 ) -> Result<Transformed<LogicalPlan>> {
