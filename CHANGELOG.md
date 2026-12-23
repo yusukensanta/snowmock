@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.14.3](https://github.com/yusukensanta/snowmock/compare/v0.14.2...v0.14.3) (2026-12-23)
+
+
+### Bug Fixes
+
+* **exec:** correlated subqueries over set operations compare one number type ([#331](https://github.com/yusukensanta/snowmock/issues/331)) ([2e4bf8d](https://github.com/yusukensanta/snowmock/commit/2e4bf8d5df8cd9cec56b12129e4c4bc6022a4039))
+
 ## [0.14.2](https://github.com/yusukensanta/snowmock/compare/v0.14.1...v0.14.2) (2026-12-23)
 
 
