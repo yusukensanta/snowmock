@@ -23,20 +23,18 @@ use sqlparser::ast::{
     BinaryOperator, ExcludeSelectItem, Expr, Function, FunctionArg, FunctionArgExpr,
     FunctionArgumentList, FunctionArguments, GroupByExpr, Ident, JoinConstraint, JoinOperator,
     ObjectName, OrderBy, Query, RenameSelectItem, Select, SelectItem,
-    SelectItemQualifiedWildcardKind, SetExpr, Statement, TableAlias, TableFactor, TableWithJoins,
-    Value, Visit, VisitMut, Visitor, VisitorMut, WildcardAdditionalOptions,
+    SelectItemQualifiedWildcardKind, SetExpr, SetQuantifier, Statement, TableAlias,
+    TableAliasColumnDef, TableFactor, TableWithJoins, Value, Visit, VisitMut, Visitor, VisitorMut,
+    WildcardAdditionalOptions,
 };
 use sqlparser::dialect::SnowflakeDialect;
 use sqlparser::parser::Parser;
 
 use crate::names::ObjName;
 use crate::query::{
-    ColumnsOf, SqlQuery, canon_ident, column_name, column_ref, number_repeats, parts, refers_to,
-    repeat_name,
+    ColumnsOf, HIDDEN, SqlQuery, canon_ident, column_name, column_ref, number_repeats, parts,
+    refers_to, repeat_name,
 };
-
-/// The number in the name of a hidden key; repeats count from 1.
-const HIDDEN: usize = 0;
 
 /// Rewrites the `USING` and `NATURAL` joins of `query`, already normalised.
 ///
@@ -64,9 +62,11 @@ pub(crate) fn rewrite(
         scopes: Vec::new(),
         outputs: None,
         unnamed: 0,
-        around: 0,
+        names: ReadBy::Nobody,
+        named: false,
     };
-    rewriter.query(query).map(|_| ())
+    rewriter.query(query)?;
+    Ok(())
 }
 
 /// Fails on a join that merges columns in the parts of `query` that aren't
@@ -161,6 +161,37 @@ fn item_alias(item: &SelectItem) -> Option<&Ident> {
 /// The alias as a qualifier, empty without one.
 fn alias_name(alias: Option<&TableAlias>) -> Vec<Ident> {
     alias.iter().map(|a| quoted(&a.name.value)).collect()
+}
+
+/// The name that an output column has for the SQL around its query.
+fn shown(alias: &Ident) -> Ident {
+    let name = column_name(&alias.value);
+    if alias.value == repeat_name(name.to_string(), HIDDEN) {
+        quoted(name)
+    } else {
+        alias.clone()
+    }
+}
+
+/// The columns of a query as its alias has to name them, if
+/// [`Rewriter::hide_keys`] gave any of them another name.
+fn restored(body: &SetExpr) -> Option<Vec<TableAliasColumnDef>> {
+    match body {
+        SetExpr::Select(select) => {
+            let aliases = || select.projection.iter().filter_map(item_alias);
+            aliases().any(|alias| shown(alias) != *alias).then(|| {
+                aliases()
+                    .map(|alias| TableAliasColumnDef {
+                        name: shown(alias),
+                        data_type: None,
+                    })
+                    .collect()
+            })
+        }
+        SetExpr::SetOperation { left, .. } => restored(left),
+        SetExpr::Query(query) => restored(&query.body),
+        _ => None,
+    }
 }
 
 fn new_alias(name: &str) -> TableAlias {
@@ -332,10 +363,29 @@ enum Keeps {
 
 /// An item of an expanded wildcard.
 enum Item {
-    /// A column's name, and its value unless its source can't be named.
-    Column(String, Option<Box<Expr>>),
+    Column {
+        name: String,
+        /// Its name in the engine when the wildcard isn't written out.
+        engine: String,
+        /// Its value, unless its source can't be named.
+        expr: Option<Box<Expr>>,
+    },
     /// The wildcard of a source whose columns aren't known.
     Wildcard(Box<SelectItem>),
+}
+
+/// What reads the names of a query's columns, which decides how a name from
+/// [`Rewriter::hide_keys`] is turned back.
+#[derive(Clone, Copy, PartialEq)]
+enum ReadBy {
+    /// Nothing in the statement. The result's names go through [`column_name`].
+    Nobody,
+    /// The FROM that the query, or the CTE it defines, is in: the names can be
+    /// given in its alias.
+    Alias,
+    /// The clause around the query. A SELECT around it gives the names, which
+    /// costs an `ORDER BY` without `LIMIT`: it has no meaning in these places.
+    Clause,
 }
 
 struct Rewriter<'a> {
@@ -353,15 +403,41 @@ struct Rewriter<'a> {
     outputs: Option<Outputs>,
     /// The subqueries given a made-up name so far.
     unnamed: usize,
-    /// How many queries are around the one being rewritten.
-    around: usize,
+    /// What reads the names that the next query gives.
+    names: ReadBy,
+    /// Whether the sources of the current FROM need a name, to write out a
+    /// wildcard with.
+    named: bool,
+}
+
+impl ReadBy {
+    /// For a query whose alias has the column list `list`.
+    fn alias(list: Option<&Rc<Vec<String>>>) -> Self {
+        match list {
+            Some(_) => Self::Nobody,
+            None => Self::Alias,
+        }
+    }
 }
 
 impl Rewriter<'_> {
+    /// Rewrites `query`, whose names `names` reads.
+    fn subquery(&mut self, query: &mut Query, names: ReadBy) -> SfResult<Option<Rc<Vec<String>>>> {
+        self.names = match names {
+            ReadBy::Clause => ReadBy::Alias,
+            names => names,
+        };
+        let columns = self.query(query)?;
+        if names == ReadBy::Clause {
+            self.restore_names(query);
+        }
+        Ok(columns)
+    }
+
     /// Rewrites `query`; returns the engine names of its columns when known.
     fn query(&mut self, query: &mut Query) -> SfResult<Option<Rc<Vec<String>>>> {
         check_clauses(query)?;
-        self.around += 1;
+        let names = self.names;
         let outputs = self.outputs.take();
         let (ctes, sources) = (self.ctes.len(), self.sources.len());
         if let Some(with) = &mut query.with {
@@ -371,20 +447,20 @@ impl Rewriter<'_> {
                 let name = cte.alias.name.value.clone();
                 let list = alias_columns(Some(&cte.alias));
                 let recursive = with.recursive && refers_to(&cte.query, &cte.alias.name);
+                self.names = ReadBy::alias(list.as_ref());
                 let columns = if recursive {
                     self.recursive(&name, list.as_ref(), &mut cte.query)?
                 } else {
                     self.query(&mut cte.query)?
                 };
+                if let (None, Some(names)) = (&list, restored(&cte.query.body)) {
+                    cte.alias.columns = names;
+                }
                 self.ctes.push((name, list.or(columns)));
             }
             self.scopes = scopes;
         }
-        let columns = self.body(&mut query.body, query.order_by.as_mut())?;
-        self.around -= 1;
-        if self.around > 0 {
-            self.restore_names(query);
-        }
+        let columns = self.body(&mut query.body, query.order_by.as_mut(), names)?;
         self.ctes.truncate(ctes);
         self.sources.truncate(sources);
         self.outputs = outputs;
@@ -395,10 +471,10 @@ impl Rewriter<'_> {
     /// refuses it beside an unqualified `id`. So a key that `order_by` reads a
     /// column of the same name with gets another name, one that
     /// [`column_name`] turns back in the result.
-    fn hide_keys(&self, select: &mut Select, order_by: &mut OrderBy) {
+    fn hide_keys(&self, select: &mut Select, order_by: &mut OrderBy, read_by: ReadBy) {
         let items = &mut select.projection;
-        if self.around > 1 && items.iter().any(|item| item_alias(item).is_none()) {
-            // `restore_names` couldn't write the list.
+        if read_by != ReadBy::Nobody && items.iter().any(|item| item_alias(item).is_none()) {
+            // The names couldn't all be given back.
             return;
         }
         let mut sorted = Qualified {
@@ -412,7 +488,14 @@ impl Rewriter<'_> {
         };
         let _ = Visit::visit(&*order_by, &mut sorted);
         let mut names = sorted.names;
-        names.retain(|name| self.merged(self.scopes.len(), name));
+        names.retain(|name| {
+            // The engine keeps `a.id AS id` as the qualified column it is.
+            let refused = |item: &SelectItem| {
+                matches!(item, SelectItem::ExprWithAlias { expr, alias } if alias.value == *name
+                    && !matches!(expr, Expr::CompoundIdentifier(ids) if ids.last() == Some(alias)))
+            };
+            items.iter().any(refused) && self.merged(self.scopes.len(), name)
+        });
         if names.is_empty() {
             return;
         }
@@ -434,28 +517,22 @@ impl Rewriter<'_> {
         let _ = VisitMut::visit(order_by, &mut Hide { names, queries: 0 });
     }
 
-    /// Puts a SELECT around a query with names from `hide_keys`, which the query
-    /// around it doesn't know.
+    /// Puts a SELECT around a query with names from `hide_keys`, which the
+    /// clause around it doesn't know.
     fn restore_names(&mut self, query: &mut Query) {
-        let SetExpr::Select(select) = &*query.body else {
+        let Some(names) = restored(&query.body) else {
             return;
         };
-        let hidden = |alias: &Ident| {
-            let name = column_name(&alias.value);
-            (alias.value == repeat_name(name.to_string(), HIDDEN)).then(|| quoted(name))
-        };
-        let aliases = select.projection.iter().filter_map(item_alias);
-        if !aliases.clone().any(|alias| hidden(alias).is_some()) {
-            return;
-        }
         self.unnamed += 1;
-        let name = format!("$USING{}", self.unnamed);
-        let projection = aliases
-            .map(|alias| SelectItem::ExprWithAlias {
-                expr: Expr::CompoundIdentifier(vec![quoted(&name), alias.clone()]),
-                alias: hidden(alias).unwrap_or_else(|| alias.clone()),
+        let mut alias = new_alias(&format!("$USING{}", self.unnamed));
+        let projection = names
+            .iter()
+            .map(|column| SelectItem::ExprWithAlias {
+                expr: Expr::CompoundIdentifier(vec![alias.name.clone(), column.name.clone()]),
+                alias: column.name.clone(),
             })
             .collect();
+        alias.columns = names;
         let inner = std::mem::replace(query, self.empty.clone());
         if let SetExpr::Select(select) = &mut *query.body {
             select.projection = projection;
@@ -463,11 +540,29 @@ impl Rewriter<'_> {
                 relation: TableFactor::Derived {
                     lateral: false,
                     subquery: Box::new(inner),
-                    alias: Some(new_alias(&name)),
+                    alias: Some(alias),
                     sample: None,
                 },
                 joins: Vec::new(),
             }];
+        }
+    }
+
+    /// Gives a subquery in FROM an alias if it needs one, for its columns or for
+    /// their names from [`restored`].
+    fn name_columns(
+        &mut self,
+        alias: &mut Option<TableAlias>,
+        names: Option<Vec<TableAliasColumnDef>>,
+    ) {
+        if alias.is_none() && (self.named || names.is_some()) {
+            self.unnamed += 1;
+            *alias = Some(new_alias(&format!("$USING{}", self.unnamed)));
+        }
+        if let (Some(alias), Some(names)) = (alias, names)
+            && alias.columns.is_empty()
+        {
+            alias.columns = names;
         }
     }
 
@@ -479,13 +574,14 @@ impl Rewriter<'_> {
         query: &mut Query,
     ) -> SfResult<Option<Rc<Vec<String>>>> {
         check_clauses(query)?;
+        let names = self.names;
         let ctes = self.ctes.len();
         let columns = match &mut *query.body {
             SetExpr::SetOperation { left, right, .. } if query.with.is_none() => {
-                let columns = self.body(left, None)?;
+                let columns = self.body(left, None, names)?;
                 self.ctes
                     .push((name.to_string(), list.cloned().or_else(|| columns.clone())));
-                self.body(right, None)?;
+                self.body(right, None, ReadBy::Nobody)?;
                 columns
             }
             _ => {
@@ -497,29 +593,54 @@ impl Rewriter<'_> {
         Ok(columns)
     }
 
+    /// Rewrites `body`, whose names `names` reads.
     fn body(
         &mut self,
         body: &mut SetExpr,
         order_by: Option<&mut OrderBy>,
+        names: ReadBy,
     ) -> SfResult<Option<Rc<Vec<String>>>> {
         match body {
             SetExpr::Select(select) => {
-                let (columns, outputs) = self.select(select, order_by.is_some())?;
+                let (columns, outputs) = self.select(select, order_by.is_some(), names)?;
                 if let Some(order_by) = order_by {
                     self.outputs = Some(outputs);
                     self.visit(order_by)?;
                     self.outputs = None;
-                    self.hide_keys(select, order_by);
+                    self.hide_keys(select, order_by, names);
                 }
                 self.scopes.pop();
                 Ok(columns.map(Rc::new))
             }
-            SetExpr::SetOperation { left, right, .. } => {
-                let columns = self.body(left, None)?;
-                self.body(right, None)?;
+            SetExpr::SetOperation {
+                left,
+                right,
+                set_quantifier,
+                ..
+            } => {
+                let by_place = !matches!(
+                    set_quantifier,
+                    SetQuantifier::ByName
+                        | SetQuantifier::AllByName
+                        | SetQuantifier::DistinctByName
+                );
+                // The result has the names of the left side.
+                let (left_names, right_names) = match (by_place, order_by) {
+                    (false, _) => (ReadBy::Clause, ReadBy::Clause),
+                    (true, Some(_)) => (ReadBy::Clause, ReadBy::Nobody),
+                    (true, None) => (names, ReadBy::Nobody),
+                };
+                let columns = self.body(left, None, left_names)?;
+                self.body(right, None, right_names)?;
                 Ok(columns)
             }
-            SetExpr::Query(query) => self.query(query),
+            SetExpr::Query(query) => {
+                if names == ReadBy::Clause || order_by.is_some() {
+                    self.subquery(query, ReadBy::Clause)
+                } else {
+                    self.subquery(query, names)
+                }
+            }
             SetExpr::Values(values) => {
                 self.visit(values)?;
                 Ok(None)
@@ -528,10 +649,16 @@ impl Rewriter<'_> {
         }
     }
 
-    /// Resolves the names in `node` and rewrites the subqueries in it.
+    /// Resolves the names in `node` and rewrites the subqueries in it, whose own
+    /// names nothing reads.
     fn visit<T: VisitMut>(&mut self, node: &mut T) -> SfResult<()> {
+        self.visit_as(node, ReadBy::Nobody)
+    }
+
+    fn visit_as<T: VisitMut>(&mut self, node: &mut T, read_by: ReadBy) -> SfResult<()> {
         let mut names = Names {
             rewriter: self,
+            read_by,
             depth: 0,
             windows: 0,
             queries: Vec::new(),
@@ -548,15 +675,23 @@ impl Rewriter<'_> {
         &mut self,
         select: &mut Select,
         ordered: bool,
+        read_by: ReadBy,
     ) -> SfResult<(Option<Vec<String>>, Outputs)> {
         let mut from = std::mem::take(&mut select.from);
         let merged = from.iter().any(merges);
+        let wildcard = select
+            .projection
+            .iter()
+            .any(|item| item_alias(item).is_none());
+        let written_out = merged || (wildcard && read_by != ReadBy::Nobody);
+        let around = std::mem::replace(&mut self.named, written_out);
         let first = self.sources.len();
         let mut entries = Vec::new();
         for tables in &mut from {
             let given = self.tables(tables, merged, &mut entries)?;
             entries.push(given);
         }
+        self.named = around;
         let sources = first..self.sources.len();
         if merged {
             self.check_names(sources.clone())?;
@@ -578,7 +713,7 @@ impl Rewriter<'_> {
         self.visit(select)?;
         select.from = from;
 
-        let names = self.expand(&mut select.projection, merged, sources)?;
+        let names = self.expand(&mut select.projection, merged, read_by, sources)?;
         let outputs = Outputs {
             distinct: select.distinct.is_some(),
             grouped: !matches!(&select.group_by, GroupByExpr::Expressions(by, _) if by.is_empty()),
@@ -601,19 +736,22 @@ impl Rewriter<'_> {
         Ok((names.map(distinct), outputs))
     }
 
-    /// Expands the wildcards of a SELECT list whose FROM merges. Returns the
-    /// names the list gives, when known.
+    /// Expands the wildcards of a SELECT list whose FROM merges, or that repeats
+    /// a name the query around it could read: the engine has other names for
+    /// the repeats in a wildcard. Returns the names the list gives, when known.
     fn expand(
         &self,
         projection: &mut Vec<SelectItem>,
         merged: bool,
+        read_by: ReadBy,
         sources: std::ops::Range<usize>,
     ) -> SfResult<Option<Vec<String>>> {
-        let mut items = Vec::with_capacity(projection.len());
+        // The list with its wildcards written out, or the column it can't name.
+        let mut items = Ok(Vec::with_capacity(projection.len()));
         let mut names = Some(Vec::new());
-        let mut expanded = false;
-        for item in std::mem::take(projection) {
-            let list = match &item {
+        let mut wildcards = false;
+        for item in projection.iter() {
+            let list = match item {
                 SelectItem::Wildcard(options) => Some((self.all(), options)),
                 SelectItem::QualifiedWildcard(
                     SelectItemQualifiedWildcardKind::ObjectName(name),
@@ -634,39 +772,51 @@ impl Rewriter<'_> {
                 None => None,
             };
             let Some(list) = list else {
-                match (item_alias(&item), &mut names) {
+                match (item_alias(item), &mut names) {
                     (Some(alias), Some(names)) => names.push(alias.value.clone()),
                     _ => names = None,
                 }
-                items.push(item);
+                if let Ok(items) = &mut items {
+                    items.push(item.clone());
+                }
                 continue;
             };
-            for column in &list {
-                match (column, &mut names) {
-                    (Item::Column(name, _), Some(names)) => names.push(name.clone()),
+            wildcards = true;
+            for column in list {
+                match (&column, &mut names) {
+                    (Item::Column { engine, .. }, Some(names)) => names.push(engine.clone()),
                     _ => names = None,
                 }
-            }
-            if merged {
-                expanded = true;
-                for column in list {
-                    items.push(match column {
-                        Item::Column(name, expr) => SelectItem::ExprWithAlias {
-                            expr: *expr.ok_or_else(|| unknown(&name))?,
+                let written = match column {
+                    Item::Column { name, expr, .. } => match expr {
+                        Some(expr) => Ok(SelectItem::ExprWithAlias {
+                            expr: *expr,
                             alias: quoted(&name),
-                        },
-                        Item::Wildcard(item) => *item,
-                    });
+                        }),
+                        None => Err(name),
+                    },
+                    Item::Wildcard(item) => Ok(*item),
+                };
+                match (written, &mut items) {
+                    (Ok(item), Ok(items)) => items.push(item),
+                    (Err(name), Ok(_)) => items = Err(name),
+                    (_, Err(_)) => {}
                 }
-            } else {
-                items.push(item);
             }
         }
-        *projection = if expanded {
-            number_repeats(items)
-        } else {
-            items
-        };
+        if !wildcards {
+            return Ok(names);
+        }
+        if merged {
+            *projection = number_repeats(items.map_err(|name| unknown(&name))?);
+        } else if read_by != ReadBy::Nobody
+            && names.as_ref().is_some_and(|n| distinct(n.clone()) != *n)
+        {
+            match items {
+                Ok(items) => *projection = number_repeats(items),
+                Err(_) => return Ok(None),
+            }
+        }
         Ok(names)
     }
 
@@ -720,7 +870,15 @@ impl Rewriter<'_> {
             .flatten()
             .map(|entry| match entry {
                 Entry::Column { name, parts, .. } => {
-                    Some(Item::Column(name.clone(), self.value(parts).map(Box::new)))
+                    let engine = match parts.as_slice() {
+                        [part] => &part.column,
+                        _ => name,
+                    };
+                    Some(Item::Column {
+                        name: name.clone(),
+                        engine: engine.clone(),
+                        expr: self.value(parts).map(Box::new),
+                    })
                 }
                 Entry::Rest { source, less } => self.rest(*source, less),
             })
@@ -737,10 +895,11 @@ impl Rewriter<'_> {
                         source,
                         column: column.clone(),
                     };
-                    Some(Item::Column(
-                        column_name(column).to_string(),
-                        self.value(&[part]).map(Box::new),
-                    ))
+                    Some(Item::Column {
+                        name: column_name(column).to_string(),
+                        engine: column.clone(),
+                        expr: self.value(&[part]).map(Box::new),
+                    })
                 })
                 .collect(),
             None => Some(vec![self.rest(source, &[])?]),
@@ -958,6 +1117,7 @@ impl Rewriter<'_> {
                 alias,
                 ..
             } => {
+                self.names = ReadBy::alias(alias_columns(alias.as_ref()).as_ref());
                 let columns = if *lateral || apply {
                     self.within(prior, |this| this.query(subquery))?
                 } else {
@@ -967,10 +1127,7 @@ impl Rewriter<'_> {
                     self.scopes = scopes;
                     columns
                 };
-                if merged && alias.is_none() {
-                    self.unnamed += 1;
-                    *alias = Some(new_alias(&format!("$USING{}", self.unnamed)));
-                }
+                self.name_columns(alias, restored(&subquery.body));
                 Source {
                     qualifier: alias_name(alias.as_ref()),
                     full: false,
@@ -1005,7 +1162,7 @@ impl Rewriter<'_> {
                 }
             }
             other => {
-                self.within(prior, |this| this.visit(other))?;
+                self.within(prior, |this| this.visit_as(other, ReadBy::Clause))?;
                 let (alias, columns) = match other {
                     TableFactor::Table { alias, .. }
                     | TableFactor::Function { alias, .. }
@@ -1394,7 +1551,7 @@ fn apply(list: Option<Vec<Item>>, options: &WildcardAdditionalOptions) -> SfResu
     let mut seen: BTreeMap<&String, usize> = named.iter().map(|name| (*name, 0)).collect();
     for item in &list {
         match item {
-            Item::Column(name, _) => {
+            Item::Column { name, .. } => {
                 if let Some(count) = seen.get_mut(name) {
                     *count += 1;
                 }
@@ -1429,13 +1586,16 @@ fn apply(list: Option<Vec<Item>>, options: &WildcardAdditionalOptions) -> SfResu
     Ok(list
         .into_iter()
         .filter_map(|item| match item {
-            Item::Column(name, _) if excluded.contains(&name) => None,
-            Item::Column(name, expr) => {
+            Item::Column { name, .. } if excluded.contains(&name) => None,
+            Item::Column { name, engine, expr } => {
                 let expr = replaced
                     .get(&name)
                     .map_or(expr, |new| Some(Box::new((*new).clone())));
-                let name = renamed.get(&name).cloned().unwrap_or(name);
-                Some(Item::Column(name, expr))
+                let (name, engine) = match renamed.get(&name) {
+                    Some(new) => (new.clone(), new.clone()),
+                    None => (name, engine),
+                };
+                Some(Item::Column { name, engine, expr })
             }
             other @ Item::Wildcard(_) => Some(other),
         })
@@ -1514,6 +1674,8 @@ impl VisitorMut for Hide {
 /// subqueries it meets with the scopes they see.
 struct Names<'r, 'a> {
     rewriter: &'r mut Rewriter<'a>,
+    /// What reads the names that the subqueries give.
+    read_by: ReadBy,
     /// How many expressions are around the place reached, and how many of them
     /// are calls of window functions.
     depth: usize,
@@ -1547,7 +1709,7 @@ impl VisitorMut for Names<'_, '_> {
     type Break = SfError;
 
     fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<SfError> {
-        if let Err(e) = self.rewriter.query(query) {
+        if let Err(e) = self.rewriter.subquery(query, self.read_by) {
             return ControlFlow::Break(e);
         }
         let empty = self.rewriter.empty.clone();
@@ -1789,9 +1951,51 @@ mod tests {
             (
                 "select id from (select id, y from a full join z using (id) order by a.id limit 1) q",
                 format!(
-                    "SELECT ID AS ID FROM (SELECT $USING1.ID\u{1f}0 AS ID, $USING1.Y AS Y FROM \
-                     (SELECT {key} AS ID\u{1f}0, Y AS Y {join} ORDER BY A.ID LIMIT 1) AS $USING1) Q"
+                    "SELECT ID AS ID FROM (SELECT {key} AS ID\u{1f}0, Y AS Y {join} \
+                     ORDER BY A.ID LIMIT 1) Q (ID, Y)"
                 ),
+            ),
+            (
+                "((select id from a full join z using (id) order by z.id) limit 2) order by id",
+                format!(
+                    "(SELECT $USING1.ID AS ID FROM ((SELECT {key} AS ID\u{1f}0 {join} \
+                     ORDER BY Z.ID) LIMIT 2) AS $USING1 (ID)) ORDER BY ID"
+                ),
+            ),
+            (
+                "with c as ((select id from a full join z using (id) order by z.id) limit 2) select id from c",
+                format!(
+                    "WITH C (ID) AS ((SELECT {key} AS ID\u{1f}0 {join} ORDER BY Z.ID) LIMIT 2) \
+                     SELECT ID AS ID FROM C"
+                ),
+            ),
+            (
+                "select id from ((select id from a full join z using (id) order by z.id) limit 2)",
+                format!(
+                    "SELECT ID AS ID FROM ((SELECT {key} AS ID\u{1f}0 {join} ORDER BY Z.ID) LIMIT 2) AS $USING1 (ID)"
+                ),
+            ),
+            // Nothing outside reads the names of these.
+            (
+                "((select id from a full join z using (id) order by z.id desc)) limit 1",
+                format!("((SELECT {key} AS ID\u{1f}0 {join} ORDER BY Z.ID DESC)) LIMIT 1"),
+            ),
+            (
+                "with c as (select w from w) (select id from a full join z using (id) order by z.id) limit 1",
+                format!(
+                    "WITH C AS (SELECT W AS W FROM W) (SELECT {key} AS ID\u{1f}0 {join} ORDER BY Z.ID) LIMIT 1"
+                ),
+            ),
+            (
+                "select w from w where w in (select id from a full join z using (id) order by z.id limit 1)",
+                format!(
+                    "SELECT W AS W FROM W WHERE W IN (SELECT {key} AS ID\u{1f}0 {join} ORDER BY Z.ID LIMIT 1)"
+                ),
+            ),
+            // The engine takes a plain column beside another of its name.
+            (
+                "select id from a left join z using (id) order by z.id, id",
+                "SELECT A.ID AS ID FROM A LEFT JOIN Z ON A.ID = Z.ID ORDER BY Z.ID, ID".to_string(),
             ),
             // Nothing to add to what the SELECT gives.
             (
@@ -1820,6 +2024,35 @@ mod tests {
             code("select id, a.id from a full join z using (id) order by z.id, id"),
             "002028"
         );
+    }
+
+    #[test]
+    fn a_wildcard_that_repeats_a_name_is_written_out() {
+        let q =
+            "SELECT A.ID AS ID, A.X AS X, Z.ID AS ID\u{1f}2, Z.Y AS Y FROM A JOIN Z ON A.ID = Z.ID";
+        let list = "Q.ID AS ID, Q.X AS X, Q.ID\u{1f}2 AS ID\u{1f}2, Q.Y AS Y";
+        for (sql, want) in [
+            (
+                "select * from (select * from a join z on a.id = z.id) q natural join w",
+                format!("SELECT {list}, W.W AS W FROM ({q}) Q JOIN W ON true"),
+            ),
+            (
+                "select * from (select * from (select * from a join z on a.id = z.id)) q natural join w",
+                format!(
+                    "SELECT {list}, W.W AS W FROM (SELECT $USING1.ID AS ID, $USING1.X AS X, \
+                     $USING1.ID\u{1f}2 AS ID\u{1f}2, $USING1.Y AS Y FROM ({q}) AS $USING1) Q JOIN W ON true"
+                ),
+            ),
+            // Not where no name is read.
+            (
+                "select * from a join z on a.id = z.id where exists (select id from a natural join z)",
+                "SELECT * FROM A JOIN Z ON A.ID = Z.ID WHERE EXISTS \
+                 (SELECT A.ID AS ID FROM A JOIN Z ON A.ID = Z.ID)"
+                    .to_string(),
+            ),
+        ] {
+            assert_eq!(engine(sql).unwrap().replace('"', ""), want, "{sql}");
+        }
     }
 
     #[test]

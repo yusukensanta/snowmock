@@ -445,6 +445,30 @@ def test_using_and_natural_joins_merge_the_key(cur):
             ["ID", "X", "Y"],
             [(3, None, 23)],
         ),
+        # A LIMIT outside the parentheses takes the first rows of the order inside.
+        ("(select id from a1 right join z1 using (id) order by z1.id desc) limit 1", ["ID"], [(3,)]),
+        ("(select id from a1 full join z1 using (id) order by a1.id desc nulls last) limit 1", ["ID"], [(2,)]),
+        (
+            "((select id, x from a1 left join z1 using (id) order by z1.id nulls first)) limit 1",
+            ["ID", "X"],
+            [(2, 12)],
+        ),
+        (
+            "select * from ((select id from a1 full join z1 using (id) order by z1.id desc nulls last) limit 1) q",
+            ["ID"],
+            [(3,)],
+        ),
+        (
+            "((select id from a1 full join z1 using (id) order by z1.id desc nulls last) limit 1) order by id",
+            ["ID"],
+            [(3,)],
+        ),
+        # A subquery whose wildcard repeats a name.
+        (
+            "select * from (select * from a1 join z1 on a1.id = z1.id) q natural join (select 7 as o)",
+            ["ID", "X", "ID", "Y", "O"],
+            [(1, 11, 1, 21, 7)],
+        ),
         # Inside an expression too, ORDER BY reads the output column.
         ("select o1.id from o1 full join o2 using (id) order by abs(id)", ["ID"], [(5,), (None,), (None,)]),
         (

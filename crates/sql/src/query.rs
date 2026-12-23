@@ -893,6 +893,10 @@ fn alias_projection(body: &mut SetExpr, source: Option<&Source>) {
     }
 }
 
+/// The number in the name of a key that `using::Rewriter::hide_keys` renamed;
+/// repeats count from 1.
+pub(crate) const HIDDEN: usize = 0;
+
 /// The engine name of the `count`th column called `name` in a projection.
 pub(crate) fn repeat_name(name: String, count: usize) -> String {
     if count == 1 {
@@ -961,12 +965,29 @@ fn repeated_in(select: &Select) -> BTreeSet<String> {
         .projection
         .iter()
         .filter_map(|item| match item {
-            SelectItem::ExprWithAlias { alias, .. } if alias.value.contains(REPEAT) => {
+            SelectItem::ExprWithAlias { alias, .. } if is_repeat(&alias.value) => {
                 Some(column_name(&alias.value).to_string())
             }
             _ => None,
         })
         .collect()
+}
+
+/// Whether an engine name has a repeat's number, which [`HIDDEN`] isn't.
+fn is_repeat(engine: &str) -> bool {
+    let name = column_name(engine);
+    name != engine && engine != repeat_name(name.to_string(), HIDDEN)
+}
+
+/// The names of the columns of a subquery or CTE, when known. An alias with a
+/// column list gives others, unless the list only writes out the same names
+/// ([`crate::using`] adds such lists).
+fn source_columns(alias: Option<&TableAlias>, body: &SetExpr) -> Option<BTreeSet<String>> {
+    let shown = |name: &str| column_name(name).to_string();
+    let known: BTreeSet<String> = known_columns(body)?.iter().map(|c| shown(c)).collect();
+    let list = alias.map_or(&[][..], |a| &a.columns);
+    let listed: BTreeSet<String> = list.iter().map(|c| shown(&c.name.value)).collect();
+    (list.is_empty() || listed == known).then_some(known)
 }
 
 /// The names a query's result repeats: those of the aliases that carry a
@@ -994,8 +1015,9 @@ fn source_repeats(alias: Option<&TableAlias>, inner: BTreeSet<String>) -> BTreeS
     for column in &alias.columns {
         let mut id = column.name.clone();
         canon_ident(&mut id);
-        if !seen.insert(id.value.clone()) {
-            repeated.insert(id.value);
+        let name = column_name(&id.value).to_string();
+        if !seen.insert(name.clone()) {
+            repeated.insert(name);
         }
     }
     repeated
@@ -1188,11 +1210,7 @@ impl Ambiguity<'_> {
                 ..
             } => {
                 inputs.qualifiers.extend(alias(a));
-                if a.as_ref().is_none_or(|a| a.columns.is_empty()) {
-                    known = known_columns(&subquery.body).map(|columns| {
-                        columns.iter().map(|c| column_name(c).to_string()).collect()
-                    });
-                }
+                known = source_columns(a.as_ref(), &subquery.body);
             }
             TableFactor::Table {
                 name,
@@ -1391,13 +1409,8 @@ fn check_ambiguous(query: &Query, columns: &ColumnsOf<'_>) -> snowmock_core::SfR
             if let Some(with) = &query.with {
                 for cte in &with.cte_tables {
                     let name = cte.alias.name.value.clone();
-                    if cte.alias.columns.is_empty()
-                        && let Some(known) = known_columns(&cte.query.body)
-                    {
-                        self.columns.insert(
-                            name.clone(),
-                            known.iter().map(|c| column_name(c).to_string()).collect(),
-                        );
+                    if let Some(known) = source_columns(Some(&cte.alias), &cte.query.body) {
+                        self.columns.insert(name.clone(), known);
                     }
                     self.repeated.insert(
                         name,
