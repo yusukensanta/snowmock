@@ -28,12 +28,16 @@ mod decimal_step;
 mod decode;
 mod exact_statistics;
 mod grand_totals;
+mod guard;
+mod guarded_filter;
 mod iff;
 mod in_names;
+mod in_order;
 mod int_args;
 mod literal;
 mod ltz;
 mod median;
+mod missing_sorts;
 mod now;
 mod null_args;
 mod number_funcs;
@@ -406,9 +410,19 @@ fn file_schema(columns: &[ColumnSpec]) -> SfResult<SchemaRef> {
     )))
 }
 
+/// How the engine's parser reads a statement.
+fn parser_config() -> SessionConfig {
+    SessionConfig::new()
+        .set_bool("datafusion.sql_parser.enable_ident_normalization", false)
+        .set_str("datafusion.sql_parser.dialect", "snowflake")
+        .set_bool("datafusion.sql_parser.parse_float_as_decimal", true)
+}
+
 /// The engine's logical rules, with snowmock's.
 fn optimizer_rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
-    grand_totals::optimizer_rules(unions::optimizer_rules(correlated::optimizer_rules()))
+    let rules = guard::optimizer_rules(unions::optimizer_rules(correlated::optimizer_rules()));
+    // Last, since `guard` replaces `push_down_filter` and would drop this one's wrapper.
+    grand_totals::optimizer_rules(rules)
 }
 
 /// A session that sees `tables` under their three-part names. Nothing is read
@@ -427,10 +441,6 @@ fn context(
     time: &StatementTime,
 ) -> SfResult<SessionContext> {
     let start = time.start;
-    let config = SessionConfig::new()
-        .set_bool("datafusion.sql_parser.enable_ident_normalization", false)
-        .set_str("datafusion.sql_parser.dialect", "snowflake")
-        .set_bool("datafusion.sql_parser.parse_float_as_decimal", true);
     let start = temporal_conversions::timestamp_us_to_datetime(start.as_micros())
         .ok_or_else(|| SfError::internal(format!("clock time out of range: {start:?}")))?
         .and_utc();
@@ -438,7 +448,7 @@ fn context(
     // `SUBSTR` without asking the others.
     let date_part = date_part::function(&time.time_zone, time.week_start, time.week_of_year_policy);
     let state = SessionStateBuilder::new()
-        .with_config(config)
+        .with_config(parser_config())
         .with_expr_planners(vec![
             Arc::new(date_trunc::Planner::new(&time.time_zone, time.week_start)),
             Arc::new(week::Planner),
@@ -449,6 +459,7 @@ fn context(
         ])
         .with_default_features()
         .with_optimizer_rules(optimizer_rules())
+        .with_physical_optimizer_rules(guard::physical_optimizer_rules())
         .with_statistics_registry(exact_statistics::registry())
         .with_query_planner(Arc::new(ltz::ReadZulu::new(&time.time_zone)))
         .build();
@@ -2153,7 +2164,7 @@ mod tests {
         let engine = Engine::new(PartitionStore::in_memory().with_rows_per_partition(2));
         let input = pruning_table(&engine);
         // (filter, ids returned, partitions scanned of 3)
-        let cases: [(&str, &[i128], u64); 10] = [
+        let cases: [(&str, &[i128], u64); 13] = [
             ("TRUE", &[1, 2, 3, 4, 5, 6], 3),
             (r#""ID" >= 5"#, &[5, 6], 1),
             (r#""ID" = 3 OR "ID" = 6"#, &[3, 6], 2),
@@ -2166,6 +2177,18 @@ mod tests {
             (r#""PRICE" > 15"#, &[2, 5, 6], 2),
             // Not expressible as a range check: nothing is pruned, rows still filtered.
             (r#""ID" % 2 = 0"#, &[2, 4, 6], 3),
+            // Beside a condition that can fail (#318), before it or after it.
+            (
+                r#""ID" >= 5 AND CAST(CAST("PRICE" AS VARCHAR) AS DECIMAL(10,2)) >= 60"#,
+                &[6],
+                1,
+            ),
+            (
+                r#"CAST(CAST("PRICE" AS VARCHAR) AS DECIMAL(10,2)) >= 60 AND "ID" >= 5"#,
+                &[6],
+                1,
+            ),
+            (r#"CAST("ID" AS DECIMAL(38,0)) >= 5"#, &[5, 6], 1),
         ];
         for (filter, ids, scanned) in cases {
             let sql =
@@ -2188,6 +2211,63 @@ mod tests {
                 },
                 "{filter}"
             );
+        }
+    }
+
+    /// A condition above a join prunes, also one that can fail (#318).
+    #[test]
+    fn conditions_above_a_join_prune_partitions() {
+        let engine = Engine::new(PartitionStore::in_memory().with_rows_per_partition(2));
+        let input = pruning_table(&engine);
+        // 5 and 6 are ids, 50 is a price.
+        let numbers = |count: usize| {
+            let numbers = [5, 6].into_iter().chain(50..).take(count);
+            numbers
+                .map(|n| n.to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let sides: Vec<String> = (50..95)
+            .map(|price| format!(r#"CAST(T."PRICE" AS DECIMAL(4,0)) = {price}"#))
+            .collect();
+        // The pruner looks through casts and signs.
+        let negated: Vec<String> = (50..95)
+            .map(|price| format!(r#"-CAST(T."PRICE" AS DECIMAL(5,1)) = -{price}.0"#))
+            .collect();
+        let casts = (5..10).fold(r#"T."PRICE""#.to_string(), |value, digits| {
+            format!("CAST({value} AS DECIMAL({digits},1))")
+        });
+        for (filter, scanned) in [
+            (sides.join(" OR ").as_str(), 1),
+            (negated.join(" OR ").as_str(), 1),
+            (format!("{casts} IN ({})", numbers(45)).as_str(), 1),
+            // The engine prunes with a list of a column up to 20 values.
+            (format!(r#"T."ID" IN ({})"#, numbers(20)).as_str(), 1),
+            (format!(r#"T."ID" IN ({})"#, numbers(45)).as_str(), 3),
+            (
+                format!(r#"CAST(T."PRICE" AS DECIMAL(4,0)) IN ({})"#, numbers(45)).as_str(),
+                1,
+            ),
+            (r#"-CAST(T."PRICE" AS DECIMAL(4,0)) <= -40"#, 1),
+            (r#"CAST(T."PRICE" AS DECIMAL(4,0)) >= 40"#, 1),
+            (
+                r#"T."ID" >= 5 AND CAST(T."NAME" AS DATE) >= '2024-01-01'"#,
+                1,
+            ),
+            (
+                r#"(T."ID" >= 6 AND CAST(T."NAME" AS DATE) >= '2024-01-01') OR T."ID" = 5"#,
+                1,
+            ),
+        ] {
+            for from in [
+                r#"T JOIN (VALUES (7, 1)) x(i, j) ON T."ID" = x.i WHERE"#,
+                r#"T WHERE T."ID" IN (SELECT column1 FROM (VALUES (7), (8))) AND"#,
+            ] {
+                let sql =
+                    format!(r#"SELECT T."ID" AS "ID" FROM "DB"."S"."T" AS {from} ({filter})"#);
+                let res = engine.query(&sql, vec![input.clone()], T0).unwrap();
+                assert_eq!(res.scan.partitions_scanned, scanned, "{sql}");
+            }
         }
     }
 
