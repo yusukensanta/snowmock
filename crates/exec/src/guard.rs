@@ -65,13 +65,15 @@ use datafusion::physical_expr::{PhysicalExpr, ScalarFunctionExpr, create_physica
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_optimizer::optimizer::PhysicalOptimizer;
 use datafusion::physical_plan::ExecutionPlan;
-use datafusion::physical_plan::filter::{FilterExec, FilterExecBuilder};
+use datafusion::physical_plan::filter::FilterExec;
 use datafusion::physical_plan::joins::utils::JoinFilter;
 use datafusion::physical_plan::joins::{HashJoinExec, NestedLoopJoinExec};
 use datafusion::physical_plan::projection::ProjectionExec;
 use snowmock_sql::{CAST_BINARY_LENGTH, CAST_VARCHAR_LENGTH};
 
+use crate::guarded_filter::GuardedFilter;
 use crate::in_order::InOrder;
+use crate::missing_sorts::AddMissingSorts;
 use crate::week::FUNCTIONS;
 
 /// `rules` with this module's in place of the engine's.
@@ -102,6 +104,7 @@ pub(crate) fn physical_optimizer_rules() -> Vec<Arc<dyn PhysicalOptimizerRule + 
     let at = rules.iter().position(|r| r.name() == "ProjectionPushdown");
     rules.insert(at.unwrap_or(rules.len()), Arc::new(PinProjections));
     rules.push(Arc::new(GuardFilters));
+    rules.push(Arc::new(AddMissingSorts));
     rules
 }
 
@@ -1473,7 +1476,9 @@ impl PhysicalOptimizerRule for PinProjections {
 }
 
 /// Evaluates each condition of a filter that can fail only on the rows that those
-/// before it keep.
+/// before it keep. No rule after it looks at conditions, and the plan keeps all its properties, so nothing the
+/// engine relied on when it planned sorts and repartitioning is lost
+/// ([`GuardedFilter`]).
 #[derive(Debug)]
 struct GuardFilters;
 
@@ -1505,8 +1510,8 @@ impl PhysicalOptimizerRule for GuardFilters {
             let Some(guarded) = guarded.filter(|guarded| !guarded.eq(filter.predicate())) else {
                 return Ok(Transformed::no(plan));
             };
-            let filter = FilterExecBuilder::from(filter).with_predicate(guarded);
-            Ok(Transformed::yes(Arc::new(filter.build()?)))
+            let filter = GuardedFilter::new(filter, guarded)?;
+            Ok(Transformed::yes(Arc::new(filter)))
         })
         .data()
     }
@@ -1784,6 +1789,140 @@ mod tests {
             .collect();
         ids.sort_unstable();
         Ok(ids)
+    }
+
+    /// The rows of `sql` in their order, over a table whose text `n` and `s` can be
+    /// read only where `k = 'd'`.
+    fn in_their_order(sql: &str) -> Result<Vec<String>, String> {
+        let g = "g as (select * from (values (1, 'd', '2024-05-02', '7', 1, 1), \
+            (2, 'd', '2024-04-01', '3', 2, 2), (3, 'x', 'abc', 'zz', 4, 4), \
+            (4, 'd', '2024-06-01', '9', 3, 4), (5, 'd', '2024-05-03', '4', 3, 3)) \
+            g(id, k, s, n, q, r))";
+        let sql = match sql.strip_prefix("with ") {
+            Some(rest) => format!("with {g}, {rest}"),
+            None => format!("with {g} {sql}"),
+        };
+        let engine = Engine::new(PartitionStore::in_memory());
+        let rows = engine.query(&rewritten(&sql), vec![], T0);
+        let rows = rows.map_err(|e| format!("{} {}", e.code, e.message))?.rows;
+        let show = |value: &Value| match value {
+            Value::Number { unscaled, .. } => unscaled.to_string(),
+            Value::Text(text) => text.clone(),
+            other => format!("{other:?}"),
+        };
+        Ok(rows
+            .iter()
+            .map(|row| row.iter().map(show).collect::<Vec<_>>().join(" "))
+            .collect())
+    }
+
+    /// What the engine learns from a filter, such as that a column has one value, stays
+    /// known: it leaves out sorts and repartitioning that this makes needless, and then
+    /// checks that each operator still has the order it needs.
+    #[test]
+    #[allow(clippy::too_many_lines)] // a list of statements
+    fn a_guarded_filter_keeps_what_the_engine_knows_of_its_rows() {
+        for (sql, want) in [
+            (
+                "select id, count(*) over (partition by k) from g where k = 'd' and q + 1 > 2 order by id",
+                vec!["2 3", "4 3", "5 3"],
+            ),
+            (
+                "select id, count(*) over (partition by k) from g where k in ('d') and n::int > 3 order by id",
+                vec!["1 3", "4 3", "5 3"],
+            ),
+            (
+                "select id from g where k = 'd' and n::int > 3 qualify row_number() over (partition by k order by id) = 1",
+                vec!["1"],
+            ),
+            (
+                "select distinct k, q from g where k = 'd' and n::int > 3 order by k, q",
+                vec!["d 1", "d 3"],
+            ),
+            (
+                "select k, q, count(*) from g where k = 'd' and n::int > 3 group by k, q order by k, q",
+                vec!["d 1 1", "d 3 2"],
+            ),
+            (
+                "select k, id from g where k = 'd' and n::int > 3 order by k, id desc limit 2",
+                vec!["d 5", "d 4"],
+            ),
+            // Two columns that are equal.
+            (
+                "select id, row_number() over (partition by q order by r, id) from g where q = r and k = 'd' and n::int > 3 order by id",
+                vec!["1 1", "5 1"],
+            ),
+            (
+                "select q, r, id from g where k = 'd' and n::int > 2 and q = r order by q, r, id",
+                vec!["1 1 1", "2 2 2", "3 3 5"],
+            ),
+            // The conversion is what has one value, or is equal to a column.
+            (
+                "select id, row_number() over (partition by n::int order by id) from g where k = 'd' and n::int = 7",
+                vec!["1 1"],
+            ),
+            (
+                "select id, n::int from g where k = 'd' and n::int = q + 1 order by n::int, q, id",
+                vec!["2 3", "5 4"],
+            ),
+            // One value written after the conversion, and as a range.
+            (
+                "select id, count(*) over (partition by q) from g where k = 'd' and n::int > 3 and q = 3 order by q, id",
+                vec!["4 2", "5 2"],
+            ),
+            (
+                "select id, count(*) over (partition by q order by id) from g where k = 'd' and n::int > 3 and q >= 3 and q <= 3",
+                vec!["4 1", "5 2"],
+            ),
+            // Below a union, the value of each branch counts.
+            (
+                "select k, id from (select k, id from g where k = 'd' and n::int > 3 union all select k, id from g where k = 'd' and n::int < 5) order by k, id",
+                vec!["d 1", "d 2", "d 4", "d 5", "d 5"],
+            ),
+            (
+                "select k, id from (select k, id from g where k = 'd' and n::int > 3 union all select k, id from g where k = 'x' and q + 1 > 2) order by k, id",
+                vec!["d 1", "d 4", "d 5", "x 3"],
+            ),
+            (
+                "select id, count(*) over (partition by k) from (select k, id from g where k = 'd' and n::int > 7 union all select k, id from g where k = 'x' and 10 / q > 2) order by id",
+                vec!["3 1", "4 1"],
+            ),
+            // Branches of which the engine sorts each by other columns
+            // ([`crate::missing_sorts`]).
+            (
+                "with h as (select * from (values (1, 'd', '7', 1), (2, 'd', '3', 3), (3, 'x', 'zz', 4), (4, 'd', '4', 4)) h(id, k, n, q)) select id from (select id, k, q, n::int ci from h where k = 'd' and id = q union all select id, k, q, n::int ci from h where k = 'd' and n::int > 2 and q > 0 and n::int = q) order by ci, q, id",
+                vec!["2", "4", "4", "1"],
+            ),
+            (
+                "with h as (select * from (values (1, 'd', '7', 1), (2, 'd', '3', 3), (3, 'x', 'zz', 4), (4, 'd', '4', 4)) h(id, k, n, q)) select id from (select id, k, q, n::int ci from h where k = 'd' and n::int > 2 and q > 0 and n::int = q union all select id, k, q, n::int ci from h where k = 'd' and id = q) order by q, ci, id",
+                vec!["1", "2", "4", "4"],
+            ),
+            (
+                "with h as (select * from (values (1, 'd', '7', 1), (2, 'd', '3', 3), (3, 'x', 'zz', 4), (4, 'd', '4', 4)) h(id, k, n, q)) select id from (select id, k, q, n::int ci from h where k = 'd' and n::int > 2 and q > 0 and n::int = q union all select id, k, q, n::int ci from h where k = 'd' and n::int > 2 and q > 0 and n::int = q) order by ci, q, id",
+                vec!["2", "2", "4", "4"],
+            ),
+            // The kind of statement of #318.
+            (
+                "with c as (select id, k, s::date dd from g where k = 'd') select id from (select id, row_number() over (partition by k order by dd desc) rn from c where dd >= '2024-05-01') where rn = 1",
+                vec!["4"],
+            ),
+            // A filter above a join, and one on each side of it.
+            (
+                "select g.id, row_number() over (partition by g.k, g.q order by u.id) from g join (select id, q from g) u on g.id = u.id where g.k = 'd' and g.q = 3 and g.n::int + u.q > 3 order by g.id",
+                vec!["4 1", "5 2"],
+            ),
+            (
+                "select g.k, u.q, g.id from (select * from g where k = 'd' and n::int > 3) g join (select * from g where q = 3 and k = 'd' and n::int > 3) u on g.q = u.q and g.id = u.id order by g.k, u.q, g.id",
+                vec!["d 3 4", "d 3 5"],
+            ),
+            (
+                "select g.k, g.id, u.id from g left join g u on g.id > u.id and u.q > 0 and 10 / u.q > g.q + 3 where g.k = 'd' and g.n::int = 9 order by g.k, g.id, u.id",
+                vec!["d 4 1"],
+            ),
+        ] {
+            let want = want.into_iter().map(String::from).collect();
+            assert_eq!(in_their_order(sql), Ok(want), "{sql}");
+        }
     }
 
     /// Recorded on Snowflake 2026-12-23 (#318): all of these run.
@@ -2275,7 +2414,7 @@ mod tests {
             let plan = physical_plan(&sql, true).await;
             let mut class = None;
             plan.apply(|node| {
-                if let Some(filter) = node.downcast_ref::<FilterExec>() {
+                if let Some(filter) = filter_of(node) {
                     let schema = filter.input().schema();
                     class = class.max(Some(classify(filter.predicate(), &schema).0));
                 }
@@ -2305,6 +2444,65 @@ mod tests {
             "select x.id from x where exists (select 1 from y where y.k = x.k and y.s::date = x.d::date having count(*) > 1)",
         ] {
             assert_eq!(ids(sql), Err("100040".to_string()), "{sql}");
+        }
+    }
+
+    /// The filter that `node` runs, if it is one.
+    fn filter_of(node: &Arc<dyn ExecutionPlan>) -> Option<&FilterExec> {
+        match node.downcast_ref::<GuardedFilter>() {
+            Some(guarded) => guarded.run(),
+            None => node.downcast_ref(),
+        }
+    }
+
+    /// Guarding a filter changes no property of a plan, whatever the engine takes from
+    /// the condition: each operator above has the very object it was planned with.
+    #[tokio::test]
+    async fn a_guarded_filter_has_the_properties_it_was_planned_with() {
+        let y = "(values (1, 'd', '7', 2, 2), (2, 'x', 'zz', 3, 3)) y(id, k, n, q, r)";
+        for condition in [
+            "k = 'd' and n::int > 3",
+            "n::int > 3 and k in ('d')",
+            "k = 'd' and n::int = 7",
+            "k = 'd' and q = r and n::int = q + 5",
+            "k = 'd' and n::int > 3 and q >= 2 and q <= 2",
+            "k = 'd' and (n::int > 3 or 10 / q > 1) and r + 1 = 3",
+        ] {
+            let sql = format!(
+                "select id, count(*) over (partition by k, q) from \
+                 (select * from {y} where {condition} union all select * from {y} where {condition})"
+            );
+            let ctx = crate::tests::empty_context();
+            let (state, plan) = crate::plan(&ctx, &rewritten(&sql), "UTC", &[])
+                .await
+                .unwrap()
+                .into_parts();
+            let mut rules = physical_optimizer_rules();
+            rules.retain(|rule| rule.name() != GuardFilters.name());
+            let state = SessionStateBuilder::new_from_existing(state)
+                .with_physical_optimizer_rules(rules)
+                .build();
+            let before = state.create_physical_plan(&plan).await.unwrap();
+            let after = GuardFilters
+                .optimize(Arc::clone(&before), &ConfigOptions::new())
+                .unwrap();
+            let nodes = |plan: &Arc<dyn ExecutionPlan>| {
+                let (mut properties, mut guarded) = (Vec::new(), 0);
+                plan.apply(|node| {
+                    properties.push(Arc::clone(node.properties()));
+                    guarded += usize::from(node.is::<GuardedFilter>());
+                    Ok(TreeNodeRecursion::Continue)
+                })
+                .unwrap();
+                (properties, guarded)
+            };
+            let ((before, none), (after, guarded)) = (nodes(&before), nodes(&after));
+            assert_eq!((none, guarded), (0, 2), "{sql}");
+            assert_eq!(before.len(), after.len(), "{sql}");
+            assert!(
+                before.iter().zip(&after).all(|(b, a)| Arc::ptr_eq(b, a)),
+                "{sql}"
+            );
         }
     }
 
@@ -2889,14 +3087,14 @@ mod tests {
                         .await;
                         let (mut nodes, mut filters) = (0, 0);
                         plan.apply(|node| {
-                            filters += usize::from(node.is::<FilterExec>());
+                            filters += usize::from(filter_of(node).is_some());
                             let mut count = |e: &Arc<dyn PhysicalExpr>| {
                                 e.apply(|_| {
                                     nodes += 1;
                                     Ok(TreeNodeRecursion::Continue)
                                 })
                             };
-                            if let Some(filter) = node.downcast_ref::<FilterExec>() {
+                            if let Some(filter) = filter_of(node) {
                                 count(filter.predicate())?;
                             }
                             if let Some(projection) = node.downcast_ref::<ProjectionExec>() {
