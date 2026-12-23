@@ -5760,6 +5760,85 @@ mod tests {
         }
     }
 
+    /// A condition on the outer column compared says the same of the converted
+    /// value, but the engine must not test it below what guards the conversion.
+    #[test]
+    fn an_outer_filter_does_not_reach_a_guarded_conversion() {
+        let (svc, token) = many_to_one();
+        run(&svc, &token, "create table lx (id int, l timestamp_ltz)");
+        run(
+            &svc,
+            &token,
+            "insert into lx values (1, '2024-05-18'), (2, '2024-05-17'), (3, '2024-05-16')",
+        );
+        // Row 5 of `y` has the `k` 'x' and text that is no date.
+        let mut subqueries = Vec::new();
+        for (from, filter) in [
+            ("y", "y.k = 'd' and y.s::date = x.d"),
+            ("y", "y.k = 'd' and y.s = x.d"),
+            ("y", "try_cast(y.s as date) is not null and y.s::date = x.d"),
+            ("(select * from y where k = 'd') y", "y.s::date = x.d"),
+            (
+                "(select * from y where k = 'd') y join y z on z.id = y.id",
+                "y.s::date = x.d",
+            ),
+        ] {
+            let rows = format!("from {from} where {filter}");
+            subqueries.extend([
+                format!("x where (select count(*) {rows}) > 1"),
+                format!("x where exists (select 1 {rows} having count(*) > 1)"),
+                format!("x where 2 in (select count(*) {rows} group by y.k)"),
+                format!("x where exists (select 1 {rows} qualify count(*) over () > 1)"),
+                format!("x, lateral (select count(*) c {rows}) q where q.c > 1"),
+                format!("(select x.id, x.d, (select count(*) {rows}) c from x) x where c > 1"),
+            ]);
+        }
+        for from in subqueries {
+            for outer in [
+                "x.d = '2024-05-18'",
+                "x.d >= '2024-05-01'",
+                "x.d in ('2024-05-18', '2024-05-17')",
+                "x.d between '2024-05-01' and '2024-05-31'",
+                "x.d is not null",
+            ] {
+                let sql = format!("select x.id::varchar from {from} and {outer}");
+                assert_eq!(
+                    strings(&svc, &token, &sql),
+                    [[Some("1".to_string())]],
+                    "{sql}"
+                );
+            }
+        }
+        run(&svc, &token, "create table ty (k varchar, t varchar)");
+        run(
+            &svc,
+            &token,
+            "insert into ty values ('d', '1'), ('d', '1.0'), ('d', '2'), ('x', 'zz')",
+        );
+        for sql in [
+            "select x.id::varchar from x where x.i >= 1 and \
+             (select count(*) from ty where ty.k = 'd' and ty.t = x.i) > 1",
+            "with g as (select * from y where k = 'd') \
+             select x.id::varchar from x where x.d >= '2024-05-01' and \
+             (select count(*) from g where g.s::date = x.d) > 1",
+            "select x.id::varchar from x join x z on z.d = x.d and z.d >= '2024-05-01' \
+             where (select count(*) from y where y.k = 'd' and y.s::date = x.d) > 1",
+            // The outer column in another condition of the subquery.
+            "select x.id::varchar from x, lateral (select distinct y.k from y \
+             where nvl(y.d, x.d) = x.d and y.k = 'd' and y.s::date = x.d) q where x.id = 1",
+            "select x.id::varchar from lx x where x.l >= '2024-05-18' and \
+             (select count(*) from y where y.k = 'd' and y.s = x.l) > 1",
+            "select x.id::varchar from lx x where x.l >= '2024-05-18' and \
+             (select count(*) from y where y.k = 'd' and y.s::timestamp_ltz = x.l) > 1",
+        ] {
+            assert_eq!(
+                strings(&svc, &token, sql),
+                [[Some("1".to_string())]],
+                "{sql}"
+            );
+        }
+    }
+
     /// Forms in which the engine's own grouping gives the right answer, or in
     /// which a computed key would make it reject the statement.
     #[test]

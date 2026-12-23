@@ -926,11 +926,43 @@ mod tests {
             .to_string();
         assert!(plan.contains("Left Join"), "{plan}");
         assert!(
-            plan.contains("CAST(y.s AS Date32) AS __snowmock_key_"),
+            plan.contains("snowmock_correlated_key(CAST(y.s AS Date32)) AS __snowmock_key_"),
             "{plan}"
         );
         assert!(!plan.contains("snowmock_zulu"), "{plan}");
         assert!(!plan.contains("Subquery:"), "{plan}");
+    }
+
+    /// The outer condition holds for the computed key too, and the engine may
+    /// test it there, but not in the filter that guards the conversion.
+    #[tokio::test]
+    async fn an_outer_condition_stays_above_a_computed_key() {
+        let ctx = empty_context();
+        let sql = "select x.id from (select id, d::date d from \
+                   (values (1, '2024-05-18'), (2, '2024-05-17')) v(id, d)) x where x.d >= '2024-05-01' and \
+                   (select count(*) from (values ('d', '2024-05-18'), ('x', 'abc')) y(k, s) \
+                    where y.k = 'd' and y.s::date = x.d) > 0";
+        let plan = plan(&ctx, sql, "UTC", &[]).await.unwrap();
+        let logical = plan.clone().into_optimized_plan().unwrap();
+        let logical = logical.display_indent().to_string();
+        let physical = plan.create_physical_plan().await.unwrap();
+        let physical = datafusion::physical_plan::displayable(physical.as_ref())
+            .indent(false)
+            .to_string();
+        for (plan, above, guard) in [
+            (
+                logical,
+                "Filter: __snowmock_key_",
+                "Filter: column1 = Utf8(\"d\")\n",
+            ),
+            (
+                physical,
+                "FilterExec: __snowmock_key_",
+                "FilterExec: column1@0 = d, projection",
+            ),
+        ] {
+            assert!(plan.contains(above) && plan.contains(guard), "{plan}");
+        }
     }
 
     /// A statement whose correlated filters are right as the engine handles

@@ -13,18 +13,28 @@
 //! as `x IN (y)` or `BETWEEN y AND y` to an `=`, and its decorrelation. It leaves
 //! a subquery as written where the engine gives the right answer, and where it
 //! could not turn the changed one into a join.
+//!
+//! The key is wrapped in [`Key`], a function that returns its argument but
+//! calls itself volatile. With a plain column as the key, the engine takes a
+//! condition on the outer column (`x.d >= '2024-05-01'`) to hold for the key as
+//! well, and pushes it through the projection into the subquery's own filter,
+//! where the conversion could read a row before that filter's guard excludes it.
+//! It pushes nothing through a volatile expression, in the logical plan or the
+//! physical one.
 
 use std::sync::Arc;
 
-use arrow::datatypes::DataType;
+use arrow::datatypes::{DataType, FieldRef};
 use datafusion::common::nested_struct::is_injective_cast;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
-use datafusion::common::{Column, DFSchema, ExprSchema};
+use datafusion::common::{Column, DFSchema, ExprSchema, internal_err};
 use datafusion::error::Result;
+use datafusion::logical_expr::expr::ScalarFunction;
 use datafusion::logical_expr::utils::{conjunction, split_conjunction_owned};
 use datafusion::logical_expr::{
-    Aggregate, BinaryExpr, Expr, ExprSchemable, Filter, LogicalPlan, Operator, Projection,
-    Subquery, check_subquery_expr,
+    Aggregate, BinaryExpr, ColumnarValue, Expr, ExprSchemable, Filter, LogicalPlan, Operator,
+    Projection, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Subquery,
+    Volatility, check_subquery_expr,
 };
 use datafusion::optimizer::decorrelate::PullUpCorrelatedExpr;
 use datafusion::optimizer::optimizer::{ApplyOrder, Optimizer};
@@ -300,7 +310,8 @@ impl Scope<'_> {
                 let name = self.config.alias_generator().next("__snowmock_key");
                 let column = Column::new_unqualified(&name);
                 keys.push(column.clone());
-                computed.push(std::mem::replace(side, Expr::Column(column)).alias(name));
+                let side = std::mem::replace(side, Expr::Column(column));
+                computed.push(Key::call(side).alias(name));
             }
         }
         let Some(predicate) = conjunction(outer).filter(|_| !computed.is_empty()) else {
@@ -327,6 +338,52 @@ impl Scope<'_> {
             }
             _ => false,
         })
+    }
+}
+
+const KEY: &str = "snowmock_correlated_key";
+
+/// A computed key, which the engine must compute where it is written (see the
+/// module's documentation).
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct Key {
+    signature: Signature,
+}
+
+impl Key {
+    fn call(value: Expr) -> Expr {
+        let udf = ScalarUDF::from(Self {
+            signature: Signature::any(1, Volatility::Volatile),
+        });
+        Expr::ScalarFunction(ScalarFunction::new_udf(Arc::new(udf), vec![value]))
+    }
+}
+
+impl ScalarUDFImpl for Key {
+    fn name(&self) -> &'static str {
+        KEY
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        internal_err!("return_field_from_args is used instead")
+    }
+
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
+        let Some(value) = args.arg_fields.first() else {
+            return internal_err!("{KEY} takes one argument");
+        };
+        Ok(Arc::new(value.as_ref().clone().with_name(KEY)))
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let Some(value) = args.args.into_iter().next() else {
+            return internal_err!("{KEY} takes one argument");
+        };
+        Ok(value)
     }
 }
 
