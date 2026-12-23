@@ -1071,6 +1071,50 @@ mod tests {
         assert_eq!(run(&svc, &token, sql).rows.len(), 200);
     }
 
+    /// The rewrite of `USING` adds to what was parsed: a key of a full join is read from
+    /// each table.
+    #[test]
+    fn long_chains_of_merged_joins_run_or_fail_alone() {
+        let svc = seeded();
+        let token = login(&svc).session_token;
+        run(&svc, &token, "create table deep (a int, b int)");
+        run(&svc, &token, "insert into deep values (1, 1), (2, 2)");
+        let chain = |join: &str, count: usize| {
+            let joins: String = (0..count)
+                .map(|i| join.replace("deep", &format!("deep t{i}")))
+                .collect();
+            format!("from deep{joins}")
+        };
+        for (join, count) in [
+            (" join deep using (a)", 200),
+            (" natural join deep", 200),
+            (" full join deep using (a)", 60),
+        ] {
+            let out = run(&svc, &token, &format!("select * {}", chain(join, count)));
+            assert_eq!(out.rows.len(), 2, "{join}");
+        }
+        let nested =
+            "(select * from ".repeat(20) + "deep" + &" x join deep using (a, b))".repeat(20);
+        assert_eq!(
+            run(&svc, &token, &format!("select * from {nested}"))
+                .rows
+                .len(),
+            2
+        );
+
+        let full = chain(" full join deep using (a)", 400);
+        let keys = "a, ".repeat(10_000);
+        for sql in [
+            format!("select a {full}"),
+            format!("select 1 {}", chain(" join deep using (a)", 1001)),
+            format!("select {keys} 1 {}", chain(" full join deep using (a)", 10)),
+        ] {
+            let e = svc.execute(&token, &sql).unwrap_err().error;
+            assert_eq!(e.code, "SNOWMOCK-0001", "{}", &sql[..60]);
+            run(&svc, &token, "select 1");
+        }
+    }
+
     #[test]
     fn long_conditions_run() {
         let svc = seeded();

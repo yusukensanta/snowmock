@@ -5,8 +5,13 @@
 //! many levels deep as it has operators. A statement runs on a thread with a large
 //! stack (`snowmock_core::stack`), and [`parse`] turns away what would not fit in it:
 //!
-//! - before it builds a tree, one that could be too deep to read or even to drop;
+//! - before it builds a tree, one that could be too deep to read or even to drop
+//!   ([`Shape`]);
 //! - then one with more than [`LEVELS`] levels, or [`CONDITIONS`] in `AND`s and `OR`s.
+//!
+//! The first is what keeps the process alive. It doesn't depend on what a word means, and
+//! the stack holds the deepest tree that it lets pass. The parser itself limits what is
+//! nested. The second is exact, and is what a user meets.
 //!
 //! Long chains of `AND` or `OR` are common in generated SQL, so those are made shallow
 //! instead ([`balance`]). The engine then takes time in proportion to their length.
@@ -24,8 +29,16 @@ use sqlparser::keywords::Keyword;
 use sqlparser::parser::{Parser, ParserError};
 use sqlparser::tokenizer::{Token, TokenWithSpan, Tokenizer};
 
-/// The most tokens that can form one chain, or one `CASE`. A level takes at least two.
+/// The most tokens between two commas. All of them can form one chain, in which most
+/// levels take two or more, and `ISNULL` one.
 const TOKENS: usize = 400_000;
+
+/// The most set operators in one bracket, before the exact count of [`LEVELS`]. More than
+/// that one, as a name can be spelled like an operator.
+const SET_OPERATORS: usize = 10_000;
+
+/// The most queries and statements in a text, for the memory that their trees take.
+const QUERIES: usize = 50_000;
 
 /// The most brackets inside each other. The parser allows fewer levels than this, but
 /// doesn't count them in every place.
@@ -52,6 +65,10 @@ const TABLES: usize = 50_000;
 /// The most expressions that the engine makes of those in `WITH` queries by planning them
 /// more than once.
 const COPIES: usize = 1_000_000;
+
+/// The most columns that the rewrite of `USING` and `NATURAL` joins writes out. The key
+/// of a full join is one for each table, wherever it is read.
+pub(crate) const MERGED: usize = 50_000;
 
 /// The conditions from which a chain is balanced. Shorter ones stay as they are
 /// written.
@@ -87,6 +104,11 @@ pub(crate) fn parse_item(parser: &mut Parser<'_>) -> Option<SelectItem> {
     let mut item = parser.parse_select_item().ok()?;
     settle(&mut item).ok()?;
     Some(item)
+}
+
+/// Fails if `query` is too deep or too large, after a rewrite that adds to it.
+pub(crate) fn check(query: &mut Query) -> SfResult<()> {
+    settle(query)
 }
 
 /// [`parse`] for an expression alone.
@@ -134,29 +156,49 @@ fn too_many_copies() -> SfError {
     ))
 }
 
+/// The error for the joins that merge their keys (`using.rs`).
+pub(crate) fn too_many_keys() -> SfError {
+    SfError::not_supported(format!(
+        "a statement that reads the keys of USING and NATURAL joins so often (more than \
+         {MERGED} columns in all)"
+    ))
+}
+
+fn too_many_queries() -> SfError {
+    SfError::not_supported(format!(
+        "a text with more than {QUERIES} queries or statements"
+    ))
+}
+
 fn too_nested() -> SfError {
     SfError::not_supported("a statement nested this deep (about 50 levels at most)")
 }
 
-/// How deep the tree of some tokens can be at most.
+/// What some tokens hold, counted so that no tree can be deeper than this allows.
+///
+/// Words are not told apart from names spelled the same (`t.union`, `1 AS end`): the
+/// parser decides that by rules of its own, and a name taken for an operator only
+/// makes a count too high. Nothing that a word can be makes one too low.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Shape {
-    /// The tokens of the longest chain, with those of the brackets inside it.
+    /// The most tokens between two commas of one bracket, with those of the brackets
+    /// inside.
     tokens: usize,
-    /// The `AND`s and `OR`s in that chain.
+    /// The `AND`s and `OR`s in them.
     conditions: usize,
+    /// The set operators in one bracket. They join queries past the commas in those.
+    set_operators: usize,
     /// The brackets inside each other.
     brackets: usize,
-    /// The brackets and `NOT`s inside each other.
+    /// The queries and statements.
+    queries: usize,
+    /// The brackets, `CASE`s and `NOT`s inside each other. Only for the text of an error.
     nesting: usize,
-    /// The set operators in one bracket.
-    set_operators: usize,
 }
 
-/// An open bracket or `CASE`.
+/// An open bracket.
 #[derive(Default)]
 struct Open {
-    is_case: bool,
     /// The tokens and conditions since the last comma: a new element of a list is not a
     /// level below the one before it.
     tokens: usize,
@@ -165,11 +207,11 @@ struct Open {
     inner: (usize, usize),
     /// The most of them in all elements.
     most: (usize, usize),
+    set_operators: usize,
+    /// The `CASE`s without an `END` yet.
+    cases: usize,
     /// The `NOT`s just read.
     nots: usize,
-    /// The set operators so far. They form one chain past the commas of the queries that
-    /// they join.
-    set_operators: usize,
 }
 
 impl Open {
@@ -184,64 +226,58 @@ impl Shape {
     fn of(tokens: &[TokenWithSpan]) -> Self {
         let mut shape = Self::default();
         let mut open = vec![Open::default()];
-        // The `NOT`s before the open brackets.
-        let mut nots = 0;
-        let mut before = &Token::EOF;
+        // The `CASE`s and `NOT`s around the last open bracket.
+        let mut around = 0;
         for token in tokens {
             let Some(last) = open.last_mut() else { break };
             let keyword = match &token.token {
                 Token::Whitespace(_) => continue,
-                // A name, as in `t.case`.
-                Token::Word(_) if is_before_name(before) => Keyword::NoKeyword,
                 Token::Word(word) => word.keyword,
                 _ => Keyword::NoKeyword,
             };
-            before = &token.token;
             last.tokens += 1;
-            match &token.token {
-                Token::LParen | Token::LBracket | Token::LBrace => {
-                    nots += last.nots;
+            match (&token.token, keyword) {
+                (Token::LParen | Token::LBracket | Token::LBrace, _) => {
+                    around += last.cases + last.nots;
                     open.push(Open::default());
                 }
-                _ if keyword == Keyword::CASE => {
-                    nots += last.nots;
-                    open.push(Open {
-                        is_case: true,
-                        ..Open::default()
-                    });
+                (Token::RParen | Token::RBracket | Token::RBrace, _) => {
+                    close(&mut open, &mut around);
                 }
-                Token::RParen | Token::RBracket | Token::RBrace => {
-                    // A `CASE` with no `END` ends here.
-                    while open.last().is_some_and(|o| o.is_case) {
-                        close(&mut open, &mut nots);
-                    }
-                    close(&mut open, &mut nots);
-                }
-                _ if keyword == Keyword::END && last.is_case => close(&mut open, &mut nots),
-                Token::Comma => last.next_element(),
-                Token::SemiColon => {
+                (Token::Comma, _) => last.next_element(),
+                (Token::SemiColon, _) => {
                     last.next_element();
                     last.set_operators = 0;
+                    shape.queries += 1;
                 }
-                _ if keyword == Keyword::NOT => last.nots += 1,
+                (_, Keyword::NOT) => last.nots += 1,
                 _ => {
                     last.nots = 0;
-                    last.conditions += usize::from(matches!(keyword, Keyword::AND | Keyword::OR));
-                    last.set_operators += usize::from(is_set_operator(keyword));
+                    match keyword {
+                        Keyword::AND | Keyword::OR => last.conditions += 1,
+                        Keyword::UNION | Keyword::EXCEPT | Keyword::INTERSECT | Keyword::MINUS => {
+                            last.set_operators += 1;
+                        }
+                        Keyword::SELECT => shape.queries += 1,
+                        Keyword::CASE => last.cases += 1,
+                        Keyword::END => last.cases = last.cases.saturating_sub(1),
+                        _ => {}
+                    }
                 }
             }
             shape.brackets = shape.brackets.max(open.len() - 1);
-            let (run, set_operators) = open.last().map_or((0, 0), |o| (o.nots, o.set_operators));
-            shape.set_operators = shape.set_operators.max(set_operators);
-            shape.nesting = shape.nesting.max(open.len() - 1 + nots + run);
+            if let Some(last) = open.last() {
+                shape.set_operators = shape.set_operators.max(last.set_operators);
+                let nesting = open.len() - 1 + around + last.cases + last.nots;
+                shape.nesting = shape.nesting.max(nesting);
+            }
         }
         while open.len() > 1 {
-            close(&mut open, &mut nots);
+            close(&mut open, &mut around);
         }
         if let Some(mut whole) = open.pop() {
             whole.next_element();
             (shape.tokens, shape.conditions) = whole.most;
-            shape.set_operators = shape.set_operators.max(whole.set_operators);
         }
         shape
     }
@@ -251,7 +287,10 @@ impl Shape {
         if self.brackets > BRACKETS {
             return Err(too_nested());
         }
-        if self.set_operators > LEVELS {
+        if self.queries > QUERIES {
+            return Err(too_many_queries());
+        }
+        if self.set_operators > SET_OPERATORS {
             return Err(too_deep());
         }
         if self.tokens > TOKENS {
@@ -275,40 +314,17 @@ impl Shape {
     }
 }
 
-/// Whether a word after `token` is a name, also if it is a keyword elsewhere.
-fn is_before_name(token: &Token) -> bool {
-    match token {
-        Token::Period | Token::Colon => true,
-        Token::Word(word) => word.keyword == Keyword::AS,
-        _ => false,
-    }
-}
-
-fn is_set_operator(keyword: Keyword) -> bool {
-    matches!(
-        keyword,
-        Keyword::UNION | Keyword::EXCEPT | Keyword::INTERSECT | Keyword::MINUS
-    )
-}
-
 /// Ends the last open bracket, if there is one.
-fn close(open: &mut Vec<Open>, nots: &mut usize) {
+fn close(open: &mut Vec<Open>, around: &mut usize) {
     if open.len() < 2 {
         return;
     }
     let Some(mut inner) = open.pop() else { return };
     inner.next_element();
     if let Some(outer) = open.last_mut() {
-        if inner.is_case {
-            // Added up, as `CASE` and `END` can be names in the middle of a chain.
-            outer.tokens += inner.most.0;
-            outer.conditions += inner.most.1;
-            outer.set_operators += inner.set_operators;
-        } else {
-            outer.inner.0 = outer.inner.0.max(inner.most.0);
-            outer.inner.1 = outer.inner.1.max(inner.most.1);
-        }
-        *nots -= outer.nots;
+        outer.inner.0 = outer.inner.0.max(inner.most.0);
+        outer.inner.1 = outer.inner.1.max(inner.most.1);
+        *around -= outer.cases + outer.nots;
         outer.nots = 0;
     }
 }
@@ -456,6 +472,17 @@ fn and_or(expr: &Expr) -> Option<BinaryOperator> {
             Some(op.clone())
         }
         _ => None,
+    }
+}
+
+/// The names and subscripts of an access such as `a.b.c` or `a[0][1]`. They are a list
+/// here, but the engine nests a call for each.
+fn steps(expr: &Expr) -> usize {
+    match expr {
+        Expr::CompoundIdentifier(names) => names.len(),
+        Expr::CompoundFieldAccess { access_chain, .. } => access_chain.len(),
+        Expr::JsonAccess { path, .. } => path.path.len(),
+        _ => 0,
     }
 }
 
@@ -629,7 +656,10 @@ impl VisitorMut for Depth {
         }
         let Some(op) = and_or(expr) else {
             self.levels += 1;
-            return self.reach(Cost::default());
+            return self.reach(Cost {
+                levels: steps(expr),
+                ..Cost::default()
+            });
         };
         // A long chain counts here, and is visited as the shallow tree it becomes.
         let conditions = chain_length(expr, &op);
@@ -765,12 +795,15 @@ mod tests {
 
     #[test]
     fn other_chains_have_a_lower_limit() {
-        let deep: [fn(usize) -> String; 12] = [
+        let deep: [fn(usize) -> String; 15] = [
             |n| format!("select {} from t", chain(n, " + ", |i| i.to_string())),
             |n| format!("select {} from t", chain(n, " || ", |i| format!("'{i}'"))),
             |n| format!("select a{} from t", "::int".repeat(n)),
             |n| format!("select a{} from t", " is null".repeat(n)),
             |n| format!("select a = 1{} from t", " = true".repeat(n)),
+            |n| format!("select a{} from t", ".b".repeat(n)),
+            |n| format!("select a{} from t", "[0]".repeat(n)),
+            |n| format!("select a:b{} from t", ".c".repeat(n)),
             |n| chain(n, " union all ", |i| format!("select {i}")),
             |n| format!("select 1 from t {}", "join t using (a) ".repeat(n)),
             |n| format!("select 1 from {}", chain(n, ", ", |i| format!("t t{i}"))),
@@ -912,106 +945,244 @@ mod tests {
         assert_eq!(error("select )) + end , case").as_deref(), Some("001003"));
     }
 
+    fn shape(sql: &str) -> Shape {
+        let mut tokens = Tokenizer::new(&SnowflakeDialect {}, sql);
+        Shape::of(&tokens.tokenize_with_location().unwrap())
+    }
+
     #[test]
     fn a_shape_counts_the_deepest_element() {
-        let shape = |sql: &str| {
-            let mut tokens = Tokenizer::new(&SnowflakeDialect {}, sql);
-            Shape::of(&tokens.tokenize_with_location().unwrap())
-        };
         let of = |tokens, conditions, brackets, nesting| Shape {
             tokens,
             conditions,
             brackets,
             nesting,
-            set_operators: 0,
+            ..Shape::default()
         };
         assert_eq!(shape("a, b + c, d"), of(4, 0, 0, 0));
         assert_eq!(shape("a or (b and c, d) or e"), of(9, 3, 1, 1));
         assert_eq!(
             shape("case when a then b when c then d + e end + f"),
-            of(14, 0, 1, 1)
+            of(14, 0, 0, 1)
         );
         assert_eq!(shape("not not (not a) * - b"), of(9, 0, 1, 4));
         // Unbalanced brackets.
         assert_eq!(shape(") ( ( a"), of(4, 0, 2, 2));
+
         let operators = |sql: &str| shape(sql).set_operators;
-        assert_eq!(
-            operators("select 1, 2 union select 1, 2 minus (a except b)"),
-            2
-        );
+        let sql = "select 1, 2 union select 1, 2 minus (select 1 except select 2)";
+        assert_eq!(operators(sql), 2);
         assert_eq!(operators("a union b; a union b"), 1);
-        assert_eq!(operators("a.union + a.minus, \"UNION\""), 0);
-        assert_eq!(operators("select 1, 1. union select 1"), 1);
+        assert_eq!(shape(sql).queries, 4);
+        assert_eq!(shape("commit; commit;").queries, 2);
+        // Also what may be a name.
+        assert_eq!(operators("select t.as union select t.union, 1 as minus"), 3);
+        assert_eq!(operators("select 1, \"UNION\""), 0);
     }
 
-    /// What the scan of the tokens must see by itself, before a tree is built.
-    #[test]
-    fn a_chain_goes_on_past_commas_and_names() {
-        let check = |sql: &str| {
-            let mut tokens = Tokenizer::new(&SnowflakeDialect {}, sql);
-            Shape::of(&tokens.tokenize_with_location().unwrap()).check()
-        };
-        let repeat = |count: usize, op: &str, item: &str| vec![item; count].join(op);
-        let ones = " + 1".repeat(40_000);
-        let casts = "::int".repeat(40_000);
-        let names = format!(
-            "select 1 case, 1 union {} union select 1 end, 1",
-            repeat(300, " union ", "select 1")
-        );
-        for sql in [
-            repeat(2000, " union all ", "select 1, 1"),
-            repeat(2000, " except ", "select 1, 1"),
-            repeat(2000, " intersect ", "select 1, 1"),
-            repeat(2000, " minus ", "select 1, 1"),
-            repeat(2000, " union ", "values (1), (2)"),
-            repeat(2000, " union ", "select a from t group by a, b"),
-            repeat(
-                1000,
-                " union ",
-                "select 1 as case, 1 union select 1 as end, 1",
-            ),
-            repeat(10, " union ", &names),
-            format!("insert into t {}", repeat(2000, " union ", "select 1, 1")),
-            format!("select 1, 1; {}", repeat(2000, " union ", "select 1, 1")),
-            format!(
-                "select case when 1{} then 1 end",
-                " + a.when".repeat(200_000)
-            ),
-            format!("select case when 1{} then 1 end", " + when".repeat(210_000)),
-            format!(
-                "select case when 1{} then 1 end",
-                " + when + then".repeat(110_000)
-            ),
-            format!(
-                "select case when 1{} then 1 end",
-                " + a.end".repeat(110_000)
-            ),
-            format!("select 1{}", format!(" + a.case{ones} + a.end").repeat(6)),
-            format!("select 1{}", format!(" + a:case{ones} + a:end").repeat(6)),
-            format!("select 1{}", format!("::case{casts}::end").repeat(6)),
-        ] {
-            assert!(check(&sql).is_err(), "{}", &sql[..60]);
-        }
+    const NAMES: [&str; 16] = [
+        "case",
+        "when",
+        "then",
+        "else",
+        "end",
+        "as",
+        "union",
+        "except",
+        "intersect",
+        "minus",
+        "and",
+        "or",
+        "not",
+        "select",
+        "from",
+        "x",
+    ];
+    const OPERATORS: [&str; 24] = [
+        "+",
+        "-",
+        "*",
+        "/",
+        "||",
+        "=",
+        "<>",
+        "<",
+        "and",
+        "or",
+        "is null",
+        "is not null",
+        "isnull",
+        "::int",
+        "::number(10, 2)",
+        "::case",
+        "::end",
+        ":b",
+        "[1]",
+        "in (1, 2)",
+        "between 1 and 2",
+        "like",
+        "collate 'en'",
+        "at time zone 'UTC'",
+    ];
+    const SETS: [&str; 6] = [
+        "union",
+        "union all",
+        "union distinct",
+        "except",
+        "intersect",
+        "minus",
+    ];
 
-        // Long but flat.
+    /// A chain of random operators, or set operators, over random operands, with keywords
+    /// as names.
+    fn random_chain(sets: bool, random: &mut dyn FnMut(usize) -> usize) -> String {
+        // A few kinds in each, as most mixtures don't parse.
+        let kinds: Vec<(String, String)> = (0..=random(3))
+            .map(|_| {
+                let name = NAMES[random(NAMES.len())];
+                let operand = match random(8) {
+                    0 => name.to_string(),
+                    1 => format!("t.{name}"),
+                    2 => format!("t:{name}"),
+                    3 => format!("\"{name}\""),
+                    4 => format!("{name}(1, 2)"),
+                    5 => "case when a then 1 else 2 end".into(),
+                    6 => "(select 1, 2)".into(),
+                    _ => "1".into(),
+                };
+                if sets {
+                    let item = match random(6) {
+                        0 => format!("select 1, {operand}"),
+                        1 => format!("select 1 as {name}, 2"),
+                        2 => format!("select 1 {name}, 2 as {name}"),
+                        3 => format!("select a from t group by a, {operand}"),
+                        4 => "values (1), (2)".into(),
+                        _ => format!("select a from t as {name}, u as {name}"),
+                    };
+                    (SETS[random(SETS.len())].to_string(), item)
+                } else {
+                    let operator = OPERATORS[random(OPERATORS.len())];
+                    let binary =
+                        random(16) > 0 && OPERATORS.iter().position(|o| *o == operator) < Some(10);
+                    let operand = if binary || operator == "like" {
+                        &operand
+                    } else {
+                        ""
+                    };
+                    (operator.to_string(), operand.to_string())
+                }
+            })
+            .collect();
+        let start = if sets { "select 1, 2" } else { "1" };
+        let mut chain = start.to_string();
+        for _ in 0..1200 {
+            let (operator, operand) = &kinds[random(kinds.len())];
+            chain.extend([" ", operator, " ", operand]);
+        }
+        match (sets, random(4)) {
+            (true, 0) => format!("insert into t {chain}"),
+            (true, 1) => format!("select 1, 2; {chain}"),
+            (true, _) => chain,
+            (false, 0) => format!("select case when {chain} then 1 end"),
+            (false, 1) => format!("select 1 as end, {chain}, 2 as case"),
+            (false, 2) => format!("select f(1, {chain}, 2)"),
+            _ => format!("select {chain} from t"),
+        }
+    }
+
+    /// Where the exact count finds too many levels, the scan must have seen as many.
+    #[test]
+    fn a_scan_counts_no_chain_too_low() {
+        let mut seed = 341_u64;
+        let mut random = |below: usize| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            usize::try_from((seed >> 33) % below as u64).unwrap()
+        };
+        let mut deep = 0;
+        for round in 0..1500 {
+            let sql = random_chain(round % 2 == 1, &mut random);
+            let shape = shape(&sql);
+            let mut parser = Parser::new(&SnowflakeDialect {})
+                .try_with_sql(&sql)
+                .unwrap();
+            let Ok(mut statements) = parser.parse_statements() else {
+                continue;
+            };
+            if statements.iter_mut().any(|s| settle(s).is_err()) {
+                deep += 1;
+                let counted = shape.tokens.max(shape.set_operators);
+                assert!(counted >= LEVELS, "{counted} in {}", &sql[..300]);
+            }
+        }
+        assert!(deep > 300, "only {deep} chains were deep");
+    }
+
+    /// The most that the scan lets pass, on the stack that it is meant for.
+    #[test]
+    fn the_stack_holds_what_the_scan_lets_pass() {
+        let run = |sql: String| {
+            shape(&sql).check().unwrap();
+            let result = snowmock_core::stack::on_deep_stack(|| parse(&sql).map(|_| ()));
+            assert!(result.unwrap().is_err(), "{}", &sql[..60]);
+        };
+        for (link, tokens) in [
+            (" + t.when", 4),
+            (" + 1", 2),
+            (" || 'a'", 2),
+            (" = 1", 2),
+            (" or a", 2),
+            ("::int", 2),
+            (" is null", 2),
+            (" isnull", 1),
+            (" like 'a'", 2),
+            (" in (1)", 4),
+            (" between 1 and 2", 4),
+        ] {
+            run(format!("select 1{}", link.repeat(TOKENS / tokens - 10)));
+        }
+        run(vec!["select 1, t.as"; SET_OPERATORS].join(" union "));
+        run(vec!["select 1 as end, 1 as union"; SET_OPERATORS / 2].join(" except "));
+
+        // And more is turned away, whatever is between.
         for sql in [
-            format!(
-                "insert into t values {}",
-                repeat(100_000, ", ", "(1, 2 + 3, 'a')")
-            ),
+            vec!["select 1, t.as"; SET_OPERATORS + 2].join(" union "),
+            vec!["select 1 as case, 1"; SET_OPERATORS + 2].join(" minus "),
+            format!("select 1{}", " + t.when".repeat(TOKENS / 4)),
+            format!("select 1{}", " + t.case + t.end".repeat(TOKENS / 8)),
+            "select 1;".repeat(QUERIES),
+        ] {
+            assert!(shape(&sql).check().is_err(), "{}", &sql[..60]);
+        }
+    }
+
+    #[test]
+    fn long_and_flat_passes_the_scan() {
+        let repeat = |count: usize, op: &str, item: &str| vec![item; count].join(op);
+        let rows = repeat(100_000, ", ", "(1, 2 + 3, 'a')");
+        for sql in [
+            format!("insert into t values {rows}"),
             format!(
                 "select a from t where a in ({})",
                 repeat(300_000, ", ", "1")
             ),
             format!(
                 "select {}",
-                repeat(50_000, ", ", "case when a then 1 else 2 end")
+                repeat(50_000, ", ", "case when a then 1 end as end")
             ),
-            format!("select case a{} end", " when 1 then 2".repeat(40_000)),
-            format!("select {}", repeat(2000, ", ", "(select 1 union select 2)")),
-            repeat(2000, "; ", "select 1 union select 2"),
+            format!("select {}", repeat(20_000, ", ", "a + 1 as b")),
+            format!("select {}", repeat(4_500, ", ", "t.union as minus")),
+            format!("select case a{} end", " when 1 then 2".repeat(90_000)),
+            format!(
+                "select {}",
+                repeat(20_000, ", ", "(select 1 union select 2)")
+            ),
         ] {
-            assert_eq!(check(&sql).map_err(|e| e.code), Ok(()), "{}", &sql[..60]);
+            assert_eq!(
+                shape(&sql).check().map_err(|e| e.code),
+                Ok(()),
+                "{}",
+                &sql[..60]
+            );
         }
     }
 

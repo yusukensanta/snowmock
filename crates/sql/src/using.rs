@@ -14,6 +14,7 @@
 //!
 //! A statement without such a join isn't touched.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::ControlFlow;
 use std::rc::Rc;
@@ -30,6 +31,7 @@ use sqlparser::ast::{
 use sqlparser::dialect::SnowflakeDialect;
 use sqlparser::parser::Parser;
 
+use crate::limits;
 use crate::names::ObjName;
 use crate::query::{
     ColumnsOf, HIDDEN, SqlQuery, canon_ident, column_name, column_ref, number_repeats, parts,
@@ -64,9 +66,14 @@ pub(crate) fn rewrite(
         unnamed: 0,
         names: ReadBy::Nobody,
         named: false,
+        written: Cell::new(0),
     };
-    rewriter.query(query)?;
-    Ok(())
+    let result = rewriter.query(query);
+    if rewriter.written.get() > limits::MERGED {
+        return Err(limits::too_many_keys());
+    }
+    result?;
+    limits::check(query)
 }
 
 /// Fails on a join that merges columns in the parts of `query` that aren't
@@ -411,6 +418,9 @@ struct Rewriter<'a> {
     /// Whether the sources of the current FROM need a name, to write out a
     /// wildcard with.
     named: bool,
+    /// The columns written out so far, up to [`limits::MERGED`]. Nothing more is written
+    /// then, and the rewrite fails.
+    written: Cell<usize>,
 }
 
 impl ReadBy {
@@ -792,6 +802,9 @@ impl Rewriter<'_> {
                 continue;
             };
             wildcards = true;
+            if self.is_too_long(list.len()) {
+                return Err(limits::too_many_keys());
+            }
             for column in list {
                 match (&column, &mut names) {
                     (Item::Column { engine, .. }, Some(names)) => names.push(engine.clone()),
@@ -934,8 +947,17 @@ impl Rewriter<'_> {
         ))))
     }
 
+    /// Counts `more` columns to write out. Whether they are too many.
+    fn is_too_long(&self, more: usize) -> bool {
+        self.written.set(self.written.get().saturating_add(more));
+        self.written.get() > limits::MERGED
+    }
+
     /// The first of `parts` that isn't NULL. `None` when one can't be named.
     fn value(&self, parts: &[Part]) -> Option<Expr> {
+        if self.is_too_long(parts.len()) {
+            return None;
+        }
         let mut columns = parts
             .iter()
             .map(|part| {

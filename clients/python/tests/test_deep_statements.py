@@ -16,6 +16,8 @@ SHAPES = {
     "case": (lambda n: "select " + "case when true then " * n + "1" + " end" * n, 13),
     "subqueries": (lambda n: "select * from (" * n + "select 1" + ")" * n, 13),
     "unions": (lambda n: " union all ".join(["select 1"] * n), 13),
+    "names": (lambda n: " union ".join(["select 1, t.as"] * n), 13),
+    "using": (lambda n: "select 1 from deep" + " join deep using (a, b)" * n, 13),
     "joins": (lambda n: "select 1 from deep" + " cross join deep" * n, 13),
     "insert": (lambda n: "insert into deep values (" + " + ".join(["1"] * n) + ", 1)", 13),
     "set": (lambda n: "set v = " + "(" * n + "1" + ")" * n, 13),

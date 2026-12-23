@@ -13,19 +13,29 @@ Snowflake [recommends at most 1 MB of text for a statement](https://docs.snowfla
 A parsed statement is a tree, and the parser, snowmock's own passes and the engine recurse over it, also to copy, compare, print and drop it. A chain such as `a + b + c` is as many levels deep as it has operators. A thread that runs out of stack ends the whole process, whatever the other sessions are doing, so three things work together:
 
 1. **A large stack.** `Service` runs each statement on a thread of its own with a stack of 256 MB (`snowmock_core::stack`). This is an address range: only what is used takes memory, and it is given back with the thread. The engine plans on that thread too. Its worker threads, which only evaluate, have 64 MB.
-2. **Limits** (`snowmock-sql`, `limits.rs`), so that no text needs more than that. A scan of the tokens, without recursion, turns away what must not be parsed, as a tree that is too deep can't even be dropped. A visitor then counts the levels of what was parsed.
+2. **Limits** (`snowmock-sql`, `limits.rs`), so that no text needs more than that. A scan of the tokens, without recursion, turns away what must not be parsed, as a tree that is too deep can't even be dropped. A visitor then counts the levels of what was parsed, and counts again after `USING` and `NATURAL` joins are written out.
 3. **Shallow trees for long conditions.** A chain of 500 or more `AND`s or `OR`s is grouped in halves, `((a OR b) OR (c OR d))`, which keeps the order in which the conditions are evaluated. 10,000 conditions are then 14 levels deep. The engine's optimizer splits conditions and joins them again one by one, so `snowmock-exec` (`long.rs`) groups them again after push-down and before the physical plan. This also makes the time for them grow with their number and not with its square.
 
 | Limit | Value | Error |
 |---|---|---|
 | Conditions in `AND`s and `OR`s inside each other, with those of the queries a query reads from | about 12,000 | `001796` / `42601` |
-| Other operators, casts, set operations, joins and derived tables on each other | 1,000 | `SNOWMOCK-0001` |
+| Other operators, casts, names and subscripts of an access (`a.b.c`), set operations, joins and derived tables on each other | 1,000 | `SNOWMOCK-0001` |
 | Levels of the select lists on the way to a table (the engine merges them into one) | 2,000 | `SNOWMOCK-0001` |
 | Tables and `SELECT`s without one, each counted as often as the statement reads it through its `WITH` queries | 50,000 | `SNOWMOCK-0001` |
+| Columns that `USING` and `NATURAL` joins are written out to. The key of a full join is one for each of its tables, wherever it is read | 50,000 | `SNOWMOCK-0001` |
 | Copies of expressions that reading `WITH` queries more than once makes | 1,000,000 | `SNOWMOCK-0001` |
 | Brackets, calls, `CASE`s, `NOT`s and subqueries inside each other | about 50 | `SNOWMOCK-0001` |
 
-The last one is the parser's own limit. An element of a list isn't a level below the one before it, so long `IN` and `VALUES` lists aren't limited here. A `WITH` query counts at each place that reads it, because the engine plans it anew there: 20 queries that each read the one before twice are a million tables.
+The last one is the parser's own limit. The process stays alive because of the scan, which has coarser limits:
+
+| Counted in the tokens | Value |
+|---|---|
+| Tokens between two commas of one bracket, with the longest such run in the brackets inside | 400,000 |
+| Set operators in one bracket, also past commas | 10,000 |
+| `SELECT`s and semicolons in the text | 50,000 |
+| Brackets inside each other | 200 |
+
+The scan doesn't tell a word from a name with the same spelling, as in `SELECT t.as UNION …`: a name can make a count too high, never too low. So a text with 10,000 columns called `union` in one bracket fails. A test compares the scan with the parser over random chains. An element of a list isn't a level below the one before it, so long `IN` and `VALUES` lists aren't limited here. A `WITH` query counts at each place that reads it, because the engine plans it anew there: 20 queries that each read the one before twice are a million tables. About 310 full joins with one `USING` key reach the limit on columns; the engine needs a gigabyte to plan them.
 
 The levels were chosen by measuring the stack that a debug build needs, which is several times that of a release build. The most for one level was about 120 KB, for nested casts, and every shape that was measured also ran near its limit with half of the stack.
 
