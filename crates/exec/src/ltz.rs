@@ -647,9 +647,10 @@ impl QueryPlanner for ReadZulu {
         plan: &LogicalPlan,
         session: &dyn Session,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        let read = plan
-            .clone()
-            .transform_up_with_subqueries(|node| read_zulu(node, &self.time_zone))?;
+        let read = plan.clone().transform_up_with_subqueries(|node| {
+            let balanced = crate::long::balance(node)?;
+            balanced.transform_data(|node| read_zulu(node, &self.time_zone))
+        })?;
         DefaultPhysicalPlanner::default()
             .create_physical_plan(&read.data, session)
             .await

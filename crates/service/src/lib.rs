@@ -563,7 +563,7 @@ impl Service {
         sql: &str,
         binds: &BTreeMap<usize, Bind>,
     ) -> Result<QueryOutcome, QueryError> {
-        self.statement(token, sql, binds, Mode::Execute)
+        snowmock_core::stack::on_deep_stack(|| self.statement(token, sql, binds, Mode::Execute))?
     }
 
     /// Compiles one statement and returns its result shape (columns, bind
@@ -579,7 +579,7 @@ impl Service {
         sql: &str,
         binds: &BTreeMap<usize, Bind>,
     ) -> Result<QueryOutcome, QueryError> {
-        self.statement(token, sql, binds, Mode::Describe)
+        snowmock_core::stack::on_deep_stack(|| self.statement(token, sql, binds, Mode::Describe))?
     }
 
     fn statement(
@@ -960,6 +960,171 @@ mod tests {
         assert_eq!(kind("undrop dynamic table t"), StatementKind::Undrop);
         assert_eq!(kind("commit"), StatementKind::Commit);
         assert_eq!(kind("rollback"), StatementKind::Rollback);
+    }
+
+    /// Statements of every kind that are far too long or too deep, with the code each
+    /// fails with.
+    fn too_deep() -> Vec<(String, &'static str)> {
+        let chain = |count: usize, op: &str, item: &str| vec![item; count].join(op);
+        let ors = chain(50_000, " or ", "a = 1");
+        let pairs = chain(50_000, " or ", "(a = 1 and b = 2)");
+        let sum = chain(20_000, " + ", "1");
+        let nested = |open: &str, inner: &str, close: &str| {
+            format!("{}{inner}{}", open.repeat(5000), close.repeat(5000))
+        };
+        let brackets = nested("(", "1", ")");
+        let unsupported = "SNOWMOCK-0001";
+        vec![
+            (format!("select a from deep where {ors}"), "001796"),
+            (format!("select a from deep where {pairs}"), "001796"),
+            (
+                format!("insert into deep select 1, 2 where {ors}"),
+                "001796",
+            ),
+            (format!("set v = (select {ors} from deep)"), "001796"),
+            (format!("select {sum}"), unsupported),
+            (
+                format!("select {}", chain(20_000, " || ", "'a'")),
+                unsupported,
+            ),
+            (format!("select 1{}", "::int".repeat(20_000)), unsupported),
+            (format!("insert into deep values ({sum}, 1)"), unsupported),
+            (
+                format!("insert into deep values ({brackets}, 1)"),
+                unsupported,
+            ),
+            (format!("set v = {brackets}"), unsupported),
+            (format!("create table d (a int default {sum})"), unsupported),
+            (format!("explain select {brackets}"), unsupported),
+            (format!("select {brackets}"), unsupported),
+            (
+                format!("select {}", nested("not ", "true", "")),
+                unsupported,
+            ),
+            (format!("select {}", nested("abs(", "1", ")")), unsupported),
+            (
+                format!("select {}", nested("case when true then ", "1", " end")),
+                unsupported,
+            ),
+            (nested("select * from (", "select 1", ")"), unsupported),
+            (chain(20_000, " union all ", "select 1"), unsupported),
+            (chain(20_000, " except ", "select 1"), unsupported),
+            (
+                format!("select 1 from {}", chain(20_000, " cross join ", "deep")),
+                unsupported,
+            ),
+            (
+                format!("select 1 from {}", chain(20_000, ", ", "deep")),
+                unsupported,
+            ),
+        ]
+    }
+
+    #[test]
+    fn a_statement_that_is_too_deep_fails_alone() {
+        let svc = seeded();
+        let (one, other) = (login(&svc).session_token, login(&svc).session_token);
+        run(&svc, &one, "create table deep (a int, b int)");
+        run(&svc, &one, "insert into deep values (1, 2)");
+        for (sql, code) in too_deep() {
+            let start = &sql[..sql.len().min(60)];
+            for describe in [false, true] {
+                let result = if describe {
+                    svc.describe(&one, &sql, &BTreeMap::new())
+                } else {
+                    svc.execute(&one, &sql)
+                };
+                let Err(QueryError { error, .. }) = result else {
+                    panic!("{start}: works, describe {describe}")
+                };
+                assert_eq!(error.code, code, "{start}: {error}");
+            }
+            for token in [&one, &other] {
+                let out = run(&svc, token, "select 1 + 1");
+                assert_eq!(out.rows.len(), 1, "{start}");
+            }
+        }
+        // The text of a view is stored without being parsed.
+        let sum = vec!["1"; 20_000].join(" + ");
+        run(&svc, &one, &format!("create view v as select {sum} as a"));
+        // Nor have the others left anything.
+        assert_eq!(run(&svc, &one, "select * from deep").rows.len(), 1);
+    }
+
+    /// The sides of an `OR` in brackets join those around it. Kept apart, the engine
+    /// converts a text that `b < 9` saves.
+    #[test]
+    fn an_or_in_brackets_is_one_with_the_or_around_it() {
+        let svc = seeded();
+        let token = login(&svc).session_token;
+        run(&svc, &token, "create table deep (a int, b int, s varchar)");
+        let rows: Vec<_> = (0..200)
+            .map(|i| match i % 7 {
+                0 => format!("({}, {}, 'x')", i % 37, i % 5),
+                _ => format!("({}, {}, '{}')", i % 37, i % 5, i % 13),
+            })
+            .collect();
+        let insert = format!("insert into deep values {}", rows.join(", "));
+        run(&svc, &token, &insert);
+        let sql = "select a from deep where ((s::int = 20 or a in (10, 3)) and a <> 15) \
+                   or (s::int = 9 or b < 9)";
+        assert_eq!(run(&svc, &token, sql).rows.len(), 200);
+    }
+
+    #[test]
+    fn long_conditions_run() {
+        let svc = seeded();
+        let token = login(&svc).session_token;
+        run(&svc, &token, "create table deep (a int, b int)");
+        run(
+            &svc,
+            &token,
+            "insert into deep values (1, 1), (9999, 9999), (20000, 1), (null, 1)",
+        );
+        let chain = |op: &str, item: &dyn Fn(usize) -> String| {
+            let items: Vec<_> = (0..10_000).map(item).collect();
+            items.join(op)
+        };
+        let ids = |sql: &str, binds: &BTreeMap<usize, Bind>| {
+            let out = svc.execute_with_binds(&token, sql, binds).unwrap();
+            let rows = out.rows.iter().map(|row| match row[0] {
+                Value::Number { unscaled, .. } => unscaled.to_string(),
+                ref other => panic!("{other:?}"),
+            });
+            rows.collect::<Vec<_>>()
+        };
+        let none = BTreeMap::new();
+        let any = chain(" or ", &|i| format!("a = {i}"));
+        let query = format!("select a from deep where {any} order by a");
+        assert_eq!(ids(&query, &none), ["1", "9999"]);
+        let pairs = chain(" or ", &|i| format!("(a = {i} and b = {i})"));
+        let query = format!("select a from deep where {pairs} order by a");
+        assert_eq!(ids(&query, &none), ["1", "9999"]);
+        let all = chain(" and ", &|i| format!("a <> {i}"));
+        let query = format!("select a from deep where {all}");
+        assert_eq!(ids(&query, &none), ["20000"]);
+        let query = format!("select count(*) from deep where not ({any})");
+        assert_eq!(ids(&query, &none), ["1"]);
+
+        let bound = chain(" or ", &|i| {
+            if i == 9999 {
+                "a = ?".into()
+            } else {
+                format!("a = -{i}")
+            }
+        });
+        let binds = BTreeMap::from([(1, Bind::new("FIXED", Some("20000")))]);
+        let query = format!("select a from deep where {bound}");
+        assert_eq!(ids(&query, &binds), ["20000"]);
+        run(
+            &svc,
+            &token,
+            &format!("insert into deep select a, 7 from deep where {any}"),
+        );
+        assert_eq!(
+            ids("select a from deep where b = 7 order by a", &none),
+            ["1", "9999"]
+        );
     }
 
     fn run(svc: &Service, token: &str, sql: &str) -> QueryOutcome {

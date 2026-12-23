@@ -13,6 +13,7 @@
 //! Snowflake would give the column. A name repeated within one projection gets
 //! a suffix the engine needs and [`column_name`] removes.
 
+use crate::limits;
 use crate::placeholder::{Placeholder, Positions};
 use crate::source::{Source, computed_name};
 use std::collections::{BTreeMap, BTreeSet};
@@ -2267,17 +2268,7 @@ impl SqlQuery {
 /// # Errors
 /// `001003` when the text is not an expression.
 pub fn engine_expr(text: &str) -> snowmock_core::SfResult<String> {
-    let dialect = sqlparser::dialect::SnowflakeDialect {};
-    let mut expr = sqlparser::parser::Parser::new(&dialect)
-        .try_with_sql(text)
-        .and_then(|mut p| p.parse_expr())
-        .map_err(|e| {
-            snowmock_core::SfError::new(
-                "001003",
-                "42000",
-                format!("SQL compilation error:\nsyntax error in default expression: {e}"),
-            )
-        })?;
+    let mut expr = limits::parse_expr(text)?;
     let _ = VisitMut::visit(
         &mut expr,
         &mut Normalize {

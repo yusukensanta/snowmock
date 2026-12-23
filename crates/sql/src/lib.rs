@@ -17,6 +17,7 @@
 
 mod ddl;
 mod generic;
+mod limits;
 pub mod names;
 mod placeholder;
 mod query;
@@ -34,8 +35,6 @@ use snowmock_catalog::object_types::ObjectType;
 use snowmock_catalog::{ColumnDef, CreateMode, TableKind};
 use snowmock_core::{SfError, SfResult, SfType, Value};
 use sqlparser::ast::Statement;
-use sqlparser::dialect::SnowflakeDialect;
-use sqlparser::parser::Parser;
 
 pub use generic::ObjectAlter;
 pub use names::ObjName;
@@ -391,7 +390,7 @@ pub enum Compiled {
 /// describe request reports it; 0 when there are none or it does not parse.
 #[must_use]
 pub fn bind_count(sql: &str) -> usize {
-    Parser::parse_sql(&SnowflakeDialect {}, sql).map_or(0, |statements| {
+    limits::parse(sql).map_or(0, |statements| {
         statements.iter().map(placeholder::count).max().unwrap_or(0)
     })
 }
@@ -409,18 +408,13 @@ impl Compiled {
 ///
 /// # Errors
 /// - `001003` / `42000` when the text does not parse.
+/// - `001796` / `42601` for too many conditions in `AND`s and `OR`s.
 /// - `SNOWMOCK-0001` / `0A000` for valid SQL that snowmock cannot run yet.
 pub fn compile(sql: &str) -> SfResult<Compiled> {
     if let Some(generic) = generic::compile(sql) {
         return generic;
     }
-    let mut statements = Parser::parse_sql(&SnowflakeDialect {}, sql).map_err(|e| {
-        SfError::new(
-            "001003",
-            "42000",
-            format!("SQL compilation error:\nsyntax error: {e}"),
-        )
-    })?;
+    let mut statements = limits::parse(sql)?;
     if statements.len() != 1 {
         return Err(SfError::new(
             "000008",

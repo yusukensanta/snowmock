@@ -35,6 +35,7 @@ mod in_names;
 mod in_order;
 mod int_args;
 mod literal;
+mod long;
 mod ltz;
 mod median;
 mod missing_sorts;
@@ -59,7 +60,8 @@ mod week;
 mod widen;
 mod widths;
 
-use std::sync::{Arc, Mutex, mpsc};
+use std::panic::AssertUnwindSafe;
+use std::sync::{Arc, Mutex};
 
 use arrow::array::timezone::Tz;
 use arrow::array::{Array, ArrayRef, AsArray, RecordBatch, RecordBatchOptions, new_null_array};
@@ -82,6 +84,7 @@ use datafusion::optimizer::OptimizerRule;
 use datafusion::optimizer::simplify_expressions::ExprSimplifier;
 use datafusion::prelude::{DataFrame, SessionConfig, SessionContext};
 use snowmock_catalog::PartitionMeta;
+use snowmock_core::stack::{self, on_deep_stack};
 use snowmock_core::{SfError, SfResult, SfType, Timestamp, Value};
 use snowmock_storage::{PartitionInfo, PartitionStore};
 
@@ -221,8 +224,7 @@ impl Engine {
         &self,
         job: impl Future<Output = SfResult<T>> + Send + 'static,
     ) -> SfResult<T> {
-        let (tx, rx) = mpsc::channel();
-        {
+        let handle = {
             let mut guard = self
                 .runtime
                 .lock()
@@ -232,19 +234,20 @@ impl Engine {
                     tokio::runtime::Builder::new_multi_thread()
                         .worker_threads(2)
                         .thread_name("snowmock-exec")
+                        .thread_stack_size(stack::WORKER)
                         .enable_all()
                         .build()
                         .map_err(|e| SfError::internal(format!("engine runtime: {e}")))?,
                 );
             }
-            let rt = guard
+            guard
                 .as_ref()
-                .ok_or_else(|| SfError::internal("engine runtime missing"))?;
-            rt.spawn(async move {
-                let _ = tx.send(job.await);
-            });
-        }
-        rx.recv()
+                .ok_or_else(|| SfError::internal("engine runtime missing"))?
+                .handle()
+                .clone()
+        };
+        // Planned on the thread of the statement, for its large stack.
+        std::panic::catch_unwind(AssertUnwindSafe(|| on_deep_stack(|| handle.block_on(job))?))
             .map_err(|_| SfError::internal("engine job panicked"))?
     }
 
@@ -416,6 +419,9 @@ fn parser_config() -> SessionConfig {
         .set_bool("datafusion.sql_parser.enable_ident_normalization", false)
         .set_str("datafusion.sql_parser.dialect", "snowflake")
         .set_bool("datafusion.sql_parser.parse_float_as_decimal", true)
+        // `snowmock-sql` has parsed the statement with a lower limit, but it adds brackets
+        // and calls of its own.
+        .set_usize("datafusion.sql_parser.recursion_limit", 2500)
 }
 
 /// The engine's logical rules, with snowmock's.
