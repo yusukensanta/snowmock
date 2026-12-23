@@ -96,60 +96,63 @@ impl OptimizerRule for OrderJoins {
     fn rewrite(
         &self,
         plan: LogicalPlan,
-        config: &dyn OptimizerConfig,
+        _config: &dyn OptimizerConfig,
     ) -> Result<Transformed<LogicalPlan>> {
-        if !has_join(&plan)? {
-            return Ok(Transformed::no(plan));
-        }
-        let (top, condition) = match &plan {
-            LogicalPlan::Filter(filter) => (filter.input.as_ref(), Some(&filter.predicate)),
-            top => (top, None),
-        };
-        let Some(order) = Order::of(top, condition)? else {
-            let plan = plan
-                .map_uncorrelated_subqueries(|p| self.rewrite(p, config))?
-                .transform_sibling(|plan| plan.map_children(|p| self.rewrite(p, config)))?;
-            return if plan.transformed {
-                plan.map_data(LogicalPlan::recompute_schema)
-            } else {
-                Ok(plan)
-            };
-        };
-
-        let rewritten =
-            |input: &LogicalPlan| self.rewrite(input.clone(), config).map(|plan| plan.data);
-        let mut joined = rewritten(order.first)?;
-        for step in order.steps {
-            let join = LogicalPlan::Join(Join {
-                left: Arc::new(joined),
-                right: Arc::new(rewritten(step.input)?),
-                on: step.on,
-                filter: step.filter,
-                join_type: JoinType::Inner,
-                join_constraint: JoinConstraint::On,
-                schema: step.schema,
-                null_equality: step.nulls,
-                null_aware: false,
-                null_aware_value_keys: 0,
-            });
-            // A key can have a subquery.
-            let join = join.map_uncorrelated_subqueries(|p| self.rewrite(p, config))?;
-            joined = join.data;
-        }
-        if plan.schema() != joined.schema() {
-            let schema = Arc::clone(plan.schema());
-            joined = LogicalPlan::Projection(Projection::new_from_schema(Arc::new(joined), schema));
-        }
-        // The `WHERE` comes last.
-        let condition = condition.and_then(|c| without_keys(c.clone(), &order.used));
-        for filter in [conjunction(order.filters), condition]
-            .into_iter()
-            .flatten()
-        {
-            joined = LogicalPlan::Filter(Filter::try_new(filter, Arc::new(joined))?);
-        }
-        Ok(Transformed::yes(joined))
+        order_joins(plan)
     }
+}
+
+fn order_joins(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
+    if !has_join(&plan)? {
+        return Ok(Transformed::no(plan));
+    }
+    let (top, condition) = match &plan {
+        LogicalPlan::Filter(filter) => (filter.input.as_ref(), Some(&filter.predicate)),
+        top => (top, None),
+    };
+    let Some(order) = Order::of(top, condition)? else {
+        let plan = plan
+            .map_uncorrelated_subqueries(order_joins)?
+            .transform_sibling(|plan| plan.map_children(order_joins))?;
+        return if plan.transformed {
+            plan.map_data(LogicalPlan::recompute_schema)
+        } else {
+            Ok(plan)
+        };
+    };
+
+    let rewritten = |input: &LogicalPlan| order_joins(input.clone()).map(|plan| plan.data);
+    let mut joined = rewritten(order.first)?;
+    for step in order.steps {
+        let join = LogicalPlan::Join(Join {
+            left: Arc::new(joined),
+            right: Arc::new(rewritten(step.input)?),
+            on: step.on,
+            filter: step.filter,
+            join_type: JoinType::Inner,
+            join_constraint: JoinConstraint::On,
+            schema: step.schema,
+            null_equality: step.nulls,
+            null_aware: false,
+            null_aware_value_keys: 0,
+        });
+        // A key can have a subquery.
+        let join = join.map_uncorrelated_subqueries(order_joins)?;
+        joined = join.data;
+    }
+    if plan.schema() != joined.schema() {
+        let schema = Arc::clone(plan.schema());
+        joined = LogicalPlan::Projection(Projection::new_from_schema(Arc::new(joined), schema));
+    }
+    // The `WHERE` comes last.
+    let condition = condition.and_then(|c| without_keys(c.clone(), &order.used));
+    for filter in [conjunction(order.filters), condition]
+        .into_iter()
+        .flatten()
+    {
+        joined = LogicalPlan::Filter(Filter::try_new(filter, Arc::new(joined))?);
+    }
+    Ok(Transformed::yes(joined))
 }
 
 /// Whether `plan` or a subquery in it has a join.
@@ -588,9 +591,9 @@ mod tests {
         let y = "y as (select * from (values (1, '2024-05-01', '2024-01-01'), \
             (2, '2024-05-02', '2024-01-01'), (3, 'abc', '2025-01-01')) y(id, s, t))";
         let query = "select a.id, y.id from a \
-            join (y join b on y.id = b.id and y.t::date <= '2024-02-01'::date + b.id) \
+            join (y join b on y.id = b.id and y.t::date <= '2024-02-01'::date + b.x) \
             on a.id = b.id and y.s::date > '2024-02-01'::date + b.id + a.id";
-        check(&[(&format!("with {y} {query}"), &["1 1", "2 2"])]);
+        check(&[(&format!("with {y} {query}"), &["1 1"])]);
     }
 
     /// The joins and filters of the optimized plan of `query`, top first.

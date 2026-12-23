@@ -1,6 +1,6 @@
-# Joins with USING and NATURAL
+# Joins
 
-Notes on the merged key column of `JOIN … USING (…)` and `NATURAL JOIN`. Recorded on Snowflake 2026-12-24 (#350).
+Notes on the merged key column of `JOIN … USING (…)` and `NATURAL JOIN`, recorded on Snowflake 2026-12-24 (#350), and on the [order of inner joins](#the-order-of-inner-joins) (#361).
 
 ## How Snowflake does it
 
@@ -30,8 +30,19 @@ The engine keeps the key columns of both sides and reads an unqualified name fro
 
 The columns of some sources aren't known to `snowmock-sql` (a table function, for one). Such a source can still be joined, but a statement whose meaning depends on its columns fails with `SNOWMOCK-0001` instead of guessing.
 
+### The order of inner joins
+
+The engine takes a tree of inner, comma and cross joins apart and joins the inputs again in an order in which each has an `=` with those before it, where there is one (`eliminate_cross_join`). In DataFusion 56 that lost conditions, and `snowmock-exec` (`join_order.rs`) has its own version of the rule (#361):
+
+- An `ON` with a side over two inputs, as in `a JOIN (c JOIN m ON c.id = m.id) ON a.id = COALESCE(c.id, m.id)`, was dropped when the new order had no step to test it in, and the join returned every combination of rows. Such a join now stays as written, as one input of the joins around it. It is still a hash join, and its conditions read the rows they would as written.
+- `=` and `IS NOT DISTINCT FROM` in one tree were both evaluated as the top join has it. Each now keeps its meaning. A hash join treats NULLs one way for all its keys, so beside an `=` the other kind is tested in the join's filter. The engine's `extract_equijoin_predicate` mixed them too, and is wrapped.
+- Conditions of a join in parentheses come before those of the join around it, so that they guard it (see [casts](casts.md)).
+
+Other trees get the engine's order. The engine has fixes for the lost and mixed conditions after version 56 ([datafusion#27066](https://github.com/apache/datafusion/pull/27066), [datafusion#27222](https://github.com/apache/datafusion/pull/27222)). With them it still joins `a` with every row of `c` in the example, and tests the condition at the end.
+
 ## Differences
 
+- **Versions up to v0.14.8** returned too many rows for an inner join whose `ON` compares with a value over several joined tables, and wrong rows for some statements with both `=` and `IS NOT DISTINCT FROM` in their joins (#361).
 - **Two tables of one name.** Only two tables or CTEs with the same written alias fail with `002027`. Any other pair of sources with one name in such a FROM (`a JOIN a USING (id)`) fails with `SNOWMOCK-0001`; Snowflake's answer isn't recorded.
 - **Rejected statements.** `* ILIKE` over such a join (#351), a `RENAME` or `REPLACE` of a missing column, an `EXCLUDE` of a qualified name (`a.x`), a wildcard that names one column twice (`EXCLUDE (x) REPLACE (… AS x)`), lambdas in such a statement, and such a join inside the `ORDER BY` of a set operation or in `LIMIT` fail with `SNOWMOCK-0001`.
 - **`ORDER BY` with an expression over a name that is both an output column and the key.** `SELECT a.id … ORDER BY ABS(id)` reads the output column, as in Snowflake. These fail here with `SNOWMOCK-0001`:
