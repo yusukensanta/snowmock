@@ -14,7 +14,7 @@ A join with `USING` or `NATURAL` merges each key column of the two sides ([JOIN]
 - A `NATURAL` join without a common column pairs every row of one side with every row of the other. An outer one keeps the rows of its outer side when the other side is empty.
 - A qualifier in the list is ignored, even one that names no table (`USING (zz.id)`).
 - A key that one side doesn't have fails with `002004`, one that a side has twice (`a JOIN b ON … JOIN c USING (id)`) with `002028`, and one listed twice with `002025`. `002028` also reports an unqualified key that a later table has too, and an `EXCLUDE` of a name that two tables have. Two tables with one alias fail with `002027`, also when the tables differ. A join in parentheses takes no alias (`000989`).
-- In `SELECT a.id … ORDER BY ABS(id)` the `id` is the output column, `a.id`, not the key.
+- In `SELECT a.id … ORDER BY ABS(id)` the `id` is the output column, `a.id`, not the key. The same holds with `DISTINCT` or `GROUP BY a.id`, in `RANK() OVER (ORDER BY id)`, and for a computed output (`-y AS id`). In the SELECT list and in `WHERE`, `id` is the key even beside `-y AS id`.
 
 ## How snowmock does it
 
@@ -24,6 +24,7 @@ The engine keeps the key columns of both sides and reads an unqualified name fro
 - An unqualified key becomes the column it stands for: the left one for inner, left and `ASOF` joins, the right one for right joins, and `COALESCE` of both only for full joins. A plain column keeps [pruning](pruning.md) and join planning as they are with `ON`.
 - Wildcards over such a join are written out, with `EXCLUDE`, `REPLACE` and `RENAME` applied to the merged list.
 - Names are resolved from the innermost query outwards: a subquery's own column comes before a key of the query around it.
+- `ORDER BY a.id` makes the engine add `a.id` to the SELECT list, where it refuses it beside the unqualified key `id`. The key then gets a hidden name (`ID`, U+001F, `0`) that is dropped from the result like that of a [repeated name](micro-partitions.md). In a subquery or CTE, another SELECT around it gives the name back.
 - A statement without `USING` or `NATURAL` isn't touched.
 
 The columns of some sources aren't known to `snowmock-sql` (a table function, for one). Such a source can still be joined, but a statement whose meaning depends on its columns fails with `SNOWMOCK-0001` instead of guessing.
@@ -32,7 +33,12 @@ The columns of some sources aren't known to `snowmock-sql` (a table function, fo
 
 - **Two tables of one name.** Only two tables or CTEs with the same written alias fail with `002027`. Any other pair of sources with one name in such a FROM (`a JOIN a USING (id)`) fails with `SNOWMOCK-0001`; Snowflake's answer isn't recorded.
 - **Rejected statements.** `* ILIKE` over such a join (#351), a `RENAME` or `REPLACE` of a missing column, an `EXCLUDE` of a qualified name (`a.x`), a wildcard that names one column twice (`EXCLUDE (x) REPLACE (… AS x)`), lambdas in such a statement, and such a join inside the `ORDER BY` of a set operation or in `LIMIT` fail with `SNOWMOCK-0001`.
-- **`ORDER BY` with an expression over a name that is both an output column and the key.** `SELECT a.id … ORDER BY ABS(id)` reads the output column, as in Snowflake. With `DISTINCT` or `GROUP BY` it fails with `SNOWMOCK-0001`, and so do some window functions and aggregates there (`RANK() OVER (ORDER BY id)` over `x + 1 AS id`). Snowflake's answers for those aren't recorded.
+- **`ORDER BY` with an expression over a name that is both an output column and the key.** `SELECT a.id … ORDER BY ABS(id)` reads the output column, as in Snowflake. These fail here with `SNOWMOCK-0001`:
+  - with `DISTINCT` or `GROUP BY`. Snowflake reads the output column there too: for `a.id` = 5 and other keys -9 and 1, `SELECT DISTINCT a.id … ORDER BY ABS(id)` gives 5, NULL, and so does `GROUP BY a.id` (recorded 2026-12-24);
+  - with a later `ON` join that has a column of the key's name (`a JOIN b USING (id) JOIN c ON a.id = c.id`; not recorded);
+  - in some window functions, such as `RANK() OVER (ORDER BY ABS(id))`, or `RANK() OVER (ORDER BY id)` over `x + 1 AS id` (not recorded).
+
+  In the first two, giving the output another name (`a.id AS k … ORDER BY ABS(k)`) works.
 - **An alias on a join in parentheses** fails with `000989` only in a FROM with a `USING` or `NATURAL` join. Elsewhere it is accepted, but its columns aren't found.
 - **`HAVING` over an alias named like the key.** `SELECT MAX(x) AS id FROM a JOIN b USING (id) HAVING id > 1` fails with `SNOWMOCK-0001`, where Snowflake reports `000979` / `42601` (recorded 2026-12-24). In `WHERE`, `GROUP BY`, `HAVING` and `QUALIFY` snowmock takes the key before such an alias, and in `ORDER BY` the alias; other statements of this kind aren't recorded.
 

@@ -423,6 +423,28 @@ def test_using_and_natural_joins_merge_the_key(cur):
         ("select id, q from a1 natural left join none order by id", ["ID", "Q"], [(1, None), (2, None)]),
         ("select id, q from none natural right join a1 order by id", ["ID", "Q"], [(1, None), (2, None)]),
         ("select id, q from a1 natural full join none order by id", ["ID", "Q"], [(1, None), (2, None)]),
+        # ORDER BY can read a table's own column beside the key.
+        (
+            "select id, y from a1 full join z1 using (id) order by a1.id nulls last",
+            ["ID", "Y"],
+            [(1, 21), (2, None), (3, 23)],
+        ),
+        (
+            "select id from a1 full join z1 using (id) order by abs(z1.id) desc nulls last, id",
+            ["ID"],
+            [(3,), (1,), (2,)],
+        ),
+        (
+            "select id from a1 full join z1 using (id) group by id, a1.id order by a1.id nulls last, id",
+            ["ID"],
+            [(1,), (2,), (3,)],
+        ),
+        (
+            "select * from (select * from a1 full join z1 using (id) "
+            "order by z1.id desc nulls last limit 1) q",
+            ["ID", "X", "Y"],
+            [(3, None, 23)],
+        ),
         # Inside an expression too, ORDER BY reads the output column.
         ("select o1.id from o1 full join o2 using (id) order by abs(id)", ["ID"], [(5,), (None,), (None,)]),
         (

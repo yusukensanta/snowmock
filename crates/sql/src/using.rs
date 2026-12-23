@@ -22,9 +22,9 @@ use snowmock_core::{SfError, SfResult};
 use sqlparser::ast::{
     BinaryOperator, ExcludeSelectItem, Expr, Function, FunctionArg, FunctionArgExpr,
     FunctionArgumentList, FunctionArguments, GroupByExpr, Ident, JoinConstraint, JoinOperator,
-    ObjectName, Query, RenameSelectItem, Select, SelectItem, SelectItemQualifiedWildcardKind,
-    SetExpr, Statement, TableAlias, TableFactor, TableWithJoins, Value, Visit, VisitMut, Visitor,
-    VisitorMut, WildcardAdditionalOptions,
+    ObjectName, OrderBy, Query, RenameSelectItem, Select, SelectItem,
+    SelectItemQualifiedWildcardKind, SetExpr, Statement, TableAlias, TableFactor, TableWithJoins,
+    Value, Visit, VisitMut, Visitor, VisitorMut, WildcardAdditionalOptions,
 };
 use sqlparser::dialect::SnowflakeDialect;
 use sqlparser::parser::Parser;
@@ -32,7 +32,11 @@ use sqlparser::parser::Parser;
 use crate::names::ObjName;
 use crate::query::{
     ColumnsOf, SqlQuery, canon_ident, column_name, column_ref, number_repeats, parts, refers_to,
+    repeat_name,
 };
+
+/// The number in the name of a hidden key; repeats count from 1.
+const HIDDEN: usize = 0;
 
 /// Rewrites the `USING` and `NATURAL` joins of `query`, already normalised.
 ///
@@ -60,6 +64,7 @@ pub(crate) fn rewrite(
         scopes: Vec::new(),
         outputs: None,
         unnamed: 0,
+        around: 0,
     };
     rewriter.query(query).map(|_| ())
 }
@@ -172,7 +177,7 @@ fn quoted(name: &str) -> Ident {
 }
 
 /// `SELECT 1`: takes the place of a query while a visitor passes it, and is the
-/// start of the SELECT that names a join in parentheses.
+/// start of the SELECT around a subquery whose columns get their names back.
 fn empty_query() -> SfResult<Query> {
     match Parser::parse_sql(&SnowflakeDialect {}, "SELECT 1")
         .ok()
@@ -199,11 +204,13 @@ fn invalid_key(name: &str) -> SfError {
     )
 }
 
+const NOT_A_COLUMN: &str = "000904";
+
 /// What the engine's error becomes when a wildcard over one table excludes a
 /// column it doesn't have.
 fn not_a_column(name: &str) -> SfError {
     SfError::new(
-        "000904",
+        NOT_A_COLUMN,
         "42000",
         format!("SQL compilation error: error line 0 at position 0\ninvalid identifier '{name}'"),
     )
@@ -346,12 +353,15 @@ struct Rewriter<'a> {
     outputs: Option<Outputs>,
     /// The subqueries given a made-up name so far.
     unnamed: usize,
+    /// How many queries are around the one being rewritten.
+    around: usize,
 }
 
 impl Rewriter<'_> {
     /// Rewrites `query`; returns the engine names of its columns when known.
     fn query(&mut self, query: &mut Query) -> SfResult<Option<Rc<Vec<String>>>> {
         check_clauses(query)?;
+        self.around += 1;
         let outputs = self.outputs.take();
         let (ctes, sources) = (self.ctes.len(), self.sources.len());
         if let Some(with) = &mut query.with {
@@ -371,10 +381,94 @@ impl Rewriter<'_> {
             self.scopes = scopes;
         }
         let columns = self.body(&mut query.body, query.order_by.as_mut())?;
+        self.around -= 1;
+        if self.around > 0 {
+            self.restore_names(query);
+        }
         self.ctes.truncate(ctes);
         self.sources.truncate(sources);
         self.outputs = outputs;
         Ok(columns)
+    }
+
+    /// For `ORDER BY a.id` the engine adds `a.id` to what the SELECT gives, and
+    /// refuses it beside an unqualified `id`. So a key that `order_by` reads a
+    /// column of the same name with gets another name, one that
+    /// [`column_name`] turns back in the result.
+    fn hide_keys(&self, select: &mut Select, order_by: &mut OrderBy) {
+        let items = &mut select.projection;
+        if self.around > 1 && items.iter().any(|item| item_alias(item).is_none()) {
+            // `restore_names` couldn't write the list.
+            return;
+        }
+        let mut sorted = Qualified {
+            items: if select.distinct.is_some() {
+                &[]
+            } else {
+                items
+            },
+            given: 0,
+            names: BTreeSet::new(),
+        };
+        let _ = Visit::visit(&*order_by, &mut sorted);
+        let mut names = sorted.names;
+        names.retain(|name| self.merged(self.scopes.len(), name));
+        if names.is_empty() {
+            return;
+        }
+        let mut given: BTreeMap<String, usize> = BTreeMap::new();
+        for alias in items.iter().filter_map(item_alias) {
+            *given
+                .entry(column_name(&alias.value).to_string())
+                .or_insert(0) += 1;
+        }
+        for item in items {
+            if let SelectItem::ExprWithAlias { alias, .. } = item
+                && names.contains(&alias.value)
+            {
+                alias.value = repeat_name(std::mem::take(&mut alias.value), HIDDEN);
+            }
+        }
+        // A name given twice stays, to be reported as ambiguous.
+        names.retain(|name| given.get(name) == Some(&1));
+        let _ = VisitMut::visit(order_by, &mut Hide { names, queries: 0 });
+    }
+
+    /// Puts a SELECT around a query with names from `hide_keys`, which the query
+    /// around it doesn't know.
+    fn restore_names(&mut self, query: &mut Query) {
+        let SetExpr::Select(select) = &*query.body else {
+            return;
+        };
+        let hidden = |alias: &Ident| {
+            let name = column_name(&alias.value);
+            (alias.value == repeat_name(name.to_string(), HIDDEN)).then(|| quoted(name))
+        };
+        let aliases = select.projection.iter().filter_map(item_alias);
+        if !aliases.clone().any(|alias| hidden(alias).is_some()) {
+            return;
+        }
+        self.unnamed += 1;
+        let name = format!("$USING{}", self.unnamed);
+        let projection = aliases
+            .map(|alias| SelectItem::ExprWithAlias {
+                expr: Expr::CompoundIdentifier(vec![quoted(&name), alias.clone()]),
+                alias: hidden(alias).unwrap_or_else(|| alias.clone()),
+            })
+            .collect();
+        let inner = std::mem::replace(query, self.empty.clone());
+        if let SetExpr::Select(select) = &mut *query.body {
+            select.projection = projection;
+            select.from = vec![TableWithJoins {
+                relation: TableFactor::Derived {
+                    lateral: false,
+                    subquery: Box::new(inner),
+                    alias: Some(new_alias(&name)),
+                    sample: None,
+                },
+                joins: Vec::new(),
+            }];
+        }
     }
 
     /// A recursive CTE: its first branch gives the columns that the others read.
@@ -406,7 +500,7 @@ impl Rewriter<'_> {
     fn body(
         &mut self,
         body: &mut SetExpr,
-        order_by: Option<&mut sqlparser::ast::OrderBy>,
+        order_by: Option<&mut OrderBy>,
     ) -> SfResult<Option<Rc<Vec<String>>>> {
         match body {
             SetExpr::Select(select) => {
@@ -415,6 +509,7 @@ impl Rewriter<'_> {
                     self.outputs = Some(outputs);
                     self.visit(order_by)?;
                     self.outputs = None;
+                    self.hide_keys(select, order_by);
                 }
                 self.scopes.pop();
                 Ok(columns.map(Rc::new))
@@ -532,7 +627,10 @@ impl Rewriter<'_> {
             // options that can't be applied make them unknown.
             let list = match list {
                 Some((list, options)) if merged => Some(apply(list, options)?),
-                Some((list, options)) => apply(list, options).ok(),
+                Some((list, options)) => match apply(list, options) {
+                    Err(e) if e.code == NOT_A_COLUMN => return Err(e),
+                    applied => applied.ok(),
+                },
                 None => None,
             };
             let Some(list) = list else {
@@ -738,7 +836,8 @@ impl Rewriter<'_> {
             return None;
         };
         // `SELECT a.id … ORDER BY ABS(id)` reads the output (recorded 2026-12-24).
-        // What an aggregate or a window reads then isn't recorded.
+        // A window or a grouped SELECT is left to the engine, which reads the
+        // output too or fails.
         let other = place == Place::Expression
             && outputs.complete
             && !outputs.grouped
@@ -1343,6 +1442,74 @@ fn apply(list: Option<Vec<Item>>, options: &WildcardAdditionalOptions) -> SfResu
         .collect())
 }
 
+/// Collects the names of the qualified columns in an `ORDER BY` that the engine
+/// has to add to the SELECT list.
+struct Qualified<'a> {
+    items: &'a [SelectItem],
+    /// How many expressions around the place reached are in the list.
+    given: usize,
+    names: BTreeSet<String>,
+}
+
+impl Qualified<'_> {
+    fn is_given(&self, expr: &Expr) -> bool {
+        self.items
+            .iter()
+            .any(|item| matches!(item, SelectItem::ExprWithAlias { expr: e, .. } if e == expr))
+    }
+}
+
+impl Visitor for Qualified<'_> {
+    type Break = ();
+
+    fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+        self.given += usize::from(self.is_given(expr));
+        if self.given == 0
+            && let Expr::CompoundIdentifier(ids) = expr
+            && let Some(id) = ids.last()
+        {
+            self.names.insert(id.value.clone());
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+        self.given -= usize::from(self.is_given(expr));
+        ControlFlow::Continue(())
+    }
+}
+
+/// Makes an `ORDER BY` read the outputs by the names `hide_keys` gave them.
+struct Hide {
+    names: BTreeSet<String>,
+    /// How many subqueries are around: their names aren't the outputs'.
+    queries: usize,
+}
+
+impl VisitorMut for Hide {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, _: &mut Query) -> ControlFlow<()> {
+        self.queries += 1;
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, _: &mut Query) -> ControlFlow<()> {
+        self.queries -= 1;
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+        if let Expr::Identifier(id) = expr
+            && self.queries == 0
+            && self.names.contains(&id.value)
+        {
+            id.value = repeat_name(std::mem::take(&mut id.value), HIDDEN);
+        }
+        ControlFlow::Continue(())
+    }
+}
+
 /// Replaces the unqualified names that stand for a key, and rewrites the
 /// subqueries it meets with the scopes they see.
 struct Names<'r, 'a> {
@@ -1580,8 +1747,8 @@ mod tests {
                 "A.ID AS ID",
                 "ID",
             ),
-            // The engine finds a computed output by itself. What an aggregate or a
-            // window reads isn't recorded, so it is left alone.
+            // The engine finds a computed output, and the one a window reads, by
+            // itself.
             (
                 "select x + 1 as id from a full join z using (id) order by abs(id)",
                 "X + 1 AS ID",
@@ -1603,6 +1770,56 @@ mod tests {
             "select a.id from a full join z using (id) group by a.id order by max(id)",
             "SELECT A.ID AS ID FROM A FULL JOIN Z ON A.ID = Z.ID GROUP BY A.ID ORDER BY max(ID)",
         )]);
+    }
+
+    #[test]
+    fn a_key_sorted_beside_a_column_of_its_name() {
+        let key = "coalesce(A.ID, Z.ID)";
+        let join = "FROM A FULL JOIN Z ON A.ID = Z.ID";
+        for (sql, want) in [
+            (
+                "select id, y from a full join z using (id) order by a.id, id",
+                format!("SELECT {key} AS ID\u{1f}0, Y AS Y {join} ORDER BY A.ID, ID\u{1f}0"),
+            ),
+            (
+                "select * from a full join z using (id) order by abs(z.id)",
+                format!("SELECT {key} AS ID\u{1f}0, A.X AS X, Z.Y AS Y {join} ORDER BY abs(Z.ID)"),
+            ),
+            // In a subquery the names outside have to stay.
+            (
+                "select id from (select id, y from a full join z using (id) order by a.id limit 1) q",
+                format!(
+                    "SELECT ID AS ID FROM (SELECT $USING1.ID\u{1f}0 AS ID, $USING1.Y AS Y FROM \
+                     (SELECT {key} AS ID\u{1f}0, Y AS Y {join} ORDER BY A.ID LIMIT 1) AS $USING1) Q"
+                ),
+            ),
+            // Nothing to add to what the SELECT gives.
+            (
+                "select a.id, y from a full join z using (id) order by a.id",
+                format!("SELECT A.ID AS ID, Y AS Y {join} ORDER BY A.ID"),
+            ),
+            (
+                "select id from a full join z using (id) order by abs(id)",
+                format!("SELECT {key} AS ID {join} ORDER BY abs({key})"),
+            ),
+            // The engine adds it to a `SELECT DISTINCT` all the same.
+            (
+                "select distinct id, a.id as k from a full join z using (id) order by a.id, id",
+                format!(
+                    "SELECT DISTINCT {key} AS ID\u{1f}0, A.ID AS K {join} ORDER BY A.ID, ID\u{1f}0"
+                ),
+            ),
+            (
+                "select id as k from a full join z using (id) order by a.id",
+                format!("SELECT {key} AS K {join} ORDER BY A.ID"),
+            ),
+        ] {
+            assert_eq!(engine(sql).unwrap().replace('"', ""), want, "{sql}");
+        }
+        assert_eq!(
+            code("select id, a.id from a full join z using (id) order by z.id, id"),
+            "002028"
+        );
     }
 
     #[test]
@@ -1694,6 +1911,10 @@ mod tests {
             ),
             // As over one table.
             ("select * exclude (nope) from a join z using (id)", "000904"),
+            (
+                "select * from (select * exclude (nope) from (select * from a)) q natural join z",
+                "000904",
+            ),
             ("select * from a join z using (id, id)", "002025"),
             ("select * from a join z using (w.nope)", "002004"),
             (
