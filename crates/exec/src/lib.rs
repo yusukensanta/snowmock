@@ -23,6 +23,7 @@ mod correlated;
 mod date_trunc;
 mod decimal_step;
 mod decode;
+mod exact_statistics;
 mod iff;
 mod int_args;
 mod literal;
@@ -430,6 +431,7 @@ fn context(
         ])
         .with_default_features()
         .with_optimizer_rules(correlated::optimizer_rules())
+        .with_statistics_registry(exact_statistics::registry())
         .with_query_planner(Arc::new(ltz::ReadZulu::new(&time.time_zone)))
         .build();
     let mut ctx = SessionContext::new_with_state(state);
