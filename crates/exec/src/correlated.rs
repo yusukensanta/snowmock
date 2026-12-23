@@ -376,8 +376,8 @@ impl ScalarUDFImpl for Key {
         &self.signature
     }
 
-    /// Not so, but it stops the engine from moving a conversion that two keys
-    /// share into a projection of its own, which could go below the filter.
+    /// Not so, but it stops the engine from moving a conversion that the keys use
+    /// twice into a projection of its own, which could go below the filter.
     fn short_circuits(&self) -> bool {
         true
     }
