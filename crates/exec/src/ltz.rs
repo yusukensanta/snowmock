@@ -338,6 +338,19 @@ fn udf(op: Op, time_zone: &str) -> ScalarUDF {
     })
 }
 
+/// `func` over a value of type `from`, with NULL where it would fail, if it is
+/// one of the casts here that has such a form. `TRY_CAST` reads a number
+/// differently.
+pub(crate) fn tried(func: &ScalarUDF, from: &DataType) -> Option<ScalarUDF> {
+    let ltz = func.inner().downcast_ref::<Ltz>()?;
+    let op = match &ltz.op {
+        Op::ToLtz if from.is_string() => Op::TryToLtz,
+        Op::Cast(to, false) => Op::Cast(to.clone(), true),
+        _ => return None,
+    };
+    Some(udf(op, &ltz.time_zone))
+}
+
 impl ScalarUDFImpl for Ltz {
     fn name(&self) -> &str {
         match self.op {
@@ -345,7 +358,8 @@ impl ScalarUDFImpl for Ltz {
             Op::TryToLtz => "snowmock_try_to_ltz",
             Op::Zulu => "snowmock_zulu",
             Op::Cell(_) => "snowmock_ltz_cell",
-            Op::Cast(..) => "snowmock_ltz_cast",
+            Op::Cast(_, false) => "snowmock_ltz_cast",
+            Op::Cast(_, true) => "snowmock_try_ltz_cast",
         }
     }
 

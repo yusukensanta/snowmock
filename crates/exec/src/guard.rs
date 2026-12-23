@@ -20,31 +20,34 @@
 //! elimination are wrapped ([`PushDownFilters`], [`EliminateCommon`]), a
 //! projection that can fail is pinned above its input ([`PinProjections`]), and
 //! as the last step a filter is split so that each condition that can fail has
-//! a filter of its own ([`SplitFilters`]). A
-//! conversion is only ever evaluated on fewer rows than before, so none that ran
-//! can fail, and table scans still prune with the same conditions. Only sums,
-//! products, rounding and parts of dates may move ahead of one ([`Class::Edge`]).
+//! a filter of its own ([`SplitFilters`]).
+//!
+//! A condition that can fail stays above a join, and a copy that can't goes
+//! below it ([`early`]), so table scans still prune with it. Not every condition
+//! has a copy. A row that only such a condition excludes now reaches the join,
+//! and a conversion there that didn't read it before can fail on it. Sums,
+//! products, rounding and parts of dates go below a join as they are
+//! ([`Class::Edge`]).
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use arrow::array::{AsArray, BooleanArray};
 use arrow::datatypes::{DataType, Schema, TimeUnit};
 use datafusion::common::config::ConfigOptions;
-use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode};
+use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
 use datafusion::common::{DFSchema, JoinSide, ScalarValue, internal_err};
-use datafusion::error::Result;
+use datafusion::error::{DataFusionError, Result};
 use datafusion::functions::core::nullif;
 use datafusion::logical_expr;
 use datafusion::logical_expr::execution_props::ExecutionProps;
-use datafusion::logical_expr::expr::ScalarFunction;
+use datafusion::logical_expr::expr::{Case, ScalarFunction};
 use datafusion::logical_expr::physical_planning_context::PhysicalPlanningContext;
 use datafusion::logical_expr::utils::{
     conjunction, disjunction, split_binary_owned, split_conjunction_owned,
 };
 use datafusion::logical_expr::{
     Cast, ColumnarValue, Expr, ExprSchemable, Filter, Join, JoinType, LogicalPlan, Operator,
-    ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TryCast, Volatility,
+    ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TryCast, Volatility, when,
 };
 use datafusion::optimizer::OptimizerConfig;
 use datafusion::optimizer::optimizer::{ApplyOrder, OptimizerRule};
@@ -61,7 +64,10 @@ use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_optimizer::optimizer::PhysicalOptimizer;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::filter::{FilterExec, FilterExecBuilder};
+use datafusion::physical_plan::joins::utils::JoinFilter;
+use datafusion::physical_plan::joins::{HashJoinExec, NestedLoopJoinExec};
 use datafusion::physical_plan::projection::ProjectionExec;
+use snowmock_sql::{CAST_BINARY_LENGTH, CAST_VARCHAR_LENGTH};
 
 use crate::week::FUNCTIONS;
 
@@ -127,7 +133,8 @@ impl OptimizerRule for PushDownFilters {
         }
         let mut once = Vec::new();
         for condition in conditions {
-            if condition.is_volatile() || !once.contains(&condition) {
+            let is_known = |c: &Expr| *c == condition || Early::same(c, &condition);
+            if condition.is_volatile() || !once.iter().any(is_known) {
                 once.push(condition);
             }
         }
@@ -222,23 +229,76 @@ fn early(condition: &Expr, schema: &DFSchema) -> Result<Option<Expr>> {
     if never_fails(condition, Class::Number) {
         return Ok(Some(condition.clone()));
     }
-    if !null_if_any_is(condition) {
+    if !null_if_any_fails(condition, schema)? {
         return Ok(None);
     }
-    let tried = condition.clone().transform_up(|e| {
-        Ok(match e {
-            Expr::Cast(Cast { expr, field }) => {
-                Transformed::yes(Expr::TryCast(TryCast::new_from_field(expr, field)))
-            }
-            Expr::ScalarFunction(f) => tried_call(f, schema)?,
-            e => Transformed::no(e),
-        })
-    })?;
-    Ok(never_fails(&tried.data, Class::Number).then(|| Early::call(tried.data)))
+    let tried = tried(condition, schema)?.data;
+    if !never_fails(&tried, Class::Number) {
+        return Ok(None);
+    }
+    let failed = failed(condition, schema)?.unwrap_or_else(|| constant(false));
+    Early::call(condition, tried, failed).map(Some)
 }
 
-/// `call` with NULL where it would fail: `TO_DATE` of a text, which reads it as
-/// a cast does, and a division by zero.
+/// `expr` with NULL where a conversion or division in it would fail.
+fn tried(expr: &Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
+    expr.clone().transform_up(|e| tried_here(e, schema))
+}
+
+/// [`tried`] for `expr` itself, not for its arguments.
+fn tried_here(expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
+    Ok(match expr {
+        Expr::Cast(Cast { expr, field })
+            if !cast_never_fails(&expr.get_type(schema)?, field.data_type()) =>
+        {
+            Transformed::yes(Expr::TryCast(TryCast::new_from_field(expr, field)))
+        }
+        Expr::ScalarFunction(f) => tried_call(f, schema)?,
+        e => Transformed::no(e),
+    })
+}
+
+/// Whether `expr` would fail on a row, as an expression that can't. `None` if it
+/// never does.
+fn failed(expr: &Expr, schema: &DFSchema) -> Result<Option<Expr>> {
+    if let Expr::Case(case) = expr {
+        // Only the branch that is chosen counts.
+        let branch = |then: &Expr| {
+            let failed = failed(then, schema)?.unwrap_or_else(|| constant(false));
+            Ok::<_, DataFusionError>(Box::new(failed))
+        };
+        let whens = case.when_then_expr.iter();
+        let whens = whens.map(|(when, then)| Ok((when.clone(), branch(then)?)));
+        let otherwise = case.else_expr.as_ref().map_or_else(
+            || Ok(Box::new(constant(false))),
+            |otherwise| branch(otherwise),
+        );
+        let whens = whens.collect::<Result<Vec<_>>>()?;
+        let case = Case::new(case.expr.clone(), whens, Some(otherwise?));
+        return Ok(Some(Expr::Case(case)));
+    }
+    let mut failures = Vec::new();
+    let mut inputs = Vec::new();
+    expr.apply_children(|input| {
+        failures.extend(failed(input, schema)?);
+        let input = tried(input, schema)?.data;
+        if input.as_literal().is_none() {
+            inputs.push(input.is_not_null());
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    let with_tried = expr.clone().map_children(|input| tried(&input, schema))?;
+    let here = tried_here(with_tried.data, schema)?;
+    if here.transformed {
+        inputs.push(here.data.is_null());
+        failures.extend(conjunction(inputs));
+    }
+    Ok(disjunction(failures))
+}
+
+/// `call` with NULL where it would fail: a cast that is a function, `TO_DATE`
+/// of a text, which reads it as a cast does, a division by zero, and the root of
+/// a negative number.
 fn tried_call(mut call: ScalarFunction, schema: &DFSchema) -> Result<Transformed<Expr>> {
     let types = call.args.iter().map(|a| a.get_type(schema));
     let types = types.collect::<Result<Vec<_>>>()?;
@@ -256,41 +316,107 @@ fn tried_call(mut call: ScalarFunction, schema: &DFSchema) -> Result<Transformed
             call.args.insert(1, nullif().call(vec![by, zero]));
             Transformed::yes(Expr::ScalarFunction(call))
         }
+        ("snowmock_cast_varchar" | "snowmock_cast_binary", [from, ..])
+            if !sized_cast_never_fails(call.func.name(), from, |i| {
+                call.args.get(i).and_then(Expr::as_literal)
+            }) =>
+        {
+            call.args.truncate(2);
+            call.args.push(constant(true));
+            Transformed::yes(Expr::ScalarFunction(call))
+        }
+        ("snowmock_to_ltz" | "snowmock_ltz_cast", [from]) => {
+            match crate::ltz::tried(&call.func, from) {
+                Some(func) => {
+                    call.func = Arc::new(func);
+                    Transformed::yes(Expr::ScalarFunction(call))
+                }
+                None => Transformed::no(Expr::ScalarFunction(call)),
+            }
+        }
+        // Its last argument is an integer.
+        ("split_part", [_, _, part]) if call.args[2].as_literal().is_none() => {
+            let at = call.args.remove(2);
+            let zero = Expr::Literal(ScalarValue::new_zero(part)?, None);
+            call.args.push(nullif().call(vec![at, zero]));
+            Transformed::yes(Expr::ScalarFunction(call))
+        }
+        // As [`not_negative`] knows it.
+        ("sqrt", [ty]) if call.args[0].as_literal().is_none() => {
+            let value = call.args.remove(0);
+            let zero = Expr::Literal(ScalarValue::new_zero(ty)?, None);
+            let root = when(value.clone().gt_eq(zero), value).end()?;
+            call.args.push(root);
+            Transformed::yes(Expr::ScalarFunction(call))
+        }
         _ => Transformed::no(Expr::ScalarFunction(call)),
     })
 }
 
-/// Whether `expr` is NULL if a conversion in it is, so that a `TRY_CAST` that
-/// fails can't make it false.
-fn null_if_any_is(expr: &Expr) -> bool {
+/// Whether `expr` is NULL if a conversion in it fails and is NULL instead
+/// ([`tried`]), so that this can't make it false.
+fn null_if_any_fails(expr: &Expr, schema: &DFSchema) -> Result<bool> {
+    let same = |e: &Expr| Ok::<_, DataFusionError>(!tried(e, schema)?.transformed);
+    if same(expr)? {
+        return Ok(true);
+    }
+    let all = |exprs: &mut dyn Iterator<Item = &Expr>| {
+        for e in exprs {
+            if !null_if_any_fails(e, schema)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    };
     match expr {
-        Expr::Column(_) | Expr::Literal(..) => true,
         Expr::Cast(Cast { expr, .. })
         | Expr::TryCast(TryCast { expr, .. })
         | Expr::Not(expr)
-        | Expr::Negative(expr) => null_if_any_is(expr),
+        | Expr::Negative(expr) => null_if_any_fails(expr, schema),
         Expr::BinaryExpr(b) => {
-            use Operator::{Eq, Gt, GtEq, Lt, LtEq, Minus, Multiply, NotEq, Plus};
-            matches!(
+            use Operator::{Divide, Eq, Gt, GtEq, Lt, LtEq, Minus, Modulo, Multiply, NotEq, Plus};
+            if !matches!(
                 b.op,
-                Eq | NotEq | Lt | LtEq | Gt | GtEq | Plus | Minus | Multiply
-            ) && null_if_any_is(&b.left)
-                && null_if_any_is(&b.right)
+                Eq | NotEq | Lt | LtEq | Gt | GtEq | Plus | Minus | Multiply | Divide | Modulo
+            ) {
+                return Ok(false);
+            }
+            all(&mut [b.left.as_ref(), b.right.as_ref()].into_iter())
         }
         Expr::ScalarFunction(f) => {
             let name = f.func.name();
-            (STRICT.contains(&name) || FUNCTIONS.iter().any(|f| f.0 == name))
-                && f.args.iter().all(null_if_any_is)
+            if !STRICT.contains(&name) && FUNCTIONS.iter().all(|f| f.0 != name) {
+                return Ok(false);
+            }
+            all(&mut f.args.iter())
         }
-        Expr::InList(i) => {
-            null_if_any_is(&i.expr) && i.list.iter().all(|e| matches!(e, Expr::Literal(..)))
+        Expr::InList(i) => Ok(i.list.iter().all(|e| matches!(e, Expr::Literal(..)))
+            && null_if_any_fails(&i.expr, schema)?),
+        // The same branch must be chosen, and give NULL.
+        Expr::Case(c) => {
+            let whens = c.when_then_expr.iter().map(|(when, _)| when);
+            for when in c.expr.iter().chain(whens) {
+                if !same(when)? {
+                    return Ok(false);
+                }
+            }
+            let thens = c.when_then_expr.iter().map(|(_, then)| then);
+            all(&mut thens.chain(&c.else_expr).map(AsRef::as_ref))
         }
-        _ => false,
+        _ => Ok(false),
     }
 }
 
 /// Functions that are NULL if an argument is, beside the parts of dates.
-const STRICT: [&str; 16] = [
+const STRICT: [&str; 24] = [
+    "split_part",
+    "snowmock_cast_varchar",
+    "snowmock_cast_binary",
+    "snowmock_to_ltz",
+    "snowmock_ltz_cast",
+    "snowmock_width",
+    "snowmock_nullable",
+    "sqrt",
     "snowmock_neg",
     "snowmock_plus",
     "snowmock_add",
@@ -311,18 +437,37 @@ const STRICT: [&str; 16] = [
 
 const EARLY: &str = "snowmock_early";
 
-/// Its argument, or true for NULL: an early condition ([`early`]).
+/// Its argument: an early condition ([`early`]).
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct Early {
     signature: Signature,
+    /// The condition it was made from.
+    of: Expr,
 }
 
 impl Early {
-    fn call(condition: Expr) -> Expr {
+    /// `tried`, or `failed` where that is NULL and only there.
+    fn call(of: &Expr, tried: Expr, failed: Expr) -> Result<Expr> {
+        let condition = logical_expr::case(tried)
+            .when(constant(true), constant(true))
+            .when(constant(false), constant(false))
+            .otherwise(failed)?;
         let udf = ScalarUDF::from(Self {
             signature: Signature::exact(vec![DataType::Boolean], Volatility::Immutable),
+            of: of.clone(),
         });
-        Expr::ScalarFunction(ScalarFunction::new_udf(Arc::new(udf), vec![condition]))
+        let call = ScalarFunction::new_udf(Arc::new(udf), vec![condition]);
+        Ok(Expr::ScalarFunction(call))
+    }
+
+    /// Whether `a` and `b` are early copies of one condition on the same columns:
+    /// the engine's rules run several times and simplify the first one between.
+    fn same(a: &Expr, b: &Expr) -> bool {
+        let of = |e: &Expr| match e {
+            Expr::ScalarFunction(f) => Some(f.func.inner().downcast_ref::<Self>()?.of.clone()),
+            _ => None,
+        };
+        of(a).is_some_and(|a| of(b) == Some(a)) && a.column_refs() == b.column_refs()
     }
 }
 
@@ -339,32 +484,32 @@ impl ScalarUDFImpl for Early {
         Ok(DataType::Boolean)
     }
 
+    /// So that the engine doesn't compute the parts of its argument that are
+    /// written twice before it, for all rows.
+    fn short_circuits(&self) -> bool {
+        true
+    }
+
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        match args.args.first() {
-            Some(ColumnarValue::Array(values)) => {
-                let values = values.as_boolean().iter().map(|v| Some(v.unwrap_or(true)));
-                Ok(ColumnarValue::Array(Arc::new(
-                    values.collect::<BooleanArray>(),
-                )))
-            }
-            Some(ColumnarValue::Scalar(ScalarValue::Boolean(value))) => Ok(ColumnarValue::Scalar(
-                ScalarValue::from(value.unwrap_or(true)),
-            )),
-            _ => internal_err!("{EARLY} takes one condition"),
-        }
+        let Some(condition) = args.args.into_iter().next() else {
+            return internal_err!("{EARLY} takes one condition");
+        };
+        Ok(condition)
     }
 }
 
 /// `filter` as a table scan can prune with it. The condition itself is still
-/// evaluated above the join, and drops the rows for which an early one is NULL.
+/// evaluated above the join, and drops the rows on which a conversion fails.
 pub(crate) fn prunable(filter: &Expr) -> Result<Expr> {
     let filter = filter.clone().transform_down(|e| {
-        Ok(match e {
-            Expr::ScalarFunction(mut f) if f.func.name() == EARLY && f.args.len() == 1 => {
-                Transformed::yes(f.args.remove(0))
-            }
-            e => Transformed::no(e),
-        })
+        if let Expr::ScalarFunction(f) = &e
+            && f.func.name() == EARLY
+            && let [Expr::Case(case)] = f.args.as_slice()
+            && let Some(tried) = &case.expr
+        {
+            return Ok(Transformed::yes(tried.as_ref().clone()));
+        }
+        Ok(Transformed::no(e))
     })?;
     Ok(filter.data)
 }
@@ -555,6 +700,7 @@ fn guard_first(filter: Filter) -> Result<Transformed<LogicalPlan>> {
 /// Functions that have a result for all arguments and that Snowflake evaluates
 /// where they are written.
 const PLAIN: [&str; 42] = [
+    "snowmock_try_ltz_cast",
     EARLY,
     "coalesce",
     "nullif",
@@ -595,14 +741,13 @@ const PLAIN: [&str; 42] = [
     "radians",
     "sin",
     "sinh",
-    "sqrt",
     "tan",
     "tanh",
 ];
 
 /// Text functions that have a result for all arguments. Snowflake evaluates
 /// them, and `LIKE`, after a conversion to a date in the same filter.
-const TEXT: [&str; 32] = [
+const TEXT: [&str; 31] = [
     "snowmock_zulu",
     "ascii",
     "bit_length",
@@ -626,7 +771,6 @@ const TEXT: [&str; 32] = [
     "levenshtein",
     "substr",
     "substr_index",
-    "split_part",
     "left",
     "right",
     "replace",
@@ -649,12 +793,12 @@ const EDGE: [&str; 16] = [
     "snowmock_int64_arg",
     "snowmock_length_arg",
     "snowmock_scale_arg",
+    "snowmock_part_arg",
     "round",
     "trunc",
     "gcd",
     "lcm",
     "log",
-    "power",
 ];
 
 /// What evaluating an expression on a row can do, from the least to the most.
@@ -701,8 +845,8 @@ fn classify(expr: &Arc<dyn PhysicalExpr>, schema: &Schema) -> (Class, bool) {
             LikeMatch, Minus, Modulo, Multiply, Plus, RegexMatch, StringConcat,
         };
         match binary.op() {
-            Divide | Modulo => Class::Number,
-            Plus | Minus | Multiply => match binary.data_type(schema) {
+            Divide | Modulo if !nonzero(binary.right()) => Class::Number,
+            Divide | Modulo | Plus | Minus | Multiply => match binary.data_type(schema) {
                 Ok(ty) if ty.is_floating() => Class::Plain,
                 _ => Class::Edge,
             },
@@ -755,16 +899,35 @@ fn call_class(call: &ScalarFunctionExpr, schema: &Schema) -> Class {
         types.all(|ty| ty.is_ok_and(|ty| of(&ty)))
     };
     let numbers = are(DataType::is_numeric);
+    let literal = |at: usize| {
+        let arg = call.args().get(at)?;
+        Some(arg.downcast_ref::<Literal>()?.value())
+    };
     match name {
         "snowmock_divide" | "snowmock_modulo"
             if numbers && call.args().get(1).is_some_and(nonzero) =>
         {
             Class::Edge
         }
-        "snowmock_divide"
-        | "snowmock_modulo"
-        | "snowmock_cast_varchar"
-        | "snowmock_cast_binary" => Class::Number,
+        "snowmock_cast_varchar" | "snowmock_cast_binary" => {
+            let from = call.args().first().map(|a| a.data_type(schema));
+            match from {
+                Some(Ok(from)) if sized_cast_never_fails(name, &from, literal) => Class::Plain,
+                Some(Ok(from)) if from.is_nested() => Class::Date,
+                _ => Class::Number,
+            }
+        }
+        "snowmock_timestamp_tz" => match call.args().first().map(|a| a.data_type(schema)) {
+            _ if literal(2) == Some(&ScalarValue::from(true)) => Class::Plain,
+            Some(Ok(from)) if from.is_temporal() => Class::Edge,
+            _ => Class::Date,
+        },
+        // They fail for a zero divisor, a negative number, zero to a negative
+        // power, and part 0.
+        "sqrt" if call.args().first().is_some_and(not_negative) => Class::Plain,
+        "power" if call.args().get(1).is_some_and(not_negative) => Class::Edge,
+        "split_part" if call.args().get(2).is_some_and(nonzero) => Class::Text,
+        "snowmock_divide" | "snowmock_modulo" | "sqrt" | "power" | "split_part" => Class::Number,
         // With digits to spare the result fits.
         "snowmock_add" | "snowmock_subtract" | "snowmock_multiply"
             if matches!(call.return_type(), DataType::Decimal128(p, _) if *p < 38)
@@ -816,12 +979,53 @@ fn nonzero(expr: &Arc<dyn PhysicalExpr>) -> bool {
 fn is_zero(expr: &Arc<dyn PhysicalExpr>) -> Option<bool> {
     let value = expr.downcast_ref::<Literal>()?.value();
     let zero = ScalarValue::new_zero(&value.data_type()).ok()?;
-    (!value.is_null()).then(|| *value == zero)
+    // A `FLOAT` has two zeros, which differ here.
+    let negated = value.arithmetic_negate().ok();
+    (!value.is_null()).then(|| *value == zero || negated == Some(zero))
+}
+
+/// Whether `expr` is a constant that isn't negative, or NULL for a negative
+/// number, as in an early copy ([`tried_call`]).
+fn not_negative(expr: &Arc<dyn PhysicalExpr>) -> bool {
+    let at_least_zero = |value: &ScalarValue| {
+        let zero = ScalarValue::new_zero(&value.data_type());
+        !value.is_null() && zero.is_ok_and(|zero| *value >= zero)
+    };
+    if let Some(literal) = expr.downcast_ref::<Literal>() {
+        return at_least_zero(literal.value());
+    }
+    let Some(case) = expr.downcast_ref::<CaseExpr>() else {
+        return false;
+    };
+    let ([(when, then)], None, None) = (case.when_then_expr(), case.expr(), case.else_expr())
+    else {
+        return false;
+    };
+    when.downcast_ref::<BinaryExpr>().is_some_and(|when| {
+        let from = when.right().downcast_ref::<Literal>();
+        *when.op() == Operator::GtEq
+            && when.left().eq(then)
+            && from.is_some_and(|from| at_least_zero(from.value()))
+    })
 }
 
 fn cast_class(from: &DataType, to: &DataType) -> Class {
     if cast_never_fails(from, to) {
         Class::Plain
+    } else if from.is_integer() || from.is_decimal() {
+        // With room for a `BIGINT`, as in a comparison of an `INT` with 0.5.
+        let digits = match to {
+            DataType::Int64 => 19,
+            DataType::Decimal128(p, s) => i16::from(*p) - i16::from(*s),
+            _ => 0,
+        };
+        if digits >= 19 {
+            Class::Edge
+        } else if to.is_temporal() {
+            Class::Date
+        } else {
+            Class::Number
+        }
     } else if to.is_temporal() && !from.is_temporal() {
         Class::Date
     } else {
@@ -854,14 +1058,34 @@ fn cast_never_fails(from: &DataType, to: &DataType) -> bool {
     from == to
         || from.is_null()
         || (from.is_temporal() && to.is_temporal() && !narrows_dates(from, to))
-        || (from.is_numeric() && to.is_floating())
+        || (from.is_numeric() && (to.is_floating() || *to == DataType::Boolean))
         || (to.is_string() && !from.is_nested() && !from.is_binary())
         || CastExpr::check_bigger_cast(to, from)
         || matches!((digits(from), to), (Some((lead, scale)), DataType::Decimal128(p, s))
             if i16::from(*p) - i16::from(*s) >= lead + i16::from(scale > i16::from(*s)))
 }
 
-/// Pins a projection that can fail above its input.
+/// Whether `snowmock_cast_varchar` or `snowmock_cast_binary` (`name`) has a
+/// result for each value of type `from`, given its literal arguments: the length,
+/// then whether it is a `TRY_CAST`. No value is longer than the default length.
+fn sized_cast_never_fails<'a>(
+    name: &str,
+    from: &DataType,
+    literal: impl Fn(usize) -> Option<&'a ScalarValue>,
+) -> bool {
+    let (longest, any) = if name == "snowmock_cast_varchar" {
+        (CAST_VARCHAR_LENGTH, true)
+    } else {
+        (CAST_BINARY_LENGTH, from.is_binary())
+    };
+    !from.is_nested()
+        && (literal(2) == Some(&ScalarValue::from(true))
+            || (any && literal(1) == Some(&ScalarValue::from(i64::from(longest)))))
+}
+
+/// Pins a projection that can fail above its input, and guards the condition of
+/// a join. Both come before the engine moves projections: it also moves what a
+/// join's condition reads from one side.
 #[derive(Debug)]
 struct PinProjections;
 
@@ -884,6 +1108,9 @@ impl PhysicalOptimizerRule for PinProjections {
         _config: &ConfigOptions,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         plan.transform_up(|plan| {
+            if let Some(join) = guarded_join(&plan)? {
+                return Ok(Transformed::yes(join));
+            }
             let Some(projection) = plan.downcast_ref::<ProjectionExec>() else {
                 return Ok(Transformed::no(plan));
             };
@@ -966,6 +1193,59 @@ impl PhysicalOptimizerRule for SplitFilters {
     }
 }
 
+/// The join `plan` with its condition on pairs of rows guarded. `None` if it is
+/// another node, or if its condition can't fail.
+fn guarded_join(plan: &Arc<dyn ExecutionPlan>) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+    if let Some(join) = plan.downcast_ref::<HashJoinExec>()
+        && let Some(filter) = join.filter()
+        && let Some(filter) = guarded_pairs(filter)?
+    {
+        let join = join.builder().with_filter(Some(filter)).build()?;
+        return Ok(Some(Arc::new(join)));
+    }
+    if let Some(join) = plan.downcast_ref::<NestedLoopJoinExec>()
+        && let Some(filter) = join.filter()
+        && let Some(filter) = guarded_pairs(filter)?
+    {
+        let join = NestedLoopJoinExec::try_new(
+            Arc::clone(join.left()),
+            Arc::clone(join.right()),
+            Some(filter),
+            join.join_type(),
+            join.projection().as_ref().map(|p| p.to_vec()),
+        )?;
+        return Ok(Some(Arc::new(join)));
+    }
+    Ok(None)
+}
+
+/// `filter` with each condition that can fail evaluated only on the pairs that
+/// those before it keep. `None` if there is only one, or if none can fail but at
+/// the end of a type's range: a `CASE` is slow on this many rows.
+fn guarded_pairs(filter: &JoinFilter) -> Result<Option<JoinFilter>> {
+    let schema = filter.schema();
+    let joined = filter
+        .expression()
+        .downcast_ref::<BinaryExpr>()
+        .is_some_and(|b| matches!(b.op(), Operator::And | Operator::Or));
+    if !joined || classify(filter.expression(), schema).0 < Class::Number {
+        return Ok(None);
+    }
+    let conditions = split_conjunction(filter.expression()).into_iter();
+    let conditions = conditions
+        .map(|c| guard_branches(Arc::clone(c), schema))
+        .collect::<Result<Vec<_>>>()?;
+    let conditions = ordered(conditions, schema).into_iter().map(|(c, _)| c);
+    let guarded = nested(conditions.collect(), Operator::And)?;
+    Ok(guarded.map(|guarded| {
+        JoinFilter::new(
+            guarded,
+            filter.column_indices().to_vec(),
+            Arc::clone(schema),
+        )
+    }))
+}
+
 /// The conditions of a filter, in the order Snowflake evaluates them.
 fn ordered(
     conditions: Vec<Arc<dyn PhysicalExpr>>,
@@ -1030,11 +1310,20 @@ fn guard_branches(
         sides.push((side, class));
     }
     numbers_last(&mut sides);
+    let sides = sides.into_iter().map(|(side, _)| side).collect();
+    Ok(nested(sides, op)?.unwrap_or(condition))
+}
+
+/// `sides` joined by `op` (`AND` or `OR`) as a `CASE` in a `CASE`.
+fn nested(
+    sides: Vec<Arc<dyn PhysicalExpr>>,
+    op: Operator,
+) -> Result<Option<Arc<dyn PhysicalExpr>>> {
     let mut sides = sides.into_iter().rev();
-    let Some((mut guarded, _)) = sides.next() else {
-        return Ok(condition);
+    let Some(mut guarded) = sides.next() else {
+        return Ok(None);
     };
-    for (side, _) in sides {
+    for side in sides {
         let decided = lit(ScalarValue::from(op == Operator::Or));
         let (then, otherwise) = if op == Operator::Or {
             (decided, guarded)
@@ -1043,7 +1332,7 @@ fn guard_branches(
         };
         guarded = case(None, vec![(side, then)], Some(otherwise))?;
     }
-    Ok(guarded)
+    Ok(Some(guarded))
 }
 
 /// The sides of nested `op`s, in order.
@@ -1070,8 +1359,10 @@ mod tests {
     use datafusion::physical_optimizer::optimizer::PhysicalOptimizer;
     use datafusion::physical_plan::displayable;
     use snowmock_core::{Timestamp, Value};
+    use snowmock_sql::{Compiled, ObjName};
     use snowmock_storage::PartitionStore;
 
+    use super::*;
     use crate::Engine;
 
     const T0: Timestamp = Timestamp::from_micros(1_715_000_000_000_000);
@@ -1084,6 +1375,15 @@ mod tests {
         x as (select * from (values (1, 'd', '2024-05-17'), (3, 'd', '2024-06-01'), \
         (2, 'e', '2024-04-01')) x(id, k, d))";
 
+    /// `sql` as the server hands it to the engine, with its casts and operators
+    /// turned into engine functions.
+    fn rewritten(sql: &str) -> String {
+        let Compiled::Query(query) = snowmock_sql::compile(sql).unwrap() else {
+            panic!("not a query: {sql}")
+        };
+        query.render(&ObjName::clone)
+    }
+
     /// The first column of the rows of `query`, sorted, or the error's code.
     fn ids(query: &str) -> Result<Vec<i128>, String> {
         let engine = Engine::new(PartitionStore::in_memory());
@@ -1091,7 +1391,7 @@ mod tests {
             Some(rest) => format!("with {Y}, {rest}"),
             None => format!("with {Y} {query}"),
         };
-        let rows = engine.query(&sql, vec![], T0);
+        let rows = engine.query(&rewritten(&sql), vec![], T0);
         let rows = rows.map_err(|e| e.code.clone())?.rows;
         let mut ids: Vec<i128> = rows
             .iter()
@@ -1392,6 +1692,193 @@ mod tests {
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
+    /// Guards and conversions in the form that the query rewrite and the planners
+    /// give them.
+    #[test]
+    fn rewritten_conditions_guard_and_are_guarded() {
+        let dated = "s::date >= '2024-05-01'";
+        let number_join = "select y.id from y join x on y.n::int = x.id + 4 where";
+        let cases: Vec<(String, &[i128])> = vec![
+            (
+                "with c as (select id, s::date dd from y where k::string = 'd') select id from c where dd >= '2024-05-01'".to_string(),
+                &[1, 4, 5],
+            ),
+            (format!("select id from y where k::text = 'd' and {dated}"), &[1, 4, 5]),
+            (format!("select id from y where try_cast(q as varchar) = '2' and {dated}"), &[1, 4]),
+            (format!("select id from y where q::int > 0 and {dated}"), &[1, 4, 5]),
+            (format!("select id from y where q::float / 2 > 0.1 and {dated}"), &[1, 4, 5]),
+            (format!("select id from y where q * r > 0.5 and {dated}"), &[1, 4, 5]),
+            (format!("select id from y where q + q > 0.5::number(10,2) and {dated}"), &[1, 4, 5]),
+            (format!("{number_join} y.k::string = 'd'"), &[1, 2, 4]),
+            (format!("{number_join} y.k::string in ('d', 'e')"), &[1, 2, 4]),
+            (format!("{number_join} y.k::string like 'd%'"), &[1, 2, 4]),
+            (format!("{number_join} y.k::string <> 'x'"), &[1, 2, 4]),
+            (format!("{number_join} y.k::varchar(1) = 'd'"), &[1, 2, 4]),
+            (format!("{number_join} sqrt(y.q) > 1"), &[1, 2, 4]),
+            (format!("{number_join} iff(y.q = 0, 0, 10 / y.q) > 1"), &[1, 2, 4]),
+            (format!("{number_join} case when y.q > 0 then 10 / y.q end > 1"), &[1, 2, 4]),
+            (
+                "select y.id from y left join x on y.r = x.id and y.n::int > 1 where y.k::string = 'd'".into(),
+                &[1, 2, 4, 5],
+            ),
+            // Functions with no value for some numbers.
+            ("select id from y where q > 0 and sqrt(q - 1) >= 1".into(), &[1, 2, 4]),
+            ("select id from y where q > 0 and power(q, -1) > 0.4".into(), &[1, 4, 5]),
+            ("select id from y where r > 1 and split_part(s, '-', r - 1) = '2024'".into(), &[2]),
+            // The condition of an outer join that only the join can evaluate.
+            (
+                "select y.id from y left join x on y.r = x.id and y.q > 0 and 10 / y.q > 1".into(),
+                &[1, 2, 3, 4, 5, 6],
+            ),
+            (
+                "select y.id from x right join y on x.id > y.r and y.q > 0 and 10 / y.q > 9".into(),
+                &[1, 2, 3, 4, 5, 5, 6],
+            ),
+        ];
+        let wrong: Vec<_> = cases
+            .iter()
+            .map(|(sql, want)| (sql, ids(sql), want))
+            .filter(|(_, got, want)| got.as_deref() != Ok(**want))
+            .collect();
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// The class of each conversion and function in the form that the engine
+    /// evaluates.
+    #[allow(clippy::too_many_lines)] // a list of expressions
+    #[tokio::test]
+    async fn rewritten_expressions_have_the_class_they_were_written_with() {
+        use Class::{Date, Edge, Number, Plain, Text};
+        let t = "(select column1 k, column2 s, column3 q, column4 r, column5 p, column6 f, \
+            column7 d, column8 z, column9 b, column10 l from (values \
+            ('d', '2024-05-17', 2::number(38,0), 1::number(38,0), 1.5::number(10,2), 2.5::float, \
+            '2024-05-17'::date, '2024-05-17 01:00:00'::timestamp_ntz, x'41', \
+            '2024-05-17 01:00:00'::timestamp_ltz), \
+            ('x', 'abc', 0, 1, 0.5, 0.5::float, '2024-06-17'::date, '2024-05-18 01:00:00'::timestamp_ntz, \
+            x'42', '2024-05-18 01:00:00'::timestamp_ltz), \
+            (null, null, null, null, null, null, null::date, null::timestamp_ntz, null, \
+            null::timestamp_ltz)))";
+        let mut wrong = Vec::new();
+        for (condition, want) in [
+            // Text and bytes.
+            ("q::varchar = '2'", Plain),
+            ("p::string = '2'", Plain),
+            ("f::text = '2'", Plain),
+            ("d::varchar >= '2025'", Plain),
+            ("z::varchar >= '2025'", Plain),
+            ("l::varchar >= '2025'", Edge),
+            ("b::varchar = '41'", Plain),
+            ("k::varchar(3) = 'd'", Number),
+            ("k::char = 'd'", Number),
+            ("try_cast(k as varchar(3)) = 'd'", Plain),
+            ("try_cast(q as varchar) = 'd'", Plain),
+            ("k::binary = x'41'", Number),
+            ("b::binary = x'41'", Plain),
+            ("b::binary(1) = x'41'", Number),
+            ("try_cast(k as binary) = x'41'", Plain),
+            // Numbers.
+            ("s::int > 1", Number),
+            ("s::number(10,2) > 1", Number),
+            ("s::float > 1", Number),
+            ("s::boolean", Number),
+            ("try_cast(s as int) > 1", Plain),
+            ("q::int > 1", Edge),
+            ("p::int > 1", Edge),
+            ("q::float > 1", Plain),
+            ("q::number(10,2) > r", Number),
+            ("f::int > 1", Number),
+            ("q::boolean", Plain),
+            // Dates and times.
+            ("s::date > '2024-05-01'", Date),
+            ("s::time > '01:00'", Date),
+            ("s::timestamp_ntz > '2024-05-01'", Date),
+            ("s::timestamp_ltz > '2024-05-01'", Date),
+            ("s::timestamp_tz is not null", Date),
+            ("to_date(s) > '2024-05-01'", Date),
+            ("try_cast(s as date) > '2024-05-01'", Text),
+            ("try_cast(s as time) > '01:00'", Plain),
+            ("try_cast(s as timestamp_ntz) > '2024-05-01'", Text),
+            ("try_cast(s as timestamp_ltz) > '2024-05-01'", Plain),
+            ("try_cast(s as timestamp_tz) is not null", Plain),
+            ("z::date > '2024-05-01'", Plain),
+            ("z::time > '01:00'", Plain),
+            ("z::timestamp_ltz > '2024-05-01'", Edge),
+            ("z::timestamp_tz is not null", Edge),
+            ("l::date > '2024-05-01'", Edge),
+            ("d::timestamp_ntz > '2024-05-01'", Number),
+            // Arithmetic.
+            ("q + r > 1", Edge),
+            ("q * r > 0.5", Edge),
+            ("q + r > p", Edge),
+            ("p + 1 > 2", Plain),
+            ("-q > 1", Plain),
+            ("+q > 1", Plain),
+            ("f * 2 > 1", Plain),
+            ("f / 2 > 1", Plain),
+            ("f / 0 > 1", Number),
+            ("q / 2 > 1", Edge),
+            ("q / r > 1", Number),
+            ("q % 2 = 1", Edge),
+            ("q % r = 1", Number),
+            ("q / f > 1", Number),
+            ("ceil(p) > 1", Plain),
+            ("floor(p, 1) > 1", Edge),
+            ("round(p) > 1", Edge),
+            ("round(p, 1) > 1", Edge),
+            ("abs(q) > 1", Plain),
+            ("sign(q) > 0", Plain),
+            ("sqrt(q) > 1", Number),
+            ("ln(q) > 1", Plain),
+            ("power(q, 2) > 1", Edge),
+            ("power(q, -1) > 1", Number),
+            ("power(q, r) > 1", Number),
+            // Conditionals.
+            ("iff(q = 0, 0, 10 / q) > 1", Number),
+            ("iff(q = 0, 0, 1) = 1", Plain),
+            ("case when q > 0 then 10 / q end > 1", Number),
+            ("decode(k, 'd', 1, 0) = 1", Plain),
+            ("coalesce(k, 'x') = 'd'", Plain),
+            ("nvl(q, 0) = 1", Plain),
+            ("nullif(k, 'x') = 'd'", Plain),
+            ("greatest(q, r) = 1", Plain),
+            // Text functions.
+            ("upper(k) = 'D'", Text),
+            ("k || 'x' = 'dx'", Text),
+            ("k like 'd%'", Text),
+            ("substr(s, 1, 4) = '2024'", Text),
+            ("left(s, 4) = '2024'", Text),
+            ("split_part(s, '-', 1) = '2024'", Text),
+            ("split_part(s, '-', r) = '2024'", Number),
+            ("lpad(k, 3, 'x') = 'xxd'", Edge),
+            ("repeat(k, 2) = 'dd'", Edge),
+            // Parts of dates.
+            ("year(d) = 2024", Edge),
+            ("date_trunc('month', d) = '2024-05-01'", Edge),
+            ("dayofweek(z) = 1", Edge),
+            ("to_char(d, 'YYYY') = '2024'", Edge),
+            // Unknown here.
+            ("factorial(q) > 1", Date),
+            ("chr(q) = 'a'", Date),
+        ] {
+            let sql = format!("select 1 from {t} where {condition}");
+            let plan = physical_plan(&sql, true).await;
+            let mut class = None;
+            plan.apply(|node| {
+                if let Some(filter) = node.downcast_ref::<FilterExec>() {
+                    let schema = filter.input().schema();
+                    class = class.max(Some(classify(filter.predicate(), &schema).0));
+                }
+                Ok(TreeNodeRecursion::Continue)
+            })
+            .unwrap();
+            if class != Some(want) {
+                let plan = displayable(plan.as_ref()).indent(false).to_string();
+                wrong.push(format!("{condition}: {class:?}, not {want:?}\n{plan}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
     /// Recorded on Snowflake 2026-12-23 (#318): a conversion to a date reads the
     /// rows that only a later condition, a `LIKE` or a join excludes.
     #[test]
@@ -1412,8 +1899,13 @@ mod tests {
 
     /// The physical plan of `sql`, by this module's rules or by the engine's.
     async fn physical(sql: &str, ours: bool) -> String {
+        let plan = physical_plan(sql, ours).await;
+        displayable(plan.as_ref()).indent(false).to_string()
+    }
+
+    async fn physical_plan(sql: &str, ours: bool) -> Arc<dyn ExecutionPlan> {
         let ctx = crate::tests::empty_context();
-        let (state, plan) = crate::plan(&ctx, sql, "UTC", &[])
+        let (state, plan) = crate::plan(&ctx, &rewritten(sql), "UTC", &[])
             .await
             .unwrap()
             .into_parts();
@@ -1423,8 +1915,7 @@ mod tests {
                 .with_optimizer_rules(crate::correlated::optimizer_rules())
                 .with_physical_optimizer_rules(PhysicalOptimizer::new().rules);
         }
-        let plan = state.build().create_physical_plan(&plan).await.unwrap();
-        displayable(plan.as_ref()).indent(false).to_string()
+        state.build().create_physical_plan(&plan).await.unwrap()
     }
 
     /// A condition that can't fail is where the engine puts it, in one filter.
@@ -1443,6 +1934,8 @@ mod tests {
             format!(
                 "select y.id from {y} join {x} on y.id = x.id where y.d::varchar > '2024-05-01' and x.k = 'd'"
             ),
+            format!("select id from {y} where id > 1 and try_cast(k as varchar(1)) = 'd'"),
+            format!("select id from {y} where id > 1 and id::float / 2 > 0.5"),
         ] {
             assert_eq!(
                 physical(&sql, true).await,
@@ -1480,11 +1973,20 @@ mod tests {
             ("10 / y.q > 3", "nullif", true),
             ("10 % y.q > 3", "nullif", true),
             ("to_date(y.s) >= '2024-05-01'", "TRY_CAST", true),
+            ("y.s::timestamp_ntz(3) >= '2024-05-01'", "TRY_CAST", true),
             (
-                "snowmock_timestamp_scale(y.s::timestamp, 3, false) >= '2024-05-01'",
-                "TRY_CAST",
+                "y.s::timestamp_ltz >= '2024-05-01'",
+                "snowmock_try_to_ltz",
                 true,
             ),
+            ("y.s::varchar(3) = 'abc'", ", 3, true)", true),
+            ("iff(y.q = 0, 0, 10 / y.q) > 1", "nullif", true),
+            ("case when y.q > 0 then 10 / y.q end > 1", "nullif", true),
+            ("sqrt(y.q) > 1", "sqrt(CASE", true),
+            ("split_part(y.s, '-', y.q) = '05'", "nullif", true),
+            ("y.q::varchar = '2'", "snowmock_cast_varchar", false),
+            ("y.q * y.id > 0.5", "snowmock_multiply", false),
+            ("y.q::float / 2 > 0.5", " / 2", false),
             ("y.q * y.id > 3", "snowmock_multiply", false),
             ("round(y.q / 3) > 0", "round", false),
         ] {
@@ -1494,6 +1996,12 @@ mod tests {
             let plan = physical(&sql, true).await;
             let (above, under) = plan.split_once("Join").unwrap();
             assert!(under.contains(below), "{plan}");
+            // One copy, however often the engine's rules run.
+            assert_eq!(
+                under.matches("snowmock_early").count(),
+                usize::from(held),
+                "{plan}"
+            );
             assert_eq!(above.contains("FilterExec"), held, "{plan}");
         }
     }
