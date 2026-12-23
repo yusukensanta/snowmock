@@ -5625,6 +5625,238 @@ mod tests {
         }
     }
 
+    /// `y` has rows whose columns differ but convert to one value; `x` has the
+    /// values to look for, with one that nothing matches and a NULL.
+    fn many_to_one() -> (Service, String) {
+        let (svc, token) = temporal("UTC");
+        for sql in [
+            "create table y (id int, k varchar, n timestamp_ntz, s varchar, m number(10,2), \
+             f float, d date)",
+            "insert into y values \
+             (1, 'd', '2024-05-18 08:00:00', '2024-05-18', 1.10, 1.25, '2024-05-18'), \
+             (2, 'd', '2024-05-18 09:00:00', '2024-05-18 00:00:00', 1.20, 1.4, '2024-05-18'), \
+             (3, 'd', '2024-05-17 09:00:00', '2024-05-17', 2.00, 2, '2024-05-17'), \
+             (4, 'd', null, null, null, null, null), \
+             (5, 'x', null, 'abc', null, null, null)",
+            "create table x (id int, d date, i int)",
+            "insert into x values (1, '2024-05-18', 1), (2, '2024-05-17', 2), \
+             (3, '2024-05-16', 3), (4, null, null)",
+        ] {
+            run(&svc, &token, sql);
+        }
+        (svc, token)
+    }
+
+    #[test]
+    fn a_correlated_aggregate_groups_by_the_converted_value() {
+        let (svc, token) = many_to_one();
+        let day = "2024-05-18 00:00:00";
+        for eq in [
+            "y.n::date = x.d".to_string(),
+            "x.d = to_date(y.n)".to_string(),
+            "y.k = 'd' and y.s::date = x.d".to_string(),
+            "y.s = x.d and y.k = 'd'".to_string(),
+            "iff(y.k = 'd', y.s::date, null) = x.d".to_string(),
+            "y.m::number(10,0) = x.i".to_string(),
+            "y.f::number(10,0) = x.i".to_string(),
+            "date_trunc('day', y.n) = x.d".to_string(),
+            // What the engine reduces to an `=`.
+            "y.n::date in (x.d)".to_string(),
+            "x.d in (y.n::date)".to_string(),
+            "y.n::date between x.d and x.d".to_string(),
+            "y.n::date >= x.d and y.n::date <= x.d".to_string(),
+            "not (y.n::date <> x.d)".to_string(),
+            "(y.n::date = x.d) = true".to_string(),
+            format!("(y.n::date = x.d and y.n >= '{day}') or (y.n::date = x.d and y.n < '{day}')"),
+        ] {
+            let sql = format!(
+                "select x.id::varchar, (select count(*) from y where {eq})::varchar, \
+                 (select max(y.id) from y where {eq})::varchar, \
+                 (select sum(y.id) from y where {eq} having count(*) > 1)::varchar, \
+                 (select count(*) from (select distinct y.k from y where {eq}))::varchar \
+                 from x order by x.id"
+            );
+            let want: Vec<Vec<_>> = [
+                [Some("1"), Some("2"), Some("2"), Some("3"), Some("1")],
+                [Some("2"), Some("1"), Some("3"), None, Some("1")],
+                [Some("3"), Some("0"), None, None, Some("0")],
+                [Some("4"), Some("0"), None, None, Some("0")],
+            ]
+            .iter()
+            .map(|row| row.iter().map(|v| v.map(str::to_string)).collect())
+            .collect();
+            assert_eq!(strings(&svc, &token, &sql), want, "{sql}");
+
+            for (predicate, want) in [
+                (
+                    format!("(select count(*) from y where {eq}) > 1"),
+                    &["1"][..],
+                ),
+                (
+                    format!("x.id < (select max(y.id) from y where {eq})"),
+                    &["1", "2"],
+                ),
+                (
+                    format!("2 in (select count(*) from y where {eq} group by y.k)"),
+                    &["1"],
+                ),
+                (
+                    format!("1 not in (select count(*) from y where {eq} group by y.k)"),
+                    &["1", "3", "4"],
+                ),
+                (
+                    format!("exists (select 1 from y where {eq} having count(*) > 1)"),
+                    &["1"],
+                ),
+                (
+                    format!(
+                        "not exists (select y.k from y where {eq} group by y.k having count(*) > 1)"
+                    ),
+                    &["2", "3", "4"],
+                ),
+                (format!("exists (select 1 from y where {eq})"), &["1", "2"]),
+                (
+                    format!("x.id not in (select y.id from y where {eq})"),
+                    &["2", "3", "4"],
+                ),
+            ] {
+                let sql = format!("select x.id::varchar from x where {predicate} order by x.id");
+                let want: Vec<_> = want.iter().map(|w| vec![Some(w.to_string())]).collect();
+                assert_eq!(strings(&svc, &token, &sql), want, "{sql}");
+            }
+        }
+    }
+
+    #[test]
+    fn computed_keys_pass_through_joins_and_derived_tables() {
+        let (svc, token) = many_to_one();
+        let day = "(select * from y where y.n::date = x.d) q";
+        for (select, want) in [
+            (
+                format!("select count(*) from {day} join x z on z.id = q.id"),
+                ["2", "1", "0", "0"],
+            ),
+            (
+                format!("select count(q.k) from x z join {day} on z.id = q.id"),
+                ["2", "1", "0", "0"],
+            ),
+            (
+                "select count(*) from (select y.n, count(*) c from y where y.n::date = x.d \
+                 group by y.n) q join x z on z.id = q.c"
+                    .to_string(),
+                ["2", "1", "0", "0"],
+            ),
+        ] {
+            let sql = format!("select ({select})::varchar from x order by x.id");
+            let want = want.map(|w| vec![Some(w.to_string())]);
+            assert_eq!(strings(&svc, &token, &sql), want, "{sql}");
+        }
+        // An aggregate without `GROUP BY` always has a row. `y.m` is only
+        // widened here, to the type of `x.i`.
+        for filter in ["y.n::date = x.d", "y.m = x.i"] {
+            let sql =
+                format!("select 1 from x where exists (select count(*) from y where {filter})");
+            assert_eq!(rows(&svc, &token, &sql), 4, "{sql}");
+        }
+    }
+
+    /// Forms in which the engine's own grouping gives the right answer, or in
+    /// which a computed key would make it reject the statement.
+    #[test]
+    fn computed_keys_lose_no_statement() {
+        let (svc, token) = many_to_one();
+        run(&svc, &token, "create table lx (id int, l timestamp_ltz)");
+        run(
+            &svc,
+            &token,
+            "insert into lx values (1, '2024-05-18 08:00:00'), (2, '2024-05-17 09:00:00'), \
+             (3, '2024-05-16')",
+        );
+        let first = "qualify row_number() over (order by y.id) = 1";
+        let day = "(select * from y where y.n::date = x.d) q";
+        let text = "(select * from y where y.s::date = x.d) q";
+        // Row 5 of `y` has text that is no date, and no row of `x` has its id.
+        let same = "y.id = x.id and y.s::date is not distinct from x.d";
+        for (rest, want) in [
+            // A window function above the filter.
+            (
+                format!("lx x where exists (select 1 from y where y.n = x.l {first})"),
+                &["1", "2"][..],
+            ),
+            (
+                "lx x where 1 in (select row_number() over (order by y.id) from y where y.n = x.l)"
+                    .to_string(),
+                &["1", "2"],
+            ),
+            (
+                "lx x where 1 not in \
+                 (select row_number() over (order by y.id) from y where y.n = x.l)"
+                    .to_string(),
+                &["3"],
+            ),
+            (
+                format!("lx x, lateral (select y.id from y where y.n = x.l {first}) q"),
+                &["1", "2"],
+            ),
+            (
+                "x where exists (select 1 from y where y.n::date = x.d \
+                 qualify row_number() over (order by y.id) = 2)"
+                    .to_string(),
+                &["1"],
+            ),
+            // A scalar subquery that groups by the column converted.
+            (
+                "x where x.id + 1 = (select max(y.id) from y \
+                 where y.n::date = x.d and y.id > 1 group by y.n)"
+                    .to_string(),
+                &["1", "2"],
+            ),
+            (
+                format!(
+                    "x where (select count(*) from {day} \
+                     asof join x z match_condition(q.id >= z.id)) = 2"
+                ),
+                &["1"],
+            ),
+            // Text that another condition excludes.
+            (
+                format!("x where exists (select distinct y.k from y where {same})"),
+                &["1", "4"],
+            ),
+            (
+                format!("x where x.id in (select distinct y.id from y where {same})"),
+                &["1", "4"],
+            ),
+            (
+                format!("x, lateral (select distinct y.k from y where {same}) q"),
+                &["1", "4"],
+            ),
+            // As is a division by zero, for row 4.
+            (
+                "x, lateral (select distinct y.k from y \
+                 where y.id = x.i and 6/(y.id - 4) is not distinct from -x.id - 1) q \
+                 where x.id < 3"
+                    .to_string(),
+                &["1", "2"],
+            ),
+            // Rows 1 and 2 are one `k` on one day.
+            (
+                "x, lateral (select distinct y.k from y \
+                 where y.k = iff(x.id > 0, 'd', '') and y.n::date is not distinct from x.d) q"
+                    .to_string(),
+                &["1", "2", "4"],
+            ),
+            (
+                format!("x where exists (select distinct q.k from {text} join x z on z.id = q.id)"),
+                &["1", "2"],
+            ),
+        ] {
+            let sql = format!("select x.id::varchar from {rest} order by x.id");
+            let want: Vec<_> = want.iter().map(|w| vec![Some(w.to_string())]).collect();
+            assert_eq!(strings(&svc, &token, &sql), want, "{sql}");
+        }
+    }
+
     #[test]
     fn subquery_predicates_compare_timestamp_ltz_as_instants() {
         // Recorded on Snowflake (#294).

@@ -49,6 +49,7 @@ How far each Snowflake command and function is supported is tracked in `registry
   - `VARIANT`, `OBJECT`, `ARRAY` and `TIMESTAMP_TZ` columns holding data;
   - most `ALTER TABLE` actions.
 - Context functions (`CURRENT_USER()`, …) work only in statements that need no table.
+- A correlated subquery groups by the value its filter converts, except in a scalar subquery with a `GROUP BY` over the converted column and in a `LATERAL (SELECT DISTINCT …)` whose filter is not an `=`, which can repeat an outer row ([casts](internals/casts.md), #299).
 
 ### Time and time zones
 
