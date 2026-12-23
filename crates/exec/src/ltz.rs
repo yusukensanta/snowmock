@@ -401,8 +401,11 @@ impl ScalarUDFImpl for Ltz {
                     // As the engine's planner reads it: a `CAST` of a
                     // 64-bit integer counts seconds, not nanoseconds. So does
                     // a whole `DECIMAL`, which the engine reads as the epoch.
-                    let whole = matches!(array.data_type(), DataType::Decimal128(_, 0));
-                    let source = if whole || !try_ && *array.data_type() == DataType::Int64 {
+                    let counts_seconds = matches!(
+                        array.data_type(),
+                        DataType::Int64 | DataType::Decimal128(_, 0)
+                    );
+                    let source = if !try_ && counts_seconds {
                         let integers = cast_with_options(&array, &DataType::Int64, &options)?;
                         let seconds = DataType::Timestamp(TimeUnit::Second, None);
                         cast_with_options(&integers, &seconds, &options)?
