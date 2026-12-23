@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.14.1](https://github.com/yusukensanta/snowmock/compare/v0.14.0...v0.14.1) (2026-12-23)
+
+
+### Bug Fixes
+
+* **exec:** SUM, MIN, MAX and COUNT(DISTINCT) of constants count the rows of joins and unions ([#323](https://github.com/yusukensanta/snowmock/issues/323)) ([e99c969](https://github.com/yusukensanta/snowmock/commit/e99c969ba7101b371226f365297e84975228fddf))
+
 ## [0.14.0](https://github.com/yusukensanta/snowmock/compare/v0.13.2...v0.14.0) (2026-12-23)
 
 
