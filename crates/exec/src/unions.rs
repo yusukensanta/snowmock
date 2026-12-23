@@ -1,13 +1,13 @@
 //! The columns of nested unions, by position.
 //!
 //! `a UNION ALL b UNION ALL c` is planned as a union of `c` and the union of
-//! `a` and `b`. If the columns of the two unions differ in type there is a
-//! projection with casts between them (from the engine, or from
-//! [`crate::set_numbers`]), and the engine's `optimize_unions` makes one union of
-//! both by moving a copy of it onto each of `a` and `b`. The projection reads
-//! the inner union's columns, which have the names of `a`'s and no table. The
-//! columns of a branch can have a table or other names, and then the copy reads a
-//! column its input doesn't have under that name. Over `SELECT p.x, q.y FROM p
+//! `a` and `b`. If they have a number column (see [`crate::set_numbers`]), or
+//! columns of different types, there is a projection between them, and the
+//! engine's `optimize_unions` makes one union of both by moving a copy of it onto
+//! each of `a` and `b`. The projection reads the inner union's columns, which
+//! have the names of `a`'s and no table. The columns of a branch can have a table
+//! or other names, and then the copy reads a column its input doesn't have under
+//! that name. Over `SELECT p.x, q.y FROM p
 //! JOIN q …` it reads `y`: the engine's filter pushdown doesn't find a `y` without
 //! a table in the branch and passes a condition on it on as written, down to the
 //! join, where `y` is the first column of that name, `p.y` (#325). Over
@@ -153,135 +153,104 @@ mod tests {
     /// Both sides of the join have a `y`, and the branch returns `q`'s, 11 to 14.
     const JOINED: &str = "p as (select id x, v y, id from s), q as (select id, id + 10 y from s)";
 
+    const JOIN: &str = "select p.x, q.y from p join q on p.id = q.id";
+
+    /// Two branches, with the row `3 6` between them.
+    const TWO: &str = "select id, v from s where v = 6 union all select id, v from s where v = 7";
+
+    /// The rows of `union` that meet `condition` are `expected`.
+    fn check(union: &str, condition: &str, expected: &[&str]) {
+        let query = format!("{JOINED} select * from ({union}) z where {condition}");
+        assert_eq!(rows(&query), expected, "{query}");
+    }
+
     #[test]
     fn a_condition_over_three_branches_tests_its_own_column() {
-        let join = "select p.x, q.y from p join q on p.id = q.id";
-        let two = "select id, v from s where v = 6 union all select id, v from s where v = 7";
-        let cases: [(&str, String, &str, &[&str]); 19] = [
+        let union = format!("{JOIN} union all {TWO}");
+        let cases: [(&str, &[&str]); 11] = [
+            ("z.y = 5", &[]),
+            ("z.y = 13", &["3 13"]),
+            ("z.y < 12", &["1 11", "3 6"]),
+            ("z.y <> 5 and z.x = 1", &["1 11"]),
+            ("z.y in (5, 12)", &["2 12"]),
+            ("z.y between 5 and 11", &["1 11", "3 6"]),
+            ("z.y is null", &[]),
+            ("z.y = 5 or z.x = 4", &["4 14"]),
+            ("z.y - z.x = 10 and z.x > 2", &["3 13", "4 14"]),
+            ("z.y in (select v + 7 from s)", &["2 12", "3 13"]),
+            ("exists (select 1 from s where s.v = z.y)", &["3 6"]),
+        ];
+        for (condition, expected) in cases {
+            check(&union, condition, expected);
+        }
+    }
+
+    #[test]
+    fn a_join_can_be_any_branch_of_any_union() {
+        for (union, column, expected) in [
+            (format!("{TWO} union all {JOIN}"), "v", vec!["3 13"]),
             (
-                "the issue",
-                format!("{join} union all {two}"),
-                "z.y = 5",
-                &[],
+                format!("({JOIN} union all {TWO}) union all ({TWO} union all {JOIN})"),
+                "y",
+                vec!["3 13", "3 13"],
             ),
             (
-                "rows it dropped",
-                format!("{join} union all {two}"),
-                "z.y = 13",
-                &["3 13"],
+                format!("{JOIN} union {TWO} union {JOIN}"),
+                "y",
+                vec!["3 13"],
             ),
+        ] {
+            check(&union, &format!("z.{column} = 13"), &expected);
+        }
+    }
+
+    #[test]
+    fn a_condition_over_a_branch_of_any_kind_tests_its_own_column() {
+        let cases: [(&str, &str, &[&str]); 5] = [
             (
-                "last",
-                format!("{two} union all {join}"),
-                "z.v = 13",
-                &["3 13"],
-            ),
-            (
-                "nested",
-                format!("({join} union all {two}) union all ({two} union all {join})"),
-                "z.y = 13",
-                &["3 13", "3 13"],
-            ),
-            (
-                "distinct union",
-                format!("{join} union {two} union {join}"),
-                "z.y = 13",
-                &["3 13"],
-            ),
-            (
-                "range",
-                format!("{join} union all {two}"),
-                "z.y < 12",
-                &["1 11", "3 6"],
-            ),
-            (
-                "not equal",
-                format!("{join} union all {two}"),
-                "z.y <> 5 and z.x = 1",
-                &["1 11"],
-            ),
-            (
-                "in",
-                format!("{join} union all {two}"),
-                "z.y in (5, 12)",
-                &["2 12"],
-            ),
-            (
-                "between",
-                format!("{join} union all {two}"),
-                "z.y between 5 and 11",
-                &["1 11", "3 6"],
-            ),
-            (
-                "null",
-                format!("{join} union all {two}"),
-                "z.y is null",
-                &[],
-            ),
-            (
-                "or",
-                format!("{join} union all {two}"),
-                "z.y = 5 or z.x = 4",
-                &["4 14"],
-            ),
-            (
-                "expression",
-                format!("{join} union all {two}"),
-                "z.y - z.x = 10 and z.x > 2",
-                &["3 13", "4 14"],
-            ),
-            (
-                "subquery",
-                format!("{join} union all {two}"),
-                "z.y in (select v + 7 from s)",
-                &["2 12", "3 13"],
-            ),
-            (
-                "correlated",
-                format!("{join} union all {two}"),
-                "exists (select 1 from s where s.v = z.y)",
-                &["3 6"],
-            ),
-            (
-                "left join",
-                format!(
-                    "select p.x, q.y from p left join q on p.id = q.id and q.id > 3 union all {two}"
-                ),
+                "select p.x, q.y from p left join q on p.id = q.id and q.id > 3",
                 "z.y is null and z.x < 3",
                 &["1 null", "2 null"],
             ),
             (
-                "self-join",
-                format!("select b.x, a.y from p a join p b on a.x = b.x + 1 union all {two}"),
+                "select b.x, a.y from p a join p b on a.x = b.x + 1",
                 "z.y = 6",
                 &["2 6", "3 6"],
             ),
             (
-                "aggregate",
-                format!(
-                    "select p.x, max(q.y) y from p join q on p.id = q.id group by p.x union all {two}"
-                ),
+                "select p.x, max(q.y) y from p join q on p.id = q.id group by p.x",
                 "z.y = 13",
                 &["3 13"],
             ),
             (
-                "group keys",
-                format!(
-                    "select p.x, q.y from p join q on p.id = q.id group by p.x, q.y union all {two}"
-                ),
+                "select p.x, q.y from p join q on p.id = q.id group by p.x, q.y",
                 "z.y = 13",
                 &["3 13"],
             ),
             (
-                "distinct",
-                format!("select distinct p.x, q.y from p join q on p.id = q.id union all {two}"),
+                "select distinct p.x, q.y from p join q on p.id = q.id",
                 "z.y = 13",
                 &["3 13"],
             ),
         ];
-        for (name, union, condition, expected) in cases {
-            let query = format!("{JOINED} select * from ({union}) z where {condition}");
-            assert_eq!(rows(&query), expected, "{name}");
+        for (branch, condition, expected) in cases {
+            check(&format!("{branch} union all {TWO}"), condition, expected);
+        }
+    }
+
+    /// The engine gives the union's second `id` a name that no branch has.
+    #[test]
+    fn a_branch_can_have_two_columns_of_one_name() {
+        let join = "select p.id, q.id from p join q on p.id + 1 = q.id";
+        for union in [
+            format!("{join} union all {TWO}"),
+            format!("{TWO} union all {join}"),
+            format!("{join} union all {join} union all {TWO}"),
+        ] {
+            let joins = union.matches(join).count();
+            let query = format!("{JOINED} select * from ({union}) z(a, b) where z.b");
+            assert_eq!(rows(&format!("{query} = 2")), vec!["1 2"; joins], "{union}");
+            assert_eq!(rows(&format!("{query} = 6")), ["3 6"], "{union}");
         }
     }
 

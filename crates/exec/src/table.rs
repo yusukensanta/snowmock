@@ -201,8 +201,10 @@ fn widens(from: &DataType, to: &DataType) -> bool {
 }
 
 /// `filter` with `CAST(x AS …) IS [NOT] NULL` written as a test of `x` itself
-/// where the cast [`widens`] a number. A cast is NULL exactly when its input is,
-/// but the engine's pruner takes a NULL test of a bare column only.
+/// where the cast [`widens`] a number: the engine's pruner takes a NULL test of a
+/// bare column only. A cast that succeeds is NULL exactly when its input is. One
+/// to 38 digits can still overflow, but that is an error of a row, and a skipped
+/// partition reports none, whatever the filter.
 fn null_tests_of_columns(filter: Expr, schema: &DFSchema) -> DfResult<Expr> {
     let uncast = |mut tested: Box<Expr>| -> DfResult<Box<Expr>> {
         while let Expr::Cast(cast) = tested.as_ref()
