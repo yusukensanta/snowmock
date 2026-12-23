@@ -2177,6 +2177,35 @@ mod tests {
         }
     }
 
+    /// A condition above a join prunes, also one that can fail (#318).
+    #[test]
+    fn conditions_above_a_join_prune_partitions() {
+        let engine = Engine::new(PartitionStore::in_memory().with_rows_per_partition(2));
+        let input = pruning_table(&engine);
+        for (filter, scanned) in [
+            (r#"-CAST(T."PRICE" AS DECIMAL(4,0)) <= -40"#, 1),
+            (r#"CAST(T."PRICE" AS DECIMAL(4,0)) >= 40"#, 1),
+            (
+                r#"T."ID" >= 5 AND CAST(T."NAME" AS DATE) >= '2024-01-01'"#,
+                1,
+            ),
+            (
+                r#"(T."ID" >= 6 AND CAST(T."NAME" AS DATE) >= '2024-01-01') OR T."ID" = 5"#,
+                1,
+            ),
+        ] {
+            for from in [
+                r#"T JOIN (VALUES (7, 1)) x(i, j) ON T."ID" = x.i WHERE"#,
+                r#"T WHERE T."ID" IN (SELECT column1 FROM (VALUES (7), (8))) AND"#,
+            ] {
+                let sql =
+                    format!(r#"SELECT T."ID" AS "ID" FROM "DB"."S"."T" AS {from} ({filter})"#);
+                let res = engine.query(&sql, vec![input.clone()], T0).unwrap();
+                assert_eq!(res.scan.partitions_scanned, scanned, "{sql}");
+            }
+        }
+    }
+
     #[test]
     fn missing_statistics_keep_the_partition() {
         let engine = Engine::new(PartitionStore::in_memory().with_rows_per_partition(2));
