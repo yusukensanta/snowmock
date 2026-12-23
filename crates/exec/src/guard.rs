@@ -126,6 +126,9 @@ impl OptimizerRule for PushDownFilters {
         }
         // The engine leaves the order alone when there is nothing to simplify.
         let mut pushed = in_order(&simplify_predicates(once.clone())?, &once);
+        // With filters below joined to it, this one must not be passed on as it was,
+        // or the engine joins them in its own order.
+        let merged = !Arc::ptr_eq(&input, &filter.input);
         let mut held = Vec::new();
         if let LogicalPlan::Join(join) = input.as_ref() {
             for condition in std::mem::take(&mut pushed) {
@@ -144,7 +147,7 @@ impl OptimizerRule for PushDownFilters {
             }
         }
         let mut plan = match conjunction(pushed) {
-            Some(pushed) if held.is_empty() && pushed == filter.predicate => {
+            Some(pushed) if !merged && held.is_empty() && pushed == filter.predicate => {
                 self.0.rewrite(LogicalPlan::Filter(filter), config)?
             }
             Some(pushed) => {
@@ -153,7 +156,7 @@ impl OptimizerRule for PushDownFilters {
                 plan.transformed = true;
                 plan
             }
-            None if held.len() == 1 && held.first() == Some(&filter.predicate) => {
+            None if !merged && held.len() == 1 && held.first() == Some(&filter.predicate) => {
                 return Ok(Transformed::no(LogicalPlan::Filter(filter)));
             }
             None => Transformed::yes(Arc::unwrap_or_clone(input)),
@@ -855,7 +858,7 @@ mod tests {
     #[test]
     #[allow(clippy::too_many_lines)] // a list of statements
     fn a_condition_that_can_fail_reads_only_the_rows_kept_before_it() {
-        let cases: [(&str, &[i128]); 42] = [
+        let cases: [(&str, &[i128]); 44] = [
             // A CTE, a derived table, two of them.
             (
                 "with c as (select id, s::date dd from y where k = 'd') select id from c where dd >= '2024-05-01'",
@@ -925,6 +928,15 @@ mod tests {
             (
                 "with c as (select id, s::date dd from y where iff(k = 'd', 1, 0) % 2 = 1) select id from c where dd >= '2024-05-01'",
                 &[1, 4, 5],
+            ),
+            // The outer condition makes the inner one redundant.
+            (
+                "with c as (select id, q, s::date dd from y where q > 0) select id from c where q > 1 and dd >= '2024-05-01'",
+                &[1, 4],
+            ),
+            (
+                "select id from (select id, q, dd from (select id, q, s::date dd from y where q > 0) a where q >= 1) b where q = 2 and dd >= '2024-05-01'",
+                &[1, 4],
             ),
             // A conversion used twice, which the engine computes once.
             (
