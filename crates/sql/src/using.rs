@@ -21,9 +21,9 @@ use std::rc::Rc;
 use snowmock_core::{SfError, SfResult};
 use sqlparser::ast::{
     BinaryOperator, ExcludeSelectItem, Expr, Function, FunctionArg, FunctionArgExpr,
-    FunctionArgumentList, FunctionArguments, Ident, JoinConstraint, JoinOperator, ObjectName,
-    Query, RenameSelectItem, Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr,
-    Statement, TableAlias, TableFactor, TableWithJoins, Value, Visit, VisitMut, Visitor,
+    FunctionArgumentList, FunctionArguments, GroupByExpr, Ident, JoinConstraint, JoinOperator,
+    ObjectName, Query, RenameSelectItem, Select, SelectItem, SelectItemQualifiedWildcardKind,
+    SetExpr, Statement, TableAlias, TableFactor, TableWithJoins, Value, Visit, VisitMut, Visitor,
     VisitorMut, WildcardAdditionalOptions,
 };
 use sqlparser::dialect::SnowflakeDialect;
@@ -199,6 +199,16 @@ fn invalid_key(name: &str) -> SfError {
     )
 }
 
+/// What the engine's error becomes when a wildcard over one table excludes a
+/// column it doesn't have.
+fn not_a_column(name: &str) -> SfError {
+    SfError::new(
+        "000904",
+        "42000",
+        format!("SQL compilation error: error line 0 at position 0\ninvalid identifier '{name}'"),
+    )
+}
+
 /// `name` can't be placed because the columns of a table aren't known.
 fn unknown(name: &str) -> SfError {
     SfError::not_supported(format!(
@@ -279,6 +289,8 @@ struct Outputs {
     complete: bool,
     /// Whether the SELECT is a `SELECT DISTINCT`.
     distinct: bool,
+    /// Whether it has a `GROUP BY`.
+    grouped: bool,
     /// The SELECT list, when the FROM merges.
     items: Vec<SelectItem>,
 }
@@ -293,6 +305,16 @@ impl Outputs {
     }
 }
 
+/// Where in an `ORDER BY` a name stands.
+#[derive(Clone, Copy, PartialEq)]
+enum Place {
+    /// It is all of an expression.
+    Alone,
+    Expression,
+    /// In a call of a window function.
+    Window,
+}
+
 /// Which side of a join its key comes from.
 #[derive(Clone, Copy, PartialEq)]
 enum Keeps {
@@ -303,7 +325,8 @@ enum Keeps {
 
 /// An item of an expanded wildcard.
 enum Item {
-    Column(String, Box<Expr>),
+    /// A column's name, and its value unless its source can't be named.
+    Column(String, Option<Box<Expr>>),
     /// The wildcard of a source whose columns aren't known.
     Wildcard(Box<SelectItem>),
 }
@@ -414,7 +437,8 @@ impl Rewriter<'_> {
     fn visit<T: VisitMut>(&mut self, node: &mut T) -> SfResult<()> {
         let mut names = Names {
             rewriter: self,
-            calls: 0,
+            depth: 0,
+            windows: 0,
             queries: Vec::new(),
         };
         match VisitMut::visit(node, &mut names) {
@@ -462,6 +486,7 @@ impl Rewriter<'_> {
         let names = self.expand(&mut select.projection, merged, sources)?;
         let outputs = Outputs {
             distinct: select.distinct.is_some(),
+            grouped: !matches!(&select.group_by, GroupByExpr::Expressions(by, _) if by.is_empty()),
             items: if merged && ordered {
                 select.projection.clone()
             } else {
@@ -526,13 +551,15 @@ impl Rewriter<'_> {
             }
             if merged {
                 expanded = true;
-                items.extend(list.into_iter().map(|column| match column {
-                    Item::Column(name, expr) => SelectItem::ExprWithAlias {
-                        expr: *expr,
-                        alias: quoted(&name),
-                    },
-                    Item::Wildcard(item) => *item,
-                }));
+                for column in list {
+                    items.push(match column {
+                        Item::Column(name, expr) => SelectItem::ExprWithAlias {
+                            expr: *expr.ok_or_else(|| unknown(&name))?,
+                            alias: quoted(&name),
+                        },
+                        Item::Wildcard(item) => *item,
+                    });
+                }
             } else {
                 items.push(item);
             }
@@ -595,7 +622,7 @@ impl Rewriter<'_> {
             .flatten()
             .map(|entry| match entry {
                 Entry::Column { name, parts, .. } => {
-                    Some(Item::Column(name.clone(), Box::new(self.value(parts)?)))
+                    Some(Item::Column(name.clone(), self.value(parts).map(Box::new)))
                 }
                 Entry::Rest { source, less } => self.rest(*source, less),
             })
@@ -614,7 +641,7 @@ impl Rewriter<'_> {
                     };
                     Some(Item::Column(
                         column_name(column).to_string(),
-                        Box::new(self.value(&[part])?),
+                        self.value(&[part]).map(Box::new),
                     ))
                 })
                 .collect(),
@@ -676,23 +703,12 @@ impl Rewriter<'_> {
     }
 
     /// What an unqualified name stands for, or `None` when it can stay.
-    /// `in_call` says whether it is inside a function's arguments or window.
-    fn name(&self, name: &str, in_call: bool) -> SfResult<Option<Expr>> {
+    fn name(&self, name: &str, place: Place) -> SfResult<Option<Expr>> {
         let Some(outputs) = &self.outputs else {
             return self.input(name);
         };
         if outputs.names.contains(name) {
-            // The engine reads the argument of an aggregate from the FROM, so
-            // where the output is the key itself, the key is put in.
-            return if in_call && !outputs.distinct {
-                Ok(self
-                    .input(name)
-                    .ok()
-                    .flatten()
-                    .filter(|key| outputs.of(key).is_some_and(|alias| alias.value == name)))
-            } else {
-                Ok(None)
-            };
+            return Ok(self.output(name, place, outputs));
         }
         if !outputs.complete && self.merged(self.scopes.len(), name) {
             return Err(unknown(name));
@@ -703,6 +719,31 @@ impl Rewriter<'_> {
             Some(alias) if outputs.distinct => Expr::Identifier(alias.clone()),
             _ => key,
         }))
+    }
+
+    /// What the name of an output column stands for in `ORDER BY`. The engine
+    /// finds it by itself, but not inside an expression when it is a key too.
+    fn output(&self, name: &str, place: Place, outputs: &Outputs) -> Option<Expr> {
+        if place == Place::Alone || outputs.distinct {
+            return None;
+        }
+        let key = self.input(name).ok().flatten()?;
+        let mut called = outputs.items.iter().filter_map(|item| match item {
+            SelectItem::ExprWithAlias { expr, alias } if column_name(&alias.value) == name => {
+                Some(expr)
+            }
+            _ => None,
+        });
+        let (Some(output), None) = (called.next(), called.next()) else {
+            return None;
+        };
+        // `SELECT a.id … ORDER BY ABS(id)` reads the output (recorded 2026-12-24).
+        // What an aggregate or a window reads then isn't recorded.
+        let other = place == Place::Expression
+            && outputs.complete
+            && !outputs.grouped
+            && matches!(output, Expr::CompoundIdentifier(_));
+        (*output == key || other).then(|| output.clone())
     }
 
     /// What an unqualified name stands for in the FROMs around it.
@@ -842,7 +883,28 @@ impl Rewriter<'_> {
                 table_with_joins,
                 alias: None,
             } => return self.tables(table_with_joins, merged, prior),
-            TableFactor::NestedJoin { .. } => self.named_join(factor, prior)?,
+            TableFactor::NestedJoin {
+                table_with_joins,
+                alias,
+            } => {
+                if merged {
+                    // Snowflake takes no alias here (recorded 2026-12-24).
+                    return Err(SfError::new(
+                        "000989",
+                        "42601",
+                        "SQL compilation error:\n[TOK_JOIN] is not a valid FROM item",
+                    ));
+                }
+                let first = self.sources.len();
+                self.tables(table_with_joins, false, prior)?;
+                self.sources.truncate(first);
+                Source {
+                    qualifier: alias_name(alias.as_ref()),
+                    full: false,
+                    aliased: false,
+                    columns: None,
+                }
+            }
             other => {
                 self.within(prior, |this| this.visit(other))?;
                 let (alias, columns) = match other {
@@ -928,65 +990,6 @@ impl Rewriter<'_> {
             aliased: false,
             columns,
         }
-    }
-
-    /// A join in parentheses with an alias, which hides the tables inside. One
-    /// that merges becomes a subquery that gives the merged columns.
-    fn named_join(
-        &mut self,
-        factor: &mut TableFactor,
-        prior: &mut Vec<Vec<Entry>>,
-    ) -> SfResult<Source> {
-        let TableFactor::NestedJoin {
-            table_with_joins,
-            alias: Some(alias),
-        } = factor
-        else {
-            return Err(SfError::internal("not a join with an alias"));
-        };
-        let merging = merges(table_with_joins);
-        let first = self.sources.len();
-        let entries = self.tables(table_with_joins, true, prior)?;
-        let items = entries
-            .iter()
-            .map(|entry| match entry {
-                Entry::Column { name, parts, .. } => Some(SelectItem::ExprWithAlias {
-                    expr: self.value(parts)?,
-                    alias: quoted(name),
-                }),
-                Entry::Rest { .. } => None,
-            })
-            .collect::<Option<Vec<_>>>()
-            .map(number_repeats);
-        if merging {
-            canon_ident(&mut alias.name);
-            self.check_names(first..self.sources.len())?;
-        }
-        self.sources.truncate(first);
-        let columns = items.as_ref().map(|items| {
-            let columns = items.iter().filter_map(item_alias);
-            Rc::new(columns.map(|alias| alias.value.clone()).collect())
-        });
-        let source = Source {
-            qualifier: alias_name(Some(alias)),
-            full: false,
-            aliased: false,
-            columns: alias_columns(Some(alias)).or(columns),
-        };
-        if merging {
-            let mut subquery = self.empty.clone();
-            if let SetExpr::Select(select) = &mut *subquery.body {
-                select.projection = items.ok_or_else(|| unknown(&alias.name.value))?;
-                select.from = vec![(**table_with_joins).clone()];
-            }
-            *factor = TableFactor::Derived {
-                lateral: false,
-                subquery: Box::new(subquery),
-                alias: Some(alias.clone()),
-                sample: None,
-            };
-        }
-        Ok(source)
     }
 
     /// Rewrites one join; returns what it gives.
@@ -1307,10 +1310,13 @@ fn apply(list: Option<Vec<Item>>, options: &WildcardAdditionalOptions) -> SfResu
     if let Some((name, _)) = seen.iter().find(|(_, count)| **count > 1) {
         return Err(ambiguous(name));
     }
-    // The engine would ignore a REPLACE of these.
     if let Some((name, _)) = seen.iter().find(|(_, count)| **count == 0) {
+        if excluded.contains(*name) {
+            return Err(not_a_column(name));
+        }
+        // The engine would ignore a REPLACE of it.
         return Err(unsupported(&format!(
-            "EXCLUDE, RENAME or REPLACE of {name}, which isn't a column,"
+            "RENAME or REPLACE of {name}, which isn't a column,"
         )));
     }
     if let Some(name) = excluded
@@ -1328,7 +1334,7 @@ fn apply(list: Option<Vec<Item>>, options: &WildcardAdditionalOptions) -> SfResu
             Item::Column(name, expr) => {
                 let expr = replaced
                     .get(&name)
-                    .map_or(expr, |new| Box::new((*new).clone()));
+                    .map_or(expr, |new| Some(Box::new((*new).clone())));
                 let name = renamed.get(&name).cloned().unwrap_or(name);
                 Some(Item::Column(name, expr))
             }
@@ -1341,8 +1347,10 @@ fn apply(list: Option<Vec<Item>>, options: &WildcardAdditionalOptions) -> SfResu
 /// subqueries it meets with the scopes they see.
 struct Names<'r, 'a> {
     rewriter: &'r mut Rewriter<'a>,
-    /// How many function calls are around the expression.
-    calls: usize,
+    /// How many expressions are around the place reached, and how many of them
+    /// are calls of window functions.
+    depth: usize,
+    windows: usize,
     /// The subqueries being passed, already rewritten: the visitor gets an
     /// empty query in their place, as their names are not of this scope.
     queries: Vec<Query>,
@@ -1388,9 +1396,10 @@ impl VisitorMut for Names<'_, '_> {
     }
 
     fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<SfError> {
+        self.depth += 1;
         match expr {
             Expr::Function(function) => {
-                self.calls += 1;
+                self.windows += usize::from(function.over.is_some());
                 self.keep_date_part(function);
             }
             // A parameter could have the name of a key.
@@ -1406,13 +1415,19 @@ impl VisitorMut for Names<'_, '_> {
 
     // After its children, so that the columns put in aren't visited.
     fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<SfError> {
-        if let Expr::Function(_) = expr {
-            self.calls -= 1;
+        self.depth -= 1;
+        if let Expr::Function(function) = expr {
+            self.windows -= usize::from(function.over.is_some());
         }
         let Expr::Identifier(id) = expr else {
             return ControlFlow::Continue(());
         };
-        match self.rewriter.name(&id.value, self.calls > 0) {
+        let place = match (self.depth, self.windows) {
+            (0, _) => Place::Alone,
+            (_, 0) => Place::Expression,
+            _ => Place::Window,
+        };
+        match self.rewriter.name(&id.value, place) {
             Ok(Some(value)) => *expr = value,
             Ok(None) => {}
             Err(e) => return ControlFlow::Break(e),
@@ -1547,6 +1562,77 @@ mod tests {
     }
 
     #[test]
+    fn order_by_inside_an_expression_reads_the_output() {
+        let join = "FROM A FULL JOIN Z ON A.ID = Z.ID";
+        for (sql, list, order) in [
+            (
+                "select a.id from a full join z using (id) order by abs(id)",
+                "A.ID AS ID",
+                "abs(A.ID)",
+            ),
+            (
+                "select a.id from a full join z using (id) order by id + 1",
+                "A.ID AS ID",
+                "A.ID + 1",
+            ),
+            (
+                "select a.id from a full join z using (id) order by id",
+                "A.ID AS ID",
+                "ID",
+            ),
+            // The engine finds a computed output by itself. What an aggregate or a
+            // window reads isn't recorded, so it is left alone.
+            (
+                "select x + 1 as id from a full join z using (id) order by abs(id)",
+                "X + 1 AS ID",
+                "abs(ID)",
+            ),
+            (
+                "select a.id from a full join z using (id) order by rank() over (order by id)",
+                "A.ID AS ID",
+                "rank() OVER (ORDER BY ID)",
+            ),
+        ] {
+            assert_eq!(
+                engine(sql).unwrap().replace('"', ""),
+                format!("SELECT {list} {join} ORDER BY {order}"),
+                "{sql}"
+            );
+        }
+        check(&[(
+            "select a.id from a full join z using (id) group by a.id order by max(id)",
+            "SELECT A.ID AS ID FROM A FULL JOIN Z ON A.ID = Z.ID GROUP BY A.ID ORDER BY max(ID)",
+        )]);
+    }
+
+    #[test]
+    fn the_columns_of_a_subquery_without_an_alias_are_known() {
+        for inner in [
+            "select * from (select id, x from a)",
+            "select * from (select id, x from a) limit 5",
+            "select * from (select id, x from a) union all select * from a",
+            "select * exclude (k) from (select id, k, x from m)",
+            "select id, x from (select * from (select * from a))",
+        ] {
+            let got = engine(&format!("select * from ({inner}) q natural join z")).unwrap();
+            assert!(
+                got.replace('"', "")
+                    .starts_with("SELECT Q.ID AS ID, Q.X AS X, Z.Y AS Y FROM ("),
+                "{got}"
+            );
+        }
+        for sql in [
+            "with s as (select * from (select id, x from a)), t as (select * from z) \
+             select * from s natural join t",
+            "select id from a join z using (id) cross join (select * from (select 1 as w)) q",
+            "select * exclude (x) from (select * from (select id, x from a)) q join z using (id)",
+            "select * from (select *, 1 as c from (select id, x from a)) q natural join z",
+        ] {
+            engine(sql).unwrap();
+        }
+    }
+
+    #[test]
     fn a_date_part_is_no_key() {
         check(&[(
             "select date_trunc(id, id) from a full join z using (id)",
@@ -1600,6 +1686,14 @@ mod tests {
                 "select * from (select 1 as id) q join a q using (id)",
                 "SNOWMOCK-0001",
             ),
+            // Snowflake takes no alias here, whatever is joined inside.
+            ("select q.id from (a full join z using (id)) as q", "000989"),
+            (
+                "select * from (a cross join w) q join z using (id)",
+                "000989",
+            ),
+            // As over one table.
+            ("select * exclude (nope) from a join z using (id)", "000904"),
             ("select * from a join z using (id, id)", "002025"),
             ("select * from a join z using (w.nope)", "002004"),
             (

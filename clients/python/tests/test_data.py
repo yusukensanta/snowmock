@@ -379,7 +379,10 @@ def test_using_and_natural_joins_merge_the_key(cur):
     ctes = """with a1 as (select column1 id, column2 x from values (1, 11), (2, 12)),
         z1 as (select column1 id, column2 y from values (1, 21), (3, 23)),
         k1 as (select column1 id, column2 k from values (1, 2)),
-        m1 as (select column1 id, column2 k, column3 x from values (1, 2, 3)) """
+        m1 as (select column1 id, column2 k, column3 x from values (1, 2, 3)),
+        none as (select column1 q from values (1) where false),
+        o1 as (select column1 id from values (5)),
+        o2 as (select column1 id from values (-9), (1)) """
     left = (["ID", "Y", "X"], [(1, 21, 11), (3, 23, None)])
     for sql, names, rows in [
         ("select * from z1 left join a1 using (id) order by y", *left),
@@ -416,6 +419,17 @@ def test_using_and_natural_joins_merge_the_key(cur):
         ("select * from a1 join z1 using (zz.id)", ["ID", "X", "Y"], [(1, 11, 21)]),
         ("select * from m1 natural join k1", ["ID", "K", "X"], [(1, 2, 3)]),
         ("select * from k1 natural join m1", ["ID", "K", "X"], [(1, 2, 3)]),
+        # Without a common column the outer side keeps its rows.
+        ("select id, q from a1 natural left join none order by id", ["ID", "Q"], [(1, None), (2, None)]),
+        ("select id, q from none natural right join a1 order by id", ["ID", "Q"], [(1, None), (2, None)]),
+        ("select id, q from a1 natural full join none order by id", ["ID", "Q"], [(1, None), (2, None)]),
+        # Inside an expression too, ORDER BY reads the output column.
+        ("select o1.id from o1 full join o2 using (id) order by abs(id)", ["ID"], [(5,), (None,), (None,)]),
+        (
+            "select * from (select * from (select id, x from a1)) q natural join z1",
+            ["ID", "X", "Y"],
+            [(1, 11, 21)],
+        ),
     ]:
         cur.execute(ctes + sql)
         assert ([c.name for c in cur.description], cur.fetchall()) == (names, rows), sql
@@ -423,6 +437,14 @@ def test_using_and_natural_joins_merge_the_key(cur):
         ("select * from a1 join z1 using (nope)", 2004, "42601", "Invalid identifier NOPE"),
         ("select * from a1 join z1 using (id, id)", 2025, "42S21", "duplicate column name 'ID'"),
         ("select * from a1 a join a1 a using (id)", 2027, "42601", "duplicate alias 'A'"),
+        ("select * from a1 a join z1 a using (id)", 2027, "42601", "duplicate alias 'A'"),
+        (
+            "select q.id from (a1 join z1 using (id)) q",
+            989,
+            "42601",
+            "[TOK_JOIN] is not a valid FROM item",
+        ),
+        ("select * exclude (nope) from a1 join z1 using (id)", 904, "42000", "invalid identifier 'NOPE'"),
         (
             "select * from a1 join z1 on a1.id = z1.id join k1 using (id)",
             2028,
