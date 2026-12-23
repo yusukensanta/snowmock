@@ -135,7 +135,7 @@ impl OptimizerRule for PushDownFilters {
         }
         let mut once = Vec::new();
         for condition in conditions {
-            let is_known = |c: &Expr| *c == condition || Early::same(c, &condition);
+            let is_known = |c: &Expr| Early::same(c, &condition);
             if condition.is_volatile() || !once.iter().any(is_known) {
                 once.push(condition);
             }
@@ -217,48 +217,144 @@ fn keeps_rows(join: JoinType, side: JoinSide) -> bool {
 /// comparison whose conversion fails is taken as true. `None` if nothing useful is
 /// left, or if the copy would be too large ([`LARGEST`]).
 fn early(condition: &Expr, schema: &DFSchema) -> Result<Option<Expr>> {
-    let has_sides =
-        |e: &Expr| matches!(e, Expr::BinaryExpr(b) if matches!(b.op, Operator::And | Operator::Or));
-    let never_fails =
-        |e: &Expr| class_of(e, schema).is_some_and(|(class, _)| class < Class::Number);
-    if let Expr::BinaryExpr(b) = condition
-        && has_sides(condition)
-    {
-        let side = |side: &Expr| {
-            if !has_sides(side) && never_fails(side) {
-                return Ok(Some(side.clone()));
-            }
-            early(side, schema)
-        };
-        let (left, right) = (side(&b.left)?, side(&b.right)?);
-        return Ok(match (left, right) {
-            (Some(left), Some(right)) if b.op == Operator::And => Some(left.and(right)),
-            (Some(left), Some(right)) => Some(left.or(right)),
-            (left, right) if b.op == Operator::And => left.or(right),
-            _ => None,
-        });
+    let side = |side: &Expr| {
+        let has_sides =
+            matches!(side, Expr::BinaryExpr(b) if matches!(b.op, Operator::And | Operator::Or));
+        if !has_sides && never_fails(side, schema) {
+            return Ok(Some(side.clone()));
+        }
+        early(side, schema)
+    };
+    if let Expr::BinaryExpr(b) = condition {
+        if b.op == Operator::And {
+            return Ok(match (side(&b.left)?, side(&b.right)?) {
+                (Some(left), Some(right)) => Some(left.and(right)),
+                (left, right) => left.or(right),
+            });
+        }
+        if b.op == Operator::Or {
+            let sides = split_binary_owned(condition.clone(), Operator::Or);
+            let sides = equal_to_any(sides, schema)?;
+            let sides = sides.iter().map(side).collect::<Result<Option<Vec<_>>>>()?;
+            return Ok(sides.and_then(disjunction));
+        }
     }
     let copy = EarlyCopy::new(schema);
-    if !copy.fits(condition) {
+    let once = condition
+        .clone()
+        .transform_up(|e| operand_once(e, schema))?;
+    let once = once.data;
+    if !copy.fits(&once) {
         return Ok(None);
     }
-    let tried = copy.tried(condition)?.data;
-    if copy.too_large.get() || !never_fails(&tried) {
+    let tried = copy.tried(&once)?.data;
+    if copy.too_large.get() || !never_fails(&tried, schema) {
         return Ok(None);
     }
-    let failed = copy.failed(condition)?.unwrap_or_else(|| constant(false));
+    let failed = copy.failed(&once)?.unwrap_or_else(|| constant(false));
     if copy.too_large.get() {
         return Ok(None);
     }
-    let strict = copy.null_if_any_fails(condition)?;
+    let strict = copy.null_if_any_fails(&once)?;
     let early = Early::call(condition, tried, failed, strict)?;
     Ok(copy.fits(&early).then_some(early))
 }
 
-/// The most nodes (columns, constants, operators and calls) that a comparison
-/// and its early copy can have. The copy repeats each part of the comparison for
-/// each level above it, and the engine makes a `COALESCE` a `CASE` with its first
-/// argument twice, so without a limit planning nested ones takes seconds.
+fn never_fails(expr: &Expr, schema: &DFSchema) -> bool {
+    class_of(expr, schema).is_some_and(|(class, _)| class < Class::Number)
+}
+
+/// `sides` of an `OR`, with those that compare one conversion with constants of
+/// its type as one `IN` list in the place of the first, which converts once. The
+/// engine makes the same list of the condition itself, but later.
+fn equal_to_any(sides: Vec<Expr>, schema: &DFSchema) -> Result<Vec<Expr>> {
+    let mut lists: HashMap<Expr, usize> = HashMap::new();
+    let mut result: Vec<Expr> = Vec::with_capacity(sides.len());
+    for side in sides {
+        if let Expr::BinaryExpr(b) = &side
+            && b.op == Operator::Eq
+            && !matches!(b.left.as_ref(), Expr::Column(_))
+            && is_exact(b, schema)?
+        {
+            let at = *lists.entry(b.left.as_ref().clone()).or_insert(result.len());
+            match result.get_mut(at) {
+                Some(Expr::InList(i)) => i.list.push(b.right.as_ref().clone()),
+                _ => result.push(
+                    b.left
+                        .as_ref()
+                        .clone()
+                        .in_list(vec![b.right.as_ref().clone()], false),
+                ),
+            }
+        } else {
+            result.push(side);
+        }
+    }
+    Ok(result)
+}
+
+/// Whether `comparison` is one with a constant of the same type that is equal to a
+/// value only if it is the same: zero is equal to -0, and NaN may be to NaN.
+fn is_exact(comparison: &logical_expr::BinaryExpr, schema: &DFSchema) -> Result<bool> {
+    let Some(value) = comparison.right.as_literal() else {
+        return Ok(false);
+    };
+    let special = match value {
+        ScalarValue::Float64(Some(value)) => *value == 0.0 || value.is_nan(),
+        value => value.data_type().is_floating(),
+    };
+    let left = &comparison.left;
+    Ok(!special && !left.is_volatile() && left.get_type(schema)? == value.data_type())
+}
+
+/// A `CASE` that compares one expression with a constant in every branch, as
+/// `DECODE` does, in the form `CASE expr WHEN …`, which evaluates it once.
+fn operand_once(expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
+    let Expr::Case(case) = &expr else {
+        return Ok(Transformed::no(expr));
+    };
+    let mut operand: Option<&Box<Expr>> = None;
+    let mut codes = Vec::new();
+    // What a NULL gives, which no other branch is for.
+    let mut null = None;
+    for (when, then) in &case.when_then_expr {
+        let Expr::BinaryExpr(b) = when.as_ref() else {
+            return Ok(Transformed::no(expr));
+        };
+        if case.expr.is_some()
+            || !matches!(b.op, Operator::Eq | Operator::IsNotDistinctFrom)
+            || operand.is_some_and(|operand| *operand != b.left)
+            || !is_exact(b, schema)?
+        {
+            return Ok(Transformed::no(expr));
+        }
+        operand = Some(&b.left);
+        if !b.right.as_literal().is_some_and(ScalarValue::is_null) {
+            codes.push((b.right.clone(), then.clone()));
+        } else if b.op == Operator::IsNotDistinctFrom && null.is_none() {
+            null = Some(then.clone());
+        }
+    }
+    let Some(operand) = operand.filter(|_| codes.len() > 1) else {
+        return Ok(Transformed::no(expr));
+    };
+    let mut once = Expr::Case(Case::new(
+        Some(operand.clone()),
+        codes,
+        case.else_expr.clone(),
+    ));
+    if let Some(then) = null {
+        let is_null = Box::new(operand.as_ref().clone().is_null());
+        once = Expr::Case(Case::new(None, vec![(is_null, then)], Some(Box::new(once))));
+    }
+    Ok(Transformed::yes(once))
+}
+
+/// The most nodes (columns, operators and calls, not constants, so that lists can
+/// have any length) that a comparison and its early copy can have. The copy repeats
+/// parts of the comparison for each level above them, and the engine makes a
+/// `COALESCE` a `CASE` with its first argument twice, so without a limit planning
+/// nested ones takes seconds.
 const LARGEST: usize = 150;
 
 /// Builds an early copy, and stops when a part of it is too large.
@@ -278,8 +374,8 @@ impl<'a> EarlyCopy<'a> {
     fn fits(&self, expr: &Expr) -> bool {
         let mut nodes = 0;
         // The closure never fails.
-        let _ = expr.apply(|_| {
-            nodes += 1;
+        let _ = expr.apply(|e| {
+            nodes += usize::from(e.as_literal().is_none());
             Ok(if nodes > LARGEST {
                 TreeNodeRecursion::Stop
             } else {
@@ -331,9 +427,13 @@ impl<'a> EarlyCopy<'a> {
             let otherwise = case.else_expr.as_ref().map_or_else(
                 || Ok(Box::new(constant(false))),
                 |otherwise| branch(otherwise),
-            );
-            let whens = whens.into_iter().zip(thens).collect();
-            failures.push(Expr::Case(Case::new(base, whens, Some(otherwise?))));
+            )?;
+            let never = |failed: &Expr| *failed == constant(false);
+            let thens_fail = !thens.iter().chain([&otherwise]).all(|e| never(e));
+            if thens_fail {
+                let whens = whens.into_iter().zip(thens).collect();
+                failures.push(Expr::Case(Case::new(base, whens, Some(otherwise))));
+            }
             return Ok(self.any(failures));
         }
         let mut failures = Vec::new();
@@ -355,9 +455,18 @@ impl<'a> EarlyCopy<'a> {
         Ok(self.any(failures))
     }
 
-    /// The `OR` of `failures`.
+    /// The `OR` of `failures`, each once: `DECODE` has its first argument in every
+    /// branch.
     fn any(&self, failures: Vec<Expr>) -> Option<Expr> {
-        disjunction(failures).filter(|any| self.fits(any))
+        let mut once = Vec::new();
+        for failure in failures {
+            for failure in split_binary_owned(failure, Operator::Or) {
+                if !once.contains(&failure) {
+                    once.push(failure);
+                }
+            }
+        }
+        disjunction(once).filter(|any| self.fits(any))
     }
 
     /// Whether `expr` is NULL if a conversion in it fails and is NULL instead
@@ -571,14 +680,20 @@ impl Early {
         Ok(Expr::ScalarFunction(call))
     }
 
-    /// Whether `a` and `b` are early copies of one condition on the same columns:
-    /// the engine's rules run several times and simplify the first one between.
+    /// Whether `a` and `b` are one condition, or early copies of one on the same
+    /// columns, also as sides of an `OR` or `AND`: the engine's rules run several times
+    /// and simplify the first copy between.
     fn same(a: &Expr, b: &Expr) -> bool {
+        if let (Expr::BinaryExpr(a), Expr::BinaryExpr(b)) = (a, b)
+            && matches!(a.op, Operator::And | Operator::Or)
+        {
+            return a.op == b.op && Self::same(&a.left, &b.left) && Self::same(&a.right, &b.right);
+        }
         let of = |e: &Expr| match e {
             Expr::ScalarFunction(f) => Some(f.func.inner().downcast_ref::<Self>()?.of.clone()),
             _ => None,
         };
-        of(a).is_some_and(|a| of(b) == Some(a)) && a.column_refs() == b.column_refs()
+        a == b || of(a).is_some_and(|a| of(b) == Some(a)) && a.column_refs() == b.column_refs()
     }
 }
 
@@ -618,11 +733,31 @@ pub(crate) fn prunable(filter: &Expr) -> Result<Expr> {
             && let [Expr::Case(case)] = f.args.as_slice()
             && let Some(tried) = &case.expr
         {
-            return Ok(Transformed::yes(tried.as_ref().clone()));
+            let tried = tried.as_ref().clone();
+            return Ok(Transformed::yes(
+                tried.transform_up(|e| Ok(in_short_lists(e)))?.data,
+            ));
         }
         Ok(Transformed::no(e))
     })?;
     Ok(filter.data)
+}
+
+/// The longest list that the engine's pruner reads.
+const PRUNED: usize = 20;
+
+/// An `IN` list as an `OR` of lists short enough to prune with: [`equal_to_any`]
+/// makes a long one of conditions that prune one by one.
+fn in_short_lists(expr: Expr) -> Transformed<Expr> {
+    let Expr::InList(i) = &expr else {
+        return Transformed::no(expr);
+    };
+    if i.negated || i.list.len() <= PRUNED {
+        return Transformed::no(expr);
+    }
+    let lists = i.list.chunks(PRUNED);
+    let lists = lists.map(|list| i.expr.as_ref().clone().in_list(list.to_vec(), false));
+    disjunction(lists).map_or_else(|| Transformed::no(expr.clone()), Transformed::yes)
 }
 
 /// `conditions` without the comparisons of a column that others make redundant,
@@ -1317,6 +1452,7 @@ impl PhysicalOptimizerRule for SplitFilters {
             let conditions = ordered(conditions, &schema);
             let mut steps: Vec<Arc<dyn PhysicalExpr>> = Vec::new();
             for (condition, class) in conditions {
+                let condition = without_early(condition)?;
                 match steps.last_mut() {
                     Some(step) if !class.can_fail() => *step = and(Arc::clone(step), condition),
                     _ => steps.push(condition),
@@ -1340,6 +1476,23 @@ impl PhysicalOptimizerRule for SplitFilters {
         })
         .data()
     }
+}
+
+/// `condition` with the arguments of [`Early`] in place of its calls, which only
+/// the logical rules need. The engine writes out the argument of a call for each
+/// batch, which takes long for a list of many values.
+fn without_early(condition: Arc<dyn PhysicalExpr>) -> Result<Arc<dyn PhysicalExpr>> {
+    condition
+        .transform_down(|e| {
+            if let Some(call) = e.downcast_ref::<ScalarFunctionExpr>()
+                && call.name() == EARLY
+                && let [condition] = call.args()
+            {
+                return Ok(Transformed::yes(Arc::clone(condition)));
+            }
+            Ok(Transformed::no(e))
+        })
+        .data()
 }
 
 /// The join `plan` with its condition on pairs of rows guarded. `None` if it is
@@ -1513,6 +1666,9 @@ mod tests {
 
     use super::*;
     use crate::Engine;
+
+    /// How each early copy ends in a physical plan.
+    const COPY: &str = "WHEN true THEN true";
 
     const T0: Timestamp = Timestamp::from_micros(1_715_000_000_000_000);
 
@@ -2185,11 +2341,7 @@ mod tests {
             let (above, under) = plan.split_once("Join").unwrap();
             assert!(under.contains(below), "{plan}");
             // One copy, however often the engine's rules run.
-            assert_eq!(
-                under.matches("snowmock_early").count(),
-                usize::from(held),
-                "{plan}"
-            );
+            assert_eq!(under.matches(COPY).count(), usize::from(held), "{plan}");
             assert_eq!(above.contains("FilterExec"), held, "{plan}");
         }
     }
@@ -2225,12 +2377,153 @@ mod tests {
                  join (values (1), (2)) z(id) on y.id = z.id where {condition} > 1"
             );
             let plan = physical(&sql, true).await;
-            assert_eq!(plan.matches("snowmock_early").count(), copies, "{plan}");
+            assert_eq!(plan.matches(COPY).count(), copies, "{plan}");
             assert!(
                 plan.split_once("Join").unwrap().0.contains("FilterExec"),
                 "{plan}"
             );
         }
+    }
+
+    /// The statement for `condition` on `y` above a join that can fail in its `ON`.
+    fn joined(condition: &str) -> String {
+        format!(
+            "select y.id from y join (values (1), (3)) u(r) on y.n::int = u.r + 4 where {condition}"
+        )
+    }
+
+    /// `count` numbers: 1, 2, 4, 5 and others that no row has.
+    fn long_list(count: usize) -> String {
+        let others = (100..).take(count - 4).map(|n| n.to_string());
+        let list = ["1", "2", "4", "5"].map(String::from).into_iter();
+        list.chain(others).collect::<Vec<_>>().join(", ")
+    }
+
+    /// Long lists, a `DECODE` of many codes and an `OR` of many values are ordinary.
+    #[tokio::test]
+    async fn conditions_with_many_constants_have_a_copy_below_a_join() {
+        let id = "y.id::varchar::int";
+        let codes = |sep: &str, count: usize| {
+            let codes = (1..=count).map(|n| {
+                format!(
+                    "{sep}{n}{}{}",
+                    if sep == ", " { ", " } else { " then " },
+                    n % 3
+                )
+            });
+            codes.collect::<String>()
+        };
+        let sides = |of: &str, count: usize| {
+            let sides = (1..=count).map(|n| format!("{of} = {n}"));
+            format!("({})", sides.collect::<Vec<_>>().join(" or "))
+        };
+        let dates = (1..=1000).map(|n| format!("'{}-01-01'", 1000 + n));
+        let dates = dates.collect::<Vec<_>>().join(", ");
+        for (condition, copies) in [
+            (format!("{id} in ({})", long_list(111)), 1),
+            (format!("{id} in ({})", long_list(1000)), 1),
+            (format!("{id} not in ({})", long_list(1000)), 1),
+            (format!("y.s::date in ({dates})"), 1),
+            (format!("({id} in ({}) or y.q = 7)", long_list(1000)), 1),
+            (
+                format!(
+                    "case when {id} in ({}) then 1 else 0 end = 1",
+                    long_list(1000)
+                ),
+                1,
+            ),
+            (format!("coalesce({id}, 0) in ({})", long_list(1000)), 1),
+            (format!("decode({id}{}, 9) = 2", codes(", ", 20)), 1),
+            (
+                format!("case {id}{} else 9 end = 2", codes(" when ", 30)),
+                1,
+            ),
+            (
+                format!("decode({id}{}, null, 8, 9) = 2", codes(", ", 40)),
+                1,
+            ),
+            (sides(id, 2), 1),
+            (sides(id, 20), 1),
+            (sides(id, 60), 1),
+            (sides("y.n::float", 60), 1),
+        ] {
+            let sql = format!("with {Y} select y.id from y join x on y.r = x.id where {condition}");
+            let plan = physical(&sql, true).await;
+            assert_eq!(plan.matches(COPY).count(), copies, "{condition}: {plan}");
+        }
+    }
+
+    /// Without the copy the `ON` reads the text of rows 3 and 6.
+    #[test]
+    fn conditions_with_many_constants_drop_rows_before_a_join() {
+        let id = "y.id::varchar::int";
+        let any = |values: &[&str]| {
+            let sides = values.iter().map(|v| format!("{id} = {v}"));
+            format!("({})", sides.collect::<Vec<_>>().join(" or "))
+        };
+        let many: Vec<String> = (100..160).map(|n| n.to_string()).collect();
+        let mut many: Vec<&str> = many.iter().map(String::as_str).collect();
+        many.extend(["1", "2", "4"]);
+        for (condition, want) in [
+            (format!("{id} in ({})", long_list(111)), vec![1, 2, 4]),
+            (format!("{id} in ({})", long_list(1000)), vec![1, 2, 4]),
+            (
+                format!(
+                    "{id} not in (3, 6, {})",
+                    (100..1100)
+                        .map(|n| n.to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+                vec![1, 2, 4],
+            ),
+            (
+                format!(
+                    "decode({id}, 1, 1, 2, 2, 3, 0, 4, 1, 5, 1, 6, 0, 7, 0, 8, 0, 9, 0, 10, 0, 0) > 0"
+                ),
+                vec![1, 2, 4],
+            ),
+            (
+                format!("case {id} when 1 then 'a' when 2 then 'b' when 4 then 'a' end = 'a'"),
+                vec![1, 4],
+            ),
+            // Rows 3 and 6 have no number, and `nullif` makes row 4 NULL.
+            (
+                format!(
+                    "decode(nullif({id}, 4), 1, 'a', null, 'b', 2, 'c', 3, 'd', null, 'e', 6, 'd', 'f') = 'b'"
+                ),
+                vec![4],
+            ),
+            (
+                format!("decode(nullif({id}, 4), 1, 'a', 2, 'c', 3, 'd', 6, 'd', 'f') = 'f'"),
+                vec![4],
+            ),
+            (
+                format!(
+                    "case when {id} = 1 then 'a' when {id} = null then 'b' when {id} = 2 then 'a' else 'c' end = 'a'"
+                ),
+                vec![1, 2],
+            ),
+            (
+                format!("decode({id}::float - 1, 0, 'a', 1, 'b', 3, 'a', 'c') = 'a'"),
+                vec![1, 4],
+            ),
+            (any(&many), vec![1, 2, 4]),
+            (any(&["1", "null", "2"]), vec![1, 2]),
+            (any(&["1", "2.0", "4.5"]), vec![1, 2]),
+            (any(&["1", "'2'", "4"]), vec![1, 2, 4]),
+        ] {
+            assert_eq!(ids(&joined(&condition)), Ok(want), "{condition}");
+        }
+        // Of a copy that is NULL and not false, and of one that failed.
+        assert_eq!(
+            ids(&joined(&format!("not {}", any(&["1", "null"])))),
+            Ok(vec![])
+        );
+        assert_eq!(
+            ids(&joined("(y.n::int = 5 or y.n::int = 7)")),
+            Err("100038".to_string())
+        );
     }
 
     #[test]

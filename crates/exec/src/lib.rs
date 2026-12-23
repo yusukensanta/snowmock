@@ -2207,7 +2207,11 @@ mod tests {
     fn conditions_above_a_join_prune_partitions() {
         let engine = Engine::new(PartitionStore::in_memory().with_rows_per_partition(2));
         let input = pruning_table(&engine);
+        let sides: Vec<String> = (50..95)
+            .map(|price| format!(r#"CAST(T."PRICE" AS DECIMAL(4,0)) = {price}"#))
+            .collect();
         for (filter, scanned) in [
+            (sides.join(" OR ").as_str(), 1),
             (r#"-CAST(T."PRICE" AS DECIMAL(4,0)) <= -40"#, 1),
             (r#"CAST(T."PRICE" AS DECIMAL(4,0)) >= 40"#, 1),
             (
