@@ -29,6 +29,7 @@
 //! products, rounding and parts of dates go below a join as they are
 //! ([`Class::Edge`]).
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -212,13 +213,24 @@ fn keeps_rows(join: JoinType, side: JoinSide) -> bool {
     }
 }
 
-/// `condition` in a form that can't fail, to evaluate early: a comparison whose
-/// conversion fails is taken as true. `None` if nothing useful is left.
+/// `condition`, which can fail, in a form that can't, to evaluate early: a
+/// comparison whose conversion fails is taken as true. `None` if nothing useful is
+/// left, or if the copy would be too large ([`LARGEST`]).
 fn early(condition: &Expr, schema: &DFSchema) -> Result<Option<Expr>> {
+    let has_sides =
+        |e: &Expr| matches!(e, Expr::BinaryExpr(b) if matches!(b.op, Operator::And | Operator::Or));
+    let never_fails =
+        |e: &Expr| class_of(e, schema).is_some_and(|(class, _)| class < Class::Number);
     if let Expr::BinaryExpr(b) = condition
-        && matches!(b.op, Operator::And | Operator::Or)
+        && has_sides(condition)
     {
-        let (left, right) = (early(&b.left, schema)?, early(&b.right, schema)?);
+        let side = |side: &Expr| {
+            if !has_sides(side) && never_fails(side) {
+                return Ok(Some(side.clone()));
+            }
+            early(side, schema)
+        };
+        let (left, right) = (side(&b.left)?, side(&b.right)?);
         return Ok(match (left, right) {
             (Some(left), Some(right)) if b.op == Operator::And => Some(left.and(right)),
             (Some(left), Some(right)) => Some(left.or(right)),
@@ -226,25 +238,186 @@ fn early(condition: &Expr, schema: &DFSchema) -> Result<Option<Expr>> {
             _ => None,
         });
     }
-    let never_fails = |e: &Expr, limit| class_of(e, schema).is_some_and(|(class, _)| class < limit);
-    if never_fails(condition, Class::Number) {
-        return Ok(Some(condition.clone()));
-    }
-    let tried = tried(condition, schema)?.data;
-    if !never_fails(&tried, Class::Number) {
+    let copy = EarlyCopy::new(schema);
+    if !copy.fits(condition) {
         return Ok(None);
     }
-    let failed = failed(condition, schema)?.unwrap_or_else(|| constant(false));
-    let strict = null_if_any_fails(condition, schema)?;
-    Early::call(condition, tried, failed, strict).map(Some)
+    let tried = copy.tried(condition)?.data;
+    if copy.too_large.get() || !never_fails(&tried) {
+        return Ok(None);
+    }
+    let failed = copy.failed(condition)?.unwrap_or_else(|| constant(false));
+    if copy.too_large.get() {
+        return Ok(None);
+    }
+    let strict = copy.null_if_any_fails(condition)?;
+    let early = Early::call(condition, tried, failed, strict)?;
+    Ok(copy.fits(&early).then_some(early))
 }
 
-/// `expr` with NULL where a conversion or division in it would fail.
-fn tried(expr: &Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
-    expr.clone().transform_up(|e| tried_here(e, schema))
+/// The most nodes (columns, constants, operators and calls) that a comparison
+/// and its early copy can have. The copy repeats each part of the comparison for
+/// each level above it, and the engine makes a `COALESCE` a `CASE` with its first
+/// argument twice, so without a limit planning nested ones takes seconds.
+const LARGEST: usize = 150;
+
+/// Builds an early copy, and stops when a part of it is too large.
+struct EarlyCopy<'a> {
+    schema: &'a DFSchema,
+    /// Whether to give up. What is built from then on is of no use.
+    too_large: Cell<bool>,
 }
 
-/// [`tried`] for `expr` itself, not for its arguments.
+impl<'a> EarlyCopy<'a> {
+    fn new(schema: &'a DFSchema) -> Self {
+        let too_large = Cell::new(false);
+        Self { schema, too_large }
+    }
+
+    /// Whether `expr` has at most [`LARGEST`] nodes. Doesn't look at more of them.
+    fn fits(&self, expr: &Expr) -> bool {
+        let mut nodes = 0;
+        // The closure never fails.
+        let _ = expr.apply(|_| {
+            nodes += 1;
+            Ok(if nodes > LARGEST {
+                TreeNodeRecursion::Stop
+            } else {
+                TreeNodeRecursion::Continue
+            })
+        });
+        let fits = nodes <= LARGEST;
+        if !fits {
+            self.too_large.set(true);
+        }
+        fits
+    }
+
+    /// `expr` with NULL where a conversion or division in it would fail.
+    fn tried(&self, expr: &Expr) -> Result<Transformed<Expr>> {
+        expr.clone().transform_up(|e| {
+            let mut e = tried_here(e, self.schema)?;
+            // Roots and powers now have their argument twice.
+            if e.transformed && !self.fits(&e.data) {
+                e.tnr = TreeNodeRecursion::Stop;
+            }
+            Ok(e)
+        })
+    }
+
+    /// Whether `expr` would fail on a row, as an expression that can't. `None` if it
+    /// never does.
+    fn failed(&self, expr: &Expr) -> Result<Option<Expr>> {
+        if self.too_large.get() {
+            return Ok(None);
+        }
+        if let Expr::Case(case) = expr {
+            let mut failures = Vec::new();
+            let mut decides = |e: &Expr| {
+                failures.extend(self.failed(e)?);
+                Ok::<_, DataFusionError>(Box::new(self.tried(e)?.data))
+            };
+            let base = case.expr.as_deref().map(&mut decides).transpose()?;
+            let whens = case.when_then_expr.iter();
+            let whens = whens.map(|(when, _)| decides(when));
+            let whens = whens.collect::<Result<Vec<_>>>()?;
+            // If none of those fails, only the branch that is chosen counts.
+            let branch = |then: &Expr| {
+                let failed = self.failed(then)?.unwrap_or_else(|| constant(false));
+                Ok::<_, DataFusionError>(Box::new(failed))
+            };
+            let thens = case.when_then_expr.iter().map(|(_, then)| branch(then));
+            let thens = thens.collect::<Result<Vec<_>>>()?;
+            let otherwise = case.else_expr.as_ref().map_or_else(
+                || Ok(Box::new(constant(false))),
+                |otherwise| branch(otherwise),
+            );
+            let whens = whens.into_iter().zip(thens).collect();
+            failures.push(Expr::Case(Case::new(base, whens, Some(otherwise?))));
+            return Ok(self.any(failures));
+        }
+        let mut failures = Vec::new();
+        let mut inputs = Vec::new();
+        expr.apply_children(|input| {
+            failures.extend(self.failed(input)?);
+            let input = self.tried(input)?.data;
+            if input.as_literal().is_none() {
+                inputs.push(input.is_not_null());
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        let with_tried = expr.clone().map_children(|input| self.tried(&input))?;
+        let here = tried_here(with_tried.data, self.schema)?;
+        if here.transformed {
+            inputs.push(here.data.is_null());
+            failures.extend(conjunction(inputs));
+        }
+        Ok(self.any(failures))
+    }
+
+    /// The `OR` of `failures`.
+    fn any(&self, failures: Vec<Expr>) -> Option<Expr> {
+        disjunction(failures).filter(|any| self.fits(any))
+    }
+
+    /// Whether `expr` is NULL if a conversion in it fails and is NULL instead
+    /// ([`EarlyCopy::tried`]), so that this can't make it false.
+    fn null_if_any_fails(&self, expr: &Expr) -> Result<bool> {
+        let same = |e: &Expr| Ok::<_, DataFusionError>(!self.tried(e)?.transformed);
+        if same(expr)? {
+            return Ok(true);
+        }
+        let all = |exprs: &mut dyn Iterator<Item = &Expr>| {
+            for e in exprs {
+                if !self.null_if_any_fails(e)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        };
+        match expr {
+            Expr::Cast(Cast { expr, .. })
+            | Expr::TryCast(TryCast { expr, .. })
+            | Expr::Not(expr)
+            | Expr::Negative(expr) => self.null_if_any_fails(expr),
+            Expr::BinaryExpr(b) => {
+                use Operator::{
+                    Divide, Eq, Gt, GtEq, Lt, LtEq, Minus, Modulo, Multiply, NotEq, Plus,
+                };
+                if !matches!(
+                    b.op,
+                    Eq | NotEq | Lt | LtEq | Gt | GtEq | Plus | Minus | Multiply | Divide | Modulo
+                ) {
+                    return Ok(false);
+                }
+                all(&mut [b.left.as_ref(), b.right.as_ref()].into_iter())
+            }
+            Expr::ScalarFunction(f) => {
+                let name = f.func.name();
+                if !STRICT.contains(&name) && FUNCTIONS.iter().all(|f| f.0 != name) {
+                    return Ok(false);
+                }
+                all(&mut f.args.iter())
+            }
+            Expr::InList(i) => Ok(i.list.iter().all(|e| matches!(e, Expr::Literal(..)))
+                && self.null_if_any_fails(&i.expr)?),
+            // The same branch must be chosen, and give NULL.
+            Expr::Case(c) => {
+                let whens = c.when_then_expr.iter().map(|(when, _)| when);
+                for when in c.expr.iter().chain(whens) {
+                    if !same(when)? {
+                        return Ok(false);
+                    }
+                }
+                let thens = c.when_then_expr.iter().map(|(_, then)| then);
+                all(&mut thens.chain(&c.else_expr).map(AsRef::as_ref))
+            }
+            _ => Ok(false),
+        }
+    }
+}
+
+/// [`EarlyCopy::tried`] for `expr` itself, not for its arguments.
 fn tried_here(expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
     Ok(match expr {
         Expr::Cast(Cast { expr, field })
@@ -257,57 +430,26 @@ fn tried_here(expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
     })
 }
 
-/// Whether `expr` would fail on a row, as an expression that can't. `None` if it
-/// never does.
-fn failed(expr: &Expr, schema: &DFSchema) -> Result<Option<Expr>> {
-    if let Expr::Case(case) = expr {
-        let mut failures = Vec::new();
-        let mut decides = |e: &Expr| {
-            failures.extend(failed(e, schema)?);
-            Ok::<_, DataFusionError>(Box::new(tried(e, schema)?.data))
-        };
-        let base = case.expr.as_deref().map(&mut decides).transpose()?;
-        let whens = case.when_then_expr.iter();
-        let whens = whens.map(|(when, _)| decides(when));
-        let whens = whens.collect::<Result<Vec<_>>>()?;
-        // If none of those fails, only the branch that is chosen counts.
-        let branch = |then: &Expr| {
-            let failed = failed(then, schema)?.unwrap_or_else(|| constant(false));
-            Ok::<_, DataFusionError>(Box::new(failed))
-        };
-        let thens = case.when_then_expr.iter().map(|(_, then)| branch(then));
-        let thens = thens.collect::<Result<Vec<_>>>()?;
-        let otherwise = case.else_expr.as_ref().map_or_else(
-            || Ok(Box::new(constant(false))),
-            |otherwise| branch(otherwise),
-        );
-        let whens = whens.into_iter().zip(thens).collect();
-        failures.push(Expr::Case(Case::new(base, whens, Some(otherwise?))));
-        return Ok(disjunction(failures));
-    }
-    let mut failures = Vec::new();
-    let mut inputs = Vec::new();
-    expr.apply_children(|input| {
-        failures.extend(failed(input, schema)?);
-        let input = tried(input, schema)?.data;
-        if input.as_literal().is_none() {
-            inputs.push(input.is_not_null());
-        }
-        Ok(TreeNodeRecursion::Continue)
-    })?;
-    let with_tried = expr.clone().map_children(|input| tried(&input, schema))?;
-    let here = tried_here(with_tried.data, schema)?;
-    if here.transformed {
-        inputs.push(here.data.is_null());
-        failures.extend(conjunction(inputs));
-    }
-    Ok(disjunction(failures))
-}
-
 /// `call` with NULL where it would fail: a cast that is a function, `TO_DATE`
 /// of a text, which reads it as a cast does, a division by zero, the root of a
 /// negative number, and a power of zero.
 fn tried_call(mut call: ScalarFunction, schema: &DFSchema) -> Result<Transformed<Expr>> {
+    // The engine takes long to find the types in nested calls.
+    if !matches!(
+        call.func.name(),
+        "to_date"
+            | "snowmock_divide"
+            | "snowmock_modulo"
+            | "snowmock_cast_varchar"
+            | "snowmock_cast_binary"
+            | "snowmock_to_ltz"
+            | "snowmock_ltz_cast"
+            | "split_part"
+            | "sqrt"
+            | "power"
+    ) {
+        return Ok(Transformed::no(Expr::ScalarFunction(call)));
+    }
     let types = call.args.iter().map(|a| a.get_type(schema));
     let types = types.collect::<Result<Vec<_>>>()?;
     Ok(match (call.func.name(), types.as_slice()) {
@@ -371,60 +513,6 @@ fn tried_call(mut call: ScalarFunction, schema: &DFSchema) -> Result<Transformed
         }
         _ => Transformed::no(Expr::ScalarFunction(call)),
     })
-}
-
-/// Whether `expr` is NULL if a conversion in it fails and is NULL instead
-/// ([`tried`]), so that this can't make it false.
-fn null_if_any_fails(expr: &Expr, schema: &DFSchema) -> Result<bool> {
-    let same = |e: &Expr| Ok::<_, DataFusionError>(!tried(e, schema)?.transformed);
-    if same(expr)? {
-        return Ok(true);
-    }
-    let all = |exprs: &mut dyn Iterator<Item = &Expr>| {
-        for e in exprs {
-            if !null_if_any_fails(e, schema)? {
-                return Ok(false);
-            }
-        }
-        Ok(true)
-    };
-    match expr {
-        Expr::Cast(Cast { expr, .. })
-        | Expr::TryCast(TryCast { expr, .. })
-        | Expr::Not(expr)
-        | Expr::Negative(expr) => null_if_any_fails(expr, schema),
-        Expr::BinaryExpr(b) => {
-            use Operator::{Divide, Eq, Gt, GtEq, Lt, LtEq, Minus, Modulo, Multiply, NotEq, Plus};
-            if !matches!(
-                b.op,
-                Eq | NotEq | Lt | LtEq | Gt | GtEq | Plus | Minus | Multiply | Divide | Modulo
-            ) {
-                return Ok(false);
-            }
-            all(&mut [b.left.as_ref(), b.right.as_ref()].into_iter())
-        }
-        Expr::ScalarFunction(f) => {
-            let name = f.func.name();
-            if !STRICT.contains(&name) && FUNCTIONS.iter().all(|f| f.0 != name) {
-                return Ok(false);
-            }
-            all(&mut f.args.iter())
-        }
-        Expr::InList(i) => Ok(i.list.iter().all(|e| matches!(e, Expr::Literal(..)))
-            && null_if_any_fails(&i.expr, schema)?),
-        // The same branch must be chosen, and give NULL.
-        Expr::Case(c) => {
-            let whens = c.when_then_expr.iter().map(|(when, _)| when);
-            for when in c.expr.iter().chain(whens) {
-                if !same(when)? {
-                    return Ok(false);
-                }
-            }
-            let thens = c.when_then_expr.iter().map(|(_, then)| then);
-            all(&mut thens.chain(&c.else_expr).map(AsRef::as_ref))
-        }
-        _ => Ok(false),
-    }
 }
 
 /// Functions that are NULL if an argument is, beside the parts of dates.
@@ -865,7 +953,8 @@ fn classify(expr: &Arc<dyn PhysicalExpr>, schema: &Schema) -> (Class, bool) {
     } else if let Some(binary) = expr.downcast_ref::<BinaryExpr>() {
         use Operator::{
             BitwiseAnd, BitwiseOr, BitwiseXor, Divide, IsDistinctFrom, IsNotDistinctFrom,
-            LikeMatch, Minus, Modulo, Multiply, Plus, RegexMatch, StringConcat,
+            LikeMatch, Minus, Modulo, Multiply, Plus, RegexIMatch, RegexMatch, RegexNotIMatch,
+            RegexNotMatch, StringConcat,
         };
         match binary.op() {
             Divide | Modulo | Plus | Minus | Multiply => match binary.data_type(schema) {
@@ -880,9 +969,14 @@ fn classify(expr: &Arc<dyn PhysicalExpr>, schema: &Schema) -> (Class, bool) {
                 moved = true;
                 Class::Text
             }
-            RegexMatch if binary.right().is::<Literal>() => {
+            // What `REGEXP_LIKE` becomes. The pattern may not be valid.
+            RegexMatch | RegexIMatch | RegexNotMatch | RegexNotIMatch => {
                 moved = true;
-                Class::Text
+                if binary.right().is::<Literal>() {
+                    Class::Text
+                } else {
+                    Class::Date
+                }
             }
             BitwiseAnd | BitwiseOr | BitwiseXor | IsDistinctFrom | IsNotDistinctFrom => {
                 Class::Plain
@@ -968,9 +1062,10 @@ fn call_class(call: &ScalarFunctionExpr, schema: &Schema) -> Class {
         }
         // The last three fail only on a result of over 128 MB.
         "snowmock_trunc_part" | "date_part" | "repeat" | "lpad" | "rpad" => Class::Edge,
-        // Its pattern may not be valid.
+        // The pattern, the flags or the position may not be valid. A replacement is.
         "regexp_count" | "regexp_like" | "regexp_replace"
-            if !call.args().get(1).is_some_and(|a| a.is::<Literal>()) =>
+            if (1..call.args().len())
+                .any(|at| literal(at).is_none() && (name, at) != ("regexp_replace", 2)) =>
         {
             Class::Date
         }
@@ -1917,6 +2012,21 @@ mod tests {
             ("left(s, 4) = '2024'", Text),
             ("split_part(s, '-', 1) = '2024'", Text),
             ("split_part(s, '-', r) = '2024'", Number),
+            ("regexp_count(k, 'd') > 0", Text),
+            ("regexp_count(k, 'd', 1) > 0", Text),
+            ("regexp_count(k, 'd', r) > 0", Date),
+            ("regexp_count(k, 'd', 1, k) > 0", Date),
+            ("regexp_count(s, k) > 0", Date),
+            ("regexp_like(k, 'd')", Text),
+            ("regexp_like(k, 'd', k)", Date),
+            ("regexp_like(s, k)", Date),
+            ("regexp_like(k, 'd', 'i')", Text),
+            ("not regexp_like(k, 'd')", Text),
+            ("not regexp_like(s, k)", Date),
+            ("regexp_replace(k, 'd', s) = 'abc'", Text),
+            ("regexp_replace(k, 'd', 'x', k) = 'x'", Date),
+            ("regexp_replace(s, k, 'x') = 'x'", Date),
+            ("regexp_instr(k, 'd', r) > 0", Date),
             ("lpad(k, 3, 'x') = 'xxd'", Edge),
             ("repeat(k, 2) = 'dd'", Edge),
             // Parts of dates.
@@ -2081,6 +2191,89 @@ mod tests {
                 "{plan}"
             );
             assert_eq!(above.contains("FilterExec"), held, "{plan}");
+        }
+    }
+
+    /// `10 / y.q` in `depth` nested `COALESCE`s.
+    fn nested_coalesce(depth: usize) -> String {
+        (1..=depth).fold("10 / y.q".into(), |inner, n| {
+            format!("coalesce(iff(y.q > {n}, {inner}, 10 / y.q), {n})")
+        })
+    }
+
+    /// The engine plans `COALESCE` with its first argument twice, and a copy
+    /// repeats it again.
+    #[tokio::test]
+    async fn a_large_condition_has_no_copy_below_a_join() {
+        let y = "(select column1 id, column2 q, column3 n from (values (1, 2, '5'), (2, 0, 'x'), (3, null, null)))";
+        let sum = |terms| vec!["coalesce(y.n::int, 1)"; terms].join(" + ");
+        for (condition, copies) in [
+            (nested_coalesce(1), 1),
+            (nested_coalesce(2), 0),
+            (nested_coalesce(3), 0),
+            (
+                "coalesce(y.n::int, y.id::varchar::int, y.q::varchar::int, 0)".into(),
+                1,
+            ),
+            (sum(2), 1),
+            (sum(20), 0),
+            (format!("{}y.q{}", "sqrt(".repeat(2), ")".repeat(2)), 1),
+            (format!("{}y.q{}", "sqrt(".repeat(8), ")".repeat(8)), 0),
+        ] {
+            let sql = format!(
+                "select y.id from {y} y join (values (1), (2)) x(id) on y.id = x.id \
+                 join (values (1), (2)) z(id) on y.id = z.id where {condition} > 1"
+            );
+            let plan = physical(&sql, true).await;
+            assert_eq!(plan.matches("snowmock_early").count(), copies, "{plan}");
+            assert!(
+                plan.split_once("Join").unwrap().0.contains("FilterExec"),
+                "{plan}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_large_copy_is_not_built_to_the_end() {
+        let field = arrow::datatypes::Field::new("f", DataType::Float64, true);
+        let schema = DFSchema::try_from(Schema::new(vec![field])).unwrap();
+        let sqrt = datafusion::functions::math::sqrt();
+        let column = Expr::Column("f".into());
+        let condition = (0..12).fold(column, |inner, _| sqrt.call(vec![inner]));
+        let copy = EarlyCopy::new(&schema);
+        assert!(copy.fits(&condition));
+        let tried = copy.tried(&condition).unwrap().data;
+        assert!(copy.too_large.get());
+        let mut nodes = 0;
+        tried
+            .apply(|_| {
+                nodes += 1;
+                Ok(TreeNodeRecursion::Continue)
+            })
+            .unwrap();
+        // The last call that was copied has its argument twice.
+        assert!(nodes < 3 * LARGEST, "{nodes}");
+        assert_eq!(copy.failed(&condition).unwrap(), None);
+    }
+
+    /// With a copy below the join and without one.
+    #[test]
+    fn conditions_of_any_size_keep_the_same_rows() {
+        let join = "join (values (1), (1), (2), (3)) u(r) on y.r = u.r";
+        for depth in 0..=3 {
+            let value = nested_coalesce(depth);
+            // Rows 3 and 6 divide by zero, so a guard has to come first.
+            let sql = format!("select y.id from y {join} where y.k = 'd' and {value} > 3");
+            assert_eq!(ids(&sql), Ok(vec![1, 1, 4, 5, 5]), "{depth}");
+            let sql = format!("select y.id from y {join} where {value} > 3");
+            assert_eq!(ids(&sql), Err("100051".to_string()), "{depth}");
+        }
+        for terms in [1, 2, 3, 20] {
+            let sum = vec!["nvl(y.n::int, 0)"; terms].join(" + ");
+            let sql = format!("select y.id from y {join} where y.k = 'd' and {sum} > {terms} * 4");
+            assert_eq!(ids(&sql), Ok(vec![1, 1, 2, 4]), "{terms}");
+            let sql = format!("select y.id from y {join} where {sum} > {terms} * 4");
+            assert_eq!(ids(&sql), Err("100038".to_string()), "{terms}");
         }
     }
 
