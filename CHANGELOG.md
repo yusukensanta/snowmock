@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.14.6](https://github.com/yusukensanta/snowmock/compare/v0.14.5...v0.14.6) (2026-12-23)
+
+
+### Bug Fixes
+
+* **sql:** USING reads unquoted column names in upper case ([#348](https://github.com/yusukensanta/snowmock/issues/348)) ([5a2eb0d](https://github.com/yusukensanta/snowmock/commit/5a2eb0dc6a4db85888086330d3c9060f9a07facc)), closes [#344](https://github.com/yusukensanta/snowmock/issues/344)
+
 ## [0.14.5](https://github.com/yusukensanta/snowmock/compare/v0.14.4...v0.14.5) (2026-12-23)
 
 
