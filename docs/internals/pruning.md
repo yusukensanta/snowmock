@@ -23,6 +23,8 @@ References: [Micro-partitions & data clustering](https://docs.snowflake.com/en/u
    - Only partitions that pass are read from the object store. Their rows go to a `MemTable` scan, which applies the projection and limit.
 4. **Numbers.** Each scan adds its partitions total and scanned to a counter shared by the statement. They reach `QueryResult.scan` (and `Inserted.scan` for `INSERT … SELECT`), then `QueryOutcome.scan`. The server logs them on the `query ok` line as `partitions_scanned` and `partitions_total`.
 
+A condition on a `GROUP BY` key goes below the aggregate, so it prunes too. Nothing goes below an aggregate that returns a row over no input (no `GROUP BY`, or `ROLLUP`, `CUBE` and grouping sets with `()`): the engine moved conditions without a column there, such as `HAVING (SELECT MAX(v) FROM t) > 100`, which emptied the input and returned a total over no rows. `grand_totals.rs` keeps them above (#330).
+
 Why in `snowmock-exec` and not `snowmock-optimizer`: see [ADR 0008](../adr/0008-pruning-in-the-engine.md).
 
 ## Differences

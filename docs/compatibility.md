@@ -50,6 +50,7 @@ How far each Snowflake command and function is supported is tracked in `registry
   - most `ALTER TABLE` actions.
 - Context functions (`CURRENT_USER()`, …) work only in statements that need no table.
 - A correlated subquery groups by the value its filter converts, except in a scalar subquery with a `GROUP BY` over the converted column and in a `LATERAL (SELECT DISTINCT …)` whose filter is not an `=`, which can repeat an outer row. Text that can't be converted fails unless the subquery's own conditions exclude it: a match with the outer row isn't enough ([casts](internals/casts.md), #299).
+- A scalar subquery correlated by a comparison other than `=` (`(SELECT COUNT(*) FROM u WHERE u.id > t.id)`) isn't supported and fails with `SNOWMOCK-0001`. Above an aggregate without `GROUP BY`, versions up to v0.14.3 ignored the condition when the aggregate's input is known to be empty or its value isn't used elsewhere, and returned the row whether the condition holds or not (#330).
 
 ### Time and time zones
 
