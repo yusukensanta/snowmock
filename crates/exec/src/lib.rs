@@ -16,10 +16,13 @@
 
 mod aggregates;
 mod arith;
+mod average;
 mod branches;
 mod cast;
+mod coerce;
 mod concat;
 mod correlated;
+mod date_part;
 mod date_trunc;
 mod decimal_step;
 mod decode;
@@ -27,6 +30,7 @@ mod iff;
 mod int_args;
 mod literal;
 mod ltz;
+mod median;
 mod now;
 mod null_args;
 mod number_funcs;
@@ -142,15 +146,17 @@ pub struct StatementTime {
     /// The statement's start instant, from the service's clock.
     pub start: Timestamp,
     /// The session's `TIMEZONE`, a tz database name. `CURRENT_TIME` gives
-    /// the wall-clock time there, and casts between `TIMESTAMP_LTZ` and
-    /// zoneless types read and write wall clocks in it ([`ltz`]).
+    /// the wall-clock time there, casts between `TIMESTAMP_LTZ` and
+    /// zoneless types read and write wall clocks in it ([`ltz`]), and the
+    /// date part functions read a `TIMESTAMP_LTZ` there.
     pub time_zone: String,
     /// The session's `WEEK_START`: 0 and 1 start a week on Monday, 2 to 7 on
     /// Tuesday to Sunday. `TRUNC` and `DATE_TRUNC` to `WEEK`, `DAYOFWEEK`,
-    /// `WEEK` and `YEAROFWEEK` read it.
-    pub week_start: u8,
-    /// The session's `WEEK_OF_YEAR_POLICY`, 0 or 1. `WEEK` and `YEAROFWEEK`
+    /// `WEEK`, `YEAROFWEEK` and these parts of `DATE_PART` and `EXTRACT`
     /// read it.
+    pub week_start: u8,
+    /// The session's `WEEK_OF_YEAR_POLICY`, 0 or 1. `WEEK` and `YEAROFWEEK`,
+    /// as functions or parts, read it.
     pub week_of_year_policy: u8,
 }
 
@@ -419,13 +425,15 @@ fn context(
         .and_utc();
     // The integer-argument planner comes before the engine's own, which plan
     // `SUBSTR` without asking the others.
+    let date_part = date_part::function(&time.time_zone, time.week_start, time.week_of_year_policy);
     let state = SessionStateBuilder::new()
         .with_config(config)
         .with_expr_planners(vec![
             Arc::new(date_trunc::Planner::new(&time.time_zone, time.week_start)),
             Arc::new(week::Planner),
+            Arc::new(date_part::Planner),
             Arc::new(int_args::Planner::new()),
-            Arc::new(null_args::Planner::new()),
+            Arc::new(null_args::Planner::new(date_part.clone())),
             Arc::new(number_funcs::Planner::new()),
         ])
         .with_default_features()
@@ -450,6 +458,7 @@ fn context(
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
     ctx.register_expr_planner(Arc::new(branches::Planner::new()))
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
+    register_aggregates(&mut ctx)?;
     for f in now::functions(&time.time_zone)
         .into_iter()
         .chain(iff::functions())
@@ -460,14 +469,11 @@ fn context(
             time_scale::function(),
             timestamp_scale::function(),
             timestamp_tz::function(),
+            date_part,
         ])
         .chain(branches::functions())
         .chain(ltz::functions(&time.time_zone))
-        .chain(week::functions(
-            &time.time_zone,
-            time.week_start,
-            time.week_of_year_policy,
-        ))
+        .chain(week::functions(time))
     {
         ctx.register_udf(f);
     }
@@ -515,6 +521,15 @@ fn context(
             .map_err(|e| SfError::internal(format!("register table: {e}")))?;
     }
     Ok(ctx)
+}
+
+/// Snowflake's `AVG` and `MEDIAN`, in place of the engine's.
+fn register_aggregates(ctx: &mut SessionContext) -> SfResult<()> {
+    ctx.register_expr_planner(Arc::new(average::Planner::new()))
+        .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
+    SessionContext::register_udaf(ctx, average::function());
+    SessionContext::register_udaf(ctx, median::function());
+    Ok(())
 }
 
 /// What a partition written before `column` existed holds in it. An error
@@ -593,6 +608,7 @@ async fn plan(
         .and_then(text_lengths::with_lengths)
         .and_then(aggregates::retype)
         .and_then(plan_widths::widest)
+        .and_then(coerce::rewrite)
         .and_then(|p| ltz::rewrite(p, time_zone, columns))
         .map_err(|e| engine_error(&e))?;
     Ok(DataFrame::new(state, plan))
@@ -2935,7 +2951,13 @@ mod tests {
                 (int, false),
                 (SfType::Varchar { length: 30 }, false),
                 (SfType::Varchar { length: 12 }, false),
-                (int, false),
+                (
+                    SfType::Number {
+                        precision: 4,
+                        scale: 0
+                    },
+                    false
+                ),
             ]
         );
         assert_eq!(
@@ -2964,6 +2986,370 @@ mod tests {
         ] {
             let err = engine.query(q, vec![], T0).unwrap_err();
             assert_eq!(err.code, "SNOWMOCK-0001", "{q}");
+        }
+    }
+
+    /// The type of each of `exprs` over `from`, and its value as text.
+    fn typed(engine: &Engine, from: &str, exprs: &[&str]) -> Vec<(String, String)> {
+        exprs
+            .iter()
+            .map(|expr| {
+                let cols = engine
+                    .describe(&format!("select {expr} {from}"), vec![], T0)
+                    .unwrap_or_else(|e| panic!("describe {expr}: {e:?}"));
+                let res = engine
+                    .query(
+                        &format!("select cast({expr} as varchar) {from}"),
+                        vec![],
+                        T0,
+                    )
+                    .unwrap_or_else(|e| panic!("query {expr}: {e:?}"));
+                let value = match &res.rows[0][0] {
+                    Value::Null => "NULL".to_string(),
+                    Value::Text(s) => s.clone(),
+                    other => panic!("{expr}: {other:?}"),
+                };
+                (cols[0].ty.to_string(), value)
+            })
+            .collect()
+    }
+
+    fn check_typed(from: &str, cases: &[(&str, &str, &str)]) {
+        let engine = Engine::new(PartitionStore::in_memory());
+        let exprs: Vec<&str> = cases.iter().map(|c| c.0).collect();
+        let got = typed(&engine, from, &exprs);
+        for ((expr, ty, value), got) in cases.iter().zip(got) {
+            assert_eq!(got, ((*ty).to_string(), (*value).to_string()), "{expr}");
+        }
+    }
+
+    /// A `DATE` plus or minus a number of scale 0 is that many days, recorded
+    /// on Snowflake 2026-12-23.
+    #[test]
+    fn date_plus_or_minus_a_whole_number_is_a_date() {
+        check_typed(
+            "from (select cast('2024-05-17' as date) d, cast(2 as decimal(38,0)) i, \
+             cast(2024 as decimal(4,0)) y, cast(null as decimal(38,0)) nn)",
+            &[
+                ("d + i", "DATE", "2024-05-19"),
+                ("d - i", "DATE", "2024-05-15"),
+                ("i + d", "DATE", "2024-05-19"),
+                ("d + (y + 1) - 2024", "DATE", "2024-05-18"),
+                ("d + nn", "DATE", "NULL"),
+                ("d - extract(day from d) + 1", "DATE", "2024-05-01"),
+                ("d - day(d) + 1", "DATE", "2024-05-01"),
+                ("d - date_part('dow', d)", "DATE", "2024-05-12"),
+                ("d + dayofweek(d)", "DATE", "2024-05-22"),
+                ("d + 1", "DATE", "2024-05-18"),
+                (
+                    "cast('2024-06-01' as date) - extract(day from d)",
+                    "DATE",
+                    "2024-05-15",
+                ),
+            ],
+        );
+    }
+
+    /// Expressions around an `AVG` see its final type, recorded on Snowflake
+    /// 2026-12-23.
+    #[test]
+    fn expressions_over_an_average_see_its_type() {
+        check_typed(
+            "from (select cast(2022 as decimal(4,0)) y union all select cast(2023 as decimal(4,0)) \
+             union all select cast(2023 as decimal(4,0)))",
+            &[
+                ("avg(y)", "NUMBER(22,6)", "2022.666667"),
+                ("avg(y) - 1", "NUMBER(23,6)", "2021.666667"),
+                ("avg(y) + 0", "NUMBER(23,6)", "2022.666667"),
+                ("avg(y) * 2", "NUMBER(23,6)", "4045.333334"),
+                ("avg(y) / 2", "NUMBER(28,12)", "1011.333333500000"),
+                ("coalesce(avg(y), 0)", "NUMBER(22,6)", "2022.666667"),
+                ("iff(true, avg(y), 0)", "NUMBER(22,6)", "2022.666667"),
+                ("abs(avg(y))", "NUMBER(22,6)", "2022.666667"),
+                ("avg(distinct y) - 1", "NUMBER(23,6)", "2021.500000"),
+            ],
+        );
+    }
+
+    /// A window `AVG` over a whole partition or a `ROWS` frame has 3 more
+    /// places, cut; a cumulative one has the aggregate's type, recorded on
+    /// Snowflake 2026-12-23.
+    #[test]
+    fn window_averages_follow_their_frame() {
+        check_typed(
+            "from (select cast(2022 as decimal(4,0)) y, 1 k union all select cast(2023 as decimal(4,0)), 2 \
+             union all select cast(2023 as decimal(4,0)), 3) order by 1 desc",
+            &[
+                ("avg(y) over ()", "NUMBER(19,3)", "2022.666"),
+                ("avg(y) over () - 1", "NUMBER(20,3)", "2021.666"),
+                ("coalesce(avg(y) over (), 0)", "NUMBER(19,3)", "2022.666"),
+                (
+                    "avg(y) over (order by k rows between unbounded preceding and unbounded following)",
+                    "NUMBER(19,3)",
+                    "2022.666",
+                ),
+                (
+                    "avg(y) over (order by k desc)",
+                    "NUMBER(22,6)",
+                    "2023.000000",
+                ),
+            ],
+        );
+    }
+
+    #[test]
+    fn factorial_takes_a_number() {
+        check_typed(
+            "from (select cast(2.5 as decimal(2,1)) x, cast('2024-05-17' as date) d)",
+            &[
+                ("cast(factorial(x) as bigint)", "NUMBER(38,0)", "6"),
+                (
+                    "cast(factorial(extract(day from d)) as bigint)",
+                    "NUMBER(38,0)",
+                    "355687428096000",
+                ),
+            ],
+        );
+    }
+
+    /// `MEDIAN` of `NUMBER(p,s)` is `NUMBER(p+3,s+3)`, recorded on Snowflake
+    /// 2026-12-23.
+    #[test]
+    fn median_has_three_more_places() {
+        check_typed(
+            "from (select cast(2022 as decimal(4,0)) y union all select cast(2023 as decimal(4,0)))",
+            &[
+                ("median(y)", "NUMBER(7,3)", "2022.500"),
+                ("median(y) - 1", "NUMBER(8,3)", "2021.500"),
+                ("median(distinct y)", "NUMBER(7,3)", "2022.500"),
+            ],
+        );
+        check_typed(
+            "from (select cast(2022 as decimal(4,0)) y union all select cast(2023 as decimal(4,0))) limit 1",
+            &[("median(y) over ()", "NUMBER(7,3)", "2022.500")],
+        );
+    }
+
+    #[test]
+    fn a_number_converts_to_a_boolean() {
+        check_typed(
+            "from (select cast(2 as decimal(38,0)) i, cast(0.00 as decimal(10,2)) z, \
+             cast('2024-05-17' as date) d)",
+            &[
+                ("cast(i as boolean)", "BOOLEAN", "true"),
+                ("cast(z as boolean)", "BOOLEAN", "false"),
+                ("cast(extract(day from d) as boolean)", "BOOLEAN", "true"),
+            ],
+        );
+    }
+
+    /// A number beside a `FLOAT` is a `FLOAT`, recorded on Snowflake
+    /// 2026-12-23.
+    #[test]
+    fn a_number_beside_a_float_is_a_float() {
+        check_typed(
+            "from (select cast(1e30 as double) f, cast(2024 as decimal(4,0)) y)",
+            &[
+                ("coalesce(y, f)", "FLOAT", "2024.0"),
+                ("coalesce(f, y)", "FLOAT", "1e30"),
+                ("nvl(y, f)", "FLOAT", "2024.0"),
+                ("iff(false, y, f)", "FLOAT", "1e30"),
+                (
+                    "snowmock_case(case when true then y else f end)",
+                    "FLOAT",
+                    "2024.0",
+                ),
+                ("greatest(y, f)", "FLOAT", "1e30"),
+                ("least(y, f)", "FLOAT", "2024.0"),
+                ("y = f", "BOOLEAN", "false"),
+                ("y < f", "BOOLEAN", "true"),
+                ("y in (f)", "BOOLEAN", "false"),
+                ("y between 0 and f", "BOOLEAN", "true"),
+                (
+                    "snowmock_case(case y when f then 1 else 0 end)",
+                    "NUMBER(1,0)",
+                    "0",
+                ),
+                ("nullif(y, f) is null", "BOOLEAN", "false"),
+            ],
+        );
+        let engine = Engine::new(PartitionStore::in_memory());
+        for q in [
+            "select cast(1 as decimal(4,0)) in (select cast(1e30 as double))",
+            "select cast(1e30 as double) in (select cast(1 as decimal(4,0)))",
+            "select 1 from (select cast(1 as decimal(4,0)) y) a \
+             join (select cast(1e30 as double) f) b on a.y < b.f",
+        ] {
+            engine
+                .query(q, vec![], T0)
+                .unwrap_or_else(|e| panic!("{q}: {e:?}"));
+        }
+    }
+
+    /// A whole `NUMBER` cast to a timestamp counts seconds, as recorded on
+    /// Snowflake 2026-12-23; a date part was an integer, which the engine
+    /// converted right.
+    #[test]
+    fn a_whole_number_cast_to_a_timestamp_counts_seconds() {
+        let engine = Engine::new(PartitionStore::in_memory());
+        for (from, x) in [
+            ("from (select cast(3 as decimal(2,0)) x)", "x"),
+            (
+                "from (select cast('2024-05-03' as date) d)",
+                "extract(day from d)",
+            ),
+            (
+                "from (select extract(day from cast('2024-05-03' as date)) x union all select 3)",
+                "x",
+            ),
+        ] {
+            let expr = format!("extract(epoch_second from cast({x} as timestamp))");
+            let got = typed(&engine, from, &[&expr]);
+            assert_eq!(got[0].1, "3", "{expr} {from}");
+            // `::TIMESTAMP_LTZ` as the rewrite gives it to the engine.
+            let ltz = format!(
+                "extract(epoch_second from \
+                 snowmock_timestamp_scale(snowmock_to_ltz({x}), 9, true))"
+            );
+            let got = typed(&engine, from, &[&ltz]);
+            assert_eq!(got[0].1, "3", "{ltz} {from}");
+        }
+    }
+
+    /// Snowflake rejects `TRY_CAST` of a number (recorded 2026-12-23), so it
+    /// does what it did up to v0.13.1: the number counts nanoseconds, and one
+    /// too large is NULL.
+    #[test]
+    fn try_cast_of_a_number_to_a_timestamp_counts_nanoseconds() {
+        let engine = Engine::new(PartitionStore::in_memory());
+        let huge = "cast('99999999999999999999' as decimal(38,0))";
+        for (x, epoch) in [("cast(5 as decimal(5,0))", "0"), ("5", "0"), (huge, "NULL")] {
+            for cast in [
+                format!("try_cast({x} as timestamp)"),
+                format!("snowmock_timestamp_scale(snowmock_try_to_ltz({x}), 9, true)"),
+            ] {
+                let expr = format!("extract(epoch_second from {cast})");
+                let got = typed(&engine, "", &[&expr]);
+                assert_eq!(got[0].1, epoch, "{expr}");
+            }
+        }
+    }
+
+    /// The doubles `expr` gives over the set operation `source`, sorted.
+    fn doubles(engine: &Engine, source: &str, expr: &str) -> Vec<String> {
+        let q =
+            format!("with u as ({source}) select cast(cast({expr} as double) as varchar) from u");
+        let res = engine
+            .query(&q, vec![], T0)
+            .unwrap_or_else(|e| panic!("{q}: {e:?}"));
+        res.rows
+            .iter()
+            .map(|row| match &row[0] {
+                Value::Text(s) => s.clone(),
+                Value::Null => "NULL".to_string(),
+                other => panic!("{q}: {other:?}"),
+            })
+            .collect()
+    }
+
+    /// What is computed above a set operation of a `FLOAT` and a `NUMBER`
+    /// column must not round its operand.
+    #[test]
+    fn arithmetic_over_a_set_of_floats_and_numbers_keeps_fractions() {
+        const F: &str = "select cast(0.25 as double) x union all select cast(2.5 as double)";
+        const N: &str =
+            "select cast(1.5 as decimal(10,2)) x union all select cast(2.5 as decimal(10,2))";
+        let engine = Engine::new(PartitionStore::in_memory());
+        let union = format!("{F} union all {N}");
+        let reversed = format!("{N} union all {F}");
+        let with_null = format!("{union} union all select null");
+        let with_zero = format!("{union} union all select 0");
+        let intersect = format!("select * from ({F}) intersect select * from ({N})");
+        let except = format!("select * from ({F}) except select * from ({N})");
+        let cases: &[(&str, &str, &[&str])] = &[
+            (&union, "x + 1", &["1.25", "2.5", "3.5", "3.5"]),
+            (&union, "x - 1", &["-0.75", "0.5", "1.5", "1.5"]),
+            (&union, "x * x", &["0.0625", "2.25", "6.25", "6.25"]),
+            (&union, "x / 2", &["0.125", "0.75", "1.25", "1.25"]),
+            (&union, "x % 2", &["0.25", "0.5", "0.5", "1.5"]),
+            (&reversed, "x / 2", &["0.125", "0.75", "1.25", "1.25"]),
+            (&with_null, "x + 1", &["1.25", "2.5", "3.5", "3.5", "NULL"]),
+            (&with_zero, "x + 1", &["1.0", "1.25", "2.5", "3.5", "3.5"]),
+            (&intersect, "x / 2", &["1.25"]),
+            (&except, "x / 2", &["0.125"]),
+        ];
+        for (source, expr, expected) in cases {
+            let mut got = doubles(&engine, source, expr);
+            got.sort();
+            // Sorted here: the engine can't order by a computed column.
+            assert_eq!(got, *expected, "{expr} over {source}");
+        }
+        for (expr, expected) in [
+            ("max(x) + 1", "3.5"),
+            ("sum(x * 2)", "13.5"),
+            ("sum(x - 1)", "2.75"),
+            ("sum(x) * 2", "13.5"),
+            ("avg(x) * 4", "6.75"),
+            ("median(x) * 2", "4.0"),
+        ] {
+            let got = doubles(&engine, &union, expr);
+            assert_eq!(got, [expected], "{expr}");
+        }
+        let res = engine
+            .query(
+                &format!("select x from ({union}) where x / 2 = 0.125"),
+                vec![],
+                T0,
+            )
+            .unwrap();
+        assert_eq!(res.rows.len(), 1);
+    }
+
+    /// `MEDIAN` reads every value, or fails as Snowflake does (recorded
+    /// 2026-12-23).
+    #[test]
+    fn median_drops_no_value() {
+        let from = |ty: &str, values: &[&str]| {
+            let rows: Vec<String> = values
+                .iter()
+                .map(|v| format!("select cast('{v}' as {ty}) x"))
+                .collect();
+            format!("from ({})", rows.join(" union all "))
+        };
+        let engine = Engine::new(PartitionStore::in_memory());
+        let nines = "10000000000000000000000000000000000";
+        let thirty = "30000000000000000000000000000000000";
+        for (ty, values, expected) in [
+            ("decimal(38,0)", &["1", "2"][..], "1.500"),
+            (
+                "decimal(38,0)",
+                &[nines, thirty],
+                "20000000000000000000000000000000000.000",
+            ),
+            (
+                "decimal(36,34)",
+                &["1", "2"],
+                "1.5000000000000000000000000000000000000",
+            ),
+        ] {
+            let got = typed(&engine, &from(ty, values), &["median(x)"]);
+            assert_eq!(got[0].1, expected, "{ty} {values:?}");
+        }
+        let big = [
+            "1",
+            "2",
+            "5000000000000000.5",
+            "6000000000000000.5",
+            "7000000000000000.5",
+        ];
+        for (ty, values, code) in [
+            ("decimal(38,20)", &big[..], "100046"),
+            ("decimal(36,35)", &["1", "2"], "100046"),
+            ("decimal(38,37)", &["1", "2", "3"], "001814"),
+        ] {
+            let q = format!("select median(x) {}", from(ty, values));
+            let err = engine.query(&q, vec![], T0).unwrap_err();
+            assert_eq!(err.code, code, "{q}: {err:?}");
         }
     }
 

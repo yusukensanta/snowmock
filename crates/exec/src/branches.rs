@@ -17,6 +17,7 @@
 
 use std::sync::Arc;
 
+use crate::coerce;
 use arrow::datatypes::{DataType, Field, FieldRef};
 use datafusion::common::{DFSchema, ScalarValue, internal_err};
 use datafusion::error::Result;
@@ -103,6 +104,16 @@ fn number_type(branches: &[Expr], schema: &DFSchema) -> Result<Option<Fixed>> {
     Ok(result)
 }
 
+/// `FLOAT` when `branches` are numbers, some of them fixed-point and some
+/// floating-point (recorded on Snowflake 2026-12-23).
+fn float_type(branches: &[Expr], schema: &DFSchema) -> Result<Option<DataType>> {
+    let types = branches
+        .iter()
+        .map(|b| b.get_type(schema))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(coerce::float_meets_number(&types).then_some(DataType::Float64))
+}
+
 /// `case` with its number branches cast to `ty`.
 fn cast_branches(case: Case, ty: &DataType) -> Case {
     let to = |e: Box<Expr>| Box::new(cast(*e, ty.clone()));
@@ -129,11 +140,12 @@ impl ExprPlanner for Planner {
                 let number = number_type(&branches, schema)?;
                 let [case] = <[Expr; 1]>::try_from(expr.args)
                     .map_err(|_| datafusion::error::DataFusionError::Internal(CASE.into()))?;
-                let case = match (number, case) {
-                    (Some((p, s)), Expr::Case(c)) => {
-                        let ty = DataType::Decimal128(p, i8::try_from(s).unwrap_or(0));
-                        Expr::Case(cast_branches(c, &ty))
-                    }
+                let ty = match number {
+                    Some((p, s)) => Some(DataType::Decimal128(p, i8::try_from(s).unwrap_or(0))),
+                    None => float_type(&branches, schema)?,
+                };
+                let case = match (ty, case) {
+                    (Some(ty), Expr::Case(c)) => Expr::Case(cast_branches(c, &ty)),
                     (_, case) => case,
                 };
                 return Ok(PlannerResult::Planned(match width {
@@ -143,6 +155,16 @@ impl ExprPlanner for Planner {
             }
             ("coalesce" | "nvl", [_, ..]) => 0,
             ("nvl2", [_, _, ..]) => 1,
+            // Compared and returned as `FLOAT`s when one of them is one.
+            ("greatest" | "least" | "nullif", _) => {
+                let mut expr = expr;
+                if let Some(ty) = float_type(&expr.args, schema)? {
+                    for a in &mut expr.args {
+                        *a = cast(a.clone(), ty.clone());
+                    }
+                }
+                return Ok(PlannerResult::Original(expr));
+            }
             _ => return Ok(PlannerResult::Original(expr)),
         };
         let mut args = expr.args;
@@ -158,8 +180,11 @@ impl ExprPlanner for Planner {
             }
             any
         };
-        if let Some((p, s)) = number_type(&args[skip..], schema)? {
-            let ty = DataType::Decimal128(p, i8::try_from(s).unwrap_or(0));
+        let ty = match number_type(&args[skip..], schema)? {
+            Some((p, s)) => Some(DataType::Decimal128(p, i8::try_from(s).unwrap_or(0))),
+            None => float_type(&args[skip..], schema)?,
+        };
+        if let Some(ty) = ty {
             for a in &mut args[skip..] {
                 *a = cast(a.clone(), ty.clone());
             }

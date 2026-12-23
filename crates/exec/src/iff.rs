@@ -48,6 +48,7 @@ use datafusion::logical_expr::{
 use snowmock_core::SfError;
 
 use crate::arith::{Fixed, MAX_PRECISION, Operand, operand};
+use crate::coerce;
 use crate::widths::{self, Rule, Width};
 use crate::{literal, sized};
 
@@ -182,7 +183,9 @@ impl ExprPlanner for Planner {
             &[Width::of_expr(&a, schema)?, Width::of_expr(&b, schema)?],
             Rule::Conditional,
         );
+        let floats = coerce::float_meets_number(&[a.get_type(schema)?, b.get_type(schema)?]);
         let (a, b) = match result {
+            _ if floats => (cast(a, DataType::Float64), cast(b, DataType::Float64)),
             Typing::Number((p, s)) => {
                 let ty = DataType::Decimal128(p, i8::try_from(s).unwrap_or(0));
                 (cast(a, ty.clone()), cast(b, ty))

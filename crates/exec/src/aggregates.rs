@@ -11,6 +11,7 @@
 //!   `NUMBER(38,0)` gives `NUMBER(38,6)`. Only those two shapes were
 //!   recorded; the rest is the rule that fits them.
 //!
+//! An average has this type from planning on ([`crate::average`]).
 //! [`retype`] rewrites each such aggregate after planning. `SUM` takes its
 //! argument cast two digits wider, so the engine's own rule gives the
 //! Snowflake precision. `AVG` becomes a sum (cast to 38 digits at the
@@ -55,7 +56,7 @@ enum Kind {
 /// The precision and scale of a fixed-point operand, and the digits the
 /// engine needs to hold it (an integer is `NUMBER(38,0)` to Snowflake, but
 /// no more than 20 digits in the engine).
-fn operand(t: &DataType) -> Option<(u8, i8, u8)> {
+pub(crate) fn operand(t: &DataType) -> Option<(u8, i8, u8)> {
     match t {
         DataType::Decimal128(p, s) if *s >= 0 => Some((*p, *s, *p)),
         DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64 => {
@@ -69,7 +70,7 @@ fn operand(t: &DataType) -> Option<(u8, i8, u8)> {
 }
 
 /// Snowflake's `AVG` type for an operand `NUMBER(p,s)`.
-fn avg_type(p: u8, s: i8) -> (u8, i8) {
+pub(crate) fn avg_type(p: u8, s: i8) -> (u8, i8) {
     let scale = max(s, min(s + 6, 12));
     let digits = min(MAX_PRECISION, p.saturating_add(18));
     (max(digits, u8::try_from(scale).unwrap_or(0)), scale)
