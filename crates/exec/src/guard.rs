@@ -263,7 +263,8 @@ fn early(condition: &Expr, schema: &DFSchema) -> Result<Option<Expr>> {
     Ok(copy.fits(&early).then_some(early))
 }
 
-fn never_fails(expr: &Expr, schema: &DFSchema) -> bool {
+/// Whether `expr` has a result for every row, but for those at the end of a type's range.
+pub(crate) fn never_fails(expr: &Expr, schema: &DFSchema) -> bool {
     class_of(expr, schema).is_some_and(|(class, _)| class < Class::Number)
 }
 

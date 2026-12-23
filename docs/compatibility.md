@@ -57,6 +57,7 @@ How far each Snowflake command and function is supported is tracked in `registry
 - A correlated `COUNT` of no rows can be `NULL` instead of 0, or 0 instead of `NULL`, when its `HAVING` reads only an uncorrelated subquery or only the outer row ([casts](internals/casts.md), #339). Versions up to v0.14.4 also gave `NULL` for a constant `HAVING`, and returned wrong rows when a correlated subquery compared the outer row with same-named columns of two joined tables (#338). The latter remains in a scalar subquery with a `GROUP BY` over a column that its filter converts (#346).
 - A correlated scalar `MAX`, `MIN` or `SUM` ignores a `HAVING` that is true for no rows, such as `HAVING COUNT(*) = 0` ([casts](internals/casts.md), #345).
 - Versions up to v0.14.8 lost an `ON` condition with `=` when one side reads several tables that are joined to each other, as in `a JOIN (c JOIN m ON c.id = m.id) ON a.id = COALESCE(c.id, m.id)`, and returned every combination of rows. With both `=` and `IS NOT DISTINCT FROM` in the inner joins of a statement, one could be evaluated as the other ([joins](internals/joins.md), #361).
+- A conversion of one table's column in an `ON` can fail on a row that another join excludes, and sometimes when the other side is empty, where Snowflake returns the result (recorded 2026-12-24; [joins](internals/joins.md), #361).
 
 ### Time and time zones
 
