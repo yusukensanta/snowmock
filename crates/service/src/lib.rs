@@ -1576,6 +1576,115 @@ mod tests {
         }
     }
 
+    /// The engine evaluates a part in brackets only on the rows that the first condition
+    /// leaves open, if they are few. Without the brackets, the second condition of the part
+    /// would run on all rows, as the first is NULL for some.
+    #[test]
+    fn conditions_in_brackets_stay_together() {
+        let svc = seeded();
+        let token = login(&svc).session_token;
+        run(
+            &svc,
+            &token,
+            "create table p (id int, kind varchar, val varchar, n int)",
+        );
+        let mut rows: Vec<_> = (1..=16)
+            .map(|i| format!("({i}, 'text', 'word {i}', {i})"))
+            .collect();
+        rows.push("(17, 'num', '5', null), (18, 'num', null, 3), (19, 'num', '70', 4)".into());
+        run(
+            &svc,
+            &token,
+            &format!("insert into p values {}", rows.join(", ")),
+        );
+        // What each is true for, of the last three rows.
+        let cases = [
+            ("or", "val::int not between 1 and 10", [0, 0, 1]),
+            ("or", "n not between 0 and val::int", [0, 0, 0]),
+            ("or", "(n > 3 or val::int > 10)", [0, 0, 1]),
+            ("or", "(val::int = 5 or val::int = 6)", [1, 0, 0]),
+            ("and", "val::int between 1 and 10", [1, 0, 0]),
+            ("and", "(n < 5 and val::int > 10)", [0, 0, 1]),
+            ("and", "(val::int <> 5 and val::int <> 6)", [0, 0, 1]),
+        ];
+        for (op, part, last) in cases {
+            // Long ones take seconds in a debug build.
+            for (count, places) in [(2, 7), (3, 7), (500, 2)] {
+                let (first, other, text) = match op {
+                    "or" => ("kind = 'text'", "id = -", 1),
+                    _ => ("kind <> 'text'", "id <> -", 0),
+                };
+                let more: Vec<_> = (2..count).map(|i| format!(" {op} {other}{i}")).collect();
+                let c = format!("{first} {op} {part}{}", more.concat());
+                let expected = [vec![text; 16], last.to_vec()].concat();
+                let numbers = |numbers: &[i64]| {
+                    let row = |n: &i64| vec![Value::Text(n.to_string())];
+                    numbers.iter().map(row).collect::<Vec<_>>()
+                };
+                let trues = expected.iter().sum::<i64>();
+                let where_true: Vec<_> = (1..)
+                    .zip(&expected)
+                    .filter(|(_, k)| **k == 1)
+                    .map(|(id, _)| id)
+                    .collect();
+                let mut sizes = vec![19 - trues, trues];
+                sizes.retain(|n| *n > 0);
+                sizes.sort_unstable();
+                // The first row with each result.
+                let mut firsts: Vec<_> = [0, 1]
+                    .iter()
+                    .filter_map(|k| (1..).zip(&expected).find(|(_, e)| *e == k))
+                    .map(|(id, _)| id)
+                    .collect();
+                firsts.sort_unstable();
+                for (sql, expected) in [
+                    (
+                        format!(
+                            "select case ({c}) when true then '1' else '0' end from p order by id"
+                        ),
+                        expected.clone(),
+                    ),
+                    (
+                        format!("select iff({c}, '1', '0') from p order by id"),
+                        expected.clone(),
+                    ),
+                    (
+                        format!("select case when {c} then '1' else '0' end from p order by id"),
+                        expected.clone(),
+                    ),
+                    (
+                        format!("select sum(iff({c}, 1, 0))::varchar from p"),
+                        vec![trues],
+                    ),
+                    (
+                        format!(
+                            "select count(*)::varchar from p group by iff({c}, 1, 0) order by count(*)"
+                        ),
+                        sizes,
+                    ),
+                    (
+                        format!(
+                            "select id::varchar from p qualify row_number() over \
+                             (partition by iff({c}, 1, 0) order by id) = 1 order by id"
+                        ),
+                        firsts,
+                    ),
+                    (
+                        format!("select id::varchar from p where iff({c}, 1, 0) = 1 order by id"),
+                        where_true,
+                    ),
+                ]
+                .into_iter()
+                .take(places)
+                {
+                    let sql_start: String = sql.chars().take(200).collect();
+                    let out = run(&svc, &token, &sql);
+                    assert_eq!(out.rows, numbers(&expected), "{count}: {sql_start}");
+                }
+            }
+        }
+    }
+
     /// A list of keys begins with a bracket, and so does a long condition once it is grouped.
     #[test]
     fn long_conditions_can_be_keys_of_grouping_sets() {

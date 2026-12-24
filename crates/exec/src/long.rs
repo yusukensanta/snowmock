@@ -14,7 +14,7 @@ use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::error::Result;
 use datafusion::logical_expr::simplify::SimplifyContext;
 use datafusion::logical_expr::utils::split_binary_owned;
-use datafusion::logical_expr::{BinaryExpr, Expr, LogicalPlan, Operator, binary_expr};
+use datafusion::logical_expr::{Expr, LogicalPlan, Operator, binary_expr};
 use datafusion::optimizer::optimizer::ApplyOrder;
 use datafusion::optimizer::simplify_expressions::ExprSimplifier;
 use datafusion::optimizer::{OptimizerConfig, OptimizerRule};
@@ -62,8 +62,8 @@ fn is_balanced(expr: &Expr, op: Operator, count: usize) -> bool {
 /// `node`, a filter, join or table scan, with its long conditions [`balanced`] again: the
 /// engine's rules split and join them. The engine tells by the form of a condition that a
 /// scan already has it, and gives it a long one again, so this drops the repeated ones. Not
-/// of other nodes, as an expression in a select list can be named after its text. Without
-/// the nodes below it.
+/// of other nodes, as an expression in a select list can be named after its text, nor inside
+/// other expressions, which have their order from [`KeepOrder`]. Without the nodes below it.
 pub(crate) fn balance(node: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
     if !drops_rows(&node) {
         return Ok(Transformed::no(node));
@@ -78,7 +78,7 @@ pub(crate) fn balance(node: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
                 let joined = balanced(split_binary_owned(e, op), op).unwrap_or_default();
                 Ok(Transformed::yes(joined))
             }
-            _ => Ok(Transformed::no(e)),
+            _ => Ok(Transformed::new(e, false, TreeNodeRecursion::Jump)),
         })
     })?;
     if node.transformed
@@ -90,91 +90,73 @@ pub(crate) fn balance(node: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
     Ok(node)
 }
 
-/// `node` with its conditions that can fail evaluated where those before them decide less
-/// than a whole batch, as if nothing had been grouped.
+/// The conditions of `expr` that `snowmock-sql` has joined by `op` in halves, as many as its
+/// form allows. A part of a chain that the statement has in brackets is one condition, as is
+/// what the engine writes for `NOT BETWEEN`: the engine evaluates it apart. Not where its
+/// halves fit the form of a longer chain: that is at one place, or if most are such parts.
+fn grouped(expr: &Expr, op: Operator) -> usize {
+    match expr {
+        Expr::BinaryExpr(b) if b.op == op => {
+            // Looks at the right side first: in what is joined one by one that is enough.
+            match grouped(&b.right, op) {
+                1 => 2 + usize::from(joins(&b.left, op)),
+                right => match grouped(&b.left, op) {
+                    left if left > right => 2 * right + 1,
+                    left => 2 * left,
+                },
+            }
+        }
+        _ => 1,
+    }
+}
+
+fn joins(expr: &Expr, op: Operator) -> bool {
+    matches!(expr, Expr::BinaryExpr(b) if b.op == op)
+}
+
+/// The conditions that `op` joins one by one in `expr`.
+fn one_by_one(mut expr: &Expr, op: Operator) -> usize {
+    let mut count = 1;
+    while let Expr::BinaryExpr(b) = expr
+        && b.op == op
+    {
+        count += 1;
+        expr = &b.left;
+    }
+    count
+}
+
+/// The `count` conditions that [`halves`] has joined to `expr`.
+fn split(expr: Expr, op: Operator, count: usize, conditions: &mut Vec<Expr>) {
+    match expr {
+        Expr::BinaryExpr(b) if count > 1 && b.op == op => {
+            split(*b.left, op, count.div_ceil(2), conditions);
+            split(*b.right, op, count / 2, conditions);
+        }
+        _ => conditions.push(expr),
+    }
+}
+
+/// Gives long chains that are grouped in halves the order of evaluation that they had before,
+/// and drops their repeated conditions. Runs before the engine simplifies them, as they have
+/// the form then that `snowmock-sql` gave them. Others stay as they are.
 ///
-/// The engine evaluates the right side of an `AND` or `OR` only if the left side leaves
-/// something to decide. In `s = 'x' OR … OR s <> 'x' OR s::int > 5` that keeps the
-/// conversion from reading `x`, but not if it is in a half of its own. So a condition that
-/// can fail gets all that come before it on its left. Those of a filter are guarded for
-/// each row ([`crate::guard`]), except inside other expressions.
-pub(crate) fn keep_order(node: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
-    let mut any = false;
-    node.apply_expressions(|e| {
-        any = any || e.exists(|e| Ok(is_grouped(e)))?;
-        Ok(TreeNodeRecursion::Continue)
-    })?;
-    if !any {
-        return Ok(Transformed::no(node));
-    }
-    let schema = input_schema(&node)?;
-    let filters = drops_rows(&node);
-    map_named(node, |e| {
-        if filters {
-            in_conditions(e, &mut |e| in_order(e, &schema, IN_ORDER))
-        } else {
-            in_order(e, &schema, IN_ORDER)
-        }
-    })
-}
-
-/// `f` over the conditions that `expr` joins with `AND` and `OR`.
-fn in_conditions(
-    expr: Expr,
-    f: &mut impl FnMut(Expr) -> Result<Transformed<Expr>>,
-) -> Result<Transformed<Expr>> {
-    match &expr {
-        Expr::BinaryExpr(b) if matches!(b.op, Operator::And | Operator::Or) => {
-            expr.map_children(|e| in_conditions(e, f))
-        }
-        _ => f(expr),
-    }
-}
-
-/// [`keep_order`] of an expression. Each condition that can fail adds a level or two to those
-/// around it, and `left` says how many more there may be. Chains with more stay as they are.
-fn in_order(expr: Expr, schema: &DFSchema, left: usize) -> Result<Transformed<Expr>> {
-    let Expr::BinaryExpr(b) = &expr else {
-        return expr.map_children(|e| in_order(e, schema, left));
-    };
-    let op = b.op;
-    if !is_grouped(&expr) {
-        return expr.map_children(|e| in_order(e, schema, left));
-    }
-    let conditions = split_binary_owned(expr.clone(), op);
-    let fail: Vec<bool> = conditions.iter().map(|e| can_fail(e, schema)).collect();
-    let count = fail.iter().filter(|fails| **fails).count();
-    if count == 0 || count > left {
-        return Ok(Transformed::no(expr));
-    }
-    let left = left - count;
-    let mut before = None;
-    let mut others = Vec::new();
-    for (condition, fails) in conditions.into_iter().zip(fail) {
-        if fails {
-            let condition = in_order(condition, schema, left)?.data;
-            before = join(before, balanced(std::mem::take(&mut others), op), op);
-            before = join(before, Some(condition), op);
-        } else {
-            others.push(condition);
-        }
-    }
-    let ordered = join(before, balanced(others, op), op);
-    Ok(Transformed::yes(ordered.unwrap_or(expr)))
-}
-
-/// Drops the repeated conditions of long chains, before the engine simplifies them.
+/// The engine evaluates the right side of an `AND` or `OR` on the rows that the left side
+/// leaves open if they are few, and else on all. In `s = 'x' OR … OR s <> 'x' OR s::int > 5`
+/// that keeps the conversion from reading `x`, but not if it is in a half of its own. So a
+/// condition that can fail gets all that come before it on its left. Those of a filter are
+/// guarded for each row ([`crate::guard`]), except inside other expressions.
 ///
-/// The engine does that too, but only looks for a condition in what is joined to it on one
-/// side, so in a chain that is grouped in halves it misses most. That matters outside a
-/// filter: with `s::int = 7 OR n = 1 OR s::int = 7`, the second conversion can read rows that
-/// an earlier condition decided, as the engine evaluates all rows once `n = 1` is NULL.
+/// The engine drops repeated conditions too, but only looks for one in what is joined to it on
+/// one side, so in halves it misses most. With `s::int = 7 OR n = 1 OR s::int = 7`, the second
+/// conversion can read rows that an earlier condition decided, as the engine evaluates all
+/// rows once `n = 1` is NULL.
 #[derive(Debug)]
-pub(crate) struct DropRepeated;
+pub(crate) struct KeepOrder;
 
-impl OptimizerRule for DropRepeated {
+impl OptimizerRule for KeepOrder {
     fn name(&self) -> &'static str {
-        "snowmock_drop_repeated"
+        "snowmock_keep_order"
     }
 
     fn apply_order(&self) -> Option<ApplyOrder> {
@@ -194,15 +176,20 @@ impl OptimizerRule for DropRepeated {
         if !any {
             return Ok(Transformed::no(plan));
         }
+        let schema = Arc::new(input_schema(&plan)?);
         let info = SimplifyContext::builder()
-            .with_schema(Arc::new(input_schema(&plan)?))
+            .with_schema(Arc::clone(&schema))
             .with_config_options(config.options())
             .with_query_execution_start_time(config.query_execution_start_time())
             .build();
-        let simplifier = ExprSimplifier::new(info);
+        let order = Order {
+            schema,
+            simplifier: ExprSimplifier::new(info),
+        };
+        let guarded = drops_rows(&plan);
         map_named(plan, |e| {
             if is_long_grouped(&e)? {
-                without_repeated(e, &simplifier)
+                order.keep(e, 0, guarded, &mut 0)
             } else {
                 Ok(Transformed::no(e))
             }
@@ -227,32 +214,120 @@ fn is_condition_of(expr: &Expr) -> bool {
     matches!(expr, Expr::BinaryExpr(b) if matches!(b.op, Operator::And | Operator::Or))
 }
 
-/// `expr` without the repeated conditions of its chains that are grouped in halves. Of each
-/// the first stays, as in the engine, and those that are volatile all do. Each condition is
-/// simplified first, as those that the engine compares are.
-fn without_repeated(expr: Expr, simplifier: &ExprSimplifier) -> Result<Transformed<Expr>> {
-    if !is_grouped(&expr) {
-        return expr.map_children(|e| without_repeated(e, simplifier));
+struct Order {
+    schema: Arc<DFSchema>,
+    simplifier: ExprSimplifier,
+}
+
+impl Order {
+    /// [`KeepOrder`] for `expr`, which is inside `around` `AND`s and `OR`s. If it is
+    /// `guarded`, a filter guards its conditions. Each that can fail adds a level or two to
+    /// those around it, and `levels` becomes the most there are inside each other.
+    fn keep(
+        &self,
+        expr: Expr,
+        around: usize,
+        guarded: bool,
+        levels: &mut usize,
+    ) -> Result<Transformed<Expr>> {
+        self.keep_from(expr, 4, around, guarded, levels)
     }
-    let Expr::BinaryExpr(BinaryExpr { op, .. }) = expr else {
-        return Ok(Transformed::no(expr));
-    };
-    let mut known = HashSet::new();
-    let mut kept = Vec::new();
-    let mut dropped = false;
-    for condition in split_binary_owned(expr, op) {
-        let mut condition = without_repeated(condition, simplifier)?.data;
-        if !is_condition_of(&condition) {
-            condition = simplifier.simplify(condition)?;
+
+    /// [`Self::keep`] for chains of at least `least` conditions.
+    fn keep_from(
+        &self,
+        expr: Expr,
+        least: usize,
+        around: usize,
+        guarded: bool,
+        levels: &mut usize,
+    ) -> Result<Transformed<Expr>> {
+        let op = match &expr {
+            Expr::BinaryExpr(b) if is_condition_of(&expr) => b.op,
+            _ => return expr.map_children(|e| self.keep(e, around, false, levels)),
+        };
+        // As `snowmock-sql` decides it. Up to three are joined one by one in any case.
+        let count = grouped(&expr, op);
+        if count < least || around + count < LONG {
+            // Would be in halves, had it not been put in order before.
+            if around + one_by_one(&expr, op) >= LONG {
+                return Ok(Transformed::no(expr));
+            }
+            let Expr::BinaryExpr(mut binary) = expr else {
+                return Ok(Transformed::no(expr));
+            };
+            // The left side is mostly the rest of the same chain. With parts in brackets the
+            // form of its start can be that of a few conditions in halves.
+            let least = if joins(&binary.left, op) { 32 } else { 4 };
+            let left = self.keep_from(*binary.left, least, around + 1, guarded, levels)?;
+            let right = self.keep(*binary.right, around + 1, guarded, levels)?;
+            let changed = left.transformed || right.transformed;
+            (binary.left, binary.right) = (Box::new(left.data), Box::new(right.data));
+            return Ok(Transformed::new_transformed(
+                Expr::BinaryExpr(binary),
+                changed,
+            ));
         }
-        if condition.is_volatile() || known.insert(comparable(condition.clone())?) {
-            kept.push(condition);
+        let mut conditions = Vec::with_capacity(count);
+        split(expr, op, count, &mut conditions);
+        let around = around + count.next_power_of_two().ilog2() as usize;
+
+        let mut changed = false;
+        let mut inside = 0;
+        let mut known = HashSet::new();
+        let mut kept = Vec::with_capacity(count);
+        for condition in conditions {
+            let mut condition = self.keep(condition, around, guarded, &mut inside)?;
+            if !is_condition_of(&condition.data) {
+                // As those that the engine compares are.
+                condition.data = self.simplifier.simplify(condition.data)?;
+            }
+            changed |= condition.transformed;
+            let condition = condition.data;
+            if condition.is_volatile() || known.insert(comparable(condition.clone())?) {
+                // The engine also finds a condition in a part in brackets.
+                if joins(&condition, op) {
+                    for one in split_binary_owned(condition.clone(), op) {
+                        known.insert(comparable(one)?);
+                    }
+                }
+                kept.push(condition);
+            } else {
+                changed = true;
+            }
+        }
+
+        let can_fail = |e: &Expr| !guarded && can_fail(e, &self.schema);
+        let fail: Vec<bool> = kept.iter().map(can_fail).collect();
+        let count = fail.iter().filter(|fails| **fails).count();
+        let ordered = if count == 0 || inside + count > IN_ORDER {
+            balanced(kept, op)
         } else {
-            dropped = true;
+            inside += count;
+            changed = true;
+            in_order(kept.into_iter().zip(fail), op)
+        };
+        *levels = inside.max(*levels);
+        Ok(Transformed::new_transformed(
+            ordered.unwrap_or_default(),
+            changed,
+        ))
+    }
+}
+
+/// `conditions` joined by `op`, each that can fail with all that come before it on its left.
+fn in_order(conditions: impl Iterator<Item = (Expr, bool)>, op: Operator) -> Option<Expr> {
+    let mut before = None;
+    let mut others = Vec::new();
+    for (condition, fails) in conditions {
+        if fails {
+            before = join(before, balanced(std::mem::take(&mut others), op), op);
+            before = join(before, Some(condition), op);
+        } else {
+            others.push(condition);
         }
     }
-    let joined = balanced(kept, op).unwrap_or_default();
-    Ok(Transformed::new_transformed(joined, dropped))
+    join(before, balanced(others, op), op)
 }
 
 /// What two conditions have in common if they are the same to the engine: it doesn't look at
@@ -362,6 +437,44 @@ mod tests {
         on_deep_stack(order_conditions).unwrap();
     }
 
+    fn keep_order(plan: LogicalPlan) -> Transformed<LogicalPlan> {
+        let context = datafusion::optimizer::OptimizerContext::new();
+        KeepOrder.rewrite(plan, &context).unwrap()
+    }
+
+    #[test]
+    fn a_part_in_brackets_is_one_condition() {
+        on_deep_stack(|| {
+            for op in [Operator::Or, Operator::And] {
+                let part = |count| {
+                    conditions(count)
+                        .into_iter()
+                        .reduce(|a, b| binary_expr(a, op, b))
+                };
+                for (count, size) in [(4, 2), (7, 3), (500, 2), (500, 600), (512, 2)] {
+                    let mut others = 0;
+                    for at in 0..count {
+                        let mut all = conditions(i64::try_from(count).unwrap());
+                        all[at] = part(size).unwrap();
+                        let joined = balanced(all.clone(), op).unwrap();
+                        if grouped(&joined, op) != count {
+                            others += 1;
+                            continue;
+                        }
+                        let mut found = Vec::new();
+                        split(joined, op, count, &mut found);
+                        assert_eq!(found, all);
+                    }
+                    assert!(others <= 1, "{count} {size}: {others}");
+                    let chain = balanced(conditions(i64::try_from(count).unwrap()), op).unwrap();
+                    assert_eq!(grouped(&chain, op), count);
+                }
+                assert_eq!(grouped(&part(600).unwrap(), op), 3);
+            }
+        })
+        .unwrap();
+    }
+
     fn order_conditions() {
         let fails = |i: i64| (lit(100) / col("column1")).eq(lit(i));
         let select = |conditions: Vec<Expr>| {
@@ -373,7 +486,7 @@ mod tests {
         some.insert(300, fails(1));
         some.insert(700, fails(2));
         let select_some = select(some.clone());
-        let ordered = keep_order(select_some.clone()).unwrap();
+        let ordered = keep_order(select_some.clone());
         assert!(ordered.transformed);
         let item = ordered.data.expressions().remove(0).unalias();
         assert_eq!(split_binary_owned(item.clone(), Operator::Or), some);
@@ -393,23 +506,42 @@ mod tests {
         // The column keeps its name.
         assert_eq!(ordered.data.schema(), select_some.schema());
 
-        assert!(!keep_order(select(conditions(1000))).unwrap().transformed);
+        // Parts in brackets stay together, also when this runs again, and in shorter chains.
+        let part = balanced(vec![fails(3), fails(4), fails(5), fails(6)], Operator::Or).unwrap();
+        let parts: Vec<_> = (100..800)
+            .map(|i| match i % 7 {
+                0 => part.clone().or(fails(i)),
+                _ => fails(i),
+            })
+            .collect();
+        let one_by_one = |conditions: &[Expr]| conditions.iter().cloned().reduce(Expr::or).unwrap();
+        let ordered = keep_order(select([conditions(2), parts.clone()].concat()));
+        let item = ordered.data.expressions().remove(0).unalias();
+        let first = balanced(conditions(2), Operator::Or).unwrap();
+        let expected = one_by_one(&[vec![first], parts.clone()].concat());
+        assert_eq!(item, expected);
+        assert!(!keep_order(ordered.data).transformed);
+        let short = one_by_one(&parts[..490]);
+        let values = LogicalPlanBuilder::values(vec![vec![lit(1_i64)]]).unwrap();
+        let short = values.project([short]).unwrap().build().unwrap();
+        assert!(!keep_order(short).transformed);
+
+        assert!(!keep_order(select(conditions(1000))).transformed);
         let written = |count| (0..count).map(fails).collect::<Vec<_>>();
-        let most = keep_order(select(written(1000))).unwrap().data;
+        let most = keep_order(select(written(1000))).data;
         let item = most.expressions().remove(0).unalias();
         assert_eq!(depth(&item), 1000 + depth(&fails(0)) - 1);
-        let more = keep_order(select(written(1001))).unwrap();
+        let more = keep_order(select(written(1001)));
         assert!(!more.transformed);
     }
 
-    /// The conditions of an item of a select list after [`DropRepeated`].
+    /// The conditions of an item of a select list after [`KeepOrder`].
     fn unrepeated(conditions: Vec<Expr>, op: Operator) -> Vec<Expr> {
         let item = balanced(conditions, op).unwrap();
         let values = LogicalPlanBuilder::values(vec![vec![lit(1_i64)]]).unwrap();
         let select = values.project([item]).unwrap().build().unwrap();
         let schema = Arc::clone(select.schema());
-        let context = datafusion::optimizer::OptimizerContext::new();
-        let plan = DropRepeated.rewrite(select, &context).unwrap().data;
+        let plan = keep_order(select).data;
         // The column keeps its name.
         assert_eq!(plan.schema(), &schema);
         split_binary_owned(plan.expressions().remove(0).unalias(), op)
