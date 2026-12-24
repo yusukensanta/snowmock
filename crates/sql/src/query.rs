@@ -14,7 +14,7 @@
 //! a suffix the engine needs and [`column_name`] removes.
 
 use crate::ctes::Ctes;
-use crate::limits;
+use crate::limits::{self, Budget};
 use crate::placeholder::{Placeholder, Positions};
 use crate::source::{Source, computed_name};
 use std::collections::{BTreeMap, BTreeSet};
@@ -1037,6 +1037,7 @@ struct QualifyWildcards<'a> {
     columns: &'a ColumnsOf<'a>,
     /// The columns of each CTE, when its SELECT list names them all.
     ctes: Ctes<Option<Vec<String>>>,
+    budget: &'a Budget,
 }
 
 /// The column names of a table, given its full name, when the caller knows it.
@@ -1146,8 +1147,10 @@ impl QualifyWildcards<'_> {
         if !has_rename {
             return vec![item];
         }
-        self.expand(&item, scope, false)
-            .unwrap_or_else(|| vec![item])
+        match self.expand(&item, scope, false) {
+            Some(items) if self.budget.repeats(items.len()) => items,
+            _ => vec![item],
+        }
     }
 
     /// The columns of the subquery or CTE a wildcard reads, and the
@@ -1217,6 +1220,7 @@ impl QualifyWildcards<'_> {
                     .unwrap_or_default(),
             ),
         };
+        self.budget.reads(columns.len()).then_some(())?;
         let renames: Vec<(&Ident, &Ident)> = match &options.opt_rename {
             Some(RenameSelectItem::Single(r)) => vec![(&r.ident, &r.alias)],
             Some(RenameSelectItem::Multiple(rs)) => {
@@ -1251,10 +1255,8 @@ impl QualifyWildcards<'_> {
             || renames
                 .iter()
                 .any(|(old, _)| excluded.iter().any(|e| e.value == old.value))
+            || renames.iter().any(|(old, _)| !columns.contains(&old.value))
         {
-            return None;
-        }
-        if renames.iter().any(|(old, _)| !columns.contains(&old.value)) {
             return None;
         }
         Some(
@@ -1310,7 +1312,7 @@ impl QualifyWildcards<'_> {
                 *seen.entry(name).or_insert(0) += 1;
             }
         }
-        if seen.values().all(|&n| n == 1) {
+        if seen.values().all(|&n| n == 1) || !self.budget.repeats(items.len()) {
             return;
         }
         select.projection = number_repeats(items);
@@ -1601,8 +1603,6 @@ fn substitute_variables<T: VisitMut>(
 #[derive(Debug, Default)]
 struct WrittenOut {
     needed: bool,
-    /// How many queries deep the visitor is.
-    queries: usize,
     relations: usize,
     wildcards: usize,
 }
@@ -1615,25 +1615,12 @@ impl Visitor for WrittenOut {
         ControlFlow::Continue(())
     }
 
-    fn pre_visit_query(&mut self, _: &Query) -> ControlFlow<()> {
-        self.queries += 1;
-        ControlFlow::Continue(())
-    }
-
-    fn post_visit_query(&mut self, _: &Query) -> ControlFlow<()> {
-        self.queries -= 1;
-        ControlFlow::Continue(())
-    }
-
     fn pre_visit_select(&mut self, select: &Select) -> ControlFlow<()> {
-        let sources: usize = select.from.iter().map(|from| 1 + from.joins.len()).sum();
-        // One that repeats a name (`unnamed.rs`).
-        let several = self.queries > 1 && (sources > 1 || select.projection.len() > 1);
         for item in &select.projection {
             if let SelectItem::Wildcard(options) | SelectItem::QualifiedWildcard(_, options) = item
             {
                 self.wildcards += 1;
-                self.needed |= several || *options != WildcardAdditionalOptions::default();
+                self.needed |= *options != WildcardAdditionalOptions::default();
             }
         }
         self.needed |= select.from.iter().any(crate::using::merges);
@@ -1694,12 +1681,11 @@ impl SqlQuery {
         out
     }
 
-    /// About how many columns [`render_checked`](Self::render_checked) writes out for the
-    /// `USING` and `NATURAL` joins, the wildcards with options and those of a subquery or
-    /// CTE that can repeat a name, if no table has more than `widest`. Rather too many: as if
-    /// each wildcard read all tables.
-    #[must_use]
-    pub fn written_columns(&self, widest: usize) -> usize {
+    /// About how many columns the `USING` and `NATURAL` joins and the wildcards with
+    /// options take, here or in the engine, if no table has more than `widest`. Rather too
+    /// many: as if each wildcard read all tables. `WITH` queries can be wider than any
+    /// table, and other wildcards are written out too: a [`Budget`] counts all of that.
+    fn written_columns(&self, widest: usize) -> usize {
         let mut names = WrittenOut::default();
         let _ = Visit::visit(&self.query, &mut names);
         if names.needed {
@@ -1728,9 +1714,10 @@ impl SqlQuery {
         resolve: &dyn Fn(&ObjName) -> ObjName,
         columns: &ColumnsOf<'_>,
     ) -> String {
-        let mut query = self.rendered(resolve, columns);
         // Too many columns are an error only for `render_checked`.
-        let _ = crate::unnamed::hide_inner_names(&mut query, columns);
+        let budget = Budget::full();
+        let mut query = self.rendered(resolve, columns, &budget);
+        let _ = crate::unnamed::hide_inner_names(&mut query, columns, &budget);
         query.to_string()
     }
 
@@ -1746,15 +1733,54 @@ impl SqlQuery {
         resolve: &dyn Fn(&ObjName) -> ObjName,
         columns: &ColumnsOf<'_>,
     ) -> snowmock_core::SfResult<String> {
+        self.render_within(resolve, columns, &Budget::full())
+    }
+
+    /// [`render_checked`](Self::render_checked) for a statement that stays short: `None`,
+    /// before the memory is used, when it would be written out to many columns. No table
+    /// that it reads has more than `widest`.
+    ///
+    /// # Errors
+    /// Those of `render_checked`.
+    pub fn render_short(
+        &self,
+        resolve: &dyn Fn(&ObjName) -> ObjName,
+        columns: &ColumnsOf<'_>,
+        widest: usize,
+    ) -> snowmock_core::SfResult<Option<String>> {
+        let budget = Budget::short();
+        if !budget.fits(self.written_columns(widest)) {
+            return Ok(None);
+        }
+        let rendered = self.render_within(resolve, columns, &budget);
+        if budget.check().is_err() {
+            return Ok(None);
+        }
+        rendered.map(Some)
+    }
+
+    fn render_within(
+        &self,
+        resolve: &dyn Fn(&ObjName) -> ObjName,
+        columns: &ColumnsOf<'_>,
+        budget: &Budget,
+    ) -> snowmock_core::SfResult<String> {
         let mut merged = self.clone();
-        crate::using::rewrite(&mut merged.query, self, resolve, columns)?;
-        let mut query = merged.rendered(resolve, columns);
-        crate::unnamed::hide_inner_names(&mut query, columns)?;
+        crate::using::rewrite(&mut merged.query, self, resolve, columns, budget)?;
+        let mut query = merged.rendered(resolve, columns, budget);
+        budget.check()?;
+        crate::unnamed::hide_inner_names(&mut query, columns, budget)?;
         crate::ambiguous::check(&query, columns)?;
         Ok(query.to_string())
     }
 
-    fn rendered(&self, resolve: &dyn Fn(&ObjName) -> ObjName, columns: &ColumnsOf<'_>) -> Query {
+    /// When the columns are too many for `budget`, some wildcards stay as they are.
+    fn rendered(
+        &self,
+        resolve: &dyn Fn(&ObjName) -> ObjName,
+        columns: &ColumnsOf<'_>,
+        budget: &Budget,
+    ) -> Query {
         let mut query = self.query.clone();
         let _ = VisitMut::visit(
             &mut *query,
@@ -1763,6 +1789,7 @@ impl SqlQuery {
                 resolve,
                 columns,
                 ctes: Ctes::new(),
+                budget,
             },
         );
         let _ = sqlparser::ast::visit_relations_mut(&mut *query, |rel| {

@@ -17,6 +17,7 @@
 //! Long chains of `AND` or `OR` are common in generated SQL, so those are made shallow
 //! instead ([`balance`]). The engine then takes time in proportion to their length.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::ops::ControlFlow;
 
@@ -73,16 +74,26 @@ const COPIES: usize = 1_000_000;
 
 /// The most columns that the keys of full joins become, one for each table wherever a key
 /// is read. The engine needs a gigabyte to plan these.
-pub(crate) const MERGED: usize = 50_000;
+const MERGED: usize = 50_000;
 
 /// The most other columns that a statement with a `USING` or `NATURAL` join names once its
-/// wildcards and keys are written out. Also the most that the wildcards of any other
-/// statement do, where they are written out because they repeat a name (`unnamed.rs`).
-pub(crate) const WRITTEN: usize = 200_000;
+/// wildcards and keys are written out.
+const WRITTEN: usize = 200_000;
+
+/// The most columns that wildcards become where they repeat a name, those of a `WITH` query
+/// as often as it is read, since the engine plans it each time. Three such statements at once
+/// fit in 512 MB with 12,000 each, and not always with 24,000.
+const REPEATED: usize = 12_500;
 
 /// The most columns that the wildcards of subqueries and `WITH` queries read, looked at to
 /// find those repeats: `WITH` queries that read the one before them twice double them.
-pub(crate) const READ: usize = 1_000_000;
+const READ: usize = 1_000_000;
+
+/// The most columns that a short statement is written out to.
+const SHORT_WRITTEN: usize = 500;
+
+/// The most that are looked at for it: only names, so this can be more.
+const SHORT_READ: usize = 20_000;
 
 /// The conditions from which a chain is balanced, with those of the chains around it.
 /// Shorter ones stay as they are written.
@@ -184,6 +195,131 @@ fn words(sql: &str) -> Option<usize> {
     Some(tokens.iter().filter(counts).count())
 }
 
+/// Counts the columns that a query is written out to, over all the passes that do so
+/// (`using.rs`, `QualifyWildcards` in `query.rs` and `unnamed.rs`). Each of them counts
+/// before it copies, so that nobody has to estimate it, and stops when it is too much.
+#[derive(Debug)]
+pub(crate) struct Budget {
+    /// The most of each.
+    most: Columns,
+    used: Cell<Columns>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Columns {
+    /// Those that the keys of full joins become.
+    merged: usize,
+    /// The others that a statement with a `USING` or `NATURAL` join names.
+    written: usize,
+    /// Those of wildcards that repeat a name.
+    repeated: usize,
+    /// Those whose names are looked at.
+    read: usize,
+}
+
+impl Budget {
+    fn new(most: Columns) -> Self {
+        Self {
+            most,
+            used: Cell::default(),
+        }
+    }
+
+    /// What any statement may take.
+    pub(crate) fn full() -> Self {
+        Self::new(Columns {
+            merged: MERGED,
+            written: WRITTEN,
+            repeated: REPEATED,
+            read: READ,
+        })
+    }
+
+    /// What one may take that isn't planned as a large one.
+    pub(crate) fn short() -> Self {
+        Self::new(Columns {
+            merged: SHORT_WRITTEN,
+            written: SHORT_WRITTEN,
+            repeated: SHORT_WRITTEN,
+            read: SHORT_READ,
+        })
+    }
+
+    fn uses(&self, more: Columns) -> bool {
+        let used = self.used.get();
+        self.used.set(Columns {
+            merged: used.merged.saturating_add(more.merged),
+            written: used.written.saturating_add(more.written),
+            repeated: used.repeated.saturating_add(more.repeated),
+            read: used.read.saturating_add(more.read),
+        });
+        self.check().is_ok()
+    }
+
+    /// Counts `columns` that a key of full joins becomes. Whether they are not too many.
+    pub(crate) fn merges(&self, columns: usize) -> bool {
+        self.uses(Columns {
+            merged: columns,
+            ..Columns::default()
+        })
+    }
+
+    /// Counts `columns` of a statement that merges keys. Whether they are not too many.
+    pub(crate) fn writes(&self, columns: usize) -> bool {
+        self.uses(Columns {
+            written: columns,
+            ..Columns::default()
+        })
+    }
+
+    /// Counts `columns` that wildcards become as they repeat a name. Whether they are not
+    /// too many.
+    pub(crate) fn repeats(&self, columns: usize) -> bool {
+        self.uses(Columns {
+            repeated: columns,
+            ..Columns::default()
+        })
+    }
+
+    /// Whether a query may be planned for which wildcards that repeat a name become
+    /// `columns`, those of a `WITH` query as often as it is read. If not, there are too many.
+    pub(crate) fn plans(&self, columns: usize) -> bool {
+        columns <= self.most.repeated || self.repeats(columns)
+    }
+
+    /// Counts `columns` whose names are looked at. Whether they are not too many.
+    pub(crate) fn reads(&self, columns: usize) -> bool {
+        self.uses(Columns {
+            read: columns,
+            ..Columns::default()
+        })
+    }
+
+    /// Whether `columns` could be written out, without counting them.
+    pub(crate) fn fits(&self, columns: usize) -> bool {
+        self.used.get().written.saturating_add(columns) <= self.most.written
+    }
+
+    pub(crate) fn has_repeats(&self) -> bool {
+        self.used.get().repeated > 0
+    }
+
+    /// Fails when there were too many.
+    pub(crate) fn check(&self) -> SfResult<()> {
+        let used = self.used.get();
+        if used.merged > self.most.merged {
+            return Err(too_many_keys());
+        }
+        if used.written > self.most.written {
+            return Err(too_many_columns());
+        }
+        if used.repeated > self.most.repeated || used.read > self.most.read {
+            return Err(too_many_repeats());
+        }
+        Ok(())
+    }
+}
+
 /// Fails if `query` is too deep or too large, after a rewrite that adds to it.
 pub(crate) fn check(query: &mut Query) -> SfResult<()> {
     settle(query)
@@ -235,17 +371,24 @@ fn too_many_copies() -> SfError {
 }
 
 /// The error for the joins that merge their keys (`using.rs`).
-pub(crate) fn too_many_keys() -> SfError {
+fn too_many_keys() -> SfError {
     SfError::not_supported(format!(
         "a statement that reads the keys of USING and NATURAL joins so often (more than \
          {MERGED} columns in all)"
     ))
 }
 
-pub(crate) fn too_many_columns() -> SfError {
+fn too_many_columns() -> SfError {
     SfError::not_supported(format!(
-        "a statement whose wildcards and keys of USING and NATURAL joins name so many columns \
-         (more than {WRITTEN} to write out, or {READ} in all)"
+        "a statement with a USING or NATURAL join whose wildcards and keys name more than \
+         {WRITTEN} columns"
+    ))
+}
+
+fn too_many_repeats() -> SfError {
+    SfError::not_supported(format!(
+        "a statement whose subqueries have so many columns (more than {REPEATED} in wildcards \
+         that repeat a name, each as often as it is read, or {READ} in all)"
     ))
 }
 

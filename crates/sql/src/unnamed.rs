@@ -6,7 +6,6 @@
 //! these subqueries gets one that nobody writes. [`without_hidden`] takes it
 //! out of the engine's messages.
 
-use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::ControlFlow;
 
@@ -19,7 +18,7 @@ use sqlparser::ast::{
 use snowmock_core::{SfError, SfResult};
 
 use crate::ctes::Ctes;
-use crate::limits;
+use crate::limits::{self, Budget};
 use crate::query::{ColumnsOf, column_name, number_repeats, parts, repeat_name};
 use crate::using::merges;
 
@@ -37,45 +36,75 @@ const HIDDEN: &str = "\u{1f}q";
 /// stays so.
 ///
 /// # Errors
-/// Not supported when the columns are too many ([`limits`]).
-pub(crate) fn hide_inner_names(query: &mut Query, columns: &ColumnsOf<'_>) -> SfResult<()> {
+/// Not supported when the columns are too many for `budget`.
+pub(crate) fn hide_inner_names(
+    query: &mut Query,
+    columns: &ColumnsOf<'_>,
+    budget: &Budget,
+) -> SfResult<()> {
     let mut hide = Hide {
         columns,
         ctes: Ctes::new(),
+        planned: Vec::new(),
         targets: BTreeSet::new(),
         given: BTreeMap::new(),
         seen: 0,
-        read: Cell::new(0),
-        written: Cell::new(0),
+        budget,
     };
     if let ControlFlow::Break(error) = VisitMut::visit(query, &mut hide) {
         return Err(error);
     }
-    if hide.written.get() > 0 {
+    if budget.has_repeats() {
         limits::check(query)?;
     }
     Ok(())
 }
 
 /// A column that a SELECT list or a FROM gives.
-#[derive(Clone)]
 struct Column {
     /// Its name in the engine.
     name: String,
-    /// Its value, when that can be written.
-    expr: Option<Expr>,
+    /// The source whose column it is, when its value can be written: many more columns are
+    /// looked at than are written out.
+    source: Option<usize>,
 }
 
 /// A table or subquery of a FROM: what it can be called, and its columns.
 struct Source {
     qualifier: Vec<Ident>,
-    columns: Vec<Column>,
+    /// Their engine names.
+    columns: Vec<String>,
+}
+
+impl Source {
+    /// Its columns, when it is the source with this number.
+    fn numbered(&self, number: usize) -> impl Iterator<Item = Column> {
+        let source = (!self.qualifier.is_empty()).then_some(number);
+        self.columns.iter().map(move |name| Column {
+            name: name.clone(),
+            source,
+        })
+    }
+
+    fn value(&self, column: &str) -> Expr {
+        let mut ids = self.qualifier.clone();
+        ids.push(Ident::with_quote('"', column));
+        Expr::CompoundIdentifier(ids)
+    }
+}
+
+/// The sources of a FROM, and the columns that each item of a SELECT list over it gives.
+struct Lists {
+    sources: Vec<Source>,
+    items: Vec<Vec<Column>>,
 }
 
 struct Hide<'a> {
     columns: &'a ColumnsOf<'a>,
-    /// The columns of each CTE, when known.
-    ctes: Ctes<Option<Vec<String>>>,
+    ctes: Ctes<Known>,
+    /// For each query around the current place, the columns written out in it and in all
+    /// that it reads: those of a CTE each time, as the engine plans it.
+    planned: Vec<usize>,
     /// The CTEs and the subqueries of a FROM, down to the parts of a set
     /// operation in parentheses: what [`Hide::write_out`] is for.
     targets: BTreeSet<*const Query>,
@@ -83,10 +112,17 @@ struct Hide<'a> {
     /// the CTEs inside it aren't known outside.
     given: BTreeMap<*const Query, Given>,
     seen: usize,
-    /// The columns looked at so far, up to [`limits::READ`], and those written
-    /// out, up to [`limits::WRITTEN`]. Then nothing more is, and it fails.
-    read: Cell<usize>,
-    written: Cell<usize>,
+    /// The columns looked at so far, and those written out. When they are too many, nothing
+    /// more is, and it fails.
+    budget: &'a Budget,
+}
+
+/// What is known about a CTE.
+#[derive(Default)]
+struct Known {
+    columns: Option<Vec<String>>,
+    /// See [`Hide::planned`].
+    planned: usize,
 }
 
 struct Given {
@@ -104,7 +140,8 @@ impl VisitorMut for Hide<'_> {
             self.add_targets(&query.body);
         }
         // Set when the visitor leaves it.
-        self.ctes.enter(query, |_| None);
+        self.ctes.enter(query, |_| Known::default());
+        self.planned.push(0);
         let with = query.with.iter();
         for cte in with.flat_map(|with| &with.cte_tables) {
             self.targets.insert(std::ptr::from_ref(&*cte.query));
@@ -124,18 +161,36 @@ impl VisitorMut for Hide<'_> {
         } else if self.numbers_twice(&query.body) {
             self.write_out(&mut query.body);
         }
-        if self.read.get() > limits::READ || self.written.get() > limits::WRITTEN {
-            return ControlFlow::Break(limits::too_many_columns());
+        let planned = self.planned.pop().unwrap_or_default();
+        self.budget.plans(planned);
+        if let Err(error) = self.budget.check() {
+            return ControlFlow::Break(error);
         }
         if let Some(cte) = self.ctes.leave(query) {
-            cte.known = listed(&cte.alias).or_else(|| self.given.get(&id)?.columns.clone());
+            let given = || self.given.get(&id)?.columns.clone();
+            cte.known = Known {
+                columns: listed(&cte.alias).or_else(given),
+                planned,
+            };
+        } else {
+            self.plan(planned);
         }
         ControlFlow::Continue(())
     }
 
     fn pre_visit_table_factor(&mut self, factor: &mut TableFactor) -> ControlFlow<SfError> {
-        if let TableFactor::Derived { subquery, .. } = factor {
-            self.targets.insert(std::ptr::from_ref(&**subquery));
+        match factor {
+            TableFactor::Derived { subquery, .. } => {
+                self.targets.insert(std::ptr::from_ref(&**subquery));
+            }
+            TableFactor::Table { name, .. } => {
+                if let [one] = parts(name).as_slice()
+                    && let Some(cte) = self.ctes.get(one)
+                {
+                    self.plan(cte.planned);
+                }
+            }
+            _ => {}
         }
         ControlFlow::Continue(())
     }
@@ -165,17 +220,23 @@ impl Hide<'_> {
     /// name.
     fn table(&self, name: &[String]) -> Option<Vec<String>> {
         if let [one] = name
-            && let Some(columns) = self.ctes.get(one)
+            && let Some(cte) = self.ctes.get(one)
         {
-            return columns.clone();
+            return cte.columns.clone();
         }
         (self.columns)(name)
     }
 
+    /// Adds `columns` to those of the current query.
+    fn plan(&mut self, columns: usize) {
+        if let Some(planned) = self.planned.last_mut() {
+            *planned = planned.saturating_add(columns);
+        }
+    }
+
     /// Counts `more` columns before they are copied. `None` when they are too many.
     fn reads(&self, more: usize) -> Option<()> {
-        self.read.set(self.read.get().saturating_add(more));
-        (self.read.get() <= limits::READ).then_some(())
+        self.budget.reads(more).then_some(())
     }
 
     fn add_targets(&mut self, body: &SetExpr) {
@@ -224,7 +285,7 @@ impl Hide<'_> {
         !aliases.is_empty()
             && select.projection.iter().any(is_wildcard)
             && self.lists(select).is_some_and(|lists| {
-                let items = select.projection.iter().zip(lists);
+                let items = select.projection.iter().zip(lists.items);
                 items
                     .filter(|(item, _)| is_wildcard(item))
                     .any(|(_, list)| list.iter().any(|c| aliases.contains(c.name.as_str())))
@@ -233,7 +294,7 @@ impl Hide<'_> {
 
     /// Writes out the wildcards of each SELECT in `body` that repeats a name.
     /// False when one might and its columns aren't known.
-    fn write_out(&self, body: &mut SetExpr) -> bool {
+    fn write_out(&mut self, body: &mut SetExpr) -> bool {
         match body {
             SetExpr::Select(select) => {
                 if !select.projection.iter().any(is_wildcard) || is_one_source(select) {
@@ -242,26 +303,26 @@ impl Hide<'_> {
                 let Some(lists) = self.lists(select) else {
                     return false;
                 };
-                if distinct(lists.iter().flatten()) {
+                if distinct(lists.items.iter().flatten()) {
                     return true;
                 }
-                let columns = lists.iter().map(Vec::len).sum();
-                self.written.set(self.written.get().saturating_add(columns));
-                if self.written.get() > limits::WRITTEN {
+                let columns = lists.items.iter().map(Vec::len).sum();
+                self.plan(columns);
+                if !self.budget.repeats(columns) {
                     return false;
                 }
                 let mut items = Vec::new();
-                for (item, list) in select.projection.iter().zip(lists) {
+                for (item, list) in select.projection.iter().zip(lists.items) {
                     if !is_wildcard(item) {
                         items.push(item.clone());
                         continue;
                     }
                     for column in list {
-                        let Some(expr) = column.expr else {
+                        let Some(source) = column.source else {
                             return false;
                         };
                         items.push(SelectItem::ExprWithAlias {
-                            expr,
+                            expr: lists.sources[source].value(&column.name),
                             alias: Ident::with_quote('"', column_name(&column.name)),
                         });
                     }
@@ -283,7 +344,8 @@ impl Hide<'_> {
     fn output(&self, body: &SetExpr) -> Option<Vec<String>> {
         match body {
             SetExpr::Select(select) => {
-                let list = self.lists(select)?.concat();
+                let items = self.lists(select)?.items;
+                let list: Vec<Column> = items.into_iter().flatten().collect();
                 if distinct(&list) {
                     return Some(list.into_iter().map(|c| c.name).collect());
                 }
@@ -307,24 +369,24 @@ impl Hide<'_> {
     }
 
     /// The columns that each item of a SELECT list gives.
-    fn lists(&self, select: &Select) -> Option<Vec<Vec<Column>>> {
+    fn lists(&self, select: &Select) -> Option<Lists> {
         let mut sources = Vec::new();
         if select.projection.iter().any(is_wildcard) {
             for tables in &select.from {
                 self.tables(tables, &mut sources)?;
             }
         }
-        select
+        let items = select
             .projection
             .iter()
             .map(|item| match item {
                 SelectItem::ExprWithAlias { alias, .. } => Some(vec![Column {
                     name: alias.value.clone(),
-                    expr: None,
+                    source: None,
                 }]),
                 SelectItem::Wildcard(options) => {
                     self.reads(sources.iter().map(|s| s.columns.len()).sum())?;
-                    let all = sources.iter().flat_map(|s| s.columns.iter().cloned());
+                    let all = sources.iter().enumerate().flat_map(|(n, s)| s.numbered(n));
                     apply(all.collect(), options)
                 }
                 SelectItem::QualifiedWildcard(
@@ -332,21 +394,22 @@ impl Hide<'_> {
                     options,
                 ) => {
                     let written = parts(name);
-                    let mut named = sources.iter().filter(|source| {
+                    let mut named = sources.iter().enumerate().filter(|(_, source)| {
                         let name: Vec<_> = source.qualifier.iter().map(|q| &q.value).collect();
                         name.ends_with(&written.iter().collect::<Vec<_>>())
                     });
                     match (named.next(), named.next()) {
-                        (Some(source), None) => {
+                        (Some((n, source)), None) => {
                             self.reads(source.columns.len())?;
-                            apply(source.columns.clone(), options)
+                            apply(source.numbered(n).collect(), options)
                         }
                         _ => None,
                     }
                 }
                 _ => None,
             })
-            .collect()
+            .collect::<Option<_>>()?;
+        Some(Lists { sources, items })
     }
 
     /// Adds the sources of a FROM in the order of `*`.
@@ -403,17 +466,6 @@ impl Hide<'_> {
                 .map(|part| Ident::with_quote('"', part))
                 .collect(),
         };
-        let columns = columns
-            .into_iter()
-            .map(|name| {
-                let mut ids = qualifier.clone();
-                ids.push(Ident::with_quote('"', &name));
-                Column {
-                    name,
-                    expr: (!qualifier.is_empty()).then_some(Expr::CompoundIdentifier(ids)),
-                }
-            })
-            .collect();
         sources.push(Source { qualifier, columns });
         Some(())
     }
@@ -490,7 +542,7 @@ fn apply(columns: Vec<Column>, options: &WildcardAdditionalOptions) -> Option<Ve
             .filter(|column| !excluded.contains(&column.name))
             .map(|column| Column {
                 // The new values of a REPLACE aren't looked at.
-                expr: column.expr.filter(|_| options.opt_replace.is_none()),
+                source: column.source.filter(|_| options.opt_replace.is_none()),
                 ..column
             })
             .collect(),
@@ -625,35 +677,165 @@ mod tests {
             sql + &format!(" select 1 as c from w{levels}")
         };
         let sources = "w# p, w# q";
-        assert!(rendered(&doubled(10, sources)).is_ok());
+        assert!(rendered(&doubled(8, sources)).is_ok());
         for sql in [
+            // 4,088 columns are written out, but the engine plans 18,432.
+            doubled(9, sources),
             doubled(40, sources),
             doubled(40, "(select * from w#), w#"),
             // One SELECT that reads much more than those before it.
-            doubled(9, sources) + &format!(", (select * from w9 {})", ", w9".repeat(900)),
+            doubled(8, sources) + &format!(", (select * from w8 {})", ", w8".repeat(900)),
         ] {
             let error = rendered(&sql).unwrap_err();
             assert_eq!(error.code, "SNOWMOCK-0001");
             assert!(
-                error.message.contains("name so many columns"),
+                error.message.contains("have so many columns"),
                 "{}",
                 error.message
             );
         }
     }
 
-    #[test]
-    fn a_wildcard_that_may_be_written_out_is_counted() {
-        for (sql, want) in [
-            ("select * from a, b", 0),
-            ("select * from (select * from a)", 0),
-            ("select 1 as c from (select x from a, b) q", 0),
-            ("select * from (select * from a, b)", 40),
-            ("with w as (select *, 1 as id from a) select x from w", 20),
-            ("select * exclude id from a", 10),
-        ] {
-            assert_eq!(parsed(sql).written_columns(10), want, "{sql}");
+    /// `WIDE` has 300 columns and `SMALL` has 3.
+    fn wide(table: &[String]) -> Option<Vec<String>> {
+        let columns = match table.last()?.as_str() {
+            "WIDE" => 300,
+            "SMALL" => 3,
+            _ => return None,
+        };
+        Some((0..columns).map(|n| format!("C{n}")).collect())
+    }
+
+    /// What a statement that isn't large is rendered as.
+    fn short(sql: &str) -> Option<String> {
+        let widest = if sql.contains("wide") { 300 } else { 3 };
+        parsed(sql)
+            .render_short(&ObjName::clone, &wide, widest)
+            .unwrap()
+    }
+
+    /// The columns that are written out in `rendered`, all of which have an alias.
+    fn written_out(sql: &str, rendered: &str) -> usize {
+        rendered.matches(" AS ").count() - sql.matches(" as ").count()
+    }
+
+    /// `WITH` queries that each read the one before twice.
+    fn doubled(first: &str, levels: usize) -> String {
+        let mut sql = format!("with w0 as ({first})");
+        for n in 1..=levels {
+            let last = n - 1;
+            sql.extend([format!(", w{n} as (select * from w{last} p, w{last} q)")]);
         }
+        sql + &format!(" select 1 as c from w{levels}")
+    }
+
+    #[test]
+    fn a_statement_written_out_to_many_columns_is_not_short() {
+        for sql in [
+            "select * from (select * from wide a, wide b)",
+            "select * from (select * from (wide a join wide b on true))",
+            "select * from (select * from ((wide a join small s on true) join wide b on true))",
+            "select * from (select a.*, a.* from wide a)",
+            "select a.*, a.* from wide a",
+            "with w as (select * from (wide a join wide b on true)) select 1 as c from w",
+            "select * from (select * from small union all select * from wide a, wide b)",
+            "select * from ((select * from wide a, wide b) union all select * from small)",
+            "select * from (select * exclude c1 from (select * from wide a, small b))
+             union all select * from (select * from wide a, small b)",
+            "select * rename c1 as c0 from wide
+             union all select * rename c1 as c0 from wide",
+            "select * from (select * replace (1 as c1) from (select a.*, a.* from wide a) q)",
+            &doubled("select * from small", 8),
+            &doubled("select 1 as a, 2 as b", 9),
+            // 252 columns are written out, and 768 are planned.
+            &doubled("select 1 as a, 2 as b", 6),
+            &doubled("select * from (small a join small b on true)", 7),
+            &(doubled("select 1 as a, 2 as b", 9) + " x join w9 y using (a)"),
+        ] {
+            assert_eq!(short(sql), None, "{sql}");
+        }
+    }
+
+    #[test]
+    fn an_ordinary_statement_over_a_wide_table_is_short() {
+        let wide_nested = format!(
+            "{}select * from wide{}",
+            "select * from (".repeat(20),
+            ")".repeat(20)
+        );
+        for sql in [
+            "select * from wide",
+            "select *, 1 as k from wide",
+            "select a.*, b.c1 as k from wide a join small b on a.c1 = b.c1",
+            "select * from wide a, wide b",
+            "select * from (wide a join wide b on true)",
+            "select * from (select * from wide) q join small s on q.c1 = s.c1",
+            "select * from (select *, 1 as k from wide)",
+            "with w as (select * from wide) select * from w union all select * from w",
+            "select * from (select * from small a, small b)",
+            &doubled("select 1 as a, 2 as b", 5),
+            &wide_nested,
+        ] {
+            assert_eq!(
+                short(sql),
+                parsed(sql).render_checked(&ObjName::clone, &wide).ok(),
+                "{sql}"
+            );
+        }
+    }
+
+    /// Every way in which the parts below fit together, three queries deep.
+    #[test]
+    fn no_short_statement_is_written_out_to_many_columns() {
+        let froms = [
+            "#",
+            "# p, # q",
+            "(# p join # q on true)",
+            "((# p join small s on true) join # q on true)",
+            "# p join small s on true",
+        ];
+        let lists = [
+            "*",
+            "*, 1 as c1",
+            "p.*, p.*",
+            "* exclude c2",
+            "* rename c2 as c1",
+        ];
+        let mut layers: Vec<String> = Vec::new();
+        for from in froms {
+            for list in lists {
+                if from != "#" || !list.contains("p.") {
+                    layers.push(format!("select {list} from {from}"));
+                }
+            }
+        }
+        layers.push("select * from # union all select * from # p, # q".into());
+        let (mut large, mut most) = (0, 0);
+        for table in ["wide", "small", "(select 1 as c0, 2 as c1, 3 as c2)"] {
+            for inner in &layers {
+                for middle in &layers {
+                    for outer in ["select * from #", "select * from (# p join # q on true)"] {
+                        let first = inner.replace('#', table);
+                        let second = middle.replace('#', "w");
+                        let last = outer.replace('#', &format!("({second})"));
+                        let sql = format!("with w as ({first}) {last}");
+                        let query = parsed(&sql);
+                        let full = query.render_checked(&ObjName::clone, &wide);
+                        match query.render_short(&ObjName::clone, &wide, 0) {
+                            Ok(Some(text)) => {
+                                let written = written_out(&sql, &text);
+                                assert!(written <= 500, "{written} columns: {sql}");
+                                most = most.max(written);
+                                assert_eq!(full.unwrap(), text);
+                            }
+                            Ok(None) => large += 1,
+                            Err(error) => assert_eq!(full.unwrap_err(), error, "{sql}"),
+                        }
+                    }
+                }
+            }
+        }
+        assert!(large > 100 && most > 200, "{large} {most}");
     }
 
     #[test]
