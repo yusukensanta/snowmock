@@ -306,12 +306,12 @@ impl ScalarUDFImpl for Iff {
 
 /// `snowmock_iff_condition(c)`: `c`, as a BOOLEAN (see the module docs).
 #[derive(Debug, PartialEq, Eq, Hash)]
-pub(crate) struct Condition {
+struct Condition {
     signature: Signature,
 }
 
 impl Condition {
-    pub(crate) fn new() -> Self {
+    fn new() -> Self {
         Self {
             signature: Signature::any(1, Volatility::Immutable),
         }

@@ -73,7 +73,7 @@ use snowmock_sql::{CAST_BINARY_LENGTH, CAST_VARCHAR_LENGTH};
 
 use crate::guarded_filter::GuardedFilter;
 use crate::in_order::InOrder;
-use crate::lazy::{BETWEEN, Lazy};
+use crate::lazy::{self, BETWEEN, Lazy};
 use crate::missing_sorts::AddMissingSorts;
 use crate::week::FUNCTIONS;
 
@@ -167,12 +167,22 @@ impl OptimizerRule for PushDownFilters {
             }
         }
         let mut plan = match conjunction(pushed) {
-            Some(pushed) if !merged && held.is_empty() && pushed == filter.predicate => {
+            Some(pushed)
+                if !merged
+                    && held.is_empty()
+                    && pushed == filter.predicate
+                    && lazy::ranges(&pushed)?.is_none() =>
+            {
                 self.0.rewrite(LogicalPlan::Filter(filter), config)?
             }
             Some(pushed) => {
-                let filter = LogicalPlan::Filter(Filter::try_new(pushed, input)?);
-                let mut plan = self.0.rewrite(filter, config)?;
+                let ranges = lazy::ranges(&pushed)?;
+                let has_ranges = ranges.is_some();
+                let filter = Filter::try_new(ranges.unwrap_or(pushed), input)?;
+                let mut plan = self.0.rewrite(LogicalPlan::Filter(filter), config)?;
+                if has_ranges {
+                    plan.data = lazy::calls(plan.data)?;
+                }
                 plan.transformed = true;
                 plan
             }
@@ -330,7 +340,7 @@ fn operand_once(expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
     // What a NULL gives, which no other branch is for.
     let mut null = None;
     for (when, then) in &case.when_then_expr {
-        let Expr::BinaryExpr(b) = when.as_ref() else {
+        let Expr::BinaryExpr(b) = lazy::shown(when) else {
             return Ok(Transformed::no(expr));
         };
         if case.expr.is_some()
@@ -447,6 +457,23 @@ impl<'a> EarlyCopy<'a> {
             }
             return Ok(self.any(failures));
         }
+        // As in a `CASE`, an argument counts only for the rows that need it.
+        if let Expr::ScalarFunction(f) = expr {
+            match (f.func.name(), f.args.as_slice()) {
+                ("coalesce" | "nvl", args) => return self.first_value_failed(args),
+                (BETWEEN, [value, low, high]) => {
+                    let mut failures = Vec::new();
+                    failures.extend(self.failed(value)?);
+                    failures.extend(self.failed(low)?);
+                    if let Some(failed) = self.failed(high)? {
+                        let below = self.tried(value)?.data.lt(self.tried(low)?.data);
+                        failures.push(when(below, constant(false)).otherwise(failed)?);
+                    }
+                    return Ok(self.any(failures));
+                }
+                _ => {}
+            }
+        }
         let mut failures = Vec::new();
         let mut inputs = Vec::new();
         expr.apply_children(|input| {
@@ -464,6 +491,21 @@ impl<'a> EarlyCopy<'a> {
             failures.extend(conjunction(inputs));
         }
         Ok(self.any(failures))
+    }
+
+    /// [`EarlyCopy::failed`] for the first of `args` that isn't NULL.
+    fn first_value_failed(&self, args: &[Expr]) -> Result<Option<Expr>> {
+        let mut after = None;
+        for arg in args.iter().rev() {
+            let mut failures = Vec::new();
+            failures.extend(self.failed(arg)?);
+            if let Some(after) = after {
+                let is_null = self.tried(arg)?.data.is_null();
+                failures.push(when(is_null, after).otherwise(constant(false))?);
+            }
+            after = self.any(failures);
+        }
+        Ok(after)
     }
 
     /// The `OR` of `failures`, each once: `DECODE` has its first argument in every
@@ -514,6 +556,15 @@ impl<'a> EarlyCopy<'a> {
             }
             Expr::ScalarFunction(f) => {
                 let name = f.func.name();
+                // The same argument must be chosen, and be NULL.
+                if let ("coalesce" | "nvl", [tested @ .., last]) = (name, f.args.as_slice()) {
+                    for arg in tested {
+                        if !same(arg)? {
+                            return Ok(false);
+                        }
+                    }
+                    return self.null_if_any_fails(last);
+                }
                 if !STRICT.contains(&name) && FUNCTIONS.iter().all(|f| f.0 != name) {
                     return Ok(false);
                 }
@@ -1143,8 +1194,9 @@ fn classify(expr: &Arc<dyn PhysicalExpr>, schema: &Schema) -> (Class, bool) {
             Err(_) => Class::Date,
         }
     } else if let Some(call) = expr.downcast_ref::<ScalarFunctionExpr>() {
-        // `ReadZulu` adds this one after the conditions are in place.
-        moved |= call.name() != "snowmock_zulu";
+        // `ReadZulu` adds the one after the conditions are in place, and the engine sees
+        // the other as a range ([`lazy::ranges`]).
+        moved |= !["snowmock_zulu", BETWEEN].contains(&call.name());
         call_class(call, schema)
     } else if let Some(binary) = expr.downcast_ref::<BinaryExpr>() {
         use Operator::{

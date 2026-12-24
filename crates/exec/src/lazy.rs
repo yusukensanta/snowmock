@@ -12,8 +12,8 @@
 //!
 //! - `COALESCE` and `NVL` stay calls ([`functions`]), and `BETWEEN` becomes one
 //!   ([`KeepBetween`]), with each argument once;
-//! - the condition of a `CASE` or `NVL2` goes through `snowmock_iff_condition`
-//!   ([`crate::iff`]), which the engine doesn't look into ([`hide_conditions`]).
+//! - the condition `c` of a `CASE` or `NVL2` becomes `c IS NOT DISTINCT FROM true`, which
+//!   the engine doesn't look into ([`hide_conditions`]).
 //!
 //! The engine evaluates all arguments of a call for every row, but `1 / b` in
 //! `COALESCE(a, 1 / b)` must not fail where `a` has a value. So once the plan is
@@ -21,6 +21,7 @@
 //! holds the planned arguments and evaluates each only for the rows that need it
 //! ([`Lazy`]).
 
+use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
@@ -30,7 +31,7 @@ use arrow::array::{
 use arrow::compute::{interleave, take};
 use arrow::datatypes::{DataType, Field, FieldRef, SchemaRef};
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion, TreeNodeVisitor};
-use datafusion::common::{Column, DFSchema, exec_datafusion_err, internal_err};
+use datafusion::common::{Column, DFSchema, ScalarValue, exec_datafusion_err, internal_err};
 use datafusion::error::Result;
 use datafusion::execution::context::ExecutionProps;
 use datafusion::logical_expr::expr::{Case, ScalarFunction};
@@ -38,7 +39,7 @@ use datafusion::logical_expr::physical_planning_context::PhysicalPlanningContext
 use datafusion::logical_expr::simplify::{ExprSimplifyResult, SimplifyContext};
 use datafusion::logical_expr::{
     ColumnarValue, Expr, ExprSchemable, LogicalPlan, Operator, ReturnFieldArgs, ScalarFunctionArgs,
-    ScalarUDF, ScalarUDFImpl, Signature, Volatility,
+    ScalarUDF, ScalarUDFImpl, Signature, Volatility, binary_expr,
 };
 use datafusion::optimizer::optimizer::ApplyOrder;
 use datafusion::optimizer::{OptimizerConfig, OptimizerRule};
@@ -48,7 +49,7 @@ use datafusion::physical_expr::{PhysicalExpr, ScalarFunctionExpr, create_physica
 use datafusion::physical_expr_common::datum::apply_cmp;
 
 use crate::in_order::only;
-use crate::{iff, ltz};
+use crate::ltz;
 
 /// How deep conditionals must be nested in an argument for it not to be repeated. With
 /// two, a call over one conditional, such as `COALESCE(COALESCE(a, b), c)`, is planned
@@ -57,6 +58,9 @@ const LEVELS: usize = 2;
 
 /// `x BETWEEN low AND high`, with `x` written once.
 pub(crate) const BETWEEN: &str = "snowmock_between";
+
+/// How the names of the columns start that the engine's `CommonSubexprEliminate` adds.
+const FACTORED: &str = "__common_expr";
 
 /// Whether conditionals are nested [`LEVELS`] deep in `expr`.
 fn is_nested(expr: &Expr) -> bool {
@@ -67,6 +71,16 @@ fn is_nested(expr: &Expr) -> bool {
     // The visitor never fails.
     let _ = expr.visit(&mut depth);
     depth.found
+}
+
+/// Whether `operand`, of a call that was kept, must still not be repeated. If the engine
+/// has moved the nested part of it to a column of its own, it is short, but with the
+/// engine's form of the call a filter would no longer be the same as the copy of it that
+/// was pushed into a scan, which would get a second one.
+fn stays_once(operand: &Expr) -> bool {
+    let factored = |e: &Expr| matches!(e, Expr::Column(c) if c.name.starts_with(FACTORED));
+    // The closure never fails.
+    is_nested(operand) || operand.exists(|e| Ok(factored(e))).unwrap_or(true)
 }
 
 /// Counts the conditionals around the node that it visits.
@@ -157,7 +171,12 @@ impl ScalarUDFImpl for Conditional {
 
     fn simplify(&self, mut args: Vec<Expr>, info: &SimplifyContext) -> Result<ExprSimplifyResult> {
         if self.name() == "nvl2" {
-            if let [test, _, _] = args.as_mut_slice()
+            if let [test, _, _] = args.as_slice()
+                && !info.nullable(test)?
+            {
+                return Ok(ExprSimplifyResult::Simplified(args.remove(1)));
+            }
+            if let [test, _, _] = args.as_slice()
                 && is_nested(test)
             {
                 let (value, otherwise) = (args.remove(1), args.remove(1));
@@ -171,22 +190,30 @@ impl ScalarUDFImpl for Conditional {
             }
             return self.engine.simplify(args, info);
         }
-        let repeated = args.len().saturating_sub(1);
-        if !args[..repeated].iter().any(is_nested) {
-            return self.engine.simplify(args, info);
-        }
-        // What the engine would find out from the `CASE`: nothing after an argument
-        // that is never NULL counts.
-        for at in 0..repeated {
+        // What the engine finds out from its `CASE`, but one level at a time, and it stops
+        // after a few: a NULL is no result, and nothing counts after an argument that
+        // is never NULL.
+        let given = args.len();
+        let last = args.pop();
+        args.retain(|arg| !arg.as_literal().is_some_and(ScalarValue::is_null));
+        args.extend(last);
+        for at in 0..args.len().saturating_sub(1) {
             if !info.nullable(&args[at])? {
                 args.truncate(at + 1);
-                return Ok(ExprSimplifyResult::Simplified(if at == 0 {
-                    args.remove(0)
-                } else {
-                    let engine = datafusion::functions::core::coalesce();
-                    ScalarUDF::from(Self { engine }).call(args)
-                }));
+                break;
             }
+        }
+        if args.len() == 1 {
+            return Ok(ExprSimplifyResult::Simplified(args.remove(0)));
+        }
+        let repeated = args.len().saturating_sub(1);
+        if !args[..repeated].iter().any(stays_once) {
+            return self.engine.simplify(args, info);
+        }
+        if args.len() < given {
+            let engine = datafusion::functions::core::coalesce();
+            let call = ScalarUDF::from(Self { engine }).call(args);
+            return Ok(ExprSimplifyResult::Simplified(call));
         }
         Ok(ExprSimplifyResult::Original(args))
     }
@@ -197,10 +224,25 @@ impl ScalarUDFImpl for Conditional {
     }
 }
 
-/// `condition`, which the engine then doesn't look into to tell whether a `CASE` can
-/// be NULL.
+/// `condition` in a form that is never NULL, so the engine doesn't look into it to tell
+/// whether a `CASE` can be NULL. Not a function: the engine's filter pushdown moves other
+/// conditions before one that calls a function, which they may rely on.
 fn hidden(condition: Expr) -> Expr {
-    ScalarUDF::from(iff::Condition::new()).call(vec![condition])
+    let is_true = Expr::Literal(ScalarValue::from(true), None);
+    binary_expr(condition, Operator::IsNotDistinctFrom, is_true)
+}
+
+/// The condition of a `CASE` as it was before it was [`hidden`].
+pub(crate) fn shown(condition: &Expr) -> &Expr {
+    match condition {
+        Expr::BinaryExpr(b)
+            if b.op == Operator::IsNotDistinctFrom
+                && b.right.as_literal() == Some(&ScalarValue::from(true)) =>
+        {
+            &b.left
+        }
+        condition => condition,
+    }
 }
 
 /// `case` with its nested conditions hidden, unless that would change whether it can be
@@ -212,18 +254,25 @@ pub(crate) fn hide_conditions(case: Case, schema: &DFSchema) -> Result<Case> {
             if matches!(b.op, Operator::IsNotDistinctFrom | Operator::IsDistinctFrom));
         Ok(!distinct && is_nested(when) && when.get_type(schema)? == DataType::Boolean)
     };
+    if case.expr.is_some() {
+        return Ok(case);
+    }
+    let mut with = case.clone();
     let mut any = false;
-    for (when, _) in &case.when_then_expr {
-        any |= case.expr.is_none() && hides(when)?;
+    for (when, _) in &mut with.when_then_expr {
+        if hides(when)? {
+            **when = hidden(std::mem::take(when.as_mut()));
+            any = true;
+        }
     }
     if !any {
         return Ok(case);
     }
-    let mut with = case.clone();
-    for (when, _) in &mut with.when_then_expr {
-        if hides(when)? {
-            **when = hidden(std::mem::take(when.as_mut()));
-        }
+    // The conditions count only if the `ELSE` is never NULL and a `THEN` can be. To ask
+    // the engine always would look into them once more for each level.
+    let otherwise = case.else_expr.as_ref();
+    if otherwise.map_or(Ok(true), |e| e.nullable(schema))? {
+        return Ok(with);
     }
     let (with, case) = (Expr::Case(with), Expr::Case(case));
     let same = with.nullable(schema)? == case.nullable(schema)?;
@@ -304,6 +353,41 @@ fn kept(expr: Expr) -> Result<Transformed<Expr>> {
     })
 }
 
+/// `predicate` with the calls of [`BETWEEN`] as ranges, for the engine's filter pushdown:
+/// it moves other conditions before one with a call. `None` if it has none. [`calls`]
+/// must follow before the engine's next rule.
+pub(crate) fn ranges(predicate: &Expr) -> Result<Option<Expr>> {
+    let is_call = |e: &Expr| matches!(e, Expr::ScalarFunction(f) if f.func.name() == BETWEEN);
+    if !predicate.exists(|e| Ok(is_call(e)))? {
+        return Ok(None);
+    }
+    let ranges = predicate.clone().transform_up(|e| match e {
+        Expr::ScalarFunction(f) if f.func.name() == BETWEEN => {
+            let Ok([value, low, high]) = <[Expr; 3]>::try_from(f.args) else {
+                return internal_err!("{BETWEEN} takes three arguments");
+            };
+            Ok(Transformed::yes(value.between(low, high)))
+        }
+        e => Ok(Transformed::no(e)),
+    })?;
+    Ok(Some(ranges.data))
+}
+
+/// `plan` with each range over a nested operand as a call, those of [`ranges`].
+pub(crate) fn calls(plan: LogicalPlan) -> Result<LogicalPlan> {
+    let plan = plan.transform_down(|node| {
+        let mut node = ltz::map_named(node, kept)?;
+        // The engine adds a filter that a scan doesn't have yet, which it can't tell while
+        // one has a range and the other a call.
+        if let LogicalPlan::TableScan(scan) = &mut node.data {
+            let mut seen = HashSet::new();
+            scan.filters.retain(|filter| seen.insert(filter.clone()));
+        }
+        Ok(node)
+    })?;
+    Ok(plan.data)
+}
+
 /// See [`BETWEEN`]. Its arguments have one type.
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct Between {
@@ -343,7 +427,7 @@ impl ScalarUDFImpl for Between {
     /// example, so that it prunes with it.
     fn simplify(&self, args: Vec<Expr>, _info: &SimplifyContext) -> Result<ExprSimplifyResult> {
         match <[Expr; 3]>::try_from(args) {
-            Ok([value, low, high]) if !is_nested(&value) => {
+            Ok([value, low, high]) if !stays_once(&value) => {
                 Ok(ExprSimplifyResult::Simplified(value.between(low, high)))
             }
             Ok(args) => Ok(ExprSimplifyResult::Original(args.into())),
@@ -797,6 +881,47 @@ mod tests {
         }
     }
 
+    /// The engine moves the operand of the calls to a column of its own, and pushes the
+    /// filter once more after that. A condition in two forms would be evaluated twice.
+    #[tokio::test]
+    async fn a_scan_gets_each_condition_once() {
+        let fields =
+            ["Q", "R", "N"].map(|name| Field::new(name, DataType::Decimal128(38, 0), true));
+        let table = crate::table::SnowTable::new(
+            Arc::new(arrow::datatypes::Schema::new(fields.to_vec())),
+            vec![(1, "Q".into()), (2, "R".into()), (3, "N".into())],
+            vec![Ok(None), Ok(None), Ok(None)],
+            vec![],
+            PartitionStore::in_memory(),
+            Arc::default(),
+        );
+        let ctx = crate::tests::empty_context();
+        ctx.register_table("\"T\"", Arc::new(table)).unwrap();
+        let value = "nvl(nvl(nvl(t.q, t.r), t.n), 0)";
+        for condition in [
+            format!("{value} <> 10 and {value} <> 11"),
+            format!(
+                "case when {value} between 1 and 2 then t.q end = 1 and case when {value} between 1 and 2 then t.r end = 1"
+            ),
+        ] {
+            let sql = format!("select t.q from t join t u on u.q = t.q where {condition}");
+            let plan = crate::plan(&ctx, &rewritten(&sql), "UTC", &[])
+                .await
+                .unwrap();
+            let mut pushed = Vec::new();
+            plan.into_optimized_plan()
+                .unwrap()
+                .apply(|node| {
+                    if let LogicalPlan::TableScan(scan) = node {
+                        pushed.push(scan.filters.len());
+                    }
+                    Ok(TreeNodeRecursion::Continue)
+                })
+                .unwrap();
+            assert_eq!(pushed, [2, 0], "{condition}");
+        }
+    }
+
     /// Then the engine can prune with it.
     #[test]
     fn between_is_a_range_again_when_its_operand_is_reduced() {
@@ -899,6 +1024,73 @@ mod tests {
         ] {
             let sql = sql.replace('F', FIRST).replace('Y', Y);
             assert_eq!(rows(&sql).unwrap(), expected, "{sql}");
+        }
+    }
+
+    /// The rows on which a conversion fails are dropped by a nested call before a join
+    /// or a later condition reads it, as with calls that aren't nested.
+    #[test]
+    fn nested_calls_guard_a_conversion() {
+        // A number in the rows 1, 3, 7 and 8.
+        let y = "(select column1 id, column2 q, column3 r, column4 s from (values \
+            (1, 2, null, '5'), (2, null, 3, 'x'), (3, 1, null, '7'), (4, 0, 1, null), \
+            (5, 5, null, ''), (6, 3, 0, null), (7, null, 2, '-3'), (8, 1, 1, '0'))) y";
+        let joins = [
+            "join (values (1), (2), (3)) a(id) on a.id + 4 = y.s::int",
+            "left join (values (1), (2), (3)) a(id) on a.id + 4 = y.s::int",
+            "join (values (1), (3)) a(id) on a.id = y.id join (values (5), (7)) b(n) on b.n = y.s::int",
+        ];
+        let zero = "case when y.s in ('x', '') then 0 end";
+        for value in [
+            "nvl(nvl(iff(y.s = 'x', 0, null), iff(y.s = '', 0, null)), y.s::int)",
+            "coalesce(coalesce(case when y.s = 'x' then 0 end, case when y.s = '' then 0 end), y.s::int)",
+            "coalesce(iff(y.s in ('x', ''), coalesce(y.r, 0) * 0, null), y.s::int)",
+            "coalesce(null, nvl(nvl(Z, null), null), y.s::int, 1 / y.id)",
+            "nvl2(nvl(nvl(Z, null), null), 0, y.s::int)",
+            "iff(nvl(nvl(Z, null), 5) between 1 and y.s::int, 5, 0)",
+            "case when nvl(nvl(Z, null), 1) = 0 then 0 when nvl(nvl(Z, null), 1) = 1 then y.s::int end",
+        ] {
+            for join in joins {
+                let sql = format!(
+                    "select y.id, a.id from {y} {join} where {} > 1 order by 1",
+                    value.replace('Z', zero)
+                );
+                assert_eq!(rows(&sql).unwrap(), ["1 1", "3 3"], "{sql}");
+            }
+        }
+        // The engine leaves a condition without a function in its place.
+        let some = format!("case when ({zero}) is null then y.s::float else 0 end");
+        for condition in [
+            format!("case when {some} = 0 then false else true end"),
+            format!("case when {some} between -1 and 0 then 0 else 1 end = 1"),
+            format!(
+                "case when (case when ({zero}) = 0 then 1 end) = 1 then 0 else y.s::float end <> 0"
+            ),
+            format!(
+                "(case when (case when ({zero}) = 0 then 1 end) = 1 then 0 else y.s::float end between 1 and 100)"
+            ),
+        ] {
+            let sql = format!("select id from {y} where {condition} and y.s::int > 1 order by 1");
+            assert_eq!(rows(&sql).unwrap(), ["1", "3"], "{sql}");
+        }
+    }
+
+    /// So that a subquery after it isn't run, which could fail.
+    #[test]
+    fn nothing_after_a_constant_is_planned() {
+        let fails = format!("(select max(s::int) from {Y})");
+        for value in [
+            format!(
+                "coalesce(coalesce(nullif(coalesce(nvl(ifnull(ifnull(2, 3), r), r), iff(q in (1, 2), 1, 2)), 1), {fails}), 0)"
+            ),
+            format!("nvl(nvl(nvl(nvl(null, nvl(null, 2)), q), r), {fails})"),
+            format!(
+                "nvl(nullif(nvl(nullif(nvl(nullif(nvl(nullif(2, 1), q), 1), r), 1), q), 1), {fails})"
+            ),
+            format!("nvl2(nvl(nvl(nvl(1, q), r), q), 2, {fails})"),
+        ] {
+            let sql = format!("select {value} from {Y}");
+            assert_eq!(rows(&sql).unwrap(), ["2"; 4], "{sql}");
         }
     }
 
