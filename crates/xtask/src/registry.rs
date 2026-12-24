@@ -9,6 +9,9 @@
 //! | L1    | accepted and stored             | `crate` is set                        |
 //! | L2    | behaviour emulated              | `internals_note` file exists          |
 //! | L3    | verified against real Snowflake | every `conformance` path exists       |
+//!
+//! Functions that DataFusion provides run although they are at L0. `measured`
+//! says how a few calls of them compared with Snowflake.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -17,7 +20,7 @@ use anyhow::{Context, bail};
 use serde::Deserialize;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
-enum Level {
+pub(crate) enum Level {
     L0,
     L1,
     L2,
@@ -34,16 +37,30 @@ pub(crate) enum Kind {
     Parameter,
 }
 
+/// How calls of a function compared with Snowflake.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Measured {
+    /// Every compared call agreed.
+    Same,
+    /// Some calls agreed, the others fail in snowmock.
+    Partial,
+    /// A call returns something else than Snowflake.
+    Differs,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Entry {
     pub(crate) id: String,
-    kind: Kind,
+    pub(crate) kind: Kind,
     /// Command or function name as Snowflake writes it (`CREATE TABLE`).
     #[serde(default)]
     pub(crate) name: Option<String>,
     pub(crate) docs: String,
-    level: Level,
+    pub(crate) level: Level,
+    #[serde(default)]
+    pub(crate) measured: Option<Measured>,
     #[serde(rename = "crate")]
     krate: Option<String>,
     #[serde(default)]
@@ -80,6 +97,9 @@ fn problems(root: &Path, entries: &[Entry]) -> Vec<String> {
         {
             out.push(format!("{}: unknown edition {edition}", e.id));
         }
+        if e.measured.is_some() && (e.kind != Kind::Function || e.level != Level::L0) {
+            out.push(format!("{}: measured is only for functions at L0", e.id));
+        }
         if e.level >= Level::L1 && e.krate.is_none() {
             out.push(format!(
                 "{}: L1 and above must name the crate that implements it",
@@ -112,6 +132,7 @@ pub(crate) fn check(root: &Path) -> anyhow::Result<()> {
     let entries = load(root)?;
     let problems = problems(root, &entries);
     if problems.is_empty() {
+        crate::coverage::check(root, &entries)?;
         println!("registry: {} entries OK", entries.len());
         return Ok(());
     }
@@ -154,6 +175,7 @@ mod tests {
             name: None,
             docs: "https://docs.snowflake.com/en/sql-reference/sql/create-table".into(),
             level,
+            measured: None,
             krate: None,
             edition: None,
             internals_note: None,
@@ -176,6 +198,17 @@ mod tests {
         let p = problems(Path::new("."), &[e]);
         assert_eq!(p.len(), 1);
         assert!(p[0].contains("internals_note"));
+    }
+
+    #[test]
+    fn measured_is_only_for_functions_at_l0() {
+        let mut e = entry(Level::L0);
+        e.measured = Some(Measured::Same);
+        assert_eq!(problems(Path::new("."), &[e]).len(), 1);
+        let mut e = entry(Level::L0);
+        e.kind = Kind::Function;
+        e.measured = Some(Measured::Same);
+        assert_eq!(problems(Path::new("."), &[e]).len(), 0);
     }
 
     #[test]

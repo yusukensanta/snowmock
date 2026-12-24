@@ -132,7 +132,7 @@ Most unsupported statements and functions fail with an error. Some SQL is accept
 - `POSITION(a, b)` takes its arguments in the opposite order.
 - `TO_CHAR` returns a format such as `'YYYY-MM'` as plain text instead of applying it.
 
-[docs/compatibility.md](docs/compatibility.md) has more known differences. If you find one that isn't listed, please [open an issue](https://github.com/yusukensanta/snowmock/issues/new/choose).
+[docs/coverage.md](docs/coverage.md) lists the state of every command and function, and [docs/compatibility.md](docs/compatibility.md) has more known differences. If you find one that isn't listed, please [open an issue](https://github.com/yusukensanta/snowmock/issues/new/choose).
 
 ## Install
 
@@ -190,13 +190,13 @@ snowmock is also a way to learn how Snowflake works inside. It follows Snowflake
 - **Compute** runs queries with [Apache DataFusion](https://datafusion.apache.org).
 - **Storage** writes tables as immutable Parquet files, modelled on Snowflake's micro-partitions. Column statistics let a query skip files it doesn't need.
 
-The [internals notes](docs/internals) explain each area and compare it with Snowflake. The [decision records](docs/adr) explain why it is built this way.
+The [design document](docs/design.md) describes the goals, the crates and the state of each milestone. The [internals notes](docs/internals) explain each area and compare it with Snowflake. The [decision records](docs/adr) explain why it is built this way.
 
 ## Roadmap
 
-Next come wider SQL support, then Time Travel and transactions, access control, warehouses and scheduling, and monitoring. The [milestones](https://github.com/yusukensanta/snowmock/milestones) have the details. Until 1.0, any release may change behaviour.
+Next come fixes for wrong results and wider SQL support, then Time Travel and transactions, access control, warehouses and scheduling, and monitoring. The [design document](docs/design.md#milestones) has the details. Until 1.0, any release may change behaviour.
 
-[`registry/features.yaml`](registry/features.yaml) tracks each Snowflake command and function with a level, from L0 (not supported) to L3 (verified against Snowflake). Nothing has reached L3 yet, and some functions that work are still marked L0.
+[`registry/features.yaml`](registry/features.yaml) tracks each Snowflake command and function with a level, from L0 (not supported) to L3 (verified against Snowflake). Nothing has reached L3 yet. Some functions at L0 do run, and the registry records how they compared with Snowflake.
 
 ## Contributing
 

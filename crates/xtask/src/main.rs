@@ -4,12 +4,14 @@
 //!   and the workspace facts the release commit's `Cargo.lock` bump relies on
 //! - `registry check`   validate `registry/features.yaml` and its proof requirements
 //! - `registry stats`   print coverage per fidelity level
+//! - `registry coverage` write `docs/coverage.md` from the registry
 //! - `registry seed`    add every documented command and function at L0
 //!   (`registry seed <commands-llms.txt> <functions-llms.txt>`)
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+mod coverage;
 mod layers;
 mod registry;
 mod release_lock;
@@ -24,7 +26,7 @@ fn workspace_root() -> PathBuf {
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: cargo xtask <check-layers | registry check | registry stats | registry seed <commands> <functions>>"
+        "usage: cargo xtask <check-layers | registry check | registry stats | registry coverage | registry seed <commands> <functions>>"
     );
     ExitCode::from(2)
 }
@@ -41,8 +43,10 @@ fn main() -> ExitCode {
         ["check-layers"] => layers::check(&root),
         ["registry", "check"] => registry::check(&root),
         ["registry", "stats"] => registry::stats(&root),
+        ["registry", "coverage"] => coverage::write(&root),
         ["registry", "seed", commands, functions] => {
             seed::run(&root, Path::new(commands), Path::new(functions))
+                .and_then(|()| coverage::write(&root))
         }
         _ => return usage(),
     };
