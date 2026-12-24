@@ -35,6 +35,7 @@ mod in_names;
 mod in_order;
 mod int_args;
 mod join_order;
+mod lazy;
 mod literal;
 mod ltz;
 mod median;
@@ -425,7 +426,10 @@ fn optimizer_rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
         correlated::optimizer_rules(),
     )));
     // Last, since `guard` replaces `push_down_filter` and would drop this one's wrapper.
-    grand_totals::optimizer_rules(rules)
+    let mut rules = grand_totals::optimizer_rules(rules);
+    // Before the engine takes a `BETWEEN` apart.
+    rules.insert(0, Arc::new(lazy::KeepBetween));
+    rules
 }
 
 /// A session that sees `tables` under their three-part names. Nothing is read
@@ -488,6 +492,7 @@ fn context(
     for f in now::functions(&time.time_zone)
         .into_iter()
         .chain(iff::functions())
+        .chain(lazy::functions())
         .chain(number_funcs::functions())
         .chain(sized::functions())
         .chain(widen::functions())

@@ -73,6 +73,7 @@ use snowmock_sql::{CAST_BINARY_LENGTH, CAST_VARCHAR_LENGTH};
 
 use crate::guarded_filter::GuardedFilter;
 use crate::in_order::InOrder;
+use crate::lazy::{BETWEEN, Lazy};
 use crate::missing_sorts::AddMissingSorts;
 use crate::week::FUNCTIONS;
 
@@ -363,8 +364,7 @@ fn operand_once(expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
 
 /// The most nodes (columns, operators and calls, not constants, so that lists can
 /// have any length) that a comparison and its early copy can have. The copy repeats
-/// parts of the comparison for each level above them, and the engine makes a
-/// `COALESCE` a `CASE` with its first argument twice, so without a limit planning
+/// parts of the comparison for each level above them, so without a limit planning
 /// nested ones takes seconds.
 const LARGEST: usize = 150;
 
@@ -999,7 +999,8 @@ fn guard_first(filter: Filter) -> Result<Transformed<LogicalPlan>> {
 
 /// Functions that have a result for all arguments and that Snowflake evaluates
 /// where they are written.
-const PLAIN: [&str; 42] = [
+const PLAIN: [&str; 43] = [
+    BETWEEN,
     "snowmock_try_ltz_cast",
     EARLY,
     "coalesce",
@@ -1128,6 +1129,12 @@ impl Class {
 /// The class of `expr`, and whether it calls a function or matches a pattern,
 /// before which the engine moves other conditions.
 fn classify(expr: &Arc<dyn PhysicalExpr>, schema: &Schema) -> (Class, bool) {
+    // Its arguments are only the columns that it reads.
+    if let Some(call) = expr.downcast_ref::<ScalarFunctionExpr>()
+        && let Some((call, schema)) = Lazy::of(call)
+    {
+        return classify(call, schema);
+    }
     let inputs = expr.children().into_iter().map(|e| classify(e, schema));
     let (inputs, mut moved) = inputs.fold((Class::Plain, false), |a, b| (a.0.max(b.0), a.1 | b.1));
     let own = if let Some(cast) = expr.downcast_ref::<CastExpr>() {
@@ -2629,16 +2636,16 @@ mod tests {
         })
     }
 
-    /// The engine plans `COALESCE` with its first argument twice, and a copy
-    /// repeats it again.
+    /// A copy repeats the first argument of a `COALESCE`.
     #[tokio::test]
     async fn a_large_condition_has_no_copy_below_a_join() {
         let y = "(select column1 id, column2 q, column3 n from (values (1, 2, '5'), (2, 0, 'x'), (3, null, null)))";
         let sum = |terms| vec!["coalesce(y.n::int, 1)"; terms].join(" + ");
         for (condition, copies) in [
             (nested_coalesce(1), 1),
-            (nested_coalesce(2), 0),
-            (nested_coalesce(3), 0),
+            (nested_coalesce(3), 1),
+            (nested_coalesce(4), 0),
+            (nested_coalesce(8), 0),
             (
                 "coalesce(y.n::int, y.id::varchar::int, y.q::varchar::int, 0)".into(),
                 1,

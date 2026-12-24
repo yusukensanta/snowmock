@@ -33,6 +33,10 @@ Recorded on a trial account (#150, 2026-12-15), with `cursor.describe` for table
 - `shift.rs` plans a `LAG` or `LEAD` whose default is not a literal (the engine takes only a literal) as `CASE WHEN <shift of TRUE> IS NULL THEN default ELSE <shift> END` over the same window, so the default applies only where the offset is outside the partition and a NULL value at the offset stays NULL (#194). With `IGNORE NULLS` the marker is NULL where the value is.
 - `plan_widths.rs` widens `LAG` and `LEAD` with a default after planning: the engine types them as their first argument, and their window has no planner hook that sees the schema.
 - The engine works out a `CASE`'s nullability from its conditions (`CASE WHEN n IS NOT NULL THEN n ELSE 0 END` is not nullable there). To report Snowflake's simpler rule, the hook passes the condition through `snowmock_iff_condition`, which returns it unchanged and which the engine's analysis can't see into.
+- **Nested calls** (`lazy.rs`, #367). The engine plans `COALESCE(a, b)` and `NVL` as `CASE WHEN a IS NOT NULL THEN a ELSE b END` and `a BETWEEN b AND c` as `a >= b AND a <= c`, with `a` twice, and reads each condition of a `CASE` two or three times to tell whether the result can be NULL. An `a` that held such calls doubled at each level, or took up to four times as long. An argument now keeps the engine's form only until conditionals are nested two deep in it, so ordinary statements have the same plans as before. From then on:
+  - `COALESCE` and `NVL` stay calls with each argument once, and so does a `BETWEEN`, except one that is itself a side of a `WHERE` or `ON` condition: its two halves are separate conditions there, evaluated in the order that [casts](casts.md) describes.
+  - The conditions of `CASE` (so of `DECODE`) and `NVL2` go through `snowmock_iff_condition`, unless that would change the reported nullability.
+  - The engine evaluates all arguments of a call for every row. So after the plan is optimized, and before it becomes a physical one, `lazy::bind` replaces each of these calls with one that takes the columns they read, holds the planned arguments, and evaluates each argument only for the rows that need it. `COALESCE(a, 1 / b)` still divides only where `a` is NULL.
 
 ## DECODE
 
@@ -45,6 +49,7 @@ Recorded on a trial account (#150, 2026-12-15), with `cursor.describe` for table
 - Error messages show `[IFF]` where Snowflake echoes the call as written.
 - A `COALESCE`, `NVL`, `IFNULL` or `NVL2` with a string beside a number, or a boolean beside either, follows the engine, as does a `CASE` with a non-number branch beside a number.
 - `DECODE` is planned as a `CASE`, so a search value compares with the engine's rules: `DECODE(1, '1', …)` matches, but a boolean beside a number (`DECODE(TRUE, 1, …)`, a match on Snowflake) fails with `SNOWMOCK-0001`. The expression is repeated in each `WHEN`, so a volatile one such as `RANDOM()` is drawn once per search value. A call with fewer than three arguments fails with `000938` but names `[DECODE]` where Snowflake echoes the call as written (#193).
+- Planning a `DECODE` whose first argument is another `DECODE` still takes longer for each level, as the rewrite writes that argument once per search value: about twice as long with two of them, so about 1 s for 12 levels in a `WHERE` (#367). `CEIL` and `FLOOR` of a `FLOAT` with a scale ([arithmetic](arithmetic.md)) take about 7 times as long for each level, and 5 nested ones 1.4 s.
 - `UPPER`, `||`, `GREATEST`, `LEAST` and `NULLIF` over a conditional have Snowflake's lengths ([casts](casts.md), #192). A string function without a recorded rule reports the engine's `VARCHAR(16777216)`, never narrower than the values.
 
 ## Try it
