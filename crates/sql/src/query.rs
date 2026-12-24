@@ -1075,11 +1075,14 @@ struct Inputs {
     qualifiers: BTreeSet<String>,
 }
 
+/// The names that a source of a FROM repeats, after the qualifiers that reach it.
+type Repeats = (Vec<String>, BTreeSet<String>);
+
 /// Finds a reference from a subquery to a name that the outer query repeats
 /// (`002028`, #236): one that no FROM between them gives.
 struct Correlated<'a> {
     /// What the outer query's FROM gives with a repeated name.
-    sources: &'a [(Vec<String>, BTreeSet<String>)],
+    sources: &'a [Repeats],
     ambiguity: &'a Ambiguity<'a>,
     /// The subqueries around the reference, outermost first.
     scopes: Vec<Inputs>,
@@ -1268,7 +1271,7 @@ impl Ambiguity<'_> {
 
     /// What `factor` exposes with a repeated name: the qualifiers that reach
     /// it and the names.
-    fn sources(&self, factor: &TableFactor, out: &mut Vec<(Vec<String>, BTreeSet<String>)>) {
+    fn sources(&self, factor: &TableFactor, out: &mut Vec<Repeats>) {
         let mut add = |quals: Vec<String>, names: BTreeSet<String>| {
             if !names.is_empty() {
                 out.push((quals, names));
@@ -1298,6 +1301,65 @@ impl Ambiguity<'_> {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// Checks each `ON` condition in `tables` against the tables joined so far,
+    /// the only ones it sees, and takes it out. Returns what those repeat.
+    fn conditions(&mut self, tables: &mut TableWithJoins) -> Vec<Repeats> {
+        use JoinOperator as J;
+        let mut sources = self.nested_conditions(&mut tables.relation);
+        for join in &mut tables.joins {
+            sources.extend(self.nested_conditions(&mut join.relation));
+            if let J::Join(on)
+            | J::Inner(on)
+            | J::Left(on)
+            | J::LeftOuter(on)
+            | J::Right(on)
+            | J::RightOuter(on)
+            | J::FullOuter(on)
+            | J::CrossJoin(on) = &mut join.join_operator
+            {
+                self.references(&std::mem::replace(on, JoinConstraint::None), &sources);
+            }
+        }
+        sources
+    }
+
+    fn nested_conditions(&mut self, factor: &mut TableFactor) -> Vec<Repeats> {
+        if let TableFactor::NestedJoin {
+            table_with_joins, ..
+        } = factor
+        {
+            return self.conditions(table_with_joins);
+        }
+        let mut sources = Vec::new();
+        self.sources(factor, &mut sources);
+        sources
+    }
+
+    /// Fails when `node`, or a subquery in it, names what `sources` repeat.
+    fn references(&mut self, node: &impl Visit, sources: &[Repeats]) {
+        let mut refs = References::default();
+        let _ = Visit::visit(node, &mut refs);
+        for (qualifier, name) in refs.found {
+            let hit = sources.iter().any(|(quals, names)| {
+                names.contains(&name) && qualifier.as_ref().is_none_or(|q| quals.contains(q))
+            });
+            if hit {
+                self.error.get_or_insert_with(|| Self::fail(&name));
+            }
+        }
+        let mut outer = Correlated {
+            sources,
+            ambiguity: self,
+            scopes: Vec::new(),
+            derived: 0,
+            found: None,
+        };
+        let _ = Visit::visit(node, &mut outer);
+        if let Some(name) = outer.found {
+            self.error.get_or_insert_with(|| Self::fail(&name));
         }
     }
 
@@ -1338,28 +1400,11 @@ impl Ambiguity<'_> {
                 if sources.is_empty() {
                     return;
                 }
-                let mut refs = References::default();
-                let _ = Visit::visit(&**select, &mut refs);
-                for (qualifier, name) in refs.found {
-                    let hit = sources.iter().any(|(quals, names)| {
-                        names.contains(&name)
-                            && qualifier.as_ref().is_none_or(|q| quals.contains(q))
-                    });
-                    if hit {
-                        self.error.get_or_insert_with(|| Self::fail(&name));
-                    }
+                let mut select = select.clone();
+                for from in &mut select.from {
+                    self.conditions(from);
                 }
-                let mut outer = Correlated {
-                    sources: &sources,
-                    ambiguity: self,
-                    scopes: Vec::new(),
-                    derived: 0,
-                    found: None,
-                };
-                let _ = Visit::visit(&**select, &mut outer);
-                if let Some(name) = outer.found {
-                    self.error.get_or_insert_with(|| Self::fail(&name));
-                }
+                self.references(&*select, &sources);
             }
             SetExpr::SetOperation { left, right, .. } => {
                 self.select(left);
@@ -2185,6 +2230,7 @@ impl SqlQuery {
             }
             ControlFlow::<()>::Continue(())
         });
+        crate::unnamed::hide_inner_names(&mut query, columns);
         *query
     }
 

@@ -134,7 +134,7 @@ fn constraint(operator: &JoinOperator) -> Option<&JoinConstraint> {
 }
 
 /// Whether a join of `tables`, also in parentheses, merges columns.
-fn merges(tables: &TableWithJoins) -> bool {
+pub(crate) fn merges(tables: &TableWithJoins) -> bool {
     let nested = |factor: &TableFactor| matches!(factor, TableFactor::NestedJoin { table_with_joins, .. } if merges(table_with_joins));
     nested(&tables.relation)
         || tables.joins.iter().any(|join| {

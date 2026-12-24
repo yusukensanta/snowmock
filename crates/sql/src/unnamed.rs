@@ -1,0 +1,481 @@
+//! Subqueries in FROM without an alias (#362).
+//!
+//! In Snowflake nothing outside such a subquery sees the tables inside it:
+//! `a.id` beside `(SELECT id FROM a)` is the `a` of a query further out, or an
+//! invalid identifier. The engine only hides them behind an alias, so each of
+//! these subqueries gets one that nobody writes. [`without_hidden`] takes it
+//! out of the engine's messages.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::ControlFlow;
+
+use sqlparser::ast::{
+    ExcludeSelectItem, Expr, Ident, JoinOperator, Query, Select, SelectItem,
+    SelectItemQualifiedWildcardKind, SetExpr, TableAlias, TableFactor, TableWithJoins, VisitMut,
+    VisitorMut, WildcardAdditionalOptions,
+};
+
+use crate::query::{ColumnsOf, column_name, number_repeats, parts};
+use crate::using::merges;
+
+/// Starts a made-up alias; a number follows. A column's repeat has the number
+/// right after U+001F ([`crate::column_name`]).
+const HIDDEN: &str = "\u{1f}q";
+
+/// Gives every subquery in a FROM of `query` that has no alias a hidden one.
+/// Runs on the query as the engine gets it, with the tables' full names, so
+/// that nothing before it takes the alias for a written one.
+///
+/// Under an alias the engine has names of its own for the repeats in a
+/// wildcard (`ID:1`), so a wildcard that repeats a name is written out. Where
+/// that needs columns that aren't known, the subquery stays without an alias.
+pub(crate) fn hide_inner_names(query: &mut Query, columns: &ColumnsOf<'_>) {
+    let _ = VisitMut::visit(
+        query,
+        &mut Hide {
+            columns,
+            ctes: BTreeMap::new(),
+            seen: 0,
+        },
+    );
+}
+
+/// A column that a SELECT list or a FROM gives.
+#[derive(Clone)]
+struct Column {
+    /// Its name in the engine.
+    name: String,
+    /// Its value, when that can be written.
+    expr: Option<Expr>,
+}
+
+/// A table or subquery of a FROM: what it can be called, and its columns.
+struct Source {
+    qualifier: Vec<Ident>,
+    columns: Vec<Column>,
+}
+
+struct Hide<'a> {
+    columns: &'a ColumnsOf<'a>,
+    /// The columns of the CTEs seen so far, when known.
+    ctes: BTreeMap<String, Option<Vec<String>>>,
+    seen: usize,
+}
+
+impl VisitorMut for Hide<'_> {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
+        for cte in query.with.iter().flat_map(|with| &with.cte_tables) {
+            let columns = self.output(&cte.query.body, Some(&cte.alias));
+            // With two CTEs of one name it isn't clear here which one is meant.
+            self.ctes
+                .entry(cte.alias.name.value.clone())
+                .and_modify(|known| *known = None)
+                .or_insert(columns);
+        }
+        ControlFlow::Continue(())
+    }
+
+    // The subqueries inside it have their aliases by now.
+    fn post_visit_table_factor(&mut self, factor: &mut TableFactor) -> ControlFlow<()> {
+        if let TableFactor::Derived {
+            alias: alias @ None,
+            subquery,
+            ..
+        } = factor
+            && self.write_out(&mut subquery.body)
+        {
+            self.seen += 1;
+            *alias = Some(TableAlias {
+                explicit: true,
+                name: Ident::with_quote('"', format!("{HIDDEN}{}", self.seen)),
+                columns: Vec::new(),
+                at: None,
+            });
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+impl Hide<'_> {
+    /// Writes out the wildcards of each SELECT in `body` that repeats a name.
+    /// False when one might and its columns aren't known.
+    fn write_out(&self, body: &mut SetExpr) -> bool {
+        match body {
+            SetExpr::Select(select) => {
+                if !select.projection.iter().any(is_wildcard) || is_one_source(select) {
+                    return true;
+                }
+                let Some(lists) = self.lists(select) else {
+                    return false;
+                };
+                if distinct(lists.iter().flatten()) {
+                    return true;
+                }
+                let mut items = Vec::new();
+                for (item, list) in select.projection.iter().zip(lists) {
+                    if !is_wildcard(item) {
+                        items.push(item.clone());
+                        continue;
+                    }
+                    for column in list {
+                        let Some(expr) = column.expr else {
+                            return false;
+                        };
+                        items.push(SelectItem::ExprWithAlias {
+                            expr,
+                            alias: Ident::with_quote('"', column_name(&column.name)),
+                        });
+                    }
+                }
+                select.projection = number_repeats(items);
+                true
+            }
+            SetExpr::SetOperation { left, right, .. } => {
+                // Both, whatever the first gives.
+                let left = self.write_out(left);
+                self.write_out(right) && left
+            }
+            SetExpr::Query(query) => self.write_out(&mut query.body),
+            _ => true,
+        }
+    }
+
+    /// The engine names of the columns of a query under `alias`.
+    fn output(&self, body: &SetExpr, alias: Option<&TableAlias>) -> Option<Vec<String>> {
+        if let Some(alias) = alias
+            && !alias.columns.is_empty()
+        {
+            return Some(alias.columns.iter().map(|c| c.name.value.clone()).collect());
+        }
+        match body {
+            SetExpr::Select(select) => {
+                let list = self.lists(select)?.concat();
+                distinct(&list).then(|| list.into_iter().map(|c| c.name).collect())
+            }
+            SetExpr::SetOperation { left, .. } => self.output(left, None),
+            SetExpr::Query(query) => self.output(&query.body, None),
+            _ => None,
+        }
+    }
+
+    /// The columns that each item of a SELECT list gives.
+    fn lists(&self, select: &Select) -> Option<Vec<Vec<Column>>> {
+        let mut sources = Vec::new();
+        if select.projection.iter().any(is_wildcard) {
+            for tables in &select.from {
+                self.tables(tables, &mut sources)?;
+            }
+        }
+        select
+            .projection
+            .iter()
+            .map(|item| match item {
+                SelectItem::ExprWithAlias { alias, .. } => Some(vec![Column {
+                    name: alias.value.clone(),
+                    expr: None,
+                }]),
+                SelectItem::Wildcard(options) => {
+                    let all = sources.iter().flat_map(|s| s.columns.iter().cloned());
+                    apply(all.collect(), options)
+                }
+                SelectItem::QualifiedWildcard(
+                    SelectItemQualifiedWildcardKind::ObjectName(name),
+                    options,
+                ) => {
+                    let written = parts(name);
+                    let mut named = sources.iter().filter(|source| {
+                        let name: Vec<_> = source.qualifier.iter().map(|q| &q.value).collect();
+                        name.ends_with(&written.iter().collect::<Vec<_>>())
+                    });
+                    match (named.next(), named.next()) {
+                        (Some(source), None) => apply(source.columns.clone(), options),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Adds the sources of a FROM in the order of `*`.
+    fn tables(&self, tables: &TableWithJoins, sources: &mut Vec<Source>) -> Option<()> {
+        use JoinOperator as J;
+        if merges(tables) {
+            return None;
+        }
+        self.source(&tables.relation, sources)?;
+        for join in &tables.joins {
+            match join.join_operator {
+                J::Join(_)
+                | J::Inner(_)
+                | J::Left(_)
+                | J::LeftOuter(_)
+                | J::Right(_)
+                | J::RightOuter(_)
+                | J::FullOuter(_)
+                | J::CrossJoin(_)
+                | J::AsOf { .. } => self.source(&join.relation, sources)?,
+                _ => return None,
+            }
+        }
+        Some(())
+    }
+
+    fn source(&self, factor: &TableFactor, sources: &mut Vec<Source>) -> Option<()> {
+        let (name, alias, columns) = match factor {
+            TableFactor::Table {
+                name,
+                alias,
+                args: None,
+                ..
+            } => {
+                let name = parts(name);
+                let columns = match name.as_slice() {
+                    [one] if self.ctes.contains_key(one) => self.ctes[one].clone(),
+                    _ => (self.columns)(&name),
+                };
+                (name, alias, columns)
+            }
+            TableFactor::Derived {
+                subquery, alias, ..
+            } => (Vec::new(), alias, self.output(&subquery.body, None)),
+            TableFactor::NestedJoin {
+                table_with_joins,
+                alias: None,
+            } => return self.tables(table_with_joins, sources),
+            _ => return None,
+        };
+        let columns = match alias {
+            Some(alias) if !alias.columns.is_empty() => {
+                alias.columns.iter().map(|c| c.name.value.clone()).collect()
+            }
+            _ => columns?,
+        };
+        let qualifier: Vec<Ident> = match alias {
+            Some(alias) => vec![alias.name.clone()],
+            None => name
+                .into_iter()
+                .map(|part| Ident::with_quote('"', part))
+                .collect(),
+        };
+        let columns = columns
+            .into_iter()
+            .map(|name| {
+                let mut ids = qualifier.clone();
+                ids.push(Ident::with_quote('"', &name));
+                Column {
+                    name,
+                    expr: (!qualifier.is_empty()).then_some(Expr::CompoundIdentifier(ids)),
+                }
+            })
+            .collect();
+        sources.push(Source { qualifier, columns });
+        Some(())
+    }
+}
+
+fn is_wildcard(item: &SelectItem) -> bool {
+    matches!(
+        item,
+        SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..)
+    )
+}
+
+/// Whether `select` is one wildcard over one table or subquery, which has no
+/// repeats in the engine.
+fn is_one_source(select: &Select) -> bool {
+    matches!(
+        (select.projection.as_slice(), select.from.as_slice()),
+        ([_], [from]) if from.joins.is_empty()
+            && !matches!(from.relation, TableFactor::NestedJoin { .. })
+    )
+}
+
+fn distinct<'c>(columns: impl IntoIterator<Item = &'c Column>) -> bool {
+    let mut seen = BTreeSet::new();
+    columns.into_iter().all(|column| seen.insert(&column.name))
+}
+
+/// The columns of a wildcard with `options`; none when they need more than
+/// the names.
+fn apply(columns: Vec<Column>, options: &WildcardAdditionalOptions) -> Option<Vec<Column>> {
+    if options.opt_ilike.is_some()
+        || options.opt_except.is_some()
+        || options.opt_rename.is_some()
+        || options.opt_alias.is_some()
+    {
+        return None;
+    }
+    let excluded = match &options.opt_exclude {
+        Some(ExcludeSelectItem::Single(name)) => std::slice::from_ref(name),
+        Some(ExcludeSelectItem::Multiple(names)) => names,
+        None => &[],
+    };
+    let excluded: BTreeSet<String> = excluded.iter().filter_map(|n| parts(n).pop()).collect();
+    Some(
+        columns
+            .into_iter()
+            .filter(|column| !excluded.contains(&column.name))
+            .map(|column| Column {
+                // The new values of a REPLACE aren't looked at.
+                expr: column.expr.filter(|_| options.opt_replace.is_none()),
+                ..column
+            })
+            .collect(),
+    )
+}
+
+/// Whether `name`, that of a table in the engine, was made up here.
+#[must_use]
+pub fn is_hidden_alias(name: &str) -> bool {
+    name.starts_with(HIDDEN)
+}
+
+/// `text`, a message of the engine, without the aliases that subqueries got
+/// here: a column of such a subquery has no qualifier.
+#[must_use]
+pub fn without_hidden(text: &str) -> String {
+    let mut out = text.to_string();
+    // As they are, and as Rust's debug format writes them.
+    for hidden in [HIDDEN, "\\u{1f}q"] {
+        while let Some(at) = out.find(hidden) {
+            let digits =
+                |s: &str| s.len() - s.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+            let mut end = at + hidden.len();
+            end += digits(&out[end..]);
+            let mut start = at;
+            // The quotes go only with the dot, which leaves `table: ""` readable.
+            if out[..start].ends_with('"') && out[end..].starts_with("\".") {
+                start -= 1;
+                end += 2;
+            } else if out[end..].starts_with('.') {
+                end += 1;
+            }
+            out.replace_range(start..end, "");
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use sqlparser::ast::Statement;
+    use sqlparser::dialect::SnowflakeDialect;
+    use sqlparser::parser::Parser;
+
+    use super::without_hidden;
+    use crate::{ObjName, SqlQuery};
+
+    fn engine(sql: &str) -> String {
+        let Statement::Query(query) = Parser::parse_sql(&SnowflakeDialect {}, sql)
+            .unwrap()
+            .remove(0)
+        else {
+            panic!("{sql}")
+        };
+        SqlQuery::new(*query, sql)
+            .render_checked(&ObjName::clone, &|table| match table.last()?.as_str() {
+                "A" => Some(vec!["ID".into(), "X".into()]),
+                "B" => Some(vec!["ID".into(), "Y".into()]),
+                _ => None,
+            })
+            .unwrap()
+            .replace('"', "")
+            .replace('\u{1f}', "~")
+    }
+
+    #[test]
+    fn subqueries_without_an_alias_get_a_hidden_one() {
+        for (sql, want) in [
+            (
+                "select id from (select id from a)",
+                "SELECT ID AS ID FROM (SELECT ID AS ID FROM A) AS ~q1",
+            ),
+            (
+                "select * from (select * from (select id from a)), (select id from b)",
+                "SELECT * FROM (SELECT * FROM (SELECT ID AS ID FROM A) AS ~q1) AS ~q2, \
+                 (SELECT ID AS ID FROM B) AS ~q3",
+            ),
+            (
+                "select 1 as c from b where exists (select 1 as c from (select id from a) where id = b.id)",
+                "SELECT 1 AS C FROM B WHERE EXISTS (SELECT 1 AS C FROM \
+                 (SELECT ID AS ID FROM A) AS ~q1 WHERE ID = B.ID)",
+            ),
+            (
+                "with w as (select id from (select id from a)) select id from w, lateral (select 1 as c)",
+                "WITH W AS (SELECT ID AS ID FROM (SELECT ID AS ID FROM A) AS ~q1) \
+                 SELECT ID AS ID FROM W, LATERAL (SELECT 1 AS C) AS ~q2",
+            ),
+        ] {
+            assert_eq!(engine(sql), want, "{sql}");
+        }
+    }
+
+    #[test]
+    fn other_sources_keep_their_names() {
+        for (sql, want) in [
+            (
+                "select id from (select id from a) q",
+                "SELECT ID AS ID FROM (SELECT ID AS ID FROM A) Q",
+            ),
+            (
+                "select a.id from (a join b on a.id = b.id)",
+                "SELECT A.ID AS ID FROM (A JOIN B ON A.ID = B.ID)",
+            ),
+            (
+                "select column1 from (values (1))",
+                "SELECT COLUMN1 AS COLUMN1 FROM (VALUES (1)) AS $VALUES1 (COLUMN1)",
+            ),
+        ] {
+            assert_eq!(engine(sql), want, "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_wildcard_that_repeats_a_name_is_written_out() {
+        for (sql, want) in [
+            (
+                "select * from (select * from a, b)",
+                "SELECT * FROM (SELECT A.ID AS ID, A.X AS X, B.ID AS ID~2, B.Y AS Y FROM A, B) AS ~q1",
+            ),
+            (
+                "select * from (select t.*, x as y, * from (b t join (select x from a) on true))",
+                "SELECT * FROM (SELECT T.ID AS ID, T.Y AS Y, X AS Y~2, T.ID AS ID~2, T.Y AS Y~3, ~q1.X AS X \
+                 FROM (B T JOIN (SELECT X AS X FROM A) AS ~q1 ON true)) AS ~q2",
+            ),
+            // Not when the names differ.
+            (
+                "select * from (select * exclude id from a, b)",
+                "SELECT * FROM (SELECT * EXCLUDE ID FROM A, B) AS ~q1",
+            ),
+            // Nor without knowing the columns: no alias, as the engine would
+            // give the repeats other names.
+            (
+                "select * from (select * from a, c)",
+                "SELECT * FROM (SELECT * FROM A, C)",
+            ),
+            (
+                "select * from (select * from c)",
+                "SELECT * FROM (SELECT * FROM C) AS ~q1",
+            ),
+        ] {
+            assert_eq!(engine(sql), want, "{sql}");
+        }
+    }
+
+    #[test]
+    fn messages_dont_show_the_alias() {
+        for (text, want) in [
+            ("column \"\u{1f}q1\".\"X\" must", "column \"X\" must"),
+            ("column \"\u{1f}q12.X\" must", "column \"X\" must"),
+            ("f(\u{1f}q1.X, \u{1f}q2.Y)", "f(X, Y)"),
+            ("Bare { table: \"\\u{1f}q1\" }", "Bare { table: \"\" }"),
+            ("Q.ID\u{1f}2", "Q.ID\u{1f}2"),
+        ] {
+            assert_eq!(without_hidden(text), want);
+        }
+    }
+}

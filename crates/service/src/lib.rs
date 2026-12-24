@@ -7124,10 +7124,156 @@ mod tests {
                 "select id from t natural left join u where id >= 5",
                 "select t.id from t left join u on t.id = u.id where t.id >= 5",
             ),
+            (
+                "select id from (select * from (select id from t)) where id = 4",
+                "select id from t where id = 4",
+            ),
         ] {
             assert_eq!(scan(using), scan(on), "{using}");
             assert!(scan(using).partitions_scanned < scan(using).partitions_total);
         }
+    }
+
+    #[test]
+    fn a_subquery_without_an_alias_hides_its_tables() {
+        let svc = service();
+        let token = login(&svc).session_token;
+        for sql in [
+            "create database d",
+            "create table a (id int, x int)",
+            "create table b (id int, y int)",
+            "insert into a values (1, 11), (2, 12), (3, 13)",
+            "insert into b values (1, 21)",
+        ] {
+            run(&svc, &token, sql);
+        }
+        for (sql, want) in [
+            // Recorded on Snowflake 2026-12-24 (#362).
+            (
+                "select id from a where exists \
+                 (select 1 from (select id from a where id = 1) where id = a.id)",
+                &["1"][..],
+            ),
+            (
+                "select id from a where exists \
+                 (select 1 from (select id, id+1 k from a where id = 1) where k = a.id)",
+                &["2"],
+            ),
+            (
+                "select id, (select max(x) from (select id, x from a where id < 3) \
+                 where id = a.id) m from a",
+                &["1 11", "2 12", "3 -"],
+            ),
+            (
+                "select a.id from a, (select id from a where id = 1)",
+                &["1", "2", "3"],
+            ),
+            // The same rule elsewhere.
+            (
+                "select id from a where id in (select k from (select id + 1 k from a) where k = a.id)",
+                &["2", "3"],
+            ),
+            (
+                "select * from (select id from a where id < 3), (select id from a where id = 3)",
+                &["1 3", "2 3"],
+            ),
+            (
+                "select a.id, k from a, lateral (select max(y) k from (select * from b) where id = a.id)",
+                &["1 21", "2 -", "3 -"],
+            ),
+            (
+                "select id from a where exists (select 1 from (select id from \
+                 (select id from a where id < 3) where id > 1) where id = a.id)",
+                &["2"],
+            ),
+            (
+                "select id from a join b using (id) where exists \
+                 (select 1 from (select x from a where id = 1) where x = a.x)",
+                &["1"],
+            ),
+            (
+                "select id from a where exists (select 1 from \
+                 (select id from a where id = 1 union all select id from b) where id = a.id)",
+                &["1"],
+            ),
+            ("select a.x, b.y from (a join b on a.id = b.id)", &["11 21"]),
+            // A condition that reads the outer row from inside.
+            (
+                "select a.id, d.k from a, lateral \
+                 (select k from (select max(y) k from b where b.id = a.id)) d",
+                &["1 21", "2 -", "3 -"],
+            ),
+            (
+                "select id, (select k from (select count(*) k from b where b.id = a.id)) k from a",
+                &["1 1", "2 0", "3 0"],
+            ),
+        ] {
+            assert_eq!(sorted(&svc, &token, sql), want, "{sql}");
+        }
+        for (sql, name) in [
+            ("select b.y from (select * from b)", "B.Y"), // recorded
+            ("select id from (select id from a) order by a.id", "A.ID"),
+            ("select nope from (select id from a)", "NOPE"),
+        ] {
+            let (code, _, message) = failure(&svc, &token, sql);
+            assert_eq!(code, "000904", "{sql}");
+            assert!(
+                message.ends_with(&format!("invalid identifier '{name}'")),
+                "{message}"
+            );
+        }
+        // The alias made up for the engine is in no message.
+        for sql in [
+            "select sum(id), x from (select * from a)",
+            "select *, id from (select id from a), (select y from b)",
+        ] {
+            let (_, _, message) = failure(&svc, &token, sql);
+            assert!(!message.contains('\u{1f}'), "{message:?}");
+        }
+        for (sql, want) in [
+            ("select *, x + 1 from (select * from a)", "ID X X + 1"),
+            // The engine would call the second one `ID:1`.
+            ("select * from (select * from a, b)", "ID X ID Y"),
+            (
+                "select * from (select * from a join b on a.id = b.id)",
+                "ID X ID Y",
+            ),
+            (
+                "select * from (select * from (select * from a, b), (select id from b))",
+                "ID X ID Y ID",
+            ),
+            (
+                "with w as (select * from b) \
+                 select * from (select *, 1 as id from (a cross join w) union all select *, 2 from a, b)",
+                "ID X ID Y ID",
+            ),
+        ] {
+            let out = run(&svc, &token, sql);
+            let names: Vec<_> = out.columns.iter().map(|c| c.name.as_str()).collect();
+            assert_eq!(names.join(" "), want, "{sql}");
+        }
+        for sql in [
+            "select id from (select * from a, b)",
+            "select x from (select * from a join b on a.id = b.id) where id = 1",
+            "select 1 from (select * from a, b) join (select id k from a) on id = k",
+        ] {
+            assert_eq!(failure(&svc, &token, sql).0, "002028", "{sql}");
+        }
+        // An `ON` doesn't see the tables joined after it.
+        assert_eq!(
+            sorted(
+                &svc,
+                &token,
+                "select k from a join (select id k from b) on id = k cross join (select * from b, b t)",
+            ),
+            ["1"]
+        );
+        run(
+            &svc,
+            &token,
+            "insert into b select id, x from (select * from a) where id > 1",
+        );
+        assert_eq!(sorted(&svc, &token, "select id from b"), ["1", "2", "3"]);
     }
 
     #[test]

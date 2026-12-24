@@ -1,6 +1,6 @@
 # Joins
 
-Notes on the merged key column of `JOIN … USING (…)` and `NATURAL JOIN`, recorded on Snowflake 2026-12-24 (#350), and on the [order of inner joins](#the-order-of-inner-joins) (#361).
+Notes on the merged key column of `JOIN … USING (…)` and `NATURAL JOIN`, recorded on Snowflake 2026-12-24 (#350), on the [order of inner joins](#the-order-of-inner-joins) (#361), and on the [names inside a subquery without an alias](#a-subquery-in-from-without-an-alias) (#362).
 
 ## How Snowflake does it
 
@@ -15,6 +15,12 @@ A join with `USING` or `NATURAL` merges each key column of the two sides ([JOIN]
 - A qualifier in the list is ignored, even one that names no table (`USING (zz.id)`).
 - A key that one side doesn't have fails with `002004`, one that a side has twice (`a JOIN b ON … JOIN c USING (id)`) with `002028`, and one listed twice with `002025`. `002028` also reports an unqualified key that a later table has too, and an `EXCLUDE`, `REPLACE` or `RENAME` of a name that two tables have. Two tables with one alias fail with `002027`, also when the tables differ. A join in parentheses takes no alias (`000989`).
 - In `SELECT a.id … ORDER BY ABS(id)` the `id` is the output column, `a.id`, not the key. The same holds with `DISTINCT` or `GROUP BY a.id`, in `RANK() OVER (ORDER BY id)`, and for a computed output (`-y AS id`). In the SELECT list and in `WHERE`, `id` is the key even beside `-y AS id`.
+
+A subquery in `FROM` needs no alias, and nothing outside it sees its tables (recorded 2026-12-24, #362). With `a(id, x)` and `b(id, y)`:
+
+- In `SELECT id FROM a WHERE EXISTS (SELECT 1 FROM (SELECT id FROM a WHERE id = 1) WHERE id = a.id)` the last `a.id` is the outer row's.
+- `SELECT b.y FROM (SELECT * FROM b)` fails with `000904`, `invalid identifier 'B.Y'`.
+- `SELECT a.id FROM a, (SELECT id FROM a WHERE id = 1)` reads the first `a`.
 
 ## How snowmock does it
 
@@ -39,7 +45,21 @@ The engine takes a tree of inner, comma and cross joins apart and joins the inpu
 
 So the order written decides whether a conversion reads a row that another join excludes, except in a tree that would lose a condition. The engine has fixes for the lost and mixed conditions after version 56 ([datafusion#27066](https://github.com/apache/datafusion/pull/27066), [datafusion#27222](https://github.com/apache/datafusion/pull/27222)). With them it still joins `a` with every row of `c` in the example.
 
+### A subquery in FROM without an alias
+
+The engine hides the tables of a subquery only behind an alias. Without one it read `a.id` above from the inner `a`. So `unnamed.rs` in `snowmock-sql` gives each such subquery an alias, U+001F and `q1`, `q2` and so on. This happens after the other rewriting, so none of that takes it for a written alias, and it is taken out of the engine's error messages. `(a JOIN b)` in parentheses is a join and keeps its names.
+
+Under an alias the engine calls the second `id` of a wildcard `id:1`. A wildcard that repeats a name, as in `(SELECT * FROM a, b)`, is therefore written out first, with snowmock's names for the repeats, and using such a name fails with `002028`. Where that isn't possible, because the columns aren't known or the wildcard has an option such as `RENAME` or `REPLACE`, the subquery gets no alias if a name could repeat.
+
+The engine can't move a correlated condition out through an alias that hides the column it needs, as in `LATERAL (SELECT k FROM (SELECT MAX(y) k FROM b WHERE b.id = a.id))`. `hidden_aliases.rs` in `snowmock-exec` therefore turns a hidden alias above such a condition into a projection with the same column names, to which the engine can add the column.
+
 ## Differences
+
+- **Versions up to v0.14.10** let names outside a subquery without an alias read the tables inside it (#362). A correlated condition could compare the inner table with itself and return wrong rows, `SELECT b.y FROM (SELECT * FROM b)` worked, and the same table beside such a subquery failed with `000013`.
+- **A qualifier that is only inside such a subquery** fails with `000904` in every clause, `ORDER BY a.id` and `f.public.b.y` included. Only the select list is recorded. `SELECT b.* FROM (SELECT * FROM b)` fails with `000013`; Snowflake's code isn't recorded.
+- **A correlated condition below an alias that someone wrote** still fails with `000904` when the alias hides its column: `LATERAL (SELECT k FROM (SELECT MAX(y) k FROM b WHERE b.id = a.id) q)`. Without `q` it works.
+- **A subquery without an alias whose wildcard could repeat a name of unknown columns** still shows its tables, for example over a CTE that itself repeats a name in a wildcard.
+- **A reference to the outer row from two subqueries further in** isn't supported and fails with `000904` or `000013`. Versions up to v0.14.10 ran some of these when a table inside a subquery without an alias had the same name.
 
 - **A conversion in an `ON` can read rows that another join excludes.** With text in `b.s` that isn't a number, in a row that `d` excludes, these fail here with `100038`. Snowflake returns the rows for the first five (recorded 2026-12-24, #361):
   - when the excluding table is written after the conversion: `FROM b JOIN c ON b.id = c.id JOIN a ON a.id = COALESCE(b.s::INT, c.x) JOIN d ON d.id = b.id`. With `d` first it works, as in `FROM d, b JOIN c … WHERE d.id = b.id`;

@@ -25,6 +25,7 @@ mod session;
 mod show;
 mod source;
 mod types;
+mod unnamed;
 mod using;
 mod variable;
 
@@ -46,6 +47,7 @@ pub use query::{
     column_name, engine_expr,
 };
 pub use session::{SessionChange, SessionValue};
+pub use unnamed::{is_hidden_alias, without_hidden};
 pub use variable::count_mismatch as variable_count_mismatch;
 
 /// A context function: its value comes from the session, not the data.
