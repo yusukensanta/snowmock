@@ -134,7 +134,8 @@ Done when a query profile shows pruned partitions.
 - ⬜ Format strings in `TO_CHAR`, `TO_DATE` and `TO_TIMESTAMP` (#355)
 - ⬜ `VARIANT`, `OBJECT`, `ARRAY`, path access and `FLATTEN`
 - ⬜ `TABLE(…)` functions, `PIVOT`, `TOP`, `LIKE ANY`
-- ⬜ User-defined functions, procedures and `EXECUTE IMMEDIATE`
+- 🟡 User-defined functions and procedures are stored, and can't be called
+- ⬜ `EXECUTE IMMEDIATE`
 - ⬜ Conformance runner and cases
 
 Done when 60% of the core conformance cases pass.
@@ -184,7 +185,7 @@ Done when the criteria below are met.
 
 Milestones describe areas, not a strict order. Decided on 2026-12-24:
 
-1. **Wrong answers:** functions marked `differs` in the registry (#384), clauses that are ignored (#354), format strings (#355), and every other open issue about a silently wrong result (#301, #317, #336, #345, #346, #351, #362).
+1. **Wrong answers:** functions marked `differs` in the registry (#384), clauses that are ignored (#354), format strings (#355), and every other open issue about a silently wrong result (#287, #301, #317, #336, #345, #346, #351, #362).
 2. **Basic SQL:** `UPDATE`, `DELETE`, `MERGE`, `TRUNCATE`; views and `CREATE TABLE … AS`; common functions, starting with `DATEADD` and `DATEDIFF`.
 3. **The rest of M2,** then `VARIANT` and `FLATTEN`, then transactions and Time Travel.
 4. **M5 to M8.**
