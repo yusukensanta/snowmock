@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.14.11](https://github.com/yusukensanta/snowmock/compare/v0.14.10...v0.14.11) (2026-12-24)
+
+
+### Bug Fixes
+
+* **sql:** a long or deep statement no longer stops the server ([#364](https://github.com/yusukensanta/snowmock/issues/364)) ([074aafb](https://github.com/yusukensanta/snowmock/commit/074aafbf4646753e34c76f1e29973859bf137dba))
+
 ## [0.14.10](https://github.com/yusukensanta/snowmock/compare/v0.14.9...v0.14.10) (2026-12-24)
 
 
