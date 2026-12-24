@@ -680,7 +680,9 @@ fn written_name(text: &str) -> String {
 /// Maps engine errors to Snowflake's where there is a clear equivalent.
 fn engine_error(e: &DataFusionError) -> SfError {
     if let Some(sf) = now::sf_cause(e) {
-        return sf.clone();
+        let mut sf = sf.clone();
+        sf.message = snowmock_sql::without_hidden(&sf.message);
+        return sf;
     }
     let text = snowmock_sql::without_hidden(&e.to_string());
     if let Some(sf) = cast::error(&text) {

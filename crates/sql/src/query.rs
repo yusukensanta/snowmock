@@ -13,6 +13,7 @@
 //! Snowflake would give the column. A name repeated within one projection gets
 //! a suffix the engine needs and [`column_name`] removes.
 
+use crate::ctes::Ctes;
 use crate::placeholder::{Placeholder, Positions};
 use crate::source::{Source, computed_name};
 use std::collections::{BTreeMap, BTreeSet};
@@ -23,13 +24,12 @@ use snowmock_core::SfType;
 use snowmock_core::types::MAX_NUMBER_PRECISION;
 use sqlparser::ast::{
     CaseWhen, CastKind, DataType, ExactNumberInfo, ExcludeSelectItem, Expr, Function, FunctionArg,
-    FunctionArgExpr, FunctionArgumentList, FunctionArguments, GroupByExpr, Ident, JoinConstraint,
-    JoinOperator, ObjectName, ObjectNamePart, Query, RenameSelectItem, Select, SelectItem,
+    FunctionArgExpr, FunctionArgumentList, FunctionArguments, Ident, JoinConstraint, JoinOperator,
+    ObjectName, ObjectNamePart, Query, RenameSelectItem, Select, SelectItem,
     SelectItemQualifiedWildcardKind, SetExpr, TableAlias, TableAliasColumnDef, TableFactor,
     TableWithJoins, TimezoneInfo, Visit, VisitMut, Visitor, VisitorMut, WildcardAdditionalOptions,
     visit_relations,
 };
-use sqlparser::tokenizer::Span;
 
 use crate::names::ObjName;
 
@@ -959,658 +959,6 @@ fn known_columns(body: &SetExpr) -> Option<Vec<String>> {
     }
 }
 
-/// The names of the repeats in one SELECT list, as [`repeated_outputs`].
-fn repeated_in(select: &Select, ctes: &Repeated) -> BTreeSet<String> {
-    let mut repeated = BTreeSet::new();
-    for item in &select.projection {
-        let qualifier = match item {
-            SelectItem::ExprWithAlias { alias, .. } if is_repeat(&alias.value) => {
-                repeated.insert(column_name(&alias.value).to_string());
-                continue;
-            }
-            SelectItem::Wildcard(_) => None,
-            SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(name), _) => {
-                parts(name).pop()
-            }
-            _ => continue,
-        };
-        // A wildcard passes on what its sources repeat.
-        for from in &select.from {
-            let joined = from.joins.iter().map(|join| &join.relation);
-            for factor in std::iter::once(&from.relation).chain(joined) {
-                passed_on(factor, qualifier.as_deref(), ctes, &mut repeated);
-            }
-        }
-    }
-    repeated
-}
-
-/// Adds the names that `factor` repeats, as a wildcard with `qualifier` gives
-/// them: unlike in a reference, the column list of an alias counts.
-fn passed_on(
-    factor: &TableFactor,
-    qualifier: Option<&str>,
-    ctes: &Repeated,
-    out: &mut BTreeSet<String>,
-) {
-    let (name, alias, inner) = match factor {
-        TableFactor::Derived {
-            subquery, alias, ..
-        } => (None, alias, repeated_outputs(&subquery.body, ctes)),
-        TableFactor::Table { name, alias, .. } => {
-            let [ObjectNamePart::Identifier(id)] = name.0.as_slice() else {
-                return;
-            };
-            let Some(names) = ctes.get(&id.value) else {
-                return;
-            };
-            (Some(&id.value), alias, names.clone())
-        }
-        TableFactor::NestedJoin {
-            table_with_joins, ..
-        } => {
-            passed_on(&table_with_joins.relation, qualifier, ctes, out);
-            for join in &table_with_joins.joins {
-                passed_on(&join.relation, qualifier, ctes, out);
-            }
-            return;
-        }
-        _ => return,
-    };
-    let called = alias.as_ref().map(|a| &a.name.value).or(name);
-    if qualifier.is_none_or(|q| called.is_some_and(|c| c == q)) {
-        out.extend(source_repeats(alias.as_ref(), inner));
-    }
-}
-
-/// Whether an engine name has a repeat's number, which [`HIDDEN`] isn't.
-fn is_repeat(engine: &str) -> bool {
-    let name = column_name(engine);
-    name != engine && engine != repeat_name(name.to_string(), HIDDEN)
-}
-
-/// The names of the columns of a subquery or CTE, when known. An alias with a
-/// column list gives others, unless the list only writes out the same names
-/// ([`crate::using`] adds such lists).
-fn source_columns(alias: Option<&TableAlias>, body: &SetExpr) -> Option<BTreeSet<String>> {
-    let shown = |name: &str| column_name(name).to_string();
-    let known: BTreeSet<String> = known_columns(body)?.iter().map(|c| shown(c)).collect();
-    let list = alias.map_or(&[][..], |a| &a.columns);
-    let listed: BTreeSet<String> = list.iter().map(|c| shown(&c.name.value)).collect();
-    (list.is_empty() || listed == known).then_some(known)
-}
-
-/// The names a query's result repeats: those of the aliases that carry a
-/// repeat suffix, at whatever depth wildcards take them from. A set operation
-/// has the names of its left side.
-fn repeated_outputs(body: &SetExpr, ctes: &Repeated) -> BTreeSet<String> {
-    match body {
-        SetExpr::Select(select) => repeated_in(select, ctes),
-        SetExpr::SetOperation { left, .. } => repeated_outputs(left, ctes),
-        SetExpr::Query(q) => repeated_outputs(&q.body, ctes),
-        _ => BTreeSet::new(),
-    }
-}
-
-/// The names a CTE repeats: those of its column list when it has one
-/// (`c(b, a) as (…)`; a list can repeat a name itself), otherwise those
-/// `inner` repeats. A column list on a derived table or on a reference
-/// (`d(b, a)`) doesn't count: Snowflake checks the inner names first (recorded
-/// 2026-12-19, #142).
-fn source_repeats(alias: Option<&TableAlias>, inner: BTreeSet<String>) -> BTreeSet<String> {
-    let Some(alias) = alias.filter(|a| !a.columns.is_empty()) else {
-        return inner;
-    };
-    let mut seen = BTreeSet::new();
-    let mut repeated = BTreeSet::new();
-    for column in &alias.columns {
-        let mut id = column.name.clone();
-        canon_ident(&mut id);
-        let name = column_name(&id.value).to_string();
-        if !seen.insert(name.clone()) {
-            repeated.insert(name);
-        }
-    }
-    repeated
-}
-
-/// Whether the identifier comes from the statement text. The columns a
-/// wildcard is expanded to don't: they name what the user didn't.
-fn written(id: &Ident) -> bool {
-    id.span != Span::empty()
-}
-
-/// The column references of an expression tree, not those of the subqueries
-/// inside it: unqualified ones, and the qualifier of qualified ones.
-#[derive(Default)]
-struct References {
-    depth: usize,
-    found: Vec<(Option<String>, String)>,
-}
-
-impl Visitor for References {
-    type Break = ();
-
-    fn pre_visit_query(&mut self, _: &Query) -> ControlFlow<()> {
-        self.depth += 1;
-        ControlFlow::Continue(())
-    }
-
-    fn post_visit_query(&mut self, _: &Query) -> ControlFlow<()> {
-        self.depth -= 1;
-        ControlFlow::Continue(())
-    }
-
-    fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
-        if self.depth == 0 {
-            match expr {
-                Expr::Identifier(id) if written(id) => self.found.push((None, id.value.clone())),
-                Expr::CompoundIdentifier(ids) if ids.len() >= 2 && written(&ids[ids.len() - 1]) => {
-                    self.found.push((
-                        Some(ids[ids.len() - 2].value.clone()),
-                        ids[ids.len() - 1].value.clone(),
-                    ));
-                }
-                _ => {}
-            }
-        }
-        ControlFlow::Continue(())
-    }
-}
-
-/// What a SELECT reads from its FROM: the columns its sources give, `None`
-/// when some source's columns aren't known, and the names a column can be
-/// qualified by.
-struct Inputs {
-    columns: Option<BTreeSet<String>>,
-    qualifiers: BTreeSet<String>,
-}
-
-/// The names that a source of a FROM repeats, after the qualifiers that reach it.
-type Repeats = (Vec<String>, BTreeSet<String>);
-
-/// The repeated names of each CTE.
-type Repeated = BTreeMap<String, BTreeSet<String>>;
-
-/// Finds a reference from a subquery to a name that the outer query repeats
-/// (`002028`, #236): one that no FROM between them gives.
-struct Correlated<'a> {
-    /// What the outer query's FROM gives with a repeated name.
-    sources: &'a [Repeats],
-    ambiguity: &'a Ambiguity<'a>,
-    /// The subqueries around the reference, outermost first.
-    scopes: Vec<Inputs>,
-    /// How many subqueries in a FROM clause (they can't see the outer query).
-    derived: usize,
-    found: Option<String>,
-}
-
-impl Visitor for Correlated<'_> {
-    type Break = ();
-
-    fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
-        self.scopes.push(match &*query.body {
-            SetExpr::Select(select) => {
-                let mut inputs = self.ambiguity.inputs(select);
-                // The subquery's own aliases are names too (ORDER BY, WHERE,
-                // GROUP BY and HAVING may use them), but not an unaliased
-                // column, which only repeats the name of its input.
-                if let Some(columns) = &mut inputs.columns {
-                    columns.extend(select.projection.iter().filter_map(|item| match item {
-                        SelectItem::ExprWithAlias { expr, alias }
-                            if column_ref(expr).is_none_or(|c| c.value != alias.value) =>
-                        {
-                            Some(column_name(&alias.value).to_string())
-                        }
-                        _ => None,
-                    }));
-                }
-                inputs
-            }
-            _ => Inputs {
-                columns: None,
-                qualifiers: BTreeSet::new(),
-            },
-        });
-        ControlFlow::Continue(())
-    }
-
-    fn post_visit_query(&mut self, _: &Query) -> ControlFlow<()> {
-        self.scopes.pop();
-        ControlFlow::Continue(())
-    }
-
-    fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<()> {
-        if matches!(factor, TableFactor::Derived { .. }) {
-            self.derived += 1;
-        }
-        ControlFlow::Continue(())
-    }
-
-    fn post_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<()> {
-        if matches!(factor, TableFactor::Derived { .. }) {
-            self.derived -= 1;
-        }
-        ControlFlow::Continue(())
-    }
-
-    fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
-        if self.derived > 0 || self.scopes.is_empty() {
-            return ControlFlow::Continue(());
-        }
-        let (qualifier, name) = match expr {
-            Expr::Identifier(id) if written(id) => (None, &id.value),
-            Expr::CompoundIdentifier(ids) if ids.len() >= 2 && written(&ids[ids.len() - 1]) => {
-                (Some(&ids[ids.len() - 2].value), &ids[ids.len() - 1].value)
-            }
-            _ => return ControlFlow::Continue(()),
-        };
-        // The nearest FROM that gives the name decides; one whose columns
-        // aren't known might.
-        for scope in self.scopes.iter().rev() {
-            let gives = match qualifier {
-                Some(q) => scope.qualifiers.contains(q),
-                None => scope
-                    .columns
-                    .as_ref()
-                    .is_none_or(|columns| columns.contains(name)),
-            };
-            if gives {
-                return ControlFlow::Continue(());
-            }
-        }
-        let hit = self.sources.iter().any(|(quals, names)| {
-            names.contains(name) && qualifier.is_none_or(|q| quals.contains(q))
-        });
-        if hit {
-            self.found.get_or_insert_with(|| name.clone());
-        }
-        ControlFlow::Continue(())
-    }
-}
-
-/// Whether `sources` repeat `name`, read with `qualifier`.
-fn repeats(sources: &[Repeats], qualifier: Option<&String>, name: &str) -> bool {
-    sources
-        .iter()
-        .any(|(quals, names)| names.contains(name) && qualifier.is_none_or(|q| quals.contains(q)))
-}
-
-/// Finds a reference to a name that some result repeats (`002028`, #142).
-struct Ambiguity<'a> {
-    ctes: Repeated,
-    /// The column names of each CTE, when known.
-    cte_columns: BTreeMap<String, BTreeSet<String>>,
-    /// The columns of a table, by its full name, when known.
-    columns: &'a ColumnsOf<'a>,
-    error: Option<snowmock_core::SfError>,
-}
-
-impl Ambiguity<'_> {
-    /// What `select`'s FROM gives.
-    fn inputs(&self, select: &Select) -> Inputs {
-        let mut inputs = Inputs {
-            columns: Some(BTreeSet::new()),
-            qualifiers: BTreeSet::new(),
-        };
-        for from in &select.from {
-            self.add_inputs(&from.relation, &mut inputs);
-            for join in &from.joins {
-                self.add_inputs(&join.relation, &mut inputs);
-            }
-        }
-        inputs
-    }
-
-    fn add_inputs(&self, factor: &TableFactor, inputs: &mut Inputs) {
-        let alias = |alias: &Option<TableAlias>| alias.as_ref().map(|a| a.name.value.clone());
-        let mut known: Option<BTreeSet<String>> = None;
-        match factor {
-            TableFactor::Derived {
-                lateral: false,
-                subquery,
-                alias: a,
-                ..
-            } => {
-                inputs.qualifiers.extend(alias(a));
-                known = source_columns(a.as_ref(), &subquery.body);
-            }
-            TableFactor::Table {
-                name,
-                alias: a,
-                args: None,
-                ..
-            } => {
-                let names: Vec<String> = name
-                    .0
-                    .iter()
-                    .filter_map(|p| p.as_ident().map(|i| i.value.clone()))
-                    .collect();
-                inputs
-                    .qualifiers
-                    .extend(alias(a).or_else(|| names.last().cloned()));
-                if a.as_ref().is_none_or(|a| a.columns.is_empty()) {
-                    known = match names.as_slice() {
-                        [one] if self.ctes.contains_key(one) => self.cte_columns.get(one).cloned(),
-                        _ => (self.columns)(&names).map(|c| c.into_iter().collect()),
-                    };
-                }
-            }
-            TableFactor::NestedJoin {
-                table_with_joins,
-                alias: a,
-            } => {
-                inputs.qualifiers.extend(alias(a));
-                self.add_inputs(&table_with_joins.relation, inputs);
-                for join in &table_with_joins.joins {
-                    self.add_inputs(&join.relation, inputs);
-                }
-                return;
-            }
-            TableFactor::Derived { alias: a, .. } | TableFactor::Table { alias: a, .. } => {
-                inputs.qualifiers.extend(alias(a));
-            }
-            _ => {}
-        }
-        inputs.columns = match (inputs.columns.take(), known) {
-            (Some(mut all), Some(columns)) => {
-                all.extend(columns);
-                Some(all)
-            }
-            _ => None,
-        };
-    }
-
-    fn fail(name: &str) -> snowmock_core::SfError {
-        snowmock_core::SfError::new(
-            "002028",
-            "42601",
-            format!("SQL compilation error:\nambiguous column name '{name}'"),
-        )
-    }
-
-    /// What `factor` exposes with a repeated name: the qualifiers that reach
-    /// it and the names.
-    fn sources(&self, factor: &TableFactor, out: &mut Vec<Repeats>) {
-        let mut add = |quals: Vec<String>, names: BTreeSet<String>| {
-            if !names.is_empty() {
-                out.push((quals, names));
-            }
-        };
-        match factor {
-            TableFactor::Derived {
-                subquery, alias, ..
-            } => add(
-                alias.iter().map(|a| a.name.value.clone()).collect(),
-                repeated_outputs(&subquery.body, &self.ctes),
-            ),
-            TableFactor::Table { name, alias, .. } => {
-                if let [ObjectNamePart::Identifier(id)] = name.0.as_slice()
-                    && let Some(names) = self.ctes.get(&id.value)
-                {
-                    let qual = alias.as_ref().map_or(&id.value, |a| &a.name.value);
-                    add(vec![qual.clone()], names.clone());
-                }
-            }
-            TableFactor::NestedJoin {
-                table_with_joins, ..
-            } => {
-                self.sources(&table_with_joins.relation, out);
-                for join in &table_with_joins.joins {
-                    self.sources(&join.relation, out);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    /// Checks each `ON` condition in `tables` against the tables joined so far,
-    /// the only ones it sees, and takes it out. Returns what those repeat.
-    fn conditions(&mut self, tables: &mut TableWithJoins) -> Vec<Repeats> {
-        use JoinOperator as J;
-        let mut sources = self.nested_conditions(&mut tables.relation);
-        for join in &mut tables.joins {
-            sources.extend(self.nested_conditions(&mut join.relation));
-            if let J::Join(on)
-            | J::Inner(on)
-            | J::Left(on)
-            | J::LeftOuter(on)
-            | J::Right(on)
-            | J::RightOuter(on)
-            | J::FullOuter(on)
-            | J::CrossJoin(on) = &mut join.join_operator
-            {
-                self.references(&std::mem::replace(on, JoinConstraint::None), &sources);
-            }
-        }
-        sources
-    }
-
-    fn nested_conditions(&mut self, factor: &mut TableFactor) -> Vec<Repeats> {
-        if let TableFactor::NestedJoin {
-            table_with_joins, ..
-        } = factor
-        {
-            return self.conditions(table_with_joins);
-        }
-        let mut sources = Vec::new();
-        self.sources(factor, &mut sources);
-        sources
-    }
-
-    /// Fails when `node`, or a subquery in it, names what `sources` repeat.
-    fn references(&mut self, node: &impl Visit, sources: &[Repeats]) {
-        let mut refs = References::default();
-        let _ = Visit::visit(node, &mut refs);
-        for (qualifier, name) in refs.found {
-            if repeats(sources, qualifier.as_ref(), &name) {
-                self.error.get_or_insert_with(|| Self::fail(&name));
-            }
-        }
-        let mut outer = Correlated {
-            sources,
-            ambiguity: self,
-            scopes: Vec::new(),
-            derived: 0,
-            found: None,
-        };
-        let _ = Visit::visit(node, &mut outer);
-        if let Some(name) = outer.found {
-            self.error.get_or_insert_with(|| Self::fail(&name));
-        }
-    }
-
-    /// A GROUP BY that names an alias this SELECT list repeats: an input
-    /// column of that name would be the one meant, so it counts only when
-    /// the FROM is known not to give one (recorded 2026-12-19, #236).
-    fn group_by(&mut self, select: &Select) {
-        let GroupByExpr::Expressions(exprs, _) = &select.group_by else {
-            return;
-        };
-        let repeated = repeated_in(select, &self.ctes);
-        if repeated.is_empty() {
-            return;
-        }
-        let Some(inputs) = self.inputs(select).columns else {
-            return;
-        };
-        let mut refs = References::default();
-        let _ = Visit::visit(exprs, &mut refs);
-        for (qualifier, name) in refs.found {
-            if qualifier.is_none() && repeated.contains(&name) && !inputs.contains(&name) {
-                self.error.get_or_insert_with(|| Self::fail(&name));
-            }
-        }
-    }
-
-    /// Fails when a wildcard's EXCLUDE, REPLACE or RENAME names what `sources`
-    /// repeat.
-    fn wildcard_options(&mut self, select: &Select, sources: &[Repeats]) {
-        for item in &select.projection {
-            let (qualifier, options) = match item {
-                SelectItem::Wildcard(options) => (None, options),
-                SelectItem::QualifiedWildcard(
-                    SelectItemQualifiedWildcardKind::ObjectName(name),
-                    options,
-                ) => (parts(name).pop(), options),
-                _ => continue,
-            };
-            let excluded = match &options.opt_exclude {
-                Some(ExcludeSelectItem::Single(name)) => std::slice::from_ref(name),
-                Some(ExcludeSelectItem::Multiple(names)) => names,
-                None => &[],
-            };
-            let mut names: Vec<String> = excluded.iter().filter_map(|n| parts(n).pop()).collect();
-            if let Some(replace) = &options.opt_replace {
-                names.extend(replace.items.iter().map(|item| {
-                    // Still as written.
-                    let mut name = item.column_name.clone();
-                    canon_ident(&mut name);
-                    name.value
-                }));
-            }
-            match &options.opt_rename {
-                Some(RenameSelectItem::Single(r)) => names.push(r.ident.value.clone()),
-                Some(RenameSelectItem::Multiple(rs)) => {
-                    names.extend(rs.iter().map(|r| r.ident.value.clone()));
-                }
-                None => {}
-            }
-            for name in names {
-                if repeats(sources, qualifier.as_ref(), &name) {
-                    self.error.get_or_insert_with(|| Self::fail(&name));
-                }
-            }
-        }
-    }
-
-    /// An ORDER BY sees what the FROM gives, behind the aliases of the SELECT
-    /// list.
-    fn order_by(&mut self, query: &Query) {
-        let (Some(order_by), SetExpr::Select(select)) = (&query.order_by, query.body.as_ref())
-        else {
-            return;
-        };
-        let mut sources = Vec::new();
-        for from in &select.from {
-            self.sources(&from.relation, &mut sources);
-            for join in &from.joins {
-                self.sources(&join.relation, &mut sources);
-            }
-        }
-        for item in &select.projection {
-            if let Some(name) = result_name(item) {
-                for (_, names) in &mut sources {
-                    names.remove(&name);
-                }
-            }
-        }
-        self.references(order_by, &sources);
-    }
-
-    fn select(&mut self, body: &SetExpr) {
-        match body {
-            SetExpr::Select(select) => {
-                self.group_by(select);
-                let mut sources = Vec::new();
-                for from in &select.from {
-                    self.sources(&from.relation, &mut sources);
-                    for join in &from.joins {
-                        self.sources(&join.relation, &mut sources);
-                    }
-                }
-                if sources.is_empty() {
-                    return;
-                }
-                self.wildcard_options(select, &sources);
-                let mut select = select.clone();
-                for from in &mut select.from {
-                    self.conditions(from);
-                }
-                self.references(&*select, &sources);
-            }
-            SetExpr::SetOperation { left, right, .. } => {
-                self.select(left);
-                self.select(right);
-            }
-            SetExpr::Query(q) => self.select(&q.body),
-            _ => {}
-        }
-    }
-}
-
-impl Visitor for Ambiguity<'_> {
-    type Break = ();
-
-    fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
-        self.select(&query.body);
-        self.order_by(query);
-        let outputs = repeated_outputs(&query.body, &self.ctes);
-        if !outputs.is_empty() {
-            let mut refs = References::default();
-            let _ = Visit::visit(&query.order_by, &mut refs);
-            for (qualifier, name) in refs.found {
-                if qualifier.is_none() && outputs.contains(&name) {
-                    self.error.get_or_insert_with(|| Self::fail(&name));
-                }
-            }
-        }
-        if self.error.is_some() {
-            ControlFlow::Break(())
-        } else {
-            ControlFlow::Continue(())
-        }
-    }
-}
-
-/// `002028` when `query` names a column that a subquery, a CTE or its own
-/// SELECT list repeats. Runs on the query as the engine gets it, so that
-/// repeats made by wildcards count.
-fn check_ambiguous(query: &Query, columns: &ColumnsOf<'_>) -> snowmock_core::SfResult<()> {
-    #[derive(Default)]
-    struct Ctes {
-        repeated: Repeated,
-        columns: BTreeMap<String, BTreeSet<String>>,
-    }
-    impl Ctes {
-        fn add(&mut self, query: &Query) {
-            if let Some(with) = &query.with {
-                for cte in &with.cte_tables {
-                    let name = cte.alias.name.value.clone();
-                    if let Some(known) = source_columns(Some(&cte.alias), &cte.query.body) {
-                        self.columns.insert(name.clone(), known);
-                    }
-                    let inner = repeated_outputs(&cte.query.body, &self.repeated);
-                    self.repeated
-                        .insert(name, source_repeats(Some(&cte.alias), inner));
-                }
-            }
-        }
-    }
-    impl Visitor for Ctes {
-        type Break = ();
-        fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
-            self.add(query);
-            ControlFlow::Continue(())
-        }
-        // Again, as a CTE can read one inside it.
-        fn post_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
-            self.add(query);
-            ControlFlow::Continue(())
-        }
-    }
-    let mut ctes = Ctes::default();
-    let _ = Visit::visit(query, &mut ctes);
-    let mut check = Ambiguity {
-        ctes: ctes.repeated,
-        cte_columns: ctes.columns,
-        columns,
-        error: None,
-    };
-    let _ = Visit::visit(query, &mut check);
-    check.error.map_or(Ok(()), Err)
-}
-
 /// Whether `query` reads the table `name` (canonical) unqualified: a CTE
 /// under `WITH RECURSIVE` is recursive only if it reads itself.
 pub(crate) fn refers_to(query: &Query, name: &Ident) -> bool {
@@ -1686,8 +1034,8 @@ struct QualifyWildcards<'a> {
     sql: &'a SqlQuery,
     resolve: &'a dyn Fn(&ObjName) -> ObjName,
     columns: &'a ColumnsOf<'a>,
-    /// The columns of each CTE seen so far whose SELECT list names them all.
-    cte_columns: BTreeMap<String, Vec<String>>,
+    /// The columns of each CTE, when its SELECT list names them all.
+    ctes: Ctes<Option<Vec<String>>>,
 }
 
 /// The column names of a table, given its full name, when the caller knows it.
@@ -1736,7 +1084,7 @@ impl QualifyWildcards<'_> {
                 let [ObjectNamePart::Identifier(id)] = name.0.as_slice() else {
                     return None;
                 };
-                let columns = self.cte_columns.get(&id.value)?.clone();
+                let columns = self.ctes.get(&id.value)?.clone()?;
                 Some((
                     Some(alias.as_ref().map_or(&id.value, |a| &a.name.value).clone()),
                     columns,
@@ -1883,6 +1231,15 @@ impl QualifyWildcards<'_> {
                 .collect(),
             None => Vec::new(),
         };
+        let mut changed = excluded.iter().chain(renames.iter().map(|(old, _)| old));
+        let is_repeated = |name: &Ident| {
+            let mut found = columns.iter().filter(|c| column_name(c) == name.value);
+            found.nth(1).is_some()
+        };
+        if changed.any(|name| is_repeated(name)) {
+            // An error, which needs the option.
+            return None;
+        }
         // Options this expansion doesn't apply (`REPLACE`, `ILIKE`, `EXCEPT`),
         // and names that aren't columns or are both excluded and renamed, are
         // the engine's to reject.
@@ -2014,7 +1371,7 @@ impl QualifyWildcards<'_> {
                 self.qualify(left);
                 self.qualify(right);
             }
-            SetExpr::Query(q) => self.qualify(&mut q.body),
+            // Another query to the visitor, with CTEs of its own.
             _ => {}
         }
     }
@@ -2024,19 +1381,16 @@ impl VisitorMut for QualifyWildcards<'_> {
     type Break = ();
 
     fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
-        if let Some(with) = &query.with {
-            for cte in &with.cte_tables {
-                if cte.alias.columns.is_empty()
-                    && let Some(columns) = known_columns(&cte.query.body)
-                {
-                    self.cte_columns
-                        .insert(cte.alias.name.value.clone(), columns);
-                } else {
-                    self.cte_columns.remove(&cte.alias.name.value);
-                }
-            }
-        }
+        self.ctes.enter(query, |cte| {
+            let columns = known_columns(&cte.query.body);
+            columns.filter(|_| cte.alias.columns.is_empty())
+        });
         self.qualify(&mut query.body);
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
+        self.ctes.leave(query);
         ControlFlow::Continue(())
     }
 }
@@ -2330,7 +1684,7 @@ impl SqlQuery {
         let mut merged = self.clone();
         crate::using::rewrite(&mut merged.query, self, resolve, columns)?;
         let query = merged.rendered(resolve, columns);
-        check_ambiguous(&query, columns)?;
+        crate::ambiguous::check(&query, columns)?;
         Ok(query.to_string())
     }
 
@@ -2342,7 +1696,7 @@ impl SqlQuery {
                 sql: self,
                 resolve,
                 columns,
-                cte_columns: BTreeMap::new(),
+                ctes: Ctes::new(),
             },
         );
         let _ = sqlparser::ast::visit_relations_mut(&mut *query, |rel| {
@@ -3108,6 +2462,15 @@ mod tests {
         assert_eq!(
             render("select *, b from (select 1 a, 2 b, 3 b) d"),
             "SELECT \"D\".\"A\" AS \"A\", \"D\".\"B\" AS \"B\", \"D\".\"B\u{1f}2\" AS \"B\u{1f}2\", \"B\" AS \"B\u{1f}3\" FROM (SELECT 1 AS \"A\", 2 AS \"B\", 3 AS \"B\u{1f}2\") \"D\""
+        );
+        // The CTE that the wildcard reads is the outer one.
+        let sql = render(
+            "with w as (select 1 a), v as (with w as (select 2 b) select b from w), \
+             u as (select w.*, a from w) select 1 from u",
+        );
+        assert!(
+            sql.ends_with("(SELECT \"W\".\"A\" AS \"A\", \"A\" AS \"A\u{1f}2\" FROM \"W\") SELECT 1 AS \"1\" FROM \"U\""),
+            "{sql}"
         );
     }
 

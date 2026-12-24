@@ -15,6 +15,7 @@ use sqlparser::ast::{
     VisitorMut, WildcardAdditionalOptions,
 };
 
+use crate::ctes::Ctes;
 use crate::query::{ColumnsOf, column_name, number_repeats, parts, repeat_name};
 use crate::using::merges;
 
@@ -35,7 +36,9 @@ pub(crate) fn hide_inner_names(query: &mut Query, columns: &ColumnsOf<'_>) {
         query,
         &mut Hide {
             columns,
-            ctes: BTreeMap::new(),
+            ctes: Ctes::new(),
+            targets: BTreeSet::new(),
+            given: BTreeMap::new(),
             seen: 0,
         },
     );
@@ -58,30 +61,61 @@ struct Source {
 
 struct Hide<'a> {
     columns: &'a ColumnsOf<'a>,
-    /// The columns of the CTEs seen so far, when known.
-    ctes: BTreeMap<String, Option<Vec<String>>>,
+    /// The columns of each CTE, when known.
+    ctes: Ctes<Option<Vec<String>>>,
+    /// The CTEs and the subqueries of a FROM, down to the parts of a set
+    /// operation in parentheses: what [`Hide::write_out`] is for.
+    targets: BTreeSet<*const Query>,
+    /// What each of them gives. It is found out while the visitor is there, as
+    /// the CTEs inside it aren't known outside.
+    given: BTreeMap<*const Query, Given>,
     seen: usize,
+}
+
+struct Given {
+    /// See [`Hide::write_out`].
+    written_out: bool,
+    /// The engine names of its columns, when known.
+    columns: Option<Vec<String>>,
 }
 
 impl VisitorMut for Hide<'_> {
     type Break = ();
 
     fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
-        for cte in query.with.iter().flat_map(|with| &with.cte_tables) {
-            let columns = self.output(&cte.query.body, Some(&cte.alias));
-            // With two CTEs of one name it isn't clear here which one is meant.
-            self.ctes
-                .entry(cte.alias.name.value.clone())
-                .and_modify(|known| *known = None)
-                .or_insert(columns);
+        if self.targets.contains(&std::ptr::from_ref(query)) {
+            self.add_targets(&query.body);
+        }
+        // Set when the visitor leaves it.
+        self.ctes.enter(query, |_| None);
+        let with = query.with.iter();
+        for cte in with.flat_map(|with| &with.cte_tables) {
+            self.targets.insert(std::ptr::from_ref(&*cte.query));
         }
         ControlFlow::Continue(())
     }
 
-    // The subqueries inside its CTEs have their aliases by now.
+    // The subqueries inside it have their aliases by now.
     fn post_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
-        for cte in query.with.iter_mut().flat_map(|with| &mut with.cte_tables) {
-            self.write_out(&mut cte.query.body);
+        let id = std::ptr::from_ref(query);
+        if self.targets.remove(&id) {
+            let given = Given {
+                written_out: self.write_out(&mut query.body),
+                columns: self.output(&query.body),
+            };
+            self.given.insert(id, given);
+        } else if self.numbers_twice(&query.body) {
+            self.write_out(&mut query.body);
+        }
+        if let Some(cte) = self.ctes.leave(query) {
+            cte.known = listed(&cte.alias).or_else(|| self.given.get(&id)?.columns.clone());
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_table_factor(&mut self, factor: &mut TableFactor) -> ControlFlow<()> {
+        if let TableFactor::Derived { subquery, .. } = factor {
+            self.targets.insert(std::ptr::from_ref(&**subquery));
         }
         ControlFlow::Continue(())
     }
@@ -91,8 +125,8 @@ impl VisitorMut for Hide<'_> {
         if let TableFactor::Derived {
             alias, subquery, ..
         } = factor
-            && self.write_out(&mut subquery.body)
             && alias.is_none()
+            && self.is_written_out(subquery)
         {
             self.seen += 1;
             *alias = Some(TableAlias {
@@ -107,6 +141,70 @@ impl VisitorMut for Hide<'_> {
 }
 
 impl Hide<'_> {
+    /// The columns of a table, when known: `name` is that of a CTE or a full
+    /// name.
+    fn table(&self, name: &[String]) -> Option<Vec<String>> {
+        if let [one] = name
+            && let Some(columns) = self.ctes.get(one)
+        {
+            return columns.clone();
+        }
+        (self.columns)(name)
+    }
+
+    fn add_targets(&mut self, body: &SetExpr) {
+        match body {
+            SetExpr::SetOperation { left, right, .. } => {
+                self.add_targets(left);
+                self.add_targets(right);
+            }
+            SetExpr::Query(query) => {
+                self.targets.insert(std::ptr::from_ref(&**query));
+            }
+            _ => {}
+        }
+    }
+
+    fn is_written_out(&self, query: &Query) -> bool {
+        let given = self.given.get(&std::ptr::from_ref(query));
+        given.is_some_and(|given| given.written_out)
+    }
+
+    fn columns_of(&self, query: &Query) -> Option<Vec<String>> {
+        let given = self.given.get(&std::ptr::from_ref(query))?;
+        given.columns.clone()
+    }
+
+    /// Whether a wildcard in `body` gives a column the engine name that another
+    /// item has as a repeat, which the engine refuses: `q.*`, with an `ID` and
+    /// its repeat, beside `a.ID` and `b.ID`.
+    fn numbers_twice(&self, body: &SetExpr) -> bool {
+        let select = match body {
+            SetExpr::Select(select) => select,
+            SetExpr::SetOperation { left, right, .. } => {
+                return self.numbers_twice(left) || self.numbers_twice(right);
+            }
+            _ => return false,
+        };
+        let aliases: BTreeSet<&str> = select
+            .projection
+            .iter()
+            .filter_map(|item| match item {
+                SelectItem::ExprWithAlias { alias, .. } => Some(alias.value.as_str()),
+                _ => None,
+            })
+            .filter(|alias| column_name(alias) != *alias)
+            .collect();
+        !aliases.is_empty()
+            && select.projection.iter().any(is_wildcard)
+            && self.lists(select).is_some_and(|lists| {
+                let items = select.projection.iter().zip(lists);
+                items
+                    .filter(|(item, _)| is_wildcard(item))
+                    .any(|(_, list)| list.iter().any(|c| aliases.contains(c.name.as_str())))
+            })
+    }
+
     /// Writes out the wildcards of each SELECT in `body` that repeats a name.
     /// False when one might and its columns aren't known.
     fn write_out(&self, body: &mut SetExpr) -> bool {
@@ -145,18 +243,13 @@ impl Hide<'_> {
                 let left = self.write_out(left);
                 self.write_out(right) && left
             }
-            SetExpr::Query(query) => self.write_out(&mut query.body),
+            SetExpr::Query(query) => self.is_written_out(query),
             _ => true,
         }
     }
 
-    /// The engine names of the columns of a query under `alias`.
-    fn output(&self, body: &SetExpr, alias: Option<&TableAlias>) -> Option<Vec<String>> {
-        if let Some(alias) = alias
-            && !alias.columns.is_empty()
-        {
-            return Some(alias.columns.iter().map(|c| c.name.value.clone()).collect());
-        }
+    /// The engine names of the columns that `body` gives.
+    fn output(&self, body: &SetExpr) -> Option<Vec<String>> {
         match body {
             SetExpr::Select(select) => {
                 let list = self.lists(select)?.concat();
@@ -166,7 +259,7 @@ impl Hide<'_> {
                 if select.projection.iter().any(replaces) {
                     return None;
                 }
-                // As `write_out` names them, or will.
+                // As `write_out` names them.
                 let mut seen: BTreeMap<String, usize> = BTreeMap::new();
                 let names = list.iter().map(|column| {
                     let name = column_name(&column.name).to_string();
@@ -176,8 +269,8 @@ impl Hide<'_> {
                 });
                 Some(names.collect())
             }
-            SetExpr::SetOperation { left, .. } => self.output(left, None),
-            SetExpr::Query(query) => self.output(&query.body, None),
+            SetExpr::SetOperation { left, .. } => self.output(left),
+            SetExpr::Query(query) => self.columns_of(query),
             _ => None,
         }
     }
@@ -254,27 +347,19 @@ impl Hide<'_> {
                 ..
             } => {
                 let name = parts(name);
-                let columns = match name.as_slice() {
-                    [one] if self.ctes.contains_key(one) => self.ctes[one].clone(),
-                    _ => (self.columns)(&name),
-                };
+                let columns = self.table(&name);
                 (name, alias, columns)
             }
             TableFactor::Derived {
                 subquery, alias, ..
-            } => (Vec::new(), alias, self.output(&subquery.body, None)),
+            } => (Vec::new(), alias, self.columns_of(subquery)),
             TableFactor::NestedJoin {
                 table_with_joins,
                 alias: None,
             } => return self.tables(table_with_joins, sources),
             _ => return None,
         };
-        let columns = match alias {
-            Some(alias) if !alias.columns.is_empty() => {
-                alias.columns.iter().map(|c| c.name.value.clone()).collect()
-            }
-            _ => columns?,
-        };
+        let columns = alias.as_ref().and_then(listed).or(columns)?;
         let qualifier: Vec<Ident> = match alias {
             Some(alias) => vec![alias.name.clone()],
             None => name
@@ -296,6 +381,12 @@ impl Hide<'_> {
         sources.push(Source { qualifier, columns });
         Some(())
     }
+}
+
+/// The columns that the list of `alias` names, if it has one.
+fn listed(alias: &TableAlias) -> Option<Vec<String>> {
+    let list = &alias.columns;
+    (!list.is_empty()).then(|| list.iter().map(|c| c.name.value.clone()).collect())
 }
 
 fn is_wildcard(item: &SelectItem) -> bool {
@@ -349,10 +440,12 @@ fn apply(columns: Vec<Column>, options: &WildcardAdditionalOptions) -> Option<Ve
     };
     let excluded: BTreeSet<String> = excluded.iter().filter_map(|n| parts(n).pop()).collect();
     // Excluding a repeated name is an error, which needs the EXCLUDE.
-    if columns.iter().any(|column| {
-        let name = column_name(&column.name);
-        name != column.name && excluded.contains(name)
-    }) {
+    let mut found = BTreeSet::new();
+    if columns
+        .iter()
+        .map(|column| column_name(&column.name))
+        .any(|name| excluded.contains(name) && !found.insert(name))
+    {
         return None;
     }
     Some(
@@ -493,10 +586,36 @@ mod tests {
                  SELECT * FROM (SELECT W.ID AS ID, W.X AS X, W.ID~2 AS ID~2, W.Y AS Y, \
                  A.ID AS ID~3, A.X AS X~2 FROM W, A) Q",
             ),
+            // In the outermost SELECT only beside another repeat of that name.
+            (
+                "select q.*, a.*, b.* from (select * from a, b) q, a, b",
+                "SELECT Q.ID AS ID, Q.X AS X, Q.ID~2 AS ID~2, Q.Y AS Y, A.ID AS ID~3, A.X AS X~2, \
+                 B.ID AS ID~4, B.Y AS Y~2 FROM \
+                 (SELECT A.ID AS ID, A.X AS X, B.ID AS ID~2, B.Y AS Y FROM A, B) Q, A, B",
+            ),
+            (
+                "select * from (select * from a, b) q, b",
+                "SELECT * FROM (SELECT A.ID AS ID, A.X AS X, B.ID AS ID~2, B.Y AS Y FROM A, B) Q, B",
+            ),
             // Not when the names differ.
             (
-                "select * from (select * exclude id from a, b)",
-                "SELECT * FROM (SELECT * EXCLUDE ID FROM A, B) AS ~q1",
+                "select * from (select * exclude id from a, (select y from b) q)",
+                "SELECT * FROM (SELECT * EXCLUDE ID FROM A, (SELECT Y AS Y FROM B) Q) AS ~q1",
+            ),
+            (
+                "select * from (with w as (select x from a) select * from w) q, \
+                 ((with w as (select * from a, b) select * from w)) r",
+                "SELECT * FROM (WITH W AS (SELECT X AS X FROM A) SELECT * FROM W) Q, \
+                 ((WITH W AS (SELECT A.ID AS ID, A.X AS X, B.ID AS ID~2, B.Y AS Y FROM A, B) \
+                 SELECT * FROM W)) R",
+            ),
+            // The nearest CTE of a name is the one that is read.
+            (
+                "with w as (select id from a) select * from \
+                 (with w as (select y from b), v as (select * from w, a) select * from v, w) q, w",
+                "WITH W AS (SELECT ID AS ID FROM A) SELECT * FROM \
+                 (WITH W AS (SELECT Y AS Y FROM B), V AS (SELECT * FROM W, A) \
+                 SELECT V.Y AS Y, V.ID AS ID, V.X AS X, W.Y AS Y~2 FROM V, W) Q, W",
             ),
             // Nor without knowing the columns: no alias, as the engine would
             // give the repeats other names.
@@ -505,8 +624,8 @@ mod tests {
                 "SELECT * FROM (SELECT * FROM A, C)",
             ),
             (
-                "select * from (select * from (select * replace (0 as x) from a, a t))",
-                "SELECT * FROM (SELECT * FROM (SELECT * REPLACE (0 AS x) FROM A, A T))",
+                "select * from (select * from (select * replace (0 as x) from a, b))",
+                "SELECT * FROM (SELECT * FROM (SELECT * REPLACE (0 AS x) FROM A, B))",
             ),
             (
                 "select * from (select * from c)",

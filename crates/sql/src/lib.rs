@@ -15,6 +15,8 @@
 //!
 //! Anything else is reported as not supported, with a Snowflake-style error.
 
+mod ambiguous;
+mod ctes;
 mod ddl;
 mod generic;
 pub mod names;

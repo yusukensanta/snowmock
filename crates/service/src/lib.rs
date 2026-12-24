@@ -7242,6 +7242,7 @@ mod tests {
         // The alias made up for the engine is in no message.
         for sql in [
             "select sum(id), x from (select * from a)",
+            "select trunc('2026-05-05'::date, id) from (select id from a)",
             "select *, id from (select id from a), (select y from b) q",
         ] {
             let (_, _, message) = failure(&svc, &token, sql);
@@ -7254,6 +7255,10 @@ mod tests {
             (
                 "select * from (select * from a join b on a.id = b.id)",
                 "ID X ID Y",
+            ),
+            (
+                "select q.*, r.*, a.* from (select * from a, b) q, a r, a",
+                "ID X ID Y ID X ID X",
             ),
             (
                 "select * from (select * from (select * from a, b), (select id from b) q)",
@@ -7358,6 +7363,79 @@ mod tests {
             let out = run(&svc, &token, sql);
             let names: Vec<_> = out.columns.iter().map(|c| c.name.as_str()).collect();
             assert_eq!(names, ["ID", "X", "ID", "Y"], "{sql}");
+        }
+    }
+
+    /// Recorded on Snowflake 2026-12-24 (#362).
+    #[test]
+    fn a_name_is_ambiguous_by_what_its_scope_gives() {
+        let (svc, token) = with_a_and_b();
+        for sql in [
+            "create table cal1 (d date, year int, day int)",
+            "create table cal2 (d date, year int, day int)",
+            "insert into cal1 values ('2026-01-01', 1, 1)",
+            "insert into cal2 values ('2026-02-02', 1, 2)",
+        ] {
+            run(&svc, &token, sql);
+        }
+        for sql in [
+            "select * exclude id from (select * from a, b)",
+            "select * exclude id from a, b",
+            "select * rename id as k from (select * from a, b)",
+            "select * replace (1 as id) from (select * from a, b)",
+            "select a.*, b.* from a, b order by id",
+            "select * from a, b order by id",
+            "select a.id, b.id from a, b order by id",
+            "select a.* from a, (select * from a, b) q group by id, x",
+            "select x as id from (select * from a, b) q where id = 1",
+            "select id from (with w as (select * from a, b) select id from w) p union all \
+             select id from (with w as (select id from a) select id from w) r",
+        ] {
+            assert_eq!(failure(&svc, &token, sql).0, "002028", "{sql}");
+        }
+        for (sql, want) in [
+            (
+                "select a.* from a, (select * from a, b) q where q.x = 11 order by id",
+                &["1 11", "2 12", "3 13"][..],
+            ),
+            (
+                "select a.*, q.y from a, (select * from a, b) q where q.x = 11 order by id",
+                &["1 11 21", "2 12 21", "3 13 21"],
+            ),
+            (
+                "with w as (select * from a join b on a.id = b.id) \
+                 select a.* from a join w on w.x = a.x order by id",
+                &["1 11"],
+            ),
+            ("select a.id from a, b order by id", &["1", "2", "3"]),
+            (
+                "select x as id from (select * from a, b) q order by id",
+                &["11", "12", "13"],
+            ),
+            (
+                "select p.id, r.x from (with w as (select id from a) select id from w) p, \
+                 (with w as (select * from a join b on a.id = b.id) select x from w) r",
+                &["1 11", "2 11", "3 11"],
+            ),
+        ] {
+            assert_eq!(sorted(&svc, &token, sql), want, "{sql}");
+        }
+        // The part of a date is no column.
+        for list in ["*", "cal1.year, cal2.year, cal1.day, cal2.day"] {
+            let from = format!(
+                "from (select {list}, '2026-05-05'::date d1 \
+                 from cal1 join cal2 on cal1.year = cal2.year) q"
+            );
+            for (call, want) in [
+                ("date_trunc(year, d1)", "2026-01-01"),
+                ("date_part(year, d1)", "2026"),
+                ("extract(year from d1)", "2026"),
+            ] {
+                let sql = format!("select {call}::varchar {from}");
+                assert_eq!(sorted(&svc, &token, &sql), [want], "{sql}");
+            }
+            let sql = format!("select dateadd(day, 1, d1) {from}");
+            assert_eq!(failure(&svc, &token, &sql).0, "002140", "{sql}");
         }
     }
 
