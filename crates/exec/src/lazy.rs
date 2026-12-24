@@ -172,7 +172,7 @@ impl ScalarUDFImpl for Conditional {
     fn simplify(&self, mut args: Vec<Expr>, info: &SimplifyContext) -> Result<ExprSimplifyResult> {
         if self.name() == "nvl2" {
             if let [test, _, _] = args.as_slice()
-                && !info.nullable(test)?
+                && never_null(test, info)?
             {
                 return Ok(ExprSimplifyResult::Simplified(args.remove(1)));
             }
@@ -198,7 +198,7 @@ impl ScalarUDFImpl for Conditional {
         args.retain(|arg| !arg.as_literal().is_some_and(ScalarValue::is_null));
         args.extend(last);
         for at in 0..args.len().saturating_sub(1) {
-            if !info.nullable(&args[at])? {
+            if never_null(&args[at], info)? {
                 args.truncate(at + 1);
                 break;
             }
@@ -243,6 +243,30 @@ pub(crate) fn shown(condition: &Expr) -> &Expr {
         }
         condition => condition,
     }
+}
+
+/// Whether `arg` is never NULL, also where only a [`hidden`] condition tells and constants
+/// have left less than [`LEVELS`] of it.
+fn never_null(arg: &Expr, info: &SimplifyContext) -> Result<bool> {
+    if !info.nullable(arg)? {
+        return Ok(true);
+    }
+    // Only to ask: a filter must stay the same as the copy of it in a scan.
+    let short = arg.clone().transform_up(|e| {
+        let Expr::Case(mut case) = e else {
+            return Ok(Transformed::no(e));
+        };
+        let mut any = false;
+        for (when, _) in &mut case.when_then_expr {
+            let condition = shown(when);
+            if !std::ptr::eq(condition, when.as_ref()) && !is_nested(condition) {
+                **when = condition.clone();
+                any = true;
+            }
+        }
+        Ok(Transformed::new_transformed(Expr::Case(case), any))
+    })?;
+    Ok(short.transformed && !info.nullable(&short.data)?)
 }
 
 /// `case` with its nested conditions hidden, unless that would change whether it can be
@@ -338,7 +362,7 @@ fn inside(condition: Expr) -> Result<Transformed<Expr>> {
 /// `expr` with each range over a nested operand as a call.
 fn kept(expr: Expr) -> Result<Transformed<Expr>> {
     expr.transform_up(|e| match e {
-        Expr::Between(b) if is_nested(&b.expr) => {
+        Expr::Between(b) if stays_once(&b.expr) => {
             let call = ScalarUDF::from(Between {
                 signature: Signature::any(3, Volatility::Immutable),
             })
@@ -885,12 +909,17 @@ mod tests {
     /// filter once more after that. A condition in two forms would be evaluated twice.
     #[tokio::test]
     async fn a_scan_gets_each_condition_once() {
-        let fields =
-            ["Q", "R", "N"].map(|name| Field::new(name, DataType::Decimal128(38, 0), true));
+        let fields = [("Q", true), ("R", true), ("N", true), ("ID", false)]
+            .map(|(name, nullable)| Field::new(name, DataType::Decimal128(38, 0), nullable));
         let table = crate::table::SnowTable::new(
             Arc::new(arrow::datatypes::Schema::new(fields.to_vec())),
-            vec![(1, "Q".into()), (2, "R".into()), (3, "N".into())],
-            vec![Ok(None), Ok(None), Ok(None)],
+            vec![
+                (1, "Q".into()),
+                (2, "R".into()),
+                (3, "N".into()),
+                (4, "ID".into()),
+            ],
+            vec![Ok(None), Ok(None), Ok(None), Ok(None)],
             vec![],
             PartitionStore::in_memory(),
             Arc::default(),
@@ -898,10 +927,25 @@ mod tests {
         let ctx = crate::tests::empty_context();
         ctx.register_table("\"T\"", Arc::new(table)).unwrap();
         let value = "nvl(nvl(nvl(t.q, t.r), t.n), 0)";
+        let never_null = "nvl(nvl(nvl(t.q, t.r), t.id), 0)";
         for condition in [
             format!("{value} <> 10 and {value} <> 11"),
             format!(
                 "case when {value} between 1 and 2 then t.q end = 1 and case when {value} between 1 and 2 then t.r end = 1"
+            ),
+            // The same operand in ranges that differ. The engine reduces it to two levels, and
+            // then factors both out.
+            format!(
+                "case when {never_null} between 1 and 9 then 1 else 2 end <> 3 and case when {never_null} between 2 and 9 then 1 else 2 end <> 3"
+            ),
+            format!(
+                "iff({never_null} not between 1 and 9, 1, 2) = 1 and iff({never_null} not between 2 and 9, 1, 2) = 1"
+            ),
+            format!(
+                "nvl({never_null} between 1 and 9, true) and nvl({never_null} between 2 and 9, true)"
+            ),
+            format!(
+                "({never_null} between 1 and 9) = (t.n > 0) and ({never_null} between 2 and 9) = (t.n > 0)"
             ),
         ] {
             let sql = format!("select t.q from t join t u on u.q = t.q where {condition}");
@@ -1075,6 +1119,31 @@ mod tests {
         }
     }
 
+    /// It keeps no row, so nothing is read for the others.
+    #[test]
+    fn a_condition_that_is_always_null_comes_first() {
+        let value =
+            "nvl(nvl(nvl(iff(y.s = 'x', 0, null), iff(y.s = '', 0, null)), y.s::int), y.id)";
+        for null in [
+            "y.q = null",
+            "null",
+            "b.id > null",
+            "case when 1 = 2 then true end",
+            "(y.q = null and y.r > 1)",
+        ] {
+            for condition in [
+                format!("{value} > -5 and {null}"),
+                format!("{null} and {value} > -5"),
+            ] {
+                let sql = format!(
+                    "select y.id from {Y} join (select column1 id, column2::int w from (values (1, 'text'), (2, '2'))) b \
+                     on b.w = y.id where {condition}"
+                );
+                assert_eq!(rows(&sql), Ok(vec![]), "{sql}");
+            }
+        }
+    }
+
     /// So that a subquery after it isn't run, which could fail.
     #[test]
     fn nothing_after_a_constant_is_planned() {
@@ -1088,6 +1157,10 @@ mod tests {
                 "nvl(nullif(nvl(nullif(nvl(nullif(nvl(nullif(2, 1), q), 1), r), 1), q), 1), {fails})"
             ),
             format!("nvl2(nvl(nvl(nvl(1, q), r), q), 2, {fails})"),
+            // Only one conditional is left of the condition once the constants are folded.
+            format!(
+                "nvl2(case when iff(2.5 between 1 and 3, r, 2.5) > 1 then r else 2 end, 2, {fails})"
+            ),
         ] {
             let sql = format!("select {value} from {Y}");
             assert_eq!(rows(&sql).unwrap(), ["2"; 4], "{sql}");

@@ -147,6 +147,10 @@ impl OptimizerRule for PushDownFilters {
         let merged = !Arc::ptr_eq(&input, &filter.input);
         let mut held = Vec::new();
         if let LogicalPlan::Join(join) = input.as_ref() {
+            // Without the others the engine sees that no row is kept, and reads none.
+            if pushed.iter().any(never_true) {
+                pushed = vec![constant(false)];
+            }
             let mut copied = Vec::new();
             for condition in std::mem::take(&mut pushed) {
                 let side = side_of(&condition, join);
@@ -196,6 +200,12 @@ impl OptimizerRule for PushDownFilters {
         }
         Ok(plan)
     }
+}
+
+/// Whether `condition` is a constant that keeps no row.
+fn never_true(condition: &Expr) -> bool {
+    matches!(condition.as_literal(), Some(value)
+        if value.is_null() || *value == ScalarValue::from(false))
 }
 
 /// The side of `join` that has all columns of `condition`.
