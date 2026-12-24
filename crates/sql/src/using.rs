@@ -14,6 +14,7 @@
 //!
 //! A statement without such a join isn't touched.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::ControlFlow;
 use std::rc::Rc;
@@ -30,6 +31,7 @@ use sqlparser::ast::{
 use sqlparser::dialect::SnowflakeDialect;
 use sqlparser::parser::Parser;
 
+use crate::limits;
 use crate::names::ObjName;
 use crate::query::{
     ColumnsOf, HIDDEN, SqlQuery, canon_ident, column_name, column_ref, number_repeats, parts,
@@ -64,9 +66,13 @@ pub(crate) fn rewrite(
         unnamed: 0,
         names: ReadBy::Nobody,
         named: false,
+        merged: Cell::new(0),
+        written: Cell::new(0),
     };
-    rewriter.query(query)?;
-    Ok(())
+    let result = rewriter.query(query);
+    rewriter.check_size()?;
+    result?;
+    limits::check(query)
 }
 
 /// Fails on a join that merges columns in the parts of `query` that aren't
@@ -134,7 +140,7 @@ fn constraint(operator: &JoinOperator) -> Option<&JoinConstraint> {
 }
 
 /// Whether a join of `tables`, also in parentheses, merges columns.
-fn merges(tables: &TableWithJoins) -> bool {
+pub(crate) fn merges(tables: &TableWithJoins) -> bool {
     let nested = |factor: &TableFactor| matches!(factor, TableFactor::NestedJoin { table_with_joins, .. } if merges(table_with_joins));
     nested(&tables.relation)
         || tables.joins.iter().any(|join| {
@@ -411,6 +417,11 @@ struct Rewriter<'a> {
     /// Whether the sources of the current FROM need a name, to write out a
     /// wildcard with.
     named: bool,
+    /// The columns that keys of full joins became so far, up to [`limits::MERGED`], and
+    /// the others that were named, up to [`limits::WRITTEN`]. Nothing more is written
+    /// then, and the rewrite fails.
+    merged: Cell<usize>,
+    written: Cell<usize>,
 }
 
 impl ReadBy {
@@ -792,6 +803,7 @@ impl Rewriter<'_> {
                 continue;
             };
             wildcards = true;
+            self.check_size()?;
             for column in list {
                 match (&column, &mut names) {
                     (Item::Column { engine, .. }, Some(names)) => names.push(engine.clone()),
@@ -918,7 +930,7 @@ impl Rewriter<'_> {
 
     fn rest(&self, source: usize, less: &[String]) -> Option<Item> {
         let qualifier = &self.sources[source].qualifier;
-        if qualifier.is_empty() {
+        if qualifier.is_empty() || !self.fits(1 + less.len()) {
             return None;
         }
         let exclude = less
@@ -934,8 +946,32 @@ impl Rewriter<'_> {
         ))))
     }
 
+    /// Counts `more` columns before they are written out. Whether they are not too many.
+    fn fits(&self, more: usize) -> bool {
+        self.written.set(self.written.get().saturating_add(more));
+        self.check_size().is_ok()
+    }
+
+    /// Fails when there were too many columns to write out.
+    fn check_size(&self) -> SfResult<()> {
+        if self.merged.get() > limits::MERGED {
+            return Err(limits::too_many_keys());
+        }
+        if self.written.get() > limits::WRITTEN {
+            return Err(limits::too_many_columns());
+        }
+        Ok(())
+    }
+
     /// The first of `parts` that isn't NULL. `None` when one can't be named.
     fn value(&self, parts: &[Part]) -> Option<Expr> {
+        if parts.len() > 1 {
+            self.merged
+                .set(self.merged.get().saturating_add(parts.len()));
+        }
+        if !self.fits(1) {
+            return None;
+        }
         let mut columns = parts
             .iter()
             .map(|part| {

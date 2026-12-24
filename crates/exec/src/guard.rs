@@ -74,6 +74,7 @@ use snowmock_sql::{CAST_BINARY_LENGTH, CAST_VARCHAR_LENGTH};
 use crate::guarded_filter::GuardedFilter;
 use crate::in_order::InOrder;
 use crate::lazy::{self, BETWEEN, Lazy};
+use crate::long::{KeepOrder, LONG, balance, balanced};
 use crate::missing_sorts::AddMissingSorts;
 use crate::week::FUNCTIONS;
 
@@ -90,6 +91,10 @@ pub(crate) fn optimizer_rules(
             _ => {}
         }
     }
+    let at = rules
+        .iter()
+        .position(|r| r.name() == "simplify_expressions");
+    rules.insert(at.unwrap_or(0), Arc::new(KeepOrder));
     rules
 }
 
@@ -129,7 +134,7 @@ impl OptimizerRule for PushDownFilters {
         config: &dyn OptimizerConfig,
     ) -> Result<Transformed<LogicalPlan>> {
         let LogicalPlan::Filter(filter) = plan else {
-            return self.0.rewrite(plan, config);
+            return self.0.rewrite(plan, config)?.transform_data(balance);
         };
         // The filters below come first, as the engine has it.
         let mut conditions = split_conjunction_owned(filter.predicate.clone());
@@ -198,7 +203,7 @@ impl OptimizerRule for PushDownFilters {
         if let Some(held) = conjunction(held) {
             plan.data = LogicalPlan::Filter(Filter::try_new(held, Arc::new(plan.data))?);
         }
-        Ok(plan)
+        plan.transform_data(balance)
     }
 }
 
@@ -887,11 +892,15 @@ fn simplify_once(conditions: Vec<Expr>, known: &[Expr], sides: bool) -> Result<V
     if known == never || contradict(&conditions)? {
         return Ok(never);
     }
+    // Sets, as a statement can have thousands of conditions: those of `left` that
+    // are not in the result yet, and those of the result.
+    let mut waiting: HashSet<Expr> = left.iter().cloned().collect();
+    let mut placed = HashSet::new();
     let mut result = Vec::with_capacity(conditions.len());
     for condition in conditions {
         let is_compared = compared_column(&condition).is_some();
         let simplified = if is_compared {
-            left.contains(&condition).then(|| condition.clone())
+            waiting.contains(&condition).then(|| condition.clone())
         } else if sides {
             Some(simplify_sides(&condition, &known)?)
         } else {
@@ -903,36 +912,54 @@ fn simplify_once(conditions: Vec<Expr>, known: &[Expr], sides: bool) -> Result<V
         if simplified.as_ref() != Some(&condition) {
             let columns = condition.column_refs();
             let used = |c: &mut Expr| compared_column(c).is_some_and(|c| columns.contains(c));
-            result.extend(left.extract_if(.., used));
+            for comparison in left.extract_if(.., used) {
+                if waiting.remove(&comparison) {
+                    placed.insert(comparison.clone());
+                    result.push(comparison);
+                }
+            }
         }
-        left.retain(|c| *c != condition);
+        waiting.remove(&condition);
         // A comparison that isn't left has been put here or before. One side left
         // of an `OR` is conditions of their own.
         for condition in simplified.into_iter().flat_map(split_conjunction_owned) {
-            if condition.is_volatile() || !result.contains(&condition) {
+            if placed.insert(condition.clone()) || condition.is_volatile() {
                 result.push(condition);
             }
         }
     }
-    result.append(&mut left);
+    result.extend(left.into_iter().filter(|c| waiting.remove(c)));
     Ok(result)
 }
 
 /// The `OR` `condition` with each side simplified, or `condition` itself. The
-/// sides are joined as the engine joins them, or it takes them for changed.
+/// sides are joined as the engine joins them, or it takes them for changed, unless
+/// there are many.
 fn simplify_sides(condition: &Expr, known: &[Expr]) -> Result<Expr> {
     if !matches!(condition, Expr::BinaryExpr(b) if b.op == Operator::Or) {
         return Ok(condition.clone());
     }
     let mut sides = Vec::new();
-    for side in split_binary_owned(condition.clone(), Operator::Or) {
-        let side = conjunction(simplify(split_conjunction_owned(side), known)?);
-        let side = side.unwrap_or_else(|| constant(true));
-        if side != constant(false) {
-            sides.push(side);
+    let mut changed = false;
+    let split = split_binary_owned(condition.clone(), Operator::Or);
+    let count = split.len();
+    for side in split {
+        let simplified = conjunction(simplify(split_conjunction_owned(side.clone()), known)?);
+        let simplified = simplified.unwrap_or_else(|| constant(true));
+        changed |= simplified != side;
+        if simplified != constant(false) {
+            sides.push(simplified);
         }
     }
-    Ok(disjunction(sides).unwrap_or_else(|| constant(false)))
+    let joined = if count < LONG {
+        disjunction(sides)
+    } else if changed {
+        balanced(sides, Operator::Or)
+    } else {
+        // Grouped in halves as it was.
+        return Ok(condition.clone());
+    };
+    Ok(joined.unwrap_or_else(|| constant(false)))
 }
 
 /// Whether `conditions` compare an expression, such as a conversion, with
@@ -977,6 +1004,11 @@ fn compared_column(condition: &Expr) -> Option<&datafusion::common::Column> {
     };
     (b.op.supports_propagation() && !value.is_null() && !value.data_type().is_nested())
         .then_some(column)
+}
+
+/// Whether `condition` can fail on a row, as far as that is known before it is planned.
+pub(crate) fn can_fail(condition: &Expr, schema: &DFSchema) -> bool {
+    class_of(condition, schema).is_none_or(|(class, _)| class.can_fail())
 }
 
 /// The class of a condition before it is planned. Conditions the engine has no
@@ -1812,6 +1844,7 @@ mod tests {
     use datafusion::execution::session_state::SessionStateBuilder;
     use datafusion::physical_optimizer::optimizer::PhysicalOptimizer;
     use datafusion::physical_plan::displayable;
+    use snowmock_core::stack::on_deep_stack;
     use snowmock_core::{Timestamp, Value};
     use snowmock_sql::{Compiled, ObjName};
     use snowmock_storage::PartitionStore;
@@ -3134,8 +3167,14 @@ mod tests {
 
     /// An expression that repeated its sides, or an operator for each of them, would
     /// make planning grow faster than the condition.
-    #[tokio::test]
-    async fn a_plan_grows_with_the_number_of_columns() {
+    #[test]
+    fn a_plan_grows_with_the_number_of_columns() {
+        // On the stack that a statement has.
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        on_deep_stack(|| runtime.block_on(plans_grow_with_the_number_of_columns())).unwrap();
+    }
+
+    async fn plans_grow_with_the_number_of_columns() {
         let sides: [fn(usize) -> String; 3] = [
             |n| format!("w.c{n}::int = 100"),
             |n| format!("(w.q > 0 and w.c{n}::int = 100)"),

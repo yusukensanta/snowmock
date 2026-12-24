@@ -9,20 +9,29 @@
 
 mod catalog_exec;
 mod data_exec;
+mod gate;
 mod variables;
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use snowmock_catalog::parameters::{self, Literal, LiteralKind};
 use snowmock_catalog::{MemoryStore, MetadataStore};
+use snowmock_core::stack::{on_own_stack, on_stack};
 use snowmock_core::{Clock, Ident, SfError, SfResult, SfType, Timestamp, Value};
 use snowmock_sql::{
     Compiled, ConstExpr, ConstItem, ContextFunction, SessionChange, SessionValue, TableChange,
+    is_large, stack_size,
 };
 
+use gate::{Lane, Turn};
+
 pub use snowmock_exec::ScanStats;
+
+/// The most values that a short statement binds as arrays.
+const SHORT_BINDS: usize = 500;
 
 /// Who is logging in. snowmock accepts any password: it is a test tool, not a
 /// security boundary (see SECURITY.md).
@@ -75,7 +84,15 @@ struct Session {
     parameters: BTreeMap<String, String>,
     /// Variables made with `SET`, by canonical name.
     variables: variables::Variables,
-    last_seen: Timestamp,
+}
+
+/// A session and what is known of it without waiting for its statement.
+#[derive(Debug)]
+struct OpenSession {
+    /// When the client was last heard of. Not with the session, which a running statement
+    /// locks: a heartbeat must not wait for that.
+    last_seen: Mutex<Timestamp>,
+    session: Mutex<Session>,
 }
 
 impl Session {
@@ -392,8 +409,9 @@ pub struct Service {
     clock: Arc<dyn Clock>,
     catalog: Arc<dyn MetadataStore>,
     engine: snowmock_exec::Engine,
-    sessions: RwLock<HashMap<String, Arc<Mutex<Session>>>>,
+    sessions: RwLock<HashMap<String, Arc<OpenSession>>>,
     next_session_id: AtomicU64,
+    large: Lane,
 }
 
 impl Service {
@@ -427,6 +445,7 @@ impl Service {
             engine: snowmock_exec::Engine::new(storage),
             sessions: RwLock::new(HashMap::new()),
             next_session_id: AtomicU64::new(1),
+            large: Lane::default(),
         }
     }
 
@@ -487,7 +506,6 @@ impl Service {
                     .map(|(name, value)| (name, value)),
             )?,
             variables: variables::Variables::new(),
-            last_seen: self.clock.now(),
         };
         let outcome = LoginOutcome {
             session_token: new_token(),
@@ -500,30 +518,38 @@ impl Service {
         self.sessions
             .write()
             .map_err(|_| SfError::internal("session store poisoned"))?
-            .insert(outcome.session_token.clone(), Arc::new(Mutex::new(session)));
+            .insert(
+                outcome.session_token.clone(),
+                Arc::new(OpenSession {
+                    last_seen: Mutex::new(self.clock.now()),
+                    session: Mutex::new(session),
+                }),
+            );
         Ok(outcome)
     }
 
-    fn session(&self, token: &str) -> SfResult<Arc<Mutex<Session>>> {
-        self.sessions
+    /// The session of a request, which keeps it alive.
+    fn session(&self, token: &str) -> SfResult<Arc<OpenSession>> {
+        let session = self
+            .sessions
             .read()
             .map_err(|_| SfError::internal("session store poisoned"))?
             .get(token)
             .cloned()
-            .ok_or_else(gone_session)
+            .ok_or_else(gone_session)?;
+        *session
+            .last_seen
+            .lock()
+            .map_err(|_| SfError::internal("session poisoned"))? = self.clock.now();
+        Ok(session)
     }
 
-    /// Keeps a session alive.
+    /// Keeps a session alive. Doesn't wait for a statement that runs in it.
     ///
     /// # Errors
     /// `390111` when the token belongs to no open session.
     pub fn heartbeat(&self, token: &str) -> SfResult<()> {
-        let session = self.session(token)?;
-        let mut s = session
-            .lock()
-            .map_err(|_| SfError::internal("session poisoned"))?;
-        s.last_seen = self.clock.now();
-        Ok(())
+        self.session(token).map(drop)
     }
 
     /// Closes a session. Closing an unknown session succeeds, as drivers expect.
@@ -563,7 +589,7 @@ impl Service {
         sql: &str,
         binds: &BTreeMap<usize, Bind>,
     ) -> Result<QueryOutcome, QueryError> {
-        self.statement(token, sql, binds, Mode::Execute)
+        self.run(token, sql, binds, Mode::Execute)
     }
 
     /// Compiles one statement and returns its result shape (columns, bind
@@ -579,10 +605,10 @@ impl Service {
         sql: &str,
         binds: &BTreeMap<usize, Bind>,
     ) -> Result<QueryOutcome, QueryError> {
-        self.statement(token, sql, binds, Mode::Describe)
+        self.run(token, sql, binds, Mode::Describe)
     }
 
-    fn statement(
+    fn run(
         &self,
         token: &str,
         sql: &str,
@@ -590,10 +616,34 @@ impl Service {
         mode: Mode,
     ) -> Result<QueryOutcome, QueryError> {
         let session = self.session(token)?;
-        let mut s = session
+        let mut session = session
+            .session
             .lock()
             .map_err(|_| SfError::internal("session poisoned"))?;
-        s.last_seen = self.clock.now();
+        let session = &mut *session;
+        // The session first: a statement that waits for the one before it in its session
+        // must not take a turn that others could use.
+        let bound = binds.values().filter_map(|b| b.array.as_ref());
+        let is_large = bound.map(Vec::len).sum::<usize>() > SHORT_BINDS || is_large(sql);
+        let turn = is_large.then(|| self.large.enter());
+        let run = || self.statement(session, sql, binds, mode, turn);
+        if is_large {
+            on_own_stack(stack_size(sql), run)?
+        } else {
+            on_stack(stack_size(sql), run)?
+        }
+    }
+
+    /// Runs a statement, a large one in its `turn`, which ends with the statement, or when
+    /// the engine has evaluated its plan for a while.
+    fn statement(
+        &self,
+        s: &mut Session,
+        sql: &str,
+        binds: &BTreeMap<usize, Bind>,
+        mode: Mode,
+        turn: Option<Turn<'_>>,
+    ) -> Result<QueryOutcome, QueryError> {
         let query_id = new_query_id();
         let with_id = |error: SfError| QueryError {
             error,
@@ -601,12 +651,14 @@ impl Service {
         };
         let compiled = snowmock_sql::compile(sql).map_err(with_id)?;
         let array_bind_supported = compiled.supports_array_binding();
+        // Parses the text once more, so while a large statement has its turn.
+        let bind_count = snowmock_sql::bind_count(sql);
         // From the statement, not its output: a describe-only request reports
         // the same kind as running the statement would.
         let kind = StatementKind::of(&compiled);
         let (columns, rows, scan) = match compiled {
             Compiled::ConstSelect(items) => {
-                let (columns, row) = const_select(&s, items, binds, mode).map_err(with_id)?;
+                let (columns, row) = const_select(s, items, binds, mode).map_err(with_id)?;
                 let rows = match mode {
                     Mode::Execute => vec![row],
                     Mode::Describe => Vec::new(),
@@ -614,7 +666,7 @@ impl Service {
                 (columns, rows, None)
             }
             Compiled::SetVariables(assignments) => {
-                let out = set_variables(&mut s, assignments, binds, mode, self.clock.now())
+                let out = set_variables(s, assignments, binds, mode, self.clock.now())
                     .map_err(with_id)?;
                 (out.0, out.1, None)
             }
@@ -628,10 +680,11 @@ impl Service {
                     session_parameters: &session.parameters,
                     variables: &session.variables,
                     now: self.clock.now(),
+                    large: &self.large,
+                    turn: Cell::new(turn),
                 };
-                let evaluated = exec
-                    .set_values(&query, names.len(), mode)
-                    .map_err(with_id)?;
+                let evaluated = exec.set_values(query, names.len(), mode).map_err(with_id)?;
+                drop(exec);
                 if let Some(values) = evaluated {
                     let now = self.clock.now();
                     for (name, (value, ty)) in names.into_iter().zip(values) {
@@ -650,7 +703,7 @@ impl Service {
                 let out = catalog_exec::Output::status("Statement executed successfully.");
                 (out.columns, out.rows, None)
             }
-            Compiled::AlterSession(c) => alter_session(&mut s, c, mode).map_err(with_id)?,
+            Compiled::AlterSession(c) => alter_session(s, c, mode).map_err(with_id)?,
             Compiled::ShowVariables(filter) => {
                 let rows = match mode {
                     Mode::Execute => variables::show_rows(&s.variables, s.id, &filter),
@@ -668,6 +721,8 @@ impl Service {
                     session_parameters: &session.parameters,
                     variables: &session.variables,
                     now: self.clock.now(),
+                    large: &self.large,
+                    turn: Cell::new(turn),
                 };
                 let out = match mode {
                     Mode::Execute => exec.run(other),
@@ -685,7 +740,7 @@ impl Service {
             context: s.context.clone(),
             finished_at: self.clock.now(),
             scan,
-            bind_count: snowmock_sql::bind_count(sql),
+            bind_count,
             array_bind_supported,
             time_zone: s.time_zone(),
         })
@@ -906,7 +961,7 @@ fn new_query_id() -> String {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use snowmock_core::VirtualClock;
+    use snowmock_core::{VirtualClock, stack};
 
     fn service() -> Service {
         Service::new(Arc::new(VirtualClock::starting_at(Timestamp::from_micros(
@@ -960,6 +1015,746 @@ mod tests {
         assert_eq!(kind("undrop dynamic table t"), StatementKind::Undrop);
         assert_eq!(kind("commit"), StatementKind::Commit);
         assert_eq!(kind("rollback"), StatementKind::Rollback);
+    }
+
+    /// Statements of every kind that are far too long or too deep, with the code each
+    /// fails with.
+    fn too_deep() -> Vec<(String, &'static str)> {
+        let chain = |count: usize, op: &str, item: &str| vec![item; count].join(op);
+        let ors = chain(50_000, " or ", "a = 1");
+        let pairs = chain(50_000, " or ", "(a = 1 and b = 2)");
+        let sum = chain(20_000, " + ", "1");
+        let nested = |open: &str, inner: &str, close: &str| {
+            format!("{}{inner}{}", open.repeat(5000), close.repeat(5000))
+        };
+        let brackets = nested("(", "1", ")");
+        let unsupported = "SNOWMOCK-0001";
+        vec![
+            (format!("select a from deep where {ors}"), "001796"),
+            (format!("select a from deep where {pairs}"), "001796"),
+            (
+                format!("insert into deep select 1, 2 where {ors}"),
+                "001796",
+            ),
+            (format!("set v = (select {ors} from deep)"), "001796"),
+            (format!("select {sum}"), unsupported),
+            (
+                format!("select {}", chain(20_000, " || ", "'a'")),
+                unsupported,
+            ),
+            (format!("select 1{}", "::int".repeat(20_000)), unsupported),
+            (format!("insert into deep values ({sum}, 1)"), unsupported),
+            (
+                format!("insert into deep values ({brackets}, 1)"),
+                unsupported,
+            ),
+            (format!("set v = {brackets}"), unsupported),
+            (format!("create table d (a int default {sum})"), unsupported),
+            (format!("explain select {brackets}"), unsupported),
+            (format!("select {brackets}"), unsupported),
+            (
+                format!("select {}", nested("not ", "true", "")),
+                unsupported,
+            ),
+            (format!("select {}", nested("abs(", "1", ")")), unsupported),
+            (
+                format!("select {}", nested("case when true then ", "1", " end")),
+                unsupported,
+            ),
+            (nested("select * from (", "select 1", ")"), unsupported),
+            (chain(20_000, " union all ", "select 1"), unsupported),
+            (chain(20_000, " except ", "select 1"), unsupported),
+            (
+                format!("select 1 from {}", chain(20_000, " cross join ", "deep")),
+                unsupported,
+            ),
+            (
+                format!("select 1 from {}", chain(20_000, ", ", "deep")),
+                unsupported,
+            ),
+        ]
+    }
+
+    #[test]
+    fn a_statement_that_is_too_deep_fails_alone() {
+        let svc = seeded();
+        let (one, other) = (login(&svc).session_token, login(&svc).session_token);
+        run(&svc, &one, "create table deep (a int, b int)");
+        run(&svc, &one, "insert into deep values (1, 2)");
+        for (sql, code) in too_deep() {
+            let start = &sql[..sql.len().min(60)];
+            for describe in [false, true] {
+                let result = if describe {
+                    svc.describe(&one, &sql, &BTreeMap::new())
+                } else {
+                    svc.execute(&one, &sql)
+                };
+                let Err(QueryError { error, .. }) = result else {
+                    panic!("{start}: works, describe {describe}")
+                };
+                assert_eq!(error.code, code, "{start}: {error}");
+            }
+            for token in [&one, &other] {
+                let out = run(&svc, token, "select 1 + 1");
+                assert_eq!(out.rows.len(), 1, "{start}");
+            }
+        }
+        // The text of a view is stored without being parsed.
+        let sum = vec!["1"; 20_000].join(" + ");
+        run(&svc, &one, &format!("create view v as select {sum} as a"));
+        // Nor have the others left anything.
+        assert_eq!(run(&svc, &one, "select * from deep").rows.len(), 1);
+    }
+
+    /// The sides of an `OR` in brackets join those around it. Kept apart, the engine
+    /// converts a text that `b < 9` saves.
+    #[test]
+    fn an_or_in_brackets_is_one_with_the_or_around_it() {
+        let svc = seeded();
+        let token = login(&svc).session_token;
+        run(&svc, &token, "create table deep (a int, b int, s varchar)");
+        let rows: Vec<_> = (0..200)
+            .map(|i| match i % 7 {
+                0 => format!("({}, {}, 'x')", i % 37, i % 5),
+                _ => format!("({}, {}, '{}')", i % 37, i % 5, i % 13),
+            })
+            .collect();
+        let insert = format!("insert into deep values {}", rows.join(", "));
+        run(&svc, &token, &insert);
+        let sql = "select a from deep where ((s::int = 20 or a in (10, 3)) and a <> 15) \
+                   or (s::int = 9 or b < 9)";
+        assert_eq!(run(&svc, &token, sql).rows.len(), 200);
+    }
+
+    /// The rewrite of `USING` adds to what was parsed: a key of a full join is read from
+    /// each table.
+    #[test]
+    fn long_chains_of_merged_joins_run_or_fail_alone() {
+        let svc = seeded();
+        let token = login(&svc).session_token;
+        run(&svc, &token, "create table deep (a int, b int)");
+        run(&svc, &token, "insert into deep values (1, 1), (2, 2)");
+        let chain = |join: &str, count: usize| {
+            let joins: String = (0..count)
+                .map(|i| join.replace("deep", &format!("deep t{i}")))
+                .collect();
+            format!("from deep{joins}")
+        };
+        for (join, count) in [
+            (" join deep using (a)", 200),
+            (" natural join deep", 200),
+            (" full join deep using (a)", 60),
+        ] {
+            let out = run(&svc, &token, &format!("select * {}", chain(join, count)));
+            assert_eq!(out.rows.len(), 2, "{join}");
+        }
+        let nested =
+            "(select * from ".repeat(20) + "deep" + &" x join deep using (a, b))".repeat(20);
+        assert_eq!(
+            run(&svc, &token, &format!("select * from {nested}"))
+                .rows
+                .len(),
+            2
+        );
+
+        // The columns of these sources aren't known, so a wildcard lists the keys to leave out.
+        let f = "table(flatten(input => parse_json('[1]')))";
+        let list = (0..79)
+            .map(|i| format!("k{i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let joins: Vec<_> = (0..157)
+            .map(|i| format!(" join {f} f{i} using ({list})"))
+            .collect();
+        let joins = joins.concat();
+        let wildcards = |count| format!("select {} 1 from {f} f{joins}", "*, ".repeat(count));
+        let e = svc.execute(&token, &wildcards(40)).unwrap_err().error;
+        assert!(e.message.contains("wildcards"), "{}", e.message);
+
+        let full = chain(" full join deep using (a)", 400);
+        let keys = "a, ".repeat(10_000);
+        for sql in [
+            format!("select a {full}"),
+            format!("select 1 {}", chain(" join deep using (a)", 1001)),
+            format!("select {keys} 1 {}", chain(" full join deep using (a)", 10)),
+        ] {
+            let e = svc.execute(&token, &sql).unwrap_err().error;
+            assert_eq!(e.code, "SNOWMOCK-0001", "{}", &sql[..60]);
+            run(&svc, &token, "select 1");
+        }
+    }
+
+    /// Each of these ended the process at the size in the comment or a little above it, in a
+    /// debug build.
+    #[test]
+    fn joins_and_unions_run_or_fail_alone() {
+        let svc = seeded();
+        let token = login(&svc).session_token;
+        run(&svc, &token, "create table deep (a int, b int)");
+        run(&svc, &token, "insert into deep values (1, 1), (2, 2)");
+        let each = |count: usize, item: &dyn Fn(usize) -> String| -> String {
+            (0..count).map(item).collect()
+        };
+        // 260
+        let joins = |count| {
+            let joins = each(count, &|i| format!(" join deep t{i} on t{i}.a = t.a"));
+            format!("select t.a from deep t{joins}")
+        };
+        // 39
+        let right_nested = |count| {
+            let open = each(count, &|i| format!("deep t{i} join ("));
+            let close = each(count, &|i| format!(") on t{}.a = t.a", count - 1 - i));
+            format!("select t.a from {open}deep t{close}")
+        };
+        // 14
+        let nested = |count| {
+            let (open, close) = ("(select x.a from ", " x join deep y on x.a = y.a)");
+            format!(
+                "select a from {}deep{}",
+                open.repeat(count),
+                close.repeat(count)
+            )
+        };
+        // 97
+        let unions = |count| {
+            let query = "select x.a from deep x join deep y on x.a = y.a";
+            vec![query; count].join(" union all ")
+        };
+        for (sql, rows) in [
+            (joins(300), 2),
+            (right_nested(39), 2),
+            (nested(20), 2),
+            (unions(200), 400),
+        ] {
+            assert_eq!(run(&svc, &token, &sql).rows.len(), rows, "{}", &sql[..60]);
+        }
+        for sql in [joins(2600), right_nested(390), nested(140), unions(1001)] {
+            let e = svc.execute(&token, &sql).unwrap_err().error;
+            assert_eq!(e.code, "SNOWMOCK-0001", "{}", &sql[..60]);
+            run(&svc, &token, "select 1");
+        }
+    }
+
+    /// The size of the stack comes from the text of a statement, but a DEFAULT can be deeper
+    /// than the `INSERT` that reads it.
+    #[test]
+    fn a_short_insert_reads_a_deep_default() {
+        let svc = seeded();
+        let token = login(&svc).session_token;
+        let casts = "::int".repeat(900);
+        let create = format!("create table deep (a int, b int default 7{casts})");
+        run(&svc, &token, &create);
+        run(&svc, &token, "insert into deep (a) values (1)");
+        let out = run(&svc, &token, "select b from deep where b = 7");
+        assert_eq!(out.rows.len(), 1);
+    }
+
+    /// Chains that are each too short to be balanced. 16 of them ended a debug build.
+    #[test]
+    fn conditions_inside_each_other_run() {
+        let svc = seeded();
+        let token = login(&svc).session_token;
+        let condition = (0..16).fold("1 = 0".to_string(), |inner, level| {
+            let op = if level % 2 == 0 { " and " } else { " or " };
+            let chain: Vec<_> = (0..498).map(|i| format!("1 <> {i}")).collect();
+            format!("({inner}){op}{}", chain.join(op))
+        });
+        run(&svc, &token, "create table deep (a int)");
+        let having = format!("select count(*) from deep having {condition}");
+        let out = run(&svc, &token, &having);
+        assert_eq!(out.rows.len(), 1);
+        run(&svc, &token, &format!("set v = {condition}"));
+    }
+
+    #[test]
+    fn long_conditions_run() {
+        let svc = seeded();
+        let token = login(&svc).session_token;
+        run(&svc, &token, "create table deep (a int, b int)");
+        run(
+            &svc,
+            &token,
+            "insert into deep values (1, 1), (9999, 9999), (20000, 1), (null, 1)",
+        );
+        let chain = |op: &str, item: &dyn Fn(usize) -> String| {
+            let items: Vec<_> = (0..10_000).map(item).collect();
+            items.join(op)
+        };
+        let ids = |sql: &str, binds: &BTreeMap<usize, Bind>| {
+            let out = svc.execute_with_binds(&token, sql, binds).unwrap();
+            let rows = out.rows.iter().map(|row| match row[0] {
+                Value::Number { unscaled, .. } => unscaled.to_string(),
+                ref other => panic!("{other:?}"),
+            });
+            rows.collect::<Vec<_>>()
+        };
+        let none = BTreeMap::new();
+        let any = chain(" or ", &|i| format!("a = {i}"));
+        let query = format!("select a from deep where {any} order by a");
+        assert_eq!(ids(&query, &none), ["1", "9999"]);
+        let pairs = chain(" or ", &|i| format!("(a = {i} and b = {i})"));
+        let query = format!("select a from deep where {pairs} order by a");
+        assert_eq!(ids(&query, &none), ["1", "9999"]);
+        let all = chain(" and ", &|i| format!("a <> {i}"));
+        let query = format!("select a from deep where {all}");
+        assert_eq!(ids(&query, &none), ["20000"]);
+        let query = format!("select count(*) from deep where not ({any})");
+        assert_eq!(ids(&query, &none), ["1"]);
+
+        let bound = chain(" or ", &|i| {
+            if i == 9999 {
+                "a = ?".into()
+            } else {
+                format!("a = -{i}")
+            }
+        });
+        let binds = BTreeMap::from([(1, Bind::new("FIXED", Some("20000")))]);
+        let query = format!("select a from deep where {bound}");
+        assert_eq!(ids(&query, &binds), ["20000"]);
+        run(
+            &svc,
+            &token,
+            &format!("insert into deep select a, 7 from deep where {any}"),
+        );
+        assert_eq!(
+            ids("select a from deep where b = 7 order by a", &none),
+            ["1", "9999"]
+        );
+    }
+
+    #[test]
+    fn a_short_statement_runs_while_large_ones_wait() {
+        let svc = seeded();
+        let token = login(&svc).session_token;
+        run(&svc, &token, "create table t (a int, b varchar)");
+        let rows: Vec<_> = (0..1000).map(|i| format!("({i}, 'b')")).collect();
+        let rows = format!("insert into t values {}", rows.join(", "));
+        let sum = format!("insert into t select {}, 'c'", ["1"; 100].join(" + "));
+        let waiting = [login(&svc).session_token, login(&svc).session_token];
+        std::thread::scope(|scope| {
+            let turns = [(); 3].map(|()| svc.large.enter());
+            let started: Vec<_> = (0..6)
+                .map(|i| {
+                    // Three in each session, which one of them locks as it waits.
+                    let (token, sql) = [(&waiting[0], &rows), (&waiting[1], &sum)][i % 2];
+                    let svc = &svc;
+                    scope.spawn(move || svc.execute(token, sql).map(|out| out.rows))
+                })
+                .collect();
+            while svc.large.present() < 5 {
+                std::thread::yield_now();
+            }
+            run(&svc, &token, "insert into t values (1, 'a')");
+            svc.heartbeat(&waiting[0]).unwrap();
+            svc.heartbeat(&waiting[1]).unwrap();
+            let out = run(&svc, &token, "select a from t");
+            assert_eq!(out.rows.len(), 1);
+            assert!(started.iter().all(|statement| !statement.is_finished()));
+            drop(turns);
+            for statement in started {
+                statement.join().unwrap().unwrap();
+            }
+        });
+        assert_eq!(run(&svc, &token, "select a from t").rows.len(), 3004);
+        assert_eq!(svc.large.present(), 0);
+    }
+
+    /// More of each than have a turn at once, so that one kept would stop the test.
+    #[test]
+    fn every_statement_gives_its_turn_back() {
+        let svc = seeded();
+        let token = login(&svc).session_token;
+        run(&svc, &token, "create table t (a int, b varchar)");
+        run(&svc, &token, "insert into t values (1, 'x')");
+        let pad = " ".repeat(1000);
+        for sql in [
+            "select 1",
+            "select a from t",
+            "select a from t where a not in (1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1)",
+            "select a from t where b = getvariable(upper('v'))",
+            "insert into t select a, b from t",
+            "set v = (select max(b) from t)",
+            "unset v",
+            "show tables",
+            "alter session set timezone = 'UTC'",
+            "select 'x",
+            "select c from t",
+            "select b::int from t",
+            "insert into t values ('x', 1)",
+        ] {
+            for sql in [sql.to_string(), format!("{sql}{pad}")] {
+                for _ in 0..10 {
+                    let _ = svc.execute(&token, &sql);
+                    let _ = svc.describe(&token, &sql, &BTreeMap::new());
+                    assert_eq!(svc.large.present(), 0, "{sql}");
+                }
+            }
+        }
+    }
+
+    /// The server's threads stay, and the allocator keeps much of what each frees, so none of
+    /// them may plan, though they have the stack for an ordinary statement.
+    #[test]
+    fn no_statement_is_planned_on_the_thread_that_brought_it() {
+        let svc = seeded();
+        let token = login(&svc).session_token;
+        let columns: Vec<_> = (0..600).map(|i| format!("c{i} int")).collect();
+        let list = columns.join(", ");
+        run(&svc, &token, &format!("create table w ({list})"));
+        run(&svc, &token, "create table t (c0 int)");
+        run(&svc, &token, "insert into t values (1)");
+        let sum = vec!["1"; 90].join(" + ");
+        run(
+            &svc,
+            &token,
+            &format!("create table long_default (a int, b int default {sum})"),
+        );
+        let (engine, own) = ("snowmock-exec", "snowmock-statement");
+        let text = format!("select '{}'", "x".repeat(2000));
+        let cases = [
+            ("select 1", engine),
+            ("select * from w", engine),
+            ("select * from w a join w b on a.c0 = b.c0", engine),
+            ("select * from t a join t b using (c0)", engine),
+            ("select c0 from t", engine),
+            ("insert into t (c0) values (2)", engine),
+            ("select * exclude (c3) from w", own),
+            (
+                "select a.* exclude (c3) from w a join t b on a.c0 = b.c0",
+                own,
+            ),
+            ("select * rename (c3 as x) from w", own),
+            ("select * from w a join w b using (c0)", own),
+            ("select a.c0 from w a natural join t b", own),
+            ("set v = (select a.c0 from w a natural join t b)", own),
+            ("insert into long_default (a) values (1)", own),
+            (&format!("select {sum}"), own),
+            (&text, own),
+        ];
+        std::thread::scope(|scope| {
+            let server = std::thread::Builder::new()
+                .name("server".into())
+                .stack_size(stack::ORDINARY);
+            let run_all = || {
+                stack::this_is_ordinary();
+                for (sql, thread) in cases {
+                    for describe in [false, true] {
+                        let result = if describe {
+                            svc.describe(&token, sql, &BTreeMap::new())
+                        } else {
+                            svc.execute(&token, sql)
+                        };
+                        assert!(result.is_ok(), "{sql}: {:?}", result.err());
+                        // An INSERT is described from its table alone.
+                        if !(describe && sql.starts_with("insert")) {
+                            let planned = svc.engine.planned_on();
+                            assert_eq!(planned.as_deref(), Some(thread), "{sql} {describe}");
+                        }
+                    }
+                }
+            };
+            server.spawn_scoped(scope, run_all).unwrap();
+        });
+    }
+
+    /// Snowmock names the columns of such joins, so a short text becomes a large one.
+    #[test]
+    fn a_join_that_is_written_out_to_many_columns_takes_a_turn() {
+        let svc = seeded();
+        let token = login(&svc).session_token;
+        let columns: Vec<_> = (0..1500).map(|i| format!("c{i} int")).collect();
+        run(
+            &svc,
+            &token,
+            &format!("create table w ({})", columns.join(", ")),
+        );
+        run(&svc, &token, "insert into w (c0) values (1)");
+        run(&svc, &token, "create table t (c0 int)");
+        run(&svc, &token, "insert into t values (1)");
+        let wide = [
+            ("select * from w a join w b using (c0)", 2999),
+            ("select a.c0 from w a natural join w b", 1),
+            ("select * exclude (c0) from w", 1499),
+        ];
+        std::thread::scope(|scope| {
+            let turns = [(); 3].map(|()| svc.large.enter());
+            let started = wide.map(|(sql, columns)| {
+                let (svc, token) = (&svc, login(&svc).session_token);
+                (scope.spawn(move || svc.execute(&token, sql)), columns)
+            });
+            while svc.large.present() < 6 {
+                std::thread::yield_now();
+            }
+            for sql in [
+                "select * from w a join w b on a.c0 = b.c0",
+                "select * from t a join t b using (c0)",
+            ] {
+                assert_eq!(run(&svc, &token, sql).rows.len(), 1, "{sql}");
+            }
+            assert!(
+                started
+                    .iter()
+                    .all(|(statement, _)| !statement.is_finished())
+            );
+            drop(turns);
+            for (statement, columns) in started {
+                assert_eq!(statement.join().unwrap().unwrap().columns.len(), columns);
+            }
+        });
+        assert!(
+            svc.execute(&token, "select * from w a join w b using (d)")
+                .is_err()
+        );
+        assert_eq!(svc.large.present(), 0);
+    }
+
+    /// In a filter each condition is guarded for each row, elsewhere by those before it.
+    #[test]
+    fn long_conditions_outside_a_filter_keep_their_order() {
+        let svc = seeded();
+        let token = login(&svc).session_token;
+        run(&svc, &token, "create table t (id int, s varchar)");
+        let rows: Vec<_> = (0..100)
+            .map(|i| {
+                format!(
+                    "({i}, '{}')",
+                    if i % 2 == 0 {
+                        "x".into()
+                    } else {
+                        i.to_string()
+                    }
+                )
+            })
+            .collect();
+        run(
+            &svc,
+            &token,
+            &format!("insert into t values {}", rows.join(", ")),
+        );
+        for count in [10, 499, 500, 1500] {
+            let middle: Vec<_> = (0..count - 3)
+                .map(|i| format!("id = {}", 1000 + i))
+                .collect();
+            let condition = format!(
+                "s = 'x' or {} or s <> 'x' or s::int > 5",
+                middle.join(" or ")
+            );
+            for sql in [
+                format!("select id, ({condition}) from t"),
+                format!(
+                    "select id, sum(case when {condition} then 1 else 0 end) from t group by id"
+                ),
+                format!("select id from t where ({condition}) is not null"),
+                format!("select id from t order by ({condition})"),
+            ] {
+                let out = run(&svc, &token, &sql);
+                assert_eq!(out.rows.len(), 100, "{count}: {}", &sql[..60]);
+            }
+        }
+    }
+
+    /// A filter guards each of its conditions, and elsewhere those before one decide.
+    #[test]
+    fn a_thousand_conditions_that_can_fail_keep_their_order() {
+        let svc = seeded();
+        let token = login(&svc).session_token;
+        run(&svc, &token, "create table t (id int, s varchar)");
+        run(
+            &svc,
+            &token,
+            "insert into t values (1, 'w'), (2, 'x'), (3, 'y'), (4, 'w')",
+        );
+        for (fail, columns) in [(499, 1), (501, 1), (540, 2), (997, 1)] {
+            let conversions: Vec<_> = (0..fail).map(|i| format!("s::int > id * {i}")).collect();
+            let condition = format!(
+                "(s = 'w' or s = 'x' or s = 'y' or {})",
+                conversions.join(" or ")
+            );
+            let sql = format!("select {} from t", vec![condition; columns].join(", "));
+            let out = run(&svc, &token, &sql);
+            assert_eq!(out.rows, vec![vec![Value::Boolean(true); columns]; 4]);
+        }
+    }
+
+    /// The engine evaluates a part in brackets only on the rows that the first condition
+    /// leaves open, if they are few. Without the brackets, the second condition of the part
+    /// would run on all rows, as the first is NULL for some.
+    #[test]
+    fn conditions_in_brackets_stay_together() {
+        let svc = seeded();
+        let token = login(&svc).session_token;
+        run(
+            &svc,
+            &token,
+            "create table p (id int, kind varchar, val varchar, n int)",
+        );
+        let mut rows: Vec<_> = (1..=16)
+            .map(|i| format!("({i}, 'text', 'word {i}', {i})"))
+            .collect();
+        rows.push("(17, 'num', '5', null), (18, 'num', null, 3), (19, 'num', '70', 4)".into());
+        run(
+            &svc,
+            &token,
+            &format!("insert into p values {}", rows.join(", ")),
+        );
+        // What each is true for, of the last three rows.
+        let cases = [
+            ("or", "val::int not between 1 and 10", [0, 0, 1]),
+            ("or", "n not between 0 and val::int", [0, 0, 0]),
+            ("or", "(n > 3 or val::int > 10)", [0, 0, 1]),
+            ("or", "(val::int = 5 or val::int = 6)", [1, 0, 0]),
+            ("and", "val::int between 1 and 10", [1, 0, 0]),
+            ("and", "(n < 5 and val::int > 10)", [0, 0, 1]),
+            ("and", "(val::int <> 5 and val::int <> 6)", [0, 0, 1]),
+        ];
+        for (op, part, last) in cases {
+            // Long ones take seconds in a debug build.
+            for (count, places) in [(2, 7), (3, 7), (500, 2)] {
+                let (first, other, text) = match op {
+                    "or" => ("kind = 'text'", "id = -", 1),
+                    _ => ("kind <> 'text'", "id <> -", 0),
+                };
+                let more: Vec<_> = (2..count).map(|i| format!(" {op} {other}{i}")).collect();
+                let c = format!("{first} {op} {part}{}", more.concat());
+                let expected = [vec![text; 16], last.to_vec()].concat();
+                let numbers = |numbers: &[i64]| {
+                    let row = |n: &i64| vec![Value::Text(n.to_string())];
+                    numbers.iter().map(row).collect::<Vec<_>>()
+                };
+                let trues = expected.iter().sum::<i64>();
+                let where_true: Vec<_> = (1..)
+                    .zip(&expected)
+                    .filter(|(_, k)| **k == 1)
+                    .map(|(id, _)| id)
+                    .collect();
+                let mut sizes = vec![19 - trues, trues];
+                sizes.retain(|n| *n > 0);
+                sizes.sort_unstable();
+                // The first row with each result.
+                let mut firsts: Vec<_> = [0, 1]
+                    .iter()
+                    .filter_map(|k| (1..).zip(&expected).find(|(_, e)| *e == k))
+                    .map(|(id, _)| id)
+                    .collect();
+                firsts.sort_unstable();
+                for (sql, expected) in [
+                    (
+                        format!(
+                            "select case ({c}) when true then '1' else '0' end from p order by id"
+                        ),
+                        expected.clone(),
+                    ),
+                    (
+                        format!("select iff({c}, '1', '0') from p order by id"),
+                        expected.clone(),
+                    ),
+                    (
+                        format!("select case when {c} then '1' else '0' end from p order by id"),
+                        expected.clone(),
+                    ),
+                    (
+                        format!("select sum(iff({c}, 1, 0))::varchar from p"),
+                        vec![trues],
+                    ),
+                    (
+                        format!(
+                            "select count(*)::varchar from p group by iff({c}, 1, 0) order by count(*)"
+                        ),
+                        sizes,
+                    ),
+                    (
+                        format!(
+                            "select id::varchar from p qualify row_number() over \
+                             (partition by iff({c}, 1, 0) order by id) = 1 order by id"
+                        ),
+                        firsts,
+                    ),
+                    (
+                        format!("select id::varchar from p where iff({c}, 1, 0) = 1 order by id"),
+                        where_true,
+                    ),
+                ]
+                .into_iter()
+                .take(places)
+                {
+                    let sql_start: String = sql.chars().take(200).collect();
+                    let out = run(&svc, &token, &sql);
+                    assert_eq!(out.rows, numbers(&expected), "{count}: {sql_start}");
+                }
+            }
+        }
+    }
+
+    /// A list of keys begins with a bracket, and so does a long condition once it is grouped.
+    #[test]
+    fn long_conditions_can_be_keys_of_grouping_sets() {
+        let svc = seeded();
+        let token = login(&svc).session_token;
+        run(&svc, &token, "create table t (id int)");
+        run(&svc, &token, "insert into t values (1), (2), (null)");
+        for (operator, link) in [("=", " or "), ("<>", " and ")] {
+            let chain = |count| {
+                let conditions = (0..count).map(|i| format!("id {operator} {}", i + 2));
+                conditions.collect::<Vec<_>>().join(link)
+            };
+            for sql in [
+                "group by rollup(?)",
+                "group by cube(?)",
+                "group by rollup((?))",
+                "group by rollup(((id = 7) or (?)))",
+                "group by rollup(?, id)",
+                "group by cube(id, ?)",
+                "group by grouping sets (?, ())",
+                "group by grouping sets ((?, id), (id))",
+            ] {
+                let rows = |count| {
+                    let keys = sql.replace('?', &chain(count));
+                    let sql = format!("select count(*) c, sum(id) from t {keys} order by 1, 2");
+                    run(&svc, &token, &sql).rows
+                };
+                assert_eq!(rows(550), rows(3), "{sql}");
+            }
+        }
+    }
+
+    /// `n = 77` is NULL in a row that nothing before it decides, so the engine evaluates what
+    /// comes after it on all rows. The engine drops a second copy of a condition, and does
+    /// so wherever it is in a long chain.
+    #[test]
+    fn a_repeated_condition_is_not_evaluated_again() {
+        let svc = seeded();
+        let token = login(&svc).session_token;
+        run(&svc, &token, "create table t (id int, s varchar, n int)");
+        run(
+            &svc,
+            &token,
+            "insert into t values (1, 'x', 0), (2, '7', 3), (3, '9', null), (4, 'x', 2),
+                (5, null, 1), (6, '3', 0), (7, '100', 5), (8, 'zz', null)",
+        );
+        for count in [10, 499, 510, 1500] {
+            let rest: Vec<_> = (0..count - 6)
+                .map(|i| format!("id = {}", 100_000 + i))
+                .collect();
+            for seven in ["s::int = 7", "7 = s::int", "s::int = 3 + 4"] {
+                let c = format!(
+                    "s = 'x' or s = 'zz' or n is not null or s::int = 7 or n = 77 or {seven} or {}",
+                    rest.join(" or ")
+                );
+                for (sql, rows) in [
+                    (format!("select id, ({c}) q from t"), 8),
+                    (format!("select ({c}) q, count(*) from t group by q"), 2),
+                    (format!("select sum(case when {c} then 1 end) from t"), 1),
+                    (format!("select id from t where ({c}) is not null"), 7),
+                    (
+                        format!("select id, count(*) over (partition by ({c})) from t"),
+                        8,
+                    ),
+                ] {
+                    let out = run(&svc, &token, &sql);
+                    assert_eq!(out.rows.len(), rows, "{count} {seven}: {}", &sql[..40]);
+                }
+            }
+        }
     }
 
     fn run(svc: &Service, token: &str, sql: &str) -> QueryOutcome {

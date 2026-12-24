@@ -7,11 +7,9 @@
 
 use snowmock_core::{Ident, SfError, SfResult};
 use sqlparser::ast::Statement;
-use sqlparser::dialect::SnowflakeDialect;
-use sqlparser::parser::Parser;
 use sqlparser::tokenizer::{Location, Span, Token};
 
-use crate::{Compiled, ConstExpr, SqlQuery, select};
+use crate::{Compiled, ConstExpr, SqlQuery, limits, select};
 
 /// Compiles `SET` or `UNSET` (`verb`), given every token of the statement
 /// after the verb, whitespace included.
@@ -286,13 +284,7 @@ enum Values {
 /// The values of `sql`: a `SELECT` of a comma-separated list of items, or a
 /// query.
 fn values(sql: &str) -> SfResult<Values> {
-    let mut statements = Parser::parse_sql(&SnowflakeDialect {}, sql).map_err(|e| {
-        SfError::new(
-            "001003",
-            "42000",
-            format!("SQL compilation error:\nsyntax error: {e}"),
-        )
-    })?;
+    let mut statements = limits::parse(sql)?;
     let (1, Some(Statement::Query(query))) = (statements.len(), statements.pop()) else {
         return Err(syntax("expected a list of values"));
     };

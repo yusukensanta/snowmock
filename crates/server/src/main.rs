@@ -6,6 +6,7 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use clap::Parser;
+use snowmock_core::stack;
 use snowmock_server::Config;
 use snowmock_server::config::LogFormat;
 use tracing_subscriber::EnvFilter;
@@ -27,8 +28,7 @@ fn healthcheck(port: u16) -> ExitCode {
     }
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<ExitCode> {
+fn main() -> anyhow::Result<ExitCode> {
     let config = Config::parse();
     if config.healthcheck {
         return Ok(healthcheck(config.port));
@@ -43,6 +43,15 @@ async fn main() -> anyhow::Result<ExitCode> {
         LogFormat::Pretty => tracing_subscriber::fmt().with_env_filter(filter).init(),
     }
 
-    snowmock_server::serve(config.addr(), config.data_dir.as_deref()).await?;
+    // Its threads run ordinary statements themselves, without a thread for each.
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_stack_size(stack::ORDINARY)
+        .on_thread_start(stack::this_is_ordinary)
+        .build()?
+        .block_on(snowmock_server::serve(
+            config.addr(),
+            config.data_dir.as_deref(),
+        ))?;
     Ok(ExitCode::SUCCESS)
 }

@@ -13,6 +13,7 @@
 //! Snowflake would give the column. A name repeated within one projection gets
 //! a suffix the engine needs and [`column_name`] removes.
 
+use crate::limits;
 use crate::placeholder::{Placeholder, Positions};
 use crate::source::{Source, computed_name};
 use std::collections::{BTreeMap, BTreeSet};
@@ -2064,6 +2065,35 @@ fn substitute_variables<T: VisitMut>(
     failure.map_or(Ok(()), Err)
 }
 
+/// What a query has that makes its text longer when it is rendered.
+#[derive(Debug, Default)]
+struct WrittenOut {
+    needed: bool,
+    relations: usize,
+    wildcards: usize,
+}
+
+impl Visitor for WrittenOut {
+    type Break = ();
+
+    fn pre_visit_relation(&mut self, _: &ObjectName) -> ControlFlow<()> {
+        self.relations += 1;
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_select(&mut self, select: &Select) -> ControlFlow<()> {
+        for item in &select.projection {
+            if let SelectItem::Wildcard(options) | SelectItem::QualifiedWildcard(_, options) = item
+            {
+                self.wildcards += 1;
+                self.needed |= *options != WildcardAdditionalOptions::default();
+            }
+        }
+        self.needed |= select.from.iter().any(crate::using::merges);
+        ControlFlow::Continue(())
+    }
+}
+
 /// A query over tables, normalised for the engine.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SqlQuery {
@@ -2115,6 +2145,22 @@ impl SqlQuery {
             ControlFlow::<()>::Continue(())
         });
         out
+    }
+
+    /// About how many columns [`render_checked`](Self::render_checked) writes out for the
+    /// `USING` and `NATURAL` joins and the wildcards with options, if no table has more
+    /// than `widest`. Rather too many: as if each wildcard read all tables.
+    #[must_use]
+    pub fn written_columns(&self, widest: usize) -> usize {
+        let mut names = WrittenOut::default();
+        let _ = Visit::visit(&self.query, &mut names);
+        if names.needed {
+            widest
+                .saturating_mul(names.relations)
+                .saturating_mul(names.wildcards.max(1))
+        } else {
+            0
+        }
     }
 
     /// SQL text for the engine, with every table reference replaced by the
@@ -2296,17 +2342,7 @@ impl SqlQuery {
 /// # Errors
 /// `001003` when the text is not an expression.
 pub fn engine_expr(text: &str) -> snowmock_core::SfResult<String> {
-    let dialect = sqlparser::dialect::SnowflakeDialect {};
-    let mut expr = sqlparser::parser::Parser::new(&dialect)
-        .try_with_sql(text)
-        .and_then(|mut p| p.parse_expr())
-        .map_err(|e| {
-            snowmock_core::SfError::new(
-                "001003",
-                "42000",
-                format!("SQL compilation error:\nsyntax error in default expression: {e}"),
-            )
-        })?;
+    let mut expr = limits::parse_expr(text)?;
     let _ = VisitMut::visit(
         &mut expr,
         &mut Normalize {

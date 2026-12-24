@@ -1,0 +1,136 @@
+# Statement limits: how long and how deep a statement can be
+
+## How Snowflake does it
+
+Snowflake [recommends at most 1 MB of text for a statement](https://docs.snowflake.com/en/user-guide/query-size-limits) and documents no limit on its shape. Recorded on a trial account (#341, 2026-12-24) over a table of two rows:
+
+- `OR` chains (`a = 1 OR a = 2 …`, and pairs `(a = 1 AND b = 1) OR …`) of 1,000 and 10,000 terms work. 50,000 fail with `001796` / `42601`, `SQL compilation error: error line 1 at position 0` and `statement is too large` on the next line. Where the limit is between them, and whether it counts terms or text, isn't recorded.
+- `AND` chains and sums of 1,000 and 5,000 terms work.
+- 5,000 nested brackets, 5,000 `NOT`s and 5,000 levels of `a = 0 OR (a = 1 OR (…))` work.
+
+## How snowmock does it
+
+A parsed statement is a tree, and the parser, snowmock's own passes and the engine recurse over it, also to copy, compare, print and drop it. A chain such as `a + b + c` is as many levels deep as it has operators. A thread that runs out of stack ends the whole process, whatever the other sessions are doing, so three things work together, and two more keep the memory for them in bounds:
+
+1. **A stack as large as the statement can need** (`snowmock_core::stack`, and `stack_size` in `limits.rs`). Every level of a tree comes from a word or an operator, so `Service` counts those in the text and takes 2 MB and 24 kB for each, or 4 MB and 160 kB in a debug build, at most 256 MB. Values, commas and brackets don't count. The server's own threads have 4 MB (8 MB in a debug build), enough to read statements of up to 85 words (25); one with more words gets a thread of its own, and so does each large one (see 4). A stack is an address range: only what is used takes memory, and it is given back with the thread. The engine's two threads have 64 MB and plan every statement that isn't large. A large one is planned on a thread that was made for it, or on one with a larger stack if the engine gets more than twice as many words, for example because an `INSERT` reads a long column `DEFAULT`. No other thread ever plans: `Engine::run` doesn't ask whether the caller's stack is large enough but whether the thread was made for a statement (`stack::on_statement_thread`), as the server's threads stay (see 5). The engine's threads evaluate all plans, which takes less stack than planning: 900 joins or `UNION`s need between 8 and 16 MB in a release build and less than 32 MB in a debug build, other shapes less.
+2. **Limits** (`snowmock-sql`, `limits.rs`), so that no text needs more than that. A scan of the tokens, without recursion, turns away what must not be parsed, as a tree that is too deep can't even be dropped. A visitor then counts the levels of what was parsed, and counts again after `USING` and `NATURAL` joins are written out.
+3. **Shallow trees for long conditions.** A chain of 500 or more `AND`s or `OR`s, counted with those of the chains around it, is grouped in halves, `((a OR b) OR (c OR d))`. 10,000 conditions are then 14 levels deep. The engine's optimizer splits conditions and joins them again one by one, so `snowmock-exec` (`long.rs`) groups those of filters, joins and scans again after push-down and before the physical plan. A scan that already has a condition would get it a second time in the engine's form, so the copy is dropped. This also makes the time for them grow with their number and not with its square.
+
+   Halves keep the conditions in their order, but not what is evaluated. The engine evaluates the right side of an `OR` for a whole batch of rows, with two exceptions, both only if the left side is never `NULL`: not at all when the left side is true for all rows, and only for the undecided rows when they are at most a fifth of the batch. So in `s = 'x' OR … OR s <> 'x' OR s::INT > 5` the conversion never runs as long as all conditions before it are on its left. In a half of its own it would read `x` and fail. A filter guards such a condition for each row anyway (`guard.rs`). Everywhere else, in a select list, a `CASE`, a `GROUP BY` or an `IS NULL`, `long.rs` puts all earlier conditions on the left of each one that can fail, and groups only those that can't. It does so before the engine's simplifier, when the chain still has the form that `snowmock-sql` gave it. Each of those conditions is then a level of the tree, so if there are more than 1,000 of them around and in each other, the outer chain stays in halves.
+
+   Brackets matter for the same reason. In `kind = 'text' OR (n > 3 OR val::INT > 10)` the conversion reads only the rows that `kind = 'text'` leaves open. As the third condition of a flat chain it would read all of them once `n > 3` is `NULL` for one. The engine's own groups are alike: `x NOT BETWEEN 1 AND 10` is `x < 1 OR x > 10`. So shorter chains are planned as they are written, and in a long one each part in brackets is one condition: `long.rs` finds them by the form of the halves. It has no other sign of them, so brackets that a statement writes in that form near the limit or above it are taken for halves (see Differences). None of this matters for `AND`, for which the engine takes a tree of `AND`s apart and evaluates its conditions one after another, whatever their grouping: each is evaluated for the rows that aren't false yet if they are at most a fifth of the batch, and else for all.
+
+   Grouped text begins with a bracket. In `ROLLUP` and `CUBE` that is where a list of keys begins, so a key there gets brackets of its own: `ROLLUP (((a OR b) OR (c OR d)))`. `GROUPING SETS`, `IN` and `VALUES` lists, function arguments, `PARTITION BY` and the other places read an expression in brackets as one.
+
+   A condition that is there twice would run again where its copy no longer guards it, as in `s = 'x' OR n IS NOT NULL OR s::INT = 7 OR n = 77 OR s::INT = 7`: with a `NULL` in `n = 77` on the left, the second conversion reads all rows. The engine's simplifier drops such copies, but finds them only in a chain that isn't in halves. So `long.rs` drops them first, by hash and with the engine's rules: `7 = s::INT` is the same condition as `s::INT = 7`, and volatile ones all stay.
+4. **Turns** (`gate.rs` in `snowmock-service`). The trees of a statement take many times the memory of its text, and a short text can have a large plan: `SELECT *` from a table with 1,500 columns. So the engine's two threads plan all ordinary statements, and never more than two are planned at once, whatever they read. A statement is large if it has more than 1,000 bytes, more than 80 words and operators, or more than 500 values in bound arrays. Large ones would hold up the others on those threads, and leave them much memory, because the allocator keeps what a thread frees for that thread. So each is read and planned on a new thread, three at once in the order in which they came; the others wait, as long as it takes, as text. A short statement takes a turn too when snowmock is to write out more than about 500 columns for it, for a `USING` or `NATURAL` join or a wildcard such as `* EXCLUDE`: it waits before it does that, as its parsed text and the lists of columns, and does it on a new thread with the largest stack. It is planned on another new one. The estimate is the widest table's columns, times the tables, times the wildcards. A turn ends with the statement, also when it fails, or when the engine has evaluated its plan for 100 ms: by then only the plan is left, and the engine's threads share the work of all plans, so a few slow queries don't stop the others. A statement waits with its session's lock, which only statements of that session want (a heartbeat or a logout doesn't), and with nothing else. It also keeps the server thread that brought it, of which there are 512: when large statements wait on all of them, short ones wait too.
+5. **An allocator that gives memory back.** glibc has an arena for each of many threads, and an arena keeps what is freed in it. Blocks from 128 kB on are apart: they come from `mmap` and go back at once. But glibc raises that threshold, up to 32 MB, to the size of each such block that is freed, and with it the size of the free end that an arena may keep. After a few large `INSERT`s every server thread then keeps the megabytes of its last results. The Docker images set `MALLOC_MMAP_THRESHOLD_=131072`: that is only the first value, but one that is set [isn't raised](https://man7.org/linux/man-pages/man3/mallopt.3.html). For the plain binary on Linux, set the same variable where memory is limited; snowmock doesn't do it itself, as that takes `unsafe` code or another allocator. The table under Differences has the peaks with it and without. It costs little time: beside the same build without it, `INSERT`s took 5 to 15 % longer, fetching rows and an aggregate 3 to 7 %, and 20,000 small statements of 100 clients 2 to 8 %.
+
+   `MALLOC_TRIM_THRESHOLD_=131072` does about the same, and both together no more. `MALLOC_ARENA_MAX` saves more with 2, but then planning on several threads waits for the arenas: joins with `USING` take 1.4 to 2 times as long. With 4, fetching takes twice as long.
+
+| Limit | Value | Error |
+|---|---|---|
+| Conditions in `AND`s and `OR`s inside each other, with those of the queries a query reads from | about 12,000 | `001796` / `42601` |
+| Other operators, casts, names and subscripts of an access (`a.b.c`), set operations, joins and derived tables on each other | 1,000 | `SNOWMOCK-0001` |
+| Levels of the select lists on the way to a table (the engine merges them into one) | 2,000 | `SNOWMOCK-0001` |
+| Tables and `SELECT`s without one, each counted as often as the statement reads it through its `WITH` queries | 50,000 | `SNOWMOCK-0001` |
+| Columns that the keys of full joins with `USING` or `NATURAL` become: one for each of the tables, wherever a key is read | 50,000 | `SNOWMOCK-0001` |
+| Other columns in a statement with such a join, once its wildcards and keys are written out | 200,000 | `SNOWMOCK-0001` |
+| Copies of expressions that reading `WITH` queries more than once makes | 1,000,000 | `SNOWMOCK-0001` |
+| Brackets, calls, `CASE`s, `NOT`s and subqueries inside each other | about 50 | `SNOWMOCK-0001` |
+
+The last one is the parser's own limit. The process stays alive because of the scan, which has coarser limits:
+
+| Counted in the tokens | Value |
+|---|---|
+| Tokens between two commas of one bracket, with the longest such run in the brackets inside | 400,000 |
+| Set operators in one bracket, also past commas, with those of the bracket inside that has the most | 10,000 |
+| `JOIN`s, counted in the same way, and the `\|`s of a `MATCH_RECOGNIZE` pattern | 15,000 |
+| `SELECT`s and semicolons in the text | 50,000 |
+| Brackets inside each other | 200 |
+
+The scan doesn't tell a word from a name with the same spelling, as in `SELECT t.as UNION …`: a name can make a count too high, never too low. So a text with 10,000 columns called `union` in one bracket fails, and so does a `UNION ALL` of queries with more than 15,000 joins in all. A test compares the scan with the parser over random chains. An element of a list isn't a level below the one before it, so long `IN` and `VALUES` lists aren't limited here. A `WITH` query counts at each place that reads it, because the engine plans it anew there: 20 queries that each read the one before twice are a million tables. About 310 full joins with one `USING` key reach the limit on columns; the engine needs a gigabyte to plan them.
+
+The parser (sqlparser 0.64) counts the levels of expressions, queries, statements, table factors, data types and intervals, and stops at 50. These call themselves without counting, and the scan bounds them:
+
+| In the parser | One level for each | Bounded by |
+|---|---|---|
+| `parse_joins` | join that follows a table directly, as in `a JOIN b JOIN c` | `JOIN`s |
+| `parse_pattern` | `\|` of a pattern; bracket in a pattern | `JOIN`s; brackets |
+| `parse_key_value_options`, `parse_json_table_column_def`, arguments in an object name | bracket | brackets |
+| `parse_query_body` with `parse_remaining_set_exprs` | higher precedence, so at most three | itself |
+
+Loops of the parser build the other deep trees, which are then dropped, and copied, compared, printed and visited if they pass the exact limits. Bytes of stack for one level, debug build / release build:
+
+| Level | Parse | Drop | Clone | Compare | Print | Visit | Most levels by the scan |
+|---|---|---|---|---|---|---|---|
+| Join directly after a table | 6,900 / 6,900 | 350 / 110 | 23,300 / 8,700 | 1,190 / 60 | 540 / 530 | 2,080 / 340 | 15,000 |
+| Set operation | 24 / 24 | 96 / 30 | 17,800 / 3,600 | 210 / 80 | 110 / 110 | 410 / 100 | 10,000 |
+| Operator, cast, `IS NULL`, `IN`, `LIKE`, `BETWEEN` | 0 | 96 / 63 | 5,200 / 1,150 | 1,080 / 80 | 390 / 380 | 2,450 / 110 | 200,000 |
+| `PIVOT`, `UNPIVOT` | 0 | 96 / 63 | 13,300 / 6,000 | 930 / 60 | 270 / 270 | 1,590 / 130 | 40,000 |
+| `\|` of a pattern | 480 / 460 | flat | flat | flat | flat | flat | 15,000 |
+
+So the most that a text needs before the exact limits is about 105 MB, for the joins. After them the engine needs the most: 212 kB for one level of casts in a debug build and 33 kB in a release build (`::timestamp_ltz::time` again and again; `::int` takes 120 kB and 20 kB), so about 210 MB and 33 MB for 1,000, and 5 MB and 1 MB for 40 calls in each other. The casts are 106 kB and 16.5 kB for each word, and decide the size of the stack, which has half as much again until it reaches 256 MB.
+
+Joins and set operations, measured on a debug and a release build with 4 GB of address space (#341). Larger ones, up to about 10 times the size at which older versions ended, fail with `SNOWMOCK-0001`:
+
+| Shape | Largest tried that ran | v0.14.8, release build, ends at |
+|---|---|---|
+| `t JOIN … JOIN …` | 900 joins, 2 s | 250 |
+| `a JOIN (b JOIN (…))` | 46 levels in debug, 39 in release | not at 39 |
+| `a JOIN b JOIN c ON … ON …` | 390 joins | between 100 and 390 |
+| Subqueries in `FROM` that each join | 22 levels | not at 20 |
+| `UNION ALL` of queries that each join | 970 queries, 12 s (22 s in debug) | between 300 and 600 |
+
+## Differences
+
+- The limit on conditions is about 12,000. Snowflake's is somewhere between 10,000 and 50,000.
+- Snowflake runs sums of 5,000 terms and 5,000 levels of nesting; snowmock stops at 1,000 and about 50.
+- Outside a filter, more than 1,000 conditions that can fail, such as conversions, around and in each other in one expression aren't guarded by those before them, so a statement can fail with `100038` where Snowflake may return rows. 1,000 of them take about 2 s in a select list, and 48 s as the partition key of a `QUALIFY`.
+- In a chain of 500 or more conditions outside a filter, a part in brackets is evaluated as one condition, as in a shorter one. If most conditions of the chain are such parts of the same operator, or if one is where halving a chain with one condition more would divide it, `(a OR (b OR c))` is evaluated as `(a OR b OR c)`. Then a conversion in it can read rows that `a` decides, and the statement fails with `100038`. So does a statement of 500 or more conditions that writes the halves itself, `((a OR b) OR (c OR d)) OR …`, and one of 497 to 499 with such brackets at its deep end. And `(a AND b) OR b` is no longer reduced to `b` in a long chain, so a conversion in `a` is evaluated. Snowflake doesn't guard such conversions either: with 600 conditions before it in a select list, `val::INT > 10` failed with `100038` for a row that the first condition decides, alone and as `(n > 3 OR val::INT > 10)` (recorded 2026-12-25). As a filter the same condition returned its rows, as it does here.
+- Long sums and `||` chains take time that grows with the cube of their length, so a few hundred terms already take seconds (#342). The limits don't prevent that.
+- The limits bound the stack, not memory. These can still take a gigabyte or more below them: `WITH` queries that double, `GROUP BY CUBE` over many columns, 62 cross joins of a table of two rows, many `EXISTS` joined by `OR` (950 of them, 45 kB of text: over 3 GB), and `SELECT *` over hundreds of joins (900 joins of a table of three columns: 18 s and 1.5 GB with `USING`, 6 s and 1.1 GB with `ON`).
+- Where the address space is limited (`ulimit -v`), stacks and the allocator's reservations for each thread add up, and the server can end when an allocation finds no room. A statement whose stack finds no room waits up to 10 s for it, a large one in its turn, and then fails with `SNOWMOCK-0500`. A release build with 20 clients at once ran `SELECT 1` and small joins in 2 GB, 300 conditions in 3 GB, and up to 900 casts and `INSERT`s of 5,000 rows in 4 GB. `INSERT`s of 1,000 rows ran in 3.4 GB and failed with `SNOWMOCK-0500` in 3 GB; v0.14.9 ran them in 2.8 GB.
+- Where the used memory is limited, as a container's is, the turns keep it in bounds, but nothing stops a statement that needs more than there is. Peaks in containers with a release build, in MB, on a server that had inserted 30,000 rows into another table before. The third column is without the allocator's setting (see 5):
+
+  | Clients at once | Container | v0.14.10 | Now | Without the setting |
+  |---|---|---|---|---|
+  | 40 with `SELECT *` from 1,500 columns, four times | 512 | 238 | 128 | 264 |
+  | 40 with `SELECT * EXCLUDE` of that table, three times | 512 | 226 | 143 | 197 |
+  | 40 that join that table to itself, four times | 512 | 164 | 159 | 197 |
+  | 8 with `SELECT a.*` of that table eight times, four times | 512 | 288 | 242 | 376 |
+  | 50 that join that table to itself with `USING`, three times | 512 | killed | 193 | 447 |
+  | 200 with that join and 300 columns, twice | 512 | 406 | 275 | killed |
+  | 40 with a full join with `USING`, three times | 512 | killed | 290 | killed |
+  | 40 that join four such tables with `USING`, twice | 512 | killed | 403 | killed |
+  | 10 with `INSERT`s of 5,000 rows, five times | 512 | 381 | 218 | 426 |
+  | 40 with the same | 2,048 | 1,253 | 261 | 636 |
+  | 50 with `INSERT`s of 1,000 rows, five times | 512 | 422 | 99 | 193 |
+  | 4 with `INSERT`s of 30,000 rows, five times | 2,048 | 1,185 | 996 | 1,264 |
+  | 100 with 300 conditions, five times | 512 | 311 | 82 | 138 |
+  | 60 that fetch 33,000 rows, ten times | 2,048 | 228 | 206 | 276 |
+  | 30 with a mix of twelve statements, twelve times | 1,024 | 859 | 239 | 462 |
+  | 6 with large and ordinary statements over the 1,500 columns, four times | 640 | 305 | 326 | 515 |
+
+  In less than 512 MB a load can be killed that v0.14.10 survives, once the server has inserted rows into a table with 1,500 columns: idle, it then holds about 174 MB, where v0.14.10 holds 134. That is no leak, but less is left for the statements:
+
+  | Clients at once, after such inserts | Container | v0.14.10 | Now |
+  |---|---|---|---|
+  | 40 with six `INSERT … SELECT` each | 230 | killed in 0 of 5 runs | 5 of 5 |
+  | the same | 256 | 0 of 4 | 1 of 4 |
+  | 20 that join 36,000 rows to themselves | 230 | survives | killed |
+  | 100 that join the 1,500 columns with `ON` | 340 | 0 of 3 | 3 of 3 |
+
+  Give the container at least 512 MB. There, no load that v0.14.10 survives was killed with the setting.
+
+  In the first table, the last row is where three large plans beside two others show most. While so many clients send them at once, `INSERT`s of 1,000 to 30,000 rows take 10 to 25 % longer than in v0.14.10.
+
+- While 20 clients repeat a sum of 200 terms (5 s each) or insert 5,000 rows, a small query takes 2 ms. In v0.14.10 it waited for them, 48 s and 0.3 s. Beside 20 queries that are evaluated for seconds it takes 14 ms, rarely more than a second, in both versions, since the engine evaluates on two threads.
+
+## Try it
+
+```sql
+SELECT 1 + 1 + 1;                    -- 3; with more than 1,000 operators SNOWMOCK-0001
+SELECT ((((1))));                    -- 1; with more than about 50 brackets SNOWMOCK-0001
+SELECT 1 WHERE 1 = 1 OR 1 = 2;       -- 1; with more than 12,000 conditions 001796
+```

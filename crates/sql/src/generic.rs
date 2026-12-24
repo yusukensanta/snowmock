@@ -325,8 +325,13 @@ fn value(c: &mut Cursor<'_>) -> SfResult<String> {
             Ok(n)
         }
         Some(Token::Minus) => {
-            c.next();
-            value(c).map(|v| format!("-{v}"))
+            // Not one call for each, as any number can follow.
+            let mut signs = String::new();
+            while c.peek() == Some(&Token::Minus) {
+                c.next();
+                signs.push('-');
+            }
+            value(c).map(|v| signs + &v)
         }
         Some(Token::Word(_)) => {
             // A word, possibly qualified (`db.schema.obj`).
