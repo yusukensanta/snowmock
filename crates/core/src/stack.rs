@@ -18,6 +18,8 @@ use crate::{SfError, SfResult};
 thread_local! {
     /// The stack that this thread is known to have.
     static SIZE: Cell<usize> = const { Cell::new(0) };
+    /// Whether [`on_own_stack`] made this thread.
+    static OWN: Cell<bool> = const { Cell::new(false) };
 }
 
 /// The stack of the threads that run ordinary statements. A debug build needs more.
@@ -52,19 +54,23 @@ pub fn this_is_ordinary() {
 /// # Errors
 /// `SNOWMOCK-0500` when the thread can't be started.
 pub fn on_stack<T: Send>(size: usize, job: impl FnOnce() -> T + Send) -> SfResult<T> {
-    on_stack_unless(size, size, job)
+    if SIZE.get() >= size.clamp(ORDINARY, STATEMENT) {
+        return Ok(job());
+    }
+    on_own_stack(size, job)
 }
 
-/// [`on_stack`], but this thread is also used if its stack has `enough` bytes.
+/// Runs `job` on a thread that [`on_own_stack`] made: on this one if it is one and has
+/// `enough` bytes, or on a new one with `size` bytes. Never on another, whatever its stack.
 ///
 /// # Errors
 /// As [`on_stack`].
-pub fn on_stack_unless<T: Send>(
+pub fn on_statement_thread<T: Send>(
     enough: usize,
     size: usize,
     job: impl FnOnce() -> T + Send,
 ) -> SfResult<T> {
-    if SIZE.get() >= enough.clamp(ORDINARY, STATEMENT) {
+    if OWN.get() && SIZE.get() >= enough.min(STATEMENT) {
         return Ok(job());
     }
     on_own_stack(size, job)
@@ -82,6 +88,7 @@ pub fn on_own_stack<T: Send>(size: usize, job: impl FnOnce() -> T + Send) -> SfR
     let job = Mutex::new(Some(job));
     let run = || {
         SIZE.set(size);
+        OWN.set(true);
         let job = job.lock().ok().and_then(|mut job| job.take());
         job.map(|job| job())
             .ok_or_else(|| SfError::internal("statement thread without a job"))
@@ -145,8 +152,11 @@ mod tests {
             assert_eq!(on_stack(ORDINARY, id).unwrap(), id());
             assert_ne!(on_stack(ORDINARY + 1, id).unwrap(), id());
             assert_ne!(on_deep_stack(id).unwrap(), id());
-            assert_eq!(on_stack_unless(ORDINARY, STATEMENT, id).unwrap(), id());
-            assert_ne!(on_stack_unless(ORDINARY + 1, STATEMENT, id).unwrap(), id());
+            assert_eq!(on_statement_thread(0, STATEMENT, id).unwrap(), id());
+            assert_ne!(
+                on_statement_thread(ORDINARY + 1, STATEMENT, id).unwrap(),
+                id()
+            );
         })
         .unwrap();
         on_stack(usize::MAX, || {
@@ -157,6 +167,8 @@ mod tests {
         std::thread::spawn(move || {
             this_is_ordinary();
             assert_eq!(on_stack(ORDINARY, id).unwrap(), id());
+            // It has the stack, but isn't a thread for a statement.
+            assert_ne!(on_statement_thread(0, 0, id).unwrap(), id());
         })
         .join()
         .unwrap();

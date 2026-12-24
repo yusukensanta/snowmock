@@ -19,7 +19,7 @@ use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 
 /// The large statements that are planned at once, beside the two of the engine's threads.
 /// More of them are faster, but take more memory where the tables have many columns.
-const LARGE: u64 = 2;
+const LARGE: u64 = 3;
 
 /// Gives a number of statements their turn at once, in the order in which they came.
 #[derive(Debug)]

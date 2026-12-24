@@ -10,7 +10,7 @@ use snowmock_catalog::{ColumnStats, PartitionMeta, Table, model::does_not_exist}
 use snowmock_core::stack::{self, on_own_stack, on_stack};
 use snowmock_core::{SfError, SfResult, SfType, Value};
 use snowmock_exec::{
-    ColumnSpec, Planning, ResultColumn, ScanStats, StatementTime, TableInput, needs_own_thread,
+    ColumnSpec, Planning, ResultColumn, ScanStats, StatementTime, TableInput, stack_for,
 };
 use snowmock_sql::{
     BindLiteral, ObjName, SqlQuery, VariableRef, engine_expr, is_large, stack_size,
@@ -249,16 +249,18 @@ impl CatalogExec<'_> {
     }
 
     /// How the engine is to run its SQL, which is all that is left of the statement by now:
-    /// a large one is planned on this thread, and its turn ends when it takes long.
-    fn planning(&self, needs_own_thread: bool) -> Planning<impl FnOnce()> {
-        if needs_own_thread {
+    /// a large one is planned apart, and its turn ends when it takes long. `stack` is what
+    /// it can need.
+    fn planning(&self, stack: usize) -> Planning<impl FnOnce()> {
+        if stack > stack::WORKER {
             self.take_turn();
         }
         let turn = self.turn.take();
-        let here = turn.is_some();
+        let apart = turn.is_some();
         self.turn.set(turn);
         Planning {
-            here,
+            stack,
+            apart,
             if_long: || drop(self.turn.take()),
         }
     }
@@ -271,7 +273,7 @@ impl CatalogExec<'_> {
     pub(crate) fn run_query(&self, query: SqlQuery) -> SfResult<Output> {
         let (sql, tables) = self.prepared(&query)?;
         drop(query);
-        let planning = self.planning(needs_own_thread(&sql, &tables));
+        let planning = self.planning(stack_for(&sql, &tables));
         let time = self.statement_time();
         let result = self.engine.query_as(&sql, tables, time, planning)?;
         Ok(select_output(
@@ -305,7 +307,7 @@ impl CatalogExec<'_> {
         }
         let (sql, tables) = self.prepared(&query)?;
         drop(query);
-        let planning = self.planning(needs_own_thread(&sql, &tables));
+        let planning = self.planning(stack_for(&sql, &tables));
         let result = self
             .engine
             .query_as(&sql, tables, self.statement_time(), planning)
@@ -347,7 +349,7 @@ impl CatalogExec<'_> {
     pub(crate) fn describe_query(&self, query: &SqlQuery) -> SfResult<Output> {
         let query = self.described(query)?;
         let (sql, tables) = self.prepare(&query, "SELECT")?;
-        let planning = self.planning(needs_own_thread(&sql, &tables));
+        let planning = self.planning(stack_for(&sql, &tables));
         let time = self.statement_time();
         let columns = self.engine.describe_as(&sql, tables, time, planning)?;
         Ok(select_output(columns, Vec::new(), None))
@@ -408,7 +410,7 @@ impl CatalogExec<'_> {
             );
             positions.extend(defaults.iter().map(|(i, _)| *i));
         }
-        let planning = self.planning(needs_own_thread(&sql, &tables));
+        let planning = self.planning(stack_for(&sql, &tables));
         let inserted = self.engine.insert_as(
             input.columns,
             positions,

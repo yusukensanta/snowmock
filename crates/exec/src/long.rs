@@ -26,6 +26,10 @@ use crate::ltz::{input_schema, map_named};
 /// Shorter ones stay as the engine groups them.
 pub(crate) const LONG: usize = 500;
 
+/// The conditions that can fail around and in a chain whose order is kept. Each is a level of
+/// its tree, so there can be as many as other operators may be deep.
+const IN_ORDER: usize = 1000;
+
 /// `conditions` joined by `op` (`AND` or `OR`), grouped in halves.
 pub(crate) fn balanced(mut conditions: Vec<Expr>, op: Operator) -> Option<Expr> {
     while conditions.len() > 1 {
@@ -83,11 +87,10 @@ pub(crate) fn keep_order(node: LogicalPlan) -> Result<Transformed<LogicalPlan>> 
     let schema = input_schema(&node)?;
     let filters = drops_rows(&node);
     map_named(node, |e| {
-        let mut left = LONG;
         if filters {
-            in_conditions(e, &mut |e| in_order(e, &schema, &mut left))
+            in_conditions(e, &mut |e| in_order(e, &schema, IN_ORDER))
         } else {
-            in_order(e, &schema, &mut left)
+            in_order(e, &schema, IN_ORDER)
         }
     })
 }
@@ -105,9 +108,9 @@ fn in_conditions(
     }
 }
 
-/// [`keep_order`] of an expression. Each condition that can fail adds a level or two, of
-/// which `left` says how many more there may be. Chains with more stay as they are.
-fn in_order(expr: Expr, schema: &DFSchema, left: &mut usize) -> Result<Transformed<Expr>> {
+/// [`keep_order`] of an expression. Each condition that can fail adds a level or two to those
+/// around it, and `left` says how many more there may be. Chains with more stay as they are.
+fn in_order(expr: Expr, schema: &DFSchema, left: usize) -> Result<Transformed<Expr>> {
     let Expr::BinaryExpr(b) = &expr else {
         return expr.map_children(|e| in_order(e, schema, left));
     };
@@ -118,10 +121,10 @@ fn in_order(expr: Expr, schema: &DFSchema, left: &mut usize) -> Result<Transform
     let conditions = split_binary_owned(expr.clone(), op);
     let fail: Vec<bool> = conditions.iter().map(|e| can_fail(e, schema)).collect();
     let count = fail.iter().filter(|fails| **fails).count();
-    if count == 0 || count > *left {
+    if count == 0 || count > left {
         return Ok(Transformed::no(expr));
     }
-    *left -= count;
+    let left = left - count;
     let mut before = None;
     let mut others = Vec::new();
     for (condition, fails) in conditions.into_iter().zip(fail) {
@@ -368,8 +371,12 @@ mod tests {
         assert_eq!(ordered.data.schema(), select_some.schema());
 
         assert!(!keep_order(select(conditions(1000))).unwrap().transformed);
-        let many = select((0..1000).map(fails).collect());
-        assert!(!keep_order(many).unwrap().transformed);
+        let written = |count| (0..count).map(fails).collect::<Vec<_>>();
+        let most = keep_order(select(written(1000))).unwrap().data;
+        let item = most.expressions().remove(0).unalias();
+        assert_eq!(depth(&item), 1000 + depth(&fails(0)) - 1);
+        let more = keep_order(select(written(1001))).unwrap();
+        assert!(!more.transformed);
     }
 
     /// The conditions of an item of a select list after [`DropRepeated`].

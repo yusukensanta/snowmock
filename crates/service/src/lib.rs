@@ -961,7 +961,7 @@ fn new_query_id() -> String {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use snowmock_core::VirtualClock;
+    use snowmock_core::{VirtualClock, stack};
 
     fn service() -> Service {
         Service::new(Arc::new(VirtualClock::starting_at(Timestamp::from_micros(
@@ -1332,7 +1332,7 @@ mod tests {
         let sum = format!("insert into t select {}, 'c'", ["1"; 100].join(" + "));
         let waiting = [login(&svc).session_token, login(&svc).session_token];
         std::thread::scope(|scope| {
-            let turns = [svc.large.enter(), svc.large.enter()];
+            let turns = [(); 3].map(|()| svc.large.enter());
             let started: Vec<_> = (0..6)
                 .map(|i| {
                     // Three in each session, which one of them locks as it waits.
@@ -1341,7 +1341,7 @@ mod tests {
                     scope.spawn(move || svc.execute(token, sql).map(|out| out.rows))
                 })
                 .collect();
-            while svc.large.present() < 4 {
+            while svc.large.present() < 5 {
                 std::thread::yield_now();
             }
             run(&svc, &token, "insert into t values (1, 'a')");
@@ -1392,6 +1392,71 @@ mod tests {
         }
     }
 
+    /// The server's threads stay, and the allocator keeps much of what each frees, so none of
+    /// them may plan, though they have the stack for an ordinary statement.
+    #[test]
+    fn no_statement_is_planned_on_the_thread_that_brought_it() {
+        let svc = seeded();
+        let token = login(&svc).session_token;
+        let columns: Vec<_> = (0..600).map(|i| format!("c{i} int")).collect();
+        let list = columns.join(", ");
+        run(&svc, &token, &format!("create table w ({list})"));
+        run(&svc, &token, "create table t (c0 int)");
+        run(&svc, &token, "insert into t values (1)");
+        let sum = vec!["1"; 90].join(" + ");
+        run(
+            &svc,
+            &token,
+            &format!("create table long_default (a int, b int default {sum})"),
+        );
+        let (engine, own) = ("snowmock-exec", "snowmock-statement");
+        let text = format!("select '{}'", "x".repeat(2000));
+        let cases = [
+            ("select 1", engine),
+            ("select * from w", engine),
+            ("select * from w a join w b on a.c0 = b.c0", engine),
+            ("select * from t a join t b using (c0)", engine),
+            ("select c0 from t", engine),
+            ("insert into t (c0) values (2)", engine),
+            ("select * exclude (c3) from w", own),
+            (
+                "select a.* exclude (c3) from w a join t b on a.c0 = b.c0",
+                own,
+            ),
+            ("select * rename (c3 as x) from w", own),
+            ("select * from w a join w b using (c0)", own),
+            ("select a.c0 from w a natural join t b", own),
+            ("set v = (select a.c0 from w a natural join t b)", own),
+            ("insert into long_default (a) values (1)", own),
+            (&format!("select {sum}"), own),
+            (&text, own),
+        ];
+        std::thread::scope(|scope| {
+            let server = std::thread::Builder::new()
+                .name("server".into())
+                .stack_size(stack::ORDINARY);
+            let run_all = || {
+                stack::this_is_ordinary();
+                for (sql, thread) in cases {
+                    for describe in [false, true] {
+                        let result = if describe {
+                            svc.describe(&token, sql, &BTreeMap::new())
+                        } else {
+                            svc.execute(&token, sql)
+                        };
+                        assert!(result.is_ok(), "{sql}: {:?}", result.err());
+                        // An INSERT is described from its table alone.
+                        if !(describe && sql.starts_with("insert")) {
+                            let planned = svc.engine.planned_on();
+                            assert_eq!(planned.as_deref(), Some(thread), "{sql} {describe}");
+                        }
+                    }
+                }
+            };
+            server.spawn_scoped(scope, run_all).unwrap();
+        });
+    }
+
     /// Snowmock names the columns of such joins, so a short text becomes a large one.
     #[test]
     fn a_join_that_is_written_out_to_many_columns_takes_a_turn() {
@@ -1412,12 +1477,12 @@ mod tests {
             ("select * exclude (c0) from w", 1499),
         ];
         std::thread::scope(|scope| {
-            let turns = [svc.large.enter(), svc.large.enter()];
+            let turns = [(); 3].map(|()| svc.large.enter());
             let started = wide.map(|(sql, columns)| {
                 let (svc, token) = (&svc, login(&svc).session_token);
                 (scope.spawn(move || svc.execute(&token, sql)), columns)
             });
-            while svc.large.present() < 5 {
+            while svc.large.present() < 6 {
                 std::thread::yield_now();
             }
             for sql in [
@@ -1484,6 +1549,61 @@ mod tests {
             ] {
                 let out = run(&svc, &token, &sql);
                 assert_eq!(out.rows.len(), 100, "{count}: {}", &sql[..60]);
+            }
+        }
+    }
+
+    /// A filter guards each of its conditions, and elsewhere those before one decide.
+    #[test]
+    fn a_thousand_conditions_that_can_fail_keep_their_order() {
+        let svc = seeded();
+        let token = login(&svc).session_token;
+        run(&svc, &token, "create table t (id int, s varchar)");
+        run(
+            &svc,
+            &token,
+            "insert into t values (1, 'w'), (2, 'x'), (3, 'y'), (4, 'w')",
+        );
+        for (fail, columns) in [(499, 1), (501, 1), (540, 2), (997, 1)] {
+            let conversions: Vec<_> = (0..fail).map(|i| format!("s::int > id * {i}")).collect();
+            let condition = format!(
+                "(s = 'w' or s = 'x' or s = 'y' or {})",
+                conversions.join(" or ")
+            );
+            let sql = format!("select {} from t", vec![condition; columns].join(", "));
+            let out = run(&svc, &token, &sql);
+            assert_eq!(out.rows, vec![vec![Value::Boolean(true); columns]; 4]);
+        }
+    }
+
+    /// A list of keys begins with a bracket, and so does a long condition once it is grouped.
+    #[test]
+    fn long_conditions_can_be_keys_of_grouping_sets() {
+        let svc = seeded();
+        let token = login(&svc).session_token;
+        run(&svc, &token, "create table t (id int)");
+        run(&svc, &token, "insert into t values (1), (2), (null)");
+        for (operator, link) in [("=", " or "), ("<>", " and ")] {
+            let chain = |count| {
+                let conditions = (0..count).map(|i| format!("id {operator} {}", i + 2));
+                conditions.collect::<Vec<_>>().join(link)
+            };
+            for sql in [
+                "group by rollup(?)",
+                "group by cube(?)",
+                "group by rollup((?))",
+                "group by rollup(((id = 7) or (?)))",
+                "group by rollup(?, id)",
+                "group by cube(id, ?)",
+                "group by grouping sets (?, ())",
+                "group by grouping sets ((?, id), (id))",
+            ] {
+                let rows = |count| {
+                    let keys = sql.replace('?', &chain(count));
+                    let sql = format!("select count(*) c, sum(id) from t {keys} order by 1, 2");
+                    run(&svc, &token, &sql).rows
+                };
+                assert_eq!(rows(550), rows(3), "{sql}");
             }
         }
     }

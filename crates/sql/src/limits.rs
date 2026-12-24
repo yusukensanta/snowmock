@@ -789,6 +789,9 @@ impl VisitorMut for Depth {
 
     fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<SfError> {
         self.expressions -= 1;
+        if let Expr::Rollup(sets) | Expr::Cube(sets) = expr {
+            keep_whole(sets);
+        }
         if and_or(expr).is_some() {
             self.conditions -= self.joined.pop().unwrap_or(0);
             self.joints -= 1;
@@ -796,6 +799,25 @@ impl VisitorMut for Depth {
             self.levels -= 1;
         }
         ControlFlow::Continue(())
+    }
+}
+
+/// Puts the keys of a `ROLLUP` or `CUBE` that begin with a bracket in brackets of their own.
+/// Otherwise the engine takes the first for the start of a list of keys: `ROLLUP ((a OR b) OR
+/// (c OR d))` can't be read, but `ROLLUP (((a OR b) OR (c OR d)))` can.
+fn keep_whole(sets: &mut [Vec<Expr>]) {
+    for set in sets {
+        let [key] = set.as_mut_slice() else {
+            continue;
+        };
+        let mut first = &*key;
+        while let Expr::BinaryOp { left, .. } = first {
+            first = left;
+        }
+        if matches!(key, Expr::BinaryOp { .. }) && matches!(first, Expr::Nested(_)) {
+            let whole = std::mem::replace(key, Expr::value(Value::Null));
+            *key = Expr::Nested(Box::new(whole));
+        }
     }
 }
 
