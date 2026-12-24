@@ -6,6 +6,7 @@
 //! these subqueries gets one that nobody writes. [`without_hidden`] takes it
 //! out of the engine's messages.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::ControlFlow;
 
@@ -15,7 +16,10 @@ use sqlparser::ast::{
     VisitorMut, WildcardAdditionalOptions,
 };
 
+use snowmock_core::{SfError, SfResult};
+
 use crate::ctes::Ctes;
+use crate::limits;
 use crate::query::{ColumnsOf, column_name, number_repeats, parts, repeat_name};
 use crate::using::merges;
 
@@ -31,17 +35,26 @@ const HIDDEN: &str = "\u{1f}q";
 /// repeats in a wildcard (`ID:1`), so a wildcard that repeats a name is written
 /// out. Where that needs columns that aren't known, a subquery without an alias
 /// stays so.
-pub(crate) fn hide_inner_names(query: &mut Query, columns: &ColumnsOf<'_>) {
-    let _ = VisitMut::visit(
-        query,
-        &mut Hide {
-            columns,
-            ctes: Ctes::new(),
-            targets: BTreeSet::new(),
-            given: BTreeMap::new(),
-            seen: 0,
-        },
-    );
+///
+/// # Errors
+/// Not supported when the columns are too many ([`limits`]).
+pub(crate) fn hide_inner_names(query: &mut Query, columns: &ColumnsOf<'_>) -> SfResult<()> {
+    let mut hide = Hide {
+        columns,
+        ctes: Ctes::new(),
+        targets: BTreeSet::new(),
+        given: BTreeMap::new(),
+        seen: 0,
+        read: Cell::new(0),
+        written: Cell::new(0),
+    };
+    if let ControlFlow::Break(error) = VisitMut::visit(query, &mut hide) {
+        return Err(error);
+    }
+    if hide.written.get() > 0 {
+        limits::check(query)?;
+    }
+    Ok(())
 }
 
 /// A column that a SELECT list or a FROM gives.
@@ -70,6 +83,10 @@ struct Hide<'a> {
     /// the CTEs inside it aren't known outside.
     given: BTreeMap<*const Query, Given>,
     seen: usize,
+    /// The columns looked at so far, up to [`limits::READ`], and those written
+    /// out, up to [`limits::WRITTEN`]. Then nothing more is, and it fails.
+    read: Cell<usize>,
+    written: Cell<usize>,
 }
 
 struct Given {
@@ -80,9 +97,9 @@ struct Given {
 }
 
 impl VisitorMut for Hide<'_> {
-    type Break = ();
+    type Break = SfError;
 
-    fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
+    fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<SfError> {
         if self.targets.contains(&std::ptr::from_ref(query)) {
             self.add_targets(&query.body);
         }
@@ -96,7 +113,7 @@ impl VisitorMut for Hide<'_> {
     }
 
     // The subqueries inside it have their aliases by now.
-    fn post_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
+    fn post_visit_query(&mut self, query: &mut Query) -> ControlFlow<SfError> {
         let id = std::ptr::from_ref(query);
         if self.targets.remove(&id) {
             let given = Given {
@@ -107,13 +124,16 @@ impl VisitorMut for Hide<'_> {
         } else if self.numbers_twice(&query.body) {
             self.write_out(&mut query.body);
         }
+        if self.read.get() > limits::READ || self.written.get() > limits::WRITTEN {
+            return ControlFlow::Break(limits::too_many_columns());
+        }
         if let Some(cte) = self.ctes.leave(query) {
             cte.known = listed(&cte.alias).or_else(|| self.given.get(&id)?.columns.clone());
         }
         ControlFlow::Continue(())
     }
 
-    fn pre_visit_table_factor(&mut self, factor: &mut TableFactor) -> ControlFlow<()> {
+    fn pre_visit_table_factor(&mut self, factor: &mut TableFactor) -> ControlFlow<SfError> {
         if let TableFactor::Derived { subquery, .. } = factor {
             self.targets.insert(std::ptr::from_ref(&**subquery));
         }
@@ -121,7 +141,7 @@ impl VisitorMut for Hide<'_> {
     }
 
     // The subqueries inside it have their aliases by now.
-    fn post_visit_table_factor(&mut self, factor: &mut TableFactor) -> ControlFlow<()> {
+    fn post_visit_table_factor(&mut self, factor: &mut TableFactor) -> ControlFlow<SfError> {
         if let TableFactor::Derived {
             alias, subquery, ..
         } = factor
@@ -150,6 +170,12 @@ impl Hide<'_> {
             return columns.clone();
         }
         (self.columns)(name)
+    }
+
+    /// Counts `more` columns before they are copied. `None` when they are too many.
+    fn reads(&self, more: usize) -> Option<()> {
+        self.read.set(self.read.get().saturating_add(more));
+        (self.read.get() <= limits::READ).then_some(())
     }
 
     fn add_targets(&mut self, body: &SetExpr) {
@@ -218,6 +244,11 @@ impl Hide<'_> {
                 };
                 if distinct(lists.iter().flatten()) {
                     return true;
+                }
+                let columns = lists.iter().map(Vec::len).sum();
+                self.written.set(self.written.get().saturating_add(columns));
+                if self.written.get() > limits::WRITTEN {
+                    return false;
                 }
                 let mut items = Vec::new();
                 for (item, list) in select.projection.iter().zip(lists) {
@@ -292,6 +323,7 @@ impl Hide<'_> {
                     expr: None,
                 }]),
                 SelectItem::Wildcard(options) => {
+                    self.reads(sources.iter().map(|s| s.columns.len()).sum())?;
                     let all = sources.iter().flat_map(|s| s.columns.iter().cloned());
                     apply(all.collect(), options)
                 }
@@ -305,7 +337,10 @@ impl Hide<'_> {
                         name.ends_with(&written.iter().collect::<Vec<_>>())
                     });
                     match (named.next(), named.next()) {
-                        (Some(source), None) => apply(source.columns.clone(), options),
+                        (Some(source), None) => {
+                            self.reads(source.columns.len())?;
+                            apply(source.columns.clone(), options)
+                        }
                         _ => None,
                     }
                 }
@@ -360,6 +395,7 @@ impl Hide<'_> {
             _ => return None,
         };
         let columns = alias.as_ref().and_then(listed).or(columns)?;
+        self.reads(columns.len())?;
         let qualifier: Vec<Ident> = match alias {
             Some(alias) => vec![alias.name.clone()],
             None => name
@@ -500,10 +536,12 @@ mod tests {
     use sqlparser::dialect::SnowflakeDialect;
     use sqlparser::parser::Parser;
 
+    use snowmock_core::SfResult;
+
     use super::without_hidden;
     use crate::{ObjName, SqlQuery};
 
-    fn engine(sql: &str) -> String {
+    fn parsed(sql: &str) -> SqlQuery {
         let Statement::Query(query) = Parser::parse_sql(&SnowflakeDialect {}, sql)
             .unwrap()
             .remove(0)
@@ -511,11 +549,18 @@ mod tests {
             panic!("{sql}")
         };
         SqlQuery::new(*query, sql)
-            .render_checked(&ObjName::clone, &|table| match table.last()?.as_str() {
-                "A" => Some(vec!["ID".into(), "X".into()]),
-                "B" => Some(vec!["ID".into(), "Y".into()]),
-                _ => None,
-            })
+    }
+
+    fn rendered(sql: &str) -> SfResult<String> {
+        parsed(sql).render_checked(&ObjName::clone, &|table| match table.last()?.as_str() {
+            "A" => Some(vec!["ID".into(), "X".into()]),
+            "B" => Some(vec!["ID".into(), "Y".into()]),
+            _ => None,
+        })
+    }
+
+    fn engine(sql: &str) -> String {
+        rendered(sql)
             .unwrap()
             .replace('"', "")
             .replace('\u{1f}', "~")
@@ -565,6 +610,49 @@ mod tests {
             ),
         ] {
             assert_eq!(engine(sql), want, "{sql}");
+        }
+    }
+
+    /// Each `WITH` query has twice the columns of the one before it.
+    #[test]
+    fn too_many_columns_are_an_error() {
+        let doubled = |levels: usize, sources: &str| {
+            let mut sql = "with w0 as (select * from a, b)".to_string();
+            for n in 1..=levels {
+                let sources = sources.replace('#', &(n - 1).to_string());
+                sql.extend([format!(", w{n} as (select * from {sources})")]);
+            }
+            sql + &format!(" select 1 as c from w{levels}")
+        };
+        let sources = "w# p, w# q";
+        assert!(rendered(&doubled(10, sources)).is_ok());
+        for sql in [
+            doubled(40, sources),
+            doubled(40, "(select * from w#), w#"),
+            // One SELECT that reads much more than those before it.
+            doubled(9, sources) + &format!(", (select * from w9 {})", ", w9".repeat(900)),
+        ] {
+            let error = rendered(&sql).unwrap_err();
+            assert_eq!(error.code, "SNOWMOCK-0001");
+            assert!(
+                error.message.contains("name so many columns"),
+                "{}",
+                error.message
+            );
+        }
+    }
+
+    #[test]
+    fn a_wildcard_that_may_be_written_out_is_counted() {
+        for (sql, want) in [
+            ("select * from a, b", 0),
+            ("select * from (select * from a)", 0),
+            ("select 1 as c from (select x from a, b) q", 0),
+            ("select * from (select * from a, b)", 40),
+            ("with w as (select *, 1 as id from a) select x from w", 20),
+            ("select * exclude id from a", 10),
+        ] {
+            assert_eq!(parsed(sql).written_columns(10), want, "{sql}");
         }
     }
 

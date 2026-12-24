@@ -1601,6 +1601,8 @@ fn substitute_variables<T: VisitMut>(
 #[derive(Debug, Default)]
 struct WrittenOut {
     needed: bool,
+    /// How many queries deep the visitor is.
+    queries: usize,
     relations: usize,
     wildcards: usize,
 }
@@ -1613,12 +1615,25 @@ impl Visitor for WrittenOut {
         ControlFlow::Continue(())
     }
 
+    fn pre_visit_query(&mut self, _: &Query) -> ControlFlow<()> {
+        self.queries += 1;
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, _: &Query) -> ControlFlow<()> {
+        self.queries -= 1;
+        ControlFlow::Continue(())
+    }
+
     fn pre_visit_select(&mut self, select: &Select) -> ControlFlow<()> {
+        let sources: usize = select.from.iter().map(|from| 1 + from.joins.len()).sum();
+        // One that repeats a name (`unnamed.rs`).
+        let several = self.queries > 1 && (sources > 1 || select.projection.len() > 1);
         for item in &select.projection {
             if let SelectItem::Wildcard(options) | SelectItem::QualifiedWildcard(_, options) = item
             {
                 self.wildcards += 1;
-                self.needed |= *options != WildcardAdditionalOptions::default();
+                self.needed |= several || *options != WildcardAdditionalOptions::default();
             }
         }
         self.needed |= select.from.iter().any(crate::using::merges);
@@ -1680,8 +1695,9 @@ impl SqlQuery {
     }
 
     /// About how many columns [`render_checked`](Self::render_checked) writes out for the
-    /// `USING` and `NATURAL` joins and the wildcards with options, if no table has more
-    /// than `widest`. Rather too many: as if each wildcard read all tables.
+    /// `USING` and `NATURAL` joins, the wildcards with options and those of a subquery or
+    /// CTE that can repeat a name, if no table has more than `widest`. Rather too many: as if
+    /// each wildcard read all tables.
     #[must_use]
     pub fn written_columns(&self, widest: usize) -> usize {
         let mut names = WrittenOut::default();
@@ -1712,7 +1728,10 @@ impl SqlQuery {
         resolve: &dyn Fn(&ObjName) -> ObjName,
         columns: &ColumnsOf<'_>,
     ) -> String {
-        self.rendered(resolve, columns).to_string()
+        let mut query = self.rendered(resolve, columns);
+        // Too many columns are an error only for `render_checked`.
+        let _ = crate::unnamed::hide_inner_names(&mut query, columns);
+        query.to_string()
     }
 
     /// [`render_with_columns`](Self::render_with_columns), with the keys of
@@ -1729,7 +1748,8 @@ impl SqlQuery {
     ) -> snowmock_core::SfResult<String> {
         let mut merged = self.clone();
         crate::using::rewrite(&mut merged.query, self, resolve, columns)?;
-        let query = merged.rendered(resolve, columns);
+        let mut query = merged.rendered(resolve, columns);
+        crate::unnamed::hide_inner_names(&mut query, columns)?;
         crate::ambiguous::check(&query, columns)?;
         Ok(query.to_string())
     }
@@ -1763,7 +1783,6 @@ impl SqlQuery {
             }
             ControlFlow::<()>::Continue(())
         });
-        crate::unnamed::hide_inner_names(&mut query, columns);
         *query
     }
 

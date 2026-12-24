@@ -76,8 +76,13 @@ const COPIES: usize = 1_000_000;
 pub(crate) const MERGED: usize = 50_000;
 
 /// The most other columns that a statement with a `USING` or `NATURAL` join names once its
-/// wildcards and keys are written out.
+/// wildcards and keys are written out. Also the most that the wildcards of any other
+/// statement do, where they are written out because they repeat a name (`unnamed.rs`).
 pub(crate) const WRITTEN: usize = 200_000;
+
+/// The most columns that the wildcards of subqueries and `WITH` queries read, looked at to
+/// find those repeats: `WITH` queries that read the one before them twice double them.
+pub(crate) const READ: usize = 1_000_000;
 
 /// The conditions from which a chain is balanced, with those of the chains around it.
 /// Shorter ones stay as they are written.
@@ -239,8 +244,8 @@ pub(crate) fn too_many_keys() -> SfError {
 
 pub(crate) fn too_many_columns() -> SfError {
     SfError::not_supported(format!(
-        "a statement with a USING or NATURAL join whose wildcards and keys name more than \
-         {WRITTEN} columns"
+        "a statement whose wildcards and keys of USING and NATURAL joins name so many columns \
+         (more than {WRITTEN} to write out, or {READ} in all)"
     ))
 }
 

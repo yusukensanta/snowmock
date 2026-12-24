@@ -576,7 +576,8 @@ fn written(id: &Ident) -> bool {
 /// The argument of `function` that names a part of a date (`DATEADD(day, …)`),
 /// which is no column even where one has that name (recorded 2026-12-24, #362).
 ///
-/// `TRUNC(x, day)` isn't here: for a number that is a column.
+/// `TRUNC(x, day)`, `TIME_SLICE(x, 1, day)` and `NEXT_DAY(x, day)` aren't here: a
+/// name there is ambiguous when it repeats (recorded 2026-12-25).
 fn date_part(function: &Function) -> Option<&Expr> {
     let name = parts(&function.name);
     let [name] = name.as_slice() else {
@@ -586,7 +587,6 @@ fn date_part(function: &Function) -> Option<&Expr> {
         "date_part" | "datepart" | "date_trunc" | "dateadd" | "timeadd" | "timestampadd"
         | "datediff" | "timediff" | "timestampdiff" => 0,
         "last_day" => 1,
-        "time_slice" => 2,
         _ => return None,
     };
     let FunctionArguments::List(list) = &function.args else {
@@ -843,6 +843,8 @@ mod tests {
             "date_trunc(year, d)",
             "dateadd(day, day, d1)",
             "next_day(d1, day)",
+            "trunc(d1, year)",
+            "time_slice(d1, 1, day)",
             "upper(year)",
         ] {
             let inner = format!("select (select {call} from (select 1 as k) z) {from}");
