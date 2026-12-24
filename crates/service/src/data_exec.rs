@@ -9,8 +9,12 @@
 use snowmock_catalog::{ColumnStats, PartitionMeta, Table, model::does_not_exist};
 use snowmock_core::stack::on_stack;
 use snowmock_core::{SfError, SfResult, SfType, Value};
-use snowmock_exec::{ColumnSpec, ResultColumn, ScanStats, StatementTime, TableInput};
-use snowmock_sql::{BindLiteral, ObjName, SqlQuery, VariableRef, engine_expr, stack_size};
+use snowmock_exec::{
+    ColumnSpec, Planning, ResultColumn, ScanStats, StatementTime, TableInput, needs_own_thread,
+};
+use snowmock_sql::{
+    BindLiteral, ObjName, SqlQuery, VariableRef, engine_expr, is_large, stack_size,
+};
 
 use crate::catalog_exec::{CatalogExec, Output};
 use crate::{Bind, Column};
@@ -223,10 +227,26 @@ impl CatalogExec<'_> {
         }
     }
 
-    /// What a statement does when the evaluation of its last plan is long: it lets others be
-    /// planned. A statement calls this once, when only the engine's SQL is left of its text.
-    fn end_turn(&self) -> impl FnOnce() {
-        || drop(self.turn.take())
+    /// Waits for a turn if the statement has none. For one whose text didn't tell that it is
+    /// large, for example because it reads a long DEFAULT.
+    fn take_turn(&self) {
+        let turn = self.turn.take().unwrap_or_else(|| self.large.enter());
+        self.turn.set(Some(turn));
+    }
+
+    /// How the engine is to run its SQL, which is all that is left of the statement by now:
+    /// a large one is planned on this thread, and its turn ends when it takes long.
+    fn planning(&self, needs_own_thread: bool) -> Planning<impl FnOnce()> {
+        if needs_own_thread {
+            self.take_turn();
+        }
+        let turn = self.turn.take();
+        let here = turn.is_some();
+        self.turn.set(turn);
+        Planning {
+            here,
+            if_long: || drop(self.turn.take()),
+        }
     }
 
     /// The engine's SQL of a query and its tables.
@@ -237,8 +257,9 @@ impl CatalogExec<'_> {
     pub(crate) fn run_query(&self, query: SqlQuery) -> SfResult<Output> {
         let (sql, tables) = self.prepared(&query)?;
         drop(query);
+        let planning = self.planning(needs_own_thread(&sql, &tables));
         let time = self.statement_time();
-        let result = self.engine.query_and(&sql, tables, time, self.end_turn())?;
+        let result = self.engine.query_as(&sql, tables, time, planning)?;
         Ok(select_output(
             result.columns,
             result.rows,
@@ -270,9 +291,10 @@ impl CatalogExec<'_> {
         }
         let (sql, tables) = self.prepared(&query)?;
         drop(query);
+        let planning = self.planning(needs_own_thread(&sql, &tables));
         let result = self
             .engine
-            .query_and(&sql, tables, self.statement_time(), self.end_turn())
+            .query_as(&sql, tables, self.statement_time(), planning)
             .map_err(|e| {
                 // The engine's scalar subquery check is Snowflake's `090150`.
                 if e.message
@@ -311,7 +333,9 @@ impl CatalogExec<'_> {
     pub(crate) fn describe_query(&self, query: &SqlQuery) -> SfResult<Output> {
         let query = self.described(query)?;
         let (sql, tables) = self.prepare(&query, "SELECT")?;
-        let columns = self.engine.describe(&sql, tables, self.statement_time())?;
+        let planning = self.planning(needs_own_thread(&sql, &tables));
+        let time = self.statement_time();
+        let columns = self.engine.describe_as(&sql, tables, time, planning)?;
         Ok(select_output(columns, Vec::new(), None))
     }
 
@@ -350,8 +374,13 @@ impl CatalogExec<'_> {
             .enumerate()
             .filter(|(i, _)| !positions.contains(i))
             .filter_map(|(i, c)| c.default.as_deref().map(|d| (i, d)))
-            // Its own stack: the statement can be shorter than the DEFAULT.
-            .map(|(i, d)| on_stack(stack_size(d), || engine_expr(d))?.map(|e| (i, e)))
+            .map(|(i, d)| {
+                if is_large(d) {
+                    self.take_turn();
+                }
+                // Its own stack: the statement can be shorter than the DEFAULT.
+                on_stack(stack_size(d), || engine_expr(d))?.map(|e| (i, e))
+            })
             .collect::<SfResult<_>>()?;
         if !defaults.is_empty() {
             let extra: Vec<String> = defaults
@@ -365,13 +394,14 @@ impl CatalogExec<'_> {
             );
             positions.extend(defaults.iter().map(|(i, _)| *i));
         }
-        let inserted = self.engine.insert_and(
+        let planning = self.planning(needs_own_thread(&sql, &tables));
+        let inserted = self.engine.insert_as(
             input.columns,
             positions,
             &sql,
             tables,
             self.statement_time(),
-            self.end_turn(),
+            planning,
         )?;
         let [d, s, t] = &input.name;
         let parts = inserted

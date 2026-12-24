@@ -26,7 +26,7 @@ use snowmock_sql::{
     is_large, stack_size,
 };
 
-use gate::{Gate, Turn};
+use gate::{Lane, Turn};
 
 pub use snowmock_exec::ScanStats;
 
@@ -84,7 +84,15 @@ struct Session {
     parameters: BTreeMap<String, String>,
     /// Variables made with `SET`, by canonical name.
     variables: variables::Variables,
-    last_seen: Timestamp,
+}
+
+/// A session and what is known of it without waiting for its statement.
+#[derive(Debug)]
+struct OpenSession {
+    /// When the client was last heard of. Not with the session, which a running statement
+    /// locks: a heartbeat must not wait for that.
+    last_seen: Mutex<Timestamp>,
+    session: Mutex<Session>,
 }
 
 impl Session {
@@ -401,9 +409,9 @@ pub struct Service {
     clock: Arc<dyn Clock>,
     catalog: Arc<dyn MetadataStore>,
     engine: snowmock_exec::Engine,
-    sessions: RwLock<HashMap<String, Arc<Mutex<Session>>>>,
+    sessions: RwLock<HashMap<String, Arc<OpenSession>>>,
     next_session_id: AtomicU64,
-    gate: Gate,
+    large: Lane,
 }
 
 impl Service {
@@ -437,7 +445,7 @@ impl Service {
             engine: snowmock_exec::Engine::new(storage),
             sessions: RwLock::new(HashMap::new()),
             next_session_id: AtomicU64::new(1),
-            gate: Gate::default(),
+            large: Lane::default(),
         }
     }
 
@@ -498,7 +506,6 @@ impl Service {
                     .map(|(name, value)| (name, value)),
             )?,
             variables: variables::Variables::new(),
-            last_seen: self.clock.now(),
         };
         let outcome = LoginOutcome {
             session_token: new_token(),
@@ -511,30 +518,38 @@ impl Service {
         self.sessions
             .write()
             .map_err(|_| SfError::internal("session store poisoned"))?
-            .insert(outcome.session_token.clone(), Arc::new(Mutex::new(session)));
+            .insert(
+                outcome.session_token.clone(),
+                Arc::new(OpenSession {
+                    last_seen: Mutex::new(self.clock.now()),
+                    session: Mutex::new(session),
+                }),
+            );
         Ok(outcome)
     }
 
-    fn session(&self, token: &str) -> SfResult<Arc<Mutex<Session>>> {
-        self.sessions
+    /// The session of a request, which keeps it alive.
+    fn session(&self, token: &str) -> SfResult<Arc<OpenSession>> {
+        let session = self
+            .sessions
             .read()
             .map_err(|_| SfError::internal("session store poisoned"))?
             .get(token)
             .cloned()
-            .ok_or_else(gone_session)
+            .ok_or_else(gone_session)?;
+        *session
+            .last_seen
+            .lock()
+            .map_err(|_| SfError::internal("session poisoned"))? = self.clock.now();
+        Ok(session)
     }
 
-    /// Keeps a session alive.
+    /// Keeps a session alive. Doesn't wait for a statement that runs in it.
     ///
     /// # Errors
     /// `390111` when the token belongs to no open session.
     pub fn heartbeat(&self, token: &str) -> SfResult<()> {
-        let session = self.session(token)?;
-        let mut s = session
-            .lock()
-            .map_err(|_| SfError::internal("session poisoned"))?;
-        s.last_seen = self.clock.now();
-        Ok(())
+        self.session(token).map(drop)
     }
 
     /// Closes a session. Closing an unknown session succeeds, as drivers expect.
@@ -602,15 +617,15 @@ impl Service {
     ) -> Result<QueryOutcome, QueryError> {
         let session = self.session(token)?;
         let mut session = session
+            .session
             .lock()
             .map_err(|_| SfError::internal("session poisoned"))?;
         let session = &mut *session;
-        session.last_seen = self.clock.now();
         // The session first: a statement that waits for the one before it in its session
-        // must not take a place that others could use.
+        // must not take a turn that others could use.
         let bound = binds.values().filter_map(|b| b.array.as_ref());
         let is_large = bound.map(Vec::len).sum::<usize>() > SHORT_BINDS || is_large(sql);
-        let turn = self.gate.enter(is_large);
+        let turn = is_large.then(|| self.large.enter());
         let run = || self.statement(session, sql, binds, mode, turn);
         if is_large {
             on_own_stack(stack_size(sql), run)?
@@ -619,15 +634,15 @@ impl Service {
         }
     }
 
-    /// Runs a statement in its `turn`, which ends with the statement, or when the
-    /// engine has evaluated its plan for a while.
+    /// Runs a statement, a large one in its `turn`, which ends with the statement, or when
+    /// the engine has evaluated its plan for a while.
     fn statement(
         &self,
         s: &mut Session,
         sql: &str,
         binds: &BTreeMap<usize, Bind>,
         mode: Mode,
-        turn: Turn<'_>,
+        turn: Option<Turn<'_>>,
     ) -> Result<QueryOutcome, QueryError> {
         let query_id = new_query_id();
         let with_id = |error: SfError| QueryError {
@@ -636,7 +651,7 @@ impl Service {
         };
         let compiled = snowmock_sql::compile(sql).map_err(with_id)?;
         let array_bind_supported = compiled.supports_array_binding();
-        // Parses the text once more, so while it is this statement's turn.
+        // Parses the text once more, so while a large statement has its turn.
         let bind_count = snowmock_sql::bind_count(sql);
         // From the statement, not its output: a describe-only request reports
         // the same kind as running the statement would.
@@ -665,7 +680,8 @@ impl Service {
                     session_parameters: &session.parameters,
                     variables: &session.variables,
                     now: self.clock.now(),
-                    turn: Cell::new(Some(turn)),
+                    large: &self.large,
+                    turn: Cell::new(turn),
                 };
                 let evaluated = exec.set_values(query, names.len(), mode).map_err(with_id)?;
                 drop(exec);
@@ -705,7 +721,8 @@ impl Service {
                     session_parameters: &session.parameters,
                     variables: &session.variables,
                     now: self.clock.now(),
-                    turn: Cell::new(Some(turn)),
+                    large: &self.large,
+                    turn: Cell::new(turn),
                 };
                 let out = match mode {
                     Mode::Execute => exec.run(other),
@@ -1305,34 +1322,31 @@ mod tests {
         );
     }
 
-    /// The turns that are taken or waited for: of short and of large statements.
-    fn present(svc: &Service) -> (u64, u64) {
-        (svc.gate.short.present(), svc.gate.large.present())
-    }
-
     #[test]
     fn a_short_statement_runs_while_large_ones_wait() {
         let svc = seeded();
         let token = login(&svc).session_token;
         run(&svc, &token, "create table t (a int, b varchar)");
         let rows: Vec<_> = (0..1000).map(|i| format!("({i}, 'b')")).collect();
-        let large = format!("insert into t values {}", rows.join(", "));
+        let rows = format!("insert into t values {}", rows.join(", "));
+        let sum = format!("insert into t select {}, 'c'", ["1"; 100].join(" + "));
+        let waiting = [login(&svc).session_token, login(&svc).session_token];
         std::thread::scope(|scope| {
-            let mut turns = Vec::new();
-            while turns.len() < 3 {
-                turns.push(svc.gate.enter(true));
-            }
-            let started: Vec<_> = (0..5)
-                .map(|_| {
-                    let token = login(&svc).session_token;
-                    let (svc, large) = (&svc, &large);
-                    scope.spawn(move || svc.execute(&token, large).map(|out| out.rows))
+            let turns = [svc.large.enter(), svc.large.enter()];
+            let started: Vec<_> = (0..6)
+                .map(|i| {
+                    // Three in each session, which one of them locks as it waits.
+                    let (token, sql) = [(&waiting[0], &rows), (&waiting[1], &sum)][i % 2];
+                    let svc = &svc;
+                    scope.spawn(move || svc.execute(token, sql).map(|out| out.rows))
                 })
                 .collect();
-            while present(&svc).1 < 8 {
+            while svc.large.present() < 4 {
                 std::thread::yield_now();
             }
             run(&svc, &token, "insert into t values (1, 'a')");
+            svc.heartbeat(&waiting[0]).unwrap();
+            svc.heartbeat(&waiting[1]).unwrap();
             let out = run(&svc, &token, "select a from t");
             assert_eq!(out.rows.len(), 1);
             assert!(started.iter().all(|statement| !statement.is_finished()));
@@ -1341,8 +1355,8 @@ mod tests {
                 statement.join().unwrap().unwrap();
             }
         });
-        assert_eq!(run(&svc, &token, "select a from t").rows.len(), 5001);
-        assert_eq!(present(&svc), (0, 0));
+        assert_eq!(run(&svc, &token, "select a from t").rows.len(), 3004);
+        assert_eq!(svc.large.present(), 0);
     }
 
     /// More of each than have a turn at once, so that one kept would stop the test.
@@ -1356,6 +1370,7 @@ mod tests {
         for sql in [
             "select 1",
             "select a from t",
+            "select a from t where a not in (1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1)",
             "select a from t where b = getvariable(upper('v'))",
             "insert into t select a, b from t",
             "set v = (select max(b) from t)",
@@ -1371,7 +1386,7 @@ mod tests {
                 for _ in 0..10 {
                     let _ = svc.execute(&token, &sql);
                     let _ = svc.describe(&token, &sql, &BTreeMap::new());
-                    assert_eq!(present(&svc), (0, 0), "{sql}");
+                    assert_eq!(svc.large.present(), 0, "{sql}");
                 }
             }
         }
@@ -1418,6 +1433,46 @@ mod tests {
             ] {
                 let out = run(&svc, &token, &sql);
                 assert_eq!(out.rows.len(), 100, "{count}: {}", &sql[..60]);
+            }
+        }
+    }
+
+    /// `n = 77` is NULL in a row that nothing before it decides, so the engine evaluates what
+    /// comes after it on all rows. The engine drops a second copy of a condition, and does
+    /// so wherever it is in a long chain.
+    #[test]
+    fn a_repeated_condition_is_not_evaluated_again() {
+        let svc = seeded();
+        let token = login(&svc).session_token;
+        run(&svc, &token, "create table t (id int, s varchar, n int)");
+        run(
+            &svc,
+            &token,
+            "insert into t values (1, 'x', 0), (2, '7', 3), (3, '9', null), (4, 'x', 2),
+                (5, null, 1), (6, '3', 0), (7, '100', 5), (8, 'zz', null)",
+        );
+        for count in [10, 499, 510, 1500] {
+            let rest: Vec<_> = (0..count - 6)
+                .map(|i| format!("id = {}", 100_000 + i))
+                .collect();
+            for seven in ["s::int = 7", "7 = s::int", "s::int = 3 + 4"] {
+                let c = format!(
+                    "s = 'x' or s = 'zz' or n is not null or s::int = 7 or n = 77 or {seven} or {}",
+                    rest.join(" or ")
+                );
+                for (sql, rows) in [
+                    (format!("select id, ({c}) q from t"), 8),
+                    (format!("select ({c}) q, count(*) from t group by q"), 2),
+                    (format!("select sum(case when {c} then 1 end) from t"), 1),
+                    (format!("select id from t where ({c}) is not null"), 7),
+                    (
+                        format!("select id, count(*) over (partition by ({c})) from t"),
+                        8,
+                    ),
+                ] {
+                    let out = run(&svc, &token, &sql);
+                    assert_eq!(out.rows.len(), rows, "{count} {seven}: {}", &sql[..40]);
+                }
             }
         }
     }

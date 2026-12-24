@@ -22,7 +22,7 @@ use snowmock_sql::{
     Compiled, DropKind, ObjName, ObjectAlter, ParamScope, ShowScope, TableChange, UseTarget,
 };
 
-use crate::gate::Turn;
+use crate::gate::{Lane, Turn};
 use crate::{Column, SessionContext};
 
 /// Every database gets this schema when it is created.
@@ -108,7 +108,9 @@ pub(crate) struct CatalogExec<'a> {
     /// The statement's start time, from the service's clock. The engine's
     /// current-time functions return it too.
     pub now: Timestamp,
-    /// The statement's turn , until the evaluation of its plan is long.
+    /// Where large statements wait for their turn.
+    pub large: &'a Lane,
+    /// The turn of a large statement, until the evaluation of its plan is long.
     pub turn: Cell<Option<Turn<'a>>>,
 }
 

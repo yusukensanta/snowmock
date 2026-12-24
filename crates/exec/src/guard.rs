@@ -73,7 +73,7 @@ use snowmock_sql::{CAST_BINARY_LENGTH, CAST_VARCHAR_LENGTH};
 
 use crate::guarded_filter::GuardedFilter;
 use crate::in_order::InOrder;
-use crate::long::{LONG, balance, balanced};
+use crate::long::{DropRepeated, LONG, balance, balanced};
 use crate::missing_sorts::AddMissingSorts;
 use crate::week::FUNCTIONS;
 
@@ -90,6 +90,10 @@ pub(crate) fn optimizer_rules(
             _ => {}
         }
     }
+    let at = rules
+        .iter()
+        .position(|r| r.name() == "simplify_expressions");
+    rules.insert(at.unwrap_or(0), Arc::new(DropRepeated));
     rules
 }
 

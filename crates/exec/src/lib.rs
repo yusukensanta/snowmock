@@ -96,7 +96,26 @@ use tokio::runtime::Handle;
 pub use table::ScanStats;
 use table::{ScanCounter, SnowTable};
 
-/// When the evaluation of a plan counts as long.
+/// How the engine plans a statement.
+#[derive(Debug)]
+pub struct Planning<F> {
+    /// On the caller's thread, for a statement that can take long to plan. Its caller limits
+    /// how many are planned like that. The engine's threads plan all others.
+    pub here: bool,
+    /// Called when the engine's threads have evaluated the plan for [`LONG_AFTER`].
+    pub if_long: F,
+}
+
+impl Default for Planning<fn()> {
+    fn default() -> Self {
+        Self {
+            here: false,
+            if_long: || (),
+        }
+    }
+}
+
+/// When the engine's threads have had a statement for long.
 const LONG_AFTER: Duration = Duration::from_millis(100);
 
 /// A table column, as the engine needs it.
@@ -251,43 +270,43 @@ impl Engine {
             .clone())
     }
 
-    /// Runs `job`, which plans a statement, on the thread of the statement.
+    /// Plans a statement with `plan` and gives what `evaluate` makes of it.
     ///
-    /// Its stack was chosen from the text of the statement and has room to spare. What the
-    /// engine gets has more words for the same levels, so only one with more than twice as
-    /// many needs a larger stack. A second stack for every statement would fill a small
-    /// address space.
-    fn plan<T: Send>(
+    /// The engine's two threads do both, so that no more than two statements are planned at
+    /// once: what a plan takes can't be told from the text of its statement, as `SELECT *`
+    /// can have thousands of columns. But one that is to be planned `here`, or that needs more
+    /// stack than those threads have, is planned on the caller's thread, or on one with that
+    /// stack. The caller must limit how many do that.
+    fn run<P: Send + 'static, T: Send + 'static, F>(
         &self,
         stack: usize,
-        job: impl Future<Output = SfResult<T>> + Send,
-    ) -> SfResult<T> {
-        let handle = self.runtime()?;
-        std::panic::catch_unwind(AssertUnwindSafe(|| {
-            on_stack_unless(stack / 2, stack, || handle.block_on(job))?
+        planning: Planning<impl FnOnce()>,
+        plan: impl Future<Output = SfResult<P>> + Send + 'static,
+        evaluate: impl FnOnce(P) -> F + Send + 'static,
+    ) -> SfResult<T>
+    where
+        F: Future<Output = SfResult<T>> + Send + 'static,
+    {
+        let runtime = self.runtime()?;
+        // Dropped when the evaluation begins, or when it never will.
+        let (waits, begins) = mpsc::channel::<()>();
+        let evaluate = move |planned| {
+            drop(waits);
+            evaluate(planned)
+        };
+        if !planning.here && stack <= stack::WORKER {
+            let job = async move { evaluate(plan.await?).await };
+            return wait(&runtime, job, &begins, planning.if_long);
+        }
+        // The stack of this thread was chosen from the text of the statement and has room to
+        // spare. What the engine gets has more words for the same levels, so only one with
+        // more than twice as many needs a larger one.
+        let planned = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            on_stack_unless(stack / 2, stack, || runtime.block_on(plan))?
         }))
-        .map_err(|_| SfError::internal("engine job panicked"))?
-    }
-
-    /// Evaluates a planned statement on the engine's threads, which all statements share.
-    /// Calls `is_long` once it has taken [`LONG_AFTER`].
-    fn evaluate<T: Send + 'static>(
-        &self,
-        job: impl Future<Output = SfResult<T>> + Send + 'static,
-        is_long: impl FnOnce(),
-    ) -> SfResult<T> {
-        let (result, evaluated) = mpsc::channel();
-        self.runtime()?.spawn(async move { result.send(job.await) });
-        evaluated
-            .recv_timeout(LONG_AFTER)
-            .or_else(|e| match e {
-                RecvTimeoutError::Timeout => {
-                    is_long();
-                    evaluated.recv().map_err(|_| RecvTimeoutError::Disconnected)
-                }
-                RecvTimeoutError::Disconnected => Err(e),
-            })
-            .map_err(|_| SfError::internal("engine job panicked"))?
+        .map_err(|_| SfError::internal("engine job panicked"))??;
+        let job = async move { evaluate(planned).await };
+        wait(&runtime, job, &begins, planning.if_long)
     }
 
     /// Runs `sql` (already normalised) over `tables`. `time` is when and
@@ -302,34 +321,39 @@ impl Engine {
         tables: Vec<TableInput>,
         time: impl Into<StatementTime>,
     ) -> SfResult<QueryResult> {
-        self.query_and(sql, tables, time, || ())
+        self.query_as(sql, tables, time, Planning::default())
     }
 
-    /// [`Self::query`], which calls `if_long` when it has evaluated the plan for
-    /// [`LONG_AFTER`]. Only the plan is left of the statement by then, and it is small.
+    /// [`Self::query`], planned as `planning` says.
     ///
     /// # Errors
     /// As [`Self::query`].
-    pub fn query_and(
+    pub fn query_as(
         &self,
         sql: &str,
         tables: Vec<TableInput>,
         time: impl Into<StatementTime>,
-        if_long: impl FnOnce(),
+        planning: Planning<impl FnOnce()>,
     ) -> SfResult<QueryResult> {
-        let time = time.into();
-        let counter = Arc::new(ScanCounter::default());
-        let plan = self.plan(stack_for(sql, &tables), async {
-            let ctx = context(&self.storage, &tables, &counter, &time)?;
-            Plan::new(&ctx, sql, &time.time_zone, &[]).await
-        })?;
-        let job = async move {
-            let (schema, batches) = plan.collect().await?;
-            let mut res = result(&schema, &batches, &tables)?;
-            res.scan = counter.stats();
-            Ok(res)
+        let stack = stack_for(sql, &tables);
+        let (storage, sql, time) = (self.storage.clone(), sql.to_string(), time.into());
+        let plan = async move {
+            let counter = Arc::new(ScanCounter::default());
+            let ctx = context(&storage, &tables, &counter, &time)?;
+            let plan = Plan::new(&ctx, &sql, &time.time_zone, &[]).await?;
+            Ok((plan, tables, counter))
         };
-        self.evaluate(job, if_long)
+        self.run(
+            stack,
+            planning,
+            plan,
+            |(plan, tables, counter)| async move {
+                let (schema, batches) = plan.collect().await?;
+                let mut res = result(&schema, &batches, &tables)?;
+                res.scan = counter.stats();
+                Ok(res)
+            },
+        )
     }
 
     /// The result columns `sql` would have over `tables`, from planning alone:
@@ -343,12 +367,30 @@ impl Engine {
         tables: Vec<TableInput>,
         time: impl Into<StatementTime>,
     ) -> SfResult<Vec<ResultColumn>> {
-        let time = time.into();
-        self.plan(stack_for(sql, &tables), async move {
+        self.describe_as(sql, tables, time, Planning::default())
+    }
+
+    /// [`Self::describe`], planned as `planning` says.
+    ///
+    /// # Errors
+    /// As [`Self::describe`].
+    pub fn describe_as(
+        &self,
+        sql: &str,
+        tables: Vec<TableInput>,
+        time: impl Into<StatementTime>,
+        planning: Planning<impl FnOnce()>,
+    ) -> SfResult<Vec<ResultColumn>> {
+        let stack = stack_for(sql, &tables);
+        let (storage, sql, time) = (self.storage.clone(), sql.to_string(), time.into());
+        let plan = async move {
             let counter = Arc::new(ScanCounter::default());
-            let ctx = context(&self.storage, &tables, &counter, &time)?;
-            let df = plan(&ctx, sql, &time.time_zone, &[]).await?;
+            let ctx = context(&storage, &tables, &counter, &time)?;
+            let df = plan(&ctx, &sql, &time.time_zone, &[]).await?;
             columns(df.schema().as_arrow(), &tables)
+        };
+        self.run(stack, planning, plan, |columns| {
+            std::future::ready(Ok(columns))
         })
     }
 
@@ -369,35 +411,43 @@ impl Engine {
         tables: Vec<TableInput>,
         time: impl Into<StatementTime>,
     ) -> SfResult<Inserted> {
-        self.insert_and(target, positions, source_sql, tables, time, || ())
+        self.insert_as(
+            target,
+            positions,
+            source_sql,
+            tables,
+            time,
+            Planning::default(),
+        )
     }
 
-    /// [`Self::insert`], which calls `if_long` as [`Self::query_and`] does.
+    /// [`Self::insert`], planned as `planning` says.
     ///
     /// # Errors
     /// As [`Self::insert`].
-    pub fn insert_and(
+    pub fn insert_as(
         &self,
         target: Vec<ColumnSpec>,
         positions: Vec<usize>,
         source_sql: &str,
         tables: Vec<TableInput>,
         time: impl Into<StatementTime>,
-        if_long: impl FnOnce(),
+        planning: Planning<impl FnOnce()>,
     ) -> SfResult<Inserted> {
-        let time = time.into();
-        let counter = Arc::new(ScanCounter::default());
-        let plan = self.plan(stack_for(source_sql, &tables), async {
-            let ctx = context(&self.storage, &tables, &counter, &time)?;
+        let stack = stack_for(source_sql, &tables);
+        let (sql, time) = (source_sql.to_string(), time.into());
+        let (read, storage) = (self.storage.clone(), self.storage.clone());
+        let plan = async move {
+            let counter = Arc::new(ScanCounter::default());
+            let ctx = context(&read, &tables, &counter, &time)?;
             let written = positions
                 .iter()
                 .map(|&i| arrow_type(target[i].ty))
                 .collect::<SfResult<Vec<_>>>()?;
-            Plan::new(&ctx, source_sql, &time.time_zone, &written).await
-        })?;
-        drop(tables);
-        let storage = self.storage.clone();
-        let job = async move {
+            let plan = Plan::new(&ctx, &sql, &time.time_zone, &written).await?;
+            Ok((plan, target, positions, time, counter))
+        };
+        self.run(stack, planning, plan, |(plan, target, positions, time, counter)| async move {
             let (schema, batches) = plan.collect().await?;
             if schema.fields().len() != positions.len() {
                 return Err(SfError::new(
@@ -421,9 +471,39 @@ impl Engine {
                 partitions,
                 scan: counter.stats(),
             })
-        };
-        self.evaluate(job, if_long)
+        })
     }
+}
+
+/// Runs `job` on the engine's threads, which all statements share, and waits for it. Calls
+/// `if_long` when its evaluation, which starts when `begins` has no sender any more, has taken
+/// [`LONG_AFTER`]. What it waited before that doesn't count: until it is planned, it still
+/// takes the memory that its turn is for.
+fn wait<T: Send + 'static>(
+    runtime: &Handle,
+    job: impl Future<Output = SfResult<T>> + Send + 'static,
+    begins: &mpsc::Receiver<()>,
+    if_long: impl FnOnce(),
+) -> SfResult<T> {
+    let (result, evaluated) = mpsc::channel();
+    runtime.spawn(async move { result.send(job.await) });
+    // Nothing is ever sent.
+    let _ = begins.recv();
+    match evaluated.recv_timeout(LONG_AFTER) {
+        Err(RecvTimeoutError::Timeout) => if_long(),
+        Err(RecvTimeoutError::Disconnected) => {}
+        Ok(result) => return result,
+    }
+    evaluated
+        .recv()
+        .map_err(|_| SfError::internal("engine job panicked"))?
+}
+
+/// Whether a query needs more stack than the engine's threads have, so that planning it
+/// takes a thread of its own.
+#[must_use]
+pub fn needs_own_thread(sql: &str, tables: &[TableInput]) -> bool {
+    stack_for(sql, tables) > stack::WORKER
 }
 
 /// The Arrow type a column is stored as.
@@ -1147,16 +1227,78 @@ mod tests {
     #[test]
     fn a_long_evaluation_says_so() {
         let engine = Engine::new(PartitionStore::in_memory());
+        let runtime = engine.runtime().unwrap();
+        // Has no sender, as for a job that has begun.
+        let begun = mpsc::channel().1;
         let (said, heard) = tokio::sync::oneshot::channel();
         let job = async {
             heard
                 .await
                 .map_err(|_| SfError::internal("not called long"))
         };
-        assert_eq!(engine.evaluate(job, || said.send(7).unwrap()), Ok(7));
+        assert_eq!(wait(&runtime, job, &begun, || said.send(7).unwrap()), Ok(7));
         let panics = async { panic!("a job") };
-        let result: SfResult<()> = engine.evaluate(panics, || ());
+        let result: SfResult<()> = wait(&runtime, panics, &begun, || ());
         assert_eq!(result.unwrap_err().code, "SNOWMOCK-0500");
+
+        // Planning doesn't count, nor does the time before it.
+        let slow = async {
+            std::thread::sleep(LONG_AFTER * 2);
+            Ok(())
+        };
+        let planning = Planning {
+            here: false,
+            if_long: || panic!("only the planning was long"),
+        };
+        let evaluate = |()| std::future::ready(Ok(1));
+        assert_eq!(engine.run(0, planning, slow, evaluate), Ok(1));
+    }
+
+    /// What a plan takes isn't known before, so their number is what bounds the memory.
+    #[test]
+    fn two_statements_are_planned_at_once_except_on_threads_of_their_own() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let engine = Engine::new(PartitionStore::in_memory());
+        let count = Arc::new((AtomicUsize::new(0), AtomicUsize::new(0)));
+        std::thread::scope(|scope| {
+            for _ in 0..20 {
+                scope.spawn(|| {
+                    let count = Arc::clone(&count);
+                    let plan = async move {
+                        let now = count.0.fetch_add(1, Ordering::SeqCst) + 1;
+                        count.1.fetch_max(now, Ordering::SeqCst);
+                        std::thread::sleep(Duration::from_millis(5));
+                        count.0.fetch_sub(1, Ordering::SeqCst);
+                        Ok(std::thread::current().id())
+                    };
+                    let evaluate = |thread| std::future::ready(Ok(thread));
+                    let planned = engine.run(0, Planning::default(), plan, evaluate).unwrap();
+                    assert_ne!(planned, std::thread::current().id());
+                });
+            }
+        });
+        assert_eq!(count.1.load(Ordering::SeqCst), 2);
+        let thread = || async { Ok(std::thread::current().id()) };
+        let evaluate = |thread| std::future::ready(Ok(thread));
+        on_stack_unless(0, 0, || {
+            let here = Planning {
+                here: true,
+                if_long: || (),
+            };
+            let planned = engine.run(0, here, thread(), evaluate).unwrap();
+            assert_eq!(planned, std::thread::current().id());
+        })
+        .unwrap();
+        // One that needs a larger stack than the engine's threads have isn't planned there.
+        let name = || async { Ok(std::thread::current().name().map(str::to_string)) };
+        let evaluate = |name| std::future::ready(Ok(name));
+        for (stack, thread) in [
+            (stack::WORKER, "snowmock-exec"),
+            (stack::STATEMENT, "snowmock-statement"),
+        ] {
+            let planned = engine.run(stack, Planning::default(), name(), evaluate);
+            assert_eq!(planned.unwrap().as_deref(), Some(thread));
+        }
     }
 
     #[test]
@@ -2138,7 +2280,7 @@ mod tests {
     }
 
     #[test]
-    fn insert_and_query_round_trips_with_declared_types() {
+    fn insert_then_query_round_trips_with_declared_types() {
         let engine = Engine::new(PartitionStore::in_memory().with_rows_per_partition(2));
         let ins = engine
             .insert(

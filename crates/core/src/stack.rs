@@ -30,8 +30,8 @@ pub const ORDINARY: usize = if cfg!(debug_assertions) {
 /// The largest stack of a statement's thread.
 pub const STATEMENT: usize = 256 << 20;
 
-/// The stack of the threads that evaluate a planned query. They recurse too, but
-/// need less for each level than planning does.
+/// The stack of the engine's threads. They plan ordinary statements, and evaluate the plans
+/// of all: that recurses too, but needs less for each level than planning does.
 pub const WORKER: usize = 64 << 20;
 
 /// How often to try again when there is no room for a stack, as other statements give
@@ -72,7 +72,7 @@ pub fn on_stack_unless<T: Send>(
 
 /// [`on_stack`], but always on a new thread. An allocator keeps much of what a thread
 /// frees for its next allocations, so work that takes much memory is better done by a few
-/// threads, one after another, than by many that stay.
+/// threads, one after another, than by some that stay.
 ///
 /// # Errors
 /// As [`on_stack`].

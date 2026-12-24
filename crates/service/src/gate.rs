@@ -1,54 +1,25 @@
-//! How many statements are planned at once.
+//! How many large statements are read and planned at once.
 //!
-//! Reading and planning a statement takes memory for its trees, many times its text, and a
-//! stack. If every session's statement were planned as it arrives, a few clients could take
-//! more than the machine or the container has. So a statement waits here for its turn, as
-//! long as it takes, and while it waits it is only its text.
+//! Reading and planning a statement takes memory for its trees, many times its text. The
+//! engine plans ordinary statements on its two threads, so never more than two at once,
+//! whatever they read: a short text can have a large plan. A large statement would hold them
+//! up there, and can need a larger stack. It would also leave them much memory: an allocator
+//! keeps what a thread frees for that thread. So it is read and planned on a thread of its
+//! own, which ends with it, and it waits here for its turn, as long as it takes. While it
+//! waits it is only its text.
+//!
+//! It waits on the thread that brought it, of which the server has 512: when large statements
+//! wait on all of them, short ones wait too.
 //!
 //! A plan can take long to evaluate, but it is small, and the engine's threads share the
 //! work. So a turn ends early when the engine has evaluated the plan for a while: a few slow
-//! queries must not stop all others.
-//!
-//! Large statements have a lane of their own. They take most of the memory and the time,
-//! and short ones don't wait for them.
+//! queries must not stop all other large ones.
 
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 
-/// The large statements that are planned at once.
-const LARGE: u64 = 3;
-
-/// The short statements that are planned at once.
-const SHORT: u64 = 8;
-
-/// The turns of all statements.
-#[derive(Debug)]
-pub(crate) struct Gate {
-    pub(crate) short: Lane,
-    pub(crate) large: Lane,
-}
-
-impl Default for Gate {
-    fn default() -> Self {
-        Self {
-            short: Lane::new(SHORT),
-            large: Lane::new(LARGE),
-        }
-    }
-}
-
-impl Gate {
-    /// Waits until a statement may be planned, which is `large` or not.
-    ///
-    /// The caller may hold its session's lock, which no running statement waits for, and
-    /// nothing else: one that waits while it holds what a running one needs stops both.
-    pub(crate) fn enter(&self, large: bool) -> Turn<'_> {
-        if large {
-            self.large.enter()
-        } else {
-            self.short.enter()
-        }
-    }
-}
+/// The large statements that are planned at once, beside the two of the engine's threads.
+/// More of them are faster, but take more memory where the tables have many columns.
+const LARGE: u64 = 2;
 
 /// Gives a number of statements their turn at once, in the order in which they came.
 #[derive(Debug)]
@@ -56,6 +27,12 @@ pub(crate) struct Lane {
     width: u64,
     count: Mutex<Count>,
     left: Condvar,
+}
+
+impl Default for Lane {
+    fn default() -> Self {
+        Self::new(LARGE)
+    }
 }
 
 /// How many statements came and how many of them left again.
@@ -74,6 +51,10 @@ impl Lane {
         }
     }
 
+    /// Waits until a statement may be planned.
+    ///
+    /// The caller may hold its session's lock, which no running statement waits for, and
+    /// nothing else: one that waits while it holds what a running one needs stops both.
     pub(crate) fn enter(&self) -> Turn<'_> {
         let mut count = self.count();
         let before = count.came;

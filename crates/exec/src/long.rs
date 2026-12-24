@@ -5,11 +5,19 @@
 //! there are conditions. Rules that look at the whole of each part then take time that
 //! grows with the square of their number, so this module groups them again.
 
+use std::collections::HashSet;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::Arc;
+
 use datafusion::common::DFSchema;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::error::Result;
+use datafusion::logical_expr::simplify::SimplifyContext;
 use datafusion::logical_expr::utils::split_binary_owned;
-use datafusion::logical_expr::{Expr, LogicalPlan, Operator, binary_expr};
+use datafusion::logical_expr::{BinaryExpr, Expr, LogicalPlan, Operator, binary_expr};
+use datafusion::optimizer::optimizer::ApplyOrder;
+use datafusion::optimizer::simplify_expressions::ExprSimplifier;
+use datafusion::optimizer::{OptimizerConfig, OptimizerRule};
 
 use crate::guard::can_fail;
 use crate::ltz::{input_schema, map_named};
@@ -129,6 +137,126 @@ fn in_order(expr: Expr, schema: &DFSchema, left: &mut usize) -> Result<Transform
     Ok(Transformed::yes(ordered.unwrap_or(expr)))
 }
 
+/// Drops the repeated conditions of long chains, before the engine simplifies them.
+///
+/// The engine does that too, but only looks for a condition in what is joined to it on one
+/// side, so in a chain that is grouped in halves it misses most. That matters outside a
+/// filter: with `s::int = 7 OR n = 1 OR s::int = 7`, the second conversion can read rows that
+/// an earlier condition decided, as the engine evaluates all rows once `n = 1` is NULL.
+#[derive(Debug)]
+pub(crate) struct DropRepeated;
+
+impl OptimizerRule for DropRepeated {
+    fn name(&self) -> &'static str {
+        "snowmock_drop_repeated"
+    }
+
+    fn apply_order(&self) -> Option<ApplyOrder> {
+        Some(ApplyOrder::BottomUp)
+    }
+
+    fn rewrite(
+        &self,
+        plan: LogicalPlan,
+        config: &dyn OptimizerConfig,
+    ) -> Result<Transformed<LogicalPlan>> {
+        let mut any = false;
+        plan.apply_expressions(|e| {
+            any = any || is_long_grouped(e)?;
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        if !any {
+            return Ok(Transformed::no(plan));
+        }
+        let info = SimplifyContext::builder()
+            .with_schema(Arc::new(input_schema(&plan)?))
+            .with_config_options(config.options())
+            .with_query_execution_start_time(config.query_execution_start_time())
+            .build();
+        let simplifier = ExprSimplifier::new(info);
+        map_named(plan, |e| {
+            if is_long_grouped(&e)? {
+                without_repeated(e, &simplifier)
+            } else {
+                Ok(Transformed::no(e))
+            }
+        })
+    }
+}
+
+/// Whether `expr` has at least [`LONG`] conditions in `AND`s and `OR`s, some in halves.
+fn is_long_grouped(expr: &Expr) -> Result<bool> {
+    let (mut count, mut grouped) = (0, false);
+    expr.apply(|e| {
+        if is_condition_of(e) {
+            count += 1;
+            grouped |= is_grouped(e);
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    Ok(grouped && count + 1 >= LONG)
+}
+
+fn is_condition_of(expr: &Expr) -> bool {
+    matches!(expr, Expr::BinaryExpr(b) if matches!(b.op, Operator::And | Operator::Or))
+}
+
+/// `expr` without the repeated conditions of its chains that are grouped in halves. Of each
+/// the first stays, as in the engine, and those that are volatile all do. Each condition is
+/// simplified first, as those that the engine compares are.
+fn without_repeated(expr: Expr, simplifier: &ExprSimplifier) -> Result<Transformed<Expr>> {
+    if !is_grouped(&expr) {
+        return expr.map_children(|e| without_repeated(e, simplifier));
+    }
+    let Expr::BinaryExpr(BinaryExpr { op, .. }) = expr else {
+        return Ok(Transformed::no(expr));
+    };
+    let mut known = HashSet::new();
+    let mut kept = Vec::new();
+    let mut dropped = false;
+    for condition in split_binary_owned(expr, op) {
+        let mut condition = without_repeated(condition, simplifier)?.data;
+        if !is_condition_of(&condition) {
+            condition = simplifier.simplify(condition)?;
+        }
+        if condition.is_volatile() || known.insert(comparable(condition.clone())?) {
+            kept.push(condition);
+        } else {
+            dropped = true;
+        }
+    }
+    let joined = balanced(kept, op).unwrap_or_default();
+    Ok(Transformed::new_transformed(joined, dropped))
+}
+
+/// What two conditions have in common if they are the same to the engine: it doesn't look at
+/// the order of the sides of `=`, `+` and the like (`NormalizeEq`).
+fn comparable(expr: Expr) -> Result<Expr> {
+    let hash = |e: &Expr| {
+        let mut hasher = DefaultHasher::new();
+        e.hash(&mut hasher);
+        hasher.finish()
+    };
+    let same = expr.transform_up(|e| match e {
+        Expr::BinaryExpr(b)
+            if matches!(
+                b.op,
+                Operator::Plus
+                    | Operator::Multiply
+                    | Operator::BitwiseAnd
+                    | Operator::BitwiseOr
+                    | Operator::BitwiseXor
+                    | Operator::Eq
+                    | Operator::NotEq
+            ) && hash(&b.left) > hash(&b.right) =>
+        {
+            Ok(Transformed::yes(binary_expr(*b.right, b.op, *b.left)))
+        }
+        e => Ok(Transformed::no(e)),
+    });
+    Ok(same?.data)
+}
+
 fn join(left: Option<Expr>, right: Option<Expr>, op: Operator) -> Option<Expr> {
     match (left, right) {
         (Some(left), Some(right)) => Some(binary_expr(left, op, right)),
@@ -242,6 +370,52 @@ mod tests {
         assert!(!keep_order(select(conditions(1000))).unwrap().transformed);
         let many = select((0..1000).map(fails).collect());
         assert!(!keep_order(many).unwrap().transformed);
+    }
+
+    /// The conditions of an item of a select list after [`DropRepeated`].
+    fn unrepeated(conditions: Vec<Expr>, op: Operator) -> Vec<Expr> {
+        let item = balanced(conditions, op).unwrap();
+        let values = LogicalPlanBuilder::values(vec![vec![lit(1_i64)]]).unwrap();
+        let select = values.project([item]).unwrap().build().unwrap();
+        let schema = Arc::clone(select.schema());
+        let context = datafusion::optimizer::OptimizerContext::new();
+        let plan = DropRepeated.rewrite(select, &context).unwrap().data;
+        // The column keeps its name.
+        assert_eq!(plan.schema(), &schema);
+        split_binary_owned(plan.expressions().remove(0).unalias(), op)
+    }
+
+    #[test]
+    fn repeated_conditions_are_dropped_from_long_chains() {
+        on_deep_stack(|| {
+            for op in [Operator::Or, Operator::And] {
+                let once = conditions(600);
+                let mut twice = once.clone();
+                twice.insert(300, once[7].clone());
+                twice.push(once[299].clone());
+                assert_eq!(unrepeated(twice.clone(), op), once);
+                twice.truncate(400);
+                assert_eq!(unrepeated(twice.clone(), op), twice, "short");
+
+                // Also with its sides the other way round, or once simplified.
+                let sum = |a: Expr, b: Expr| (a + b).gt(lit(5_i64));
+                let mut same = once.clone();
+                same.push(sum(col("column1"), lit(7_i64)));
+                let expected = same.clone();
+                same.push(sum(lit(7_i64), col("column1")));
+                same.push(sum(col("column1"), lit(3_i64) + lit(4_i64)));
+                assert_eq!(unrepeated(same, op), expected);
+
+                // Each of these is another number.
+                let random = datafusion::functions::math::random()
+                    .call(vec![])
+                    .gt(lit(0.5));
+                let mut volatile = once.clone();
+                volatile.extend([random.clone(), random]);
+                assert_eq!(unrepeated(volatile.clone(), op), volatile);
+            }
+        })
+        .unwrap();
     }
 
     #[test]

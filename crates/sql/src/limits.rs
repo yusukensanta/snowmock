@@ -86,7 +86,7 @@ const LONG: usize = 500;
 /// The longest text of a short statement, in bytes, and the most words and operators in
 /// it.
 const SHORT_TEXT: usize = 1000;
-const SHORT_WORDS: usize = 100;
+const SHORT_WORDS: usize = 80;
 
 /// The stack for a word or an operator. The most that was measured is 106 kB in a debug
 /// build and 16.5 kB in a release build, for the types in `a::timestamp_ltz::time` and
@@ -153,8 +153,8 @@ pub fn stack_size(sql: &str) -> usize {
     (NESTED_STACK + words * WORD_STACK).clamp(stack::ORDINARY, stack::STATEMENT)
 }
 
-/// Whether planning `sql` can take much memory or time: a statement with a long text, or
-/// with many words in a short one.
+/// Whether planning `sql` can take much memory, time or stack as far as its text tells: a
+/// statement with a long text, or with many words in a short one.
 #[must_use]
 pub fn is_large(sql: &str) -> bool {
     sql.len() > SHORT_TEXT || words(sql).is_none_or(|words| words > SHORT_WORDS)
@@ -1409,20 +1409,22 @@ mod tests {
     #[test]
     fn a_statement_with_a_long_text_or_many_words_is_large() {
         assert!(!is_large("select 1"));
-        assert!(!is_large(&format!(
-            "select {}",
-            chain(50, " + ", |i| i.to_string())
-        )));
-        assert!(is_large(&format!(
-            "select {}",
-            chain(200, " + ", |i| i.to_string())
-        )));
         assert!(!is_large("insert into t values (1, 'a'), (2, 'b')"));
-        assert!(is_large(&format!(
-            "insert into t values {}",
-            chain(1000, ", ", |i| format!("({i})"))
-        )));
+        let sum = |terms| format!("select {}", chain(terms, " + ", |i| i.to_string()));
+        assert!(!is_large(&sum(50)));
+        assert!(is_large(&sum(200)));
+        let rows = |i| format!("({i}, 'a')");
+        let insert = format!("insert into t values {}", chain(1000, ", ", rows));
+        assert!(is_large(&insert));
+        // Text that can't be read.
         assert!(is_large("select 'a"));
+        // The server's own threads have the stack for each short one.
+        const {
+            assert!(
+                cfg!(debug_assertions)
+                    || NESTED_STACK + SHORT_WORDS * WORD_STACK <= stack::ORDINARY
+            );
+        }
     }
 
     #[test]
