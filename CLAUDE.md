@@ -7,7 +7,7 @@ Instructions for Claude Code working in this repository. Read this before changi
 A local Snowflake emulator in Rust with two purposes: let unmodified Snowflake clients (drivers, Snowflake CLI, Terraform) run without an account, and model how Snowflake works inside. It copies Snowflake's three layers:
 
 - **Cloud services**: `catalog`, `sql`, `optimizer`, `txn`, `governance`, `telemetry`, `service`
-- **Compute**: `exec`, `functions`, `warehouse`, `scheduler`
+- **Compute**: `exec` (with the SQL functions, ADR 0010), `warehouse`, `scheduler`
 - **Storage**: `storage` (immutable micro-partitions as Parquet in an object store)
 - **Interface**: `protocol`, `server`, `node`; **Foundation**: `core`
 
@@ -45,7 +45,8 @@ A local Snowflake emulator in Rust with two purposes: let unmodified Snowflake c
 
 ## Where things are
 
-- Design document: linked from README; crate responsibilities are in each crate's `lib.rs` doc comment.
+- `docs/design.md`: goals, architecture, state of each milestone, order of work. Update it when one of them changes. Crate responsibilities are in each crate's `lib.rs` doc comment.
+- `docs/coverage.md`: state of every command and function, generated from the registry. After a registry change, run `cargo xtask registry coverage`.
 - `docs/compatibility.md`: known differences from Snowflake and recorded findings, summarising the internals notes.
 - `docs/adr/`: architecture decisions. Add one for any decision that would surprise a newcomer.
 - `docker/`: Dockerfile with `WITH_*` build-arg toggles, `docker-bake.hcl` variants.

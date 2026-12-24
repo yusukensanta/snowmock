@@ -1,5 +1,5 @@
 // docker buildx bake <variant>      (default: slim)
-// Variants share one Dockerfile; see the design doc's Docker section.
+// Variants share one Dockerfile; see docker/Dockerfile.
 
 variable "REGISTRY" { default = "ghcr.io/yusukensanta/snowmock" }
 variable "VERSION" { default = "dev" }

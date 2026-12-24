@@ -1,4 +1,4 @@
 //! Tasks, dynamic tables, alerts, `Snowpipe` and background jobs on the virtual clock (compute layer).
 //!
-//! This crate is a placeholder created in milestone M0. See the design document
+//! This crate is a placeholder created in milestone M0. See docs/design.md
 //! and the GitHub issues labelled for this area for what it will contain.
