@@ -23,7 +23,7 @@ References: [POSITION](https://docs.snowflake.com/en/sql-reference/functions/pos
 - the operators `RLIKE` and `REGEXP` become calls of `regexp_like`;
 - the three window functions get the frame `ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING` if none is written;
 - the names that Snowflake doesn't have get a prefix, so the engine doesn't find them. It keeps the functions, as it needs some itself (`TRIM` is its `btrim`);
-- a string constant with a backslash goes to the engine in dollar quotes. The statement is printed and parsed again, and the second parser would read the backslash as another escape: `'\\.'` arrived as `.`. The pattern of a `LIKE` without `ESCAPE` gets its backslashes doubled, as they are plain on Snowflake and escapes in the engine.
+- a string constant with a backslash goes to the engine in dollar quotes. The statement is printed and parsed again, and the second parser would read the backslash as another escape: `'\\.'` arrived as `.`. The pattern of a `LIKE` without `ESCAPE` gets its backslashes doubled (by a call of `REPLACE` if it isn't a constant), as they are plain on Snowflake and escapes in the engine.
 
 `snowmock-exec` registers its own functions over the engine's:
 
@@ -39,14 +39,15 @@ References: [POSITION](https://docs.snowflake.com/en/sql-reference/functions/pos
 
 ## Differences
 
-- The numbers of `RANDOM` with a seed aren't Snowflake's. A seed that isn't a constant fails with `SNOWMOCK-0001`.
+- The numbers of `RANDOM` with a seed aren't Snowflake's. A seed that isn't a constant fails with `SNOWMOCK-0001`. A call counts only the rows that reach it, so one inside a branch of `IFF` or `CASE` differs from one with the same seed beside it (not recorded).
 - `FACTORIAL` of 21 to 33 fails with `SNOWMOCK-0001` (#384).
-- `ACOSH` can differ in the last digit.
+- `ACOSH` and `CBRT` can differ in the last digit.
 - Regular expressions are those of the `regex` crate. Classes such as `\d` and `\w` match letters and digits of every script, and the reason in `100048` matches Snowflake's only for a missing bracket.
 - Not recorded, so snowmock's choice: a position starts the text anew, so `^` matches there; a row with a NULL is NULL even if its pattern isn't valid; a backslash in a replacement before anything but a digit or a backslash fails with `100077`; an empty needle with a start is at that start.
 - `REGEXP_INSTR` takes the parameters as fifth argument and the group as sixth, as the engine's did. Snowflake has an option before them. `REGEXP_SUBSTR` isn't supported.
 - `NTH_VALUE … FROM LAST` is a syntax error (`001003`), and a negative position fails with `SNOWMOCK-0001`.
-- A column as the pattern of a `LIKE`, or a bind, still has backslashes read as escapes, and so has `ESCAPE` with a backslash (#384).
+- A backslash in the pattern of a `LIKE` is plain text also when the pattern isn't a constant, which isn't recorded. `ESCAPE` isn't supported (#384).
+- A float, a boolean or a date as the text or pattern of these functions fails with `SNOWMOCK-0001`, as its text on Snowflake isn't recorded.
 - Other names that only the engine knows still work, and an unknown name that isn't in the list above fails with `002140`.
 
 ## Try it

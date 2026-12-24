@@ -54,16 +54,28 @@ pub(crate) fn regexp_operator(expr: &mut Expr) {
     };
 }
 
-/// Escapes the backslashes of the constant `pattern` of a `LIKE` without
-/// `ESCAPE`: they are plain text on Snowflake (recorded, #384) and escapes in the
+/// Escapes the backslashes of the `pattern` of a `LIKE` without `ESCAPE`: they
+/// are plain text on Snowflake (recorded for constants, #384) and escapes in the
 /// engine.
 pub(crate) fn plain_backslashes(pattern: &mut Expr) {
     use sqlparser::ast::{DollarQuotedString, Value};
-    if let Expr::Value(value) = pattern
-        && let Value::SingleQuotedString(text)
-        | Value::DollarQuotedString(DollarQuotedString { value: text, .. }) = &mut value.value
-    {
-        *text = text.replace('\\', r"\\");
+    match pattern {
+        Expr::Nested(inner) => plain_backslashes(inner),
+        Expr::Tuple(patterns) => patterns.iter_mut().for_each(plain_backslashes),
+        // The values of variables and binds come later.
+        Expr::Value(value) if !matches!(value.value, Value::Placeholder(_)) => {
+            if let Value::SingleQuotedString(text)
+            | Value::DollarQuotedString(DollarQuotedString { value: text, .. }) =
+                &mut value.value
+            {
+                *text = text.replace('\\', r"\\");
+            }
+        }
+        _ => {
+            let text = |text: &str| Expr::value(Value::SingleQuotedString(text.into()));
+            let source = std::mem::replace(pattern, Expr::value(Value::Null));
+            *pattern = crate::query::call("replace", vec![source, text(r"\"), text(r"\\")]);
+        }
     }
 }
 
@@ -115,6 +127,21 @@ mod tests {
             ("a like 'b'", "a LIKE 'b'"),
         ] {
             assert_eq!(changed(text, regexp_operator), call);
+        }
+    }
+
+    #[test]
+    fn every_pattern_gets_its_backslashes_doubled() {
+        for (text, pattern) in [
+            (r"$$a\b$$", r"$$a\\b$$"),
+            (r"($$a\b$$)", r"($$a\\b$$)"),
+            ("a", r"replace(a, '\', '\\')"),
+            ("a || b", r"replace(a || b, '\', '\\')"),
+            ("1", "1"),
+            ("NULL", "NULL"),
+            ("$v", r"replace($v, '\', '\\')"),
+        ] {
+            assert_eq!(changed(text, plain_backslashes), pattern);
         }
     }
 

@@ -95,7 +95,9 @@ pub(crate) fn prefix_of(condition: &Expr) -> Option<Expr> {
     }
     let pattern = crate::arith::string_literal(pattern)?;
     let prefix = literal_prefix(pattern);
-    (!prefix.is_empty()).then(|| {
+    // One that isn't valid has to fail, so nothing may be skipped.
+    let is_valid = || compiled(pattern, Parameters::default(), true).is_ok();
+    (!prefix.is_empty() && is_valid()).then(|| {
         let start = Expr::Literal(format!("{prefix}%").into(), None);
         column.clone().like(start)
     })

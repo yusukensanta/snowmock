@@ -7917,6 +7917,10 @@ mod tests {
             let sql = format!("select id from t where {filter}");
             assert_eq!(scan(&sql).partitions_scanned, scanned, "{filter}");
         }
+        // A pattern that isn't valid fails, although no text starts like it.
+        let sql = "select id from t where regexp_like(note, 'qqq(')";
+        let failure = svc.execute(&token, sql).unwrap_err();
+        assert_eq!(failure.error.code, "100048");
         status(&svc, &token, "create table u (id int)");
         assert_eq!(
             scan("insert into u select id from t where id between 3 and 4").partitions_scanned,

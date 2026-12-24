@@ -170,10 +170,29 @@ fn a_backslash_in_a_constant_is_read_once() {
         (r"'\\$$t'", r"'\$$t'"),
         (r"'\\$$t$'", r"'\$$t$'"),
         (r"'a%b' like 'a\\%b'", "false"),
+        (r"'a\\b' like ('a\\b')", "true"),
+        (r"'a\\b' like 'a\\b' || ''", "true"),
+        (r"'x\\y' ilike concat('X\\', '%')", "true"),
+        (r"'a%b' like 'a\\' || '%b'", "false"),
+        (r"'a%b' not like 'a\\' || '%b'", "true"),
+        (r"'12' like null::varchar", "NULL"),
         (r"case 'a\\' when 'a\\' then 'it''s \\' end", r"'it's \'"),
         (r"'a\\b'::varchar(3)", r"'a\b'"),
     ];
     values(&session(), "", &cases);
+    let table = r" from values ('a\\b', 'a\\b'), ('a%', 'a\\%'), ('ab', 'a%') as t (s, p)";
+    let sql = format!("select s like p{table}");
+    assert_eq!(column(&session(), &sql).unwrap(), "true, false, true");
+    let session = session();
+    column(&session, r"set v = 'a\\%'").unwrap();
+    let like = r"'a%' like $v, 'a\\b' like $v";
+    for (sql, result) in [
+        (format!("select {like}"), "true"),
+        (r"select 'a%' like $v".into(), "false"),
+        (r"select regexp_like('a%', $v)".into(), "true"),
+    ] {
+        assert_eq!(column(&session, &sql).unwrap(), result, "{sql}");
+    }
 }
 
 #[test]

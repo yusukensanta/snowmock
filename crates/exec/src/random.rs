@@ -1,9 +1,10 @@
 //! `RANDOM`: a signed 64-bit integer, where the engine's is a fraction of 1.
 //!
 //! With a seed the values are the same each time the statement runs, and two
-//! calls with one seed agree on every row (recorded on Snowflake, #384). A value
-//! depends on the seed and on how many rows the call has seen, so a statement with
-//! a seeded call runs in one thread ([`is_seeded`]). The numbers aren't Snowflake's.
+//! calls with one seed agree on every row (recorded on Snowflake, #384), unless one
+//! is in a branch that not every row takes. A value depends on the seed and on how
+//! many rows the call has seen, so a statement with a seeded call runs in one
+//! thread ([`is_seeded`]). The numbers aren't Snowflake's.
 
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hash, Hasher};
