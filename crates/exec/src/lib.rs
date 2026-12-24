@@ -34,6 +34,7 @@ mod iff;
 mod in_names;
 mod in_order;
 mod int_args;
+mod join_order;
 mod literal;
 mod long;
 mod ltz;
@@ -500,7 +501,9 @@ fn parser_config() -> SessionConfig {
 
 /// The engine's logical rules, with snowmock's.
 fn optimizer_rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
-    let rules = guard::optimizer_rules(unions::optimizer_rules(correlated::optimizer_rules()));
+    let rules = guard::optimizer_rules(unions::optimizer_rules(join_order::optimizer_rules(
+        correlated::optimizer_rules(),
+    )));
     // Last, since `guard` replaces `push_down_filter` and would drop this one's wrapper.
     grand_totals::optimizer_rules(rules)
 }
