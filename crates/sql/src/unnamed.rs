@@ -284,12 +284,15 @@ fn is_wildcard(item: &SelectItem) -> bool {
 }
 
 /// Whether `select` is one wildcard over one table or subquery, which has no
-/// repeats in the engine.
+/// repeats in the engine. A subquery that is still without an alias might.
 fn is_one_source(select: &Select) -> bool {
     matches!(
         (select.projection.as_slice(), select.from.as_slice()),
         ([_], [from]) if from.joins.is_empty()
-            && !matches!(from.relation, TableFactor::NestedJoin { .. })
+            && !matches!(
+                from.relation,
+                TableFactor::NestedJoin { .. } | TableFactor::Derived { alias: None, .. }
+            )
     )
 }
 
@@ -456,6 +459,10 @@ mod tests {
             (
                 "select * from (select * from a, c)",
                 "SELECT * FROM (SELECT * FROM A, C)",
+            ),
+            (
+                "select * from (select * from (select * replace (0 as x) from a, a t))",
+                "SELECT * FROM (SELECT * FROM (SELECT * REPLACE (0 AS x) FROM A, A T))",
             ),
             (
                 "select * from (select * from c)",
