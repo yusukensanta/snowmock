@@ -108,15 +108,15 @@ Warehouses, account roles and users are tested with apply, plan and destroy. Oth
 
 | Area | State |
 | --- | --- |
-| Python connector, Node.js driver | Tested on every pull request |
-| Terraform provider | Tested with warehouses, account roles and users |
+| Python connector, Node.js driver | Tested in CI |
+| Terraform provider | Tested in CI with warehouses, account roles and users |
 | Go driver, Snowflake CLI, other clients | Not tested |
 | Databases, schemas and tables, `SHOW`, `DESCRIBE` | Works, with gaps |
 | `INSERT` and `SELECT`: joins, CTEs, window functions, `QUALIFY` | Works, with gaps |
 | Number types, casts and arithmetic | Compared with a real Snowflake account; [known differences](docs/compatibility.md) are listed |
-| Warehouses, roles and users | Stored, but nothing runs on a warehouse and permissions are not checked |
+| Warehouses, roles and users | Stored, but nothing runs on a warehouse, permissions are not checked, and `GRANT` fails |
 | Views, streams, tasks, stages, functions, procedures and policies | `CREATE` succeeds, but they have no effect and can't be queried or run |
-| `UPDATE`, `DELETE`, `MERGE`, `CREATE TABLE … AS SELECT` | Not yet |
+| `UPDATE`, `DELETE`, `MERGE`, `TRUNCATE`, `CREATE TABLE … AS SELECT` | Not yet |
 | Transactions, Time Travel, cloning | Not yet |
 | `VARIANT`, `OBJECT`, `ARRAY`, `FLATTEN` | Not yet |
 | `COPY INTO`, `PUT`, `INFORMATION_SCHEMA` | Not yet |
@@ -124,8 +124,9 @@ Warehouses, account roles and users are tested with apply, plan and destroy. Oth
 
 Most unsupported statements and functions fail with an error. Some SQL is accepted but behaves differently from Snowflake:
 
-- `COMMIT` and `ROLLBACK` succeed and do nothing.
+- `COMMIT` and `ROLLBACK` succeed and do nothing. Every `INSERT` is kept, even with autocommit off.
 - `AT` and `BEFORE` are ignored, so a Time Travel query returns the current rows.
+- `SAMPLE` and `TABLESAMPLE` are ignored, so the query returns every row.
 - `REGEXP_LIKE` matches part of a string, where Snowflake needs the whole string to match.
 - `REGEXP_REPLACE` replaces only the first match.
 - `POSITION(a, b)` takes its arguments in the opposite order.
@@ -144,7 +145,7 @@ Most unsupported statements and functions fail with an error. Some SQL is accept
 | `record` | Also Node.js and mitmproxy, for recording driver traffic |
 | `ci` | Also Node.js and Python |
 
-**Binary.** Download one for your platform from the [releases page](https://github.com/yusukensanta/snowmock/releases).
+**Binary.** Download one for your platform from the [releases page](https://github.com/yusukensanta/snowmock/releases) and run it with `./snowmock --host 127.0.0.1`. Without `--host` it accepts connections from other machines.
 
 **From source.** With [Rust](https://rustup.rs) installed:
 
@@ -179,7 +180,7 @@ docker run --rm -p 127.0.0.1:8080:8080 --user "$(id -u):$(id -g)" \
 
 ## Security
 
-snowmock is for testing and learning. It accepts any password and doesn't check permissions, so anyone who can reach the port can read and change all data. Keep it on your own machine or a private network, and don't load sensitive data. To report a vulnerability, see [SECURITY.md](SECURITY.md).
+snowmock is for testing and learning. It accepts any password and doesn't check permissions, so anyone who can reach the port can read and change all data. It listens on all network interfaces by default, so start it with `--host 127.0.0.1`, or publish the container's port on `127.0.0.1` as shown above. Don't load sensitive data. To report a vulnerability, see [SECURITY.md](SECURITY.md).
 
 ## How it works
 
