@@ -15,12 +15,13 @@
 //!
 //! [`OrderJoins`] takes the rule's place. Each pair keeps its own treatment of NULLs,
 //! and one that no join could use is tested in a filter above the tree. The order is
-//! the engine's, the first of the inputs left that has a key, with two exceptions:
+//! the engine's, the first of the inputs left that has a key, with these exceptions:
 //!
 //! - A key that can fail (`guard.rs`), such as `a.id = COALESCE(c.s::INT, m.x)`, comes
 //!   after those that can't: they may exclude the rows on which it fails. It is still
 //!   used as a key, since a filter above a cross join would test every combination.
 //!   See [`Order::next`].
+//! - An `IS NOT DISTINCT FROM` in the `WHERE` is a pair too, if it can't fail.
 //! - When a pair needs several inputs on one side, the join can start from these. See
 //!   [`Order::other_start`].
 //!
@@ -153,7 +154,7 @@ fn order_tree(plan: &LogicalPlan) -> Result<Option<LogicalPlan>> {
     }
     let of_joins = keys.0.len();
     if let Some(condition) = condition {
-        keys.add_from(condition);
+        keys.add_from(condition, top.schema());
     }
     // The conditions of a join below come first, as written.
     let filters = joins.iter().rev().filter_map(|join| join.filter.as_ref());
@@ -222,28 +223,35 @@ impl Pairs {
         }
     }
 
-    /// Adds the `=` that must hold for `condition` to.
-    fn add_from(&mut self, condition: &Expr) {
+    /// Adds the `=` that must hold for `condition` to, and the `IS NOT DISTINCT FROM`
+    /// that can't fail. The engine tests the latter in a filter above the joins, so one
+    /// that can fail may rely on them.
+    fn add_from(&mut self, condition: &Expr, schema: &DFSchema) {
         let Expr::BinaryExpr(BinaryExpr { left, op, right }) = condition else {
             return;
         };
         match op {
-            Operator::Eq => self.add(left, right, NullEquality::NullEqualsNothing),
             Operator::And => {
-                self.add_from(left);
-                self.add_from(right);
+                self.add_from(left, schema);
+                self.add_from(right, schema);
             }
             Operator::Or => {
                 let (mut first, mut second) = (Self::default(), Self::default());
-                first.add_from(left);
-                second.add_from(right);
+                first.add_from(left, schema);
+                second.add_from(right, schema);
                 for (l, r, nulls) in &first.0 {
                     if second.has(l, r, *nulls) {
                         self.add(l, r, *nulls);
                     }
                 }
             }
-            _ => {}
+            _ => {
+                if let Some(nulls) = null_treatment(*op)
+                    && (*op == Operator::Eq || never_fails(condition, schema))
+                {
+                    self.add(left, right, nulls);
+                }
+            }
         }
     }
 }
@@ -261,12 +269,20 @@ fn without_keys(condition: Expr, used: &Pairs) -> Option<Expr> {
             }
         }
         Expr::BinaryExpr(b)
-            if b.op == Operator::Eq
-                && used.has(&b.left, &b.right, NullEquality::NullEqualsNothing) =>
+            if null_treatment(b.op).is_some_and(|nulls| used.has(&b.left, &b.right, nulls)) =>
         {
             None
         }
         other => Some(other),
+    }
+}
+
+/// How keys have to treat NULLs to test a condition with `op`, if they can.
+fn null_treatment(op: Operator) -> Option<NullEquality> {
+    match op {
+        Operator::Eq => Some(NullEquality::NullEqualsNothing),
+        Operator::IsNotDistinctFrom => Some(NullEquality::NullEqualsNull),
+        _ => None,
     }
 }
 
@@ -458,7 +474,8 @@ impl Order {
     /// Where to start instead, so that a pair of `joined` with several other parts
     /// is a key: these have to be joined with each other first. This is so if no
     /// part has a key (`next`), or if the pair of an `ON` would be left over, and the
-    /// other parts have keys between them.
+    /// other parts have keys between them. A pair that can fail is rather left over
+    /// than used together with a key that may exclude its rows.
     fn other_start(&self, joined: &Part, next: Option<usize>) -> Option<usize> {
         let mut groups = None;
         for pair in &self.pairs {
@@ -479,6 +496,10 @@ impl Order {
                 {
                     continue;
                 }
+                let mut parts = others.iter().chain([&first]);
+                if pair.can_fail && parts.any(|&at| self.is_excluded(joined, at, left)) {
+                    continue;
+                }
                 let groups = groups.get_or_insert_with(|| self.groups(joined));
                 if others.iter().all(|&at| groups.get(at) == groups.get(first)) {
                     return Some(next);
@@ -486,6 +507,17 @@ impl Order {
             }
         }
         None
+    }
+
+    /// Whether `joined` has a key that can't fail for the part `at` of the rest, from
+    /// other inputs than `left`.
+    fn is_excluded(&self, joined: &Part, at: usize, left: &BTreeSet<usize>) -> bool {
+        self.rest.get(at).is_some_and(|part| {
+            self.keys(joined, part).any(|(pair, swapped)| {
+                let key = if swapped { &pair.right } else { &pair.left };
+                !pair.can_fail && key.1.is_disjoint(left)
+            })
+        })
     }
 
     /// Whether a pair reads the part `at` of the rest and another part.
@@ -855,7 +887,18 @@ mod tests {
             "q, m, p, y, z where y.id = z.id and m.id = coalesce(y.s::int, z.x) \
              and y.k >= p.lo and y.k <= q.hi"
                 .to_string(),
+            // A NULL-safe key is one, also in the `WHERE`.
+            "(select k - 3 as k, id from y where id in (2, 4)) e, y cross join z cross join m \
+             where e.id is not distinct from y.id and e.k = coalesce(y.s::int, z.x) + 1 \
+             and y.id = z.id and m.id = 1"
+                .to_string(),
+            // Unless it can fail: then it stays in the filter.
+            "m, y join d on d.id = y.id where m.id is not distinct from y.s::int".to_string(),
             // The key is left over for a filter.
+            "m join (y join z on y.id = z.id \
+             join (select * from (values (2, 1), (4, 2)) e(id, m)) e on e.id = y.id) \
+             on m.id = coalesce(y.s::int, z.x) where e.m = m.id"
+                .to_string(),
             "m join y on m.x = y.k - 4 or y.k = 6 join z on z.id = y.id \
              where y.k >= 3 and y.k < 9 and m.id = coalesce(y.s::int, z.x)"
                 .to_string(),
@@ -1014,6 +1057,34 @@ mod tests {
                 vec![
                     "Inner Join: a.x = c.x, b.x = c.id",
                     "Inner Join: CAST(snowmock_divide(Int64(6), a.id, Int64(7), Int64(6)) AS Decimal128(26, 6)) = CAST(b.id AS Decimal128(26, 6))",
+                ],
+            ),
+            // Another key of `a` alone matches more too.
+            (
+                "select 1 from a join (b join c on b.id = c.id) on a.x = b.x and a.id = b.id / c.x",
+                vec![
+                    "Inner Join: b.x = a.x, snowmock_divide(b.id, c.x, Int64(38), Int64(6)) = CAST(a.id AS Decimal128(38, 6))",
+                    "Inner Join: b.id = c.id",
+                ],
+            ),
+            // A key of another table doesn't change that if it can fail itself, or if
+            // the one over two can't.
+            (
+                "select 1 from a o join a on o.id = a.id join (b join c on b.id = c.id) \
+                 on o.x = 6 / b.x and a.id = b.id / c.x",
+                vec![
+                    "Inner Join: CAST(snowmock_divide(Int64(6), b.x, Int64(7), Int64(6)) AS Decimal128(26, 6)) = CAST(o.x AS Decimal128(26, 6)), snowmock_divide(b.id, c.x, Int64(38), Int64(6)) = CAST(a.id AS Decimal128(38, 6))",
+                    "Inner Join: b.id = c.id",
+                    "Inner Join: o.id = a.id",
+                ],
+            ),
+            (
+                "select 1 from a o join a on o.id = a.id join (b join c on b.id = c.id) \
+                 on o.x = b.x and a.id = b.id + c.x",
+                vec![
+                    "Inner Join: b.x = o.x, snowmock_add(b.id, c.x, Int64(38), Int64(0)) = CAST(a.id AS Decimal128(38, 0))",
+                    "Inner Join: b.id = c.id",
+                    "Inner Join: o.id = a.id",
                 ],
             ),
             // Before a key that can fail only what a condition that can't compares, and

@@ -40,14 +40,14 @@ The engine takes a tree of inner, comma and cross joins apart and joins the inpu
 
 Which rows a key reads depends on the order, so it matters when a key can fail, as `a.id = COALESCE(b.s::INT, c.x)` can (`guard.rs` decides that, see [casts](casts.md)). Within one tree the order is free, and the rule takes the next input like this:
 
-1. The first one with a key that can't fail. In `FROM d, b JOIN c ON b.id = c.id JOIN a ON a.id = COALESCE(b.s::INT, c.x) WHERE d.id = b.id` that is `d` before `a`, so the conversion reads only rows of `b` that `d` has too. An input that other pairs also connect to the one waiting for its key isn't taken: alone, its key could match far more rows.
+1. The first one with a key that can't fail (an `=`, or an `IS NOT DISTINCT FROM`). In `FROM d, b JOIN c ON b.id = c.id JOIN a ON a.id = COALESCE(b.s::INT, c.x) WHERE d.id = b.id` that is `d` before `a`, so the conversion reads only rows of `b` that `d` has too. An input that other pairs also connect to the one waiting for its key isn't taken: alone, its key could match far more rows.
 2. One that has no `=` at all but is compared by a condition that can't fail, such as `b.day >= p.lo`, if it is written before the input whose key can fail.
 3. The input whose key can fail, still as a hash join. As a filter above a cross join the key would read every combination.
 4. The next one as written, as a cross join.
 
 Snowflake returned the rows for each of the forms recorded (2026-12-24): `d` or `p` before a comma, `d` joined before or after the chain, and a key over one table or two.
 
-When no key can fail, the order is the engine's, except where that loses a condition. The engine has fixes for the lost and mixed conditions after version 56 ([datafusion#27066](https://github.com/apache/datafusion/pull/27066), [datafusion#27222](https://github.com/apache/datafusion/pull/27222)). With them it still joins `a` with every row of `c` in the first example, and takes no care of keys that can fail.
+When no key can fail, the order is the engine's, except where that loses a condition, and that an `IS NOT DISTINCT FROM` in the `WHERE` counts as a key too. The engine has fixes for the lost and mixed conditions after version 56 ([datafusion#27066](https://github.com/apache/datafusion/pull/27066), [datafusion#27222](https://github.com/apache/datafusion/pull/27222)). With them it still joins `a` with every row of `c` in the first example, and takes no care of keys that can fail.
 
 ## Differences
 
@@ -57,7 +57,7 @@ When no key can fail, the order is the engine's, except where that loses a condi
   - when `d` is in a subquery: `… WHERE b.id IN (SELECT id FROM d)`;
   - `b JOIN e ON e.id = b.s::INT` with an empty `e`, when the engine reads `b` first, which it does when it expects `e` to be the larger side;
   - when the excluding table has no `=` and is written after `a`: `FROM b JOIN c … JOIN a ON a.id = COALESCE(b.s::INT, c.x), p WHERE b.day >= p.lo` (not recorded);
-  - in some statements where the excluding condition is `d.id IS NOT DISTINCT FROM b.id` in the `WHERE` (not recorded);
+  - when the excluding condition compares `b` with `a` itself by `<` or `>`: `FROM a, b JOIN c … WHERE a.id = COALESCE(b.s::INT, c.x) AND b.day >= a.day` (not recorded). Both belong to the join with `a`, and testing the comparison first would pair every row of `a` with every row of `b`. Versions up to v0.14.8 did that when `a` was written first;
   - for a condition with `<` or `>` over several tables, since the engine copies it to other joins through equal keys (not recorded).
 - **Keys that can't fail come first even when they match many rows.** snowmock doesn't know how many. With 300,000 rows in `f` and 2,000 in the other tables, `f JOIN a ON a.id = f.s::INT JOIN z ON z.flag = f.flag WHERE a.x < 2` takes 0.7 s, against 0.02 s with `a` joined first. Comparing with a table before the conversion costs in the same way.
 - **Versions up to v0.14.8** returned too many rows for an inner join whose `ON` compares with a value over several joined tables, and wrong rows for some statements with both `=` and `IS NOT DISTINCT FROM` in their joins (#361).
