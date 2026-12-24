@@ -29,17 +29,6 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | Not supported | Not supported, or not checked yet (L0) |
 ";
 
-/// States in the order the summary lists them.
-const STATES: [&str; 7] = [
-    "Verified",
-    "Emulated",
-    "Stored only",
-    "Works",
-    "Partly works",
-    "Wrong results",
-    "Not supported",
-];
-
 fn state(entry: &Entry) -> &'static str {
     match (entry.level, entry.measured) {
         (Level::L3, _) => "Verified",
@@ -52,12 +41,19 @@ fn state(entry: &Entry) -> &'static str {
     }
 }
 
-/// The entry's name; hand-written entries have only an id (`sql.create_table`).
+/// The entry's name, without the backticks some names in Snowflake's index have.
+/// Hand-written entries have only an id (`sql.create_table`, `fn.current_user`).
 fn name(entry: &Entry) -> String {
-    entry.name.clone().unwrap_or_else(|| {
-        let id = entry.id.split_once('.').map_or(&*entry.id, |(_, id)| id);
-        id.replace('_', " ").to_uppercase()
-    })
+    if let Some(name) = &entry.name {
+        return name.replace('`', "");
+    }
+    let id = entry.id.split_once('.').map_or(&*entry.id, |(_, id)| id);
+    let id = id.to_uppercase();
+    if entry.kind == Kind::Command {
+        id.replace('_', " ")
+    } else {
+        id
+    }
 }
 
 fn section(lines: &mut Vec<String>, title: &str, kind: Kind, entries: &[Entry]) {
@@ -68,15 +64,9 @@ fn section(lines: &mut Vec<String>, title: &str, kind: Kind, entries: &[Entry]) 
         .collect();
     rows.sort_by(|a, b| (&a.0, &a.1.id).cmp(&(&b.0, &b.1.id)));
 
+    // No totals here: two pull requests that change the same total merge without
+    // a conflict and leave it wrong. `registry stats` prints them.
     lines.push(format!("## {title}\n"));
-    lines.push("| State | Count |\n| --- | ---: |".into());
-    for wanted in STATES {
-        let count = rows.iter().filter(|(_, e)| state(e) == wanted).count();
-        if count > 0 {
-            lines.push(format!("| {wanted} | {count} |"));
-        }
-    }
-    lines.push(format!("| Total | {} |\n", rows.len()));
     lines.push("| Name | State |\n| --- | --- |".into());
     for (name, entry) in rows {
         // A pipe would end the table cell, even inside a code span.
@@ -121,6 +111,8 @@ mod tests {
             "
 - { id: 'fn.b', kind: function, name: 'B', docs: 'https://docs.snowflake.com/b', level: L0, crate: null, measured: differs }
 - { id: 'fn.a', kind: function, name: 'A | A2', docs: 'https://docs.snowflake.com/a', level: L0, crate: null }
+- { id: 'fn.cast', kind: function, name: 'CAST , `::`', docs: 'https://docs.snowflake.com/c', level: L1, crate: x }
+- { id: fn.current_user, kind: function, docs: 'https://docs.snowflake.com/cu', level: L2, crate: x }
 - { id: sql.create_table, kind: command, docs: 'https://docs.snowflake.com/ct', level: L2, crate: x }
 ",
         )
@@ -135,7 +127,8 @@ mod tests {
         let a = row("| [`A \\| A2`](https://docs.snowflake.com/a) | Not supported |");
         let b = row("| [`B`](https://docs.snowflake.com/b) | Wrong results |");
         assert!(a < b);
-        row("| Total | 2 |");
+        row("| [`CAST , ::`](https://docs.snowflake.com/c) | Stored only |");
+        row("| [`CURRENT_USER`](https://docs.snowflake.com/cu) | Emulated |");
     }
 
     #[test]

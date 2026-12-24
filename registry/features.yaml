@@ -293,7 +293,7 @@
 - { id: 'fn.automatic_clustering_history', kind: function, name: 'AUTOMATIC_CLUSTERING_HISTORY', docs: 'https://docs.snowflake.com/en/sql-reference/functions/automatic_clustering_history', level: L0, crate: null }
 - { id: 'fn.available_listing_refresh_history', kind: function, name: 'AVAILABLE_LISTING_REFRESH_HISTORY', docs: 'https://docs.snowflake.com/en/sql-reference/functions/available_listing_refresh_history', level: L0, crate: null }
 - { id: 'fn.available_listings', kind: function, name: 'AVAILABLE_LISTINGS', docs: 'https://docs.snowflake.com/en/sql-reference/functions/available_listings', level: L0, crate: null }
-- { id: 'fn.avg', kind: function, name: 'AVG', docs: 'https://docs.snowflake.com/en/sql-reference/functions/avg', level: L0, measured: same, crate: null }
+- { id: 'fn.avg', kind: function, name: 'AVG', docs: 'https://docs.snowflake.com/en/sql-reference/functions/avg', level: L0, measured: differs, crate: null }
 - { id: 'fn.base64_decode_binary', kind: function, name: 'BASE64_DECODE_BINARY', docs: 'https://docs.snowflake.com/en/sql-reference/functions/base64_decode_binary', level: L0, crate: null }
 - { id: 'fn.base64_decode_string', kind: function, name: 'BASE64_DECODE_STRING', docs: 'https://docs.snowflake.com/en/sql-reference/functions/base64_decode_string', level: L0, crate: null }
 - { id: 'fn.base64_encode', kind: function, name: 'BASE64_ENCODE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/base64_encode', level: L0, crate: null }
@@ -1058,7 +1058,7 @@
 - { id: 'fn.replication_usage_history', kind: function, name: 'REPLICATION_USAGE_HISTORY', docs: 'https://docs.snowflake.com/en/sql-reference/functions/replication_usage_history', level: L0, crate: null }
 - { id: 'fn.rest_event_history', kind: function, name: 'REST_EVENT_HISTORY', docs: 'https://docs.snowflake.com/en/sql-reference/functions/rest_event_history', level: L0, crate: null }
 - { id: 'fn.result_scan', kind: function, name: 'RESULT_SCAN', docs: 'https://docs.snowflake.com/en/sql-reference/functions/result_scan', level: L0, crate: null }
-- { id: 'fn.reverse', kind: function, name: 'REVERSE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/reverse', level: L0, measured: same, crate: null }
+- { id: 'fn.reverse', kind: function, name: 'REVERSE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/reverse', level: L0, measured: differs, crate: null }
 - { id: 'fn.right', kind: function, name: 'RIGHT', docs: 'https://docs.snowflake.com/en/sql-reference/functions/right', level: L2, crate: snowmock-exec, internals_note: docs/internals/casts.md }
 - { id: 'fn.rlike', kind: function, name: '[ NOT ] RLIKE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/rlike', level: L0, crate: null }
 - { id: 'fn.round', kind: function, name: 'ROUND', docs: 'https://docs.snowflake.com/en/sql-reference/functions/round', level: L2, crate: snowmock-exec, internals_note: docs/internals/casts.md }
@@ -1172,7 +1172,7 @@
 - { id: 'fn.strtok_split_to_table', kind: function, name: 'STRTOK_SPLIT_TO_TABLE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/strtok_split_to_table', level: L0, crate: null }
 - { id: 'fn.strtok_to_array', kind: function, name: 'STRTOK_TO_ARRAY', docs: 'https://docs.snowflake.com/en/sql-reference/functions/strtok_to_array', level: L0, crate: null }
 - { id: 'fn.substr', kind: function, name: 'SUBSTR , SUBSTRING', docs: 'https://docs.snowflake.com/en/sql-reference/functions/substr', level: L2, crate: snowmock-exec, internals_note: docs/internals/casts.md }
-- { id: 'fn.sum', kind: function, name: 'SUM', docs: 'https://docs.snowflake.com/en/sql-reference/functions/sum', level: L0, measured: same, crate: null }
+- { id: 'fn.sum', kind: function, name: 'SUM', docs: 'https://docs.snowflake.com/en/sql-reference/functions/sum', level: L0, measured: differs, crate: null }
 - { id: 'fn.sys_context', kind: function, name: 'SYS_CONTEXT', docs: 'https://docs.snowflake.com/en/sql-reference/functions/sys_context', level: L0, crate: null }
 - { id: 'fn.sys_context_snowflake_application', kind: function, name: 'SYS_CONTEXT (SNOWFLAKE$APPLICATION namespace)', docs: 'https://docs.snowflake.com/en/sql-reference/functions/sys_context_snowflake_application', level: L0, crate: null }
 - { id: 'fn.sys_context_snowflake_current', kind: function, name: 'SYS_CONTEXT (SNOWFLAKE$CURRENT namespace)', docs: 'https://docs.snowflake.com/en/sql-reference/functions/sys_context_snowflake_current', level: L0, crate: null }

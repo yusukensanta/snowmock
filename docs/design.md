@@ -57,7 +57,7 @@ Two parts of the first plan have changed:
 ### How a query runs
 
 1. `server` decodes the driver's request, and `service` finds the session.
-2. `sql` parses the statement and gives every name its full, canonical form.
+2. `sql` parses the statement and puts names in canonical form, and `service` resolves them against the session.
 3. Statements about metadata, such as `CREATE` and `SHOW`, are answered by `service` from `catalog`.
 4. For a query, `service` hands `exec` the current version of each table: its list of partitions and their statistics.
 5. `exec` plans the query with DataFusion, skips partitions whose statistics can't match, and reads the rest through `storage`.
@@ -92,11 +92,11 @@ Many functions come from DataFusion and run although nobody has raised their lev
 - `partial`: some calls agreed and others fail in snowmock.
 - `differs`: at least one call returns something else than Snowflake. This is a bug.
 
-A few calls per function don't prove that it is right, so `measured` doesn't raise a level.
+A few calls per function don't prove that it is right, so `measured` doesn't raise a level. Known wrong results in functions at L2 are tracked as issues.
 
 ## Milestones
 
-The state was checked on 2026-12-24 with version 0.14.10. ✅ is done, 🟡 is partly done and ⬜ is not started.
+The state was checked on 2026-12-24 with version 0.14.10. ✅ is done, 🟡 is partly done and ⬜ is missing. Objects that are only stored count as partly done.
 
 ### M0 Foundations 🟡
 
@@ -104,12 +104,16 @@ The state was checked on 2026-12-24 with version 0.14.10. ✅ is done, 🟡 is p
 - ✅ Coverage page ([coverage.md](coverage.md))
 - ⬜ Remaining repository settings (#13)
 
+Done when v0.1.0 is published and the coverage page is live. Both are met.
+
 ### M1 Protocol and catalog 🟡
 
 - ✅ Login, sessions, queries and binds for the Node.js and Python drivers
 - ✅ Databases, schemas and tables with `SHOW` and `DESCRIBE`
 - ✅ Storing the definitions of most other object types
 - ⬜ Recorded driver traffic to test against (#15, #36)
+
+Done when the Node.js suite passes and 50% of commands are at L1 or higher. Both are met (513 of 799 commands).
 
 ### M2 Storage and execution (#21) 🟡
 
@@ -124,7 +128,7 @@ Done when a query profile shows pruned partitions.
 ### M3 SQL breadth (#22) 🟡
 
 - ✅ Identifiers, `::`, `IFF`, `QUALIFY`, conditional functions, number types and arithmetic
-- 🟡 Functions: many string, numeric and window functions work, and 18 of those compared return wrong results
+- 🟡 Functions: many string, numeric and window functions work, and some return wrong results (#384)
 - 🟡 Snowflake's error codes
 - ⬜ `DATEADD`, `DATEDIFF`, `TO_NUMBER`, `LISTAGG` and many other common functions
 - ⬜ Format strings in `TO_CHAR`, `TO_DATE` and `TO_TIMESTAMP` (#355)
@@ -135,7 +139,7 @@ Done when a query profile shows pruned partitions.
 
 Done when 60% of the core conformance cases pass.
 
-### M4 Versions and transactions (#23) ⬜
+### M4 Versions and transactions (#23) 🟡
 
 - ⬜ `UPDATE`, `DELETE`, `MERGE` and `TRUNCATE`
 - ⬜ Time Travel, retention, `UNDROP TABLE`, `CLONE`
@@ -154,7 +158,7 @@ Done when the storage model tests and the Python and Go suites pass.
 
 Done when all Terraform samples apply and the next plan shows no changes.
 
-### M6 Compute and scheduler (#25) ⬜
+### M6 Compute and scheduler (#25) 🟡
 
 - 🟡 Warehouses, tasks, dynamic tables, alerts and pipes are stored, and don't run
 - ⬜ Warehouse states, queues, clusters and credits
@@ -162,10 +166,11 @@ Done when all Terraform samples apply and the next plan shows no changes.
 
 Done when the scheduler tests pass on the virtual clock.
 
-### M7 Monitoring (#26) ⬜
+### M7 Monitoring (#26) 🟡
 
 - ⬜ Event log, `INFORMATION_SCHEMA`, `ACCOUNT_USAGE`
-- ⬜ Resource monitors, event tables, notifications, traces, metrics and dashboards
+- 🟡 Resource monitors, event tables and notification integrations are stored, and have no effect
+- ⬜ Traces, metrics and dashboards
 
 Done when the bundled Grafana dashboards work unchanged.
 
@@ -179,7 +184,7 @@ Done when the criteria below are met.
 
 Milestones describe areas, not a strict order. Decided on 2026-12-24:
 
-1. **Wrong answers:** everything marked `differs` in the registry, clauses that are ignored (#354), and format strings (#355).
+1. **Wrong answers:** functions marked `differs` in the registry (#384), clauses that are ignored (#354), format strings (#355), and every other open issue about a silently wrong result (#301, #317, #336, #345, #346, #351, #362).
 2. **Basic SQL:** `UPDATE`, `DELETE`, `MERGE`, `TRUNCATE`; views and `CREATE TABLE … AS`; common functions, starting with `DATEADD` and `DATEDIFF`.
 3. **The rest of M2,** then `VARIANT` and `FLATTEN`, then transactions and Time Travel.
 4. **M5 to M8.**
@@ -190,7 +195,7 @@ Rare query shapes are filed. They are fixed early only when they stop the server
 
 The original criteria were lost. These are derived from the milestones and still need the maintainer's agreement:
 
-1. Every milestone's "done when" line holds.
+1. The "done when" lines of M0 to M7 hold.
 2. The Python, Node.js and Go drivers, the Snowflake CLI, Terraform and a dbt project pass their suites in CI.
-3. No function in the registry is marked `differs`, and no unsupported clause is silently ignored.
+3. No silently wrong result is known: no open issue describes one, and no function in the registry is marked `differs`.
 4. At least 60% of the core conformance cases pass, and each failing case is explained in [compatibility.md](compatibility.md).

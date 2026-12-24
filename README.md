@@ -196,7 +196,7 @@ The [design document](docs/design.md) describes the goals, the crates and the st
 
 Next come fixes for wrong results and wider SQL support, then Time Travel and transactions, access control, warehouses and scheduling, and monitoring. The [design document](docs/design.md#milestones) has the details. Until 1.0, any release may change behaviour.
 
-[`registry/features.yaml`](registry/features.yaml) tracks each Snowflake command and function with a level, from L0 (not supported) to L3 (verified against Snowflake). Nothing has reached L3 yet.
+[`registry/features.yaml`](registry/features.yaml) tracks each Snowflake command and function with a level, from L0 (not supported) to L3 (verified against Snowflake). Nothing has reached L3 yet. Some functions at L0 do run, and the registry records how they compared with Snowflake.
 
 ## Contributing
 
