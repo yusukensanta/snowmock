@@ -1,9 +1,8 @@
 # Crate ranks: a crate may depend only on snowmock crates of LOWER rank.
-# Checked by `cargo xtask check-layers`; see the Repository tab of the design doc.
+# Checked by `cargo xtask check-layers`; see docs/design.md.
 [ranks]
 snowmock-core = 0
 snowmock-catalog = 1
-snowmock-functions = 1
 snowmock-protocol = 1
 snowmock-storage = 2
 snowmock-sql = 2

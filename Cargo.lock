@@ -3058,10 +3058,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "snowmock-functions"
-version = "0.14.10"
-
-[[package]]
 name = "snowmock-governance"
 version = "0.14.10"
 
