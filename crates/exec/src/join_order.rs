@@ -13,17 +13,20 @@
 //!   both `=` and `IS NOT DISTINCT FROM` in one tree, either could
 //!   be evaluated as the other.
 //!
-//! [`OrderJoins`] takes the rule's place. Its order is the same, but each pair keeps
-//! its own treatment of NULLs, and two kinds of join stay as written, as one input of
-//! the tree around them:
+//! [`OrderJoins`] takes the rule's place. Each pair keeps its own treatment of NULLs,
+//! and one that no join could use is tested in a filter above the tree. The order is
+//! the engine's, the first of the inputs left that has a key, with two exceptions:
 //!
-//! - One with a key that reads several tables and can fail (`guard.rs`), such as
-//!   `a.id = COALESCE(c.s::INT, m.x)`. In another order the key could read rows that
-//!   the join of `c` and `m` excludes. This follows from the join alone, so it holds
-//!   in every pass of the optimizer. A key over one table gets no such care: it is
-//!   read before that table is joined, also on rows that a join excludes.
-//! - One with a pair that the new order can't use, unless only the new order does
-//!   without a cross join. Then the pair becomes a filter above the tree.
+//! - A key that can fail (`guard.rs`), such as `a.id = COALESCE(c.s::INT, m.x)`, comes
+//!   after those that can't: they may exclude the rows on which it fails. It is still
+//!   used as a key, since a filter above a cross join would test every combination.
+//!   See [`Order::next`].
+//! - When a pair needs several inputs on one side, the join can start from these. See
+//!   [`Order::other_start`].
+//!
+//! Only the tree itself is reordered. Whatever ends it (an outer join, a `WITH`, a
+//! subquery) is one input, and a key that can fail is used before a join above that
+//! excludes its rows.
 //!
 //! The engine's `extract_equijoin_predicate` has the second fault too: it makes a
 //! key of an `=` in a join whose other keys take NULLs as equal. [`ExtractKeys`]
@@ -33,16 +36,17 @@
 //! (<https://github.com/apache/datafusion/pull/27066>,
 //! <https://github.com/apache/datafusion/pull/27222>). When they are released,
 //! [`ExtractKeys`] can go. [`OrderJoins`] can't without a loss: the engine then still
-//! joins `a` with every row of `c` and tests the pair at the end, also when the pair
-//! can fail on a row that the join of `c` and `m` excludes.
+//! joins `a` with every row of `c` and tests the pair at the end, and it takes no care
+//! of keys that can fail.
 
+use std::collections::BTreeSet;
+use std::mem;
 use std::sync::Arc;
-use std::{mem, ptr};
 
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
-use datafusion::common::{DFSchema, DFSchemaRef, NullEquality};
+use datafusion::common::{DFSchema, NullEquality};
 use datafusion::error::Result;
-use datafusion::logical_expr::utils::{conjunction, find_valid_equijoin_key_pair};
+use datafusion::logical_expr::utils::{conjunction, split_conjunction, split_conjunction_owned};
 use datafusion::logical_expr::{
     BinaryExpr, Expr, Filter, Join, JoinConstraint, JoinType, LogicalPlan, Operator, Projection,
     binary_expr, build_join_schema,
@@ -136,14 +140,54 @@ fn order_tree(plan: &LogicalPlan) -> Result<Option<LogicalPlan>> {
         LogicalPlan::Filter(filter) => (filter.input.as_ref(), Some(&filter.predicate)),
         top => (top, None),
     };
-    let Some(order) = Order::of(top, condition)? else {
+    let (mut joins, mut inputs) = (Vec::new(), Vec::new());
+    take_apart(top, &mut joins, &mut inputs);
+    if joins.is_empty() {
         return Ok(None);
-    };
-    let mut inputs: Vec<_> = order.inputs.iter().map(|&input| input.clone()).collect();
-    for input in &mut inputs {
-        *input = order_joins(mem::take(input))?.data;
     }
-    order.join(inputs, condition, plan.schema()).map(Some)
+    let mut keys = Pairs::default();
+    for join in &joins {
+        for (left, right) in &join.on {
+            keys.add(left, right, join.null_equality);
+        }
+    }
+    let of_joins = keys.0.len();
+    if let Some(condition) = condition {
+        keys.add_from(condition);
+    }
+    // The conditions of a join below come first, as written.
+    let filters = joins.iter().rev().filter_map(|join| join.filter.as_ref());
+    let order = Order::new(
+        &keys,
+        of_joins,
+        filters.chain(condition),
+        &inputs,
+        top.schema(),
+    )?;
+    let (mut joined, used) = order.join()?;
+    if *top.schema() != *joined.schema() {
+        let schema = Arc::clone(top.schema());
+        joined = LogicalPlan::Projection(Projection::new_from_schema(Arc::new(joined), schema));
+    }
+
+    let mut filters = Vec::new();
+    for join in joins.iter().rev() {
+        let nulls = join.null_equality;
+        let unused = join.on.iter().filter(|(l, r)| !used.has(l, r, nulls));
+        filters.extend(unused.map(|(l, r)| equal(l.clone(), r.clone(), nulls)));
+        filters.extend(
+            join.filter
+                .iter()
+                .cloned()
+                .flat_map(split_conjunction_owned),
+        );
+    }
+    let condition = condition.and_then(|c| without_keys(c.clone(), &used));
+    filters.extend(condition.into_iter().flat_map(split_conjunction_owned));
+    if let Some(filter) = conjunction(filters) {
+        joined = LogicalPlan::Filter(Filter::try_new(filter, Arc::new(joined))?);
+    }
+    Ok(Some(joined))
 }
 
 /// Whether `plan` or a subquery in it has a join.
@@ -202,17 +246,6 @@ impl Pairs {
             _ => {}
         }
     }
-
-    /// The pairs with one side in `left` and the other in `right`, in that order.
-    fn between(&self, left: &DFSchema, right: &DFSchema) -> Result<Self> {
-        let mut between = Self::default();
-        for (l, r, nulls) in &self.0 {
-            if let Some((l, r)) = find_valid_equijoin_key_pair(l, r, left, right)? {
-                between.0.push((l, r, *nulls));
-            }
-        }
-        Ok(between)
-    }
 }
 
 /// What is left of `condition` where the pairs `used` hold. `None` if it is true.
@@ -246,202 +279,285 @@ fn equal(left: Expr, right: Expr, nulls: NullEquality) -> Expr {
     binary_expr(left, op, right)
 }
 
-/// An order for the inputs of a tree of inner joins.
-struct Order<'a> {
-    inputs: Vec<&'a LogicalPlan>,
-    /// How each input but the first is joined with those before it.
-    steps: Vec<Step>,
-    /// The pairs that the steps test.
-    used: Pairs,
-    /// The conditions of the joins that the steps don't test.
-    filters: Vec<Expr>,
-}
-
-struct Step {
-    on: Vec<(Expr, Expr)>,
+/// A pair of keys and the inputs that each side reads.
+struct Pair {
+    left: (Expr, BTreeSet<usize>),
+    right: (Expr, BTreeSet<usize>),
     nulls: NullEquality,
-    filter: Option<Expr>,
-    schema: DFSchemaRef,
+    can_fail: bool,
+    /// Whether it is from an `ON`, not only from the `WHERE`.
+    of_join: bool,
 }
 
-impl<'a> Order<'a> {
-    /// The order for the tree `top` under the filter `condition`. `None` if `top`
-    /// isn't an inner join or has to stay as written.
-    fn of(top: &'a LogicalPlan, condition: Option<&Expr>) -> Result<Option<Self>> {
-        let mut as_written = Vec::new();
-        loop {
-            let (mut joins, mut inputs) = (Vec::new(), Vec::new());
-            take_apart(top, &as_written, &mut joins, &mut inputs);
-            if joins.is_empty() {
-                return Ok(None);
-            }
-            let mut pairs = Pairs::default();
-            for join in &joins {
-                for (left, right) in &join.on {
-                    pairs.add(left, right, join.null_equality);
-                }
-            }
-            if let Some(condition) = condition {
-                pairs.add_from(condition);
-            }
-            let mut order = Self::with(&pairs, inputs)?;
-            let before = as_written.len();
-            for &join in &joins {
-                let nulls = join.null_equality;
-                let has_all = join.on.iter().all(|(l, r)| order.used.has(l, r, nulls));
-                if !has_all && (order.has_cross_join() || !crosses(join, &as_written, &pairs)?) {
-                    as_written.push(join);
-                }
-            }
-            if as_written.len() == before {
-                // Those of a join below come first, as written.
-                for join in joins.iter().rev() {
-                    let nulls = join.null_equality;
-                    let unused = join.on.iter().filter(|(l, r)| !order.used.has(l, r, nulls));
-                    let unused = unused.map(|(l, r)| equal(l.clone(), r.clone(), nulls));
-                    order.filters.extend(unused.chain(join.filter.clone()));
-                }
-                return Ok(Some(order));
-            }
-        }
+impl Pair {
+    /// The inputs of one side and of the other, both ways round.
+    fn sides(&self) -> [(&BTreeSet<usize>, &BTreeSet<usize>); 2] {
+        [(&self.left.1, &self.right.1), (&self.right.1, &self.left.1)]
     }
+}
 
-    /// Joins the first of `inputs` with the next that has a pair with those before
-    /// it, or else with the next one, until none is left.
-    fn with(pairs: &Pairs, mut inputs: Vec<&'a LogicalPlan>) -> Result<Self> {
-        let first = inputs.remove(0);
-        let mut schema = Arc::clone(first.schema());
-        let mut order = Self {
-            inputs: vec![first],
-            steps: Vec::with_capacity(inputs.len()),
-            used: Pairs::default(),
-            filters: Vec::new(),
+/// Some inputs, joined.
+struct Part {
+    inputs: BTreeSet<usize>,
+    plan: LogicalPlan,
+}
+
+impl Part {
+    fn is_read(&self, by: &BTreeSet<usize>) -> bool {
+        !self.inputs.is_disjoint(by)
+    }
+}
+
+/// The inputs of a tree of inner joins and what is known about their order.
+struct Order {
+    pairs: Vec<Pair>,
+    /// The inputs that each other condition reads.
+    conditions: Vec<BTreeSet<usize>>,
+    /// What isn't joined yet.
+    rest: Vec<Part>,
+    used: Pairs,
+}
+
+impl Order {
+    /// The first `of_joins` of `keys` are from an `ON`. `schema` has the columns of
+    /// all `inputs`.
+    fn new<'a>(
+        keys: &Pairs,
+        of_joins: usize,
+        conditions: impl Iterator<Item = &'a Expr>,
+        inputs: &[&LogicalPlan],
+        schema: &DFSchema,
+    ) -> Result<Self> {
+        let reads = |expr: &Expr| -> BTreeSet<usize> {
+            let input = |c| inputs.iter().position(|i| i.schema().has_column(c));
+            expr.column_refs().into_iter().filter_map(input).collect()
         };
-        while !inputs.is_empty() {
-            let mut next = (0, Pairs::default());
-            for (at, input) in inputs.iter().enumerate() {
-                let between = pairs.between(&schema, input.schema())?;
-                if !between.0.is_empty() {
-                    next = (at, between);
-                    break;
+        let can_fail = |expr: &Expr| !matches!(expr, Expr::Column(_)) && !never_fails(expr, schema);
+        let pair = |(at, (left, right, nulls)): (usize, &(Expr, Expr, NullEquality))| Pair {
+            left: (left.clone(), reads(left)),
+            right: (right.clone(), reads(right)),
+            nulls: *nulls,
+            can_fail: can_fail(left) || can_fail(right),
+            of_join: at < of_joins,
+        };
+        let pairs: Vec<Pair> = keys.0.iter().enumerate().map(pair).collect();
+        // They matter only beside a key that can fail.
+        let conditions = conditions
+            .filter(|_| pairs.iter().any(|pair| pair.can_fail))
+            .flat_map(split_conjunction)
+            .filter(|c| !can_fail(c))
+            .map(reads)
+            .collect();
+        let mut rest = Vec::with_capacity(inputs.len());
+        for (at, &input) in inputs.iter().enumerate() {
+            rest.push(Part {
+                inputs: BTreeSet::from([at]),
+                plan: order_joins(input.clone())?.data,
+            });
+        }
+        Ok(Self {
+            pairs,
+            conditions,
+            rest,
+            used: Pairs::default(),
+        })
+    }
+
+    /// Joins all inputs. Also returns the pairs that the joins test.
+    fn join(mut self) -> Result<(LogicalPlan, Pairs)> {
+        let mut joined = self.rest.remove(0);
+        let mut turned = false;
+        while !self.rest.is_empty() {
+            let next = self.next(&joined);
+            if !turned && let Some(start) = self.other_start(&joined, next) {
+                let start = self.rest.remove(start);
+                self.rest.push(mem::replace(&mut joined, start));
+                turned = true;
+                continue;
+            }
+            let part = self.rest.remove(next.unwrap_or(0));
+            joined = self.join_with(joined, part)?;
+            turned = false;
+        }
+        Ok((joined.plan, self.used))
+    }
+
+    /// The pairs that are keys of a join of `joined` with `part`.
+    fn keys(&self, joined: &Part, part: &Part) -> impl Iterator<Item = (&Pair, bool)> {
+        let is_key = |(l, r): (&BTreeSet<usize>, &BTreeSet<usize>)| {
+            let some = !l.is_empty() && !r.is_empty();
+            some && l.is_subset(&joined.inputs) && r.is_subset(&part.inputs)
+        };
+        let key = move |pair| Pair::sides(pair).into_iter().position(is_key);
+        self.pairs
+            .iter()
+            .filter_map(move |pair| Some((pair, key(pair)? == 1)))
+    }
+
+    /// The first part with a key. If that key can fail, these come before it:
+    ///
+    /// - a later part whose keys can't, unless a pair leads from it to the first other
+    ///   than by `joined`. That pair would then be missing in the join, which could
+    ///   match far more rows;
+    /// - an earlier part that no pair reads, but a condition that can't fail does, as
+    ///   in `FROM p, b JOIN a ON a.id = b.s::INT WHERE b.day >= p.lo`.
+    fn next(&self, joined: &Part) -> Option<usize> {
+        let mut waiting: Vec<usize> = Vec::new();
+        let mut groups = Vec::new();
+        for (at, part) in self.rest.iter().enumerate() {
+            let mut keys = self.keys(joined, part).peekable();
+            if keys.peek().is_none() {
+                continue;
+            }
+            if keys.any(|(pair, _)| pair.can_fail) {
+                if waiting.is_empty() {
+                    groups = self.groups(joined);
+                }
+                waiting.push(at);
+            } else if waiting.iter().all(|&w| groups.get(w) != groups.get(at)) {
+                return Some(at);
+            }
+        }
+        let first = waiting.first().copied()?;
+        let before = |&at: &usize| !self.has_pair(at) && self.is_compared(joined, at);
+        Some((0..first).find(before).unwrap_or(first))
+    }
+
+    /// Whether a condition that can't fail is ready once `joined` is joined with the
+    /// part `at` of the rest.
+    fn is_compared(&self, joined: &Part, at: usize) -> bool {
+        self.rest.get(at).is_some_and(|part| {
+            let compares = |c: &BTreeSet<usize>| joined.is_read(c) && part.is_read(c);
+            let ready = |c: &BTreeSet<usize>| {
+                c.iter()
+                    .all(|input| joined.inputs.contains(input) || part.inputs.contains(input))
+            };
+            self.conditions.iter().any(|c| compares(c) && ready(c))
+        })
+    }
+
+    /// For each part of the rest the first one that pairs lead to without `joined`.
+    fn groups(&self, joined: &Part) -> Vec<usize> {
+        let mut groups: Vec<usize> = (0..self.rest.len()).collect();
+        for pair in &self.pairs {
+            if joined.is_read(&pair.left.1) || joined.is_read(&pair.right.1) {
+                continue;
+            }
+            let parts = self.rest.iter().zip(&groups);
+            let read = parts.filter(|(p, _)| p.is_read(&pair.left.1) || p.is_read(&pair.right.1));
+            let read: BTreeSet<usize> = read.map(|(_, &group)| group).collect();
+            if let Some(&first) = read.first() {
+                for group in groups.iter_mut().filter(|group| read.contains(group)) {
+                    *group = first;
                 }
             }
-            let (at, between) = next;
-            let input = inputs.remove(at);
-            for (left, right, nulls) in &between.0 {
-                order.used.add(left, right, *nulls);
-            }
-            // A join has one treatment of NULLs for all its keys.
-            let (mut on, null_safe): (Vec<_>, Vec<_>) = between
-                .0
-                .into_iter()
-                .partition(|(_, _, nulls)| *nulls == NullEquality::NullEqualsNothing);
-            let mut nulls = NullEquality::NullEqualsNothing;
-            let mut filter = None;
-            if on.is_empty() && !null_safe.is_empty() {
-                nulls = NullEquality::NullEqualsNull;
-                on = null_safe;
-            } else {
-                filter = conjunction(null_safe.into_iter().map(|(l, r, n)| equal(l, r, n)));
-            }
-            let joined = build_join_schema(&schema, input.schema(), &JoinType::Inner)?;
-            schema = Arc::new(joined);
-            order.inputs.push(input);
-            order.steps.push(Step {
-                on: on.into_iter().map(|(l, r, _)| (l, r)).collect(),
-                nulls,
-                filter,
-                schema: Arc::clone(&schema),
-            });
         }
-        Ok(order)
+        groups
     }
 
-    /// Whether a step pairs every row with every row.
-    fn has_cross_join(&self) -> bool {
-        self.steps.iter().any(|step| step.on.is_empty())
+    /// Where to start instead, so that a pair of `joined` with several other parts
+    /// is a key: these have to be joined with each other first. This is so if no
+    /// part has a key (`next`), or if the pair of an `ON` would be left over, and the
+    /// other parts have keys between them.
+    fn other_start(&self, joined: &Part, next: Option<usize>) -> Option<usize> {
+        let mut groups = None;
+        for pair in &self.pairs {
+            for (left, right) in pair.sides() {
+                if left.is_empty() || !left.is_subset(&joined.inputs) || joined.is_read(right) {
+                    continue;
+                }
+                let parts = self.rest.iter().enumerate();
+                let mut parts = parts
+                    .filter(|(_, part)| part.is_read(right))
+                    .map(|(at, _)| at);
+                let Some(first) = parts.next() else { continue };
+                let Some(next) = next else {
+                    return Some(first);
+                };
+                let others: Vec<usize> = parts.collect();
+                if !pair.of_join || others.is_empty() || !(first == next || others.contains(&next))
+                {
+                    continue;
+                }
+                let groups = groups.get_or_insert_with(|| self.groups(joined));
+                if others.iter().all(|&at| groups.get(at) == groups.get(first)) {
+                    return Some(next);
+                }
+            }
+        }
+        None
     }
 
-    /// The tree of `inputs`, which are this order's, under the filter `condition`.
-    fn join(
-        self,
-        inputs: Vec<LogicalPlan>,
-        condition: Option<&Expr>,
-        schema: &DFSchemaRef,
-    ) -> Result<LogicalPlan> {
-        let mut inputs = inputs.into_iter();
-        let mut joined = inputs.next().unwrap_or_default();
-        for (step, input) in self.steps.into_iter().zip(inputs) {
-            let join = LogicalPlan::Join(Join {
-                left: Arc::new(joined),
-                right: Arc::new(input),
-                on: step.on,
-                filter: step.filter,
-                join_type: JoinType::Inner,
-                join_constraint: JoinConstraint::On,
-                schema: step.schema,
-                null_equality: step.nulls,
-                null_aware: false,
-                null_aware_value_keys: 0,
-            });
+    /// Whether a pair reads the part `at` of the rest and another part.
+    fn has_pair(&self, at: usize) -> bool {
+        self.rest.get(at).is_some_and(|part| {
+            let mut pairs = self.pairs.iter();
+            pairs.any(|pair| {
+                let mut inputs = pair.left.1.union(&pair.right.1);
+                (part.is_read(&pair.left.1) || part.is_read(&pair.right.1))
+                    && inputs.any(|input| !part.inputs.contains(input))
+            })
+        })
+    }
+
+    fn join_with(&mut self, joined: Part, part: Part) -> Result<Part> {
+        let (mut on, mut null_safe) = (Vec::new(), Vec::new());
+        let mut used = Vec::new();
+        for (pair, swapped) in self.keys(&joined, &part) {
+            let (mut left, mut right) = (pair.left.0.clone(), pair.right.0.clone());
+            used.push((left.clone(), right.clone(), pair.nulls));
+            if swapped {
+                mem::swap(&mut left, &mut right);
+            }
+            match pair.nulls {
+                NullEquality::NullEqualsNothing => on.push((left, right)),
+                NullEquality::NullEqualsNull => null_safe.push((left, right)),
+            }
+        }
+        self.used.0.extend(used);
+        // A join has one treatment of NULLs for all its keys.
+        let mut null_equality = NullEquality::NullEqualsNothing;
+        let mut filter = None;
+        if on.is_empty() && !null_safe.is_empty() {
+            null_equality = NullEquality::NullEqualsNull;
+            on = null_safe;
+        } else {
+            let null_safe = null_safe.into_iter();
+            filter = conjunction(null_safe.map(|(l, r)| equal(l, r, NullEquality::NullEqualsNull)));
+        }
+        let schema = build_join_schema(joined.plan.schema(), part.plan.schema(), &JoinType::Inner)?;
+        let join = LogicalPlan::Join(Join {
+            left: Arc::new(joined.plan),
+            right: Arc::new(part.plan),
+            on,
+            filter,
+            join_type: JoinType::Inner,
+            join_constraint: JoinConstraint::On,
+            schema: Arc::new(schema),
+            null_equality,
+            null_aware: false,
+            null_aware_value_keys: 0,
+        });
+        Ok(Part {
+            inputs: joined.inputs.union(&part.inputs).copied().collect(),
             // A key can have a subquery.
-            joined = join.map_uncorrelated_subqueries(order_joins)?.data;
-        }
-        if *schema != *joined.schema() {
-            let schema = Arc::clone(schema);
-            joined = LogicalPlan::Projection(Projection::new_from_schema(Arc::new(joined), schema));
-        }
-        // The `WHERE` comes last.
-        let condition = condition.and_then(|c| without_keys(c.clone(), &self.used));
-        for filter in [conjunction(self.filters), condition].into_iter().flatten() {
-            joined = LogicalPlan::Filter(Filter::try_new(filter, Arc::new(joined))?);
-        }
-        Ok(joined)
+            plan: join.map_uncorrelated_subqueries(order_joins)?.data,
+        })
     }
-}
-
-/// Whether a side of `join`, joined on its own by `pairs`, has a cross join.
-fn crosses(join: &Join, as_written: &[&Join], pairs: &Pairs) -> Result<bool> {
-    for side in [&join.left, &join.right] {
-        let mut inputs = Vec::new();
-        take_apart(side, as_written, &mut Vec::new(), &mut inputs);
-        if Order::with(pairs, inputs)?.has_cross_join() {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-/// Whether `join` has a key that can fail and reads several tables, by the names of
-/// its columns. Those stay the same when a later pass finds a projection between the
-/// join and the tables.
-fn stays_as_written(join: &Join) -> bool {
-    let several = |key: &Expr| {
-        let mut tables = key.column_refs().into_iter().map(|c| &c.relation);
-        let first = tables.next();
-        tables.any(|table| Some(table) != first)
-    };
-    let mut keys = join.on.iter().flat_map(|(left, right)| [left, right]);
-    keys.any(|key| several(key) && !never_fails(key, &join.schema))
 }
 
 /// Collects the inner joins at the top of `plan` and the inputs below them, left to
-/// right. A join that stays as written, or is in `as_written`, counts as an input.
+/// right.
 fn take_apart<'a>(
     plan: &'a LogicalPlan,
-    as_written: &[&'a Join],
     joins: &mut Vec<&'a Join>,
     inputs: &mut Vec<&'a LogicalPlan>,
 ) {
     match plan {
-        LogicalPlan::Join(join)
-            if join.join_type == JoinType::Inner
-                && !as_written.iter().any(|kept| ptr::eq(*kept, join))
-                && !stays_as_written(join) =>
-        {
+        LogicalPlan::Join(join) if join.join_type == JoinType::Inner => {
             joins.push(join);
-            take_apart(&join.left, as_written, joins, inputs);
-            take_apart(&join.right, as_written, joins, inputs);
+            take_apart(&join.left, joins, inputs);
+            take_apart(&join.right, joins, inputs);
         }
         _ => inputs.push(plan),
     }
@@ -703,6 +819,51 @@ mod tests {
         }
     }
 
+    /// A key that can fail is read after every condition that can't, in any order of
+    /// the tables.
+    #[test]
+    fn keys_that_can_fail_come_last() {
+        const TABLES: &str = "with \
+            m as (select * from (values (1, 1), (2, 2), (3, 3), (4, null)) m(id, x)), \
+            y as (select * from (values (1, 'x', 1), (2, '1', 5), (3, 'x', 9), (4, '2', 6), \
+                (null, null, null)) y(id, s, k)), \
+            z as (select * from (values (1, 1), (2, 2), (3, 3), (4, null)) z(id, x)), \
+            d as (select * from (values (2), (4)) d(id)), \
+            p as (select * from (values (3)) p(lo)), \
+            q as (select * from (values (8)) q(hi))";
+        const CHAIN: &str = "y join z on y.id = z.id join m on m.id = coalesce(y.s::int, z.x)";
+        for from in [
+            // Another table has a key.
+            format!("d, {CHAIN} where d.id = y.id"),
+            format!("d join ({CHAIN}) on d.id = y.id"),
+            format!("{CHAIN} join d on d.id = y.id"),
+            format!("{CHAIN} join z e on e.id = y.id join d on d.id = e.id"),
+            "m join (y join z on y.id = z.id) on m.id = coalesce(y.s::int, z.x) \
+             join d on d.id = y.id"
+                .to_string(),
+            "y join m on m.id = y.s::int join d on d.id = y.id".to_string(),
+            // It has none, but another condition.
+            format!("p, {CHAIN} where y.k >= p.lo and y.k < 9"),
+            format!("p, q, {CHAIN} where y.k >= p.lo and y.k <= q.hi"),
+            "p, y join m on m.id = y.s::int where y.k >= p.lo and y.k < 9".to_string(),
+            "m, y, z, p where y.id = z.id and m.id = coalesce(y.s::int, z.x) \
+             and y.k >= p.lo and y.k < 9"
+                .to_string(),
+            "q, m, y, z, p where y.id = z.id and m.id = coalesce(y.s::int, z.x) \
+             and y.k >= p.lo and y.k <= q.hi"
+                .to_string(),
+            "q, m, p, y, z where y.id = z.id and m.id = coalesce(y.s::int, z.x) \
+             and y.k >= p.lo and y.k <= q.hi"
+                .to_string(),
+            // The key is left over for a filter.
+            "m join y on m.x = y.k - 4 or y.k = 6 join z on z.id = y.id \
+             where y.k >= 3 and y.k < 9 and m.id = coalesce(y.s::int, z.x)"
+                .to_string(),
+        ] {
+            check(&[(&format!("{TABLES} select y.id from {from}"), &["2", "4"])]);
+        }
+    }
+
     /// The new order of the inputs changes no column.
     #[test]
     fn the_columns_keep_their_order() {
@@ -737,9 +898,15 @@ mod tests {
         lines.map(str::to_string).collect()
     }
 
+    async fn have_joins<const N: usize>(cases: [(&str, Vec<&str>); N]) {
+        for (query, expected) in cases {
+            assert_eq!(joins(query).await, expected, "{query}");
+        }
+    }
+
     #[tokio::test]
     async fn every_join_has_a_key_where_one_can() {
-        for (query, expected) in [
+        let cases = [
             // The inputs in another order than written.
             (
                 "select 1 from a, b, c where a.id = c.id and b.id = c.x",
@@ -749,11 +916,11 @@ mod tests {
                 "select 1 from a cross join b join c on a.id = c.id and b.id = c.x",
                 vec!["Inner Join: c.x = b.id", "Inner Join: a.id = c.id"],
             ),
-            // Joined as written, where a side has columns of two inputs.
+            // The inputs of a side with columns of two come first.
             (
                 "select 1 from a join (b join c on b.id = c.id) on (a.id = 1) = (b.x = c.x)",
                 vec![
-                    "Inner Join: a.id = Int64(1) = b.x = c.x",
+                    "Inner Join: b.x = c.x = a.id = Int64(1)",
                     "Inner Join: b.id = c.id",
                 ],
             ),
@@ -761,12 +928,12 @@ mod tests {
                 "select 1 from a o, a join (b join c on b.id = c.id) on (a.id = 1) = (b.x = c.x) \
                  where o.id = a.id",
                 vec![
-                    "Inner Join: o.id = a.id",
-                    "Inner Join: a.id = Int64(1) = b.x = c.x",
+                    "Inner Join: b.x = c.x = a.id = Int64(1)",
                     "Inner Join: b.id = c.id",
+                    "Inner Join: o.id = a.id",
                 ],
             ),
-            // One table's key can fail in any order.
+            // A key that can fail is one too.
             (
                 "select 1 from a cross join b join c on a.id = 6 / c.id and b.id = c.x",
                 vec![
@@ -783,7 +950,7 @@ mod tests {
                     "Inner Join: a.x = b.x",
                 ],
             ),
-            // A filter instead, where the inputs as written have a cross join.
+            // A filter instead, where those have no key of their own.
             (
                 "select 1 from a cross join b join c \
                  on a.id = c.id and b.id = c.x and c.id + c.x = a.id + b.id",
@@ -796,16 +963,99 @@ mod tests {
             (
                 "select 1 from a join (b cross join c) on a.id = b.id + c.id where b.id = c.x",
                 vec![
-                    "Inner Join: CAST(a.id AS Decimal128(38, 0)) = snowmock_add(b.id, c.id, Int64(38), Int64(0))",
+                    "Inner Join: snowmock_add(b.id, c.id, Int64(38), Int64(0)) = CAST(a.id AS Decimal128(38, 0))",
                     "Inner Join: b.id = c.x",
                 ],
             ),
-            // They have none here, so it isn't one.
+            // Before another key of the first input, which would leave this one over.
             (
                 "select 1 from a join (b join c on b.id = c.id) on a.x = b.x and a.id = b.id + c.id",
                 vec![
-                    "Inner Join: a.x = b.x, CAST(a.id AS Decimal128(38, 0)) = snowmock_add(b.id, c.id, Int64(38), Int64(0))",
+                    "Inner Join: b.x = a.x, snowmock_add(b.id, c.id, Int64(38), Int64(0)) = CAST(a.id AS Decimal128(38, 0))",
                     "Inner Join: b.id = c.id",
+                ],
+            ),
+            // Not from the `WHERE`: the filter tests it.
+            (
+                "select 1 from a join b on a.x = b.x join c on b.id = c.id \
+                 where a.id = b.id + c.id",
+                vec![
+                    "Inner Join: b.id = c.id Filter: CAST(a.id AS Decimal128(38, 0)) = snowmock_add(b.id, c.id, Int64(38), Int64(0))",
+                    "Inner Join: a.x = b.x",
+                ],
+            ),
+            // Nor where the others have no key between them.
+            (
+                "select 1 from a join (b cross join c) \
+                 on a.id = b.id and a.x = c.id and a.id + a.x = b.id + c.id",
+                vec![
+                    "Inner Join: a.x = c.id Filter: snowmock_add(a.id, a.x, Int64(38), Int64(0)) = snowmock_add(b.id, c.id, Int64(38), Int64(0))",
+                    "Inner Join: a.id = b.id",
+                ],
+            ),
+            // But if nothing else has a key, they come first.
+            (
+                "select 1 from a join (b join c on b.id < c.id) on a.id = b.id + c.id",
+                vec![
+                    "Inner Join: snowmock_add(b.id, c.id, Int64(38), Int64(0)) = CAST(a.id AS Decimal128(38, 0))",
+                    "Inner Join:  Filter: b.id < c.id",
+                ],
+            ),
+        ];
+        have_joins(cases).await;
+    }
+
+    #[tokio::test]
+    async fn a_key_that_can_fail_is_no_filter() {
+        let cases = [
+            // `c` waits for `b`, whose key can fail: its own key alone matches more.
+            (
+                "select 1 from a join b on b.id = 6 / a.id join c on c.x = a.x and c.id = b.x",
+                vec![
+                    "Inner Join: a.x = c.x, b.x = c.id",
+                    "Inner Join: CAST(snowmock_divide(Int64(6), a.id, Int64(7), Int64(6)) AS Decimal128(26, 6)) = CAST(b.id AS Decimal128(26, 6))",
+                ],
+            ),
+            // Before a key that can fail only what a condition that can't compares, and
+            // no input that gets a key later.
+            (
+                "select 1 from a cross join c join b on b.id = 6 / a.id",
+                vec![
+                    "Cross Join:",
+                    "Inner Join: CAST(snowmock_divide(Int64(6), a.id, Int64(7), Int64(6)) AS Decimal128(26, 6)) = CAST(b.id AS Decimal128(26, 6))",
+                ],
+            ),
+            (
+                "select 1 from a join c on 6 / a.id < c.id join b on b.id = 6 / a.id",
+                vec![
+                    "Inner Join:  Filter: CAST(snowmock_divide(Int64(6), a.id, Int64(7), Int64(6)) AS Decimal128(26, 6)) < CAST(c.id AS Decimal128(26, 6))",
+                    "Inner Join: CAST(snowmock_divide(Int64(6), a.id, Int64(7), Int64(6)) AS Decimal128(26, 6)) = CAST(b.id AS Decimal128(26, 6))",
+                ],
+            ),
+            (
+                "select 1 from a join c on a.x < c.x join b on b.id = 6 / a.id and b.x = c.id",
+                vec![
+                    "Inner Join: b.x = c.id Filter: a.x < c.x",
+                    "Inner Join: CAST(snowmock_divide(Int64(6), a.id, Int64(7), Int64(6)) AS Decimal128(26, 6)) = CAST(b.id AS Decimal128(26, 6))",
+                ],
+            ),
+        ];
+        have_joins(cases).await;
+    }
+
+    #[tokio::test]
+    async fn other_joins_than_those_at_the_top_have_keys() {
+        let cases = [
+            // In an input of the tree.
+            (
+                "select 1 from a join (b left join (a o cross join b p join c on o.id = c.id \
+                 and p.id = c.x) on b.id = c.id) on a.id = b.id and c.id is null",
+                vec![
+                    "Inner Join: a.id = b.id",
+                    "Filter: c.id IS NULL",
+                    "Left Join: b.id = c.id",
+                    "Inner Join: c.x = p.id",
+                    "Inner Join: o.id = c.id",
                 ],
             ),
             // In the subqueries of a key and of another node.
@@ -822,6 +1072,13 @@ mod tests {
                 "select (select max(a.id) from a cross join b join c on a.id = c.id and b.id = c.x)",
                 vec!["LeftSemi Join: c.x = b.id", "Inner Join: a.id = c.id"],
             ),
+        ];
+        have_joins(cases).await;
+    }
+
+    #[tokio::test]
+    async fn null_safe_conditions_are_keys_too() {
+        let cases = [
             // NULL-safe keys, alone and beside an `=`.
             (
                 "select 1 from a cross join b join c \
@@ -841,8 +1098,7 @@ mod tests {
                 "select 1 from a left join b on a.x is not distinct from b.x where a.id = b.id",
                 vec!["Inner Join: a.x = b.x Filter: b.id = a.id"],
             ),
-        ] {
-            assert_eq!(joins(query).await, expected, "{query}");
-        }
+        ];
+        have_joins(cases).await;
     }
 }
