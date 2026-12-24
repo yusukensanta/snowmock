@@ -7134,8 +7134,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_subquery_without_an_alias_hides_its_tables() {
+    /// A service with the tables of #362, and a session's token.
+    fn with_a_and_b() -> (Service, String) {
         let svc = service();
         let token = login(&svc).session_token;
         for sql in [
@@ -7147,6 +7147,12 @@ mod tests {
         ] {
             run(&svc, &token, sql);
         }
+        (svc, token)
+    }
+
+    #[test]
+    fn a_subquery_without_an_alias_hides_its_tables() {
+        let (svc, token) = with_a_and_b();
         for (sql, want) in [
             // Recorded on Snowflake 2026-12-24 (#362).
             (
@@ -7210,6 +7216,17 @@ mod tests {
         ] {
             assert_eq!(sorted(&svc, &token, sql), want, "{sql}");
         }
+        run(
+            &svc,
+            &token,
+            "insert into b select id, x from (select * from a) where id > 1",
+        );
+        assert_eq!(sorted(&svc, &token, "select id from b"), ["1", "2", "3"]);
+    }
+
+    #[test]
+    fn names_and_errors_over_a_subquery_without_an_alias() {
+        let (svc, token) = with_a_and_b();
         for (sql, name) in [
             ("select b.y from (select * from b)", "B.Y"), // recorded
             ("select id from (select id from a) order by a.id", "A.ID"),
@@ -7268,12 +7285,6 @@ mod tests {
             ),
             ["1"]
         );
-        run(
-            &svc,
-            &token,
-            "insert into b select id, x from (select * from a) where id > 1",
-        );
-        assert_eq!(sorted(&svc, &token, "select id from b"), ["1", "2", "3"]);
     }
 
     #[test]
