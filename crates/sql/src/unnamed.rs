@@ -15,7 +15,7 @@ use sqlparser::ast::{
     VisitorMut, WildcardAdditionalOptions,
 };
 
-use crate::query::{ColumnsOf, column_name, number_repeats, parts};
+use crate::query::{ColumnsOf, column_name, number_repeats, parts, repeat_name};
 use crate::using::merges;
 
 /// Starts a made-up alias; a number follows. A column's repeat has the number
@@ -26,9 +26,10 @@ const HIDDEN: &str = "\u{1f}q";
 /// Runs on the query as the engine gets it, with the tables' full names, so
 /// that nothing before it takes the alias for a written one.
 ///
-/// Under an alias the engine has names of its own for the repeats in a
-/// wildcard (`ID:1`), so a wildcard that repeats a name is written out. Where
-/// that needs columns that aren't known, the subquery stays without an alias.
+/// Under an alias, and in a CTE, the engine has names of its own for the
+/// repeats in a wildcard (`ID:1`), so a wildcard that repeats a name is written
+/// out. Where that needs columns that aren't known, a subquery without an alias
+/// stays so.
 pub(crate) fn hide_inner_names(query: &mut Query, columns: &ColumnsOf<'_>) {
     let _ = VisitMut::visit(
         query,
@@ -77,14 +78,21 @@ impl VisitorMut for Hide<'_> {
         ControlFlow::Continue(())
     }
 
+    // The subqueries inside its CTEs have their aliases by now.
+    fn post_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
+        for cte in query.with.iter_mut().flat_map(|with| &mut with.cte_tables) {
+            self.write_out(&mut cte.query.body);
+        }
+        ControlFlow::Continue(())
+    }
+
     // The subqueries inside it have their aliases by now.
     fn post_visit_table_factor(&mut self, factor: &mut TableFactor) -> ControlFlow<()> {
         if let TableFactor::Derived {
-            alias: alias @ None,
-            subquery,
-            ..
+            alias, subquery, ..
         } = factor
             && self.write_out(&mut subquery.body)
+            && alias.is_none()
         {
             self.seen += 1;
             *alias = Some(TableAlias {
@@ -152,7 +160,21 @@ impl Hide<'_> {
         match body {
             SetExpr::Select(select) => {
                 let list = self.lists(select)?.concat();
-                distinct(&list).then(|| list.into_iter().map(|c| c.name).collect())
+                if distinct(&list) {
+                    return Some(list.into_iter().map(|c| c.name).collect());
+                }
+                if select.projection.iter().any(replaces) {
+                    return None;
+                }
+                // As `write_out` names them, or will.
+                let mut seen: BTreeMap<String, usize> = BTreeMap::new();
+                let names = list.iter().map(|column| {
+                    let name = column_name(&column.name).to_string();
+                    let count = seen.entry(name.clone()).or_insert(0);
+                    *count += 1;
+                    repeat_name(name, *count)
+                });
+                Some(names.collect())
             }
             SetExpr::SetOperation { left, .. } => self.output(left, None),
             SetExpr::Query(query) => self.output(&query.body, None),
@@ -283,6 +305,15 @@ fn is_wildcard(item: &SelectItem) -> bool {
     )
 }
 
+/// Whether `item` is a wildcard with a REPLACE, which isn't written out.
+fn replaces(item: &SelectItem) -> bool {
+    matches!(
+        item,
+        SelectItem::Wildcard(options) | SelectItem::QualifiedWildcard(_, options)
+            if options.opt_replace.is_some()
+    )
+}
+
 /// Whether `select` is one wildcard over one table or subquery, which has no
 /// repeats in the engine. A subquery that is still without an alias might.
 fn is_one_source(select: &Select) -> bool {
@@ -317,6 +348,13 @@ fn apply(columns: Vec<Column>, options: &WildcardAdditionalOptions) -> Option<Ve
         None => &[],
     };
     let excluded: BTreeSet<String> = excluded.iter().filter_map(|n| parts(n).pop()).collect();
+    // Excluding a repeated name is an error, which needs the EXCLUDE.
+    if columns.iter().any(|column| {
+        let name = column_name(&column.name);
+        name != column.name && excluded.contains(name)
+    }) {
+        return None;
+    }
     Some(
         columns
             .into_iter()
@@ -448,6 +486,12 @@ mod tests {
                 "select * from (select t.*, x as y, * from (b t join (select x from a) on true))",
                 "SELECT * FROM (SELECT T.ID AS ID, T.Y AS Y, X AS Y~2, T.ID AS ID~2, T.Y AS Y~3, ~q1.X AS X \
                  FROM (B T JOIN (SELECT X AS X FROM A) AS ~q1 ON true)) AS ~q2",
+            ),
+            (
+                "with w as (select * from a, b) select * from (select * from w, a) q",
+                "WITH W AS (SELECT A.ID AS ID, A.X AS X, B.ID AS ID~2, B.Y AS Y FROM A, B) \
+                 SELECT * FROM (SELECT W.ID AS ID, W.X AS X, W.ID~2 AS ID~2, W.Y AS Y, \
+                 A.ID AS ID~3, A.X AS X~2 FROM W, A) Q",
             ),
             // Not when the names differ.
             (

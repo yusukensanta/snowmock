@@ -7180,7 +7180,7 @@ mod tests {
                 &["2", "3"],
             ),
             (
-                "select * from (select id from a where id < 3), (select id from a where id = 3)",
+                "select * from (select id from a where id < 3), (select id from a where id = 3) q",
                 &["1 3", "2 3"],
             ),
             (
@@ -7242,7 +7242,7 @@ mod tests {
         // The alias made up for the engine is in no message.
         for sql in [
             "select sum(id), x from (select * from a)",
-            "select *, id from (select id from a), (select y from b)",
+            "select *, id from (select id from a), (select y from b) q",
         ] {
             let (_, _, message) = failure(&svc, &token, sql);
             assert!(!message.contains('\u{1f}'), "{message:?}");
@@ -7256,7 +7256,7 @@ mod tests {
                 "ID X ID Y",
             ),
             (
-                "select * from (select * from (select * from a, b), (select id from b))",
+                "select * from (select * from (select * from a, b), (select id from b) q)",
                 "ID X ID Y ID",
             ),
             (
@@ -7272,7 +7272,7 @@ mod tests {
         for sql in [
             "select id from (select * from a, b)",
             "select x from (select * from a join b on a.id = b.id) where id = 1",
-            "select 1 from (select * from a, b) join (select id k from a) on id = k",
+            "select 1 from a t join (select * from a, b) on id = t.id",
         ] {
             assert_eq!(failure(&svc, &token, sql).0, "002028", "{sql}");
         }
@@ -7281,10 +7281,84 @@ mod tests {
             sorted(
                 &svc,
                 &token,
-                "select k from a join (select id k from b) on id = k cross join (select * from b, b t)",
+                "select k from a join (select id k from b) on id = k cross join b",
             ),
             ["1"]
         );
+    }
+
+    #[test]
+    fn a_repeated_name_is_ambiguous_at_any_depth() {
+        let (svc, token) = with_a_and_b();
+        run(&svc, &token, "create table z (id int)");
+        // Recorded on Snowflake 2026-12-24 (#362).
+        let mut from = "(select * from a, b)".to_string();
+        for _ in 0..3 {
+            for sql in [
+                format!("select id from {from}"),
+                format!("select max(id) from {from}"),
+                format!("select 1 from {from} where id = 1"),
+                format!("select x from {from} order by id"),
+                format!("insert into z select id from {from}"),
+                format!("select id from (select distinct * from {from})"),
+                format!("select id from (select *, 1 as k from {from})"),
+                format!("select id from (select * exclude x from {from})"),
+                // Not recorded.
+                format!("select * from {from} order by id"),
+                format!("select count(*) from {from} group by id"),
+                format!("select x from {from} qualify row_number() over (order by id) = 1"),
+                format!("select x from a where id in (select id from {from})"),
+                format!("select 1 from (select id k from a) t join {from} on id = k"),
+                format!("select id from (select * replace (1 as x) from {from})"),
+                format!("select id from (select * from {from} union all select * from {from})"),
+                format!("select id from (select * from {from} limit 1)"),
+                format!("select id from (select * from {from}, (select 1 as k) q)"),
+                format!("select * exclude id from {from}"),
+                format!("select * replace (1 as id) from {from}"),
+                format!("with w as (select * from {from}) select id from w"),
+                format!("with w as (select * from {from}) select id from (select w.* from w)"),
+            ] {
+                assert_eq!(failure(&svc, &token, &sql).0, "002028", "{sql}");
+            }
+            for (sql, want) in [
+                (format!("select x from {from}"), ["11", "12", "13"]),
+                (
+                    format!("select x as id from {from} order by id"),
+                    ["11", "12", "13"],
+                ),
+                (
+                    format!("select * from {from}"),
+                    ["1 11 1 21", "2 12 1 21", "3 13 1 21"],
+                ),
+                (
+                    format!("select * exclude x from {from}"),
+                    ["1 1 21", "2 1 21", "3 1 21"],
+                ),
+            ] {
+                assert_eq!(sorted(&svc, &token, &sql), want, "{sql}");
+            }
+            from = format!("(select * from {from})");
+        }
+        assert_eq!(sorted(&svc, &token, "select count(*) from z"), ["0"]);
+        // The same under a written alias and in a CTE (#386).
+        for sql in [
+            "select id from (select * from a, b) q",
+            "select q.id from (select * from a, b) q",
+            "with q as (select * from a, b) select id from q",
+            "with q as (select * from a cross join (select * from a)) select id from q",
+            "with q as (select * from a, b), r as (select * from q, a) select x from r",
+            "with r as (with q as (select * from a, b) select * from q) select id from r",
+        ] {
+            assert_eq!(failure(&svc, &token, sql).0, "002028", "{sql}");
+        }
+        for sql in [
+            "select * from (select * from a, b) q",
+            "with q as (select * from a, b) select * from q",
+        ] {
+            let out = run(&svc, &token, sql);
+            let names: Vec<_> = out.columns.iter().map(|c| c.name.as_str()).collect();
+            assert_eq!(names, ["ID", "X", "ID", "Y"], "{sql}");
+        }
     }
 
     #[test]
