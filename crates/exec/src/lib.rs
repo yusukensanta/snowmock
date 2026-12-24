@@ -38,6 +38,7 @@ mod int_args;
 mod join_order;
 mod lazy;
 mod literal;
+mod long;
 mod ltz;
 mod median;
 mod missing_sorts;
@@ -62,7 +63,10 @@ mod week;
 mod widen;
 mod widths;
 
-use std::sync::{Arc, Mutex, mpsc};
+use std::panic::AssertUnwindSafe;
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use arrow::array::timezone::Tz;
 use arrow::array::{Array, ArrayRef, AsArray, RecordBatch, RecordBatchOptions, new_null_array};
@@ -78,18 +82,47 @@ use datafusion::catalog::{MemoryCatalogProvider, MemorySchemaProvider};
 use datafusion::common::{DFSchema, ScalarValue};
 use datafusion::error::DataFusionError;
 use datafusion::execution::FunctionRegistry as _;
-use datafusion::execution::SessionStateBuilder;
+use datafusion::execution::{SessionStateBuilder, TaskContext};
 use datafusion::logical_expr::ColumnarValue;
 use datafusion::logical_expr::simplify::SimplifyContext;
 use datafusion::optimizer::OptimizerRule;
 use datafusion::optimizer::simplify_expressions::ExprSimplifier;
+use datafusion::physical_plan::ExecutionPlan;
 use datafusion::prelude::{DataFrame, SessionConfig, SessionContext};
 use snowmock_catalog::PartitionMeta;
+use snowmock_core::stack::{self, on_statement_thread};
 use snowmock_core::{SfError, SfResult, SfType, Timestamp, Value};
 use snowmock_storage::{PartitionInfo, PartitionStore};
+use tokio::runtime::Handle;
 
 pub use table::ScanStats;
 use table::{ScanCounter, SnowTable};
+
+/// How the engine plans a statement.
+#[derive(Debug)]
+pub struct Planning<F> {
+    /// The stack that it can need: [`stack_for`].
+    pub stack: usize,
+    /// On a thread of its own, for a statement that can take long to plan. The caller limits
+    /// how many are planned like that. The engine's threads plan all others.
+    pub apart: bool,
+    /// Called when the engine's threads have evaluated the plan for [`LONG_AFTER`].
+    pub if_long: F,
+}
+
+impl Planning<fn()> {
+    /// For an ordinary statement.
+    fn ordinary(stack: usize) -> Self {
+        Self {
+            stack,
+            apart: false,
+            if_long: || (),
+        }
+    }
+}
+
+/// When the engine's threads have had a statement for long.
+const LONG_AFTER: Duration = Duration::from_millis(100);
 
 /// A table column, as the engine needs it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -190,6 +223,7 @@ pub struct Engine {
     /// Started on first use, so creating an engine cannot fail.
     runtime: Mutex<Option<tokio::runtime::Runtime>>,
     storage: PartitionStore,
+    planned_on: Arc<Mutex<Option<String>>>,
 }
 
 impl std::fmt::Debug for Engine {
@@ -217,38 +251,89 @@ impl Engine {
         Self {
             runtime: Mutex::new(None),
             storage,
+            planned_on: Arc::default(),
         }
     }
 
-    fn run<T: Send + 'static>(
-        &self,
-        job: impl Future<Output = SfResult<T>> + Send + 'static,
-    ) -> SfResult<T> {
-        let (tx, rx) = mpsc::channel();
-        {
-            let mut guard = self
-                .runtime
-                .lock()
-                .map_err(|_| SfError::internal("engine runtime poisoned"))?;
-            if guard.is_none() {
-                *guard = Some(
-                    tokio::runtime::Builder::new_multi_thread()
-                        .worker_threads(2)
-                        .thread_name("snowmock-exec")
-                        .enable_all()
-                        .build()
-                        .map_err(|e| SfError::internal(format!("engine runtime: {e}")))?,
-                );
-            }
-            let rt = guard
-                .as_ref()
-                .ok_or_else(|| SfError::internal("engine runtime missing"))?;
-            rt.spawn(async move {
-                let _ = tx.send(job.await);
-            });
+    /// The name of the thread that planned the last statement, for tests. Only a debug build
+    /// knows it.
+    #[must_use]
+    pub fn planned_on(&self) -> Option<String> {
+        self.planned_on.lock().ok()?.clone()
+    }
+
+    fn runtime(&self) -> SfResult<Handle> {
+        let mut guard = self
+            .runtime
+            .lock()
+            .map_err(|_| SfError::internal("engine runtime poisoned"))?;
+        if guard.is_none() {
+            *guard = Some(
+                tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .thread_name("snowmock-exec")
+                    .thread_stack_size(stack::WORKER)
+                    .enable_all()
+                    .build()
+                    .map_err(|e| SfError::internal(format!("engine runtime: {e}")))?,
+            );
         }
-        rx.recv()
-            .map_err(|_| SfError::internal("engine job panicked"))?
+        Ok(guard
+            .as_ref()
+            .ok_or_else(|| SfError::internal("engine runtime missing"))?
+            .handle()
+            .clone())
+    }
+
+    /// Plans a statement with `plan` and gives what `evaluate` makes of it.
+    ///
+    /// The engine's two threads do both, so that no more than two statements are planned at
+    /// once: what a plan takes can't be told from the text of its statement, as `SELECT *`
+    /// can have thousands of columns. But one that is to be planned `apart`, or that needs more
+    /// stack than those threads have, is planned on a thread made for the statement: the
+    /// caller's if it is one, or a new one. The caller must limit how many do that.
+    ///
+    /// So no other thread ever plans. The server has many that stay, and the allocator would
+    /// keep what a plan took for each of them.
+    fn run<P: Send + 'static, T: Send + 'static, F>(
+        &self,
+        planning: Planning<impl FnOnce()>,
+        plan: impl Future<Output = SfResult<P>> + Send + 'static,
+        evaluate: impl FnOnce(P) -> F + Send + 'static,
+    ) -> SfResult<T>
+    where
+        F: Future<Output = SfResult<T>> + Send + 'static,
+    {
+        let runtime = self.runtime()?;
+        let stack = planning.stack;
+        let planned_on = Arc::clone(&self.planned_on);
+        let plan = async move {
+            if cfg!(debug_assertions)
+                && let Ok(mut thread) = planned_on.lock()
+            {
+                *thread = std::thread::current().name().map(str::to_string);
+            }
+            plan.await
+        };
+        // Dropped when the evaluation begins, or when it never will.
+        let (waits, begins) = mpsc::channel::<()>();
+        let evaluate = move |planned| {
+            drop(waits);
+            evaluate(planned)
+        };
+        if !planning.apart && stack <= stack::WORKER {
+            let job = async move { evaluate(plan.await?).await };
+            return wait(&runtime, job, &begins, planning.if_long);
+        }
+        // If this is the statement's thread, its stack was chosen from the text and has room
+        // to spare. What the engine gets has more words for the same levels, so only one with
+        // more than twice as many needs a larger one.
+        let planned = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            on_statement_thread(stack / 2, stack, || runtime.block_on(plan))?
+        }))
+        .map_err(|_| SfError::internal("engine job panicked"))??;
+        let job = async move { evaluate(planned).await };
+        wait(&runtime, job, &begins, planning.if_long)
     }
 
     /// Runs `sql` (already normalised) over `tables`. `time` is when and
@@ -263,13 +348,30 @@ impl Engine {
         tables: Vec<TableInput>,
         time: impl Into<StatementTime>,
     ) -> SfResult<QueryResult> {
-        let storage = self.storage.clone();
-        let sql = sql.to_string();
-        let time = time.into();
-        self.run(async move {
+        let planning = Planning::ordinary(stack_for(sql, &tables));
+        self.query_as(sql, tables, time, planning)
+    }
+
+    /// [`Self::query`], planned as `planning` says.
+    ///
+    /// # Errors
+    /// As [`Self::query`].
+    pub fn query_as(
+        &self,
+        sql: &str,
+        tables: Vec<TableInput>,
+        time: impl Into<StatementTime>,
+        planning: Planning<impl FnOnce()>,
+    ) -> SfResult<QueryResult> {
+        let (storage, sql, time) = (self.storage.clone(), sql.to_string(), time.into());
+        let plan = async move {
             let counter = Arc::new(ScanCounter::default());
             let ctx = context(&storage, &tables, &counter, &time)?;
-            let (schema, batches) = collect(&ctx, &sql, &time.time_zone, &[]).await?;
+            let plan = Plan::new(&ctx, &sql, &time.time_zone, &[]).await?;
+            Ok((plan, tables, counter))
+        };
+        self.run(planning, plan, |(plan, tables, counter)| async move {
+            let (schema, batches) = plan.collect().await?;
             let mut res = result(&schema, &batches, &tables)?;
             res.scan = counter.stats();
             Ok(res)
@@ -287,14 +389,29 @@ impl Engine {
         tables: Vec<TableInput>,
         time: impl Into<StatementTime>,
     ) -> SfResult<Vec<ResultColumn>> {
-        let storage = self.storage.clone();
-        let sql = sql.to_string();
-        let time = time.into();
-        self.run(async move {
-            let ctx = context(&storage, &tables, &Arc::new(ScanCounter::default()), &time)?;
+        let planning = Planning::ordinary(stack_for(sql, &tables));
+        self.describe_as(sql, tables, time, planning)
+    }
+
+    /// [`Self::describe`], planned as `planning` says.
+    ///
+    /// # Errors
+    /// As [`Self::describe`].
+    pub fn describe_as(
+        &self,
+        sql: &str,
+        tables: Vec<TableInput>,
+        time: impl Into<StatementTime>,
+        planning: Planning<impl FnOnce()>,
+    ) -> SfResult<Vec<ResultColumn>> {
+        let (storage, sql, time) = (self.storage.clone(), sql.to_string(), time.into());
+        let plan = async move {
+            let counter = Arc::new(ScanCounter::default());
+            let ctx = context(&storage, &tables, &counter, &time)?;
             let df = plan(&ctx, &sql, &time.time_zone, &[]).await?;
             columns(df.schema().as_arrow(), &tables)
-        })
+        };
+        self.run(planning, plan, |columns| std::future::ready(Ok(columns)))
     }
 
     /// Runs `source_sql` and writes its rows into new partitions shaped like
@@ -314,17 +431,37 @@ impl Engine {
         tables: Vec<TableInput>,
         time: impl Into<StatementTime>,
     ) -> SfResult<Inserted> {
-        let storage = self.storage.clone();
-        let sql = source_sql.to_string();
-        let time = time.into();
-        self.run(async move {
+        let planning = Planning::ordinary(stack_for(source_sql, &tables));
+        self.insert_as(target, positions, source_sql, tables, time, planning)
+    }
+
+    /// [`Self::insert`], planned as `planning` says.
+    ///
+    /// # Errors
+    /// As [`Self::insert`].
+    pub fn insert_as(
+        &self,
+        target: Vec<ColumnSpec>,
+        positions: Vec<usize>,
+        source_sql: &str,
+        tables: Vec<TableInput>,
+        time: impl Into<StatementTime>,
+        planning: Planning<impl FnOnce()>,
+    ) -> SfResult<Inserted> {
+        let (sql, time) = (source_sql.to_string(), time.into());
+        let (read, storage) = (self.storage.clone(), self.storage.clone());
+        let plan = async move {
             let counter = Arc::new(ScanCounter::default());
-            let ctx = context(&storage, &tables, &counter, &time)?;
+            let ctx = context(&read, &tables, &counter, &time)?;
             let written = positions
                 .iter()
                 .map(|&i| arrow_type(target[i].ty))
                 .collect::<SfResult<Vec<_>>>()?;
-            let (schema, batches) = collect(&ctx, &sql, &time.time_zone, &written).await?;
+            let plan = Plan::new(&ctx, &sql, &time.time_zone, &written).await?;
+            Ok((plan, target, positions, time, counter))
+        };
+        self.run(planning, plan, |(plan, target, positions, time, counter)| async move {
+            let (schema, batches) = plan.collect().await?;
             if schema.fields().len() != positions.len() {
                 return Err(SfError::new(
                     "002020",
@@ -349,6 +486,30 @@ impl Engine {
             })
         })
     }
+}
+
+/// Runs `job` on the engine's threads, which all statements share, and waits for it. Calls
+/// `if_long` when its evaluation, which starts when `begins` has no sender any more, has taken
+/// [`LONG_AFTER`]. What it waited before that doesn't count: until it is planned, it still
+/// takes the memory that its turn is for.
+fn wait<T: Send + 'static>(
+    runtime: &Handle,
+    job: impl Future<Output = SfResult<T>> + Send + 'static,
+    begins: &mpsc::Receiver<()>,
+    if_long: impl FnOnce(),
+) -> SfResult<T> {
+    let (result, evaluated) = mpsc::channel();
+    runtime.spawn(async move { result.send(job.await) });
+    // Nothing is ever sent.
+    let _ = begins.recv();
+    match evaluated.recv_timeout(LONG_AFTER) {
+        Err(RecvTimeoutError::Timeout) => if_long(),
+        Err(RecvTimeoutError::Disconnected) => {}
+        Ok(result) => return result,
+    }
+    evaluated
+        .recv()
+        .map_err(|_| SfError::internal("engine job panicked"))?
 }
 
 /// The Arrow type a column is stored as.
@@ -419,6 +580,9 @@ fn parser_config() -> SessionConfig {
         .set_bool("datafusion.sql_parser.enable_ident_normalization", false)
         .set_str("datafusion.sql_parser.dialect", "snowflake")
         .set_bool("datafusion.sql_parser.parse_float_as_decimal", true)
+        // `snowmock-sql` has parsed the statement with a lower limit, but it adds brackets
+        // and calls of its own.
+        .set_usize("datafusion.sql_parser.recursion_limit", 2500)
 }
 
 /// The engine's logical rules, with snowmock's.
@@ -564,6 +728,20 @@ fn register_aggregates(ctx: &mut SessionContext) -> SfResult<()> {
     Ok(())
 }
 
+/// The stack for `sql` over `tables`, whose defaults are planned too. A query that needs
+/// more than [`stack::WORKER`] is planned on a thread of its own.
+#[must_use]
+pub fn stack_for(sql: &str, tables: &[TableInput]) -> usize {
+    tables
+        .iter()
+        .flat_map(|table| &table.columns)
+        .filter_map(|column| column.fill.as_deref())
+        .chain([sql])
+        .map(snowmock_sql::stack_size)
+        .max()
+        .unwrap_or(stack::STATEMENT)
+}
+
 /// What a partition written before `column` existed holds in it. An error
 /// only fails the scans that need the value.
 fn fill(ctx: &SessionContext, column: &ColumnSpec) -> Result<Option<ScalarValue>, SfError> {
@@ -646,16 +824,35 @@ async fn plan(
     Ok(DataFrame::new(state, plan))
 }
 
-async fn collect(
-    ctx: &SessionContext,
-    sql: &str,
-    time_zone: &str,
-    columns: &[DataType],
-) -> SfResult<(SchemaRef, Vec<RecordBatch>)> {
-    let df = plan(ctx, sql, time_zone, columns).await?;
-    let schema: SchemaRef = Arc::new(df.schema().as_arrow().clone());
-    let batches = df.collect().await.map_err(|e| engine_error(&e))?;
-    Ok((schema, batches))
+/// A statement ready to be evaluated.
+struct Plan {
+    schema: SchemaRef,
+    root: Arc<dyn ExecutionPlan>,
+    context: Arc<TaskContext>,
+}
+
+impl Plan {
+    async fn new(
+        ctx: &SessionContext,
+        sql: &str,
+        time_zone: &str,
+        columns: &[DataType],
+    ) -> SfResult<Self> {
+        let df = plan(ctx, sql, time_zone, columns).await?;
+        let schema = Arc::new(df.schema().as_arrow().clone());
+        let context = Arc::new(df.task_ctx());
+        let root = df.create_physical_plan().await;
+        Ok(Self {
+            schema,
+            root: root.map_err(|e| engine_error(&e))?,
+            context,
+        })
+    }
+
+    async fn collect(self) -> SfResult<(SchemaRef, Vec<RecordBatch>)> {
+        let batches = datafusion::physical_plan::collect(self.root, self.context).await;
+        Ok((self.schema, batches.map_err(|e| engine_error(&e))?))
+    }
 }
 
 /// The name at the start of `text` without its quotes: `"B"."Y". Did you …`
@@ -1052,6 +1249,89 @@ mod tests {
                 .build();
             let engine = state.optimize(&plan).unwrap().display_indent().to_string();
             assert_eq!(ours, engine, "{sql}");
+        }
+    }
+
+    /// This one ends only after it was called long.
+    #[test]
+    fn a_long_evaluation_says_so() {
+        let engine = Engine::new(PartitionStore::in_memory());
+        let runtime = engine.runtime().unwrap();
+        // Has no sender, as for a job that has begun.
+        let begun = mpsc::channel().1;
+        let (said, heard) = tokio::sync::oneshot::channel();
+        let job = async {
+            heard
+                .await
+                .map_err(|_| SfError::internal("not called long"))
+        };
+        assert_eq!(wait(&runtime, job, &begun, || said.send(7).unwrap()), Ok(7));
+        let panics = async { panic!("a job") };
+        let result: SfResult<()> = wait(&runtime, panics, &begun, || ());
+        assert_eq!(result.unwrap_err().code, "SNOWMOCK-0500");
+
+        // Planning doesn't count, nor does the time before it.
+        let slow = async {
+            std::thread::sleep(LONG_AFTER * 2);
+            Ok(())
+        };
+        let planning = Planning {
+            stack: 0,
+            apart: false,
+            if_long: || panic!("only the planning was long"),
+        };
+        let evaluate = |()| std::future::ready(Ok(1));
+        assert_eq!(engine.run(planning, slow, evaluate), Ok(1));
+    }
+
+    /// What a plan takes isn't known before, so their number is what bounds the memory.
+    #[test]
+    fn two_statements_are_planned_at_once_except_on_threads_of_their_own() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let engine = Engine::new(PartitionStore::in_memory());
+        let count = Arc::new((AtomicUsize::new(0), AtomicUsize::new(0)));
+        std::thread::scope(|scope| {
+            for _ in 0..20 {
+                scope.spawn(|| {
+                    let count = Arc::clone(&count);
+                    let plan = async move {
+                        let now = count.0.fetch_add(1, Ordering::SeqCst) + 1;
+                        count.1.fetch_max(now, Ordering::SeqCst);
+                        std::thread::sleep(Duration::from_millis(5));
+                        count.0.fetch_sub(1, Ordering::SeqCst);
+                        Ok(std::thread::current().id())
+                    };
+                    let evaluate = |thread| std::future::ready(Ok(thread));
+                    let planned = engine.run(Planning::ordinary(0), plan, evaluate).unwrap();
+                    assert_ne!(planned, std::thread::current().id());
+                });
+            }
+        });
+        assert_eq!(count.1.load(Ordering::SeqCst), 2);
+        // One that is planned apart stays on its thread if that was made for it.
+        let thread = || async { Ok(std::thread::current().id()) };
+        let evaluate = |thread| std::future::ready(Ok(thread));
+        let planned_here = || {
+            let planning = Planning {
+                stack: 0,
+                apart: true,
+                if_long: || (),
+            };
+            engine.run(planning, thread(), evaluate).unwrap() == std::thread::current().id()
+        };
+        assert!(stack::on_own_stack(0, planned_here).unwrap());
+        // This one has the stack, as a server's threads do.
+        stack::this_is_ordinary();
+        assert!(!planned_here());
+        // One that needs a larger stack than the engine's threads have isn't planned there.
+        let name = || async { Ok(std::thread::current().name().map(str::to_string)) };
+        let evaluate = |name| std::future::ready(Ok(name));
+        for (stack, thread) in [
+            (stack::WORKER, "snowmock-exec"),
+            (stack::STATEMENT, "snowmock-statement"),
+        ] {
+            let planned = engine.run(Planning::ordinary(stack), name(), evaluate);
+            assert_eq!(planned.unwrap().as_deref(), Some(thread));
         }
     }
 

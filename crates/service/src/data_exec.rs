@@ -7,12 +7,20 @@
 //! table version, as in Snowflake.
 
 use snowmock_catalog::{ColumnStats, PartitionMeta, Table, model::does_not_exist};
+use snowmock_core::stack::{self, on_own_stack, on_stack};
 use snowmock_core::{SfError, SfResult, SfType, Value};
-use snowmock_exec::{ColumnSpec, ResultColumn, ScanStats, StatementTime, TableInput};
-use snowmock_sql::{BindLiteral, ObjName, SqlQuery, VariableRef, engine_expr};
+use snowmock_exec::{
+    ColumnSpec, Planning, ResultColumn, ScanStats, StatementTime, TableInput, stack_for,
+};
+use snowmock_sql::{
+    BindLiteral, ObjName, SqlQuery, VariableRef, engine_expr, is_large, stack_size,
+};
 
 use crate::catalog_exec::{CatalogExec, Output};
 use crate::{Bind, Column};
+
+/// The most columns that a short statement is written out to.
+const SHORT_COLUMNS: usize = 500;
 
 /// Snowflake's error for a single-row subquery that returns several rows.
 fn single_row_error() -> SfError {
@@ -100,20 +108,31 @@ impl CatalogExec<'_> {
             let (_, input) = self.table_input(&name, action)?;
             inputs.push((name, input));
         }
-        let sql = query.render_checked(
-            &|name| {
-                inputs
-                    .iter()
-                    .find(|(n, _)| n == name)
-                    .map_or_else(|| name.clone(), |(_, t)| ObjName(t.name.to_vec()))
-            },
-            &|full| {
-                inputs
-                    .iter()
-                    .find(|(_, t)| t.name.as_slice() == full)
-                    .map(|(_, t)| t.columns.iter().map(|c| c.name.clone()).collect())
-            },
-        )?;
+        let render = || {
+            query.render_checked(
+                &|name| {
+                    inputs
+                        .iter()
+                        .find(|(n, _)| n == name)
+                        .map_or_else(|| name.clone(), |(_, t)| ObjName(t.name.to_vec()))
+                },
+                &|full| {
+                    inputs
+                        .iter()
+                        .find(|(_, t)| t.name.as_slice() == full)
+                        .map(|(_, t)| t.columns.iter().map(|c| c.name.clone()).collect())
+                },
+            )
+        };
+        let widest = inputs.iter().map(|(_, t)| t.columns.len()).max();
+        let sql = if query.written_columns(widest.unwrap_or(0)) > SHORT_COLUMNS {
+            // A short text becomes a large one, whose trees need a turn and a stack that the
+            // text didn't tell. Nothing large is held while this waits.
+            self.take_turn();
+            on_own_stack(stack::STATEMENT, render)??
+        } else {
+            render()?
+        };
         Ok((sql, inputs.into_iter().map(|(_, t)| t).collect()))
     }
 
@@ -222,10 +241,41 @@ impl CatalogExec<'_> {
         }
     }
 
-    pub(crate) fn run_query(&self, query: &SqlQuery) -> SfResult<Output> {
-        let query = self.bound(query)?;
-        let (sql, tables) = self.prepare(&query, "SELECT")?;
-        let result = self.engine.query(&sql, tables, self.statement_time())?;
+    /// Waits for a turn if the statement has none. For one whose text didn't tell that it is
+    /// large, for example because it reads a long DEFAULT.
+    fn take_turn(&self) {
+        let turn = self.turn.take().unwrap_or_else(|| self.large.enter());
+        self.turn.set(Some(turn));
+    }
+
+    /// How the engine is to run its SQL, which is all that is left of the statement by now:
+    /// a large one is planned apart, and its turn ends when it takes long. `stack` is what
+    /// it can need.
+    fn planning(&self, stack: usize) -> Planning<impl FnOnce()> {
+        if stack > stack::WORKER {
+            self.take_turn();
+        }
+        let turn = self.turn.take();
+        let apart = turn.is_some();
+        self.turn.set(turn);
+        Planning {
+            stack,
+            apart,
+            if_long: || drop(self.turn.take()),
+        }
+    }
+
+    /// The engine's SQL of a query and its tables.
+    fn prepared(&self, query: &SqlQuery) -> SfResult<(String, Vec<TableInput>)> {
+        self.prepare(&self.bound(query)?, "SELECT")
+    }
+
+    pub(crate) fn run_query(&self, query: SqlQuery) -> SfResult<Output> {
+        let (sql, tables) = self.prepared(&query)?;
+        drop(query);
+        let planning = self.planning(stack_for(&sql, &tables));
+        let time = self.statement_time();
+        let result = self.engine.query_as(&sql, tables, time, planning)?;
         Ok(select_output(
             result.columns,
             result.rows,
@@ -241,12 +291,12 @@ impl CatalogExec<'_> {
     /// it returns more than one row.
     pub(crate) fn set_values(
         &self,
-        query: &SqlQuery,
+        query: SqlQuery,
         count: usize,
         mode: crate::Mode,
     ) -> SfResult<Option<Vec<(Value, SfType)>>> {
         if mode == crate::Mode::Describe {
-            let described = self.describe_query(query)?;
+            let described = self.describe_query(&query)?;
             if described.columns.len() != count {
                 return Err(snowmock_sql::variable_count_mismatch(
                     count,
@@ -255,11 +305,12 @@ impl CatalogExec<'_> {
             }
             return Ok(None);
         }
-        let query = self.bound(query)?;
-        let (sql, tables) = self.prepare(&query, "SELECT")?;
+        let (sql, tables) = self.prepared(&query)?;
+        drop(query);
+        let planning = self.planning(stack_for(&sql, &tables));
         let result = self
             .engine
-            .query(&sql, tables, self.statement_time())
+            .query_as(&sql, tables, self.statement_time(), planning)
             .map_err(|e| {
                 // The engine's scalar subquery check is Snowflake's `090150`.
                 if e.message
@@ -298,7 +349,9 @@ impl CatalogExec<'_> {
     pub(crate) fn describe_query(&self, query: &SqlQuery) -> SfResult<Output> {
         let query = self.described(query)?;
         let (sql, tables) = self.prepare(&query, "SELECT")?;
-        let columns = self.engine.describe(&sql, tables, self.statement_time())?;
+        let planning = self.planning(stack_for(&sql, &tables));
+        let time = self.statement_time();
+        let columns = self.engine.describe_as(&sql, tables, time, planning)?;
         Ok(select_output(columns, Vec::new(), None))
     }
 
@@ -318,15 +371,17 @@ impl CatalogExec<'_> {
         &self,
         table: &ObjName,
         columns: &[String],
-        source: &SqlQuery,
+        source: SqlQuery,
     ) -> SfResult<Output> {
         let (target, input) = self.table_input(table, "INSERT")?;
         let mut positions = insert_positions(&target, columns)?;
-        let source = self.bound_rows(source)?;
-        let (mut sql, tables) = self.prepare(&source, "INSERT")?;
-        if let Some(text_rows) = source.values_as_text() {
+        let bound = self.bound_rows(&source)?;
+        drop(source);
+        let (mut sql, tables) = self.prepare(&bound, "INSERT")?;
+        if let Some(text_rows) = bound.values_as_text() {
             sql = text_rows;
         }
+        drop(bound);
         // Omitted columns with a DEFAULT get it, evaluated by the engine next to
         // the source rows.
         let defaults: Vec<(usize, String)> = target
@@ -335,7 +390,13 @@ impl CatalogExec<'_> {
             .enumerate()
             .filter(|(i, _)| !positions.contains(i))
             .filter_map(|(i, c)| c.default.as_deref().map(|d| (i, d)))
-            .map(|(i, d)| engine_expr(d).map(|e| (i, e)))
+            .map(|(i, d)| {
+                if is_large(d) {
+                    self.take_turn();
+                }
+                // Its own stack: the statement can be shorter than the DEFAULT.
+                on_stack(stack_size(d), || engine_expr(d))?.map(|e| (i, e))
+            })
             .collect::<SfResult<_>>()?;
         if !defaults.is_empty() {
             let extra: Vec<String> = defaults
@@ -349,12 +410,14 @@ impl CatalogExec<'_> {
             );
             positions.extend(defaults.iter().map(|(i, _)| *i));
         }
-        let inserted = self.engine.insert(
+        let planning = self.planning(stack_for(&sql, &tables));
+        let inserted = self.engine.insert_as(
             input.columns,
             positions,
             &sql,
             tables,
             self.statement_time(),
+            planning,
         )?;
         let [d, s, t] = &input.name;
         let parts = inserted

@@ -12,6 +12,7 @@ pub mod civil;
 pub mod clock;
 pub mod error;
 pub mod ident;
+pub mod stack;
 pub mod types;
 pub mod value;
 

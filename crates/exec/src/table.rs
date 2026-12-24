@@ -37,8 +37,9 @@ use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode};
 use datafusion::common::{Column, DFSchema, ScalarValue};
 use datafusion::datasource::MemTable;
 use datafusion::error::{DataFusionError, Result as DfResult};
-use datafusion::logical_expr::utils::conjunction;
-use datafusion::logical_expr::{Expr, ExprSchemable, TableProviderFilterPushDown, TableType};
+use datafusion::logical_expr::{
+    Expr, ExprSchemable, Operator, TableProviderFilterPushDown, TableType,
+};
 use datafusion::physical_optimizer::pruning::PruningPredicateBuilder;
 use datafusion::physical_plan::ExecutionPlan;
 use snowmock_catalog::{ColumnStats, PartitionMeta};
@@ -109,7 +110,7 @@ impl SnowTable {
     /// Which partitions might hold rows matching `filters` (all, if unsure).
     fn keep(&self, state: &dyn Session, filters: &[Expr]) -> Vec<bool> {
         let all = vec![true; self.partitions.len()];
-        let Some(predicate) = conjunction(filters.iter().cloned()) else {
+        let Some(predicate) = crate::long::balanced(filters.to_vec(), Operator::And) else {
             return all;
         };
         // A filter the pruner cannot use is not an error: scan everything.

@@ -108,6 +108,8 @@ pub(crate) async fn query(
         Ok(r) => r,
         Err(e) => return error_response(&e, None),
     };
+    // A statement can wait for its turn, with one copy of its text.
+    drop(body);
     // Debug level only: statement text can hold (test) credentials. The e2e
     // harnesses turn it on to record what a client really sends.
     tracing::debug!(sql = %req.sql_text, "query");
@@ -119,7 +121,7 @@ pub(crate) async fn query(
     // thread instead of holding up the async workers.
     let service = state.service.clone();
     let token = token.to_string();
-    let sql = req.sql_text.clone();
+    let sql = req.sql_text;
     // describeOnly: drivers preparing a statement (executemany, prepared
     // statements) want its result shape and arrayBindSupported, not a run.
     let describe_only = req.describe_only;

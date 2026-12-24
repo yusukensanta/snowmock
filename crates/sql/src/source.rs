@@ -79,7 +79,7 @@ impl<'a> Source<'a> {
             }
             let start = parser.peek_token().span.start;
             // The same item as in the statement's own parse, or none at all.
-            if parser.parse_select_item().ok()? != *expected {
+            if crate::limits::parse_item(&mut parser)? != *expected {
                 return None;
             }
             let end = rest[..parser.index().min(rest.len())]

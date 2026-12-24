@@ -734,7 +734,7 @@ mod tests {
     use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
     use datafusion::common::{Column, DFSchema, ExprSchema, Result};
     use datafusion::logical_expr::{Expr, ExprSchemable, LogicalPlan};
-    use snowmock_core::{Timestamp, Value};
+    use snowmock_core::{Timestamp, Value, stack};
     use snowmock_sql::{Compiled, ObjName};
     use snowmock_storage::PartitionStore;
 
@@ -907,8 +907,17 @@ mod tests {
 
     /// The engine moves the operand of the calls to a column of its own, and pushes the
     /// filter once more after that. A condition in two forms would be evaluated twice.
-    #[tokio::test]
-    async fn a_scan_gets_each_condition_once() {
+    #[test]
+    fn a_scan_gets_each_condition_once() {
+        // The engine joins the long ones one by one in between.
+        let test = || {
+            let runtime = tokio::runtime::Builder::new_current_thread().build();
+            runtime.unwrap().block_on(scan_gets_each_condition_once());
+        };
+        stack::on_own_stack(stack::STATEMENT, test).unwrap();
+    }
+
+    async fn scan_gets_each_condition_once() {
         let fields = [("Q", true), ("R", true), ("N", true), ("ID", false)]
             .map(|(name, nullable)| Field::new(name, DataType::Decimal128(38, 0), nullable));
         let table = crate::table::SnowTable::new(
@@ -928,6 +937,11 @@ mod tests {
         ctx.register_table("\"T\"", Arc::new(table)).unwrap();
         let value = "nvl(nvl(nvl(t.q, t.r), t.n), 0)";
         let never_null = "nvl(nvl(nvl(t.q, t.r), t.id), 0)";
+        let ranged = "iff(nvl(nvl(nvl(t.q, t.r), t.n), 0) between 1 and 2, 1, 2)";
+        let long = |value: &str, first: usize| {
+            let compared = (0..600).map(|i| format!("{value} = t.id - {}", 2 * i + first));
+            compared.collect::<Vec<_>>().join(" or ")
+        };
         for condition in [
             format!("{value} <> 10 and {value} <> 11"),
             format!(
@@ -947,6 +961,9 @@ mod tests {
             format!(
                 "({never_null} between 1 and 9) = (t.n > 0) and ({never_null} between 2 and 9) = (t.n > 0)"
             ),
+            // Grouped in halves.
+            format!("({}) and ({})", long(value, 0), long(value, 1)),
+            format!("({}) and ({})", long(ranged, 0), long(ranged, 1)),
         ] {
             let sql = format!("select t.q from t join t u on u.q = t.q where {condition}");
             let plan = crate::plan(&ctx, &rewritten(&sql), "UTC", &[])
@@ -1140,6 +1157,41 @@ mod tests {
                      on b.w = y.id where {condition}"
                 );
                 assert_eq!(rows(&sql), Ok(vec![]), "{sql}");
+            }
+        }
+        // Also in a long condition, which is grouped in halves.
+        for null in ["y.q = null", "1 = 2"] {
+            let mut conditions: Vec<_> = (0..600).map(|i| format!("y.id > b.id - {i}")).collect();
+            conditions.insert(0, format!("{value} > -5"));
+            conditions.insert(300, null.into());
+            let sql = format!(
+                "select y.id from {Y} join (select column1 id, column2::int w from (values (1, 'text'), (2, '2'))) b \
+                 on b.w = y.id where {}",
+                conditions.join(" and ")
+            );
+            assert_eq!(rows(&sql), Ok(vec![]), "{null}");
+        }
+    }
+
+    /// The conditions before the calls decide each row whose `s` isn't a number. Outside a
+    /// filter the engine evaluates the calls unless those decide all rows.
+    #[test]
+    fn long_conditions_of_nested_calls_keep_their_order() {
+        let null = "nvl(nvl(nullif(id, id), nullif(id, id)), nullif(id, id))";
+        for call in [
+            format!("coalesce({null}, s::int) > "),
+            format!("nvl({null}, s::int) between 100 and "),
+        ] {
+            for count in [3, 500] {
+                let mut calls: Vec<_> = (0..count).map(|i| format!("{call}{}", 100 + i)).collect();
+                calls.push(calls[0].clone());
+                let calls = calls.join(" or ");
+                let all = "id = 1 or id = 2 or id = 3 or id = 4";
+                let sql = format!("select iff({all} or {calls}, 1, 0) from {Y}");
+                assert_eq!(rows(&sql).unwrap(), ["1"; 4], "{count} {call}");
+                let sql =
+                    format!("select id from {Y} where id = 2 or id = 4 or {calls} order by id");
+                assert_eq!(rows(&sql).unwrap(), ["2", "4"], "{count} {call}");
             }
         }
     }

@@ -51,6 +51,9 @@ RUN cargo build --release --locked -p snowmock-server --features "${CARGO_FEATUR
 # ================================================================ slim (default)
 FROM gcr.io/distroless/cc-debian12:nonroot AS slim
 COPY --from=builder /usr/local/bin/snowmock /usr/local/bin/snowmock
+# glibc raises this threshold as it runs, and each thread then keeps large blocks that it
+# freed. Its first value, set, stays (docs/internals/statement-limits.md).
+ENV MALLOC_MMAP_THRESHOLD_=131072
 ENV SNOWMOCK_HOST=0.0.0.0 SNOWMOCK_PORT=8080
 EXPOSE 8080
 # Numeric IDs (hadolint DL3066) let runtimes such as Kubernetes `runAsNonRoot`
@@ -71,6 +74,8 @@ RUN apt-get update \
  && useradd --create-home --uid 10001 snowmock
 COPY --from=builder /usr/local/bin/snowmock /usr/local/bin/snowmock
 COPY docker/smoke/ /opt/snowmock/smoke/
+# As in the slim image.
+ENV MALLOC_MMAP_THRESHOLD_=131072
 ENV SNOWMOCK_HOST=0.0.0.0 SNOWMOCK_PORT=8080 PATH=/opt/venv/bin:$PATH
 
 # ---- Node.js + snowflake-sdk
