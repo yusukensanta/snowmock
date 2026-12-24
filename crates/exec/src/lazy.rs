@@ -29,7 +29,7 @@ use arrow::array::{
 };
 use arrow::compute::{interleave, take};
 use arrow::datatypes::{DataType, Field, FieldRef, SchemaRef};
-use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
+use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion, TreeNodeVisitor};
 use datafusion::common::{Column, DFSchema, exec_datafusion_err, internal_err};
 use datafusion::error::Result;
 use datafusion::execution::context::ExecutionProps;
@@ -60,32 +60,48 @@ pub(crate) const BETWEEN: &str = "snowmock_between";
 
 /// Whether conditionals are nested [`LEVELS`] deep in `expr`.
 fn is_nested(expr: &Expr) -> bool {
-    holds(expr, LEVELS)
+    let mut depth = Depth {
+        open: 0,
+        found: false,
+    };
+    // The visitor never fails.
+    let _ = expr.visit(&mut depth);
+    depth.found
 }
 
-fn holds(expr: &Expr, levels: usize) -> bool {
-    let conditional = match expr {
+/// Counts the conditionals around the node that it visits.
+struct Depth {
+    open: usize,
+    found: bool,
+}
+
+impl TreeNodeVisitor<'_> for Depth {
+    type Node = Expr;
+
+    fn f_down(&mut self, expr: &Expr) -> Result<TreeNodeRecursion> {
+        self.open += usize::from(is_conditional(expr));
+        self.found |= self.open == LEVELS;
+        Ok(if self.found {
+            TreeNodeRecursion::Stop
+        } else {
+            TreeNodeRecursion::Continue
+        })
+    }
+
+    fn f_up(&mut self, expr: &Expr) -> Result<TreeNodeRecursion> {
+        self.open -= usize::from(is_conditional(expr));
+        Ok(TreeNodeRecursion::Continue)
+    }
+}
+
+fn is_conditional(expr: &Expr) -> bool {
+    match expr {
         Expr::Case(_) | Expr::Between(_) => true,
         Expr::ScalarFunction(f) => {
             matches!(f.func.name(), "coalesce" | "nvl" | "nvl2" | BETWEEN)
         }
         _ => false,
-    };
-    let levels = levels - usize::from(conditional);
-    if levels == 0 {
-        return true;
     }
-    let mut found = false;
-    // The closure never fails.
-    let _ = expr.apply_children(|child| {
-        found = holds(child, levels);
-        Ok(if found {
-            TreeNodeRecursion::Stop
-        } else {
-            TreeNodeRecursion::Continue
-        })
-    });
-    found
 }
 
 /// `COALESCE`, `NVL` and `NVL2`, to register in place of the engine's.
@@ -236,6 +252,15 @@ impl OptimizerRule for KeepBetween {
         plan: LogicalPlan,
         _config: &dyn OptimizerConfig,
     ) -> Result<Transformed<LogicalPlan>> {
+        // Most plans have none, and looking takes less of the stack than rewriting does.
+        let mut any = false;
+        plan.apply_expressions(|e| {
+            any |= e.exists(|e| Ok(matches!(e, Expr::Between(b) if is_nested(&b.expr))))?;
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        if !any {
+            return Ok(Transformed::no(plan));
+        }
         let condition = matches!(plan, LogicalPlan::Filter(_) | LogicalPlan::Join(_));
         ltz::map_named(plan, |e| if condition { inside(e) } else { kept(e) })
     }
@@ -245,14 +270,20 @@ impl OptimizerRule for KeepBetween {
 /// two halves of a range that is a side are conditions of their own, of which
 /// [`crate::guard`] puts one that can fail last. They repeat the operand only once.
 fn inside(condition: Expr) -> Result<Transformed<Expr>> {
-    match condition {
-        Expr::BinaryExpr(ref b) if matches!(b.op, Operator::And | Operator::Or) => {
-            condition.map_children(inside)
-        }
-        Expr::Not(_) => condition.map_children(inside),
-        Expr::Between(_) => condition.map_children(kept),
-        _ => kept(condition),
-    }
+    // Not a recursion of its own: a condition can have hundreds of sides, one inside the
+    // other, and each would take more of the stack than in the engine's.
+    condition.transform_down(|e| {
+        let mut side = match e {
+            Expr::BinaryExpr(ref b) if matches!(b.op, Operator::And | Operator::Or) => {
+                return Ok(Transformed::no(e));
+            }
+            Expr::Not(_) => return Ok(Transformed::no(e)),
+            Expr::Between(_) => e.map_children(kept)?,
+            _ => kept(e)?,
+        };
+        side.tnr = TreeNodeRecursion::Jump;
+        Ok(side)
+    })
 }
 
 /// `expr` with each range over a nested operand as a call.
@@ -724,9 +755,21 @@ mod tests {
         (most_nodes, most_reads)
     }
 
-    /// Not by the time that many levels take, which would be hours if this broke.
-    #[tokio::test]
-    async fn plans_grow_with_the_length_of_the_statement() {
+    /// Not by the time that many levels take, which would be hours if this broke. In a
+    /// debug build planning these takes more stack than a thread has by default.
+    #[test]
+    fn plans_grow_with_the_length_of_the_statement() {
+        let run = || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            runtime.block_on(compare_plan_sizes());
+        };
+        let thread = std::thread::Builder::new().stack_size(64 << 20);
+        thread.spawn(run).unwrap().join().unwrap();
+    }
+
+    async fn compare_plan_sizes() {
         for call in CALLS {
             for sql in [
                 format!("select @ v from {Y}"),
