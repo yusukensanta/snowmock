@@ -19,7 +19,7 @@ A parsed statement is a tree, and the parser, snowmock's own passes and the engi
    Halves keep the conditions in their order, but not what is evaluated. The engine evaluates the right side of an `OR` for a whole batch of rows, with two exceptions, both only if the left side is never `NULL`: not at all when the left side is true for all rows, and only for the undecided rows when they are at most a fifth of the batch. It always evaluates the right side of an `AND`. So in `s = 'x' OR … OR s <> 'x' OR s::INT > 5` the conversion never runs as long as all conditions before it are on its left. In a half of its own it would read `x` and fail. A filter guards such a condition for each row anyway (`guard.rs`). Everywhere else, in a select list, a `CASE`, a `GROUP BY` or an `IS NULL`, `long.rs` puts all earlier conditions on the left of each one that can fail, and groups only those that can't. An expression with more than 500 conditions that can fail stays in halves.
 
    A condition that is there twice would run again where its copy no longer guards it, as in `s = 'x' OR n IS NOT NULL OR s::INT = 7 OR n = 77 OR s::INT = 7`: with a `NULL` in `n = 77` on the left, the second conversion reads all rows. The engine's simplifier drops such copies, but finds them only in a chain that isn't in halves. So `long.rs` drops them first, by hash and with the engine's rules: `7 = s::INT` is the same condition as `s::INT = 7`, and volatile ones all stay.
-4. **Turns** (`gate.rs` in `snowmock-service`). The trees of a statement take many times the memory of its text, and a short text can have a large plan: `SELECT *` from a table with 1,500 columns. So the engine's two threads plan all ordinary statements, and never more than two are planned at once, whatever they read. A statement is large if it has more than 1,000 bytes, more than 80 words and operators, or more than 500 values in bound arrays. Large ones would hold up the others on those threads, and leave them much memory, because the allocator keeps what a thread frees for that thread. So each is read and planned on a new thread, two at once in the order in which they came; the others wait, as long as it takes, as text. A turn ends with the statement, also when it fails, or when the engine has evaluated its plan for 100 ms: by then only the plan is left, and the engine's threads share the work of all plans, so a few slow queries don't stop the others. A statement waits with its session's lock, which only statements of that session want (a heartbeat or a logout doesn't), and with nothing else. It also keeps the server thread that brought it, of which there are 512: when large statements wait on all of them, short ones wait too.
+4. **Turns** (`gate.rs` in `snowmock-service`). The trees of a statement take many times the memory of its text, and a short text can have a large plan: `SELECT *` from a table with 1,500 columns. So the engine's two threads plan all ordinary statements, and never more than two are planned at once, whatever they read. A statement is large if it has more than 1,000 bytes, more than 80 words and operators, or more than 500 values in bound arrays. Large ones would hold up the others on those threads, and leave them much memory, because the allocator keeps what a thread frees for that thread. So each is read and planned on a new thread, two at once in the order in which they came; the others wait, as long as it takes, as text. A short statement takes a turn too when snowmock is to write out more than about 500 columns for it, for a `USING` or `NATURAL` join or a wildcard such as `* EXCLUDE`: it waits before it does that, as its parsed text and the lists of columns, and does it on a new thread with the largest stack. The estimate is the widest table's columns, times the tables, times the wildcards. A turn ends with the statement, also when it fails, or when the engine has evaluated its plan for 100 ms: by then only the plan is left, and the engine's threads share the work of all plans, so a few slow queries don't stop the others. A statement waits with its session's lock, which only statements of that session want (a heartbeat or a logout doesn't), and with nothing else. It also keeps the server thread that brought it, of which there are 512: when large statements wait on all of them, short ones wait too.
 
 | Limit | Value | Error |
 |---|---|---|
@@ -86,18 +86,22 @@ Joins and set operations, measured on a debug and a release build with 4 GB of a
 
   | Clients at once, each five times | Container | v0.14.9 | Now |
   |---|---|---|---|
-  | 40 with `SELECT *` from 1,500 columns, four times | 512 | 192 | 193–194 |
+  | 40 with `SELECT *` from 1,500 columns, four times | 512 | 192 | 194 |
   | 40 that join that table to itself, four times | 512 | 129 | 128 |
-  | 8 with `SELECT a.*` of that table eight times, four times | 512 | 297–318 | 329–333 |
-  | 10 with `INSERT`s of 5,000 rows | 512 | 371–390 | 245–246 |
-  | 40 with the same | 2,048 | 1,280–1,288 | 470 |
+  | 8 with `SELECT a.*` of that table eight times, four times | 512 | 297–318 | 333 |
+  | 40 that join that table to itself with `USING`, twice | 512 | 366–378 | 292 |
+  | the same with `NATURAL`, or a full join | 512 | killed | 297, 483 |
+  | 10 with `INSERT`s of 5,000 rows | 512 | 371–390 | 233 |
+  | 40 with the same | 2,048 | 1,280–1,288 | 467 |
   | 50 with `INSERT`s of 1,000 rows | 512 | 370–371 | 108 |
-  | 50 with a `SELECT` of 1,000 columns | 512 | killed | 115 |
-  | 100 with 300 conditions | 512 | 254 | 62 |
-  | 4 with `INSERT`s of 30,000 rows | 2,048 | 1,144–1,152 | 869 |
-  | 60 that fetch 33,000 rows, ten times | 2,048 | 214 | 227 |
-  | 30 with a mix of twelve statements, once each | 1,024 | 767–876 | 367–394 |
-  | 20 that join the 1,500 columns four times, half of them in large statements | 640 | 495–506 | 632 |
+  | 50 with a `SELECT` of 1,000 columns | 512 | killed | 112 |
+  | 100 with 300 conditions | 512 | 254 | 60 |
+  | 4 with `INSERT`s of 30,000 rows | 2,048 | 1,144–1,152 | 856 |
+  | 60 that fetch 33,000 rows, ten times | 2,048 | 214 | 222 |
+  | 30 with a mix of twelve statements, once each | 1,024 | 767–876 | 365 |
+  | 20 that join the 1,500 columns four times, half of them in large statements | 640 | 495–506 | 621 |
+
+  With 100 clients instead of 40, joins with `USING` or `NATURAL` over such tables still end the server in 512 MB after about 50 to 90 statements (v0.14.9: at once), and so do 40 clients that join four of them with `USING`: what waits is small, but each statement has its lists of columns, its text for the engine and its plan.
 
   The last row is where four plans at once instead of two show most. The turns also cost time: the `INSERT`s of 1,000 to 30,000 rows take 1.6 to 2 times as long as in v0.14.9 when so many clients send them at once.
 

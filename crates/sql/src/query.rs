@@ -2065,6 +2065,35 @@ fn substitute_variables<T: VisitMut>(
     failure.map_or(Ok(()), Err)
 }
 
+/// What a query has that makes its text longer when it is rendered.
+#[derive(Debug, Default)]
+struct WrittenOut {
+    needed: bool,
+    relations: usize,
+    wildcards: usize,
+}
+
+impl Visitor for WrittenOut {
+    type Break = ();
+
+    fn pre_visit_relation(&mut self, _: &ObjectName) -> ControlFlow<()> {
+        self.relations += 1;
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_select(&mut self, select: &Select) -> ControlFlow<()> {
+        for item in &select.projection {
+            if let SelectItem::Wildcard(options) | SelectItem::QualifiedWildcard(_, options) = item
+            {
+                self.wildcards += 1;
+                self.needed |= *options != WildcardAdditionalOptions::default();
+            }
+        }
+        self.needed |= select.from.iter().any(crate::using::merges);
+        ControlFlow::Continue(())
+    }
+}
+
 /// A query over tables, normalised for the engine.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SqlQuery {
@@ -2116,6 +2145,22 @@ impl SqlQuery {
             ControlFlow::<()>::Continue(())
         });
         out
+    }
+
+    /// About how many columns [`render_checked`](Self::render_checked) writes out for the
+    /// `USING` and `NATURAL` joins and the wildcards with options, if no table has more
+    /// than `widest`. Rather too many: as if each wildcard read all tables.
+    #[must_use]
+    pub fn written_columns(&self, widest: usize) -> usize {
+        let mut names = WrittenOut::default();
+        let _ = Visit::visit(&self.query, &mut names);
+        if names.needed {
+            widest
+                .saturating_mul(names.relations)
+                .saturating_mul(names.wildcards.max(1))
+        } else {
+            0
+        }
     }
 
     /// SQL text for the engine, with every table reference replaced by the

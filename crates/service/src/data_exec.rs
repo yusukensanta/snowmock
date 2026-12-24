@@ -7,7 +7,7 @@
 //! table version, as in Snowflake.
 
 use snowmock_catalog::{ColumnStats, PartitionMeta, Table, model::does_not_exist};
-use snowmock_core::stack::on_stack;
+use snowmock_core::stack::{self, on_own_stack, on_stack};
 use snowmock_core::{SfError, SfResult, SfType, Value};
 use snowmock_exec::{
     ColumnSpec, Planning, ResultColumn, ScanStats, StatementTime, TableInput, needs_own_thread,
@@ -18,6 +18,9 @@ use snowmock_sql::{
 
 use crate::catalog_exec::{CatalogExec, Output};
 use crate::{Bind, Column};
+
+/// The most columns that a short statement is written out to.
+const SHORT_COLUMNS: usize = 500;
 
 /// Snowflake's error for a single-row subquery that returns several rows.
 fn single_row_error() -> SfError {
@@ -105,20 +108,31 @@ impl CatalogExec<'_> {
             let (_, input) = self.table_input(&name, action)?;
             inputs.push((name, input));
         }
-        let sql = query.render_checked(
-            &|name| {
-                inputs
-                    .iter()
-                    .find(|(n, _)| n == name)
-                    .map_or_else(|| name.clone(), |(_, t)| ObjName(t.name.to_vec()))
-            },
-            &|full| {
-                inputs
-                    .iter()
-                    .find(|(_, t)| t.name.as_slice() == full)
-                    .map(|(_, t)| t.columns.iter().map(|c| c.name.clone()).collect())
-            },
-        )?;
+        let render = || {
+            query.render_checked(
+                &|name| {
+                    inputs
+                        .iter()
+                        .find(|(n, _)| n == name)
+                        .map_or_else(|| name.clone(), |(_, t)| ObjName(t.name.to_vec()))
+                },
+                &|full| {
+                    inputs
+                        .iter()
+                        .find(|(_, t)| t.name.as_slice() == full)
+                        .map(|(_, t)| t.columns.iter().map(|c| c.name.clone()).collect())
+                },
+            )
+        };
+        let widest = inputs.iter().map(|(_, t)| t.columns.len()).max();
+        let sql = if query.written_columns(widest.unwrap_or(0)) > SHORT_COLUMNS {
+            // A short text becomes a large one, whose trees need a turn and a stack that the
+            // text didn't tell. Nothing large is held while this waits.
+            self.take_turn();
+            on_own_stack(stack::STATEMENT, render)??
+        } else {
+            render()?
+        };
         Ok((sql, inputs.into_iter().map(|(_, t)| t).collect()))
     }
 

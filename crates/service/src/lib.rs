@@ -1392,6 +1392,57 @@ mod tests {
         }
     }
 
+    /// Snowmock names the columns of such joins, so a short text becomes a large one.
+    #[test]
+    fn a_join_that_is_written_out_to_many_columns_takes_a_turn() {
+        let svc = seeded();
+        let token = login(&svc).session_token;
+        let columns: Vec<_> = (0..1500).map(|i| format!("c{i} int")).collect();
+        run(
+            &svc,
+            &token,
+            &format!("create table w ({})", columns.join(", ")),
+        );
+        run(&svc, &token, "insert into w (c0) values (1)");
+        run(&svc, &token, "create table t (c0 int)");
+        run(&svc, &token, "insert into t values (1)");
+        let wide = [
+            ("select * from w a join w b using (c0)", 2999),
+            ("select a.c0 from w a natural join w b", 1),
+            ("select * exclude (c0) from w", 1499),
+        ];
+        std::thread::scope(|scope| {
+            let turns = [svc.large.enter(), svc.large.enter()];
+            let started = wide.map(|(sql, columns)| {
+                let (svc, token) = (&svc, login(&svc).session_token);
+                (scope.spawn(move || svc.execute(&token, sql)), columns)
+            });
+            while svc.large.present() < 5 {
+                std::thread::yield_now();
+            }
+            for sql in [
+                "select * from w a join w b on a.c0 = b.c0",
+                "select * from t a join t b using (c0)",
+            ] {
+                assert_eq!(run(&svc, &token, sql).rows.len(), 1, "{sql}");
+            }
+            assert!(
+                started
+                    .iter()
+                    .all(|(statement, _)| !statement.is_finished())
+            );
+            drop(turns);
+            for (statement, columns) in started {
+                assert_eq!(statement.join().unwrap().unwrap().columns.len(), columns);
+            }
+        });
+        assert!(
+            svc.execute(&token, "select * from w a join w b using (d)")
+                .is_err()
+        );
+        assert_eq!(svc.large.present(), 0);
+    }
+
     /// In a filter each condition is guarded for each row, elsewhere by those before it.
     #[test]
     fn long_conditions_outside_a_filter_keep_their_order() {
