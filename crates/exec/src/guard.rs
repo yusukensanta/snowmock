@@ -73,6 +73,7 @@ use snowmock_sql::{CAST_BINARY_LENGTH, CAST_VARCHAR_LENGTH};
 
 use crate::guarded_filter::GuardedFilter;
 use crate::in_order::InOrder;
+use crate::lazy::{self, BETWEEN, Lazy};
 use crate::missing_sorts::AddMissingSorts;
 use crate::week::FUNCTIONS;
 
@@ -146,6 +147,10 @@ impl OptimizerRule for PushDownFilters {
         let merged = !Arc::ptr_eq(&input, &filter.input);
         let mut held = Vec::new();
         if let LogicalPlan::Join(join) = input.as_ref() {
+            // Without the others the engine sees that no row is kept, and reads none.
+            if pushed.iter().any(never_true) {
+                pushed = vec![constant(false)];
+            }
             let mut copied = Vec::new();
             for condition in std::mem::take(&mut pushed) {
                 let side = side_of(&condition, join);
@@ -166,12 +171,22 @@ impl OptimizerRule for PushDownFilters {
             }
         }
         let mut plan = match conjunction(pushed) {
-            Some(pushed) if !merged && held.is_empty() && pushed == filter.predicate => {
+            Some(pushed)
+                if !merged
+                    && held.is_empty()
+                    && pushed == filter.predicate
+                    && lazy::ranges(&pushed)?.is_none() =>
+            {
                 self.0.rewrite(LogicalPlan::Filter(filter), config)?
             }
             Some(pushed) => {
-                let filter = LogicalPlan::Filter(Filter::try_new(pushed, input)?);
-                let mut plan = self.0.rewrite(filter, config)?;
+                let ranges = lazy::ranges(&pushed)?;
+                let has_ranges = ranges.is_some();
+                let filter = Filter::try_new(ranges.unwrap_or(pushed), input)?;
+                let mut plan = self.0.rewrite(LogicalPlan::Filter(filter), config)?;
+                if has_ranges {
+                    plan.data = lazy::calls(plan.data)?;
+                }
                 plan.transformed = true;
                 plan
             }
@@ -185,6 +200,12 @@ impl OptimizerRule for PushDownFilters {
         }
         Ok(plan)
     }
+}
+
+/// Whether `condition` is a constant that keeps no row.
+fn never_true(condition: &Expr) -> bool {
+    matches!(condition.as_literal(), Some(value)
+        if value.is_null() || *value == ScalarValue::from(false))
 }
 
 /// The side of `join` that has all columns of `condition`.
@@ -329,7 +350,7 @@ fn operand_once(expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
     // What a NULL gives, which no other branch is for.
     let mut null = None;
     for (when, then) in &case.when_then_expr {
-        let Expr::BinaryExpr(b) = when.as_ref() else {
+        let Expr::BinaryExpr(b) = lazy::shown(when) else {
             return Ok(Transformed::no(expr));
         };
         if case.expr.is_some()
@@ -363,8 +384,7 @@ fn operand_once(expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
 
 /// The most nodes (columns, operators and calls, not constants, so that lists can
 /// have any length) that a comparison and its early copy can have. The copy repeats
-/// parts of the comparison for each level above them, and the engine makes a
-/// `COALESCE` a `CASE` with its first argument twice, so without a limit planning
+/// parts of the comparison for each level above them, so without a limit planning
 /// nested ones takes seconds.
 const LARGEST: usize = 150;
 
@@ -447,6 +467,23 @@ impl<'a> EarlyCopy<'a> {
             }
             return Ok(self.any(failures));
         }
+        // As in a `CASE`, an argument counts only for the rows that need it.
+        if let Expr::ScalarFunction(f) = expr {
+            match (f.func.name(), f.args.as_slice()) {
+                ("coalesce" | "nvl", args) => return self.first_value_failed(args),
+                (BETWEEN, [value, low, high]) => {
+                    let mut failures = Vec::new();
+                    failures.extend(self.failed(value)?);
+                    failures.extend(self.failed(low)?);
+                    if let Some(failed) = self.failed(high)? {
+                        let below = self.tried(value)?.data.lt(self.tried(low)?.data);
+                        failures.push(when(below, constant(false)).otherwise(failed)?);
+                    }
+                    return Ok(self.any(failures));
+                }
+                _ => {}
+            }
+        }
         let mut failures = Vec::new();
         let mut inputs = Vec::new();
         expr.apply_children(|input| {
@@ -464,6 +501,21 @@ impl<'a> EarlyCopy<'a> {
             failures.extend(conjunction(inputs));
         }
         Ok(self.any(failures))
+    }
+
+    /// [`EarlyCopy::failed`] for the first of `args` that isn't NULL.
+    fn first_value_failed(&self, args: &[Expr]) -> Result<Option<Expr>> {
+        let mut after = None;
+        for arg in args.iter().rev() {
+            let mut failures = Vec::new();
+            failures.extend(self.failed(arg)?);
+            if let Some(after) = after {
+                let is_null = self.tried(arg)?.data.is_null();
+                failures.push(when(is_null, after).otherwise(constant(false))?);
+            }
+            after = self.any(failures);
+        }
+        Ok(after)
     }
 
     /// The `OR` of `failures`, each once: `DECODE` has its first argument in every
@@ -514,6 +566,15 @@ impl<'a> EarlyCopy<'a> {
             }
             Expr::ScalarFunction(f) => {
                 let name = f.func.name();
+                // The same argument must be chosen, and be NULL.
+                if let ("coalesce" | "nvl", [tested @ .., last]) = (name, f.args.as_slice()) {
+                    for arg in tested {
+                        if !same(arg)? {
+                            return Ok(false);
+                        }
+                    }
+                    return self.null_if_any_fails(last);
+                }
                 if !STRICT.contains(&name) && FUNCTIONS.iter().all(|f| f.0 != name) {
                     return Ok(false);
                 }
@@ -999,7 +1060,8 @@ fn guard_first(filter: Filter) -> Result<Transformed<LogicalPlan>> {
 
 /// Functions that have a result for all arguments and that Snowflake evaluates
 /// where they are written.
-const PLAIN: [&str; 42] = [
+const PLAIN: [&str; 43] = [
+    BETWEEN,
     "snowmock_try_ltz_cast",
     EARLY,
     "coalesce",
@@ -1128,6 +1190,12 @@ impl Class {
 /// The class of `expr`, and whether it calls a function or matches a pattern,
 /// before which the engine moves other conditions.
 fn classify(expr: &Arc<dyn PhysicalExpr>, schema: &Schema) -> (Class, bool) {
+    // Its arguments are only the columns that it reads.
+    if let Some(call) = expr.downcast_ref::<ScalarFunctionExpr>()
+        && let Some((call, schema)) = Lazy::of(call)
+    {
+        return classify(call, schema);
+    }
     let inputs = expr.children().into_iter().map(|e| classify(e, schema));
     let (inputs, mut moved) = inputs.fold((Class::Plain, false), |a, b| (a.0.max(b.0), a.1 | b.1));
     let own = if let Some(cast) = expr.downcast_ref::<CastExpr>() {
@@ -1136,8 +1204,9 @@ fn classify(expr: &Arc<dyn PhysicalExpr>, schema: &Schema) -> (Class, bool) {
             Err(_) => Class::Date,
         }
     } else if let Some(call) = expr.downcast_ref::<ScalarFunctionExpr>() {
-        // `ReadZulu` adds this one after the conditions are in place.
-        moved |= call.name() != "snowmock_zulu";
+        // `ReadZulu` adds the one after the conditions are in place, and the engine sees
+        // the other as a range ([`lazy::ranges`]).
+        moved |= !["snowmock_zulu", BETWEEN].contains(&call.name());
         call_class(call, schema)
     } else if let Some(binary) = expr.downcast_ref::<BinaryExpr>() {
         use Operator::{
@@ -2629,16 +2698,16 @@ mod tests {
         })
     }
 
-    /// The engine plans `COALESCE` with its first argument twice, and a copy
-    /// repeats it again.
+    /// A copy repeats the first argument of a `COALESCE`.
     #[tokio::test]
     async fn a_large_condition_has_no_copy_below_a_join() {
         let y = "(select column1 id, column2 q, column3 n from (values (1, 2, '5'), (2, 0, 'x'), (3, null, null)))";
         let sum = |terms| vec!["coalesce(y.n::int, 1)"; terms].join(" + ");
         for (condition, copies) in [
             (nested_coalesce(1), 1),
-            (nested_coalesce(2), 0),
-            (nested_coalesce(3), 0),
+            (nested_coalesce(3), 1),
+            (nested_coalesce(4), 0),
+            (nested_coalesce(8), 0),
             (
                 "coalesce(y.n::int, y.id::varchar::int, y.q::varchar::int, 0)".into(),
                 1,

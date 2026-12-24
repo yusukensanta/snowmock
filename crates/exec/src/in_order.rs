@@ -49,7 +49,11 @@ impl InOrder {
 
 /// The `rows` of `batch`, right only in `columns`: the others have as many values, but
 /// of other rows, which costs no copy.
-fn only(batch: &RecordBatch, rows: &UInt32Array, columns: &[usize]) -> Result<RecordBatch> {
+pub(crate) fn only(
+    batch: &RecordBatch,
+    rows: &UInt32Array,
+    columns: &[usize],
+) -> Result<RecordBatch> {
     let mut arrays = Vec::with_capacity(batch.num_columns());
     for (at, column) in batch.columns().iter().enumerate() {
         arrays.push(if columns.binary_search(&at).is_ok() {
