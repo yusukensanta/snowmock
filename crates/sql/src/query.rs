@@ -148,6 +148,7 @@ impl VisitorMut for Normalize<'_> {
         for from in &mut select.from {
             canon_using(from);
         }
+        functions::refuse_row(select);
         ControlFlow::Continue(())
     }
 
@@ -695,7 +696,8 @@ fn ceil_floor(expr: &mut Expr) {
 
 /// `CEIL(x, k)` and `FLOOR(x, k)` with a scale that is not a plain number
 /// (`-1`, `y::int`, a column) are read as calls of a function named `ceil` or
-/// `floor`: rename them like the form with a plain number.
+/// `floor`, and so is a quoted name (`"CEIL"(x)`): rename them like the form with a
+/// plain number.
 fn scaled_ceil_floor(f: &mut Function) {
     let [ObjectNamePart::Identifier(name)] = f.name.0.as_slice() else {
         return;
@@ -713,7 +715,7 @@ fn scaled_ceil_floor(f: &mut Function) {
         && f.within_group.is_empty()
         && list.clauses.is_empty()
         && list.duplicate_treatment.is_none()
-        && list.args.len() == 2
+        && (1..=2).contains(&list.args.len())
         && list
             .args
             .iter()
@@ -2432,7 +2434,7 @@ mod tests {
             assert!(sql.contains(want), "{want} in {sql}");
         }
         // A scale is passed on; a date part is left for the engine to refuse;
-        // a quoted name is another function.
+        // a quoted name in upper case is the same function.
         assert!(sql.contains("snowmock_ceil(\"A\", 1)"), "{sql}");
         // Any other scale, with the name as written.
         assert!(
@@ -2446,7 +2448,10 @@ mod tests {
             "{sql}"
         );
         assert!(sql.contains("TO DAY"), "{sql}");
-        assert!(sql.contains("snowmock_unknown('CEIL', \"A\")"), "{sql}");
+        assert!(
+            sql.contains(r#"snowmock_ceil("A") AS """CEIL""(A)""#),
+            "{sql}"
+        );
         assert!(sql.ends_with("LIMIT 1 OFFSET 2"), "{sql}");
     }
 

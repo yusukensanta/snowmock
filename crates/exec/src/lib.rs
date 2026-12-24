@@ -910,7 +910,12 @@ fn engine_error(e: &DataFusionError) -> SfError {
         return names::invalid_identifier(name);
     }
     if text.contains("Invalid function") {
-        return names::unknown(text.split('\'').nth(1).unwrap_or("?"));
+        let name = text.split('\'').nth(1).unwrap_or("?");
+        return if name.contains('.') {
+            names::unknown_in_schema(name)
+        } else {
+            snowmock_sql::unknown_function(name)
+        };
     }
     SfError::not_supported(format!("this query in the engine ({text})"))
 }

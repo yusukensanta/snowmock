@@ -724,13 +724,21 @@ fn functions_give_the_values_recorded_later() {
         ("position('','abc',9)", "0"),
         ("position('','abc',-1)", "1"),
         ("position(true,'true')", "1"),
-        ("position(1.5::float,'1.5')", "1"),
         ("position('1','2026-01-01'::date)", "7"),
         ("regexp_replace(1.5::float,'1','2')", "'2.5'"),
         ("regexp_count(true,'t')", "1"),
-        ("regexp_like(1.5::float,'1.5')", "true"),
         ("regexp_like('2026-01-01'::date,'2026.*')", "true"),
         ("regexp_replace(true,'t','x')", "'xrue'"),
+        ("regexp_replace('ab','a|ab','x')", "'xb'"),
+        ("regexp_replace('ab','z','x\\\\')", "'ab'"),
+        ("regexp_like('a','a**')", "true"),
+        ("regexp_like('&','[a&&b]')", "true"),
+        ("regexp_like(':','[[:]')", "true"),
+        ("regexp_like(chr(11),'\\\\s')", "false"),
+        ("regexp_instr('abcb','(b)(c)',1,1,1,'e',2)", "4"),
+        ("regexp_instr('abcb','(b)(c)',1,1,0,'e',2)", "3"),
+        ("position('','')", "1"),
+        ("\"CEIL\"(1.5)", "2"),
         ("atanh(-1)", "-inf"),
         ("ln('nan'::float)", "nan"),
         ("ln('inf'::float)", "inf"),
@@ -745,6 +753,84 @@ fn functions_give_the_values_recorded_later() {
 #[allow(clippy::too_many_lines)] // a list of calls
 fn functions_fail_with_the_errors_recorded_later() {
     let cases = [
+        (
+            "regexp_like('a','\\\\Aa')",
+            "100048",
+            "2201B",
+            r"Invalid regular expression: '\Aa', invalid escape sequence: \A",
+        ),
+        (
+            "regexp_like('a','a\\\\z')",
+            "100048",
+            "2201B",
+            r"Invalid regular expression: 'a\z', invalid escape sequence: \z",
+        ),
+        (
+            "regexp_like('a','\\\\pL')",
+            "100048",
+            "2201B",
+            r"Invalid regular expression: '\pL', invalid escape sequence: \p",
+        ),
+        (
+            "regexp_like('a','a{1001}')",
+            "100048",
+            "2201B",
+            "Invalid regular expression: 'a{1001}', invalid repetition size: {1001}",
+        ),
+        (
+            "regexp_like('a','a\\\\')",
+            "100048",
+            "2201B",
+            r"Invalid regular expression: 'a\', trailing \",
+        ),
+        (
+            "regexp_like('a','[z-a]')",
+            "100048",
+            "2201B",
+            "Invalid regular expression: '[z-a]', invalid character class range: z-a",
+        ),
+        (
+            "regexp_like('a','(?:a)')",
+            "100048",
+            "2201B",
+            "Invalid regular expression: '(?:a)', no argument for repetition operator: ?",
+        ),
+        (
+            "regexp_like('a','[[:foo:]]')",
+            "100048",
+            "2201B",
+            "Invalid regular expression: '[[:foo:]]', invalid character class range: [:foo:]",
+        ),
+        (
+            "regexp_instr('abcb','b',1,1,2)",
+            "100050",
+            "22023",
+            "Invalid parameter value: 2. Reason: Return option must be 0, 1, or NULL",
+        ),
+        (
+            "bit_and(1) over ()",
+            "002060",
+            "42601",
+            "Invalid function type [BIT_AND] for window function.",
+        ),
+        (
+            "foo(1) over ()",
+            "002060",
+            "42601",
+            "Invalid function type [FOO] for window function.",
+        ),
+        (
+            "public.foo(1)",
+            "002141",
+            "42601",
+            "Unknown user-defined function PUBLIC.FOO.",
+        ),
+        (
+            "row(1)",
+            "002090",
+            "42601",
+            "Unsupported: SELECT list element with multiple columns.",
+        ),
         (
             "regexp_count('abc','(')",
             "100048",
@@ -965,7 +1051,6 @@ fn unknown_functions_fail() {
         "sha512('a')",
         "digest('a','md5')",
         // Not recorded in these forms.
-        "string_agg('a', ',') over (order by 1)",
         "bool_and(distinct true)",
         "string_agg('a', ',') within group (order by 1)",
         "foo(x => 1)",
@@ -1005,6 +1090,7 @@ fn with_table() -> (Service, String) {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)] // a list of queries
 fn functions_over_a_table_do_what_is_recorded() {
     let session = with_table();
     let cases = [
@@ -1018,6 +1104,8 @@ fn functions_over_a_table_do_what_is_recorded() {
             "NULL, 0.6931471805599453, 1.6094379124341003",
         ),
         ("coalesce(1, ln(n)) from t1 order by id", "1.0, 1.0, 1.0"),
+        ("id from t1 where (1,2) = row(1,2) order by id", "1, 2, 3"),
+        ("nth_value(id,'2') over (order by id) from t1", "2, 2, 2"),
         // The numbers aren't Snowflake's: the branch counts its own rows.
         (
             "max(a) = min(b) from (select iff(id = 3, random(7), null) a, \
@@ -1063,7 +1151,37 @@ fn functions_over_a_table_do_what_is_recorded() {
             "22023",
             "argument 1 to function RANDOM needs to be constant, found 'T1.ID'".into(),
         ),
-        // Reads its arguments first, as `datepart(year, d)` does. Not recorded.
+        (
+            "nth_value(id,null) over (order by id) from t1".into(),
+            "001046",
+            "22023",
+            "Invalid value [null] for function 'NTH_VALUE', parameter 2: n in nth_value cannot be null".into(),
+        ),
+        (
+            "nth_value(id,-1.5) over (order by id) from t1".into(),
+            "001015",
+            "22023",
+            "argument 2 to function NTH_VALUE needs to be constant, found 'CAST(-1.5 AS NUMBER(18,0))'".into(),
+        ),
+        (
+            "rank() from t1".into(),
+            "002064",
+            "42601",
+            "Missing window specification for function [RANK()].".into(),
+        ),
+        (
+            "nth_value(id,1) from t1".into(),
+            "002064",
+            "42601",
+            "Missing window specification for function [NTH_VALUE(T1.ID, 1)].".into(),
+        ),
+        (
+            "foo(id) over () from t1".into(),
+            "002060",
+            "42601",
+            "Invalid function type [FOO] for window function.".into(),
+        ),
+        // Reads its arguments first, as `datepart(year, d)` does.
         (
             "foo(nope) from t1".into(),
             "000904",
@@ -1071,7 +1189,6 @@ fn functions_over_a_table_do_what_is_recorded() {
             "invalid identifier 'NOPE'".into(),
         ),
     ];
-    // The last three aren't recorded.
     for call in [
         "first_value(id)",
         "nth_value(id,1)",
@@ -1092,7 +1209,8 @@ fn functions_over_a_table_do_what_is_recorded() {
             format!("Window function type [{name}] requires ORDER BY in window specification."),
         ));
     }
-    for name in ["FIRST_VALUE", "LAST_VALUE"] {
+    // The last two aren't recorded.
+    for name in ["FIRST_VALUE", "LAST_VALUE", "LAG", "NTILE"] {
         cases.push((
             format!("{name}(id) from t1"),
             "002064",
@@ -1105,4 +1223,51 @@ fn functions_over_a_table_do_what_is_recorded() {
         .map(|c| (c.0.as_str(), c.1, c.2, c.3.as_str()))
         .collect();
     errors(&session, "", &cases);
+}
+
+/// The text of these isn't Snowflake's yet: a cast gives `1.0` for `1::float`.
+#[test]
+fn functions_refuse_types_with_another_text() {
+    let session = session();
+    let time = "'10:00:00'::time";
+    let timestamp = "'2026-01-01 10:00:00'::timestamp";
+    let mut calls = vec![];
+    for value in ["1::float", time, timestamp] {
+        calls.extend([
+            format!("position('1', {value})"),
+            format!("ascii({value})"),
+            format!("regexp_like({value}, '1.*')"),
+            format!("{value} rlike '1.*'"),
+        ]);
+    }
+    for value in [time, timestamp] {
+        calls.extend([
+            format!("regexp_replace({value}, '1')"),
+            format!("regexp_count({value}, '1')"),
+            format!("regexp_instr({value}, '1')"),
+        ]);
+    }
+    for call in calls {
+        let error = column(&session, &format!("select {call}")).unwrap_err();
+        assert_eq!(error.code.as_str(), "SNOWMOCK-0001", "{call}");
+    }
+}
+
+#[test]
+fn a_default_can_not_call_an_unknown_function() {
+    let session = session();
+    for default in ["now()", "1 + instr('a', 'a')", "\"now\"()"] {
+        let sql = format!("create table t9 (a timestamp default {default})");
+        let error = column(&session, &sql).unwrap_err();
+        assert_eq!(error.code.as_str(), "002139", "{default}");
+        assert_eq!(error.sqlstate.as_str(), "02000", "{default}");
+    }
+    for default in [
+        "current_timestamp()",
+        "\"CURRENT_TIMESTAMP\"()",
+        "'x' || trim(' a ')",
+    ] {
+        let sql = format!("create or replace table t9 (a varchar default {default})");
+        column(&session, &sql).unwrap();
+    }
 }

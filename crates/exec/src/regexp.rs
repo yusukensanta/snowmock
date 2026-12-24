@@ -384,7 +384,7 @@ fn replace(
 }
 
 /// The character at which the match that `occurrence` names starts, or that its
-/// `group` does, or 0. With `after` it is the character after the match.
+/// `group` does, or 0. With `after` it is the character after the match or group.
 fn instr(
     compiled: &Compiled,
     text: &str,
@@ -538,7 +538,14 @@ impl ScalarUDFImpl for Matcher {
         let types = if (2..=arguments.len()).contains(&types.len()) {
             types.iter().zip(arguments).map(|(ty, argument)| {
                 if *argument == DataType::Utf8 {
-                    text_type(ty)
+                    // These read a float as text before snowmock had its own, so they
+                    // still do, though the text of some differs from Snowflake's.
+                    let float = self.kind != Kind::Like && ty.is_floating();
+                    if float {
+                        Some(DataType::Utf8)
+                    } else {
+                        text_type(ty)
+                    }
                 } else {
                     // What [`crate::int_args`] made of a number.
                     matches!(ty, DataType::Int64 | DataType::Null).then_some(DataType::Int64)
@@ -635,14 +642,21 @@ impl ScalarUDFImpl for Matcher {
                             let Some(compiled) = compiled else {
                                 return Ok(None);
                             };
-                            if compiled.parameters.extract {
-                                let call = "the parameter 'e' of REGEXP_INSTR";
+                            if !(0..=1).contains(&option) {
+                                let message = format!(
+                                    "Invalid parameter value: {option}. Reason: Return option \
+                                     must be 0, 1, or NULL"
+                                );
+                                return Err(sf(SfError::new("100050", "22023", message)));
+                            }
+                            // Recorded for a group with 'e' only.
+                            let extract = compiled.parameters.extract;
+                            if extract && group < 1 {
+                                let call = "the parameter 'e' of REGEXP_INSTR without a group";
                                 return Err(sf(SfError::not_supported(call)));
                             }
-                            if option != 0 && (option != 1 || group > 0) {
-                                let call = format!(
-                                    "REGEXP_INSTR with the option {option} and the group {group}"
-                                );
+                            if !extract && group > 0 && option == 1 {
+                                let call = "the option 1 of REGEXP_INSTR with a group but no 'e'";
                                 return Err(sf(SfError::not_supported(call)));
                             }
                             let at = (position, occurrence);

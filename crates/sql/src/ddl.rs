@@ -7,6 +7,7 @@ use sqlparser::ast::{
     RenameTableNameKind, SchemaName, Statement, TableConstraint, UnaryOperator,
 };
 
+use crate::functions::check_default;
 use crate::names::{ObjName, canon, obj_name};
 use crate::select::literal;
 use crate::types::sf_type;
@@ -128,6 +129,11 @@ fn create_table(ct: &CreateTable) -> SfResult<Compiled> {
         .iter()
         .map(column)
         .collect::<SfResult<Vec<_>>>()?;
+    for option in ct.columns.iter().flat_map(|column| &column.options) {
+        if let ColumnOption::Default(expr) = &option.option {
+            check_default(expr)?;
+        }
+    }
     for constraint in &ct.constraints {
         let (cols, pk) = match constraint {
             TableConstraint::PrimaryKey(pk) => (&pk.columns, true),

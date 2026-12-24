@@ -1,24 +1,48 @@
 //! Calls that the engine reads otherwise than Snowflake.
 
 use std::collections::HashSet;
+use std::ops::ControlFlow;
 use std::sync::LazyLock;
 
+use snowmock_core::{SfError, SfResult};
 use sqlparser::ast::{
-    Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments, ObjectNamePart, UnaryOperator,
-    Value, WindowFrame, WindowFrameBound, WindowFrameUnits, WindowType,
+    Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, ObjectNamePart, Select,
+    SelectItem, UnaryOperator, Value, WindowFrame, WindowFrameBound, WindowFrameUnits, WindowType,
+    visit_expressions,
 };
 
-/// The function that a call of one that Snowflake doesn't have becomes. Its first
-/// argument is the name; the engine plans the others before it fails, as Snowflake
-/// reports a column that doesn't exist first.
+/// The function that a call becomes that Snowflake refuses for its name. The first
+/// argument is the name and the second one of the forms below; the engine plans the
+/// others before it fails, as Snowflake reports a column that doesn't exist first.
 pub const UNKNOWN: &str = "snowmock_unknown";
+
+/// A call of a function that Snowflake doesn't have.
+pub const CALL: &str = "call";
+/// The same with `OVER`.
+pub const WINDOW: &str = "window";
+/// A call of one of [`WINDOW_ONLY`] without `OVER`.
+pub const NO_WINDOW: &str = "no window";
+/// `ROW` as an item of a select list.
+pub const ITEM: &str = "item";
+
+/// Functions that need an `OVER` and are no aggregates in the engine either.
+pub const WINDOW_ONLY: [&str; 8] = [
+    "rank",
+    "dense_rank",
+    "row_number",
+    "lag",
+    "ntile",
+    "lead",
+    "percent_rank",
+    "cume_dist",
+];
 
 /// The list of Snowflake's functions.
 const REGISTRY: &str = include_str!("../../../registry/features.yaml");
 
 /// Functions that Snowflake has and that the registry names in no entry of their
 /// own.
-const PARTLY_LISTED: [&str; 11] = [
+const PARTLY_LISTED: [&str; 12] = [
     "bit_and",
     "bit_or",
     "bit_xor",
@@ -26,107 +50,11 @@ const PARTLY_LISTED: [&str; 11] = [
     "dayofweek",
     "dayofweekiso",
     "dayofyear",
+    "row",
     "weekiso",
     "weekofyear",
     "yearofweek",
     "yearofweekiso",
-];
-
-/// Functions of the engine that may or may not exist on Snowflake. They run until
-/// that is recorded (#384).
-const NOT_RECORDED: [&str; 92] = [
-    "approx_percentile_cont_with_weight",
-    "array_add",
-    "array_any_value",
-    "array_avg",
-    "array_concat",
-    "array_dims",
-    "array_distance",
-    "array_element",
-    "array_empty",
-    "array_extract",
-    "array_has",
-    "array_has_all",
-    "array_has_any",
-    "array_indexof",
-    "array_intersect",
-    "array_join",
-    "array_ndims",
-    "array_normalize",
-    "array_pop_back",
-    "array_pop_front",
-    "array_positions",
-    "array_product",
-    "array_push_back",
-    "array_push_front",
-    "array_remove_all",
-    "array_remove_n",
-    "array_replace",
-    "array_replace_all",
-    "array_replace_n",
-    "array_resize",
-    "array_scale",
-    "array_subtract",
-    "array_union",
-    "arrow_field",
-    "arrow_metadata",
-    "arrow_try_cast",
-    "cast_to_type",
-    "element_at",
-    "list_add",
-    "list_any_value",
-    "list_avg",
-    "list_cat",
-    "list_compact",
-    "list_concat",
-    "list_contains",
-    "list_dims",
-    "list_distance",
-    "list_distinct",
-    "list_element",
-    "list_empty",
-    "list_except",
-    "list_extract",
-    "list_has",
-    "list_has_all",
-    "list_has_any",
-    "list_indexof",
-    "list_intersect",
-    "list_join",
-    "list_length",
-    "list_max",
-    "list_ndims",
-    "list_normalize",
-    "list_pop_back",
-    "list_pop_front",
-    "list_position",
-    "list_positions",
-    "list_prepend",
-    "list_product",
-    "list_push_back",
-    "list_push_front",
-    "list_remove",
-    "list_remove_all",
-    "list_remove_n",
-    "list_repeat",
-    "list_replace",
-    "list_replace_all",
-    "list_replace_n",
-    "list_resize",
-    "list_reverse",
-    "list_scale",
-    "list_slice",
-    "list_subtract",
-    "list_sum",
-    "list_to_string",
-    "list_union",
-    "list_zip",
-    "make_list",
-    "map_extract",
-    "map_values",
-    "try_cast_to_type",
-    "union_extract",
-    "with_metadata",
 ];
 
 /// The names of Snowflake's functions in the registry, in lower case.
@@ -167,22 +95,95 @@ fn listed() -> &'static HashSet<String> {
 pub fn is_function(name: &str) -> bool {
     listed().contains(name)
         || PARTLY_LISTED.contains(&name)
-        || NOT_RECORDED.contains(&name)
         // Calls that snowmock writes.
         || name.starts_with("snowmock_")
 }
 
-/// Makes a call of a function that Snowflake doesn't have one of [`UNKNOWN`]. The
-/// engine has more functions, and needs some itself: `TRIM(s)` is its `btrim`. The
-/// name of `function` is in lower case.
+/// `002139` for the function `name`.
+#[must_use]
+pub fn unknown_function(name: &str) -> SfError {
+    let name = name.to_ascii_uppercase();
+    SfError::new(
+        "002139",
+        "02000",
+        format!("SQL compilation error:\nUnknown function {name}."),
+    )
+}
+
+/// The name of a function in lower case. A quoted one counts if it is in upper case,
+/// as Snowflake's own names are.
+fn lower_case(id: &Ident) -> Option<String> {
+    let is_upper = !id.value.contains(|c: char| c.is_ascii_lowercase());
+    (id.quote_style.is_none() || is_upper).then(|| id.value.to_ascii_lowercase())
+}
+
+/// Fails if the default `expr` of a column calls a function that Snowflake doesn't
+/// have.
+pub(crate) fn check_default(expr: &Expr) -> SfResult<()> {
+    let found = visit_expressions(expr, |e| {
+        if let Expr::Function(function) = e
+            && let [ObjectNamePart::Identifier(id)] = function.name.0.as_slice()
+            && !lower_case(id).is_some_and(|name| is_function(&name))
+        {
+            return ControlFlow::Break(unknown_function(&id.value));
+        }
+        ControlFlow::Continue(())
+    });
+    match found {
+        ControlFlow::Break(error) => Err(error),
+        ControlFlow::Continue(()) => Ok(()),
+    }
+}
+
+/// Makes a call that Snowflake refuses for its name one of [`UNKNOWN`]. The engine
+/// has more functions, and needs some itself: `TRIM(s)` is its `btrim`. The name of
+/// `function` is in lower case unless it is quoted.
 pub(crate) fn refuse_unknown(function: &mut Function) {
-    let [ObjectNamePart::Identifier(id)] = function.name.0.as_slice() else {
+    let [ObjectNamePart::Identifier(id)] = function.name.0.as_mut_slice() else {
         return;
     };
-    if is_function(&id.value) {
-        return;
+    if id.quote_style.is_some()
+        && let Some(name) = lower_case(id).filter(|name| is_function(name))
+    {
+        *id = Ident::new(name);
     }
-    let mut args = vec![Expr::value(Value::SingleQuotedString(id.value.clone()))];
+    let form = match (is_function(&id.value), &function.over) {
+        (true, None) if WINDOW_ONLY.contains(&id.value.as_str()) => NO_WINDOW,
+        (true, _) => return,
+        (false, None) => CALL,
+        (false, Some(_)) => WINDOW,
+    };
+    refuse(function, form);
+}
+
+/// Refuses `ROW` where it is an item of the select list. It works elsewhere, as in
+/// `(1, 2) = ROW(1, 2)`.
+pub(crate) fn refuse_row(select: &mut Select) {
+    for item in &mut select.projection {
+        let (SelectItem::UnnamedExpr(item) | SelectItem::ExprWithAlias { expr: item, .. }) = item
+        else {
+            continue;
+        };
+        let mut expr = item;
+        while let Expr::Nested(inner) = expr {
+            expr = inner;
+        }
+        if let Expr::Function(function) = expr
+            && let [ObjectNamePart::Identifier(id)] = function.name.0.as_slice()
+            && lower_case(id).is_some_and(|name| name == "row")
+        {
+            refuse(function, ITEM);
+        }
+    }
+}
+
+/// Makes `function` a call of [`UNKNOWN`] in this `form`.
+fn refuse(function: &mut Function, form: &str) {
+    let name = function.name.0.iter().filter_map(ObjectNamePart::as_ident);
+    let name = name.map(|id| id.value.clone()).collect();
+    let mut args: Vec<_> = [name, form.to_string()]
+        .map(|text| Expr::value(Value::SingleQuotedString(text)))
+        .into();
     if let FunctionArguments::List(list) = &mut function.args {
         for arg in std::mem::take(&mut list.args) {
             if let FunctionArg::Unnamed(FunctionArgExpr::Expr(arg))
@@ -351,14 +352,22 @@ mod tests {
             })
         };
         for (text, call) in [
-            ("strpos(a, 'b')", "snowmock_unknown('strpos', a, 'b')"),
+            (
+                "strpos(a, 'b')",
+                "snowmock_unknown('strpos', 'call', a, 'b')",
+            ),
             (
                 "var(distinct a) over (order by b)",
-                "snowmock_unknown('var', a)",
+                "snowmock_unknown('var', 'window', a)",
             ),
-            ("foo()", "snowmock_unknown('foo')"),
-            ("foo(x => 1)", "snowmock_unknown('foo', 1)"),
-            ("foo(*)", "snowmock_unknown('foo')"),
+            ("foo()", "snowmock_unknown('foo', 'call')"),
+            ("foo(x => 1)", "snowmock_unknown('foo', 'call', 1)"),
+            ("foo(*)", "snowmock_unknown('foo', 'call')"),
+            ("rank()", "snowmock_unknown('rank', 'no window')"),
+            ("rank() OVER (ORDER BY a)", "rank() OVER (ORDER BY a)"),
+            (r#""UPPER"(a)"#, "upper(a)"),
+            (r#""FOO"(a)"#, "snowmock_unknown('FOO', 'call', a)"),
+            ("row(a, b)", "row(a, b)"),
             ("position(a, b)", "position(a, b)"),
             ("snowmock_neg(a)", "snowmock_neg(a)"),
         ] {
@@ -382,7 +391,15 @@ mod tests {
         ] {
             assert!(is_function(name), "{name}");
         }
-        for name in ["btrim", "instr", "string_agg", "datepart", "row", "", "foo"] {
+        for name in [
+            "btrim",
+            "instr",
+            "string_agg",
+            "datepart",
+            "list_sum",
+            "",
+            "foo",
+        ] {
             assert!(!is_function(name), "{name}");
         }
     }

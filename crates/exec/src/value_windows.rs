@@ -2,12 +2,11 @@
 //!
 //! What Snowflake does (recorded, #384):
 //!
-//! - `FIRST_VALUE`, `LAST_VALUE`, `NTH_VALUE`, `RANK`, `DENSE_RANK`, `ROW_NUMBER`, `LAG`
-//!   and `NTILE` need an `ORDER BY` (`002061`). `LEAD`, `PERCENT_RANK` and `CUME_DIST` are
-//!   treated the same, which isn't recorded.
-//! - `FIRST_VALUE` and `LAST_VALUE` need an `OVER` (`002064`), and so does `NTH_VALUE` here.
-//! - The position of `NTH_VALUE` is a whole constant (`001015`) above 0 (`001046` for 0,
-//!   `100050` below).
+//! - `FIRST_VALUE`, `LAST_VALUE`, `NTH_VALUE`, `RANK`, `DENSE_RANK`, `ROW_NUMBER`, `LAG`,
+//!   `LEAD`, `NTILE`, `PERCENT_RANK` and `CUME_DIST` need an `OVER` (`002064`) with an
+//!   `ORDER BY` (`002061`).
+//! - The position of `NTH_VALUE` is a whole constant (`001015`) above 0 (`001046` for 0
+//!   and NULL, `100050` below), which can be a string.
 //!
 //! Without a frame the value functions read the whole partition, which
 //! `snowmock-sql` writes into the query: here a default frame looks like a written
@@ -15,28 +14,17 @@
 
 use datafusion::common::ScalarValue;
 use datafusion::error::Result;
-use datafusion::logical_expr::Expr;
 use datafusion::logical_expr::planner::{
     ExprPlanner, PlannerResult, RawAggregateExpr, RawWindowExpr,
 };
+use datafusion::logical_expr::{Expr, lit};
 use snowmock_core::SfError;
+use snowmock_sql::WINDOW_ONLY;
 
-use crate::int_args::{constant_integer, constant_value, sf};
+use crate::int_args::{constant_integer, constant_value, is_text, sf};
 
 /// The functions that read values of the partition.
 const VALUES: [&str; 3] = ["first_value", "last_value", "nth_value"];
-
-/// The others that need an `ORDER BY`.
-const RANKS: [&str; 8] = [
-    "rank",
-    "dense_rank",
-    "row_number",
-    "lag",
-    "ntile",
-    "lead",
-    "percent_rank",
-    "cume_dist",
-];
 
 /// `expr` as Snowflake writes a column or a constant in its messages.
 pub(crate) fn written(expr: &Expr) -> String {
@@ -64,13 +52,32 @@ pub(crate) fn not_constant(function: &str, at: usize, found: &str) -> SfError {
     )
 }
 
-/// Checks the position `n` of `NTH_VALUE`.
-fn check_position(n: &Expr) -> Result<()> {
+/// `002064`: `function` was called with `args` and no `OVER`.
+pub(crate) fn missing_window(function: &str, args: &[Expr]) -> SfError {
+    let args: Vec<_> = args.iter().map(written).collect();
+    let call = format!("{}({})", function.to_ascii_uppercase(), args.join(", "));
+    SfError::new(
+        "002064",
+        "42601",
+        format!("SQL compilation error:\nMissing window specification for function [{call}]."),
+    )
+}
+
+/// Checks the position `n` of `NTH_VALUE` and makes a number of a string.
+fn check_position(n: &mut Expr) -> Result<()> {
     let Some(ScalarValue::Int64(Some(whole))) = constant_integer(n)? else {
-        return match constant_value(n) {
-            Some(_) => Ok(()),
-            None => Err(sf(not_constant("NTH_VALUE", 2, &written(n)))),
+        let Some(value) = constant_value(n) else {
+            return Err(sf(not_constant("NTH_VALUE", 2, &written(n))));
         };
+        if value.is_null() {
+            return Err(sf(SfError::new(
+                "001046",
+                "22023",
+                "SQL compilation error:\nInvalid value [null] for function 'NTH_VALUE', \
+                 parameter 2: n in nth_value cannot be null",
+            )));
+        }
+        return Ok(());
     };
     let text = written(n);
     if text.parse::<f64>().is_ok_and(|n| n.fract() != 0.0) {
@@ -92,7 +99,12 @@ fn check_position(n: &Expr) -> Result<()> {
                  be a positive integer."
             ),
         ))),
-        _ => Ok(()),
+        _ => {
+            if constant_value(n).is_some_and(|value| is_text(&value.data_type())) {
+                *n = lit(whole);
+            }
+            Ok(())
+        }
     }
 }
 
@@ -100,9 +112,9 @@ fn check_position(n: &Expr) -> Result<()> {
 pub(crate) struct Planner;
 
 impl ExprPlanner for Planner {
-    fn plan_window(&self, expr: RawWindowExpr) -> Result<PlannerResult<RawWindowExpr>> {
+    fn plan_window(&self, mut expr: RawWindowExpr) -> Result<PlannerResult<RawWindowExpr>> {
         let name = expr.func_def.name().to_ascii_lowercase();
-        if !VALUES.contains(&name.as_str()) && !RANKS.contains(&name.as_str()) {
+        if !VALUES.contains(&name.as_str()) && !WINDOW_ONLY.contains(&name.as_str()) {
             return Ok(PlannerResult::Original(expr));
         }
         if expr.order_by.is_empty() {
@@ -117,7 +129,7 @@ impl ExprPlanner for Planner {
             )));
         }
         if name == "nth_value"
-            && let Some(n) = expr.args.get(1)
+            && let Some(n) = expr.args.get_mut(1)
         {
             check_position(n)?;
         }
@@ -129,12 +141,6 @@ impl ExprPlanner for Planner {
         if !VALUES.contains(&name) {
             return Ok(PlannerResult::Original(expr));
         }
-        let args: Vec<_> = expr.args.iter().map(written).collect();
-        let call = format!("{}({})", name.to_ascii_uppercase(), args.join(", "));
-        Err(sf(SfError::new(
-            "002064",
-            "42601",
-            format!("SQL compilation error:\nMissing window specification for function [{call}]."),
-        )))
+        Err(sf(missing_window(name, &expr.args)))
     }
 }

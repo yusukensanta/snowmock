@@ -50,6 +50,9 @@ pub(crate) fn translate(pattern: &str) -> Result<String, String> {
                 Some(count) if !repeatable => {
                     return Err(format!("no argument for repetition operator: {count}"));
                 }
+                Some(count) if !is_size(count) => {
+                    return Err(format!("invalid repetition size: {count}"));
+                }
                 Some(count) => {
                     reader.out.push_str(count);
                     reader.at = start + count.len();
@@ -79,6 +82,12 @@ fn count(text: &str) -> Option<&str> {
     (!least.is_empty() && digits(least) && digits(most)).then(|| &text[..=end])
 }
 
+/// Whether the numbers of a `count` are at most 1000.
+fn is_size(count: &str) -> bool {
+    let mut numbers = count.trim_matches(['{', '}']).split(',');
+    numbers.all(|n| n.is_empty() || n.parse().is_ok_and(|n: u32| n <= 1000))
+}
+
 struct Reader<'a> {
     pattern: &'a str,
     /// The place of the next character.
@@ -100,12 +109,7 @@ impl Reader<'_> {
     /// The escape sequence after a backslash, in square brackets if `in_class`.
     fn escape(&mut self, in_class: bool) -> Result<(), String> {
         let Some(c) = self.next() else {
-            // An open bracket is the reason then.
-            return if in_class {
-                Ok(())
-            } else {
-                Err("incomplete escape sequence at the end of the pattern".to_string())
-            };
+            return Err(r"trailing \".to_string());
         };
         match c {
             'w' => self.members("", WORD),
@@ -120,11 +124,7 @@ impl Reader<'_> {
                 self.out.push('\\');
                 self.out.push(c);
             }
-            'A' | 'z' if !in_class => {
-                self.out.push('\\');
-                self.out.push(c);
-            }
-            'x' | 'p' | 'P' => {
+            'x' => {
                 self.out.push('\\');
                 self.out.push(c);
                 if self.peek() == Some('{') {
@@ -184,13 +184,22 @@ impl Reader<'_> {
                 continue;
             }
             self.member(c)?;
+            let least = &self.pattern[at..self.at];
             let holds_many = c == '\\' && rest[1..].starts_with(CLASS_LETTERS);
             let mut rest = self.pattern[self.at..].chars();
             if !holds_many && rest.next() == Some('-') && rest.next().is_some_and(|c| c != ']') {
                 self.at += 1;
                 self.out.push('-');
+                let start = self.at;
                 if let Some(end) = self.next() {
                     self.member(end)?;
+                }
+                let most = &self.pattern[start..self.at];
+                if let (Some(least), Some(most)) = (character(least), character(most))
+                    && least > most
+                {
+                    let range = &self.pattern[at..self.at];
+                    return Err(format!("invalid character class range: {range}"));
                 }
             }
         }
@@ -206,6 +215,15 @@ impl Reader<'_> {
         self.literal(c);
         Ok(())
     }
+}
+
+/// The character that a `member` of square brackets stands for, if that is plain to
+/// see: itself or an escaped sign.
+fn character(member: &str) -> Option<char> {
+    let mut chars = member.strip_prefix('\\').unwrap_or(member).chars();
+    let c = chars.next()?;
+    let is_plain = chars.next().is_none() && (member.len() == c.len_utf8() || !c.is_alphanumeric());
+    is_plain.then_some(c)
 }
 
 const CLASS_LETTERS: [char; 6] = ['w', 'W', 'd', 'D', 's', 'S'];
@@ -314,18 +332,22 @@ mod tests {
             ("a(?=b)b", format!("{nothing} ?")),
             (r"(a)\1", r"invalid escape sequence: \1".into()),
             (r"\é", r"invalid escape sequence: \é".into()),
-            (
-                r"a\",
-                "incomplete escape sequence at the end of the pattern".into(),
-            ),
-            (r"[a\", r"missing ]: [a\".into()),
+            (r"a\", r"trailing \".into()),
+            (r"[a\", r"trailing \".into()),
+            (r"\Aa", r"invalid escape sequence: \A".into()),
+            (r"a\z", r"invalid escape sequence: \z".into()),
+            (r"\pL", r"invalid escape sequence: \p".into()),
+            ("a{1001}", "invalid repetition size: {1001}".into()),
+            ("a{2,1001}", "invalid repetition size: {2,1001}".into()),
+            ("[z-a]", "invalid character class range: z-a".into()),
+            (r"[a\]-\[]", r"invalid character class range: \]-\[".into()),
             (r"[\b]", r"invalid escape sequence: \b".into()),
             ("[[:foo:]]", "invalid character class range: [:foo:]".into()),
         ] {
             assert_eq!(translate(pattern), Err(reason), "{pattern}");
         }
         // The crate finds these.
-        for pattern in ["[z-a]", r"[a-\d]", r"\p{Foo}", r"\x{", "a{3,2}"] {
+        for pattern in [r"[a-\d]", r"\x{", "a{3,2}"] {
             assert!(
                 regex::Regex::new(&translate(pattern).unwrap()).is_err(),
                 "{pattern}"

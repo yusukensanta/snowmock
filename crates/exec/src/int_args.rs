@@ -354,7 +354,7 @@ fn is_number(ty: &DataType) -> bool {
     ty.is_integer() || ty.is_floating() || is_text(ty) || matches!(ty, DataType::Decimal128(..))
 }
 
-fn is_text(ty: &DataType) -> bool {
+pub(crate) fn is_text(ty: &DataType) -> bool {
     matches!(
         ty,
         DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
