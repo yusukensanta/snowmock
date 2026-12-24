@@ -1,35 +1,206 @@
 # snowmock
 
-A local Snowflake emulator written in Rust: run unmodified Snowflake clients without an account, and learn how Snowflake works inside by building its architecture.
+[![CI](https://github.com/yusukensanta/snowmock/actions/workflows/ci.yml/badge.svg)](https://github.com/yusukensanta/snowmock/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/yusukensanta/snowmock)](https://github.com/yusukensanta/snowmock/releases)
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 
-> **Status: early releases (0.x).** The Snowflake driver protocol works for the Node.js and Python drivers and the Terraform provider (the clients under `clients/` that are tested), with a growing SQL surface; see the compatibility notes for what differs. Not affiliated with or endorsed by Snowflake Inc.
+snowmock is a local emulator of [Snowflake](https://www.snowflake.com), written in Rust. It speaks the Snowflake driver protocol, so the official drivers connect to it without changes. You need no account and spend no credits.
 
-## Why
+> [!WARNING]
+> **snowmock is an early release (0.x) and covers a small part of Snowflake.** Tables, `INSERT` and many `SELECT` queries work. `UPDATE`, `DELETE`, `MERGE`, querying views, transactions and semi-structured data don't work yet. Check [what works](#what-works) before you build on it.
 
-- **Test without an account or credits.** Point the official Node.js, Python or Go driver, the Snowflake CLI, or the Terraform provider at `localhost`.
-- **Learn the internals.** snowmock copies Snowflake's three layers: cloud services (metadata, planning, policies), compute (virtual warehouses) and storage (immutable micro-partitions). Time Travel, zero-copy clone, streams and pruning fall out of the same storage design, and each feature ships with a note on how Snowflake does it.
-- **Measured fidelity.** Every Snowflake command has a level (L0–L3) in `registry/features.yaml`; L3 means verified against real Snowflake.
-- **Known differences are written down.** [docs/compatibility.md](docs/compatibility.md) lists what doesn't match Snowflake yet and what recordings from a real account showed.
+snowmock is an independent project. It is not affiliated with or endorsed by Snowflake Inc.
 
 ## Quick start
 
+Start the server:
+
 ```sh
-docker run --rm -p 8080:8080 ghcr.io/yusukensanta/snowmock:latest
-curl localhost:8080/healthz
+docker run --rm -p 127.0.0.1:8080:8080 ghcr.io/yusukensanta/snowmock:latest
 ```
 
-From source: `cargo run -- --log-format pretty`.
+Connect with the official Python connector (`pip install snowflake-connector-python`):
 
-Image variants: `latest` (server only), `dev` (with Node, Python, Snow CLI, Terraform), `record` (with mitmproxy), `ci`. Build your own mix with `docker build --build-arg WITH_NODE_SDK=true ...`; see `docker/Dockerfile`.
+```python
+import snowflake.connector
+
+conn = snowflake.connector.connect(
+    account="snowmock",
+    user="me",
+    password="anything",  # every password is accepted
+    host="127.0.0.1",
+    port=8080,
+    protocol="http",
+)
+cur = conn.cursor()
+cur.execute("CREATE DATABASE demo")
+cur.execute("USE SCHEMA demo.public")
+cur.execute("CREATE TABLE orders (id INT, customer VARCHAR, amount NUMBER(10,2))")
+cur.execute("INSERT INTO orders VALUES (1, 'Ada', 19.99), (2, 'Ada', 5.00), (3, 'Lin', 42.50)")
+cur.execute("SELECT customer, SUM(amount) FROM orders GROUP BY customer ORDER BY customer")
+print(cur.fetchall())
+# [('Ada', Decimal('24.99')), ('Lin', Decimal('42.50'))]
+conn.close()
+```
+
+<details>
+<summary>Node.js</summary>
+
+Install the driver with `npm install snowflake-sdk`, then save this as `demo.mjs`:
+
+```js
+import snowflake from "snowflake-sdk";
+
+const connection = snowflake.createConnection({
+  account: "snowmock",
+  username: "me",
+  password: "anything",
+  host: "127.0.0.1",
+  port: 8080,
+  protocol: "http",
+});
+await connection.connectAsync();
+connection.execute({
+  sqlText: "SELECT 1 + 1 AS answer",
+  complete: (err, _statement, rows) => {
+    console.log(err ?? rows); // [ { ANSWER: 2 } ]
+    connection.destroy(() => {});
+  },
+});
+```
+
+</details>
+
+<details>
+<summary>Terraform</summary>
+
+```hcl
+terraform {
+  required_providers {
+    snowflake = {
+      source = "snowflakedb/snowflake"
+    }
+  }
+}
+
+provider "snowflake" {
+  organization_name = "SNOWMOCK"
+  account_name      = "LOCAL"
+  user              = "me"
+  password          = "anything"
+  role              = "SYSADMIN"
+  host              = "127.0.0.1"
+  port              = 8080
+  protocol          = "http"
+}
+
+resource "snowflake_warehouse" "etl" {
+  name           = "ETL"
+  warehouse_size = "XSMALL"
+}
+```
+
+Warehouses, account roles and users are tested with apply, plan and destroy. Other resources may not work.
+
+</details>
+
+## What works
+
+| Area | State |
+| --- | --- |
+| Python connector, Node.js driver | Tested on every pull request |
+| Terraform provider | Tested with warehouses, account roles and users |
+| Go driver, Snowflake CLI, other clients | Not tested |
+| Databases, schemas and tables, `SHOW`, `DESCRIBE` | Works, with gaps |
+| `INSERT` and `SELECT`: joins, CTEs, window functions, `QUALIFY` | Works, with gaps |
+| Number types, casts and arithmetic | Compared with a real Snowflake account; [known differences](docs/compatibility.md) are listed |
+| Warehouses, roles and users | Stored, but nothing runs on a warehouse and permissions are not checked |
+| Views, streams, tasks, stages, functions, procedures and policies | `CREATE` succeeds, but they have no effect and can't be queried or run |
+| `UPDATE`, `DELETE`, `MERGE`, `CREATE TABLE … AS SELECT` | Not yet |
+| Transactions, Time Travel, cloning | Not yet |
+| `VARIANT`, `OBJECT`, `ARRAY`, `FLATTEN` | Not yet |
+| `COPY INTO`, `PUT`, `INFORMATION_SCHEMA` | Not yet |
+| Many functions, including `DATEADD`, `DATEDIFF` and `LISTAGG` | Not yet |
+
+Most unsupported statements and functions fail with an error. Some SQL is accepted but behaves differently from Snowflake:
+
+- `COMMIT` and `ROLLBACK` succeed and do nothing.
+- `AT` and `BEFORE` are ignored, so a Time Travel query returns the current rows.
+- `REGEXP_LIKE` matches part of a string, where Snowflake needs the whole string to match.
+- `REGEXP_REPLACE` replaces only the first match.
+- `POSITION(a, b)` takes its arguments in the opposite order.
+- `TO_CHAR` returns a format such as `'YYYY-MM'` as plain text instead of applying it.
+
+[docs/compatibility.md](docs/compatibility.md) has more known differences. If you find one that isn't listed, please [open an issue](https://github.com/yusukensanta/snowmock/issues/new/choose).
+
+## Install
+
+**Container image.** `ghcr.io/yusukensanta/snowmock` is published for x86-64 and ARM64. Use a version tag such as `0.14.10` in CI, so a new release can't change your results.
+
+| Tag | Contents |
+| --- | --- |
+| `latest` | The server only |
+| `dev` | Also Node.js, Python, the Snowflake CLI and Terraform |
+| `record` | Also Node.js and mitmproxy, for recording driver traffic |
+| `ci` | Also Node.js and Python |
+
+**Binary.** Download one for your platform from the [releases page](https://github.com/yusukensanta/snowmock/releases).
+
+**From source.** With [Rust](https://rustup.rs) installed:
+
+```sh
+git clone https://github.com/yusukensanta/snowmock
+cd snowmock
+cargo run --release -- --host 127.0.0.1 --log-format pretty
+```
+
+## Configuration
+
+Each option can be a flag or an environment variable.
+
+| Flag | Variable | Default | Meaning |
+| --- | --- | --- | --- |
+| `--host` | `SNOWMOCK_HOST` | `0.0.0.0` | Address to listen on |
+| `--port` | `SNOWMOCK_PORT` | `8080` | Port to listen on |
+| `--data-dir` | `SNOWMOCK_DATA_DIR` | none | Where to keep data; without it, everything is in memory and lost on exit |
+| `--log` | `SNOWMOCK_LOG` | `info` | Log filter, such as `info,snowmock_sql=debug` |
+| `--log-format` | `SNOWMOCK_LOG_FORMAT` | `json` | `json` or `pretty` |
+
+To keep data between container runs, mount a directory that your user can write to:
+
+```sh
+mkdir -p snowmock-data
+docker run --rm -p 127.0.0.1:8080:8080 --user "$(id -u):$(id -g)" \
+  -v "$PWD/snowmock-data:/data" -e SNOWMOCK_DATA_DIR=/data \
+  ghcr.io/yusukensanta/snowmock:latest
+```
+
+`GET /healthz` answers once the server is ready.
+
+## Security
+
+snowmock is for testing and learning. It accepts any password and doesn't check permissions, so anyone who can reach the port can read and change all data. Keep it on your own machine or a private network, and don't load sensitive data. To report a vulnerability, see [SECURITY.md](SECURITY.md).
+
+## How it works
+
+snowmock is also a way to learn how Snowflake works inside. It follows Snowflake's three layers:
+
+- **Cloud services** parse SQL and keep the catalog, in memory or in SQLite.
+- **Compute** runs queries with [Apache DataFusion](https://datafusion.apache.org).
+- **Storage** writes tables as immutable Parquet files, modelled on Snowflake's micro-partitions. Column statistics let a query skip files it doesn't need.
+
+The [internals notes](docs/internals) explain each area and compare it with Snowflake. The [decision records](docs/adr) explain why it is built this way.
 
 ## Roadmap
 
-Milestones M0–M8 track the plan, from the driver protocol (M1) through storage, SQL breadth, Time Travel, governance and Terraform, warehouses and the scheduler, monitoring, to v1.0. See the [milestones](https://github.com/yusukensanta/snowmock/milestones).
+Next come wider SQL support, then Time Travel and transactions, access control, warehouses and scheduling, and monitoring. The [milestones](https://github.com/yusukensanta/snowmock/milestones) have the details. Until 1.0, any release may change behaviour.
+
+[`registry/features.yaml`](registry/features.yaml) tracks each Snowflake command and function with a level, from L0 (not supported) to L3 (verified against Snowflake). Nothing has reached L3 yet, and some functions that work are still marked L0.
 
 ## Contributing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md). Issues labelled `good first issue` are a good start.
+Bug reports that compare snowmock with Snowflake are especially useful. See [CONTRIBUTING.md](CONTRIBUTING.md) for setup and workflow.
 
-## Licence
+## License
 
-Apache-2.0. "Snowflake" is a trademark of Snowflake Inc.; snowmock is an independent project.
+[Apache-2.0](LICENSE). "Snowflake" is a trademark of Snowflake Inc.
