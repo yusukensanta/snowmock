@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.14.10](https://github.com/yusukensanta/snowmock/compare/v0.14.9...v0.14.10) (2026-12-24)
+
+
+### Bug Fixes
+
+* **exec:** plan nested COALESCE, NVL, NVL2 and BETWEEN once per level ([#376](https://github.com/yusukensanta/snowmock/issues/376)) ([7a7a8a5](https://github.com/yusukensanta/snowmock/commit/7a7a8a5d2fced721ee9461de29a1848047817cb3))
+
 ## [0.14.9](https://github.com/yusukensanta/snowmock/compare/v0.14.8...v0.14.9) (2026-12-24)
 
 
