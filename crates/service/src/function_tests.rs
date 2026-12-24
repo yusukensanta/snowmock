@@ -1,0 +1,680 @@
+//! Functions compared with recordings from a real Snowflake account (#384).
+//!
+//! The statements and results are what was recorded on 2026-12-25. Line numbers
+//! in messages are left out, as snowmock doesn't track them.
+
+use std::sync::Arc;
+
+use snowmock_core::{SfError, Timestamp, Value, VirtualClock};
+
+use crate::{Credentials, RequestedContext, Service};
+
+fn session() -> (Service, String) {
+    let clock = VirtualClock::starting_at(Timestamp::from_micros(0));
+    let service = Service::new(Arc::new(clock));
+    let user = Credentials {
+        account: None,
+        user: Some("alice".into()),
+    };
+    let login = service.login(&user, &RequestedContext::default());
+    let token = login.unwrap().session_token;
+    for sql in [
+        "create database d",
+        "create schema if not exists d.s",
+        "use schema d.s",
+    ] {
+        service.execute(&token, sql).unwrap();
+    }
+    (service, token)
+}
+
+fn shown(value: &Value) -> String {
+    match value {
+        Value::Null => "NULL".into(),
+        Value::Boolean(b) => b.to_string(),
+        Value::Text(text) => format!("'{text}'"),
+        Value::Float(x) if x.is_nan() => "nan".into(),
+        Value::Float(x) if x.is_finite() => format!("{x:?}"),
+        Value::Float(x) => x.to_string(),
+        Value::Number { unscaled, scale: 0 } => unscaled.to_string(),
+        other => format!("{other:?}"),
+    }
+}
+
+/// The last column of the result of `sql`.
+fn column((service, token): &(Service, String), sql: &str) -> Result<String, SfError> {
+    let result = service.execute(token, sql).map_err(|e| e.error)?;
+    let last = result.rows.iter().map(|row| shown(row.last().unwrap()));
+    Ok(last.collect::<Vec<_>>().join(", "))
+}
+
+fn values(session: &(Service, String), from: &str, cases: &[(&str, &str)]) {
+    let mut wrong = Vec::new();
+    for (expr, want) in cases {
+        let got = column(session, &format!("select {expr}{from}"));
+        if got.as_deref() != Ok(*want) {
+            wrong.push(format!("{expr}: {got:?}, not {want}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Cases with the code, the state and the end of the message of their errors.
+fn errors(session: &(Service, String), from: &str, cases: &[(&str, &str, &str, &str)]) {
+    let mut wrong = Vec::new();
+    for (expr, code, state, message) in cases {
+        let got = column(session, &format!("select {expr}{from}"));
+        let same = got.as_ref().is_err_and(|e| {
+            e.code == *code && e.sqlstate == *state && e.message.ends_with(message)
+        });
+        if !same {
+            wrong.push(format!("{expr}: {got:?}, not {code} {message}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn functions_give_the_recorded_values() {
+    let cases = [
+        ("position('b','abc')", "2"),
+        ("position('','abc')", "1"),
+        ("position('b','abcb',3)", "4"),
+        ("position('b','abcb',0)", "2"),
+        ("position('b','abcb',-1)", "2"),
+        ("position('b','abcb',5)", "0"),
+        ("position(null,'abc')", "NULL"),
+        ("position('b' in 'abc')", "2"),
+        ("charindex('b','abcb',3)", "4"),
+        ("position('É','éÉ')", "2"),
+        ("position(1,212)", "2"),
+        ("regexp_like('abc','b')", "false"),
+        ("regexp_like('abc','a.c')", "true"),
+        ("regexp_like('abc','^b')", "false"),
+        ("regexp_like('ABC','abc','i')", "true"),
+        ("regexp_like('ABC','abc','ic')", "false"),
+        ("regexp_like('a\\nb','a.b')", "false"),
+        ("regexp_like('a\\nb','a.b','s')", "true"),
+        ("regexp_like('a\\nb','a$','m')", "false"),
+        ("regexp_like('','')", "true"),
+        ("regexp_like('abc','')", "false"),
+        ("regexp_like(null,'a')", "NULL"),
+        ("regexp_like('abc','a.c',null)", "NULL"),
+        ("rlike('abc','b')", "false"),
+        ("'abc' rlike 'b'", "false"),
+        ("'abc' regexp 'b'", "false"),
+        ("'abc' rlike 'a.*'", "true"),
+        ("'abc' not rlike 'b'", "true"),
+        ("regexp_like(123,'1.3')", "true"),
+        ("regexp_replace('abcb','b','x')", "'axcx'"),
+        ("regexp_replace('abcb','b')", "'ac'"),
+        ("regexp_replace('abcb','b','x',3)", "'abcx'"),
+        ("regexp_replace('abcb','b','x',1,2)", "'abcx'"),
+        ("regexp_replace('abcb','b','x',1,0)", "'axcx'"),
+        ("regexp_replace('abcb','B','x',1,0,'i')", "'axcx'"),
+        ("regexp_replace('ab','(a)(b)','\\\\2\\\\1')", "'ba'"),
+        ("regexp_replace('ab','(a)(b)','$2$1')", "'$2$1'"),
+        ("regexp_replace('ab','(a)(b)','\\\\0-')", "'ab-'"),
+        ("regexp_replace('ab','','-')", "'ab'"),
+        ("regexp_replace('abc','x*','-')", "'-a-b-c-'"),
+        ("regexp_replace('abcb','b',null)", "NULL"),
+        ("regexp_replace('abcb','b','x',9)", "'abcb'"),
+        ("regexp_replace('abcb','b','x',1,3)", "'abcb'"),
+        ("regexp_replace('a.b','.','x')", "'xxx'"),
+        ("regexp_replace('a.b','\\\\.','x')", "'axb'"),
+        ("regexp_replace('a$b','b','$1')", "'a$$1'"),
+        ("regexp_replace('ab','b','\\\\\\\\')", "'a\\'"),
+        ("ascii('é')", "195"),
+        ("ascii('')", "0"),
+        ("ascii(null)", "NULL"),
+        ("ascii('€')", "226"),
+        ("ascii('abc')", "97"),
+        ("ascii(12)", "49"),
+        ("ln(null)", "NULL"),
+        ("ln(1)", "0.0"),
+        ("log(10,100)", "2.0"),
+        ("log(2,8)", "3.0"),
+        ("acos(1)", "0.0"),
+        ("acosh(1)", "0.0"),
+        // 1.3169578969248166 on Snowflake.
+        ("round(acosh(2), 15)", "1.316957896924817"),
+        ("atanh(1)", "inf"),
+        ("sqrt(4)", "2.0"),
+        ("factorial(0)", "1"),
+        ("factorial(5)", "120"),
+        ("factorial(2.5)", "6"),
+        ("factorial(null)", "NULL"),
+        ("ln('nan'::float)", "nan"),
+        ("sqrt('inf'::float)", "inf"),
+        ("acos('nan'::float)", "nan"),
+        ("power(0,-1)", "inf"),
+        ("exp(1000)", "inf"),
+        ("regexp_like('ab','a|ab')", "true"),
+    ];
+    values(&session(), "", &cases);
+}
+
+/// The rows with `like` are recorded.
+#[test]
+fn a_backslash_in_a_constant_is_read_once() {
+    let cases = [
+        (r"'\\3'", r"'\3'"),
+        (r"length('\\3')", "2"),
+        (r"replace('a\\b', '\\', '/')", "'a/b'"),
+        (r"split_part('a\\b', '\\', 2)", "'b'"),
+        (r"'a\\b' = 'a\\b'", "true"),
+        (r"'a\\b' like 'a\\b'", "true"),
+        (r"'a\b' like $$a\b$$", "false"),
+        (r"$$a\b$$ like $$a\b$$", "true"),
+        (r"'\\$'", r"'\$'"),
+        (r"'\\$$t'", r"'\$$t'"),
+        (r"'\\$$t$'", r"'\$$t$'"),
+        (r"'a%b' like 'a\\%b'", "false"),
+        (r"case 'a\\' when 'a\\' then 'it''s \\' end", r"'it's \'"),
+        (r"'a\\b'::varchar(3)", r"'a\b'"),
+    ];
+    values(&session(), "", &cases);
+}
+
+#[test]
+#[allow(clippy::too_many_lines)] // a table
+fn functions_fail_with_the_recorded_errors() {
+    let cases = [
+        (
+            "regexp_like('abc','a.c','x')",
+            "100050",
+            "22023",
+            "Invalid parameter value: x. Reason: Unknown parameter: 'x'",
+        ),
+        (
+            "regexp_like('abc','(')",
+            "100048",
+            "2201B",
+            "Invalid regular expression: '(', missing ): (",
+        ),
+        (
+            "regexp_like('abc','a.c','z')",
+            "100050",
+            "22023",
+            "Invalid parameter value: z. Reason: Unknown parameter: 'z'",
+        ),
+        (
+            "regexp_replace('ab','(a)(b)','\\\\3')",
+            "100077",
+            "2201B",
+            "Replace string could not be rewritten, pattern: '(a)(b)', replace string: '\\3', reason: invalid replace group reference in replace string",
+        ),
+        (
+            "regexp_replace('abcb','b','x',0)",
+            "100050",
+            "22023",
+            "Invalid parameter value: 0. Reason: Position must be positive",
+        ),
+        (
+            "regexp_replace('abcb','b','x',1,-1)",
+            "100050",
+            "22023",
+            "Invalid parameter value: -1. Reason: Occurrence must not be negative",
+        ),
+        (
+            "regexp_replace('ab','(','x')",
+            "100048",
+            "2201B",
+            "Invalid regular expression: '(', missing ): (",
+        ),
+        (
+            "ln(0)",
+            "100043",
+            "2201E",
+            "Invalid floating point operation: log(e,0)",
+        ),
+        (
+            "ln(-1)",
+            "100043",
+            "2201E",
+            "Invalid floating point operation: log(e,-1)",
+        ),
+        (
+            "ln('a')",
+            "100038",
+            "22018",
+            "Numeric value 'a' is not recognized",
+        ),
+        (
+            "log(100)",
+            "000938",
+            "22023",
+            "not enough arguments for function [LOG], expected 2, got 1",
+        ),
+        (
+            "log(1,5)",
+            "100043",
+            "2201E",
+            "Invalid floating point operation: log(1,5)",
+        ),
+        (
+            "log(0,5)",
+            "100043",
+            "2201E",
+            "Invalid floating point operation: log(0,5)",
+        ),
+        (
+            "log(10,0)",
+            "100043",
+            "2201E",
+            "Invalid floating point operation: log(10,0)",
+        ),
+        (
+            "log(10,-1)",
+            "100043",
+            "2201E",
+            "Invalid floating point operation: log(10,-1)",
+        ),
+        (
+            "log(-2,4)",
+            "100043",
+            "2201E",
+            "Invalid floating point operation: log(-2,4)",
+        ),
+        (
+            "acos(2)",
+            "100044",
+            "22P01",
+            "Invalid floating point operation: acos(2)",
+        ),
+        (
+            "acos(-2)",
+            "100044",
+            "22P01",
+            "Invalid floating point operation: acos(-2)",
+        ),
+        (
+            "asin(2)",
+            "100044",
+            "22P01",
+            "Invalid floating point operation: asin(2)",
+        ),
+        (
+            "acosh(0)",
+            "100044",
+            "22P01",
+            "Invalid floating point operation: acosh(0)",
+        ),
+        (
+            "atanh(2)",
+            "100044",
+            "22P01",
+            "Invalid floating point operation: atanh(2)",
+        ),
+        (
+            "sqrt(-1)",
+            "100044",
+            "22P01",
+            "Invalid floating point operation: sqrt(-1)",
+        ),
+        (
+            "factorial(-1)",
+            "100045",
+            "22003",
+            "Numeric value is out of range, error: Input of factorial function can't be negative. -1 is invalid.",
+        ),
+        (
+            "factorial(34)",
+            "100045",
+            "22003",
+            "Numeric value is out of range, error: 34 is too large for factorial function.",
+        ),
+        (
+            "ln(0::number)",
+            "100043",
+            "2201E",
+            "Invalid floating point operation: log(e,0)",
+        ),
+        (
+            "ln('0')",
+            "100043",
+            "2201E",
+            "Invalid floating point operation: log(e,0)",
+        ),
+        (
+            "power(-8,1/3)",
+            "100053",
+            "2201F",
+            "Invalid floating point operation: pow(-8, 0.333333)",
+        ),
+        (
+            "char_length('ab')",
+            "002139",
+            "02000",
+            "Unknown function CHAR_LENGTH.",
+        ),
+        (
+            "character_length('ab')",
+            "002139",
+            "02000",
+            "Unknown function CHARACTER_LENGTH.",
+        ),
+        (
+            "make_date(2026,1,2)",
+            "002139",
+            "02000",
+            "Unknown function MAKE_DATE.",
+        ),
+        ("btrim('a')", "002139", "02000", "Unknown function BTRIM."),
+        (
+            "strpos('abc','b')",
+            "002139",
+            "02000",
+            "Unknown function STRPOS.",
+        ),
+        ("to_hex(255)", "002139", "02000", "Unknown function TO_HEX."),
+    ];
+    errors(&session(), "", &cases);
+}
+
+const WINDOW_ROWS: &str = " v from (select column1 g, column2 x from values \
+    (1, 1), (1, 2), (1, 4), (2, 3), (2, null)) order by g, x";
+
+#[test]
+fn window_functions_give_the_recorded_values() {
+    let cases = [
+        (
+            "last_value(x) over (order by x)",
+            "NULL, NULL, NULL, NULL, NULL",
+        ),
+        (
+            "last_value(x) over (partition by g order by x)",
+            "4, 4, 4, NULL, NULL",
+        ),
+        (
+            "last_value(x) over (order by x rows between unbounded preceding and current row)",
+            "1, 2, 4, 3, NULL",
+        ),
+        ("last_value(x) over (order by x desc)", "1, 1, 1, 1, 1"),
+        (
+            "last_value(x ignore nulls) over (order by x)",
+            "4, 4, 4, 4, 4",
+        ),
+        (
+            "last_value(x) ignore nulls over (order by x)",
+            "4, 4, 4, 4, 4",
+        ),
+        ("first_value(x) over (order by x)", "1, 1, 1, 1, 1"),
+        (
+            "first_value(x) over (order by x desc)",
+            "NULL, NULL, NULL, NULL, NULL",
+        ),
+        (
+            "first_value(x ignore nulls) over (order by x desc)",
+            "4, 4, 4, 4, 4",
+        ),
+        ("nth_value(x,2) over (order by x)", "2, 2, 2, 2, 2"),
+        (
+            "nth_value(x,2) over (partition by g order by x)",
+            "2, 2, 2, NULL, NULL",
+        ),
+        (
+            "nth_value(x,2) ignore nulls over (order by x desc)",
+            "3, 3, 3, 3, 3",
+        ),
+        (
+            "nth_value(x,2) over (order by x rows between unbounded preceding and current row)",
+            "NULL, 2, 2, 2, 2",
+        ),
+        ("sum(x) over (order by x)", "1, 3, 10, 6, 10"),
+        ("max(x) over (order by x)", "1, 2, 4, 3, 4"),
+    ];
+    values(&session(), WINDOW_ROWS, &cases);
+}
+
+#[test]
+fn window_functions_fail_with_the_recorded_errors() {
+    let cases = [
+        (
+            "last_value(x) over ()",
+            "002061",
+            "42601",
+            "Window function type [LAST_VALUE] requires ORDER BY in window specification.",
+        ),
+        (
+            "last_value(x) over (partition by g)",
+            "002061",
+            "42601",
+            "Window function type [LAST_VALUE] requires ORDER BY in window specification.",
+        ),
+        (
+            "nth_value(x,0) over (order by x)",
+            "001046",
+            "22023",
+            "Invalid value [0] for function 'NTH_VALUE', parameter 2: N (i.e., second argument) cannot be zero.",
+        ),
+    ];
+    errors(&session(), WINDOW_ROWS, &cases);
+}
+
+/// Rows with a NULL, with a value that has no logarithm and with a pattern that
+/// isn't valid.
+const ROWS: &str = " v from (select column1 i, column2 x, column3 s, column4 p, column5 r from values \
+    (1, 4, 'abcb', 'a.*', '\\\\0!'), (2, 1, 'b', 'b', '-'), (3, null, null, null, null), \
+    (4, 0, 'ab', '(', '\\\\1'), (5, -1, 'é', 'x*', '$1'))";
+
+/// The rows of [`ROWS`] as they are after the filters in `rest`, in order.
+fn rows(rest: &str) -> String {
+    format!("{ROWS} {rest} order by i")
+}
+
+#[test]
+fn functions_read_columns() {
+    let cases = [
+        ("position('b', s)", "2, 1, NULL, 2, 0"),
+        ("position('b', s, i + 2)", "4, 0, NULL, 0, 0"),
+        ("position(p, s)", "0, 1, NULL, 0, 0"),
+        ("position('b', 'abcb', x)", "4, 2, NULL, 2, 2"),
+        ("ascii(s)", "97, 98, NULL, 97, 195"),
+        ("regexp_like(s, 'a.*b')", "true, false, NULL, true, false"),
+        ("s not rlike 'a.*'", "false, true, NULL, false, true"),
+        (
+            "regexp_replace(s, 'b', p)",
+            "'aa.*ca.*', 'b', NULL, 'a(', 'é'",
+        ),
+        (
+            "regexp_replace(s, 'b', 'x', i)",
+            "'axcx', 'b', NULL, 'ab', 'é'",
+        ),
+        (
+            "iff(x > 0, ln(x) >= 0, null)",
+            "true, true, NULL, NULL, NULL",
+        ),
+        (
+            "case when x > 0 then log(2, x) end",
+            "2.0, 0.0, NULL, NULL, NULL",
+        ),
+        (
+            "case when x < 0 then 0 when x = 0 then 1 else sqrt(x) end",
+            "2.0, 1.0, NULL, 1.0, 0.0",
+        ),
+        (
+            "nvl(iff(x < 1, 0, null), ln(iff(x = 1, x, 1)))",
+            "0.0, 0.0, 0.0, 0.0, 0.0",
+        ),
+        (
+            "coalesce(iff(x < 0, -1, null), sqrt(x))",
+            "2.0, 1.0, NULL, 0.0, -1.0",
+        ),
+        (
+            "nvl2(iff(x < 0, 1, null), 0, factorial(x))",
+            "24, 1, NULL, 1, 0",
+        ),
+        ("decode(x, -1, 0, sqrt(x))", "2.0, 1.0, NULL, 0.0, 0.0"),
+        (
+            "iff(p = '(', null, regexp_like(s, p))",
+            "true, true, NULL, NULL, false",
+        ),
+        (
+            "iff(p = '(', null, regexp_replace('ab', p, r))",
+            "'ab!', 'a-', NULL, NULL, '$1a$1b$1'",
+        ),
+        (
+            "iff(x between -1 and 1, acos(x), 9) = 9",
+            "true, false, true, false, false",
+        ),
+    ];
+    values(&session(), &rows(""), &cases);
+}
+
+#[test]
+fn bad_input_from_a_column_fails() {
+    let log = |x| format!("Invalid floating point operation: log(e,{x})");
+    let (minus, zero) = (log("-1"), log("0"));
+    let cases = [
+        ("ln(iff(x = 0, 1, x))", "100043", "2201E", minus.as_str()),
+        ("ln(iff(x = -1, 1, x))", "100043", "2201E", zero.as_str()),
+        ("sqrt(x)", "100044", "22P01", "sqrt(-1)"),
+        ("acos(x - 4)", "100044", "22P01", "acos(-3)"),
+        ("factorial(x)", "100045", "22003", "-1 is invalid."),
+        ("power(x, 0.5)", "100053", "2201F", "pow(-1, 0.5)"),
+        ("regexp_like(s, p)", "100048", "2201B", "missing ): ("),
+        ("regexp_replace(s, p)", "100048", "2201B", "missing ): ("),
+        (
+            "regexp_replace(s, 'a', r)",
+            "100077",
+            "2201B",
+            "in replace string",
+        ),
+        (
+            "regexp_replace(s, 'a', 'b', x)",
+            "100050",
+            "22023",
+            "Position must be positive",
+        ),
+    ];
+    let first = |expr: &str| format!("{expr}{}", rows(""));
+    let owned: Vec<_> = cases.iter().map(|c| first(c.0)).collect();
+    let cases = cases.iter().zip(&owned);
+    let cases: Vec<_> = cases
+        .map(|(c, sql)| (sql.as_str(), c.1, c.2, c.3))
+        .collect();
+    errors(&session(), "", &cases);
+}
+
+/// A condition guards the ones after it, those of joins and of the select list.
+#[test]
+fn conditions_guard_functions() {
+    let t = "(select column1 i, column2 x, column3 s, column4 p from values \
+        (1, 4, 'abcb', 'a.*'), (2, 1, 'b', 'b'), (3, null, null, null), (4, 0, 'ab', '('), \
+        (5, -1, 'é', 'x*'))";
+    let cases = [
+        (format!("i from {t} where x > 0 and ln(x) > 1"), "1"),
+        (
+            format!("i from {t} where x > 0 and (ln(x) > 1 or sqrt(x) = 1) order by i"),
+            "1, 2",
+        ),
+        (
+            format!("i from {t} where x >= 0 and factorial(x) = 1 order by i"),
+            "2, 4",
+        ),
+        (
+            format!("i from {t} where p <> '(' and regexp_like(s, p) order by i"),
+            "1, 2",
+        ),
+        (format!("i from {t} where p <> '(' and not s rlike p"), "5"),
+        (format!("ln(x) from {t} where x = 1"), "0.0"),
+        (
+            format!(
+                "ln(x) from (select x from {t} where x > 0 order by i limit 9) where ln(x) = 0"
+            ),
+            "0.0",
+        ),
+        (
+            format!("a.i from {t} a join {t} b on a.i = b.i where a.x > 0 and ln(a.x) > 1"),
+            "1",
+        ),
+        (
+            format!("a.i from {t} a join (select 1 i) b on a.i = b.i where ln(a.x) > 1"),
+            "1",
+        ),
+        (
+            format!("a.i from {t} a join (select 1 i) b on a.i = b.i where regexp_like(a.s, a.p)"),
+            "1",
+        ),
+        (format!("sum(iff(x > 0, sqrt(x), 0)) from {t}"), "3.0"),
+        (
+            format!("count(*) from {t} where iff(x > 0, ln(x), -1) = -1"),
+            "3",
+        ),
+    ];
+    let cases: Vec<_> = cases
+        .iter()
+        .map(|(sql, want)| (sql.as_str(), *want))
+        .collect();
+    values(&session(), "", &cases);
+}
+
+/// 20,000 rows, more than the engine evaluates at once.
+fn many_rows() -> String {
+    let digits = "(select column1 d from values (0),(1),(2),(3),(4),(5),(6),(7),(8),(9))";
+    format!(
+        " from (select a.d + 10 * b.d + 100 * c.d + 1000 * d.d + 10000 * e.d n from {digits} a, \
+         {digits} b, {digits} c, {digits} d, (select column1 d from values (0),(1)) e)"
+    )
+}
+
+#[test]
+fn functions_read_every_batch() {
+    let cases = [
+        (
+            "count(iff(regexp_like(n::varchar, '1.*9'), 1, null))",
+            "1111",
+        ),
+        ("sum(length(regexp_replace(n::varchar, '1')))", "70890"),
+        ("count(iff(position('19', n) > 0, 1, null))", "1578"),
+        ("count(iff(n < 18000, null, sqrt(n - 18000)))", "2000"),
+        ("count(distinct factorial(n % 20))", "19"),
+    ];
+    values(&session(), &many_rows(), &cases);
+}
+
+#[test]
+fn random_numbers_are_signed_and_a_seed_repeats_them() {
+    let session = session();
+    let cases = [
+        (
+            "min(random()) < -9000000000000000000 and max(random()) > 9000000000000000000",
+            "true",
+        ),
+        ("count(distinct random())", "20000"),
+        ("count(distinct random(7))", "20000"),
+        ("count(iff(random(7) = random(7), 1, null))", "20000"),
+        ("count(iff(random(7) = random(8), 1, null))", "0"),
+        ("count(iff(random() = random(), 1, null))", "0"),
+    ];
+    values(&session, &many_rows(), &cases);
+    let seeded = format!("select random(7) r{} order by r limit 3", many_rows());
+    let first = column(&session, &seeded).unwrap();
+    assert_eq!(column(&session, &seeded).unwrap(), first);
+    let one = column(&session, "select random(7)").unwrap();
+    let rows = column(&session, "select random(7) from values (1), (2), (3)").unwrap();
+    let rows: Vec<_> = rows.split(", ").collect();
+    assert_eq!(rows[0], one);
+    assert!(rows[1] != one && rows[2] != one && rows[1] != rows[2]);
+    let whole = column(&session, "select random(1.5) = random(1.5)").unwrap();
+    assert_eq!(whole, "true");
+    errors(
+        &session,
+        "",
+        &[
+            (
+                "random(null)",
+                "100050",
+                "22023",
+                "Invalid parameter value: NULL. Reason: seed must not be NULL",
+            ),
+            (
+                "random('a')",
+                "100038",
+                "22018",
+                "Numeric value 'a' is not recognized",
+            ),
+        ],
+    );
+}

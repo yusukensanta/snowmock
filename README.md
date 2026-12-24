@@ -127,9 +127,6 @@ Most unsupported statements and functions fail with an error. Some SQL is accept
 - `COMMIT` and `ROLLBACK` succeed and do nothing. Every `INSERT` is kept, even with autocommit off.
 - `AT` and `BEFORE` are ignored, so a Time Travel query returns the current rows.
 - `SAMPLE` and `TABLESAMPLE` are ignored, so the query returns every row.
-- `REGEXP_LIKE` matches part of a string, where Snowflake needs the whole string to match.
-- `REGEXP_REPLACE` replaces only the first match.
-- `POSITION(a, b)` takes its arguments in the opposite order.
 - `TO_CHAR` returns a format such as `'YYYY-MM'` as plain text instead of applying it.
 
 [docs/coverage.md](docs/coverage.md) lists the state of every command and function, and [docs/compatibility.md](docs/compatibility.md) has more known differences. If you find one that isn't listed, please [open an issue](https://github.com/yusukensanta/snowmock/issues/new/choose).

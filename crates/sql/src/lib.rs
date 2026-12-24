@@ -16,6 +16,7 @@
 //! Anything else is reported as not supported, with a Snowflake-style error.
 
 mod ddl;
+mod functions;
 mod generic;
 mod limits;
 pub mod names;
@@ -37,6 +38,7 @@ use snowmock_catalog::{ColumnDef, CreateMode, TableKind};
 use snowmock_core::{SfError, SfResult, SfType, Value};
 use sqlparser::ast::Statement;
 
+pub use functions::UNKNOWN;
 pub use generic::ObjectAlter;
 pub use limits::{is_large, stack_size};
 pub use names::ObjName;

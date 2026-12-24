@@ -3050,6 +3050,7 @@ dependencies = [
  "arrow",
  "async-trait",
  "datafusion",
+ "regex",
  "snowmock-catalog",
  "snowmock-core",
  "snowmock-sql",

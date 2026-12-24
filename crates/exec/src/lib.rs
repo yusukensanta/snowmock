@@ -15,6 +15,7 @@
 //! runtimes. Callers in async code should call it from a blocking task.
 
 mod aggregates;
+mod args;
 mod arith;
 mod average;
 mod branches;
@@ -26,6 +27,7 @@ mod date_part;
 mod date_trunc;
 mod decimal_step;
 mod decode;
+mod domains;
 mod exact_statistics;
 mod grand_totals;
 mod guard;
@@ -46,7 +48,9 @@ mod null_args;
 mod number_funcs;
 mod outer_refs;
 mod plan_widths;
+mod random;
 mod recursive_types;
+mod regexp;
 mod round_types;
 mod set_numbers;
 mod shift;
@@ -54,10 +58,12 @@ mod sized;
 mod strict_nulls;
 mod table;
 mod text_lengths;
+mod text_search;
 mod time_scale;
 mod timestamp_scale;
 mod timestamp_tz;
 mod unions;
+mod value_windows;
 mod week;
 mod widen;
 mod widths;
@@ -83,6 +89,7 @@ use datafusion::error::DataFusionError;
 use datafusion::execution::FunctionRegistry as _;
 use datafusion::execution::{SessionStateBuilder, TaskContext};
 use datafusion::logical_expr::ColumnarValue;
+use datafusion::logical_expr::planner::ExprPlanner;
 use datafusion::logical_expr::simplify::SimplifyContext;
 use datafusion::optimizer::OptimizerRule;
 use datafusion::optimizer::simplify_expressions::ExprSimplifier;
@@ -653,6 +660,7 @@ fn context(
     ctx.register_expr_planner(Arc::new(branches::Planner::new()))
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
     register_aggregates(&mut ctx)?;
+    register_checked(&mut ctx)?;
     for f in now::functions(&time.time_zone)
         .into_iter()
         .chain(iff::functions())
@@ -686,6 +694,8 @@ fn context(
     ctx.register_udf(date_trunc::date_trunc_function());
     strict_nulls::wrap_all(&ctx);
     null_args::wrap_all(&ctx);
+    // Last, as `position` is also an alias of the engine's `strpos`.
+    ctx.register_udf(null_args::wrap(Arc::new(text_search::position())));
     for t in tables {
         let fills = t.columns.iter().map(|c| fill(&ctx, c)).collect();
         let table = SnowTable::new(
@@ -724,6 +734,26 @@ fn register_aggregates(ctx: &mut SessionContext) -> SfResult<()> {
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
     SessionContext::register_udaf(ctx, average::function());
     SessionContext::register_udaf(ctx, median::function());
+    Ok(())
+}
+
+/// Functions in place of the engine's that share their names and not their rules.
+fn register_checked(ctx: &mut SessionContext) -> SfResult<()> {
+    let planners: [Arc<dyn ExprPlanner>; 3] = [
+        Arc::new(domains::Planner),
+        Arc::new(random::Planner),
+        Arc::new(value_windows::Planner),
+    ];
+    for planner in planners {
+        ctx.register_expr_planner(planner)
+            .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
+    }
+    for f in domains::functions()
+        .chain(regexp::functions())
+        .chain([text_search::ascii(), random::function()])
+    {
+        SessionContext::register_udf(ctx, f);
+    }
     Ok(())
 }
 
@@ -820,6 +850,10 @@ async fn plan(
         .and_then(coerce::rewrite)
         .and_then(|p| ltz::rewrite(p, time_zone, columns))
         .map_err(|e| engine_error(&e))?;
+    if sql.contains("random(") && random::is_seeded(&plan).map_err(|e| engine_error(&e))? {
+        let options = state.config_mut().options_mut();
+        options.execution.target_partitions = 1;
+    }
     Ok(DataFrame::new(state, plan))
 }
 
@@ -878,7 +912,16 @@ fn engine_error(e: &DataFusionError) -> SfError {
         );
     }
     if text.contains("Invalid function") {
-        let name = text.split('\'').nth(1).unwrap_or("?").to_ascii_uppercase();
+        let name = text.split('\'').nth(1).unwrap_or("?");
+        if let Some(name) = name.strip_prefix(snowmock_sql::UNKNOWN) {
+            let name = name.to_ascii_uppercase();
+            return SfError::new(
+                "002139",
+                "02000",
+                format!("SQL compilation error:\nUnknown function {name}."),
+            );
+        }
+        let name = name.to_ascii_uppercase();
         return SfError::new(
             "002140",
             "42601",

@@ -13,6 +13,7 @@
 //! Snowflake would give the column. A name repeated within one projection gets
 //! a suffix the engine needs and [`column_name`] removes.
 
+use crate::functions;
 use crate::limits;
 use crate::placeholder::{Placeholder, Positions};
 use crate::source::{Source, computed_name};
@@ -27,8 +28,8 @@ use sqlparser::ast::{
     FunctionArgExpr, FunctionArgumentList, FunctionArguments, GroupByExpr, Ident, JoinConstraint,
     JoinOperator, ObjectName, ObjectNamePart, Query, RenameSelectItem, Select, SelectItem,
     SelectItemQualifiedWildcardKind, SetExpr, TableAlias, TableAliasColumnDef, TableFactor,
-    TableWithJoins, TimezoneInfo, Visit, VisitMut, Visitor, VisitorMut, WildcardAdditionalOptions,
-    visit_relations,
+    TableWithJoins, TimezoneInfo, ValueWithSpan, Visit, VisitMut, Visitor, VisitorMut,
+    WildcardAdditionalOptions, visit_relations,
 };
 use sqlparser::tokenizer::Span;
 
@@ -188,7 +189,19 @@ impl VisitorMut for Normalize<'_> {
                         id.value = id.value.to_ascii_lowercase();
                     }
                 }
+                functions::hide_unknown(f);
+                functions::default_frame(f);
             }
+            Expr::Like {
+                escape_char: None,
+                pattern,
+                ..
+            }
+            | Expr::ILike {
+                escape_char: None,
+                pattern,
+                ..
+            } => functions::plain_backslashes(pattern),
             Expr::Cast {
                 kind,
                 expr: inner,
@@ -196,6 +209,13 @@ impl VisitorMut for Normalize<'_> {
                 ..
             } => engine_cast(kind, inner, data_type),
             _ => {}
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_value(&mut self, value: &mut ValueWithSpan) -> ControlFlow<()> {
+        if let sqlparser::ast::Value::SingleQuotedString(text) = &mut value.value {
+            value.value = string_literal(std::mem::take(text));
         }
         ControlFlow::Continue(())
     }
@@ -210,6 +230,7 @@ impl VisitorMut for Normalize<'_> {
         timestamp_tz_cast(expr);
         decode_case(expr);
         case_marker(expr);
+        functions::regexp_operator(expr);
         ControlFlow::Continue(())
     }
 }
@@ -703,7 +724,7 @@ fn scaled_ceil_floor(f: &mut Function) {
 }
 
 /// A call to the engine function `name` with `args`.
-fn call(name: &str, args: Vec<Expr>) -> Expr {
+pub(crate) fn call(name: &str, args: Vec<Expr>) -> Expr {
     Expr::Function(Function {
         name: ObjectName::from(vec![Ident::new(name)]),
         uses_odbc_syntax: false,
@@ -1926,7 +1947,13 @@ fn string_literal(text: String) -> sqlparser::ast::Value {
         return V::SingleQuotedString(text);
     }
     let mut tag = String::new();
-    while text.contains(&format!("${tag}$")) {
+    // The first end mark has to be the last one, also after a text that ends with
+    // a dollar sign.
+    let ends_early = |tag: &str| {
+        let end = format!("${tag}$");
+        format!("{text}{end}").find(&end) != Some(text.len())
+    };
+    while ends_early(&tag) {
         tag.push('t');
     }
     V::DollarQuotedString(DollarQuotedString {

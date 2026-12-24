@@ -17,6 +17,7 @@ datafusion.workspace = true
 arrow.workspace = true
 tokio.workspace = true
 async-trait.workspace = true
+regex.workspace = true
 
 [lints]
 workspace = true

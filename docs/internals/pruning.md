@@ -30,7 +30,7 @@ Why in `snowmock-exec` and not `snowmock-optimizer`: see [ADR 0008](../adr/0008-
 ## Differences
 
 - **Statistics are min, max and NULL count only.** Snowflake also keeps distinct counts and other metadata. There's no Bloom-filter-style membership test (`contained` returns unknown), so `IN` lists prune only through their min/max.
-- **Filters the pruner can't express prune nothing.** Examples: `id % 2 = 0`, most functions on the column, comparisons between two columns. Snowflake's compiler has more rewrites.
+- **Filters the pruner can't express prune nothing.** Examples: `id % 2 = 0`, most functions on the column (`REGEXP_LIKE` prunes by the plain text its pattern starts with, see [functions](functions.md)), comparisons between two columns. Snowflake's compiler has more rewrites.
 - **Partitions are rows, not megabytes.** `rows_per_partition` (100 000 by default) decides the partition size, so pruning ratios on small data won't match Snowflake's.
 - **No clustering.** Partitions follow insert order: each `INSERT` writes its own partitions, and nothing reclusters them. Data loaded in order prunes well; shuffled data doesn't, just as in Snowflake without a clustering key.
 - **No join or `LIMIT` pruning.** Snowflake can also prune at run time from join results and stop reading early for `LIMIT`. snowmock prunes only from a table's own filters.
