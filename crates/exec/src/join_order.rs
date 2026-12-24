@@ -306,6 +306,10 @@ struct Pair {
 }
 
 impl Pair {
+    fn inputs(&self) -> BTreeSet<usize> {
+        self.left.1.union(&self.right.1).copied().collect()
+    }
+
     /// The inputs of one side and of the other, both ways round.
     fn sides(&self) -> [(&BTreeSet<usize>, &BTreeSet<usize>); 2] {
         [(&self.left.1, &self.right.1), (&self.right.1, &self.left.1)]
@@ -327,7 +331,8 @@ impl Part {
 /// The inputs of a tree of inner joins and what is known about their order.
 struct Order {
     pairs: Vec<Pair>,
-    /// The inputs that each other condition reads.
+    /// The inputs that each condition reads, those of `pairs` included. Without the
+    /// ones that can fail.
     conditions: Vec<BTreeSet<usize>>,
     /// What isn't joined yet.
     rest: Vec<Part>,
@@ -363,6 +368,7 @@ impl Order {
             .flat_map(split_conjunction)
             .filter(|c| !can_fail(c))
             .map(reads)
+            .chain(pairs.iter().filter(|pair| !pair.can_fail).map(Pair::inputs))
             .collect();
         let mut rest = Vec::with_capacity(inputs.len());
         for (at, &input) in inputs.iter().enumerate() {
@@ -415,8 +421,8 @@ impl Order {
     /// - a later part whose keys can't, unless a pair leads from it to the first other
     ///   than by `joined`. That pair would then be missing in the join, which could
     ///   match far more rows;
-    /// - an earlier part that no pair reads, but a condition that can't fail does, as
-    ///   in `FROM p, b JOIN a ON a.id = b.s::INT WHERE b.day >= p.lo`.
+    /// - an earlier part that can't get a key any more, but that a condition that can't
+    ///   fail reads, as in `FROM p, b JOIN a ON a.id = b.s::INT WHERE b.day >= p.lo`.
     fn next(&self, joined: &Part) -> Option<usize> {
         let mut waiting: Vec<usize> = Vec::new();
         let mut groups = Vec::new();
@@ -435,7 +441,7 @@ impl Order {
             }
         }
         let first = waiting.first().copied()?;
-        let before = |&at: &usize| !self.has_pair(at) && self.is_compared(joined, at);
+        let before = |&at: &usize| !self.may_get_key(joined, at) && self.is_compared(joined, at);
         Some((0..first).find(before).unwrap_or(first))
     }
 
@@ -520,15 +526,13 @@ impl Order {
         })
     }
 
-    /// Whether a pair reads the part `at` of the rest and another part.
-    fn has_pair(&self, at: usize) -> bool {
+    /// Whether a pair reads the part `at` of the rest, which has no key yet, and a
+    /// further one.
+    fn may_get_key(&self, joined: &Part, at: usize) -> bool {
         self.rest.get(at).is_some_and(|part| {
-            let mut pairs = self.pairs.iter();
-            pairs.any(|pair| {
-                let mut inputs = pair.left.1.union(&pair.right.1);
-                (part.is_read(&pair.left.1) || part.is_read(&pair.right.1))
-                    && inputs.any(|input| !part.inputs.contains(input))
-            })
+            let known = |i: &usize| joined.inputs.contains(i) || part.inputs.contains(i);
+            let mut pairs = self.pairs.iter().map(Pair::inputs);
+            pairs.any(|inputs| part.is_read(&inputs) && !inputs.iter().all(known))
         })
     }
 
@@ -886,6 +890,13 @@ mod tests {
                 .to_string(),
             "q, m, p, y, z where y.id = z.id and m.id = coalesce(y.s::int, z.x) \
              and y.k >= p.lo and y.k <= q.hi"
+                .to_string(),
+            // It has an `=`, but none that can be a key.
+            "m, y, z, (select * from (values (3), (2)) e(k)) e where y.id = z.id \
+             and m.id = coalesce(y.s::int, z.x) and e.k + z.id = y.k"
+                .to_string(),
+            "y join z on y.id = z.id join (select * from (values (3), (2)) e(k)) e \
+             on e.k + z.id = y.k join m on m.id = coalesce(y.s::int, z.x)"
                 .to_string(),
             // A NULL-safe key is one, also in the `WHERE`.
             "(select k - 3 as k, id from y where id in (2, 4)) e, y cross join z cross join m \
