@@ -787,7 +787,7 @@ mod tests {
     /// Every way in which the parts below fit together, three queries deep.
     #[test]
     fn no_short_statement_is_written_out_to_many_columns() {
-        let froms = [
+        let tables = [
             "#",
             "# p, # q",
             "(# p join # q on true)",
@@ -802,7 +802,7 @@ mod tests {
             "* rename c2 as c1",
         ];
         let mut layers: Vec<String> = Vec::new();
-        for from in froms {
+        for from in tables {
             for list in lists {
                 if from != "#" || !list.contains("p.") {
                     layers.push(format!("select {list} from {from}"));
