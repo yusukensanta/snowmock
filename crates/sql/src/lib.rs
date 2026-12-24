@@ -38,7 +38,7 @@ use snowmock_core::{SfError, SfResult, SfType, Value};
 use sqlparser::ast::Statement;
 
 pub use generic::ObjectAlter;
-pub use limits::stack_size;
+pub use limits::{is_large, stack_size};
 pub use names::ObjName;
 pub use placeholder::Placeholder;
 pub use query::{

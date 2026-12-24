@@ -5,10 +5,14 @@
 //! there are conditions. Rules that look at the whole of each part then take time that
 //! grows with the square of their number, so this module groups them again.
 
-use datafusion::common::tree_node::{Transformed, TreeNode};
+use datafusion::common::DFSchema;
+use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::error::Result;
 use datafusion::logical_expr::utils::split_binary_owned;
 use datafusion::logical_expr::{Expr, LogicalPlan, Operator, binary_expr};
+
+use crate::guard::can_fail;
+use crate::ltz::{input_schema, map_named};
 
 /// The conditions from which an `AND` or `OR` is grouped in halves, as in `snowmock-sql`.
 /// Shorter ones stay as the engine groups them.
@@ -34,10 +38,7 @@ pub(crate) fn balanced(mut conditions: Vec<Expr>, op: Operator) -> Option<Expr> 
 /// engine's rules split and join them. Not of other nodes, as an expression in a
 /// select list can be named after its text. Without the nodes below it.
 pub(crate) fn balance(node: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
-    if !matches!(
-        node,
-        LogicalPlan::Filter(_) | LogicalPlan::Join(_) | LogicalPlan::TableScan(_)
-    ) {
+    if !drops_rows(&node) {
         return Ok(Transformed::no(node));
     }
     node.map_expressions(|e| {
@@ -52,6 +53,104 @@ pub(crate) fn balance(node: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
             _ => Ok(Transformed::no(e)),
         })
     })
+}
+
+/// `node` with its conditions that can fail evaluated where those before them decide less
+/// than a whole batch, as if nothing had been grouped.
+///
+/// The engine evaluates the right side of an `AND` or `OR` only if the left side leaves
+/// something to decide. In `s = 'x' OR … OR s <> 'x' OR s::int > 5` that keeps the
+/// conversion from reading `x`, but not if it is in a half of its own. So a condition that
+/// can fail gets all that come before it on its left. Those of a filter are guarded for
+/// each row ([`crate::guard`]), except inside other expressions.
+pub(crate) fn keep_order(node: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
+    let mut any = false;
+    node.apply_expressions(|e| {
+        any = any || e.exists(|e| Ok(is_grouped(e)))?;
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    if !any {
+        return Ok(Transformed::no(node));
+    }
+    let schema = input_schema(&node)?;
+    let filters = drops_rows(&node);
+    map_named(node, |e| {
+        let mut left = LONG;
+        if filters {
+            in_conditions(e, &mut |e| in_order(e, &schema, &mut left))
+        } else {
+            in_order(e, &schema, &mut left)
+        }
+    })
+}
+
+/// `f` over the conditions that `expr` joins with `AND` and `OR`.
+fn in_conditions(
+    expr: Expr,
+    f: &mut impl FnMut(Expr) -> Result<Transformed<Expr>>,
+) -> Result<Transformed<Expr>> {
+    match &expr {
+        Expr::BinaryExpr(b) if matches!(b.op, Operator::And | Operator::Or) => {
+            expr.map_children(|e| in_conditions(e, f))
+        }
+        _ => f(expr),
+    }
+}
+
+/// [`keep_order`] of an expression. Each condition that can fail adds a level or two, of
+/// which `left` says how many more there may be. Chains with more stay as they are.
+fn in_order(expr: Expr, schema: &DFSchema, left: &mut usize) -> Result<Transformed<Expr>> {
+    let Expr::BinaryExpr(b) = &expr else {
+        return expr.map_children(|e| in_order(e, schema, left));
+    };
+    let op = b.op;
+    if !is_grouped(&expr) {
+        return expr.map_children(|e| in_order(e, schema, left));
+    }
+    let conditions = split_binary_owned(expr.clone(), op);
+    let fail: Vec<bool> = conditions.iter().map(|e| can_fail(e, schema)).collect();
+    let count = fail.iter().filter(|fails| **fails).count();
+    if count == 0 || count > *left {
+        return Ok(Transformed::no(expr));
+    }
+    *left -= count;
+    let mut before = None;
+    let mut others = Vec::new();
+    for (condition, fails) in conditions.into_iter().zip(fail) {
+        if fails {
+            let condition = in_order(condition, schema, left)?.data;
+            before = join(before, balanced(std::mem::take(&mut others), op), op);
+            before = join(before, Some(condition), op);
+        } else {
+            others.push(condition);
+        }
+    }
+    let ordered = join(before, balanced(others, op), op);
+    Ok(Transformed::yes(ordered.unwrap_or(expr)))
+}
+
+fn join(left: Option<Expr>, right: Option<Expr>, op: Operator) -> Option<Expr> {
+    match (left, right) {
+        (Some(left), Some(right)) => Some(binary_expr(left, op, right)),
+        (left, right) => left.or(right),
+    }
+}
+
+/// Whether `expr` is an `AND` or `OR` whose right side is one of the same kind.
+fn is_grouped(expr: &Expr) -> bool {
+    let Expr::BinaryExpr(b) = expr else {
+        return false;
+    };
+    matches!(b.op, Operator::And | Operator::Or)
+        && matches!(b.right.as_ref(), Expr::BinaryExpr(right) if right.op == b.op)
+}
+
+/// Whether `node` drops rows by its conditions.
+fn drops_rows(node: &LogicalPlan) -> bool {
+    matches!(
+        node,
+        LogicalPlan::Filter(_) | LogicalPlan::Join(_) | LogicalPlan::TableScan(_)
+    )
 }
 
 /// Whether `expr` has at least [`LONG`] conditions joined by `op` from left to right.
@@ -70,7 +169,6 @@ fn is_long(mut expr: &Expr, op: Operator) -> bool {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
-    use datafusion::common::tree_node::TreeNodeRecursion;
     use datafusion::logical_expr::utils::{conjunction, disjunction};
     use datafusion::logical_expr::{LogicalPlanBuilder, col, lit};
     use snowmock_core::stack::on_deep_stack;
@@ -103,6 +201,47 @@ mod tests {
             );
         }
         assert_eq!(balanced(Vec::new(), Operator::And), None);
+    }
+
+    #[test]
+    fn a_condition_that_can_fail_comes_after_all_before_it() {
+        on_deep_stack(order_conditions).unwrap();
+    }
+
+    fn order_conditions() {
+        let fails = |i: i64| (lit(100) / col("column1")).eq(lit(i));
+        let select = |conditions: Vec<Expr>| {
+            let item = balanced(conditions, Operator::Or).unwrap();
+            let values = LogicalPlanBuilder::values(vec![vec![lit(1_i64)]]).unwrap();
+            values.project([item]).unwrap().build().unwrap()
+        };
+        let mut some = conditions(1000);
+        some.insert(300, fails(1));
+        some.insert(700, fails(2));
+        let select_some = select(some.clone());
+        let ordered = keep_order(select_some.clone()).unwrap();
+        assert!(ordered.transformed);
+        let item = ordered.data.expressions().remove(0).unalias();
+        assert_eq!(split_binary_owned(item.clone(), Operator::Or), some);
+        assert!(depth(&item) <= 20);
+        // Its left side is all that comes before the last one that can fail.
+        let Expr::BinaryExpr(all) = item else {
+            panic!("not an OR")
+        };
+        let Expr::BinaryExpr(to_last) = *all.left else {
+            panic!("not an OR")
+        };
+        assert_eq!(*to_last.right, fails(2));
+        assert_eq!(
+            split_binary_owned(*to_last.left, Operator::Or),
+            some[..700].to_vec()
+        );
+        // The column keeps its name.
+        assert_eq!(ordered.data.schema(), select_some.schema());
+
+        assert!(!keep_order(select(conditions(1000))).unwrap().transformed);
+        let many = select((0..1000).map(fails).collect());
+        assert!(!keep_order(many).unwrap().transformed);
     }
 
     #[test]

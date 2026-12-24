@@ -940,6 +940,11 @@ fn compared_column(condition: &Expr) -> Option<&datafusion::common::Column> {
         .then_some(column)
 }
 
+/// Whether `condition` can fail on a row, as far as that is known before it is planned.
+pub(crate) fn can_fail(condition: &Expr, schema: &DFSchema) -> bool {
+    class_of(condition, schema).is_none_or(|(class, _)| class.can_fail())
+}
+
 /// The class of a condition before it is planned. Conditions the engine has no
 /// physical form for yet, such as those with a subquery, have none.
 fn class_of(condition: &Expr, schema: &DFSchema) -> Option<(Class, bool)> {

@@ -83,10 +83,16 @@ pub(crate) const WRITTEN: usize = 200_000;
 /// Shorter ones stay as they are written.
 const LONG: usize = 500;
 
-/// The stack for a word or an operator. The most that was measured in a debug build is
-/// 60 kB, for `::` and its type, whose level takes 120 kB. A release build needs 10 kB.
+/// The longest text of a short statement, in bytes, and the most words and operators in
+/// it.
+const SHORT_TEXT: usize = 1000;
+const SHORT_WORDS: usize = 100;
+
+/// The stack for a word or an operator. The most that was measured is 106 kB in a debug
+/// build and 16.5 kB in a release build, for the types in `a::timestamp_ltz::time` and
+/// more such casts. This is half as much again.
 const WORD_STACK: usize = if cfg!(debug_assertions) {
-    128 << 10
+    160 << 10
 } else {
     24 << 10
 };
@@ -141,9 +147,22 @@ pub(crate) fn parse_item(parser: &mut Parser<'_>) -> Option<SelectItem> {
 /// deep brackets can be.
 #[must_use]
 pub fn stack_size(sql: &str) -> usize {
-    let Ok(tokens) = Tokenizer::new(&SnowflakeDialect {}, sql).tokenize() else {
+    let Some(words) = words(sql) else {
         return stack::STATEMENT;
     };
+    (NESTED_STACK + words * WORD_STACK).clamp(stack::ORDINARY, stack::STATEMENT)
+}
+
+/// Whether planning `sql` can take much memory or time: a statement with a long text, or
+/// with many words in a short one.
+#[must_use]
+pub fn is_large(sql: &str) -> bool {
+    sql.len() > SHORT_TEXT || words(sql).is_none_or(|words| words > SHORT_WORDS)
+}
+
+/// The words and operators of `sql`, or `None` if it can't be read.
+fn words(sql: &str) -> Option<usize> {
+    let tokens = Tokenizer::new(&SnowflakeDialect {}, sql).tokenize().ok()?;
     let counts = |token: &&Token| {
         !matches!(
             token,
@@ -157,8 +176,7 @@ pub fn stack_size(sql: &str) -> usize {
                 | Token::RParen
         )
     };
-    let count = tokens.iter().filter(counts).count();
-    (NESTED_STACK + count * WORD_STACK).clamp(stack::ORDINARY, stack::STATEMENT)
+    Some(tokens.iter().filter(counts).count())
 }
 
 /// Fails if `query` is too deep or too large, after a rewrite that adds to it.
@@ -1386,6 +1404,25 @@ mod tests {
         }
         // Text that can't be read.
         assert_eq!(stack_size("select 'a"), stack::STATEMENT);
+    }
+
+    #[test]
+    fn a_statement_with_a_long_text_or_many_words_is_large() {
+        assert!(!is_large("select 1"));
+        assert!(!is_large(&format!(
+            "select {}",
+            chain(50, " + ", |i| i.to_string())
+        )));
+        assert!(is_large(&format!(
+            "select {}",
+            chain(200, " + ", |i| i.to_string())
+        )));
+        assert!(!is_large("insert into t values (1, 'a'), (2, 'b')"));
+        assert!(is_large(&format!(
+            "insert into t values {}",
+            chain(1000, ", ", |i| format!("({i})"))
+        )));
+        assert!(is_large("select 'a"));
     }
 
     #[test]

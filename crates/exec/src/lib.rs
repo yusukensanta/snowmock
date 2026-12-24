@@ -61,7 +61,9 @@ mod widen;
 mod widths;
 
 use std::panic::AssertUnwindSafe;
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use arrow::array::timezone::Tz;
 use arrow::array::{Array, ArrayRef, AsArray, RecordBatch, RecordBatchOptions, new_null_array};
@@ -77,19 +79,24 @@ use datafusion::catalog::{MemoryCatalogProvider, MemorySchemaProvider};
 use datafusion::common::{DFSchema, ScalarValue};
 use datafusion::error::DataFusionError;
 use datafusion::execution::FunctionRegistry as _;
-use datafusion::execution::SessionStateBuilder;
+use datafusion::execution::{SessionStateBuilder, TaskContext};
 use datafusion::logical_expr::ColumnarValue;
 use datafusion::logical_expr::simplify::SimplifyContext;
 use datafusion::optimizer::OptimizerRule;
 use datafusion::optimizer::simplify_expressions::ExprSimplifier;
+use datafusion::physical_plan::ExecutionPlan;
 use datafusion::prelude::{DataFrame, SessionConfig, SessionContext};
 use snowmock_catalog::PartitionMeta;
 use snowmock_core::stack::{self, on_stack_unless};
 use snowmock_core::{SfError, SfResult, SfType, Timestamp, Value};
 use snowmock_storage::{PartitionInfo, PartitionStore};
+use tokio::runtime::Handle;
 
 pub use table::ScanStats;
 use table::{ScanCounter, SnowTable};
+
+/// When the evaluation of a plan counts as long.
+const LONG_AFTER: Duration = Duration::from_millis(100);
 
 /// A table column, as the engine needs it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -220,41 +227,66 @@ impl Engine {
         }
     }
 
-    fn run<T: Send + 'static>(
+    fn runtime(&self) -> SfResult<Handle> {
+        let mut guard = self
+            .runtime
+            .lock()
+            .map_err(|_| SfError::internal("engine runtime poisoned"))?;
+        if guard.is_none() {
+            *guard = Some(
+                tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .thread_name("snowmock-exec")
+                    .thread_stack_size(stack::WORKER)
+                    .enable_all()
+                    .build()
+                    .map_err(|e| SfError::internal(format!("engine runtime: {e}")))?,
+            );
+        }
+        Ok(guard
+            .as_ref()
+            .ok_or_else(|| SfError::internal("engine runtime missing"))?
+            .handle()
+            .clone())
+    }
+
+    /// Runs `job`, which plans a statement, on the thread of the statement.
+    ///
+    /// Its stack was chosen from the text of the statement and has room to spare. What the
+    /// engine gets has more words for the same levels, so only one with more than twice as
+    /// many needs a larger stack. A second stack for every statement would fill a small
+    /// address space.
+    fn plan<T: Send>(
         &self,
         stack: usize,
-        job: impl Future<Output = SfResult<T>> + Send + 'static,
+        job: impl Future<Output = SfResult<T>> + Send,
     ) -> SfResult<T> {
-        let handle = {
-            let mut guard = self
-                .runtime
-                .lock()
-                .map_err(|_| SfError::internal("engine runtime poisoned"))?;
-            if guard.is_none() {
-                *guard = Some(
-                    tokio::runtime::Builder::new_multi_thread()
-                        .worker_threads(2)
-                        .thread_name("snowmock-exec")
-                        .thread_stack_size(stack::WORKER)
-                        .enable_all()
-                        .build()
-                        .map_err(|e| SfError::internal(format!("engine runtime: {e}")))?,
-                );
-            }
-            guard
-                .as_ref()
-                .ok_or_else(|| SfError::internal("engine runtime missing"))?
-                .handle()
-                .clone()
-        };
-        // Planned on the thread of the statement. Its stack was chosen from the text of the
-        // statement and has room to spare. What the engine gets has more words for the same
-        // levels, so only one with more than twice as many needs a larger stack. A second
-        // stack for every statement would fill a small address space.
+        let handle = self.runtime()?;
         std::panic::catch_unwind(AssertUnwindSafe(|| {
             on_stack_unless(stack / 2, stack, || handle.block_on(job))?
         }))
         .map_err(|_| SfError::internal("engine job panicked"))?
+    }
+
+    /// Evaluates a planned statement on the engine's threads, which all statements share.
+    /// Calls `is_long` once it has taken [`LONG_AFTER`].
+    fn evaluate<T: Send + 'static>(
+        &self,
+        job: impl Future<Output = SfResult<T>> + Send + 'static,
+        is_long: impl FnOnce(),
+    ) -> SfResult<T> {
+        let (result, evaluated) = mpsc::channel();
+        self.runtime()?.spawn(async move { result.send(job.await) });
+        evaluated
+            .recv_timeout(LONG_AFTER)
+            .or_else(|e| match e {
+                RecvTimeoutError::Timeout => {
+                    is_long();
+                    evaluated.recv().map_err(|_| RecvTimeoutError::Disconnected)
+                }
+                RecvTimeoutError::Disconnected => Err(e),
+            })
+            .map_err(|_| SfError::internal("engine job panicked"))?
     }
 
     /// Runs `sql` (already normalised) over `tables`. `time` is when and
@@ -269,18 +301,34 @@ impl Engine {
         tables: Vec<TableInput>,
         time: impl Into<StatementTime>,
     ) -> SfResult<QueryResult> {
-        let storage = self.storage.clone();
-        let stack = stack_for(sql, &tables);
-        let sql = sql.to_string();
+        self.query_and(sql, tables, time, || ())
+    }
+
+    /// [`Self::query`], which calls `if_long` when it has evaluated the plan for
+    /// [`LONG_AFTER`]. Only the plan is left of the statement by then, and it is small.
+    ///
+    /// # Errors
+    /// As [`Self::query`].
+    pub fn query_and(
+        &self,
+        sql: &str,
+        tables: Vec<TableInput>,
+        time: impl Into<StatementTime>,
+        if_long: impl FnOnce(),
+    ) -> SfResult<QueryResult> {
         let time = time.into();
-        self.run(stack, async move {
-            let counter = Arc::new(ScanCounter::default());
-            let ctx = context(&storage, &tables, &counter, &time)?;
-            let (schema, batches) = collect(&ctx, &sql, &time.time_zone, &[]).await?;
+        let counter = Arc::new(ScanCounter::default());
+        let plan = self.plan(stack_for(sql, &tables), async {
+            let ctx = context(&self.storage, &tables, &counter, &time)?;
+            Plan::new(&ctx, sql, &time.time_zone, &[]).await
+        })?;
+        let job = async move {
+            let (schema, batches) = plan.collect().await?;
             let mut res = result(&schema, &batches, &tables)?;
             res.scan = counter.stats();
             Ok(res)
-        })
+        };
+        self.evaluate(job, if_long)
     }
 
     /// The result columns `sql` would have over `tables`, from planning alone:
@@ -294,13 +342,11 @@ impl Engine {
         tables: Vec<TableInput>,
         time: impl Into<StatementTime>,
     ) -> SfResult<Vec<ResultColumn>> {
-        let storage = self.storage.clone();
-        let stack = stack_for(sql, &tables);
-        let sql = sql.to_string();
         let time = time.into();
-        self.run(stack, async move {
-            let ctx = context(&storage, &tables, &Arc::new(ScanCounter::default()), &time)?;
-            let df = plan(&ctx, &sql, &time.time_zone, &[]).await?;
+        self.plan(stack_for(sql, &tables), async move {
+            let counter = Arc::new(ScanCounter::default());
+            let ctx = context(&self.storage, &tables, &counter, &time)?;
+            let df = plan(&ctx, sql, &time.time_zone, &[]).await?;
             columns(df.schema().as_arrow(), &tables)
         })
     }
@@ -322,18 +368,36 @@ impl Engine {
         tables: Vec<TableInput>,
         time: impl Into<StatementTime>,
     ) -> SfResult<Inserted> {
-        let storage = self.storage.clone();
-        let stack = stack_for(source_sql, &tables);
-        let sql = source_sql.to_string();
+        self.insert_and(target, positions, source_sql, tables, time, || ())
+    }
+
+    /// [`Self::insert`], which calls `if_long` as [`Self::query_and`] does.
+    ///
+    /// # Errors
+    /// As [`Self::insert`].
+    pub fn insert_and(
+        &self,
+        target: Vec<ColumnSpec>,
+        positions: Vec<usize>,
+        source_sql: &str,
+        tables: Vec<TableInput>,
+        time: impl Into<StatementTime>,
+        if_long: impl FnOnce(),
+    ) -> SfResult<Inserted> {
         let time = time.into();
-        self.run(stack, async move {
-            let counter = Arc::new(ScanCounter::default());
-            let ctx = context(&storage, &tables, &counter, &time)?;
+        let counter = Arc::new(ScanCounter::default());
+        let plan = self.plan(stack_for(source_sql, &tables), async {
+            let ctx = context(&self.storage, &tables, &counter, &time)?;
             let written = positions
                 .iter()
                 .map(|&i| arrow_type(target[i].ty))
                 .collect::<SfResult<Vec<_>>>()?;
-            let (schema, batches) = collect(&ctx, &sql, &time.time_zone, &written).await?;
+            Plan::new(&ctx, source_sql, &time.time_zone, &written).await
+        })?;
+        drop(tables);
+        let storage = self.storage.clone();
+        let job = async move {
+            let (schema, batches) = plan.collect().await?;
             if schema.fields().len() != positions.len() {
                 return Err(SfError::new(
                     "002020",
@@ -356,7 +420,8 @@ impl Engine {
                 partitions,
                 scan: counter.stats(),
             })
-        })
+        };
+        self.evaluate(job, if_long)
     }
 }
 
@@ -664,16 +729,35 @@ async fn plan(
     Ok(DataFrame::new(state, plan))
 }
 
-async fn collect(
-    ctx: &SessionContext,
-    sql: &str,
-    time_zone: &str,
-    columns: &[DataType],
-) -> SfResult<(SchemaRef, Vec<RecordBatch>)> {
-    let df = plan(ctx, sql, time_zone, columns).await?;
-    let schema: SchemaRef = Arc::new(df.schema().as_arrow().clone());
-    let batches = df.collect().await.map_err(|e| engine_error(&e))?;
-    Ok((schema, batches))
+/// A statement ready to be evaluated.
+struct Plan {
+    schema: SchemaRef,
+    root: Arc<dyn ExecutionPlan>,
+    context: Arc<TaskContext>,
+}
+
+impl Plan {
+    async fn new(
+        ctx: &SessionContext,
+        sql: &str,
+        time_zone: &str,
+        columns: &[DataType],
+    ) -> SfResult<Self> {
+        let df = plan(ctx, sql, time_zone, columns).await?;
+        let schema = Arc::new(df.schema().as_arrow().clone());
+        let context = Arc::new(df.task_ctx());
+        let root = df.create_physical_plan().await;
+        Ok(Self {
+            schema,
+            root: root.map_err(|e| engine_error(&e))?,
+            context,
+        })
+    }
+
+    async fn collect(self) -> SfResult<(SchemaRef, Vec<RecordBatch>)> {
+        let batches = datafusion::physical_plan::collect(self.root, self.context).await;
+        Ok((self.schema, batches.map_err(|e| engine_error(&e))?))
+    }
 }
 
 /// Maps engine errors to Snowflake's where there is a clear equivalent.
@@ -1054,6 +1138,22 @@ mod tests {
             let engine = state.optimize(&plan).unwrap().display_indent().to_string();
             assert_eq!(ours, engine, "{sql}");
         }
+    }
+
+    /// This one ends only after it was called long.
+    #[test]
+    fn a_long_evaluation_says_so() {
+        let engine = Engine::new(PartitionStore::in_memory());
+        let (said, heard) = tokio::sync::oneshot::channel();
+        let job = async {
+            heard
+                .await
+                .map_err(|_| SfError::internal("not called long"))
+        };
+        assert_eq!(engine.evaluate(job, || said.send(7).unwrap()), Ok(7));
+        let panics = async { panic!("a job") };
+        let result: SfResult<()> = engine.evaluate(panics, || ());
+        assert_eq!(result.unwrap_err().code, "SNOWMOCK-0500");
     }
 
     #[test]
@@ -2035,7 +2135,7 @@ mod tests {
     }
 
     #[test]
-    fn insert_then_query_round_trips_with_declared_types() {
+    fn insert_and_query_round_trips_with_declared_types() {
         let engine = Engine::new(PartitionStore::in_memory().with_rows_per_partition(2));
         let ins = engine
             .insert(

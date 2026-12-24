@@ -6,6 +6,8 @@
 //! context side effects Snowflake has (for example, `CREATE DATABASE` makes the
 //! new database current).
 
+use std::cell::Cell;
+
 use snowmock_catalog::object_types::{ObjectType, Scope};
 use snowmock_catalog::parameters::{self, ParamLevel};
 use snowmock_catalog::show::{self, Current, ShowColumn, ShowFilter, ShowResult};
@@ -20,6 +22,7 @@ use snowmock_sql::{
     Compiled, DropKind, ObjName, ObjectAlter, ParamScope, ShowScope, TableChange, UseTarget,
 };
 
+use crate::gate::Turn;
 use crate::{Column, SessionContext};
 
 /// Every database gets this schema when it is created.
@@ -105,6 +108,8 @@ pub(crate) struct CatalogExec<'a> {
     /// The statement's start time, from the service's clock. The engine's
     /// current-time functions return it too.
     pub now: Timestamp,
+    /// The statement's turn , until the evaluation of its plan is long.
+    pub turn: Cell<Option<Turn<'a>>>,
 }
 
 impl CatalogExec<'_> {
@@ -245,12 +250,12 @@ impl CatalogExec<'_> {
             Compiled::ShowSchemas { scope, filter } => self.show_schemas(scope, &filter),
             Compiled::ShowTables { scope, filter } => self.show_tables(scope, &filter),
             Compiled::ShowParameters { scope, filter } => self.show_parameters(scope, &filter),
-            Compiled::Query(query) => self.run_query(&query),
+            Compiled::Query(query) => self.run_query(query),
             Compiled::Insert {
                 table,
                 columns,
                 source,
-            } => self.run_insert(&table, &columns, &source),
+            } => self.run_insert(&table, &columns, source),
             generic @ (Compiled::CreateObject { .. }
             | Compiled::AlterObject { .. }
             | Compiled::DropObject { .. }

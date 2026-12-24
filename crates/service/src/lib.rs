@@ -9,22 +9,29 @@
 
 mod catalog_exec;
 mod data_exec;
+mod gate;
 mod variables;
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use snowmock_catalog::parameters::{self, Literal, LiteralKind};
 use snowmock_catalog::{MemoryStore, MetadataStore};
-use snowmock_core::stack::on_stack;
+use snowmock_core::stack::{on_own_stack, on_stack};
 use snowmock_core::{Clock, Ident, SfError, SfResult, SfType, Timestamp, Value};
 use snowmock_sql::{
     Compiled, ConstExpr, ConstItem, ContextFunction, SessionChange, SessionValue, TableChange,
-    stack_size,
+    is_large, stack_size,
 };
 
+use gate::{Gate, Turn};
+
 pub use snowmock_exec::ScanStats;
+
+/// The most values that a short statement binds as arrays.
+const SHORT_BINDS: usize = 500;
 
 /// Who is logging in. snowmock accepts any password: it is a test tool, not a
 /// security boundary (see SECURITY.md).
@@ -396,6 +403,7 @@ pub struct Service {
     engine: snowmock_exec::Engine,
     sessions: RwLock<HashMap<String, Arc<Mutex<Session>>>>,
     next_session_id: AtomicU64,
+    gate: Gate,
 }
 
 impl Service {
@@ -429,6 +437,7 @@ impl Service {
             engine: snowmock_exec::Engine::new(storage),
             sessions: RwLock::new(HashMap::new()),
             next_session_id: AtomicU64::new(1),
+            gate: Gate::default(),
         }
     }
 
@@ -565,8 +574,7 @@ impl Service {
         sql: &str,
         binds: &BTreeMap<usize, Bind>,
     ) -> Result<QueryOutcome, QueryError> {
-        let stack = stack_size(sql);
-        on_stack(stack, || self.statement(token, sql, binds, Mode::Execute))?
+        self.run(token, sql, binds, Mode::Execute)
     }
 
     /// Compiles one statement and returns its result shape (columns, bind
@@ -582,11 +590,10 @@ impl Service {
         sql: &str,
         binds: &BTreeMap<usize, Bind>,
     ) -> Result<QueryOutcome, QueryError> {
-        let stack = stack_size(sql);
-        on_stack(stack, || self.statement(token, sql, binds, Mode::Describe))?
+        self.run(token, sql, binds, Mode::Describe)
     }
 
-    fn statement(
+    fn run(
         &self,
         token: &str,
         sql: &str,
@@ -594,10 +601,34 @@ impl Service {
         mode: Mode,
     ) -> Result<QueryOutcome, QueryError> {
         let session = self.session(token)?;
-        let mut s = session
+        let mut session = session
             .lock()
             .map_err(|_| SfError::internal("session poisoned"))?;
-        s.last_seen = self.clock.now();
+        let session = &mut *session;
+        session.last_seen = self.clock.now();
+        // The session first: a statement that waits for the one before it in its session
+        // must not take a place that others could use.
+        let bound = binds.values().filter_map(|b| b.array.as_ref());
+        let is_large = bound.map(Vec::len).sum::<usize>() > SHORT_BINDS || is_large(sql);
+        let turn = self.gate.enter(is_large);
+        let run = || self.statement(session, sql, binds, mode, turn);
+        if is_large {
+            on_own_stack(stack_size(sql), run)?
+        } else {
+            on_stack(stack_size(sql), run)?
+        }
+    }
+
+    /// Runs a statement in its `turn`, which ends with the statement, or when the
+    /// engine has evaluated its plan for a while.
+    fn statement(
+        &self,
+        s: &mut Session,
+        sql: &str,
+        binds: &BTreeMap<usize, Bind>,
+        mode: Mode,
+        turn: Turn<'_>,
+    ) -> Result<QueryOutcome, QueryError> {
         let query_id = new_query_id();
         let with_id = |error: SfError| QueryError {
             error,
@@ -605,12 +636,14 @@ impl Service {
         };
         let compiled = snowmock_sql::compile(sql).map_err(with_id)?;
         let array_bind_supported = compiled.supports_array_binding();
+        // Parses the text once more, so while it is this statement's turn.
+        let bind_count = snowmock_sql::bind_count(sql);
         // From the statement, not its output: a describe-only request reports
         // the same kind as running the statement would.
         let kind = StatementKind::of(&compiled);
         let (columns, rows, scan) = match compiled {
             Compiled::ConstSelect(items) => {
-                let (columns, row) = const_select(&s, items, binds, mode).map_err(with_id)?;
+                let (columns, row) = const_select(s, items, binds, mode).map_err(with_id)?;
                 let rows = match mode {
                     Mode::Execute => vec![row],
                     Mode::Describe => Vec::new(),
@@ -618,7 +651,7 @@ impl Service {
                 (columns, rows, None)
             }
             Compiled::SetVariables(assignments) => {
-                let out = set_variables(&mut s, assignments, binds, mode, self.clock.now())
+                let out = set_variables(s, assignments, binds, mode, self.clock.now())
                     .map_err(with_id)?;
                 (out.0, out.1, None)
             }
@@ -632,10 +665,10 @@ impl Service {
                     session_parameters: &session.parameters,
                     variables: &session.variables,
                     now: self.clock.now(),
+                    turn: Cell::new(Some(turn)),
                 };
-                let evaluated = exec
-                    .set_values(&query, names.len(), mode)
-                    .map_err(with_id)?;
+                let evaluated = exec.set_values(query, names.len(), mode).map_err(with_id)?;
+                drop(exec);
                 if let Some(values) = evaluated {
                     let now = self.clock.now();
                     for (name, (value, ty)) in names.into_iter().zip(values) {
@@ -654,7 +687,7 @@ impl Service {
                 let out = catalog_exec::Output::status("Statement executed successfully.");
                 (out.columns, out.rows, None)
             }
-            Compiled::AlterSession(c) => alter_session(&mut s, c, mode).map_err(with_id)?,
+            Compiled::AlterSession(c) => alter_session(s, c, mode).map_err(with_id)?,
             Compiled::ShowVariables(filter) => {
                 let rows = match mode {
                     Mode::Execute => variables::show_rows(&s.variables, s.id, &filter),
@@ -672,6 +705,7 @@ impl Service {
                     session_parameters: &session.parameters,
                     variables: &session.variables,
                     now: self.clock.now(),
+                    turn: Cell::new(Some(turn)),
                 };
                 let out = match mode {
                     Mode::Execute => exec.run(other),
@@ -689,7 +723,7 @@ impl Service {
             context: s.context.clone(),
             finished_at: self.clock.now(),
             scan,
-            bind_count: snowmock_sql::bind_count(sql),
+            bind_count,
             array_bind_supported,
             time_zone: s.time_zone(),
         })
@@ -1269,6 +1303,123 @@ mod tests {
             ids("select a from deep where b = 7 order by a", &none),
             ["1", "9999"]
         );
+    }
+
+    /// The turns that are taken or waited for: of short and of large statements.
+    fn present(svc: &Service) -> (u64, u64) {
+        (svc.gate.short.present(), svc.gate.large.present())
+    }
+
+    #[test]
+    fn a_short_statement_runs_while_large_ones_wait() {
+        let svc = seeded();
+        let token = login(&svc).session_token;
+        run(&svc, &token, "create table t (a int, b varchar)");
+        let rows: Vec<_> = (0..1000).map(|i| format!("({i}, 'b')")).collect();
+        let large = format!("insert into t values {}", rows.join(", "));
+        std::thread::scope(|scope| {
+            let mut turns = Vec::new();
+            while turns.len() < 3 {
+                turns.push(svc.gate.enter(true));
+            }
+            let started: Vec<_> = (0..5)
+                .map(|_| {
+                    let token = login(&svc).session_token;
+                    let (svc, large) = (&svc, &large);
+                    scope.spawn(move || svc.execute(&token, large).map(|out| out.rows))
+                })
+                .collect();
+            while present(&svc).1 < 8 {
+                std::thread::yield_now();
+            }
+            run(&svc, &token, "insert into t values (1, 'a')");
+            let out = run(&svc, &token, "select a from t");
+            assert_eq!(out.rows.len(), 1);
+            assert!(started.iter().all(|statement| !statement.is_finished()));
+            drop(turns);
+            for statement in started {
+                statement.join().unwrap().unwrap();
+            }
+        });
+        assert_eq!(run(&svc, &token, "select a from t").rows.len(), 5001);
+        assert_eq!(present(&svc), (0, 0));
+    }
+
+    /// More of each than have a turn at once, so that one kept would stop the test.
+    #[test]
+    fn every_statement_gives_its_turn_back() {
+        let svc = seeded();
+        let token = login(&svc).session_token;
+        run(&svc, &token, "create table t (a int, b varchar)");
+        run(&svc, &token, "insert into t values (1, 'x')");
+        let pad = " ".repeat(1000);
+        for sql in [
+            "select 1",
+            "select a from t",
+            "select a from t where b = getvariable(upper('v'))",
+            "insert into t select a, b from t",
+            "set v = (select max(b) from t)",
+            "unset v",
+            "show tables",
+            "alter session set timezone = 'UTC'",
+            "selec",
+            "select c from t",
+            "select b::int from t",
+            "insert into t values ('x', 1)",
+        ] {
+            for sql in [sql.to_string(), format!("{sql}{pad}")] {
+                for _ in 0..10 {
+                    let _ = svc.execute(&token, &sql);
+                    let _ = svc.describe(&token, &sql, &BTreeMap::new());
+                    assert_eq!(present(&svc), (0, 0), "{sql}");
+                }
+            }
+        }
+    }
+
+    /// In a filter each condition is guarded for each row, elsewhere by those before it.
+    #[test]
+    fn long_conditions_outside_a_filter_keep_their_order() {
+        let svc = seeded();
+        let token = login(&svc).session_token;
+        run(&svc, &token, "create table t (id int, s varchar)");
+        let rows: Vec<_> = (0..100)
+            .map(|i| {
+                format!(
+                    "({i}, '{}')",
+                    if i % 2 == 0 {
+                        "x".into()
+                    } else {
+                        i.to_string()
+                    }
+                )
+            })
+            .collect();
+        run(
+            &svc,
+            &token,
+            &format!("insert into t values {}", rows.join(", ")),
+        );
+        for count in [10, 499, 500, 1500] {
+            let middle: Vec<_> = (0..count - 3)
+                .map(|i| format!("id = {}", 1000 + i))
+                .collect();
+            let condition = format!(
+                "s = 'x' or {} or s <> 'x' or s::int > 5",
+                middle.join(" or ")
+            );
+            for sql in [
+                format!("select id, ({condition}) from t"),
+                format!(
+                    "select id, sum(case when {condition} then 1 else 0 end) from t group by id"
+                ),
+                format!("select id from t where ({condition}) is not null"),
+                format!("select id from t order by ({condition})"),
+            ] {
+                let out = run(&svc, &token, &sql);
+                assert_eq!(out.rows.len(), 100, "{count}: {}", &sql[..60]);
+            }
+        }
     }
 
     fn run(svc: &Service, token: &str, sql: &str) -> QueryOutcome {

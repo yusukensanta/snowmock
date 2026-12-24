@@ -20,8 +20,12 @@ thread_local! {
     static SIZE: Cell<usize> = const { Cell::new(0) };
 }
 
-/// The stack of the threads that run ordinary statements.
-pub const ORDINARY: usize = 8 << 20;
+/// The stack of the threads that run ordinary statements. A debug build needs more.
+pub const ORDINARY: usize = if cfg!(debug_assertions) {
+    8 << 20
+} else {
+    4 << 20
+};
 
 /// The largest stack of a statement's thread.
 pub const STATEMENT: usize = 256 << 20;
@@ -60,10 +64,20 @@ pub fn on_stack_unless<T: Send>(
     size: usize,
     job: impl FnOnce() -> T + Send,
 ) -> SfResult<T> {
-    let size = size.clamp(ORDINARY, STATEMENT);
     if SIZE.get() >= enough.clamp(ORDINARY, STATEMENT) {
         return Ok(job());
     }
+    on_own_stack(size, job)
+}
+
+/// [`on_stack`], but always on a new thread. An allocator keeps much of what a thread
+/// frees for its next allocations, so work that takes much memory is better done by a few
+/// threads, one after another, than by many that stay.
+///
+/// # Errors
+/// As [`on_stack`].
+pub fn on_own_stack<T: Send>(size: usize, job: impl FnOnce() -> T + Send) -> SfResult<T> {
+    let size = size.clamp(ORDINARY, STATEMENT);
     // A thread that can't start drops what it was given, so it takes the job once it runs.
     let job = Mutex::new(Some(job));
     let run = || {
@@ -137,6 +151,7 @@ mod tests {
         .unwrap();
         on_stack(usize::MAX, || {
             assert_eq!(on_deep_stack(id).unwrap(), id());
+            assert_ne!(on_own_stack(0, id).unwrap(), id());
         })
         .unwrap();
         std::thread::spawn(move || {

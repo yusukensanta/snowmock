@@ -223,10 +223,22 @@ impl CatalogExec<'_> {
         }
     }
 
-    pub(crate) fn run_query(&self, query: &SqlQuery) -> SfResult<Output> {
-        let query = self.bound(query)?;
-        let (sql, tables) = self.prepare(&query, "SELECT")?;
-        let result = self.engine.query(&sql, tables, self.statement_time())?;
+    /// What a statement does when the evaluation of its last plan is long: it lets others be
+    /// planned. A statement calls this once, when only the engine's SQL is left of its text.
+    fn end_turn(&self) -> impl FnOnce() {
+        || drop(self.turn.take())
+    }
+
+    /// The engine's SQL of a query and its tables.
+    fn prepared(&self, query: &SqlQuery) -> SfResult<(String, Vec<TableInput>)> {
+        self.prepare(&self.bound(query)?, "SELECT")
+    }
+
+    pub(crate) fn run_query(&self, query: SqlQuery) -> SfResult<Output> {
+        let (sql, tables) = self.prepared(&query)?;
+        drop(query);
+        let time = self.statement_time();
+        let result = self.engine.query_and(&sql, tables, time, self.end_turn())?;
         Ok(select_output(
             result.columns,
             result.rows,
@@ -242,12 +254,12 @@ impl CatalogExec<'_> {
     /// it returns more than one row.
     pub(crate) fn set_values(
         &self,
-        query: &SqlQuery,
+        query: SqlQuery,
         count: usize,
         mode: crate::Mode,
     ) -> SfResult<Option<Vec<(Value, SfType)>>> {
         if mode == crate::Mode::Describe {
-            let described = self.describe_query(query)?;
+            let described = self.describe_query(&query)?;
             if described.columns.len() != count {
                 return Err(snowmock_sql::variable_count_mismatch(
                     count,
@@ -256,11 +268,11 @@ impl CatalogExec<'_> {
             }
             return Ok(None);
         }
-        let query = self.bound(query)?;
-        let (sql, tables) = self.prepare(&query, "SELECT")?;
+        let (sql, tables) = self.prepared(&query)?;
+        drop(query);
         let result = self
             .engine
-            .query(&sql, tables, self.statement_time())
+            .query_and(&sql, tables, self.statement_time(), self.end_turn())
             .map_err(|e| {
                 // The engine's scalar subquery check is Snowflake's `090150`.
                 if e.message
@@ -319,15 +331,17 @@ impl CatalogExec<'_> {
         &self,
         table: &ObjName,
         columns: &[String],
-        source: &SqlQuery,
+        source: SqlQuery,
     ) -> SfResult<Output> {
         let (target, input) = self.table_input(table, "INSERT")?;
         let mut positions = insert_positions(&target, columns)?;
-        let source = self.bound_rows(source)?;
-        let (mut sql, tables) = self.prepare(&source, "INSERT")?;
-        if let Some(text_rows) = source.values_as_text() {
+        let bound = self.bound_rows(&source)?;
+        drop(source);
+        let (mut sql, tables) = self.prepare(&bound, "INSERT")?;
+        if let Some(text_rows) = bound.values_as_text() {
             sql = text_rows;
         }
+        drop(bound);
         // Omitted columns with a DEFAULT get it, evaluated by the engine next to
         // the source rows.
         let defaults: Vec<(usize, String)> = target
@@ -351,12 +365,13 @@ impl CatalogExec<'_> {
             );
             positions.extend(defaults.iter().map(|(i, _)| *i));
         }
-        let inserted = self.engine.insert(
+        let inserted = self.engine.insert_and(
             input.columns,
             positions,
             &sql,
             tables,
             self.statement_time(),
+            self.end_turn(),
         )?;
         let [d, s, t] = &input.name;
         let parts = inserted
