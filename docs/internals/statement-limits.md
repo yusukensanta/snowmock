@@ -79,7 +79,21 @@ Joins and set operations, measured on a debug and a release build with 4 GB of a
 - Snowflake runs sums of 5,000 terms and 5,000 levels of nesting; snowmock stops at 1,000 and about 50.
 - Long sums and `||` chains take time that grows with the cube of their length, so a few hundred terms already take seconds (#342). The limits don't prevent that.
 - The limits bound the stack, not memory. These can still take a gigabyte or more below them: `WITH` queries that double, `GROUP BY CUBE` over many columns, and `SELECT *` over hundreds of joins (900 joins of a table of three columns: 18 s and 1.5 GB with `USING`, 6 s and 1.1 GB with `ON`).
-- The stacks of statements that run at the same time add up in the address space. Where that is limited (`ulimit -v`), a long statement waits up to 10 s for room and then fails with `SNOWMOCK-0500`, and the server can end when an allocation finds no room at all. With 4 GB and a release build, 20 clients at once ran small joins (also with 3 GB), 300 conditions or 100 casts in each statement without a failure. With 300 or more casts in each, which v0.14.8 rejects, most failed or timed out, and the server ended in some runs. With 2 GB the small joins ended the server in most runs, which v0.14.8 has room for. Limits on used memory, such as a container's, aren't affected.
+- Where the address space is limited (`ulimit -v`), stacks and the allocator's reservations for each thread add up, and the server can end when an allocation finds no room. A statement whose stack finds none waits up to 10 s, which takes a turn, and then fails with `SNOWMOCK-0500`. A release build with 20 clients at once ran `SELECT 1` in 2 GB, as v0.14.8 does; small joins and 300 conditions in 3 GB (both end either version in 2 GB); up to 900 casts and `INSERT`s of 5,000 rows in 4 GB. `INSERT`s of 1,000 rows need about 3.4 GB, and 2.8 GB in v0.14.8.
+- Where the used memory is limited, as a container's is, the turns keep it in bounds, but nothing stops a statement that needs more than there is. Peaks in containers with a release build, in MB:
+
+  | Clients at once, each five times | Container | v0.14.8 | Now |
+  |---|---|---|---|
+  | 10 with `INSERT`s of 5,000 rows | 512 | 395–438 | 310–348 |
+  | 20 with the same | 1,024 | 685 | 374–403 |
+  | 40 with the same | 2,048 | 1,272 | 528–536 |
+  | 50 with `INSERT`s of 1,000 rows | 512 | 363–365 | 121–124 |
+  | 50 with a `SELECT` of 1,000 columns | 512 | killed | 128–130 |
+  | 100 with 300 conditions | 512 | 252–254 | 62–64 |
+  | 4 with `INSERT`s of 30,000 rows | 2,048 | 1,148 | 1,185 |
+  | 60 that fetch 33,000 rows, ten times | 2,048 | 208 | 291 |
+
+- While 20 clients repeat a sum of 200 terms (5 s each), a small query takes 2 ms; beside 20 clients that insert 5,000 rows, 11 ms. In v0.14.8 it waited for them, 49 s and 2.4 s. While 20 queries are evaluated for seconds, it takes about 0.17 s, as in v0.14.8, since the engine evaluates on two threads.
 
 ## Try it
 

@@ -1362,7 +1362,7 @@ mod tests {
             "unset v",
             "show tables",
             "alter session set timezone = 'UTC'",
-            "selec",
+            "select 'x",
             "select c from t",
             "select b::int from t",
             "insert into t values ('x', 1)",
