@@ -1737,8 +1737,7 @@ impl Names<'_, '_> {
     /// the same.
     fn keep_date_part(&self, function: &mut Function) {
         let name = parts(&function.name);
-        if !matches!(name.as_slice(), [n] if matches!(n.as_str(), "date_trunc" | "date_part" | "datepart"))
-        {
+        if !matches!(name.as_slice(), [n] if matches!(n.as_str(), "date_trunc" | "date_part")) {
             return;
         }
         if let FunctionArguments::List(list) = &mut function.args

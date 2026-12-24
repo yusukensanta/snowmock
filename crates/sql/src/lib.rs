@@ -38,7 +38,7 @@ use snowmock_catalog::{ColumnDef, CreateMode, TableKind};
 use snowmock_core::{SfError, SfResult, SfType, Value};
 use sqlparser::ast::Statement;
 
-pub use functions::UNKNOWN;
+pub use functions::{UNKNOWN, is_function};
 pub use generic::ObjectAlter;
 pub use limits::{is_large, stack_size};
 pub use names::ObjName;

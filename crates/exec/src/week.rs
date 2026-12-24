@@ -783,7 +783,7 @@ mod tests {
     fn names_snowflake_has_no_function_for_are_unknown() {
         for name in ["dayofweek_iso", "week_iso", "datetrunc"] {
             let got = error(&format!("SELECT {name}(CAST('2024-05-17' AS DATE))"));
-            assert_eq!(got.0, "002140", "{name}: {got:?}");
+            assert_eq!(got.0, "002139", "{name}: {got:?}");
         }
     }
 }

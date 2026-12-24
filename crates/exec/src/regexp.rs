@@ -2,16 +2,21 @@
 //! and `REGEXP`, which `snowmock-sql` turns into calls), `REGEXP_REPLACE`,
 //! `REGEXP_COUNT` and `REGEXP_INSTR`.
 //!
-//! What Snowflake does (recorded, #384):
+//! What Snowflake does (recorded, #384; [`crate::regexp_syntax`] has the rules
+//! for patterns):
 //!
 //! - `REGEXP_LIKE` is true only if the pattern matches the whole text.
 //! - `REGEXP_REPLACE(text, pattern[, replacement[, position[, occurrence[,
 //!   parameters]]]])` replaces every match, or the one that `occurrence` names. In
 //!   the replacement `\1` to `\9` are groups, `\0` is the match and `\\` a
-//!   backslash; a dollar sign means nothing. An empty pattern replaces nothing.
+//!   backslash; a dollar sign means nothing. An empty pattern matches nothing,
+//!   also in `REGEXP_COUNT` and `REGEXP_INSTR`.
+//! - `REGEXP_INSTR(text, pattern[, position[, occurrence[, option[, parameters[,
+//!   group]]]]])` gives where the match starts, or with option 1 the place after it.
 //! - Of the parameters `c` and `i` the later one counts; `m`, `s` and `e` are the
-//!   others. Another letter fails with `100050`, a pattern that isn't valid with
-//!   `100048` and a reference to a group that the pattern lacks with `100077`.
+//!   others. Another letter fails with `100050` and a pattern that isn't valid with
+//!   `100048`. A replacement that isn't valid, such as one with a group that the
+//!   pattern lacks, fails with `100077` once there is a match to replace.
 //!
 //! The engine has functions of these names with other rules: they take any
 //! parameters that the `regex` crate knows and read its replacement syntax.
@@ -37,6 +42,7 @@ use snowmock_core::SfError;
 
 use crate::args::{self, Integers, Texts, text_type};
 use crate::int_args::sf;
+use crate::regexp_syntax;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Kind {
@@ -148,7 +154,7 @@ impl Parameters {
                 'e' => parameters.extract = true,
                 _ => {
                     let message = format!(
-                        "Invalid parameter value: {letter}. Reason: Unknown parameter: '{letter}'"
+                        "Invalid parameter value: {text}. Reason: Unknown parameter: '{letter}'"
                     );
                     return Err(sf(SfError::new("100050", "22023", message)));
                 }
@@ -169,25 +175,21 @@ struct Compiled {
 impl Compiled {
     /// `pattern` for a `whole` text or any part of it.
     fn new(pattern: &str, parameters: Parameters, whole: bool) -> Result<Self> {
-        let compile = |text: &str| {
-            RegexBuilder::new(text)
-                .case_insensitive(parameters.ignore_case)
-                .multi_line(parameters.lines)
-                .dot_matches_new_line(parameters.any)
-                .build()
-                .map_err(|e| sf(invalid(pattern, &e)))
-        };
-        let regex = if whole {
-            let regex = compile(&format!(r"\A(?:{pattern})\z"));
-            // `a)(b` is valid only between brackets, and errors are about the
-            // pattern as it is written.
-            if regex.is_err() || pattern.contains([')', '#']) {
-                compile(pattern)?;
-            }
-            regex?
-        } else {
-            compile(pattern)?
-        };
+        let mut text = regexp_syntax::translate(pattern).map_err(|e| sf(invalid(pattern, &e)))?;
+        if whole {
+            text = format!(r"\A(?:{text})\z");
+        }
+        let regex = RegexBuilder::new(&text)
+            .case_insensitive(parameters.ignore_case)
+            .multi_line(parameters.lines)
+            .dot_matches_new_line(parameters.any)
+            .build()
+            .map_err(|e| {
+                let text = e.to_string();
+                let reason = text.lines().last().unwrap_or_default();
+                let reason = reason.strip_prefix("error: ").unwrap_or(reason);
+                sf(invalid(pattern, reason))
+            })?;
         Ok(Self {
             regex,
             pattern: pattern.to_string(),
@@ -196,17 +198,8 @@ impl Compiled {
     }
 }
 
-/// `100048` for a pattern that doesn't compile. Only the reason for a missing
-/// bracket is recorded; the others are the `regex` crate's.
-fn invalid(pattern: &str, error: &regex::Error) -> SfError {
-    let text = error.to_string();
-    let reason = text.lines().last().unwrap_or_default();
-    let reason = reason.strip_prefix("error: ").unwrap_or(reason);
-    let reason = if reason == "unclosed group" {
-        format!("missing ): {pattern}")
-    } else {
-        reason.to_string()
-    };
+/// `100048` for a pattern that isn't valid.
+fn invalid(pattern: &str, reason: &str) -> SfError {
     let message = format!("Invalid regular expression: '{pattern}', {reason}");
     SfError::new("100048", "2201B", message)
 }
@@ -301,9 +294,14 @@ fn replacement(text: &str, compiled: &Compiled) -> Result<Vec<Part>> {
                 parts.push(Part::Group(group));
             }
             _ => {
+                let reason = match (next, group) {
+                    (None, _) => "trailing backslash",
+                    (_, None) => "invalid escape sequence",
+                    _ => "invalid replace group reference in replace string",
+                };
                 let message = format!(
                     "Replace string could not be rewritten, pattern: '{}', replace string: \
-                     '{text}', reason: invalid replace group reference in replace string",
+                     '{text}', reason: {reason}",
                     compiled.pattern
                 );
                 return Err(sf(SfError::new("100077", "2201B", message)));
@@ -386,22 +384,32 @@ fn replace(
 }
 
 /// The character at which the match that `occurrence` names starts, or that its
-/// `group` does, or 0.
-fn instr(compiled: &Compiled, text: &str, position: i64, occurrence: i64, group: i64) -> i64 {
-    let start = || {
+/// `group` does, or 0. With `after` it is the character after the match.
+fn instr(
+    compiled: &Compiled,
+    text: &str,
+    (position, occurrence): (i64, i64),
+    group: i64,
+    after: bool,
+) -> i64 {
+    let place = || {
+        if compiled.pattern.is_empty() {
+            return None;
+        }
         let from = offset(text, position)?;
         let searched = &text[from..];
         let nth = usize::try_from(occurrence - 1).ok()?;
-        let start = match usize::try_from(group) {
+        let found = match usize::try_from(group) {
             Ok(group) if group > 0 => {
                 let found = compiled.regex.captures_iter(searched).nth(nth)?;
-                found.get(group)?.start()
+                found.get(group)?
             }
-            _ => compiled.regex.find_iter(searched).nth(nth)?.start(),
+            _ => compiled.regex.find_iter(searched).nth(nth)?,
         };
-        Some(text[..from + start].chars().count() + 1)
+        let at = if after { found.end() } else { found.start() };
+        Some(text[..from + at].chars().count() + 1)
     };
-    start().map_or(0, count)
+    place().map_or(0, count)
 }
 
 fn count(n: usize) -> i64 {
@@ -440,8 +448,7 @@ impl Matcher {
             Kind::Like => &[TEXT, TEXT, TEXT],
             Kind::Replace => &[TEXT, TEXT, TEXT, INTEGER, INTEGER, TEXT],
             Kind::Count => &[TEXT, TEXT, INTEGER, TEXT],
-            // Snowflake has an option before the parameters.
-            Kind::Instr => &[TEXT, TEXT, INTEGER, INTEGER, TEXT, INTEGER],
+            Kind::Instr => &[TEXT, TEXT, INTEGER, INTEGER, INTEGER, TEXT, INTEGER],
         }
     }
 
@@ -485,10 +492,15 @@ impl Matcher {
                 Rc::ptr_eq(pattern, &compiled) && replacement == new
             });
             if !known {
-                let parts = replacement(new, &compiled).map(Some);
-                parsed = self
-                    .or_null(parts)?
-                    .map(|parts| (Rc::clone(&compiled), new.to_string(), parts));
+                parsed = match replacement(new, &compiled) {
+                    Ok(parts) => Some((Rc::clone(&compiled), new.to_string(), parts)),
+                    // Without a match nobody reads it.
+                    Err(_) if replace(&compiled, text, &[], position, occurrence).is_none() => {
+                        results.append_value(text);
+                        continue;
+                    }
+                    Err(error) => self.or_null(Err(error))?,
+                };
             }
             let Some((_, _, parts)) = &parsed else {
                 results.append_null();
@@ -566,9 +578,8 @@ impl ScalarUDFImpl for Matcher {
         let text = Texts::new(&call.args[0])?;
         let parameters = match self.kind {
             Kind::Like => texts(2)?,
-            Kind::Replace => texts(5)?,
+            Kind::Replace | Kind::Instr => texts(5)?,
             Kind::Count => texts(3)?,
-            Kind::Instr => texts(4)?,
         };
         let mut patterns = Patterns {
             pattern: Texts::new(&call.args[1])?,
@@ -597,7 +608,9 @@ impl ScalarUDFImpl for Matcher {
                         };
                         let compiled = self.or_null(patterns.get(row))?;
                         Ok(compiled.map(|compiled| {
-                            let searched = offset(text, position).map(|from| &text[from..]);
+                            let from = offset(text, position);
+                            let from = from.filter(|_| !compiled.pattern.is_empty());
+                            let searched = from.map(|from| &text[from..]);
                             let found = searched.map(|text| compiled.regex.find_iter(text));
                             count(found.map_or(0, Iterator::count))
                         }))
@@ -607,14 +620,15 @@ impl ScalarUDFImpl for Matcher {
                 Kind::Instr => {
                     let position = integers(2, 1)?;
                     let occurrence = integers(3, 1)?;
-                    let group = integers(5, 0)?;
+                    let option = integers(4, 0)?;
+                    let group = integers(6, 0)?;
                     let places = (0..rows).map(|row| {
-                        let (Some(text), Some(position), Some(occurrence), Some(group)) = (
-                            text.get(row),
-                            position.get(row),
-                            occurrence.get(row),
-                            group.get(row),
-                        ) else {
+                        let (Some(text), Some(position), Some(occurrence)) =
+                            (text.get(row), position.get(row), occurrence.get(row))
+                        else {
+                            return Ok(None);
+                        };
+                        let (Some(option), Some(group)) = (option.get(row), group.get(row)) else {
                             return Ok(None);
                         };
                         let place = patterns.get(row).and_then(|compiled| {
@@ -625,7 +639,14 @@ impl ScalarUDFImpl for Matcher {
                                 let call = "the parameter 'e' of REGEXP_INSTR";
                                 return Err(sf(SfError::not_supported(call)));
                             }
-                            Ok(Some(instr(&compiled, text, position, occurrence, group)))
+                            if option != 0 && (option != 1 || group > 0) {
+                                let call = format!(
+                                    "REGEXP_INSTR with the option {option} and the group {group}"
+                                );
+                                return Err(sf(SfError::not_supported(call)));
+                            }
+                            let at = (position, occurrence);
+                            Ok(Some(instr(&compiled, text, at, group, option == 1)))
                         });
                         self.or_null(place)
                     });

@@ -1,9 +1,9 @@
 //! `RANDOM`: a signed 64-bit integer, where the engine's is a fraction of 1.
 //!
 //! With a seed the values are the same each time the statement runs, and two
-//! calls with one seed agree on every row (recorded on Snowflake, #384), unless one
-//! is in a branch that not every row takes. A value depends on the seed and on how
-//! many rows the call has seen, so a statement with a seeded call runs in one
+//! calls with one seed agree on every row, unless one is in a branch that not every
+//! row takes: a call counts the rows that reach it (recorded on Snowflake, #384). A
+//! value depends on the seed and on that count, so a statement with a seeded call runs in one
 //! thread ([`is_seeded`]). The numbers aren't Snowflake's.
 
 use std::collections::hash_map::RandomState;
@@ -24,6 +24,7 @@ use datafusion::logical_expr::{
 use snowmock_core::SfError;
 
 use crate::int_args::{constant_integer, constant_value, sf};
+use crate::value_windows::{not_constant, written};
 
 const NAME: &str = "random";
 const SEEDED: &str = "snowmock_seeded_random";
@@ -133,8 +134,7 @@ impl ExprPlanner for Planner {
             )));
         }
         let Some(ScalarValue::Int64(Some(seed))) = constant_integer(seed)? else {
-            let call = "RANDOM with a seed that isn't a constant number";
-            return Err(sf(SfError::not_supported(call)));
+            return Err(sf(not_constant("RANDOM", 1, &written(seed))));
         };
         let random = ScalarUDF::from(Random::new(Some(seed)));
         Ok(PlannerResult::Planned(random.call(vec![])))

@@ -4456,12 +4456,11 @@ mod tests {
         let out = run(
             &svc,
             &token,
-            "select current_timestamp(), now(), sysdate(), current_date()",
+            "select current_timestamp(), sysdate(), current_date()",
         );
         assert_eq!(
             out.rows,
             [vec![
-                ltz(later),
                 ltz(later),
                 Value::TimestampNtz(i128::from(later.as_micros()) * 1000),
                 day(later),

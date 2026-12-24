@@ -43,6 +43,7 @@ mod long;
 mod ltz;
 mod median;
 mod missing_sorts;
+mod names;
 mod now;
 mod null_args;
 mod number_funcs;
@@ -51,6 +52,7 @@ mod plan_widths;
 mod random;
 mod recursive_types;
 mod regexp;
+mod regexp_syntax;
 mod round_types;
 mod set_numbers;
 mod shift;
@@ -739,7 +741,8 @@ fn register_aggregates(ctx: &mut SessionContext) -> SfResult<()> {
 
 /// Functions in place of the engine's that share their names and not their rules.
 fn register_checked(ctx: &mut SessionContext) -> SfResult<()> {
-    let planners: [Arc<dyn ExprPlanner>; 3] = [
+    let planners: [Arc<dyn ExprPlanner>; 4] = [
+        Arc::new(names::Planner),
         Arc::new(domains::Planner),
         Arc::new(random::Planner),
         Arc::new(value_windows::Planner),
@@ -748,10 +751,11 @@ fn register_checked(ctx: &mut SessionContext) -> SfResult<()> {
         ctx.register_expr_planner(planner)
             .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
     }
-    for f in domains::functions()
-        .chain(regexp::functions())
-        .chain([text_search::ascii(), random::function()])
-    {
+    for f in domains::functions().chain(regexp::functions()).chain([
+        text_search::ascii(),
+        random::function(),
+        names::function(),
+    ]) {
         SessionContext::register_udf(ctx, f);
     }
     Ok(())
@@ -903,30 +907,10 @@ fn engine_error(e: &DataFusionError) -> SfError {
             .next()
             .unwrap_or(rest)
             .trim_matches('"');
-        return SfError::new(
-            "000904",
-            "42000",
-            format!(
-                "SQL compilation error: error line 0 at position 0\ninvalid identifier '{name}'"
-            ),
-        );
+        return names::invalid_identifier(name);
     }
     if text.contains("Invalid function") {
-        let name = text.split('\'').nth(1).unwrap_or("?");
-        if let Some(name) = name.strip_prefix(snowmock_sql::UNKNOWN) {
-            let name = name.to_ascii_uppercase();
-            return SfError::new(
-                "002139",
-                "02000",
-                format!("SQL compilation error:\nUnknown function {name}."),
-            );
-        }
-        let name = name.to_ascii_uppercase();
-        return SfError::new(
-            "002140",
-            "42601",
-            format!("SQL compilation error:\nUnknown function {name}"),
-        );
+        return names::unknown(text.split('\'').nth(1).unwrap_or("?"));
     }
     SfError::not_supported(format!("this query in the engine ({text})"))
 }
@@ -2324,7 +2308,7 @@ mod tests {
         assert!(engine.query(sql, vec![t.clone()], T0).is_ok());
         t.partitions = table(&old).partitions;
         let code = |sql: &str| engine.query(sql, vec![t.clone()], T0).unwrap_err().code;
-        assert_eq!(code(r#"SELECT "B" AS "B" FROM "DB"."S"."T""#), "002140");
+        assert_eq!(code(r#"SELECT "B" AS "B" FROM "DB"."S"."T""#), "002139");
         assert_eq!(code(r#"SELECT "C" AS "C" FROM "DB"."S"."T""#), "001003");
         // Columns the partition has don't need a fill.
         assert!(
@@ -2470,7 +2454,7 @@ mod tests {
         let err = engine
             .query(r#"SELECT no_such_fn(1) AS "X""#, vec![], T0)
             .unwrap_err();
-        assert_eq!(err.code, "002140");
+        assert_eq!(err.code, "002139");
     }
 
     /// Six rows in id order, two per partition: ids 1-2, 3-4 and 5-6.

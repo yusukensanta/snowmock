@@ -2,7 +2,8 @@
 //!
 //! `POSITION(part, text[, start])` gives the place of the first `part` in `text`
 //! at or after `start`, counted in characters from 1, or 0 if there is none
-//! (recorded on Snowflake, #384). A `start` below 1 is 1. The engine's
+//! (recorded on Snowflake, #384). A `start` below 1 is 1, and from one after the last
+//! character even an empty `part` isn't found. The engine's
 //! `position` is its `strpos`, which takes the text first and no start.
 //!
 //! `ASCII` gives the first byte of the text in UTF-8, where the engine gives
@@ -49,10 +50,9 @@ fn find(part: &str, text: &str, start: i64) -> i64 {
     let from = if skipped == 0 {
         Some(0)
     } else if text.is_ascii() {
-        (skipped <= text.len()).then_some(skipped)
+        (skipped < text.len()).then_some(skipped)
     } else {
-        let mut starts = text.char_indices().map(|(at, _)| at).chain([text.len()]);
-        starts.nth(skipped)
+        text.char_indices().map(|(at, _)| at).nth(skipped)
     };
     let found = from.and_then(|from| Some(from + text[from..].find(part)?));
     found.map_or(0, |at| {

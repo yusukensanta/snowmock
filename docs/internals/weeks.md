@@ -28,7 +28,7 @@ The service fills `StatementTime` with the session's `TIMEZONE`, `WEEK_START` an
 ## Differences
 
 - `TIMESTAMP_TZ` arguments fail with `SNOWMOCK-0001` (#221).
-- As a string or in `EXTRACT` (not as a word in `DATE_PART`), the engine's parts still answer where Snowflake rejects them: a string as the value (read as a timestamp), part names such as `millisecond`, `microsecond`, `isodow`, `isoyear` and `timezone`, `HOUR` and the other clock names the engine knows over a `DATE`, `EXTRACT('year' FROM d)`, and the name `DATEPART`.
+- As a string or in `EXTRACT` (not as a word in `DATE_PART`), the engine's parts still answer where Snowflake rejects them: a string as the value (read as a timestamp), part names such as `millisecond`, `microsecond`, `isodow`, `isoyear` and `timezone`, `HOUR` and the other clock names the engine knows over a `DATE`, and `EXTRACT('year' FROM d)`.
 - A bad part written as a word in `DATE_PART` fails when the statement is planned; written as a string, or in `EXTRACT`, it may fail only when rows are read, so a query that returns none succeeds. Run-time errors from `EXTRACT` name `DATE_PART`.
 - `EXTRACT` of a number or boolean, a part that is a number or an expression, and a wrong number of `DATE_PART` arguments fail with `SNOWMOCK-0001`, where Snowflake reports `002016`, `001008`, `001006` and a syntax error.
 - The arity errors of the named functions don't list the arguments inside the brackets as Snowflake's message does.

@@ -697,3 +697,412 @@ fn random_numbers_are_signed_and_a_seed_repeats_them() {
         ],
     );
 }
+
+#[test]
+fn functions_give_the_values_recorded_later() {
+    let cases = [
+        ("'a\\\\b' like 'a\\\\' || '%'", "true"),
+        ("regexp_like(null,'(')", "NULL"),
+        ("regexp_count('abc','')", "0"),
+        ("regexp_instr('abc','')", "0"),
+        ("regexp_instr('abcb','b',1,1,1)", "3"),
+        ("regexp_instr('abcb','b',1,2)", "4"),
+        ("regexp_like('abc','a.c','e')", "true"),
+        ("regexp_replace('abcb','b','x',1,0,'e')", "'axcx'"),
+        ("regexp_like('ABC','abc','ci')", "true"),
+        ("regexp_like('é','\\\\w')", "false"),
+        ("regexp_like('٣','\\\\d')", "false"),
+        ("regexp_like('é','[[:alpha:]]')", "false"),
+        ("regexp_like('É','é','i')", "true"),
+        ("regexp_like('aa','a{2}')", "true"),
+        ("regexp_replace('ab','z','\\\\3')", "'ab'"),
+        ("regexp_replace('abab','^a','x',3)", "'abxb'"),
+        ("regexp_replace('','a*','x')", "'x'"),
+        ("regexp_replace('','','x')", "''"),
+        ("regexp_replace('aXbX','x','-',1,2,'i')", "'aXb-'"),
+        ("position('','abc',4)", "0"),
+        ("position('','abc',9)", "0"),
+        ("position('','abc',-1)", "1"),
+        ("position(true,'true')", "1"),
+        ("position(1.5::float,'1.5')", "1"),
+        ("position('1','2026-01-01'::date)", "7"),
+        ("regexp_replace(1.5::float,'1','2')", "'2.5'"),
+        ("regexp_count(true,'t')", "1"),
+        ("regexp_like(1.5::float,'1.5')", "true"),
+        ("regexp_like('2026-01-01'::date,'2026.*')", "true"),
+        ("regexp_replace(true,'t','x')", "'xrue'"),
+        ("atanh(-1)", "-inf"),
+        ("ln('nan'::float)", "nan"),
+        ("ln('inf'::float)", "inf"),
+        ("log(10,'nan'::float)", "nan"),
+        ("log(10,'inf'::float)", "inf"),
+        ("log('inf'::float,10)", "0.0"),
+    ];
+    values(&session(), "", &cases);
+}
+
+#[test]
+#[allow(clippy::too_many_lines)] // a list of calls
+fn functions_fail_with_the_errors_recorded_later() {
+    let cases = [
+        (
+            "regexp_count('abc','(')",
+            "100048",
+            "2201B",
+            "Invalid regular expression: '(', missing ): (",
+        ),
+        (
+            "regexp_count('abc','a',1,'x')",
+            "100050",
+            "22023",
+            "Invalid parameter value: x. Reason: Unknown parameter: 'x'",
+        ),
+        (
+            "regexp_instr('abc','(')",
+            "100048",
+            "2201B",
+            "Invalid regular expression: '(', missing ): (",
+        ),
+        (
+            "regexp_instr('abc','a',1,1,0,'x')",
+            "100050",
+            "22023",
+            "Invalid parameter value: x. Reason: Unknown parameter: 'x'",
+        ),
+        (
+            "regexp_like('abc','a.c','iz')",
+            "100050",
+            "22023",
+            "Invalid parameter value: iz. Reason: Unknown parameter: 'z'",
+        ),
+        (
+            "regexp_like('ABC','abc','i c')",
+            "100050",
+            "22023",
+            "Invalid parameter value: i c. Reason: Unknown parameter: ' '",
+        ),
+        (
+            "regexp_like('a','[')",
+            "100048",
+            "2201B",
+            "Invalid regular expression: '[', missing ]: [",
+        ),
+        (
+            "regexp_like('a','*a')",
+            "100048",
+            "2201B",
+            "Invalid regular expression: '*a', no argument for repetition operator: *",
+        ),
+        (
+            "regexp_like('a','a)')",
+            "100048",
+            "2201B",
+            "Invalid regular expression: 'a)', unexpected ): a)",
+        ),
+        (
+            "regexp_like('aa','(?i)AA')",
+            "100048",
+            "2201B",
+            "Invalid regular expression: '(?i)AA', no argument for repetition operator: ?",
+        ),
+        (
+            "regexp_like('aa','(a)\\\\1')",
+            "100048",
+            "2201B",
+            "Invalid regular expression: '(a)\\1', invalid escape sequence: \\1",
+        ),
+        (
+            "regexp_like('ab','a(?=b)b')",
+            "100048",
+            "2201B",
+            "Invalid regular expression: 'a(?=b)b', no argument for repetition operator: ?",
+        ),
+        (
+            "regexp_replace('ab','b','x\\\\')",
+            "100077",
+            "2201B",
+            "Replace string could not be rewritten, pattern: 'b', replace string: 'x\\', reason: trailing backslash",
+        ),
+        (
+            "regexp_replace('ab','b','\\\\n')",
+            "100077",
+            "2201B",
+            "Replace string could not be rewritten, pattern: 'b', replace string: '\\n', reason: invalid escape sequence",
+        ),
+        (
+            "ln(-1.5::float)",
+            "100043",
+            "2201E",
+            "Invalid floating point operation: log(e,-1.5)",
+        ),
+        (
+            "sqrt(-1e20::float)",
+            "100044",
+            "22P01",
+            "Invalid floating point operation: sqrt(-1e+20)",
+        ),
+        (
+            "power(-1.5::float,0.5)",
+            "100053",
+            "2201F",
+            "Invalid floating point operation: pow(-1.5, 0.5)",
+        ),
+        (
+            "datepart(year,'2026-01-01'::date)",
+            "000904",
+            "42000",
+            "invalid identifier 'YEAR'",
+        ),
+        (
+            "row(1,2)",
+            "002090",
+            "42601",
+            "Unsupported: SELECT list element with multiple columns.",
+        ),
+        (
+            "bit_and(1)",
+            "000938",
+            "22023",
+            "not enough arguments for function [BIT_AND(1)], expected 2, got 1",
+        ),
+        (
+            "bit_or(1)",
+            "000938",
+            "22023",
+            "not enough arguments for function [BIT_OR(1)], expected 2, got 1",
+        ),
+        (
+            "bit_xor(1)",
+            "000938",
+            "22023",
+            "not enough arguments for function [BIT_XOR(1)], expected 2, got 1",
+        ),
+        (
+            "first_value(1)",
+            "002064",
+            "42601",
+            "Missing window specification for function [FIRST_VALUE(1)].",
+        ),
+    ];
+    errors(&session(), "", &cases);
+}
+
+/// The engine has most of these. Snowflake has none.
+#[test]
+fn unknown_functions_fail() {
+    let session = session();
+    // Arrays and objects, which snowmock lacks, are 1 here.
+    let calls = [
+        "foo(1)",
+        "instr('abc','b')",
+        "regexp_match('a','a')",
+        "find_in_set('a','a,b')",
+        "substr_index('a,b',',',1)",
+        "substring_index('a,b',',',1)",
+        "overlay('abc','x',1)",
+        "starts_with('a','a')",
+        "ends_with('a','a')",
+        "levenshtein('a','b')",
+        "encode('a','hex')",
+        "uuid()",
+        "version()",
+        "string_to_array('a,b',',')",
+        "string_to_list('a,b',',')",
+        "log10(1)",
+        "log2(1)",
+        "signum(1)",
+        "gcd(4,6)",
+        "lcm(4,6)",
+        "isnan(1::float)",
+        "iszero(0)",
+        "nanvl(1::float,2)",
+        "rand()",
+        "now()",
+        "today()",
+        "to_unixtime('2026-01-01'::timestamp)",
+        "from_unixtime(1)",
+        "to_local_time('2026-01-01'::timestamp)",
+        "to_timestamp_seconds(1)",
+        "to_timestamp_millis(1)",
+        "to_timestamp_micros(1)",
+        "to_timestamp_nanos(1)",
+        "date_bin(1,2)",
+        "date_format('2026-01-01'::date,'YYYY')",
+        "make_time(1,2,3)",
+        "timezone('UTC','2026-01-01'::timestamp)",
+        "make_array(1,2)",
+        "list_sort(1)",
+        "list_append(1,2)",
+        "map(1,2)",
+        "struct(1,2)",
+        "named_struct('a',1)",
+        "get_field(1,'a')",
+        "union_tag(1)",
+        "arrow_typeof(1)",
+        "arrow_cast(1,'Int8')",
+        "generate_series(1,3)",
+        "range(1,3)",
+        "cardinality(1)",
+        "empty(1)",
+        "input_file_name()",
+        "file_row_index()",
+        "cosine_distance(1,1)",
+        "inner_product(1,1)",
+        "dot_product(1,1)",
+        "approx_distinct(1)",
+        "approx_median(1)",
+        "bool_and(true)",
+        "bool_or(true)",
+        "covar(1,1)",
+        "mean(1)",
+        "quantile_cont(1,0.5)",
+        "string_agg('a',',')",
+        "var(1)",
+        "var_population(1)",
+        "var_sample(1)",
+        "sha256('a')",
+        "sha224('a')",
+        "sha512('a')",
+        "digest('a','md5')",
+        // Not recorded in these forms.
+        "string_agg('a', ',') over (order by 1)",
+        "bool_and(distinct true)",
+        "string_agg('a', ',') within group (order by 1)",
+        "foo(x => 1)",
+        "upper(instr('abc', 'b'))",
+    ];
+    for call in calls {
+        let name = if call.contains("instr") {
+            "instr"
+        } else {
+            call
+        };
+        let name = name.split('(').next().unwrap().to_uppercase();
+        let error = column(&session, &format!("select {call}")).unwrap_err();
+        assert_eq!(
+            (error.code.as_str(), error.sqlstate.as_str(), error.message),
+            (
+                "002139",
+                "02000",
+                format!("SQL compilation error:\nUnknown function {name}.")
+            ),
+            "{call}"
+        );
+    }
+}
+
+/// The table of the recordings.
+fn with_table() -> (Service, String) {
+    let session = session();
+    for sql in [
+        "create table t1 (id int, n int, s varchar, p varchar)",
+        "insert into t1 values (1, 0, 'a', 'a'), (2, 2, 'b', '('), (3, 5, null, null)",
+        "create table t0 (id int, s varchar)",
+    ] {
+        column(&session, sql).unwrap();
+    }
+    session
+}
+
+#[test]
+fn functions_over_a_table_do_what_is_recorded() {
+    let session = with_table();
+    let cases = [
+        ("regexp_like(s, '(') from t0", ""),
+        ("regexp_like(s, '(') from t1 where false", ""),
+        ("power(n, -1) from t1 order by id", "inf, 0.5, 0.2"),
+        ("id from t1 where ln(n) > 0 and n > 0 order by id", "2, 3"),
+        ("id from t1 where n > 0 and ln(n) > 0 order by id", "2, 3"),
+        (
+            "iff(n > 0, ln(n), null) from t1 order by id",
+            "NULL, 0.6931471805599453, 1.6094379124341003",
+        ),
+        ("coalesce(1, ln(n)) from t1 order by id", "1.0, 1.0, 1.0"),
+        // The numbers aren't Snowflake's: the branch counts its own rows.
+        (
+            "max(a) = min(b) from (select iff(id = 3, random(7), null) a, \
+             iff(id = 1, random(7), null) b from t1)",
+            "true",
+        ),
+    ];
+    values(&session, "", &cases);
+    let mut cases = vec![
+        (
+            "regexp_like(s, p) from t1 order by id".to_string(),
+            "100048",
+            "2201B",
+            "Invalid regular expression: '(', missing ): (".to_string(),
+        ),
+        (
+            "nvl(null, ln(n)) from t1 order by id".into(),
+            "100043",
+            "2201E",
+            "log(e,0)".into(),
+        ),
+        (
+            "nth_value(id,-1) over (order by id) from t1".into(),
+            "100050",
+            "22023",
+            "Invalid parameter value: -1. Reason: Second argument of the function must be a positive integer.".into(),
+        ),
+        (
+            "nth_value(id,1.5) over (order by id) from t1".into(),
+            "001015",
+            "22023",
+            "argument 2 to function NTH_VALUE needs to be constant, found 'CAST(1.5 AS NUMBER(18,0))'".into(),
+        ),
+        (
+            "nth_value(id,n) over (order by id) from t1".into(),
+            "001015",
+            "22023",
+            "argument 2 to function NTH_VALUE needs to be constant, found 'T1.N'".into(),
+        ),
+        (
+            "random(id) from t1".into(),
+            "001015",
+            "22023",
+            "argument 1 to function RANDOM needs to be constant, found 'T1.ID'".into(),
+        ),
+        // Reads its arguments first, as `datepart(year, d)` does. Not recorded.
+        (
+            "foo(nope) from t1".into(),
+            "000904",
+            "42000",
+            "invalid identifier 'NOPE'".into(),
+        ),
+    ];
+    // The last three aren't recorded.
+    for call in [
+        "first_value(id)",
+        "nth_value(id,1)",
+        "rank()",
+        "row_number()",
+        "lag(id)",
+        "ntile(2)",
+        "dense_rank()",
+        "lead(id)",
+        "percent_rank()",
+        "cume_dist()",
+    ] {
+        let name = call.split('(').next().unwrap().to_uppercase();
+        cases.push((
+            format!("{call} over () from t1"),
+            "002061",
+            "42601",
+            format!("Window function type [{name}] requires ORDER BY in window specification."),
+        ));
+    }
+    for name in ["FIRST_VALUE", "LAST_VALUE"] {
+        cases.push((
+            format!("{name}(id) from t1"),
+            "002064",
+            "42601",
+            format!("Missing window specification for function [{name}(T1.ID)]."),
+        ));
+    }
+    let cases: Vec<_> = cases
+        .iter()
+        .map(|c| (c.0.as_str(), c.1, c.2, c.3.as_str()))
+        .collect();
+    errors(&session, "", &cases);
+}

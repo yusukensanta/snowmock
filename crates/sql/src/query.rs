@@ -189,7 +189,7 @@ impl VisitorMut for Normalize<'_> {
                         id.value = id.value.to_ascii_lowercase();
                     }
                 }
-                functions::hide_unknown(f);
+                functions::refuse_unknown(f);
                 functions::default_frame(f);
             }
             Expr::Like {
@@ -2446,7 +2446,7 @@ mod tests {
             "{sql}"
         );
         assert!(sql.contains("TO DAY"), "{sql}");
-        assert!(sql.contains("\"CEIL\"(\"A\")"), "{sql}");
+        assert!(sql.contains("snowmock_unknown('CEIL', \"A\")"), "{sql}");
         assert!(sql.ends_with("LIMIT 1 OFFSET 2"), "{sql}");
     }
 

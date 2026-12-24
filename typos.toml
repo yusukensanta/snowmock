@@ -8,5 +8,7 @@ extend-exclude = ["fixtures/**", "LICENSE", "*.lock", "CHANGELOG.md"]
 mape = "mape" # MAPE: mean absolute percentage error
 # REGEXP_REPLACE('ab', '(a)(b)', '\\2\\1')
 ba = "ba"
+# REGEXP_LIKE('abc', 'a.c', 'iz'): a bad letter after a good one
+iz = "iz"
 # Snowflake output column names.
 pendings = "pendings" # SHOW WAREHOUSES column
