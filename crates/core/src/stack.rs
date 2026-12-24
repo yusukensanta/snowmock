@@ -1,52 +1,106 @@
 //! A stack large enough for deep statements.
 //!
 //! The parser, the engine and the trees they build recurse once or more for each
-//! level of a statement, also to copy, print and drop them. Threads of the usual 2
-//! to 8 MB overflow at a few hundred levels, which stops the whole process, so
-//! statements run on a thread of their own with a larger stack. The limits on what
-//! a statement can be (the `limits` module of `snowmock-sql`) keep what fits in it.
+//! level of a statement, also to copy, print and drop them. A thread that runs out of
+//! stack stops the whole process. So a statement runs on a thread whose stack is as
+//! large as its text can need (`stack_size` in `snowmock-sql`), and the limits on what a
+//! statement can be (the `limits` module there) keep that within [`STATEMENT`].
+//!
+//! A stack is an address range: only the part that is used takes memory. But the ranges
+//! of all threads add up, which matters where the address space is limited.
 
 use std::cell::Cell;
+use std::sync::Mutex;
+use std::time::Duration;
 
 use crate::{SfError, SfResult};
 
 thread_local! {
-    /// Whether this thread is one of [`on_deep_stack`].
-    static DEEP: Cell<bool> = const { Cell::new(false) };
+    /// The stack that this thread is known to have.
+    static SIZE: Cell<usize> = const { Cell::new(0) };
 }
 
-/// The stack of a statement's thread. An address range: only the part that is used
-/// takes memory, and the thread's end gives it back.
+/// The stack of the threads that run ordinary statements.
+pub const ORDINARY: usize = 8 << 20;
+
+/// The largest stack of a statement's thread.
 pub const STATEMENT: usize = 256 << 20;
 
 /// The stack of the threads that evaluate a planned query. They recurse too, but
 /// need less for each level than planning does.
 pub const WORKER: usize = 64 << 20;
 
-/// Runs `job` on a new thread with a stack of [`STATEMENT`] bytes, or on this one if it
-/// is such a thread.
+/// How often to try again when there is no room for a stack, as other statements give
+/// theirs back: for 10 s in all.
+const RETRIES: u32 = 500;
+const RETRY_AFTER: Duration = Duration::from_millis(20);
+
+/// Says that this thread has a stack of [`ORDINARY`] bytes, so that [`on_stack`] needs no
+/// other thread for ordinary statements. For the threads of a runtime that is built with
+/// that size.
+pub fn this_is_ordinary() {
+    SIZE.set(ORDINARY);
+}
+
+/// Runs `job` with a stack of at least `size` bytes, at most [`STATEMENT`]: on this
+/// thread if it is known to have that, or on a new one.
 ///
 /// # Errors
 /// `SNOWMOCK-0500` when the thread can't be started.
-pub fn on_deep_stack<T: Send>(job: impl FnOnce() -> T + Send) -> SfResult<T> {
-    if DEEP.get() {
+pub fn on_stack<T: Send>(size: usize, job: impl FnOnce() -> T + Send) -> SfResult<T> {
+    on_stack_unless(size, size, job)
+}
+
+/// [`on_stack`], but this thread is also used if its stack has `enough` bytes.
+///
+/// # Errors
+/// As [`on_stack`].
+pub fn on_stack_unless<T: Send>(
+    enough: usize,
+    size: usize,
+    job: impl FnOnce() -> T + Send,
+) -> SfResult<T> {
+    let size = size.clamp(ORDINARY, STATEMENT);
+    if SIZE.get() >= enough.clamp(ORDINARY, STATEMENT) {
         return Ok(job());
     }
-    let job = || {
-        DEEP.set(true);
-        job()
+    // A thread that can't start drops what it was given, so it takes the job once it runs.
+    let job = Mutex::new(Some(job));
+    let run = || {
+        SIZE.set(size);
+        let job = job.lock().ok().and_then(|mut job| job.take());
+        job.map(|job| job())
+            .ok_or_else(|| SfError::internal("statement thread without a job"))
     };
     std::thread::scope(|scope| {
-        let thread = std::thread::Builder::new()
-            .name("snowmock-statement".into())
-            .stack_size(STATEMENT)
-            .spawn_scoped(scope, job)
-            .map_err(|e| SfError::internal(format!("statement thread: {e}")))?;
+        let start = || {
+            std::thread::Builder::new()
+                .name("snowmock-statement".into())
+                .stack_size(size)
+                .spawn_scoped(scope, run)
+        };
+        let mut thread = start();
+        for _ in 0..RETRIES {
+            if thread.is_ok() {
+                break;
+            }
+            std::thread::sleep(RETRY_AFTER);
+            thread = start();
+        }
+        let thread = thread.map_err(|e| SfError::internal(format!("statement thread: {e}")))?;
         match thread.join() {
-            Ok(result) => Ok(result),
+            Ok(result) => result,
             Err(panic) => std::panic::resume_unwind(panic),
         }
     })
+}
+
+/// [`on_stack`] with the largest stack.
+///
+/// # Errors
+/// As [`on_stack`].
+pub fn on_deep_stack<T: Send>(job: impl FnOnce() -> T + Send) -> SfResult<T> {
+    on_stack(STATEMENT, job)
 }
 
 #[cfg(test)]
@@ -68,10 +122,28 @@ mod tests {
     }
 
     #[test]
-    fn a_deep_stack_starts_no_other() {
+    fn a_thread_is_started_only_for_a_larger_stack() {
         let id = || std::thread::current().id();
-        let inside = on_deep_stack(|| (id(), on_deep_stack(id))).unwrap();
-        assert_eq!(inside.1, Ok(inside.0));
-        assert_ne!(inside.0, id());
+        // This thread's stack isn't known.
+        assert_ne!(on_stack(0, id).unwrap(), id());
+        on_stack(ORDINARY, || {
+            assert_eq!(on_stack(0, id).unwrap(), id());
+            assert_eq!(on_stack(ORDINARY, id).unwrap(), id());
+            assert_ne!(on_stack(ORDINARY + 1, id).unwrap(), id());
+            assert_ne!(on_deep_stack(id).unwrap(), id());
+            assert_eq!(on_stack_unless(ORDINARY, STATEMENT, id).unwrap(), id());
+            assert_ne!(on_stack_unless(ORDINARY + 1, STATEMENT, id).unwrap(), id());
+        })
+        .unwrap();
+        on_stack(usize::MAX, || {
+            assert_eq!(on_deep_stack(id).unwrap(), id());
+        })
+        .unwrap();
+        std::thread::spawn(move || {
+            this_is_ordinary();
+            assert_eq!(on_stack(ORDINARY, id).unwrap(), id());
+        })
+        .join()
+        .unwrap();
     }
 }

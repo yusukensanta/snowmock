@@ -84,7 +84,7 @@ use datafusion::optimizer::OptimizerRule;
 use datafusion::optimizer::simplify_expressions::ExprSimplifier;
 use datafusion::prelude::{DataFrame, SessionConfig, SessionContext};
 use snowmock_catalog::PartitionMeta;
-use snowmock_core::stack::{self, on_deep_stack};
+use snowmock_core::stack::{self, on_stack_unless};
 use snowmock_core::{SfError, SfResult, SfType, Timestamp, Value};
 use snowmock_storage::{PartitionInfo, PartitionStore};
 
@@ -222,6 +222,7 @@ impl Engine {
 
     fn run<T: Send + 'static>(
         &self,
+        stack: usize,
         job: impl Future<Output = SfResult<T>> + Send + 'static,
     ) -> SfResult<T> {
         let handle = {
@@ -246,9 +247,14 @@ impl Engine {
                 .handle()
                 .clone()
         };
-        // Planned on the thread of the statement, for its large stack.
-        std::panic::catch_unwind(AssertUnwindSafe(|| on_deep_stack(|| handle.block_on(job))?))
-            .map_err(|_| SfError::internal("engine job panicked"))?
+        // Planned on the thread of the statement. Its stack was chosen from the text of the
+        // statement and has room to spare. What the engine gets has more words for the same
+        // levels, so only one with more than twice as many needs a larger stack. A second
+        // stack for every statement would fill a small address space.
+        std::panic::catch_unwind(AssertUnwindSafe(|| {
+            on_stack_unless(stack / 2, stack, || handle.block_on(job))?
+        }))
+        .map_err(|_| SfError::internal("engine job panicked"))?
     }
 
     /// Runs `sql` (already normalised) over `tables`. `time` is when and
@@ -264,9 +270,10 @@ impl Engine {
         time: impl Into<StatementTime>,
     ) -> SfResult<QueryResult> {
         let storage = self.storage.clone();
+        let stack = stack_for(sql, &tables);
         let sql = sql.to_string();
         let time = time.into();
-        self.run(async move {
+        self.run(stack, async move {
             let counter = Arc::new(ScanCounter::default());
             let ctx = context(&storage, &tables, &counter, &time)?;
             let (schema, batches) = collect(&ctx, &sql, &time.time_zone, &[]).await?;
@@ -288,9 +295,10 @@ impl Engine {
         time: impl Into<StatementTime>,
     ) -> SfResult<Vec<ResultColumn>> {
         let storage = self.storage.clone();
+        let stack = stack_for(sql, &tables);
         let sql = sql.to_string();
         let time = time.into();
-        self.run(async move {
+        self.run(stack, async move {
             let ctx = context(&storage, &tables, &Arc::new(ScanCounter::default()), &time)?;
             let df = plan(&ctx, &sql, &time.time_zone, &[]).await?;
             columns(df.schema().as_arrow(), &tables)
@@ -315,9 +323,10 @@ impl Engine {
         time: impl Into<StatementTime>,
     ) -> SfResult<Inserted> {
         let storage = self.storage.clone();
+        let stack = stack_for(source_sql, &tables);
         let sql = source_sql.to_string();
         let time = time.into();
-        self.run(async move {
+        self.run(stack, async move {
             let counter = Arc::new(ScanCounter::default());
             let ctx = context(&storage, &tables, &counter, &time)?;
             let written = positions
@@ -559,6 +568,18 @@ fn register_aggregates(ctx: &mut SessionContext) -> SfResult<()> {
     SessionContext::register_udaf(ctx, average::function());
     SessionContext::register_udaf(ctx, median::function());
     Ok(())
+}
+
+/// The stack for `sql` over `tables`, whose defaults are planned too (see [`fill`]).
+fn stack_for(sql: &str, tables: &[TableInput]) -> usize {
+    tables
+        .iter()
+        .flat_map(|table| &table.columns)
+        .filter_map(|column| column.fill.as_deref())
+        .chain([sql])
+        .map(snowmock_sql::stack_size)
+        .max()
+        .unwrap_or(stack::STATEMENT)
 }
 
 /// What a partition written before `column` existed holds in it. An error

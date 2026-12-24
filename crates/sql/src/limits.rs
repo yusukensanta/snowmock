@@ -10,8 +10,9 @@
 //! - then one with more than [`LEVELS`] levels, or [`CONDITIONS`] in `AND`s and `OR`s.
 //!
 //! The first is what keeps the process alive. It doesn't depend on what a word means, and
-//! the stack holds the deepest tree that it lets pass. The parser itself limits what is
-//! nested. The second is exact, and is what a user meets.
+//! the stack holds the deepest tree that it lets pass, also where the parser calls itself
+//! without counting. The second is exact, and is what a user meets. The thread's stack is
+//! as large as the words of the statement can need ([`stack_size`]).
 //!
 //! Long chains of `AND` or `OR` are common in generated SQL, so those are made shallow
 //! instead ([`balance`]). The engine then takes time in proportion to their length.
@@ -19,7 +20,7 @@
 use std::collections::HashMap;
 use std::ops::ControlFlow;
 
-use snowmock_core::{SfError, SfResult};
+use snowmock_core::{SfError, SfResult, stack};
 use sqlparser::ast::{
     BinaryOperator, Expr, Ident, JoinConstraint, JoinOperator, ObjectName, ObjectNamePart, Query,
     Select, SelectItem, SetExpr, Statement, TableFactor, Value, VisitMut, VisitorMut,
@@ -29,13 +30,17 @@ use sqlparser::keywords::Keyword;
 use sqlparser::parser::{Parser, ParserError};
 use sqlparser::tokenizer::{Token, TokenWithSpan, Tokenizer};
 
-/// The most tokens between two commas. All of them can form one chain, in which most
-/// levels take two or more, and `ISNULL` one.
+/// The most tokens between two commas. All of them can form one chain, in which a level
+/// takes two or more.
 const TOKENS: usize = 400_000;
 
 /// The most set operators in one bracket, before the exact count of [`LEVELS`]. More than
 /// that one, as a name can be spelled like an operator.
 const SET_OPERATORS: usize = 10_000;
+
+/// The most `JOIN`s in one bracket, before the exact count. They are the most expensive to
+/// parse: 7 kB of stack for each, so 100 MB.
+const JOINS: usize = 15_000;
 
 /// The most queries and statements in a text, for the memory that their trees take.
 const QUERIES: usize = 50_000;
@@ -74,9 +79,26 @@ pub(crate) const MERGED: usize = 50_000;
 /// wildcards and keys are written out.
 pub(crate) const WRITTEN: usize = 200_000;
 
-/// The conditions from which a chain is balanced. Shorter ones stay as they are
-/// written.
+/// The conditions from which a chain is balanced, with those of the chains around it.
+/// Shorter ones stay as they are written.
 const LONG: usize = 500;
+
+/// The stack for a word or an operator. The most that was measured in a debug build is
+/// 60 kB, for `::` and its type, whose level takes 120 kB. A release build needs 10 kB.
+const WORD_STACK: usize = if cfg!(debug_assertions) {
+    128 << 10
+} else {
+    24 << 10
+};
+
+/// The stack for brackets, up to where the parser stops. The most that was measured in a
+/// debug build is 3 MB without a word for each, and 5 MB for 40 function calls, whose names
+/// count too. A release build needs 1 MB.
+const NESTED_STACK: usize = if cfg!(debug_assertions) {
+    4 << 20
+} else {
+    2 << 20
+};
 
 /// Parses `sql`, if it is not too deep or too long, and balances its long chains of
 /// conditions.
@@ -108,6 +130,35 @@ pub(crate) fn parse_item(parser: &mut Parser<'_>) -> Option<SelectItem> {
     let mut item = parser.parse_select_item().ok()?;
     settle(&mut item).ok()?;
     Some(item)
+}
+
+/// The stack that reading, planning and dropping `sql` can need. `sql` can be the text of a
+/// statement or what it becomes for the engine.
+///
+/// Every level of a tree comes from a word or an operator, whatever its commas and
+/// brackets say, so those are counted, and each counts as the most expensive level. Values
+/// and brackets don't count, so that a long `INSERT` stays cheap; the parser limits how
+/// deep brackets can be.
+#[must_use]
+pub fn stack_size(sql: &str) -> usize {
+    let Ok(tokens) = Tokenizer::new(&SnowflakeDialect {}, sql).tokenize() else {
+        return stack::STATEMENT;
+    };
+    let counts = |token: &&Token| {
+        !matches!(
+            token,
+            Token::Whitespace(_)
+                | Token::Comma
+                | Token::Period
+                | Token::SemiColon
+                | Token::Number(..)
+                | Token::SingleQuotedString(_)
+                | Token::LParen
+                | Token::RParen
+        )
+    };
+    let count = tokens.iter().filter(counts).count();
+    (NESTED_STACK + count * WORD_STACK).clamp(stack::ORDINARY, stack::STATEMENT)
 }
 
 /// Fails if `query` is too deep or too large, after a rewrite that adds to it.
@@ -197,8 +248,13 @@ struct Shape {
     tokens: usize,
     /// The `AND`s and `OR`s in them.
     conditions: usize,
-    /// The set operators in one bracket. They join queries past the commas in those.
+    /// The set operators in one bracket, also past commas, with those of the brackets
+    /// inside.
     set_operators: usize,
+    /// The `JOIN`s, counted in the same way: the parser calls itself for each in
+    /// `a JOIN b JOIN c …`. Also the `|`s of a `MATCH_RECOGNIZE` pattern, where it does so
+    /// too.
+    joins: usize,
     /// The brackets inside each other.
     brackets: usize,
     /// The queries and statements.
@@ -218,7 +274,10 @@ struct Open {
     inner: (usize, usize),
     /// The most of them in all elements.
     most: (usize, usize),
-    set_operators: usize,
+    /// The set operators and joins since the last semicolon, and the most of them in a
+    /// bracket that these contain.
+    links: (usize, usize),
+    inner_links: (usize, usize),
     /// The `CASE`s without an `END` yet.
     cases: usize,
     /// The `NOT`s just read.
@@ -230,6 +289,14 @@ impl Open {
         let this = (self.tokens + self.inner.0, self.conditions + self.inner.1);
         self.most = (self.most.0.max(this.0), self.most.1.max(this.1));
         (self.tokens, self.conditions, self.inner) = (0, 0, (0, 0));
+    }
+
+    /// The set operators and the joins, with those inside.
+    fn all_links(&self) -> (usize, usize) {
+        (
+            self.links.0 + self.inner_links.0,
+            self.links.1 + self.inner_links.1,
+        )
     }
 }
 
@@ -258,16 +325,18 @@ impl Shape {
                 (Token::Comma, _) => last.next_element(),
                 (Token::SemiColon, _) => {
                     last.next_element();
-                    last.set_operators = 0;
+                    shape.add_links(last.all_links());
+                    (last.links, last.inner_links) = ((0, 0), (0, 0));
                     shape.queries += 1;
                 }
+                (Token::Pipe, _) | (_, Keyword::JOIN) => last.links.1 += 1,
                 (_, Keyword::NOT) => last.nots += 1,
                 _ => {
                     last.nots = 0;
                     match keyword {
                         Keyword::AND | Keyword::OR => last.conditions += 1,
                         Keyword::UNION | Keyword::EXCEPT | Keyword::INTERSECT | Keyword::MINUS => {
-                            last.set_operators += 1;
+                            last.links.0 += 1;
                         }
                         Keyword::SELECT => shape.queries += 1,
                         Keyword::CASE => last.cases += 1,
@@ -278,7 +347,6 @@ impl Shape {
             }
             shape.brackets = shape.brackets.max(open.len() - 1);
             if let Some(last) = open.last() {
-                shape.set_operators = shape.set_operators.max(last.set_operators);
                 let nesting = open.len() - 1 + around + last.cases + last.nots;
                 shape.nesting = shape.nesting.max(nesting);
             }
@@ -288,9 +356,15 @@ impl Shape {
         }
         if let Some(mut whole) = open.pop() {
             whole.next_element();
+            shape.add_links(whole.all_links());
             (shape.tokens, shape.conditions) = whole.most;
         }
         shape
+    }
+
+    fn add_links(&mut self, links: (usize, usize)) {
+        self.set_operators = self.set_operators.max(links.0);
+        self.joins = self.joins.max(links.1);
     }
 
     /// Fails for what must not be parsed.
@@ -301,7 +375,7 @@ impl Shape {
         if self.queries > QUERIES {
             return Err(too_many_queries());
         }
-        if self.set_operators > SET_OPERATORS {
+        if self.set_operators > SET_OPERATORS || self.joins > JOINS {
             return Err(too_deep());
         }
         if self.tokens > TOKENS {
@@ -335,6 +409,9 @@ fn close(open: &mut Vec<Open>, around: &mut usize) {
     if let Some(outer) = open.last_mut() {
         outer.inner.0 = outer.inner.0.max(inner.most.0);
         outer.inner.1 = outer.inner.1.max(inner.most.1);
+        let links = inner.all_links();
+        outer.inner_links.0 = outer.inner_links.0.max(links.0);
+        outer.inner_links.1 = outer.inner_links.1.max(links.1);
         *around -= outer.cases + outer.nots;
         outer.nots = 0;
     }
@@ -403,6 +480,8 @@ struct Depth {
     items: usize,
     filters: usize,
     conditions: usize,
+    /// The `AND`s and `OR`s around it in the tree, after grouping.
+    joints: usize,
     /// The queries around it, after one for the statement.
     frames: Vec<Frame>,
     /// The `WITH` queries that can be read here. The engine plans one anew for each
@@ -423,6 +502,7 @@ impl Default for Depth {
             items: 0,
             filters: 0,
             conditions: 0,
+            joints: 0,
             frames: vec![Frame::default()],
             with: HashMap::new(),
             added: Vec::new(),
@@ -672,9 +752,12 @@ impl VisitorMut for Depth {
                 ..Cost::default()
             });
         };
-        // A long chain counts here, and is visited as the shallow tree it becomes.
+        // A long chain counts here, and is visited as the shallow tree it becomes. So is a
+        // shorter one if it would add up to a long one with those around it.
         let conditions = chain_length(expr, &op);
-        let conditions = if conditions < LONG { 1 } else { conditions };
+        let is_long = conditions > 2 && self.joints + conditions >= LONG;
+        let conditions = if is_long { conditions } else { 1 };
+        self.joints += 1;
         self.joined.push(conditions);
         self.conditions += conditions;
         if self.conditions > CONDITIONS {
@@ -690,6 +773,7 @@ impl VisitorMut for Depth {
         self.expressions -= 1;
         if and_or(expr).is_some() {
             self.conditions -= self.joined.pop().unwrap_or(0);
+            self.joints -= 1;
         } else {
             self.levels -= 1;
         }
@@ -781,7 +865,7 @@ mod tests {
 
     /// The error of `sql`, parsed on a stack as large as the service's.
     fn error(sql: &str) -> Option<String> {
-        snowmock_core::stack::on_deep_stack(|| parse(sql).err().map(|e| e.code)).unwrap()
+        stack::on_deep_stack(|| parse(sql).err().map(|e| e.code)).unwrap()
     }
 
     #[test]
@@ -982,13 +1066,24 @@ mod tests {
 
         let operators = |sql: &str| shape(sql).set_operators;
         let sql = "select 1, 2 union select 1, 2 minus (select 1 except select 2)";
-        assert_eq!(operators(sql), 2);
+        assert_eq!(operators(sql), 3);
         assert_eq!(operators("a union b; a union b"), 1);
         assert_eq!(shape(sql).queries, 4);
         assert_eq!(shape("commit; commit;").queries, 2);
         // Also what may be a name.
         assert_eq!(operators("select t.as union select t.union, 1 as minus"), 3);
         assert_eq!(operators("select 1, \"UNION\""), 0);
+        // With those of the bracket inside that has the most.
+        assert_eq!(operators("(a union b union c), (a union b) union d"), 3);
+
+        let joins = |sql: &str| shape(sql).joins;
+        assert_eq!(
+            joins("select 1 from a join b, c left join d on (e) join f"),
+            3
+        );
+        assert_eq!(joins("a join (b join (c join d), e join f), (g join h)"), 4);
+        assert_eq!(joins("a join b; a join b join c; a"), 2);
+        assert_eq!(joins("pattern (a | b | (c | d)*)"), 3);
     }
 
     const NAMES: [&str; 16] = [
@@ -1133,7 +1228,7 @@ mod tests {
     fn the_stack_holds_what_the_scan_lets_pass() {
         let run = |sql: String| {
             shape(&sql).check().unwrap();
-            let result = snowmock_core::stack::on_deep_stack(|| parse(&sql).map(|_| ()));
+            let result = stack::on_stack(stack_size(&sql), || parse(&sql).map(|_| ()));
             assert!(result.unwrap().is_err(), "{}", &sql[..60]);
         };
         for (link, tokens) in [
@@ -1144,7 +1239,6 @@ mod tests {
             (" or a", 2),
             ("::int", 2),
             (" is null", 2),
-            (" isnull", 1),
             (" like 'a'", 2),
             (" in (1)", 4),
             (" between 1 and 2", 4),
@@ -1153,6 +1247,36 @@ mod tests {
         }
         run(vec!["select 1, t.as"; SET_OPERATORS].join(" union "));
         run(vec!["select 1 as end, 1 as union"; SET_OPERATORS / 2].join(" except "));
+        run(vec!["values (1)"; SET_OPERATORS].join(" union "));
+        // The first query of each bracket is another set operation.
+        let union = " union select 1".repeat(SET_OPERATORS / 40);
+        run(format!(
+            "{}select 1{}",
+            "(".repeat(40),
+            format!("{union})").repeat(40)
+        ));
+
+        // The parser calls itself for each of these.
+        let joins = " join t".repeat(JOINS);
+        for sql in [
+            format!("select 1 from t{joins}"),
+            format!("select 1 from t{}", " left join t".repeat(JOINS)),
+            format!("select 1 from t{joins}{}", " on a".repeat(JOINS)),
+            format!("select 1 from t{joins}{}", " using (a)".repeat(JOINS)),
+            format!("insert into t select 1 from t{joins}"),
+            format!("set v = (select 1 from t{joins})"),
+            format!("select 1 from t, (select 1 from t{joins}) x"),
+        ] {
+            run(sql);
+        }
+        // Flat once it is parsed.
+        let pattern = |count| {
+            let or = " | a".repeat(count);
+            format!("select 1 from t match_recognize (pattern (a{or}) define a as true)")
+        };
+        let sql = pattern(JOINS);
+        let parsed = stack::on_stack(stack_size(&sql), || parse(&sql).is_ok());
+        assert_eq!(parsed, Ok(true));
 
         // And more is turned away, whatever is between.
         for sql in [
@@ -1161,6 +1285,14 @@ mod tests {
             format!("select 1{}", " + t.when".repeat(TOKENS / 4)),
             format!("select 1{}", " + t.case + t.end".repeat(TOKENS / 8)),
             "select 1;".repeat(QUERIES),
+            pattern(JOINS + 1),
+            format!("select 1 from t{}", " join t".repeat(JOINS + 1)),
+            format!("select 1 from t{}", " join t, t".repeat(JOINS + 1)),
+            format!(
+                "select 1 from t{} join (select 1 from t{})",
+                " join t".repeat(JOINS / 2),
+                " join t".repeat(JOINS / 2)
+            ),
         ] {
             assert!(shape(&sql).check().is_err(), "{}", &sql[..60]);
         }
@@ -1197,20 +1329,70 @@ mod tests {
         }
     }
 
+    /// How many `AND`s and `OR`s are inside each other.
+    fn depth(expr: &Expr) -> usize {
+        match expr {
+            Expr::Nested(inner) => depth(inner),
+            Expr::BinaryOp { left, right, .. } if and_or(expr).is_some() => {
+                1 + depth(left).max(depth(right))
+            }
+            _ => 0,
+        }
+    }
+
     #[test]
-    fn long_chains_are_balanced() {
-        fn depth(expr: &Expr) -> usize {
-            match expr {
-                Expr::Nested(inner) => depth(inner),
-                Expr::BinaryOp { left, right, .. } if and_or(expr).is_some() => {
-                    1 + depth(left).max(depth(right))
-                }
-                _ => 0,
+    fn chains_inside_each_other_do_not_add_up() {
+        // Each is short enough to stay as it is.
+        for (levels, length) in [(16, LONG - 2), (20, 100), (20, 20)] {
+            for first in [true, false] {
+                let nested = (0..levels).fold("a = 0".to_string(), |inner, level| {
+                    let op = if level % 2 == 0 { " and " } else { " or " };
+                    let chain = chain(length, op, |i| format!("a <> {i}"));
+                    if first {
+                        format!("({inner}){op}{chain}")
+                    } else {
+                        format!("{chain}{op}({inner})")
+                    }
+                });
+                let expr = stack::on_deep_stack(|| parse_expr(&nested).unwrap()).unwrap();
+                let depth = depth(&expr);
+                assert!(depth < LONG + 10 * levels, "{levels} x {length}: {depth}");
             }
         }
+    }
+
+    #[test]
+    fn a_stack_grows_with_the_words_of_a_statement() {
+        let mb = |sql: &str| stack_size(sql) >> 20;
+        let ordinary = stack::ORDINARY >> 20;
+        assert_eq!(mb("select 1"), ordinary);
+        assert_eq!(
+            mb("select x.a from t x join t y on x.a = y.a where x.b > 0"),
+            ordinary
+        );
+        let rows = vec!["(1, 'a')"; 50_000].join(", ");
+        assert_eq!(mb(&format!("insert into t values {rows}")), ordinary);
+        // Whatever stands between the levels.
+        for link in [
+            "::int",
+            " + t.a",
+            " union select 1, 2",
+            ", (select 1 from c)",
+        ] {
+            let some = stack_size(&format!("select 1{}", link.repeat(400)));
+            assert!(some >= 400 * WORD_STACK, "{link}");
+            let most = stack_size(&format!("select 1{}", link.repeat(9000)));
+            assert_eq!(most, stack::STATEMENT, "{link}");
+        }
+        // Text that can't be read.
+        assert_eq!(stack_size("select 'a"), stack::STATEMENT);
+    }
+
+    #[test]
+    fn long_chains_are_balanced() {
         let long = chain(3000, " and ", |i| format!("a <> {i}"));
         let sql = format!("({long} or b = 1) and not c");
-        let mut expr = snowmock_core::stack::on_deep_stack(|| parse_expr(&sql).unwrap()).unwrap();
+        let mut expr = stack::on_deep_stack(|| parse_expr(&sql).unwrap()).unwrap();
         assert_eq!(depth(&expr), 14);
         // Each condition once and in its place.
         let text = expr.to_string().replace(['(', ')'], "");

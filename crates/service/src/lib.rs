@@ -17,9 +17,11 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use snowmock_catalog::parameters::{self, Literal, LiteralKind};
 use snowmock_catalog::{MemoryStore, MetadataStore};
+use snowmock_core::stack::on_stack;
 use snowmock_core::{Clock, Ident, SfError, SfResult, SfType, Timestamp, Value};
 use snowmock_sql::{
     Compiled, ConstExpr, ConstItem, ContextFunction, SessionChange, SessionValue, TableChange,
+    stack_size,
 };
 
 pub use snowmock_exec::ScanStats;
@@ -563,7 +565,8 @@ impl Service {
         sql: &str,
         binds: &BTreeMap<usize, Bind>,
     ) -> Result<QueryOutcome, QueryError> {
-        snowmock_core::stack::on_deep_stack(|| self.statement(token, sql, binds, Mode::Execute))?
+        let stack = stack_size(sql);
+        on_stack(stack, || self.statement(token, sql, binds, Mode::Execute))?
     }
 
     /// Compiles one statement and returns its result shape (columns, bind
@@ -579,7 +582,8 @@ impl Service {
         sql: &str,
         binds: &BTreeMap<usize, Bind>,
     ) -> Result<QueryOutcome, QueryError> {
-        snowmock_core::stack::on_deep_stack(|| self.statement(token, sql, binds, Mode::Describe))?
+        let stack = stack_size(sql);
+        on_stack(stack, || self.statement(token, sql, binds, Mode::Describe))?
     }
 
     fn statement(
@@ -1178,6 +1182,37 @@ mod tests {
             assert_eq!(e.code, "SNOWMOCK-0001", "{}", &sql[..60]);
             run(&svc, &token, "select 1");
         }
+    }
+
+    /// The size of the stack comes from the text of a statement, but a DEFAULT can be deeper
+    /// than the `INSERT` that reads it.
+    #[test]
+    fn a_short_insert_reads_a_deep_default() {
+        let svc = seeded();
+        let token = login(&svc).session_token;
+        let casts = "::int".repeat(900);
+        let create = format!("create table deep (a int, b int default 7{casts})");
+        run(&svc, &token, &create);
+        run(&svc, &token, "insert into deep (a) values (1)");
+        let out = run(&svc, &token, "select b from deep where b = 7");
+        assert_eq!(out.rows.len(), 1);
+    }
+
+    /// Chains that are each too short to be balanced. 16 of them ended a debug build.
+    #[test]
+    fn conditions_inside_each_other_run() {
+        let svc = seeded();
+        let token = login(&svc).session_token;
+        let condition = (0..16).fold("1 = 0".to_string(), |inner, level| {
+            let op = if level % 2 == 0 { " and " } else { " or " };
+            let chain: Vec<_> = (0..498).map(|i| format!("1 <> {i}")).collect();
+            format!("({inner}){op}{}", chain.join(op))
+        });
+        run(&svc, &token, "create table deep (a int)");
+        let having = format!("select count(*) from deep having {condition}");
+        let out = run(&svc, &token, &having);
+        assert_eq!(out.rows.len(), 1);
+        run(&svc, &token, &format!("set v = {condition}"));
     }
 
     #[test]

@@ -7,9 +7,10 @@
 //! table version, as in Snowflake.
 
 use snowmock_catalog::{ColumnStats, PartitionMeta, Table, model::does_not_exist};
+use snowmock_core::stack::on_stack;
 use snowmock_core::{SfError, SfResult, SfType, Value};
 use snowmock_exec::{ColumnSpec, ResultColumn, ScanStats, StatementTime, TableInput};
-use snowmock_sql::{BindLiteral, ObjName, SqlQuery, VariableRef, engine_expr};
+use snowmock_sql::{BindLiteral, ObjName, SqlQuery, VariableRef, engine_expr, stack_size};
 
 use crate::catalog_exec::{CatalogExec, Output};
 use crate::{Bind, Column};
@@ -335,7 +336,8 @@ impl CatalogExec<'_> {
             .enumerate()
             .filter(|(i, _)| !positions.contains(i))
             .filter_map(|(i, c)| c.default.as_deref().map(|d| (i, d)))
-            .map(|(i, d)| engine_expr(d).map(|e| (i, e)))
+            // Its own stack: the statement can be shorter than the DEFAULT.
+            .map(|(i, d)| on_stack(stack_size(d), || engine_expr(d))?.map(|e| (i, e)))
             .collect::<SfResult<_>>()?;
         if !defaults.is_empty() {
             let extra: Vec<String> = defaults
