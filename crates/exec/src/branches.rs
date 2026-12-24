@@ -30,6 +30,7 @@ use datafusion::logical_expr::{
 
 use crate::arith::Fixed;
 use crate::iff::{self, Branch};
+use crate::lazy;
 use crate::widths::{self, Rule, Width};
 
 /// The name of the function the query rewrite wraps each `CASE` in.
@@ -147,6 +148,10 @@ impl ExprPlanner for Planner {
                 let case = match (ty, case) {
                     (Some(ty), Expr::Case(c)) => Expr::Case(cast_branches(c, &ty)),
                     (_, case) => case,
+                };
+                let case = match case {
+                    Expr::Case(c) => Expr::Case(lazy::hide_conditions(c, schema)?),
+                    case => case,
                 };
                 return Ok(PlannerResult::Planned(match width {
                     Some(_) => widths::tag(&self.width, case, width),

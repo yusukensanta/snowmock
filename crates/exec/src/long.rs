@@ -30,41 +30,64 @@ pub(crate) const LONG: usize = 500;
 /// its tree, so there can be as many as other operators may be deep.
 const IN_ORDER: usize = 1000;
 
-/// `conditions` joined by `op` (`AND` or `OR`), grouped in halves.
-pub(crate) fn balanced(mut conditions: Vec<Expr>, op: Operator) -> Option<Expr> {
-    while conditions.len() > 1 {
-        let mut rest = conditions.into_iter();
-        let mut pairs = Vec::with_capacity(rest.len().div_ceil(2));
-        while let Some(left) = rest.next() {
-            pairs.push(match rest.next() {
-                Some(right) => binary_expr(left, op, right),
-                None => left,
-            });
-        }
-        conditions = pairs;
+/// `conditions` joined by `op` (`AND` or `OR`), grouped in halves as `snowmock-sql` does.
+pub(crate) fn balanced(conditions: Vec<Expr>, op: Operator) -> Option<Expr> {
+    let count = conditions.len();
+    halves(&mut conditions.into_iter(), op, count)
+}
+
+/// The next `count` conditions, joined by `op`.
+fn halves(conditions: &mut impl Iterator<Item = Expr>, op: Operator, count: usize) -> Option<Expr> {
+    if count < 2 {
+        return conditions.next();
     }
-    conditions.pop()
+    let left = halves(conditions, op, count.div_ceil(2))?;
+    let right = halves(conditions, op, count / 2)?;
+    Some(binary_expr(left, op, right))
+}
+
+/// Whether `expr` is `count` conditions as [`halves`] joins them. Looks at the right side
+/// first, which tells at once in what the engine has joined one by one.
+fn is_balanced(expr: &Expr, op: Operator, count: usize) -> bool {
+    match expr {
+        Expr::BinaryExpr(b) if b.op == op => {
+            count > 1
+                && is_balanced(&b.right, op, count / 2)
+                && is_balanced(&b.left, op, count.div_ceil(2))
+        }
+        _ => count == 1,
+    }
 }
 
 /// `node`, a filter, join or table scan, with its long conditions [`balanced`] again: the
-/// engine's rules split and join them. Not of other nodes, as an expression in a
-/// select list can be named after its text. Without the nodes below it.
+/// engine's rules split and join them. The engine tells by the form of a condition that a
+/// scan already has it, and gives it a long one again, so this drops the repeated ones. Not
+/// of other nodes, as an expression in a select list can be named after its text. Without
+/// the nodes below it.
 pub(crate) fn balance(node: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
     if !drops_rows(&node) {
         return Ok(Transformed::no(node));
     }
-    node.map_expressions(|e| {
+    let mut node = node.map_expressions(|e| {
         e.transform_down(|e| match &e {
-            Expr::BinaryExpr(b)
-                if matches!(b.op, Operator::And | Operator::Or) && is_long(&e, b.op) =>
-            {
-                let op = b.op;
+            Expr::BinaryExpr(b) if matches!(b.op, Operator::And | Operator::Or) => {
+                let (op, count) = (b.op, length(&e, b.op));
+                if count < LONG || is_balanced(&e, op, count) {
+                    return Ok(Transformed::no(e));
+                }
                 let joined = balanced(split_binary_owned(e, op), op).unwrap_or_default();
                 Ok(Transformed::yes(joined))
             }
             _ => Ok(Transformed::no(e)),
         })
-    })
+    })?;
+    if node.transformed
+        && let LogicalPlan::TableScan(scan) = &mut node.data
+    {
+        let mut seen = HashSet::new();
+        scan.filters.retain(|filter| seen.insert(filter.clone()));
+    }
+    Ok(node)
 }
 
 /// `node` with its conditions that can fail evaluated where those before them decide less
@@ -284,17 +307,17 @@ fn drops_rows(node: &LogicalPlan) -> bool {
     )
 }
 
-/// Whether `expr` has at least [`LONG`] conditions joined by `op` from left to right.
-fn is_long(mut expr: &Expr, op: Operator) -> bool {
-    let mut count = 1;
-    while let Expr::BinaryExpr(b) = expr
-        && b.op == op
-        && count < LONG
-    {
-        count += 1;
-        expr = &b.left;
+/// The conditions that `op` joins in `expr`, however they are grouped.
+fn length(expr: &Expr, op: Operator) -> usize {
+    let mut count = 0;
+    let mut open = vec![expr];
+    while let Some(expr) = open.pop() {
+        match expr {
+            Expr::BinaryExpr(b) if b.op == op => open.extend([b.left.as_ref(), b.right.as_ref()]),
+            _ => count += 1,
+        }
     }
-    count >= LONG
+    count
 }
 
 #[cfg(test)]

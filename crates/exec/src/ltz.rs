@@ -52,6 +52,7 @@ use datafusion::physical_planner::{DefaultPhysicalPlanner, PhysicalPlanner};
 use snowmock_core::SfError;
 
 use crate::date_trunc::{civil_from_days, instant, local};
+use crate::lazy;
 use crate::outer_refs;
 use crate::widths::{self, Width};
 
@@ -652,8 +653,9 @@ impl QueryPlanner for ReadZulu {
                 .transform_data(crate::long::keep_order)?
                 .transform_data(|node| read_zulu(node, &self.time_zone))
         })?;
+        let bound = lazy::bind(read.data, session.execution_props())?;
         DefaultPhysicalPlanner::default()
-            .create_physical_plan(&read.data, session)
+            .create_physical_plan(&bound, session)
             .await
     }
 }
