@@ -151,11 +151,25 @@ fn nondeterministic_parameter(statement: MergeStatement) -> Option<(&'static str
 }
 
 impl CatalogExec<'_> {
+    /// Refuses a sequence in the condition of a `WHEN` clause: the query has
+    /// each condition more than once, and each copy would take values of its
+    /// own. A name that is no sequence is a table with a column `NEXTVAL`.
+    fn check_conditions(&self, merge: &Merge) -> SfResult<()> {
+        let mut names = merge.condition_sequences.iter();
+        if names.any(|name| self.sequence(name, None).is_some()) {
+            return Err(SfError::not_supported(
+                "a sequence in the condition of a WHEN clause of a MERGE",
+            ));
+        }
+        Ok(())
+    }
+
     /// A MERGE's result shape, after the checks compiling it does (the table
     /// and the named columns exist). Nothing is written.
     pub(crate) fn describe_merge(&self, merge: &Merge) -> SfResult<Output> {
         let (target, _) = self.table_input(&merge.table, merge.statement.name())?;
         actions(&target, &merge.clauses)?;
+        self.check_conditions(merge)?;
         Ok(Output {
             columns: result_columns(merge),
             rows: Vec::new(),
@@ -198,6 +212,7 @@ impl CatalogExec<'_> {
 
     /// `MERGE`. A statement that changes no row leaves the version as it is.
     pub(crate) fn run_merge(&self, merge: &Merge) -> SfResult<Output> {
+        self.check_conditions(merge)?;
         let bound = self.bound(&merge.source)?;
         let action = merge.statement.name();
         let error_on_nondeterministic =
