@@ -465,7 +465,8 @@ impl Compiled {
     /// with exactly one row, which each array element repeats.
     #[must_use]
     pub fn supports_array_binding(&self) -> bool {
-        matches!(self, Compiled::Insert { source, .. } if source.is_single_row_values())
+        matches!(self, Compiled::Insert { source, .. } | Compiled::InsertOverwrite { source, .. }
+            if source.is_single_row_values())
     }
 }
 

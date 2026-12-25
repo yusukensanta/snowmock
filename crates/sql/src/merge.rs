@@ -35,8 +35,7 @@ use sqlparser::ast::{
     Assignment, Expr, Ident, Merge as ParsedMerge, MergeAction, MergeClause as ParsedClause,
     MergeClauseKind, MergeInsertExpr, MergeInsertKind, MergeUpdateExpr, MergeUpdateKind,
     ObjectNamePart, Query, SetExpr, Statement, TableAlias, TableFactor, TableWithJoins,
-    UpdateTableFromKind, Value as AstValue, Visit, VisitMut, VisitorMut, visit_expressions,
-    visit_expressions_mut,
+    UpdateTableFromKind, Value as AstValue, Visit, VisitMut, VisitorMut, visit_expressions_mut,
 };
 
 use crate::names::{ObjName, canon, obj_name};
@@ -188,13 +187,30 @@ fn source_qualifier(source: &TableFactor, statement: &str) -> SfResult<Ident> {
     }
 }
 
-/// Whether a condition or a clause has a window function, at any depth.
+/// Whether a condition or a value has a window function of its own. One
+/// inside a subquery is computed over the subquery's rows, and doesn't count.
 pub(crate) fn has_window(tree: &impl Visit) -> bool {
-    visit_expressions(tree, |e| match e {
-        Expr::Function(function) if function.over.is_some() => ControlFlow::Break(()),
-        _ => ControlFlow::Continue(()),
-    })
-    .is_break()
+    struct Windows(usize);
+    impl sqlparser::ast::Visitor for Windows {
+        type Break = ();
+        fn pre_visit_query(&mut self, _: &Query) -> ControlFlow<()> {
+            self.0 += 1;
+            ControlFlow::Continue(())
+        }
+        fn post_visit_query(&mut self, _: &Query) -> ControlFlow<()> {
+            self.0 -= 1;
+            ControlFlow::Continue(())
+        }
+        fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+            match expr {
+                Expr::Function(function) if self.0 == 0 && function.over.is_some() => {
+                    ControlFlow::Break(())
+                }
+                _ => ControlFlow::Continue(()),
+            }
+        }
+    }
+    tree.visit(&mut Windows(0)).is_break()
 }
 
 /// Whether an expression has a subquery.

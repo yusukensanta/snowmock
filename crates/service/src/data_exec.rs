@@ -381,7 +381,8 @@ impl CatalogExec<'_> {
     /// which the catalog appends to the table. With `overwrite` they become
     /// the table's only ones instead, and its load history is emptied as by a
     /// `TRUNCATE`: the next version has the new rows alone. The source reads
-    /// the version before it, and a statement that fails changes nothing.
+    /// the version before it, and nothing changes when the engine can't write
+    /// the new rows.
     pub(crate) fn insert(
         &self,
         table: &ObjName,

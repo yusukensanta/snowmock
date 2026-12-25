@@ -164,6 +164,10 @@ pub(crate) fn delete(mut delete: Delete, sql: &str) -> SfResult<Compiled> {
     if let Some(using) = using {
         return merge::delete_using(table, using, selection, sql);
     }
+    if selection.as_ref().is_some_and(merge::has_window) {
+        // It would be computed over every row of the table.
+        return Err(SfError::not_supported("a window function in a DELETE"));
+    }
     let (name, _) = target(&table, "DELETE")?;
     let mut query = template(DELETE)?;
     matched_rows(&mut query.body, table.relation, selection)?;
@@ -397,6 +401,17 @@ mod tests {
     }
 
     #[test]
+    fn a_window_function_inside_a_subquery_is_the_subquery_s() {
+        for sql in [
+            "update t set n = 0 where id in (select id from t qualify row_number() over (partition by n order by id) > 1)",
+            "update t set n = (select max(x) from (select sum(n) over () as x from u))",
+            "delete from t where id in (select id from t qualify row_number() over (order by id) > 1)",
+        ] {
+            assert!(compile(sql).is_ok(), "{sql}");
+        }
+    }
+
+    #[test]
     fn truncate_names_one_table() {
         for (sql, if_exists) in [
             ("truncate table s.t", false),
@@ -427,6 +442,10 @@ mod tests {
             ),
             ("update t set (a, b) = (1, 2)", "SET (a, b)"),
             ("update t set n = sum(n) over ()", "window function"),
+            (
+                "delete from t where rank() over (order by n) = 1",
+                "window function",
+            ),
             (
                 "update t set n = 1 where row_number() over (order by n) = 1",
                 "window function",

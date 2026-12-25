@@ -114,6 +114,21 @@ fn the_new_rows_replace_the_table_s() {
     ]);
     s.svc.execute_with_binds(&s.token, sql, &binds).unwrap();
     assert_eq!(s.rows("select * from i2"), ["7|seven"]);
+    // Array binds are one statement: every bound row is kept.
+    assert!(described.array_bind_supported);
+    let array = |ty: &str, values: &[&str]| {
+        Bind::array(ty, values.iter().map(|v| Some((*v).to_string())).collect())
+    };
+    let binds = BTreeMap::from([
+        (1, array("FIXED", &["8", "9"])),
+        (2, array("TEXT", &["eight", "nine"])),
+    ]);
+    let out = s.svc.execute_with_binds(&s.token, sql, &binds).unwrap();
+    assert_eq!(cells(&out), ["2"]);
+    assert_eq!(
+        s.rows("select * from i2 order by id"),
+        ["8|eight", "9|nine"]
+    );
 }
 
 #[test]
@@ -151,7 +166,22 @@ fn an_update_that_snowmock_cannot_run_changes_nothing() {
         s.code("update t set n = 0 where rank() over (order by n) = 1"),
         "SNOWMOCK-0001"
     );
+    assert_eq!(
+        s.code("delete from t where rank() over (order by n) = 1"),
+        "SNOWMOCK-0001"
+    );
     assert_eq!(s.rows("select * from t order by id"), ["1|10", "2|20"]);
+    // Inside a subquery it is the subquery's, and works.
+    s.run("insert into t values (3, 20)");
+    assert_eq!(
+        s.rows("delete from t where id in (select id from t qualify row_number() over (partition by n order by id) > 1)"),
+        ["1"]
+    );
+    assert_eq!(
+        s.rows("update t set n = (select max(x) from (select sum(n) over () as x from t))"),
+        ["2|0"]
+    );
+    assert_eq!(s.rows("select * from t order by id"), ["1|30", "2|30"]);
     // A column with a name the rewrite uses: the statement fails, and never
     // writes a NULL.
     for name in ["__SNOWMOCK_MATCHED", "__SNOWMOCK_SET_0"] {
