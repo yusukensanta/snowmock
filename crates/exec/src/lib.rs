@@ -53,6 +53,7 @@ mod ltz;
 mod median;
 mod merge;
 mod missing_sorts;
+mod mixed_bytes;
 mod now;
 mod null_args;
 mod number_funcs;
@@ -1014,8 +1015,9 @@ async fn planned(
         .and_then(as_text::byte_lengths)
         .and_then(|p| {
             // Before the next step, which can add the engine's implied casts.
-            if writes_bytes {
-                as_text::no_characters_as_bytes(&p)?;
+            if mixed_bytes::has_bytes(&p)? {
+                mixed_bytes::check(&p)?;
+                as_text::no_characters_as_bytes(&p, writes_bytes)?;
             }
             Ok(p)
         })

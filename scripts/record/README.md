@@ -115,6 +115,36 @@ statement returns, so an interrupted run still leaves what it got.
 `--only 12_merge` or `--only 'dateadd.*'`. Later cases in a file sometimes read
 tables that an earlier case made, so a whole file is the safe unit.
 
+### `PUT`, `GET` and grants between roles
+
+`record.py` sends SQL only. `driver.py` records what that can't reach (#407):
+the answers to `PUT` and `GET`, for which a driver has to move files, and
+grants that need roles of their own.
+
+```sh
+uv run scripts/record/driver.py --connection trial
+```
+
+It takes about a hundred statements and writes
+`recordings/<UTC date>-driver.jsonl`. It creates one database and two roles
+with a random `SNOWMOCK_RECORD_…` name and drops them at the end, also after
+Ctrl-C, SIGTERM or a lost connection. The statements that do so are printed
+first, and again if they fail. The role of the connection must be allowed to
+create roles and databases (`ACCOUNTADMIN`), and the warehouse is checked as
+`record.py` does. `--part stages` leaves the roles out, `--part grants` the
+files.
+
+The answer to a `PUT` holds temporary credentials and an encryption key. Of
+that answer, the script writes only strings it knows to be harmless and the
+length of all others; of an error of the driver itself, only its kind. In rows
+and Snowflake's own messages it replaces the names of the account, the
+organization, the user, the warehouse and the user's roles. Look through the
+file before you commit it all the same.
+
+It uses the Python connector 4.x: from 5.0 on, a native core reads the answers
+and a script can't see them. That version can't upload to snowmock, so with
+`--host` only `--part grants` is of use.
+
 ### What is in the output
 
 One JSON object per line.
