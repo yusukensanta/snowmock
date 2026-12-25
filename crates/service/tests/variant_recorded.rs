@@ -782,3 +782,19 @@ fn a_string_in_a_variant_is_a_date_as_any_string() {
         (r#"select parse_json('""')::date"#, "100071"),
     ]);
 }
+
+#[test]
+fn a_string_in_a_variant_as_a_timestamp_tz() {
+    let (svc, token) = session();
+    // Digits are an instant, at the offset 0.
+    for text in ["1700000000", "2024-01-02 03:04:05 +0900"] {
+        let sql = format!(r#"select parse_json('"{text}"')::timestamp_tz"#);
+        let plain = format!("select '{text}'::timestamp_tz");
+        let got = answer(&svc, &token, &sql);
+        assert!(!got.starts_with("SNOWMOCK"), "{sql}: {got}");
+        assert_eq!(got, answer(&svc, &token, &plain), "{sql}");
+    }
+    let digits = r#"select parse_json('"1700000000"')::timestamp_tz"#;
+    let same = "select '2023-11-14 22:13:20 +0000'::timestamp_tz";
+    assert_eq!(answer(&svc, &token, digits), answer(&svc, &token, same));
+}
