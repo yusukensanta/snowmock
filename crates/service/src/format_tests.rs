@@ -706,3 +706,145 @@ fn grouping_finds_calls_among_the_keys() {
         check_rows(&s, &sql, &["1|0"]);
     }
 }
+
+/// Recorded on Snowflake 10.44 on 2026-12-25 (#301).
+#[test]
+fn a_number_cast_to_a_timestamp_counts_seconds() {
+    let s = session();
+    s.0.execute(&s.1, "alter session set timezone = 'UTC'")
+        .unwrap();
+    for (expr, want, scale) in [
+        ("5::timestamp_ntz", "1970-01-01 00:00:05.000", "NTZ(0)"),
+        ("5::timestamp_ltz", "1970-01-01 00:00:05.000 Z", "LTZ(0)"),
+        (
+            "5::number(12,2)::timestamp_ntz",
+            "1970-01-01 00:00:05.000",
+            "NTZ(2)",
+        ),
+        ("5.5::timestamp_ntz", "1970-01-01 00:00:05.500", "NTZ(1)"),
+        ("5.5::timestamp_ltz", "1970-01-01 00:00:05.500 Z", "LTZ(1)"),
+        (
+            "5.123456789::timestamp_ntz",
+            "1970-01-01 00:00:05.123",
+            "NTZ(9)",
+        ),
+        ("(-5.5)::timestamp_ntz", "1969-12-31 23:59:54.500", "NTZ(1)"),
+        ("(-0.5)::timestamp_ntz", "1969-12-31 23:59:59.500", "NTZ(1)"),
+        (
+            "1798178400.5::timestamp_ltz",
+            "2026-12-25 06:00:00.500 Z",
+            "LTZ(1)",
+        ),
+        ("null::int::timestamp_ntz", "NULL", "NTZ(0)"),
+        (
+            "5.55::timestamp_ntz(1)",
+            "1970-01-01 00:00:05.550",
+            "NTZ(2)",
+        ),
+        ("5::timestamp_ltz(6)", "1970-01-01 00:00:05.000 Z", "LTZ(0)"),
+        (
+            "iff(true, 5.5::timestamp_ntz(3), null)",
+            "1970-01-01 00:00:05.500",
+            "NTZ(1)",
+        ),
+        (
+            "try_cast('5' as timestamp_ntz)",
+            "1970-01-01 00:00:05.000",
+            "NTZ(9)",
+        ),
+    ] {
+        check_rows(&s, &format!("select ({expr})::varchar"), &[want]);
+        let ty = s.0.execute(&s.1, &format!("select {expr}")).unwrap();
+        assert_eq!(
+            ty.columns[0].ty.to_string(),
+            format!("TIMESTAMP_{scale}"),
+            "{expr}"
+        );
+    }
+    for (expr, code) in [
+        ("5.5::float::timestamp_ntz", "001007"),
+        ("5::float::timestamp_ltz", "001007"),
+        ("null::float::timestamp_ntz", "001007"),
+        ("try_cast(5 as timestamp_ntz)", "001065"),
+        ("try_cast(5.5 as timestamp_ntz)", "001065"),
+        ("try_cast(5 as timestamp_ltz)", "001065"),
+    ] {
+        let e = rows(&s, &format!("select {expr}")).unwrap_err();
+        assert_eq!(e.code, code, "{expr}: {}", e.message);
+    }
+    // Columns, conditions, groups and cells.
+    for sql in [
+        "create table num (a number(12,0), b number(12,2), n timestamp_ntz)",
+        "insert into num (a, b) values (5, 5.5)",
+        "update num set n = b::timestamp_ntz",
+        "insert into num (n) values (5.5::timestamp_ntz)",
+        "insert into num (n) select 5.5::timestamp_ntz",
+    ] {
+        s.0.execute(&s.1, sql).unwrap();
+    }
+    check_rows(
+        &s,
+        "select n::varchar, count(*) from num where n = 5.5::timestamp_ntz group by 1",
+        &["1970-01-01 00:00:05.500|3"],
+    );
+    check_rows(
+        &s,
+        "select a::timestamp_ntz::varchar, b::timestamp_ltz::varchar from num where a is not null",
+        &["1970-01-01 00:00:05.000|1970-01-01 00:00:05.500 Z"],
+    );
+    check_rows(
+        &s,
+        "select grouping(b::timestamp_ntz), count(*) from num where a = 5 group by rollup(b::timestamp_ntz)",
+        &["0|1", "1|1"],
+    );
+}
+
+/// Recorded on Snowflake 10.44 on 2026-12-25.
+#[test]
+fn a_column_cuts_a_value_to_its_scale() {
+    let s = session();
+    let run = |sql: &str| s.0.execute(&s.1, sql).unwrap();
+    run(
+        "create table p (i int, n timestamp_ntz(3), l timestamp_ltz(3), m time(3), z timestamp_ntz(0))",
+    );
+    let (day, time) = ("2024-01-01 00:00:00", "10:00:00.123956");
+    let typed = format!(
+        "'{day}.123956'::timestamp_ntz, '{day}.123956'::timestamp_ltz, '{time}'::time, \
+         '{day}.9'::timestamp_ntz"
+    );
+    run(&format!(
+        "insert into p values (1, '{day}.123956', '{day}.123956', '{time}', '{day}.9')"
+    ));
+    run(&format!("insert into p values (2, {typed})"));
+    run(&format!("insert into p select 3, {typed}"));
+    run("insert into p (i) values (5)");
+    run(&format!(
+        "update p set n = '{day}.123956', l = '{day}.123956'::timestamp_ntz, \
+         m = '{time}'::time, z = '{day}.9' where i = 5"
+    ));
+    run(&format!(
+        "merge into p using (select 6 i, '{day}.123956'::timestamp_ntz n) s on p.i = s.i \
+         when not matched then insert (i, n, l, m, z) values (s.i, s.n, s.n, '{time}', s.n)"
+    ));
+    let formats =
+        "to_char(n, 'SS.FF9'), to_char(l, 'SS.FF9'), to_char(m, 'SS.FF9'), to_char(z, 'SS.FF9')";
+    check_rows(
+        &s,
+        &format!("select {formats}, count(*) from p group by all"),
+        &["00.123000000|00.123000000|00.123000000|00.000000000|5"],
+    );
+    check_rows(
+        &s,
+        &format!("select count(*) from p where n = '{day}.123'::timestamp_ntz"),
+        &["5"],
+    );
+    run(
+        "insert into p select 4, '1969-12-31 23:59:59.9996'::timestamp_ntz, null, \
+         '23:59:59.9999'::time, '1969-12-31 23:59:59.5'::timestamp_ntz",
+    );
+    check_rows(
+        &s,
+        &format!("select {formats} from p where i = 4"),
+        &["59.999000000|NULL|59.999000000|59.000000000"],
+    );
+}

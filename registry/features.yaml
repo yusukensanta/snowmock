@@ -376,7 +376,7 @@
 - { id: 'fn.current_region', kind: function, name: 'CURRENT_REGION', docs: 'https://docs.snowflake.com/en/sql-reference/functions/current_region', level: L0, crate: null }
 - { id: 'fn.current_role_type', kind: function, name: 'CURRENT_ROLE_TYPE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/current_role_type', level: L0, crate: null }
 - { id: 'fn.current_schemas', kind: function, name: 'CURRENT_SCHEMAS', docs: 'https://docs.snowflake.com/en/sql-reference/functions/current_schemas', level: L0, crate: null }
-- { id: 'fn.current_secondary_roles', kind: function, name: 'CURRENT_SECONDARY_ROLES', docs: 'https://docs.snowflake.com/en/sql-reference/functions/current_secondary_roles', level: L0, crate: null }
+- { id: 'fn.current_secondary_roles', kind: function, name: 'CURRENT_SECONDARY_ROLES', docs: 'https://docs.snowflake.com/en/sql-reference/functions/current_secondary_roles', level: L2, crate: snowmock-service, internals_note: docs/internals/warehouses-roles-users.md }
 - { id: 'fn.current_statement', kind: function, name: 'CURRENT_STATEMENT', docs: 'https://docs.snowflake.com/en/sql-reference/functions/current_statement', level: L0, crate: null }
 - { id: 'fn.current_task_graphs', kind: function, name: 'CURRENT_TASK_GRAPHS', docs: 'https://docs.snowflake.com/en/sql-reference/functions/current_task_graphs', level: L0, crate: null }
 - { id: 'fn.current_time', kind: function, name: 'CURRENT_TIME', docs: 'https://docs.snowflake.com/en/sql-reference/functions/current_time', level: L2, crate: snowmock-exec, internals_note: docs/internals/parameters.md }
@@ -2111,7 +2111,7 @@
 - { id: 'sql.grant_caller', kind: command, name: 'GRANT CALLER', docs: 'https://docs.snowflake.com/en/sql-reference/sql/grant-caller', level: L0, crate: null }
 - { id: 'sql.grant_database_role', kind: command, name: 'GRANT DATABASE ROLE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/grant-database-role', level: L0, crate: null }
 - { id: 'sql.grant_database_role_share', kind: command, name: 'GRANT DATABASE ROLE ... TO SHARE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/grant-database-role-share', level: L0, crate: null }
-- { id: 'sql.grant_ownership', kind: command, name: 'GRANT OWNERSHIP', docs: 'https://docs.snowflake.com/en/sql-reference/sql/grant-ownership', level: L0, crate: null }
+- { id: 'sql.grant_ownership', kind: command, name: 'GRANT OWNERSHIP', docs: 'https://docs.snowflake.com/en/sql-reference/sql/grant-ownership', level: L2, crate: snowmock-service, internals_note: docs/internals/grants.md }
 - { id: 'sql.grant_ownership_artifact', kind: command, name: 'GRANT OWNERSHIP ON ARTIFACT', docs: 'https://docs.snowflake.com/en/sql-reference/sql/grant-ownership-artifact', level: L0, crate: null }
 - { id: 'sql.grant_privilege', kind: command, name: 'GRANT <privileges> ... TO ROLE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/grant-privilege', level: L2, crate: snowmock-service, internals_note: docs/internals/grants.md }
 - { id: 'sql.grant_privilege_application', kind: command, name: 'GRANT <privileges> ... TO APPLICATION', docs: 'https://docs.snowflake.com/en/sql-reference/sql/grant-privilege-application', level: L0, crate: null }
@@ -2350,4 +2350,4 @@
 - { id: 'sql.unset', kind: command, name: 'UNSET', docs: 'https://docs.snowflake.com/en/sql-reference/sql/unset', level: L2, crate: snowmock-service, internals_note: docs/internals/sessions.md }
 - { id: 'sql.update', kind: command, name: 'UPDATE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/update', level: L2, crate: snowmock-service, internals_note: docs/internals/micro-partitions.md }
 - { id: 'sql.use', kind: command, name: 'USE <object>', docs: 'https://docs.snowflake.com/en/sql-reference/sql/use', level: L0, crate: null }
-- { id: 'sql.use_secondary_roles', kind: command, name: 'USE SECONDARY ROLES', docs: 'https://docs.snowflake.com/en/sql-reference/sql/use-secondary-roles', level: L0, crate: null }
+- { id: 'sql.use_secondary_roles', kind: command, name: 'USE SECONDARY ROLES', docs: 'https://docs.snowflake.com/en/sql-reference/sql/use-secondary-roles', level: L2, crate: snowmock-service, internals_note: docs/internals/warehouses-roles-users.md }

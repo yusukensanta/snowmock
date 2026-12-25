@@ -918,6 +918,7 @@ async fn planned(
     state.execution_props_mut().query_execution_start_time = start;
     let plan = variant::rewrite(plan, time_zone)
         .and_then(shift::rewrite)
+        .and_then(format_funcs::from_numbers)
         .and_then(format_funcs::with_scales)
         .and_then(literal::with_lengths)
         .and_then(text_lengths::with_lengths)
@@ -3864,21 +3865,17 @@ mod tests {
         }
     }
 
-    /// Snowflake rejects `TRY_CAST` of a number (recorded 2026-12-23), so it
-    /// does what it did up to v0.13.1: the number counts nanoseconds, and one
-    /// too large is NULL.
+    /// Recorded on Snowflake 2026-12-25 (#301).
     #[test]
-    fn try_cast_of_a_number_to_a_timestamp_counts_nanoseconds() {
+    fn a_number_has_no_try_cast_to_a_timestamp() {
         let engine = Engine::new(PartitionStore::in_memory());
-        let huge = "cast('99999999999999999999' as decimal(38,0))";
-        for (x, epoch) in [("cast(5 as decimal(5,0))", "0"), ("5", "0"), (huge, "NULL")] {
+        for x in ["cast(5 as decimal(5,0))", "5", "cast(5 as double)"] {
             for cast in [
                 format!("try_cast({x} as timestamp)"),
                 format!("snowmock_timestamp_scale(snowmock_try_to_ltz({x}), 9, true)"),
             ] {
-                let expr = format!("extract(epoch_second from {cast})");
-                let got = typed(&engine, "", &[&expr]);
-                assert_eq!(got[0].1, epoch, "{expr}");
+                let error = engine.query(&format!("select {cast}"), vec![], T0);
+                assert_eq!(error.unwrap_err().code, "001065", "{cast}");
             }
         }
     }

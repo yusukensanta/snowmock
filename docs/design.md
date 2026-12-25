@@ -160,9 +160,9 @@ Done when the storage model tests and the Python and Go suites pass.
 ### M5 Governance and Terraform (#24) 🟡
 
 - 🟡 Roles, policies and tags are stored, and have no effect
-- 🟡 Terraform works for warehouses, account roles and users
-- 🟡 Grants are stored and shown (`GRANT`, `REVOKE`, `SHOW GRANTS`), and nothing is checked ([grants](internals/grants.md))
-- ⬜ `GRANT OWNERSHIP`, privilege checks, masking, row access, tag-based policies, access history
+- 🟡 Terraform works for warehouses, account roles, users, and grants of roles, privileges and ownership
+- 🟡 Grants are stored and shown (`GRANT`, `REVOKE`, `GRANT OWNERSHIP`, `SHOW GRANTS`), and nothing is checked ([grants](internals/grants.md))
+- ⬜ Privilege checks, masking, row access, tag-based policies, access history
 
 Done when all Terraform samples apply and the next plan shows no changes.
 
@@ -193,7 +193,7 @@ Done when the criteria below are met.
 
 Milestones describe areas, not a strict order. Decided on 2026-12-24:
 
-1. **Wrong answers:** functions marked `differs` in the registry (#384), and every other open issue about a silently wrong result (#287, #301, #317, #345, #346, #351, #362).
+1. **Wrong answers:** functions marked `differs` in the registry (#384), and every other open issue about a silently wrong result (#287, #317, #345, #346, #351, #362).
 2. **Basic SQL:** views and `CREATE TABLE … AS`; common functions, starting with `DATEADD` and `DATEDIFF`.
 3. **The rest of M2,** then `VARIANT` and `FLATTEN`, then transactions and Time Travel.
 4. **M5 to M8.**

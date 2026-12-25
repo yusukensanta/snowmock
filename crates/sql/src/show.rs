@@ -8,7 +8,7 @@ use sqlparser::ast::{
 };
 
 use crate::names::obj_name;
-use crate::{Compiled, ShowScope, UseTarget};
+use crate::{Compiled, SecondaryRoles, ShowScope, UseTarget};
 
 fn string_value(v: &sqlparser::ast::ValueWithSpan) -> SfResult<String> {
     match &v.value {
@@ -79,6 +79,13 @@ pub(crate) fn compile(stmt: &Statement) -> Option<SfResult<Compiled>> {
                 Use::Schema(n) => UseTarget::Schema(obj_name(n, 2)?),
                 Use::Warehouse(n) => UseTarget::Warehouse(obj_name(n, 1)?),
                 Use::Role(n) => UseTarget::Role(obj_name(n, 1)?),
+                Use::SecondaryRoles(roles) => UseTarget::SecondaryRoles(match roles {
+                    sqlparser::ast::SecondaryRoles::All => SecondaryRoles::All,
+                    sqlparser::ast::SecondaryRoles::None => SecondaryRoles::None,
+                    sqlparser::ast::SecondaryRoles::List(names) => {
+                        SecondaryRoles::List(names.iter().map(crate::names::canon).collect())
+                    }
+                }),
                 // `USE x` means a database; `USE x.y` a schema.
                 Use::Object(n) => {
                     let name = obj_name(n, 2)?;
