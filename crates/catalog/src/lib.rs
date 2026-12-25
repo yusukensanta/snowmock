@@ -315,6 +315,35 @@ mod conformance {
             "002003"
         );
 
+        // A new version replaces the list, when the one it was made from is
+        // still current.
+        let stale = ["a".to_string(), "b".to_string()];
+        assert!(
+            !store
+                .replace_partitions(key, Some(&stale), vec![part("z", 1)])
+                .unwrap()
+        );
+        assert_eq!(store.partitions(key).unwrap().len(), 3);
+        let current = ["a".to_string(), "b".to_string(), "c".to_string()];
+        assert!(
+            store
+                .replace_partitions(key, Some(&current), vec![part("e", 4), part("f", 1)])
+                .unwrap()
+        );
+        assert_eq!(store.partitions(key).unwrap(), [part("e", 4), part("f", 1)]);
+        assert!(
+            store
+                .replace_partitions(key, None, vec![part("a", 2), part("b", 3), part("c", 1)])
+                .unwrap()
+        );
+        assert_eq!(
+            store
+                .replace_partitions(("PDB", "S", "NOPE"), None, Vec::new())
+                .unwrap_err()
+                .code,
+            "002003"
+        );
+
         // Rename carries partitions; drop and replace remove them.
         let mut renamed = store.table("PDB", "S", "T").unwrap().unwrap();
         renamed.name = "T2".into();
