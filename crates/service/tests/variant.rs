@@ -103,7 +103,7 @@ fn parse_json_gives_a_variant_in_snowflake_s_text() {
 fn parse_json_fails_on_text_that_is_not_json() {
     let (svc, t) = session();
     for sql in [
-        "select parse_json('{a: 1}')",
+        "select parse_json('{a 1}')",
         "select parse_json('[1, 2')",
         "select parse_json('nonsense')",
         r#"select parse_json('{"a": 1, "a": 2}')"#,
@@ -523,6 +523,26 @@ fn uses_that_are_not_emulated_fail() {
     );
 }
 
+/// Recorded from Snowflake 2026-12-25.
+#[test]
+fn parse_json_reads_more_than_json() {
+    let (svc, t) = session();
+    assert_eq!(
+        row(
+            &svc,
+            &t,
+            "select to_json(parse_json('[1E400, nan, 01, , {a: 1,}]')), parse_json('undefined') is null, parse_json(',') is null, typeof(parse_json('NaN')), parse_json('1e999')::float = 'inf'::float"
+        ),
+        some(&[
+            "[Infinity,NaN,1,undefined,{\"a\":1}]",
+            "true",
+            "false",
+            "DOUBLE",
+            "true"
+        ])
+    );
+}
+
 /// The answers that docs/internals/semi-structured.md lists as not verified.
 #[test]
 fn choices_the_note_lists() {
@@ -544,7 +564,6 @@ fn choices_the_note_lists() {
             "1.5"
         ])
     );
-    assert_eq!(code(&svc, &t, "select parse_json('1E400')"), "100069");
     let e = svc
         .execute(&t, r#"select parse_json('{"a": 1, "a": 2}')"#)
         .unwrap_err();
@@ -585,8 +604,6 @@ fn choices_the_note_lists() {
         code(&svc, &t, "select * from values ('x'::variant)"),
         "002014"
     );
-    assert_eq!(code(&svc, &t, "select parse_json('[1,,2]')"), "100069");
-    assert_eq!(code(&svc, &t, "select parse_json('01')"), "100069");
     // A double keeps all its digits, though it prints with 16.
     assert_eq!(
         row(

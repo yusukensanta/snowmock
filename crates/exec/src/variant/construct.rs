@@ -259,7 +259,9 @@ fn try_parse_json(array: &ArrayRef) -> SfResult<ArrayRef> {
     Ok(column(
         Kind::Variant,
         text.iter()
-            .map(|t| t.and_then(|t| json::parse(t, Duplicates::Reject).ok())),
+            .map(|t| t.and_then(|t| json::parse(t, Duplicates::Reject).ok()))
+            // Text without a value is SQL NULL.
+            .map(|v| v.filter(|v| *v != Json::Undefined)),
     ))
 }
 
