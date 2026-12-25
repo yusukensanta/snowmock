@@ -97,6 +97,7 @@ How far each Snowflake command and function is supported is tracked in `registry
 - `INFORMATION_SCHEMA` has nine views: `TABLES`, `COLUMNS`, `SCHEMATA`, `VIEWS`, `DATABASES`, `SEQUENCES`, `STAGES`, `FILE_FORMATS` and `FUNCTIONS`. Any other view of Snowflake's fails with `SNOWMOCK-0001`, and so do the schema's table functions ([information-schema](internals/information-schema.md)).
   - The views don't list the views of `INFORMATION_SCHEMA` itself, and `COLUMNS` has no rows for the columns of views.
   - `LAST_ALTERED`, `LAST_DDL`, `VIEW_DEFINITION`, `RETENTION_TIME`, `DATA_TYPE_ALIAS`, `CHARACTER_OCTET_LENGTH` and the clustering columns are always NULL. A tool that reads `LAST_ALTERED` for freshness gets NULL.
+  - `IS_SECURE` of a view or function is what its `CREATE` said; `ALTER … SET SECURE` has no effect yet (#436).
   - `FILE_FORMATS` shows only the options a file format was given, not the defaults of the others, and `FUNCTIONS` has a function's name, argument types and owner but not its return type, language or body.
   - Every object is shown whatever the role, a result has no size limit, and the column types (`NUMBER(38,0)`, `VARCHAR(16777216)`, `TIMESTAMP_LTZ(9)`) are not recorded.
 
