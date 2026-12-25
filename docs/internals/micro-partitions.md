@@ -85,7 +85,7 @@ Partitions are never edited, so these statements are copy-on-write: each writes 
   - [ ] whether a `COPY` loads the same staged file again after an `INSERT OVERWRITE`. snowmock: yes, as after a `TRUNCATE`;
   - [ ] array binds (`executemany`) with `INSERT OVERWRITE INTO i2 VALUES (?, ?)`. snowmock: one overwrite that keeps every bound row, and a describe that says array binds are supported;
   - [ ] `INSERT OVERWRITE` inside a transaction, then `ROLLBACK`. snowmock: the old rows are back ([transactions](transactions.md)), but the load history that the overwrite emptied stays empty, so a `COPY` loads a file again that was loaded before the transaction;
-  - [ ] a statement that runs while another overwrites the table. snowmock: the overwrite replaces whatever the table holds when it finishes, also rows that were added while it ran.
+  - [ ] a statement that runs while another overwrites the table. snowmock: the overwrite replaces whatever the table holds when it finishes, also rows that were added while it ran. When its source reads the table itself, it starts again instead, like an `UPDATE`.
 - A column in `SET` or `WHERE` can be qualified with the table's alias or name, not with its schema or database (`update s.t set s.t.a = 1` fails).
 - A `WHERE` that isn't a boolean (`where 1`) fails in the engine with `SNOWMOCK-0001`, as it does in a SELECT.
 - A concurrent statement makes an `UPDATE` or `DELETE` start again, so one with a function like `RANDOM()` can be evaluated more than once; Snowflake locks the table instead.
