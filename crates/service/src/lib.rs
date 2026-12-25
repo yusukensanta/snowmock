@@ -758,13 +758,7 @@ impl Service {
         let mut transfer = None;
         let (columns, rows, scan) = match compiled {
             Compiled::ConstSelect(items) => {
-                let (columns, row) = const_select((s, self.catalog.as_ref()), items, binds, mode)
-                    .map_err(with_id)?;
-                let rows = match mode {
-                    Mode::Execute => vec![row],
-                    Mode::Describe => Vec::new(),
-                };
-                (columns, rows, None)
+                const_select((s, self.catalog.as_ref()), items, binds, mode).map_err(with_id)?
             }
             Compiled::SetVariables(assignments) => {
                 let out = set_variables(
@@ -853,14 +847,14 @@ impl Service {
 }
 
 /// Evaluates a constant SELECT (literals, context functions, binds) to its
-/// columns and its one row. A missing bind is `002049` when executing; when
-/// describing it is a NULL of type TEXT.
+/// columns and its one row, or no row when describing. A missing bind is
+/// `002049` when executing; when describing it is a NULL of type TEXT.
 fn const_select(
     from: (&Session, &dyn MetadataStore),
     items: Vec<ConstItem>,
     binds: &BTreeMap<usize, Bind>,
     mode: Mode,
-) -> SfResult<(Vec<Column>, Vec<Value>)> {
+) -> SfResult<StatementOutput> {
     let mut columns = Vec::with_capacity(items.len());
     let mut row = Vec::with_capacity(items.len());
     for item in items {
@@ -872,7 +866,11 @@ fn const_select(
         });
         row.push(value);
     }
-    Ok((columns, row))
+    let rows = match mode {
+        Mode::Execute => vec![row],
+        Mode::Describe => Vec::new(),
+    };
+    Ok((columns, rows, None))
 }
 
 /// One constant expression's value, type and wire nullability.
