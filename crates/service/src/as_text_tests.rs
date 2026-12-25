@@ -249,3 +249,18 @@ fn cells_with_conditionals_store_what_a_query_stores() {
         check(&s, "select count(distinct a) from v", &["1"]);
     }
 }
+
+#[test]
+fn a_float_in_a_variant_has_the_same_text() {
+    let s = session();
+    check(
+        &s,
+        "select to_variant(f)::varchar, to_variant(f)::varchar(10), to_json(to_variant(f)) \
+         from t where f is not null",
+        &[
+            "0.1|0.1|1.000000000000000e-01",
+            "1e+15|1e+15|1.000000000000000e+15",
+            "1|1|1.000000000000000e+00",
+        ],
+    );
+}

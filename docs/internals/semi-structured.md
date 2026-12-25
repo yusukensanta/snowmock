@@ -39,7 +39,7 @@ The representation and the reasons for it are in [ADR 0012](../adr/0012-semi-str
    | --- | --- | --- | --- | --- |
    | string | its content | converted as a string | converted as a string | converted as a string |
    | exact number | its digits | the number | false for 0, else true | refused |
-   | double | as it prints (16 digits) | the number | false for 0, else true | refused |
+   | double | the text of a `FLOAT`: `0.3`, `1e+15` (recorded 2026-12-25 in a task, #394) | the number | false for 0, else true | refused |
    | boolean | `true`, `false` | refused | the boolean | `100071` |
    | JSON `null` | NULL | NULL | NULL | NULL |
    | array, object | the compact text | `100071` | `100071` | `100071` |
