@@ -876,7 +876,7 @@
 - { id: 'fn.ilike', kind: function, name: '[ NOT ] ILIKE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/ilike', level: L0, measured: same, crate: null }
 - { id: 'fn.ilike_any', kind: function, name: 'ILIKE ANY', docs: 'https://docs.snowflake.com/en/sql-reference/functions/ilike_any', level: L0, crate: null }
 - { id: 'fn.in', kind: function, name: '[ NOT ] IN', docs: 'https://docs.snowflake.com/en/sql-reference/functions/in', level: L0, measured: same, crate: null }
-- { id: 'fn.infer_schema', kind: function, name: 'INFER_SCHEMA', docs: 'https://docs.snowflake.com/en/sql-reference/functions/infer_schema', level: L0, crate: null }
+- { id: 'fn.infer_schema', kind: function, name: 'INFER_SCHEMA', docs: 'https://docs.snowflake.com/en/sql-reference/functions/infer_schema', level: L2, crate: snowmock-service, internals_note: docs/internals/stages.md }
 - { id: 'fn.initcap', kind: function, name: 'INITCAP', docs: 'https://docs.snowflake.com/en/sql-reference/functions/initcap', level: L0, measured: partial, crate: null }
 - { id: 'fn.insert', kind: function, name: 'INSERT', docs: 'https://docs.snowflake.com/en/sql-reference/functions/insert', level: L0, crate: null }
 - { id: 'fn.integration', kind: function, name: 'INTEGRATION', docs: 'https://docs.snowflake.com/en/sql-reference/functions/integration', level: L0, crate: null }

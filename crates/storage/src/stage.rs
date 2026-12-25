@@ -227,6 +227,14 @@ pub fn read_parquet(bytes: Vec<u8>) -> Option<Vec<RecordBatch>> {
         .ok()
 }
 
+/// The columns of a staged Parquet file, as an Arrow schema. `None` when the
+/// bytes are not a Parquet file.
+#[must_use]
+pub fn parquet_schema(bytes: Vec<u8>) -> Option<arrow::datatypes::SchemaRef> {
+    let reader = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(bytes)).ok()?;
+    Some(reader.schema().clone())
+}
+
 /// `batch` as the bytes of a Parquet file.
 ///
 /// # Errors
@@ -328,7 +336,12 @@ mod tests {
         ];
         let batch = RecordBatch::try_from_iter(columns).unwrap();
         let bytes = write_parquet(&batch).unwrap();
-        assert_eq!(read_parquet(bytes).unwrap(), vec![batch]);
+        assert_eq!(read_parquet(bytes).unwrap(), vec![batch.clone()]);
+        assert_eq!(
+            parquet_schema(write_parquet(&batch).unwrap()),
+            Some(batch.schema())
+        );
+        assert_eq!(parquet_schema(b"1,2\n".to_vec()), None);
         assert_eq!(read_parquet(b"1,2\n".to_vec()), None);
         assert_eq!(read_parquet(Vec::new()), None);
     }
