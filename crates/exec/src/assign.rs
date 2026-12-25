@@ -5,11 +5,14 @@
 //! doesn't fit ([`Target::stored`]). Both are recorded
 //! (`crates/service/tests/recorded/`, 2026-12-25).
 
-use arrow::array::timezone::Tz;
 use std::sync::Arc;
 
+use arrow::array::timezone::Tz;
 use arrow::array::{Array, ArrayRef, AsArray, StringArray};
-use arrow::datatypes::{DataType, Decimal128Type, Field, Float64Type, TimeUnit};
+use arrow::datatypes::{
+    DataType, Decimal128Type, Field, Float64Type, Time64NanosecondType, TimeUnit,
+    TimestampNanosecondType,
+};
 use arrow::util::display::{ArrayFormatter, FormatOptions};
 use snowmock_core::{SfError, SfResult, SfType};
 
@@ -127,6 +130,38 @@ pub(crate) fn check_types<'a>(
         )?;
     }
     Ok(())
+}
+
+/// `values` of a column of type `ty` without the digits after its scale. They
+/// are cut toward the past, also before 1970 (recorded on Snowflake 10.44 on
+/// 2026-12-25 for every statement that writes).
+fn cut(ty: SfType, values: &ArrayRef) -> SfResult<ArrayRef> {
+    let scale = match ty {
+        SfType::Time { scale }
+        | SfType::TimestampNtz { scale }
+        | SfType::TimestampLtz { scale }
+            if scale < 9 =>
+        {
+            scale
+        }
+        _ => return Ok(Arc::clone(values)),
+    };
+    let step = 10_i64.pow(9 - u32::from(scale));
+    let cut = |v: i64| v.div_euclid(step) * step;
+    Ok(match values.data_type() {
+        DataType::Time64(TimeUnit::Nanosecond) => Arc::new(
+            values
+                .as_primitive::<Time64NanosecondType>()
+                .unary::<_, Time64NanosecondType>(cut),
+        ),
+        DataType::Timestamp(TimeUnit::Nanosecond, zone) => Arc::new(
+            values
+                .as_primitive::<TimestampNanosecondType>()
+                .unary::<_, TimestampNanosecondType>(cut)
+                .with_timezone_opt(zone.clone()),
+        ),
+        other => return Err(SfError::internal(format!("a {ty} column of {other}"))),
+    })
 }
 
 /// The bytes a fixed-point column needs for the largest of `values`, which
@@ -350,7 +385,7 @@ impl Target {
                 return Err(self.failed(column, error));
             }
         }
-        Ok(cast)
+        cut(column.ty, &cast)
     }
 
     /// `100072` when a NOT NULL column holds a NULL in `columns`.
