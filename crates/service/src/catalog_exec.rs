@@ -1009,6 +1009,8 @@ impl CatalogExec<'_> {
             };
         };
         let partitions = self.store.partitions((&d, &s, &t))?;
+        // A constraint's old name and its new one.
+        let mut renamed: Option<(String, String)> = None;
         for change in changes {
             match change {
                 TableChange::AddColumn {
@@ -1042,6 +1044,7 @@ impl CatalogExec<'_> {
                 TableChange::AddConstraint(new) => self.add_constraint(&mut table, new)?,
                 TableChange::RenameConstraint { old, new } => {
                     constraint::rename(&mut table, &old, &new)?;
+                    renamed = Some((old, new));
                 }
                 TableChange::DropConstraint(name) => {
                     let found = constraint::remove(&mut table, |c| match &name {
@@ -1071,7 +1074,15 @@ impl CatalogExec<'_> {
             }
         }
         table.changed = Some(self.changed());
+        let new = [&table.database, &table.schema, &table.name].map(Clone::clone);
         self.store.update_table((&d, &s, &t), table)?;
+        let old = [d, s, t];
+        if new != old || renamed.is_some() {
+            constraint::follow(self.store, &old, &new, |key| match &renamed {
+                Some((old, new)) if old == key => new.clone(),
+                _ => key.to_string(),
+            })?;
+        }
         Ok(Output::status(SUCCESS))
     }
 

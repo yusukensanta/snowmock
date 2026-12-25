@@ -15,7 +15,7 @@ mod columns;
 
 use snowmock_core::{SfError, SfResult, SfType, Timestamp, Value};
 
-use crate::constraint::{Constraint, ConstraintKind};
+use crate::constraint::{Constraint, ConstraintKind, is_alive};
 use crate::{CatalogObject, ColumnDef, MetadataStore, PartitionMeta, Table, TableKind, routine};
 
 /// The schema's name in every database.
@@ -525,6 +525,9 @@ fn table_constraints(store: &dyn MetadataStore, database: &str) -> SfResult<Vec<
     let mut rows = Vec::new();
     for t in store.tables(Some(database), None)? {
         for c in &t.constraints {
+            if !is_alive(store, c)? {
+                continue;
+            }
             let kind = match c.kind {
                 ConstraintKind::PrimaryKey => "PRIMARY KEY",
                 ConstraintKind::Unique => "UNIQUE",
@@ -551,12 +554,8 @@ fn referential_constraints(store: &dyn MetadataStore, database: &str) -> SfResul
             let ConstraintKind::ForeignKey { table, key, .. } = &c.kind else {
                 continue;
             };
-            let [parent_database, parent_schema, parent] = table;
-            // As in SHOW IMPORTED KEYS, the key goes with the other table.
-            if store
-                .table(parent_database, parent_schema, parent)?
-                .is_none()
-            {
+            let [parent_database, parent_schema, _] = table;
+            if !is_alive(store, c)? {
                 continue;
             }
             rows.push(

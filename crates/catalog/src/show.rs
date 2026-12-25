@@ -7,7 +7,7 @@
 
 use snowmock_core::{SfError, SfResult, SfType, Timestamp, Value};
 
-use crate::constraint::{ConstraintKind, TableName};
+use crate::constraint::{ConstraintKind, TableName, is_alive};
 use crate::model::{Database, Schema, Table};
 use crate::object::CatalogObject;
 use crate::object_types::{ObjectType, Scope};
@@ -789,8 +789,7 @@ pub fn show_keys(tables: &[Table], kind: &ConstraintKind) -> ShowResult {
 }
 
 /// The foreign keys of `tables` that `wanted` picks by the table they refer
-/// to, as `SHOW IMPORTED KEYS` and `SHOW EXPORTED KEYS` show them. One whose
-/// other table is gone is not shown (recorded 2026-12-25).
+/// to, as `SHOW IMPORTED KEYS` and `SHOW EXPORTED KEYS` show them.
 ///
 /// # Errors
 /// Metadata store failures.
@@ -806,12 +805,13 @@ pub fn show_foreign_keys(
                 table,
                 key,
                 columns,
+                ..
             } = &c.kind
             else {
                 continue;
             };
             let [database, schema, name] = table;
-            if !wanted(table) || store.table(database, schema, name)?.is_none() {
+            if !wanted(table) || !is_alive(store, c)? {
                 continue;
             }
             for (at, (own, theirs)) in c.columns.iter().zip(columns).enumerate() {

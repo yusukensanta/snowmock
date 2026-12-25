@@ -6,6 +6,7 @@
 
 use snowmock_core::{SfError, SfResult, Timestamp};
 
+use crate::MetadataStore;
 use crate::model::Table;
 
 /// A table's full name: database, schema, name.
@@ -26,6 +27,10 @@ pub enum ConstraintKind {
         key: String,
         /// The columns there, one for each of the constraint's own.
         columns: Vec<String>,
+        /// When that key was made, in microseconds: another one of the same
+        /// name, as after `CREATE OR REPLACE TABLE`, isn't the one that this
+        /// refers to.
+        made: i64,
     },
 }
 
@@ -113,6 +118,61 @@ fn name_taken(table: &Table, name: &str) -> SfError {
     )
 }
 
+/// Whether the key that a foreign key refers to is still there. Snowflake
+/// removes a foreign key with the key or the table that it refers to
+/// (recorded 2026-12-25); here it stays, and isn't shown. `true` for any other
+/// constraint.
+///
+/// # Errors
+/// Metadata store failures.
+pub fn is_alive(store: &dyn MetadataStore, constraint: &Constraint) -> SfResult<bool> {
+    let ConstraintKind::ForeignKey {
+        table, key, made, ..
+    } = &constraint.kind
+    else {
+        return Ok(true);
+    };
+    let [database, schema, name] = table;
+    let parent = store.table(database, schema, name)?;
+    Ok(parent.is_some_and(|parent| {
+        let mut keys = parent.constraints.iter().filter(|c| c.is_key());
+        keys.any(|c| c.name == *key && c.created_on == *made)
+    }))
+}
+
+/// Has the foreign keys of every table that refer to the table `old` refer to
+/// `new`, and to the key that `renamed` gives for the one they refer to: as on
+/// Snowflake, a foreign key follows a renamed table and a renamed key
+/// (recorded 2026-12-25).
+///
+/// # Errors
+/// Metadata store failures.
+pub fn follow(
+    store: &dyn MetadataStore,
+    old: &TableName,
+    new: &TableName,
+    renamed: impl Fn(&str) -> String,
+) -> SfResult<()> {
+    for mut child in store.tables(None, None)? {
+        let mut changed = false;
+        for constraint in &mut child.constraints {
+            if let ConstraintKind::ForeignKey { table, key, .. } = &mut constraint.kind
+                && table == old
+            {
+                let name = renamed(key);
+                changed |= table != new || *key != name;
+                table.clone_from(new);
+                *key = name;
+            }
+        }
+        if changed {
+            let [d, s, t] = [&child.database, &child.schema, &child.name].map(Clone::clone);
+            store.update_table((&d, &s, &t), child)?;
+        }
+    }
+    Ok(())
+}
+
 /// Renames a constraint of `table`.
 ///
 /// # Errors
@@ -156,17 +216,17 @@ fn mark_keys(table: &mut Table) {
 
 /// The key of `parent` that a foreign key over `count` columns refers to:
 /// the one over `referred`, or, when the statement names no columns there, the
-/// only one with as many columns. Returns its name and its columns, in the
+/// only one with as many columns. Returns it and its columns, in the
 /// order of `referred`.
 ///
 /// # Errors
 /// `001475` for another number of columns, `001456` when there is no such key,
 /// `001458` when there are several.
-pub fn referred_key(
-    parent: &Table,
+pub fn referred_key<'a>(
+    parent: &'a Table,
     referred: &[String],
     count: usize,
-) -> SfResult<(String, Vec<String>)> {
+) -> SfResult<(&'a Constraint, Vec<String>)> {
     if !referred.is_empty() && referred.len() != count {
         return Err(error(
             "001475",
@@ -195,7 +255,7 @@ pub fn referred_key(
     } else {
         referred.to_vec()
     };
-    Ok((key.name.clone(), columns))
+    Ok((key, columns))
 }
 
 /// Checks that the columns `own` of `table` can hold the values of `theirs` of

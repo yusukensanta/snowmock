@@ -58,8 +58,9 @@ impl CatalogExec<'_> {
                 }
                 ConstraintKind::ForeignKey {
                     table: [d, s, t],
-                    key,
+                    key: key.name.clone(),
                     columns: theirs,
+                    made: key.created_on().as_micros(),
                 }
             }
         };
@@ -100,13 +101,16 @@ mod tests {
 
     use crate::{Credentials, RequestedContext, Service};
 
-    struct Session(Service, String);
+    struct Session {
+        svc: Service,
+        token: String,
+        clock: Arc<VirtualClock>,
+    }
 
     impl Session {
         fn new() -> Self {
-            let svc = Service::new(Arc::new(VirtualClock::starting_at(Timestamp::from_micros(
-                0,
-            ))));
+            let clock = Arc::new(VirtualClock::starting_at(Timestamp::from_micros(0)));
+            let svc = Service::new(clock.clone());
             let who = Credentials {
                 account: None,
                 user: Some("alice".into()),
@@ -115,14 +119,14 @@ mod tests {
                 .login(&who, &RequestedContext::default())
                 .unwrap()
                 .session_token;
-            let session = Self(svc, token);
+            let session = Self { svc, token, clock };
             session.run("create database d");
             session
         }
 
         fn run(&self, sql: &str) {
-            self.0
-                .execute(&self.1, sql)
+            self.svc
+                .execute(&self.token, sql)
                 .unwrap_or_else(|e| panic!("{sql}: {}", e.error));
         }
 
@@ -130,8 +134,8 @@ mod tests {
         /// of the system's is `SYS`.
         fn show(&self, sql: &str, names: &str) -> Vec<String> {
             let out = self
-                .0
-                .execute(&self.1, sql)
+                .svc
+                .execute(&self.token, sql)
                 .unwrap_or_else(|e| panic!("{sql}: {}", e.error));
             let at: Vec<usize> = names
                 .split(' ')
@@ -156,8 +160,8 @@ mod tests {
         }
 
         fn code(&self, sql: &str) -> String {
-            self.0
-                .execute(&self.1, sql)
+            self.svc
+                .execute(&self.token, sql)
                 .map(|_| ())
                 .unwrap_err()
                 .error
@@ -221,11 +225,32 @@ mod tests {
             ["FK|PK|FULL|NO ACTION"]
         );
 
-        // A key goes with a column of it, and with the other table.
+        // A foreign key follows the names of the other table and its key.
+        s.run("alter table p rename to q");
+        s.run("alter table q rename constraint pk to qk");
+        let names = "pk_table_name fk_name pk_name";
+        assert_eq!(
+            s.show("show imported keys in table f", names),
+            ["Q|SYS|SYS", "Q|FK|QK", "Q|FK|QK"]
+        );
+        assert_eq!(s.show("show exported keys in table q", names).len(), 3);
+        s.run("alter table q rename to p");
+
+        // A key goes with a column of it, and a foreign key with that key or
+        // with the other table, also when another one takes its place.
         s.run("alter table p drop column a");
         assert_eq!(s.show("show unique keys in table p", KEYS).len(), 0);
+        assert_eq!(s.show("show imported keys in table f", names).len(), 2);
+        let listed = "select 1 n from information_schema.table_constraints where table_name = 'F'";
+        assert_eq!(s.show(listed, "N").len(), 1);
+        s.clock.advance_micros(1_000_000);
+        s.run("create or replace table p (id int, b int, constraint qk primary key (b, id))");
+        assert_eq!(s.show("show imported keys in table f", names).len(), 0);
+        assert_eq!(s.show(listed, "N").len(), 0);
+        s.run("alter table f add foreign key (y, x) references p");
+        assert_eq!(s.show("show imported keys in table f", names).len(), 2);
         s.run("drop table p");
-        assert_eq!(s.show("show imported keys in table f", FOREIGN).len(), 0);
+        assert_eq!(s.show("show imported keys in table f", names).len(), 0);
     }
 
     #[test]
