@@ -53,8 +53,6 @@ def masked(value: Any, key: str = "") -> Any:
 
 # Roles that every account has.
 SYSTEM_ROLES = {"ACCOUNTADMIN", "ORGADMIN", "PUBLIC", "SECURITYADMIN", "SYSADMIN", "USERADMIN"}
-# This many statements in a row without an answer end the run.
-LOST_LIMIT = 2
 
 
 class Lost(Exception):
@@ -65,7 +63,6 @@ class Recorder:
     def __init__(self, conn: Any, out: Any) -> None:
         self.conn, self.out = conn, out
         self.raw: Any = None
-        self.lost = 0
         self.names: dict[str, str] = {}
         send = conn.cmd_query
 
@@ -80,7 +77,15 @@ class Recorder:
         if name:
             self.names[name] = shown
 
-    def clean(self, text: str) -> str:
+    def clean(self, value: Any) -> Any:
+        """`value` with the names replaced in every string of it."""
+        if isinstance(value, dict):
+            return {k: self.clean(v) for k, v in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [self.clean(v) for v in value]
+        if value is None or isinstance(value, (bool, int, float)):
+            return value
+        text = str(value)
         for name in sorted(self.names, key=len, reverse=True):
             text = re.sub(rf"(?<!\w){re.escape(name)}(?!\w)", lambda _, n=name: self.names[n], text, flags=re.IGNORECASE)
         return text
@@ -97,8 +102,7 @@ class Recorder:
         return json.dumps(answer)
 
     def write(self, part: str, line: dict[str, Any]) -> None:
-        text = json.dumps({"part": part, **line}, default=str, ensure_ascii=False)
-        self.out.write(self.clean(text) + "\n")
+        self.out.write(json.dumps(self.clean({"part": part, **line}), ensure_ascii=False) + "\n")
         self.out.flush()
 
     def run(self, part: str, sql: str, *, describe: bool = False, files: Path | None = None) -> None:
@@ -137,9 +141,8 @@ class Recorder:
         if files is not None:
             line["files"] = sorted(str(p.relative_to(files)) for p in files.rglob("*") if p.is_file())
         self.write(part, line)
-        self.lost = 0 if raw else self.lost + 1
-        if self.lost >= LOST_LIMIT:
-            raise Lost(f"no answer to the last {LOST_LIMIT} statements")
+        if not raw:
+            raise Lost(f"no answer to `{self.clean(sql)}`")
 
 
 def stages(rec: Recorder, tmp: Path) -> None:
@@ -268,9 +271,10 @@ def grants(rec: Recorder, db: str, first: str) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.add_argument("--connection", help="name in connections.toml")
+    target = parser.add_mutually_exclusive_group(required=True)
+    target.add_argument("--connection", help="name in connections.toml")
+    target.add_argument("--host", help="host of a running snowmock; given, no Snowflake account is used")
     parser.add_argument("--any-warehouse-size", action="store_true", help="run on a warehouse larger than X-Small")
-    parser.add_argument("--host", help="host of a running snowmock; given, no Snowflake account is used")
     parser.add_argument("--port", type=int, default=8080)
     parser.add_argument("--part", choices=("stages", "grants"), action="append", help="default: both")
     parser.add_argument("--out", type=Path, help="default: recordings/<UTC date>-driver.jsonl")
@@ -289,8 +293,9 @@ def main() -> int:
         if hasattr(signal, name):
             signal.signal(getattr(signal, name), stop)
 
-    # A connection that is lost gives up after this many seconds.
-    limits = {"network_timeout": 20}
+    # Seconds. The driver also cancels a statement that runs longer, so this is
+    # well above what any of them takes with a warehouse that has to resume.
+    limits = {"network_timeout": 120}
     conn = connect(args, **limits)
     if not args.host:
         check_warehouse(conn, args.any_warehouse_size)
@@ -380,7 +385,7 @@ def clean_up(conn: Any, statements: list[str]) -> list[str]:
             left.append(sql)
     try:
         conn.close()
-    except Exception:  # noqa: BLE001, S110
+    except BaseException:  # noqa: BLE001, S110  what is left must still be printed
         pass
     return left
 
