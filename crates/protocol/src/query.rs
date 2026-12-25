@@ -123,11 +123,9 @@ pub mod statement_type {
     pub const ALTER_TABLE_RENAME_COLUMN: u32 = 0x6402;
     /// `DROP` (recorded for TABLE, DATABASE, SCHEMA and VIEW).
     pub const DROP: u32 = 0x6300;
-    /// `GRANT` (recorded for GRANT ROLE); snowmock does not support the
-    /// statement yet.
+    /// `GRANT` (recorded for GRANT ROLE).
     pub const GRANT: u32 = 0x6600;
-    /// `REVOKE` (recorded for REVOKE ROLE); snowmock does not support the
-    /// statement yet.
+    /// `REVOKE` (recorded for REVOKE ROLE).
     pub const REVOKE: u32 = 0x6700;
     /// `UNDROP` (recorded for TABLE and SCHEMA).
     pub const UNDROP: u32 = 0x6800;

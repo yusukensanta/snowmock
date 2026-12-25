@@ -177,6 +177,8 @@ fn statement_type_id(kind: StatementKind) -> u32 {
         StatementKind::Remove => statement_type::REMOVE,
         StatementKind::CopyInto => statement_type::COPY,
         StatementKind::Unload => statement_type::UNLOAD,
+        StatementKind::Grant => statement_type::GRANT,
+        StatementKind::Revoke => statement_type::REVOKE,
     }
 }
 

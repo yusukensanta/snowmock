@@ -50,7 +50,7 @@ impl Output {
         }
     }
 
-    fn show(result: ShowResult) -> Self {
+    pub(crate) fn show(result: ShowResult) -> Self {
         Self {
             columns: result.columns.iter().map(column).collect(),
             rows: result.rows,
@@ -118,7 +118,7 @@ pub(crate) struct CatalogExec<'a> {
 }
 
 impl CatalogExec<'_> {
-    fn current_database(&self, action: &str) -> SfResult<String> {
+    pub(crate) fn current_database(&self, action: &str) -> SfResult<String> {
         self.context
             .database
             .clone()
@@ -126,7 +126,11 @@ impl CatalogExec<'_> {
     }
 
     /// `[db.]schema` → `(db, schema)`.
-    fn resolve_schema(&self, name: &ObjName, action: &str) -> SfResult<(String, String)> {
+    pub(crate) fn resolve_schema(
+        &self,
+        name: &ObjName,
+        action: &str,
+    ) -> SfResult<(String, String)> {
         match name.0.as_slice() {
             [s] => Ok((self.current_database(action)?, s.clone())),
             [d, s] => Ok((d.clone(), s.clone())),
@@ -156,14 +160,14 @@ impl CatalogExec<'_> {
         }
     }
 
-    fn require_database(&self, name: &str) -> SfResult<()> {
+    pub(crate) fn require_database(&self, name: &str) -> SfResult<()> {
         match self.store.database(name)? {
             Some(_) => Ok(()),
             None => Err(does_not_exist("Database", name)),
         }
     }
 
-    fn require_schema(&self, db: &str, schema: &str) -> SfResult<()> {
+    pub(crate) fn require_schema(&self, db: &str, schema: &str) -> SfResult<()> {
         match self.store.schema(db, schema)? {
             Some(_) => Ok(()),
             None => Err(does_not_exist("Schema", &format!("{db}.{schema}"))),
@@ -234,6 +238,9 @@ impl CatalogExec<'_> {
             | Compiled::CopyInto(_)
             | Compiled::Unload(_)
             | Compiled::InferSchema(_) => Err(SfError::internal("stage statement sent to catalog")),
+            Compiled::Grant(_) | Compiled::ShowGrants(_) => {
+                Err(SfError::internal("grant statement sent to catalog"))
+            }
             Compiled::CreateDatabase {
                 name,
                 mode,
@@ -570,7 +577,7 @@ impl CatalogExec<'_> {
 
     /// Like [`Self::object_key`], but a function or procedure named without
     /// argument types resolves to its only overload, when there is just one.
-    fn find_object(
+    pub(crate) fn find_object(
         &self,
         ty: &ObjectType,
         name: &ObjName,

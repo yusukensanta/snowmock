@@ -5,6 +5,7 @@ use std::sync::Mutex;
 
 use snowmock_core::{SfError, SfResult, Timestamp};
 
+use crate::grant::{self, Grant, Revoke};
 use crate::load::LoadedFile;
 use crate::model::{CreateMode, Created, Database, Schema, Table, already_exists, does_not_exist};
 use crate::object::{CatalogObject, ObjectKey};
@@ -36,11 +37,12 @@ struct ObjectEntry {
 
 /// A [`MetadataStore`] that keeps everything in memory.
 ///
-/// Lock order: `dbs` before `objects`.
+/// Lock order: `dbs` before `objects` before `grants`.
 #[derive(Debug, Default)]
 pub struct MemoryStore {
     dbs: Mutex<BTreeMap<String, DatabaseEntry>>,
     objects: Mutex<Vec<ObjectEntry>>,
+    grants: Mutex<Vec<Grant>>,
 }
 
 impl MemoryStore {
@@ -62,8 +64,16 @@ impl MemoryStore {
             .map_err(|_| SfError::internal("metadata store poisoned"))
     }
 
-    /// Removes every object (live or dropped) inside a database, or one schema of it.
+    fn lock_grants(&self) -> SfResult<std::sync::MutexGuard<'_, Vec<Grant>>> {
+        self.grants
+            .lock()
+            .map_err(|_| SfError::internal("metadata store poisoned"))
+    }
+
+    /// Removes every object (live or dropped) inside a database, or one schema
+    /// of it, and the grants on it and on what was in it.
     fn purge_objects(&self, database: &str, schema: Option<&str>) -> SfResult<()> {
+        grant::dropped_container(&mut *self.lock_grants()?, database, schema);
         self.lock_objects()?.retain(|e| {
             let k = &e.object.key;
             !(k.database.as_deref() == Some(database)
@@ -150,6 +160,11 @@ impl MetadataStore for MemoryStore {
             return Ok(Created::AlreadyExisted);
         }
         self.purge_objects(&schema.database, Some(&schema.name))?;
+        grant::created(
+            &mut *self.lock_grants()?,
+            &grant::schema_key(&schema.database, &schema.name),
+            schema.created_on,
+        );
         db.schemas.insert(
             schema.name.clone(),
             SchemaEntry {
@@ -199,7 +214,14 @@ impl MetadataStore for MemoryStore {
         if outcome == Some(Created::AlreadyExisted) {
             return Ok(Created::AlreadyExisted);
         }
-        // A replaced table starts empty.
+        // A replaced table starts empty, and without the grants on the old one.
+        let key = grant::table_key(&table.database, &table.schema, &table.name);
+        let mut grants = self.lock_grants()?;
+        if outcome == Some(Created::Replaced) {
+            grant::dropped(&mut grants, &key);
+        }
+        grant::created(&mut grants, &key, table.created_on);
+        drop(grants);
         schema.partitions.remove(&table.name);
         schema.loads.remove(&table.name);
         schema.tables.insert(table.name.clone(), table);
@@ -207,8 +229,12 @@ impl MetadataStore for MemoryStore {
     }
 
     fn drop_table(&self, database: &str, schema: &str, name: &str) -> SfResult<bool> {
-        Ok(self
-            .lock()?
+        let mut dbs = self.lock()?;
+        grant::dropped(
+            &mut *self.lock_grants()?,
+            &grant::table_key(database, schema, name),
+        );
+        Ok(dbs
             .get_mut(database)
             .and_then(|db| db.schemas.get_mut(schema))
             .and_then(|s| {
@@ -269,6 +295,13 @@ impl MetadataStore for MemoryStore {
                 return Err(already_exists(&table.name));
             }
         }
+        if renamed {
+            grant::renamed(
+                &mut *self.lock_grants()?,
+                &grant::table_key(db, sc, name),
+                &grant::table_key(&table.database, &table.schema, &table.name),
+            );
+        }
         let mut parts = Vec::new();
         let mut loads = Vec::new();
         if let Some(s) = dbs.get_mut(db).and_then(|d| d.schemas.get_mut(sc)) {
@@ -304,6 +337,12 @@ impl MetadataStore for MemoryStore {
             (Some(Created::Replaced), Some(old)) => old.dropped_on = Some(now),
             _ => {}
         }
+        let mut grants = self.lock_grants()?;
+        if outcome == Some(Created::Replaced) {
+            grant::dropped(&mut grants, &object.key);
+        }
+        grant::created(&mut grants, &object.key, now);
+        drop(grants);
         objects.push(ObjectEntry {
             object,
             dropped_on: None,
@@ -338,9 +377,14 @@ impl MetadataStore for MemoryStore {
     }
 
     fn drop_object(&self, key: &ObjectKey, at: Timestamp) -> SfResult<bool> {
-        Ok(live(&mut self.lock_objects()?, key)
+        let mut objects = self.lock_objects()?;
+        let existed = live(&mut objects, key)
             .map(|e| e.dropped_on = Some(at))
-            .is_some())
+            .is_some();
+        if existed {
+            grant::dropped(&mut *self.lock_grants()?, key);
+        }
+        Ok(existed)
     }
 
     fn undrop_object(&self, key: &ObjectKey) -> SfResult<()> {
@@ -366,6 +410,9 @@ impl MetadataStore for MemoryStore {
         }
         if &object.key != old && live(&mut objects, &object.key).is_some() {
             return Err(already_exists(&object.key.qualified()));
+        }
+        if &object.key != old {
+            grant::renamed(&mut *self.lock_grants()?, old, &object.key);
         }
         if let Some(entry) = live(&mut objects, old) {
             entry.object = object;
@@ -458,5 +505,18 @@ impl MetadataStore for MemoryStore {
             .and_then(|s| s.loads.get(name))
             .cloned()
             .unwrap_or_default())
+    }
+
+    fn grant(&self, grants: Vec<Grant>) -> SfResult<()> {
+        grant::add_all(&mut *self.lock_grants()?, grants);
+        Ok(())
+    }
+
+    fn revoke(&self, revokes: &[Revoke]) -> SfResult<Vec<usize>> {
+        Ok(grant::remove_all(&mut *self.lock_grants()?, revokes))
+    }
+
+    fn grants(&self) -> SfResult<Vec<Grant>> {
+        Ok(self.lock_grants()?.clone())
     }
 }

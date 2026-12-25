@@ -757,8 +757,8 @@ fn is_given(value: &OptionValue, binds: &BTreeMap<usize, Bind>) -> bool {
     }
 }
 
-/// [`super::run`], and `COPY INTO <location>`, which needs the statement's
-/// query id for the names of its files.
+/// Runs or describes a `COPY INTO <location>`. Apart from [`super::run`],
+/// because the names of its files can have the statement's query id.
 pub(crate) fn run(
     exec: &mut CatalogExec<'_>,
     compiled: Compiled,
@@ -771,7 +771,7 @@ pub(crate) fn run(
         transaction(exec, &compiled, txn)?;
     }
     let Compiled::Unload(mut unload) = compiled else {
-        return super::run(exec, compiled, around, mode);
+        return Err(SfError::internal("not a COPY INTO <location>"));
     };
     if mode == Mode::Describe {
         // A describe-only request may lack binds. Their options are left out,

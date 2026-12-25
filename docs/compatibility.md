@@ -13,6 +13,7 @@ How far each Snowflake command and function is supported is tracked in `registry
 | Driver protocol, login, query, binds | Works for the official drivers | [sessions](internals/sessions.md) |
 | Databases, schemas, tables, `SHOW`/`DESCRIBE` | Works; some columns have fixed values | [catalog](internals/catalog.md) |
 | Warehouses, roles, users | Stored; no compute and no RBAC | [warehouses-roles-users](internals/warehouses-roles-users.md) |
+| `GRANT`, `REVOKE`, `SHOW GRANTS` | Privileges on objects and roles granted to roles and users are stored and shown; nothing is checked. Status texts, columns, order, errors and what `ALL` means are recorded from Snowflake | [grants](internals/grants.md) |
 | Other object types (tasks, policies, …) | Stored only (L1) | [generic-objects](internals/generic-objects.md) |
 | Internal stages, `PUT`, `GET`, `LIST`, `REMOVE`, `COPY INTO <table>` and `COPY INTO <location>` | Work for CSV, JSON and Parquet with the Python connector; compared with recordings from Snowflake, except `PUT` and `GET` | [stages](internals/stages.md) |
 | `SELECT`, `INSERT` over tables | Works; the engine is DataFusion | [micro-partitions](internals/micro-partitions.md) |
@@ -101,6 +102,12 @@ How far each Snowflake command and function is supported is tracked in `registry
 ### Catalog and objects
 
 - There is no RBAC: owners are the current role, system roles aren't listed, and `USE ROLE` / `USE WAREHOUSE` accept any name.
+- Grants are bookkeeping ([grants](internals/grants.md)). `GRANT` and `REVOKE` change what `SHOW GRANTS` shows and nothing else: any role can do anything.
+  - `granted_by` is always the current role, and `REVOKE` removes a privilege whoever granted it.
+  - Fail with `SNOWMOCK-0001`: `GRANT OWNERSHIP`, database roles, shares, privileges granted to users (#433), timed grants of a role, grants on functions and procedures (#432), `INCLUDE HIERARCHY`, `CREATE TABLE … COPY GRANTS` (#431), and a `REVOKE` without `CASCADE` of a privilege that was granted on (Snowflake fails too, with an error that isn't recorded).
+  - The system roles are granted to each other in Snowflake, and hold privileges from the start. snowmock doesn't list that.
+  - Future grants, and what `ALL` means for a few kinds of object, follow the documentation, not a recording.
+  - `UNDROP` doesn't bring an object's grants back; in Snowflake it does (#439). `CREATE OR REPLACE VIEW … COPY GRANTS` drops the view's grants (#431).
 - Temporary tables are stored like permanent ones: they aren't session-scoped and aren't dropped at logout.
 - Object types without their own model are stored as written, without validating their properties. `SHOW` for them returns generic columns, and their runtime actions do nothing: tasks don't run, alerts don't fire, stages hold no files.
 - Columns for features snowmock doesn't model have fixed values. A few match a recording (`SHOW SCHEMAS` `is_nested`, `DESCRIBE TABLE` `write default`); the rest are snowmock's choice. `SHOW TABLES` `bytes` is the size of snowmock's Parquet files.

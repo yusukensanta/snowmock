@@ -14,6 +14,8 @@
 //! - `CREATE` / `ALTER` / `DROP` / `UNDROP` / `DESCRIBE` / `SHOW` for every
 //!   generic object type (`generic.rs`, types from `snowmock_catalog::object_types`)
 //!
+//! - `GRANT`, `REVOKE` and `SHOW GRANTS` (`grant.rs`)
+//!
 //! Anything else is reported as not supported, with a Snowflake-style error.
 
 mod ambiguous;
@@ -21,6 +23,7 @@ mod ctes;
 mod ddl;
 mod dml;
 mod generic;
+pub mod grant;
 mod identifier_fn;
 mod ignored;
 mod limits;
@@ -445,6 +448,10 @@ pub enum Compiled {
     CopyInto(stage::CopyInto),
     /// `COPY INTO <location>`.
     Unload(Box<stage::Unload>),
+    /// `GRANT` and `REVOKE` of privileges and of roles.
+    Grant(grant::Grant),
+    /// `SHOW GRANTS` and `SHOW FUTURE GRANTS`.
+    ShowGrants(grant::ShowGrants),
     /// `SELECT * FROM TABLE(INFER_SCHEMA(...))`: the columns of staged files.
     InferSchema(stage::InferSchema),
     /// `SHOW <plural>`
@@ -1371,7 +1378,7 @@ mod tests {
         for sql in [
             "show databases history",
             "create table t2 clone t",
-            "grant usage on database d to role r",
+            "grant database role d.r to role r",
         ] {
             assert_eq!(compile(sql).unwrap_err().code, "SNOWMOCK-0001", "{sql}");
         }
