@@ -61,7 +61,7 @@ A partition is never edited, so a `MERGE`, an `UPDATE` and a `DELETE` all write 
   - a `LATERAL` subquery in an `UPDATE` or a `DELETE` (`FLATTEN` works, and as the source of a `MERGE` it needs an alias);
   - a view as a source, which is `002003`;
   - a number or a text among the conditions that `AND`, `OR` and `NOT` join (`where 1 and id = 2`), which Snowflake reads as a boolean;
-  - a random value or a sequence in a clause's `AND` condition, which is computed more than once (not recorded);
+  - a random value or a sequence in a clause's `AND` condition, which is computed more than once. Snowflake accepts a sequence there (recorded);
   - in a `MERGE` with a `WHEN NOT MATCHED` clause, a subquery in `ON` that depends on the source's columns (`exists (select 1 from u where u.id = s.id)`), or one beside a source with a random value or a sequence (not recorded). A subquery that depends on the target, or on neither, works. One that names a source column without its table isn't recognised and fails in the engine, which can be `000904`;
   - `MERGE … WHEN NOT MATCHED BY SOURCE` or `BY TARGET` (not recorded);
   - a `VARIANT` value for a column of another type without a cast, which Snowflake converts;

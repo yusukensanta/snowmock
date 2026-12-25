@@ -175,6 +175,19 @@ fn change_columns(update: bool) -> Vec<Column> {
 }
 
 impl CatalogExec<'_> {
+    /// Refuses a sequence in the condition of a `WHEN` clause: the query has
+    /// each condition more than once, and each copy would take values of its
+    /// own. A name that is no sequence is a table with a column `NEXTVAL`.
+    fn check_conditions(&self, merge: &Merge) -> SfResult<()> {
+        let mut names = merge.condition_sequences.iter();
+        if names.any(|name| self.sequence(name, None).is_some()) {
+            return Err(SfError::not_supported(
+                "a sequence in the condition of a WHEN clause of a MERGE",
+            ));
+        }
+        Ok(())
+    }
+
     /// The statement with the columns of `ALL BY NAME` written out, if it has
     /// that: they are those of `target` and of the source.
     fn named<'m>(&self, merge: &'m Merge, target: &Table) -> SfResult<Cow<'m, Merge>> {
@@ -189,6 +202,7 @@ impl CatalogExec<'_> {
 
     /// The table a statement changes.
     fn changed_table(&self, merge: &Merge) -> SfResult<(Table, TableInput)> {
+        self.check_conditions(merge)?;
         self.check_is_table(&merge.table, merge.statement.name())?;
         self.table_input(&merge.table, merge.statement.name())
     }
@@ -208,8 +222,8 @@ impl CatalogExec<'_> {
 
     /// The source's SQL with one more column for each of `defaults`, columns
     /// of `target` that have a DEFAULT or number their rows. Every joined row
-    /// takes a value of a sequence, also one that is not inserted, as on
-    /// Snowflake. A table row without a source row is no joined row.
+    /// of the source takes a value of a sequence, also one that is not
+    /// inserted, as on Snowflake; a row of the target alone takes none.
     fn with_defaults(&self, sql: String, target: &Table, defaults: &[usize]) -> SfResult<String> {
         if defaults.is_empty() {
             return Ok(sql);
@@ -233,7 +247,7 @@ impl CatalogExec<'_> {
                     }
                 };
                 Ok(format!(
-                    "CASE WHEN \"__SOURCE\".\"__SNOWMOCK_SOURCE\" THEN {value} END AS \"__DEFAULT_{n}\""
+                    "CASE WHEN \"__SNOWMOCK_SOURCE\" THEN {value} END AS \"__DEFAULT_{n}\""
                 ))
             })
             .collect::<SfResult<Vec<_>>>()?;

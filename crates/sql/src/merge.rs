@@ -121,6 +121,9 @@ pub struct Merge {
     pub table: ObjName,
     /// The `WHEN` clauses, in order. One written `ALL BY NAME` has no columns yet.
     pub clauses: Vec<MergeClause>,
+    /// The names that the conditions of the clauses read `.NEXTVAL` of:
+    /// sequences, or tables with a column of that name.
+    pub condition_sequences: Vec<ObjName>,
     /// The rows, and what happens to each (see the module). With `by_name`,
     /// the rows of the statement's source instead.
     pub source: SqlQuery,
@@ -375,9 +378,6 @@ fn is_volatile(tree: &impl Visit) -> bool {
                     .last()
                     .and_then(ObjectNamePart::as_ident)
                     .is_some_and(|name| VOLATILE.contains(&canon(name).as_str())),
-                Expr::CompoundIdentifier(parts) => {
-                    parts.last().is_some_and(|name| canon(name) == "NEXTVAL")
-                }
                 _ => false,
             };
             if found {
@@ -937,6 +937,44 @@ pub(crate) fn unparsed(sql: &str, error: SfError) -> SfResult<Compiled> {
     }
 }
 
+/// Refuses a `MERGE` whose query would compute something more than once that
+/// can be another value each time.
+fn check_repeated(
+    clauses: &[Clause],
+    on: &Expr,
+    source: &TableFactor,
+    using: &Ident,
+) -> SfResult<()> {
+    // Each condition is computed for the clause and for each of its values.
+    if clauses
+        .iter()
+        .filter_map(|c| c.condition.as_ref())
+        .any(is_volatile)
+    {
+        return Err(SfError::not_supported(
+            "a random value in a WHEN condition of a MERGE",
+        ));
+    }
+    // Then the source is read twice (see `merged`).
+    if has_query(on) && clauses.iter().any(|c| !c.matched) {
+        if is_volatile(source)
+            || is_volatile(on)
+            || !crate::sequence::candidates(source).is_empty()
+            || !crate::sequence::candidates(on).is_empty()
+        {
+            return Err(SfError::not_supported(
+                "a MERGE that inserts, with a subquery in ON and a random value or a sequence in its source",
+            ));
+        }
+        if subquery_reads(on, using) {
+            return Err(SfError::not_supported(
+                "a MERGE that inserts, with a subquery in ON that depends on the source's columns",
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// The parts of a statement.
 #[derive(Debug, Clone, PartialEq)]
 struct Parts {
@@ -1025,6 +1063,10 @@ impl Parts {
         for expr in expressions {
             let _ = VisitMut::visit(expr, &mut shorten);
         }
+        let mut condition_sequences = Vec::new();
+        for condition in clauses.iter().filter_map(|c| c.condition.as_ref()) {
+            condition_sequences.extend(crate::sequence::candidates(condition));
+        }
         let mut by_name = None;
         let query = if self.statement != MergeStatement::Merge {
             let values = clauses.iter().flat_map(|c| c.values.clone()).collect();
@@ -1059,35 +1101,14 @@ impl Parts {
                 });
             }
             let on = self.on.ok_or_else(broken)?;
-            // Each condition is computed for the clause and for each of its values.
-            if clauses
-                .iter()
-                .filter_map(|c| c.condition.as_ref())
-                .any(is_volatile)
-            {
-                return Err(SfError::not_supported(
-                    "a random value or a sequence in a WHEN condition of a MERGE",
-                ));
-            }
-            // Then the source is read twice (see `merged`).
-            if has_query(&on) && clauses.iter().any(|c| !c.matched) {
-                if is_volatile(&source) || is_volatile(&on) {
-                    return Err(SfError::not_supported(
-                        "a MERGE that inserts, with a subquery in ON and a random value or a sequence in its source",
-                    ));
-                }
-                if subquery_reads(&on, &using) {
-                    return Err(SfError::not_supported(
-                        "a MERGE that inserts, with a subquery in ON that depends on the source's columns",
-                    ));
-                }
-            }
+            check_repeated(&clauses, &on, &source, &using)?;
             merged(&target, &using, &source, &on, &clauses)?
         };
         Ok(Compiled::Merge(Box::new(Merge {
             statement: kind,
             table: name,
             clauses: clauses.into_iter().map(|c| c.action).collect(),
+            condition_sequences,
             source: SqlQuery::new(query, sql),
             by_name,
         })))
