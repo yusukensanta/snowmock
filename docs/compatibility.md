@@ -101,9 +101,10 @@ How far each Snowflake command and function is supported is tracked in `registry
 ### Catalog and objects
 
 - There is no RBAC: owners are the current role, system roles aren't listed, and `USE ROLE` / `USE WAREHOUSE` accept any name.
+- Secondary roles are bookkeeping too: `USE SECONDARY ROLES` changes what `CURRENT_SECONDARY_ROLES()` returns, and a list of roles is refused ([warehouses, roles and users](internals/warehouses-roles-users.md)).
 - Grants are bookkeeping ([grants](internals/grants.md)). `GRANT` and `REVOKE` change what `SHOW GRANTS` shows and nothing else: any role can do anything.
   - `granted_by` is always the current role, and `REVOKE` removes a privilege whoever granted it.
-  - Fail with `SNOWMOCK-0001`: `GRANT OWNERSHIP`, database roles, shares, privileges granted to users (#433), timed grants of a role, grants on functions and procedures (#432), `INCLUDE HIERARCHY`, `CREATE TABLE … COPY GRANTS` (#431), and a `REVOKE` without `CASCADE` of a privilege that was granted on (Snowflake fails too, with an error that isn't recorded).
+  - Fail with `SNOWMOCK-0001`: `GRANT OWNERSHIP ON FUTURE …` and of a system role, database roles, shares, privileges granted to users (#433), timed grants of a role, grants on functions and procedures (#432), `INCLUDE HIERARCHY`, `CREATE TABLE … COPY GRANTS` (#431), and a `REVOKE` without `CASCADE` of a privilege that was granted on (Snowflake fails too, with an error that isn't recorded).
   - The system roles are granted to each other in Snowflake, and hold privileges from the start. snowmock doesn't list that.
   - Future grants, and what `ALL` means for a few kinds of object, follow the documentation, not a recording.
   - `UNDROP` doesn't bring an object's grants back; in Snowflake it does (#439). `CREATE OR REPLACE VIEW … COPY GRANTS` drops the view's grants (#431).
