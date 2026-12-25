@@ -9,11 +9,13 @@
 use std::collections::BTreeMap;
 
 use snowmock_core::{SfError, SfResult, SfType, Timestamp, Value};
+use snowmock_exec::load;
 use snowmock_exec::{ColumnSpec, HeldColumn, TableInput};
 use snowmock_sql::stage::{OptionValue, is_staged};
 use snowmock_sql::{ObjName, STAGED_METADATA, SqlQuery, StagedRead};
 use snowmock_storage::stage::StageStore;
 
+use super::on_error::Failure;
 use super::{
     FileFormat, Loading, Origin, Plan, Source, csv_rows, file_format, json_rows, number,
     one_column, select, text,
@@ -133,6 +135,7 @@ impl CatalogExec<'_> {
             .ok_or_else(|| SfError::internal("staged files outside a statement"))?;
         let stage = self.stage(&read.source.location, staging.user, "SELECT")?;
         let format = self.staged_format(read, &stage)?;
+        super::header::check(&format, false)?;
         let last = read.fields.last().copied().unwrap_or(0);
         let field_type = match &format {
             FileFormat::Csv(_) => SfType::TEXT,
@@ -163,6 +166,7 @@ impl CatalogExec<'_> {
         let mut into = Loading {
             table: &table,
             columns: &[],
+            listed: false,
             cells: Vec::new(),
             fields: read.fields.iter().map(|n| (*n, Vec::new())).collect(),
             origins: Vec::new(),
@@ -174,8 +178,15 @@ impl CatalogExec<'_> {
             let path = stage.path(&file.file);
             let origin = (path, file.file.last_modified);
             match &format {
-                FileFormat::Csv(csv) => csv_rows(origin, bytes, csv, &plan, &mut into),
-                FileFormat::Json(json) => json_rows(origin, bytes, *json, &plan, &mut into),
+                FileFormat::Csv(csv) => {
+                    let failed = &mut |f: Failure| Err(f.into_error(true));
+                    load::text(path, bytes, csv.compression)
+                        .and_then(|text| csv_rows(origin, &text, csv, &plan, &mut into, failed))
+                        .map(drop)
+                }
+                FileFormat::Json(json) => {
+                    json_rows(origin, bytes, *json, &plan, &mut into).map(drop)
+                }
                 FileFormat::Parquet { .. } => Err(SfError::internal("staged Parquet files")),
             }
             .map_err(|e| of_query(e, last))?;

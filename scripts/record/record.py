@@ -393,13 +393,14 @@ ENV_OPTIONS = {
 }
 
 
-def connect(args):
+def connect(args, **extra):
     import snowflake.connector
 
     common = {
         "login_timeout": 30,
         # Always log out on close (the connector warns that its default will change).
         "enable_server_session_keep_alive_auto_detection": False,
+        **extra,
     }
     if args.host:
         # A local snowmock, as clients/python/tests/conftest.py connects.
