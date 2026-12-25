@@ -11,6 +11,7 @@
 #[allow(clippy::unwrap_used)]
 mod as_text_tests;
 mod catalog_exec;
+mod constraints;
 mod data_exec;
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
@@ -22,6 +23,7 @@ mod gate;
 mod grant_exec;
 mod info_schema;
 mod sequences;
+mod show_exec;
 mod stage_exec;
 mod txn;
 mod variables;
@@ -44,6 +46,7 @@ use gate::{Lane, Turn};
 
 pub use snowmock_exec::ScanStats;
 pub use snowmock_storage::stage::StagedFile;
+use stage_exec::unload;
 pub use stage_exec::{Download, Stored, Transfer, Upload};
 
 /// The most values that a short statement binds as arrays.
@@ -238,6 +241,8 @@ pub enum StatementKind {
     Remove,
     /// `COPY INTO <table>`.
     CopyInto,
+    /// `COPY INTO <location>`.
+    Unload,
     /// `GRANT`.
     Grant,
     /// `REVOKE`.
@@ -286,6 +291,10 @@ impl StatementKind {
             Compiled::ShowDatabases(_)
             | Compiled::ShowSchemas { .. }
             | Compiled::ShowTables { .. }
+            | Compiled::ShowRelations { .. }
+            | Compiled::ShowColumns { .. }
+            | Compiled::ShowKeys { .. }
+            | Compiled::ShowTerse(_)
             | Compiled::ShowParameters { .. }
             | Compiled::ShowVariables(_)
             | Compiled::ShowGrants(_)
@@ -304,6 +313,7 @@ impl StatementKind {
             Compiled::List(_) => Self::List,
             Compiled::Remove(_) => Self::Remove,
             Compiled::CopyInto(_) => Self::CopyInto,
+            Compiled::Unload(_) => Self::Unload,
         }
     }
 }
@@ -808,9 +818,12 @@ impl Service {
                     held: RefCell::default(),
                 };
                 let around = (session.user.as_str(), &self.stages, &session.txn);
-                let (out, asked) =
+                let (out, asked) = if matches!(other, Compiled::Unload(_)) {
+                    unload::run(&mut exec, other, around, mode, &query_id)
+                } else {
                     grant_exec::run(&mut exec, other, around, mode, &session.account)
-                        .map_err(with_id)?;
+                }
+                .map_err(with_id)?;
                 transfer = asked;
                 (out.columns, out.rows, out.scan)
             }
@@ -1095,6 +1108,10 @@ mod tests {
         assert_eq!(kind("select 1"), StatementKind::Select);
         assert_eq!(
             kind("alter table t add column a int"),
+            StatementKind::AlterTableAddColumn
+        );
+        assert_eq!(
+            kind("alter table t add column a int unique"),
             StatementKind::AlterTableAddColumn
         );
         assert_eq!(

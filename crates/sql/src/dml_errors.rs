@@ -92,6 +92,12 @@ impl Tokens {
         self.unexpected(&places)
     }
 
+    /// `001003` for an `INSERT … BY NAME`.
+    pub(crate) fn insert_by_name(&self) -> SfError {
+        let at = (0..self.end()).find(|&n| self.are(n, &["BY", "NAME"]));
+        self.unexpected(&[at.unwrap_or(self.end())])
+    }
+
     /// The last `word` outside brackets.
     fn rfind_outside(&self, word: &str) -> Option<usize> {
         let mut depth = 0usize;

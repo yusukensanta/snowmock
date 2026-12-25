@@ -193,7 +193,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`COMMENT`](https://docs.snowflake.com/en/sql-reference/sql/comment) | Not supported |
 | [`COMMIT`](https://docs.snowflake.com/en/sql-reference/sql/commit) | Emulated |
 | [`COPY FILES`](https://docs.snowflake.com/en/sql-reference/sql/copy-files) | Not supported |
-| [`COPY INTO <location>`](https://docs.snowflake.com/en/sql-reference/sql/copy-into-location) | Not supported |
+| [`COPY INTO <location>`](https://docs.snowflake.com/en/sql-reference/sql/copy-into-location) | Emulated |
 | [`COPY INTO <table>`](https://docs.snowflake.com/en/sql-reference/sql/copy-into-table) | Emulated |
 | [`CREATE <object>`](https://docs.snowflake.com/en/sql-reference/sql/create) | Not supported |
 | [`CREATE <object> ... CLONE`](https://docs.snowflake.com/en/sql-reference/sql/create-clone) | Not supported |
@@ -347,7 +347,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`CREATE VIEW`](https://docs.snowflake.com/en/sql-reference/sql/create-view) | Stored only |
 | [`CREATE WAREHOUSE`](https://docs.snowflake.com/en/sql-reference/sql/create-warehouse) | Emulated |
 | [`CREATE ZEROCOPY CONNECTOR`](https://docs.snowflake.com/en/sql-reference/sql/create-zerocopy-connector) | Stored only |
-| [`CREATE \| ALTER TABLE ... CONSTRAINT`](https://docs.snowflake.com/en/sql-reference/sql/create-table-constraint) | Not supported |
+| [`CREATE \| ALTER TABLE ... CONSTRAINT`](https://docs.snowflake.com/en/sql-reference/sql/create-table-constraint) | Emulated |
 | [`DELETE`](https://docs.snowflake.com/en/sql-reference/sql/delete) | Emulated |
 | [`DESC TABLE`](https://docs.snowflake.com/en/sql-reference/sql/desc-table) | Emulated |
 | [`DESCRIBE <object>`](https://docs.snowflake.com/en/sql-reference/sql/desc) | Not supported |
@@ -621,7 +621,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`SHOW CHANNELS`](https://docs.snowflake.com/en/sql-reference/sql/show-channels) | Not supported |
 | [`SHOW CLASSES`](https://docs.snowflake.com/en/sql-reference/sql/show-classes) | Not supported |
 | [`SHOW CODE BUNDLES`](https://docs.snowflake.com/en/sql-reference/sql/show-code-bundles) | Stored only |
-| [`SHOW COLUMNS`](https://docs.snowflake.com/en/sql-reference/sql/show-columns) | Not supported |
+| [`SHOW COLUMNS`](https://docs.snowflake.com/en/sql-reference/sql/show-columns) | Emulated |
 | [`SHOW COMMITTED TASKS`](https://docs.snowflake.com/en/sql-reference/sql/show-committed-tasks) | Not supported |
 | [`SHOW COMPUTE POOL INSTANCE FAMILIES`](https://docs.snowflake.com/en/sql-reference/sql/show-compute-pool-instance-families) | Not supported |
 | [`SHOW COMPUTE POOLS`](https://docs.snowflake.com/en/sql-reference/sql/show-compute-pools) | Stored only |
@@ -696,7 +696,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`SHOW NOTEBOOK PROJECTS`](https://docs.snowflake.com/en/sql-reference/sql/show-notebook-projects) | Stored only |
 | [`SHOW NOTEBOOKS`](https://docs.snowflake.com/en/sql-reference/sql/show-notebooks) | Stored only |
 | [`SHOW NOTIFICATION INTEGRATIONS`](https://docs.snowflake.com/en/sql-reference/sql/show-notification-integrations) | Stored only |
-| [`SHOW OBJECTS`](https://docs.snowflake.com/en/sql-reference/sql/show-objects) | Not supported |
+| [`SHOW OBJECTS`](https://docs.snowflake.com/en/sql-reference/sql/show-objects) | Emulated |
 | [`SHOW OBJECTS OWNED BY APPLICATION`](https://docs.snowflake.com/en/sql-reference/sql/show-objects-owned-by-application) | Not supported |
 | [`SHOW OFFERS`](https://docs.snowflake.com/en/sql-reference/sql/show-offers) | Not supported |
 | [`SHOW ONLINE FEATURE TABLES`](https://docs.snowflake.com/en/sql-reference/sql/show-online-feature-tables) | Stored only |
@@ -717,7 +717,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`SHOW PIPES`](https://docs.snowflake.com/en/sql-reference/sql/show-pipes) | Stored only |
 | [`SHOW POSTGRES INSTANCES`](https://docs.snowflake.com/en/sql-reference/sql/show-postgres-instances) | Stored only |
 | [`SHOW PRICING PLANS`](https://docs.snowflake.com/en/sql-reference/sql/show-pricing-plans) | Not supported |
-| [`SHOW PRIMARY KEYS`](https://docs.snowflake.com/en/sql-reference/sql/show-primary-keys) | Not supported |
+| [`SHOW PRIMARY KEYS`](https://docs.snowflake.com/en/sql-reference/sql/show-primary-keys) | Emulated |
 | [`SHOW PRIVACY POLICIES`](https://docs.snowflake.com/en/sql-reference/sql/show-privacy-policies) | Stored only |
 | [`SHOW PRIVILEGES`](https://docs.snowflake.com/en/sql-reference/sql/show-privileges) | Not supported |
 | [`SHOW PROCEDURES`](https://docs.snowflake.com/en/sql-reference/sql/show-procedures) | Stored only |
