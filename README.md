@@ -7,7 +7,7 @@
 snowmock is a local emulator of [Snowflake](https://www.snowflake.com), written in Rust. It speaks the Snowflake driver protocol, so the official drivers connect to it without changes. You need no account and spend no credits.
 
 > [!WARNING]
-> **snowmock is an early release (0.x) and covers a small part of Snowflake.** Tables, `INSERT`, `UPDATE`, `DELETE` and many `SELECT` queries work. `MERGE`, querying views, transactions and semi-structured data don't work yet. Check [what works](#what-works) before you build on it.
+> **snowmock is an early release (0.x) and covers a small part of Snowflake.** Tables, `INSERT`, `UPDATE`, `DELETE`, `MERGE` and many `SELECT` queries work. Querying views, transactions and semi-structured data don't work yet. Check [what works](#what-works) before you build on it.
 
 snowmock is an independent project. It is not affiliated with or endorsed by Snowflake Inc.
 
@@ -112,17 +112,19 @@ Warehouses, account roles and users are tested with apply, plan and destroy. Oth
 | Terraform provider | Tested in CI with warehouses, account roles and users |
 | Go driver, Snowflake CLI, other clients | Not tested |
 | Databases, schemas and tables, `SHOW`, `DESCRIBE` | Works, with gaps |
+| `INFORMATION_SCHEMA.TABLES`, `COLUMNS`, `SCHEMATA` and `VIEWS` | Can be queried in every database; other views are not yet there; see the [information schema note](docs/internals/information-schema.md) |
 | `INSERT` and `SELECT`: joins, CTEs, window functions, `QUALIFY` | Works, with gaps |
 | Number types, casts and arithmetic | Compared with a real Snowflake account; [known differences](docs/compatibility.md) are listed |
 | Warehouses, roles and users | Stored, but nothing runs on a warehouse, permissions are not checked, and `GRANT` fails |
 | `PUT`, `GET`, `LIST`, `REMOVE` and `COPY INTO <table>` with the Python connector | Works for CSV and Parquet files in internal stages, and for `write_pandas`; see the [stages note](docs/internals/stages.md) |
 | Views, streams, tasks, functions, procedures and policies | `CREATE` succeeds, but they have no effect and can't be queried or run |
 | `UPDATE`, `DELETE` and `TRUNCATE TABLE` over one table | Works, with gaps: no `UPDATE … FROM`, no `DELETE … USING` |
-| `MERGE`, `CREATE TABLE … AS SELECT` | Not yet |
+| `MERGE` with `UPDATE`, `DELETE` and `INSERT` clauses | Works, also for dbt's incremental models; no `ALL BY NAME`; see the [merge note](docs/internals/merge.md) |
+| `CREATE TABLE … AS SELECT` | Not yet |
 | Transactions | `BEGIN`, `COMMIT` and `ROLLBACK` work for one session; other sessions see uncommitted changes |
 | Time Travel, cloning | Not yet |
 | `VARIANT`, `OBJECT`, `ARRAY`, `FLATTEN` | Not yet |
-| `COPY INTO <location>`, loading JSON, `INFORMATION_SCHEMA` | Not yet |
+| `COPY INTO <location>`, loading JSON | Not yet |
 | Many functions, including `DATEADD`, `DATEDIFF` and `LISTAGG` | Not yet |
 
 Most unsupported statements and functions fail with an error. Some SQL is accepted but behaves differently from Snowflake:

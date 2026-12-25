@@ -6,7 +6,7 @@
 //! context side effects Snowflake has (for example, `CREATE DATABASE` makes the
 //! new database current).
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 use snowmock_catalog::object_types::{ObjectType, Scope};
 use snowmock_catalog::parameters::{self, ParamLevel};
@@ -112,6 +112,9 @@ pub(crate) struct CatalogExec<'a> {
     pub large: &'a Lane,
     /// The turn of a large statement, until the evaluation of its plan is long.
     pub turn: Cell<Option<Turn<'a>>>,
+    /// The rows of the `INFORMATION_SCHEMA` views the statement reads, kept
+    /// until it ends (`info_schema.rs`).
+    pub held: RefCell<Vec<snowmock_exec::HeldTable>>,
 }
 
 impl CatalogExec<'_> {
@@ -199,6 +202,7 @@ impl CatalogExec<'_> {
             Compiled::Update { table, columns, .. } => {
                 self.describe_change(&table, Some(&columns))?
             }
+            Compiled::Merge(merge) => self.describe_merge(&merge)?,
             read @ (Compiled::ShowDatabases(_)
             | Compiled::ShowSchemas { .. }
             | Compiled::ShowTables { .. }
@@ -281,6 +285,7 @@ impl CatalogExec<'_> {
                 columns,
                 source,
             } => self.run_change(&table, Some(&columns), &source),
+            Compiled::Merge(merge) => self.run_merge(&merge),
             Compiled::Truncate { table, if_exists } => self.run_truncate(&table, if_exists),
             generic @ (Compiled::CreateObject { .. }
             | Compiled::AlterObject { .. }
@@ -612,6 +617,10 @@ impl CatalogExec<'_> {
                     let resolved = self.object_key(ty, &new, key.signature.clone(), "ALTER")?;
                     object.key = resolved;
                 }
+                // Its own name is taken too, as recorded on Snowflake.
+                if object.key == key {
+                    return Err(already_exists(&key.qualified()));
+                }
             }
             ObjectAlter::Set(mut props) => {
                 if let Some(c) = props.remove("COMMENT") {
@@ -767,6 +776,9 @@ impl CatalogExec<'_> {
             .database(&database)?
             .ok_or_else(|| does_not_exist("Database", &database))?
             .transient;
+        if self.is_information_schema(&database, &schema)? {
+            return crate::info_schema::create_refused(mode);
+        }
         let created = self.store.create_schema(
             Schema {
                 database: database.clone(),
@@ -896,6 +908,11 @@ impl CatalogExec<'_> {
                         [n] => (table.database.clone(), table.schema.clone(), n.clone()),
                         _ => self.resolve_table(&new, "ALTER TABLE")?,
                     };
+                    let own = (&table.database, &table.schema, &table.name);
+                    if own == (&new_db, &new_schema, &new_name) {
+                        let name = format!("{new_db}.{new_schema}.{new_name}");
+                        return Err(already_exists(&name));
+                    }
                     table.database = new_db;
                     table.schema = new_schema;
                     table.name = new_name;
@@ -917,7 +934,9 @@ impl CatalogExec<'_> {
             }
             UseTarget::Schema(n) => {
                 let (d, s) = self.resolve_schema(&n, "USE SCHEMA")?;
-                self.require_schema(&d, &s)?;
+                if !self.is_information_schema(&d, &s)? {
+                    self.require_schema(&d, &s)?;
+                }
                 self.context.database = Some(d);
                 self.context.schema = Some(s);
             }

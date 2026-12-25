@@ -1,0 +1,146 @@
+"""VARIANT, OBJECT and ARRAY columns: the connector gets them as JSON text.
+
+The texts (line breaks, two spaces of indentation, sorted keys, the form of a
+double) are snowmock's best knowledge of Snowflake; they are not recorded from
+a real account yet (docs/internals/semi-structured.md).
+"""
+
+import json
+from decimal import Decimal
+
+import pytest
+import snowflake.connector
+from snowflake.connector import DatabaseError
+from snowflake.connector.constants import FIELD_ID_TO_NAME
+
+
+@pytest.fixture(scope="module")
+def conn(connect):
+    with connect() as conn:
+        conn.cursor().execute("create or replace database py_semi")
+        yield conn
+        conn.cursor().execute("drop database if exists py_semi")
+
+
+@pytest.fixture
+def cur(conn):
+    cur = conn.cursor()
+    cur.execute("create or replace table events (id int, v variant, o object, a array)")
+    return cur
+
+
+def types(cur):
+    return [FIELD_ID_TO_NAME[c.type_code] for c in cur.description]
+
+
+def test_semi_structured_columns_round_trip(cur):
+    doc = {"name": "Ada", "tags": ["x", "y"], "n": 1.5, "nested": {"deep": True}, "nil": None}
+    cur.execute(
+        "insert into events select 1, parse_json(%s), parse_json(%s), parse_json(%s)",
+        (json.dumps(doc), '{"k": 1}', '[1, "a", null]'),
+    )
+    cur.execute("insert into events (id, v) values (2, 'plain text'), (3, 7)")
+    cur.execute("insert into events (id) values (4)")
+    assert cur.rowcount == 1
+
+    cur.execute("select id, v, o, a from events order by id")
+    assert types(cur) == ["FIXED", "VARIANT", "OBJECT", "ARRAY"]
+    rows = cur.fetchall()
+    assert [r[0] for r in rows] == [1, 2, 3, 4]
+    # The connector hands the text over as it is; it parses as the document.
+    assert json.loads(rows[0][1]) == doc
+    assert rows[0][1].startswith('{\n  "n": 1.5,\n  "name": "Ada",\n  "nested": {\n    "deep": true\n  },')
+    assert rows[0][2] == '{\n  "k": 1\n}'
+    assert rows[0][3] == '[\n  1,\n  "a",\n  null\n]'
+    # A string written to a VARIANT column is a string, not parsed JSON.
+    assert rows[1][1:] == ('"plain text"', None, None)
+    assert rows[2][1:] == ("7", None, None)
+    assert rows[3][1:] == (None, None, None)
+
+    cur.execute("describe table events")
+    assert [(r[0], r[1]) for r in cur.fetchall()] == [
+        ("ID", "NUMBER(38,0)"),
+        ("V", "VARIANT"),
+        ("O", "OBJECT"),
+        ("A", "ARRAY"),
+    ]
+
+
+def test_parse_json_to_json_and_casts(conn):
+    cur = conn.cursor()
+    cur.execute(
+        """select parse_json('{"b": 1, "a": [true, null]}'), to_json(parse_json('{"b": 1, "a": [true, null]}')),
+                  to_variant(1.50), 'x'::variant, parse_json('1.912e2'), parse_json('null'), parse_json(''),
+                  parse_json('[1]')::array, parse_json('{}')::object"""
+    )
+    assert types(cur) == ["VARIANT", "TEXT", "VARIANT", "VARIANT", "VARIANT", "VARIANT", "VARIANT", "ARRAY", "OBJECT"]
+    assert cur.fetchone() == (
+        '{\n  "a": [\n    true,\n    null\n  ],\n  "b": 1\n}',
+        '{"a":[true,null],"b":1}',
+        "1.5",
+        '"x"',
+        "1.912000000000000e+02",
+        "null",
+        None,
+        "[\n  1\n]",
+        "{}",
+    )
+
+    cur.execute(
+        """select parse_json('"Ada"')::varchar, parse_json('12.5')::number(5,1), parse_json('"7"')::int,
+                  parse_json('2.5e0')::float, parse_json('true')::boolean, parse_json('"2024-02-29"')::date,
+                  parse_json('null')::varchar, parse_json('{"a":1}')::varchar"""
+    )
+    row = cur.fetchone()
+    assert row[:5] == ("Ada", Decimal("12.5"), 7, 2.5, True)
+    assert str(row[5]) == "2024-02-29"
+    assert row[6:] == (None, '{"a":1}')
+
+
+def test_qmark_binds_reach_parse_json(connect):
+    snowflake.connector.paramstyle = "qmark"
+    try:
+        with connect(database="py_semi", schema="public") as conn:
+            cur = conn.cursor()
+            cur.execute("create or replace table q (v variant)")
+            cur.execute("insert into q select parse_json(?)", ('{"a": [1, 2]}',))
+            cur.execute("select v, to_json(v) from q")
+            assert cur.fetchone() == ('{\n  "a": [\n    1,\n    2\n  ]\n}', '{"a":[1,2]}')
+    finally:
+        snowflake.connector.paramstyle = "pyformat"
+
+
+@pytest.mark.parametrize(
+    "sql, errno",
+    [
+        ("select parse_json('{a: 1}')", 100069),
+        ("""select parse_json('{"a": 1, "a": 2}')""", 100069),
+        ("""select parse_json('"abc"')::int""", 100038),
+        ("select parse_json('[1]')::int", 100071),
+        ("select parse_json('[1]')::object", 100071),
+        ("insert into events (v) values (parse_json('1'))", 2014),
+    ],
+)
+def test_errors(cur, sql, errno):
+    with pytest.raises(DatabaseError) as e:
+        cur.execute(sql)
+    assert e.value.errno == errno
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "select id from events order by v",
+        "select v, count(*) from events group by v",
+        "select id from events where v = 1",
+        "select v:a from events",
+        "select a[0] from events",
+        "select to_variant(current_date)",
+        "insert into events (o) select parse_json('[1]')",
+        "insert into events (a) values ('x')",
+    ],
+)
+def test_what_is_not_emulated_fails(cur, sql):
+    with pytest.raises(DatabaseError) as e:
+        cur.execute(sql)
+    assert "is not supported by snowmock yet" in str(e.value)

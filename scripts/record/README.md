@@ -82,9 +82,10 @@ don't edit it. (`fixtures/` is for recorded driver traffic and is not touched.)
 A second run on the same day needs `--force` or `--out`.
 
 Round 2 is a smaller starter list for VARIANT/OBJECT/ARRAY, `FLATTEN`,
-`PARSE_JSON`, transactions, Time Travel after a change, and grants
+`PARSE_JSON`, transactions, Time Travel after a change, grants
 (`40_grants`: privileges on the throwaway database's objects, granted to
-`PUBLIC`, so no role is created). It is not part of the default run:
+`PUBLIC`, so no role is created), and the `INFORMATION_SCHEMA` views `TABLES`,
+`COLUMNS`, `SCHEMATA` and `VIEWS`. It is not part of the default run:
 
 ```sh
 uv run scripts/record/record.py --connection trial --round 2

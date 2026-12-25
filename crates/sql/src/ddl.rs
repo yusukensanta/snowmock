@@ -195,6 +195,19 @@ fn single(names: &[ObjectName], max_parts: usize) -> SfResult<ObjName> {
     }
 }
 
+/// `RENAME TO` stands alone in a statement (recorded on Snowflake).
+fn check_rename_alone(changes: &[TableChange]) -> SfResult<()> {
+    let renames = |c: &TableChange| matches!(c, TableChange::RenameTo(_));
+    if changes.len() > 1 && changes.iter().any(renames) {
+        return Err(SfError::new(
+            "001003",
+            "42000",
+            "SQL compilation error:\nsyntax error unexpected 'RENAME'.",
+        ));
+    }
+    Ok(())
+}
+
 /// Compiles the DDL statements snowmock supports, or returns `None` for others.
 pub(crate) fn compile(stmt: &Statement) -> Option<SfResult<Compiled>> {
     Some(match stmt {
@@ -286,6 +299,7 @@ pub(crate) fn compile(stmt: &Statement) -> Option<SfResult<Compiled>> {
                     }
                 });
             }
+            check_rename_alone(&changes)?;
             Ok(Compiled::AlterTable {
                 name: obj_name(&alter.name, 3)?,
                 if_exists: alter.if_exists,

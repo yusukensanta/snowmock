@@ -20,7 +20,7 @@ use snowmock_sql::stage::{
     CopyInto, CopyItem, Get, InferSchema, List, OptionValue, Options, Put, Remove, StageLocation,
     StageRef, format_options, list_items, object_name,
 };
-use snowmock_sql::{Compiled, ObjName};
+use snowmock_sql::{Compiled, ObjName, ObjectAlter, TableChange};
 use snowmock_storage::stage::{StageStore, StagedFile};
 use snowmock_storage::stage::{parquet_schema, read_parquet};
 
@@ -60,6 +60,17 @@ pub struct Download {
     pub parallel: u32,
 }
 
+/// A column that `INFER_SCHEMA` found in one or more files.
+struct Inferred<'a> {
+    name: String,
+    ty: String,
+    nullable: bool,
+    /// The files that have it, by their path in the stage.
+    files: Vec<&'a str>,
+    /// Its place in the first of them, counted from 0.
+    order: usize,
+}
+
 /// What a statement asks the driver to do instead of returning rows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Transfer {
@@ -91,6 +102,28 @@ struct Stage {
     shown: String,
     /// The named stage's object, for its file format.
     object: Option<CatalogObject>,
+}
+
+impl Stage {
+    /// What tells this stage from others: the last part of its key.
+    fn id(&self) -> &str {
+        self.root.rsplit('/').next().unwrap_or_default()
+    }
+
+    /// What a table's load history knows a file of this stage by. Not by the
+    /// stage's name, which can change, and with the time of the upload: a file
+    /// that is staged again is a new one, whatever is in it (recorded).
+    fn loaded_as(&self, file: &StagedFile) -> (String, String) {
+        let kind = self.root.split('/').next().unwrap_or_default();
+        let name = format!("{kind}/{}/{}", self.id(), self.path(file));
+        let version = format!("{}@{}", file.md5, file.last_modified.as_micros());
+        (name, version)
+    }
+
+    /// The path in the stage of a file of it.
+    fn path<'a>(&self, file: &'a StagedFile) -> &'a str {
+        file.key.get(self.root.len() + 1..).unwrap_or_default()
+    }
 }
 
 /// A staged file that a statement selected.
@@ -324,9 +357,13 @@ fn plan(
             (Some(_), false) => Err(SfError::not_supported(
                 "MATCH_BY_COLUMN_NAME for CSV files (it needs PARSE_HEADER)",
             )),
-            (None, true) => Err(SfError::not_supported(
-                "COPY of Parquet files into a VARIANT column; \
-                 use MATCH_BY_COLUMN_NAME or select the columns ($1:name)",
+            // One VARIANT column can take whole records; tables can't have one yet.
+            (None, true) => Err(SfError::new(
+                "002019",
+                "0A000",
+                "SQL compilation error:\nPARQUET file format can produce one and only one column of \
+                 type variant, object, or array. Load data into separate columns using the \
+                 MATCH_BY_COLUMN_NAME copy option or copy with transformation.",
             )),
         };
     };
@@ -377,40 +414,90 @@ fn source(item: &CopyItem, column: &str, ty: SfType, parquet: bool) -> SfResult<
     }
 }
 
-/// Adds the rows of one CSV file to `cells`, the values of each target
-/// column, and returns how many there were.
+/// Adds the rows of one CSV file, whose path in the stage is `file`.
 fn csv_rows(
     file: &str,
     bytes: Vec<u8>,
     format: &CsvFormat,
     plan: &Plan,
-    cells: &mut [Vec<Option<String>>],
-) -> SfResult<u64> {
+    into: &mut Loading<'_>,
+) -> SfResult<FileLoad> {
     let content = load::text(file, bytes, format.compression)?;
-    let records = load::csv(file, &content, format)?;
-    let count = u64::try_from(records.len()).unwrap_or(u64::MAX);
-    for record in records {
+    // A transformation reads as many fields as the highest `$n` it names.
+    let selected = match plan {
+        Plan::Items(sources) => {
+            let last = sources.iter().filter_map(|s| match s {
+                Source::Field(index) => Some(index + 1),
+                Source::Element(_) => None,
+            });
+            Some(last.max().unwrap_or(0))
+        }
+        _ => None,
+    };
+    let expected = selected.unwrap_or(into.columns.len());
+    let read = load::csv(&content, format, expected).map_err(|e| match e {
+        load::CsvError::Problem(p) => {
+            // With a transformation Snowflake names the field, `$n`, and not
+            // the target column (recorded).
+            let field = format!("${}", p.field + 1);
+            let column = match selected {
+                Some(fields) => {
+                    let name = (p.field < fields).then_some(field.as_str());
+                    (into.table.name.as_str(), name, p.field + 1)
+                }
+                None => into.column(p.field),
+            };
+            load_error(
+                (p.code, p.sqlstate, &p.message),
+                (file, p.line, p.character),
+                (p.row, p.record_line),
+                column,
+            )
+        }
+        load::CsvError::Other(e) => e,
+    })?;
+    let loaded = u64::try_from(read.records.len()).unwrap_or(u64::MAX);
+    let name: std::rc::Rc<str> = file.into();
+    for record in read.records {
+        let mut starts = record.starts.clone();
         if let Plan::Items(sources) = plan {
             // A field the record doesn't have is NULL.
-            for (column, source) in cells.iter_mut().zip(sources) {
+            starts.clear();
+            for (column, source) in into.cells.iter_mut().zip(sources) {
                 let Source::Field(index) = source else {
                     return Err(SfError::internal("element of a CSV record"));
                 };
                 column.push(record.fields.get(*index).cloned().flatten());
+                starts.push(
+                    record
+                        .starts
+                        .get(*index)
+                        .copied()
+                        .unwrap_or((record.line, 1)),
+                );
             }
-            continue;
+        } else {
+            if format.error_on_column_count_mismatch && record.fields.len() != into.cells.len() {
+                return Err(into.column_count(file, &record));
+            }
+            // Without the check, fields that are missing are NULL and fields
+            // beyond the columns are not loaded.
+            let mut fields = record.fields.into_iter();
+            for column in &mut into.cells {
+                column.push(fields.next().flatten());
+            }
         }
-        if format.error_on_column_count_mismatch && record.fields.len() != cells.len() {
-            return Err(column_count_mismatch(file, &record, cells.len()));
-        }
-        // Without the check, fields that are missing are NULL and fields
-        // beyond the columns are not loaded.
-        let mut fields = record.fields.into_iter();
-        for column in cells.iter_mut() {
-            column.push(fields.next().flatten());
-        }
+        into.origins.push(Origin {
+            file: name.clone(),
+            line: record.line,
+            row: record.row,
+            starts,
+        });
     }
-    Ok(count)
+    Ok(FileLoad::Loaded {
+        parsed: read.parsed,
+        loaded,
+    })
 }
 
 /// Adds the rows of one Parquet file to `cells`, the values of each target
@@ -424,9 +511,11 @@ fn parquet_rows(
     cells: &mut [Vec<Option<String>>],
 ) -> SfResult<u64> {
     let batches = read_parquet(bytes).ok_or_else(|| {
-        SfError::not_supported(format!(
-            "COPY from a file that can't be read as Parquet ('{file}')"
-        ))
+        SfError::new(
+            "100152",
+            "22000",
+            format!("Error parsing the parquet file: '{file}' is not a Parquet file"),
+        )
     })?;
     let columns = load::parquet(file, &batches, binary_as_text)?;
     // The one file column that `matches`; two would make the choice a guess.
@@ -541,11 +630,10 @@ fn csv_format(options: &Options) -> SfResult<CsvFormat> {
             }
             // Options whose default is all that snowmock does.
             "ESCAPE" => only(key, value, &["NONE"])?,
-            "TRIM_SPACE"
-            | "SKIP_BLANK_LINES"
-            | "PARSE_HEADER"
-            | "REPLACE_INVALID_CHARACTERS"
-            | "MULTI_LINE" => only(key, value, &["FALSE"])?,
+            "SKIP_BLANK_LINES" => format.skip_blank_lines = boolean(key, value)?,
+            "TRIM_SPACE" | "PARSE_HEADER" | "REPLACE_INVALID_CHARACTERS" | "MULTI_LINE" => {
+                only(key, value, &["FALSE"])?;
+            }
             "SKIP_BYTE_ORDER_MARK" => only(key, value, &["TRUE"])?,
             "ENCODING" => only(key, value, &["UTF8", "UTF-8"])?,
             "DATE_FORMAT" | "TIME_FORMAT" | "TIMESTAMP_FORMAT" => only(key, value, &["AUTO"])?,
@@ -561,8 +649,8 @@ fn csv_format(options: &Options) -> SfResult<CsvFormat> {
 }
 
 /// The files of `stage` whose path in it starts with `prefix`, the path of a
-/// location as it was written. With a `PATTERN`, only those whose path after
-/// that prefix the whole pattern matches.
+/// location as it was written. With a `PATTERN`, only those whose whole path
+/// the pattern matches, the part that the location gives included.
 fn select(
     stages: &StageStore,
     stage: &Stage,
@@ -572,11 +660,11 @@ fn select(
     let prefix = prefix.trim_start_matches('/');
     let pattern = pattern
         .map(|p| {
-            regex::Regex::new(&format!("^(?:{p})$")).map_err(|e| {
+            regex::Regex::new(&format!("^(?:{p})$")).map_err(|_| {
                 SfError::new(
-                    "100048",
-                    "2201B",
-                    format!("Invalid regular expression: '{p}', {e}"),
+                    "002042",
+                    "42601",
+                    format!("Invalid regular expression pattern '{p}'."),
                 )
             })
         })
@@ -587,8 +675,16 @@ fn select(
         .into_iter()
         .filter_map(|file| {
             let path = file.key.get(skip..)?;
-            let rest = path.strip_prefix(prefix)?;
-            if pattern.as_ref().is_some_and(|p| !p.is_match(rest)) {
+            if !path.starts_with(prefix) {
+                return None;
+            }
+            // A named stage's files are below `stages/<id>/` in Snowflake's
+            // bucket, and a pattern sees that part too (recorded).
+            let whole = match stage.object {
+                Some(_) => format!("stages/{}/{path}", stage.id()),
+                None => path.to_string(),
+            };
+            if pattern.as_ref().is_some_and(|p| !p.is_match(&whole)) {
                 return None;
             }
             let shown = format!("{}{path}", stage.shown);
@@ -656,23 +752,210 @@ impl<'a> CopyOptions<'a> {
     }
 }
 
-/// The error for a record that has more or fewer fields than there are columns.
-fn column_count_mismatch(file: &str, record: &load::Record, columns: usize) -> SfError {
+/// The error for a name in `FILES` that is not staged.
+fn remote_file_not_found(shown: &str) -> SfError {
     SfError::new(
-        "100080",
+        "091016",
         "22000",
         format!(
-            "Number of columns in file ({}) does not match that of the corresponding table ({columns}), \
-             use file format option error_on_column_count_mismatch=false to ignore this error\n  \
-             File '{file}', line {}, character 1",
-            record.fields.len(),
-            record.line
+            "Remote file '@{shown}' was not found. If you are running a copy command, please make \
+             sure files are not deleted when they are being loaded or files are not being loaded \
+             into two different tables concurrently with auto purge option."
         ),
     )
 }
 
+/// The target columns of a `COPY` with their types.
+fn typed_columns<'a>(table: &Table, columns: &[&'a str]) -> SfResult<Vec<(&'a str, SfType)>> {
+    columns
+        .iter()
+        .map(|name| {
+            let column = table.columns.iter().find(|c| c.name == *name);
+            column.map(|c| (*name, c.ty)).ok_or_else(|| {
+                SfError::new(
+                    "000904",
+                    "42000",
+                    format!("SQL compilation error: error line 0 at position 0\ninvalid identifier '{name}'"),
+                )
+            })
+        })
+        .collect()
+}
+
+/// Whether the conversion error `code` can come from a column of type `ty`.
+fn converts_to(code: &str, ty: SfType) -> bool {
+    match code {
+        "100038" => matches!(ty, SfType::Number { .. } | SfType::Float),
+        "100037" => ty == SfType::Boolean,
+        "100040" => ty == SfType::Date,
+        "100108" => matches!(ty, SfType::Time { .. }),
+        "100035" => matches!(
+            ty,
+            SfType::TimestampNtz { .. } | SfType::TimestampLtz { .. } | SfType::TimestampTz { .. }
+        ),
+        _ => true,
+    }
+}
+
+/// Where the rows that a `COPY` inserts come from, for its error messages.
+struct Origin {
+    /// The file's path in its stage.
+    file: std::rc::Rc<str>,
+    /// The line the record starts on.
+    line: u64,
+    /// The record's number in the file.
+    row: u64,
+    /// Where each value starts: the line and the position in it.
+    starts: Vec<(u64, usize)>,
+}
+
+/// The rows that a `COPY` has read so far, for the target columns.
+struct Loading<'a> {
+    table: &'a Table,
+    /// The target columns, in the order of the values.
+    columns: &'a [&'a str],
+    /// The values of each target column.
+    cells: Vec<Vec<Option<String>>>,
+    /// Where each row comes from; empty for Parquet files.
+    origins: Vec<Origin>,
+}
+
+/// Snowflake's message for something wrong at a place in a file. `column`
+/// is the target column's name, unless there is none for the field, and its
+/// number in the table.
+fn load_error(
+    (code, sqlstate, message): (&str, &str, &str),
+    (file, line, character): (&str, u64, usize),
+    (row, row_line): (u64, u64),
+    (table, column, ordinal): (&str, Option<&str>, usize),
+) -> SfError {
+    let starts = if row_line == line {
+        String::new()
+    } else {
+        format!(" starts at line {row_line}")
+    };
+    let column = column.map_or_else(
+        || format!("\"{table}\"[{ordinal}]"),
+        |name| format!("\"{table}\"[\"{name}\":{ordinal}]"),
+    );
+    SfError::new(
+        code,
+        sqlstate,
+        format!(
+            "{message}\n  File '{file}', line {line}, character {character}\n  \
+             Row {row}{starts}, column {column}\n  \
+             If you would like to continue loading when an error is encountered, use other values \
+             such as 'SKIP_FILE' or 'CONTINUE' for the ON_ERROR option. For more information on \
+             loading options, please run 'info loading_data' in a SQL client."
+        ),
+    )
+}
+
+impl Loading<'_> {
+    /// The name and the number in the table of the target column at `index`,
+    /// or no name and the next number for a field beyond them.
+    fn column(&self, index: usize) -> (&str, Option<&str>, usize) {
+        let found = self.columns.get(index).and_then(|name| {
+            let ordinal = self.table.columns.iter().position(|c| c.name == *name)?;
+            Some((*name, ordinal + 1))
+        });
+        match found {
+            Some((name, ordinal)) => (&self.table.name, Some(name), ordinal),
+            None => (&self.table.name, None, index + 1),
+        }
+    }
+
+    /// The error for a record with more or fewer fields than target columns.
+    fn column_count(&self, file: &str, record: &load::Record) -> SfError {
+        let (fields, columns) = (record.fields.len(), self.columns.len());
+        let row = (record.row, record.line);
+        if fields < columns {
+            let column = self.column(fields);
+            let message = format!(
+                "End of record reached while expected to parse column '\"{}\"[\"{}\":{}]'",
+                column.0,
+                column.1.unwrap_or_default(),
+                column.2
+            );
+            let place = (file, record.end.0, record.end.1);
+            return load_error(("100068", "22000", &message), place, row, column);
+        }
+        let message = format!(
+            "Number of columns in file ({fields}) does not match that of the corresponding table \
+             ({columns}), use file format option error_on_column_count_mismatch=false to ignore \
+             this error"
+        );
+        // Snowflake notices after it has read the record end.
+        let place = if record.last {
+            (file, record.end.0, record.end.1)
+        } else {
+            (file, record.end.0 + 1, 1)
+        };
+        let column = (self.table.name.as_str(), None, columns + 1);
+        load_error(("100080", "22000", &message), place, row, column)
+    }
+
+    /// The error `e` of the `INSERT` of these rows, with the place of the
+    /// value that caused it: the first one, by rows, that can have.
+    fn located(&self, binds: &BTreeMap<usize, Bind>, e: SfError) -> SfError {
+        let types: Vec<_> = self
+            .columns
+            .iter()
+            .map(|name| self.table.columns.iter().find(|c| c.name == *name))
+            .collect();
+        for (at, origin) in self.origins.iter().enumerate() {
+            for (index, column) in types.iter().enumerate() {
+                let Some(column) = column else { continue };
+                let value = binds
+                    .get(&(index + 1))
+                    .and_then(|b| b.array.as_ref()?.get(at)?.as_deref());
+                let start = origin.starts.get(index).copied();
+                let start = start.unwrap_or((origin.line, 1));
+                let (code, sqlstate, message, place) = match (e.code.as_str(), value, column.ty) {
+                    ("100072", None, _) if !column.nullable => {
+                        let message = "NULL result in a non-nullable column".to_string();
+                        ("100072", "22000", message, (origin.line, 1))
+                    }
+                    ("100074" | "100078", Some(v), SfType::Varchar { length })
+                        if v.chars().count() > usize::try_from(length).unwrap_or(usize::MAX) =>
+                    {
+                        let message = format!(
+                            "User character length limit ({length}) exceeded by string '{v}'"
+                        );
+                        ("100074", "54000", message, start)
+                    }
+                    ("100072" | "100074" | "100078", _, _) | (_, _, SfType::Varchar { .. }) => {
+                        continue;
+                    }
+                    (code, Some(v), ty)
+                        if converts_to(code, ty) && e.message.contains(&format!("'{v}'")) =>
+                    {
+                        (code, e.sqlstate.as_str(), e.message.clone(), start)
+                    }
+                    _ => continue,
+                };
+                return load_error(
+                    (code, sqlstate, &message),
+                    (&origin.file, place.0, place.1),
+                    (origin.row, origin.line),
+                    self.column(index),
+                );
+            }
+        }
+        e
+    }
+}
+
+/// What a `COPY` did with one file.
+enum FileLoad {
+    /// It read `parsed` records and loaded `loaded` of them.
+    Loaded { parsed: u64, loaded: u64 },
+    /// The statement named the file before, so it was not loaded again.
+    Repeated,
+}
+
 /// What a `COPY` that loaded files returns: one row for each file.
-fn copy_output(files: Vec<Selected>, counts: Vec<u64>) -> Output {
+fn copy_output(files: Vec<(Selected, FileLoad)>) -> Output {
     Output {
         columns: vec![
             column("file", SfType::TEXT),
@@ -688,20 +971,29 @@ fn copy_output(files: Vec<Selected>, counts: Vec<u64>) -> Output {
         ],
         rows: files
             .into_iter()
-            .zip(counts)
-            .map(|(file, rows)| {
-                vec![
-                    text(file.shown),
-                    text("LOADED"),
-                    number(rows),
-                    number(rows),
-                    number(1),
-                    number(0),
-                    Value::Null,
-                    Value::Null,
-                    Value::Null,
-                    Value::Null,
-                ]
+            .map(|(file, load)| {
+                let mut row = vec![text(file.shown)];
+                row.extend(match load {
+                    FileLoad::Loaded { parsed, loaded } => vec![
+                        text("LOADED"),
+                        number(parsed),
+                        number(loaded),
+                        number(1),
+                        number(0),
+                        Value::Null,
+                    ],
+                    // A file that is named twice (recorded).
+                    FileLoad::Repeated => vec![
+                        text("LOAD_SKIPPED"),
+                        number(0),
+                        number(0),
+                        Value::Null,
+                        number(1),
+                        text("File was loaded before."),
+                    ],
+                });
+                row.extend([Value::Null, Value::Null, Value::Null]);
+                row
             })
             .collect(),
         scan: None,
@@ -713,6 +1005,45 @@ impl CatalogExec<'_> {
         object_types::by_name(name)
             .map(|(ty, _)| ty)
             .ok_or_else(|| SfError::internal("object type missing"))
+    }
+
+    /// When a statement renames a stage or a table: the stage it has now, and
+    /// where that will be. `None` for any other statement, and when there is
+    /// no such stage, which the statement itself reports.
+    fn renamed_stage(&self, compiled: &Compiled, user: &str) -> Option<(Stage, StageLocation)> {
+        let (old, new, named) = match compiled {
+            Compiled::AlterObject {
+                ty,
+                name,
+                action: ObjectAlter::RenameTo(new),
+                ..
+            } if ty.name == "STAGE" => (name, new, true),
+            Compiled::AlterTable { name, changes, .. } => {
+                let new = changes.iter().rev().find_map(|change| match change {
+                    TableChange::RenameTo(new) => Some(new),
+                    _ => None,
+                })?;
+                (name, new, false)
+            }
+            _ => return None,
+        };
+        let at = |name: ObjName| StageLocation {
+            stage: if named {
+                StageRef::Named(name)
+            } else {
+                StageRef::Table(name)
+            },
+            path: String::new(),
+        };
+        let before = self.stage(&at(old.clone()), user, "ALTER").ok()?;
+        // An unqualified new name stays in the object's own schema.
+        let new = if let [name] = new.0.as_slice() {
+            let (d, s, _) = self.resolve_table(old, "ALTER").ok()?;
+            ObjName(vec![d, s, name.clone()])
+        } else {
+            new.clone()
+        };
+        Some((before, at(new)))
     }
 
     /// Finds the stage of a location. A named stage and a table must exist.
@@ -934,7 +1265,7 @@ impl CatalogExec<'_> {
     }
 
     /// `INFER_SCHEMA`: the columns of the Parquet files at a location, with
-    /// the type each is read as. The files must have the same columns.
+    /// the type each is read as.
     fn infer_schema(
         &self,
         infer: &InferSchema,
@@ -957,53 +1288,57 @@ impl CatalogExec<'_> {
                 "INFER_SCHEMA for files that are not Parquet",
             ));
         };
-        let mut found: Option<Vec<(String, String, bool)>> = None;
-        let mut files = Vec::new();
-        for file in select(stages, &stage, &location.path, None)? {
+        let mut found: Vec<Inferred> = Vec::new();
+        let files = select(stages, &stage, &location.path, None)?;
+        for file in &files {
+            let name = stage.path(&file.file);
             let schema = parquet_schema(stages.read(&file.file.key)?).ok_or_else(|| {
                 SfError::not_supported(format!(
-                    "INFER_SCHEMA from a file that can't be read as Parquet ('{}')",
-                    file.shown
+                    "INFER_SCHEMA from a file that can't be read as Parquet ('{name}')"
                 ))
             })?;
-            let columns = schema
-                .fields()
-                .iter()
-                .map(|field| {
-                    let ty =
-                        load::parquet_type(field.data_type(), binary_as_text).ok_or_else(|| {
-                            SfError::not_supported(format!(
-                                "INFER_SCHEMA of the Parquet column '{}' of type {} ('{}')",
-                                field.name(),
-                                field.data_type(),
-                                file.shown
-                            ))
-                        })?;
-                    Ok((field.name().clone(), ty, field.is_nullable()))
-                })
-                .collect::<SfResult<Vec<_>>>()?;
-            if found.as_ref().is_some_and(|first| *first != columns) {
-                return Err(SfError::not_supported(
-                    "INFER_SCHEMA over files whose columns differ",
-                ));
+            for (order, field) in schema.fields().iter().enumerate() {
+                let ty =
+                    load::parquet_type(field.data_type(), binary_as_text).ok_or_else(|| {
+                        SfError::not_supported(format!(
+                            "INFER_SCHEMA of the Parquet column '{}' of type {} ('{name}')",
+                            field.name(),
+                            field.data_type(),
+                        ))
+                    })?;
+                match found.iter_mut().find(|c| c.name == *field.name()) {
+                    Some(column) if column.ty != ty => {
+                        return Err(SfError::not_supported(format!(
+                            "INFER_SCHEMA over files whose column '{}' has the types {} and {ty}",
+                            column.name, column.ty
+                        )));
+                    }
+                    Some(column) => {
+                        column.nullable |= field.is_nullable();
+                        column.files.push(name);
+                    }
+                    None => found.push(Inferred {
+                        name: field.name().clone(),
+                        ty,
+                        nullable: field.is_nullable(),
+                        files: vec![name],
+                        order,
+                    }),
+                }
             }
-            found = Some(columns);
-            files.push(file.shown);
         }
-        let files = files.join(", ");
         let rows = found
-            .unwrap_or_default()
             .into_iter()
-            .enumerate()
-            .map(|(order, (name, ty, nullable))| {
-                let quoted = name.replace('"', "\"\"");
+            .map(|c| {
                 vec![
-                    text(name),
-                    text(ty.clone()),
-                    Value::Boolean(nullable),
-                    text(format!("$1:\"{quoted}\"::{ty}")),
-                    text(files.clone()),
-                    number(u64::try_from(order).unwrap_or(u64::MAX)),
+                    text(c.name.clone()),
+                    text(c.ty.clone()),
+                    // A column that some file lacks can be NULL (recorded).
+                    Value::Boolean(c.nullable || c.files.len() < files.len()),
+                    // As recorded, the name is not quoted, whatever is in it.
+                    text(format!("$1:{}::{}", c.name, c.ty)),
+                    text(c.files.join(", ")),
+                    number(u64::try_from(c.order).unwrap_or(u64::MAX)),
                 ]
             })
             .collect();
@@ -1077,38 +1412,22 @@ impl CatalogExec<'_> {
         let pattern = options.pattern.as_deref();
         let mut selected = match options.files {
             None => select(stages, stage, &copy.location.path, pattern)?,
-            Some(_) if pattern.is_some() => {
-                return Err(SfError::not_supported("COPY with FILES and PATTERN"));
-            }
+            // With FILES, a PATTERN is ignored (recorded).
             Some(names) => {
-                let prefix = clean_path(&copy.location.path)?;
-                let dir = if prefix.is_empty() {
-                    String::new()
-                } else {
-                    format!("{prefix}/")
-                };
                 let mut found = Vec::new();
                 for name in names {
-                    let name = clean_path(name)?;
                     if name.is_empty() {
                         return Err(invalid("FILES", "an empty file name"));
                     }
-                    let path = format!("{dir}{name}");
+                    // The name is put right behind the location, which gives
+                    // no `/` of its own (recorded).
+                    let path = format!("{}{name}", copy.location.path);
+                    let path = clean_path(&path)?;
                     let shown = format!("{}{path}", stage.shown);
-                    let file =
-                        stages
-                            .head(&format!("{}/{path}", stage.root))?
-                            .ok_or_else(|| {
-                                SfError::new(
-                                    "091016",
-                                    "22000",
-                                    format!("Remote file '{shown}' was not found."),
-                                )
-                            })?;
-                    // A file that is named twice is loaded once.
-                    if !found.iter().any(|f: &Selected| f.file.key == file.key) {
-                        found.push(Selected { file, shown });
-                    }
+                    let file = stages
+                        .head(&format!("{}/{path}", stage.root))?
+                        .ok_or_else(|| remote_file_not_found(&shown))?;
+                    found.push(Selected { file, shown });
                 }
                 found
             }
@@ -1116,16 +1435,22 @@ impl CatalogExec<'_> {
         if !options.force {
             let loaded = self.store.loads(table)?;
             selected.retain(|s| {
-                !loaded
-                    .iter()
-                    .any(|l| l.file == s.file.key && l.md5 == s.file.md5)
+                let (name, version) = stage.loaded_as(&s.file);
+                !loaded.iter().any(|l| l.file == name && l.md5 == version)
             });
         }
         Ok(selected)
     }
 
     fn copy(&mut self, copy: &CopyInto, user: &str, stages: &StageStore) -> SfResult<Output> {
-        let (table, [d, s, t]) = self.staged_table(&copy.table, "COPY INTO")?;
+        let (d, s, t) = self.resolve_table(&copy.table, "COPY INTO")?;
+        let table = self.store.table(&d, &s, &t)?.ok_or_else(|| {
+            SfError::new(
+                "001757",
+                "42601",
+                format!("SQL compilation error:\nTable '{d}.{s}.{t}' does not exist"),
+            )
+        })?;
         let stage = self.stage(&copy.location, user, "COPY INTO")?;
         let options = CopyOptions::read(&copy.options)?;
         let has_copy_options = |o: &CatalogObject| o.properties.contains_key("COPY_OPTIONS");
@@ -1140,19 +1465,7 @@ impl CatalogExec<'_> {
         } else {
             copy.columns.iter().map(String::as_str).collect()
         };
-        let typed = columns
-            .iter()
-            .map(|name| {
-                let column = table.columns.iter().find(|c| c.name == *name);
-                column.map(|c| (*name, c.ty)).ok_or_else(|| {
-                    SfError::new(
-                        "000904",
-                        "42000",
-                        format!("SQL compilation error: error line 0 at position 0\ninvalid identifier '{name}'"),
-                    )
-                })
-            })
-            .collect::<SfResult<Vec<_>>>()?;
+        let typed = typed_columns(&table, &columns)?;
         let plan = plan(copy, &options, &format, &typed)?;
         let selected = self.copy_files(copy, &options, &stage, (&d, &s, &t), stages)?;
         if selected.is_empty() {
@@ -1161,48 +1474,74 @@ impl CatalogExec<'_> {
 
         // Every file is read before anything is written: with ON_ERROR =
         // ABORT_STATEMENT one bad record means that nothing is loaded.
-        let mut cells: Vec<Vec<Option<String>>> = vec![Vec::new(); columns.len()];
-        let mut counts = Vec::with_capacity(selected.len());
-        for file in &selected {
+        let mut into = Loading {
+            table: &table,
+            columns: &columns,
+            cells: vec![Vec::new(); columns.len()],
+            origins: Vec::new(),
+        };
+        let mut done: Vec<(Selected, FileLoad)> = Vec::with_capacity(selected.len());
+        for file in selected {
+            if done
+                .iter()
+                .any(|(before, _)| before.file.key == file.file.key)
+            {
+                done.push((file, FileLoad::Repeated));
+                continue;
+            }
             let bytes = stages.read(&file.file.key)?;
-            counts.push(match &format {
-                FileFormat::Csv(csv) => csv_rows(&file.shown, bytes, csv, &plan, &mut cells)?,
-                FileFormat::Parquet { binary_as_text } => parquet_rows(
-                    &file.shown,
-                    bytes,
-                    *binary_as_text,
-                    &plan,
-                    &columns,
-                    &mut cells,
-                )?,
-            });
+            let load = match &format {
+                FileFormat::Csv(csv) => {
+                    csv_rows(stage.path(&file.file), bytes, csv, &plan, &mut into)?
+                }
+                FileFormat::Parquet { binary_as_text } => {
+                    let cells = &mut into.cells;
+                    let rows =
+                        parquet_rows(&file.shown, bytes, *binary_as_text, &plan, &columns, cells)?;
+                    FileLoad::Loaded {
+                        parsed: rows,
+                        loaded: rows,
+                    }
+                }
+            };
+            done.push((file, load));
         }
 
-        if counts.iter().any(|rows| *rows > 0) {
-            self.insert_text(&[&d, &s, &t], &columns, cells)?;
+        let binds: BTreeMap<usize, Bind> = std::mem::take(&mut into.cells)
+            .into_iter()
+            .enumerate()
+            .map(|(i, values)| (i + 1, Bind::array("TEXT", values)))
+            .collect();
+        let rows = binds
+            .values()
+            .filter_map(|b| b.array.as_ref())
+            .map(Vec::len);
+        if rows.max().unwrap_or(0) > 0 {
+            self.insert_text(&[&d, &s, &t], &columns, &binds)
+                .map_err(|e| into.located(&binds, e))?;
         }
-        self.store.record_loads(
-            (&d, &s, &t),
-            selected
-                .iter()
-                .zip(&counts)
-                .map(|(s, rows)| LoadedFile {
-                    file: s.file.key.clone(),
-                    md5: s.file.md5.clone(),
-                    rows: *rows,
+        let loaded = done.iter().filter_map(|(file, load)| match load {
+            FileLoad::Loaded { loaded, .. } => {
+                let (name, version) = stage.loaded_as(&file.file);
+                Some(LoadedFile {
+                    file: name,
+                    md5: version,
+                    rows: *loaded,
                     loaded_on: self.now,
                 })
-                .collect(),
-        )?;
+            }
+            FileLoad::Repeated => None,
+        });
+        self.store.record_loads((&d, &s, &t), loaded.collect())?;
         if options.purge {
-            for s in &selected {
-                stages.remove(&s.file.key)?;
+            for (file, _) in &done {
+                stages.remove(&file.file.key)?;
             }
         }
-        Ok(copy_output(selected, counts))
+        Ok(copy_output(done))
     }
 
-    /// Inserts rows of text, given by column, into `columns` of a table: the
+    /// Inserts rows of text, given by column as array binds, into `columns` of a table: the
     /// bulk `INSERT` a driver sends with array binds of type `TEXT`. So a
     /// field becomes a value by the cast that an inserted string gets, and a
     /// column that is not named gets its default.
@@ -1210,7 +1549,7 @@ impl CatalogExec<'_> {
         &mut self,
         table: &[&str; 3],
         columns: &[&str],
-        cells: Vec<Vec<Option<String>>>,
+        binds: &BTreeMap<usize, Bind>,
     ) -> SfResult<()> {
         let quoted = |name: &str| format!("\"{}\"", name.replace('"', "\"\""));
         let sql = format!(
@@ -1231,15 +1570,10 @@ impl CatalogExec<'_> {
         else {
             return Err(SfError::internal("COPY did not compile to an INSERT"));
         };
-        let binds: BTreeMap<usize, Bind> = cells
-            .into_iter()
-            .enumerate()
-            .map(|(i, values)| (i + 1, Bind::array("TEXT", values)))
-            .collect();
         let insert = CatalogExec {
             store: self.store,
             engine: self.engine,
-            binds: &binds,
+            binds,
             context: &mut *self.context,
             session_parameters: self.session_parameters,
             variables: self.variables,
@@ -1251,6 +1585,7 @@ impl CatalogExec<'_> {
                 drop(self.turn.take());
                 std::cell::Cell::new(None)
             },
+            held: std::cell::RefCell::default(),
         };
         insert.run_insert(&table, &columns, source).map(drop)
     }
@@ -1430,7 +1765,16 @@ pub(crate) fn run(
             rows: Vec::new(),
             ..Output::status(String::new())
         },
-        (other, Mode::Execute) => exec.run(other)?,
+        (other, Mode::Execute) => match exec.renamed_stage(&other, user) {
+            None => exec.run(other)?,
+            // The files go with the stage, or with the table whose stage it is.
+            Some((before, new)) => {
+                let out = exec.run(other)?;
+                let after = exec.stage(&new, user, "ALTER")?;
+                stages.rename(&before.root, &after.root)?;
+                out
+            }
+        },
         (other, Mode::Describe) => exec.describe(other)?,
     };
     Ok((output, None))
@@ -1779,15 +2123,13 @@ mod tests {
         assert_eq!(f.error("REMOVE @nope").code, "002003");
         assert_eq!(f.error("REMOVE @s FORCE = TRUE").code, "SNOWMOCK-0001");
 
-        // A removed file that is staged again is loaded again only if it changed.
+        // A removed file that is staged again is a new file, whatever is in it.
         f.put("PUT file:///a.csv @s", "a.csv", "1,a\n");
         f.run("COPY INTO t FROM @s");
         f.run("REMOVE @s");
+        f.clock.advance_micros(1);
         f.put("PUT file:///a.csv @s", "a.csv", "1,a\n");
-        assert_eq!(
-            f.texts("COPY INTO t FROM @s"),
-            [["Copy executed with 0 files processed."]]
-        );
+        assert_eq!(f.texts("COPY INTO t FROM @s")[0][1], "LOADED");
     }
 
     #[test]
@@ -1843,8 +2185,24 @@ mod tests {
             ["s/a.csv", "s/dir/b.csv"]
         );
         assert_eq!(names("LIST @s PATTERN = 'csv'"), Vec::<String>::new());
-        assert_eq!(names("LIST @s/dir/ PATTERN = 'b[.]csv'"), ["s/dir/b.csv"]);
-        assert_eq!(f.error("LIST @s PATTERN = '('").code, "100048");
+        // Recorded on Snowflake: a pattern has to match the whole path of the
+        // file, which for a named stage begins with `stages/<id>/`.
+        let none = Vec::<String>::new();
+        assert_eq!(names("LIST @s/dir/ PATTERN = 'b[.]csv'"), none);
+        assert_eq!(names("LIST @s PATTERN = 'dir/b[.]csv'"), none);
+        assert_eq!(names("LIST @s PATTERN = 's/dir/b[.]csv'"), none);
+        let whole = "LIST @s PATTERN = '[^/]*/[^/]*/dir/b[.]csv'";
+        assert_eq!(names(whole), ["s/dir/b.csv"]);
+        assert_eq!(names("LIST @s PATTERN = 'stages/.*'").len(), 3);
+        let bad = f.error("LIST @s PATTERN = '('");
+        assert_eq!(
+            (
+                bad.code.as_str(),
+                bad.sqlstate.as_str(),
+                bad.message.as_str()
+            ),
+            ("002042", "42601", "Invalid regular expression pattern '('.")
+        );
         assert_eq!(f.error("LIST @nope").code, "002003");
 
         // A user's and a table's stage list paths without a stage name.
@@ -1936,6 +2294,152 @@ mod tests {
         );
     }
 
+    /// Recorded on Snowflake 10.44 on 2026-12-25.
+    #[test]
+    fn files_go_with_a_renamed_stage_or_table() {
+        let f = Fixture::new();
+        f.put("PUT file:///a.csv @s/in", "a.csv", "1,a\n");
+        f.run("COPY INTO t FROM @s");
+        f.run("ALTER STAGE s RENAME TO s2");
+        assert_eq!(f.texts("LIST @s2")[0][0], "s2/in/a.csv");
+        assert_eq!(f.error("LIST @s").code, "002003");
+        // The table still knows the file.
+        let nothing = [["Copy executed with 0 files processed."]];
+        assert_eq!(f.texts("COPY INTO t FROM @s2"), nothing);
+
+        f.put("PUT file:///x.csv @%t", "x.csv", "2,x\n");
+        f.run("ALTER TABLE t RENAME TO t9");
+        assert_eq!(f.texts("LIST @%t9")[0][0], "x.csv");
+        // So does the renamed table.
+        assert_eq!(f.texts("COPY INTO t9 FROM @s2"), nothing);
+        assert_eq!(f.texts("COPY INTO t9 FROM @%t9")[0][1], "LOADED");
+    }
+
+    #[test]
+    fn renames_across_schemas_and_to_the_same_name() {
+        let f = Fixture::new();
+        f.run("create schema other");
+        f.run("create stage db.other.s");
+        f.run("use schema db.public");
+        f.put("PUT file:///a.csv @db.other.s", "a.csv", "1,a\n");
+        f.put("PUT file:///keep.csv @s", "keep.csv", "9,k\n");
+        // An unqualified new name stays in the stage's own schema.
+        f.run("ALTER STAGE db.other.s RENAME TO s2");
+        assert_eq!(f.texts("LIST @db.other.s2")[0][0], "s2/a.csv");
+        // Its own name is taken (recorded), and nothing is lost.
+        for sql in [
+            "ALTER STAGE s RENAME TO s",
+            "ALTER TABLE t RENAME TO db.public.t",
+        ] {
+            let e = f.error(sql);
+            assert_eq!(
+                (e.code.as_str(), e.sqlstate.as_str()),
+                ("002002", "42710"),
+                "{sql}"
+            );
+        }
+        assert_eq!(f.texts("LIST @s")[0][0], "s/keep.csv");
+        // One statement renames once and does nothing else (recorded).
+        for sql in [
+            "ALTER TABLE t RENAME TO x, RENAME TO t",
+            "ALTER TABLE t RENAME TO x, ADD COLUMN z number",
+        ] {
+            let e = f.error(sql);
+            assert_eq!(
+                (e.code.as_str(), e.sqlstate.as_str()),
+                ("001003", "42000"),
+                "{sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn errors_after_a_field_of_several_lines_name_its_own_line() {
+        let f = Fixture::new();
+        f.run("create table w (a number, b varchar, c number, ok boolean)");
+        let quoted = "FILE_FORMAT = (FIELD_OPTIONALLY_ENCLOSED_BY = '\"')";
+        f.put("PUT file:///f.csv @s", "f.csv", "2,\"a\nb\",x,true\n");
+        let e = f.error(&format!("COPY INTO w FROM @s {quoted}"));
+        assert!(
+            e.message
+                .contains("line 2, character 4\n  Row 1 starts at line 1, column \"W\"[\"C\":3]"),
+            "{}",
+            e.message
+        );
+        // The value `2` is a fine number and no boolean.
+        f.put(
+            "PUT file:///f.csv @s OVERWRITE = TRUE",
+            "f.csv",
+            "2,a,3,2\n",
+        );
+        let e = f.error("COPY INTO w FROM @s");
+        assert!(
+            e.message.contains("column \"W\"[\"OK\":4]"),
+            "{}",
+            e.message
+        );
+        // The TIME fails, not the DATE with the same text.
+        f.run("create table dt (d date, t time)");
+        let content = "2026-12-25,2026-12-25\n";
+        f.put("PUT file:///f.csv @s OVERWRITE = TRUE", "f.csv", content);
+        let e = f.error("COPY INTO dt FROM @s");
+        assert!(
+            e.message.contains("column \"DT\"[\"T\":2]"),
+            "{}",
+            e.message
+        );
+    }
+
+    /// Recorded on Snowflake 10.44 on 2026-12-25: the column is the field, and
+    /// the last field is the highest that the transformation names.
+    #[test]
+    fn enclosure_errors_in_a_transformation_name_the_field() {
+        let f = Fixture::new();
+        for (content, copy, code, place) in [
+            (
+                "1,\"a\nb\"x",
+                "t",
+                "100066",
+                "line 2, character 3\n  Row 1 starts at line 1, column \"T\"[\"NAME\":2]",
+            ),
+            (
+                "\"1\"x,5",
+                "t (id) SELECT $2",
+                "100065",
+                "line 1, character 4\n  Row 1, column \"T\"[\"$1\":1]",
+            ),
+            (
+                "5,\"1\"x",
+                "t (id) SELECT $1",
+                "100065",
+                "line 1, character 6\n  Row 1, column \"T\"[2]",
+            ),
+            (
+                "5,\"1\"x",
+                "t (id) SELECT $2",
+                "100066",
+                "line 1, character 6\n  Row 1, column \"T\"[\"$2\":2]",
+            ),
+            (
+                "5,6,\"1\"x,7",
+                "t (id, name) SELECT $3, $1",
+                "100066",
+                "line 1, character 8\n  Row 1, column \"T\"[\"$3\":3]",
+            ),
+        ] {
+            f.put("PUT file:///f.csv @s OVERWRITE = TRUE", "f.csv", content);
+            let from = match copy.split_once(" SELECT ") {
+                Some((target, items)) => format!("{target} FROM (SELECT {items} FROM @s)"),
+                None => format!("{copy} FROM @s"),
+            };
+            let e = f.error(&format!(
+                "COPY INTO {from} FILE_FORMAT = (FIELD_OPTIONALLY_ENCLOSED_BY = '\"')"
+            ));
+            assert_eq!(e.code, code, "{copy}: {}", e.message);
+            assert!(e.message.contains(place), "{copy}: {}", e.message);
+        }
+    }
+
     #[test]
     fn copy_selects_files_by_path_files_and_pattern() {
         let f = Fixture::new();
@@ -1965,17 +2469,48 @@ mod tests {
             "091016"
         );
         assert_eq!(f.error("COPY INTO t FROM @s FILES = ('')").code, "001008");
+        // The rest is recorded on Snowflake. A name in FILES is put right
+        // behind the location, without a `/`.
+        let joined = f.error("COPY INTO t FROM @s/in FILES = ('a.csv') FORCE = TRUE");
+        assert!(
+            joined
+                .message
+                .starts_with("Remote file '@s/ina.csv' was not found."),
+            "{}",
+            joined.message
+        );
+        // A file that is named twice is loaded once, and reported twice.
+        let twice = f.texts("COPY INTO t FROM @s/in/ FILES = ('a.csv', 'a.csv') FORCE = TRUE");
+        assert_eq!(twice[0][..4], ["s/in/a.csv", "LOADED", "1", "1"]);
+        let skipped = [
+            "s/in/a.csv",
+            "LOAD_SKIPPED",
+            "0",
+            "0",
+            "NULL",
+            "1",
+            "File was loaded before.",
+        ];
+        assert_eq!(twice[1][..7], skipped);
+        assert_eq!(f.texts("select count(*) from t where id = 1"), [["2"]]);
+        // With FILES, a PATTERN is ignored.
         assert_eq!(
-            files("COPY INTO t FROM @s/in FILES = ('a.csv', 'a.csv') FORCE = TRUE"),
+            files("COPY INTO t FROM @s/in/ FILES = ('a.csv') PATTERN = '.*no.*' FORCE = TRUE"),
             ["s/in/a.csv"]
         );
-        assert_eq!(f.texts("select count(*) from t where id = 1"), [["2"]]);
+        let missing = f.error("COPY INTO nope FROM @s");
         assert_eq!(
-            f.error("COPY INTO t FROM @s FILES = ('a.csv') PATTERN = '.*'")
-                .code,
-            "SNOWMOCK-0001"
+            (
+                missing.code.as_str(),
+                missing.sqlstate.as_str(),
+                missing.message.as_str()
+            ),
+            (
+                "001757",
+                "42601",
+                "SQL compilation error:\nTable 'DB.PUBLIC.NOPE' does not exist"
+            )
         );
-        assert_eq!(f.error("COPY INTO nope FROM @s").code, "002003");
         assert_eq!(f.error("COPY INTO t FROM @nope").code, "002003");
     }
 
@@ -2047,14 +2582,7 @@ mod tests {
         f.put("PUT file:///a.csv @s", "a.csv", "1,a\n");
         f.put("PUT file:///b.csv @s", "b.csv", "2,b\n3\n");
         let e = f.error("COPY INTO t FROM @s");
-        assert_eq!((e.code.as_str(), e.sqlstate.as_str()), ("100080", "22000"));
-        assert!(
-            e.message.starts_with(
-                "Number of columns in file (1) does not match that of the corresponding table (2)"
-            ) && e.message.ends_with("File 's/b.csv', line 2, character 1"),
-            "{}",
-            e.message
-        );
+        assert_eq!((e.code.as_str(), e.sqlstate.as_str()), ("100068", "22000"));
         assert_eq!(f.texts("select count(*) from t"), [["0"]]);
         // A value that doesn't convert fails as it does in an INSERT.
         f.put("PUT file:///b.csv @s overwrite = true", "b.csv", "x,b\n");
@@ -2064,6 +2592,208 @@ mod tests {
         f.put("PUT file:///b.csv @s overwrite = true", "b.csv", "2,b\n");
         assert_eq!(f.texts("COPY INTO t FROM @s").len(), 2);
         assert_eq!(f.texts("select count(*) from t"), [["2"]]);
+    }
+
+    /// What Snowflake 10.44 answered on 2026-12-25 for these files, but for
+    /// the last sentence of each error, which is always the same.
+    #[test]
+    fn copy_errors_are_the_recorded_ones() {
+        let f = Fixture::new();
+        f.run("create table t3 (id number, name varchar(5) not null)");
+        let quoted = "FILE_FORMAT = (FIELD_OPTIONALLY_ENCLOSED_BY = '\"')";
+        let cases = [
+            (
+                "t",
+                "1,a\n2\n",
+                "",
+                "100068",
+                "22000",
+                "End of record reached while expected to parse column '\"T\"[\"NAME\":2]'\n  \
+                 File 'in/f.csv', line 2, character 2\n  Row 2, column \"T\"[\"NAME\":2]",
+            ),
+            (
+                "t",
+                "1,a\n\n2,b\n",
+                "",
+                "100068",
+                "22000",
+                "End of record reached while expected to parse column '\"T\"[\"NAME\":2]'\n  \
+                 File 'in/f.csv', line 2, character 1\n  Row 2, column \"T\"[\"NAME\":2]",
+            ),
+            (
+                "t",
+                "1,a,extra\n",
+                "",
+                "100080",
+                "22000",
+                "Number of columns in file (3) does not match that of the corresponding table (2), \
+                 use file format option error_on_column_count_mismatch=false to ignore this error\n  \
+                 File 'in/f.csv', line 1, character 10\n  Row 1, column \"T\"[3]",
+            ),
+            (
+                "t",
+                "1,a,b\n2,c\n",
+                "",
+                "100080",
+                "22000",
+                "Number of columns in file (3) does not match that of the corresponding table (2), \
+                 use file format option error_on_column_count_mismatch=false to ignore this error\n  \
+                 File 'in/f.csv', line 2, character 1\n  Row 1 starts at line 1, column \"T\"[3]",
+            ),
+            (
+                "t",
+                "1,a\nx,b\n",
+                "",
+                "100038",
+                "22018",
+                "Numeric value 'x' is not recognized\n  \
+                 File 'in/f.csv', line 2, character 1\n  Row 2, column \"T\"[\"ID\":1]",
+            ),
+            (
+                "t",
+                "1,\"a\"b\n",
+                quoted,
+                "100066",
+                "22000",
+                "Found character 'b' instead of record delimiter '\\n'\n  \
+                 File 'in/f.csv', line 1, character 6\n  Row 1, column \"T\"[\"NAME\":2]",
+            ),
+            (
+                "t",
+                "1,\"open\n",
+                quoted,
+                "100014",
+                "22000",
+                "matching enclosing character '\"' not found before end of file\n  \
+                 File 'in/f.csv', line 1, character 3\n  Row 1, column \"T\"[\"NAME\":2]",
+            ),
+            (
+                "t3",
+                "1,\n",
+                "",
+                "100072",
+                "22000",
+                "NULL result in a non-nullable column\n  \
+                 File 'in/f.csv', line 1, character 1\n  Row 1, column \"T3\"[\"NAME\":2]",
+            ),
+            (
+                "t3",
+                "1,abcdef\n",
+                "",
+                "100074",
+                "54000",
+                "User character length limit (5) exceeded by string 'abcdef'\n  \
+                 File 'in/f.csv', line 1, character 3\n  Row 1, column \"T3\"[\"NAME\":2]",
+            ),
+        ];
+        for (table, content, options, code, sqlstate, message) in cases {
+            f.put("PUT file:///f.csv @s/in OVERWRITE = TRUE", "f.csv", content);
+            let e = f.error(&format!("COPY INTO {table} FROM @s/in/ {options}"));
+            assert_eq!(
+                (e.code.as_str(), e.sqlstate.as_str()),
+                (code, sqlstate),
+                "{content:?}"
+            );
+            let shown = e.message.split("\n  If you would").next().unwrap();
+            assert_eq!(shown, message, "{content:?}");
+        }
+        assert_eq!(f.texts("select count(*) from t"), [["0"]]);
+    }
+
+    #[test]
+    fn copy_errors_of_a_transformation_name_the_target_column() {
+        let f = Fixture::new();
+        f.put("PUT file:///f.csv @s/in OVERWRITE = TRUE", "f.csv", "7,g\n");
+        let e = f.error("COPY INTO t (name, id) FROM (SELECT $1, $2 FROM @s/in/)");
+        assert!(
+            e.message
+                .contains("line 1, character 3\n  Row 1, column \"T\"[\"ID\":1]"),
+            "{}",
+            e.message
+        );
+        assert_eq!(f.texts("select count(*) from t"), [["0"]]);
+    }
+
+    /// Recorded on Snowflake 10.44 on 2026-12-25.
+    #[test]
+    fn copy_loads_the_recorded_values() {
+        let f = Fixture::new();
+        f.run("create or replace stage s4 file_format = (type = csv skip_header = 1)");
+        let content = "0,hdr\n1,a\\,b\n2,a\\nb\n3,C:\\tm\n4,\\N\n5,x\\\\y\n6,q\\zq\n";
+        f.put("PUT file:///bs.csv @s4", "bs.csv", content);
+        assert_eq!(
+            f.texts("COPY INTO t FROM @s4")[0][1..4],
+            ["LOADED", "6", "6"]
+        );
+        assert_eq!(
+            f.texts("select name from t order by id"),
+            [
+                ["a,b"],
+                ["a\\nb"],
+                ["C:\\tm"],
+                ["NULL"],
+                ["x\\y"],
+                ["q\\zq"]
+            ]
+        );
+        // The statement's file format replaces the stage's: no header is skipped.
+        f.put("PUT file:///p.csv @s4/pipe", "p.csv", "h|h\n7|g\n");
+        let e = f.error("COPY INTO t FROM @s4/pipe/ FILE_FORMAT = (FIELD_DELIMITER = '|')");
+        assert!(
+            e.message.starts_with("Numeric value 'h' is not recognized"),
+            "{}",
+            e.message
+        );
+
+        f.run("create or replace table t (id number, name varchar)");
+        f.put(
+            "PUT file:///q.csv @s",
+            "q.csv",
+            "1,\"\"\n2,\"NULL\"\n3,NULL\n4,\n5,\"a\"\"b\"\n",
+        );
+        f.run("COPY INTO t FROM @s FILE_FORMAT = (FIELD_OPTIONALLY_ENCLOSED_BY = '\"' NULL_IF = ('NULL'))");
+        assert_eq!(
+            f.texts("select name from t order by id"),
+            [[""], ["NULL"], ["NULL"], ["NULL"], ["a\"b"]]
+        );
+        assert_eq!(
+            f.texts("select count(*) from t where name is null"),
+            [["3"]]
+        );
+
+        // A skipped blank line counts as parsed and not as loaded.
+        f.put("PUT file:///blank.csv @s/b", "blank.csv", "1,a\n\n2,b\n");
+        let blank = f.texts("COPY INTO t FROM @s/b FILE_FORMAT = (SKIP_BLANK_LINES = TRUE)");
+        assert_eq!(blank[0][1..4], ["LOADED", "3", "2"]);
+    }
+
+    /// The conversions Snowflake 10.44 made of these texts on 2026-12-25. It
+    /// also reads `12/25/2026`, `25-Dec-2026` and `1798178400` (#428), and
+    /// writes a timestamp as `2026-12-25 06:07:08.000` (#394).
+    #[test]
+    fn copy_converts_texts_as_recorded() {
+        let f = Fixture::new();
+        f.run("create table t5 (d date, b boolean, n number(10,2), ts timestamp_ntz)");
+        let content = "2026-12-25,true,1.5,2026-12-25 06:07:08\n\
+                       2026-12-25,1,1e3,2026-12-25T06:07:08\n\
+                       2026-12-25,yes, 7 ,2026-12-25 06:00:00\n";
+        f.put("PUT file:///t.csv @%t5/in", "t.csv", content);
+        assert_eq!(
+            f.texts("COPY INTO t5 FROM @%t5")[0][..2],
+            ["in/t.csv", "LOADED"]
+        );
+        // Without a named stage a pattern sees the path in the stage alone.
+        assert_eq!(f.texts("LIST @%t5 PATTERN = 'in/t[.]csv'").len(), 1);
+        assert_eq!(
+            f.texts(
+                "select d::varchar, b::varchar, n::varchar, ts::varchar from t5 order by ts, n"
+            ),
+            [
+                ["2026-12-25", "true", "7.00", "2026-12-25T06:00:00"],
+                ["2026-12-25", "true", "1.50", "2026-12-25T06:07:08"],
+                ["2026-12-25", "true", "1000.00", "2026-12-25T06:07:08"],
+            ]
+        );
     }
 
     #[test]
@@ -2102,7 +2832,6 @@ mod tests {
             "VALIDATION_MODE = RETURN_ERRORS",
             "MATCH_BY_COLUMN_NAME = CASE_INSENSITIVE",
             "FILE_FORMAT = (TYPE = JSON)",
-            "FILE_FORMAT = (TYPE = PARQUET)",
             "FILE_FORMAT = (COMPRESSION = BZ2)",
             "FILE_FORMAT = (FIELD_DELIMITER = '||')",
             "FILE_FORMAT = (RECORD_DELIMITER = ';')",
@@ -2203,9 +2932,10 @@ mod tests {
         f.put_bytes("PUT file:///p.parquet @s", "p.parquet", people_parquet());
         let parquet = "FILE_FORMAT = (TYPE = PARQUET)";
         // Without a way to map the file's columns, only a VARIANT could take a record.
+        let whole = f.error(&format!("COPY INTO t FROM @s {parquet}"));
         assert_eq!(
-            f.error(&format!("COPY INTO t FROM @s {parquet}")).code,
-            "SNOWMOCK-0001"
+            (whole.code.as_str(), whole.sqlstate.as_str()),
+            ("002019", "0A000")
         );
         f.run(&format!(
             "COPY INTO t FROM @s {parquet} MATCH_BY_COLUMN_NAME = CASE_INSENSITIVE"
@@ -2263,7 +2993,7 @@ mod tests {
         f.put("PUT file:///a.csv @s/other", "a.csv", "1,a\n");
         let bad =
             format!("COPY INTO t FROM @s/other {parquet} MATCH_BY_COLUMN_NAME = CASE_SENSITIVE");
-        assert_eq!(f.error(&bad).code, "SNOWMOCK-0001");
+        assert_eq!(f.error(&bad).code, "100152");
     }
 
     #[test]
@@ -2296,7 +3026,7 @@ mod tests {
                 "ORDER_ID"
             ]
         );
-        let files = "s/in/p.parquet, s/in/q.parquet";
+        let files = "in/p.parquet, in/q.parquet";
         assert_eq!(
             f.texts(&infer("@db.public.s/in/", "db.public.pq")),
             [
@@ -2304,23 +3034,16 @@ mod tests {
                     "id",
                     "NUMBER(38, 0)",
                     "Boolean(false)",
-                    "$1:\"id\"::NUMBER(38, 0)",
+                    "$1:id::NUMBER(38, 0)",
                     files,
                     "0"
                 ],
-                [
-                    "Name",
-                    "TEXT",
-                    "Boolean(true)",
-                    "$1:\"Name\"::TEXT",
-                    files,
-                    "1"
-                ],
+                ["Name", "TEXT", "Boolean(true)", "$1:Name::TEXT", files, "1"],
                 [
                     "extra",
                     "TEXT",
                     "Boolean(false)",
-                    "$1:\"extra\"::TEXT",
+                    "$1:extra::TEXT",
                     files,
                     "2"
                 ],

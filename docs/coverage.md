@@ -581,7 +581,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`INSERT`](https://docs.snowflake.com/en/sql-reference/sql/insert) | Emulated |
 | [`INSERT (multi-table)`](https://docs.snowflake.com/en/sql-reference/sql/insert-multi-table) | Not supported |
 | [`LIST`](https://docs.snowflake.com/en/sql-reference/sql/list) | Emulated |
-| [`MERGE`](https://docs.snowflake.com/en/sql-reference/sql/merge) | Not supported |
+| [`MERGE`](https://docs.snowflake.com/en/sql-reference/sql/merge) | Emulated |
 | [`PUT`](https://docs.snowflake.com/en/sql-reference/sql/put) | Emulated |
 | [`REMOVE`](https://docs.snowflake.com/en/sql-reference/sql/remove) | Emulated |
 | [`REVOKE <privilege> ... FROM SHARE`](https://docs.snowflake.com/en/sql-reference/sql/revoke-privilege-share) | Not supported |
@@ -1539,7 +1539,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`Optimize an AI function (AI_FUNCTION_OPTIMIZATION)`](https://docs.snowflake.com/en/sql-reference/functions/ai_function_optimization) | Not supported |
 | [`PARSE_DOCUMENT (SNOWFLAKE.CORTEX)`](https://docs.snowflake.com/en/sql-reference/functions/parse_document-snowflake-cortex) | Not supported |
 | [`PARSE_IP`](https://docs.snowflake.com/en/sql-reference/functions/parse_ip) | Not supported |
-| [`PARSE_JSON`](https://docs.snowflake.com/en/sql-reference/functions/parse_json) | Not supported |
+| [`PARSE_JSON`](https://docs.snowflake.com/en/sql-reference/functions/parse_json) | Emulated |
 | [`PARSE_URL`](https://docs.snowflake.com/en/sql-reference/functions/parse_url) | Not supported |
 | [`PARSE_XML`](https://docs.snowflake.com/en/sql-reference/functions/parse_xml) | Not supported |
 | [`PERCENTILE_CONT`](https://docs.snowflake.com/en/sql-reference/functions/percentile_cont) | Wrong results |
@@ -2090,7 +2090,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`TIMESTAMP_FROM_PARTS`](https://docs.snowflake.com/en/sql-reference/functions/timestamp_from_parts) | Not supported |
 | [`TIME_FROM_PARTS`](https://docs.snowflake.com/en/sql-reference/functions/time_from_parts) | Not supported |
 | [`TIME_SLICE`](https://docs.snowflake.com/en/sql-reference/functions/time_slice) | Not supported |
-| [`TO_ARRAY`](https://docs.snowflake.com/en/sql-reference/functions/to_array) | Not supported |
+| [`TO_ARRAY`](https://docs.snowflake.com/en/sql-reference/functions/to_array) | Emulated |
 | [`TO_BINARY`](https://docs.snowflake.com/en/sql-reference/functions/to_binary) | Not supported |
 | [`TO_BOOLEAN`](https://docs.snowflake.com/en/sql-reference/functions/to_boolean) | Not supported |
 | [`TO_CHAR , TO_VARCHAR`](https://docs.snowflake.com/en/sql-reference/functions/to_char) | Wrong results |
@@ -2102,13 +2102,13 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`TO_GEOGRAPHY`](https://docs.snowflake.com/en/sql-reference/functions/to_geography) | Not supported |
 | [`TO_GEOMETRY`](https://docs.snowflake.com/en/sql-reference/functions/to_geometry) | Not supported |
 | [`TO_IPADDRESS`](https://docs.snowflake.com/en/sql-reference/functions/to_ipaddress) | Not supported |
-| [`TO_JSON`](https://docs.snowflake.com/en/sql-reference/functions/to_json) | Not supported |
-| [`TO_OBJECT`](https://docs.snowflake.com/en/sql-reference/functions/to_object) | Not supported |
+| [`TO_JSON`](https://docs.snowflake.com/en/sql-reference/functions/to_json) | Emulated |
+| [`TO_OBJECT`](https://docs.snowflake.com/en/sql-reference/functions/to_object) | Emulated |
 | [`TO_QUERY`](https://docs.snowflake.com/en/sql-reference/functions/to_query) | Not supported |
 | [`TO_TIME , TIME`](https://docs.snowflake.com/en/sql-reference/functions/to_time) | Not supported |
 | [`TO_TIMESTAMP / TO_TIMESTAMP_`](https://docs.snowflake.com/en/sql-reference/functions/to_timestamp) | Partly works |
 | [`TO_UUID`](https://docs.snowflake.com/en/sql-reference/functions/to_uuid) | Not supported |
-| [`TO_VARIANT`](https://docs.snowflake.com/en/sql-reference/functions/to_variant) | Not supported |
+| [`TO_VARIANT`](https://docs.snowflake.com/en/sql-reference/functions/to_variant) | Emulated |
 | [`TO_XML`](https://docs.snowflake.com/en/sql-reference/functions/to_xml) | Not supported |
 | [`TRANSFORM`](https://docs.snowflake.com/en/sql-reference/functions/transform) | Not supported |
 | [`TRANSLATE`](https://docs.snowflake.com/en/sql-reference/functions/translate) | Works |

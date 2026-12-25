@@ -1,0 +1,224 @@
+//! `MERGE`: like `DELETE` and `UPDATE`, the engine reads the table's current
+//! version through the statement's source query, here a join with the
+//! statement's source, and writes the next one, which replaces it in the
+//! catalog.
+
+use snowmock_catalog::{Table, model::does_not_exist};
+use snowmock_core::stack::on_stack;
+use snowmock_core::{SfError, SfResult, SfType, Value};
+use snowmock_exec::{MergeAction, stack_for};
+use snowmock_sql::{Merge, MergeClause, engine_expr, is_large, stack_size};
+
+use super::{CHANGE_ATTEMPTS, assigned_positions, insert_positions, version_read};
+use crate::Column;
+use crate::catalog_exec::{CatalogExec, Output};
+
+/// The engine's actions for a statement's clauses over `target`, and the
+/// columns of `target` whose DEFAULT the source has to compute as well: an
+/// `INSERT` gives it to the columns it leaves out. The value columns follow
+/// the table's columns and three more, in the order of the clauses; those of
+/// the defaults follow them.
+///
+/// # Errors
+/// `000904` for a column the table does not have, `002020` for an `INSERT`
+/// with another number of values than columns, `SNOWMOCK-0001` for a column
+/// named twice.
+fn actions(target: &Table, clauses: &[MergeClause]) -> SfResult<(Vec<MergeAction>, Vec<usize>)> {
+    let first = target.columns.len() + 3;
+    let values: usize = clauses
+        .iter()
+        .map(|clause| match clause {
+            MergeClause::Update(columns) => columns.len(),
+            MergeClause::Delete => 0,
+            MergeClause::Insert { given, .. } => given.iter().filter(|g| **g).count(),
+        })
+        .sum();
+    let mut next = first..;
+    let mut defaults: Vec<usize> = Vec::new();
+    let mut actions = Vec::with_capacity(clauses.len());
+    for clause in clauses {
+        actions.push(match clause {
+            MergeClause::Delete => MergeAction::Delete,
+            MergeClause::Update(columns) => MergeAction::Update(
+                assigned_positions(target, columns)?
+                    .into_iter()
+                    .zip(&mut next)
+                    .collect(),
+            ),
+            MergeClause::Insert { columns, given } => {
+                let positions = insert_positions(target, columns)?;
+                if positions.len() != given.len() {
+                    return Err(SfError::new(
+                        "002020",
+                        "21S01",
+                        format!(
+                            "SQL compilation error:\nInsert value list does not match column list expecting {} but got {}",
+                            positions.len(),
+                            given.len()
+                        ),
+                    ));
+                }
+                if let Some(n) = (0..positions.len()).find(|&n| positions[..n].contains(&positions[n])) {
+                    return Err(SfError::not_supported(format!(
+                        "MERGE ... INSERT that names column '{}' twice",
+                        target.columns[positions[n]].name
+                    )));
+                }
+                let mut pairs: Vec<(usize, usize)> = positions
+                    .iter()
+                    .zip(given)
+                    .filter(|(_, given)| **given)
+                    .map(|(position, _)| *position)
+                    .zip(&mut next)
+                    .collect();
+                // Every other column gets its DEFAULT, if it has one.
+                for (position, column) in target.columns.iter().enumerate() {
+                    if column.default.is_none() || pairs.iter().any(|(p, _)| *p == position) {
+                        continue;
+                    }
+                    let place = defaults.iter().position(|d| *d == position).unwrap_or_else(|| {
+                        defaults.push(position);
+                        defaults.len() - 1
+                    });
+                    pairs.push((position, first + values + place));
+                }
+                MergeAction::Insert(pairs)
+            }
+        });
+    }
+    Ok((actions, defaults))
+}
+
+/// The counts a `MERGE` returns: one for each kind of action its clauses name.
+fn kinds(clauses: &[MergeClause]) -> [bool; 3] {
+    [
+        clauses
+            .iter()
+            .any(|c| matches!(c, MergeClause::Insert { .. })),
+        clauses.iter().any(|c| matches!(c, MergeClause::Update(_))),
+        clauses.iter().any(|c| matches!(c, MergeClause::Delete)),
+    ]
+}
+
+fn result_columns(clauses: &[MergeClause]) -> Vec<Column> {
+    ["inserted", "updated", "deleted"]
+        .into_iter()
+        .zip(kinds(clauses))
+        .filter(|(_, named)| *named)
+        .map(|(what, _)| Column {
+            name: format!("number of rows {what}"),
+            ty: SfType::INTEGER,
+            nullable: false,
+        })
+        .collect()
+}
+
+impl CatalogExec<'_> {
+    /// A MERGE's result shape, after the checks compiling it does (the table
+    /// and the named columns exist). Nothing is written.
+    pub(crate) fn describe_merge(&self, merge: &Merge) -> SfResult<Output> {
+        let (target, _) = self.table_input(&merge.table, "MERGE")?;
+        actions(&target, &merge.clauses)?;
+        Ok(Output {
+            columns: result_columns(&merge.clauses),
+            rows: Vec::new(),
+            scan: None,
+        })
+    }
+
+    /// The source's SQL with one more column for each of `defaults`, columns
+    /// of `target` that have a DEFAULT.
+    fn with_defaults(&self, sql: String, target: &Table, defaults: &[usize]) -> SfResult<String> {
+        if defaults.is_empty() {
+            return Ok(sql);
+        }
+        let extra = defaults
+            .iter()
+            .enumerate()
+            .map(|(n, &position)| {
+                let default = target.columns[position]
+                    .default
+                    .as_deref()
+                    .unwrap_or("NULL");
+                if is_large(default) {
+                    self.take_turn();
+                }
+                // Its own stack: the statement can be shorter than the DEFAULT.
+                on_stack(stack_size(default), || engine_expr(default))?
+                    .map(|e| format!("{e} AS \"__DEFAULT_{n}\""))
+            })
+            .collect::<SfResult<Vec<_>>>()?;
+        Ok(format!(
+            "SELECT *, {} FROM ({sql}) AS \"__SOURCE\"",
+            extra.join(", ")
+        ))
+    }
+
+    /// `MERGE`. A statement that changes no row leaves the version as it is.
+    pub(crate) fn run_merge(&self, merge: &Merge) -> SfResult<Output> {
+        let bound = self.bound(&merge.source)?;
+        let error_on_nondeterministic = snowmock_catalog::parameters::effective(
+            self.session_parameters,
+            "ERROR_ON_NONDETERMINISTIC_MERGE",
+        )
+        .is_none_or(|v| !v.eq_ignore_ascii_case("false"));
+        // As for DELETE and UPDATE: when another statement changed the table
+        // while this one computed its next version, this one starts again.
+        for _ in 0..CHANGE_ATTEMPTS {
+            let (target, input) = self.table_input(&merge.table, "MERGE")?;
+            let (actions, defaults) = actions(&target, &merge.clauses)?;
+            let (sql, tables) = self.prepare(&bound, "MERGE")?;
+            let sql = self.with_defaults(sql, &target, &defaults)?;
+            let read = version_read(&tables, &input.name, "MERGE")?;
+            let planning = self.planning(stack_for(&sql, &tables));
+            let merged = self.engine.merge_as(
+                input.columns,
+                snowmock_exec::Merge {
+                    actions,
+                    error_on_nondeterministic,
+                },
+                &sql,
+                tables,
+                self.statement_time(),
+                planning,
+            )?;
+            let [d, s, t] = &input.name;
+            let counts = [merged.inserted, merged.updated, merged.deleted];
+            let replaced = merged.changed() == 0
+                || self
+                    .store
+                    .replace_partitions(
+                        (d, s, t),
+                        Some(&read),
+                        self.catalog_partitions(merged.partitions),
+                    )
+                    .map_err(|e| {
+                        if e.code == "002003" {
+                            does_not_exist("Table", t)
+                        } else {
+                            e
+                        }
+                    })?;
+            if replaced {
+                let row = counts
+                    .into_iter()
+                    .zip(kinds(&merge.clauses))
+                    .filter(|(_, named)| *named)
+                    .map(|(n, _)| Value::Number {
+                        unscaled: i128::from(n),
+                        scale: 0,
+                    })
+                    .collect();
+                return Ok(Output {
+                    columns: result_columns(&merge.clauses),
+                    rows: vec![row],
+                    scan: Some(merged.scan),
+                });
+            }
+        }
+        Err(SfError::internal(format!(
+            "MERGE: table '{}' kept changing while the statement ran",
+            merge.table
+        )))
+    }
+}

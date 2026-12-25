@@ -1,0 +1,640 @@
+//! `VARIANT`, `OBJECT` and `ARRAY` values from a statement to its result
+//! (docs/internals/semi-structured.md).
+
+#![allow(clippy::unwrap_used, clippy::panic, missing_docs)]
+
+use std::sync::Arc;
+
+use snowmock_core::{SfType, Timestamp, Value, VirtualClock};
+use snowmock_service::{Credentials, QueryOutcome, RequestedContext, Service};
+
+fn session() -> (Service, String) {
+    let svc = Service::new(Arc::new(VirtualClock::starting_at(Timestamp::from_micros(
+        0,
+    ))));
+    let login = |svc: &Service| {
+        svc.login(
+            &Credentials {
+                account: Some("acme".into()),
+                user: Some("alice".into()),
+            },
+            &RequestedContext {
+                database: Some("db".into()),
+                schema: Some("public".into()),
+                ..RequestedContext::default()
+            },
+        )
+        .unwrap()
+        .session_token
+    };
+    let token = login(&svc);
+    svc.execute(&token, "create database db").unwrap();
+    let token = login(&svc);
+    (svc, token)
+}
+
+fn run(svc: &Service, token: &str, sql: &str) -> QueryOutcome {
+    svc.execute(token, sql)
+        .unwrap_or_else(|e| panic!("{sql}: {}", e.error))
+}
+
+/// The first row of `sql`, each value as text (`None`: NULL).
+fn row(svc: &Service, token: &str, sql: &str) -> Vec<Option<String>> {
+    cells(&run(svc, token, sql).rows[0])
+}
+
+fn cells(row: &[Value]) -> Vec<Option<String>> {
+    row.iter()
+        .map(|v| match v {
+            Value::Null => None,
+            Value::Text(t) => Some(t.clone()),
+            Value::Boolean(b) => Some(b.to_string()),
+            Value::Number { unscaled, scale } => Some(format!("{unscaled}e-{scale}")),
+            Value::Float(f) => Some(f.to_string()),
+            other => Some(format!("{other:?}")),
+        })
+        .collect()
+}
+
+fn some(texts: &[&str]) -> Vec<Option<String>> {
+    texts.iter().map(|t| Some((*t).to_string())).collect()
+}
+
+fn code(svc: &Service, token: &str, sql: &str) -> String {
+    match svc.execute(token, sql) {
+        Ok(out) => panic!("{sql}: ran, {:?}", out.rows),
+        Err(e) => e.error.code,
+    }
+}
+
+#[test]
+fn parse_json_gives_a_variant_in_snowflake_s_text() {
+    let (svc, t) = session();
+    let out = run(
+        &svc,
+        &t,
+        r#"select parse_json('{"b": [1, "x", null], "a": 1.50}') as v, parse_json('1.912e2'), parse_json(' "s" '), parse_json('null'), parse_json(''), parse_json(null)"#,
+    );
+    assert!(out.columns.iter().all(|c| c.ty == SfType::Variant));
+    assert_eq!(out.columns[0].name, "V");
+    assert_eq!(
+        cells(&out.rows[0]),
+        [
+            Some("{\n  \"a\": 1.5,\n  \"b\": [\n    1,\n    \"x\",\n    null\n  ]\n}".into()),
+            Some("1.912000000000000e+02".into()),
+            Some("\"s\"".into()),
+            Some("null".into()),
+            None,
+            None,
+        ]
+    );
+    // JSON null is a value; SQL NULL is not.
+    assert_eq!(
+        row(
+            &svc,
+            &t,
+            "select parse_json('null') is null, parse_json('') is null"
+        ),
+        some(&["false", "true"])
+    );
+}
+
+#[test]
+fn parse_json_fails_on_text_that_is_not_json() {
+    let (svc, t) = session();
+    for sql in [
+        "select parse_json('{a: 1}')",
+        "select parse_json('[1, 2')",
+        "select parse_json('nonsense')",
+        r#"select parse_json('{"a": 1, "a": 2}')"#,
+        r#"select parse_json('{"a": 1, "a": 2}', 's')"#,
+    ] {
+        assert_eq!(code(&svc, &t, sql), "100069", "{sql}");
+    }
+    assert_eq!(
+        row(
+            &svc,
+            &t,
+            r#"select to_json(parse_json('{"a": 1, "a": 2}', 'd'))"#
+        ),
+        some(&[r#"{"a":2}"#])
+    );
+    assert_eq!(code(&svc, &t, "select parse_json()"), "000938");
+    assert_eq!(code(&svc, &t, "select parse_json('1', 'd', 3)"), "000939");
+    // Not settled by the documentation: refused.
+    assert_eq!(code(&svc, &t, "select parse_json(1)"), "SNOWMOCK-0001");
+    assert_eq!(
+        code(&svc, &t, "select parse_json('1', 'x')"),
+        "SNOWMOCK-0001"
+    );
+}
+
+#[test]
+fn to_json_and_casts_to_variant() {
+    let (svc, t) = session();
+    let out = run(
+        &svc,
+        &t,
+        r#"select to_json(parse_json('{"b":1,"a":2}')), to_json(null), to_json(parse_json('null')), to_json(parse_json('"s"'))"#,
+    );
+    assert!(matches!(out.columns[0].ty, SfType::Varchar { .. }));
+    assert_eq!(
+        cells(&out.rows[0]),
+        [
+            Some(r#"{"a":2,"b":1}"#.into()),
+            None,
+            Some("null".into()),
+            Some("\"s\"".into())
+        ]
+    );
+    let out = run(
+        &svc,
+        &t,
+        "select 'Sample'::variant, to_variant(1.50), 2::variant, true::variant, 1.5::float::variant, to_variant(null), '{\"a\":1}'::variant, cast(7 as variant)",
+    );
+    assert!(out.columns.iter().all(|c| c.ty == SfType::Variant));
+    assert_eq!(
+        cells(&out.rows[0]),
+        [
+            Some("\"Sample\"".into()),
+            Some("1.5".into()),
+            Some("2".into()),
+            Some("true".into()),
+            Some("1.500000000000000e+00".into()),
+            None,
+            // A string stays a string: it is not parsed.
+            Some("\"{\\\"a\\\":1}\"".into()),
+            Some("7".into()),
+        ]
+    );
+    for sql in [
+        "select to_variant(current_date)",
+        "select to_variant('12:00'::time)",
+        "select 'nan'::float::variant",
+        "select try_cast('1' as variant)",
+        "select to_json('x')",
+    ] {
+        assert_eq!(code(&svc, &t, sql), "SNOWMOCK-0001", "{sql}");
+    }
+}
+
+#[test]
+fn object_and_array_casts() {
+    let (svc, t) = session();
+    let out = run(
+        &svc,
+        &t,
+        r#"select parse_json('{"a":1}')::object, parse_json('[1,2]')::array, parse_json('null')::object, parse_json('null')::array, 1::array, 'x'::array, parse_json('{"a":1}')::array, to_array(parse_json('[]')), to_object(parse_json('{}'))"#,
+    );
+    let types: Vec<SfType> = out.columns.iter().map(|c| c.ty).collect();
+    assert_eq!(
+        types,
+        [
+            SfType::Object,
+            SfType::Array,
+            SfType::Object,
+            SfType::Array,
+            SfType::Array,
+            SfType::Array,
+            SfType::Array,
+            SfType::Array,
+            SfType::Object
+        ]
+    );
+    assert_eq!(
+        cells(&out.rows[0]),
+        [
+            Some("{\n  \"a\": 1\n}".into()),
+            Some("[\n  1,\n  2\n]".into()),
+            None,
+            None,
+            Some("[\n  1\n]".into()),
+            Some("[\n  \"x\"\n]".into()),
+            Some("[\n  {\n    \"a\": 1\n  }\n]".into()),
+            Some("[]".into()),
+            Some("{}".into()),
+        ]
+    );
+    assert_eq!(code(&svc, &t, "select parse_json('[1]')::object"), "100071");
+    assert_eq!(code(&svc, &t, "select 'x'::object"), "SNOWMOCK-0001");
+    assert_eq!(code(&svc, &t, "select 1::object"), "SNOWMOCK-0001");
+}
+
+#[test]
+#[allow(clippy::too_many_lines)] // a list of statements
+fn a_variant_casts_to_the_scalar_types() {
+    let (svc, t) = session();
+    run(&svc, &t, "create table j (id int, v variant)");
+    run(
+        &svc,
+        &t,
+        r#"insert into j select 1, parse_json('{"s": "Ada", "n": 1.5, "i": "12", "t": true, "d": "2024-02-29", "ts": "2024-02-29 01:02:03", "nil": null, "f": 2.5e0, "o": {"k": [1]}}')"#,
+    );
+    run(&svc, &t, "insert into j select 2, null");
+    // Path access comes later, so each value is its own VARIANT here.
+    let out = run(
+        &svc,
+        &t,
+        r#"select parse_json('"Ada"')::varchar, parse_json('1.5')::varchar, parse_json('true')::varchar, parse_json('null')::varchar, parse_json('{"k": [1, "x"]}')::varchar, parse_json('[1]')::string, parse_json('"abc"')::varchar(3)"#,
+    );
+    assert!(matches!(out.columns[0].ty, SfType::Varchar { .. }));
+    assert_eq!(
+        cells(&out.rows[0]),
+        [
+            Some("Ada".into()),
+            Some("1.5".into()),
+            Some("true".into()),
+            None,
+            Some(r#"{"k":[1,"x"]}"#.into()),
+            Some("[1]".into()),
+            Some("abc".into()),
+        ]
+    );
+    let out = run(
+        &svc,
+        &t,
+        r#"select parse_json('1.5')::int, parse_json('"12"')::int, parse_json('1.5')::number(5,2), parse_json('2.5e0')::number(5,1), parse_json('null')::int, parse_json('1.5')::float, parse_json('2.5e0')::float, parse_json('"1e2"')::float"#,
+    );
+    assert_eq!(out.columns[0].ty, SfType::INTEGER);
+    assert_eq!(
+        out.columns[2].ty,
+        SfType::Number {
+            precision: 5,
+            scale: 2
+        }
+    );
+    assert_eq!(out.columns[5].ty, SfType::Float);
+    assert_eq!(
+        cells(&out.rows[0]),
+        [
+            Some("2e-0".into()),
+            Some("12e-0".into()),
+            Some("150e-2".into()),
+            Some("25e-1".into()),
+            None,
+            Some("1.5".into()),
+            Some("2.5".into()),
+            Some("100".into()),
+        ]
+    );
+    let out = run(
+        &svc,
+        &t,
+        r#"select parse_json('true')::boolean, parse_json('"false"')::boolean, parse_json('0')::boolean, parse_json('2')::boolean, parse_json('null')::boolean, parse_json('"2024-02-29"')::date, parse_json('"2024-02-29 01:02:03"')::timestamp, parse_json('"01:02:03"')::time"#,
+    );
+    assert_eq!(out.columns[0].ty, SfType::Boolean);
+    assert_eq!(out.columns[5].ty, SfType::Date);
+    assert_eq!(out.columns[6].ty, SfType::TimestampNtz { scale: 9 });
+    assert_eq!(
+        cells(&out.rows[0])[..5],
+        [
+            Some("true".into()),
+            Some("false".into()),
+            Some("false".into()),
+            Some("true".into()),
+            None
+        ]
+    );
+    assert_eq!(out.rows[0][5], Value::Date(19782));
+    assert_eq!(out.rows[0][7], Value::Time(3_723_000_000_000));
+    // From a table, NULL stays NULL.
+    let out = run(
+        &svc,
+        &t,
+        "select v::varchar is null, v is null from j order by id",
+    );
+    assert_eq!(cells(&out.rows[0]), some(&["false", "false"]));
+    assert_eq!(cells(&out.rows[1]), some(&["true", "true"]));
+
+    assert_eq!(
+        code(&svc, &t, r#"select parse_json('"abc"')::varchar(2)"#),
+        "100078"
+    );
+    assert_eq!(
+        code(&svc, &t, r#"select parse_json('"abc"')::int"#),
+        "100038"
+    );
+    assert_eq!(code(&svc, &t, "select parse_json('[1]')::int"), "100071");
+    assert_eq!(
+        code(&svc, &t, r#"select parse_json('{"a":1}')::boolean"#),
+        "100071"
+    );
+    assert_eq!(code(&svc, &t, "select parse_json('true')::date"), "100071");
+    for sql in [
+        "select parse_json('true')::int",
+        "select parse_json('1')::date",
+        "select parse_json('1')::binary",
+        "select parse_json('1')::timestamp_tz",
+        "select try_cast(parse_json('1') as int)",
+        "select try_cast(parse_json('1') as varchar)",
+        "select parse_json('[1]')::array::int",
+        r#"select parse_json('{"a":1}')::object::boolean"#,
+    ] {
+        assert_eq!(code(&svc, &t, sql), "SNOWMOCK-0001", "{sql}");
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)] // a list of statements
+fn tables_hold_semi_structured_columns() {
+    let (svc, t) = session();
+    run(
+        &svc,
+        &t,
+        "create table s (id int, v variant, o object, a array)",
+    );
+    let out = run(&svc, &t, "describe table s");
+    let types: Vec<Option<String>> = out.rows.iter().map(|r| cells(r)[1].clone()).collect();
+    assert_eq!(types, some(&["NUMBER(38,0)", "VARIANT", "OBJECT", "ARRAY"]));
+
+    run(
+        &svc,
+        &t,
+        r#"insert into s select 1, parse_json('{"k": [1, 2]}'), parse_json('{"k": 1}'), parse_json('[1, "a"]')"#,
+    );
+    // What a plain value becomes in a VARIANT column: a string stays a string.
+    run(
+        &svc,
+        &t,
+        "insert into s (id, v) values (2, 'text'), (3, '{\"a\": 1}')",
+    );
+    run(&svc, &t, "insert into s (id, v) values (4, 1.50)");
+    run(&svc, &t, "insert into s (id, v) select 5, true");
+    run(
+        &svc,
+        &t,
+        "insert into s (id, v, o, a) values (6, null, null, null)",
+    );
+    run(&svc, &t, "insert into s (id, a) select 7, 'x'::array");
+    run(
+        &svc,
+        &t,
+        "insert into s (id, o, a) select 8, parse_json('null'), parse_json('null')",
+    );
+
+    let out = run(&svc, &t, "select * from s order by id");
+    let types: Vec<SfType> = out.columns.iter().map(|c| c.ty).collect();
+    assert_eq!(
+        types,
+        [
+            SfType::INTEGER,
+            SfType::Variant,
+            SfType::Object,
+            SfType::Array
+        ]
+    );
+    let got: Vec<Vec<Option<String>>> = out.rows.iter().map(|r| cells(r)[1..].to_vec()).collect();
+    assert_eq!(
+        got,
+        [
+            vec![
+                Some("{\n  \"k\": [\n    1,\n    2\n  ]\n}".into()),
+                Some("{\n  \"k\": 1\n}".into()),
+                Some("[\n  1,\n  \"a\"\n]".into()),
+            ],
+            vec![Some("\"text\"".into()), None, None],
+            vec![Some("\"{\\\"a\\\": 1}\"".into()), None, None],
+            vec![Some("1.5".into()), None, None],
+            vec![Some("true".into()), None, None],
+            vec![None, None, None],
+            vec![None, None, Some("[\n  \"x\"\n]".into())],
+            vec![None, None, None],
+        ]
+    );
+    assert_eq!(
+        row(&svc, &t, "select count(v), count(*), count(o) from s"),
+        some(&["5e-0", "8e-0", "1e-0"])
+    );
+    assert_eq!(
+        row(
+            &svc,
+            &t,
+            "select id from s where v is not null and a is not null"
+        ),
+        some(&["1e-0"])
+    );
+
+    // UPDATE and DELETE write the table again.
+    run(
+        &svc,
+        &t,
+        "update s set v = parse_json('[true]'), a = null where id = 1",
+    );
+    run(&svc, &t, "delete from s where id > 1");
+    assert_eq!(
+        row(&svc, &t, "select to_json(v), to_json(o), a from s"),
+        [Some("[true]".into()), Some(r#"{"k":1}"#.into()), None]
+    );
+
+    assert_eq!(
+        code(&svc, &t, "insert into s (o) select parse_json('[1]')"),
+        "SNOWMOCK-0001"
+    );
+    // A column takes less than a cast does: nothing is wrapped in an array.
+    for sql in [
+        "insert into s (o) select 'x'",
+        "insert into s (a) select 'x'",
+        "insert into s (a) values (1)",
+        "insert into s (a) select parse_json('{\"a\": 1}')",
+        "insert into s (o) values ('{}')",
+        "insert into s (a) select parse_json('{\"a\":1}')::object",
+        "insert into s (o) select parse_json('[1]')::array",
+        "update s set a = o",
+        "insert into s (a) select 'x' from s where false",
+        "insert into s (o) select null::varchar",
+        "update s set a = 1",
+    ] {
+        assert_eq!(code(&svc, &t, sql), "SNOWMOCK-0001", "{sql}");
+    }
+    assert_eq!(
+        code(&svc, &t, "insert into s (v) select current_date"),
+        "SNOWMOCK-0001"
+    );
+    assert_eq!(
+        code(&svc, &t, "insert into s (id) select parse_json('1')"),
+        "SNOWMOCK-0001"
+    );
+    assert_eq!(
+        code(&svc, &t, "insert into s (v) values (parse_json('1'))"),
+        "002014"
+    );
+    assert_eq!(
+        code(&svc, &t, "insert into s (v) values (to_variant(1))"),
+        "002014"
+    );
+}
+
+#[test]
+fn uses_that_are_not_emulated_fail() {
+    let (svc, t) = session();
+    run(
+        &svc,
+        &t,
+        "create table u (id int, v variant, w variant, a array, s varchar)",
+    );
+    run(
+        &svc,
+        &t,
+        "insert into u select 1, parse_json('1'), parse_json('2'), parse_json('[1]'), 'x'",
+    );
+    for sql in [
+        "select id from u order by v",
+        "select v, count(*) from u group by v",
+        "select distinct v from u",
+        "select count(distinct v) from u",
+        "select min(v) from u",
+        "select id from u where v = w",
+        "select id from u where v = 1",
+        "select id from u where v > 1",
+        "select id from u where v in (1, 2)",
+        "select id from u where v",
+        "select v + 1 from u",
+        "select v || 'x' from u",
+        "select upper(v) from u",
+        "select coalesce(v, w) from u",
+        "select x.id from u x join u y on x.v = y.v",
+        "select x.id from u x join u y using (v)",
+        "select v from u union select w from u",
+        "select v from u intersect select w from u",
+        "select v from u union all select a from u",
+        "select v from u union all select s from u",
+        "select iff(id = 1, v, a) from u",
+        "select iff(id = 1, v, s) from u",
+        "select case v when w then 1 end from u",
+        "select row_number() over (order by v) from u",
+        "select v:a from u",
+        "select v['a'] from u",
+        "select a[0] from u",
+        "select v.variant from u",
+        "select v['variant'] from u",
+        "select id from u where v in (select w from u)",
+        "with recursive r as (select v from u union select v from r) select to_json(v) from r",
+        "select named_struct('variant', '[1, 2]')",
+        "select to_json(named_struct('variant', 'x'))",
+    ] {
+        assert_eq!(code(&svc, &t, sql), "SNOWMOCK-0001", "{sql}");
+    }
+    // These don't compare or convert a value.
+    assert_eq!(
+        row(
+            &svc,
+            &t,
+            "select to_json(iff(id = 1, v, w)), to_json(case when id = 2 then v end), to_json(x.xv) from u, (select v as xv from u union all select w from u) x where to_json(x.xv) = '2'"
+        ),
+        [Some("1".into()), None, Some("2".into())]
+    );
+    assert_eq!(
+        row(&svc, &t, "select (select v from u), to_json(true::variant)"),
+        some(&["1", "true"])
+    );
+}
+
+/// The answers that docs/internals/semi-structured.md lists as not verified.
+#[test]
+fn choices_the_note_lists() {
+    let (svc, t) = session();
+    assert_eq!(
+        row(
+            &svc,
+            &t,
+            "select parse_json('1.0'), parse_json('-0'), parse_json('1e3'), parse_json('1E-3'), parse_json('123456789012345678901234567890123456789'), parse_json('-1e-400'), 3::float::variant, to_variant(1.50::number(10,2))"
+        ),
+        some(&[
+            "1",
+            "0",
+            "1.000000000000000e+03",
+            "1.000000000000000e-03",
+            "1.234567890123457e+38",
+            "-0.000000000000000e+00",
+            "3.000000000000000e+00",
+            "1.5"
+        ])
+    );
+    assert_eq!(code(&svc, &t, "select parse_json('1E400')"), "100069");
+    let e = svc
+        .execute(&t, r#"select parse_json('{"a": 1, "a": 2}')"#)
+        .unwrap_err();
+    assert_eq!(
+        e.error.message,
+        "Error parsing JSON: duplicate object attribute \"a\", pos 12"
+    );
+    assert_eq!(e.error.sqlstate, "22P02");
+    let e = svc
+        .execute(&t, "select parse_json('[1]')::int")
+        .unwrap_err();
+    assert_eq!(e.error.message, "Failed to cast variant value [1] to FIXED");
+    assert_eq!(
+        row(
+            &svc,
+            &t,
+            r#"select parse_json('"1.5"')::int, parse_json('"yes"')::boolean, parse_json('0.0e0')::boolean, parse_json('1.5e0')::varchar, parse_json('{"a":1}')::object::varchar, parse_json('[1,2]')::array::varchar, to_json(1.5::float::variant)"#
+        ),
+        some(&[
+            "2e-0",
+            "true",
+            "false",
+            "1.500000000000000e+00",
+            r#"{"a":1}"#,
+            "[1,2]",
+            "1.500000000000000e+00"
+        ])
+    );
+    for sql in [
+        "select parse_json(true)",
+        "select parse_json('1', null)",
+        "select * from values (parse_json('1'))",
+    ] {
+        assert_ne!(code(&svc, &t, sql), "", "{sql}");
+    }
+    assert_eq!(
+        code(&svc, &t, "select * from values ('x'::variant)"),
+        "002014"
+    );
+    assert_eq!(code(&svc, &t, "select parse_json('[1,,2]')"), "100069");
+    assert_eq!(code(&svc, &t, "select parse_json('01')"), "100069");
+    // A double keeps all its digits, though it prints with 16.
+    assert_eq!(
+        row(
+            &svc,
+            &t,
+            "select (0.1::float + 0.2::float)::variant::float = 0.1::float + 0.2::float, parse_json('1.7976931348623157e308'), parse_json('1.7976931348623157e308')::float = 1.7976931348623157e308::float"
+        ),
+        some(&["true", "1.797693134862316e+308", "true"])
+    );
+    // 1,000 levels are the most, also for the array that TO_ARRAY adds.
+    let deep = |levels: usize| {
+        format!("parse_json(repeat('{{\"a\":', {levels}) || '1' || repeat('}}', {levels}))")
+    };
+    run(&svc, &t, &format!("select {}", deep(1000)));
+    assert_eq!(code(&svc, &t, &format!("select {}", deep(1001))), "100069");
+    assert_eq!(
+        code(&svc, &t, &format!("select to_array({})", deep(1000))),
+        "SNOWMOCK-0001"
+    );
+    run(&svc, &t, &format!("select to_array({})", deep(999)));
+    // A DEFAULT is converted like an inserted value.
+    run(
+        &svc,
+        &t,
+        "create table d (id int, v variant default 'x', a array default 1::array)",
+    );
+    run(&svc, &t, "insert into d (id) values (1)");
+    assert_eq!(
+        row(&svc, &t, "select to_json(v), to_json(a) from d"),
+        some(&["\"x\"", "[1]"])
+    );
+    // A column added later is NULL in the rows that were there; with a DEFAULT
+    // it is refused when those rows are read.
+    run(&svc, &t, "alter table d add column w variant");
+    run(&svc, &t, "alter table d add column x variant default 'y'");
+    assert_eq!(row(&svc, &t, "select w from d"), [None]);
+    assert_eq!(code(&svc, &t, "select x from d"), "SNOWMOCK-0001");
+    let out = run(
+        &svc,
+        &t,
+        "select parse_json('1') as pj, parse_json('{}')::object as o, to_json(parse_json('1')) as tj, iff(true, parse_json('1'), null) as i",
+    );
+    let types: Vec<String> = out.columns.iter().map(|c| c.ty.to_string()).collect();
+    assert_eq!(types, ["VARIANT", "OBJECT", "VARCHAR(16777216)", "VARIANT"]);
+    assert!(out.columns.iter().all(|c| c.nullable));
+}
