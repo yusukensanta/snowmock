@@ -44,6 +44,7 @@ pub mod load;
 mod long;
 mod ltz;
 mod median;
+mod merge;
 mod missing_sorts;
 mod now;
 mod null_args;
@@ -98,6 +99,7 @@ use snowmock_core::{SfError, SfResult, SfType, Timestamp, Value};
 use snowmock_storage::{PartitionInfo, PartitionStore};
 use tokio::runtime::Handle;
 
+pub use merge::{Merge, MergeAction, Merged};
 pub use table::ScanStats;
 use table::{ScanCounter, SnowTable};
 

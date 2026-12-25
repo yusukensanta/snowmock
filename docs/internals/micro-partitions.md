@@ -53,7 +53,7 @@ Partitions are never edited, so these statements are copy-on-write: each writes 
    - `update t set a = a + 1 where b = 2` becomes `SELECT *, CASE WHEN "__SNOWMOCK_MATCHED" THEN "A" + 1 END AS "__SNOWMOCK_SET_0" FROM (SELECT *, ("B" = 2) IS TRUE AS "__SNOWMOCK_MATCHED" FROM "T") AS "T"`. The `CASE` computes a new value only for the rows that match, so `set a = 1 / b where b <> 0` never divides by zero. Every expression reads the row as it was before the statement.
    - The query is built from the statement's parsed expressions and goes through `SqlQuery` like any `SELECT`, so names, casts, subqueries, session variables and binds behave the same. In the `UPDATE` query the assignments come before the subquery with the condition, as `SET` comes before `WHERE` in the statement: `?` placeholders keep their numbers.
    - The subquery has the table's alias, or its name, so `t.a` and `x.a` (with `update t x`) work in `SET` and `WHERE`.
-   - `DELETE … USING`, `UPDATE … FROM`, `SET (a, b) = …`, Time Travel clauses, joins and several tables in `TRUNCATE` are rejected with `SNOWMOCK-0001`. `MERGE` isn't compiled at all.
+   - `DELETE … USING`, `UPDATE … FROM`, `SET (a, b) = …`, Time Travel clauses, joins and several tables in `TRUNCATE` are rejected with `SNOWMOCK-0001`. `MERGE` has its own note: [merge](merge.md).
 2. **`snowmock-service`** (`data_exec.rs`, `run_change`) loads the table and its partitions, maps the assigned columns (`000904` for one the table doesn't have), and gives the query to the engine.
    - When the engine has written the new partitions, the catalog replaces the list, but only if it is still the one the statement read. If another statement changed the table meanwhile, this one starts again (up to 16 times).
    - A statement that matches no row writes nothing and keeps the version.
@@ -67,7 +67,7 @@ Partitions are never edited, so these statements are copy-on-write: each writes 
 
 - Pruning uses min, max and NULL count only, and its numbers are in the server log rather than a query profile (see [pruning](pruning.md)). Metadata-only `COUNT(*)`/MIN/MAX and `GET_QUERY_OPERATOR_STATS` come next.
 - Partition files of dropped or replaced tables stay in the store; there's no garbage collection or Time Travel retention yet.
-- Each INSERT, UPDATE, DELETE and TRUNCATE is its own version, written immediately, also inside a transaction, which only remembers how to undo it ([transactions](transactions.md)).
+- Each INSERT, UPDATE, DELETE, MERGE and TRUNCATE is its own version, written immediately, also inside a transaction, which only remembers how to undo it ([transactions](transactions.md)).
 - `UPDATE` and `DELETE` write every row that stays into new partitions, also the rows they don't change. Snowflake replaces only the partitions that hold changed rows. The whole table is held in memory while it is written.
 - Nothing about `UPDATE`, `DELETE` and `TRUNCATE` is recorded from Snowflake yet. Best knowledge, to be compared with a real account:
   - the result columns, their types and `TRUNCATE`'s status text;
@@ -86,7 +86,7 @@ Partitions are never edited, so these statements are copy-on-write: each writes 
   - `INSERT OVERWRITE` and multi-table INSERT;
   - views;
   - `* RENAME …` over anything but one plain table, which the engine doesn't implement (#145);
-  - `MERGE`, `UPDATE … FROM`, `DELETE … USING` and `UPDATE … SET (a, b) = …`;
+  - `UPDATE … FROM`, `DELETE … USING` and `UPDATE … SET (a, b) = …`;
   - Time Travel (`AT`, `BEFORE`), `CHANGES`, `SAMPLE`/`TABLESAMPLE` and `CONNECT BY`. Snowflake reads an old version, the changes or a part of the rows; for a table without history it fails with `000707` or `000709`, and without change tracking with `091930` (recorded 2026-12-24, #354). snowmock refuses all of them, whatever the table.
 - `FOR UPDATE` fails with `000002` as on Snowflake (recorded, #354).
 - The engine's planner reads only the fields of the parsed statement that it knows, so a clause in any other field would be dropped without an error. `ignored.rs` in `snowmock-sql` refuses each such clause, in a query at any depth, the source of an `INSERT` and the query of a `SET`. Its patterns name every field of the parser's `Query`, `Select`, `Join` and of the three table factors that the engine plans (a table, a subquery, a function), so a parser update that adds a field to one of them doesn't compile until someone decides about it. Other types aren't covered: the types of an alias's columns (`t AS x (a INT)`) are still dropped.

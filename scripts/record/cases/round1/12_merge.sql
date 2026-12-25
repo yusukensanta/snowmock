@@ -207,3 +207,34 @@ MERGE INTO m10 USING m10_src s ON m10.id = s.id WHEN MATCHED THEN UPDATE SET m10
 MERGE INTO m10 t USING m10_src s ON t.id = s.id WHEN MATCHED THEN UPDATE SET t.v = s.v;
 MERGE INTO m10 USING m10_src s ON m10.id = s.id WHEN NOT MATCHED THEN INSERT (id) VALUES (COUNT(*));
 MERGE INTO m10 USING m10_src s ON 'abc' WHEN MATCHED THEN DELETE;
+MERGE INTO m10 USING m10_src s ON m10.id = s.id WHEN MATCHED THEN UPDATE SET v = RANK() OVER (ORDER BY s.id);
+
+-- case: merge.insert_scope
+-- A WHEN NOT MATCHED clause reads the source only: names that both sides
+-- have need no qualifier there (dbt writes them so). Whether a value that
+-- would fail is looked at for a source row that is matched.
+CREATE OR REPLACE TABLE m11 (id INT, v VARCHAR, n INT);
+CREATE OR REPLACE TABLE m11_src (id INT, v VARCHAR);
+INSERT INTO m11 VALUES (1, 'a', 1);
+INSERT INTO m11_src VALUES (1, 'not a number'), (2, '22');
+MERGE INTO m11 USING m11_src s ON m11.id = s.id WHEN NOT MATCHED AND id = 2 THEN INSERT (id, v) VALUES (id, v);
+SELECT * FROM m11 ORDER BY id;
+MERGE INTO m11 USING m11_src s ON m11.id = s.id + 10 WHEN NOT MATCHED THEN INSERT (id, v) VALUES ("ID" + 10, "V");
+SELECT * FROM m11 ORDER BY id;
+MERGE INTO m11 USING m11_src s ON m11.id = s.id WHEN NOT MATCHED THEN INSERT (id, n) VALUES (s.id, s.v::INT);
+MERGE INTO m11 USING m11_src s ON m11.id = s.id WHEN NOT MATCHED AND m11.id IS NULL THEN INSERT (id) VALUES (s.id);
+MERGE INTO m11 USING m11_src s ON m11.id = s.id WHEN NOT MATCHED THEN INSERT (id, n) VALUES (s.id, n);
+MERGE INTO m11 USING m11 ON m11.id = m11.id WHEN MATCHED THEN DELETE;
+MERGE INTO m11 USING m11_src s ON m11.id = s.id WHEN NOT MATCHED THEN INSERT (id, id) VALUES (s.id, s.id);
+SELECT * FROM m11 ORDER BY id;
+
+-- case: merge.by_name
+-- UPDATE ALL BY NAME and INSERT ALL BY NAME pair the columns by name, in any order.
+CREATE OR REPLACE TABLE m12 (id INT, x INT, y VARCHAR);
+CREATE OR REPLACE TABLE m12_src (y VARCHAR, id INT, x INT);
+INSERT INTO m12 VALUES (1, 10, 'a');
+INSERT INTO m12_src VALUES ('A', 1, 11), ('B', 2, 20);
+MERGE INTO m12 USING m12_src s ON m12.id = s.id
+  WHEN MATCHED THEN UPDATE ALL BY NAME
+  WHEN NOT MATCHED THEN INSERT ALL BY NAME;
+SELECT * FROM m12 ORDER BY id;

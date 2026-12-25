@@ -24,6 +24,7 @@ mod generic;
 mod identifier_fn;
 mod ignored;
 mod limits;
+mod merge;
 pub mod names;
 mod placeholder;
 mod print;
@@ -50,6 +51,7 @@ use sqlparser::ast::Statement;
 pub use generic::ObjectAlter;
 pub use identifier_fn::{Named, resolve_identifiers};
 pub use limits::{is_large, stack_size};
+pub use merge::{Merge, MergeClause};
 pub use names::ObjName;
 pub use placeholder::Placeholder;
 pub use query::{
@@ -385,6 +387,8 @@ pub enum Compiled {
         /// new values, one column per assignment (see `dml.rs`).
         source: SqlQuery,
     },
+    /// `MERGE INTO t USING s ON ... WHEN ...`
+    Merge(Box<Merge>),
     /// `TRUNCATE [TABLE] [IF EXISTS] t`
     Truncate {
         /// The table to empty.
@@ -473,7 +477,7 @@ pub fn compile(sql: &str) -> SfResult<Compiled> {
     if let Some(generic) = generic::compile(sql) {
         return generic;
     }
-    let mut statements = limits::parse(sql)?;
+    let mut statements = limits::parse(sql).map_err(|e| merge::unparsed(sql).unwrap_or(e))?;
     if statements.len() != 1 {
         return Err(SfError::new(
             "000008",
@@ -505,6 +509,7 @@ pub fn compile(sql: &str) -> SfResult<Compiled> {
         Statement::Delete(delete) => return dml::delete(delete, sql),
         Statement::Update(update) => return dml::update(update, sql),
         Statement::Truncate(truncate) => return dml::truncate(&truncate),
+        merge @ Statement::Merge(_) => return merge::merge(merge, sql),
         // Drivers send COMMIT when a connection's context manager exits.
         Statement::Commit { .. } => return Ok(Compiled::EndTransaction { commit: true }),
         Statement::Rollback {
