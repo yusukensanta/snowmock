@@ -1121,6 +1121,7 @@ mod tests {
                 .collect();
             let cell = |v: &Value| match v {
                 Value::Text(s) => s.clone(),
+                Value::Number { unscaled, scale: 0 } => unscaled.to_string(),
                 other => format!("{other:?}"),
             };
             let line = |row: &Vec<Value>| -> String {
