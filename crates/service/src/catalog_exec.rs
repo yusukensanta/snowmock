@@ -997,20 +997,22 @@ impl CatalogExec<'_> {
             // milestone), so any name is accepted.
             UseTarget::Warehouse(n) => self.context.warehouse = Some(n.last().to_string()),
             UseTarget::Role(n) => self.context.role = n.last().to_string(),
-            UseTarget::SecondaryRoles(roles) => {
-                if let SecondaryRoles::List(names) = &roles {
-                    for name in names {
-                        if !self.role_exists(name)? {
-                            return Err(SfError::new(
-                                "002043",
-                                "02000",
-                                "SQL compilation error:\nObject does not exist, or operation \
-                                 cannot be performed.",
-                            ));
-                        }
+            UseTarget::SecondaryRoles(SecondaryRoles::All) => self.context.secondary_roles = true,
+            UseTarget::SecondaryRoles(SecondaryRoles::None) => self.context.secondary_roles = false,
+            UseTarget::SecondaryRoles(SecondaryRoles::List(names)) => {
+                for name in names {
+                    if !self.role_exists(&name)? {
+                        return Err(SfError::new(
+                            "002043",
+                            "02000",
+                            "SQL compilation error:\nObject does not exist, or operation cannot \
+                             be performed.",
+                        ));
                     }
                 }
-                self.context.secondary_roles = roles;
+                return Err(SfError::not_supported(
+                    "USE SECONDARY ROLES with a list of roles",
+                ));
             }
         }
         Ok(Output::status(SUCCESS))

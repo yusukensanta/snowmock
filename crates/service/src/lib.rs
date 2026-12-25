@@ -27,8 +27,8 @@ use snowmock_catalog::{MemoryStore, MetadataStore};
 use snowmock_core::stack::{on_own_stack, on_stack};
 use snowmock_core::{Clock, Ident, SfError, SfResult, SfType, Timestamp, Value};
 use snowmock_sql::{
-    Compiled, ConstExpr, ConstItem, ContextFunction, MergeStatement, SecondaryRoles, SessionChange,
-    SessionValue, TableChange, is_large, stack_size,
+    Compiled, ConstExpr, ConstItem, ContextFunction, MergeStatement, SessionChange, SessionValue,
+    TableChange, is_large, stack_size,
 };
 
 use gate::{Lane, Turn};
@@ -72,8 +72,9 @@ pub struct RequestedContext {
 pub struct SessionContext {
     /// Current role; never empty (defaults to PUBLIC).
     pub role: String,
-    /// The roles in use beside it.
-    pub secondary_roles: SecondaryRoles,
+    /// Whether every role of the user is in use beside it (`USE SECONDARY ROLES
+    /// ALL`), or none.
+    pub secondary_roles: bool,
     /// Current warehouse, if any.
     pub warehouse: Option<String>,
     /// Current database, if any.
@@ -551,15 +552,11 @@ impl Service {
         let stored = self
             .catalog
             .object(&snowmock_catalog::grant::account_key("USER", &user))?;
-        let secondary =
+        let secondary_roles =
             stored.is_none_or(|user| snowmock_catalog::typed::starts_with_secondary_roles(&user));
         let context = SessionContext {
             role: canonical(&requested.role).unwrap_or_else(|| "PUBLIC".to_string()),
-            secondary_roles: if secondary {
-                SecondaryRoles::All
-            } else {
-                SecondaryRoles::None
-            },
+            secondary_roles,
             warehouse: canonical(&requested.warehouse),
             database,
             schema,
@@ -1049,16 +1046,16 @@ fn context_value(s: &Session, catalog: &dyn MetadataStore, f: ContextFunction) -
     let opt = |v: &Option<String>| v.as_deref().map_or(Value::Null, text);
     Ok(match f {
         ContextFunction::SecondaryRoles => {
-            let (active, requested) = match &s.context.secondary_roles {
-                SecondaryRoles::All => (grant_exec::roles_of(catalog, &s.user)?, "ALL".into()),
-                SecondaryRoles::None => (Vec::new(), String::new()),
-                SecondaryRoles::List(roles) => (roles.clone(), roles.join(",")),
+            let (active, requested) = if s.context.secondary_roles {
+                (grant_exec::roles_of(catalog, &s.user)?, "ALL")
+            } else {
+                (Vec::new(), "")
             };
             let json = |v: &str| serde_json::Value::from(v).to_string();
             text(&format!(
                 r#"{{"roles":{},"value":{}}}"#,
                 json(&active.join(",")),
-                json(&requested)
+                json(requested)
             ))
         }
         ContextFunction::Version => text(env!("CARGO_PKG_VERSION")),

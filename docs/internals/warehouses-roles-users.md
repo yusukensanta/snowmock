@@ -41,10 +41,11 @@ These three types build on the generic object store ([generic-objects.md](generi
   - `is_default` and `is_inherited` are always `N`. The three counters of `SHOW ROLES` count the stored grants ([grants](grants.md)), which nothing checks.
   - The logged-in user does not appear in `SHOW USERS`.
 - `USE WAREHOUSE` / `USE ROLE` do not check that the object exists.
-- `USE SECONDARY ROLES` changes only what `CURRENT_SECONDARY_ROLES()` returns, because nothing checks privileges. A role in a list must exist (`002043`, recorded for one that doesn't); Snowflake's documentation also asks that it is granted to the user, which snowmock doesn't.
+- `USE SECONDARY ROLES` changes only what `CURRENT_SECONDARY_ROLES()` returns, because nothing checks privileges. A list of roles is refused (`SNOWMOCK-0001`), and `002043` if one doesn't exist (recorded).
 - `CURRENT_SECONDARY_ROLES()` works as an item of a `SELECT` without a table and in `SET`, like the other context functions. The text for `ALL` follows the documentation's example, and the one for nothing active (`{"roles":"","value":""}`) is recorded. Not verified:
   - [ ] The order of the names, and whether the primary role and `PUBLIC` are among them. snowmock: by name; the primary role if it is granted to the user, `PUBLIC` only if it was granted.
-  - [ ] The text after `USE SECONDARY ROLES a, b`. snowmock: `{"roles":"A,B","value":"A,B"}`.
+  - [ ] The text after `USE SECONDARY ROLES NONE`. snowmock: the one for nothing active.
+  - [ ] The text after `USE SECONDARY ROLES a, b`. Refused by snowmock.
   - [ ] What `USE ROLE` does to the secondary roles. snowmock: nothing.
 - The last-login, expiry and lock columns are always NULL. The MFA and PAT flags are `false`.
 - `SHOW USERS` `allowed_interfaces` is the `ALLOWED_INTERFACES` property, upper-cased in brackets: `[ALL]` by default (recorded). A lowercase value is upper-cased (`streamlit` shows as `[STREAMLIT]`, recorded). A list renders as `[A, B]`, the form Snowflake uses in its `001422` error message. Only `ALL` and `STREAMLIT` were accepted when recorded, and `ALL` can't be combined, so no list display could be recorded.

@@ -1938,19 +1938,15 @@ mod tests {
         assert_eq!(current(&f), r#"{"roles":"R,R2","value":"ALL"}"#);
         assert_eq!(f.status("use secondary roles none"), SUCCESS);
         assert_eq!(current(&f), r#"{"roles":"","value":""}"#);
-        f.run("use secondary roles r2, sysadmin");
-        assert_eq!(
-            current(&f),
-            r#"{"roles":"R2,SYSADMIN","value":"R2,SYSADMIN"}"#
-        );
-        // A failed statement changes nothing.
+        f.run("use secondary roles all");
         let err = f.fails("use secondary roles r, nobody");
         assert_eq!(
             (err.code.as_str(), err.sqlstate.as_str()),
             ("002043", "02000")
         );
-        assert!(current(&f).contains("SYSADMIN"));
-        f.run("use secondary roles all");
+        // What the function returns for a list isn't recorded.
+        assert_eq!(f.fails("use secondary roles r").code, "SNOWMOCK-0001");
+        assert_eq!(current(&f), r#"{"roles":"R,R2","value":"ALL"}"#);
         f.run("set mine = current_secondary_roles()");
         assert_eq!(
             f.status("select $mine"),
