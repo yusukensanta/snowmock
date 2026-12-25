@@ -1,0 +1,152 @@
+> CREATE OR REPLACE TABLE ~k (id INT, b BINARY(8), c BINARY(4), n INT)
+ok
+
+> INSERT INTO ~k VALUES (1, x'0102FFC3A9', x'AB', 2), (2, NULL, NULL, NULL), (3, x'', x'00', 0)
+[{"#rows inserted":3}]
+
+> SELECT LEFT(b, 2)::VARCHAR r FROM ~k ORDER BY id
+[{"R":"0102"},{"R":null},{"R":""}]
+
+> SELECT LEFT(b, 0)::VARCHAR r FROM ~k ORDER BY id
+[{"R":""},{"R":null},{"R":""}]
+
+> SELECT LEFT(b, -1)::VARCHAR r FROM ~k ORDER BY id
+[{"R":""},{"R":null},{"R":""}]
+
+> SELECT LEFT(b, 100)::VARCHAR r FROM ~k ORDER BY id
+[{"R":"0102FFC3A9"},{"R":null},{"R":""}]
+
+> SELECT LEFT(b, n)::VARCHAR r FROM ~k ORDER BY id
+[{"R":"0102"},{"R":null},{"R":""}]
+
+> SELECT LEFT(b, NULL)::VARCHAR r FROM ~k ORDER BY id
+[{"R":null},{"R":null},{"R":null}]
+
+> SELECT LEFT(b, 1.5)::VARCHAR r FROM ~k ORDER BY id
+[{"R":"0102"},{"R":null},{"R":""}]
+
+> SELECT LEFT(b, '2')::VARCHAR r FROM ~k ORDER BY id
+[{"R":"0102"},{"R":null},{"R":""}]
+
+> SELECT RIGHT(b, 2)::VARCHAR r FROM ~k ORDER BY id
+[{"R":"C3A9"},{"R":null},{"R":""}]
+
+> SELECT RIGHT(b, 100)::VARCHAR r FROM ~k ORDER BY id
+[{"R":"0102FFC3A9"},{"R":null},{"R":""}]
+
+> SELECT RIGHT(b, 0)::VARCHAR r FROM ~k ORDER BY id
+ERR 603 XX000 SQL execution internal error:
+Processing aborted due to error 300002:3792749496; incident 3476108.
+snowmock: [{"R":""},{"R":null},{"R":""}]
+
+> SELECT REVERSE(b)::VARCHAR r FROM ~k ORDER BY id
+[{"R":"A9C3FF0201"},{"R":null},{"R":""}]
+
+> SELECT LPAD(b, 7, c)::VARCHAR r FROM ~k ORDER BY id
+[{"R":"ABAB0102FFC3A9"},{"R":null},{"R":"00000000000000"}]
+
+> SELECT LPAD(b, 2, c)::VARCHAR r FROM ~k ORDER BY id
+[{"R":"0102"},{"R":null},{"R":"0000"}]
+
+> SELECT LPAD(b, 9, x'0A0B')::VARCHAR r FROM ~k ORDER BY id
+[{"R":"0A0B0A0B0102FFC3A9"},{"R":null},{"R":"0A0B0A0B0A0B0A0B0A"}]
+
+> SELECT LPAD(b, -1, c)::VARCHAR r FROM ~k ORDER BY id
+[{"R":""},{"R":null},{"R":""}]
+
+> SELECT LPAD(b, 7, x'')::VARCHAR r FROM ~k ORDER BY id
+[{"R":"0102FFC3A9"},{"R":null},{"R":""}]
+
+> SELECT LPAD(b, 7, NULL)::VARCHAR r FROM ~k ORDER BY id
+[{"R":null},{"R":null},{"R":null}]
+
+> SELECT LPAD(NULL, 3, c)::VARCHAR r FROM ~k ORDER BY id
+[{"R":null},{"R":null},{"R":null}]
+
+> SELECT RPAD(b, 7, c)::VARCHAR r FROM ~k ORDER BY id
+[{"R":"0102FFC3A9ABAB"},{"R":null},{"R":"00000000000000"}]
+
+> SELECT RPAD(b, 9, x'0A0B')::VARCHAR r FROM ~k ORDER BY id
+[{"R":"0102FFC3A90A0B0A0B"},{"R":null},{"R":"0A0B0A0B0A0B0A0B0A"}]
+
+> SELECT RPAD(b, n, c)::VARCHAR r FROM ~k ORDER BY id
+[{"R":"0102"},{"R":null},{"R":""}]
+
+> SELECT SUBSTR(b, 2, 2)::VARCHAR r FROM ~k ORDER BY id
+[{"R":"02FF"},{"R":null},{"R":""}]
+
+> SELECT SUBSTR(b, 2)::VARCHAR r FROM ~k ORDER BY id
+[{"R":"02FFC3A9"},{"R":null},{"R":""}]
+
+> SELECT SUBSTR(b, -2)::VARCHAR r FROM ~k ORDER BY id
+[{"R":"C3A9"},{"R":null},{"R":""}]
+
+> SELECT SUBSTR(b, 0, 2)::VARCHAR r FROM ~k ORDER BY id
+[{"R":"0102"},{"R":null},{"R":""}]
+
+> SELECT SUBSTR(b, -3, 2)::VARCHAR r FROM ~k ORDER BY id
+[{"R":"FFC3"},{"R":null},{"R":""}]
+
+> SELECT SUBSTR(b, n, 2)::VARCHAR r FROM ~k ORDER BY id
+[{"R":"02FF"},{"R":null},{"R":""}]
+
+> SELECT SUBSTR(b, -9, 6)::VARCHAR r FROM ~k ORDER BY id
+[{"R":""},{"R":null},{"R":""}]
+
+> SELECT SUBSTR(b, 9)::VARCHAR r FROM ~k ORDER BY id
+[{"R":""},{"R":null},{"R":""}]
+
+> SELECT SUBSTR(b, 2, -1)::VARCHAR r FROM ~k ORDER BY id
+[{"R":""},{"R":null},{"R":""}]
+
+> SELECT LEFT(LEFT(b, 3), 2) || c::VARCHAR r FROM ~k ORDER BY id
+ERR 1044 42P13 SQL compilation error: error line 1 at position 27
+Invalid argument types for function '||': (BINARY(8), VARCHAR(134217728))
+snowmock: ERR 1044 42P13 SQL compilation error: error line 0 at position 0
+Invalid argument types for function '||': (BINARY(8), VARCHAR(134217728))
+
+> SELECT LENGTH(LPAD(b, 67108864, c))::VARCHAR r FROM ~k ORDER BY id
+[{"R":"67108864"},{"R":null},{"R":"67108864"}]
+
+> SELECT LENGTH(LPAD(b, 67108865, c))::VARCHAR r FROM ~k ORDER BY id
+ERR 100078 22000 String '(padded string)' is too long and would be truncated
+
+> SELECT LENGTH(RPAD(b, 67108860 + LENGTH(b), c))::VARCHAR r FROM ~k ORDER BY id
+ERR 100078 22000 String '(padded string)' is too long and would be truncated
+
+> CREATE OR REPLACE TABLE ~w (x BINARY(4))
+ok
+
+> INSERT INTO ~w SELECT LEFT(b, 2) FROM ~k WHERE id = 1
+[{"#rows inserted":1}]
+
+> INSERT INTO ~w VALUES (LEFT(x'3431', 1))
+[{"#rows inserted":1}]
+
+> INSERT INTO ~w VALUES (REVERSE(x'3132'))
+ERR 2014 22000 SQL compilation error:
+Invalid expression [REVERSE(X'3132')] in VALUES clause
+snowmock: [{"#rows inserted":1}]
+
+> INSERT INTO ~w VALUES (SUBSTR(x'313233', 2))
+[{"#rows inserted":1}]
+
+> INSERT INTO ~w SELECT LPAD(b, 7, c) FROM ~k WHERE id = 1
+ERR 100145 22000 DML operation to table ~W failed on column X with error: Binary value 'ABAB0102FFC3A9' is too long and would be truncated
+
+> UPDATE ~w SET x = RIGHT(x, 1) WHERE x = REVERSE(x'0201')
+[{"#multi-joined rows updated":0,"#rows updated":1}]
+
+> SELECT x::VARCHAR r FROM ~w ORDER BY x
+[{"R":"02"},{"R":"3233"},{"R":"34"}]
+snowmock: [{"R":"02"},{"R":"3231"},{"R":"3233"},{"R":"34"}]
+
+> SELECT COUNT(*)::VARCHAR r FROM (SELECT LEFT(b, 1) y FROM ~k) WHERE y = x'01'
+[{"R":"1"}]
+
+> SELECT COUNT(*)::VARCHAR r FROM (SELECT LEFT(b, 1) y FROM ~k) WHERE y = '01'
+ERR 1038 22023 SQL compilation error:
+Can not convert parameter ''01'' of type [VARCHAR(2)] into expected type [BINARY(8)]
+
+> SELECT (LEFT(b, 1) || x'41')::VARCHAR r FROM ~k WHERE id = 1
+[{"R":"0141"}]

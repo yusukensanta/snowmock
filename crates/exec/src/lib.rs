@@ -22,6 +22,7 @@ mod as_text;
 mod assign;
 mod average;
 mod branches;
+mod byte_funcs;
 mod cast;
 mod coerce;
 mod concat;
@@ -494,7 +495,7 @@ impl Engine {
                 .iter()
                 .map(|&i| target.columns[i].clone())
                 .collect();
-            let plan = Plan::writing(&ctx, &sql, &time.time_zone, &written, &target).await?;
+            let plan = Plan::new(&ctx, &sql, &time.time_zone, &written).await?;
             Ok((plan, target, positions, time, counter))
         };
         self.run(planning, plan, |(plan, target, positions, time, counter)| async move {
@@ -749,6 +750,7 @@ fn context(
     ctx.deregister_udf("date_trunc");
     ctx.register_udf(date_trunc::date_trunc_function());
     strict_nulls::wrap_all(&ctx);
+    byte_funcs::register(&ctx);
     null_args::wrap_all(&ctx);
     variant::register(&mut ctx)?;
     for table in tables {
@@ -883,19 +885,6 @@ async fn plan(
     time_zone: &str,
     columns: &[ColumnSpec],
 ) -> SfResult<DataFrame> {
-    planned(ctx, sql, time_zone, columns, false).await
-}
-
-/// [`plan`]; with `writes_bytes` for a statement that writes to a table with a
-/// `BINARY` column, which is refused where [`as_text::no_characters_as_bytes`]
-/// says so.
-async fn planned(
-    ctx: &SessionContext,
-    sql: &str,
-    time_zone: &str,
-    columns: &[ColumnSpec],
-    writes_bytes: bool,
-) -> SfResult<DataFrame> {
     let types = columns
         .iter()
         .map(|column| arrow_type(column.ty))
@@ -924,7 +913,7 @@ async fn planned(
             // Before the next step, which can add the engine's implied casts.
             if mixed_bytes::has_bytes(&p)? {
                 mixed_bytes::check(&p)?;
-                as_text::no_characters_as_bytes(&p, writes_bytes)?;
+                as_text::no_characters_as_bytes(&p)?;
             }
             Ok(p)
         })
@@ -950,17 +939,6 @@ impl Plan {
         columns: &[ColumnSpec],
     ) -> SfResult<Self> {
         Self::of(plan(ctx, sql, time_zone, columns).await?).await
-    }
-
-    /// The plan of a statement that writes to `target`.
-    async fn writing(
-        ctx: &SessionContext,
-        sql: &str,
-        time_zone: &str,
-        columns: &[ColumnSpec],
-        target: &Target,
-    ) -> SfResult<Self> {
-        Self::of(planned(ctx, sql, time_zone, columns, target.has_binary()).await?).await
     }
 
     async fn of(df: DataFrame) -> SfResult<Self> {
