@@ -50,3 +50,17 @@ SELECT value FROM fl, LATERAL FLATTEN(INPUT => j) ORDER BY 1;
 SELECT f.value FROM fl t, LATERAL FLATTEN(INPUT => t.nope) f;
 CREATE OR REPLACE TABLE fl_types AS SELECT f.* FROM fl t, LATERAL FLATTEN(INPUT => t.j) f;
 DESCRIBE TABLE fl_types;
+
+-- case: flatten.paths_and_joins
+-- PATH of keys that aren't plain names, the column types, and joins.
+SELECT key, path FROM TABLE(FLATTEN(INPUT => PARSE_JSON('{"a b": 1, "1x": 2, "é": 3, "a": {"c d": 4}}'), RECURSIVE => TRUE)) ORDER BY path;
+SELECT * FROM TABLE(FLATTEN(INPUT => PARSE_JSON('[1]')));
+DESCRIBE RESULT LAST_QUERY_ID();
+SELECT * FROM TABLE(FLATTEN(INPUT => PARSE_JSON('[1]'), OUTER => 1));
+SELECT * FROM TABLE(FLATTEN(INPUT => 'x'));
+SELECT * FROM TABLE(FLATTEN(INPUT => 1));
+CREATE OR REPLACE TABLE fj (id INT, j VARIANT);
+INSERT INTO fj SELECT column1, PARSE_JSON(column2) FROM VALUES (1, '[10, 20]'), (2, '[]'), (3, NULL);
+SELECT fj.id, f.value FROM fj LEFT JOIN LATERAL FLATTEN(INPUT => fj.j) f ON TRUE ORDER BY fj.id, f.index;
+SELECT fj.id, f.value FROM fj INNER JOIN LATERAL FLATTEN(INPUT => fj.j) f ON f.index = 1 ORDER BY fj.id;
+SELECT fj.id, f.seq FROM fj, LATERAL FLATTEN(INPUT => fj.j) f ORDER BY fj.id, f.index;

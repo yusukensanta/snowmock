@@ -787,7 +787,7 @@
 - { id: 'fn.fl_is_document', kind: function, name: 'FL_IS_DOCUMENT', docs: 'https://docs.snowflake.com/en/sql-reference/functions/fl_is_document', level: L0, crate: null }
 - { id: 'fn.fl_is_image', kind: function, name: 'FL_IS_IMAGE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/fl_is_image', level: L0, crate: null }
 - { id: 'fn.fl_is_video', kind: function, name: 'FL_IS_VIDEO', docs: 'https://docs.snowflake.com/en/sql-reference/functions/fl_is_video', level: L0, crate: null }
-- { id: 'fn.flatten', kind: function, name: 'FLATTEN', docs: 'https://docs.snowflake.com/en/sql-reference/functions/flatten', level: L0, crate: null }
+- { id: 'fn.flatten', kind: function, name: 'FLATTEN', docs: 'https://docs.snowflake.com/en/sql-reference/functions/flatten', level: L2, crate: snowmock-exec, internals_note: docs/internals/semi-structured.md }
 - { id: 'fn.floor', kind: function, name: 'FLOOR', docs: 'https://docs.snowflake.com/en/sql-reference/functions/floor', level: L2, crate: snowmock-exec, internals_note: docs/internals/arithmetic.md }
 - { id: 'fn.format_string_template', kind: function, name: 'FORMAT_STRING_TEMPLATE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/format_string_template', level: L0, crate: null }
 - { id: 'fn.generate_column_description', kind: function, name: 'GENERATE_COLUMN_DESCRIPTION', docs: 'https://docs.snowflake.com/en/sql-reference/functions/generate_column_description', level: L0, crate: null }

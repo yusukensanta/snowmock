@@ -115,7 +115,7 @@ fn step(value: Json, key: &Key) -> Option<Json> {
 
 /// The value at the end of `keys`; a place that a SQL NULL holds in an array
 /// has none.
-fn walk(value: Json, keys: &[Key]) -> Option<Json> {
+pub(super) fn walk(value: Json, keys: &[Key]) -> Option<Json> {
     keys.iter()
         .try_fold(value, step)
         .filter(|v| *v != Json::Undefined)
