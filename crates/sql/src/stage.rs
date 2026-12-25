@@ -896,7 +896,7 @@ fn copy_item(s: &mut Scanner<'_>) -> SfResult<(CopyItem, bool)> {
             let n = s.take_while(|c| c.is_ascii_digit());
             let _ = write!(text, "\"${n}\"");
             match n.parse() {
-                Ok(n) if n <= MAX_FIELD => reads.insert(n),
+                Ok(n) if (1..=MAX_FIELD).contains(&n) => reads.insert(n),
                 _ => {
                     return Err(SfError::new(
                         "001431",

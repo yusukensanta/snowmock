@@ -1980,19 +1980,20 @@ impl CatalogExec<'_> {
         let Plan::Items(sources) = plan else {
             return Ok(Vec::new());
         };
-        let asked: Vec<(usize, &str)> = sources
+        // All of them, so that each `?` keeps its number.
+        let asked: Vec<(usize, &str, bool)> = sources
             .iter()
             .zip(columns)
             .enumerate()
             .filter_map(|(i, (source, (_, ty)))| match source {
-                Source::Expr(expr, _) if semi_structured(*ty) => Some((i, expr.as_str())),
+                Source::Expr(expr, _) => Some((i, expr.as_str(), semi_structured(*ty))),
                 _ => None,
             })
             .collect();
-        if asked.is_empty() {
+        if !asked.iter().any(|(_, _, semi)| *semi) {
             return Ok(Vec::new());
         }
-        let list: Vec<&str> = asked.iter().map(|(_, expr)| *expr).collect();
+        let list: Vec<&str> = asked.iter().map(|(_, expr, _)| *expr).collect();
         let sql = format!("SELECT {} FROM {from}", list.join(", "));
         let Compiled::Query(query) = snowmock_sql::compile(&sql)? else {
             return Err(SfError::internal("the items of a COPY are no query"));
@@ -2001,8 +2002,8 @@ impl CatalogExec<'_> {
         Ok(asked
             .iter()
             .zip(types)
-            .filter(|(_, column)| matches!(column.ty, SfType::Varchar { .. }))
-            .map(|((i, _), _)| *i)
+            .filter(|((_, _, semi), column)| *semi && matches!(column.ty, SfType::Varchar { .. }))
+            .map(|((i, _, _), _)| *i)
             .collect())
     }
 
@@ -3749,10 +3750,29 @@ mod tests {
             let rows: Vec<String> = f.texts("select to_json(v) from j").concat();
             assert_eq!(rows, expected, "{item}");
         }
+        // A bind of an item before keeps its number, and so its type.
+        f.run("create table tv (a varchar, v variant)");
+        let binds = BTreeMap::from([
+            (1, Bind::new("FIXED", Some("7"))),
+            (2, Bind::new("TEXT", Some("[1]"))),
+        ]);
+        f.svc
+            .execute_with_binds(
+                &f.token,
+                "COPY INTO tv FROM (SELECT $1 || ?, ? FROM @s/r1.csv)",
+                &binds,
+            )
+            .map_err(|e| e.error)
+            .unwrap();
+        assert_eq!(
+            f.texts("select a, to_json(v) from tv where a = '27'"),
+            [["27", "[1]"]]
+        );
         for (item, code, state) in [
             ("top 1 $1", "002355", "0A000"),
             ("$1 limit 1", "001003", "42000"),
             ("$1 where false", "001003", "42000"),
+            ("$0", "001431", "42601"),
             ("$4097", "001431", "42601"),
             ("$1 || $9999999", "001431", "42601"),
             ("$18446744073709551616", "001431", "42601"),
