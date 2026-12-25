@@ -227,7 +227,7 @@ fn unconvertible(t: &DataType) -> SfError {
 }
 
 /// Whether [`values`] reads this type.
-fn convertible(t: &DataType) -> bool {
+pub(super) fn convertible(t: &DataType) -> bool {
     Kind::of(t).is_some()
         || is_text(t)
         || t.is_integer()
@@ -297,6 +297,7 @@ fn scalar(value: Json, target: &str) -> SfResult<Option<String>> {
     Ok(Some(match (target, value) {
         (_, Json::Null) => return Ok(None),
         ("VARCHAR", Json::String(s)) => s,
+        ("VARCHAR", Json::Number(Number::Double(v))) => crate::as_text::float(v),
         ("VARCHAR", v) => v.compact(),
         (_, Json::String(s)) => s,
         ("FIXED" | "REAL", Json::Number(Number::Double(v))) => plain(v),

@@ -111,7 +111,7 @@ pub(crate) fn timestamp(nanos: i128) -> String {
 }
 
 /// `value` as C's `%g` writes it with [`FLOAT_DIGITS`].
-fn float(value: f64) -> String {
+pub(crate) fn float(value: f64) -> String {
     if !value.is_finite() {
         // `NaN`, `inf` and `-inf`.
         return value.to_string();

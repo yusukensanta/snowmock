@@ -157,6 +157,7 @@ impl VisitorMut for Normalize<'_> {
     }
 
     fn pre_visit_table_factor(&mut self, factor: &mut TableFactor) -> ControlFlow<()> {
+        flatten_factor(factor);
         if let TableFactor::NestedJoin {
             table_with_joins, ..
         } = factor
@@ -177,6 +178,7 @@ impl VisitorMut for Normalize<'_> {
     }
 
     fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+        path_access(expr);
         sized_cast(expr);
         match expr {
             Expr::Identifier(id) => canon_ident(id),
@@ -220,6 +222,7 @@ impl VisitorMut for Normalize<'_> {
         timestamp_cast(expr);
         timestamp_tz_cast(expr);
         semi_structured_cast(expr);
+        array_agg_order(expr);
         decode_case(expr);
         case_marker(expr);
         ControlFlow::Continue(())
@@ -612,6 +615,278 @@ fn timestamp_tz_cast(expr: &mut Expr) {
             Expr::value(sqlparser::ast::Value::Boolean(try_)),
         ],
     );
+}
+
+/// The output columns of `FLATTEN`.
+const FLATTEN_COLUMNS: [&str; 6] = ["SEQ", "KEY", "PATH", "INDEX", "VALUE", "THIS"];
+
+/// Finds what can't be copied into each of a `FLATTEN`'s six columns: a `?`,
+/// which would be six, and a subquery, whose own `FLATTEN` would be six times six.
+/// A variable (`$v`) and a numbered bind (`:1`) are the same value in each copy.
+struct Copied;
+impl sqlparser::ast::Visitor for Copied {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, _query: &Query) -> ControlFlow<()> {
+        ControlFlow::Break(())
+    }
+
+    fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+        match expr {
+            Expr::Value(value) => match &value.value {
+                sqlparser::ast::Value::Placeholder(name) if name == "?" => ControlFlow::Break(()),
+                _ => ControlFlow::Continue(()),
+            },
+            _ => ControlFlow::Continue(()),
+        }
+    }
+}
+
+/// Whether `expr` is an output column of a rewritten `FLATTEN`. Its alias isn't
+/// one that the statement wrote, so the arguments don't see it.
+pub(crate) fn is_flatten_column(expr: &Expr) -> bool {
+    let argument = |f: &Function, name: &str| match &f.args {
+        FunctionArguments::List(list) if f.name.to_string() == name => match list.args.first() {
+            Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(e))) => Some(e.clone()),
+            _ => None,
+        },
+        _ => None,
+    };
+    let Expr::Function(unnest) = expr else {
+        return false;
+    };
+    matches!(
+        argument(unnest, "unnest"),
+        Some(Expr::Function(f)) if f.name.to_string() == "snowmock_flatten"
+    )
+}
+
+/// The arguments of a `FLATTEN` as the five that the engine function takes:
+/// the input, then `PATH`, `OUTER`, `RECURSIVE` and `MODE` with their
+/// defaults. `None` for arguments it doesn't have, which are left to fail.
+fn flatten_arguments(args: &[FunctionArg]) -> Option<Vec<Expr>> {
+    use sqlparser::ast::Value;
+    let mut input = None;
+    let mut options = [
+        (
+            "PATH",
+            Expr::value(Value::SingleQuotedString(String::new())),
+        ),
+        ("OUTER", Expr::value(Value::Boolean(false))),
+        ("RECURSIVE", Expr::value(Value::Boolean(false))),
+        (
+            "MODE",
+            Expr::value(Value::SingleQuotedString("BOTH".into())),
+        ),
+    ];
+    let mut seen = Vec::new();
+    for arg in args {
+        match arg {
+            FunctionArg::Unnamed(FunctionArgExpr::Expr(value)) if args.len() == 1 => {
+                input = Some(value.clone());
+            }
+            FunctionArg::Named {
+                name,
+                arg: FunctionArgExpr::Expr(value),
+                ..
+            } => {
+                let name = name.value.to_ascii_uppercase();
+                if seen.contains(&name) {
+                    return None;
+                }
+                if name == "INPUT" {
+                    input = Some(value.clone());
+                } else {
+                    let option = options.iter_mut().find(|(option, _)| *option == name)?;
+                    option.1 = value.clone();
+                }
+                seen.push(name);
+            }
+            _ => return None,
+        }
+    }
+    let mut all = vec![input?];
+    all.extend(options.into_iter().map(|(_, value)| value));
+    let copied_safely = all
+        .iter()
+        .all(|arg| Visit::visit(arg, &mut Copied).is_continue());
+    copied_safely.then_some(all)
+}
+
+/// `FLATTEN(INPUT => v, …)` in a `FROM` clause (also inside `TABLE(…)` and
+/// after `LATERAL`), as a lateral subquery that unnests one list for each of
+/// its columns side by side:
+/// `LATERAL (SELECT unnest(snowmock_flatten(v, …, 'SEQ')) AS "SEQ", …)`.
+/// The engine has no table function that reads the row beside it.
+fn flatten_factor(factor: &mut TableFactor) {
+    use sqlparser::ast::Value;
+    let is_flatten = |name: &ObjectName| name.to_string().eq_ignore_ascii_case("flatten");
+    let (args, alias) = match factor {
+        TableFactor::Function {
+            name, args, alias, ..
+        } if is_flatten(name) => (args.clone(), alias.take()),
+        TableFactor::Table {
+            name,
+            args: Some(args),
+            alias,
+            ..
+        } if is_flatten(name) => (args.args.clone(), alias.take()),
+        TableFactor::TableFunction {
+            expr: Expr::Function(f),
+            alias,
+        } if is_flatten(&f.name)
+            && f.over.is_none()
+            && f.filter.is_none()
+            && f.within_group.is_empty()
+            && f.null_treatment.is_none()
+            && matches!(f.parameters, FunctionArguments::None) =>
+        {
+            let FunctionArguments::List(list) = &f.args else {
+                return;
+            };
+            if list.duplicate_treatment.is_some() || !list.clauses.is_empty() {
+                return;
+            }
+            (list.args.clone(), alias.take())
+        }
+        _ => return,
+    };
+    let restore = |factor: &mut TableFactor, alias| {
+        if let TableFactor::Function { alias: a, .. }
+        | TableFactor::Table { alias: a, .. }
+        | TableFactor::TableFunction { alias: a, .. } = factor
+        {
+            *a = alias;
+        }
+    };
+    // New names for the columns (`f(a, b, …)`) are not supported.
+    let renamed = alias.as_ref().is_some_and(|a| !a.columns.is_empty());
+    let Some(arguments) = flatten_arguments(&args).filter(|_| !renamed) else {
+        restore(factor, alias);
+        return;
+    };
+    let items: Vec<String> = FLATTEN_COLUMNS
+        .iter()
+        .map(|column| format!("0 AS \"{column}\""))
+        .collect();
+    let Ok(Expr::Subquery(mut subquery)) =
+        limits::parse_expr(&format!("(SELECT {})", items.join(", ")))
+    else {
+        restore(factor, alias);
+        return;
+    };
+    if let SetExpr::Select(select) = subquery.body.as_mut() {
+        for (item, column) in select.projection.iter_mut().zip(FLATTEN_COLUMNS) {
+            if let SelectItem::ExprWithAlias { expr, .. } = item {
+                let mut all = arguments.clone();
+                all.push(Expr::value(Value::SingleQuotedString(column.into())));
+                *expr = call("unnest", vec![call("snowmock_flatten", all)]);
+            }
+        }
+    }
+    *factor = TableFactor::Derived {
+        lateral: true,
+        subquery,
+        alias,
+        sample: None,
+    };
+}
+
+/// A path into a semi-structured value (`v:a.b`, `v['a']`, `v[0]`), as nested
+/// calls of the engine function `get`, one for each step: `get(get(v, 'a'), 'b')`.
+///
+/// It runs before the expression's children are visited: a key keeps the case
+/// it is written in, where a name would be put in canonical form, and the
+/// calls it makes are visited like any others. A step that is neither a key
+/// nor one subscript (a slice) is left to fail in the engine.
+fn path_access(expr: &mut Expr) {
+    use sqlparser::ast::{AccessExpr, JsonPathElem, Subscript};
+    let text = |key: &str| Expr::value(sqlparser::ast::Value::SingleQuotedString(key.into()));
+    let keys: Vec<Expr> = match expr {
+        Expr::JsonAccess { path, .. } => {
+            let keys: Option<Vec<Expr>> = path
+                .path
+                .iter()
+                .map(|step| match step {
+                    JsonPathElem::Dot { key, .. } => Some(text(key)),
+                    JsonPathElem::Bracket { key } => Some(key.clone()),
+                    JsonPathElem::ColonBracket { .. } => None,
+                })
+                .collect();
+            keys.unwrap_or_default()
+        }
+        Expr::CompoundFieldAccess { root, access_chain } => {
+            // `t.v[0]`: the names before the first subscript are the column's
+            // qualifiers. A path has no dot before its first colon or bracket.
+            let names = access_chain
+                .iter()
+                .take_while(|step| matches!(step, AccessExpr::Dot(Expr::Identifier(_))))
+                .count();
+            if !matches!(access_chain.get(names), Some(AccessExpr::Subscript(_))) {
+                return;
+            }
+            if names > 0 {
+                let Expr::Identifier(first) = root.as_ref() else {
+                    return;
+                };
+                let mut column = vec![first.clone()];
+                for step in access_chain.drain(..names) {
+                    if let AccessExpr::Dot(Expr::Identifier(name)) = step {
+                        column.push(name);
+                    }
+                }
+                **root = Expr::CompoundIdentifier(column);
+            }
+            let keys: Option<Vec<Expr>> = access_chain
+                .iter()
+                .map(|step| match step {
+                    AccessExpr::Subscript(Subscript::Index { index }) => Some(index.clone()),
+                    AccessExpr::Dot(Expr::Identifier(name)) => Some(text(&name.value)),
+                    _ => None,
+                })
+                .collect();
+            keys.unwrap_or_default()
+        }
+        _ => return,
+    };
+    if keys.is_empty() {
+        return;
+    }
+    let (Expr::JsonAccess { value: root, .. } | Expr::CompoundFieldAccess { root, .. }) = expr
+    else {
+        return;
+    };
+    let mut value = std::mem::replace(&mut **root, Expr::value(sqlparser::ast::Value::Null));
+    for key in keys {
+        value = call("get", vec![value, key]);
+    }
+    *expr = value;
+}
+
+/// `ARRAY_AGG(x) WITHIN GROUP (ORDER BY y)` as the engine writes it,
+/// `array_agg(x ORDER BY y)`.
+fn array_agg_order(expr: &mut Expr) {
+    use sqlparser::ast::FunctionArgumentClause;
+    let Expr::Function(f) = expr else {
+        return;
+    };
+    if f.within_group.is_empty() || f.name.to_string() != "array_agg" {
+        return;
+    }
+    let FunctionArguments::List(list) = &mut f.args else {
+        return;
+    };
+    if list
+        .clauses
+        .iter()
+        .any(|c| matches!(c, FunctionArgumentClause::OrderBy(_)))
+    {
+        return;
+    }
+    list.clauses
+        .push(FunctionArgumentClause::OrderBy(std::mem::take(
+            &mut f.within_group,
+        )));
 }
 
 /// A cast to `VARIANT`, `OBJECT` or `ARRAY`, as the engine function that makes
