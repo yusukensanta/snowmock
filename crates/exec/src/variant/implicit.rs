@@ -45,7 +45,7 @@ use snowmock_core::SfError;
 
 use super::Kind;
 use super::compare::key_call;
-use super::functions::{json_type, scalar_call, to_variant_call};
+use super::functions::{is_binary, json_type, scalar_call, to_variant_call};
 use super::rewrite::{kind, target};
 use crate::timestamp_tz::{self, is_timestamp_tz};
 
@@ -209,13 +209,6 @@ fn is_comparison(op: Operator) -> bool {
     )
 }
 
-fn is_binary(t: &DataType) -> bool {
-    matches!(
-        t,
-        DataType::Binary | DataType::LargeBinary | DataType::BinaryView
-    )
-}
-
 /// The kind of `expr`; `None` too when it can't be told yet.
 fn semi(expr: &Expr, schema: &DFSchema) -> Option<Kind> {
     kind(expr, schema).ok().flatten()
@@ -228,6 +221,15 @@ fn no_binary() -> DataFusionError {
         "22023",
         "SQL compilation error:\nCan not convert parameter of type [BINARY] into expected type [VARIANT]",
     )))
+}
+
+/// `value`, a `VARIANT`, cast to `TIMESTAMP_TZ`.
+fn read_tz(value: Expr) -> Expr {
+    Arc::new(timestamp_tz::function()).call(vec![
+        scalar_call(value, "TIMESTAMP_TZ"),
+        lit(9i64),
+        lit(false),
+    ])
 }
 
 /// The two sides of a comparison as the engine can compare them. `None` when
@@ -257,12 +259,7 @@ pub(super) fn sides(left: &Expr, right: &Expr, schema: &DFSchema) -> Result<Opti
         cast(scalar_call(variant.clone(), name), to)
     } else if is_timestamp_tz(&to) {
         // Both by their instants.
-        let read = Arc::new(timestamp_tz::function()).call(vec![
-            scalar_call(variant.clone(), "TIMESTAMP_TZ"),
-            lit(9i64),
-            lit(false),
-        ]);
-        let (read, other) = (key_call(read), key_call(other.clone()));
+        let (read, other) = (key_call(read_tz(variant.clone())), key_call(other.clone()));
         return Ok(Some(if mirrored {
             (other, read)
         } else {
@@ -325,11 +322,13 @@ fn one_type(results: &mut [&mut Expr], schema: &DFSchema) -> Result<()> {
         .find(|t| is_text(t))
         .or_else(|| types.iter().find(|t| is_temporal(t)))
         .and_then(|t| Some((t.clone(), target(t)?)));
+    let zoned = scalar.is_none() && types.iter().any(is_timestamp_tz);
     for ((result, kind), ty) in results.iter_mut().zip(kinds).zip(&types) {
         let inner = std::mem::replace(*result, lit(ScalarValue::Null));
         **result = match (&scalar, kind) {
             (Some((to, _)), Some(Kind::Variant)) if is_text(to) => As::Text.read(inner),
             (Some((to, name)), Some(Kind::Variant)) => cast(scalar_call(inner, name), to.clone()),
+            (None, Some(Kind::Variant)) if zoned => read_tz(inner),
             (Some(_), _) | (None, Some(Kind::Variant)) => inner,
             (None, _) if *ty == DataType::Null || !json_type(ty) => inner,
             (None, _) => to_variant_call(inner),

@@ -26,7 +26,7 @@ use datafusion::logical_expr::{
 use snowmock_core::{SfError, SfResult, SfType};
 
 use super::compare::key;
-use super::functions::{convertible, json_type, values};
+use super::functions::{convertible, is_binary, json_type, values};
 use super::json::{self, Duplicates, Json, Number};
 use super::typed::Typed;
 use super::{Kind, failed_cast};
@@ -244,7 +244,7 @@ impl Takes {
             Self::Variant => variant || kind.is_some(),
             Self::Element => json_type(t) && !text,
             Self::Any => convertible(t),
-            Self::Text => variant || (convertible(t) && kind.is_none()),
+            Self::Text => variant || (convertible(t) && !is_binary(t) && kind.is_none()),
             Self::Number => variant || t.is_numeric(),
             Self::Boolean => variant || *t == DataType::Boolean,
         }

@@ -12,7 +12,7 @@ use snowmock_core::civil;
 use crate::date_trunc::{instant, local};
 use crate::{as_text, ltz};
 
-const MINUTE: i128 = 60_000_000_000;
+const SECOND: i128 = 1_000_000_000;
 
 /// A value of a type that JSON doesn't have. Times are in nanoseconds.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -23,9 +23,10 @@ pub enum Typed {
     Time(i64),
     /// A `TIMESTAMP_NTZ`: the wall clock since 1970.
     Ntz(i64),
-    /// A `TIMESTAMP_LTZ`: the instant, and the minutes east of UTC of the
-    /// session that made the value, which is how it is printed.
-    Ltz(i64, i16),
+    /// A `TIMESTAMP_LTZ`: the instant, and the seconds east of UTC of the
+    /// session that made the value, which is how it is printed. Some time zones
+    /// had an offset with seconds before 1972.
+    Ltz(i64, i32),
     /// A `TIMESTAMP_TZ`: the instant and its minutes east of UTC.
     Tz(i64, i16),
     /// A `BINARY`.
@@ -34,13 +35,13 @@ pub enum Typed {
 
 /// The wall clock of an instant at an offset in minutes.
 fn at(instant: i64, offset: i16) -> i128 {
-    i128::from(instant) + i128::from(offset) * MINUTE
+    i128::from(instant) + i128::from(offset) * 60 * SECOND
 }
 
-/// The minutes east of UTC of `zone` at an instant.
-pub(super) fn offset(instant: i64, zone: Tz) -> Option<i16> {
+/// The seconds east of UTC of `zone` at an instant.
+pub(super) fn offset(instant: i64, zone: Tz) -> Option<i32> {
     let east = local(instant, Some(&zone))? - i128::from(instant);
-    i16::try_from(east / MINUTE).ok()
+    i32::try_from(east / SECOND).ok()
 }
 
 /// A wall clock and its offset as text that the engine reads as an instant.
@@ -76,8 +77,12 @@ impl Typed {
             Self::Date(days) => civil::date_text(*days),
             Self::Time(nanos) => as_text::time(i128::from(*nanos)),
             Self::Ntz(wall) => as_text::timestamp(i128::from(*wall)),
-            Self::Ltz(instant, offset) | Self::Tz(instant, offset) => {
-                ltz::format_ltz(at(*instant, *offset), i128::from(*offset) * MINUTE)
+            Self::Ltz(instant, offset) => {
+                let east = i128::from(*offset) * SECOND;
+                ltz::format_ltz(i128::from(*instant) + east, east)
+            }
+            Self::Tz(instant, offset) => {
+                ltz::format_ltz(at(*instant, *offset), i128::from(*offset) * 60 * SECOND)
             }
             Self::Binary(bytes) => civil::hex_text(bytes),
         }
@@ -99,16 +104,16 @@ impl Typed {
     pub(super) fn read(word: &str) -> Option<Self> {
         let rest = word.strip_prefix('@')?;
         let (kind, rest) = rest.split_at_checked(1)?;
-        let instant = || {
-            let (instant, offset) = rest.split_once('/')?;
-            Some((instant.parse().ok()?, offset.parse().ok()?))
-        };
+        let parts = rest.split_once('/');
         Some(match kind {
             "d" => Self::Date(rest.parse().ok()?),
             "t" => Self::Time(rest.parse().ok()?),
             "n" => Self::Ntz(rest.parse().ok()?),
-            "l" => instant().map(|(at, offset)| Self::Ltz(at, offset))?,
-            "z" => instant().map(|(at, offset)| Self::Tz(at, offset))?,
+            "l" => parts
+                .and_then(|(at, east)| Some(Self::Ltz(at.parse().ok()?, east.parse().ok()?)))?,
+            "z" => {
+                parts.and_then(|(at, east)| Some(Self::Tz(at.parse().ok()?, east.parse().ok()?)))?
+            }
             "b" => {
                 let digits = rest.as_bytes().chunks(2);
                 let byte = |pair| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok();
@@ -141,7 +146,8 @@ impl Typed {
             }
             ("TIMESTAMP_TZ", Self::Tz(instant, offset)) => zoned(at(*instant, *offset), *offset),
             ("TIMESTAMP_TZ", Self::Ltz(instant, _)) => {
-                let offset = offset(*instant, zone)?;
+                // A `TIMESTAMP_TZ` has whole minutes.
+                let offset = i16::try_from(offset(*instant, zone)? / 60).ok()?;
                 zoned(at(*instant, offset), offset)
             }
             _ => return None,
@@ -160,7 +166,7 @@ mod tests {
             Typed::Date(-719_162),
             Typed::Time(3_723_123_456_789),
             Typed::Ntz(-1),
-            Typed::Ltz(1_709_168_523_500_000_000, -480),
+            Typed::Ltz(1_709_168_523_500_000_000, -28_800),
             Typed::Tz(1_709_168_523_500_000_000, 330),
             Typed::Binary(vec![0, 255]),
             Typed::Binary(Vec::new()),

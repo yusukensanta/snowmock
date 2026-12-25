@@ -297,18 +297,23 @@ fn unconvertible(t: &DataType) -> SfError {
     ))
 }
 
+pub(super) fn is_binary(t: &DataType) -> bool {
+    matches!(
+        t,
+        DataType::Binary | DataType::LargeBinary | DataType::BinaryView
+    )
+}
+
 /// Whether [`values`] reads this type.
 pub(super) fn convertible(t: &DataType) -> bool {
     json_type(t)
         || is_timestamp_tz(t)
+        || is_binary(t)
         || matches!(
             t,
             DataType::Date32
                 | DataType::Time64(TimeUnit::Nanosecond)
                 | DataType::Timestamp(TimeUnit::Nanosecond, _)
-                | DataType::Binary
-                | DataType::LargeBinary
-                | DataType::BinaryView
         )
 }
 
@@ -558,7 +563,9 @@ impl Function {
         let known = match self.which {
             // A number or a boolean is read as its text.
             Which::ParseJson => {
-                convertible(first) && matches!(Kind::of(first), None | Some(Kind::Variant))
+                convertible(first)
+                    && !is_binary(first)
+                    && matches!(Kind::of(first), None | Some(Kind::Variant))
             }
             Which::ToJson => json_type(first) && !is_text(first),
             Which::To(Kind::Object) => {

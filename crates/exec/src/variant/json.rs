@@ -5,8 +5,10 @@
 //! - [`Json::stored`], the canonical text that the engine holds and a
 //!   partition stores. It has no white space, sorted keys, and every digit of
 //!   a double, so [`read`] gives the same value back.
+//!   A date, a time, a timestamp or binary is a word that JSON doesn't have
+//!   ([`super::typed`]).
 //! - [`Json::compact`], what `TO_JSON` returns: the same, with a double as
-//!   Snowflake prints one.
+//!   Snowflake prints one, and dates and the like as strings.
 //! - [`Json::pretty`], what a driver receives: that on several lines.
 //!
 //! Numbers follow Snowflake's two kinds. A number written without an exponent
@@ -579,6 +581,7 @@ impl Parser<'_> {
             ',' => Json::Null,
             first => self.value(first, 0)?,
         };
+        let end = self.pos;
         let mut next = self.next();
         // One comma may follow.
         let comma = next == Some(',');
@@ -597,13 +600,14 @@ impl Parser<'_> {
         if c == ',' {
             return Err(more);
         }
-        if !matches!(first, '"' | '\'' | '[' | '{') {
-            return Err(garbage);
-        }
+        let word = !matches!(first, '"' | '\'' | '[' | '{');
         Err(match c {
-            '[' | '{' => more,
+            // Directly after a word it is a part of that.
+            ']' | '}' if !word || self.pos > end => self.misplaced(c).unwrap_or(garbage),
+            '[' | '{' if !word => more,
             ':' => garbage,
-            c => self.misplaced(c).unwrap_or(garbage),
+            c if !word && self.pos == end => self.misplaced(c).unwrap_or(garbage),
+            _ => garbage,
         })
     }
 }

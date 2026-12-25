@@ -318,3 +318,60 @@ fn values_meet_other_types() {
         ),
     ]);
 }
+
+#[test]
+fn a_timestamp_ltz_beside_a_date_is_printed_in_the_sessions_zone() {
+    let want = r#""2024-02-29 01:02:03.500 -0800"|TIMESTAMP_LTZ"#;
+    check(&[
+        (
+            "select x, typeof(x) from (select to_variant(coalesce('2024-02-29 01:02:03.5'::timestamp_ltz, '2024-01-01'::date)) x)",
+            want,
+        ),
+        (
+            "select to_variant(x), typeof(to_variant(x)) from (select '2024-02-29 01:02:03.5'::timestamp_ltz x union all select '2024-01-01'::date) order by x",
+            r#""2024-01-01 00:00:00.000 -0800"|TIMESTAMP_LTZ;"2024-02-29 01:02:03.500 -0800"|TIMESTAMP_LTZ"#,
+        ),
+        (
+            "select to_json(array_agg(x) within group (order by x)) from (select '2024-02-29 01:02:03.5'::timestamp_ltz x union all select '2024-01-01'::date)",
+            r#"["2024-01-01 00:00:00.000 -0800","2024-02-29 01:02:03.500 -0800"]"#,
+        ),
+        (
+            "alter session set timezone = 'Africa/Monrovia'",
+            "Statement executed successfully.",
+        ),
+        // 44 minutes and 30 seconds.
+        (
+            "select to_variant('1970-01-01 00:00:00'::timestamp_ltz)",
+            r#""1970-01-01 00:00:00.000 -0044""#,
+        ),
+    ]);
+}
+
+#[test]
+fn a_variant_beside_a_timestamp_tz_becomes_one() {
+    check(&[(
+        "select to_variant(coalesce(z, '2024-01-01 00:00:00 +0100'::timestamp_tz)), to_variant(iff(false, '2024-01-01 00:00:00 +0100'::timestamp_tz, n)) from td",
+        r#""2024-02-29 01:02:03.500 +0100"|"2024-02-29 01:02:03.500 -0800""#,
+    )]);
+}
+
+#[test]
+fn functions_of_text_read_dates_and_refuse_binary() {
+    check(&[
+        (
+            "select parse_json('2024-01-01'::date)",
+            "100069 Error parsing JSON: garbage in the numeric literal: 2024-01-01 , pos 11",
+        ),
+        (
+            "select to_json(split('2024-01-02'::date, '-')), to_json(strtok_to_array('2024-01-02'::date, '-'))",
+            r#"["2024","01","02"]|["2024","01","02"]"#,
+        ),
+    ]);
+    let (svc, token) = session();
+    for sql in [
+        "select parse_json('3132'::binary)",
+        "select split('00FF'::binary, '0')",
+    ] {
+        assert!(answer(&svc, &token, sql).starts_with("001044 "), "{sql}");
+    }
+}

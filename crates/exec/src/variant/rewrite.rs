@@ -82,11 +82,14 @@ fn takes_values(name: &str) -> bool {
     ours(name) && !implicit::is_marker(name) && !others.contains(&name)
 }
 
-/// Gives each `TIMESTAMP_LTZ` among `args` the time zone it is printed in.
+/// Gives each `TIMESTAMP_LTZ` among `args` the time zone it is printed in. A
+/// conditional or a `UNION` of one and a date is a `TIMESTAMP_NTZ` to the engine
+/// until [`crate::ltz::rewrite`] has seen it, so those get it too; the function
+/// leaves what is a `TIMESTAMP_NTZ` when it runs as it is.
 fn instants(args: &mut [Expr], schema: &DFSchema, zone: &str) -> Result<bool> {
     let mut changed = false;
     for arg in args {
-        if matches!(arg.get_type(schema)?, DataType::Timestamp(_, Some(_))) {
+        if matches!(arg.get_type(schema)?, DataType::Timestamp(..)) {
             *arg = ltz_call(std::mem::take(arg), zone);
             changed = true;
         }
