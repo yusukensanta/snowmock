@@ -197,6 +197,33 @@ impl StageStore {
         })
     }
 
+    /// Moves every file below `from` to the same place below `to`, with what
+    /// is known of it: the stage they belong to has another name.
+    ///
+    /// # Errors
+    /// For an invalid key, or when the object store fails.
+    pub fn rename(&self, from: &str, to: &str) -> SfResult<()> {
+        for mut file in self.list(from)? {
+            let old = file.key.clone();
+            let rest = old.get(from.len()..).unwrap_or_default();
+            file.key = format!("{to}{rest}");
+            let (data, new_data) = (path(DATA, &old)?, path(DATA, &file.key)?);
+            let new_meta = path(META, &file.key)?;
+            futures::executor::block_on(async {
+                self.store
+                    .rename(&data, &new_data)
+                    .await
+                    .map_err(|e| stage_error("rename", e))?;
+                self.store
+                    .put(&new_meta, PutPayload::from(sidecar(&file).into_bytes()))
+                    .await
+                    .map_err(|e| stage_error("rename metadata", e))
+            })?;
+            self.remove(&old)?;
+        }
+        Ok(())
+    }
+
     /// Removes the file `key`. Removing a file that isn't there succeeds.
     ///
     /// # Errors
@@ -300,6 +327,15 @@ mod tests {
             .unwrap();
         assert_ne!(again.md5, put.md5);
         assert_eq!(store.head("s1/a.csv").unwrap(), Some(again));
+
+        store.rename("s10", "s11/new").unwrap();
+        assert_eq!(keys("s10"), Vec::<String>::new());
+        assert_eq!(keys("s11"), ["s11/new/c.csv"]);
+        assert_eq!(store.read("s11/new/c.csv").unwrap(), b"y");
+        assert_eq!(
+            store.head("s11/new/c.csv").unwrap().unwrap().last_modified,
+            at
+        );
 
         store.remove("s1/a.csv").unwrap();
         store.remove("s1/a.csv").unwrap();

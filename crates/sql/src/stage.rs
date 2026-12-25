@@ -231,7 +231,7 @@ impl<'a> Scanner<'a> {
     }
 
     /// A single-quoted string constant at the cursor, with Snowflake's escape
-    /// sequences. An escape that Snowflake's list doesn't have is refused.
+    /// sequences.
     fn string(&mut self) -> SfResult<String> {
         if self.stored {
             return self.stored_string();
@@ -256,13 +256,8 @@ impl<'a> Scanner<'a> {
                     Some('0') => '\0',
                     Some('b') => '\u{8}',
                     Some('f') => '\u{c}',
-                    Some(c @ ('\\' | '\'' | '"')) => c,
-                    Some(c) => {
-                        return Err(SfError::not_supported(format!(
-                            "the escape sequence '\\{c}' in a string constant of this statement; \
-                             write the string between $$ and $$, or '[{c}]' in a pattern"
-                        )));
-                    }
+                    // Before any other character the backslash is dropped.
+                    Some(c) => c,
                     None => return Err(syntax("unterminated string constant")),
                 }),
                 Some(c) => out.push(c),
@@ -1093,8 +1088,14 @@ mod tests {
                 options: vec![("PATTERN".into(), text(".*\\.csv"))],
             })
         );
-        // `\.` is not one of Snowflake's escape sequences.
-        assert_eq!(error("LIST @s PATTERN = '.*\\.csv'").code, "SNOWMOCK-0001");
+        // `\\.` is not one of Snowflake's escape sequences: the backslash goes.
+        assert_eq!(
+            compiled("LIST @s PATTERN = '.*\\.csv'"),
+            Compiled::List(List {
+                location: named(&["S"], ""),
+                options: vec![("PATTERN".into(), text(".*.csv"))],
+            })
+        );
     }
 
     #[test]

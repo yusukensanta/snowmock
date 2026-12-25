@@ -8,11 +8,9 @@
 //! strings gets. A Parquet file's values become text the same way: each in
 //! the form that Snowflake's cast from a string reads.
 //!
-//! Only what Snowflake's documentation states is done here. Where it leaves
-//! the result open (a backslash in an unenclosed field, an enclosed field that
-//! is one of the `NULL_IF` strings), the file is refused with `SNOWMOCK-0001`
-//! instead of being loaded in a way that may differ. `docs/internals/stages.md`
-//! lists these cases.
+//! What a field means, and the error for a file that can't be read, follow
+//! what a Snowflake account answered (`docs/internals/stages.md` has the
+//! recordings).
 
 use std::io::Read;
 
@@ -55,6 +53,8 @@ pub struct CsvFormat {
     /// `ERROR_ON_COLUMN_COUNT_MISMATCH`: whether a record must have exactly
     /// one field for each column. The caller checks this.
     pub error_on_column_count_mismatch: bool,
+    /// `SKIP_BLANK_LINES`: whether a line with nothing in it is no record.
+    pub skip_blank_lines: bool,
 }
 
 impl Default for CsvFormat {
@@ -68,6 +68,7 @@ impl Default for CsvFormat {
             empty_field_as_null: true,
             escape_unenclosed: Some('\\'),
             error_on_column_count_mismatch: true,
+            skip_blank_lines: false,
         }
     }
 }
@@ -77,8 +78,60 @@ impl Default for CsvFormat {
 pub struct Record {
     /// The line the record starts on, counted from 1 over the whole file.
     pub line: u64,
+    /// Its number among the file's records, counted from 1 after the header.
+    pub row: u64,
     /// Its fields; `None` is NULL.
     pub fields: Vec<Option<String>>,
+    /// Where each field starts in its line, counted from 1.
+    pub starts: Vec<usize>,
+    /// The line and the position in it right after the record's last field.
+    pub end: (u64, usize),
+    /// Whether the file ends with this record.
+    pub last: bool,
+}
+
+/// A place in a file that can't be read as the format says, as Snowflake
+/// reports it. The caller adds the names of the table and the column.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Problem {
+    /// Snowflake's error code.
+    pub code: &'static str,
+    /// Its SQLSTATE.
+    pub sqlstate: &'static str,
+    /// What is wrong.
+    pub message: String,
+    /// The line, counted from 1.
+    pub line: u64,
+    /// The position in the line, counted from 1.
+    pub character: usize,
+    /// The record's number, counted from 1.
+    pub row: u64,
+    /// The index of the field in the record, counted from 0.
+    pub field: usize,
+}
+
+/// Why a file was not read.
+#[derive(Debug, Clone)]
+pub enum CsvError {
+    /// The file's content is wrong at a place.
+    Problem(Problem),
+    /// Any other reason, such as a case snowmock doesn't support.
+    Other(SfError),
+}
+
+impl From<SfError> for CsvError {
+    fn from(e: SfError) -> Self {
+        Self::Other(e)
+    }
+}
+
+/// The records of a CSV file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Parsed {
+    /// The records, without the blank lines that `SKIP_BLANK_LINES` skips.
+    pub records: Vec<Record>,
+    /// How many records were parsed, the skipped blank lines included.
+    pub parsed: u64,
 }
 
 /// The first bytes of every gzip stream.
@@ -91,7 +144,7 @@ const OTHER_COMPRESSIONS: [&str; 6] = [".bz2", ".zst", ".br", ".deflate", ".raw_
 ///
 /// # Errors
 /// `SNOWMOCK-0001` for a compression other than gzip and for text that is not
-/// UTF-8; an error that names the file when it is not the gzip it should be.
+/// UTF-8; `100079` when the file is not the gzip it should be.
 pub fn text(file: &str, bytes: Vec<u8>, compression: Compression) -> SfResult<String> {
     let lower = file.to_ascii_lowercase();
     let gzip = match compression {
@@ -110,11 +163,14 @@ pub fn text(file: &str, bytes: Vec<u8>, compression: Compression) -> SfResult<St
         let mut out = Vec::new();
         flate2::read::MultiGzDecoder::new(bytes.as_slice())
             .read_to_end(&mut out)
-            .map_err(|e| {
+            .map_err(|_| {
                 SfError::new(
-                    "100134",
+                    "100079",
                     "22000",
-                    format!("Error reading compressed file '{file}': {e}"),
+                    format!(
+                        "Invalid data encountered during decompression for file: '{file}',\
+                         compression type used: 'GZIP', cause: 'data error'"
+                    ),
                 )
             })?;
         out
@@ -131,30 +187,16 @@ pub fn text(file: &str, bytes: Vec<u8>, compression: Compression) -> SfResult<St
     })
 }
 
-/// Where a file can't be read as CSV.
-fn parse_error(code: &str, message: &str, file: &str, line: u64, character: usize) -> SfError {
-    SfError::new(
-        code,
-        "22000",
-        format!("{message}\n  File '{file}', line {line}, character {character}"),
-    )
-}
-
 struct Reader<'a> {
-    file: &'a str,
     format: &'a CsvFormat,
+    /// How many fields a record is expected to have.
+    columns: usize,
     chars: std::iter::Peekable<std::str::Chars<'a>>,
     line: u64,
     /// Position in the line, counted from 1.
     character: usize,
-}
-
-/// How a field ended.
-#[derive(PartialEq)]
-enum End {
-    Field,
-    Record,
-    File,
+    /// The number of the record being read.
+    row: u64,
 }
 
 impl Reader<'_> {
@@ -169,59 +211,58 @@ impl Reader<'_> {
         Some(c)
     }
 
-    /// Consumes a record end at the cursor (`\n` or `\r\n`), if there is one.
-    fn record_end(&mut self) -> bool {
+    /// Whether a record end (`\n` or `\r\n`) is at the cursor.
+    fn at_record_end(&mut self) -> bool {
         match self.chars.peek() {
-            Some('\n') => {
-                self.next();
-                true
-            }
+            Some('\n') => true,
             Some('\r') => {
                 let mut ahead = self.chars.clone();
                 ahead.next();
-                if ahead.next() == Some('\n') {
-                    self.next();
-                    self.next();
-                    true
-                } else {
-                    false
-                }
+                ahead.next() == Some('\n')
             }
             _ => false,
         }
     }
 
-    /// What follows a field: a delimiter, a record end or the end of the file.
-    fn end(&mut self) -> Option<End> {
-        if self.chars.peek().is_none() {
-            return Some(End::File);
-        }
-        if self.record_end() {
-            return Some(End::Record);
-        }
-        if self.chars.peek() == Some(&self.format.field_delimiter) {
+    /// Consumes the record end at the cursor.
+    fn take_record_end(&mut self) {
+        if self.chars.peek() == Some(&'\r') {
             self.next();
-            return Some(End::Field);
         }
-        None
+        self.next();
     }
 
-    fn enclosed(&mut self, quote: char) -> SfResult<(Option<String>, End)> {
-        let (line, character) = (self.line, self.character);
+    fn problem(
+        &self,
+        code: &'static str,
+        message: String,
+        at: (u64, usize),
+        field: usize,
+    ) -> CsvError {
+        CsvError::Problem(Problem {
+            code,
+            sqlstate: "22000",
+            message,
+            line: at.0,
+            character: at.1,
+            row: self.row,
+            field,
+        })
+    }
+
+    /// A field in the enclosing character: it runs to the next one that
+    /// isn't doubled, over delimiters and line ends.
+    fn enclosed(&mut self, quote: char, field: usize) -> Result<Option<String>, CsvError> {
+        let start = (self.line, self.character);
         self.next();
         let mut text = String::new();
         loop {
             match self.next() {
                 None => {
-                    return Err(parse_error(
-                        "100066",
-                        &format!(
-                            "End of file reached while still inside a field enclosed by '{quote}'"
-                        ),
-                        self.file,
-                        line,
-                        character,
-                    ));
+                    let message = format!(
+                        "matching enclosing character '{quote}' not found before end of file"
+                    );
+                    return Err(self.problem("100014", message, start, field));
                 }
                 Some(c) if c == quote => {
                     if self.chars.peek() == Some(&quote) {
@@ -234,88 +275,108 @@ impl Reader<'_> {
                 Some(c) => text.push(c),
             }
         }
-        let Some(end) = self.end() else {
-            let found = self.chars.peek().copied().unwrap_or_default();
-            return Err(parse_error(
-                "100065",
-                &format!(
-                    "Found character '{found}' instead of field delimiter '{}'",
-                    self.format.field_delimiter
-                ),
-                self.file,
-                self.line,
-                self.character,
-            ));
-        };
-        if self.format.null_if.contains(&text) {
-            return Err(SfError::not_supported(format!(
-                "COPY of an enclosed field that is one of the NULL_IF strings ('{}', line {line} of '{}')",
-                text, self.file
-            )));
+        let delimiter = self.format.field_delimiter;
+        match self.chars.peek().copied() {
+            None => {}
+            Some(c) if c == delimiter => {}
+            Some(_) if self.at_record_end() => {}
+            // In the last column only a record can end.
+            Some(found) if field + 1 == self.columns => {
+                let message =
+                    format!("Found character '{found}' instead of record delimiter '\\n'");
+                return Err(self.problem("100066", message, (self.line, self.character), field));
+            }
+            Some(found) => {
+                let message =
+                    format!("Found character '{found}' instead of field delimiter '{delimiter}'");
+                return Err(self.problem("100065", message, (self.line, self.character), field));
+            }
         }
-        Ok((Some(text), end))
+        // NULL_IF holds for a field in the enclosing character too.
+        Ok((!self.format.null_if.contains(&text)).then_some(text))
     }
 
-    fn unenclosed(&mut self) -> SfResult<(Option<String>, End)> {
-        let line = self.line;
-        let mut text = String::new();
-        let end = loop {
-            if let Some(end) = self.end() {
-                break end;
+    /// A field outside the enclosing character: it runs to the next
+    /// delimiter or record end. The escape character takes that meaning from
+    /// a delimiter and from itself, and stands for itself before anything else.
+    fn unenclosed(&mut self) -> Option<String> {
+        let delimiter = self.format.field_delimiter;
+        let (mut raw, mut text) = (String::new(), String::new());
+        while let Some(&c) = self.chars.peek() {
+            if c == delimiter || self.at_record_end() {
+                break;
             }
-            text.extend(self.next());
-        };
-        if self.format.null_if.contains(&text) {
-            return Ok((None, end));
+            self.next();
+            raw.push(c);
+            if Some(c) == self.format.escape_unenclosed
+                && let Some(&escaped) = self.chars.peek()
+                && (escaped == delimiter || escaped == c)
+            {
+                self.next();
+                raw.push(escaped);
+                text.push(escaped);
+            } else {
+                text.push(c);
+            }
         }
-        if let Some(escape) = self.format.escape_unenclosed
-            && text.contains(escape)
-        {
-            return Err(SfError::not_supported(format!(
-                "COPY of an unenclosed field with the escape character '{escape}' (line {line} of '{}'); \
-                 ESCAPE_UNENCLOSED_FIELD = NONE loads it as it is",
-                self.file
-            )));
+        // NULL_IF is compared with the field as it is written.
+        if self.format.null_if.contains(&raw) {
+            return None;
         }
         if text.is_empty() && self.format.empty_field_as_null {
-            return Ok((None, end));
+            return None;
         }
-        Ok((Some(text), end))
+        Some(text)
     }
 
-    fn record(&mut self) -> SfResult<Record> {
+    fn record(&mut self) -> Result<Record, CsvError> {
         let line = self.line;
-        let mut fields = Vec::new();
+        let (mut fields, mut starts) = (Vec::new(), Vec::new());
         loop {
-            let (field, end) = match self.format.enclosed_by {
-                Some(quote) if self.chars.peek() == Some(&quote) => self.enclosed(quote)?,
-                _ => self.unenclosed()?,
+            starts.push(self.character);
+            let field = match self.format.enclosed_by {
+                Some(quote) if self.chars.peek() == Some(&quote) => {
+                    self.enclosed(quote, fields.len())?
+                }
+                _ => self.unenclosed(),
             };
             fields.push(field);
-            if end != End::Field {
-                return Ok(Record { line, fields });
+            if self.chars.peek() == Some(&self.format.field_delimiter) {
+                self.next();
+                continue;
             }
+            let end = (self.line, self.character);
+            if self.at_record_end() {
+                self.take_record_end();
+            }
+            return Ok(Record {
+                line,
+                row: self.row,
+                fields,
+                starts,
+                end,
+                last: self.chars.peek().is_none(),
+            });
         }
     }
 }
 
-/// Splits the text of a CSV file into records.
+/// Splits the text of a CSV file into records. `columns` is how many fields a
+/// record is expected to have, which only an error message depends on.
 ///
 /// A record ends at a line feed, with or without a carriage return before it,
-/// and the last one may end with the file. A field that starts with the
-/// enclosing character runs to the next one that isn't doubled, over
-/// delimiters and line ends.
+/// and the last one may end with the file.
 ///
 /// # Errors
-/// `100065` and `100066` for a field whose enclosure doesn't end where a field
-/// can end; `SNOWMOCK-0001` for the cases named in the module's description.
-pub fn csv(file: &str, text: &str, format: &CsvFormat) -> SfResult<Vec<Record>> {
+/// A [`Problem`] for a field whose enclosure doesn't end where a field can end.
+pub fn csv(text: &str, format: &CsvFormat, columns: usize) -> Result<Parsed, CsvError> {
     let mut reader = Reader {
-        file,
         format,
+        columns,
         chars: text.chars().peekable(),
         line: 1,
         character: 1,
+        row: 0,
     };
     // A header is lines, whatever they hold: enclosures don't count.
     while reader.line <= format.skip_header {
@@ -325,9 +386,17 @@ pub fn csv(file: &str, text: &str, format: &CsvFormat) -> SfResult<Vec<Record>> 
     }
     let mut records = Vec::new();
     while reader.chars.peek().is_some() {
+        reader.row += 1;
+        if format.skip_blank_lines && reader.at_record_end() {
+            reader.take_record_end();
+            continue;
+        }
         records.push(reader.record()?);
     }
-    Ok(records)
+    Ok(Parsed {
+        records,
+        parsed: reader.row,
+    })
 }
 
 /// The rows of a file whose records are objects (Parquet), by column.
@@ -561,12 +630,26 @@ mod tests {
     use super::*;
     use std::io::Write;
 
+    fn parsed(text: &str, format: &CsvFormat) -> Parsed {
+        match csv(text, format, 2) {
+            Ok(parsed) => parsed,
+            Err(e) => panic!("{e:?}"),
+        }
+    }
+
     fn fields(text: &str, format: &CsvFormat) -> Vec<Vec<Option<String>>> {
-        csv("f.csv", text, format)
-            .unwrap()
+        parsed(text, format)
+            .records
             .into_iter()
             .map(|r| r.fields)
             .collect()
+    }
+
+    fn problem(text: &str, format: &CsvFormat, columns: usize) -> Problem {
+        match csv(text, format, columns) {
+            Err(CsvError::Problem(problem)) => problem,
+            other => panic!("{other:?}"),
+        }
     }
 
     fn row(cells: &[Option<&str>]) -> Vec<Option<String>> {
@@ -586,14 +669,50 @@ mod tests {
     }
 
     #[test]
+    fn records_know_where_they_and_their_fields_are() {
+        let records = parsed("1,ab\n\n22,c", &CsvFormat::default()).records;
+        let places: Vec<_> = records
+            .iter()
+            .map(|r| (r.line, r.row, r.starts.clone(), r.end, r.last))
+            .collect();
+        assert_eq!(
+            places,
+            [
+                (1, 1, vec![1, 3], (1, 5), false),
+                // An empty line is a record of one empty field.
+                (2, 2, vec![1], (2, 1), false),
+                (3, 3, vec![1, 4], (3, 5), true),
+            ]
+        );
+        assert_eq!(records[1].fields, row(&[None]));
+    }
+
+    #[test]
+    fn blank_lines_are_skipped_only_when_asked() {
+        let skipping = CsvFormat {
+            skip_blank_lines: true,
+            ..CsvFormat::default()
+        };
+        // Recorded: rows_parsed counts the blank line, rows_loaded doesn't.
+        let read = parsed("1,a\n\n2,b\n", &skipping);
+        assert_eq!(read.parsed, 3);
+        assert_eq!(
+            read.records.iter().map(|r| r.row).collect::<Vec<_>>(),
+            [1, 3]
+        );
+        assert_eq!(
+            parsed("1,a\n\n2,b\n", &CsvFormat::default()).records.len(),
+            3
+        );
+    }
+
+    #[test]
     fn empty_fields_and_null_if() {
         let mut f = CsvFormat::default();
         assert_eq!(
             fields("1,,\\N,x\n", &f),
             vec![row(&[Some("1"), None, None, Some("x")])]
         );
-        // An empty line is a record of one empty field.
-        assert_eq!(fields("\n", &f), vec![row(&[None])]);
         f.empty_field_as_null = false;
         f.null_if = vec!["NULL".into(), "n/a".into()];
         f.escape_unenclosed = None;
@@ -604,30 +723,53 @@ mod tests {
     }
 
     #[test]
+    fn the_escape_character_outside_an_enclosure() {
+        // Recorded on Snowflake with the default format: only a delimiter
+        // and the escape character itself are escaped.
+        let f = CsvFormat::default();
+        let name = |line: &str| fields(line, &f)[0][1].clone();
+        assert_eq!(name("1,a\\,b\n").as_deref(), Some("a,b"));
+        assert_eq!(name("2,a\\nb\n").as_deref(), Some("a\\nb"));
+        assert_eq!(name("3,C:\\tm\n").as_deref(), Some("C:\\tm"));
+        assert_eq!(name("4,\\N\n"), None);
+        assert_eq!(name("5,x\\\\y\n").as_deref(), Some("x\\y"));
+        assert_eq!(name("6,q\\zq\n").as_deref(), Some("q\\zq"));
+        // Without an escape character every backslash is data.
+        let plain = CsvFormat {
+            escape_unenclosed: None,
+            ..CsvFormat::default()
+        };
+        assert_eq!(
+            fields("1,a\\,b\n", &plain),
+            vec![row(&[Some("1"), Some("a\\"), Some("b")])]
+        );
+    }
+
+    #[test]
     fn enclosed_fields_hold_delimiters_line_ends_and_doubled_quotes() {
         let f = CsvFormat {
             enclosed_by: Some('"'),
+            null_if: vec!["NULL".into()],
             ..CsvFormat::default()
         };
-        let records = csv(
-            "f.csv",
-            "1,\"a,b\"\n2,\"x\ny\"\n3,\"say \"\"hi\"\"\",\"\"\n4,z\n",
-            &f,
-        )
-        .unwrap();
+        let text = "1,\"a,b\"\n2,\"x\ny\"\n3,\"say \"\"hi\"\"\"\n4,\"\"\n5,\"NULL\"\n6,z\n";
+        let records = parsed(text, &f).records;
         assert_eq!(
             records.iter().map(|r| r.fields.clone()).collect::<Vec<_>>(),
             vec![
                 row(&[Some("1"), Some("a,b")]),
                 row(&[Some("2"), Some("x\ny")]),
-                // An enclosed field with nothing in it is an empty string, not NULL.
-                row(&[Some("3"), Some("say \"hi\""), Some("")]),
-                row(&[Some("4"), Some("z")]),
+                row(&[Some("3"), Some("say \"hi\"")]),
+                // Recorded: an enclosed field with nothing in it is an empty
+                // string, and an enclosed NULL_IF string is NULL.
+                row(&[Some("4"), Some("")]),
+                row(&[Some("5"), None]),
+                row(&[Some("6"), Some("z")]),
             ]
         );
         assert_eq!(
             records.iter().map(|r| r.line).collect::<Vec<_>>(),
-            [1, 2, 4, 5],
+            [1, 2, 4, 5, 6, 7],
             "a record's line is where it starts"
         );
         // Without the option, quotes are data.
@@ -643,21 +785,65 @@ mod tests {
     }
 
     #[test]
-    fn enclosures_that_do_not_end_at_a_field_end_are_errors() {
+    fn enclosures_that_do_not_end_at_a_field_end_are_problems() {
+        // The codes, messages and places are recorded from Snowflake.
         let f = CsvFormat {
             enclosed_by: Some('"'),
             ..CsvFormat::default()
         };
-        let e = csv("f.csv", "1,\"a\"b\n", &f).unwrap_err();
-        assert_eq!(e.code, "100065");
-        assert!(
-            e.message.contains("File 'f.csv', line 1, character 6"),
-            "{}",
-            e.message
+        let last = problem("1,\"a\"b\n", &f, 2);
+        assert_eq!(
+            (
+                last.code,
+                last.message.as_str(),
+                last.line,
+                last.character,
+                last.row,
+                last.field
+            ),
+            (
+                "100066",
+                "Found character 'b' instead of record delimiter '\\n'",
+                1,
+                6,
+                1,
+                1
+            )
         );
-        let e = csv("f.csv", "1,ok\n2,\"open\n", &f).unwrap_err();
-        assert_eq!(e.code, "100066");
-        assert!(e.message.contains("line 2, character 3"), "{}", e.message);
+        let inner = problem("\"1\"x,a\n", &f, 2);
+        assert_eq!(
+            (
+                inner.code,
+                inner.message.as_str(),
+                inner.line,
+                inner.character,
+                inner.field
+            ),
+            (
+                "100065",
+                "Found character 'x' instead of field delimiter ','",
+                1,
+                4,
+                0
+            )
+        );
+        let open = problem("1,\"open\n", &f, 2);
+        assert_eq!(
+            (
+                open.code,
+                open.message.as_str(),
+                open.line,
+                open.character,
+                open.field
+            ),
+            (
+                "100014",
+                "matching enclosing character '\"' not found before end of file",
+                1,
+                3,
+                1
+            )
+        );
     }
 
     #[test]
@@ -667,10 +853,10 @@ mod tests {
             skip_header: 2,
             ..CsvFormat::default()
         };
-        let records = csv("f.csv", "id|\"name\nx|y\n1|a,b\n", &f).unwrap();
+        let records = parsed("id|\"name\nx|y\n1|a,b\n", &f).records;
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].fields, row(&[Some("1"), Some("a,b")]));
-        assert_eq!(records[0].line, 3);
+        assert_eq!((records[0].line, records[0].row), (3, 1));
         // More header lines than the file has: no records.
         assert_eq!(fields("a\n", &f), Vec::<Vec<_>>::new());
         let tab = CsvFormat {
@@ -681,33 +867,6 @@ mod tests {
             fields("1\ta b\n", &tab),
             vec![row(&[Some("1"), Some("a b")])]
         );
-    }
-
-    #[test]
-    fn what_the_documentation_leaves_open_is_refused() {
-        let quoted = CsvFormat {
-            enclosed_by: Some('"'),
-            null_if: vec!["NULL".into()],
-            ..CsvFormat::default()
-        };
-        assert_eq!(
-            csv("f.csv", "\"NULL\"\n", &quoted).unwrap_err().code,
-            "SNOWMOCK-0001"
-        );
-        let e = csv("f.csv", "1,a\\,b\n", &CsvFormat::default()).unwrap_err();
-        assert_eq!(e.code, "SNOWMOCK-0001");
-        // Without an escape character the backslash is data.
-        let plain = CsvFormat {
-            escape_unenclosed: None,
-            ..CsvFormat::default()
-        };
-        assert_eq!(fields("C:\\tmp\n", &plain), vec![row(&[Some("C:\\tmp")])]);
-        // Inside an enclosure it is data in any case (ESCAPE is NONE).
-        let f = CsvFormat {
-            enclosed_by: Some('"'),
-            ..CsvFormat::default()
-        };
-        assert_eq!(fields("\"C:\\tmp\"\n", &f), vec![row(&[Some("C:\\tmp")])]);
     }
 
     #[test]
@@ -869,11 +1028,13 @@ mod tests {
             text("a.csv", b"\xef\xbb\xbf1,2\n".to_vec(), Compression::None).unwrap(),
             "1,2\n"
         );
+        let not_gzip = text("a.csv", b"1,2\n".to_vec(), Compression::Gzip).unwrap_err();
         assert_eq!(
-            text("a.csv", b"1,2\n".to_vec(), Compression::Gzip)
-                .unwrap_err()
-                .code,
-            "100134"
+            (not_gzip.code.as_str(), not_gzip.message.as_str()),
+            (
+                "100079",
+                "Invalid data encountered during decompression for file: 'a.csv',compression type used: 'GZIP', cause: 'data error'"
+            )
         );
         assert_eq!(
             text("a.csv.bz2", b"BZh".to_vec(), Compression::Auto)

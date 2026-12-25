@@ -179,9 +179,9 @@ def test_a_bad_record_loads_nothing(cur, tmp_path):
     put(cur, tmp_path / "*.csv")
     with pytest.raises(ProgrammingError) as failed:
         cur.execute("COPY INTO t FROM @s")
-    assert failed.value.errno == 100080
+    assert failed.value.errno == 100068
     assert failed.value.sqlstate == "22000"
-    assert "File 's/bad.csv.gz', line 2" in failed.value.msg
+    assert "File 'bad.csv.gz', line 2, character 4" in failed.value.msg
     cur.execute("select count(*) from t")
     assert cur.fetchone() == (0,)
 
