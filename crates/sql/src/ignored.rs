@@ -5,9 +5,11 @@
 //! every row and `t AT(OFFSET => -3600)` the current table, without an error (#354). So
 //! each such clause is refused here, before the statement goes anywhere.
 //!
-//! Every pattern below names all the fields of its type, and none ends in `..`. A new
-//! version of the parser that adds a field then fails to compile here, and whoever
-//! updates it has to decide whether the engine applies the field.
+//! The patterns for `Query`, `Select`, `Join` and the three table factors that the engine
+//! plans (a table, a subquery, a function) name all their fields, without `..`. A new
+//! version of the parser that adds a field to one of them then fails to compile here, and
+//! whoever updates it has to decide whether the engine applies the field. Other types
+//! aren't covered: the types of an alias's columns (`t AS x (a INT)`) are still dropped.
 
 use std::ops::ControlFlow;
 
@@ -31,6 +33,21 @@ struct Ignored;
 
 fn refuse(clause: &str) -> ControlFlow<SfError> {
     ControlFlow::Break(SfError::not_supported(clause))
+}
+
+/// Refuses a `GLOBAL` before one of `joins`, which the engine doesn't read.
+fn global_join(joins: &[Join]) -> ControlFlow<SfError> {
+    for join in joins {
+        let Join {
+            relation: _,
+            global,
+            join_operator: _,
+        } = join;
+        if *global {
+            return refuse("GLOBAL before a join");
+        }
+    }
+    ControlFlow::Continue(())
 }
 
 impl Visitor for Ignored {
@@ -86,7 +103,8 @@ impl Visitor for Ignored {
             exclude,
             into,
             from,
-            // The engine refuses these three and `sort_by`.
+            // The engine refuses `lateral_views`, `cluster_by` and `sort_by`, and a
+            // `distribute_by` only repartitions.
             lateral_views: _,
             prewhere,
             selection: _,
@@ -122,16 +140,7 @@ impl Visitor for Ignored {
             return refuse("SELECT AS STRUCT and SELECT AS VALUE");
         }
         for table in from {
-            for join in &table.joins {
-                let Join {
-                    relation: _,
-                    global,
-                    join_operator: _,
-                } = join;
-                if *global {
-                    return refuse("GLOBAL before a join");
-                }
-            }
+            global_join(&table.joins)?;
         }
         ControlFlow::Continue(())
     }
@@ -204,12 +213,15 @@ impl Visitor for Ignored {
                     return refuse("WITH ORDINALITY");
                 }
             }
+            TableFactor::NestedJoin {
+                table_with_joins,
+                alias: _,
+            } => global_join(&table_with_joins.joins)?,
             // The engine plans every field of these, or refuses the whole factor.
             TableFactor::TableFunction { .. }
             | TableFactor::UNNEST { .. }
             | TableFactor::JsonTable { .. }
             | TableFactor::OpenJsonTable { .. }
-            | TableFactor::NestedJoin { .. }
             | TableFactor::Pivot { .. }
             | TableFactor::Unpivot { .. }
             | TableFactor::UnpivotExpr { .. }
@@ -287,6 +299,14 @@ mod tests {
                 "CONNECT BY",
             ),
             ("select id from t for share", "FOR SHARE"),
+            (
+                "select count(*) from t x global join u on x.id = u.id",
+                "GLOBAL",
+            ),
+            (
+                "select count(*) from (t x global join u on x.id = u.id)",
+                "GLOBAL",
+            ),
             ("select id into x from t", "INTO"),
             ("select id from t with (nolock)", "hint"),
             ("select id from t for json auto", "FOR JSON"),
