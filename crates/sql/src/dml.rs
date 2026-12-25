@@ -231,6 +231,12 @@ pub(crate) fn update(mut update: Update, sql: &str) -> SfResult<Compiled> {
     if let Some(from) = from {
         return merge::update_from(table, assignments, from, selection, sql);
     }
+    if assignments.iter().any(merge::has_window)
+        || selection.as_ref().is_some_and(merge::has_window)
+    {
+        // It would be computed over every row of the table, not the matched ones.
+        return Err(SfError::not_supported("a window function in an UPDATE"));
+    }
     let (name, qualifier) = target(&table, "UPDATE")?;
     let mut query = template(UPDATE)?;
     let SetExpr::Select(outer) = query.body.as_mut() else {
@@ -420,6 +426,11 @@ mod tests {
                 "UPDATE ... FROM with several tables",
             ),
             ("update t set (a, b) = (1, 2)", "SET (a, b)"),
+            ("update t set n = sum(n) over ()", "window function"),
+            (
+                "update t set n = 1 where row_number() over (order by n) = 1",
+                "window function",
+            ),
             ("truncate table t, u", "several tables"),
             ("delete from t at (offset => -60) where a = 1", ""),
             ("update t join u on t.k = u.k set t.a = 1", "join"),

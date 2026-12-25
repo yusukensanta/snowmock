@@ -228,7 +228,7 @@ impl StatementKind {
             Compiled::ConstSelect(_) | Compiled::Query(_) | Compiled::InferSchema(_) => {
                 Self::Select
             }
-            Compiled::Insert { .. } => Self::Insert,
+            Compiled::Insert { .. } | Compiled::InsertOverwrite { .. } => Self::Insert,
             Compiled::Update { .. } => Self::Update,
             Compiled::Delete { .. } => Self::Delete,
             Compiled::Merge(merge) => match merge.statement {

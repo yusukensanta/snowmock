@@ -189,7 +189,7 @@ fn source_qualifier(source: &TableFactor, statement: &str) -> SfResult<Ident> {
 }
 
 /// Whether a condition or a clause has a window function, at any depth.
-fn has_window(tree: &impl Visit) -> bool {
+pub(crate) fn has_window(tree: &impl Visit) -> bool {
     visit_expressions(tree, |e| match e {
         Expr::Function(function) if function.over.is_some() => ControlFlow::Break(()),
         _ => ControlFlow::Continue(()),

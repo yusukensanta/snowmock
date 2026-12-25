@@ -1,0 +1,186 @@
+//! `INSERT OVERWRITE` through the service, with the statements of
+//! `scripts/record/cases/round1/14_insert.sql`, and two points of issue #406.
+//! Not recorded from Snowflake yet; see `docs/internals/micro-partitions.md`.
+
+#![allow(clippy::unwrap_used)]
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use snowmock_core::{Timestamp, Value, VirtualClock};
+use snowmock_service::{Bind, Credentials, QueryOutcome, RequestedContext, Service, StatementKind};
+
+struct Session {
+    svc: Service,
+    token: String,
+}
+
+fn session() -> Session {
+    let svc = Service::new(Arc::new(VirtualClock::starting_at(Timestamp::from_micros(
+        0,
+    ))));
+    let token = svc
+        .login(
+            &Credentials {
+                account: None,
+                user: Some("overwrite".into()),
+            },
+            &RequestedContext::default(),
+        )
+        .unwrap()
+        .session_token;
+    let session = Session { svc, token };
+    session.run("create database d");
+    session
+}
+
+impl Session {
+    fn run(&self, sql: &str) -> QueryOutcome {
+        self.svc
+            .execute(&self.token, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {}", e.error))
+    }
+
+    fn code(&self, sql: &str) -> String {
+        match self.svc.execute(&self.token, sql) {
+            Err(e) => e.error.code,
+            Ok(out) => panic!("{sql}: {:?}", out.rows),
+        }
+    }
+
+    fn rows(&self, sql: &str) -> Vec<String> {
+        cells(&self.run(sql))
+    }
+}
+
+fn cells(out: &QueryOutcome) -> Vec<String> {
+    out.rows
+        .iter()
+        .map(|row| {
+            row.iter()
+                .map(|v| match v {
+                    Value::Null => "NULL".to_string(),
+                    Value::Text(t) => t.clone(),
+                    Value::Number { unscaled, scale: 0 } => unscaled.to_string(),
+                    other => format!("{other:?}"),
+                })
+                .collect::<Vec<_>>()
+                .join("|")
+        })
+        .collect()
+}
+
+#[test]
+fn the_new_rows_replace_the_table_s() {
+    let s = session();
+    s.run("create table i2 (id int, v varchar default 'dflt')");
+    s.run("insert into i2 values (1, 'a'), (2, 'b'), (3, 'c')");
+    let out = s.run("insert overwrite into i2 values (10, 'x')");
+    assert_eq!(out.kind, StatementKind::Insert);
+    assert_eq!(out.columns[0].name, "number of rows inserted");
+    // The count is of the inserted rows only.
+    assert_eq!(cells(&out), ["1"]);
+    assert_eq!(s.rows("select * from i2"), ["10|x"]);
+    assert_eq!(
+        s.rows("insert overwrite into d.public.i2 select 20, 'y' union all select 21, 'z'"),
+        ["2"]
+    );
+    assert_eq!(s.rows("select * from i2 order by id"), ["20|y", "21|z"]);
+    assert_eq!(s.rows("insert overwrite into i2 (id) values (30)"), ["1"]);
+    assert_eq!(s.rows("select * from i2"), ["30|dflt"]);
+    // The source reads the table as it was.
+    s.run("insert into i2 values (1, 'a'), (2, 'b')");
+    assert_eq!(
+        s.rows("insert overwrite into i2 select id * 10, v from i2 where id < 30"),
+        ["2"]
+    );
+    assert_eq!(s.rows("select * from i2 order by id"), ["10|a", "20|b"]);
+    // An empty source leaves the table empty, and it takes rows again.
+    assert_eq!(
+        s.rows("insert overwrite into i2 select * from i2 where false"),
+        ["0"]
+    );
+    assert_eq!(s.rows("select count(*) from i2"), ["0"]);
+    s.run("insert into i2 (id) values (1)");
+    assert_eq!(s.rows("select * from i2"), ["1|dflt"]);
+    // A bind, and a describe that changes nothing.
+    let sql = "insert overwrite into i2 values (?, ?)";
+    let described = s.svc.describe(&s.token, sql, &BTreeMap::new()).unwrap();
+    assert_eq!(described.columns[0].name, "number of rows inserted");
+    assert_eq!(s.rows("select * from i2"), ["1|dflt"]);
+    let binds = BTreeMap::from([
+        (1, Bind::new("FIXED", Some("7"))),
+        (2, Bind::new("TEXT", Some("seven"))),
+    ]);
+    s.svc.execute_with_binds(&s.token, sql, &binds).unwrap();
+    assert_eq!(s.rows("select * from i2"), ["7|seven"]);
+}
+
+#[test]
+fn a_failed_overwrite_keeps_the_old_rows() {
+    let s = session();
+    s.run("create table i4 (id int not null, v varchar(2))");
+    s.run("insert into i4 values (1, 'a'), (2, 'b')");
+    for (sql, code) in [
+        ("insert overwrite into i4 values (3, 'toolong')", "100074"),
+        ("insert overwrite into i4 values (null, 'c')", "100072"),
+        ("insert overwrite into i4 select 'abc', 'c'", "100038"),
+        (
+            "insert overwrite into i4 values (1, 'a', 'extra')",
+            "002020",
+        ),
+        ("insert overwrite into i4 (nope) values (1)", "000904"),
+        ("insert overwrite into nope values (1)", "002003"),
+        ("insert overwrite i4 values (1, 'a')", "SNOWMOCK-0001"),
+        ("insert overwrite table i4 values (1, 'a')", "SNOWMOCK-0001"),
+    ] {
+        assert_eq!(s.code(sql), code, "{sql}");
+    }
+    assert_eq!(s.rows("select * from i4 order by id"), ["1|a", "2|b"]);
+}
+
+/// Issue #406, points 3 and 5.
+#[test]
+fn an_update_that_snowmock_cannot_run_changes_nothing() {
+    let s = session();
+    s.run("create table t (id int, n int)");
+    s.run("insert into t values (1, 10), (2, 20)");
+    // A window function would be computed over the whole table.
+    assert_eq!(s.code("update t set n = sum(n) over ()"), "SNOWMOCK-0001");
+    assert_eq!(
+        s.code("update t set n = 0 where rank() over (order by n) = 1"),
+        "SNOWMOCK-0001"
+    );
+    assert_eq!(s.rows("select * from t order by id"), ["1|10", "2|20"]);
+    // A column with a name the rewrite uses: the statement fails, and never
+    // writes a NULL.
+    for name in ["__SNOWMOCK_MATCHED", "__SNOWMOCK_SET_0"] {
+        s.run(&format!(
+            "create or replace table odd (id int, \"{name}\" int)"
+        ));
+        s.run("insert into odd values (1, 5), (2, 6)");
+        for sql in [
+            format!("update odd set \"{name}\" = 9 where id = 1"),
+            "update odd set id = 9 where id = 1".to_string(),
+            "delete from odd where id = 1".to_string(),
+        ] {
+            if s.svc.execute(&s.token, &sql).is_err() {
+                assert_eq!(
+                    s.rows("select * from odd order by id"),
+                    ["1|5", "2|6"],
+                    "{sql}"
+                );
+            } else {
+                let rows = s.rows("select * from odd order by id");
+                assert!(
+                    rows.iter().all(|row| !row.contains("NULL")),
+                    "{sql}: {rows:?}"
+                );
+                s.run(&format!(
+                    "create or replace table odd (id int, \"{name}\" int)"
+                ));
+                s.run("insert into odd values (1, 5), (2, 6)");
+            }
+        }
+    }
+}
