@@ -7945,6 +7945,314 @@ mod tests {
         (svc, token)
     }
 
+    /// Texts with the characters that quoting is about, as a quoted name and as a constant
+    /// in the form that the Python connector writes for `%s`.
+    fn quoted_name(name: &str) -> String {
+        format!("\"{}\"", name.replace('"', "\"\""))
+    }
+
+    fn constant(value: &str) -> String {
+        let value = value.replace('\\', r"\\").replace('\n', r"\n");
+        format!("'{}'", value.replace('\'', r"\'"))
+    }
+
+    /// The names of the columns, and the values.
+    fn table_of(svc: &Service, token: &str, sql: &str) -> (Vec<String>, Vec<Vec<Value>>) {
+        let out = run(svc, token, sql);
+        (out.columns.into_iter().map(|c| c.name).collect(), out.rows)
+    }
+
+    #[test]
+    fn a_constant_never_becomes_sql() {
+        let (svc, token) = with_a_and_b();
+        run(&svc, &token, "create table s (id int, p varchar)");
+        run(&svc, &token, "insert into s values (1, 'one'), (2, 'two')");
+        for value in [
+            "\\\", x from d.public.a --",
+            "\\\"x",
+            "a\"b",
+            "\"\"",
+            "\\",
+            "\\\\",
+            "\\'x",
+            "\\\\'x",
+            "\\\\' or 1=1 --",
+            "\\\\') from s --",
+            "it's \\ \"q\"",
+            "a''b",
+            "''",
+            "\\$",
+            "$$ \\",
+            "a\nb\\n",
+        ] {
+            let v = constant(value);
+            let text = Value::Text(value.to_uppercase());
+            let name = format!("UPPER({v})").to_uppercase();
+            let one = |sql: String, names: &[&str], row: Vec<Value>| {
+                let (columns, rows) = table_of(&svc, &token, &sql);
+                assert_eq!(columns, names, "{sql}");
+                assert_eq!(rows, [row], "{sql}");
+            };
+            for sql in [
+                format!("select upper({v}) from s where id = 1"),
+                format!("select * from (select upper({v}) from s where id = 1)"),
+                format!("select q.* from (select upper({v}) from s where id = 1) q"),
+                format!("with c as (select upper({v}) from s where id = 1) select * from c"),
+                format!("select upper({v}) from s where id = 1 group by upper({v})"),
+                format!("select upper({v}) from s where id = 1 group by 1"),
+                format!("select upper({v}) from s s1 join s s2 using (id) where id = 1"),
+                format!(
+                    "select upper({v}) from s where id = 1 union all \
+                     select upper({v}) from s where p = {v}"
+                ),
+            ] {
+                one(sql, &[&name], vec![text.clone()]);
+            }
+            one(
+                format!("select upper({v}) as u from s where id = 1"),
+                &["U"],
+                vec![text.clone()],
+            );
+            one(
+                format!("select upper({v}), upper({v}) from s where id = 1"),
+                &[&name, &name],
+                vec![text.clone(), text.clone()],
+            );
+            for sql in [
+                format!("select id from s where p = {v}"),
+                format!("select id from s where p in ({v}, {v})"),
+            ] {
+                assert_eq!(rows(&svc, &token, &sql), 0, "{sql}");
+            }
+
+            one(
+                format!("select getvariable({v} || '') as u from s where id = 1"),
+                &["U"],
+                vec![Value::Null],
+            );
+
+            // Stored and read back, also as a default and a variable.
+            let stored = Value::Text(value.to_string());
+            for sql in [
+                format!("create or replace table w (id int, p varchar default {v})"),
+                format!("insert into w values (1, {v})"),
+                format!("insert into w select 2, {v}"),
+                "insert into w (id) values (3)".to_string(),
+                format!("set v = {v}"),
+                format!("set r=((select max(p) from w where p = {v}))"),
+            ] {
+                run(&svc, &token, &sql);
+            }
+            let (_, found) = table_of(
+                &svc,
+                &token,
+                &format!("select p, $v, $r from w where p = {v}"),
+            );
+            assert_eq!(found, vec![vec![stored; 3]; 3], "{v}");
+        }
+    }
+
+    /// Names in single quotes are read like constants, and some clauses that the engine
+    /// ignores keep their text without quotes.
+    #[test]
+    fn a_name_in_single_quotes_never_becomes_sql() {
+        let (svc, token) = with_a_and_b();
+        run(&svc, &token, "create table s (id int, p varchar)");
+        run(&svc, &token, "insert into s values (1, 'one'), (2, 'two')");
+        let int = |n: i64| Value::Number {
+            unscaled: n.into(),
+            scale: 0,
+        };
+        for value in [
+            "k",
+            "\\', p from \"D\".\"S\".\"S\" --",
+            "\\': 1} is null, p from \"D\".\"S\".\"S\" --",
+            "\\' cross join \"D\".\"S\".\"S\" --",
+            "x') ) q cross join \"D\".\"S\".\"S\" --",
+            "\\') ) q cross join \"D\".\"S\".\"S\" --",
+            "\\",
+            "\\\\'x",
+            "a''b",
+        ] {
+            let v = constant(value);
+            for (sql, name) in [
+                (format!("select id as {v} from s where id = 1"), value),
+                (format!("select id {v} from s where id = 1"), value),
+                (
+                    format!("select * from (select id as {v} from s where id = 1)"),
+                    value,
+                ),
+                (
+                    format!("with c as (select id as {v} from s where id = 1) select * from c"),
+                    value,
+                ),
+                (
+                    format!("select id as {v} from s where id = 1 union all select 1 where 1 = 0"),
+                    value,
+                ),
+                (
+                    format!("select id from (select id, {{{v}: p}} as o from s) where id = 1"),
+                    "ID",
+                ),
+                (
+                    format!("select count(*) as n from (s x cross join s y) as {v} having n = 4"),
+                    "N",
+                ),
+                (
+                    format!("select * from (select id from s where id = 1 for xml path({v})) q"),
+                    "ID",
+                ),
+                (
+                    format!(
+                        "select * from (select id from s where id = 1 for json path, root({v})) q"
+                    ),
+                    "ID",
+                ),
+            ] {
+                let (columns, rows) = table_of(&svc, &token, &sql);
+                assert_eq!(columns, [name], "{sql}");
+                let want = if name == "N" { 4 } else { 1 };
+                assert_eq!(rows, [[int(want)]], "{sql}");
+            }
+            assert_eq!(
+                table_of(
+                    &svc,
+                    &token,
+                    &format!("select id, {{{v}: 1}} is null as n from s where id = 1")
+                ),
+                (
+                    vec!["ID".to_string(), "N".to_string()],
+                    vec![vec![int(1), Value::Boolean(false)]]
+                )
+            );
+        }
+        assert_eq!(table_of(&svc, &token, "select 1 as 'k'").0, ["'K'"]);
+
+        // The path after a table, which the engine ignores.
+        for path in [r#""a""#, r#""a\"" where id=2 --""#] {
+            let sql = format!("select id from s[0].{path} where id=1");
+            assert_eq!(table_of(&svc, &token, &sql).1, [[int(1)]], "{sql}");
+        }
+
+        // Options of a column in a type, which the engine ignores too.
+        for option in ["comment 'q\\\\'", "tag (g = 'q\\\\')"] {
+            let sql = format!(
+                "with w (a table(x varchar {option})) as (select id from s where id = 1) select a, \
+                 ')) as (select p from \"D\".\"S\".\"S\" where id = 2) select * from \"W\" --' as b from w"
+            );
+            let (columns, rows) = table_of(&svc, &token, &sql);
+            assert_eq!(columns, ["A", "B"], "{sql}");
+            assert_eq!(rows.len(), 1, "{sql}");
+            assert_eq!(rows[0][0], int(1), "{sql}");
+        }
+    }
+
+    /// Without `ESCAPE` a backslash in a pattern is a character like others (#384).
+    #[test]
+    fn like_reads_backslashes_as_text() {
+        let (svc, token) = with_a_and_b();
+        run(&svc, &token, "create table s (p varchar)");
+        run(
+            &svc,
+            &token,
+            r"insert into s values ('C:\\tmp'), ('C:tmp'), ('a_b'), ('a%b')",
+        );
+        for (condition, want) in [
+            (r"p like 'C:\\tmp'", 1),
+            (r"p like 'C:\\%'", 1),
+            (r"p ilike 'c:\\%'", 1),
+            (r"p like $$C:\tmp$$", 1),
+            (r"p like ('C:\\tmp')", 1),
+            (r"p like 'C:\\' || '%'", 1),
+            (r"p like concat('C:', '\\', 'tmp')", 1),
+            (r"p not like 'C:\\%'", 3),
+            (r"p like 'a\\_b'", 0),
+            (r"p like 'a\\_b' escape '\\'", 1),
+            (r"p like 'a\\%b' escape '\\'", 1),
+            ("p like 'a_b'", 2),
+        ] {
+            let sql = format!("select p from s where {condition}");
+            assert_eq!(rows(&svc, &token, &sql), want, "{sql}");
+        }
+    }
+
+    #[test]
+    fn quoted_names_reach_the_engine_unchanged() {
+        let (svc, token) = with_a_and_b();
+        let mut names: Vec<String> = Vec::new();
+        for first in ["\"", "\\", "'", "$", "a", "\n"] {
+            names.extend(["", "\"", "\\", "'", "\n"].map(|second| format!("{first}{second}")));
+        }
+        names.extend(
+            [
+                "q\"\"x",
+                "\"\"\"",
+                "\\\"\"",
+                "\\\\\"x",
+                "a.b",
+                "\t\u{1}",
+                "\\\" from a --",
+            ]
+            .map(String::from),
+        );
+        for name in &names {
+            let n = quoted_name(name);
+            for sql in [
+                format!("create or replace table {n} ({n} int, k int)"),
+                format!("insert into {n} ({n}, k) values (7, 1)"),
+                format!("insert into {n} select {n} + 1, 2 from {n}"),
+            ] {
+                run(&svc, &token, &sql);
+            }
+            let int = |n: i64| Value::Number {
+                unscaled: n.into(),
+                scale: 0,
+            };
+            for sql in [
+                format!("select {n} from {n} where k = 1"),
+                format!("select {n}.{n} from d.public.{n} where {n}.k = 1"),
+                format!("select {n} as {n} from {n} as {n} where {n} = 7"),
+                format!("select t.* exclude k from {n} t where k = 1"),
+                format!("select * exclude k rename {n} as {n} from {n} where k = 1"),
+                format!(
+                    "select * replace ({n} - 1 as {n}) from (select {n} from {n}) where {n} = 8"
+                ),
+                format!("select {n} from {n}[0].{n} where k = 1"),
+                format!("with {n} as (select {n} from d.public.{n} where k = 1) select * from {n}"),
+                format!("with c ({n}) as (select 7) select c.{n} from c"),
+                format!("select {n} from (select {n} from {n} where k = 1)"),
+                format!("select q.{n} from (select 7) q ({n})"),
+                format!("select max({n}) as {n} from {n} where k = 1 group by {n} order by {n}"),
+                format!(
+                    "select {n} from {n} where k = 1 union all select {n} from {n} where {n} = 0 \
+                     order by {n}"
+                ),
+                format!("select {n} from {n} x join {n} y using ({n}) where x.k = 1"),
+                format!("select {n} from {n} x natural join {n} y where k = 1"),
+                format!(
+                    "select max({n}) over (partition by {n} order by {n}) as {n} from {n} \
+                     where exists (select 1 from a where id = {n}.k and id = 1)"
+                ),
+            ] {
+                let (columns, rows) = table_of(&svc, &token, &sql);
+                assert_eq!(columns, [name.as_str()], "{sql}");
+                assert_eq!(rows, [[int(7)]], "{sql}");
+            }
+            let (columns, rows) =
+                table_of(&svc, &token, &format!("select *, {n} from {n} where k = 1"));
+            assert_eq!(columns, [name.as_str(), "K", name.as_str()], "{n}");
+            assert_eq!(rows, [[int(7), int(1), int(7)]], "{n}");
+            assert_eq!(
+                table_of(&svc, &token, &format!("select 7 as {n}")),
+                (vec![name.clone()], vec![vec![int(7)]])
+            );
+            // The first blanks are too few for `SELECT`, so the value is written out.
+            run(&svc, &token, &format!("set r=(select max({n}) from {n})"));
+            assert_eq!(table_of(&svc, &token, "select $r").1, [[int(8)]], "{n}");
+            run(&svc, &token, &format!("drop table {n}"));
+        }
+    }
+
     #[test]
     fn a_subquery_without_an_alias_hides_its_tables() {
         let (svc, token) = with_a_and_b();

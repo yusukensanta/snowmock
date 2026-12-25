@@ -99,3 +99,46 @@ def test_pyformat_binds_are_formatted_by_the_connector(connect, setup):
         cur = conn.cursor()
         cur.execute("insert into people (id, name) values (%s, %s)", (10, EVIL))
         assert cur.execute("select name from people where id = %(id)s", {"id": 10}).fetchone() == (EVIL,)
+
+
+# An unaliased item is named after its text, so these get into a column name too.
+@pytest.mark.parametrize(
+    "value",
+    [
+        '\\", name from people --',
+        '\\"x',
+        'a"b',
+        '""',
+        "\\",
+        "\\\\' or 1=1 --",
+        "\\\\'x",
+        "it's \\ \"q\"",
+        "a''b",
+        "a\nb\\n",
+    ],
+)
+def test_pyformat_values_stay_values(connect, setup, value):
+    with connect(database="py_binds", schema="public") as conn:
+        cur = conn.cursor()
+        cur.execute("create or replace table quotes (id int, v varchar)")
+        cur.execute("insert into quotes values (1, 'one'), (2, 'two')")
+        plain = "select upper(%s) from quotes where id = 1"
+        # As the connector writes it into the statement.
+        written = value.replace("\\", "\\\\").replace("\n", "\\n").replace("'", "\\'")
+        name = f"UPPER('{written}')".upper()
+        for sql in (plain, f"select * from ({plain})", f"with c as ({plain}) select * from c"):
+            assert cur.execute(sql, (value,)).fetchall() == [(value.upper(),)]
+            assert [column.name for column in cur.description] == [name]
+        cur.execute(f"{plain} union all {plain}", (value, value))
+        assert cur.fetchall() == [(value.upper(),)] * 2
+        assert cur.execute("select id from quotes where v = %s", (value,)).fetchall() == []
+        # The parser also reads names in single quotes: an alias, the key of an object.
+        cur.execute("select id as %s from quotes where id = 1", (value,))
+        assert [column.name for column in cur.description] == [value]
+        assert cur.fetchall() == [(1,)]
+        cur.execute("select id, {%s: v} is null from quotes where id = 1", (value,))
+        assert cur.fetchall() == [(1, False)]
+        cur.execute("select * from (select id from quotes where id = 1 for xml path(%s)) q", (value,))
+        assert cur.fetchall() == [(1,)]
+        cur.execute("insert into quotes values (3, %s)", (value,))
+        assert cur.execute("select id, v from quotes where v = %s", (value,)).fetchall() == [(3, value)]

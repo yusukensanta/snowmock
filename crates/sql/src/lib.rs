@@ -22,6 +22,7 @@ mod generic;
 mod limits;
 pub mod names;
 mod placeholder;
+mod print;
 mod query;
 mod select;
 mod session;

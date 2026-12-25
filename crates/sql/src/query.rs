@@ -16,6 +16,7 @@
 use crate::ctes::Ctes;
 use crate::limits::{self, Budget};
 use crate::placeholder::{Placeholder, Positions};
+use crate::print::sql_text;
 use crate::source::{Source, computed_name};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::ControlFlow;
@@ -189,6 +190,16 @@ impl VisitorMut for Normalize<'_> {
                     }
                 }
             }
+            Expr::Like {
+                escape_char: None,
+                pattern,
+                ..
+            }
+            | Expr::ILike {
+                escape_char: None,
+                pattern,
+                ..
+            } => plain_backslashes(pattern),
             Expr::Cast {
                 kind,
                 expr: inner,
@@ -211,6 +222,47 @@ impl VisitorMut for Normalize<'_> {
         decode_case(expr);
         case_marker(expr);
         ControlFlow::Continue(())
+    }
+}
+
+/// Escapes the backslashes that constants bring into the `pattern` of a `LIKE` without
+/// `ESCAPE`: they are plain text on Snowflake (recorded, #384) and escapes in the engine.
+fn plain_backslashes(pattern: &mut Expr) {
+    use sqlparser::ast::{DollarQuotedString, Value};
+    match pattern {
+        Expr::Nested(inner) => plain_backslashes(inner),
+        Expr::Tuple(patterns) => patterns.iter_mut().for_each(plain_backslashes),
+        Expr::Value(value) => {
+            if let Value::SingleQuotedString(text)
+            | Value::DollarQuotedString(DollarQuotedString { value: text, .. }) =
+                &mut value.value
+            {
+                *text = text.replace('\\', r"\\");
+            }
+        }
+        _ => {
+            let found = sqlparser::ast::visit_expressions(pattern, |expr| match expr {
+                Expr::Value(value) if text_of(&value.value).contains('\\') => {
+                    ControlFlow::Break(())
+                }
+                _ => ControlFlow::Continue(()),
+            });
+            if found.is_break() {
+                let text = |text: &str| Expr::value(Value::SingleQuotedString(text.into()));
+                let source = std::mem::replace(pattern, Expr::value(Value::Null));
+                *pattern = call("replace", vec![source, text(r"\"), text(r"\\")]);
+            }
+        }
+    }
+}
+
+/// The text of a string constant, or nothing.
+fn text_of(value: &sqlparser::ast::Value) -> &str {
+    use sqlparser::ast::Value;
+    match value {
+        Value::SingleQuotedString(text) => text,
+        Value::DollarQuotedString(dollar) => &dollar.value,
+        _ => "",
     }
 }
 
@@ -1718,7 +1770,7 @@ impl SqlQuery {
         let budget = Budget::full();
         let mut query = self.rendered(resolve, columns, &budget);
         let _ = crate::unnamed::hide_inner_names(&mut query, columns, &budget);
-        query.to_string()
+        sql_text(query)
     }
 
     /// [`render_with_columns`](Self::render_with_columns), with the keys of
@@ -1771,7 +1823,7 @@ impl SqlQuery {
         budget.check()?;
         crate::unnamed::hide_inner_names(&mut query, columns, budget)?;
         crate::ambiguous::check(&query, columns)?;
-        Ok(query.to_string())
+        Ok(sql_text(query))
     }
 
     /// When the columns are too many for `budget`, some wildcards stay as they are.
@@ -1893,7 +1945,7 @@ impl SqlQuery {
             .map(|row| {
                 let cells: Vec<String> = row
                     .iter()
-                    .map(|e| format!("CAST({e} AS VARCHAR)"))
+                    .map(|e| format!("CAST({} AS VARCHAR)", sql_text(e.clone())))
                     .collect();
                 format!("({})", cells.join(", "))
             })
@@ -1929,7 +1981,7 @@ pub fn engine_expr(text: &str) -> snowmock_core::SfResult<String> {
             values_seen: 0,
         },
     );
-    Ok(expr.to_string())
+    Ok(sql_text(expr))
 }
 
 #[cfg(test)]
