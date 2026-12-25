@@ -126,16 +126,20 @@ uv run scripts/record/driver.py --connection trial
 ```
 
 It takes about a hundred statements and writes
-`recordings/<UTC date>-driver.jsonl`. It creates one database and three roles
-with a random `SNOWMOCK_RECORD_…` name and drops them at the end; the statements
-that do so are printed first, in case the run is cut off. The role of the
-connection must be allowed to create roles and databases (`ACCOUNTADMIN`).
-`--part stages` leaves the roles out, `--part grants` the files.
+`recordings/<UTC date>-driver.jsonl`. It creates one database and two roles
+with a random `SNOWMOCK_RECORD_…` name and drops them at the end, also after
+Ctrl-C, SIGTERM or a lost connection. The statements that do so are printed
+first, and again if they fail. The role of the connection must be allowed to
+create roles and databases (`ACCOUNTADMIN`), and the warehouse is checked as
+`record.py` does. `--part stages` leaves the roles out, `--part grants` the
+files.
 
-The answer to a `PUT` holds temporary credentials and an encryption key. The
-script writes only strings it knows to be harmless and the length of all
-others, and replaces the names of the account, the user and the warehouse.
-Look through the file before you commit it all the same.
+The answer to a `PUT` holds temporary credentials and an encryption key. Of
+that answer, the script writes only strings it knows to be harmless and the
+length of all others; of an error of the driver itself, only its kind. In rows
+and Snowflake's own messages it replaces the names of the account, the
+organization, the user, the warehouse and the user's roles. Look through the
+file before you commit it all the same.
 
 It uses the Python connector 4.x: from 5.0 on, a native core reads the answers
 and a script can't see them. That version can't upload to snowmock, so with
