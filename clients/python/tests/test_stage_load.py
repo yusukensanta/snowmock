@@ -343,4 +343,4 @@ def test_json_files(cur, tmp_path):
     with pytest.raises(ProgrammingError) as e:
         cur.execute("COPY INTO raw FROM @s/broken/ FILE_FORMAT = (TYPE = JSON)")
     assert (e.value.errno, e.value.sqlstate) == (100069, "22P02")
-    assert "line 1, character 8\n  Row 0, column $1" in e.value.msg
+    assert "line 1, character 8\n  Row 0, column V" in e.value.msg
