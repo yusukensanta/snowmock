@@ -798,3 +798,28 @@ fn a_string_in_a_variant_as_a_timestamp_tz() {
     let same = "select '2023-11-14 22:13:20 +0000'::timestamp_tz";
     assert_eq!(answer(&svc, &token, digits), answer(&svc, &token, same));
 }
+
+#[test]
+fn conversion_functions_take_a_variant_without_a_format() {
+    check(&[
+        (
+            r#"select to_date(parse_json('"12/25/2026"'))::varchar, to_char(parse_json('"x"')), to_varchar(parse_json('1.5')), to_char(parse_json('{"a":1}'))"#,
+            r#"2026-12-25|x|1.5|{"a":1}"#,
+        ),
+        (
+            r#"select to_timestamp(parse_json('1700000000'))::varchar, to_timestamp_ntz(parse_json('"1700000000"'))::varchar, to_time(parse_json('"01:02"'))::varchar"#,
+            "2023-11-1414:13:20.000|2023-11-1422:13:20.000|01:02:00",
+        ),
+        (
+            r#"select to_date(parse_json('"25.12.2026"'), 'DD.MM.YYYY')"#,
+            "000939",
+        ),
+        ("select to_char(parse_json('1.5'), '999.99')", "000939"),
+        (r#"select to_date(parse_json('"zz"'))"#, "100071"),
+        (
+            "create table bn (b binary(2))",
+            "TableBNsuccessfullycreated.",
+        ),
+        (r#"insert into bn select parse_json('"00FF"')"#, "002023"),
+    ]);
+}

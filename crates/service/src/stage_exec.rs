@@ -947,6 +947,7 @@ fn converts_to(code: &str, ty: SfType) -> bool {
         "100037" => ty == SfType::Boolean,
         "100040" => ty == SfType::Date,
         "100108" => matches!(ty, SfType::Time { .. }),
+        "100115" | "100145" => matches!(ty, SfType::Binary { .. }),
         "100035" => matches!(
             ty,
             SfType::TimestampNtz { .. } | SfType::TimestampLtz { .. } | SfType::TimestampTz { .. }
@@ -1111,7 +1112,11 @@ impl Loading<'_> {
                         continue;
                     }
                     (code, Some(v), ty)
-                        if converts_to(code, ty) && e.message.contains(&format!("'{v}'")) =>
+                        if converts_to(code, ty)
+                            && (e.message.contains(&format!("'{v}'"))
+                                // Bytes are shown in upper case.
+                                || code == "100145"
+                                    && e.message.contains(&format!("'{}'", v.to_uppercase()))) =>
                     {
                         (code, e.sqlstate.as_str(), e.message.clone(), start)
                     }
@@ -3274,6 +3279,47 @@ mod tests {
         f.put("PUT file:///blank.csv @s/b", "blank.csv", "1,a\n\n2,b\n");
         let blank = f.texts("COPY INTO t FROM @s/b FILE_FORMAT = (SKIP_BLANK_LINES = TRUE)");
         assert_eq!(blank[0][1..4], ["LOADED", "3", "2"]);
+    }
+
+    #[test]
+    fn copy_reads_binary_as_hexadecimal() {
+        // Recorded 2026-12-25.
+        let f = Fixture::new();
+        f.run("create table b (x binary(2))");
+        f.put("PUT file:///a.csv @s/ok", "a.csv", "4142\naB\n\\N\n");
+        f.run("COPY INTO b FROM @s/ok");
+        assert_eq!(
+            f.run("select x from b").rows,
+            [
+                [Value::Binary(vec![0x41, 0x42])],
+                [Value::Binary(vec![0xab])],
+                [Value::Null]
+            ]
+        );
+        for (name, content, code, message) in [
+            (
+                "zz",
+                "41\nzz\n",
+                "100115",
+                "The following string is not a legal hex-encoded value: 'zz'",
+            ),
+            (
+                "long",
+                "41\nabcdef\n",
+                "100145",
+                "Binary value 'ABCDEF' is too long and would be truncated",
+            ),
+        ] {
+            f.put(&format!("PUT file:///a.csv @s/{name}"), "a.csv", content);
+            let e = f.error(&format!("COPY INTO b FROM @s/{name}"));
+            assert_eq!((&*e.code, &*e.sqlstate), (code, "22000"));
+            let place = "line 2, character 1\n  Row 2, column \"B\"[\"X\":1]\n";
+            assert!(
+                e.message.starts_with(&format!("{message}\n  File ")),
+                "{e:?}"
+            );
+            assert!(e.message.contains(place), "{e:?}");
+        }
     }
 
     /// The conversions Snowflake 10.44 made of these texts on 2026-12-25.

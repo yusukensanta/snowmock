@@ -11,7 +11,7 @@ use arrow::datatypes::{DataType, Decimal128Type, Field, Float64Type, TimeUnit};
 use arrow::util::display::{ArrayFormatter, FormatOptions};
 use snowmock_core::{SfError, SfResult, SfType};
 
-use crate::{ColumnSpec, cast, ltz, now, sf_type_of, sized, variant};
+use crate::{ColumnSpec, cast, engine_error, ltz, now, sf_type_of, sized, variant};
 
 /// The table that a statement writes to.
 #[derive(Debug, Clone, Default)]
@@ -20,6 +20,14 @@ pub struct Target {
     pub table: String,
     /// Its columns, in order.
     pub columns: Vec<ColumnSpec>,
+}
+
+impl Target {
+    /// Whether a column of it holds bytes.
+    pub(crate) fn has_binary(&self) -> bool {
+        let is_binary = |c: &ColumnSpec| matches!(c.ty, SfType::Binary { .. });
+        self.columns.iter().any(is_binary)
+    }
 }
 
 impl From<Vec<ColumnSpec>> for Target {
@@ -296,6 +304,11 @@ impl Target {
             Some(_) => return Err(mismatch(column, field)),
             None => from,
         };
+        if let SfType::Binary { length } = column.ty {
+            let length = usize::try_from(length).unwrap_or(usize::MAX);
+            return sized::column_bytes(from, length)
+                .map_err(|e| self.failed(column, engine_error(&e)));
+        }
         let cast = ltz::convert(from, to, zone, false).map_err(|_| {
             let error = conversion_error(column, from, |one| {
                 ltz::convert(one, to, zone, false).is_ok()
