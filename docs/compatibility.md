@@ -21,7 +21,7 @@ How far each Snowflake command and function is supported is tracked in `registry
 | `JOIN … USING`, `NATURAL JOIN` | Merged keys, their types and order, wildcards and most errors match recordings | [joins](internals/joins.md) |
 | Pruning | min/max/NULL-count only | [pruning](internals/pruning.md) |
 | Session parameters | Set at login or by `ALTER SESSION`; only `TIMEZONE`, `WEEK_START` and `WEEK_OF_YEAR_POLICY` have an effect | [parameters](internals/parameters.md) |
-| `UPDATE`, `DELETE`, `MERGE`, views, transactions, Time Travel | Not yet | |
+| `UPDATE`, `DELETE`, `MERGE`, views, transactions, Time Travel | Not yet; Time Travel clauses and `SAMPLE` are rejected, not ignored | [micro-partitions](internals/micro-partitions.md) |
 
 ## Limitations
 
@@ -52,7 +52,9 @@ How far each Snowflake command and function is supported is tracked in `registry
   - views;
   - `CREATE TABLE … AS SELECT` / `LIKE`, and `CLONE`;
   - `VARIANT`, `OBJECT`, `ARRAY` and `TIMESTAMP_TZ` columns holding data;
-  - most `ALTER TABLE` actions.
+  - most `ALTER TABLE` actions;
+  - clauses after a table that the engine doesn't apply: Time Travel (`AT`, `BEFORE`), `CHANGES`, `SAMPLE` and `TABLESAMPLE`; and `CONNECT BY`. Until v0.14.13 they were ignored and the query read the whole current table (#354).
+- `FOR UPDATE` fails with `000002` (`0A000`), as recorded on Snowflake. For the Time Travel clauses Snowflake has errors of its own, recorded for a table without history (`000707`, `000709`) and without change tracking (`091930`); snowmock answers `SNOWMOCK-0001` in every case.
 - Context functions (`CURRENT_USER()`, …) work only in statements that need no table.
 - A correlated subquery groups by the value its filter converts, except in a scalar subquery with a `GROUP BY` over the converted column and in a `LATERAL (SELECT DISTINCT …)` whose filter is not an `=`, which can repeat an outer row. Text that can't be converted fails unless the subquery's own conditions exclude it: a match with the outer row isn't enough, as on Snowflake ([casts](internals/casts.md), #299).
 - A conversion or division in a condition of a `WHERE` reads only the rows that the conditions before it keep, as on Snowflake, also through CTEs, derived tables, joins and each side of an `OR`. An `AND` or `OR` inside another expression doesn't do so yet. Above a join, a condition with a function that can fail (`TO_TIMESTAMP`, `FACTORIAL`), or a large one (such as `COALESCE` or `NVL` of conversions nested 3 deep, a sum of four `COALESCE`s or five conversions, a `CASE` with a conversion in each of 7 results, `IFF` nested 6 deep, `SQRT` nested 4 deep; not a long `IN` list, `DECODE` or `OR` of values), no longer drops rows before the join, so a conversion in the `ON` can fail on a row it excludes. Some statements that Snowflake fails run, such as a condition on a converted date over `DISTINCT` or `GROUP BY` ([casts](internals/casts.md), #318).

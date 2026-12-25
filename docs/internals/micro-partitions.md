@@ -52,7 +52,10 @@ The work follows Snowflake's three layers. Each layer's crate does only its own 
   - `INSERT OVERWRITE` and multi-table INSERT;
   - views;
   - `* RENAME …` over anything but one plain table, which the engine doesn't implement (#145);
-  - `UPDATE`/`DELETE`/`MERGE`.
+  - `UPDATE`/`DELETE`/`MERGE`;
+  - Time Travel (`AT`, `BEFORE`), `CHANGES`, `SAMPLE`/`TABLESAMPLE` and `CONNECT BY`. Snowflake reads an old version, the changes or a part of the rows; for a table without history it fails with `000707` or `000709`, and without change tracking with `091930` (recorded 2026-12-24, #354). snowmock refuses all of them, whatever the table.
+- `FOR UPDATE` fails with `000002` as on Snowflake (recorded, #354).
+- The engine's planner reads only the fields of the parsed statement that it knows, so a clause in any other field would be dropped without an error. `ignored.rs` in `snowmock-sql` refuses each such clause, in a query at any depth, the source of an `INSERT` and the query of a `SET`. Its patterns name every field of the parser's `Query`, `Select`, `Join` and table types, so a parser update that adds a field doesn't compile until someone decides about it.
 - Functions and operators are DataFusion's. Many match Snowflake's names and behaviour, but not all.
   - Unknown functions fail with `002140`. Context functions (`CURRENT_USER()`, …) only work in engine-free SELECT statements.
   - Result types of arithmetic follow Snowflake's rules for number literals and `+ - * / %`; see [arithmetic](arithmetic.md).

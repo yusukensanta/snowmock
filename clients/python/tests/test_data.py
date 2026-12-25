@@ -521,3 +521,26 @@ def test_using_and_natural_joins_merge_the_key(cur):
             cur.execute(ctes + sql)
         assert (e.value.errno, e.value.sqlstate) == (errno, sqlstate), sql
         assert message in e.value.msg, sql
+
+
+@pytest.mark.parametrize(
+    ("sql", "errno", "message"),
+    [
+        # Snowflake's own error for it, recorded in #354.
+        ("select id from orders for update", 2, "Unsupported feature 'FOR UPDATE clause'."),
+        # snowmock's code isn't a number, which the connector shows as 000013.
+        ("select count(*) from orders sample (0)", 13, "SAMPLE"),
+        ("select count(*) from orders sample (1 rows)", 13, "SAMPLE"),
+        ("select count(*) from orders at(offset => -3600)", 13, "Time Travel"),
+        ("select count(*) from orders before(statement => '01b1c1c1-0000-0000-0000-000000000000')", 13, "Time Travel"),
+        ("select count(*) from orders changes(information => default) at(offset => -1)", 13, "CHANGES"),
+        ("select id from orders start with id = 1 connect by id = prior id + 1", 13, "CONNECT BY"),
+    ],
+)
+def test_refuses_clauses_that_it_does_not_apply(cur, sql, errno, message):
+    # Each of these returned the whole current table before (#354).
+    with pytest.raises(DatabaseError) as err:
+        cur.execute(sql)
+    assert err.value.errno == errno, sql
+    assert err.value.sqlstate == "0A000", sql
+    assert message in err.value.msg, sql
