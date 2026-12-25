@@ -196,33 +196,37 @@ fn cells_with_conditionals_store_what_a_query_stores() {
     let run = |sql: &str| s.0.execute(&s.1, sql).unwrap();
     run("alter session set timezone = 'America/Los_Angeles'");
     run("create table v (how varchar, n timestamp_ntz, m time, a varchar)");
-    let l = "'2026-07-01 22:00:00.123456'::timestamp_ltz";
-    let n = "'2026-07-01 10:00:00.123456'::timestamp_ntz";
-    let d = "'2020-01-01'::date";
-    for (expr, date, time) in [
-        (format!("nvl({l}, {d})"), "2026-07-01", "22:00:00.123456"),
+    let ltz = "'2026-07-01 22:00:00.123456'::timestamp_ltz";
+    let ntz = "'2026-07-01 10:00:00.123456'::timestamp_ntz";
+    let date = "'2020-01-01'::date";
+    for (expr, day, time) in [
         (
-            format!("coalesce({l}, {d})"),
+            format!("nvl({ltz}, {date})"),
             "2026-07-01",
             "22:00:00.123456",
         ),
         (
-            format!("iff(true, {l}, {d})"),
+            format!("coalesce({ltz}, {date})"),
             "2026-07-01",
             "22:00:00.123456",
         ),
         (
-            format!("greatest({l}, {d})"),
+            format!("iff(true, {ltz}, {date})"),
             "2026-07-01",
             "22:00:00.123456",
         ),
         (
-            format!("nullif({n}, '2020-07-01 10:00:00.123456'::timestamp_ltz)"),
+            format!("greatest({ltz}, {date})"),
+            "2026-07-01",
+            "22:00:00.123456",
+        ),
+        (
+            format!("nullif({ntz}, '2020-07-01 10:00:00.123456'::timestamp_ltz)"),
             "2026-07-01",
             "10:00:00.123456",
         ),
         (
-            format!("coalesce({n}, {l})"),
+            format!("coalesce({ntz}, {ltz})"),
             "2026-07-01",
             "10:00:00.123456",
         ),
@@ -230,15 +234,15 @@ fn cells_with_conditionals_store_what_a_query_stores() {
         run("truncate table v");
         // A list can't put a `TIMESTAMP_NTZ` into a `TIME` column.
         let is_ltz = time.starts_with("22");
-        let m = if is_ltz { expr.as_str() } else { "null" };
+        let clock = if is_ltz { expr.as_str() } else { "null" };
         run(&format!(
-            "insert into v values ('values', {expr}, {m}, {expr})"
+            "insert into v values ('values', {expr}, {clock}, {expr})"
         ));
         run(&format!(
             "insert into v select 'select', {expr}, {expr}, {expr}"
         ));
         let kept = format!(
-            "select how from v where n = '{date} {time}'::timestamp_ntz \
+            "select how from v where n = '{day} {time}'::timestamp_ntz \
              and nvl(m, '{time}'::time) = '{time}'::time"
         );
         assert_eq!(rows(&s, &kept).unwrap(), ["select", "values"], "{expr}");
