@@ -342,9 +342,26 @@ fn a_file_has_values_one_after_another() {
     };
     assert_eq!(values("{\"a\":1},{\"a\":2}"), ["{\"a\":1}", "{\"a\":2}"]);
     assert_eq!(values("1 2"), ["1", "2"]);
+    // Nothing has to be between two values that can't be one.
+    assert_eq!(values("1 -2\n"), ["1", "-2"]);
+    assert_eq!(values("1\"a\"\n"), ["1", "\"a\""]);
+    assert_eq!(values("\"a\"1\n"), ["\"a\"", "1"]);
+    assert_eq!(values("{\"a\":1}{\"a\":2}\n"), ["{\"a\":1}", "{\"a\":2}"]);
+    assert_eq!(values("[1][2]\n"), ["[1]", "[2]"]);
     assert_eq!(values("\n {\"a\":1}\n\n"), ["{\"a\":1}"]);
     assert_eq!(values(","), Vec::<String>::new());
     for (text, reason, line, character, row, start) in [
+        // The literal goes on to the line break after it.
+        ("1-2\n", "garbage in the numeric literal: 1-2\n", 2, 0, 0, 1),
+        (
+            "1.2.3\n",
+            "garbage in the numeric literal: 1.2.3\n",
+            2,
+            0,
+            0,
+            1,
+        ),
+        ("truefalse\n", "unknown keyword \"truefalse\"", 2, 0, 0, 1),
         ("{\"a\": 1\n", "incomplete object value", 2, 1, 0, 1),
         ("{\"a\":1}x", "unknown keyword \"x\"", 1, 9, 1, 1),
         ("{\"a\":1}\nabc\n", "unknown keyword \"abc\"", 3, 0, 1, 1),

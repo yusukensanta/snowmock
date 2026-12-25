@@ -86,7 +86,7 @@ The representation and the reasons for it are in [ADR 0012](../adr/0012-semi-str
 What the sections above say was recorded on 2026-12-25 over the SQL API (the text of doubles through a task, because API sessions print them differently). Each line here is a statement still to run and what snowmock answers today.
 
 - [ ] `SELECT ARRAY_REPEAT(REPEAT('x', 1000000), 1000)`, more than the 128 MiB a value can have. snowmock: `SNOWMOCK-0001`.
-- [ ] A JSON file with `1-2`, U+00A0 between values or an octal escape such as `"\400"`. The parser follows what `PARSE_JSON` gives for each; `COPY INTO` with them isn't recorded.
+- [ ] A JSON file with U+00A0 between values or an octal escape such as `"\400"`. The parser follows what `PARSE_JSON` gives for each; `COPY INTO` with them isn't recorded.
 - [ ] `UPDATE t SET v = ?` with a string bound. snowmock: reads it as JSON, like a constant.
 - [ ] `PARSE_JSON('"1700000000000000"')::TIMESTAMP_NTZ` and one with 19 digits. snowmock: micro- and nanoseconds, as the documentation says; seconds and milliseconds are recorded.
 - [ ] `PARSE_JSON('"1700000000"')::TIME`. snowmock: `100071`.
