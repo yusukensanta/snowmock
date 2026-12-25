@@ -55,6 +55,18 @@ def test_copy_goes_on_after_errors(cur, tmp_path):
     assert cur.execute("select id from t").fetchall() == [(1,)]
 
 
+def test_copy_matches_the_names_of_a_csv_header(cur, tmp_path):
+    src = tmp_path / "people.csv"
+    src.write_text("born, Name ,id\n1815-12-10, Ada ,1\n1906-12-09,Grace,2\n")
+    put(cur, src)
+    cur.execute(
+        "COPY INTO t FROM @s FILE_FORMAT = (TYPE = CSV PARSE_HEADER = TRUE TRIM_SPACE = TRUE) "
+        "MATCH_BY_COLUMN_NAME = CASE_INSENSITIVE"
+    )
+    rows = cur.execute("select id, name, born::varchar from t order by id").fetchall()
+    assert rows == [(1, "Ada", "1815-12-10"), (2, "Grace", "1906-12-09")]
+
+
 def test_put_list_copy_csv(cur, tmp_path):
     src = tmp_path / "people.csv"
     src.write_text("1,Ada,1815-12-10\n2,Grace,1906-12-09\n3,,\n")

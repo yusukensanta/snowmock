@@ -8,6 +8,7 @@
 //! driver where to upload to or download from, and the transfer goes over
 //! HTTP through [`Service::stage_put`] and [`Service::stage_read`].
 
+mod header;
 mod on_error;
 pub(crate) mod unload;
 
@@ -28,6 +29,7 @@ use snowmock_sql::{Compiled, ObjName, ObjectAlter, TableChange};
 use snowmock_storage::stage::{StageStore, StagedFile};
 use snowmock_storage::stage::{parquet_schema, read_parquet};
 
+use self::header::Header;
 use self::on_error::{Failure, Job, OnError, Validation};
 use crate::catalog_exec::{CatalogExec, Output};
 use crate::txn::Transaction;
@@ -421,8 +423,8 @@ fn one_column(format: &str) -> SfError {
 }
 
 /// Fails for a `MATCH_BY_COLUMN_NAME` that Snowflake refuses: beside a
-/// transformation or a column list, and for CSV files (snowmock reads no
-/// `PARSE_HEADER`). It looks at nothing else of them first, not even whether
+/// transformation or a column list, and for CSV files without
+/// `PARSE_HEADER`. It looks at nothing else of them first, not even whether
 /// the columns exist (recorded 2026-12-25).
 fn check_match_by(copy: &CopyInto, options: &CopyOptions<'_>, format: &FileFormat) -> SfResult<()> {
     let refuse = |code: &str, message: &str| {
@@ -435,7 +437,7 @@ fn check_match_by(copy: &CopyInto, options: &CopyOptions<'_>, format: &FileForma
     if options.match_by.is_none() {
         return Ok(());
     }
-    if copy.select.is_none() && matches!(format, FileFormat::Csv(_)) {
+    if copy.select.is_none() && matches!(format, FileFormat::Csv(csv) if !csv.parse_header) {
         return refuse(
             "002170",
             "option is not supported for file format CSV without PARSE_HEADER = TRUE",
@@ -458,7 +460,6 @@ fn plan(
     let Some(items) = &copy.select else {
         return match (options.match_by, format) {
             (None, FileFormat::Csv(_)) => Ok(Plan::Positional),
-            // `check_match_by` has refused it for a CSV file.
             (Some(case_sensitive), _) => Ok(Plan::ByName { case_sensitive }),
             (None, FileFormat::Json(_)) => match columns {
                 [(_, ty)] if semi_structured(*ty) => Ok(Plan::Positional),
@@ -555,34 +556,33 @@ fn csv_rows(
     };
     let expected = selected.unwrap_or(into.columns.len());
     let (read, unread) = load::csv_all(content, format, expected).map_err(|e| match e {
-        load::CsvError::Problem(p) => SfError::internal(p.message),
+        // In the header: any other is among the `unread`.
+        load::CsvError::Problem(p) => load_error(
+            (p.code, p.sqlstate, &p.message),
+            (file, p.line, p.character),
+            (p.row, p.record_line),
+            &column_text(into.column(p.field)),
+        ),
         load::CsvError::Other(e) => e,
     })?;
-    for load::Unread { problem: p, next } in unread {
-        // With a transformation or a column list Snowflake names the field,
-        // `$n`, and not the target column (recorded).
-        let field = format!("${}", p.field + 1);
-        let column = if selected.is_some() || into.listed {
-            let name = (p.field < expected).then_some(field.as_str());
-            (into.table.name.as_str(), name, p.field + 1)
-        } else {
-            into.column(p.field)
-        };
-        failed(Failure {
-            error: SfError::new(p.code, p.sqlstate, p.message),
-            file: file.to_string(),
-            line: p.line,
-            character: p.character,
-            row: p.row,
-            row_line: p.record_line,
-            next,
-            column: column_text(column),
-        })?;
+    // Reported before any record (recorded).
+    let header = match (plan, &read.header) {
+        (Plan::ByName { case_sensitive }, Some(names)) => {
+            Some(Header::new(names, into.columns, *case_sensitive)?)
+        }
+        _ => None,
+    };
+    // With a transformation or a column list Snowflake names the field, `$n`,
+    // and not the target column (recorded).
+    let by_number = (selected.is_some() || into.listed).then_some(expected);
+    for record in unread {
+        failed(unreadable(into, file, by_number, record))?;
     }
     // Whether the first record has the right number of fields decides how
     // Snowflake reports others that don't (recorded 2026-12-25).
     let first = read.records.first().map(|r| r.fields.len());
     let first_fits = first.is_none_or(|fields| fields == into.cells.len());
+    let strict = format.error_on_column_count_mismatch;
     let name: std::rc::Rc<str> = file.into();
     for record in read.records {
         let next = after(&record);
@@ -614,12 +614,18 @@ fn csv_rows(
                 let value = n.checked_sub(1).and_then(|at| record.fields.get(at));
                 field.push(value.cloned().flatten());
             }
+        } else if let Some(header) = &header {
+            if let Some(failure) = header.wrong_count(into, file, &record, format) {
+                failed(failure)?;
+                continue;
+            }
+            starts = header.push(into, &record);
         } else {
             // With a column list nothing is wrong with another number, as with
             // a transformation (recorded 2026-12-25).
-            let strict = format.error_on_column_count_mismatch && !into.listed;
-            if strict && record.fields.len() != into.cells.len() {
-                failed(into.column_count(file, &record, first_fits, format))?;
+            let right = into.cells.len();
+            if strict && !into.listed && record.fields.len() != right {
+                failed(into.column_count(file, &record, (right, first_fits), format))?;
                 continue;
             }
             // Without the check, fields that are missing are NULL and fields
@@ -639,6 +645,44 @@ fn csv_rows(
         });
     }
     Ok(read.parsed)
+}
+
+/// The failure of a record that can't be read. `fields`: how many the
+/// statement reads, if it names them by their numbers.
+fn unreadable(
+    into: &Loading<'_>,
+    file: &str,
+    fields: Option<usize>,
+    load::Unread { problem: p, next }: load::Unread,
+) -> Failure {
+    let field = format!("${}", p.field + 1);
+    let column = match fields {
+        Some(fields) => {
+            let name = (p.field < fields).then_some(field.as_str());
+            (into.table.name.as_str(), name, p.field + 1)
+        }
+        None => into.column(p.field),
+    };
+    Failure {
+        error: SfError::new(p.code, p.sqlstate, p.message),
+        file: file.to_string(),
+        line: p.line,
+        character: p.character,
+        row: p.row,
+        row_line: p.record_line,
+        next,
+        column: column_text(column),
+    }
+}
+
+/// The place that Snowflake gives when it has read a whole record: the next
+/// line, unless the file ends.
+fn after_line(record: &load::Record) -> (u64, usize) {
+    if record.last {
+        record.end
+    } else {
+        (record.end.0 + 1, 1)
+    }
 }
 
 /// Where the record after `record` starts.
@@ -823,7 +867,9 @@ fn csv_format(options: &Options) -> SfResult<CsvFormat> {
             // Options whose default is all that snowmock does.
             "ESCAPE" => only(key, value, &["NONE"])?,
             "SKIP_BLANK_LINES" => format.skip_blank_lines = boolean(key, value)?,
-            "TRIM_SPACE" | "PARSE_HEADER" | "REPLACE_INVALID_CHARACTERS" | "MULTI_LINE" => {
+            "TRIM_SPACE" => format.trim_space = boolean(key, value)?,
+            "PARSE_HEADER" => format.parse_header = boolean(key, value)?,
+            "REPLACE_INVALID_CHARACTERS" | "MULTI_LINE" => {
                 only(key, value, &["FALSE"])?;
             }
             "SKIP_BYTE_ORDER_MARK" => only(key, value, &["TRUE"])?,
@@ -1083,15 +1129,15 @@ impl Loading<'_> {
     }
 
     /// The error for a record with more or fewer fields than target columns.
-    /// `first_fits`: the file's first record has the right number.
+    /// `columns`: the right number, and whether the file's first record has it.
     fn column_count(
         &self,
         file: &str,
         record: &load::Record,
-        first_fits: bool,
+        (columns, first_fits): (usize, bool),
         format: &CsvFormat,
     ) -> Failure {
-        let (fields, columns) = (record.fields.len(), self.columns.len());
+        let fields = record.fields.len();
         let failure = |code: &str, message: String, (line, character), column| Failure {
             error: SfError::new(code, "22000", message),
             file: file.to_string(),
@@ -1105,16 +1151,14 @@ impl Loading<'_> {
         if first_fits && fields < columns {
             let column = self.column(fields);
             let message = format!(
-                "End of record reached while expected to parse column '\"{}\"[\"{}\":{}]'",
-                column.0,
-                column.1.unwrap_or_default(),
-                column.2
+                "End of record reached while expected to parse column '{}'",
+                column_text(column)
             );
             return failure("100068", message, record.end, column);
         }
         if first_fits {
             // At the delimiter before the first field that is too many.
-            let (line, character) = record.starts[columns];
+            let (line, character) = record.begins[columns];
             let message = format!(
                 "Field delimiter '{}' found while expecting record delimiter '\\n'",
                 format.field_delimiter
@@ -1128,12 +1172,7 @@ impl Loading<'_> {
              ({columns}), use file format option error_on_column_count_mismatch=false to ignore \
              this error"
         );
-        // Snowflake notices after it has read the record end.
-        let place = if record.last {
-            record.end
-        } else {
-            (record.end.0 + 1, 1)
-        };
+        let place = after_line(record);
         let column = if fields < columns {
             self.column(fields.saturating_sub(1))
         } else {
@@ -1243,12 +1282,12 @@ fn inserted_items(
                     _ if semi_structured(*ty) => format!("PARSE_JSON(\"$c{i}\")::{to}"),
                     _ => format!("\"$c{i}\""),
                 },
+                Plan::ByName { .. } if objects => format!("\"$c{i}\"::{to}"),
                 Plan::Positional if objects => format!("\"$1\"::{to}"),
-                Plan::Positional if semi_structured(*ty) => {
+                Plan::Positional | Plan::ByName { .. } if semi_structured(*ty) => {
                     format!("PARSE_JSON(\"$c{i}\")::{to}")
                 }
-                Plan::Positional => format!("\"$c{i}\""),
-                Plan::ByName { .. } => format!("\"$c{i}\"::{to}"),
+                Plan::Positional | Plan::ByName { .. } => format!("\"$c{i}\""),
             }
         })
         .collect()
@@ -1903,6 +1942,7 @@ impl CatalogExec<'_> {
         }
         let format = file_format(&self.format_of(options.format, &stage)?)?;
         check_match_by(copy, &options, &format)?;
+        header::check(copy, &options, &format)?;
         let columns: Vec<&str> = if copy.columns.is_empty() {
             table.columns.iter().map(|c| c.name.as_str()).collect()
         } else {
@@ -3528,7 +3568,6 @@ mod tests {
             "FILE_FORMAT = (COMPRESSION = BZ2)",
             "FILE_FORMAT = (FIELD_DELIMITER = '||')",
             "FILE_FORMAT = (RECORD_DELIMITER = ';')",
-            "FILE_FORMAT = (TRIM_SPACE = TRUE)",
             "FILE_FORMAT = (ESCAPE = '\\\\')",
             "FILE_FORMAT = (DATE_FORMAT = 'DD/MM/YYYY')",
             "FILE_FORMAT = (ENCODING = 'SJIS')",

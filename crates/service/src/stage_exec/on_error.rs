@@ -136,6 +136,8 @@ impl Failure {
     /// The error of a statement that ends with this. `hint`: with the advice
     /// about `ON_ERROR`, which a `VALIDATION_MODE` doesn't give.
     pub(super) fn into_error(self, hint: bool) -> SfError {
+        // What is wrong with a header comes without it (recorded).
+        let hint = hint && self.error.code != super::header::HEADER_CODE;
         let (row, line) = (self.row, self.line);
         let starts = if self.row_line == line {
             String::new()
@@ -186,13 +188,18 @@ type Place = (u64, usize, String);
 impl Summary {
     /// A file that isn't there.
     fn missing(shown: &str) -> Self {
+        Self::unreadable(remote_file_not_found(shown).message)
+    }
+
+    /// A file of which nothing was read.
+    fn unreadable(error: String) -> Self {
         Self {
             status: "LOAD_FAILED",
             parsed: 0,
             loaded: 0,
             limit: 1,
             seen: 1,
-            first: Some((remote_file_not_found(shown).message, None)),
+            first: Some((error, None)),
         }
     }
 
@@ -287,6 +294,12 @@ fn append(to: &mut Loading<'_>, from: Loading<'_>, keep: impl Fn(usize) -> bool)
     to.origins.extend(kept.map(|(_, origin)| origin));
 }
 
+/// Whether `error`, which reading a file gave, is about its header.
+fn wrong_header(job: &Job<'_>, error: &SfError) -> bool {
+    let codes = [super::header::HEADER_CODE, "100014", "100065", "100066"];
+    matches!(job.plan, Plan::ByName { .. }) && codes.contains(&error.code.as_str())
+}
+
 fn null_error() -> SfError {
     SfError::new(
         "100072",
@@ -333,6 +346,14 @@ fn check_unnamed(read: &Loading<'_>, by_row: &mut BTreeMap<usize, Vec<Failure>>)
 impl CatalogExec<'_> {
     /// Fails for what this module doesn't do.
     pub(super) fn check_tolerant(job: &Job<'_>, validation: Option<Validation>) -> SfResult<()> {
+        if validation.is_some() && matches!(job.plan, Plan::ByName { .. }) {
+            return Err(SfError::new(
+                "002353",
+                "0A000",
+                "SQL compilation error:\nMATCH_BY_COLUMN_NAME cannot be used with the \
+                 VALIDATION_MODE because VALIDATION_MODE does not support COPY with transform.",
+            ));
+        }
         let what = if validation.is_some() {
             "VALIDATION_MODE"
         } else {
@@ -494,7 +515,19 @@ impl CatalogExec<'_> {
                 continue;
             }
             let mut read = into.empty();
-            let checked = self.check_file(job, &file, stages, &mut read)?;
+            let checked = match self.check_file(job, &file, stages, &mut read) {
+                // Then the file can't be read at all.
+                Err(e) if wrong_header(job, &e) => {
+                    keys.push(file.file.key);
+                    // One that ends in an enclosure has no text (recorded).
+                    let told = e.code == super::header::HEADER_CODE;
+                    let error = if told { e.message } else { String::new() };
+                    let summary = Summary::unreadable(error);
+                    done.push((file.shown, FileLoad::Checked(summary)));
+                    continue;
+                }
+                checked => checked?,
+            };
             let limit = on_error.limit(checked.parsed);
             let good = count(checked.rows - checked.bad.len());
             let failed = (checked.seen > 0 && good == 0)

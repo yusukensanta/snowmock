@@ -39,6 +39,7 @@ pub enum Compression {
 /// The options of a CSV file format that snowmock reads. The defaults are
 /// Snowflake's.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)] // One for each option that is TRUE or FALSE.
 pub struct CsvFormat {
     /// `COMPRESSION`.
     pub compression: Compression,
@@ -59,6 +60,11 @@ pub struct CsvFormat {
     pub error_on_column_count_mismatch: bool,
     /// `SKIP_BLANK_LINES`: whether a line with nothing in it is no record.
     pub skip_blank_lines: bool,
+    /// `TRIM_SPACE`: whether spaces and tabs around a field, outside its
+    /// quotes, are left out.
+    pub trim_space: bool,
+    /// `PARSE_HEADER`: whether the first record names the fields.
+    pub parse_header: bool,
 }
 
 impl Default for CsvFormat {
@@ -73,6 +79,8 @@ impl Default for CsvFormat {
             escape_unenclosed: Some('\\'),
             error_on_column_count_mismatch: true,
             skip_blank_lines: false,
+            trim_space: false,
+            parse_header: false,
         }
     }
 }
@@ -88,6 +96,9 @@ pub struct Record {
     pub fields: Vec<Option<String>>,
     /// Where each field starts: the line and the position in it.
     pub starts: Vec<(u64, usize)>,
+    /// The places right after the delimiters: before the spaces that
+    /// `TRIM_SPACE` leaves out.
+    pub begins: Vec<(u64, usize)>,
     /// The line and the position in it right after the record's last field.
     pub end: (u64, usize),
     /// Whether the file ends with this record.
@@ -148,6 +159,8 @@ pub struct Parsed {
     pub records: Vec<Record>,
     /// How many records were parsed, the skipped blank lines included.
     pub parsed: u64,
+    /// The names in the header, with `PARSE_HEADER`, unless the file is empty.
+    pub header: Option<Vec<String>>,
 }
 
 /// The first bytes of every gzip stream.
@@ -294,6 +307,7 @@ impl Reader<'_> {
                 Some(c) => text.push(c),
             }
         }
+        self.skip_space();
         let delimiter = self.format.field_delimiter;
         match self.chars.peek().copied() {
             None => {}
@@ -322,6 +336,8 @@ impl Reader<'_> {
     fn unenclosed(&mut self) -> Option<String> {
         let delimiter = self.format.field_delimiter;
         let mut text = String::new();
+        // An escaped space isn't trimmed.
+        let mut kept = 0;
         while let Some(&c) = self.chars.peek() {
             if c == delimiter || self.at_record_end() {
                 break;
@@ -333,9 +349,13 @@ impl Reader<'_> {
             {
                 self.next();
                 text.push(escaped);
+                kept = text.len();
             } else {
                 text.push(c);
             }
+        }
+        if self.format.trim_space {
+            text.truncate(text.trim_end_matches([' ', '\t']).len().max(kept));
         }
         // NULL_IF is compared with the text that the escapes stand for: an
         // unload writes NULL as `\\N`, which is NULL again (recorded).
@@ -346,6 +366,38 @@ impl Reader<'_> {
             return None;
         }
         Some(text)
+    }
+
+    /// Goes over spaces and tabs, if they don't count.
+    fn skip_space(&mut self) {
+        let delimiter = self.format.field_delimiter;
+        while self.format.trim_space
+            && let Some(' ' | '\t') = self.chars.peek()
+            && self.chars.peek() != Some(&delimiter)
+        {
+            self.next();
+        }
+    }
+
+    /// Whether nothing is left of the line, but for spaces that don't count.
+    fn at_blank_line(&mut self) -> bool {
+        let mut chars = self.chars.clone();
+        if self.format.trim_space {
+            let delimiter = self.format.field_delimiter;
+            while chars
+                .next_if(|c| matches!(c, ' ' | '\t') && *c != delimiter)
+                .is_some()
+            {}
+        }
+        let blank = match chars.next() {
+            None | Some('\n') => true,
+            Some('\r') => chars.next() == Some('\n'),
+            Some(_) => false,
+        };
+        if blank {
+            self.skip_space();
+        }
+        blank
     }
 
     /// Goes on to the next line, after a record that can't be read.
@@ -360,8 +412,10 @@ impl Reader<'_> {
     fn record(&mut self) -> Result<Record, CsvError> {
         let line = self.line;
         self.record_line = line;
-        let (mut fields, mut starts) = (Vec::new(), Vec::new());
+        let (mut fields, mut starts, mut begins) = (Vec::new(), Vec::new(), Vec::new());
         loop {
+            begins.push((self.line, self.character));
+            self.skip_space();
             starts.push((self.line, self.character));
             let field = match self.format.enclosed_by {
                 Some(quote) if self.chars.peek() == Some(&quote) => {
@@ -383,6 +437,7 @@ impl Reader<'_> {
                 row: self.row,
                 fields,
                 starts,
+                begins,
                 end,
                 last: self.chars.peek().is_none(),
             });
@@ -429,6 +484,12 @@ fn records(
     columns: usize,
     failed: &mut dyn FnMut(Unread) -> Result<(), CsvError>,
 ) -> Result<Parsed, CsvError> {
+    // A header has names, not values: nothing in it is NULL.
+    let plain = CsvFormat {
+        null_if: Vec::new(),
+        empty_field_as_null: false,
+        ..format.clone()
+    };
     let mut reader = Reader {
         format,
         columns,
@@ -444,10 +505,18 @@ fn records(
             break;
         }
     }
+    let mut header = None;
+    if format.parse_header && reader.chars.peek().is_some() {
+        reader.format = &plain;
+        let names = reader.record()?.fields;
+        reader.format = format;
+        reader.columns = names.len();
+        header = Some(names.into_iter().map(Option::unwrap_or_default).collect());
+    }
     let mut records = Vec::new();
     while reader.chars.peek().is_some() {
         reader.row += 1;
-        if format.skip_blank_lines && reader.at_record_end() {
+        if format.skip_blank_lines && reader.at_blank_line() {
             reader.take_record_end();
             continue;
         }
@@ -464,6 +533,7 @@ fn records(
     Ok(Parsed {
         records,
         parsed: reader.row,
+        header,
     })
 }
 
