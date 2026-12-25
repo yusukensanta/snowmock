@@ -14,6 +14,7 @@ pub mod object;
 pub mod object_types;
 pub mod parameters;
 pub mod partition;
+pub mod sequence;
 pub mod show;
 pub mod sqlite;
 pub mod store;

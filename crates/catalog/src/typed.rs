@@ -31,7 +31,7 @@ pub const UPDATED_ON: &str = "snowmock.updated_on";
 /// Whether `kind` (a storage type name) has type-specific behaviour.
 #[must_use]
 pub fn is_typed(kind: &str) -> bool {
-    matches!(kind, "WAREHOUSE" | "ROLE" | "USER")
+    matches!(kind, "WAREHOUSE" | "ROLE" | "USER" | crate::sequence::KIND)
 }
 
 // Errors for invalid values, as recorded on a real account (#118). Each kind
@@ -122,6 +122,7 @@ pub fn normalize(kind: &str, name: &str, props: &mut BTreeMap<String, String>) -
     match kind {
         "WAREHOUSE" => warehouse(name, props)?,
         "USER" => user(props)?,
+        crate::sequence::KIND => return crate::sequence::normalize(props),
         _ => return Ok(()),
     }
     // Parameters set on the object (e.g. TIMEZONE on a user) are typed too.
@@ -692,6 +693,8 @@ pub fn describe(o: &CatalogObject) -> Option<ShowResult> {
                 Value::text("WAREHOUSE"),
             ]],
         }),
+        // One row with the columns of `SHOW SEQUENCES`.
+        crate::sequence::KIND => crate::sequence::show(std::slice::from_ref(o)).ok(),
         _ => None,
     }
 }

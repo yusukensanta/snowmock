@@ -11,6 +11,7 @@ mod catalog_exec;
 mod data_exec;
 mod gate;
 mod info_schema;
+mod sequences;
 mod stage_exec;
 mod txn;
 mod variables;
@@ -490,9 +491,10 @@ impl Service {
     ) -> Self {
         Self {
             clock,
-            catalog,
             stages: storage.stages(),
-            engine: snowmock_exec::Engine::new(storage),
+            engine: snowmock_exec::Engine::new(storage)
+                .with_sequences(Arc::new(sequences::CatalogSequences(Arc::clone(&catalog)))),
+            catalog,
             sessions: RwLock::new(HashMap::new()),
             next_session_id: AtomicU64::new(1),
             large: Lane::default(),
