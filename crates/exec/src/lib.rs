@@ -105,7 +105,7 @@ use snowmock_storage::{PartitionInfo, PartitionStore};
 use tokio::runtime::Handle;
 
 pub use assign::Target;
-pub use held::HeldTable;
+pub use held::{HeldColumn, HeldTable};
 pub use merge::{Merge, MergeAction, Merged};
 pub use sequence::Sequences;
 pub use table::ScanStats;

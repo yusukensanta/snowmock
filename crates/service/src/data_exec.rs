@@ -187,12 +187,21 @@ impl CatalogExec<'_> {
         let mut names: Vec<(ObjName, [String; 3])> = Vec::new();
         let mut inputs: Vec<TableInput> = Vec::new();
         for name in query.tables() {
+            // The records of staged files, for the INSERT of a COPY.
+            let held = self
+                .held
+                .borrow()
+                .iter()
+                .find(|h| name.0 == h.input.name)
+                .map(|h| h.input.clone());
             let is_target = |t: &TableInput| {
                 matches!(name.0.as_slice(), [one] if one == snowmock_sql::TARGET)
                     .then(|| numbered(t))
             };
             let input = if let Some(numbered) = target.and_then(is_target) {
                 numbered
+            } else if let Some(held) = held {
+                held
             } else {
                 let (d, s, t) = self.resolve_table(&name, action)?;
                 let full = [d, s, t];
@@ -209,7 +218,9 @@ impl CatalogExec<'_> {
                 }
             };
             names.push((name, input.name.clone()));
-            inputs.push(input);
+            if inputs.iter().all(|t| t.name != input.name) {
+                inputs.push(input);
+            }
         }
         let resolve = |name: &ObjName| {
             names

@@ -1252,6 +1252,13 @@ fn a_table_can_be_named_in_several_ways() {
         ),
         ["1"]
     );
+    assert_eq!(
+        s.rows(
+            "select count(*) from information_schema.schemata a, d.information_schema.schemata b \
+             where a.schema_name = 'PUBLIC' and b.schema_name = 'PUBLIC'"
+        ),
+        ["1"]
+    );
     assert_eq!(s.rows("insert into t select id + 1 from d.public.t"), ["1"]);
     assert_eq!(s.rows("select * from t order by id"), ["1", "2"]);
 }
