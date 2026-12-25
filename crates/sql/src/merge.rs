@@ -197,6 +197,18 @@ fn has_window(tree: &impl Visit) -> bool {
     .is_break()
 }
 
+/// Whether an expression has a subquery.
+fn has_query(expr: &Expr) -> bool {
+    struct Queries;
+    impl sqlparser::ast::Visitor for Queries {
+        type Break = ();
+        fn pre_visit_query(&mut self, _: &Query) -> ControlFlow<()> {
+            ControlFlow::Break(())
+        }
+    }
+    expr.visit(&mut Queries).is_break()
+}
+
 /// One clause as the template needs it.
 struct Clause {
     /// `WHEN MATCHED`, as opposed to `WHEN NOT MATCHED`.
@@ -500,6 +512,13 @@ impl Parts {
             // It would be computed over all joined rows, not those of its clause.
             return Err(SfError::not_supported(format!(
                 "a window function in {}",
+                self.statement.described()
+            )));
+        }
+        if has_query(&self.on) {
+            // The engine doesn't plan a subquery in an outer join's condition.
+            return Err(SfError::not_supported(format!(
+                "a subquery in the condition that joins the tables of {}",
                 self.statement.described()
             )));
         }

@@ -62,10 +62,11 @@ These two are a `MERGE` with one clause, and run through the same code (`merge.r
 - No transactions: a `MERGE` is its own version, and a `ROLLBACK` doesn't bring back what it changed.
 - A concurrent statement makes a `MERGE` start again, so its expressions can be evaluated more than once; Snowflake locks the table instead.
 - With `ERROR_ON_NONDETERMINISTIC_MERGE = FALSE`, and in an `UPDATE … FROM` by default, snowmock uses the first joined row that a clause takes. Snowflake doesn't define which one it uses, so the result can differ.
-- `UPDATE … FROM` and `DELETE … USING` take one source, a table or a subquery. Several sources (`from a, b`) and a join among them are refused with `SNOWMOCK-0001` (#420), and so is the target's own name as the source without an alias (`update t set … from t`), which Snowflake reads as a self-join.
+- `UPDATE … FROM` and `DELETE … USING` take one source, a table or a subquery. Several sources (`from a, b`) and a join among them are refused with `SNOWMOCK-0001` (#420), and so is the target's own name as the source without an alias (`update t set … from t`); what Snowflake answers there isn't recorded.
 - Refused with `SNOWMOCK-0001`, where Snowflake has an answer:
   - `UPDATE ALL BY NAME` and `INSERT ALL BY NAME` (#420);
   - a clause after one of its kind that has no `AND`: Snowflake has an error of its own for it. An action that doesn't fit its clause (`WHEN NOT MATCHED THEN UPDATE` or `DELETE`, `WHEN MATCHED THEN INSERT`) and a statement without `WHEN` are syntax errors here (`001003`), with the parser's message, not Snowflake's;
+  - a subquery in a `MERGE`'s `ON` or in the `WHERE` of an `UPDATE … FROM` or a `DELETE … USING`, the condition that joins the two sides (#420). The engine doesn't plan one in an outer join's condition. A subquery works in a value, in a clause's `AND` condition and in the source, where such a filter can go instead;
   - a window function in `ON`, in a condition or in a value, also inside a subquery there: it would be computed over all joined rows, not over those its clause takes;
   - an `UPDATE` that sets one column twice, an `INSERT` that names one twice, and `SET (a, b) = …`;
   - a source that is neither a table nor a subquery (a table function, a join), and a source with the target's name and no alias (`merge into t using t`);

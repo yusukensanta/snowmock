@@ -1011,3 +1011,53 @@ fn binds_of_an_update_from_and_a_delete_using_keep_their_positions() {
     );
     assert_eq!(s.rows("select * from t"), ["2|<new"]);
 }
+
+#[test]
+fn subqueries_in_the_conditions() {
+    let s = session();
+    s.all(&[
+        "create table t (id int, v varchar)",
+        "create table src (id int, v varchar)",
+        "create table u (id int)",
+        "insert into t values (1, 'a'), (2, 'b'), (3, 'c')",
+        "insert into src values (1, 'A'), (2, 'B'), (3, 'C')",
+        "insert into u values (2), (3)",
+    ]);
+    // In the condition that joins the two sides, a subquery is refused.
+    for sql in [
+        "update t set v = s.v from src s where t.id = s.id and t.id in (select id from u)",
+        "merge into t using src s on t.id = s.id and s.id > (select min(id) from u) when matched then delete",
+        "delete from t using src s where t.id = s.id and exists (select 1 from u where u.id = t.id)",
+    ] {
+        let e = s.error(sql);
+        assert_eq!(e.code, "SNOWMOCK-0001", "{sql}");
+        assert!(
+            e.message.contains("a subquery in the condition"),
+            "{}",
+            e.message
+        );
+    }
+    // Elsewhere it works: in a value, in a clause's condition and in the source.
+    for (sql, row) in [
+        (
+            "update t set v = (select max(v) from src) from src s where t.id = s.id and s.id = 1",
+            "1|0",
+        ),
+        (
+            "merge into t using (select * from src where id in (select id from u)) s on t.id = s.id \
+             when matched and s.id = (select max(id) from u) then delete \
+             when matched then update set v = (select min(v) from src where id = s.id)",
+            "1|1",
+        ),
+        (
+            "delete from t using (select id from u where id < (select max(id) from u)) s where t.id = s.id",
+            "1",
+        ),
+    ] {
+        match s.svc.execute(&s.token, sql) {
+            Ok(out) => assert_eq!(cells(&out), [row], "{sql}"),
+            Err(e) => panic!("{sql}: {}", e.error),
+        }
+    }
+    assert_eq!(s.rows("select * from t"), ["1|C"]);
+}
