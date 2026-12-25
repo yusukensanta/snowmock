@@ -1603,6 +1603,20 @@ mod tests {
         assert_eq!(f.rows("show grants on t", &["grantee_name"]), ["SYSADMIN"]);
     }
 
+    /// `TESTER` can hold a role before a user of that name is stored.
+    #[test]
+    fn a_user_renamed_to_the_sessions_has_each_role_once() {
+        let f = Fixture::new();
+        f.run("grant role r to user tester");
+        f.run("create user u");
+        f.run("grant role r to user u");
+        f.run("alter user u rename to tester");
+        assert_eq!(
+            f.rows("show grants of role r", &["grantee_name"]),
+            ["TESTER"]
+        );
+    }
+
     #[test]
     fn a_dependent_with_another_grant_option_keeps_its_grants() {
         let f = Fixture::new();

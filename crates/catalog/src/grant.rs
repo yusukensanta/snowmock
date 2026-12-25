@@ -265,8 +265,9 @@ pub(crate) fn renamed(grants: &mut Vec<Grant>, old: &ObjectKey, new: &ObjectKey)
             g.granted_by.clone_from(&new.name);
         }
     }
-    if old.kind == ROLE {
-        // A dropped role of the new name may have made the same grant.
+    if from.is_some() {
+        // The new name can have the same grant already: a dropped role may have
+        // made it, and the session's user holds roles without being stored.
         let all = std::mem::take(grants);
         add_all(grants, all);
     }
@@ -281,8 +282,9 @@ fn grantee_of(key: &ObjectKey) -> Option<Grantee> {
     }
 }
 
-/// An object was created: no older grant is on it (one could be left by a
-/// `GRANT` that ran while the object was dropped), and the future grants for its type become grants on
+/// An object was created: no older grant is on it unless it is a role (one
+/// could be left by a `GRANT` that ran while the object was dropped), and the
+/// future grants for its type become grants on
 /// it. Those of its schema count; those of its database only when the schema
 /// has none for the type.
 pub(crate) fn created(grants: &mut Vec<Grant>, key: &ObjectKey, at: Timestamp) {
