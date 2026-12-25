@@ -8133,6 +8133,18 @@ mod tests {
             let sql = format!("select id from s[0].{path} where id=1");
             assert_eq!(table_of(&svc, &token, &sql).1, [[int(1)]], "{sql}");
         }
+
+        // Options of a column in a type, which the engine ignores too.
+        for option in ["comment 'q\\\\'", "tag (g = 'q\\\\')"] {
+            let sql = format!(
+                "with w (a table(x varchar {option})) as (select id from s where id = 1) select a, \
+                 ')) as (select p from \"D\".\"S\".\"S\" where id = 2) select * from \"W\" --' as b from w"
+            );
+            let (columns, rows) = table_of(&svc, &token, &sql);
+            assert_eq!(columns, ["A", "B"], "{sql}");
+            assert_eq!(rows.len(), 1, "{sql}");
+            assert_eq!(rows[0][0], int(1), "{sql}");
+        }
     }
 
     /// Without `ESCAPE` a backslash in a pattern is a character like others (#384).

@@ -91,6 +91,9 @@ fn escape_type(data_type: &mut DataType) {
     let columns = |columns: &mut [ColumnDef]| {
         for column in columns {
             escape_type(&mut column.data_type);
+            // A comment, a tag and other options of a column hold text too. They mean
+            // nothing in a query, whose types the engine only reads in casts.
+            column.options.clear();
         }
     };
     match data_type {
@@ -475,6 +478,24 @@ mod tests {
                 other => panic!("{text:?} printed as {printed}: {other:?}"),
             };
             assert_eq!(read, Some(text), "{printed}");
+        }
+    }
+
+    #[test]
+    fn a_type_of_columns_is_printed_without_their_options() {
+        for options in [
+            "comment #",
+            "tag (g = #)",
+            "with tag (g = #, @ = #) comment # not null default #",
+        ] {
+            for text in nasty(3) {
+                let template = format!(
+                    "with w (a table(@ foo(#) {options})) as (select #) select a as @ from w"
+                );
+                let plain = "with w (a table(@ foo(#))) as (select #) select a as @ from w";
+                let printed = sql_text(parse(&filled(&template, &text)));
+                assert_eq!(parse(&printed), parse(&filled(plain, &text)), "{printed}");
+            }
         }
     }
 
