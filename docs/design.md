@@ -120,8 +120,9 @@ Done when the Node.js suite passes and 50% of commands are at L1 or higher. Both
 
 - ✅ Parquet partitions, statistics, table versions and pruning
 - ✅ `INSERT` and `SELECT`
-- 🟡 Views, `CREATE TABLE … AS` and `LIKE`, sequences, `AUTOINCREMENT`: at most their definition is stored
 - ✅ `INSERT OVERWRITE`
+- ✅ Sequences: `seq.NEXTVAL` in queries, `INSERT` and column defaults ([sequences](internals/sequences.md))
+- 🟡 Views, `CREATE TABLE … AS` and `LIKE`, `AUTOINCREMENT`: at most their definition is stored
 - 🟡 `PUT`, `GET`, `LIST`, `REMOVE` and `COPY INTO <table>` for CSV and Parquet files in internal stages, with `write_pandas` ([stages](internals/stages.md)); `COPY INTO <location>` and JSON are missing
 - ⬜ Answers from metadata alone, `EXPLAIN`, `GET_QUERY_OPERATOR_STATS`
 

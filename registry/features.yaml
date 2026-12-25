@@ -1701,7 +1701,7 @@
 - { id: 'sql.alter_security_integration_saml2', kind: command, name: 'ALTER SECURITY INTEGRATION (SAML2)', docs: 'https://docs.snowflake.com/en/sql-reference/sql/alter-security-integration-saml2', level: L0, crate: null }
 - { id: 'sql.alter_security_integration_scim', kind: command, name: 'ALTER SECURITY INTEGRATION (SCIM)', docs: 'https://docs.snowflake.com/en/sql-reference/sql/alter-security-integration-scim', level: L0, crate: null }
 - { id: 'sql.alter_semantic_view', kind: command, name: 'ALTER SEMANTIC VIEW', docs: 'https://docs.snowflake.com/en/sql-reference/sql/alter-semantic-view', level: L1, crate: snowmock-catalog }
-- { id: 'sql.alter_sequence', kind: command, name: 'ALTER SEQUENCE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/alter-sequence', level: L1, crate: snowmock-catalog }
+- { id: 'sql.alter_sequence', kind: command, name: 'ALTER SEQUENCE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/alter-sequence', level: L2, crate: snowmock-catalog, internals_note: docs/internals/sequences.md }
 - { id: 'sql.alter_service', kind: command, name: 'ALTER SERVICE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/alter-service', level: L1, crate: snowmock-catalog }
 - { id: 'sql.alter_session', kind: command, name: 'ALTER SESSION', docs: 'https://docs.snowflake.com/en/sql-reference/sql/alter-session', level: L2, crate: snowmock-service, internals_note: docs/internals/parameters.md }
 - { id: 'sql.alter_session_policy', kind: command, name: 'ALTER SESSION POLICY', docs: 'https://docs.snowflake.com/en/sql-reference/sql/alter-session-policy', level: L1, crate: snowmock-catalog }
@@ -1870,7 +1870,7 @@
 - { id: 'sql.create_security_integration_saml2', kind: command, name: 'CREATE SECURITY INTEGRATION (SAML2)', docs: 'https://docs.snowflake.com/en/sql-reference/sql/create-security-integration-saml2', level: L0, crate: null }
 - { id: 'sql.create_security_integration_scim', kind: command, name: 'CREATE SECURITY INTEGRATION (SCIM)', docs: 'https://docs.snowflake.com/en/sql-reference/sql/create-security-integration-scim', level: L0, crate: null }
 - { id: 'sql.create_semantic_view', kind: command, name: 'CREATE SEMANTIC VIEW', docs: 'https://docs.snowflake.com/en/sql-reference/sql/create-semantic-view', level: L1, crate: snowmock-catalog }
-- { id: 'sql.create_sequence', kind: command, name: 'CREATE SEQUENCE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/create-sequence', level: L1, crate: snowmock-catalog }
+- { id: 'sql.create_sequence', kind: command, name: 'CREATE SEQUENCE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/create-sequence', level: L2, crate: snowmock-catalog, internals_note: docs/internals/sequences.md }
 - { id: 'sql.create_service', kind: command, name: 'CREATE SERVICE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/create-service', level: L1, crate: snowmock-catalog }
 - { id: 'sql.create_session_policy', kind: command, name: 'CREATE SESSION POLICY', docs: 'https://docs.snowflake.com/en/sql-reference/sql/create-session-policy', level: L1, crate: snowmock-catalog }
 - { id: 'sql.create_share', kind: command, name: 'CREATE SHARE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/create-share', level: L1, crate: snowmock-catalog }
@@ -1969,7 +1969,7 @@
 - { id: 'sql.desc_search_optimization', kind: command, name: 'DESCRIBE SEARCH OPTIMIZATION', docs: 'https://docs.snowflake.com/en/sql-reference/sql/desc-search-optimization', level: L0, crate: null }
 - { id: 'sql.desc_secret', kind: command, name: 'DESCRIBE SECRET', docs: 'https://docs.snowflake.com/en/sql-reference/sql/desc-secret', level: L1, crate: snowmock-catalog }
 - { id: 'sql.desc_semantic_view', kind: command, name: 'DESCRIBE SEMANTIC VIEW', docs: 'https://docs.snowflake.com/en/sql-reference/sql/desc-semantic-view', level: L1, crate: snowmock-catalog }
-- { id: 'sql.desc_sequence', kind: command, name: 'DESCRIBE SEQUENCE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/desc-sequence', level: L1, crate: snowmock-catalog }
+- { id: 'sql.desc_sequence', kind: command, name: 'DESCRIBE SEQUENCE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/desc-sequence', level: L2, crate: snowmock-catalog, internals_note: docs/internals/sequences.md }
 - { id: 'sql.desc_service', kind: command, name: 'DESCRIBE SERVICE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/desc-service', level: L1, crate: snowmock-catalog }
 - { id: 'sql.desc_session_policy', kind: command, name: 'DESCRIBE SESSION POLICY', docs: 'https://docs.snowflake.com/en/sql-reference/sql/desc-session-policy', level: L1, crate: snowmock-catalog }
 - { id: 'sql.desc_share', kind: command, name: 'DESCRIBE SHARE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/desc-share', level: L1, crate: snowmock-catalog }
@@ -2285,7 +2285,7 @@
 - { id: 'sql.show_semantic_facts', kind: command, name: 'SHOW SEMANTIC FACTS', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-semantic-facts', level: L0, crate: null }
 - { id: 'sql.show_semantic_metrics', kind: command, name: 'SHOW SEMANTIC METRICS', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-semantic-metrics', level: L0, crate: null }
 - { id: 'sql.show_semantic_views', kind: command, name: 'SHOW SEMANTIC VIEWS', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-semantic-views', level: L1, crate: snowmock-catalog }
-- { id: 'sql.show_sequences', kind: command, name: 'SHOW SEQUENCES', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-sequences', level: L1, crate: snowmock-catalog }
+- { id: 'sql.show_sequences', kind: command, name: 'SHOW SEQUENCES', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-sequences', level: L2, crate: snowmock-catalog, internals_note: docs/internals/sequences.md }
 - { id: 'sql.show_service_containers_in_service', kind: command, name: 'SHOW SERVICE CONTAINERS IN SERVICE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-service-containers-in-service', level: L0, crate: null }
 - { id: 'sql.show_service_instances_in_service', kind: command, name: 'SHOW SERVICE INSTANCES IN SERVICE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-service-instances-in-service', level: L0, crate: null }
 - { id: 'sql.show_service_volumes_in_service', kind: command, name: 'SHOW SERVICE VOLUMES IN SERVICE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-service-volumes-in-service', level: L0, crate: null }
