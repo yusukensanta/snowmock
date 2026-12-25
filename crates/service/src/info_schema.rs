@@ -301,18 +301,91 @@ mod tests {
     }
 
     #[test]
-    fn what_is_not_there_fails() {
+    fn views_of_other_objects_are_read_too() {
         let (svc, token) = session();
-        let (code, message) = failure(
+        run(&svc, &token, "use schema shop.raw");
+        for sql in [
+            "create sequence ids start 5 increment 2 comment = 'order ids'",
+            "select ids.nextval",
+            "create stage landing",
+            "create file format pipes type = csv field_delimiter = '|' skip_header = 1",
+            "create function add_one(x number) returns number as 'x + 1'",
+        ] {
+            run(&svc, &token, sql);
+        }
+        let out = run(
             &svc,
             &token,
-            "select * from shop.information_schema.sequences",
+            "select sequence_schema, sequence_name, start_value, next_value, \"INCREMENT\", ordered, comment \
+             from information_schema.sequences",
         );
+        assert_eq!(
+            out.rows,
+            vec![vec![
+                t("RAW"),
+                t("IDS"),
+                t("5"),
+                t("7"),
+                t("2"),
+                t("NO"),
+                t("order ids")
+            ]]
+        );
+        let out = run(
+            &svc,
+            &token,
+            "select stage_name, stage_type, stage_url from information_schema.stages",
+        );
+        assert_eq!(
+            out.rows,
+            vec![vec![t("LANDING"), t("Internal Named"), Value::Null]]
+        );
+        let out = run(
+            &svc,
+            &token,
+            "select file_format_name, file_format_type, field_delimiter, skip_header \
+             from information_schema.file_formats",
+        );
+        assert_eq!(out.rows, vec![vec![t("PIPES"), t("CSV"), t("|"), n(1)]]);
+        let out = run(
+            &svc,
+            &token,
+            "select function_name, argument_signature, is_secure, max_batch_rows \
+             from information_schema.functions",
+        );
+        assert_eq!(
+            out.rows,
+            vec![vec![t("ADD_ONE"), t("(NUMBER)"), t("NO"), Value::Null]]
+        );
+        assert_eq!(out.columns[2].ty, SfType::Varchar { length: 3 });
+        assert_eq!(
+            out.columns[3].ty,
+            SfType::Number {
+                precision: 9,
+                scale: 0
+            }
+        );
+        // DATABASES is the account's, whichever database is asked.
+        let out = run(
+            &svc,
+            &token,
+            "select database_name, type from other.information_schema.databases order by 1",
+        );
+        assert_eq!(
+            out.rows,
+            vec![
+                vec![t("OTHER"), t("STANDARD")],
+                vec![t("SHOP"), t("STANDARD")]
+            ]
+        );
+    }
+
+    #[test]
+    fn what_is_not_there_fails() {
+        let (svc, token) = session();
+        let (code, message) = failure(&svc, &token, "select * from shop.information_schema.pipes");
         assert_eq!(code, "SNOWMOCK-0001");
-        assert!(
-            message.contains("INFORMATION_SCHEMA.SEQUENCES"),
-            "{message}"
-        );
+        assert!(message.contains("INFORMATION_SCHEMA.PIPES"), "{message}");
         let (code, message) = failure(&svc, &token, "select * from information_schema.nothing");
         assert_eq!(code, "002003");
         assert!(
