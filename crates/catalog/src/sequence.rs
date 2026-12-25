@@ -13,7 +13,9 @@
 //! - `START` and `INCREMENT`, as written in `CREATE SEQUENCE` or 1;
 //! - `ORDER`, `TRUE` or `FALSE`, only when the statement said `ORDER` or
 //!   `NOORDER`;
-//! - [`NEXT`], the next value to hand out, once one was handed out.
+//! - [`NEXT`], the next value to hand out, once one was handed out;
+//! - [`RESERVED`], for a sequence without `ORDER`: the end of the block that
+//!   was set aside for it, once a value was handed out.
 //!
 //! [`next_values`] hands out a block of values and moves [`NEXT`] past it in
 //! one step, so two statements never get the same value.
@@ -23,6 +25,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use snowmock_core::{SfError, SfResult, Value};
 
+use crate::model::ColumnDef;
 use crate::object::{CatalogObject, ObjectKey};
 use crate::show::{ShowColumn, ShowResult, ltz, text};
 use crate::store::MetadataStore;
@@ -38,6 +41,13 @@ pub const ORDER: &str = "ORDER";
 /// The next value to hand out. Lower case, so no statement can set it: the
 /// parser upper-cases every key.
 pub const NEXT: &str = "snowmock.next";
+/// The first value after the ones that are set aside. Snowflake sets values
+/// of a sequence without `ORDER` aside in blocks of [`BLOCK`], shows this one
+/// as the sequence's `next_value`, and goes on from it when the increment
+/// changes (recorded 2026-12-25).
+pub const RESERVED: &str = "snowmock.reserved";
+/// How many values Snowflake sets aside at a time.
+const BLOCK: u64 = 100;
 
 /// Serialises [`next_values`] and [`next_identity_values`]: reading a sequence
 /// (or a table with an identity column) and writing it back are two calls of
@@ -52,26 +62,47 @@ pub fn hold() -> MutexGuard<'static, ()> {
     HANDING_OUT.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+fn error(code: &str, state: &str, text: &str) -> SfError {
+    SfError::new(code, state, format!("SQL compilation error:\n{text}"))
+}
+
+/// `001422`: an increment of 0, which no sequence can have (recorded
+/// 2026-12-25, for `CREATE SEQUENCE`, `ALTER SEQUENCE` and `IDENTITY(1, 0)`).
+#[must_use]
+pub fn zero_increment() -> SfError {
+    error(
+        "001422",
+        "22023",
+        "invalid value '0' for property 'SEQUENCE_INCREMENT'",
+    )
+}
+
+/// `text`, the value of [`START`] or [`INCREMENT`], as a 64-bit integer.
+///
+/// # Errors
+/// `001008` when it doesn't fit (recorded 2026-12-25).
+pub fn parse_integer(key: &str, text: &str) -> SfResult<i64> {
+    text.parse().map_err(|_| {
+        crate::parameters::invalid_value(
+            &format!("SEQUENCE_{key}"),
+            &crate::parameters::as_written(text),
+        )
+    })
+}
+
 fn integer(props: &BTreeMap<String, String>, key: &str) -> SfResult<Option<i64>> {
-    props
-        .get(key)
-        .map(|v| {
-            v.parse::<i64>().map_err(|_| {
-                crate::parameters::invalid_value(key, &crate::parameters::as_written(v))
-            })
-        })
-        .transpose()
+    props.get(key).map(|v| parse_integer(key, v)).transpose()
 }
 
 /// Validates the properties of a sequence after `CREATE` or `ALTER`.
 ///
 /// # Errors
-/// `001008` for a `START` or `INCREMENT` that is not a 64-bit integer, and
-/// for an `INCREMENT` of 0.
+/// `001008` for a `START` or `INCREMENT` that is not a 64-bit integer,
+/// `001422` for an `INCREMENT` of 0.
 pub fn normalize(props: &mut BTreeMap<String, String>) -> SfResult<()> {
     integer(props, START)?;
     if integer(props, INCREMENT)? == Some(0) {
-        return Err(crate::parameters::invalid_value(INCREMENT, "0"));
+        return Err(zero_increment());
     }
     Ok(())
 }
@@ -108,10 +139,32 @@ pub struct State {
     pub start: i64,
     /// The step between two values.
     pub increment: i64,
-    /// The value handed out next.
+    /// The value Snowflake shows as the next one: for a sequence without
+    /// `ORDER`, the first one after the block that is set aside.
     pub next: i64,
     /// Whether the sequence has `ORDER`.
     pub ordered: bool,
+}
+
+/// The value that `SHOW` and `INFORMATION_SCHEMA` call the next one.
+fn shown_next(o: &CatalogObject) -> SfResult<i64> {
+    match integer(&o.properties, RESERVED)? {
+        Some(reserved) => Ok(reserved),
+        None => next(o),
+    }
+}
+
+/// The end of the values that are set aside once the sequence stands at
+/// `after`: whole blocks after `reserved`, up to the end of the range.
+fn reserve(reserved: i64, after: i64, increment: i64) -> i64 {
+    let step = i128::from(increment);
+    let missing = (i128::from(after) - i128::from(reserved)) / step;
+    if missing <= 0 {
+        return reserved;
+    }
+    let size = i128::from(BLOCK);
+    let end = i128::from(reserved) + (missing + size - 1) / size * size * step;
+    i64::try_from(end).unwrap_or(if step > 0 { i64::MAX } else { i64::MIN })
 }
 
 /// The state of the sequence `o`.
@@ -122,23 +175,74 @@ pub fn state(o: &CatalogObject) -> SfResult<State> {
     Ok(State {
         start: start(o)?,
         increment: increment(o)?,
-        next: next(o)?,
+        next: shown_next(o)?,
         ordered: ordered(o),
     })
 }
 
-/// Refuses `ALTER SEQUENCE ... SET ORDER` on a sequence that has `NOORDER`,
-/// which Snowflake doesn't allow. `changes` are the properties being set.
+/// Sets `changes`, the options of `ALTER SEQUENCE`, on the sequence `o`.
 ///
 /// # Errors
-/// `SNOWMOCK-0001`: Snowflake's own code for this is not recorded.
-pub fn check_alter(o: &CatalogObject, changes: &BTreeMap<String, String>) -> SfResult<()> {
+/// `002008` for `ORDER` on a sequence that has `NOORDER`; `001008` and
+/// `001422` as for [`normalize`].
+pub fn alter(o: &mut CatalogObject, mut changes: BTreeMap<String, String>) -> SfResult<()> {
     if changes.get(ORDER).is_some_and(|v| v == "TRUE") && !ordered(o) {
-        return Err(SfError::not_supported(
-            "ALTER SEQUENCE ... SET ORDER on a sequence with NOORDER (Snowflake refuses it too)",
+        return Err(error(
+            "002008",
+            "55000",
+            "Invalid operation ALTER NOORDER SEQUENCE TO ORDER",
         ));
     }
+    normalize(&mut changes)?;
+    if let Some(new) = integer(&changes, INCREMENT)?
+        && new != increment(o)?
+        && let Some(reserved) = o.properties.remove(RESERVED)
+    {
+        // What was set aside counted in the old steps: it is given up.
+        o.properties.insert(NEXT.into(), reserved);
+    }
+    if let Some(comment) = changes.remove("COMMENT") {
+        o.comment = Some(comment);
+    }
+    o.properties.append(&mut changes);
     Ok(())
+}
+
+/// `CREATE OR ALTER SEQUENCE` for the sequence `o`, which exists: `wanted` are
+/// the options of the statement. An increment or a comment that it doesn't
+/// name goes back to its default; the start and the order stay.
+///
+/// # Errors
+/// `001521` for another start, `002008` for `ORDER` on a sequence that has
+/// `NOORDER`; `001008` and `001422` as for [`normalize`].
+pub fn create_or_alter(
+    o: &mut CatalogObject,
+    mut wanted: BTreeMap<String, String>,
+) -> SfResult<()> {
+    normalize(&mut wanted)?;
+    if let Some(new) = integer(&wanted, START)?
+        && new != start(o)?
+    {
+        return Err(SfError::new(
+            "001521",
+            "55000",
+            "SQL compilation error: Property 'SEQUENCE_START' cannot be changed in CREATE OR ALTER.",
+        ));
+    }
+    if wanted.get(ORDER).is_some_and(|v| v == "TRUE") && !ordered(o) {
+        return Err(error(
+            "002008",
+            "55000",
+            "Invalid operation Cannot change a NOORDER sequence to ORDER. \
+             A sequence set to NOORDER cannot be converted back to ORDER.",
+        ));
+    }
+    wanted.remove(START);
+    wanted
+        .entry(INCREMENT.into())
+        .or_insert_with(|| "1".to_string());
+    o.comment = None;
+    alter(o, wanted)
 }
 
 /// Values handed out by one call of [`next_values`]: `first`, `first +
@@ -151,19 +255,28 @@ pub struct Block {
     pub increment: i64,
 }
 
-fn out_of_range(key: &ObjectKey) -> SfError {
-    // Snowflake fails the query too; its code and wording are not recorded.
-    SfError::not_supported(format!(
-        "A value of sequence '{}' outside the range of a 64-bit integer",
-        key.qualified()
-    ))
+/// `090151`: the value after the ones asked for doesn't fit 64 bits. For the
+/// last value of the range too, as on Snowflake (recorded 2026-12-25). An
+/// identity column's sequence is called `AUTOINCREMENT` there.
+fn out_of_range(sequence: &str) -> SfError {
+    SfError::new(
+        "090151",
+        "22000",
+        format!("Sequence value has exceeded valid range in sequence object {sequence}."),
+    )
+}
+
+/// `first` moved on by `count` steps, if that fits.
+fn after(first: i64, increment: i64, count: u64) -> Option<i64> {
+    let span = i64::try_from(count).ok()?.checked_mul(increment)?;
+    first.checked_add(span)
 }
 
 /// Hands out `count` values of the sequence `key` and moves it past them.
 /// `None` when no such sequence exists. With a `count` of 0 nothing changes.
 ///
 /// # Errors
-/// `SNOWMOCK-0001` when the next value after the block doesn't fit a 64-bit
+/// `090151` when the next value after the block doesn't fit a 64-bit
 /// integer: the statement fails and the sequence stays where it was.
 pub fn next_values(
     store: &dyn MetadataStore,
@@ -181,11 +294,17 @@ pub fn next_values(
     if count == 0 {
         return Ok(Some(block));
     }
-    let after = i64::try_from(count)
-        .ok()
-        .and_then(|count| count.checked_mul(block.increment))
-        .and_then(|span| block.first.checked_add(span))
-        .ok_or_else(|| out_of_range(key))?;
+    let after =
+        after(block.first, block.increment, count).ok_or_else(|| out_of_range(&key.name))?;
+    if ordered(&sequence) {
+        sequence.properties.remove(RESERVED);
+    } else {
+        let reserved = integer(&sequence.properties, RESERVED)?.unwrap_or(block.first);
+        let reserved = reserve(reserved, after, block.increment);
+        sequence
+            .properties
+            .insert(RESERVED.into(), reserved.to_string());
+    }
     sequence.properties.insert(NEXT.into(), after.to_string());
     store.update_object(key, sequence)?;
     Ok(Some(block))
@@ -197,7 +316,7 @@ pub fn next_values(
 /// column any more.
 ///
 /// # Errors
-/// `SNOWMOCK-0001` when the next value after the block doesn't fit a 64-bit
+/// `090151` when the next value after the block doesn't fit a 64-bit
 /// integer: the statement fails and the column's sequence stays where it was.
 pub fn next_identity_values(
     store: &dyn MetadataStore,
@@ -225,28 +344,135 @@ pub fn next_identity_values(
     if count == 0 {
         return Ok(Some(block));
     }
-    identity.next = i64::try_from(count)
-        .ok()
-        .and_then(|count| count.checked_mul(block.increment))
-        .and_then(|span| block.first.checked_add(span))
-        .ok_or_else(|| {
-            SfError::not_supported(format!(
-                "A value of the identity column '{column}' of '{database}.{schema}.{name}' \
-                 outside the range of a 64-bit integer"
-            ))
-        })?;
+    identity.next =
+        after(block.first, block.increment, count).ok_or_else(|| out_of_range("AUTOINCREMENT"))?;
     store.update_table(table, stored)?;
     Ok(Some(block))
 }
 
-/// The columns of `SHOW SEQUENCES` and of `DESCRIBE SEQUENCE`.
+/// What Snowflake shows as the default of a column whose sequence is gone.
+const LOST_DEFAULT: &str = "[sequence cannot be found or accessed]";
+
+/// The text that a column keeps for `DEFAULT <sequence>.NEXTVAL`: the
+/// sequence's full name, as Snowflake shows it (recorded 2026-12-25).
+#[must_use]
+pub fn default_text(name: [&str; 3]) -> String {
+    let part = |name: &str| {
+        let plain = |c: char| c.is_ascii_uppercase() || c.is_ascii_digit() || "_$".contains(c);
+        let starts = name.starts_with(|c: char| c.is_ascii_uppercase() || c == '_');
+        if starts && name.chars().all(plain) {
+            name.to_string()
+        } else {
+            format!("\"{}\"", name.replace('"', "\"\""))
+        }
+    };
+    format!("{}.NEXTVAL", name.map(part).join("."))
+}
+
+/// The sequence of a default that [`default_text`] wrote; `None` for any other
+/// default.
+#[must_use]
+pub fn default_sequence(default: &str) -> Option<ObjectKey> {
+    let mut rest = default.strip_suffix("NEXTVAL")?;
+    let mut parts = Vec::new();
+    while !rest.is_empty() {
+        let part = if let Some(quoted) = rest.strip_prefix('"') {
+            let mut name = String::new();
+            let mut chars = quoted.char_indices().peekable();
+            let end = loop {
+                match (chars.next()?, chars.peek()) {
+                    ((_, '"'), Some((_, '"'))) => {
+                        chars.next();
+                        name.push('"');
+                    }
+                    ((at, '"'), _) => break at + 1,
+                    ((_, c), _) => name.push(c),
+                }
+            };
+            rest = &quoted[end..];
+            name
+        } else {
+            let end = rest.find('.')?;
+            let name = rest[..end].to_string();
+            rest = &rest[end..];
+            name
+        };
+        parts.push(part);
+        rest = rest.strip_prefix('.')?;
+    }
+    let [database, schema, name] = <[String; 3]>::try_from(parts).ok()?;
+    // Only the exact form: `s.t.u.NEXTVAL` in lower case is a text as written.
+    let key = ObjectKey {
+        kind: KIND.to_string(),
+        database: Some(database.clone()),
+        schema: Some(schema.clone()),
+        name: name.clone(),
+        signature: String::new(),
+    };
+    (default_text([&database, &schema, &name]) == default).then_some(key)
+}
+
+/// The DEFAULT of `column` as `DESCRIBE TABLE` and `INFORMATION_SCHEMA` show
+/// it, without the sequence of an identity column.
+///
+/// # Errors
+/// Metadata store failures.
+pub fn shown_default(store: &dyn MetadataStore, column: &ColumnDef) -> SfResult<Option<String>> {
+    let Some(default) = &column.default else {
+        return Ok(None);
+    };
+    if let Some(key) = default_sequence(default)
+        && store.object(&key)?.is_none()
+    {
+        return Ok(Some(LOST_DEFAULT.to_string()));
+    }
+    Ok(Some(default.clone()))
+}
+
+/// Lets the columns whose DEFAULT reads the sequence `old` read `new`, after a
+/// rename. The caller holds [`hold`], since tables are read and written back.
+///
+/// # Errors
+/// Metadata store failures.
+pub fn rename_in_defaults(
+    store: &dyn MetadataStore,
+    old: &ObjectKey,
+    new: &ObjectKey,
+) -> SfResult<()> {
+    let text = |key: &ObjectKey| {
+        let part = |p: &Option<String>| p.clone().unwrap_or_default();
+        default_text([&part(&key.database), &part(&key.schema), &key.name])
+    };
+    let (old, new) = (text(old), text(new));
+    for mut table in store.tables(None, None)? {
+        let mut changed = false;
+        for column in &mut table.columns {
+            if column.default.as_deref() == Some(old.as_str()) {
+                column.default = Some(new.clone());
+                changed = true;
+            }
+        }
+        if changed {
+            let name = (
+                table.database.clone(),
+                table.schema.clone(),
+                table.name.clone(),
+            );
+            store.update_table((&name.0, &name.1, &name.2), table)?;
+        }
+    }
+    Ok(())
+}
+
+/// The columns of `SHOW SEQUENCES` and of `DESCRIBE SEQUENCE` (recorded
+/// 2026-12-25).
 pub const SHOW_SEQUENCES: &[ShowColumn] = &[
-    ltz("created_on"),
     text("name"),
     text("database_name"),
     text("schema_name"),
     crate::show::number("next_value"),
     crate::show::number("interval"),
+    ltz("created_on"),
     text("owner"),
     text("comment"),
     text("owner_role_type"),
@@ -262,12 +488,12 @@ fn integer_value(n: i64) -> Value {
 
 fn row(o: &CatalogObject) -> SfResult<Vec<Value>> {
     Ok(vec![
-        Value::timestamp_ltz(o.created_on),
         Value::text(&o.key.name),
         Value::opt_text(o.key.database.clone()),
         Value::opt_text(o.key.schema.clone()),
-        integer_value(next(o)?),
+        integer_value(shown_next(o)?),
         integer_value(increment(o)?),
+        Value::timestamp_ltz(o.created_on),
         Value::text(&o.owner),
         Value::text(o.comment.as_deref().unwrap_or_default()),
         Value::text("ROLE"),
@@ -400,9 +626,9 @@ mod tests {
         let max = i64::MAX.to_string();
         let store = store_with("SEQ", &[(START, &max)]);
         let failed = next_values(&store, &key("SEQ"), 1).unwrap_err();
-        assert_eq!(failed.code, "SNOWMOCK-0001");
+        assert_eq!(failed.code, "090151");
         let shown = show(&store.objects(KIND, None, None).unwrap()).unwrap();
-        assert_eq!(shown.rows[0][4], integer_value(i64::MAX));
+        assert_eq!(shown.rows[0][3], integer_value(i64::MAX));
     }
 
     #[test]
@@ -427,6 +653,7 @@ mod tests {
             owner: "R".into(),
             comment: None,
             columns: vec![id, ColumnDef::new("V", SfType::INTEGER)],
+            changed: None,
         };
         store.create_table(table, CreateMode::Fail).unwrap();
         let t = ("DB", "S", "T");
@@ -469,7 +696,7 @@ mod tests {
         let props = |k: &str, v: &str| BTreeMap::from([(k.to_string(), v.to_string())]);
         assert_eq!(
             normalize(&mut props(INCREMENT, "0")).unwrap_err().code,
-            "001008"
+            "001422"
         );
         assert_eq!(
             normalize(&mut props(START, "1.5")).unwrap_err().code,
@@ -490,12 +717,12 @@ mod tests {
         assert_eq!(
             names,
             [
-                "created_on",
                 "name",
                 "database_name",
                 "schema_name",
                 "next_value",
                 "interval",
+                "created_on",
                 "owner",
                 "comment",
                 "owner_role_type",
@@ -503,27 +730,98 @@ mod tests {
             ]
         );
         assert_eq!(
-            shown.rows[0][1..],
+            shown.rows[0],
             [
                 Value::text("SEQ"),
                 Value::text("DB"),
                 Value::text("S"),
                 integer_value(9),
                 integer_value(2),
+                Value::timestamp_ltz(Timestamp::from_micros(0)),
                 Value::text("R"),
                 Value::text(""),
                 Value::text("ROLE"),
                 Value::text("Y"),
             ]
         );
-        // NOORDER can't become ORDER.
-        let plain = store_with("SEQ", &[])
-            .objects(KIND, None, None)
-            .unwrap()
-            .remove(0);
-        let set = |v: &str| BTreeMap::from([(ORDER.to_string(), v.to_string())]);
-        assert!(check_alter(&plain, &set("TRUE")).is_err());
-        assert!(check_alter(&plain, &set("FALSE")).is_ok());
-        assert!(check_alter(&objects[0], &set("TRUE")).is_ok());
+    }
+
+    /// The `next_value` and then the value that the next statement gets.
+    fn next_after(store: &MemoryStore, taken: u64) -> (i64, i64) {
+        let key = key("SEQ");
+        next_values(store, &key, taken).unwrap();
+        let shown = state(&store.object(&key).unwrap().unwrap()).unwrap().next;
+        (shown, next_values(store, &key, 0).unwrap().unwrap().first)
+    }
+
+    #[test]
+    fn values_without_order_are_set_aside_in_blocks() {
+        // Each pair recorded on 2026-12-25.
+        let store = store_with("SEQ", &[(START, "7"), (INCREMENT, "3")]);
+        assert_eq!(next_after(&store, 1), (307, 10));
+        assert_eq!(next_after(&store_with("SEQ", &[]), 250), (301, 251));
+        let down = store_with("SEQ", &[(START, "0"), (INCREMENT, "-1")]);
+        assert_eq!(next_after(&down, 1), (-100, -1));
+        // A block that is used up exactly, and the end of the range.
+        assert_eq!(next_after(&store_with("SEQ", &[]), 100), (101, 101));
+        let last = store_with("SEQ", &[(START, "9223372036854775800")]);
+        assert_eq!(next_after(&last, 1), (i64::MAX, 9_223_372_036_854_775_801));
+        // With ORDER nothing is set aside.
+        let ordered = store_with("SEQ", &[(ORDER, "TRUE")]);
+        assert_eq!(next_after(&ordered, 1), (2, 2));
+    }
+
+    #[test]
+    fn a_new_increment_gives_up_what_was_set_aside() {
+        let set = |k: &str, v: &str| BTreeMap::from([(k.to_string(), v.to_string())]);
+        let change = |store: &MemoryStore, changes| {
+            let mut o = store.object(&key("SEQ")).unwrap().unwrap();
+            alter(&mut o, changes)?;
+            store.update_object(&key("SEQ"), o)
+        };
+        // Recorded on 2026-12-25: after 1, 2 and 3 come 101 and 97.
+        let store = store_with("SEQ", &[]);
+        next_after(&store, 3);
+        change(&store, set("COMMENT", "c")).unwrap();
+        change(&store, set(INCREMENT, "1")).unwrap();
+        assert_eq!(next_after(&store, 0), (101, 4));
+        change(&store, set(INCREMENT, "-4")).unwrap();
+        assert_eq!(next_after(&store, 0).1, 101);
+        assert_eq!(next_after(&store, 1).1, 97);
+        assert_eq!(
+            change(&store, set(ORDER, "TRUE")).unwrap_err().code,
+            "002008"
+        );
+        // With ORDER the next value stays: 3, then 13, and without it 23.
+        let store = store_with("SEQ", &[(ORDER, "TRUE")]);
+        next_after(&store, 2);
+        change(&store, set(INCREMENT, "10")).unwrap();
+        assert_eq!(next_after(&store, 1), (13, 13));
+        change(&store, set(ORDER, "TRUE")).unwrap();
+        change(&store, set(ORDER, "FALSE")).unwrap();
+        next_after(&store, 1);
+        assert_eq!(next_after(&store, 1).0, 1013);
+    }
+
+    #[test]
+    fn a_default_keeps_the_full_name() {
+        for (name, text) in [
+            (["DB", "S", "SEQ"], "DB.S.SEQ.NEXTVAL"),
+            (["DB", "my s", "a\"b.c"], r#"DB."my s"."a""b.c".NEXTVAL"#),
+        ] {
+            assert_eq!(default_text(name), text);
+            let key = default_sequence(text).unwrap();
+            assert_eq!(key.schema.as_deref(), Some(name[1]));
+            assert_eq!(key.name, name[2]);
+        }
+        for other in [
+            "ids.nextval",
+            "S.IDS.NEXTVAL",
+            "1",
+            "'A.B.C.NEXTVAL'",
+            "\"A.NEXTVAL",
+        ] {
+            assert_eq!(default_sequence(other), None, "{other}");
+        }
     }
 }

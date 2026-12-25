@@ -10,13 +10,13 @@
 
 use std::sync::Arc;
 
-use snowmock_catalog::{MetadataStore, ObjectKey, Table, sequence};
+use snowmock_catalog::{ColumnDef, MetadataStore, ObjectKey, Table, sequence};
 use snowmock_core::stack::on_stack;
-use snowmock_core::{SfError, SfResult};
+use snowmock_core::{SfError, SfResult, SfType};
 use snowmock_exec::Sequences;
 use snowmock_sql::{
-    ObjName, SequenceName, SqlQuery, engine_expr, engine_expr_with_sequences, expr_sequences,
-    nextval_call, stack_size,
+    ObjName, SequenceName, SqlQuery, default_reference, engine_expr, engine_expr_with_sequences,
+    expr_sequences, nextval_call, stack_size,
 };
 
 use crate::catalog_exec::CatalogExec;
@@ -92,12 +92,34 @@ impl CatalogExec<'_> {
         self.store.object(&key(&full)).ok().flatten().map(|_| full)
     }
 
+    /// Whether `<name>.NEXTVAL` is a column of a relation of `query`: it wins
+    /// over a sequence of the same name (recorded 2026-12-25). The columns of
+    /// a subquery or a CTE aren't looked at: its name always wins.
+    fn names_a_column(&self, query: &SqlQuery, name: &ObjName) -> bool {
+        query.relations().iter().any(|relation| {
+            let Some(table) = &relation.table else {
+                return matches!(name.0.as_slice(), [one] if relation.alias.as_ref() == Some(one));
+            };
+            let named = match (&relation.alias, name.0.as_slice()) {
+                (Some(alias), [one]) => alias == one,
+                (Some(_), _) => false,
+                (None, parts) => table.0.ends_with(parts) || parts.ends_with(&table.0),
+            };
+            named
+                && self
+                    .resolve_table(table, "SELECT")
+                    .and_then(|(d, s, t)| self.store.table(&d, &s, &t))
+                    .is_ok_and(|t| t.is_some_and(|t| t.columns.iter().any(|c| c.name == "NEXTVAL")))
+        })
+    }
+
     /// `query` with its references to sequences as calls of the engine's
     /// function; `None` when it has none.
     pub(crate) fn with_sequences(&self, query: &SqlQuery) -> Option<SqlQuery> {
         let sequences: Vec<(ObjName, SequenceName)> = query
             .sequence_candidates()
             .into_iter()
+            .filter(|name| !self.names_a_column(query, name))
             .filter_map(|name| self.sequence(&name, None).map(|full| (name, full)))
             .collect();
         if sequences.is_empty() {
@@ -111,25 +133,106 @@ impl CatalogExec<'_> {
         }))
     }
 
-    /// A column DEFAULT of `table` as the engine's SQL. A sequence that the
-    /// DEFAULT names without its database or schema is looked for in the
-    /// table's.
+    /// Gives the DEFAULT of a new column its sequence's full name, as
+    /// Snowflake does when it creates the column. Any other DEFAULT stays as
+    /// it is. The errors are recorded (2026-12-25).
+    ///
+    /// # Errors
+    /// `000904` when there is no such sequence, `002263` when the DEFAULT is
+    /// more than the sequence's next value, `002262` when the column is not
+    /// numeric.
+    pub(crate) fn bind_default(&self, column: &mut ColumnDef) -> SfResult<()> {
+        let Some(default) = &column.default else {
+            return Ok(());
+        };
+        if !default.to_ascii_uppercase().contains("NEXTVAL") {
+            return Ok(());
+        }
+        let stack = stack_size(default);
+        let names = on_stack(stack, || expr_sequences(default))??;
+        for name in &names {
+            if self.sequence(name, None).is_none() {
+                return Err(SfError::new(
+                    "000904",
+                    "42000",
+                    format!("SQL compilation error:\ninvalid identifier '{name}.NEXTVAL'"),
+                ));
+            }
+        }
+        if names.is_empty() {
+            return Ok(());
+        }
+        let only = on_stack(stack, || default_reference(default))??;
+        let Some([database, schema, name]) = only.and_then(|name| self.sequence(&name, None))
+        else {
+            return Err(SfError::new(
+                "002263",
+                "22000",
+                format!("SQL compilation error:\nInvalid column default expression [{default}]"),
+            ));
+        };
+        if !matches!(column.ty, SfType::Number { .. } | SfType::Float) {
+            return Err(SfError::new(
+                "002262",
+                "22000",
+                format!(
+                    "SQL compilation error:\nDefault value data type does not match data type for column {}",
+                    column.name
+                ),
+            ));
+        }
+        column.default = Some(sequence::default_text([&database, &schema, &name]));
+        Ok(())
+    }
+
+    /// The DEFAULT of `column`, a column of `table`, as the engine's SQL.
     ///
     /// The text is parsed on a stack of its own: the statement can be shorter
     /// than the DEFAULT.
     ///
     /// # Errors
-    /// `001003` when the text is not an expression.
-    pub(crate) fn default_expr(&self, table: &Table, default: &str) -> SfResult<String> {
+    /// `002073` when the DEFAULT reads a sequence that is gone (recorded
+    /// 2026-12-25); `001003` when the text is not an expression.
+    pub(crate) fn default_expr(
+        &self,
+        table: &Table,
+        column: &str,
+        default: &str,
+    ) -> SfResult<String> {
+        let gone = || {
+            SfError::new(
+                "002073",
+                "02000",
+                format!(
+                    "SQL compilation error:\nSequence used as a default value in table \
+                     '{}.{}.{}' column '{column}' was not found or could not be accessed.",
+                    table.database, table.schema, table.name
+                ),
+            )
+        };
+        if let Some(key) = sequence::default_sequence(default) {
+            self.store.object(&key)?.ok_or_else(gone)?;
+            let part = |p: &Option<String>| p.clone().unwrap_or_default();
+            return Ok(nextval_call(&[
+                &part(&key.database),
+                &part(&key.schema),
+                &key.name,
+            ]));
+        }
         let stack = stack_size(default);
         if !default.to_ascii_uppercase().contains("NEXTVAL") {
             return on_stack(stack, || engine_expr(default))?;
         }
+        // A catalog of an older version keeps the text as written; a short
+        // name was looked for in the table's schema.
         let home = Some((table.database.as_str(), table.schema.as_str()));
         let sequences: Vec<(ObjName, SequenceName)> = on_stack(stack, || expr_sequences(default))??
             .into_iter()
-            .filter_map(|name| self.sequence(&name, home).map(|full| (name, full)))
-            .collect();
+            .map(|name| {
+                let full = self.sequence(&name, home).ok_or_else(gone)?;
+                Ok((name, full))
+            })
+            .collect::<SfResult<_>>()?;
         on_stack(stack, || {
             engine_expr_with_sequences(default, &|name| {
                 sequences
@@ -282,7 +385,7 @@ mod tests {
             [[108]]
         );
 
-        // The default's name belongs to the table's schema, not the session's.
+        // The default keeps the sequence it was created with.
         run(&svc, &token, "create schema other");
         run(&svc, &token, "create sequence ids start 5000");
         run(&svc, &token, "insert into shop.public.t (v) values (9)");
@@ -300,21 +403,61 @@ mod tests {
             [[110]]
         );
 
-        // Without its sequence the default fails; a name that is no sequence is a column.
+        // The default follows a renamed sequence and fails without one.
         run(&svc, &token, "alter sequence ids rename to ids2");
+        run(&svc, &token, "insert into t (v) values (11)");
         assert_eq!(
-            failure(&svc, &token, "insert into t (v) values (1)"),
-            "000904"
+            values(&svc, &token, "select id from t where v = 11"),
+            [[111]]
+        );
+        let shown = |sql: &str| run(&svc, &token, sql).rows[0].clone();
+        assert_eq!(
+            shown("describe table t")[4],
+            Value::text("SHOP.PUBLIC.IDS2.NEXTVAL")
         );
         assert_eq!(failure(&svc, &token, "select ids.nextval"), "000904");
-        assert_eq!(values(&svc, &token, "select ids2.nextval"), [[111]]);
+        assert_eq!(values(&svc, &token, "select ids2.nextval"), [[112]]);
+        run(&svc, &token, "drop sequence ids2");
+        assert_eq!(
+            failure(&svc, &token, "insert into t (v) values (1)"),
+            "002073"
+        );
+        let lost = Value::text("[sequence cannot be found or accessed]");
+        assert_eq!(shown("describe table t")[4], lost);
+        assert_eq!(
+            shown("select column_default from information_schema.columns where column_name = 'ID'")
+                [0],
+            lost
+        );
         run(&svc, &token, "create table nextvals (nextval int)");
         run(&svc, &token, "insert into nextvals values (42)");
         assert_eq!(
             values(&svc, &token, "select nextvals.nextval from nextvals"),
             [[42]]
         );
-        assert_eq!(failure(&svc, &token, "select ids2.currval"), "000904");
+        // A column of that name wins over a sequence, by the table's name or
+        // its alias; a relation without one hides nothing.
+        run(&svc, &token, "create sequence nextvals");
+        for sql in [
+            "select nextvals.nextval from nextvals",
+            "select public.nextvals.nextval from nextvals",
+            "select shop.public.nextvals.nextval from shop.public.nextvals",
+            "with nextvals as (select 42 nextval) select nextvals.nextval from nextvals",
+        ] {
+            assert_eq!(values(&svc, &token, sql), [[42]], "{sql}");
+        }
+        run(&svc, &token, "create sequence x start 7");
+        assert_eq!(
+            values(&svc, &token, "select x.nextval from nextvals as x"),
+            [[42]]
+        );
+        run(&svc, &token, "create table one (a int)");
+        run(&svc, &token, "insert into one values (1)");
+        assert_eq!(
+            values(&svc, &token, "select x.nextval from one as x"),
+            [[7]]
+        );
+        assert_eq!(failure(&svc, &token, "select x.currval"), "000904");
     }
 
     #[test]
@@ -332,12 +475,12 @@ mod tests {
         assert_eq!(
             names,
             [
-                "created_on",
                 "name",
                 "database_name",
                 "schema_name",
                 "next_value",
                 "interval",
+                "created_on",
                 "owner",
                 "comment",
                 "owner_role_type",
@@ -350,32 +493,34 @@ mod tests {
             scale: 0,
         };
         assert_eq!(
-            shown.rows[0][1..],
+            shown.rows[0],
             [
                 t("A"),
                 t("SHOP"),
                 t("PUBLIC"),
-                n(10),
+                // Without ORDER a block of 100 values is set aside.
+                n(307),
                 n(3),
+                Value::timestamp_ltz(Timestamp::from_micros(0)),
                 t("PUBLIC"),
                 t("seven"),
                 t("ROLE"),
                 t("N")
             ]
         );
-        assert_eq!(shown.rows[1][4..6], [n(1), n(1)]);
+        assert_eq!(shown.rows[1][3..5], [n(1), n(1)]);
         assert_eq!(shown.rows[1][9], t("Y"));
         let described = run(&svc, &token, "describe sequence a");
         assert_eq!(described.rows, vec![shown.rows[0].clone()]);
 
-        // A new increment counts from the next value.
+        // A new increment counts from the end of what was set aside.
         run(&svc, &token, "alter sequence a set increment = 10");
         assert_eq!(
             values(&svc, &token, "select a.nextval, a.nextval"),
-            [[10, 20]]
+            [[307, 317]]
         );
         run(&svc, &token, "alter sequence a increment by -1");
-        assert_eq!(values(&svc, &token, "select a.nextval"), [[30]]);
+        assert_eq!(values(&svc, &token, "select a.nextval"), [[1307]]);
         run(
             &svc,
             &token,
@@ -388,6 +533,20 @@ mod tests {
         // Replacing a sequence starts it again.
         run(&svc, &token, "create or replace sequence a");
         assert_eq!(values(&svc, &token, "select a.nextval"), [[1]]);
+
+        // CREATE OR ALTER: a new one, then one that exists.
+        run(
+            &svc,
+            &token,
+            "create or alter sequence c start 5 comment = 'x'",
+        );
+        run(&svc, &token, "create or alter sequence c increment 3");
+        let shown = run(&svc, &token, "show sequences like 'c'");
+        assert_eq!(shown.rows[0][3..5], [n(5), n(3)]);
+        assert_eq!(shown.rows[0][7], t(""));
+        run(&svc, &token, "create or alter sequence c start 5");
+        let shown = run(&svc, &token, "show sequences like 'c'");
+        assert_eq!(shown.rows[0][3..5], [n(5), n(1)]);
     }
 
     #[test]
@@ -419,14 +578,18 @@ mod tests {
             "000904"
         );
         for (sql, code) in [
-            ("create sequence bad increment 0", "001008"),
-            ("create sequence bad start 1.5", "001008"),
+            ("create sequence bad increment 0", "001422"),
+            ("create sequence bad start 1.5", "001003"),
             ("create sequence bad start 9223372036854775808", "001008"),
-            ("create sequence bad start 1 start 2", "001003"),
+            ("create sequence bad start 1 start 2", "001424"),
+            ("create sequence bad order noorder", "001424"),
+            ("create or alter sequence a start 2", "001521"),
+            ("create or alter sequence a order", "002008"),
+            ("alter sequence a set cycle = 1", "001420"),
             ("create sequence bad cycle", "001003"),
             ("create sequence bad start", "001003"),
-            ("alter sequence a set start = 5", "001003"),
-            ("alter sequence a set increment = 0", "001008"),
+            ("alter sequence a set start = 5", "001420"),
+            ("alter sequence a set increment = 0", "001422"),
             ("alter sequence a set", "001003"),
             ("alter sequence a unset start", "001003"),
             ("alter sequence a unset comment, increment", "001003"),
@@ -435,9 +598,12 @@ mod tests {
             // A default that reads a sequence can't fill the rows a table has.
             (
                 "alter table filled add column c int default a.nextval",
-                "002263",
+                "002201",
             ),
-            ("alter sequence b set order", "SNOWMOCK-0001"),
+            ("create table bad (c int default nope.nextval)", "000904"),
+            ("create table bad (c int default a.nextval + 1)", "002263"),
+            ("create table bad (c varchar default a.nextval)", "002262"),
+            ("alter sequence b set order", "002008"),
             ("select * from table(getnextval(a))", "SNOWMOCK-0001"),
         ] {
             assert_eq!(failure(&svc, &token, sql), code, "{sql}");
@@ -451,10 +617,7 @@ mod tests {
             &token,
             "create sequence last start 9223372036854775807",
         );
-        assert_eq!(
-            failure(&svc, &token, "select last.nextval"),
-            "SNOWMOCK-0001"
-        );
+        assert_eq!(failure(&svc, &token, "select last.nextval"), "090151");
     }
 
     #[test]
@@ -612,33 +775,36 @@ mod identity_tests {
     fn what_snowflake_refuses_fails() {
         let (svc, token) = session();
         run(&svc, &token, "create table t (v int)");
+        run(&svc, &token, "create sequence s start 50");
+        // Both can be added while the table is empty (recorded 2026-12-25).
+        run(
+            &svc,
+            &token,
+            "alter table t add column a int identity(3, 3)",
+        );
+        run(
+            &svc,
+            &token,
+            "alter table t add column b int default s.nextval",
+        );
+        run(&svc, &token, "insert into t (v) values (1)");
+        assert_eq!(column(&svc, &token, "select a from t"), [3]);
+        assert_eq!(column(&svc, &token, "select b from t"), [50]);
         for (sql, code) in [
-            (
-                "create table bad (id varchar autoincrement)",
-                "SNOWMOCK-0001",
-            ),
+            ("create table bad (id varchar autoincrement)", "002261"),
             (
                 "create table bad (id int autoincrement default 5)",
-                "SNOWMOCK-0001",
+                "002092",
             ),
-            (
-                "create table bad (id int default 5 identity)",
-                "SNOWMOCK-0001",
-            ),
-            (
-                "create table bad (id int autoincrement identity)",
-                "SNOWMOCK-0001",
-            ),
-            ("create table bad (id int identity(1, 0))", "001008"),
-            ("create table bad (id int identity(1.5, 1))", "001008"),
+            ("create table bad (id int default 5 identity)", "002092"),
+            ("create table bad (id int autoincrement identity)", "002092"),
+            ("create table bad (id int identity(1, 0))", "001422"),
+            ("create table bad (id int identity(1.5, 1))", "001003"),
             (
                 "create table bad (id int identity start 9223372036854775808 increment 1)",
                 "001008",
             ),
-            (
-                "alter table t add column id int autoincrement",
-                "SNOWMOCK-0001",
-            ),
+            ("alter table t add column id int autoincrement", "002201"),
         ] {
             assert_eq!(failure(&svc, &token, sql), code, "{sql}");
         }
@@ -650,7 +816,7 @@ mod identity_tests {
         );
         assert_eq!(
             failure(&svc, &token, "insert into last (v) values (1)"),
-            "SNOWMOCK-0001"
+            "090151"
         );
     }
 

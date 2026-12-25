@@ -69,6 +69,8 @@ pub struct RequestedContext {
 /// The current role, warehouse, database and schema of a session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionContext {
+    /// The user who logged in.
+    pub user: String,
     /// Current role; never empty (defaults to PUBLIC).
     pub role: String,
     /// Current warehouse, if any.
@@ -538,6 +540,7 @@ impl Service {
             (None, _) => None,
         };
         let context = SessionContext {
+            user: Ident::normalize(user).as_str().to_string(),
             role: canonical(&requested.role).unwrap_or_else(|| "PUBLIC".to_string()),
             warehouse: canonical(&requested.warehouse),
             database,
@@ -548,7 +551,7 @@ impl Service {
             account: Ident::normalize(creds.account.as_deref().unwrap_or("SNOWMOCK"))
                 .as_str()
                 .to_string(),
-            user: Ident::normalize(user).as_str().to_string(),
+            user: context.user.clone(),
             master_token: new_token(),
             context: context.clone(),
             parameters: snowmock_catalog::parameters::session_values(

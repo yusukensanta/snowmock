@@ -19,6 +19,7 @@ use snowmock_sql::{BindLiteral, ObjName, SqlQuery, VariableRef, is_large};
 use snowmock_storage::PartitionInfo;
 
 use crate::catalog_exec::{CatalogExec, Output};
+use crate::info_schema::no_privileges;
 use crate::{Bind, Column};
 
 mod merge;
@@ -84,6 +85,12 @@ impl CatalogExec<'_> {
     /// Loads a table and its current partitions for the engine.
     fn table_input(&self, name: &ObjName, action: &str) -> SfResult<(Table, TableInput)> {
         let (d, s, t) = self.resolve_table(name, action)?;
+        // A statement that writes: `prepare` finds the views that a query reads.
+        if self.is_information_schema(&d, &s)?
+            && snowmock_catalog::information_schema::view(&t).is_some()
+        {
+            return Err(no_privileges("view", &t));
+        }
         let table = self.store.table(&d, &s, &t)?.ok_or_else(|| {
             SfError::new(
                 "002003",
@@ -436,7 +443,7 @@ impl CatalogExec<'_> {
                 if is_large(d) {
                     self.take_turn();
                 }
-                self.default_expr(&target, d).map(|e| (i, e))
+                self.default_expr(&target, &c.name, d).map(|e| (i, e))
             })
             .collect::<SfResult<_>>()?;
         if !defaults.is_empty() {
@@ -476,6 +483,7 @@ impl CatalogExec<'_> {
                 e
             }
         })?;
+        self.store.touch_table((d, s, t), self.now)?;
         Ok(Output {
             columns: vec![rows_inserted_column()],
             rows: vec![vec![Value::Number {
@@ -586,6 +594,8 @@ impl CatalogExec<'_> {
                         }
                     })?;
             if replaced {
+                // Also when no row was found, as on Snowflake (recorded 2026-12-25).
+                self.store.touch_table((d, s, t), self.now)?;
                 let count = |n: u64| Value::Number {
                     unscaled: i128::from(n),
                     scale: 0,
@@ -622,6 +632,7 @@ impl CatalogExec<'_> {
         self.store
             .replace_partitions((&d, &s, &t), None, Vec::new())?;
         self.store.clear_loads((&d, &s, &t))?;
+        self.store.touch_table((&d, &s, &t), self.now)?;
         Ok(Output::status(crate::catalog_exec::SUCCESS))
     }
 }

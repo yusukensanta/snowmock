@@ -242,6 +242,20 @@ impl MetadataStore for MemoryStore {
             .collect())
     }
 
+    fn touch_table(&self, table: (&str, &str, &str), at: Timestamp) -> SfResult<()> {
+        let (db, sc, name) = table;
+        if let Some(changed) = self
+            .lock()?
+            .get_mut(db)
+            .and_then(|d| d.schemas.get_mut(sc))
+            .and_then(|s| s.tables.get_mut(name))
+            .and_then(|t| t.changed.as_mut())
+        {
+            changed.altered_on = at;
+        }
+        Ok(())
+    }
+
     fn update_table(&self, old: (&str, &str, &str), mut table: Table) -> SfResult<()> {
         table.assign_column_ids();
         let mut dbs = self.lock()?;

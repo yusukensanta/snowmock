@@ -11,11 +11,11 @@ use std::cell::{Cell, RefCell};
 use snowmock_catalog::object_types::{ObjectType, Scope};
 use snowmock_catalog::parameters::{self, ParamLevel};
 use snowmock_catalog::show::{self, Current, ShowColumn, ShowFilter, ShowResult};
-use snowmock_catalog::typed;
 use snowmock_catalog::{
-    CatalogObject, ColumnDef, CreateMode, Created, Database, MetadataStore, ObjectKey, Schema,
-    Table, TableKind, already_exists, model::does_not_exist,
+    CatalogObject, Changed, ColumnDef, CreateMode, Created, Database, MetadataStore, ObjectKey,
+    PartitionMeta, Schema, Table, TableKind, already_exists, model::does_not_exist,
 };
+use snowmock_catalog::{sequence, typed};
 use snowmock_core::{SfError, SfResult, SfType, Timestamp, Value};
 use snowmock_exec::ScanStats;
 use snowmock_sql::{
@@ -23,6 +23,7 @@ use snowmock_sql::{
 };
 
 use crate::gate::{Lane, Turn};
+use crate::info_schema::no_privileges;
 use crate::{Column, SessionContext};
 
 /// Every database gets this schema when it is created.
@@ -166,6 +167,7 @@ impl CatalogExec<'_> {
     fn require_schema(&self, db: &str, schema: &str) -> SfResult<()> {
         match self.store.schema(db, schema)? {
             Some(_) => Ok(()),
+            None if self.is_information_schema(db, schema)? => Ok(()),
             None => Err(does_not_exist("Schema", &format!("{db}.{schema}"))),
         }
     }
@@ -295,13 +297,25 @@ impl CatalogExec<'_> {
             | Compiled::DescribeObject { .. }
             | Compiled::ShowObjects { .. }) => self.run_object(generic),
             Compiled::DescribeTable(name) => {
+                if let Some(view) = self.own_view(&name, "DESCRIBE TABLE")? {
+                    return Ok(Output::show(show::describe_own_view(view)));
+                }
                 let (d, s, t) = self.resolve_table(&name, "DESCRIBE TABLE")?;
                 let table = self
                     .store
                     .table(&d, &s, &t)?
                     .ok_or_else(|| does_not_exist("Table", &name.to_string()))?;
-                Ok(Output::show(show::describe_table(&table)))
+                Ok(Output::show(show::describe_table(self.store, &table)?))
             }
+        }
+    }
+
+    /// What a statement that creates or alters a table leaves on it.
+    fn changed(&self) -> Changed {
+        Changed {
+            altered_on: self.now,
+            ddl_on: self.now,
+            ddl_by: Some(self.context.user.clone()),
         }
     }
 
@@ -310,10 +324,16 @@ impl CatalogExec<'_> {
         name: &ObjName,
         mode: CreateMode,
         kind: TableKind,
-        columns: Vec<ColumnDef>,
+        mut columns: Vec<ColumnDef>,
         comment: Option<String>,
     ) -> SfResult<Output> {
         let (database, schema, name) = self.resolve_table(name, "CREATE TABLE")?;
+        if self.is_information_schema(&database, &schema)? {
+            return Err(no_privileges("schema", &schema));
+        }
+        for column in &mut columns {
+            self.bind_default(column)?;
+        }
         let table = Table {
             database,
             schema,
@@ -323,6 +343,7 @@ impl CatalogExec<'_> {
             owner: self.context.role.clone(),
             comment,
             columns,
+            changed: Some(self.changed()),
         };
         let name = table.name.clone();
         let created = self.store.create_table(table, mode)?;
@@ -407,7 +428,15 @@ impl CatalogExec<'_> {
                 definition,
             } => {
                 let key = self.object_key(ty, &name, signature, "CREATE")?;
+                if let (Some(database), Some(schema)) = (&key.database, &key.schema)
+                    && self.is_information_schema(database, schema)?
+                {
+                    return Err(no_privileges("schema", schema));
+                }
                 let mut properties = properties;
+                if key.kind == "VIEW" {
+                    properties.insert(typed::CHANGED_BY.into(), self.context.user.clone());
+                }
                 typed::normalize(&key.kind, &key.name, &mut properties)?;
                 if key.kind == "WAREHOUSE" {
                     // A new warehouse starts unless asked not to (metadata only:
@@ -469,6 +498,11 @@ impl CatalogExec<'_> {
                 name,
                 signature,
             } => {
+                if ty.name == "VIEW"
+                    && let Some(view) = self.own_view(&name, "DESCRIBE VIEW")?
+                {
+                    return Ok(Output::show(show::describe_own_view(view)));
+                }
                 let key = self.find_object(ty, &name, signature, "DESCRIBE")?;
                 let object = self
                     .store
@@ -595,7 +629,7 @@ impl CatalogExec<'_> {
 
     fn alter_object(
         &mut self,
-        ty: &ObjectType,
+        ty: &'static ObjectType,
         name: &ObjName,
         signature: String,
         if_exists: bool,
@@ -604,9 +638,20 @@ impl CatalogExec<'_> {
         let key = self.find_object(ty, name, signature, "ALTER")?;
         // An ALTER reads the object and writes it back. A statement that takes
         // values of the sequence in between would have its move undone.
-        let _no_values_meanwhile =
-            (key.kind == snowmock_catalog::sequence::KIND).then(snowmock_catalog::sequence::hold);
+        let _no_values_meanwhile = (key.kind == sequence::KIND).then(sequence::hold);
         let Some(mut object) = self.store.object(&key)? else {
+            if let ObjectAlter::CreateOrAlter(mut properties) = action {
+                let comment = properties.remove("COMMENT");
+                return self.run_object(Compiled::CreateObject {
+                    ty,
+                    name: name.clone(),
+                    signature: String::new(),
+                    mode: CreateMode::Fail,
+                    comment,
+                    properties,
+                    definition: None,
+                });
+            }
             return if if_exists {
                 Ok(Output::status(SUCCESS))
             } else {
@@ -627,14 +672,32 @@ impl CatalogExec<'_> {
                     return Err(already_exists(&key.qualified()));
                 }
             }
+            ObjectAlter::Set(props) if key.kind == sequence::KIND => {
+                sequence::alter(&mut object, props)?;
+            }
+            ObjectAlter::CreateOrAlter(props) => {
+                sequence::create_or_alter(&mut object, props)?;
+            }
             ObjectAlter::Set(mut props) => {
-                if key.kind == snowmock_catalog::sequence::KIND {
-                    snowmock_catalog::sequence::check_alter(&object, &props)?;
-                }
                 if let Some(c) = props.remove("COMMENT") {
                     object.comment = Some(c);
                 }
                 object.properties.append(&mut props);
+            }
+            ObjectAlter::Secure(secure) => {
+                let words = object.properties.remove("MODIFIERS").unwrap_or_default();
+                let mut words: Vec<&str> = words
+                    .split(' ')
+                    .filter(|word| !word.is_empty() && *word != "SECURE")
+                    .collect();
+                if secure {
+                    words.push("SECURE");
+                }
+                if !words.is_empty() {
+                    object
+                        .properties
+                        .insert("MODIFIERS".into(), words.join(" "));
+                }
             }
             ObjectAlter::Unset(keys) => {
                 for k in keys {
@@ -653,12 +716,19 @@ impl CatalogExec<'_> {
             }
         }
         typed::normalize(&key.kind, &key.name, &mut object.properties)?;
-        if typed::is_typed(&key.kind) {
+        object
+            .properties
+            .insert(typed::UPDATED_ON.into(), self.now.as_micros().to_string());
+        if key.kind == "VIEW" {
             object
                 .properties
-                .insert(typed::UPDATED_ON.into(), self.now.as_micros().to_string());
+                .insert(typed::CHANGED_BY.into(), self.context.user.clone());
         }
+        let new = object.key.clone();
         self.store.update_object(&key, object)?;
+        if key.kind == sequence::KIND && new != key {
+            sequence::rename_in_defaults(self.store, &key, &new)?;
+        }
         Ok(Output::status(SUCCESS))
     }
 
@@ -785,7 +855,7 @@ impl CatalogExec<'_> {
             .ok_or_else(|| does_not_exist("Database", &database))?
             .transient;
         if self.is_information_schema(&database, &schema)? {
-            return crate::info_schema::create_refused(mode);
+            return crate::info_schema::create_refused(&database, mode);
         }
         let created = self.store.create_schema(
             Schema {
@@ -827,6 +897,81 @@ impl CatalogExec<'_> {
         }
     }
 
+    /// Checks `column`, which is about to be added to `table`, and gives it an
+    /// id.
+    ///
+    /// # Errors
+    /// `001430` for a name that is taken, `002201` and `002200` for a column
+    /// that the rows already there could have no value for, and those of
+    /// [`Self::bind_default`].
+    fn check_added(
+        &self,
+        table: &Table,
+        partitions: &[PartitionMeta],
+        column: &mut ColumnDef,
+    ) -> SfResult<()> {
+        if table.columns.iter().any(|c| c.name == column.name) {
+            // Recorded (#36): not 002002, which is for objects.
+            return Err(SfError::new(
+                "001430",
+                "42601",
+                format!(
+                    "SQL compilation error:\ncolumn '{}' already exists",
+                    column.name
+                ),
+            ));
+        }
+        let filled = partitions.iter().any(|p| p.row_count > 0);
+        // A value of its own for each row can't be given to rows
+        // already there (recorded 2026-12-25).
+        self.bind_default(column)?;
+        let numbered = column.identity.is_some()
+            || column
+                .default
+                .as_deref()
+                .is_some_and(|d| sequence::default_sequence(d).is_some());
+        if filled && numbered {
+            return Err(SfError::new(
+                "002201",
+                "22023",
+                format!(
+                    "SQL compilation error: Cannot add column '{}' with non-constant default to non-empty table '{}'.",
+                    column.name, table.name
+                ),
+            ));
+        }
+        // Recorded (#153): rows already there would be NULL.
+        let no_default = column
+            .default
+            .as_deref()
+            .is_none_or(|d| d.eq_ignore_ascii_case("NULL"));
+        if !column.nullable && no_default && filled {
+            return Err(SfError::new(
+                "002200",
+                "22023",
+                format!(
+                    "SQL compilation error: Non-nullable column '{}' cannot be added to non-empty table '{}' unless it has a non-null default value.",
+                    column.name, table.name
+                ),
+            ));
+        }
+        // A fresh id, also unused by any partition: a dropped
+        // column's data must not show through this one.
+        column.id = table
+            .columns
+            .iter()
+            .map(|c| c.id)
+            .chain(
+                partitions
+                    .iter()
+                    .flat_map(|p| p.columns.iter().map(|c| c.id)),
+            )
+            .max()
+            .unwrap_or(0)
+            + 1;
+        Ok(())
+    }
+
     fn alter_table(
         &mut self,
         name: &ObjName,
@@ -836,7 +981,7 @@ impl CatalogExec<'_> {
         let (d, s, t) = self.resolve_table(name, "ALTER TABLE")?;
         // The table is read here and written back below. An INSERT that moved
         // an identity column's sequence in between would have its move undone.
-        let _no_values_meanwhile = snowmock_catalog::sequence::hold();
+        let _no_values_meanwhile = sequence::hold();
         let Some(mut table) = self.store.table(&d, &s, &t)? else {
             return if if_exists {
                 Ok(Output::status(SUCCESS))
@@ -851,50 +996,10 @@ impl CatalogExec<'_> {
                     mut column,
                     if_not_exists,
                 } => {
-                    if table.columns.iter().any(|c| c.name == column.name) {
-                        if if_not_exists {
-                            continue;
-                        }
-                        // Recorded (#36): not 002002, which is for objects.
-                        return Err(SfError::new(
-                            "001430",
-                            "42601",
-                            format!(
-                                "SQL compilation error:\ncolumn '{}' already exists",
-                                column.name
-                            ),
-                        ));
+                    if table.columns.iter().any(|c| c.name == column.name) && if_not_exists {
+                        continue;
                     }
-                    // Recorded (#153): rows already there would be NULL.
-                    let no_default = column
-                        .default
-                        .as_deref()
-                        .is_none_or(|d| d.eq_ignore_ascii_case("NULL"));
-                    if !column.nullable && no_default && partitions.iter().any(|p| p.row_count > 0)
-                    {
-                        return Err(SfError::new(
-                            "002200",
-                            "22023",
-                            format!(
-                                "SQL compilation error: Non-nullable column '{}' cannot be added to non-empty table '{}' unless it has a non-null default value.",
-                                column.name, table.name
-                            ),
-                        ));
-                    }
-                    // A fresh id, also unused by any partition: a dropped
-                    // column's data must not show through this one.
-                    column.id = table
-                        .columns
-                        .iter()
-                        .map(|c| c.id)
-                        .chain(
-                            partitions
-                                .iter()
-                                .flat_map(|p| p.columns.iter().map(|c| c.id)),
-                        )
-                        .max()
-                        .unwrap_or(0)
-                        + 1;
+                    self.check_added(&table, &partitions, &mut column)?;
                     table.columns.push(column);
                 }
                 TableChange::DropColumns { names, if_exists } => {
@@ -930,6 +1035,7 @@ impl CatalogExec<'_> {
                 }
             }
         }
+        table.changed = Some(self.changed());
         self.store.update_table((&d, &s, &t), table)?;
         Ok(Output::status(SUCCESS))
     }
@@ -945,9 +1051,7 @@ impl CatalogExec<'_> {
             }
             UseTarget::Schema(n) => {
                 let (d, s) = self.resolve_schema(&n, "USE SCHEMA")?;
-                if !self.is_information_schema(&d, &s)? {
-                    self.require_schema(&d, &s)?;
-                }
+                self.require_schema(&d, &s)?;
                 self.context.database = Some(d);
                 self.context.schema = Some(s);
             }

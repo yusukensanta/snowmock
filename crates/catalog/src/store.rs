@@ -50,6 +50,10 @@ pub trait MetadataStore: Send + Sync + std::fmt::Debug {
     /// Errors with 002003 if the old table is missing and 002002 if the new name is taken.
     fn update_table(&self, old_name: (&str, &str, &str), table: Table) -> SfResult<()>;
 
+    /// Notes that a statement wrote to a table at `at`
+    /// ([`crate::Changed::altered_on`]). A table that is gone is left alone.
+    fn touch_table(&self, table: (&str, &str, &str), at: Timestamp) -> SfResult<()>;
+
     /// Creates a generic object. Errors with 002003 if its database or schema
     /// does not exist. `OR REPLACE` keeps the old version as dropped, like Time Travel.
     fn create_object(&self, object: CatalogObject, mode: CreateMode) -> SfResult<Created>;

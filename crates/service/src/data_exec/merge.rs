@@ -182,7 +182,7 @@ impl CatalogExec<'_> {
                         if is_large(default) {
                             self.take_turn();
                         }
-                        self.default_expr(target, default)?
+                        self.default_expr(target, &column.name, default)?
                     }
                 };
                 Ok(format!("{value} AS \"__DEFAULT_{n}\""))
@@ -240,6 +240,7 @@ impl CatalogExec<'_> {
                         }
                     })?;
             if replaced {
+                self.store.touch_table((d, s, t), self.now)?;
                 let row = result_row(merge, &merged);
                 return Ok(Output {
                     columns: result_columns(merge),

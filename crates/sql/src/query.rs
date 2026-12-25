@@ -2164,6 +2164,13 @@ impl SqlQuery {
         crate::sequence::candidates(&*self.query)
     }
 
+    /// The relations of the query's FROM clauses, whose columns `<name>.NEXTVAL`
+    /// can mean instead of a sequence.
+    #[must_use]
+    pub fn relations(&self) -> Vec<crate::sequence::Relation> {
+        crate::sequence::relations(&self.query, &|name| self.is_cte(name))
+    }
+
     /// The query with each `<name>.NEXTVAL` for which `resolve` gives a
     /// sequence replaced by a call of the engine's function for it.
     #[must_use]

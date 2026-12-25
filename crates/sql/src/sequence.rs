@@ -12,7 +12,7 @@
 
 use std::ops::ControlFlow;
 
-use sqlparser::ast::{Expr, Ident, VisitMut};
+use sqlparser::ast::{Expr, Ident, ObjectName, Query, TableFactor, Visit, VisitMut, Visitor};
 
 use crate::names::ObjName;
 use crate::query::call;
@@ -97,6 +97,76 @@ pub fn nextval_call(names: &[&str]) -> String {
         .map(|name| Expr::value(crate::query::string_literal((*name).to_string())))
         .collect();
     crate::print::sql_text(call(NEXTVAL_FUNCTION, args))
+}
+
+/// The name of the sequence that a column DEFAULT reads, when the DEFAULT is
+/// `<name>.NEXTVAL` and nothing else.
+///
+/// # Errors
+/// `001003` when the text is not an expression.
+pub fn default_reference(text: &str) -> snowmock_core::SfResult<Option<ObjName>> {
+    let expr = crate::limits::parse_expr(text)?;
+    let mut inner = &expr;
+    while let Expr::Nested(e) = inner {
+        inner = e;
+    }
+    Ok(sequence_of(inner))
+}
+
+/// A relation in a FROM clause, as far as `<name>.NEXTVAL` needs it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Relation {
+    /// The table, or `None` for a subquery, a CTE or a table function.
+    pub table: Option<ObjName>,
+    /// The name its columns are reached by: the alias, or a CTE's name.
+    pub alias: Option<String>,
+}
+
+/// The relations of every FROM clause in `query`. `is_cte` tells a CTE's name
+/// from a table's.
+pub(crate) fn relations(query: &Query, is_cte: &dyn Fn(&ObjectName) -> bool) -> Vec<Relation> {
+    struct Find<'a>(&'a dyn Fn(&ObjectName) -> bool, Vec<Relation>);
+    impl Visitor for Find<'_> {
+        type Break = ();
+        fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<()> {
+            let (name, alias) = match factor {
+                TableFactor::Table {
+                    name, alias, args, ..
+                } => (args.is_none().then_some(name), alias),
+                TableFactor::Derived { alias, .. }
+                | TableFactor::TableFunction { alias, .. }
+                | TableFactor::Function { alias, .. } => (None, alias),
+                _ => return ControlFlow::Continue(()),
+            };
+            let canonical = |id: &Ident| {
+                let mut id = id.clone();
+                crate::query::canon_ident(&mut id);
+                id.value
+            };
+            let table = name.map(|name| {
+                ObjName(
+                    name.0
+                        .iter()
+                        .filter_map(|part| part.as_ident().map(canonical))
+                        .collect(),
+                )
+            });
+            let cte = name.is_some_and(self.0);
+            let alias = match alias {
+                Some(alias) => Some(canonical(&alias.name)),
+                None if cte => table.as_ref().map(|t| t.last().to_string()),
+                None => None,
+            };
+            self.1.push(Relation {
+                table: table.filter(|_| !cte),
+                alias,
+            });
+            ControlFlow::Continue(())
+        }
+    }
+    let mut find = Find(is_cte, Vec::new());
+    let _ = query.visit(&mut find);
+    find.1
 }
 
 /// The names that the expression `text` (a column DEFAULT) reads `.NEXTVAL`

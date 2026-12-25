@@ -8,54 +8,31 @@
 //! [`MetadataStore`] each time a statement reads it. The service hands them to
 //! the engine as a table (`snowmock-exec`, `held.rs`).
 //!
-//! The column lists follow Snowflake's reference pages for the views, in
-//! their order ([`VIEWS`] links each page). A column that snowmock has no
+//! The columns are Snowflake's, in its order (`columns.rs`). A column that snowmock has no
 //! value for is NULL; `docs/internals/information-schema.md` lists them.
 
-use snowmock_core::{SfError, SfResult, SfType, Value};
+mod columns;
 
-use crate::{CatalogObject, MetadataStore, Table, TableKind};
+use snowmock_core::{SfError, SfResult, SfType, Timestamp, Value};
+
+use crate::{CatalogObject, ColumnDef, MetadataStore, PartitionMeta, Table, TableKind, routine};
 
 /// The schema's name in every database.
 pub const SCHEMA: &str = "INFORMATION_SCHEMA";
 
-/// One column of a view.
+/// One column of a view (`columns.rs`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ViewColumn {
     /// The column's name.
     pub name: &'static str,
-    /// Its type. The reference pages say `VARCHAR` or `TEXT`, `NUMBER`,
-    /// `BOOLEAN` and `TIMESTAMP_LTZ` without a length, precision or scale, so
-    /// these are the types' defaults.
+    /// Its type in the result of a query.
     pub ty: SfType,
-}
-
-const fn text(name: &'static str) -> ViewColumn {
-    ViewColumn {
-        name,
-        ty: SfType::TEXT,
-    }
-}
-
-const fn number(name: &'static str) -> ViewColumn {
-    ViewColumn {
-        name,
-        ty: SfType::INTEGER,
-    }
-}
-
-const fn ltz(name: &'static str) -> ViewColumn {
-    ViewColumn {
-        name,
-        ty: SfType::TimestampLtz { scale: 9 },
-    }
-}
-
-const fn boolean(name: &'static str) -> ViewColumn {
-    ViewColumn {
-        name,
-        ty: SfType::Boolean,
-    }
+    /// Whether the result of a query says that it can be NULL.
+    pub nullable: bool,
+    /// The type it is declared with, which `COLUMNS` and `DESCRIBE VIEW` show.
+    pub declared: SfType,
+    /// Whether it is declared without `NOT NULL`.
+    pub declared_nullable: bool,
 }
 
 /// A view that snowmock answers.
@@ -74,47 +51,47 @@ pub const VIEWS: &[View] = &[
     View {
         name: "DATABASES",
         docs: "https://docs.snowflake.com/en/sql-reference/info-schema/databases",
-        columns: DATABASES,
+        columns: columns::DATABASES,
     },
     View {
         name: "FILE_FORMATS",
         docs: "https://docs.snowflake.com/en/sql-reference/info-schema/file_formats",
-        columns: FILE_FORMATS,
+        columns: columns::FILE_FORMATS,
     },
     View {
         name: "FUNCTIONS",
         docs: "https://docs.snowflake.com/en/sql-reference/info-schema/functions",
-        columns: FUNCTIONS,
+        columns: columns::FUNCTIONS,
     },
     View {
         name: "SEQUENCES",
         docs: "https://docs.snowflake.com/en/sql-reference/info-schema/sequences",
-        columns: SEQUENCES,
+        columns: columns::SEQUENCES,
     },
     View {
         name: "STAGES",
         docs: "https://docs.snowflake.com/en/sql-reference/info-schema/stages",
-        columns: STAGES,
+        columns: columns::STAGES,
     },
     View {
         name: "COLUMNS",
         docs: "https://docs.snowflake.com/en/sql-reference/info-schema/columns",
-        columns: COLUMNS,
+        columns: columns::COLUMNS,
     },
     View {
         name: "SCHEMATA",
         docs: "https://docs.snowflake.com/en/sql-reference/info-schema/schemata",
-        columns: SCHEMATA,
+        columns: columns::SCHEMATA,
     },
     View {
         name: "TABLES",
         docs: "https://docs.snowflake.com/en/sql-reference/info-schema/tables",
-        columns: TABLES,
+        columns: columns::TABLES,
     },
     View {
         name: "VIEWS",
         docs: "https://docs.snowflake.com/en/sql-reference/info-schema/views",
-        columns: VIEWS_COLUMNS,
+        columns: columns::VIEWS,
     },
 ];
 
@@ -181,254 +158,6 @@ pub fn is_planned(name: &str) -> bool {
     NOT_YET.contains(&name)
 }
 
-const DATABASES: &[ViewColumn] = &[
-    text("DATABASE_NAME"),
-    text("DATABASE_OWNER"),
-    text("IS_TRANSIENT"),
-    text("COMMENT"),
-    ltz("CREATED"),
-    ltz("LAST_ALTERED"),
-    number("RETENTION_TIME"),
-    text("TYPE"),
-    text("OWNER_ROLE_TYPE"),
-];
-
-const SEQUENCES: &[ViewColumn] = &[
-    text("SEQUENCE_CATALOG"),
-    text("SEQUENCE_SCHEMA"),
-    text("SEQUENCE_NAME"),
-    text("SEQUENCE_OWNER"),
-    text("DATA_TYPE"),
-    number("NUMERIC_PRECISION"),
-    number("NUMERIC_PRECISION_RADIX"),
-    number("NUMERIC_SCALE"),
-    text("START_VALUE"),
-    text("MINIMUM_VALUE"),
-    text("MAXIMUM_VALUE"),
-    text("NEXT_VALUE"),
-    text("INCREMENT"),
-    text("CYCLE_OPTION"),
-    ltz("CREATED"),
-    ltz("LAST_ALTERED"),
-    text("ORDERED"),
-    text("COMMENT"),
-];
-
-const STAGES: &[ViewColumn] = &[
-    text("STAGE_CATALOG"),
-    text("STAGE_SCHEMA"),
-    text("STAGE_NAME"),
-    text("STAGE_URL"),
-    text("STAGE_REGION"),
-    text("STAGE_TYPE"),
-    text("STAGE_OWNER"),
-    text("COMMENT"),
-    ltz("CREATED"),
-    ltz("LAST_ALTERED"),
-];
-
-const FILE_FORMATS: &[ViewColumn] = &[
-    text("FILE_FORMAT_CATALOG"),
-    text("FILE_FORMAT_SCHEMA"),
-    text("FILE_FORMAT_NAME"),
-    text("FILE_FORMAT_OWNER"),
-    text("FILE_FORMAT_TYPE"),
-    text("RECORD_DELIMITER"),
-    text("FIELD_DELIMITER"),
-    number("SKIP_HEADER"),
-    text("DATE_FORMAT"),
-    text("TIME_FORMAT"),
-    text("TIMESTAMP_FORMAT"),
-    text("BINARY_FORMAT"),
-    text("ESCAPE"),
-    text("ESCAPE_UNENCLOSED_FIELD"),
-    text("TRIM_SPACE"),
-    text("FIELD_OPTIONALLY_ENCLOSED_BY"),
-    text("NULL_IF"),
-    text("COMPRESSION"),
-    text("ERROR_ON_COLUMN_COUNT_MISMATCH"),
-    ltz("CREATED"),
-    ltz("LAST_ALTERED"),
-    text("COMMENT"),
-];
-
-/// `NUMBER(9,0)`, as the reference page of `FUNCTIONS` writes it.
-const fn number9(name: &'static str) -> ViewColumn {
-    ViewColumn {
-        name,
-        ty: SfType::Number {
-            precision: 9,
-            scale: 0,
-        },
-    }
-}
-
-/// `VARCHAR(3)`, for the `YES` and `NO` of `FUNCTIONS`.
-const fn flag(name: &'static str) -> ViewColumn {
-    ViewColumn {
-        name,
-        ty: SfType::Varchar { length: 3 },
-    }
-}
-
-const FUNCTIONS: &[ViewColumn] = &[
-    text("FUNCTION_CATALOG"),
-    text("FUNCTION_SCHEMA"),
-    text("FUNCTION_NAME"),
-    text("FUNCTION_OWNER"),
-    text("ARGUMENT_SIGNATURE"),
-    text("DATA_TYPE"),
-    number9("CHARACTER_MAXIMUM_LENGTH"),
-    number9("CHARACTER_OCTET_LENGTH"),
-    number9("NUMERIC_PRECISION"),
-    number9("NUMERIC_PRECISION_RADIX"),
-    number9("NUMERIC_SCALE"),
-    text("FUNCTION_LANGUAGE"),
-    text("FUNCTION_DEFINITION"),
-    text("VOLATILITY"),
-    flag("IS_NULL_CALL"),
-    flag("IS_SECURE"),
-    ltz("CREATED"),
-    ltz("LAST_ALTERED"),
-    text("COMMENT"),
-    flag("IS_EXTERNAL"),
-    text("API_INTEGRATION"),
-    text("CONTEXT_HEADERS"),
-    number9("MAX_BATCH_ROWS"),
-    text("REQUEST_TRANSLATOR"),
-    text("RESPONSE_TRANSLATOR"),
-    text("COMPRESSION"),
-    text("IMPORTS"),
-    text("HANDLER"),
-    text("TARGET_PATH"),
-    text("RUNTIME_VERSION"),
-    text("PACKAGES"),
-    text("INSTALLED_PACKAGES"),
-    flag("IS_MEMOIZABLE"),
-    text("EXTERNAL_ACCESS_INTEGRATIONS"),
-    text("SECRETS"),
-    flag("IS_DATA_METRIC"),
-    flag("IS_AGGREGATE"),
-    text("ARTIFACT_REPOSITORY"),
-];
-
-const SCHEMATA: &[ViewColumn] = &[
-    text("CATALOG_NAME"),
-    text("SCHEMA_NAME"),
-    text("SCHEMA_OWNER"),
-    text("IS_TRANSIENT"),
-    text("IS_MANAGED_ACCESS"),
-    number("RETENTION_TIME"),
-    text("DEFAULT_CHARACTER_SET_CATALOG"),
-    text("DEFAULT_CHARACTER_SET_SCHEMA"),
-    text("DEFAULT_CHARACTER_SET_NAME"),
-    text("SQL_PATH"),
-    ltz("CREATED"),
-    ltz("LAST_ALTERED"),
-    text("COMMENT"),
-];
-
-const TABLES: &[ViewColumn] = &[
-    text("TABLE_CATALOG"),
-    text("TABLE_SCHEMA"),
-    text("TABLE_NAME"),
-    text("TABLE_OWNER"),
-    text("TABLE_TYPE"),
-    text("IS_TRANSIENT"),
-    text("CLUSTERING_KEY"),
-    number("ROW_COUNT"),
-    number("BYTES"),
-    number("RETENTION_TIME"),
-    text("SELF_REFERENCING_COLUMN_NAME"),
-    text("REFERENCE_GENERATION"),
-    text("USER_DEFINED_TYPE_CATALOG"),
-    text("USER_DEFINED_TYPE_SCHEMA"),
-    text("USER_DEFINED_TYPE_NAME"),
-    text("IS_INSERTABLE_INTO"),
-    text("IS_TYPED"),
-    text("COMMIT_ACTION"),
-    ltz("CREATED"),
-    ltz("LAST_ALTERED"),
-    ltz("LAST_DDL"),
-    text("LAST_DDL_BY"),
-    boolean("AUTO_CLUSTERING_ON"),
-    text("COMMENT"),
-    text("IS_TEMPORARY"),
-    text("IS_ICEBERG"),
-    text("IS_DYNAMIC"),
-    text("IS_IMMUTABLE"),
-    text("IS_HYBRID"),
-    text("ERROR_LOGGING"),
-    text("IS_CLUSTER_BY_AUTO"),
-];
-
-const VIEWS_COLUMNS: &[ViewColumn] = &[
-    text("TABLE_CATALOG"),
-    text("TABLE_SCHEMA"),
-    text("TABLE_NAME"),
-    text("TABLE_OWNER"),
-    text("VIEW_DEFINITION"),
-    text("CHECK_OPTION"),
-    text("IS_UPDATABLE"),
-    text("INSERTABLE_INTO"),
-    text("IS_SECURE"),
-    ltz("CREATED"),
-    ltz("LAST_ALTERED"),
-    ltz("LAST_DDL"),
-    text("LAST_DDL_BY"),
-    text("COMMENT"),
-];
-
-const COLUMNS: &[ViewColumn] = &[
-    text("TABLE_CATALOG"),
-    text("TABLE_SCHEMA"),
-    text("TABLE_NAME"),
-    text("COLUMN_NAME"),
-    number("ORDINAL_POSITION"),
-    text("COLUMN_DEFAULT"),
-    text("IS_NULLABLE"),
-    text("DATA_TYPE"),
-    number("CHARACTER_MAXIMUM_LENGTH"),
-    number("CHARACTER_OCTET_LENGTH"),
-    number("NUMERIC_PRECISION"),
-    number("NUMERIC_PRECISION_RADIX"),
-    number("NUMERIC_SCALE"),
-    number("DATETIME_PRECISION"),
-    text("INTERVAL_TYPE"),
-    number("INTERVAL_PRECISION"),
-    text("CHARACTER_SET_CATALOG"),
-    text("CHARACTER_SET_SCHEMA"),
-    text("CHARACTER_SET_NAME"),
-    text("COLLATION_CATALOG"),
-    text("COLLATION_SCHEMA"),
-    text("COLLATION_NAME"),
-    text("DOMAIN_CATALOG"),
-    text("DOMAIN_SCHEMA"),
-    text("DOMAIN_NAME"),
-    text("UDT_CATALOG"),
-    text("UDT_SCHEMA"),
-    text("UDT_NAME"),
-    text("SCOPE_CATALOG"),
-    text("SCOPE_SCHEMA"),
-    text("SCOPE_NAME"),
-    number("MAXIMUM_CARDINALITY"),
-    text("DTD_IDENTIFIER"),
-    text("IS_SELF_REFERENCING"),
-    text("IS_IDENTITY"),
-    text("IDENTITY_GENERATION"),
-    text("IDENTITY_START"),
-    text("IDENTITY_INCREMENT"),
-    text("IDENTITY_MAXIMUM"),
-    text("IDENTITY_MINIMUM"),
-    text("IDENTITY_CYCLE"),
-    text("IDENTITY_ORDERED"),
-    text("SCHEMA_EVOLUTION_RECORD"),
-    text("COMMENT"),
-    text("DATA_TYPE_ALIAS"),
-    text("EXPRESSION"),
-    text("KIND"),
-];
-
 /// A row that starts as all NULL and is filled by column name.
 struct Row {
     columns: &'static [ViewColumn],
@@ -460,6 +189,25 @@ impl Row {
 
     fn optional(self, name: &str, value: Option<&str>) -> Self {
         self.set(name, value.map_or(Value::Null, Value::text))
+    }
+
+    /// A comment: NULL when there is none, or an empty one.
+    fn comment(self, comment: Option<&str>) -> Self {
+        self.optional("COMMENT", comment.filter(|c| !c.is_empty()))
+    }
+
+    fn at(self, name: &str, at: Timestamp) -> Self {
+        self.set(name, Value::timestamp_ltz(at))
+    }
+
+    /// `REPLICABLE_WITH_FAILOVER_GROUPS`: there are none here.
+    fn not_replicated(self) -> Self {
+        self.text("REPLICABLE_WITH_FAILOVER_GROUPS", "UNSET")
+    }
+
+    /// `NO` in each of the columns `names`.
+    fn no(self, names: &[&str]) -> Self {
+        names.iter().fold(self, |row, name| row.yes_no(name, false))
     }
 
     fn yes_no(self, name: &str, yes: bool) -> Self {
@@ -502,35 +250,51 @@ pub fn rows(store: &dyn MetadataStore, database: &str, view: &View) -> SfResult<
     Ok(rows.into_iter().map(|row| row.values).collect())
 }
 
+/// When an object was last changed.
+fn altered_on(o: &CatalogObject) -> Timestamp {
+    o.properties
+        .get(crate::typed::UPDATED_ON)
+        .and_then(|at| at.parse().ok())
+        .map_or(o.created_on, Timestamp::from_micros)
+}
+
 /// Every database of the account, whichever database's view is read.
 fn databases(store: &dyn MetadataStore) -> SfResult<Vec<Row>> {
     Ok(store
         .databases()?
         .iter()
         .map(|d| {
-            Row::new(DATABASES)
+            Row::new(columns::DATABASES)
                 .text("DATABASE_NAME", &d.name)
                 .text("DATABASE_OWNER", &d.owner)
                 .yes_no("IS_TRANSIENT", d.transient)
-                .optional("COMMENT", d.comment.as_deref())
-                .set("CREATED", Value::timestamp_ltz(d.created_on))
+                .comment(d.comment.as_deref())
+                .at("CREATED", d.created_on)
+                // No statement changes a database here.
+                .at("LAST_ALTERED", d.created_on)
+                .count("RETENTION_TIME", RETENTION)
                 // The only kind of database here, owned by a role.
                 .text("TYPE", "STANDARD")
+                .not_replicated()
                 .text("OWNER_ROLE_TYPE", "ROLE")
         })
         .collect())
 }
 
+/// Days of Time Travel, as `SHOW` says.
+const RETENTION: i128 = 1;
+
 /// A row for the schema-level object `o` with its database, schema, name,
-/// owner, creation time and comment in the columns that start with `prefix`.
+/// owner, times and comment in the columns that start with `prefix`.
 fn object_row(columns: &'static [ViewColumn], prefix: &str, o: &CatalogObject) -> Row {
     Row::new(columns)
         .optional(&format!("{prefix}_CATALOG"), o.key.database.as_deref())
         .optional(&format!("{prefix}_SCHEMA"), o.key.schema.as_deref())
         .text(&format!("{prefix}_NAME"), &o.key.name)
         .text(&format!("{prefix}_OWNER"), &o.owner)
-        .set("CREATED", Value::timestamp_ltz(o.created_on))
-        .optional("COMMENT", o.comment.as_deref())
+        .at("CREATED", o.created_on)
+        .at("LAST_ALTERED", altered_on(o))
+        .comment(o.comment.as_deref())
 }
 
 fn sequences(store: &dyn MetadataStore, database: &str) -> SfResult<Vec<Row>> {
@@ -539,15 +303,18 @@ fn sequences(store: &dyn MetadataStore, database: &str) -> SfResult<Vec<Row>> {
         .iter()
         .map(|o| {
             let state = crate::sequence::state(o)?;
-            Ok(object_row(SEQUENCES, "SEQUENCE", o)
-                // The type of `NEXTVAL` here.
+            Ok(object_row(columns::SEQUENCES, "SEQUENCE", o)
+                // Not the type of `NEXTVAL`, which is NUMBER(19,0).
                 .text("DATA_TYPE", "NUMBER")
-                .count("NUMERIC_PRECISION", 19)
+                .count("NUMERIC_PRECISION", 38)
                 .count("NUMERIC_PRECISION_RADIX", 10)
                 .count("NUMERIC_SCALE", 0)
                 .text("START_VALUE", &state.start.to_string())
+                .text("MINIMUM_VALUE", &i64::MIN.to_string())
+                .text("MAXIMUM_VALUE", &i64::MAX.to_string())
                 .text("NEXT_VALUE", &state.next.to_string())
                 .text("INCREMENT", &state.increment.to_string())
+                .yes_no("CYCLE_OPTION", false)
                 .yes_no("ORDERED", state.ordered))
         })
         .collect()
@@ -564,30 +331,77 @@ fn stages(store: &dyn MetadataStore, database: &str) -> SfResult<Vec<Row>> {
             } else {
                 "Internal Named"
             };
-            object_row(STAGES, "STAGE", o)
+            let row = object_row(columns::STAGES, "STAGE", o)
                 .optional("STAGE_URL", url.map(String::as_str))
-                .text("STAGE_TYPE", kind)
+                .text("STAGE_TYPE", kind);
+            // NULL for a stage that was created without the option.
+            match o.properties.get("DIRECTORY") {
+                Some(option) => {
+                    let enabled = option.to_ascii_uppercase().contains("TRUE");
+                    row.set("DIRECTORY_ENABLED", Value::Boolean(enabled))
+                }
+                None => row,
+            }
         })
         .collect())
 }
 
-/// The options of a file format that have a column of their name and are
-/// shown as they were written.
-const FORMAT_OPTIONS: &[&str] = &[
-    "RECORD_DELIMITER",
-    "FIELD_DELIMITER",
-    "DATE_FORMAT",
-    "TIME_FORMAT",
-    "TIMESTAMP_FORMAT",
-    "BINARY_FORMAT",
-    "ESCAPE",
-    "ESCAPE_UNENCLOSED_FIELD",
-    "TRIM_SPACE",
-    "FIELD_OPTIONALLY_ENCLOSED_BY",
-    "NULL_IF",
-    "COMPRESSION",
-    "ERROR_ON_COLUMN_COUNT_MISMATCH",
-];
+/// The options of a file format that have a column of their name, with what
+/// Snowflake shows for one of type `kind` that was created without them;
+/// NULL for an option that the type doesn't have (recorded 2026-12-25).
+fn format_defaults(kind: &str) -> [(&'static str, Option<&'static str>); 14] {
+    let csv = kind == "CSV";
+    let times = csv || kind == "JSON";
+    let when = |has: bool, value| has.then_some(value);
+    [
+        ("RECORD_DELIMITER", when(csv, "\n")),
+        ("FIELD_DELIMITER", when(csv, ",")),
+        ("SKIP_HEADER", when(csv, "0")),
+        ("DATE_FORMAT", when(times, "AUTO")),
+        ("TIME_FORMAT", when(times, "AUTO")),
+        ("TIMESTAMP_FORMAT", when(times, "AUTO")),
+        ("BINARY_FORMAT", when(times, "HEX")),
+        ("ESCAPE", when(csv, "NONE")),
+        ("ESCAPE_UNENCLOSED_FIELD", when(csv, "\\")),
+        ("TRIM_SPACE", when(kind != "XML", "false")),
+        ("FIELD_OPTIONALLY_ENCLOSED_BY", when(csv, "NONE")),
+        // The text `\N` in a JSON array.
+        (
+            "NULL_IF",
+            when(kind != "XML", if csv { r#"["\\N"]"# } else { "[]" }),
+        ),
+        ("COMPRESSION", when(kind != "ORC", "AUTO")),
+        ("ERROR_ON_COLUMN_COUNT_MISMATCH", when(csv, "true")),
+    ]
+}
+
+/// `('a', 'b')`, a list as written, as the JSON array that Snowflake shows. A
+/// text that is no such list stays as it is.
+fn json_list(written: &str) -> String {
+    let items = || {
+        let mut rest = written.trim().strip_prefix('(')?.strip_suffix(')')?.trim();
+        let mut items = Vec::new();
+        while !rest.is_empty() {
+            let mut item = String::new();
+            let mut chars = rest.strip_prefix('\'')?.char_indices().peekable();
+            let end = loop {
+                match (chars.next()?, chars.peek()) {
+                    ((_, '\''), Some((_, '\''))) => {
+                        chars.next();
+                        item.push('\'');
+                    }
+                    ((at, '\''), _) => break at + 2,
+                    ((_, c), _) => item.push(c),
+                }
+            };
+            items.push(item);
+            rest = rest[end..].trim_start();
+            rest = rest.strip_prefix(',').unwrap_or(rest).trim_start();
+        }
+        serde_json::to_string(&items).ok()
+    };
+    items().unwrap_or_else(|| written.to_string())
+}
 
 fn file_formats(store: &dyn MetadataStore, database: &str) -> SfResult<Vec<Row>> {
     Ok(store
@@ -597,17 +411,51 @@ fn file_formats(store: &dyn MetadataStore, database: &str) -> SfResult<Vec<Row>>
             let option = |key: &str| o.properties.get(key).map(String::as_str);
             // A file format without a type is CSV.
             let kind = option("TYPE").unwrap_or("CSV").to_ascii_uppercase();
-            let mut row =
-                object_row(FILE_FORMATS, "FILE_FORMAT", o).text("FILE_FORMAT_TYPE", &kind);
-            for key in FORMAT_OPTIONS {
-                row = row.optional(key, option(key));
-            }
-            match option("SKIP_HEADER").and_then(|n| n.parse::<i128>().ok()) {
-                Some(lines) => row.count("SKIP_HEADER", lines),
-                None => row,
-            }
+            let row =
+                object_row(columns::FILE_FORMATS, "FILE_FORMAT", o).text("FILE_FORMAT_TYPE", &kind);
+            format_defaults(&kind)
+                .into_iter()
+                .fold(row, |row, (key, default)| {
+                    let value = option(key).or(default);
+                    match (key, value) {
+                        ("SKIP_HEADER", Some(lines)) => match lines.parse::<i128>() {
+                            Ok(lines) => row.count(key, lines),
+                            Err(_) => row,
+                        },
+                        ("NULL_IF", Some(list)) => row.text(key, &json_list(list)),
+                        ("TRIM_SPACE" | "ERROR_ON_COLUMN_COUNT_MISMATCH", Some(flag)) => {
+                            row.text(key, &flag.to_ascii_lowercase())
+                        }
+                        _ => row.optional(key, value),
+                    }
+                })
         })
         .collect())
+}
+
+/// What a function and a procedure have in common, in the columns that start
+/// with `prefix`.
+fn routine_row(columns: &'static [ViewColumn], prefix: &str, o: &CatalogObject) -> Row {
+    let fact = |key: &str| o.properties.get(key).map(String::as_str);
+    let signature = fact(routine::ARGUMENTS).unwrap_or(&o.key.signature);
+    let returns = fact(routine::RETURNS);
+    let row = object_row(columns, prefix, o)
+        .text("ARGUMENT_SIGNATURE", signature)
+        .optional("DATA_TYPE", returns)
+        .text(
+            &format!("{prefix}_LANGUAGE"),
+            fact(routine::LANGUAGE).unwrap_or("SQL"),
+        )
+        .optional(&format!("{prefix}_DEFINITION"), fact(routine::BODY))
+        .optional("RUNTIME_VERSION", fact(routine::RUNTIME_VERSION))
+        .optional(
+            "PACKAGES",
+            fact(routine::PACKAGES).map(json_list).as_deref(),
+        );
+    match returns.and_then(|ty| ty.parse().ok()) {
+        Some(ty) => size_columns(row, ty),
+        None => row,
+    }
 }
 
 fn functions(store: &dyn MetadataStore, database: &str) -> SfResult<Vec<Row>> {
@@ -615,13 +463,21 @@ fn functions(store: &dyn MetadataStore, database: &str) -> SfResult<Vec<Row>> {
         .objects("FUNCTION", Some(database), None)?
         .iter()
         .map(|o| {
-            object_row(FUNCTIONS, "FUNCTION", o)
-                .text("ARGUMENT_SIGNATURE", &o.key.signature)
+            let fact = |key: &str| o.properties.get(key).map(String::as_str);
+            routine_row(columns::FUNCTIONS, "FUNCTION", o)
+                .text(
+                    "VOLATILITY",
+                    fact(routine::VOLATILITY).unwrap_or("VOLATILE"),
+                )
+                .yes_no("IS_NULL_CALL", fact(routine::NULL_CALL) != Some("FALSE"))
                 .yes_no("IS_SECURE", is_secure(o))
                 .yes_no(
                     "IS_EXTERNAL",
                     o.subtype.as_deref() == Some("EXTERNAL FUNCTION"),
                 )
+                .optional("HANDLER", fact(routine::HANDLER))
+                .yes_no("IS_MEMOIZABLE", fact(routine::MEMOIZABLE) == Some("TRUE"))
+                .no(&["IS_DATA_METRIC", "IS_AGGREGATE"])
         })
         .collect())
 }
@@ -629,734 +485,264 @@ fn functions(store: &dyn MetadataStore, database: &str) -> SfResult<Vec<Row>> {
 fn schemata(store: &dyn MetadataStore, database: &str) -> SfResult<Vec<Row>> {
     let mut schemas = store.schemas(Some(database))?;
     if let Some(db) = store.database(database)? {
-        schemas.push(crate::show::information_schema(&db));
+        schemas.push(crate::show::schema_of_views(&db));
     }
     schemas.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(schemas
         .iter()
         .map(|s| {
-            Row::new(SCHEMATA)
+            let row = Row::new(columns::SCHEMATA)
                 .text("CATALOG_NAME", &s.database)
                 .text("SCHEMA_NAME", &s.name)
-                // INFORMATION_SCHEMA has no owner.
-                .optional(
-                    "SCHEMA_OWNER",
-                    Some(&s.owner).filter(|o| !o.is_empty()).map(String::as_str),
-                )
                 .yes_no("IS_TRANSIENT", s.transient)
-                .set("CREATED", Value::timestamp_ltz(s.created_on))
-                .optional("COMMENT", s.comment.as_deref())
+                .yes_no("IS_MANAGED_ACCESS", false)
+                .count("RETENTION_TIME", RETENTION)
+                .comment(s.comment.as_deref())
+                .not_replicated();
+            if s.name == SCHEMA {
+                return row;
+            }
+            row.text("SCHEMA_OWNER", &s.owner)
+                .at("CREATED", s.created_on)
+                // No statement changes a schema here.
+                .at("LAST_ALTERED", s.created_on)
+                .text("OWNER_ROLE_TYPE", "ROLE")
         })
         .collect())
 }
 
-/// `TABLE_TYPE` of a table.
-fn table_type(kind: TableKind) -> &'static str {
-    match kind {
-        TableKind::Permanent | TableKind::Transient => "BASE TABLE",
-        TableKind::Temporary => "TEMPORARY TABLE",
-    }
+/// A row of `TABLES` with what every table and view has.
+fn relation_row(database: &str, schema: &str, name: &str) -> Row {
+    Row::new(columns::TABLES)
+        .text("TABLE_CATALOG", database)
+        .text("TABLE_SCHEMA", schema)
+        .text("TABLE_NAME", name)
+        .text("TABLE_TYPE", "VIEW")
+        .yes_no("IS_INSERTABLE_INTO", true)
+        .yes_no("IS_TYPED", true)
+        .no(&[
+            "AUTO_CLUSTERING_ON",
+            "IS_TEMPORARY",
+            // Iceberg, dynamic and hybrid tables are other object types here.
+            "IS_ICEBERG",
+            "IS_DYNAMIC",
+            "IS_IMMUTABLE",
+            "IS_HYBRID",
+            "ROW_TIMESTAMP_ON",
+            "ERROR_LOGGING",
+            "IS_INTERACTIVE",
+            "IS_CLUSTER_BY_AUTO",
+        ])
+}
+
+fn table_row(store: &dyn MetadataStore, t: &Table) -> SfResult<Row> {
+    let parts = store.partitions((&t.database, &t.schema, &t.name))?;
+    let sum = |of: fn(&PartitionMeta) -> u64| parts.iter().map(|p| i128::from(of(p))).sum::<i128>();
+    let temporary = t.kind == TableKind::Temporary;
+    let changed = t.changed.as_ref();
+    let row = relation_row(&t.database, &t.schema, &t.name)
+        .text("TABLE_OWNER", &t.owner)
+        .text(
+            "TABLE_TYPE",
+            if temporary {
+                "LOCAL TEMPORARY"
+            } else {
+                "BASE TABLE"
+            },
+        )
+        .count("ROW_COUNT", sum(|p| p.row_count))
+        .count("BYTES", sum(|p| p.bytes))
+        // Recorded: 0 for a temporary table, where SHOW TABLES says 1.
+        .count("RETENTION_TIME", if temporary { 0 } else { RETENTION })
+        .at("CREATED", t.created_on)
+        .at(
+            "LAST_ALTERED",
+            changed.map_or(t.created_on, |c| c.altered_on),
+        )
+        .at("LAST_DDL", changed.map_or(t.created_on, |c| c.ddl_on))
+        .optional("LAST_DDL_BY", changed.and_then(|c| c.ddl_by.as_deref()))
+        .comment(t.comment.as_deref())
+        .yes_no("IS_TEMPORARY", temporary);
+    Ok(if temporary {
+        row
+    } else {
+        row.yes_no("IS_TRANSIENT", t.kind == TableKind::Transient)
+    })
+}
+
+/// The owner, times and comment of a view, for `TABLES` and `VIEWS`.
+fn view_row(row: Row, v: &CatalogObject) -> Row {
+    let changed_by = v.properties.get(crate::typed::CHANGED_BY);
+    row.text("TABLE_OWNER", &v.owner)
+        .at("CREATED", v.created_on)
+        .at("LAST_ALTERED", altered_on(v))
+        .at("LAST_DDL", altered_on(v))
+        .optional("LAST_DDL_BY", changed_by.map(String::as_str))
+        .comment(v.comment.as_deref())
+}
+
+/// Rows with the schema and name they are ordered by.
+type Named = Vec<((String, String), Row)>;
+
+fn in_order(mut rows: Named) -> Vec<Row> {
+    rows.sort_by(|a, b| a.0.cmp(&b.0));
+    rows.into_iter().map(|(_, row)| row).collect()
 }
 
 fn tables(store: &dyn MetadataStore, database: &str) -> SfResult<Vec<Row>> {
-    let mut rows: Vec<(String, String, Row)> = Vec::new();
+    let mut rows: Named = Vec::new();
     for t in store.tables(Some(database), None)? {
-        let parts = store.partitions((&t.database, &t.schema, &t.name))?;
-        let row = Row::new(TABLES)
-            .text("TABLE_CATALOG", &t.database)
-            .text("TABLE_SCHEMA", &t.schema)
-            .text("TABLE_NAME", &t.name)
-            .text("TABLE_OWNER", &t.owner)
-            .text("TABLE_TYPE", table_type(t.kind))
-            .yes_no("IS_TRANSIENT", t.kind == TableKind::Transient)
-            .count(
-                "ROW_COUNT",
-                parts.iter().map(|p| i128::from(p.row_count)).sum::<i128>(),
-            )
-            .count(
-                "BYTES",
-                parts.iter().map(|p| i128::from(p.bytes)).sum::<i128>(),
-            )
-            .set("CREATED", Value::timestamp_ltz(t.created_on))
-            .optional("COMMENT", t.comment.as_deref())
-            .yes_no("IS_TEMPORARY", t.kind == TableKind::Temporary)
-            // Iceberg, dynamic and hybrid tables are other object types here.
-            .yes_no("IS_ICEBERG", false)
-            .yes_no("IS_DYNAMIC", false)
-            .yes_no("IS_HYBRID", false);
-        rows.push((t.schema, t.name, row));
+        let row = table_row(store, &t)?;
+        rows.push(((t.schema, t.name), row));
     }
     for v in store.objects("VIEW", Some(database), None)? {
-        let row = Row::new(TABLES)
-            .text("TABLE_CATALOG", database)
-            .optional("TABLE_SCHEMA", v.key.schema.as_deref())
-            .text("TABLE_NAME", &v.key.name)
-            .text("TABLE_OWNER", &v.owner)
-            .text("TABLE_TYPE", "VIEW")
-            .yes_no("IS_TRANSIENT", false)
-            .set("CREATED", Value::timestamp_ltz(v.created_on))
-            .optional("COMMENT", v.comment.as_deref())
-            .yes_no("IS_TEMPORARY", false)
-            .yes_no("IS_ICEBERG", false)
-            .yes_no("IS_DYNAMIC", false)
-            .yes_no("IS_HYBRID", false);
-        rows.push((v.key.schema.clone().unwrap_or_default(), v.key.name, row));
+        let schema = v.key.schema.clone().unwrap_or_default();
+        let row = view_row(relation_row(database, &schema, &v.key.name), &v);
+        rows.push(((schema, v.key.name), row));
     }
-    rows.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
-    Ok(rows.into_iter().map(|(_, _, row)| row).collect())
+    for view in VIEWS {
+        let row = relation_row(database, SCHEMA, view.name);
+        rows.push(((SCHEMA.into(), view.name.into()), row));
+    }
+    Ok(in_order(rows))
 }
 
-/// Whether a view was created with `SECURE`.
-fn is_secure(view: &CatalogObject) -> bool {
-    view.properties
+/// Whether a view or a function is `SECURE`.
+pub(crate) fn is_secure(object: &CatalogObject) -> bool {
+    object
+        .properties
         .get("MODIFIERS")
         .is_some_and(|m| m.split(' ').any(|word| word == "SECURE"))
 }
 
 fn views(store: &dyn MetadataStore, database: &str) -> SfResult<Vec<Row>> {
-    Ok(store
-        .objects("VIEW", Some(database), None)?
-        .iter()
-        .map(|v| {
-            Row::new(VIEWS_COLUMNS)
-                .text("TABLE_CATALOG", database)
-                .optional("TABLE_SCHEMA", v.key.schema.as_deref())
-                .text("TABLE_NAME", &v.key.name)
-                .text("TABLE_OWNER", &v.owner)
-                .yes_no("IS_SECURE", is_secure(v))
-                .set("CREATED", Value::timestamp_ltz(v.created_on))
-                .optional("COMMENT", v.comment.as_deref())
-        })
-        .collect())
+    let row = |schema: &str, name: &str| {
+        Row::new(columns::VIEWS)
+            .text("TABLE_CATALOG", database)
+            .text("TABLE_SCHEMA", schema)
+            .text("TABLE_NAME", name)
+            .text("CHECK_OPTION", "NONE")
+            .no(&["IS_UPDATABLE", "INSERTABLE_INTO", "IS_SECURE"])
+    };
+    let mut rows: Named = Vec::new();
+    for v in store.objects("VIEW", Some(database), None)? {
+        let schema = v.key.schema.clone().unwrap_or_default();
+        let text = v.properties.get(crate::typed::TEXT).map(String::as_str);
+        let row = view_row(row(&schema, &v.key.name), &v)
+            .optional("VIEW_DEFINITION", text)
+            .yes_no("IS_SECURE", is_secure(&v));
+        rows.push(((schema, v.key.name), row));
+    }
+    for view in VIEWS {
+        rows.push(((SCHEMA.into(), view.name.into()), row(SCHEMA, view.name)));
+    }
+    Ok(in_order(rows))
 }
+
+/// The most bytes that a text can have.
+const LONGEST_TEXT: i128 = 134_217_728;
 
 /// What `DATA_TYPE` and the length and precision columns say about a type.
 fn type_columns(row: Row, ty: SfType) -> Row {
+    let name = match ty {
+        SfType::Varchar { .. } => "TEXT".to_string(),
+        // Without the length, precision or scale.
+        other => other
+            .to_string()
+            .split('(')
+            .next()
+            .unwrap_or_default()
+            .to_string(),
+    };
+    let row = size_columns(row.text("DATA_TYPE", &name), ty);
     match ty {
-        SfType::Number { precision, scale } => row
-            .text("DATA_TYPE", "NUMBER")
-            .count("NUMERIC_PRECISION", precision)
-            .count("NUMERIC_PRECISION_RADIX", 10)
-            .count("NUMERIC_SCALE", scale),
-        SfType::Float => row.text("DATA_TYPE", "FLOAT"),
-        SfType::Varchar { length } => row
-            .text("DATA_TYPE", "TEXT")
-            .count("CHARACTER_MAXIMUM_LENGTH", length),
-        SfType::Binary { .. } => row.text("DATA_TYPE", "BINARY"),
-        SfType::Boolean => row.text("DATA_TYPE", "BOOLEAN"),
-        SfType::Date => row.text("DATA_TYPE", "DATE"),
-        SfType::Time { .. } => row.text("DATA_TYPE", "TIME"),
-        SfType::TimestampNtz { .. } => row.text("DATA_TYPE", "TIMESTAMP_NTZ"),
-        SfType::TimestampLtz { .. } => row.text("DATA_TYPE", "TIMESTAMP_LTZ"),
-        SfType::TimestampTz { .. } => row.text("DATA_TYPE", "TIMESTAMP_TZ"),
-        SfType::Variant => row.text("DATA_TYPE", "VARIANT"),
-        SfType::Object => row.text("DATA_TYPE", "OBJECT"),
-        SfType::Array => row.text("DATA_TYPE", "ARRAY"),
+        SfType::Time { scale }
+        | SfType::TimestampNtz { scale }
+        | SfType::TimestampLtz { scale }
+        | SfType::TimestampTz { scale } => row.count("DATETIME_PRECISION", scale),
+        _ => row,
     }
 }
 
-fn table_columns(t: &Table) -> impl Iterator<Item = Row> + '_ {
-    t.columns.iter().zip(1_i128..).map(move |(c, position)| {
-        let row = Row::new(COLUMNS)
-            .text("TABLE_CATALOG", &t.database)
-            .text("TABLE_SCHEMA", &t.schema)
-            .text("TABLE_NAME", &t.name)
-            .text("COLUMN_NAME", &c.name)
-            .count("ORDINAL_POSITION", position)
-            .optional("COLUMN_DEFAULT", c.default.as_deref())
-            .yes_no("IS_NULLABLE", c.nullable)
-            .optional("COMMENT", c.comment.as_deref())
+/// The length of a text and the precision and scale of a number.
+fn size_columns(row: Row, ty: SfType) -> Row {
+    match ty {
+        SfType::Number { precision, scale } => row
+            .count("NUMERIC_PRECISION", precision)
+            .count("NUMERIC_PRECISION_RADIX", 10)
+            .count("NUMERIC_SCALE", scale),
+        SfType::Varchar { length } => row.count("CHARACTER_MAXIMUM_LENGTH", length).count(
+            "CHARACTER_OCTET_LENGTH",
+            (i128::from(length) * 4).min(LONGEST_TEXT),
+        ),
+        _ => row,
+    }
+}
+
+/// A row of `COLUMNS` with what every column has.
+fn column_row(
+    [database, schema, table]: [&str; 3],
+    (name, ty, nullable): (&str, SfType, bool),
+    position: i128,
+) -> Row {
+    let row = Row::new(columns::COLUMNS)
+        .text("TABLE_CATALOG", database)
+        .text("TABLE_SCHEMA", schema)
+        .text("TABLE_NAME", table)
+        .text("COLUMN_NAME", name)
+        .count("ORDINAL_POSITION", position)
+        .yes_no("IS_NULLABLE", nullable)
+        .no(&["IS_SELF_REFERENCING", "IS_IDENTITY"]);
+    type_columns(row, ty)
+}
+
+fn table_columns(store: &dyn MetadataStore, t: &Table) -> SfResult<Vec<Row>> {
+    let row = |(c, position): (&ColumnDef, i128)| {
+        let default = crate::sequence::shown_default(store, c)?;
+        let table = [&*t.database, &*t.schema, &*t.name];
+        let row = column_row(table, (&c.name, c.ty, c.nullable), position)
+            .optional("COLUMN_DEFAULT", default.as_deref())
+            .optional("DATA_TYPE_ALIAS", c.declared.as_deref())
+            .comment(c.comment.as_deref())
             // Tables have no virtual or partition columns here.
             .text("KIND", "COLUMN");
-        let row = match c.identity {
+        Ok(match c.identity {
             Some(identity) => row
                 .yes_no("IS_IDENTITY", true)
                 // The only kind Snowflake has: a value that is given wins.
                 .text("IDENTITY_GENERATION", "BY DEFAULT")
-                .text("IDENTITY_START", &identity.start.to_string())
-                .text("IDENTITY_INCREMENT", &identity.increment.to_string())
+                .count("IDENTITY_START", identity.start)
+                .count("IDENTITY_INCREMENT", identity.increment)
                 .yes_no("IDENTITY_CYCLE", false)
                 .yes_no("IDENTITY_ORDERED", identity.order == Some(true)),
-            None => row.yes_no("IS_IDENTITY", false),
-        };
-        type_columns(row, c.ty)
-    })
+            None => row,
+        })
+    };
+    t.columns.iter().zip(1_i128..).map(row).collect()
 }
 
 fn columns(store: &dyn MetadataStore, database: &str) -> SfResult<Vec<Row>> {
-    Ok(store
-        .tables(Some(database), None)?
-        .iter()
-        .flat_map(table_columns)
-        .collect())
+    // Tables come ordered by schema and name; the schema's own views are put
+    // where they belong.
+    let mut tables = store.tables(Some(database), None)?;
+    let after = tables.split_off(tables.partition_point(|t| t.schema.as_str() < SCHEMA));
+    let mut rows = Vec::new();
+    for table in tables {
+        rows.extend(table_columns(store, &table)?);
+    }
+    let mut views: Vec<&View> = VIEWS.iter().collect();
+    views.sort_by_key(|view| view.name);
+    for view in views {
+        rows.extend(view.columns.iter().zip(1_i128..).map(|(c, position)| {
+            let column = (c.name, c.declared, c.declared_nullable);
+            column_row([database, SCHEMA, view.name], column, position)
+        }));
+    }
+    for table in after {
+        rows.extend(table_columns(store, &table)?);
+    }
+    Ok(rows)
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
-mod tests {
-    use snowmock_core::Timestamp;
-
-    use super::*;
-    use crate::{ColumnDef, CreateMode, Database, MemoryStore, ObjectKey, PartitionMeta, Schema};
-
-    fn store() -> MemoryStore {
-        let store = MemoryStore::default();
-        let at = Timestamp::from_micros(1_000_000);
-        let db = Database {
-            name: "DB".into(),
-            created_on: at,
-            owner: "SYSADMIN".into(),
-            comment: None,
-            transient: false,
-        };
-        store.create_database(db, CreateMode::Fail).unwrap();
-        let schema = Schema {
-            database: "DB".into(),
-            name: "S".into(),
-            created_on: at,
-            owner: "SYSADMIN".into(),
-            comment: Some("a schema".into()),
-            transient: true,
-        };
-        store.create_schema(schema, CreateMode::Fail).unwrap();
-        let mut id = ColumnDef::new(
-            "ID",
-            SfType::Number {
-                precision: 10,
-                scale: 2,
-            },
-        );
-        id.nullable = false;
-        id.default = Some("0".into());
-        id.identity = Some(crate::Identity {
-            start: 5,
-            increment: -2,
-            order: Some(true),
-            next: 5,
-        });
-        let mut name = ColumnDef::new("NAME", SfType::Varchar { length: 20 });
-        name.comment = Some("who".into());
-        let table = Table {
-            database: "DB".into(),
-            schema: "S".into(),
-            name: "T".into(),
-            kind: TableKind::Temporary,
-            created_on: at,
-            owner: "SYSADMIN".into(),
-            comment: Some("a table".into()),
-            columns: vec![
-                id,
-                name,
-                ColumnDef::new("AT", SfType::TimestampNtz { scale: 9 }),
-            ],
-        };
-        store.create_table(table, CreateMode::Fail).unwrap();
-        let part = PartitionMeta {
-            path: "p".into(),
-            row_count: 3,
-            bytes: 100,
-            created_on: at,
-            columns: Vec::new(),
-        };
-        store
-            .add_partitions(("DB", "S", "T"), vec![part.clone(), part])
-            .unwrap();
-        let view = CatalogObject {
-            key: ObjectKey {
-                kind: "VIEW".into(),
-                database: Some("DB".into()),
-                schema: Some("S".into()),
-                name: "A_VIEW".into(),
-                signature: String::new(),
-            },
-            subtype: None,
-            created_on: at,
-            owner: "SYSADMIN".into(),
-            comment: None,
-            properties: [("MODIFIERS".to_string(), "SECURE".to_string())].into(),
-            definition: Some("AS SELECT 1".into()),
-        };
-        store.create_object(view, CreateMode::Fail).unwrap();
-        store
-    }
-
-    /// The row's values of the named columns.
-    fn pick(view: &View, row: &[Value], names: &[&str]) -> Vec<Value> {
-        names
-            .iter()
-            .map(|n| row[view.columns.iter().position(|c| c.name == *n).unwrap()].clone())
-            .collect()
-    }
-
-    fn n(v: i128) -> Value {
-        Value::Number {
-            unscaled: v,
-            scale: 0,
-        }
-    }
-
-    #[test]
-    fn every_view_has_distinct_columns_and_is_not_also_planned() {
-        for v in VIEWS {
-            assert!(!is_planned(v.name), "{}", v.name);
-            assert_eq!(view(v.name), Some(v));
-            for (i, c) in v.columns.iter().enumerate() {
-                assert!(
-                    v.columns[..i].iter().all(|o| o.name != c.name),
-                    "{}.{}",
-                    v.name,
-                    c.name
-                );
-            }
-        }
-        // As many columns as the reference pages list.
-        let count = |name| view(name).unwrap().columns.len();
-        assert_eq!(
-            (
-                count("SCHEMATA"),
-                count("TABLES"),
-                count("VIEWS"),
-                count("COLUMNS")
-            ),
-            (13, 31, 14, 47)
-        );
-        assert!(is_planned("PIPES") && !is_planned("NO_SUCH_VIEW"));
-    }
-
-    #[test]
-    fn schemata_lists_the_schemas_and_information_schema() {
-        let view = view("SCHEMATA").unwrap();
-        let rows = rows(&store(), "DB", view).unwrap();
-        let names = [
-            "CATALOG_NAME",
-            "SCHEMA_NAME",
-            "SCHEMA_OWNER",
-            "IS_TRANSIENT",
-            "COMMENT",
-        ];
-        assert_eq!(
-            pick(view, &rows[0], &names),
-            vec![
-                Value::text("DB"),
-                Value::text("INFORMATION_SCHEMA"),
-                Value::Null,
-                Value::text("NO"),
-                Value::text("Views describing the contents of schemas in this database"),
-            ]
-        );
-        assert_eq!(
-            pick(view, &rows[1], &names),
-            vec![
-                Value::text("DB"),
-                Value::text("S"),
-                Value::text("SYSADMIN"),
-                Value::text("YES"),
-                Value::text("a schema"),
-            ]
-        );
-        assert_eq!(rows.len(), 2);
-        let created = pick(
-            view,
-            &rows[1],
-            &["CREATED", "LAST_ALTERED", "RETENTION_TIME"],
-        );
-        assert_eq!(
-            created,
-            vec![
-                Value::timestamp_ltz(Timestamp::from_micros(1_000_000)),
-                Value::Null,
-                Value::Null
-            ]
-        );
-    }
-
-    #[test]
-    fn tables_lists_tables_and_views() {
-        let view = view("TABLES").unwrap();
-        let rows = rows(&store(), "DB", view).unwrap();
-        let names = [
-            "TABLE_SCHEMA",
-            "TABLE_NAME",
-            "TABLE_OWNER",
-            "TABLE_TYPE",
-            "IS_TRANSIENT",
-            "ROW_COUNT",
-            "BYTES",
-            "COMMENT",
-            "IS_TEMPORARY",
-            "IS_DYNAMIC",
-        ];
-        assert_eq!(
-            pick(view, &rows[0], &names),
-            vec![
-                Value::text("S"),
-                Value::text("A_VIEW"),
-                Value::text("SYSADMIN"),
-                Value::text("VIEW"),
-                Value::text("NO"),
-                Value::Null,
-                Value::Null,
-                Value::Null,
-                Value::text("NO"),
-                Value::text("NO"),
-            ]
-        );
-        assert_eq!(
-            pick(view, &rows[1], &names),
-            vec![
-                Value::text("S"),
-                Value::text("T"),
-                Value::text("SYSADMIN"),
-                Value::text("TEMPORARY TABLE"),
-                Value::text("NO"),
-                n(6),
-                n(200),
-                Value::text("a table"),
-                Value::text("YES"),
-                Value::text("NO"),
-            ]
-        );
-        assert_eq!(rows.len(), 2);
-        assert!(rows.iter().all(|r| r.len() == view.columns.len()));
-    }
-
-    #[test]
-    fn views_lists_views() {
-        let view = view("VIEWS").unwrap();
-        let rows = rows(&store(), "DB", view).unwrap();
-        let names = [
-            "TABLE_CATALOG",
-            "TABLE_SCHEMA",
-            "TABLE_NAME",
-            "VIEW_DEFINITION",
-            "IS_SECURE",
-        ];
-        assert_eq!(
-            rows.iter()
-                .map(|r| pick(view, r, &names))
-                .collect::<Vec<_>>(),
-            vec![vec![
-                Value::text("DB"),
-                Value::text("S"),
-                Value::text("A_VIEW"),
-                Value::Null,
-                Value::text("YES"),
-            ]]
-        );
-    }
-
-    #[test]
-    fn columns_lists_each_tables_columns_in_order() {
-        let view = view("COLUMNS").unwrap();
-        let rows = rows(&store(), "DB", view).unwrap();
-        let names = [
-            "TABLE_NAME",
-            "COLUMN_NAME",
-            "ORDINAL_POSITION",
-            "COLUMN_DEFAULT",
-            "IS_NULLABLE",
-            "DATA_TYPE",
-            "CHARACTER_MAXIMUM_LENGTH",
-            "NUMERIC_PRECISION",
-            "NUMERIC_PRECISION_RADIX",
-            "NUMERIC_SCALE",
-            "COMMENT",
-            "KIND",
-        ];
-        let t = |s: &str| Value::text(s);
-        assert_eq!(
-            rows.iter()
-                .map(|r| pick(view, r, &names))
-                .collect::<Vec<_>>(),
-            vec![
-                vec![
-                    t("T"),
-                    t("ID"),
-                    n(1),
-                    t("0"),
-                    t("NO"),
-                    t("NUMBER"),
-                    Value::Null,
-                    n(10),
-                    n(10),
-                    n(2),
-                    Value::Null,
-                    t("COLUMN"),
-                ],
-                vec![
-                    t("T"),
-                    t("NAME"),
-                    n(2),
-                    Value::Null,
-                    t("YES"),
-                    t("TEXT"),
-                    n(20),
-                    Value::Null,
-                    Value::Null,
-                    Value::Null,
-                    t("who"),
-                    t("COLUMN"),
-                ],
-                vec![
-                    t("T"),
-                    t("AT"),
-                    n(3),
-                    Value::Null,
-                    t("YES"),
-                    t("TIMESTAMP_NTZ"),
-                    Value::Null,
-                    Value::Null,
-                    Value::Null,
-                    Value::Null,
-                    Value::Null,
-                    t("COLUMN"),
-                ],
-            ]
-        );
-    }
-
-    #[test]
-    fn columns_says_which_columns_are_identity_columns() {
-        let view = view("COLUMNS").unwrap();
-        let rows = rows(&store(), "DB", view).unwrap();
-        let names = [
-            "COLUMN_NAME",
-            "IS_IDENTITY",
-            "IDENTITY_GENERATION",
-            "IDENTITY_START",
-            "IDENTITY_INCREMENT",
-            "IDENTITY_CYCLE",
-            "IDENTITY_ORDERED",
-        ];
-        let t = |s: &str| Value::text(s);
-        assert_eq!(
-            pick(view, &rows[0], &names),
-            vec![
-                t("ID"),
-                t("YES"),
-                t("BY DEFAULT"),
-                t("5"),
-                t("-2"),
-                t("NO"),
-                t("YES")
-            ]
-        );
-        assert_eq!(
-            pick(view, &rows[1], &names),
-            vec![
-                t("NAME"),
-                t("NO"),
-                Value::Null,
-                Value::Null,
-                Value::Null,
-                Value::Null,
-                Value::Null
-            ]
-        );
-    }
-
-    #[test]
-    fn a_database_without_objects_has_only_information_schema() {
-        let store = store();
-        store.drop_schema("DB", "S").unwrap();
-        assert_eq!(
-            rows(&store, "DB", view("SCHEMATA").unwrap()).unwrap().len(),
-            1
-        );
-        for name in ["TABLES", "VIEWS", "COLUMNS"] {
-            assert!(
-                rows(&store, "DB", view(name).unwrap()).unwrap().is_empty(),
-                "{name}"
-            );
-        }
-    }
-
-    /// An object of `kind` in `DB.S`, added to `store`.
-    fn add(store: &MemoryStore, kind: &str, name: &str, signature: &str, props: &[(&str, &str)]) {
-        let object = CatalogObject {
-            key: ObjectKey {
-                kind: kind.into(),
-                database: Some("DB".into()),
-                schema: Some("S".into()),
-                name: name.into(),
-                signature: signature.into(),
-            },
-            subtype: None,
-            created_on: Timestamp::from_micros(1_000_000),
-            owner: "SYSADMIN".into(),
-            comment: Some("a comment".into()),
-            properties: props
-                .iter()
-                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
-                .collect(),
-            definition: None,
-        };
-        store.create_object(object, CreateMode::Fail).unwrap();
-    }
-
-    fn one_row(store: &MemoryStore, name: &str, columns: &[&str]) -> Vec<Value> {
-        let view = view(name).unwrap();
-        let rows = rows(store, "DB", view).unwrap();
-        assert_eq!(rows.len(), 1, "{name}");
-        assert_eq!(rows[0].len(), view.columns.len());
-        pick(view, &rows[0], columns)
-    }
-
-    #[test]
-    fn the_other_views_have_as_many_columns_as_their_pages() {
-        let count = |name| view(name).unwrap().columns.len();
-        assert_eq!(
-            [
-                count("DATABASES"),
-                count("SEQUENCES"),
-                count("STAGES"),
-                count("FILE_FORMATS"),
-                count("FUNCTIONS")
-            ],
-            [9, 18, 10, 22, 38]
-        );
-    }
-
-    #[test]
-    fn databases_and_sequences() {
-        let store = store();
-        let t = |s: &str| Value::text(s);
-        assert_eq!(
-            one_row(
-                &store,
-                "DATABASES",
-                &[
-                    "DATABASE_NAME",
-                    "DATABASE_OWNER",
-                    "IS_TRANSIENT",
-                    "TYPE",
-                    "RETENTION_TIME"
-                ]
-            ),
-            vec![t("DB"), t("SYSADMIN"), t("NO"), t("STANDARD"), Value::Null]
-        );
-
-        add(
-            &store,
-            "SEQUENCE",
-            "SEQ",
-            "",
-            &[("START", "5"), ("INCREMENT", "-2"), ("ORDER", "TRUE")],
-        );
-        assert_eq!(
-            one_row(
-                &store,
-                "SEQUENCES",
-                &[
-                    "SEQUENCE_CATALOG",
-                    "SEQUENCE_SCHEMA",
-                    "SEQUENCE_NAME",
-                    "SEQUENCE_OWNER",
-                    "DATA_TYPE",
-                    "START_VALUE",
-                    "NEXT_VALUE",
-                    "INCREMENT",
-                    "ORDERED",
-                    "COMMENT",
-                    "MAXIMUM_VALUE",
-                ]
-            ),
-            vec![
-                t("DB"),
-                t("S"),
-                t("SEQ"),
-                t("SYSADMIN"),
-                t("NUMBER"),
-                t("5"),
-                t("5"),
-                t("-2"),
-                t("YES"),
-                t("a comment"),
-                Value::Null,
-            ]
-        );
-    }
-
-    #[test]
-    fn stages_file_formats_and_functions() {
-        let store = store();
-        let t = |s: &str| Value::text(s);
-        add(&store, "STAGE", "LANDING", "", &[]);
-        assert_eq!(
-            one_row(
-                &store,
-                "STAGES",
-                &[
-                    "STAGE_NAME",
-                    "STAGE_URL",
-                    "STAGE_TYPE",
-                    "STAGE_OWNER",
-                    "STAGE_REGION"
-                ]
-            ),
-            vec![
-                t("LANDING"),
-                Value::Null,
-                t("Internal Named"),
-                t("SYSADMIN"),
-                Value::Null
-            ]
-        );
-
-        add(
-            &store,
-            "FILE FORMAT",
-            "PIPES",
-            "",
-            &[
-                ("TYPE", "csv"),
-                ("FIELD_DELIMITER", "|"),
-                ("SKIP_HEADER", "1"),
-            ],
-        );
-        assert_eq!(
-            one_row(
-                &store,
-                "FILE_FORMATS",
-                &[
-                    "FILE_FORMAT_NAME",
-                    "FILE_FORMAT_TYPE",
-                    "FIELD_DELIMITER",
-                    "SKIP_HEADER",
-                    "COMPRESSION"
-                ]
-            ),
-            vec![t("PIPES"), t("CSV"), t("|"), n(1), Value::Null]
-        );
-
-        add(
-            &store,
-            "FUNCTION",
-            "ADD_ONE",
-            "(NUMBER)",
-            &[("MODIFIERS", "SECURE")],
-        );
-        assert_eq!(
-            one_row(
-                &store,
-                "FUNCTIONS",
-                &[
-                    "FUNCTION_NAME",
-                    "ARGUMENT_SIGNATURE",
-                    "IS_SECURE",
-                    "IS_EXTERNAL",
-                    "DATA_TYPE",
-                    "COMMENT"
-                ]
-            ),
-            vec![
-                t("ADD_ONE"),
-                t("(NUMBER)"),
-                t("YES"),
-                t("NO"),
-                Value::Null,
-                t("a comment")
-            ]
-        );
-    }
-}
+mod tests;
