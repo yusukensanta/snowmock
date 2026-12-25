@@ -39,7 +39,7 @@ These are L1 differences: the object is accepted and stored, and has no runtime 
 - Properties are stored as written and not validated. Unknown keys and invalid values are accepted.
 - Runtime actions (`ALTER WAREHOUSE ... SUSPEND`, `ALTER TASK ... RESUME`) succeed but do nothing. Tasks don't run and alerts don't fire. Internal stages do hold files ([stages](stages.md)), but a stage's properties other than `FILE_FORMAT` and `URL` have no effect.
 - Dropped versions are kept forever, with no retention period and no purge. `UNDROP` brings back the most recent version.
-- Specialised tables (`DYNAMIC`, `ICEBERG`, `EXTERNAL`, `EVENT`, `HYBRID`, `INTERACTIVE`) are generic objects, so they don't share a namespace with tables and don't appear in `SHOW TABLES`. Views don't appear in `SHOW OBJECTS`.
+- Specialised tables (`DYNAMIC`, `ICEBERG`, `EXTERNAL`, `EVENT`, `HYBRID`, `INTERACTIVE`) are generic objects, so they don't share a namespace with tables and don't appear in `SHOW TABLES` or `SHOW OBJECTS`. Nor do materialized views appear in `SHOW OBJECTS`.
 - `SHOW FUNCTIONS` and `SHOW PROCEDURES` list only user-created objects, not built-ins.
 - Scopes were first assigned by hand. They have since been compared with a real account by running `SHOW <plural>` with each `IN` form (#36, #98), and the table follows that probe. Three types are still unsettled:
   - `ZEROCOPY CONNECTOR` stays account-level. Snowflake accepts `SHOW ZEROCOPY CONNECTORS IN SCHEMA`, but its output has no database or schema columns.
