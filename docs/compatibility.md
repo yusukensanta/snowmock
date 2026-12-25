@@ -22,7 +22,7 @@ How far each Snowflake command and function is supported is tracked in `registry
 | Pruning | min/max/NULL-count only | [pruning](internals/pruning.md) |
 | Session parameters | Set at login or by `ALTER SESSION`; only `TIMEZONE`, `WEEK_START` and `WEEK_OF_YEAR_POLICY` have an effect | [parameters](internals/parameters.md) |
 | `UPDATE`, `DELETE`, `TRUNCATE TABLE` | One table, with `WHERE` and subqueries; each statement writes the whole table again; results and errors are not recorded yet | [micro-partitions](internals/micro-partitions.md) |
-| `MERGE`, `UPDATE … FROM`, `DELETE … USING`, views, transactions, Time Travel | Not yet | |
+| `MERGE`, `UPDATE … FROM`, `DELETE … USING`, views, transactions, Time Travel | Not yet; Time Travel clauses and `SAMPLE` are rejected, not ignored | [micro-partitions](internals/micro-partitions.md) |
 
 ## Limitations
 
@@ -53,7 +53,9 @@ How far each Snowflake command and function is supported is tracked in `registry
   - views;
   - `CREATE TABLE … AS SELECT` / `LIKE`, and `CLONE`;
   - `VARIANT`, `OBJECT`, `ARRAY` and `TIMESTAMP_TZ` columns holding data;
-  - most `ALTER TABLE` actions.
+  - most `ALTER TABLE` actions;
+  - clauses after a table that the engine doesn't apply: Time Travel (`AT`, `BEFORE`), `CHANGES`, `SAMPLE` and `TABLESAMPLE`; and `CONNECT BY`. Until v0.14.13 they were ignored and the query read the whole current table (#354).
+- `FOR UPDATE` fails with `000002` (`0A000`), as recorded on Snowflake. For the Time Travel clauses Snowflake has errors of its own, recorded for a table without history (`000707`, `000709`) and without change tracking (`091930`); snowmock answers `SNOWMOCK-0001` in every case.
 - Context functions (`CURRENT_USER()`, …) work only in statements that need no table.
 - `UPDATE`, `DELETE` and `TRUNCATE TABLE` change one table ([micro-partitions](internals/micro-partitions.md)). Nothing about them is recorded from Snowflake yet: the result columns (`number of rows deleted`; `number of rows updated` and `number of multi-joined rows updated`, always 0), `TRUNCATE`'s status text, and the errors, which are `INSERT`'s for a value that doesn't fit its column (`100038`, `100072`, `100074`, …) and `SELECT`'s for a name (`002003`, `000904`). A statement writes every row that stays into new partitions, also the rows it doesn't touch, where Snowflake replaces only the partitions with changed rows; a statement that matches no row writes nothing. A column in `SET` or `WHERE` can be qualified with the table's alias or name, but not with its schema or database. There are no transactions: each statement is its own version, and one that fails changes nothing.
 - A correlated subquery groups by the value its filter converts, except in a scalar subquery with a `GROUP BY` over the converted column and in a `LATERAL (SELECT DISTINCT …)` whose filter is not an `=`, which can repeat an outer row. Text that can't be converted fails unless the subquery's own conditions exclude it: a match with the outer row isn't enough, as on Snowflake ([casts](internals/casts.md), #299).

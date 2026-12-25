@@ -126,8 +126,6 @@ Warehouses, account roles and users are tested with apply, plan and destroy. Oth
 Most unsupported statements and functions fail with an error. Some SQL is accepted but behaves differently from Snowflake:
 
 - `COMMIT` and `ROLLBACK` succeed and do nothing. Every `INSERT` is kept, even with autocommit off.
-- `AT` and `BEFORE` are ignored, so a Time Travel query returns the current rows.
-- `SAMPLE` and `TABLESAMPLE` are ignored, so the query returns every row.
 - `REGEXP_LIKE` matches part of a string, where Snowflake needs the whole string to match.
 - `REGEXP_REPLACE` replaces only the first match.
 - `POSITION(a, b)` takes its arguments in the opposite order.
