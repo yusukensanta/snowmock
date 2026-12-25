@@ -11,6 +11,7 @@ mod catalog_exec;
 mod data_exec;
 mod gate;
 mod stage_exec;
+mod txn;
 mod variables;
 
 use std::cell::Cell;
@@ -87,6 +88,8 @@ struct Session {
     parameters: BTreeMap<String, String>,
     /// Variables made with `SET`, by canonical name.
     variables: variables::Variables,
+    /// The session's transaction, open or not.
+    txn: txn::Transaction,
 }
 
 /// A session and what is known of it without waiting for its statement.
@@ -197,6 +200,8 @@ pub enum StatementKind {
     Show,
     /// `DESCRIBE`.
     Describe,
+    /// `BEGIN`.
+    Begin,
     /// `COMMIT`.
     Commit,
     /// `ROLLBACK`.
@@ -265,6 +270,7 @@ impl StatementKind {
             Compiled::UnsetVariables(_) => Self::UnsetVariable,
             Compiled::AlterSession(_) => Self::AlterSession,
             Compiled::DescribeTable(_) | Compiled::DescribeObject { .. } => Self::Describe,
+            Compiled::Begin => Self::Begin,
             Compiled::EndTransaction { commit: true } => Self::Commit,
             Compiled::EndTransaction { commit: false } => Self::Rollback,
             Compiled::Put(_) => Self::Put,
@@ -542,6 +548,7 @@ impl Service {
                     .map(|(name, value)| (name, value)),
             )?,
             variables: variables::Variables::new(),
+            txn: txn::Transaction::default(),
         };
         let outcome = LoginOutcome {
             session_token: new_token(),
@@ -593,10 +600,21 @@ impl Service {
     /// # Errors
     /// Only on internal failures.
     pub fn close(&self, token: &str) -> SfResult<()> {
-        self.sessions
+        let closed = self
+            .sessions
             .write()
             .map_err(|_| SfError::internal("session store poisoned"))?
             .remove(token);
+        // A transaction that is still open ends without its changes.
+        if let Some(closed) = closed {
+            let session = closed
+                .session
+                .lock()
+                .map_err(|_| SfError::internal("session poisoned"))?;
+            // The session is gone either way. Changes that can't be undone
+            // exactly stay, and there is nobody left to tell.
+            let _ = session.txn.rollback(self.catalog.as_ref());
+        }
         Ok(())
     }
 
@@ -756,8 +774,9 @@ impl Service {
             }
             other => {
                 let session = &mut *s;
+                let store = txn::Recording::new(self.catalog.as_ref(), &session.txn);
                 let mut exec = catalog_exec::CatalogExec {
-                    store: self.catalog.as_ref(),
+                    store: &store,
                     engine: &self.engine,
                     binds,
                     context: &mut session.context,
@@ -767,9 +786,9 @@ impl Service {
                     large: &self.large,
                     turn: Cell::new(turn),
                 };
-                let user = &session.user;
+                let around = (session.user.as_str(), &self.stages, &session.txn);
                 let (out, asked) =
-                    stage_exec::run(&mut exec, other, user, &self.stages, mode).map_err(with_id)?;
+                    stage_exec::run(&mut exec, other, around, mode).map_err(with_id)?;
                 transfer = asked;
                 (out.columns, out.rows, out.scan)
             }
@@ -925,6 +944,11 @@ fn alter_session(s: &mut Session, change: SessionChange, mode: Mode) -> SfResult
         ));
     }
     for (name, value) in parameters::session_changes(read)? {
+        // Turning AUTOCOMMIT on commits the transaction that was opened
+        // without it (ADR 0013).
+        if name == "AUTOCOMMIT" && value.as_deref() != Some("false") {
+            s.txn.commit()?;
+        }
         match value {
             Some(value) => s.parameters.insert(name.to_string(), value),
             None => s.parameters.remove(name),
