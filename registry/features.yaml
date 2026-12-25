@@ -1743,7 +1743,7 @@
 - { id: 'sql.comment', kind: command, name: 'COMMENT', docs: 'https://docs.snowflake.com/en/sql-reference/sql/comment', level: L0, crate: null }
 - { id: 'sql.commit', kind: command, name: 'COMMIT', docs: 'https://docs.snowflake.com/en/sql-reference/sql/commit', level: L2, crate: snowmock-service, internals_note: docs/internals/transactions.md }
 - { id: 'sql.copy_files', kind: command, name: 'COPY FILES', docs: 'https://docs.snowflake.com/en/sql-reference/sql/copy-files', level: L0, crate: null }
-- { id: 'sql.copy_into_location', kind: command, name: 'COPY INTO <location>', docs: 'https://docs.snowflake.com/en/sql-reference/sql/copy-into-location', level: L0, crate: null }
+- { id: 'sql.copy_into_location', kind: command, name: 'COPY INTO <location>', docs: 'https://docs.snowflake.com/en/sql-reference/sql/copy-into-location', level: L2, crate: snowmock-service, internals_note: docs/internals/stages.md }
 - { id: 'sql.copy_into_table', kind: command, name: 'COPY INTO <table>', docs: 'https://docs.snowflake.com/en/sql-reference/sql/copy-into-table', level: L2, crate: snowmock-service, internals_note: docs/internals/stages.md }
 - { id: 'sql.create', kind: command, name: 'CREATE <object>', docs: 'https://docs.snowflake.com/en/sql-reference/sql/create', level: L0, crate: null }
 - { id: 'sql.create_account', kind: command, name: 'CREATE ACCOUNT', docs: 'https://docs.snowflake.com/en/sql-reference/sql/create-account', level: L1, crate: snowmock-catalog }
@@ -2325,7 +2325,7 @@
 - { id: 'sql.show_versions_in_model', kind: command, name: 'SHOW VERSIONS IN MODEL', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-versions-in-model', level: L0, crate: null }
 - { id: 'sql.show_versions_in_openflow_connector', kind: command, name: 'SHOW VERSIONS IN OPENFLOW CONNECTOR', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-versions-in-openflow-connector', level: L0, crate: null }
 - { id: 'sql.show_versions_in_organization_profile', kind: command, name: 'SHOW VERSIONS IN ORGANIZATION PROFILE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-versions-in-organization-profile', level: L0, crate: null }
-- { id: 'sql.show_views', kind: command, name: 'SHOW VIEWS', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-views', level: L1, crate: snowmock-catalog }
+- { id: 'sql.show_views', kind: command, name: 'SHOW VIEWS', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-views', level: L2, crate: snowmock-catalog, internals_note: docs/internals/information-schema.md }
 - { id: 'sql.show_warehouses', kind: command, name: 'SHOW WAREHOUSES', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-warehouses', level: L2, crate: snowmock-catalog, internals_note: docs/internals/warehouses-roles-users.md }
 - { id: 'sql.show_workspaces', kind: command, name: 'SHOW WORKSPACES', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-workspaces', level: L0, crate: null }
 - { id: 'sql.show_zerocopy_connectors', kind: command, name: 'SHOW ZEROCOPY CONNECTORS', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-zerocopy-connectors', level: L1, crate: snowmock-catalog }

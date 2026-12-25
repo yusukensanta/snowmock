@@ -7,7 +7,7 @@ use std::borrow::Cow;
 use snowmock_catalog::{Table, model::does_not_exist};
 use snowmock_core::{SfError, SfResult, Value};
 use snowmock_exec::{MergeAction, TableInput, stack_for};
-use snowmock_sql::{Merge, MergeClause, MergeStatement, is_large};
+use snowmock_sql::{Merge, MergeClause, MergeStatement};
 
 use super::{CHANGE_ATTEMPTS, COUNT, column_positions, partition_paths, written_table};
 use crate::Column;
@@ -224,7 +224,7 @@ impl CatalogExec<'_> {
     /// of `target` that have a DEFAULT or number their rows. Every joined row
     /// of the source takes a value of a sequence, also one that is not
     /// inserted, as on Snowflake; a row of the target alone takes none.
-    fn with_defaults(&self, sql: String, target: &Table, defaults: &[usize]) -> SfResult<String> {
+    fn with_left_out(&self, sql: String, target: &Table, defaults: &[usize]) -> SfResult<String> {
         if defaults.is_empty() {
             return Ok(sql);
         }
@@ -233,19 +233,7 @@ impl CatalogExec<'_> {
             .enumerate()
             .map(|(n, &position)| {
                 let column = &target.columns[position];
-                let value = match column.default.as_deref() {
-                    None if column.identity.is_some() => {
-                        crate::sequences::identity_expr(target, &column.name)
-                    }
-                    // `SET a = DEFAULT` of a column without one.
-                    None => "NULL".to_string(),
-                    Some(default) => {
-                        if is_large(default) {
-                            self.take_turn();
-                        }
-                        self.default_expr(target, default)?
-                    }
-                };
+                let value = self.value_without_one(target, column)?;
                 Ok(format!(
                     "CASE WHEN \"__SNOWMOCK_SOURCE\" THEN {value} END AS \"__DEFAULT_{n}\""
                 ))
@@ -274,7 +262,7 @@ impl CatalogExec<'_> {
             let (actions, defaults) = actions(&target, &merge.clauses)?;
             let bound = self.bound(&merge.source)?;
             let (sql, tables) = self.prepare(&bound, action, Some(&input))?;
-            let sql = self.with_defaults(sql, &target, &defaults)?;
+            let sql = self.with_left_out(sql, &target, &defaults)?;
             // The version that the engine reads is the one that must still be
             // current when the next one replaces it.
             let read = partition_paths(&input);
@@ -307,6 +295,7 @@ impl CatalogExec<'_> {
                         }
                     })?;
             if replaced {
+                self.store.touch_table((d, s, t), self.now)?;
                 let row = result_row(&merge, &merged);
                 return Ok(Output {
                     columns: result_columns(&merge),

@@ -156,6 +156,7 @@ impl CatalogExec<'_> {
             owner: String::new(),
             comment: None,
             columns: Vec::new(),
+            changed: None,
         };
         let mut into = Loading {
             table: &table,

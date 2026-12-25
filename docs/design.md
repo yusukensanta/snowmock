@@ -123,7 +123,7 @@ Done when the Node.js suite passes and 50% of commands are at L1 or higher. Both
 - ✅ `INSERT OVERWRITE`
 - ✅ Sequences and `AUTOINCREMENT` / `IDENTITY` columns ([sequences](internals/sequences.md))
 - 🟡 Views, `CREATE TABLE … AS` and `LIKE`: at most their definition is stored
-- 🟡 `PUT`, `GET`, `LIST`, `REMOVE` and `COPY INTO <table>` for CSV, JSON and Parquet files in internal stages, with `write_pandas`, and queries over staged files ([stages](internals/stages.md)); `COPY INTO <location>` is missing
+- 🟡 `PUT`, `GET`, `LIST`, `REMOVE`, `COPY INTO <table>` and `COPY INTO <location>` for CSV, JSON and Parquet files in internal stages, with `write_pandas`, and queries over staged files ([stages](internals/stages.md))
 - ⬜ Answers from metadata alone, `EXPLAIN`, `GET_QUERY_OPERATOR_STATS`
 
 Done when a query profile shows pruned partitions.

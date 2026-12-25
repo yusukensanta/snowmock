@@ -193,7 +193,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`COMMENT`](https://docs.snowflake.com/en/sql-reference/sql/comment) | Not supported |
 | [`COMMIT`](https://docs.snowflake.com/en/sql-reference/sql/commit) | Emulated |
 | [`COPY FILES`](https://docs.snowflake.com/en/sql-reference/sql/copy-files) | Not supported |
-| [`COPY INTO <location>`](https://docs.snowflake.com/en/sql-reference/sql/copy-into-location) | Not supported |
+| [`COPY INTO <location>`](https://docs.snowflake.com/en/sql-reference/sql/copy-into-location) | Emulated |
 | [`COPY INTO <table>`](https://docs.snowflake.com/en/sql-reference/sql/copy-into-table) | Emulated |
 | [`CREATE <object>`](https://docs.snowflake.com/en/sql-reference/sql/create) | Not supported |
 | [`CREATE <object> ... CLONE`](https://docs.snowflake.com/en/sql-reference/sql/create-clone) | Not supported |
@@ -787,7 +787,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`SHOW VERSIONS IN MODEL`](https://docs.snowflake.com/en/sql-reference/sql/show-versions-in-model) | Not supported |
 | [`SHOW VERSIONS IN OPENFLOW CONNECTOR`](https://docs.snowflake.com/en/sql-reference/sql/show-versions-in-openflow-connector) | Not supported |
 | [`SHOW VERSIONS IN ORGANIZATION PROFILE`](https://docs.snowflake.com/en/sql-reference/sql/show-versions-in-organization-profile) | Not supported |
-| [`SHOW VIEWS`](https://docs.snowflake.com/en/sql-reference/sql/show-views) | Stored only |
+| [`SHOW VIEWS`](https://docs.snowflake.com/en/sql-reference/sql/show-views) | Emulated |
 | [`SHOW WAREHOUSES`](https://docs.snowflake.com/en/sql-reference/sql/show-warehouses) | Emulated |
 | [`SHOW WORKSPACES`](https://docs.snowflake.com/en/sql-reference/sql/show-workspaces) | Not supported |
 | [`SHOW ZEROCOPY CONNECTORS`](https://docs.snowflake.com/en/sql-reference/sql/show-zerocopy-connectors) | Stored only |

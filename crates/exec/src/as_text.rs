@@ -7,9 +7,11 @@
 //! - A `TIMESTAMP_NTZ` is `2026-01-01 10:00:00.123`: always three fraction
 //!   digits, the others cut off and not rounded.
 //! - A `TIME` is `10:11:12`, without its fraction.
-//! - A `FLOAT` is written as C's `%.15g` writes it: 15 significant digits
-//!   without the zeros at the end, and an exponent of at least two digits below
-//!   `1e-04` and from `1e+15`.
+//! - A `FLOAT` is written as C's `%g` writes it, with 9 digits after the point
+//!   but 10 to 15 significant digits in all: `0.3333333333`, `3.333333333`,
+//!   `12345.678901235`, `123456789012.346`. The zeros at the end are left out,
+//!   and there is an exponent of at least two digits below `1e-04` and from
+//!   `1e+15`.
 //!
 //! These are the texts that a driver's session and a task get. A session of
 //! Snowflake's SQL API writes a `FLOAT` with 17 digits.
@@ -35,7 +37,7 @@ use arrow::datatypes::{
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::{DFSchema, ScalarValue, internal_err};
-use datafusion::error::Result;
+use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::expr::{Cast, ScalarFunction};
 use datafusion::logical_expr::{
     ColumnarValue, Expr, ExprSchemable, LogicalPlan, ReturnFieldArgs, ScalarFunctionArgs,
@@ -45,11 +47,9 @@ use datafusion::optimizer::AnalyzerRule;
 
 use crate::date_trunc::civil_from_days;
 use crate::ltz::{input_schema, map_named};
+use crate::{ColumnSpec, assign, detect, sf_type_of};
 
 const DAY: i128 = 86_400_000_000_000;
-
-/// How many significant digits a `FLOAT` has as text.
-const FLOAT_DIGITS: usize = 15;
 
 /// Whether the engine writes a value of this type as other text than Snowflake.
 fn differs(ty: &DataType) -> bool {
@@ -91,7 +91,7 @@ pub(crate) fn to_text(array: &ArrayRef) -> Result<ArrayRef> {
 }
 
 /// The time of day `nanos` after midnight.
-fn time(nanos: i128) -> String {
+pub(crate) fn time(nanos: i128) -> String {
     let seconds = nanos / 1_000_000_000;
     format!(
         "{:02}:{:02}:{:02}",
@@ -110,18 +110,22 @@ pub(crate) fn timestamp(nanos: i128) -> String {
     format!("{year:04}-{month:02}-{day:02} {}.{millis:03}", time(in_day))
 }
 
-/// `value` as C's `%g` writes it with [`FLOAT_DIGITS`].
+/// `value` as C's `%g` writes it with 9 digits after the point, but 10 to 15 in
+/// all.
 pub(crate) fn float(value: f64) -> String {
     if !value.is_finite() {
         // `NaN`, `inf` and `-inf`.
         return value.to_string();
     }
-    let digits = FLOAT_DIGITS - 1;
-    let scientific = format!("{value:.digits$e}");
-    let Some((mantissa, exponent)) = scientific.split_once('e') else {
-        return scientific;
+    let exponent_of = |text: &str| -> i32 {
+        let exponent = text.split_once('e').map(|(_, exponent)| exponent);
+        exponent.and_then(|e| e.parse().ok()).unwrap_or_default()
     };
-    let exponent: i32 = exponent.parse().unwrap_or(0);
+    let digits = (exponent_of(&format!("{value:e}")) + 10).clamp(10, 15);
+    let decimals = usize::try_from(digits - 1).unwrap_or_default();
+    let scientific = format!("{value:.decimals$e}");
+    // Rounding can have made it one larger.
+    let exponent = exponent_of(&scientific);
     let trim = |text: &str| {
         let text = if text.contains('.') {
             text.trim_end_matches('0').trim_end_matches('.')
@@ -130,13 +134,13 @@ pub(crate) fn float(value: f64) -> String {
         };
         text.to_string()
     };
-    match usize::try_from(i64::try_from(digits).unwrap_or(0) - i64::from(exponent)) {
-        Ok(decimals) if exponent >= -4 => trim(&format!("{value:.decimals$}")),
-        _ => {
-            let sign = if exponent < 0 { '-' } else { '+' };
-            format!("{}e{sign}{:02}", trim(mantissa), exponent.abs())
-        }
+    if (-4..digits).contains(&exponent) {
+        let decimals = usize::try_from(digits - 1 - exponent).unwrap_or_default();
+        return trim(&format!("{value:.decimals$}"));
     }
+    let mantissa = scientific.split_once('e').map_or("", |(m, _)| m);
+    let sign = if exponent < 0 { '-' } else { '+' };
+    format!("{}e{sign}{:02}", trim(mantissa), exponent.abs())
 }
 
 #[derive(Debug, PartialEq, Eq, Hash)]
@@ -242,7 +246,14 @@ fn is_ours(value: &Expr, to: &DataType, schema: &DFSchema) -> Result<bool> {
 /// types an `INSERT` writes them to, read again. A query has no such columns.
 /// It comes after [`crate::ltz::rewrite`], which writes the cells that are a
 /// `TIMESTAMP_LTZ` and can change which ones are.
-pub(crate) fn exact_cells(plan: LogicalPlan, columns: &[DataType]) -> Result<LogicalPlan> {
+///
+/// A number isn't a date, though its text can be read as one. So a cell with a
+/// number for such a column fails here, with the types of the two.
+pub(crate) fn exact_cells(
+    plan: LogicalPlan,
+    columns: &[ColumnSpec],
+    types: &[DataType],
+) -> Result<LogicalPlan> {
     if columns.is_empty() {
         return Ok(plan);
     }
@@ -253,11 +264,20 @@ pub(crate) fn exact_cells(plan: LogicalPlan, columns: &[DataType]) -> Result<Log
         let schema = DFSchema::empty();
         let mut changed = false;
         for row in &mut values.values {
-            for (cell, to) in row.iter_mut().zip(columns) {
+            for (cell, (column, to)) in row.iter_mut().zip(columns.iter().zip(types)) {
                 // A cell that the rewrite before this one changed keeps its name.
                 let mut cell = cell;
                 while let Expr::Alias(alias) = cell {
                     cell = alias.expr.as_mut();
+                }
+                if let Expr::Cast(c) = cell
+                    && detect::reads(to)
+                    && let from = c.expr.get_type(&schema)?
+                    && from.is_numeric()
+                {
+                    sf_type_of(&from)
+                        .and_then(|from| assign::check_type(column, from))
+                        .map_err(|e| DataFusionError::External(Box::new(e)))?;
                 }
                 if let Expr::Cast(c) = cell
                     && !to.is_string()
@@ -287,7 +307,7 @@ mod tests {
     use crate::Engine;
 
     #[test]
-    fn floats_are_written_with_15_digits() {
+    fn floats_are_written_with_10_to_15_digits() {
         // Recorded on Snowflake 10.44 on 2026-12-25 in a task (#394).
         for (value, text) in [
             (0.0, "0"),
@@ -311,6 +331,21 @@ mod tests {
             (1e20, "1e+20"),
             (1e100, "1e+100"),
             (f64::MAX, "1.79769313486232e+308"),
+            (1.0 / 3.0, "0.3333333333"),
+            (-2.0 / 3.0, "-0.6666666667"),
+            (10.0 / 3.0, "3.333333333"),
+            (100.0 / 7.0, "14.285714286"),
+            (1000.0 / 7.0, "142.857142857"),
+            (10_000.0 / 7.0, "1428.571428571"),
+            (100_000.0 / 7.0, "14285.714285714"),
+            (1_000_000.0 / 7.0, "142857.142857143"),
+            (10_000_000.0 / 7.0, "1428571.42857143"),
+            (123_456_789.123_456_79, "123456789.123457"),
+            (1.0 / 3e4, "3.333333333e-05"),
+            (1.0 / 3e3, "0.0003333333333"),
+            (0.500_000_000_1, "0.5000000001"),
+            (0.999_999_999_99, "1"),
+            (std::f64::consts::PI, "3.141592654"),
             (0.0001, "0.0001"),
             (0.000_099_999_999_999_999_99, "0.0001"),
             (0.00001, "1e-05"),
