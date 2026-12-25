@@ -8,7 +8,7 @@
 //! other sessions did to the table meanwhile stays.
 //!
 //! So a transaction can be undone, but it is not isolated: other sessions see
-//! its changes before it commits (ADR 0012).
+//! its changes before it commits (ADR 0013).
 //!
 //! The changes are seen where they all pass: [`Recording`] is the metadata
 //! store that statements of a session write through.
@@ -98,8 +98,8 @@ pub(crate) struct Transaction {
     changes: Mutex<Option<BTreeMap<TableKey, Change>>>,
 }
 
-/// Held while a table's partition list or load history is changed, by any
-/// session: a transaction learns what it did from the lists around its
+/// Held while a table, its partition list or its load history is changed, by
+/// any session: a transaction learns what it did from the lists around its
 /// change, and a rollback puts a list back that it has just read.
 static WRITES: Mutex<()> = Mutex::new(());
 
@@ -275,9 +275,11 @@ impl<'a> Recording<'a> {
 
 impl MetadataStore for Recording<'_> {
     fn create_database(&self, db: Database, mode: CreateMode) -> SfResult<Created> {
+        let _writes = Writes::hold()?;
         self.inner.create_database(db, mode)
     }
     fn drop_database(&self, name: &str) -> SfResult<bool> {
+        let _writes = Writes::hold()?;
         self.inner.drop_database(name)
     }
     fn database(&self, name: &str) -> SfResult<Option<Database>> {
@@ -287,9 +289,11 @@ impl MetadataStore for Recording<'_> {
         self.inner.databases()
     }
     fn create_schema(&self, schema: Schema, mode: CreateMode) -> SfResult<Created> {
+        let _writes = Writes::hold()?;
         self.inner.create_schema(schema, mode)
     }
     fn drop_schema(&self, database: &str, name: &str) -> SfResult<bool> {
+        let _writes = Writes::hold()?;
         self.inner.drop_schema(database, name)
     }
     fn schema(&self, database: &str, name: &str) -> SfResult<Option<Schema>> {
@@ -299,9 +303,11 @@ impl MetadataStore for Recording<'_> {
         self.inner.schemas(database)
     }
     fn create_table(&self, table: Table, mode: CreateMode) -> SfResult<Created> {
+        let _writes = Writes::hold()?;
         self.inner.create_table(table, mode)
     }
     fn drop_table(&self, database: &str, schema: &str, name: &str) -> SfResult<bool> {
+        let _writes = Writes::hold()?;
         self.inner.drop_table(database, schema, name)
     }
     fn table(&self, database: &str, schema: &str, name: &str) -> SfResult<Option<Table>> {
@@ -311,6 +317,7 @@ impl MetadataStore for Recording<'_> {
         self.inner.tables(database, schema)
     }
     fn update_table(&self, old_name: (&str, &str, &str), table: Table) -> SfResult<()> {
+        let _writes = Writes::hold()?;
         self.inner.update_table(old_name, table)
     }
     fn create_object(&self, object: CatalogObject, mode: CreateMode) -> SfResult<Created> {
@@ -360,6 +367,7 @@ impl MetadataStore for Recording<'_> {
         self.inner.loads(table)
     }
     fn clear_loads(&self, table: (&str, &str, &str)) -> SfResult<()> {
+        let _writes = Writes::hold()?;
         self.inner.clear_loads(table)
     }
 }

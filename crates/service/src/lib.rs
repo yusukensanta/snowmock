@@ -611,7 +611,9 @@ impl Service {
                 .session
                 .lock()
                 .map_err(|_| SfError::internal("session poisoned"))?;
-            session.txn.rollback(self.catalog.as_ref())?;
+            // The session is gone either way. Changes that can't be undone
+            // exactly stay, and there is nobody left to tell.
+            let _ = session.txn.rollback(self.catalog.as_ref());
         }
         Ok(())
     }
