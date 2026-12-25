@@ -100,7 +100,7 @@ resource "snowflake_warehouse" "etl" {
 }
 ```
 
-Warehouses, account roles and users are tested with apply, plan and destroy. Other resources may not work.
+Warehouses, account roles, users, and grants of roles, privileges and ownership are tested with apply, plan and destroy. Other resources may not work.
 
 </details>
 
@@ -109,14 +109,15 @@ Warehouses, account roles and users are tested with apply, plan and destroy. Oth
 | Area | State |
 | --- | --- |
 | Python connector, Node.js driver | Tested in CI |
-| Terraform provider | Tested in CI with warehouses, account roles and users |
+| Terraform provider | Tested in CI with warehouses, account roles, users and grants |
 | Go driver, Snowflake CLI, other clients | Not tested |
 | Databases, schemas and tables, `SHOW`, `DESCRIBE` | Works, with gaps |
 | Sequences (`seq.NEXTVAL`) and `AUTOINCREMENT` / `IDENTITY` columns | Works; values are contiguous, which Snowflake doesn't promise; see the [sequences note](docs/internals/sequences.md) |
 | `INFORMATION_SCHEMA.TABLES`, `COLUMNS`, `SCHEMATA`, `VIEWS`, `DATABASES`, `SEQUENCES`, `STAGES`, `FILE_FORMATS` and `FUNCTIONS` | Can be queried in every database; other views are not yet there; see the [information schema note](docs/internals/information-schema.md) |
 | `INSERT` and `SELECT`: joins, CTEs, window functions, `QUALIFY` | Works, with gaps |
 | Number types, casts and arithmetic | Compared with a real Snowflake account; [known differences](docs/compatibility.md) are listed |
-| Warehouses, roles and users | Stored, but nothing runs on a warehouse, permissions are not checked, and `GRANT` fails |
+| Warehouses, roles and users | Stored, but nothing runs on a warehouse and permissions are not checked |
+| `GRANT`, `REVOKE`, `GRANT OWNERSHIP` and `SHOW GRANTS` | Stored and shown for roles, but nothing is checked: any role can do anything; see the [grants note](docs/internals/grants.md) |
 | `PUT`, `GET`, `LIST`, `REMOVE`, `COPY INTO <table>` and `COPY INTO <location>` with the Python connector | Works for CSV, JSON and Parquet files in internal stages, and for `write_pandas`; staged files can also be queried (`SELECT $1 FROM @s`); see the [stages note](docs/internals/stages.md) |
 | Views, streams, tasks, functions, procedures and policies | `CREATE` succeeds, but they have no effect and can't be queried or run |
 | `UPDATE`, `DELETE` and `TRUNCATE TABLE` | Works; `UPDATE … FROM` and `DELETE … USING` take one other table or subquery |

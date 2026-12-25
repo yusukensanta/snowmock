@@ -411,6 +411,33 @@ fn one_column(format: &str) -> SfError {
     )
 }
 
+/// Fails for a `MATCH_BY_COLUMN_NAME` that Snowflake refuses: beside a
+/// transformation or a column list, and for CSV files (snowmock reads no
+/// `PARSE_HEADER`). It looks at nothing else of them first, not even whether
+/// the columns exist (recorded 2026-12-25).
+fn check_match_by(copy: &CopyInto, options: &CopyOptions<'_>, format: &FileFormat) -> SfResult<()> {
+    let refuse = |code: &str, message: &str| {
+        Err(SfError::new(
+            code,
+            "0A000",
+            format!("SQL compilation error: match_by_column_name {message}"),
+        ))
+    };
+    if options.match_by.is_none() {
+        return Ok(());
+    }
+    if copy.select.is_none() && matches!(format, FileFormat::Csv(_)) {
+        return refuse(
+            "002170",
+            "option is not supported for file format CSV without PARSE_HEADER = TRUE",
+        );
+    }
+    if copy.select.is_some() || !copy.columns.is_empty() {
+        return refuse("002171", "is not supported with copy transform");
+    }
+    Ok(())
+}
+
 /// The plan for a `COPY`: from its transformation, or its
 /// `MATCH_BY_COLUMN_NAME`, or neither. `columns` are the target columns.
 fn plan(
@@ -422,9 +449,7 @@ fn plan(
     let Some(items) = &copy.select else {
         return match (options.match_by, format) {
             (None, FileFormat::Csv(_)) => Ok(Plan::Positional),
-            (Some(_), FileFormat::Csv(_)) => Err(SfError::not_supported(
-                "MATCH_BY_COLUMN_NAME for CSV files (it needs PARSE_HEADER)",
-            )),
+            // `check_match_by` has refused it for a CSV file.
             (Some(case_sensitive), _) => Ok(Plan::ByName { case_sensitive }),
             (None, FileFormat::Json(_)) => match columns {
                 [(_, ty)] if semi_structured(*ty) => Ok(Plan::Positional),
@@ -440,11 +465,6 @@ fn plan(
             },
         };
     };
-    if options.match_by.is_some() {
-        return Err(SfError::not_supported(
-            "MATCH_BY_COLUMN_NAME together with a transformation",
-        ));
-    }
     if items.len() != columns.len() {
         return Err(SfError::new(
             "002020",
@@ -927,6 +947,7 @@ fn converts_to(code: &str, ty: SfType) -> bool {
         "100037" => ty == SfType::Boolean,
         "100040" => ty == SfType::Date,
         "100108" => matches!(ty, SfType::Time { .. }),
+        "100115" | "100145" => matches!(ty, SfType::Binary { .. }),
         "100035" => matches!(
             ty,
             SfType::TimestampNtz { .. } | SfType::TimestampLtz { .. } | SfType::TimestampTz { .. }
@@ -1093,7 +1114,11 @@ impl Loading<'_> {
                         continue;
                     }
                     (code, Some(v), ty)
-                        if converts_to(code, ty) && e.message.contains(&format!("'{v}'")) =>
+                        if converts_to(code, ty)
+                            && (e.message.contains(&format!("'{v}'"))
+                                // Bytes are shown in upper case.
+                                || code == "100145"
+                                    && e.message.contains(&format!("'{}'", v.to_uppercase()))) =>
                     {
                         (code, e.sqlstate.as_str(), e.message.clone(), start)
                     }
@@ -1737,6 +1762,7 @@ impl CatalogExec<'_> {
             ));
         }
         let format = file_format(&self.format_of(options.format, &stage)?)?;
+        check_match_by(copy, &options, &format)?;
         let columns: Vec<&str> = if copy.columns.is_empty() {
             table.columns.iter().map(|c| c.name.as_str()).collect()
         } else {
@@ -3272,6 +3298,47 @@ mod tests {
         assert_eq!(blank[0][1..4], ["LOADED", "3", "2"]);
     }
 
+    #[test]
+    fn copy_reads_binary_as_hexadecimal() {
+        // Recorded 2026-12-25.
+        let f = Fixture::new();
+        f.run("create table b (x binary(2))");
+        f.put("PUT file:///a.csv @s/ok", "a.csv", "4142\naB\n\\N\n");
+        f.run("COPY INTO b FROM @s/ok");
+        assert_eq!(
+            f.run("select x from b").rows,
+            [
+                [Value::Binary(vec![0x41, 0x42])],
+                [Value::Binary(vec![0xab])],
+                [Value::Null]
+            ]
+        );
+        for (name, content, code, message) in [
+            (
+                "zz",
+                "41\nzz\n",
+                "100115",
+                "The following string is not a legal hex-encoded value: 'zz'",
+            ),
+            (
+                "long",
+                "41\nabcdef\n",
+                "100145",
+                "Binary value 'ABCDEF' is too long and would be truncated",
+            ),
+        ] {
+            f.put(&format!("PUT file:///a.csv @s/{name}"), "a.csv", content);
+            let e = f.error(&format!("COPY INTO b FROM @s/{name}"));
+            assert_eq!((&*e.code, &*e.sqlstate), (code, "22000"));
+            let place = "line 2, character 1\n  Row 2, column \"B\"[\"X\":1]\n";
+            assert!(
+                e.message.starts_with(&format!("{message}\n  File ")),
+                "{e:?}"
+            );
+            assert!(e.message.contains(place), "{e:?}");
+        }
+    }
+
     /// The conversions Snowflake 10.44 made of these texts on 2026-12-25.
     #[test]
     fn copy_converts_texts_as_recorded() {
@@ -3333,7 +3400,6 @@ mod tests {
             "ON_ERROR = CONTINUE",
             "ON_ERROR = SKIP_FILE",
             "VALIDATION_MODE = RETURN_ERRORS",
-            "MATCH_BY_COLUMN_NAME = CASE_INSENSITIVE",
             "FILE_FORMAT = (TYPE = JSON TRIM_SPACE = TRUE)",
             "FILE_FORMAT = (TYPE = AVRO)",
             "FILE_FORMAT = (COMPRESSION = BZ2)",
@@ -3428,6 +3494,78 @@ mod tests {
         assert_eq!(f.texts("select count(*) from t"), [["4"]]);
     }
 
+    /// Recorded on Snowflake, 2026-12-25.
+    #[test]
+    fn match_by_column_name_stands_alone() {
+        let f = Fixture::new();
+        f.run("create table k (n number(3,0))");
+        f.put("PUT file:///a.csv @s/c", "a.csv", "12345\n");
+        f.put("PUT file:///a.json @s/j", "a.json", "{\"n\":5}");
+        let transform =
+            "SQL compilation error: match_by_column_name is not supported with copy transform";
+        let header = "SQL compilation error: match_by_column_name option is not supported for \
+                      file format CSV without PARSE_HEADER = TRUE";
+        let json = "FILE_FORMAT = (TYPE = JSON)";
+        for (what, code, message) in [
+            (format!("k (n) FROM @s/j {json}"), "002171", transform),
+            (format!("k (nope) FROM @s/j {json}"), "002171", transform),
+            (format!("k (n) FROM @s/nothing {json}"), "002171", transform),
+            (
+                format!("k FROM (SELECT $1:n FROM @s/j) {json}"),
+                "002171",
+                transform,
+            ),
+            (
+                format!("k (n) FROM (SELECT $1:n FROM @s/j) {json}"),
+                "002171",
+                transform,
+            ),
+            (
+                format!("k FROM (SELECT $1, $2 FROM @s/j) {json}"),
+                "002171",
+                transform,
+            ),
+            (
+                "k FROM (SELECT $1 FROM @s/c)".to_string(),
+                "002171",
+                transform,
+            ),
+            ("k FROM @s/c".to_string(), "002170", header),
+            ("k (n) FROM @s/c".to_string(), "002170", header),
+        ] {
+            let sql = format!("COPY INTO {what} MATCH_BY_COLUMN_NAME = CASE_INSENSITIVE");
+            let e = f.error(&sql);
+            assert_eq!(
+                (e.code.as_str(), e.sqlstate.as_str(), e.message.as_str()),
+                (code, "0A000", message),
+                "{sql}"
+            );
+        }
+        // The value NONE is no mapping.
+        f.run(&format!(
+            "COPY INTO k FROM (SELECT $1:n FROM @s/j) {json} MATCH_BY_COLUMN_NAME = NONE"
+        ));
+        assert_eq!(f.texts("select n from k"), [["5"]]);
+        // A number, unlike a text, that is out of range in a transformation.
+        f.put("PUT file:///b.json @s/big", "b.json", "{\"n\":12345}");
+        for from in [
+            "(SELECT $1::NUMBER(10,0) FROM @s/c)".to_string(),
+            format!("(SELECT $1:n::INT FROM @s/big) {json}"),
+        ] {
+            let e = f.error(&format!("COPY INTO k FROM {from}"));
+            assert_eq!(
+                (e.code.as_str(), e.sqlstate.as_str(), e.message.as_str()),
+                (
+                    "100046",
+                    "22003",
+                    "Number out of representable range: \
+                     type FIXED[SB2](3,0){nullable}, value 12345"
+                ),
+                "{from}"
+            );
+        }
+    }
+
     #[test]
     fn copy_loads_parquet_by_column_name() {
         let f = Fixture::new();
@@ -3481,7 +3619,6 @@ mod tests {
             "FILE_FORMAT = (TYPE = PARQUET USE_LOGICAL_TYPE = FALSE) MATCH_BY_COLUMN_NAME = CASE_SENSITIVE",
             "FILE_FORMAT = (TYPE = PARQUET COMPRESSION = LZO) MATCH_BY_COLUMN_NAME = CASE_SENSITIVE",
             "FILE_FORMAT = (TYPE = PARQUET SKIP_HEADER = 1) MATCH_BY_COLUMN_NAME = CASE_SENSITIVE",
-            "FILE_FORMAT = (TYPE = CSV) MATCH_BY_COLUMN_NAME = CASE_SENSITIVE",
             "FILE_FORMAT = (TYPE = ORC) MATCH_BY_COLUMN_NAME = CASE_SENSITIVE",
         ] {
             let code = f

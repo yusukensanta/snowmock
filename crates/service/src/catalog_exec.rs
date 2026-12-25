@@ -8,6 +8,7 @@
 
 use std::cell::{Cell, RefCell};
 
+use snowmock_catalog::constraint::{self, ConstraintKind, Renamed};
 use snowmock_catalog::object_types::{ObjectType, Scope};
 use snowmock_catalog::parameters::{self, ParamLevel};
 use snowmock_catalog::show::{self, Current, ShowColumn, ShowFilter, ShowResult};
@@ -19,7 +20,8 @@ use snowmock_catalog::{sequence, typed};
 use snowmock_core::{SfError, SfResult, SfType, Timestamp, Value};
 use snowmock_exec::ScanStats;
 use snowmock_sql::{
-    Compiled, DropKind, ObjName, ObjectAlter, ParamScope, ShowScope, TableChange, UseTarget,
+    Compiled, DropKind, NewConstraint, NewKey, ObjName, ObjectAlter, ParamScope, SecondaryRoles,
+    ShowScope, TableChange, UseTarget,
 };
 
 use crate::gate::{Lane, Turn};
@@ -120,6 +122,14 @@ pub(crate) struct CatalogExec<'a> {
     pub staging: Option<crate::stage_exec::Staging<'a>>,
 }
 
+/// Whether an object is a role that can own things. A stored role with a system
+/// role's name can't: what has that owner is the system role's, which exists
+/// whatever happens to the stored one.
+fn is_own_role(key: &ObjectKey) -> bool {
+    key.kind == snowmock_catalog::grant::ROLE
+        && !snowmock_governance::roles::SYSTEM_ROLES.contains(&key.name.as_str())
+}
+
 impl CatalogExec<'_> {
     pub(crate) fn current_database(&self, action: &str) -> SfResult<String> {
         self.context
@@ -217,6 +227,10 @@ impl CatalogExec<'_> {
             read @ (Compiled::ShowDatabases(_)
             | Compiled::ShowSchemas { .. }
             | Compiled::ShowTables { .. }
+            | Compiled::ShowRelations { .. }
+            | Compiled::ShowColumns { .. }
+            | Compiled::ShowKeys { .. }
+            | Compiled::ShowTerse(_)
             | Compiled::ShowParameters { .. }
             | Compiled::ShowObjects { .. }
             | Compiled::DescribeTable(_)
@@ -261,8 +275,9 @@ impl CatalogExec<'_> {
                 mode,
                 kind,
                 columns,
+                constraints,
                 comment,
-            } => self.create_table(&name, mode, kind, columns, comment),
+            } => self.create_table(&name, mode, kind, (columns, constraints), comment),
             Compiled::Drop {
                 kind,
                 name,
@@ -284,6 +299,10 @@ impl CatalogExec<'_> {
             }
             Compiled::ShowSchemas { scope, filter } => self.show_schemas(scope, &filter),
             Compiled::ShowTables { scope, filter } => self.show_tables(scope, &filter),
+            Compiled::ShowRelations { scope, filter } => self.show_relations(scope, &filter),
+            Compiled::ShowColumns { within, filter } => self.show_columns(within, &filter),
+            Compiled::ShowKeys { keys, within } => self.show_keys(keys, within),
+            Compiled::ShowTerse(shown) => self.show_terse(*shown),
             Compiled::ShowParameters { scope, filter } => self.show_parameters(scope, &filter),
             Compiled::Query(query) => self.run_query(query),
             Compiled::Insert {
@@ -332,7 +351,7 @@ impl CatalogExec<'_> {
         name: &ObjName,
         mode: CreateMode,
         kind: TableKind,
-        mut columns: Vec<ColumnDef>,
+        (mut columns, mut constraints): (Vec<ColumnDef>, Vec<NewConstraint>),
         comment: Option<String>,
     ) -> SfResult<Output> {
         let (database, schema, name) = self.resolve_table(name, "CREATE TABLE")?;
@@ -346,7 +365,7 @@ impl CatalogExec<'_> {
                 self.bind_default(column)?;
             }
         }
-        let table = Table {
+        let mut table = Table {
             database,
             schema,
             name,
@@ -355,8 +374,20 @@ impl CatalogExec<'_> {
             owner: self.context.role.clone(),
             comment,
             columns,
+            constraints: Vec::new(),
             changed: Some(self.changed()),
         };
+        // A table that a foreign key refers to must not get another name before
+        // this one is stored.
+        let _no_renames_meanwhile = (!constraints.is_empty()).then(sequence::hold);
+        if !kept {
+            // A foreign key can refer to a key of its own table that is
+            // written after it (recorded 2026-12-25).
+            constraints.sort_by_key(|new| matches!(new.kind, NewKey::Foreign { .. }));
+            for new in constraints {
+                self.add_constraint(&mut table, new)?;
+            }
+        }
         let name = table.name.clone();
         let created = self.store.create_table(table, mode)?;
         Ok(Self::created(created, "Table", &name))
@@ -385,7 +416,7 @@ impl CatalogExec<'_> {
 
     /// Where a schema-object SHOW looks: `(database, schema)`, `None` meaning all.
     /// Also checks that a named database or schema exists.
-    fn show_location(
+    pub(crate) fn show_location(
         &self,
         scope: ShowScope,
         action: &str,
@@ -473,8 +504,12 @@ impl CatalogExec<'_> {
                     definition,
                     key,
                 };
-                let shown = object.key.name.clone();
+                let key = object.key.clone();
                 let created = self.store.create_object(object, mode)?;
+                if created == Created::Replaced {
+                    self.reassign_from_role(&key, &self.context.role)?;
+                }
+                let shown = key.name;
                 Ok(Self::created(created, &ty.display_name(), &shown))
             }
             Compiled::AlterObject {
@@ -489,17 +524,7 @@ impl CatalogExec<'_> {
                 name,
                 signature,
                 if_exists,
-            } => {
-                let key = self.find_object(ty, &name, signature, "DROP")?;
-                let shown = key.name.clone();
-                match (self.store.drop_object(&key, self.now)?, if_exists) {
-                    (true, _) => Ok(Output::status(format!("{shown} successfully dropped."))),
-                    (false, true) => Ok(Output::status(format!(
-                        "Drop statement executed successfully ({shown} already dropped)."
-                    ))),
-                    (false, false) => Err(does_not_exist(&ty.display_name(), &key.qualified())),
-                }
-            }
+            } => self.drop_object(ty, &name, signature, if_exists),
             Compiled::UndropObject {
                 ty,
                 name,
@@ -639,6 +664,38 @@ impl CatalogExec<'_> {
         })
     }
 
+    fn drop_object(
+        &self,
+        ty: &'static ObjectType,
+        name: &ObjName,
+        signature: String,
+        if_exists: bool,
+    ) -> SfResult<Output> {
+        let key = self.find_object(ty, name, signature, "DROP")?;
+        let shown = key.name.clone();
+        let dropped = self.store.drop_object(&key, self.now)?;
+        if dropped {
+            self.reassign_from_role(&key, &self.context.role)?;
+        }
+        match (dropped, if_exists) {
+            (true, _) => Ok(Output::status(format!("{shown} successfully dropped."))),
+            (false, true) => Ok(Output::status(format!(
+                "Drop statement executed successfully ({shown} already dropped)."
+            ))),
+            (false, false) => Err(does_not_exist(&ty.display_name(), &key.qualified())),
+        }
+    }
+
+    /// Everything a stored role owns gets the owner `to`.
+    fn reassign_from_role(&self, role: &ObjectKey, to: &str) -> SfResult<()> {
+        if is_own_role(role) {
+            // A sequence is written back whole when it hands out a value.
+            let _no_values_meanwhile = snowmock_catalog::sequence::hold();
+            self.store.reassign(&role.name, to)?;
+        }
+        Ok(())
+    }
+
     fn alter_object(
         &mut self,
         ty: &'static ObjectType,
@@ -648,9 +705,10 @@ impl CatalogExec<'_> {
         action: ObjectAlter,
     ) -> SfResult<Output> {
         let key = self.find_object(ty, name, signature, "ALTER")?;
-        // An ALTER reads the object and writes it back. A statement that takes
-        // values of the sequence in between would have its move undone.
-        let _no_values_meanwhile = (key.kind == sequence::KIND).then(sequence::hold);
+        // An ALTER reads the object and writes it back. In between, a statement
+        // that takes values of a sequence, or gives the object another owner,
+        // would have its change undone.
+        let alone = sequence::hold();
         let Some(mut object) = self.store.object(&key)? else {
             if let ObjectAlter::CreateOrAlter(mut properties) = action {
                 let comment = properties.remove("COMMENT");
@@ -741,6 +799,15 @@ impl CatalogExec<'_> {
         if key.kind == sequence::KIND && new != key {
             self.store
                 .replace_defaults(&sequence::default_of(&key), &sequence::default_of(&new))?;
+        }
+        // `reassign_from_role` takes the lock itself.
+        drop(alone);
+        if new.name != key.name {
+            self.reassign_from_role(&key, &new.name)?;
+            // The session goes on with its role under the new name.
+            if is_own_role(&key) && self.context.role == key.name {
+                self.context.role = new.name;
+            }
         }
         Ok(Output::status(SUCCESS))
     }
@@ -1002,11 +1069,15 @@ impl CatalogExec<'_> {
                 Err(does_not_exist("Table", &name.to_string()))
             };
         };
+        constraint::drop_dead(self.store, &mut table)?;
         let partitions = self.store.partitions((&d, &s, &t))?;
+        // A constraint's old name and its new one.
+        let mut renamed: Option<(String, String)> = None;
         for change in changes {
             match change {
                 TableChange::AddColumn {
                     mut column,
+                    keys,
                     if_not_exists,
                 } => {
                     if table.columns.iter().any(|c| c.name == column.name) && if_not_exists {
@@ -1014,6 +1085,9 @@ impl CatalogExec<'_> {
                     }
                     self.check_added(&table, &partitions, &mut column)?;
                     table.columns.push(column);
+                    for key in keys {
+                        self.add_constraint(&mut table, key)?;
+                    }
                 }
                 TableChange::DropColumns { names, if_exists } => {
                     for col in names {
@@ -1026,9 +1100,26 @@ impl CatalogExec<'_> {
                                 format!("SQL compilation error:\ninvalid identifier '{col}'"),
                             ));
                         }
+                        // A key goes with any of its columns (recorded 2026-12-25).
+                        constraint::remove(&mut table, |c| c.columns.contains(&col));
                     }
                     if table.columns.is_empty() {
                         return Err(SfError::not_supported("dropping every column of a table"));
+                    }
+                }
+                TableChange::AddConstraint(new) => self.add_constraint(&mut table, new)?,
+                TableChange::RenameConstraint { old, new } => {
+                    constraint::rename(&mut table, &old, &new)?;
+                    renamed = Some((old, new));
+                }
+                TableChange::DropConstraint(name) => {
+                    let found = constraint::remove(&mut table, |c| match &name {
+                        Some(name) => c.name == *name,
+                        None => c.kind == ConstraintKind::PrimaryKey,
+                    });
+                    if !found {
+                        let name = name.as_deref().unwrap_or("primary key");
+                        return Err(constraint::no_constraint(name));
                     }
                 }
                 TableChange::RenameTo(new) => {
@@ -1049,7 +1140,16 @@ impl CatalogExec<'_> {
             }
         }
         table.changed = Some(self.changed());
+        let new = [&table.database, &table.schema, &table.name].map(Clone::clone);
         self.store.update_table((&d, &s, &t), table)?;
+        let old = [d, s, t];
+        if new != old || renamed.is_some() {
+            self.store.follow_renamed(&Renamed {
+                old,
+                new,
+                key: renamed,
+            })?;
+        }
         Ok(Output::status(SUCCESS))
     }
 
@@ -1072,6 +1172,23 @@ impl CatalogExec<'_> {
             // milestone), so any name is accepted.
             UseTarget::Warehouse(n) => self.context.warehouse = Some(n.last().to_string()),
             UseTarget::Role(n) => self.context.role = n.last().to_string(),
+            UseTarget::SecondaryRoles(SecondaryRoles::All) => self.context.secondary_roles = true,
+            UseTarget::SecondaryRoles(SecondaryRoles::None) => self.context.secondary_roles = false,
+            UseTarget::SecondaryRoles(SecondaryRoles::List(names)) => {
+                for name in names {
+                    if !self.role_exists(&name)? {
+                        return Err(SfError::new(
+                            "002043",
+                            "02000",
+                            "SQL compilation error:\nObject does not exist, or operation cannot \
+                             be performed.",
+                        ));
+                    }
+                }
+                return Err(SfError::not_supported(
+                    "USE SECONDARY ROLES with a list of roles",
+                ));
+            }
         }
         Ok(Output::status(SUCCESS))
     }

@@ -3168,6 +3168,7 @@ version = "0.14.13"
 dependencies = [
  "arrow",
  "regex",
+ "serde_json",
  "snowmock-catalog",
  "snowmock-core",
  "snowmock-exec",

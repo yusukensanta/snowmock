@@ -272,10 +272,14 @@ fn an_overwrite_from_the_table_itself_keeps_what_others_write_meanwhile() {
 fn a_values_list_of_mixed_types_reports_the_value_that_does_not_fit() {
     let s = session();
     s.run("create table w (v variant, x varchar(2), n int not null)");
+    // Recorded from Snowflake 2026-12-25: a string beside a number has to be one,
+    // for a VARIANT column too, and fails before the other columns' values.
     for (values, code) in [
-        ("(1, 'toolong', 1), ('b', 'b', 2)", "100078"),
-        ("(1, 'a', null), ('b', 'b', 2)", "100072"),
+        ("(1, 'toolong', 1), ('b', 'b', 2)", "100038"),
+        ("(1, 'a', null), ('b', 'b', 2)", "100038"),
         ("(1, 'a', 'x'), ('b', 'b', 2)", "100038"),
+        ("(1, 'toolong', 1), (2, 'b', 2)", "100078"),
+        ("(1, 'a', null), (2, 'b', 2)", "100072"),
     ] {
         assert_eq!(
             s.code(&format!("insert into w values {values}")),
@@ -283,7 +287,7 @@ fn a_values_list_of_mixed_types_reports_the_value_that_does_not_fit() {
             "{values}"
         );
     }
-    s.run("insert into w values (1, 'a', 5), ('b', 'b', 2)");
+    s.run("insert into w values (1, 'a', 5), ('2', 'b', 2)");
     assert_eq!(s.rows("select count(*) from w"), ["2"]);
 }
 

@@ -23,7 +23,8 @@
 //! which is a different condition: two timestamps can have the same text.
 //!
 //! An `INSERT ... VALUES` passes each cell to its column as text. There
-//! [`exact_cells`] keeps the digits that this text leaves out.
+//! [`exact_cells`] keeps the digits that this text leaves out, and writes bytes
+//! as hexadecimal.
 
 use std::sync::Arc;
 
@@ -35,15 +36,17 @@ use arrow::datatypes::{
     TimestampSecondType,
 };
 use datafusion::common::config::ConfigOptions;
-use datafusion::common::tree_node::{Transformed, TreeNode};
+use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{DFSchema, ScalarValue, internal_err};
 use datafusion::error::{DataFusionError, Result};
-use datafusion::logical_expr::expr::{Cast, ScalarFunction};
+use datafusion::logical_expr::expr::{Cast, ScalarFunction, TryCast};
 use datafusion::logical_expr::{
     ColumnarValue, Expr, ExprSchemable, LogicalPlan, ReturnFieldArgs, ScalarFunctionArgs,
-    ScalarUDF, ScalarUDFImpl, Signature, Volatility,
+    ScalarUDF, ScalarUDFImpl, Signature, Volatility, lit,
 };
 use datafusion::optimizer::AnalyzerRule;
+use datafusion::optimizer::analyzer::type_coercion::TypeCoercion;
+use snowmock_core::{SfError, SfType};
 
 use crate::date_trunc::civil_from_days;
 use crate::ltz::{input_schema, map_named};
@@ -221,6 +224,106 @@ impl AnalyzerRule for Rule {
     }
 }
 
+/// `plan` with `LENGTH` of bytes as their number. The engine's `LENGTH` counts
+/// the characters of a string, for which it casts bytes to one.
+pub(crate) fn byte_lengths(plan: LogicalPlan) -> Result<LogicalPlan> {
+    plan.transform_up_with_subqueries(|node| {
+        let schema = input_schema(&node)?;
+        map_named(node, |e| {
+            e.transform_up(|e| match e {
+                Expr::ScalarFunction(mut f)
+                    if f.func.name() == "character_length"
+                        && let [value] = f.args.as_slice()
+                        && value.get_type(&schema).is_ok_and(|t| t.is_binary()) =>
+                {
+                    f.func = datafusion::functions::string::octet_length();
+                    Ok(Transformed::yes(Expr::ScalarFunction(f)))
+                }
+                e => Ok(Transformed::no(e)),
+            })
+        })
+    })
+    .map(|t| t.data)
+}
+
+/// Refuses a statement in which the engine itself casts bytes to text or text
+/// to bytes. It takes the characters for the bytes then, while a `BINARY`
+/// column reads text as hexadecimal. So `LEFT(x'3431', 2)`, which is text here
+/// and bytes on Snowflake (#287), would be written as `x'41'`. A cast that the
+/// statement has itself is a function of [`crate::sized`] and right.
+///
+/// For the statements that write to a `BINARY` column; in a query such a value
+/// is only shown (#466).
+///
+/// The engine implies the casts later. Of a constant it leaves nothing but the
+/// new constant, so this looks at a copy of the plan where every constant of
+/// bytes is inside a function: any other one in it was text before.
+pub(crate) fn no_characters_as_bytes(plan: &LogicalPlan) -> Result<()> {
+    let shield = Arc::new(crate::sized::binary_cast());
+    let shielded = plan
+        .clone()
+        .transform_up_with_subqueries(|node| {
+            map_named(node, |e| {
+                e.transform_up(|e| match e {
+                    Expr::Literal(value, _) if value.data_type().is_binary() => {
+                        let length = lit(i64::from(snowmock_sql::CAST_BINARY_LENGTH));
+                        Ok(Transformed::yes(shield.call(vec![
+                            lit(value),
+                            length,
+                            lit(false),
+                        ])))
+                    }
+                    e => Ok(Transformed::no(e)),
+                })
+            })
+        })?
+        .data;
+    // What the engine can't plan, it says itself.
+    let Ok(plan) = TypeCoercion::new().analyze(shielded, &ConfigOptions::default()) else {
+        return Ok(());
+    };
+    plan.apply_with_subqueries(|node| {
+        let schema = input_schema(node)?;
+        let is_list = matches!(node, LogicalPlan::Values(_));
+        node.apply_expressions(|expr| {
+            // A `VALUES` list has its cells as text; [`exact_cells`] sees to that.
+            let mut cell = expr;
+            while let Expr::Alias(alias) = cell {
+                cell = &alias.expr;
+            }
+            let expr = match cell {
+                Expr::Cast(c) if is_list && c.field.data_type().is_string() => &c.expr,
+                _ => expr,
+            };
+            expr.apply(|e| {
+                let mixes = match e {
+                    Expr::ScalarFunction(f) if f.func.name() == shield.name() => {
+                        return Ok(match f.args.first() {
+                            Some(Expr::Literal(..)) => TreeNodeRecursion::Jump,
+                            _ => TreeNodeRecursion::Continue,
+                        });
+                    }
+                    Expr::Literal(value, _) => value.data_type().is_binary() && !value.is_null(),
+                    Expr::Cast(Cast { expr, field }) | Expr::TryCast(TryCast { expr, field }) => {
+                        let (from, to) = (expr.get_type(&schema)?, field.data_type());
+                        (from.is_binary() && to.is_string()) || (from.is_string() && to.is_binary())
+                    }
+                    _ => false,
+                };
+                if mixes {
+                    return Err(DataFusionError::External(Box::new(SfError::not_supported(
+                        "an expression that takes a BINARY value for a string or a string for a \
+                         BINARY value, in a statement that writes to a BINARY column (cast it \
+                         with ::BINARY or ::VARCHAR)",
+                    ))));
+                }
+                Ok(TreeNodeRecursion::Continue)
+            })
+        })
+    })
+    .map(drop)
+}
+
 /// `expr` with its casts to text replaced.
 fn rewrite(expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
     expr.transform_up(|e| {
@@ -240,6 +343,78 @@ fn rewrite(expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
 
 fn is_ours(value: &Expr, to: &DataType, schema: &DFSchema) -> Result<bool> {
     Ok(to.is_string() && differs(&value.get_type(schema)?))
+}
+
+/// The type of a cell, as Snowflake's errors name it: a constant has the
+/// length of what it holds.
+fn cell_type(cell: &Expr, from: &DataType) -> SfType {
+    let length = |n: usize| u32::try_from(n.max(1)).unwrap_or(u32::MAX);
+    match cell {
+        Expr::Literal(ScalarValue::Binary(Some(b)), _) => SfType::Binary {
+            length: length(b.len()),
+        },
+        Expr::Literal(ScalarValue::Utf8(Some(t)), _) => SfType::Varchar {
+            length: length(t.chars().count()),
+        },
+        _ if from.is_binary() => SfType::Binary {
+            length: snowmock_sql::CAST_BINARY_LENGTH,
+        },
+        _ if from.is_string() => SfType::Varchar {
+            length: snowmock_sql::CAST_VARCHAR_LENGTH,
+        },
+        _ => crate::sf_type_of(from).unwrap_or(SfType::Variant),
+    }
+}
+
+/// Checks the cells that a `VALUES` list has for a `column` of bytes or of text,
+/// and writes bytes as hexadecimal, which is how a `BINARY` column reads text.
+/// Whether there were any bytes.
+fn hex_cells(
+    rows: &mut [Vec<Expr>],
+    index: usize,
+    column: &ColumnSpec,
+    schema: &DFSchema,
+) -> Result<bool> {
+    // Whether the cells so far are bytes; `None` while all are NULL.
+    let mut bytes = None;
+    for row in rows {
+        let Some(mut cell) = row.get_mut(index) else {
+            continue;
+        };
+        // A cell that a rewrite before this one changed keeps its name.
+        while let Expr::Alias(alias) = cell {
+            cell = alias.expr.as_mut();
+        }
+        // The value itself, before the list has it as text.
+        let (value, as_text) = match cell {
+            Expr::Cast(c) if c.field.data_type().is_string() => (c.expr.as_mut(), true),
+            cell => (cell, false),
+        };
+        let from = value.get_type(schema)?;
+        if from.is_null() {
+            continue;
+        }
+        if !as_text && !from.is_string() {
+            // A list with its own types, whose columns are checked by name.
+            return Ok(false);
+        }
+        let ty = cell_type(value, &from);
+        // Bytes don't go together with anything else in one column.
+        if *bytes.get_or_insert(from.is_binary()) != from.is_binary() {
+            return Err(DataFusionError::External(Box::new(SfError::new(
+                "002013",
+                "22000",
+                format!("SQL compilation error:\nInvalid data type [{ty}] in VALUES clause"),
+            ))));
+        }
+        assign::check_type(column, ty).map_err(|e| DataFusionError::External(Box::new(e)))?;
+        if from.is_binary() {
+            let hex = vec![std::mem::take(value), lit(i64::from(i32::MAX)), lit(false)];
+            let udf = Arc::new(crate::sized::varchar_cast());
+            *value = Expr::ScalarFunction(ScalarFunction::new_udf(udf, hex));
+        }
+    }
+    Ok(bytes == Some(true))
 }
 
 /// `plan` with every digit in the cells of a `VALUES` list that `columns`, the
@@ -263,6 +438,11 @@ pub(crate) fn exact_cells(
         };
         let schema = DFSchema::empty();
         let mut changed = false;
+        for (index, (column, to)) in columns.iter().zip(types).enumerate() {
+            if to.is_binary() || to.is_string() {
+                changed |= hex_cells(&mut values.values, index, column, &schema)?;
+            }
+        }
         for row in &mut values.values {
             for (cell, (column, to)) in row.iter_mut().zip(columns.iter().zip(types)) {
                 // A cell that the rewrite before this one changed keeps its name.

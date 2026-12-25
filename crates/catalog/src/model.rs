@@ -177,6 +177,8 @@ pub struct Table {
     pub comment: Option<String>,
     /// Columns in order.
     pub columns: Vec<ColumnDef>,
+    /// Its keys (`constraint.rs`).
+    pub constraints: Vec<crate::constraint::Constraint>,
     /// The last changes; `None` for a table stored before they were kept.
     pub changed: Option<Changed>,
 }
@@ -258,6 +260,7 @@ mod tests {
                 ColumnDef::new("A", SfType::INTEGER),
                 ColumnDef::new("B", SfType::INTEGER),
             ],
+            constraints: Vec::new(),
             changed: None,
         };
         t.assign_column_ids();
