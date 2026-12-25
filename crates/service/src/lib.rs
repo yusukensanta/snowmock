@@ -8300,7 +8300,7 @@ mod tests {
         ] {
             run(&svc, &token, sql);
         }
-        // LEFT of bytes is text here (#287), IFF mixes both (#466).
+        // LEFT of bytes is text here (#287), IFF mixes both.
         for sql in [
             "insert into b (x) select left(x'3431', 2)",
             "insert into b (x) values (left(x'3431', 2))",
@@ -8324,6 +8324,8 @@ mod tests {
             // A list can't have a value that is built.
             let expected = if sql.contains("parse_json") {
                 "002014"
+            } else if sql.contains("iff(") || sql.contains("= '3431'") {
+                "001038"
             } else {
                 "SNOWMOCK-0001"
             };
@@ -8367,6 +8369,69 @@ mod tests {
             scale: 0,
         };
         assert_eq!(lengths, [[count(0)], [count(1)], [count(4)], [Value::Null]]);
+    }
+
+    #[test]
+    fn bytes_among_bytes_are_no_mix() {
+        let svc = service();
+        let token = login(&svc).session_token;
+        for sql in [
+            "create database d",
+            "create table m (x binary, v varchar, l timestamp_ltz)",
+            "insert into m select x'50', 'P', '2026-01-01 00:00:00'",
+        ] {
+            run(&svc, &token, sql);
+        }
+        let one = Value::Number {
+            unscaled: 1,
+            scale: 0,
+        };
+        for condition in [
+            "x = x'50'",
+            "x = '50'::binary",
+            "x::varchar = '50'",
+            "x in (x'50', x'51')",
+            "x between x'40' and '60'::binary",
+            "x in (select x from m)",
+            "exists (select 1 from m b where b.x = m.x and b.v = m.v)",
+            "coalesce(x, x'41') = iff(v = 'P', x, x'00')",
+            "case x when x'50' then 'a' else 'b' end = 'a'",
+            "case when x is null then 'none' else v end = 'P'",
+            "nvl2(x, 'some', 'none') = 'some'",
+            "x || x = x'5050'",
+            "concat(x, x'51') = x'5051'",
+            "greatest(x, x'41') = x and v || 'x' = 'Px'",
+            "x is not null and v like 'P%'",
+            "x = x'50' and l > '2020-01-01'",
+        ] {
+            let out = run(
+                &svc,
+                &token,
+                &format!("select count(*) from m where {condition}"),
+            );
+            assert_eq!(out.rows, [[one.clone()]], "{condition}");
+        }
+        let union = "select x, v from m union all select x'51', 'Q' union all select null, null";
+        assert_eq!(run(&svc, &token, union).rows.len(), 3);
+        let nested = format!("with u as ({union}) select count(*) from u join m on u.x = m.x");
+        assert_eq!(run(&svc, &token, &nested).rows, [[one]]);
+        // A mix is found wherever it is, also beside a TIMESTAMP_LTZ.
+        for sql in [
+            "with u as (select x || v y from m) select count(*) from u",
+            "select (select count(*) from m b where b.x = m.v) from m",
+            "select count(*) from m where x = 'P' and l > '2020-01-01'",
+            "select 1 from m group by iff(v = 'P', x, 'P')",
+            "select x from m order by nvl(v, x)",
+            "select x'50' = '50'",
+            "select x from m except select v from m",
+        ] {
+            let error = svc.execute(&token, sql).map(|out| out.rows).unwrap_err();
+            let code = error.error.code;
+            assert!(
+                ["001038", "001044", "001790", "SNOWMOCK-0001"].contains(&&*code),
+                "{sql}: {code}"
+            );
+        }
     }
 
     #[test]

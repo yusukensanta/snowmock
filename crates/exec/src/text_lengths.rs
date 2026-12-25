@@ -390,23 +390,19 @@ mod tests {
     }
 
     #[test]
-    fn text_cast_to_bytes_counts_as_the_longest_binary() {
-        // The engine's cast keeps the string's length in characters, which
-        // counts no bytes: `éüöäß` is 5 characters and 10 bytes.
+    fn hexadecimal_text_counts_as_its_binary_type() {
+        // The engine's own cast takes the characters for bytes. Snowflake has
+        // no `BYTEA`.
+        let engine = Engine::new(PartitionStore::in_memory());
+        let e = engine
+            .describe(
+                "SELECT CAST('ab' AS BYTEA) || x'41'",
+                vec![],
+                Timestamp::from_micros(0),
+            )
+            .unwrap_err();
+        assert_eq!(e.code, "SNOWMOCK-0001");
         check(&[
-            (r#"CAST("U" AS BYTEA) || "C""#, "BINARY(67108864)"),
-            (r#"concat("C", TRY_CAST("U" AS BYTEA))"#, "BINARY(67108864)"),
-            (
-                r#"concat_ws("C", CAST("U" AS BYTEA), "B")"#,
-                "BINARY(67108864)",
-            ),
-            (
-                r#"CAST(CAST("U" AS BYTEA) AS BYTEA) || "C""#,
-                "BINARY(67108864)",
-            ),
-            (r#"nullif(CAST("U" AS BYTEA), x'41')"#, "BINARY(67108864)"),
-            (r#"greatest("C", CAST("U" AS BYTEA))"#, "BINARY(67108864)"),
-            (r#"least(CAST("U" AS BYTEA), "C")"#, "BINARY(67108864)"),
             // Snowflake's own binary casts read hex and keep their length.
             // What the query rewrite makes of `::BINARY(3)` and `::VARBINARY`.
             (r#"snowmock_cast_binary("U", 3, false) || "C""#, "BINARY(7)"),

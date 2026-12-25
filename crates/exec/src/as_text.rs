@@ -246,19 +246,24 @@ pub(crate) fn byte_lengths(plan: LogicalPlan) -> Result<LogicalPlan> {
     .map(|t| t.data)
 }
 
+/// The functions that Snowflake gives bytes of bytes, and the engine text of
+/// their characters (#287).
+const BYTE_FUNCTIONS: [&str; 6] = ["left", "right", "reverse", "lpad", "rpad", "repeat"];
+
 /// Refuses a statement in which the engine itself casts bytes to text or text
-/// to bytes. It takes the characters for the bytes then, while a `BINARY`
-/// column reads text as hexadecimal. So `LEFT(x'3431', 2)`, which is text here
-/// and bytes on Snowflake (#287), would be written as `x'41'`. A cast that the
-/// statement has itself is a function of [`crate::sized`] and right.
+/// to bytes, because it takes the characters for the bytes then. A cast that
+/// the statement has itself is a function of [`crate::sized`] and right.
+/// [`crate::mixed_bytes`] has the errors for the cases that are recorded; this
+/// is for all others.
 ///
-/// For the statements that write to a `BINARY` column; in a query such a value
-/// is only shown (#466).
+/// `LEFT(x'3431', 2)` is text here and bytes on Snowflake ([`BYTE_FUNCTIONS`]).
+/// A query shows it, but a `BINARY` column would read it as hexadecimal, so
+/// it is refused in a statement that writes to one (`writes_bytes`).
 ///
 /// The engine implies the casts later. Of a constant it leaves nothing but the
 /// new constant, so this looks at a copy of the plan where every constant of
 /// bytes is inside a function: any other one in it was text before.
-pub(crate) fn no_characters_as_bytes(plan: &LogicalPlan) -> Result<()> {
+pub(crate) fn no_characters_as_bytes(plan: &LogicalPlan, writes_bytes: bool) -> Result<()> {
     let shield = Arc::new(crate::sized::binary_cast());
     let shielded = plan
         .clone()
@@ -295,31 +300,53 @@ pub(crate) fn no_characters_as_bytes(plan: &LogicalPlan) -> Result<()> {
                 Expr::Cast(c) if is_list && c.field.data_type().is_string() => &c.expr,
                 _ => expr,
             };
-            expr.apply(|e| {
-                let mixes = match e {
-                    Expr::ScalarFunction(f) if f.func.name() == shield.name() => {
-                        return Ok(match f.args.first() {
-                            Some(Expr::Literal(..)) => TreeNodeRecursion::Jump,
-                            _ => TreeNodeRecursion::Continue,
-                        });
-                    }
-                    Expr::Literal(value, _) => value.data_type().is_binary() && !value.is_null(),
-                    Expr::Cast(Cast { expr, field }) | Expr::TryCast(TryCast { expr, field }) => {
-                        let (from, to) = (expr.get_type(&schema)?, field.data_type());
-                        (from.is_binary() && to.is_string()) || (from.is_string() && to.is_binary())
-                    }
-                    _ => false,
-                };
-                if mixes {
-                    return Err(DataFusionError::External(Box::new(SfError::not_supported(
-                        "an expression that takes a BINARY value for a string or a string for a \
-                         BINARY value, in a statement that writes to a BINARY column (cast it \
-                         with ::BINARY or ::VARCHAR)",
-                    ))));
-                }
-                Ok(TreeNodeRecursion::Continue)
-            })
+            no_implied_cast(expr, &schema, writes_bytes)?;
+            Ok(TreeNodeRecursion::Continue)
         })
+    })
+    .map(drop)
+}
+
+/// [`no_characters_as_bytes`] for one expression.
+fn no_implied_cast(expr: &Expr, schema: &DFSchema, writes_bytes: bool) -> Result<()> {
+    let from_to = |e: &Expr| -> Result<Option<(bool, bool)>> {
+        let (Expr::Cast(Cast { expr, field }) | Expr::TryCast(TryCast { expr, field })) = e else {
+            return Ok(None);
+        };
+        let (from, to) = (expr.get_type(schema)?, field.data_type());
+        Ok(Some((
+            from.is_binary() && to.is_string(),
+            from.is_string() && to.is_binary(),
+        )))
+    };
+    expr.apply(|e| {
+        let mixes = match e {
+            Expr::ScalarFunction(f) if f.func.name() == crate::sized::binary_cast().name() => {
+                return Ok(match f.args.first() {
+                    Some(Expr::Literal(..)) => TreeNodeRecursion::Jump,
+                    _ => TreeNodeRecursion::Continue,
+                });
+            }
+            Expr::ScalarFunction(f) if !writes_bytes && BYTE_FUNCTIONS.contains(&f.func.name()) => {
+                for arg in &f.args {
+                    let value = match (from_to(arg)?, arg) {
+                        (Some((true, _)), Expr::Cast(c)) => &c.expr,
+                        _ => arg,
+                    };
+                    no_implied_cast(value, schema, writes_bytes)?;
+                }
+                return Ok(TreeNodeRecursion::Jump);
+            }
+            Expr::Literal(value, _) => value.data_type().is_binary() && !value.is_null(),
+            e => matches!(from_to(e)?, Some((true, _) | (_, true))),
+        };
+        if mixes {
+            return Err(DataFusionError::External(Box::new(SfError::not_supported(
+                "an expression that takes a BINARY value for a string or a string for a BINARY \
+                 value (cast it with ::BINARY or ::VARCHAR)",
+            ))));
+        }
+        Ok(TreeNodeRecursion::Continue)
     })
     .map(drop)
 }
@@ -345,9 +372,9 @@ fn is_ours(value: &Expr, to: &DataType, schema: &DFSchema) -> Result<bool> {
     Ok(to.is_string() && differs(&value.get_type(schema)?))
 }
 
-/// The type of a cell, as Snowflake's errors name it: a constant has the
+/// The type of a value, as Snowflake's errors name it: a constant has the
 /// length of what it holds.
-fn cell_type(cell: &Expr, from: &DataType) -> SfType {
+pub(crate) fn cell_type(cell: &Expr, from: &DataType) -> SfType {
     let length = |n: usize| u32::try_from(n.max(1)).unwrap_or(u32::MAX);
     match cell {
         Expr::Literal(ScalarValue::Binary(Some(b)), _) => SfType::Binary {
