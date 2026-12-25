@@ -511,12 +511,12 @@ fn unhex(text: &str) -> Option<Vec<u8>> {
 impl Collected {
     /// The values in order: by key, and as they came where keys are equal
     /// or there are none.
-    fn ordered(&mut self) -> Vec<Json> {
-        let mut items = std::mem::take(&mut self.items);
+    fn ordered(&self) -> Vec<Json> {
+        let mut items: Vec<&(Vec<u8>, Json)> = self.items.iter().collect();
         if self.keys.is_some() {
             items.sort_by(|a, b| a.0.cmp(&b.0));
         }
-        items.into_iter().map(|(_, item)| item).collect()
+        items.into_iter().map(|(_, item)| item.clone()).collect()
     }
 }
 
@@ -559,14 +559,17 @@ impl Accumulator for Collected {
                 .sum::<usize>()
     }
 
-    /// The values and their keys, as the text of an array of `[key, value]`.
+    /// The values and their keys, one on each line: the key in hex, a
+    /// space, the value's stored text (which has no line break in it).
     fn state(&mut self) -> Result<Vec<ScalarValue>> {
-        let pairs = self
-            .items
-            .iter()
-            .map(|(key, item)| Json::Array(vec![Json::String(hex(key)), item.clone()]))
-            .collect();
-        Ok(vec![ScalarValue::Utf8(Some(Json::Array(pairs).stored()))])
+        let mut text = String::new();
+        for (key, item) in &self.items {
+            text.push_str(&hex(key));
+            text.push(' ');
+            text.push_str(&item.stored());
+            text.push('\n');
+        }
+        Ok(vec![ScalarValue::Utf8(Some(text))])
     }
 
     fn merge_batch(&mut self, states: &[ArrayRef]) -> Result<()> {
@@ -579,17 +582,12 @@ impl Accumulator for Collected {
             ))
         };
         for text in state.as_string::<i32>().iter().flatten() {
-            let Json::Array(pairs) = json::read(text).map_err(sf)? else {
-                return Err(broken());
-            };
-            for pair in pairs {
-                let Json::Array(mut pair) = pair else {
-                    return Err(broken());
-                };
-                let (Some(item), Some(Json::String(key))) = (pair.pop(), pair.pop()) else {
-                    return Err(broken());
-                };
-                self.items.push((unhex(&key).ok_or_else(broken)?, item));
+            for line in text.lines() {
+                let (key, item) = line.split_once(' ').ok_or_else(broken)?;
+                self.items.push((
+                    unhex(key).ok_or_else(broken)?,
+                    json::read(item).map_err(sf)?,
+                ));
             }
         }
         Ok(())
@@ -618,6 +616,8 @@ mod tests {
     fn a_group_s_parts_merge_and_order_by_their_keys() {
         use arrow::array::Int64Array;
         use arrow::compute::SortOptions;
+        // Reading the values twice gives them twice: a window does.
+        let twice = |c: &Collected| (c.ordered(), c.ordered());
         let converter = || {
             RowConverter::new(vec![SortField::new_with_options(
                 DataType::Int64,
@@ -648,6 +648,8 @@ mod tests {
         let state = a.state().unwrap();
         b.merge_batch(&[state[0].to_array().unwrap()]).unwrap();
         assert_eq!(Json::Array(b.ordered()).stored(), r#"["y","w","x","n"]"#);
+        let (first, second) = twice(&b);
+        assert_eq!(first, second);
         // Without keys the values stay as they came.
         let mut plain = Collected {
             items: Vec::new(),

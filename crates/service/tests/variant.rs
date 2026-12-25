@@ -982,6 +982,7 @@ fn values_are_built_and_asked_what_they_hold() {
         some(&["y", "a", "3e-0", "ARRAY", "[\"k\",\"n\"]"])
     );
     assert_eq!(code(&svc, &t, "select typeof()"), "000938");
+    assert_eq!(code(&svc, &t, "select try_parse_json('1', 'd')"), "000939");
     assert_eq!(
         code(&svc, &t, "select array_size(array_construct(), 1)"),
         "000939"
@@ -1057,6 +1058,9 @@ fn array_agg_collects_a_group() {
     );
     for sql in [
         "select array_agg(distinct v) from g",
+        "select n, array_agg(n) over (order by n) from g",
+        "select n, array_agg(n) over (partition by k) from g",
+        "select array_agg(n) within group (order by n) over (partition by k) from g",
         "select array_agg(distinct n) from g",
         "select array_agg(distinct n), array_agg(distinct k) from g",
         "select array_agg(n) within group (order by v) from g",

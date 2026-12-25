@@ -13,7 +13,8 @@
 //!   text as it converts any string, with the same rounding and errors.
 //! - Every other expression over a semi-structured value fails with
 //!   `SNOWMOCK-0001`, unless it is known to give Snowflake's answer: the
-//!   functions of [`super::functions`], `IS [NOT] NULL`, a `CASE` whose
+//!   functions of [`super::functions`], [`super::path`] and
+//!   [`super::construct`], `IS [NOT] NULL`, a `CASE` whose
 //!   results are of one type, `COUNT`, and the SELECT list itself. So do
 //!   `ORDER BY`, `GROUP BY`, `DISTINCT`, a join key and a set operation over
 //!   one, and a `VALUES` list that builds one.
@@ -70,7 +71,8 @@ fn mentions(plan: &LogicalPlan) -> Result<bool> {
         node.apply_expressions(|expr| {
             expr.apply(|e| {
                 found |= matches!(e, Expr::ScalarFunction(f) if ours(f.func.name()))
-                    || matches!(e, Expr::AggregateFunction(f) if f.func.name() == ARRAY_AGG);
+                    || matches!(e, Expr::AggregateFunction(f) if f.func.name() == ARRAY_AGG)
+                    || matches!(e, Expr::WindowFunction(w) if w.fun.name() == ARRAY_AGG);
                 Ok(TreeNodeRecursion::Continue)
             })
         })?;
@@ -274,6 +276,10 @@ fn check_expr(expr: &Expr, schema: &DFSchema) -> Result<()> {
                     && f.params.order_by.is_empty() => {}
             Expr::AggregateFunction(f) if f.func.name() == ARRAY_AGG && f.params.distinct => {
                 return Err(refused("ARRAY_AGG(DISTINCT …)"));
+            }
+            // The accumulator gives a group's values once, not row by row.
+            Expr::WindowFunction(w) if w.fun.name() == ARRAY_AGG => {
+                return Err(refused("ARRAY_AGG as a window function"));
             }
             // Its values can be semi-structured; what it is ordered by can't.
             Expr::AggregateFunction(f) if f.func.name() == ARRAY_AGG && !f.params.distinct => {
