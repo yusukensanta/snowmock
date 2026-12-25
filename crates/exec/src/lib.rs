@@ -45,6 +45,7 @@ mod in_order;
 mod int_args;
 mod join_order;
 mod lazy;
+mod list_cells;
 mod literal;
 pub mod load;
 mod long;
@@ -729,6 +730,7 @@ fn context(
             time_scale::function(),
             timestamp_scale::function(),
             timestamp_tz::function(),
+            list_cells::function(),
             date_part,
         ])
         .chain(branches::functions())
@@ -907,11 +909,21 @@ async fn planned(
         .read()
         .execution_props()
         .query_execution_start_time;
-    let planned = match ctx.sql(sql).await {
-        Err(e) => variant::plan_again(ctx, sql, e).await,
-        planned => planned,
+    let parse = async || {
+        let planned = match ctx.sql(sql).await {
+            Err(e) => variant::plan_again(ctx, sql, e).await,
+            planned => planned,
+        };
+        let (state, plan) = planned?.into_parts();
+        let (plan, lists) = list_cells::typed(plan, !columns.is_empty())?;
+        Ok((state, plan, lists))
     };
-    let (mut state, plan) = planned.map_err(|e| engine_error(&e))?.into_parts();
+    let (mut state, mut plan, lists) = parse().await.map_err(|e| engine_error(&e))?;
+    if !lists.is_empty() {
+        // Again, with the types of the columns of its `VALUES` lists.
+        list_cells::set(ctx, lists).map_err(|e| engine_error(&e))?;
+        (state, plan, _) = parse().await.map_err(|e| engine_error(&e))?;
+    }
     state.execution_props_mut().query_execution_start_time = start;
     let plan = variant::rewrite(plan, time_zone)
         .and_then(shift::rewrite)

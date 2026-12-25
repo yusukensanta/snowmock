@@ -848,3 +848,190 @@ fn a_column_cuts_a_value_to_its_scale() {
         &["59.999000000|NULL|59.999000000|59.000000000"],
     );
 }
+
+/// Recorded on Snowflake 10.44 on 2026-12-25 (#300).
+#[test]
+fn a_column_of_a_values_list_is_as_wide_as_its_widest_cell() {
+    let s = session();
+    let run = |sql: &str| s.0.execute(&s.1, sql).unwrap();
+    for (cells, ty, texts) in [
+        (
+            "('2024-05-18 08:00:00'::timestamp_ntz(3)), (null)",
+            "TIMESTAMP_NTZ(3)",
+            ["2024-05-18 08:00:00.000", "NULL"],
+        ),
+        (
+            "(null), ('2024-05-18 08:00:00'::timestamp_ntz(3))",
+            "TIMESTAMP_NTZ(3)",
+            ["2024-05-18 08:00:00.000", "NULL"],
+        ),
+        (
+            "('2024-05-18 08:00:00'::timestamp_ntz(3)), ('2024-05-18 08:00:00'::timestamp_ntz(6))",
+            "TIMESTAMP_NTZ(6)",
+            ["2024-05-18 08:00:00.000", "2024-05-18 08:00:00.000"],
+        ),
+        (
+            "('2024-05-18 08:00:00'::timestamp_ntz(3)), ('2024-05-19'::date)",
+            "TIMESTAMP_NTZ(3)",
+            ["2024-05-18 08:00:00.000", "2024-05-19 00:00:00.000"],
+        ),
+        (
+            "('10:00'::time(3)), (null)",
+            "TIME(3)",
+            ["10:00:00", "NULL"],
+        ),
+        (
+            "('10:00'::time(3)), ('10:00'::time(5))",
+            "TIME(5)",
+            ["10:00:00", "10:00:00"],
+        ),
+        ("('ab'::varchar(5)), (null)", "VARCHAR(5)", ["NULL", "ab"]),
+        (
+            "('ab'::varchar(5)), ('abcdefg')",
+            "VARCHAR(7)",
+            ["ab", "abcdefg"],
+        ),
+        (
+            "('ab'::varchar(5)), ('abcdefg'::varchar(9))",
+            "VARCHAR(9)",
+            ["ab", "abcdefg"],
+        ),
+        ("(to_char(5)), ('x')", "VARCHAR(134217728)", ["5", "x"]),
+        (
+            "(to_timestamp(5)), (null)",
+            "TIMESTAMP_NTZ(0)",
+            ["1970-01-01 00:00:05.000", "NULL"],
+        ),
+    ] {
+        let sql = format!("select x from (values {cells}) v(x)");
+        assert_eq!(run(&sql).columns[0].ty.to_string(), ty, "{sql}");
+        check_rows(
+            &s,
+            &format!("select x::varchar from (values {cells}) v(x)"),
+            &texts,
+        );
+    }
+
+    run("create table v (n timestamp_ntz, l timestamp_ltz, s varchar)");
+    for insert in [
+        "(n) values ('2024-05-18 08:00:00.123456'::timestamp_ntz), (null)",
+        "(n) values ('2024-05-18 08:00:00.123456'::timestamp_ntz), ('2024-05-19')",
+        "(n) values (current_timestamp), (null)",
+        "(n) values (current_date), ('12/25/2026')",
+        "(s) values (current_date), ('12/25/2026')",
+        "(s) values (to_char(5)), ('x')",
+        "(s) values (5::varchar(3)), ('x')",
+        "(l) values (iff(true, '2026-07-01 22:00:00.123456'::timestamp_ltz, null)), (null)",
+        "(l, n) values ('2026-07-01'::timestamp_ltz(3), null), (null, '2026-07-01'::timestamp_ltz(3))",
+    ] {
+        run(&format!("insert into v {insert}"));
+    }
+    check_rows(
+        &s,
+        "select to_char(l, 'YYYY-MM-DD HH24:MI:SS.FF9 TZHTZM') from v where l is not null",
+        &[
+            "2026-07-01 00:00:00.000000000 -0700",
+            "2026-07-01 22:00:00.123456000 -0700",
+        ],
+    );
+}
+
+/// Recorded on Snowflake 10.44 on 2026-12-25 for a list with a `TIMESTAMP_LTZ`
+/// beside a `DATE`, and for `COALESCE` (#300).
+#[test]
+fn what_reads_a_column_of_a_values_list_has_its_type() {
+    let s = session();
+    let run = |sql: &str| s.0.execute(&s.1, sql).unwrap();
+    let ntz = "('2024-05-18 08:00'::timestamp_ntz(3), '2024-05-18 08:00'::timestamp_ntz(3)), (null, null)";
+    let varchar = "('ab'::varchar(5), 1), ('cd'::varchar(5), 2)";
+    let ltz = "('2024-05-18 08:00'::timestamp_ltz(6), 1), ('2024-05-18'::date, 2)";
+    for (expr, cells, ty) in [
+        ("x", "(current_timestamp, 1), (null, 2)", "TIMESTAMP_LTZ(9)"),
+        (
+            "x",
+            "(current_timestamp, 1), (current_date, 2)",
+            "TIMESTAMP_LTZ(9)",
+        ),
+        ("coalesce(x, y)", ntz, "TIMESTAMP_NTZ(3)"),
+        ("iff(true, x, y)", ntz, "TIMESTAMP_NTZ(3)"),
+        ("max(case when true then x end)", ntz, "TIMESTAMP_NTZ(3)"),
+        ("coalesce(x, 'abcdefghij')", varchar, "VARCHAR(10)"),
+        ("coalesce(x, x)", varchar, "VARCHAR(5)"),
+        ("x", ltz, "TIMESTAMP_LTZ(6)"),
+        ("coalesce(x, x)", ltz, "TIMESTAMP_LTZ(6)"),
+    ] {
+        let sql = format!("select {expr} from (values {cells}) v(x, y)");
+        assert_eq!(run(&sql).columns[0].ty.to_string(), ty, "{sql}");
+    }
+    for rows in [
+        "('2024-05-18 08:00'::timestamp_ltz(6)), ('2024-05-18'::date)",
+        "('2024-05-18'::date), ('2024-05-18 08:00'::timestamp_ltz(6))",
+    ] {
+        check_rows(
+            &s,
+            &format!("select x::varchar from (values {rows}) v(x)"),
+            &[
+                "2024-05-18 00:00:00.000 -0700",
+                "2024-05-18 08:00:00.000 -0700",
+            ],
+        );
+    }
+}
+
+/// Recorded on Snowflake 10.44 on 2026-12-25 (#443), but for the first cell,
+/// which Snowflake refuses (`002014`).
+#[test]
+fn a_cell_with_a_timestamp_ltz_beside_null_keeps_its_clock_and_digits() {
+    let s = session();
+    let run = |sql: &str| s.0.execute(&s.1, sql).unwrap();
+    run("create table v (n timestamp_ntz, l timestamp_ltz)");
+    let ltz = "'2026-07-01 22:00:00.123456'::timestamp_ltz";
+    for cell in [
+        format!("coalesce({ltz}, null)"),
+        format!("nvl(null, {ltz})"),
+        format!("iff(true, {ltz}, null)"),
+        format!("coalesce({ltz}, '2026-07-01'::timestamp_ltz)"),
+        format!("nullif({ltz}, current_timestamp)"),
+        format!("nvl(nullif('2026-07-01 22:00:00.123456'::timestamp_ntz, {ltz}), {ltz})"),
+    ] {
+        run(&format!("insert into v values ({cell}, {cell})"));
+        check_rows(
+            &s,
+            "select to_char(n, 'YYYY-MM-DD HH24:MI:SS.FF9'), to_char(l, 'YYYY-MM-DD HH24:MI:SS.FF9 TZHTZM') from v",
+            &["2026-07-01 22:00:00.123456000|2026-07-01 22:00:00.123456000 -0700"],
+        );
+        run("delete from v");
+    }
+}
+
+#[test]
+fn numbers_and_times_of_a_variant_follow_the_same_rules() {
+    let s = session();
+    let run = |sql: &str| s.0.execute(&s.1, sql).unwrap();
+    run("alter session set timezone = 'UTC'");
+    for (json, want) in [
+        ("5", "1970-01-01 00:00:05.000"),
+        ("5.5", "1970-01-01 00:00:05.500"),
+    ] {
+        for expr in [
+            format!("parse_json('{json}')::timestamp_ntz"),
+            format!("parse_json('{json}')::number(5,1)::timestamp_ntz"),
+        ] {
+            check_rows(&s, &format!("select ({expr})::varchar"), &[want]);
+        }
+    }
+    run("create table p (n timestamp_ntz(3), l timestamp_ltz(3), m time(3))");
+    let json = r#"parse_json('{"t":"2024-01-01 00:00:00.123956","m":"10:00:00.123956"}')"#;
+    run(&format!(
+        "insert into p select v:t::timestamp_ntz, v:t::timestamp_ltz, v:m::time from (select {json} v)"
+    ));
+    run(&format!(
+        "insert into p select v:t, v:t, v:m from (select {json} v)"
+    ));
+    check_rows(
+        &s,
+        "select to_char(n, 'SS.FF9'), to_char(l, 'SS.FF9'), to_char(m, 'SS.FF9'), count(*) \
+         from p group by 1, 2, 3",
+        &["00.123000000|00.123000000|00.123000000|2"],
+    );
+}
