@@ -25,8 +25,8 @@ How far each Snowflake command and function is supported is tracked in `registry
 | Session parameters | Set at login or by `ALTER SESSION`; only `TIMEZONE`, `WEEK_START`, `WEEK_OF_YEAR_POLICY`, `ERROR_ON_NONDETERMINISTIC_MERGE` and `ERROR_ON_NONDETERMINISTIC_UPDATE` have an effect | [parameters](internals/parameters.md) |
 | `UPDATE`, `DELETE`, `TRUNCATE TABLE` | Results, conversions and most errors match recordings; each statement writes the whole table again | [micro-partitions](internals/micro-partitions.md) |
 | `MERGE`, `UPDATE … FROM`, `DELETE … USING` | Results, clauses, `ALL BY NAME`, several sources and most errors match recordings; a window function in a `MERGE`'s values is refused | [merge](internals/merge.md) |
-| Sequences, `AUTOINCREMENT` / `IDENTITY` columns | `CREATE`/`ALTER`/`SHOW SEQUENCE`, `seq.NEXTVAL` in queries, `INSERT` and column defaults; identity columns in `INSERT`, `MERGE` and `COPY INTO`; values are distinct and, unlike Snowflake's, contiguous | [sequences](internals/sequences.md) |
-| `INFORMATION_SCHEMA` | `TABLES`, `COLUMNS`, `SCHEMATA`, `VIEWS`, `DATABASES`, `SEQUENCES`, `STAGES`, `FILE_FORMATS` and `FUNCTIONS` can be queried in every database; columns snowmock has no value for are NULL; nothing is recorded from Snowflake yet | [information-schema](internals/information-schema.md) |
+| Sequences, `AUTOINCREMENT` / `IDENTITY` columns | `CREATE`/`ALTER`/`SHOW SEQUENCE`, `seq.NEXTVAL` in queries, `INSERT` and column defaults; identity columns in `INSERT`, `MERGE` and `COPY INTO`; results and errors match recordings; values are distinct and, unlike Snowflake's, contiguous | [sequences](internals/sequences.md) |
+| `INFORMATION_SCHEMA` | `TABLES`, `COLUMNS`, `SCHEMATA`, `VIEWS`, `DATABASES`, `SEQUENCES`, `STAGES`, `FILE_FORMATS` and `FUNCTIONS` can be queried in every database; columns, types and values match recordings | [information-schema](internals/information-schema.md) |
 | Transactions | `BEGIN`, `COMMIT`, `ROLLBACK` and autocommit off work for one session; no isolation between sessions | [transactions](internals/transactions.md) |
 | Views, Time Travel | Not yet; Time Travel clauses and `SAMPLE` are rejected, not ignored | [micro-partitions](internals/micro-partitions.md) |
 
@@ -109,13 +109,11 @@ How far each Snowflake command and function is supported is tracked in `registry
 - Object types without their own model are stored as written, without validating their properties. `SHOW` for them returns generic columns, and their runtime actions do nothing: tasks don't run, alerts don't fire, stages hold no files.
 - Columns for features snowmock doesn't model have fixed values. A few match a recording (`SHOW SCHEMAS` `is_nested`, `DESCRIBE TABLE` `write default`); the rest are snowmock's choice. `SHOW TABLES` `bytes` is the size of snowmock's Parquet files.
 - Dropped objects are kept forever; there is no retention period.
-- Sequences hand out contiguous values (1, 2, 3, …). Snowflake promises only distinct values and skips some, so a test that relies on the exact ids can pass here and fail there. `ORDER`/`NOORDER` have no effect, `TABLE(GETNEXTVAL(seq))` and `DEFAULT` as an inserted value are not supported, a default's sequence is looked up at insert time in the table's schema, and a sequence in the condition of a `MERGE`'s `WHEN … AND` is refused ([sequences](internals/sequences.md)). `AUTOINCREMENT` / `IDENTITY` columns work the same way and have the same contiguous values; adding such a column to an existing table is not supported.
+- Sequences hand out contiguous values (1, 2, 3, …). Snowflake promises only distinct values and skips some, so a test that relies on the exact ids can pass here and fail there. `TABLE(GETNEXTVAL(seq))` is not supported, a sequence in the condition of a `MERGE`'s `WHEN … AND` is refused, and a default reads a sequence that was replaced, where Snowflake fails ([sequences](internals/sequences.md)). `AUTOINCREMENT` / `IDENTITY` columns have the same contiguous values.
 - `INFORMATION_SCHEMA` has nine views: `TABLES`, `COLUMNS`, `SCHEMATA`, `VIEWS`, `DATABASES`, `SEQUENCES`, `STAGES`, `FILE_FORMATS` and `FUNCTIONS`. Any other view of Snowflake's fails with `SNOWMOCK-0001`, and so do the schema's table functions ([information-schema](internals/information-schema.md)).
-  - The views don't list the views of `INFORMATION_SCHEMA` itself, and `COLUMNS` has no rows for the columns of views.
-  - `LAST_ALTERED`, `LAST_DDL`, `VIEW_DEFINITION`, `RETENTION_TIME`, `DATA_TYPE_ALIAS`, `CHARACTER_OCTET_LENGTH` and the clustering columns are always NULL. A tool that reads `LAST_ALTERED` for freshness gets NULL.
-  - `IS_SECURE` of a view or function is what its `CREATE` said; `ALTER … SET SECURE` has no effect yet (#436).
-  - `FILE_FORMATS` shows only the options a file format was given, not the defaults of the others, and `FUNCTIONS` has a function's name, argument types and owner but not its return type, language or body.
-  - Every object is shown whatever the role, a result has no size limit, and the column types (`NUMBER(38,0)`, `VARCHAR(16777216)`, `TIMESTAMP_LTZ(9)`) are not recorded.
+  - Of the schema's own views only these nine are listed, without a comment, and `COLUMNS` has no rows for the columns of views.
+  - `VIEW_DEFINITION` keeps a view's `COMMENT` clause and its first name, which Snowflake takes out or replaces.
+  - Every object is shown whatever the role, and a result has no size limit.
 
 ### Storage and execution
 

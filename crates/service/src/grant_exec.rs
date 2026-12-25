@@ -580,7 +580,7 @@ impl CatalogExec<'_> {
             }
             Within::Schema(name) => {
                 let (database, schema) = self.resolve_schema(name, action)?;
-                self.require_schema(&database, &schema)?;
+                self.require_stored_schema(&database, &schema)?;
                 Ok((database, Some(schema)))
             }
         }
@@ -698,7 +698,7 @@ impl CatalogExec<'_> {
             }
             GrantType::Schema => {
                 let (database, schema) = self.resolve_schema(name, &action)?;
-                self.require_schema(&database, &schema)?;
+                self.require_stored_schema(&database, &schema)?;
                 Ok(Resolved::object(grant::schema_key(&database, &schema)))
             }
             GrantType::Table => self.table_or_view("Table", name, &action),
@@ -860,7 +860,7 @@ impl CatalogExec<'_> {
         for kind in kinds {
             for o in self.store.objects(kind, None, None)? {
                 // A function's name in this column has its arguments and its
-                // return type, which snowmock does not keep.
+                // return type, which is not put there yet (#432).
                 if o.owner == role && o.key.signature.is_empty() {
                     owned.push((o.key, o.created_on));
                 }
@@ -2110,6 +2110,17 @@ mod tests {
         // ALL on the account is the recorded list.
         f.run("grant all on account to role r");
         assert_eq!(f.rows("show grants on account", ON).len(), 133);
+    }
+
+    #[test]
+    fn information_schema_takes_no_grants() {
+        let f = Fixture::new();
+        for sql in [
+            "grant usage on schema db.information_schema to role r",
+            "grant select on future tables in schema db.information_schema to role r",
+        ] {
+            assert_eq!(f.fails(sql).code, "002003", "{sql}");
+        }
     }
 
     #[test]
