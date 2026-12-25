@@ -165,6 +165,7 @@ fn statement_type_id(kind: StatementKind) -> u32 {
         StatementKind::Use => statement_type::USE,
         StatementKind::Show => statement_type::SHOW,
         StatementKind::Describe => statement_type::DESCRIBE,
+        StatementKind::Begin => statement_type::BEGIN,
         StatementKind::Commit => statement_type::COMMIT,
         StatementKind::Rollback => statement_type::ROLLBACK,
         StatementKind::SetVariable => statement_type::SET_VARIABLE,

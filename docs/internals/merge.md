@@ -45,7 +45,7 @@ A `MERGE` is copy-on-write like [`UPDATE` and `DELETE`](micro-partitions.md#upda
 ## Differences
 
 - A `MERGE` writes every row of the table into new partitions, also the rows it doesn't change, and holds the joined rows in memory. Snowflake replaces only the partitions that hold changed rows.
-- No transactions: a `MERGE` is its own version, and a `ROLLBACK` doesn't bring back what it changed.
+- A `MERGE` is its own version, written immediately, also inside a transaction; a `ROLLBACK` takes its change back out ([transactions](transactions.md)).
 - A concurrent statement makes a `MERGE` start again, so its expressions can be evaluated more than once; Snowflake locks the table instead.
 - With `ERROR_ON_NONDETERMINISTIC_MERGE = FALSE` snowmock uses the first joined row that a clause takes. Snowflake doesn't define which one it uses, so the result can differ.
 - Refused with `SNOWMOCK-0001`, where Snowflake has an answer:
