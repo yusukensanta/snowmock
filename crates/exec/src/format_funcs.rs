@@ -1,0 +1,960 @@
+//! `TO_CHAR`, `TO_DATE`, `TO_TIME`, `TO_TIMESTAMP` and their variants.
+//!
+//! The engine has functions with some of these names that read `strftime`
+//! patterns. [`Planner`] replaces each call once its arguments have types:
+//!
+//! - With one argument it is the cast to the function's type, so that both
+//!   convert alike.
+//! - With a format string, [`Write`] writes a date, time or timestamp and
+//!   [`Read`] reads a string ([`crate::formats`]).
+//! - A number is a time since 1970 ([`Epoch`]).
+//!
+//! What each form takes and how it fails was recorded on Snowflake 10.44 on
+//! 2026-12-25 (#355).
+
+use std::sync::Arc;
+
+use arrow::array::timezone::Tz;
+use arrow::array::{
+    Array, ArrayRef, AsArray, Date32Array, Decimal128Array, StringArray, Time64NanosecondArray,
+    TimestampNanosecondArray,
+};
+use arrow::compute::cast;
+use arrow::datatypes::{
+    DataType, Date32Type, Decimal128Type, Field, FieldRef, Int16Type, Time64NanosecondType,
+    TimeUnit, TimestampNanosecondType,
+};
+use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
+use datafusion::common::{DFSchema, ScalarValue, internal_err};
+use datafusion::error::{DataFusionError, Result};
+use datafusion::logical_expr::expr::{Cast, TryCast};
+use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawScalarExpr};
+use datafusion::logical_expr::{
+    ColumnarValue, Expr, ExprSchemable, LogicalPlan, ReturnFieldArgs, ScalarFunctionArgs,
+    ScalarUDF, ScalarUDFImpl, Signature, TypeSignature, Volatility, lit,
+};
+use snowmock_core::{SfError, SfType};
+
+use crate::date_trunc::local;
+use crate::formats::{Format, Written};
+use crate::now;
+use crate::week::{arity_error, sf};
+use crate::widths::{self, Width};
+use crate::{detect, ltz, outer_refs, sized, timestamp_tz};
+
+const DAY: i128 = 86_400_000_000_000;
+const MINUTE: i128 = 60_000_000_000;
+
+/// The names here that write text.
+const WRITERS: [&str; 2] = ["to_char", "to_varchar"];
+
+/// What a function converts to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Target {
+    Date,
+    Time,
+    Ntz,
+    Ltz,
+    Tz,
+}
+
+/// The functions that read a value, and whether they give NULL for a text that
+/// is none.
+const READERS: [(&str, Target, bool); 14] = [
+    ("to_date", Target::Date, false),
+    ("date", Target::Date, false),
+    ("to_time", Target::Time, false),
+    ("time", Target::Time, false),
+    ("to_timestamp", Target::Ntz, false),
+    ("to_timestamp_ntz", Target::Ntz, false),
+    ("to_timestamp_ltz", Target::Ltz, false),
+    ("to_timestamp_tz", Target::Tz, false),
+    ("try_to_date", Target::Date, true),
+    ("try_to_time", Target::Time, true),
+    ("try_to_timestamp", Target::Ntz, true),
+    ("try_to_timestamp_ntz", Target::Ntz, true),
+    ("try_to_timestamp_ltz", Target::Ltz, true),
+    ("try_to_timestamp_tz", Target::Tz, true),
+];
+
+impl Target {
+    /// The function that Snowflake's messages name, whichever was called.
+    const fn function(self) -> &'static str {
+        match self {
+            Self::Date => "TO_DATE",
+            Self::Time => "TO_TIME",
+            Self::Ntz => "TO_TIMESTAMP_NTZ",
+            Self::Ltz => "TO_TIMESTAMP_LTZ",
+            Self::Tz => "TO_TIMESTAMP_TZ",
+        }
+    }
+
+    fn data_type(self) -> DataType {
+        let timestamp = |zone| DataType::Timestamp(TimeUnit::Nanosecond, zone);
+        match self {
+            Self::Date => DataType::Date32,
+            Self::Time => DataType::Time64(TimeUnit::Nanosecond),
+            Self::Ntz => timestamp(None),
+            Self::Ltz => timestamp(Some(Arc::from("UTC"))),
+            Self::Tz => timestamp_tz::struct_type(),
+        }
+    }
+
+    /// `value`, of this type, to get this scale from [`with_scales`].
+    fn scaled(self, value: Expr, scale: u8) -> Expr {
+        let width = match self {
+            // Neither has a scale to give.
+            Self::Date | Self::Tz => return value,
+            Self::Time => Width::Time(scale),
+            Self::Ntz => Width::Ntz(scale),
+            Self::Ltz => Width::Ltz(scale),
+        };
+        unscaled(value, width)
+    }
+
+    /// The type as Snowflake writes it.
+    fn type_name(self, scale: u8) -> String {
+        match self {
+            Self::Date => "DATE".into(),
+            Self::Time => format!("TIME({scale})"),
+            Self::Ntz => format!("TIMESTAMP_NTZ({scale})"),
+            Self::Ltz => format!("TIMESTAMP_LTZ({scale})"),
+            Self::Tz => format!("TIMESTAMP_TZ({scale})"),
+        }
+    }
+
+    /// The error for a text that doesn't have the format.
+    fn unreadable(self, text: &str, format: &str) -> SfError {
+        let (code, what) = match self {
+            Self::Date => ("100097", "date"),
+            Self::Time => ("100136", "time"),
+            _ => ("100096", "timestamp"),
+        };
+        SfError::new(
+            code,
+            "22007",
+            format!("Can't parse '{text}' as {what} with format '{format}'"),
+        )
+    }
+}
+
+/// The functions to register in every engine session. The planner replaces
+/// every call.
+pub(crate) fn functions() -> impl Iterator<Item = ScalarUDF> {
+    let readers = READERS.iter().map(|(name, ..)| *name);
+    WRITERS.into_iter().chain(readers).map(|name| {
+        ScalarUDF::from(Planned {
+            name,
+            signature: Signature::one_of(
+                vec![TypeSignature::Nullary, TypeSignature::VariadicAny],
+                Volatility::Immutable,
+            ),
+        })
+    })
+}
+
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct Planned {
+    name: &'static str,
+    signature: Signature,
+}
+
+impl ScalarUDFImpl for Planned {
+    fn name(&self) -> &'static str {
+        self.name
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        internal_err!("{} is planned as another function", self.name)
+    }
+
+    fn invoke_with_args(&self, _args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        internal_err!("{} is planned as another function", self.name)
+    }
+}
+
+/// The width that a result gets, as a part of a function's identity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Scale(Width);
+
+impl std::hash::Hash for Scale {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        format!("{:?}", self.0).hash(state);
+    }
+}
+
+/// A value whose scale isn't in its field yet. While the engine plans a
+/// `VALUES` list, all rows of a column must have the same field metadata, so
+/// that a scale there would refuse a `NULL` or a string in another row (#300).
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct Unscaled {
+    width: Scale,
+    signature: Signature,
+}
+
+const UNSCALED: &str = "snowmock_unscaled";
+
+/// `value`, to get this width from [`with_scales`].
+fn unscaled(value: Expr, width: Width) -> Expr {
+    let function = ScalarUDF::from(Unscaled {
+        width: Scale(width),
+        signature: Signature::any(1, Volatility::Immutable),
+    });
+    function.call(vec![value])
+}
+
+/// [`widths::tag`] for a conditional, called while the engine still plans the
+/// statement: a `TIMESTAMP_NTZ`, also one beside a `TIMESTAMP_LTZ`, gets its
+/// scale from [`with_scales`], for the reason given at [`Unscaled`].
+pub(crate) fn tag(udf: &Arc<ScalarUDF>, expr: Expr, width: Option<Width>) -> Expr {
+    match width {
+        Some(width @ (Width::Ntz(_) | Width::Mixed(_))) => unscaled(expr, width),
+        width => widths::tag(udf, expr, width),
+    }
+}
+
+impl ScalarUDFImpl for Unscaled {
+    fn name(&self) -> &'static str {
+        UNSCALED
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        internal_err!("return_field_from_args is used instead")
+    }
+
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
+        let Some(input) = args.arg_fields.first() else {
+            return internal_err!("{UNSCALED} takes one argument");
+        };
+        let field = Field::new(UNSCALED, input.data_type().clone(), input.is_nullable());
+        Ok(Arc::new(field))
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let Some(value) = args.args.into_iter().next() else {
+            return internal_err!("{UNSCALED} takes one argument");
+        };
+        Ok(value)
+    }
+}
+
+/// The scale of `expr`, if it waits for one.
+pub(crate) fn waiting(expr: &Expr) -> Option<Width> {
+    let Expr::ScalarFunction(call) = expr else {
+        return None;
+    };
+    let unscaled = call.func.inner().downcast_ref::<Unscaled>()?;
+    Some(unscaled.width.0)
+}
+
+/// `plan` with the scales of these functions' results in their fields, but in
+/// `VALUES` lists.
+pub(crate) fn with_scales(plan: LogicalPlan) -> Result<LogicalPlan> {
+    let tag = Arc::new(widths::tag_function());
+    rewrite(
+        plan,
+        true,
+        |e| waiting(e).is_some(),
+        |e, _| match (waiting(&e), e) {
+            (Some(width), Expr::ScalarFunction(mut call)) => {
+                let value = call.args.remove(0);
+                Ok(Transformed::yes(widths::tag(&tag, value, Some(width))))
+            }
+            (_, e) => Ok(Transformed::no(e)),
+        },
+    )
+}
+
+/// `plan` with the number of digits that `FF` writes in each `TO_CHAR`. While
+/// a query runs, the result of a `UNION` has the scale of one branch, so this
+/// comes after [`crate::plan_widths::widest`], and after [`ltz::rewrite`],
+/// which makes a `UNION` with a `TIMESTAMP_LTZ` one.
+pub(crate) fn with_fractions(plan: LogicalPlan) -> Result<LogicalPlan> {
+    let open = |e: &Expr| {
+        let Expr::ScalarFunction(call) = e else {
+            return None;
+        };
+        let write = call.func.inner().downcast_ref::<Write>()?;
+        write.scale.is_none().then(|| write.time_zone.clone())
+    };
+    rewrite(
+        plan,
+        // Otherwise the scales of set operations would be worked out again.
+        false,
+        |e| open(e).is_some(),
+        |e, schema| match (open(&e), e) {
+            (Some(time_zone), Expr::ScalarFunction(mut call)) => {
+                let (_, field) = call.args[0].to_field(schema)?;
+                call.func = Arc::new(Write::function(time_zone, Some(scale_of(&field))));
+                Ok(Transformed::yes(Expr::ScalarFunction(call)))
+            }
+            (_, e) => Ok(Transformed::no(e)),
+        },
+    )
+}
+
+/// `plan` with `change` made to its expressions, outside `VALUES` lists, if
+/// `concerns` is true for one of them. With `types_change` the nodes above get
+/// the new types.
+fn rewrite(
+    plan: LogicalPlan,
+    types_change: bool,
+    concerns: impl Fn(&Expr) -> bool,
+    change: impl Fn(Expr, &DFSchema) -> Result<Transformed<Expr>>,
+) -> Result<LogicalPlan> {
+    let mut any = false;
+    plan.apply_with_subqueries(|node| {
+        node.apply_expressions(|e| {
+            any |= e.exists(|e| Ok(concerns(e)))?;
+            Ok(TreeNodeRecursion::Continue)
+        })
+    })?;
+    if !any {
+        return Ok(plan);
+    }
+    // `GROUPING` finds its keys by their expressions.
+    let Some(marked) = ltz::keys_as_positions(plan.clone())? else {
+        return Ok(plan);
+    };
+    let changed = outer_refs::transform_up(marked, |node| {
+        if matches!(node, LogicalPlan::Values(_)) {
+            return Ok(Transformed::no(node));
+        }
+        let schema = ltz::input_schema(&node)?;
+        let node = ltz::map_named(node, |e| e.transform_up(|e| change(e, &schema)))?;
+        if types_change {
+            node.map_data(LogicalPlan::recompute_schema)
+        } else {
+            Ok(node)
+        }
+    })?;
+    changed
+        .data
+        .transform_up_with_subqueries(ltz::positions_as_keys)
+        .map(|t| t.data)
+}
+
+/// Replaces the calls of these functions.
+#[derive(Debug)]
+pub(crate) struct Planner {
+    time_zone: String,
+}
+
+impl Planner {
+    pub(crate) fn new(time_zone: &str) -> Self {
+        Self {
+            time_zone: time_zone.to_string(),
+        }
+    }
+
+    /// `TO_CHAR` and `TO_VARCHAR`.
+    fn write(&self, name: &str, args: Vec<Expr>, schema: &DFSchema) -> Result<Expr> {
+        let name = name.to_ascii_uppercase();
+        let got = args.len();
+        let mut args = args.into_iter();
+        let Some(value) = args.next() else {
+            return Err(arity_error(&name, 1, 0));
+        };
+        let Some(format) = args.next() else {
+            let length = i64::from(snowmock_sql::CAST_VARCHAR_LENGTH);
+            return Ok(sized::varchar_cast().call(vec![value, lit(length), lit(false)]));
+        };
+        let ty = value.get_type(schema)?;
+        let takes_format = ty.is_temporal()
+            || ty.is_numeric()
+            || ty.is_null()
+            || timestamp_tz::is_timestamp_tz(&ty);
+        if got > 2 || !takes_format {
+            return Err(arity_error(&name, if takes_format { 2 } else { 1 }, got));
+        }
+        // Snowflake names `TO_CHAR` for both.
+        let format = format_argument("TO_CHAR", format, schema)?;
+        if ty.is_numeric() {
+            return Err(sf(SfError::not_supported(
+                "TO_CHAR of a number with a format",
+            )));
+        }
+        if ty.is_null() {
+            return Ok(null(DataType::Utf8));
+        }
+        if let Some(format) = crate::arith::string_literal(&format) {
+            writable(format)?;
+        }
+        let write = Write::function(self.time_zone.clone(), None);
+        Ok(write.call(vec![value, format]))
+    }
+
+    /// The functions that read a value.
+    fn read(
+        &self,
+        name: &str,
+        (target, try_): (Target, bool),
+        args: Vec<Expr>,
+        schema: &DFSchema,
+    ) -> Result<Expr> {
+        let name = name.to_ascii_uppercase();
+        let got = args.len();
+        let mut args = args.into_iter();
+        let Some(value) = args.next() else {
+            return Err(arity_error(&name, 1, 0));
+        };
+        let ty = value.get_type(schema)?;
+        let timestamps = matches!(target, Target::Ntz | Target::Ltz | Target::Tz);
+        let whole = ty.is_integer() || matches!(ty, DataType::Decimal128(..));
+        let second = args.next();
+        let takes_second = ty.is_string() || ty.is_null() || (whole && timestamps);
+        if got > 2 || (second.is_some() && !takes_second) {
+            return Err(arity_error(&name, if takes_second { 2 } else { 1 }, got));
+        }
+        let fits = match target {
+            _ if ty.is_string() || ty.is_null() || ty.is_nested() => true,
+            Target::Date => matches!(ty, DataType::Date32 | DataType::Timestamp(..)),
+            Target::Time => matches!(ty, DataType::Time64(_) | DataType::Timestamp(..)),
+            _ => whole || matches!(ty, DataType::Date32 | DataType::Timestamp(..)),
+        };
+        if !fits {
+            let message = format!(
+                "SQL compilation error:\ninvalid type [{name}({value})] for parameter '{}'",
+                target.function()
+            );
+            return Err(sf(SfError::new("001007", "22023", message)));
+        }
+        // Only a `DATE` can be tried as its own type.
+        let itself = target == Target::Date && ty == DataType::Date32;
+        if try_ && !(ty.is_string() || ty.is_null() || whole || itself) {
+            return Err(untried(&value, schema, &target.type_name(9)));
+        }
+        if whole {
+            return epoch(target, try_, value, second.as_ref(), schema);
+        }
+        let Some(format) = second else {
+            return convert(target, try_, value, &ty, &self.time_zone);
+        };
+        let format = format_argument(target.function(), format, schema)?;
+        let value = if ty.is_null() {
+            null(DataType::Utf8)
+        } else {
+            value
+        };
+        let read = ScalarUDF::from(Read {
+            target,
+            try_,
+            time_zone: self.time_zone.clone(),
+            signature: Signature::any(2, Volatility::Immutable),
+        });
+        Ok(target.scaled(read.call(vec![value, format]), 9))
+    }
+}
+
+impl ExprPlanner for Planner {
+    fn plan_scalar(
+        &self,
+        expr: RawScalarExpr,
+        schema: &DFSchema,
+    ) -> Result<PlannerResult<RawScalarExpr>> {
+        let name = expr.func.name().to_string();
+        let planned = if WRITERS.contains(&name.as_str()) {
+            self.write(&name, expr.args, schema)?
+        } else if let Some((_, target, try_)) = READERS.iter().find(|f| f.0 == name) {
+            self.read(&name, (*target, *try_), expr.args, schema)?
+        } else {
+            return Ok(PlannerResult::Original(expr));
+        };
+        Ok(PlannerResult::Planned(planned))
+    }
+}
+
+fn null(ty: DataType) -> Expr {
+    Expr::Cast(Cast::new(Box::new(lit(ScalarValue::Null)), ty))
+}
+
+/// The format argument of `function`, which must be a string.
+fn format_argument(function: &str, format: Expr, schema: &DFSchema) -> Result<Expr> {
+    if format.get_type(schema)?.is_string() {
+        return Ok(format);
+    }
+    let message = format!(
+        "SQL compilation error:\nFormat argument for function '{function}' needs to be a string"
+    );
+    Err(sf(SfError::new("001026", "42601", message)))
+}
+
+/// Fails for a format that Snowflake writes in a way that isn't understood: it
+/// turns `%Y` into `%-y`, and `%Y-%m` into `%-y-03` (recorded).
+fn writable(format: &str) -> Result<()> {
+    if format.contains('%') {
+        let what = format!("'%' in the date format '{format}'");
+        return Err(sf(SfError::not_supported(what)));
+    }
+    Ok(())
+}
+
+/// The cast that a call with one argument is.
+fn convert(
+    target: Target,
+    try_: bool,
+    value: Expr,
+    from: &DataType,
+    time_zone: &str,
+) -> Result<Expr> {
+    if timestamp_tz::is_timestamp_tz(from) && target != Target::Tz {
+        let what = format!("{} over TIMESTAMP_TZ", target.function());
+        return Err(sf(SfError::not_supported(what)));
+    }
+    let to = |value: Expr| {
+        let (value, ty) = (Box::new(value), target.data_type());
+        if try_ {
+            Expr::TryCast(TryCast::new(value, ty))
+        } else {
+            Expr::Cast(Cast::new(value, ty))
+        }
+    };
+    let value = match target {
+        Target::Date | Target::Time | Target::Ntz => to(value),
+        Target::Ltz => ltz::to_ltz(try_, time_zone).call(vec![value]),
+        Target::Tz => timestamp_tz::function().call(vec![value, lit(9_i64), lit(try_)]),
+    };
+    Ok(target.scaled(value, 9))
+}
+
+/// The error for a `TRY_` function over a value that isn't text.
+fn untried(value: &Expr, schema: &DFSchema, to: &str) -> DataFusionError {
+    let message = crate::iff::type_name(value, schema).map(|from| {
+        format!(
+            "SQL compilation error:\nFunction TRY_CAST cannot be used with arguments of types \
+             {from} and {to}"
+        )
+    });
+    message.map_or_else(
+        |e| e,
+        |message| sf(SfError::new("001065", "22023", message)),
+    )
+}
+
+/// A number as seconds since 1970, or as the parts of a second that `scale`
+/// says: 3 for milliseconds.
+fn epoch(
+    target: Target,
+    try_: bool,
+    value: Expr,
+    scale: Option<&Expr>,
+    schema: &DFSchema,
+) -> Result<Expr> {
+    let function = target.function();
+    let places = match value.get_type(schema)? {
+        DataType::Decimal128(_, s) => u8::try_from(s).unwrap_or(0),
+        _ => 0,
+    };
+    let compile = |code: &str, message: String| {
+        sf(SfError::new(
+            code,
+            "22023",
+            format!("SQL compilation error:\n{message}"),
+        ))
+    };
+    let unit = match scale {
+        None => 0,
+        Some(Expr::Literal(scale, _)) => {
+            let whole = match scale {
+                ScalarValue::Decimal128(Some(n), _, 0) => Some(*n),
+                scale if scale.data_type().is_integer() => scale.to_string().parse::<i128>().ok(),
+                _ => None,
+            };
+            let Some(whole) = whole else {
+                let message = format!(
+                    "argument 2 to function {function} needs to be an integer, found: '{scale}'"
+                );
+                return Err(compile("001016", message));
+            };
+            match u8::try_from(whole) {
+                Ok(unit) if unit <= 9 => unit,
+                _ => {
+                    let message =
+                        format!("Invalid value [{whole}] for function '{function}' at position 2");
+                    return Err(compile("001040", message));
+                }
+            }
+        }
+        Some(other) => {
+            let message =
+                format!("argument 2 to function {function} needs to be constant, found '{other}'");
+            return Err(compile("001015", message));
+        }
+    };
+    // Digits after the ninth are cut off (recorded).
+    let result = if scale.is_some() { unit } else { places.min(9) };
+    if try_ {
+        return Err(untried(&value, schema, &target.type_name(result)));
+    }
+    if target == Target::Tz {
+        return Err(sf(SfError::not_supported(format!(
+            "{function} of a number"
+        ))));
+    }
+    if scale.is_some() && places > 0 {
+        let what = format!("{function} of a number with decimal places and a scale");
+        return Err(sf(SfError::not_supported(what)));
+    }
+    let epoch = ScalarUDF::from(Epoch {
+        target,
+        unit,
+        signature: Signature::any(1, Volatility::Immutable),
+    });
+    Ok(target.scaled(epoch.call(vec![value]), result))
+}
+
+/// Each argument as an array of the rows, and whether all are constants.
+fn arrays(args: &ScalarFunctionArgs) -> Result<(Vec<ArrayRef>, bool)> {
+    let constant = args
+        .args
+        .iter()
+        .all(|a| matches!(a, ColumnarValue::Scalar(_)));
+    let rows = if constant { 1 } else { args.number_rows };
+    let arrays = args.args.iter().map(|a| a.to_array(rows));
+    Ok((arrays.collect::<Result<_>>()?, constant))
+}
+
+fn result(array: &ArrayRef, constant: bool) -> Result<ColumnarValue> {
+    Ok(if constant {
+        ColumnarValue::Scalar(ScalarValue::try_from_array(array, 0)?)
+    } else {
+        ColumnarValue::Array(Arc::clone(array))
+    })
+}
+
+/// The last format read, as a column usually has one.
+struct Formats(Option<(String, Format)>);
+
+impl Formats {
+    fn get(&mut self, format: &str) -> &Format {
+        let known = self.0.take().filter(|(known, _)| known == format);
+        let entry = known.unwrap_or_else(|| (format.to_string(), Format::new(format)));
+        &self.0.insert(entry).1
+    }
+}
+
+/// `TO_CHAR(<date, time or timestamp>, <format>)`.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct Write {
+    time_zone: String,
+    /// The value's scale, once [`with_fractions`] knows it.
+    scale: Option<u8>,
+    signature: Signature,
+}
+
+impl Write {
+    fn function(time_zone: String, scale: Option<u8>) -> ScalarUDF {
+        ScalarUDF::from(Self {
+            time_zone,
+            scale,
+            signature: Signature::any(2, Volatility::Immutable),
+        })
+    }
+}
+
+/// How many digits the fraction of a value in `field` has.
+fn scale_of(field: &Field) -> u8 {
+    let ty = if timestamp_tz::is_timestamp_tz(field.data_type()) {
+        Ok(SfType::TimestampTz { scale: 9 })
+    } else {
+        crate::sf_type_of(field.data_type())
+    };
+    match ty.map(|ty| now::with_scale(ty, field)) {
+        Ok(
+            SfType::Time { scale }
+            | SfType::TimestampNtz { scale }
+            | SfType::TimestampLtz { scale }
+            | SfType::TimestampTz { scale },
+        ) => scale,
+        _ => 0,
+    }
+}
+
+/// `nanos` since 1970 on a clock that is `offset` minutes ahead of UTC.
+fn on_clock(nanos: i128, offset: i32, scale: u8) -> Written {
+    Written {
+        days: i64::try_from(nanos.div_euclid(DAY)).unwrap_or(0),
+        nanos: i64::try_from(nanos.rem_euclid(DAY)).unwrap_or(0),
+        offset,
+        scale,
+    }
+}
+
+/// The values of `array` to write, with wall clocks in `tz`.
+fn written(array: &ArrayRef, tz: Tz, scale: u8) -> Result<Vec<Option<Written>>> {
+    let zoned = |instant: i64| {
+        let wall = local(instant, Some(&tz))?;
+        let offset = i32::try_from((wall - i128::from(instant)) / MINUTE).ok()?;
+        Some(on_clock(wall, offset, scale))
+    };
+    if timestamp_tz::is_timestamp_tz(array.data_type()) {
+        let parts = array.as_struct();
+        let instants = parts.column(0).as_primitive::<TimestampNanosecondType>();
+        let offsets = parts.column(1).as_primitive::<Int16Type>();
+        return Ok((0..array.len())
+            .map(|i| {
+                array.is_valid(i).then(|| {
+                    let offset = i32::from(offsets.value(i));
+                    let wall = i128::from(instants.value(i)) + i128::from(offset) * MINUTE;
+                    on_clock(wall, offset, scale)
+                })
+            })
+            .collect());
+    }
+    Ok(match array.data_type() {
+        DataType::Date32 => array
+            .as_primitive::<Date32Type>()
+            .iter()
+            .map(|v| v.map(|days| on_clock(i128::from(days) * DAY, 0, scale)))
+            .collect(),
+        DataType::Time64(_) => cast(array, &DataType::Time64(TimeUnit::Nanosecond))?
+            .as_primitive::<Time64NanosecondType>()
+            .iter()
+            .map(|v| v.map(|nanos| on_clock(nanos.into(), 0, scale)))
+            .collect(),
+        DataType::Timestamp(_, zone) => {
+            let ns = DataType::Timestamp(TimeUnit::Nanosecond, zone.clone());
+            cast(array, &ns)?
+                .as_primitive::<TimestampNanosecondType>()
+                .iter()
+                .map(|v| match zone {
+                    Some(_) => v.map(|instant| zoned(instant).ok_or(())).transpose(),
+                    None => Ok(v.map(|nanos| on_clock(nanos.into(), 0, scale))),
+                })
+                .collect::<Result<_, ()>>()
+                .or_else(|()| internal_err!("no wall clock for a timestamp"))?
+        }
+        other => return internal_err!("TO_CHAR of {other} with a format"),
+    })
+}
+
+impl ScalarUDFImpl for Write {
+    fn name(&self) -> &'static str {
+        "to_char"
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        internal_err!("return_field_from_args is used instead")
+    }
+
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
+        let nullable = args.arg_fields.iter().any(|f| f.is_nullable());
+        Ok(Arc::new(Field::new(self.name(), DataType::Utf8, nullable)))
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let field = args.arg_fields.first();
+        let scale = self.scale.or_else(|| field.map(|field| scale_of(field)));
+        let scale = scale.unwrap_or(0);
+        let (arrays, constant) = arrays(&args)?;
+        let [values, texts] = arrays.as_slice() else {
+            return internal_err!("TO_CHAR takes a value and a format here");
+        };
+        let texts = cast(texts, &DataType::Utf8)?;
+        let mut formats = Formats(None);
+        let out = written(values, ltz::zone(&self.time_zone)?, scale)?
+            .iter()
+            .zip(texts.as_string::<i32>())
+            .map(|(value, format)| {
+                let (Some(value), Some(format)) = (value, format) else {
+                    return Ok(None);
+                };
+                writable(format)?;
+                Ok(Some(formats.get(format).write(value)))
+            })
+            .collect::<Result<StringArray>>()?;
+        result(&(Arc::new(out) as ArrayRef), constant)
+    }
+}
+
+/// `TO_DATE(<text>, <format>)` and the like.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct Read {
+    target: Target,
+    try_: bool,
+    time_zone: String,
+    signature: Signature,
+}
+
+/// What a text names: the wall clock in nanoseconds since 1970, and the minutes
+/// east of UTC if it names an offset.
+type Moment = (i128, Option<i32>);
+
+impl Read {
+    fn moment(&self, text: &str, format: &str, formats: &mut Formats) -> Option<Moment> {
+        // Detection, as without a format.
+        if format.eq_ignore_ascii_case("auto") {
+            return match self.target {
+                Target::Date => detect::date(text).map(|days| (i128::from(days) * DAY, None)),
+                Target::Time => detect::time(text).map(|nanos| (nanos.into(), None)),
+                _ => detect::timestamp(text),
+            };
+        }
+        let moment = formats.get(format).parse(text)?;
+        let wall = i128::from(moment.days) * DAY + i128::from(moment.nanos);
+        Some((wall, moment.offset))
+    }
+
+    fn array(&self, moments: &[Option<Moment>]) -> Result<ArrayRef> {
+        let tz = ltz::zone(&self.time_zone)?;
+        let far = || sf(SfError::not_supported("a timestamp this far from 1970"));
+        let mut offsets = Vec::with_capacity(moments.len());
+        let mut nanos = Vec::with_capacity(moments.len());
+        for moment in moments {
+            let Some((wall, offset)) = moment else {
+                nanos.push(None);
+                offsets.push(None);
+                continue;
+            };
+            // Without an offset, a `TIMESTAMP_TZ` is in UTC here (#221).
+            let minutes = offset.unwrap_or(0);
+            let value = match (self.target, offset) {
+                (Target::Date, _) => i64::try_from(wall.div_euclid(DAY)).ok(),
+                (Target::Time, _) => i64::try_from(wall.rem_euclid(DAY)).ok(),
+                (Target::Ltz, None) => ltz::from_wall(*wall, tz, true),
+                (Target::Ntz, _) => i64::try_from(*wall).ok(),
+                _ => i64::try_from(wall - i128::from(minutes) * MINUTE).ok(),
+            };
+            match value {
+                None if !self.try_ => return Err(far()),
+                value => nanos.push(value),
+            }
+            offsets.push(i16::try_from(minutes).ok());
+        }
+        Ok(match self.target {
+            Target::Date => Arc::new(
+                nanos
+                    .into_iter()
+                    .map(|days| days.and_then(|days| i32::try_from(days).ok()))
+                    .collect::<Date32Array>(),
+            ),
+            Target::Time => Arc::new(Time64NanosecondArray::from(nanos)),
+            Target::Ntz => Arc::new(TimestampNanosecondArray::from(nanos)),
+            Target::Ltz => Arc::new(TimestampNanosecondArray::from(nanos).with_timezone("UTC")),
+            Target::Tz => timestamp_tz::column(nanos, offsets)?,
+        })
+    }
+}
+
+impl ScalarUDFImpl for Read {
+    fn name(&self) -> &'static str {
+        if self.try_ {
+            "snowmock_try_read_format"
+        } else {
+            "snowmock_read_format"
+        }
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        internal_err!("return_field_from_args is used instead")
+    }
+
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
+        let nullable = self.try_ || args.arg_fields.iter().any(|f| f.is_nullable());
+        let field = Field::new(self.name(), self.target.data_type(), nullable);
+        Ok(Arc::new(field))
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let (arrays, constant) = arrays(&args)?;
+        let [texts, patterns] = arrays.as_slice() else {
+            return internal_err!("{} takes a text and a format", self.name());
+        };
+        let texts = cast(texts, &DataType::Utf8)?;
+        let patterns = cast(patterns, &DataType::Utf8)?;
+        let mut formats = Formats(None);
+        let moments = texts
+            .as_string::<i32>()
+            .iter()
+            .zip(patterns.as_string::<i32>())
+            .map(|(text, format)| {
+                let (Some(text), Some(format)) = (text, format) else {
+                    return Ok(None);
+                };
+                match self.moment(text, format, &mut formats) {
+                    None if !self.try_ => Err(sf(self.target.unreadable(text, format))),
+                    moment => Ok(moment),
+                }
+            })
+            .collect::<Result<Vec<_>>>()?;
+        result(&self.array(&moments)?, constant)
+    }
+}
+
+/// `TO_TIMESTAMP(<number>)`, in units of `10^-unit` seconds.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct Epoch {
+    target: Target,
+    unit: u8,
+    signature: Signature,
+}
+
+impl ScalarUDFImpl for Epoch {
+    fn name(&self) -> &'static str {
+        "snowmock_epoch"
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        internal_err!("return_field_from_args is used instead")
+    }
+
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
+        let nullable = args.arg_fields.iter().any(|f| f.is_nullable());
+        let field = Field::new(self.name(), self.target.data_type(), nullable);
+        Ok(Arc::new(field))
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let (arrays, constant) = arrays(&args)?;
+        let [numbers] = arrays.as_slice() else {
+            return internal_err!("{} takes a number", self.name());
+        };
+        let numbers: Decimal128Array = match numbers.data_type() {
+            DataType::Decimal128(..) => numbers.as_primitive::<Decimal128Type>().clone(),
+            _ => cast(numbers, &DataType::Decimal128(38, 0))?
+                .as_primitive::<Decimal128Type>()
+                .clone(),
+        };
+        let places = u32::try_from(numbers.scale()).unwrap_or(0) + u32::from(self.unit);
+        let factor = 10_i128.pow(9_u32.saturating_sub(places));
+        let excess = 10_i128.pow(places.saturating_sub(9));
+        let out = numbers
+            .iter()
+            .map(|n| {
+                n.map(|n| {
+                    (n / excess)
+                        .checked_mul(factor)
+                        .and_then(|nanos| i64::try_from(nanos).ok())
+                        .ok_or_else(|| sf(SfError::not_supported("a timestamp this far from 1970")))
+                })
+                .transpose()
+            })
+            .collect::<Result<TimestampNanosecondArray>>()?;
+        let out = if self.target == Target::Ltz {
+            out.with_timezone("UTC")
+        } else {
+            out
+        };
+        result(&(Arc::new(out) as ArrayRef), constant)
+    }
+}

@@ -11,14 +11,19 @@
 #[allow(clippy::unwrap_used)]
 mod as_text_tests;
 mod catalog_exec;
+mod constraints;
 mod data_exec;
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod detect_tests;
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod format_tests;
 mod gate;
 mod grant_exec;
 mod info_schema;
 mod sequences;
+mod show_exec;
 mod stage_exec;
 mod txn;
 mod variables;
@@ -81,6 +86,9 @@ pub struct SessionContext {
     pub user: String,
     /// Current role; never empty (defaults to PUBLIC).
     pub role: String,
+    /// Whether every role of the user is in use beside it (`USE SECONDARY ROLES
+    /// ALL`), or none.
+    pub secondary_roles: bool,
     /// Current warehouse, if any.
     pub warehouse: Option<String>,
     /// Current database, if any.
@@ -286,6 +294,10 @@ impl StatementKind {
             Compiled::ShowDatabases(_)
             | Compiled::ShowSchemas { .. }
             | Compiled::ShowTables { .. }
+            | Compiled::ShowRelations { .. }
+            | Compiled::ShowColumns { .. }
+            | Compiled::ShowKeys { .. }
+            | Compiled::ShowTerse(_)
             | Compiled::ShowParameters { .. }
             | Compiled::ShowVariables(_)
             | Compiled::ShowGrants(_)
@@ -555,9 +567,16 @@ impl Service {
             (Some(db), None) => self.catalog.schema(db, "PUBLIC")?.map(|s| s.name),
             (None, _) => None,
         };
+        let user = Ident::normalize(user).as_str().to_string();
+        let stored = self
+            .catalog
+            .object(&snowmock_catalog::grant::account_key("USER", &user))?;
+        let secondary_roles =
+            stored.is_none_or(|user| snowmock_catalog::typed::starts_with_secondary_roles(&user));
         let context = SessionContext {
-            user: Ident::normalize(user).as_str().to_string(),
+            user,
             role: canonical(&requested.role).unwrap_or_else(|| "PUBLIC".to_string()),
+            secondary_roles,
             warehouse: canonical(&requested.warehouse),
             database,
             schema,
@@ -748,16 +767,17 @@ impl Service {
         let mut transfer = None;
         let (columns, rows, scan) = match compiled {
             Compiled::ConstSelect(items) => {
-                let (columns, row) = const_select(s, items, binds, mode).map_err(with_id)?;
-                let rows = match mode {
-                    Mode::Execute => vec![row],
-                    Mode::Describe => Vec::new(),
-                };
-                (columns, rows, None)
+                const_select((s, self.catalog.as_ref()), items, binds, mode).map_err(with_id)?
             }
             Compiled::SetVariables(assignments) => {
-                let out = set_variables(s, assignments, binds, mode, self.clock.now())
-                    .map_err(with_id)?;
+                let out = set_variables(
+                    (s, self.catalog.as_ref()),
+                    assignments,
+                    binds,
+                    mode,
+                    self.clock.now(),
+                )
+                .map_err(with_id)?;
                 (out.0, out.1, None)
             }
             Compiled::SetVariablesFromQuery { names, query } => {
@@ -838,18 +858,18 @@ impl Service {
 }
 
 /// Evaluates a constant SELECT (literals, context functions, binds) to its
-/// columns and its one row. A missing bind is `002049` when executing; when
-/// describing it is a NULL of type TEXT.
+/// columns and its one row, or no row when describing. A missing bind is
+/// `002049` when executing; when describing it is a NULL of type TEXT.
 fn const_select(
-    s: &Session,
+    from: (&Session, &dyn MetadataStore),
     items: Vec<ConstItem>,
     binds: &BTreeMap<usize, Bind>,
     mode: Mode,
-) -> SfResult<(Vec<Column>, Vec<Value>)> {
+) -> SfResult<StatementOutput> {
     let mut columns = Vec::with_capacity(items.len());
     let mut row = Vec::with_capacity(items.len());
     for item in items {
-        let (value, ty, nullable) = const_item(s, item.expr, binds, mode)?;
+        let (value, ty, nullable) = const_item(from, item.expr, binds, mode)?;
         columns.push(Column {
             name: item.name,
             ty,
@@ -857,12 +877,16 @@ fn const_select(
         });
         row.push(value);
     }
-    Ok((columns, row))
+    let rows = match mode {
+        Mode::Execute => vec![row],
+        Mode::Describe => Vec::new(),
+    };
+    Ok((columns, rows, None))
 }
 
 /// One constant expression's value, type and wire nullability.
 fn const_item(
-    s: &Session,
+    (s, catalog): (&Session, &dyn MetadataStore),
     expr: ConstExpr,
     binds: &BTreeMap<usize, Bind>,
     mode: Mode,
@@ -877,7 +901,7 @@ fn const_item(
         ConstExpr::Literal(Value::Null) => (Value::Null, Some(SfType::Varchar { length: 0 })),
         ConstExpr::Literal(v) => (v, None),
         ConstExpr::Typed { value, ty } => (value, Some(ty)),
-        ConstExpr::Context(f) => (context_value(s, f), None),
+        ConstExpr::Context(f) => (context_value(s, catalog, f)?, None),
         ConstExpr::Bind {
             position,
             placeholder,
@@ -918,7 +942,7 @@ fn const_item(
 /// `SET`: evaluates every value first, so a failure sets nothing. Describing
 /// only checks the values.
 fn set_variables(
-    s: &mut Session,
+    (s, catalog): (&mut Session, &dyn MetadataStore),
     assignments: Vec<(String, ConstExpr)>,
     binds: &BTreeMap<usize, Bind>,
     mode: Mode,
@@ -926,7 +950,7 @@ fn set_variables(
 ) -> SfResult<(Vec<Column>, Vec<Vec<Value>>)> {
     let mut evaluated = Vec::with_capacity(assignments.len());
     for (name, expr) in assignments {
-        let (value, ty, _) = const_item(s, expr, binds, mode)?;
+        let (value, ty, _) = const_item((s, catalog), expr, binds, mode)?;
         evaluated.push((name, value, ty));
     }
     if mode == Mode::Execute {
@@ -1040,10 +1064,23 @@ fn variable_literal(
     })
 }
 
-fn context_value(s: &Session, f: ContextFunction) -> Value {
+fn context_value(s: &Session, catalog: &dyn MetadataStore, f: ContextFunction) -> SfResult<Value> {
     let text = |v: &str| Value::Text(v.to_string());
     let opt = |v: &Option<String>| v.as_deref().map_or(Value::Null, text);
-    match f {
+    Ok(match f {
+        ContextFunction::SecondaryRoles => {
+            let (active, requested) = if s.context.secondary_roles {
+                (grant_exec::roles_of(catalog, &s.user)?, "ALL")
+            } else {
+                (Vec::new(), "")
+            };
+            let json = |v: &str| serde_json::Value::from(v).to_string();
+            text(&format!(
+                r#"{{"roles":{},"value":{}}}"#,
+                json(&active.join(",")),
+                json(requested)
+            ))
+        }
         ContextFunction::Version => text(env!("CARGO_PKG_VERSION")),
         ContextFunction::Account => text(&s.account),
         ContextFunction::User => text(&s.user),
@@ -1052,7 +1089,7 @@ fn context_value(s: &Session, f: ContextFunction) -> Value {
         ContextFunction::Database => opt(&s.context.database),
         ContextFunction::Schema => opt(&s.context.schema),
         ContextFunction::Session => text(&s.id.to_string()),
-    }
+    })
 }
 
 fn new_token() -> String {
@@ -1101,6 +1138,10 @@ mod tests {
         assert_eq!(kind("select 1"), StatementKind::Select);
         assert_eq!(
             kind("alter table t add column a int"),
+            StatementKind::AlterTableAddColumn
+        );
+        assert_eq!(
+            kind("alter table t add column a int unique"),
             StatementKind::AlterTableAddColumn
         );
         assert_eq!(
@@ -7114,13 +7155,11 @@ mod tests {
             &token,
             "create table w (a varchar, l timestamp_ltz, b binary)",
         );
-        for sql in [
-            "insert into w (b) values (x'ff'), (null)",
-            "insert into w (a) values (x'ff'), (null)",
-        ] {
-            let err = svc.execute(&token, sql).unwrap_err().error;
-            assert!(!err.code.is_empty(), "{sql}");
-        }
+        let err = svc
+            .execute(&token, "insert into w (a) values (x'ff'), (null)")
+            .unwrap_err()
+            .error;
+        assert_eq!(err.code, "002023");
         // Text cannot pass for an instant.
         let err = svc
             .execute(&token, "insert into w (l) values (chr(1) || 'ltz:123')")
@@ -8251,6 +8290,113 @@ mod tests {
             .describe(&token, "insert into t (nope) values (?)", &none)
             .unwrap_err();
         assert_eq!(column.error.code, "000904");
+    }
+
+    #[test]
+    fn a_number_bound_to_a_binary_column_is_no_text() {
+        let svc = service();
+        let token = login(&svc).session_token;
+        for sql in ["create database d", "create table b (x binary)"] {
+            run(&svc, &token, sql);
+        }
+        let insert = |bind: Bind| {
+            let binds = BTreeMap::from([(1, bind)]);
+            svc.execute_with_binds(&token, "insert into b values (?)", &binds)
+        };
+        let numbers = vec![Some("12".to_string()), None];
+        for bind in [
+            Bind::new("FIXED", Some("12")),
+            Bind::new("REAL", Some("12")),
+            Bind::array("FIXED", numbers),
+        ] {
+            assert_eq!(insert(bind).unwrap_err().error.code, "002023");
+        }
+        insert(Bind::new("TEXT", Some("12"))).unwrap();
+        run(&svc, &token, "set n = 1234");
+        let e = svc.execute(&token, "insert into b values ($n)");
+        assert_eq!(e.unwrap_err().error.code, "002023");
+        let rows = run(&svc, &token, "select x from b").rows;
+        assert_eq!(rows, [[Value::Binary(vec![0x12])]]);
+    }
+
+    #[test]
+    fn characters_are_not_written_as_bytes() {
+        let svc = service();
+        let token = login(&svc).session_token;
+        for sql in [
+            "create database d",
+            "create table b (id int, x binary, v varchar, l timestamp_ltz)",
+            "insert into b values (1, x'3431', 'a', '2026-01-01 00:00:00')",
+        ] {
+            run(&svc, &token, sql);
+        }
+        // LEFT of bytes is text here (#287), IFF mixes both (#466).
+        for sql in [
+            "insert into b (x) select left(x'3431', 2)",
+            "insert into b (x) values (left(x'3431', 2))",
+            "insert into b (x) select reverse(x) from b",
+            "update b set x = left(x, 2)",
+            "update b set x = iff(id = 1, '41', x)",
+            "update b set v = 'b' where x = '3431'",
+            "merge into b using (select 1 i) s on id = i when matched then update set x = right(x, 2)",
+            // A TIMESTAMP_LTZ has the engine add its casts early.
+            "insert into b (x, l) values (left(x'3431', 2), current_timestamp())",
+            "insert into b (x, l) select left(x'3431', 2), current_timestamp()",
+            "update b set x = coalesce('41', x) where l > '2020-01-01'",
+            "update b set x = left(x'3431', 2) where l > '2020-01-01'::date",
+            "insert into b (x) values (parse_json('\"41\"'))",
+            "insert into b (x) values (parse_json('12'))",
+        ] {
+            let error = match svc.execute(&token, sql) {
+                Err(e) => e.error,
+                Ok(_) => panic!("{sql} ran"),
+            };
+            // A list can't have a value that is built.
+            let expected = if sql.contains("parse_json") {
+                "002014"
+            } else {
+                "SNOWMOCK-0001"
+            };
+            assert_eq!(error.code, expected, "{sql}: {}", error.message);
+        }
+        let rows = |sql: &str| run(&svc, &token, sql).rows;
+        assert_eq!(rows("select x from b"), [[Value::Binary(vec![0x34, 0x31])]]);
+        // A cast that is written says what is meant.
+        for (sql, bytes) in [
+            ("update b set x = left(x::varchar, 2)", vec![0x34]),
+            ("update b set x = iff(id = 1, '41'::binary, x)", vec![0x41]),
+            ("update b set x = 'ab' where x = '41'::binary", vec![0xab]),
+            // Bytes among bytes are right as they are.
+            (
+                "update b set x = coalesce(x, x'00') || x'ff'",
+                vec![0xab, 0xff],
+            ),
+            (
+                "update b set x = iff(length(x) = 2, x'0102', x) where l > '2020-01-01'",
+                vec![1, 2],
+            ),
+            (
+                "merge into b using (select x'0102' y union all select x'ff') s on x = y \
+                 when matched then update set x = s.y || s.y",
+                vec![1, 2, 1, 2],
+            ),
+            ("delete from b where x in (x'00', x'01')", vec![1, 2, 1, 2]),
+        ] {
+            run(&svc, &token, sql);
+            assert_eq!(rows("select x from b"), [[Value::Binary(bytes)]], "{sql}");
+        }
+        // The number of bytes, also of those that are no text.
+        run(
+            &svc,
+            &token,
+            "insert into b (x) values (x'ff'), (x''), (null)",
+        );
+        let lengths = run(&svc, &token, "select length(x) n from b order by n").rows;
+        let count = |n: i128| Value::Number {
+            unscaled: n,
+            scale: 0,
+        };
+        assert_eq!(lengths, [[count(0)], [count(1)], [count(4)], [Value::Null]]);
     }
 
     #[test]

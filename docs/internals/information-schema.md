@@ -20,7 +20,7 @@ References: [Snowflake Information Schema](https://docs.snowflake.com/en/sql-ref
 
 ## How snowmock does it
 
-Nine views can be queried: `TABLES`, `COLUMNS`, `SCHEMATA`, `VIEWS`, `DATABASES`, `SEQUENCES`, `STAGES`, `FILE_FORMATS` and `FUNCTIONS`. No object is stored for them. Their rows are computed from the catalog for each statement that reads one ([ADR 0012](../adr/0012-information-schema-as-held-rows.md)).
+Thirteen views can be queried: `TABLES`, `COLUMNS`, `SCHEMATA`, `VIEWS`, `DATABASES`, `SEQUENCES`, `STAGES`, `FILE_FORMATS`, `FUNCTIONS`, `PROCEDURES`, `TABLE_CONSTRAINTS`, `REFERENTIAL_CONSTRAINTS` and `INFORMATION_SCHEMA_CATALOG_NAME`. No object is stored for them. Their rows are computed from the catalog for each statement that reads one ([ADR 0012](../adr/0012-information-schema-as-held-rows.md)).
 
 1. **Finding a view (`snowmock-service`, `info_schema.rs`).** A query's table names are resolved against the session as before. A name whose schema is `INFORMATION_SCHEMA` is looked up among the views, not among the tables: the database must exist, a view that snowmock answers gets its rows, any other view of Snowflake's fails with `SNOWMOCK-0001`, and any other name with `002003`. `USE SCHEMA <database>.INFORMATION_SCHEMA` makes the schema current, so a view's name alone works too.
 2. **Computing the rows (`snowmock-catalog`, `information_schema.rs`).** `columns.rs` next to it has each view's columns as recorded: order, both types, nullability. The module builds the rows from the `MetadataStore`, the same source `SHOW` reads (`show.rs`). A row starts as all NULL and is filled by column name.
@@ -37,6 +37,9 @@ What the columns hold:
 | `STAGES` | `STAGE_REGION`, `ENDPOINT` |
 | `FILE_FORMATS` | nothing |
 | `FUNCTIONS` | the columns of external functions (`API_INTEGRATION` to `COMPRESSION`), `IMPORTS`, `TARGET_PATH`, `INSTALLED_PACKAGES`, `EXTERNAL_ACCESS_INTEGRATIONS`, `SECRETS`, `ARTIFACT_REPOSITORY` |
+| `PROCEDURES` | `INSTALLED_PACKAGES`, `EXTERNAL_ACCESS_INTEGRATIONS`, `SECRETS`, `ARTIFACT_REPOSITORY` |
+| `TABLE_CONSTRAINTS`, `REFERENTIAL_CONSTRAINTS` | `COMMENT` |
+| `INFORMATION_SCHEMA_CATALOG_NAME` | nothing |
 
 The columns that Snowflake documents as not applicable are NULL on both sides, or have the constant that was recorded (`IS_INSERTABLE_INTO` and `IS_TYPED` `YES`, `CHECK_OPTION` `NONE`, …).
 
@@ -54,8 +57,9 @@ The columns that Snowflake documents as not applicable are NULL on both sides, o
 
 ## Differences
 
-- **Nine views only.** The other views of Snowflake's list (`TABLE_CONSTRAINTS`, `PROCEDURES`, `PIPES`, `LOAD_HISTORY`, …) fail with `SNOWMOCK-0001`. The table functions of the schema (`TABLE(INFORMATION_SCHEMA.QUERY_HISTORY())`, …) are not supported.
-- **Only the nine views are listed** in `TABLES`, `VIEWS`, `COLUMNS` and `SHOW VIEWS`; Snowflake listed 65 on 2026-12-25. Snowflake has a `COMMENT` for each view and each of its columns; here it is NULL.
+- **Thirteen views only.** The other views of Snowflake's list (`APPLICABLE_ROLES`, `OBJECT_PRIVILEGES`, `PIPES`, `LOAD_HISTORY`, …) fail with `SNOWMOCK-0001`. The table functions of the schema (`TABLE(INFORMATION_SCHEMA.QUERY_HISTORY())`, …) are not supported.
+- **Only these views are listed** in `TABLES`, `VIEWS`, `COLUMNS` and `SHOW VIEWS`; Snowflake listed 65 on 2026-12-25. Snowflake has a `COMMENT` for each view and each of its columns; here it is NULL.
+- **`RELY` of a constraint is always `NO`**, and its `COMMENT` NULL ([catalog](catalog.md)).
 - **`COLUMNS` has no rows for the columns of views**, only of tables. A view's columns aren't in the catalog.
 - **Columns that are always NULL** are in the table above.
 - **`VIEW_DEFINITION` leaves nothing out.** Snowflake takes the `COMMENT = '…'` clause out of it, and writes a renamed view's new name into its text.
@@ -74,10 +78,11 @@ The columns that Snowflake documents as not applicable are NULL on both sides, o
 
 ## Recorded, and not
 
-Recorded on a real account on 2026-12-25, with the statements of `scripts/record/cases/round2/40_information_schema.sql`: the columns of the nine views with their types and nullability in a result (SQL API) and as declared; the rows for permanent, transient and temporary tables, views, secure views, sequences, stages, file formats of every type and functions in SQL, JavaScript and Python; the rows of the schema's own views; what moves `LAST_ALTERED` and `LAST_DDL`; the errors above; `SHOW TABLES`, `SHOW VIEWS`, `DESCRIBE VIEW` for the schema.
+Recorded on a real account on 2026-12-25, with the statements of `scripts/record/cases/round2/40_information_schema.sql`: the columns of the views with their types and nullability in a result (SQL API) and as declared; the rows for permanent, transient and temporary tables, views, secure views, sequences, stages, file formats of every type and functions in SQL, JavaScript and Python; the rows of the schema's own views; what moves `LAST_ALTERED` and `LAST_DDL`; the errors above; `SHOW TABLES`, `SHOW VIEWS`, `DESCRIBE VIEW` for the schema.
 
 Not verified against Snowflake:
 
+- [ ] `GRANT OWNERSHIP ON TABLE t …`, then `LAST_ALTERED`, `LAST_DDL` and `LAST_DDL_BY`. snowmock: as before; only `TABLE_OWNER` changes. The same for views and sequences.
 - [ ] `USE SCHEMA INFORMATION_SCHEMA`, then `SELECT COUNT(*) FROM TABLES` and `SELECT CURRENT_SCHEMA()`. snowmock: works, `INFORMATION_SCHEMA`.
 - [ ] `DROP SCHEMA INFORMATION_SCHEMA`. snowmock: `002003`.
 - [ ] What a driver (not the SQL API) is told about the columns. snowmock: the same types.

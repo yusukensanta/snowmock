@@ -313,6 +313,35 @@ fn flatten_reads_staged_records() {
             ),
         ],
     );
+    check(
+        &f,
+        &[
+            (
+                "select g.v::int from @j j, lateral flatten(input => j.$1:b) g(a, b, c, d, v)",
+                "1 1 2 2",
+            ),
+            (
+                "select j.$1:a::int, f.value::int from @j j \
+                 left join lateral flatten(input => j.$1:b) f",
+                "1|1 1|2 2|1 2|2",
+            ),
+            (
+                "select x.$1, f.index from @c/a.csv x, \
+                 table(flatten(input => array_construct(x.$1, x.$2))) f",
+                "1|0 1|1 2|0 2|1",
+            ),
+        ],
+    );
+    let sql = "select f.value::int from @j j, lateral flatten(input => j.$1:b) f \
+               where j.$1:a::int = ? and f.index = ?";
+    let out = f.run_bound(sql, &["2", "1"]).unwrap();
+    assert_eq!(
+        out.rows,
+        vec![vec![Value::Number {
+            unscaled: 2,
+            scale: 0
+        }]]
+    );
     // A path into a record makes it a column of the wildcard.
     let columns = ["$1", "SEQ", "KEY", "PATH", "INDEX", "VALUE", "THIS"];
     let sql = "select * from @j j, lateral flatten(input => j.$1:b) f";

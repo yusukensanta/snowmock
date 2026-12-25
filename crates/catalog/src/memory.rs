@@ -5,7 +5,8 @@ use std::sync::Mutex;
 
 use snowmock_core::{SfError, SfResult, Timestamp};
 
-use crate::grant::{self, Grant, Revoke};
+use crate::constraint::{Renamed, follow};
+use crate::grant::{self, Grant, NewOwner, Revoke};
 use crate::load::LoadedFile;
 use crate::model::{CreateMode, Created, Database, Schema, Table, already_exists, does_not_exist};
 use crate::object::{CatalogObject, ObjectKey};
@@ -95,6 +96,55 @@ fn check_parent(dbs: &BTreeMap<String, DatabaseEntry>, key: &ObjectKey) -> SfRes
         return Err(does_not_exist("Schema", &format!("{db}.{schema}")));
     }
     Ok(())
+}
+
+/// The owner of an object of any kind, to read or change.
+fn owner_of<'a>(
+    dbs: &'a mut BTreeMap<String, DatabaseEntry>,
+    objects: &'a mut [ObjectEntry],
+    key: &ObjectKey,
+) -> Option<&'a mut String> {
+    let database = key.database.as_deref().unwrap_or_default();
+    match key.kind.as_str() {
+        grant::DATABASE => dbs.get_mut(&key.name).map(|d| &mut d.info.owner),
+        grant::SCHEMA => dbs
+            .get_mut(database)
+            .and_then(|d| d.schemas.get_mut(&key.name))
+            .and_then(|s| s.info.as_mut())
+            .map(|s| &mut s.owner),
+        grant::TABLE => dbs
+            .get_mut(database)
+            .and_then(|d| d.schemas.get_mut(key.schema.as_deref()?))
+            .and_then(|s| s.tables.get_mut(&key.name))
+            .map(|t| &mut t.owner),
+        _ => live(objects, key).map(|e| &mut e.object.owner),
+    }
+}
+
+/// Everything `from` owns goes to `to`, dropped objects included.
+fn reassign_all(
+    dbs: &mut BTreeMap<String, DatabaseEntry>,
+    objects: &mut [ObjectEntry],
+    from: &str,
+    to: &str,
+) {
+    let give = |owner: &mut String| {
+        if owner == from {
+            *owner = to.to_string();
+        }
+    };
+    for d in dbs.values_mut() {
+        give(&mut d.info.owner);
+        for s in d.schemas.values_mut() {
+            if let Some(info) = &mut s.info {
+                give(&mut info.owner);
+            }
+            s.tables.values_mut().for_each(|t| give(&mut t.owner));
+        }
+    }
+    for e in objects {
+        give(&mut e.object.owner);
+    }
 }
 
 fn live<'a>(objects: &'a mut [ObjectEntry], key: &ObjectKey) -> Option<&'a mut ObjectEntry> {
@@ -279,6 +329,18 @@ impl MetadataStore for MemoryStore {
             if column.default.as_deref() == Some(old) {
                 column.default = Some(new.to_string());
             }
+        }
+        Ok(())
+    }
+
+    fn follow_renamed(&self, renamed: &Renamed) -> SfResult<()> {
+        let mut dbs = self.lock()?;
+        for table in dbs
+            .values_mut()
+            .flat_map(|db| db.schemas.values_mut())
+            .flat_map(|s| s.tables.values_mut())
+        {
+            follow(&mut table.constraints, renamed);
         }
         Ok(())
     }
@@ -546,6 +608,29 @@ impl MetadataStore for MemoryStore {
 
     fn revoke(&self, revokes: &[Revoke]) -> SfResult<Vec<usize>> {
         Ok(grant::remove_all(&mut *self.lock_grants()?, revokes))
+    }
+
+    fn transfer(&self, transfers: &[NewOwner]) -> SfResult<()> {
+        let mut dbs = self.lock()?;
+        let mut objects = self.lock_objects()?;
+        for t in transfers {
+            if owner_of(&mut dbs, &mut objects, &t.key).is_none() {
+                return Err(does_not_exist("Object", &t.key.qualified()));
+            }
+        }
+        let mut grants = self.lock_grants()?;
+        for t in transfers {
+            if let Some(owner) = owner_of(&mut dbs, &mut objects, &t.key) {
+                let old = std::mem::replace(owner, t.owner.clone());
+                grant::transferred(&mut grants, t, &old);
+            }
+        }
+        Ok(())
+    }
+
+    fn reassign(&self, from: &str, to: &str) -> SfResult<()> {
+        reassign_all(&mut *self.lock()?, &mut self.lock_objects()?, from, to);
+        Ok(())
     }
 
     fn grants(&self) -> SfResult<Vec<Grant>> {

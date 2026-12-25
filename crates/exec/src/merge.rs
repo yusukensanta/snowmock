@@ -47,6 +47,9 @@ pub enum MergeAction {
 pub struct Merge {
     /// The `WHEN` clauses, in the order of the statement.
     pub actions: Vec<MergeAction>,
+    /// The source columns that are string constants, which a
+    /// semi-structured column reads as JSON.
+    pub constants: Vec<usize>,
     /// Whether a target row that several source rows would update, or update
     /// and delete, fails the statement. Otherwise the first of them is used.
     pub error_on_nondeterministic: bool,
@@ -141,7 +144,7 @@ impl Engine {
             let counter = Arc::new(ScanCounter::default());
             let ctx = context(&read, &tables, &counter, &time)?;
             sequence::register(&ctx, sequences);
-            let plan = Plan::new(&ctx, &sql, &time.time_zone, &[]).await?;
+            let plan = Plan::writing(&ctx, &sql, &time.time_zone, &[], &target).await?;
             Ok((plan, target, merge, time, counter))
         };
         self.run(
@@ -154,6 +157,13 @@ impl Engine {
                     };
                     pairs
                         .iter()
+                        .filter(|(to, from)| {
+                            let semi = target
+                                .columns
+                                .get(*to)
+                                .is_some_and(|c| crate::variant::Kind::of_sf(c.ty).is_some());
+                            !(semi && merge.constants.contains(from))
+                        })
                         .filter_map(|&(to, from)| {
                             Some((
                                 target.columns.get(to)?,
@@ -359,7 +369,9 @@ fn next_version(
             // Only the values of the rows the clause writes are converted.
             let values = take(values, &written[n], None).map_err(arrow_error)?;
             of_clause[n] = Some(arrays.len());
-            arrays.push(target.stored(i, field.data_type(), &values, zone)?);
+            let constant = merge.constants.contains(&from);
+            let values = (source.schema_ref().field(from), &values);
+            arrays.push(target.stored(i, field.data_type(), values, constant, zone)?);
         }
         let from: Vec<(usize, usize)> = rows
             .iter()
@@ -450,6 +462,7 @@ mod tests {
                 MergeAction::Update(vec![(1, 6)]),
                 MergeAction::Insert(vec![(0, 5), (1, 6)]),
             ],
+            constants: Vec::new(),
             error_on_nondeterministic,
         }
     }
@@ -603,6 +616,7 @@ mod tests {
         // An INSERT without the NOT NULL column.
         let merge = Merge {
             actions: vec![MergeAction::Insert(vec![(1, 6)])],
+            constants: Vec::new(),
             error_on_nondeterministic: true,
         };
         let err = run(&merge, &[(None, None, None, Some(0), Some(1), Some("x"))]).unwrap_err();

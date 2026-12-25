@@ -16,6 +16,7 @@
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
+use snowmock_catalog::constraint::Renamed;
 use snowmock_catalog::{
     CatalogObject, CreateMode, Created, Database, LoadedFile, MetadataStore, ObjectKey,
     PartitionMeta, Schema, Table,
@@ -333,6 +334,10 @@ impl MetadataStore for Recording<'_> {
         let _writes = Writes::hold()?;
         self.inner.replace_defaults(old, new)
     }
+    fn follow_renamed(&self, renamed: &Renamed) -> SfResult<()> {
+        let _writes = Writes::hold()?;
+        self.inner.follow_renamed(renamed)
+    }
     fn touch_table(&self, table: (&str, &str, &str), at: Timestamp) -> SfResult<()> {
         let _writes = Writes::hold()?;
         self.inner.touch_table(table, at)
@@ -409,6 +414,14 @@ impl MetadataStore for Recording<'_> {
     fn revoke(&self, revokes: &[snowmock_catalog::Revoke]) -> SfResult<Vec<usize>> {
         let _writes = Writes::hold()?;
         self.inner.revoke(revokes)
+    }
+    fn transfer(&self, transfers: &[snowmock_catalog::NewOwner]) -> SfResult<()> {
+        let _writes = Writes::hold()?;
+        self.inner.transfer(transfers)
+    }
+    fn reassign(&self, from: &str, to: &str) -> SfResult<()> {
+        let _writes = Writes::hold()?;
+        self.inner.reassign(from, to)
     }
     fn grants(&self) -> SfResult<Vec<snowmock_catalog::Grant>> {
         self.inner.grants()

@@ -745,7 +745,8 @@ fn what_the_note_says_about_the_edges_holds() {
         ),
         (
             "merge into m11 using table(flatten(1)) s on m11.id = s.id when matched then delete",
-            "SNOWMOCK-0001",
+            // Recorded from Snowflake 2026-12-25.
+            "001007",
         ),
         (
             "merge into m11 using m11_src s on m11.id = s.id when matched then update all by name",

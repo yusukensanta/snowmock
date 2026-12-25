@@ -25,7 +25,7 @@ use snowmock_storage::unload::write_parquet_files;
 use crate::as_text;
 use crate::load::decimal_text;
 use crate::ltz;
-use crate::variant::json::{self, Duplicates, Json};
+use crate::variant::json::{self, Json};
 
 /// How a CSV file is written.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -112,8 +112,7 @@ fn count(n: usize) -> u64 {
 
 /// The semi-structured value that `text`, as a driver receives it, stands for.
 fn semi_structured(text: &str) -> SfResult<Json> {
-    json::parse(text, Duplicates::KeepLast)
-        .map_err(|e| SfError::internal(format!("unloaded VARIANT: {}", e.message)))
+    json::read(text)
 }
 
 fn is_semi_structured(ty: SfType) -> bool {

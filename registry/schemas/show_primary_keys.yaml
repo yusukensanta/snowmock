@@ -1,0 +1,17 @@
+# Golden output columns of SHOW PRIMARY KEYS.
+# Recorded from a real Snowflake account on 2026-12-25 (SQL API, DESCRIBE RESULT).
+command: SHOW PRIMARY KEYS
+source: docs/internals/catalog.md
+docs: https://docs.snowflake.com/en/sql-reference/sql/show-primary-keys
+verified: true
+note: "SHOW UNIQUE KEYS has the same columns"
+columns:
+  - { name: created_on, type: "TIMESTAMP_LTZ(3)", nullable: true }
+  - { name: database_name, type: "VARCHAR(16777216)", nullable: true }
+  - { name: schema_name, type: "VARCHAR(16777216)", nullable: true }
+  - { name: table_name, type: "VARCHAR(16777216)", nullable: true }
+  - { name: column_name, type: "VARCHAR(16777216)", nullable: true }
+  - { name: key_sequence, type: "NUMBER(9,0)", nullable: true }
+  - { name: constraint_name, type: "VARCHAR(16777216)", nullable: true }
+  - { name: rely, type: "VARCHAR(16777216)", nullable: true }
+  - { name: comment, type: "VARCHAR(16777216)", nullable: true }

@@ -256,6 +256,13 @@ fn binary(array: &ArrayRef, length: usize, try_: bool) -> Result<ArrayRef> {
     Ok(Arc::new(out.finish()))
 }
 
+/// `array` as a `BINARY(length)` column stores it. Unlike a cast, writing to a
+/// column checks the length of bytes that were text, too (recorded).
+pub(crate) fn column_bytes(array: &ArrayRef, length: usize) -> Result<ArrayRef> {
+    let bytes = binary(array, length, false)?;
+    binary(&bytes, length, false)
+}
+
 /// The bytes that hexadecimal text of either case stands for.
 pub(crate) fn from_hex(s: &str) -> Option<Vec<u8>> {
     if !s.len().is_multiple_of(2) {

@@ -15,6 +15,7 @@
 
 use crate::ctes::Ctes;
 use crate::default_value::EngineExpr;
+use crate::flatten;
 use crate::limits::{self, Budget};
 use crate::placeholder::{Placeholder, Positions};
 use crate::print::sql_text;
@@ -150,6 +151,7 @@ impl VisitorMut for Normalize<'_> {
     fn pre_visit_select(&mut self, select: &mut Select) -> ControlFlow<()> {
         for from in &mut select.from {
             canon_using(from);
+            flatten::joins(from);
         }
         ControlFlow::Continue(())
     }
@@ -160,12 +162,13 @@ impl VisitorMut for Normalize<'_> {
     }
 
     fn pre_visit_table_factor(&mut self, factor: &mut TableFactor) -> ControlFlow<()> {
-        flatten_factor(factor);
+        flatten::factor(factor);
         if let TableFactor::NestedJoin {
             table_with_joins, ..
         } = factor
         {
             canon_using(table_with_joins);
+            flatten::joins(table_with_joins);
         }
         name_values_columns(factor, &mut self.values_seen);
         let (TableFactor::Table { alias, .. } | TableFactor::Derived { alias, .. }) = factor else {
@@ -182,6 +185,7 @@ impl VisitorMut for Normalize<'_> {
 
     fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
         path_access(expr);
+        semi_structured_constant(expr);
         sized_cast(expr);
         if self.staged {
             crate::staged::field(expr);
@@ -228,6 +232,7 @@ impl VisitorMut for Normalize<'_> {
         timestamp_cast(expr);
         timestamp_tz_cast(expr);
         semi_structured_cast(expr);
+        array_unique_agg(expr);
         array_agg_order(expr);
         decode_case(expr);
         case_marker(expr);
@@ -623,181 +628,6 @@ fn timestamp_tz_cast(expr: &mut Expr) {
     );
 }
 
-/// The output columns of `FLATTEN`.
-const FLATTEN_COLUMNS: [&str; 6] = ["SEQ", "KEY", "PATH", "INDEX", "VALUE", "THIS"];
-
-/// Finds what can't be copied into each of a `FLATTEN`'s six columns: a `?`,
-/// which would be six, and a subquery, whose own `FLATTEN` would be six times six.
-/// A variable (`$v`) and a numbered bind (`:1`) are the same value in each copy.
-struct Copied;
-impl sqlparser::ast::Visitor for Copied {
-    type Break = ();
-
-    fn pre_visit_query(&mut self, _query: &Query) -> ControlFlow<()> {
-        ControlFlow::Break(())
-    }
-
-    fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
-        match expr {
-            Expr::Value(value) => match &value.value {
-                sqlparser::ast::Value::Placeholder(name) if name == "?" => ControlFlow::Break(()),
-                _ => ControlFlow::Continue(()),
-            },
-            _ => ControlFlow::Continue(()),
-        }
-    }
-}
-
-/// Whether `expr` is an output column of a rewritten `FLATTEN`. Its alias isn't
-/// one that the statement wrote, so the arguments don't see it.
-pub(crate) fn is_flatten_column(expr: &Expr) -> bool {
-    let argument = |f: &Function, name: &str| match &f.args {
-        FunctionArguments::List(list) if f.name.to_string() == name => match list.args.first() {
-            Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(e))) => Some(e.clone()),
-            _ => None,
-        },
-        _ => None,
-    };
-    let Expr::Function(unnest) = expr else {
-        return false;
-    };
-    matches!(
-        argument(unnest, "unnest"),
-        Some(Expr::Function(f)) if f.name.to_string() == "snowmock_flatten"
-    )
-}
-
-/// The arguments of a `FLATTEN` as the five that the engine function takes:
-/// the input, then `PATH`, `OUTER`, `RECURSIVE` and `MODE` with their
-/// defaults. `None` for arguments it doesn't have, which are left to fail.
-fn flatten_arguments(args: &[FunctionArg]) -> Option<Vec<Expr>> {
-    use sqlparser::ast::Value;
-    let mut input = None;
-    let mut options = [
-        (
-            "PATH",
-            Expr::value(Value::SingleQuotedString(String::new())),
-        ),
-        ("OUTER", Expr::value(Value::Boolean(false))),
-        ("RECURSIVE", Expr::value(Value::Boolean(false))),
-        (
-            "MODE",
-            Expr::value(Value::SingleQuotedString("BOTH".into())),
-        ),
-    ];
-    let mut seen = Vec::new();
-    for arg in args {
-        match arg {
-            FunctionArg::Unnamed(FunctionArgExpr::Expr(value)) if args.len() == 1 => {
-                input = Some(value.clone());
-            }
-            FunctionArg::Named {
-                name,
-                arg: FunctionArgExpr::Expr(value),
-                ..
-            } => {
-                let name = name.value.to_ascii_uppercase();
-                if seen.contains(&name) {
-                    return None;
-                }
-                if name == "INPUT" {
-                    input = Some(value.clone());
-                } else {
-                    let option = options.iter_mut().find(|(option, _)| *option == name)?;
-                    option.1 = value.clone();
-                }
-                seen.push(name);
-            }
-            _ => return None,
-        }
-    }
-    let mut all = vec![input?];
-    all.extend(options.into_iter().map(|(_, value)| value));
-    let copied_safely = all
-        .iter()
-        .all(|arg| Visit::visit(arg, &mut Copied).is_continue());
-    copied_safely.then_some(all)
-}
-
-/// `FLATTEN(INPUT => v, …)` in a `FROM` clause (also inside `TABLE(…)` and
-/// after `LATERAL`), as a lateral subquery that unnests one list for each of
-/// its columns side by side:
-/// `LATERAL (SELECT unnest(snowmock_flatten(v, …, 'SEQ')) AS "SEQ", …)`.
-/// The engine has no table function that reads the row beside it.
-fn flatten_factor(factor: &mut TableFactor) {
-    use sqlparser::ast::Value;
-    let is_flatten = |name: &ObjectName| name.to_string().eq_ignore_ascii_case("flatten");
-    let (args, alias) = match factor {
-        TableFactor::Function {
-            name, args, alias, ..
-        } if is_flatten(name) => (args.clone(), alias.take()),
-        TableFactor::Table {
-            name,
-            args: Some(args),
-            alias,
-            ..
-        } if is_flatten(name) => (args.args.clone(), alias.take()),
-        TableFactor::TableFunction {
-            expr: Expr::Function(f),
-            alias,
-        } if is_flatten(&f.name)
-            && f.over.is_none()
-            && f.filter.is_none()
-            && f.within_group.is_empty()
-            && f.null_treatment.is_none()
-            && matches!(f.parameters, FunctionArguments::None) =>
-        {
-            let FunctionArguments::List(list) = &f.args else {
-                return;
-            };
-            if list.duplicate_treatment.is_some() || !list.clauses.is_empty() {
-                return;
-            }
-            (list.args.clone(), alias.take())
-        }
-        _ => return,
-    };
-    let restore = |factor: &mut TableFactor, alias| {
-        if let TableFactor::Function { alias: a, .. }
-        | TableFactor::Table { alias: a, .. }
-        | TableFactor::TableFunction { alias: a, .. } = factor
-        {
-            *a = alias;
-        }
-    };
-    // New names for the columns (`f(a, b, …)`) are not supported.
-    let renamed = alias.as_ref().is_some_and(|a| !a.columns.is_empty());
-    let Some(arguments) = flatten_arguments(&args).filter(|_| !renamed) else {
-        restore(factor, alias);
-        return;
-    };
-    let items: Vec<String> = FLATTEN_COLUMNS
-        .iter()
-        .map(|column| format!("0 AS \"{column}\""))
-        .collect();
-    let Ok(Expr::Subquery(mut subquery)) =
-        limits::parse_expr(&format!("(SELECT {})", items.join(", ")))
-    else {
-        restore(factor, alias);
-        return;
-    };
-    if let SetExpr::Select(select) = subquery.body.as_mut() {
-        for (item, column) in select.projection.iter_mut().zip(FLATTEN_COLUMNS) {
-            if let SelectItem::ExprWithAlias { expr, .. } = item {
-                let mut all = arguments.clone();
-                all.push(Expr::value(Value::SingleQuotedString(column.into())));
-                *expr = call("unnest", vec![call("snowmock_flatten", all)]);
-            }
-        }
-    }
-    *factor = TableFactor::Derived {
-        lateral: true,
-        subquery,
-        alias,
-        sample: None,
-    };
-}
-
 /// A path into a semi-structured value (`v:a.b`, `v['a']`, `v[0]`), as nested
 /// calls of the engine function `get`, one for each step: `get(get(v, 'a'), 'b')`.
 ///
@@ -867,6 +697,40 @@ fn path_access(expr: &mut Expr) {
         value = call("get", vec![value, key]);
     }
     *expr = value;
+}
+
+/// `[a, b]` and `{'k': a}` as the calls that make the same values,
+/// `array_construct(a, b)` and `object_construct('k', a)`.
+fn semi_structured_constant(expr: &mut Expr) {
+    let new = match expr {
+        Expr::Array(array) if !array.named => {
+            call("array_construct", std::mem::take(&mut array.elem))
+        }
+        Expr::Dictionary(fields) if fields.iter().all(|f| f.key.quote_style == Some('\'')) => {
+            let args = std::mem::take(fields).into_iter().flat_map(|field| {
+                let key = sqlparser::ast::Value::SingleQuotedString(field.key.value);
+                [Expr::value(key), *field.value]
+            });
+            call("object_construct", args.collect())
+        }
+        _ => return,
+    };
+    *expr = new;
+}
+
+/// `ARRAY_UNIQUE_AGG(x)` is `ARRAY_AGG(DISTINCT x)`.
+fn array_unique_agg(expr: &mut Expr) {
+    let Expr::Function(f) = expr else {
+        return;
+    };
+    if let [ObjectNamePart::Identifier(name)] = f.name.0.as_mut_slice()
+        && name.value == "array_unique_agg"
+        && let FunctionArguments::List(list) = &mut f.args
+        && list.duplicate_treatment.is_none()
+    {
+        name.value = "array_agg".into();
+        list.duplicate_treatment = Some(sqlparser::ast::DuplicateTreatment::Distinct);
+    }
 }
 
 /// `ARRAY_AGG(x) WITHIN GROUP (ORDER BY y)` as the engine writes it,
@@ -2060,6 +1924,7 @@ impl SqlQuery {
     /// items are named from `sql`, the text the client sent.
     #[must_use]
     pub fn new(mut query: Query, sql: &str) -> Self {
+        flatten::number_binds(&mut query, sql);
         let staged = crate::staged::reads(&query);
         let _ = VisitMut::visit(
             &mut query,
@@ -2369,18 +2234,28 @@ impl SqlQuery {
     /// errors. `None` when the query is not a bare `VALUES` list.
     #[must_use]
     pub fn values_as_text(&self) -> Option<String> {
-        self.values_for_columns(&[])
+        self.values_for_columns(&[], "", true)
     }
 
-    /// [`Self::values_as_text`] for an INSERT whose target columns
-    /// `semi_structured` says are `VARIANT`, `OBJECT` or `ARRAY` (by the
-    /// position of the value in a row; a missing entry is `false`).
+    /// [`Self::values_as_text`] for an INSERT of which some target columns are
+    /// `VARIANT`, `OBJECT` or `ARRAY`: `semi_structured` has their names and
+    /// types, by the position of the value in a row, and `table` is the name
+    /// that errors give the table. Without `as_text` the other values keep
+    /// their type too.
     ///
-    /// A value for such a column keeps its type, because a number and a
-    /// string are different `VARIANT` values: each cell becomes a `VARIANT`
-    /// on its own (`snowmock_cell`), so a column of mixed kinds stays mixed.
+    /// A value for such a column keeps its type, because a number is a
+    /// `VARIANT` value and a string can't be written to the column. Each cell
+    /// is `snowmock_cell(x, column, type, table)`, which the engine's plan takes the
+    /// types and the errors from.
     #[must_use]
-    pub fn values_for_columns(&self, semi_structured: &[bool]) -> Option<String> {
+    pub fn values_for_columns(
+        &self,
+        semi_structured: &[Option<(String, SfType)>],
+        table: &str,
+        as_text: bool,
+    ) -> Option<String> {
+        let quoted =
+            |text: &str| Expr::value(sqlparser::ast::Value::SingleQuotedString(text.into()));
         let SetExpr::Values(values) = self.query.body.as_ref() else {
             return None;
         };
@@ -2393,8 +2268,14 @@ impl SqlQuery {
                     .enumerate()
                     .map(|(i, e)| {
                         let text = sql_text(e.clone());
-                        if semi_structured.get(i).copied().unwrap_or(false) {
-                            format!("snowmock_cell({text})")
+                        if let Some(Some((name, ty))) = semi_structured.get(i) {
+                            format!(
+                                "snowmock_cell({text}, {}, '{ty}', {})",
+                                sql_text(quoted(name)),
+                                sql_text(quoted(table))
+                            )
+                        } else if !as_text {
+                            text
                         } else {
                             format!("CAST({text} AS VARCHAR)")
                         }
@@ -2427,6 +2308,34 @@ impl SqlQuery {
 /// `001003` when the text is not an expression.
 pub fn engine_expr(text: &str) -> snowmock_core::SfResult<EngineExpr> {
     Ok(engine_expr_of(limits::parse_expr(text)?))
+}
+
+/// The string constant that is all of the expression `text`, but for a cast to
+/// `VARCHAR`.
+#[must_use]
+pub fn string_constant(text: &str) -> Option<String> {
+    let expr = limits::parse_expr(text).ok()?;
+    constant_text(&expr).map(str::to_string)
+}
+
+/// [`string_constant`] for an expression that is parsed already.
+pub(crate) fn constant_text(expr: &Expr) -> Option<&str> {
+    use sqlparser::ast::Value;
+    match expr {
+        Expr::Nested(inner) => constant_text(inner),
+        Expr::Cast {
+            expr, data_type, ..
+        } => {
+            let ty = crate::types::sf_type(&data_type.to_string());
+            constant_text(expr).filter(|_| matches!(ty, Ok(SfType::Varchar { .. })))
+        }
+        Expr::Value(v) => match &v.value {
+            Value::SingleQuotedString(text) => Some(text),
+            Value::DollarQuotedString(text) => Some(&text.value),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// [`engine_expr`] for an expression that is parsed already.

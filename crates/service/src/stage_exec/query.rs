@@ -158,6 +158,7 @@ impl CatalogExec<'_> {
             comment: None,
             columns: Vec::new(),
             changed: None,
+            constraints: Vec::new(),
         };
         let mut into = Loading {
             table: &table,
