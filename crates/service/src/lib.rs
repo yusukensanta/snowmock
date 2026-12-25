@@ -12,6 +12,9 @@
 mod as_text_tests;
 mod catalog_exec;
 mod data_exec;
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod detect_tests;
 mod gate;
 mod grant_exec;
 mod info_schema;
@@ -2686,7 +2689,7 @@ mod tests {
             code("select n::number(2,2) from t").2,
             "Number out of representable range: type FIXED[SB1](2,2){nullable}, value 1.25"
         );
-        assert_eq!(code("select s::date from t").0, "100040");
+        assert_eq!(code("select (s || 'x')::date from t").0, "100040");
     }
 
     #[test]

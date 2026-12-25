@@ -50,6 +50,7 @@ use snowmock_core::{SfError, SfType};
 
 use crate::date_trunc::civil_from_days;
 use crate::ltz::{input_schema, map_named};
+use crate::{ColumnSpec, assign, detect, sf_type_of};
 
 const DAY: i128 = 86_400_000_000_000;
 
@@ -333,19 +334,14 @@ fn cell_type(cell: &Expr, from: &DataType) -> SfType {
     }
 }
 
-/// Checks the cells that a `VALUES` list has for a column `to` of bytes or of
-/// text, and writes bytes as hexadecimal, which is how a `BINARY` column reads
+/// Checks the cells that a `VALUES` list has for a `column` of bytes or of text, and writes bytes as hexadecimal, which is how a `BINARY` column reads
 /// text. Whether there were any bytes.
 fn hex_cells(
     rows: &mut [Vec<Expr>],
     index: usize,
-    to: &DataType,
+    column: &ColumnSpec,
     schema: &DFSchema,
 ) -> Result<bool> {
-    let failed = |code: &str, what: String| {
-        let message = format!("SQL compilation error:\n{what}");
-        DataFusionError::External(Box::new(SfError::new(code, "22000", message)))
-    };
     // Whether the cells so far are bytes; `None` while all are NULL.
     let mut bytes = None;
     for row in rows {
@@ -372,26 +368,13 @@ fn hex_cells(
         let ty = cell_type(value, &from);
         // Bytes don't go together with anything else in one column.
         if *bytes.get_or_insert(from.is_binary()) != from.is_binary() {
-            return Err(failed(
+            return Err(DataFusionError::External(Box::new(SfError::new(
                 "002013",
-                format!("Invalid data type [{ty}] in VALUES clause"),
-            ));
+                "22000",
+                format!("SQL compilation error:\nInvalid data type [{ty}] in VALUES clause"),
+            ))));
         }
-        let takes = if to.is_binary() {
-            from.is_binary() || from.is_string()
-        } else {
-            !from.is_binary()
-        };
-        if !takes {
-            let column = if to.is_binary() { "BINARY" } else { "VARCHAR" };
-            return Err(failed(
-                "002023",
-                format!(
-                    "Expression type does not match column data type, expecting {column} but got \
-                     {ty}"
-                ),
-            ));
-        }
+        assign::check_type(column, ty).map_err(|e| DataFusionError::External(Box::new(e)))?;
         if from.is_binary() {
             let hex = vec![std::mem::take(value), lit(i64::from(i32::MAX)), lit(false)];
             let udf = Arc::new(crate::sized::varchar_cast());
@@ -405,7 +388,14 @@ fn hex_cells(
 /// types an `INSERT` writes them to, read again. A query has no such columns.
 /// It comes after [`crate::ltz::rewrite`], which writes the cells that are a
 /// `TIMESTAMP_LTZ` and can change which ones are.
-pub(crate) fn exact_cells(plan: LogicalPlan, columns: &[DataType]) -> Result<LogicalPlan> {
+///
+/// A number isn't a date, though its text can be read as one. So a cell with a
+/// number for such a column fails here, with the types of the two.
+pub(crate) fn exact_cells(
+    plan: LogicalPlan,
+    columns: &[ColumnSpec],
+    types: &[DataType],
+) -> Result<LogicalPlan> {
     if columns.is_empty() {
         return Ok(plan);
     }
@@ -415,17 +405,26 @@ pub(crate) fn exact_cells(plan: LogicalPlan, columns: &[DataType]) -> Result<Log
         };
         let schema = DFSchema::empty();
         let mut changed = false;
-        for (index, to) in columns.iter().enumerate() {
+        for (index, (column, to)) in columns.iter().zip(types).enumerate() {
             if to.is_binary() || to.is_string() {
-                changed |= hex_cells(&mut values.values, index, to, &schema)?;
+                changed |= hex_cells(&mut values.values, index, column, &schema)?;
             }
         }
         for row in &mut values.values {
-            for (cell, to) in row.iter_mut().zip(columns) {
+            for (cell, (column, to)) in row.iter_mut().zip(columns.iter().zip(types)) {
                 // A cell that the rewrite before this one changed keeps its name.
                 let mut cell = cell;
                 while let Expr::Alias(alias) = cell {
                     cell = alias.expr.as_mut();
+                }
+                if let Expr::Cast(c) = cell
+                    && detect::reads(to)
+                    && let from = c.expr.get_type(&schema)?
+                    && from.is_numeric()
+                {
+                    sf_type_of(&from)
+                        .and_then(|from| assign::check_type(column, from))
+                        .map_err(|e| DataFusionError::External(Box::new(e)))?;
                 }
                 if let Expr::Cast(c) = cell
                     && !to.is_string()

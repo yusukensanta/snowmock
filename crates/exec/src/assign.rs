@@ -41,7 +41,7 @@ impl From<Vec<ColumnSpec>> for Target {
 
 /// Whether a column of type `to` takes values of type `from`: `Err` with
 /// Snowflake's error if not.
-fn check_type(column: &ColumnSpec, from: SfType) -> SfResult<()> {
+pub(crate) fn check_type(column: &ColumnSpec, from: SfType) -> SfResult<()> {
     let is_timestamp = matches!(
         from,
         SfType::TimestampNtz { .. } | SfType::TimestampLtz { .. } | SfType::TimestampTz { .. }
