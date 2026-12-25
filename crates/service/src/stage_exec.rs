@@ -16,12 +16,12 @@ use snowmock_catalog::{CatalogObject, LoadedFile, Table};
 use snowmock_core::{SfError, SfResult, SfType, Timestamp, Value, civil};
 use snowmock_exec::load::{self, Compression, CsvFormat};
 use snowmock_sql::stage::{
-    CopyInto, CopyItem, Get, List, OptionValue, Options, Put, Remove, StageLocation, StageRef,
-    format_options, list_items, object_name,
+    CopyInto, CopyItem, Get, InferSchema, List, OptionValue, Options, Put, Remove, StageLocation,
+    StageRef, format_options, list_items, object_name,
 };
 use snowmock_sql::{Compiled, ObjName};
-use snowmock_storage::stage::read_parquet;
 use snowmock_storage::stage::{StageStore, StagedFile};
+use snowmock_storage::stage::{parquet_schema, read_parquet};
 
 use crate::catalog_exec::{CatalogExec, Output};
 use crate::{Bind, Column, Mode, Service};
@@ -931,6 +931,94 @@ impl CatalogExec<'_> {
         })
     }
 
+    /// `INFER_SCHEMA`: the columns of the Parquet files at a location, with
+    /// the type each is read as. The files must have the same columns.
+    fn infer_schema(
+        &self,
+        infer: &InferSchema,
+        user: &str,
+        stages: &StageStore,
+    ) -> SfResult<Output> {
+        let argument = |name: &str, value: &OptionValue| match value {
+            OptionValue::Text(text) => Ok(text.clone()),
+            _ => Err(invalid(name, "a value that is not a string")),
+        };
+        let location = snowmock_sql::stage::location(&argument("LOCATION", &infer.location)?)?;
+        let format = vec![(
+            "FORMAT_NAME".to_string(),
+            OptionValue::Text(argument("FILE_FORMAT", &infer.format)?),
+        )];
+        let stage = self.stage(&location, user, "INFER_SCHEMA")?;
+        let format = self.format_of(Some(&OptionValue::Options(format)), &stage)?;
+        let FileFormat::Parquet { binary_as_text } = file_format(&format)? else {
+            return Err(SfError::not_supported(
+                "INFER_SCHEMA for files that are not Parquet",
+            ));
+        };
+        let mut found: Option<Vec<(String, String, bool)>> = None;
+        let mut files = Vec::new();
+        for file in select(stages, &stage, &location.path, None)? {
+            let schema = parquet_schema(stages.read(&file.file.key)?).ok_or_else(|| {
+                SfError::not_supported(format!(
+                    "INFER_SCHEMA from a file that can't be read as Parquet ('{}')",
+                    file.shown
+                ))
+            })?;
+            let columns = schema
+                .fields()
+                .iter()
+                .map(|field| {
+                    let ty =
+                        load::parquet_type(field.data_type(), binary_as_text).ok_or_else(|| {
+                            SfError::not_supported(format!(
+                                "INFER_SCHEMA of the Parquet column '{}' of type {} ('{}')",
+                                field.name(),
+                                field.data_type(),
+                                file.shown
+                            ))
+                        })?;
+                    Ok((field.name().clone(), ty, field.is_nullable()))
+                })
+                .collect::<SfResult<Vec<_>>>()?;
+            if found.as_ref().is_some_and(|first| *first != columns) {
+                return Err(SfError::not_supported(
+                    "INFER_SCHEMA over files whose columns differ",
+                ));
+            }
+            found = Some(columns);
+            files.push(file.shown);
+        }
+        let files = files.join(", ");
+        let rows = found
+            .unwrap_or_default()
+            .into_iter()
+            .enumerate()
+            .map(|(order, (name, ty, nullable))| {
+                let quoted = name.replace('"', "\"\"");
+                vec![
+                    text(name),
+                    text(ty.clone()),
+                    Value::Boolean(nullable),
+                    text(format!("$1:\"{quoted}\"::{ty}")),
+                    text(files.clone()),
+                    number(u64::try_from(order).unwrap_or(u64::MAX)),
+                ]
+            })
+            .collect();
+        Ok(Output {
+            columns: vec![
+                column("COLUMN_NAME", SfType::TEXT),
+                column("TYPE", SfType::TEXT),
+                column("NULLABLE", SfType::Boolean),
+                column("EXPRESSION", SfType::TEXT),
+                column("FILENAMES", SfType::TEXT),
+                column("ORDER_ID", SfType::INTEGER),
+            ],
+            rows,
+            scan: None,
+        })
+    }
+
     /// The options of the file format a `COPY` reads with: the statement's
     /// `FILE_FORMAT`, or else the stage's, or else none (a CSV with the
     /// defaults). A `FORMAT_NAME` among them stands for that file format's.
@@ -1259,6 +1347,25 @@ pub(crate) fn run(
             rows: Vec::new(),
             ..exec.list(&list, user, stages)?
         },
+        (Compiled::InferSchema(infer), mode) => {
+            let both = vec![
+                ("LOCATION".to_string(), infer.location),
+                ("FILE_FORMAT".to_string(), infer.format),
+            ];
+            let mut both = bound(both, exec.binds)?.into_iter().map(|(_, value)| value);
+            let (Some(location), Some(format)) = (both.next(), both.next()) else {
+                return Err(SfError::internal("INFER_SCHEMA arguments"));
+            };
+            let infer = InferSchema { location, format };
+            let out = exec.infer_schema(&infer, user, stages)?;
+            match mode {
+                Mode::Execute => out,
+                Mode::Describe => Output {
+                    rows: Vec::new(),
+                    ..out
+                },
+            }
+        }
         (Compiled::CopyInto(mut copy), Mode::Execute) => {
             copy.options = bound(std::mem::take(&mut copy.options), exec.binds)?;
             exec.copy(&copy, user, stages)?
@@ -2103,6 +2210,89 @@ mod tests {
         let bad =
             format!("COPY INTO t FROM @s/other {parquet} MATCH_BY_COLUMN_NAME = CASE_SENSITIVE");
         assert_eq!(f.error(&bad).code, "SNOWMOCK-0001");
+    }
+
+    #[test]
+    fn infer_schema_lists_the_columns_of_parquet_files() {
+        let f = Fixture::new();
+        f.run("create file format pq type = parquet");
+        f.run("create file format plain type = csv");
+        let infer = |location: &str, format: &str| {
+            format!(
+                "SELECT * FROM TABLE(INFER_SCHEMA(LOCATION => '{location}', FILE_FORMAT => '{format}'))"
+            )
+        };
+        // No files: no columns.
+        assert_eq!(f.texts(&infer("@s", "pq")), Vec::<Vec<String>>::new());
+        f.put_bytes("PUT file:///p.parquet @s/in", "p.parquet", people_parquet());
+        f.put_bytes("PUT file:///q.parquet @s/in", "q.parquet", people_parquet());
+        let out = f.run(&infer("@s/in/", "pq"));
+        assert_eq!(out.kind, crate::StatementKind::Select);
+        assert_eq!(
+            out.columns
+                .iter()
+                .map(|c| c.name.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "COLUMN_NAME",
+                "TYPE",
+                "NULLABLE",
+                "EXPRESSION",
+                "FILENAMES",
+                "ORDER_ID"
+            ]
+        );
+        let files = "s/in/p.parquet, s/in/q.parquet";
+        assert_eq!(
+            f.texts(&infer("@db.public.s/in/", "db.public.pq")),
+            [
+                [
+                    "id",
+                    "NUMBER(38, 0)",
+                    "Boolean(false)",
+                    "$1:\"id\"::NUMBER(38, 0)",
+                    files,
+                    "0"
+                ],
+                [
+                    "Name",
+                    "TEXT",
+                    "Boolean(true)",
+                    "$1:\"Name\"::TEXT",
+                    files,
+                    "1"
+                ],
+                [
+                    "extra",
+                    "TEXT",
+                    "Boolean(false)",
+                    "$1:\"extra\"::TEXT",
+                    files,
+                    "2"
+                ],
+            ]
+        );
+        // With binds, as write_pandas sends it.
+        let bound = f
+            .run_bound(
+                "SELECT * FROM TABLE(INFER_SCHEMA(LOCATION => ?, FILE_FORMAT => ?))",
+                &["@\"DB\".\"PUBLIC\".\"S\"", "pq"],
+            )
+            .unwrap();
+        assert_eq!(bound.rows.len(), 3);
+        // The inferred types are types a table and a COPY cast can have.
+        f.run("create or replace table t (\"id\" NUMBER(38, 0), \"Name\" TEXT)");
+        f.run(
+            "COPY INTO t FROM (SELECT $1:\"id\"::NUMBER(38, 0), $1:\"Name\"::TEXT FROM @s/in/p) \
+             FILE_FORMAT = (TYPE = PARQUET)",
+        );
+        assert_eq!(f.texts("select count(*) from t"), [["2"]]);
+
+        assert_eq!(f.error(&infer("@s", "plain")).code, "SNOWMOCK-0001");
+        assert_eq!(f.error(&infer("@s", "nope")).code, "002003");
+        assert_eq!(f.error(&infer("@nope", "pq")).code, "002003");
+        f.put("PUT file:///a.csv @s/csv", "a.csv", "1,a\n");
+        assert_eq!(f.error(&infer("@s/csv", "pq")).code, "SNOWMOCK-0001");
     }
 
     #[test]
