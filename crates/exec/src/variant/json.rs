@@ -63,9 +63,40 @@ pub enum Duplicates {
     KeepLast,
 }
 
-/// `100069`: text that is not JSON.
-fn bad(reason: impl std::fmt::Display) -> SfError {
-    SfError::new("100069", "22P02", format!("Error parsing JSON: {reason}"))
+/// Why text is not JSON, and where: Snowflake's words and its way to count.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Broken {
+    /// What is wrong, as after `Error parsing JSON: `.
+    pub reason: String,
+    /// The line that the parser had come to, from 1.
+    pub line: u64,
+    /// How many bytes of that line it had taken; the end of the text counts
+    /// as one.
+    pub character: usize,
+}
+
+/// The two errors that Snowflake gives without a place.
+const GARBAGE: &str = "garbage after valid input document";
+const SEVERAL: &str = "more than one document in the input";
+
+impl From<Broken> for SfError {
+    fn from(broken: Broken) -> Self {
+        let Broken {
+            reason,
+            line,
+            character,
+        } = broken;
+        let place = match line {
+            _ if reason == GARBAGE || reason == SEVERAL => String::new(),
+            1 => format!(", pos {character}"),
+            _ => format!(", line {line}, pos {character}"),
+        };
+        Self::new(
+            "100069",
+            "22P02",
+            format!("Error parsing JSON: {reason}{place}"),
+        )
+    }
 }
 
 /// How deep arrays and objects can nest; deeper text fails instead of
@@ -98,19 +129,24 @@ fn is_word(c: char) -> bool {
 impl Parser<'_> {
     /// `reason` with the place where Snowflake had read `read` bytes: the
     /// line, unless it is the first, and the bytes read of that line.
-    fn at(&self, reason: impl std::fmt::Display, read: usize) -> SfError {
-        let before = &self.text.as_bytes()[..read.min(self.text.len())];
-        let lines = before.split(|b| *b == b'\n').count();
-        let start = before
-            .iter()
-            .rposition(|b| *b == b'\n')
-            .map_or(0, |at| at + 1);
-        let pos = read - start;
-        if lines > 1 {
-            bad(format!("{reason}, line {lines}, pos {pos}"))
-        } else {
-            bad(format!("{reason}, pos {pos}"))
+    fn at(&self, reason: impl Into<String>, read: usize) -> Broken {
+        let (line, start) = self.line(read);
+        Broken {
+            reason: reason.into(),
+            line,
+            character: read - start,
         }
+    }
+
+    /// The line, from 1, in which byte `at` is, and where it starts.
+    fn line(&self, at: usize) -> (u64, usize) {
+        let before = &self.text.as_bytes()[..at.min(self.text.len())];
+        let lines = before.split(|b| *b == b'\n').count();
+        let start = before.iter().rposition(|b| *b == b'\n');
+        (
+            u64::try_from(lines).unwrap_or(u64::MAX),
+            start.map_or(0, |at| at + 1),
+        )
     }
 
     fn rest(&self) -> &str {
@@ -138,7 +174,7 @@ impl Parser<'_> {
     }
 
     /// The error for `c` where it can't be. `None` for what starts a value.
-    fn misplaced(&self, c: char) -> Option<SfError> {
+    fn misplaced(&self, c: char) -> Option<Broken> {
         let reason = match c {
             ',' => "misplaced comma".to_string(),
             ':' => "misplaced colon".to_string(),
@@ -150,7 +186,7 @@ impl Parser<'_> {
         Some(self.at(reason, self.with_next()))
     }
 
-    fn invalid(&self, c: char) -> SfError {
+    fn invalid(&self, c: char) -> Broken {
         let shown = match c {
             '\\' => "'\\\\'".to_string(),
             c if c.is_ascii_graphic() => format!("'{c}'"),
@@ -163,7 +199,7 @@ impl Parser<'_> {
     }
 
     /// Fails for an array or object inside `depth` others when that is too deep.
-    fn enter(&self, depth: usize) -> Result<(), SfError> {
+    fn enter(&self, depth: usize) -> Result<(), Broken> {
         if depth >= MAX_DEPTH {
             return Err(self.at("nested too deep", self.with_next()));
         }
@@ -171,7 +207,7 @@ impl Parser<'_> {
     }
 
     /// The value that starts with `c`, the next character.
-    fn value(&mut self, c: char, depth: usize) -> Result<Json, SfError> {
+    fn value(&mut self, c: char, depth: usize) -> Result<Json, Broken> {
         match c {
             '"' | '\'' => self.string(c).map(Json::String),
             '[' => self.array(depth),
@@ -183,7 +219,7 @@ impl Parser<'_> {
     }
 
     /// `true`, `null`, `NaN` and the like, after the `sign` if it has one.
-    fn word(&mut self, sign: Option<char>) -> Result<Json, SfError> {
+    fn word(&mut self, sign: Option<char>) -> Result<Json, Broken> {
         let end = self.run(self.pos, is_word);
         let word = &self.text[self.pos..end];
         let infinite = |v: f64| Json::Number(Number::Double(v));
@@ -207,7 +243,7 @@ impl Parser<'_> {
         Ok(value)
     }
 
-    fn number(&mut self) -> Result<Json, SfError> {
+    fn number(&mut self) -> Result<Json, Broken> {
         let mut sign = self.peek().filter(|c| matches!(c, '+' | '-'));
         if let Some(c) = sign {
             self.pos += 1;
@@ -268,7 +304,7 @@ impl Parser<'_> {
 
     /// Fails when the number from `start` to `end` goes on with something
     /// that is no part of one.
-    fn no_garbage(&self, sign: Option<char>, start: usize, end: usize) -> Result<(), SfError> {
+    fn no_garbage(&self, sign: Option<char>, start: usize, end: usize) -> Result<(), Broken> {
         let stop = self.run(end, |c| is_word(c) || matches!(c, '.' | '+' | '-'));
         if stop == end {
             return Ok(());
@@ -285,7 +321,7 @@ impl Parser<'_> {
     }
 
     /// `0x1F`, a whole number, or `0x1.8`, a double.
-    fn hexadecimal(&mut self) -> Result<Json, SfError> {
+    fn hexadecimal(&mut self) -> Result<Json, Broken> {
         let start = self.pos;
         let whole = self.run(start + 2, |c| c.is_ascii_hexdigit());
         let fraction = self.text[whole..]
@@ -319,7 +355,7 @@ impl Parser<'_> {
     }
 
     /// The four digits of a `\u` escape.
-    fn hex4(&mut self) -> Result<u32, SfError> {
+    fn hex4(&mut self) -> Result<u32, Broken> {
         let mut code = 0;
         for _ in 0..4 {
             let digit = self.peek().and_then(|c| c.to_digit(16)).ok_or_else(|| {
@@ -335,7 +371,7 @@ impl Parser<'_> {
     }
 
     /// The character of an escape, after its backslash; none for a line break.
-    fn escape(&mut self) -> Result<Option<char>, SfError> {
+    fn escape(&mut self) -> Result<Option<char>, Broken> {
         let c = self
             .peek()
             .ok_or_else(|| self.at("unfinished string", self.with_next()))?;
@@ -397,7 +433,7 @@ impl Parser<'_> {
     }
 
     /// The string that starts here with the quotation mark `quote`.
-    fn string(&mut self, quote: char) -> Result<String, SfError> {
+    fn string(&mut self, quote: char) -> Result<String, Broken> {
         self.pos += 1;
         let mut out = String::new();
         loop {
@@ -416,7 +452,7 @@ impl Parser<'_> {
         }
     }
 
-    fn array(&mut self, depth: usize) -> Result<Json, SfError> {
+    fn array(&mut self, depth: usize) -> Result<Json, Broken> {
         self.enter(depth)?;
         self.pos += 1;
         let mut items = Vec::new();
@@ -454,7 +490,7 @@ impl Parser<'_> {
     }
 
     /// The name of an attribute, and how much is read when it is known.
-    fn key(&mut self, c: char) -> Result<(String, usize), SfError> {
+    fn key(&mut self, c: char) -> Result<(String, usize), Broken> {
         if matches!(c, '"' | '\'') {
             let key = self.string(c)?;
             return Ok((key, self.pos));
@@ -473,7 +509,7 @@ impl Parser<'_> {
         Err(self.at(what, self.with_next()))
     }
 
-    fn object(&mut self, depth: usize) -> Result<Json, SfError> {
+    fn object(&mut self, depth: usize) -> Result<Json, Broken> {
         self.enter(depth)?;
         self.pos += 1;
         let mut pairs: Vec<(String, Json)> = Vec::new();
@@ -519,11 +555,15 @@ impl Parser<'_> {
     }
 
     /// The one value of the text; `Undefined` when there is none.
-    fn document(mut self) -> Result<Json, SfError> {
+    fn document(mut self) -> Result<Json, Broken> {
         let Some(first) = self.next() else {
             return Ok(Json::Undefined);
         };
-        let value = self.value(first, 0)?;
+        let value = match first {
+            // A comma after nothing.
+            ',' => Json::Null,
+            first => self.value(first, 0)?,
+        };
         let mut next = self.next();
         // One comma may follow.
         let comma = next == Some(',');
@@ -531,21 +571,24 @@ impl Parser<'_> {
             self.pos += 1;
             next = self.next();
         }
-        let garbage = || bad("garbage after valid input document");
-        let more = || bad("more than one document in the input");
+        let garbage = self.at(GARBAGE, self.with_next());
+        let more = self.at(SEVERAL, self.with_next());
         let Some(c) = next else {
             return Ok(value);
         };
         if matches!(c, '"' | '\'') {
-            return Err(self.string(c).map_or_else(|_| garbage(), |_| more()));
+            return Err(self.string(c).map_or(garbage, |_| more));
+        }
+        if c == ',' {
+            return Err(more);
         }
         if !matches!(first, '"' | '\'' | '[' | '{') {
-            return Err(garbage());
+            return Err(garbage);
         }
         Err(match c {
-            ',' | '[' | '{' => more(),
-            ':' => garbage(),
-            c => self.misplaced(c).unwrap_or_else(garbage),
+            '[' | '{' => more,
+            ':' => garbage,
+            c => self.misplaced(c).unwrap_or(garbage),
         })
     }
 }
@@ -566,6 +609,49 @@ pub fn parse(text: &str, duplicates: Duplicates) -> Result<Option<Json>, SfError
     Ok((value != Json::Undefined).then_some(value))
 }
 
+/// What is wrong with a file of JSON values.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrokenFile {
+    /// The error and its place.
+    pub broken: Broken,
+    /// How many values the file has before it.
+    pub row: u64,
+    /// The line on which the value before it ended, where Snowflake says that
+    /// the broken one starts.
+    pub start: u64,
+}
+
+/// The values of a file. White space or commas can be between them, or
+/// nothing at all.
+///
+/// # Errors
+/// [`BrokenFile`] for the first value that is not JSON.
+pub fn records(text: &str, duplicates: Duplicates) -> Result<Vec<Json>, BrokenFile> {
+    let mut parser = Parser {
+        text,
+        pos: 0,
+        duplicates,
+    };
+    let mut values = Vec::new();
+    loop {
+        let start = parser.pos;
+        let mut first = parser.next();
+        while first == Some(',') {
+            parser.pos += 1;
+            first = parser.next();
+        }
+        let Some(first) = first else {
+            return Ok(values);
+        };
+        let value = parser.value(first, 0).map_err(|broken| BrokenFile {
+            broken,
+            row: u64::try_from(values.len()).unwrap_or(u64::MAX),
+            start: parser.line(start).0,
+        })?;
+        values.push(value);
+    }
+}
+
 /// The value of text that [`Json::stored`] wrote.
 ///
 /// # Errors
@@ -577,7 +663,7 @@ pub fn read(text: &str) -> Result<Json, SfError> {
         duplicates: Duplicates::KeepLast,
     }
     .document()
-    .map_err(|e| SfError::internal(format!("stored VARIANT is not canonical: {}", e.message)))
+    .map_err(|e| SfError::internal(format!("stored VARIANT is not canonical: {}", e.reason)))
 }
 
 /// How a double that has no digits is written.

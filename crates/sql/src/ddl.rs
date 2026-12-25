@@ -210,6 +210,10 @@ fn create_table(ct: &CreateTable) -> SfResult<Compiled> {
     if ct.query.is_some() || ct.like.is_some() || ct.clone.is_some() {
         return Err(SfError::not_supported("CREATE TABLE ... AS / LIKE / CLONE"));
     }
+    // The grants on a replaced table are dropped with it (docs/internals/grants.md).
+    if ct.copy_grants {
+        return Err(SfError::not_supported("CREATE TABLE ... COPY GRANTS"));
+    }
     let mut columns = ct
         .columns
         .iter()

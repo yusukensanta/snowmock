@@ -490,8 +490,12 @@ fn times_from_a_variant_use_the_sessions_zone() {
         ),
         // A number is shown in the session's zone, a string of digits in UTC.
         (
-            "create table tm as select parse_json('1700000000') n, parse_json('\"1700000000\"') s, parse_json('\"1700000000000\"') ms, parse_json('\"-5\"') m, parse_json('\"1700000000.5\"') f",
+            "create table tm (n variant, s variant, ms variant, m variant, f variant)",
             "TableTMsuccessfullycreated.",
+        ),
+        (
+            "insert into tm select parse_json('1700000000') n, parse_json('\"1700000000\"') s, parse_json('\"1700000000000\"') ms, parse_json('\"-5\"') m, parse_json('\"1700000000.5\"') f",
+            "1",
         ),
         (
             "select n::timestamp_ntz::varchar, s::timestamp_ntz::varchar, ms::timestamp_ntz::varchar, m::timestamp_ntz::varchar, s::date::varchar from tm",
@@ -541,10 +545,8 @@ fn a_subquery_with_a_column_of_the_same_name() {
     check(&[
         ("create table na (a int)", "TableNAsuccessfullycreated."),
         ("insert into na values (12), (3)", "2"),
-        (
-            "create table nb as select parse_json('12') a",
-            "TableNBsuccessfullycreated.",
-        ),
+        ("create table nb (a variant)", "TableNBsuccessfullycreated."),
+        ("insert into nb select parse_json('12')", "1"),
         ("select a from na where a in (select a from nb)", "12"),
         ("select a from nb where a in (select a from na)", "12"),
         ("select a from nb where a not in (select a from na)", ""),

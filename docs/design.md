@@ -41,7 +41,7 @@ snowmock follows Snowflake's three layers. Each crate has a rank in [`layers.tom
 | | `catalog` | Metadata of all objects, in memory or SQLite, and the rows of `SHOW` and of `INFORMATION_SCHEMA` views | In use |
 | | `optimizer` | Answers from metadata alone, result cache | Empty (M2) |
 | | `txn` | Transactions over table versions | Empty (M4) |
-| | `governance` | Roles, privileges and policies | Empty (M5) |
+| | `governance` | Roles, privileges and policies | In use: the privileges of each object type; no checks yet |
 | | `telemetry` | Event log, `ACCOUNT_USAGE`, metrics | Empty (M7) |
 | Compute | `exec` | Runs queries with DataFusion, and holds the SQL functions | In use |
 | | `warehouse` | Warehouse state, queues and credits | Empty (M6) |
@@ -123,7 +123,7 @@ Done when the Node.js suite passes and 50% of commands are at L1 or higher. Both
 - ✅ `INSERT OVERWRITE`
 - ✅ Sequences and `AUTOINCREMENT` / `IDENTITY` columns ([sequences](internals/sequences.md))
 - 🟡 Views, `CREATE TABLE … AS` and `LIKE`: at most their definition is stored
-- 🟡 `PUT`, `GET`, `LIST`, `REMOVE` and `COPY INTO <table>` for CSV and Parquet files in internal stages, with `write_pandas` ([stages](internals/stages.md)); `COPY INTO <location>` and JSON are missing
+- 🟡 `PUT`, `GET`, `LIST`, `REMOVE` and `COPY INTO <table>` for CSV, JSON and Parquet files in internal stages, with `write_pandas` ([stages](internals/stages.md)); `COPY INTO <location>` and queries over staged files are missing
 - ⬜ Answers from metadata alone, `EXPLAIN`, `GET_QUERY_OPERATOR_STATS`
 
 Done when a query profile shows pruned partitions.
@@ -161,7 +161,8 @@ Done when the storage model tests and the Python and Go suites pass.
 
 - 🟡 Roles, policies and tags are stored, and have no effect
 - 🟡 Terraform works for warehouses, account roles and users
-- ⬜ Grants, ownership, privilege checks, masking, row access, tag-based policies, access history
+- 🟡 Grants are stored and shown (`GRANT`, `REVOKE`, `SHOW GRANTS`), and nothing is checked ([grants](internals/grants.md))
+- ⬜ `GRANT OWNERSHIP`, privilege checks, masking, row access, tag-based policies, access history
 
 Done when all Terraform samples apply and the next plan shows no changes.
 

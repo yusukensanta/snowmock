@@ -370,6 +370,17 @@ impl MetadataStore for Recording<'_> {
         let _writes = Writes::hold()?;
         self.inner.clear_loads(table)
     }
+    fn grant(&self, grants: Vec<snowmock_catalog::Grant>) -> SfResult<()> {
+        let _writes = Writes::hold()?;
+        self.inner.grant(grants)
+    }
+    fn revoke(&self, revokes: &[snowmock_catalog::Revoke]) -> SfResult<Vec<usize>> {
+        let _writes = Writes::hold()?;
+        self.inner.revoke(revokes)
+    }
+    fn grants(&self) -> SfResult<Vec<snowmock_catalog::Grant>> {
+        self.inner.grants()
+    }
 }
 
 #[cfg(test)]

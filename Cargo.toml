@@ -16,6 +16,7 @@ publish = false            # until the library API is stable
 # first crate starts using it: cargo warns about unused entries.
 snowmock-core = { path = "crates/core" }
 snowmock-catalog = { path = "crates/catalog" }
+snowmock-governance = { path = "crates/governance" }
 snowmock-sql = { path = "crates/sql" }
 snowmock-service = { path = "crates/service" }
 snowmock-exec = { path = "crates/exec" }
