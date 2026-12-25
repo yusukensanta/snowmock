@@ -15,14 +15,20 @@
 //! are. That loses no pushdown: a grand total has no key of its own, and the
 //! engine moves no condition on a column below grouping sets. The engine has the
 //! same fix after version 56
-//! (<https://github.com/apache/datafusion/pull/27117>); this module can go when
-//! that is released.
+//! (<https://github.com/apache/datafusion/pull/27117>).
+//!
+//! With a `GROUP BY` it leaves the volatile conditions above. `HAVING RANDOM() > 0`
+//! is for whole groups, and below the aggregate it took rows out of them, so that
+//! counts and sums were too small (#336). This too is fixed after version 56
+//! (<https://github.com/apache/datafusion/pull/27076>). The module can go when both
+//! are released.
 
 use std::sync::Arc;
 
 use datafusion::common::tree_node::Transformed;
 use datafusion::error::Result;
-use datafusion::logical_expr::{Expr, GroupingSet, LogicalPlan};
+use datafusion::logical_expr::utils::{conjunction, split_conjunction};
+use datafusion::logical_expr::{Expr, Filter, GroupingSet, LogicalPlan};
 use datafusion::optimizer::optimizer::ApplyOrder;
 use datafusion::optimizer::{OptimizerConfig, OptimizerRule};
 
@@ -38,7 +44,8 @@ pub(crate) fn optimizer_rules(
     rules
 }
 
-/// A `push_down_filter` that moves nothing below a grand total.
+/// A `push_down_filter` that moves nothing below a grand total, and no volatile
+/// condition below any aggregate.
 #[derive(Debug)]
 struct KeepAboveTotals(Arc<dyn OptimizerRule + Send + Sync>);
 
@@ -68,8 +75,41 @@ impl OptimizerRule for KeepAboveTotals {
         {
             return Ok(Transformed::no(plan));
         }
+        if let LogicalPlan::Aggregate(aggregate) = below
+            && let Some((volatile, rest)) = volatile_conditions(&plan)
+        {
+            let Some(rest) = rest else {
+                return Ok(Transformed::no(plan));
+            };
+            let aggregate = LogicalPlan::Aggregate(aggregate.clone());
+            let rest = LogicalPlan::Filter(Filter::try_new(rest, Arc::new(aggregate))?);
+            let moved = self.0.rewrite(rest, config)?;
+            if !moved.transformed {
+                return Ok(Transformed::no(plan));
+            }
+            return moved.map_data(|below| {
+                Filter::try_new(volatile, Arc::new(below)).map(LogicalPlan::Filter)
+            });
+        }
         self.0.rewrite(plan, config)
     }
+}
+
+/// The volatile conditions of the filters at the top of `plan`, and the others.
+/// `None` if no condition is volatile.
+fn volatile_conditions(mut plan: &LogicalPlan) -> Option<(Expr, Option<Expr>)> {
+    let (mut volatile, mut rest) = (Vec::new(), Vec::new());
+    while let LogicalPlan::Filter(filter) = plan {
+        for condition in split_conjunction(&filter.predicate) {
+            if condition.is_volatile() {
+                volatile.push(condition.clone());
+            } else {
+                rest.push(condition.clone());
+            }
+        }
+        plan = &filter.input;
+    }
+    Some((conjunction(volatile)?, conjunction(rest)))
 }
 
 /// Whether an aggregate grouped by `keys` returns a row over no input.

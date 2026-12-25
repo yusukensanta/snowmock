@@ -86,6 +86,9 @@ pub struct SessionContext {
     pub user: String,
     /// Current role; never empty (defaults to PUBLIC).
     pub role: String,
+    /// Whether every role of the user is in use beside it (`USE SECONDARY ROLES
+    /// ALL`), or none.
+    pub secondary_roles: bool,
     /// Current warehouse, if any.
     pub warehouse: Option<String>,
     /// Current database, if any.
@@ -564,9 +567,16 @@ impl Service {
             (Some(db), None) => self.catalog.schema(db, "PUBLIC")?.map(|s| s.name),
             (None, _) => None,
         };
+        let user = Ident::normalize(user).as_str().to_string();
+        let stored = self
+            .catalog
+            .object(&snowmock_catalog::grant::account_key("USER", &user))?;
+        let secondary_roles =
+            stored.is_none_or(|user| snowmock_catalog::typed::starts_with_secondary_roles(&user));
         let context = SessionContext {
-            user: Ident::normalize(user).as_str().to_string(),
+            user,
             role: canonical(&requested.role).unwrap_or_else(|| "PUBLIC".to_string()),
+            secondary_roles,
             warehouse: canonical(&requested.warehouse),
             database,
             schema,
@@ -757,16 +767,17 @@ impl Service {
         let mut transfer = None;
         let (columns, rows, scan) = match compiled {
             Compiled::ConstSelect(items) => {
-                let (columns, row) = const_select(s, items, binds, mode).map_err(with_id)?;
-                let rows = match mode {
-                    Mode::Execute => vec![row],
-                    Mode::Describe => Vec::new(),
-                };
-                (columns, rows, None)
+                const_select((s, self.catalog.as_ref()), items, binds, mode).map_err(with_id)?
             }
             Compiled::SetVariables(assignments) => {
-                let out = set_variables(s, assignments, binds, mode, self.clock.now())
-                    .map_err(with_id)?;
+                let out = set_variables(
+                    (s, self.catalog.as_ref()),
+                    assignments,
+                    binds,
+                    mode,
+                    self.clock.now(),
+                )
+                .map_err(with_id)?;
                 (out.0, out.1, None)
             }
             Compiled::SetVariablesFromQuery { names, query } => {
@@ -845,18 +856,18 @@ impl Service {
 }
 
 /// Evaluates a constant SELECT (literals, context functions, binds) to its
-/// columns and its one row. A missing bind is `002049` when executing; when
-/// describing it is a NULL of type TEXT.
+/// columns and its one row, or no row when describing. A missing bind is
+/// `002049` when executing; when describing it is a NULL of type TEXT.
 fn const_select(
-    s: &Session,
+    from: (&Session, &dyn MetadataStore),
     items: Vec<ConstItem>,
     binds: &BTreeMap<usize, Bind>,
     mode: Mode,
-) -> SfResult<(Vec<Column>, Vec<Value>)> {
+) -> SfResult<StatementOutput> {
     let mut columns = Vec::with_capacity(items.len());
     let mut row = Vec::with_capacity(items.len());
     for item in items {
-        let (value, ty, nullable) = const_item(s, item.expr, binds, mode)?;
+        let (value, ty, nullable) = const_item(from, item.expr, binds, mode)?;
         columns.push(Column {
             name: item.name,
             ty,
@@ -864,12 +875,16 @@ fn const_select(
         });
         row.push(value);
     }
-    Ok((columns, row))
+    let rows = match mode {
+        Mode::Execute => vec![row],
+        Mode::Describe => Vec::new(),
+    };
+    Ok((columns, rows, None))
 }
 
 /// One constant expression's value, type and wire nullability.
 fn const_item(
-    s: &Session,
+    (s, catalog): (&Session, &dyn MetadataStore),
     expr: ConstExpr,
     binds: &BTreeMap<usize, Bind>,
     mode: Mode,
@@ -884,7 +899,7 @@ fn const_item(
         ConstExpr::Literal(Value::Null) => (Value::Null, Some(SfType::Varchar { length: 0 })),
         ConstExpr::Literal(v) => (v, None),
         ConstExpr::Typed { value, ty } => (value, Some(ty)),
-        ConstExpr::Context(f) => (context_value(s, f), None),
+        ConstExpr::Context(f) => (context_value(s, catalog, f)?, None),
         ConstExpr::Bind {
             position,
             placeholder,
@@ -925,7 +940,7 @@ fn const_item(
 /// `SET`: evaluates every value first, so a failure sets nothing. Describing
 /// only checks the values.
 fn set_variables(
-    s: &mut Session,
+    (s, catalog): (&mut Session, &dyn MetadataStore),
     assignments: Vec<(String, ConstExpr)>,
     binds: &BTreeMap<usize, Bind>,
     mode: Mode,
@@ -933,7 +948,7 @@ fn set_variables(
 ) -> SfResult<(Vec<Column>, Vec<Vec<Value>>)> {
     let mut evaluated = Vec::with_capacity(assignments.len());
     for (name, expr) in assignments {
-        let (value, ty, _) = const_item(s, expr, binds, mode)?;
+        let (value, ty, _) = const_item((s, catalog), expr, binds, mode)?;
         evaluated.push((name, value, ty));
     }
     if mode == Mode::Execute {
@@ -1047,10 +1062,23 @@ fn variable_literal(
     })
 }
 
-fn context_value(s: &Session, f: ContextFunction) -> Value {
+fn context_value(s: &Session, catalog: &dyn MetadataStore, f: ContextFunction) -> SfResult<Value> {
     let text = |v: &str| Value::Text(v.to_string());
     let opt = |v: &Option<String>| v.as_deref().map_or(Value::Null, text);
-    match f {
+    Ok(match f {
+        ContextFunction::SecondaryRoles => {
+            let (active, requested) = if s.context.secondary_roles {
+                (grant_exec::roles_of(catalog, &s.user)?, "ALL")
+            } else {
+                (Vec::new(), "")
+            };
+            let json = |v: &str| serde_json::Value::from(v).to_string();
+            text(&format!(
+                r#"{{"roles":{},"value":{}}}"#,
+                json(&active.join(",")),
+                json(requested)
+            ))
+        }
         ContextFunction::Version => text(env!("CARGO_PKG_VERSION")),
         ContextFunction::Account => text(&s.account),
         ContextFunction::User => text(&s.user),
@@ -1059,7 +1087,7 @@ fn context_value(s: &Session, f: ContextFunction) -> Value {
         ContextFunction::Database => opt(&s.context.database),
         ContextFunction::Schema => opt(&s.context.schema),
         ContextFunction::Session => text(&s.id.to_string()),
-    }
+    })
 }
 
 fn new_token() -> String {
@@ -8300,7 +8328,7 @@ mod tests {
         ] {
             run(&svc, &token, sql);
         }
-        // LEFT of bytes is text here (#287), IFF mixes both (#466).
+        // LEFT of bytes is text here (#287), IFF mixes both.
         for sql in [
             "insert into b (x) select left(x'3431', 2)",
             "insert into b (x) values (left(x'3431', 2))",
@@ -8324,6 +8352,8 @@ mod tests {
             // A list can't have a value that is built.
             let expected = if sql.contains("parse_json") {
                 "002014"
+            } else if sql.contains("iff(") || sql.contains("= '3431'") {
+                "001038"
             } else {
                 "SNOWMOCK-0001"
             };
@@ -8367,6 +8397,86 @@ mod tests {
             scale: 0,
         };
         assert_eq!(lengths, [[count(0)], [count(1)], [count(4)], [Value::Null]]);
+    }
+
+    #[test]
+    fn bytes_among_bytes_are_no_mix() {
+        let svc = service();
+        let token = login(&svc).session_token;
+        for sql in [
+            "create database d",
+            "create table m (x binary, v varchar, l timestamp_ltz)",
+            "insert into m select x'50', 'P', '2026-01-01 00:00:00'",
+        ] {
+            run(&svc, &token, sql);
+        }
+        let one = Value::Number {
+            unscaled: 1,
+            scale: 0,
+        };
+        for condition in [
+            "x = x'50'",
+            "x = '50'::binary",
+            "x::varchar = '50'",
+            "x in (x'50', x'51')",
+            "x between x'40' and '60'::binary",
+            "x in (select x from m)",
+            "exists (select 1 from m b where b.x = m.x and b.v = m.v)",
+            "coalesce(x, x'41') = iff(v = 'P', x, x'00')",
+            "case x when x'50' then 'a' else 'b' end = 'a'",
+            "case when x is null then 'none' else v end = 'P'",
+            "nvl2(x, 'some', 'none') = 'some'",
+            "x || x = x'5050'",
+            "nvl(x, null) = x'50'",
+            "nvl(null, x) = x'50'",
+            "coalesce(null, x, null) = x'50'",
+            "ifnull(x, null) is not null",
+            // Bytes on Snowflake, text of the same characters here (#287).
+            "left(x, 1) = x'50'",
+            "x in (reverse(x), x'51')",
+            "lpad(x, length(v) + 1, x'41') between x'4150' and x'4151'",
+            "(x, v) = (x'50', 'P')",
+            "concat(x, x'51') = x'5051'",
+            "greatest(x, x'41') = x and v || 'x' = 'Px'",
+            "x is not null and v like 'P%'",
+            "x = x'50' and l > '2020-01-01'",
+        ] {
+            let out = run(
+                &svc,
+                &token,
+                &format!("select count(*) from m where {condition}"),
+            );
+            assert_eq!(out.rows, [[one.clone()]], "{condition}");
+        }
+        let union = "select x, v from m union all select x'51', 'Q' union all select null, null";
+        assert_eq!(run(&svc, &token, union).rows.len(), 3);
+        let nested = format!("with u as ({union}) select count(*) from u join m on u.x = m.x");
+        assert_eq!(run(&svc, &token, &nested).rows, [[one]]);
+        // A mix is found wherever it is, also beside a TIMESTAMP_LTZ.
+        for (sql, code) in [
+            (
+                "with u as (select x || v y from m) select count(*) from u",
+                "001044",
+            ),
+            (
+                "select (select count(*) from m b where b.x = m.v) from m",
+                "001038",
+            ),
+            (
+                "select count(*) from m where x = 'P' and l > '2020-01-01'",
+                "001038",
+            ),
+            ("select 1 from m group by iff(v = 'P', x, 'P')", "001038"),
+            ("select x from m order by nvl(v, x)", "001038"),
+            ("select x'50' = '50'", "001038"),
+            ("select x = ('5' || '0') from m", "001038"),
+            ("select x from m except select v from m", "001790"),
+            ("select lpad(v, length(v), x) from m", "001044"),
+        ] {
+            let error = svc.execute(&token, sql).map(|out| out.rows).unwrap_err();
+            assert_eq!(error.error.code, code, "{sql}: {}", error.error.message);
+            assert!(!error.error.message.contains("snowmock_width"), "{sql}");
+        }
     }
 
     #[test]

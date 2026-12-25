@@ -97,6 +97,9 @@ impl Width {
         if let Some(width) = crate::format_funcs::waiting(expr) {
             return Ok(width);
         }
+        if let Some(width) = crate::format_funcs::number_width(expr, schema)? {
+            return Ok(width);
+        }
         if let Expr::Literal(value, None) = expr {
             if value.is_null() && value.data_type().is_null() {
                 return Ok(Self::Null);
@@ -227,6 +230,14 @@ pub(crate) fn tag(udf: &Arc<ScalarUDF>, expr: Expr, width: Option<Width>) -> Exp
         .and_then(entry)
         .and_then(|(_, v)| v.parse::<i64>().ok());
     udf.call(vec![expr, lit(ScalarValue::Int64(value))])
+}
+
+/// `expr` without the [`tag`] around it.
+pub(crate) fn untagged(expr: &Expr) -> &Expr {
+    match expr {
+        Expr::ScalarFunction(f) if f.func.name() == TAG => f.args.first().unwrap_or(expr),
+        _ => expr,
+    }
 }
 
 /// The engine function behind [`tag`].
