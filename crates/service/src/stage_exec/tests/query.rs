@@ -110,6 +110,13 @@ fn the_fields_of_staged_records_are_columns() {
         ["$1", "$2", "$1::INT", "TRIM($1)", "$1||$2", "$01"]
     );
     assert_eq!(names(&f, "select $1, $1 from @c"), ["$1", "$1"]);
+    let sql = "select (select count(*) from @c), exists(select 1 from @c/a.csv t) from t";
+    let written = [
+        "(SELECT COUNT(*) FROM @C)",
+        "EXISTS(SELECT 1 FROM @C/A.CSV T)",
+    ];
+    assert_eq!(names(&f, sql), written);
+    check(&f, &[("select $4096 from @c/a.csv", "NULL NULL")]);
     f.run("set v = 'one'");
     check(
         &f,
@@ -241,6 +248,27 @@ fn staged_files_are_a_source_like_any_other() {
                 "select name from t where id in (select $1 from @c/a.csv where $2 = 'one')",
                 "tone",
             ),
+            // A field by its place is the outer one, whatever the inner source has.
+            (
+                "select x from (select $1::int + 100 as x, $2 as y, $1::int as id from @c/a.csv) \
+                 where exists (select 1 from t where $3 = id and name = 'tone')",
+                "101",
+            ),
+            (
+                "select x, (select max(name) from t where $3 = id) from \
+                 (select $1::int + 100 as x, $2 as y, $1::int as id from @c/a.csv)",
+                "101|tone 102|ttwo",
+            ),
+            (
+                "select id from t where '3' in \
+                 (select $1 from @c union all select $2 from @c order by $1 limit 3)",
+                "1 2",
+            ),
+            (
+                "select * from t, (select $1 k from @c/a.csv) where k = id",
+                "1|tone|1 2|ttwo|2",
+            ),
+            ("select * from (select 1 as x), @c/a.csv", "1 1"),
             // Wildcards don't show staged files.
             (
                 "select * from t, @c/a.csv s where s.$1 = t.id",
@@ -358,6 +386,16 @@ fn what_a_staged_location_does_not_have_fails() {
                 "42601",
                 "ambiguous column name '$1'",
             ),
+        ],
+    );
+}
+
+#[test]
+fn names_that_no_source_has_fail() {
+    let f = recorded();
+    check_errors(
+        &f,
+        &[
             (
                 "select a from @c",
                 "000904",
@@ -375,6 +413,24 @@ fn what_a_staged_location_does_not_have_fails() {
                 "000904",
                 "42000",
                 "position 7\ninvalid identifier 'T.$1'",
+            ),
+            (
+                "select $4097 from @c",
+                "001431",
+                "42601",
+                "column '$4097' does not exist",
+            ),
+            (
+                "select $99999999999 from @c",
+                "000904",
+                "42000",
+                "invalid identifier '$99999999999'",
+            ),
+            (
+                "select $999999999999999999999 from @c",
+                "000904",
+                "42000",
+                "invalid identifier '$999999999999999999999'",
             ),
             (
                 "select $0 from @c",
@@ -511,4 +567,12 @@ fn describing_a_query_reads_no_file() {
     let names: Vec<&str> = out.columns.iter().map(|c| c.name.as_str()).collect();
     assert_eq!(names, ["$1", "METADATA$FILE_ROW_NUMBER"]);
     assert_eq!(out.rows.len(), 0);
+}
+
+#[test]
+fn an_order_by_place_never_sorts_by_another_column() {
+    let f = recorded();
+    // Snowflake sorts by the source's column here (recorded): -1, -2.
+    let sql = "select -a as a from (select $1::int as a from @c/a.csv) order by $1";
+    assert_eq!(f.error(sql).code, "SNOWMOCK-0001");
 }

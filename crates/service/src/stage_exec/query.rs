@@ -151,16 +151,11 @@ impl CatalogExec<'_> {
             comment: None,
             columns: Vec::new(),
         };
-        // A JSON record is kept even when no name reads it.
-        let kept = match format {
-            FileFormat::Json(_) => 1,
-            _ => last,
-        };
         let mut into = Loading {
             table: &table,
             columns: &[],
             cells: Vec::new(),
-            fields: vec![Vec::new(); kept],
+            fields: read.fields.iter().map(|n| (*n, Vec::new())).collect(),
             origins: Vec::new(),
         };
         let mut digests: BTreeMap<std::rc::Rc<str>, String> = BTreeMap::new();
@@ -175,12 +170,6 @@ impl CatalogExec<'_> {
                 FileFormat::Parquet { .. } => Err(SfError::internal("staged Parquet files")),
             }
             .map_err(|e| of_query(e, last))?;
-            // Only what the query reads stays in memory.
-            for (n, values) in (1..).zip(&mut into.fields) {
-                if !read.fields.contains(&n) {
-                    *values = Vec::new();
-                }
-            }
             digests.insert(path.into(), file.file.md5.clone());
         }
 
@@ -228,10 +217,8 @@ impl CatalogExec<'_> {
             fill: None,
         };
         let mut held: Vec<(ColumnSpec, HeldColumn<'_>)> = Vec::new();
-        for (n, values) in (1..).zip(&from.fields) {
-            if read.fields.contains(&n) {
-                held.push((spec(format!("${n}"), field_type), HeldColumn::Texts(values)));
-            }
+        for (n, values) in &from.fields {
+            held.push((spec(format!("${n}"), field_type), HeldColumn::Texts(values)));
         }
         let nanos = |at: Timestamp| i128::from(at.as_micros()) * 1000;
         let scanned = Value::TimestampLtz(nanos(self.now));

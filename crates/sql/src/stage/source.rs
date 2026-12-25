@@ -47,6 +47,17 @@ fn not_constant(argument: &str) -> SfError {
 }
 
 impl Scanner<'_> {
+    /// The word at the cursor, in upper case, without moving the cursor.
+    fn peek_word(&mut self) -> String {
+        match self.peek() {
+            Ok(Some(Tok::Word {
+                text,
+                quoted: false,
+            })) => text.to_ascii_uppercase(),
+            _ => String::new(),
+        }
+    }
+
     /// The location at the cursor and the arguments after it.
     fn staged_source(&mut self) -> SfResult<StagedSource> {
         self.skip();
@@ -193,10 +204,19 @@ pub(crate) fn mark(sql: &str) -> SfResult<Cow<'_, str>> {
     // Whether a table can stand at the cursor.
     let mut table = false;
     let mut before = None;
+    // Whether the statement is one that joins its source to a table it changes.
+    let verb = s.peek_word();
+    let changes = ["MERGE", "UPDATE", "DELETE"].contains(&verb.as_str());
     loop {
         s.skip();
         let start = s.pos;
         if table && (s.rest().starts_with('@') || s.rest().starts_with("'@")) {
+            if changes && outer.is_empty() {
+                return Err(SfError::not_supported(
+                    "a staged location as the source of a MERGE, UPDATE or DELETE itself; read it \
+                     in a subquery (USING (SELECT $1 AS a FROM @s) t)",
+                ));
+            }
             s.staged_source()?;
             out.push_str(&sql[copied..start]);
             out.push('"');
@@ -226,11 +246,11 @@ pub(crate) fn mark(sql: &str) -> SfResult<Cow<'_, str>> {
                 false
             }
             Tok::Comma => level.tables,
-            // `$from` is a variable.
+            // `$from` is a variable, `v:from` a path and `t.from` a column.
             Tok::Word {
                 text,
                 quoted: false,
-            } if before != Some(Tok::Other('$')) => {
+            } if !matches!(before, Some(Tok::Other('$' | ':') | Tok::Period)) => {
                 let word = text.to_ascii_uppercase();
                 let distinct = matches!(&before, Some(Tok::Word { text, quoted: false })
                     if text.eq_ignore_ascii_case("DISTINCT"));
@@ -263,6 +283,30 @@ pub(crate) fn mark(sql: &str) -> SfResult<Cow<'_, str>> {
     }
     out.push_str(&sql[copied..]);
     Ok(Cow::Owned(out))
+}
+
+/// `text` with the locations as they were written, where [`mark`] put names.
+pub(crate) fn unmarked(text: &str) -> Cow<'_, str> {
+    let start = format!("\"{MARK}");
+    if !text.contains(&start) {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some((before, name)) = rest.split_once(&start) {
+        out.push_str(before);
+        let mut chars = name.char_indices().peekable();
+        rest = "";
+        while let Some((at, c)) = chars.next() {
+            if c == '"' && chars.next_if(|(_, next)| *next == '"').is_none() {
+                rest = &name[at + 1..];
+                break;
+            }
+            out.push(c);
+        }
+    }
+    out.push_str(rest);
+    Cow::Owned(out)
 }
 
 /// Whether a table name stands for a staged location.
@@ -326,7 +370,10 @@ mod tests {
                 "select $1 from (@s /* c */ ( pattern => '.*[)]' ) )",
                 vec!["@s /* c */ ( pattern => '.*[)]' )"],
             ),
-            ("merge into t using @s s on t.a = s.$1", vec!["@s"]),
+            (
+                "merge into t using (select $1 a from @s) s on t.a = s.a",
+                vec!["@s"],
+            ),
             ("insert into t select $1 from @s", vec!["@s"]),
         ] {
             assert_eq!(found(sql), locations, "{sql}");
@@ -346,6 +393,7 @@ mod tests {
             "update t set a = 'x', b = '@s'",
             "select 1 from t group by a, '@s'",
             "select $from, '@s'",
+            "select v:from, '@s', t.from, '@s', v:a.join, '@s' from t",
             "select 1 from t where a in ('x', '@s')",
             "select $$ from @s $$",
             "select ' from @s",
@@ -380,6 +428,26 @@ mod tests {
         let source = read("select $1 from '@s/a (b)' (file_format => 'f')");
         assert_eq!(source.location.path, "a (b)");
         assert_eq!(source.format.as_deref(), Some("f"));
+    }
+
+    #[test]
+    fn a_marked_text_can_be_read_as_it_was() {
+        let sql = r#"(select 1 from @"a ""b".s (pattern => '"x"'), '@t') || "c""#;
+        let marked = mark(sql).unwrap();
+        assert_ne!(marked, sql);
+        assert_eq!(unmarked(&marked), sql);
+        assert_eq!(unmarked("a + \"b\""), "a + \"b\"");
+    }
+
+    #[test]
+    fn a_location_is_no_source_of_a_change() {
+        for sql in [
+            "merge into t using @s s on t.a = s.$1 when matched then delete",
+            "update t set a = s.$1 from @s s",
+            "delete from t using '@s' s where t.a = s.$1",
+        ] {
+            assert_eq!(mark(sql).unwrap_err().code, "SNOWMOCK-0001", "{sql}");
+        }
     }
 
     #[test]

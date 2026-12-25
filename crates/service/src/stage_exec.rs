@@ -8,7 +8,7 @@
 //! driver where to upload to or download from, and the transfer goes over
 //! HTTP through [`Service::stage_put`] and [`Service::stage_read`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
 use snowmock_catalog::object_types::{self, ObjectType};
@@ -462,13 +462,17 @@ fn plan(
         .map(Plan::Items)
 }
 
+/// The `n` of each field `"$<n>"` that `expr` reads.
+fn fields_of(expr: &str) -> impl Iterator<Item = usize> {
+    let names = expr.split("\"$").skip(1);
+    names
+        .filter_map(|rest| rest.split_once('"')?.0.parse().ok())
+        .filter(|n| *n > 0)
+}
+
 /// The highest `n` of the fields `"$<n>"` that `expr` reads, or 0.
 fn fields_read(expr: &str) -> usize {
-    expr.split("\"$")
-        .skip(1)
-        .filter_map(|rest| rest.split_once('"')?.0.parse().ok())
-        .max()
-        .unwrap_or(0)
+    fields_of(expr).max().unwrap_or(0)
 }
 
 /// The source that one item of a transformation names, for a column of type `ty`.
@@ -571,8 +575,8 @@ fn csv_rows(
                         .unwrap_or((record.line, 1)),
                 );
             }
-            for (index, field) in into.fields.iter_mut().enumerate() {
-                field.push(record.fields.get(index).cloned().flatten());
+            for (n, field) in &mut into.fields {
+                field.push(record.fields.get(*n - 1).cloned().flatten());
             }
         } else {
             if format.error_on_column_count_mismatch && record.fields.len() != into.cells.len() {
@@ -629,7 +633,9 @@ fn json_rows(
                 column.push(record.attribute(name, *case_sensitive));
             }
         } else {
-            into.fields[0].push(record.stored());
+            for (_, field) in &mut into.fields {
+                field.push(record.stored());
+            }
         }
         into.origins.push(Origin {
             file: name.clone(),
@@ -957,8 +963,8 @@ struct Loading<'a> {
     /// The values of each target column; none for one that gets an
     /// expression's.
     cells: Vec<Vec<Option<String>>>,
-    /// The values of the fields `$1`, `$2`, … as far as expressions read them.
-    fields: Vec<Vec<Option<String>>>,
+    /// The number and the values of each field `$n` that expressions read.
+    fields: Vec<(usize, Vec<Option<String>>)>,
     /// Where each row comes from; empty for Parquet files.
     origins: Vec<Origin>,
 }
@@ -1125,19 +1131,19 @@ fn cast_name(ty: SfType) -> String {
     }
 }
 
-/// How many fields of a record the expressions of the plan read.
-fn expression_fields(plan: &Plan, format: &FileFormat) -> usize {
+/// The fields of a record that the expressions of the plan read, by number.
+fn expression_fields(plan: &Plan, format: &FileFormat) -> BTreeSet<usize> {
     match (plan, format) {
-        (Plan::Items(_) | Plan::Positional, FileFormat::Json(_)) => 1,
+        (Plan::Items(_) | Plan::Positional, FileFormat::Json(_)) => BTreeSet::from([1]),
         (Plan::Items(sources), _) => sources
             .iter()
-            .map(|source| match source {
-                Source::Expr(expr) => fields_read(expr),
-                _ => 0,
+            .filter_map(|source| match source {
+                Source::Expr(expr) => Some(fields_of(expr)),
+                _ => None,
             })
-            .max()
-            .unwrap_or(0),
-        _ => 0,
+            .flatten()
+            .collect(),
+        _ => BTreeSet::new(),
     }
 }
 
@@ -1715,7 +1721,10 @@ impl CatalogExec<'_> {
             table: &table,
             columns: &columns,
             cells: vec![Vec::new(); columns.len()],
-            fields: vec![Vec::new(); expression_fields(&plan, &format)],
+            fields: expression_fields(&plan, &format)
+                .into_iter()
+                .map(|n| (n, Vec::new()))
+                .collect(),
             origins: Vec::new(),
         };
         let mut done: Vec<(Selected, FileLoad)> = Vec::with_capacity(selected.len());
@@ -1861,7 +1870,7 @@ impl CatalogExec<'_> {
         for (i, values) in cells.iter().enumerate().filter(|(_, v)| !v.is_empty()) {
             held.push((spec(format!("$c{i}"), given), HeldColumn::Texts(values)));
         }
-        for (i, values) in (1..).zip(&read.fields) {
+        for (i, values) in &read.fields {
             held.push((spec(format!("${i}"), given), HeldColumn::Texts(values)));
         }
         let items: Vec<String> = columns

@@ -17,9 +17,9 @@ use std::ops::ControlFlow;
 use snowmock_core::{SfError, SfResult};
 use sqlparser::ast::{
     Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, JoinConstraint, JoinOperator,
-    ObjectName, ObjectNamePart, Query, Select, SelectItem, SelectItemQualifiedWildcardKind,
-    SetExpr, TableAlias, TableFactor, TableWithJoins, Value, VisitMut, VisitorMut,
-    WildcardAdditionalOptions, visit_relations,
+    ObjectName, ObjectNamePart, OrderBy, Query, Select, SelectItem,
+    SelectItemQualifiedWildcardKind, SetExpr, TableAlias, TableFactor, TableWithJoins, Value,
+    VisitMut, VisitorMut, WildcardAdditionalOptions, visit_relations,
 };
 use sqlparser::tokenizer::Span;
 
@@ -39,6 +39,22 @@ pub const METADATA: [&str; 5] = [
 
 /// The name that a staged location without an alias has.
 const DEFAULT_ALIAS: &str = "STAGE";
+
+/// The highest `n` of a field `$n` of staged files (recorded).
+const FIELDS: usize = 4096;
+
+/// How the name of a subquery without one starts: with a control character,
+/// so that no name that someone wrote is the same.
+const UNNAMED: char = '\u{1e}';
+
+fn named(name: &str) -> TableAlias {
+    TableAlias {
+        explicit: true,
+        name: Ident::with_quote('"', name),
+        columns: Vec::new(),
+        at: None,
+    }
+}
 
 /// Staged files as a query reads them.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,7 +85,7 @@ pub(crate) fn reads(query: &Query) -> bool {
 fn number(name: &str) -> Option<usize> {
     let digits = name.strip_prefix('$')?;
     let all = !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit());
-    all.then(|| digits.parse().ok()).flatten()
+    all.then(|| digits.parse().unwrap_or(usize::MAX))
 }
 
 /// `$1`, which the parser takes for a placeholder, as the column of that
@@ -80,8 +96,12 @@ pub(crate) fn field(expr: &mut Expr) {
             if let Value::Placeholder(name) = &value.value
                 && let Some(n) = number(name)
             {
-                *expr =
-                    Expr::Identifier(Ident::with_quote_and_span('"', value.span, format!("${n}")));
+                let name = if n == usize::MAX {
+                    name.clone()
+                } else {
+                    format!("${n}")
+                };
+                *expr = Expr::Identifier(Ident::with_quote_and_span('"', value.span, name));
             }
         }
         Expr::CompoundIdentifier(ids) => {
@@ -188,12 +208,21 @@ struct Frame {
     /// The names of the result, once the visitor has left the `SELECT` for
     /// the `ORDER BY` after it.
     results: Option<Vec<String>>,
+    /// Whether a name that isn't found here is not looked for further out.
+    closed: bool,
 }
 
 impl Frame {
     fn visible(&self) -> &[Source] {
         &self.sources[..self.limits.last().copied().unwrap_or(self.sources.len())]
     }
+}
+
+/// What a query consists of.
+enum Body {
+    Select(*const Select),
+    /// A set operation, with the names of its result if they are known.
+    Other(Vec<String>),
 }
 
 struct Resolver<'a> {
@@ -203,8 +232,10 @@ struct Resolver<'a> {
     ctes: Ctes<Option<Vec<String>>>,
     /// The `SELECT` that each query around the cursor consists of, whose
     /// names its `ORDER BY` can read.
-    bodies: Vec<Option<*const Select>>,
+    bodies: Vec<Body>,
     frames: Vec<Frame>,
+    /// How many subqueries without a name were given one.
+    unnamed: usize,
     found: Vec<StagedRead>,
 }
 
@@ -324,12 +355,7 @@ impl Resolver<'_> {
                 let written = ObjName(parts(name));
                 let columns = if is_staged(&written) {
                     if alias.is_none() {
-                        *alias = Some(TableAlias {
-                            explicit: true,
-                            name: Ident::with_quote('"', DEFAULT_ALIAS),
-                            columns: Vec::new(),
-                            at: None,
-                        });
+                        *alias = Some(named(DEFAULT_ALIAS));
                     }
                     Columns::Staged(self.staged(written)?)
                 } else if args.is_some() {
@@ -349,10 +375,18 @@ impl Resolver<'_> {
             }
             TableFactor::Derived {
                 subquery, alias, ..
-            } => (
-                alias.clone(),
-                known_columns(&subquery.body).map_or(Columns::Unknown, Columns::Known),
-            ),
+            } => {
+                // A name for the columns that are found by their place, so
+                // that no other source around them can have it.
+                if alias.is_none() {
+                    self.unnamed += 1;
+                    *alias = Some(named(&format!("{UNNAMED}{}", self.unnamed)));
+                }
+                (
+                    alias.clone(),
+                    known_columns(&subquery.body).map_or(Columns::Unknown, Columns::Known),
+                )
+            }
             _ => (None, Columns::Unknown),
         };
         if let Some(alias) = alias.as_ref().filter(|a| !a.columns.is_empty()) {
@@ -413,6 +447,7 @@ impl Resolver<'_> {
             sources,
             limits: Vec::new(),
             results: None,
+            closed: false,
         });
         self.check_items(select)
     }
@@ -457,9 +492,13 @@ impl Resolver<'_> {
         };
         let start = qualifier.unwrap_or(name).span;
         let mut any = false;
-        for frame in self.frames.iter().rev() {
+        for (at, frame) in self.frames.iter().enumerate().rev() {
             // After the SELECT, a name of the result comes first.
             if qualifier.is_none() && frame.results.iter().flatten().any(|r| *r == name.value) {
+                return Ok(None);
+            }
+            if frame.closed {
+                // The engine finds the name, or fails.
                 return Ok(None);
             }
             let sources = frame.visible();
@@ -494,9 +533,35 @@ impl Resolver<'_> {
                     }
                 }
             };
+            if let Some(name) = &source.name
+                && let mut inner = self.frames[at + 1..].iter()
+                && inner.any(|f| f.visible().iter().any(|s| s.is(&name.value)))
+            {
+                return Err(SfError::not_supported(format!(
+                    "'{}' of an outer source whose name '{}' an inner one has too",
+                    written(),
+                    name.value
+                )));
+            }
             let column = match &source.columns {
-                Columns::Staged(at) => {
-                    let read = &mut self.found[*at];
+                Columns::Staged(_) if field.is_some_and(|n| n > FIELDS) => {
+                    // Beyond 32 bits it is no field at all (recorded).
+                    let is_field = field.is_some_and(|n| i32::try_from(n).is_ok());
+                    return Err(if is_field {
+                        SfError::new(
+                            "001431",
+                            "42601",
+                            format!(
+                                "SQL compilation error:\ncolumn '{}' does not exist",
+                                name.value
+                            ),
+                        )
+                    } else {
+                        invalid_identifier(&written(), start)
+                    });
+                }
+                Columns::Staged(index) => {
+                    let read = &mut self.found[*index];
                     if let Some(n) = field {
                         read.fields.insert(n);
                     }
@@ -589,7 +654,7 @@ fn all_of(source: &Source) -> SfResult<SelectItem> {
         (None, Some(alias)) => ObjectName::from(vec![alias.clone()]),
         (None, None) => {
             return Err(SfError::not_supported(
-                "SELECT * over a staged location and a subquery without a name",
+                "SELECT * over a staged location and a source without a name",
             ));
         }
     };
@@ -698,17 +763,37 @@ impl VisitorMut for Resolver<'_> {
             }
         });
         self.bodies.push(match query.body.as_ref() {
-            SetExpr::Select(select) => Some(std::ptr::from_ref(select.as_ref())),
-            _ => None,
+            SetExpr::Select(select) => Body::Select(std::ptr::from_ref(select.as_ref())),
+            other => Body::Other(known_columns(other).unwrap_or_default()),
         });
         ControlFlow::Continue(())
     }
 
     fn post_visit_query(&mut self, query: &mut Query) -> ControlFlow<SfError> {
-        if self.bodies.pop().flatten().is_some() {
+        if matches!(self.bodies.pop(), Some(Body::Select(_))) {
             self.frames.pop();
         }
         self.ctes.leave(query);
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_order_by(&mut self, _: &mut OrderBy) -> ControlFlow<SfError> {
+        // The one after a set operation reads its result only.
+        if let Some(Body::Other(names)) = self.bodies.last() {
+            self.frames.push(Frame {
+                sources: Vec::new(),
+                limits: Vec::new(),
+                results: Some(names.clone()),
+                closed: true,
+            });
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_order_by(&mut self, _: &mut OrderBy) -> ControlFlow<SfError> {
+        if let Some(Body::Other(_)) = self.bodies.last() {
+            self.frames.pop();
+        }
         ControlFlow::Continue(())
     }
 
@@ -717,8 +802,7 @@ impl VisitorMut for Resolver<'_> {
     }
 
     fn post_visit_select(&mut self, select: &mut Select) -> ControlFlow<SfError> {
-        let body = self.bodies.last().copied().flatten();
-        if body.is_some_and(|body| std::ptr::eq(body, select)) {
+        if matches!(self.bodies.last(), Some(Body::Select(body)) if std::ptr::eq(*body, select)) {
             if let Some(frame) = self.frames.last_mut() {
                 let names = select.projection.iter().filter_map(|item| match item {
                     SelectItem::ExprWithAlias { alias, .. } => Some(alias.value.clone()),
@@ -786,6 +870,7 @@ impl SqlQuery {
             ctes: Ctes::new(),
             bodies: Vec::new(),
             frames: Vec::new(),
+            unnamed: 0,
             found: Vec::new(),
         };
         if let ControlFlow::Break(e) = VisitMut::visit(&mut *out.query, &mut resolver) {
