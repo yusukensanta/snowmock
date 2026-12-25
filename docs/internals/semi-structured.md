@@ -40,11 +40,13 @@ The representation and the reasons for it are in [ADR 0012](../adr/0012-semi-str
 
    | Value inside | `VARCHAR` | number, `FLOAT` | `BOOLEAN` | `DATE`, `TIME` | timestamps |
    | --- | --- | --- | --- | --- | --- |
-   | string | its content | converted, else `100071` | converted, else `100071` | converted, else `100071` | converted, else `100071`; a whole number in a string (also for `DATE`) counts from 1970 in UTC, in seconds or, from 31536000000 on, in smaller units |
+   | string | its content | converted, else `100071` | converted, else `100071` | converted, else `100071` | converted, else `100071` |
    | number | its digits; a double as a `FLOAT` | the number | `100071` | `100071` | seconds since 1970, in the session's zone |
    | boolean | `true`, `false` | 1, 0 | the boolean | `100071` | `100071` |
    | JSON `null` | NULL | NULL | NULL | NULL | NULL |
    | array, object | the compact text | `100071` | `100071` | `100071` | `100071` |
+
+   A string is read as a date, a time or a timestamp by the rules for any string ([casts](casts.md)): `"12/25/2026"` is a `DATE`, and `"1700000000"` counts seconds in UTC, while the number `1700000000` is shown in the session's zone.
 
    An `OBJECT` or `ARRAY` casts only to `VARCHAR` (`001007`), and `TRY_CAST` takes none of the three (`001065`).
 7. **Path access** (`variant/path.rs`). `snowmock-sql` rewrites `v:a.b`, `v['a']` and `v[0]` to one call of `get` for each step, `get(get(v, 'a'), 'b')`, before it puts names in canonical form, so a key keeps the case it is written in. `get(v, key)` gives the attribute of an object for a string and the element of an array for a whole number, counted from 0 and rounded, as a `VARIANT`. A key that isn't there, an index outside the array, a value of the other kind and a place that holds a SQL NULL give NULL. `get_path(v, 'a.b[0]')` does the same for a constant path of names, `[index]` and `['name']` steps, separated by `.` or `:`.
@@ -89,8 +91,6 @@ What the sections above say was recorded on 2026-12-25 over the SQL API (the tex
 - [ ] `SELECT ARRAY_REPEAT(REPEAT('x', 1000000), 1000)`, more than the 128 MiB a value can have. snowmock: `SNOWMOCK-0001`.
 - [ ] A JSON file with U+00A0 between values or an octal escape such as `"\400"`. The parser follows what `PARSE_JSON` gives for each; `COPY INTO` with them isn't recorded.
 - [ ] `UPDATE t SET v = ?` with a string bound, the same with `$x`, `(?)` and `?::VARCHAR`. snowmock: reads the first two as JSON, like a constant, and fails with `002023` for the others.
-- [ ] `PARSE_JSON('"1700000000000000"')::TIMESTAMP_NTZ` and one with 19 digits. snowmock: micro- and nanoseconds, as the documentation says; seconds and milliseconds are recorded.
-- [ ] `PARSE_JSON('"1700000000"')::TIME`. snowmock: `100071`.
 - [ ] `SELECT ARRAY_TO_STRING(ARRAY_CONSTRUCT(PARSE_JSON('null')), ',')`. snowmock: an empty string.
 - [ ] `SELECT OBJECT_CONSTRUCT(*) FROM a JOIN b ON …` where both have a column of one name. snowmock: `100103`.
 - [ ] The messages of paths other than those in the test of `variant/path.rs`, such as `a['b]`, `a]` and `[1]x`.

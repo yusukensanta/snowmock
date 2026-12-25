@@ -757,3 +757,28 @@ fn a_default_has_to_be_of_the_columns_kind() {
         }
     }
 }
+
+#[test]
+fn a_string_in_a_variant_is_a_date_as_any_string() {
+    check(&[
+        (
+            r#"select parse_json('"12/25/2026"')::date::varchar, parse_json('"25-Dec-2026"')::date::varchar, parse_json('"20240102"')::date::varchar, parse_json('"2024-01-02 03:04"')::date::varchar"#,
+            "2026-12-25|2026-12-25|1970-08-23|2024-01-02",
+        ),
+        (
+            r#"select parse_json('"12/25/2026 01:02:03"')::timestamp_ntz::varchar, parse_json('" 1700000000"')::timestamp_ntz::varchar, parse_json('"1700000000000000"')::timestamp_ntz::varchar, parse_json('"2024-01-02T03:04:05Z"')::timestamp_ntz::varchar"#,
+            "2026-12-2501:02:03.000|2023-11-1422:13:20.000|2023-11-1422:13:20.000|2024-01-0203:04:05.000",
+        ),
+        (
+            r#"select parse_json('"1700000000"')::time::varchar, parse_json('"01:02 PM"')::time::varchar"#,
+            "22:13:20|13:02:00",
+        ),
+        (
+            r#"select parse_json('"+1700000000"')::timestamp_ntz"#,
+            "100071",
+        ),
+        (r#"select parse_json('"25/12/2026"')::date"#, "100071"),
+        (r#"select parse_json('"Dec 25 2026"')::date"#, "100071"),
+        (r#"select parse_json('""')::date"#, "100071"),
+    ]);
+}

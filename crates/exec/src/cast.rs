@@ -49,7 +49,8 @@ pub(crate) fn numeric_not_recognized(value: &str) -> SfError {
     not_recognized("100038", "Numeric value", value)
 }
 
-fn not_recognized(code: &str, what: &str, value: &str) -> SfError {
+/// The error for a string that isn't a value of the type `what`.
+pub(crate) fn not_recognized(code: &str, what: &str, value: &str) -> SfError {
     let state = if what == "Date" || what == "Time" || what == "Timestamp" {
         "22007"
     } else {

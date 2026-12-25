@@ -16,7 +16,7 @@ use arrow::array::{Array, ArrayRef, AsArray, StringArray, StringBuilder};
 use arrow::compute::cast;
 use arrow::datatypes::{
     DataType, Decimal128Type, Field, FieldRef, Float32Type, Float64Type, Int8Type, Int16Type,
-    Int32Type, Int64Type, TimeUnit, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
+    Int32Type, Int64Type, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
 };
 use datafusion::common::ScalarValue;
 use datafusion::error::{DataFusionError, Result};
@@ -29,6 +29,7 @@ use datafusion::prelude::lit;
 use snowmock_core::{SfError, SfResult, SfType, Value, civil};
 
 use crate::date_trunc::local;
+use crate::detect;
 
 use super::arrays::invalid_types;
 use super::json::{self, Duplicates, Json, Number};
@@ -326,20 +327,9 @@ fn out_of_range(number: Number) -> SfError {
     )
 }
 
-/// Whether the engine casts `text` to one of `types`.
-fn casts(text: &str, types: &[DataType]) -> bool {
-    let column: ArrayRef = Arc::new(StringArray::from(vec![text]));
-    types
-        .iter()
-        .any(|t| cast(&column, t).is_ok_and(|out| out.is_valid(0)))
-}
-
 /// Whether the cast of the string `text` to `target` works. Where it doesn't,
 /// the error names the `VARIANT` and not the string (recorded 2026-12-25).
 fn converts(text: &str, target: &str) -> bool {
-    let nanos = |zone: Option<&str>| {
-        DataType::Timestamp(TimeUnit::Nanosecond, zone.map(std::convert::Into::into))
-    };
     match target {
         "FIXED" => Value::numeric_literal(text.trim()).is_some(),
         "REAL" => {
@@ -354,11 +344,9 @@ fn converts(text: &str, target: &str) -> bool {
             ];
             WORDS.iter().any(|w| text.trim().eq_ignore_ascii_case(w))
         }
-        "DATE" => casts(text, &[DataType::Date32]),
-        "TIME" => casts(text, &[DataType::Time64(TimeUnit::Nanosecond)]),
-        "TIMESTAMP_NTZ" | "TIMESTAMP_LTZ" | "TIMESTAMP_TZ" => {
-            casts(text, &[nanos(None), nanos(Some("+00:00"))])
-        }
+        "DATE" => detect::date(text).is_some(),
+        "TIME" => detect::time(text).is_some(),
+        "TIMESTAMP_NTZ" | "TIMESTAMP_LTZ" | "TIMESTAMP_TZ" => detect::timestamp(text).is_some(),
         "BINARY" => text.len().is_multiple_of(2) && text.bytes().all(|b| b.is_ascii_hexdigit()),
         _ => true,
     }
@@ -387,54 +375,6 @@ fn seconds(number: Number, zone: Tz) -> Option<String> {
 fn instant(number: Number) -> Option<String> {
     let wall = seconds(number, DEFAULT_ZONE.parse().ok()?)?;
     Some(format!("{wall} {DEFAULT_ZONE}"))
-}
-
-/// The time that a string of digits stands for, as text for a cast to `target`.
-/// How large the number is says what it counts: seconds since 1970 began, or
-/// milli-, micro- or nanoseconds. It is an instant, which a type without a zone
-/// shows in UTC, though a number is shown in the session's zone (recorded
-/// 2026-12-25 for seconds and milliseconds).
-fn digits(text: &str, target: &str) -> Option<SfResult<String>> {
-    const YEAR: i128 = 31_536_000_000;
-    let text = text.trim();
-    let bare = text.strip_prefix(['-', '+']).unwrap_or(text);
-    if bare.is_empty() || !bare.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    match target {
-        "DATE" | "TIMESTAMP_NTZ" | "TIMESTAMP_LTZ" => {}
-        "TIMESTAMP_TZ" => {
-            return Some(Err(SfError::not_supported(
-                "a cast of a VARIANT that holds digits to TIMESTAMP_TZ",
-            )));
-        }
-        _ => return None,
-    }
-    let count: i128 = text.parse().ok()?;
-    let scale = match count {
-        ..YEAR => 0,
-        n if n < YEAR * 1000 => 3,
-        n if n < YEAR * 1_000_000 => 6,
-        _ => 9,
-    };
-    let number = Number::Fixed {
-        unscaled: count,
-        scale,
-    };
-    let time = if target == "TIMESTAMP_LTZ" {
-        instant(number)
-    } else {
-        seconds(number, DEFAULT_ZONE.parse().ok()?)
-    };
-    let Some(mut wall) = time else {
-        return Some(Err(SfError::not_supported(format!(
-            "a timestamp of {count} seconds"
-        ))));
-    };
-    if target == "DATE" {
-        wall.truncate(wall.find([' ', 'T']).unwrap_or(wall.len()));
-    }
-    Some(Ok(wall))
 }
 
 /// `100046`: whether `text`, rounded to `NUMBER(precision, scale)`, has too
@@ -492,11 +432,6 @@ fn scalar(value: Json, target: &str, zone: Tz) -> SfResult<Option<String>> {
         Number::Fixed { unscaled, .. } => unscaled.unsigned_abs() < 10u128.pow(38),
         Number::Double(v) => v.abs() < 1e38,
     };
-    if let Json::String(s) = &value
-        && let Some(time) = digits(s, target)
-    {
-        return time.map(Some);
-    }
     Ok(Some(match (target, value) {
         ("VARCHAR", v) => return Ok(v.varchar()),
         (_, Json::Null) => return Ok(None),
