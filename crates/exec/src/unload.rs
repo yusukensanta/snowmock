@@ -152,6 +152,11 @@ pub fn text(value: &Value, ty: SfType, time_zone: &str) -> SfResult<Option<Strin
     }))
 }
 
+/// Whether values of this type are never in the enclosing character.
+fn never_enclosed(ty: SfType) -> bool {
+    matches!(ty, SfType::Number { .. } | SfType::Float | SfType::Boolean)
+}
+
 impl CsvFormat {
     /// Adds `text` without quotes: the escape character is put before itself,
     /// a delimiter and a line feed.
@@ -169,6 +174,25 @@ impl CsvFormat {
 
     fn enclosed(&self, quote: char, text: &str, out: &mut String) {
         out.push(quote);
+        self.escaped(quote, text, out);
+        out.push(quote);
+    }
+
+    /// `text` as it stands between the quotes when values of type `ty` are
+    /// enclosed, and otherwise as it is: the name of a partition (recorded).
+    #[must_use]
+    pub fn partition(&self, text: String, ty: SfType) -> String {
+        match self.enclosed_by {
+            Some(quote) if !never_enclosed(ty) => {
+                let mut out = String::new();
+                self.escaped(quote, &text, &mut out);
+                out
+            }
+            _ => text,
+        }
+    }
+
+    fn escaped(&self, quote: char, text: &str, out: &mut String) {
         for c in text.chars() {
             match self.escape {
                 Some(e) if c == quote || c == e => out.push(e),
@@ -177,7 +201,6 @@ impl CsvFormat {
             }
             out.push(c);
         }
-        out.push(quote);
     }
 
     /// An empty string without quotes: nothing, or an error when that would
@@ -207,9 +230,8 @@ impl CsvFormat {
                 }
             };
         };
-        let plain = matches!(ty, SfType::Number { .. } | SfType::Float | SfType::Boolean);
         match self.enclosed_by {
-            Some(quote) if !plain => self.enclosed(quote, &value, out),
+            Some(quote) if !never_enclosed(ty) => self.enclosed(quote, &value, out),
             _ if value.is_empty() => self.empty_string()?,
             _ => self.unenclosed(&value, out),
         }

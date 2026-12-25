@@ -492,6 +492,7 @@ fn partition_name(
     time_zone: &str,
 ) -> SfResult<String> {
     let name = match (files::text(value, ty, time_zone)?, file_type) {
+        (Some(text), FileType::Csv { format, .. }) => format.partition(text, ty),
         (Some(text), _) => text,
         (None, FileType::Csv { format, .. }) => format.null.clone().unwrap_or_default(),
         (None, _) => String::new(),
@@ -1069,6 +1070,17 @@ mod tests {
             ("null::varchar", "TYPE = CSV NULL_IF = ()", "__NULL__"),
             ("null::varchar", "TYPE = CSV NULL_IF = ('q,r', 's')", "q,r"),
             ("null::varchar", "TYPE = PARQUET", "__NULL__"),
+            ("'a\"b,c'", "TYPE = CSV", "a\"b,c"),
+            (
+                "'a\"b,c'",
+                "TYPE = CSV FIELD_OPTIONALLY_ENCLOSED_BY = '\"'",
+                "a\"\"b,c",
+            ),
+            (
+                "'a\"b\\\\c'",
+                "TYPE = CSV FIELD_OPTIONALLY_ENCLOSED_BY = '\"' ESCAPE = '\\\\'",
+                "a\\\"b\\\\c",
+            ),
             // The text of a VARIANT is JSON.
             ("parse_json('\"US\"')", "TYPE = JSON", "\"US\""),
             ("parse_json('null')", "TYPE = JSON", "null"),

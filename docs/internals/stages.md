@@ -82,7 +82,6 @@ Options of `COPY INTO <location>`: `FILE_FORMAT`, `HEADER`, `SINGLE`, `OVERWRITE
 - **An unload has one thread.** Where Snowflake's file names count threads (`_03_6_0` with `PARTITION BY`), the first number is always 0 and the second is 0 or the partition's number, so that a `GET` of several partitions into one directory doesn't overwrite a file; Snowflake can give files of two partitions one name (recorded). And all rows of a partition are in one file until it is full. So the files are split elsewhere than on Snowflake, and with gzip or Parquet, whose output is not Snowflake's byte for byte, `output_bytes` can differ. The query's result is held in memory. With `PARTITION BY`, an `ORDER BY` in the query is not kept. A query that the engine can't run fails here as anywhere, and one without a table always goes to the engine, so `COPY INTO @s FROM (SELECT CURRENT_USER())` is `002140`.
 - **Unloading refuses** (`SNOWMOCK-0001`) the compressions other than gzip and Snappy, `VALIDATION_MODE`, a `RECORD_DELIMITER` other than a line feed, delimiters of several characters, formats for dates, times and binary values, and a path with an empty, `.` or `..` part, which Snowflake writes as it is (`@s//w`, or a partition value that ends with `/`). A `DATE_OUTPUT_FORMAT`, `TIME_OUTPUT_FORMAT` or `TIMESTAMP_…_OUTPUT_FORMAT` that the session has set changes CSV files on Snowflake (recorded); here the statement is refused when it has a column that this concerns. `PARTITION BY` over a query that has two columns of one name fails; Snowflake runs it.
 - **A file and a directory of one name** can't both be in a stage with `--data-dir`: after `COPY INTO @s/x … SINGLE = TRUE`, `COPY INTO @s/x/` fails with an internal error (#455). On Snowflake, and here in memory, both are there.
-- **A partition's name in a CSV unload with an enclosing character** is the plain text of the value. Snowflake doubled the quotes in it for a `VARIANT` (`""US""/`, recorded); whether it does so for other types isn't known.
 - **A string that goes to a `BINARY` column** is stored as its UTF-8 bytes, not read as hexadecimal, by `INSERT … VALUES` and by `COPY INTO <table>`. So binary values that are unloaded don't come back (#452).
 - **A file format with two values for one option**, or with both `COMPRESSION` and `SNAPPY_COMPRESSION`, is refused in an unload; what Snowflake does isn't recorded.
 - **`PARTITION BY (NULL)`** without a type fails on Snowflake (`002329`, `Partitioning expression needs to be a string, found data type 'NULL'`); here it is a partition like any NULL.
@@ -123,7 +122,7 @@ Run on 2026-12-25 against Snowflake 10.44 (AWS), with files written by `COPY INT
   - *JSON*: with `HEADER = TRUE` the first line is the column's name as a JSON string.
   - *Parquet*: `NUMBER(p, s)`, `REAL`, `TEXT`, `BOOLEAN`, `DATE`, `TIME`, `TIMESTAMP_NTZ` and `BINARY` keep their type (as `INFER_SCHEMA` shows it), and a `NOT NULL` column stays one. Times and timestamps have milliseconds, whatever their scale. Semi-structured values are text. A `TIMESTAMP_LTZ` or `TIMESTAMP_TZ` is `100171`, if there are rows. Without `HEADER` the columns are `_COL_0`, `_COL_1`, ….
   - *What doesn't come back* when the files are loaded again, on Snowflake as here: a string that is a `NULL_IF` string (`\N`) is NULL, in the enclosing character too; a carriage return at the end of a line, outside the enclosing character, is dropped; the empty line that a JSON file has for NULL is no record. The text of a `TIME` has no fraction, that of a timestamp has milliseconds, and a `FLOAT` has 15 digits in a CSV file.
-  - *Partitions*: the directory is the value's text as in a CSV file. A `VARIANT` is JSON text, so a string in one has its quotes (`"US"/`) and JSON null is `null`. For NULL it is the first `NULL_IF` string in a CSV unload, and `__NULL__` when there is none and for JSON and Parquet; for an empty string it is `__NULL__`. `PARTITION BY` comes before all options.
+  - *Partitions*: the directory is the value's text as in a CSV file, with nothing escaped. In a CSV unload with an enclosing character it is what stands between the quotes (`a""b/`, or `a\"b/` with `ESCAPE`). A `VARIANT` is JSON text, so a string in one has its quotes (`"US"/`) and JSON null is `null`. For NULL it is the first `NULL_IF` string in a CSV unload, and `__NULL__` when there is none and for JSON and Parquet; for an empty string it is `__NULL__`. `PARTITION BY` comes before all options.
 
 ## Not verified against Snowflake
 
@@ -169,7 +168,6 @@ Protocol (record the raw response, for example with the connector's debug log):
 `COPY INTO <location>`:
 
 - [ ] `statementTypeId` of `COPY INTO @s FROM t`. snowmock: `0x3700`.
-- [ ] `PARTITION BY` a `VARCHAR` with a quote, a comma or a backslash in it, for CSV with and without `FIELD_OPTIONALLY_ENCLOSED_BY`. snowmock: the text as it is.
 
 ## Try it
 
