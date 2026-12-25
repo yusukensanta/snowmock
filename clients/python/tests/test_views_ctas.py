@@ -243,3 +243,62 @@ def test_forms_that_are_not_supported_say_so(cur):
     with pytest.raises(DatabaseError) as err:
         cur.execute("select * from counted")
     assert "not supported by snowmock" in err.value.msg
+
+
+@pytest.fixture(scope="module")
+def notes(cur):
+    cur.execute("create table notes (id int, note string)")
+    cur.execute(r"insert into notes values (1, 'room 12'), (2, 'a\\b'), (3, 'it''s')")
+    return cur
+
+
+def test_a_view_keeps_its_string_literals_as_written(notes):
+    cur = notes
+    cur.execute("create view quoted as select 'it''s' as a")
+    assert cur.execute("select * from quoted").fetchall() == [("it's",)]
+    assert cur.execute("select id from notes where note in (select a from quoted)").fetchall() == [(3,)]
+    # Backslashes, doubled quotes, dollar quotes and comments mean in a view what they mean in a SELECT.
+    for name, query in [
+        ("digits", r"select id, regexp_replace(note, '\\d+', '') as n from notes order by id"),
+        ("slashes", r"select replace(note, '\\', '/') as n, 'x''y\'z' as q, 'a\tb' as t from notes where id = 2"),
+        ("dollars", "select $$it's \\d$$ as a, '--' as c /* 'x */ from notes where id = 1 -- 'end"),
+    ]:
+        expected = cur.execute(query).fetchall()
+        cur.execute(f"create view {name} as {query}")
+        assert cur.execute(f"select * from {name}").fetchall() == expected, name
+    assert cur.execute("select n from digits where id = 1").fetchall() == [("room ",)]
+    assert cur.execute("select * from slashes").fetchall() == [("a/b", "x'y'z", "a\tb")]
+    assert cur.execute("select * from dollars").fetchall() == [("it's \\d", "--")]
+    # What is inside a literal never becomes SQL.
+    cur.execute("create view literal as select 'a'' , note from notes --' as x from customers")
+    cur.execute("select * from literal")
+    assert [d.name for d in cur.description] == ["X"]
+    assert cur.fetchall() == [("a' , note from notes --",)] * 2
+
+
+def test_create_table_as_select_with_parentheses_in_the_query(cur):
+    # Only a list right after the table's name names the columns.
+    for table, query, expected in [
+        ("p_max", "select max(id) as m from orders where id <= 3", [(3,)]),
+        ("p_upper", "select upper(customer) as c from orders where id = 2", [("BOB",)]),
+        ("p_nested", "select (id) as b from orders where id = 1", [(1,)]),
+        ("p_with", "with c (x) as (select 1) select x + 1 as y from c", [(2,)]),
+    ]:
+        cur.execute(f"create table {table} as {query}")
+        assert cur.fetchone() == (f"Table {table.upper()} successfully created.",)
+        assert cur.execute(f"select * from {table}").fetchall() == expected, table
+    cur.execute("create table p_named (n) comment = 'how many' as select count(*) from customers")
+    assert cur.execute("select n from p_named").fetchall() == [(2,)]
+    with pytest.raises(DatabaseError) as err:
+        cur.execute("create table p_clustered cluster by (a) as select 1 a")
+    assert "not supported by snowmock" in err.value.msg
+
+
+def test_create_table_as_select_keeps_its_string_literals_as_written(notes):
+    cur = notes
+    cur.execute("create table s_quote (a) as select 'it''s'")
+    assert cur.execute("select a from s_quote").fetchall() == [("it's",)]
+    query = r"select replace(note, '\\', '/'), 'x\'y\\d' from notes where id = 2"
+    expected = cur.execute(query).fetchall()
+    cur.execute(f"create table s_slash (p, q) as {query}")
+    assert cur.execute("select p, q from s_slash").fetchall() == expected == [("a/b", "x'y\\d")]

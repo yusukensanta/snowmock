@@ -82,13 +82,15 @@ struct Cursor<'a> {
     all: &'a [Token],
     /// Where each token of `all` is in the statement text.
     spans: &'a [Span],
+    /// The statement text.
+    text: &'a str,
     /// Indexes of the meaningful (non-whitespace) tokens in `all`.
     idx: Vec<usize>,
     pos: usize,
 }
 
 impl<'a> Cursor<'a> {
-    fn new(all: &'a [Token], spans: &'a [Span]) -> Self {
+    fn new(all: &'a [Token], spans: &'a [Span], text: &'a str) -> Self {
         let idx = all
             .iter()
             .enumerate()
@@ -98,6 +100,7 @@ impl<'a> Cursor<'a> {
         Self {
             all,
             spans,
+            text,
             idx,
             pos: 0,
         }
@@ -158,16 +161,19 @@ impl<'a> Cursor<'a> {
         (0..).map_while(|i| self.word_at(i)).take(6).collect()
     }
 
-    /// The text from the current token to the end, as written.
+    /// The text from the current token to the last one, exactly as written:
+    /// cut from the statement, never written out again from the tokens, which
+    /// have lost the quoting and the escapes of every string literal.
     fn rest_text(&self) -> String {
-        self.idx.get(self.pos).map_or_else(String::new, |&start| {
-            self.all[start..]
-                .iter()
-                .map(ToString::to_string)
-                .collect::<String>()
-                .trim()
-                .to_string()
-        })
+        let (Some(first), Some(last)) = (
+            self.idx.get(self.pos).and_then(|&i| self.spans.get(i)),
+            self.idx.last().and_then(|&i| self.spans.get(i)),
+        ) else {
+            return String::new();
+        };
+        let from = offset(self.text, first.start);
+        let to = offset(self.text, last.end);
+        self.text.get(from..to).unwrap_or_default().to_string()
     }
 
     /// The text of a balanced `( ... )` group starting here, consumed.
@@ -192,6 +198,24 @@ impl<'a> Cursor<'a> {
         }
         Err(syntax("unbalanced parentheses"))
     }
+}
+
+/// The byte offset in `text` of a tokenizer location (a 1-based line and a
+/// 1-based column counted in characters); the length of `text` for a
+/// location past its end.
+pub(crate) fn offset(text: &str, at: Location) -> usize {
+    let (mut line, mut column) = (1u64, 1u64);
+    for (i, c) in text.char_indices() {
+        if (line, column) >= (at.line, at.column) {
+            return i;
+        }
+        (line, column) = if c == '\n' {
+            (line + 1, 1)
+        } else {
+            (line, column + 1)
+        };
+    }
+    text.len()
 }
 
 fn syntax(detail: &str) -> SfError {
@@ -450,7 +474,7 @@ pub(crate) fn view_parts(definition: &str) -> SfResult<(Vec<String>, String)> {
         .into_iter()
         .map(|t| (t.token, t.span))
         .unzip();
-    let mut c = Cursor::new(&tokens, &spans);
+    let mut c = Cursor::new(&tokens, &spans, definition);
     let mut columns = Vec::new();
     if c.peek() == Some(&Token::LParen) {
         c.next();
@@ -821,7 +845,7 @@ pub(crate) fn compile(sql: &str) -> Option<SfResult<Compiled>> {
     if tokens.contains(&Token::SemiColon) {
         return None;
     }
-    let mut c = Cursor::new(&tokens, &spans);
+    let mut c = Cursor::new(&tokens, &spans, sql);
     let verb = c.word_at(0)?;
     c.pos += 1;
     match verb.as_str() {

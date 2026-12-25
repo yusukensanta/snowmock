@@ -12,12 +12,13 @@
 //! ([`SqlQuery::qualified`]), and replaces the references
 //! ([`SqlQuery::with_views`]).
 
+use std::collections::BTreeMap;
 use std::ops::ControlFlow;
 
 use snowmock_core::{SfError, SfResult};
 use sqlparser::ast::{
-    Ident, ObjectName, Statement, TableAlias, TableAliasColumnDef, TableFactor, VisitMut,
-    VisitorMut, visit_relations_mut,
+    Ident, ObjectName, ObjectNamePart, Query, Statement, TableAlias, TableAliasColumnDef,
+    TableFactor, VisitMut, VisitorMut, visit_relations_mut,
 };
 
 use crate::names::ObjName;
@@ -64,13 +65,67 @@ fn quoted(name: &str) -> Ident {
     Ident::with_quote('"', name)
 }
 
+/// Gives the CTEs of a view's query other names (`names`: old to new). A
+/// reference without an alias gets the old name as its alias, so that
+/// `best.m` still means the CTE. Every table of the query has its full name
+/// by now, so a name of one part is a CTE.
+struct RenameCtes<'a> {
+    names: &'a BTreeMap<String, String>,
+}
+
+impl VisitorMut for RenameCtes<'_> {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
+        for cte in query.with.iter_mut().flat_map(|with| &mut with.cte_tables) {
+            if let Some(new) = self.names.get(&cte.alias.name.value) {
+                cte.alias.name = quoted(new);
+            }
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_table_factor(&mut self, factor: &mut TableFactor) -> ControlFlow<()> {
+        if let TableFactor::Table { name, alias, .. } = factor
+            && let [ObjectNamePart::Identifier(old)] = name.0.as_slice()
+            && let Some(new) = self.names.get(&old.value)
+        {
+            if alias.is_none() {
+                *alias = Some(TableAlias {
+                    explicit: true,
+                    name: quoted(&old.value),
+                    columns: Vec::new(),
+                    at: None,
+                });
+            }
+            *name = ObjectName::from(vec![quoted(new)]);
+        }
+        ControlFlow::Continue(())
+    }
+}
+
 /// Puts a view's query where the view is read.
 struct Expand<'a> {
     sql: &'a SqlQuery,
     view: &'a dyn Fn(&ObjName) -> Option<&'a ViewDefinition>,
-    /// The CTE names of the views that were put in.
+    /// The CTE names of the views that were put in: the new names they got.
     ctes: Vec<String>,
+    /// How many names were made up for them.
+    made: usize,
     failure: Option<SfError>,
+}
+
+impl Expand<'_> {
+    /// A CTE name that the statement doesn't have.
+    fn fresh_name(&mut self) -> String {
+        loop {
+            self.made += 1;
+            let name = format!("VIEW_CTE_{}", self.made);
+            if !self.sql.ctes.contains(&name) {
+                return name;
+            }
+        }
+    }
 }
 
 impl VisitorMut for Expand<'_> {
@@ -134,10 +189,23 @@ impl VisitorMut for Expand<'_> {
                 })
                 .collect();
         }
-        self.ctes.extend(view.query.ctes.iter().cloned());
+        // The engine has one namespace for the `WITH` names of a statement
+        // and of its subqueries, and a view's are its own: each gets a new
+        // name for each place where the view is read.
+        let mut subquery = view.query.query.clone();
+        if !view.query.ctes.is_empty() {
+            let names: BTreeMap<String, String> = view
+                .query
+                .ctes
+                .iter()
+                .map(|old| (old.clone(), self.fresh_name()))
+                .collect();
+            let _ = VisitMut::visit(&mut *subquery, &mut RenameCtes { names: &names });
+            self.ctes.extend(names.into_values());
+        }
         *factor = TableFactor::Derived {
             lateral: false,
-            subquery: view.query.query.clone(),
+            subquery,
             alias: Some(alias),
             sample: None,
         };
@@ -181,6 +249,7 @@ impl SqlQuery {
             sql: self,
             view,
             ctes: Vec::new(),
+            made: 0,
             failure: None,
         };
         let _ = VisitMut::visit(&mut *out.query, &mut expand);
@@ -337,8 +406,38 @@ mod tests {
         );
         assert_eq!(
             out.render(&|name| name.clone()),
-            "SELECT \"V\".\"A\" AS \"A\" FROM (WITH \"C\" AS (SELECT 1 AS \"A\") SELECT \"A\" \
-             AS \"A\" FROM \"C\") AS \"V\" JOIN \"DB\".\"S\".\"C\" ON \"C\".\"A\" = \"V\".\"A\""
+            "SELECT \"V\".\"A\" AS \"A\" FROM (WITH \"VIEW_CTE_1\" AS (SELECT 1 AS \"A\") \
+             SELECT \"A\" AS \"A\" FROM \"VIEW_CTE_1\" AS \"C\") AS \"V\" JOIN \
+             \"DB\".\"S\".\"C\" ON \"C\".\"A\" = \"V\".\"A\""
+        );
+    }
+
+    #[test]
+    fn the_ctes_of_a_view_get_names_that_nothing_else_has() {
+        // The statement has a `C` and a `VIEW_CTE_1` of its own, and reads the view twice.
+        let views = [(
+            "DB.S.V",
+            "as with c as (select 1 a), d (b) as (select a from c) select c.a, x.b from c, d x",
+        )];
+        let inner = |c: &str, d: &str| {
+            format!(
+                "(WITH \"{c}\" AS (SELECT 1 AS \"A\"), \"{d}\" (\"B\") AS (SELECT \"A\" AS \"A\" \
+                 FROM \"{c}\" AS \"C\") SELECT \"C\".\"A\" AS \"A\", \"X\".\"B\" AS \"B\" FROM \
+                 \"{c}\" AS \"C\", \"{d}\" \"X\")"
+            )
+        };
+        assert_eq!(
+            expanded(
+                "with c as (select 2 z), view_cte_1 as (select 3 y) \
+                 select * from v, v w, c, view_cte_1",
+                &views
+            ),
+            format!(
+                "WITH \"C\" AS (SELECT 2 AS \"Z\"), \"VIEW_CTE_1\" AS (SELECT 3 AS \"Y\") SELECT * \
+                 FROM {} AS \"V\", {} \"W\", \"C\", \"VIEW_CTE_1\"",
+                inner("VIEW_CTE_2", "VIEW_CTE_3"),
+                inner("VIEW_CTE_4", "VIEW_CTE_5")
+            )
         );
     }
 

@@ -17,8 +17,10 @@ use snowmock_catalog::{CatalogObject, MetadataStore, ObjectKey};
 use snowmock_core::{SfError, SfResult};
 use snowmock_sql::{ObjName, SqlQuery, ViewDefinition, view_definition};
 
-/// The most views one statement reads, counted each time one is put in: a
-/// view that reads another twice doubles the query at each level.
+/// The most views one statement reads. Each query that [`Views::expand`]
+/// works through (the statement, then every definition) counts one for each
+/// view it names, however often it names it; a view that several definitions
+/// name is read, and counted, for each of them.
 const MOST: usize = 1000;
 
 /// A full name: database, schema, object.
@@ -56,7 +58,8 @@ fn in_view(view: &Full, cause: &SfError) -> SfError {
 /// Puts views into queries.
 pub(crate) struct Views<'a> {
     pub store: &'a dyn MetadataStore,
-    /// How many were put in.
+    /// How many views were read so far: one for each view a query names,
+    /// for each query worked through.
     pub count: usize,
 }
 
@@ -732,6 +735,195 @@ mod tests {
         ] {
             assert_eq!(fails(&svc, &token, sql).code, "SNOWMOCK-0001", "{sql}");
         }
+    }
+
+    /// A view's query is stored as it was written: a string literal means
+    /// in the view what it means in a plain SELECT.
+    #[test]
+    fn a_view_keeps_its_string_literals_as_written() {
+        let (svc, token) = shop();
+        run(
+            &svc,
+            &token,
+            r"insert into orders (id, customer, note) values (8, 'di', 'room 12, floor 3'), (9, 'ed', 'a\\b')",
+        );
+        run(&svc, &token, "create view quote as select 'it''s' as a");
+        assert_eq!(rows(&svc, &token, "select * from quote"), ["it's"]);
+        for (view, query) in [
+            (
+                "digits",
+                r"select regexp_replace(note, '\\d+', '') as n from orders where note is not null order by id",
+            ),
+            (
+                "slashes",
+                r"select replace(note, '\\', '/') as n, 'a\tb' as t, 'x''y\'z' as q from orders where id = 9",
+            ),
+            (
+                "dollars",
+                "select $$it's \\d$$ as a, 'two\nlines' as b, '--' as c /* 'x */ from customers where name = 'ann' -- 'end",
+            ),
+        ] {
+            run(&svc, &token, &format!("create view {view} as {query}"));
+            let plain = run(&svc, &token, query);
+            let read = run(&svc, &token, &format!("select * from {view}"));
+            assert_eq!(read.rows, plain.rows, "{view}");
+            assert_eq!(columns(&read), columns(&plain), "{view}");
+        }
+        // The pattern is `\d+` in the view as in the SELECT, not `d+`.
+        assert_eq!(
+            rows(&svc, &token, "select * from digits where n like 'room%'"),
+            rows(
+                &svc,
+                &token,
+                r"select regexp_replace('room 12, floor 3', '\\d+', '')"
+            )
+        );
+        assert_eq!(
+            rows(
+                &svc,
+                &token,
+                "select count(*) from digits where n like '%12%'"
+            ),
+            ["0"]
+        );
+        assert_eq!(rows(&svc, &token, "select n from slashes"), ["a/b"]);
+        // What is inside a literal never becomes SQL.
+        run(
+            &svc,
+            &token,
+            "create view lit as select 'a'' , note from orders --' as x from customers",
+        );
+        let read = run(&svc, &token, "select * from lit");
+        assert_eq!(columns(&read), ["X VARCHAR(24) NOT NULL"]);
+        assert_eq!(
+            rows(&svc, &token, "select * from lit"),
+            ["a' , note from orders --"; 2]
+        );
+        // DESCRIBE shows the text, as written.
+        let described = run(&svc, &token, "describe view quote");
+        assert!(
+            described.rows.iter().any(|row| row
+                .iter()
+                .any(|value| cell(value) == "as select 'it''s' as a")),
+            "{:?}",
+            described.rows
+        );
+    }
+
+    /// The list of names of a CTAS is only the one right after the table's
+    /// name: parentheses in the query are the query's.
+    #[test]
+    fn create_table_as_select_with_parentheses_in_the_query() {
+        let (svc, token) = shop();
+        for (sql, table, expected) in [
+            (
+                "create table t1 as select max(id) as m from orders",
+                "t1",
+                "3",
+            ),
+            (
+                "create table t2 as select upper(customer) as c from orders where id = 2",
+                "t2",
+                "BOB",
+            ),
+            (
+                "create table t3 as select (id) as b from orders where id = 1",
+                "t3",
+                "1",
+            ),
+            (
+                "create table t4 as with c (x) as (select 1) select x + 1 as y from c",
+                "t4",
+                "2",
+            ),
+            (
+                "create table t5 (n) comment = 'five' as select count(*) from orders",
+                "t5",
+                "3",
+            ),
+        ] {
+            run(&svc, &token, sql);
+            assert_eq!(
+                rows(&svc, &token, &format!("select * from {table}")),
+                [expected],
+                "{sql}"
+            );
+        }
+        for sql in [
+            "create table t6 cluster by (a) as select 1 a",
+            "create table t6 (a) cluster by (a) as select 1",
+        ] {
+            assert_eq!(fails(&svc, &token, sql).code, "SNOWMOCK-0001", "{sql}");
+        }
+    }
+
+    #[test]
+    fn create_table_as_select_keeps_its_string_literals_as_written() {
+        let (svc, token) = shop();
+        run(
+            &svc,
+            &token,
+            r"insert into orders (id, customer, note) values (9, 'ed', 'a\\b')",
+        );
+        run(&svc, &token, "create table q (a) as select 'it''s'");
+        assert_eq!(rows(&svc, &token, "select a from q"), ["it's"]);
+        run(
+            &svc,
+            &token,
+            r"create table p (p, t) as select replace(note, '\\', '/'), 'x\'y\\d' from orders where id = 9",
+        );
+        let plain = run(
+            &svc,
+            &token,
+            r"select replace(note, '\\', '/'), 'x\'y\\d' from orders where id = 9",
+        );
+        assert_eq!(run(&svc, &token, "select * from p").rows, plain.rows);
+        assert_eq!(rows(&svc, &token, "select * from p"), [r"a/b|x'y\d"]);
+        // The names are blanked where they stood: an error is where it was.
+        let listed = fails(&svc, &token, "create table bad (a,\n b) as select 1,\n 2 +");
+        let blank = fails(&svc, &token, "create table bad    \n    as select 1,\n 2 +");
+        assert_eq!(listed.code, "001003");
+        assert_eq!(listed, blank);
+    }
+
+    /// A view's `WITH` names are its own: they may be those of the statement
+    /// that reads it, or of another view.
+    #[test]
+    fn a_view_with_a_cte_named_like_one_where_it_is_read() {
+        let (svc, token) = shop();
+        for sql in [
+            "create view totals (who, total) as select customer, sum(amount) from orders group by customer",
+            "create view high as with best as (select max(total) m from totals) select who, best.m from totals, best where total = m",
+            "create view low as with best as (select min(total) m from totals) select who from totals, best where total = best.m",
+            "create view both as with best as (select who from high) select best.who as t, low.who as l from best, low",
+        ] {
+            run(&svc, &token, sql);
+        }
+        assert_eq!(
+            rows(
+                &svc,
+                &token,
+                "with best as (select 1 x) select who, m, x from high, best"
+            ),
+            ["ann|13.75|1"]
+        );
+        assert_eq!(
+            rows(&svc, &token, "select a.who, b.who from high a, high b"),
+            ["ann|ann"]
+        );
+        assert_eq!(
+            rows(&svc, &token, "select high.who, low.who from high, low"),
+            ["ann|bob"]
+        );
+        assert_eq!(rows(&svc, &token, "select * from both"), ["ann|bob"]);
+        assert_eq!(
+            rows(
+                &svc,
+                &token,
+                "with best as (select t from both) select best.t, (select who from low) from best"
+            ),
+            ["ann|bob"]
+        );
     }
 
     /// A definition is only text until it is read. One that is too deep fails

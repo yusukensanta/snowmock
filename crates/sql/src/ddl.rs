@@ -147,12 +147,39 @@ fn reject_table_clauses(ct: &CreateTable, form: &str) -> SfResult<()> {
         "TAG"
     } else if !ct.constraints.is_empty() {
         "a table constraint"
+    } else if ct.with_storage_lifecycle_policy.is_some() {
+        "STORAGE LIFECYCLE POLICY"
+    } else if ct.default_ddl_collation.is_some() {
+        "DEFAULT_DDL_COLLATION"
+    } else if ct.change_tracking.is_some() {
+        "CHANGE_TRACKING"
+    } else if ct.data_retention_time_in_days.is_some() {
+        "DATA_RETENTION_TIME_IN_DAYS"
+    } else if ct.max_data_extension_time_in_days.is_some() {
+        "MAX_DATA_EXTENSION_TIME_IN_DAYS"
+    } else if ct.enable_schema_evolution.is_some() {
+        "ENABLE_SCHEMA_EVOLUTION"
+    } else if ct.volatile {
+        "VOLATILE"
+    } else if has_other_options(ct) {
+        "table options other than COMMENT"
     } else {
         return Ok(());
     };
     Err(SfError::not_supported(format!(
         "CREATE TABLE ... {form} with {clause}"
     )))
+}
+
+/// Whether the table has an option that is not its `COMMENT`.
+fn has_other_options(ct: &CreateTable) -> bool {
+    match &ct.table_options {
+        CreateTableOptions::None => false,
+        CreateTableOptions::Plain(options) | CreateTableOptions::With(options) => options
+            .iter()
+            .any(|option| !matches!(option, SqlOption::Comment(_))),
+        CreateTableOptions::Options(_) | CreateTableOptions::TableProperties(_) => true,
+    }
 }
 
 /// Whether the SELECT list that names a query's columns has an item that is
@@ -183,10 +210,14 @@ fn table_comment(ct: &CreateTable) -> Option<String> {
     comment.or_else(|| ct.comment.as_ref().map(comment_text))
 }
 
-/// A `CREATE TABLE name (a, b) AS <query>` without its list of names, and the
-/// names, canonical. The parser reads a column only with a type, so the list
-/// is cut out before it parses; blanks take its place, so that every other
-/// part of the statement stays where it was. `None` for any other statement.
+/// A `CREATE TABLE name (a, b) ... AS <query>` without its list of names, and
+/// the names, canonical. The parser reads a column only with a type, so the
+/// list is cut out before it parses. Blanks take its place in the text as it
+/// was written, so that every other part of the statement stays what and
+/// where it was. `None` for any other statement.
+///
+/// The list is the parenthesis right after the table's name, and nothing
+/// else: one further on belongs to a clause or to the query.
 pub(crate) fn without_ctas_names(sql: &str) -> Option<(String, Vec<String>)> {
     let starts_with_create = sql
         .trim_start()
@@ -195,25 +226,52 @@ pub(crate) fn without_ctas_names(sql: &str) -> Option<(String, Vec<String>)> {
     if !starts_with_create {
         return None;
     }
-    let tokens = Tokenizer::new(&SnowflakeDialect {}, sql).tokenize().ok()?;
-    let word = |token: &Token, expected: &str| matches!(token, Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(expected));
-    let open = tokens.iter().position(|t| *t == Token::LParen)?;
-    if !tokens[..open].iter().any(|t| word(t, "TABLE")) {
-        return None;
-    }
-    let close = open + tokens[open..].iter().position(|t| *t == Token::RParen)?;
-    let after = tokens[close + 1..]
+    let tokens = Tokenizer::new(&SnowflakeDialect {}, sql)
+        .tokenize_with_location()
+        .ok()?;
+    let mut rest = tokens
         .iter()
-        .find(|t| !matches!(t, Token::Whitespace(_)))?;
-    if !word(after, "AS") {
+        .filter(|t| !matches!(t.token, Token::Whitespace(_)))
+        .peekable();
+    let word = |token: &Token, expected: &str| matches!(token, Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(expected));
+    // `CREATE [OR REPLACE] [<modifier> ...] TABLE`: words only.
+    loop {
+        let token = &rest.next()?.token;
+        if word(token, "TABLE") {
+            break;
+        }
+        if !matches!(token, Token::Word(w) if w.quote_style.is_none()) {
+            return None;
+        }
+    }
+    // `[IF NOT EXISTS] <name>`, the name with one to three parts.
+    if rest.peek().is_some_and(|t| word(&t.token, "IF")) {
+        for expected in ["IF", "NOT", "EXISTS"] {
+            if !word(&rest.next()?.token, expected) {
+                return None;
+            }
+        }
+    }
+    loop {
+        if !matches!(rest.next()?.token, Token::Word(_)) {
+            return None;
+        }
+        if rest.peek().is_some_and(|t| t.token == Token::Period) {
+            rest.next();
+        } else {
+            break;
+        }
+    }
+    let open = rest.next()?;
+    if open.token != Token::LParen {
         return None;
     }
     // Names and commas in turn, nothing else.
     let mut names = Vec::new();
     let mut expect_name = true;
-    for token in &tokens[open + 1..close] {
-        match token {
-            Token::Whitespace(_) => {}
+    let close = loop {
+        let token = rest.next()?;
+        match &token.token {
             Token::Word(w) if expect_name => {
                 names.push(canon(&match w.quote_style {
                     Some(quote) => Ident::with_quote(quote, w.value.clone()),
@@ -222,22 +280,34 @@ pub(crate) fn without_ctas_names(sql: &str) -> Option<(String, Vec<String>)> {
                 expect_name = false;
             }
             Token::Comma if !expect_name => expect_name = true,
+            Token::RParen if !expect_name => break token,
             _ => return None,
         }
-    }
-    if expect_name {
+    };
+    // A query must follow, after any clauses: without `AS` outside
+    // parentheses this is no CTAS, and the parser says what is wrong with it.
+    let mut depth = 0usize;
+    let has_query = rest.any(|t| {
+        match &t.token {
+            Token::LParen => depth += 1,
+            Token::RParen => depth = depth.saturating_sub(1),
+            token => return depth == 0 && word(token, "AS"),
+        }
+        false
+    });
+    if !has_query {
         return None;
     }
-    let text = tokens
-        .iter()
-        .enumerate()
-        .map(|(i, token)| match token {
-            Token::Whitespace(_) => token.to_string(),
-            _ if (open..=close).contains(&i) => " ".repeat(token.to_string().chars().count()),
-            _ => token.to_string(),
-        })
+    let from = crate::generic::offset(sql, open.span.start);
+    let to = crate::generic::offset(sql, close.span.end);
+    let list = sql.get(from..to)?;
+    // One blank for each character, and every line break kept: lines and
+    // columns after the list are those of the statement.
+    let blanks: String = list
+        .chars()
+        .map(|c| if c == '\n' { '\n' } else { ' ' })
         .collect();
-    Some((text, names))
+    Some((format!("{}{blanks}{}", &sql[..from], &sql[to..]), names))
 }
 
 /// `CREATE TABLE name [(a, b)] AS <query>`. The column list may only rename

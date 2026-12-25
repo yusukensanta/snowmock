@@ -1426,6 +1426,125 @@ mod tests {
         );
     }
 
+    /// The query of a CTAS, written out for the engine.
+    fn ctas(sql: &str) -> (Vec<String>, String) {
+        match compiled(sql) {
+            Compiled::CreateTableAs { columns, query, .. } => {
+                (columns, query.render(&|n| n.clone()))
+            }
+            other => panic!("{sql}: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn only_the_list_after_the_table_name_names_the_columns_of_a_ctas() {
+        for (sql, rendered) in [
+            (
+                "create table t as select max(id) as m from orders",
+                "SELECT max(\"ID\") AS \"M\" FROM \"ORDERS\"",
+            ),
+            (
+                "create table t as select upper(customer) as c from orders",
+                "SELECT upper(\"CUSTOMER\") AS \"C\" FROM \"ORDERS\"",
+            ),
+            (
+                "create table t as select (id) as b from orders",
+                "SELECT (\"ID\") AS \"B\" FROM \"ORDERS\"",
+            ),
+            (
+                "create table t as with c (x) as (select 1) select x + 1 as y from c",
+                "WITH \"C\" (\"X\") AS (SELECT 1 AS \"1\") SELECT \"X\" + 1 AS \"Y\" FROM \"C\"",
+            ),
+            (
+                "create table if not exists db.s.t copy grants as (select (a) as b from u)",
+                "(SELECT (\"A\") AS \"B\" FROM \"U\")",
+            ),
+        ] {
+            assert_eq!(ctas(sql), (vec![], rendered.to_string()), "{sql}");
+        }
+        // The list, with clauses between it and the query.
+        for sql in [
+            "create table t (x, \"y\") as select (a) as b, c from u",
+            "create or replace temp table db.s.\"t\"(x,\"y\")copy grants as select (a) as b, c from u",
+            "create table if not exists t\n(x\n, \"y\") comment = '(z) as' as select (a) as b, c from u",
+        ] {
+            let (columns, rendered) = ctas(sql);
+            assert_eq!(columns, ["X", "y"], "{sql}");
+            assert_eq!(
+                rendered, "SELECT (\"A\") AS \"B\", \"C\" AS \"C\" FROM \"U\"",
+                "{sql}"
+            );
+        }
+        // No query: the parser reports the list.
+        for sql in ["create table t (a, b)", "create table t (a) like u"] {
+            assert_eq!(compile(sql).unwrap_err().code, "001003", "{sql}");
+        }
+    }
+
+    #[test]
+    fn the_text_of_a_ctas_stays_as_written_around_the_list_of_names() {
+        // Blanks take the place of the list: nothing else moves or changes.
+        let sql = "create table t (a,\n \"b\u{e9}\") as select 'it''s', '\\\\d' -- (x) as\n from u";
+        let (text, names) = ddl::without_ctas_names(sql).unwrap();
+        assert_eq!(names, ["A", "b\u{e9}"]);
+        assert_eq!(
+            text,
+            "create table t    \n       as select 'it''s', '\\\\d' -- (x) as\n from u"
+        );
+        assert_eq!(text.chars().count(), sql.chars().count());
+        let (columns, rendered) = ctas(sql);
+        assert_eq!(columns, ["A", "b\u{e9}"]);
+        assert_eq!(
+            rendered,
+            "SELECT 'it''s' AS \"'IT''S'\", '\\\\d' AS \"'\\\\D'\" FROM \"U\""
+        );
+        // An error after the list is where it is in the statement.
+        let listed = compile("create table t (a,\n b) as select 1,\n 2 +").unwrap_err();
+        let blank = compile("create table t    \n    as select 1,\n 2 +").unwrap_err();
+        assert_eq!(listed, blank);
+    }
+
+    #[test]
+    fn a_view_definition_is_the_text_as_written() {
+        for (sql, expected, literal) in [
+            (
+                "create view v as select 'it''s' as a",
+                "as select 'it''s' as a",
+                "SELECT 'it''s' AS \"A\"",
+            ),
+            (
+                "create view v (x) comment = 'c' as select regexp_replace(note, '\\\\d+', '') from t ; ",
+                "(x) comment = 'c' as select regexp_replace(note, '\\\\d+', '') from t",
+                "(\"NOTE\", '\\\\d+', '')",
+            ),
+            (
+                "create view v as\n  select 'a'' , note from orders --' as x\n  from \"c\"\"d\" -- end\n",
+                "as\n  select 'a'' , note from orders --' as x\n  from \"c\"\"d\"",
+                "SELECT 'a'' , note from orders --' AS \"X\" FROM \"c\"\"d\"",
+            ),
+            (
+                "create view v as select $$it's$$ a, 'é\\'' b, 1e3 c",
+                "as select $$it's$$ a, 'é\\'' b, 1e3 c",
+                "'é''' AS \"B\"",
+            ),
+        ] {
+            let Compiled::CreateObject { definition, .. } = compiled(sql) else {
+                panic!("{sql}: not a view")
+            };
+            assert_eq!(definition.as_deref(), Some(expected), "{sql}");
+            // Read back, the query is the text after AS, again as written.
+            let rendered = view_definition(expected)
+                .unwrap()
+                .query
+                .render(&|n| n.clone());
+            assert!(rendered.contains(literal), "{sql}: {rendered}");
+        }
+        // A definition that an earlier version stored with its literals
+        // written out wrongly is an error when read, never more.
+        let damaged = view_definition("as select 'it's' as a").unwrap_err();
+        assert_eq!(damaged.code, "001003");
+    }
+
     #[test]
     fn create_table_like_names_its_source() {
         assert_eq!(
@@ -1448,6 +1567,23 @@ mod tests {
             "create table t like u cluster by (a)",
             "create table t (a int) like u",
             "create table t with tag (x = 'y') as select 1 as a",
+            // Clauses that would be dropped without a word.
+            "create table t cluster by (a) as select 1 a",
+            "create table t (a) cluster by (a) as select 1",
+            "create table t change_tracking = true as select 1 a",
+            "create table t data_retention_time_in_days = 1 as select 1 a",
+            "create table t max_data_extension_time_in_days = 1 as select 1 a",
+            "create table t default_ddl_collation = 'de' as select 1 a",
+            "create table t enable_schema_evolution = true as select 1 a",
+            "create table t with storage lifecycle policy p on (a) as select 1 a",
+            "create volatile table t as select 1 a",
+            "create table t like u change_tracking = true",
+            "create table t like u data_retention_time_in_days = 0",
+            "create table t like u max_data_extension_time_in_days = 1",
+            "create table t like u default_ddl_collation = 'de'",
+            "create table t like u enable_schema_evolution = false",
+            "create table t like u with storage lifecycle policy p on (a)",
+            "create volatile table t like u",
         ] {
             let err = compile(sql).unwrap_err();
             assert_eq!(err.code, "SNOWMOCK-0001", "{sql}: {err}");
