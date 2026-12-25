@@ -1122,6 +1122,40 @@ fn cast_name(ty: SfType) -> String {
     }
 }
 
+/// What the `INSERT` of a `COPY` selects for each column. `objects`: the
+/// records are objects. `texts`: the items that are text to read as JSON.
+fn inserted_items(
+    plan: &Plan,
+    columns: &[(&str, SfType)],
+    objects: bool,
+    texts: &[usize],
+) -> Vec<String> {
+    columns
+        .iter()
+        .enumerate()
+        .map(|(i, (_, ty))| {
+            let to = cast_name(*ty);
+            match plan {
+                Plan::Items(sources) => match &sources[i] {
+                    // Text becomes JSON here as well: also a constant.
+                    Source::Expr(expr, _) if texts.contains(&i) => {
+                        format!("PARSE_JSON({expr})::{to}")
+                    }
+                    Source::Expr(expr, _) => format!("({expr})::{to}"),
+                    _ if semi_structured(*ty) => format!("PARSE_JSON(\"$c{i}\")::{to}"),
+                    _ => format!("\"$c{i}\""),
+                },
+                Plan::Positional if objects => format!("\"$1\"::{to}"),
+                Plan::Positional if semi_structured(*ty) => {
+                    format!("PARSE_JSON(\"$c{i}\")::{to}")
+                }
+                Plan::Positional => format!("\"$c{i}\""),
+                Plan::ByName { .. } => format!("\"$c{i}\"::{to}"),
+            }
+        })
+        .collect()
+}
+
 /// The `n` of the fields `$<n>` of a record that the expressions of the plan read.
 fn expression_fields(plan: &Plan, format: &FileFormat) -> BTreeSet<usize> {
     match (plan, format) {
@@ -1921,30 +1955,7 @@ impl CatalogExec<'_> {
         let binds = self.binds;
         let insert = self.with_held(binds, vec![held]);
         let texts = insert.text_items(plan, columns, &from)?;
-        let items: Vec<String> = columns
-            .iter()
-            .enumerate()
-            .map(|(i, (_, ty))| {
-                let to = cast_name(*ty);
-                match plan {
-                    Plan::Items(sources) => match &sources[i] {
-                        // Text becomes JSON here as well: also a constant.
-                        Source::Expr(expr, _) if texts.contains(&i) => {
-                            format!("PARSE_JSON({expr})::{to}")
-                        }
-                        Source::Expr(expr, _) => format!("({expr})::{to}"),
-                        _ if semi_structured(*ty) => format!("PARSE_JSON(\"$c{i}\")::{to}"),
-                        _ => format!("\"$c{i}\""),
-                    },
-                    Plan::Positional if objects => format!("\"$1\"::{to}"),
-                    Plan::Positional if semi_structured(*ty) => {
-                        format!("PARSE_JSON(\"$c{i}\")::{to}")
-                    }
-                    Plan::Positional => format!("\"$c{i}\""),
-                    Plan::ByName { .. } => format!("\"$c{i}\"::{to}"),
-                }
-            })
-            .collect();
+        let items = inserted_items(plan, columns, objects, &texts);
         let sql = format!(
             "INSERT INTO {} ({}) SELECT {} FROM {}",
             table.map(quoted).join("."),
