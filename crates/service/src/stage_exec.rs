@@ -3491,10 +3491,10 @@ mod tests {
             f.put(&sql, name, content);
         };
         put(
-            "nd.json",
+            "lines.json",
             "{\"id\": 1, \"n\": null}\n{\"id\":2.50} 3 \"s\" null [1,2]",
         );
-        let out = f.run("COPY INTO v FROM @s/nd.json FILE_FORMAT = (FORMAT_NAME = js)");
+        let out = f.run("COPY INTO v FROM @s/lines.json FILE_FORMAT = (FORMAT_NAME = js)");
         assert_eq!(out.rows[0][1..4], [text("LOADED"), number(6), number(6)]);
         assert_eq!(
             f.texts("select to_json(v) from v"),
@@ -3508,7 +3508,7 @@ mod tests {
             ]
         );
         // Not again.
-        let out = f.run("COPY INTO v FROM @s/nd.json FILE_FORMAT = (TYPE = JSON)");
+        let out = f.run("COPY INTO v FROM @s/lines.json FILE_FORMAT = (TYPE = JSON)");
         assert_eq!(
             out.rows[0][0],
             text("Copy executed with 0 files processed.")
@@ -3539,7 +3539,7 @@ mod tests {
             "{}",
             bad.message
         );
-        let whole = f.error("COPY INTO t FROM @s/nd.json FILE_FORMAT = (TYPE = JSON)");
+        let whole = f.error("COPY INTO t FROM @s/lines.json FILE_FORMAT = (TYPE = JSON)");
         assert_eq!(
             (whole.code.as_str(), whole.sqlstate.as_str()),
             ("002019", "0A000")
