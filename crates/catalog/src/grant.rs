@@ -249,7 +249,7 @@ pub(crate) fn dropped(grants: &mut Vec<Grant>, key: &ObjectKey) {
 }
 
 /// An object has a new key: its grants follow it, and so do the grants to a
-/// renamed role or user. (`granted_by` keeps the old name of a renamed role.)
+/// renamed role or user, and what a renamed role granted.
 pub(crate) fn renamed(grants: &mut [Grant], old: &ObjectKey, new: &ObjectKey) {
     let (from, to) = (grantee_of(old), grantee_of(new));
     for g in grants {
@@ -260,6 +260,9 @@ pub(crate) fn renamed(grants: &mut [Grant], old: &ObjectKey, new: &ObjectKey) {
             && &g.grantee == from
         {
             g.grantee = to.clone();
+        }
+        if old.kind == ROLE && g.granted_by == old.name {
+            g.granted_by.clone_from(&new.name);
         }
     }
 }
@@ -273,10 +276,12 @@ fn grantee_of(key: &ObjectKey) -> Option<Grantee> {
     }
 }
 
-/// An object was created: the future grants for its type become grants on
+/// An object was created: no older grant is on it (one could be left by a
+/// `GRANT` that ran while the object was dropped), and the future grants for its type become grants on
 /// it. Those of its schema count; those of its database only when the schema
 /// has none for the type.
 pub(crate) fn created(grants: &mut Vec<Grant>, key: &ObjectKey, at: Timestamp) {
+    grants.retain(|g| !matches!(&g.on, Securable::Object(k) if k == key));
     let Some(database) = key.database.as_deref() else {
         return;
     };
@@ -419,6 +424,28 @@ mod tests {
         assert_eq!(on("S"), ["INSERT"]);
         assert_eq!(on("OTHER"), ["SELECT"]);
         assert_eq!(grants[3].created_on, Timestamp::from_micros(9));
+    }
+
+    #[test]
+    fn what_a_renamed_role_granted_is_still_its_own() {
+        let mut grants = vec![
+            Grant {
+                granted_by: "OLD".into(),
+                ..grant("SELECT", Securable::table("D", "S", "T"), "R")
+            },
+            grant("USAGE", Securable::Account, "OLD"),
+        ];
+        let table = table_key("D", "S", "OLD");
+        renamed(&mut grants, &table, &table_key("D", "S", "NEW"));
+        assert_eq!(grants[0].granted_by, "OLD", "a table of that name");
+        renamed(
+            &mut grants,
+            &account_key(ROLE, "OLD"),
+            &account_key(ROLE, "NEW"),
+        );
+        assert_eq!(grants[0].granted_by, "NEW");
+        assert_eq!(grants[1].grantee, Grantee::Role("NEW".into()));
+        assert_eq!(grants[1].granted_by, "SYSADMIN");
     }
 
     #[test]

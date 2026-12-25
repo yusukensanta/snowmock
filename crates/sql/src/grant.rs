@@ -221,6 +221,13 @@ fn within(c: &mut Cursor<'_>) -> SfResult<Within> {
 
 /// `[<type>] <name>`
 fn object(c: &mut Cursor<'_>) -> SfResult<Target> {
+    // Not a database named ROLE, which nothing but a clause can follow.
+    if c.clone().eat(&["DATABASE", "ROLE"])
+        && c.peek_at(2).is_some()
+        && !matches!(c.word_at(2).as_deref(), Some("TO" | "FROM" | "LIMIT"))
+    {
+        return Err(SfError::not_supported("grants on a DATABASE ROLE"));
+    }
     let named = type_here(c, false);
     let ty = named.unwrap_or(GrantType::Table);
     let (parts, with_signature) = match ty {
@@ -366,9 +373,13 @@ fn end_of_grantee(c: &Cursor<'_>, ahead: usize) -> bool {
 pub(crate) fn compile(c: &mut Cursor<'_>, revoke: bool) -> SfResult<Compiled> {
     let verb = if revoke { "REVOKE" } else { "GRANT" };
     let mut grant_option = revoke && c.eat(&["GRANT", "OPTION", "FOR"]);
+    // In a list with other privileges it is left to the service, which refuses
+    // it with Snowflake's error.
+    if c.word_at(0).as_deref() == Some("OWNERSHIP") && c.peek_at(1) != Some(&Token::Comma) {
+        return Err(SfError::not_supported(format!("{verb} OWNERSHIP")));
+    }
     for unsupported in [
-        &["OWNERSHIP"][..],
-        &["DATABASE", "ROLE"],
+        &["DATABASE", "ROLE"][..],
         &["APPLICATION", "ROLE"],
         &["SERVICE", "ROLE"],
         &["CALLER"],
@@ -785,6 +796,23 @@ mod tests {
     }
 
     #[test]
+    fn ownership_in_a_list_and_a_database_named_role() {
+        let What::Privileges { privileges, .. } =
+            grant("grant ownership, select on t to role r").what
+        else {
+            panic!()
+        };
+        assert_eq!(privileges, named(&["OWNERSHIP", "SELECT"]));
+        let What::Privileges { on, .. } = grant("grant usage on database role to role r").what
+        else {
+            panic!()
+        };
+        assert!(
+            matches!(on, Target::Object { ty: GrantType::Database, name: n, .. } if n == name(&["ROLE"]))
+        );
+    }
+
+    #[test]
     fn a_limit_of_zero_is_refused() {
         let err = compile("show grants on t limit 0").unwrap_err();
         assert_eq!(
@@ -806,6 +834,8 @@ mod tests {
             "show grants to share s",
             "show grants to role r include hierarchy",
             "show grants to database role d.r",
+            "show grants on database role d.r",
+            "grant usage on database role d.r to role r",
         ] {
             let err = compile(sql).unwrap_err();
             assert_eq!(err.code, "SNOWMOCK-0001", "{sql}: {err:?}");

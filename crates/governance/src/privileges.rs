@@ -117,6 +117,7 @@ const KINDS: &[Privileges] = &[
             "IMPORT ORGANIZATION USER GROUPS",
             "IMPORT SHARE",
             "INGEST LINEAGE",
+            // As Snowflake spells it. No statement can name it: `ON` ends the list.
             "MANAGE ACCESS ON",
             "MANAGE ACCOUNT SUPPORT CASES",
             "MANAGE AI ACCESS BLOCKS",

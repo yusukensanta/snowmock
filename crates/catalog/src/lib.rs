@@ -620,6 +620,7 @@ mod conformance {
         future_grants(store);
         grants_follow_objects(store);
         grants_go_with_containers(store);
+        a_new_object_has_no_old_grants(store);
     }
 
     fn grant_and_revoke(store: &dyn MetadataStore) {
@@ -771,6 +772,35 @@ mod conformance {
                 "USAGE on STAGE GDB.S.ST"
             ]
         );
+    }
+
+    /// The store takes a grant on what doesn't exist (its object can be dropped
+    /// by another session meanwhile). It must not show up on a later object.
+    fn a_new_object_has_no_old_grants(store: &dyn MetadataStore) {
+        let table_on = Securable::table("GDB2", "S", "LATE");
+        let stage = object("STAGE", Some("GDB2"), Some("S"), "LATE", 7);
+        store
+            .grant(vec![
+                granted("USAGE", Securable::database("GDB2"), "LR"),
+                granted("USAGE", Securable::schema("GDB2", "S"), "LR"),
+            ])
+            .unwrap();
+        store.create_database(db("GDB2"), CreateMode::Fail).unwrap();
+        store
+            .create_schema(schema("GDB2", "S"), CreateMode::Fail)
+            .unwrap();
+        store
+            .grant(vec![
+                granted("SELECT", table_on, "LR"),
+                granted("READ", Securable::Object(stage.key.clone()), "LR"),
+            ])
+            .unwrap();
+        store
+            .create_table(table("GDB2", "S", "LATE"), CreateMode::IfNotExists)
+            .unwrap();
+        store.create_object(stage, CreateMode::IfNotExists).unwrap();
+        assert_eq!(held(store, "LR"), Vec::<String>::new());
+        store.drop_database("GDB2").unwrap();
     }
 
     fn grants_follow_objects(store: &dyn MetadataStore) {

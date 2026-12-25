@@ -551,10 +551,10 @@ impl MetadataStore for SqliteStore {
             Some(Created::Replaced) => {
                 tx.execute("DELETE FROM databases WHERE name = ?1", [&db.name])
                     .map_err(|e| sql_err(&e))?;
-                change_grants(&tx, |g| grant::dropped_container(g, &db.name, None))?;
             }
             _ => {}
         }
+        change_grants(&tx, |g| grant::dropped_container(g, &db.name, None))?;
         tx.execute(
             "INSERT INTO databases (name, created_on, owner, comment, transient) VALUES (?1, ?2, ?3, ?4, ?5)",
             params![db.name, db.created_on.as_micros(), db.owner, db.comment, db.transient],

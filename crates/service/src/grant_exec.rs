@@ -215,8 +215,8 @@ fn kind_in_errors(kind: &str) -> String {
 }
 
 /// Whether a privilege can't be granted on (or revoked from) a stage as the
-/// statement has it: an internal stage has no `USAGE`, and `WRITE` is never
-/// held without `READ`. `held` is what the grantee has on the stage.
+/// statement has it: `USAGE` can't be granted on an internal stage (revoking it
+/// finds nothing and succeeds), and `WRITE` is never held without `READ`. `held` is what the grantee has on the stage.
 fn stage_refuses(
     privilege: &str,
     named: &[String],
@@ -1482,11 +1482,8 @@ mod tests {
             "granted_to_roles",
             "granted_roles",
         ];
-        let shown = f.rows("show roles", counts);
-        assert!(
-            shown[0].starts_with("R|") && shown[0].contains('2'),
-            "{shown:?}"
-        );
+        // R: two users and one role have it. R2: SYSADMIN has it, and it has R.
+        assert_eq!(f.rows("show roles", counts), ["R|2|1|0", "R2|0|1|1"]);
         // A role can't contain itself.
         let err = f.fails("grant role r2 to role r");
         assert_eq!(
@@ -1587,6 +1584,22 @@ mod tests {
             "R2|false|R",
             "still there"
         );
+    }
+
+    #[test]
+    fn a_renamed_role_still_has_dependents() {
+        let f = Fixture::new();
+        f.run("grant select on t to role r with grant option");
+        f.run("use role r");
+        f.run("grant select on t to role r2");
+        f.run("use role sysadmin");
+        f.run("alter role r rename to c");
+        assert_eq!(
+            f.fails("revoke select on t from role c").code,
+            "SNOWMOCK-0001"
+        );
+        f.run("revoke select on t from role c cascade");
+        assert_eq!(f.rows("show grants on t", &["grantee_name"]), ["SYSADMIN"]);
     }
 
     #[test]
@@ -1722,6 +1735,12 @@ mod tests {
             ),
             (
                 "grant select, ownership on table t to role r",
+                "003950",
+                "42601",
+                "Cannot specify OWNERSHIP in privilege list.",
+            ),
+            (
+                "grant ownership, select on table t to role r",
                 "003950",
                 "42601",
                 "Cannot specify OWNERSHIP in privilege list.",

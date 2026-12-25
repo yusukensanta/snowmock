@@ -25,7 +25,7 @@ References: [GRANT privileges](https://docs.snowflake.com/en/sql-reference/sql/g
    - Forms snowmock doesn't have fail with `SNOWMOCK-0001`: `GRANT OWNERSHIP`, database roles, shares, applications, privileges `TO USER`, `GRANT ROLE … FOR INTERVAL | UNTIL`, and `INCLUDE HIERARCHY`.
 2. **Privilege lists (`snowmock-governance`, `privileges.rs`).** One table says which privileges exist for which kind of object and what `ALL` expands to, as recorded (below). `roles.rs` holds the names of the system roles, which of them are granted to each other, and the test for a role that would contain itself.
 3. **Execute (`snowmock-service`, `grant_exec.rs`).**
-   - The object and the grantee must exist (`002003` otherwise). A role exists when it is stored or is a system role (`ACCOUNTADMIN`, `ORGADMIN`, `PUBLIC`, `SECURITYADMIN`, `SYSADMIN`, `USERADMIN`), which snowmock doesn't store. A user exists when it is stored or is the session's own user.
+   - The object and the grantee must exist (`002003` otherwise). A role exists when it is stored or is a system role (`ACCOUNTADMIN`, `ORGADMIN`, `PUBLIC`, `SECURITYADMIN`, `SYSADMIN`, `USERADMIN`), which snowmock doesn't store. As a grantee, a user exists when it is stored or is the session's own user.
    - `TABLE` and `VIEW` find the same things: a table, a view, a materialized view and the other kinds of table that snowmock stores as generic objects. `granted_on` says what was found.
    - Each privilege is checked against the list for the object's kind before anything is stored, so a statement that fails stores nothing. A privilege of another kind is `003008`, `CREATE` of an unknown type `398014`, a word that is no privilege `001003`, `OWNERSHIP` in a list `003950`.
    - `ON ALL …` checks the privileges, and is then expanded to the objects that exist at that moment.
@@ -59,8 +59,9 @@ Both statements report the `statementTypeId` recorded for `GRANT ROLE` and `REVO
 - `SHOW GRANTS ON ACCOUNT` lists only what was granted. Snowflake also lists the privileges its system roles have from the start. In the same way the forms for roles leave out that the system roles are granted to each other; the test for a cycle knows it.
 - Privileges can't be granted to users (`SNOWMOCK-0001`, #433). In Snowflake they can, and `SHOW GRANTS TO USER` lists them and what belongs to the user's personal database, which snowmock doesn't have.
 - `expires_on` is always NULL, and timed grants of a role are refused.
-- The session's own user can be granted roles without being a stored user. It still doesn't appear in `SHOW USERS`.
+- The session's own user can be granted roles without being a stored user. It still doesn't appear in `SHOW USERS`, and `… ON USER` doesn't find it.
 - `CREATE OR REPLACE TABLE … COPY GRANTS` is not supported (`SNOWMOCK-0001`), so a replaced table never loses its grants silently. `CREATE OR REPLACE VIEW … COPY GRANTS` is still accepted, and the view's grants are dropped (#431).
+- Two sessions that change the same grants or object at the same moment can both succeed where Snowflake would let one fail: the checks and the change are two steps.
 - No conformance cases exist yet, so these commands are L2.
 
 ## Recorded on Snowflake
@@ -73,7 +74,7 @@ Run on 2026-12-25 against Snowflake 10.44 with a role that may create roles but 
 - **Names.** `DB.SCHEMA."g lower"`. `ON t` and `TO r` work without `TABLE` and `ROLE`. `GRANT … ON TABLE` finds a view, and `ON VIEW` a table. `ON TAG.t` is the table `T` in the schema `TAG`, and `ON STAGE TO ROLE r` the table `STAGE`.
 - **Granting again** with `WITH GRANT OPTION` leaves one row with the option.
 - **`ALL`** gives, beside what the documentation lists, privileges it doesn't mention. Recorded for a table, view, materialized view, internal and external stage, sequence, file format, stream, task, pipe, tag, secret, masking policy, row access policy, schema (92 rows) and database. For the account the list comes from the error of a role that may not grant most of them. The lists are in `privileges.rs`.
-- **Errors.** `GRANT USAGE ON TABLE t`: `003008`, `42601`, also for `ON ALL TABLES` in an empty schema. `GRANT FLY ON TABLE t`: `001003`. `GRANT CREATE BANANA ON SCHEMA s`: `398014`, `02000`. `GRANT SELECT, OWNERSHIP`: `003950`, `42601`. A cycle: `003010`, `42601`. A missing table or view: `002003`, `42S02`; anything else missing: `002003`, `02000`. `SHOW GRANTS … LIMIT 0`: `090037`, `22023`. `GRANT USAGE ON ROLE r`: `391811`, `0A000`. `GRANT IMPORTED PRIVILEGES` on a database that is no share: `003022`, `0A000`. `GRANT ROLE r TO USER u WITH GRANT OPTION`: `000002`, `0A000`.
+- **Errors.** `GRANT USAGE ON TABLE t`: `003008`, `42601`, also for `ON ALL TABLES` in an empty schema. `GRANT FLY ON TABLE t`: `001003`. `GRANT CREATE BANANA ON SCHEMA s`: `398014`, `02000`. `GRANT SELECT, OWNERSHIP`: `003950`, `42601`. A cycle: `003010`, `42601`. A missing table or view: `002003`, `42S02`; anything else missing: `002003`, `02000`. `SHOW GRANTS … LIMIT 0`: `090037`, `22023`. `GRANT USAGE ON ROLE r`: `391811`, `0A000`. `GRANT IMPORTED PRIVILEGES` on a database that is no share: `003022`, `0A000`. `GRANT ROLE r TO USER u WITH GRANT OPTION`: `000002`, `0A000`. On an internal stage `GRANT USAGE` is `003038` and `REVOKE USAGE` succeeds with `0 objects affected.`; `WRITE` without `READ` is `003040` on both kinds of stage.
 - **Roles.** `GRANT ROLE a TO ROLE b WITH GRANT OPTION`, `REVOKE GRANT OPTION FOR ROLE a FROM ROLE b` and `REVOKE ROLE a FROM ROLE b CASCADE` work. `SHOW GRANTS OF ROLE` shows `SYSADMIN` and `SECURITYADMIN` granted to `ACCOUNTADMIN`, `USERADMIN` to `SECURITYADMIN`, and `ORGADMIN` and `PUBLIC` to no role.
 - **Following an object.** A rename keeps the grants, `CREATE OR REPLACE` drops them, `COPY GRANTS` keeps them, and `DROP TABLE` with `UNDROP TABLE` brings them back. A renamed role keeps the grants to it and of it; a dropped role takes both.
 - **Transactions.** `BEGIN; INSERT …; GRANT SELECT ON TABLE t …; ROLLBACK;` leaves no row and keeps the grant. The same for `REVOKE` and `GRANT ROLE`. With `COMMIT` both stay.
@@ -83,8 +84,10 @@ Run on 2026-12-25 against Snowflake 10.44 with a role that may create roles but 
 - [ ] `GRANT SELECT ON TABLE t TO ROLE a WITH GRANT OPTION`, `USE ROLE a`, `GRANT SELECT ON TABLE t TO ROLE b`, `USE ROLE <first>`, `REVOKE SELECT ON TABLE t FROM ROLE a`: the error, and the rows and the number in the status after `… CASCADE`. snowmock: `SNOWMOCK-0001`; both rows gone, `1 objects affected.`
 - [ ] Future grants: the status of `GRANT` and `REVOKE … ON FUTURE` (snowmock: without a number), the order of `SHOW FUTURE GRANTS` (snowmock: as granted), `name` (snowmock: `D.S.<TABLE>`), whether `IN SCHEMA` lists the database's rule (snowmock: no; `IN DATABASE` lists `D.<TABLE>` and not the schemas' rules), and `granted_by` of a table created under one (snowmock: the role that made the future grant).
 - [ ] `GRANT ALL ON WAREHOUSE w`: snowmock's list is what a role on the account holds that seems to have been granted `ALL`. The lists for the other kinds (alert, dynamic table, event table, external table, external volume, failover group, Iceberg table, integration, replication group, resource monitor, user) come from the documentation.
+- [ ] Future grants on stages. snowmock doesn't apply the rules for stages to them: a new internal stage can get `USAGE`, or `WRITE` without `READ`, and `ALL` stands for `READ` and `WRITE` on an external stage too.
 - [ ] `GRANT READ, USAGE ON ALL STAGES` where some are internal. snowmock grants on each stage the ones that fit.
-- [ ] `ALTER ROLE a RENAME TO c`: `granted_by` of what `a` granted. snowmock keeps the old name.
+- [ ] `ALTER ROLE a RENAME TO c`: `granted_by` of what `a` granted. snowmock: the new name.
+- [ ] `DROP ROLE a`: what becomes of the grants `a` made. snowmock keeps them, with the name in `granted_by`.
 
 ## Try it
 
