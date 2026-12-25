@@ -6,7 +6,7 @@
 //! context side effects Snowflake has (for example, `CREATE DATABASE` makes the
 //! new database current).
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 use snowmock_catalog::object_types::{ObjectType, Scope};
 use snowmock_catalog::parameters::{self, ParamLevel};
@@ -112,6 +112,9 @@ pub(crate) struct CatalogExec<'a> {
     pub large: &'a Lane,
     /// The turn of a large statement, until the evaluation of its plan is long.
     pub turn: Cell<Option<Turn<'a>>>,
+    /// The rows of the `INFORMATION_SCHEMA` views the statement reads, kept
+    /// until it ends (`info_schema.rs`).
+    pub held: RefCell<Vec<snowmock_exec::HeldTable>>,
 }
 
 impl CatalogExec<'_> {
@@ -766,6 +769,9 @@ impl CatalogExec<'_> {
             .database(&database)?
             .ok_or_else(|| does_not_exist("Database", &database))?
             .transient;
+        if self.is_information_schema(&database, &schema)? {
+            return crate::info_schema::create_refused(mode);
+        }
         let created = self.store.create_schema(
             Schema {
                 database: database.clone(),
@@ -921,7 +927,9 @@ impl CatalogExec<'_> {
             }
             UseTarget::Schema(n) => {
                 let (d, s) = self.resolve_schema(&n, "USE SCHEMA")?;
-                self.require_schema(&d, &s)?;
+                if !self.is_information_schema(&d, &s)? {
+                    self.require_schema(&d, &s)?;
+                }
                 self.context.database = Some(d);
                 self.context.schema = Some(s);
             }

@@ -82,7 +82,8 @@ don't edit it. (`fixtures/` is for recorded driver traffic and is not touched.)
 A second run on the same day needs `--force` or `--out`.
 
 Round 2 is a smaller starter list for VARIANT/OBJECT/ARRAY, `FLATTEN`,
-`PARSE_JSON`, transactions and Time Travel after a change. It is not part of
+`PARSE_JSON`, transactions, Time Travel after a change, and the
+`INFORMATION_SCHEMA` views `TABLES`, `COLUMNS`, `SCHEMATA` and `VIEWS`. It is not part of
 the default run:
 
 ```sh

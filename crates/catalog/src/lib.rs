@@ -6,6 +6,7 @@
 //!
 //! Tables are metadata only until the storage layer lands in M2.
 
+pub mod information_schema;
 pub mod load;
 pub mod memory;
 pub mod model;
