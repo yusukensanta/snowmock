@@ -32,7 +32,7 @@ use sqlparser::tokenizer::{Location, Span, Token, Tokenizer};
 use crate::names::ObjName;
 use crate::types::sf_type;
 use crate::{Compiled, ParamScope, ShowScope};
-use crate::{session, variable};
+use crate::{grant, session, variable};
 
 /// Words that may sit between `CREATE [OR REPLACE]` and the object type.
 const MODIFIERS: &[&str] = &[
@@ -77,14 +77,15 @@ pub enum ObjectAlter {
 }
 
 /// The parts of a statement after the verb, as a cursor over tokens.
-struct Cursor<'a> {
+#[derive(Clone)]
+pub(crate) struct Cursor<'a> {
     /// Every token, whitespace included (for keeping text as written).
     all: &'a [Token],
     /// Where each token of `all` is in the statement text.
     spans: &'a [Span],
     /// Indexes of the meaningful (non-whitespace) tokens in `all`.
     idx: Vec<usize>,
-    pos: usize,
+    pub(crate) pos: usize,
 }
 
 impl<'a> Cursor<'a> {
@@ -103,15 +104,15 @@ impl<'a> Cursor<'a> {
         }
     }
 
-    fn peek_at(&self, ahead: usize) -> Option<&'a Token> {
+    pub(crate) fn peek_at(&self, ahead: usize) -> Option<&'a Token> {
         self.idx.get(self.pos + ahead).map(|&i| &self.all[i])
     }
 
-    fn peek(&self) -> Option<&'a Token> {
+    pub(crate) fn peek(&self) -> Option<&'a Token> {
         self.peek_at(0)
     }
 
-    fn next(&mut self) -> Option<&'a Token> {
+    pub(crate) fn next(&mut self) -> Option<&'a Token> {
         let t = self.peek();
         if t.is_some() {
             self.pos += 1;
@@ -119,12 +120,12 @@ impl<'a> Cursor<'a> {
         t
     }
 
-    fn done(&self) -> bool {
+    pub(crate) fn done(&self) -> bool {
         self.peek().is_none()
     }
 
     /// The upper-case keyword at `ahead`, if that token is an unquoted word.
-    fn word_at(&self, ahead: usize) -> Option<String> {
+    pub(crate) fn word_at(&self, ahead: usize) -> Option<String> {
         match self.peek_at(ahead) {
             Some(Token::Word(w)) if w.quote_style.is_none() => Some(w.value.to_ascii_uppercase()),
             _ => None,
@@ -142,7 +143,7 @@ impl<'a> Cursor<'a> {
     }
 
     /// Consumes `words` if they come next.
-    fn eat(&mut self, words: &[&str]) -> bool {
+    pub(crate) fn eat(&mut self, words: &[&str]) -> bool {
         let matches = words
             .iter()
             .enumerate()
@@ -154,12 +155,12 @@ impl<'a> Cursor<'a> {
     }
 
     /// Upper-case words from here on (stopping at the first non-word), for type lookup.
-    fn upcoming_words(&self) -> Vec<String> {
+    pub(crate) fn upcoming_words(&self) -> Vec<String> {
         (0..).map_while(|i| self.word_at(i)).take(6).collect()
     }
 
     /// The text from the current token to the end, as written.
-    fn rest_text(&self) -> String {
+    pub(crate) fn rest_text(&self) -> String {
         self.idx.get(self.pos).map_or_else(String::new, |&start| {
             self.all[start..]
                 .iter()
@@ -194,7 +195,7 @@ impl<'a> Cursor<'a> {
     }
 }
 
-fn syntax(detail: &str) -> SfError {
+pub(crate) fn syntax(detail: &str) -> SfError {
     SfError::new(
         "001003",
         "42000",
@@ -213,7 +214,7 @@ fn canon_word(t: &Token) -> Option<String> {
 }
 
 /// `a[.b[.c]]`, canonical.
-fn name(c: &mut Cursor<'_>, max_parts: usize) -> SfResult<ObjName> {
+pub(crate) fn name(c: &mut Cursor<'_>, max_parts: usize) -> SfResult<ObjName> {
     let mut parts = Vec::new();
     loop {
         let part = c
@@ -242,7 +243,7 @@ fn name(c: &mut Cursor<'_>, max_parts: usize) -> SfResult<ObjName> {
 
 /// Canonical argument types, `(NUMBER, VARCHAR)`. In CREATE each argument is
 /// `<name> <type> [DEFAULT ...]`; elsewhere it is just `<type>`.
-fn signature(c: &mut Cursor<'_>, named: bool) -> SfResult<String> {
+pub(crate) fn signature(c: &mut Cursor<'_>, named: bool) -> SfResult<String> {
     if c.peek() != Some(&Token::LParen) {
         return Ok(String::new());
     }
@@ -436,7 +437,7 @@ fn max_parts(ty: &ObjectType) -> usize {
     }
 }
 
-fn end(c: &Cursor<'_>) -> SfResult<()> {
+pub(crate) fn end(c: &Cursor<'_>) -> SfResult<()> {
     if c.done() {
         Ok(())
     } else {
@@ -851,7 +852,9 @@ pub(crate) fn compile(sql: &str) -> Option<SfResult<Compiled>> {
         "DROP" => drop(&mut c),
         "UNDROP" => undrop(&mut c),
         "DESCRIBE" | "DESC" => describe(&mut c),
-        "SHOW" => show(&mut c),
+        "SHOW" => grant::show(&mut c).or_else(|| show(&mut c)),
+        "GRANT" => Some(grant::compile(&mut c, false)),
+        "REVOKE" => Some(grant::compile(&mut c, true)),
         "SET" | "UNSET" => {
             let from = c.idx.get(c.pos).copied().unwrap_or(tokens.len());
             Some(variable::compile(

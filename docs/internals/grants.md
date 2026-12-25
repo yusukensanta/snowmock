@@ -1,0 +1,109 @@
+# Grants: GRANT, REVOKE and SHOW GRANTS (fidelity L2)
+
+**Grants are stored and shown, and nothing is checked: any role can do anything.** A statement never fails because the session's role lacks a privilege, and a revoked privilege stops nothing. What this note describes is the bookkeeping: what `GRANT` and `REVOKE` change and what `SHOW GRANTS` reads back, which is what scripts, dbt and the Terraform provider look at.
+
+## How Snowflake does it
+
+- **Privileges** are granted on a securable object (the account, a database, a schema, a table, …) to a role. Each object type has its own list of privileges. `ALL [PRIVILEGES]` grants every privilege of the type except `OWNERSHIP`.
+- **Roles** are granted to other roles, which builds a hierarchy (the parent can do what the child can), and to users.
+- **Ownership.** Every object has one owning role, which holds `OWNERSHIP` on it. `SHOW GRANTS ON <object>` lists it as a row like any other privilege. It moves only with `GRANT OWNERSHIP`.
+- **The grantor** of each grant is recorded (`granted_by`). The same privilege can be granted to the same role by several grantors, and each is its own grant. A plain `REVOKE` removes the grants the current role made; a role with `MANAGE GRANTS` removes all of them.
+- **Order of checks.** Snowflake looks for the object, then for the grantee, then at the privilege.
+- **`WITH GRANT OPTION`** lets the grantee grant the privilege on. `REVOKE` defaults to `RESTRICT` and fails when the grantee has granted the privilege on to someone else; `CASCADE` revokes those grants too. `REVOKE GRANT OPTION FOR` takes only the option away. Revoking something that was never granted succeeds.
+- **Bulk and future grants.** `ON ALL <plural> IN SCHEMA | DATABASE` grants on every object of the type that exists now. `ON FUTURE <plural> IN …` is a rule: objects created later get the grant. When a schema and its database both have future grants for a type, only the schema's apply.
+- **`SHOW GRANTS`** has several forms with different columns: `ON` an object or the account, `TO ROLE`, `TO USER`, `OF ROLE`, and `SHOW FUTURE GRANTS IN SCHEMA | DATABASE`. Without a clause it lists the roles of the current user. The rows are sorted, not in the order granted.
+- **Transactions.** `GRANT` and `REVOKE` stand outside an open transaction: unlike DDL they don't commit it, and a `ROLLBACK` doesn't undo them.
+- **dbt** reads `show grants on <relation>` and then sends one `grant <privilege> on <relation> to <role>` or `revoke … from <role>` per privilege and grantee, without the words `TABLE` and `ROLE`. It reads the columns `privilege`, `granted_to` and `grantee_name`, and skips `OWNERSHIP`.
+
+References: [GRANT privileges](https://docs.snowflake.com/en/sql-reference/sql/grant-privilege), [REVOKE privileges](https://docs.snowflake.com/en/sql-reference/sql/revoke-privilege), [GRANT ROLE](https://docs.snowflake.com/en/sql-reference/sql/grant-role), [REVOKE ROLE](https://docs.snowflake.com/en/sql-reference/sql/revoke-role), [SHOW GRANTS](https://docs.snowflake.com/en/sql-reference/sql/show-grants), [Access control privileges](https://docs.snowflake.com/en/user-guide/security-access-control-privileges), [dbt grants](https://docs.getdbt.com/reference/resource-configs/grants).
+
+## How snowmock does it
+
+1. **Parse (`snowmock-sql`, `grant.rs`).** `GRANT`, `REVOKE` and `SHOW [FUTURE] GRANTS` are read from tokens, like the generic DDL, into `Compiled::Grant` and `Compiled::ShowGrants`. This crate doesn't decide what a privilege or a type means. A privilege is the words up to the next comma or `ON`.
+   - `ON <name>` without a type is a table, as dbt writes it.
+   - A name whose first part is the word of a type (`ON model.public.t`) is a table.
+   - Forms snowmock doesn't have fail with `SNOWMOCK-0001`: `GRANT OWNERSHIP`, database roles, shares, applications, privileges `TO USER`, `GRANT ROLE … FOR INTERVAL | UNTIL`, and `INCLUDE HIERARCHY`.
+2. **Privilege lists (`snowmock-governance`, `privileges.rs`).** One table says which privileges exist for which kind of object and what `ALL` expands to, as recorded (below). `roles.rs` holds the names of the system roles, which of them are granted to each other, and the test for a role that would contain itself.
+3. **Execute (`snowmock-service`, `grant_exec.rs`).**
+   - The object and the grantee must exist (`002003` otherwise). A role exists when it is stored or is a system role (`ACCOUNTADMIN`, `ORGADMIN`, `PUBLIC`, `SECURITYADMIN`, `SYSADMIN`, `USERADMIN`), which snowmock doesn't store. As a grantee, a user exists when it is stored or is the session's own user.
+   - `TABLE` and `VIEW` find the same things: a table, a view, a materialized view and the other kinds of table that snowmock stores as generic objects. `granted_on` says what was found.
+   - Each privilege is checked against the list for the object's kind before anything is stored, so a statement that fails stores nothing. A privilege of another kind is `003008`, `CREATE` of an unknown type `398014`, a word that is no privilege `001003`, `OWNERSHIP` in a list `003950`.
+   - `ON ALL …` checks the privileges, and is then expanded to the objects that exist at that moment.
+   - On a stage, `WRITE` can't be held without `READ` (`003040`) and an internal stage has no `USAGE` (`003038`). `ON ALL STAGES` passes over the stages where that fails.
+   - `REVOKE … RESTRICT` (the default) fails, and `CASCADE` revokes further, when the grantee granted the privilege on with its grant option. What it granted without holding the option (as an owner does) doesn't count.
+   - `granted_by` is the session's current role.
+   - A role granted to a role or a user is stored as `USAGE` on the role, which is how `SHOW GRANTS TO ROLE` shows it. The clauses `WITH GRANT OPTION` (to a role only), `GRANT OPTION FOR`, `RESTRICT` and `CASCADE` are accepted as in Snowflake; the last two change nothing. A cycle is `003010`.
+4. **Store (`snowmock-catalog`, `grant.rs`).** `MetadataStore` has `grant`, `revoke` and `grants`. A grant is a privilege, a securable (the account, an object's key, or a future rule for a type in a schema or database), a grantee (role or user), the grant option, the grantor and the time. Both stores keep one list in the order granted and change it with the same functions ([ADR 0014](../adr/0014-grants-in-the-catalog.md)):
+   - a dropped or replaced object, schema or database takes the grants on it and in it;
+   - a dropped role takes the grants to it and the grants of it; a dropped user takes the roles granted to the user;
+   - a renamed table, object, role or user keeps its grants;
+   - a created table, schema or object gets the future grants for its type.
+5. **Show.** `SHOW GRANTS ON <object>` adds a row for the owner (`OWNERSHIP`, held by and granted by the object's `owner`) to the stored grants and sorts by grantee, then privilege. `SHOW GRANTS TO ROLE` does the same with what the role owns, and sorts by type, name and privilege; `TO USER` sorts alike and `OF ROLE` by grantee. `SHOW GRANTS ON ROLE` leaves out the users the role is granted to. `SHOW ROLES` counts the grants for `assigned_to_users`, `granted_to_roles` and `granted_roles`.
+
+`GRANT` and `REVOKE` leave an open transaction as it is ([transactions](transactions.md)).
+
+Both statements report the `statementTypeId` recorded for `GRANT ROLE` and `REVOKE ROLE` (`0x6600`, `0x6700`). The status is `Statement executed successfully.`, followed by `N objects affected.` for a bulk `GRANT` (the objects) and for a `REVOKE` of privileges (the grants that went; with `ON ALL`, the objects that lost one).
+
+## Differences
+
+- **Nothing is checked.** No statement needs a privilege, `USE ROLE` accepts any name, and the role hierarchy gives nothing to anyone. A grant whose grantor would not be allowed to make it in Snowflake is stored all the same.
+- `granted_by` is always the current role. Snowflake names the owner of the object when the grantor acts through `MANAGE GRANTS`.
+- `REVOKE` removes the privilege whoever granted it, as a role with `MANAGE GRANTS` does in Snowflake.
+- `REVOKE` without `CASCADE` of a privilege that the grantee granted on fails with `SNOWMOCK-0001`: Snowflake fails too, with an error that isn't recorded.
+- Kinds without a privilege list (most of the newer object types) take no grants (`SNOWMOCK-0001`). A privilege that Snowflake has and snowmock doesn't know fails with `001003`, as if it were no privilege. `ALL` on a network policy is refused.
+- `003008` names the type `TABLE` for every kind of table and view, and `POLICY` for a masking or row access policy. That is recorded for a table, a view and a masking policy only.
+- "Does not exist" errors end after "not authorized." Snowflake adds a sentence about the privileges the primary role needs.
+- Functions and procedures take no grants (`SNOWMOCK-0001`): their name in `SHOW GRANTS` includes the return type, which snowmock doesn't keep (#432). For the same reason `SHOW GRANTS TO ROLE` leaves out the functions a role owns.
+- Grants on a dropped object are gone, and `UNDROP` doesn't bring them back. Snowflake's come back (recorded for a table, #439).
+- An object's owner is a name that doesn't follow the role: after `ALTER ROLE … RENAME` the object still names the old one, and `DROP ROLE` leaves it with an owner that no longer exists. In Snowflake the role that drops it becomes the owner.
+- `SHOW GRANTS ON ACCOUNT` lists only what was granted. Snowflake also lists the privileges its system roles have from the start. In the same way the forms for roles leave out that the system roles are granted to each other; the test for a cycle knows it.
+- Privileges can't be granted to users (`SNOWMOCK-0001`, #433). In Snowflake they can, and `SHOW GRANTS TO USER` lists them and what belongs to the user's personal database, which snowmock doesn't have.
+- `expires_on` is always NULL, and timed grants of a role are refused.
+- The system roles aren't stored, so `CREATE ROLE`, `DROP ROLE` and a rename take their names like any other. Once `sysadmin` is stored that way, dropping or replacing it drops the grants to it and of it.
+- The session's own user can be granted roles without being a stored user. It still doesn't appear in `SHOW USERS`, and `… ON USER` doesn't find it.
+- `CREATE OR REPLACE TABLE … COPY GRANTS` is not supported (`SNOWMOCK-0001`), so a replaced table never loses its grants silently. `CREATE OR REPLACE VIEW … COPY GRANTS` is still accepted, and the view's grants are dropped (#431).
+- Two sessions that change the same grants or object at the same moment can both succeed where Snowflake would let one fail: the checks and the change are two steps. A grant to or of a role made while another session drops the role is stored, and a later role of that name has it.
+- No conformance cases exist yet, so these commands are L2.
+
+## Recorded on Snowflake
+
+Run on 2026-12-25 against Snowflake 10.44 with a role that may create roles but has no `MANAGE GRANTS`. snowmock does the same unless **Differences** says otherwise.
+
+- **Status.** `GRANT` on one object, `GRANT ROLE` and `REVOKE ROLE`: `Statement executed successfully.` A `REVOKE` of `SELECT, INSERT, UPDATE` of which two were held adds `2 objects affected.`, and one of nothing held `0 objects affected.` `GRANT SELECT, INSERT ON ALL TABLES` in a schema of two tables adds `2 objects affected.`, also the second time. `REVOKE SELECT, INSERT ON ALL TABLES` counts tables too: 4 for five grants on four tables.
+- **Columns.** `ON`: `created_on`, `privilege`, `granted_on`, `name`, `granted_to`, `grantee_name`, `grant_option`, `granted_by`, `granted_by_role_type`. `TO ROLE`: the same without the last. `OF ROLE`: `created_on`, `role`, `granted_to`, `grantee_name`, `granted_by`, `expires_on`. `TO USER` and without a clause: `created_on`, `privilege`, `granted_on`, `name`, `role`, `granted_to`, `grantee_name`, `grant_option`, `granted_by`, `expires_on`. The two dates are `TIMESTAMP_LTZ(3)`, the rest text.
+- **Order.** `ON`: by grantee, then privilege; `OWNERSHIP` has no special place. `TO ROLE` and `TO USER`: by type, name, privilege; `"o"` comes before `O`, so the quotes count. `OF ROLE`: by grantee, roles and users mixed.
+- **Names.** `DB.SCHEMA."g lower"`. `ON t` and `TO r` work without `TABLE` and `ROLE`. `GRANT … ON TABLE` finds a view, and `ON VIEW` a table. `ON TAG.t` is the table `T` in the schema `TAG`, and `ON STAGE TO ROLE r` the table `STAGE`.
+- **Granting again** with `WITH GRANT OPTION` leaves one row with the option.
+- **`ALL`** gives, beside what the documentation lists, privileges it doesn't mention. Recorded for a table, view, materialized view, internal and external stage, sequence, file format, stream, task, pipe, tag, secret, warehouse, masking policy, row access policy, schema (92 rows) and database. For the account the list comes from the error of a role that may not grant most of them. The lists are in `privileges.rs`.
+- **Errors.** `GRANT USAGE ON TABLE t`: `003008`, `42601`, also for `ON ALL TABLES` in an empty schema. `GRANT FLY ON TABLE t`: `001003`. `GRANT CREATE BANANA ON SCHEMA s`: `398014`, `02000`. `GRANT SELECT, OWNERSHIP`: `003950`, `42601`. A cycle: `003010`, `42601`. A missing table or view: `002003`, `42S02`; anything else missing: `002003`, `02000`. `SHOW GRANTS … LIMIT 0`: `090037`, `22023`. `GRANT USAGE ON ROLE r`: `391811`, `0A000`. `GRANT IMPORTED PRIVILEGES` on a database that is no share: `003022`, `0A000`. `GRANT ROLE r TO USER u WITH GRANT OPTION`: `000002`, `0A000`. On an internal stage `GRANT USAGE` is `003038` and `REVOKE USAGE` succeeds with `0 objects affected.`; `WRITE` without `READ` is `003040` on both kinds of stage.
+- **Roles.** `GRANT ROLE a TO ROLE b WITH GRANT OPTION`, `REVOKE GRANT OPTION FOR ROLE a FROM ROLE b` and `REVOKE ROLE a FROM ROLE b CASCADE` work. `SHOW GRANTS OF ROLE` shows `SYSADMIN` and `SECURITYADMIN` granted to `ACCOUNTADMIN`, `USERADMIN` to `SECURITYADMIN`, and `ORGADMIN` and `PUBLIC` to no role.
+- **Following an object.** A rename keeps the grants, `CREATE OR REPLACE` drops them, `COPY GRANTS` keeps them, and `DROP TABLE` with `UNDROP TABLE` brings them back. A renamed role keeps the grants to it and of it; a dropped role takes both.
+- **Transactions.** `BEGIN; INSERT …; GRANT SELECT ON TABLE t …; ROLLBACK;` leaves no row and keeps the grant. The same for `REVOKE` and `GRANT ROLE`. With `COMMIT` both stay.
+
+### Not verified against Snowflake
+
+- [ ] `GRANT SELECT ON TABLE t TO ROLE a WITH GRANT OPTION`, `USE ROLE a`, `GRANT SELECT ON TABLE t TO ROLE b`, `USE ROLE <first>`, `REVOKE SELECT ON TABLE t FROM ROLE a`: the error, and the rows and the number in the status after `… CASCADE`. snowmock: `SNOWMOCK-0001`; both rows gone, `1 objects affected.`
+- [ ] Future grants: the status of `GRANT` and `REVOKE … ON FUTURE` (snowmock: without a number), the order of `SHOW FUTURE GRANTS` (snowmock: as granted), `name` (snowmock: `D.S.<TABLE>`), whether `IN SCHEMA` lists the database's rule (snowmock: no; `IN DATABASE` lists `D.<TABLE>` and not the schemas' rules), and `granted_by` of a table created under one (snowmock: the role that made the future grant).
+- [ ] `ALL` on the kinds that aren't in the recorded list above. Their lists (alert, dynamic table, event table, external table, external volume, failover group, Iceberg table, integration, replication group, resource monitor, user) come from the documentation.
+- [ ] Future grants on stages. snowmock doesn't apply the rules for stages to them: a new internal stage can get `USAGE`, or `WRITE` without `READ`, and `ALL` stands for `READ` and `WRITE` on an external stage too.
+- [ ] `GRANT READ, USAGE ON ALL STAGES` where some are internal. snowmock grants on each stage the ones that fit.
+- [ ] `ALTER ROLE a RENAME TO c`: `granted_by` of what `a` granted. snowmock: the new name.
+- [ ] `ALTER ROLE a RENAME TO c` where `a` owns objects: the `OWNERSHIP` row. snowmock: the old name.
+- [ ] `DROP ROLE a`: what becomes of the grants `a` made. snowmock keeps them, with the name in `granted_by`.
+
+## Try it
+
+```sql
+CREATE DATABASE shop;
+CREATE TABLE orders (id INT);
+CREATE ROLE reporter;
+GRANT USAGE ON DATABASE shop TO ROLE reporter;
+GRANT SELECT ON ALL TABLES IN SCHEMA shop.public TO ROLE reporter;
+GRANT SELECT ON FUTURE TABLES IN SCHEMA shop.public TO ROLE reporter;
+SHOW GRANTS ON TABLE orders;            -- SELECT of REPORTER, OWNERSHIP of the creating role
+SHOW GRANTS TO ROLE reporter;
+SHOW FUTURE GRANTS IN SCHEMA shop.public;  -- SELECT on SHOP.PUBLIC.<TABLE>
+GRANT ROLE reporter TO ROLE sysadmin;
+SHOW GRANTS OF ROLE reporter;
+REVOKE SELECT ON TABLE orders FROM ROLE reporter;   -- 1 objects affected
+```

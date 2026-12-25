@@ -2132,7 +2132,7 @@ fn bound(options: Options, binds: &BTreeMap<usize, Bind>) -> SfResult<Options> {
 /// `BEGIN`, `COMMIT` and `ROLLBACK` are done here, and their result returned.
 /// A statement that changes the catalog first commits an open transaction,
 /// as on Snowflake. With `AUTOCOMMIT` off, any other statement opens one.
-fn transaction(
+pub(crate) fn transaction(
     exec: &CatalogExec<'_>,
     compiled: &Compiled,
     txn: &Transaction,
