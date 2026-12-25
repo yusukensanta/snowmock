@@ -116,9 +116,9 @@ Warehouses, account roles, users, and grants of roles, privileges and ownership 
 | `INFORMATION_SCHEMA.TABLES`, `COLUMNS`, `SCHEMATA`, `VIEWS`, `DATABASES`, `SEQUENCES`, `STAGES`, `FILE_FORMATS` and `FUNCTIONS` | Can be queried in every database; other views are not yet there; see the [information schema note](docs/internals/information-schema.md) |
 | `INSERT` and `SELECT`: joins, CTEs, window functions, `QUALIFY` | Works, with gaps |
 | Number types, casts and arithmetic | Compared with a real Snowflake account; [known differences](docs/compatibility.md) are listed |
-| Warehouses, roles and users | Stored, but nothing runs on a warehouse, permissions are not checked |
+| Warehouses, roles and users | Stored, but nothing runs on a warehouse and permissions are not checked |
 | `GRANT`, `REVOKE`, `GRANT OWNERSHIP` and `SHOW GRANTS` | Stored and shown for roles, but nothing is checked: any role can do anything; see the [grants note](docs/internals/grants.md) |
-| `PUT`, `GET`, `LIST`, `REMOVE` and `COPY INTO <table>` with the Python connector | Works for CSV and Parquet files in internal stages, and for `write_pandas`; see the [stages note](docs/internals/stages.md) |
+| `PUT`, `GET`, `LIST`, `REMOVE`, `COPY INTO <table>` and `COPY INTO <location>` with the Python connector | Works for CSV, JSON and Parquet files in internal stages, and for `write_pandas`; see the [stages note](docs/internals/stages.md) |
 | Views, streams, tasks, functions, procedures and policies | `CREATE` succeeds, but they have no effect and can't be queried or run |
 | `UPDATE`, `DELETE` and `TRUNCATE TABLE` | Works; `UPDATE … FROM` and `DELETE … USING` take one other table or subquery |
 | `MERGE` with `UPDATE`, `DELETE` and `INSERT` clauses | Works, also for dbt's incremental models; no `ALL BY NAME`; see the [merge note](docs/internals/merge.md) |
@@ -126,7 +126,6 @@ Warehouses, account roles, users, and grants of roles, privileges and ownership 
 | Transactions | `BEGIN`, `COMMIT` and `ROLLBACK` work for one session; other sessions see uncommitted changes |
 | Time Travel, cloning | Not yet |
 | `VARIANT`, `OBJECT`, `ARRAY`, `FLATTEN` | Not yet |
-| `COPY INTO <location>`, loading JSON | Not yet |
 | Many functions, including `DATEADD`, `DATEDIFF` and `LISTAGG` | Not yet |
 
 Most unsupported statements and functions fail with an error. Some SQL is accepted but behaves differently from Snowflake:

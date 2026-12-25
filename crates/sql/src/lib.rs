@@ -433,6 +433,8 @@ pub enum Compiled {
     Remove(stage::Remove),
     /// `COPY INTO <table> FROM <location>`: loads staged files.
     CopyInto(stage::CopyInto),
+    /// `COPY INTO <location>`.
+    Unload(Box<stage::Unload>),
     /// `GRANT` and `REVOKE` of privileges and of roles.
     Grant(grant::Grant),
     /// `SHOW GRANTS` and `SHOW FUTURE GRANTS`.
