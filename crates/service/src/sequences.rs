@@ -8,15 +8,17 @@
 //! function for it; any other stays a column reference. The engine takes the
 //! values from [`CatalogSequences`], which moves the sequence in the catalog.
 
+use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use snowmock_catalog::{ColumnDef, MetadataStore, ObjectKey, Table, sequence};
-use snowmock_core::stack::on_stack;
+use snowmock_core::stack::{ORDINARY, on_stack};
 use snowmock_core::{SfError, SfResult, SfType};
 use snowmock_exec::Sequences;
 use snowmock_sql::{
-    DefaultOf, EngineExpr, ObjName, SequenceName, SqlQuery, default_reference, engine_expr,
-    engine_expr_with_sequences, expr_sequences, is_large, nextval_call, stack_size,
+    DefaultOf, EngineExpr, ObjName, RelationSource, SequenceName, SqlQuery, default_reference,
+    engine_expr, engine_expr_with_sequences, expr_sequences, is_large, nextval_call, stack_size,
 };
 
 use crate::catalog_exec::CatalogExec;
@@ -97,27 +99,30 @@ impl CatalogExec<'_> {
     }
 
     /// Whether `<name>.NEXTVAL` is a column of a relation of `query`: it wins
-    /// over a sequence of the same name (recorded 2026-12-25). The columns of
-    /// a subquery or a CTE aren't looked at: its name always wins.
+    /// over a sequence of the same name (recorded 2026-12-25). A CTE and a
+    /// table function are taken to have the column.
     fn names_a_column(&self, query: &SqlQuery, name: &ObjName) -> bool {
+        let full = |name: &ObjName| self.resolve_table(name, "SELECT").ok();
+        let has_it = |table: &ObjName| {
+            full(table)
+                .and_then(|(d, s, t)| self.store.table(&d, &s, &t).ok().flatten())
+                .is_some_and(|t| t.columns.iter().any(|c| c.name == "NEXTVAL"))
+        };
         query.relations().iter().any(|relation| {
-            let Some(table) = &relation.table else {
-                return matches!(name.0.as_slice(), [one] if relation.alias.as_ref() == Some(one));
-            };
-            let named = match (&relation.alias, name.0.as_slice()) {
-                (Some(alias), [one]) => alias == one,
-                (Some(_), _) => false,
-                (None, [one]) => table.last() == one,
-                (None, _) => {
-                    let full = |name| self.resolve_table(name, "SELECT").ok();
+            let named = match (&relation.alias, name.0.as_slice(), &relation.source) {
+                (Some(alias), [one], _) => alias == one,
+                (None, [one], RelationSource::Table(table)) => table.last() == one,
+                (None, _, RelationSource::Table(table)) => {
                     full(name).is_some() && full(name) == full(table)
                 }
+                _ => false,
             };
             named
-                && self
-                    .resolve_table(table, "SELECT")
-                    .and_then(|(d, s, t)| self.store.table(&d, &s, &t))
-                    .is_ok_and(|t| t.is_some_and(|t| t.columns.iter().any(|c| c.name == "NEXTVAL")))
+                && match &relation.source {
+                    RelationSource::Table(table) => has_it(table),
+                    RelationSource::Everything(tables) => tables.iter().any(has_it),
+                    RelationSource::Known(has) => *has,
+                }
         })
     }
 
@@ -194,24 +199,28 @@ impl CatalogExec<'_> {
     }
 
     /// What a row of `table` gets in `column` when it has no value for it: the
-    /// DEFAULT, the next value of an identity column, or NULL.
+    /// DEFAULT, the next value of an identity column, or NULL. As the engine's
+    /// SQL.
     ///
     /// # Errors
-    /// As for [`Self::default_expr`].
-    pub(crate) fn value_without_one(
+    /// As for [`Self::default_as`].
+    pub(crate) fn value_without_one(&self, table: &Table, column: &ColumnDef) -> SfResult<String> {
+        if column.default.as_deref().is_some_and(is_large) {
+            self.take_turn();
+        }
+        self.value_as(table, column, EngineExpr::sql)
+    }
+
+    fn value_as<T: Send>(
         &self,
         table: &Table,
         column: &ColumnDef,
-    ) -> SfResult<EngineExpr> {
+        form: fn(EngineExpr) -> T,
+    ) -> SfResult<T> {
         match &column.default {
-            Some(default) => {
-                if is_large(default) {
-                    self.take_turn();
-                }
-                self.default_expr(table, &column.name, default)
-            }
-            None if column.identity.is_some() => Ok(identity_expr(table, &column.name)),
-            None => Ok(EngineExpr::null()),
+            Some(default) => self.default_as(table, &column.name, default, form),
+            None if column.identity.is_some() => Ok(form(identity_expr(table, &column.name))),
+            None => Ok(form(EngineExpr::null())),
         }
     }
 
@@ -220,35 +229,58 @@ impl CatalogExec<'_> {
     /// values of an `INSERT`'s row are for.
     ///
     /// # Errors
-    /// As for [`Self::default_expr`].
+    /// As for [`Self::default_as`]; `SNOWMOCK-0001` for a DEFAULT that takes
+    /// more than an ordinary stack: the query would hold its tree, which any
+    /// later step can walk.
     pub(crate) fn with_defaults(
         &self,
         query: &SqlQuery,
         table: &Table,
         positions: &[usize],
     ) -> SfResult<Option<SqlQuery>> {
+        // Each column's once: a VALUES list can have many rows.
+        let known: RefCell<BTreeMap<usize, EngineExpr>> = RefCell::default();
         query.with_defaults(&|of| {
-            let column = match of {
-                DefaultOf::Column(name) => table.columns.iter().find(|c| c.name == name),
-                DefaultOf::Value(at) => positions.get(at).and_then(|&p| table.columns.get(p)),
+            let place = match of {
+                DefaultOf::Column(name) => table.columns.iter().position(|c| c.name == name),
+                DefaultOf::Value(at) => positions.get(at).copied(),
             };
             // Too many values, or a column that isn't there, fails elsewhere.
-            column.map_or_else(
-                || Ok(EngineExpr::null()),
-                |column| self.value_without_one(table, column),
-            )
+            let Some((place, column)) = place.and_then(|p| Some((p, table.columns.get(p)?))) else {
+                return Ok(EngineExpr::null());
+            };
+            if let Some(value) = known.borrow().get(&place) {
+                return Ok(value.clone());
+            }
+            let deep = |default: &str| stack_size(default) > ORDINARY;
+            if column.default.as_deref().is_some_and(deep) {
+                return Err(SfError::not_supported(format!(
+                    "The keyword DEFAULT for column '{}', whose DEFAULT is very long",
+                    column.name
+                )));
+            }
+            let value = self.value_as(table, column, |value| value)?;
+            known.borrow_mut().insert(place, value.clone());
+            Ok(value)
         })
     }
 
-    /// The DEFAULT of `column`, a column of `table`, for the engine.
+    /// The DEFAULT of `column`, a column of `table`, for the engine, in the
+    /// `form` that is wanted.
     ///
     /// The text is parsed on a stack of its own: the statement can be shorter
-    /// than the DEFAULT.
+    /// than the DEFAULT. `form` runs there too, as the tree can be deep.
     ///
     /// # Errors
     /// `002073` when the DEFAULT reads a sequence that is gone (recorded
     /// 2026-12-25); `001003` when the text is not an expression.
-    fn default_expr(&self, table: &Table, column: &str, default: &str) -> SfResult<EngineExpr> {
+    fn default_as<T: Send>(
+        &self,
+        table: &Table,
+        column: &str,
+        default: &str,
+        form: fn(EngineExpr) -> T,
+    ) -> SfResult<T> {
         let gone = || {
             SfError::new(
                 "002073",
@@ -263,15 +295,15 @@ impl CatalogExec<'_> {
         if let Some(key) = sequence::default_sequence(default) {
             self.store.object(&key)?.ok_or_else(gone)?;
             let part = |p: &Option<String>| p.clone().unwrap_or_default();
-            return Ok(nextval_call(&[
+            return Ok(form(nextval_call(&[
                 &part(&key.database),
                 &part(&key.schema),
                 &key.name,
-            ]));
+            ])));
         }
         let stack = stack_size(default);
         if !default.to_ascii_uppercase().contains("NEXTVAL") {
-            return on_stack(stack, || engine_expr(default))?;
+            return on_stack(stack, || engine_expr(default).map(form))?;
         }
         // A catalog of an older version keeps the text as written; a short
         // name was looked for in the table's schema.
@@ -290,6 +322,7 @@ impl CatalogExec<'_> {
                     .find(|(written, _)| written == name)
                     .map(|(_, full)| full.clone())
             })
+            .map(form)
         })?
     }
 }
@@ -491,6 +524,11 @@ mod tests {
                 [0],
             lost
         );
+    }
+
+    #[test]
+    fn a_column_of_the_name_wins_over_a_sequence() {
+        let (svc, token) = session();
         run(&svc, &token, "create table nextvals (nextval int)");
         run(&svc, &token, "insert into nextvals values (42)");
         assert_eq!(
@@ -520,6 +558,34 @@ mod tests {
             [[7]]
         );
         assert_eq!(failure(&svc, &token, "select x.currval"), "000904");
+        // Nor does a table or a subquery without the column.
+        run(&svc, &token, "create sequence one start 20");
+        run(&svc, &token, "update one set a = one.nextval");
+        run(&svc, &token, "update one y set a = one.nextval + y.a");
+        assert_eq!(values(&svc, &token, "select a from one"), [[41]]);
+        run(
+            &svc,
+            &token,
+            "merge into one using (select 41 k) x on one.a = x.k \
+             when matched then update set a = one.nextval",
+        );
+        assert_eq!(values(&svc, &token, "select a from one"), [[22]]);
+        assert_eq!(
+            values(
+                &svc,
+                &token,
+                "select one.nextval from (select a from one) one"
+            ),
+            [[23]]
+        );
+        assert_eq!(
+            values(
+                &svc,
+                &token,
+                "select x.nextval from (select * from nextvals) as x"
+            ),
+            [[42]]
+        );
         // Not a table of the same name in another schema.
         run(&svc, &token, "create schema apart");
         run(&svc, &token, "create sequence apart.nextvals start 70");
@@ -630,12 +696,13 @@ mod tests {
         run(&svc, &token, "create table filled (x int)");
         run(&svc, &token, "insert into filled values (1)");
         // A search for NULL needs the subject once for each search value.
-        assert!(
-            svc.execute(
+        assert_eq!(
+            failure(
+                &svc,
                 &token,
                 "select decode(a.nextval, 1, 'one', null, 'none', 'other')"
-            )
-            .is_err()
+            ),
+            "SNOWMOCK-0001"
         );
         run(&svc, &token, "create sequence \"Mixed\" start 3");
         assert_eq!(

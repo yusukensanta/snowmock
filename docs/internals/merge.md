@@ -78,7 +78,6 @@ These two are a `MERGE` with one clause, and run through the same code (`merge.r
 - The query uses the names `__SNOWMOCK_ROW`, `__SNOWMOCK_SOURCE`, `__SNOWMOCK_INSERT`, `__SNOWMOCK_CLAUSE` and `__SNOWMOCK_SET_<n>`. With a column of such a name in the target or the source, a `MERGE` can fail; it then changes nothing. It never reads the wrong column.
 - A bind that isn't set is reported as `:n` with its position (`Bind variable :2 not set.`), also when the statement has `?`.
 - A describe-only request checks the table and the columns of the clauses, not the source or the expressions.
-- A column's DEFAULT is computed for every joined row when an `INSERT` clause needs it, not only for the rows inserted. This shows only with a default that has an effect, and snowmock has none yet.
 
 ### Not verified against Snowflake
 

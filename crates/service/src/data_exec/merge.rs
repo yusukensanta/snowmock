@@ -190,7 +190,7 @@ impl CatalogExec<'_> {
             .enumerate()
             .map(|(n, &position)| {
                 let column = &target.columns[position];
-                let value = self.value_without_one(target, column)?.sql();
+                let value = self.value_without_one(target, column)?;
                 Ok(format!(
                     "CASE WHEN \"__SNOWMOCK_SOURCE\" THEN {value} END AS \"__DEFAULT_{n}\""
                 ))

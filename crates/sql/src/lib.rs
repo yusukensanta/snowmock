@@ -62,8 +62,8 @@ pub use query::{
     column_name, engine_expr,
 };
 pub use sequence::{
-    NEXTVAL_FUNCTION, Relation, SequenceName, default_reference, engine_expr_with_sequences,
-    expr_sequences, nextval_call,
+    NEXTVAL_FUNCTION, Relation, SequenceName, Source as RelationSource, default_reference,
+    engine_expr_with_sequences, expr_sequences, nextval_call,
 };
 pub use session::{SessionChange, SessionValue};
 pub use types::sf_type as type_of;

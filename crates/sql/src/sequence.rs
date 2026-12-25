@@ -12,7 +12,10 @@
 
 use std::ops::ControlFlow;
 
-use sqlparser::ast::{Expr, Ident, ObjectName, Query, TableFactor, Visit, VisitMut, Visitor};
+use sqlparser::ast::{
+    Expr, Ident, ObjectName, Query, SelectItem, SetExpr, TableFactor, Visit, VisitMut, Visitor,
+    visit_relations,
+};
 
 use crate::default_value::EngineExpr;
 use crate::names::ObjName;
@@ -117,10 +120,74 @@ pub fn default_reference(text: &str) -> snowmock_core::SfResult<Option<ObjName>>
 /// A relation in a FROM clause, as far as `<name>.NEXTVAL` needs it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Relation {
-    /// The table, or `None` for a subquery, a CTE or a table function.
-    pub table: Option<ObjName>,
+    /// What it reads.
+    pub source: Source,
     /// The name its columns are reached by: the alias, or a CTE's name.
     pub alias: Option<String>,
+}
+
+/// What a [`Relation`] reads, and so whether it has a column `NEXTVAL`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Source {
+    /// A table of this name.
+    Table(ObjName),
+    /// A subquery with `*`: it has one if one of these tables has.
+    Everything(Vec<ObjName>),
+    /// Anything else: whether it has one. Taken to be so when it isn't known
+    /// (a CTE, a table function).
+    Known(bool),
+}
+
+/// The canonical text of an identifier.
+fn canonical(id: &Ident) -> String {
+    let mut id = id.clone();
+    crate::query::canon_ident(&mut id);
+    id.value
+}
+
+fn table_name(name: &ObjectName) -> ObjName {
+    ObjName(
+        name.0
+            .iter()
+            .filter_map(|part| part.as_ident().map(canonical))
+            .collect(),
+    )
+}
+
+/// What a subquery in a FROM clause gives, by its first SELECT.
+fn subquery(query: &Query) -> Source {
+    let mut body = query.body.as_ref();
+    let select = loop {
+        match body {
+            SetExpr::Select(select) => break select,
+            SetExpr::Query(inner) => body = &inner.body,
+            SetExpr::SetOperation { left, .. } => body = left,
+            _ => return Source::Known(true),
+        }
+    };
+    let named = select.projection.iter().any(|item| match item {
+        SelectItem::ExprWithAlias { alias, .. } => canonical(alias) == NEXTVAL,
+        SelectItem::UnnamedExpr(Expr::Identifier(id)) => canonical(id) == NEXTVAL,
+        SelectItem::UnnamedExpr(Expr::CompoundIdentifier(parts)) => {
+            parts.last().is_some_and(|id| canonical(id) == NEXTVAL)
+        }
+        _ => false,
+    });
+    let everything = select.projection.iter().any(|item| {
+        matches!(
+            item,
+            SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..)
+        )
+    });
+    if named || !everything {
+        return Source::Known(named);
+    }
+    let mut tables = Vec::new();
+    let _ = visit_relations(query, |name| {
+        tables.push(table_name(name));
+        ControlFlow::<()>::Continue(())
+    });
+    Source::Everything(tables)
 }
 
 /// The relations of every FROM clause in `query`. `is_cte` tells a CTE's name
@@ -130,37 +197,32 @@ pub(crate) fn relations(query: &Query, is_cte: &dyn Fn(&ObjectName) -> bool) -> 
     impl Visitor for Find<'_> {
         type Break = ();
         fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<()> {
-            let (name, alias) = match factor {
+            let (source, alias, own) = match factor {
+                TableFactor::Table {
+                    name,
+                    alias,
+                    args: None,
+                    ..
+                } if !(self.0)(name) => (Source::Table(table_name(name)), alias, None),
                 TableFactor::Table {
                     name, alias, args, ..
-                } => (args.is_none().then_some(name), alias),
-                TableFactor::Derived { alias, .. }
-                | TableFactor::TableFunction { alias, .. }
-                | TableFactor::Function { alias, .. } => (None, alias),
+                } => {
+                    let own = args.is_none().then(|| table_name(name).last().to_string());
+                    (Source::Known(true), alias, own)
+                }
+                TableFactor::Derived {
+                    subquery: inner,
+                    alias,
+                    ..
+                } => (subquery(inner), alias, None),
+                TableFactor::TableFunction { alias, .. } | TableFactor::Function { alias, .. } => {
+                    (Source::Known(true), alias, None)
+                }
                 _ => return ControlFlow::Continue(()),
             };
-            let canonical = |id: &Ident| {
-                let mut id = id.clone();
-                crate::query::canon_ident(&mut id);
-                id.value
-            };
-            let table = name.map(|name| {
-                ObjName(
-                    name.0
-                        .iter()
-                        .filter_map(|part| part.as_ident().map(canonical))
-                        .collect(),
-                )
-            });
-            let cte = name.is_some_and(self.0);
-            let alias = match alias {
-                Some(alias) => Some(canonical(&alias.name)),
-                None if cte => table.as_ref().map(|t| t.last().to_string()),
-                None => None,
-            };
             self.1.push(Relation {
-                table: table.filter(|_| !cte),
-                alias,
+                source,
+                alias: alias.as_ref().map(|alias| canonical(&alias.name)).or(own),
             });
             ControlFlow::Continue(())
         }

@@ -1328,6 +1328,14 @@ mod tests {
         run(&svc, &token, "insert into deep (a) values (1)");
         let out = run(&svc, &token, "select b from deep where b = 7");
         assert_eq!(out.rows.len(), 1);
+        // The keyword would put the deep tree into the query.
+        for sql in [
+            "insert into deep values (2, default)",
+            "update deep set b = default",
+        ] {
+            let refused = svc.execute(&token, sql).map(|_| ()).unwrap_err();
+            assert_eq!(refused.error.code, "SNOWMOCK-0001", "{sql}");
+        }
     }
 
     /// Chains that are each too short to be balanced. 16 of them ended a debug build.

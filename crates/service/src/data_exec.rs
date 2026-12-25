@@ -480,7 +480,7 @@ impl CatalogExec<'_> {
             .enumerate()
             .filter(|(i, _)| !positions.contains(i))
             .filter(|(_, c)| c.default.is_some() || c.identity.is_some())
-            .map(|(i, c)| Ok((i, self.value_without_one(&target, c)?.sql())))
+            .map(|(i, c)| Ok((i, self.value_without_one(&target, c)?)))
             .collect::<SfResult<_>>()?;
         if !defaults.is_empty() {
             let extra: Vec<String> = defaults
