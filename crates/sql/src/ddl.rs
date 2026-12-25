@@ -1,10 +1,11 @@
 //! CREATE, DROP and ALTER for databases, schemas and tables.
 
-use snowmock_catalog::{ColumnDef, CreateMode, TableKind};
+use snowmock_catalog::{ColumnDef, CreateMode, Identity, TableKind};
 use snowmock_core::{SfError, SfResult, SfType, Value};
 use sqlparser::ast::{
-    AlterTableOperation, ColumnOption, CommentDef, CreateTable, Expr, ObjectName, ObjectType,
-    RenameTableNameKind, SchemaName, Statement, TableConstraint, UnaryOperator,
+    AlterTableOperation, ColumnOption, CommentDef, CreateTable, Expr, IdentityPropertyFormatKind,
+    IdentityPropertyKind, IdentityPropertyOrder, ObjectName, ObjectType, RenameTableNameKind,
+    SchemaName, Statement, TableConstraint, UnaryOperator,
 };
 
 use crate::names::{ObjName, canon, obj_name};
@@ -112,12 +113,97 @@ fn column(def: &sqlparser::ast::ColumnDef) -> SfResult<ColumnDef> {
             }
             ColumnOption::Unique(_) => col.unique = true,
             ColumnOption::Comment(c) => col.comment = Some(c.clone()),
+            ColumnOption::Identity(kind) => {
+                if col.identity.is_some() {
+                    return Err(identity_error("is given twice", &col));
+                }
+                col.identity = Some(identity(kind)?);
+            }
             other => {
                 return Err(SfError::not_supported(format!("column option '{other}'")));
             }
         }
     }
+    if col.identity.is_some() {
+        // Snowflake allows it for numeric types only, and not next to a DEFAULT.
+        if col.default.is_some() {
+            return Err(identity_error("can't have a DEFAULT too", &col));
+        }
+        if !matches!(col.ty, SfType::Number { .. } | SfType::Float) {
+            return Err(identity_error("needs a numeric type", &col));
+        }
+    }
     Ok(col)
+}
+
+/// A column that Snowflake doesn't accept as `AUTOINCREMENT` / `IDENTITY`.
+/// Snowflake's own codes for these are not recorded.
+fn identity_error(what: &str, col: &ColumnDef) -> SfError {
+    SfError::not_supported(format!(
+        "An AUTOINCREMENT or IDENTITY column that {what} (column '{}'; Snowflake refuses it too)",
+        col.name
+    ))
+}
+
+/// A whole number written as a literal, with a minus sign or without.
+fn identity_number(expr: &Expr, what: &str) -> SfResult<i64> {
+    let text = match expr {
+        Expr::Value(v) => match &v.value {
+            sqlparser::ast::Value::Number(n, _) => Some(n.clone()),
+            _ => None,
+        },
+        Expr::UnaryOp {
+            op: UnaryOperator::Minus,
+            expr,
+        } => match expr.as_ref() {
+            Expr::Value(v) => match &v.value {
+                sqlparser::ast::Value::Number(n, _) => Some(format!("-{n}")),
+                _ => None,
+            },
+            _ => None,
+        },
+        _ => None,
+    };
+    text.and_then(|t| t.parse::<i64>().ok()).ok_or_else(|| {
+        SfError::new(
+            "001008",
+            "22023",
+            format!("SQL compilation error:\ninvalid value [{expr}] for parameter '{what}'"),
+        )
+    })
+}
+
+/// `AUTOINCREMENT` and `IDENTITY` are the same thing: `(start, step)`,
+/// `START n INCREMENT n` or neither (1 and 1), then `ORDER` or `NOORDER`.
+fn identity(kind: &IdentityPropertyKind) -> SfResult<Identity> {
+    let (IdentityPropertyKind::Autoincrement(property) | IdentityPropertyKind::Identity(property)) =
+        kind;
+    let (start, increment) = match &property.parameters {
+        Some(
+            IdentityPropertyFormatKind::FunctionCall(p)
+            | IdentityPropertyFormatKind::StartAndIncrement(p),
+        ) => (
+            identity_number(&p.seed, "START")?,
+            identity_number(&p.increment, "INCREMENT")?,
+        ),
+        None => (1, 1),
+    };
+    if increment == 0 {
+        return Err(SfError::new(
+            "001008",
+            "22023",
+            "SQL compilation error:\ninvalid value [0] for parameter 'INCREMENT'",
+        ));
+    }
+    Ok(Identity {
+        start,
+        increment,
+        order: property
+            .order
+            .as_ref()
+            .map(|order| matches!(order, IdentityPropertyOrder::Order)),
+        next: start,
+    })
 }
 
 fn create_table(ct: &CreateTable) -> SfResult<Compiled> {
@@ -204,6 +290,23 @@ fn check_rename_alone(changes: &[TableChange]) -> SfResult<()> {
     Ok(())
 }
 
+/// The column of `ALTER TABLE ... ADD COLUMN`, checked.
+fn added_column(def: &sqlparser::ast::ColumnDef) -> SfResult<ColumnDef> {
+    let column = column(def)?;
+    if column.identity.is_some() {
+        // The rows a table has would need values too.
+        return Err(SfError::not_supported(
+            "ALTER TABLE ... ADD COLUMN with AUTOINCREMENT or IDENTITY",
+        ));
+    }
+    for opt in &def.options {
+        if let ColumnOption::Default(expr) = &opt.option {
+            check_added_default(&column, expr)?;
+        }
+    }
+    Ok(column)
+}
+
 /// Compiles the DDL statements snowmock supports, or returns `None` for others.
 pub(crate) fn compile(stmt: &Statement) -> Option<SfResult<Compiled>> {
     Some(match stmt {
@@ -266,18 +369,10 @@ pub(crate) fn compile(stmt: &Statement) -> Option<SfResult<Compiled>> {
                         column_def,
                         if_not_exists,
                         ..
-                    } => {
-                        let column = column(column_def)?;
-                        for opt in &column_def.options {
-                            if let ColumnOption::Default(expr) = &opt.option {
-                                check_added_default(&column, expr)?;
-                            }
-                        }
-                        TableChange::AddColumn {
-                            column,
-                            if_not_exists: *if_not_exists,
-                        }
-                    }
+                    } => TableChange::AddColumn {
+                        column: added_column(column_def)?,
+                        if_not_exists: *if_not_exists,
+                    },
                     AlterTableOperation::DropColumn {
                         column_names,
                         if_exists,

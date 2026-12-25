@@ -86,6 +86,19 @@ pub(crate) fn replace<T: VisitMut>(
     });
 }
 
+/// The engine's SQL for a call of [`NEXTVAL_FUNCTION`] with `names`: a
+/// sequence's three, or a table's three and a column's for the sequence of an
+/// `AUTOINCREMENT` / `IDENTITY` column. The names are written as literals
+/// that the engine reads back unchanged, whatever characters they have.
+#[must_use]
+pub fn nextval_call(names: &[&str]) -> String {
+    let args = names
+        .iter()
+        .map(|name| Expr::value(crate::query::string_literal((*name).to_string())))
+        .collect();
+    crate::print::sql_text(call(NEXTVAL_FUNCTION, args))
+}
+
 /// The names that the expression `text` (a column DEFAULT) reads `.NEXTVAL`
 /// of.
 ///
@@ -137,6 +150,10 @@ mod tests {
             r#""T"."NEXTVAL""#
         );
         assert_eq!(expr_sequences("1 + 2").unwrap().len(), 0);
+        assert_eq!(
+            nextval_call(&["DB", "S", "it's", r"a\b"]),
+            r"snowmock_nextval('DB', 'S', 'it''s', $$a\b$$)"
+        );
         assert_eq!(expr_sequences(r#"seq1."nextval""#).unwrap().len(), 0);
         assert_eq!(expr_sequences(r#"seq1."NEXTVAL""#).unwrap().len(), 1);
         assert_eq!(expr_sequences("nextval").unwrap().len(), 0);
