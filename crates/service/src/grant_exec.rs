@@ -1938,7 +1938,7 @@ mod tests {
         assert_eq!(current(&f), r#"{"roles":"R,R2","value":"ALL"}"#);
         assert_eq!(f.status("use secondary roles none"), SUCCESS);
         assert_eq!(current(&f), r#"{"roles":"","value":""}"#);
-        f.run("use secondary roles all");
+        // A statement that fails, or is only described, changes nothing.
         let err = f.fails("use secondary roles r, nobody");
         assert_eq!(
             (err.code.as_str(), err.sqlstate.as_str()),
@@ -1946,6 +1946,12 @@ mod tests {
         );
         // What the function returns for a list isn't recorded.
         assert_eq!(f.fails("use secondary roles r").code, "SNOWMOCK-0001");
+        let binds = std::collections::BTreeMap::new();
+        f.svc
+            .describe(&f.token, "use secondary roles all", &binds)
+            .unwrap();
+        assert_eq!(current(&f), r#"{"roles":"","value":""}"#);
+        f.run("use secondary roles all");
         assert_eq!(current(&f), r#"{"roles":"R,R2","value":"ALL"}"#);
         f.run("set mine = current_secondary_roles()");
         assert_eq!(
