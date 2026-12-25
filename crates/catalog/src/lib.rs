@@ -777,7 +777,7 @@ mod conformance {
     }
 
     /// An object of every kind of table a store has gets a new owner, with its
-    /// grants; a role's objects follow its name.
+    /// grants.
     fn ownership(store: &dyn MetadataStore) {
         store
             .create_database(db("OWNDB"), CreateMode::Fail)
@@ -863,30 +863,12 @@ mod conformance {
         assert_eq!(owners(), ["OWN", "OWN", "OTHER", "OWN"]);
         assert_eq!(on_it(), []);
 
-        // A role's objects follow its new name, a dropped one too.
-        let own = object("ROLE", None, None, "OWN", 1);
-        store.create_object(own.clone(), CreateMode::Fail).unwrap();
-        store
-            .drop_object(&stage.key, Timestamp::from_micros(8))
-            .unwrap();
-        let mut own2 = own.clone();
-        own2.key.name = "OWN2".into();
-        store.update_object(&own.key, own2.clone()).unwrap();
+        // A dropped object comes back with the new owner.
+        let at = Timestamp::from_micros(8);
+        store.drop_object(&stage.key, at).unwrap();
+        store.reassign("OWN", "LAST").unwrap();
         store.undrop_object(&stage.key).unwrap();
-        assert_eq!(owners(), ["OWN2", "OWN2", "OTHER", "OWN2"]);
-        // A user of the same name owns nothing.
-        let user = object("USER", None, None, "OTHER", 1);
-        store.create_object(user.clone(), CreateMode::Fail).unwrap();
-        let mut user2 = user.clone();
-        user2.key.name = "OTHER2".into();
-        store.update_object(&user.key, user2.clone()).unwrap();
-        assert_eq!(owners()[2], "OTHER");
-
-        store.reassign("OWN2", "OTHER").unwrap();
-        assert_eq!(owners(), ["OTHER"; 4]);
-        let at = Timestamp::from_micros(9);
-        store.drop_object(&own2.key, at).unwrap();
-        store.drop_object(&user2.key, at).unwrap();
+        assert_eq!(owners(), ["LAST", "LAST", "OTHER", "LAST"]);
         store.drop_database("OWNDB").unwrap();
     }
 

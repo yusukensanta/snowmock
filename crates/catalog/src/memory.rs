@@ -451,7 +451,7 @@ impl MetadataStore for MemoryStore {
     }
 
     fn update_object(&self, old: &ObjectKey, object: CatalogObject) -> SfResult<()> {
-        let mut dbs = self.lock()?;
+        let dbs = self.lock()?;
         check_parent(&dbs, &object.key)?;
         let mut objects = self.lock_objects()?;
         if live(&mut objects, old).is_none() {
@@ -463,13 +463,8 @@ impl MetadataStore for MemoryStore {
         if &object.key != old {
             grant::renamed(&mut *self.lock_grants()?, old, &object.key);
         }
-        let renamed_role = (old.kind == grant::ROLE && object.key.name != old.name)
-            .then(|| (old.name.clone(), object.key.name.clone()));
         if let Some(entry) = live(&mut objects, old) {
             entry.object = object;
-        }
-        if let Some((from, to)) = renamed_role {
-            reassign_all(&mut dbs, &mut objects, &from, &to);
         }
         Ok(())
     }

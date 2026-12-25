@@ -21,4 +21,4 @@ Grants also depend on almost every other object. They must go when a table, sche
 - A new way to create or drop an object gets the right grants without knowing about them.
 - Rewriting the list is linear in the number of grants for every change that touches one. An emulator holds hundreds of grants, not millions; if that changes, the SQLite store can move to targeted statements behind the same functions' tests.
 - Privilege checks, when they come, read grants through the store and the role graph from `governance`; the split made here stays.
-- An owner is a name on the object, so the store changes it on every object when a role is renamed. When a role is dropped, the service has the store give its objects to the role that drops it (`reassign`).
+- An owner is a name on the object. When a role is renamed, dropped or replaced, the service has the store change it on every object the role owned (`reassign`). That is the one rule the store doesn't follow by itself: it would need to know the system roles, which own objects without being stored.

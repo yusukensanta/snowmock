@@ -393,17 +393,23 @@ impl CatalogExec<'_> {
         let sql::Who::Role(new_owner) = &statement.who else {
             return Err(SfError::internal("ownership for a user"));
         };
+        // A sequence is written back whole when it hands out a value: its owner
+        // must not change in between.
+        let _no_values_meanwhile = snowmock_catalog::sequence::hold();
         let grants = self.store.grants()?;
         let mut transfers = Vec::with_capacity(targets.len());
         for target in targets {
             let Securable::Object(key) = target.on else {
                 return Err(SfError::internal("ownership of no object"));
             };
-            if current.is_none()
-                && self
-                    .owner(&key)?
-                    .is_some_and(|(owner, _)| &owner != new_owner)
-            {
+            let Some((owner, _)) = self.owner(&key)? else {
+                // The system roles aren't stored, and belong to nobody.
+                return Err(SfError::not_supported(format!(
+                    "GRANT OWNERSHIP ON {} {}",
+                    key.kind, key.name
+                )));
+            };
+            if current.is_none() && &owner != new_owner {
                 no_dependent_grant(&grants, &key)?;
             }
             transfers.push(NewOwner {
@@ -1741,6 +1747,9 @@ mod tests {
         assert_eq!(f.rows("show grants on t", who), ["OWNERSHIP|R2|R2"]);
         f.run("grant select on t to role r");
         assert_eq!(f.fails("grant ownership on t to role r").code, "003036");
+        // Also for its owner, REVOKE CURRENT GRANTS takes them.
+        f.run("grant ownership on t to role r2 revoke current grants");
+        assert_eq!(f.rows("show grants on t", who), ["OWNERSHIP|R2|R2"]);
     }
 
     #[test]
@@ -1821,31 +1830,72 @@ mod tests {
         assert_eq!(f.rows("show grants on t", &["grantee_name"]), ["SYSADMIN"]);
     }
 
-    /// The role that drops a role gets its objects; a renamed role keeps them.
+    fn owners(f: &Fixture) -> Vec<String> {
+        ["database db", "table t", "view v"]
+            .iter()
+            .flat_map(|on| f.rows(&format!("show grants on {on}"), &["grantee_name"]))
+            .collect()
+    }
+
+    /// The role that drops or replaces a role gets its objects; a renamed role
+    /// keeps them.
     #[test]
     fn ownership_when_the_role_changes() {
         let f = Fixture::new();
         f.run("grant ownership on table t to role r");
         f.run("grant ownership on view v to role r");
         f.run("alter role r rename to c");
-        let owner = |f: &Fixture, sql: &str| f.rows(sql, &["grantee_name", "granted_by"]);
-        assert_eq!(owner(&f, "show grants on t"), ["C|C"]);
+        assert_eq!(owners(&f), ["SYSADMIN", "C", "C"]);
         f.run("drop role if exists nobody");
         f.run("use role r2");
         f.run("drop role c");
-        assert_eq!(owner(&f, "show grants on t"), ["R2|R2"]);
-        assert_eq!(owner(&f, "show grants on view v"), ["R2|R2"]);
-        assert_eq!(
-            owner(&f, "show grants on database db"),
-            ["SYSADMIN|SYSADMIN"]
-        );
-        // A stored SYSADMIN is not the system role, which keeps its objects.
+        assert_eq!(owners(&f), ["SYSADMIN", "R2", "R2"]);
+        f.run("create role r");
+        f.run("grant ownership on table t to role r");
+        f.run("create role if not exists r");
+        assert_eq!(owners(&f), ["SYSADMIN", "R", "R2"]);
+        f.run("create or replace role r");
+        assert_eq!(owners(&f), ["SYSADMIN", "R2", "R2"]);
+    }
+
+    /// A stored role with the name of a system role is not that role, which
+    /// keeps its objects.
+    #[test]
+    fn a_system_role_keeps_its_objects() {
+        let f = Fixture::new();
+        let all = ["SYSADMIN", "SYSADMIN", "SYSADMIN"];
+        f.run("use role r2");
+        for sql in [
+            "create role sysadmin",
+            "create or replace role sysadmin",
+            "alter role sysadmin rename to c",
+            "drop role c",
+            "create role sysadmin",
+            "drop role sysadmin",
+        ] {
+            f.run(sql);
+            assert_eq!(owners(&f), all, "{sql}");
+        }
+        f.run("use role sysadmin");
         f.run("create role sysadmin");
-        f.run("drop role sysadmin");
+        f.run("alter role sysadmin rename to c");
+        f.run("create table later (id number)");
         assert_eq!(
-            owner(&f, "show grants on database db"),
-            ["SYSADMIN|SYSADMIN"]
+            f.rows("show grants on later", &["grantee_name"]),
+            ["SYSADMIN"]
         );
+    }
+
+    #[test]
+    fn a_session_keeps_its_renamed_role() {
+        let f = Fixture::new();
+        f.run("use role r");
+        f.run("alter role r rename to c");
+        f.run("create table later (id number)");
+        assert_eq!(f.rows("show grants on later", &["grantee_name"]), ["C"]);
+        f.run("use role r2");
+        f.run("drop role c");
+        assert_eq!(f.rows("show grants on later", &["grantee_name"]), ["R2"]);
     }
 
     /// The table's rows, and the transaction, are not touched.
@@ -2137,6 +2187,7 @@ mod tests {
         f.run("create function f(a number) returns number as 'a'");
         for sql in [
             "grant ownership on account to role r",
+            "grant ownership on role sysadmin to role r",
             "grant ownership on future tables in schema public to role r",
             "grant ownership on function f(number) to role r",
             "grant usage on function f(number) to role r",

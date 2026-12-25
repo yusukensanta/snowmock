@@ -117,6 +117,14 @@ pub(crate) struct CatalogExec<'a> {
     pub held: RefCell<Vec<snowmock_exec::HeldTable>>,
 }
 
+/// Whether an object is a role that can own things. A stored role with a system
+/// role's name can't: what has that owner is the system role's, which exists
+/// whatever happens to the stored one.
+fn is_own_role(key: &ObjectKey) -> bool {
+    key.kind == snowmock_catalog::grant::ROLE
+        && !snowmock_governance::roles::SYSTEM_ROLES.contains(&key.name.as_str())
+}
+
 impl CatalogExec<'_> {
     pub(crate) fn current_database(&self, action: &str) -> SfResult<String> {
         self.context
@@ -439,8 +447,12 @@ impl CatalogExec<'_> {
                     definition,
                     key,
                 };
-                let shown = object.key.name.clone();
+                let key = object.key.clone();
                 let created = self.store.create_object(object, mode)?;
+                if created == Created::Replaced {
+                    self.reassign_from_role(&key, &self.context.role)?;
+                }
+                let shown = key.name;
                 Ok(Self::created(created, &ty.display_name(), &shown))
             }
             Compiled::AlterObject {
@@ -458,8 +470,11 @@ impl CatalogExec<'_> {
             } => {
                 let key = self.find_object(ty, &name, signature, "DROP")?;
                 let shown = key.name.clone();
-                self.inherit_from_role(&key)?;
-                match (self.store.drop_object(&key, self.now)?, if_exists) {
+                let dropped = self.store.drop_object(&key, self.now)?;
+                if dropped {
+                    self.reassign_from_role(&key, &self.context.role)?;
+                }
+                match (dropped, if_exists) {
                     (true, _) => Ok(Output::status(format!("{shown} successfully dropped."))),
                     (false, true) => Ok(Output::status(format!(
                         "Drop statement executed successfully ({shown} already dropped)."
@@ -601,15 +616,12 @@ impl CatalogExec<'_> {
         })
     }
 
-    /// The role that drops a role becomes the owner of what that one owned.
-    /// A stored role with a system role's name is only a copy of it: the system
-    /// role still exists, and keeps its objects.
-    fn inherit_from_role(&self, key: &ObjectKey) -> SfResult<()> {
-        if key.kind == snowmock_catalog::grant::ROLE
-            && !snowmock_governance::roles::SYSTEM_ROLES.contains(&key.name.as_str())
-            && self.store.object(key)?.is_some()
-        {
-            self.store.reassign(&key.name, &self.context.role)?;
+    /// Everything a stored role owns gets the owner `to`.
+    fn reassign_from_role(&self, role: &ObjectKey, to: &str) -> SfResult<()> {
+        if is_own_role(role) {
+            // A sequence is written back whole when it hands out a value.
+            let _no_values_meanwhile = snowmock_catalog::sequence::hold();
+            self.store.reassign(&role.name, to)?;
         }
         Ok(())
     }
@@ -679,7 +691,15 @@ impl CatalogExec<'_> {
                 .properties
                 .insert(typed::UPDATED_ON.into(), self.now.as_micros().to_string());
         }
+        let name = object.key.name.clone();
         self.store.update_object(&key, object)?;
+        if name != key.name {
+            self.reassign_from_role(&key, &name)?;
+            // The session goes on with its role under the new name.
+            if is_own_role(&key) && self.context.role == key.name {
+                self.context.role = name;
+            }
+        }
         Ok(Output::status(SUCCESS))
     }
 

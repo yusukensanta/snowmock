@@ -6,7 +6,7 @@
 
 - **Privileges** are granted on a securable object (the account, a database, a schema, a table, …) to a role. Each object type has its own list of privileges. `ALL [PRIVILEGES]` grants every privilege of the type except `OWNERSHIP`.
 - **Roles** are granted to other roles, which builds a hierarchy (the parent can do what the child can), and to users.
-- **Ownership.** Every object has one owning role, which holds `OWNERSHIP` on it. `SHOW GRANTS ON <object>` lists it as a row like any other privilege. It moves only with `GRANT OWNERSHIP`, which fails while there are other grants on the object, unless the statement says `COPY CURRENT GRANTS` (they stay, and the new owner becomes their grantor) or `REVOKE CURRENT GRANTS`. When a role is dropped, the role that drops it becomes the owner of its objects.
+- **Ownership.** Every object has one owning role, which holds `OWNERSHIP` on it. `SHOW GRANTS ON <object>` lists it as a row like any other privilege. It moves only with `GRANT OWNERSHIP`, which fails while there are other grants on the object, unless the statement says `COPY CURRENT GRANTS` (they stay, and the new owner becomes their grantor) or `REVOKE CURRENT GRANTS`. When a role is dropped or replaced, the role that does it becomes the owner of its objects.
 - **The grantor** of each grant is recorded (`granted_by`). The same privilege can be granted to the same role by several grantors, and each is its own grant. A plain `REVOKE` removes the grants the current role made; a role with `MANAGE GRANTS` removes all of them.
 - **Order of checks.** Snowflake looks for the object, then for the grantee, then at the privilege.
 - **`WITH GRANT OPTION`** lets the grantee grant the privilege on. `REVOKE` defaults to `RESTRICT` and fails when the grantee has granted the privilege on to someone else; `CASCADE` revokes those grants too. `REVOKE GRANT OPTION FOR` takes only the option away. Revoking something that was never granted succeeds.
@@ -34,11 +34,11 @@ References: [GRANT OWNERSHIP](https://docs.snowflake.com/en/sql-reference/sql/gr
    - `granted_by` is the session's current role.
    - A role granted to a role or a user is stored as `USAGE` on the role, which is how `SHOW GRANTS TO ROLE` shows it. The clauses `WITH GRANT OPTION` (to a role only), `GRANT OPTION FOR`, `RESTRICT` and `CASCADE` are accepted as in Snowflake; the last two change nothing. A cycle is `003010`.
    - `GRANT OWNERSHIP` changes the `owner` of the objects, all or none. A grant on one of them stops it (`003036`) without a clause, except where the role owns the object already. `ON FUTURE` is refused (`SNOWMOCK-0001`).
-   - `DROP ROLE` first makes the current role the owner of what the role owned. A stored role with a system role's name owns nothing: the system role is still there.
+   - `DROP ROLE` and `CREATE OR REPLACE ROLE` make the current role the owner of what the role owned, and `ALTER ROLE … RENAME` the new name; a session whose role is renamed goes on under the new name. A stored role with a system role's name owns nothing: the system role is still there.
 4. **Store (`snowmock-catalog`, `grant.rs`).** `MetadataStore` has `grant`, `revoke` and `grants`, and `transfer` and `reassign` for owners. A grant is a privilege, a securable (the account, an object's key, or a future rule for a type in a schema or database), a grantee (role or user), the grant option, the grantor and the time. Both stores keep one list in the order granted and change it with the same functions ([ADR 0014](../adr/0014-grants-in-the-catalog.md)):
    - a dropped or replaced object, schema or database takes the grants on it and in it;
    - a dropped role takes the grants to it and the grants of it; a dropped user takes the roles granted to the user;
-   - a renamed table, object, role or user keeps its grants, and a renamed role what it owns;
+   - a renamed table, object, role or user keeps its grants;
    - a created table, schema or object gets the future grants for its type.
 5. **Show.** `SHOW GRANTS ON <object>` adds a row for the owner (`OWNERSHIP`, held by and granted by the object's `owner`) to the stored grants and sorts by grantee, then privilege. `SHOW GRANTS TO ROLE` does the same with what the role owns, and sorts by type, name and privilege; `TO USER` sorts alike and `OF ROLE` by grantee. `SHOW GRANTS ON ROLE` leaves out the users the role is granted to. `SHOW ROLES` counts the grants for `assigned_to_users`, `granted_to_roles` and `granted_roles`.
 
@@ -64,6 +64,7 @@ Both statements report the `statementTypeId` recorded for `GRANT ROLE` and `REVO
 - The system roles aren't stored, so `CREATE ROLE`, `DROP ROLE` and a rename take their names like any other. Once `sysadmin` is stored that way, dropping or replacing it drops the grants to it and of it.
 - The session's own user can be granted roles without being a stored user. It still doesn't appear in `SHOW USERS`, and `… ON USER` doesn't find it.
 - `CREATE OR REPLACE TABLE … COPY GRANTS` is not supported (`SNOWMOCK-0001`), so a replaced table never loses its grants silently. `CREATE OR REPLACE VIEW … COPY GRANTS` is still accepted, and the view's grants are dropped (#431).
+- `GRANT OWNERSHIP ON FUTURE …`, and of a system role, is refused (`SNOWMOCK-0001`).
 - Two sessions that change the same grants or object at the same moment can both succeed where Snowflake would let one fail: the checks and the change are two steps. A grant to or of a role made while another session drops the role is stored, and a later role of that name has it.
 - No conformance cases exist yet, so these commands are L2.
 
@@ -80,8 +81,8 @@ Run on 2026-12-25 against Snowflake 10.44 with a role that may create roles but 
 - **Errors.** `GRANT USAGE ON TABLE t`: `003008`, `42601`, also for `ON ALL TABLES` in an empty schema. `GRANT FLY ON TABLE t`: `001003`. `GRANT CREATE BANANA ON SCHEMA s`: `398014`, `02000`. `GRANT SELECT, OWNERSHIP`: `003950`, `42601`. A cycle: `003010`, `42601`. A missing table or view: `002003`, `42S02`; anything else missing: `002003`, `02000`. `SHOW GRANTS … LIMIT 0`: `090037`, `22023`. `GRANT USAGE ON ROLE r`: `391811`, `0A000`. `GRANT IMPORTED PRIVILEGES` on a database that is no share: `003022`, `0A000`. `GRANT ROLE r TO USER u WITH GRANT OPTION`: `000002`, `0A000`. On an internal stage `GRANT USAGE` is `003038` and `REVOKE USAGE` succeeds with `0 objects affected.`; `WRITE` without `READ` is `003040` on both kinds of stage.
 - **Roles.** `GRANT ROLE a TO ROLE b WITH GRANT OPTION`, `REVOKE GRANT OPTION FOR ROLE a FROM ROLE b` and `REVOKE ROLE a FROM ROLE b CASCADE` work. `SHOW GRANTS OF ROLE` shows `SYSADMIN` and `SECURITYADMIN` granted to `ACCOUNTADMIN`, `USERADMIN` to `SECURITYADMIN`, and `ORGADMIN` and `PUBLIC` to no role.
 - **Following an object.** A rename keeps the grants, `CREATE OR REPLACE` drops them, `COPY GRANTS` keeps them, and `DROP TABLE` with `UNDROP TABLE` brings them back. A renamed role keeps the grants to it and of it; a dropped role takes both.
-- **Ownership.** Any grant on the object stops a transfer, also one held by the new owner, and `USAGE` on a role that is granted to a role: `003036`, `23001`, naming the first by grantee and privilege. To the present owner the statement succeeds and changes nothing; with `REVOKE CURRENT GRANTS` it takes the grants. After `COPY CURRENT GRANTS`, `granted_by` is the new owner. `ON ALL` moves all or none, and counts objects that were the role's already. `ON TABLE` finds a view, `TO r` works without `ROLE`, and `WITH GRANT OPTION` is accepted. `REVOKE OWNERSHIP`: `003937`, `23001`. To a user: `511501`, `23001`. `ON ALL PIPES`: `003111`, `0A000`. What a role owned under its old name went to the role that dropped it under the new one.
-- **Transactions.** `BEGIN; INSERT …; GRANT SELECT ON TABLE t …; ROLLBACK;` leaves no row and keeps the grant. The same for `REVOKE` and `GRANT ROLE`. With `COMMIT` both stay.
+- **Ownership.** Any grant on the object stops a transfer, also one held by the new owner, and `USAGE` on a role that is granted to a role: `003036`, `23001`, naming the first by grantee and privilege. To the present owner the statement succeeds and changes nothing; with `REVOKE CURRENT GRANTS` it takes the grants. After `COPY CURRENT GRANTS`, `granted_by` is the new owner. `ON ALL` moves all or none, and counts objects that were the role's already. `ON TABLE` finds a view, `TO r` works without `ROLE`, and `WITH GRANT OPTION` is accepted. `REVOKE OWNERSHIP`: `003937`, `23001`. To a user: `511501`, `23001`. `ON ALL PIPES`: `003111`, `0A000`. `CREATE OR REPLACE ROLE`, like `DROP ROLE`, gives the old role's objects to the role that runs it. What a role owned under its old name went to the role that dropped it under the new one.
+- **Transactions.** `BEGIN; INSERT …; GRANT SELECT ON TABLE t …; ROLLBACK;` leaves no row and keeps the grant. The same for `REVOKE`, `GRANT ROLE` and `GRANT OWNERSHIP`. With `COMMIT` both stay.
 
 ### Not verified against Snowflake
 
@@ -94,7 +95,7 @@ Run on 2026-12-25 against Snowflake 10.44 with a role that may create roles but 
 - [ ] `GRANT OWNERSHIP ON FUTURE …`: the status, a second one for another role, and the owner of a new object. Refused by snowmock.
 - [ ] `GRANT OWNERSHIP` of a role that is granted to a user, without a clause. snowmock: `003036`, as for a role.
 - [ ] `COPY CURRENT GRANTS` where another role than the owner made one of the grants. snowmock keeps that `granted_by`.
-- [ ] `GRANT OWNERSHIP` in an open transaction. snowmock treats it like `GRANT`.
+- [ ] `DROP ROLE` of the session's own role, and `ALTER ROLE … RENAME` of it. snowmock: what a dropped one owned keeps its name as the owner; the session goes on with a renamed one.
 - [ ] `DROP ROLE a`: what becomes of the grants `a` made. snowmock keeps them, with the name in `granted_by`.
 
 ## Try it

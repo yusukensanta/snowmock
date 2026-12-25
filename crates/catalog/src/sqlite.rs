@@ -992,9 +992,6 @@ impl MetadataStore for SqliteStore {
         insert_object(&tx, &object)?;
         if &object.key != old {
             change_grants(&tx, |g| grant::renamed(g, old, &object.key))?;
-            if old.kind == grant::ROLE {
-                reassign_all(&tx, &old.name, &object.key.name)?;
-            }
         }
         tx.commit().map_err(|e| sql_err(&e))
     }

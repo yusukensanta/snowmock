@@ -121,8 +121,9 @@ pub trait MetadataStore: Send + Sync + std::fmt::Debug {
     /// Gives objects a new owner and changes the grants on them, all of them or
     /// none. Errors with 002003 if one does not exist.
     fn transfer(&self, transfers: &[NewOwner]) -> SfResult<()>;
-    /// Makes `to` the owner of everything that `from` owns. Renaming a role
-    /// with [`Self::update_object`] does this by itself.
+    /// Makes `to` the owner of everything that `from` owns, for when the role
+    /// `from` goes or has a new name. The store doesn't do it by itself: it
+    /// doesn't know the system roles, which own objects without being stored.
     fn reassign(&self, from: &str, to: &str) -> SfResult<()>;
     /// Every grant, in the order they were made.
     fn grants(&self) -> SfResult<Vec<Grant>>;
