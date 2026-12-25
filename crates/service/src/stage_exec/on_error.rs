@@ -465,9 +465,8 @@ impl CatalogExec<'_> {
             nullable: target.nullable,
             fill: None,
         };
-        let zone = crate::time_zone(self.session_parameters);
         let values = &read.cells[index];
-        let mut found: Vec<(usize, SfError)> = refused(&spec, values, &zone)?
+        let mut found: Vec<(usize, SfError)> = refused(&spec, values, &self.statement_time())?
             .into_iter()
             .map(|r| (r.row, r.error))
             .collect();

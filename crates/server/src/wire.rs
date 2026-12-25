@@ -21,9 +21,16 @@ use snowmock_service::{
 const STAGE_ARRAY_BINDING_THRESHOLD: i32 = i32::MAX;
 
 /// Session parameters reported to clients. Drivers use `TIMEZONE`, the
-/// session's effective time zone, to render `TIMESTAMP_LTZ` values.
-pub(crate) fn session_parameters(time_zone: &str) -> Vec<NameValue> {
-    vec![
+/// session's effective time zone, to render `TIMESTAMP_LTZ` values, and Node's
+/// writes dates and times in the `output_formats`.
+pub(crate) fn session_parameters(
+    time_zone: &str,
+    output_formats: &[(&'static str, String)],
+) -> Vec<NameValue> {
+    let formats = output_formats
+        .iter()
+        .map(|(name, value)| NameValue::new(*name, value.as_str()));
+    let others = [
         NameValue::new("TIMEZONE", time_zone),
         NameValue::new("CLIENT_SESSION_KEEP_ALIVE", false),
         NameValue::new("CLIENT_SESSION_KEEP_ALIVE_HEARTBEAT_FREQUENCY", 3600),
@@ -31,7 +38,8 @@ pub(crate) fn session_parameters(time_zone: &str) -> Vec<NameValue> {
             "CLIENT_STAGE_ARRAY_BINDING_THRESHOLD",
             STAGE_ARRAY_BINDING_THRESHOLD,
         ),
-    ]
+    ];
+    others.into_iter().chain(formats).collect()
 }
 
 /// Session parameters sent at login as text, the form the service checks them
@@ -201,7 +209,7 @@ pub(crate) fn query_response(out: &QueryOutcome) -> QueryResponseData {
         session_info(&out.context),
         out.finished_at.as_micros() / 1000,
     );
-    data.parameters = session_parameters(&out.time_zone);
+    data.parameters = session_parameters(&out.time_zone, &out.output_formats);
     data.number_of_binds = u32::try_from(out.bind_count).unwrap_or(u32::MAX);
     data.array_bind_supported = out.array_bind_supported;
     data
@@ -228,7 +236,7 @@ pub(crate) fn upload_response(
         stage_info: stage_info(&upload.location, base),
         query_id: out.query_id.clone(),
         statement_type_id: statement_type_id(out.kind),
-        parameters: session_parameters(&out.time_zone),
+        parameters: session_parameters(&out.time_zone, &out.output_formats),
         final_database_name: session.database_name,
         final_schema_name: session.schema_name,
         final_warehouse_name: session.warehouse_name,
@@ -266,7 +274,7 @@ pub(crate) fn download_response(
         stage_info: stage_info(&download.location, base),
         query_id: out.query_id.clone(),
         statement_type_id: statement_type_id(out.kind),
-        parameters: session_parameters(&out.time_zone),
+        parameters: session_parameters(&out.time_zone, &out.output_formats),
         final_database_name: session.database_name,
         final_schema_name: session.schema_name,
         final_warehouse_name: session.warehouse_name,

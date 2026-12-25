@@ -4270,6 +4270,71 @@ mod tests {
         );
     }
 
+    /// Recorded on Snowflake 10.44 on 2026-12-25 (#355).
+    #[test]
+    fn copy_reads_dates_in_the_sessions_formats() {
+        let f = Fixture::new();
+        f.run("create table x (d date, t time, n timestamp_ntz)");
+        f.run(
+            "alter session set date_input_format = 'DD.MM.YYYY' time_input_format = 'HH24.MI' \
+             timestamp_input_format = 'DD.MM.YYYY HH24:MI'",
+        );
+        f.put(
+            "PUT file:///a.csv @s",
+            "a.csv",
+            "25.12.2026,06.07,25.12.2026 06:07\n",
+        );
+        f.put(
+            "PUT file:///c.json @s",
+            "c.json",
+            "{\"d\":\"25.12.2026\",\"t\":\"06.07\",\"n\":\"25.12.2026 06:07\"}",
+        );
+        let csv = "FILE_FORMAT = (TYPE = CSV) FORCE = TRUE";
+        let json = "FILE_FORMAT = (TYPE = JSON) FORCE = TRUE";
+        for copy in [
+            format!("COPY INTO x FROM @s/a.csv {csv}"),
+            format!("COPY INTO x FROM (SELECT $1, $2, $3 FROM @s/a.csv) {csv}"),
+            format!(
+                "COPY INTO x FROM (SELECT $1::date, $2::time, $3::timestamp_ntz FROM @s/a.csv) {csv}"
+            ),
+            format!("COPY INTO x FROM (SELECT $1:d, $1:t, $1:n FROM @s/c.json) {json}"),
+            format!(
+                "COPY INTO x FROM (SELECT $1:d::date, $1:t::time, $1:n::timestamp_ntz FROM @s/c.json) {json}"
+            ),
+        ] {
+            f.run(&copy);
+        }
+        let rows = f.texts("select d::varchar, t::varchar, n::varchar from x");
+        assert_eq!(rows.len(), 5);
+        for row in rows {
+            assert_eq!(row, ["2026-12-25", "06:07:00", "2026-12-25 06:07:00.000"]);
+        }
+        // A `COPY` that goes on after an error takes the good rows alone.
+        f.put(
+            "PUT file:///m.csv @s",
+            "m.csv",
+            "25.12.2026,06.07,25.12.2026 06:07\n2026-12-25,06.07,25.12.2026 06:07\n",
+        );
+        f.run("delete from x");
+        f.run(&format!(
+            "COPY INTO x FROM @s/m.csv {csv} ON_ERROR = CONTINUE"
+        ));
+        assert_eq!(f.texts("select count(*) from x"), [["1"]]);
+        f.put(
+            "PUT file:///b.csv @s",
+            "b.csv",
+            "2026-12-25,06.07,25.12.2026 06:07\n",
+        );
+        let e = f.error(&format!("COPY INTO x FROM @s/b.csv {csv}"));
+        assert!(
+            e.message.starts_with(
+                "Date '2026-12-25' is not recognized\n  File 'b.csv', line 1, character 1\n"
+            ),
+            "{}",
+            e.message
+        );
+    }
+
     #[test]
     fn identifier_names_an_object_by_a_string_or_a_bind() {
         let f = Fixture::new();

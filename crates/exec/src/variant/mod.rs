@@ -35,13 +35,14 @@ mod rewrite;
 
 use std::sync::Arc;
 
-use arrow::array::timezone::Tz;
 use arrow::array::{Array, ArrayRef, AsArray, StringArray, StructArray};
 use arrow::datatypes::{DataType, Field, Fields};
 use datafusion::error::DataFusionError;
 use datafusion::logical_expr::planner::ExprPlanner;
 use datafusion::prelude::{DataFrame, SessionContext};
 use snowmock_core::{SfError, SfResult, SfType};
+
+use crate::session_formats::Storing;
 
 pub(crate) use rewrite::rewrite;
 
@@ -252,14 +253,21 @@ pub(crate) fn store(kind: Kind, from: &ArrayRef, constant: bool) -> SfResult<Opt
     Ok(None)
 }
 
+pub(crate) use functions::set_format;
+
 /// The values of a `VARIANT` column as text for a column of the type `ty`,
 /// which the engine then converts like a string written to it. `to` is its
 /// engine type.
-pub(crate) fn read_as(from: &ArrayRef, to: &DataType, ty: SfType, zone: Tz) -> SfResult<ArrayRef> {
+pub(crate) fn read_as(
+    from: &ArrayRef,
+    to: &DataType,
+    ty: SfType,
+    storing: &Storing,
+) -> SfResult<ArrayRef> {
     let Some(target) = rewrite::target(to) else {
         return Err(SfError::not_supported(format!(
             "writing a VARIANT to a {ty} column without a cast"
         )));
     };
-    functions::read_as(from, target, ty, zone)
+    functions::read_as(from, target, ty, storing)
 }

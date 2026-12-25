@@ -1,0 +1,152 @@
+//! The `*_INPUT_FORMAT` and `*_OUTPUT_FORMAT` parameters of a session.
+//!
+//! Recorded on Snowflake 10.44 on 2026-12-25 (#355):
+//!
+//! - An input format says how text becomes a value of its own type and no
+//!   other: `DATE_INPUT_FORMAT` counts for a cast to `DATE`, not for one to a
+//!   timestamp. Only that format is read then, no detected one. A format given
+//!   to a function comes before it, and `AUTO` there reads both.
+//! - An output format says what text a value becomes, in a cast, `||` and
+//!   `CONCAT`. An empty one for a kind of timestamp means
+//!   `TIMESTAMP_OUTPUT_FORMAT`.
+//!
+//! With the defaults nothing here changes a statement. Otherwise
+//! [`crate::as_text::Rule`] replaces the casts by the functions that take a
+//! format ([`crate::format_funcs`]), once the engine has added its implied
+//! casts. A value that a column stores is converted after the plan ran
+//! ([`Storing`]).
+//!
+//! snowmock passes some values as text itself, such as the cells of an `INSERT
+//! ... VALUES`. They begin with [`OWN_TEXT`], and no session format reads them.
+
+use arrow::array::ArrayRef;
+use arrow::array::timezone::Tz;
+use arrow::datatypes::{DataType, Field};
+use datafusion::error::Result;
+
+use crate::format_funcs::{self, Target};
+use crate::{StatementTime, ltz, timestamp_tz};
+
+/// What the text of a date, time or timestamp begins with that snowmock wrote
+/// for itself.
+pub const OWN_TEXT: char = '\u{1}';
+
+/// The formats of a session; `None` is the default.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub struct SessionFormats {
+    date_input: Option<String>,
+    time_input: Option<String>,
+    timestamp_input: Option<String>,
+    date_output: Option<String>,
+    time_output: Option<String>,
+    ntz_output: Option<String>,
+    ltz_output: Option<String>,
+}
+
+impl SessionFormats {
+    /// The formats among the parameters whose effective values `value` gives.
+    pub fn new(value: impl Fn(&str) -> String) -> Self {
+        let input = |name: &str| Some(value(name)).filter(|v| !v.eq_ignore_ascii_case("auto"));
+        let output = |name: &str, default: &str| Some(value(name)).filter(|v| v != default);
+        let timestamp = |name: &str, default: &str| {
+            let own = Some(value(name)).filter(|v| !v.is_empty());
+            Some(own.unwrap_or_else(|| value("TIMESTAMP_OUTPUT_FORMAT"))).filter(|v| v != default)
+        };
+        Self {
+            date_input: input("DATE_INPUT_FORMAT"),
+            time_input: input("TIME_INPUT_FORMAT"),
+            timestamp_input: input("TIMESTAMP_INPUT_FORMAT"),
+            date_output: output("DATE_OUTPUT_FORMAT", "YYYY-MM-DD"),
+            time_output: output("TIME_OUTPUT_FORMAT", "HH24:MI:SS"),
+            ntz_output: timestamp("TIMESTAMP_NTZ_OUTPUT_FORMAT", "YYYY-MM-DD HH24:MI:SS.FF3"),
+            ltz_output: timestamp(
+                "TIMESTAMP_LTZ_OUTPUT_FORMAT",
+                "YYYY-MM-DD HH24:MI:SS.FF3 TZHTZM",
+            ),
+        }
+    }
+
+    /// The format that text is read with as a `target`, if it isn't detected.
+    pub(crate) fn input(&self, target: Target) -> Option<&str> {
+        match target {
+            Target::Date => &self.date_input,
+            Target::Time => &self.time_input,
+            Target::Ntz | Target::Ltz | Target::Tz => &self.timestamp_input,
+        }
+        .as_deref()
+    }
+
+    /// The format that a value of this type is written with, if it isn't the
+    /// default one.
+    pub(crate) fn output(&self, ty: &DataType) -> Option<&str> {
+        match ty {
+            DataType::Date32 => &self.date_output,
+            DataType::Time64(_) => &self.time_output,
+            DataType::Timestamp(_, None) => &self.ntz_output,
+            DataType::Timestamp(_, Some(_)) => &self.ltz_output,
+            _ => return None,
+        }
+        .as_deref()
+    }
+}
+
+/// How a statement converts the values that it stores.
+#[derive(Debug)]
+pub(crate) struct Storing<'a> {
+    tz: Tz,
+    formats: &'a SessionFormats,
+}
+
+impl<'a> Storing<'a> {
+    pub(crate) fn new(time: &'a StatementTime) -> Result<Self> {
+        Ok(Self {
+            tz: ltz::zone(&time.time_zone)?,
+            formats: &time.formats,
+        })
+    }
+
+    /// The session's zone.
+    pub(crate) fn zone(&self) -> Tz {
+        self.tz
+    }
+
+    /// As [`SessionFormats::input`].
+    pub(crate) fn input(&self, target: Target) -> Option<&str> {
+        self.formats.input(target)
+    }
+
+    /// `array`, values of `field`, as `to`.
+    pub(crate) fn convert(
+        &self,
+        array: &ArrayRef,
+        field: &Field,
+        to: &DataType,
+    ) -> Result<ArrayRef> {
+        if to.is_string()
+            && let Some(format) = self.formats.output(array.data_type())
+        {
+            return format_funcs::write_column(array, field, self.tz, format);
+        }
+        if array.data_type().is_string()
+            && let Some(target) = Target::of(to)
+            && let Some(format) = self.formats.input(target)
+        {
+            return format_funcs::read_column(array, target, self.tz, format);
+        }
+        ltz::convert(array, to, self.tz, false)
+    }
+}
+
+impl Target {
+    /// The kind of value that the engine holds as `ty`.
+    pub(crate) fn of(ty: &DataType) -> Option<Self> {
+        Some(match ty {
+            DataType::Date32 => Self::Date,
+            DataType::Time64(_) => Self::Time,
+            DataType::Timestamp(_, None) => Self::Ntz,
+            DataType::Timestamp(_, Some(_)) => Self::Ltz,
+            ty if timestamp_tz::is_timestamp_tz(ty) => Self::Tz,
+            _ => return None,
+        })
+    }
+}

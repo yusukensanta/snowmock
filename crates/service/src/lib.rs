@@ -23,6 +23,8 @@ mod gate;
 mod grant_exec;
 mod info_schema;
 mod sequences;
+#[cfg(test)]
+mod session_format_tests;
 mod show_exec;
 mod stage_exec;
 mod txn;
@@ -144,6 +146,32 @@ pub(crate) fn week_start(parameters: &BTreeMap<String, String>) -> u8 {
         .unwrap_or(0)
 }
 
+/// The parameters that a response reports for drivers to write values with.
+const OUTPUT_FORMATS: [&str; 6] = [
+    "DATE_OUTPUT_FORMAT",
+    "TIME_OUTPUT_FORMAT",
+    "TIMESTAMP_OUTPUT_FORMAT",
+    "TIMESTAMP_NTZ_OUTPUT_FORMAT",
+    "TIMESTAMP_LTZ_OUTPUT_FORMAT",
+    "TIMESTAMP_TZ_OUTPUT_FORMAT",
+];
+
+/// The effective value of each of [`OUTPUT_FORMATS`].
+fn output_formats(parameters: &BTreeMap<String, String>) -> Vec<(&'static str, String)> {
+    let value = |name| snowmock_catalog::parameters::effective(parameters, name);
+    OUTPUT_FORMATS
+        .into_iter()
+        .map(|name| (name, value(name).unwrap_or_default()))
+        .collect()
+}
+
+/// The effective `*_INPUT_FORMAT` and `*_OUTPUT_FORMAT`.
+pub(crate) fn formats(parameters: &BTreeMap<String, String>) -> snowmock_exec::SessionFormats {
+    snowmock_exec::SessionFormats::new(|name| {
+        snowmock_catalog::parameters::effective(parameters, name).unwrap_or_default()
+    })
+}
+
 /// The effective `WEEK_OF_YEAR_POLICY`: 0 or 1, by default 0.
 pub(crate) fn week_of_year_policy(parameters: &BTreeMap<String, String>) -> u8 {
     snowmock_catalog::parameters::effective(parameters, "WEEK_OF_YEAR_POLICY")
@@ -167,6 +195,8 @@ pub struct LoginOutcome {
     /// The session's effective `TIMEZONE`, which drivers use to render
     /// `TIMESTAMP_LTZ` values.
     pub time_zone: String,
+    /// The session's effective `*_OUTPUT_FORMAT` parameters, by name.
+    pub output_formats: Vec<(&'static str, String)>,
 }
 
 /// One result column.
@@ -345,6 +375,8 @@ pub struct QueryOutcome {
     /// The session's effective `TIMEZONE`, which drivers use to render
     /// `TIMESTAMP_LTZ` values.
     pub time_zone: String,
+    /// The session's effective `*_OUTPUT_FORMAT` parameters, by name.
+    pub output_formats: Vec<(&'static str, String)>,
     /// For a `PUT` or a `GET` that found files: the transfer the driver is to
     /// make. The statement has no rows of its own then; the driver reports
     /// what it transferred.
@@ -605,6 +637,7 @@ impl Service {
             user: session.user.clone(),
             context,
             time_zone: session.time_zone(),
+            output_formats: output_formats(&session.parameters),
         };
         self.sessions
             .write()
@@ -850,6 +883,7 @@ impl Service {
             bind_count,
             array_bind_supported,
             time_zone: s.time_zone(),
+            output_formats: output_formats(&s.parameters),
             transfer,
         })
     }

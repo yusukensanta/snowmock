@@ -62,6 +62,7 @@ mod plan_widths;
 mod recursive_types;
 mod round_types;
 mod sequence;
+mod session_formats;
 mod set_numbers;
 mod shift;
 mod sized;
@@ -84,7 +85,6 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use arrow::array::timezone::Tz;
 use arrow::array::{Array, ArrayRef, AsArray, RecordBatch, RecordBatchOptions, new_null_array};
 use arrow::compute::concat_batches;
 use arrow::datatypes::{
@@ -106,6 +106,7 @@ use datafusion::optimizer::OptimizerRule;
 use datafusion::optimizer::simplify_expressions::ExprSimplifier;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::prelude::{DataFrame, SessionConfig, SessionContext};
+use session_formats::Storing;
 use snowmock_catalog::PartitionMeta;
 use snowmock_core::stack::{self, on_statement_thread};
 use snowmock_core::{SfError, SfResult, SfType, Timestamp, Value};
@@ -116,6 +117,7 @@ pub use assign::{Refused, Target, refused};
 pub use held::{HeldColumn, HeldTable};
 pub use merge::{Merge, MergeAction, Merged};
 pub use sequence::Sequences;
+pub use session_formats::{OWN_TEXT, SessionFormats};
 pub use table::ScanStats;
 use table::{ScanCounter, SnowTable};
 
@@ -225,6 +227,8 @@ pub struct StatementTime {
     /// The session's `WEEK_OF_YEAR_POLICY`, 0 or 1. `WEEK` and `YEAROFWEEK`,
     /// as functions or parts, read it.
     pub week_of_year_policy: u8,
+    /// The session's `*_INPUT_FORMAT` and `*_OUTPUT_FORMAT`.
+    pub formats: SessionFormats,
 }
 
 impl From<Timestamp> for StatementTime {
@@ -235,6 +239,7 @@ impl From<Timestamp> for StatementTime {
             time_zone: "UTC".into(),
             week_start: 0,
             week_of_year_policy: 0,
+            formats: SessionFormats::default(),
         }
     }
 }
@@ -521,8 +526,8 @@ impl Engine {
             let (schema, batches) = plan.collect().await?;
             let source = concat_batches(&schema, &batches)
                 .map_err(|e| SfError::internal(format!("concat: {e}")))?;
-            let zone = ltz::zone(&time.time_zone).map_err(|e| engine_error(&e))?;
-            let batch = shape(&target, &positions, &source, zone)?;
+            let storing = Storing::new(&time).map_err(|e| engine_error(&e))?;
+            let batch = shape(&target, &positions, &source, &storing)?;
             let rows = u64::try_from(batch.num_rows()).unwrap_or(u64::MAX);
             let partitions = storage.write(&batch).await?;
             Ok(Inserted {
@@ -659,7 +664,7 @@ fn optimizer_rules(time_zone: &str) -> Vec<Arc<dyn OptimizerRule + Send + Sync>>
 /// asking the others.
 fn first_planners(time: &StatementTime, date_part: &ScalarUDF) -> Vec<Arc<dyn ExprPlanner>> {
     vec![
-        Arc::new(format_funcs::Planner::new(&time.time_zone)),
+        Arc::new(format_funcs::Planner::new(time)),
         Arc::new(date_trunc::Planner::new(&time.time_zone, time.week_start)),
         Arc::new(week::Planner),
         Arc::new(date_part::Planner),
@@ -696,7 +701,7 @@ fn context(
         .with_config(parser_config().with_extension(arguments))
         .with_expr_planners(planners)
         .with_default_features()
-        .with_analyzer_rule(Arc::new(as_text::Rule))
+        .with_analyzer_rule(Arc::new(as_text::Rule::new(time)))
         .with_optimizer_rules(optimizer_rules(&time.time_zone))
         .with_physical_optimizer_rules(guard::physical_optimizer_rules())
         .with_statistics_registry(exact_statistics::registry())
@@ -1297,7 +1302,7 @@ fn shape(
     target: &Target,
     positions: &[usize],
     source: &RecordBatch,
-    zone: Tz,
+    storing: &Storing,
 ) -> SfResult<RecordBatch> {
     let schema = file_schema(&target.columns)?;
     let rows = source.num_rows();
@@ -1309,7 +1314,7 @@ fn shape(
     for (src_idx, &dst_idx) in positions.iter().enumerate() {
         let to = schema.field(dst_idx).data_type();
         let from = (source.schema_ref().field(src_idx), source.column(src_idx));
-        columns[dst_idx] = target.stored(dst_idx, to, from, false, zone)?;
+        columns[dst_idx] = target.stored(dst_idx, to, from, false, storing)?;
     }
     target.check_not_null(&columns)?;
     RecordBatch::try_new(schema, columns).map_err(|e| SfError::internal(format!("batch: {e}")))
@@ -3063,6 +3068,7 @@ mod tests {
             time_zone: zone.into(),
             week_start: 0,
             week_of_year_policy: 0,
+            formats: crate::SessionFormats::default(),
         }
     }
 

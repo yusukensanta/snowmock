@@ -46,7 +46,7 @@ The representation and the reasons for it are in [ADR 0012](../adr/0012-semi-str
    | JSON `null` | NULL | NULL | NULL | NULL | NULL |
    | array, object | the compact text | `100071` | `100071` | `100071` | `100071` |
 
-   A string is read as a date, a time or a timestamp by the rules for any string ([casts](casts.md)): `"12/25/2026"` is a `DATE`, and `"1700000000"` counts seconds in UTC, while the number `1700000000` is shown in the session's zone.
+   A string is read as a date, a time or a timestamp by the rules for any string ([casts](casts.md)), in the session's `*_INPUT_FORMAT` if it has one: `"12/25/2026"` is a `DATE`, and `"1700000000"` counts seconds in UTC, while the number `1700000000` is shown in the session's zone.
 
    An `OBJECT` or `ARRAY` casts only to `VARCHAR` (`001007`), and `TRY_CAST` takes none of the three (`001065`).
 7. **Path access** (`variant/path.rs`). `snowmock-sql` rewrites `v:a.b`, `v['a']` and `v[0]` to one call of `get` for each step, `get(get(v, 'a'), 'b')`, before it puts names in canonical form, so a key keeps the case it is written in. `get(v, key)` gives the attribute of an object for a string and the element of an array for a whole number, counted from 0 and rounded, as a `VARIANT`. A key that isn't there, an index outside the array, a value of the other kind and a place that holds a SQL NULL give NULL. `get_path(v, 'a.b[0]')` does the same for a constant path of names, `[index]` and `['name']` steps, separated by `.` or `:`.

@@ -16,7 +16,6 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use arrow::array::timezone::Tz;
 use arrow::array::{Array, ArrayRef, AsArray, RecordBatch, UInt32Array, new_null_array};
 use arrow::compute::{cast, concat_batches, interleave, take};
 use arrow::datatypes::{DataType, Int64Type};
@@ -24,10 +23,11 @@ use snowmock_core::{SfError, SfResult};
 use snowmock_storage::PartitionInfo;
 
 use crate::sequence;
+use crate::session_formats::Storing;
 use crate::table::ScanCounter;
 use crate::{
     Engine, Plan, Planning, ScanStats, StatementTime, TableInput, Target, assign, context,
-    engine_error, file_schema, ltz,
+    engine_error, file_schema,
 };
 
 /// What one `WHEN` clause does with the rows it takes. A pair is a column of
@@ -174,8 +174,8 @@ impl Engine {
                 }))?;
                 let (schema, batches) = plan.collect().await?;
                 let source = concat_batches(&schema, &batches).map_err(arrow_error)?;
-                let zone = ltz::zone(&time.time_zone).map_err(|e| engine_error(&e))?;
-                let (mut merged, batch) = merged(&target, &merge, &source, zone)?;
+                let storing = Storing::new(&time).map_err(|e| engine_error(&e))?;
+                let (mut merged, batch) = merged(&target, &merge, &source, &storing)?;
                 // A row that the source left out would be lost without a word.
                 if merged.target_rows != rows {
                     return Err(internal(format!(
@@ -272,7 +272,7 @@ fn merged(
     target: &Target,
     merge: &Merge,
     source: &RecordBatch,
-    zone: Tz,
+    storing: &Storing,
 ) -> SfResult<(Merged, Option<RecordBatch>)> {
     let width = target.columns.len();
     if source.num_columns() < width + 3 {
@@ -322,7 +322,7 @@ fn merged(
     if counts.changed() == 0 {
         return Ok((counts, None));
     }
-    let batch = next_version(target, merge, source, zone, &rows, &written)?;
+    let batch = next_version(target, merge, source, storing, &rows, &written)?;
     Ok((counts, Some(batch)))
 }
 
@@ -332,7 +332,7 @@ fn next_version(
     target: &Target,
     merge: &Merge,
     source: &RecordBatch,
-    zone: Tz,
+    storing: &Storing,
     rows: &[Origin],
     written: &[Vec<usize>],
 ) -> SfResult<RecordBatch> {
@@ -371,7 +371,7 @@ fn next_version(
             of_clause[n] = Some(arrays.len());
             let constant = merge.constants.contains(&from);
             let values = (source.schema_ref().field(from), &values);
-            arrays.push(target.stored(i, field.data_type(), values, constant, zone)?);
+            arrays.push(target.stored(i, field.data_type(), values, constant, storing)?);
         }
         let from: Vec<(usize, usize)> = rows
             .iter()
@@ -468,7 +468,15 @@ mod tests {
     }
 
     fn run(merge: &Merge, rows: &[Joined]) -> SfResult<((u64, u64, u64), Vec<String>)> {
-        let (counts, batch) = merged(&target(), merge, &joined(rows), Tz::from_str_utc())?;
+        let (counts, batch) = merged(
+            &target(),
+            merge,
+            &joined(rows),
+            &Storing::new(&StatementTime::from(snowmock_core::Timestamp::from_micros(
+                0,
+            )))
+            .unwrap(),
+        )?;
         let rows = batch.map_or_else(Vec::new, |batch| {
             let ids = cast(batch.column(0), &DataType::Int64).unwrap();
             let ids = ids.as_primitive::<Int64Type>();
@@ -485,16 +493,6 @@ mod tests {
                 .collect()
         });
         Ok(((counts.inserted, counts.updated, counts.deleted), rows))
-    }
-
-    trait Utc {
-        fn from_str_utc() -> Tz;
-    }
-
-    impl Utc for Tz {
-        fn from_str_utc() -> Tz {
-            "UTC".parse().unwrap()
-        }
     }
 
     #[test]
@@ -553,7 +551,10 @@ mod tests {
                 &target(),
                 &upsert(false),
                 &joined(&rows),
-                Tz::from_str_utc(),
+                &Storing::new(&StatementTime::from(snowmock_core::Timestamp::from_micros(
+                    0,
+                )))
+                .unwrap(),
             )
             .unwrap()
             .0
