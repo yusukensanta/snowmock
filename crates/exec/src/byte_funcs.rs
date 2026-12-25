@@ -12,6 +12,7 @@
 //! that (a negative count, a position from the end) is
 //! [`crate::int_args`]'s matter, as it is for strings.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use arrow::array::{Array, ArrayRef, AsArray, BinaryArray, BinaryBuilder};
@@ -26,6 +27,9 @@ use datafusion::logical_expr::{
 use datafusion::prelude::SessionContext;
 use datafusion::scalar::ScalarValue;
 use snowmock_core::SfError;
+
+/// The most bytes that an array holds: its offsets have 32 bits.
+const ARRAY_BYTES: usize = i32::MAX as usize;
 
 /// Registers the functions in place of the engine's.
 pub(crate) fn register(ctx: &SessionContext) {
@@ -76,7 +80,8 @@ struct ByteFunction {
 
 impl ByteFunction {
     /// The positions of the arguments that are bytes, if this is a call for
-    /// bytes: none of them is anything but bytes or NULL.
+    /// bytes: none of them is anything but bytes or NULL, and the others are
+    /// whole numbers, which [`crate::int_args`] makes of every number.
     fn bytes_at(&self, types: &[DataType]) -> Option<&'static [usize]> {
         let at: &[usize] = match (self.does, types.len()) {
             (Does::Reverse, 1) | (Does::Left | Does::Right, 2) | (Does::Substr, 2 | 3) => &[0],
@@ -86,7 +91,10 @@ impl ByteFunction {
         let is = |f: fn(&DataType) -> bool| move |i: &&usize| f(&types[**i]);
         let bytes = at.iter().filter(is(DataType::is_binary)).count();
         let nulls = at.iter().filter(is(DataType::is_null)).count();
-        (bytes > 0 && bytes + nulls == at.len()).then_some(at)
+        let counts = (0..types.len())
+            .filter(|i| !at.contains(i))
+            .all(|i| types[i].is_integer() || types[i].is_null());
+        (bytes > 0 && bytes + nulls == at.len() && counts).then_some(at)
     }
 }
 
@@ -147,7 +155,7 @@ impl ScalarUDFImpl for ByteFunction {
             .iter()
             .map(|a| a.to_array(rows))
             .collect::<Result<Vec<_>>>()?;
-        let out: ArrayRef = Arc::new(self.bytes(&arrays, rows)?);
+        let out: ArrayRef = Arc::new(self.bytes(&arrays, rows, ARRAY_BYTES)?);
         Ok(if scalar {
             ColumnarValue::Scalar(ScalarValue::try_from_array(&out, 0)?)
         } else {
@@ -161,7 +169,8 @@ impl ScalarUDFImpl for ByteFunction {
 }
 
 impl ByteFunction {
-    fn bytes(&self, args: &[ArrayRef], rows: usize) -> Result<BinaryArray> {
+    /// The results for each of `rows`, which may have `room` bytes together.
+    fn bytes(&self, args: &[ArrayRef], rows: usize, mut room: usize) -> Result<BinaryArray> {
         let mut out = BinaryBuilder::new();
         for row in 0..rows {
             if args.iter().any(|a| a.is_null(row)) {
@@ -171,14 +180,10 @@ impl ByteFunction {
             let bytes = |i: usize| args[i].as_binary::<i32>().value(row);
             let number = |i: usize| args[i].as_primitive::<Int64Type>().value(row);
             let value = bytes(0);
-            match self.does {
-                Does::Left => out.append_value(&value[..count(number(1)).min(value.len())]),
-                Does::Right => {
-                    out.append_value(&value[value.len().saturating_sub(count(number(1)))..]);
-                }
-                Does::Reverse => {
-                    out.append_value(value.iter().rev().copied().collect::<Vec<_>>());
-                }
+            let result = match self.does {
+                Does::Left => Cow::from(&value[..count(number(1)).min(value.len())]),
+                Does::Right => Cow::from(&value[value.len().saturating_sub(count(number(1)))..]),
+                Does::Reverse => value.iter().rev().copied().collect(),
                 Does::Substr => {
                     // Positions count from 1. One before that uses up some of the count.
                     let start = number(1).saturating_sub(1);
@@ -187,12 +192,16 @@ impl ByteFunction {
                         _ => i64::MAX,
                     };
                     let (start, end) = (count(start), count(end).min(value.len()));
-                    out.append_value(value.get(start..end).unwrap_or_default());
+                    Cow::from(value.get(start..end).unwrap_or_default())
                 }
-                Does::Pad { left } => {
-                    out.append_value(padded(value, count(number(1)), bytes(2), left)?);
-                }
-            }
+                Does::Pad { left } => Cow::from(padded(value, count(number(1)), bytes(2), left)?),
+            };
+            room = room.checked_sub(result.len()).ok_or_else(|| {
+                DataFusionError::External(Box::new(SfError::not_supported(
+                    "a column of more than 2 GB of binary values",
+                )))
+            })?;
+            out.append_value(result);
         }
         Ok(out.finish())
     }
@@ -221,4 +230,40 @@ fn padded(value: &[u8], length: usize, pad: &[u8], left: bool) -> Result<Vec<u8>
     } else {
         value.iter().copied().chain(fill).collect()
     })
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn more_than_an_array_holds_is_an_error() {
+        let function = ByteFunction {
+            inner: unicode::lpad(),
+            does: Does::Pad { left: true },
+            aliases: vec![],
+            signature: Signature::user_defined(Volatility::Immutable),
+        };
+        let args: [ArrayRef; 3] = [
+            Arc::new(BinaryArray::from(vec![&b"a"[..], b"a"])),
+            Arc::new(arrow::array::Int64Array::from(vec![3, 3])),
+            Arc::new(BinaryArray::from(vec![&b"b"[..], b"b"])),
+        ];
+        let padded = function.bytes(&args, 2, 6).unwrap();
+        assert_eq!(padded.iter().collect::<Vec<_>>(), [Some(&b"bba"[..]); 2]);
+        assert!(function.bytes(&args, 2, 5).is_err());
+    }
+
+    #[test]
+    fn a_count_is_a_whole_number() {
+        let substr = substr();
+        let of = |count| substr.coerce_types(&[DataType::Binary, count]);
+        assert_eq!(
+            of(DataType::Null).unwrap(),
+            [DataType::Binary, DataType::Int64]
+        );
+        assert!(of(DataType::Boolean).is_err());
+        assert!(of(DataType::Date32).is_err());
+    }
 }

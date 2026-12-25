@@ -150,3 +150,18 @@ Can not convert parameter ''01'' of type [VARCHAR(2)] into expected type [BINARY
 
 > SELECT (LEFT(b, 1) || x'41')::VARCHAR r FROM ~k WHERE id = 1
 [{"R":"0141"}]
+
+> SELECT LEFT(x'3132', TRUE)::VARCHAR r
+ERR 1044 42P13 SQL compilation error: error line 1 at position 7
+Invalid argument types for function 'SUBSTR': (BINARY(2), NUMBER(1,0), BOOLEAN)
+snowmock: ERR SNOWMOCK-0001
+
+> SELECT SUBSTR(x'3132', TRUE)::VARCHAR r
+ERR 1044 42P13 SQL compilation error: error line 1 at position 7
+Invalid argument types for function 'SUBSTR': (BINARY(2), BOOLEAN)
+snowmock: ERR SNOWMOCK-0001
+
+> SELECT LPAD(x'3132', TRUE, x'00')::VARCHAR r
+ERR 1044 42P13 SQL compilation error: error line 1 at position 7
+Invalid argument types for function 'LPAD': (BINARY(2), BOOLEAN, BINARY(1))
+snowmock: ERR SNOWMOCK-0001

@@ -688,9 +688,12 @@ fn context(
         .ok_or_else(|| SfError::internal(format!("clock time out of range: {start:?}")))?
         .and_utc();
     let date_part = date_part::function(&time.time_zone, time.week_start, time.week_of_year_policy);
+    let (variant_planner, arguments) = variant::planner();
+    let mut planners = first_planners(time, &date_part);
+    planners.insert(0, variant_planner);
     let state = SessionStateBuilder::new()
-        .with_config(parser_config())
-        .with_expr_planners(first_planners(time, &date_part))
+        .with_config(parser_config().with_extension(arguments))
+        .with_expr_planners(planners)
         .with_default_features()
         .with_analyzer_rule(Arc::new(as_text::Rule))
         .with_optimizer_rules(optimizer_rules(&time.time_zone))
@@ -752,7 +755,7 @@ fn context(
     strict_nulls::wrap_all(&ctx);
     byte_funcs::register(&ctx);
     null_args::wrap_all(&ctx);
-    variant::register(&mut ctx)?;
+    variant::register(&ctx);
     for table in tables {
         register(&ctx, table, storage, counter)?;
     }
@@ -894,13 +897,13 @@ async fn plan(
         .read()
         .execution_props()
         .query_execution_start_time;
-    let (mut state, plan) = ctx
-        .sql(sql)
-        .await
-        .map_err(|e| engine_error(&e))?
-        .into_parts();
+    let planned = match ctx.sql(sql).await {
+        Err(e) => variant::plan_again(ctx, sql, e).await,
+        planned => planned,
+    };
+    let (mut state, plan) = planned.map_err(|e| engine_error(&e))?.into_parts();
     state.execution_props_mut().query_execution_start_time = start;
-    let plan = variant::rewrite(plan)
+    let plan = variant::rewrite(plan, time_zone)
         .and_then(shift::rewrite)
         .and_then(format_funcs::with_scales)
         .and_then(literal::with_lengths)
@@ -1267,7 +1270,8 @@ fn shape(
         .collect();
     for (src_idx, &dst_idx) in positions.iter().enumerate() {
         let to = schema.field(dst_idx).data_type();
-        columns[dst_idx] = target.stored(dst_idx, to, source.column(src_idx), zone)?;
+        let from = (source.schema_ref().field(src_idx), source.column(src_idx));
+        columns[dst_idx] = target.stored(dst_idx, to, from, false, zone)?;
     }
     target.check_not_null(&columns)?;
     RecordBatch::try_new(schema, columns).map_err(|e| SfError::internal(format!("batch: {e}")))
