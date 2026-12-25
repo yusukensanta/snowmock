@@ -5,9 +5,14 @@
 //! doesn't fit ([`Target::stored`]). Both are recorded
 //! (`crates/service/tests/recorded/`, 2026-12-25).
 
+use std::sync::Arc;
+
 use arrow::array::timezone::Tz;
-use arrow::array::{Array, ArrayRef, AsArray};
-use arrow::datatypes::{DataType, Decimal128Type, Field, Float64Type, TimeUnit};
+use arrow::array::{Array, ArrayRef, AsArray, StringArray};
+use arrow::datatypes::{
+    DataType, Decimal128Type, Field, Float64Type, Time64NanosecondType, TimeUnit,
+    TimestampNanosecondType,
+};
 use arrow::util::display::{ArrayFormatter, FormatOptions};
 use snowmock_core::{SfError, SfResult, SfType};
 
@@ -117,6 +122,38 @@ pub(crate) fn check_types<'a>(
         )?;
     }
     Ok(())
+}
+
+/// `values` of a column of type `ty` without the digits after its scale. They
+/// are cut toward the past, also before 1970 (recorded on Snowflake 10.44 on
+/// 2026-12-25 for every statement that writes).
+fn cut(ty: SfType, values: &ArrayRef) -> SfResult<ArrayRef> {
+    let scale = match ty {
+        SfType::Time { scale }
+        | SfType::TimestampNtz { scale }
+        | SfType::TimestampLtz { scale }
+            if scale < 9 =>
+        {
+            scale
+        }
+        _ => return Ok(Arc::clone(values)),
+    };
+    let step = 10_i64.pow(9 - u32::from(scale));
+    let cut = |v: i64| v.div_euclid(step) * step;
+    Ok(match values.data_type() {
+        DataType::Time64(TimeUnit::Nanosecond) => Arc::new(
+            values
+                .as_primitive::<Time64NanosecondType>()
+                .unary::<_, Time64NanosecondType>(cut),
+        ),
+        DataType::Timestamp(TimeUnit::Nanosecond, zone) => Arc::new(
+            values
+                .as_primitive::<TimestampNanosecondType>()
+                .unary::<_, TimestampNanosecondType>(cut)
+                .with_timezone_opt(zone.clone()),
+        ),
+        other => return Err(SfError::internal(format!("a {ty} column of {other}"))),
+    })
 }
 
 /// The bytes a fixed-point column needs for the largest of `values`, which
@@ -273,9 +310,23 @@ impl Target {
         &self,
         at: usize,
         to: &DataType,
+        source: (&Field, &ArrayRef),
+        constant: bool,
+        zone: Tz,
+    ) -> SfResult<ArrayRef> {
+        self.convert(at, to, source, constant, zone, true)
+    }
+
+    /// [`Self::stored`]. Without `explain` the error for a value that doesn't
+    /// convert has no text: to find that value takes a conversion of each.
+    fn convert(
+        &self,
+        at: usize,
+        to: &DataType,
         (field, from): (&Field, &ArrayRef),
         constant: bool,
         zone: Tz,
+        explain: bool,
     ) -> SfResult<ArrayRef> {
         let column = self
             .columns
@@ -302,6 +353,9 @@ impl Target {
                 .map_err(|e| self.failed(column, engine_error(&e)));
         }
         let cast = ltz::convert(from, to, zone, false).map_err(|_| {
+            if !explain {
+                return SfError::internal("a value that doesn't convert");
+            }
             let error = conversion_error(column, from, |one| {
                 ltz::convert(one, to, zone, false).is_ok()
             });
@@ -323,19 +377,14 @@ impl Target {
                 return Err(self.failed(column, error));
             }
         }
-        Ok(cast)
+        cut(column.ty, &cast)
     }
 
     /// `100072` when a NOT NULL column holds a NULL in `columns`.
     pub(crate) fn check_not_null(&self, columns: &[ArrayRef]) -> SfResult<()> {
         for (spec, values) in self.columns.iter().zip(columns) {
             if !spec.nullable && values.null_count() > 0 {
-                let error = SfError::new(
-                    "100072",
-                    "22000",
-                    "NULL result in a non-nullable column".to_string(),
-                );
-                return Err(self.failed(spec, error));
+                return Err(self.failed(spec, null_error()));
             }
         }
         Ok(())
@@ -353,6 +402,96 @@ impl Target {
             .collect();
         format!("[{}]", values.join(", "))
     }
+}
+
+/// A value that a column doesn't take.
+#[derive(Debug, Clone)]
+pub struct Refused {
+    /// The value's row.
+    pub row: usize,
+    /// Why, as Snowflake's `COPY` says it.
+    pub error: SfError,
+}
+
+/// The texts among `values` that the column `column` can't store, with the
+/// error that writing each of them gives: what a `COPY` that goes on after an
+/// error leaves out. A semi-structured column isn't checked but for NULL.
+///
+/// # Errors
+/// An unknown `time_zone`.
+pub fn refused(
+    column: &ColumnSpec,
+    values: &[Option<String>],
+    time_zone: &str,
+) -> SfResult<Vec<Refused>> {
+    let zone = ltz::zone(time_zone).map_err(|e| crate::engine_error(&e))?;
+    let schema = crate::file_schema(std::slice::from_ref(column))?;
+    let to = schema.field(0).data_type();
+    let target = Target::from(vec![column.clone()]);
+    let mut found: Vec<Refused> = Vec::new();
+    if variant::Kind::of_sf(column.ty).is_none() {
+        let texts: ArrayRef = Arc::new(StringArray::from_iter(values));
+        let text = Field::new("text", DataType::Utf8, true);
+        // Halves of what fails, down to single values: most rows are good.
+        let mut parts = vec![(0, values.len())];
+        while let Some((start, len)) = parts.pop() {
+            if len == 0 {
+                continue;
+            }
+            let part = texts.slice(start, len);
+            if len > 1 {
+                let whole = target.convert(0, to, (&text, &part), false, zone, false);
+                if whole.is_err() {
+                    let half = len / 2;
+                    parts.push((start + half, len - half));
+                    parts.push((start, half));
+                }
+            } else if let Err(error) = target.stored(0, to, (&text, &part), false, zone) {
+                found.push(Refused {
+                    row: start,
+                    error: in_copy(column, values[start].as_deref(), error),
+                });
+            }
+        }
+    }
+    if !column.nullable {
+        found.extend(
+            (0..values.len())
+                .filter(|&row| values[row].is_none())
+                .map(|row| Refused {
+                    row,
+                    error: null_error(),
+                }),
+        );
+    }
+    Ok(found)
+}
+
+/// The error of writing `value` in the words of a `COPY`, which names the
+/// place itself.
+fn in_copy(column: &ColumnSpec, value: Option<&str>, mut error: SfError) -> SfError {
+    if let (SfType::Varchar { length }, "100078") = (column.ty, error.code.as_str()) {
+        return SfError::new(
+            "100074",
+            "54000",
+            format!(
+                "User character length limit ({length}) exceeded by string '{}'",
+                value.unwrap_or_default()
+            ),
+        );
+    }
+    if let Some((_, reason)) = error.message.split_once(" with error: ") {
+        error.message = reason.to_string();
+    }
+    error
+}
+
+fn null_error() -> SfError {
+    SfError::new(
+        "100072",
+        "22000",
+        "NULL result in a non-nullable column".to_string(),
+    )
 }
 
 /// One stored value, for [`Target::row_values`].

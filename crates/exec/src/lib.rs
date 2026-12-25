@@ -72,6 +72,7 @@ mod time_scale;
 mod timestamp_scale;
 mod timestamp_tz;
 mod unions;
+mod unique_keys;
 pub mod unload;
 pub mod variant;
 mod week;
@@ -111,7 +112,7 @@ use snowmock_core::{SfError, SfResult, SfType, Timestamp, Value};
 use snowmock_storage::{PartitionInfo, PartitionStore};
 use tokio::runtime::Handle;
 
-pub use assign::Target;
+pub use assign::{Refused, Target, refused};
 pub use held::{HeldColumn, HeldTable};
 pub use merge::{Merge, MergeAction, Merged};
 pub use sequence::Sequences;
@@ -639,7 +640,7 @@ fn optimizer_rules(time_zone: &str) -> Vec<Arc<dyn OptimizerRule + Send + Sync>>
         correlated::optimizer_rules(),
     )));
     // Last, since `guard` replaces `push_down_filter` and would drop this one's wrapper.
-    let mut rules = grand_totals::optimizer_rules(rules);
+    let mut rules = unique_keys::optimizer_rules(grand_totals::optimizer_rules(rules));
     // Before the engine takes a `BETWEEN` apart.
     rules.insert(0, Arc::new(lazy::KeepBetween));
     // Each time before the engine computes constants, or `long` does.
@@ -718,6 +719,8 @@ fn context(
     ctx.register_expr_planner(Arc::new(iff::Planner::new()))
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
     ctx.register_expr_planner(Arc::new(branches::Planner::new()))
+        .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
+    ctx.register_relation_planner(Arc::new(unique_keys::Planner))
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
     register_aggregates(&mut ctx)?;
     for f in now::functions(&time.time_zone)
@@ -905,6 +908,7 @@ async fn plan(
     state.execution_props_mut().query_execution_start_time = start;
     let plan = variant::rewrite(plan, time_zone)
         .and_then(shift::rewrite)
+        .and_then(format_funcs::from_numbers)
         .and_then(format_funcs::with_scales)
         .and_then(literal::with_lengths)
         .and_then(text_lengths::with_lengths)
@@ -3841,21 +3845,17 @@ mod tests {
         }
     }
 
-    /// Snowflake rejects `TRY_CAST` of a number (recorded 2026-12-23), so it
-    /// does what it did up to v0.13.1: the number counts nanoseconds, and one
-    /// too large is NULL.
+    /// Recorded on Snowflake 2026-12-25 (#301).
     #[test]
-    fn try_cast_of_a_number_to_a_timestamp_counts_nanoseconds() {
+    fn a_number_has_no_try_cast_to_a_timestamp() {
         let engine = Engine::new(PartitionStore::in_memory());
-        let huge = "cast('99999999999999999999' as decimal(38,0))";
-        for (x, epoch) in [("cast(5 as decimal(5,0))", "0"), ("5", "0"), (huge, "NULL")] {
+        for x in ["cast(5 as decimal(5,0))", "5", "cast(5 as double)"] {
             for cast in [
                 format!("try_cast({x} as timestamp)"),
                 format!("snowmock_timestamp_scale(snowmock_try_to_ltz({x}), 9, true)"),
             ] {
-                let expr = format!("extract(epoch_second from {cast})");
-                let got = typed(&engine, "", &[&expr]);
-                assert_eq!(got[0].1, epoch, "{expr}");
+                let error = engine.query(&format!("select {cast}"), vec![], T0);
+                assert_eq!(error.unwrap_err().code, "001065", "{cast}");
             }
         }
     }
