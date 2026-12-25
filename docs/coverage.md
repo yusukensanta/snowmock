@@ -187,11 +187,11 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`ALTER VIEW`](https://docs.snowflake.com/en/sql-reference/sql/alter-view) | Stored only |
 | [`ALTER WAREHOUSE`](https://docs.snowflake.com/en/sql-reference/sql/alter-warehouse) | Emulated |
 | [`ALTER ZEROCOPY CONNECTOR`](https://docs.snowflake.com/en/sql-reference/sql/alter-zerocopy-connector) | Stored only |
-| [`BEGIN`](https://docs.snowflake.com/en/sql-reference/sql/begin) | Not supported |
+| [`BEGIN`](https://docs.snowflake.com/en/sql-reference/sql/begin) | Emulated |
 | [`CALL`](https://docs.snowflake.com/en/sql-reference/sql/call) | Not supported |
 | [`CALL (with anonymous procedure)`](https://docs.snowflake.com/en/sql-reference/sql/call-with) | Not supported |
 | [`COMMENT`](https://docs.snowflake.com/en/sql-reference/sql/comment) | Not supported |
-| [`COMMIT`](https://docs.snowflake.com/en/sql-reference/sql/commit) | Stored only |
+| [`COMMIT`](https://docs.snowflake.com/en/sql-reference/sql/commit) | Emulated |
 | [`COPY FILES`](https://docs.snowflake.com/en/sql-reference/sql/copy-files) | Not supported |
 | [`COPY INTO <location>`](https://docs.snowflake.com/en/sql-reference/sql/copy-into-location) | Not supported |
 | [`COPY INTO <table>`](https://docs.snowflake.com/en/sql-reference/sql/copy-into-table) | Emulated |
@@ -595,7 +595,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`REVOKE DATABASE ROLE ... FROM SHARE`](https://docs.snowflake.com/en/sql-reference/sql/revoke-database-role-share) | Not supported |
 | [`REVOKE ROLE`](https://docs.snowflake.com/en/sql-reference/sql/revoke-role) | Not supported |
 | [`REVOKE SERVICE ROLE`](https://docs.snowflake.com/en/sql-reference/sql/revoke-service-role) | Not supported |
-| [`ROLLBACK`](https://docs.snowflake.com/en/sql-reference/sql/rollback) | Stored only |
+| [`ROLLBACK`](https://docs.snowflake.com/en/sql-reference/sql/rollback) | Emulated |
 | [`SELECT`](https://docs.snowflake.com/en/sql-reference/sql/select) | Emulated |
 | [`SET`](https://docs.snowflake.com/en/sql-reference/sql/set) | Emulated |
 | [`SHOW <objects>`](https://docs.snowflake.com/en/sql-reference/sql/show) | Not supported |
