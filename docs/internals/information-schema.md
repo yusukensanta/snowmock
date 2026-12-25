@@ -78,6 +78,7 @@ Recorded on a real account on 2026-12-25, with the statements of `scripts/record
 
 Not verified against Snowflake:
 
+- [ ] `GRANT OWNERSHIP ON TABLE t …`, then `LAST_ALTERED`, `LAST_DDL` and `LAST_DDL_BY`. snowmock: as before; only `TABLE_OWNER` changes. The same for views and sequences.
 - [ ] `USE SCHEMA INFORMATION_SCHEMA`, then `SELECT COUNT(*) FROM TABLES` and `SELECT CURRENT_SCHEMA()`. snowmock: works, `INFORMATION_SCHEMA`.
 - [ ] `DROP SCHEMA INFORMATION_SCHEMA`. snowmock: `002003`.
 - [ ] What a driver (not the SQL API) is told about the columns. snowmock: the same types.
