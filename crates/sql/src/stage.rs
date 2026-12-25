@@ -231,11 +231,12 @@ impl<'a> Scanner<'a> {
     }
 
     /// A single-quoted string constant at the cursor, with Snowflake's escape
-    /// sequences. An escape that Snowflake's list doesn't have is refused.
+    /// sequences.
     fn string(&mut self) -> SfResult<String> {
         if self.stored {
             return self.stored_string();
         }
+        let start = self.pos;
         self.bump();
         let mut out = String::new();
         loop {
@@ -249,25 +250,75 @@ impl<'a> Scanner<'a> {
                         return Ok(out);
                     }
                 }
-                Some('\\') => out.push(match self.bump() {
-                    Some('n') => '\n',
-                    Some('t') => '\t',
-                    Some('r') => '\r',
-                    Some('0') => '\0',
-                    Some('b') => '\u{8}',
-                    Some('f') => '\u{c}',
-                    Some(c @ ('\\' | '\'' | '"')) => c,
-                    Some(c) => {
-                        return Err(SfError::not_supported(format!(
-                            "the escape sequence '\\{c}' in a string constant of this statement; \
-                             write the string between $$ and $$, or '[{c}]' in a pattern"
-                        )));
-                    }
-                    None => return Err(syntax("unterminated string constant")),
-                }),
+                Some('\\') => out.push(self.escape(start)?),
                 Some(c) => out.push(c),
             }
         }
+    }
+
+    /// The character that the escape sequence after a backslash stands for, in
+    /// a string constant that starts at `start`. As recorded on Snowflake.
+    fn escape(&mut self, start: usize) -> SfResult<char> {
+        let c = self
+            .bump()
+            .ok_or_else(|| syntax("unterminated string constant"))?;
+        Ok(match c {
+            'n' => '\n',
+            't' => '\t',
+            'r' => '\r',
+            'b' => '\u{8}',
+            'f' => '\u{c}',
+            'x' => self.hex_escape('x', 2, start)?,
+            'u' => self.hex_escape('u', 4, start)?,
+            '0'..='7' => {
+                // Up to three octal digits, as far as they make one byte.
+                let mut value = c.to_digit(8).unwrap_or_default();
+                for _ in 0..2 {
+                    let next = self.peek_char().and_then(|d| d.to_digit(8));
+                    let Some(next) = next.map(|d| value * 8 + d).filter(|v| *v <= 0xff) else {
+                        break;
+                    };
+                    value = next;
+                    self.bump();
+                }
+                char::from_u32(value).unwrap_or_default()
+            }
+            // Before any other character the backslash is dropped.
+            other => other,
+        })
+    }
+
+    /// The character of `\xhh` or `\uhhhh`, after the letter.
+    fn hex_escape(&mut self, letter: char, digits: usize, start: usize) -> SfResult<char> {
+        let found: String = self
+            .rest()
+            .chars()
+            .take(digits)
+            .take_while(char::is_ascii_hexdigit)
+            .collect();
+        let value = u32::from_str_radix(&found, 16)
+            .ok()
+            .and_then(char::from_u32);
+        if let (true, Some(value)) = (found.len() == digits, value) {
+            self.pos += digits;
+            return Ok(value);
+        }
+        let (code, kind) = if letter == 'x' {
+            ("001830", "hex")
+        } else {
+            ("001831", "unicode")
+        };
+        let before = &self.text[..start];
+        let line = before.matches('\n').count() + 1;
+        let position = before.chars().rev().take_while(|c| *c != '\n').count();
+        Err(SfError::new(
+            code,
+            "42601",
+            format!(
+                "SQL compilation error: error line {line} at position {position}\nInvalid {kind} \
+                 escape sequence '\\{letter}{found}'; should be exactly {digits} digits."
+            ),
+        ))
     }
 
     /// A string constant of stored text at the cursor. Nothing in it is an
@@ -1032,6 +1083,33 @@ mod tests {
     }
 
     #[test]
+    fn escape_sequences_in_string_constants() {
+        let pattern = |constant: &str| match compile(&format!("LIST @s PATTERN = {constant}")) {
+            Some(Ok(Compiled::List(list))) => list.options[0].1.clone(),
+            other => panic!("{constant}: {other:?}"),
+        };
+        // Recorded on Snowflake 10.44 on 2026-12-25.
+        for (constant, value) in [
+            (r"'\x41\u3042\101'", "A\u{3042}A"),
+            (r"'\001\0\12'", "\u{1}\0\n"),
+            (r"'\8\1010\400'", "8A0 0"),
+            (r"'\b\f\a\v'", "\u{8}\u{c}av"),
+            (r"'\n\t\r\\\'\q'", "\n\t\r\\'q"),
+        ] {
+            assert_eq!(pattern(constant), text(value), "{constant}");
+        }
+        let bad = error(r"LIST @s PATTERN = '\x4'");
+        assert_eq!(bad.code, "001830");
+        assert!(
+            bad.message
+                .ends_with(r"Invalid hex escape sequence '\x4'; should be exactly 2 digits."),
+            "{}",
+            bad.message
+        );
+        assert_eq!(error(r"LIST @s PATTERN = '\u30'").code, "001831");
+    }
+
+    #[test]
     fn get_and_remove() {
         assert_eq!(
             compiled("GET @s/dir/ file:///tmp/out PARALLEL = 2 PATTERN = '.*[.]gz'"),
@@ -1093,8 +1171,14 @@ mod tests {
                 options: vec![("PATTERN".into(), text(".*\\.csv"))],
             })
         );
-        // `\.` is not one of Snowflake's escape sequences.
-        assert_eq!(error("LIST @s PATTERN = '.*\\.csv'").code, "SNOWMOCK-0001");
+        // `\\.` is not one of Snowflake's escape sequences: the backslash goes.
+        assert_eq!(
+            compiled("LIST @s PATTERN = '.*\\.csv'"),
+            Compiled::List(List {
+                location: named(&["S"], ""),
+                options: vec![("PATTERN".into(), text(".*.csv"))],
+            })
+        );
     }
 
     #[test]
