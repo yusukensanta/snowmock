@@ -16,10 +16,11 @@ use snowmock_exec::{
     ColumnSpec, Inserted, Planning, ResultColumn, ScanStats, StatementTime, TableInput, Target,
     stack_for,
 };
-use snowmock_sql::{BindLiteral, ObjName, SqlQuery, VariableRef, is_large};
+use snowmock_sql::{BindLiteral, ObjName, SqlQuery, VariableRef};
 use snowmock_storage::PartitionInfo;
 
 use crate::catalog_exec::{CatalogExec, Output};
+use crate::info_schema::no_privileges;
 use crate::{Bind, Column};
 
 mod merge;
@@ -76,7 +77,13 @@ fn spec(t: &Table) -> Vec<ColumnSpec> {
             name: c.name.clone(),
             ty: c.ty,
             nullable: c.nullable,
-            fill: c.default.clone(),
+            // A sequence has no value for rows from before the column. There are
+            // such rows only when a statement that ran at the same time as the
+            // ALTER TABLE added them: they have NULL.
+            fill: c
+                .default
+                .clone()
+                .filter(|d| snowmock_catalog::sequence::default_sequence(d).is_none()),
         })
         .collect()
 }
@@ -116,6 +123,12 @@ impl CatalogExec<'_> {
     /// Loads a table and its current partitions for the engine.
     fn table_input(&self, name: &ObjName, action: &str) -> SfResult<(Table, TableInput)> {
         let (d, s, t) = self.resolve_table(name, action)?;
+        // A statement that writes: `prepare` finds the views that a query reads.
+        if self.is_information_schema(&d, &s)?
+            && snowmock_catalog::information_schema::view(&t).is_some()
+        {
+            return Err(no_privileges("view", &t));
+        }
         let read = || {
             self.store.table(&d, &s, &t)?.ok_or_else(|| {
                 SfError::new(
@@ -182,7 +195,7 @@ impl CatalogExec<'_> {
         action: &str,
         target: Option<&TableInput>,
     ) -> SfResult<(String, Vec<TableInput>)> {
-        let sequenced = self.with_sequences(query);
+        let sequenced = self.with_sequences(query, target);
         let query = sequenced.as_ref().unwrap_or(query);
         let mut names: Vec<(ObjName, [String; 3])> = Vec::new();
         let mut inputs: Vec<TableInput> = Vec::new();
@@ -355,7 +368,7 @@ impl CatalogExec<'_> {
 
     /// Waits for a turn if the statement has none. For one whose text didn't tell that it is
     /// large, for example because it reads a long DEFAULT.
-    fn take_turn(&self) {
+    pub(crate) fn take_turn(&self) {
         let turn = self.turn.take().unwrap_or_else(|| self.large.enter());
         self.turn.set(Some(turn));
     }
@@ -512,7 +525,7 @@ impl CatalogExec<'_> {
         let bound = self.bound_rows(&source)?;
         drop(source);
         // Here, and not only in `prepare`: a VALUES list is written out again below.
-        let bound = self.with_sequences(&bound).unwrap_or(bound);
+        let bound = self.with_sequences(&bound, None).unwrap_or(bound);
         // Only a source that reads a table can have to be read again.
         let again = (overwrite && !bound.tables().is_empty()).then(|| bound.clone());
         let mut next = Some(bound);
@@ -539,6 +552,9 @@ impl CatalogExec<'_> {
     ) -> SfResult<Option<Output>> {
         let (target, input) = self.insert_target(table)?;
         let mut positions = column_positions(&target, columns)?;
+        let bound = self
+            .with_defaults(&bound, &target, &positions)?
+            .unwrap_or(bound);
         let (mut sql, tables) = self.prepare(&bound, "INSERT", Some(&input))?;
         // The version that the source reads, if it reads the table.
         let read = (overwrite && tables.iter().any(|t| t.name == input.name))
@@ -568,16 +584,7 @@ impl CatalogExec<'_> {
             .enumerate()
             .filter(|(i, _)| !positions.contains(i))
             .filter(|(_, c)| c.default.is_some() || c.identity.is_some())
-            .map(|(i, c)| {
-                let Some(d) = c.default.as_deref() else {
-                    // An AUTOINCREMENT / IDENTITY column: its own sequence.
-                    return Ok((i, crate::sequences::identity_expr(&target, &c.name)));
-                };
-                if is_large(d) {
-                    self.take_turn();
-                }
-                Ok((i, self.column_default(&target, c.ty, d)?))
-            })
+            .map(|(i, c)| Ok((i, self.value_without_one(&target, c)?)))
             .collect::<SfResult<_>>()?;
         if !defaults.is_empty() {
             let extra: Vec<String> = defaults
@@ -616,6 +623,7 @@ impl CatalogExec<'_> {
         if !written {
             return Ok(None);
         }
+        self.store.touch_table((d, s, t), self.now)?;
         Ok(Some(Output {
             columns: vec![rows_inserted_column()],
             rows: vec![vec![Value::Number {
@@ -723,6 +731,7 @@ impl CatalogExec<'_> {
         self.store
             .replace_partitions((&d, &s, &t), None, Vec::new())?;
         self.store.clear_loads((&d, &s, &t))?;
+        self.store.touch_table((&d, &s, &t), self.now)?;
         Ok(Output::status(crate::catalog_exec::SUCCESS))
     }
 }

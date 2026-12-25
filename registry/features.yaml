@@ -2325,7 +2325,7 @@
 - { id: 'sql.show_versions_in_model', kind: command, name: 'SHOW VERSIONS IN MODEL', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-versions-in-model', level: L0, crate: null }
 - { id: 'sql.show_versions_in_openflow_connector', kind: command, name: 'SHOW VERSIONS IN OPENFLOW CONNECTOR', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-versions-in-openflow-connector', level: L0, crate: null }
 - { id: 'sql.show_versions_in_organization_profile', kind: command, name: 'SHOW VERSIONS IN ORGANIZATION PROFILE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-versions-in-organization-profile', level: L0, crate: null }
-- { id: 'sql.show_views', kind: command, name: 'SHOW VIEWS', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-views', level: L1, crate: snowmock-catalog }
+- { id: 'sql.show_views', kind: command, name: 'SHOW VIEWS', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-views', level: L2, crate: snowmock-catalog, internals_note: docs/internals/information-schema.md }
 - { id: 'sql.show_warehouses', kind: command, name: 'SHOW WAREHOUSES', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-warehouses', level: L2, crate: snowmock-catalog, internals_note: docs/internals/warehouses-roles-users.md }
 - { id: 'sql.show_workspaces', kind: command, name: 'SHOW WORKSPACES', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-workspaces', level: L0, crate: null }
 - { id: 'sql.show_zerocopy_connectors', kind: command, name: 'SHOW ZEROCOPY CONNECTORS', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-zerocopy-connectors', level: L1, crate: snowmock-catalog }

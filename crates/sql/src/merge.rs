@@ -49,6 +49,7 @@ use sqlparser::ast::{
     visit_expressions_mut,
 };
 
+use crate::default_value::is_default;
 use crate::dml_errors::{self, Tokens};
 use crate::names::{ObjName, canon, obj_name};
 use crate::placeholder::Positions;
@@ -440,6 +441,8 @@ fn subquery_reads(on: &Expr, using: &Ident) -> bool {
 
 /// Writes `db.schema.t.a` as `t.a`, for the tables whose name in the
 /// statement is their only one: in the source query they have an alias.
+/// `db.schema.t.NEXTVAL` stays, as it can be the sequence of that name; see
+/// [`SqlQuery::short_names`].
 struct Shorten(Vec<(ObjectName, Ident)>, usize);
 
 impl VisitorMut for Shorten {
@@ -459,6 +462,7 @@ impl VisitorMut for Shorten {
             && let Expr::CompoundIdentifier(parts) = expr
             && parts.len() > 2
             && let Some(column) = parts.last()
+            && canon(column) != "NEXTVAL"
             && let Some((_, alias)) = self.0.iter().find(|(name, _)| {
                 name.0.len() + 1 == parts.len()
                     && name
@@ -540,21 +544,8 @@ fn set(
 
 /// Whether a value is a string constant or a bind variable.
 fn is_constant(expr: &Expr) -> bool {
-    crate::query::is_string(expr)
+    crate::query::constant_text(expr).is_some()
         || matches!(expr, Expr::Value(v) if matches!(v.value, AstValue::Placeholder(_)))
-}
-
-/// Whether a value is the keyword `DEFAULT`, also in brackets.
-fn is_default(expr: &Expr) -> bool {
-    match expr {
-        Expr::Nested(inner) => is_default(inner),
-        Expr::Identifier(Ident {
-            value,
-            quote_style: None,
-            ..
-        }) => value.eq_ignore_ascii_case("DEFAULT"),
-        _ => false,
-    }
 }
 
 /// `INSERT [(a, …)] VALUES (…)` of a `WHEN NOT MATCHED` clause.
@@ -1124,7 +1115,7 @@ impl Parts {
             table: name,
             clauses: clauses.into_iter().map(|c| c.action).collect(),
             condition_sequences,
-            source: SqlQuery::new(query, sql),
+            source: SqlQuery::new(query, sql).with_short_names(&shorten.0),
             constants,
             by_name,
         })))

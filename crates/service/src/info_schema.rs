@@ -7,7 +7,7 @@
 //! From there on a view is filtered, joined and sorted like any table.
 
 use snowmock_catalog::information_schema::{self, SCHEMA};
-use snowmock_catalog::{CreateMode, already_exists};
+use snowmock_catalog::{CreateMode, already_exists, model::does_not_exist};
 use snowmock_core::{SfError, SfResult};
 use snowmock_exec::{ColumnSpec, TableInput};
 use snowmock_sql::ObjName;
@@ -23,11 +23,23 @@ fn missing(name: &ObjName) -> SfError {
     )
 }
 
+/// `003001`: nobody may write to a view of the schema or create anything in
+/// it (recorded 2026-12-25).
+pub(crate) fn no_privileges(kind: &str, name: &str) -> SfError {
+    SfError::new(
+        "003001",
+        "42501",
+        format!(
+            "SQL access control error:\nInsufficient privileges to operate on {kind} '{name}'."
+        ),
+    )
+}
+
 /// `CREATE SCHEMA INFORMATION_SCHEMA`: every database has the schema already,
 /// and it can't be replaced.
-pub(crate) fn create_refused(mode: CreateMode) -> SfResult<Output> {
+pub(crate) fn create_refused(database: &str, mode: CreateMode) -> SfResult<Output> {
     match mode {
-        CreateMode::Fail => Err(already_exists(SCHEMA)),
+        CreateMode::Fail => Err(already_exists(&format!("{database}.{SCHEMA}"))),
         CreateMode::IfNotExists => Ok(Output::status(format!(
             "{SCHEMA} already exists, statement succeeded."
         ))),
@@ -41,6 +53,21 @@ impl CatalogExec<'_> {
     /// Whether `schema` of `database` is its `INFORMATION_SCHEMA`.
     pub(crate) fn is_information_schema(&self, database: &str, schema: &str) -> SfResult<bool> {
         Ok(schema == SCHEMA && self.store.database(database)?.is_some())
+    }
+
+    /// The view of `INFORMATION_SCHEMA` that `name` is, if it is one of those
+    /// that snowmock answers.
+    pub(crate) fn own_view(
+        &self,
+        name: &ObjName,
+        action: &str,
+    ) -> SfResult<Option<&'static information_schema::View>> {
+        let (database, schema, view) = self.resolve_table(name, action)?;
+        Ok(if self.is_information_schema(&database, &schema)? {
+            information_schema::view(&view)
+        } else {
+            None
+        })
     }
 
     /// The table a query reads for `name`, if `name` is in an
@@ -61,7 +88,8 @@ impl CatalogExec<'_> {
             return Ok(None);
         }
         if self.store.database(&database)?.is_none() {
-            return Err(missing(name));
+            // Not the code of a table that is missing (recorded 2026-12-25).
+            return Err(does_not_exist("Database", &database));
         }
         let Some(definition) = information_schema::view(&view) else {
             return Err(if information_schema::is_planned(&view) {
@@ -78,7 +106,7 @@ impl CatalogExec<'_> {
                 id: 0,
                 name: c.name.to_string(),
                 ty: c.ty,
-                nullable: true,
+                nullable: c.nullable,
                 fill: None,
             })
             .collect();
@@ -162,7 +190,7 @@ mod tests {
             out.rows,
             vec![
                 vec![t("RAW"), t("STAGING"), t("BASE TABLE"), t("YES"), n(0)],
-                vec![t("RAW"), t("RECENT"), t("VIEW"), t("NO"), Value::Null],
+                vec![t("RAW"), t("RECENT"), t("VIEW"), Value::Null, Value::Null],
                 vec![t("RAW"), t("ORDERS"), t("BASE TABLE"), t("NO"), n(3)],
             ]
         );
@@ -177,14 +205,19 @@ mod tests {
                 "ROW_COUNT"
             ]
         );
-        assert_eq!(out.columns[0].ty, SfType::TEXT);
+        assert_eq!(
+            out.columns[0].ty,
+            SfType::Varchar {
+                length: 134_217_728
+            }
+        );
         assert_eq!(out.columns[4].ty, SfType::INTEGER);
 
         // Two names: the current database's.
         let out = run(
             &svc,
             &token,
-            "select table_name from information_schema.tables",
+            "select table_name from information_schema.tables where table_schema = 'PUBLIC'",
         );
         assert_eq!(out.rows, vec![vec![t("ELSEWHERE")]]);
 
@@ -213,11 +246,21 @@ mod tests {
         assert_eq!(out.rows, vec![vec![n(9)]]);
 
         // Every column, in Snowflake's order.
-        let out = run(&svc, &token, "select * from shop.information_schema.views");
+        let out = run(
+            &svc,
+            &token,
+            "select * from shop.information_schema.views where table_schema = 'RAW'",
+        );
         assert_eq!(out.columns.len(), 14);
         assert_eq!(out.columns[4].name, "VIEW_DEFINITION");
-        assert_eq!(out.columns[9].ty, SfType::TimestampLtz { scale: 9 });
+        assert_eq!(out.columns[8].ty, SfType::Varchar { length: 3 });
+        assert!(!out.columns[8].nullable && out.columns[4].nullable);
+        assert_eq!(out.columns[9].ty, SfType::TimestampLtz { scale: 3 });
         assert_eq!(out.rows.len(), 1);
+        assert_eq!(
+            out.rows[0][4],
+            t("create view recent as select id from orders")
+        );
         assert_eq!(out.rows[0][..3], [t("SHOP"), t("RAW"), t("RECENT")]);
         assert_eq!(
             out.rows[0][9],
@@ -280,13 +323,41 @@ mod tests {
              where name not in (select table_name from tables)",
         );
         assert_eq!(out.rows, vec![vec![n(1)]]);
-        // SHOW and DESCRIBE don't know the schema.
-        for sql in [
+        // SHOW and DESCRIBE know the schema and its views.
+        let tables = run(
+            &svc,
+            &token,
             "show tables in schema shop.information_schema",
-            "show views in schema shop.information_schema",
-            "describe view shop.information_schema.tables",
+        );
+        assert_eq!(tables.rows, Vec::<Vec<Value>>::new());
+        let shown = "show views like 'TABLES' in schema shop.information_schema";
+        let shown = run(&svc, &token, shown);
+        assert_eq!(shown.rows.len(), 1);
+        assert_eq!(
+            shown.rows[0][..5],
+            [
+                Value::TimestampLtz(0),
+                t("TABLES"),
+                t(""),
+                t("SHOP"),
+                t("INFORMATION_SCHEMA")
+            ]
+        );
+        for sql in [
+            "describe view shop.information_schema.schemata",
+            "describe table schemata",
         ] {
-            assert_eq!(failure(&svc, &token, sql).0, "002003", "{sql}");
+            let described = run(&svc, &token, sql);
+            assert_eq!(described.rows.len(), 15);
+            assert_eq!(
+                described.rows[0][..4],
+                [
+                    t("CATALOG_NAME"),
+                    t("VARCHAR(16777216)"),
+                    t("COLUMN"),
+                    t("N")
+                ]
+            );
         }
         // Describing plans the query over the view's columns and reads nothing.
         let described = svc
@@ -296,7 +367,7 @@ mod tests {
                 &std::collections::BTreeMap::new(),
             )
             .unwrap();
-        assert_eq!(described.columns[0].ty, SfType::TimestampLtz { scale: 9 });
+        assert_eq!(described.columns[0].ty, SfType::TimestampLtz { scale: 3 });
         assert_eq!(described.rows.len(), 0);
     }
 
@@ -308,7 +379,8 @@ mod tests {
             "create sequence ids start 5 increment 2 comment = 'order ids'",
             "select ids.nextval",
             "create stage landing",
-            "create file format pipes type = csv field_delimiter = '|' skip_header = 1",
+            "create file format pipes type = csv field_delimiter = '|' skip_header = 1 \
+             null_if = ('a', 'it''s')",
             "create function add_one(x number) returns number as 'x + 1'",
         ] {
             run(&svc, &token, sql);
@@ -325,7 +397,7 @@ mod tests {
                 t("RAW"),
                 t("IDS"),
                 t("5"),
-                t("7"),
+                t("205"),
                 t("2"),
                 t("NO"),
                 t("order ids")
@@ -343,10 +415,19 @@ mod tests {
         let out = run(
             &svc,
             &token,
-            "select file_format_name, file_format_type, field_delimiter, skip_header \
+            "select file_format_name, file_format_type, field_delimiter, skip_header, null_if \
              from information_schema.file_formats",
         );
-        assert_eq!(out.rows, vec![vec![t("PIPES"), t("CSV"), t("|"), n(1)]]);
+        assert_eq!(
+            out.rows,
+            vec![vec![
+                t("PIPES"),
+                t("CSV"),
+                t("|"),
+                n(1),
+                t(r#"["a","it's"]"#)
+            ]]
+        );
         let out = run(
             &svc,
             &token,
@@ -355,16 +436,10 @@ mod tests {
         );
         assert_eq!(
             out.rows,
-            vec![vec![t("ADD_ONE"), t("(NUMBER)"), t("NO"), Value::Null]]
+            vec![vec![t("ADD_ONE"), t("(X NUMBER)"), t("NO"), Value::Null]]
         );
         assert_eq!(out.columns[2].ty, SfType::Varchar { length: 3 });
-        assert_eq!(
-            out.columns[3].ty,
-            SfType::Number {
-                precision: 9,
-                scale: 0
-            }
-        );
+        assert_eq!(out.columns[3].ty, SfType::INTEGER);
         // DATABASES is the account's, whichever database is asked.
         let out = run(
             &svc,
@@ -398,13 +473,32 @@ mod tests {
             "select * from nowhere.information_schema.tables",
         );
         assert_eq!(code, "002003");
-        // The views are read-only, and the schema takes no objects.
+        // The views are read-only, and the schema takes no objects (recorded
+        // 2026-12-25).
+        for (sql, refused) in [
+            (
+                "insert into information_schema.tables (table_name) values ('X')",
+                "view 'TABLES'",
+            ),
+            ("delete from information_schema.tables", "view 'TABLES'"),
+            (
+                "update information_schema.tables set table_name = 'X'",
+                "view 'TABLES'",
+            ),
+            (
+                "create table information_schema.mine (a int)",
+                "schema 'INFORMATION_SCHEMA'",
+            ),
+            (
+                "create view information_schema.mine as select 1",
+                "schema 'INFORMATION_SCHEMA'",
+            ),
+        ] {
+            let (code, message) = failure(&svc, &token, sql);
+            assert_eq!(code, "003001", "{sql}");
+            assert!(message.contains(refused), "{sql}: {message}");
+        }
         for sql in [
-            "insert into information_schema.tables (table_name) values ('X')",
-            "delete from information_schema.tables",
-            "update information_schema.tables set table_name = 'X'",
-            "create table information_schema.mine (a int)",
-            "create view information_schema.mine as select 1",
             "create or replace schema information_schema",
             "drop schema information_schema",
             "use schema nowhere.information_schema",
@@ -429,8 +523,82 @@ mod tests {
         let out = run(
             &svc,
             &token,
-            "select count(*) from information_schema.tables",
+            "select count(*) from information_schema.tables where table_schema = 'PUBLIC'",
         );
         assert_eq!(out.rows, vec![vec![n(1)]]);
+    }
+
+    #[test]
+    fn the_times_of_the_last_change_are_kept() {
+        let clock = Arc::new(VirtualClock::starting_at(Timestamp::from_micros(0)));
+        let svc = Service::new(clock.clone());
+        let credentials = Credentials {
+            account: None,
+            user: Some("alice".into()),
+        };
+        let token = svc
+            .login(&credentials, &RequestedContext::default())
+            .unwrap()
+            .session_token;
+        run(&svc, &token, "create database shop");
+        run(&svc, &token, "create table t (a int)");
+        run(&svc, &token, "create view v as select a from t");
+        // The seconds of CREATED, LAST_ALTERED and LAST_DDL.
+        let times = |name: &str| {
+            let sql = format!(
+                "select date_part(epoch_second, created), date_part(epoch_second, last_altered), \
+                 date_part(epoch_second, last_ddl), last_ddl_by \
+                 from information_schema.tables where table_name = '{name}'"
+            );
+            run(&svc, &token, &sql).rows.remove(0)
+        };
+        let by = t("ALICE");
+        assert_eq!(times("T"), [n(0), n(0), n(0), by.clone()]);
+        // Recorded on 2026-12-25: each of these moves LAST_ALTERED, a DELETE
+        // that finds nothing too, and only the DDL moves LAST_DDL.
+        let mut ddl = 0;
+        for (second, sql) in (1..).zip([
+            "insert into t values (1)",
+            "delete from t where a = 5",
+            "alter table t add column b int",
+            "update t set b = 1",
+            "merge into t using (select 1 k) s on t.a = s.k when matched then update set b = 2",
+            "insert overwrite into t values (1, 1)",
+            "truncate table t",
+        ]) {
+            clock.advance_micros(1_000_000);
+            run(&svc, &token, sql);
+            if sql.starts_with("alter") {
+                ddl = second;
+            }
+            assert_eq!(times("T"), [n(0), n(second), n(ddl), by.clone()], "{sql}");
+        }
+        // Reading changes nothing.
+        clock.advance_micros(1_000_000);
+        run(&svc, &token, "select * from t");
+        assert_eq!(times("T")[1], n(7));
+
+        let secure = |name: &str| {
+            let sql = format!(
+                "select is_secure from information_schema.views where table_name = '{name}'"
+            );
+            run(&svc, &token, &sql).rows[0][0].clone()
+        };
+        assert_eq!(secure("V"), t("NO"));
+        run(&svc, &token, "alter view v set secure");
+        assert_eq!(secure("V"), t("YES"));
+        assert_eq!(times("V"), [n(0), n(8), n(8), by]);
+        let shown = run(&svc, &token, "show views like 'v' in schema public");
+        assert_eq!(shown.rows[0][8], t("true"));
+        run(&svc, &token, "alter view v unset secure");
+        assert_eq!(secure("V"), t("NO"));
+        run(&svc, &token, "create function f(x int) returns int as 'x'");
+        run(&svc, &token, "alter function f(int) set secure");
+        let out = run(
+            &svc,
+            &token,
+            "select is_secure, data_type, function_definition from information_schema.functions",
+        );
+        assert_eq!(out.rows, [[t("YES"), t("NUMBER(38,0)"), t("x")]]);
     }
 }

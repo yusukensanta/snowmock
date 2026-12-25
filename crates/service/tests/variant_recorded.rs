@@ -702,3 +702,58 @@ fn flattened_columns_beside_a_using_join() {
         ),
     ]);
 }
+
+#[test]
+fn the_keyword_default_in_a_values_list_is_the_text_of_the_default() {
+    check(&[
+        (
+            "create table dk (id int, v variant default '{\"a\": 1}', o object default object_construct('k', 1), w variant)",
+            "TableDKsuccessfullycreated.",
+        ),
+        ("insert into dk (id) values (1)", "1"),
+        ("insert into dk (id, v) values (2, default)", "002023"),
+        ("insert into dk (id, o) values (3, default)", "002014"),
+        (
+            "insert into dk (id, v) values (4, default), (5, 7)",
+            "100038",
+        ),
+        (
+            "insert into dk (id, v, w) values (6, default, default)",
+            "002023",
+        ),
+        ("select id, v, o, w from dk", r#"1|{"a":1}|{"k":1}|-"#),
+    ]);
+}
+
+#[test]
+fn a_default_has_to_be_of_the_columns_kind() {
+    let (svc, token) = session();
+    for (n, (column, message)) in [
+        ("o object default '[1]'", "Not an object: '[1]'"),
+        ("a array default '{\"a\":1}'", "Not an array: '{\"a\":1}'"),
+        ("a array default 'null'", "Not an array: 'null'"),
+        (
+            "a array default ''",
+            "Error parsing JSON: no JSON document, pos 0",
+        ),
+        (
+            "v variant default 'x y'",
+            "Error parsing JSON: unknown keyword \"x\", pos 2",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        svc.execute(&token, &format!("create table bad{n} (id int, {column})"))
+            .unwrap();
+        for sql in [
+            format!("insert into bad{n} (id) values (1)"),
+            format!(
+                "merge into bad{n} t using (select 1 i) q on q.i = t.id when not matched then insert (id) values (q.i)"
+            ),
+        ] {
+            let error = svc.execute(&token, &sql).unwrap_err().error;
+            assert_eq!(error.message, message, "{sql}");
+        }
+    }
+}
