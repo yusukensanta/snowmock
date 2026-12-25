@@ -18,6 +18,7 @@
 
 mod aggregates;
 mod arith;
+mod as_text;
 mod assign;
 mod average;
 mod branches;
@@ -670,6 +671,7 @@ fn context(
             Arc::new(number_funcs::Planner::new()),
         ])
         .with_default_features()
+        .with_analyzer_rule(Arc::new(as_text::Rule))
         .with_optimizer_rules(optimizer_rules())
         .with_physical_optimizer_rules(guard::physical_optimizer_rules())
         .with_statistics_registry(exact_statistics::registry())
@@ -728,37 +730,48 @@ fn context(
     strict_nulls::wrap_all(&ctx);
     null_args::wrap_all(&ctx);
     variant::register(&mut ctx)?;
-    for t in tables {
-        let fills = t.columns.iter().map(|c| fill(&ctx, c)).collect();
-        let [db, sc, name] = &t.name;
-        let table = SnowTable::new(
-            table_schema(&t.columns)?,
-            t.columns.iter().map(|c| (c.id, c.name.clone())).collect(),
-            fills,
-            t.partitions.clone(),
-            storage.clone(),
-            counter.clone(),
-            name == snowmock_sql::TARGET,
-        );
-        let catalog = ctx.catalog(db).unwrap_or_else(|| {
-            let c = Arc::new(MemoryCatalogProvider::new());
-            ctx.register_catalog(db, c.clone());
-            c
-        });
-        let schema_provider = if let Some(s) = catalog.schema(sc) {
-            s
-        } else {
-            let s = Arc::new(MemorySchemaProvider::new());
-            catalog
-                .register_schema(sc, s.clone())
-                .map_err(|e| SfError::internal(format!("register schema: {e}")))?;
-            s
-        };
-        schema_provider
-            .register_table(name.clone(), Arc::new(table))
-            .map_err(|e| SfError::internal(format!("register table: {e}")))?;
+    for table in tables {
+        register(&ctx, table, storage, counter)?;
     }
     Ok(ctx)
+}
+
+/// Makes a table known to `ctx` under its three-part name.
+fn register(
+    ctx: &SessionContext,
+    t: &TableInput,
+    storage: &PartitionStore,
+    counter: &Arc<ScanCounter>,
+) -> SfResult<()> {
+    let fills = t.columns.iter().map(|c| fill(ctx, c)).collect();
+    let [db, sc, name] = &t.name;
+    let table = SnowTable::new(
+        table_schema(&t.columns)?,
+        t.columns.iter().map(|c| (c.id, c.name.clone())).collect(),
+        fills,
+        t.partitions.clone(),
+        storage.clone(),
+        counter.clone(),
+        name == snowmock_sql::TARGET,
+    );
+    let catalog = ctx.catalog(db).unwrap_or_else(|| {
+        let c = Arc::new(MemoryCatalogProvider::new());
+        ctx.register_catalog(db, c.clone());
+        c
+    });
+    let schema_provider = if let Some(s) = catalog.schema(sc) {
+        s
+    } else {
+        let s = Arc::new(MemorySchemaProvider::new());
+        catalog
+            .register_schema(sc, s.clone())
+            .map_err(|e| SfError::internal(format!("register schema: {e}")))?;
+        s
+    };
+    schema_provider
+        .register_table(name.clone(), Arc::new(table))
+        .map_err(|e| SfError::internal(format!("register table: {e}")))?;
+    Ok(())
 }
 
 /// Snowflake's `AVG` and `MEDIAN`, in place of the engine's.
@@ -868,6 +881,7 @@ async fn plan(
         .and_then(plan_widths::widest)
         .and_then(coerce::rewrite)
         .and_then(|p| ltz::rewrite(p, time_zone, columns))
+        .and_then(|p| as_text::exact_cells(p, columns))
         .map_err(|e| engine_error(&e))?;
     Ok(DataFrame::new(state, plan))
 }
@@ -3716,17 +3730,17 @@ mod tests {
         check_typed(
             "from (select cast(1e30 as double) f, cast(2024 as decimal(4,0)) y)",
             &[
-                ("coalesce(y, f)", "FLOAT", "2024.0"),
-                ("coalesce(f, y)", "FLOAT", "1e30"),
-                ("nvl(y, f)", "FLOAT", "2024.0"),
-                ("iff(false, y, f)", "FLOAT", "1e30"),
+                ("coalesce(y, f)", "FLOAT", "2024"),
+                ("coalesce(f, y)", "FLOAT", "1e+30"),
+                ("nvl(y, f)", "FLOAT", "2024"),
+                ("iff(false, y, f)", "FLOAT", "1e+30"),
                 (
                     "snowmock_case(case when true then y else f end)",
                     "FLOAT",
-                    "2024.0",
+                    "2024",
                 ),
-                ("greatest(y, f)", "FLOAT", "1e30"),
-                ("least(y, f)", "FLOAT", "2024.0"),
+                ("greatest(y, f)", "FLOAT", "1e+30"),
+                ("least(y, f)", "FLOAT", "2024"),
                 ("y = f", "BOOLEAN", "false"),
                 ("y < f", "BOOLEAN", "true"),
                 ("y in (f)", "BOOLEAN", "false"),
@@ -3840,7 +3854,7 @@ mod tests {
             (&union, "x % 2", &["0.25", "0.5", "0.5", "1.5"]),
             (&reversed, "x / 2", &["0.125", "0.75", "1.25", "1.25"]),
             (&with_null, "x + 1", &["1.25", "2.5", "3.5", "3.5", "NULL"]),
-            (&with_zero, "x + 1", &["1.0", "1.25", "2.5", "3.5", "3.5"]),
+            (&with_zero, "x + 1", &["1", "1.25", "2.5", "3.5", "3.5"]),
             (&intersect, "x / 2", &["1.25"]),
             (&except, "x / 2", &["0.125"]),
         ];
@@ -3856,7 +3870,7 @@ mod tests {
             ("sum(x - 1)", "2.75"),
             ("sum(x) * 2", "13.5"),
             ("avg(x) * 4", "6.75"),
-            ("median(x) * 2", "4.0"),
+            ("median(x) * 2", "4"),
         ] {
             let got = doubles(&engine, &union, expr);
             assert_eq!(got, [expected], "{expr}");
