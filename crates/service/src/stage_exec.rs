@@ -428,7 +428,13 @@ fn csv_rows(
             (p.code, p.sqlstate, &p.message),
             (file, p.line, p.character),
             (p.row, p.line),
-            into.column(p.field),
+            into.column(match plan {
+                Plan::Items(sources) => {
+                    let from = |s: &Source| *s == Source::Field(p.field);
+                    sources.iter().position(from).unwrap_or(p.field)
+                }
+                _ => p.field,
+            }),
         ),
         load::CsvError::Other(e) => e,
     })?;
@@ -444,7 +450,13 @@ fn csv_rows(
                     return Err(SfError::internal("element of a CSV record"));
                 };
                 column.push(record.fields.get(*index).cloned().flatten());
-                starts.push(record.starts.get(*index).copied().unwrap_or(1));
+                starts.push(
+                    record
+                        .starts
+                        .get(*index)
+                        .copied()
+                        .unwrap_or((record.line, 1)),
+                );
             }
         } else {
             if format.error_on_column_count_mismatch && record.fields.len() != into.cells.len() {
@@ -752,6 +764,20 @@ fn typed_columns<'a>(table: &Table, columns: &[&'a str]) -> SfResult<Vec<(&'a st
         .collect()
 }
 
+/// Whether the conversion error `code` can come from a column of type `ty`.
+fn converts_to(code: &str, ty: SfType) -> bool {
+    match code {
+        "100038" => matches!(ty, SfType::Number { .. } | SfType::Float),
+        "100037" => ty == SfType::Boolean,
+        "100040" => ty == SfType::Date,
+        "100035" => matches!(
+            ty,
+            SfType::TimestampNtz { .. } | SfType::TimestampLtz { .. } | SfType::TimestampTz { .. }
+        ),
+        _ => true,
+    }
+}
+
 /// Where the rows that a `COPY` inserts come from, for its error messages.
 struct Origin {
     /// The file's path in its stage.
@@ -760,8 +786,8 @@ struct Origin {
     line: u64,
     /// The record's number in the file.
     row: u64,
-    /// Where each field starts in its line.
-    starts: Vec<usize>,
+    /// Where each value starts: the line and the position in it.
+    starts: Vec<(u64, usize)>,
 }
 
 /// The rows that a `COPY` has read so far, for the target columns.
@@ -864,12 +890,12 @@ impl Loading<'_> {
                 let value = binds
                     .get(&(index + 1))
                     .and_then(|b| b.array.as_ref()?.get(at)?.as_deref());
-                let start = origin.starts.get(index).copied().unwrap_or(1);
-                let (code, sqlstate, message, character) = match (e.code.as_str(), value, column.ty)
-                {
+                let start = origin.starts.get(index).copied();
+                let start = start.unwrap_or((origin.line, 1));
+                let (code, sqlstate, message, place) = match (e.code.as_str(), value, column.ty) {
                     ("100072", None, _) if !column.nullable => {
                         let message = "NULL result in a non-nullable column".to_string();
-                        ("100072", "22000", message, 1)
+                        ("100072", "22000", message, (origin.line, 1))
                     }
                     ("100074" | "100078", Some(v), SfType::Varchar { length })
                         if v.chars().count() > usize::try_from(length).unwrap_or(usize::MAX) =>
@@ -882,14 +908,16 @@ impl Loading<'_> {
                     ("100072" | "100074" | "100078", _, _) | (_, _, SfType::Varchar { .. }) => {
                         continue;
                     }
-                    (code, Some(v), _) if e.message.contains(&format!("'{v}'")) => {
+                    (code, Some(v), ty)
+                        if converts_to(code, ty) && e.message.contains(&format!("'{v}'")) =>
+                    {
                         (code, e.sqlstate.as_str(), e.message.clone(), start)
                     }
                     _ => continue,
                 };
                 return load_error(
                     (code, sqlstate, &message),
-                    (&origin.file, origin.line, character),
+                    (&origin.file, place.0, place.1),
                     (origin.row, origin.line),
                     self.column(index),
                 );
@@ -958,6 +986,45 @@ impl CatalogExec<'_> {
         object_types::by_name(name)
             .map(|(ty, _)| ty)
             .ok_or_else(|| SfError::internal("object type missing"))
+    }
+
+    /// When a statement renames a stage or a table: the stage it has now, and
+    /// where that will be. `None` for any other statement, and when there is
+    /// no such stage, which the statement itself reports.
+    fn renamed_stage(&self, compiled: &Compiled, user: &str) -> Option<(Stage, StageLocation)> {
+        let (old, new, named) = match compiled {
+            Compiled::AlterObject {
+                ty,
+                name,
+                action: ObjectAlter::RenameTo(new),
+                ..
+            } if ty.name == "STAGE" => (name, new, true),
+            Compiled::AlterTable { name, changes, .. } => {
+                let new = changes.iter().rev().find_map(|change| match change {
+                    TableChange::RenameTo(new) => Some(new),
+                    _ => None,
+                })?;
+                (name, new, false)
+            }
+            _ => return None,
+        };
+        let at = |name: ObjName| StageLocation {
+            stage: if named {
+                StageRef::Named(name)
+            } else {
+                StageRef::Table(name)
+            },
+            path: String::new(),
+        };
+        let before = self.stage(&at(old.clone()), user, "ALTER").ok()?;
+        // An unqualified new name stays in the object's own schema.
+        let new = if let [name] = new.0.as_slice() {
+            let (d, s, _) = self.resolve_table(old, "ALTER").ok()?;
+            ObjName(vec![d, s, name.clone()])
+        } else {
+            new.clone()
+        };
+        Some((before, at(new)))
     }
 
     /// Finds the stage of a location. A named stage and a table must exist.
@@ -1614,32 +1681,6 @@ fn transaction(
     }
 }
 
-/// The stage's old and new location, when a statement renames a stage or a
-/// table.
-fn renamed_stage(compiled: &Compiled) -> Option<(StageLocation, StageLocation)> {
-    let (old, new) = match compiled {
-        Compiled::AlterObject {
-            ty,
-            name,
-            action: ObjectAlter::RenameTo(new),
-            ..
-        } if ty.name == "STAGE" => (StageRef::Named(name.clone()), StageRef::Named(new.clone())),
-        Compiled::AlterTable { name, changes, .. } => {
-            let new = changes.iter().rev().find_map(|change| match change {
-                TableChange::RenameTo(new) => Some(new.clone()),
-                _ => None,
-            })?;
-            (StageRef::Table(name.clone()), StageRef::Table(new))
-        }
-        _ => return None,
-    };
-    let at = |stage| StageLocation {
-        stage,
-        path: String::new(),
-    };
-    Some((at(old), at(new)))
-}
-
 /// The result of a statement that has no rows and no columns of its own.
 fn nothing() -> Output {
     Output {
@@ -1704,16 +1745,13 @@ pub(crate) fn run(
             rows: Vec::new(),
             ..Output::status(String::new())
         },
-        (other, Mode::Execute) => match renamed_stage(&other) {
+        (other, Mode::Execute) => match exec.renamed_stage(&other, user) {
             None => exec.run(other)?,
             // The files go with the stage, or with the table whose stage it is.
-            Some((old, new)) => {
-                let before = exec.stage(&old, user, "ALTER").ok();
+            Some((before, new)) => {
                 let out = exec.run(other)?;
-                if let Some(before) = before {
-                    let after = exec.stage(&new, user, "ALTER")?;
-                    stages.rename(&before.root, &after.root)?;
-                }
+                let after = exec.stage(&new, user, "ALTER")?;
+                stages.rename(&before.root, &after.root)?;
                 out
             }
         },
@@ -2255,6 +2293,73 @@ mod tests {
         // So does the renamed table.
         assert_eq!(f.texts("COPY INTO t9 FROM @s2"), nothing);
         assert_eq!(f.texts("COPY INTO t9 FROM @%t9")[0][1], "LOADED");
+    }
+
+    #[test]
+    fn renames_across_schemas_and_to_the_same_name() {
+        let f = Fixture::new();
+        f.run("create schema other");
+        f.run("create stage db.other.s");
+        f.run("use schema db.public");
+        f.put("PUT file:///a.csv @db.other.s", "a.csv", "1,a\n");
+        f.put("PUT file:///keep.csv @s", "keep.csv", "9,k\n");
+        // An unqualified new name stays in the stage's own schema.
+        f.run("ALTER STAGE db.other.s RENAME TO s2");
+        assert_eq!(f.texts("LIST @db.other.s2")[0][0], "s2/a.csv");
+        // Its own name is taken (recorded), and nothing is lost.
+        for sql in [
+            "ALTER STAGE s RENAME TO s",
+            "ALTER TABLE t RENAME TO db.public.t",
+        ] {
+            let e = f.error(sql);
+            assert_eq!(
+                (e.code.as_str(), e.sqlstate.as_str()),
+                ("002002", "42710"),
+                "{sql}"
+            );
+        }
+        assert_eq!(f.texts("LIST @s")[0][0], "s/keep.csv");
+    }
+
+    #[test]
+    fn errors_after_a_field_of_several_lines_name_its_own_line() {
+        let f = Fixture::new();
+        f.run("create table w (a number, b varchar, c number, ok boolean)");
+        let quoted = "FILE_FORMAT = (FIELD_OPTIONALLY_ENCLOSED_BY = '\"')";
+        f.put("PUT file:///f.csv @s", "f.csv", "2,\"a\nb\",x,true\n");
+        let e = f.error(&format!("COPY INTO w FROM @s {quoted}"));
+        assert!(
+            e.message
+                .contains("line 2, character 4\n  Row 1 starts at line 1, column \"W\"[\"C\":3]"),
+            "{}",
+            e.message
+        );
+        // The value `2` is a fine number and no boolean.
+        f.put(
+            "PUT file:///f.csv @s OVERWRITE = TRUE",
+            "f.csv",
+            "2,a,3,2\n",
+        );
+        let e = f.error("COPY INTO w FROM @s");
+        assert!(
+            e.message.contains("column \"W\"[\"OK\":4]"),
+            "{}",
+            e.message
+        );
+        // With a transformation, the target column that takes the field.
+        f.put(
+            "PUT file:///f.csv @s OVERWRITE = TRUE",
+            "f.csv",
+            "\"1\"x,a\n",
+        );
+        let e = f.error(&format!(
+            "COPY INTO t (name, id) FROM (SELECT $2, $1 FROM @s) {quoted}"
+        ));
+        assert!(
+            e.message.contains("column \"T\"[\"ID\":1]"),
+            "{}",
+            e.message
+        );
     }
 
     #[test]

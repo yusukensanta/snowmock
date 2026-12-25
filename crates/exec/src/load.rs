@@ -82,8 +82,8 @@ pub struct Record {
     pub row: u64,
     /// Its fields; `None` is NULL.
     pub fields: Vec<Option<String>>,
-    /// Where each field starts in its line, counted from 1.
-    pub starts: Vec<usize>,
+    /// Where each field starts: the line and the position in it.
+    pub starts: Vec<(u64, usize)>,
     /// The line and the position in it right after the record's last field.
     pub end: (u64, usize),
     /// Whether the file ends with this record.
@@ -333,7 +333,7 @@ impl Reader<'_> {
         let line = self.line;
         let (mut fields, mut starts) = (Vec::new(), Vec::new());
         loop {
-            starts.push(self.character);
+            starts.push((self.line, self.character));
             let field = match self.format.enclosed_by {
                 Some(quote) if self.chars.peek() == Some(&quote) => {
                     self.enclosed(quote, fields.len())?
@@ -678,10 +678,10 @@ mod tests {
         assert_eq!(
             places,
             [
-                (1, 1, vec![1, 3], (1, 5), false),
+                (1, 1, vec![(1, 1), (1, 3)], (1, 5), false),
                 // An empty line is a record of one empty field.
-                (2, 2, vec![1], (2, 1), false),
-                (3, 3, vec![1, 4], (3, 5), true),
+                (2, 2, vec![(2, 1)], (2, 1), false),
+                (3, 3, vec![(3, 1), (3, 4)], (3, 5), true),
             ]
         );
         assert_eq!(records[1].fields, row(&[None]));
