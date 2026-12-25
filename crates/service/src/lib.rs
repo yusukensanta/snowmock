@@ -12,6 +12,9 @@
 mod as_text_tests;
 mod catalog_exec;
 mod data_exec;
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod detect_tests;
 mod gate;
 mod grant_exec;
 mod info_schema;
@@ -38,8 +41,8 @@ use gate::{Lane, Turn};
 
 pub use snowmock_exec::ScanStats;
 pub use snowmock_storage::stage::StagedFile;
-use stage_exec::Staging;
 pub use stage_exec::{Download, Stored, Transfer, Upload};
+use stage_exec::{Staging, unload};
 
 /// The most values that a short statement binds as arrays.
 const SHORT_BINDS: usize = 500;
@@ -74,6 +77,8 @@ pub struct RequestedContext {
 /// The current role, warehouse, database and schema of a session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionContext {
+    /// The user who logged in.
+    pub user: String,
     /// Current role; never empty (defaults to PUBLIC).
     pub role: String,
     /// Current warehouse, if any.
@@ -231,6 +236,8 @@ pub enum StatementKind {
     Remove,
     /// `COPY INTO <table>`.
     CopyInto,
+    /// `COPY INTO <location>`.
+    Unload,
     /// `GRANT`.
     Grant,
     /// `REVOKE`.
@@ -297,6 +304,7 @@ impl StatementKind {
             Compiled::List(_) => Self::List,
             Compiled::Remove(_) => Self::Remove,
             Compiled::CopyInto(_) => Self::CopyInto,
+            Compiled::Unload(_) => Self::Unload,
         }
     }
 }
@@ -548,6 +556,7 @@ impl Service {
             (None, _) => None,
         };
         let context = SessionContext {
+            user: Ident::normalize(user).as_str().to_string(),
             role: canonical(&requested.role).unwrap_or_else(|| "PUBLIC".to_string()),
             warehouse: canonical(&requested.warehouse),
             database,
@@ -558,7 +567,7 @@ impl Service {
             account: Ident::normalize(creds.account.as_deref().unwrap_or("SNOWMOCK"))
                 .as_str()
                 .to_string(),
-            user: Ident::normalize(user).as_str().to_string(),
+            user: context.user.clone(),
             master_token: new_token(),
             context: context.clone(),
             parameters: snowmock_catalog::parameters::session_values(
@@ -802,9 +811,12 @@ impl Service {
                     staging: Some(Staging::new(&session.user, &self.stages, mode)),
                 };
                 let around = (session.user.as_str(), &self.stages, &session.txn);
-                let (out, asked) =
+                let (out, asked) = if matches!(other, Compiled::Unload(_)) {
+                    unload::run(&mut exec, other, around, mode, &query_id)
+                } else {
                     grant_exec::run(&mut exec, other, around, mode, &session.account)
-                        .map_err(with_id)?;
+                }
+                .map_err(with_id)?;
                 transfer = asked;
                 (out.columns, out.rows, out.scan)
             }
@@ -1341,6 +1353,14 @@ mod tests {
         run(&svc, &token, "insert into deep (a) values (1)");
         let out = run(&svc, &token, "select b from deep where b = 7");
         assert_eq!(out.rows.len(), 1);
+        run(&svc, &token, "update deep set b = 8");
+        run(&svc, &token, "update deep set b = default");
+        let out = run(&svc, &token, "select b from deep where b = 7");
+        assert_eq!(out.rows.len(), 1);
+        // Here the keyword would put the deep tree into the query.
+        let sql = "insert into deep values (2, default)";
+        let refused = svc.execute(&token, sql).map(|_| ()).unwrap_err();
+        assert_eq!(refused.error.code, "SNOWMOCK-0001");
     }
 
     /// Chains that are each too short to be balanced. 16 of them ended a debug build.
@@ -2671,7 +2691,7 @@ mod tests {
             code("select n::number(2,2) from t").2,
             "Number out of representable range: type FIXED[SB1](2,2){nullable}, value 1.25"
         );
-        assert_eq!(code("select s::date from t").0, "100040");
+        assert_eq!(code("select (s || 'x')::date from t").0, "100040");
     }
 
     #[test]
@@ -8231,6 +8251,43 @@ mod tests {
             .describe(&token, "insert into t (nope) values (?)", &none)
             .unwrap_err();
         assert_eq!(column.error.code, "000904");
+    }
+
+    #[test]
+    fn a_filter_on_a_binary_column_finds_its_rows() {
+        let svc = service();
+        let token = login(&svc).session_token;
+        for sql in [
+            "create database d",
+            "create table b (x binary)",
+            "insert into b select x'50'",
+            "insert into b select x'ABCD'",
+        ] {
+            run(&svc, &token, sql);
+        }
+        let count = |n: i128| Value::Number {
+            unscaled: n,
+            scale: 0,
+        };
+        for (filter, rows, scanned) in [
+            ("x = x'50'", 1, 1),
+            ("x = 'abcd'::binary", 1, 1),
+            ("x > x'50'", 1, 1),
+            ("x >= x'50'", 2, 2),
+            ("x < x'50'", 0, 0),
+        ] {
+            let out = run(
+                &svc,
+                &token,
+                &format!("select count(*) from b where {filter}"),
+            );
+            assert_eq!(out.rows, [[count(rows)]], "{filter}");
+            let scan = out.scan.unwrap();
+            assert_eq!(scan.partitions_scanned, scanned, "{filter}");
+        }
+        run(&svc, &token, "delete from b where x = x'50'");
+        let left = run(&svc, &token, "select count(*) from b");
+        assert_eq!(left.rows, [[count(1)]]);
     }
 
     #[test]

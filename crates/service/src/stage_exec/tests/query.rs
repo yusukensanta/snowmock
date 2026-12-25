@@ -605,3 +605,35 @@ fn a_changed_table_has_only_its_own_columns() {
     f.run("update t set name = $2 || '!' where id in (select $1 from @c where $2 = 'one')");
     check(&f, &[("select * from t", "1|tone! 2|ttwo")]);
 }
+
+#[test]
+fn staged_files_are_unloaded_by_a_query() {
+    let f = recorded();
+    let csv = "FILE_FORMAT = (TYPE = CSV COMPRESSION = NONE) SINGLE = TRUE";
+    f.run(&format!(
+        "COPY INTO @c/out/b.csv FROM (SELECT $2, $1::INT + 1, METADATA$FILENAME FROM @c/a.csv) {csv}"
+    ));
+    check(
+        &f,
+        &[(
+            "select $1, $2, $3 from @c/out/b.csv",
+            "one|2|a.csv two|3|a.csv",
+        )],
+    );
+    f.run(&format!(
+        "COPY INTO @c/out/c.csv FROM (SELECT t.$1 FROM @c/a.csv (FILE_FORMAT => 'fc') t \
+         WHERE t.$2 = 'two') {csv}"
+    ));
+    check(&f, &[("select $1 from @c/out/c.csv", "2")]);
+    f.run(&format!(
+        "COPY INTO @c/out/h.csv FROM (SELECT $1, $2 FROM @c/a.csv) {csv} HEADER = TRUE"
+    ));
+    check(
+        &f,
+        &[("select $1, $2 from @c/out/h.csv", "$1|$2 1|one 2|two")],
+    );
+    let e = f.error(&format!(
+        "COPY INTO @c/out/d.csv FROM (SELECT * FROM @c/a.csv) {csv}"
+    ));
+    assert_eq!((e.code.as_str(), e.sqlstate.as_str()), ("001080", "42601"));
+}
