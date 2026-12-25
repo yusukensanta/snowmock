@@ -408,7 +408,11 @@ pub fn describe_table(table: &Table) -> ShowResult {
                 Value::text(c.ty.to_string()),
                 Value::text("COLUMN"),
                 yn(c.nullable),
-                Value::opt_text(c.default.clone()),
+                Value::opt_text(
+                    c.identity
+                        .map(|identity| identity.describe())
+                        .or_else(|| c.default.clone()),
+                ),
                 yn(c.primary_key),
                 yn(c.unique),
                 Value::Null,

@@ -121,8 +121,8 @@ Done when the Node.js suite passes and 50% of commands are at L1 or higher. Both
 - ✅ Parquet partitions, statistics, table versions and pruning
 - ✅ `INSERT` and `SELECT`
 - ✅ `INSERT OVERWRITE`
-- ✅ Sequences: `seq.NEXTVAL` in queries, `INSERT` and column defaults ([sequences](internals/sequences.md))
-- 🟡 Views, `CREATE TABLE … AS` and `LIKE`, `AUTOINCREMENT`: at most their definition is stored
+- ✅ Sequences and `AUTOINCREMENT` / `IDENTITY` columns ([sequences](internals/sequences.md))
+- 🟡 Views, `CREATE TABLE … AS` and `LIKE`: at most their definition is stored
 - 🟡 `PUT`, `GET`, `LIST`, `REMOVE` and `COPY INTO <table>` for CSV and Parquet files in internal stages, with `write_pandas` ([stages](internals/stages.md)); `COPY INTO <location>` and JSON are missing
 - ⬜ Answers from metadata alone, `EXPLAIN`, `GET_QUERY_OPERATOR_STATS`
 
@@ -135,7 +135,7 @@ Done when a query profile shows pruned partitions.
 - 🟡 Snowflake's error codes
 - ⬜ `DATEADD`, `DATEDIFF`, `TO_NUMBER`, `LISTAGG` and many other common functions
 - ⬜ Format strings in `TO_CHAR`, `TO_DATE` and `TO_TIMESTAMP` (#355)
-- 🟡 `VARIANT`, `OBJECT` and `ARRAY` columns, `PARSE_JSON`, `TO_JSON` and casts ([semi-structured](internals/semi-structured.md), [ADR 0012](adr/0012-semi-structured-values-as-json-text.md)); path access, comparison, the constructors and `FLATTEN` are missing
+- 🟡 `VARIANT`, `OBJECT` and `ARRAY` columns, `PARSE_JSON`, `TO_JSON` and casts and path access ([semi-structured](internals/semi-structured.md), [ADR 0012](adr/0012-semi-structured-values-as-json-text.md)); comparing two values (#425), most array and object functions and `FLATTEN` are missing
 - ⬜ `TABLE(…)` functions, `PIVOT`, `TOP`, `LIKE ANY`
 - 🟡 User-defined functions and procedures are stored, and can't be called
 - ⬜ `EXECUTE IMMEDIATE`
@@ -176,7 +176,7 @@ Done when the scheduler tests pass on the virtual clock.
 
 ### M7 Monitoring (#26) 🟡
 
-- 🟡 `INFORMATION_SCHEMA`: `TABLES`, `COLUMNS`, `SCHEMATA` and `VIEWS` can be queried ([information-schema](internals/information-schema.md)); the other views and the table functions are missing
+- 🟡 `INFORMATION_SCHEMA`: `TABLES`, `COLUMNS`, `SCHEMATA`, `VIEWS`, `DATABASES`, `SEQUENCES`, `STAGES`, `FILE_FORMATS` and `FUNCTIONS` can be queried ([information-schema](internals/information-schema.md)); the other views and the table functions are missing
 - ⬜ Event log, `ACCOUNT_USAGE`
 - 🟡 Resource monitors, event tables and notification integrations are stored, and have no effect
 - ⬜ Traces, metrics and dashboards

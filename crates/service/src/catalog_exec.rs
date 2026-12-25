@@ -841,6 +841,9 @@ impl CatalogExec<'_> {
         changes: Vec<TableChange>,
     ) -> SfResult<Output> {
         let (d, s, t) = self.resolve_table(name, "ALTER TABLE")?;
+        // The table is read here and written back below. An INSERT that moved
+        // an identity column's sequence in between would have its move undone.
+        let _no_values_meanwhile = snowmock_catalog::sequence::hold();
         let Some(mut table) = self.store.table(&d, &s, &t)? else {
             return if if_exists {
                 Ok(Output::status(SUCCESS))

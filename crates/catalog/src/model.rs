@@ -90,6 +90,39 @@ pub struct ColumnDef {
     pub unique: bool,
     /// Comment, if any.
     pub comment: Option<String>,
+    /// `AUTOINCREMENT` or `IDENTITY`: the column's own sequence, if it has one.
+    pub identity: Option<Identity>,
+}
+
+/// The sequence of an `AUTOINCREMENT` / `IDENTITY` column. Snowflake keeps
+/// one for every such column; here it is part of the column's definition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Identity {
+    /// The first value.
+    pub start: i64,
+    /// The step between two values; never 0.
+    pub increment: i64,
+    /// `ORDER` (`true`) or `NOORDER`, when the column was declared with one.
+    pub order: Option<bool>,
+    /// The next value to hand out.
+    pub next: i64,
+}
+
+impl Identity {
+    /// What `DESCRIBE TABLE` shows as the column's default.
+    #[must_use]
+    pub fn describe(&self) -> String {
+        format!(
+            "IDENTITY START {} INCREMENT {} {}",
+            self.start,
+            self.increment,
+            if self.order == Some(true) {
+                "ORDER"
+            } else {
+                "NOORDER"
+            }
+        )
+    }
 }
 
 impl ColumnDef {
@@ -104,6 +137,7 @@ impl ColumnDef {
             primary_key: false,
             unique: false,
             comment: None,
+            identity: None,
         }
     }
 }
