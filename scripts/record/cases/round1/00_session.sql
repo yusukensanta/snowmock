@@ -1,0 +1,27 @@
+-- The session the other files run in. Everything later is read against this.
+
+-- case: session.version
+SELECT CURRENT_VERSION();
+
+-- case: session.parameters
+-- The settings that change how values are parsed, printed or how DML fails.
+-- An account can override any of them, so the recording says what was in force.
+SHOW PARAMETERS LIKE 'TIMEZONE' IN SESSION;
+SHOW PARAMETERS LIKE 'TIMESTAMP%' IN SESSION;
+SHOW PARAMETERS LIKE 'DATE%' IN SESSION;
+SHOW PARAMETERS LIKE 'TIME_%' IN SESSION;
+SHOW PARAMETERS LIKE 'WEEK%' IN SESSION;
+SHOW PARAMETERS LIKE 'ERROR_ON_NONDETERMINISTIC%' IN SESSION;
+SHOW PARAMETERS LIKE 'AUTOCOMMIT' IN SESSION;
+SHOW PARAMETERS LIKE 'BINARY%' IN SESSION;
+SHOW PARAMETERS LIKE 'QUOTED_IDENTIFIERS_IGNORE_CASE' IN SESSION;
+SHOW PARAMETERS LIKE 'TWO_DIGIT_CENTURY_START' IN SESSION;
+SHOW PARAMETERS LIKE 'DATA_RETENTION_TIME_IN_DAYS' IN DATABASE;
+
+-- case: session.context
+-- The schema the runner put us in, and types of the "now" functions.
+SELECT CURRENT_SCHEMA();
+--@ volatile
+SELECT CURRENT_TIMESTAMP(), CURRENT_DATE(), CURRENT_TIME(), SYSDATE(), LOCALTIMESTAMP();
+--@ volatile
+SELECT CURRENT_DATABASE();
