@@ -223,7 +223,9 @@ impl StatementKind {
     /// The kind of a compiled statement.
     pub(crate) fn of(compiled: &Compiled) -> Self {
         match compiled {
-            Compiled::ConstSelect(_) | Compiled::Query(_) => Self::Select,
+            Compiled::ConstSelect(_) | Compiled::Query(_) | Compiled::InferSchema(_) => {
+                Self::Select
+            }
             Compiled::Insert { .. } => Self::Insert,
             Compiled::Update { .. } => Self::Update,
             Compiled::Delete { .. } => Self::Delete,

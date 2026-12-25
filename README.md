@@ -115,7 +115,7 @@ Warehouses, account roles and users are tested with apply, plan and destroy. Oth
 | `INSERT` and `SELECT`: joins, CTEs, window functions, `QUALIFY` | Works, with gaps |
 | Number types, casts and arithmetic | Compared with a real Snowflake account; [known differences](docs/compatibility.md) are listed |
 | Warehouses, roles and users | Stored, but nothing runs on a warehouse, permissions are not checked, and `GRANT` fails |
-| `PUT`, `GET`, `LIST`, `REMOVE` and `COPY INTO <table>` with the Python connector | Works for CSV and Parquet files in internal stages, and for `write_pandas` into an existing table; see the [stages note](docs/internals/stages.md) |
+| `PUT`, `GET`, `LIST`, `REMOVE` and `COPY INTO <table>` with the Python connector | Works for CSV and Parquet files in internal stages, and for `write_pandas`; see the [stages note](docs/internals/stages.md) |
 | Views, streams, tasks, functions, procedures and policies | `CREATE` succeeds, but they have no effect and can't be queried or run |
 | `UPDATE`, `DELETE` and `TRUNCATE TABLE` over one table | Works, with gaps: no `UPDATE … FROM`, no `DELETE … USING` |
 | `MERGE`, `CREATE TABLE … AS SELECT` | Not yet |

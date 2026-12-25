@@ -14,6 +14,7 @@
 //! GET <location> file://<path> [ <KEY> = <value> ... ]
 //! { LIST | LS } <location> [ PATTERN = '<regex>' ]
 //! { REMOVE | RM } <location> [ PATTERN = '<regex>' ]
+//! SELECT * FROM TABLE(INFER_SCHEMA(LOCATION => '<location>', FILE_FORMAT => '<name>'))
 //! COPY INTO <table> [ ( <column>, ... ) ]
 //!   FROM { <location> | ( SELECT <item>, ... FROM <location> [ <alias> ] ) }
 //!   [ <KEY> = <value> ... ]
@@ -118,6 +119,16 @@ pub struct Remove {
     pub location: StageLocation,
     /// `PATTERN`.
     pub options: Options,
+}
+
+/// `SELECT * FROM TABLE(INFER_SCHEMA(LOCATION => ..., FILE_FORMAT => ...))`:
+/// the columns of staged files. Only this form of the statement is known.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InferSchema {
+    /// `LOCATION`: a string that holds a stage location, or a bind.
+    pub location: OptionValue,
+    /// `FILE_FORMAT`: a string that holds a file format's name, or a bind.
+    pub format: OptionValue,
 }
 
 /// `COPY INTO <table> [(columns)] FROM <location> [options]`
@@ -593,6 +604,21 @@ pub fn list_items(text: &str) -> SfResult<Vec<String>> {
     }
 }
 
+/// A stage location that is kept as text: the `LOCATION` of `INFER_SCHEMA`.
+///
+/// # Errors
+/// `001003` when the text is not a location; `SNOWMOCK-0001` when it is not
+/// an internal stage's.
+pub fn location(text: &str) -> SfResult<StageLocation> {
+    let mut s = Scanner {
+        text,
+        pos: 0,
+        stored: false,
+        binds: 0,
+    };
+    s.location_text(|_| true)
+}
+
 /// An object name that is kept as text: the `FORMAT_NAME` of a file format.
 ///
 /// # Errors
@@ -846,6 +872,36 @@ fn copy_into(s: &mut Scanner<'_>) -> SfResult<Compiled> {
     }))
 }
 
+/// `* FROM TABLE(INFER_SCHEMA(LOCATION => v, FILE_FORMAT => v))` after
+/// `SELECT`, or `None` when the statement is anything else.
+fn infer_schema(s: &mut Scanner<'_>) -> Option<Compiled> {
+    let word = |s: &mut Scanner<'_>, word: &str| s.eat_word(word).then_some(());
+    let tok = |s: &mut Scanner<'_>, tok: Tok| (s.next().ok()? == Some(tok)).then_some(());
+    let argument = |s: &mut Scanner<'_>, name: &str| {
+        word(s, name)?;
+        tok(s, Tok::Eq)?;
+        tok(s, Tok::Other('>'))?;
+        match s.next().ok()? {
+            Some(Tok::Str(text)) => Some(OptionValue::Text(text)),
+            Some(Tok::Placeholder(position)) => Some(OptionValue::Bind(position)),
+            _ => None,
+        }
+    };
+    tok(s, Tok::Other('*'))?;
+    word(s, "FROM")?;
+    word(s, "TABLE")?;
+    tok(s, Tok::LParen)?;
+    word(s, "INFER_SCHEMA")?;
+    tok(s, Tok::LParen)?;
+    let location = argument(s, "LOCATION")?;
+    tok(s, Tok::Comma)?;
+    let format = argument(s, "FILE_FORMAT")?;
+    tok(s, Tok::RParen)?;
+    tok(s, Tok::RParen)?;
+    s.done()
+        .then_some(Compiled::InferSchema(InferSchema { location, format }))
+}
+
 /// Compiles a statement about staged files, or returns `None` when `sql` is
 /// not one.
 pub(crate) fn compile(sql: &str) -> Option<SfResult<Compiled>> {
@@ -868,6 +924,7 @@ pub(crate) fn compile(sql: &str) -> Option<SfResult<Compiled>> {
         "LIST" | "LS" => Some(list(&mut s)),
         "REMOVE" | "RM" => Some(remove(&mut s)),
         "COPY" if s.eat_word("INTO") => Some(copy_into(&mut s)),
+        "SELECT" => infer_schema(&mut s).map(Ok),
         _ => None,
     }
 }
@@ -1161,6 +1218,40 @@ mod tests {
             Compiled::List(list) => assert_eq!(list.options[0].1, text(".?")),
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn infer_schema_in_its_one_form() {
+        assert_eq!(
+            compiled("SELECT * FROM TABLE(INFER_SCHEMA(LOCATION => ?, FILE_FORMAT => ?))"),
+            Compiled::InferSchema(InferSchema {
+                location: OptionValue::Bind(1),
+                format: OptionValue::Bind(2),
+            })
+        );
+        assert_eq!(
+            compiled(
+                "select * from table(infer_schema(location => '@s/dir', file_format => 'ff'));"
+            ),
+            Compiled::InferSchema(InferSchema {
+                location: text("@s/dir"),
+                format: text("ff"),
+            })
+        );
+        // Any other statement goes to the query parser.
+        for sql in [
+            "SELECT * FROM t",
+            "SELECT column_name FROM TABLE(INFER_SCHEMA(LOCATION => '@s', FILE_FORMAT => 'ff'))",
+            "SELECT * FROM TABLE(INFER_SCHEMA(LOCATION => '@s', FILE_FORMAT => 'ff')) WHERE 1 = 1",
+            "SELECT * FROM TABLE(INFER_SCHEMA(LOCATION => '@s'))",
+        ] {
+            assert!(compile(sql).is_none(), "{sql}");
+        }
+        assert_eq!(
+            location("@db.sc.s/a b/").unwrap(),
+            named(&["DB", "SC", "S"], "a b/")
+        );
+        assert!(location("s").is_err());
     }
 
     #[test]
