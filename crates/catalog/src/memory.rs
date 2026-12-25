@@ -5,6 +5,7 @@ use std::sync::Mutex;
 
 use snowmock_core::{SfError, SfResult, Timestamp};
 
+use crate::constraint::{Renamed, follow};
 use crate::grant::{self, Grant, NewOwner, Revoke};
 use crate::load::LoadedFile;
 use crate::model::{CreateMode, Created, Database, Schema, Table, already_exists, does_not_exist};
@@ -328,6 +329,18 @@ impl MetadataStore for MemoryStore {
             if column.default.as_deref() == Some(old) {
                 column.default = Some(new.to_string());
             }
+        }
+        Ok(())
+    }
+
+    fn follow_renamed(&self, renamed: &Renamed) -> SfResult<()> {
+        let mut dbs = self.lock()?;
+        for table in dbs
+            .values_mut()
+            .flat_map(|db| db.schemas.values_mut())
+            .flat_map(|s| s.tables.values_mut())
+        {
+            follow(&mut table.constraints, renamed);
         }
         Ok(())
     }

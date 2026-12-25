@@ -1,0 +1,21 @@
+# Golden output columns of SHOW COLUMNS.
+# Recorded from a real Snowflake account on 2026-12-25 (SQL API, DESCRIBE RESULT).
+command: SHOW COLUMNS
+source: docs/internals/catalog.md
+docs: https://docs.snowflake.com/en/sql-reference/sql/show-columns
+verified: true
+note: ""
+columns:
+  - { name: table_name, type: "VARCHAR(16777216)", nullable: true }
+  - { name: schema_name, type: "VARCHAR(16777216)", nullable: true }
+  - { name: column_name, type: "VARCHAR(16777216)", nullable: true }
+  - { name: data_type, type: "VARCHAR(16777216)", nullable: true }
+  - { name: "null?", type: "VARCHAR(16777216)", nullable: true }
+  - { name: default, type: "VARCHAR(16777216)", nullable: true }
+  - { name: kind, type: "VARCHAR(16777216)", nullable: true }
+  - { name: expression, type: "VARCHAR(16777216)", nullable: true }
+  - { name: comment, type: "VARCHAR(16777216)", nullable: true }
+  - { name: database_name, type: "VARCHAR(16777216)", nullable: true }
+  - { name: autoincrement, type: "VARCHAR(16777216)", nullable: true }
+  - { name: schema_evolution_record, type: "VARCHAR(16777216)", nullable: true }
+  - { name: write_default, type: "VARCHAR(16777216)", nullable: true }
