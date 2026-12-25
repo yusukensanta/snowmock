@@ -649,6 +649,12 @@ impl Service {
         binds: &BTreeMap<usize, Bind>,
         mode: Mode,
     ) -> Result<QueryOutcome, QueryError> {
+        // `IDENTIFIER(?)` is a name before the statement is anything else.
+        let named = stage_exec::named(sql, binds)?;
+        let (sql, binds) = match &named {
+            Some((sql, binds)) => (sql.as_str(), binds),
+            None => (sql, binds),
+        };
         let session = self.session(token)?;
         let mut session = session
             .session

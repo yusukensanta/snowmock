@@ -1,0 +1,92 @@
+"""write_pandas with the unmodified connector.
+
+It writes the frame to Parquet files, PUTs them to a temporary stage and runs
+a COPY INTO with a transformation (`SELECT $1:"col" ... FROM @stage`).
+"""
+
+import datetime
+import decimal
+
+import pandas as pd
+import pytest
+from snowflake.connector.pandas_tools import write_pandas
+
+
+@pytest.fixture
+def cur(conn, request):
+    db = f"wp_{request.node.name}".replace("[", "_").replace("]", "")
+    c = conn.cursor()
+    c.execute(f"create or replace database {db}")
+    yield c
+    c.execute(f"drop database {db}")
+
+
+def test_write_pandas_into_an_existing_table(cur):
+    cur.execute('create table "people" ("id" number, "name" varchar, "score" float, "ok" boolean)')
+    df = pd.DataFrame(
+        {
+            "id": [1, 2, 3],
+            "name": ["Ada", "Grace", None],
+            "score": [1.5, None, -2.25],
+            "ok": [True, False, None],
+        }
+    )
+    success, nchunks, nrows, _ = write_pandas(cur.connection, df, "people")
+    assert (success, nchunks, nrows) == (True, 1, 3)
+    cur.execute('select "id", "name", "score", "ok" from "people" order by "id"')
+    assert cur.fetchall() == [
+        (1, "Ada", 1.5, True),
+        (2, "Grace", None, False),
+        (3, None, -2.25, None),
+    ]
+
+
+def test_write_pandas_types(cur):
+    cur.execute(
+        'create table "typed" ("d" date, "ts" timestamp_ntz, "tz" timestamp_ltz, '
+        '"n" number(10, 2), "i" number, "s" varchar, "b" boolean)'
+    )
+    df = pd.DataFrame(
+        {
+            "d": [datetime.date(2026, 12, 25), None],
+            "ts": [pd.Timestamp("2026-12-25 06:07:08.123456"), pd.NaT],
+            "tz": [pd.Timestamp("2026-12-25 06:07:08", tz="UTC"), pd.NaT],
+            "n": [decimal.Decimal("12.50"), None],
+            "i": pd.array([7, None], dtype="Int64"),
+            "s": ["日本語 'quoted'", None],
+            "b": pd.array([True, None], dtype="boolean"),
+        }
+    )
+    success, _, nrows, _ = write_pandas(cur.connection, df, "typed")
+    assert (success, nrows) == (True, 2)
+    cur.execute('select "d", "ts", "n", "i", "s", "b" from "typed" order by "i" nulls last')
+    first, second = cur.fetchall()
+    assert first == (
+        datetime.date(2026, 12, 25),
+        datetime.datetime(2026, 12, 25, 6, 7, 8, 123456),
+        decimal.Decimal("12.50"),
+        7,
+        "日本語 'quoted'",
+        True,
+    )
+    assert second == (None, None, None, None, None, None)
+    cur.execute('select "tz"::varchar from "typed" where "i" = 7')
+    # The same instant, shown in the session's time zone (Los Angeles by default).
+    assert cur.fetchone()[0] == "2026-12-24 22:07:08.000 -0800"
+
+
+def test_write_pandas_in_chunks_with_unquoted_names(cur):
+    cur.execute("create table numbers (n number, label varchar)")
+    df = pd.DataFrame({"N": range(10), "LABEL": [f"row {i}" for i in range(10)]})
+    success, nchunks, nrows, output = write_pandas(
+        cur.connection, df, "NUMBERS", chunk_size=4, quote_identifiers=False
+    )
+    assert (success, nchunks, nrows) == (True, 3, 10)
+    assert sorted(row[3] for row in output) == [2, 4, 4]
+    cur.execute("select count(*), sum(n), max(label) from numbers")
+    assert cur.fetchone() == (10, 45, "row 9")
+    # PURGE = TRUE: the files are gone from the temporary stage.
+    cur.execute("show stages")
+    (stage,) = cur.fetchall()
+    cur.execute(f'LIST @"{stage[1]}"')
+    assert cur.fetchall() == []

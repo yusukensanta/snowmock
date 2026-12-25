@@ -1,11 +1,12 @@
-//! Reading staged files for `COPY INTO <table>`: decompression and CSV.
+//! Reading staged files for `COPY INTO <table>`: decompression, CSV and Parquet.
 //!
 //! In Snowflake a warehouse reads the staged files of a `COPY`, splits them
 //! into records and fields as the file format says, and converts each field to
 //! its column's type. This module does the first half: it turns a file's bytes
 //! into records of optional text. The service then gives those records to the
 //! engine as text rows, so that the conversion is the same cast an `INSERT` of
-//! strings gets.
+//! strings gets. A Parquet file's values become text the same way: each in
+//! the form that Snowflake's cast from a string reads.
 //!
 //! Only what Snowflake's documentation states is done here. Where it leaves
 //! the result open (a backslash in an unenclosed field, an enclosed field that
@@ -15,7 +16,12 @@
 
 use std::io::Read;
 
-use snowmock_core::{SfError, SfResult};
+use arrow::array::{Array, ArrayRef, AsArray, RecordBatch};
+use arrow::datatypes::{
+    DataType, Date32Type, Decimal128Type, Float64Type, Int64Type, Time64NanosecondType, TimeUnit,
+    TimestampNanosecondType, UInt64Type,
+};
+use snowmock_core::{SfError, SfResult, civil};
 
 /// How a staged file is compressed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -324,6 +330,192 @@ pub fn csv(file: &str, text: &str, format: &CsvFormat) -> SfResult<Vec<Record>> 
     Ok(records)
 }
 
+/// The rows of a file whose records are objects (Parquet), by column.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Columns {
+    /// The file's column names, as written in it.
+    pub names: Vec<String>,
+    /// For each name, its value in every row; `None` is NULL.
+    pub values: Vec<Vec<Option<String>>>,
+    /// The number of rows.
+    pub rows: usize,
+}
+
+/// A decimal's unscaled value with its point put in.
+fn decimal_text(unscaled: i128, scale: i8) -> String {
+    let scale = usize::try_from(scale).unwrap_or(0);
+    let digits = unscaled.unsigned_abs().to_string();
+    let padded = format!("{digits:0>width$}", width = scale + 1);
+    let (int, frac) = padded.split_at(padded.len() - scale);
+    let sign = if unscaled < 0 { "-" } else { "" };
+    if frac.is_empty() {
+        format!("{sign}{int}")
+    } else {
+        format!("{sign}{int}.{frac}")
+    }
+}
+
+/// `column` in the one Arrow type of its family that [`column_text`] writes
+/// out, and whether it is a timestamp with a zone.
+fn one_type(file: &str, name: &str, column: &ArrayRef) -> SfResult<(ArrayRef, bool)> {
+    let unsupported = |ty: &DataType| {
+        SfError::not_supported(format!(
+            "COPY of the Parquet column '{name}' of type {ty} ('{file}')"
+        ))
+    };
+    // Not a "safe" cast: that one turns a value out of range into NULL.
+    let strict = arrow::compute::CastOptions {
+        safe: false,
+        ..Default::default()
+    };
+    let cast = |to: &DataType| {
+        arrow::compute::cast_with_options(column, to, &strict).map_err(|e| {
+            SfError::not_supported(format!(
+                "COPY of a value of the Parquet column '{name}' of type {} ('{file}'): {e}",
+                column.data_type()
+            ))
+        })
+    };
+    // One text form for each family of types.
+    Ok(match column.data_type() {
+        DataType::Boolean | DataType::Utf8 | DataType::Null | DataType::Decimal128(_, _) => {
+            (column.clone(), false)
+        }
+        DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64 => {
+            (cast(&DataType::Int64)?, false)
+        }
+        DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64 => {
+            (cast(&DataType::UInt64)?, false)
+        }
+        DataType::Float16 | DataType::Float32 | DataType::Float64 => {
+            (cast(&DataType::Float64)?, false)
+        }
+        DataType::LargeUtf8 | DataType::Utf8View => (cast(&DataType::Utf8)?, false),
+        DataType::Dictionary(_, value)
+            if matches!(**value, DataType::Utf8 | DataType::LargeUtf8) =>
+        {
+            (cast(&DataType::Utf8)?, false)
+        }
+        DataType::Binary
+        | DataType::LargeBinary
+        | DataType::FixedSizeBinary(_)
+        | DataType::BinaryView => (cast(&DataType::Binary)?, false),
+        DataType::Date32 | DataType::Date64 => (cast(&DataType::Date32)?, false),
+        DataType::Time32(_) | DataType::Time64(_) => {
+            (cast(&DataType::Time64(TimeUnit::Nanosecond))?, false)
+        }
+        DataType::Timestamp(_, zone) => (
+            cast(&DataType::Timestamp(TimeUnit::Nanosecond, zone.clone()))?,
+            zone.is_some(),
+        ),
+        other => return Err(unsupported(other)),
+    })
+}
+
+/// One Arrow column as text values. `binary_as_text` reads bytes without a
+/// string type as UTF-8 text; otherwise they become hexadecimal.
+fn column_text(
+    file: &str,
+    name: &str,
+    column: &ArrayRef,
+    binary_as_text: bool,
+) -> SfResult<Vec<Option<String>>> {
+    let unsupported = |ty: &DataType| {
+        SfError::not_supported(format!(
+            "COPY of the Parquet column '{name}' of type {ty} ('{file}')"
+        ))
+    };
+    let (column, tz) = one_type(file, name, column)?;
+    let rows = 0..column.len();
+    let each = |text: &dyn Fn(usize) -> SfResult<String>| -> SfResult<Vec<Option<String>>> {
+        rows.clone()
+            .map(|i| column.is_valid(i).then(|| text(i)).transpose())
+            .collect()
+    };
+    match column.data_type() {
+        DataType::Null => Ok(vec![None; column.len()]),
+        DataType::Boolean => each(&|i| Ok(column.as_boolean().value(i).to_string())),
+        DataType::Int64 => each(&|i| Ok(column.as_primitive::<Int64Type>().value(i).to_string())),
+        DataType::UInt64 => each(&|i| Ok(column.as_primitive::<UInt64Type>().value(i).to_string())),
+        DataType::Float64 => each(&|i| {
+            let value = column.as_primitive::<Float64Type>().value(i);
+            Ok(if value.is_nan() {
+                "NaN".to_string()
+            } else if value.is_infinite() {
+                if value > 0.0 { "inf" } else { "-inf" }.to_string()
+            } else {
+                format!("{value:?}")
+            })
+        }),
+        DataType::Decimal128(_, scale) => each(&|i| {
+            Ok(decimal_text(
+                column.as_primitive::<Decimal128Type>().value(i),
+                *scale,
+            ))
+        }),
+        DataType::Utf8 => each(&|i| Ok(column.as_string::<i32>().value(i).to_string())),
+        DataType::Binary => each(&|i| {
+            let bytes = column.as_binary::<i32>().value(i);
+            if binary_as_text {
+                String::from_utf8(bytes.to_vec()).map_err(|_| {
+                    SfError::not_supported(format!(
+                        "COPY of bytes that are not UTF-8 text in the Parquet column '{name}' \
+                         with BINARY_AS_TEXT = TRUE ('{file}')"
+                    ))
+                })
+            } else {
+                Ok(civil::hex_text(bytes))
+            }
+        }),
+        DataType::Date32 => each(&|i| {
+            Ok(civil::date_text(
+                column.as_primitive::<Date32Type>().value(i),
+            ))
+        }),
+        DataType::Time64(_) => each(&|i| {
+            Ok(civil::time_text(
+                column.as_primitive::<Time64NanosecondType>().value(i),
+            ))
+        }),
+        DataType::Timestamp(_, _) => each(&|i| {
+            let nanos = column.as_primitive::<TimestampNanosecondType>().value(i);
+            let text = civil::timestamp_text(i128::from(nanos));
+            // A timestamp with a zone is an instant, kept in UTC.
+            Ok(if tz { format!("{text} +00:00") } else { text })
+        }),
+        other => Err(unsupported(other)),
+    }
+}
+
+/// The columns of a Parquet file as text.
+///
+/// # Errors
+/// `SNOWMOCK-0001` for a column of a nested or otherwise unsupported type.
+pub fn parquet(file: &str, batches: &[RecordBatch], binary_as_text: bool) -> SfResult<Columns> {
+    let Some(first) = batches.first() else {
+        return Ok(Columns {
+            names: Vec::new(),
+            values: Vec::new(),
+            rows: 0,
+        });
+    };
+    let schema = first.schema();
+    let names: Vec<String> = schema.fields().iter().map(|f| f.name().clone()).collect();
+    let mut values = vec![Vec::new(); names.len()];
+    let mut rows = 0;
+    for batch in batches {
+        rows += batch.num_rows();
+        for ((name, column), out) in names.iter().zip(batch.columns()).zip(&mut values) {
+            out.extend(column_text(file, name, column, binary_as_text)?);
+        }
+    }
+    Ok(Columns {
+        names,
+        values,
+        rows,
+    })
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -477,6 +669,104 @@ mod tests {
             ..CsvFormat::default()
         };
         assert_eq!(fields("\"C:\\tmp\"\n", &f), vec![row(&[Some("C:\\tmp")])]);
+    }
+
+    #[test]
+    fn parquet_values_become_the_text_a_cast_reads() {
+        use arrow::array::{
+            BinaryArray, BooleanArray, Date32Array, Decimal128Array, Float64Array, Int32Array,
+            ListArray, StringArray, TimestampMicrosecondArray,
+        };
+        use arrow::datatypes::Int32Type;
+        use std::sync::Arc;
+
+        let columns: Vec<(&str, ArrayRef)> = vec![
+            (
+                "i",
+                Arc::new(Int32Array::from(vec![Some(1), None, Some(-7)])),
+            ),
+            ("f", Arc::new(Float64Array::from(vec![1.5, f64::NAN, 1e21]))),
+            (
+                "s",
+                Arc::new(StringArray::from(vec![Some("a'b"), Some(""), None])),
+            ),
+            ("b", Arc::new(BooleanArray::from(vec![true, false, true]))),
+            ("d", Arc::new(Date32Array::from(vec![0, 19_000, -1]))),
+            (
+                "n",
+                Arc::new(
+                    Decimal128Array::from(vec![12_345, -5, 0])
+                        .with_precision_and_scale(10, 2)
+                        .unwrap(),
+                ),
+            ),
+            (
+                "t",
+                Arc::new(TimestampMicrosecondArray::from(vec![
+                    0,
+                    1_700_000_000_123_456,
+                    -1,
+                ])),
+            ),
+            (
+                "z",
+                Arc::new(TimestampMicrosecondArray::from(vec![0, 1, 2]).with_timezone("UTC")),
+            ),
+            (
+                "x",
+                Arc::new(BinaryArray::from(vec![b"ab".as_slice(), b"", b"z"])),
+            ),
+        ];
+        let batch = RecordBatch::try_from_iter(columns).unwrap();
+        let read = parquet("f.parquet", std::slice::from_ref(&batch), false).unwrap();
+        assert_eq!(read.rows, 3);
+        assert_eq!(read.names, ["i", "f", "s", "b", "d", "n", "t", "z", "x"]);
+        let texts = |i: usize| -> Vec<Option<&str>> {
+            read.values[i].iter().map(Option::as_deref).collect()
+        };
+        assert_eq!(texts(0), [Some("1"), None, Some("-7")]);
+        assert_eq!(texts(1), [Some("1.5"), Some("NaN"), Some("1e21")]);
+        assert_eq!(texts(2), [Some("a'b"), Some(""), None]);
+        assert_eq!(texts(3), [Some("true"), Some("false"), Some("true")]);
+        assert_eq!(
+            texts(4),
+            [Some("1970-01-01"), Some("2022-01-08"), Some("1969-12-31")]
+        );
+        assert_eq!(texts(5), [Some("123.45"), Some("-0.05"), Some("0.00")]);
+        assert_eq!(
+            texts(6),
+            [
+                Some("1970-01-01 00:00:00.000000000"),
+                Some("2023-11-14 22:13:20.123456000"),
+                Some("1969-12-31 23:59:59.999999000")
+            ]
+        );
+        assert_eq!(texts(7)[1], Some("1970-01-01 00:00:00.000001000 +00:00"));
+        assert_eq!(texts(8), [Some("6162"), Some(""), Some("7A")]);
+        // Bytes read as text.
+        let as_text = parquet("f.parquet", &[batch], true).unwrap();
+        assert_eq!(as_text.values[8][0].as_deref(), Some("ab"));
+
+        // A timestamp that nanoseconds can't hold is an error, not NULL.
+        let far: ArrayRef = Arc::new(TimestampMicrosecondArray::from(vec![
+            253_402_214_400_000_000,
+        ]));
+        let far = RecordBatch::try_from_iter(vec![("t", far)]).unwrap();
+        assert_eq!(
+            parquet("f.parquet", &[far], false).unwrap_err().code,
+            "SNOWMOCK-0001"
+        );
+
+        // Nested values need a VARIANT, which is refused for now.
+        let list: ArrayRef = Arc::new(ListArray::from_iter_primitive::<Int32Type, _, _>(vec![
+            Some(vec![Some(1)]),
+        ]));
+        let nested = RecordBatch::try_from_iter(vec![("l", list)]).unwrap();
+        assert_eq!(
+            parquet("f.parquet", &[nested], false).unwrap_err().code,
+            "SNOWMOCK-0001"
+        );
+        assert_eq!(parquet("f.parquet", &[], false).unwrap().rows, 0);
     }
 
     fn gzip(bytes: &[u8]) -> Vec<u8> {
