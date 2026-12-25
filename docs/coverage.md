@@ -193,7 +193,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`COMMENT`](https://docs.snowflake.com/en/sql-reference/sql/comment) | Not supported |
 | [`COMMIT`](https://docs.snowflake.com/en/sql-reference/sql/commit) | Emulated |
 | [`COPY FILES`](https://docs.snowflake.com/en/sql-reference/sql/copy-files) | Not supported |
-| [`COPY INTO <location>`](https://docs.snowflake.com/en/sql-reference/sql/copy-into-location) | Not supported |
+| [`COPY INTO <location>`](https://docs.snowflake.com/en/sql-reference/sql/copy-into-location) | Emulated |
 | [`COPY INTO <table>`](https://docs.snowflake.com/en/sql-reference/sql/copy-into-table) | Emulated |
 | [`CREATE <object>`](https://docs.snowflake.com/en/sql-reference/sql/create) | Not supported |
 | [`CREATE <object> ... CLONE`](https://docs.snowflake.com/en/sql-reference/sql/create-clone) | Not supported |

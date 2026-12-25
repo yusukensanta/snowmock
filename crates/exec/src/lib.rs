@@ -69,6 +69,7 @@ mod time_scale;
 mod timestamp_scale;
 mod timestamp_tz;
 mod unions;
+pub mod unload;
 pub mod variant;
 mod week;
 mod widen;
