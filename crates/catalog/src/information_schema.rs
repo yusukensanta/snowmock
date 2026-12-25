@@ -15,6 +15,7 @@ mod columns;
 
 use snowmock_core::{SfError, SfResult, SfType, Timestamp, Value};
 
+use crate::constraint::{Constraint, ConstraintKind, is_alive};
 use crate::{CatalogObject, ColumnDef, MetadataStore, PartitionMeta, Table, TableKind, routine};
 
 /// The schema's name in every database.
@@ -48,6 +49,26 @@ pub struct View {
 
 /// The views that can be queried.
 pub const VIEWS: &[View] = &[
+    View {
+        name: "INFORMATION_SCHEMA_CATALOG_NAME",
+        docs: "https://docs.snowflake.com/en/sql-reference/info-schema/information_schema_catalog_name",
+        columns: columns::INFORMATION_SCHEMA_CATALOG_NAME,
+    },
+    View {
+        name: "PROCEDURES",
+        docs: "https://docs.snowflake.com/en/sql-reference/info-schema/procedures",
+        columns: columns::PROCEDURES,
+    },
+    View {
+        name: "REFERENTIAL_CONSTRAINTS",
+        docs: "https://docs.snowflake.com/en/sql-reference/info-schema/referential_constraints",
+        columns: columns::REFERENTIAL_CONSTRAINTS,
+    },
+    View {
+        name: "TABLE_CONSTRAINTS",
+        docs: "https://docs.snowflake.com/en/sql-reference/info-schema/table_constraints",
+        columns: columns::TABLE_CONSTRAINTS,
+    },
     View {
         name: "DATABASES",
         docs: "https://docs.snowflake.com/en/sql-reference/info-schema/databases",
@@ -119,15 +140,12 @@ const NOT_YET: &[&str] = &[
     "HYBRID_TABLES",
     "INDEXES",
     "INDEX_COLUMNS",
-    "INFORMATION_SCHEMA_CATALOG_NAME",
     "LISTINGS",
     "LOAD_HISTORY",
     "MODEL_VERSIONS",
     "OBJECT_PRIVILEGES",
     "PACKAGES",
     "PIPES",
-    "PROCEDURES",
-    "REFERENTIAL_CONSTRAINTS",
     "REPLICATION_DATABASES",
     "REPLICATION_GROUPS",
     "SEMANTIC_DIMENSIONS",
@@ -139,7 +157,6 @@ const NOT_YET: &[&str] = &[
     "SEMANTIC_VIEW_IMPORTS",
     "SERVICES",
     "SHARES",
-    "TABLE_CONSTRAINTS",
     "TABLE_PRIVILEGES",
     "TABLE_STORAGE_METRICS",
     "TYPES",
@@ -241,6 +258,12 @@ pub fn rows(store: &dyn MetadataStore, database: &str, view: &View) -> SfResult<
         "STAGES" => stages(store, database)?,
         "FILE_FORMATS" => file_formats(store, database)?,
         "FUNCTIONS" => functions(store, database)?,
+        "PROCEDURES" => procedures(store, database)?,
+        "TABLE_CONSTRAINTS" => table_constraints(store, database)?,
+        "REFERENTIAL_CONSTRAINTS" => referential_constraints(store, database)?,
+        "INFORMATION_SCHEMA_CATALOG_NAME" => {
+            vec![Row::new(columns::INFORMATION_SCHEMA_CATALOG_NAME).text("CATALOG_NAME", database)]
+        }
         other => {
             return Err(SfError::internal(format!(
                 "no rows for the view {SCHEMA}.{other}"
@@ -478,6 +501,75 @@ fn functions(store: &dyn MetadataStore, database: &str) -> SfResult<Vec<Row>> {
                 .no(&["IS_DATA_METRIC", "IS_AGGREGATE"])
         })
         .collect())
+}
+
+fn procedures(store: &dyn MetadataStore, database: &str) -> SfResult<Vec<Row>> {
+    Ok(store
+        .objects("PROCEDURE", Some(database), None)?
+        .iter()
+        .map(|o| routine_row(columns::PROCEDURES, "PROCEDURE", o))
+        .collect())
+}
+
+/// A row about the constraint `c` of `t`, with what both views have.
+fn constraint_row(columns: &'static [ViewColumn], t: &Table, c: &Constraint) -> Row {
+    Row::new(columns)
+        .text("CONSTRAINT_CATALOG", &t.database)
+        .text("CONSTRAINT_SCHEMA", &t.schema)
+        .text("CONSTRAINT_NAME", &c.name)
+        .at("CREATED", c.created_on())
+        .at("LAST_ALTERED", c.created_on())
+}
+
+fn table_constraints(store: &dyn MetadataStore, database: &str) -> SfResult<Vec<Row>> {
+    let mut rows = Vec::new();
+    for t in store.tables(Some(database), None)? {
+        for c in &t.constraints {
+            if !is_alive(store, c)? {
+                continue;
+            }
+            let kind = match c.kind {
+                ConstraintKind::PrimaryKey => "PRIMARY KEY",
+                ConstraintKind::Unique => "UNIQUE",
+                ConstraintKind::ForeignKey { .. } => "FOREIGN KEY",
+            };
+            rows.push(
+                constraint_row(columns::TABLE_CONSTRAINTS, &t, c)
+                    .text("TABLE_CATALOG", &t.database)
+                    .text("TABLE_SCHEMA", &t.schema)
+                    .text("TABLE_NAME", &t.name)
+                    .text("CONSTRAINT_TYPE", kind)
+                    .yes_no("INITIALLY_DEFERRED", true)
+                    .no(&["IS_DEFERRABLE", "ENFORCED", "RELY"]),
+            );
+        }
+    }
+    Ok(rows)
+}
+
+fn referential_constraints(store: &dyn MetadataStore, database: &str) -> SfResult<Vec<Row>> {
+    let mut rows = Vec::new();
+    for t in store.tables(Some(database), None)? {
+        for c in &t.constraints {
+            let ConstraintKind::ForeignKey { table, key, .. } = &c.kind else {
+                continue;
+            };
+            let [parent_database, parent_schema, _] = table;
+            if !is_alive(store, c)? {
+                continue;
+            }
+            rows.push(
+                constraint_row(columns::REFERENTIAL_CONSTRAINTS, &t, c)
+                    .text("UNIQUE_CONSTRAINT_CATALOG", parent_database)
+                    .text("UNIQUE_CONSTRAINT_SCHEMA", parent_schema)
+                    .text("UNIQUE_CONSTRAINT_NAME", key)
+                    .text("MATCH_OPTION", "FULL")
+                    .text("UPDATE_RULE", "NO ACTION")
+                    .text("DELETE_RULE", "NO ACTION"),
+            );
+        }
+    }
+    Ok(rows)
 }
 
 fn schemata(store: &dyn MetadataStore, database: &str) -> SfResult<Vec<Row>> {
