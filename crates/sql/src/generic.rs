@@ -23,7 +23,7 @@
 use std::collections::BTreeMap;
 
 use snowmock_catalog::object_types::{self, ObjectType, Verb};
-use snowmock_catalog::show::ShowFilter;
+use snowmock_catalog::show::{ShowFilter, checked_limit};
 use snowmock_catalog::{CreateMode, routine, typed};
 use snowmock_core::{Ident, SfError, SfResult, SfType};
 use sqlparser::dialect::SnowflakeDialect;
@@ -31,7 +31,7 @@ use sqlparser::tokenizer::{Location, Span, Token, Tokenizer};
 
 use crate::names::ObjName;
 use crate::types::sf_type;
-use crate::{Compiled, ParamScope, ShowColumnsIn as ColumnsOf, ShowScope};
+use crate::{Compiled, ParamScope, ShowColumnsIn as ColumnsOf, ShowScope, ShownKeys, TableChange};
 use crate::{session, variable};
 
 /// Words that may sit between `CREATE [OR REPLACE]` and the object type.
@@ -691,7 +691,37 @@ const SECURABLE: &[&str] = &[
     "PROCEDURE",
 ];
 
+/// `ALTER TABLE [IF EXISTS] <t> RENAME CONSTRAINT <old> TO <new>`, after
+/// `ALTER`: sqlparser doesn't read it. `None` for any other statement.
+fn rename_constraint(c: &Cursor<'_>) -> Option<SfResult<Compiled>> {
+    let mut c = c.clone();
+    if !c.eat(&["TABLE"]) {
+        return None;
+    }
+    let if_exists = c.eat(&["IF", "EXISTS"]);
+    let table = name(&mut c, 3).ok()?;
+    if !c.eat(&["RENAME", "CONSTRAINT"]) {
+        return None;
+    }
+    Some((|| {
+        let old = name(&mut c, 1)?.last().to_string();
+        if !c.eat(&["TO"]) {
+            return Err(syntax("expected TO"));
+        }
+        let new = name(&mut c, 1)?.last().to_string();
+        end(&c)?;
+        Ok(Compiled::AlterTable {
+            name: table,
+            if_exists,
+            changes: vec![TableChange::RenameConstraint { old, new }],
+        })
+    })())
+}
+
 fn alter(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
+    if let Some(renamed) = rename_constraint(c) {
+        return Some(renamed);
+    }
     let ty = match type_after(c, Verb::Alter)? {
         Ok(ty) => ty,
         Err(e) => return Some(Err(e)),
@@ -933,7 +963,7 @@ fn show_scope(c: &mut Cursor<'_>) -> SfResult<ShowScope> {
     })
 }
 
-/// `[STARTS WITH '<p>'] [LIMIT <n>]`.
+/// `[STARTS WITH '<p>'] [LIMIT <n> [FROM '<name>']]`.
 fn starts_and_limit(c: &mut Cursor<'_>, filter: &mut ShowFilter) -> SfResult<()> {
     if c.eat(&["STARTS", "WITH"]) {
         filter.starts_with = Some(string_lit(c)?);
@@ -941,9 +971,12 @@ fn starts_and_limit(c: &mut Cursor<'_>, filter: &mut ShowFilter) -> SfResult<()>
     if c.eat(&["LIMIT"]) {
         match c.next() {
             Some(Token::Number(n, _)) => {
-                filter.limit = Some(n.parse().map_err(|_| syntax("invalid LIMIT"))?);
+                filter.limit = Some(checked_limit(n)?);
             }
             _ => return Err(syntax("expected a number after LIMIT")),
+        }
+        if c.eat(&["FROM"]) {
+            filter.after = Some(string_lit(c)?);
         }
     }
     Ok(())
@@ -964,6 +997,36 @@ fn show_relations(c: &mut Cursor<'_>) -> SfResult<Compiled> {
     Ok(Compiled::ShowRelations { scope, filter })
 }
 
+/// What follows `IN` for columns and keys: a scope, or `[TABLE | VIEW] <name>`.
+fn relation_or_scope(c: &mut Cursor<'_>) -> SfResult<ColumnsOf> {
+    let scoped = matches!(
+        c.word_at(0).as_deref(),
+        Some("ACCOUNT" | "DATABASE" | "SCHEMA")
+    );
+    Ok(if scoped {
+        ColumnsOf::Scope(show_scope(c)?)
+    } else {
+        let word = c.eat(&["TABLE"]) || c.eat(&["VIEW"]);
+        if word && (c.done() || c.word_at(0).is_some_and(|w| w == "LIMIT" || w == "STARTS")) {
+            // Every table of the account (recorded 2026-12-25).
+            return Ok(ColumnsOf::Scope(ShowScope::Account));
+        }
+        ColumnsOf::Relation(name(c, 3)?)
+    })
+}
+
+/// `SHOW ... KEYS [IN ...]`, after `KEYS`. There is no `LIKE` (recorded
+/// 2026-12-25).
+fn show_keys(c: &mut Cursor<'_>, keys: ShownKeys) -> SfResult<Compiled> {
+    let within = if c.eat(&["IN"]) {
+        relation_or_scope(c)?
+    } else {
+        ColumnsOf::Scope(ShowScope::Default)
+    };
+    end(c)?;
+    Ok(Compiled::ShowKeys { keys, within })
+}
+
 /// `SHOW COLUMNS [LIKE '<p>'] [IN { ACCOUNT | DATABASE [<db>] | SCHEMA [<s>] |
 /// [TABLE | VIEW] <name> }]`, after the keyword. A name alone is a table's.
 fn show_columns(c: &mut Cursor<'_>) -> SfResult<Compiled> {
@@ -973,16 +1036,7 @@ fn show_columns(c: &mut Cursor<'_>) -> SfResult<Compiled> {
         filter.like = Some(string_lit(c)?);
     }
     if c.eat(&["IN"]) {
-        let scoped = matches!(
-            c.word_at(0).as_deref(),
-            Some("ACCOUNT" | "DATABASE" | "SCHEMA")
-        );
-        within = if scoped {
-            ColumnsOf::Scope(show_scope(c)?)
-        } else {
-            let _ = c.eat(&["TABLE"]) || c.eat(&["VIEW"]);
-            ColumnsOf::Relation(name(c, 3)?)
-        };
+        within = relation_or_scope(c)?;
     }
     starts_and_limit(c, &mut filter)?;
     end(c)?;
@@ -994,6 +1048,16 @@ fn show(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
     if c.eat(&["COLUMNS"]) {
         // TERSE changes nothing here (recorded 2026-12-25).
         return Some(show_columns(c));
+    }
+    for (word, keys) in [
+        ("PRIMARY", ShownKeys::Primary),
+        ("UNIQUE", ShownKeys::Unique),
+        ("IMPORTED", ShownKeys::Imported),
+        ("EXPORTED", ShownKeys::Exported),
+    ] {
+        if c.eat(&[word, "KEYS"]) {
+            return Some(show_keys(c, keys));
+        }
     }
     if c.eat(&["OBJECTS"]) {
         return Some(show_relations(c).map(|shown| if terse { shown.terse() } else { shown }));

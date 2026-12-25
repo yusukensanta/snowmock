@@ -1,6 +1,6 @@
 //! USE, SHOW and DESCRIBE.
 
-use snowmock_catalog::show::ShowFilter;
+use snowmock_catalog::show::{ShowFilter, checked_limit};
 use snowmock_core::{SfError, SfResult};
 use sqlparser::ast::{
     DescribeAlias, Expr, ShowStatementFilter, ShowStatementFilterPosition,
@@ -30,24 +30,16 @@ fn filter(opts: &ShowStatementOptions) -> SfResult<ShowFilter> {
     let limit = match &opts.limit {
         None => None,
         Some(Expr::Value(v)) => match &v.value {
-            AstValue::Number(n, _) => Some(n.parse::<usize>().map_err(|_| {
-                SfError::new(
-                    "001003",
-                    "42000",
-                    format!("SQL compilation error:\ninvalid LIMIT {n}"),
-                )
-            })?),
+            AstValue::Number(n, _) => Some(checked_limit(n)?),
             _ => return Err(SfError::not_supported("non-numeric LIMIT")),
         },
         Some(_) => return Err(SfError::not_supported("non-literal LIMIT")),
     };
-    if opts.limit_from.is_some() {
-        return Err(SfError::not_supported("SHOW ... LIMIT ... FROM"));
-    }
     Ok(ShowFilter {
         like,
         starts_with: opts.starts_with.as_ref().map(string_value).transpose()?,
         limit,
+        after: opts.limit_from.as_ref().map(string_value).transpose()?,
     })
 }
 

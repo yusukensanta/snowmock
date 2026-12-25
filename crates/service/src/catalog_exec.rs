@@ -8,6 +8,7 @@
 
 use std::cell::{Cell, RefCell};
 
+use snowmock_catalog::constraint::{self, ConstraintKind};
 use snowmock_catalog::object_types::{ObjectType, Scope};
 use snowmock_catalog::parameters::{self, ParamLevel};
 use snowmock_catalog::show::{self, Current, ShowColumn, ShowFilter, ShowResult};
@@ -19,7 +20,8 @@ use snowmock_catalog::{sequence, typed};
 use snowmock_core::{SfError, SfResult, SfType, Timestamp, Value};
 use snowmock_exec::ScanStats;
 use snowmock_sql::{
-    Compiled, DropKind, ObjName, ObjectAlter, ParamScope, ShowScope, TableChange, UseTarget,
+    Compiled, DropKind, NewConstraint, ObjName, ObjectAlter, ParamScope, ShowScope, TableChange,
+    UseTarget,
 };
 
 use crate::gate::{Lane, Turn};
@@ -209,6 +211,7 @@ impl CatalogExec<'_> {
             | Compiled::ShowTables { .. }
             | Compiled::ShowRelations { .. }
             | Compiled::ShowColumns { .. }
+            | Compiled::ShowKeys { .. }
             | Compiled::ShowTerse(_)
             | Compiled::ShowParameters { .. }
             | Compiled::ShowObjects { .. }
@@ -250,8 +253,9 @@ impl CatalogExec<'_> {
                 mode,
                 kind,
                 columns,
+                constraints,
                 comment,
-            } => self.create_table(&name, mode, kind, columns, comment),
+            } => self.create_table(&name, mode, kind, (columns, constraints), comment),
             Compiled::Drop {
                 kind,
                 name,
@@ -275,6 +279,7 @@ impl CatalogExec<'_> {
             Compiled::ShowTables { scope, filter } => self.show_tables(scope, &filter),
             Compiled::ShowRelations { scope, filter } => self.show_relations(scope, &filter),
             Compiled::ShowColumns { within, filter } => self.show_columns(within, &filter),
+            Compiled::ShowKeys { keys, within } => self.show_keys(keys, within),
             Compiled::ShowTerse(shown) => self.show_terse(*shown),
             Compiled::ShowParameters { scope, filter } => self.show_parameters(scope, &filter),
             Compiled::Query(query) => self.run_query(query),
@@ -330,7 +335,7 @@ impl CatalogExec<'_> {
         name: &ObjName,
         mode: CreateMode,
         kind: TableKind,
-        mut columns: Vec<ColumnDef>,
+        (mut columns, constraints): (Vec<ColumnDef>, Vec<NewConstraint>),
         comment: Option<String>,
     ) -> SfResult<Output> {
         let (database, schema, name) = self.resolve_table(name, "CREATE TABLE")?;
@@ -344,7 +349,7 @@ impl CatalogExec<'_> {
                 self.bind_default(column)?;
             }
         }
-        let table = Table {
+        let mut table = Table {
             database,
             schema,
             name,
@@ -353,8 +358,14 @@ impl CatalogExec<'_> {
             owner: self.context.role.clone(),
             comment,
             columns,
+            constraints: Vec::new(),
             changed: Some(self.changed()),
         };
+        if !kept {
+            for new in constraints {
+                self.add_constraint(&mut table, new)?;
+            }
+        }
         let name = table.name.clone();
         let created = self.store.create_table(table, mode)?;
         Ok(Self::created(created, "Table", &name))
@@ -1024,9 +1035,25 @@ impl CatalogExec<'_> {
                                 format!("SQL compilation error:\ninvalid identifier '{col}'"),
                             ));
                         }
+                        // A key goes with any of its columns (recorded 2026-12-25).
+                        constraint::remove(&mut table, |c| c.columns.contains(&col));
                     }
                     if table.columns.is_empty() {
                         return Err(SfError::not_supported("dropping every column of a table"));
+                    }
+                }
+                TableChange::AddConstraint(new) => self.add_constraint(&mut table, new)?,
+                TableChange::RenameConstraint { old, new } => {
+                    constraint::rename(&mut table, &old, &new)?;
+                }
+                TableChange::DropConstraint(name) => {
+                    let found = constraint::remove(&mut table, |c| match &name {
+                        Some(name) => c.name == *name,
+                        None => c.kind == ConstraintKind::PrimaryKey,
+                    });
+                    if !found {
+                        let name = name.as_deref().unwrap_or("primary key");
+                        return Err(constraint::no_constraint(name));
                     }
                 }
                 TableChange::RenameTo(new) => {

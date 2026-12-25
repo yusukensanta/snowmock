@@ -19,6 +19,7 @@ fn table(schema: &str, name: &str, kind: TableKind, columns: Vec<ColumnDef>) -> 
         owner: "SYSADMIN".into(),
         comment: Some("a table".into()),
         columns,
+        constraints: Vec::new(),
         changed: Some(Changed {
             altered_on: ALTERED,
             ddl_on: DDL,

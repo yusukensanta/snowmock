@@ -46,6 +46,7 @@ CREATE TABLE IF NOT EXISTS tables (
     altered_on INTEGER,
     ddl_on     INTEGER,
     ddl_by     TEXT,
+    constraints TEXT,
     PRIMARY KEY (database, schema, name),
     FOREIGN KEY (database, schema) REFERENCES schemas(database, name) ON DELETE CASCADE
 );
@@ -107,6 +108,7 @@ const ADDED_TO_TABLES: &[(&str, &str)] = &[
     ("altered_on", "INTEGER"),
     ("ddl_on", "INTEGER"),
     ("ddl_by", "TEXT"),
+    ("constraints", "TEXT"),
 ];
 
 const OBJECT_COLUMNS: &str = "kind, database, schema, name, signature, subtype, created_on, owner, comment, properties, definition";
@@ -236,7 +238,7 @@ type RawTable = (
     String,
     Option<String>,
     String,
-    (Option<i64>, Option<i64>, Option<String>),
+    (Option<i64>, Option<i64>, Option<String>, Option<String>),
 );
 
 fn row_table(r: &rusqlite::Row<'_>) -> rusqlite::Result<RawTable> {
@@ -249,12 +251,13 @@ fn row_table(r: &rusqlite::Row<'_>) -> rusqlite::Result<RawTable> {
         r.get(5)?,
         r.get(6)?,
         r.get(7)?,
-        (r.get(8)?, r.get(9)?, r.get(10)?),
+        (r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?),
     ))
 }
 
 fn table_from_raw(raw: RawTable) -> SfResult<Table> {
-    let (database, schema, name, kind, created_on, owner, comment, columns, changed) = raw;
+    let (database, schema, name, kind, created_on, owner, comment, columns, changes) = raw;
+    let (altered_on, ddl_on, ddl_by, constraints) = changes;
     let stored: Vec<StoredColumn> = serde_json::from_str(&columns)
         .map_err(|e| SfError::internal(format!("bad column JSON for {name}: {e}")))?;
     let columns = stored
@@ -283,7 +286,8 @@ fn table_from_raw(raw: RawTable) -> SfResult<Table> {
         owner,
         comment,
         columns,
-        changed: match changed {
+        constraints: Vec::new(),
+        changed: match (altered_on, ddl_on, ddl_by) {
             (Some(altered_on), Some(ddl_on), ddl_by) => Some(Changed {
                 altered_on: Timestamp::from_micros(altered_on),
                 ddl_on: Timestamp::from_micros(ddl_on),
@@ -293,6 +297,12 @@ fn table_from_raw(raw: RawTable) -> SfResult<Table> {
         },
     };
     table.assign_column_ids();
+    table.constraints = match constraints {
+        Some(json) => serde_json::from_str(&json).map_err(|e| {
+            SfError::internal(format!("bad constraint JSON for {}: {e}", table.name))
+        })?,
+        None => crate::constraint::from_marks(&table),
+    };
     Ok(table)
 }
 
@@ -316,12 +326,15 @@ fn columns_json(table: &Table) -> SfResult<String> {
     serde_json::to_string(&stored).map_err(|e| SfError::internal(e.to_string()))
 }
 
-const TABLE_COLUMNS: &str =
-    "database, schema, name, kind, created_on, owner, comment, columns, altered_on, ddl_on, ddl_by";
+fn constraints_json(table: &Table) -> SfResult<String> {
+    serde_json::to_string(&table.constraints).map_err(|e| SfError::internal(e.to_string()))
+}
+
+const TABLE_COLUMNS: &str = "database, schema, name, kind, created_on, owner, comment, columns, altered_on, ddl_on, ddl_by, constraints";
 
 fn insert_table(conn: &Connection, t: &Table) -> SfResult<()> {
     conn.execute(
-        &format!("INSERT INTO tables ({TABLE_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)"),
+        &format!("INSERT INTO tables ({TABLE_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)"),
         params![
             t.database,
             t.schema,
@@ -333,7 +346,8 @@ fn insert_table(conn: &Connection, t: &Table) -> SfResult<()> {
             columns_json(t)?,
             t.changed.as_ref().map(|c| c.altered_on.as_micros()),
             t.changed.as_ref().map(|c| c.ddl_on.as_micros()),
-            t.changed.as_ref().and_then(|c| c.ddl_by.as_deref())
+            t.changed.as_ref().and_then(|c| c.ddl_by.as_deref()),
+            constraints_json(t)?
         ],
     )
     .map_err(|e| sql_err(&e))?;
@@ -755,7 +769,7 @@ impl MetadataStore for SqliteStore {
         // the table instead of cascading a delete.
         tx.execute(
             "UPDATE tables SET database = ?1, schema = ?2, name = ?3, kind = ?4, created_on = ?5, \
-             owner = ?6, comment = ?7, columns = ?8, altered_on = max(?12, ifnull(altered_on, ?12)), ddl_on = ?13, ddl_by = ?14 \
+             owner = ?6, comment = ?7, columns = ?8, altered_on = max(?12, ifnull(altered_on, ?12)), ddl_on = ?13, ddl_by = ?14, constraints = ?15 \
              WHERE database = ?9 AND schema = ?10 AND name = ?11",
             params![
                 table.database,
@@ -771,7 +785,8 @@ impl MetadataStore for SqliteStore {
                 name,
                 table.changed.as_ref().map(|c| c.altered_on.as_micros()),
                 table.changed.as_ref().map(|c| c.ddl_on.as_micros()),
-                table.changed.as_ref().and_then(|c| c.ddl_by.as_deref())
+                table.changed.as_ref().and_then(|c| c.ddl_by.as_deref()),
+                constraints_json(&table)?
             ],
         )
         .map_err(|e| sql_err(&e))?;
@@ -1074,7 +1089,7 @@ mod tests {
             r#"[{"name":"A","type":"NUMBER(38,0)","nullable":true,"default":null,"primary_key":false,"unique":false,"comment":null},
                 {"name":"B","type":"VARCHAR(5)","nullable":false,"default":"'x'","primary_key":false,"unique":false,"comment":null}]"#
                 .to_string(),
-            (None, None, None),
+            (None, None, None, None),
         );
         let table = table_from_raw(raw).unwrap();
         let ids: Vec<(u32, &str)> = table
@@ -1095,7 +1110,7 @@ mod tests {
             columns_json(&table)
                 .unwrap()
                 .replace("\"id\":1", "\"id\":7"),
-            (Some(1), Some(1), None),
+            (Some(1), Some(1), None, None),
         ))
         .unwrap();
         assert_eq!(again.columns[0].id, 7);

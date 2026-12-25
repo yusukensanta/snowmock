@@ -6,6 +6,7 @@
 //!
 //! Tables are metadata only until the storage layer lands in M2.
 
+pub mod constraint;
 pub mod information_schema;
 pub mod load;
 pub mod memory;
@@ -92,6 +93,12 @@ mod conformance {
                     ..ColumnDef::new("NOTE", SfType::Varchar { length: 30 })
                 },
             ],
+            constraints: vec![constraint::Constraint::new(
+                "PK".into(),
+                constraint::ConstraintKind::PrimaryKey,
+                vec!["ID".into()],
+                Timestamp::from_micros(3),
+            )],
             changed: Some(Changed {
                 altered_on: Timestamp::from_micros(5),
                 ddl_on: Timestamp::from_micros(4),

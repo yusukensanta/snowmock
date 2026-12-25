@@ -3,9 +3,9 @@
 
 use snowmock_catalog::information_schema;
 use snowmock_catalog::show::{self, SHOW_TERSE, ShowFilter};
-use snowmock_catalog::{ObjectKey, model::does_not_exist};
+use snowmock_catalog::{ObjectKey, Table, model::does_not_exist};
 use snowmock_core::{SfError, SfResult, Value};
-use snowmock_sql::{Compiled, ObjName, ShowColumnsIn, ShowScope};
+use snowmock_sql::{Compiled, ShowColumnsIn, ShowScope};
 
 use crate::catalog_exec::{CatalogExec, Output};
 
@@ -57,59 +57,110 @@ impl CatalogExec<'_> {
         within: ShowColumnsIn,
         filter: &ShowFilter,
     ) -> SfResult<Output> {
-        let (database, schema) = match within {
-            ShowColumnsIn::Relation(name) => return self.columns_of(&name, filter),
-            // Not the whole database, as for SHOW TABLES (recorded 2026-12-25).
-            ShowColumnsIn::Scope(ShowScope::Default) if self.context.schema.is_some() => {
-                self.show_location(ShowScope::CurrentSchema, "SHOW COLUMNS")?
+        let own = match &within {
+            ShowColumnsIn::Relation(name) => {
+                let (database, schema, view) = self.resolve_table(name, "SHOW COLUMNS")?;
+                if schema == information_schema::SCHEMA && information_schema::is_planned(&view) {
+                    return Err(SfError::not_supported(format!("The view {schema}.{view}")));
+                }
+                self.own_view(name, "SHOW COLUMNS")?
+                    .map(|view| (database, vec![view]))
             }
-            ShowColumnsIn::Scope(scope) => self.show_location(scope, "SHOW COLUMNS")?,
+            ShowColumnsIn::Scope(scope) => {
+                match self.scope_within(scope.clone(), "SHOW COLUMNS")? {
+                    (Some(database), Some(schema)) if schema == information_schema::SCHEMA => {
+                        let mut views: Vec<_> = information_schema::VIEWS.iter().collect();
+                        views.sort_by_key(|view| view.name);
+                        Some((database, views))
+                    }
+                    _ => None,
+                }
+            }
         };
-        if let (Some(database), Some(information_schema::SCHEMA)) = (&database, schema.as_deref()) {
-            let mut views: Vec<_> = information_schema::VIEWS.iter().collect();
-            views.sort_by_key(|view| view.name);
+        if let Some((database, views)) = own {
             return Ok(Output::show(show::show_own_columns(
-                database, &views, filter,
+                &database, &views, filter,
             )));
         }
-        let tables = self.store.tables(database.as_deref(), schema.as_deref())?;
+        let (tables, other) = self.tables_within(within, "SHOW COLUMNS")?;
+        if let Some(kind) = other {
+            return Err(SfError::not_supported(format!("SHOW COLUMNS of a {kind}")));
+        }
         Ok(Output::show(show::show_columns(
             self.store, &tables, filter,
         )?))
     }
 
-    /// `SHOW COLUMNS IN [TABLE | VIEW] <name>`: either word finds a table and
-    /// a view.
-    fn columns_of(&self, name: &ObjName, filter: &ShowFilter) -> SfResult<Output> {
-        let (database, schema, table) = self.resolve_table(name, "SHOW COLUMNS")?;
-        if let Some(view) = self.own_view(name, "SHOW COLUMNS")? {
-            return Ok(Output::show(show::show_own_columns(
-                &database,
-                &[view],
-                filter,
-            )));
+    /// The database and schema that `SHOW COLUMNS` and `SHOW ... KEYS` look in.
+    /// Without an `IN` it is the current schema, not the whole database as for
+    /// `SHOW TABLES` (recorded 2026-12-25).
+    fn scope_within(
+        &self,
+        scope: ShowScope,
+        action: &str,
+    ) -> SfResult<(Option<String>, Option<String>)> {
+        let scope = match scope {
+            ShowScope::Default if self.context.schema.is_some() => ShowScope::CurrentSchema,
+            other => other,
+        };
+        self.show_location(scope, action)
+    }
+
+    /// The tables that `within` means. A name of something that has columns
+    /// and is no table here gives none, and its type.
+    ///
+    /// # Errors
+    /// `002003` when there is nothing of the name.
+    pub(crate) fn tables_within(
+        &self,
+        within: ShowColumnsIn,
+        action: &str,
+    ) -> SfResult<(Vec<Table>, Option<&'static str>)> {
+        let name = match within {
+            ShowColumnsIn::Scope(scope) => {
+                let (database, schema) = self.scope_within(scope, action)?;
+                let tables = self.store.tables(database.as_deref(), schema.as_deref())?;
+                return Ok((tables, None));
+            }
+            ShowColumnsIn::Relation(name) => name,
+        };
+        let (database, schema, table) = self.resolve_table(&name, action)?;
+        if self.store.database(&database)?.is_none() {
+            return Err(does_not_exist("Database", &database));
         }
         if let Some(found) = self.store.table(&database, &schema, &table)? {
-            return Ok(Output::show(show::show_columns(
-                self.store,
-                &[found],
-                filter,
-            )?));
+            return Ok((vec![found], None));
         }
-        let view = ObjectKey {
-            kind: "VIEW".to_string(),
-            database: Some(database.clone()),
-            schema: Some(schema.clone()),
-            name: table.clone(),
-            signature: String::new(),
-        };
-        if self.store.object(&view)?.is_some() {
-            return Err(SfError::not_supported("SHOW COLUMNS of a view"));
+        for kind in OTHER_RELATIONS {
+            let key = ObjectKey {
+                kind: (*kind).to_string(),
+                database: Some(database.clone()),
+                schema: Some(schema.clone()),
+                name: table.clone(),
+                signature: String::new(),
+            };
+            if self.store.object(&key)?.is_some() {
+                return Ok((Vec::new(), Some(*kind)));
+            }
+        }
+        if self.own_view(&name, action)?.is_some() {
+            return Ok((Vec::new(), Some("VIEW")));
         }
         let missing = does_not_exist("Table", &format!("{database}.{schema}.{table}"));
         Err(SfError::new(&missing.code, "42S02", missing.message))
     }
 }
+
+/// The generic object types that are read like tables.
+const OTHER_RELATIONS: &[&str] = &[
+    "VIEW",
+    "MATERIALIZED VIEW",
+    "DYNAMIC TABLE",
+    "EVENT TABLE",
+    "EXTERNAL TABLE",
+    "HYBRID TABLE",
+    "ICEBERG TABLE",
+];
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
@@ -209,6 +260,20 @@ mod tests {
         assert_eq!(s.show("show objects like 'V' in s", "name bytes"), ["V|0"]);
         assert_eq!(s.show("show objects in schema s limit 1", "name"), ["A"]);
         assert_eq!(s.code("show objects in schema nowhere"), "002003");
+        // Pages: names after the one given, by their characters.
+        for (sql, names) in [
+            ("show objects in schema s limit 2 from 'A'", vec!["B", "TM"]),
+            (
+                "show terse objects in schema s limit 9 from 'TM'",
+                vec!["V"],
+            ),
+            ("show tables in schema s limit 9 from 'AA'", vec!["B", "TM"]),
+            ("show tables in schema s limit 9 from 'a'", vec![]),
+        ] {
+            assert_eq!(s.show(sql, "name"), names, "{sql}");
+        }
+        assert_eq!(s.code("show tables limit 0"), "090037");
+        assert_eq!(s.code("show objects limit 10001"), "090154");
     }
 
     #[test]
@@ -275,12 +340,27 @@ mod tests {
         );
         assert_eq!(
             s.show(
-                "show columns in view information_schema.schemata limit 1",
+                "show columns like 'catalog_name' in view information_schema.schemata limit 1",
                 "column_name kind null?"
             ),
             ["CATALOG_NAME|VIEW_COLUMN|NOT_NULL"]
         );
         assert_eq!(s.code("show columns in table nosuch"), "002003");
+        assert_eq!(
+            s.code("show columns in table nodb.information_schema.tables"),
+            "002003"
+        );
+        assert_eq!(
+            s.code("show columns in information_schema.pipes"),
+            "SNOWMOCK-0001"
+        );
+        // LIMIT is accepted and ignored, and TABLE alone is the account.
+        assert_eq!(
+            s.show("show columns in schema s limit 1", "column_name")
+                .len(),
+            4
+        );
+        assert_eq!(s.show("show columns in table", "column_name").len(), 5);
         // A view's columns aren't known yet: no empty answer.
         assert_eq!(s.code("show columns in view v"), "SNOWMOCK-0001");
     }

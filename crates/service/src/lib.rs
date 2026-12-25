@@ -8,6 +8,7 @@
 //! itself; queries that need data will be handed to a warehouse from M2 on.
 
 mod catalog_exec;
+mod constraints;
 mod data_exec;
 mod gate;
 mod info_schema;
@@ -277,6 +278,7 @@ impl StatementKind {
             | Compiled::ShowTables { .. }
             | Compiled::ShowRelations { .. }
             | Compiled::ShowColumns { .. }
+            | Compiled::ShowKeys { .. }
             | Compiled::ShowTerse(_)
             | Compiled::ShowParameters { .. }
             | Compiled::ShowVariables(_)

@@ -5,8 +5,9 @@
 //! Snowflake's exactly. They are checked against the golden files in
 //! `registry/schemas/` (see the tests at the bottom).
 
-use snowmock_core::{SfResult, SfType, Timestamp, Value};
+use snowmock_core::{SfError, SfResult, SfType, Timestamp, Value};
 
+use crate::constraint::{ConstraintKind, TableName};
 use crate::model::{Database, Schema, Table};
 use crate::object::CatalogObject;
 use crate::object_types::{ObjectType, Scope};
@@ -165,6 +166,37 @@ pub struct ShowFilter {
     pub starts_with: Option<String>,
     /// Maximum rows returned.
     pub limit: Option<usize>,
+    /// `LIMIT <n> FROM '<name>'`: only names after this one, by its characters
+    /// (recorded 2026-12-25). Tools read a long list in pages with it.
+    pub after: Option<String>,
+}
+
+/// The number after `LIMIT`.
+///
+/// # Errors
+/// `090037` for 0 and `090154` for more than 10000 (recorded 2026-12-25),
+/// `001003` for no whole number.
+pub fn checked_limit(written: &str) -> SfResult<usize> {
+    let limit: usize = written.parse().map_err(|_| {
+        SfError::new(
+            "001003",
+            "42000",
+            format!("SQL compilation error:\ninvalid LIMIT {written}"),
+        )
+    })?;
+    match limit {
+        0 => Err(SfError::new(
+            "090037",
+            "22023",
+            "page size \"0\" must be greater than 0 in limit clause",
+        )),
+        1..=10_000 => Ok(limit),
+        _ => Err(SfError::new(
+            "090154",
+            "22000",
+            "The LIMIT value for SHOW commands cannot exceed 10,000.",
+        )),
+    }
 }
 
 impl ShowFilter {
@@ -176,6 +208,7 @@ impl ShowFilter {
                 .starts_with
                 .as_deref()
                 .is_none_or(|p| name.starts_with(p))
+            && self.after.as_deref().is_none_or(|after| name > after)
     }
 
     /// The items whose name passes `LIKE` and `STARTS WITH`, up to `LIMIT`.
@@ -667,8 +700,13 @@ pub fn show_own_columns(
 }
 
 /// The rows of `SHOW COLUMNS` that pass `filter`, which is about the columns'
-/// names.
+/// names. Snowflake accepts `LIMIT` here and ignores it (recorded 2026-12-25).
 fn kept_columns(rows: Vec<Vec<Value>>, filter: &ShowFilter) -> ShowResult {
+    let filter = ShowFilter {
+        limit: None,
+        after: None,
+        ..filter.clone()
+    };
     let rows = filter.apply(rows, |row| match &row[2] {
         Value::Text(name) => name,
         _ => "",
@@ -677,6 +715,132 @@ fn kept_columns(rows: Vec<Vec<Value>>, filter: &ShowFilter) -> ShowResult {
         columns: SHOW_COLUMNS,
         rows,
     }
+}
+
+/// Columns of `SHOW PRIMARY KEYS` and `SHOW UNIQUE KEYS` (recorded
+/// 2026-12-25).
+pub const SHOW_KEYS: &[ShowColumn] = &[
+    ltz("created_on"),
+    text("database_name"),
+    text("schema_name"),
+    text("table_name"),
+    text("column_name"),
+    number9("key_sequence"),
+    text("constraint_name"),
+    text("rely"),
+    text("comment"),
+];
+
+/// Columns of `SHOW IMPORTED KEYS` (recorded 2026-12-25) and `SHOW EXPORTED
+/// KEYS`.
+pub const SHOW_FOREIGN_KEYS: &[ShowColumn] = &[
+    ltz("created_on"),
+    text("pk_database_name"),
+    text("pk_schema_name"),
+    text("pk_table_name"),
+    text("pk_column_name"),
+    text("fk_database_name"),
+    text("fk_schema_name"),
+    text("fk_table_name"),
+    text("fk_column_name"),
+    number9("key_sequence"),
+    text("update_rule"),
+    text("delete_rule"),
+    text("fk_name"),
+    text("pk_name"),
+    text("deferrability"),
+    text("rely"),
+    text("comment"),
+];
+
+fn key_sequence(at: usize) -> Value {
+    Value::Number {
+        unscaled: i128::try_from(at + 1).unwrap_or(i128::MAX),
+        scale: 0,
+    }
+}
+
+/// `SHOW PRIMARY KEYS` or `SHOW UNIQUE KEYS` (`kind`) of `tables`: a row for
+/// each column of a key, in the key's order.
+#[must_use]
+pub fn show_keys(tables: &[Table], kind: &ConstraintKind) -> ShowResult {
+    let mut rows = Vec::new();
+    for t in tables {
+        for key in t.constraints.iter().filter(|c| c.kind == *kind) {
+            for (at, column) in key.columns.iter().enumerate() {
+                rows.push(vec![
+                    Value::timestamp_ltz(key.created_on()),
+                    Value::text(&t.database),
+                    Value::text(&t.schema),
+                    Value::text(&t.name),
+                    Value::text(column),
+                    key_sequence(at),
+                    Value::text(&key.name),
+                    Value::text("false"),
+                    Value::Null,
+                ]);
+            }
+        }
+    }
+    ShowResult {
+        columns: SHOW_KEYS,
+        rows,
+    }
+}
+
+/// The foreign keys of `tables` that `wanted` picks by the table they refer
+/// to, as `SHOW IMPORTED KEYS` and `SHOW EXPORTED KEYS` show them. One whose
+/// other table is gone is not shown (recorded 2026-12-25).
+///
+/// # Errors
+/// Metadata store failures.
+pub fn show_foreign_keys(
+    store: &dyn MetadataStore,
+    tables: &[Table],
+    wanted: impl Fn(&TableName) -> bool,
+) -> SfResult<ShowResult> {
+    let mut rows = Vec::new();
+    for t in tables {
+        for c in &t.constraints {
+            let ConstraintKind::ForeignKey {
+                table,
+                key,
+                columns,
+            } = &c.kind
+            else {
+                continue;
+            };
+            let [database, schema, name] = table;
+            if !wanted(table) || store.table(database, schema, name)?.is_none() {
+                continue;
+            }
+            for (at, (own, theirs)) in c.columns.iter().zip(columns).enumerate() {
+                rows.push(vec![
+                    Value::timestamp_ltz(c.created_on()),
+                    Value::text(database),
+                    Value::text(schema),
+                    Value::text(name),
+                    Value::text(theirs),
+                    Value::text(&t.database),
+                    Value::text(&t.schema),
+                    Value::text(&t.name),
+                    Value::text(own),
+                    key_sequence(at),
+                    Value::text("NO ACTION"),
+                    Value::text("NO ACTION"),
+                    Value::text(&c.name),
+                    Value::text(key),
+                    Value::text("NOT DEFERRABLE"),
+                    Value::text("false"),
+                    Value::Null,
+                ]);
+            }
+        }
+    }
+    Ok(ShowResult {
+        columns: SHOW_FOREIGN_KEYS,
+        rows,
+    })
 }
 
 /// Columns of `SHOW VIEWS` (recorded 2026-12-25).
