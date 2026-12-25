@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.14.12](https://github.com/yusukensanta/snowmock/compare/v0.14.11...v0.14.12) (2026-12-25)
+
+
+### Bug Fixes
+
+* **sql:** hide the tables inside a subquery without an alias ([#385](https://github.com/yusukensanta/snowmock/issues/385)) ([ec562ad](https://github.com/yusukensanta/snowmock/commit/ec562ad1c1aa63f11e86ef60aa432278edd7cb0b))
+
 ## [0.14.11](https://github.com/yusukensanta/snowmock/compare/v0.14.10...v0.14.11) (2026-12-24)
 
 
