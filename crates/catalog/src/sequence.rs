@@ -625,6 +625,7 @@ mod tests {
             owner: "R".into(),
             comment: None,
             columns: vec![id, ColumnDef::new("V", SfType::INTEGER)],
+            constraints: Vec::new(),
             changed: None,
         };
         store.create_table(table, CreateMode::Fail).unwrap();
