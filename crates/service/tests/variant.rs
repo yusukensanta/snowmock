@@ -484,8 +484,6 @@ fn uses_that_are_not_emulated_fail() {
         "select count(distinct v) from u",
         "select min(v) from u",
         "select id from u where v = w",
-        "select id from u where v = 1",
-        "select id from u where v > 1",
         "select id from u where v in (1, 2)",
         "select id from u where v",
         "select v + 1 from u",
@@ -502,11 +500,7 @@ fn uses_that_are_not_emulated_fail() {
         "select iff(id = 1, v, s) from u",
         "select case v when w then 1 end from u",
         "select row_number() over (order by v) from u",
-        "select v:a from u",
-        "select v['a'] from u",
-        "select a[0] from u",
         "select v.variant from u",
-        "select v['variant'] from u",
         "select id from u where v in (select w from u)",
         "with recursive r as (select v from u union select v from r) select to_json(v) from r",
         "select named_struct('variant', '[1, 2]')",
@@ -637,4 +631,214 @@ fn choices_the_note_lists() {
     let types: Vec<String> = out.columns.iter().map(|c| c.ty.to_string()).collect();
     assert_eq!(types, ["VARIANT", "OBJECT", "VARCHAR(16777216)", "VARIANT"]);
     assert!(out.columns.iter().all(|c| c.nullable));
+}
+
+#[test]
+#[allow(clippy::too_many_lines)] // a list of statements
+fn paths_read_into_a_value() {
+    let (svc, t) = session();
+    run(
+        &svc,
+        &t,
+        "create table p (id int, v variant, o object, a array)",
+    );
+    run(
+        &svc,
+        &t,
+        r#"insert into p select 1, parse_json('{"name": "Ada", "Name": "upper", "n": 1.5, "tags": ["x", "y"], "nested": {"k": {"deep": true}}, "nil": null, "a b": 1}'), parse_json('{"k": [1, 2]}'), parse_json('[10, {"x": 1}]')"#,
+    );
+    run(
+        &svc,
+        &t,
+        "insert into p (id, v) select 2, parse_json('[10, 20, 30]')",
+    );
+    run(&svc, &t, "insert into p (id) values (3)");
+    let out = run(
+        &svc,
+        &t,
+        r#"select v:name, v:Name, v:NAME, v:"name", v['name'], get(v, 'name'), get_path(v, 'nested.k.deep'), v:nested.k.deep, v:tags[0], v:tags[5], v[0], v:missing, v:nil, v:"a b", p.v:n, v:nested['k'].deep, v['tags'][1] from p order by id"#,
+    );
+    assert!(out.columns.iter().all(|c| c.ty == SfType::Variant));
+    assert_eq!(out.columns[0].name, "V:NAME");
+    assert_eq!(
+        cells(&out.rows[0]),
+        [
+            Some("\"Ada\"".into()),
+            Some("\"upper\"".into()),
+            None,
+            Some("\"Ada\"".into()),
+            Some("\"Ada\"".into()),
+            Some("\"Ada\"".into()),
+            Some("true".into()),
+            Some("true".into()),
+            Some("\"x\"".into()),
+            None,
+            None,
+            None,
+            Some("null".into()),
+            Some("1".into()),
+            Some("1.5".into()),
+            Some("true".into()),
+            Some("\"y\"".into()),
+        ]
+    );
+    let second = cells(&out.rows[1]);
+    assert_eq!(second[10], Some("10".into()));
+    assert!(
+        second
+            .iter()
+            .enumerate()
+            .all(|(i, c)| i == 10 || c.is_none())
+    );
+    assert!(cells(&out.rows[2]).iter().all(Option::is_none));
+
+    // OBJECT and ARRAY columns, keys from a column, and the casts of what comes out.
+    assert_eq!(
+        row(
+            &svc,
+            &t,
+            "select o:k[1], o['k'], a[0], a[1].x, a[id], get(a, 5), get(o, 'zz'), get(v, null), v:tags[id]::varchar, v:n::int, v:name::varchar, v:nil::varchar, v:nested.k.deep::boolean, get_path(a, '[1].x'), get_path(v, 'tags[1]'), get_path(v, null) from p where id = 1"
+        ),
+        [
+            Some("2".into()),
+            Some("[\n  1,\n  2\n]".into()),
+            Some("10".into()),
+            Some("1".into()),
+            Some("{\n  \"x\": 1\n}".into()),
+            None,
+            None,
+            None,
+            Some("y".into()),
+            Some("2e-0".into()),
+            Some("Ada".into()),
+            None,
+            Some("true".into()),
+            Some("1".into()),
+            Some("\"y\"".into()),
+            None,
+        ]
+    );
+    assert_eq!(
+        row(
+            &svc,
+            &t,
+            "select v:name is null, v:missing is null, v:nil is null from p where id = 1"
+        ),
+        some(&["false", "true", "false"])
+    );
+    assert_eq!(code(&svc, &t, "select get(v) from p"), "000938");
+    assert_eq!(code(&svc, &t, "select get(v, 'a', 'b') from p"), "000939");
+    for sql in [
+        "select o[0] from p",
+        "select a['x'] from p",
+        "select a:x from p",
+        "select get(v, 1.5) from p",
+        "select get(v, true) from p",
+        "select get('x', 0)",
+        "select id[0] from p",
+        "select get_path(v, '') from p",
+        "select get_path(v, 'a..b') from p",
+        "select get_path(v, v:name::varchar) from p",
+    ] {
+        assert_eq!(code(&svc, &t, sql), "SNOWMOCK-0001", "{sql}");
+    }
+}
+
+#[test]
+fn a_variant_compares_with_a_scalar_by_its_value() {
+    let (svc, t) = session();
+    run(&svc, &t, "create table c (id int, v variant)");
+    run(
+        &svc,
+        &t,
+        r#"insert into c select column1, parse_json(column2) from values (1, '{"name": "Ada", "n": 1.5, "s": "12", "t": true, "nil": null, "big": 12345678901234567890123456789012345678, "f": 2.5e0, "o": {"a": 1}}'), (2, '{"name": "Bob", "n": 2, "s": "x", "t": false}'), (3, '{}')"#,
+    );
+    let ids = |sql: &str| -> Vec<String> {
+        run(&svc, &t, sql)
+            .rows
+            .iter()
+            .map(|r| cells(r)[0].clone().unwrap())
+            .collect()
+    };
+    assert_eq!(ids("select id from c where v:name = 'Ada'"), ["1e-0"]);
+    assert_eq!(
+        ids("select id from c where 'Ada' <> v:name order by id"),
+        ["2e-0"]
+    );
+    assert_eq!(
+        ids("select id from c where v:name > 'Ada' order by id"),
+        ["2e-0"]
+    );
+    assert_eq!(
+        ids("select id from c where v:n > 1 order by id"),
+        ["1e-0", "2e-0"]
+    );
+    assert_eq!(ids("select id from c where v:n = 1.50"), ["1e-0"]);
+    assert_eq!(ids("select id from c where 1.5 < v:n"), ["2e-0"]);
+    assert_eq!(ids("select id from c where v:n <= 1.5::float"), ["1e-0"]);
+    assert_eq!(
+        ids("select id from c where v:n >= id order by id"),
+        ["1e-0", "2e-0"]
+    );
+    assert_eq!(ids("select id from c where v:f = 2.5"), ["1e-0"]);
+    assert_eq!(ids("select id from c where v:t = true"), ["1e-0"]);
+    assert_eq!(ids("select id from c where v:t != true"), ["2e-0"]);
+    // A string inside is read as the scalar's type; a number prints as text.
+    assert_eq!(ids("select id from c where v:s = 12 and id = 1"), ["1e-0"]);
+    assert_eq!(ids("select id from c where v:n = '1.5'"), ["1e-0"]);
+    // Every digit counts.
+    assert_eq!(
+        ids("select id from c where v:big = 12345678901234567890123456789012345678"),
+        ["1e-0"]
+    );
+    assert_eq!(
+        ids("select id from c where v:big = 12345678901234567890123456789012345679"),
+        [""; 0]
+    );
+    // JSON null, a missing key and NULL compare as NULL.
+    assert_eq!(
+        ids("select id from c where v:nil = 'x' or v:nil <> 'x' or v:missing = 1 or v:name = null"),
+        [""; 0]
+    );
+    assert_eq!(
+        row(
+            &svc,
+            &t,
+            "select v:n = 1.5, v:nil = 1, v:name = 'Ada' and v:n < 2 from c where id = 1"
+        ),
+        [Some("true".into()), None, Some("true".into())]
+    );
+    assert_eq!(
+        ids("select a.id from c a join c b on a.v:n > b.id and b.id = 1 order by 1"),
+        ["1e-0", "2e-0"]
+    );
+    assert_eq!(code(&svc, &t, "select id from c where v:s = 1"), "100038");
+    assert_eq!(code(&svc, &t, "select id from c where v:o = 1"), "100071");
+    assert_eq!(
+        code(&svc, &t, "select id from c where v:o = true"),
+        "100071"
+    );
+    for sql in [
+        "select id from c where v:name = v:name",
+        "select id from c where v:t = 1",
+        "select id from c where v:n = true",
+        "select id from c where v:name = current_date",
+        "select id from c where v:n between 1 and 2",
+        "select id from c where v:n in (1, 2)",
+        "select id from c where v:name like 'A%'",
+        "select id from c where v:n is distinct from 1",
+        "select id from c where v:t",
+        "select id from c order by v:n",
+        "select v:name, count(*) from c group by v:name",
+        "select a.id from c a join c b on a.v:n = b.v:n",
+        "select id from c where v:n + 1 > 2",
+        "select id from c where parse_json('[1]')::array = 1",
+    ] {
+        assert_eq!(code(&svc, &t, sql), "SNOWMOCK-0001", "{sql}");
+    }
+    // Casts make the rest possible today.
+    assert_eq!(
+        ids("select v:name::varchar from c where v:name is not null order by v:n::float desc"),
+        ["Bob", "Ada"]
+    );
 }

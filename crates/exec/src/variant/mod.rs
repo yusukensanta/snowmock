@@ -19,6 +19,7 @@
 
 mod functions;
 pub mod json;
+mod path;
 mod rewrite;
 
 use std::sync::Arc;
@@ -34,10 +35,13 @@ use json::Json;
 /// Registers the functions in an engine session. After the wrappers that
 /// derive a result's nullability from the arguments: `PARSE_JSON('')` is NULL
 /// though its argument is not.
-pub(crate) fn register(ctx: &datafusion::prelude::SessionContext) {
-    for f in functions::functions() {
-        ctx.register_udf(f);
+pub(crate) fn register(ctx: &mut datafusion::prelude::SessionContext) -> SfResult<()> {
+    use datafusion::execution::FunctionRegistry as _;
+    for f in functions::functions().into_iter().chain(path::functions()) {
+        datafusion::prelude::SessionContext::register_udf(ctx, f);
     }
+    ctx.register_expr_planner(std::sync::Arc::new(rewrite::Planner))
+        .map_err(|e| SfError::internal(format!("register planner: {e}")))
 }
 
 /// Which of the three semi-structured types a value has.

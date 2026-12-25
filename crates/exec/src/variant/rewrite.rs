@@ -26,16 +26,23 @@ use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{DFSchema, ScalarValue};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::expr::ScalarFunction;
-use datafusion::logical_expr::{Expr, ExprSchemable, LogicalPlan};
+use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawBinaryExpr};
+use datafusion::logical_expr::{BinaryExpr, Expr, ExprSchemable, LogicalPlan, Operator};
 use snowmock_core::SfError;
 
 use super::Kind;
 use super::functions::{CELL, NAMES, SCALAR, scalar_call};
+use super::path::{self, COMPARE, compare_call};
 use crate::ltz::{input_schema, map_named};
 
 /// Engine functions that hand a value on as it is: the INSERT's wrapper of a
 /// cell, and the mark of a length or scale on a `CASE`.
 const PASS: [&str; 2] = [CELL, "snowmock_width"];
+
+/// Whether `name` is one of the functions that know semi-structured values.
+fn ours(name: &str) -> bool {
+    NAMES.contains(&name) || path::NAMES.contains(&name)
+}
 
 fn refused(what: impl std::fmt::Display) -> DataFusionError {
     DataFusionError::External(Box::new(SfError::not_supported(what)))
@@ -61,7 +68,7 @@ fn mentions(plan: &LogicalPlan) -> Result<bool> {
         }
         node.apply_expressions(|expr| {
             expr.apply(|e| {
-                found |= matches!(e, Expr::ScalarFunction(f) if NAMES.contains(&f.func.name()));
+                found |= matches!(e, Expr::ScalarFunction(f) if ours(f.func.name()));
                 Ok(TreeNodeRecursion::Continue)
             })
         })?;
@@ -78,7 +85,7 @@ fn mentions(plan: &LogicalPlan) -> Result<bool> {
 /// can be are asked for their type.
 fn kind(expr: &Expr, schema: &DFSchema) -> Result<Option<Kind>> {
     match expr {
-        Expr::ScalarFunction(f) if f.func.name() == SCALAR => Ok(None),
+        Expr::ScalarFunction(f) if f.func.name() == SCALAR || f.func.name() == COMPARE => Ok(None),
         Expr::Column(_)
         | Expr::OuterReferenceColumn(..)
         | Expr::Alias(_)
@@ -126,6 +133,46 @@ fn tries(f: &ScalarFunction) -> bool {
         f.args.get(2),
         Some(Expr::Literal(ScalarValue::Boolean(Some(true)), _))
     )
+}
+
+/// Plans a comparison of a `VARIANT` with a scalar as a comparison of
+/// `snowmock_variant_compare(v, x)` with 0: the value inside is compared as
+/// a cast to the scalar's type would read it, without the rounding or the
+/// length of a type. It is planned here, with the statement, because the
+/// engine types a SELECT list before any pass over the plan runs. Two
+/// semi-structured values are left as they are, and refused later.
+#[derive(Debug)]
+pub(super) struct Planner;
+
+impl ExprPlanner for Planner {
+    fn plan_binary_op(
+        &self,
+        expr: RawBinaryExpr,
+        schema: &DFSchema,
+    ) -> Result<PlannerResult<RawBinaryExpr>> {
+        use datafusion::sql::sqlparser::ast::BinaryOperator;
+        let (op, mirrored) = match expr.op {
+            BinaryOperator::Eq => (Operator::Eq, Operator::Eq),
+            BinaryOperator::NotEq => (Operator::NotEq, Operator::NotEq),
+            BinaryOperator::Lt => (Operator::Lt, Operator::Gt),
+            BinaryOperator::LtEq => (Operator::LtEq, Operator::GtEq),
+            BinaryOperator::Gt => (Operator::Gt, Operator::Lt),
+            BinaryOperator::GtEq => (Operator::GtEq, Operator::LtEq),
+            _ => return Ok(PlannerResult::Original(expr)),
+        };
+        // A type that can't be told yet is not a `VARIANT` column's.
+        let of = |e: &Expr| kind(e, schema).ok().flatten();
+        let (variant, scalar, op) = match (of(&expr.left), of(&expr.right)) {
+            (Some(Kind::Variant), None) => (expr.left, expr.right, op),
+            (None, Some(Kind::Variant)) => (expr.right, expr.left, mirrored),
+            _ => return Ok(PlannerResult::Original(expr)),
+        };
+        Ok(PlannerResult::Planned(Expr::BinaryExpr(BinaryExpr::new(
+            Box::new(compare_call(variant, scalar)),
+            op,
+            Box::new(datafusion::prelude::lit(0i8)),
+        ))))
+    }
 }
 
 /// `expr` with a semi-structured value under a cast read as text.
@@ -218,8 +265,7 @@ fn check_expr(expr: &Expr, schema: &DFSchema) -> Result<()> {
     expr.apply(|e| {
         match e {
             Expr::Alias(_) | Expr::IsNull(_) | Expr::IsNotNull(_) => {}
-            Expr::ScalarFunction(f)
-                if NAMES.contains(&f.func.name()) || PASS.contains(&f.func.name()) => {}
+            Expr::ScalarFunction(f) if ours(f.func.name()) || PASS.contains(&f.func.name()) => {}
             Expr::AggregateFunction(f)
                 if f.func.name() == "count"
                     && !f.params.distinct
@@ -330,7 +376,7 @@ fn check_node(node: &LogicalPlan, schema: &DFSchema) -> Result<()> {
                 let mut built = None;
                 cell.apply(|e| {
                     if let Expr::ScalarFunction(f) = e
-                        && NAMES.contains(&f.func.name())
+                        && ours(f.func.name())
                     {
                         built = Some(f.func.name().to_ascii_uppercase());
                         return Ok(TreeNodeRecursion::Stop);

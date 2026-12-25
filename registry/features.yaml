@@ -793,7 +793,7 @@
 - { id: 'fn.generate_column_description', kind: function, name: 'GENERATE_COLUMN_DESCRIPTION', docs: 'https://docs.snowflake.com/en/sql-reference/functions/generate_column_description', level: L0, crate: null }
 - { id: 'fn.generate_postgres_access_token_for_user', kind: function, name: 'GENERATE_POSTGRES_ACCESS_TOKEN_FOR_USER', docs: 'https://docs.snowflake.com/en/sql-reference/functions/generate_postgres_access_token_for_user', level: L0, crate: null }
 - { id: 'fn.generator', kind: function, name: 'GENERATOR', docs: 'https://docs.snowflake.com/en/sql-reference/functions/generator', level: L0, crate: null }
-- { id: 'fn.get', kind: function, name: 'GET', docs: 'https://docs.snowflake.com/en/sql-reference/functions/get', level: L0, crate: null }
+- { id: 'fn.get', kind: function, name: 'GET', docs: 'https://docs.snowflake.com/en/sql-reference/functions/get', level: L2, crate: snowmock-exec, internals_note: docs/internals/semi-structured.md }
 - { id: 'fn.get_absolute_path', kind: function, name: 'GET_ABSOLUTE_PATH', docs: 'https://docs.snowflake.com/en/sql-reference/functions/get_absolute_path', level: L0, crate: null }
 - { id: 'fn.get_ai_evaluation_data_snowflake_local', kind: function, name: 'GET_AI_EVALUATION_DATA (SNOWFLAKE.LOCAL)', docs: 'https://docs.snowflake.com/en/sql-reference/functions/get_ai_evaluation_data-snowflake-local', level: L0, crate: null }
 - { id: 'fn.get_ai_observability_events_snowflake_local', kind: function, name: 'GET_AI_OBSERVABILITY_EVENTS (SNOWFLAKE.LOCAL)', docs: 'https://docs.snowflake.com/en/sql-reference/functions/get_ai_observability_events-snowflake-local', level: L0, crate: null }
@@ -808,7 +808,7 @@
 - { id: 'fn.get_job_history', kind: function, name: 'GET_JOB_HISTORY', docs: 'https://docs.snowflake.com/en/sql-reference/functions/get_job_history', level: L0, crate: null }
 - { id: 'fn.get_lineage_snowflake_core', kind: function, name: 'GET_LINEAGE (SNOWFLAKE.CORE)', docs: 'https://docs.snowflake.com/en/sql-reference/functions/get_lineage-snowflake-core', level: L0, crate: null }
 - { id: 'fn.get_object_references', kind: function, name: 'GET_OBJECT_REFERENCES', docs: 'https://docs.snowflake.com/en/sql-reference/functions/get_object_references', level: L0, crate: null }
-- { id: 'fn.get_path', kind: function, name: 'GET_PATH , `:`', docs: 'https://docs.snowflake.com/en/sql-reference/functions/get_path', level: L0, crate: null }
+- { id: 'fn.get_path', kind: function, name: 'GET_PATH , `:`', docs: 'https://docs.snowflake.com/en/sql-reference/functions/get_path', level: L2, crate: snowmock-exec, internals_note: docs/internals/semi-structured.md }
 - { id: 'fn.get_presigned_url', kind: function, name: 'GET_PRESIGNED_URL', docs: 'https://docs.snowflake.com/en/sql-reference/functions/get_presigned_url', level: L0, crate: null }
 - { id: 'fn.get_python_profiler_output', kind: function, name: 'GET_PYTHON_PROFILER_OUTPUT (SNOWFLAKE.CORE)', docs: 'https://docs.snowflake.com/en/sql-reference/functions/get_python_profiler_output', level: L0, crate: null }
 - { id: 'fn.get_query_operator_stats', kind: function, name: 'GET_QUERY_OPERATOR_STATS', docs: 'https://docs.snowflake.com/en/sql-reference/functions/get_query_operator_stats', level: L0, crate: null }
