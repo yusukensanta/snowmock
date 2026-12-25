@@ -219,6 +219,7 @@ impl VisitorMut for Normalize<'_> {
         time_cast(expr);
         timestamp_cast(expr);
         timestamp_tz_cast(expr);
+        semi_structured_cast(expr);
         decode_case(expr);
         case_marker(expr);
         ControlFlow::Continue(())
@@ -611,6 +612,29 @@ fn timestamp_tz_cast(expr: &mut Expr) {
             Expr::value(sqlparser::ast::Value::Boolean(try_)),
         ],
     );
+}
+
+/// A cast to `VARIANT`, `OBJECT` or `ARRAY`, as the engine function that makes
+/// one (`to_variant`, `to_object`, `to_array`): the engine has no such types
+/// to cast to. A `TRY_CAST` stays, and fails in the engine.
+fn semi_structured_cast(expr: &mut Expr) {
+    let Expr::Cast {
+        kind: CastKind::Cast | CastKind::DoubleColon,
+        expr: inner,
+        data_type,
+        ..
+    } = expr
+    else {
+        return;
+    };
+    let function = match crate::types::sf_type(&data_type.to_string()) {
+        Ok(SfType::Variant) => "to_variant",
+        Ok(SfType::Object) => "to_object",
+        Ok(SfType::Array) => "to_array",
+        _ => return,
+    };
+    let source = std::mem::replace(&mut **inner, Expr::value(sqlparser::ast::Value::Null));
+    *expr = call(function, vec![source]);
 }
 
 /// A `+` before a `LIMIT` or `OFFSET` count is dropped before [`unary_plus`]
@@ -1936,6 +1960,18 @@ impl SqlQuery {
     /// errors. `None` when the query is not a bare `VALUES` list.
     #[must_use]
     pub fn values_as_text(&self) -> Option<String> {
+        self.values_for_columns(&[])
+    }
+
+    /// [`Self::values_as_text`] for an INSERT whose target columns
+    /// `semi_structured` says are `VARIANT`, `OBJECT` or `ARRAY` (by the
+    /// position of the value in a row; a missing entry is `false`).
+    ///
+    /// A value for such a column keeps its type, because a number and a
+    /// string are different `VARIANT` values: each cell becomes a `VARIANT`
+    /// on its own (`snowmock_cell`), so a column of mixed kinds stays mixed.
+    #[must_use]
+    pub fn values_for_columns(&self, semi_structured: &[bool]) -> Option<String> {
         let SetExpr::Values(values) = self.query.body.as_ref() else {
             return None;
         };
@@ -1945,7 +1981,15 @@ impl SqlQuery {
             .map(|row| {
                 let cells: Vec<String> = row
                     .iter()
-                    .map(|e| format!("CAST({} AS VARCHAR)", sql_text(e.clone())))
+                    .enumerate()
+                    .map(|(i, e)| {
+                        let text = sql_text(e.clone());
+                        if semi_structured.get(i).copied().unwrap_or(false) {
+                            format!("snowmock_cell({text})")
+                        } else {
+                            format!("CAST({text} AS VARCHAR)")
+                        }
+                    })
                     .collect();
                 format!("({})", cells.join(", "))
             })
