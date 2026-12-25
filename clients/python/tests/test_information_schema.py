@@ -1,0 +1,127 @@
+"""INFORMATION_SCHEMA views, read the way tools read them before anything else."""
+
+from datetime import datetime
+
+import pytest
+from snowflake.connector import DictCursor, ProgrammingError
+from snowflake.connector.constants import FIELD_ID_TO_NAME
+
+
+@pytest.fixture(scope="module")
+def cur(connect):
+    # The server is shared by every test module, so this one uses its own databases.
+    with connect() as conn:
+        cur = conn.cursor()
+        cur.execute("create or replace database py_info_other")
+        cur.execute("create table elsewhere (x boolean)")
+        cur.execute("create or replace database py_info")
+        cur.execute("create schema shop")
+        cur.execute(
+            "create table orders (id int not null, customer varchar(100) default 'nobody' comment 'who bought',"
+            " amount number(12,2), placed timestamp_ntz)"
+        )
+        cur.execute("insert into orders (id, amount) values (1, 10.5), (2, 20), (3, null)")
+        cur.execute("create transient table staging (payload varchar)")
+        cur.execute('create table "Mixed Case" ("a b" float)')
+        cur.execute("create view big_orders as select id from orders where amount > 15")
+        yield cur
+        cur.execute("drop database if exists py_info")
+        cur.execute("drop database if exists py_info_other")
+
+
+def test_tables_lists_tables_and_views_of_every_schema(cur):
+    rows = cur.execute(
+        "select table_catalog, table_schema, table_name, table_type, is_transient, row_count"
+        " from information_schema.tables where table_schema != 'INFORMATION_SCHEMA' order by table_name"
+    ).fetchall()
+    assert rows == [
+        ("PY_INFO", "SHOP", "BIG_ORDERS", "VIEW", "NO", None),
+        ("PY_INFO", "SHOP", "Mixed Case", "BASE TABLE", "NO", 0),
+        ("PY_INFO", "SHOP", "ORDERS", "BASE TABLE", "NO", 3),
+        ("PY_INFO", "SHOP", "STAGING", "BASE TABLE", "YES", 0),
+    ]
+    assert [d.name for d in cur.description] == [
+        "TABLE_CATALOG",
+        "TABLE_SCHEMA",
+        "TABLE_NAME",
+        "TABLE_TYPE",
+        "IS_TRANSIENT",
+        "ROW_COUNT",
+    ]
+    assert [FIELD_ID_TO_NAME[d.type_code] for d in cur.description] == ["TEXT"] * 5 + ["FIXED"]
+
+
+def test_another_database_is_read_by_its_name(cur):
+    rows = cur.execute("select table_name from py_info_other.information_schema.tables").fetchall()
+    assert rows == [("ELSEWHERE",)]
+    # Names are compared as they are stored: an unquoted name is upper case.
+    assert cur.execute("select count(*) from information_schema.tables where table_name = 'orders'").fetchone() == (0,)
+
+
+def test_columns_describes_each_column_like_dbt_reads_it(cur):
+    rows = cur.execute(
+        "select column_name, ordinal_position, data_type, is_nullable, column_default,"
+        " character_maximum_length, numeric_precision, numeric_scale, comment"
+        " from information_schema.columns"
+        " where table_schema ilike 'shop' and table_name ilike 'orders' order by ordinal_position"
+    ).fetchall()
+    assert rows == [
+        ("ID", 1, "NUMBER", "NO", None, None, 38, 0, None),
+        ("CUSTOMER", 2, "TEXT", "YES", "'nobody'", 100, None, None, "who bought"),
+        ("AMOUNT", 3, "NUMBER", "YES", None, None, 12, 2, None),
+        ("PLACED", 4, "TIMESTAMP_NTZ", "YES", None, None, None, None, None),
+    ]
+
+
+def test_views_join_each_other_and_take_binds(cur):
+    rows = cur.execute(
+        "select t.table_name, count(c.column_name)"
+        " from information_schema.tables t"
+        " left join information_schema.columns c"
+        "   on c.table_catalog = t.table_catalog and c.table_schema = t.table_schema and c.table_name = t.table_name"
+        " where t.table_schema = %s group by t.table_name order by 2 desc, 1",
+        ("SHOP",),
+    ).fetchall()
+    assert rows == [("ORDERS", 4), ("Mixed Case", 1), ("STAGING", 1), ("BIG_ORDERS", 0)]
+
+
+def test_schemata_and_views(cur):
+    rows = cur.execute("select catalog_name, schema_name, is_transient from information_schema.schemata order by 2").fetchall()
+    assert rows == [
+        ("PY_INFO", "INFORMATION_SCHEMA", "NO"),
+        ("PY_INFO", "PUBLIC", "NO"),
+        ("PY_INFO", "SHOP", "NO"),
+    ]
+    rows = cur.execute("select table_schema, table_name, is_secure, view_definition from information_schema.views").fetchall()
+    assert rows == [("SHOP", "BIG_ORDERS", "NO", None)]
+
+
+def test_select_star_has_snowflakes_columns_and_a_timestamp(cur):
+    with cur.connection.cursor(DictCursor) as dict_cur:
+        row = dict_cur.execute("select * from information_schema.tables where table_name = 'ORDERS'").fetchone()
+        names = [d.name for d in dict_cur.description]
+    assert names[:5] == ["TABLE_CATALOG", "TABLE_SCHEMA", "TABLE_NAME", "TABLE_OWNER", "TABLE_TYPE"]
+    assert names[-1] == "IS_CLUSTER_BY_AUTO" and len(names) == 31
+    assert isinstance(row["CREATED"], datetime) and row["CREATED"].tzinfo is not None
+    assert row["LAST_ALTERED"] is None and row["IS_TEMPORARY"] == "NO" and row["BYTES"] > 0
+
+
+def test_the_schema_can_be_in_use(cur):
+    cur.execute("use schema py_info.information_schema")
+    try:
+        assert cur.execute("select current_schema()").fetchone() == ("INFORMATION_SCHEMA",)
+        assert cur.execute("select count(*) from tables where table_schema = 'SHOP'").fetchone() == (4,)
+    finally:
+        cur.execute("use schema py_info.shop")
+
+
+def test_what_snowmock_does_not_answer_fails(cur):
+    with pytest.raises(ProgrammingError) as planned:
+        cur.execute("select * from information_schema.sequences")
+    assert "INFORMATION_SCHEMA.SEQUENCES is not supported by snowmock yet" in planned.value.msg
+    with pytest.raises(ProgrammingError) as missing:
+        cur.execute("select * from information_schema.no_such_view")
+    assert missing.value.errno == 2003 and missing.value.sqlstate == "42S02"
+    with pytest.raises(ProgrammingError) as read_only:
+        cur.execute("insert into information_schema.tables (table_name) values ('X')")
+    assert read_only.value.errno == 2003

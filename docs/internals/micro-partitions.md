@@ -18,7 +18,7 @@ The work follows Snowflake's three layers. Each layer's crate does only its own 
 
 1. **`snowmock-storage` (storage).** `PartitionStore::write` splits rows into partitions of at most `rows_per_partition` rows (100 000 by default; snowmock counts rows instead of bytes, so tests can make many small partitions).
    - Each partition is written as one Parquet file `partitions/<uuid>.parquet` in an `object_store`: files under `--data-dir`, otherwise memory.
-   - It returns each partition's statistics: min, max and NULL count per column, computed with Arrow's comparators and rendered as text.
+   - It returns each partition's statistics: min, max and NULL count per column, computed with Arrow's comparators and rendered as text. A `VARIANT`, `OBJECT` or `ARRAY` column has a NULL count and no min or max ([semi-structured](semi-structured.md)).
    - **Column ids.** Each file column carries the catalog's column id as its Parquet field id, and the statistics record it too ([ADR 0009](../adr/0009-column-ids-in-partitions.md)). A partition keeps the columns it was written with; `ADD COLUMN` and `DROP COLUMN` only change the catalog.
 2. **`snowmock-catalog` (cloud services).** `add_partitions` appends partitions to a table, and `partitions` returns the current version in insertion order.
    - `replace_partitions` swaps the whole list for another: the version that `DELETE`, `UPDATE` and `TRUNCATE` write. It can be told which list the new one was computed from, and then does nothing when the table's list is another by now.
@@ -35,6 +35,7 @@ The work follows Snowflake's three layers. Each layer's crate does only its own 
 4. **`snowmock-service`** (`data_exec.rs`) resolves every table name through the session context, as DDL does, and loads the table's columns and current partitions from the catalog.
    - It renders the SQL with fully qualified names and calls the engine.
    - For `INSERT` it maps the target columns, adds `DEFAULT` expressions for omitted columns, and appends the engine's new partitions to the table.
+   - For `INSERT OVERWRITE INTO` the new partitions become the table's only ones: the catalog swaps the list, as for `TRUNCATE`, instead of appending to it. The source reads the version before, so it can read the table itself (`insert overwrite into t select … from t`), and a statement whose rows can't be written (a value that doesn't fit, a NULL in a NOT NULL column) leaves the old rows. Array binds give one statement with all their rows, as for `INSERT`. The table's load history is emptied, as by `TRUNCATE`. The result counts the inserted rows only ([INSERT](https://docs.snowflake.com/en/sql-reference/sql/insert) describes `OVERWRITE` as truncating the table before the insert).
    - For `DELETE` and `UPDATE` see [below](#update-delete-and-truncate).
 5. **`snowmock-exec` (compute)** registers each table with DataFusion under its three-part name and runs the SQL with identifier normalisation off.
    - Each table is a `SnowTable` provider. When a query scans it, the provider first prunes partitions with their statistics, then reads only the rest. See [pruning](pruning.md).
@@ -53,7 +54,7 @@ Partitions are never edited, so these statements are copy-on-write: each writes 
    - `update t set a = a + 1 where b = 2` becomes `SELECT *, CASE WHEN "__SNOWMOCK_MATCHED" THEN "A" + 1 END AS "__SNOWMOCK_SET_0" FROM (SELECT *, ("B" = 2) IS TRUE AS "__SNOWMOCK_MATCHED" FROM "T") AS "T"`. The `CASE` computes a new value only for the rows that match, so `set a = 1 / b where b <> 0` never divides by zero. Every expression reads the row as it was before the statement.
    - The query is built from the statement's parsed expressions and goes through `SqlQuery` like any `SELECT`, so names, casts, subqueries, session variables and binds behave the same. In the `UPDATE` query the assignments come before the subquery with the condition, as `SET` comes before `WHERE` in the statement: `?` placeholders keep their numbers.
    - The subquery has the table's alias, or its name, so `t.a` and `x.a` (with `update t x`) work in `SET` and `WHERE`.
-   - `DELETE … USING`, `UPDATE … FROM`, `SET (a, b) = …`, Time Travel clauses, joins and several tables in `TRUNCATE` are rejected with `SNOWMOCK-0001`. `MERGE` has its own note: [merge](merge.md).
+   - `SET (a, b) = …`, Time Travel clauses, joins and several tables in `TRUNCATE` are rejected with `SNOWMOCK-0001`. `MERGE`, `UPDATE … FROM` and `DELETE … USING` have their own note: [merge](merge.md).
 2. **`snowmock-service`** (`data_exec.rs`, `run_change`) loads the table and its partitions, maps the assigned columns (`000904` for one the table doesn't have), and gives the query to the engine.
    - When the engine has written the new partitions, the catalog replaces the list, but only if it is still the one the statement read. If another statement changed the table meanwhile, this one starts again (up to 16 times).
    - A statement that matches no row writes nothing and keeps the version.
@@ -61,7 +62,7 @@ Partitions are never edited, so these statements are copy-on-write: each writes 
 3. **`snowmock-exec`** (`Engine::rewrite_as`) runs the query and builds the next version in memory.
    - `DELETE` drops the matched rows. `UPDATE` casts each new value to its column's type with INSERT's casts and errors, and puts it in the matched rows. Then INSERT's NOT NULL check runs over all rows.
    - The rows are written through `PartitionStore::write`, so the next version is split into partitions again. Columns added later are written out with their DEFAULT, and dropped ones are left out.
-4. **Results.** `DELETE` returns one row with `number of rows deleted`. `UPDATE` returns `number of rows updated` and `number of multi-joined rows updated`; the second is always 0, because there is no `UPDATE … FROM`. `TRUNCATE` returns the status `Statement executed successfully.` The server reports the statement type ids recorded for `UPDATE`, `DELETE` and `TRUNCATE TABLE` ([catalog](catalog.md)); with them the Python connector's `rowcount` is the number of changed rows.
+4. **Results.** `DELETE` returns one row with `number of rows deleted`. `UPDATE` returns `number of rows updated` and `number of multi-joined rows updated`; the second is 0 without `FROM`. `TRUNCATE` returns the status `Statement executed successfully.` The server reports the statement type ids recorded for `UPDATE`, `DELETE` and `TRUNCATE TABLE` ([catalog](catalog.md)); with them the Python connector's `rowcount` is the number of changed rows.
 
 ## Differences
 
@@ -77,16 +78,23 @@ Partitions are never edited, so these statements are copy-on-write: each writes 
   - `UPDATE` that sets one column twice is rejected with `SNOWMOCK-0001`; Snowflake's error isn't known.
 - The `WHERE` of an `UPDATE` or `DELETE` is computed as a column, not as a filter, so the order of its conditions doesn't protect a conversion as it does in a `SELECT`: `DELETE FROM y WHERE k = 'd' AND s::DATE >= '2024-01-01'` can fail for a row whose `k` isn't `'d'` and whose `s` isn't a date. The statement then changes nothing.
 - Outside a transaction `COMMIT` and `ROLLBACK` succeed and do nothing. Inside one, a `ROLLBACK` brings back what an `UPDATE` or `DELETE` changed, but not what a `TRUNCATE` removed.
-- `SET a = DEFAULT` isn't supported. A table with a column named `__SNOWMOCK_MATCHED` or `__SNOWMOCK_SET_<n>`, the names the rewrite uses, can't be updated: the statement fails and changes nothing.
+- `SET a = DEFAULT` isn't supported. A window function in the `SET` or the `WHERE` of an `UPDATE`, or in the `WHERE` of a `DELETE`, is refused with `SNOWMOCK-0001`: it would be computed over every row of the table. One inside a subquery there is the subquery's own, and works (`where id in (select id from t qualify row_number() over (…) > 1)`). With a column named `__SNOWMOCK_MATCHED` or `__SNOWMOCK_SET_<n>`, the names the rewrite uses, an `UPDATE` or a `DELETE` can fail; it then changes nothing, and it never writes a NULL in place of a value.
+- `INSERT OVERWRITE` isn't recorded from Snowflake. To check there (`insert.overwrite_*` in `scripts/record/cases/round1/14_insert.sql`):
+  - [ ] the result of `INSERT OVERWRITE INTO i2 VALUES (10, 'x')`. snowmock: `number of rows inserted`, 1;
+  - [ ] `INSERT OVERWRITE i5 VALUES (1)` and `INSERT OVERWRITE TABLE i5 VALUES (1)`. snowmock: `SNOWMOCK-0001`;
+  - [ ] whether a `COPY` loads the same staged file again after an `INSERT OVERWRITE`. snowmock: yes, as after a `TRUNCATE`;
+  - [ ] array binds (`executemany`) with `INSERT OVERWRITE INTO i2 VALUES (?, ?)`. snowmock: one overwrite that keeps every bound row, and a describe that says array binds are supported;
+  - [ ] `INSERT OVERWRITE` inside a transaction, then `ROLLBACK`. snowmock: the old rows are back ([transactions](transactions.md)), but the load history that the overwrite emptied stays empty, so a `COPY` loads a file again that was loaded before the transaction;
+  - [ ] a statement that runs while another overwrites the table. snowmock: the overwrite replaces whatever the table holds when it finishes, also rows that were added while it ran. When its source reads the table itself, it starts again instead, like an `UPDATE`.
 - A column in `SET` or `WHERE` can be qualified with the table's alias or name, not with its schema or database (`update s.t set s.t.a = 1` fails).
 - A `WHERE` that isn't a boolean (`where 1`) fails in the engine with `SNOWMOCK-0001`, as it does in a SELECT.
 - A concurrent statement makes an `UPDATE` or `DELETE` start again, so one with a function like `RANDOM()` can be evaluated more than once; Snowflake locks the table instead.
 - Unsupported so far, reported as `SNOWMOCK-0001`:
   - `VARIANT`/`OBJECT`/`ARRAY`/`TIMESTAMP_TZ` columns with data;
-  - `INSERT OVERWRITE` and multi-table INSERT;
+  - multi-table INSERT, and `INSERT OVERWRITE` written without `INTO` or with `TABLE`;
   - views;
   - `* RENAME …` over anything but one plain table, which the engine doesn't implement (#145);
-  - `UPDATE … FROM`, `DELETE … USING` and `UPDATE … SET (a, b) = …`;
+  - `UPDATE … SET (a, b) = …`;
   - Time Travel (`AT`, `BEFORE`), `CHANGES`, `SAMPLE`/`TABLESAMPLE` and `CONNECT BY`. Snowflake reads an old version, the changes or a part of the rows; for a table without history it fails with `000707` or `000709`, and without change tracking with `091930` (recorded 2026-12-24, #354). snowmock refuses all of them, whatever the table.
 - `FOR UPDATE` fails with `000002` as on Snowflake (recorded, #354).
 - The engine's planner reads only the fields of the parsed statement that it knows, so a clause in any other field would be dropped without an error. `ignored.rs` in `snowmock-sql` refuses each such clause, in a query at any depth, the source of an `INSERT` and the query of a `SET`. Its patterns name every field of the parser's `Query`, `Select`, `Join` and of the three table factors that the engine plans (a table, a subquery, a function), so a parser update that adds a field to one of them doesn't compile until someone decides about it. Other types aren't covered: the types of an alias's columns (`t AS x (a INT)`) are still dropped.

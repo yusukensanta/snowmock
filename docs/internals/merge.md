@@ -1,4 +1,4 @@
-# MERGE (fidelity L2)
+# MERGE, UPDATE … FROM and DELETE … USING (fidelity L2)
 
 ## How Snowflake does it
 
@@ -11,6 +11,12 @@
 - **Several source rows for one target row.** The statement is still well defined when all of them delete the row, or when exactly one of them is taken by a clause. When two would update it, or one would update and another delete it, the session parameter [`ERROR_ON_NONDETERMINISTIC_MERGE`](https://docs.snowflake.com/en/sql-reference/parameters#error-on-nondeterministic-merge) decides: an error by default, otherwise one of the source rows is used, and which one isn't defined.
 - Source rows without a target row are each inserted, also when they are equal.
 - `UPDATE ALL BY NAME` and `INSERT ALL BY NAME` pair the columns of both sides by name.
+
+`UPDATE` and `DELETE` can join their table with another source too ([UPDATE](https://docs.snowflake.com/en/sql-reference/sql/update), [DELETE](https://docs.snowflake.com/en/sql-reference/sql/delete)):
+
+- **`UPDATE t SET … FROM s WHERE …`** updates the rows of `t` that the `WHERE` joins with a row of `s`, and the new values can read that row. A target row that joins several rows is *multi-joined*: by default one of them is used, and which isn't defined; with the session parameter [`ERROR_ON_NONDETERMINISTIC_UPDATE`](https://docs.snowflake.com/en/sql-reference/parameters#error-on-nondeterministic-update) on, the statement fails. The result's second column, `number of multi-joined rows updated`, counts these target rows.
+- **`DELETE FROM t USING s WHERE …`** deletes the rows of `t` for which the `WHERE` holds with at least one row of `s`. Each is deleted once.
+- Both take several sources, separated by commas.
 
 Like `UPDATE` and `DELETE`, a `MERGE` never edits a partition: it writes new ones for the rows it changes ([micro-partitions](micro-partitions.md)).
 
@@ -42,16 +48,26 @@ A `MERGE` is copy-on-write like [`UPDATE` and `DELETE`](micro-partitions.md#upda
    - The next version has the target's rows in their old order and then the new rows. `INSERT`'s NOT NULL check runs over all of it, and it is written through `PartitionStore::write`.
 4. **Results.** One row with the counts of the kinds the statement names. The server reports the statement type id `0x3400`, with which the Python connector's `rowcount` is the sum of the counts.
 
+### UPDATE … FROM and DELETE … USING
+
+These two are a `MERGE` with one clause, and run through the same code (`merge.rs` in `snowmock-sql`, `update_from` and `delete_using`):
+
+- `update t set v = s.v from s where t.id = s.id` is `merge into t using s on t.id = s.id when matched then update set v = s.v`, and `delete from t using s where t.id = s.id` is the same with `then delete`. The `WHERE` becomes the join's condition; without one it is `TRUE`, and every target row joins every source row.
+- The engine reports how many updated target rows had more than one joined row, for the result's second column.
+- The service reads `ERROR_ON_NONDETERMINISTIC_UPDATE`, which is off by default, and returns the columns of an `UPDATE` or a `DELETE`. The statement type ids are theirs too.
+
 ## Differences
 
 - A `MERGE` writes every row of the table into new partitions, also the rows it doesn't change, and holds the joined rows in memory. Snowflake replaces only the partitions that hold changed rows.
 - A `MERGE` is its own version, written immediately, also inside a transaction; a `ROLLBACK` takes its change back out ([transactions](transactions.md)).
 - A concurrent statement makes a `MERGE` start again, so its expressions can be evaluated more than once; Snowflake locks the table instead.
-- With `ERROR_ON_NONDETERMINISTIC_MERGE = FALSE` snowmock uses the first joined row that a clause takes. Snowflake doesn't define which one it uses, so the result can differ.
+- With `ERROR_ON_NONDETERMINISTIC_MERGE = FALSE`, and in an `UPDATE … FROM` by default, snowmock uses the first joined row that a clause takes. Snowflake doesn't define which one it uses, so the result can differ.
+- `UPDATE … FROM` and `DELETE … USING` take one source, a table or a subquery. Several sources (`from a, b`) and a join among them are refused with `SNOWMOCK-0001` (#420), and so is the target's own name as the source without an alias (`update t set … from t`); what Snowflake answers there isn't recorded.
 - Refused with `SNOWMOCK-0001`, where Snowflake has an answer:
-  - `UPDATE ALL BY NAME` and `INSERT ALL BY NAME`;
+  - `UPDATE ALL BY NAME` and `INSERT ALL BY NAME` (#420);
   - a clause after one of its kind that has no `AND`: Snowflake has an error of its own for it. An action that doesn't fit its clause (`WHEN NOT MATCHED THEN UPDATE` or `DELETE`, `WHEN MATCHED THEN INSERT`) and a statement without `WHEN` are syntax errors here (`001003`), with the parser's message, not Snowflake's;
-  - a window function in `ON`, in a condition or in a value, also inside a subquery there: it would be computed over all joined rows, not over those its clause takes;
+  - a subquery in a `MERGE`'s `ON` or in the `WHERE` of an `UPDATE … FROM` or a `DELETE … USING`, the condition that joins the two sides (#420). The engine doesn't plan one in an outer join's condition. A subquery works in a value, in a clause's `AND` condition and in the source, where such a filter can go instead;
+  - a window function in `ON`, in a condition or in a value: it would be computed over all joined rows, not over those its clause takes. One inside a subquery there is the subquery's own, and is fine;
   - an `UPDATE` that sets one column twice, an `INSERT` that names one twice, and `SET (a, b) = …`;
   - a source that is neither a table nor a subquery (a table function, a join), and a source with the target's name and no alias (`merge into t using t`);
   - `MERGE` without `INTO`;
@@ -83,6 +99,8 @@ None of this was run on a real account. `scripts/record/cases/round1/12_merge.sq
 - [ ] Names (`merge.errors`): an unqualified column that both sides have (snowmock: `002028`), a target qualified in `SET` (`SET m10.v = …`, `SET t.v = …`: accepted), `MERGE` without `INTO` (`SNOWMOCK-0001`), an aggregate in `VALUES` (fails in the engine).
 - [ ] `MERGE INTO t USING t ON …` without an alias. snowmock: `SNOWMOCK-0001`.
 - [ ] A window function in a value or a condition: `MERGE INTO m10 USING m10_src s ON m10.id = s.id WHEN MATCHED THEN UPDATE SET v = RANK() OVER (ORDER BY s.id)`. snowmock: `SNOWMOCK-0001`.
+- [ ] `UPDATE … FROM` (`update.from_single_match`, `update.from_multiple_matches` in `11_update.sql`). snowmock: the second count is the number of updated target rows that joined more than one source row (the documentation's example agrees: 1 and 1); with `ERROR_ON_NONDETERMINISTIC_UPDATE = TRUE` the error is `MERGE`'s `100090` (`42P18`), also when every joined row would write the same value; `UPDATE u7 SET v = v FROM u7_src WHERE …` fails with `002028`; without `WHERE` every row is updated and multi-joined.
+- [ ] `DELETE … USING` (`delete.using`, `delete.using_more` in `10_delete.sql`). snowmock: a row that joins several source rows counts once; an empty source deletes nothing, also without `WHERE`.
 - [ ] A describe-only request for a `MERGE`. snowmock: the count columns, and nothing is written.
 
 ## Try it

@@ -108,7 +108,10 @@ impl CatalogExec<'_> {
     fn prepare(&self, query: &SqlQuery, action: &str) -> SfResult<(String, Vec<TableInput>)> {
         let mut inputs: Vec<(ObjName, TableInput)> = Vec::new();
         for name in query.tables() {
-            let (_, input) = self.table_input(&name, action)?;
+            let input = match self.metadata_view(&name, action)? {
+                Some(view) => view,
+                None => self.table_input(&name, action)?.1,
+            };
             inputs.push((name, input));
         }
         let resolve = |name: &ObjName| {
@@ -134,7 +137,14 @@ impl CatalogExec<'_> {
                 query.render_checked(&resolve, &columns)
             })??
         };
-        Ok((sql, inputs.into_iter().map(|(_, t)| t).collect()))
+        // Two spellings of one name (`t` and `s.t`) are one table to the engine.
+        let mut tables: Vec<TableInput> = Vec::with_capacity(inputs.len());
+        for (_, input) in inputs {
+            if tables.iter().all(|t| t.name != input.name) {
+                tables.push(input);
+            }
+        }
+        Ok((sql, tables))
     }
 
     /// The query with `$name` and `GETVARIABLE('name')` replaced by the
@@ -374,12 +384,73 @@ impl CatalogExec<'_> {
         columns: &[String],
         source: SqlQuery,
     ) -> SfResult<Output> {
-        let (target, input) = self.table_input(table, "INSERT")?;
-        let mut positions = insert_positions(&target, columns)?;
+        self.insert(table, columns, source, false)
+    }
+
+    /// `INSERT`: the engine writes the source's rows into new partitions,
+    /// which the catalog appends to the table. With `overwrite` they become
+    /// the table's only ones instead, and its load history is emptied as by a
+    /// `TRUNCATE`: the next version has the new rows alone. The source reads
+    /// the version before it, and nothing changes when the engine can't write
+    /// the new rows.
+    ///
+    /// An overwrite whose source reads the table itself starts again when
+    /// another statement changed the table meanwhile, as an `UPDATE` does:
+    /// its rows would else replace a change that they don't have.
+    pub(crate) fn insert(
+        &self,
+        table: &ObjName,
+        columns: &[String],
+        source: SqlQuery,
+        overwrite: bool,
+    ) -> SfResult<Output> {
+        self.table_input(table, "INSERT")
+            .and_then(|(target, _)| insert_positions(&target, columns))?;
         let bound = self.bound_rows(&source)?;
         drop(source);
+        // Only a source that reads a table can have to be read again.
+        let again = (overwrite && !bound.tables().is_empty()).then(|| bound.clone());
+        let mut next = Some(bound);
+        for _ in 0..CHANGE_ATTEMPTS {
+            let Some(bound) = next.take() else { break };
+            if let Some(done) = self.write_rows(table, columns, bound, overwrite)? {
+                return Ok(done);
+            }
+            next.clone_from(&again);
+        }
+        Err(SfError::internal(format!(
+            "INSERT OVERWRITE: table '{table}' kept changing while the statement ran"
+        )))
+    }
+
+    /// One attempt of [`Self::insert`]; `None` when the table changed under an
+    /// overwrite that reads it. Then nothing was written.
+    fn write_rows(
+        &self,
+        table: &ObjName,
+        columns: &[String],
+        bound: SqlQuery,
+        overwrite: bool,
+    ) -> SfResult<Option<Output>> {
+        let (target, input) = self.table_input(table, "INSERT")?;
+        let mut positions = insert_positions(&target, columns)?;
         let (mut sql, tables) = self.prepare(&bound, "INSERT")?;
-        if let Some(text_rows) = bound.values_as_text() {
+        // The version that the source reads, if it reads the table.
+        let read = if overwrite && tables.iter().any(|t| t.name == input.name) {
+            Some(version_read(&tables, &input.name, "INSERT")?)
+        } else {
+            None
+        };
+        let semi_structured: Vec<bool> = positions
+            .iter()
+            .map(|&p| {
+                matches!(
+                    target.columns[p].ty,
+                    SfType::Variant | SfType::Object | SfType::Array
+                )
+            })
+            .collect();
+        if let Some(text_rows) = bound.values_for_columns(&semi_structured) {
             sql = text_rows;
         }
         drop(bound);
@@ -422,14 +493,29 @@ impl CatalogExec<'_> {
         )?;
         let [d, s, t] = &input.name;
         let parts = self.catalog_partitions(inserted.partitions);
-        self.store.add_partitions((d, s, t), parts).map_err(|e| {
+        let written = if overwrite {
+            self.store
+                .replace_partitions((d, s, t), read.as_deref(), parts)
+                .and_then(|replaced| {
+                    if replaced {
+                        self.store.clear_loads((d, s, t))?;
+                    }
+                    Ok(replaced)
+                })
+        } else {
+            self.store.add_partitions((d, s, t), parts).map(|()| true)
+        };
+        let written = written.map_err(|e| {
             if e.code == "002003" {
                 does_not_exist("Table", t)
             } else {
                 e
             }
         })?;
-        Ok(Output {
+        if !written {
+            return Ok(None);
+        }
+        Ok(Some(Output {
             columns: vec![rows_inserted_column()],
             rows: vec![vec![Value::Number {
                 unscaled: i128::from(inserted.rows),
@@ -437,7 +523,7 @@ impl CatalogExec<'_> {
             }]],
             // INSERT ... VALUES reads no table.
             scan: (inserted.scan.partitions_total > 0).then_some(inserted.scan),
-        })
+        }))
     }
 
     /// What the engine wrote, as the catalog records it.
@@ -592,7 +678,7 @@ fn version_read(tables: &[TableInput], name: &[String; 3], action: &str) -> SfRe
         .collect())
 }
 
-/// How often a DELETE or an UPDATE starts again because the table changed
+/// How often a statement that rewrites the table it reads starts again because the table changed
 /// under it.
 const CHANGE_ATTEMPTS: usize = 16;
 

@@ -761,6 +761,307 @@ fn columns_named_like_the_query_s_own_never_change_the_result() {
     }
 }
 
+fn out(s: &Session, sql: &str, kind: StatementKind) -> (Vec<String>, Vec<String>) {
+    let out = s.run(sql);
+    assert_eq!(out.kind, kind, "{sql}");
+    (
+        out.columns.iter().map(|c| c.name.clone()).collect(),
+        cells(&out),
+    )
+}
+
+#[test]
+fn update_from_gives_the_joined_rows_new_values() {
+    let s = session();
+    s.all(&[
+        "create table t (id int, v varchar, n int)",
+        "create table src (id int, v varchar, n int)",
+        "insert into t values (1, 'a', 1), (2, 'b', 2), (3, 'c', 3)",
+        "insert into src values (1, 'A', 10), (2, 'B', null), (4, 'D', 40)",
+    ]);
+    let names = [
+        "number of rows updated",
+        "number of multi-joined rows updated",
+    ];
+    let updated = |row: &str| (names.map(String::from).to_vec(), vec![row.to_string()]);
+    // The WHERE is the join's condition and a filter on both sides at once.
+    assert_eq!(
+        out(
+            &s,
+            "update t set v = src.v, n = t.n + src.n from src where t.id = src.id and src.n > 5",
+            StatementKind::Update
+        ),
+        updated("1|0")
+    );
+    assert_eq!(
+        s.rows("select * from t order by id"),
+        ["1|A|11", "2|b|2", "3|c|3"]
+    );
+    // An alias on each side, a subquery as the source, and a qualified target column.
+    assert_eq!(
+        out(
+            &s,
+            "update d.public.t x set x.v = y.v || '!' from (select id, v from src where id < 4) y where x.id = y.id",
+            StatementKind::Update
+        ),
+        updated("2|0")
+    );
+    assert_eq!(
+        s.rows("select * from t order by id"),
+        ["1|A!|11", "2|B!|2", "3|c|3"]
+    );
+    // No WHERE: every target row joins every source row. One of them is used,
+    // and each such target row counts as multi-joined.
+    assert_eq!(
+        out(&s, "update t set n = 0 from src", StatementKind::Update),
+        updated("3|3")
+    );
+    assert_eq!(s.rows("select distinct n from t"), ["0"]);
+    // With the parameter on, that is an error and nothing changes.
+    s.run("alter session set error_on_nondeterministic_update = true");
+    let e = s.error("update t set n = src.n from src where t.id >= src.id");
+    assert_eq!((e.code.as_str(), e.sqlstate.as_str()), ("100090", "42P18"));
+    assert_eq!(
+        out(
+            &s,
+            "update t set n = 5 from src where t.id = src.id",
+            StatementKind::Update
+        ),
+        updated("2|0")
+    );
+    s.run("alter session unset error_on_nondeterministic_update");
+    assert_eq!(
+        s.rows("select id, n from t order by id"),
+        ["1|5", "2|5", "3|0"]
+    );
+    // Nothing joins: nothing is written.
+    assert_eq!(
+        out(
+            &s,
+            "update t set n = 1 from src where t.id = src.id + 100",
+            StatementKind::Update
+        ),
+        updated("0|0")
+    );
+    // The table as its own source.
+    assert_eq!(
+        out(
+            &s,
+            "update t set v = o.v from t o where t.id = o.id + 1",
+            StatementKind::Update
+        ),
+        updated("2|0")
+    );
+    assert_eq!(
+        s.rows("select id, v from t order by id"),
+        ["1|A!", "2|A!", "3|B!"]
+    );
+}
+
+#[test]
+fn an_update_from_that_fails_changes_nothing() {
+    let s = session();
+    s.all(&[
+        "create table t (id int, v varchar, n int)",
+        "create table src (id int, v varchar, n int)",
+        "insert into t values (1, 'a', 1), (2, 'b', 2), (3, 'c', 3)",
+        "insert into src values (1, 'A', 10), (2, 'B', null), (4, 'D', 40)",
+    ]);
+    for (sql, code) in [
+        ("update t set v = id from src where t.id = src.id", "002028"),
+        (
+            "update t set nope = 1 from src where t.id = src.id",
+            "000904",
+        ),
+        (
+            "update t set v = src.nope from src where t.id = src.id",
+            "000904",
+        ),
+        (
+            "update t set v = 1 from nope where t.id = nope.id",
+            "002003",
+        ),
+        (
+            "update t set v = 'much too long for it'::varchar, n = 'x' from src where t.id = src.id",
+            "100038",
+        ),
+        (
+            "update t set v = 1 from src, src s2 where t.id = src.id",
+            "SNOWMOCK-0001",
+        ),
+        (
+            "update t set v = 1 from src join src s2 on true where t.id = src.id",
+            "SNOWMOCK-0001",
+        ),
+        ("update t set v = 1 from t where t.id = 1", "SNOWMOCK-0001"),
+        (
+            "update t set n = sum(src.n) over () from src where t.id = src.id",
+            "SNOWMOCK-0001",
+        ),
+    ] {
+        assert_eq!(s.error(sql).code, code, "{sql}");
+    }
+    assert_eq!(
+        s.rows("select id, v from t order by id"),
+        ["1|a", "2|b", "3|c"]
+    );
+}
+
+#[test]
+fn delete_using_takes_the_joined_rows() {
+    let s = session();
+    s.all(&[
+        "create table t (id int, v varchar)",
+        "create table src (id int, v varchar)",
+        "insert into t values (1, 'a'), (2, 'b'), (3, 'c'), (4, 'd')",
+        "insert into src values (1, 'x'), (1, 'y'), (3, 'c'), (9, 'z')",
+    ]);
+    let deleted = |row: &str| {
+        (
+            vec!["number of rows deleted".to_string()],
+            vec![row.to_string()],
+        )
+    };
+    // Row 1 joins two source rows and is deleted once.
+    assert_eq!(
+        out(
+            &s,
+            "delete from t using src where t.id = src.id and src.v <> 'c'",
+            StatementKind::Delete
+        ),
+        deleted("1")
+    );
+    assert_eq!(s.rows("select id from t order by id"), ["2", "3", "4"]);
+    assert_eq!(
+        out(
+            &s,
+            "delete from t x using (select max(id) id from src where id < 9) y where x.id = y.id or x.v = 'd'",
+            StatementKind::Delete
+        ),
+        deleted("2")
+    );
+    assert_eq!(
+        out(
+            &s,
+            "delete from t using src where t.id = src.id",
+            StatementKind::Delete
+        ),
+        deleted("0")
+    );
+    for (sql, code) in [
+        ("delete from t using src where id = 2", "002028"),
+        ("delete from t using nope where t.id = nope.id", "002003"),
+        (
+            "delete from t using src, src s2 where t.id = src.id",
+            "SNOWMOCK-0001",
+        ),
+        ("delete from t using t where t.id = 2", "SNOWMOCK-0001"),
+    ] {
+        assert_eq!(s.error(sql).code, code, "{sql}");
+    }
+    // No WHERE and a source with rows: every row goes. An empty source deletes nothing.
+    assert_eq!(
+        out(
+            &s,
+            "delete from t using (select 1 where false) e",
+            StatementKind::Delete
+        ),
+        deleted("0")
+    );
+    assert_eq!(
+        out(&s, "delete from t using src", StatementKind::Delete),
+        deleted("1")
+    );
+    assert_eq!(s.rows("select count(*) from t"), ["0"]);
+}
+
+#[test]
+fn binds_of_an_update_from_and_a_delete_using_keep_their_positions() {
+    let s = session();
+    s.all(&[
+        "create table t (id int, v varchar)",
+        "insert into t values (1, 'a'), (2, 'b'), (3, 'c')",
+    ]);
+    let text = |v: &str| Bind::new("TEXT", Some(v));
+    let fixed = |v: &str| Bind::new("FIXED", Some(v));
+    let sql =
+        "update t set v = ? || s.v from (select ? as id, ? as v) s where t.id = s.id and t.v <> ?";
+    let binds = BTreeMap::from([
+        (1, text("<")),
+        (2, fixed("2")),
+        (3, text("new")),
+        (4, text("zz")),
+    ]);
+    assert_eq!(
+        s.svc
+            .describe(&s.token, sql, &BTreeMap::new())
+            .unwrap()
+            .bind_count,
+        4
+    );
+    assert_eq!(
+        cells(&s.svc.execute_with_binds(&s.token, sql, &binds).unwrap()),
+        ["1|0"]
+    );
+    let sql = "delete from t using (select ? as id) s where t.id = s.id or t.v = ?";
+    let binds = BTreeMap::from([(1, fixed("1")), (2, text("c"))]);
+    assert_eq!(
+        cells(&s.svc.execute_with_binds(&s.token, sql, &binds).unwrap()),
+        ["2"]
+    );
+    assert_eq!(s.rows("select * from t"), ["2|<new"]);
+}
+
+#[test]
+fn subqueries_in_the_conditions() {
+    let s = session();
+    s.all(&[
+        "create table t (id int, v varchar)",
+        "create table src (id int, v varchar)",
+        "create table u (id int)",
+        "insert into t values (1, 'a'), (2, 'b'), (3, 'c')",
+        "insert into src values (1, 'A'), (2, 'B'), (3, 'C')",
+        "insert into u values (2), (3)",
+    ]);
+    // In the condition that joins the two sides, a subquery is refused.
+    for sql in [
+        "update t set v = s.v from src s where t.id = s.id and t.id in (select id from u)",
+        "merge into t using src s on t.id = s.id and s.id > (select min(id) from u) when matched then delete",
+        "delete from t using src s where t.id = s.id and exists (select 1 from u where u.id = t.id)",
+    ] {
+        let e = s.error(sql);
+        assert_eq!(e.code, "SNOWMOCK-0001", "{sql}");
+        assert!(
+            e.message.contains("a subquery in the condition"),
+            "{}",
+            e.message
+        );
+    }
+    // Elsewhere it works: in a value, in a clause's condition and in the source.
+    for (sql, row) in [
+        (
+            "update t set v = (select max(v) from src) from src s where t.id = s.id and s.id = 1",
+            "1|0",
+        ),
+        (
+            "merge into t using (select * from src where id in (select id from u)) s on t.id = s.id \
+             when matched and s.id = (select max(id) from u) then delete \
+             when matched then update set v = (select min(v) from src where id = s.id)",
+            "1|1",
+        ),
+        (
+            "delete from t using (select id from u where id < (select max(id) from u)) s where t.id = s.id",
+            "1",
+        ),
+    ] {
+        match s.svc.execute(&s.token, sql) {
+            Ok(out) => assert_eq!(cells(&out), [row], "{sql}"),
+            Err(e) => panic!("{sql}: {}", e.error),
+        }
+    }
+    assert_eq!(s.rows("select * from t"), ["1|C"]);
+}
+
 #[test]
 fn a_rollback_takes_a_merge_back_out() {
     let s = session();

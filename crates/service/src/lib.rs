@@ -13,11 +13,12 @@ mod as_text_tests;
 mod catalog_exec;
 mod data_exec;
 mod gate;
+mod info_schema;
 mod stage_exec;
 mod txn;
 mod variables;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -27,8 +28,8 @@ use snowmock_catalog::{MemoryStore, MetadataStore};
 use snowmock_core::stack::{on_own_stack, on_stack};
 use snowmock_core::{Clock, Ident, SfError, SfResult, SfType, Timestamp, Value};
 use snowmock_sql::{
-    Compiled, ConstExpr, ConstItem, ContextFunction, SessionChange, SessionValue, TableChange,
-    is_large, stack_size,
+    Compiled, ConstExpr, ConstItem, ContextFunction, MergeStatement, SessionChange, SessionValue,
+    TableChange, is_large, stack_size,
 };
 
 use gate::{Lane, Turn};
@@ -236,10 +237,14 @@ impl StatementKind {
             Compiled::ConstSelect(_) | Compiled::Query(_) | Compiled::InferSchema(_) => {
                 Self::Select
             }
-            Compiled::Insert { .. } => Self::Insert,
+            Compiled::Insert { .. } | Compiled::InsertOverwrite { .. } => Self::Insert,
             Compiled::Update { .. } => Self::Update,
             Compiled::Delete { .. } => Self::Delete,
-            Compiled::Merge(_) => Self::Merge,
+            Compiled::Merge(merge) => match merge.statement {
+                MergeStatement::Merge => Self::Merge,
+                MergeStatement::Update => Self::Update,
+                MergeStatement::Delete => Self::Delete,
+            },
             Compiled::Truncate { .. } => Self::Truncate,
             Compiled::CreateDatabase { .. } => Self::CreateDatabase,
             Compiled::CreateTable { .. } => Self::CreateTable,
@@ -738,7 +743,7 @@ impl Service {
                 (out.0, out.1, None)
             }
             Compiled::SetVariablesFromQuery { names, query } => {
-                let session = &mut *s;
+                let (session, now) = (&mut *s, self.clock.now());
                 let exec = catalog_exec::CatalogExec {
                     store: self.catalog.as_ref(),
                     engine: &self.engine,
@@ -746,14 +751,14 @@ impl Service {
                     context: &mut session.context,
                     session_parameters: &session.parameters,
                     variables: &session.variables,
-                    now: self.clock.now(),
+                    now,
                     large: &self.large,
                     turn: Cell::new(turn),
+                    held: RefCell::default(),
                 };
                 let evaluated = exec.set_values(query, names.len(), mode).map_err(with_id)?;
                 drop(exec);
                 if let Some(values) = evaluated {
-                    let now = self.clock.now();
                     for (name, (value, ty)) in names.into_iter().zip(values) {
                         variables::set(&mut session.variables, name, value, ty, now);
                     }
@@ -791,6 +796,7 @@ impl Service {
                     now: self.clock.now(),
                     large: &self.large,
                     turn: Cell::new(turn),
+                    held: RefCell::default(),
                 };
                 let around = (session.user.as_str(), &self.stages, &session.txn);
                 let (out, asked) =
@@ -7849,9 +7855,12 @@ mod tests {
             ("update t set n = 'abc'", "100038"),
             // Out of scope, by name.
             ("update t set n = 1, n = 2", "SNOWMOCK-0001"),
-            ("delete from t using t u where t.id = u.id", "SNOWMOCK-0001"),
             (
-                "update t set n = u.n from t u where t.id = u.id",
+                "delete from t using t u, t v where t.id = u.id",
+                "SNOWMOCK-0001",
+            ),
+            (
+                "update t set n = u.n from t u, t v where t.id = u.id",
                 "SNOWMOCK-0001",
             ),
         ] {

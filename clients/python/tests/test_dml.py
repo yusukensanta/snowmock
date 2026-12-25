@@ -194,8 +194,8 @@ def test_errors_and_nothing_changes(cur, sql, errno):
 @pytest.mark.parametrize(
     "sql",
     [
-        "delete from orders using orders o where orders.id = o.id",
-        "update orders set price = o.price from orders o where orders.id = o.id",
+        "delete from orders using orders o, orders p where orders.id = o.id",
+        "update orders set price = o.price from orders o join orders p on true where orders.id = o.id",
         "update orders set (price, note) = (1, 'x')",
     ],
 )
