@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Terraform e2e (#54): apply, expect no drift, change something outside
-# Terraform, expect exactly that drift, destroy. Prints every statement the
+# Terraform e2e (#54): apply, expect no drift, change a warehouse and then a
+# grant outside Terraform, expect exactly that drift each time, destroy. Prints every statement the
 # provider sent (snowmock's debug query log) so gaps are easy to find.
 #
 # Needs: terraform, python3, a built snowmock binary (SNOWMOCK_BIN, default
@@ -96,6 +96,24 @@ cat plan.txt
 echo "::endgroup::"
 if [ "$code" -ne 2 ] || ! grep -q 'warehouse_size' plan.txt || ! grep -q '1 to change' plan.txt; then
   echo "::error::expected exactly one change (warehouse_size) after the external ALTER (exit $code)"
+  exit 1
+fi
+
+echo "::group::revoke a privilege outside Terraform"
+python3 sfexec.py "$PORT" "alter warehouse TF_E2E_WH set warehouse_size = 'XSMALL'" \
+  "revoke insert on table TF_E2E_DB.PUBLIC.T from role TF_E2E_ROLE"
+echo "::endgroup::"
+
+echo "::group::terraform plan (expect drift on the grants of one table only)"
+set +e
+terraform plan -input=false -no-color -detailed-exitcode >plan.txt
+code=$?
+set -e
+cat plan.txt
+echo "::endgroup::"
+if [ "$code" -ne 2 ] || ! grep -q 'snowflake_grant_privileges_to_account_role.table will be' plan.txt \
+  || ! grep -q 'Plan: 0 to add, 1 to change, 0 to destroy' plan.txt; then
+  echo "::error::expected exactly one change (the privileges on the table) after the external REVOKE (exit $code)"
   exit 1
 fi
 

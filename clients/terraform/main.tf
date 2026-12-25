@@ -1,6 +1,6 @@
 # End-to-end check (#54): the Snowflake Terraform provider against snowmock.
-# run.sh applies this, expects a second plan to report no changes, makes one
-# change outside Terraform and expects the plan to show exactly that drift.
+# run.sh applies this, expects a second plan to report no changes, makes two
+# changes outside Terraform and expects the plan to show exactly that drift.
 
 terraform {
   required_version = ">= 1.6"
