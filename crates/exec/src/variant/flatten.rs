@@ -95,9 +95,9 @@ struct Options {
 }
 
 /// One output row; `None` in a field is NULL. `value` and `this` are stored
-/// text, and are only made for the call that returns that column: a row of
+/// text. A text is only kept for the call that returns its column: a row of
 /// each element of a large array, each with a copy of the array, is large.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub(super) struct Row {
     key: Option<String>,
     path: Option<String>,
@@ -106,11 +106,38 @@ pub(super) struct Row {
     this: Option<Arc<str>>,
 }
 
-/// Which of the two large columns to make.
-#[derive(Debug, Clone, Copy)]
-struct Want {
-    value: bool,
-    this: bool,
+impl Row {
+    /// The length of its text.
+    fn text(&self) -> usize {
+        let of = |text: &Option<String>| text.as_ref().map_or(0, String::len);
+        of(&self.key)
+            .saturating_add(of(&self.path))
+            .saturating_add(of(&self.value))
+            .saturating_add(self.this.as_ref().map_or(0, |t| t.len()))
+    }
+}
+
+/// The rows made so far.
+struct Rows<'a> {
+    made: Vec<Row>,
+    /// The columns whose text to keep.
+    want: &'a [Column],
+    /// How much more text the call may keep. `None`: it had too much, and the
+    /// rows are not complete.
+    left: Option<usize>,
+}
+
+impl Rows<'_> {
+    fn wants(&self, column: Column) -> bool {
+        self.want.contains(&column)
+    }
+
+    fn push(&mut self, row: Row) {
+        self.left = self.left.and_then(|left| left.checked_sub(row.text()));
+        if self.left.is_some() {
+            self.made.push(row);
+        }
+    }
 }
 
 /// A key as a step of a path: a name after a dot, or in brackets when it is
@@ -131,19 +158,22 @@ fn key_step(prefix: &str, key: &str) -> String {
 }
 
 /// The rows of `value`, whose path so far is `prefix`.
-fn expand(value: &Json, prefix: &str, options: &Options, want: Want, rows: &mut Vec<Row>) {
-    let this: Option<Arc<str>> = want.this.then(|| Arc::from(value.stored()));
+fn expand(value: &Json, prefix: &str, options: &Options, rows: &mut Rows<'_>) {
+    let this: Option<Arc<str>> = rows.wants(Column::This).then(|| Arc::from(value.stored()));
     let mut child = |key: Option<&str>, index: Option<usize>, path: String, item: &Json| {
+        if rows.left.is_none() {
+            return;
+        }
         rows.push(Row {
-            key: key.map(str::to_string),
-            path: Some(path.clone()),
+            key: key.filter(|_| rows.wants(Column::Key)).map(str::to_string),
+            path: rows.wants(Column::Path).then(|| path.clone()),
             index: index.and_then(|i| i64::try_from(i).ok()),
             // A place that holds a SQL NULL has no value.
-            value: (want.value && *item != Json::Undefined).then(|| item.stored()),
+            value: (rows.wants(Column::Value) && *item != Json::Undefined).then(|| item.stored()),
             this: this.clone(),
         });
         if options.recursive {
-            expand(item, &path, options, want, rows);
+            expand(item, &path, options, rows);
         }
     };
     match value {
@@ -161,31 +191,38 @@ fn expand(value: &Json, prefix: &str, options: &Options, want: Want, rows: &mut 
     }
 }
 
-/// The rows `FLATTEN` gives for one input value (`None`: NULL).
-fn rows(input: Option<Json>, options: &Options, want: Want) -> Vec<Row> {
-    let mut out = Vec::new();
+/// The rows `FLATTEN` gives for one input value (`None`: NULL), with the text
+/// of the columns in `want`. It takes that text from `left`; `None` when there
+/// is more.
+fn rows(
+    input: Option<Json>,
+    options: &Options,
+    want: &[Column],
+    left: &mut usize,
+) -> Option<Vec<Row>> {
+    let mut out = Rows {
+        made: Vec::new(),
+        want,
+        left: Some(*left),
+    };
     let at_path = match input {
         Some(value) if options.path.is_empty() => Some(value),
         Some(value) => walk(value, &options.path),
         None => None,
     };
     if let Some(value) = at_path {
-        expand(&value, &options.prefix, options, want, &mut out);
+        expand(&value, &options.prefix, options, &mut out);
     }
-    if out.is_empty() && options.outer {
-        out.push(Row {
-            key: None,
-            path: None,
-            index: None,
-            value: None,
-            this: None,
-        });
+    *left = out.left?;
+    if out.made.is_empty() && options.outer {
+        out.made.push(Row::default());
     }
-    out
+    Some(out.made)
 }
 
-/// The most text one call may put into `VALUE` or `THIS`. An array of 50,000
-/// elements has 50,000 copies of itself in `THIS`, and a list holds 2 GiB.
+/// The most text one call may put into its column. An array of 50,000
+/// elements has 50,000 copies of itself in `THIS`, `PATH` repeats the keys
+/// around each element, and a list holds 2 GiB.
 const MOST_TEXT: usize = 1 << 30;
 
 fn sf(e: SfError) -> DataFusionError {
@@ -375,11 +412,7 @@ impl ScalarUDFImpl for Flatten {
         };
         let input = input.to_array(args.number_rows)?;
         let column_of = Kind::of(input.data_type()).map(|_| input.as_struct());
-        let want = Want {
-            value: column == Column::Value,
-            this: column == Column::This,
-        };
-        let mut text = 0usize;
+        let mut left = MOST_TEXT;
         let mut rows_of = Vec::with_capacity(input.len());
         for i in 0..input.len() {
             let value = column_of
@@ -387,17 +420,11 @@ impl ScalarUDFImpl for Flatten {
                 .map(json::read)
                 .transpose()
                 .map_err(sf)?;
-            let rows = rows(value, &options, want);
-            for row in &rows {
-                text = text
-                    .saturating_add(row.value.as_ref().map_or(0, String::len))
-                    .saturating_add(row.this.as_ref().map_or(0, |t| t.len()));
-            }
-            if text > MOST_TEXT {
+            let Some(rows) = rows(value, &options, &[column], &mut left) else {
                 return Err(refused(
-                    "a FLATTEN whose VALUE or THIS is more than 1 GiB for one batch of rows",
+                    "a FLATTEN with a column of more than 1 GiB for one batch of rows",
                 ));
-            }
+            };
             rows_of.push(rows);
         }
         let first_seq = if column == Column::Seq {
@@ -418,6 +445,38 @@ mod tests {
     use super::*;
     use crate::variant::json::Duplicates;
 
+    const ALL: [Column; 4] = [Column::Key, Column::Path, Column::Value, Column::This];
+
+    #[test]
+    fn the_text_of_every_column_counts() {
+        let options = Options {
+            path: Vec::new(),
+            prefix: String::new(),
+            outer: false,
+            recursive: true,
+            mode: Mode::Both,
+        };
+        // PATH: `long`, `long[0]`, `long[1]`. KEY: `long`. VALUE: `[1,2]`, `1`, `2`.
+        // THIS: the object once, the array twice.
+        let doc = json::parse(r#"{"long": [1, 2]}"#, Duplicates::Reject).unwrap();
+        for (column, length) in [
+            (Column::Path, 18),
+            (Column::Key, 4),
+            (Column::Value, 7),
+            (Column::This, 24),
+            (Column::Index, 0),
+        ] {
+            let made = |mut left: usize| {
+                let made = rows(Some(doc.clone()), &options, &[column], &mut left);
+                made.map(|rows| (rows.len(), left))
+            };
+            assert_eq!(made(length + 1), Some((3, 1)), "{column:?}");
+            if length > 0 {
+                assert_eq!(made(length - 1), None, "{column:?}");
+            }
+        }
+    }
+
     fn flat(text: &str, path: &str, outer: bool, recursive: bool, mode: Mode) -> Vec<String> {
         let options = Options {
             path: if path.is_empty() {
@@ -430,15 +489,13 @@ mod tests {
             recursive,
             mode,
         };
-        let want = Want {
-            value: true,
-            this: true,
-        };
         rows(
             Some(json::parse(text, Duplicates::Reject).unwrap()),
             &options,
-            want,
+            &ALL,
+            &mut MOST_TEXT.clone(),
         )
+        .unwrap()
         .into_iter()
         .map(|r| {
             format!(
