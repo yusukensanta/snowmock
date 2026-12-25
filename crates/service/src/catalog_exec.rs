@@ -909,6 +909,8 @@ impl CatalogExec<'_> {
         transient: bool,
         comment: Option<String>,
     ) -> SfResult<Output> {
+        // A replacement drops what is in the old one: as in `drop`.
+        let _alone = sequence::hold();
         let db = Database {
             name: name.to_string(),
             created_on: self.now,
@@ -937,6 +939,8 @@ impl CatalogExec<'_> {
     }
 
     fn create_schema(&mut self, name: &ObjName, mode: CreateMode) -> SfResult<Output> {
+        // A replacement drops what is in the old one: as in `drop`.
+        let _alone = sequence::hold();
         let (database, schema) = self.resolve_schema(name, "CREATE SCHEMA")?;
         let transient = self
             .store
