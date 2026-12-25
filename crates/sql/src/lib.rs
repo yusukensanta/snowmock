@@ -81,6 +81,8 @@ pub enum ContextFunction {
     User,
     /// `CURRENT_ROLE()`
     Role,
+    /// `CURRENT_SECONDARY_ROLES()`
+    SecondaryRoles,
     /// `CURRENT_WAREHOUSE()`
     Warehouse,
     /// `CURRENT_DATABASE()`
@@ -98,6 +100,7 @@ impl ContextFunction {
             "CURRENT_ACCOUNT" => Self::Account,
             "CURRENT_USER" => Self::User,
             "CURRENT_ROLE" => Self::Role,
+            "CURRENT_SECONDARY_ROLES" => Self::SecondaryRoles,
             "CURRENT_WAREHOUSE" => Self::Warehouse,
             "CURRENT_DATABASE" => Self::Database,
             "CURRENT_SCHEMA" => Self::Schema,
@@ -193,6 +196,19 @@ pub enum UseTarget {
     Warehouse(ObjName),
     /// `USE ROLE r`
     Role(ObjName),
+    /// `USE SECONDARY ROLES ...`
+    SecondaryRoles(SecondaryRoles),
+}
+
+/// The roles a session uses beside its primary one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SecondaryRoles {
+    /// `ALL`: every role granted to the user, whenever a statement runs.
+    All,
+    /// `NONE`
+    None,
+    /// `r1, r2, ...`
+    List(Vec<String>),
 }
 
 /// Where a SHOW command looks.
@@ -968,6 +984,23 @@ mod tests {
             compiled("use role sysadmin"),
             Compiled::Use(UseTarget::Role(name(&["SYSADMIN"])))
         );
+        for (sql, roles) in [
+            ("use secondary roles all", SecondaryRoles::All),
+            ("USE SECONDARY ROLES NONE;", SecondaryRoles::None),
+            (
+                "use secondary roles r1, \"r 2\"",
+                SecondaryRoles::List(vec!["R1".into(), "r 2".into()]),
+            ),
+        ] {
+            assert_eq!(
+                compiled(sql),
+                Compiled::Use(UseTarget::SecondaryRoles(roles)),
+                "{sql}"
+            );
+        }
+        for sql in ["use secondary roles", "use secondary roles all, r1"] {
+            assert_eq!(compile(sql).unwrap_err().code, "001003", "{sql}");
+        }
         assert_eq!(
             compiled("show databases like '%prod%' starts with 'P' limit 5"),
             Compiled::ShowDatabases(ShowFilter {

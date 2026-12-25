@@ -815,7 +815,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`USE DATABASE`](https://docs.snowflake.com/en/sql-reference/sql/use-database) | Emulated |
 | [`USE ROLE`](https://docs.snowflake.com/en/sql-reference/sql/use-role) | Stored only |
 | [`USE SCHEMA`](https://docs.snowflake.com/en/sql-reference/sql/use-schema) | Emulated |
-| [`USE SECONDARY ROLES`](https://docs.snowflake.com/en/sql-reference/sql/use-secondary-roles) | Not supported |
+| [`USE SECONDARY ROLES`](https://docs.snowflake.com/en/sql-reference/sql/use-secondary-roles) | Emulated |
 | [`USE WAREHOUSE`](https://docs.snowflake.com/en/sql-reference/sql/use-warehouse) | Stored only |
 
 ## Functions
@@ -1041,7 +1041,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`CURRENT_ROLE_TYPE`](https://docs.snowflake.com/en/sql-reference/functions/current_role_type) | Not supported |
 | [`CURRENT_SCHEMA`](https://docs.snowflake.com/en/sql-reference/functions/current_schema) | Emulated |
 | [`CURRENT_SCHEMAS`](https://docs.snowflake.com/en/sql-reference/functions/current_schemas) | Not supported |
-| [`CURRENT_SECONDARY_ROLES`](https://docs.snowflake.com/en/sql-reference/functions/current_secondary_roles) | Not supported |
+| [`CURRENT_SECONDARY_ROLES`](https://docs.snowflake.com/en/sql-reference/functions/current_secondary_roles) | Emulated |
 | [`CURRENT_SESSION`](https://docs.snowflake.com/en/sql-reference/functions/current_session) | Emulated |
 | [`CURRENT_STATEMENT`](https://docs.snowflake.com/en/sql-reference/functions/current_statement) | Not supported |
 | [`CURRENT_TASK_GRAPHS`](https://docs.snowflake.com/en/sql-reference/functions/current_task_graphs) | Not supported |

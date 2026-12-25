@@ -5,6 +5,8 @@ config has `grants`: a `show grants on <relation>`, then one `grant` or
 `revoke` per privilege and grantee, without the words TABLE and ROLE.
 """
 
+import json
+
 import pytest
 from snowflake.connector import DictCursor, ProgrammingError
 
@@ -164,6 +166,26 @@ def test_roles_granted_to_roles_and_users(cur):
     cur.execute("revoke role py_reporter from user tester")
     cur.execute("revoke role py_reporter from role py_parent")
     assert cur.execute("show grants of role py_reporter").fetchall() == []
+
+
+def test_secondary_roles(cur):
+    def current():
+        row = cur.execute("select current_secondary_roles() as r").fetchone()
+        return json.loads(row["R"])
+
+    cur.execute("grant role py_analyst to user tester")
+    try:
+        cur.execute("use secondary roles all")
+        assert current()["value"] == "ALL"
+        assert "PY_ANALYST" in current()["roles"].split(",")
+        cur.execute("use secondary roles none")
+        assert current() == {"roles": "", "value": ""}
+        with pytest.raises(ProgrammingError) as err:
+            cur.execute("use secondary roles py_nobody")
+        assert (err.value.errno, err.value.sqlstate) == (2043, "02000")
+    finally:
+        cur.execute("use secondary roles all")
+        cur.execute("revoke role py_analyst from user tester")
 
 
 def test_errors_are_snowflakes(cur):

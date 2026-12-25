@@ -19,7 +19,8 @@ use snowmock_catalog::{
 use snowmock_core::{SfError, SfResult, SfType, Timestamp, Value};
 use snowmock_exec::ScanStats;
 use snowmock_sql::{
-    Compiled, DropKind, ObjName, ObjectAlter, ParamScope, ShowScope, TableChange, UseTarget,
+    Compiled, DropKind, ObjName, ObjectAlter, ParamScope, SecondaryRoles, ShowScope, TableChange,
+    UseTarget,
 };
 
 use crate::gate::{Lane, Turn};
@@ -996,6 +997,21 @@ impl CatalogExec<'_> {
             // milestone), so any name is accepted.
             UseTarget::Warehouse(n) => self.context.warehouse = Some(n.last().to_string()),
             UseTarget::Role(n) => self.context.role = n.last().to_string(),
+            UseTarget::SecondaryRoles(roles) => {
+                if let SecondaryRoles::List(names) = &roles {
+                    for name in names {
+                        if !self.role_exists(name)? {
+                            return Err(SfError::new(
+                                "002043",
+                                "02000",
+                                "SQL compilation error:\nObject does not exist, or operation \
+                                 cannot be performed.",
+                            ));
+                        }
+                    }
+                }
+                self.context.secondary_roles = roles;
+            }
         }
         Ok(Output::status(SUCCESS))
     }

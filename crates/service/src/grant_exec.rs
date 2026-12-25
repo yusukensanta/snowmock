@@ -14,7 +14,9 @@ use snowmock_catalog::grant::{
 use snowmock_catalog::model::does_not_exist;
 use snowmock_catalog::object_types::{OBJECT_TYPES, ObjectType, Scope};
 use snowmock_catalog::show::ShowResult;
-use snowmock_catalog::{CurrentGrants, Grant, Grantee, NewOwner, ObjectKey, Revoke, Securable};
+use snowmock_catalog::{
+    CurrentGrants, Grant, Grantee, MetadataStore, NewOwner, ObjectKey, Revoke, Securable,
+};
 use snowmock_core::{Ident, SfError, SfResult, Timestamp, Value};
 use snowmock_governance::privileges::{self, Fit};
 use snowmock_governance::roles;
@@ -270,7 +272,7 @@ impl Resolved {
 }
 
 impl CatalogExec<'_> {
-    fn role_exists(&self, name: &str) -> SfResult<bool> {
+    pub(crate) fn role_exists(&self, name: &str) -> SfResult<bool> {
         Ok(roles::SYSTEM_ROLES.contains(&name)
             || self
                 .store
@@ -1056,6 +1058,18 @@ fn ownership_row(
         row.push(Value::text(ROLE));
     }
     row
+}
+
+/// The roles granted to a user, by name.
+pub(crate) fn roles_of(store: &dyn MetadataStore, user: &str) -> SfResult<Vec<String>> {
+    let to = Grantee::User(user.to_string());
+    let grants = store.grants()?;
+    let names: BTreeSet<&str> = grants
+        .iter()
+        .filter(|g| g.grantee == to)
+        .filter_map(granted_role)
+        .collect();
+    Ok(names.into_iter().map(ToString::to_string).collect())
 }
 
 /// The role a grant grants, if it grants one.
@@ -1910,6 +1924,63 @@ mod tests {
         f.run("rollback");
         assert_eq!(f.run("select id from t").rows.len(), 1);
         assert_eq!(f.rows("show grants on t", &["grantee_name"]), ["R"]);
+    }
+
+    #[test]
+    fn secondary_roles_of_the_session() {
+        let f = Fixture::new();
+        let current = |f: &Fixture| f.status("select current_secondary_roles()");
+        // All roles of the user, whenever the function runs.
+        assert_eq!(current(&f), r#"{"roles":"","value":"ALL"}"#);
+        f.run("grant role r2 to user tester");
+        f.run("grant role r to user tester");
+        f.run("grant role sysadmin to role r");
+        assert_eq!(current(&f), r#"{"roles":"R,R2","value":"ALL"}"#);
+        assert_eq!(f.status("use secondary roles none"), SUCCESS);
+        assert_eq!(current(&f), r#"{"roles":"","value":""}"#);
+        f.run("use secondary roles r2, sysadmin");
+        assert_eq!(
+            current(&f),
+            r#"{"roles":"R2,SYSADMIN","value":"R2,SYSADMIN"}"#
+        );
+        // A failed statement changes nothing.
+        let err = f.fails("use secondary roles r, nobody");
+        assert_eq!(
+            (err.code.as_str(), err.sqlstate.as_str()),
+            ("002043", "02000")
+        );
+        assert!(current(&f).contains("SYSADMIN"));
+        f.run("use secondary roles all");
+        f.run("set mine = current_secondary_roles()");
+        assert_eq!(
+            f.status("select $mine"),
+            r#"{"roles":"R,R2","value":"ALL"}"#
+        );
+    }
+
+    /// `DEFAULT_SECONDARY_ROLES` of a stored user is what a login starts with.
+    #[test]
+    fn a_users_default_secondary_roles() {
+        let mut f = Fixture::new();
+        for (default, value) in [("('ALL')", "ALL"), ("()", "")] {
+            f.run(&format!(
+                "create or replace user bob default_secondary_roles = {default}"
+            ));
+            let login = f.svc.login(
+                &Credentials {
+                    account: Some("acme".into()),
+                    user: Some("bob".into()),
+                },
+                &RequestedContext::default(),
+            );
+            let admin = std::mem::replace(&mut f.token, login.unwrap().session_token);
+            assert_eq!(
+                f.status("select current_secondary_roles()"),
+                format!(r#"{{"roles":"","value":"{value}"}}"#),
+                "{default}"
+            );
+            f.token = admin;
+        }
     }
 
     /// `TESTER` can hold a role before a user of that name is stored.

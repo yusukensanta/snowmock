@@ -538,6 +538,13 @@ pub(crate) fn count_role_grants(rows: &mut [Vec<Value>], grants: &[crate::Grant]
     }
 }
 
+/// Whether a user's sessions start with all of the user's roles as secondary
+/// roles (`DEFAULT_SECONDARY_ROLES`, `('ALL')` unless it is set to `()`).
+#[must_use]
+pub fn starts_with_secondary_roles(user: &CatalogObject) -> bool {
+    secondary_roles(user) != "[]"
+}
+
 /// `DEFAULT_SECONDARY_ROLES = ('ALL')` is shown as `["ALL"]`.
 fn secondary_roles(o: &CatalogObject) -> String {
     prop(o, "DEFAULT_SECONDARY_ROLES").map_or_else(
