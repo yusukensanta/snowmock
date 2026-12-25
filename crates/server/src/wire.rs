@@ -2,13 +2,13 @@
 
 use snowmock_core::{SfType, Value};
 use snowmock_protocol::login::SessionInfo;
-use snowmock_protocol::query::{QueryResponseData, statement_type};
+use snowmock_protocol::query::{QueryResponseData, StageInfo, UploadResponseData, statement_type};
 use snowmock_protocol::{ColumnMeta, NameValue, SfTypeName, encode};
 use std::collections::BTreeMap;
 
 use snowmock_core::{SfError, SfResult};
 use snowmock_protocol::query::{BindValue, Binding};
-use snowmock_service::{Bind, Column, QueryOutcome, SessionContext, StatementKind};
+use snowmock_service::{Bind, Column, QueryOutcome, SessionContext, StatementKind, Upload};
 
 /// Reported as `CLIENT_STAGE_ARRAY_BINDING_THRESHOLD`. Above that many bound
 /// cells (rows × columns) drivers upload array binds to a temporary stage
@@ -162,6 +162,9 @@ fn statement_type_id(kind: StatementKind) -> u32 {
         StatementKind::SetVariable => statement_type::SET_VARIABLE,
         StatementKind::UnsetVariable => statement_type::UNSET_VARIABLE,
         StatementKind::AlterSession => statement_type::ALTER_SESSION,
+        StatementKind::Put => statement_type::PUT,
+        StatementKind::List => statement_type::LIST,
+        StatementKind::CopyInto => statement_type::COPY,
     }
 }
 
@@ -188,6 +191,43 @@ pub(crate) fn query_response(out: &QueryOutcome) -> QueryResponseData {
     data.number_of_binds = u32::try_from(out.bind_count).unwrap_or(u32::MAX);
     data.array_bind_supported = out.array_bind_supported;
     data
+}
+
+/// The path that staged files are uploaded below (see [`crate::storage`]).
+pub(crate) const STORAGE_PATH: &str = "/storage";
+
+/// The answer to a `PUT`: the upload the driver is to make, to `base`, the
+/// URL at which the driver reached this server.
+pub(crate) fn upload_response(
+    out: &QueryOutcome,
+    upload: &Upload,
+    base: &str,
+) -> UploadResponseData {
+    let session = session_info(&out.context);
+    UploadResponseData {
+        command: "UPLOAD".to_string(),
+        src_locations: vec![upload.source.clone()],
+        parallel: upload.parallel,
+        auto_compress: upload.auto_compress,
+        overwrite: upload.overwrite,
+        source_compression: upload.source_compression.clone(),
+        stage_info: StageInfo {
+            location_type: "GCS".to_string(),
+            location: upload.location.clone(),
+            region: "snowmock".to_string(),
+            end_point: format!("{base}{STORAGE_PATH}"),
+            // Not a secret: snowmock checks no credentials (SECURITY.md).
+            creds: BTreeMap::from([("GCS_ACCESS_TOKEN".to_string(), "snowmock".to_string())]),
+            is_client_side_encrypted: false,
+        },
+        query_id: out.query_id.clone(),
+        statement_type_id: statement_type_id(out.kind),
+        parameters: session_parameters(&out.time_zone),
+        final_database_name: session.database_name,
+        final_schema_name: session.schema_name,
+        final_warehouse_name: session.warehouse_name,
+        final_role_name: session.role_name,
+    }
 }
 
 #[cfg(test)]

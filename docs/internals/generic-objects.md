@@ -37,7 +37,7 @@ These are L1 differences: the object is accepted and stored, and has no runtime 
 
 - `SHOW <objects>` returns generic columns (`created_on`, `name`, `database_name`, `schema_name`, `owner`, `comment`, `owner_role_type`), not each type's own columns. `DESCRIBE <object>` returns `property`/`value` rows. Matching the real columns of each type is the L2 work for that type, starting with the ones the Terraform provider reads: warehouses, roles and users.
 - Properties are stored as written and not validated. Unknown keys and invalid values are accepted.
-- Runtime actions (`ALTER WAREHOUSE ... SUSPEND`, `ALTER TASK ... RESUME`) succeed but do nothing. Tasks don't run, alerts don't fire, and stages hold no files.
+- Runtime actions (`ALTER WAREHOUSE ... SUSPEND`, `ALTER TASK ... RESUME`) succeed but do nothing. Tasks don't run and alerts don't fire. Internal stages do hold files ([stages](stages.md)), but a stage's properties other than `FILE_FORMAT` and `URL` have no effect.
 - Dropped versions are kept forever, with no retention period and no purge. `UNDROP` brings back the most recent version.
 - Specialised tables (`DYNAMIC`, `ICEBERG`, `EXTERNAL`, `EVENT`, `HYBRID`, `INTERACTIVE`) are generic objects, so they don't share a namespace with tables and don't appear in `SHOW TABLES`. Views don't appear in `SHOW OBJECTS`.
 - `SHOW FUNCTIONS` and `SHOW PROCEDURES` list only user-created objects, not built-ins.

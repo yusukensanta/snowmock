@@ -29,6 +29,7 @@ mod select;
 mod session;
 mod show;
 mod source;
+pub mod stage;
 mod types;
 mod unnamed;
 mod using;
@@ -383,6 +384,12 @@ pub enum Compiled {
     ShowVariables(ShowFilter),
     /// `ALTER SESSION SET` and `ALTER SESSION UNSET`: session parameters.
     AlterSession(SessionChange),
+    /// `PUT file://<path> <location>`: the driver uploads the files.
+    Put(stage::Put),
+    /// `LIST <location>`: the files in a stage.
+    List(stage::List),
+    /// `COPY INTO <table> FROM <location>`: loads staged files.
+    CopyInto(stage::CopyInto),
     /// `SHOW <plural>`
     ShowObjects {
         /// The object type (as named in the plural).
@@ -420,6 +427,9 @@ impl Compiled {
 /// - `000002` / `0A000` for `FOR UPDATE`.
 /// - `SNOWMOCK-0001` / `0A000` for valid SQL that snowmock cannot run yet.
 pub fn compile(sql: &str) -> SfResult<Compiled> {
+    if let Some(staged) = stage::compile(sql) {
+        return staged;
+    }
     if let Some(generic) = generic::compile(sql) {
         return generic;
     }

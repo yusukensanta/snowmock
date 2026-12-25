@@ -52,6 +52,22 @@ fn session_token(headers: &HeaderMap) -> Result<&str, SfError> {
         })
 }
 
+/// The URL the client reached this server by, from the request's `Host`. A
+/// proxy that ends TLS says so in `X-Forwarded-Proto`.
+fn base_url(headers: &HeaderMap) -> Result<String, SfError> {
+    let host = headers
+        .get(axum::http::header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| SfError::not_supported("PUT in a request without a Host header"))?;
+    let scheme = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .filter(|p| p.eq_ignore_ascii_case("https"))
+        .map_or("http", |_| "https");
+    Ok(format!("{scheme}://{host}"))
+}
+
 /// `POST /session/v1/login-request`
 pub(crate) async fn login(
     State(state): State<AppState>,
@@ -153,7 +169,16 @@ pub(crate) async fn query(
                 describe_only,
                 "query ok"
             );
-            Json(Envelope::ok(wire::query_response(&out))).into_response()
+            match &out.upload {
+                // A PUT: the driver uploads to this server, at the address it
+                // reached it by.
+                Some(upload) => match base_url(&headers) {
+                    Ok(base) => Json(Envelope::ok(wire::upload_response(&out, upload, &base)))
+                        .into_response(),
+                    Err(e) => error_response(&e, Some(out.query_id)),
+                },
+                None => Json(Envelope::ok(wire::query_response(&out))).into_response(),
+            }
         }
         Err(e) => {
             tracing::info!(code = %e.error.code, query_id = ?e.query_id, "query failed");

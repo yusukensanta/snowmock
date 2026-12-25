@@ -136,6 +136,13 @@ pub mod statement_type {
     pub const SET_VARIABLE: u32 = 0x6901;
     /// `UNSET` of a session variable.
     pub const UNSET_VARIABLE: u32 = 0x6902;
+    /// `COPY INTO <table>`. Not recorded: the value the JDBC driver's
+    /// `SFStatementType` has for it, like the two below.
+    pub const COPY: u32 = 0x3600;
+    /// `PUT`.
+    pub const PUT: u32 = 0x7102;
+    /// `LIST`.
+    pub const LIST: u32 = 0x7103;
 }
 
 /// `data` of a successful query response in the JSON result format.
@@ -210,6 +217,64 @@ impl QueryResponseData {
             query_result_format: "json".to_string(),
         }
     }
+}
+
+/// Where and how a driver uploads the files of a `PUT`: the `stageInfo` of
+/// the answer. snowmock names itself as a Google Cloud Storage endpoint,
+/// because that protocol is one plain HTTP request per file, and every field
+/// here is one that drivers read for it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StageInfo {
+    /// Always `GCS`.
+    pub location_type: String,
+    /// `<bucket>/<path>`: with the file's name appended, the path of the
+    /// upload below `end_point`.
+    pub location: String,
+    /// A region, which drivers require and snowmock has no use for.
+    pub region: String,
+    /// The URL that the upload goes to, in place of Google's.
+    pub end_point: String,
+    /// `GCS_ACCESS_TOKEN`: sent as the bearer token of the upload.
+    pub creds: BTreeMap<String, String>,
+    /// Always false: the files are stored as they are sent.
+    pub is_client_side_encrypted: bool,
+}
+
+/// `data` of the answer to a `PUT`: no rows, but what the driver is to do.
+/// It uploads the files and makes the statement's result itself.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UploadResponseData {
+    /// Always `UPLOAD`.
+    pub command: String,
+    /// The local files or patterns to upload.
+    #[serde(rename = "src_locations")]
+    pub src_locations: Vec<String>,
+    /// How many files the driver may upload at once.
+    pub parallel: u32,
+    /// Whether the driver gzips files that aren't compressed.
+    pub auto_compress: bool,
+    /// Whether a file that is already staged is replaced.
+    pub overwrite: bool,
+    /// How the local files are compressed, e.g. `auto_detect`.
+    pub source_compression: String,
+    /// Where the files go.
+    pub stage_info: StageInfo,
+    /// Id of the `PUT`.
+    pub query_id: String,
+    /// See [`statement_type`].
+    pub statement_type_id: u32,
+    /// Session parameters, as in every answer.
+    pub parameters: Vec<NameValue>,
+    /// Current database after the statement.
+    pub final_database_name: Option<String>,
+    /// Current schema after the statement.
+    pub final_schema_name: Option<String>,
+    /// Current warehouse after the statement.
+    pub final_warehouse_name: Option<String>,
+    /// Current role after the statement.
+    pub final_role_name: Option<String>,
 }
 
 #[cfg(test)]

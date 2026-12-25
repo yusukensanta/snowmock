@@ -38,6 +38,7 @@ mod int_args;
 mod join_order;
 mod lazy;
 mod literal;
+pub mod load;
 mod long;
 mod ltz;
 mod median;

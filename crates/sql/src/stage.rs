@@ -1,0 +1,829 @@
+//! Statements about staged files: `PUT`, `LIST` and `COPY INTO <table>`.
+//!
+//! sqlparser doesn't know `PUT`, and a stage location (`@db.schema.stage/path`,
+//! `@~`, `@%table`) and a `file://` path are not SQL tokens, so these statements
+//! are read from the text by a small scanner of their own.
+//!
+//! This module only reads the syntax. Every clause after the location is a
+//! `KEY = value` option, kept in the order written; the service decides which
+//! options it knows and what they mean, and refuses the others.
+//!
+//! ```text
+//! PUT file://<path> <location> [ <KEY> = <value> ... ]
+//! { LIST | LS } <location> [ PATTERN = '<regex>' ]
+//! COPY INTO <table> [ ( <column>, ... ) ] FROM <location> [ <KEY> = <value> ... ]
+//! ```
+
+use snowmock_core::{Ident, SfError, SfResult};
+
+use crate::Compiled;
+use crate::names::ObjName;
+
+/// Which stage a location names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StageRef {
+    /// `@[db.][schema.]name`: a named stage.
+    Named(ObjName),
+    /// `@~`: the current user's stage.
+    User,
+    /// `@%[db.][schema.]table`: a table's stage.
+    Table(ObjName),
+}
+
+/// A stage and a path in it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StageLocation {
+    /// The stage.
+    pub stage: StageRef,
+    /// What follows the stage's name, without the first `/`; empty when
+    /// nothing follows. Files are found by this prefix.
+    pub path: String,
+}
+
+/// The value of an option.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OptionValue {
+    /// A string constant, without its quotes.
+    Text(String),
+    /// A bare word or number, as written: `TRUE`, `CSV`, `4`, `my_format`.
+    Word(String),
+    /// `( 'a', 'b' )`: strings or words.
+    List(Vec<String>),
+    /// `( KEY = value ... )`.
+    Options(Vec<(String, OptionValue)>),
+}
+
+/// `KEY = value` options in the order written, keys upper-case.
+pub type Options = Vec<(String, OptionValue)>;
+
+/// `PUT file://<path> <location> [options]`
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Put {
+    /// The local file or pattern, as written, `file://` included. Only the
+    /// driver reads it.
+    pub source: String,
+    /// Where the files go.
+    pub location: StageLocation,
+    /// `PARALLEL`, `AUTO_COMPRESS`, `SOURCE_COMPRESSION`, `OVERWRITE`.
+    pub options: Options,
+}
+
+/// `LIST <location> [PATTERN = '<regex>']`
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct List {
+    /// Which files.
+    pub location: StageLocation,
+    /// `PATTERN`.
+    pub options: Options,
+}
+
+/// `COPY INTO <table> [(columns)] FROM <location> [options]`
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CopyInto {
+    /// Target table.
+    pub table: ObjName,
+    /// Target columns, canonical; empty means all, in table order.
+    pub columns: Vec<String>,
+    /// Which files.
+    pub location: StageLocation,
+    /// `FILES`, `PATTERN`, `FILE_FORMAT` and the copy options.
+    pub options: Options,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum Tok {
+    /// An identifier or keyword; `quoted` for `"..."`.
+    Word {
+        text: String,
+        quoted: bool,
+    },
+    /// A string constant.
+    Str(String),
+    /// A number.
+    Number(String),
+    Eq,
+    LParen,
+    RParen,
+    Comma,
+    Period,
+    /// Any other character.
+    Other(char),
+}
+
+fn syntax(detail: impl std::fmt::Display) -> SfError {
+    SfError::new(
+        "001003",
+        "42000",
+        format!("SQL compilation error:\nsyntax error: {detail}"),
+    )
+}
+
+struct Scanner<'a> {
+    text: &'a str,
+    pos: usize,
+}
+
+impl<'a> Scanner<'a> {
+    fn rest(&self) -> &'a str {
+        &self.text[self.pos..]
+    }
+
+    fn peek_char(&self) -> Option<char> {
+        self.rest().chars().next()
+    }
+
+    fn bump(&mut self) -> Option<char> {
+        let c = self.peek_char()?;
+        self.pos += c.len_utf8();
+        Some(c)
+    }
+
+    /// Skips whitespace and comments.
+    fn skip(&mut self) {
+        loop {
+            let rest = self.rest();
+            if let Some(c) = rest.chars().next().filter(|c| c.is_whitespace()) {
+                self.pos += c.len_utf8();
+            } else if rest.starts_with("--") || rest.starts_with("//") {
+                self.pos += rest.find('\n').unwrap_or(rest.len());
+            } else if rest.starts_with("/*") {
+                self.pos += rest.find("*/").map_or(rest.len(), |end| end + 2);
+            } else {
+                return;
+            }
+        }
+    }
+
+    /// Whether only semicolons, whitespace and comments are left.
+    fn done(&mut self) -> bool {
+        loop {
+            self.skip();
+            if self.peek_char() == Some(';') {
+                self.pos += 1;
+            } else {
+                return self.rest().is_empty();
+            }
+        }
+    }
+
+    /// A single-quoted string constant at the cursor, with Snowflake's escape
+    /// sequences. An escape that Snowflake's list doesn't have is refused.
+    fn string(&mut self) -> SfResult<String> {
+        self.bump();
+        let mut out = String::new();
+        loop {
+            match self.bump() {
+                None => return Err(syntax("unterminated string constant")),
+                Some('\'') => {
+                    if self.peek_char() == Some('\'') {
+                        self.bump();
+                        out.push('\'');
+                    } else {
+                        return Ok(out);
+                    }
+                }
+                Some('\\') => out.push(match self.bump() {
+                    Some('n') => '\n',
+                    Some('t') => '\t',
+                    Some('r') => '\r',
+                    Some('0') => '\0',
+                    Some('b') => '\u{8}',
+                    Some('f') => '\u{c}',
+                    Some(c @ ('\\' | '\'' | '"')) => c,
+                    Some(c) => {
+                        return Err(SfError::not_supported(format!(
+                            "the escape sequence '\\{c}' in a string constant of this statement; \
+                             write the string between $$ and $$, or '[{c}]' in a pattern"
+                        )));
+                    }
+                    None => return Err(syntax("unterminated string constant")),
+                }),
+                Some(c) => out.push(c),
+            }
+        }
+    }
+
+    /// A `$$...$$` string constant at the cursor: nothing in it is an escape.
+    fn dollar_string(&mut self) -> SfResult<String> {
+        self.pos += 2;
+        let rest = self.rest();
+        let end = rest
+            .find("$$")
+            .ok_or_else(|| syntax("unterminated string constant"))?;
+        self.pos += end + 2;
+        Ok(rest[..end].to_string())
+    }
+
+    /// A `"..."` identifier at the cursor, without its quotes.
+    fn quoted_ident(&mut self) -> SfResult<String> {
+        self.bump();
+        let mut out = String::new();
+        loop {
+            match self.bump() {
+                None => return Err(syntax("unterminated identifier")),
+                Some('"') => {
+                    if self.peek_char() == Some('"') {
+                        self.bump();
+                        out.push('"');
+                    } else {
+                        return Ok(out);
+                    }
+                }
+                Some(c) => out.push(c),
+            }
+        }
+    }
+
+    fn take_while(&mut self, keep: impl Fn(char) -> bool) -> &'a str {
+        let rest = self.rest();
+        let len = rest.find(|c| !keep(c)).unwrap_or(rest.len());
+        self.pos += len;
+        &rest[..len]
+    }
+
+    fn next(&mut self) -> SfResult<Option<Tok>> {
+        self.skip();
+        let Some(c) = self.peek_char() else {
+            return Ok(None);
+        };
+        Ok(Some(match c {
+            '\'' => Tok::Str(self.string()?),
+            '$' if self.rest().starts_with("$$") => Tok::Str(self.dollar_string()?),
+            '"' => Tok::Word {
+                text: self.quoted_ident()?,
+                quoted: true,
+            },
+            c if c.is_alphabetic() || c == '_' => Tok::Word {
+                text: self
+                    .take_while(|c| c.is_alphanumeric() || c == '_' || c == '$')
+                    .to_string(),
+                quoted: false,
+            },
+            c if c.is_ascii_digit() => Tok::Number(
+                self.take_while(|c| c.is_ascii_digit() || c == '.')
+                    .to_string(),
+            ),
+            _ => {
+                self.bump();
+                match c {
+                    '=' => Tok::Eq,
+                    '(' => Tok::LParen,
+                    ')' => Tok::RParen,
+                    ',' => Tok::Comma,
+                    '.' => Tok::Period,
+                    other => Tok::Other(other),
+                }
+            }
+        }))
+    }
+
+    fn peek(&mut self) -> SfResult<Option<Tok>> {
+        let at = self.pos;
+        let tok = self.next();
+        self.pos = at;
+        tok
+    }
+
+    /// The next token if it is the keyword `word`.
+    fn eat_word(&mut self, word: &str) -> bool {
+        let at = self.pos;
+        match self.next() {
+            Ok(Some(Tok::Word {
+                text,
+                quoted: false,
+            })) if text.eq_ignore_ascii_case(word) => true,
+            _ => {
+                self.pos = at;
+                false
+            }
+        }
+    }
+
+    fn expect(&mut self, tok: &Tok, what: &str) -> SfResult<()> {
+        match self.next()? {
+            Some(found) if found == *tok => Ok(()),
+            _ => Err(syntax(format!("expected {what}"))),
+        }
+    }
+
+    /// `a[.b[.c]]`, canonical, with at most `max_parts` parts.
+    fn name(&mut self, max_parts: usize) -> SfResult<ObjName> {
+        let mut parts = Vec::new();
+        loop {
+            match self.next()? {
+                Some(Tok::Word { text, quoted: true }) => parts.push(text),
+                Some(Tok::Word {
+                    text,
+                    quoted: false,
+                }) => parts.push(Ident::normalize(&text).as_str().to_string()),
+                _ => return Err(syntax("expected an object name")),
+            }
+            // A period right after the part, not one after a space.
+            if self.peek_char() == Some('.') {
+                self.bump();
+            } else {
+                break;
+            }
+        }
+        if parts.len() > max_parts {
+            return Err(SfError::new(
+                "002003",
+                "02000",
+                format!(
+                    "SQL compilation error:\nInvalid object name '{}'.",
+                    parts.join(".")
+                ),
+            ));
+        }
+        Ok(ObjName(parts))
+    }
+
+    /// A stage location at the cursor: bare (it ends at whitespace, `)` or
+    /// `;`) or as a string constant.
+    fn location(&mut self) -> SfResult<StageLocation> {
+        self.skip();
+        match self.peek_char() {
+            Some('\'') => {
+                let text = self.string()?;
+                let mut inner = Scanner {
+                    text: &text,
+                    pos: 0,
+                };
+                // Inside quotes the path runs to the end, spaces included.
+                inner.location_text(|_| true)
+            }
+            Some('@') => self.location_text(|c| !c.is_whitespace() && c != ')' && c != ';'),
+            _ => Err(syntax("expected a stage location that starts with '@'")),
+        }
+    }
+
+    fn location_text(&mut self, in_path: impl Fn(char) -> bool) -> SfResult<StageLocation> {
+        if self.bump() != Some('@') {
+            return Err(SfError::not_supported(
+                "a location that is not an internal stage ('@...')",
+            ));
+        }
+        let stage = match self.peek_char() {
+            Some('~') => {
+                self.bump();
+                StageRef::User
+            }
+            Some('%') => {
+                self.bump();
+                StageRef::Table(self.name(3)?)
+            }
+            _ => StageRef::Named(self.name(3)?),
+        };
+        let path = match self.peek_char() {
+            Some('/') => {
+                self.bump();
+                self.take_while(in_path).to_string()
+            }
+            Some(c) if in_path(c) => {
+                return Err(syntax(format!("unexpected '{c}' in a stage location")));
+            }
+            _ => String::new(),
+        };
+        Ok(StageLocation { stage, path })
+    }
+
+    /// The value after `KEY =`.
+    fn value(&mut self) -> SfResult<OptionValue> {
+        Ok(match self.next()? {
+            Some(Tok::Str(s)) => OptionValue::Text(s),
+            Some(Tok::Number(n)) => OptionValue::Word(n),
+            Some(Tok::Word { text, quoted }) => {
+                // A word may be a qualified name (`FORMAT_NAME = db.schema.fmt`).
+                let written = |text: String, quoted: bool| {
+                    if quoted { format!("\"{text}\"") } else { text }
+                };
+                let mut parts = vec![written(text, quoted)];
+                while self.peek_char() == Some('.') {
+                    self.bump();
+                    match self.next()? {
+                        Some(Tok::Word { text, quoted }) => parts.push(written(text, quoted)),
+                        _ => return Err(syntax("expected a name after '.'")),
+                    }
+                }
+                OptionValue::Word(parts.join("."))
+            }
+            Some(Tok::LParen) => {
+                // `( KEY = value ... )` or `( 'a', 'b' )`.
+                let at = self.pos;
+                let keyed = matches!(self.next()?, Some(Tok::Word { quoted: false, .. }))
+                    && self.next()? == Some(Tok::Eq);
+                self.pos = at;
+                if keyed {
+                    let options = self.options()?;
+                    self.expect(&Tok::RParen, "')'")?;
+                    OptionValue::Options(options)
+                } else {
+                    let mut items = Vec::new();
+                    loop {
+                        match self.next()? {
+                            Some(Tok::RParen) => break,
+                            Some(Tok::Comma) => {}
+                            Some(Tok::Str(s) | Tok::Number(s)) => items.push(s),
+                            Some(Tok::Word { text, .. }) => items.push(text),
+                            _ => return Err(syntax("expected a value or ')'")),
+                        }
+                    }
+                    OptionValue::List(items)
+                }
+            }
+            _ => return Err(syntax("expected a value after '='")),
+        })
+    }
+
+    /// `KEY = value` pairs while they continue, with or without commas between.
+    fn options(&mut self) -> SfResult<Options> {
+        let mut options = Vec::new();
+        loop {
+            let at = self.pos;
+            let Some(Tok::Word {
+                text,
+                quoted: false,
+            }) = self.next()?
+            else {
+                self.pos = at;
+                return Ok(options);
+            };
+            self.expect(
+                &Tok::Eq,
+                &format!("'=' after {}", text.to_ascii_uppercase()),
+            )?;
+            options.push((text.to_ascii_uppercase(), self.value()?));
+            if self.peek()? == Some(Tok::Comma) {
+                self.next()?;
+            }
+        }
+    }
+
+    fn end(&mut self) -> SfResult<()> {
+        if self.done() {
+            Ok(())
+        } else {
+            let rest: String = self.rest().chars().take(40).collect();
+            Err(syntax(format!("unexpected '{}'", rest.trim())))
+        }
+    }
+}
+
+/// The options of a file format that is kept as text: a stage's
+/// `FILE_FORMAT = ( ... )` property, parentheses included.
+///
+/// # Errors
+/// `001003` when the text is not `( KEY = value ... )`.
+pub fn format_options(text: &str) -> SfResult<Options> {
+    let mut s = Scanner { text, pos: 0 };
+    s.expect(&Tok::LParen, "'('")?;
+    let options = s.options()?;
+    s.expect(&Tok::RParen, "')'")?;
+    s.end()?;
+    Ok(options)
+}
+
+/// The strings of a list that is kept as text: a file format's
+/// `NULL_IF = ( ... )` property, parentheses included.
+///
+/// # Errors
+/// `001003` when the text is not a list.
+pub fn list_items(text: &str) -> SfResult<Vec<String>> {
+    let mut s = Scanner { text, pos: 0 };
+    match s.value()? {
+        OptionValue::List(items) => {
+            s.end()?;
+            Ok(items)
+        }
+        _ => Err(syntax("expected a list in parentheses")),
+    }
+}
+
+/// An object name that is kept as text: the `FORMAT_NAME` of a file format.
+///
+/// # Errors
+/// `001003` when the text is not a name, `002003` for more than three parts.
+pub fn object_name(text: &str) -> SfResult<ObjName> {
+    let mut s = Scanner { text, pos: 0 };
+    let name = s.name(3)?;
+    s.end()?;
+    Ok(name)
+}
+
+fn put(s: &mut Scanner<'_>) -> SfResult<Compiled> {
+    s.skip();
+    let source = if s.peek_char() == Some('\'') {
+        // Kept as written: a Windows path has backslashes that are not escapes.
+        s.bump();
+        let rest = s.rest();
+        let end = rest
+            .find('\'')
+            .ok_or_else(|| syntax("unterminated string constant"))?;
+        s.pos += end + 1;
+        rest[..end].to_string()
+    } else {
+        s.take_while(|c| !c.is_whitespace()).to_string()
+    };
+    if !source.starts_with("file://") {
+        return Err(syntax("expected a local file as 'file://<path>' after PUT"));
+    }
+    let location = s.location()?;
+    let options = s.options()?;
+    s.end()?;
+    Ok(Compiled::Put(Put {
+        source,
+        location,
+        options,
+    }))
+}
+
+fn list(s: &mut Scanner<'_>) -> SfResult<Compiled> {
+    let location = s.location()?;
+    let options = s.options()?;
+    s.end()?;
+    Ok(Compiled::List(List { location, options }))
+}
+
+fn copy_into(s: &mut Scanner<'_>) -> SfResult<Compiled> {
+    s.skip();
+    if matches!(s.peek_char(), Some('@' | '\'')) {
+        return Err(SfError::not_supported("COPY INTO <location>"));
+    }
+    let table = s.name(3)?;
+    let mut columns = Vec::new();
+    if s.peek()? == Some(Tok::LParen) {
+        s.next()?;
+        loop {
+            columns.push(s.name(1)?.last().to_string());
+            match s.next()? {
+                Some(Tok::Comma) => {}
+                Some(Tok::RParen) => break,
+                _ => return Err(syntax("expected ',' or ')' in the column list")),
+            }
+        }
+    }
+    if !s.eat_word("FROM") {
+        return Err(syntax("expected FROM after the table of COPY INTO"));
+    }
+    if s.peek()? == Some(Tok::LParen) {
+        return Err(SfError::not_supported(
+            "COPY INTO <table> FROM a query (a transformation)",
+        ));
+    }
+    let location = s.location()?;
+    let options = s.options()?;
+    s.end()?;
+    Ok(Compiled::CopyInto(CopyInto {
+        table,
+        columns,
+        location,
+        options,
+    }))
+}
+
+/// Compiles a statement about staged files, or returns `None` when `sql` is
+/// not one.
+pub(crate) fn compile(sql: &str) -> Option<SfResult<Compiled>> {
+    let mut s = Scanner { text: sql, pos: 0 };
+    let verb = match s.next() {
+        Ok(Some(Tok::Word {
+            text,
+            quoted: false,
+        })) => text.to_ascii_uppercase(),
+        _ => return None,
+    };
+    match verb.as_str() {
+        "PUT" => Some(put(&mut s)),
+        "LIST" | "LS" => Some(list(&mut s)),
+        "COPY" if s.eat_word("INTO") => Some(copy_into(&mut s)),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    fn name(parts: &[&str]) -> ObjName {
+        ObjName(parts.iter().map(ToString::to_string).collect())
+    }
+
+    fn named(parts: &[&str], path: &str) -> StageLocation {
+        StageLocation {
+            stage: StageRef::Named(name(parts)),
+            path: path.to_string(),
+        }
+    }
+
+    fn word(w: &str) -> OptionValue {
+        OptionValue::Word(w.to_string())
+    }
+
+    fn text(t: &str) -> OptionValue {
+        OptionValue::Text(t.to_string())
+    }
+
+    fn compiled(sql: &str) -> Compiled {
+        compile(sql).unwrap().unwrap()
+    }
+
+    fn error(sql: &str) -> SfError {
+        compile(sql).unwrap().unwrap_err()
+    }
+
+    #[test]
+    fn put_keeps_the_source_as_written() {
+        assert_eq!(
+            compiled("PUT file:///tmp/data/a*.csv @my_stage"),
+            Compiled::Put(Put {
+                source: "file:///tmp/data/a*.csv".into(),
+                location: named(&["MY_STAGE"], ""),
+                options: Vec::new(),
+            })
+        );
+        assert_eq!(
+            compiled(
+                "put 'file://C:\\temp\\my data.csv' '@db.\"s\".stg/in box/' \
+                 auto_compress=false OVERWRITE = TRUE parallel=8 source_compression = gzip;"
+            ),
+            Compiled::Put(Put {
+                source: "file://C:\\temp\\my data.csv".into(),
+                location: named(&["DB", "s", "STG"], "in box/"),
+                options: vec![
+                    ("AUTO_COMPRESS".into(), word("false")),
+                    ("OVERWRITE".into(), word("TRUE")),
+                    ("PARALLEL".into(), word("8")),
+                    ("SOURCE_COMPRESSION".into(), word("gzip")),
+                ],
+            })
+        );
+        assert_eq!(error("PUT /tmp/a.csv @s").code, "001003");
+        assert_eq!(error("PUT file:///tmp/a.csv s").code, "001003");
+        assert_eq!(error("PUT file:///tmp/a.csv @s nonsense").code, "001003");
+    }
+
+    #[test]
+    fn locations_name_the_three_kinds_of_internal_stage() {
+        let location = |sql: &str| match compiled(sql) {
+            Compiled::List(l) => l.location,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(location("LIST @s"), named(&["S"], ""));
+        assert_eq!(location("ls @s/"), named(&["S"], ""));
+        assert_eq!(
+            location("LIST @sc.s/a/b.csv.gz"),
+            named(&["SC", "S"], "a/b.csv.gz")
+        );
+        assert_eq!(location("LIST @\"My Stage\"/x"), named(&["My Stage"], "x"));
+        assert_eq!(
+            location("LIST @~/staged"),
+            StageLocation {
+                stage: StageRef::User,
+                path: "staged".into()
+            }
+        );
+        assert_eq!(
+            location("LIST @%t"),
+            StageLocation {
+                stage: StageRef::Table(name(&["T"])),
+                path: String::new()
+            }
+        );
+        assert_eq!(
+            location("LIST '@%db.sc.\"t\"/my dir/'"),
+            StageLocation {
+                stage: StageRef::Table(name(&["DB", "SC", "t"])),
+                path: "my dir/".into()
+            }
+        );
+        assert_eq!(error("LIST @a.b.c.d").code, "002003");
+        assert_eq!(error("LIST 's3://bucket/x'").code, "SNOWMOCK-0001");
+        assert_eq!(error("LIST").code, "001003");
+    }
+
+    #[test]
+    fn list_takes_a_pattern() {
+        assert_eq!(
+            compiled("LIST @s/in PATTERN = '.*[.]csv'"),
+            Compiled::List(List {
+                location: named(&["S"], "in"),
+                options: vec![("PATTERN".into(), text(".*[.]csv"))],
+            })
+        );
+        assert_eq!(
+            compiled("LIST @s pattern=$$.*\\.csv$$"),
+            Compiled::List(List {
+                location: named(&["S"], ""),
+                options: vec![("PATTERN".into(), text(".*\\.csv"))],
+            })
+        );
+        // `\.` is not one of Snowflake's escape sequences.
+        assert_eq!(error("LIST @s PATTERN = '.*\\.csv'").code, "SNOWMOCK-0001");
+    }
+
+    #[test]
+    fn copy_into_a_table_with_options() {
+        assert_eq!(
+            compiled("COPY INTO t FROM @s"),
+            Compiled::CopyInto(CopyInto {
+                table: name(&["T"]),
+                columns: Vec::new(),
+                location: named(&["S"], ""),
+                options: Vec::new(),
+            })
+        );
+        let sql = "copy into db.sc.\"t\" (id, \"Name\")\n  from @s/dir/\n  \
+                   files = ('a.csv', 'b.csv')\n  \
+                   file_format = (type = csv field_delimiter = '\\t' skip_header = 1, \
+                   null_if = ('NULL', '') field_optionally_enclosed_by = '\"')\n  \
+                   on_error = abort_statement force = true -- again\n";
+        assert_eq!(
+            compiled(sql),
+            Compiled::CopyInto(CopyInto {
+                table: name(&["DB", "SC", "t"]),
+                columns: vec!["ID".into(), "Name".into()],
+                location: named(&["S"], "dir/"),
+                options: vec![
+                    (
+                        "FILES".into(),
+                        OptionValue::List(vec!["a.csv".into(), "b.csv".into()])
+                    ),
+                    (
+                        "FILE_FORMAT".into(),
+                        OptionValue::Options(vec![
+                            ("TYPE".into(), word("csv")),
+                            ("FIELD_DELIMITER".into(), text("\t")),
+                            ("SKIP_HEADER".into(), word("1")),
+                            (
+                                "NULL_IF".into(),
+                                OptionValue::List(vec!["NULL".into(), String::new()])
+                            ),
+                            ("FIELD_OPTIONALLY_ENCLOSED_BY".into(), text("\"")),
+                        ])
+                    ),
+                    ("ON_ERROR".into(), word("abort_statement")),
+                    ("FORCE".into(), word("true")),
+                ],
+            })
+        );
+        assert_eq!(
+            compiled("COPY INTO t FROM @s FILE_FORMAT = (FORMAT_NAME = db.sc.\"my fmt\")"),
+            Compiled::CopyInto(CopyInto {
+                table: name(&["T"]),
+                columns: Vec::new(),
+                location: named(&["S"], ""),
+                options: vec![(
+                    "FILE_FORMAT".into(),
+                    OptionValue::Options(vec![("FORMAT_NAME".into(), word("db.sc.\"my fmt\""))])
+                )],
+            })
+        );
+    }
+
+    #[test]
+    fn copy_forms_that_are_not_supported_say_so() {
+        for sql in [
+            "COPY INTO @s FROM t",
+            "COPY INTO 's3://b/x' FROM t",
+            "COPY INTO t FROM (SELECT $1 FROM @s)",
+            "COPY INTO t FROM 's3://bucket/data/'",
+        ] {
+            assert_eq!(error(sql).code, "SNOWMOCK-0001", "{sql}");
+        }
+        assert_eq!(error("COPY INTO t").code, "001003");
+        assert_eq!(error("COPY INTO t FROM @s FILES").code, "001003");
+        assert_eq!(error("COPY INTO t FROM @s; SELECT 1").code, "001003");
+    }
+
+    #[test]
+    fn other_statements_are_left_to_the_other_parsers() {
+        for sql in [
+            "SELECT 1",
+            "COPY GRANTS",
+            "REMOVE @s",
+            "GET @s file:///tmp",
+            "",
+        ] {
+            assert!(compile(sql).is_none(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn stored_format_text_is_read_back() {
+        assert_eq!(
+            format_options("(TYPE = CSV SKIP_HEADER = 1)").unwrap(),
+            vec![
+                ("TYPE".into(), word("CSV")),
+                ("SKIP_HEADER".into(), word("1"))
+            ]
+        );
+        assert_eq!(list_items("('NULL', '')").unwrap(), ["NULL", ""]);
+        assert!(format_options("TYPE = CSV").is_err());
+        assert_eq!(
+            object_name("db.sc.\"my fmt\"").unwrap(),
+            name(&["DB", "SC", "my fmt"])
+        );
+        assert!(object_name("a b").is_err());
+    }
+}

@@ -1744,7 +1744,7 @@
 - { id: 'sql.commit', kind: command, name: 'COMMIT', docs: 'https://docs.snowflake.com/en/sql-reference/sql/commit', level: L1, crate: snowmock-service }
 - { id: 'sql.copy_files', kind: command, name: 'COPY FILES', docs: 'https://docs.snowflake.com/en/sql-reference/sql/copy-files', level: L0, crate: null }
 - { id: 'sql.copy_into_location', kind: command, name: 'COPY INTO <location>', docs: 'https://docs.snowflake.com/en/sql-reference/sql/copy-into-location', level: L0, crate: null }
-- { id: 'sql.copy_into_table', kind: command, name: 'COPY INTO <table>', docs: 'https://docs.snowflake.com/en/sql-reference/sql/copy-into-table', level: L0, crate: null }
+- { id: 'sql.copy_into_table', kind: command, name: 'COPY INTO <table>', docs: 'https://docs.snowflake.com/en/sql-reference/sql/copy-into-table', level: L2, crate: snowmock-service, internals_note: docs/internals/stages.md }
 - { id: 'sql.create', kind: command, name: 'CREATE <object>', docs: 'https://docs.snowflake.com/en/sql-reference/sql/create', level: L0, crate: null }
 - { id: 'sql.create_account', kind: command, name: 'CREATE ACCOUNT', docs: 'https://docs.snowflake.com/en/sql-reference/sql/create-account', level: L1, crate: snowmock-catalog }
 - { id: 'sql.create_agent', kind: command, name: 'CREATE AGENT', docs: 'https://docs.snowflake.com/en/sql-reference/sql/create-agent', level: L1, crate: snowmock-catalog }
@@ -2122,9 +2122,9 @@
 - { id: 'sql.grant_service_role', kind: command, name: 'GRANT SERVICE ROLE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/grant-service-role', level: L0, crate: null }
 - { id: 'sql.insert', kind: command, name: 'INSERT', docs: 'https://docs.snowflake.com/en/sql-reference/sql/insert', level: L2, crate: snowmock-exec, internals_note: docs/internals/micro-partitions.md }
 - { id: 'sql.insert_multi_table', kind: command, name: 'INSERT (multi-table)', docs: 'https://docs.snowflake.com/en/sql-reference/sql/insert-multi-table', level: L0, crate: null }
-- { id: 'sql.list', kind: command, name: 'LIST', docs: 'https://docs.snowflake.com/en/sql-reference/sql/list', level: L0, crate: null }
+- { id: 'sql.list', kind: command, name: 'LIST', docs: 'https://docs.snowflake.com/en/sql-reference/sql/list', level: L2, crate: snowmock-service, internals_note: docs/internals/stages.md }
 - { id: 'sql.merge', kind: command, name: 'MERGE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/merge', level: L0, crate: null }
-- { id: 'sql.put', kind: command, name: 'PUT', docs: 'https://docs.snowflake.com/en/sql-reference/sql/put', level: L0, crate: null }
+- { id: 'sql.put', kind: command, name: 'PUT', docs: 'https://docs.snowflake.com/en/sql-reference/sql/put', level: L2, crate: snowmock-service, internals_note: docs/internals/stages.md }
 - { id: 'sql.remove', kind: command, name: 'REMOVE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/remove', level: L0, crate: null }
 - { id: 'sql.revoke_application_role', kind: command, name: 'REVOKE APPLICATION ROLE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/revoke-application-role', level: L0, crate: null }
 - { id: 'sql.revoke_caller', kind: command, name: 'REVOKE CALLER', docs: 'https://docs.snowflake.com/en/sql-reference/sql/revoke-caller', level: L0, crate: null }

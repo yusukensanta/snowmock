@@ -14,9 +14,13 @@
 //!   memory otherwise), and returns a [`PartitionInfo`] with its statistics
 //!   for the catalog to record.
 //! - [`PartitionStore::read`] reads a partition back as Arrow record batches.
+//! - [`PartitionStore::stages`] gives the files of internal stages, which live
+//!   in the same object store ([`stage`]).
 //!
 //! This crate knows nothing about tables or SQL; the catalog decides which
 //! partitions make up a table version.
+
+pub mod stage;
 
 use std::path::Path;
 use std::sync::Arc;
@@ -100,6 +104,12 @@ impl PartitionStore {
             store: Arc::new(fs),
             rows_per_partition: DEFAULT_ROWS_PER_PARTITION,
         })
+    }
+
+    /// The staged files kept in the same object store (see [`stage`]).
+    #[must_use]
+    pub fn stages(&self) -> stage::StageStore {
+        stage::StageStore::new(Arc::clone(&self.store))
     }
 
     /// Sets the row target per partition (at least 1).
