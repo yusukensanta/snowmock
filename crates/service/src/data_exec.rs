@@ -559,19 +559,22 @@ impl CatalogExec<'_> {
         // The version that the source reads, if it reads the table.
         let read = (overwrite && tables.iter().any(|t| t.name == input.name))
             .then(|| partition_paths(&input));
-        let semi_structured: Vec<bool> = positions
+        let semi_structured: Vec<Option<(String, SfType)>> = positions
             .iter()
             .map(|&p| {
-                matches!(
-                    target.columns[p].ty,
-                    SfType::Variant | SfType::Object | SfType::Array
-                )
+                let column = &target.columns[p];
+                matches!(column.ty, SfType::Variant | SfType::Object | SfType::Array)
+                    .then(|| (column.name.clone(), column.ty))
             })
             .collect();
         // Snowflake converts each value of a VALUES list on its own.
-        let mut typed = bound
-            .values_for_columns(&semi_structured)
-            .map(|text_rows| std::mem::replace(&mut sql, text_rows));
+        let name = written_table(&input).table;
+        let rows = |as_text| bound.values_for_columns(&semi_structured, &name, as_text);
+        let mut typed = rows(true).map(|text_rows| {
+            let own = std::mem::replace(&mut sql, text_rows);
+            let semi = semi_structured.iter().any(Option::is_some);
+            rows(false).filter(|_| semi).unwrap_or(own)
+        });
         drop(bound);
         // Omitted columns with a DEFAULT get it, evaluated by the engine next to
         // the source rows.

@@ -1193,14 +1193,7 @@ mod tests {
         let back = f.run("select * from back").rows;
         let before = f.run("select * from ty").rows;
         assert_eq!(back[0][..6], before[0][..6]);
-        // Read as text, because a string that is inserted into a BINARY column
-        // isn't read as hexadecimal yet.
-        f.run("create table bytes (bi varchar)");
-        f.run(
-            "COPY INTO bytes FROM @s/pt/ FILE_FORMAT = (FORMAT_NAME = pq) \
-             MATCH_BY_COLUMN_NAME = CASE_SENSITIVE",
-        );
-        assert_eq!(f.texts("select bi from bytes"), [["AB"]]);
+        assert_eq!(back[0][8], before[0][8]);
         // Times keep milliseconds.
         assert_eq!(back[0][6], Value::Time(11_045_678_000_000));
         assert_eq!(back[0][7], Value::TimestampNtz(1_577_934_245_123_000_000));

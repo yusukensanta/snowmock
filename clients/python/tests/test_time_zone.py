@@ -15,3 +15,21 @@ def test_timestamp_ltz_casts_follow_the_session_time_zone(conn):
     cur.execute(sql)
     assert cur.fetchone() == (dt.date(2024, 5, 17), "2024-05-17 16:30:00.000 -0700")
     cur.execute("alter session unset timezone")
+
+
+def test_fractions_of_a_second_before_1970(conn):
+    # Sent as one signed number of seconds, as recorded on Snowflake (#461).
+    cur = conn.cursor()
+    text = "'1968-12-31 23:59:59.999'"
+    cur.execute(
+        f"select {text}::timestamp_ntz, {text}::timestamp_ntz(3),"
+        " '1968-12-31 23:59:59.999 +0100'::timestamp_tz,"
+        " '1968-12-31 23:59:59.999 +0000'::timestamp_ltz,"
+        " '1969-12-31 23:59:59.5'::timestamp_ntz"
+    )
+    ntz, ntz3, tz, ltz, last = cur.fetchone()
+    want = dt.datetime(1968, 12, 31, 23, 59, 59, 999000)
+    assert (ntz, ntz3) == (want, want)
+    assert tz == want.replace(tzinfo=dt.timezone(dt.timedelta(hours=1)))
+    assert ltz == want.replace(tzinfo=dt.timezone.utc)
+    assert last == dt.datetime(1969, 12, 31, 23, 59, 59, 500000)
