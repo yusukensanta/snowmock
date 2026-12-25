@@ -85,7 +85,7 @@ Run on 2026-12-25 against Snowflake 10.44 (AWS). The statements and their answer
 - **Views** as the target are `001759` (`42601`), and `002203` (`02000`) for a `TRUNCATE`, also with `IF EXISTS`.
 - **`TRUNCATE`** answers `Statement executed successfully.`, also with `IF EXISTS` for a missing table; a missing schema is an error.
 - **Conversions**: `UPDATE` rounds to the column's scale, half away from zero; a boolean column takes numbers and `'yes'`; `1.50` in a text column is `1.5`; a date column takes a timestamp's date.
-- **`INSERT OVERWRITE INTO`** returns `number of rows inserted` and counts the new rows only. The source sees the old rows. A statement that fails keeps them. `INTO` is required, and `TABLE` is a syntax error, for `INSERT` too.
+- **`INSERT OVERWRITE INTO`** returns `number of rows inserted` and counts the new rows only. The source sees the old rows. A statement that fails keeps them. `INTO` is required, and `TABLE` is a syntax error, for `INSERT` too. So is `BY NAME`, in `INSERT INTO` and in `INSERT OVERWRITE INTO`; a `MERGE` has it.
 - **The load history** is empty after an `INSERT OVERWRITE`, so a `COPY` loads the same file again. A `ROLLBACK` brings back the rows and the history.
 - A scalar subquery with several rows is `090150`; a correlated one without an aggregate is `002031`.
 
