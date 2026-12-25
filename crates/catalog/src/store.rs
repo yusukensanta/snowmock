@@ -46,7 +46,8 @@ pub trait MetadataStore: Send + Sync + std::fmt::Debug {
     fn table(&self, database: &str, schema: &str, name: &str) -> SfResult<Option<Table>>;
     /// Tables in a database and/or schema (or all), ordered by database, schema, name.
     fn tables(&self, database: Option<&str>, schema: Option<&str>) -> SfResult<Vec<Table>>;
-    /// Replaces an existing table's definition (for `ALTER TABLE`), possibly under a new name.
+    /// Replaces an existing table's definition, possibly under a new name: for `ALTER TABLE`,
+    /// and when an identity column hands out values (`sequence.rs`).
     /// Errors with 002003 if the old table is missing and 002002 if the new name is taken.
     fn update_table(&self, old_name: (&str, &str, &str), table: Table) -> SfResult<()>;
 

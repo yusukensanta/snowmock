@@ -4,17 +4,16 @@
 //! writes the next one, which replaces it in the catalog.
 
 use snowmock_catalog::{Table, model::does_not_exist};
-use snowmock_core::stack::on_stack;
 use snowmock_core::{SfError, SfResult, SfType, Value};
 use snowmock_exec::{MergeAction, stack_for};
-use snowmock_sql::{Merge, MergeClause, MergeStatement, engine_expr, is_large, stack_size};
+use snowmock_sql::{Merge, MergeClause, MergeStatement, is_large};
 
 use super::{CHANGE_ATTEMPTS, assigned_positions, change_columns, insert_positions, version_read};
 use crate::Column;
 use crate::catalog_exec::{CatalogExec, Output};
 
 /// The engine's actions for a statement's clauses over `target`, and the
-/// columns of `target` whose DEFAULT the source has to compute as well: an
+/// columns of `target` whose DEFAULT or next identity value the source has to compute as well: an
 /// `INSERT` gives it to the columns it leaves out. The value columns follow
 /// the table's columns and three more, in the order of the clauses; those of
 /// the defaults follow them.
@@ -71,9 +70,11 @@ fn actions(target: &Table, clauses: &[MergeClause]) -> SfResult<(Vec<MergeAction
                     .map(|(position, _)| *position)
                     .zip(&mut next)
                     .collect();
-                // Every other column gets its DEFAULT, if it has one.
+                // Every other column gets its DEFAULT or, as an AUTOINCREMENT / IDENTITY
+                // column, its next value.
                 for (position, column) in target.columns.iter().enumerate() {
-                    if column.default.is_none() || pairs.iter().any(|(p, _)| *p == position) {
+                    let filled = column.default.is_some() || column.identity.is_some();
+                    if !filled || pairs.iter().any(|(p, _)| *p == position) {
                         continue;
                     }
                     let place = defaults.iter().position(|d| *d == position).unwrap_or_else(|| {
@@ -150,11 +151,25 @@ fn nondeterministic_parameter(statement: MergeStatement) -> Option<(&'static str
 }
 
 impl CatalogExec<'_> {
+    /// Refuses a sequence in the condition of a `WHEN` clause: the query has
+    /// each condition more than once, and each copy would take values of its
+    /// own. A name that is no sequence is a table with a column `NEXTVAL`.
+    fn check_conditions(&self, merge: &Merge) -> SfResult<()> {
+        let mut names = merge.condition_sequences.iter();
+        if names.any(|name| self.sequence(name, None).is_some()) {
+            return Err(SfError::not_supported(
+                "a sequence in the condition of a WHEN clause of a MERGE",
+            ));
+        }
+        Ok(())
+    }
+
     /// A MERGE's result shape, after the checks compiling it does (the table
     /// and the named columns exist). Nothing is written.
     pub(crate) fn describe_merge(&self, merge: &Merge) -> SfResult<Output> {
         let (target, _) = self.table_input(&merge.table, merge.statement.name())?;
         actions(&target, &merge.clauses)?;
+        self.check_conditions(merge)?;
         Ok(Output {
             columns: result_columns(merge),
             rows: Vec::new(),
@@ -163,7 +178,9 @@ impl CatalogExec<'_> {
     }
 
     /// The source's SQL with one more column for each of `defaults`, columns
-    /// of `target` that have a DEFAULT.
+    /// of `target` that have a DEFAULT or number their rows. Every joined row
+    /// of the source takes a value of a sequence, also one that is not
+    /// inserted, as on Snowflake; a row of the target alone takes none.
     fn with_defaults(&self, sql: String, target: &Table, defaults: &[usize]) -> SfResult<String> {
         if defaults.is_empty() {
             return Ok(sql);
@@ -172,16 +189,19 @@ impl CatalogExec<'_> {
             .iter()
             .enumerate()
             .map(|(n, &position)| {
-                let default = target.columns[position]
-                    .default
-                    .as_deref()
-                    .unwrap_or("NULL");
-                if is_large(default) {
-                    self.take_turn();
-                }
-                // Its own stack: the statement can be shorter than the DEFAULT.
-                on_stack(stack_size(default), || engine_expr(default))?
-                    .map(|e| format!("{e} AS \"__DEFAULT_{n}\""))
+                let column = &target.columns[position];
+                let value = match column.default.as_deref() {
+                    None => crate::sequences::identity_expr(target, &column.name),
+                    Some(default) => {
+                        if is_large(default) {
+                            self.take_turn();
+                        }
+                        self.default_expr(target, default)?
+                    }
+                };
+                Ok(format!(
+                    "CASE WHEN \"__SNOWMOCK_SOURCE\" THEN {value} END AS \"__DEFAULT_{n}\""
+                ))
             })
             .collect::<SfResult<Vec<_>>>()?;
         Ok(format!(
@@ -192,6 +212,7 @@ impl CatalogExec<'_> {
 
     /// `MERGE`. A statement that changes no row leaves the version as it is.
     pub(crate) fn run_merge(&self, merge: &Merge) -> SfResult<Output> {
+        self.check_conditions(merge)?;
         let bound = self.bound(&merge.source)?;
         let action = merge.statement.name();
         let error_on_nondeterministic =

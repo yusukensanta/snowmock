@@ -249,6 +249,100 @@ fn an_insert_gives_the_columns_it_leaves_out_their_default() {
     assert_eq!(s.rows("select * from m4 where id = 4"), ["4|D!|7"]);
 }
 
+/// The numbers a statement hands out are recorded from Snowflake (2026-12-25):
+/// each joined row takes one, whether or not the row is inserted. Which row
+/// gets which isn't defined.
+#[test]
+fn sequences_and_identity_columns_number_the_rows() {
+    let s = session();
+    s.all(&[
+        "create sequence sq start 100",
+        "create table t (id int identity, k int, n int default sq.nextval)",
+        "create table src (k int)",
+        "insert into t (k) values (1), (2)",
+        "insert into src values (1), (2), (3), (4)",
+    ]);
+    let on = "merge into t using src s on t.k = s.k";
+    assert_eq!(
+        s.merge(&format!(
+            "{on} when matched then update set k = s.k when not matched then insert (k) values (s.k)"
+        )),
+        counts(&["inserted", "updated"], "2|2")
+    );
+    let numbered = "select count(distinct id), count(distinct n), count(id), count(n), \
+                    min(iff(k > 2, id, null)) > 2, max(id) <= 6, max(n) <= 105 from t";
+    assert_eq!(s.rows(numbered), ["4|4|4|4|true|true|true"]);
+    s.run("insert into t (k) values (5)");
+    assert_eq!(s.rows("select id, n from t where k = 5"), ["7|106"]);
+
+    // A row of the target that joins none takes no value (recorded 2026-12-25).
+    s.all(&[
+        "create table alone (id int identity, k int, v int)",
+        "create table four (k int)",
+        "insert into alone (k) values (1), (2), (3)",
+        "insert into four values (4)",
+        "merge into alone t using four s on t.k = s.k when not matched then insert (k) values (s.k)",
+        "insert into alone (k) values (5)",
+    ]);
+    assert_eq!(
+        s.rows("select id, k from alone order by k"),
+        ["1|1", "2|2", "3|3", "4|4", "5|5"]
+    );
+    // A condition is computed more than once, so it can't take values.
+    let e = s.error(
+        "merge into alone t using four s on t.k = s.k \
+         when matched and sq.nextval < 1000 then update set v = 7",
+    );
+    assert_eq!(e.code, "SNOWMOCK-0001");
+    // A column of that name is no sequence.
+    s.all(&[
+        "create table named (k int, nextval int)",
+        "insert into named values (4, 1)",
+        "merge into alone t using named s on t.k = s.k \
+         when matched and s.nextval = 1 then update set v = 7",
+    ]);
+    assert_eq!(s.rows("select v from alone where k = 4"), ["7"]);
+    s.run(
+        "merge into alone t using named s on t.k = s.k \
+         when matched and s.k in (select n.k from named n where n.nextval = 1) then update set v = 8",
+    );
+    assert_eq!(s.rows("select v from alone where k = 4"), ["8"]);
+    // With a sequence of the alias's name, the sequence is what is read.
+    s.run("create sequence s");
+    let e = s.error(
+        "merge into alone t using named s on t.k = s.k \
+         when matched and s.nextval = 1 then update set v = 9",
+    );
+    assert_eq!(e.code, "SNOWMOCK-0001");
+
+    // In a value of each clause, and in an UPDATE ... FROM.
+    s.all(&[
+        "insert into src values (6)",
+        "merge into t using src s on t.k = s.k when matched then update set n = sq.nextval \
+         when not matched then insert (k, n) values (s.k, sq.nextval)",
+    ]);
+    let fresh = "select count(*), count(distinct n), min(n) > 106 from t where k <> 5";
+    assert_eq!(s.rows(fresh), ["5|5|true"]);
+    s.all(&[
+        "create or replace sequence sq start 1000",
+        "update t set n = sq.nextval from src s where t.k = s.k",
+    ]);
+    let updated = "select count(*), count(distinct n), min(n) >= 1000 from t where k <> 5";
+    assert_eq!(s.rows(updated), ["5|5|true"]);
+    s.run("delete from t using src s where t.k = s.k and sq.nextval < 0");
+    assert_eq!(s.rows("select count(*) from t"), ["6"]);
+
+    // INSERT OVERWRITE and TRUNCATE go on counting.
+    let highest = "select max(id) from t";
+    let before: i64 = s.rows(highest)[0].parse().unwrap();
+    s.run("insert overwrite into t (k) select k from src");
+    let lowest = s.rows("select min(id) from t")[0].parse::<i64>().unwrap();
+    assert!(lowest > before, "{lowest} after {before}");
+    let before: i64 = s.rows(highest)[0].parse().unwrap();
+    s.all(&["truncate table t", "insert into t (k) values (1)"]);
+    assert_eq!(s.rows("select id from t"), [(before + 1).to_string()]);
+}
+
 #[test]
 fn a_target_row_that_several_source_rows_change_fails_by_default() {
     let s = session();

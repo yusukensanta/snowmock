@@ -67,3 +67,25 @@ INSERT INTO nv VALUES (42);
 CREATE SEQUENCE nv;
 SELECT nv.NEXTVAL FROM nv;
 SELECT s.CURRVAL;
+
+-- case: sequences.identity_columns
+CREATE TABLE ai (id INT IDENTITY(5, 2) ORDER, v INT);
+DESCRIBE TABLE ai;
+SELECT column_name, is_identity, identity_generation, identity_start, identity_increment, identity_cycle, identity_ordered, column_default FROM INFORMATION_SCHEMA.COLUMNS WHERE table_schema = CURRENT_SCHEMA() AND table_name = 'AI' ORDER BY ordinal_position;
+INSERT INTO ai (v) VALUES (1), (2), (3);
+INSERT INTO ai VALUES (100, 0);
+INSERT INTO ai (v) VALUES (4);
+--@ unordered
+SELECT id FROM ai;
+TRUNCATE TABLE ai;
+INSERT INTO ai (v) VALUES (1);
+SELECT id FROM ai;
+CREATE TABLE ai2 (id INT AUTOINCREMENT START 10 INCREMENT 10 NOORDER, f FLOAT AUTOINCREMENT, v INT);
+DESCRIBE TABLE ai2;
+
+-- case: sequences.identity_errors
+CREATE TABLE b (id VARCHAR AUTOINCREMENT);
+CREATE TABLE b (id INT AUTOINCREMENT DEFAULT 5);
+CREATE TABLE b (id INT IDENTITY(1, 0));
+CREATE TABLE b (id INT IDENTITY(1.5, 1));
+ALTER TABLE ai ADD COLUMN id2 INT AUTOINCREMENT;
