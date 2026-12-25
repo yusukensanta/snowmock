@@ -108,6 +108,9 @@ pub struct Merge {
     pub table: ObjName,
     /// The `WHEN` clauses, in order.
     pub clauses: Vec<MergeClause>,
+    /// The names that the conditions of the clauses read `.NEXTVAL` of:
+    /// sequences, or tables with a column of that name.
+    pub condition_sequences: Vec<ObjName>,
     /// The joined rows, and what happens to each (see the module).
     pub source: SqlQuery,
 }
@@ -540,6 +543,10 @@ impl Parts {
                 "{statement} whose target and source are both named '{target}'"
             )));
         }
+        let mut condition_sequences = Vec::new();
+        for condition in clauses.iter().filter_map(|c| c.condition.as_ref()) {
+            condition_sequences.extend(crate::sequence::candidates(condition));
+        }
         let query = joined(
             self.table.relation,
             self.source,
@@ -551,6 +558,7 @@ impl Parts {
             statement: self.statement,
             table: name,
             clauses: clauses.into_iter().map(|c| c.action).collect(),
+            condition_sequences,
             source: SqlQuery::new(query, sql),
         })))
     }

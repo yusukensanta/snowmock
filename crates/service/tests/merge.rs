@@ -275,6 +275,46 @@ fn sequences_and_identity_columns_number_the_rows() {
     s.run("insert into t (k) values (5)");
     assert_eq!(s.rows("select id, n from t where k = 5"), ["7|106"]);
 
+    // A row of the target that joins none takes no value (recorded 2026-12-25).
+    s.all(&[
+        "create table alone (id int identity, k int, v int)",
+        "create table four (k int)",
+        "insert into alone (k) values (1), (2), (3)",
+        "insert into four values (4)",
+        "merge into alone t using four s on t.k = s.k when not matched then insert (k) values (s.k)",
+        "insert into alone (k) values (5)",
+    ]);
+    assert_eq!(
+        s.rows("select id, k from alone order by k"),
+        ["1|1", "2|2", "3|3", "4|4", "5|5"]
+    );
+    // A condition is computed more than once, so it can't take values.
+    let e = s.error(
+        "merge into alone t using four s on t.k = s.k \
+         when matched and sq.nextval < 1000 then update set v = 7",
+    );
+    assert_eq!(e.code, "SNOWMOCK-0001");
+    // A column of that name is no sequence.
+    s.all(&[
+        "create table named (k int, nextval int)",
+        "insert into named values (4, 1)",
+        "merge into alone t using named s on t.k = s.k \
+         when matched and s.nextval = 1 then update set v = 7",
+    ]);
+    assert_eq!(s.rows("select v from alone where k = 4"), ["7"]);
+    s.run(
+        "merge into alone t using named s on t.k = s.k \
+         when matched and s.k in (select n.k from named n where n.nextval = 1) then update set v = 8",
+    );
+    assert_eq!(s.rows("select v from alone where k = 4"), ["8"]);
+    // With a sequence of the alias's name, the sequence is what is read.
+    s.run("create sequence s");
+    let e = s.error(
+        "merge into alone t using named s on t.k = s.k \
+         when matched and s.nextval = 1 then update set v = 9",
+    );
+    assert_eq!(e.code, "SNOWMOCK-0001");
+
     // In a value of each clause, and in an UPDATE ... FROM.
     s.all(&[
         "insert into src values (6)",

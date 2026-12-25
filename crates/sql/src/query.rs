@@ -623,6 +623,7 @@ const FLATTEN_COLUMNS: [&str; 6] = ["SEQ", "KEY", "PATH", "INDEX", "VALUE", "THI
 
 /// Finds what can't be copied into each of a `FLATTEN`'s six columns: a `?`,
 /// which would be six, and a subquery, whose own `FLATTEN` would be six times six.
+/// A variable (`$v`) and a numbered bind (`:1`) are the same value in each copy.
 struct Copied;
 impl sqlparser::ast::Visitor for Copied {
     type Break = ();
@@ -633,12 +634,32 @@ impl sqlparser::ast::Visitor for Copied {
 
     fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
         match expr {
-            Expr::Value(value) if matches!(value.value, sqlparser::ast::Value::Placeholder(_)) => {
-                ControlFlow::Break(())
-            }
+            Expr::Value(value) => match &value.value {
+                sqlparser::ast::Value::Placeholder(name) if name == "?" => ControlFlow::Break(()),
+                _ => ControlFlow::Continue(()),
+            },
             _ => ControlFlow::Continue(()),
         }
     }
+}
+
+/// Whether `expr` is an output column of a rewritten `FLATTEN`. Its alias isn't
+/// one that the statement wrote, so the arguments don't see it.
+pub(crate) fn is_flatten_column(expr: &Expr) -> bool {
+    let argument = |f: &Function, name: &str| match &f.args {
+        FunctionArguments::List(list) if f.name.to_string() == name => match list.args.first() {
+            Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(e))) => Some(e.clone()),
+            _ => None,
+        },
+        _ => None,
+    };
+    let Expr::Function(unnest) = expr else {
+        return false;
+    };
+    matches!(
+        argument(unnest, "unnest"),
+        Some(Expr::Function(f)) if f.name.to_string() == "snowmock_flatten"
+    )
 }
 
 /// The arguments of a `FLATTEN` as the five that the engine function takes:
@@ -714,7 +735,13 @@ fn flatten_factor(factor: &mut TableFactor) {
         TableFactor::TableFunction {
             expr: Expr::Function(f),
             alias,
-        } if is_flatten(&f.name) && f.over.is_none() && f.filter.is_none() => {
+        } if is_flatten(&f.name)
+            && f.over.is_none()
+            && f.filter.is_none()
+            && f.within_group.is_empty()
+            && f.null_treatment.is_none()
+            && matches!(f.parameters, FunctionArguments::None) =>
+        {
             let FunctionArguments::List(list) = &f.args else {
                 return;
             };

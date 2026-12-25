@@ -76,7 +76,11 @@ impl CatalogExec<'_> {
     /// The sequence that `name` means, if it is one. A name of one or two
     /// parts is completed with `home` (a database and schema) or, without
     /// one, with the session's.
-    fn sequence(&self, name: &ObjName, home: Option<(&str, &str)>) -> Option<SequenceName> {
+    pub(crate) fn sequence(
+        &self,
+        name: &ObjName,
+        home: Option<(&str, &str)>,
+    ) -> Option<SequenceName> {
         let full: SequenceName = match (name.0.as_slice(), home) {
             ([d, s, n], _) => [d.clone(), s.clone(), n.clone()],
             ([s, n], Some((d, _))) => [d.to_string(), s.clone(), n.clone()],

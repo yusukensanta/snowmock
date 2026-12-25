@@ -1386,7 +1386,9 @@ fn lateral_flatten_reads_the_row_beside_it() {
     for sql in [
         "select (select count(*) from table(flatten(input => fl.j))) from fl",
         "select fl.id from fl where exists (select 1 from tags, lateral flatten(input => fl.j) f)",
-        "select fl.id from fl, tags join lateral flatten(input => fl.j) f on true",
+        "select fl.id from fl, lateral flatten(input => fl.j) f left join tags u on u.id = f.index",
+        "select id from fl, table(flatten(input => fl.j) within group (order by 1)) f",
+        "select id from fl, table(flatten(fl.j) ignore nulls) f",
         "select * from table(flatten(input => (select array_agg(value) from table(flatten(input => parse_json('[1]'))))))",
         "select f.k from fl, lateral flatten(input => fl.j) f(s, k, p, i, val, t)",
         "select * from table(flatten(input => iff(random() < 0.5, parse_json('[1]'), parse_json('[1,2,3]'))))",
@@ -1397,4 +1399,103 @@ fn lateral_flatten_reads_the_row_beside_it() {
     ] {
         assert_eq!(code(&svc, &t, sql), "SNOWMOCK-0001", "{sql}");
     }
+}
+
+/// Recorded 2026-12-25, but for the forms with `ON` after a `FLATTEN` that reads
+/// another table: Snowflake refuses those.
+#[test]
+fn flatten_among_other_joins() {
+    let (svc, t) = session();
+    run(&svc, &t, "create table t (j variant)");
+    run(&svc, &t, "insert into t select parse_json('[[1, 2], [3]]')");
+    run(&svc, &t, "create table u (k int)");
+    run(&svc, &t, "insert into u values (1), (3)");
+    for from in [
+        "t, lateral flatten(input => t.j) f, lateral flatten(input => f.value) g",
+        "t, lateral flatten(input => t.j) f, lateral flatten(input => value) g",
+        "t, lateral flatten(input => t.j) f join lateral flatten(input => f.value) g",
+        "t, lateral flatten(input => t.j) f join lateral flatten(input => f.value) g on true",
+        "t cross join lateral flatten(input => t.j) f cross join lateral flatten(input => f.value) g",
+    ] {
+        assert_eq!(
+            lines(
+                &svc,
+                &t,
+                &format!("select f.index, g.value from {from} order by 1, g.index")
+            ),
+            ["0e-0|1", "0e-0|2", "1e-0|3"],
+            "{from}"
+        );
+    }
+    for from in [
+        "t, lateral flatten(input => t.j[0]) f join u on u.k = f.value join u w on w.k = u.k",
+        "t cross join lateral flatten(input => t.j[0]) f join u on u.k = f.value join u w on w.k = u.k",
+        "t, u join lateral flatten(input => t.j[0]) f where u.k = f.value",
+        "t, u left join u w on w.k = u.k cross join lateral flatten(input => t.j[0]) f where u.k = f.value",
+    ] {
+        assert_eq!(
+            lines(&svc, &t, &format!("select f.value, u.k from {from}")),
+            ["1|1e-0"],
+            "{from}"
+        );
+    }
+    assert_eq!(
+        lines(
+            &svc,
+            &t,
+            "select f.value, u.k from t cross join lateral flatten(input => t.j[0]) f left join u on u.k = f.value order by f.index"
+        ),
+        ["1|1e-0", "2|-"]
+    );
+}
+
+/// The first two are recorded (2026-12-25).
+#[test]
+fn a_flatten_of_a_name_that_two_tables_have_is_ambiguous() {
+    let (svc, t) = session();
+    let two = |name: &str| {
+        format!(
+            "(select parse_json('[1]') as {name}) t, (select 1 as k, parse_json('[2, 3]') as {name}) u"
+        )
+    };
+    let unnamed = "(select parse_json('[1]') as j), (select parse_json('[2, 3]') as j) u";
+    for from in [
+        format!("{}, lateral flatten(input => j) f", two("j")),
+        format!("{} join lateral flatten(input => j) f on true", two("j")),
+        format!("{unnamed} join lateral flatten(input => j) f on true"),
+        // Also when it is the name of one of FLATTEN's own columns.
+        format!("{}, lateral flatten(input => value) f", two("value")),
+        format!("{} join lateral flatten(input => key) f", two("key")),
+    ] {
+        let sql = format!("select f.value from {from}");
+        assert_eq!(code(&svc, &t, &sql), "002028", "{sql}");
+    }
+}
+
+#[test]
+fn flatten_takes_values_that_can_be_repeated() {
+    let (svc, t) = session();
+    run(&svc, &t, "set doc = '{\"a\": [1, 2]}'");
+    run(&svc, &t, "set place = 'a'");
+    assert_eq!(
+        lines(
+            &svc,
+            &t,
+            "select path, value from table(flatten(input => parse_json($doc), path => $place)) order by index"
+        ),
+        ["a[0]|1", "a[1]|2"]
+    );
+    let bound = svc
+        .execute_with_binds(
+            &t,
+            "select value from table(flatten(input => parse_json(:1))) where value > :2",
+            &[
+                (1, snowmock_service::Bind::new("TEXT", Some("[1, 2]"))),
+                (2, snowmock_service::Bind::new("FIXED", Some("1"))),
+            ]
+            .into(),
+        )
+        .unwrap();
+    assert_eq!(cells(&bound.rows[0]), some(&["2"]));
+    assert_eq!(bound.rows.len(), 1);
 }
