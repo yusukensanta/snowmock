@@ -37,6 +37,9 @@ What the columns hold:
 | `STAGES` | `STAGE_REGION`, `ENDPOINT` |
 | `FILE_FORMATS` | nothing |
 | `FUNCTIONS` | the columns of external functions (`API_INTEGRATION` to `COMPRESSION`), `IMPORTS`, `TARGET_PATH`, `INSTALLED_PACKAGES`, `EXTERNAL_ACCESS_INTEGRATIONS`, `SECRETS`, `ARTIFACT_REPOSITORY` |
+| `PROCEDURES` | `INSTALLED_PACKAGES`, `EXTERNAL_ACCESS_INTEGRATIONS`, `SECRETS`, `ARTIFACT_REPOSITORY` |
+| `TABLE_CONSTRAINTS`, `REFERENTIAL_CONSTRAINTS` | `COMMENT` |
+| `INFORMATION_SCHEMA_CATALOG_NAME` | nothing |
 
 The columns that Snowflake documents as not applicable are NULL on both sides, or have the constant that was recorded (`IS_INSERTABLE_INTO` and `IS_TYPED` `YES`, `CHECK_OPTION` `NONE`, …).
 

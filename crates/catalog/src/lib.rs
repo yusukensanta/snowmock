@@ -114,6 +114,7 @@ mod conformance {
         schemas_and_tables(store);
         replace_and_cascade(store);
         update_table(store);
+        follow_renamed(store);
         objects(store);
         object_cascade(store);
         partitions(store);
@@ -220,6 +221,44 @@ mod conformance {
         // Dropping a schema drops its tables.
         assert!(store.drop_schema("R", "S").unwrap());
         assert_eq!(store.tables(Some("R"), None).unwrap(), vec![]);
+    }
+
+    fn follow_renamed(store: &dyn MetadataStore) {
+        use crate::constraint::{Constraint, ConstraintKind, Renamed};
+        let name = |table: &str| ["K", "S", table].map(String::from);
+        store.create_database(db("K"), CreateMode::Fail).unwrap();
+        store
+            .create_schema(schema("K", "S"), CreateMode::Fail)
+            .unwrap();
+        let foreign = |fk: &str, parent: &str, key: &str| {
+            let kind = ConstraintKind::ForeignKey {
+                table: name(parent),
+                key: key.into(),
+                columns: vec!["ID".into()],
+                made: 3,
+            };
+            let at = Timestamp::from_micros(4);
+            Constraint::new(fk.into(), kind, vec!["ID".into()], at)
+        };
+        let mut child = table("K", "S", "CHILD");
+        child.constraints = vec![
+            foreign("A", "P", "PK"),
+            foreign("B", "P", "U"),
+            foreign("C", "OTHER", "PK"),
+        ];
+        store.create_table(child.clone(), CreateMode::Fail).unwrap();
+        let found = || store.table("K", "S", "CHILD").unwrap().unwrap();
+        assert_eq!(found(), child);
+        let renamed = Renamed {
+            old: name("P"),
+            new: name("Q"),
+            key: Some(("PK".into(), "NEW".into())),
+        };
+        store.follow_renamed(&renamed).unwrap();
+        child.constraints[0] = foreign("A", "Q", "NEW");
+        child.constraints[1] = foreign("B", "Q", "U");
+        assert_eq!(found(), child);
+        store.drop_database("K").unwrap();
     }
 
     fn update_table(store: &dyn MetadataStore) {

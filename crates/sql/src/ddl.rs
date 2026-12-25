@@ -418,17 +418,11 @@ fn alter_table(alter: &AlterTable) -> SfResult<Compiled> {
             } => {
                 let column = added_column(column_def)?;
                 let keys = inline_constraints(column_def, &column.name)?;
-                if *if_not_exists && !keys.is_empty() {
-                    return Err(SfError::not_supported(
-                        "ALTER TABLE ... ADD COLUMN IF NOT EXISTS with a key",
-                    ));
-                }
-                changes.push(TableChange::AddColumn {
+                TableChange::AddColumn {
                     column,
+                    keys,
                     if_not_exists: *if_not_exists,
-                });
-                changes.extend(keys.into_iter().map(TableChange::AddConstraint));
-                continue;
+                }
             }
             AlterTableOperation::AddConstraint {
                 constraint,

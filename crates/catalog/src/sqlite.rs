@@ -7,6 +7,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 use snowmock_core::{SfError, SfResult, SfType, Timestamp};
 
+use crate::constraint::{Renamed, follow};
 use crate::grant::{self, Grant, Grantee, Revoke, Securable};
 use crate::load::LoadedFile;
 use crate::model::{
@@ -859,6 +860,32 @@ impl MetadataStore for SqliteStore {
                      WHERE database = ?2 AND schema = ?3 AND name = ?4",
                     params![
                         columns_json(&table)?,
+                        table.database,
+                        table.schema,
+                        table.name
+                    ],
+                )
+                .map_err(|e| sql_err(&e))?;
+            }
+        }
+        tx.commit().map_err(|e| sql_err(&e))
+    }
+
+    fn follow_renamed(&self, renamed: &Renamed) -> SfResult<()> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction().map_err(|e| sql_err(&e))?;
+        let raws: Vec<RawTable> = tx
+            .prepare(&format!("SELECT {TABLE_COLUMNS} FROM tables"))
+            .and_then(|mut stmt| stmt.query_map([], row_table).and_then(Iterator::collect))
+            .map_err(|e| sql_err(&e))?;
+        for raw in raws {
+            let mut table = table_from_raw(raw)?;
+            if follow(&mut table.constraints, renamed) {
+                tx.execute(
+                    "UPDATE tables SET constraints = ?1 \
+                     WHERE database = ?2 AND schema = ?3 AND name = ?4",
+                    params![
+                        constraints_json(&table)?,
                         table.database,
                         table.schema,
                         table.name

@@ -8,7 +8,7 @@
 
 use std::cell::{Cell, RefCell};
 
-use snowmock_catalog::constraint::{self, ConstraintKind};
+use snowmock_catalog::constraint::{self, ConstraintKind, Renamed};
 use snowmock_catalog::object_types::{ObjectType, Scope};
 use snowmock_catalog::parameters::{self, ParamLevel};
 use snowmock_catalog::show::{self, Current, ShowColumn, ShowFilter, ShowResult};
@@ -20,8 +20,8 @@ use snowmock_catalog::{sequence, typed};
 use snowmock_core::{SfError, SfResult, SfType, Timestamp, Value};
 use snowmock_exec::ScanStats;
 use snowmock_sql::{
-    Compiled, DropKind, NewConstraint, ObjName, ObjectAlter, ParamScope, ShowScope, TableChange,
-    UseTarget,
+    Compiled, DropKind, NewConstraint, NewKey, ObjName, ObjectAlter, ParamScope, ShowScope,
+    TableChange, UseTarget,
 };
 
 use crate::gate::{Lane, Turn};
@@ -340,7 +340,7 @@ impl CatalogExec<'_> {
         name: &ObjName,
         mode: CreateMode,
         kind: TableKind,
-        (mut columns, constraints): (Vec<ColumnDef>, Vec<NewConstraint>),
+        (mut columns, mut constraints): (Vec<ColumnDef>, Vec<NewConstraint>),
         comment: Option<String>,
     ) -> SfResult<Output> {
         let (database, schema, name) = self.resolve_table(name, "CREATE TABLE")?;
@@ -366,7 +366,13 @@ impl CatalogExec<'_> {
             constraints: Vec::new(),
             changed: Some(self.changed()),
         };
+        // A table that a foreign key refers to must not get another name before
+        // this one is stored.
+        let _no_renames_meanwhile = (!constraints.is_empty()).then(sequence::hold);
         if !kept {
+            // A foreign key can refer to a key of its own table that is
+            // written after it (recorded 2026-12-25).
+            constraints.sort_by_key(|new| matches!(new.kind, NewKey::Foreign { .. }));
             for new in constraints {
                 self.add_constraint(&mut table, new)?;
             }
@@ -1016,6 +1022,7 @@ impl CatalogExec<'_> {
                 Err(does_not_exist("Table", &name.to_string()))
             };
         };
+        constraint::drop_dead(self.store, &mut table)?;
         let partitions = self.store.partitions((&d, &s, &t))?;
         // A constraint's old name and its new one.
         let mut renamed: Option<(String, String)> = None;
@@ -1023,6 +1030,7 @@ impl CatalogExec<'_> {
             match change {
                 TableChange::AddColumn {
                     mut column,
+                    keys,
                     if_not_exists,
                 } => {
                     if table.columns.iter().any(|c| c.name == column.name) && if_not_exists {
@@ -1030,6 +1038,9 @@ impl CatalogExec<'_> {
                     }
                     self.check_added(&table, &partitions, &mut column)?;
                     table.columns.push(column);
+                    for key in keys {
+                        self.add_constraint(&mut table, key)?;
+                    }
                 }
                 TableChange::DropColumns { names, if_exists } => {
                     for col in names {
@@ -1086,9 +1097,10 @@ impl CatalogExec<'_> {
         self.store.update_table((&d, &s, &t), table)?;
         let old = [d, s, t];
         if new != old || renamed.is_some() {
-            constraint::follow(self.store, &old, &new, |key| match &renamed {
-                Some((old, new)) if old == key => new.clone(),
-                _ => key.to_string(),
+            self.store.follow_renamed(&Renamed {
+                old,
+                new,
+                key: renamed,
             })?;
         }
         Ok(Output::status(SUCCESS))

@@ -140,37 +140,50 @@ pub fn is_alive(store: &dyn MetadataStore, constraint: &Constraint) -> SfResult<
     }))
 }
 
-/// Has the foreign keys of every table that refer to the table `old` refer to
-/// `new`, and to the key that `renamed` gives for the one they refer to: as on
-/// Snowflake, a foreign key follows a renamed table and a renamed key
-/// (recorded 2026-12-25).
+/// Takes the foreign keys out of `table` whose key is gone ([`is_alive`]), so
+/// that a change of the table finds none that Snowflake doesn't have.
 ///
 /// # Errors
 /// Metadata store failures.
-pub fn follow(
-    store: &dyn MetadataStore,
-    old: &TableName,
-    new: &TableName,
-    renamed: impl Fn(&str) -> String,
-) -> SfResult<()> {
-    for mut child in store.tables(None, None)? {
-        let mut changed = false;
-        for constraint in &mut child.constraints {
-            if let ConstraintKind::ForeignKey { table, key, .. } = &mut constraint.kind
-                && table == old
-            {
-                let name = renamed(key);
-                changed |= table != new || *key != name;
-                table.clone_from(new);
-                *key = name;
-            }
-        }
-        if changed {
-            let [d, s, t] = [&child.database, &child.schema, &child.name].map(Clone::clone);
-            store.update_table((&d, &s, &t), child)?;
+pub fn drop_dead(store: &dyn MetadataStore, table: &mut Table) -> SfResult<()> {
+    let mut alive = Vec::with_capacity(table.constraints.len());
+    for constraint in std::mem::take(&mut table.constraints) {
+        if is_alive(store, &constraint)? {
+            alive.push(constraint);
         }
     }
+    table.constraints = alive;
     Ok(())
+}
+
+/// A table, or a key of it, that got another name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Renamed {
+    /// The table's name before.
+    pub old: TableName,
+    /// The table's name now.
+    pub new: TableName,
+    /// A key's name before and now.
+    pub key: Option<(String, String)>,
+}
+
+/// Has the foreign keys among `constraints` that refer to a renamed table or
+/// key refer to it by its new name, as on Snowflake (recorded 2026-12-25).
+/// Returns whether there was one.
+pub(crate) fn follow(constraints: &mut [Constraint], renamed: &Renamed) -> bool {
+    let mut changed = false;
+    for constraint in constraints {
+        if let ConstraintKind::ForeignKey { table, key, .. } = &mut constraint.kind
+            && *table == renamed.old
+        {
+            table.clone_from(&renamed.new);
+            if let Some((_, now)) = renamed.key.as_ref().filter(|(before, _)| before == key) {
+                key.clone_from(now);
+            }
+            changed = true;
+        }
+    }
+    changed
 }
 
 /// Renames a constraint of `table`.
@@ -236,7 +249,7 @@ pub fn referred_key<'a>(
     let mut keys = parent.constraints.iter().filter(|c| {
         c.is_key()
             && c.columns.len() == count
-            && (referred.is_empty() || referred.iter().all(|r| c.columns.contains(r)))
+            && (referred.is_empty() || c.columns.iter().all(|column| referred.contains(column)))
     });
     let Some(key) = keys.next() else {
         return Err(error(

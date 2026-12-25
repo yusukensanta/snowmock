@@ -282,6 +282,23 @@ mod tests {
             ["T|C|1|SYS|false"]
         );
         s.run("alter table if exists nosuch rename constraint x to y");
+        // The column is there, so its key isn't added either.
+        s.run("alter table t add column if not exists a int unique");
+        s.run("alter table t add column if not exists d int unique");
+        assert_eq!(s.show("show unique keys in table t", KEYS).len(), 2);
+    }
+
+    #[test]
+    fn a_foreign_key_that_is_gone_leaves_its_name() {
+        let s = Session::new();
+        s.run("create table p (id int primary key)");
+        s.run("create table f (x int, constraint fk foreign key (x) references p (id))");
+        s.clock.advance_micros(1);
+        s.run("create or replace table p (id int primary key)");
+        assert_eq!(s.code("alter table f drop constraint fk"), "001450");
+        assert_eq!(s.code("alter table f rename constraint fk to x"), "001450");
+        s.run("alter table f add constraint fk foreign key (x) references p (id)");
+        assert_eq!(s.show("show imported keys in table f", FOREIGN).len(), 1);
     }
 
     #[test]
@@ -322,7 +339,19 @@ mod tests {
         // Other rules than the default: accepted, and not kept.
         s.run("create table f (x int, y int, foreign key (x, y) references p (b, id) on delete cascade)");
         assert_eq!(s.show("show imported keys in table f", FOREIGN).len(), 0);
-        // A table can refer to itself.
+        assert_eq!(
+            s.code("create table e (a int, b int, foreign key (a, b) references p (b, b))"),
+            "001456"
+        );
+        // A table can refer to itself, also before its key is written.
+        s.run("create table t1 (id int, up int references t1 (id), primary key (id))");
+        s.run("create table t2 (up int references t2 (id), id int primary key)");
+        for sql in [
+            "show imported keys in table t1",
+            "show imported keys in table t2",
+        ] {
+            assert_eq!(s.show(sql, FOREIGN).len(), 1, "{sql}");
+        }
         s.run("create table tree (id int primary key, up int references tree (id))");
         assert_eq!(s.show("show imported keys in table tree", FOREIGN).len(), 1);
     }

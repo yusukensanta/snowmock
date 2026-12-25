@@ -1098,6 +1098,10 @@ mod tests {
             StatementKind::AlterTableAddColumn
         );
         assert_eq!(
+            kind("alter table t add column a int unique"),
+            StatementKind::AlterTableAddColumn
+        );
+        assert_eq!(
             kind("alter table t drop column a"),
             StatementKind::AlterTableDropColumn
         );

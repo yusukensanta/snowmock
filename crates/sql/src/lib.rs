@@ -172,6 +172,8 @@ pub enum TableChange {
     AddColumn {
         /// The new column.
         column: ColumnDef,
+        /// The keys that its definition makes, added with it.
+        keys: Vec<NewConstraint>,
         /// Skip silently if the column exists.
         if_not_exists: bool,
     },
@@ -1034,6 +1036,7 @@ mod tests {
                         declared: Some("STRING".into()),
                         ..ColumnDef::new("STATUS", SfType::TEXT)
                     },
+                    keys: Vec::new(),
                     if_not_exists: false,
                 }],
             }
