@@ -231,6 +231,7 @@ macro_rules! recorded {
 recorded! {
     binary
     binary_mixes
+    binary_variant
     defaults_and_conditions
     delete
     delete_using
