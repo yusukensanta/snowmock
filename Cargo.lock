@@ -3025,7 +3025,7 @@ checksum = "199905e6153d6405f9728fe44daace35f8f837bbf830bb6e85fbd5828709a886"
 
 [[package]]
 name = "snowmock-catalog"
-version = "0.14.11"
+version = "0.14.12"
 dependencies = [
  "jiff-tzdb",
  "rusqlite",
@@ -3037,7 +3037,7 @@ dependencies = [
 
 [[package]]
 name = "snowmock-core"
-version = "0.14.11"
+version = "0.14.12"
 dependencies = [
  "proptest",
  "thiserror",
@@ -3045,7 +3045,7 @@ dependencies = [
 
 [[package]]
 name = "snowmock-exec"
-version = "0.14.11"
+version = "0.14.12"
 dependencies = [
  "arrow",
  "async-trait",
@@ -3059,19 +3059,19 @@ dependencies = [
 
 [[package]]
 name = "snowmock-governance"
-version = "0.14.11"
+version = "0.14.12"
 
 [[package]]
 name = "snowmock-node"
-version = "0.14.11"
+version = "0.14.12"
 
 [[package]]
 name = "snowmock-optimizer"
-version = "0.14.11"
+version = "0.14.12"
 
 [[package]]
 name = "snowmock-protocol"
-version = "0.14.11"
+version = "0.14.12"
 dependencies = [
  "insta",
  "proptest",
@@ -3082,11 +3082,11 @@ dependencies = [
 
 [[package]]
 name = "snowmock-scheduler"
-version = "0.14.11"
+version = "0.14.12"
 
 [[package]]
 name = "snowmock-server"
-version = "0.14.11"
+version = "0.14.12"
 dependencies = [
  "anyhow",
  "axum",
@@ -3109,7 +3109,7 @@ dependencies = [
 
 [[package]]
 name = "snowmock-service"
-version = "0.14.11"
+version = "0.14.12"
 dependencies = [
  "snowmock-catalog",
  "snowmock-core",
@@ -3121,7 +3121,7 @@ dependencies = [
 
 [[package]]
 name = "snowmock-sql"
-version = "0.14.11"
+version = "0.14.12"
 dependencies = [
  "insta",
  "snowmock-catalog",
@@ -3131,7 +3131,7 @@ dependencies = [
 
 [[package]]
 name = "snowmock-storage"
-version = "0.14.11"
+version = "0.14.12"
 dependencies = [
  "arrow",
  "bytes",
@@ -3144,15 +3144,15 @@ dependencies = [
 
 [[package]]
 name = "snowmock-telemetry"
-version = "0.14.11"
+version = "0.14.12"
 
 [[package]]
 name = "snowmock-txn"
-version = "0.14.11"
+version = "0.14.12"
 
 [[package]]
 name = "snowmock-warehouse"
-version = "0.14.11"
+version = "0.14.12"
 
 [[package]]
 name = "socket2"
@@ -3888,7 +3888,7 @@ checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 
 [[package]]
 name = "xtask"
-version = "0.14.11"
+version = "0.14.12"
 dependencies = [
  "anyhow",
  "cargo_metadata",
