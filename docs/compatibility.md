@@ -25,7 +25,8 @@ How far each Snowflake command and function is supported is tracked in `registry
 | `UPDATE`, `DELETE`, `TRUNCATE TABLE` | One table, with `WHERE` and subqueries; each statement writes the whole table again; results and errors are not recorded yet | [micro-partitions](internals/micro-partitions.md) |
 | Sequences, `AUTOINCREMENT` / `IDENTITY` columns | `CREATE`/`ALTER`/`SHOW SEQUENCE`, `seq.NEXTVAL` in queries, `INSERT` and column defaults; identity columns in `INSERT` and `COPY INTO`; values are distinct and, unlike Snowflake's, contiguous; nothing is recorded from Snowflake yet | [sequences](internals/sequences.md) |
 | `INFORMATION_SCHEMA` | `TABLES`, `COLUMNS`, `SCHEMATA`, `VIEWS`, `DATABASES`, `SEQUENCES`, `STAGES`, `FILE_FORMATS` and `FUNCTIONS` can be queried in every database; columns snowmock has no value for are NULL; nothing is recorded from Snowflake yet | [information-schema](internals/information-schema.md) |
-| `MERGE`, `UPDATE … FROM`, `DELETE … USING`, views, transactions, Time Travel | Not yet; Time Travel clauses and `SAMPLE` are rejected, not ignored | [micro-partitions](internals/micro-partitions.md) |
+| Transactions | `BEGIN`, `COMMIT`, `ROLLBACK` and autocommit off work for one session; no isolation between sessions | [transactions](internals/transactions.md) |
+| `MERGE`, `UPDATE … FROM`, `DELETE … USING`, views, Time Travel | Not yet; Time Travel clauses and `SAMPLE` are rejected, not ignored | [micro-partitions](internals/micro-partitions.md) |
 
 ## Limitations
 
@@ -103,7 +104,7 @@ How far each Snowflake command and function is supported is tracked in `registry
 
 ### Storage and execution
 
-- No transactions: each `INSERT` is its own table version, written at once.
+- Transactions undo but don't isolate ([transactions](internals/transactions.md), [ADR 0013](adr/0013-transactions-undo-without-isolation.md)). `BEGIN`, `COMMIT`, `ROLLBACK` and `AUTOCOMMIT` off work for one session: a `ROLLBACK` takes back the session's `INSERT`, `UPDATE`, `DELETE` and `COPY`. Other sessions see the changes before the `COMMIT`, and nothing is locked. Versions up to v0.14.13 rejected `BEGIN`, and `ROLLBACK` did nothing.
 - No Time Travel retention and no garbage collection of old partitions.
 - Partitions are sized by rows (100 000 by default), not megabytes, and are never reclustered. Pruning uses min, max and NULL count only. There is no join or `LIMIT` pruning. Its numbers are in the server log, not a query profile.
 - Warehouses run nothing: no compute is started or sized, whatever warehouse is current.
