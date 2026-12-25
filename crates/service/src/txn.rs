@@ -16,6 +16,7 @@
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
+use snowmock_catalog::constraint::Renamed;
 use snowmock_catalog::{
     CatalogObject, CreateMode, Created, Database, LoadedFile, MetadataStore, ObjectKey,
     PartitionMeta, Schema, Table,
@@ -332,6 +333,10 @@ impl MetadataStore for Recording<'_> {
     fn replace_defaults(&self, old: &str, new: &str) -> SfResult<()> {
         let _writes = Writes::hold()?;
         self.inner.replace_defaults(old, new)
+    }
+    fn follow_renamed(&self, renamed: &Renamed) -> SfResult<()> {
+        let _writes = Writes::hold()?;
+        self.inner.follow_renamed(renamed)
     }
     fn touch_table(&self, table: (&str, &str, &str), at: Timestamp) -> SfResult<()> {
         let _writes = Writes::hold()?;

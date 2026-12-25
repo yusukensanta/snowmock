@@ -175,6 +175,8 @@ pub enum TableChange {
     AddColumn {
         /// The new column.
         column: ColumnDef,
+        /// The keys that its definition makes, added with it.
+        keys: Vec<NewConstraint>,
         /// Skip silently if the column exists.
         if_not_exists: bool,
     },
@@ -187,6 +189,60 @@ pub enum TableChange {
     },
     /// `RENAME TO <name>`
     RenameTo(ObjName),
+    /// `ADD [CONSTRAINT <name>] { PRIMARY KEY | UNIQUE | FOREIGN KEY } (…)`
+    AddConstraint(NewConstraint),
+    /// `RENAME CONSTRAINT <old> TO <new>`
+    RenameConstraint {
+        /// The name it has.
+        old: String,
+        /// The name it gets.
+        new: String,
+    },
+    /// `DROP CONSTRAINT <name>`, or `DROP PRIMARY KEY` for `None`.
+    DropConstraint(Option<String>),
+}
+
+/// A key that a statement gives a table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewConstraint {
+    /// The name, if the statement has one.
+    pub name: Option<String>,
+    /// What it says.
+    pub kind: NewKey,
+    /// The table's columns, in order.
+    pub columns: Vec<String>,
+}
+
+/// What a [`NewConstraint`] says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NewKey {
+    /// `PRIMARY KEY`
+    Primary,
+    /// `UNIQUE`
+    Unique,
+    /// `FOREIGN KEY … REFERENCES`
+    Foreign {
+        /// The table it refers to.
+        table: ObjName,
+        /// The columns there; empty when the statement names none.
+        columns: Vec<String>,
+        /// Whether it has the default rules. Snowflake checks one with others
+        /// (`ON DELETE CASCADE`, …) and then doesn't keep it.
+        kept: bool,
+    },
+}
+
+/// The keys that a `SHOW ... KEYS` lists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShownKeys {
+    /// `SHOW PRIMARY KEYS`
+    Primary,
+    /// `SHOW UNIQUE KEYS`
+    Unique,
+    /// `SHOW IMPORTED KEYS`: foreign keys of the table.
+    Imported,
+    /// `SHOW EXPORTED KEYS`: foreign keys that refer to the table.
+    Exported,
 }
 
 /// What a `USE` statement switches.
@@ -230,6 +286,16 @@ pub enum ShowScope {
     CurrentSchema,
     /// `IN SCHEMA [db.]s` or `IN [db.]s`
     Schema(ObjName),
+}
+
+/// Where `SHOW COLUMNS` looks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ShowColumnsIn {
+    /// Every table of an account, a database or a schema. Without an `IN`
+    /// clause it is the current schema's, else the current database's.
+    Scope(ShowScope),
+    /// `IN [TABLE | VIEW] [[db.]s.]t`
+    Relation(ObjName),
 }
 
 /// Where `SHOW PARAMETERS` looks.
@@ -278,6 +344,8 @@ pub enum Compiled {
         kind: TableKind,
         /// Column definitions.
         columns: Vec<ColumnDef>,
+        /// Its keys, in the order of the statement.
+        constraints: Vec<NewConstraint>,
         /// Comment.
         comment: Option<String>,
     },
@@ -324,6 +392,30 @@ pub enum Compiled {
         /// LIKE / STARTS WITH / LIMIT.
         filter: ShowFilter,
     },
+    /// `SHOW OBJECTS`: tables and views.
+    ShowRelations {
+        /// Where to look.
+        scope: ShowScope,
+        /// LIKE / STARTS WITH / LIMIT.
+        filter: ShowFilter,
+    },
+    /// `SHOW COLUMNS`
+    ShowColumns {
+        /// Where to look.
+        within: ShowColumnsIn,
+        /// LIKE / STARTS WITH / LIMIT, over the columns' names.
+        filter: ShowFilter,
+    },
+    /// `SHOW { PRIMARY | UNIQUE | IMPORTED | EXPORTED } KEYS`
+    ShowKeys {
+        /// Which keys.
+        keys: ShownKeys,
+        /// Where to look.
+        within: ShowColumnsIn,
+    },
+    /// `SHOW TERSE ...` for databases, schemas, tables, views and objects:
+    /// five columns of what the statement without `TERSE` shows.
+    ShowTerse(Box<Compiled>),
     /// `DESCRIBE TABLE name`
     DescribeTable(ObjName),
     /// `CREATE <type> ...` for a generic object type.
@@ -478,6 +570,11 @@ pub fn bind_count(sql: &str) -> usize {
 }
 
 impl Compiled {
+    /// This `SHOW` statement as `SHOW TERSE`.
+    pub(crate) fn terse(self) -> Self {
+        Self::ShowTerse(Box::new(self))
+    }
+
     /// Whether array binding works for this statement: only `INSERT ... VALUES`
     /// with exactly one row, which each array element repeats.
     #[must_use]
@@ -559,6 +656,10 @@ fn insert_statement(insert: sqlparser::ast::Insert, sql: &str) -> SfResult<Compi
     // Only `INSERT [OVERWRITE] INTO <table>`, without the word TABLE.
     if !insert.into || insert.has_table_keyword {
         return Err(dml_errors::Tokens::of(sql).insert_target());
+    }
+    // Snowflake has it in a MERGE only (recorded 2026-12-25).
+    if insert.by_name {
+        return Err(dml_errors::Tokens::of(sql).insert_by_name());
     }
     let Some(source) = insert.source else {
         return Err(SfError::not_supported("INSERT without VALUES or SELECT"));
@@ -957,6 +1058,7 @@ mod tests {
                         declared: Some("STRING".into()),
                         ..ColumnDef::new("STATUS", SfType::TEXT)
                     },
+                    keys: Vec::new(),
                     if_not_exists: false,
                 }],
             }
@@ -1004,6 +1106,7 @@ mod tests {
                 like: Some("%prod%".into()),
                 starts_with: Some("P".into()),
                 limit: Some(5),
+                after: None,
             })
         );
         assert_eq!(
@@ -1560,6 +1663,26 @@ mod tests {
         ] {
             // Recorded: `INTO`, and no `TABLE`.
             assert_eq!(compile(sql).unwrap_err().code, "001003", "{sql}");
+        }
+        for (sql, position) in [
+            ("insert into t by name select 1 as a", 14),
+            ("insert overwrite into t by name select 1 as a", 24),
+            ("insert into t (a, b) by name select 1 as a, 2 as b", 21),
+            ("insert into t by name values (1)", 14),
+            ("insert into \"by\" by name select 1 as a", 17),
+        ] {
+            let error = compile(sql).unwrap_err();
+            assert_eq!(
+                (error.code.as_str(), error.sqlstate.as_str()),
+                ("001003", "42000")
+            );
+            assert_eq!(
+                error.message,
+                format!(
+                    "SQL compilation error:\nsyntax error line 1 at position {position} unexpected 'by'."
+                ),
+                "{sql}"
+            );
         }
     }
 

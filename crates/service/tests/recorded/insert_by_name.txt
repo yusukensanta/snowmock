@@ -1,0 +1,175 @@
+> CREATE OR REPLACE TABLE ~a (x INT, y VARCHAR DEFAULT 'dy', z INT)
+ok
+
+> CREATE OR REPLACE TABLE ~b (z INT, y VARCHAR, x INT)
+ok
+
+> CREATE OR REPLACE TABLE ~less (z INT, x INT)
+ok
+
+> CREATE OR REPLACE TABLE ~more (z INT, y VARCHAR, x INT, w INT)
+ok
+
+> CREATE OR REPLACE TABLE ~other (z INT, y VARCHAR, w INT)
+ok
+
+> CREATE OR REPLACE TABLE ~cased ("x" INT, y VARCHAR, z INT)
+ok
+
+> CREATE OR REPLACE TABLE ~nn (x INT NOT NULL, y VARCHAR)
+ok
+
+> INSERT INTO ~b VALUES (3, 'b', 1)
+[{"#rows inserted":1}]
+
+> INSERT INTO ~less VALUES (30, 10)
+[{"#rows inserted":1}]
+
+> INSERT INTO ~more VALUES (3, 'm', 1, 4)
+[{"#rows inserted":1}]
+
+> INSERT INTO ~other VALUES (3, 'o', 4)
+[{"#rows inserted":1}]
+
+> INSERT INTO ~cased VALUES (1, 'c', 3)
+[{"#rows inserted":1}]
+
+> INSERT INTO ~a BY NAME SELECT * FROM ~b
+ERR 1003 42000 SQL compilation error:
+syntax error line 1 at position 46 unexpected 'BY'.
+
+> SELECT * FROM ~a
+[]
+
+> INSERT OVERWRITE INTO ~a BY NAME SELECT * FROM ~b
+ERR 1003 42000 SQL compilation error:
+syntax error line 1 at position 56 unexpected 'BY'.
+
+> SELECT * FROM ~a
+[]
+
+> INSERT INTO ~a BY NAME SELECT * FROM ~less
+ERR 1003 42000 SQL compilation error:
+syntax error line 1 at position 46 unexpected 'BY'.
+
+> SELECT * FROM ~a ORDER BY x
+[]
+
+> INSERT INTO ~a BY NAME SELECT * FROM ~more
+ERR 1003 42000 SQL compilation error:
+syntax error line 1 at position 46 unexpected 'BY'.
+
+> INSERT INTO ~a BY NAME SELECT * FROM ~other
+ERR 1003 42000 SQL compilation error:
+syntax error line 1 at position 46 unexpected 'BY'.
+
+> INSERT INTO ~a BY NAME SELECT * FROM ~cased
+ERR 1003 42000 SQL compilation error:
+syntax error line 1 at position 46 unexpected 'BY'.
+
+> INSERT INTO ~a BY NAME SELECT 7 AS z, 8 AS x
+ERR 1003 42000 SQL compilation error:
+syntax error line 1 at position 46 unexpected 'BY'.
+
+> INSERT INTO ~a BY NAME SELECT 7 AS "Z", 8 AS "x"
+ERR 1003 42000 SQL compilation error:
+syntax error line 1 at position 46 unexpected 'BY'.
+
+> INSERT INTO ~a BY NAME SELECT 1, 2, 3
+ERR 1003 42000 SQL compilation error:
+syntax error line 1 at position 46 unexpected 'BY'.
+
+> INSERT INTO ~a BY NAME VALUES (1, 'v', 3)
+ERR 1003 42000 SQL compilation error:
+syntax error line 1 at position 46 unexpected 'BY'.
+
+> INSERT INTO ~a (x, y) BY NAME SELECT 1 AS x, 'q' AS y
+ERR 1003 42000 SQL compilation error:
+syntax error line 1 at position 53 unexpected 'BY'.
+
+> INSERT INTO ~a BY NAME (SELECT 5 AS y, 6 AS x)
+ERR 1003 42000 SQL compilation error:
+syntax error line 1 at position 46 unexpected 'BY'.
+
+> INSERT INTO ~a BY NAME SELECT 1 AS x, 2 AS x
+ERR 1003 42000 SQL compilation error:
+syntax error line 1 at position 46 unexpected 'BY'.
+
+> INSERT INTO ~a BY NAME SELECT 1 AS x UNION ALL SELECT 2 AS y
+ERR 1003 42000 SQL compilation error:
+syntax error line 1 at position 46 unexpected 'BY'.
+
+> INSERT INTO ~a BY NAME WITH c AS (SELECT 11 AS x, 12 AS z) SELECT * FROM c
+ERR 1003 42000 SQL compilation error:
+syntax error line 1 at position 46 unexpected 'BY'.
+
+> SELECT * FROM ~a ORDER BY x, z
+[]
+
+> INSERT INTO ~nn BY NAME SELECT 'q' AS y
+ERR 1003 42000 SQL compilation error:
+syntax error line 1 at position 47 unexpected 'BY'.
+
+> INSERT INTO ~a BY NAME SELECT 'abc' AS x
+ERR 1003 42000 SQL compilation error:
+syntax error line 1 at position 46 unexpected 'BY'.
+
+> INSERT INTO ~a BY NAME SELECT TRUE AS x
+ERR 1003 42000 SQL compilation error:
+syntax error line 1 at position 46 unexpected 'BY'.
+
+> INSERT INTO ~a BY NAME SELECT nope AS x FROM ~b
+ERR 1003 42000 SQL compilation error:
+syntax error line 1 at position 46 unexpected 'BY'.
+
+> INSERT INTO ~a BY POSITION SELECT 1, 'p', 3
+ERR 1003 42000 SQL compilation error:
+syntax error line 1 at position 46 unexpected 'BY'.
+
+> INSERT INTO ~a by name select 21 as x
+ERR 1003 42000 SQL compilation error:
+syntax error line 1 at position 46 unexpected 'by'.
+
+> INSERT INTO ~a BY NAME SELECT x + 1 FROM ~b
+ERR 1003 42000 SQL compilation error:
+syntax error line 1 at position 46 unexpected 'BY'.
+
+> INSERT INTO ~a BY NAME SELECT x + 1, y FROM ~b
+ERR 1003 42000 SQL compilation error:
+syntax error line 1 at position 46 unexpected 'BY'.
+
+> INSERT INTO ~a BY NAME SELECT * FROM ~b WHERE FALSE
+ERR 1003 42000 SQL compilation error:
+syntax error line 1 at position 46 unexpected 'BY'.
+
+> INSERT INTO ~nope BY NAME SELECT 1 AS x
+ERR 1003 42000 SQL compilation error:
+syntax error line 1 at position 49 unexpected 'BY'.
+
+> SELECT COUNT(*) c FROM ~a
+[{"C":0}]
+
+> INSERT INTO ~a (x, x) VALUES (1, 2)
+ERR 2025 42S21 SQL compilation error:
+duplicate column name 'X'
+
+> CREATE OR REPLACE TABLE ~idn (id INT AUTOINCREMENT, v VARCHAR)
+ok
+
+> INSERT INTO ~idn BY NAME SELECT 'q' AS v
+ERR 1003 42000 SQL compilation error:
+syntax error line 1 at position 48 unexpected 'BY'.
+
+> SELECT * FROM ~idn
+[]
+
+> CREATE OR REPLACE TABLE ~"by" (x INT)
+ok
+
+> INSERT INTO ~a "BY" SELECT 1, 'a', 2
+ERR 1003 42000 SQL compilation error:
+syntax error line 1 at position 46 unexpected '"BY"'.
+
+> INSERT INTO ~a BY SELECT 1, 'a', 2
+ERR 1003 42000 SQL compilation error:
+syntax error line 1 at position 46 unexpected 'BY'.
