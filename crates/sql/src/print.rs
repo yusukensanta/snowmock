@@ -13,11 +13,11 @@ use std::fmt::Display;
 use std::ops::ControlFlow;
 
 use sqlparser::ast::{
-    ArrayElemTypeDef, ColumnDef, DataType, EnumMember, Expr, ForClause, ForXml, FunctionArg,
-    FunctionArgExpr, FunctionArgumentClause, FunctionArguments, Ident, JsonPath, JsonPathElem,
-    JsonTableColumn, OneOrManyWithParens, Query, Select, SelectItem, TableAlias, TableFactor,
-    TypeModifier, Value, ValueWithSpan, VisitMut, VisitorMut, WildcardAdditionalOptions,
-    XmlTableColumnOption,
+    ArrayElemTypeDef, ColumnDef, ColumnOption, DataType, EnumMember, Expr, ForClause, ForXml,
+    FunctionArg, FunctionArgExpr, FunctionArgumentClause, FunctionArguments, Ident, JsonPath,
+    JsonPathElem, JsonTableColumn, OneOrManyWithParens, Query, Select, SelectItem, TableAlias,
+    TableFactor, TypeModifier, Value, ValueWithSpan, VisitMut, VisitorMut,
+    WildcardAdditionalOptions, XmlTableColumnOption,
 };
 
 /// `node` as SQL text.
@@ -91,9 +91,11 @@ fn escape_type(data_type: &mut DataType) {
     let columns = |columns: &mut [ColumnDef]| {
         for column in columns {
             escape_type(&mut column.data_type);
-            // A comment, a tag and other options of a column hold text too. They mean
-            // nothing in a query, whose types the engine only reads in casts.
-            column.options.clear();
+            // NOT NULL is part of an OBJECT's type. The other options, such as a comment or
+            // a tag, mean nothing in a type, and some hold text.
+            column
+                .options
+                .retain(|option| matches!(option.option, ColumnOption::NotNull));
         }
     };
     match data_type {
@@ -482,11 +484,11 @@ mod tests {
     }
 
     #[test]
-    fn a_type_of_columns_is_printed_without_their_options() {
+    fn a_type_of_columns_keeps_only_their_not_null() {
         for options in [
             "comment #",
             "tag (g = #)",
-            "with tag (g = #, @ = #) comment # not null default #",
+            "with tag (g = #, @ = #) comment # unique default #",
         ] {
             for text in nasty(3) {
                 let template = format!(
@@ -504,6 +506,7 @@ mod tests {
         for sql in [
             r#"SELECT "A" AS "UPPER('a""B')", 'it''s', $$a\b$$ FROM "D"."S"."T""#,
             r#"SELECT a:"b c".d, '' FROM t"#,
+            "SELECT NULL::OBJECT(a INT NOT NULL, b VARCHAR(3))",
         ] {
             assert_eq!(sql_text(parse(sql)), sql);
         }
