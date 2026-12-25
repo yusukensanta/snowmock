@@ -8,6 +8,8 @@
 //! see `snowmock_sql::SqlQuery`) and converts the Arrow results to snowmock
 //! values with Snowflake column types. It also prepares `INSERT` data: casting
 //! source rows to the target columns' types and writing new partitions.
+//! For `DELETE` and `UPDATE` it writes the rows of the table's next version
+//! ([`Engine::rewrite_as`]).
 //!
 //! The API is synchronous, like the service that calls it. DataFusion and the
 //! object store are async, so the engine owns a small Tokio runtime and waits
@@ -181,6 +183,28 @@ pub struct Inserted {
     /// Rows inserted.
     pub rows: u64,
     /// New partitions, for the catalog.
+    pub partitions: Vec<PartitionInfo>,
+    /// Partitions the source query considered and read.
+    pub scan: ScanStats,
+}
+
+/// How a `DELETE` or an `UPDATE` changes the rows it matches.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Change {
+    /// The matched rows are left out of the new version.
+    Delete,
+    /// The matched rows get new values in these columns (indexes into the
+    /// table's columns), in the order the source gives them.
+    Update(Vec<usize>),
+}
+
+/// What a `DELETE` or an `UPDATE` wrote.
+#[derive(Debug, Clone)]
+pub struct Rewritten {
+    /// Rows the statement matched: deleted, or updated.
+    pub rows: u64,
+    /// The partitions of the table's new version, for the catalog. Empty
+    /// when no row matched (the version stays) and when no row is left.
     pub partitions: Vec<PartitionInfo>,
     /// Partitions the source query considered and read.
     pub scan: ScanStats,
@@ -485,6 +509,57 @@ impl Engine {
                 scan: counter.stats(),
             })
         })
+    }
+
+    /// Writes a table's next version for a `DELETE` or an `UPDATE`: no
+    /// partition is edited, the rows that stay are written again.
+    ///
+    /// `source_sql` reads the table and gives its columns in order (as
+    /// `target` has them), then a `BOOLEAN` that is true for the rows the
+    /// statement matches, then for an `UPDATE` one column per assignment
+    /// with the row's new value (anything in the rows that do not match).
+    /// New values are cast to their column's type as an `INSERT` casts them.
+    ///
+    /// # Errors
+    /// As [`Self::insert`] for a new value that does not convert, is too long
+    /// or is NULL in a NOT NULL column.
+    pub fn rewrite_as(
+        &self,
+        target: Vec<ColumnSpec>,
+        change: Change,
+        source_sql: &str,
+        tables: Vec<TableInput>,
+        time: impl Into<StatementTime>,
+        planning: Planning<impl FnOnce()>,
+    ) -> SfResult<Rewritten> {
+        let (sql, time) = (source_sql.to_string(), time.into());
+        let (read, storage) = (self.storage.clone(), self.storage.clone());
+        let plan = async move {
+            let counter = Arc::new(ScanCounter::default());
+            let ctx = context(&read, &tables, &counter, &time)?;
+            let plan = Plan::new(&ctx, &sql, &time.time_zone, &[]).await?;
+            Ok((plan, target, change, time, counter))
+        };
+        self.run(
+            planning,
+            plan,
+            |(plan, target, change, time, counter)| async move {
+                let (schema, batches) = plan.collect().await?;
+                let source = concat_batches(&schema, &batches)
+                    .map_err(|e| SfError::internal(format!("concat: {e}")))?;
+                let zone = ltz::zone(&time.time_zone).map_err(|e| engine_error(&e))?;
+                let (rows, batch) = changed(&target, &change, &source, zone)?;
+                let partitions = match batch {
+                    Some(batch) => storage.write(&batch).await?,
+                    None => Vec::new(),
+                };
+                Ok(Rewritten {
+                    rows,
+                    partitions,
+                    scan: counter.stats(),
+                })
+            },
+        )
     }
 }
 
@@ -1095,6 +1170,57 @@ fn conversion_error(ty: SfType, sample: &str) -> SfError {
     )
 }
 
+/// `from` as the stored type `to` of the column `spec`, with an INSERT's
+/// conversion errors.
+fn stored(spec: &ColumnSpec, to: &DataType, from: &ArrayRef, zone: Tz) -> SfResult<ArrayRef> {
+    let cast = ltz::convert(from, to, zone, false).map_err(|_| {
+        // Find the first offending value for the message.
+        let sample = (0..from.len())
+            .find(|&i| {
+                from.is_valid(i) && ltz::convert(&from.slice(i, 1), to, zone, false).is_err()
+            })
+            .and_then(|i| {
+                arrow::util::display::ArrayFormatter::try_new(
+                    from.as_ref(),
+                    &arrow::util::display::FormatOptions::default(),
+                )
+                .ok()
+                .map(|f| f.value(i).to_string())
+            })
+            .unwrap_or_default();
+        conversion_error(spec.ty, &sample)
+    })?;
+    if let SfType::Varchar { length } = spec.ty {
+        let strings = cast.as_string::<i32>();
+        if let Some(long) = strings
+            .iter()
+            .flatten()
+            .find(|s| s.chars().count() > usize::try_from(length).unwrap_or(usize::MAX))
+        {
+            return Err(SfError::new(
+                "100074",
+                "22000",
+                format!("String '{long}' is too long and would be truncated"),
+            ));
+        }
+    }
+    Ok(cast)
+}
+
+/// `100072` when a NOT NULL column of `target` holds a NULL in `columns`.
+fn check_not_null(target: &[ColumnSpec], columns: &[ArrayRef]) -> SfResult<()> {
+    for (spec, col) in target.iter().zip(columns) {
+        if !spec.nullable && col.null_count() > 0 {
+            return Err(SfError::new(
+                "100072",
+                "22000",
+                format!("NULL result in a non-nullable column '{}'", spec.name),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Casts the source columns into a batch shaped like `target`.
 fn shape(
     target: &[ColumnSpec],
@@ -1110,52 +1236,96 @@ fn shape(
         .map(|f| new_null_array(f.data_type(), rows))
         .collect();
     for (src_idx, &dst_idx) in positions.iter().enumerate() {
-        let spec = &target[dst_idx];
         let to = schema.field(dst_idx).data_type();
-        let from = source.column(src_idx);
-        let cast = ltz::convert(from, to, zone, false).map_err(|_| {
-            // Find the first offending value for the message.
-            let sample = (0..from.len())
-                .find(|&i| {
-                    from.is_valid(i) && ltz::convert(&from.slice(i, 1), to, zone, false).is_err()
-                })
-                .and_then(|i| {
-                    arrow::util::display::ArrayFormatter::try_new(
-                        from.as_ref(),
-                        &arrow::util::display::FormatOptions::default(),
-                    )
-                    .ok()
-                    .map(|f| f.value(i).to_string())
-                })
-                .unwrap_or_default();
-            conversion_error(spec.ty, &sample)
-        })?;
-        if let SfType::Varchar { length } = spec.ty {
-            let strings = cast.as_string::<i32>();
-            if let Some(long) = strings
-                .iter()
-                .flatten()
-                .find(|s| s.chars().count() > usize::try_from(length).unwrap_or(usize::MAX))
-            {
-                return Err(SfError::new(
-                    "100074",
-                    "22000",
-                    format!("String '{long}' is too long and would be truncated"),
-                ));
-            }
-        }
-        columns[dst_idx] = cast;
+        columns[dst_idx] = stored(&target[dst_idx], to, source.column(src_idx), zone)?;
     }
-    for (spec, col) in target.iter().zip(&columns) {
-        if !spec.nullable && col.null_count() > 0 {
-            return Err(SfError::new(
-                "100072",
-                "22000",
-                format!("NULL result in a non-nullable column '{}'", spec.name),
-            ));
-        }
-    }
+    check_not_null(target, &columns)?;
     RecordBatch::try_new(schema, columns).map_err(|e| SfError::internal(format!("batch: {e}")))
+}
+
+/// The rows of a table's next version after `change`, from the source
+/// [`Engine::rewrite_as`] describes, and how many rows it matched. `None`
+/// when no row matched: the version stays as it is.
+fn changed(
+    target: &[ColumnSpec],
+    change: &Change,
+    source: &RecordBatch,
+    zone: Tz,
+) -> SfResult<(u64, Option<RecordBatch>)> {
+    let assigned: &[usize] = match change {
+        Change::Delete => &[],
+        Change::Update(assigned) => assigned,
+    };
+    let schema = file_schema(target)?;
+    let flag = target.len();
+    let matched = (source.num_columns() == flag + 1 + assigned.len())
+        .then(|| source.column(flag).as_boolean_opt())
+        .flatten()
+        .ok_or_else(|| SfError::internal("rewrite: the source is not shaped like the table"))?;
+    // A condition that is NULL matches nothing.
+    let matched = if matched.null_count() > 0 {
+        arrow::compute::prep_null_mask_filter(matched)
+    } else {
+        matched.clone()
+    };
+    let rows = u64::try_from(matched.true_count()).unwrap_or(u64::MAX);
+    if rows == 0 {
+        return Ok((0, None));
+    }
+    let arrow_error = |e: arrow::error::ArrowError| SfError::internal(format!("rewrite: {e}"));
+    let mut columns: Vec<ArrayRef> = Vec::with_capacity(flag);
+    for (i, field) in schema.fields().iter().enumerate() {
+        let old = source.column(i);
+        columns.push(if old.data_type() == field.data_type() {
+            Arc::clone(old)
+        } else {
+            arrow::compute::cast(old, field.data_type()).map_err(arrow_error)?
+        });
+    }
+    if matches!(change, Change::Delete) {
+        let kept = arrow::compute::not(&matched).map_err(arrow_error)?;
+        for column in &mut columns {
+            *column = arrow::compute::filter(column, &kept).map_err(arrow_error)?;
+        }
+    }
+    for (n, &i) in assigned.iter().enumerate() {
+        let spec = target
+            .get(i)
+            .ok_or_else(|| SfError::internal("rewrite: no such column"))?;
+        // Only the matched rows' values are converted: the others hold
+        // whatever the source gave them, and keep their old value.
+        let new =
+            arrow::compute::filter(source.column(flag + 1 + n), &matched).map_err(arrow_error)?;
+        let new = stored(spec, schema.field(i).data_type(), &new, zone)?;
+        // A later assignment to the same column wins over an earlier one.
+        let scattered = scatter(&new, &matched).map_err(arrow_error)?;
+        columns[i] = arrow::compute::kernels::zip::zip(&matched, &scattered, &columns[i])
+            .map_err(arrow_error)?;
+    }
+    check_not_null(target, &columns)?;
+    RecordBatch::try_new(schema, columns)
+        .map(|batch| (rows, Some(batch)))
+        .map_err(|e| SfError::internal(format!("batch: {e}")))
+}
+
+/// `values`, one per true bit of `mask`, at the rows of those bits; the
+/// other rows are NULL.
+fn scatter(
+    values: &ArrayRef,
+    mask: &arrow::array::BooleanArray,
+) -> Result<ArrayRef, arrow::error::ArrowError> {
+    let mut next = 0u32;
+    let indices: arrow::array::UInt32Array = mask
+        .values()
+        .iter()
+        .map(|bit| {
+            bit.then(|| {
+                next += 1;
+                next - 1
+            })
+        })
+        .collect();
+    arrow::compute::take(values, &indices, None)
 }
 
 #[cfg(test)]

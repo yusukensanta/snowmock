@@ -759,36 +759,46 @@ impl MetadataStore for SqliteStore {
     }
 
     fn add_partitions(&self, table: (&str, &str, &str), parts: Vec<PartitionMeta>) -> SfResult<()> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction().map_err(|e| sql_err(&e))?;
+        require_table(&tx, table)?;
+        insert_partitions(&tx, table, parts)?;
+        tx.commit().map_err(|e| sql_err(&e))
+    }
+
+    fn replace_partitions(
+        &self,
+        table: (&str, &str, &str),
+        expected: Option<&[String]>,
+        parts: Vec<PartitionMeta>,
+    ) -> SfResult<bool> {
         let (db, sc, name) = table;
         let mut conn = self.conn()?;
         let tx = conn.transaction().map_err(|e| sql_err(&e))?;
-        if !exists(
-            &tx,
-            "SELECT 1 FROM tables WHERE database = ?1 AND schema = ?2 AND name = ?3",
-            &[&db, &sc, &name],
-        )? {
-            return Err(does_not_exist("Table", &format!("{db}.{sc}.{name}")));
+        require_table(&tx, table)?;
+        if let Some(expected) = expected {
+            let current: Vec<String> = tx
+                .prepare(
+                    "SELECT path FROM partitions \
+                     WHERE database = ?1 AND schema = ?2 AND tbl = ?3 ORDER BY id",
+                )
+                .and_then(|mut stmt| {
+                    stmt.query_map(params![db, sc, name], |r| r.get(0))
+                        .and_then(Iterator::collect)
+                })
+                .map_err(|e| sql_err(&e))?;
+            if current != expected {
+                return Ok(false);
+            }
         }
-        for p in parts {
-            let columns =
-                serde_json::to_string(&p.columns).map_err(|e| SfError::internal(e.to_string()))?;
-            tx.execute(
-                "INSERT INTO partitions (database, schema, tbl, path, row_count, bytes, created_on, columns) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                params![
-                    db,
-                    sc,
-                    name,
-                    p.path,
-                    i64::try_from(p.row_count).unwrap_or(i64::MAX),
-                    i64::try_from(p.bytes).unwrap_or(i64::MAX),
-                    p.created_on.as_micros(),
-                    columns
-                ],
-            )
-            .map_err(|e| sql_err(&e))?;
-        }
-        tx.commit().map_err(|e| sql_err(&e))
+        tx.execute(
+            "DELETE FROM partitions WHERE database = ?1 AND schema = ?2 AND tbl = ?3",
+            params![db, sc, name],
+        )
+        .map_err(|e| sql_err(&e))?;
+        insert_partitions(&tx, table, parts)?;
+        tx.commit().map_err(|e| sql_err(&e))?;
+        Ok(true)
     }
 
     fn partitions(&self, table: (&str, &str, &str)) -> SfResult<Vec<PartitionMeta>> {
@@ -820,6 +830,49 @@ impl MetadataStore for SqliteStore {
             })
             .collect()
     }
+}
+
+/// `002003` unless `table` exists.
+fn require_table(tx: &rusqlite::Transaction<'_>, table: (&str, &str, &str)) -> SfResult<()> {
+    let (db, sc, name) = table;
+    if exists(
+        tx,
+        "SELECT 1 FROM tables WHERE database = ?1 AND schema = ?2 AND name = ?3",
+        &[&db, &sc, &name],
+    )? {
+        Ok(())
+    } else {
+        Err(does_not_exist("Table", &format!("{db}.{sc}.{name}")))
+    }
+}
+
+/// Appends `parts` to `table`'s partitions.
+fn insert_partitions(
+    tx: &rusqlite::Transaction<'_>,
+    table: (&str, &str, &str),
+    parts: Vec<PartitionMeta>,
+) -> SfResult<()> {
+    let (db, sc, name) = table;
+    for p in parts {
+        let columns =
+            serde_json::to_string(&p.columns).map_err(|e| SfError::internal(e.to_string()))?;
+        tx.execute(
+            "INSERT INTO partitions (database, schema, tbl, path, row_count, bytes, created_on, columns) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                db,
+                sc,
+                name,
+                p.path,
+                i64::try_from(p.row_count).unwrap_or(i64::MAX),
+                i64::try_from(p.bytes).unwrap_or(i64::MAX),
+                p.created_on.as_micros(),
+                columns
+            ],
+        )
+        .map_err(|e| sql_err(&e))?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
