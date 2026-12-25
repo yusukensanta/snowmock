@@ -7,6 +7,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use snowmock_core::{SfError, SfResult, SfType, Timestamp};
 
+use crate::load::LoadedFile;
 use crate::model::{
     ColumnDef, CreateMode, Created, Database, Schema, Table, already_exists, does_not_exist,
     parse_kind,
@@ -79,6 +80,20 @@ CREATE TABLE IF NOT EXISTS partitions (
     bytes      INTEGER NOT NULL,
     created_on INTEGER NOT NULL,
     columns    TEXT NOT NULL,
+    FOREIGN KEY (database, schema, tbl) REFERENCES tables(database, schema, name)
+        ON DELETE CASCADE ON UPDATE CASCADE
+);
+-- A table's load history: the staged files COPY has loaded into it (id order).
+-- It follows a renamed table and goes with a dropped one, like partitions.
+CREATE TABLE IF NOT EXISTS loads (
+    id        INTEGER PRIMARY KEY,
+    database  TEXT NOT NULL,
+    schema    TEXT NOT NULL,
+    tbl       TEXT NOT NULL,
+    file      TEXT NOT NULL,
+    md5       TEXT NOT NULL,
+    row_count INTEGER NOT NULL,
+    loaded_on INTEGER NOT NULL,
     FOREIGN KEY (database, schema, tbl) REFERENCES tables(database, schema, name)
         ON DELETE CASCADE ON UPDATE CASCADE
 );
@@ -829,6 +844,57 @@ impl MetadataStore for SqliteStore {
                 })
             })
             .collect()
+    }
+
+    fn record_loads(&self, table: (&str, &str, &str), files: Vec<LoadedFile>) -> SfResult<()> {
+        let (db, sc, name) = table;
+        let mut conn = self.conn()?;
+        let tx = conn.transaction().map_err(|e| sql_err(&e))?;
+        if !exists(
+            &tx,
+            "SELECT 1 FROM tables WHERE database = ?1 AND schema = ?2 AND name = ?3",
+            &[&db, &sc, &name],
+        )? {
+            return Err(does_not_exist("Table", &format!("{db}.{sc}.{name}")));
+        }
+        for f in files {
+            tx.execute(
+                "INSERT INTO loads (database, schema, tbl, file, md5, row_count, loaded_on) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    db,
+                    sc,
+                    name,
+                    f.file,
+                    f.md5,
+                    i64::try_from(f.rows).unwrap_or(i64::MAX),
+                    f.loaded_on.as_micros()
+                ],
+            )
+            .map_err(|e| sql_err(&e))?;
+        }
+        tx.commit().map_err(|e| sql_err(&e))
+    }
+
+    fn loads(&self, table: (&str, &str, &str)) -> SfResult<Vec<LoadedFile>> {
+        let (db, sc, name) = table;
+        let conn = self.conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT file, md5, row_count, loaded_on FROM loads \
+                 WHERE database = ?1 AND schema = ?2 AND tbl = ?3 ORDER BY id",
+            )
+            .map_err(|e| sql_err(&e))?;
+        stmt.query_map(params![db, sc, name], |r| {
+            Ok(LoadedFile {
+                file: r.get(0)?,
+                md5: r.get(1)?,
+                rows: u64::try_from(r.get::<_, i64>(2)?).unwrap_or_default(),
+                loaded_on: Timestamp::from_micros(r.get(3)?),
+            })
+        })
+        .and_then(Iterator::collect)
+        .map_err(|e| sql_err(&e))
     }
 }
 

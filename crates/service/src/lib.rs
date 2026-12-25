@@ -10,6 +10,7 @@
 mod catalog_exec;
 mod data_exec;
 mod gate;
+mod stage_exec;
 mod variables;
 
 use std::cell::Cell;
@@ -29,6 +30,8 @@ use snowmock_sql::{
 use gate::{Lane, Turn};
 
 pub use snowmock_exec::ScanStats;
+pub use snowmock_storage::stage::StagedFile;
+pub use stage_exec::{Stored, Upload};
 
 /// The most values that a short statement binds as arrays.
 const SHORT_BINDS: usize = 500;
@@ -204,6 +207,12 @@ pub enum StatementKind {
     UnsetVariable,
     /// `ALTER SESSION`.
     AlterSession,
+    /// `PUT`.
+    Put,
+    /// `LIST`.
+    List,
+    /// `COPY INTO <table>`.
+    CopyInto,
 }
 
 impl StatementKind {
@@ -252,6 +261,9 @@ impl StatementKind {
             Compiled::DescribeTable(_) | Compiled::DescribeObject { .. } => Self::Describe,
             Compiled::EndTransaction { commit: true } => Self::Commit,
             Compiled::EndTransaction { commit: false } => Self::Rollback,
+            Compiled::Put(_) => Self::Put,
+            Compiled::List(_) => Self::List,
+            Compiled::CopyInto(_) => Self::CopyInto,
         }
     }
 }
@@ -280,6 +292,9 @@ pub struct QueryOutcome {
     /// The session's effective `TIMEZONE`, which drivers use to render
     /// `TIMESTAMP_LTZ` values.
     pub time_zone: String,
+    /// For a `PUT`: the upload the driver is to make. The statement has no
+    /// rows of its own; the driver reports what it uploaded.
+    pub upload: Option<Upload>,
 }
 
 /// Whether a statement runs or is only described (see [`Service::describe`]).
@@ -418,6 +433,8 @@ pub struct Service {
     clock: Arc<dyn Clock>,
     catalog: Arc<dyn MetadataStore>,
     engine: snowmock_exec::Engine,
+    /// The files of internal stages, in the same storage as the partitions.
+    stages: snowmock_storage::stage::StageStore,
     sessions: RwLock<HashMap<String, Arc<OpenSession>>>,
     next_session_id: AtomicU64,
     large: Lane,
@@ -451,6 +468,7 @@ impl Service {
         Self {
             clock,
             catalog,
+            stages: storage.stages(),
             engine: snowmock_exec::Engine::new(storage),
             sessions: RwLock::new(HashMap::new()),
             next_session_id: AtomicU64::new(1),
@@ -665,6 +683,7 @@ impl Service {
         // From the statement, not its output: a describe-only request reports
         // the same kind as running the statement would.
         let kind = StatementKind::of(&compiled);
+        let mut upload = None;
         let (columns, rows, scan) = match compiled {
             Compiled::ConstSelect(items) => {
                 let (columns, row) = const_select(s, items, binds, mode).map_err(with_id)?;
@@ -733,11 +752,10 @@ impl Service {
                     large: &self.large,
                     turn: Cell::new(turn),
                 };
-                let out = match mode {
-                    Mode::Execute => exec.run(other),
-                    Mode::Describe => exec.describe(other),
-                }
-                .map_err(with_id)?;
+                let user = &session.user;
+                let (out, asked) =
+                    stage_exec::run(&mut exec, other, user, &self.stages, mode).map_err(with_id)?;
+                upload = asked;
                 (out.columns, out.rows, out.scan)
             }
         };
@@ -752,6 +770,7 @@ impl Service {
             bind_count,
             array_bind_supported,
             time_zone: s.time_zone(),
+            upload,
         })
     }
 }

@@ -194,7 +194,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`COMMIT`](https://docs.snowflake.com/en/sql-reference/sql/commit) | Stored only |
 | [`COPY FILES`](https://docs.snowflake.com/en/sql-reference/sql/copy-files) | Not supported |
 | [`COPY INTO <location>`](https://docs.snowflake.com/en/sql-reference/sql/copy-into-location) | Not supported |
-| [`COPY INTO <table>`](https://docs.snowflake.com/en/sql-reference/sql/copy-into-table) | Not supported |
+| [`COPY INTO <table>`](https://docs.snowflake.com/en/sql-reference/sql/copy-into-table) | Emulated |
 | [`CREATE <object>`](https://docs.snowflake.com/en/sql-reference/sql/create) | Not supported |
 | [`CREATE <object> ... CLONE`](https://docs.snowflake.com/en/sql-reference/sql/create-clone) | Not supported |
 | [`CREATE ACCOUNT`](https://docs.snowflake.com/en/sql-reference/sql/create-account) | Stored only |
@@ -580,9 +580,9 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`GRANT and REVOKE privileges on an artifact`](https://docs.snowflake.com/en/sql-reference/sql/grant-artifact) | Not supported |
 | [`INSERT`](https://docs.snowflake.com/en/sql-reference/sql/insert) | Emulated |
 | [`INSERT (multi-table)`](https://docs.snowflake.com/en/sql-reference/sql/insert-multi-table) | Not supported |
-| [`LIST`](https://docs.snowflake.com/en/sql-reference/sql/list) | Not supported |
+| [`LIST`](https://docs.snowflake.com/en/sql-reference/sql/list) | Emulated |
 | [`MERGE`](https://docs.snowflake.com/en/sql-reference/sql/merge) | Not supported |
-| [`PUT`](https://docs.snowflake.com/en/sql-reference/sql/put) | Not supported |
+| [`PUT`](https://docs.snowflake.com/en/sql-reference/sql/put) | Emulated |
 | [`REMOVE`](https://docs.snowflake.com/en/sql-reference/sql/remove) | Not supported |
 | [`REVOKE <privilege> ... FROM SHARE`](https://docs.snowflake.com/en/sql-reference/sql/revoke-privilege-share) | Not supported |
 | [`REVOKE <privileges> ... FROM APPLICATION`](https://docs.snowflake.com/en/sql-reference/sql/revoke-privilege-application) | Not supported |

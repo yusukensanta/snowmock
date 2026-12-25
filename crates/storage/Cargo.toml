@@ -16,6 +16,8 @@ object_store.workspace = true
 bytes = "1"
 tokio.workspace = true
 uuid.workspace = true
+md-5 = "0.11.0"
+futures = "0.3.34"
 
 [lints]
 workspace = true

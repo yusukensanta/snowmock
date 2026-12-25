@@ -1,0 +1,197 @@
+"""PUT, LIST and COPY INTO <table> with the unmodified connector.
+
+The connector does the uploading itself: the answer to a PUT tells it where
+to send the files, and it gzips and sends them. So these tests cover the
+whole path: the wire format of the PUT answer, the upload endpoint, and the
+load of what arrived.
+"""
+
+import gzip
+import hashlib
+from email.utils import parsedate_to_datetime
+
+import pytest
+from snowflake.connector.errors import ProgrammingError
+
+
+@pytest.fixture
+def cur(conn, request):
+    """A cursor in a database of its own, with the table T and the stage S."""
+    db = f"stage_{request.node.name}".replace("[", "_").replace("]", "")
+    c = conn.cursor()
+    c.execute(f"create or replace database {db}")
+    c.execute("create table t (id number, name varchar, born date)")
+    c.execute("create stage s")
+    yield c
+    c.execute(f"drop database {db}")
+
+
+def put(cur, path, location="@s", options=""):
+    cur.execute(f"PUT file://{path} {location} {options}")
+    names = [d[0] for d in cur.description]
+    return [dict(zip(names, row)) for row in cur.fetchall()]
+
+
+def test_put_list_copy_csv(cur, tmp_path):
+    src = tmp_path / "people.csv"
+    src.write_text("1,Ada,1815-12-10\n2,Grace,1906-12-09\n3,,\n")
+
+    (uploaded,) = put(cur, src)
+    assert uploaded["source"] == "people.csv"
+    assert uploaded["target"] == "people.csv.gz"
+    assert uploaded["status"] == "UPLOADED"
+    assert uploaded["source_size"] == src.stat().st_size
+
+    cur.execute("LIST @s")
+    assert [d[0] for d in cur.description] == ["name", "size", "md5", "last_modified"]
+    ((name, size, md5, modified),) = cur.fetchall()
+    assert name == "s/people.csv.gz"
+    assert size == uploaded["target_size"]
+    assert len(md5) == 32
+    assert parsedate_to_datetime(modified).tzname() == "UTC"
+
+    cur.execute("COPY INTO t FROM @s")
+    assert [d[0] for d in cur.description] == [
+        "file",
+        "status",
+        "rows_parsed",
+        "rows_loaded",
+        "error_limit",
+        "errors_seen",
+        "first_error",
+        "first_error_line",
+        "first_error_character",
+        "first_error_column_name",
+    ]
+    assert cur.fetchall() == [("s/people.csv.gz", "LOADED", 3, 3, 1, 0, None, None, None, None)]
+
+    cur.execute("select id, name, born from t order by id")
+    rows = cur.fetchall()
+    assert [(r[0], r[1], str(r[2]) if r[2] else None) for r in rows] == [
+        (1, "Ada", "1815-12-10"),
+        (2, "Grace", "1906-12-09"),
+        (3, None, None),
+    ]
+
+    # The same file is not loaded twice.
+    cur.execute("COPY INTO t FROM @s")
+    assert cur.fetchall() == [("Copy executed with 0 files processed.",)]
+    cur.execute("select count(*) from t")
+    assert cur.fetchone() == (3,)
+
+
+def test_put_stores_the_bytes_the_connector_sends(cur, tmp_path):
+    """What LIST reports is the gzip file the connector made."""
+    src = tmp_path / "a.csv"
+    src.write_text("1,x,2020-01-01\n")
+    put(cur, src, options="AUTO_COMPRESS = FALSE")
+    cur.execute("LIST @s")
+    ((name, size, md5, _),) = cur.fetchall()
+    assert (name, size) == ("s/a.csv", src.stat().st_size)
+    assert md5 == hashlib.md5(src.read_bytes()).hexdigest()
+
+    # A file that is already gzip is uploaded as it is.
+    packed = tmp_path / "b.csv.gz"
+    packed.write_bytes(gzip.compress(b"2,y,2021-02-02\n"))
+    (uploaded,) = put(cur, packed)
+    assert uploaded["target"] == "b.csv.gz"
+    assert uploaded["source_compression"].upper() == "GZIP"
+    cur.execute("LIST @s PATTERN = '.*[.]gz'")
+    ((name, size, md5, _),) = cur.fetchall()
+    assert (name, size) == ("s/b.csv.gz", packed.stat().st_size)
+    assert md5 == hashlib.md5(packed.read_bytes()).hexdigest()
+
+    cur.execute("COPY INTO t FROM @s")
+    assert sorted(r[0] for r in cur.fetchall()) == ["s/a.csv", "s/b.csv.gz"]
+    cur.execute("select id, name from t order by id")
+    assert cur.fetchall() == [(1, "x"), (2, "y")]
+
+
+def test_put_a_file_that_is_already_staged(cur, tmp_path):
+    src = tmp_path / "a.csv"
+    src.write_text("1,first,2020-01-01\n")
+    assert put(cur, src)[0]["status"] == "UPLOADED"
+
+    # Without OVERWRITE the staged file stays, whatever the local one holds now.
+    src.write_text("2,second,2020-01-02\n")
+    assert put(cur, src)[0]["status"] == "SKIPPED"
+    cur.execute("COPY INTO t FROM @s")
+    cur.execute("select name from t")
+    assert cur.fetchall() == [("first",)]
+
+    assert put(cur, src, options="OVERWRITE = TRUE")[0]["status"] == "UPLOADED"
+    cur.execute("COPY INTO t FROM @s")
+    cur.execute("select name from t order by id")
+    assert cur.fetchall() == [("first",), ("second",)]
+
+
+def test_put_several_files_into_a_path(cur, tmp_path):
+    for i in range(3):
+        (tmp_path / f"part_{i}.csv").write_text(f"{i},n{i},2020-01-0{i + 1}\n")
+    (tmp_path / "other.txt").write_text("not this one\n")
+
+    uploaded = put(cur, tmp_path / "part_*.csv", "@s/in/2026")
+    assert sorted(u["target"] for u in uploaded) == [f"part_{i}.csv.gz" for i in range(3)]
+
+    cur.execute("LIST @s/in/")
+    assert [r[0] for r in cur.fetchall()] == [f"s/in/2026/part_{i}.csv.gz" for i in range(3)]
+
+    cur.execute("COPY INTO t FROM @s/in/2026/ FILES = ('part_1.csv.gz')")
+    assert [r[0] for r in cur.fetchall()] == ["s/in/2026/part_1.csv.gz"]
+    cur.execute("COPY INTO t FROM @s PATTERN = '.*part_[02][.]csv[.]gz'")
+    assert len(cur.fetchall()) == 2
+    cur.execute("select id from t order by id")
+    assert cur.fetchall() == [(0,), (1,), (2,)]
+
+
+def test_user_and_table_stages(cur, tmp_path):
+    src = tmp_path / "mine.csv"
+    src.write_text("5,me,2020-05-05\n")
+    put(cur, src, "@%t")
+    cur.execute("LIST @%t")
+    assert [r[0] for r in cur.fetchall()] == ["mine.csv.gz"]
+    cur.execute("COPY INTO t FROM @%t")
+    assert cur.fetchall()[0][:2] == ("mine.csv.gz", "LOADED")
+
+    put(cur, src, f"@~/{cur.connection.session_id}", "OVERWRITE = TRUE")
+    cur.execute(f"LIST @~/{cur.connection.session_id}/")
+    assert [r[0] for r in cur.fetchall()] == [f"{cur.connection.session_id}/mine.csv.gz"]
+
+
+def test_copy_with_a_file_format(cur, tmp_path):
+    src = tmp_path / "quoted.csv"
+    src.write_text('id;name;born\n1;"Lovelace; Ada";1815-12-10\n2;NULL;NULL\n')
+    put(cur, src)
+    cur.execute(
+        "COPY INTO t FROM @s FILE_FORMAT = (TYPE = CSV FIELD_DELIMITER = ';' SKIP_HEADER = 1 "
+        "FIELD_OPTIONALLY_ENCLOSED_BY = '\"' NULL_IF = ('NULL'))"
+    )
+    assert cur.fetchall()[0][1:4] == ("LOADED", 2, 2)
+    cur.execute("select id, name, born from t order by id")
+    rows = cur.fetchall()
+    assert (rows[0][0], rows[0][1]) == (1, "Lovelace; Ada")
+    assert rows[1] == (2, None, None)
+
+
+def test_a_bad_record_loads_nothing(cur, tmp_path):
+    (tmp_path / "good.csv").write_text("1,a,2020-01-01\n")
+    (tmp_path / "bad.csv").write_text("2,b,2020-01-02\n3,c\n")
+    put(cur, tmp_path / "*.csv")
+    with pytest.raises(ProgrammingError) as failed:
+        cur.execute("COPY INTO t FROM @s")
+    assert failed.value.errno == 100080
+    assert failed.value.sqlstate == "22000"
+    assert "File 's/bad.csv.gz', line 2" in failed.value.msg
+    cur.execute("select count(*) from t")
+    assert cur.fetchone() == (0,)
+
+
+def test_errors(cur, tmp_path):
+    src = tmp_path / "a.csv"
+    src.write_text("1,a,2020-01-01\n")
+    with pytest.raises(ProgrammingError) as failed:
+        cur.execute(f"PUT file://{src} @no_such_stage")
+    assert failed.value.errno == 2003
+    with pytest.raises(ProgrammingError) as failed:
+        cur.execute("COPY INTO t FROM @s FILE_FORMAT = (TYPE = JSON)")
+    assert "SNOWMOCK-0001" in str(failed.value) or failed.value.errno == 13

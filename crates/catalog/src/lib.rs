@@ -6,6 +6,7 @@
 //!
 //! Tables are metadata only until the storage layer lands in M2.
 
+pub mod load;
 pub mod memory;
 pub mod model;
 pub mod object;
@@ -17,6 +18,7 @@ pub mod sqlite;
 pub mod store;
 pub mod typed;
 
+pub use load::LoadedFile;
 pub use memory::MemoryStore;
 pub use model::{
     ColumnDef, CreateMode, Created, Database, Schema, Table, TableKind, already_exists,
@@ -91,6 +93,7 @@ mod conformance {
         objects(store);
         object_cascade(store);
         partitions(store);
+        loads(store);
     }
 
     fn databases(store: &dyn MetadataStore) {
@@ -368,6 +371,72 @@ mod conformance {
             store.partitions(("PDB", "S", "T2")).unwrap(),
             Vec::new(),
             "gone with the schema"
+        );
+    }
+
+    fn loaded(file: &str, md5: &str) -> crate::LoadedFile {
+        crate::LoadedFile {
+            file: file.into(),
+            md5: md5.into(),
+            rows: 2,
+            loaded_on: Timestamp::from_micros(7),
+        }
+    }
+
+    fn loads(store: &dyn MetadataStore) {
+        store.create_database(db("LDB"), CreateMode::Fail).unwrap();
+        store
+            .create_schema(schema("LDB", "S"), CreateMode::Fail)
+            .unwrap();
+        store
+            .create_table(table("LDB", "S", "T"), CreateMode::Fail)
+            .unwrap();
+        let key = ("LDB", "S", "T");
+        assert_eq!(store.loads(key).unwrap(), Vec::new());
+        store
+            .record_loads(key, vec![loaded("s/a.csv", "m1"), loaded("s/b.csv", "m2")])
+            .unwrap();
+        // The same file with other content is another load.
+        store
+            .record_loads(key, vec![loaded("s/a.csv", "m3")])
+            .unwrap();
+        assert_eq!(
+            store.loads(key).unwrap(),
+            [
+                loaded("s/a.csv", "m1"),
+                loaded("s/b.csv", "m2"),
+                loaded("s/a.csv", "m3")
+            ]
+        );
+        assert_eq!(
+            store
+                .record_loads(("LDB", "S", "NOPE"), vec![loaded("x", "m")])
+                .unwrap_err()
+                .code,
+            "002003"
+        );
+
+        // Rename carries the history; replace and drop remove it.
+        let mut renamed = store.table("LDB", "S", "T").unwrap().unwrap();
+        renamed.name = "T2".into();
+        store.update_table(key, renamed).unwrap();
+        assert_eq!(store.loads(key).unwrap(), Vec::new());
+        assert_eq!(store.loads(("LDB", "S", "T2")).unwrap().len(), 3);
+        store
+            .create_table(table("LDB", "S", "T2"), CreateMode::Replace)
+            .unwrap();
+        assert_eq!(store.loads(("LDB", "S", "T2")).unwrap(), Vec::new());
+        store
+            .record_loads(("LDB", "S", "T2"), vec![loaded("s/c.csv", "m")])
+            .unwrap();
+        store.drop_table("LDB", "S", "T2").unwrap();
+        store
+            .create_table(table("LDB", "S", "T2"), CreateMode::Fail)
+            .unwrap();
+        assert_eq!(
+            store.loads(("LDB", "S", "T2")).unwrap(),
+            Vec::new(),
+            "gone with the table"
         );
     }
 

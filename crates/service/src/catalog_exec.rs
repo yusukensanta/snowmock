@@ -220,6 +220,9 @@ impl CatalogExec<'_> {
             | Compiled::AlterSession(_) => Err(SfError::internal(
                 "session variable statement sent to catalog",
             )),
+            Compiled::Put(_) | Compiled::List(_) | Compiled::CopyInto(_) => {
+                Err(SfError::internal("stage statement sent to catalog"))
+            }
             Compiled::CreateDatabase {
                 name,
                 mode,
@@ -519,7 +522,7 @@ impl CatalogExec<'_> {
     }
 
     /// The key an object name refers to, resolved by the type's scope.
-    fn object_key(
+    pub(crate) fn object_key(
         &self,
         ty: &ObjectType,
         name: &ObjName,
