@@ -932,6 +932,7 @@ mod tests {
             vec![],
             PartitionStore::in_memory(),
             Arc::default(),
+            false,
         );
         let ctx = crate::tests::empty_context();
         ctx.register_table("\"T\"", Arc::new(table)).unwrap();

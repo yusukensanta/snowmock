@@ -1,0 +1,101 @@
+> CREATE OR REPLACE TABLE ~m5 (id INT, v VARCHAR)
+ok
+
+> CREATE OR REPLACE TABLE ~m5_src (id INT, v VARCHAR)
+ok
+
+> INSERT INTO ~m5 VALUES (1, 'a'), (2, 'b')
+[{"#rows inserted":2}]
+
+> INSERT INTO ~m5_src VALUES (1, 'X'), (1, 'Y'), (3, 'P'), (3, 'Q')
+[{"#rows inserted":4}]
+
+> MERGE INTO ~m5 USING ~m5_src s ON m5.id = s.id WHEN MATCHED THEN UPDATE SET v = s.v
+ERR 100090 42P18 Duplicate row detected during DML action
+Row Values: [1, "a"]
+
+> MERGE INTO ~m5 USING ~m5_src s ON m5.id = s.id WHEN MATCHED THEN UPDATE SET v = 'same'
+ERR 100090 42P18 Duplicate row detected during DML action
+Row Values: [1, "a"]
+
+> MERGE INTO ~m5 USING ~m5_src s ON m5.id = s.id WHEN MATCHED AND s.v = 'X' THEN UPDATE SET v = s.v
+[{"#rows updated":1}]
+
+> SELECT * FROM ~m5 ORDER BY id
+[{"ID":1,"V":"X"},{"ID":2,"V":"b"}]
+
+> MERGE INTO ~m5 USING ~m5_src s ON m5.id = s.id WHEN MATCHED AND s.v = 'X' THEN UPDATE SET v = 'upd' WHEN MATCHED AND s.v = 'Y' THEN DELETE
+ERR 100090 42P18 Duplicate row detected during DML action
+Row Values: [1, "X"]
+
+> SELECT * FROM ~m5 ORDER BY id
+[{"ID":1,"V":"X"},{"ID":2,"V":"b"}]
+
+> MERGE INTO ~m5 USING ~m5_src s ON m5.id = s.id WHEN MATCHED THEN DELETE
+[{"#rows deleted":1}]
+
+> SELECT * FROM ~m5 ORDER BY id
+[{"ID":2,"V":"b"}]
+
+> INSERT INTO ~m5 VALUES (1, 'a')
+[{"#rows inserted":1}]
+
+> MERGE INTO ~m5 USING ~m5_src s ON m5.id = s.id WHEN NOT MATCHED THEN INSERT (id, v) VALUES (s.id, s.v)
+[{"#rows inserted":2}]
+
+> SELECT * FROM ~m5 ORDER BY id, v
+[{"ID":1,"V":"a"},{"ID":2,"V":"b"},{"ID":3,"V":"P"},{"ID":3,"V":"Q"}]
+
+> MERGE INTO ~m5 USING (SELECT DISTINCT id FROM ~m5_src) s ON m5.id = s.id WHEN MATCHED THEN UPDATE SET v = 'dup target'
+[{"#rows updated":3}]
+
+> SELECT * FROM ~m5 ORDER BY id, v
+[{"ID":1,"V":"dup target"},{"ID":2,"V":"b"},{"ID":3,"V":"dup target"},{"ID":3,"V":"dup target"}]
+
+> CREATE OR REPLACE TABLE ~m6 (id INT, v VARCHAR)
+ok
+
+> CREATE OR REPLACE TABLE ~m6_src (id INT, v VARCHAR)
+ok
+
+> INSERT INTO ~m6 VALUES (1, 'a'), (2, 'b'), (3, 'c')
+[{"#rows inserted":3}]
+
+> INSERT INTO ~m6_src VALUES (1, 'X'), (1, 'Y'), (2, 'Z'), (2, 'Z'), (4, 'P'), (4, 'Q')
+[{"#rows inserted":6}]
+
+> ALTER SESSION SET ERROR_ON_NONDETERMINISTIC_MERGE = FALSE
+[{"status":"Statement executed successfully."}]
+
+> MERGE INTO ~m6 USING ~m6_src s ON m6.id = s.id WHEN MATCHED THEN UPDATE SET v = 'k'
+[{"#rows updated":2}]
+
+> SELECT * FROM ~m6 ORDER BY id
+[{"ID":1,"V":"k"},{"ID":2,"V":"k"},{"ID":3,"V":"c"}]
+
+> MERGE INTO ~m6 USING ~m6_src s ON m6.id = s.id WHEN MATCHED AND s.id = 2 THEN UPDATE SET v = s.v
+[{"#rows updated":1}]
+
+> SELECT * FROM ~m6 ORDER BY id
+[{"ID":1,"V":"k"},{"ID":2,"V":"Z"},{"ID":3,"V":"c"}]
+
+> MERGE INTO ~m6 USING ~m6_src s ON m6.id = s.id WHEN MATCHED AND s.id = 1 THEN UPDATE SET v = s.v
+[{"#rows updated":1}]
+
+> SELECT * FROM ~m6 ORDER BY id
+[{"ID":1,"V":"X"},{"ID":2,"V":"Z"},{"ID":3,"V":"c"}]
+
+> MERGE INTO ~m6 USING ~m6_src s ON m6.id = s.id WHEN MATCHED AND s.v = 'X' THEN DELETE WHEN MATCHED AND s.v = 'Y' THEN UPDATE SET v = 'kept'
+[{"#rows deleted":1,"#rows updated":0}]
+
+> SELECT * FROM ~m6 ORDER BY id
+[{"ID":2,"V":"Z"},{"ID":3,"V":"c"}]
+
+> MERGE INTO ~m6 USING ~m6_src s ON m6.id = s.id WHEN MATCHED THEN DELETE WHEN NOT MATCHED THEN INSERT (id, v) VALUES (s.id, s.v)
+[{"#rows deleted":1,"#rows inserted":4}]
+
+> SELECT * FROM ~m6 ORDER BY id, v
+[{"ID":1,"V":"X"},{"ID":1,"V":"Y"},{"ID":3,"V":"c"},{"ID":4,"V":"P"},{"ID":4,"V":"Q"}]
+
+> ALTER SESSION UNSET ERROR_ON_NONDETERMINISTIC_MERGE
+[{"status":"Statement executed successfully."}]

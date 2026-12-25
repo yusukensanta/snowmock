@@ -261,19 +261,19 @@ mod tests {
         (
             "select d x from t union all select ts from t where id = 2",
             &[
-                Some("2024-01-01T00:00:00"),
-                Some("2024-01-02T00:00:00"),
+                Some("2024-01-01 00:00:00.000"),
+                Some("2024-01-02 00:00:00.000"),
                 None,
-                Some("2024-01-02T12:00:00"),
+                Some("2024-01-02 12:00:00.000"),
             ],
         ),
         (
             "select ts x from t intersect select d from t where id < 3",
-            &[Some("2024-01-02T00:00:00")],
+            &[Some("2024-01-02 00:00:00.000")],
         ),
         (
             "select ts x from t except select d from t",
-            &[Some("2024-01-02T12:00:00")],
+            &[Some("2024-01-02 12:00:00.000")],
         ),
     ];
 

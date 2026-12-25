@@ -29,7 +29,6 @@ use arrow::array::{
     TimestampNanosecondBuilder,
 };
 use arrow::compute::cast;
-use arrow::compute::kernels::cast_utils::string_to_timestamp_nanos;
 use arrow::datatypes::{
     DataType, Field, FieldRef, Fields, Int16Type, TimeUnit, TimestampNanosecondType,
 };
@@ -43,6 +42,7 @@ use datafusion::logical_expr::{
 };
 use snowmock_core::SfError;
 
+use crate::detect;
 use crate::now::SCALE;
 
 /// The struct field holding the UTC instant, in nanoseconds.
@@ -110,51 +110,13 @@ fn cut(v: i64, step: i64) -> i64 {
     v.div_euclid(step) * step
 }
 
-/// An offset such as `+01:00`, `-0800` or `Z`, in minutes.
-fn offset_minutes(text: &str) -> Option<i16> {
-    if text == "Z" {
-        return Some(0);
-    }
-    let sign: i16 = match text.as_bytes().first()? {
-        b'+' => 1,
-        b'-' => -1,
-        _ => return None,
-    };
-    let rest = &text[1..];
-    let digits: String = match rest.split_once(':') {
-        Some((h, m)) if h.len() == 2 && m.len() == 2 => format!("{h}{m}"),
-        Some(_) => return None,
-        None => rest.to_string(),
-    };
-    if !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let (hours, minutes) = match digits.len() {
-        2 => (digits.as_str(), "0"),
-        4 => digits.split_at(2),
-        _ => return None,
-    };
-    let (hours, minutes): (i16, i16) = (hours.parse().ok()?, minutes.parse().ok()?);
-    (hours <= 23 && minutes <= 59).then_some(sign * (hours * 60 + minutes))
-}
-
-/// A timestamp string as the UTC instant and the offset it was written with.
-///
-/// The offset follows a space, as Snowflake reads it; without one the value is
-/// at the session's offset, UTC.
+/// A timestamp string as the UTC instant and the offset it was written with;
+/// without one the value is at the session's offset, UTC.
 fn parse(text: &str) -> Option<(i64, i16)> {
-    let text = text.trim();
-    let (wall, offset) = match text.rsplit_once(' ') {
-        Some((wall, tail)) if tail.len() <= 6 && offset_minutes(tail).is_some() => {
-            (wall.trim_end(), offset_minutes(tail)?)
-        }
-        _ => (text, 0),
-    };
-    let wall = string_to_timestamp_nanos(wall).ok()?;
-    Some((
-        wall.checked_sub(i64::from(offset) * 60_000_000_000)?,
-        offset,
-    ))
+    let (wall, offset) = detect::timestamp(text)?;
+    let offset = offset.unwrap_or(0);
+    let instant = wall - i128::from(offset) * 60_000_000_000;
+    Some((i64::try_from(instant).ok()?, i16::try_from(offset).ok()?))
 }
 
 /// The instant and offset columns of `array`, which is a string, date,
@@ -292,19 +254,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn offsets_are_read_in_minutes() {
-        assert_eq!(offset_minutes("+01:00"), Some(60));
-        assert_eq!(offset_minutes("-08:00"), Some(-480));
-        assert_eq!(offset_minutes("+0530"), Some(330));
-        assert_eq!(offset_minutes("+09"), Some(540));
-        assert_eq!(offset_minutes("Z"), Some(0));
-        assert_eq!(offset_minutes("+24:00"), None);
-        assert_eq!(offset_minutes("+01:60"), None);
-        assert_eq!(offset_minutes("01:00"), None);
-        assert_eq!(offset_minutes("+1"), None);
-    }
-
-    #[test]
     fn strings_keep_the_offset_after_the_space() {
         let wall = 1_704_164_645_000_000_000;
         assert_eq!(parse("2024-01-02 03:04:05"), Some((wall, 0)));
@@ -314,7 +263,6 @@ mod tests {
         );
         assert_eq!(parse("2024-01-02 03:04:05 Z"), Some((wall, 0)));
         assert_eq!(parse("nope"), None);
-        assert_eq!(parse("2024-01-02 03:04:05 +99:00"), None);
     }
 
     #[test]

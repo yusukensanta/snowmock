@@ -297,6 +297,7 @@ fn scalar(value: Json, target: &str) -> SfResult<Option<String>> {
     Ok(Some(match (target, value) {
         (_, Json::Null) => return Ok(None),
         ("VARCHAR", Json::String(s)) => s,
+        ("VARCHAR", Json::Number(Number::Double(v))) => crate::as_text::float(v),
         ("VARCHAR", v) => v.compact(),
         (_, Json::String(s)) => s,
         ("FIXED" | "REAL", Json::Number(Number::Double(v))) => plain(v),
@@ -437,16 +438,13 @@ fn parse_column(array: &ArrayRef, mode: Duplicates) -> SfResult<ArrayRef> {
     let text = text.as_string::<i32>();
     let mut out = StringBuilder::new();
     for i in 0..text.len() {
-        // Only JSON's own white space counts.
-        if text.is_null(i)
-            || text
-                .value(i)
-                .trim_matches([' ', '\t', '\n', '\r'])
-                .is_empty()
-        {
+        if text.is_null(i) {
             out.append_null();
-        } else {
-            out.append_value(json::parse(text.value(i), mode)?.stored());
+            continue;
+        }
+        match json::parse(text.value(i), mode)? {
+            Json::Undefined => out.append_null(),
+            value => out.append_value(value.stored()),
         }
     }
     Ok(Kind::Variant.column(out.finish()))

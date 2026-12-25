@@ -123,7 +123,7 @@ Done when the Node.js suite passes and 50% of commands are at L1 or higher. Both
 - ✅ `INSERT OVERWRITE`
 - ✅ Sequences and `AUTOINCREMENT` / `IDENTITY` columns ([sequences](internals/sequences.md))
 - 🟡 Views, `CREATE TABLE … AS` and `LIKE`: at most their definition is stored
-- 🟡 `PUT`, `GET`, `LIST`, `REMOVE` and `COPY INTO <table>` for CSV and Parquet files in internal stages, with `write_pandas` ([stages](internals/stages.md)); `COPY INTO <location>` and JSON are missing
+- 🟡 `PUT`, `GET`, `LIST`, `REMOVE` and `COPY INTO <table>` for CSV, JSON and Parquet files in internal stages, with `write_pandas` ([stages](internals/stages.md)); `COPY INTO <location>` and queries over staged files are missing
 - ⬜ Answers from metadata alone, `EXPLAIN`, `GET_QUERY_OPERATOR_STATS`
 
 Done when a query profile shows pruned partitions.
@@ -146,8 +146,8 @@ Done when 60% of the core conformance cases pass.
 ### M4 Versions and transactions (#23) 🟡
 
 - ✅ `UPDATE`, `DELETE` and `TRUNCATE TABLE` over one table: a statement writes the whole table as a new version
-- ✅ `MERGE` with `UPDATE`, `DELETE` and `INSERT` clauses ([merge](internals/merge.md)); `ALL BY NAME` is missing
-- ✅ `UPDATE … FROM` and `DELETE … USING` with one source (#420 for several)
+- ✅ `MERGE` with `UPDATE`, `DELETE` and `INSERT` clauses and `ALL BY NAME` ([merge](internals/merge.md))
+- ✅ `UPDATE … FROM` and `DELETE … USING`, with several sources and joins
 - ⬜ Replacing only the partitions that hold changed rows
 - ⬜ Time Travel, retention, `UNDROP TABLE`, `CLONE`
 - ⬜ Reading streams

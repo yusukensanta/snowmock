@@ -26,7 +26,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use arrow::array::{
-    ArrayRef, BooleanArray, RecordBatch, RecordBatchOptions, StringArray, UInt64Array,
+    ArrayRef, BooleanArray, Int64Array, RecordBatch, RecordBatchOptions, StringArray, UInt64Array,
     new_null_array,
 };
 use arrow::compute::{CastOptions, cast_with_options};
@@ -86,6 +86,9 @@ pub(crate) struct SnowTable {
     partitions: Vec<PartitionMeta>,
     storage: PartitionStore,
     counter: Arc<ScanCounter>,
+    /// Whether the last column is the number of the row in this version
+    /// (`snowmock_sql::ROW_NUMBER`), which no partition holds.
+    numbered: bool,
 }
 
 impl SnowTable {
@@ -96,6 +99,7 @@ impl SnowTable {
         partitions: Vec<PartitionMeta>,
         storage: PartitionStore,
         counter: Arc<ScanCounter>,
+        numbered: bool,
     ) -> Self {
         Self {
             schema,
@@ -104,6 +108,7 @@ impl SnowTable {
             partitions,
             storage,
             counter,
+            numbered,
         }
     }
 
@@ -138,12 +143,13 @@ impl SnowTable {
 
     /// A batch read from a partition, with the table columns `wanted` (indices,
     /// in `schema`'s order): the file's own where it has them, the fill value
-    /// where not.
+    /// where not. `first` is the number of the batch's first row.
     fn arrange(
         &self,
         batch: &RecordBatch,
         wanted: &[usize],
         schema: &SchemaRef,
+        first: i64,
     ) -> DfResult<RecordBatch> {
         let file = batch.schema();
         let file_ids: Vec<Option<u32>> = file
@@ -161,6 +167,14 @@ impl SnowTable {
             .iter()
             .map(|&w| {
                 let field = self.schema.field(w);
+                if self.numbered && w + 1 == self.columns.len() {
+                    let numbers: Int64Array = (first..).take(rows).map(Some).collect();
+                    return Ok(cast_with_options(
+                        &numbers,
+                        field.data_type(),
+                        &CastOptions::default(),
+                    )?);
+                }
                 let (id, name) = &self.columns[w];
                 let missing = &self.fills[w];
                 let found = if by_id {
@@ -260,7 +274,14 @@ impl TableProvider for SnowTable {
         let schema = Arc::new(self.schema.project(&wanted)?);
         let mut batches = Vec::new();
         let mut scanned = 0u64;
-        for (partition, _) in self.partitions.iter().zip(&keep).filter(|(_, k)| **k) {
+        // The number of the next partition's first row, also after one that is skipped.
+        let mut next = 0i64;
+        for (partition, keep) in self.partitions.iter().zip(&keep) {
+            let mut row = next;
+            next = next.saturating_add_unsigned(partition.row_count);
+            if !keep {
+                continue;
+            }
             scanned += 1;
             let read = self
                 .storage
@@ -268,7 +289,8 @@ impl TableProvider for SnowTable {
                 .await
                 .map_err(|e| DataFusionError::External(Box::new(e)))?;
             for b in read {
-                batches.push(self.arrange(&b, &wanted, &schema)?);
+                batches.push(self.arrange(&b, &wanted, &schema, row)?);
+                row = row.saturating_add_unsigned(u64::try_from(b.num_rows()).unwrap_or(0));
             }
         }
         let total = u64::try_from(self.partitions.len()).unwrap_or(u64::MAX);
