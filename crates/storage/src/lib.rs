@@ -213,11 +213,15 @@ impl PartitionStore {
 }
 
 /// Min, max and null count of one column, for any Arrow type that can be
-/// ordered. Types that cannot be compared get no min/max.
+/// ordered. Types that cannot be compared get no min/max, and neither does a
+/// struct: a `VARIANT`, `OBJECT` or `ARRAY` is one (ADR 0012), and the order
+/// of its text is not the order of its values.
 fn column_stats(name: &str, col: &ArrayRef) -> ColumnStats {
     let null_count = u64::try_from(col.null_count()).unwrap_or(u64::MAX);
+    let ordered = !matches!(col.data_type(), arrow::datatypes::DataType::Struct(_));
     let extremes = arrow::array::make_comparator(col, col, SortOptions::default())
         .ok()
+        .filter(|_| ordered)
         .and_then(|cmp| {
             let mut non_null = (0..col.len()).filter(|&i| col.is_valid(i));
             let first = non_null.next()?;
@@ -273,6 +277,32 @@ mod tests {
             ],
         )
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_struct_column_has_a_null_count_and_no_min_or_max() {
+        use arrow::array::StructArray;
+        use arrow::datatypes::Fields;
+
+        let fields = Fields::from(vec![Field::new("variant", DataType::Utf8, true)]);
+        let texts = StringArray::from(vec![Some("2"), None, Some("10")]);
+        let nulls = texts.nulls().cloned();
+        let column = StructArray::new(fields.clone(), vec![Arc::new(texts) as ArrayRef], nulls);
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "v",
+            DataType::Struct(fields),
+            true,
+        )]));
+        let batch = RecordBatch::try_new(schema, vec![Arc::new(column)]).unwrap();
+        let store = PartitionStore::in_memory();
+        let parts = store.write(&batch).await.unwrap();
+        let stats = &parts[0].columns[0];
+        assert_eq!(
+            (stats.min.as_deref(), stats.max.as_deref(), stats.null_count),
+            (None, None, 1)
+        );
+        let read = store.read(&parts[0].path).await.unwrap();
+        assert_eq!(read[0].column(0).null_count(), 1);
     }
 
     #[tokio::test]
