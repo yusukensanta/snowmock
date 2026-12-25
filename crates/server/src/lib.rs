@@ -47,7 +47,9 @@ pub fn router(service: Arc<Service>) -> Router {
     let storage = Router::new()
         .route(
             &format!("{}/{{*key}}", wire::STORAGE_PATH),
-            axum::routing::put(storage::put).head(storage::head),
+            axum::routing::put(storage::put)
+                .head(storage::head)
+                .get(storage::get),
         )
         .layer(DefaultBodyLimit::disable())
         .with_state(state.clone());

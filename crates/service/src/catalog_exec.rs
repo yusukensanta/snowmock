@@ -220,9 +220,11 @@ impl CatalogExec<'_> {
             | Compiled::AlterSession(_) => Err(SfError::internal(
                 "session variable statement sent to catalog",
             )),
-            Compiled::Put(_) | Compiled::List(_) | Compiled::CopyInto(_) => {
-                Err(SfError::internal("stage statement sent to catalog"))
-            }
+            Compiled::Put(_)
+            | Compiled::Get(_)
+            | Compiled::List(_)
+            | Compiled::Remove(_)
+            | Compiled::CopyInto(_) => Err(SfError::internal("stage statement sent to catalog")),
             Compiled::CreateDatabase {
                 name,
                 mode,

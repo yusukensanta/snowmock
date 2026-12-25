@@ -413,8 +413,12 @@ pub enum Compiled {
     AlterSession(SessionChange),
     /// `PUT file://<path> <location>`: the driver uploads the files.
     Put(stage::Put),
+    /// `GET <location> file://<path>`: the driver downloads the files.
+    Get(stage::Get),
     /// `LIST <location>`: the files in a stage.
     List(stage::List),
+    /// `REMOVE <location>`: deletes staged files.
+    Remove(stage::Remove),
     /// `COPY INTO <table> FROM <location>`: loads staged files.
     CopyInto(stage::CopyInto),
     /// `SHOW <plural>`

@@ -563,7 +563,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`EXECUTE TASK GRAPH`](https://docs.snowflake.com/en/sql-reference/sql/execute-task-graph) | Not supported |
 | [`EXPERIMENT (CREATE / EXECUTE / SHOW / DROP)`](https://docs.snowflake.com/en/sql-reference/sql/experiment) | Not supported |
 | [`EXPLAIN`](https://docs.snowflake.com/en/sql-reference/sql/explain) | Not supported |
-| [`GET`](https://docs.snowflake.com/en/sql-reference/sql/get) | Not supported |
+| [`GET`](https://docs.snowflake.com/en/sql-reference/sql/get) | Emulated |
 | [`GRANT <privilege> ... TO SHARE`](https://docs.snowflake.com/en/sql-reference/sql/grant-privilege-share) | Not supported |
 | [`GRANT <privileges> ... TO APPLICATION`](https://docs.snowflake.com/en/sql-reference/sql/grant-privilege-application) | Not supported |
 | [`GRANT <privileges> ... TO APPLICATION ROLE`](https://docs.snowflake.com/en/sql-reference/sql/grant-privilege-application-role) | Not supported |
@@ -583,7 +583,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`LIST`](https://docs.snowflake.com/en/sql-reference/sql/list) | Emulated |
 | [`MERGE`](https://docs.snowflake.com/en/sql-reference/sql/merge) | Not supported |
 | [`PUT`](https://docs.snowflake.com/en/sql-reference/sql/put) | Emulated |
-| [`REMOVE`](https://docs.snowflake.com/en/sql-reference/sql/remove) | Not supported |
+| [`REMOVE`](https://docs.snowflake.com/en/sql-reference/sql/remove) | Emulated |
 | [`REVOKE <privilege> ... FROM SHARE`](https://docs.snowflake.com/en/sql-reference/sql/revoke-privilege-share) | Not supported |
 | [`REVOKE <privileges> ... FROM APPLICATION`](https://docs.snowflake.com/en/sql-reference/sql/revoke-privilege-application) | Not supported |
 | [`REVOKE <privileges> ... FROM APPLICATION ROLE`](https://docs.snowflake.com/en/sql-reference/sql/revoke-privilege-application-role) | Not supported |

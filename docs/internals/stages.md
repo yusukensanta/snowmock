@@ -1,22 +1,24 @@
-# Stages, PUT, LIST and COPY INTO a table (fidelity L2)
+# Stages, PUT, GET, LIST, REMOVE and COPY INTO a table (fidelity L2)
 
 ## How Snowflake does it
 
 - **Stages.** A stage is a place for files. An *internal* stage is a prefix in the account's own cloud bucket, and there are three kinds: a named stage (`CREATE STAGE s`, `@s`), one for each user (`@~`) and one for each table (`@%t`). An *external* stage points to a bucket of the customer's.
 - **`PUT`.** The server doesn't receive the file. It answers with the stage's location in cloud storage, temporary credentials and an encryption key, and the driver uploads the file itself, by default gzip-compressed, with the storage service's protocol. The driver then makes the statement's result (source, target, sizes, status) on its own.
+- **`GET`.** The same in the other direction: the server answers with the files to fetch and where they are, and the driver downloads them into a local directory.
 - **`LIST`.** Returns each file's name, size, MD5 and time of the last change. The path after the stage is a prefix, and `PATTERN` is a regular expression.
+- **`REMOVE`.** Deletes the files that the path and `PATTERN` select, and returns a row for each.
 - **`COPY INTO <table>`.** A warehouse reads the staged files that the path, `FILES` or `PATTERN` select, parses them as the file format says, converts each field to its column's type and adds the rows as new micro-partitions.
   - The file format comes from the statement, or else from the stage, and can be a named `FILE FORMAT`.
   - Snowflake keeps a *load history* for each table. A file that was loaded is skipped the next time, unless its content changed or the statement says `FORCE = TRUE`.
   - With the default `ON_ERROR = ABORT_STATEMENT`, one bad record means that nothing is loaded.
 
-References: [PUT](https://docs.snowflake.com/en/sql-reference/sql/put), [LIST](https://docs.snowflake.com/en/sql-reference/sql/list), [COPY INTO \<table\>](https://docs.snowflake.com/en/sql-reference/sql/copy-into-table), [CREATE FILE FORMAT](https://docs.snowflake.com/en/sql-reference/sql/create-file-format), [Choosing an internal stage](https://docs.snowflake.com/en/user-guide/data-load-local-file-system-create-stage), [Load metadata](https://docs.snowflake.com/en/user-guide/data-load-considerations-load#load-metadata).
+References: [PUT](https://docs.snowflake.com/en/sql-reference/sql/put), [GET](https://docs.snowflake.com/en/sql-reference/sql/get), [LIST](https://docs.snowflake.com/en/sql-reference/sql/list), [REMOVE](https://docs.snowflake.com/en/sql-reference/sql/remove), [COPY INTO \<table\>](https://docs.snowflake.com/en/sql-reference/sql/copy-into-table), [CREATE FILE FORMAT](https://docs.snowflake.com/en/sql-reference/sql/create-file-format), [Choosing an internal stage](https://docs.snowflake.com/en/user-guide/data-load-local-file-system-create-stage), [Load metadata](https://docs.snowflake.com/en/user-guide/data-load-considerations-load#load-metadata).
 
 ## How snowmock does it
 
 The path of a file, from the driver to a table:
 
-1. **`snowmock-sql`** (`stage.rs`) reads the three statements with a scanner of its own, because a `file://` path and a location such as `@db.schema.s/path` are not SQL tokens. It only reads syntax: a location, and after it `KEY = value` options in the order written.
+1. **`snowmock-sql`** (`stage.rs`) reads the five statements with a scanner of its own, because a `file://` path and a location such as `@db.schema.s/path` are not SQL tokens. It only reads syntax: a location, and after it `KEY = value` options in the order written.
 2. **`snowmock-service`** (`stage_exec.rs`) resolves the location against the session and the catalog. A named stage is the generic `STAGE` object ([generic objects](generic-objects.md)), and it must exist. Each stage has a key in the stage store:
 
    | Stage | Key |
@@ -28,10 +30,12 @@ The path of a file, from the driver to a table:
    The time of creation is part of the key, so a stage that is dropped and created again starts empty, unless the clock didn't move in between (a test's virtual clock).
 3. **`PUT`** moves no bytes. Its answer says `command: UPLOAD`, the local path, the options, and a `stageInfo` that names snowmock itself as a Google Cloud Storage endpoint ([ADR 0011](../adr/0011-stage-uploads-as-gcs.md)): `locationType: GCS`, `endPoint: http://<host>/storage` and `location: <stage key>[/<path>]`.
 4. **The driver** gzips the file and sends it to `PUT /storage/<stage key>/<path>/<file>`. Without `OVERWRITE = TRUE` it first asks with `HEAD` whether the file is there, and uploads with a header that makes the upload fail (412) if it is.
-5. **`snowmock-server`** (`storage.rs`) has those two routes. They don't decompress the body, and they have no size limit.
+5. **`snowmock-server`** (`storage.rs`) has those two routes, and `GET` for downloads. They don't decompress the body, and they have no size limit.
 6. **`snowmock-storage`** (`stage.rs`) keeps the bytes as they arrived under `stages/<key>` in the object store that also holds the partitions: files under `--data-dir`, otherwise memory. Next to each file, under `stage-meta/`, are its size, MD5, the time of the upload (from snowmock's clock) and the digest the driver sent.
 7. **`LIST`** reads that metadata. A named stage's files are shown as `<stage name in lower case>/<path>`, the others as their path.
-8. **`COPY INTO <table>`**:
+8. **`REMOVE`** deletes the selected files and their metadata, and returns `name` and `result` (`removed`) for each. A table's load history doesn't change.
+9. **`GET`** selects files as `LIST` does and answers `command: DOWNLOAD` with their paths in the stage, the local directory and the same `stageInfo` as a `PUT`. The driver fetches each with `GET /storage/<stage key>/<path>`; for a large file it first asks for the size with `HEAD` and then fetches ranges (`Range: bytes=<first>-<last>`, answered with 206). When no file is selected there is nothing to transfer, and the answer is an ordinary result with the columns `file`, `size`, `status`, `message` and no rows.
+10. **`COPY INTO <table>`**:
    - selects the files: those whose path starts with the location's path, or the `FILES`, or those whose path after the location's path matches the whole `PATTERN`;
    - drops the ones the table's load history has with the same MD5, unless `FORCE = TRUE`. The history is in the catalog (`MetadataStore::loads`), and like the table's partitions it goes with a dropped or replaced table and follows a renamed one. `TRUNCATE TABLE` empties it;
    - reads every remaining file in **`snowmock-exec`** (`load.rs`): gzip if the file starts with gzip's magic bytes, then CSV by the file format's options;
@@ -42,9 +46,9 @@ File format options that are read: `TYPE = CSV`, `COMPRESSION` (`AUTO`, `GZIP`, 
 
 ## Differences
 
-- **The `PUT` answer is snowmock's own.** It always says GCS, whatever cloud a real account is on, with a fixed token and no encryption key, and it has only the fields that the Python connector 5.4.0 reads. Only that connector is tested. Staged files are not encrypted, so `LIST` shows the size and MD5 of the gzip file the driver made.
+- **The `PUT` and `GET` answers are snowmock's own.** It always says GCS, whatever cloud a real account is on, with a fixed token and no encryption key, and it has only the fields that the Python connector 5.4.0 reads. Only that connector is tested. Staged files are not encrypted, so `LIST` shows the size and MD5 of the gzip file the driver made.
 - **Uploads are not authenticated,** like everything in snowmock, and a file is held in memory while it is uploaded and while it is loaded.
-- **Only internal stages.** A stage with a `URL` is refused. `GET`, `REMOVE`, `COPY INTO <location>`, queries over staged files (`SELECT $1 FROM @s`), directory tables and `COPY` with a transformation are not supported (`SNOWMOCK-0001`, #408). Array binds still never go through a `SYSTEM$BIND` stage (#91).
+- **Only internal stages.** A stage with a `URL` is refused. `COPY INTO <location>`, queries over staged files (`SELECT $1 FROM @s`), directory tables and `COPY` with a transformation are not supported (`SNOWMOCK-0001`, #408). Array binds still never go through a `SYSTEM$BIND` stage (#91).
 - **Only CSV, and only `ON_ERROR = ABORT_STATEMENT`.** Any other file type, `ON_ERROR` value, copy option (`VALIDATION_MODE`, `MATCH_BY_COLUMN_NAME`, `SIZE_LIMIT`, …) or file format option that is not listed above, or not at its default, fails with `SNOWMOCK-0001` instead of being ignored.
 - **What the documentation leaves open is refused,** not guessed: a backslash in an unenclosed field while `ESCAPE_UNENCLOSED_FIELD` is the backslash, an enclosed field that is one of the `NULL_IF` strings, and a backslash escape in a string constant of these statements that isn't one of Snowflake's (`PATTERN = '.*\.csv'`; write `'.*[.]csv'`).
 - **Conversion errors are the `INSERT`'s.** They have Snowflake's code for the cast (`100038`, …) and don't name the file, line and column, as a `COPY` on Snowflake does.
@@ -52,7 +56,8 @@ File format options that are read: `TYPE = CSV`, `COMPRESSION` (`AUTO`, `GZIP`, 
 - **Files are found by the stage's name.** After `ALTER STAGE … RENAME TO` or `ALTER TABLE … RENAME TO` the stage is empty, and the old files stay in storage. Files of a dropped stage are never deleted (#408).
 - **A stage's `COPY_OPTIONS` are not applied.** A `COPY` from a stage that has them is refused. A named file format keeps its values without quotes, so a one-character option whose value is the string `'NONE'` reads as none.
 - **Nothing is serialised.** Two uploads of one file at once can both succeed, and two `COPY` statements at once can both load the same file.
-- **Statement type ids** of `PUT`, `LIST` and `COPY` (`0x7102`, `0x7103`, `0x3600`) are the JDBC driver's, not recorded.
+- **A `GET` that finds no file** returns an empty result. What Snowflake answers then is not recorded.
+- **Statement type ids** of `GET`, `PUT`, `LIST`, `REMOVE` and `COPY` (`0x7101`, `0x7102`, `0x7103`, `0x7104`, `0x3600`) are the JDBC driver's, not recorded.
 
 ## Not verified against Snowflake
 
@@ -61,7 +66,8 @@ Nothing in this note has been recorded from a real account yet. The list below i
 Protocol (record the raw response, for example with the connector's debug log):
 
 - [ ] The whole `data` of the answer to `PUT file:///tmp/a.csv @s`: every field, `stageInfo`, `encryptionMaterial`, and whether `src_locations` keeps `file://`, quotes or a Windows path. snowmock sends only what the connector needs.
-- [ ] `statementTypeId` of `PUT`, `LIST` and `COPY INTO t`. snowmock: `0x7102`, `0x7103`, `0x3600`.
+- [ ] `statementTypeId` of `GET`, `PUT`, `LIST`, `REMOVE` and `COPY INTO t`. snowmock: `0x7101`, `0x7102`, `0x7103`, `0x7104`, `0x3600`.
+- [ ] The whole `data` of the answer to `GET @s file:///tmp/out`: every field, the form of `src_locations` (snowmock: paths below the stage, such as `dir/a.csv.gz`) and `presignedUrls`.
 - [ ] `cursor.rowcount` after `COPY INTO t FROM @s` and after `PUT`. With snowmock the connector reports 1 and -1.
 
 `PUT`:
@@ -78,6 +84,14 @@ Protocol (record the raw response, for example with the connector's debug log):
 - [ ] `LIST @s PATTERN = '.*\.gz'`: is the backslash dropped from the string constant? snowmock refuses the statement.
 - [ ] `LIST @s PATTERN = '('`. snowmock: `100048` (a guess).
 - [ ] The order of the rows. snowmock: by name.
+
+`GET` and `REMOVE`:
+
+- [ ] `GET @s/nothing file:///tmp/out` when no file matches: an error, or a result without rows? snowmock: columns `file`, `size`, `status`, `message` and no rows.
+- [ ] `GET @s file:///tmp/out` with `dir/a.csv.gz` staged: is the local file `out/a.csv.gz` or `out/dir/a.csv.gz`? With snowmock the connector writes `out/a.csv.gz`. And two staged files of one name in different directories.
+- [ ] `GET @s/dir file:///tmp/out PATTERN = '.*[.]gz'`: the string the pattern must match (snowmock: as for `LIST`). The default `PARALLEL` (snowmock: 10) and its range (snowmock: 1 to 99).
+- [ ] The columns and values of `REMOVE @s` (snowmock: `name` = `s/a.csv.gz`, `result` = `removed`), of a `REMOVE` that matches nothing (snowmock: no rows), and `REMOVE @no_such_stage` (snowmock: `002003`).
+- [ ] After `COPY`, `REMOVE` and a `PUT` of the same file again: is it loaded again? snowmock: no, the load history is the table's.
 
 `COPY INTO <table>`:
 
@@ -110,4 +124,6 @@ cur.execute("PUT file:///tmp/people.csv @s")     # ('people.csv', 'people.csv.gz
 cur.execute("LIST @s")                            # ('s/people.csv.gz', 34, '4926…', 'Fri, 25 Dec 2026 07:12:39 GMT')
 cur.execute("COPY INTO people FROM @s")           # ('s/people.csv.gz', 'LOADED', 2, 2, 1, 0, None, None, None, None)
 cur.execute("COPY INTO people FROM @s")           # ('Copy executed with 0 files processed.',)
+cur.execute("GET @s file:///tmp/out")             # ('people.csv.gz', 34, 'DOWNLOADED', '')
+cur.execute("REMOVE @s")                          # ('s/people.csv.gz', 'removed')
 ```

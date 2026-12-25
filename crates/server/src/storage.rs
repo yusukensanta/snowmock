@@ -1,13 +1,16 @@
-//! Where drivers upload the files of a `PUT`.
+//! Where drivers upload the files of a `PUT` and download those of a `GET`.
 //!
 //! The answer to a `PUT` names this server as a Google Cloud Storage endpoint
 //! (ADR 0011), so a driver sends each file as it would send it to Google: an
 //! optional `HEAD` to find out whether the file is already there, and one
-//! `PUT` with the file as the body. These are the two requests of GCS's XML
-//! API that drivers make, and nothing else of it:
+//! `PUT` with the file as the body. A download is one `GET`, or for a large
+//! file several with a `Range`. These are the requests of GCS's XML API that
+//! drivers make, and nothing else of it:
 //!
-//! - `HEAD /storage/<key>`: 200 with the digest that was uploaded with the
-//!   file in `x-goog-meta-sfc-digest`, or 404.
+//! - `HEAD /storage/<key>`: 200 with the file's size and the digest that was
+//!   uploaded with it in `x-goog-meta-sfc-digest`, or 404.
+//! - `GET /storage/<key>`: the same with the file's bytes; with a `Range` of
+//!   the form `bytes=<first>-<last>`, 206 and those bytes.
 //! - `PUT /storage/<key>`: stores the body. With `x-goog-if-generation-match:
 //!   0` the file must be new, or the answer is 412 and nothing changes.
 //!
@@ -16,7 +19,7 @@
 
 use axum::body::Bytes;
 use axum::extract::{Path, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use snowmock_service::Stored;
 
@@ -54,15 +57,72 @@ pub(crate) async fn head(State(state): State<AppState>, Path(key): Path<String>)
     let service = state.service.clone();
     match blocking(move || service.stage_head(&key)).await {
         Ok(Some(file)) => {
-            let mut headers = HeaderMap::new();
-            if let Some(digest) = file.digest.and_then(|d| HeaderValue::from_str(&d).ok()) {
-                headers.insert(DIGEST, digest);
-            }
+            let mut headers = file_headers(file.digest.as_deref());
+            headers.insert(header::CONTENT_LENGTH, HeaderValue::from(file.size));
             (StatusCode::OK, headers).into_response()
         }
         Ok(None) => StatusCode::NOT_FOUND.into_response(),
         Err(response) => response,
     }
+}
+
+/// The headers that say what a staged file is.
+fn file_headers(digest: Option<&str>) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    if let Some(digest) = digest.and_then(|d| HeaderValue::from_str(d).ok()) {
+        headers.insert(DIGEST, digest);
+    }
+    headers
+}
+
+/// The bytes a `Range` header asks for, as indexes into a file of `len`
+/// bytes: `bytes=<first>-<last>` or `bytes=<first>-`, the only forms drivers
+/// send. `Err` when the range is not one of them or starts after the end.
+fn byte_range(range: &str, len: usize) -> Result<std::ops::Range<usize>, ()> {
+    let (first, last) = range
+        .strip_prefix("bytes=")
+        .and_then(|r| r.split_once('-'))
+        .ok_or(())?;
+    let first: usize = first.trim().parse().map_err(|_| ())?;
+    let last: usize = match last.trim() {
+        "" => len.saturating_sub(1),
+        last => last.parse().map_err(|_| ())?,
+    };
+    if first >= len || last < first {
+        return Err(());
+    }
+    Ok(first..last.min(len - 1) + 1)
+}
+
+/// `GET /storage/{*key}`
+pub(crate) async fn get(
+    State(state): State<AppState>,
+    Path(key): Path<String>,
+    request: HeaderMap,
+) -> Response {
+    let service = state.service.clone();
+    let (file, bytes) = match blocking(move || service.stage_read(&key)).await {
+        Ok(Some(found)) => found,
+        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+        Err(response) => return response,
+    };
+    let mut headers = file_headers(file.digest.as_deref());
+    let Some(range) = request.get(header::RANGE).and_then(|v| v.to_str().ok()) else {
+        return (StatusCode::OK, headers, bytes).into_response();
+    };
+    let Ok(range) = byte_range(range, bytes.len()) else {
+        let total = format!("bytes */{}", bytes.len());
+        if let Ok(value) = HeaderValue::from_str(&total) {
+            headers.insert(header::CONTENT_RANGE, value);
+        }
+        return (StatusCode::RANGE_NOT_SATISFIABLE, headers).into_response();
+    };
+    let content = format!("bytes {}-{}/{}", range.start, range.end - 1, bytes.len());
+    if let Ok(value) = HeaderValue::from_str(&content) {
+        headers.insert(header::CONTENT_RANGE, value);
+    }
+    (StatusCode::PARTIAL_CONTENT, headers, bytes[range].to_vec()).into_response()
 }
 
 /// `PUT /storage/{*key}`
@@ -190,6 +250,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn get_answers_with_a_download_from_this_server() {
+        let app = app();
+        let token = session(&app).await;
+        let put = sql(&app, &token, "PUT file:///tmp/a.csv @s").await;
+        let location = put["data"]["stageInfo"]["location"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        for name in ["a.csv.gz", "in/b.csv.gz"] {
+            let path = format!("/storage/{location}/{name}");
+            assert_eq!(upload(&app, &path, b"x", &[]).await, StatusCode::OK);
+        }
+        let res = sql(&app, &token, "GET @s file:///tmp/out PARALLEL = 2").await;
+        assert_eq!(res["success"], true, "{res}");
+        let data = &res["data"];
+        assert_eq!(data["command"], "DOWNLOAD");
+        assert_eq!(data["src_locations"], json!(["a.csv.gz", "in/b.csv.gz"]));
+        assert_eq!(data["localLocation"], "/tmp/out");
+        assert_eq!(data["parallel"], 2);
+        assert_eq!(data["stageInfo"], put["data"]["stageInfo"]);
+        assert_eq!(data.get("encryptionMaterial"), None);
+        // Nothing to download: an ordinary, empty result.
+        let none = sql(&app, &token, "GET @s/nope file:///tmp/out").await;
+        assert_eq!(none["data"].get("command"), None);
+        assert_eq!(none["data"]["rowset"], json!([]));
+        assert_eq!(none["data"]["rowtype"][0]["name"], "file");
+    }
+
+    #[tokio::test]
     async fn unrecorded_statement_type_ids_are_the_jdbc_driver_s() {
         // Not recorded; listed in docs/internals/stages.md.
         let app = app();
@@ -197,6 +286,8 @@ mod tests {
         for (text, id) in [
             ("PUT file:///tmp/a.csv @s", 0x7102),
             ("LIST @s", 0x7103),
+            ("GET @s file:///tmp/out", 0x7101),
+            ("REMOVE @s", 0x7104),
             ("COPY INTO t FROM @s", 0x3600),
         ] {
             let res = sql(&app, &token, text).await;
@@ -253,6 +344,13 @@ mod tests {
             StatusCode::OK
         );
         assert_eq!(head(path).await, (StatusCode::OK, None));
+        let missing = Request::get("/storage/named/D/PUBLIC/S/1/nope.csv")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(missing).await.unwrap().status(),
+            StatusCode::NOT_FOUND
+        );
 
         let copied = sql(&app, &token, "COPY INTO t FROM @s").await;
         assert_eq!(
@@ -264,6 +362,64 @@ mod tests {
             rows["data"]["rowset"],
             json!([["2", "two"], ["3", "three"]])
         );
+    }
+
+    #[tokio::test]
+    async fn a_download_gives_the_bytes_or_a_range_of_them() {
+        let app = app();
+        let token = session(&app).await;
+        let res = sql(&app, &token, "PUT file:///tmp/a.csv @s").await;
+        let location = res["data"]["stageInfo"]["location"].as_str().unwrap();
+        let path = format!("/storage/{location}/a.csv");
+        let digest = [("x-goog-meta-sfc-digest", "abc=")];
+        assert_eq!(
+            upload(&app, &path, b"1,one\n", &digest).await,
+            StatusCode::OK
+        );
+        // A download gives the bytes, or a range of them.
+        let get = |range: Option<&'static str>| {
+            let (app, path) = (app.clone(), path.clone());
+            async move {
+                let mut req = Request::get(path);
+                if let Some(range) = range {
+                    req = req.header("Range", range);
+                }
+                let res = app.oneshot(req.body(Body::empty()).unwrap()).await.unwrap();
+                let status = res.status();
+                let content_range = res
+                    .headers()
+                    .get("content-range")
+                    .map(|v| v.to_str().unwrap().to_string());
+                let digest = res.headers().get("x-goog-meta-sfc-digest").is_some();
+                let body = res.into_body().collect().await.unwrap().to_bytes().to_vec();
+                (
+                    status,
+                    content_range,
+                    digest,
+                    String::from_utf8(body).unwrap(),
+                )
+            }
+        };
+        assert_eq!(
+            get(None).await,
+            (StatusCode::OK, None, true, "1,one\n".to_string())
+        );
+        assert_eq!(
+            get(Some("bytes=2-4")).await,
+            (
+                StatusCode::PARTIAL_CONTENT,
+                Some("bytes 2-4/6".to_string()),
+                true,
+                "one".to_string()
+            )
+        );
+        assert_eq!(get(Some("bytes=4-99")).await.3, "e\n");
+        assert_eq!(get(Some("bytes=5-")).await.3, "\n");
+        for bad in ["bytes=6-7", "bytes=3-2", "bytes=-2", "lines=1-2"] {
+            let (status, content_range, _, _) = get(Some(bad)).await;
+            assert_eq!(status, StatusCode::RANGE_NOT_SATISFIABLE, "{bad}");
+            assert_eq!(content_range.as_deref(), Some("bytes */6"), "{bad}");
+        }
     }
 
     #[tokio::test]

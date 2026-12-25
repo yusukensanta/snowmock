@@ -2,13 +2,17 @@
 
 use snowmock_core::{SfType, Value};
 use snowmock_protocol::login::SessionInfo;
-use snowmock_protocol::query::{QueryResponseData, StageInfo, UploadResponseData, statement_type};
+use snowmock_protocol::query::{
+    DownloadResponseData, QueryResponseData, StageInfo, UploadResponseData, statement_type,
+};
 use snowmock_protocol::{ColumnMeta, NameValue, SfTypeName, encode};
 use std::collections::BTreeMap;
 
 use snowmock_core::{SfError, SfResult};
 use snowmock_protocol::query::{BindValue, Binding};
-use snowmock_service::{Bind, Column, QueryOutcome, SessionContext, StatementKind, Upload};
+use snowmock_service::{
+    Bind, Column, Download, QueryOutcome, SessionContext, StatementKind, Upload,
+};
 
 /// Reported as `CLIENT_STAGE_ARRAY_BINDING_THRESHOLD`. Above that many bound
 /// cells (rows × columns) drivers upload array binds to a temporary stage
@@ -166,7 +170,9 @@ fn statement_type_id(kind: StatementKind) -> u32 {
         StatementKind::UnsetVariable => statement_type::UNSET_VARIABLE,
         StatementKind::AlterSession => statement_type::ALTER_SESSION,
         StatementKind::Put => statement_type::PUT,
+        StatementKind::Get => statement_type::GET,
         StatementKind::List => statement_type::LIST,
+        StatementKind::Remove => statement_type::REMOVE,
         StatementKind::CopyInto => statement_type::COPY,
     }
 }
@@ -214,15 +220,45 @@ pub(crate) fn upload_response(
         auto_compress: upload.auto_compress,
         overwrite: upload.overwrite,
         source_compression: upload.source_compression.clone(),
-        stage_info: StageInfo {
-            location_type: "GCS".to_string(),
-            location: upload.location.clone(),
-            region: "snowmock".to_string(),
-            end_point: format!("{base}{STORAGE_PATH}"),
-            // Not a secret: snowmock checks no credentials (SECURITY.md).
-            creds: BTreeMap::from([("GCS_ACCESS_TOKEN".to_string(), "snowmock".to_string())]),
-            is_client_side_encrypted: false,
-        },
+        stage_info: stage_info(&upload.location, base),
+        query_id: out.query_id.clone(),
+        statement_type_id: statement_type_id(out.kind),
+        parameters: session_parameters(&out.time_zone),
+        final_database_name: session.database_name,
+        final_schema_name: session.schema_name,
+        final_warehouse_name: session.warehouse_name,
+        final_role_name: session.role_name,
+    }
+}
+
+/// snowmock itself as the place of a stage's files, for a driver that
+/// reached it at `base`.
+fn stage_info(location: &str, base: &str) -> StageInfo {
+    StageInfo {
+        location_type: "GCS".to_string(),
+        location: location.to_string(),
+        region: "snowmock".to_string(),
+        end_point: format!("{base}{STORAGE_PATH}"),
+        // Not a secret: snowmock checks no credentials (SECURITY.md).
+        creds: BTreeMap::from([("GCS_ACCESS_TOKEN".to_string(), "snowmock".to_string())]),
+        is_client_side_encrypted: false,
+    }
+}
+
+/// The answer to a `GET`: the download the driver is to make, from `base`,
+/// the URL at which the driver reached this server.
+pub(crate) fn download_response(
+    out: &QueryOutcome,
+    download: &Download,
+    base: &str,
+) -> DownloadResponseData {
+    let session = session_info(&out.context);
+    DownloadResponseData {
+        command: "DOWNLOAD".to_string(),
+        src_locations: download.files.clone(),
+        local_location: download.target.clone(),
+        parallel: download.parallel,
+        stage_info: stage_info(&download.location, base),
         query_id: out.query_id.clone(),
         statement_type_id: statement_type_id(out.kind),
         parameters: session_parameters(&out.time_zone),
