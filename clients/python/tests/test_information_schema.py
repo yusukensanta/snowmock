@@ -115,10 +115,32 @@ def test_the_schema_can_be_in_use(cur):
         cur.execute("use schema py_info.shop")
 
 
+def test_databases_sequences_stages_file_formats_and_functions(cur):
+    cur.execute("create sequence order_ids start 100 increment 10")
+    cur.execute("select order_ids.nextval")
+    cur.execute("create stage landing comment = 'raw files'")
+    cur.execute("create file format pipes type = csv field_delimiter = '|' skip_header = 1")
+    cur.execute("create function add_one(x number) returns number as 'x + 1'")
+    assert cur.execute(
+        'select sequence_name, start_value, next_value, "INCREMENT", ordered from information_schema.sequences'
+    ).fetchall() == [("ORDER_IDS", "100", "110", "10", "NO")]
+    assert cur.execute("select stage_name, stage_type, comment from information_schema.stages").fetchall() == [
+        ("LANDING", "Internal Named", "raw files")
+    ]
+    assert cur.execute(
+        "select file_format_name, file_format_type, field_delimiter, skip_header from information_schema.file_formats"
+    ).fetchall() == [("PIPES", "CSV", "|", 1)]
+    assert cur.execute(
+        "select function_name, argument_signature, is_secure from information_schema.functions"
+    ).fetchall() == [("ADD_ONE", "(NUMBER)", "NO")]
+    names = [row[0] for row in cur.execute("select database_name from information_schema.databases").fetchall()]
+    assert {"PY_INFO", "PY_INFO_OTHER"} <= set(names)
+
+
 def test_what_snowmock_does_not_answer_fails(cur):
     with pytest.raises(ProgrammingError) as planned:
-        cur.execute("select * from information_schema.sequences")
-    assert "INFORMATION_SCHEMA.SEQUENCES is not supported by snowmock yet" in planned.value.msg
+        cur.execute("select * from information_schema.pipes")
+    assert "INFORMATION_SCHEMA.PIPES is not supported by snowmock yet" in planned.value.msg
     with pytest.raises(ProgrammingError) as missing:
         cur.execute("select * from information_schema.no_such_view")
     assert missing.value.errno == 2003 and missing.value.sqlstate == "42S02"

@@ -11,11 +11,13 @@ Every database has a read-only schema named `INFORMATION_SCHEMA`, which Snowflak
 - **Cost.** The metadata is in the cloud services layer, but the query runs on a warehouse. A query that is not selective enough fails with `Information schema query returned too much data`. Results are not guaranteed to be consistent with DDL that runs at the same time.
 - **Columns.** Many columns come from the SQL standard and are documented as not applicable to Snowflake.
 
-References: [Snowflake Information Schema](https://docs.snowflake.com/en/sql-reference/info-schema), [TABLES](https://docs.snowflake.com/en/sql-reference/info-schema/tables), [COLUMNS](https://docs.snowflake.com/en/sql-reference/info-schema/columns), [SCHEMATA](https://docs.snowflake.com/en/sql-reference/info-schema/schemata), [VIEWS](https://docs.snowflake.com/en/sql-reference/info-schema/views).
+- **`DATABASES`** is one of the views about the account: it lists every database, whichever database's `INFORMATION_SCHEMA` is asked.
+
+References: [Snowflake Information Schema](https://docs.snowflake.com/en/sql-reference/info-schema), [TABLES](https://docs.snowflake.com/en/sql-reference/info-schema/tables), [COLUMNS](https://docs.snowflake.com/en/sql-reference/info-schema/columns), [SCHEMATA](https://docs.snowflake.com/en/sql-reference/info-schema/schemata), [VIEWS](https://docs.snowflake.com/en/sql-reference/info-schema/views), [DATABASES](https://docs.snowflake.com/en/sql-reference/info-schema/databases), [SEQUENCES](https://docs.snowflake.com/en/sql-reference/info-schema/sequences), [STAGES](https://docs.snowflake.com/en/sql-reference/info-schema/stages), [FILE_FORMATS](https://docs.snowflake.com/en/sql-reference/info-schema/file_formats), [FUNCTIONS](https://docs.snowflake.com/en/sql-reference/info-schema/functions).
 
 ## How snowmock does it
 
-Four views can be queried: `TABLES`, `COLUMNS`, `SCHEMATA` and `VIEWS`. No object is stored for them. Their rows are computed from the catalog for each statement that reads one ([ADR 0012](../adr/0012-information-schema-as-held-rows.md)).
+Nine views can be queried: `TABLES`, `COLUMNS`, `SCHEMATA`, `VIEWS`, `DATABASES`, `SEQUENCES`, `STAGES`, `FILE_FORMATS` and `FUNCTIONS`. No object is stored for them. Their rows are computed from the catalog for each statement that reads one ([ADR 0012](../adr/0012-information-schema-as-held-rows.md)).
 
 1. **Finding a view (`snowmock-service`, `info_schema.rs`).** A query's table names are resolved against the session as before. A name whose schema is `INFORMATION_SCHEMA` is looked up among the views, not among the tables: the database must exist, a view that snowmock answers gets its rows, any other view of Snowflake's fails with `SNOWMOCK-0001`, and any other name with `002003`. `USE SCHEMA <database>.INFORMATION_SCHEMA` makes the schema current, so a view's name alone works too.
 2. **Computing the rows (`snowmock-catalog`, `information_schema.rs`).** This module has each view's column list, in the order of Snowflake's reference page, and builds the rows from the `MetadataStore`, the same source `SHOW` reads (`show.rs`). A row starts as all NULL and is filled by column name.
@@ -29,20 +31,31 @@ What the columns hold:
 | `TABLES` | `TABLE_CATALOG`, `TABLE_SCHEMA`, `TABLE_NAME`, `TABLE_OWNER`, `TABLE_TYPE`, `IS_TRANSIENT`, `ROW_COUNT`, `BYTES`, `CREATED`, `COMMENT`, `IS_TEMPORARY`, `IS_ICEBERG`, `IS_DYNAMIC`, `IS_HYBRID` | `CLUSTERING_KEY`, `RETENTION_TIME`, `LAST_ALTERED`, `LAST_DDL`, `LAST_DDL_BY`, `AUTO_CLUSTERING_ON`, `IS_IMMUTABLE`, `ERROR_LOGGING`, `IS_CLUSTER_BY_AUTO`, and the eight documented as not applicable (`SELF_REFERENCING_COLUMN_NAME` to `COMMIT_ACTION`) |
 | `VIEWS` | `TABLE_CATALOG`, `TABLE_SCHEMA`, `TABLE_NAME`, `TABLE_OWNER`, `IS_SECURE`, `CREATED`, `COMMENT` | `VIEW_DEFINITION`, `LAST_ALTERED`, `LAST_DDL`, `LAST_DDL_BY`, and the three documented as not applicable (`CHECK_OPTION`, `IS_UPDATABLE`, `INSERTABLE_INTO`) |
 | `COLUMNS` | `TABLE_CATALOG`, `TABLE_SCHEMA`, `TABLE_NAME`, `COLUMN_NAME`, `ORDINAL_POSITION`, `COLUMN_DEFAULT`, `IS_NULLABLE`, `DATA_TYPE`, `CHARACTER_MAXIMUM_LENGTH` (text), `NUMERIC_PRECISION`, `NUMERIC_PRECISION_RADIX` and `NUMERIC_SCALE` (`NUMBER`), `IS_IDENTITY`, and for an identity column `IDENTITY_GENERATION`, `IDENTITY_START`, `IDENTITY_INCREMENT`, `IDENTITY_CYCLE` and `IDENTITY_ORDERED` ([sequences](sequences.md)), `COMMENT`, `KIND` | `CHARACTER_OCTET_LENGTH`, `SCHEMA_EVOLUTION_RECORD`, `DATA_TYPE_ALIAS`, `EXPRESSION`, and the 23 documented as not applicable (`DATETIME_PRECISION` to `IS_SELF_REFERENCING`, `IDENTITY_MAXIMUM`, `IDENTITY_MINIMUM`) |
+| `DATABASES` | `DATABASE_NAME`, `DATABASE_OWNER`, `IS_TRANSIENT`, `COMMENT`, `CREATED`, `TYPE` (`STANDARD`), `OWNER_ROLE_TYPE` (`ROLE`) | `LAST_ALTERED`, `RETENTION_TIME` |
+| `SEQUENCES` | `SEQUENCE_CATALOG`, `SEQUENCE_SCHEMA`, `SEQUENCE_NAME`, `SEQUENCE_OWNER`, `DATA_TYPE` (`NUMBER`), `NUMERIC_PRECISION` (19), `NUMERIC_PRECISION_RADIX` (10), `NUMERIC_SCALE` (0), `START_VALUE`, `NEXT_VALUE`, `INCREMENT`, `CREATED`, `ORDERED`, `COMMENT` | `LAST_ALTERED`, and the three documented as not applicable (`MINIMUM_VALUE`, `MAXIMUM_VALUE`, `CYCLE_OPTION`) |
+| `STAGES` | `STAGE_CATALOG`, `STAGE_SCHEMA`, `STAGE_NAME`, `STAGE_URL` (a stage that was created with one), `STAGE_TYPE` (`Internal Named` or `External Named`), `STAGE_OWNER`, `COMMENT`, `CREATED` | `STAGE_REGION`, `LAST_ALTERED` |
+| `FILE_FORMATS` | `FILE_FORMAT_CATALOG`, `FILE_FORMAT_SCHEMA`, `FILE_FORMAT_NAME`, `FILE_FORMAT_OWNER`, `FILE_FORMAT_TYPE`, `CREATED`, `COMMENT`, and each option column that the file format was created or altered with, as written | `LAST_ALTERED`, and every option that was not written |
+| `FUNCTIONS` | `FUNCTION_CATALOG`, `FUNCTION_SCHEMA`, `FUNCTION_NAME`, `FUNCTION_OWNER`, `ARGUMENT_SIGNATURE`, `IS_SECURE`, `IS_EXTERNAL`, `CREATED`, `COMMENT` | the other 29, among them `DATA_TYPE`, `FUNCTION_LANGUAGE`, `FUNCTION_DEFINITION`, `VOLATILITY` and `LAST_ALTERED` |
 
 - A flag is the text `YES` or `NO`. `TABLE_TYPE` is `BASE TABLE`, `TEMPORARY TABLE` or `VIEW`. `IS_ICEBERG`, `IS_DYNAMIC` and `IS_HYBRID` are `NO` for every row, because those tables are other object types here ([generic objects](generic-objects.md)). `KIND` is `COLUMN` for every row.
 - `ROW_COUNT` and `BYTES` are sums over the partitions of the table's current version, as in `SHOW TABLES`, and NULL for a view.
 - `DATA_TYPE` is the type's name without length or precision, with `TEXT` for every string type and `NUMBER` for every exact number.
+- `DATABASES` reads the account, the other views the database they are asked in.
+- `SEQUENCES` shows a sequence as [sequences](sequences.md) keeps it; the numbers that Snowflake documents as text (`START_VALUE`, `NEXT_VALUE`, `INCREMENT`) are text.
+- A stage, a file format and a function are [generic objects](generic-objects.md), stored as written. `FILE_FORMAT_TYPE` is the stored `TYPE` in upper case, or `CSV` without one. `ARGUMENT_SIGNATURE` is the argument types only, as snowmock keys overloads: `(NUMBER, VARCHAR)`.
 - `SCHEMATA` has a row for `INFORMATION_SCHEMA`, the one `SHOW SCHEMAS` lists: no owner, and created with the database.
 - A column is NULL when snowmock doesn't keep the fact (the time of the last change, the type name a column was declared with, the text of a `CREATE VIEW` statement as a whole) or doesn't model the feature (retention, clustering).
 
 ## Differences
 
-- **Four views only.** The other views of Snowflake's list (`DATABASES`, `SEQUENCES`, `STAGES`, `FUNCTIONS`, …) fail with `SNOWMOCK-0001`. The table functions of the schema (`TABLE(INFORMATION_SCHEMA.QUERY_HISTORY())`, …) are not supported.
+- **Nine views only.** The other views of Snowflake's list (`TABLE_CONSTRAINTS`, `PROCEDURES`, `PIPES`, `LOAD_HISTORY`, …) fail with `SNOWMOCK-0001`. The table functions of the schema (`TABLE(INFORMATION_SCHEMA.QUERY_HISTORY())`, …) are not supported.
 - **The views don't list themselves.** `TABLES`, `VIEWS` and `COLUMNS` have no rows for the views of `INFORMATION_SCHEMA`. On Snowflake they do, so a query without `table_schema != 'INFORMATION_SCHEMA'` returns more rows there.
 - **`COLUMNS` has no rows for the columns of views**, only of tables. A view's columns aren't in the catalog.
 - **Columns that are always NULL** are in the table above. Among them are ones Snowflake fills: `LAST_ALTERED` (dbt reads it for source freshness), `VIEW_DEFINITION`, `RETENTION_TIME`, `IS_MANAGED_ACCESS`, `CHARACTER_OCTET_LENGTH` and `DATA_TYPE_ALIAS`.
-- **Column types are the documentation's words.** `NUMBER` columns are `NUMBER(38,0)`, text columns `VARCHAR(16777216)`, timestamps `TIMESTAMP_LTZ(9)`, and every column is nullable. What a driver is told on Snowflake (precision, scale, length, nullability) is not recorded.
+- **File formats show only what was written.** Snowflake shows the defaults of the options that a file format doesn't set (a `FIELD_DELIMITER` of `,` for CSV, …); here they are NULL. Values are shown as stored, which for a few is another form than Snowflake's (`NULL_IF` keeps its parentheses).
+- **Functions are stored, not understood.** The return type, language, body and volatility of a function are not in any column, `ARGUMENT_SIGNATURE` has no argument names, and built-in functions are not listed (they are not on Snowflake either, as far as the documentation says).
+- **`SEQUENCES.NUMERIC_PRECISION` is 19,** the precision of `NEXTVAL` here. Snowflake's is not recorded.
+- **Column types are the documentation's words.** `NUMBER` columns are `NUMBER(38,0)` (`NUMBER(9,0)` where the page of `FUNCTIONS` says so), text columns `VARCHAR(16777216)` (`VARCHAR(3)` for the flags of `FUNCTIONS`), timestamps `TIMESTAMP_LTZ(9)`, and every column is nullable. What a driver is told on Snowflake (precision, scale, length, nullability) is not recorded.
 - **`BYTES`** is the size of snowmock's Parquet files, as in `SHOW TABLES`.
 - **Materialized views, and the specialised tables** that snowmock stores as generic objects (dynamic, Iceberg, external, event, hybrid), are in no view.
 - **No privileges.** Every object of the database is shown ([catalog](catalog.md)).
@@ -69,6 +82,11 @@ Nothing in this note has been recorded from a real account. The column names and
 - [ ] `USE SCHEMA INFORMATION_SCHEMA`, then `SELECT COUNT(*) FROM TABLES` and `SELECT CURRENT_SCHEMA()`. snowmock: works, `INFORMATION_SCHEMA`.
 - [ ] `SHOW TABLES IN SCHEMA INFORMATION_SCHEMA`, `SHOW VIEWS IN SCHEMA INFORMATION_SCHEMA`, `DESCRIBE VIEW INFORMATION_SCHEMA.TABLES`. snowmock: `002003` for all three.
 - [ ] `SELECT table_name FROM INFORMATION_SCHEMA.TABLES WHERE table_name = 't'` (lower case). snowmock: no rows.
+- [ ] `SELECT database_name, is_transient, retention_time, type, owner_role_type, last_altered FROM INFORMATION_SCHEMA.DATABASES WHERE database_name = CURRENT_DATABASE()`. snowmock: `NO`, NULL, `STANDARD`, `ROLE`, NULL.
+- [ ] `CREATE SEQUENCE sq START 5 INCREMENT 2; SELECT sq.NEXTVAL; SELECT data_type, numeric_precision, numeric_precision_radix, numeric_scale, start_value, minimum_value, maximum_value, next_value, "INCREMENT", cycle_option, ordered FROM INFORMATION_SCHEMA.SEQUENCES WHERE sequence_name = 'SQ'`. snowmock: `NUMBER`, 19, 10, 0, `5`, NULL, NULL, `7`, `2`, NULL, `NO`.
+- [ ] `CREATE STAGE st; SELECT stage_url, stage_region, stage_type FROM INFORMATION_SCHEMA.STAGES WHERE stage_name = 'ST'`. snowmock: NULL, NULL, `Internal Named`.
+- [ ] `CREATE FILE FORMAT ff TYPE = CSV FIELD_DELIMITER = '|' SKIP_HEADER = 1 NULL_IF = ('NULL'); SELECT * FROM INFORMATION_SCHEMA.FILE_FORMATS WHERE file_format_name = 'FF'`: the options that were not set, and the form of `NULL_IF`. snowmock: NULL for options not set; `CSV`, `|`, 1 and `('NULL')`.
+- [ ] `CREATE FUNCTION add_one(x NUMBER) RETURNS NUMBER AS 'x + 1'; SELECT argument_signature, data_type, function_language, function_definition, volatility, is_null_call, is_secure, is_external, is_aggregate FROM INFORMATION_SCHEMA.FUNCTIONS WHERE function_name = 'ADD_ONE'`. snowmock: `(NUMBER)`, then NULL but `IS_SECURE` `NO` and `IS_EXTERNAL` `NO`.
 
 ## Try it
 
@@ -84,5 +102,7 @@ SELECT c.column_name, c.data_type, c.is_nullable, c.column_default
   JOIN shop.information_schema.columns c
     ON c.table_schema = t.table_schema AND c.table_name = t.table_name
  ORDER BY c.ordinal_position;                         -- ID NUMBER NO NULL / NOTE TEXT YES 'none'
-SELECT * FROM information_schema.sequences;           -- SNOWMOCK-0001
+CREATE SEQUENCE order_ids START = 100;
+SELECT sequence_name, next_value FROM information_schema.sequences;  -- ORDER_IDS, 100
+SELECT * FROM information_schema.pipes;               -- SNOWMOCK-0001
 ```
