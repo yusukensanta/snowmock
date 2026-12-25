@@ -138,6 +138,8 @@ pub mod statement_type {
     /// `COPY INTO <table>`. Not recorded: the value the JDBC driver's
     /// `SFStatementType` has for it, like the two below.
     pub const COPY: u32 = 0x3600;
+    /// `COPY INTO <location>`, from the same list.
+    pub const UNLOAD: u32 = 0x3700;
     /// `PUT`.
     pub const PUT: u32 = 0x7102;
     /// `LIST`.

@@ -8,6 +8,8 @@
 //! driver where to upload to or download from, and the transfer goes over
 //! HTTP through [`Service::stage_put`] and [`Service::stage_read`].
 
+pub(crate) mod unload;
+
 use std::collections::BTreeMap;
 use std::fmt::Write;
 

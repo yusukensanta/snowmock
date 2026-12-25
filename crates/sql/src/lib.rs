@@ -443,6 +443,8 @@ pub enum Compiled {
     Remove(stage::Remove),
     /// `COPY INTO <table> FROM <location>`: loads staged files.
     CopyInto(stage::CopyInto),
+    /// `COPY INTO <location>`.
+    Unload(Box<stage::Unload>),
     /// `SELECT * FROM TABLE(INFER_SCHEMA(...))`: the columns of staged files.
     InferSchema(stage::InferSchema),
     /// `SHOW <plural>`

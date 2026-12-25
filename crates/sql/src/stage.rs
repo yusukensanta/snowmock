@@ -1,5 +1,5 @@
-//! Statements about staged files: `PUT`, `GET`, `LIST`, `REMOVE` and
-//! `COPY INTO <table>`.
+//! Statements about staged files: `PUT`, `GET`, `LIST`, `REMOVE`,
+//! `COPY INTO <table>` and `COPY INTO <location>` (`stage/unload.rs`).
 //!
 //! sqlparser doesn't know `PUT`, and a stage location (`@db.schema.stage/path`,
 //! `@~`, `@%table`) and a `file://` path are not SQL tokens, so these statements
@@ -21,12 +21,16 @@
 //! <item> ::= [ <alias>. ] $<n> [ :<element> ] [ ::<type> ] [ [ AS ] <name> ]
 //! ```
 
+mod unload;
+
 use std::fmt::Write as _;
 
 use snowmock_core::{Ident, SfError, SfResult};
 
 use crate::names::ObjName;
 use crate::{Compiled, limits};
+
+pub use unload::Unload;
 
 /// Which stage a location names.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -964,7 +968,7 @@ fn copy_select(s: &mut Scanner<'_>) -> SfResult<CopySelect> {
 fn copy_into(s: &mut Scanner<'_>) -> SfResult<Compiled> {
     s.skip();
     if matches!(s.peek_char(), Some('@' | '\'')) {
-        return Err(SfError::not_supported("COPY INTO <location>"));
+        return unload::parse(s);
     }
     let table = s.name(3)?;
     let mut columns = Vec::new();
@@ -1462,7 +1466,6 @@ mod tests {
     #[test]
     fn copy_forms_that_are_not_supported_say_so() {
         for sql in [
-            "COPY INTO @s FROM t",
             "COPY INTO 's3://b/x' FROM t",
             "COPY INTO t FROM (SELECT * FROM @s)",
             "COPY INTO t FROM (SELECT DISTINCT $1 FROM @s)",

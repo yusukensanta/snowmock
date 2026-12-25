@@ -307,29 +307,29 @@ impl Reader<'_> {
 
     /// A field outside the enclosing character: it runs to the next
     /// delimiter or record end. The escape character takes that meaning from
-    /// a delimiter and from itself, and stands for itself before anything else.
+    /// a delimiter, a line feed and from itself, and stands for itself before
+    /// anything else.
     fn unenclosed(&mut self) -> Option<String> {
         let delimiter = self.format.field_delimiter;
-        let (mut raw, mut text) = (String::new(), String::new());
+        let mut text = String::new();
         while let Some(&c) = self.chars.peek() {
             if c == delimiter || self.at_record_end() {
                 break;
             }
             self.next();
-            raw.push(c);
             if Some(c) == self.format.escape_unenclosed
                 && let Some(&escaped) = self.chars.peek()
-                && (escaped == delimiter || escaped == c)
+                && (escaped == delimiter || escaped == c || escaped == '\n')
             {
                 self.next();
-                raw.push(escaped);
                 text.push(escaped);
             } else {
                 text.push(c);
             }
         }
-        // NULL_IF is compared with the field as it is written.
-        if self.format.null_if.contains(&raw) {
+        // NULL_IF is compared with the text that the escapes stand for: an
+        // unload writes NULL as `\\N`, which is NULL again (recorded).
+        if self.format.null_if.contains(&text) {
             return None;
         }
         if text.is_empty() && self.format.empty_field_as_null {
@@ -531,7 +531,7 @@ pub struct Columns {
 }
 
 /// A decimal's unscaled value with its point put in.
-fn decimal_text(unscaled: i128, scale: i8) -> String {
+pub(crate) fn decimal_text(unscaled: i128, scale: i8) -> String {
     let scale = usize::try_from(scale).unwrap_or(0);
     let digits = unscaled.unsigned_abs().to_string();
     let padded = format!("{digits:0>width$}", width = scale + 1);
@@ -844,14 +844,17 @@ mod tests {
 
     #[test]
     fn the_escape_character_outside_an_enclosure() {
-        // Recorded on Snowflake with the default format: only a delimiter
-        // and the escape character itself are escaped.
+        // Recorded on Snowflake with the default format: only a delimiter,
+        // a line feed and the escape character itself are escaped.
         let f = CsvFormat::default();
         let name = |line: &str| fields(line, &f)[0][1].clone();
         assert_eq!(name("1,a\\,b\n").as_deref(), Some("a,b"));
         assert_eq!(name("2,a\\nb\n").as_deref(), Some("a\\nb"));
         assert_eq!(name("3,C:\\tm\n").as_deref(), Some("C:\\tm"));
         assert_eq!(name("4,\\N\n"), None);
+        // What an unload writes for NULL and for a line feed.
+        assert_eq!(name("4,\\\\N\n"), None);
+        assert_eq!(name("4,a\\\nb\n").as_deref(), Some("a\nb"));
         assert_eq!(name("5,x\\\\y\n").as_deref(), Some("x\\y"));
         assert_eq!(name("6,q\\zq\n").as_deref(), Some("q\\zq"));
         // Without an escape character every backslash is data.

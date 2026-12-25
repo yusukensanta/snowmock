@@ -25,6 +25,7 @@
 
 pub mod held;
 pub mod stage;
+pub mod unload;
 
 use std::path::Path;
 use std::sync::Arc;

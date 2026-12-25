@@ -49,7 +49,7 @@ use datafusion::optimizer::AnalyzerRule;
 use datafusion::optimizer::analyzer::type_coercion::TypeCoercion;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_planner::{DefaultPhysicalPlanner, PhysicalPlanner};
-use snowmock_core::SfError;
+use snowmock_core::{SfError, SfResult};
 
 use crate::date_trunc::{civil_from_days, instant, local};
 use crate::lazy;
@@ -257,8 +257,18 @@ fn from_wall(wall: i128, tz: Tz, string: bool) -> Option<i64> {
     i64::try_from(out).ok()
 }
 
+/// The offset from UTC of the time zone `name` at an instant, in nanoseconds.
+pub(crate) fn offset_at(nanos: i128, name: &str) -> SfResult<i128> {
+    let tz = zone(name).map_err(|e| SfError::internal(e.to_string()))?;
+    let wall = i64::try_from(nanos)
+        .ok()
+        .and_then(|ns| local(ns, Some(&tz)));
+    wall.map(|wall| wall - nanos)
+        .ok_or_else(|| SfError::internal(format!("no wall clock in {name} for {nanos}")))
+}
+
 /// A `TIMESTAMP_LTZ` as text, in the default output format.
-fn format_ltz(wall: i128, offset: i128) -> String {
+pub(crate) fn format_ltz(wall: i128, offset: i128) -> String {
     let (year, month, day) = civil_from_days(i64::try_from(wall.div_euclid(DAY)).unwrap_or(0));
     let millis = wall.rem_euclid(DAY) / 1_000_000;
     let (hour, minute, second, milli) = (
