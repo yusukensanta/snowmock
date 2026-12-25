@@ -337,7 +337,7 @@ mod tests {
             &app,
             "/queries/v1/query-request",
             Some(&token),
-            Some(json!({"sqlText": "grant usage on database d to role r"})),
+            Some(json!({"sqlText": "show databases history"})),
         )
         .await;
         assert_eq!(res["success"], false);
