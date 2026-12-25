@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.14.13](https://github.com/yusukensanta/snowmock/compare/v0.14.12...v0.14.13) (2026-12-25)
+
+
+### Bug Fixes
+
+* **sql:** write quoted identifiers out so that they read back the same ([#397](https://github.com/yusukensanta/snowmock/issues/397)) ([58e1e3d](https://github.com/yusukensanta/snowmock/commit/58e1e3d7824eb229642edb74409d6820b749cfe0))
+
 ## [0.14.12](https://github.com/yusukensanta/snowmock/compare/v0.14.11...v0.14.12) (2026-12-25)
 
 
