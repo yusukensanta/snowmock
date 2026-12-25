@@ -23,7 +23,7 @@ pub mod typed;
 pub use load::LoadedFile;
 pub use memory::MemoryStore;
 pub use model::{
-    ColumnDef, CreateMode, Created, Database, Schema, Table, TableKind, already_exists,
+    ColumnDef, CreateMode, Created, Database, Identity, Schema, Table, TableKind, already_exists,
     does_not_exist,
 };
 pub use object::{CatalogObject, ObjectKey};

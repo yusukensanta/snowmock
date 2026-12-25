@@ -488,6 +488,17 @@ fn table_columns(t: &Table) -> impl Iterator<Item = Row> + '_ {
             .optional("COMMENT", c.comment.as_deref())
             // Tables have no virtual or partition columns here.
             .text("KIND", "COLUMN");
+        let row = match c.identity {
+            Some(identity) => row
+                .yes_no("IS_IDENTITY", true)
+                // The only kind Snowflake has: a value that is given wins.
+                .text("IDENTITY_GENERATION", "BY DEFAULT")
+                .text("IDENTITY_START", &identity.start.to_string())
+                .text("IDENTITY_INCREMENT", &identity.increment.to_string())
+                .yes_no("IDENTITY_CYCLE", false)
+                .yes_no("IDENTITY_ORDERED", identity.order == Some(true)),
+            None => row.yes_no("IS_IDENTITY", false),
+        };
         type_columns(row, c.ty)
     })
 }
@@ -537,6 +548,12 @@ mod tests {
         );
         id.nullable = false;
         id.default = Some("0".into());
+        id.identity = Some(crate::Identity {
+            start: 5,
+            increment: -2,
+            order: Some(true),
+            next: 5,
+        });
         let mut name = ColumnDef::new("NAME", SfType::Varchar { length: 20 });
         name.comment = Some("who".into());
         let table = Table {
@@ -814,6 +831,46 @@ mod tests {
                     Value::Null,
                     t("COLUMN"),
                 ],
+            ]
+        );
+    }
+
+    #[test]
+    fn columns_says_which_columns_are_identity_columns() {
+        let view = view("COLUMNS").unwrap();
+        let rows = rows(&store(), "DB", view).unwrap();
+        let names = [
+            "COLUMN_NAME",
+            "IS_IDENTITY",
+            "IDENTITY_GENERATION",
+            "IDENTITY_START",
+            "IDENTITY_INCREMENT",
+            "IDENTITY_CYCLE",
+            "IDENTITY_ORDERED",
+        ];
+        let t = |s: &str| Value::text(s);
+        assert_eq!(
+            pick(view, &rows[0], &names),
+            vec![
+                t("ID"),
+                t("YES"),
+                t("BY DEFAULT"),
+                t("5"),
+                t("-2"),
+                t("NO"),
+                t("YES")
+            ]
+        );
+        assert_eq!(
+            pick(view, &rows[1], &names),
+            vec![
+                t("NAME"),
+                t("NO"),
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                Value::Null
             ]
         );
     }

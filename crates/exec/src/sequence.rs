@@ -1,7 +1,9 @@
 //! `<sequence>.NEXTVAL`, as an engine function.
 //!
 //! The query rewrite (`snowmock_sql`, `sequence.rs`) turns each reference to a
-//! sequence into `snowmock_nextval('<db>', '<schema>', '<name>')`. A sequence's
+//! sequence into `snowmock_nextval('<db>', '<schema>', '<name>')`, and the
+//! service writes the same call with a fourth name, a column's, where a row
+//! needs the value of an `AUTOINCREMENT` / `IDENTITY` column. A sequence's
 //! state is metadata, which the engine doesn't have, so the function asks a
 //! [`Sequences`] that the service gave the engine: for every batch of rows it
 //! takes as many values as the batch has rows, in one step.
@@ -25,7 +27,8 @@ use datafusion::common::internal_err;
 use datafusion::error::{DataFusionError, Result};
 use datafusion::execution::context::SessionContext;
 use datafusion::logical_expr::{
-    ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility,
+    ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TypeSignature,
+    Volatility,
 };
 use snowmock_core::{SfError, SfResult};
 use snowmock_sql::NEXTVAL_FUNCTION;
@@ -35,12 +38,14 @@ const PRECISION: u8 = 19;
 
 /// Where sequences hand out their values.
 pub trait Sequences: Send + Sync + std::fmt::Debug {
-    /// Takes `count` values of the sequence `name` (database, schema, name):
-    /// the first one and the step to the next.
+    /// Takes `count` values: the first one and the step to the next. `name`
+    /// is a sequence (database, schema, name) or, with a fourth part, an
+    /// `AUTOINCREMENT` / `IDENTITY` column of a table.
     ///
     /// # Errors
-    /// When the sequence doesn't exist (any more) or has run out of values.
-    fn take(&self, name: &[String; 3], count: u64) -> SfResult<(i64, i64)>;
+    /// When the sequence or column doesn't exist (any more) or has run out
+    /// of values.
+    fn take(&self, name: &[String], count: u64) -> SfResult<(i64, i64)>;
 }
 
 /// Registers the function in a statement's session, if the engine has a
@@ -51,7 +56,10 @@ pub(crate) fn register(ctx: &SessionContext, source: Option<Arc<dyn Sequences>>)
     if let Some(source) = source {
         ctx.register_udf(ScalarUDF::from(NextVal {
             source,
-            signature: Signature::any(3, Volatility::Volatile),
+            signature: Signature::one_of(
+                vec![TypeSignature::Any(3), TypeSignature::Any(4)],
+                Volatility::Volatile,
+            ),
         }));
     }
 }
@@ -90,7 +98,7 @@ impl ScalarUDFImpl for NextVal {
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let mut name = Vec::with_capacity(3);
+        let mut name = Vec::with_capacity(4);
         for arg in &args.args {
             let ColumnarValue::Scalar(part) = arg else {
                 return internal_err!("{NEXTVAL_FUNCTION} takes constant names");
@@ -100,9 +108,6 @@ impl ScalarUDFImpl for NextVal {
             };
             name.push(part.to_string());
         }
-        let Ok(name) = <[String; 3]>::try_from(name) else {
-            return internal_err!("{NEXTVAL_FUNCTION} takes three names");
-        };
         let rows = u64::try_from(args.number_rows).unwrap_or(u64::MAX);
         let (first, step) = self
             .source
@@ -139,7 +144,7 @@ mod tests {
     struct OneSequence(Mutex<i64>);
 
     impl Sequences for OneSequence {
-        fn take(&self, name: &[String; 3], count: u64) -> SfResult<(i64, i64)> {
+        fn take(&self, name: &[String], count: u64) -> SfResult<(i64, i64)> {
             if name[2] != "SEQ" {
                 return Err(SfError::new("002003", "02000", "no such sequence"));
             }

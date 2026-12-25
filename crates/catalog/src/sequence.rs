@@ -163,6 +163,54 @@ pub fn next_values(
     Ok(Some(block))
 }
 
+/// Hands out `count` values of the `AUTOINCREMENT` / `IDENTITY` column
+/// `column` of `table` (database, schema, name) and moves it past them.
+/// `None` when the table or the column is gone, or the column is no such
+/// column any more.
+///
+/// # Errors
+/// `SNOWMOCK-0001` when the next value after the block doesn't fit a 64-bit
+/// integer: the statement fails and the column's sequence stays where it was.
+pub fn next_identity_values(
+    store: &dyn MetadataStore,
+    table: (&str, &str, &str),
+    column: &str,
+    count: u64,
+) -> SfResult<Option<Block>> {
+    let _one_at_a_time = hold();
+    let (database, schema, name) = table;
+    let Some(mut stored) = store.table(database, schema, name)? else {
+        return Ok(None);
+    };
+    let Some(identity) = stored
+        .columns
+        .iter_mut()
+        .find(|c| c.name == column)
+        .and_then(|c| c.identity.as_mut())
+    else {
+        return Ok(None);
+    };
+    let block = Block {
+        first: identity.next,
+        increment: identity.increment,
+    };
+    if count == 0 {
+        return Ok(Some(block));
+    }
+    identity.next = i64::try_from(count)
+        .ok()
+        .and_then(|count| count.checked_mul(block.increment))
+        .and_then(|span| block.first.checked_add(span))
+        .ok_or_else(|| {
+            SfError::not_supported(format!(
+                "A value of the identity column '{column}' of '{database}.{schema}.{name}' \
+                 outside the range of a 64-bit integer"
+            ))
+        })?;
+    store.update_table(table, stored)?;
+    Ok(Some(block))
+}
+
 /// The columns of `SHOW SEQUENCES` and of `DESCRIBE SEQUENCE`.
 pub const SHOW_SEQUENCES: &[ShowColumn] = &[
     ltz("created_on"),
@@ -327,6 +375,65 @@ mod tests {
         assert_eq!(failed.code, "SNOWMOCK-0001");
         let shown = show(&store.objects(KIND, None, None).unwrap()).unwrap();
         assert_eq!(shown.rows[0][4], integer_value(i64::MAX));
+    }
+
+    #[test]
+    fn an_identity_column_has_a_sequence_of_its_own() {
+        use crate::{ColumnDef, Identity, Table, TableKind};
+        use snowmock_core::SfType;
+
+        let store = store_with("SEQ", &[]);
+        let mut id = ColumnDef::new("ID", SfType::INTEGER);
+        id.identity = Some(Identity {
+            start: 10,
+            increment: 5,
+            order: None,
+            next: 10,
+        });
+        let table = Table {
+            database: "DB".into(),
+            schema: "S".into(),
+            name: "T".into(),
+            kind: TableKind::Permanent,
+            created_on: Timestamp::from_micros(0),
+            owner: "R".into(),
+            comment: None,
+            columns: vec![id, ColumnDef::new("V", SfType::INTEGER)],
+        };
+        store.create_table(table, CreateMode::Fail).unwrap();
+        let t = ("DB", "S", "T");
+        let block = |column, count| next_identity_values(&store, t, column, count).unwrap();
+        assert_eq!(
+            block("ID", 2),
+            Some(Block {
+                first: 10,
+                increment: 5
+            })
+        );
+        assert_eq!(
+            block("ID", 1),
+            Some(Block {
+                first: 20,
+                increment: 5
+            })
+        );
+        assert_eq!(block("V", 1), None);
+        assert_eq!(block("NONE", 1), None);
+        assert_eq!(
+            next_identity_values(&store, ("DB", "S", "X"), "ID", 1).unwrap(),
+            None
+        );
+        let stored = store.table("DB", "S", "T").unwrap().unwrap();
+        assert_eq!(stored.columns[0].identity.unwrap().next, 25);
+        assert_eq!(
+            stored.columns[0].identity.unwrap().describe(),
+            "IDENTITY START 10 INCREMENT 5 NOORDER"
+        );
+        // The sequence of the same schema is another one.
+        assert_eq!(
+            next_values(&store, &key("SEQ"), 1).unwrap().unwrap().first,
+            1
+        );
     }
 
     #[test]
