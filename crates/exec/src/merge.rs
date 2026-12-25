@@ -22,6 +22,7 @@ use arrow::datatypes::{DataType, Int64Type};
 use snowmock_core::{SfError, SfResult};
 use snowmock_storage::PartitionInfo;
 
+use crate::sequence;
 use crate::table::ScanCounter;
 use crate::{
     ColumnSpec, Engine, Plan, Planning, ScanStats, StatementTime, TableInput, check_not_null,
@@ -121,9 +122,11 @@ impl Engine {
     ) -> SfResult<Merged> {
         let (sql, time) = (source_sql.to_string(), time.into());
         let (read, storage) = (self.storage.clone(), self.storage.clone());
+        let sequences = self.sequences.clone();
         let plan = async move {
             let counter = Arc::new(ScanCounter::default());
             let ctx = context(&read, &tables, &counter, &time)?;
+            sequence::register(&ctx, sequences);
             let plan = Plan::new(&ctx, &sql, &time.time_zone, &[]).await?;
             Ok((plan, target, merge, time, counter))
         };
