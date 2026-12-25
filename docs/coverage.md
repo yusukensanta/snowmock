@@ -1129,7 +1129,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`FINETUNE ('SHOW') (SNOWFLAKE.CORTEX)`](https://docs.snowflake.com/en/sql-reference/functions/finetune-show) | Not supported |
 | [`FINETUNE (SNOWFLAKE.CORTEX)`](https://docs.snowflake.com/en/sql-reference/functions/finetune-snowflake-cortex) | Not supported |
 | [`FIRST_VALUE`](https://docs.snowflake.com/en/sql-reference/functions/first_value) | Works |
-| [`FLATTEN`](https://docs.snowflake.com/en/sql-reference/functions/flatten) | Not supported |
+| [`FLATTEN`](https://docs.snowflake.com/en/sql-reference/functions/flatten) | Emulated |
 | [`FLOOR`](https://docs.snowflake.com/en/sql-reference/functions/floor) | Emulated |
 | [`FL_FILTER_PAGES`](https://docs.snowflake.com/en/sql-reference/functions/fl_filter_pages) | Not supported |
 | [`FL_GET_CONTENT_TYPE`](https://docs.snowflake.com/en/sql-reference/functions/fl_get_content_type) | Not supported |

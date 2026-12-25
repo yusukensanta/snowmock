@@ -187,3 +187,26 @@ def test_constructors_and_array_agg(cur):
     assert types(cur) == ["ARRAY", "ARRAY", "ARRAY", "VARIANT", "VARIANT"]
     assert cur.fetchone() == ('[\n  "y",\n  "x"\n]', "[\n  1,\n  2,\n  3\n]", "[]", None, "[\n  1\n]")
 
+
+def test_flatten(cur):
+    cur.execute(
+        """insert into events (id, v) select column1, parse_json(column2) from values
+             (1, '{"tags": ["x", "y"], "dims": {"w": 2, "h": 3}}'), (2, '{"tags": []}'), (3, null)"""
+    )
+    cur.execute("select * from table(flatten(input => parse_json('[10, {\"k\": 1}]'))) order by index")
+    assert [c.name for c in cur.description] == ["SEQ", "KEY", "PATH", "INDEX", "VALUE", "THIS"]
+    assert types(cur) == ["FIXED", "TEXT", "TEXT", "FIXED", "VARIANT", "VARIANT"]
+    rows = cur.fetchall()
+    assert [r[:4] for r in rows] == [(1, None, "[0]", 0), (1, None, "[1]", 1)]
+    assert rows[1][4] == '{\n  "k": 1\n}'
+
+    cur.execute("select e.id, t.index, t.value::string from events e, lateral flatten(input => e.v:tags) t order by e.id, t.index")
+    assert cur.fetchall() == [(1, 0, "x"), (1, 1, "y")]
+    cur.execute("select id, f.value::string from events, table(flatten(input => v:tags, outer => true)) f order by id, f.index")
+    assert cur.fetchall() == [(1, "x"), (1, "y"), (2, None), (3, None)]
+    cur.execute("select d.key, d.value::int from events e, lateral flatten(input => e.v:dims) d where e.id = %s order by d.key", (1,))
+    assert cur.fetchall() == [("h", 3), ("w", 2)]
+    with pytest.raises(DatabaseError) as e:
+        cur.execute("select id from events e left join lateral flatten(input => e.v) f on true")
+    assert "is not supported by snowmock yet" in str(e.value)
+

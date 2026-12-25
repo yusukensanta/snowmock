@@ -132,7 +132,7 @@ Done when a query profile shows pruned partitions.
 - 🟡 Snowflake's error codes
 - ⬜ `DATEADD`, `DATEDIFF`, `TO_NUMBER`, `LISTAGG` and many other common functions
 - ⬜ Format strings in `TO_CHAR`, `TO_DATE` and `TO_TIMESTAMP` (#355)
-- 🟡 `VARIANT`, `OBJECT` and `ARRAY` columns, `PARSE_JSON`, `TO_JSON` and casts and path access ([semi-structured](internals/semi-structured.md), [ADR 0012](adr/0012-semi-structured-values-as-json-text.md)); comparing two values (#425), most array and object functions and `FLATTEN` are missing
+- 🟡 `VARIANT`, `OBJECT` and `ARRAY` columns, `PARSE_JSON`, casts, path access, the constructors, `ARRAY_AGG` and `FLATTEN` ([semi-structured](internals/semi-structured.md), [ADR 0012](adr/0012-semi-structured-values-as-json-text.md)); comparing two values (#425), dates inside a `VARIANT` (#426) and most array and object functions are missing
 - ⬜ `TABLE(…)` functions, `PIVOT`, `TOP`, `LIKE ANY`
 - 🟡 User-defined functions and procedures are stored, and can't be called
 - ⬜ `EXECUTE IMMEDIATE`

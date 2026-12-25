@@ -157,6 +157,7 @@ impl VisitorMut for Normalize<'_> {
     }
 
     fn pre_visit_table_factor(&mut self, factor: &mut TableFactor) -> ControlFlow<()> {
+        flatten_factor(factor);
         if let TableFactor::NestedJoin {
             table_with_joins, ..
         } = factor
@@ -614,6 +615,126 @@ fn timestamp_tz_cast(expr: &mut Expr) {
             Expr::value(sqlparser::ast::Value::Boolean(try_)),
         ],
     );
+}
+
+/// The output columns of `FLATTEN`.
+const FLATTEN_COLUMNS: [&str; 6] = ["SEQ", "KEY", "PATH", "INDEX", "VALUE", "THIS"];
+
+/// The arguments of a `FLATTEN` as the five that the engine function takes:
+/// the input, then `PATH`, `OUTER`, `RECURSIVE` and `MODE` with their
+/// defaults. `None` for arguments it doesn't have, which are left to fail.
+fn flatten_arguments(args: &[FunctionArg]) -> Option<Vec<Expr>> {
+    use sqlparser::ast::Value;
+    let mut input = None;
+    let mut options = [
+        (
+            "PATH",
+            Expr::value(Value::SingleQuotedString(String::new())),
+        ),
+        ("OUTER", Expr::value(Value::Boolean(false))),
+        ("RECURSIVE", Expr::value(Value::Boolean(false))),
+        (
+            "MODE",
+            Expr::value(Value::SingleQuotedString("BOTH".into())),
+        ),
+    ];
+    let mut seen = Vec::new();
+    for arg in args {
+        match arg {
+            FunctionArg::Unnamed(FunctionArgExpr::Expr(value)) if args.len() == 1 => {
+                input = Some(value.clone());
+            }
+            FunctionArg::Named {
+                name,
+                arg: FunctionArgExpr::Expr(value),
+                ..
+            } => {
+                let name = name.value.to_ascii_uppercase();
+                if seen.contains(&name) {
+                    return None;
+                }
+                if name == "INPUT" {
+                    input = Some(value.clone());
+                } else {
+                    let option = options.iter_mut().find(|(option, _)| *option == name)?;
+                    option.1 = value.clone();
+                }
+                seen.push(name);
+            }
+            _ => return None,
+        }
+    }
+    let mut all = vec![input?];
+    all.extend(options.into_iter().map(|(_, value)| value));
+    Some(all)
+}
+
+/// `FLATTEN(INPUT => v, …)` in a `FROM` clause (also inside `TABLE(…)` and
+/// after `LATERAL`), as a lateral subquery that unnests one list for each of
+/// its columns side by side:
+/// `LATERAL (SELECT unnest(snowmock_flatten(v, …, 'SEQ')) AS "SEQ", …)`.
+/// The engine has no table function that reads the row beside it.
+fn flatten_factor(factor: &mut TableFactor) {
+    use sqlparser::ast::Value;
+    let is_flatten = |name: &ObjectName| name.to_string().eq_ignore_ascii_case("flatten");
+    let (args, alias) = match factor {
+        TableFactor::Function {
+            name, args, alias, ..
+        } if is_flatten(name) => (args.clone(), alias.take()),
+        TableFactor::Table {
+            name,
+            args: Some(args),
+            alias,
+            ..
+        } if is_flatten(name) => (args.args.clone(), alias.take()),
+        TableFactor::TableFunction {
+            expr: Expr::Function(f),
+            alias,
+        } if is_flatten(&f.name) => {
+            let FunctionArguments::List(list) = &f.args else {
+                return;
+            };
+            (list.args.clone(), alias.take())
+        }
+        _ => return,
+    };
+    let restore = |factor: &mut TableFactor, alias| {
+        if let TableFactor::Function { alias: a, .. }
+        | TableFactor::Table { alias: a, .. }
+        | TableFactor::TableFunction { alias: a, .. } = factor
+        {
+            *a = alias;
+        }
+    };
+    let Some(arguments) = flatten_arguments(&args) else {
+        restore(factor, alias);
+        return;
+    };
+    let items: Vec<String> = FLATTEN_COLUMNS
+        .iter()
+        .map(|column| format!("0 AS \"{column}\""))
+        .collect();
+    let Ok(Expr::Subquery(mut subquery)) =
+        limits::parse_expr(&format!("(SELECT {})", items.join(", ")))
+    else {
+        restore(factor, alias);
+        return;
+    };
+    if let SetExpr::Select(select) = subquery.body.as_mut() {
+        for (item, column) in select.projection.iter_mut().zip(FLATTEN_COLUMNS) {
+            if let SelectItem::ExprWithAlias { expr, .. } = item {
+                let mut all = arguments.clone();
+                all.push(Expr::value(Value::SingleQuotedString(column.into())));
+                *expr = call("unnest", vec![call("snowmock_flatten", all)]);
+            }
+        }
+    }
+    *factor = TableFactor::Derived {
+        lateral: true,
+        subquery,
+        alias,
+        sample: None,
+    };
 }
 
 /// A path into a semi-structured value (`v:a.b`, `v['a']`, `v[0]`), as nested
