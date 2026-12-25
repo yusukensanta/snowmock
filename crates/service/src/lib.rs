@@ -7916,6 +7916,13 @@ mod tests {
             let sql = format!("select id from t where {filter}");
             assert_eq!(scan(&sql).partitions_scanned, scanned, "{filter}");
         }
+        // A condition from a select list, also below a `NOT`.
+        for sql in [
+            "select id from (select id, id >= 5 and ln(id) > 1 b from t) where b",
+            "select id from (select id, id < 5 or ln(id) < 1 b from t) where not b",
+        ] {
+            assert_eq!(scan(sql).partitions_scanned, 1, "{sql}");
+        }
         // A pattern that isn't valid fails, although no text starts like it.
         let sql = "select id from t where regexp_like(note, 'qqq(')";
         let failure = svc.execute(&token, sql).unwrap_err();

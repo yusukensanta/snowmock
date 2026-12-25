@@ -2,9 +2,10 @@
 //!
 //! With a seed the values are the same each time the statement runs, and two
 //! calls with one seed agree on every row, unless one is in a branch that not every
-//! row takes: a call counts the rows that reach it (recorded on Snowflake, #384). A
-//! value depends on the seed and on that count, so a statement with a seeded call runs in one
-//! thread ([`is_seeded`]). The numbers aren't Snowflake's.
+//! row takes: a call counts the rows that reach it (recorded on Snowflake, #384). Each
+//! reading of a CTE counts apart ([`count_apart`]). A value depends on the seed and on that
+//! count, so a statement with a seeded call runs in one thread ([`is_seeded`]). The numbers
+//! aren't Snowflake's.
 
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hash, Hasher};
@@ -13,7 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use arrow::array::Int64Array;
 use arrow::datatypes::{DataType, Field, FieldRef};
-use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{DFSchema, ScalarValue};
 use datafusion::error::Result;
 use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawScalarExpr};
@@ -24,6 +25,7 @@ use datafusion::logical_expr::{
 use snowmock_core::SfError;
 
 use crate::int_args::{constant_integer, constant_value, sf};
+use crate::ltz::map_named;
 use crate::value_windows::{not_constant, written};
 
 const NAME: &str = "random";
@@ -139,6 +141,30 @@ impl ExprPlanner for Planner {
         let random = ScalarUDF::from(Random::new(Some(seed)));
         Ok(PlannerResult::Planned(random.call(vec![])))
     }
+}
+
+/// `plan`, which is optimized, with a count of rows of its own for each call with a seed. A CTE
+/// that is read twice has given its calls to both copies, whose values are the same on
+/// Snowflake (recorded, #384).
+pub(crate) fn count_apart(plan: LogicalPlan) -> Result<LogicalPlan> {
+    if !is_seeded(&plan)? {
+        return Ok(plan);
+    }
+    let plan = plan.transform_up_with_subqueries(|node| {
+        map_named(node, |e| {
+            e.transform_up(|e| {
+                let Expr::ScalarFunction(f) = &e else {
+                    return Ok(Transformed::no(e));
+                };
+                let Some(random) = f.func.inner().downcast_ref::<Random>() else {
+                    return Ok(Transformed::no(e));
+                };
+                let random = ScalarUDF::from(Random::new(random.seed));
+                Ok(Transformed::yes(random.call(vec![])))
+            })
+        })
+    })?;
+    Ok(plan.data)
 }
 
 /// Whether `plan` has a call with a seed.

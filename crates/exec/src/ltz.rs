@@ -53,8 +53,8 @@ use snowmock_core::SfError;
 
 use crate::date_trunc::{civil_from_days, instant, local};
 use crate::lazy;
-use crate::outer_refs;
 use crate::widths::{self, Width};
+use crate::{outer_refs, random};
 
 const DAY: i128 = 86_400_000_000_000;
 const SECOND: i128 = 1_000_000_000;
@@ -651,7 +651,8 @@ impl QueryPlanner for ReadZulu {
         let read = plan.clone().transform_up_with_subqueries(|node| {
             crate::long::balance(node)?.transform_data(|node| read_zulu(node, &self.time_zone))
         })?;
-        let bound = lazy::bind(read.data, session.execution_props())?;
+        let counted = random::count_apart(read.data)?;
+        let bound = lazy::bind(counted, session.execution_props())?;
         DefaultPhysicalPlanner::default()
             .create_physical_plan(&bound, session)
             .await

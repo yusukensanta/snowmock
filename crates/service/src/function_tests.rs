@@ -582,6 +582,189 @@ fn bad_input_from_a_column_fails() {
     errors(&session(), "", &cases);
 }
 
+/// A condition that stands at several places of a chain keeps the guard that each has
+/// (recorded on Snowflake). The engine's simplifier would take it out in front of them.
+#[test]
+fn a_condition_written_twice_keeps_its_guards() {
+    let t = "(select column1 id, column2 x, column3 k, column4 s from values (1, 1, 'a', '1'), \
+        (2, 2, 'b', '2'), (3, 3, 'a', '3'), (4, -5, 'c', 'abc'), (5, 0, 'c', 'x'))";
+    let mut cases = Vec::new();
+    for (fails, want) in [
+        ("ln(x) > 0.5", "0, 1, 1, 0, 0"),
+        ("sqrt(x) > 1", "0, 1, 1, 0, 0"),
+        ("10 / (x - 0) > 4", "1, 1, 0, 0, 0"),
+        ("s::int > 1", "0, 1, 1, 0, 0"),
+        ("not (ln(x) <= 0.5)", "0, 1, 1, 0, 0"),
+        ("0.5 < ln(x)", "0, 1, 1, 0, 0"),
+    ] {
+        for condition in [
+            format!("(k = 'a' and {fails}) or (k = 'b' and {fails})"),
+            format!("(k = 'a' and {fails}) or (k = 'b' and {fails}) or (k = 'd' and {fails})"),
+            format!("k <> 'c' and ({fails} and k <> 'c')"),
+            format!("k <> 'c' and {fails} and (k = 'd' or {fails})"),
+            format!("k <> 'c' and ((k = 'a' and {fails}) or (k = 'b' and {fails}))"),
+            format!("not ((k = 'c' or not ({fails})) and (k = 'c' or not ({fails})))"),
+            format!(
+                "(k = 'a' and {fails}) or exists (select 1 where false) or (k = 'b' and {fails})"
+            ),
+        ] {
+            cases.push((
+                format!("iff({condition}, 1, 0) from {t} order by id"),
+                want.to_string(),
+            ));
+            cases.push((
+                format!("case when {condition} then 1 else 0 end from {t} order by id"),
+                want.to_string(),
+            ));
+        }
+        let ones = |want: &str| {
+            let ids = want.split(", ").zip(1..).filter(|(one, _)| *one == "1");
+            ids.map(|(_, id)| id.to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let twice = format!("(k = 'a' and {fails}) or (k = 'b' and {fails})");
+        cases.push((
+            format!("id from {t} where iff({twice}, true, false) order by id"),
+            ones(want),
+        ));
+        cases.push((
+            format!("id from (select id, {twice} b from {t}) where b order by id"),
+            ones(want),
+        ));
+        cases.push((
+            format!("id from {t} where {fails} and x > 0 and (s = '2' and {fails}) order by id"),
+            "2".to_string(),
+        ));
+        cases.push((
+            format!("count(*) from {t} group by iff({twice}, 1, 0) order by 1"),
+            "2, 3".to_string(),
+        ));
+        cases.push((
+            format!(
+                "iff((k <> 'a' or {fails}) and (k <> 'b' or {fails}), 1, 0) from {t} order by id"
+            ),
+            format!("{}1, 1", &want[..want.len() - 4]),
+        ));
+    }
+    let cases: Vec<_> = cases
+        .iter()
+        .map(|(sql, want)| (sql.as_str(), want.as_str()))
+        .collect();
+    values(&session(), "", &cases);
+}
+
+/// A NULL ends an `AND` in the condition of a `CASE` or `IFF`, also in one that stands there
+/// twice, which the engine computes once.
+#[test]
+fn a_null_guards_in_a_condition_written_twice() {
+    let t = "(select column1 id, column2 x, column3 y from values (1, 2, null), (2, 1, 1), \
+        (3, 5, null))";
+    values(
+        &session(),
+        "",
+        &[
+            (
+                &format!(
+                    "case when (y > 0 and acos(x) = 0) or id = 7 or (y > 0 and acos(x) = 0) \
+                     then 'y' else 'n' end from {t} order by id"
+                ),
+                "'n', 'y', 'n'",
+            ),
+            // Of constants only.
+            (
+                "count(*) from values (1), (2) group by iff(not false or iff(true, 1, 0) = 1, 1, 0)",
+                "2",
+            ),
+            (
+                "iff(null and to_date('2024-01-01') > '2023-01-01', 1, 0)",
+                "0",
+            ),
+            (
+                &format!(
+                    "iff((y > 0 and acos(x) = 0) or not (id = 7 or (y > 0 and acos(x) = 0)), 1, 0) \
+                     from {t} where y is not null order by id"
+                ),
+                "1",
+            ),
+        ],
+    );
+}
+
+/// Conditions of a filter that can fail are evaluated in the order written, after those
+/// that can't (the last two are recorded on Snowflake).
+#[test]
+fn conditions_that_can_fail_keep_their_order() {
+    let t = "(select column1 id, column2 x, column3 s from values (1, 0.5, 'x'), (2, 1, 'abc'), \
+        (3, 0, '3'), (4, -5, 'abc'), (5, 3, '5'))";
+    let u = "(select column1 id, column2 x, column3 s from values (1, 1, '1'), (2, 2, '2'), \
+        (3, 3, '3'), (4, -5, 'abc'), (5, 0, 'x'))";
+    values(
+        &session(),
+        "",
+        &[
+            (
+                &format!("id from {t} where x between -1 and 1 and acos(x) > 1.1 and s::int > 1"),
+                "3",
+            ),
+            (
+                &format!("id from {t} where acos(x) > 1.1 and s::int > 1 and x between -1 and 1"),
+                "3",
+            ),
+            (
+                &format!("id from {t} where x > 0 and ln(x) > 0.5 and s::int > 1"),
+                "5",
+            ),
+            (
+                &format!("id from {t} where x > 0 and log(2, x) > 0.5 and s::int > 1"),
+                "5",
+            ),
+            (
+                &format!(
+                    "id from (select * from {t} where x > 0 and ln(x) > 0.5) where s::int > 1"
+                ),
+                "5",
+            ),
+            (
+                &format!(
+                    "a.id from {t} a join (select 5 id) b on a.id = b.id \
+                 where a.x > 0 and ln(a.x) > 0.5 and a.s::int > 1"
+                ),
+                "5",
+            ),
+            (
+                &format!("id from {u} where x <> 0 and 10 / x > 4 and s::int > 1"),
+                "2",
+            ),
+            (
+                &format!("id from {u} where x > 0 and ln(x) > 0.8 and s::int > 1"),
+                "3",
+            ),
+        ],
+    );
+}
+
+/// Both readings of a CTE have the same numbers, as on Snowflake (recorded).
+#[test]
+fn a_seeded_random_is_the_same_in_each_reading() {
+    values(
+        &session(),
+        "",
+        &[
+            (
+                "count(*) from (with c as (select column1 id, random(42) r from values (1), (2), (3)) \
+             select a.id from c a join c b on a.id = b.id where a.r = b.r)",
+                "3",
+            ),
+            (
+                "count(distinct r) from (select random(42) r from (values (1), (2), (3)) \
+             union all select random(42) r from (values (1), (2), (3)))",
+                "3",
+            ),
+        ],
+    );
+}
+
 /// A condition guards the ones after it, those of joins and of the select list.
 #[test]
 #[allow(clippy::too_many_lines)] // one case after the other

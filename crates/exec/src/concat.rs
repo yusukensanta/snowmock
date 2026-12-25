@@ -393,7 +393,7 @@ mod tests {
 
     #[test]
     fn replace_has_the_same_limit() {
-        // The error is recorded (#384), the exact limit isn't.
+        // Recorded for `REPLACE` and `REGEXP_REPLACE` (#384): two characters more fail.
         let n = MAX_STRING / 2;
         let part = "repeat('a', 1024)";
         for (expr, length) in [

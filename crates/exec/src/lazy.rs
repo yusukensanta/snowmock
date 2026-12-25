@@ -50,7 +50,7 @@ use datafusion::physical_expr_common::datum::apply_cmp;
 
 use crate::guard::EARLY;
 use crate::in_order::only;
-use crate::{inside, ltz};
+use crate::{chains, inside, ltz};
 
 /// How deep conditionals must be nested in an argument for it not to be repeated. With
 /// two, a call over one conditional, such as `COALESCE(COALESCE(a, b), c)`, is planned
@@ -228,7 +228,7 @@ impl ScalarUDFImpl for Conditional {
 /// `condition` in a form that is never NULL, so the engine doesn't look into it to tell
 /// whether a `CASE` can be NULL. Not a function: the engine's filter pushdown moves other
 /// conditions before one that calls a function, which they may rely on.
-fn hidden(condition: Expr) -> Expr {
+pub(crate) fn hidden(condition: Expr) -> Expr {
     let is_true = Expr::Literal(ScalarValue::from(true), None);
     binary_expr(condition, Operator::IsNotDistinctFrom, is_true)
 }
@@ -476,6 +476,11 @@ impl ScalarUDFImpl for Between {
 /// ([`inside`]).
 pub(crate) fn bind(plan: LogicalPlan, props: &ExecutionProps) -> Result<LogicalPlan> {
     let bound = plan.transform_up_with_subqueries(|node| {
+        let Transformed {
+            data: node,
+            transformed: rewritten,
+            ..
+        } = chains::node_as_written(node)?;
         // The scan only prunes with its filters.
         let scan = matches!(node, LogicalPlan::TableScan(_));
         let (mut calls, mut conditions) = (false, false);
@@ -495,7 +500,7 @@ pub(crate) fn bind(plan: LogicalPlan, props: &ExecutionProps) -> Result<LogicalP
             Ok(TreeNodeRecursion::Continue)
         })?;
         if !calls && !conditions {
-            return Ok(Transformed::no(node));
+            return Ok(Transformed::new_transformed(node, rewritten));
         }
         let schema = ltz::input_schema(&node)?;
         let mut guarded = guarded.into_iter();
@@ -521,7 +526,7 @@ fn is_and_or(expr: &Expr) -> bool {
 }
 
 /// Whether `expr` has an `AND` or `OR`, other than those it starts with if it `is_guarded`.
-fn has_conditions(expr: &Expr, is_guarded: bool) -> Result<bool> {
+pub(crate) fn has_conditions(expr: &Expr, is_guarded: bool) -> Result<bool> {
     let mut found = false;
     expr.apply(|e| {
         if is_and_or(e) && is_guarded {

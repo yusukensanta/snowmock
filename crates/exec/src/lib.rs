@@ -20,6 +20,7 @@ mod arith;
 mod average;
 mod branches;
 mod cast;
+mod chains;
 mod coerce;
 mod concat;
 mod correlated;
@@ -602,8 +603,9 @@ fn optimizer_rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
     )));
     // Last, since `guard` replaces `push_down_filter` and would drop this one's wrapper.
     let mut rules = grand_totals::optimizer_rules(rules);
-    // Before the engine takes a `BETWEEN` apart.
+    // Before the engine takes a `BETWEEN` apart, or moves a condition before its guard.
     rules.insert(0, Arc::new(lazy::KeepBetween));
+    rules.insert(1, Arc::new(chains::KeepChains));
     rules
 }
 

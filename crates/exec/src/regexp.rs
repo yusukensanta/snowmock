@@ -31,9 +31,10 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use arrow::array::{ArrayRef, BooleanArray, Int64Array, StringBuilder};
-use arrow::datatypes::DataType;
+use arrow::datatypes::{DataType, Field};
 use datafusion::common::{exec_err, plan_err};
 use datafusion::error::{DataFusionError, Result};
+use datafusion::logical_expr::simplify::{ExprSimplifyResult, SimplifyContext};
 use datafusion::logical_expr::{
     ColumnarValue, Expr, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility,
 };
@@ -421,9 +422,64 @@ impl Replaced {
         if chars <= MAX_STRING as usize {
             return Ok(());
         }
-        let message = "String '(regexp_replace result)' is too long and would be truncated";
-        Err(sf(SfError::new("100078", "22000", message)))
+        Err(too_long())
     }
+}
+
+/// `REGEXP_REPLACE` of constants that is known to be too long. The engine evaluates constants
+/// again in each of its passes, and once more when the statement runs.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct TooLong {
+    signature: Signature,
+}
+
+impl TooLong {
+    /// A call in place of one with the constants `args`, if that is too long.
+    fn call(replace: &Matcher, args: &[Expr]) -> Option<Expr> {
+        let values: Vec<_> = args.iter().map(Expr::as_literal).collect::<Option<_>>()?;
+        let field = |ty| Arc::new(Field::new("", ty, true));
+        let result = replace.invoke_with_args(ScalarFunctionArgs {
+            arg_fields: values.iter().map(|v| field(v.data_type())).collect(),
+            args: values
+                .into_iter()
+                .map(|v| ColumnarValue::Scalar(v.clone()))
+                .collect(),
+            number_rows: 1,
+            return_field: field(DataType::Utf8),
+            config_options: Arc::default(),
+        });
+        let too_long = |e: &DataFusionError| {
+            matches!(e.find_root(), DataFusionError::External(e)
+                if e.downcast_ref::<SfError>().is_some_and(|e| e.code == "100078"))
+        };
+        result.is_err_and(|e| too_long(&e)).then(|| {
+            let signature = Signature::nullary(Volatility::Immutable);
+            ScalarUDF::from(Self { signature }).call(vec![])
+        })
+    }
+}
+
+impl ScalarUDFImpl for TooLong {
+    fn name(&self) -> &'static str {
+        "snowmock_too_long"
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, _: &[DataType]) -> Result<DataType> {
+        Ok(DataType::Utf8)
+    }
+
+    fn invoke_with_args(&self, _: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        Err(too_long())
+    }
+}
+
+fn too_long() -> DataFusionError {
+    let message = "String '(regexp_replace result)' is too long and would be truncated";
+    sf(SfError::new("100078", "22000", message))
 }
 
 /// `text` with the matches in it from `position` replaced by `parts`: all of them,
@@ -682,6 +738,17 @@ impl ScalarUDFImpl for Matcher {
 
     fn is_strict(&self) -> bool {
         true
+    }
+
+    fn simplify(&self, args: Vec<Expr>, _: &SimplifyContext) -> Result<ExprSimplifyResult> {
+        // The engine has replaced a call of constants with its result, unless that failed.
+        if self.kind == Kind::Replace
+            && !self.tries
+            && let Some(call) = TooLong::call(self, &args)
+        {
+            return Ok(ExprSimplifyResult::Simplified(call));
+        }
+        Ok(ExprSimplifyResult::Original(args))
     }
 
     fn invoke_with_args(&self, call: ScalarFunctionArgs) -> Result<ColumnarValue> {

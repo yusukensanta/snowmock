@@ -7,8 +7,7 @@
 //! [`crate::guard`]'s: Snowflake moves those about, but evaluates these as written.
 //!
 //! In `SELECT x > 0 AND LN(x) > 0`, outside a condition, Snowflake doesn't protect the
-//! logarithm. Its `NOT (x <= 0 OR LN(x) <= 0)` does run, and the engine's optimizer
-//! makes one of the other, so here both run.
+//! logarithm. Its `NOT (x <= 0 OR LN(x) <= 0)` does run. Here both run.
 
 use std::sync::Arc;
 
@@ -48,6 +47,12 @@ fn guard(expr: &Arc<dyn PhysicalExpr>, schema: &Schema, only_true: bool) -> Resu
         && matches!(binary.op(), Operator::And | Operator::Or)
     {
         return guard_chain(expr, *binary.op(), schema, only_true);
+    }
+    // `a IS NOT DISTINCT FROM true` is true where `a` is.
+    if only_true && let Some(condition) = is_true(expr) {
+        let mut part = guard(condition, schema, true)?;
+        part.changed = true;
+        return Ok(part);
     }
     let call = expr.downcast_ref::<ScalarFunctionExpr>();
     // Its arguments are only the columns that it reads, and it is guarded inside.
@@ -90,14 +95,15 @@ fn is_condition(expr: &Arc<dyn PhysicalExpr>, at: usize, only_true: bool) -> boo
     if let Some(call) = expr.downcast_ref::<ScalarFunctionExpr>() {
         return only_true && call.name() == iff::CONDITION;
     }
-    let Some(binary) = expr.downcast_ref::<BinaryExpr>() else {
-        return false;
-    };
-    let is_true = |e: &Arc<dyn PhysicalExpr>| {
-        let literal = e.downcast_ref::<Literal>();
-        literal.is_some_and(|literal| *literal.value() == ScalarValue::from(true))
-    };
-    *binary.op() == Operator::IsNotDistinctFrom && at == 0 && is_true(binary.right())
+    at == 0 && is_true(expr).is_some()
+}
+
+/// The condition that `expr` asks whether it is true, as [`crate::lazy`] writes that.
+fn is_true(expr: &Arc<dyn PhysicalExpr>) -> Option<&Arc<dyn PhysicalExpr>> {
+    let binary = expr.downcast_ref::<BinaryExpr>()?;
+    let literal = binary.right().downcast_ref::<Literal>()?;
+    (*binary.op() == Operator::IsNotDistinctFrom && *literal.value() == ScalarValue::from(true))
+        .then_some(binary.left())
 }
 
 /// [`guard`] for the sides that `op` joins in `expr`.

@@ -70,6 +70,7 @@ use datafusion::physical_plan::joins::{HashJoinExec, NestedLoopJoinExec};
 use datafusion::physical_plan::projection::ProjectionExec;
 use snowmock_sql::{CAST_BINARY_LENGTH, CAST_VARCHAR_LENGTH};
 
+use crate::chains;
 use crate::domains;
 use crate::guarded_filter::GuardedFilter;
 use crate::in_order::InOrder;
@@ -134,9 +135,11 @@ impl OptimizerRule for PushDownFilters {
         plan: LogicalPlan,
         config: &dyn OptimizerConfig,
     ) -> Result<Transformed<LogicalPlan>> {
-        let LogicalPlan::Filter(filter) = plan else {
+        let LogicalPlan::Filter(mut filter) = plan else {
             return self.0.rewrite(plan, config)?.transform_data(balance);
         };
+        let opened = chains::start_as_written(std::mem::take(&mut filter.predicate))?;
+        filter.predicate = opened.data;
         // The filters below come first, as the engine has it.
         let mut conditions = split_conjunction_owned(filter.predicate.clone());
         let mut input = Arc::clone(&filter.input);
@@ -176,9 +179,11 @@ impl OptimizerRule for PushDownFilters {
                 pushed.extend(early(&condition, input.schema())?);
             }
         }
+        let reordered = loses_order(&pushed, input.schema());
         let mut plan = match conjunction(pushed) {
             Some(pushed)
                 if !merged
+                    && !reordered
                     && held.is_empty()
                     && pushed == filter.predicate
                     && lazy::ranges(&pushed)?.is_none() =>
@@ -188,8 +193,15 @@ impl OptimizerRule for PushDownFilters {
             Some(pushed) => {
                 let ranges = lazy::ranges(&pushed)?;
                 let has_ranges = ranges.is_some();
-                let filter = Filter::try_new(ranges.unwrap_or(pushed), input)?;
+                let mut pushed = ranges.unwrap_or(pushed);
+                if reordered {
+                    pushed = Placed::calls(pushed);
+                }
+                let filter = Filter::try_new(pushed, input)?;
                 let mut plan = self.0.rewrite(LogicalPlan::Filter(filter), config)?;
+                if reordered {
+                    plan.data = Placed::removed(plan.data)?;
+                }
                 if has_ranges {
                     plan.data = lazy::calls(plan.data)?;
                 }
@@ -204,7 +216,105 @@ impl OptimizerRule for PushDownFilters {
         if let Some(held) = conjunction(held) {
             plan.data = LogicalPlan::Filter(Filter::try_new(held, Arc::new(plan.data))?);
         }
+        plan.transformed |= opened.transformed;
         plan.transform_data(balance)
+    }
+}
+
+/// Whether the engine's filter pushdown would move one of `conditions` that can fail before
+/// another one: it puts those with a call or a pattern last.
+fn loses_order(conditions: &[Expr], schema: &DFSchema) -> bool {
+    let mut any_last = false;
+    conditions.iter().any(|condition| {
+        let last = condition.exists(|e| {
+            Ok(match e {
+                Expr::ScalarFunction(f) => f.func.name() != BETWEEN,
+                Expr::BinaryExpr(b) => {
+                    !(b.op.is_logic_operator()
+                        || b.op.supports_propagation()
+                        || b.op.is_numerical_operators())
+                }
+                Expr::Like(_)
+                | Expr::SimilarTo(_)
+                | Expr::Exists(_)
+                | Expr::InSubquery(_)
+                | Expr::ScalarSubquery(_) => true,
+                _ => false,
+            })
+        });
+        // The closure never fails.
+        if last.unwrap_or(true) {
+            // Snowflake evaluates `Text` late too.
+            any_last |= class_of(condition, schema).is_none_or(|(class, _)| class != Class::Text);
+            return false;
+        }
+        any_last
+            && compared_column(condition).is_none()
+            && class_of(condition, schema).is_none_or(|(class, _)| class >= Class::Number)
+    })
+}
+
+/// The call that each condition of a filter is in while the engine's filter pushdown runs,
+/// which then keeps their order: it puts those with a call last, and all have one.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct Placed {
+    signature: Signature,
+}
+
+const PLACED: &str = "snowmock_placed";
+
+impl Placed {
+    fn calls(predicate: Expr) -> Expr {
+        let udf = Arc::new(ScalarUDF::from(Self {
+            signature: Signature::any(1, Volatility::Immutable),
+        }));
+        let call = |e| Expr::ScalarFunction(ScalarFunction::new_udf(Arc::clone(&udf), vec![e]));
+        let conditions = split_conjunction_owned(predicate).into_iter().map(call);
+        // A filter has at least one.
+        conjunction(conditions).unwrap_or_else(|| constant(true))
+    }
+
+    /// `plan` with the conditions in place of their calls.
+    fn removed(plan: LogicalPlan) -> Result<LogicalPlan> {
+        let removed = plan.transform_down(|node| {
+            let mut node = node.map_expressions(|e| {
+                e.transform_down(|e| match e {
+                    Expr::ScalarFunction(mut f) if f.func.name() == PLACED => {
+                        Ok(Transformed::yes(f.args.pop().unwrap_or_default()))
+                    }
+                    e => Ok(Transformed::no(e)),
+                })
+            })?;
+            // As in [`lazy::calls`].
+            if let LogicalPlan::TableScan(scan) = &mut node.data {
+                let mut seen = HashSet::new();
+                scan.filters.retain(|filter| seen.insert(filter.clone()));
+            }
+            Ok(node)
+        })?;
+        Ok(removed.data)
+    }
+}
+
+impl ScalarUDFImpl for Placed {
+    fn name(&self) -> &'static str {
+        PLACED
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        Ok(DataType::Boolean)
+    }
+
+    /// The engine asks whether a condition is true for a row of NULLs.
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let Some(condition) = args.args.into_iter().next() else {
+            return internal_err!("{PLACED} takes one condition");
+        };
+        Ok(condition)
     }
 }
 
@@ -270,8 +380,9 @@ fn early(condition: &Expr, schema: &DFSchema) -> Result<Option<Expr>> {
         }
     }
     let copy = EarlyCopy::new(schema);
-    let once = condition
-        .clone()
+    // The copy can't fail, so the order of its sides doesn't matter.
+    let once = chains::as_written(condition.clone())?
+        .data
         .transform_up(|e| operand_once(e, schema))?;
     let once = once.data;
     if !copy.fits(&once) {
@@ -1026,6 +1137,14 @@ fn class_of(condition: &Expr, schema: &DFSchema) -> Option<(Class, bool)> {
             let (left, right) = (class_of(&b.left, schema)?, class_of(&b.right, schema)?);
             return Some((left.0.max(right.0), left.1 | right.1));
         }
+        Expr::ScalarFunction(f) if chains::operator(condition).is_some() => {
+            let mut class = (Class::Plain, false);
+            for side in &f.args {
+                let side = class_of(side, schema)?;
+                class = (class.0.max(side.0), class.1 | side.1);
+            }
+            return Some(class);
+        }
         // Planning a list takes long, as it makes a set of the values.
         Expr::InList(i) if i.list.iter().all(|value| value.as_literal().is_some()) => {
             return class_of(&i.expr, schema);
@@ -1099,8 +1218,12 @@ fn guard_first(filter: Filter) -> Result<Transformed<LogicalPlan>> {
 
 /// Functions that have a result for all arguments and that Snowflake evaluates
 /// where they are written.
-const PLAIN: [&str; 38] = [
+const PLAIN: [&str; 42] = [
     BETWEEN,
+    chains::AND,
+    chains::OR,
+    chains::AND_IS_TRUE,
+    chains::OR_IS_TRUE,
     "snowmock_try_ltz_cast",
     EARLY,
     "coalesce",
@@ -1242,8 +1365,9 @@ pub(crate) fn own_class(expr: &Arc<dyn PhysicalExpr>, schema: &Schema) -> (Class
         }
     } else if let Some(call) = expr.downcast_ref::<ScalarFunctionExpr>() {
         // `ReadZulu` adds the one after the conditions are in place, and the engine sees
-        // the other as a range ([`lazy::ranges`]).
-        moved |= !["snowmock_zulu", BETWEEN].contains(&call.name());
+        // the second as a range ([`lazy::ranges`]). The others are operators again by then.
+        moved |=
+            !["snowmock_zulu", BETWEEN].contains(&call.name()) && !chains::is_name(call.name());
         call_class(call, schema)
     } else if let Some(binary) = expr.downcast_ref::<BinaryExpr>() {
         use Operator::{
