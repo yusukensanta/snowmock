@@ -45,7 +45,9 @@ use super::Kind;
 use super::cells::cells;
 use super::compare::{self, count_key_call, key_call};
 use super::construct::{self, ARRAY_AGG};
-use super::functions::{CELL, NAMES, SCALAR, convertible, scalar_call, set_zone, to_variant_call};
+use super::functions::{
+    CELL, LTZ, NAMES, SCALAR, json_type, ltz_call, scalar_call, set_zone, to_variant_call,
+};
 use super::implicit::{self, As, comparison, read_variant, sides};
 use super::object_agg::OBJECT_AGG;
 use super::{arrays, extreme, path};
@@ -72,6 +74,24 @@ fn ours(name: &str) -> bool {
 /// Whether `name` is an aggregate that makes an array or an object.
 fn collects(name: &str) -> bool {
     name == ARRAY_AGG || name == OBJECT_AGG
+}
+
+/// Whether `name` is a function that puts its arguments in a value.
+fn takes_values(name: &str) -> bool {
+    let others = [CELL, SCALAR, LTZ, compare::KEY, compare::COUNT_KEY];
+    ours(name) && !implicit::is_marker(name) && !others.contains(&name)
+}
+
+/// Gives each `TIMESTAMP_LTZ` among `args` the time zone it is printed in.
+fn instants(args: &mut [Expr], schema: &DFSchema, zone: &str) -> Result<bool> {
+    let mut changed = false;
+    for arg in args {
+        if matches!(arg.get_type(schema)?, DataType::Timestamp(_, Some(_))) {
+            *arg = ltz_call(std::mem::take(arg), zone);
+            changed = true;
+        }
+    }
+    Ok(changed)
 }
 
 fn refused(what: impl std::fmt::Display) -> DataFusionError {
@@ -399,6 +419,9 @@ fn resolve(mut expr: Expr, schema: &DFSchema, zone: &str) -> Result<Transformed<
                 set_zone(inner, zone);
             }
             changed |= set_zone(f, zone);
+            if takes_values(f.func.name()) {
+                changed |= instants(&mut f.args, schema, zone)?;
+            }
             return Ok(Transformed::new_transformed(expr, changed));
         }
         Expr::BinaryExpr(b) => comparison(&b.left, b.op, &b.right, schema)?,
@@ -412,6 +435,9 @@ fn resolve(mut expr: Expr, schema: &DFSchema, zone: &str) -> Result<Transformed<
         }
         Expr::AggregateFunction(f) => {
             let mut changed = order_keys(&mut f.params.order_by, schema)?;
+            if collects(f.func.name()) {
+                changed |= instants(&mut f.params.args, schema, zone)?;
+            }
             let of = f
                 .params
                 .args
@@ -435,6 +461,9 @@ fn resolve(mut expr: Expr, schema: &DFSchema, zone: &str) -> Result<Transformed<
         }
         Expr::WindowFunction(w) => {
             let mut changed = order_keys(&mut w.params.order_by, schema)?;
+            if collects(w.fun.name()) {
+                changed |= instants(&mut w.params.args, schema, zone)?;
+            }
             for key in &mut w.params.partition_by {
                 changed |= keyed(key, schema)?;
             }
@@ -528,7 +557,7 @@ fn united(mut union: Union) -> Result<Transformed<LogicalPlan>> {
                 && !types.iter().all(is_variant)
                 && types
                     .iter()
-                    .all(|t| convertible(t) && target(t) != Some("VARCHAR"))
+                    .all(|t| json_type(t) && target(t) != Some("VARCHAR"))
         })
         .collect();
     if !mixed.contains(&true) {

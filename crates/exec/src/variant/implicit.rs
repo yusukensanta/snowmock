@@ -29,7 +29,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use arrow::datatypes::{DataType, Field, FieldRef};
 use datafusion::common::{Column, DFSchema, ScalarValue, TableReference};
-use datafusion::error::Result;
+use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::expr::{AggregateFunction, Case};
 use datafusion::logical_expr::planner::{
     ExprPlanner, PlannerResult, RawAggregateExpr, RawBinaryExpr, RawScalarExpr, RawWindowExpr,
@@ -41,10 +41,13 @@ use datafusion::logical_expr::{
 use datafusion::prelude::lit;
 use datafusion::sql::sqlparser::ast::BinaryOperator;
 
+use snowmock_core::SfError;
+
 use super::Kind;
 use super::compare::key_call;
-use super::functions::{convertible, scalar_call, to_variant_call};
+use super::functions::{json_type, scalar_call, to_variant_call};
 use super::rewrite::{kind, target};
+use crate::timestamp_tz::{self, is_timestamp_tz};
 
 /// How a function reads a `VARIANT` argument.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -206,9 +209,25 @@ fn is_comparison(op: Operator) -> bool {
     )
 }
 
+fn is_binary(t: &DataType) -> bool {
+    matches!(
+        t,
+        DataType::Binary | DataType::LargeBinary | DataType::BinaryView
+    )
+}
+
 /// The kind of `expr`; `None` too when it can't be told yet.
 fn semi(expr: &Expr, schema: &DFSchema) -> Option<Kind> {
     kind(expr, schema).ok().flatten()
+}
+
+/// `001038`: a `VARIANT` isn't compared or mixed with a `BINARY`.
+fn no_binary() -> DataFusionError {
+    DataFusionError::External(Box::new(SfError::new(
+        "001038",
+        "22023",
+        "SQL compilation error:\nCan not convert parameter of type [BINARY] into expected type [VARIANT]",
+    )))
 }
 
 /// The two sides of a comparison as the engine can compare them. `None` when
@@ -236,7 +255,22 @@ pub(super) fn sides(left: &Expr, right: &Expr, schema: &DFSchema) -> Result<Opti
         As::Text.read(variant.clone())
     } else if let Some(name) = target(&to).filter(|_| is_temporal(&to)) {
         cast(scalar_call(variant.clone(), name), to)
-    } else if convertible(&to) {
+    } else if is_timestamp_tz(&to) {
+        // Both by their instants.
+        let read = Arc::new(timestamp_tz::function()).call(vec![
+            scalar_call(variant.clone(), "TIMESTAMP_TZ"),
+            lit(9i64),
+            lit(false),
+        ]);
+        let (read, other) = (key_call(read), key_call(other.clone()));
+        return Ok(Some(if mirrored {
+            (other, read)
+        } else {
+            (read, other)
+        }));
+    } else if is_binary(&to) {
+        return Err(no_binary());
+    } else if json_type(&to) {
         return Ok(keys());
     } else {
         return Ok(None);
@@ -283,6 +317,9 @@ fn one_type(results: &mut [&mut Expr], schema: &DFSchema) -> Result<()> {
         .iter()
         .map(|e| e.get_type(schema))
         .collect::<Result<Vec<_>>>()?;
+    if types.iter().any(is_binary) {
+        return Err(no_binary());
+    }
     let scalar = types
         .iter()
         .find(|t| is_text(t))
@@ -294,7 +331,7 @@ fn one_type(results: &mut [&mut Expr], schema: &DFSchema) -> Result<()> {
             (Some((to, _)), Some(Kind::Variant)) if is_text(to) => As::Text.read(inner),
             (Some((to, name)), Some(Kind::Variant)) => cast(scalar_call(inner, name), to.clone()),
             (Some(_), _) | (None, Some(Kind::Variant)) => inner,
-            (None, _) if *ty == DataType::Null || !convertible(ty) => inner,
+            (None, _) if *ty == DataType::Null || !json_type(ty) => inner,
             (None, _) => to_variant_call(inner),
         };
     }
@@ -436,12 +473,12 @@ impl ExprPlanner for Planner {
             _ => return Ok(PlannerResult::Original(expr)),
         };
         // A type that can't be told yet is not a `VARIANT` column's.
-        Ok(
-            match comparison(&expr.left, op, &expr.right, schema).unwrap_or_default() {
-                Some(planned) => PlannerResult::Planned(planned),
-                None => PlannerResult::Original(expr),
-            },
-        )
+        Ok(match comparison(&expr.left, op, &expr.right, schema) {
+            Ok(Some(planned)) => PlannerResult::Planned(planned),
+            // Snowflake's own error.
+            Err(e @ DataFusionError::External(_)) => return Err(e),
+            _ => PlannerResult::Original(expr),
+        })
     }
 
     fn plan_scalar(

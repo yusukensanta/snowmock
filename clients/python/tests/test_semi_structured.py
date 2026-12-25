@@ -5,6 +5,7 @@ double) were recorded from Snowflake on 2026-12-25
 (docs/internals/semi-structured.md).
 """
 
+import datetime
 import json
 from decimal import Decimal
 
@@ -137,7 +138,6 @@ def test_errors(cur, sql, errno):
     "sql",
     [
         "select v, count(*) from events group by rollup(v)",
-        "select to_variant(current_date)",
         "select greatest(v, v) from events",
     ],
 )
@@ -145,6 +145,17 @@ def test_what_is_not_emulated_fails(cur, sql):
     with pytest.raises(DatabaseError) as e:
         cur.execute(sql)
     assert "is not supported by snowmock yet" in str(e.value)
+
+
+def test_dates_and_binary_in_a_variant(cur):
+    cur.execute(
+        """select to_variant('2024-02-29'::date), array_construct('01:02:03'::time, '00FF'::binary),
+                  typeof(to_variant('2024-02-29 01:02:03.5'::timestamp_ntz)), as_date(to_variant('2024-02-29'::date))"""
+    )
+    assert types(cur) == ["VARIANT", "ARRAY", "TEXT", "DATE"]
+    assert cur.fetchall() == [
+        ('"2024-02-29"', '[\n  "01:02:03",\n  "00FF"\n]', "TIMESTAMP_NTZ", datetime.date(2024, 2, 29))
+    ]
 
 
 def test_paths_and_comparisons(cur):

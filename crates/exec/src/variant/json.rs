@@ -21,6 +21,8 @@ use std::fmt::Write as _;
 
 use snowmock_core::SfError;
 
+use super::typed::Typed;
+
 /// A number inside a `VARIANT`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Number {
@@ -48,6 +50,8 @@ pub enum Json {
     Number(Number),
     /// A string.
     String(String),
+    /// A date, a time, a timestamp or binary.
+    Typed(Typed),
     /// An array.
     Array(Vec<Json>),
     /// An object: its keys in order of their code points, each once.
@@ -112,6 +116,8 @@ struct Parser<'a> {
     text: &'a str,
     pos: usize,
     duplicates: Duplicates,
+    /// Whether the text is one that [`Json::stored`] wrote.
+    stored: bool,
 }
 
 /// Whether `c` separates tokens.
@@ -214,8 +220,17 @@ impl Parser<'_> {
             '{' => self.object(depth),
             '+' | '-' | '.' | '0'..='9' => self.number(),
             c if is_word(c) => self.word(None),
+            '@' if self.stored => self.typed(),
             c => Err(self.misplaced(c).unwrap_or_else(|| self.invalid(c))),
         }
+    }
+
+    /// A word of [`Typed::stored`].
+    fn typed(&mut self) -> Result<Json, Broken> {
+        let end = self.run(self.pos, |c| is_word(c) || matches!(c, '@' | '/' | '-'));
+        let value = Typed::read(&self.text[self.pos..end]).ok_or_else(|| self.invalid('@'))?;
+        self.pos = end;
+        Ok(Json::Typed(value))
     }
 
     /// `true`, `null`, `NaN` and the like, after the `sign` if it has one.
@@ -604,6 +619,7 @@ pub fn parse(text: &str, duplicates: Duplicates) -> Result<Option<Json>, SfError
         text,
         pos: 0,
         duplicates,
+        stored: false,
     }
     .document()?;
     Ok((value != Json::Undefined).then_some(value))
@@ -631,6 +647,7 @@ pub fn records(text: &str, duplicates: Duplicates) -> Result<Vec<Json>, BrokenFi
         text,
         pos: 0,
         duplicates,
+        stored: false,
     };
     let mut values = Vec::new();
     loop {
@@ -661,6 +678,7 @@ pub fn read(text: &str) -> Result<Json, SfError> {
         text,
         pos: 0,
         duplicates: Duplicates::KeepLast,
+        stored: true,
     }
     .document()
     .map_err(|e| SfError::internal(format!("stored VARIANT is not canonical: {}", e.reason)))
@@ -806,6 +824,8 @@ impl Json {
             Self::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
             Self::Number(n) => n.write(out, stored),
             Self::String(s) => quoted(out, s),
+            Self::Typed(v) if stored => out.push_str(&v.stored()),
+            Self::Typed(v) => quoted(out, &v.text()),
             Self::Array(items) => {
                 out.push('[');
                 for (i, item) in items.iter().enumerate() {
@@ -873,6 +893,7 @@ impl Json {
         match self {
             Self::Null | Self::Undefined => None,
             Self::String(s) => Some(s),
+            Self::Typed(v) => Some(v.text()),
             Self::Number(Number::Double(v)) => Some(crate::as_text::float(v)),
             other => Some(other.compact()),
         }

@@ -1,0 +1,320 @@
+//! Dates, times, timestamps and binary inside a `VARIANT`, with the answers
+//! that Snowflake gave on 2026-12-25 (docs/internals/semi-structured.md).
+
+#![allow(clippy::unwrap_used, clippy::panic, missing_docs)]
+
+use std::sync::Arc;
+
+use snowmock_core::{Timestamp, Value, VirtualClock};
+use snowmock_service::{Credentials, RequestedContext, Service};
+
+/// A session in Los Angeles with the table `td`, which has a value of each type.
+fn session() -> (Service, String) {
+    let clock = VirtualClock::starting_at(Timestamp::from_micros(0));
+    let svc = Service::new(Arc::new(clock));
+    let login = || {
+        svc.login(
+            &Credentials {
+                account: Some("acme".into()),
+                user: Some("alice".into()),
+            },
+            &RequestedContext {
+                database: Some("db".into()),
+                schema: Some("public".into()),
+                ..RequestedContext::default()
+            },
+        )
+        .unwrap()
+        .session_token
+    };
+    svc.execute(&login(), "create database db").unwrap();
+    let token = login();
+    for sql in [
+        "alter session set timezone = 'America/Los_Angeles'",
+        "create table td (d variant, t variant, n variant, z variant, l variant, b variant)",
+        "insert into td select to_variant('2024-02-29'::date), to_variant('01:02:03.5'::time), to_variant('2024-02-29 01:02:03.5'::timestamp_ntz), to_variant('2024-02-29 01:02:03.5 +0100'::timestamp_tz), to_variant('2024-02-29 01:02:03.5'::timestamp_ltz), to_variant('00FF'::binary)",
+    ] {
+        svc.execute(&token, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {}", e.error));
+    }
+    (svc, token)
+}
+
+/// The rows of `sql`, `;` between them and `|` between cells (`-`: NULL), with
+/// JSON on one line; or the error's code and message.
+fn answer(svc: &Service, token: &str, sql: &str) -> String {
+    let out = match svc.execute(token, sql) {
+        Ok(out) => out,
+        Err(e) => return format!("{} {}", e.error.code, e.error.message),
+    };
+    let cell = |v: &Value| match v {
+        Value::Null => "-".to_string(),
+        Value::Text(t) => t.replace("\n  ", "").replace('\n', ""),
+        Value::Boolean(b) => if *b { "T" } else { "F" }.to_string(),
+        other => format!("{other:?}"),
+    };
+    let row = |r: &Vec<Value>| r.iter().map(cell).collect::<Vec<_>>().join("|");
+    out.rows.iter().map(row).collect::<Vec<_>>().join(";")
+}
+
+fn check(statements: &[(&str, &str)]) {
+    let (svc, token) = session();
+    let mut wrong = Vec::new();
+    for (sql, want) in statements {
+        let got = answer(&svc, &token, sql);
+        if got != *want {
+            wrong.push(format!("{sql}\n   got  {got}\n   want {want}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn values_keep_their_type() {
+    check(&[
+        (
+            "select d, t, n, z, l, b from td",
+            r#""2024-02-29"|"01:02:03"|"2024-02-29 01:02:03.500"|"2024-02-29 01:02:03.500 +0100"|"2024-02-29 01:02:03.500 -0800"|"00FF""#,
+        ),
+        (
+            "select typeof(d), typeof(t), typeof(n), typeof(z), typeof(l), typeof(b) from td",
+            "DATE|TIME|TIMESTAMP_NTZ|TIMESTAMP_TZ|TIMESTAMP_LTZ|BINARY",
+        ),
+        (
+            "select d::array, to_json(n), to_json(object_construct('d', d, 'b', b)), to_json(array_construct('2024-02-29 01:02:03.5'::timestamp_ltz)) from td",
+            r#"["2024-02-29"]|"2024-02-29 01:02:03.500"|{"b":"00FF","d":"2024-02-29"}|["2024-02-29 01:02:03.500 -0800"]"#,
+        ),
+        (
+            "select typeof(get(array_construct(d), 0)), typeof(get(parse_json(to_json(array_construct(d))), 0)), coalesce(d, 'x'), d || 'x' from td",
+            "DATE|VARCHAR|2024-02-29|2024-02-29x",
+        ),
+        (
+            "select to_variant('2024-02-29 01:02:03.123456789'::timestamp_ntz)::timestamp_ntz = '2024-02-29 01:02:03.123456789'::timestamp_ntz, to_variant('01:02:03.123456789'::time), to_variant('12024-02-29'::date), to_variant('0001-01-01'::date)",
+            r#"T|"01:02:03"|"12024-02-29"|"0001-01-01""#,
+        ),
+        (
+            "select 'NaN'::float::variant, 'inf'::float::variant, typeof('NaN'::float::variant)",
+            "NaN|Infinity|DOUBLE",
+        ),
+        (
+            "select parse_json('@d1')",
+            "100069 Error parsing JSON: invalid character outside of a string: '@', pos 1",
+        ),
+    ]);
+}
+
+#[test]
+fn only_timestamps_are_cast_to_each_other() {
+    check(&[
+        (
+            "select d::date::varchar, t::time::varchar, n::timestamp_ntz::varchar, l::timestamp_ltz::varchar, b::binary::varchar from td",
+            "2024-02-29|01:02:03|2024-02-29 01:02:03.500|2024-02-29 01:02:03.500 -0800|00FF",
+        ),
+        (
+            "select d::varchar, t::varchar, n::varchar, z::varchar, l::varchar, b::varchar from td",
+            "2024-02-29|01:02:03|2024-02-29 01:02:03.500|2024-02-29 01:02:03.500 +0100|2024-02-29 01:02:03.500 -0800|00FF",
+        ),
+        (
+            "select n::timestamp_ltz::varchar, z::timestamp_ntz::varchar, z::timestamp_ltz::varchar, l::timestamp_ntz::varchar from td",
+            "2024-02-29 01:02:03.500 -0800|2024-02-29 01:02:03.500|2024-02-28 16:02:03.500 -0800|2024-02-29 01:02:03.500",
+        ),
+        // To TIMESTAMP_TZ, at the session's offset.
+        (
+            "select to_variant(n::timestamp_tz), to_variant(l::timestamp_tz), to_variant(z::timestamp_tz), to_variant(parse_json('1700000000')::timestamp_tz) from td",
+            r#""2024-02-29 01:02:03.500 -0800"|"2024-02-29 01:02:03.500 -0800"|"2024-02-29 01:02:03.500 +0100"|"2023-11-14 14:13:20.000 -0800""#,
+        ),
+        (
+            "select d::timestamp_ntz from td",
+            "100071 Failed to cast variant value \"2024-02-29\" to TIMESTAMP_NTZ",
+        ),
+        (
+            "select d::timestamp_ltz from td",
+            "100071 Failed to cast variant value \"2024-02-29\" to TIMESTAMP_LTZ",
+        ),
+        (
+            "select d::timestamp_tz from td",
+            "100071 Failed to cast variant value \"2024-02-29\" to TIMESTAMP_TZ",
+        ),
+        (
+            "select d::time from td",
+            "100071 Failed to cast variant value \"2024-02-29\" to TIME",
+        ),
+        (
+            "select n::date from td",
+            "100071 Failed to cast variant value \"2024-02-29 01:02:03.500\" to DATE",
+        ),
+        (
+            "select n::time from td",
+            "100071 Failed to cast variant value \"2024-02-29 01:02:03.500\" to TIME",
+        ),
+        (
+            "select z::date from td",
+            "100071 Failed to cast variant value \"2024-02-29 01:02:03.500 +0100\" to DATE",
+        ),
+        (
+            "select l::date from td",
+            "100071 Failed to cast variant value \"2024-02-29 01:02:03.500 -0800\" to DATE",
+        ),
+        (
+            "select t::timestamp_ntz from td",
+            "100071 Failed to cast variant value \"01:02:03\" to TIMESTAMP_NTZ",
+        ),
+        (
+            "select t::date from td",
+            "100071 Failed to cast variant value \"01:02:03\" to DATE",
+        ),
+        (
+            "select b::int from td",
+            "100071 Failed to cast variant value \"00FF\" to FIXED",
+        ),
+        (
+            "select b::date from td",
+            "100071 Failed to cast variant value \"00FF\" to DATE",
+        ),
+        (
+            "select d::binary from td",
+            "100071 Failed to cast variant value \"2024-02-29\" to BINARY",
+        ),
+        (
+            "select d::boolean from td",
+            "100071 Failed to cast variant value \"2024-02-29\" to BOOLEAN",
+        ),
+        (
+            "select n::float from td",
+            "100071 Failed to cast variant value \"2024-02-29 01:02:03.500\" to REAL",
+        ),
+        (
+            "select d + 1 from td",
+            "100071 Failed to cast variant value \"2024-02-29\" to REAL",
+        ),
+    ]);
+}
+
+#[test]
+fn values_of_two_types_are_never_equal() {
+    check(&[
+        (
+            "select l = n, l = z, n = z, d = n, l > n, d < n, t < d, b > d from td",
+            "F|F|F|F|F|F|T|T",
+        ),
+        (
+            "select d = '2024-02-29'::date, n = '2024-02-29 01:02:03.5'::timestamp_ntz, z = '2024-02-29 01:02:03.5 +0100'::timestamp_tz, l = '2024-02-29 01:02:03.5'::timestamp_ltz, t = '01:02:03.5'::time from td",
+            "T|T|T|T|T",
+        ),
+        (
+            "select z = '2024-02-29 00:02:03.5 +0000'::timestamp_tz::variant, z = '2024-02-29 00:02:03.5 +0000'::timestamp_tz from td",
+            "T|T",
+        ),
+        (
+            "select d = 1, d = 'x', parse_json('\"2024-02-29\"') = d::date from td",
+            "F|F|T",
+        ),
+        (
+            "select d = '2024-02-29'::timestamp_ntz from td",
+            "100071 Failed to cast variant value \"2024-02-29\" to TIMESTAMP_NTZ",
+        ),
+        (
+            "select n = '2024-02-29'::date from td",
+            "100071 Failed to cast variant value \"2024-02-29 01:02:03.500\" to DATE",
+        ),
+        (
+            "select min(d), max(n) from td",
+            r#""2024-02-29"|"2024-02-29 01:02:03.500""#,
+        ),
+        (
+            "select array_contains('2024-02-29'::date::variant, array_construct(d)), array_contains('2024-02-29'::variant, array_construct(d)) from td",
+            "T|F",
+        ),
+    ]);
+}
+
+#[test]
+fn functions_ask_for_a_type_and_give_it() {
+    check(&[
+        (
+            "select is_date(d), is_date_value(d), is_date(n), is_timestamp_ntz(n), is_timestamp_ltz(l), is_timestamp_tz(z), is_timestamp_ntz(l), is_time(t), is_binary(b), is_date(null), is_varchar(d), is_date(parse_json('\"2024-01-01\"')) from td",
+            "T|T|F|T|T|T|F|T|T|-|F|F",
+        ),
+        (
+            "select as_date(d)::varchar, as_date(n), as_time(t)::varchar, as_timestamp_ntz(n)::varchar, as_timestamp_ltz(l)::varchar, to_variant(as_timestamp_tz(z)), as_binary(b)::varchar, as_date(parse_json('\"2024-01-01\"')) from td",
+            "2024-02-29|-|01:02:03|2024-02-29 01:02:03.500|2024-02-29 01:02:03.500 -0800|\"2024-02-29 01:02:03.500 +0100\"|00FF|-",
+        ),
+        (
+            "select date_trunc('month', n) from td",
+            "002016 SQL compilation error: Function DATE_TRUNC does not support VARIANT argument type",
+        ),
+        (
+            "select year(d) from td",
+            "002016 SQL compilation error: Function EXTRACT does not support VARIANT argument type",
+        ),
+    ]);
+}
+
+#[test]
+fn values_meet_other_types() {
+    let (svc, token) = session();
+    let code = |sql: &str| {
+        let answer = answer(&svc, &token, sql);
+        answer.split(' ').next().unwrap_or_default().to_string()
+    };
+    for (sql, want) in [
+        ("select to_json('2024-02-29'::date)", "001044"),
+        ("select object_agg('k', '2024-02-29'::date)", "001044"),
+        (
+            "select array_contains('2024-02-29'::date, array_construct('2024-02-29'::date))",
+            "001044",
+        ),
+        ("select '2024-02-29'::date::object", "001007"),
+        ("select coalesce(d, '00'::binary) from td", "001038"),
+        ("select b = '00FF'::binary from td", "001038"),
+        ("select coalesce(d, '01:00'::time) from td", "100071"),
+        ("select sum(d) from td", "100071"),
+        // Snowflake fails with 001790.
+        (
+            "select d from td union all select '2024-01-01'::date",
+            "SNOWMOCK-0001",
+        ),
+        (
+            "create table te (d date, n timestamp_ntz, l timestamp_ltz, t time)",
+            "Table",
+        ),
+        ("insert into te (d) select n from td", "100071"),
+        ("insert into td (d) select '2024-02-29'::date", "002023"),
+    ] {
+        assert_eq!(code(sql), want, "{sql}");
+    }
+    check(&[
+        (
+            "select coalesce(d, '2024-01-01'::date)::varchar, array_to_string(array_construct('2024-02-29'::date, '00FF'::binary), ',') from td",
+            "2024-02-29|2024-02-29,00FF",
+        ),
+        (
+            "select to_json(array_agg('2024-02-29 01:02:03.5'::timestamp_ltz))",
+            r#"["2024-02-29 01:02:03.500 -0800"]"#,
+        ),
+        (
+            "select f.value, typeof(f.value) from td, lateral flatten(array_construct(d, b)) f order by f.index",
+            r#""2024-02-29"|DATE;"00FF"|BINARY"#,
+        ),
+        (
+            "select count(*) from td where l in ('2024-02-29 01:02:03.5'::timestamp_ltz)",
+            "Number { unscaled: 1, scale: 0 }",
+        ),
+        (
+            "create table te (d date, n timestamp_ntz, l timestamp_ltz, t time)",
+            "Table TE successfully created.",
+        ),
+        (
+            "insert into te select d, n, l, t from td",
+            "Number { unscaled: 1, scale: 0 }",
+        ),
+        (
+            "select d::varchar, n::varchar, l::varchar, t::varchar from te",
+            "2024-02-29|2024-02-29 01:02:03.500|2024-02-29 01:02:03.500 -0800|01:02:03",
+        ),
+        (
+            "select n, d from td group by n, d",
+            r#""2024-02-29 01:02:03.500"|"2024-02-29""#,
+        ),
+    ]);
+}
