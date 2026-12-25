@@ -6,6 +6,7 @@
 //!
 //! Tables are metadata only until the storage layer lands in M2.
 
+pub mod constraint;
 pub mod grant;
 pub mod information_schema;
 pub mod load;
@@ -22,7 +23,7 @@ pub mod sqlite;
 pub mod store;
 pub mod typed;
 
-pub use grant::{Grant, Grantee, Revoke, Securable};
+pub use grant::{CurrentGrants, Grant, Grantee, NewOwner, Revoke, Securable};
 pub use load::LoadedFile;
 pub use memory::MemoryStore;
 pub use model::{
@@ -94,6 +95,12 @@ mod conformance {
                     ..ColumnDef::new("NOTE", SfType::Varchar { length: 30 })
                 },
             ],
+            constraints: vec![constraint::Constraint::new(
+                "PK".into(),
+                constraint::ConstraintKind::PrimaryKey,
+                vec!["ID".into()],
+                Timestamp::from_micros(3),
+            )],
             changed: Some(Changed {
                 altered_on: Timestamp::from_micros(5),
                 ddl_on: Timestamp::from_micros(4),
@@ -107,6 +114,7 @@ mod conformance {
         schemas_and_tables(store);
         replace_and_cascade(store);
         update_table(store);
+        follow_renamed(store);
         objects(store);
         object_cascade(store);
         partitions(store);
@@ -213,6 +221,44 @@ mod conformance {
         // Dropping a schema drops its tables.
         assert!(store.drop_schema("R", "S").unwrap());
         assert_eq!(store.tables(Some("R"), None).unwrap(), vec![]);
+    }
+
+    fn follow_renamed(store: &dyn MetadataStore) {
+        use crate::constraint::{Constraint, ConstraintKind, Renamed};
+        let name = |table: &str| ["K", "S", table].map(String::from);
+        store.create_database(db("K"), CreateMode::Fail).unwrap();
+        store
+            .create_schema(schema("K", "S"), CreateMode::Fail)
+            .unwrap();
+        let foreign = |fk: &str, parent: &str, key: &str| {
+            let kind = ConstraintKind::ForeignKey {
+                table: name(parent),
+                key: key.into(),
+                columns: vec!["ID".into()],
+                made: 3,
+            };
+            let at = Timestamp::from_micros(4);
+            Constraint::new(fk.into(), kind, vec!["ID".into()], at)
+        };
+        let mut child = table("K", "S", "CHILD");
+        child.constraints = vec![
+            foreign("A", "P", "PK"),
+            foreign("B", "P", "U"),
+            foreign("C", "OTHER", "PK"),
+        ];
+        store.create_table(child.clone(), CreateMode::Fail).unwrap();
+        let found = || store.table("K", "S", "CHILD").unwrap().unwrap();
+        assert_eq!(found(), child);
+        let renamed = Renamed {
+            old: name("P"),
+            new: name("Q"),
+            key: Some(("PK".into(), "NEW".into())),
+        };
+        store.follow_renamed(&renamed).unwrap();
+        child.constraints[0] = foreign("A", "Q", "NEW");
+        child.constraints[1] = foreign("B", "Q", "U");
+        assert_eq!(found(), child);
+        store.drop_database("K").unwrap();
     }
 
     fn update_table(store: &dyn MetadataStore) {
@@ -665,6 +711,7 @@ mod conformance {
         grants_follow_objects(store);
         grants_go_with_containers(store);
         a_new_object_has_no_old_grants(store);
+        ownership(store);
     }
 
     fn grant_and_revoke(store: &dyn MetadataStore) {
@@ -816,6 +863,102 @@ mod conformance {
                 "USAGE on STAGE GDB.S.ST"
             ]
         );
+    }
+
+    /// An object of every kind of table a store has gets a new owner, with its
+    /// grants.
+    fn ownership(store: &dyn MetadataStore) {
+        store
+            .create_database(db("OWNDB"), CreateMode::Fail)
+            .unwrap();
+        store
+            .create_schema(schema("OWNDB", "S"), CreateMode::Fail)
+            .unwrap();
+        store
+            .create_table(table("OWNDB", "S", "T"), CreateMode::Fail)
+            .unwrap();
+        let stage = object("STAGE", Some("OWNDB"), Some("S"), "ST", 7);
+        store
+            .create_object(stage.clone(), CreateMode::Fail)
+            .unwrap();
+        let keys = [
+            grant::account_key("DATABASE", "OWNDB"),
+            grant::schema_key("OWNDB", "S"),
+            grant::table_key("OWNDB", "S", "T"),
+            stage.key.clone(),
+        ];
+        let owners = || {
+            [
+                store.database("OWNDB").unwrap().unwrap().owner,
+                store.schema("OWNDB", "S").unwrap().unwrap().owner,
+                store.table("OWNDB", "S", "T").unwrap().unwrap().owner,
+                store.object(&stage.key).unwrap().unwrap().owner,
+            ]
+        };
+        let old = owners();
+        let transfer = |key: &ObjectKey, owner: &str, grants| NewOwner {
+            key: key.clone(),
+            owner: owner.into(),
+            grants,
+        };
+
+        // The new owner is the grantor of what the old one granted, once.
+        let on_table = Securable::Object(keys[2].clone());
+        let by = |grantor: &str, privilege: &str| Grant {
+            granted_by: grantor.into(),
+            ..granted(privilege, on_table.clone(), "OR")
+        };
+        store
+            .grant(vec![
+                by(&old[2], "SELECT"),
+                by("OWN", "SELECT"),
+                by("THIRD", "INSERT"),
+            ])
+            .unwrap();
+        let all: Vec<NewOwner> = keys
+            .iter()
+            .map(|k| transfer(k, "OWN", CurrentGrants::Copy))
+            .collect();
+        store.transfer(&all).unwrap();
+        assert_eq!(owners(), ["OWN"; 4]);
+        let on_it = || -> Vec<(String, String)> {
+            let all = store.grants().unwrap().into_iter();
+            all.filter(|g| g.on == on_table)
+                .map(|g| (g.privilege, g.granted_by))
+                .collect()
+        };
+        assert_eq!(
+            on_it(),
+            [
+                ("SELECT".into(), "OWN".into()),
+                ("INSERT".into(), "THIRD".into())
+            ]
+        );
+
+        // One that does not exist: nothing changes.
+        let missing = grant::table_key("OWNDB", "S", "MISSING");
+        let err = store
+            .transfer(&[
+                transfer(&keys[2], "OTHER", CurrentGrants::Revoke),
+                transfer(&missing, "OTHER", CurrentGrants::Revoke),
+            ])
+            .unwrap_err();
+        assert_eq!(err.code, "002003");
+        assert_eq!(owners(), ["OWN"; 4]);
+        assert_eq!(on_it().len(), 2);
+        store
+            .transfer(&[transfer(&keys[2], "OTHER", CurrentGrants::Revoke)])
+            .unwrap();
+        assert_eq!(owners(), ["OWN", "OWN", "OTHER", "OWN"]);
+        assert_eq!(on_it(), []);
+
+        // A dropped object comes back with the new owner.
+        let at = Timestamp::from_micros(8);
+        store.drop_object(&stage.key, at).unwrap();
+        store.reassign("OWN", "LAST").unwrap();
+        store.undrop_object(&stage.key).unwrap();
+        assert_eq!(owners(), ["LAST", "LAST", "OTHER", "LAST"]);
+        store.drop_database("OWNDB").unwrap();
     }
 
     /// The store takes a grant on what doesn't exist (its object can be dropped

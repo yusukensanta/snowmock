@@ -12,7 +12,8 @@ use snowmock_core::SfResult;
 
 use snowmock_core::Timestamp;
 
-use crate::grant::{Grant, Revoke};
+use crate::constraint::Renamed;
+use crate::grant::{Grant, NewOwner, Revoke};
 use crate::load::LoadedFile;
 use crate::model::{CreateMode, Created, Database, Schema, Table};
 use crate::object::{CatalogObject, ObjectKey};
@@ -55,6 +56,9 @@ pub trait MetadataStore: Send + Sync + std::fmt::Debug {
     /// Replaces the DEFAULT `old` of every column of every table by `new`, in
     /// one step: a sequence was renamed.
     fn replace_defaults(&self, old: &str, new: &str) -> SfResult<()>;
+    /// Has every foreign key that refers to a renamed table or key refer to
+    /// its new name, in one step.
+    fn follow_renamed(&self, renamed: &Renamed) -> SfResult<()>;
     /// Notes that a statement wrote to a table at `at`
     /// ([`crate::Changed::altered_on`]), unless a later time is noted. A table
     /// that is gone is left alone.
@@ -128,6 +132,13 @@ pub trait MetadataStore: Send + Sync + std::fmt::Debug {
     /// Takes away what one statement revokes, all of it or nothing. Returns
     /// how many grants each of `revokes` changed, in their order.
     fn revoke(&self, revokes: &[Revoke]) -> SfResult<Vec<usize>>;
+    /// Gives objects a new owner and changes the grants on them, all of them or
+    /// none. Errors with 002003 if one does not exist.
+    fn transfer(&self, transfers: &[NewOwner]) -> SfResult<()>;
+    /// Makes `to` the owner of everything that `from` owns, for when the role
+    /// `from` goes or has a new name. The store doesn't do it by itself: it
+    /// doesn't know the system roles, which own objects without being stored.
+    fn reassign(&self, from: &str, to: &str) -> SfResult<()>;
     /// Every grant, in the order they were made.
     fn grants(&self) -> SfResult<Vec<Grant>>;
 }

@@ -34,11 +34,12 @@ use sqlparser::ast::{
 use sqlparser::dialect::SnowflakeDialect;
 use sqlparser::parser::Parser;
 
+use crate::ambiguous::own_alias;
 use crate::limits::{self, Budget};
 use crate::names::ObjName;
 use crate::query::{
-    ColumnsOf, HIDDEN, SqlQuery, canon_ident, column_name, column_ref, number_repeats, parts,
-    refers_to, repeat_name,
+    ColumnsOf, HIDDEN, SqlQuery, canon_ident, column_name, number_repeats, parts, refers_to,
+    repeat_name,
 };
 use crate::unnamed::made_up_alias;
 
@@ -768,14 +769,7 @@ impl Rewriter<'_> {
         if merged {
             self.check_names(sources.clone())?;
         }
-        let aliases = select.projection.iter().filter_map(|item| match item {
-            SelectItem::ExprWithAlias { expr, alias }
-                if column_ref(expr).is_none_or(|c| c.value != alias.value) =>
-            {
-                Some(column_name(&alias.value).to_string())
-            }
-            _ => None,
-        });
+        let aliases = select.projection.iter().filter_map(own_alias);
         self.scopes.push(Scope {
             entries,
             aliases: aliases.collect(),

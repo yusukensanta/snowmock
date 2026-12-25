@@ -224,9 +224,28 @@ def test_the_status_counts_what_changed(cur):
         assert row == {"status": f"Statement executed successfully.{status}"}, sql
 
 
+def test_ownership_moves(cur):
+    # Its own schema: PUBLIC has a future grant from another test.
+    cur.execute("create or replace schema py_grants.owning")
+    cur.execute("create table py_grants.owning.owned (id int)")
+    cur.execute("grant select on table py_grants.owning.owned to role py_reporter")
+    transfer = "grant ownership on table py_grants.owning.owned to role py_analyst"
+    with pytest.raises(ProgrammingError) as err:
+        cur.execute(transfer)
+    assert (err.value.errno, err.value.sqlstate) == (3036, "23001")
+    cur.execute(f"{transfer} copy current grants")
+    rows = cur.execute("show grants on table py_grants.owning.owned").fetchall()
+    assert [(r["privilege"], r["grantee_name"], r["granted_by"]) for r in rows] == [
+        ("OWNERSHIP", "PY_ANALYST", "PY_ANALYST"),
+        ("SELECT", "PY_REPORTER", "PY_ANALYST"),
+    ]
+    cur.execute("show tables like 'OWNED' in schema py_grants.owning")
+    assert [r["owner"] for r in cur.fetchall()] == ["PY_ANALYST"]
+
+
 def test_what_snowmock_cannot_do_is_refused(cur):
     for sql in [
-        "grant ownership on table py_grants.public.e to role py_analyst",
+        "grant ownership on future tables in schema py_grants.public to role py_analyst",
         "grant select on py_grants.public.e to user tester",
         "show grants to role py_analyst include hierarchy",
     ]:

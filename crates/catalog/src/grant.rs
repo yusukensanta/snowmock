@@ -164,6 +164,44 @@ pub struct Revoke {
     pub option_only: bool,
 }
 
+/// What a change of owner does to the other grants on the object.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CurrentGrants {
+    /// They stay. The new owner becomes the grantor of what the old one granted.
+    Copy,
+    /// They go.
+    Revoke,
+}
+
+/// An object that gets a new owner (`GRANT OWNERSHIP`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewOwner {
+    /// The object.
+    pub key: ObjectKey,
+    /// The role that owns it afterwards.
+    pub owner: String,
+    /// What happens to the grants on it.
+    pub grants: CurrentGrants,
+}
+
+/// An object of `old_owner` was transferred.
+pub(crate) fn transferred(grants: &mut Vec<Grant>, transfer: &NewOwner, old_owner: &str) {
+    let on_it = |g: &Grant| matches!(&g.on, Securable::Object(k) if k == &transfer.key);
+    match transfer.grants {
+        CurrentGrants::Revoke => grants.retain(|g| !on_it(g)),
+        CurrentGrants::Copy => {
+            for g in grants.iter_mut() {
+                if on_it(g) && g.granted_by == old_owner {
+                    g.granted_by.clone_from(&transfer.owner);
+                }
+            }
+            // The new owner can have made the same grant already.
+            let all = std::mem::take(grants);
+            add_all(grants, all);
+        }
+    }
+}
+
 pub(crate) fn add_all(grants: &mut Vec<Grant>, new: Vec<Grant>) {
     for grant in new {
         add(grants, grant);

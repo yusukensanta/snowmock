@@ -123,7 +123,7 @@ Done when the Node.js suite passes and 50% of commands are at L1 or higher. Both
 - ✅ `INSERT OVERWRITE`
 - ✅ Sequences and `AUTOINCREMENT` / `IDENTITY` columns ([sequences](internals/sequences.md))
 - 🟡 Views, `CREATE TABLE … AS` and `LIKE`: at most their definition is stored
-- 🟡 `PUT`, `GET`, `LIST`, `REMOVE` and `COPY INTO <table>` for CSV, JSON and Parquet files in internal stages, with `write_pandas` ([stages](internals/stages.md)); `COPY INTO <location>` and queries over staged files are missing
+- 🟡 `PUT`, `GET`, `LIST`, `REMOVE`, `COPY INTO <table>` and `COPY INTO <location>` for CSV, JSON and Parquet files in internal stages, with `write_pandas` ([stages](internals/stages.md)); queries over staged files are missing
 - ⬜ Answers from metadata alone, `EXPLAIN`, `GET_QUERY_OPERATOR_STATS`
 
 Done when a query profile shows pruned partitions.
@@ -134,8 +134,8 @@ Done when a query profile shows pruned partitions.
 - 🟡 Functions: many string, numeric and window functions work, and some return wrong results (#384)
 - 🟡 Snowflake's error codes
 - ⬜ `DATEADD`, `DATEDIFF`, `TO_NUMBER`, `LISTAGG` and many other common functions
-- ⬜ Format strings in `TO_CHAR`, `TO_DATE` and `TO_TIMESTAMP` (#355)
-- 🟡 `VARIANT`, `OBJECT` and `ARRAY` columns, `PARSE_JSON`, casts, path access, the constructors, `ARRAY_AGG` and `FLATTEN` ([semi-structured](internals/semi-structured.md), [ADR 0012](adr/0012-semi-structured-values-as-json-text.md)); comparing two values (#425), dates inside a `VARIANT` (#426) and most array and object functions are missing
+- ✅ Format strings in `TO_CHAR`, `TO_DATE` and `TO_TIMESTAMP` (#355)
+- 🟡 `VARIANT`, `OBJECT` and `ARRAY` columns, `PARSE_JSON`, casts, path access, the constructors, `ARRAY_AGG` and `FLATTEN` ([semi-structured](internals/semi-structured.md), [ADR 0012](adr/0012-semi-structured-values-as-json-text.md)); compared, ordered and grouped as recorded on Snowflake (#425), with about 50 array and object functions; dates inside a `VARIANT` (#426) are missing
 - ⬜ `TABLE(…)` functions, `PIVOT`, `TOP`, `LIKE ANY`
 - 🟡 User-defined functions and procedures are stored, and can't be called
 - ⬜ `EXECUTE IMMEDIATE`
@@ -161,8 +161,8 @@ Done when the storage model tests and the Python and Go suites pass.
 
 - 🟡 Roles, policies and tags are stored, and have no effect
 - 🟡 Terraform works for warehouses, account roles and users
-- 🟡 Grants are stored and shown (`GRANT`, `REVOKE`, `SHOW GRANTS`), and nothing is checked ([grants](internals/grants.md))
-- ⬜ `GRANT OWNERSHIP`, privilege checks, masking, row access, tag-based policies, access history
+- 🟡 Grants are stored and shown (`GRANT`, `REVOKE`, `GRANT OWNERSHIP`, `SHOW GRANTS`), and nothing is checked ([grants](internals/grants.md))
+- ⬜ Privilege checks, masking, row access, tag-based policies, access history
 
 Done when all Terraform samples apply and the next plan shows no changes.
 
@@ -193,7 +193,7 @@ Done when the criteria below are met.
 
 Milestones describe areas, not a strict order. Decided on 2026-12-24:
 
-1. **Wrong answers:** functions marked `differs` in the registry (#384), format strings (#355), and every other open issue about a silently wrong result (#287, #301, #317, #336, #345, #346, #362).
+1. **Wrong answers:** functions marked `differs` in the registry (#384), and every other open issue about a silently wrong result (#287, #301, #317, #336, #345, #346, #362).
 2. **Basic SQL:** views and `CREATE TABLE … AS`; common functions, starting with `DATEADD` and `DATEDIFF`.
 3. **The rest of M2,** then `VARIANT` and `FLATTEN`, then transactions and Time Travel.
 4. **M5 to M8.**

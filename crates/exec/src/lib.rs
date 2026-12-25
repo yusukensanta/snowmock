@@ -30,7 +30,10 @@ mod date_part;
 mod date_trunc;
 mod decimal_step;
 mod decode;
+mod detect;
 mod exact_statistics;
+mod format_funcs;
+mod formats;
 mod grand_totals;
 mod guard;
 mod guarded_filter;
@@ -67,6 +70,7 @@ mod time_scale;
 mod timestamp_scale;
 mod timestamp_tz;
 mod unions;
+pub mod unload;
 pub mod variant;
 mod week;
 mod widen;
@@ -92,8 +96,9 @@ use datafusion::common::{DFSchema, ScalarValue};
 use datafusion::error::DataFusionError;
 use datafusion::execution::FunctionRegistry as _;
 use datafusion::execution::{SessionStateBuilder, TaskContext};
-use datafusion::logical_expr::ColumnarValue;
+use datafusion::logical_expr::planner::ExprPlanner;
 use datafusion::logical_expr::simplify::SimplifyContext;
+use datafusion::logical_expr::{ColumnarValue, ScalarUDF};
 use datafusion::optimizer::OptimizerRule;
 use datafusion::optimizer::simplify_expressions::ExprSimplifier;
 use datafusion::physical_plan::ExecutionPlan;
@@ -484,11 +489,11 @@ impl Engine {
             let counter = Arc::new(ScanCounter::default());
             let ctx = context(&read, &tables, &counter, &time)?;
             sequence::register(&ctx, sequences);
-            let written = positions
+            let written: Vec<ColumnSpec> = positions
                 .iter()
-                .map(|&i| arrow_type(target.columns[i].ty))
-                .collect::<SfResult<Vec<_>>>()?;
-            let plan = Plan::new(&ctx, &sql, &time.time_zone, &written).await?;
+                .map(|&i| target.columns[i].clone())
+                .collect();
+            let plan = Plan::writing(&ctx, &sql, &time.time_zone, &written, &target).await?;
             Ok((plan, target, positions, time, counter))
         };
         self.run(planning, plan, |(plan, target, positions, time, counter)| async move {
@@ -627,7 +632,7 @@ fn parser_config() -> SessionConfig {
 }
 
 /// The engine's logical rules, with snowmock's.
-fn optimizer_rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
+fn optimizer_rules(time_zone: &str) -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
     let rules = guard::optimizer_rules(unions::optimizer_rules(join_order::optimizer_rules(
         correlated::optimizer_rules(),
     )));
@@ -635,7 +640,30 @@ fn optimizer_rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
     let mut rules = grand_totals::optimizer_rules(rules);
     // Before the engine takes a `BETWEEN` apart.
     rules.insert(0, Arc::new(lazy::KeepBetween));
-    rules
+    // Each time before the engine computes constants, or `long` does.
+    let read = Arc::new(ltz::ReadConstants::new(time_zone));
+    let mut all: Vec<Arc<dyn OptimizerRule + Send + Sync>> = Vec::with_capacity(rules.len() + 1);
+    for rule in rules {
+        if ["snowmock_keep_order", "simplify_expressions"].contains(&rule.name()) {
+            all.push(read.clone());
+        }
+        all.push(rule);
+    }
+    all
+}
+
+/// The planners that come before the engine's own, which plan `SUBSTR` without
+/// asking the others.
+fn first_planners(time: &StatementTime, date_part: &ScalarUDF) -> Vec<Arc<dyn ExprPlanner>> {
+    vec![
+        Arc::new(format_funcs::Planner::new(&time.time_zone)),
+        Arc::new(date_trunc::Planner::new(&time.time_zone, time.week_start)),
+        Arc::new(week::Planner),
+        Arc::new(date_part::Planner),
+        Arc::new(int_args::Planner::new()),
+        Arc::new(null_args::Planner::new(date_part.clone())),
+        Arc::new(number_funcs::Planner::new()),
+    ]
 }
 
 /// A session that sees `tables` under their three-part names. Nothing is read
@@ -657,22 +685,16 @@ fn context(
     let start = temporal_conversions::timestamp_us_to_datetime(start.as_micros())
         .ok_or_else(|| SfError::internal(format!("clock time out of range: {start:?}")))?
         .and_utc();
-    // The integer-argument planner comes before the engine's own, which plan
-    // `SUBSTR` without asking the others.
     let date_part = date_part::function(&time.time_zone, time.week_start, time.week_of_year_policy);
+    let (variant_planner, arguments) = variant::planner();
+    let mut planners = first_planners(time, &date_part);
+    planners.insert(0, variant_planner);
     let state = SessionStateBuilder::new()
-        .with_config(parser_config())
-        .with_expr_planners(vec![
-            Arc::new(date_trunc::Planner::new(&time.time_zone, time.week_start)),
-            Arc::new(week::Planner),
-            Arc::new(date_part::Planner),
-            Arc::new(int_args::Planner::new()),
-            Arc::new(null_args::Planner::new(date_part.clone())),
-            Arc::new(number_funcs::Planner::new()),
-        ])
+        .with_config(parser_config().with_extension(arguments))
+        .with_expr_planners(planners)
         .with_default_features()
         .with_analyzer_rule(Arc::new(as_text::Rule))
-        .with_optimizer_rules(optimizer_rules())
+        .with_optimizer_rules(optimizer_rules(&time.time_zone))
         .with_physical_optimizer_rules(guard::physical_optimizer_rules())
         .with_statistics_registry(exact_statistics::registry())
         .with_query_planner(Arc::new(ltz::ReadZulu::new(&time.time_zone)))
@@ -710,6 +732,7 @@ fn context(
             date_part,
         ])
         .chain(branches::functions())
+        .chain(format_funcs::functions())
         .chain(ltz::functions(&time.time_zone))
         .chain(week::functions(time))
     {
@@ -729,7 +752,7 @@ fn context(
     ctx.register_udf(date_trunc::date_trunc_function());
     strict_nulls::wrap_all(&ctx);
     null_args::wrap_all(&ctx);
-    variant::register(&mut ctx)?;
+    variant::register(&ctx);
     for table in tables {
         register(&ctx, table, storage, counter)?;
     }
@@ -860,28 +883,55 @@ async fn plan(
     ctx: &SessionContext,
     sql: &str,
     time_zone: &str,
-    columns: &[DataType],
+    columns: &[ColumnSpec],
 ) -> SfResult<DataFrame> {
+    planned(ctx, sql, time_zone, columns, false).await
+}
+
+/// [`plan`]; with `writes_bytes` for a statement that writes to a table with a
+/// `BINARY` column, which is refused where [`as_text::no_characters_as_bytes`]
+/// says so.
+async fn planned(
+    ctx: &SessionContext,
+    sql: &str,
+    time_zone: &str,
+    columns: &[ColumnSpec],
+    writes_bytes: bool,
+) -> SfResult<DataFrame> {
+    let types = columns
+        .iter()
+        .map(|column| arrow_type(column.ty))
+        .collect::<SfResult<Vec<_>>>()?;
     let start = ctx
         .state_ref()
         .read()
         .execution_props()
         .query_execution_start_time;
-    let (mut state, plan) = ctx
-        .sql(sql)
-        .await
-        .map_err(|e| engine_error(&e))?
-        .into_parts();
+    let planned = match ctx.sql(sql).await {
+        Err(e) => variant::plan_again(ctx, sql, e).await,
+        planned => planned,
+    };
+    let (mut state, plan) = planned.map_err(|e| engine_error(&e))?.into_parts();
     state.execution_props_mut().query_execution_start_time = start;
-    let plan = variant::rewrite(plan)
+    let plan = variant::rewrite(plan, time_zone)
         .and_then(shift::rewrite)
+        .and_then(format_funcs::with_scales)
         .and_then(literal::with_lengths)
         .and_then(text_lengths::with_lengths)
         .and_then(aggregates::retype)
         .and_then(plan_widths::widest)
         .and_then(coerce::rewrite)
-        .and_then(|p| ltz::rewrite(p, time_zone, columns))
-        .and_then(|p| as_text::exact_cells(p, columns))
+        .and_then(as_text::byte_lengths)
+        .and_then(|p| {
+            // Before the next step, which can add the engine's implied casts.
+            if writes_bytes {
+                as_text::no_characters_as_bytes(&p)?;
+            }
+            Ok(p)
+        })
+        .and_then(|p| ltz::rewrite(p, time_zone, &types))
+        .and_then(format_funcs::with_fractions)
+        .and_then(|p| as_text::exact_cells(p, columns, &types))
         .map_err(|e| engine_error(&e))?;
     Ok(DataFrame::new(state, plan))
 }
@@ -898,9 +948,23 @@ impl Plan {
         ctx: &SessionContext,
         sql: &str,
         time_zone: &str,
-        columns: &[DataType],
+        columns: &[ColumnSpec],
     ) -> SfResult<Self> {
-        let df = plan(ctx, sql, time_zone, columns).await?;
+        Self::of(plan(ctx, sql, time_zone, columns).await?).await
+    }
+
+    /// The plan of a statement that writes to `target`.
+    async fn writing(
+        ctx: &SessionContext,
+        sql: &str,
+        time_zone: &str,
+        columns: &[ColumnSpec],
+        target: &Target,
+    ) -> SfResult<Self> {
+        Self::of(planned(ctx, sql, time_zone, columns, target.has_binary()).await?).await
+    }
+
+    async fn of(df: DataFrame) -> SfResult<Self> {
         let schema = Arc::new(df.schema().as_arrow().clone());
         let context = Arc::new(df.task_ctx());
         let root = df.create_physical_plan().await;
@@ -1226,7 +1290,8 @@ fn shape(
         .collect();
     for (src_idx, &dst_idx) in positions.iter().enumerate() {
         let to = schema.field(dst_idx).data_type();
-        columns[dst_idx] = target.stored(dst_idx, to, source.column(src_idx), zone)?;
+        let from = (source.schema_ref().field(src_idx), source.column(src_idx));
+        columns[dst_idx] = target.stored(dst_idx, to, from, false, zone)?;
     }
     target.check_not_null(&columns)?;
     RecordBatch::try_new(schema, columns).map_err(|e| SfError::internal(format!("batch: {e}")))
