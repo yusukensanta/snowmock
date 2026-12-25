@@ -1070,3 +1070,432 @@ fn array_agg_collects_a_group() {
         assert_eq!(code(&svc, &t, sql), "SNOWMOCK-0001", "{sql}");
     }
 }
+
+/// Each row of `sql`, its cells joined with `|` (`-`: NULL), JSON compact.
+fn lines(svc: &Service, token: &str, sql: &str) -> Vec<String> {
+    run(svc, token, sql)
+        .rows
+        .iter()
+        .map(|r| {
+            cells(r)
+                .into_iter()
+                .map(|c| c.map_or_else(|| "-".to_string(), |c| c.replace(['\n', ' '], "")))
+                .collect::<Vec<_>>()
+                .join("|")
+        })
+        .collect()
+}
+
+#[test]
+#[allow(clippy::too_many_lines)] // a list of statements
+fn flatten_gives_a_row_for_each_part() {
+    let (svc, t) = session();
+    let out = run(
+        &svc,
+        &t,
+        r#"select * from table(flatten(input => parse_json('[10, "a", null, [1, 2], {"k": 1}]'))) order by index"#,
+    );
+    let columns: Vec<(String, String)> = out
+        .columns
+        .iter()
+        .map(|c| (c.name.clone(), c.ty.to_string()))
+        .collect();
+    let expected = [
+        ("SEQ", "NUMBER(38,0)"),
+        ("KEY", "VARCHAR(16777216)"),
+        ("PATH", "VARCHAR(16777216)"),
+        ("INDEX", "NUMBER(38,0)"),
+        ("VALUE", "VARIANT"),
+        ("THIS", "VARIANT"),
+    ];
+    assert_eq!(
+        columns,
+        expected.map(|(n, t)| (n.to_string(), t.to_string()))
+    );
+    let this = r#"[10,"a",null,[1,2],{"k":1}]"#;
+    assert_eq!(
+        lines(
+            &svc,
+            &t,
+            r#"select * from table(flatten(input => parse_json('[10, "a", null, [1, 2], {"k": 1}]'))) order by index"#
+        ),
+        [
+            format!("1e-0|-|[0]|0e-0|10|{this}"),
+            format!("1e-0|-|[1]|1e-0|\"a\"|{this}"),
+            format!("1e-0|-|[2]|2e-0|null|{this}"),
+            format!("1e-0|-|[3]|3e-0|[1,2]|{this}"),
+            format!("1e-0|-|[4]|4e-0|{{\"k\":1}}|{this}"),
+        ]
+    );
+    assert_eq!(
+        lines(
+            &svc,
+            &t,
+            r#"select key, path, index, value from table(flatten(input => parse_json('{"b": 1, "a": [1, 2], "c": null}'))) order by key"#
+        ),
+        ["a|a|-|[1,2]", "b|b|-|1", "c|c|-|null"]
+    );
+    for empty in ["'1'", "'[]'", "'{}'", "'null'", "''"] {
+        let sql = format!("select * from table(flatten(input => parse_json({empty})))");
+        assert_eq!(lines(&svc, &t, &sql), [""; 0], "{empty}");
+        let sql = format!(
+            "select key, path, index, value, this from table(flatten(input => parse_json({empty}), outer => true))"
+        );
+        assert_eq!(lines(&svc, &t, &sql), ["-|-|-|-|-"], "{empty}");
+    }
+    // The other ways to write it, and the options.
+    assert_eq!(
+        lines(
+            &svc,
+            &t,
+            "select value from table(flatten(parse_json('[1, 2]'))) order by index"
+        ),
+        ["1", "2"]
+    );
+    assert_eq!(
+        lines(
+            &svc,
+            &t,
+            "select f.value, f.index from lateral flatten(input => parse_json('[1, 2]')) f order by f.index"
+        ),
+        ["1|0e-0", "2|1e-0"]
+    );
+    let doc = r#"parse_json('{"a": [1, {"b": 2}], "c": {"d": 3}}')"#;
+    assert_eq!(
+        lines(
+            &svc,
+            &t,
+            &format!(
+                "select key, path, index, value from table(flatten(input => {doc}, recursive => true)) order by path"
+            )
+        ),
+        [
+            "a|a|-|[1,{\"b\":2}]",
+            "-|a[0]|0e-0|1",
+            "-|a[1]|1e-0|{\"b\":2}",
+            "b|a[1].b|-|2",
+            "c|c|-|{\"d\":3}",
+            "d|c.d|-|3"
+        ]
+    );
+    assert_eq!(
+        lines(
+            &svc,
+            &t,
+            &format!(
+                "select key, path, index, value from table(flatten(input => {doc}, path => 'a')) order by path"
+            )
+        ),
+        ["-|a[0]|0e-0|1", "-|a[1]|1e-0|{\"b\":2}"]
+    );
+    assert_eq!(
+        lines(
+            &svc,
+            &t,
+            &format!(
+                "select path from table(flatten(input => {doc}, mode => 'object', path => 'c'))"
+            )
+        ),
+        ["c.d"]
+    );
+    assert_eq!(
+        lines(
+            &svc,
+            &t,
+            &format!("select path from table(flatten(input => {doc}, mode => 'ARRAY'))")
+        ),
+        [""; 0]
+    );
+    for sql in [
+        "select * from table(flatten(input => parse_json('[1]'), mode => 'NONSENSE'))",
+        "select * from table(flatten(input => parse_json('[1]'), nonsense => true))",
+        "select * from table(flatten(input => parse_json('[1]'), outer => 1))",
+        "select * from table(flatten(input => parse_json('[1]'), path => 'a..b'))",
+        "select * from table(flatten(input => 'x'))",
+        "select * from table(flatten(input => 1))",
+        "select * from table(flatten())",
+        "select * from table(flatten(parse_json('[1]'), 'a'))",
+    ] {
+        assert_eq!(code(&svc, &t, sql), "SNOWMOCK-0001", "{sql}");
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)] // a list of statements
+fn lateral_flatten_reads_the_row_beside_it() {
+    let (svc, t) = session();
+    run(&svc, &t, "create table fl (id int, j variant)");
+    run(
+        &svc,
+        &t,
+        r#"insert into fl select column1, parse_json(column2) from values (1, '[10, 20]'), (2, '[]'), (3, null), (4, '{"a": 1}'), (5, '[30]')"#,
+    );
+    assert_eq!(
+        lines(
+            &svc,
+            &t,
+            "select fl.id, f.index, f.key, f.value from fl, lateral flatten(input => fl.j) f order by fl.id, f.index"
+        ),
+        [
+            "1e-0|0e-0|-|10",
+            "1e-0|1e-0|-|20",
+            "4e-0|-|a|1",
+            "5e-0|0e-0|-|30"
+        ]
+    );
+    assert_eq!(
+        lines(
+            &svc,
+            &t,
+            "select id, value from fl, table(flatten(input => j, outer => true)) order by id, index"
+        ),
+        [
+            "1e-0|10", "1e-0|20", "2e-0|-", "3e-0|-", "4e-0|1", "5e-0|30"
+        ]
+    );
+    assert_eq!(
+        lines(
+            &svc,
+            &t,
+            "select id, value::int + 1 from fl cross join lateral flatten(j) where value > 10 order by 1, 2"
+        ),
+        ["1e-0|21e-0", "5e-0|31e-0"]
+    );
+    assert_eq!(
+        lines(
+            &svc,
+            &t,
+            "select id, count(*), sum(f.value::int) from fl, lateral flatten(input => j, mode => 'ARRAY') f group by id order by id"
+        ),
+        ["1e-0|2e-0|30e-0", "5e-0|1e-0|30e-0"]
+    );
+    assert_eq!(
+        lines(
+            &svc,
+            &t,
+            "select a.id, f.value from fl a inner join lateral flatten(input => a.j) f on f.index = 1 order by 1"
+        ),
+        ["1e-0|20"]
+    );
+    // Every input row has its own SEQ.
+    assert_eq!(
+        lines(
+            &svc,
+            &t,
+            "select count(distinct seq), count(*) from fl, lateral flatten(input => j)"
+        ),
+        ["3e-0|4e-0"]
+    );
+    // One FLATTEN over another, and two side by side.
+    run(&svc, &t, "create table nest (id int, j variant)");
+    run(
+        &svc,
+        &t,
+        r#"insert into nest select 1, parse_json('{"groups": [{"name": "g1", "tags": ["x", "y"]}, {"name": "g2", "tags": []}, {"name": "g3", "tags": ["z"]}]}')"#,
+    );
+    assert_eq!(
+        lines(
+            &svc,
+            &t,
+            "select g.value:name::varchar, tag.value::varchar from nest, lateral flatten(input => nest.j:groups) g, lateral flatten(input => g.value:tags) tag order by 1, 2"
+        ),
+        ["g1|x", "g1|y", "g3|z"]
+    );
+    assert_eq!(
+        lines(
+            &svc,
+            &t,
+            "select a.value, b.value from table(flatten(parse_json('[1, 2]'))) a, table(flatten(parse_json('[\"x\"]'))) b order by a.index"
+        ),
+        ["1|\"x\"", "2|\"x\""]
+    );
+    assert_eq!(
+        lines(
+            &svc,
+            &t,
+            "select to_json(array_agg(f.value) within group (order by f.index)) from nest, lateral flatten(input => j:groups[0].tags) f"
+        ),
+        ["[\"x\",\"y\"]"]
+    );
+    // Into a table, and under another query.
+    run(&svc, &t, "create table tags (id int, tag varchar)");
+    run(
+        &svc,
+        &t,
+        "insert into tags select id, value::varchar from fl, lateral flatten(input => j) where id = 1",
+    );
+    assert_eq!(
+        lines(&svc, &t, "select * from tags order by tag"),
+        ["1e-0|10", "1e-0|20"]
+    );
+    assert_eq!(
+        lines(
+            &svc,
+            &t,
+            "select n from (select id, count(*) as n from fl, lateral flatten(input => j) group by id) where id = 1"
+        ),
+        ["2e-0"]
+    );
+    assert_eq!(
+        lines(
+            &svc,
+            &t,
+            "with x as (select id, value as v from fl, lateral flatten(input => j)) select max(v::int) from x"
+        ),
+        ["30e-0"]
+    );
+    // Before a join with another table, and inside a subquery that reads no other row.
+    assert_eq!(
+        lines(
+            &svc,
+            &t,
+            "select fl.id, f.value, u.tag from fl, lateral flatten(input => fl.j) f join tags u on u.tag = f.value::varchar order by 3"
+        ),
+        ["1e-0|10|10", "1e-0|20|20"]
+    );
+    assert_eq!(
+        lines(
+            &svc,
+            &t,
+            "select fl.id, u.tag from fl, lateral flatten(input => fl.j) f cross join tags u where f.index = 1 order by 2"
+        ),
+        ["1e-0|10", "1e-0|20"]
+    );
+    assert_eq!(
+        lines(
+            &svc,
+            &t,
+            "select id from fl where id in (select value::int / 10 from table(flatten(input => parse_json('[10, 50]')))) order by id"
+        ),
+        ["1e-0", "5e-0"]
+    );
+    assert_eq!(
+        lines(
+            &svc,
+            &t,
+            "select (select count(*) from table(flatten(input => parse_json('[1, 2]'))))"
+        ),
+        ["2e-0"]
+    );
+    let bound = svc.execute_with_binds(
+        &t,
+        "select value from table(flatten(input => parse_json(?)))",
+        &[(1, snowmock_service::Bind::new("TEXT", Some("[1]")))].into(),
+    );
+    assert_eq!(bound.unwrap_err().error.code, "SNOWMOCK-0001");
+    for sql in [
+        "select (select count(*) from table(flatten(input => fl.j))) from fl",
+        "select fl.id from fl where exists (select 1 from tags, lateral flatten(input => fl.j) f)",
+        "select fl.id from fl, lateral flatten(input => fl.j) f left join tags u on u.id = f.index",
+        "select id from fl, table(flatten(input => fl.j) within group (order by 1)) f",
+        "select id from fl, table(flatten(fl.j) ignore nulls) f",
+        "select * from table(flatten(input => (select array_agg(value) from table(flatten(input => parse_json('[1]'))))))",
+        "select f.k from fl, lateral flatten(input => fl.j) f(s, k, p, i, val, t)",
+        "select * from table(flatten(input => iff(random() < 0.5, parse_json('[1]'), parse_json('[1,2,3]'))))",
+        "select id from fl left join lateral flatten(input => fl.j) f on true",
+        "select id from fl, lateral flatten(input => fl.id) f",
+        "select id from fl, lateral flatten(input => fl.j, path => fl.id::varchar) f",
+        "select id from fl, lateral flatten(input => fl.j) f order by f.value",
+    ] {
+        assert_eq!(code(&svc, &t, sql), "SNOWMOCK-0001", "{sql}");
+    }
+}
+
+/// Recorded 2026-12-25, but for the forms with `ON` after a `FLATTEN` that reads
+/// another table: Snowflake refuses those.
+#[test]
+fn flatten_among_other_joins() {
+    let (svc, t) = session();
+    run(&svc, &t, "create table t (j variant)");
+    run(&svc, &t, "insert into t select parse_json('[[1, 2], [3]]')");
+    run(&svc, &t, "create table u (k int)");
+    run(&svc, &t, "insert into u values (1), (3)");
+    for from in [
+        "t, lateral flatten(input => t.j) f, lateral flatten(input => f.value) g",
+        "t, lateral flatten(input => t.j) f, lateral flatten(input => value) g",
+        "t, lateral flatten(input => t.j) f join lateral flatten(input => f.value) g",
+        "t, lateral flatten(input => t.j) f join lateral flatten(input => f.value) g on true",
+        "t cross join lateral flatten(input => t.j) f cross join lateral flatten(input => f.value) g",
+    ] {
+        assert_eq!(
+            lines(
+                &svc,
+                &t,
+                &format!("select f.index, g.value from {from} order by 1, g.index")
+            ),
+            ["0e-0|1", "0e-0|2", "1e-0|3"],
+            "{from}"
+        );
+    }
+    for from in [
+        "t, lateral flatten(input => t.j[0]) f join u on u.k = f.value join u w on w.k = u.k",
+        "t cross join lateral flatten(input => t.j[0]) f join u on u.k = f.value join u w on w.k = u.k",
+        "t, u join lateral flatten(input => t.j[0]) f where u.k = f.value",
+        "t, u left join u w on w.k = u.k cross join lateral flatten(input => t.j[0]) f where u.k = f.value",
+    ] {
+        assert_eq!(
+            lines(&svc, &t, &format!("select f.value, u.k from {from}")),
+            ["1|1e-0"],
+            "{from}"
+        );
+    }
+    assert_eq!(
+        lines(
+            &svc,
+            &t,
+            "select f.value, u.k from t cross join lateral flatten(input => t.j[0]) f left join u on u.k = f.value order by f.index"
+        ),
+        ["1|1e-0", "2|-"]
+    );
+}
+
+/// The first two are recorded (2026-12-25).
+#[test]
+fn a_flatten_of_a_name_that_two_tables_have_is_ambiguous() {
+    let (svc, t) = session();
+    let two = |name: &str| {
+        format!(
+            "(select parse_json('[1]') as {name}) t, (select 1 as k, parse_json('[2, 3]') as {name}) u"
+        )
+    };
+    let unnamed = "(select parse_json('[1]') as j), (select parse_json('[2, 3]') as j) u";
+    for from in [
+        format!("{}, lateral flatten(input => j) f", two("j")),
+        format!("{} join lateral flatten(input => j) f on true", two("j")),
+        format!("{unnamed} join lateral flatten(input => j) f on true"),
+        // Also when it is the name of one of FLATTEN's own columns.
+        format!("{}, lateral flatten(input => value) f", two("value")),
+        format!("{} join lateral flatten(input => key) f", two("key")),
+    ] {
+        let sql = format!("select f.value from {from}");
+        assert_eq!(code(&svc, &t, &sql), "002028", "{sql}");
+    }
+}
+
+#[test]
+fn flatten_takes_values_that_can_be_repeated() {
+    let (svc, t) = session();
+    run(&svc, &t, "set doc = '{\"a\": [1, 2]}'");
+    run(&svc, &t, "set place = 'a'");
+    assert_eq!(
+        lines(
+            &svc,
+            &t,
+            "select path, value from table(flatten(input => parse_json($doc), path => $place)) order by index"
+        ),
+        ["a[0]|1", "a[1]|2"]
+    );
+    let bound = svc
+        .execute_with_binds(
+            &t,
+            "select value from table(flatten(input => parse_json(:1))) where value > :2",
+            &[
+                (1, snowmock_service::Bind::new("TEXT", Some("[1, 2]"))),
+                (2, snowmock_service::Bind::new("FIXED", Some("1"))),
+            ]
+            .into(),
+        )
+        .unwrap();
+    assert_eq!(cells(&bound.rows[0]), some(&["2"]));
+    assert_eq!(bound.rows.len(), 1);
+}

@@ -18,8 +18,10 @@
 //! - The result conversion (`crate::value_at`) hands a driver the pretty text.
 
 mod construct;
+mod flatten;
 mod functions;
 pub mod json;
+mod lateral;
 mod path;
 mod rewrite;
 
@@ -41,7 +43,8 @@ pub(crate) fn register(ctx: &mut datafusion::prelude::SessionContext) -> SfResul
     let scalars = functions::functions()
         .into_iter()
         .chain(path::functions())
-        .chain(construct::functions());
+        .chain(construct::functions())
+        .chain([flatten::function()]);
     ctx.register_udaf(std::sync::Arc::new(construct::array_agg()))
         .map_err(|e| SfError::internal(format!("register aggregate: {e}")))?;
     for f in scalars {

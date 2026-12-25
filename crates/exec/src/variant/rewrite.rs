@@ -43,7 +43,10 @@ const PASS: [&str; 2] = [CELL, "snowmock_width"];
 
 /// Whether `name` is one of the functions that know semi-structured values.
 fn ours(name: &str) -> bool {
-    NAMES.contains(&name) || path::NAMES.contains(&name) || construct::is_ours(name)
+    NAMES.contains(&name)
+        || path::NAMES.contains(&name)
+        || construct::is_ours(name)
+        || name == super::flatten::FLATTEN
 }
 
 fn refused(what: impl std::fmt::Display) -> DataFusionError {
@@ -269,6 +272,16 @@ fn check_expr(expr: &Expr, schema: &DFSchema) -> Result<()> {
     expr.apply(|e| {
         match e {
             Expr::Alias(_) | Expr::IsNull(_) | Expr::IsNotNull(_) => {}
+            // The six columns of a FLATTEN each evaluate its input: they must
+            // all see the same value.
+            Expr::ScalarFunction(f)
+                if f.func.name() == super::flatten::FLATTEN
+                    && f.args.first().is_some_and(Expr::is_volatile) =>
+            {
+                return Err(refused(
+                    "FLATTEN of a value that changes each time it is read",
+                ));
+            }
             Expr::ScalarFunction(f) if ours(f.func.name()) || PASS.contains(&f.func.name()) => {}
             Expr::AggregateFunction(f)
                 if f.func.name() == "count"
@@ -370,7 +383,15 @@ fn check_node(node: &LogicalPlan, schema: &DFSchema) -> Result<()> {
         LogicalPlan::RecursiveQuery(query) if query.is_distinct && has_semi(schema) => {
             return Err(over("a recursive UNION"));
         }
-        LogicalPlan::Unnest(_) if has_semi(schema) => return Err(over("UNNEST")),
+        // A list of values is taken apart (FLATTEN does); a value is not.
+        LogicalPlan::Unnest(unnest)
+            if unnest
+                .struct_type_columns
+                .iter()
+                .any(|&i| Kind::of(unnest.input.schema().field(i).data_type()).is_some()) =>
+        {
+            return Err(over("UNNEST"));
+        }
         LogicalPlan::Join(join) => {
             for (left, right) in &join.on {
                 if kind(left, schema)?.is_some() || kind(right, schema)?.is_some() {
@@ -428,6 +449,7 @@ pub(crate) fn rewrite(plan: LogicalPlan) -> Result<LogicalPlan> {
     if !mentions(&plan)? {
         return Ok(plan);
     }
+    let plan = super::lateral::decorrelate(plan)?;
     let rewritten = plan.transform_up_with_subqueries(|node| {
         let schema = input_schema(&node)?;
         let node = map_named(node, |e| e.transform_up(|e| unwrap_cast(e, &schema)))?;
