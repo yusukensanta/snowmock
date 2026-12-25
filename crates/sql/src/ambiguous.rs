@@ -21,8 +21,7 @@ use sqlparser::ast::{
 use sqlparser::tokenizer::Span;
 
 use crate::query::{
-    ColumnsOf, HIDDEN, canon_ident, column_name, column_ref, is_flatten_column, parts, refers_to,
-    repeat_name,
+    ColumnsOf, HIDDEN, canon_ident, column_name, column_ref, parts, refers_to, repeat_name,
 };
 
 /// `002028` when `query` names a column that a subquery, a CTE or its own
@@ -578,7 +577,7 @@ fn own_alias(item: &SelectItem) -> Option<String> {
     match item {
         SelectItem::ExprWithAlias { expr, alias }
             if column_ref(expr).is_none_or(|column| column.value != alias.value)
-                && !is_flatten_column(expr) =>
+                && !crate::flatten::is_column(expr) =>
         {
             Some(column_name(&alias.value).to_string())
         }

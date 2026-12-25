@@ -103,7 +103,6 @@ fn parse_json_gives_a_variant_in_snowflake_s_text() {
 fn parse_json_fails_on_text_that_is_not_json() {
     let (svc, t) = session();
     for sql in [
-        "select parse_json('{a: 1}')",
         "select parse_json('[1, 2')",
         "select parse_json('nonsense')",
         r#"select parse_json('{"a": 1, "a": 2}')"#,
@@ -121,11 +120,15 @@ fn parse_json_fails_on_text_that_is_not_json() {
     );
     assert_eq!(code(&svc, &t, "select parse_json()"), "000938");
     assert_eq!(code(&svc, &t, "select parse_json('1', 'd', 3)"), "000939");
-    // Not settled by the documentation: refused.
-    assert_eq!(code(&svc, &t, "select parse_json(1)"), "SNOWMOCK-0001");
+    assert_eq!(code(&svc, &t, "select parse_json('1', 'x')"), "100050");
+    // A number or a boolean is read as its text.
     assert_eq!(
-        code(&svc, &t, "select parse_json('1', 'x')"),
-        "SNOWMOCK-0001"
+        row(
+            &svc,
+            &t,
+            "select parse_json(1), parse_json(true), parse_json(1.50)"
+        ),
+        some(&["1", "true", "1.5"])
     );
 }
 
@@ -170,12 +173,11 @@ fn to_json_and_casts_to_variant() {
     for sql in [
         "select to_variant(current_date)",
         "select to_variant('12:00'::time)",
-        "select 'nan'::float::variant",
         "select try_cast('1' as variant)",
-        "select to_json('x')",
     ] {
         assert_eq!(code(&svc, &t, sql), "SNOWMOCK-0001", "{sql}");
     }
+    assert_eq!(code(&svc, &t, "select to_json('x')"), "001044");
 }
 
 #[test]
@@ -216,8 +218,8 @@ fn object_and_array_casts() {
         ]
     );
     assert_eq!(code(&svc, &t, "select parse_json('[1]')::object"), "100071");
-    assert_eq!(code(&svc, &t, "select 'x'::object"), "SNOWMOCK-0001");
-    assert_eq!(code(&svc, &t, "select 1::object"), "SNOWMOCK-0001");
+    assert_eq!(code(&svc, &t, "select 'x'::object"), "001007");
+    assert_eq!(code(&svc, &t, "select 1::object"), "001007");
 }
 
 #[test]
@@ -280,7 +282,7 @@ fn a_variant_casts_to_the_scalar_types() {
     let out = run(
         &svc,
         &t,
-        r#"select parse_json('true')::boolean, parse_json('"false"')::boolean, parse_json('0')::boolean, parse_json('2')::boolean, parse_json('null')::boolean, parse_json('"2024-02-29"')::date, parse_json('"2024-02-29 01:02:03"')::timestamp, parse_json('"01:02:03"')::time"#,
+        r#"select parse_json('true')::boolean, parse_json('"false"')::boolean, parse_json('"no"')::boolean, parse_json('"1"')::boolean, parse_json('null')::boolean, parse_json('"2024-02-29"')::date, parse_json('"2024-02-29 01:02:03"')::timestamp, parse_json('"01:02:03"')::time"#,
     );
     assert_eq!(out.columns[0].ty, SfType::Boolean);
     assert_eq!(out.columns[5].ty, SfType::Date);
@@ -312,7 +314,7 @@ fn a_variant_casts_to_the_scalar_types() {
     );
     assert_eq!(
         code(&svc, &t, r#"select parse_json('"abc"')::int"#),
-        "100038"
+        "100071"
     );
     assert_eq!(code(&svc, &t, "select parse_json('[1]')::int"), "100071");
     assert_eq!(
@@ -320,17 +322,17 @@ fn a_variant_casts_to_the_scalar_types() {
         "100071"
     );
     assert_eq!(code(&svc, &t, "select parse_json('true')::date"), "100071");
-    for sql in [
-        "select parse_json('true')::int",
-        "select parse_json('1')::date",
-        "select parse_json('1')::binary",
-        "select parse_json('1')::timestamp_tz",
-        "select try_cast(parse_json('1') as int)",
-        "select try_cast(parse_json('1') as varchar)",
-        "select parse_json('[1]')::array::int",
-        r#"select parse_json('{"a":1}')::object::boolean"#,
+    for (sql, want) in [
+        ("select parse_json('0')::boolean", "100071"),
+        ("select parse_json('1')::date", "100071"),
+        ("select parse_json('1')::binary", "100071"),
+        ("select parse_json('1')::timestamp_tz", "SNOWMOCK-0001"),
+        ("select try_cast(parse_json('1') as int)", "001065"),
+        ("select try_cast(parse_json('1') as varchar)", "001065"),
+        ("select parse_json('[1]')::array::int", "001007"),
+        (r#"select parse_json('{"a":1}')::object::boolean"#, "001007"),
     ] {
-        assert_eq!(code(&svc, &t, sql), "SNOWMOCK-0001", "{sql}");
+        assert_eq!(code(&svc, &t, sql), want, "{sql}");
     }
 }
 
@@ -352,11 +354,11 @@ fn tables_hold_semi_structured_columns() {
         &t,
         r#"insert into s select 1, parse_json('{"k": [1, 2]}'), parse_json('{"k": 1}'), parse_json('[1, "a"]')"#,
     );
-    // What a plain value becomes in a VARIANT column: a string stays a string.
+    // A string goes into a VARIANT column only as a VARIANT.
     run(
         &svc,
         &t,
-        "insert into s (id, v) values (2, 'text'), (3, '{\"a\": 1}')",
+        "insert into s (id, v) select column1, column2::variant from values (2, 'text'), (3, '{\"a\": 1}')",
     );
     run(&svc, &t, "insert into s (id, v) values (4, 1.50)");
     run(&svc, &t, "insert into s (id, v) select 5, true");
@@ -428,14 +430,16 @@ fn tables_hold_semi_structured_columns() {
 
     assert_eq!(
         code(&svc, &t, "insert into s (o) select parse_json('[1]')"),
-        "SNOWMOCK-0001"
+        "100071"
     );
     // A column takes less than a cast does: nothing is wrapped in an array.
     for sql in [
         "insert into s (o) select 'x'",
         "insert into s (a) select 'x'",
         "insert into s (a) values (1)",
-        "insert into s (a) select parse_json('{\"a\": 1}')",
+        "insert into s (v) values ('x')",
+        "insert into s (v) select 'x'",
+        "insert into s (v) select current_date",
         "insert into s (o) values ('{}')",
         "insert into s (a) select parse_json('{\"a\":1}')::object",
         "insert into s (o) select parse_json('[1]')::array",
@@ -443,16 +447,19 @@ fn tables_hold_semi_structured_columns() {
         "insert into s (a) select 'x' from s where false",
         "insert into s (o) select null::varchar",
         "update s set a = 1",
+        "insert into s (id) select parse_json('[1]')::array",
     ] {
-        assert_eq!(code(&svc, &t, sql), "SNOWMOCK-0001", "{sql}");
+        assert_eq!(code(&svc, &t, sql), "002023", "{sql}");
     }
-    assert_eq!(
-        code(&svc, &t, "insert into s (v) select current_date"),
-        "SNOWMOCK-0001"
+    // A VARIANT goes into a column of any type that it can be cast to.
+    run(
+        &svc,
+        &t,
+        "insert into s (id, a) select parse_json('12'), parse_json('{\"a\": 1}')",
     );
     assert_eq!(
-        code(&svc, &t, "insert into s (id) select parse_json('1')"),
-        "SNOWMOCK-0001"
+        row(&svc, &t, "select id, to_json(a) from s where id = 12"),
+        some(&["12e-0", "[{\"a\":1}]"])
     );
     assert_eq!(
         code(&svc, &t, "insert into s (v) values (parse_json('1'))"),
@@ -478,30 +485,12 @@ fn uses_that_are_not_emulated_fail() {
         "insert into u select 1, parse_json('1'), parse_json('2'), parse_json('[1]'), 'x'",
     );
     for sql in [
-        "select id from u order by v",
-        "select v, count(*) from u group by v",
-        "select distinct v from u",
-        "select count(distinct v) from u",
-        "select min(v) from u",
-        "select id from u where v = w",
-        "select id from u where v in (1, 2)",
         "select id from u where v",
-        "select v + 1 from u",
-        "select v || 'x' from u",
-        "select upper(v) from u",
-        "select coalesce(v, w) from u",
-        "select x.id from u x join u y on x.v = y.v",
-        "select x.id from u x join u y using (v)",
-        "select v from u union select w from u",
-        "select v from u intersect select w from u",
-        "select v from u union all select a from u",
         "select v from u union all select s from u",
-        "select iff(id = 1, v, a) from u",
-        "select iff(id = 1, v, s) from u",
-        "select case v when w then 1 end from u",
-        "select row_number() over (order by v) from u",
+        "select iff(id = 1, a, object_construct()) from u",
         "select v.variant from u",
-        "select id from u where v in (select w from u)",
+        "select v, count(*) from u group by rollup(v)",
+        "select id from u where a = 1",
         "with recursive r as (select v from u union select v from r) select to_json(v) from r",
         "select named_struct('variant', '[1, 2]')",
         "select to_json(named_struct('variant', 'x'))",
@@ -523,69 +512,9 @@ fn uses_that_are_not_emulated_fail() {
     );
 }
 
-/// The answers that docs/internals/semi-structured.md lists as not verified.
 #[test]
-fn choices_the_note_lists() {
+fn values_keep_their_digits_and_have_a_depth() {
     let (svc, t) = session();
-    assert_eq!(
-        row(
-            &svc,
-            &t,
-            "select parse_json('1.0'), parse_json('-0'), parse_json('1e3'), parse_json('1E-3'), parse_json('123456789012345678901234567890123456789'), parse_json('-1e-400'), 3::float::variant, to_variant(1.50::number(10,2))"
-        ),
-        some(&[
-            "1",
-            "0",
-            "1.000000000000000e+03",
-            "1.000000000000000e-03",
-            "1.234567890123457e+38",
-            "-0.000000000000000e+00",
-            "3.000000000000000e+00",
-            "1.5"
-        ])
-    );
-    assert_eq!(code(&svc, &t, "select parse_json('1E400')"), "100069");
-    let e = svc
-        .execute(&t, r#"select parse_json('{"a": 1, "a": 2}')"#)
-        .unwrap_err();
-    assert_eq!(
-        e.error.message,
-        "Error parsing JSON: duplicate object attribute \"a\", pos 12"
-    );
-    assert_eq!(e.error.sqlstate, "22P02");
-    let e = svc
-        .execute(&t, "select parse_json('[1]')::int")
-        .unwrap_err();
-    assert_eq!(e.error.message, "Failed to cast variant value [1] to FIXED");
-    assert_eq!(
-        row(
-            &svc,
-            &t,
-            r#"select parse_json('"1.5"')::int, parse_json('"yes"')::boolean, parse_json('0.0e0')::boolean, parse_json('1.5e0')::varchar, parse_json('{"a":1}')::object::varchar, parse_json('[1,2]')::array::varchar, to_json(1.5::float::variant)"#
-        ),
-        some(&[
-            "2e-0",
-            "true",
-            "false",
-            "1.500000000000000e+00",
-            r#"{"a":1}"#,
-            "[1,2]",
-            "1.500000000000000e+00"
-        ])
-    );
-    for sql in [
-        "select parse_json(true)",
-        "select parse_json('1', null)",
-        "select * from values (parse_json('1'))",
-    ] {
-        assert_ne!(code(&svc, &t, sql), "", "{sql}");
-    }
-    assert_eq!(
-        code(&svc, &t, "select * from values ('x'::variant)"),
-        "002014"
-    );
-    assert_eq!(code(&svc, &t, "select parse_json('[1,,2]')"), "100069");
-    assert_eq!(code(&svc, &t, "select parse_json('01')"), "100069");
     // A double keeps all its digits, though it prints with 16.
     assert_eq!(
         row(
@@ -606,16 +535,16 @@ fn choices_the_note_lists() {
         "SNOWMOCK-0001"
     );
     run(&svc, &t, &format!("select to_array({})", deep(999)));
-    // A DEFAULT is converted like an inserted value.
+    // A string as a DEFAULT is read as JSON.
     run(
         &svc,
         &t,
-        "create table d (id int, v variant default 'x', a array default 1::array)",
+        "create table d (id int, v variant default '{\"k\": 1}', a array default 1::array)",
     );
     run(&svc, &t, "insert into d (id) values (1)");
     assert_eq!(
         row(&svc, &t, "select to_json(v), to_json(a) from d"),
-        some(&["\"x\"", "[1]"])
+        some(&["{\"k\":1}", "[1]"])
     );
     // A column added later is NULL in the rows that were there; with a DEFAULT
     // it is refused when those rows are read.
@@ -631,6 +560,14 @@ fn choices_the_note_lists() {
     let types: Vec<String> = out.columns.iter().map(|c| c.ty.to_string()).collect();
     assert_eq!(types, ["VARIANT", "OBJECT", "VARCHAR(16777216)", "VARIANT"]);
     assert!(out.columns.iter().all(|c| c.nullable));
+    // Only what can't be NULL isn't.
+    let out = run(
+        &svc,
+        &t,
+        "select 1::variant, to_json(1.5::variant), array_construct(1), object_construct('a', 1)",
+    );
+    let nullable: Vec<bool> = out.columns.iter().map(|c| c.nullable).collect();
+    assert_eq!(nullable, [false, false, true, true]);
 }
 
 #[test]
@@ -741,19 +678,27 @@ fn paths_read_into_a_value() {
     );
     assert_eq!(code(&svc, &t, "select get(v) from p"), "000938");
     assert_eq!(code(&svc, &t, "select get(v, 'a', 'b') from p"), "000939");
-    for sql in [
-        "select o[0] from p",
-        "select a['x'] from p",
-        "select a:x from p",
-        "select get(v, 1.5) from p",
-        "select get(v, true) from p",
-        "select get('x', 0)",
-        "select id[0] from p",
-        "select get_path(v, '') from p",
-        "select get_path(v, 'a..b') from p",
-        "select get_path(v, v:name::varchar) from p",
+    // A key of the other kind finds nothing, and an index is rounded.
+    assert_eq!(
+        row(
+            &svc,
+            &t,
+            "select o[0], a['x'], a:x, get(v, 1.5), get(v, true), get(a, 0.4) from p where id = 1"
+        ),
+        [None, None, None, None, None, Some("10".into())]
+    );
+    for (sql, want) in [
+        ("select get('x', 0)", "001044"),
+        ("select id[0] from p", "001044"),
+        ("select get(a, -1) from p", "001852"),
+        ("select get_path(v, '') from p", "100073"),
+        ("select get_path(v, 'a..b') from p", "001842"),
+        (
+            "select get_path(v, v:name::varchar) from p",
+            "SNOWMOCK-0001",
+        ),
     ] {
-        assert_eq!(code(&svc, &t, sql), "SNOWMOCK-0001", "{sql}");
+        assert_eq!(code(&svc, &t, sql), want, "{sql}");
     }
 }
 
@@ -796,8 +741,8 @@ fn a_variant_compares_with_a_scalar_by_its_value() {
     assert_eq!(ids("select id from c where v:f = 2.5"), ["1e-0"]);
     assert_eq!(ids("select id from c where v:t = true"), ["1e-0"]);
     assert_eq!(ids("select id from c where v:t != true"), ["2e-0"]);
-    // A string inside is read as the scalar's type; a number prints as text.
-    assert_eq!(ids("select id from c where v:s = 12 and id = 1"), ["1e-0"]);
+    // A string inside is no number; beside a string, a number is its text.
+    assert_eq!(ids("select id from c where v:s = 12"), [""; 0]);
     assert_eq!(ids("select id from c where v:n = '1.5'"), ["1e-0"]);
     // Every digit counts.
     assert_eq!(
@@ -808,7 +753,7 @@ fn a_variant_compares_with_a_scalar_by_its_value() {
         ids("select id from c where v:big = 12345678901234567890123456789012345679"),
         [""; 0]
     );
-    // JSON null, a missing key and NULL compare as NULL.
+    // A missing key and NULL compare as NULL, and so does JSON null with a string.
     assert_eq!(
         ids("select id from c where v:nil = 'x' or v:nil <> 'x' or v:missing = 1 or v:name = null"),
         [""; 0]
@@ -819,37 +764,20 @@ fn a_variant_compares_with_a_scalar_by_its_value() {
             &t,
             "select v:n = 1.5, v:nil = 1, v:name = 'Ada' and v:n < 2 from c where id = 1"
         ),
-        [Some("true".into()), None, Some("true".into())]
+        some(&["true", "false", "true"])
     );
     assert_eq!(
         ids("select a.id from c a join c b on a.v:n > b.id and b.id = 1 order by 1"),
         ["1e-0", "2e-0"]
     );
-    assert_eq!(code(&svc, &t, "select id from c where v:s = 1"), "100038");
-    assert_eq!(code(&svc, &t, "select id from c where v:o = 1"), "100071");
+    for nothing in ["v:s = 1", "v:o = 1", "v:o = true", "v:t = 1", "v:n = true"] {
+        let sql = format!("select id from c where {nothing}");
+        assert_eq!(ids(&sql), [""; 0], "{sql}");
+    }
     assert_eq!(
-        code(&svc, &t, "select id from c where v:o = true"),
+        code(&svc, &t, "select id from c where v:name = current_date"),
         "100071"
     );
-    for sql in [
-        "select id from c where v:name = v:name",
-        "select id from c where v:t = 1",
-        "select id from c where v:n = true",
-        "select id from c where v:name = current_date",
-        "select id from c where v:n between 1 and 2",
-        "select id from c where v:n in (1, 2)",
-        "select id from c where v:name like 'A%'",
-        "select id from c where v:n is distinct from 1",
-        "select id from c where v:t",
-        "select id from c order by v:n",
-        "select v:name, count(*) from c group by v:name",
-        "select a.id from c a join c b on a.v:n = b.v:n",
-        "select id from c where v:n + 1 > 2",
-        "select id from c where parse_json('[1]')::array = 1",
-    ] {
-        assert_eq!(code(&svc, &t, sql), "SNOWMOCK-0001", "{sql}");
-    }
-    // Casts make the rest possible today.
     assert_eq!(
         ids("select v:name::varchar from c where v:name is not null order by v:n::float desc"),
         ["Bob", "Ada"]
@@ -982,27 +910,17 @@ fn values_are_built_and_asked_what_they_hold() {
         some(&["y", "a", "3e-0", "ARRAY", "[\"k\",\"n\"]"])
     );
     assert_eq!(code(&svc, &t, "select typeof()"), "000938");
-    assert_eq!(code(&svc, &t, "select try_parse_json('1', 'd')"), "000939");
+    assert_eq!(
+        code(&svc, &t, "select try_parse_json('1', 'd', 1)"),
+        "000939"
+    );
     assert_eq!(
         code(&svc, &t, "select array_size(array_construct(), 1)"),
         "000939"
     );
     for sql in [
-        "select object_construct('a')",
-        "select object_construct(1, 2)",
-        "select object_construct('a', 1, 'a', 2)",
         "select object_construct('a', current_date)",
         "select array_construct(current_date)",
-        "select array_size(object_construct())",
-        "select array_size('x')",
-        "select object_keys(array_construct())",
-        "select object_keys(parse_json('1'))",
-        "select typeof(1)",
-        "select is_array(1)",
-        "select try_parse_json(1)",
-        "select array_construct(1) = array_construct(1)",
-        "select id from b order by a",
-        "select object_construct(*) from b",
     ] {
         assert_eq!(code(&svc, &t, sql), "SNOWMOCK-0001", "{sql}");
     }
@@ -1056,16 +974,25 @@ fn array_agg_collects_a_group() {
         ),
         some(&["3e-0", "[1,2,3]"])
     );
+    assert_eq!(
+        lines(
+            &svc,
+            &t,
+            "select n, array_agg(n) over (order by n), array_agg(n) over (partition by k) from g where k = 'a' and n > 0 order by n"
+        ),
+        ["1e-0|[1]|[2,1]", "2e-0|[1,2]|[2,1]"]
+    );
+    assert_eq!(
+        lines(
+            &svc,
+            &t,
+            "select array_agg(distinct k) within group (order by k), array_unique_agg(iff(n > 1, 'x', 'x')), array_agg(n) within group (order by v) from g"
+        ),
+        ["[\"a\",\"b\",\"c\"]|[\"x\"]|[3,2,1]"]
+    );
     for sql in [
-        "select array_agg(distinct v) from g",
-        "select n, array_agg(n) over (order by n) from g",
-        "select n, array_agg(n) over (partition by k) from g",
         "select array_agg(n) within group (order by n) over (partition by k) from g",
-        "select array_agg(distinct n) from g",
-        "select array_agg(distinct n), array_agg(distinct k) from g",
-        "select array_agg(n) within group (order by v) from g",
         "select array_agg(current_date) from g",
-        "select k from g group by k order by array_agg(n)",
     ] {
         assert_eq!(code(&svc, &t, sql), "SNOWMOCK-0001", "{sql}");
     }
@@ -1135,13 +1062,19 @@ fn flatten_gives_a_row_for_each_part() {
         ),
         ["a|a|-|[1,2]", "b|b|-|1", "c|c|-|null"]
     );
-    for empty in ["'1'", "'[]'", "'{}'", "'null'", "''"] {
+    for (empty, outer) in [
+        ("'1'", "-|-|-|-|-"),
+        ("'null'", "-|-|-|-|-"),
+        ("''", "-|-|-|-|-"),
+        ("'[]'", "-||-|-|[]"),
+        ("'{}'", "-||-|-|{}"),
+    ] {
         let sql = format!("select * from table(flatten(input => parse_json({empty})))");
         assert_eq!(lines(&svc, &t, &sql), [""; 0], "{empty}");
         let sql = format!(
             "select key, path, index, value, this from table(flatten(input => parse_json({empty}), outer => true))"
         );
-        assert_eq!(lines(&svc, &t, &sql), ["-|-|-|-|-"], "{empty}");
+        assert_eq!(lines(&svc, &t, &sql), [outer], "{empty}");
     }
     // The other ways to write it, and the options.
     assert_eq!(
@@ -1206,18 +1139,27 @@ fn flatten_gives_a_row_for_each_part() {
         ),
         [""; 0]
     );
-    for sql in [
-        "select * from table(flatten(input => parse_json('[1]'), mode => 'NONSENSE'))",
-        "select * from table(flatten(input => parse_json('[1]'), nonsense => true))",
-        "select * from table(flatten(input => parse_json('[1]'), outer => 1))",
-        "select * from table(flatten(input => parse_json('[1]'), path => 'a..b'))",
-        "select * from table(flatten(input => 'x'))",
-        "select * from table(flatten(input => 1))",
-        "select * from table(flatten())",
-        "select * from table(flatten(parse_json('[1]'), 'a'))",
+    for (args, want) in [
+        ("input => parse_json('[1]'), mode => 'NONSENSE'", "001043"),
+        ("input => parse_json('[1]'), nonsense => true", "000937"),
+        ("input => parse_json('[1]'), outer => 1", "001007"),
+        ("input => parse_json('[1]'), path => 'a..b'", "100073"),
+        ("input => 'x'", "001007"),
+        ("input => 1", "001007"),
+        ("", "000938"),
     ] {
-        assert_eq!(code(&svc, &t, sql), "SNOWMOCK-0001", "{sql}");
+        let sql = format!("select * from table(flatten({args}))");
+        assert_eq!(code(&svc, &t, &sql), want, "{sql}");
     }
+    // Without names the arguments are in their order; NULL is the default.
+    assert_eq!(
+        lines(
+            &svc,
+            &t,
+            "select path from table(flatten(parse_json('{\"a\":[1]}'), 'a', null))"
+        ),
+        ["a[0]"]
+    );
 }
 
 #[test]
@@ -1273,7 +1215,7 @@ fn lateral_flatten_reads_the_row_beside_it() {
         lines(
             &svc,
             &t,
-            "select a.id, f.value from fl a inner join lateral flatten(input => a.j) f on f.index = 1 order by 1"
+            "select a.id, f.value from fl a inner join lateral flatten(input => a.j) f where f.index = 1 order by 1"
         ),
         ["1e-0|20"]
     );
@@ -1357,7 +1299,7 @@ fn lateral_flatten_reads_the_row_beside_it() {
         lines(
             &svc,
             &t,
-            "select fl.id, u.tag from fl, lateral flatten(input => fl.j) f cross join tags u where f.index = 1 order by 2"
+            "select fl.id, u.tag from fl, table(flatten(input => fl.j)) f cross join tags u where f.index = 1 order by 2"
         ),
         ["1e-0|10", "1e-0|20"]
     );
@@ -1377,32 +1319,69 @@ fn lateral_flatten_reads_the_row_beside_it() {
         ),
         ["2e-0"]
     );
-    let bound = svc.execute_with_binds(
-        &t,
-        "select value from table(flatten(input => parse_json(?)))",
-        &[(1, snowmock_service::Bind::new("TEXT", Some("[1]")))].into(),
+    let bound = svc
+        .execute_with_binds(
+            &t,
+            "select value from fl, table(flatten(input => parse_json(?), path => ?)) f where id = ?",
+            &[
+                (1, snowmock_service::Bind::new("TEXT", Some("{\"a\":[7]}"))),
+                (2, snowmock_service::Bind::new("TEXT", Some("a"))),
+                (3, snowmock_service::Bind::new("FIXED", Some("1"))),
+            ]
+            .into(),
+        )
+        .unwrap();
+    assert_eq!(
+        bound.rows.iter().map(|r| cells(r)).collect::<Vec<_>>(),
+        [some(&["7"])]
     );
-    assert_eq!(bound.unwrap_err().error.code, "SNOWMOCK-0001");
-    for sql in [
-        "select (select count(*) from table(flatten(input => fl.j))) from fl",
-        "select fl.id from fl where exists (select 1 from tags, lateral flatten(input => fl.j) f)",
-        "select fl.id from fl, lateral flatten(input => fl.j) f left join tags u on u.id = f.index",
-        "select id from fl, table(flatten(input => fl.j) within group (order by 1)) f",
-        "select id from fl, table(flatten(fl.j) ignore nulls) f",
-        "select * from table(flatten(input => (select array_agg(value) from table(flatten(input => parse_json('[1]'))))))",
-        "select f.k from fl, lateral flatten(input => fl.j) f(s, k, p, i, val, t)",
-        "select * from table(flatten(input => iff(random() < 0.5, parse_json('[1]'), parse_json('[1,2,3]'))))",
-        "select id from fl left join lateral flatten(input => fl.j) f on true",
-        "select id from fl, lateral flatten(input => fl.id) f",
-        "select id from fl, lateral flatten(input => fl.j, path => fl.id::varchar) f",
-        "select id from fl, lateral flatten(input => fl.j) f order by f.value",
+    assert_eq!(
+        lines(
+            &svc,
+            &t,
+            "select f.k, val from fl, lateral flatten(input => fl.j) f(s, k, p, i, val, t) where id = 4"
+        ),
+        ["a|1"]
+    );
+    assert_eq!(
+        lines(
+            &svc,
+            &t,
+            "select value from table(flatten(input => (select j from fl where id = 1))) order by index"
+        ),
+        ["10", "20"]
+    );
+    for (sql, want) in [
+        (
+            "select id from fl, lateral flatten(input => fl.id) f",
+            "001007",
+        ),
+        (
+            "select id from fl, lateral flatten(input => fl.j, path => fl.id::varchar) f",
+            "001015",
+        ),
+        (
+            "select id from fl, table(flatten(input => fl.j) within group (order by 1)) f",
+            "SNOWMOCK-0001",
+        ),
+        (
+            "select id from fl, table(flatten(fl.j) ignore nulls) f",
+            "SNOWMOCK-0001",
+        ),
+        (
+            "select * from table(flatten(input => (select array_agg(value) from table(flatten(input => parse_json('[1]'))))))",
+            "SNOWMOCK-0001",
+        ),
+        (
+            "select * from table(flatten(input => iff(random() < 0.5, parse_json('[1]'), parse_json('[1,2,3]'))))",
+            "SNOWMOCK-0001",
+        ),
     ] {
-        assert_eq!(code(&svc, &t, sql), "SNOWMOCK-0001", "{sql}");
+        assert_eq!(code(&svc, &t, sql), want, "{sql}");
     }
 }
 
-/// Recorded 2026-12-25, but for the forms with `ON` after a `FLATTEN` that reads
-/// another table: Snowflake refuses those.
+/// Recorded 2026-12-25.
 #[test]
 fn flatten_among_other_joins() {
     let (svc, t) = session();
@@ -1414,7 +1393,6 @@ fn flatten_among_other_joins() {
         "t, lateral flatten(input => t.j) f, lateral flatten(input => f.value) g",
         "t, lateral flatten(input => t.j) f, lateral flatten(input => value) g",
         "t, lateral flatten(input => t.j) f join lateral flatten(input => f.value) g",
-        "t, lateral flatten(input => t.j) f join lateral flatten(input => f.value) g on true",
         "t cross join lateral flatten(input => t.j) f cross join lateral flatten(input => f.value) g",
     ] {
         assert_eq!(
@@ -1439,6 +1417,45 @@ fn flatten_among_other_joins() {
             "{from}"
         );
     }
+    for (sql, want) in [
+        (
+            "select 1 from t join lateral flatten(input => t.j) f on true",
+            "000002",
+        ),
+        (
+            "select 1 from t left join table(flatten(input => t.j)) f on f.index = 0",
+            "000002",
+        ),
+        (
+            "select 1 from t, lateral flatten(input => t.j) f left join u on u.k = f.value",
+            "001072",
+        ),
+        (
+            "select 1 from t, lateral flatten(input => t.j) f join u on u.k = f.value cross join u w",
+            "001072",
+        ),
+        (
+            "select (select count(*) from table(flatten(input => t.j))) from t",
+            "002031",
+        ),
+        (
+            "select 1 from t where exists (select 1 from table(flatten(input => t.j)) f where f.index = 1)",
+            "002031",
+        ),
+    ] {
+        assert_eq!(code(&svc, &t, sql), want, "{sql}");
+    }
+    // LEFT adds nothing without a condition.
+    run(&svc, &t, "insert into t select parse_json('[]')");
+    assert_eq!(
+        lines(
+            &svc,
+            &t,
+            "select f.index from t left join lateral flatten(input => t.j) f order by 1"
+        ),
+        ["0e-0", "1e-0"]
+    );
+    run(&svc, &t, "delete from t where array_size(j) = 0");
     assert_eq!(
         lines(
             &svc,

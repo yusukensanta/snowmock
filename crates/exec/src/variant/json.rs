@@ -10,8 +10,8 @@
 //! - [`Json::pretty`], what a driver receives: that on several lines.
 //!
 //! Numbers follow Snowflake's two kinds. A number written without an exponent
-//! that fits `NUMBER(38, s)` is exact, with trailing fractional zeros dropped.
-//! One with an exponent, or with more digits, is a double. Snowflake prints a
+//! that fits 128 bits is exact, with trailing fractional zeros dropped. One
+//! with an exponent, or with more digits, is a double. Snowflake prints a
 //! double with 15 fractional digits and an exponent (`1.912000000000000e+02`),
 //! which is one digit short of what tells two doubles apart; the stored text
 //! has the shortest form that does (`1.912e2`). Either way the exponent says
@@ -19,7 +19,7 @@
 
 use std::fmt::Write as _;
 
-use snowmock_core::{SfError, Value};
+use snowmock_core::SfError;
 
 /// A number inside a `VARIANT`.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -64,187 +64,355 @@ pub enum Duplicates {
 }
 
 /// `100069`: text that is not JSON.
-fn bad(reason: impl std::fmt::Display, pos: usize) -> SfError {
-    SfError::new(
-        "100069",
-        "22P02",
-        format!("Error parsing JSON: {reason}, pos {pos}"),
-    )
+fn bad(reason: impl std::fmt::Display) -> SfError {
+    SfError::new("100069", "22P02", format!("Error parsing JSON: {reason}"))
 }
 
 /// How deep arrays and objects can nest; deeper text fails instead of
 /// exhausting the stack.
 pub const MAX_DEPTH: usize = 1000;
 
+/// Reads the JSON that Snowflake reads, which is more than the standard has
+/// (recorded 2026-12-25): names and strings without or with single quotes as
+/// keys, a missing element as `undefined`, a comma at the end of an object,
+/// `NaN` and `Infinity`, words in any case, numbers such as `+.5`, `007` and
+/// `0x1F`, and the escapes of C.
 struct Parser<'a> {
     text: &'a str,
     pos: usize,
     duplicates: Duplicates,
-    /// Whether `undefined` is a value: only in text snowmock wrote itself.
-    own: bool,
+}
+
+/// Whether `c` separates tokens.
+fn is_space(c: char) -> bool {
+    matches!(
+        c,
+        ' ' | '\t' | '\n' | '\r' | '\u{c}' | '\u{a0}' | '\u{feff}'
+    )
+}
+
+fn is_word(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
 }
 
 impl Parser<'_> {
-    fn peek(&self) -> Option<u8> {
-        self.text.as_bytes().get(self.pos).copied()
-    }
-
-    fn skip_space(&mut self) {
-        while matches!(self.peek(), Some(b' ' | b'\t' | b'\n' | b'\r')) {
-            self.pos += 1;
-        }
-    }
-
-    fn word(&mut self, word: &str, value: Json) -> Result<Json, SfError> {
-        if self.text[self.pos..].starts_with(word) {
-            self.pos += word.len();
-            Ok(value)
+    /// `reason` with the place where Snowflake had read `read` bytes: the
+    /// line, unless it is the first, and the bytes read of that line.
+    fn at(&self, reason: impl std::fmt::Display, read: usize) -> SfError {
+        let before = &self.text.as_bytes()[..read.min(self.text.len())];
+        let lines = before.split(|b| *b == b'\n').count();
+        let start = before
+            .iter()
+            .rposition(|b| *b == b'\n')
+            .map_or(0, |at| at + 1);
+        let pos = read - start;
+        if lines > 1 {
+            bad(format!("{reason}, line {lines}, pos {pos}"))
         } else {
-            Err(bad("unknown keyword", self.pos))
+            bad(format!("{reason}, pos {pos}"))
         }
+    }
+
+    fn rest(&self) -> &str {
+        &self.text[self.pos..]
+    }
+
+    fn peek(&self) -> Option<char> {
+        self.rest().chars().next()
+    }
+
+    /// How much is read with the next character; the end counts as one.
+    fn with_next(&self) -> usize {
+        self.pos + self.peek().map_or(1, char::len_utf8)
+    }
+
+    /// The next character that is not white space.
+    fn next(&mut self) -> Option<char> {
+        self.pos = self.text.len() - self.rest().trim_start_matches(is_space).len();
+        self.peek()
+    }
+
+    /// The end of the run of characters from `start` that `f` takes.
+    fn run(&self, start: usize, f: impl Fn(char) -> bool) -> usize {
+        self.text.len() - self.text[start..].trim_start_matches(f).len()
+    }
+
+    /// The error for `c` where it can't be. `None` for what starts a value.
+    fn misplaced(&self, c: char) -> Option<SfError> {
+        let reason = match c {
+            ',' => "misplaced comma".to_string(),
+            ':' => "misplaced colon".to_string(),
+            '[' | ']' | '{' | '}' => format!("misplaced {c}"),
+            '"' | '\'' | '+' | '-' | '.' => return None,
+            c if is_word(c) => return None,
+            c => return Some(self.invalid(c)),
+        };
+        Some(self.at(reason, self.with_next()))
+    }
+
+    fn invalid(&self, c: char) -> SfError {
+        let shown = match c {
+            '\\' => "'\\\\'".to_string(),
+            c if c.is_ascii_graphic() => format!("'{c}'"),
+            c => format!("U+{:04X}", u32::from(c)),
+        };
+        self.at(
+            format!("invalid character outside of a string: {shown}"),
+            self.with_next(),
+        )
     }
 
     /// Fails for an array or object inside `depth` others when that is too deep.
     fn enter(&self, depth: usize) -> Result<(), SfError> {
         if depth >= MAX_DEPTH {
-            return Err(bad("nested too deep", self.pos));
+            return Err(self.at("nested too deep", self.with_next()));
         }
         Ok(())
     }
 
-    fn value(&mut self, depth: usize) -> Result<Json, SfError> {
-        self.skip_space();
-        match self.peek() {
-            None => Err(bad("unexpected end of text", self.pos)),
-            Some(b'n') => self.word("null", Json::Null),
-            Some(b't') => self.word("true", Json::Bool(true)),
-            Some(b'f') => self.word("false", Json::Bool(false)),
-            Some(b'u') if self.own => self.word("undefined", Json::Undefined),
-            Some(b'"') => self.string().map(Json::String),
-            Some(b'[') => self.array(depth),
-            Some(b'{') => self.object(depth),
-            Some(b'-' | b'0'..=b'9') => self.number(),
-            Some(_) => Err(bad("unexpected character", self.pos)),
+    /// The value that starts with `c`, the next character.
+    fn value(&mut self, c: char, depth: usize) -> Result<Json, SfError> {
+        match c {
+            '"' | '\'' => self.string(c).map(Json::String),
+            '[' => self.array(depth),
+            '{' => self.object(depth),
+            '+' | '-' | '.' | '0'..='9' => self.number(),
+            c if is_word(c) => self.word(None),
+            c => Err(self.misplaced(c).unwrap_or_else(|| self.invalid(c))),
         }
+    }
+
+    /// `true`, `null`, `NaN` and the like, after the `sign` if it has one.
+    fn word(&mut self, sign: Option<char>) -> Result<Json, SfError> {
+        let end = self.run(self.pos, is_word);
+        let word = &self.text[self.pos..end];
+        let infinite = |v: f64| Json::Number(Number::Double(v));
+        let value = match (sign, word.to_ascii_lowercase().as_str()) {
+            (Some('-'), "inf" | "infinity") => infinite(f64::NEG_INFINITY),
+            (None | Some('+'), "inf" | "infinity") => infinite(f64::INFINITY),
+            (Some('+'), "true" | "false" | "null" | "undefined" | "nan") => {
+                return Err(self.at(format!("invalid sign before keyword \"{word}\""), end + 1));
+            }
+            (None, "true") => Json::Bool(true),
+            (None, "false") => Json::Bool(false),
+            (None, "null") => Json::Null,
+            (None, "undefined") => Json::Undefined,
+            (None, "nan") => infinite(f64::NAN),
+            _ => {
+                let sign = sign.map(String::from).unwrap_or_default();
+                return Err(self.at(format!("unknown keyword \"{sign}{word}\""), end + 1));
+            }
+        };
+        self.pos = end;
+        Ok(value)
     }
 
     fn number(&mut self) -> Result<Json, SfError> {
+        let mut sign = self.peek().filter(|c| matches!(c, '+' | '-'));
+        if let Some(c) = sign {
+            self.pos += 1;
+            match self.next() {
+                None => return Err(self.at("no number after a sign", self.with_next())),
+                Some('.' | '0'..='9') => {}
+                Some(c) if is_word(c) => return self.word(sign),
+                Some(_) => {
+                    let name = if c == '-' { "minus" } else { "plus" };
+                    return Err(self.at(format!("stray {name} sign"), self.with_next()));
+                }
+            }
+        } else if self.rest().starts_with("0x") || self.rest().starts_with("0X") {
+            return self.hexadecimal();
+        }
         let start = self.pos;
-        let bytes = self.text.as_bytes();
-        let digits = |pos: &mut usize| {
-            let from = *pos;
-            while bytes.get(*pos).is_some_and(u8::is_ascii_digit) {
-                *pos += 1;
-            }
-            *pos > from
-        };
-        let mut pos = self.pos;
-        if bytes.get(pos) == Some(&b'-') {
-            pos += 1;
+        let digits = |from: usize| self.run(from, |c| c.is_ascii_digit());
+        let next = |at: usize| self.text.as_bytes().get(at).copied();
+        let mut end = digits(start);
+        if next(end) == Some(b'.') {
+            end = digits(end + 1);
         }
-        let whole = pos;
-        if !digits(&mut pos) || (bytes[whole] == b'0' && pos > whole + 1) {
-            return Err(bad("bad number", start));
-        }
-        if bytes.get(pos) == Some(&b'.') {
-            pos += 1;
-            if !digits(&mut pos) {
-                return Err(bad("bad number", start));
+        let mantissa = end;
+        if mantissa > start && matches!(next(end), Some(b'e' | b'E')) {
+            end += 1;
+            if matches!(next(end), Some(b'+' | b'-')) {
+                end += 1;
             }
-        }
-        let mut exponent = false;
-        if matches!(bytes.get(pos), Some(b'e' | b'E')) {
-            exponent = true;
-            pos += 1;
-            if matches!(bytes.get(pos), Some(b'+' | b'-')) {
-                pos += 1;
+            if digits(end) == end {
+                let sign = sign.take().map(String::from).unwrap_or_default();
+                let written = &self.text[start..end];
+                return Err(self.at(
+                    format!("missing decimal exponent digits: '{sign}{written}'"),
+                    end + 1,
+                ));
             }
-            if !digits(&mut pos) {
-                return Err(bad("bad number", start));
-            }
+            end = digits(end);
         }
-        let text = &self.text[start..pos];
-        self.pos = pos;
-        let number = if exponent {
-            text.parse().ok().map(Number::Double)
-        } else {
-            match Value::numeric_literal(text) {
-                Some(Value::Number { unscaled, scale }) => Some(Number::Fixed { unscaled, scale }),
-                Some(Value::Float(f)) => Some(Number::Double(f)),
-                _ => None,
-            }
-        };
-        match number {
-            Some(Number::Double(f)) if !f.is_finite() => Err(bad("number out of range", start)),
-            Some(n) => Ok(Json::Number(n)),
-            None => Err(bad("bad number", start)),
+        self.no_garbage(sign, start, end)?;
+        let text = &self.text[start..end];
+        if text == "." && sign.is_none() {
+            return Err(self.at("not a number: '.'", end + 1));
         }
+        self.pos = end;
+        let negative = sign == Some('-');
+        let exact = (mantissa == end)
+            .then(|| Number::exact(text, negative))
+            .flatten();
+        if let Some(number) = exact {
+            return Ok(Json::Number(number));
+        }
+        // `.e5` is 0.
+        let v: f64 = format!("0{text}")
+            .parse()
+            .map_err(|_| self.at(format!("not a number: '{text}'"), end + 1))?;
+        Ok(Json::Number(Number::Double(if negative { -v } else { v })))
     }
 
+    /// Fails when the number from `start` to `end` goes on with something
+    /// that is no part of one.
+    fn no_garbage(&self, sign: Option<char>, start: usize, end: usize) -> Result<(), SfError> {
+        let stop = self.run(end, |c| is_word(c) || matches!(c, '.' | '+' | '-'));
+        if stop == end {
+            return Ok(());
+        }
+        let sign = sign.map(String::from).unwrap_or_default();
+        let after = self.text[stop..].chars().next().unwrap_or(' ');
+        Err(self.at(
+            format!(
+                "garbage in the numeric literal: {sign}{}{after}",
+                &self.text[start..stop]
+            ),
+            stop + 1,
+        ))
+    }
+
+    /// `0x1F`, a whole number, or `0x1.8`, a double.
+    fn hexadecimal(&mut self) -> Result<Json, SfError> {
+        let start = self.pos;
+        let whole = self.run(start + 2, |c| c.is_ascii_hexdigit());
+        let fraction = self.text[whole..]
+            .starts_with('.')
+            .then(|| self.run(whole + 1, |c| c.is_ascii_hexdigit()));
+        let end = fraction.unwrap_or(whole);
+        self.no_garbage(None, start, end)?;
+        let digits = &self.text[start + 2..whole];
+        let Ok(unscaled) = i128::from_str_radix(digits, 16) else {
+            let written = &self.text[start..end];
+            return Err(self.at(
+                format!("hexadecimal integer number conversion error: {written}"),
+                end + 1,
+            ));
+        };
+        self.pos = end;
+        let Some(fraction) = fraction else {
+            return Ok(Json::Number(Number::Fixed { unscaled, scale: 0 }));
+        };
+        #[allow(clippy::cast_precision_loss)] // a double is what it is
+        let mut v = unscaled as f64;
+        let mut place = 1.0;
+        for digit in self.text[whole + 1..fraction]
+            .chars()
+            .filter_map(|c| c.to_digit(16))
+        {
+            place /= 16.0;
+            v += f64::from(digit) * place;
+        }
+        Ok(Json::Number(Number::Double(v)))
+    }
+
+    /// The four digits of a `\u` escape.
     fn hex4(&mut self) -> Result<u32, SfError> {
-        let digits = self
-            .text
-            .get(self.pos..self.pos + 4)
-            .filter(|d| d.bytes().all(|b| b.is_ascii_hexdigit()))
-            .ok_or_else(|| bad("bad \\u escape", self.pos))?;
-        self.pos += 4;
-        u32::from_str_radix(digits, 16).map_err(|_| bad("bad \\u escape", self.pos))
+        let mut code = 0;
+        for _ in 0..4 {
+            let digit = self.peek().and_then(|c| c.to_digit(16)).ok_or_else(|| {
+                self.at(
+                    "hex digit is expected in \\u???? escape sequence",
+                    self.with_next(),
+                )
+            })?;
+            code = code * 16 + digit;
+            self.pos += 1;
+        }
+        Ok(code)
     }
 
-    fn escape(&mut self, out: &mut String) -> Result<(), SfError> {
-        let at = self.pos;
-        let c = self.peek().ok_or_else(|| bad("unterminated string", at))?;
-        self.pos += 1;
-        out.push(match c {
-            b'"' => '"',
-            b'\\' => '\\',
-            b'/' => '/',
-            b'b' => '\u{8}',
-            b'f' => '\u{c}',
-            b'n' => '\n',
-            b'r' => '\r',
-            b't' => '\t',
-            b'u' => {
+    /// The character of an escape, after its backslash; none for a line break.
+    fn escape(&mut self) -> Result<Option<char>, SfError> {
+        let c = self
+            .peek()
+            .ok_or_else(|| self.at("unfinished string", self.with_next()))?;
+        self.pos += c.len_utf8();
+        Ok(Some(match c {
+            '\n' => return Ok(None),
+            'a' => '\u{7}',
+            'b' => '\u{8}',
+            'e' => '\u{1b}',
+            'f' => '\u{c}',
+            'n' => '\n',
+            'r' => '\r',
+            't' => '\t',
+            'v' => '\u{b}',
+            '0'..='7' => {
+                let start = self.pos - 1;
+                while self.pos < start + 3
+                    && let Some('0'..='7') = self.peek()
+                {
+                    self.pos += 1;
+                }
+                let code = u32::from_str_radix(&self.text[start..self.pos], 8).unwrap_or(u32::MAX);
+                let code = u8::try_from(code)
+                    .map_err(|_| self.at("octal character code is too large", self.pos))?;
+                char::from(code)
+            }
+            'x' => {
+                let mut code = 0;
+                for name in ["hex", "hexadecimal"] {
+                    let digit = self.peek().and_then(|c| c.to_digit(16)).ok_or_else(|| {
+                        self.at(
+                            format!("{name} digit is expected in \\x?? escape sequence"),
+                            self.with_next(),
+                        )
+                    })?;
+                    code = code * 16 + digit;
+                    self.pos += 1;
+                }
+                char::from_u32(code).unwrap_or(char::REPLACEMENT_CHARACTER)
+            }
+            'u' => {
                 let high = self.hex4()?;
-                let code = if (0xD800..0xDC00).contains(&high) {
-                    // A surrogate pair is one character.
-                    if !self.text[self.pos..].starts_with("\\u") {
-                        return Err(bad("bad \\u escape", at));
-                    }
+                let mut code = high;
+                if (0xD800..0xDC00).contains(&high) && self.rest().starts_with("\\u") {
+                    // Two of them can be one character.
+                    let after = self.pos;
                     self.pos += 2;
                     let low = self.hex4()?;
-                    if !(0xDC00..0xE000).contains(&low) {
-                        return Err(bad("bad \\u escape", at));
+                    if (0xDC00..0xE000).contains(&low) {
+                        code = 0x10000 + ((high - 0xD800) << 10) + (low - 0xDC00);
+                    } else {
+                        self.pos = after;
                     }
-                    0x10000 + ((high - 0xD800) << 10) + (low - 0xDC00)
-                } else {
-                    high
-                };
-                char::from_u32(code).ok_or_else(|| bad("bad \\u escape", at))?
+                }
+                char::from_u32(code).unwrap_or(char::REPLACEMENT_CHARACTER)
             }
-            _ => return Err(bad("bad escape in string", at)),
-        });
-        Ok(())
+            c => c,
+        }))
     }
 
-    fn string(&mut self) -> Result<String, SfError> {
-        let start = self.pos;
+    /// The string that starts here with the quotation mark `quote`.
+    fn string(&mut self, quote: char) -> Result<String, SfError> {
         self.pos += 1;
         let mut out = String::new();
         loop {
-            let rest = &self.text[self.pos..];
-            let Some(stop) = rest.find(['"', '\\']) else {
-                return Err(bad("unterminated string", start));
+            let rest = self.rest();
+            let Some(stop) = rest.find([quote, '\\', '\n', '\r']) else {
+                return Err(self.at("unfinished string", self.text.len() + 1));
             };
-            if let Some(control) = rest[..stop].bytes().position(|b| b < 0x20) {
-                return Err(bad("control character in a string", self.pos + control));
-            }
             out.push_str(&rest[..stop]);
+            let c = rest.as_bytes()[stop];
             self.pos += stop + 1;
-            if rest.as_bytes()[stop] == b'"' {
-                return Ok(out);
+            match c {
+                b'\\' => out.extend(self.escape()?),
+                b'\n' | b'\r' => return Err(self.at("unterminated string", self.pos)),
+                _ => return Ok(out),
             }
-            self.escape(&mut out)?;
         }
     }
 
@@ -252,92 +420,150 @@ impl Parser<'_> {
         self.enter(depth)?;
         self.pos += 1;
         let mut items = Vec::new();
-        self.skip_space();
-        if self.peek() == Some(b']') {
-            self.pos += 1;
-            return Ok(Json::Array(items));
-        }
+        // Whether an element comes next, and whether there was one that is
+        // written out: `[1,]` has a second element, `[,]` only one.
+        let mut expected = true;
+        let mut any = false;
         loop {
-            items.push(self.value(depth + 1)?);
-            self.skip_space();
-            match self.peek() {
-                Some(b',') => self.pos += 1,
-                Some(b']') => {
+            let Some(c) = self.next() else {
+                return Err(self.at("incomplete array value", self.with_next()));
+            };
+            match c {
+                ',' if expected => items.push(Json::Undefined),
+                ',' => expected = true,
+                ']' => {
+                    if expected && any {
+                        items.push(Json::Undefined);
+                    }
                     self.pos += 1;
                     return Ok(Json::Array(items));
                 }
-                _ => return Err(bad("expected ',' or ']' in an array", self.pos)),
+                c if expected => {
+                    items.push(self.value(c, depth + 1)?);
+                    (expected, any) = (false, true);
+                    continue;
+                }
+                c => {
+                    return Err(self
+                        .misplaced(c)
+                        .unwrap_or_else(|| self.at("missing comma", self.with_next())));
+                }
             }
+            self.pos += 1;
         }
+    }
+
+    /// The name of an attribute, and how much is read when it is known.
+    fn key(&mut self, c: char) -> Result<(String, usize), SfError> {
+        if matches!(c, '"' | '\'') {
+            let key = self.string(c)?;
+            return Ok((key, self.pos));
+        }
+        let what = match c {
+            '0'..='9' | '.' => "object attribute name cannot be a number",
+            '-' => "invalid minus sign in object attribute name",
+            '+' => "invalid plus sign in object attribute name",
+            c if is_word(c) => {
+                let start = self.pos;
+                self.pos = self.run(start, is_word);
+                return Ok((self.text[start..self.pos].to_string(), self.pos + 1));
+            }
+            c => return Err(self.misplaced(c).unwrap_or_else(|| self.invalid(c))),
+        };
+        Err(self.at(what, self.with_next()))
     }
 
     fn object(&mut self, depth: usize) -> Result<Json, SfError> {
         self.enter(depth)?;
         self.pos += 1;
         let mut pairs: Vec<(String, Json)> = Vec::new();
-        self.skip_space();
-        if self.peek() == Some(b'}') {
-            self.pos += 1;
-            return Ok(Json::Object(pairs));
-        }
+        let incomplete = |p: &Self| p.at("incomplete object value", p.with_next());
         loop {
-            self.skip_space();
-            if self.peek() != Some(b'"') {
-                return Err(bad("expected a quoted attribute name", self.pos));
+            let c = self.next().ok_or_else(|| incomplete(self))?;
+            if c == '}' {
+                self.pos += 1;
+                return Ok(Json::Object(pairs));
             }
-            let key = self.string()?;
-            let after_key = self.pos;
-            self.skip_space();
-            if self.peek() != Some(b':') {
-                return Err(bad("expected ':' after an attribute name", self.pos));
+            let (key, read) = self.key(c)?;
+            let place = pairs.binary_search_by(|(k, _)| k.as_str().cmp(&key));
+            if place.is_ok() && self.duplicates == Duplicates::Reject {
+                return Err(self.at(format!("duplicate object attribute \"{key}\""), read));
             }
-            self.pos += 1;
-            let value = self.value(depth + 1)?;
-            match pairs.binary_search_by(|(k, _)| k.as_str().cmp(&key)) {
-                Ok(_) if self.duplicates == Duplicates::Reject => {
-                    return Err(bad(
-                        format!("duplicate object attribute \"{key}\""),
-                        after_key,
-                    ));
+            match self.next().ok_or_else(|| incomplete(self))? {
+                ':' => self.pos += 1,
+                c => {
+                    return Err(self
+                        .misplaced(c)
+                        .unwrap_or_else(|| self.at("missing colon", self.with_next())));
                 }
+            }
+            let c = self.next().ok_or_else(|| incomplete(self))?;
+            let value = match self.value(c, depth + 1)? {
+                Json::Undefined => Json::Null,
+                value => value,
+            };
+            match place {
                 Ok(at) => pairs[at].1 = value,
                 Err(at) => pairs.insert(at, (key, value)),
             }
-            self.skip_space();
-            match self.peek() {
-                Some(b',') => self.pos += 1,
-                Some(b'}') => {
-                    self.pos += 1;
-                    return Ok(Json::Object(pairs));
+            match self.next().ok_or_else(|| incomplete(self))? {
+                ',' => self.pos += 1,
+                '}' => {}
+                c => {
+                    return Err(self
+                        .misplaced(c)
+                        .unwrap_or_else(|| self.at("missing comma", self.with_next())));
                 }
-                _ => return Err(bad("expected ',' or '}' in an object", self.pos)),
             }
         }
     }
 
+    /// The one value of the text; `Undefined` when there is none.
     fn document(mut self) -> Result<Json, SfError> {
-        let value = self.value(0)?;
-        self.skip_space();
-        if self.pos < self.text.len() {
-            return Err(bad("text after the value", self.pos));
+        let Some(first) = self.next() else {
+            return Ok(Json::Undefined);
+        };
+        let value = self.value(first, 0)?;
+        let mut next = self.next();
+        // One comma may follow.
+        let comma = next == Some(',');
+        if comma {
+            self.pos += 1;
+            next = self.next();
         }
-        Ok(value)
+        let garbage = || bad("garbage after valid input document");
+        let more = || bad("more than one document in the input");
+        let Some(c) = next else {
+            return Ok(value);
+        };
+        if matches!(c, '"' | '\'') {
+            return Err(self.string(c).map_or_else(|_| garbage(), |_| more()));
+        }
+        if !matches!(first, '"' | '\'' | '[' | '{') {
+            return Err(garbage());
+        }
+        Err(match c {
+            ',' | '[' | '{' => more(),
+            ':' => garbage(),
+            c => self.misplaced(c).unwrap_or_else(garbage),
+        })
     }
 }
 
-/// JSON text as a value, as `PARSE_JSON` reads it.
+/// JSON text as a value, as `PARSE_JSON` reads it; `None`, which is SQL NULL,
+/// for `undefined` and for text with nothing in it.
 ///
 /// # Errors
 /// `100069` for text that is not JSON, or that has a key twice under
 /// [`Duplicates::Reject`].
-pub fn parse(text: &str, duplicates: Duplicates) -> Result<Json, SfError> {
-    Parser {
+pub fn parse(text: &str, duplicates: Duplicates) -> Result<Option<Json>, SfError> {
+    let value = Parser {
         text,
         pos: 0,
         duplicates,
-        own: false,
     }
-    .document()
+    .document()?;
+    Ok((value != Json::Undefined).then_some(value))
 }
 
 /// The value of text that [`Json::stored`] wrote.
@@ -349,15 +575,29 @@ pub fn read(text: &str) -> Result<Json, SfError> {
         text,
         pos: 0,
         duplicates: Duplicates::KeepLast,
-        own: true,
     }
     .document()
     .map_err(|e| SfError::internal(format!("stored VARIANT is not canonical: {}", e.message)))
 }
 
+/// How a double that has no digits is written.
+const fn not_finite(v: f64) -> &'static str {
+    if v.is_nan() {
+        "NaN"
+    } else if v > 0.0 {
+        "Infinity"
+    } else {
+        "-Infinity"
+    }
+}
+
 /// A double as Snowflake prints one inside a `VARIANT`: 15 fractional digits
 /// and an exponent of at least two digits.
 fn double(out: &mut String, v: f64) {
+    if !v.is_finite() {
+        out.push_str(not_finite(v));
+        return;
+    }
     let text = format!("{v:.15e}");
     let (mantissa, exponent) = text.split_once('e').unwrap_or((&text, "0"));
     let (sign, digits) = match exponent.strip_prefix('-') {
@@ -365,6 +605,41 @@ fn double(out: &mut String, v: f64) {
         None => ('+', exponent),
     };
     let _ = write!(out, "{mantissa}e{sign}{digits:0>2}");
+}
+
+/// `v` as Snowflake casts a `FLOAT` to `VARCHAR` in a driver's session: C's
+/// `%g` with 9 digits after the point, but 10 to 15 digits in all (recorded
+/// 2026-12-25 through a task; the SQL API's sessions write 17 digits).
+pub(crate) fn float_text(v: f64) -> String {
+    if v.is_nan() {
+        return "NaN".into();
+    }
+    if v.is_infinite() {
+        return if v < 0.0 { "-inf" } else { "inf" }.into();
+    }
+    if v == 0.0 {
+        return if v.is_sign_negative() { "-0" } else { "0" }.into();
+    }
+    let exponent_of = |text: &str| -> i32 {
+        text.split_once('e')
+            .and_then(|(_, e)| e.parse().ok())
+            .unwrap_or_default()
+    };
+    let digits = (exponent_of(&format!("{v:e}")) + 10).clamp(10, 15);
+    let places = usize::try_from(digits - 1).unwrap_or_default();
+    let text = format!("{v:.places$e}");
+    let exponent = exponent_of(&text);
+    let trim = |s: &str| {
+        let trimmed = s.trim_end_matches('0').trim_end_matches('.');
+        if s.contains('.') { trimmed } else { s }.to_string()
+    };
+    if (-4..digits).contains(&exponent) {
+        let places = usize::try_from(digits - 1 - exponent).unwrap_or_default();
+        return trim(&format!("{v:.places$}"));
+    }
+    let mantissa = trim(text.split_once('e').map_or(&text, |(m, _)| m));
+    let sign = if exponent < 0 { '-' } else { '+' };
+    format!("{mantissa}e{sign}{:02}", exponent.unsigned_abs())
 }
 
 fn fixed(out: &mut String, unscaled: i128, scale: u8) {
@@ -412,16 +687,38 @@ impl Number {
         out
     }
 
+    /// The nearest double.
+    #[must_use]
+    pub fn double(self) -> f64 {
+        match self {
+            // Reading the digits rounds once; a division would round twice.
+            Self::Fixed { .. } => self.text().parse().unwrap_or(f64::NAN),
+            Self::Double(v) => v,
+        }
+    }
+
     /// `stored` writes a double with all its digits, so that it reads back
     /// as the same double.
     fn write(self, out: &mut String, stored: bool) {
         match self {
             Self::Fixed { unscaled, scale } => fixed(out, unscaled, scale),
-            Self::Double(v) if stored => {
+            Self::Double(v) if stored && v.is_finite() => {
                 let _ = write!(out, "{v:e}");
             }
             Self::Double(v) => double(out, v),
         }
+    }
+
+    /// The exact number `text` writes with digits and at most one point.
+    /// `None` where Snowflake has a double instead (recorded 2026-12-25): more
+    /// than 37 places without their trailing zeros, or digits past 128 bits.
+    fn exact(text: &str, negative: bool) -> Option<Self> {
+        let (whole, places) = text.split_once('.').unwrap_or((text, ""));
+        let places = places.trim_end_matches('0');
+        let scale = u8::try_from(places.len()).ok().filter(|s| *s <= 37)?;
+        let digits = format!("{}0{whole}{places}", if negative { "-" } else { "" });
+        let unscaled = digits.parse().ok()?;
+        Some(Self::Fixed { unscaled, scale })
     }
 
     /// An exact number without the trailing zeros of its fraction.
@@ -506,6 +803,19 @@ impl Json {
         out
     }
 
+    /// What a cast to `VARCHAR` gives, and what a function that takes a string
+    /// reads: a string without its quotes, a double as a `FLOAT` is cast, and
+    /// [`Self::compact`] for the rest. `None`, which is NULL, for JSON `null`.
+    #[must_use]
+    pub fn varchar(self) -> Option<String> {
+        match self {
+            Self::Null | Self::Undefined => None,
+            Self::String(s) => Some(s),
+            Self::Number(Number::Double(v)) => Some(float_text(v)),
+            other => Some(other.compact()),
+        }
+    }
+
     /// How many arrays and objects are inside each other at the deepest
     /// place; 0 for a value that is neither.
     #[must_use]
@@ -546,8 +856,12 @@ impl Json {
 mod tests {
     use super::*;
 
+    fn value(text: &str) -> Json {
+        parse(text, Duplicates::Reject).unwrap().unwrap()
+    }
+
     fn compact(text: &str) -> String {
-        parse(text, Duplicates::Reject).unwrap().compact()
+        value(text).compact()
     }
 
     #[test]
@@ -565,31 +879,6 @@ mod tests {
     }
 
     #[test]
-    fn numbers_are_exact_or_doubles() {
-        assert_eq!(compact("1"), "1");
-        assert_eq!(compact("-17"), "-17");
-        assert_eq!(compact("1.50"), "1.5");
-        assert_eq!(compact("1.0"), "1");
-        assert_eq!(compact("-0"), "0");
-        assert_eq!(compact("123.12"), "123.12");
-        assert_eq!(compact("0.001"), "0.001");
-        assert_eq!(compact("1.912e2"), "1.912000000000000e+02");
-        assert_eq!(compact("1E-3"), "1.000000000000000e-03");
-        assert_eq!(
-            compact("12345678901234567890123456789012345678"),
-            "12345678901234567890123456789012345678"
-        );
-        assert_eq!(
-            compact("123456789012345678901234567890123456789"),
-            "1.234567890123457e+38"
-        );
-        assert!(parse("1e400", Duplicates::Reject).is_err());
-        for bad in ["01x", "1.", "-", "1e", ".5", "+1", "01", "-00.5", "00"] {
-            assert!(parse(bad, Duplicates::Reject).is_err(), "{bad}");
-        }
-    }
-
-    #[test]
     fn canonical_text_reads_back() {
         for text in [
             r#"{"a":[1,undefined,null,1.5e0,"x"],"b":{"c":false}}"#,
@@ -599,49 +888,26 @@ mod tests {
             "3.0000000000000004e-1",
             "-0e0",
             "5e-324",
+            "[NaN,Infinity,-Infinity]",
+            "170141183460469231731687303715884105727",
         ] {
-            assert_eq!(read(text).unwrap().stored(), text);
+            assert_eq!(read(text).unwrap().stored(), text, "{text}");
         }
         assert!(read("{").is_err());
         // What is printed is rounded; what is stored is not.
-        let value = parse("1.7976931348623157e308", Duplicates::Reject).unwrap();
+        let value = value("1.7976931348623157e308");
         assert_eq!(value.compact(), "1.797693134862316e+308");
         assert_eq!(read(&value.stored()).unwrap(), value);
     }
 
     #[test]
     fn pretty_text_has_one_element_on_each_line() {
-        let value = parse(r#"{"b":[1,{"c":[]}],"a":"x","e":{}}"#, Duplicates::Reject).unwrap();
+        let pretty = |text| value(text).pretty();
         assert_eq!(
-            value.pretty(),
+            pretty(r#"{"b":[1,{"c":[]}],"a":"x","e":{}}"#),
             "{\n  \"a\": \"x\",\n  \"b\": [\n    1,\n    {\n      \"c\": []\n    }\n  ],\n  \"e\": {}\n}"
         );
-        assert_eq!(parse("1", Duplicates::Reject).unwrap().pretty(), "1");
-    }
-
-    #[test]
-    fn text_that_is_not_json_fails() {
-        for bad in [
-            "{a: 1}",
-            "{'a': 1}",
-            "[1, 2",
-            "nonsense",
-            "1 2",
-            "",
-            "[1,]",
-            "{\"a\":1,}",
-            "\"abc",
-            "undefined",
-            "\"\\x\"",
-            "\"a\tb\"",
-        ] {
-            let e = parse(bad, Duplicates::Reject).unwrap_err();
-            assert_eq!(
-                (e.code.as_str(), e.sqlstate.as_str()),
-                ("100069", "22P02"),
-                "{bad}"
-            );
-        }
+        assert_eq!(pretty("1"), "1");
     }
 
     #[test]
@@ -655,6 +921,7 @@ mod tests {
         assert_eq!(
             parse(r#"{"a": 1, "b": 0, "a": 2}"#, Duplicates::KeepLast)
                 .unwrap()
+                .unwrap()
                 .compact(),
             r#"{"a":2,"b":0}"#
         );
@@ -665,7 +932,7 @@ mod tests {
         let deep = "[".repeat(100_000);
         assert!(parse(&deep, Duplicates::Reject).is_err());
         let nested = |levels: usize| format!("{}1{}", "[".repeat(levels), "]".repeat(levels));
-        let most = parse(&nested(MAX_DEPTH), Duplicates::Reject).unwrap();
+        let most = value(&nested(MAX_DEPTH));
         assert_eq!(most.depth(), MAX_DEPTH);
         assert_eq!(read(&most.stored()).unwrap(), most);
         assert!(parse(&nested(MAX_DEPTH + 1), Duplicates::Reject).is_err());

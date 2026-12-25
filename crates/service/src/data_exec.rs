@@ -407,13 +407,12 @@ impl CatalogExec<'_> {
         // Here, and not only in `prepare`: a VALUES list is written out again below.
         let bound = self.with_sequences(&bound).unwrap_or(bound);
         let (mut sql, tables) = self.prepare(&bound, "INSERT")?;
-        let semi_structured: Vec<bool> = positions
+        let semi_structured: Vec<Option<(String, SfType)>> = positions
             .iter()
             .map(|&p| {
-                matches!(
-                    target.columns[p].ty,
-                    SfType::Variant | SfType::Object | SfType::Array
-                )
+                let column = &target.columns[p];
+                matches!(column.ty, SfType::Variant | SfType::Object | SfType::Array)
+                    .then(|| (column.name.clone(), column.ty))
             })
             .collect();
         if let Some(text_rows) = bound.values_for_columns(&semi_structured) {
@@ -436,7 +435,19 @@ impl CatalogExec<'_> {
                 if is_large(d) {
                     self.take_turn();
                 }
-                self.default_expr(&target, d).map(|e| (i, e))
+                let e = self.default_expr(&target, d)?;
+                // Snowflake reads a string for such a column as JSON (recorded
+                // 2026-12-25).
+                let semi = matches!(c.ty, SfType::Variant | SfType::Object | SfType::Array);
+                let string = semi && d.trim_start().starts_with('\'');
+                Ok((
+                    i,
+                    if string {
+                        format!("parse_json({e})")
+                    } else {
+                        e
+                    },
+                ))
             })
             .collect::<SfResult<_>>()?;
         if !defaults.is_empty() {

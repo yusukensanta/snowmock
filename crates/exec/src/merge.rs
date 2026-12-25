@@ -320,7 +320,14 @@ fn next_version(
             // Only the values of the rows the clause writes are converted.
             let values = take(values, &written[n], None).map_err(arrow_error)?;
             of_clause[n] = Some(arrays.len());
-            arrays.push(stored(spec, field.data_type(), &values, zone)?);
+            let values = (source.schema_ref().field(from), &values);
+            arrays.push(stored(
+                spec,
+                field.data_type(),
+                values,
+                crate::Written::Row,
+                zone,
+            )?);
         }
         let from: Vec<(usize, usize)> = rows
             .iter()

@@ -1,4 +1,5 @@
-//! Casts from a semi-structured value, and the uses of one that are refused.
+//! Casts from a semi-structured value, comparisons and orders of them, and the
+//! uses of one that are refused.
 //!
 //! The engine sees a `VARIANT` as a struct ([`super`]). Left alone it would
 //! cast one to text as a struct (`{variant: …}`), compare and order two by
@@ -6,47 +7,70 @@
 //! them. None of that is Snowflake's answer, so [`rewrite`] goes over a
 //! statement's plan before anything else does:
 //!
-//! - A cast of a value to `VARCHAR`, a number, `BOOLEAN`, `DATE`, `TIME` or a
-//!   timestamp first reads the value as text with `snowmock_variant_scalar`:
-//!   the content of a string, the digits of a number, `true` or `false`, and
-//!   NULL for JSON `null`. The cast the statement wrote then converts that
-//!   text as it converts any string, with the same rounding and errors.
+//! - A cast of a value to `VARCHAR`, a number, `BOOLEAN`, `DATE`, `TIME`, a
+//!   timestamp or `BINARY` first reads the value as text with
+//!   `snowmock_variant_scalar`: the content of a string, the digits of a
+//!   number, `true` or `false`, and NULL for JSON `null`. The cast the
+//!   statement wrote then converts that text as it converts any string.
+//! - Comparisons ([`super::implicit`]), `BETWEEN`, `IN`, `ORDER BY`,
+//!   `PARTITION BY`, `GROUP BY`, `DISTINCT`, `COUNT(DISTINCT …)` and join keys
+//!   use the values' keys ([`super::compare`]). A group shows its first value,
+//!   as Snowflake's does: `1`, `1.0` and `1e0` are one group.
 //! - Every other expression over a semi-structured value fails with
 //!   `SNOWMOCK-0001`, unless it is known to give Snowflake's answer: the
-//!   functions of [`super::functions`], [`super::path`] and
-//!   [`super::construct`], `IS [NOT] NULL`, a `CASE` whose
-//!   results are of one type, `COUNT`, and the SELECT list itself. So do
-//!   `ORDER BY`, `GROUP BY`, `DISTINCT`, a join key and a set operation over
-//!   one, and a `VALUES` list that builds one.
+//!   functions of this module's siblings, `IS [NOT] NULL`, a `CASE` or
+//!   `COALESCE` whose results are of one type, `COUNT`, `MIN`, `MAX`, and the
+//!   SELECT list itself. So does a set operation of different types and a
+//!   `VALUES` list that builds a value.
 //!
 //! A statement that names no semi-structured column and calls none of the
 //! functions is not looked at.
 
+use std::sync::Arc;
+
 use arrow::datatypes::DataType;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
-use datafusion::common::{DFSchema, ScalarValue};
+use datafusion::common::{Column, DFSchema, ScalarValue};
 use datafusion::error::{DataFusionError, Result};
-use datafusion::logical_expr::expr::ScalarFunction;
-use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawBinaryExpr};
-use datafusion::logical_expr::{BinaryExpr, Expr, ExprSchemable, LogicalPlan, Operator};
+use datafusion::functions_aggregate::first_last::first_value_udaf;
+use datafusion::logical_expr::expr::{Between, InList, InSubquery, ScalarFunction, Sort};
+use datafusion::logical_expr::{
+    Aggregate, BinaryExpr, Distinct, Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder,
+    Operator, Union, WindowFunctionDefinition,
+};
 use snowmock_core::SfError;
 
 use super::Kind;
+use super::cells::cells;
+use super::compare::{self, count_key_call, key_call};
 use super::construct::{self, ARRAY_AGG};
-use super::functions::{CELL, NAMES, SCALAR, scalar_call};
-use super::path::{self, COMPARE, compare_call};
+use super::functions::{CELL, NAMES, SCALAR, convertible, scalar_call, set_zone, to_variant_call};
+use super::implicit::{self, As, comparison, read_variant, sides};
+use super::object_agg::OBJECT_AGG;
+use super::{arrays, extreme, path};
 use crate::ltz::{input_schema, map_named};
 
 /// Engine functions that hand a value on as it is: the INSERT's wrapper of a
-/// cell, and the mark of a length or scale on a `CASE`.
-const PASS: [&str; 2] = [CELL, "snowmock_width"];
+/// cell, and the marks of a length, a scale or nullability on a conditional.
+const PASS: [&str; 3] = [CELL, "snowmock_width", "snowmock_nullable"];
+
+/// Functions whose result is one of their arguments.
+const MIXED: [&str; 3] = ["coalesce", "nvl", "nvl2"];
 
 /// Whether `name` is one of the functions that know semi-structured values.
 fn ours(name: &str) -> bool {
     NAMES.contains(&name)
         || path::NAMES.contains(&name)
         || construct::is_ours(name)
+        || arrays::is_ours(name)
         || name == super::flatten::FLATTEN
+        || matches!(name, compare::KEY | compare::COUNT_KEY)
+        || implicit::is_marker(name)
+}
+
+/// Whether `name` is an aggregate that makes an array or an object.
+fn collects(name: &str) -> bool {
+    name == ARRAY_AGG || name == OBJECT_AGG
 }
 
 fn refused(what: impl std::fmt::Display) -> DataFusionError {
@@ -74,8 +98,8 @@ fn mentions(plan: &LogicalPlan) -> Result<bool> {
         node.apply_expressions(|expr| {
             expr.apply(|e| {
                 found |= matches!(e, Expr::ScalarFunction(f) if ours(f.func.name()))
-                    || matches!(e, Expr::AggregateFunction(f) if f.func.name() == ARRAY_AGG)
-                    || matches!(e, Expr::WindowFunction(w) if w.fun.name() == ARRAY_AGG);
+                    || matches!(e, Expr::AggregateFunction(f) if collects(f.func.name()))
+                    || matches!(e, Expr::WindowFunction(w) if collects(w.fun.name()));
                 Ok(TreeNodeRecursion::Continue)
             })
         })?;
@@ -90,9 +114,9 @@ fn mentions(plan: &LogicalPlan) -> Result<bool> {
 
 /// The kind of `expr`, if it is semi-structured. Only the expressions that
 /// can be are asked for their type.
-fn kind(expr: &Expr, schema: &DFSchema) -> Result<Option<Kind>> {
+pub(super) fn kind(expr: &Expr, schema: &DFSchema) -> Result<Option<Kind>> {
     match expr {
-        Expr::ScalarFunction(f) if f.func.name() == SCALAR || f.func.name() == COMPARE => Ok(None),
+        Expr::ScalarFunction(f) if f.func.name() == SCALAR => Ok(None),
         Expr::Column(_)
         | Expr::OuterReferenceColumn(..)
         | Expr::Alias(_)
@@ -107,7 +131,7 @@ fn kind(expr: &Expr, schema: &DFSchema) -> Result<Option<Kind>> {
 }
 
 /// The name `snowmock_variant_scalar` knows a cast's target by.
-fn target(to: &DataType) -> Option<&'static str> {
+pub(super) fn target(to: &DataType) -> Option<&'static str> {
     Some(match to {
         DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => "VARCHAR",
         DataType::Decimal128(..) => "FIXED",
@@ -117,8 +141,33 @@ fn target(to: &DataType) -> Option<&'static str> {
         DataType::Time64(_) => "TIME",
         DataType::Timestamp(_, None) => "TIMESTAMP_NTZ",
         DataType::Timestamp(_, Some(_)) => "TIMESTAMP_LTZ",
+        DataType::Binary | DataType::LargeBinary | DataType::BinaryView => "BINARY",
         _ => return None,
     })
+}
+
+/// `001007`: a cast of an `OBJECT` or `ARRAY` to anything but `VARCHAR`. What
+/// the brackets show is the engine's text of the expression.
+fn no_cast(value: &Expr, target: &str) -> DataFusionError {
+    let (ty, function) = match target {
+        "FIXED" => ("NUMBER(38,0)", "TO_NUMBER"),
+        "REAL" => ("FLOAT", "TO_DOUBLE"),
+        "BOOLEAN" => ("BOOLEAN", "TO_BOOLEAN"),
+        "BINARY" => ("BINARY(8388608)", "TO_BINARY"),
+        "DATE" => ("DATE", "TO_DATE"),
+        "TIME" => ("TIME(9)", "TO_TIME"),
+        "TIMESTAMP_LTZ" => ("TIMESTAMP_LTZ(9)", "TO_TIMESTAMP_LTZ"),
+        "TIMESTAMP_TZ" => ("TIMESTAMP_TZ(9)", "TO_TIMESTAMP_TZ"),
+        _ => ("TIMESTAMP_NTZ(9)", "TO_TIMESTAMP_NTZ"),
+    };
+    DataFusionError::External(Box::new(SfError::new(
+        "001007",
+        "22023",
+        format!(
+            "SQL compilation error:\ninvalid type [CAST({} AS {ty})] for parameter '{function}'",
+            shown(value)
+        ),
+    )))
 }
 
 /// `value`, of `kind`, read as text for a cast to `target`.
@@ -127,7 +176,7 @@ fn as_text(value: &mut Expr, kind: Kind, target: Option<&'static str>) -> Result
         return Err(refused("a cast of a VARIANT, OBJECT or ARRAY to this type"));
     };
     if kind != Kind::Variant && target != "VARCHAR" {
-        return Err(refused(format!("a cast of an OBJECT or ARRAY to {target}")));
+        return Err(no_cast(value, target));
     }
     let inner = std::mem::replace(value, Expr::Literal(ScalarValue::Null, None));
     *value = scalar_call(inner, target);
@@ -142,82 +191,436 @@ fn tries(f: &ScalarFunction) -> bool {
     )
 }
 
-/// Plans a comparison of a `VARIANT` with a scalar as a comparison of
-/// `snowmock_variant_compare(v, x)` with 0: the value inside is compared as
-/// a cast to the scalar's type would read it, without the rounding or the
-/// length of a type. It is planned here, with the statement, because the
-/// engine types a SELECT list before any pass over the plan runs. Two
-/// semi-structured values are left as they are, and refused later.
-#[derive(Debug)]
-pub(super) struct Planner;
-
-impl ExprPlanner for Planner {
-    fn plan_binary_op(
-        &self,
-        expr: RawBinaryExpr,
-        schema: &DFSchema,
-    ) -> Result<PlannerResult<RawBinaryExpr>> {
-        use datafusion::sql::sqlparser::ast::BinaryOperator;
-        let (op, mirrored) = match expr.op {
-            BinaryOperator::Eq => (Operator::Eq, Operator::Eq),
-            BinaryOperator::NotEq => (Operator::NotEq, Operator::NotEq),
-            BinaryOperator::Lt => (Operator::Lt, Operator::Gt),
-            BinaryOperator::LtEq => (Operator::LtEq, Operator::GtEq),
-            BinaryOperator::Gt => (Operator::Gt, Operator::Lt),
-            BinaryOperator::GtEq => (Operator::GtEq, Operator::LtEq),
-            _ => return Ok(PlannerResult::Original(expr)),
-        };
-        // A type that can't be told yet is not a `VARIANT` column's.
-        let of = |e: &Expr| kind(e, schema).ok().flatten();
-        let (variant, scalar, op) = match (of(&expr.left), of(&expr.right)) {
-            (Some(Kind::Variant), None) => (expr.left, expr.right, op),
-            (None, Some(Kind::Variant)) => (expr.right, expr.left, mirrored),
-            _ => return Ok(PlannerResult::Original(expr)),
-        };
-        Ok(PlannerResult::Planned(Expr::BinaryExpr(BinaryExpr::new(
-            Box::new(compare_call(variant, scalar)),
-            op,
-            Box::new(datafusion::prelude::lit(0i8)),
-        ))))
-    }
+/// `001065`: `TRY_CAST` takes only strings.
+fn no_try_cast(kind: Kind, to: &DataType) -> DataFusionError {
+    let to = crate::sf_type_of(to).map_or_else(|_| to.to_string(), |t| t.to_string());
+    DataFusionError::External(Box::new(SfError::new(
+        "001065",
+        "22023",
+        format!(
+            "SQL compilation error:\nFunction TRY_CAST cannot be used with arguments of types {} and {to}",
+            kind.sf_type()
+        ),
+    )))
 }
 
-/// `expr` with a semi-structured value under a cast read as text.
-fn unwrap_cast(mut expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
-    let changed = match &mut expr {
+/// The cast function `f` with a semi-structured value under it read as text.
+fn unwrap_cast_function(f: &mut ScalarFunction, schema: &DFSchema) -> Result<bool> {
+    let target = match f.func.name() {
+        "snowmock_cast_varchar" => "VARCHAR",
+        "snowmock_cast_binary" => "BINARY",
+        "snowmock_to_ltz" => "TIMESTAMP_LTZ",
+        "snowmock_timestamp_tz" => "TIMESTAMP_TZ",
+        _ => return Ok(false),
+    };
+    let Some(k) = f.args.first().map_or(Ok(None), |e| kind(e, schema))? else {
+        return Ok(false);
+    };
+    if tries(f) {
+        let to = match target {
+            "VARCHAR" => DataType::Utf8,
+            "BINARY" => DataType::Binary,
+            _ => return Err(refused("TRY_CAST of a VARIANT, OBJECT or ARRAY")),
+        };
+        return Err(no_try_cast(k, &to));
+    }
+    as_text(&mut f.args[0], k, Some(target))?;
+    Ok(true)
+}
+
+/// `(expr) AND (expr)` or `OR`, which there is at least one of.
+fn joined(exprs: impl IntoIterator<Item = Expr>, op: Operator) -> Option<Expr> {
+    exprs
+        .into_iter()
+        .reduce(|a, b| Expr::BinaryExpr(BinaryExpr::new(Box::new(a), op, Box::new(b))))
+}
+
+fn negated(expr: Expr, not: bool) -> Expr {
+    if not { Expr::Not(Box::new(expr)) } else { expr }
+}
+
+/// `x BETWEEN a AND b` over a semi-structured value as two comparisons.
+fn between(b: &Between, schema: &DFSchema) -> Result<Option<Expr>> {
+    let plain = |op, bound: &Expr| {
+        Expr::BinaryExpr(BinaryExpr::new(b.expr.clone(), op, Box::new(bound.clone())))
+    };
+    let low = comparison(&b.expr, Operator::GtEq, &b.low, schema)?;
+    let high = comparison(&b.expr, Operator::LtEq, &b.high, schema)?;
+    if low.is_none() && high.is_none() {
+        return Ok(None);
+    }
+    let low = low.unwrap_or_else(|| plain(Operator::GtEq, &b.low));
+    let high = high.unwrap_or_else(|| plain(Operator::LtEq, &b.high));
+    Ok(joined([low, high], Operator::And).map(|e| negated(e, b.negated)))
+}
+
+/// `x IN (a, b)` over semi-structured values: a list of what the comparisons
+/// compare, where they all read `x` alike, and one comparison each otherwise.
+fn in_list(list: &InList, schema: &DFSchema) -> Result<Option<Expr>> {
+    let mut pairs = Vec::new();
+    let mut any = false;
+    for item in &list.list {
+        match sides(&list.expr, item, schema)? {
+            Some(pair) => {
+                any = true;
+                pairs.push(pair);
+            }
+            None => pairs.push((list.expr.as_ref().clone(), item.clone())),
+        }
+    }
+    let Some((first, _)) = pairs.first().filter(|_| any) else {
+        return Ok(None);
+    };
+    if pairs.iter().all(|(left, _)| left == first) {
+        return Ok(Some(Expr::InList(InList::new(
+            Box::new(first.clone()),
+            pairs.iter().map(|(_, item)| item.clone()).collect(),
+            list.negated,
+        ))));
+    }
+    let equal = pairs.into_iter().map(|(left, right)| {
+        Expr::BinaryExpr(BinaryExpr::new(
+            Box::new(left),
+            Operator::Eq,
+            Box::new(right),
+        ))
+    });
+    Ok(joined(equal, Operator::Or).map(|e| negated(e, list.negated)))
+}
+
+/// `x IN (SELECT y …)` where one of the two is semi-structured.
+fn in_subquery(e: &InSubquery, schema: &DFSchema) -> Result<Option<Expr>> {
+    let inner = e.subquery.subquery.schema();
+    let Some((qualifier, field)) = inner.iter().next() else {
+        return Ok(None);
+    };
+    let y = Expr::Column(Column::from((qualifier, field)));
+    let mut both = schema.clone();
+    both.merge(inner);
+    let Some((x, new)) = sides(&e.expr, &y, &both)? else {
+        return Ok(None);
+    };
+    let name = field.name().clone();
+    let plan = LogicalPlanBuilder::from(e.subquery.subquery.as_ref().clone())
+        .project([new.alias(name)])?
+        .build()?;
+    Ok(Some(Expr::InSubquery(InSubquery::new(
+        Box::new(x),
+        e.subquery.with_plan(Arc::new(plan)),
+        e.negated,
+    ))))
+}
+
+/// Replaces each key that is semi-structured with the bytes that order like
+/// it.
+fn order_keys(keys: &mut [Sort], schema: &DFSchema) -> Result<bool> {
+    let mut changed = false;
+    for key in keys {
+        changed |= keyed(&mut key.expr, schema)?;
+    }
+    Ok(changed)
+}
+
+fn keyed(expr: &mut Expr, schema: &DFSchema) -> Result<bool> {
+    if kind(expr, schema)?.is_none() {
+        return Ok(false);
+    }
+    // The alias of a key means nothing.
+    let inner = std::mem::take(expr).unalias();
+    *expr = key_call(inner);
+    Ok(true)
+}
+
+/// `002016`: an aggregate that takes a `VARIANT` but not the other two.
+fn unsupported(name: &str, kind: Kind) -> DataFusionError {
+    DataFusionError::External(Box::new(SfError::new(
+        "002016",
+        "22000",
+        format!(
+            "SQL compilation error:\nFunction {} does not support {} argument type",
+            name.to_ascii_uppercase(),
+            kind.sf_type()
+        ),
+    )))
+}
+
+/// `expr` with what it does to semi-structured values done as Snowflake does.
+fn resolve(mut expr: Expr, schema: &DFSchema, zone: &str) -> Result<Transformed<Expr>> {
+    let new = match &mut expr {
         Expr::Cast(c) => match kind(&c.expr, schema)? {
             Some(k) => {
                 as_text(&mut c.expr, k, target(c.field.data_type()))?;
-                true
+                if let Expr::ScalarFunction(f) = c.expr.as_mut() {
+                    set_zone(f, zone);
+                }
+                return Ok(Transformed::yes(expr));
             }
-            None => false,
+            None => None,
         },
-        Expr::TryCast(c) if kind(&c.expr, schema)?.is_some() => {
-            return Err(refused("TRY_CAST of a VARIANT, OBJECT or ARRAY"));
+        Expr::TryCast(c) => match kind(&c.expr, schema)? {
+            Some(k) => return Err(no_try_cast(k, c.field.data_type())),
+            None => None,
+        },
+        Expr::ScalarFunction(f) if implicit::is_marker(f.func.name()) => {
+            implicit::argument(f, schema)
         }
         Expr::ScalarFunction(f) => {
-            let target = match f.func.name() {
-                "snowmock_cast_varchar" => "VARCHAR",
-                "snowmock_to_ltz" => "TIMESTAMP_LTZ",
-                _ => return Ok(Transformed::no(expr)),
-            };
-            let Some(first) = f.args.first() else {
-                return Ok(Transformed::no(expr));
-            };
-            match kind(first, schema)? {
-                Some(_) if tries(f) => {
-                    return Err(refused("TRY_CAST of a VARIANT, OBJECT or ARRAY"));
+            let mut changed = unwrap_cast_function(f, schema)?;
+            if changed && let Some(Expr::ScalarFunction(inner)) = f.args.first_mut() {
+                set_zone(inner, zone);
+            }
+            changed |= set_zone(f, zone);
+            return Ok(Transformed::new_transformed(expr, changed));
+        }
+        Expr::BinaryExpr(b) => comparison(&b.left, b.op, &b.right, schema)?,
+        Expr::Between(b) => between(b, schema)?,
+        Expr::InList(list) => in_list(list, schema)?,
+        Expr::InSubquery(e) => in_subquery(e, schema)?,
+        Expr::Like(like) | Expr::SimilarTo(like) => {
+            let mut changed = read_variant(&mut like.expr, As::Text, schema);
+            changed |= read_variant(&mut like.pattern, As::Text, schema);
+            return Ok(Transformed::new_transformed(expr, changed));
+        }
+        Expr::AggregateFunction(f) => {
+            let mut changed = order_keys(&mut f.params.order_by, schema)?;
+            let of = f
+                .params
+                .args
+                .first()
+                .map_or(Ok(None), |e| kind(e, schema))?;
+            if let Some(of) = of {
+                if implicit::is_extreme(f) {
+                    if of != Kind::Variant {
+                        return Err(unsupported(f.func.name(), of));
+                    }
+                    f.func = Arc::new(extreme::function(f.func.name() == "max"));
+                    changed = true;
+                } else if f.func.name() == "count" && f.params.distinct && f.params.args.len() == 1
+                {
+                    let value = std::mem::take(&mut f.params.args[0]);
+                    f.params.args[0] = count_key_call(value);
+                    changed = true;
                 }
-                Some(k) => {
-                    as_text(&mut f.args[0], k, Some(target))?;
-                    true
+            }
+            return Ok(Transformed::new_transformed(expr, changed));
+        }
+        Expr::WindowFunction(w) => {
+            let mut changed = order_keys(&mut w.params.order_by, schema)?;
+            for key in &mut w.params.partition_by {
+                changed |= keyed(key, schema)?;
+            }
+            let of = w
+                .params
+                .args
+                .first()
+                .map_or(Ok(None), |e| kind(e, schema))?;
+            if of == Some(Kind::Variant) && matches!(w.fun.name(), "min" | "max") {
+                let max = w.fun.name() == "max";
+                w.fun = WindowFunctionDefinition::AggregateUDF(Arc::new(extreme::function(max)));
+                changed = true;
+            }
+            return Ok(Transformed::new_transformed(expr, changed));
+        }
+        _ => None,
+    };
+    Ok(match new {
+        Some(new) => Transformed::yes(new),
+        None => Transformed::no(expr),
+    })
+}
+
+/// `aggregate` with each semi-structured key grouped by its bytes, and shown
+/// as the first value of the group.
+fn grouped(aggregate: Aggregate) -> Result<LogicalPlan> {
+    let input = Arc::clone(aggregate.input.schema());
+    let semi = aggregate
+        .group_expr
+        .iter()
+        .map(|e| kind(e, &input).map(|k| k.is_some()))
+        .collect::<Result<Vec<_>>>()?;
+    if !semi.contains(&true) {
+        return Ok(LogicalPlan::Aggregate(aggregate));
+    }
+    let shown = |i: usize| format!("$variant_group{i}");
+    let mut groups = Vec::new();
+    let mut calls = aggregate.aggr_expr.clone();
+    for (i, (expr, semi)) in aggregate.group_expr.iter().zip(&semi).enumerate() {
+        if *semi {
+            let value = expr.clone().unalias();
+            groups.push(key_call(value.clone()).alias(format!("$variant_key{i}")));
+            calls.push(first_value_udaf().call(vec![value]).alias(shown(i)));
+        } else {
+            groups.push(expr.clone());
+        }
+    }
+    let outs: Vec<Expr> = aggregate
+        .schema
+        .iter()
+        .enumerate()
+        .map(|(i, (qualifier, field))| {
+            if semi.get(i) == Some(&true) {
+                Expr::Column(Column::new_unqualified(shown(i)))
+                    .alias_qualified(qualifier.cloned(), field.name())
+            } else {
+                Expr::Column(Column::from((qualifier, field)))
+            }
+        })
+        .collect();
+    let new = Aggregate::try_new(aggregate.input, groups, calls)?;
+    LogicalPlanBuilder::from(LogicalPlan::Aggregate(new))
+        .project(outs)?
+        .build()
+}
+
+/// `union` with the numbers and booleans of a column that is a `VARIANT` in
+/// another input made `VARIANT`s.
+fn united(mut union: Union) -> Result<Transformed<LogicalPlan>> {
+    let columns = union.schema.fields().len();
+    let types = |i: usize| -> Vec<DataType> {
+        let fields = union
+            .inputs
+            .iter()
+            .filter_map(|p| p.schema().fields().get(i));
+        fields.map(|f| f.data_type().clone()).collect()
+    };
+    let mixed: Vec<bool> = (0..columns)
+        .map(|i| {
+            let types = types(i);
+            let is_variant = |t: &DataType| Kind::of(t) == Some(Kind::Variant);
+            types.iter().any(is_variant)
+                && !types.iter().all(is_variant)
+                && types
+                    .iter()
+                    .all(|t| convertible(t) && target(t) != Some("VARCHAR"))
+        })
+        .collect();
+    if !mixed.contains(&true) {
+        return Ok(Transformed::no(LogicalPlan::Union(union)));
+    }
+    for input in &mut union.inputs {
+        let exprs: Vec<Expr> = input
+            .schema()
+            .iter()
+            .zip(&mixed)
+            .map(|((qualifier, field), mixed)| {
+                let column = Expr::Column(Column::from((qualifier, field)));
+                if *mixed && Kind::of(field.data_type()) != Some(Kind::Variant) {
+                    to_variant_call(column).alias_qualified(qualifier.cloned(), field.name())
+                } else {
+                    column
                 }
-                None => false,
+            })
+            .collect();
+        let plan = LogicalPlanBuilder::from(input.as_ref().clone())
+            .project(exprs)?
+            .build()?;
+        *input = Arc::new(plan);
+    }
+    Ok(Transformed::yes(LogicalPlan::Union(
+        Union::try_new_with_loose_types(union.inputs)?,
+    )))
+}
+
+/// `node` with its keys (of an order, a group, a join) made of bytes where
+/// they are semi-structured.
+fn with_keys(node: LogicalPlan, schema: &DFSchema) -> Result<Transformed<LogicalPlan>> {
+    match node {
+        LogicalPlan::Sort(mut sort) => {
+            let changed = order_keys(&mut sort.expr, schema)?;
+            Ok(Transformed::new_transformed(
+                LogicalPlan::Sort(sort),
+                changed,
+            ))
+        }
+        LogicalPlan::Aggregate(aggregate)
+            if !matches!(aggregate.group_expr.as_slice(), [Expr::GroupingSet(_)]) =>
+        {
+            Ok(Transformed::yes(grouped(aggregate)?))
+        }
+        LogicalPlan::Distinct(Distinct::All(input)) if has_semi(input.schema()) => {
+            let columns: Vec<Expr> = input
+                .schema()
+                .columns()
+                .into_iter()
+                .map(Expr::Column)
+                .collect();
+            let aggregate = Aggregate::try_new(input, columns, vec![])?;
+            Ok(Transformed::yes(grouped(aggregate)?))
+        }
+        LogicalPlan::Union(union) => united(union),
+        LogicalPlan::Values(mut values) => {
+            no_calls(&values.values)?;
+            let changed = cells(&mut values.values, schema)?;
+            Ok(Transformed::new_transformed(
+                LogicalPlan::Values(values),
+                changed,
+            ))
+        }
+        LogicalPlan::Join(mut join) => {
+            let mut changed = false;
+            for (left, right) in &mut join.on {
+                if let Some((l, r)) = sides(left, right, schema)? {
+                    (*left, *right) = (l, r);
+                    changed = true;
+                }
+            }
+            Ok(Transformed::new_transformed(
+                LogicalPlan::Join(join),
+                changed,
+            ))
+        }
+        node => Ok(Transformed::no(node)),
+    }
+}
+
+/// `expr` as Snowflake's messages write it, near enough: a column by its
+/// name, a function in upper case with its arguments.
+fn shown(expr: &Expr) -> String {
+    let list = |args: &[Expr]| args.iter().map(shown).collect::<Vec<_>>().join(", ");
+    match expr {
+        Expr::Alias(alias) => shown(&alias.expr),
+        Expr::Column(c) => match &c.relation {
+            Some(table) => format!("{}.{}", table.table(), c.name),
+            None => c.name.clone(),
+        },
+        Expr::Literal(value, _) => match value {
+            v if v.is_null() => "NULL".into(),
+            v => match v.try_as_str() {
+                Some(Some(text)) => format!("'{}'", text.replace('\'', "''")),
+                _ => v.to_string().to_uppercase(),
+            },
+        },
+        Expr::ScalarFunction(f) if f.func.name() == CELL => list(&f.args[..1]),
+        Expr::ScalarFunction(f) => {
+            let name = f.func.name().to_ascii_uppercase();
+            match (name.strip_prefix("TO_"), f.args.as_slice()) {
+                (Some(ty @ ("VARIANT" | "OBJECT" | "ARRAY")), [value @ Expr::Literal(..)]) => {
+                    format!("CAST({} AS {ty})", shown(value))
+                }
+                _ => format!("{name}({})", list(&f.args)),
             }
         }
-        _ => false,
-    };
-    Ok(Transformed::new_transformed(expr, changed))
+        other => described(other),
+    }
+}
+
+/// `002014`: a `VALUES` list that calls one of the functions.
+fn no_calls(rows: &[Vec<Expr>]) -> Result<()> {
+    for cell in rows.iter().flatten() {
+        let calls =
+            cell.exists(|e| Ok(matches!(e, Expr::ScalarFunction(f) if ours(f.func.name()))))?;
+        if calls {
+            return Err(DataFusionError::External(Box::new(SfError::new(
+                "002014",
+                "22000",
+                format!(
+                    "SQL compilation error:\nInvalid expression [{}] in VALUES clause",
+                    shown(cell)
+                ),
+            ))));
+        }
+    }
+    Ok(())
 }
 
 /// How a refusal names `expr`.
@@ -272,6 +675,7 @@ fn check_expr(expr: &Expr, schema: &DFSchema) -> Result<()> {
     expr.apply(|e| {
         match e {
             Expr::Alias(_) | Expr::IsNull(_) | Expr::IsNotNull(_) => {}
+            Expr::Literal(value, _) if value.is_null() => {}
             // The six columns of a FLATTEN each evaluate its input: they must
             // all see the same value.
             Expr::ScalarFunction(f)
@@ -284,24 +688,28 @@ fn check_expr(expr: &Expr, schema: &DFSchema) -> Result<()> {
             }
             Expr::ScalarFunction(f) if ours(f.func.name()) || PASS.contains(&f.func.name()) => {}
             Expr::AggregateFunction(f)
-                if f.func.name() == "count"
-                    && !f.params.distinct
-                    && f.params.order_by.is_empty() => {}
-            Expr::AggregateFunction(f) if f.func.name() == ARRAY_AGG && f.params.distinct => {
-                return Err(refused("ARRAY_AGG(DISTINCT …)"));
+                if matches!(
+                    f.func.name(),
+                    "count" | "min" | "max" | "first_value" | "last_value"
+                ) && f.params.order_by.is_empty() => {}
+            Expr::WindowFunction(w)
+                if matches!(
+                    w.fun.name(),
+                    "count" | "min" | "max" | "first_value" | "last_value" | "lag" | "lead"
+                ) => {}
+            Expr::ScalarFunction(f) if MIXED.contains(&f.func.name()) => {
+                let results = usize::from(f.func.name() == "nvl2");
+                one_kind(
+                    f.args
+                        .iter()
+                        .skip(results)
+                        .map(|a| a.get_type(schema))
+                        .collect::<Result<Vec<_>>>()?,
+                    "a COALESCE, NVL or NVL2",
+                )?;
             }
-            // The accumulator gives a group's values once, not row by row.
-            Expr::WindowFunction(w) if w.fun.name() == ARRAY_AGG => {
-                return Err(refused("ARRAY_AGG as a window function"));
-            }
-            // Its values can be semi-structured; what it is ordered by can't.
-            Expr::AggregateFunction(f) if f.func.name() == ARRAY_AGG && !f.params.distinct => {
-                for key in &f.params.order_by {
-                    if kind(&key.expr, schema)?.is_some() {
-                        return Err(refused("ORDER BY over a VARIANT, OBJECT or ARRAY value"));
-                    }
-                }
-            }
+            Expr::AggregateFunction(f) if collects(f.func.name()) => {}
+            Expr::WindowFunction(w) if collects(w.fun.name()) => {}
             Expr::Case(case) => {
                 if let Some(operand) = &case.expr
                     && kind(operand, schema)?.is_some()
@@ -370,16 +778,11 @@ fn has_semi(schema: &DFSchema) -> bool {
 fn check_node(node: &LogicalPlan, schema: &DFSchema) -> Result<()> {
     let over = |what: &str| refused(format!("{what} over a VARIANT, OBJECT or ARRAY value"));
     match node {
-        LogicalPlan::Sort(sort) => {
-            let keys: Vec<Expr> = sort.expr.iter().map(|s| s.expr.clone()).collect();
-            if any_semi(&keys, schema)? {
-                return Err(over("ORDER BY"));
-            }
-        }
+        // The keys of a ROLLUP, CUBE or GROUPING SETS.
         LogicalPlan::Aggregate(aggregate) if any_semi(&aggregate.group_expr, schema)? => {
-            return Err(over("GROUP BY"));
+            return Err(over("GROUPING SETS"));
         }
-        LogicalPlan::Distinct(_) if has_semi(schema) => return Err(over("DISTINCT")),
+        LogicalPlan::Distinct(_) if has_semi(schema) => return Err(over("DISTINCT ON")),
         LogicalPlan::RecursiveQuery(query) if query.is_distinct && has_semi(schema) => {
             return Err(over("a recursive UNION"));
         }
@@ -411,29 +814,6 @@ fn check_node(node: &LogicalPlan, schema: &DFSchema) -> Result<()> {
                 )?;
             }
         }
-        LogicalPlan::Values(values) => {
-            for cell in values.values.iter().flatten() {
-                let mut built = None;
-                cell.apply(|e| {
-                    if let Expr::ScalarFunction(f) = e
-                        && ours(f.func.name())
-                    {
-                        built = Some(f.func.name().to_ascii_uppercase());
-                        return Ok(TreeNodeRecursion::Stop);
-                    }
-                    Ok(TreeNodeRecursion::Continue)
-                })?;
-                if let Some(name) = built {
-                    return Err(DataFusionError::External(Box::new(SfError::new(
-                        "002014",
-                        "22000",
-                        format!(
-                            "SQL compilation error:\nInvalid expression [{name}(...)] in VALUES clause"
-                        ),
-                    ))));
-                }
-            }
-        }
         _ => {}
     }
     node.apply_expressions(|expr| {
@@ -443,17 +823,19 @@ fn check_node(node: &LogicalPlan, schema: &DFSchema) -> Result<()> {
     Ok(())
 }
 
-/// `plan` with its casts from semi-structured values made as Snowflake makes
-/// them, or the error for a use of one that snowmock can't answer yet.
-pub(crate) fn rewrite(plan: LogicalPlan) -> Result<LogicalPlan> {
+/// `plan` with its casts, comparisons and orders of semi-structured values made
+/// as Snowflake makes them, or the error for a use of one that snowmock can't
+/// answer yet. `zone` is the session's time zone.
+pub(crate) fn rewrite(plan: LogicalPlan, zone: &str) -> Result<LogicalPlan> {
     if !mentions(&plan)? {
         return Ok(plan);
     }
     let plan = super::lateral::decorrelate(plan)?;
     let rewritten = plan.transform_up_with_subqueries(|node| {
         let schema = input_schema(&node)?;
-        let node = map_named(node, |e| e.transform_up(|e| unwrap_cast(e, &schema)))?;
-        check_node(&node.data, &schema)?;
+        let node = map_named(node, |e| e.transform_up(|e| resolve(e, &schema, zone)))?
+            .transform_data(|node| with_keys(node, &schema))?;
+        check_node(&node.data, &input_schema(&node.data)?)?;
         if node.transformed {
             node.map_data(LogicalPlan::recompute_schema)
         } else {

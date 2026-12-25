@@ -11,20 +11,26 @@
 
 use std::sync::Arc;
 
+use arrow::array::timezone::Tz;
 use arrow::array::{Array, ArrayRef, AsArray, StringArray, StringBuilder};
 use arrow::compute::cast;
 use arrow::datatypes::{
     DataType, Decimal128Type, Field, FieldRef, Float32Type, Float64Type, Int8Type, Int16Type,
-    Int32Type, Int64Type, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
+    Int32Type, Int64Type, TimeUnit, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
 };
 use datafusion::common::ScalarValue;
 use datafusion::error::{DataFusionError, Result};
+use datafusion::logical_expr::expr::ScalarFunction;
 use datafusion::logical_expr::{
-    ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature,
+    ColumnarValue, Expr, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature,
     TypeSignature, Volatility,
 };
-use snowmock_core::{SfError, SfResult};
+use datafusion::prelude::lit;
+use snowmock_core::{SfError, SfResult, SfType, Value, civil};
 
+use crate::date_trunc::local;
+
+use super::arrays::invalid_types;
 use super::json::{self, Duplicates, Json, Number};
 use super::{Kind, failed_cast, text_at};
 
@@ -34,8 +40,10 @@ pub(super) const TO_OBJECT: &str = "to_object";
 pub(super) const TO_ARRAY: &str = "to_array";
 pub(super) const TO_JSON: &str = "to_json";
 pub(super) const SCALAR: &str = "snowmock_variant_scalar";
-/// `to_variant` under the name the service gives each value of an
-/// `INSERT … VALUES` that goes to a semi-structured column.
+/// The zone of a call that has not been given the session's ([`set_zone`]).
+const DEFAULT_ZONE: &str = "+00:00";
+/// What the service wraps each value of an `INSERT … VALUES` in that goes to a
+/// semi-structured column, with the column's name and type ([`super::cells`]).
 pub(super) const CELL: &str = "snowmock_cell";
 
 /// The functions that take or return a semi-structured value.
@@ -86,16 +94,36 @@ pub(crate) fn functions() -> Vec<ScalarUDF> {
     .collect()
 }
 
-/// A call of `snowmock_variant_scalar` over `value` for a cast to `target`.
-pub(super) fn scalar_call(
-    value: datafusion::logical_expr::Expr,
-    target: &str,
-) -> datafusion::logical_expr::Expr {
-    let function = Arc::new(ScalarUDF::from(Function {
-        which: Which::Scalar,
+fn call(which: Which, args: Vec<Expr>) -> Expr {
+    Arc::new(ScalarUDF::from(Function {
+        which,
         signature: signature(),
-    }));
-    function.call(vec![value, datafusion::prelude::lit(target)])
+    }))
+    .call(args)
+}
+
+/// A call of `snowmock_variant_scalar` over `value` for a cast to `target`.
+pub(super) fn scalar_call(value: Expr, target: &str) -> Expr {
+    call(Which::Scalar, vec![value, lit(target), lit(DEFAULT_ZONE)])
+}
+
+/// `value` as a `VARIANT`.
+pub(super) fn to_variant_call(value: Expr) -> Expr {
+    call(Which::To(Kind::Variant), vec![value])
+}
+
+/// Gives a call of `snowmock_variant_scalar` the session's time zone, which a
+/// number read as a timestamp needs. Whether it is such a call.
+pub(super) fn set_zone(f: &mut ScalarFunction, zone: &str) -> bool {
+    let timestamp = matches!(
+        constant_text(f.args.get(1).and_then(Expr::as_literal)),
+        Some("TIMESTAMP_NTZ" | "TIMESTAMP_LTZ")
+    );
+    if f.func.name() != SCALAR || !timestamp || f.args.len() != 3 {
+        return false;
+    }
+    f.args[2] = lit(zone);
+    true
 }
 
 fn sf(e: SfError) -> DataFusionError {
@@ -136,12 +164,17 @@ fn constant_text(value: Option<&ScalarValue>) -> Option<&str> {
 }
 
 /// `PARSE_JSON`'s second argument.
-fn duplicates(mode: Option<&ScalarValue>) -> Result<Duplicates> {
+pub(super) fn duplicates(mode: Option<&ScalarValue>) -> Result<Duplicates> {
     match constant_text(mode) {
         Some("s") => Ok(Duplicates::Reject),
         Some("d") => Ok(Duplicates::KeepLast),
-        _ => Err(sf(SfError::not_supported(
-            "a second argument of PARSE_JSON other than the constants 'd' and 's'",
+        other => Err(sf(SfError::new(
+            "100050",
+            "22023",
+            format!(
+                "Invalid parameter value: {}. Reason: Invalid PARSE_JSON second parameter. Only support constant parameter 's' or 'd'",
+                other.unwrap_or("NULL")
+            ),
         ))),
     }
 }
@@ -161,15 +194,7 @@ pub(super) fn values(array: &ArrayRef) -> SfResult<Vec<Option<Json>>> {
             scale: 0,
         })
     };
-    let double = |v: f64| {
-        if v.is_finite() {
-            Ok(Json::Number(Number::Double(v)))
-        } else {
-            Err(SfError::not_supported(
-                "a FLOAT that is NaN or infinite as a VARIANT",
-            ))
-        }
-    };
+    let double = |v: f64| Ok(Json::Number(Number::Double(v)));
     if Kind::of(array.data_type()).is_some() {
         let column = array.as_struct();
         return (0..n)
@@ -286,33 +311,170 @@ fn plain(v: f64) -> String {
     format!("{v}")
 }
 
+/// `100046`: a number that no `NUMBER` holds.
+fn out_of_range(number: Number) -> SfError {
+    let shown = match number {
+        Number::Double(v) => json::float_text(v),
+        fixed @ Number::Fixed { .. } => fixed.text(),
+    };
+    SfError::new(
+        "100046",
+        "22003",
+        format!("Number out of representable range: type FIXED, value {shown}"),
+    )
+}
+
+/// Whether the engine casts `text` to one of `types`.
+fn casts(text: &str, types: &[DataType]) -> bool {
+    let column: ArrayRef = Arc::new(StringArray::from(vec![text]));
+    types
+        .iter()
+        .any(|t| cast(&column, t).is_ok_and(|out| out.is_valid(0)))
+}
+
+/// Whether the cast of the string `text` to `target` works. Where it doesn't,
+/// the error names the `VARIANT` and not the string (recorded 2026-12-25).
+fn converts(text: &str, target: &str) -> bool {
+    let nanos = |zone: Option<&str>| {
+        DataType::Timestamp(TimeUnit::Nanosecond, zone.map(std::convert::Into::into))
+    };
+    match target {
+        "FIXED" => Value::numeric_literal(text.trim()).is_some(),
+        "REAL" => {
+            let word = text.trim().trim_start_matches(['+', '-']);
+            let known = ["nan", "inf", "infinity"];
+            Value::numeric_literal(text.trim()).is_some()
+                || known.iter().any(|k| word.eq_ignore_ascii_case(k))
+        }
+        "BOOLEAN" => {
+            const WORDS: [&str; 12] = [
+                "true", "t", "yes", "y", "on", "1", "false", "f", "no", "n", "off", "0",
+            ];
+            WORDS.iter().any(|w| text.trim().eq_ignore_ascii_case(w))
+        }
+        "DATE" => casts(text, &[DataType::Date32]),
+        "TIME" => casts(text, &[DataType::Time64(TimeUnit::Nanosecond)]),
+        "TIMESTAMP_NTZ" | "TIMESTAMP_LTZ" | "TIMESTAMP_TZ" => {
+            casts(text, &[nanos(None), nanos(Some("+00:00"))])
+        }
+        "BINARY" => text.len().is_multiple_of(2) && text.bytes().all(|b| b.is_ascii_hexdigit()),
+        _ => true,
+    }
+}
+
+/// The wall clock in `zone` that is `number` seconds after 1970 began.
+fn seconds(number: Number, zone: Tz) -> Option<String> {
+    let nanos = match number {
+        Number::Fixed { unscaled, scale } => {
+            let digits = u32::from(scale);
+            if digits <= 9 {
+                unscaled.checked_mul(10i128.pow(9 - digits))?
+            } else {
+                unscaled / 10i128.checked_pow(digits - 9)?
+            }
+        }
+        #[allow(clippy::cast_possible_truncation)] // out of range fails below
+        Number::Double(v) => (v * 1e9).round() as i128,
+    };
+    let wall = local(i64::try_from(nanos).ok()?, Some(&zone))?;
+    Some(civil::timestamp_text(wall))
+}
+
+/// `100046`: whether `text`, rounded to `NUMBER(precision, scale)`, has too
+/// many digits.
+fn too_many_digits(text: &str, precision: u8, scale: u8) -> Option<SfError> {
+    let Value::Number { unscaled, scale: s } = Value::numeric_literal(text)? else {
+        return None;
+    };
+    let shift = 10i128.checked_pow(u32::from(s.abs_diff(scale)))?;
+    let rounded = if s > scale {
+        (unscaled + unscaled.signum() * (shift / 2)) / shift
+    } else {
+        unscaled.checked_mul(shift)?
+    };
+    let limit = 10u128.checked_pow(u32::from(precision))?;
+    (rounded.unsigned_abs() >= limit).then(|| {
+        out_of_range(Number::Fixed {
+            unscaled: rounded,
+            scale,
+        })
+    })
+}
+
+/// The values of a `VARIANT` column as text for a column of the type `ty`.
+pub(super) fn read_as(from: &ArrayRef, target: &str, ty: SfType, zone: Tz) -> SfResult<ArrayRef> {
+    let texts = texts(from, |v| {
+        let Some(text) = scalar(v, target, zone)? else {
+            return Ok(None);
+        };
+        match ty {
+            SfType::Number { precision, scale } => {
+                if let Some(e) = too_many_digits(&text, precision, scale) {
+                    return Err(e);
+                }
+            }
+            SfType::Varchar { length }
+                if text.chars().count() > usize::try_from(length).unwrap_or(usize::MAX) =>
+            {
+                return Err(SfError::new(
+                    "100078",
+                    "22000",
+                    format!("String '{text}' is too long and would be truncated"),
+                ));
+            }
+            _ => {}
+        }
+        Ok(Some(text))
+    })?;
+    Ok(Arc::new(texts))
+}
+
 /// The text of `value` for a cast to `target` (`None`: SQL NULL).
-fn scalar(value: Json, target: &str) -> SfResult<Option<String>> {
-    let temporal = matches!(target, "DATE" | "TIME" | "TIMESTAMP_NTZ" | "TIMESTAMP_LTZ");
-    let refuse = |what: &str| {
-        Err(SfError::not_supported(format!(
-            "a cast of a VARIANT that holds {what} to {target}"
-        )))
+fn scalar(value: Json, target: &str, zone: Tz) -> SfResult<Option<String>> {
+    let fits = |n: Number| match n {
+        Number::Fixed { unscaled, .. } => unscaled.unsigned_abs() < 10u128.pow(38),
+        Number::Double(v) => v.abs() < 1e38,
     };
     Ok(Some(match (target, value) {
+        ("VARCHAR", v) => return Ok(v.varchar()),
         (_, Json::Null) => return Ok(None),
-        ("VARCHAR", Json::String(s)) => s,
-        ("VARCHAR", v) => v.compact(),
-        (_, Json::String(s)) => s,
+        (_, Json::String(s)) if converts(&s, target) => s,
+        ("FIXED", Json::Number(n)) if !fits(n) => return Err(out_of_range(n)),
         ("FIXED" | "REAL", Json::Number(Number::Double(v))) => plain(v),
         ("FIXED" | "REAL", Json::Number(n)) => n.text(),
+        ("FIXED" | "REAL", Json::Bool(b)) => u8::from(b).to_string(),
         ("BOOLEAN", Json::Bool(b)) => b.to_string(),
-        ("BOOLEAN", Json::Number(n)) => {
-            let zero = match n {
-                Number::Fixed { unscaled, .. } => unscaled == 0,
-                Number::Double(v) => v == 0.0,
-            };
-            (!zero).to_string()
+        ("TIMESTAMP_NTZ" | "TIMESTAMP_LTZ", Json::Number(n)) => {
+            seconds(n, zone).ok_or_else(|| {
+                SfError::not_supported(format!("a timestamp of {} seconds", n.text()))
+            })?
         }
-        ("FIXED" | "REAL", Json::Bool(_)) => return refuse("a boolean"),
-        (_, Json::Number(_)) if temporal => return refuse("a number"),
+        ("TIMESTAMP_TZ", Json::Number(_)) => {
+            return Err(SfError::not_supported(
+                "a cast of a VARIANT that holds a number to TIMESTAMP_TZ",
+            ));
+        }
         (_, v) => return Err(failed_cast(&v, target)),
     }))
+}
+
+/// `001007`: `x::OBJECT` of a value that can't be one. The brackets show the
+/// cast, also where the statement calls `TO_OBJECT`.
+fn not_an_object(args: &ReturnFieldArgs) -> SfError {
+    let shown = match args.scalar_arguments.first().copied().flatten() {
+        Some(value) => match value.try_as_str() {
+            Some(Some(text)) => format!("'{text}'"),
+            _ => value.to_string().to_uppercase(),
+        },
+        None => args.arg_fields[0].name().clone(),
+    };
+    SfError::new(
+        "001007",
+        "22023",
+        format!(
+            "SQL compilation error:\ninvalid type [CAST({shown} AS OBJECT)] for parameter 'TO_OBJECT'"
+        ),
+    )
 }
 
 impl Function {
@@ -329,11 +491,12 @@ impl Function {
     }
 
     /// Fails a call that the function can't answer, from its arguments' types.
-    fn check(&self, types: &[&DataType]) -> Result<()> {
+    fn check(&self, args: &ReturnFieldArgs) -> Result<()> {
+        let types: Vec<&DataType> = args.arg_fields.iter().map(|f| f.data_type()).collect();
         let name = Self::name_of(self.which);
         let (least, most) = match self.which {
             Which::ParseJson => (1, 2),
-            Which::Scalar => (2, 2),
+            Which::Scalar | Which::Cell => (3, 3),
             _ => (1, 1),
         };
         if types.len() < least {
@@ -344,20 +507,28 @@ impl Function {
         }
         let first = types[0];
         let known = match self.which {
-            Which::ParseJson => is_text(first) || *first == DataType::Null,
-            Which::To(Kind::Object) | Which::ToJson | Which::Scalar => {
-                Kind::of(first).is_some() || *first == DataType::Null
+            // A number or a boolean is read as its text.
+            Which::ParseJson => {
+                convertible(first) && matches!(Kind::of(first), None | Some(Kind::Variant))
             }
-            Which::To(_) | Which::Cell => convertible(first),
+            Which::ToJson => convertible(first) && !is_text(first),
+            Which::To(Kind::Object) => {
+                matches!(Kind::of(first), Some(Kind::Object | Kind::Variant))
+                    || *first == DataType::Null
+            }
+            Which::Scalar => Kind::of(first).is_some() || *first == DataType::Null,
+            // The pass over the plan takes it away, with Snowflake's errors.
+            Which::Cell => true,
+            Which::To(_) => convertible(first),
         };
         if known {
-            Ok(())
-        } else {
-            Err(sf(SfError::not_supported(format!(
-                "{} of a value of the engine type {first}",
-                name.to_ascii_uppercase()
-            ))))
+            return Ok(());
         }
+        Err(sf(match self.which {
+            Which::To(Kind::Object) => not_an_object(args),
+            Which::ParseJson | Which::ToJson if convertible(first) => invalid_types(name, args),
+            _ => unconvertible(first),
+        }))
     }
 }
 
@@ -375,9 +546,8 @@ impl ScalarUDFImpl for Function {
     }
 
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
-        let types: Vec<&DataType> = args.arg_fields.iter().map(|f| f.data_type()).collect();
-        self.check(&types)?;
-        if self.which == Which::ParseJson && types.len() == 2 {
+        self.check(&args)?;
+        if self.which == Which::ParseJson && args.arg_fields.len() == 2 {
             duplicates(args.scalar_arguments.get(1).copied().flatten())?;
         }
         let ty = match self.which {
@@ -385,7 +555,10 @@ impl ScalarUDFImpl for Function {
             Which::To(kind) => kind.data_type(),
             Which::ToJson | Which::Scalar => DataType::Utf8,
         };
-        Ok(Arc::new(Field::new(self.name(), ty, true)))
+        // A cast to an OBJECT or ARRAY and PARSE_JSON can make a NULL.
+        let keeps = matches!(self.which, Which::To(Kind::Variant) | Which::ToJson);
+        let nullable = !keeps || args.arg_fields.iter().any(|f| f.is_nullable());
+        Ok(Arc::new(Field::new(self.name(), ty, nullable)))
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
@@ -405,6 +578,13 @@ impl ScalarUDFImpl for Function {
         let array = first.to_array(args.number_rows)?;
         let out: ArrayRef = match self.which {
             Which::ParseJson => {
+                // Anything but a string is read as its text.
+                let texts: StringArray = values(&array)
+                    .map_err(sf)?
+                    .into_iter()
+                    .map(|v| v.and_then(Json::varchar))
+                    .collect();
+                let array: ArrayRef = Arc::new(texts);
                 let mode = match &option {
                     Some(mode) => duplicates(Some(mode))?,
                     None => Duplicates::Reject,
@@ -412,42 +592,46 @@ impl ScalarUDFImpl for Function {
                 parse_column(&array, mode).map_err(sf)?
             }
             Which::To(kind) => convert(kind, &array).map_err(sf)?,
-            Which::Cell => convert(Kind::Variant, &array).map_err(sf)?,
+            Which::Cell => {
+                return datafusion::common::internal_err!("{CELL} is left in a plan");
+            }
             Which::ToJson => {
-                Arc::new(texts(&array, |v| Ok(Some(v.compact()))).map_err(sf)?) as ArrayRef
+                let rows = values(&array).map_err(sf)?.into_iter();
+                Arc::new(
+                    rows.map(|v| v.map(|v| v.compact()))
+                        .collect::<StringArray>(),
+                ) as ArrayRef
             }
             Which::Scalar => {
-                let Some(target) = constant_text(option.as_ref()) else {
-                    return datafusion::common::internal_err!("{SCALAR} takes a constant target");
+                let zone = match args.args.get(2) {
+                    Some(ColumnarValue::Scalar(s)) => constant_text(Some(s)),
+                    _ => None,
                 };
-                Arc::new(texts(&array, |v| scalar(v, target)).map_err(sf)?)
+                let (Some(target), Some(zone)) = (constant_text(option.as_ref()), zone) else {
+                    return datafusion::common::internal_err!("{SCALAR} takes constants");
+                };
+                let zone = crate::ltz::zone(zone)?;
+                Arc::new(texts(&array, |v| scalar(v, target, zone)).map_err(sf)?)
             }
         };
         Ok(ColumnarValue::Array(out))
     }
 }
 
-/// `PARSE_JSON` over a column of text. Empty text, or only white space, is
-/// NULL.
-fn parse_column(array: &ArrayRef, mode: Duplicates) -> SfResult<ArrayRef> {
+/// `PARSE_JSON` over a column of text.
+pub(super) fn parse_column(array: &ArrayRef, mode: Duplicates) -> SfResult<ArrayRef> {
     if *array.data_type() == DataType::Null {
         return Ok(Kind::Variant.column(StringArray::new_null(array.len())));
     }
     let text = cast(array, &DataType::Utf8).map_err(|e| SfError::internal(format!("text: {e}")))?;
     let text = text.as_string::<i32>();
     let mut out = StringBuilder::new();
-    for i in 0..text.len() {
-        // Only JSON's own white space counts.
-        if text.is_null(i)
-            || text
-                .value(i)
-                .trim_matches([' ', '\t', '\n', '\r'])
-                .is_empty()
-        {
-            out.append_null();
-        } else {
-            out.append_value(json::parse(text.value(i), mode)?.stored());
-        }
+    for text in text {
+        let value = match text {
+            Some(text) => json::parse(text, mode)?,
+            None => None,
+        };
+        out.append_option(value.map(|v| v.stored()));
     }
     Ok(Kind::Variant.column(out.finish()))
 }

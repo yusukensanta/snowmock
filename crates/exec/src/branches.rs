@@ -34,7 +34,7 @@ use crate::lazy;
 use crate::widths::{self, Rule, Width};
 
 /// The name of the function the query rewrite wraps each `CASE` in.
-const CASE: &str = "snowmock_case";
+pub(crate) const CASE: &str = "snowmock_case";
 
 /// The functions to register in every engine session.
 pub(crate) fn functions() -> Vec<ScalarUDF> {

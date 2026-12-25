@@ -11,10 +11,11 @@
 //! | `try_parse_json(text)` | `parse_json`, with NULL for text that is not JSON |
 //! | `array_agg(x)` | an `ARRAY` of a group's values that are not NULL, in the order `ORDER BY` inside the call gives |
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use arrow::array::{
-    Array, ArrayRef, AsArray, BooleanBuilder, Int64Builder, StringArray, StringBuilder,
+    Array, ArrayRef, AsArray, BooleanBuilder, Decimal128Array, StringArray, StringBuilder,
 };
 use arrow::compute::cast;
 use arrow::datatypes::{DataType, Field, FieldRef};
@@ -29,9 +30,11 @@ use datafusion::logical_expr::{
 };
 use snowmock_core::{SfError, SfResult};
 
-use super::functions::{convertible, values};
+use super::arrays::{duplicate_key, invalid_types};
+use super::compare::key;
+use super::functions::{convertible, duplicates, values};
 use super::json::{self, Duplicates, Json, Number};
-use super::{Kind, text_at};
+use super::{Kind, failed_cast};
 
 pub(super) const ARRAY_AGG: &str = "array_agg";
 
@@ -51,7 +54,11 @@ enum Is {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Which {
     ArrayConstruct,
+    /// Without the NULLs, SQL's and JSON's.
+    ArrayConstructCompact,
     ObjectConstruct,
+    /// With a JSON `null` for a value that is SQL NULL.
+    ObjectConstructKeepNull,
     ArraySize,
     ObjectKeys,
     TypeOf,
@@ -59,9 +66,11 @@ enum Which {
     TryParseJson,
 }
 
-const ALL: [Which; 15] = [
+const ALL: [Which; 17] = [
     Which::ArrayConstruct,
+    Which::ArrayConstructCompact,
     Which::ObjectConstruct,
+    Which::ObjectConstructKeepNull,
     Which::ArraySize,
     Which::ObjectKeys,
     Which::TypeOf,
@@ -83,7 +92,9 @@ const IS_REAL: Which = Which::Is(Is::Double, "is_real");
 const fn name_of(which: Which) -> &'static str {
     match which {
         Which::ArrayConstruct => "array_construct",
+        Which::ArrayConstructCompact => "array_construct_compact",
         Which::ObjectConstruct => "object_construct",
+        Which::ObjectConstructKeepNull => "object_construct_keep_null",
         Which::ArraySize => "array_size",
         Which::ObjectKeys => "object_keys",
         Which::TypeOf => "typeof",
@@ -174,13 +185,7 @@ fn is(what: Is, value: &Json) -> bool {
 
 /// Each row's value of a semi-structured column (`None`: NULL).
 fn semi(array: &ArrayRef) -> SfResult<Vec<Option<Json>>> {
-    if *array.data_type() == DataType::Null {
-        return Ok(vec![None; array.len()]);
-    }
-    let column = array.as_struct();
-    (0..column.len())
-        .map(|i| text_at(column, i).map(json::read).transpose())
-        .collect()
+    values(array)
 }
 
 /// A column of `kind` from each row's value.
@@ -196,13 +201,14 @@ fn too_deep() -> SfError {
     SfError::not_supported("a value nested deeper than 1,000 levels")
 }
 
-fn array_construct(args: &[ArrayRef], rows: usize) -> SfResult<ArrayRef> {
+fn array_construct(args: &[ArrayRef], rows: usize, compact: bool) -> SfResult<ArrayRef> {
     let columns = args.iter().map(values).collect::<SfResult<Vec<_>>>()?;
     let mut built = Vec::with_capacity(rows);
     for i in 0..rows {
         let items: Vec<Json> = columns
             .iter()
             .map(|c| c[i].clone().unwrap_or(Json::Undefined))
+            .filter(|v| !compact || !matches!(v, Json::Undefined | Json::Null))
             .collect();
         let value = Json::Array(items);
         if value.depth() > json::MAX_DEPTH {
@@ -213,7 +219,7 @@ fn array_construct(args: &[ArrayRef], rows: usize) -> SfResult<ArrayRef> {
     Ok(column(Kind::Array, built))
 }
 
-fn object_construct(args: &[ArrayRef], rows: usize) -> SfResult<ArrayRef> {
+fn object_construct(args: &[ArrayRef], rows: usize, keep_null: bool) -> SfResult<ArrayRef> {
     let mut pairs = Vec::new();
     for pair in args.chunks(2) {
         let [key, value] = pair else {
@@ -228,17 +234,17 @@ fn object_construct(args: &[ArrayRef], rows: usize) -> SfResult<ArrayRef> {
         for (key, value) in &pairs {
             let key = key.as_string::<i32>();
             // A pair with a NULL key or a NULL value is left out.
-            let (false, Some(value)) = (key.is_null(i), &value[i]) else {
-                continue;
+            let value = match &value[i] {
+                None if keep_null => Json::Null,
+                None => continue,
+                Some(value) => value.clone(),
             };
+            if key.is_null(i) {
+                continue;
+            }
             match object.binary_search_by(|(k, _)| k.as_str().cmp(key.value(i))) {
-                Ok(_) => {
-                    return Err(SfError::not_supported(format!(
-                        "OBJECT_CONSTRUCT with the key '{}' twice",
-                        key.value(i)
-                    )));
-                }
-                Err(at) => object.insert(at, (key.value(i).to_string(), value.clone())),
+                Ok(_) => return Err(duplicate_key(key.value(i))),
+                Err(at) => object.insert(at, (key.value(i).to_string(), value)),
             }
         }
         let value = Json::Object(object);
@@ -250,7 +256,7 @@ fn object_construct(args: &[ArrayRef], rows: usize) -> SfResult<ArrayRef> {
     Ok(column(Kind::Object, built))
 }
 
-fn try_parse_json(array: &ArrayRef) -> SfResult<ArrayRef> {
+fn try_parse_json(array: &ArrayRef, mode: Duplicates) -> SfResult<ArrayRef> {
     if *array.data_type() == DataType::Null {
         return Ok(Kind::Variant.column(StringArray::new_null(array.len())));
     }
@@ -259,29 +265,47 @@ fn try_parse_json(array: &ArrayRef) -> SfResult<ArrayRef> {
     Ok(column(
         Kind::Variant,
         text.iter()
-            .map(|t| t.and_then(|t| json::parse(t, Duplicates::Reject).ok())),
+            .map(|t| t.and_then(|t| json::parse(t, mode).ok().flatten())),
     ))
 }
 
 impl Function {
     /// Fails a call that the function can't answer, from its arguments' types.
-    fn check(&self, types: &[&DataType]) -> Result<()> {
+    fn check(&self, args: &ReturnFieldArgs) -> Result<()> {
+        let types: Vec<&DataType> = args.arg_fields.iter().map(|f| f.data_type()).collect();
+        let types = types.as_slice();
         let name = name_of(self.which);
         let refused = |what: String| Err(sf(SfError::not_supported(what)));
         let upper = name.to_ascii_uppercase();
         match self.which {
-            Which::ArrayConstruct => {
+            Which::ArrayConstruct | Which::ArrayConstructCompact => {
                 if let Some(t) = types.iter().find(|t| !convertible(t)) {
                     return refused(format!("{upper} of a value of the engine type {t}"));
                 }
             }
-            Which::ObjectConstruct => {
+            Which::ObjectConstruct | Which::ObjectConstructKeepNull => {
                 if types.len() % 2 == 1 {
-                    return refused(format!("{upper} with an odd number of arguments"));
+                    return Err(sf(SfError::new(
+                        "000909",
+                        "22023",
+                        format!(
+                            "SQL compilation error: error line 0 at position 0\ninvalid number of arguments for [{name}], expected {}, got {}",
+                            types.len() + 1,
+                            types.len()
+                        ),
+                    )));
                 }
                 for pair in types.chunks(2) {
                     if !is_text(pair[0]) && *pair[0] != DataType::Null {
-                        return refused(format!("{upper} with a key that is not a string"));
+                        let got = crate::sf_type_of(pair[0])
+                            .map_or_else(|_| pair[0].to_string(), |t| t.to_string());
+                        return Err(sf(SfError::new(
+                            "002270",
+                            "22000",
+                            format!(
+                                "SQL compilation error:\nFunction {upper} does not support {got} argument type for keys"
+                            ),
+                        )));
                     }
                     if !convertible(pair[1]) {
                         return refused(format!(
@@ -292,19 +316,33 @@ impl Function {
                 }
             }
             _ => {
-                let [first] = types else {
+                let most = if self.which == Which::TryParseJson {
+                    2
+                } else {
+                    1
+                };
+                let Some(first) = types.first().filter(|_| types.len() <= most) else {
                     return Err(arity(name, 1, types.len()));
                 };
                 let kind = Kind::of(first);
                 let null = **first == DataType::Null;
                 let known = match self.which {
                     Which::TryParseJson => is_text(first) || null,
-                    Which::ArraySize => null || matches!(kind, Some(Kind::Array | Kind::Variant)),
+                    Which::ArraySize => null || kind.is_some(),
                     Which::ObjectKeys => null || matches!(kind, Some(Kind::Object | Kind::Variant)),
-                    _ => null || kind.is_some(),
+                    // Any type: what a `VARIANT` of the value would answer.
+                    _ => convertible(first),
                 };
                 if !known {
-                    return refused(format!("{upper} of a value of the engine type {first}"));
+                    return Err(sf(match self.which {
+                        Which::TypeOf | Which::Is(..) => SfError::not_supported(format!(
+                            "{upper} of a value of the engine type {first}"
+                        )),
+                        _ => invalid_types(name, args),
+                    }));
+                }
+                if types.len() == 2 {
+                    duplicates(args.scalar_arguments.get(1).copied().flatten())?;
                 }
             }
         }
@@ -326,14 +364,16 @@ impl ScalarUDFImpl for Function {
     }
 
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
-        let types: Vec<&DataType> = args.arg_fields.iter().map(|f| f.data_type()).collect();
-        self.check(&types)?;
+        self.check(&args)?;
         let (ty, nullable) = match self.which {
-            Which::ArrayConstruct => (Kind::Array.data_type(), false),
-            Which::ObjectConstruct => (Kind::Object.data_type(), false),
-            Which::ObjectKeys => (Kind::Array.data_type(), true),
+            Which::ObjectConstruct | Which::ObjectConstructKeepNull => {
+                (Kind::Object.data_type(), true)
+            }
+            Which::ArrayConstruct | Which::ArrayConstructCompact | Which::ObjectKeys => {
+                (Kind::Array.data_type(), true)
+            }
             Which::TryParseJson => (Kind::Variant.data_type(), true),
-            Which::ArraySize => (DataType::Int64, true),
+            Which::ArraySize => (DataType::Decimal128(9, 0), true),
             Which::TypeOf => (DataType::Utf8, true),
             Which::Is(..) => (DataType::Boolean, true),
         };
@@ -354,23 +394,33 @@ impl ScalarUDFImpl for Function {
                 .and_then(|a| semi(a).map_err(sf))
         };
         let out: ArrayRef = match self.which {
-            Which::ArrayConstruct => array_construct(&arrays, rows).map_err(sf)?,
-            Which::ObjectConstruct => object_construct(&arrays, rows).map_err(sf)?,
+            Which::ArrayConstruct | Which::ArrayConstructCompact => {
+                let compact = self.which == Which::ArrayConstructCompact;
+                array_construct(&arrays, rows, compact).map_err(sf)?
+            }
+            Which::ObjectConstruct | Which::ObjectConstructKeepNull => {
+                let keep_null = self.which == Which::ObjectConstructKeepNull;
+                object_construct(&arrays, rows, keep_null).map_err(sf)?
+            }
             Which::TryParseJson => {
                 let Some(text) = arrays.first() else {
                     return Err(arity(self.name(), 1, 0));
                 };
-                try_parse_json(text).map_err(sf)?
+                let mode = match args.args.get(1) {
+                    Some(ColumnarValue::Scalar(mode)) => duplicates(Some(mode))?,
+                    _ => Duplicates::Reject,
+                };
+                try_parse_json(text, mode).map_err(sf)?
             }
             Which::ArraySize => {
-                let mut out = Int64Builder::new();
-                for value in first()? {
-                    out.append_option(match value {
-                        Some(Json::Array(items)) => i64::try_from(items.len()).ok(),
+                let sizes: Decimal128Array = first()?
+                    .into_iter()
+                    .map(|value| match value {
+                        Some(Json::Array(items)) => i128::try_from(items.len()).ok(),
                         _ => None,
-                    });
-                }
-                Arc::new(out.finish())
+                    })
+                    .collect();
+                Arc::new(sizes.with_data_type(DataType::Decimal128(9, 0)))
             }
             Which::ObjectKeys => {
                 let mut built = Vec::new();
@@ -380,11 +430,7 @@ impl ScalarUDFImpl for Function {
                             pairs.into_iter().map(|(k, _)| Json::String(k)).collect(),
                         )),
                         None | Some(Json::Null) => None,
-                        Some(_) => {
-                            return Err(sf(SfError::not_supported(
-                                "OBJECT_KEYS of a VARIANT that holds no object",
-                            )));
-                        }
+                        Some(other) => return Err(sf(failed_cast(&other, "OBJECT"))),
                     });
                 }
                 column(Kind::Array, built)
@@ -441,9 +487,6 @@ impl AggregateUDFImpl for ArrayAgg {
     }
 
     fn accumulator(&self, args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
-        if args.is_distinct {
-            return Err(sf(SfError::not_supported("ARRAY_AGG(DISTINCT …)")));
-        }
         // The keys of `ORDER BY` in a form whose bytes order like the keys.
         let fields = args
             .order_bys
@@ -463,6 +506,7 @@ impl AggregateUDFImpl for ArrayAgg {
         Ok(Box::new(Collected {
             items: Vec::new(),
             keys,
+            distinct: args.is_distinct,
         }))
     }
 
@@ -490,6 +534,8 @@ impl AggregateUDFImpl for ArrayAgg {
 struct Collected {
     items: Vec<(Vec<u8>, Json)>,
     keys: Option<RowConverter>,
+    /// Whether equal values count once.
+    distinct: bool,
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -516,7 +562,13 @@ impl Collected {
         if self.keys.is_some() {
             items.sort_by(|a, b| a.0.cmp(&b.0));
         }
-        items.into_iter().map(|(_, item)| item.clone()).collect()
+        let mut seen = BTreeSet::new();
+        items
+            .into_iter()
+            .map(|(_, item)| item)
+            .filter(|item| !self.distinct || seen.insert(key(item)))
+            .cloned()
+            .collect()
     }
 }
 
@@ -601,7 +653,7 @@ mod tests {
 
     #[test]
     fn kinds_have_snowflake_s_names() {
-        let name = |text: &str| type_name(&json::parse(text, Duplicates::Reject).unwrap());
+        let name = |text: &str| type_name(&json::parse(text, Duplicates::Reject).unwrap().unwrap());
         assert_eq!(name("-17"), "INTEGER");
         assert_eq!(name("123.12"), "DECIMAL");
         assert_eq!(name("1.912e2"), "DOUBLE");
@@ -632,6 +684,7 @@ mod tests {
             let mut c = Collected {
                 items: Vec::new(),
                 keys: Some(converter()),
+                distinct: false,
             };
             c.update_batch(&[
                 Arc::new(StringArray::from(items)) as ArrayRef,
@@ -654,6 +707,7 @@ mod tests {
         let mut plain = Collected {
             items: Vec::new(),
             keys: None,
+            distinct: false,
         };
         plain
             .update_batch(&[Arc::new(StringArray::from(vec![Some("b"), Some("a")])) as ArrayRef])

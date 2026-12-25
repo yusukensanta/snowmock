@@ -20,6 +20,7 @@ mod ambiguous;
 mod ctes;
 mod ddl;
 mod dml;
+mod flatten;
 mod generic;
 mod identifier_fn;
 mod ignored;
@@ -505,6 +506,7 @@ pub fn compile(sql: &str) -> SfResult<Compiled> {
     }
     let stmt = statements.remove(0);
     ignored::check(&stmt)?;
+    flatten::check(&stmt)?;
     match stmt {
         // Engine-free SELECT statements (constants, context functions, binds) first;
         // anything else is a query for the engine.

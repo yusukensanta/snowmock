@@ -724,9 +724,11 @@ fn context(
     // The integer-argument planner comes before the engine's own, which plan
     // `SUBSTR` without asking the others.
     let date_part = date_part::function(&time.time_zone, time.week_start, time.week_of_year_policy);
+    let (variant_planner, arguments) = variant::planner();
     let state = SessionStateBuilder::new()
-        .with_config(parser_config())
+        .with_config(parser_config().with_extension(arguments))
         .with_expr_planners(vec![
+            variant_planner,
             Arc::new(date_trunc::Planner::new(&time.time_zone, time.week_start)),
             Arc::new(week::Planner),
             Arc::new(date_part::Planner),
@@ -792,7 +794,7 @@ fn context(
     ctx.register_udf(date_trunc::date_trunc_function());
     strict_nulls::wrap_all(&ctx);
     null_args::wrap_all(&ctx);
-    variant::register(&mut ctx)?;
+    variant::register(&ctx);
     for t in tables {
         let fills = t.columns.iter().map(|c| fill(&ctx, c)).collect();
         let table = SnowTable::new(
@@ -918,13 +920,13 @@ async fn plan(
         .read()
         .execution_props()
         .query_execution_start_time;
-    let (mut state, plan) = ctx
-        .sql(sql)
-        .await
-        .map_err(|e| engine_error(&e))?
-        .into_parts();
+    let planned = match ctx.sql(sql).await {
+        Err(e) => variant::plan_again(ctx, sql, e).await,
+        planned => planned,
+    };
+    let (mut state, plan) = planned.map_err(|e| engine_error(&e))?.into_parts();
     state.execution_props_mut().query_execution_start_time = start;
-    let plan = variant::rewrite(plan)
+    let plan = variant::rewrite(plan, time_zone)
         .and_then(shift::rewrite)
         .and_then(literal::with_lengths)
         .and_then(text_lengths::with_lengths)
@@ -1213,18 +1215,43 @@ fn conversion_error(ty: SfType, sample: &str) -> SfError {
     )
 }
 
-/// `from` as the stored type `to` of the column `spec`, with an INSERT's
-/// conversion errors.
-fn stored(spec: &ColumnSpec, to: &DataType, from: &ArrayRef, zone: Tz) -> SfResult<ArrayRef> {
+/// Where a value written to a table comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Written {
+    /// `INSERT` and `MERGE`.
+    Row,
+    /// The `SET` of an `UPDATE`, which reads a string for a semi-structured
+    /// column as JSON.
+    Assigned,
+}
+
+/// `from`, whose type is that of `field`, as the stored type `to` of the
+/// column `spec`, with an INSERT's conversion errors.
+fn stored(
+    spec: &ColumnSpec,
+    to: &DataType,
+    (field, from): (&Field, &ArrayRef),
+    written: Written,
+    zone: Tz,
+) -> SfResult<ArrayRef> {
+    let mismatch = || -> SfError {
+        let got = sf_type_of(field.data_type())
+            .map(|t| sized::with_length(now::with_scale(t, field), field))
+            .map_or_else(|_| field.data_type().to_string(), |t| t.to_string());
+        variant::mismatch(&spec.name, spec.ty, &got)
+    };
     if let Some(kind) = variant::Kind::of_sf(spec.ty) {
-        return variant::store(kind, from);
+        return variant::store(kind, from, written == Written::Assigned)?.ok_or_else(mismatch);
     }
-    if variant::Kind::of(from.data_type()).is_some() {
-        return Err(SfError::not_supported(format!(
-            "writing a VARIANT, OBJECT or ARRAY to a {} column without a cast",
-            spec.ty
-        )));
-    }
+    let read;
+    let from = match variant::Kind::of(from.data_type()) {
+        Some(variant::Kind::Variant) => {
+            read = variant::read_as(from, to, spec.ty, zone)?;
+            &read
+        }
+        Some(_) => return Err(mismatch()),
+        None => from,
+    };
     let cast = ltz::convert(from, to, zone, false).map_err(|_| {
         // Find the first offending value for the message.
         let sample = (0..from.len())
@@ -1289,7 +1316,8 @@ fn shape(
         .collect();
     for (src_idx, &dst_idx) in positions.iter().enumerate() {
         let to = schema.field(dst_idx).data_type();
-        columns[dst_idx] = stored(&target[dst_idx], to, source.column(src_idx), zone)?;
+        let from = (source.schema_ref().field(src_idx), source.column(src_idx));
+        columns[dst_idx] = stored(&target[dst_idx], to, from, Written::Row, zone)?;
     }
     check_not_null(target, &columns)?;
     RecordBatch::try_new(schema, columns).map_err(|e| SfError::internal(format!("batch: {e}")))
@@ -1348,7 +1376,9 @@ fn changed(
         // whatever the source gave them, and keep their old value.
         let new =
             arrow::compute::filter(source.column(flag + 1 + n), &matched).map_err(arrow_error)?;
-        let new = stored(spec, schema.field(i).data_type(), &new, zone)?;
+        let from = (source.schema_ref().field(flag + 1 + n), &new);
+        let to = schema.field(i).data_type();
+        let new = stored(spec, to, from, Written::Assigned, zone)?;
         // A later assignment to the same column wins over an earlier one.
         let scattered = scatter(&new, &matched).map_err(arrow_error)?;
         columns[i] = arrow::compute::kernels::zip::zip(&matched, &scattered, &columns[i])

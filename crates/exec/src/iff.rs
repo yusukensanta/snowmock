@@ -53,7 +53,7 @@ use crate::widths::{self, Rule, Width};
 use crate::{literal, sized};
 
 /// The engine name of `IFF`.
-const NAME: &str = "iff";
+pub(crate) const NAME: &str = "iff";
 
 /// The functions to register in every engine session.
 pub(crate) fn functions() -> Vec<ScalarUDF> {

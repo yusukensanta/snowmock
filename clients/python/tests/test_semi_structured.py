@@ -1,8 +1,8 @@
 """VARIANT, OBJECT and ARRAY columns: the connector gets them as JSON text.
 
 The texts (line breaks, two spaces of indentation, sorted keys, the form of a
-double) are snowmock's best knowledge of Snowflake; they are not recorded from
-a real account yet (docs/internals/semi-structured.md).
+double) were recorded from Snowflake on 2026-12-25
+(docs/internals/semi-structured.md).
 """
 
 import json
@@ -39,7 +39,8 @@ def test_semi_structured_columns_round_trip(cur):
         "insert into events select 1, parse_json(%s), parse_json(%s), parse_json(%s)",
         (json.dumps(doc), '{"k": 1}', '[1, "a", null]'),
     )
-    cur.execute("insert into events (id, v) values (2, 'plain text'), (3, 7)")
+    cur.execute("insert into events (id, v) select 2, 'plain text'::variant")
+    cur.execute("insert into events (id, v) values (3, 7)")
     cur.execute("insert into events (id) values (4)")
     assert cur.rowcount == 1
 
@@ -52,7 +53,7 @@ def test_semi_structured_columns_round_trip(cur):
     assert rows[0][1].startswith('{\n  "n": 1.5,\n  "name": "Ada",\n  "nested": {\n    "deep": true\n  },')
     assert rows[0][2] == '{\n  "k": 1\n}'
     assert rows[0][3] == '[\n  1,\n  "a",\n  null\n]'
-    # A string written to a VARIANT column is a string, not parsed JSON.
+    # A string cast to VARIANT is a string, not parsed JSON.
     assert rows[1][1:] == ('"plain text"', None, None)
     assert rows[2][1:] == ("7", None, None)
     assert rows[3][1:] == (None, None, None)
@@ -113,12 +114,17 @@ def test_qmark_binds_reach_parse_json(connect):
 @pytest.mark.parametrize(
     "sql, errno",
     [
-        ("select parse_json('{a: 1}')", 100069),
+        ("select parse_json('{a 1}')", 100069),
         ("""select parse_json('{"a": 1, "a": 2}')""", 100069),
-        ("""select parse_json('"abc"')::int""", 100038),
+        ("""select parse_json('"abc"')::int""", 100071),
         ("select parse_json('[1]')::int", 100071),
         ("select parse_json('[1]')::object", 100071),
         ("insert into events (v) values (parse_json('1'))", 2014),
+        ("insert into events (v) values ('x')", 2023),
+        ("insert into events (a) values ('x')", 2023),
+        ("insert into events (o) select parse_json('[1]')", 100071),
+        ("select id from events e left join lateral flatten(input => e.v) f on true", 2),
+        ("select (select count(*) from table(flatten(e.v))) from events e", 2031),
     ],
 )
 def test_errors(cur, sql, errno):
@@ -130,13 +136,9 @@ def test_errors(cur, sql, errno):
 @pytest.mark.parametrize(
     "sql",
     [
-        "select id from events order by v",
-        "select v, count(*) from events group by v",
+        "select v, count(*) from events group by rollup(v)",
         "select to_variant(current_date)",
-        "select id from events where v:a = v:b",
-        "select id from events order by v:a",
-        "insert into events (o) select parse_json('[1]')",
-        "insert into events (a) values ('x')",
+        "select greatest(v, v) from events",
     ],
 )
 def test_what_is_not_emulated_fails(cur, sql):
@@ -206,7 +208,21 @@ def test_flatten(cur):
     assert cur.fetchall() == [(1, "x"), (1, "y"), (2, None), (3, None)]
     cur.execute("select d.key, d.value::int from events e, lateral flatten(input => e.v:dims) d where e.id = %s order by d.key", (1,))
     assert cur.fetchall() == [("h", 3), ("w", 2)]
-    with pytest.raises(DatabaseError) as e:
-        cur.execute("select id from events e left join lateral flatten(input => e.v) f on true")
-    assert "is not supported by snowmock yet" in str(e.value)
+
+
+def test_order_group_and_implicit_casts(cur):
+    cur.execute(
+        """insert into events (id, v) select column1, parse_json(column2) from values
+             (1, '{"k": "b", "n": 2}'), (2, '{"k": "a", "n": 1.0}'), (3, '{"k": "b", "n": 1}'), (4, '{"n": "1"}')"""
+    )
+    cur.execute("select id from events order by v:n desc, id")
+    assert [r[0] for r in cur.fetchall()] == [4, 1, 2, 3]
+    cur.execute("select v:n, count(*) from events group by v:n order by 1")
+    assert cur.fetchall() == [("1", 2), ("2", 1), ('"1"', 1)]
+    cur.execute("select a.id, b.id from events a join events b on a.v:k = b.v:k and a.id < b.id")
+    assert cur.fetchall() == [(1, 3)]
+    cur.execute("select upper(v:k), v:n + 1, coalesce(v:k, 'none'), v:k in ('a', 'c') from events order by id")
+    assert cur.fetchall() == [("B", 3.0, "b", False), ("A", 2.0, "a", True), ("B", 2.0, "b", False), (None, 2.0, "none", None)]
+    cur.execute("select array_contains(2, [1, 2]), object_insert({'a': 1}, 'b', 2):b, split('x-y', '-')[1]::varchar")
+    assert cur.fetchone() == (True, "2", "y")
 
