@@ -457,7 +457,7 @@ fn file_formats_show_the_defaults_of_their_type() {
         ("TYPE", "csv"),
         ("FIELD_DELIMITER", "|"),
         ("SKIP_HEADER", "1"),
-        ("NULL_IF", "('a', 'it''s')"),
+        ("NULL_IF", "('a', 'it's')"),
         ("TRIM_SPACE", "TRUE"),
     ];
     add(&store, "FILE FORMAT", "A", "", &csv);

@@ -238,6 +238,20 @@ mod conformance {
         store
             .touch_table(("U", "S", "GONE"), Timestamp::from_micros(9))
             .unwrap();
+        // An earlier time doesn't take the later one back.
+        store
+            .touch_table(touched, Timestamp::from_micros(7))
+            .unwrap();
+        store
+            .update_table(touched, table("U", "S", "TOUCHED"))
+            .unwrap();
+        assert_eq!(
+            store.table("U", "S", "TOUCHED").unwrap(),
+            Some(expected.clone())
+        );
+        store.replace_defaults("'n/a'", "'none'").unwrap();
+        expected.columns[1].default = Some("'none'".into());
+        assert_eq!(store.table("U", "S", "TOUCHED").unwrap(), Some(expected));
         assert!(store.drop_table("U", "S", "TOUCHED").unwrap());
 
         let mut t = table("U", "S", "T");

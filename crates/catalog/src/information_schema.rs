@@ -375,32 +375,30 @@ fn format_defaults(kind: &str) -> [(&'static str, Option<&'static str>); 14] {
     ]
 }
 
-/// `('a', 'b')`, a list as written, as the JSON array that Snowflake shows. A
-/// text that is no such list stays as it is.
-fn json_list(written: &str) -> String {
+/// `('a', 'b')`, a list as it is stored, as the JSON array that Snowflake
+/// shows. A text that is no such list stays as it is.
+///
+/// A quote inside a string is stored as it is, so one ends the string only
+/// before a space, a comma or the end, as where `COPY` reads the options.
+fn json_list(stored: &str) -> String {
     let items = || {
-        let mut rest = written.trim().strip_prefix('(')?.strip_suffix(')')?.trim();
+        let mut rest = stored.trim().strip_prefix('(')?.strip_suffix(')')?.trim();
         let mut items = Vec::new();
         while !rest.is_empty() {
-            let mut item = String::new();
-            let mut chars = rest.strip_prefix('\'')?.char_indices().peekable();
-            let end = loop {
-                match (chars.next()?, chars.peek()) {
-                    ((_, '\''), Some((_, '\''))) => {
-                        chars.next();
-                        item.push('\'');
-                    }
-                    ((at, '\''), _) => break at + 2,
-                    ((_, c), _) => item.push(c),
-                }
-            };
-            items.push(item);
-            rest = rest[end..].trim_start();
+            let text = rest.strip_prefix('\'')?;
+            let end = text.match_indices('\'').map(|(at, _)| at).find(|at| {
+                text[at + 1..]
+                    .chars()
+                    .next()
+                    .is_none_or(|c| c.is_whitespace() || c == ',')
+            })?;
+            items.push(&text[..end]);
+            rest = text[end + 1..].trim_start();
             rest = rest.strip_prefix(',').unwrap_or(rest).trim_start();
         }
         serde_json::to_string(&items).ok()
     };
-    items().unwrap_or_else(|| written.to_string())
+    items().unwrap_or_else(|| stored.to_string())
 }
 
 fn file_formats(store: &dyn MetadataStore, database: &str) -> SfResult<Vec<Row>> {

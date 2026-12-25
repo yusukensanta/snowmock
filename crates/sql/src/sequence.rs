@@ -14,6 +14,7 @@ use std::ops::ControlFlow;
 
 use sqlparser::ast::{Expr, Ident, ObjectName, Query, TableFactor, Visit, VisitMut, Visitor};
 
+use crate::default_value::EngineExpr;
 use crate::names::ObjName;
 use crate::query::call;
 
@@ -91,12 +92,12 @@ pub(crate) fn replace<T: VisitMut>(
 /// `AUTOINCREMENT` / `IDENTITY` column. The names are written as literals
 /// that the engine reads back unchanged, whatever characters they have.
 #[must_use]
-pub fn nextval_call(names: &[&str]) -> String {
+pub fn nextval_call(names: &[&str]) -> EngineExpr {
     let args = names
         .iter()
         .map(|name| Expr::value(crate::query::string_literal((*name).to_string())))
         .collect();
-    crate::print::sql_text(call(NEXTVAL_FUNCTION, args))
+    EngineExpr(call(NEXTVAL_FUNCTION, args))
 }
 
 /// The name of the sequence that a column DEFAULT reads, when the DEFAULT is
@@ -187,7 +188,7 @@ pub fn expr_sequences(text: &str) -> snowmock_core::SfResult<Vec<ObjName>> {
 pub fn engine_expr_with_sequences(
     text: &str,
     resolve: &dyn Fn(&ObjName) -> Option<SequenceName>,
-) -> snowmock_core::SfResult<String> {
+) -> snowmock_core::SfResult<EngineExpr> {
     let mut expr = crate::limits::parse_expr(text)?;
     replace(&mut expr, resolve);
     Ok(crate::query::engine_expr_of(expr))
@@ -207,21 +208,27 @@ mod tests {
         let names = expr_sequences("seq1.nextval").unwrap();
         assert_eq!(names, vec![ObjName(vec!["SEQ1".into()])]);
         assert_eq!(
-            engine_expr_with_sequences("seq1.nextval", &in_db).unwrap(),
+            engine_expr_with_sequences("seq1.nextval", &in_db)
+                .unwrap()
+                .sql(),
             "snowmock_nextval('DB', 'S', 'SEQ1')"
         );
         assert_eq!(
-            engine_expr_with_sequences(r#"db2."my s"."Seq".NEXTVAL + 1"#, &in_db).unwrap(),
+            engine_expr_with_sequences(r#"db2."my s"."Seq".NEXTVAL + 1"#, &in_db)
+                .unwrap()
+                .sql(),
             "snowmock_nextval('DB', 'S', 'Seq') + 1"
         );
         // No sequence: the column it was.
         assert_eq!(
-            engine_expr_with_sequences("t.nextval", &in_db).unwrap(),
+            engine_expr_with_sequences("t.nextval", &in_db)
+                .unwrap()
+                .sql(),
             r#""T"."NEXTVAL""#
         );
         assert_eq!(expr_sequences("1 + 2").unwrap().len(), 0);
         assert_eq!(
-            nextval_call(&["DB", "S", "it's", r"a\b"]),
+            nextval_call(&["DB", "S", "it's", r"a\b"]).sql(),
             r"snowmock_nextval('DB', 'S', 'it''s', $$a\b$$)"
         );
         assert_eq!(expr_sequences(r#"seq1."nextval""#).unwrap().len(), 0);

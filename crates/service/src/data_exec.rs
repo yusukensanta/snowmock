@@ -15,7 +15,7 @@ use snowmock_core::{SfError, SfResult, SfType, Value};
 use snowmock_exec::{
     Change, ColumnSpec, Planning, ResultColumn, ScanStats, StatementTime, TableInput, stack_for,
 };
-use snowmock_sql::{BindLiteral, ObjName, SqlQuery, VariableRef, is_large};
+use snowmock_sql::{BindLiteral, ObjName, SqlQuery, VariableRef};
 use snowmock_storage::PartitionInfo;
 
 use crate::catalog_exec::{CatalogExec, Output};
@@ -76,7 +76,13 @@ fn spec(t: &Table) -> Vec<ColumnSpec> {
             name: c.name.clone(),
             ty: c.ty,
             nullable: c.nullable,
-            fill: c.default.clone(),
+            // A sequence has no value for rows from before the column. There are
+            // such rows only when a statement that ran at the same time as the
+            // ALTER TABLE added them: they have NULL.
+            fill: c
+                .default
+                .clone()
+                .filter(|d| snowmock_catalog::sequence::default_sequence(d).is_none()),
         })
         .collect()
 }
@@ -261,7 +267,7 @@ impl CatalogExec<'_> {
 
     /// Waits for a turn if the statement has none. For one whose text didn't tell that it is
     /// large, for example because it reads a long DEFAULT.
-    fn take_turn(&self) {
+    pub(crate) fn take_turn(&self) {
         let turn = self.turn.take().unwrap_or_else(|| self.large.enter());
         self.turn.set(Some(turn));
     }
@@ -413,6 +419,9 @@ impl CatalogExec<'_> {
         drop(source);
         // Here, and not only in `prepare`: a VALUES list is written out again below.
         let bound = self.with_sequences(&bound).unwrap_or(bound);
+        let bound = self
+            .with_defaults(&bound, &target, &positions)?
+            .unwrap_or(bound);
         let (mut sql, tables) = self.prepare(&bound, "INSERT")?;
         let semi_structured: Vec<bool> = positions
             .iter()
@@ -435,16 +444,7 @@ impl CatalogExec<'_> {
             .enumerate()
             .filter(|(i, _)| !positions.contains(i))
             .filter(|(_, c)| c.default.is_some() || c.identity.is_some())
-            .map(|(i, c)| {
-                let Some(d) = c.default.as_deref() else {
-                    // An AUTOINCREMENT / IDENTITY column: its own sequence.
-                    return Ok((i, crate::sequences::identity_expr(&target, &c.name)));
-                };
-                if is_large(d) {
-                    self.take_turn();
-                }
-                self.default_expr(&target, &c.name, d).map(|e| (i, e))
-            })
+            .map(|(i, c)| Ok((i, self.value_without_one(&target, c)?.sql())))
             .collect::<SfResult<_>>()?;
         if !defaults.is_empty() {
             let extra: Vec<String> = defaults
@@ -567,7 +567,8 @@ impl CatalogExec<'_> {
                 Some(columns) => Change::Update(assigned_positions(&target, columns)?),
                 None => Change::Delete,
             };
-            let (sql, tables) = self.prepare(&bound, action)?;
+            let filled = self.with_defaults(&bound, &target, &[])?;
+            let (sql, tables) = self.prepare(filled.as_ref().unwrap_or(&bound), action)?;
             // The version that the engine reads is the one that must still be current
             // when the next one replaces it, so it is taken from the same read. A table
             // that was emptied and filled again in between would else look unchanged.

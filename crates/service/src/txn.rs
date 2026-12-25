@@ -320,6 +320,10 @@ impl MetadataStore for Recording<'_> {
         let _writes = Writes::hold()?;
         self.inner.update_table(old_name, table)
     }
+    fn replace_defaults(&self, old: &str, new: &str) -> SfResult<()> {
+        let _writes = Writes::hold()?;
+        self.inner.replace_defaults(old, new)
+    }
     fn touch_table(&self, table: (&str, &str, &str), at: Timestamp) -> SfResult<()> {
         let _writes = Writes::hold()?;
         self.inner.touch_table(table, at)

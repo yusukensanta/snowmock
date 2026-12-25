@@ -379,7 +379,8 @@ mod tests {
             "create sequence ids start 5 increment 2 comment = 'order ids'",
             "select ids.nextval",
             "create stage landing",
-            "create file format pipes type = csv field_delimiter = '|' skip_header = 1",
+            "create file format pipes type = csv field_delimiter = '|' skip_header = 1 \
+             null_if = ('a', 'it''s')",
             "create function add_one(x number) returns number as 'x + 1'",
         ] {
             run(&svc, &token, sql);
@@ -414,10 +415,19 @@ mod tests {
         let out = run(
             &svc,
             &token,
-            "select file_format_name, file_format_type, field_delimiter, skip_header \
+            "select file_format_name, file_format_type, field_delimiter, skip_header, null_if \
              from information_schema.file_formats",
         );
-        assert_eq!(out.rows, vec![vec![t("PIPES"), t("CSV"), t("|"), n(1)]]);
+        assert_eq!(
+            out.rows,
+            vec![vec![
+                t("PIPES"),
+                t("CSV"),
+                t("|"),
+                n(1),
+                t(r#"["a","it's"]"#)
+            ]]
+        );
         let out = run(
             &svc,
             &token,

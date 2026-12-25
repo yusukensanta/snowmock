@@ -95,6 +95,18 @@ struct Cursor<'a> {
     pos: usize,
 }
 
+/// A token as text. A quoted name reads back as the same name: the tokenizer's
+/// own form leaves out the second of two quotes. A string keeps that form, which
+/// the readers of stored options know (`stage.rs`, `information_schema.rs`).
+fn token_text(token: &Token) -> String {
+    match token {
+        Token::Word(w) if w.quote_style == Some('"') => {
+            format!("\"{}\"", w.value.replace('"', "\"\""))
+        }
+        other => other.to_string(),
+    }
+}
+
 impl<'a> Cursor<'a> {
     fn new(all: &'a [Token], spans: &'a [Span]) -> Self {
         let idx = all
@@ -171,7 +183,7 @@ impl<'a> Cursor<'a> {
         self.idx.get(self.pos).map_or_else(String::new, |&start| {
             self.all[start..]
                 .iter()
-                .map(ToString::to_string)
+                .map(token_text)
                 .collect::<String>()
                 .trim()
                 .to_string()
@@ -189,10 +201,7 @@ impl<'a> Cursor<'a> {
                     depth -= 1;
                     if depth == 0 {
                         let end = self.idx[self.pos - 1];
-                        return Ok(self.all[start..=end]
-                            .iter()
-                            .map(ToString::to_string)
-                            .collect());
+                        return Ok(self.all[start..=end].iter().map(token_text).collect());
                     }
                 }
                 _ => {}
@@ -256,11 +265,14 @@ fn signature(c: &mut Cursor<'_>, named: bool) -> SfResult<String> {
 
 /// `<name> <type> ...` as the name and the rest. A quoted name can have spaces.
 fn named_argument(arg: &str) -> (&str, &str) {
-    let end = match arg.strip_prefix('"') {
-        Some(quoted) => quoted.find('"').map(|at| at + 2),
-        None => arg.find(char::is_whitespace),
-    }
-    .unwrap_or(arg.len());
+    let mut quoted = false;
+    let end = arg
+        .find(|c: char| {
+            // Two quotes in a quoted name end it and start it again.
+            quoted ^= c == '"';
+            !quoted && c.is_whitespace()
+        })
+        .unwrap_or(arg.len());
     (&arg[..end], arg[end..].trim())
 }
 

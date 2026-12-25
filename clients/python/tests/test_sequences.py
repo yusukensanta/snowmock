@@ -57,6 +57,19 @@ def test_a_sequence_is_a_column_default_and_an_insert_value(cur):
     assert rows[0] == (100, "a")
 
 
+def test_default_is_a_value(cur):
+    cur.execute("create sequence keyword_ids start 10")
+    cur.execute("create table keyword (id int default keyword_ids.nextval, n int identity, note varchar default 'none')")
+    cur.execute("insert into keyword values (default, default, default), (1, 2, 'x')")
+    cur.execute("insert into keyword (note, id) values (%s, default)", ("bound",))
+    cur.execute("update keyword set note = default where id = 1")
+    rows = cur.execute("select * from keyword order by id").fetchall()
+    assert rows == [(1, 2, "none"), (10, 1, "none"), (11, 2, "bound")]
+    # DECODE reads the sequence once for each row.
+    cur.execute("create sequence decoded")
+    assert cur.execute("select decode(decoded.nextval, 1, 'one', 2, 'two', 'more')").fetchone() == ("one",)
+
+
 def test_show_and_describe_sequences(cur):
     cur.execute("create sequence shown start 7 increment 3 comment = 'seven'")
     cur.execute("select shown.nextval")

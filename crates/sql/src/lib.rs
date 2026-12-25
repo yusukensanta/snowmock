@@ -19,6 +19,7 @@
 mod ambiguous;
 mod ctes;
 mod ddl;
+mod default_value;
 mod dml;
 mod generic;
 mod identifier_fn;
@@ -49,6 +50,7 @@ use snowmock_catalog::{ColumnDef, CreateMode, TableKind};
 use snowmock_core::{SfError, SfResult, SfType, Value};
 use sqlparser::ast::Statement;
 
+pub use default_value::{DefaultOf, EngineExpr};
 pub use generic::ObjectAlter;
 pub use identifier_fn::{Named, resolve_identifiers};
 pub use limits::{is_large, stack_size};
@@ -549,7 +551,9 @@ fn insert_statement(insert: sqlparser::ast::Insert, sql: &str) -> SfResult<Compi
     let Some(source) = insert.source else {
         return Err(SfError::not_supported("INSERT without VALUES or SELECT"));
     };
-    let source = SqlQuery::new(*source, sql);
+    let mut source = *source;
+    default_value::mark_values(&mut source);
+    let source = SqlQuery::new(source, sql);
     let columns = insert
         .columns
         .iter()
@@ -1133,12 +1137,13 @@ mod tests {
 
     #[test]
     fn the_text_of_a_function_says_what_it_is() {
-        let (known, comment) =
-            facts("create function f(x int, \"y z\" string default 'a') returns int as 'x + 1'");
+        let (known, comment) = facts(
+            "create function f(x int, \"y \"\"z\" string default 'a') returns int as 'x + 1'",
+        );
         assert_eq!(
             known,
             [
-                "arguments=(X NUMBER, y z VARCHAR)",
+                "arguments=(X NUMBER, y \"z VARCHAR)",
                 "body=x + 1",
                 "returns=NUMBER(38,0)"
             ]

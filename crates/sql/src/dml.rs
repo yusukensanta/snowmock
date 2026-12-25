@@ -23,6 +23,7 @@ use sqlparser::ast::{
     SetExpr, Statement, TableAlias, TableFactor, TableWithJoins, Truncate, Update,
 };
 
+use crate::default_value::{DefaultOf, mark};
 use crate::names::{ObjName, canon, obj_name};
 use crate::{Compiled, SqlQuery, limits, merge};
 
@@ -261,8 +262,14 @@ pub(crate) fn update(mut update: Update, sql: &str) -> SfResult<Compiled> {
     alias.name = qualifier.clone();
     let value = outer.projection.pop().ok_or_else(broken)?;
     let mut columns = Vec::with_capacity(assignments.len());
-    for (n, Assignment { target, value: new }) in assignments.into_iter().enumerate() {
-        columns.push(assigned(&target, &qualifier)?);
+    for (n, assignment) in assignments.into_iter().enumerate() {
+        let Assignment {
+            target,
+            value: mut new,
+        } = assignment;
+        let column = assigned(&target, &qualifier)?;
+        mark(&mut new, DefaultOf::Column(&column));
+        columns.push(column);
         let mut item = value.clone();
         let SelectItem::ExprWithAlias {
             expr: Expr::Case { conditions, .. },

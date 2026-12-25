@@ -429,39 +429,11 @@ pub fn shown_default(store: &dyn MetadataStore, column: &ColumnDef) -> SfResult<
     Ok(Some(default.clone()))
 }
 
-/// Lets the columns whose DEFAULT reads the sequence `old` read `new`, after a
-/// rename. The caller holds [`hold`], since tables are read and written back.
-///
-/// # Errors
-/// Metadata store failures.
-pub fn rename_in_defaults(
-    store: &dyn MetadataStore,
-    old: &ObjectKey,
-    new: &ObjectKey,
-) -> SfResult<()> {
-    let text = |key: &ObjectKey| {
-        let part = |p: &Option<String>| p.clone().unwrap_or_default();
-        default_text([&part(&key.database), &part(&key.schema), &key.name])
-    };
-    let (old, new) = (text(old), text(new));
-    for mut table in store.tables(None, None)? {
-        let mut changed = false;
-        for column in &mut table.columns {
-            if column.default.as_deref() == Some(old.as_str()) {
-                column.default = Some(new.clone());
-                changed = true;
-            }
-        }
-        if changed {
-            let name = (
-                table.database.clone(),
-                table.schema.clone(),
-                table.name.clone(),
-            );
-            store.update_table((&name.0, &name.1, &name.2), table)?;
-        }
-    }
-    Ok(())
+/// [`default_text`] for the sequence `key`.
+#[must_use]
+pub fn default_of(key: &ObjectKey) -> String {
+    let part = |p: &Option<String>| p.clone().unwrap_or_default();
+    default_text([&part(&key.database), &part(&key.schema), &key.name])
 }
 
 /// The columns of `SHOW SEQUENCES` and of `DESCRIBE SEQUENCE` (recorded

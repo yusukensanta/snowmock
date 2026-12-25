@@ -670,11 +670,44 @@ impl MetadataStore for SqliteStore {
         raws.into_iter().map(table_from_raw).collect()
     }
 
+    fn replace_defaults(&self, old: &str, new: &str) -> SfResult<()> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction().map_err(|e| sql_err(&e))?;
+        let raws: Vec<RawTable> = tx
+            .prepare(&format!("SELECT {TABLE_COLUMNS} FROM tables"))
+            .and_then(|mut stmt| stmt.query_map([], row_table).and_then(Iterator::collect))
+            .map_err(|e| sql_err(&e))?;
+        for raw in raws {
+            let mut table = table_from_raw(raw)?;
+            let mut changed = false;
+            for column in &mut table.columns {
+                if column.default.as_deref() == Some(old) {
+                    column.default = Some(new.to_string());
+                    changed = true;
+                }
+            }
+            if changed {
+                tx.execute(
+                    "UPDATE tables SET columns = ?1 \
+                     WHERE database = ?2 AND schema = ?3 AND name = ?4",
+                    params![
+                        columns_json(&table)?,
+                        table.database,
+                        table.schema,
+                        table.name
+                    ],
+                )
+                .map_err(|e| sql_err(&e))?;
+            }
+        }
+        tx.commit().map_err(|e| sql_err(&e))
+    }
+
     fn touch_table(&self, table: (&str, &str, &str), at: Timestamp) -> SfResult<()> {
         let (db, sc, name) = table;
         self.conn()?
             .execute(
-                "UPDATE tables SET altered_on = ?4 WHERE database = ?1 AND schema = ?2 \
+                "UPDATE tables SET altered_on = max(altered_on, ?4) WHERE database = ?1 AND schema = ?2 \
                  AND name = ?3 AND altered_on IS NOT NULL",
                 params![db, sc, name, at.as_micros()],
             )
@@ -722,7 +755,7 @@ impl MetadataStore for SqliteStore {
         // the table instead of cascading a delete.
         tx.execute(
             "UPDATE tables SET database = ?1, schema = ?2, name = ?3, kind = ?4, created_on = ?5, \
-             owner = ?6, comment = ?7, columns = ?8, altered_on = ?12, ddl_on = ?13, ddl_by = ?14 \
+             owner = ?6, comment = ?7, columns = ?8, altered_on = max(?12, ifnull(altered_on, ?12)), ddl_on = ?13, ddl_by = ?14 \
              WHERE database = ?9 AND schema = ?10 AND name = ?11",
             params![
                 table.database,

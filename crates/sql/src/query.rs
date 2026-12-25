@@ -14,6 +14,7 @@
 //! a suffix the engine needs and [`column_name`] removes.
 
 use crate::ctes::Ctes;
+use crate::default_value::EngineExpr;
 use crate::limits::{self, Budget};
 use crate::placeholder::{Placeholder, Positions};
 use crate::print::sql_text;
@@ -1047,6 +1048,49 @@ pub(crate) fn call(name: &str, args: Vec<Expr>) -> Expr {
     })
 }
 
+/// Functions that give another value each time they are called.
+const NEW_VALUES: &[&str] = &[
+    "NORMAL",
+    "RANDOM",
+    "RANDSTR",
+    "UNIFORM",
+    "UUID",
+    "UUID_STRING",
+    "ZIPF",
+];
+
+/// Whether `expr` can have another value when it is evaluated again: it calls
+/// one of [`NEW_VALUES`] or reads a sequence.
+fn has_new_values(expr: &Expr) -> bool {
+    let calls = sqlparser::ast::visit_expressions(expr, |e| match e {
+        Expr::Function(f)
+            if f.name.0.last().is_some_and(|name| {
+                name.as_ident()
+                    .is_some_and(|id| NEW_VALUES.contains(&id.value.to_uppercase().as_str()))
+            }) =>
+        {
+            ControlFlow::Break(())
+        }
+        _ => ControlFlow::Continue(()),
+    });
+    calls.is_break() || !crate::sequence::candidates(expr).is_empty()
+}
+
+/// Whether `expr` is a literal other than NULL.
+fn is_plain_literal(expr: &Expr) -> bool {
+    match expr {
+        Expr::UnaryOp {
+            op: sqlparser::ast::UnaryOperator::Minus,
+            expr,
+        } => is_plain_literal(expr),
+        Expr::Value(v) => !matches!(
+            v.value,
+            sqlparser::ast::Value::Null | sqlparser::ast::Value::Placeholder(_)
+        ),
+        _ => false,
+    }
+}
+
 /// `DECODE(e, s1, r1, …[, default])` as `CASE WHEN e IS NOT DISTINCT FROM s1
 /// THEN r1 … ELSE default END`: Snowflake's `DECODE` is that conditional (a
 /// NULL matches a NULL), typed like a `CASE`; the name is otherwise the
@@ -1091,10 +1135,18 @@ fn decode_case(expr: &mut Expr) {
         return;
     };
     let mut rest: Vec<Expr> = args.collect();
-    // The subject is written once for each search value. One that reads a
-    // sequence would take a new value each time, so such a call is left as it
-    // is, and the engine refuses it.
-    if rest.len() > 3 && !crate::sequence::candidates(&subject).is_empty() {
+    // The subject is written once for each search value, which one with a new
+    // value each time can't be. `CASE <subject> WHEN` evaluates it once, but
+    // there a NULL matches nothing, so this is for searches that aren't NULL.
+    // With any other the call is left as it is, and the engine refuses it.
+    let once = rest.len() > 3 && has_new_values(&subject);
+    if once
+        && !rest
+            .iter()
+            .take(rest.len() / 2 * 2)
+            .step_by(2)
+            .all(is_plain_literal)
+    {
         return;
     }
     let else_result = if rest.len() % 2 == 1 {
@@ -1105,17 +1157,19 @@ fn decode_case(expr: &mut Expr) {
     let mut conditions = Vec::with_capacity(rest.len() / 2);
     let mut pairs = rest.into_iter();
     while let (Some(search), Some(result)) = (pairs.next(), pairs.next()) {
-        conditions.push(CaseWhen {
-            condition: Expr::IsNotDistinctFrom(Box::new(subject.clone()), Box::new(search)),
-            result,
-        });
+        let condition = if once {
+            search
+        } else {
+            Expr::IsNotDistinctFrom(Box::new(subject.clone()), Box::new(search))
+        };
+        conditions.push(CaseWhen { condition, result });
     }
     *expr = Expr::Case {
         case_token: sqlparser::tokenizer::TokenWithSpan::wrap(sqlparser::tokenizer::Token::EOF)
             .into(),
         end_token: sqlparser::tokenizer::TokenWithSpan::wrap(sqlparser::tokenizer::Token::EOF)
             .into(),
-        operand: None,
+        operand: once.then(|| Box::new(subject)),
         conditions,
         else_result,
     };
@@ -1986,6 +2040,14 @@ impl SqlQuery {
         }
     }
 
+    pub(crate) fn query(&self) -> &Query {
+        &self.query
+    }
+
+    pub(crate) fn query_mut(&mut self) -> &mut Query {
+        &mut self.query
+    }
+
     pub(crate) fn is_cte(&self, name: &ObjectName) -> bool {
         matches!(name.0.as_slice(), [ObjectNamePart::Identifier(id)] if self.ctes.contains(&id.value))
     }
@@ -2296,12 +2358,12 @@ impl SqlQuery {
 ///
 /// # Errors
 /// `001003` when the text is not an expression.
-pub fn engine_expr(text: &str) -> snowmock_core::SfResult<String> {
+pub fn engine_expr(text: &str) -> snowmock_core::SfResult<EngineExpr> {
     Ok(engine_expr_of(limits::parse_expr(text)?))
 }
 
 /// [`engine_expr`] for an expression that is parsed already.
-pub(crate) fn engine_expr_of(mut expr: Expr) -> String {
+pub(crate) fn engine_expr_of(mut expr: Expr) -> EngineExpr {
     let _ = VisitMut::visit(
         &mut expr,
         &mut Normalize {
@@ -2309,7 +2371,7 @@ pub(crate) fn engine_expr_of(mut expr: Expr) -> String {
             values_seen: 0,
         },
     );
-    sql_text(expr)
+    EngineExpr(expr)
 }
 
 #[cfg(test)]
@@ -2638,10 +2700,10 @@ mod tests {
     #[test]
     fn default_expressions_are_normalised() {
         assert_eq!(
-            engine_expr("CURRENT_TIMESTAMP()").unwrap(),
+            engine_expr("CURRENT_TIMESTAMP()").unwrap().sql(),
             "current_timestamp()"
         );
-        assert_eq!(engine_expr("'n/a'").unwrap(), "'n/a'");
+        assert_eq!(engine_expr("'n/a'").unwrap().sql(), "'n/a'");
     }
 
     #[test]

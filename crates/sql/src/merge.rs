@@ -38,6 +38,7 @@ use sqlparser::ast::{
     UpdateTableFromKind, Value as AstValue, Visit, VisitMut, VisitorMut, visit_expressions_mut,
 };
 
+use crate::default_value::{DefaultOf, is_default, mark};
 use crate::names::{ObjName, canon, obj_name};
 use crate::placeholder::Positions;
 use crate::{Compiled, SqlQuery, dml, limits};
@@ -260,19 +261,15 @@ fn set(assignments: Vec<Assignment>, target: &Ident) -> SfResult<(MergeClause, V
     let mut values = Vec::with_capacity(assignments.len());
     for Assignment {
         target: column,
-        value,
+        mut value,
     } in assignments
     {
-        columns.push(dml::assigned(&column, target)?);
+        let column = dml::assigned(&column, target)?;
+        mark(&mut value, DefaultOf::Column(&column));
+        columns.push(column);
         values.push(value);
     }
     Ok((MergeClause::Update(columns), values))
-}
-
-/// Whether a value of an `INSERT` is the keyword `DEFAULT`.
-fn is_default(expr: &Expr) -> bool {
-    matches!(expr, Expr::Identifier(Ident { value, quote_style: None, .. })
-        if value.eq_ignore_ascii_case("DEFAULT"))
 }
 
 /// `INSERT [(a, …)] VALUES (…)` of a `WHEN NOT MATCHED` clause.

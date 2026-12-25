@@ -15,8 +15,8 @@ use snowmock_core::stack::on_stack;
 use snowmock_core::{SfError, SfResult, SfType};
 use snowmock_exec::Sequences;
 use snowmock_sql::{
-    ObjName, SequenceName, SqlQuery, default_reference, engine_expr, engine_expr_with_sequences,
-    expr_sequences, nextval_call, stack_size,
+    DefaultOf, EngineExpr, ObjName, SequenceName, SqlQuery, default_reference, engine_expr,
+    engine_expr_with_sequences, expr_sequences, is_large, nextval_call, stack_size,
 };
 
 use crate::catalog_exec::CatalogExec;
@@ -68,7 +68,7 @@ impl Sequences for CatalogSequences {
 
 /// The engine's SQL for the next value of the `AUTOINCREMENT` / `IDENTITY`
 /// column `column` of `table`: what a row gets that doesn't name the column.
-pub(crate) fn identity_expr(table: &Table, column: &str) -> String {
+fn identity_expr(table: &Table, column: &str) -> EngineExpr {
     nextval_call(&[&table.database, &table.schema, &table.name, column])
 }
 
@@ -103,7 +103,11 @@ impl CatalogExec<'_> {
             let named = match (&relation.alias, name.0.as_slice()) {
                 (Some(alias), [one]) => alias == one,
                 (Some(_), _) => false,
-                (None, parts) => table.0.ends_with(parts) || parts.ends_with(&table.0),
+                (None, [one]) => table.last() == one,
+                (None, _) => {
+                    let full = |name| self.resolve_table(name, "SELECT").ok();
+                    full(name).is_some() && full(name) == full(table)
+                }
             };
             named
                 && self
@@ -185,7 +189,54 @@ impl CatalogExec<'_> {
         Ok(())
     }
 
-    /// The DEFAULT of `column`, a column of `table`, as the engine's SQL.
+    /// What a row of `table` gets in `column` when it has no value for it: the
+    /// DEFAULT, the next value of an identity column, or NULL.
+    ///
+    /// # Errors
+    /// As for [`Self::default_expr`].
+    pub(crate) fn value_without_one(
+        &self,
+        table: &Table,
+        column: &ColumnDef,
+    ) -> SfResult<EngineExpr> {
+        match &column.default {
+            Some(default) => {
+                if is_large(default) {
+                    self.take_turn();
+                }
+                self.default_expr(table, &column.name, default)
+            }
+            None if column.identity.is_some() => Ok(identity_expr(table, &column.name)),
+            None => Ok(EngineExpr::null()),
+        }
+    }
+
+    /// `query` with the values that its statement wrote as `DEFAULT`; `None`
+    /// when it has none. `positions` are the columns of `table` that the
+    /// values of an `INSERT`'s row are for.
+    ///
+    /// # Errors
+    /// As for [`Self::default_expr`].
+    pub(crate) fn with_defaults(
+        &self,
+        query: &SqlQuery,
+        table: &Table,
+        positions: &[usize],
+    ) -> SfResult<Option<SqlQuery>> {
+        query.with_defaults(&|of| {
+            let column = match of {
+                DefaultOf::Column(name) => table.columns.iter().find(|c| c.name == name),
+                DefaultOf::Value(at) => positions.get(at).and_then(|&p| table.columns.get(p)),
+            };
+            // Too many values, or a column that isn't there, fails elsewhere.
+            column.map_or_else(
+                || Ok(EngineExpr::null()),
+                |column| self.value_without_one(table, column),
+            )
+        })
+    }
+
+    /// The DEFAULT of `column`, a column of `table`, for the engine.
     ///
     /// The text is parsed on a stack of its own: the statement can be shorter
     /// than the DEFAULT.
@@ -193,12 +244,7 @@ impl CatalogExec<'_> {
     /// # Errors
     /// `002073` when the DEFAULT reads a sequence that is gone (recorded
     /// 2026-12-25); `001003` when the text is not an expression.
-    pub(crate) fn default_expr(
-        &self,
-        table: &Table,
-        column: &str,
-        default: &str,
-    ) -> SfResult<String> {
+    fn default_expr(&self, table: &Table, column: &str, default: &str) -> SfResult<EngineExpr> {
         let gone = || {
             SfError::new(
                 "002073",
@@ -349,6 +395,18 @@ mod tests {
         assert_eq!(all, BTreeSet::from([7, 9, 11, 13, 15, 17]));
         assert_eq!(values(&svc, &token, "select by_two.nextval"), [[19]]);
 
+        // DECODE reads its subject once for each row.
+        run(&svc, &token, "create sequence once");
+        let out = run(
+            &svc,
+            &token,
+            "select decode(once.nextval, -1, 'x', 1, 'one', 2, 'two', 3, 'three', 'other') \
+             from (values (1), (2), (3), (4)) v(x)",
+        );
+        let texts: BTreeSet<String> = out.rows.iter().map(|r| format!("{:?}", r[0])).collect();
+        assert_eq!(texts.len(), 4, "{texts:?}");
+        assert_eq!(values(&svc, &token, "select once.nextval"), [[5]]);
+
         // Describing a statement takes no value.
         let binds = std::collections::BTreeMap::new();
         let described = svc
@@ -458,6 +516,17 @@ mod tests {
             [[7]]
         );
         assert_eq!(failure(&svc, &token, "select x.currval"), "000904");
+        // Not a table of the same name in another schema.
+        run(&svc, &token, "create schema apart");
+        run(&svc, &token, "create sequence apart.nextvals start 70");
+        run(&svc, &token, "use schema public");
+        assert_eq!(
+            values(&svc, &token, "select apart.nextvals.nextval from nextvals"),
+            [[70]]
+        );
+        // The table is there, so its default isn't looked at.
+        let again = "create table if not exists one (a int default gone.nextval)";
+        run(&svc, &token, again);
     }
 
     #[test]
@@ -556,11 +625,11 @@ mod tests {
         run(&svc, &token, "create sequence b");
         run(&svc, &token, "create table filled (x int)");
         run(&svc, &token, "insert into filled values (1)");
-        // DECODE writes its subject once for each search value, so it can't read a sequence.
+        // A search for NULL needs the subject once for each search value.
         assert!(
             svc.execute(
                 &token,
-                "select decode(a.nextval, 1, 'one', 2, 'two', 'other')"
+                "select decode(a.nextval, 1, 'one', null, 'none', 'other')"
             )
             .is_err()
         );

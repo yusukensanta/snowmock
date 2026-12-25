@@ -331,8 +331,12 @@ impl CatalogExec<'_> {
         if self.is_information_schema(&database, &schema)? {
             return Err(no_privileges("schema", &schema));
         }
-        for column in &mut columns {
-            self.bind_default(column)?;
+        let kept = mode == CreateMode::IfNotExists
+            && self.store.table(&database, &schema, &name)?.is_some();
+        if !kept {
+            for column in &mut columns {
+                self.bind_default(column)?;
+            }
         }
         let table = Table {
             database,
@@ -727,7 +731,8 @@ impl CatalogExec<'_> {
         let new = object.key.clone();
         self.store.update_object(&key, object)?;
         if key.kind == sequence::KIND && new != key {
-            sequence::rename_in_defaults(self.store, &key, &new)?;
+            self.store
+                .replace_defaults(&sequence::default_of(&key), &sequence::default_of(&new))?;
         }
         Ok(Output::status(SUCCESS))
     }

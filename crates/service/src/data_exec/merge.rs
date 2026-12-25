@@ -6,7 +6,7 @@
 use snowmock_catalog::{Table, model::does_not_exist};
 use snowmock_core::{SfError, SfResult, SfType, Value};
 use snowmock_exec::{MergeAction, stack_for};
-use snowmock_sql::{Merge, MergeClause, MergeStatement, is_large};
+use snowmock_sql::{Merge, MergeClause, MergeStatement};
 
 use super::{CHANGE_ATTEMPTS, assigned_positions, change_columns, insert_positions, version_read};
 use crate::Column;
@@ -167,7 +167,7 @@ impl CatalogExec<'_> {
     /// of `target` that have a DEFAULT or number their rows. Every joined row
     /// takes a value of a sequence, also one that is not inserted, as on
     /// Snowflake.
-    fn with_defaults(&self, sql: String, target: &Table, defaults: &[usize]) -> SfResult<String> {
+    fn with_left_out(&self, sql: String, target: &Table, defaults: &[usize]) -> SfResult<String> {
         if defaults.is_empty() {
             return Ok(sql);
         }
@@ -176,15 +176,7 @@ impl CatalogExec<'_> {
             .enumerate()
             .map(|(n, &position)| {
                 let column = &target.columns[position];
-                let value = match column.default.as_deref() {
-                    None => crate::sequences::identity_expr(target, &column.name),
-                    Some(default) => {
-                        if is_large(default) {
-                            self.take_turn();
-                        }
-                        self.default_expr(target, &column.name, default)?
-                    }
-                };
+                let value = self.value_without_one(target, column)?.sql();
                 Ok(format!("{value} AS \"__DEFAULT_{n}\""))
             })
             .collect::<SfResult<Vec<_>>>()?;
@@ -208,8 +200,9 @@ impl CatalogExec<'_> {
         for _ in 0..CHANGE_ATTEMPTS {
             let (target, input) = self.table_input(&merge.table, action)?;
             let (actions, defaults) = actions(&target, &merge.clauses)?;
-            let (sql, tables) = self.prepare(&bound, action)?;
-            let sql = self.with_defaults(sql, &target, &defaults)?;
+            let filled = self.with_defaults(&bound, &target, &[])?;
+            let (sql, tables) = self.prepare(filled.as_ref().unwrap_or(&bound), action)?;
+            let sql = self.with_left_out(sql, &target, &defaults)?;
             let read = version_read(&tables, &input.name, action)?;
             let planning = self.planning(stack_for(&sql, &tables));
             let merged = self.engine.merge_as(

@@ -42,7 +42,7 @@ The columns that Snowflake documents as not applicable are NULL on both sides, o
 
 - `TABLE_TYPE` is `BASE TABLE` (transient tables too), `LOCAL TEMPORARY` or `VIEW`. `IS_TRANSIENT` is NULL for a view and a temporary table. `RETENTION_TIME` is 1, 0 for a temporary table and NULL for a view.
 - `ROW_COUNT` and `BYTES` are sums over the partitions of the table's current version, as in `SHOW TABLES`, and NULL for a view.
-- `LAST_ALTERED`, `LAST_DDL` and `LAST_DDL_BY` are kept with the table (`Table::changed`): DDL sets all three, and each statement that writes calls `MetadataStore::touch_table`. A table from a data directory of an older version shows its creation time until its next DDL.
+- `LAST_ALTERED`, `LAST_DDL` and `LAST_DDL_BY` are kept with the table (`Table::changed`): DDL sets all three, and each statement that writes calls `MetadataStore::touch_table`. A table from a data directory of an older version shows its creation time until its next DDL, and a view from one has no `VIEW_DEFINITION`.
 - `DATA_TYPE` is the type's name without length or precision, with `TEXT` for every string type and `NUMBER` for every exact number. `DATA_TYPE_ALIAS` is the type as the statement named it, in upper case. `CHARACTER_OCTET_LENGTH` is four times the length, at most 134217728.
 - `DATABASES` reads the account, the other views the database they are asked in.
 - `SEQUENCES` shows a sequence as [sequences](sequences.md) keeps it. `NUMERIC_PRECISION` is 38, although `NEXTVAL` is `NUMBER(19,0)`. `NEXT_VALUE` is after the block of values that is set aside.
@@ -60,7 +60,7 @@ The columns that Snowflake documents as not applicable are NULL on both sides, o
 - **Columns that are always NULL** are in the table above.
 - **`VIEW_DEFINITION` leaves nothing out.** Snowflake takes the `COMMENT = '…'` clause out of it, and writes a renamed view's new name into its text.
 - **File formats show an unquoted value in upper case** (`compression = gzip` is `GZIP`); Snowflake shows it as written. `SKIP_HEADER` is NULL when the stored value is no whole number; a file format's options are not checked when it is created ([generic objects](generic-objects.md)).
-- **`LAST_ALTERED` right after a `CREATE`** is the time of the statement, the same as `CREATED`; on Snowflake it is some 100 ms later. A rolled-back statement leaves its time behind; Snowflake's behaviour is not recorded.
+- **`LAST_ALTERED` is when the statement started.** Rows of a long `INSERT` are visible only later than that, so a freshness check that ran in between sees no newer time for them. It never goes back. Right after a `CREATE` it is the same as `CREATED`; on Snowflake it is some 100 ms later. A rolled-back statement leaves its time behind; Snowflake's behaviour is not recorded.
 - **`SHOW SCHEMAS`** gives `INFORMATION_SCHEMA` the database's creation time. Snowflake gives the current time.
 - **Error text.** Snowflake adds a sentence that names the primary role and the privilege it needs to "does not exist or not authorized"; snowmock doesn't.
 - **`BYTES`** is the size of snowmock's Parquet files, as in `SHOW TABLES`.
