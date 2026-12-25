@@ -9,6 +9,7 @@ use sqlparser::ast::{
 
 use crate::functions::check_default;
 use crate::names::{ObjName, canon, obj_name};
+use crate::print::sql_text;
 use crate::select::literal;
 use crate::types::sf_type;
 use crate::{Compiled, DropKind, TableChange, not_supported};
@@ -105,7 +106,7 @@ fn column(def: &sqlparser::ast::ColumnDef) -> SfResult<ColumnDef> {
         match &opt.option {
             ColumnOption::Null => col.nullable = true,
             ColumnOption::NotNull => col.nullable = false,
-            ColumnOption::Default(expr) => col.default = Some(crate::query::kept_text(expr)),
+            ColumnOption::Default(expr) => col.default = Some(sql_text(expr.clone())),
             ColumnOption::PrimaryKey(_) => {
                 col.primary_key = true;
                 col.nullable = false;

@@ -17,6 +17,7 @@ use crate::ctes::Ctes;
 use crate::functions;
 use crate::limits::{self, Budget};
 use crate::placeholder::{Placeholder, Positions};
+use crate::print::sql_text;
 use crate::source::{Source, computed_name};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::ControlFlow;
@@ -29,8 +30,8 @@ use sqlparser::ast::{
     FunctionArgExpr, FunctionArgumentList, FunctionArguments, Ident, JoinConstraint, JoinOperator,
     ObjectName, ObjectNamePart, Query, RenameSelectItem, Select, SelectItem,
     SelectItemQualifiedWildcardKind, SetExpr, TableAlias, TableAliasColumnDef, TableFactor,
-    TableWithJoins, TimezoneInfo, ValueWithSpan, Visit, VisitMut, Visitor, VisitorMut,
-    WildcardAdditionalOptions, visit_relations,
+    TableWithJoins, TimezoneInfo, Visit, VisitMut, Visitor, VisitorMut, WildcardAdditionalOptions,
+    visit_relations,
 };
 
 use crate::names::ObjName;
@@ -210,13 +211,6 @@ impl VisitorMut for Normalize<'_> {
                 ..
             } => engine_cast(kind, inner, data_type),
             _ => {}
-        }
-        ControlFlow::Continue(())
-    }
-
-    fn pre_visit_value(&mut self, value: &mut ValueWithSpan) -> ControlFlow<()> {
-        if let sqlparser::ast::Value::SingleQuotedString(text) = &mut value.value {
-            value.value = string_literal(std::mem::take(text));
         }
         ControlFlow::Continue(())
     }
@@ -1474,23 +1468,16 @@ impl BindLiteral {
 }
 
 /// A string value as a literal that prints back the same text. sqlparser
-/// prints a quoted string with only the quote doubled, but not a quote beside
-/// another, which it takes for one that is doubled already. The engine's SQL
-/// reader treats a backslash as an escape. So a text with either goes in
+/// prints a quoted string with only the quote doubled, and the engine's SQL
+/// reader treats a backslash as an escape, so a text with a backslash goes in
 /// dollar quotes, which have no escapes.
 fn string_literal(text: String) -> sqlparser::ast::Value {
     use sqlparser::ast::{DollarQuotedString, Value as V};
-    if !text.contains('\\') && !text.contains("''") {
+    if !text.contains('\\') {
         return V::SingleQuotedString(text);
     }
     let mut tag = String::new();
-    // The first end mark has to be the last one, also after a text that ends with
-    // a dollar sign.
-    let ends_early = |tag: &str| {
-        let end = format!("${tag}$");
-        format!("{text}{end}").find(&end) != Some(text.len())
-    };
-    while ends_early(&tag) {
+    while text.contains(&format!("${tag}$")) {
         tag.push('t');
     }
     V::DollarQuotedString(DollarQuotedString {
@@ -1748,7 +1735,7 @@ impl SqlQuery {
         let budget = Budget::full();
         let mut query = self.rendered(resolve, columns, &budget);
         let _ = crate::unnamed::hide_inner_names(&mut query, columns, &budget);
-        query.to_string()
+        sql_text(query)
     }
 
     /// [`render_with_columns`](Self::render_with_columns), with the keys of
@@ -1801,7 +1788,7 @@ impl SqlQuery {
         budget.check()?;
         crate::unnamed::hide_inner_names(&mut query, columns, budget)?;
         crate::ambiguous::check(&query, columns)?;
-        Ok(query.to_string())
+        Ok(sql_text(query))
     }
 
     /// When the columns are too many for `budget`, some wildcards stay as they are.
@@ -1923,7 +1910,7 @@ impl SqlQuery {
             .map(|row| {
                 let cells: Vec<String> = row
                     .iter()
-                    .map(|e| format!("CAST({e} AS VARCHAR)"))
+                    .map(|e| format!("CAST({} AS VARCHAR)", sql_text(e.clone())))
                     .collect();
                 format!("({})", cells.join(", "))
             })
@@ -1945,28 +1932,6 @@ impl SqlQuery {
     }
 }
 
-/// The text of `expr`, for the catalog: read again, it has the same constants. sqlparser
-/// prints those without their escapes (see [`string_literal`]).
-pub(crate) fn kept_text(expr: &Expr) -> String {
-    struct Quote;
-    impl VisitorMut for Quote {
-        type Break = std::convert::Infallible;
-
-        fn pre_visit_value(&mut self, value: &mut ValueWithSpan) -> ControlFlow<Self::Break> {
-            use sqlparser::ast::Value as V;
-            if let V::SingleQuotedString(text) = &value.value {
-                let text = text.replace('\\', r"\\").replace('\'', "''");
-                // A placeholder is printed as it is.
-                value.value = V::Placeholder(format!("'{text}'"));
-            }
-            ControlFlow::Continue(())
-        }
-    }
-    let mut expr = expr.clone();
-    let _ = VisitMut::visit(&mut expr, &mut Quote);
-    expr.to_string()
-}
-
 /// Normalises a stand-alone expression (a column DEFAULT, kept as text in the
 /// catalog) for the engine, like a query's expressions.
 ///
@@ -1981,7 +1946,7 @@ pub fn engine_expr(text: &str) -> snowmock_core::SfResult<String> {
             values_seen: 0,
         },
     );
-    Ok(expr.to_string())
+    Ok(sql_text(expr))
 }
 
 #[cfg(test)]

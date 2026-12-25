@@ -816,6 +816,54 @@ fn acos_and_asin_go_before_conversions() {
     }
 }
 
+/// The calls that are written anew for the engine keep names and constants as they are.
+#[test]
+fn quotes_and_backslashes_stay_in_rewritten_calls() {
+    let session = session();
+    for value in [
+        "\\\"x",
+        "\\'x",
+        "\\\\' or 1=1 --",
+        "a''b",
+        "''",
+        "\"\"",
+        "\\",
+        "$$\\",
+    ] {
+        let v = format!("'{}'", value.replace('\\', r"\\").replace('\'', "''"));
+        let name = value.replace('"', "\"\"");
+        for (expr, want) in [
+            (format!("{v} like {v}"), "true"),
+            (format!("{v} like column1"), "true"),
+            (format!("{v} like {v} || ''"), "true"),
+            (format!("{v} rlike '.*'"), "true"),
+            (format!("{v} not rlike 'zz'"), "true"),
+            (format!("position({v}, {v})"), "1"),
+            (format!("iff(column2 <> 0 and {v} = column1, 1, 0)"), "1"),
+            (format!("regexp_replace({v}, 'zz', '') = {v}"), "true"),
+            (
+                format!("first_value({v}) over (order by \"{name}\") = {v}"),
+                "true",
+            ),
+        ] {
+            let from = format!("(select *, 1 as \"{name}\" from values ({v}, 1))");
+            let sql = format!("select {expr} from {from}");
+            assert_eq!(column(&session, &sql).as_deref(), Ok(want), "{sql}");
+        }
+        let unknown = format!("select \"{name}\"(1)");
+        let default = format!("create table w (a int default \"{name}\"(1))");
+        for sql in [unknown, default] {
+            let error = column(&session, &sql).unwrap_err();
+            assert_eq!(error.code, "002139", "{sql}");
+            assert!(
+                error
+                    .message
+                    .ends_with(&format!(" {}.", value.to_uppercase()))
+            );
+        }
+    }
+}
+
 /// Both readings of a CTE have the same numbers, as on Snowflake (recorded).
 #[test]
 fn a_seeded_random_is_the_same_in_each_reading() {
