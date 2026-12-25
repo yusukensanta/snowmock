@@ -174,7 +174,7 @@ fn binary_length_of(expr: &Expr, schema: &DFSchema) -> Result<Option<Width>> {
 /// The length `expr` counts for as an argument of a binary result: the longest
 /// for a `NULL` literal or anything without one.
 fn binary_length(expr: &Expr, schema: &DFSchema) -> Result<u32> {
-    if is_null(expr) || is_text_as_bytes(expr, schema)? {
+    if is_null(expr) {
         return Ok(UNBOUNDED_BINARY);
     }
     Ok(match Width::of_expr(expr, schema)? {
@@ -183,33 +183,9 @@ fn binary_length(expr: &Expr, schema: &DFSchema) -> Result<u32> {
     })
 }
 
-/// Whether `expr` is the engine's own cast of something else, such as a string,
-/// to bytes (`CAST(u AS BYTEA)`). The cast keeps the argument's length, which
-/// counts characters, so the bytes can be longer than it says.
-fn is_text_as_bytes(expr: &Expr, schema: &DFSchema) -> Result<bool> {
-    let inner = match expr {
-        Expr::Cast(c) => &c.expr,
-        Expr::TryCast(c) => &c.expr,
-        _ => return Ok(false),
-    };
-    Ok(!matches!(
-        inner.get_type(schema)?,
-        DataType::Binary | DataType::LargeBinary | DataType::BinaryView
-    ) || is_text_as_bytes(inner, schema)?)
-}
-
 /// What each of `args` contributes to a conditional-like function's result.
 fn branch_widths(args: &[&Expr], schema: &DFSchema) -> Result<Vec<Width>> {
-    args.iter()
-        .map(|a| {
-            if is_text_as_bytes(a, schema)? {
-                // Such a cast is bytes of any length.
-                Ok(Width::Binary(UNBOUNDED_BINARY))
-            } else {
-                branch_width(a, schema)
-            }
-        })
-        .collect()
+    args.iter().map(|a| branch_width(a, schema)).collect()
 }
 
 /// The length of `expr`'s result, if `expr` is a string function with one.

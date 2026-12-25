@@ -8399,6 +8399,11 @@ mod tests {
             "case when x is null then 'none' else v end = 'P'",
             "nvl2(x, 'some', 'none') = 'some'",
             "x || x = x'5050'",
+            // Bytes on Snowflake, text of the same characters here (#287).
+            "left(x, 1) = x'50'",
+            "x in (reverse(x), x'51')",
+            "lpad(x, length(v) + 1, x'41') between x'4150' and x'4151'",
+            "(x, v) = (x'50', 'P')",
             "concat(x, x'51') = x'5051'",
             "greatest(x, x'41') = x and v || 'x' = 'Px'",
             "x is not null and v like 'P%'",
@@ -8416,21 +8421,27 @@ mod tests {
         let nested = format!("with u as ({union}) select count(*) from u join m on u.x = m.x");
         assert_eq!(run(&svc, &token, &nested).rows, [[one]]);
         // A mix is found wherever it is, also beside a TIMESTAMP_LTZ.
-        for sql in [
-            "with u as (select x || v y from m) select count(*) from u",
-            "select (select count(*) from m b where b.x = m.v) from m",
-            "select count(*) from m where x = 'P' and l > '2020-01-01'",
-            "select 1 from m group by iff(v = 'P', x, 'P')",
-            "select x from m order by nvl(v, x)",
-            "select x'50' = '50'",
-            "select x from m except select v from m",
+        for (sql, code) in [
+            (
+                "with u as (select x || v y from m) select count(*) from u",
+                "001044",
+            ),
+            (
+                "select (select count(*) from m b where b.x = m.v) from m",
+                "001038",
+            ),
+            (
+                "select count(*) from m where x = 'P' and l > '2020-01-01'",
+                "001038",
+            ),
+            ("select 1 from m group by iff(v = 'P', x, 'P')", "001038"),
+            ("select x from m order by nvl(v, x)", "001038"),
+            ("select x'50' = '50'", "001038"),
+            ("select x from m except select v from m", "001790"),
+            ("select lpad(v, length(v), x) from m", "001044"),
         ] {
             let error = svc.execute(&token, sql).map(|out| out.rows).unwrap_err();
-            let code = error.error.code;
-            assert!(
-                ["001038", "001044", "001790", "SNOWMOCK-0001"].contains(&&*code),
-                "{sql}: {code}"
-            );
+            assert_eq!(error.error.code, code, "{sql}: {}", error.error.message);
         }
     }
 
