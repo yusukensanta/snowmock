@@ -10,14 +10,12 @@
 //! catalog swaps the table's list for them. `TRUNCATE` swaps it for an empty one.
 
 use snowmock_catalog::{ColumnStats, PartitionMeta, Table, model::does_not_exist};
-use snowmock_core::stack::{self, on_own_stack, on_stack};
+use snowmock_core::stack::{self, on_own_stack};
 use snowmock_core::{SfError, SfResult, SfType, Value};
 use snowmock_exec::{
     Change, ColumnSpec, Planning, ResultColumn, ScanStats, StatementTime, TableInput, stack_for,
 };
-use snowmock_sql::{
-    BindLiteral, ObjName, SqlQuery, VariableRef, engine_expr, is_large, stack_size,
-};
+use snowmock_sql::{BindLiteral, ObjName, SqlQuery, VariableRef, is_large};
 use snowmock_storage::PartitionInfo;
 
 use crate::catalog_exec::{CatalogExec, Output};
@@ -106,6 +104,8 @@ impl CatalogExec<'_> {
 
     /// Resolves every table a query reads; returns them and the engine SQL.
     fn prepare(&self, query: &SqlQuery, action: &str) -> SfResult<(String, Vec<TableInput>)> {
+        let sequenced = self.with_sequences(query);
+        let query = sequenced.as_ref().unwrap_or(query);
         let mut inputs: Vec<(ObjName, TableInput)> = Vec::new();
         for name in query.tables() {
             let input = match self.metadata_view(&name, action)? {
@@ -404,6 +404,8 @@ impl CatalogExec<'_> {
         let mut positions = insert_positions(&target, columns)?;
         let bound = self.bound_rows(&source)?;
         drop(source);
+        // Here, and not only in `prepare`: a VALUES list is written out again below.
+        let bound = self.with_sequences(&bound).unwrap_or(bound);
         let (mut sql, tables) = self.prepare(&bound, "INSERT")?;
         let semi_structured: Vec<bool> = positions
             .iter()
@@ -430,8 +432,7 @@ impl CatalogExec<'_> {
                 if is_large(d) {
                     self.take_turn();
                 }
-                // Its own stack: the statement can be shorter than the DEFAULT.
-                on_stack(stack_size(d), || engine_expr(d))?.map(|e| (i, e))
+                self.default_expr(&target, d).map(|e| (i, e))
             })
             .collect::<SfResult<_>>()?;
         if !defaults.is_empty() {
