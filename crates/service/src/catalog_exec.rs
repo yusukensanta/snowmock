@@ -51,7 +51,7 @@ impl Output {
         }
     }
 
-    fn show(result: ShowResult) -> Self {
+    pub(crate) fn show(result: ShowResult) -> Self {
         Self {
             columns: result.columns.iter().map(column).collect(),
             rows: result.rows,
@@ -207,6 +207,9 @@ impl CatalogExec<'_> {
             read @ (Compiled::ShowDatabases(_)
             | Compiled::ShowSchemas { .. }
             | Compiled::ShowTables { .. }
+            | Compiled::ShowRelations { .. }
+            | Compiled::ShowColumns { .. }
+            | Compiled::ShowTerse(_)
             | Compiled::ShowParameters { .. }
             | Compiled::ShowObjects { .. }
             | Compiled::DescribeTable(_)
@@ -270,6 +273,9 @@ impl CatalogExec<'_> {
             }
             Compiled::ShowSchemas { scope, filter } => self.show_schemas(scope, &filter),
             Compiled::ShowTables { scope, filter } => self.show_tables(scope, &filter),
+            Compiled::ShowRelations { scope, filter } => self.show_relations(scope, &filter),
+            Compiled::ShowColumns { within, filter } => self.show_columns(within, &filter),
+            Compiled::ShowTerse(shown) => self.show_terse(*shown),
             Compiled::ShowParameters { scope, filter } => self.show_parameters(scope, &filter),
             Compiled::Query(query) => self.run_query(query),
             Compiled::Insert {
@@ -377,7 +383,7 @@ impl CatalogExec<'_> {
 
     /// Where a schema-object SHOW looks: `(database, schema)`, `None` meaning all.
     /// Also checks that a named database or schema exists.
-    fn show_location(
+    pub(crate) fn show_location(
         &self,
         scope: ShowScope,
         action: &str,

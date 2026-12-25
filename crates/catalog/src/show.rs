@@ -432,6 +432,253 @@ pub fn describe_table(store: &dyn MetadataStore, table: &Table) -> SfResult<Show
     })
 }
 
+/// Columns of `SHOW OBJECTS` (recorded 2026-12-25).
+pub const SHOW_OBJECTS: &[ShowColumn] = &[
+    ltz("created_on"),
+    text("name"),
+    text("database_name"),
+    text("schema_name"),
+    text("kind"),
+    text("comment"),
+    text("cluster_by"),
+    number("rows"),
+    number("bytes"),
+    text("owner"),
+    text("retention_time"),
+    text("owner_role_type"),
+    text("is_hybrid"),
+    text("is_dynamic"),
+    text("is_iceberg"),
+    text("is_interactive"),
+];
+
+/// Columns of `SHOW TERSE` for databases, schemas, tables, views and objects
+/// (recorded 2026-12-25).
+pub const SHOW_TERSE: [ShowColumn; 5] = [
+    ltz("created_on"),
+    text("name"),
+    text("kind"),
+    text("database_name"),
+    text("schema_name"),
+];
+
+/// Columns of `SHOW COLUMNS` (recorded 2026-12-25).
+pub const SHOW_COLUMNS: &[ShowColumn] = &[
+    text("table_name"),
+    text("schema_name"),
+    text("column_name"),
+    text("data_type"),
+    text("null?"),
+    text("default"),
+    text("kind"),
+    text("expression"),
+    text("comment"),
+    text("database_name"),
+    text("autoincrement"),
+    text("schema_evolution_record"),
+    text("write_default"),
+];
+
+/// The value of the column `name` in `row`, a row of `from`.
+fn value_of(from: &[ShowColumn], row: &[Value], name: &str) -> Value {
+    from.iter()
+        .position(|c| c.name == name)
+        .and_then(|at| row.get(at).cloned())
+        .unwrap_or(Value::Null)
+}
+
+/// `SHOW OBJECTS`: the rows of `SHOW TABLES` and `SHOW VIEWS` in one list. A
+/// transient table is a `TABLE` here, and a view has 0 rows and bytes
+/// (recorded 2026-12-25).
+///
+/// # Errors
+/// Metadata store failures.
+pub fn show_relations(
+    store: &dyn MetadataStore,
+    database: Option<&str>,
+    schema: Option<&str>,
+    filter: &ShowFilter,
+) -> SfResult<ShowResult> {
+    let unlimited = ShowFilter {
+        limit: None,
+        ..filter.clone()
+    };
+    let tables = show_tables(store, database, schema, &unlimited)?;
+    let views = store.objects("VIEW", database, schema)?;
+    let views = show_views(store, views, database, schema, &unlimited)?;
+    let mut rows: Vec<Vec<Value>> = Vec::new();
+    for (shown, is_view) in [(&tables, false), (&views, true)] {
+        for row in &shown.rows {
+            rows.push(
+                SHOW_OBJECTS
+                    .iter()
+                    .map(|column| match column.name {
+                        "kind" if is_view => Value::text("VIEW"),
+                        "kind"
+                            if value_of(shown.columns, row, "kind") == Value::text("TRANSIENT") =>
+                        {
+                            Value::text("TABLE")
+                        }
+                        "rows" | "bytes" if is_view => Value::Number {
+                            unscaled: 0,
+                            scale: 0,
+                        },
+                        "cluster_by" if is_view => Value::text(""),
+                        "retention_time" if is_view => Value::text(RETENTION),
+                        name if is_view && name.starts_with("is_") => yn(false),
+                        name => value_of(shown.columns, row, name),
+                    })
+                    .collect(),
+            );
+        }
+    }
+    let key = |row: &[Value]| {
+        ["database_name", "schema_name", "name"].map(|name| {
+            match value_of(SHOW_OBJECTS, row, name) {
+                Value::Text(text) => text,
+                _ => String::new(),
+            }
+        })
+    };
+    rows.sort_by_cached_key(|row| key(row));
+    rows.truncate(filter.limit.unwrap_or(usize::MAX));
+    Ok(ShowResult {
+        columns: SHOW_OBJECTS,
+        rows,
+    })
+}
+
+/// `data_type` in `SHOW COLUMNS`: the type as the drivers know it, in JSON.
+fn type_json(ty: SfType, nullable: bool) -> String {
+    let sized = |name: &str, length: u32, bytes: u32, fixed: bool| {
+        format!(
+            r#"{{"type":"{name}","length":{length},"byteLength":{bytes},"nullable":{nullable},"fixed":{fixed}}}"#
+        )
+    };
+    let timed = |name: &str, scale: u8| {
+        format!(r#"{{"type":"{name}","precision":0,"scale":{scale},"nullable":{nullable}}}"#)
+    };
+    let plain = |name: &str| format!(r#"{{"type":"{name}","nullable":{nullable}}}"#);
+    match ty {
+        SfType::Number { precision, scale } => format!(
+            r#"{{"type":"FIXED","precision":{precision},"scale":{scale},"nullable":{nullable}}}"#
+        ),
+        SfType::Float => plain("REAL"),
+        SfType::Varchar { length } => sized(
+            "TEXT",
+            length,
+            length.saturating_mul(4).min(134_217_728),
+            false,
+        ),
+        SfType::Binary { length } => sized("BINARY", length, length, true),
+        SfType::Boolean => plain("BOOLEAN"),
+        SfType::Date => plain("DATE"),
+        SfType::Time { scale } => timed("TIME", scale),
+        SfType::TimestampNtz { scale } => timed("TIMESTAMP_NTZ", scale),
+        SfType::TimestampLtz { scale } => timed("TIMESTAMP_LTZ", scale),
+        SfType::TimestampTz { scale } => timed("TIMESTAMP_TZ", scale),
+        SfType::Variant => plain("VARIANT"),
+        SfType::Object => plain("OBJECT"),
+        SfType::Array => plain("ARRAY"),
+    }
+}
+
+/// A row of `SHOW COLUMNS` for a column of `[database, schema, table]`.
+fn column_row(
+    [database, schema, table]: [&str; 3],
+    (name, ty, nullable): (&str, SfType, bool),
+    (default, autoincrement): (&str, &str),
+    (kind, comment): (&str, &str),
+) -> Vec<Value> {
+    vec![
+        Value::text(table),
+        Value::text(schema),
+        Value::text(name),
+        Value::text(type_json(ty, nullable)),
+        Value::text(if nullable { "true" } else { "NOT_NULL" }),
+        Value::text(default),
+        Value::text(kind),
+        Value::text(""),
+        Value::text(comment),
+        Value::text(database),
+        Value::text(autoincrement),
+        Value::Null,
+        Value::Null,
+    ]
+}
+
+/// `SHOW COLUMNS` for `tables`. The sequence of an identity column or of a
+/// default is in `autoincrement`, any other default in `default` (recorded
+/// 2026-12-25).
+///
+/// # Errors
+/// Metadata store failures.
+pub fn show_columns(
+    store: &dyn MetadataStore,
+    tables: &[Table],
+    filter: &ShowFilter,
+) -> SfResult<ShowResult> {
+    let mut rows = Vec::new();
+    for t in tables {
+        for c in &t.columns {
+            let sequence = c
+                .default
+                .as_deref()
+                .is_some_and(|d| crate::sequence::default_sequence(d).is_some());
+            let default = crate::sequence::shown_default(store, c)?.unwrap_or_default();
+            let (default, autoincrement) = match c.identity {
+                Some(identity) => (String::new(), identity.describe()),
+                None if sequence => (String::new(), default),
+                None => (default, String::new()),
+            };
+            rows.push(column_row(
+                [&t.database, &t.schema, &t.name],
+                (&c.name, c.ty, c.nullable),
+                (&default, &autoincrement),
+                ("COLUMN", c.comment.as_deref().unwrap_or("")),
+            ));
+        }
+    }
+    Ok(kept_columns(rows, filter))
+}
+
+/// `SHOW COLUMNS` for views of the `INFORMATION_SCHEMA` of `database`.
+/// Snowflake has a comment for each column.
+#[must_use]
+pub fn show_own_columns(
+    database: &str,
+    views: &[&information_schema::View],
+    filter: &ShowFilter,
+) -> ShowResult {
+    let rows = views
+        .iter()
+        .flat_map(|view| {
+            view.columns.iter().map(|c| {
+                column_row(
+                    [database, information_schema::SCHEMA, view.name],
+                    (c.name, c.declared, c.declared_nullable),
+                    ("", ""),
+                    ("VIEW_COLUMN", ""),
+                )
+            })
+        })
+        .collect();
+    kept_columns(rows, filter)
+}
+
+/// The rows of `SHOW COLUMNS` that pass `filter`, which is about the columns'
+/// names.
+fn kept_columns(rows: Vec<Vec<Value>>, filter: &ShowFilter) -> ShowResult {
+    let rows = filter.apply(rows, |row| match &row[2] {
+        Value::Text(name) => name,
+        _ => "",
+    });
+    ShowResult {
+        columns: SHOW_COLUMNS,
+        rows,
+    }
+}
+
 /// Columns of `SHOW VIEWS` (recorded 2026-12-25).
 pub const SHOW_VIEWS: &[ShowColumn] = &[
     ltz("created_on"),
@@ -806,6 +1053,14 @@ mod tests {
         assert_matches_golden(
             SHOW_VIEWS,
             include_str!("../../../registry/schemas/show_views.yaml"),
+        );
+        assert_matches_golden(
+            SHOW_OBJECTS,
+            include_str!("../../../registry/schemas/show_objects.yaml"),
+        );
+        assert_matches_golden(
+            SHOW_COLUMNS,
+            include_str!("../../../registry/schemas/show_columns.yaml"),
         );
     }
 

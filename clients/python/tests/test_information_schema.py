@@ -1,5 +1,6 @@
 """INFORMATION_SCHEMA views, read the way tools read them before anything else."""
 
+import json
 from datetime import datetime
 
 import pytest
@@ -49,6 +50,22 @@ def test_tables_lists_tables_and_views_of_every_schema(cur):
         "ROW_COUNT",
     ]
     assert [FIELD_ID_TO_NAME[d.type_code] for d in cur.description] == ["TEXT"] * 5 + ["FIXED"]
+
+
+def test_what_dbt_and_jdbc_ask_first(cur):
+    cur.execute("create or replace transient table noted (id int not null) comment = 'about it'")
+    objects = "show objects like 'NOTED' in schema py_info.shop"
+    row = cur.execute(objects).fetchone()
+    shown = dict(zip([d.name for d in cur.description], row))
+    assert (shown["kind"], shown["comment"], shown["schema_name"]) == ("TABLE", "about it", "SHOP")
+    terse = cur.execute("show terse objects in schema py_info.shop").fetchall()
+    assert [d.name for d in cur.description] == ["created_on", "name", "kind", "database_name", "schema_name"]
+    assert ("BIG_ORDERS", "VIEW") in [(row[1], row[2]) for row in terse]
+    row = cur.execute("show columns in table noted").fetchone()
+    shown = dict(zip([d.name for d in cur.description], row))
+    assert json.loads(shown["data_type"]) == {"type": "FIXED", "precision": 38, "scale": 0, "nullable": False}
+    assert shown["null?"] == "NOT_NULL"
+    cur.execute("drop table noted")
 
 
 def test_another_database_is_read_by_its_name(cur):

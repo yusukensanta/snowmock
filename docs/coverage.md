@@ -621,7 +621,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`SHOW CHANNELS`](https://docs.snowflake.com/en/sql-reference/sql/show-channels) | Not supported |
 | [`SHOW CLASSES`](https://docs.snowflake.com/en/sql-reference/sql/show-classes) | Not supported |
 | [`SHOW CODE BUNDLES`](https://docs.snowflake.com/en/sql-reference/sql/show-code-bundles) | Stored only |
-| [`SHOW COLUMNS`](https://docs.snowflake.com/en/sql-reference/sql/show-columns) | Not supported |
+| [`SHOW COLUMNS`](https://docs.snowflake.com/en/sql-reference/sql/show-columns) | Emulated |
 | [`SHOW COMMITTED TASKS`](https://docs.snowflake.com/en/sql-reference/sql/show-committed-tasks) | Not supported |
 | [`SHOW COMPUTE POOL INSTANCE FAMILIES`](https://docs.snowflake.com/en/sql-reference/sql/show-compute-pool-instance-families) | Not supported |
 | [`SHOW COMPUTE POOLS`](https://docs.snowflake.com/en/sql-reference/sql/show-compute-pools) | Stored only |
@@ -696,7 +696,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`SHOW NOTEBOOK PROJECTS`](https://docs.snowflake.com/en/sql-reference/sql/show-notebook-projects) | Stored only |
 | [`SHOW NOTEBOOKS`](https://docs.snowflake.com/en/sql-reference/sql/show-notebooks) | Stored only |
 | [`SHOW NOTIFICATION INTEGRATIONS`](https://docs.snowflake.com/en/sql-reference/sql/show-notification-integrations) | Stored only |
-| [`SHOW OBJECTS`](https://docs.snowflake.com/en/sql-reference/sql/show-objects) | Not supported |
+| [`SHOW OBJECTS`](https://docs.snowflake.com/en/sql-reference/sql/show-objects) | Emulated |
 | [`SHOW OBJECTS OWNED BY APPLICATION`](https://docs.snowflake.com/en/sql-reference/sql/show-objects-owned-by-application) | Not supported |
 | [`SHOW OFFERS`](https://docs.snowflake.com/en/sql-reference/sql/show-offers) | Not supported |
 | [`SHOW ONLINE FEATURE TABLES`](https://docs.snowflake.com/en/sql-reference/sql/show-online-feature-tables) | Stored only |

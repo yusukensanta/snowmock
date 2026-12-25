@@ -3,9 +3,10 @@
 use snowmock_catalog::{ColumnDef, CreateMode, Identity, TableKind, sequence};
 use snowmock_core::{SfError, SfResult, SfType, Value};
 use sqlparser::ast::{
-    AlterTableOperation, ColumnOption, CommentDef, CreateTable, Expr, IdentityPropertyFormatKind,
-    IdentityPropertyKind, IdentityPropertyOrder, ObjectName, ObjectType, RenameTableNameKind,
-    SchemaName, Statement, TableConstraint, UnaryOperator,
+    AlterTableOperation, ColumnOption, CommentDef, CreateTable, CreateTableOptions, Expr,
+    IdentityPropertyFormatKind, IdentityPropertyKind, IdentityPropertyOrder, ObjectName,
+    ObjectType, RenameTableNameKind, SchemaName, SqlOption, Statement, TableConstraint,
+    UnaryOperator,
 };
 
 use crate::names::{ObjName, canon, obj_name};
@@ -214,6 +215,19 @@ fn identity(kind: &IdentityPropertyKind) -> SfResult<Identity> {
     })
 }
 
+/// `COMMENT = '...'` of a table, which the parser keeps among the options.
+fn table_comment(ct: &CreateTable) -> Option<String> {
+    let options: &[SqlOption] = match &ct.table_options {
+        CreateTableOptions::Plain(options) => options,
+        _ => &[],
+    };
+    let written = options.iter().find_map(|option| match option {
+        SqlOption::Comment(comment) => Some(comment),
+        _ => None,
+    });
+    written.or(ct.comment.as_ref()).map(comment_text)
+}
+
 fn create_table(ct: &CreateTable) -> SfResult<Compiled> {
     if ct.query.is_some() || ct.like.is_some() || ct.clone.is_some() {
         return Err(SfError::not_supported("CREATE TABLE ... AS / LIKE / CLONE"));
@@ -265,7 +279,7 @@ fn create_table(ct: &CreateTable) -> SfResult<Compiled> {
         mode: mode(ct.or_replace, ct.if_not_exists)?,
         kind,
         columns,
-        comment: ct.comment.as_ref().map(comment_text),
+        comment: table_comment(ct),
     })
 }
 

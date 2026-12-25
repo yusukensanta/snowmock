@@ -100,39 +100,48 @@ pub(crate) fn compile(stmt: &Statement) -> Option<SfResult<Compiled>> {
             }))
         })(),
         Statement::ShowDatabases {
+            terse,
             history,
             show_options,
             ..
-        } => no_history(*history).and_then(|()| {
-            if show_options.show_in.is_some() {
-                return Err(SfError::not_supported("SHOW DATABASES IN ..."));
-            }
-            Ok(Compiled::ShowDatabases(filter(show_options)?))
-        }),
-        Statement::ShowSchemas {
-            history,
-            show_options,
-            ..
-        } => no_history(*history).and_then(|()| {
-            Ok(Compiled::ShowSchemas {
-                scope: scope(show_options)?,
-                filter: filter(show_options)?,
+        } => no_history(*history)
+            .and_then(|()| {
+                if show_options.show_in.is_some() {
+                    return Err(SfError::not_supported("SHOW DATABASES IN ..."));
+                }
+                Ok(Compiled::ShowDatabases(filter(show_options)?))
             })
-        }),
+            .map(|shown| if *terse { shown.terse() } else { shown }),
+        Statement::ShowSchemas {
+            terse,
+            history,
+            show_options,
+            ..
+        } => no_history(*history)
+            .and_then(|()| {
+                Ok(Compiled::ShowSchemas {
+                    scope: scope(show_options)?,
+                    filter: filter(show_options)?,
+                })
+            })
+            .map(|shown| if *terse { shown.terse() } else { shown }),
         Statement::ShowTables {
+            terse,
             history,
             external,
             show_options,
             ..
-        } => no_history(*history).and_then(|()| {
-            if *external {
-                return Err(SfError::not_supported("SHOW EXTERNAL TABLES"));
-            }
-            Ok(Compiled::ShowTables {
-                scope: scope(show_options)?,
-                filter: filter(show_options)?,
+        } => no_history(*history)
+            .and_then(|()| {
+                if *external {
+                    return Err(SfError::not_supported("SHOW EXTERNAL TABLES"));
+                }
+                Ok(Compiled::ShowTables {
+                    scope: scope(show_options)?,
+                    filter: filter(show_options)?,
+                })
             })
-        }),
+            .map(|shown| if *terse { shown.terse() } else { shown }),
         Statement::ExplainTable {
             describe_alias: DescribeAlias::Describe | DescribeAlias::Desc,
             table_name,

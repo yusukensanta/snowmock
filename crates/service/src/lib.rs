@@ -12,6 +12,7 @@ mod data_exec;
 mod gate;
 mod info_schema;
 mod sequences;
+mod show_exec;
 mod stage_exec;
 mod txn;
 mod variables;
@@ -274,6 +275,9 @@ impl StatementKind {
             Compiled::ShowDatabases(_)
             | Compiled::ShowSchemas { .. }
             | Compiled::ShowTables { .. }
+            | Compiled::ShowRelations { .. }
+            | Compiled::ShowColumns { .. }
+            | Compiled::ShowTerse(_)
             | Compiled::ShowParameters { .. }
             | Compiled::ShowVariables(_)
             | Compiled::ShowObjects { .. } => Self::Show,

@@ -212,6 +212,16 @@ pub enum ShowScope {
     Schema(ObjName),
 }
 
+/// Where `SHOW COLUMNS` looks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ShowColumnsIn {
+    /// Every table of an account, a database or a schema. Without an `IN`
+    /// clause it is the current schema's, else the current database's.
+    Scope(ShowScope),
+    /// `IN [TABLE | VIEW] [[db.]s.]t`
+    Relation(ObjName),
+}
+
 /// Where `SHOW PARAMETERS` looks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ParamScope {
@@ -304,6 +314,23 @@ pub enum Compiled {
         /// LIKE / STARTS WITH / LIMIT.
         filter: ShowFilter,
     },
+    /// `SHOW OBJECTS`: tables and views.
+    ShowRelations {
+        /// Where to look.
+        scope: ShowScope,
+        /// LIKE / STARTS WITH / LIMIT.
+        filter: ShowFilter,
+    },
+    /// `SHOW COLUMNS`
+    ShowColumns {
+        /// Where to look.
+        within: ShowColumnsIn,
+        /// LIKE / STARTS WITH / LIMIT, over the columns' names.
+        filter: ShowFilter,
+    },
+    /// `SHOW TERSE ...` for databases, schemas, tables, views and objects:
+    /// five columns of what the statement without `TERSE` shows.
+    ShowTerse(Box<Compiled>),
     /// `DESCRIBE TABLE name`
     DescribeTable(ObjName),
     /// `CREATE <type> ...` for a generic object type.
@@ -469,6 +496,11 @@ pub fn bind_count(sql: &str) -> usize {
 }
 
 impl Compiled {
+    /// This `SHOW` statement as `SHOW TERSE`.
+    pub(crate) fn terse(self) -> Self {
+        Self::ShowTerse(Box::new(self))
+    }
+
     /// Whether array binding works for this statement: only `INSERT ... VALUES`
     /// with exactly one row, which each array element repeats.
     #[must_use]

@@ -101,6 +101,7 @@ How far each Snowflake command and function is supported is tracked in `registry
 - There is no RBAC: owners are the current role, system roles aren't listed, and `USE ROLE` / `USE WAREHOUSE` accept any name.
 - Temporary tables are stored like permanent ones: they aren't session-scoped and aren't dropped at logout.
 - Object types without their own model are stored as written, without validating their properties. `SHOW` for them returns generic columns, and their runtime actions do nothing: tasks don't run, alerts don't fire, stages hold no files.
+- `SHOW COLUMNS` leaves out the columns of views, and fails for a view by name (`SNOWMOCK-0001`). `CLUSTER BY` and `DATA_RETENTION_TIME_IN_DAYS` in `CREATE TABLE` have no effect ([catalog](internals/catalog.md)).
 - Columns for features snowmock doesn't model have fixed values. A few match a recording (`SHOW SCHEMAS` `is_nested`, `DESCRIBE TABLE` `write default`); the rest are snowmock's choice. `SHOW TABLES` `bytes` is the size of snowmock's Parquet files.
 - Dropped objects are kept forever; there is no retention period.
 - Sequences hand out contiguous values (1, 2, 3, …). Snowflake promises only distinct values and skips some, so a test that relies on the exact ids can pass here and fail there. `TABLE(GETNEXTVAL(seq))` is not supported, a sequence in the condition of a `MERGE`'s `WHEN … AND` is refused, and a default reads a sequence that was replaced, where Snowflake fails ([sequences](internals/sequences.md)). `AUTOINCREMENT` / `IDENTITY` columns have the same contiguous values.

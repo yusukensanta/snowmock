@@ -31,7 +31,7 @@ use sqlparser::tokenizer::{Location, Span, Token, Tokenizer};
 
 use crate::names::ObjName;
 use crate::types::sf_type;
-use crate::{Compiled, ParamScope, ShowScope};
+use crate::{Compiled, ParamScope, ShowColumnsIn as ColumnsOf, ShowScope};
 use crate::{session, variable};
 
 /// Words that may sit between `CREATE [OR REPLACE]` and the object type.
@@ -908,8 +908,96 @@ fn title_case(name: &str) -> String {
         .join(" ")
 }
 
+/// What follows `IN`: `ACCOUNT`, `DATABASE [<db>]`, `SCHEMA [<s>]` or `<s>`.
+fn show_scope(c: &mut Cursor<'_>) -> SfResult<ShowScope> {
+    let named = |c: &Cursor<'_>| {
+        matches!(c.peek(), Some(Token::Word(_)))
+            && !c.word_at(0).is_some_and(|w| w == "STARTS" || w == "LIMIT")
+    };
+    Ok(if c.eat(&["ACCOUNT"]) {
+        ShowScope::Account
+    } else if c.eat(&["DATABASE"]) {
+        if named(c) {
+            ShowScope::Database(name(c, 1)?)
+        } else {
+            ShowScope::CurrentDatabase
+        }
+    } else if c.eat(&["SCHEMA"]) {
+        if named(c) {
+            ShowScope::Schema(name(c, 2)?)
+        } else {
+            ShowScope::CurrentSchema
+        }
+    } else {
+        ShowScope::Schema(name(c, 2)?)
+    })
+}
+
+/// `[STARTS WITH '<p>'] [LIMIT <n>]`.
+fn starts_and_limit(c: &mut Cursor<'_>, filter: &mut ShowFilter) -> SfResult<()> {
+    if c.eat(&["STARTS", "WITH"]) {
+        filter.starts_with = Some(string_lit(c)?);
+    }
+    if c.eat(&["LIMIT"]) {
+        match c.next() {
+            Some(Token::Number(n, _)) => {
+                filter.limit = Some(n.parse().map_err(|_| syntax("invalid LIMIT"))?);
+            }
+            _ => return Err(syntax("expected a number after LIMIT")),
+        }
+    }
+    Ok(())
+}
+
+/// `SHOW OBJECTS`, after the keyword: tables and views.
+fn show_relations(c: &mut Cursor<'_>) -> SfResult<Compiled> {
+    let mut filter = ShowFilter::default();
+    let mut scope = ShowScope::Default;
+    if c.eat(&["LIKE"]) {
+        filter.like = Some(string_lit(c)?);
+    }
+    if c.eat(&["IN"]) {
+        scope = show_scope(c)?;
+    }
+    starts_and_limit(c, &mut filter)?;
+    end(c)?;
+    Ok(Compiled::ShowRelations { scope, filter })
+}
+
+/// `SHOW COLUMNS [LIKE '<p>'] [IN { ACCOUNT | DATABASE [<db>] | SCHEMA [<s>] |
+/// [TABLE | VIEW] <name> }]`, after the keyword. A name alone is a table's.
+fn show_columns(c: &mut Cursor<'_>) -> SfResult<Compiled> {
+    let mut filter = ShowFilter::default();
+    let mut within = ColumnsOf::Scope(ShowScope::Default);
+    if c.eat(&["LIKE"]) {
+        filter.like = Some(string_lit(c)?);
+    }
+    if c.eat(&["IN"]) {
+        let scoped = matches!(
+            c.word_at(0).as_deref(),
+            Some("ACCOUNT" | "DATABASE" | "SCHEMA")
+        );
+        within = if scoped {
+            ColumnsOf::Scope(show_scope(c)?)
+        } else {
+            let _ = c.eat(&["TABLE"]) || c.eat(&["VIEW"]);
+            ColumnsOf::Relation(name(c, 3)?)
+        };
+    }
+    starts_and_limit(c, &mut filter)?;
+    end(c)?;
+    Ok(Compiled::ShowColumns { within, filter })
+}
+
 fn show(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
-    let _terse = c.eat(&["TERSE"]);
+    let terse = c.eat(&["TERSE"]);
+    if c.eat(&["COLUMNS"]) {
+        // TERSE changes nothing here (recorded 2026-12-25).
+        return Some(show_columns(c));
+    }
+    if c.eat(&["OBJECTS"]) {
+        return Some(show_relations(c).map(|shown| if terse { shown.terse() } else { shown }));
+    }
     if let Some(session) = show_session(c) {
         return Some(session);
     }
@@ -946,27 +1034,7 @@ fn show(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
             ));
         }
         if c.eat(&["IN"]) {
-            scope = if c.eat(&["ACCOUNT"]) {
-                ShowScope::Account
-            } else if c.eat(&["DATABASE"]) {
-                if matches!(c.peek(), Some(Token::Word(_)))
-                    && !c.word_at(0).is_some_and(|w| w == "STARTS" || w == "LIMIT")
-                {
-                    ShowScope::Database(name(c, 1)?)
-                } else {
-                    ShowScope::CurrentDatabase
-                }
-            } else if c.eat(&["SCHEMA"]) {
-                if matches!(c.peek(), Some(Token::Word(_)))
-                    && !c.word_at(0).is_some_and(|w| w == "STARTS" || w == "LIMIT")
-                {
-                    ShowScope::Schema(name(c, 2)?)
-                } else {
-                    ShowScope::CurrentSchema
-                }
-            } else {
-                ShowScope::Schema(name(c, 2)?)
-            };
+            scope = show_scope(c)?;
         }
         if !ty.show_filters {
             if c.eat(&["STARTS", "WITH"]) {
@@ -997,19 +1065,15 @@ fn show(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
                 ));
             }
         }
-        if c.eat(&["STARTS", "WITH"]) {
-            filter.starts_with = Some(string_lit(c)?);
-        }
-        if c.eat(&["LIMIT"]) {
-            match c.next() {
-                Some(Token::Number(n, _)) => {
-                    filter.limit = Some(n.parse().map_err(|_| syntax("invalid LIMIT"))?);
-                }
-                _ => return Err(syntax("expected a number after LIMIT")),
-            }
-        }
+        starts_and_limit(c, &mut filter)?;
         end(c)?;
-        Ok(Compiled::ShowObjects { ty, scope, filter })
+        let shown = Compiled::ShowObjects { ty, scope, filter };
+        // The types without a TERSE form of their own here are shown in full.
+        Ok(if terse && ty.name == "VIEW" {
+            shown.terse()
+        } else {
+            shown
+        })
     })())
 }
 
