@@ -616,6 +616,17 @@ pub fn is_json(text: &str) -> bool {
     json::parse(text, Duplicates::Reject).is_ok()
 }
 
+/// Whether a column gets NULL for `text`, read as JSON: for no value in it,
+/// and in an ARRAY or OBJECT column (`nested`) for the JSON `null` too.
+#[must_use]
+pub fn is_json_null(text: &str, nested: bool) -> bool {
+    match json::parse(text, Duplicates::Reject) {
+        Ok(None | Some(Json::Undefined)) => true,
+        Ok(Some(Json::Null)) => nested,
+        _ => false,
+    }
+}
+
 /// Splits the text of a JSON file into records: the values in it, one after
 /// another.
 ///

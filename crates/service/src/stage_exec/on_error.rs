@@ -478,15 +478,15 @@ impl CatalogExec<'_> {
                 let message = format!("Error parsing JSON: {value}");
                 Some((row, SfError::new("100069", "22P02", message)))
             }));
-            // Blank text, as JSON has it, is no value.
-            let blank = |text: &&Option<String>| {
-                text.as_ref()
-                    .is_some_and(|text| text.trim_matches([' ', '\t', '\n', '\r']).is_empty())
-            };
             if !target.nullable {
+                // Blank text, for one, is no value.
+                let nested = target.ty != SfType::Variant;
                 let texts = values.iter().enumerate();
-                let blanks = texts.filter(|(_, text)| blank(text));
-                found.extend(blanks.map(|(row, _)| (row, null_error())));
+                let nulls = texts.filter(|(_, text)| {
+                    let text = text.as_deref();
+                    text.is_some_and(|text| load::is_json_null(text, nested))
+                });
+                found.extend(nulls.map(|(row, _)| (row, null_error())));
             }
         }
         for (row, error) in found {
@@ -1116,6 +1116,14 @@ mod tests {
         f.run("create or replace table j (a int, v variant not null)");
         f.put("PUT file:///x @s/j", "x.csv", "1,{\"k\":1}\n2, \n3,\n");
         let rows = f.texts("COPY INTO j FROM @s/j ON_ERROR = CONTINUE");
+        assert_eq!(rows[0][1..6], ["PARTIALLY_LOADED", "3", "1", "3", "2"]);
+        f.run("create or replace table j (a int, v array not null)");
+        f.put(
+            "PUT file:///x @s/a",
+            "x.csv",
+            "1,null\n2,undefined\n3,[1]\n",
+        );
+        let rows = f.texts("COPY INTO j FROM @s/a ON_ERROR = CONTINUE");
         assert_eq!(rows[0][1..6], ["PARTIALLY_LOADED", "3", "1", "3", "2"]);
         // The delimiter of the file format.
         f.run("create or replace table r (a int, b varchar)");
