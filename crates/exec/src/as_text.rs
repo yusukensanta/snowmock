@@ -7,9 +7,10 @@
 //! - A `TIMESTAMP_NTZ` is `2026-01-01 10:00:00.123`: always three fraction
 //!   digits, the others cut off and not rounded.
 //! - A `TIME` is `10:11:12`, without its fraction.
-//! - A `FLOAT` is written as C's `%.15g` writes it: 15 significant digits
-//!   without the zeros at the end, and an exponent of at least two digits below
-//!   `1e-04` and from `1e+15`.
+//! - A `FLOAT` is written as C's `%g` writes it, without the zeros at the end,
+//!   and with an exponent of at least two digits below `1e-04` and from `1e+15`.
+//!   It has 10 significant digits below 10, one more for each power of ten above
+//!   that, and never more than 15 ([`float_digits`]).
 //!
 //! These are the texts that a driver's session and a task get. A session of
 //! Snowflake's SQL API writes a `FLOAT` with 17 digits.
@@ -48,8 +49,15 @@ use crate::ltz::{input_schema, map_named};
 
 const DAY: i128 = 86_400_000_000_000;
 
-/// How many significant digits a `FLOAT` has as text.
-const FLOAT_DIGITS: usize = 15;
+/// How many significant digits `value` has as text: `0.3333333333`,
+/// `33.333333333`, `333333.333333333`. The rule fits all of some 190 values
+/// that tasks wrote on Snowflake on 2026-12-25.
+fn float_digits(value: f64) -> usize {
+    let text = format!("{value:e}");
+    let exponent = text.split_once('e').and_then(|(_, e)| e.parse().ok());
+    // Below 1 the exponent is negative.
+    (10 + exponent.unwrap_or(0_usize)).min(15)
+}
 
 /// Whether the engine writes a value of this type as other text than Snowflake.
 fn differs(ty: &DataType) -> bool {
@@ -110,13 +118,13 @@ pub(crate) fn timestamp(nanos: i128) -> String {
     format!("{year:04}-{month:02}-{day:02} {}.{millis:03}", time(in_day))
 }
 
-/// `value` as C's `%g` writes it with [`FLOAT_DIGITS`].
+/// `value` as C's `%g` writes it with [`float_digits`].
 pub(crate) fn float(value: f64) -> String {
     if !value.is_finite() {
         // `NaN`, `inf` and `-inf`.
         return value.to_string();
     }
-    let digits = FLOAT_DIGITS - 1;
+    let digits = float_digits(value) - 1;
     let scientific = format!("{value:.digits$e}");
     let Some((mantissa, exponent)) = scientific.split_once('e') else {
         return scientific;
@@ -287,7 +295,7 @@ mod tests {
     use crate::Engine;
 
     #[test]
-    fn floats_are_written_with_15_digits() {
+    fn floats_are_written_with_10_to_15_digits() {
         // Recorded on Snowflake 10.44 on 2026-12-25 in a task (#394).
         for (value, text) in [
             (0.0, "0"),
@@ -311,6 +319,21 @@ mod tests {
             (1e20, "1e+20"),
             (1e100, "1e+100"),
             (f64::MAX, "1.79769313486232e+308"),
+            (1.0 / 3.0, "0.3333333333"),
+            (-2.0 / 3.0, "-0.6666666667"),
+            (10.0 / 3.0, "3.333333333"),
+            (100.0 / 7.0, "14.285714286"),
+            (1000.0 / 7.0, "142.857142857"),
+            (10_000.0 / 7.0, "1428.571428571"),
+            (100_000.0 / 7.0, "14285.714285714"),
+            (1_000_000.0 / 7.0, "142857.142857143"),
+            (10_000_000.0 / 7.0, "1428571.42857143"),
+            (123_456_789.123_456_79, "123456789.123457"),
+            (1.0 / 3e4, "3.333333333e-05"),
+            (1.0 / 3e3, "0.0003333333333"),
+            (0.500_000_000_1, "0.5000000001"),
+            (0.999_999_999_99, "1"),
+            (std::f64::consts::PI, "3.141592654"),
             (0.0001, "0.0001"),
             (0.000_099_999_999_999_999_99, "0.0001"),
             (0.00001, "1e-05"),
