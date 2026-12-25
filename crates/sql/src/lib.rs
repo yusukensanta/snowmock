@@ -21,6 +21,7 @@ mod ctes;
 mod ddl;
 mod dml;
 mod generic;
+mod identifier_fn;
 mod ignored;
 mod limits;
 pub mod names;
@@ -46,6 +47,7 @@ use snowmock_core::{SfError, SfResult, SfType, Value};
 use sqlparser::ast::Statement;
 
 pub use generic::ObjectAlter;
+pub use identifier_fn::{Named, resolve_identifiers};
 pub use limits::{is_large, stack_size};
 pub use names::ObjName;
 pub use placeholder::Placeholder;
@@ -54,6 +56,7 @@ pub use query::{
     column_name, engine_expr,
 };
 pub use session::{SessionChange, SessionValue};
+pub use types::sf_type as type_of;
 pub use unnamed::{is_hidden_alias, without_hidden};
 pub use variable::count_mismatch as variable_count_mismatch;
 

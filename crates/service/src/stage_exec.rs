@@ -16,10 +16,11 @@ use snowmock_catalog::{CatalogObject, LoadedFile, Table};
 use snowmock_core::{SfError, SfResult, SfType, Timestamp, Value, civil};
 use snowmock_exec::load::{self, Compression, CsvFormat};
 use snowmock_sql::stage::{
-    CopyInto, Get, List, OptionValue, Options, Put, Remove, StageLocation, StageRef,
+    CopyInto, CopyItem, Get, List, OptionValue, Options, Put, Remove, StageLocation, StageRef,
     format_options, list_items, object_name,
 };
 use snowmock_sql::{Compiled, ObjName};
+use snowmock_storage::stage::read_parquet;
 use snowmock_storage::stage::{StageStore, StagedFile};
 
 use crate::catalog_exec::{CatalogExec, Output};
@@ -234,6 +235,232 @@ fn character(key: &str, value: &OptionValue) -> SfResult<Option<char>> {
     }
 }
 
+/// How the files of a `COPY` are read.
+enum FileFormat {
+    Csv(CsvFormat),
+    Parquet {
+        /// `BINARY_AS_TEXT`: bytes without a string type are text.
+        binary_as_text: bool,
+    },
+}
+
+/// The format that file format options describe: by their `TYPE`, CSV when
+/// there is none.
+fn file_format(options: &Options) -> SfResult<FileFormat> {
+    let ty = options
+        .iter()
+        .find(|(key, _)| key == "TYPE")
+        .map(|(key, value)| word(key, value))
+        .transpose()?;
+    match ty.as_deref() {
+        None | Some("CSV") => csv_format(options).map(FileFormat::Csv),
+        Some("PARQUET") => parquet_format(options),
+        Some(other) => Err(SfError::not_supported(format!(
+            "COPY from files of TYPE = {other}"
+        ))),
+    }
+}
+
+/// The options of a Parquet file format. A Parquet file says itself how it
+/// is compressed, so `COMPRESSION` changes nothing.
+fn parquet_format(options: &Options) -> SfResult<FileFormat> {
+    let mut binary_as_text = true;
+    for (key, value) in options {
+        let key = key.as_str();
+        match key {
+            "TYPE" => {}
+            // Only how the file is read, not what comes out.
+            "USE_VECTORIZED_SCANNER" => {
+                boolean(key, value)?;
+            }
+            "COMPRESSION" => only(key, value, &["AUTO", "SNAPPY", "NONE"])?,
+            "BINARY_AS_TEXT" => binary_as_text = boolean(key, value)?,
+            "USE_LOGICAL_TYPE" => only(key, value, &["TRUE"])?,
+            "TRIM_SPACE" | "REPLACE_INVALID_CHARACTERS" => only(key, value, &["FALSE"])?,
+            other => {
+                return Err(SfError::not_supported(format!(
+                    "the Parquet file format option {other}"
+                )));
+            }
+        }
+    }
+    Ok(FileFormat::Parquet { binary_as_text })
+}
+
+/// Where the value of a target column comes from in a record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Source {
+    /// The field at this index of a CSV record.
+    Field(usize),
+    /// The element of this name of a Parquet record.
+    Element(String),
+}
+
+/// How the records of a file become rows of the target columns.
+enum Plan {
+    /// A CSV record's fields are the columns, in order.
+    Positional,
+    /// A transformation: one source for each column.
+    Items(Vec<Source>),
+    /// `MATCH_BY_COLUMN_NAME`: a column takes the element of its name.
+    ByName { case_sensitive: bool },
+}
+
+/// The plan for a `COPY`: from its transformation, or its
+/// `MATCH_BY_COLUMN_NAME`, or neither. `columns` are the target columns.
+fn plan(
+    copy: &CopyInto,
+    options: &CopyOptions<'_>,
+    format: &FileFormat,
+    columns: &[(&str, SfType)],
+) -> SfResult<Plan> {
+    let parquet = matches!(format, FileFormat::Parquet { .. });
+    let Some(items) = &copy.select else {
+        return match (options.match_by, parquet) {
+            (None, false) => Ok(Plan::Positional),
+            (Some(case_sensitive), true) => Ok(Plan::ByName { case_sensitive }),
+            (Some(_), false) => Err(SfError::not_supported(
+                "MATCH_BY_COLUMN_NAME for CSV files (it needs PARSE_HEADER)",
+            )),
+            (None, true) => Err(SfError::not_supported(
+                "COPY of Parquet files into a VARIANT column; \
+                 use MATCH_BY_COLUMN_NAME or select the columns ($1:name)",
+            )),
+        };
+    };
+    if options.match_by.is_some() {
+        return Err(SfError::not_supported(
+            "MATCH_BY_COLUMN_NAME together with a transformation",
+        ));
+    }
+    if items.len() != columns.len() {
+        return Err(SfError::new(
+            "002020",
+            "21S01",
+            format!(
+                "SQL compilation error:\nInsert value list does not match column list expecting {} but got {}",
+                columns.len(),
+                items.len()
+            ),
+        ));
+    }
+    items
+        .iter()
+        .zip(columns)
+        .map(|(item, (name, ty))| source(item, name, *ty, parquet))
+        .collect::<SfResult<_>>()
+        .map(Plan::Items)
+}
+
+/// The source that one item of a transformation names, for a column of type `ty`.
+fn source(item: &CopyItem, column: &str, ty: SfType, parquet: bool) -> SfResult<Source> {
+    // The value is converted when it is inserted into the column, so a cast
+    // to the column's own type changes nothing. Any other cast would.
+    if let Some(cast) = &item.cast
+        && snowmock_sql::type_of(cast)? != ty
+    {
+        return Err(SfError::not_supported(format!(
+            "a cast to {cast} in a COPY transformation for the column {column} of type {ty}"
+        )));
+    }
+    match (&item.element, parquet) {
+        (None, false) => Ok(Source::Field(item.field - 1)),
+        (Some(element), true) if item.field == 1 => Ok(Source::Element(element.clone())),
+        (Some(_), false) => Err(SfError::not_supported(
+            "an element of a field ($1:name) of a CSV file",
+        )),
+        (_, true) => Err(SfError::not_supported(
+            "a whole Parquet record ($1) as a value; select its columns ($1:name)",
+        )),
+    }
+}
+
+/// Adds the rows of one CSV file to `cells`, the values of each target
+/// column, and returns how many there were.
+fn csv_rows(
+    file: &str,
+    bytes: Vec<u8>,
+    format: &CsvFormat,
+    plan: &Plan,
+    cells: &mut [Vec<Option<String>>],
+) -> SfResult<u64> {
+    let content = load::text(file, bytes, format.compression)?;
+    let records = load::csv(file, &content, format)?;
+    let count = u64::try_from(records.len()).unwrap_or(u64::MAX);
+    for record in records {
+        if let Plan::Items(sources) = plan {
+            // A field the record doesn't have is NULL.
+            for (column, source) in cells.iter_mut().zip(sources) {
+                let Source::Field(index) = source else {
+                    return Err(SfError::internal("element of a CSV record"));
+                };
+                column.push(record.fields.get(*index).cloned().flatten());
+            }
+            continue;
+        }
+        if format.error_on_column_count_mismatch && record.fields.len() != cells.len() {
+            return Err(column_count_mismatch(file, &record, cells.len()));
+        }
+        // Without the check, fields that are missing are NULL and fields
+        // beyond the columns are not loaded.
+        let mut fields = record.fields.into_iter();
+        for column in cells.iter_mut() {
+            column.push(fields.next().flatten());
+        }
+    }
+    Ok(count)
+}
+
+/// Adds the rows of one Parquet file to `cells`, the values of each target
+/// column (`names`), and returns how many there were.
+fn parquet_rows(
+    file: &str,
+    bytes: Vec<u8>,
+    binary_as_text: bool,
+    plan: &Plan,
+    names: &[&str],
+    cells: &mut [Vec<Option<String>>],
+) -> SfResult<u64> {
+    let batches = read_parquet(bytes).ok_or_else(|| {
+        SfError::not_supported(format!(
+            "COPY from a file that can't be read as Parquet ('{file}')"
+        ))
+    })?;
+    let columns = load::parquet(file, &batches, binary_as_text)?;
+    // The one file column that `matches`; two would make the choice a guess.
+    let one = |matches: &dyn Fn(&str) -> bool| -> SfResult<Option<usize>> {
+        let mut found = columns.names.iter().enumerate().filter(|(_, n)| matches(n));
+        match (found.next(), found.next()) {
+            (first, None) => Ok(first.map(|(at, _)| at)),
+            (Some((_, a)), Some((_, b))) => Err(SfError::not_supported(format!(
+                "COPY from a Parquet file with the columns '{a}' and '{b}', which name the same target ('{file}')"
+            ))),
+            (None, Some(_)) => Err(SfError::internal("column search")),
+        }
+    };
+    for (index, column) in cells.iter_mut().enumerate() {
+        let found = match plan {
+            Plan::Items(sources) => match &sources[index] {
+                Source::Element(element) => one(&|n| n == element)?,
+                Source::Field(_) => return Err(SfError::internal("field of a Parquet record")),
+            },
+            Plan::ByName {
+                case_sensitive: true,
+            } => one(&|n| n == names[index])?,
+            Plan::ByName {
+                case_sensitive: false,
+            } => one(&|n| n.eq_ignore_ascii_case(names[index]))?,
+            Plan::Positional => return Err(SfError::internal("Parquet without a plan")),
+        };
+        match found {
+            // A column the file doesn't have is NULL in every row.
+            None => column.extend(std::iter::repeat_n(None, columns.rows)),
+            Some(at) => column.extend(columns.values[at].iter().cloned()),
+        }
+    }
+    Ok(u64::try_from(columns.rows).unwrap_or(u64::MAX))
+}
+
 /// The CSV format that file format options describe. What snowmock can't do
 /// as Snowflake does is refused, option by option.
 fn csv_format(options: &Options) -> SfResult<CsvFormat> {
@@ -293,7 +520,9 @@ fn csv_format(options: &Options) -> SfResult<CsvFormat> {
                         list_items(w)?
                     }
                     OptionValue::Word(w) | OptionValue::Text(w) => vec![w.clone()],
-                    OptionValue::Options(_) => return Err(invalid(key, "options")),
+                    OptionValue::Options(_) | OptionValue::Bind(_) => {
+                        return Err(invalid(key, "options"));
+                    }
                 };
             }
             "EMPTY_FIELD_AS_NULL" => format.empty_field_as_null = boolean(key, value)?,
@@ -381,6 +610,9 @@ struct CopyOptions<'a> {
     format: Option<&'a OptionValue>,
     force: bool,
     purge: bool,
+    /// `MATCH_BY_COLUMN_NAME`: whether the case of the names counts; `None`
+    /// when columns are not matched by name.
+    match_by: Option<bool>,
 }
 
 impl<'a> CopyOptions<'a> {
@@ -393,6 +625,7 @@ impl<'a> CopyOptions<'a> {
             format: None,
             force: false,
             purge: false,
+            match_by: None,
         };
         for (key, value) in options {
             let key = key.as_str();
@@ -406,6 +639,14 @@ impl<'a> CopyOptions<'a> {
                 "FORCE" => read.force = boolean(key, value)?,
                 "PURGE" => read.purge = boolean(key, value)?,
                 "ON_ERROR" => only(key, value, &["ABORT_STATEMENT"])?,
+                "MATCH_BY_COLUMN_NAME" => {
+                    read.match_by = match word(key, value)?.as_str() {
+                        "NONE" => None,
+                        "CASE_SENSITIVE" => Some(true),
+                        "CASE_INSENSITIVE" => Some(false),
+                        other => return Err(invalid(key, other)),
+                    };
+                }
                 other => return Err(SfError::not_supported(format!("the COPY option {other}"))),
             }
         }
@@ -803,12 +1044,26 @@ impl CatalogExec<'_> {
                 "COPY from a stage that has COPY_OPTIONS",
             ));
         }
-        let format = csv_format(&self.format_of(options.format, &stage)?)?;
+        let format = file_format(&self.format_of(options.format, &stage)?)?;
         let columns: Vec<&str> = if copy.columns.is_empty() {
             table.columns.iter().map(|c| c.name.as_str()).collect()
         } else {
             copy.columns.iter().map(String::as_str).collect()
         };
+        let typed = columns
+            .iter()
+            .map(|name| {
+                let column = table.columns.iter().find(|c| c.name == *name);
+                column.map(|c| (*name, c.ty)).ok_or_else(|| {
+                    SfError::new(
+                        "000904",
+                        "42000",
+                        format!("SQL compilation error: error line 0 at position 0\ninvalid identifier '{name}'"),
+                    )
+                })
+            })
+            .collect::<SfResult<Vec<_>>>()?;
+        let plan = plan(copy, &options, &format, &typed)?;
         let selected = self.copy_files(copy, &options, &stage, (&d, &s, &t), stages)?;
         if selected.is_empty() {
             return Ok(Output::status("Copy executed with 0 files processed."));
@@ -820,20 +1075,17 @@ impl CatalogExec<'_> {
         let mut counts = Vec::with_capacity(selected.len());
         for file in &selected {
             let bytes = stages.read(&file.file.key)?;
-            let content = load::text(&file.shown, bytes, format.compression)?;
-            let records = load::csv(&file.shown, &content, &format)?;
-            counts.push(u64::try_from(records.len()).unwrap_or(u64::MAX));
-            for record in records {
-                if format.error_on_column_count_mismatch && record.fields.len() != columns.len() {
-                    return Err(column_count_mismatch(&file.shown, &record, columns.len()));
-                }
-                // Without the check, fields that are missing are NULL and
-                // fields beyond the columns are not loaded.
-                let mut fields = record.fields.into_iter();
-                for column in &mut cells {
-                    column.push(fields.next().flatten());
-                }
-            }
+            counts.push(match &format {
+                FileFormat::Csv(csv) => csv_rows(&file.shown, bytes, csv, &plan, &mut cells)?,
+                FileFormat::Parquet { binary_as_text } => parquet_rows(
+                    &file.shown,
+                    bytes,
+                    *binary_as_text,
+                    &plan,
+                    &columns,
+                    &mut cells,
+                )?,
+            });
         }
 
         if counts.iter().any(|rows| *rows > 0) {
@@ -914,6 +1166,68 @@ impl CatalogExec<'_> {
     }
 }
 
+/// The statement with its `IDENTIFIER(...)` calls replaced by the names, and
+/// the binds that are left, numbered anew; `None` when it has no such call.
+pub(crate) fn named(
+    sql: &str,
+    binds: &BTreeMap<usize, Bind>,
+) -> SfResult<Option<(String, BTreeMap<usize, Bind>)>> {
+    // Cheap for the statements that have none, which are nearly all.
+    if !sql
+        .as_bytes()
+        .windows(10)
+        .any(|w| w.eq_ignore_ascii_case(b"IDENTIFIER"))
+    {
+        return Ok(None);
+    }
+    let text = |position: usize| match binds.get(&position) {
+        Some(bind) if bind.array.is_none() && bind.bind_type == "TEXT" => Ok(bind.value.clone()),
+        Some(_) => Err(SfError::not_supported(
+            "IDENTIFIER(?) with a bind that is not one string",
+        )),
+        None => Ok(None),
+    };
+    let Some(named) = snowmock_sql::resolve_identifiers(sql, &text)? else {
+        return Ok(None);
+    };
+    let left = binds
+        .iter()
+        .filter(|(position, _)| !named.binds.contains(position))
+        .enumerate()
+        .map(|(index, (_, bind))| (index + 1, bind.clone()))
+        .collect();
+    Ok(Some((named.sql, left)))
+}
+
+/// `options` with each `?` replaced by the string its bind holds.
+fn bound(options: Options, binds: &BTreeMap<usize, Bind>) -> SfResult<Options> {
+    options
+        .into_iter()
+        .map(|(key, value)| {
+            let value = match value {
+                OptionValue::Bind(position) => match binds.get(&position) {
+                    Some(Bind {
+                        value: Some(text),
+                        array: None,
+                        ..
+                    }) => OptionValue::Text(text.clone()),
+                    Some(_) => return Err(invalid(&key, "a bind that is not one value")),
+                    None => {
+                        return Err(SfError::new(
+                            "002049",
+                            "42601",
+                            "SQL compilation error:\nBind variable ? not set.",
+                        ));
+                    }
+                },
+                OptionValue::Options(inner) => OptionValue::Options(bound(inner, binds)?),
+                other => other,
+            };
+            Ok((key, value))
+        })
+        .collect()
+}
+
 /// The result of a statement that has no rows and no columns of its own.
 fn nothing() -> Output {
     Output {
@@ -945,7 +1259,10 @@ pub(crate) fn run(
             rows: Vec::new(),
             ..exec.list(&list, user, stages)?
         },
-        (Compiled::CopyInto(copy), Mode::Execute) => exec.copy(&copy, user, stages)?,
+        (Compiled::CopyInto(mut copy), Mode::Execute) => {
+            copy.options = bound(std::mem::take(&mut copy.options), exec.binds)?;
+            exec.copy(&copy, user, stages)?
+        }
         // Describing a COPY must not load anything, and its columns depend
         // on whether it finds files.
         (Compiled::CopyInto(_), Mode::Describe) => Output {
@@ -1073,15 +1390,26 @@ mod tests {
 
         /// What a driver does with a `PUT`: asks where to upload, then uploads.
         fn put(&self, sql: &str, name: &str, content: &str) -> Stored {
+            self.put_bytes(sql, name, content.as_bytes().to_vec())
+        }
+
+        fn put_bytes(&self, sql: &str, name: &str, content: Vec<u8>) -> Stored {
             let upload = self.upload(sql);
+            let key = format!("{}/{name}", upload.location);
             self.svc
-                .stage_put(
-                    &format!("{}/{name}", upload.location),
-                    content.as_bytes().to_vec(),
-                    None,
-                    !upload.overwrite,
-                )
+                .stage_put(&key, content, None, !upload.overwrite)
                 .unwrap()
+        }
+
+        fn run_bound(&self, sql: &str, binds: &[&str]) -> Result<QueryOutcome, SfError> {
+            let binds = binds
+                .iter()
+                .enumerate()
+                .map(|(i, text)| (i + 1, Bind::new("TEXT", Some(text))))
+                .collect();
+            self.svc
+                .execute_with_binds(&self.token, sql, &binds)
+                .map_err(|e| e.error)
         }
 
         fn texts(&self, sql: &str) -> Vec<Vec<String>> {
@@ -1636,6 +1964,199 @@ mod tests {
              COMPRESSION = AUTO RECORD_DELIMITER = '\\n' FIELD_DELIMITER = ',' ESCAPE = NONE \
              ESCAPE_UNENCLOSED_FIELD = '\\\\' TRIM_SPACE = FALSE ENCODING = 'UTF8' \
              DATE_FORMAT = AUTO EMPTY_FIELD_AS_NULL = TRUE SKIP_BYTE_ORDER_MARK = TRUE)",
+        );
+        assert_eq!(f.texts("select count(*) from t"), [["1"]]);
+    }
+
+    /// A Parquet file with the columns `id`, `Name` and `extra`.
+    fn people_parquet() -> Vec<u8> {
+        use arrow::array::{ArrayRef, Int64Array, RecordBatch, StringArray};
+        let columns: Vec<(&str, ArrayRef)> = vec![
+            ("id", Arc::new(Int64Array::from(vec![1, 2]))),
+            ("Name", Arc::new(StringArray::from(vec![Some("Ada"), None]))),
+            ("extra", Arc::new(StringArray::from(vec!["x", "y"]))),
+        ];
+        let batch = RecordBatch::try_from_iter(columns).unwrap();
+        snowmock_storage::stage::write_parquet(&batch).unwrap()
+    }
+
+    #[test]
+    fn copy_loads_parquet_by_a_transformation() {
+        let f = Fixture::new();
+        f.put_bytes("PUT file:///p.parquet @s", "p.parquet", people_parquet());
+        let parquet = "FILE_FORMAT = (TYPE = PARQUET COMPRESSION = auto)";
+        // What write_pandas sends, binds included.
+        let out = f
+            .run_bound(
+                &format!(
+                    "COPY INTO IDENTIFIER(?) (name, id) \
+                     FROM (SELECT $1:\"Name\" AS name, $1:\"id\"::NUMBER(38, 0) AS id FROM '@\"DB\".\"PUBLIC\".\"S\"') \
+                     {parquet} ON_ERROR=?"
+                ),
+                &["db.public.t", "abort_statement"],
+            )
+            .unwrap();
+        assert_eq!(out.rows.len(), 1);
+        assert_eq!(
+            f.texts("select id, name from t order by id"),
+            [["1", "Ada"], ["2", "NULL"]]
+        );
+        // An element the file doesn't have is NULL; its name keeps its case.
+        f.run(&format!(
+            "COPY INTO t FROM (SELECT $1:id, $1:name FROM @s) {parquet} FORCE = TRUE"
+        ));
+        assert_eq!(
+            f.texts("select id, name from t order by id, name"),
+            [["1", "Ada"], ["1", "NULL"], ["2", "NULL"], ["2", "NULL"]]
+        );
+
+        for (select, code) in [
+            ("$1:id", "002020"),
+            ("$1:id, $1:\"Name\", $1:extra", "002020"),
+            ("$1, $1:\"Name\"", "SNOWMOCK-0001"),
+            ("$2:id, $1:\"Name\"", "SNOWMOCK-0001"),
+            ("$1:id::VARCHAR, $1:\"Name\"", "SNOWMOCK-0001"),
+            ("$1:id::NUMBER(10, 2), $1:\"Name\"", "SNOWMOCK-0001"),
+        ] {
+            let sql = format!("COPY INTO t FROM (SELECT {select} FROM @s) {parquet} FORCE = TRUE");
+            assert_eq!(f.error(&sql).code, code, "{select}");
+        }
+        let bound = |sql: &str, binds: &[&str]| f.run_bound(sql, binds).unwrap_err().code;
+        assert_eq!(
+            bound(&format!("COPY INTO t FROM @s {parquet} ON_ERROR=?"), &[]),
+            "002049"
+        );
+        assert_eq!(
+            bound(
+                &format!("COPY INTO t FROM @s {parquet} ON_ERROR=?"),
+                &["continue"]
+            ),
+            "SNOWMOCK-0001"
+        );
+        assert_eq!(f.texts("select count(*) from t"), [["4"]]);
+    }
+
+    #[test]
+    fn copy_loads_parquet_by_column_name() {
+        let f = Fixture::new();
+        f.put_bytes("PUT file:///p.parquet @s", "p.parquet", people_parquet());
+        let parquet = "FILE_FORMAT = (TYPE = PARQUET)";
+        // Without a way to map the file's columns, only a VARIANT could take a record.
+        assert_eq!(
+            f.error(&format!("COPY INTO t FROM @s {parquet}")).code,
+            "SNOWMOCK-0001"
+        );
+        f.run(&format!(
+            "COPY INTO t FROM @s {parquet} MATCH_BY_COLUMN_NAME = CASE_INSENSITIVE"
+        ));
+        assert_eq!(
+            f.texts("select id, name from t order by id"),
+            [["1", "Ada"], ["2", "NULL"]]
+        );
+        // With the case counted, the file's `id` and `Name` are not `ID` and `NAME`.
+        f.run(&format!(
+            "COPY INTO t FROM @s {parquet} MATCH_BY_COLUMN_NAME = CASE_SENSITIVE FORCE = TRUE"
+        ));
+        assert_eq!(f.texts("select count(*) from t where id is null"), [["2"]]);
+        f.run("create or replace table t (\"id\" number, \"Name\" varchar)");
+        f.run(&format!(
+            "COPY INTO t FROM @s {parquet} MATCH_BY_COLUMN_NAME = CASE_SENSITIVE"
+        ));
+        assert_eq!(
+            f.texts("select \"id\", \"Name\" from t order by 1"),
+            [["1", "Ada"], ["2", "NULL"]]
+        );
+
+        for options in [
+            "MATCH_BY_COLUMN_NAME = SOMETIMES",
+            "FILE_FORMAT = (TYPE = PARQUET USE_LOGICAL_TYPE = FALSE) MATCH_BY_COLUMN_NAME = CASE_SENSITIVE",
+            "FILE_FORMAT = (TYPE = PARQUET COMPRESSION = LZO) MATCH_BY_COLUMN_NAME = CASE_SENSITIVE",
+            "FILE_FORMAT = (TYPE = PARQUET SKIP_HEADER = 1) MATCH_BY_COLUMN_NAME = CASE_SENSITIVE",
+            "FILE_FORMAT = (TYPE = CSV) MATCH_BY_COLUMN_NAME = CASE_SENSITIVE",
+            "FILE_FORMAT = (TYPE = ORC) MATCH_BY_COLUMN_NAME = CASE_SENSITIVE",
+        ] {
+            let code = f
+                .error(&format!("COPY INTO t FROM @s {options} FORCE = TRUE"))
+                .code;
+            assert!(
+                code == "SNOWMOCK-0001" || code == "001008",
+                "{options}: {code}"
+            );
+        }
+        // Two file columns for one target: no choice is made.
+        {
+            use arrow::array::{ArrayRef, Int64Array, RecordBatch};
+            let columns: Vec<(&str, ArrayRef)> = vec![
+                ("id", Arc::new(Int64Array::from(vec![1]))),
+                ("ID", Arc::new(Int64Array::from(vec![2]))),
+            ];
+            let batch = RecordBatch::try_from_iter(columns).unwrap();
+            let bytes = snowmock_storage::stage::write_parquet(&batch).unwrap();
+            f.put_bytes("PUT file:///two.parquet @s/two", "two.parquet", bytes);
+            let sql = format!(
+                "COPY INTO t FROM @s/two {parquet} MATCH_BY_COLUMN_NAME = CASE_INSENSITIVE"
+            );
+            assert_eq!(f.error(&sql).code, "SNOWMOCK-0001");
+        }
+        // A file that isn't Parquet.
+        f.put("PUT file:///a.csv @s/other", "a.csv", "1,a\n");
+        let bad =
+            format!("COPY INTO t FROM @s/other {parquet} MATCH_BY_COLUMN_NAME = CASE_SENSITIVE");
+        assert_eq!(f.error(&bad).code, "SNOWMOCK-0001");
+    }
+
+    #[test]
+    fn copy_selects_fields_of_csv_records() {
+        let f = Fixture::new();
+        f.put("PUT file:///a.csv @s", "a.csv", "one,1,x\ntwo,2\n");
+        f.run("COPY INTO t FROM (SELECT t.$2, $1 FROM @s t)");
+        assert_eq!(
+            f.texts("select id, name from t order by id"),
+            [["1", "one"], ["2", "two"]]
+        );
+        // A field a record doesn't have is NULL.
+        f.run(
+            "COPY INTO t (name, id) FROM (SELECT $3 AS n, $2::NUMBER(38,0) FROM @s) FORCE = TRUE",
+        );
+        assert_eq!(
+            f.texts("select id, name from t where name is null or name = 'x' order by id"),
+            [["1", "x"], ["2", "NULL"]]
+        );
+        assert_eq!(
+            f.error("COPY INTO t FROM (SELECT $1:a, $2 FROM @s) FORCE = TRUE")
+                .code,
+            "SNOWMOCK-0001"
+        );
+        assert_eq!(
+            f.error("COPY INTO t (nope) FROM (SELECT $1 FROM @s)").code,
+            "000904"
+        );
+    }
+
+    #[test]
+    fn identifier_names_an_object_by_a_string_or_a_bind() {
+        let f = Fixture::new();
+        f.run_bound(
+            "CREATE TEMPORARY STAGE IDENTIFIER(?) FILE_FORMAT=(TYPE=PARQUET)",
+            &["\"st\""],
+        )
+        .unwrap();
+        assert_eq!(
+            f.upload("PUT file:///a.csv @\"st\"").location,
+            format!("named/DB/PUBLIC/st/{START}")
+        );
+        f.run("insert into identifier('db.public.t') values (1, 'a')");
+        let rows = f
+            .run_bound("select name from identifier(?) where id = ?", &["T", "1"])
+            .unwrap()
+            .rows;
+        assert_eq!(rows, [[Value::text("a")]]);
+        f.run_bound("DROP STAGE IF EXISTS IDENTIFIER(?)", &["\"st\""])
+            .unwrap();
+        assert_eq!(f.error("LIST @\"st\"").code, "002003");
+        assert!(
+            f.run_bound("select * from identifier(?)", &["t; drop table t"])
+                .is_err()
         );
         assert_eq!(f.texts("select count(*) from t"), [["1"]]);
     }
