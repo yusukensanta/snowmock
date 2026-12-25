@@ -2,6 +2,7 @@
 #![allow(clippy::unwrap_used)]
 
 use super::*;
+use crate::constraint::add as add_constraint;
 use crate::typed::{CHANGED_BY, TEXT, UPDATED_ON};
 use crate::{Changed, CreateMode, Database, Identity, MemoryStore, ObjectKey, Schema};
 
@@ -19,6 +20,7 @@ fn table(schema: &str, name: &str, kind: TableKind, columns: Vec<ColumnDef>) -> 
         owner: "SYSADMIN".into(),
         comment: Some("a table".into()),
         columns,
+        constraints: Vec::new(),
         changed: Some(Changed {
             altered_on: ALTERED,
             ddl_on: DDL,
@@ -203,6 +205,19 @@ fn columns_that_a_result_calls_not_null_are_never_null() {
     add(&store, "STAGE", "STAGE", "", &[]);
     add(&store, "FILE FORMAT", "FF", "", &[]);
     add(&store, "FUNCTION", "F", "()", &[]);
+    add(&store, "PROCEDURE", "P", "()", &[]);
+    let mut t = store.table("DB", "S", "T").unwrap().unwrap();
+    let id = || vec!["ID".to_string()];
+    let key = Constraint::new("PK".into(), ConstraintKind::PrimaryKey, id(), CREATED);
+    let foreign = ConstraintKind::ForeignKey {
+        table: ["DB", "S", "T"].map(String::from),
+        key: "PK".into(),
+        columns: id(),
+        made: CREATED.as_micros(),
+    };
+    add_constraint(&mut t, key).unwrap();
+    add_constraint(&mut t, Constraint::new("FK".into(), foreign, id(), CREATED)).unwrap();
+    store.update_table(("DB", "S", "T"), t).unwrap();
     for view in VIEWS {
         let rows = rows(&store, "DB", view).unwrap();
         assert!(!rows.is_empty(), "{}", view.name);
