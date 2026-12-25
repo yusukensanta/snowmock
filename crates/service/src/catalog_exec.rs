@@ -195,6 +195,7 @@ impl CatalogExec<'_> {
             Compiled::Update { table, columns, .. } => {
                 self.describe_change(&table, Some(&columns))?
             }
+            Compiled::Merge(merge) => self.describe_merge(&merge)?,
             read @ (Compiled::ShowDatabases(_)
             | Compiled::ShowSchemas { .. }
             | Compiled::ShowTables { .. }
@@ -273,6 +274,7 @@ impl CatalogExec<'_> {
                 columns,
                 source,
             } => self.run_change(&table, Some(&columns), &source),
+            Compiled::Merge(merge) => self.run_merge(&merge),
             Compiled::Truncate { table, if_exists } => self.run_truncate(&table, if_exists),
             generic @ (Compiled::CreateObject { .. }
             | Compiled::AlterObject { .. }

@@ -48,7 +48,7 @@ fn template(text: &str) -> SfResult<sqlparser::ast::Query> {
 
 /// The one table a statement changes: its name, and the name its columns are
 /// qualified with (its alias, or the table's own name).
-fn target(table: &TableWithJoins, statement: &str) -> SfResult<(ObjName, Ident)> {
+pub(crate) fn target(table: &TableWithJoins, statement: &str) -> SfResult<(ObjName, Ident)> {
     if !table.joins.is_empty() {
         return Err(SfError::not_supported(format!("{statement} of a join")));
     }
@@ -171,7 +171,7 @@ pub(crate) fn delete(delete: Delete, sql: &str) -> SfResult<Compiled> {
 }
 
 /// The column an assignment sets. A qualifier must name the table.
-fn assigned(target: &AssignmentTarget, qualifier: &Ident) -> SfResult<String> {
+pub(crate) fn assigned(target: &AssignmentTarget, qualifier: &Ident) -> SfResult<String> {
     let AssignmentTarget::ColumnName(name) = target else {
         return Err(SfError::not_supported("UPDATE ... SET (a, b) = ..."));
     };
@@ -420,11 +420,5 @@ mod tests {
             assert_eq!(err.code, "SNOWMOCK-0001", "{sql}: {}", err.message);
             assert!(err.message.contains(what), "{sql}: {}", err.message);
         }
-        assert_eq!(
-            compile("merge into t using u on t.a = u.a when matched then delete")
-                .unwrap_err()
-                .code,
-            "SNOWMOCK-0001"
-        );
     }
 }

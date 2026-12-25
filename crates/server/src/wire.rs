@@ -151,6 +151,7 @@ fn statement_type_id(kind: StatementKind) -> u32 {
         StatementKind::Insert => statement_type::INSERT,
         StatementKind::Update => statement_type::UPDATE,
         StatementKind::Delete => statement_type::DELETE,
+        StatementKind::Merge => statement_type::MERGE,
         StatementKind::Truncate => statement_type::TRUNCATE_TABLE,
         StatementKind::CreateDatabase | StatementKind::CreateOther => statement_type::CREATE,
         StatementKind::CreateTable => statement_type::CREATE_TABLE,

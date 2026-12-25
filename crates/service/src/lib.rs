@@ -169,6 +169,8 @@ pub enum StatementKind {
     Update,
     /// `DELETE`.
     Delete,
+    /// `MERGE`.
+    Merge,
     /// `TRUNCATE TABLE`.
     Truncate,
     /// `CREATE DATABASE`.
@@ -227,6 +229,7 @@ impl StatementKind {
             Compiled::Insert { .. } => Self::Insert,
             Compiled::Update { .. } => Self::Update,
             Compiled::Delete { .. } => Self::Delete,
+            Compiled::Merge(_) => Self::Merge,
             Compiled::Truncate { .. } => Self::Truncate,
             Compiled::CreateDatabase { .. } => Self::CreateDatabase,
             Compiled::CreateTable { .. } => Self::CreateTable,

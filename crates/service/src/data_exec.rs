@@ -1,5 +1,5 @@
-//! Data statements (issue #61): `SELECT ... FROM`, `INSERT`, `DELETE`, `UPDATE`
-//! and `TRUNCATE TABLE`.
+//! Data statements (issue #61): `SELECT ... FROM`, `INSERT`, `DELETE`, `UPDATE`,
+//! `MERGE` (in `merge.rs`) and `TRUNCATE TABLE`.
 //!
 //! The service resolves table names against the session (cloud services),
 //! picks the partitions of each table's current version from the catalog, and
@@ -22,6 +22,8 @@ use snowmock_storage::PartitionInfo;
 
 use crate::catalog_exec::{CatalogExec, Output};
 use crate::{Bind, Column};
+
+mod merge;
 
 /// Snowflake's error for a single-row subquery that returns several rows.
 fn single_row_error() -> SfError {
@@ -514,16 +516,7 @@ impl CatalogExec<'_> {
             // The version that the engine reads is the one that must still be current
             // when the next one replaces it, so it is taken from the same read. A table
             // that was emptied and filled again in between would else look unchanged.
-            let read: Vec<String> = tables
-                .iter()
-                .find(|t| t.name == input.name)
-                .ok_or_else(|| {
-                    SfError::internal(format!("{action}: the source doesn't read its table"))
-                })?
-                .partitions
-                .iter()
-                .map(|p| p.path.clone())
-                .collect();
+            let read = version_read(&tables, &input.name, action)?;
             let planning = self.planning(stack_for(&sql, &tables));
             let time = self.statement_time();
             let written =
@@ -584,6 +577,19 @@ impl CatalogExec<'_> {
         self.store.clear_loads((&d, &s, &t))?;
         Ok(Output::status(crate::catalog_exec::SUCCESS))
     }
+}
+
+/// The version of the table `name` that a statement's source reads: the
+/// paths of its partitions.
+fn version_read(tables: &[TableInput], name: &[String; 3], action: &str) -> SfResult<Vec<String>> {
+    Ok(tables
+        .iter()
+        .find(|t| t.name == *name)
+        .ok_or_else(|| SfError::internal(format!("{action}: the source doesn't read its table")))?
+        .partitions
+        .iter()
+        .map(|p| p.path.clone())
+        .collect())
 }
 
 /// How often a DELETE or an UPDATE starts again because the table changed
