@@ -1,0 +1,29 @@
+[project]
+name = "snowmock-python-connector-4-e2e"
+version = "0"
+description = "The last 4.x of the official Snowflake Python connector, unmodified, against snowmock"
+requires-python = ">=3.12"
+# The last version before the connector was rewritten; many projects pin 4.x
+# (#480). Renovate doesn't move it to 5.
+dependencies = ["snowflake-connector-python==4.8.1"]
+
+[dependency-groups]
+dev = [
+    "pandas>=3.1.2",
+    "pyarrow>=27.0.0",
+    "pytest>=8",
+]
+
+[tool.uv]
+package = false
+
+# Not the whole suite: the tests of what this version does in another way
+# than 5.x, which is file transfers and errors.
+[tool.pytest.ini_options]
+testpaths = [
+    "../tests/test_connect.py",
+    "../tests/test_stage_load.py",
+    "../tests/test_stage_unload.py",
+    "../tests/test_write_pandas.py",
+]
+addopts = "-ra --strict-markers"

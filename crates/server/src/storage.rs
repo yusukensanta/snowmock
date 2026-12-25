@@ -12,13 +12,16 @@
 //! - `GET /storage/<key>`: the same with the file's bytes; with a `Range` of
 //!   the form `bytes=<first>-<last>`, 206 and those bytes.
 //! - `PUT /storage/<key>`: stores the body. With `x-goog-if-generation-match:
-//!   0` the file must be new, or the answer is 412 and nothing changes.
+//!   0` the file must be new, or the answer is 412 and nothing changes. With
+//!   `?ifGenerationMatch=0`, which only the URLs that snowmock makes for old
+//!   Python connectors have, nothing changes either, but the answer is 200:
+//!   they don't ask first, and take a 412 for a failed upload.
 //!
 //! Bodies are not decompressed here: a driver gzips a file before it uploads
 //! it, and the stage keeps what was uploaded.
 
 use axum::body::Bytes;
-use axum::extract::{Path, State};
+use axum::extract::{Path, RawQuery, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use snowmock_service::Stored;
@@ -30,6 +33,9 @@ use crate::routes::AppState;
 const DIGEST: &str = "x-goog-meta-sfc-digest";
 /// `0` in this header: store the file only if there is none.
 const IF_GENERATION_MATCH: &str = "x-goog-if-generation-match";
+/// The query of an upload's URL that keeps a file that is already there, for
+/// drivers that use the URL as it is.
+pub(crate) const ONLY_NEW: &str = "?ifGenerationMatch=0";
 
 fn failed(e: &snowmock_core::SfError) -> Response {
     // A key that is no file key is the client's mistake; the rest is storage failing.
@@ -129,16 +135,19 @@ pub(crate) async fn get(
 pub(crate) async fn put(
     State(state): State<AppState>,
     Path(key): Path<String>,
+    RawQuery(query): RawQuery,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
     let text = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
     let digest = text(DIGEST).map(str::to_string);
-    let only_new = text(IF_GENERATION_MATCH) == Some("0");
+    let url_only_new = query.as_deref() == ONLY_NEW.strip_prefix('?');
+    let only_new = url_only_new || text(IF_GENERATION_MATCH) == Some("0");
     let service = state.service.clone();
     tracing::info!(key = %key, bytes = body.len(), only_new, "stage upload");
     match blocking(move || service.stage_put(&key, body.to_vec(), digest, only_new)).await {
         Ok(Stored::Created) => StatusCode::OK.into_response(),
+        Ok(Stored::Exists) if url_only_new => StatusCode::OK.into_response(),
         Ok(Stored::Exists) => StatusCode::PRECONDITION_FAILED.into_response(),
         Err(response) => response,
     }
@@ -164,8 +173,19 @@ mod tests {
     }
 
     async fn post(app: &Router, uri: &str, token: Option<&str>, body: Value) -> Value {
+        post_as(app, "PythonConnector/5.4.0", uri, token, body).await
+    }
+
+    async fn post_as(
+        app: &Router,
+        client: &str,
+        uri: &str,
+        token: Option<&str>,
+        body: Value,
+    ) -> Value {
         let mut req = Request::post(uri)
             .header("Host", "snowmock.test:8085")
+            .header("User-Agent", client)
             .header("Content-Type", "application/json");
         if let Some(t) = token {
             req = req.header("Authorization", format!("Snowflake Token=\"{t}\""));
@@ -198,6 +218,18 @@ mod tests {
     async fn sql(app: &Router, token: &str, text: &str) -> Value {
         post(
             app,
+            "/queries/v1/query-request?requestId=1",
+            Some(token),
+            json!({"sqlText": text}),
+        )
+        .await
+    }
+
+    /// What the Python connector 4.x sends, and gets.
+    async fn sql_4x(app: &Router, token: &str, text: &str) -> Value {
+        post_as(
+            app,
+            "PythonConnector/4.8.1 (Linux-6.8-x86_64) CPython/3.12.3",
             "/queries/v1/query-request?requestId=1",
             Some(token),
             json!({"sqlText": text}),
@@ -460,5 +492,94 @@ mod tests {
                 "{path}"
             );
         }
+    }
+
+    /// The path and query of a URL at this server, as a driver sends them.
+    fn target(url: &Value) -> &str {
+        url.as_str()
+            .and_then(|u| u.strip_prefix("http://snowmock.test:8085"))
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn connector_4_gets_a_url_for_each_upload() {
+        let app = app();
+        let token = session(&app).await;
+        let put = "PUT 'file://a b#1.csv' @s/in";
+        let res = sql_4x(&app, &token, put).await;
+        let stage = &res["data"]["stageInfo"];
+        assert_eq!(stage["locationType"], "GCS");
+        // With a token it would build an https:// URL from `endPoint`.
+        assert_eq!(stage["creds"], json!({}));
+        assert_eq!(
+            stage["presignedUrl"],
+            "http://snowmock.test:8085/storage/named/D/PUBLIC/S/1700000000000000/in/\
+             a%20b%231.csv?ifGenerationMatch=0"
+        );
+        let path = target(&stage["presignedUrl"]);
+        assert_eq!(upload(&app, path, b"1,one\n", &[]).await, StatusCode::OK);
+        // This connector doesn't ask whether the file is there, and takes an
+        // answer other than 200 for a failure: the staged file stays.
+        assert_eq!(upload(&app, path, b"longer\n", &[]).await, StatusCode::OK);
+        let listed = sql(&app, &token, "LIST @s").await;
+        assert_eq!(listed["data"]["rowset"][0][0], "s/in/a b#1.csv");
+        assert_eq!(listed["data"]["rowset"][0][1], "6");
+
+        let res = sql_4x(&app, &token, &format!("{put} OVERWRITE = TRUE")).await;
+        let path = target(&res["data"]["stageInfo"]["presignedUrl"]);
+        assert_eq!(upload(&app, path, b"longer\n", &[]).await, StatusCode::OK);
+        let listed = sql(&app, &token, "LIST @s").await;
+        assert_eq!(listed["data"]["rowset"][0][1], "7");
+    }
+
+    #[tokio::test]
+    async fn connector_4_gets_a_url_for_each_download() {
+        let app = app();
+        let token = session(&app).await;
+        for (name, dir) in [("a.csv", ""), ("b c.csv", "in")] {
+            let put = format!("PUT 'file://{name}' @s/{dir}");
+            let res = sql_4x(&app, &token, &put).await;
+            let path = target(&res["data"]["stageInfo"]["presignedUrl"]);
+            let body = name.as_bytes();
+            assert_eq!(upload(&app, path, body, &[]).await, StatusCode::OK);
+        }
+        let res = sql_4x(&app, &token, "GET @s file:///tmp/out").await;
+        let data = &res["data"];
+        assert_eq!(data["src_locations"], json!(["a.csv", "in/b c.csv"]));
+        let urls = data["presignedUrls"].as_array().unwrap();
+        assert_eq!(urls.len(), 2, "{res}");
+        for (name, url) in ["a.csv", "b c.csv"].iter().zip(urls) {
+            let req = Request::get(target(url)).body(Body::empty()).unwrap();
+            let res = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            let body = res.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(body, name.as_bytes());
+        }
+        // Later versions don't get them.
+        let res = sql(&app, &token, "GET @s file:///tmp/out").await;
+        assert_eq!(res["data"].get("presignedUrls"), None);
+    }
+
+    #[tokio::test]
+    async fn connector_4_gets_error_codes_that_are_numbers() {
+        let app = app();
+        let token = session(&app).await;
+        let text = "COPY INTO t FROM @s FILE_FORMAT = (TYPE = AVRO)";
+        let usual = sql(&app, &token, text).await;
+        assert_eq!(usual["code"], "SNOWMOCK-0001");
+        let message = usual["message"].as_str().unwrap();
+        let res = sql_4x(&app, &token, text).await;
+        assert_eq!(res["code"], "000013");
+        assert_eq!(res["data"]["errorCode"], "000013");
+        assert_eq!(res["data"]["sqlState"], usual["data"]["sqlState"]);
+        assert_eq!(res["message"], format!("SNOWMOCK-0001: {message}"));
+        // Snowflake's own codes stay as they are.
+        let missing = "select * from no_such_table";
+        let mut usual = sql(&app, &token, missing).await;
+        let mut res = sql_4x(&app, &token, missing).await;
+        for answer in [&mut usual, &mut res] {
+            answer["data"]["queryId"] = Value::Null;
+        }
+        assert_eq!(res, usual);
     }
 }
