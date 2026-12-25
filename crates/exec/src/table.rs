@@ -26,7 +26,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use arrow::array::{
-    ArrayRef, BooleanArray, RecordBatch, RecordBatchOptions, StringArray, UInt64Array,
+    ArrayRef, BinaryArray, BooleanArray, RecordBatch, RecordBatchOptions, StringArray, UInt64Array,
     new_null_array,
 };
 use arrow::compute::{CastOptions, cast_with_options};
@@ -316,6 +316,15 @@ impl PartitionStatistics<'_> {
             .iter()
             .map(|p| self.stats(p, column).and_then(&pick).map(String::as_str))
             .collect();
+        if field.data_type().is_binary() {
+            // Bytes are kept as hexadecimal; the cast would take the digits
+            // themselves for the bytes.
+            let bytes: BinaryArray = text
+                .iter()
+                .map(|t| t.and_then(crate::sized::from_hex))
+                .collect();
+            return arrow::compute::cast(&bytes, field.data_type()).ok();
+        }
         // `safe`: a value that does not parse becomes NULL (unknown), never an error.
         cast_with_options(&text, field.data_type(), &CastOptions::default()).ok()
     }
