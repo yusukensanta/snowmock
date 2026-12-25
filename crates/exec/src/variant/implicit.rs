@@ -41,13 +41,18 @@ use datafusion::logical_expr::{
 use datafusion::prelude::lit;
 use datafusion::sql::sqlparser::ast::BinaryOperator;
 
-use snowmock_core::SfError;
-
 use super::Kind;
 use super::compare::key_call;
 use super::functions::{is_binary, json_type, scalar_call, to_variant_call};
 use super::rewrite::{kind, target};
+use crate::mixed_bytes;
 use crate::timestamp_tz::{self, is_timestamp_tz};
+
+/// Whether a `BINARY` and a semi-structured value are both among `args`.
+pub(super) fn with_binary(args: &[Expr], schema: &DFSchema) -> bool {
+    let binary = |e: &Expr| e.get_type(schema).is_ok_and(|t| is_binary(&t));
+    args.iter().any(binary) && args.iter().any(|e| semi(e, schema).is_some())
+}
 
 /// How a function reads a `VARIANT` argument.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -214,17 +219,8 @@ fn semi(expr: &Expr, schema: &DFSchema) -> Option<Kind> {
     kind(expr, schema).ok().flatten()
 }
 
-/// `001038`: a `VARIANT` isn't compared or mixed with a `BINARY`.
-fn no_binary() -> DataFusionError {
-    DataFusionError::External(Box::new(SfError::new(
-        "001038",
-        "22023",
-        "SQL compilation error:\nCan not convert parameter of type [BINARY] into expected type [VARIANT]",
-    )))
-}
-
 /// `value`, a `VARIANT`, cast to `TIMESTAMP_TZ`.
-fn read_tz(value: Expr) -> Expr {
+pub(super) fn read_tz(value: Expr) -> Expr {
     Arc::new(timestamp_tz::function()).call(vec![
         scalar_call(value, "TIMESTAMP_TZ"),
         lit(9i64),
@@ -266,7 +262,7 @@ pub(super) fn sides(left: &Expr, right: &Expr, schema: &DFSchema) -> Result<Opti
             (read, other)
         }));
     } else if is_binary(&to) {
-        return Err(no_binary());
+        return Err(mixed_bytes::unlike(left, right, schema)?);
     } else if json_type(&to) {
         return Ok(keys());
     } else {
@@ -314,8 +310,18 @@ fn one_type(results: &mut [&mut Expr], schema: &DFSchema) -> Result<()> {
         .iter()
         .map(|e| e.get_type(schema))
         .collect::<Result<Vec<_>>>()?;
-    if types.iter().any(is_binary) {
-        return Err(no_binary());
+    // A `VARIANT` and a `BINARY` are not mixed; the first of them decides.
+    let first = types
+        .iter()
+        .position(|t| is_binary(t) || Kind::of(t) == Some(Kind::Variant));
+    let other = first.and_then(|first| {
+        let binary = is_binary(&types[first]);
+        let unlike =
+            |t: &DataType| is_binary(t) != binary && (is_binary(t) || Kind::of(t).is_some());
+        types.iter().position(unlike)
+    });
+    if let (Some(first), Some(other)) = (first, other) {
+        return Err(mixed_bytes::unlike(results[first], results[other], schema)?);
     }
     let scalar = types
         .iter()
@@ -460,6 +466,14 @@ impl ExprPlanner for Planner {
                 return Ok(PlannerResult::Original(expr));
             }
             B::StringConcat => {
+                let binary = |e: &Expr| e.get_type(schema).is_ok_and(|t| is_binary(&t));
+                let (left, right) = (&expr.left, &expr.right);
+                if (binary(left) && semi(right, schema).is_some())
+                    || (binary(right) && semi(left, schema).is_some())
+                {
+                    let args = [left.as_ref().clone(), right.as_ref().clone()];
+                    return Err(mixed_bytes::no_such_arguments("||", &args, schema)?);
+                }
                 read_variant(&mut expr.left, As::Text, schema);
                 read_variant(&mut expr.right, As::Text, schema);
                 return Ok(PlannerResult::Original(expr));
@@ -513,6 +527,10 @@ impl ExprPlanner for Planner {
                 }
             }
             (name, args) => {
+                if matches!(name, "concat" | "concat_ws") && with_binary(args, schema) {
+                    let name = name.to_ascii_uppercase();
+                    return Err(mixed_bytes::no_such_arguments(&name, args, schema)?);
+                }
                 for (place, arg) in args.iter_mut().enumerate() {
                     if let Some(how) = reads(name, place) {
                         read_variant(arg, how, schema);

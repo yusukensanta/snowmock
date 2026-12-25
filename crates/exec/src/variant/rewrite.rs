@@ -31,10 +31,10 @@ use std::sync::Arc;
 
 use arrow::datatypes::{DataType, Field};
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
-use datafusion::common::{Column, DFSchema, ScalarValue};
+use datafusion::common::{Column, DFSchema, NullEquality, ScalarValue};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::functions_aggregate::first_last::first_value_udaf;
-use datafusion::logical_expr::expr::{Between, InList, InSubquery, ScalarFunction, Sort};
+use datafusion::logical_expr::expr::{Between, Cast, InList, InSubquery, ScalarFunction, Sort};
 use datafusion::logical_expr::{
     Aggregate, BinaryExpr, Distinct, Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder,
     Operator, Union, WindowFunctionDefinition,
@@ -46,12 +46,15 @@ use super::cells::cells;
 use super::compare::{self, count_key_call, key_call};
 use super::construct::{self, ARRAY_AGG};
 use super::functions::{
-    CELL, LTZ, NAMES, SCALAR, json_type, ltz_call, scalar_call, set_zone, to_variant_call,
+    CELL, LTZ, NAMES, SCALAR, is_binary, json_type, ltz_call, scalar_call, set_zone,
+    to_variant_call,
 };
-use super::implicit::{self, As, comparison, read_variant, sides};
+use super::implicit::{self, As, comparison, read_variant, sides, with_binary};
 use super::object_agg::OBJECT_AGG;
 use super::{arrays, extreme, path};
 use crate::ltz::{input_schema, map_named};
+use crate::mixed_bytes;
+use crate::timestamp_tz::is_timestamp_tz;
 
 /// Engine functions that hand a value on as it is: the INSERT's wrapper of a
 /// cell, and the marks of a length, a scale or nullability on a conditional.
@@ -322,6 +325,16 @@ fn in_subquery(e: &InSubquery, schema: &DFSchema, zone: &str) -> Result<Option<E
     let Some((qualifier, field)) = inner.iter().next() else {
         return Ok(None);
     };
+    let (x, y) = (kind(&e.expr, schema)?, Kind::of(field.data_type()));
+    if (x.is_some() && is_binary(field.data_type()))
+        || (y.is_some() && is_binary(&e.expr.get_type(schema)?))
+    {
+        return Err(mixed_bytes::unlike_query(
+            &e.expr,
+            schema,
+            &e.subquery.subquery,
+        )?);
+    }
     let named = Field::new(INNER, field.data_type().clone(), true);
     let mut both = schema.clone();
     both.merge(&DFSchema::from_unqualified_fields(
@@ -432,6 +445,10 @@ fn resolve(mut expr: Expr, schema: &DFSchema, zone: &str) -> Result<Transformed<
         Expr::InList(list) => in_list(list, schema)?,
         Expr::InSubquery(e) => in_subquery(e, schema, zone)?,
         Expr::Like(like) | Expr::SimilarTo(like) => {
+            let both = [like.expr.as_ref().clone(), like.pattern.as_ref().clone()];
+            if with_binary(&both, schema) {
+                return Err(mixed_bytes::no_such_arguments("LIKE", &both, schema)?);
+            }
             let mut changed = read_variant(&mut like.expr, As::Text, schema);
             changed |= read_variant(&mut like.pattern, As::Text, schema);
             return Ok(Transformed::new_transformed(expr, changed));
@@ -463,6 +480,13 @@ fn resolve(mut expr: Expr, schema: &DFSchema, zone: &str) -> Result<Transformed<
             return Ok(Transformed::new_transformed(expr, changed));
         }
         Expr::WindowFunction(w) => {
+            if let (true, [value, _, default]) = (
+                matches!(w.fun.name(), "lag" | "lead"),
+                w.params.args.as_slice(),
+            ) && with_binary(&[value.clone(), default.clone()], schema)
+            {
+                return Err(mixed_bytes::unlike(value, default, schema)?);
+            }
             let mut changed = order_keys(&mut w.params.order_by, schema)?;
             if collects(w.fun.name()) {
                 changed |= instants(&mut w.params.args, schema, zone)?;
@@ -541,10 +565,61 @@ fn grouped(aggregate: Aggregate) -> Result<LogicalPlan> {
         .build()
 }
 
-/// `union` with the numbers and booleans of a column that is a `VARIANT` in
-/// another input made `VARIANT`s.
-fn united(mut union: Union) -> Result<Transformed<LogicalPlan>> {
-    let columns = union.schema.fields().len();
+/// What a set operation makes of a column in which only some branches have a
+/// `VARIANT` (recorded 2026-12-25).
+#[derive(Debug, Clone, PartialEq)]
+enum Mixed {
+    /// Nothing to do, or nothing that Snowflake does.
+    Same,
+    /// The numbers and booleans become `VARIANT`s.
+    Variant,
+    /// The `VARIANT`s are cast to this type, which the first branch has.
+    First(DataType),
+}
+
+fn mixed(types: &[DataType]) -> Mixed {
+    let is_variant = |t: &DataType| Kind::of(t) == Some(Kind::Variant);
+    let Some(first) = types.iter().find(|t| !t.is_null()) else {
+        return Mixed::Same;
+    };
+    if !types.iter().any(is_variant) || types.iter().all(is_variant) {
+        return Mixed::Same;
+    }
+    if first.is_string() || *first == DataType::Boolean || is_time(first) {
+        return Mixed::First(first.clone());
+    }
+    let joins = |t: &DataType| json_type(t) && !t.is_string();
+    if types.iter().all(joins) {
+        return Mixed::Variant;
+    }
+    Mixed::Same
+}
+
+fn is_time(t: &DataType) -> bool {
+    is_timestamp_tz(t)
+        || matches!(
+            t,
+            DataType::Date32 | DataType::Time64(_) | DataType::Timestamp(..)
+        )
+}
+
+/// `value`, a `VARIANT`, cast to the engine type `to`.
+fn cast_to(value: Expr, to: &DataType, zone: &str) -> Result<Expr> {
+    if is_timestamp_tz(to) {
+        return zoned(implicit::read_tz(value), zone);
+    }
+    let Some(name) = target(to) else {
+        return Err(refused("a set operation of a VARIANT and this type"));
+    };
+    let text = scalar_call(value, name);
+    if to.is_string() {
+        return Ok(text);
+    }
+    zoned(Expr::Cast(Cast::new(Box::new(text), to.clone())), zone)
+}
+
+/// `union` with each column of one type where a `VARIANT` meets another.
+fn united(mut union: Union, zone: &str) -> Result<Transformed<LogicalPlan>> {
     let types = |i: usize| -> Vec<DataType> {
         let fields = union
             .inputs
@@ -552,18 +627,10 @@ fn united(mut union: Union) -> Result<Transformed<LogicalPlan>> {
             .filter_map(|p| p.schema().fields().get(i));
         fields.map(|f| f.data_type().clone()).collect()
     };
-    let mixed: Vec<bool> = (0..columns)
-        .map(|i| {
-            let types = types(i);
-            let is_variant = |t: &DataType| Kind::of(t) == Some(Kind::Variant);
-            types.iter().any(is_variant)
-                && !types.iter().all(is_variant)
-                && types
-                    .iter()
-                    .all(|t| json_type(t) && target(t) != Some("VARCHAR"))
-        })
+    let mixed: Vec<Mixed> = (0..union.schema.fields().len())
+        .map(|i| mixed(&types(i)))
         .collect();
-    if !mixed.contains(&true) {
+    if mixed.iter().all(|m| *m == Mixed::Same) {
         return Ok(Transformed::no(LogicalPlan::Union(union)));
     }
     for input in &mut union.inputs {
@@ -573,13 +640,15 @@ fn united(mut union: Union) -> Result<Transformed<LogicalPlan>> {
             .zip(&mixed)
             .map(|((qualifier, field), mixed)| {
                 let column = Expr::Column(Column::from((qualifier, field)));
-                if *mixed && Kind::of(field.data_type()) != Some(Kind::Variant) {
-                    to_variant_call(column).alias_qualified(qualifier.cloned(), field.name())
-                } else {
-                    column
-                }
+                let is_variant = Kind::of(field.data_type()) == Some(Kind::Variant);
+                let new = match mixed {
+                    Mixed::Variant if !is_variant => to_variant_call(column),
+                    Mixed::First(to) if is_variant => cast_to(column, to, zone)?,
+                    _ => return Ok(column),
+                };
+                Ok(new.alias_qualified(qualifier.cloned(), field.name()))
             })
-            .collect();
+            .collect::<Result<_>>()?;
         let plan = LogicalPlanBuilder::from(input.as_ref().clone())
             .project(exprs)?
             .build()?;
@@ -588,6 +657,21 @@ fn united(mut union: Union) -> Result<Transformed<LogicalPlan>> {
     Ok(Transformed::yes(LogicalPlan::Union(
         Union::try_new_with_loose_types(union.inputs)?,
     )))
+}
+
+/// `001790` for a column of an `EXCEPT` or `INTERSECT`, which are joins to the
+/// engine, if Snowflake doesn't compare the two.
+fn same_columns(left: &Expr, right: &Expr, schema: &DFSchema) -> Result<()> {
+    let types = [left.get_type(schema)?, right.get_type(schema)?];
+    let is_variant = |t: &DataType| Kind::of(t) == Some(Kind::Variant);
+    let scalar = |t: &DataType| !t.is_null() && Kind::of(t).is_none();
+    if types.iter().any(is_variant) && types.iter().any(scalar) && mixed(&types) == Mixed::Same {
+        return Err(mixed_bytes::unlike_columns(
+            (left, schema),
+            (right, schema),
+        )?);
+    }
+    Ok(())
 }
 
 /// `node` with its keys (of an order, a group, a join) made of bytes where
@@ -616,7 +700,7 @@ fn with_keys(node: LogicalPlan, schema: &DFSchema, zone: &str) -> Result<Transfo
             let aggregate = Aggregate::try_new(input, columns, vec![])?;
             Ok(Transformed::yes(grouped(aggregate)?))
         }
-        LogicalPlan::Union(union) => united(union),
+        LogicalPlan::Union(union) => united(union, zone),
         LogicalPlan::Values(mut values) => {
             no_calls(&values.values)?;
             let changed = cells(&mut values.values, schema)?;
@@ -627,7 +711,11 @@ fn with_keys(node: LogicalPlan, schema: &DFSchema, zone: &str) -> Result<Transfo
         }
         LogicalPlan::Join(mut join) => {
             let mut changed = false;
+            let is_set = join.null_equality == NullEquality::NullEqualsNull;
             for (left, right) in &mut join.on {
+                if is_set {
+                    same_columns(left, right, schema)?;
+                }
                 if let Some((l, r)) = sides(left, right, schema)? {
                     (*left, *right) = (zoned(l, zone)?, zoned(r, zone)?);
                     changed = true;
@@ -842,6 +930,20 @@ fn has_semi(schema: &DFSchema) -> bool {
         .any(|f| Kind::of(f.data_type()).is_some())
 }
 
+/// The output column at `index` of a branch of a set operation, as the
+/// statement has it, and the schema it is over.
+fn branch(input: &LogicalPlan, index: usize) -> (Expr, &DFSchema) {
+    match input {
+        LogicalPlan::Projection(p) if p.expr.len() > index => {
+            (p.expr[index].clone().unalias(), p.input.schema())
+        }
+        _ => (
+            Expr::Column(input.schema().columns()[index].clone()),
+            input.schema(),
+        ),
+    }
+}
+
 /// Fails if `node` itself needs to compare, order or convert semi-structured
 /// values.
 fn check_node(node: &LogicalPlan, schema: &DFSchema) -> Result<()> {
@@ -873,6 +975,22 @@ fn check_node(node: &LogicalPlan, schema: &DFSchema) -> Result<()> {
         }
         LogicalPlan::Union(union) => {
             for column in 0..union.schema.fields().len() {
+                let ty =
+                    |input: &Arc<LogicalPlan>| input.schema().field(column).data_type().clone();
+                let is_variant = |t: &DataType| Kind::of(t) == Some(Kind::Variant);
+                let types: Vec<DataType> = union.inputs.iter().map(ty).collect();
+                let variant = types.iter().position(is_variant);
+                let scalar = types
+                    .iter()
+                    .position(|t| !t.is_null() && Kind::of(t).is_none());
+                if let (Some(a), Some(b)) = (variant, scalar) {
+                    let before = branch(&union.inputs[a.min(b)], column);
+                    let later = branch(&union.inputs[a.max(b)], column);
+                    return Err(mixed_bytes::unlike_columns(
+                        (&before.0, before.1),
+                        (&later.0, later.1),
+                    )?);
+                }
                 one_kind(
                     union
                         .inputs

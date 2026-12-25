@@ -482,7 +482,6 @@ fn uses_that_are_not_emulated_fail() {
     );
     for sql in [
         "select id from u where v",
-        "select v from u union all select s from u",
         "select iff(id = 1, a, object_construct()) from u",
         "select v.variant from u",
         "select v, count(*) from u group by rollup(v)",
@@ -493,6 +492,10 @@ fn uses_that_are_not_emulated_fail() {
     ] {
         assert_eq!(code(&svc, &t, sql), "SNOWMOCK-0001", "{sql}");
     }
+    assert_eq!(
+        code(&svc, &t, "select v from u union all select s from u"),
+        "001790"
+    );
     // These don't compare or convert a value.
     assert_eq!(
         row(

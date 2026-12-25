@@ -269,10 +269,9 @@ fn values_meet_other_types() {
         ("select b = '00FF'::binary from td", "001038"),
         ("select coalesce(d, '01:00'::time) from td", "100071"),
         ("select sum(d) from td", "100071"),
-        // Snowflake fails with 001790.
         (
             "select d from td union all select '2024-01-01'::date",
-            "SNOWMOCK-0001",
+            "001790",
         ),
         (
             "create table te (d date, n timestamp_ntz, l timestamp_ltz, t time)",
@@ -373,5 +372,119 @@ fn functions_of_text_read_dates_and_refuse_binary() {
         "select split('00FF'::binary, '0')",
     ] {
         assert!(answer(&svc, &token, sql).starts_with("001044 "), "{sql}");
+    }
+}
+
+#[test]
+fn the_first_branch_of_a_set_operation_decides() {
+    check(&[
+        (
+            "create table ex (x binary, s varchar(2), n int, v variant, d date)",
+            "Table EX successfully created.",
+        ),
+        (
+            "insert into ex select '50'::binary, '50', 1, parse_json('\"50\"'), '2024-01-01'::date",
+            "Number { unscaled: 1, scale: 0 }",
+        ),
+        ("select s from ex union all select v from ex", "50;50"),
+        ("select s from ex union select v from ex", "50"),
+        ("select s from ex except select v from ex", ""),
+        (
+            "select s from ex union all select v from ex union all select s from ex",
+            "50;50;50",
+        ),
+        (
+            "select b from (select true b union all select parse_json('false')) order by b desc",
+            "T;F",
+        ),
+        (
+            "select d::varchar from (select d from ex union all select v from ex) order by d",
+            "1970-01-01;2024-01-01",
+        ),
+        (
+            "select v::date::varchar from (select v::date v from ex union all select v from ex)",
+            "1970-01-01;1970-01-01",
+        ),
+        (
+            "select typeof(r) from (select n r from ex union all select v from ex) order by 1",
+            "INTEGER;VARCHAR",
+        ),
+        (
+            "select typeof(r) from (select 1.5::float r union all select v from ex) order by 1",
+            "DOUBLE;VARCHAR",
+        ),
+        ("select v from ex except select n from ex", "\"50\""),
+        ("select v from ex except select null", "\"50\""),
+        (
+            "select n from ex intersect select parse_json('1')",
+            "Number { unscaled: 1, scale: 0 }",
+        ),
+    ]);
+    let (svc, token) = session();
+    for sql in [
+        "create table ex (x binary, s varchar(2), n int, v variant, d date)",
+        "insert into ex select '50'::binary, '50', 1, parse_json('\"50\"'), '2024-01-01'::date",
+    ] {
+        svc.execute(&token, sql).unwrap();
+    }
+    for (sql, later, before) in [
+        (
+            "select v from ex except select s from ex",
+            "VARCHAR(2)",
+            "VARIANT",
+        ),
+        (
+            "select v from ex intersect select d from ex",
+            "DATE",
+            "VARIANT",
+        ),
+        (
+            "select x from ex except select v from ex",
+            "VARIANT",
+            "BINARY(8388608)",
+        ),
+        (
+            "select v from ex intersect select x from ex",
+            "BINARY(8388608)",
+            "VARIANT",
+        ),
+        (
+            "select v from ex union all select '2024-01-01'::date",
+            "DATE",
+            "VARIANT",
+        ),
+        (
+            "select v from ex union all select s from ex",
+            "VARCHAR(2)",
+            "VARIANT",
+        ),
+        (
+            "select null union all select v from ex union all select s from ex",
+            "VARCHAR(2)",
+            "VARIANT",
+        ),
+    ] {
+        assert_eq!(
+            answer(&svc, &token, sql),
+            format!(
+                "001790 SQL compilation error:\ninconsistent data type for result columns for set operator input branches, expected {later}, got {before}"
+            ),
+            "{sql}"
+        );
+    }
+    let not = |value: &str, got: &str, expected: &str| {
+        format!(
+            "001038 SQL compilation error:\nCan not convert parameter '{value}' of type [{got}] into expected type [{expected}]"
+        )
+    };
+    for (sql, want) in [
+        ("select count(*) from ex where v in (select x from ex)", not("ANY(SELECT ...)", "BINARY(8388608)", "VARIANT")),
+        ("select count(*) from ex where x in (select v from ex)", not("ANY(SELECT ...)", "VARIANT", "BINARY(8388608)")),
+        ("select lag(x, 1, v) over (order by n) from ex", not("EX.V", "VARIANT", "BINARY(8388608)")),
+        ("select lag(v, 1, x) over (order by n) from ex", not("EX.X", "BINARY(8388608)", "VARIANT")),
+        ("select concat(v, x) from ex", "001044 SQL compilation error: error line 0 at position 0\nInvalid argument types for function 'CONCAT': (VARIANT, BINARY(8388608))".to_string()),
+        ("select v like x from ex", "001044 SQL compilation error: error line 0 at position 0\nInvalid argument types for function 'LIKE': (VARIANT, BINARY(8388608))".to_string()),
+    ] {
+        assert_eq!(answer(&svc, &token, sql), want, "{sql}");
     }
 }
