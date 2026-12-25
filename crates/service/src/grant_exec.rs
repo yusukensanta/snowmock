@@ -1722,6 +1722,67 @@ mod tests {
         assert_eq!(f.rows("show grants on t", &["grantee_name"]), ["SYSADMIN"]);
     }
 
+    /// An `ALTER` reads the object and writes it back whole, the owner too.
+    #[test]
+    fn an_alter_in_another_session_does_not_undo_a_transfer() {
+        let f = Fixture::new();
+        let login = f.svc.login(
+            &Credentials {
+                account: Some("acme".into()),
+                user: Some("other".into()),
+            },
+            &RequestedContext::default(),
+        );
+        let other = login.unwrap().session_token;
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let wrong = std::thread::scope(|threads| {
+            threads.spawn(|| {
+                // An end, should the other side panic.
+                for _ in 0..100_000 {
+                    if done.load(std::sync::atomic::Ordering::Relaxed) {
+                        break;
+                    }
+                    let alter = "alter view db.public.v set comment = 'x'";
+                    assert!(f.svc.execute(&other, alter).is_ok());
+                }
+            });
+            let wrong = (0..300).find(|i| {
+                let owner = if i % 2 == 0 { "R" } else { "R2" };
+                f.run(&format!("grant ownership on view v to role {owner}"));
+                std::thread::yield_now();
+                f.rows("show grants on view v", &["grantee_name"]) != [owner]
+            });
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+            wrong
+        });
+        assert_eq!(wrong, None, "the transfer that was undone");
+    }
+
+    #[test]
+    fn a_sequence_goes_on_after_a_transfer() {
+        let f = Fixture::new();
+        f.run("create sequence s");
+        f.run("create table ids (id number autoincrement, n number)");
+        f.run("select s.nextval");
+        f.run("insert into ids (n) values (1)");
+        f.run("grant ownership on sequence s to role r");
+        f.run("grant ownership on table ids to role r");
+        f.run("alter role r rename to c");
+        f.run("select s.nextval");
+        f.run("insert into ids (n) values (2)");
+        assert_eq!(f.rows("select s.nextval as v", &["V"]), ["3"]);
+        assert_eq!(
+            f.rows("select id from ids order by id", &["ID"]),
+            ["1", "2"]
+        );
+        for on in ["sequence s", "table ids"] {
+            let owner = f.rows(&format!("show grants on {on}"), &["grantee_name"]);
+            assert_eq!(owner, ["C"], "{on}");
+        }
+        let owners = "select sequence_owner from information_schema.sequences";
+        assert_eq!(f.rows(owners, &["SEQUENCE_OWNER"]), ["C"]);
+    }
+
     /// Without a clause, a grant on the object stops the transfer, also one to
     /// the role that is to own it.
     #[test]

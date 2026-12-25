@@ -681,9 +681,10 @@ impl CatalogExec<'_> {
         action: ObjectAlter,
     ) -> SfResult<Output> {
         let key = self.find_object(ty, name, signature, "ALTER")?;
-        // An ALTER reads the object and writes it back. A statement that takes
-        // values of the sequence in between would have its move undone.
-        let _no_values_meanwhile = (key.kind == sequence::KIND).then(sequence::hold);
+        // An ALTER reads the object and writes it back. In between, a statement
+        // that takes values of a sequence, or gives the object another owner,
+        // would have its change undone.
+        let alone = sequence::hold();
         let Some(mut object) = self.store.object(&key)? else {
             if let ObjectAlter::CreateOrAlter(mut properties) = action {
                 let comment = properties.remove("COMMENT");
@@ -775,6 +776,8 @@ impl CatalogExec<'_> {
             self.store
                 .replace_defaults(&sequence::default_of(&key), &sequence::default_of(&new))?;
         }
+        // `reassign_from_role` takes the lock itself.
+        drop(alone);
         if new.name != key.name {
             self.reassign_from_role(&key, &new.name)?;
             // The session goes on with its role under the new name.
