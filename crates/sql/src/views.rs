@@ -344,11 +344,9 @@ mod tests {
 
     #[test]
     fn a_view_cannot_be_sampled() {
-        let view = view_definition("as select 1 a").unwrap();
-        let lookup = |_: &ObjName| Some(&view);
-        let err = query("select a from v sample (10)")
-            .with_views(&lookup)
-            .unwrap_err();
+        // `compile` refuses the clause for a table or a view alike (#354), before the
+        // view is looked up.
+        let err = compile("select a from v sample (10)").unwrap_err();
         assert_eq!(err.code, "SNOWMOCK-0001", "{err}");
     }
 }
