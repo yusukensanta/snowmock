@@ -74,7 +74,7 @@ pub use sequence::{
     expr_sequences, nextval_call,
 };
 pub use session::{SessionChange, SessionValue};
-pub use staged::{METADATA as STAGED_METADATA, StagedRead};
+pub use staged::{Keys, METADATA as STAGED_METADATA, StagedRead, keys_read};
 pub use types::sf_type as type_of;
 pub use unnamed::{is_hidden_alias, without_hidden};
 pub use variable::count_mismatch as variable_count_mismatch;

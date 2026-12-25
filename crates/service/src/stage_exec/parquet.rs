@@ -3,6 +3,7 @@
 
 use snowmock_core::{SfError, SfResult, SfType, Timestamp};
 use snowmock_exec::load::{ParquetFormat, ParquetRows};
+use snowmock_sql::{Keys, keys_read};
 use snowmock_storage::stage::read_parquet_values;
 
 use super::{Loading, Origin, Plan, Source, parquet_rows, semi_structured};
@@ -84,18 +85,26 @@ pub(super) fn copy_rows(
         let bytes = bytes.clone();
         parquet_rows(origin.0, bytes, options.binary_as_text, plan, into, &text)?;
     }
-    value_rows(origin, bytes, options, (plan, columns), into)
+    let keys = match plan {
+        Plan::Items(sources) => keys_read(sources.iter().filter_map(|source| match source {
+            Source::Expr(expr, _) => Some(expr.as_str()),
+            _ => None,
+        }))?,
+        _ => Keys::All,
+    };
+    value_rows(origin, bytes, options, (plan, columns, &keys), into)
 }
 
 /// Adds the rows of one Parquet file, whose path in the stage is `file`, as
 /// far as they are values: the record, when `into` has a place for `$1`, its
 /// columns that go to semi-structured target columns, and where the rows are
-/// from. Returns how many rows there are.
+/// from. Of the record only what is read of it: `keys`. Returns how many rows
+/// there are.
 pub(super) fn value_rows(
     (file, modified): (&str, Timestamp),
     bytes: Vec<u8>,
     options: ParquetOptions,
-    (plan, columns): (&Plan, &[(&str, SfType)]),
+    (plan, columns, keys): (&Plan, &[(&str, SfType)], &Keys),
     into: &mut Loading<'_>,
 ) -> SfResult<u64> {
     let (batches, numbers) = read_parquet_values(bytes).ok_or_else(not_parquet)?;
@@ -105,7 +114,7 @@ pub(super) fn value_rows(
         numbers: &numbers,
     };
     if let Some((_, records)) = into.fields.first_mut() {
-        records.extend(rows.records(options.of_values()?)?);
+        records.extend(rows.records(options.of_values()?, &|name| keys.has(name))?);
     }
     // Whether the target column at `index` takes the file's column `n` as a value.
     let takes = |index: usize, n: &str| match (plan, columns.get(index)) {

@@ -349,13 +349,18 @@ impl ParquetRows<'_> {
         self.batches.iter().map(RecordBatch::num_rows).sum()
     }
 
-    /// Each row as one value, as a `VARIANT` column stores it.
+    /// Each row as one value, as a `VARIANT` column stores it, with only the
+    /// keys that are `wanted`: the others are as if they were NULL.
     ///
     /// # Errors
     /// `100146` for bytes that aren't text with `BINARY_AS_TEXT`;
     /// `SNOWMOCK-0001` for a column that no value here can hold.
-    pub fn records(&self, format: ParquetFormat) -> SfResult<Vec<Option<String>>> {
-        let columns = self.columns(format, &|_| true)?;
+    pub fn records(
+        &self,
+        format: ParquetFormat,
+        wanted: &dyn Fn(&str) -> bool,
+    ) -> SfResult<Vec<Option<String>>> {
+        let columns = self.columns(format, wanted)?;
         for (at, (name, _)) in columns.iter().enumerate() {
             if columns[..at].iter().any(|(other, _)| other == name) {
                 return Err(SfError::not_supported(format!(

@@ -182,7 +182,10 @@ fn the_file_format_says_how_values_are_read() {
     let text = |item: &str, format: &str| one(item, format).unwrap().rows[0][0].clone();
     assert_eq!(text("$1:bin", "hex"), Value::text("6162"));
     // A TIMESTAMP_LTZ can't be in a VARIANT here.
-    assert_eq!(one("$1:ts_us", "logical").unwrap_err(), "SNOWMOCK-0001");
+    assert_eq!(one("$1:ts_utc", "logical").unwrap_err(), "SNOWMOCK-0001");
+    // Another column of the file doesn't matter.
+    let ts = "2026-12-25 06:07:08.123456";
+    assert_eq!(text("$1:ts_us", "logical"), Value::text(ts));
     // This scanner gives other values.
     assert_eq!(one("$1:s", "fast").unwrap_err(), "SNOWMOCK-0001");
     let columns = vec![(
@@ -356,4 +359,68 @@ fn the_vectorized_scanner_reads_plain_columns() {
     }
     let count = "select count(*) from @p/types (file_format => fast)";
     assert_eq!(f.texts(count), [["2"]]);
+}
+
+#[test]
+fn only_the_keys_that_are_read_are_built() {
+    let f = staged();
+    // `ts_utc` can't be a value with this format, so a record that has it fails.
+    let from = "from @p/types (file_format => logical) t";
+    let one = [["x"]];
+    let whole = "SNOWMOCK-0001";
+    for item in [
+        "$1:s::varchar",
+        "t.$1:s::varchar",
+        "$1['s']::varchar",
+        "get($1, 's')::varchar",
+        "coalesce($1:s::varchar, $1:u64::varchar)",
+        "iff(t.$1:u64::varchar > '1', $1:s::varchar, 'no')",
+    ] {
+        let sql = format!("select {item} {from} where $1:u64 is not null");
+        assert_eq!(f.texts(&sql), one, "{item}");
+    }
+    assert_eq!(
+        f.texts(&format!(
+            "select $1:s::varchar {from} where $1:s is not null"
+        )),
+        one
+    );
+    for item in [
+        "$1",
+        "$1:s, $1",
+        "$1:ts_utc",
+        "to_json($1)",
+        "object_keys($1)",
+        "get_path($1, 's')",
+        "$1[t.$1:s::varchar]",
+    ] {
+        let e = f.error(&format!("select {item} {from}"));
+        assert_eq!(e.code, whole, "{item}: {}", e.message);
+    }
+    let sql = "select f.key from @p/types (file_format => logical) t, \
+               lateral flatten(input => t.$1) f";
+    assert!(f.error(sql).message.contains("ts_utc"));
+
+    f.run("create table k (s varchar, l variant)");
+    let logical = "FILE_FORMAT = (TYPE = PARQUET USE_LOGICAL_TYPE = TRUE)";
+    f.run(&format!(
+        "COPY INTO k (s) FROM (SELECT UPPER($1:s::VARCHAR) FROM @p/types) {logical}"
+    ));
+    assert_eq!(f.texts("select s from k where s is not null"), [["X"]]);
+    let all =
+        format!("COPY INTO k (l) FROM (SELECT TO_JSON($1) FROM @p/types) {logical} FORCE = TRUE");
+    assert!(f.error(&all).message.contains("ts_utc"));
+}
+
+#[test]
+fn a_record_without_the_keys_that_are_read_is_still_a_row() {
+    let f = staged();
+    assert_eq!(
+        f.texts("select count(*) from @p/types where $1:nope is null"),
+        [["2"]]
+    );
+    let sql = "select $1:nope, $1:id::int from @p/nested order by 2";
+    let rows = f.texts(sql);
+    assert_eq!(column(&rows, 0), ["NULL"; 4]);
+    assert_eq!(column(&rows, 1), ["1", "2", "3", "4"]);
 }

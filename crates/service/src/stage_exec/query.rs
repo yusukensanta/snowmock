@@ -179,7 +179,8 @@ impl CatalogExec<'_> {
                     json_rows(origin, bytes, *json, &plan, &mut into).map(drop)
                 }
                 FileFormat::Parquet(options) => {
-                    value_rows(origin, bytes, *options, (&plan, &[]), &mut into).map(drop)
+                    value_rows(origin, bytes, *options, (&plan, &[], &read.keys), &mut into)
+                        .map(drop)
                 }
             }
             .map_err(|e| of_query(e, last))?;

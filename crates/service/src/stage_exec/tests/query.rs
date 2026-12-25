@@ -454,6 +454,12 @@ fn names_that_no_source_has_fail() {
                 "position 7\ninvalid identifier 'T.$1'",
             ),
             (
+                "select a.$1:a from @j a join @j b using (\"$1\")",
+                "002004",
+                "42601",
+                "Invalid identifier $1",
+            ),
+            (
                 "select $4097 from @c",
                 "001431",
                 "42601",

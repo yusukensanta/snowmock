@@ -19,13 +19,15 @@ use sqlparser::ast::{
     Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, JoinConstraint, JoinOperator,
     ObjectName, ObjectNamePart, OrderBy, Query, Select, SelectItem,
     SelectItemQualifiedWildcardKind, SetExpr, TableAlias, TableFactor, TableWithJoins, Value,
-    VisitMut, VisitorMut, WildcardAdditionalOptions, visit_relations,
+    Visit, VisitMut, Visitor, VisitorMut, WildcardAdditionalOptions, visit_relations,
 };
 use sqlparser::tokenizer::Span;
 
 use crate::ctes::Ctes;
 use crate::names::ObjName;
-use crate::query::{ColumnsOf, SqlQuery, column_ref, known_columns, number_repeats, parts};
+use crate::query::{
+    ColumnsOf, SqlQuery, column_ref, engine_tree, known_columns, number_repeats, parts,
+};
 use crate::stage::MAX_FIELD;
 use crate::stage::source::{StagedSource, is_staged, staged_source};
 use crate::unnamed::HIDDEN;
@@ -64,8 +66,102 @@ pub struct StagedRead {
     pub source: StagedSource,
     /// The fields `$n` that the query reads.
     pub fields: BTreeSet<usize>,
+    /// The keys of `$1` that the query reads, when it reads nothing else of it.
+    pub keys: Keys,
     /// The [`METADATA`] columns that the query reads.
     pub metadata: BTreeSet<&'static str>,
+}
+
+/// What is read of a record that is an object.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Keys {
+    /// The values of these keys (`$1:a`, `$1:b.c[0]`), and nothing else.
+    Only(BTreeSet<String>),
+    /// The record itself, or something that isn't known.
+    All,
+}
+
+impl Keys {
+    fn add(&mut self, key: Option<String>) {
+        match (&mut *self, key) {
+            (Self::Only(keys), Some(key)) => {
+                keys.insert(key);
+            }
+            _ => *self = Self::All,
+        }
+    }
+
+    /// Whether the key `name` is read.
+    #[must_use]
+    pub fn has(&self, name: &str) -> bool {
+        match self {
+            Self::Only(keys) => keys.contains(name),
+            Self::All => true,
+        }
+    }
+}
+
+/// The value and the key of a path's first step, `get(<value>, '<key>')`, as
+/// `path_access` writes it.
+fn step(expr: &Expr) -> Option<(&Expr, &str)> {
+    let Expr::Function(f) = expr else { return None };
+    let FunctionArguments::List(list) = &f.args else {
+        return None;
+    };
+    let [
+        FunctionArg::Unnamed(FunctionArgExpr::Expr(value)),
+        FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Value(key))),
+    ] = list.args.as_slice()
+    else {
+        return None;
+    };
+    match &key.value {
+        Value::SingleQuotedString(key) if f.name.to_string() == "get" => Some((value, key)),
+        _ => None,
+    }
+}
+
+/// The keys of the record `$1` that expressions over staged files read, each
+/// given as SQL text.
+///
+/// # Errors
+/// `001003` when a text is not an expression.
+pub fn keys_read<'a>(exprs: impl Iterator<Item = &'a str>) -> SfResult<Keys> {
+    struct Found {
+        keys: Keys,
+        /// The `$1` that the key before it was read from.
+        seen: Option<*const Expr>,
+    }
+    impl Visitor for Found {
+        type Break = ();
+
+        fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+            if let Some((value, key)) = step(expr)
+                && is_record(value)
+            {
+                self.keys.add(Some(key.to_string()));
+                self.seen = Some(std::ptr::from_ref(value));
+            } else if is_record(expr) && self.seen.take() != Some(std::ptr::from_ref(expr)) {
+                self.keys.add(None);
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    let mut found = Found {
+        keys: Keys::Only(BTreeSet::new()),
+        seen: None,
+    };
+    for text in exprs {
+        let expr = engine_tree(text)?;
+        let _ = Visit::visit(&expr, &mut found);
+    }
+    Ok(found.keys)
+}
+
+/// Whether `expr` is the column `$1`.
+fn is_record(expr: &Expr) -> bool {
+    matches!(expr, Expr::Identifier(_) | Expr::CompoundIdentifier(_))
+        && column_ref(expr).is_some_and(|name| number(&name.value) == Some(1))
 }
 
 /// Whether `query` reads staged files.
@@ -219,6 +315,9 @@ struct Resolver<'a> {
     frames: Vec<Frame>,
     /// How many subqueries without a name were given one.
     unnamed: usize,
+    /// The first step of the path that the cursor is in: the column that it
+    /// starts from, and the key.
+    path: Option<(*const Expr, String)>,
     found: Vec<StagedRead>,
 }
 
@@ -238,34 +337,48 @@ fn factors<'a>(tables: &'a mut TableWithJoins, into: &mut Vec<&'a mut TableFacto
     }
 }
 
-/// Whether a join in `tables` is `NATURAL`, and whether one has a `USING`.
-fn merged(tables: &TableWithJoins) -> (bool, bool) {
-    let mut found = (false, false);
-    let inner = |factor: &TableFactor| match factor {
-        TableFactor::NestedJoin {
-            table_with_joins, ..
-        } => merged(table_with_joins),
-        _ => (false, false),
-    };
-    let relations =
-        std::iter::once(&tables.relation).chain(tables.joins.iter().map(|j| &j.relation));
-    for (natural, using) in relations.map(inner) {
-        found = (found.0 || natural, found.1 || using);
-    }
-    for join in &tables.joins {
-        if let JoinOperator::Join(constraint)
-        | JoinOperator::Inner(constraint)
-        | JoinOperator::Left(constraint)
-        | JoinOperator::LeftOuter(constraint)
-        | JoinOperator::Right(constraint)
-        | JoinOperator::RightOuter(constraint)
-        | JoinOperator::FullOuter(constraint) = &join.join_operator
-        {
-            found.0 |= matches!(constraint, JoinConstraint::Natural);
-            found.1 |= matches!(constraint, JoinConstraint::Using(_));
+/// The joins of a `FROM` that merge columns by their names.
+#[derive(Default)]
+struct Merged {
+    natural: bool,
+    using: bool,
+    /// A field `$n` that a `USING` names.
+    field: Option<String>,
+}
+
+impl Merged {
+    fn read(&mut self, tables: &TableWithJoins) {
+        let joined = tables.joins.iter().map(|j| &j.relation);
+        for factor in std::iter::once(&tables.relation).chain(joined) {
+            if let TableFactor::NestedJoin {
+                table_with_joins, ..
+            } = factor
+            {
+                self.read(table_with_joins);
+            }
+        }
+        for join in &tables.joins {
+            let (JoinOperator::Join(constraint)
+            | JoinOperator::Inner(constraint)
+            | JoinOperator::Left(constraint)
+            | JoinOperator::LeftOuter(constraint)
+            | JoinOperator::Right(constraint)
+            | JoinOperator::RightOuter(constraint)
+            | JoinOperator::FullOuter(constraint)) = &join.join_operator
+            else {
+                continue;
+            };
+            match constraint {
+                JoinConstraint::Natural => self.natural = true,
+                JoinConstraint::Using(columns) => {
+                    self.using = true;
+                    let mut names = columns.iter().flat_map(parts);
+                    self.field = self.field.take().or(names.find(|n| number(n).is_some()));
+                }
+                _ => {}
+            }
         }
     }
-    found
 }
 
 /// The first argument of a call of the function `name`.
@@ -323,6 +436,7 @@ impl Resolver<'_> {
             source: staged_source(&name)?,
             name,
             fields: BTreeSet::new(),
+            keys: Keys::Only(BTreeSet::new()),
             metadata: BTreeSet::new(),
         });
         Ok(self.found.len() - 1)
@@ -396,10 +510,9 @@ impl Resolver<'_> {
     fn select(&mut self, select: &mut Select) -> SfResult<()> {
         let mut sources = Vec::new();
         let mut all = Vec::new();
-        let (mut natural, mut using) = (false, false);
+        let mut merged = Merged::default();
         for tables in &mut select.from {
-            let (n, u) = merged(tables);
-            (natural, using) = (natural || n, using || u);
+            merged.read(tables);
             factors(tables, &mut all);
         }
         let mut inputs = Vec::new();
@@ -420,12 +533,20 @@ impl Resolver<'_> {
                     ));
                 }
             }
-            if natural {
+            // The visitor doesn't get to see these names (recorded).
+            if let Some(field) = merged.field {
+                return Err(SfError::new(
+                    "002004",
+                    "42601",
+                    format!("SQL compilation error:\nInvalid identifier {field}"),
+                ));
+            }
+            if merged.natural {
                 return Err(SfError::not_supported(
                     "NATURAL JOIN with a staged location",
                 ));
             }
-            wildcards(select, &sources, &inputs, using)?;
+            wildcards(select, &sources, &inputs, merged.using)?;
         }
         self.frames.push(Frame {
             sources,
@@ -468,7 +589,13 @@ impl Resolver<'_> {
 
     /// The column `name`, qualified or not: what stands for it in the
     /// engine's query, or `None` when it stays as it is.
-    fn column(&mut self, qualifier: Option<&Ident>, name: &Ident) -> SfResult<Option<Vec<Ident>>> {
+    /// `key` is the one that is read of its value, if nothing else is.
+    fn column(
+        &mut self,
+        qualifier: Option<&Ident>,
+        name: &Ident,
+        key: Option<String>,
+    ) -> SfResult<Option<Vec<Ident>>> {
         let field = number(&name.value);
         let written = || match qualifier {
             Some(q) => format!("{}.{}", q.value, name.value),
@@ -548,6 +675,7 @@ impl Resolver<'_> {
                     let read = &mut self.found[*index];
                     if let Some(n) = field {
                         read.fields.insert(n);
+                        read.keys.add(key);
                     }
                     read.metadata
                         .extend(METADATA.iter().filter(|m| **m == name.value));
@@ -572,6 +700,16 @@ impl Resolver<'_> {
     }
 
     fn expr(&mut self, expr: &mut Expr) -> SfResult<()> {
+        if let Some((value, key)) = step(expr) {
+            self.path = Some((std::ptr::from_ref(value), key.to_string()));
+            return Ok(());
+        }
+        let at = std::ptr::from_ref(&*expr);
+        let path = self
+            .path
+            .take()
+            .filter(|(value, _)| std::ptr::eq(*value, at));
+        let key = path.map(|(_, key)| key);
         let (qualifier, name) = match &*expr {
             Expr::Identifier(name) => (None, name),
             Expr::CompoundIdentifier(ids) => match ids.as_slice() {
@@ -584,7 +722,7 @@ impl Resolver<'_> {
         if !known && qualifier.is_none() {
             return Ok(());
         }
-        if let Some(mut ids) = self.column(qualifier, name)? {
+        if let Some(mut ids) = self.column(qualifier, name, key)? {
             *expr = if ids.len() == 1 {
                 Expr::Identifier(ids.remove(0))
             } else {
@@ -856,6 +994,7 @@ impl SqlQuery {
             bodies: Vec::new(),
             frames: Vec::new(),
             unnamed: 0,
+            path: None,
             found: Vec::new(),
         };
         if let ControlFlow::Break(e) = VisitMut::visit(&mut *out.query, &mut resolver) {
