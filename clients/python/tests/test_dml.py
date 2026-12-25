@@ -196,7 +196,6 @@ def test_errors_and_nothing_changes(cur, sql, errno):
     [
         "delete from orders using orders o where orders.id = o.id",
         "update orders set price = o.price from orders o where orders.id = o.id",
-        "merge into orders using orders o on orders.id = o.id when matched then delete",
         "update orders set (price, note) = (1, 'x')",
     ],
 )

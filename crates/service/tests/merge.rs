@@ -1,0 +1,782 @@
+//! `MERGE` through the service: the statements of `scripts/record/cases/round1/12_merge.sql`
+//! and what snowmock answers. None of it is recorded from Snowflake yet; the
+//! open points are listed in `docs/internals/merge.md`.
+
+#![allow(clippy::unwrap_used)]
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use snowmock_core::{SfError, SfType, Timestamp, Value, VirtualClock};
+use snowmock_service::{Bind, Credentials, QueryOutcome, RequestedContext, Service, StatementKind};
+
+struct Session {
+    svc: Service,
+    token: String,
+}
+
+/// A session in a new database.
+fn session() -> Session {
+    let svc = Service::new(Arc::new(VirtualClock::starting_at(Timestamp::from_micros(
+        0,
+    ))));
+    let token = svc
+        .login(
+            &Credentials {
+                account: None,
+                user: Some("merge".into()),
+            },
+            &RequestedContext::default(),
+        )
+        .unwrap()
+        .session_token;
+    let session = Session { svc, token };
+    session.run("create database d");
+    session
+}
+
+impl Session {
+    fn run(&self, sql: &str) -> QueryOutcome {
+        self.svc
+            .execute(&self.token, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {}", e.error))
+    }
+
+    fn all(&self, statements: &[&str]) {
+        for sql in statements {
+            self.run(sql);
+        }
+    }
+
+    fn error(&self, sql: &str) -> SfError {
+        match self.svc.execute(&self.token, sql) {
+            Err(e) => e.error,
+            Ok(out) => panic!("{sql}: {:?}", out.rows),
+        }
+    }
+
+    /// A result's rows as text, one string per row: `1|x|NULL`.
+    fn rows(&self, sql: &str) -> Vec<String> {
+        cells(&self.run(sql))
+    }
+
+    /// A MERGE's column names (without `number of rows `) and its counts.
+    fn merge(&self, sql: &str) -> (Vec<String>, Vec<String>) {
+        let out = self.run(sql);
+        assert_eq!(out.kind, StatementKind::Merge, "{sql}");
+        for column in &out.columns {
+            assert_eq!((column.ty, column.nullable), (SfType::INTEGER, false));
+        }
+        let names = out
+            .columns
+            .iter()
+            .map(|c| c.name.strip_prefix("number of rows ").unwrap().to_string())
+            .collect();
+        (names, cells(&out))
+    }
+}
+
+fn cells(out: &QueryOutcome) -> Vec<String> {
+    out.rows
+        .iter()
+        .map(|row| {
+            row.iter()
+                .map(|v| match v {
+                    Value::Null => "NULL".to_string(),
+                    Value::Text(t) => t.clone(),
+                    Value::Boolean(b) => b.to_string(),
+                    Value::Number { unscaled, scale: 0 } => unscaled.to_string(),
+                    Value::Number { unscaled, scale } => format!("{unscaled}e-{scale}"),
+                    other => format!("{other:?}"),
+                })
+                .collect::<Vec<_>>()
+                .join("|")
+        })
+        .collect()
+}
+
+fn counts(names: &[&str], row: &str) -> (Vec<String>, Vec<String>) {
+    (
+        names.iter().map(ToString::to_string).collect(),
+        vec![row.to_string()],
+    )
+}
+
+#[test]
+fn the_result_has_one_count_for_each_kind_of_action_the_statement_names() {
+    let s = session();
+    s.all(&[
+        "create table m1 (id int, v varchar)",
+        "create table m1_src (id int, v varchar)",
+        "insert into m1 values (1, 'a'), (2, 'b'), (3, 'c')",
+        "insert into m1_src values (2, 'B'), (3, 'C'), (4, 'D'), (5, 'E')",
+    ]);
+    let on = "merge into m1 using m1_src s on m1.id = s.id";
+    let insert = "when not matched then insert (id, v) values (s.id, s.v)";
+    assert_eq!(
+        s.merge(&format!("{on} {insert}")),
+        counts(&["inserted"], "2")
+    );
+    assert_eq!(
+        s.merge(&format!("{on} when matched then update set v = s.v")),
+        counts(&["updated"], "4")
+    );
+    assert_eq!(
+        s.merge(&format!("{on} when matched then delete")),
+        counts(&["deleted"], "4")
+    );
+    assert_eq!(s.rows("select * from m1 order by id"), ["1|a"]);
+    assert_eq!(
+        s.merge(&format!(
+            "{on} when matched then update set v = s.v {insert}"
+        )),
+        counts(&["inserted", "updated"], "4|0")
+    );
+    assert_eq!(
+        s.merge(&format!("{on} when matched then delete {insert}")),
+        counts(&["inserted", "deleted"], "0|4")
+    );
+    assert_eq!(
+        s.merge(&format!(
+            "{on} when matched and s.id = 2 then delete when matched then update set v = 'upd' {insert}"
+        )),
+        counts(&["inserted", "updated", "deleted"], "4|0|0")
+    );
+    assert_eq!(
+        s.rows("select * from m1 order by id"),
+        ["1|a", "2|B", "3|C", "4|D", "5|E"]
+    );
+    assert_eq!(
+        s.merge(&format!(
+            "{on} when matched and s.id = 3 then update set v = 'three' when matched and s.id = 4 then delete"
+        )),
+        counts(&["updated", "deleted"], "1|1")
+    );
+    assert_eq!(
+        s.rows("select * from m1 order by id"),
+        ["1|a", "2|B", "3|three", "5|E"]
+    );
+}
+
+#[test]
+fn the_first_clause_whose_condition_holds_takes_the_row() {
+    let s = session();
+    s.all(&[
+        "create table m2 (id int, v varchar, n int)",
+        "create table m2_src (id int, v varchar, n int)",
+        "insert into m2 values (1, 'a', 1), (2, 'b', 2), (3, 'c', null), (4, 'd', 4)",
+        "insert into m2_src values (1, 'A', 10), (2, 'B', null), (3, 'C', 30), (5, 'E', 50), (6, 'F', null), (7, 'G', 70)",
+    ]);
+    // A condition that is NULL (row 2) doesn't hold; row 5 is taken by no clause.
+    assert_eq!(
+        s.merge(
+            "merge into m2 t using m2_src s on t.id = s.id \
+             when matched and s.n > 5 then update set v = s.v, n = s.n \
+             when matched and t.n > 100 then delete \
+             when not matched and s.n > 60 then insert (id, v, n) values (s.id, s.v, s.n) \
+             when not matched and s.n is null then insert (id, v) values (s.id, 'null n')"
+        ),
+        counts(&["inserted", "updated", "deleted"], "2|2|0")
+    );
+    assert_eq!(
+        s.rows("select * from m2 order by id"),
+        [
+            "1|A|10",
+            "2|b|2",
+            "3|C|30",
+            "4|d|4",
+            "6|null n|NULL",
+            "7|G|70"
+        ]
+    );
+    // Every expression reads the rows as they were before the statement.
+    assert_eq!(
+        s.merge(
+            "merge into m2 t using m2_src s on t.id = s.id \
+             when matched and t.n = s.n then delete \
+             when matched then update set n = -1, v = t.v || t.n"
+        ),
+        counts(&["updated", "deleted"], "2|3")
+    );
+    assert_eq!(
+        s.rows("select * from m2 order by id"),
+        ["2|b2|-1", "4|d|4", "6|NULL|-1"]
+    );
+}
+
+#[test]
+fn an_insert_gives_the_columns_it_leaves_out_their_default() {
+    let s = session();
+    s.all(&[
+        "create table m4 (id int, v varchar default 'dflt', n int not null default 7)",
+        "create table m4_src (id int, v varchar)",
+        "insert into m4_src values (1, 'A'), (2, 'B'), (3, 'C'), (4, 'D')",
+    ]);
+    let on = "merge into m4 using m4_src s on m4.id = s.id when not matched";
+    for (clause, n) in [
+        ("and s.id = 1 then insert values (s.id, s.v, 1)", "1"),
+        ("and s.id = 2 then insert (id) values (s.id)", "1"),
+        (
+            "and s.id = 3 then insert (id, v, n) values (s.id, default, default)",
+            "1",
+        ),
+    ] {
+        assert_eq!(s.merge(&format!("{on} {clause}")), counts(&["inserted"], n));
+    }
+    assert_eq!(
+        s.rows("select * from m4 order by id"),
+        ["1|A|1", "2|dflt|7", "3|dflt|7"]
+    );
+    for (clause, code) in [
+        ("then insert values (s.id, s.v)", "002020"),
+        ("then insert (id, v) values (s.id)", "002020"),
+        ("then insert (id, n) values (s.id, null)", "100072"),
+        // An INSERT reads the source only.
+        ("then insert (id, v) values (s.id, m4.v)", "000904"),
+        ("and m4.id is null then insert (id) values (s.id)", "000904"),
+        ("then insert (id, n) values (s.id, n)", "000904"),
+        ("then insert (id, nope) values (s.id, 1)", "000904"),
+        ("then insert (id, id) values (s.id, 1)", "SNOWMOCK-0001"),
+    ] {
+        assert_eq!(s.error(&format!("{on} {clause}")).code, code, "{clause}");
+    }
+    assert_eq!(s.rows("select count(*) from m4"), ["3"]);
+    // A name that both sides have is the source's.
+    assert_eq!(
+        s.merge(&format!("{on} then insert (id, v) values (id, v || '!')")),
+        counts(&["inserted"], "1")
+    );
+    assert_eq!(s.rows("select * from m4 where id = 4"), ["4|D!|7"]);
+}
+
+#[test]
+fn a_target_row_that_several_source_rows_change_fails_by_default() {
+    let s = session();
+    s.all(&[
+        "create table m5 (id int, v varchar)",
+        "create table m5_src (id int, v varchar)",
+        "insert into m5 values (1, 'a'), (2, 'b')",
+        "insert into m5_src values (1, 'X'), (1, 'Y'), (3, 'P'), (3, 'Q')",
+    ]);
+    let on = "merge into m5 using m5_src s on m5.id = s.id";
+    let e = s.error(&format!("{on} when matched then update set v = s.v"));
+    assert_eq!(
+        (e.code.as_str(), e.sqlstate.as_str(), e.message.as_str()),
+        (
+            "100090",
+            "42P18",
+            "Duplicate row detected during DML action"
+        )
+    );
+    // Also when every source row would write the same value.
+    let same = format!("{on} when matched then update set v = 'same'");
+    assert_eq!(s.error(&same).code, "100090");
+    let both = format!(
+        "{on} when matched and s.v = 'X' then update set v = 'upd' when matched and s.v = 'Y' then delete"
+    );
+    assert_eq!(s.error(&both).code, "100090");
+    assert_eq!(s.rows("select * from m5 order by id"), ["1|a", "2|b"]);
+    // One source row is left by the condition: nothing is ambiguous.
+    assert_eq!(
+        s.merge(&format!(
+            "{on} when matched and s.v = 'X' then update set v = s.v"
+        )),
+        counts(&["updated"], "1")
+    );
+    // Source rows that find no target row are all inserted.
+    assert_eq!(
+        s.merge(&format!(
+            "{on} when not matched then insert (id, v) values (s.id, s.v)"
+        )),
+        counts(&["inserted"], "2")
+    );
+    assert_eq!(
+        s.rows("select * from m5 order by id, v"),
+        ["1|X", "2|b", "3|P", "3|Q"]
+    );
+    // One source row for two target rows changes both.
+    assert_eq!(
+        s.merge(
+            "merge into m5 using (select distinct id from m5_src) s on m5.id = s.id \
+             when matched then update set v = 'dup target'"
+        ),
+        counts(&["updated"], "3")
+    );
+    // Deleted by two source rows is deleted once.
+    assert_eq!(
+        s.merge(&format!("{on} when matched and m5.id = 1 then delete")),
+        counts(&["deleted"], "1")
+    );
+    // With the parameter off, one of the source rows is used.
+    s.run("alter session set error_on_nondeterministic_merge = false");
+    assert_eq!(s.merge(&same), counts(&["updated"], "2"));
+    assert_eq!(
+        s.rows("select * from m5 order by id, v"),
+        ["2|b", "3|same", "3|same"]
+    );
+    s.run("alter session unset error_on_nondeterministic_merge");
+    assert_eq!(s.error(&same).code, "100090");
+}
+
+#[test]
+fn null_keys_match_only_with_a_null_safe_condition() {
+    let s = session();
+    s.all(&[
+        "create table m7 (id int, v varchar)",
+        "create table m7_src (id int, v varchar)",
+        "insert into m7 values (null, 'target null'), (1, 'a')",
+        "insert into m7_src values (null, 'source null'), (1, 'A')",
+    ]);
+    assert_eq!(
+        s.merge(
+            "merge into m7 t using m7_src s on t.id = s.id \
+             when matched then update set v = s.v \
+             when not matched then insert (id, v) values (s.id, s.v)"
+        ),
+        counts(&["inserted", "updated"], "1|1")
+    );
+    assert_eq!(
+        s.rows("select * from m7 order by id, v"),
+        ["1|A", "NULL|source null", "NULL|target null"]
+    );
+    assert_eq!(
+        s.merge(
+            "merge into m7 t using m7_src s on t.id is not distinct from s.id and t.v = s.v \
+             when matched then delete"
+        ),
+        counts(&["deleted"], "2")
+    );
+    assert_eq!(s.rows("select * from m7"), ["NULL|target null"]);
+}
+
+#[test]
+fn the_source_is_a_table_a_subquery_or_the_target_itself() {
+    let s = session();
+    s.all(&[
+        "create table m8 (id int, v varchar)",
+        "create table m8_empty (id int, v varchar)",
+        "insert into m8 values (1, 'a'), (2, 'b')",
+    ]);
+    let upsert = "when matched then update set v = s.v when not matched then insert (id, v) values (s.id, s.v)";
+    assert_eq!(
+        s.merge(&format!(
+            "merge into m8 using m8_empty s on m8.id = s.id {upsert}"
+        )),
+        counts(&["inserted", "updated"], "0|0")
+    );
+    assert_eq!(
+        s.merge(
+            "merge into m8 using (select 3 as id, 'c' as v) s on false \
+             when not matched then insert (id, v) values (s.id, s.v)"
+        ),
+        counts(&["inserted"], "1")
+    );
+    assert_eq!(
+        s.merge(
+            "merge into m8 using (select 9 as id) s on true when matched then update set v = 'all'"
+        ),
+        counts(&["updated"], "3")
+    );
+    assert_eq!(
+        s.merge(&format!(
+            "merge into d.public.m8 using (select * from (values (1, 'one'), (4, 'four')) as x (id, v)) s \
+             on m8.id = s.id {upsert}"
+        )),
+        counts(&["inserted", "updated"], "1|1")
+    );
+    assert_eq!(
+        s.rows("select * from m8 order by id"),
+        ["1|one", "2|all", "3|all", "4|four"]
+    );
+    // The source reads the table as it was before the statement.
+    assert_eq!(
+        s.merge("merge into m8 using m8 s on m8.id = s.id + 1 when matched then update set v = s.v || '+'"),
+        counts(&["updated"], "3")
+    );
+    assert_eq!(
+        s.rows("select * from m8 order by id"),
+        ["1|one", "2|one+", "3|all+", "4|all+"]
+    );
+    assert_eq!(
+        s.merge("merge into m8 t using m8 s on t.id = s.id when matched and s.id > 2 then delete"),
+        counts(&["deleted"], "2")
+    );
+    // A subquery without an alias; its columns have no qualifier.
+    assert_eq!(
+        s.merge("merge into m8 using (select 1 as k) on m8.id = k when matched then update set v = 'k' || k"),
+        counts(&["updated"], "1")
+    );
+    assert_eq!(s.rows("select * from m8 order by id"), ["1|k1", "2|one+"]);
+    // A statement that changes nothing writes no version.
+    assert_eq!(
+        s.merge("merge into m8 using (select 7 as id) s on m8.id = s.id when matched then delete"),
+        counts(&["deleted"], "0")
+    );
+}
+
+#[test]
+fn values_are_converted_and_checked_as_in_insert_and_update() {
+    let s = session();
+    s.all(&[
+        "create table m9 (id int not null, n number(4,1), s varchar(3) not null)",
+        "create table m9_src (id varchar, n varchar, s varchar)",
+        "insert into m9 values (1, 1.0, 'a')",
+        "insert into m9_src values ('1', '2.25', 'b'), ('2', '3.35', 'c')",
+    ]);
+    let on = "merge into m9 using m9_src s on m9.id = s.id";
+    assert_eq!(
+        s.merge(&format!(
+            "{on} when matched then update set n = s.n, s = s.s \
+             when not matched then insert (id, n, s) values (s.id, s.n, s.s)"
+        )),
+        counts(&["inserted", "updated"], "1|1")
+    );
+    assert_eq!(
+        s.rows("select id, n::varchar, s from m9 order by id"),
+        ["1|2.3|b", "2|3.4|c"]
+    );
+    for (sql, code) in [
+        (
+            format!("{on} when matched then update set s = 'long!'"),
+            "100074",
+        ),
+        (
+            format!("{on} when matched then update set n = 12345"),
+            "100038",
+        ),
+        (
+            format!("{on} when matched and s.id = '2' then update set s = null"),
+            "100072",
+        ),
+        (
+            "merge into m9 using (select 5 as id) s on m9.id = s.id \
+             when not matched then insert (id, n) values (s.id, 1)"
+                .to_string(),
+            "100072",
+        ),
+    ] {
+        assert_eq!(s.error(&sql).code, code, "{sql}");
+    }
+    assert_eq!(
+        s.rows("select count(*) from m9 where s in ('b', 'c')"),
+        ["2"]
+    );
+}
+
+#[test]
+fn names_that_do_not_resolve_fail_as_in_a_select() {
+    let s = session();
+    s.all(&[
+        "create table m10 (id int, v varchar)",
+        "create table m10_src (id int, v varchar)",
+        "insert into m10 values (1, 'a')",
+        "insert into m10_src values (1, 'A')",
+    ]);
+    let on = "merge into m10 using m10_src s on m10.id = s.id";
+    for (sql, code) in [
+        (
+            "merge into nope using m10_src s on nope.id = s.id when matched then delete"
+                .to_string(),
+            "002003",
+        ),
+        (
+            "merge into m10 using nope s on m10.id = s.id when matched then delete".to_string(),
+            "002003",
+        ),
+        (
+            "merge into m10 using m10_src s on id = s.id when matched then delete".to_string(),
+            "002028",
+        ),
+        (format!("{on} when matched then update set v = v"), "002028"),
+        (
+            format!("{on} when matched then update set nope = 1"),
+            "000904",
+        ),
+        (
+            format!("{on} when matched then update set v = 'a', v = 'b'"),
+            "SNOWMOCK-0001",
+        ),
+        (
+            "merge into m10 using m10_src s on m10.id = s.nope when matched then delete"
+                .to_string(),
+            "000904",
+        ),
+        (
+            "merge into m10 using m10_src s when matched then delete".to_string(),
+            "001003",
+        ),
+        (
+            "merge m10 using m10_src s on m10.id = s.id when matched then delete".to_string(),
+            "SNOWMOCK-0001",
+        ),
+    ] {
+        assert_eq!(s.error(&sql).code, code, "{sql}");
+    }
+    // The target's columns take its name or its alias as a qualifier.
+    assert_eq!(
+        s.merge(&format!("{on} when matched then update set m10.v = s.v")),
+        counts(&["updated"], "1")
+    );
+    assert_eq!(
+        s.merge("merge into m10 t using m10_src s on t.id = s.id when matched then update set t.v = s.v || '!'"),
+        counts(&["updated"], "1")
+    );
+    assert_eq!(s.rows("select * from m10"), ["1|A!"]);
+}
+
+#[test]
+fn binds_keep_their_positions_and_a_describe_changes_nothing() {
+    let s = session();
+    s.all(&[
+        "create table t (id int, v varchar, added varchar default 'yes')",
+        "insert into t (id, v) values (1, 'a'), (2, 'b')",
+    ]);
+    let sql = "merge into t using (select ? as id, ? as v) s on t.id = s.id \
+               when matched and t.v <> ? then update set v = s.v || ? \
+               when not matched then insert (id, v) values (s.id, ?)";
+    let binds = |id: &str| {
+        BTreeMap::from([
+            (1, Bind::new("FIXED", Some(id))),
+            (2, Bind::new("TEXT", Some("new"))),
+            (3, Bind::new("TEXT", Some("zz"))),
+            (4, Bind::new("TEXT", Some("!"))),
+            (5, Bind::new("TEXT", Some("ins"))),
+        ])
+    };
+    let described = s.svc.describe(&s.token, sql, &BTreeMap::new()).unwrap();
+    assert_eq!(described.bind_count, 5);
+    assert_eq!(
+        described
+            .columns
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect::<Vec<_>>(),
+        ["number of rows inserted", "number of rows updated"]
+    );
+    assert_eq!(described.rows, Vec::<Vec<Value>>::new());
+    assert_eq!(
+        s.rows("select * from t order by id"),
+        ["1|a|yes", "2|b|yes"]
+    );
+    for (id, row) in [("1", "0|1"), ("3", "1|0")] {
+        let out = s.svc.execute_with_binds(&s.token, sql, &binds(id)).unwrap();
+        assert_eq!(cells(&out), [row]);
+    }
+    assert_eq!(
+        s.rows("select * from t order by id"),
+        ["1|new!|yes", "2|b|yes", "3|ins|yes"]
+    );
+    let missing = s
+        .svc
+        .execute_with_binds(&s.token, sql, &BTreeMap::new())
+        .unwrap_err();
+    assert_eq!(missing.error.code, "002049");
+}
+
+#[test]
+fn the_shape_dbt_sends_for_an_incremental_model_works() {
+    let s = session();
+    s.all(&[
+        "create schema analytics",
+        "create table d.analytics.orders (id int, status varchar, amount number(10,2), updated_at timestamp_ntz)",
+        "insert into d.analytics.orders values (1, 'new', 10, '2024-01-01'), (2, 'new', 20, '2024-01-01')",
+        "create table d.analytics.orders__dbt_tmp (id int, status varchar, amount number(10,2), updated_at timestamp_ntz)",
+        "insert into d.analytics.orders__dbt_tmp values (2, 'paid', 20, '2024-01-02'), (3, 'new', 30, '2024-01-02')",
+    ]);
+    let out = s.run(
+        r#"merge into d.analytics.orders as DBT_INTERNAL_DEST
+        using d.analytics.orders__dbt_tmp as DBT_INTERNAL_SOURCE
+        on ((DBT_INTERNAL_SOURCE.id = DBT_INTERNAL_DEST.id))
+
+    when matched then update set
+        "ID" = DBT_INTERNAL_SOURCE."ID","STATUS" = DBT_INTERNAL_SOURCE."STATUS","AMOUNT" = DBT_INTERNAL_SOURCE."AMOUNT","UPDATED_AT" = DBT_INTERNAL_SOURCE."UPDATED_AT"
+
+    when not matched then insert
+        ("ID", "STATUS", "AMOUNT", "UPDATED_AT")
+    values
+        ("ID", "STATUS", "AMOUNT", "UPDATED_AT")
+"#,
+    );
+    assert_eq!(cells(&out), ["1|1"]);
+    assert_eq!(
+        s.rows("select id, status, amount::int, updated_at::date::varchar from d.analytics.orders order by id"),
+        ["1|new|10|2024-01-01", "2|paid|20|2024-01-02", "3|new|30|2024-01-02"]
+    );
+}
+
+#[test]
+fn what_the_note_says_about_the_edges_holds() {
+    let s = session();
+    s.all(&[
+        "create table m11 (id int, v varchar, n int)",
+        "create table m11_src (id int, v varchar)",
+        "insert into m11 values (1, 'a', 1)",
+        "insert into m11_src values (1, 'not a number'), (2, '22')",
+    ]);
+    let on = "merge into m11 using m11_src s on m11.id = s.id";
+    // An INSERT's values are computed for every source row, so the value of
+    // the matched row fails the statement; a condition keeps it away.
+    let insert = "then insert (id, n) values (s.id, s.v::int)";
+    assert_eq!(
+        s.error(&format!("{on} when not matched {insert}")).code,
+        "100038"
+    );
+    assert_eq!(
+        s.merge(&format!("{on} when not matched and s.id = 2 {insert}")),
+        counts(&["inserted"], "1")
+    );
+    // An UPDATE's values are computed for the rows its clause takes only.
+    assert_eq!(
+        s.merge(&format!(
+            "{on} when matched and s.id > 1 then update set n = s.v::int + 1"
+        )),
+        counts(&["updated"], "1")
+    );
+    assert_eq!(
+        s.rows("select * from m11 order by id"),
+        ["1|a|1", "2|NULL|23"]
+    );
+    for (sql, code) in [
+        (
+            "merge into m11 using m11 on m11.id = m11.id when matched then delete",
+            "SNOWMOCK-0001",
+        ),
+        (
+            "merge into m11 using m11_src s on 'abc' when matched then delete",
+            "SNOWMOCK-0001",
+        ),
+        (
+            "merge into m11 using m11_src s on m11.id = s.id when not matched then insert (id) values (count(*))",
+            "SNOWMOCK-0001",
+        ),
+        (
+            "merge into m11 using table(flatten(1)) s on m11.id = s.id when matched then delete",
+            "SNOWMOCK-0001",
+        ),
+        (
+            "merge into m11 using m11_src s on m11.id = s.id when matched then update all by name",
+            "SNOWMOCK-0001",
+        ),
+    ] {
+        assert_eq!(s.error(sql).code, code, "{sql}");
+    }
+    // The names the query uses can't be a column's.
+    s.run("create table odd (id int, \"__SNOWMOCK_ROW\" int)");
+    s.run("insert into odd values (1, 1)");
+    s.error("merge into odd using m11_src s on odd.id = s.id when matched then update set id = 5");
+    assert_eq!(s.rows("select * from odd"), ["1|1"]);
+    // Columns added and dropped since the rows were written.
+    s.all(&[
+        "alter table m11 add column extra int default 5",
+        "alter table m11 drop column v",
+    ]);
+    assert_eq!(
+        s.merge(&format!(
+            "{on} when matched then update set n = 0 when not matched then insert (id) values (s.id)"
+        )),
+        counts(&["inserted", "updated"], "0|2")
+    );
+    assert_eq!(s.rows("select * from m11 order by id"), ["1|0|5", "2|0|5"]);
+    // The target's full name as a qualifier.
+    assert_eq!(
+        s.merge("merge into m11 using m11_src s on d.public.m11.id = s.id when matched and public.m11.id = 2 then delete"),
+        counts(&["deleted"], "1")
+    );
+}
+
+#[test]
+fn empty_sides_and_a_merge_that_leaves_no_row() {
+    let s = session();
+    s.all(&[
+        "create table t (id int, v varchar)",
+        "create table src (id int, v varchar)",
+        "insert into src values (1, 'a'), (2, 'b')",
+    ]);
+    let upsert = "when matched then update set v = s.v when not matched then insert (id, v) values (s.id, s.v)";
+    // An empty target: every source row is new, whatever the condition.
+    assert_eq!(
+        s.merge(&format!("merge into t using src s on true {upsert}")),
+        counts(&["inserted", "updated"], "2|0")
+    );
+    assert_eq!(s.rows("select * from t order by id"), ["1|a", "2|b"]);
+    // Every row is deleted, and the table takes rows again.
+    assert_eq!(
+        s.merge("merge into t using t s on t.id = s.id when matched then delete"),
+        counts(&["deleted"], "2")
+    );
+    assert_eq!(s.rows("select count(*) from t"), ["0"]);
+    assert_eq!(
+        s.merge(&format!("merge into t using src s on false {upsert}")),
+        counts(&["inserted", "updated"], "2|0")
+    );
+    assert_eq!(
+        s.merge(&format!(
+            "merge into t using (select * from src where false) s on t.id = s.id {upsert}"
+        )),
+        counts(&["inserted", "updated"], "0|0")
+    );
+    assert_eq!(s.rows("select * from t order by id"), ["1|a", "2|b"]);
+}
+
+/// The names the query uses, as columns of the target or the source: the
+/// statement fails or does what it says, and never reads the wrong column.
+#[test]
+fn columns_named_like_the_query_s_own_never_change_the_result() {
+    for name in [
+        "__SNOWMOCK_ROW",
+        "__SNOWMOCK_SOURCE",
+        "__SNOWMOCK_INSERT",
+        "__SNOWMOCK_CLAUSE",
+        "__SNOWMOCK_SET_0",
+        "__SNOWMOCK_SET_1",
+    ] {
+        for odd_target in [true, false] {
+            let s = session();
+            let (target, source) = if odd_target { (name, "x") } else { ("x", name) };
+            s.all(&[
+                &format!("create table t (id int, \"{target}\" boolean)"),
+                &format!("create table src (id int, \"{source}\" boolean)"),
+                "insert into t values (1, false), (2, false)",
+                "insert into src values (1, false), (3, false)",
+            ]);
+            let sql = "merge into t using src s on t.id = s.id \
+                       when matched then update set id = s.id + 10 \
+                       when not matched then insert (id) values (s.id)";
+            match s.svc.execute(&s.token, sql) {
+                Ok(out) => {
+                    assert_eq!(cells(&out), ["1|1"], "{name} {odd_target}");
+                    assert_eq!(
+                        s.rows("select * from t order by id"),
+                        ["2|false", "3|NULL", "11|false"],
+                        "{name} {odd_target}"
+                    );
+                }
+                Err(_) => assert_eq!(
+                    s.rows("select * from t order by id"),
+                    ["1|false", "2|false"],
+                    "{name} {odd_target}"
+                ),
+            }
+        }
+    }
+}
+
+#[test]
+fn a_rollback_takes_a_merge_back_out() {
+    let s = session();
+    s.all(&[
+        "create table t (id int, v varchar)",
+        "insert into t values (1, 'a'), (2, 'b')",
+        "begin",
+    ]);
+    assert_eq!(
+        s.merge(
+            "merge into t using (select 2 as id union all select 3) s on t.id = s.id \
+             when matched then delete when not matched then insert (id, v) values (s.id, 'new')"
+        ),
+        counts(&["inserted", "deleted"], "1|1")
+    );
+    assert_eq!(s.rows("select * from t order by id"), ["1|a", "3|new"]);
+    s.run("rollback");
+    assert_eq!(s.rows("select * from t order by id"), ["1|a", "2|b"]);
+}
