@@ -35,7 +35,7 @@ use arrow::datatypes::{
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::{DFSchema, ScalarValue, internal_err};
-use datafusion::error::Result;
+use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::expr::{Cast, ScalarFunction};
 use datafusion::logical_expr::{
     ColumnarValue, Expr, ExprSchemable, LogicalPlan, ReturnFieldArgs, ScalarFunctionArgs,
@@ -45,6 +45,7 @@ use datafusion::optimizer::AnalyzerRule;
 
 use crate::date_trunc::civil_from_days;
 use crate::ltz::{input_schema, map_named};
+use crate::{ColumnSpec, assign, detect, sf_type_of};
 
 const DAY: i128 = 86_400_000_000_000;
 
@@ -242,7 +243,14 @@ fn is_ours(value: &Expr, to: &DataType, schema: &DFSchema) -> Result<bool> {
 /// types an `INSERT` writes them to, read again. A query has no such columns.
 /// It comes after [`crate::ltz::rewrite`], which writes the cells that are a
 /// `TIMESTAMP_LTZ` and can change which ones are.
-pub(crate) fn exact_cells(plan: LogicalPlan, columns: &[DataType]) -> Result<LogicalPlan> {
+///
+/// A number isn't a date, though its text can be read as one. So a cell with a
+/// number for such a column fails here, with the types of the two.
+pub(crate) fn exact_cells(
+    plan: LogicalPlan,
+    columns: &[ColumnSpec],
+    types: &[DataType],
+) -> Result<LogicalPlan> {
     if columns.is_empty() {
         return Ok(plan);
     }
@@ -253,11 +261,20 @@ pub(crate) fn exact_cells(plan: LogicalPlan, columns: &[DataType]) -> Result<Log
         let schema = DFSchema::empty();
         let mut changed = false;
         for row in &mut values.values {
-            for (cell, to) in row.iter_mut().zip(columns) {
+            for (cell, (column, to)) in row.iter_mut().zip(columns.iter().zip(types)) {
                 // A cell that the rewrite before this one changed keeps its name.
                 let mut cell = cell;
                 while let Expr::Alias(alias) = cell {
                     cell = alias.expr.as_mut();
+                }
+                if let Expr::Cast(c) = cell
+                    && detect::reads(to)
+                    && let from = c.expr.get_type(&schema)?
+                    && from.is_numeric()
+                {
+                    sf_type_of(&from)
+                        .and_then(|from| assign::check_type(column, from))
+                        .map_err(|e| DataFusionError::External(Box::new(e)))?;
                 }
                 if let Expr::Cast(c) = cell
                     && !to.is_string()
