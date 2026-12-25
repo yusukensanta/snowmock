@@ -221,14 +221,9 @@ pub(crate) fn upload_response(
     client: Client,
 ) -> UploadResponseData {
     let session = session_info(&out.context);
-    let presigned_url = client.old_python_connector.then(|| {
-        let name = upload.source.rsplit(['/', '\\']).next().unwrap_or_default();
-        let mut url = file_url(base, &upload.location, name);
-        if !upload.overwrite {
-            url.push_str(crate::storage::ONLY_NEW);
-        }
-        url
-    });
+    let presigned_url = client
+        .old_python_connector
+        .then(|| upload_url(upload, base));
     UploadResponseData {
         command: "UPLOAD".to_string(),
         src_locations: vec![upload.source.clone()],
@@ -265,6 +260,27 @@ fn file_url(base: &str, location: &str, name: &str) -> String {
         "{base}{STORAGE_PATH}/{}",
         utf8_percent_encode(&key, ESCAPED)
     )
+}
+
+/// The URL that an old Python connector uploads one file of `upload` to.
+///
+/// For a `PUT` in SQL it asks again for each file, by the name in the stage
+/// alone, and uses only those answers. `write_pandas` doesn't: all its files
+/// go to the URL of the first answer. For a pattern that would leave one file
+/// of many, so it gets a URL that is not found and says why.
+fn upload_url(upload: &Upload, base: &str) -> String {
+    let (dir, name) = upload
+        .source
+        .rsplit_once(['/', '\\'])
+        .unwrap_or(("", &upload.source));
+    if !dir.is_empty() && name.contains(['*', '?', '[']) {
+        return format!("{base}/snowmock-needs-one-PUT-for-each-file-from-this-connector");
+    }
+    let mut url = file_url(base, &upload.location, name);
+    if !upload.overwrite {
+        url.push_str(crate::storage::ONLY_NEW);
+    }
+    url
 }
 
 /// snowmock itself as the place of a stage's files, for a driver that

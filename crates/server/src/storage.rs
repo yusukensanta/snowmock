@@ -533,6 +533,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn connector_4_can_t_upload_many_files_to_one_url() {
+        let app = app();
+        let token = session(&app).await;
+        let url = |res: &Value| target(&res["data"]["stageInfo"]["presignedUrl"]).to_string();
+        let res = sql_4x(&app, &token, "PUT 'file:///tmp/x/*' @s").await;
+        let status = upload(&app, &url(&res), b"x", &[]).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        // The name of one file, in the PUT that the connector sends for it.
+        let res = sql_4x(&app, &token, "PUT 'file://a[1].csv' @s").await;
+        let status = upload(&app, &url(&res), b"x", &[]).await;
+        assert_eq!(status, StatusCode::OK);
+        let listed = sql(&app, &token, "LIST @s").await;
+        assert_eq!(listed["data"]["rowset"][0][0], "s/a[1].csv");
+    }
+
+    #[tokio::test]
     async fn connector_4_gets_a_url_for_each_download() {
         let app = app();
         let token = session(&app).await;

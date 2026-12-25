@@ -97,6 +97,15 @@ pub struct CopyField {
 /// `KEY = value` options in the order written, keys upper-case.
 pub type Options = Vec<(String, OptionValue)>;
 
+/// Where a `PUT` puts files.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PutLocation {
+    /// A location in the statement.
+    Written(StageLocation),
+    /// `?`: the bind at this position holds the text of one.
+    Bind(usize),
+}
+
 /// `PUT file://<path> <location> [options]`
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Put {
@@ -104,7 +113,7 @@ pub struct Put {
     /// driver reads it.
     pub source: String,
     /// Where the files go.
-    pub location: StageLocation,
+    pub location: PutLocation,
     /// `PARALLEL`, `AUTO_COMPRESS`, `SOURCE_COMPRESSION`, `OVERWRITE`.
     pub options: Options,
 }
@@ -732,7 +741,13 @@ fn file_url(s: &mut Scanner<'_>, statement: &str) -> SfResult<String> {
 
 fn put(s: &mut Scanner<'_>) -> SfResult<Compiled> {
     let source = file_url(s, "PUT")?;
-    let location = s.location()?;
+    let at = (s.pos, s.binds);
+    let location = if let Some(Tok::Placeholder(position)) = s.next()? {
+        PutLocation::Bind(position)
+    } else {
+        (s.pos, s.binds) = at;
+        PutLocation::Written(s.location()?)
+    };
     let options = s.options()?;
     s.end()?;
     Ok(Compiled::Put(Put {
@@ -1145,7 +1160,7 @@ mod tests {
             compiled("PUT file:///tmp/data/a*.csv @my_stage"),
             Compiled::Put(Put {
                 source: "file:///tmp/data/a*.csv".into(),
-                location: named(&["MY_STAGE"], ""),
+                location: PutLocation::Written(named(&["MY_STAGE"], "")),
                 options: Vec::new(),
             })
         );
@@ -1156,13 +1171,21 @@ mod tests {
             ),
             Compiled::Put(Put {
                 source: "file://C:\\temp\\my data.csv".into(),
-                location: named(&["DB", "s", "STG"], "in box/"),
+                location: PutLocation::Written(named(&["DB", "s", "STG"], "in box/")),
                 options: vec![
                     ("AUTO_COMPRESS".into(), word("false")),
                     ("OVERWRITE".into(), word("TRUE")),
                     ("PARALLEL".into(), word("8")),
                     ("SOURCE_COMPRESSION".into(), word("gzip")),
                 ],
+            })
+        );
+        assert_eq!(
+            compiled("PUT 'file:///tmp/a.csv' ? parallel=4"),
+            Compiled::Put(Put {
+                source: "file:///tmp/a.csv".into(),
+                location: PutLocation::Bind(1),
+                options: vec![("PARALLEL".into(), word("4"))],
             })
         );
         assert_eq!(error("PUT /tmp/a.csv @s").code, "001003");

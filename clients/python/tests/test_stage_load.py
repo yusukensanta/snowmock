@@ -11,7 +11,11 @@ import hashlib
 from email.utils import parsedate_to_datetime
 
 import pytest
+from snowflake.connector import __version__
 from snowflake.connector.errors import ProgrammingError
+
+# The suite in connector-4/ runs this file with the last 4.x (#480).
+BEFORE_5 = int(__version__.split(".")[0]) < 5
 
 
 @pytest.fixture
@@ -114,7 +118,8 @@ def test_put_a_file_that_is_already_staged(cur, tmp_path):
 
     # Without OVERWRITE the staged file stays, whatever the local one holds now.
     src.write_text("2,second,2020-01-02\n")
-    assert put(cur, src)[0]["status"] == "SKIPPED"
+    # A connector before 5 doesn't notice that it was there.
+    assert put(cur, src)[0]["status"] == ("UPLOADED" if BEFORE_5 else "SKIPPED")
     cur.execute("COPY INTO t FROM @s")
     cur.execute("select name from t")
     assert cur.fetchall() == [("first",)]
@@ -194,7 +199,11 @@ def test_errors(cur, tmp_path):
     assert failed.value.errno == 2003
     with pytest.raises(ProgrammingError) as failed:
         cur.execute("COPY INTO t FROM @s FILE_FORMAT = (TYPE = AVRO)")
-    assert "SNOWMOCK-0001" in str(failed.value) or failed.value.errno == 13
+    assert failed.value.errno == 13
+    assert failed.value.sqlstate == "0A000"
+    assert "TYPE = AVRO is not supported by snowmock yet" in failed.value.msg
+    if BEFORE_5:
+        assert "SNOWMOCK-0001" in failed.value.msg
 
 
 def test_truncate_lets_the_same_file_load_again(cur, tmp_path):

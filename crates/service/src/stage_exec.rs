@@ -20,8 +20,8 @@ use snowmock_core::{SfError, SfResult, SfType, Timestamp, Value, civil};
 use snowmock_exec::load::{self, Compression, CsvFormat, JsonFormat};
 use snowmock_exec::{ColumnSpec, HeldColumn, HeldTable};
 use snowmock_sql::stage::{
-    CopyField, CopyInto, CopyItem, Get, InferSchema, List, OptionValue, Options, Put, Remove,
-    StageLocation, StageRef, format_options, list_items, object_name,
+    CopyField, CopyInto, CopyItem, Get, InferSchema, List, OptionValue, Options, Put, PutLocation,
+    Remove, StageLocation, StageRef, format_options, list_items, object_name,
 };
 use snowmock_sql::{Compiled, ObjName, ObjectAlter, TableChange};
 use snowmock_storage::stage::{StageStore, StagedFile};
@@ -1406,8 +1406,18 @@ impl CatalogExec<'_> {
     }
 
     fn put(&self, put: &Put, user: &str) -> SfResult<Upload> {
-        let stage = self.stage(&put.location, user, "PUT")?;
-        let path = clean_path(&put.location.path)?;
+        let location = match &put.location {
+            PutLocation::Written(location) => location.clone(),
+            PutLocation::Bind(position) => {
+                let bind = ("LOCATION".to_string(), OptionValue::Bind(*position));
+                match bound(vec![bind], self.binds)?.pop() {
+                    Some((_, OptionValue::Text(text))) => snowmock_sql::stage::location(&text)?,
+                    _ => return Err(SfError::internal("the bind of a PUT")),
+                }
+            }
+        };
+        let stage = self.stage(&location, user, "PUT")?;
+        let path = clean_path(&location.path)?;
         let mut upload = Upload {
             source: put
                 .source
@@ -2436,6 +2446,19 @@ mod tests {
                 })
                 .collect()
         }
+    }
+
+    #[test]
+    fn put_takes_its_location_from_a_bind() {
+        // What the Python connector 4.x sends for `write_pandas`.
+        let f = Fixture::new();
+        let sql = "PUT 'file:///tmp/file0.txt' ? parallel=4";
+        let out = f.run_bound(sql, &["@\"S\"/in"]).unwrap();
+        let written = f.upload("PUT 'file:///tmp/file0.txt' @s/in parallel=4");
+        assert_eq!(out.transfer, Some(Transfer::Upload(written)));
+        assert_eq!(f.run_bound(sql, &["s"]).unwrap_err().code, "001003");
+        assert_eq!(f.run_bound(sql, &["@nope"]).unwrap_err().code, "002003");
+        assert_eq!(f.run_bound(sql, &[]).unwrap_err().code, "002049");
     }
 
     #[test]

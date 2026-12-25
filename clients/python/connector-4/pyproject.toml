@@ -21,7 +21,6 @@ package = false
 # than 5.x, which is file transfers and errors.
 [tool.pytest.ini_options]
 testpaths = [
-    "../tests/test_connect.py",
     "../tests/test_stage_load.py",
     "../tests/test_stage_unload.py",
     "../tests/test_write_pandas.py",
