@@ -32,6 +32,7 @@ pub(crate) fn check(query: &Query, columns: &ColumnsOf<'_>) -> SfResult<()> {
         columns,
         ctes: Vec::new(),
         scopes: Vec::new(),
+        before: Vec::new(),
     };
     check.query(query, None).map(drop)
 }
@@ -159,6 +160,7 @@ impl Columns {
 }
 
 /// A table or subquery of a FROM.
+#[derive(Clone)]
 struct Source {
     /// The parts of the name that reaches it.
     called: Vec<String>,
@@ -311,6 +313,8 @@ struct Check<'a> {
     ctes: Vec<(String, Rc<Columns>)>,
     /// The scopes around the current clause, the innermost last.
     scopes: Vec<Scope>,
+    /// The sources of the current FROM so far, for a LATERAL.
+    before: Vec<Source>,
 }
 
 impl Check<'_> {
@@ -371,9 +375,11 @@ impl Check<'_> {
     fn select(&mut self, select: &Select, order_by: Option<&OrderBy>) -> SfResult<Columns> {
         let mut sources = Vec::new();
         let mut functions = Vec::new();
+        let outer = std::mem::take(&mut self.before);
         for tables in &select.from {
             sources.extend(self.tables(tables, &mut functions)?);
         }
+        self.before = outer;
         let mut scope = Scope::new(sources);
         scope.output = output(select, &scope.sources)?;
         scope.aliases = select.projection.iter().filter_map(own_alias).collect();
@@ -444,12 +450,22 @@ impl Check<'_> {
     ) -> SfResult<Vec<Source>> {
         let source = match factor {
             TableFactor::Derived {
-                subquery, alias, ..
+                lateral,
+                subquery,
+                alias,
+                ..
             } => {
-                // What it reads from outside (LATERAL) isn't followed.
-                self.scopes.push(Scope::unknown());
+                // What it reads from further out isn't followed.
+                let mut scope = Scope::unknown();
+                if *lateral {
+                    scope.sources = std::mem::take(&mut self.before);
+                }
+                self.scopes.push(scope);
                 let columns = self.query(subquery, None)?;
-                self.scopes.pop();
+                let scope = self.scopes.pop();
+                if *lateral {
+                    self.before = scope.map(|scope| scope.sources).unwrap_or_default();
+                }
                 Source::new(Vec::new(), alias.as_ref(), Rc::new(columns))
             }
             TableFactor::NestedJoin {
@@ -480,6 +496,7 @@ impl Check<'_> {
                 Source::new(Vec::new(), None, Rc::new(Columns::unknown()))
             }
         };
+        self.before.push(source.clone());
         Ok(vec![source])
     }
 
@@ -781,6 +798,47 @@ mod tests {
                  (select 1 from (select y from b) r(id) where id = 1)",
                 "select id from (select id from a) q(id), (select id from b) r(k)",
             ],
+        );
+    }
+
+    /// The first of the ambiguous ones and the first two others are recorded (2026-12-25).
+    #[test]
+    fn a_lateral_subquery_sees_the_sources_before_it() {
+        check(
+            &[
+                "select k.v from (select * from a, b) q, \
+                 lateral (select max(b.y) v from b where b.id = q.id) k",
+                "select x from a, b, lateral (select max(y) v from (select y from b) where y = id) k",
+                "select q.x from ((select * from a, b) q join \
+                 lateral (select max(b.y) v from b where b.id = q.id) k on true)",
+            ],
+            &[
+                "select k.v from (select * from a, b) q, \
+                 lateral (select max(b.y) v from b where b.id = q.x) k",
+                "select k.v from (select a.id, b.id, x from a, b) q, \
+                 lateral (select max(b.y) v from b where b.id = id) k",
+                // Only the sources before it, and only of its own FROM.
+                "select k.v from a, lateral (select max(y) v from (select y from b) where y = id) k, b",
+                "select 1 from (select * from a, b) q where exists \
+                 (select 1 from t, lateral (select max(b.y) v from b where b.id = x) k)",
+                "select k.v from a join b using (id), \
+                 lateral (select max(y) v from (select y from b) where y = id) k",
+            ],
+        );
+    }
+
+    /// Recorded 2026-12-25.
+    #[test]
+    fn windows_and_grouping_sets_read_a_repeated_name() {
+        check(
+            &[
+                "select x from a, b qualify row_number() over (order by id) = 1",
+                "select x from a, b qualify row_number() over (partition by x order by id) = 1",
+                "select count(*) from a, b group by rollup(id)",
+                "select count(*) from a, b group by cube(id)",
+                "select count(*) from a, b group by grouping sets((id))",
+            ],
+            &[],
         );
     }
 

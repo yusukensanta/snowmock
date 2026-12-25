@@ -18,7 +18,7 @@ use sqlparser::ast::{
 use snowmock_core::{SfError, SfResult};
 
 use crate::ctes::Ctes;
-use crate::limits::{self, Budget};
+use crate::limits::{self, Budget, Planned};
 use crate::query::{ColumnsOf, column_name, number_repeats, parts, repeat_name};
 use crate::using::merges;
 
@@ -102,9 +102,8 @@ struct Lists {
 struct Hide<'a> {
     columns: &'a ColumnsOf<'a>,
     ctes: Ctes<Known>,
-    /// For each query around the current place, the columns written out in it and in all
-    /// that it reads: those of a CTE each time, as the engine plans it.
-    planned: Vec<usize>,
+    /// For each query around the current place.
+    planned: Vec<Planned>,
     /// The CTEs and the subqueries of a FROM, down to the parts of a set
     /// operation in parentheses: what [`Hide::write_out`] is for.
     targets: BTreeSet<*const Query>,
@@ -121,8 +120,7 @@ struct Hide<'a> {
 #[derive(Default)]
 struct Known {
     columns: Option<Vec<String>>,
-    /// See [`Hide::planned`].
-    planned: usize,
+    planned: Planned,
 }
 
 struct Given {
@@ -141,7 +139,10 @@ impl VisitorMut for Hide<'_> {
         }
         // Set when the visitor leaves it.
         self.ctes.enter(query, |_| Known::default());
-        self.planned.push(0);
+        self.planned.push(Planned {
+            repeated: 0,
+            expanded: repeats_beside_wildcards(&query.body),
+        });
         let with = query.with.iter();
         for cte in with.flat_map(|with| &with.cte_tables) {
             self.targets.insert(std::ptr::from_ref(&*cte.query));
@@ -227,10 +228,11 @@ impl Hide<'_> {
         (self.columns)(name)
     }
 
-    /// Adds `columns` to those of the current query.
-    fn plan(&mut self, columns: usize) {
+    /// Adds `more` to the columns of the current query.
+    fn plan(&mut self, more: Planned) {
         if let Some(planned) = self.planned.last_mut() {
-            *planned = planned.saturating_add(columns);
+            planned.repeated = planned.repeated.saturating_add(more.repeated);
+            planned.expanded = planned.expanded.saturating_add(more.expanded);
         }
     }
 
@@ -307,7 +309,10 @@ impl Hide<'_> {
                     return true;
                 }
                 let columns = lists.items.iter().map(Vec::len).sum();
-                self.plan(columns);
+                self.plan(Planned {
+                    repeated: columns,
+                    expanded: columns,
+                });
                 if !self.budget.repeats(columns) {
                     return false;
                 }
@@ -475,6 +480,29 @@ impl Hide<'_> {
 fn listed(alias: &TableAlias) -> Option<Vec<String>> {
     let list = &alias.columns;
     (!list.is_empty()).then(|| list.iter().map(|c| c.name.value.clone()).collect())
+}
+
+/// The columns of each SELECT in `body` that repeats a name and has no wildcard: before this
+/// pass `QualifyWildcards` has written out those that it could.
+fn repeats_beside_wildcards(body: &SetExpr) -> usize {
+    match body {
+        SetExpr::Select(select) => {
+            let repeats = |item: &SelectItem| {
+                matches!(item, SelectItem::ExprWithAlias { alias, .. }
+                    if column_name(&alias.value) != alias.value)
+            };
+            let items = &select.projection;
+            if items.iter().any(repeats) && !items.iter().any(is_wildcard) {
+                items.len()
+            } else {
+                0
+            }
+        }
+        SetExpr::SetOperation { left, right, .. } => {
+            repeats_beside_wildcards(left) + repeats_beside_wildcards(right)
+        }
+        _ => 0,
+    }
 }
 
 fn is_wildcard(item: &SelectItem) -> bool {
@@ -754,6 +782,75 @@ mod tests {
         ] {
             assert_eq!(short(sql), None, "{sql}");
         }
+    }
+
+    /// Whether `sql` is short, when the size of its tables isn't used to estimate that.
+    fn counted_short(sql: &str) -> bool {
+        let short = parsed(sql).render_short(&ObjName::clone, &wide, 0);
+        short.unwrap().is_some()
+    }
+
+    /// They count for whether it is short, but only repeated names have a limit.
+    #[test]
+    fn columns_written_out_for_a_rename_are_not_limited() {
+        let renamed = "select * rename c1 as k from wide";
+        assert!(counted_short(renamed));
+        for sql in [
+            format!("{renamed} union all {renamed}"),
+            format!("{renamed} union all select *, 1 as c1 from wide"),
+        ] {
+            assert!(!counted_short(&sql), "{sql}");
+        }
+        let many = |select: &str| {
+            let selects = vec![select; 50].join(" union all ");
+            rendered_wide(&format!("select 1 as c from ({selects})"))
+        };
+        assert!(many(renamed).is_ok());
+        assert_eq!(
+            many("select *, 1 as c1 from wide").unwrap_err().code,
+            "SNOWMOCK-0001"
+        );
+    }
+
+    /// The columns of W0 are written out before the CTEs that read it are looked at.
+    #[test]
+    fn a_repeat_beside_a_wildcard_counts_as_often_as_it_is_read() {
+        let doubled = |levels: usize| {
+            let mut sql = "with w0 as (select *, 1 as c1 from wide)".to_string();
+            for n in 1..=levels {
+                let last = format!("select * from w{}", n - 1);
+                sql.extend([format!(", w{n} as ({last} union all {last})")]);
+            }
+            sql + &format!(" select 1 as c from w{levels}")
+        };
+        assert!(counted_short(&doubled(0)));
+        assert!(!counted_short(&doubled(1)));
+        // 38,528 columns, but written out only once.
+        assert!(rendered_wide(&doubled(7)).is_ok());
+    }
+
+    /// Each subquery reads 30,000 columns: for the names beside its wildcard, of its FROM
+    /// and of the wildcard. None repeats a name.
+    #[test]
+    fn too_many_columns_to_look_at_are_an_error() {
+        let columns: Vec<String> = (0..10_000).map(|n| format!("C{n}")).collect();
+        let subqueries = |count: usize| {
+            let from = vec!["(select * from huge)"; count].join(", ");
+            parsed(&format!("select 1 as c from {from}"))
+                .render_checked(&ObjName::clone, &|_| Some(columns.clone()))
+        };
+        assert!(subqueries(33).is_ok());
+        let error = subqueries(34).unwrap_err();
+        assert_eq!(error.code, "SNOWMOCK-0001");
+        assert!(
+            error.message.contains("1000000 in all"),
+            "{}",
+            error.message
+        );
+    }
+
+    fn rendered_wide(sql: &str) -> SfResult<String> {
+        parsed(sql).render_checked(&ObjName::clone, &wide)
     }
 
     #[test]

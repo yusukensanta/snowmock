@@ -213,8 +213,21 @@ struct Columns {
     written: usize,
     /// Those of wildcards that repeat a name.
     repeated: usize,
+    /// The same with those that a `RENAME` writes out. Only a short statement has a limit
+    /// for them.
+    expanded: usize,
     /// Those whose names are looked at.
     read: usize,
+}
+
+/// The columns that are written out in a query and in all that it reads, those of a `WITH`
+/// query each time, as the engine plans it.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Planned {
+    /// Those with a limit: of wildcards in a subquery or `WITH` query that repeat a name.
+    pub(crate) repeated: usize,
+    /// The same with those of a wildcard beside a column of its name (`*, 1 AS id`).
+    pub(crate) expanded: usize,
 }
 
 impl Budget {
@@ -231,6 +244,7 @@ impl Budget {
             merged: MERGED,
             written: WRITTEN,
             repeated: REPEATED,
+            expanded: usize::MAX,
             read: READ,
         })
     }
@@ -241,6 +255,7 @@ impl Budget {
             merged: SHORT_WRITTEN,
             written: SHORT_WRITTEN,
             repeated: SHORT_WRITTEN,
+            expanded: SHORT_WRITTEN,
             read: SHORT_READ,
         })
     }
@@ -251,6 +266,7 @@ impl Budget {
             merged: used.merged.saturating_add(more.merged),
             written: used.written.saturating_add(more.written),
             repeated: used.repeated.saturating_add(more.repeated),
+            expanded: used.expanded.saturating_add(more.expanded),
             read: used.read.saturating_add(more.read),
         });
         self.check().is_ok()
@@ -277,14 +293,29 @@ impl Budget {
     pub(crate) fn repeats(&self, columns: usize) -> bool {
         self.uses(Columns {
             repeated: columns,
+            expanded: columns,
             ..Columns::default()
         })
     }
 
-    /// Whether a query may be planned for which wildcards that repeat a name become
-    /// `columns`, those of a `WITH` query as often as it is read. If not, there are too many.
-    pub(crate) fn plans(&self, columns: usize) -> bool {
-        columns <= self.most.repeated || self.repeats(columns)
+    /// Counts `columns` that a wildcard with a `RENAME` becomes. Whether they are not too
+    /// many.
+    pub(crate) fn renames(&self, columns: usize) -> bool {
+        self.uses(Columns {
+            expanded: columns,
+            ..Columns::default()
+        })
+    }
+
+    /// Whether a query may be planned for which `planned` is written out. If not, there are
+    /// too many.
+    pub(crate) fn plans(&self, planned: Planned) -> bool {
+        let over = |columns, most| if columns > most { columns } else { 0 };
+        self.uses(Columns {
+            repeated: over(planned.repeated, self.most.repeated),
+            expanded: over(planned.expanded, self.most.expanded),
+            ..Columns::default()
+        })
     }
 
     /// Counts `columns` whose names are looked at. Whether they are not too many.
@@ -313,7 +344,10 @@ impl Budget {
         if used.written > self.most.written {
             return Err(too_many_columns());
         }
-        if used.repeated > self.most.repeated || used.read > self.most.read {
+        if used.repeated > self.most.repeated
+            || used.expanded > self.most.expanded
+            || used.read > self.most.read
+        {
             return Err(too_many_repeats());
         }
         Ok(())

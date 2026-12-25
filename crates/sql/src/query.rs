@@ -1148,7 +1148,7 @@ impl QualifyWildcards<'_> {
             return vec![item];
         }
         match self.expand(&item, scope, false) {
-            Some(items) if self.budget.repeats(items.len()) => items,
+            Some(items) if self.budget.renames(items.len()) => items,
             _ => vec![item],
         }
     }
