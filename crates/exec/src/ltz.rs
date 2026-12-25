@@ -68,6 +68,12 @@ pub(crate) fn functions(time_zone: &str) -> Vec<ScalarUDF> {
         .collect()
 }
 
+/// The planner's `snowmock_to_ltz`, or `snowmock_try_to_ltz`, which
+/// [`rewrite`] knows by name.
+pub(crate) fn to_ltz(try_: bool, time_zone: &str) -> ScalarUDF {
+    udf(if try_ { Op::TryToLtz } else { Op::ToLtz }, time_zone)
+}
+
 /// The tz database name as the engine reads it.
 pub(crate) fn zone(name: &str) -> Result<Tz> {
     name.parse()
@@ -219,7 +225,7 @@ fn has_offset(text: &str, in_utc: i64) -> bool {
 
 /// The instant of a wall clock in `tz`; `None` outside the range of
 /// nanoseconds.
-fn from_wall(wall: i128, tz: Tz, string: bool) -> Option<i64> {
+pub(crate) fn from_wall(wall: i128, tz: Tz, string: bool) -> Option<i64> {
     let at = |ns: i128| local(i64::try_from(ns).ok()?, Some(&tz)).map(|w| w - ns);
     let mut out = instant(wall, Some(&tz))?;
     // A string in a skipped time, west of UTC and past its first second.
@@ -566,7 +572,7 @@ fn map_grouping_arguments(
 /// rewriting casts breaks, and coercion can make two keys look alike (`1` and
 /// `'1'`). So while the plan is as written, each argument becomes the position
 /// of the key it equals. `None` if one equals no key: the engine rejects that.
-fn keys_as_positions(plan: LogicalPlan) -> Result<Option<LogicalPlan>> {
+pub(crate) fn keys_as_positions(plan: LogicalPlan) -> Result<Option<LogicalPlan>> {
     let mut unmatched = false;
     let marked = plan.transform_up_with_subqueries(|node| {
         map_grouping_arguments(node, |arg, keys| {
@@ -582,7 +588,7 @@ fn keys_as_positions(plan: LogicalPlan) -> Result<Option<LogicalPlan>> {
 
 /// Puts each `GROUPING` argument's key, as rewritten, back in place of its
 /// position ([`keys_as_positions`]).
-fn positions_as_keys(node: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
+pub(crate) fn positions_as_keys(node: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
     map_grouping_arguments(node, |arg, keys| {
         let Expr::Literal(ScalarValue::UInt64(Some(position)), _) = arg else {
             return internal_err!("GROUPING argument {arg} is not a key's position");

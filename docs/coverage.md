@@ -2093,8 +2093,8 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`TO_ARRAY`](https://docs.snowflake.com/en/sql-reference/functions/to_array) | Emulated |
 | [`TO_BINARY`](https://docs.snowflake.com/en/sql-reference/functions/to_binary) | Not supported |
 | [`TO_BOOLEAN`](https://docs.snowflake.com/en/sql-reference/functions/to_boolean) | Not supported |
-| [`TO_CHAR , TO_VARCHAR`](https://docs.snowflake.com/en/sql-reference/functions/to_char) | Wrong results |
-| [`TO_DATE , DATE`](https://docs.snowflake.com/en/sql-reference/functions/to_date) | Partly works |
+| [`TO_CHAR , TO_VARCHAR`](https://docs.snowflake.com/en/sql-reference/functions/to_char) | Emulated |
+| [`TO_DATE , DATE`](https://docs.snowflake.com/en/sql-reference/functions/to_date) | Emulated |
 | [`TO_DECFLOAT`](https://docs.snowflake.com/en/sql-reference/functions/to_decfloat) | Not supported |
 | [`TO_DECIMAL , TO_NUMBER , TO_NUMERIC`](https://docs.snowflake.com/en/sql-reference/functions/to_decimal) | Not supported |
 | [`TO_DOUBLE`](https://docs.snowflake.com/en/sql-reference/functions/to_double) | Not supported |
@@ -2105,8 +2105,8 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`TO_JSON`](https://docs.snowflake.com/en/sql-reference/functions/to_json) | Emulated |
 | [`TO_OBJECT`](https://docs.snowflake.com/en/sql-reference/functions/to_object) | Emulated |
 | [`TO_QUERY`](https://docs.snowflake.com/en/sql-reference/functions/to_query) | Not supported |
-| [`TO_TIME , TIME`](https://docs.snowflake.com/en/sql-reference/functions/to_time) | Not supported |
-| [`TO_TIMESTAMP / TO_TIMESTAMP_`](https://docs.snowflake.com/en/sql-reference/functions/to_timestamp) | Partly works |
+| [`TO_TIME , TIME`](https://docs.snowflake.com/en/sql-reference/functions/to_time) | Emulated |
+| [`TO_TIMESTAMP / TO_TIMESTAMP_`](https://docs.snowflake.com/en/sql-reference/functions/to_timestamp) | Emulated |
 | [`TO_UUID`](https://docs.snowflake.com/en/sql-reference/functions/to_uuid) | Not supported |
 | [`TO_VARIANT`](https://docs.snowflake.com/en/sql-reference/functions/to_variant) | Emulated |
 | [`TO_XML`](https://docs.snowflake.com/en/sql-reference/functions/to_xml) | Not supported |
@@ -2129,7 +2129,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`TRY_PARSE_JSON`](https://docs.snowflake.com/en/sql-reference/functions/try_parse_json) | Emulated |
 | [`TRY_TO_BINARY`](https://docs.snowflake.com/en/sql-reference/functions/try_to_binary) | Not supported |
 | [`TRY_TO_BOOLEAN`](https://docs.snowflake.com/en/sql-reference/functions/try_to_boolean) | Not supported |
-| [`TRY_TO_DATE`](https://docs.snowflake.com/en/sql-reference/functions/try_to_date) | Not supported |
+| [`TRY_TO_DATE`](https://docs.snowflake.com/en/sql-reference/functions/try_to_date) | Emulated |
 | [`TRY_TO_DECFLOAT`](https://docs.snowflake.com/en/sql-reference/functions/try_to_decfloat) | Not supported |
 | [`TRY_TO_DECIMAL, TRY_TO_NUMBER, TRY_TO_NUMERIC`](https://docs.snowflake.com/en/sql-reference/functions/try_to_decimal) | Not supported |
 | [`TRY_TO_DOUBLE`](https://docs.snowflake.com/en/sql-reference/functions/try_to_double) | Not supported |
@@ -2137,8 +2137,8 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`TRY_TO_GEOGRAPHY`](https://docs.snowflake.com/en/sql-reference/functions/try_to_geography) | Not supported |
 | [`TRY_TO_GEOMETRY`](https://docs.snowflake.com/en/sql-reference/functions/try_to_geometry) | Not supported |
 | [`TRY_TO_IPADDRESS`](https://docs.snowflake.com/en/sql-reference/functions/try_to_ipaddress) | Not supported |
-| [`TRY_TO_TIME`](https://docs.snowflake.com/en/sql-reference/functions/try_to_time) | Not supported |
-| [`TRY_TO_TIMESTAMP / TRY_TO_TIMESTAMP_`](https://docs.snowflake.com/en/sql-reference/functions/try_to_timestamp) | Not supported |
+| [`TRY_TO_TIME`](https://docs.snowflake.com/en/sql-reference/functions/try_to_time) | Emulated |
+| [`TRY_TO_TIMESTAMP / TRY_TO_TIMESTAMP_`](https://docs.snowflake.com/en/sql-reference/functions/try_to_timestamp) | Emulated |
 | [`TRY_TO_UUID`](https://docs.snowflake.com/en/sql-reference/functions/try_to_uuid) | Not supported |
 | [`TYPEOF`](https://docs.snowflake.com/en/sql-reference/functions/typeof) | Emulated |
 | [`UNICODE`](https://docs.snowflake.com/en/sql-reference/functions/unicode) | Not supported |

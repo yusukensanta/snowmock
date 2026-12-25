@@ -1,0 +1,693 @@
+//! `TO_CHAR`, `TO_DATE`, `TO_TIME` and `TO_TIMESTAMP` in statements (#355). What
+//! Snowflake gives was recorded on 2026-12-25 on release 10.44. The format
+//! strings themselves are tested in `snowmock-exec` (`formats.rs`).
+
+use std::sync::Arc;
+
+use snowmock_core::{SfError, Timestamp, Value, VirtualClock};
+
+use crate::{Credentials, RequestedContext, Service};
+
+fn session() -> (Service, String) {
+    let clock = VirtualClock::starting_at(Timestamp::from_micros(0));
+    let service = Service::new(Arc::new(clock));
+    let user = Credentials {
+        account: None,
+        user: Some("alice".into()),
+    };
+    let login = service.login(&user, &RequestedContext::default());
+    let token = login.unwrap().session_token;
+    for sql in [
+        "create database d",
+        "use schema d.public",
+        "alter session set timezone = 'America/Los_Angeles'",
+        "create table t (id int, d date, n timestamp_ntz, l timestamp_ltz, m time, x varchar, f varchar)",
+        "insert into t values \
+         (1, '2024-01-02', '2024-01-02 03:04:05.678', '2024-01-02 03:04:05', '16:07:08', '02/01/2024', 'DD/MM/YYYY'), \
+         (2, '2024-12-31', '2024-12-31 23:59:59', '2024-07-01 12:00:00', '00:00:00', '2024-12-31', 'YYYY-MM-DD'), \
+         (3, null, null, null, null, null, 'YYYY'), (4, '2024-01-01', null, null, null, 'x', null)",
+    ] {
+        service.execute(&token, sql).unwrap();
+    }
+    (service, token)
+}
+
+/// The rows of the result of `sql`, sorted.
+fn rows((service, token): &(Service, String), sql: &str) -> Result<Vec<String>, SfError> {
+    let result = service.execute(token, sql).map_err(|e| e.error)?;
+    let shown = |value: &Value| match value {
+        Value::Null => "NULL".into(),
+        Value::Text(text) => text.clone(),
+        Value::Number { unscaled, scale: 0 } => unscaled.to_string(),
+        other => format!("{other:?}"),
+    };
+    let row = |row: &Vec<Value>| row.iter().map(shown).collect::<Vec<_>>().join("|");
+    let mut rows: Vec<_> = result.rows.iter().map(row).collect();
+    rows.sort_unstable();
+    Ok(rows)
+}
+
+/// Calls and the text of their results.
+const VALUES: &[(&str, &str)] = &[
+    // The issue's table.
+    ("to_char('2024-01-02'::date,'YYYY')", "2024"),
+    ("to_char('2024-01-02'::date,'YYYY-MM-DD')", "2024-01-02"),
+    (
+        "to_char('2024-01-02 03:04:05'::timestamp,'YYYY/MM/DD HH24:MI:SS')",
+        "2024/01/02 03:04:05",
+    ),
+    ("to_char('2024-01-02'::date,'MON DD')", "Jan 02"),
+    ("to_date('02/01/2024','DD/MM/YYYY')::varchar", "2024-01-02"),
+    (
+        "to_timestamp('2024-01-02','YYYY-MM-DD')::varchar",
+        "2024-01-02 00:00:00.000",
+    ),
+    // Without a format they are casts.
+    ("to_char(1.50::number(10,2))", "1.50"),
+    ("to_varchar(10::number(10,2))", "10.00"),
+    ("to_char(true)", "true"),
+    ("to_char('abc')", "abc"),
+    ("to_char('41'::binary)", "41"),
+    ("to_char(1e15::float)", "1e+15"),
+    (
+        "to_char('2024-01-02 03:04:05'::timestamp)",
+        "2024-01-02 03:04:05.000",
+    ),
+    (
+        "to_timestamp('2024-01-02')::varchar",
+        "2024-01-02 00:00:00.000",
+    ),
+    (
+        "to_timestamp_ltz('2024-01-02')::varchar",
+        "2024-01-02 00:00:00.000 -0800",
+    ),
+    (
+        "to_timestamp_ntz('2024-01-02 10:00:00'::timestamp_ltz)::varchar",
+        "2024-01-02 10:00:00.000",
+    ),
+    (
+        "to_timestamp_ntz('2024-01-02'::date)::varchar",
+        "2024-01-02 00:00:00.000",
+    ),
+    (
+        "to_date('2024-01-02 10:00:00'::timestamp_ntz)::varchar",
+        "2024-01-02",
+    ),
+    (
+        "to_time('2024-01-02 10:00:00.5'::timestamp_ntz)::varchar",
+        "10:00:00",
+    ),
+    ("date('2024-01-02')::varchar", "2024-01-02"),
+    ("time('10:00')::varchar", "10:00:00"),
+    ("try_to_date('x')::varchar", "NULL"),
+    ("try_to_timestamp('x')::varchar", "NULL"),
+    ("try_to_time('x')::varchar", "NULL"),
+    ("try_to_timestamp_ltz('x')::varchar", "NULL"),
+    ("try_to_date('12/25/2026')::varchar", "2026-12-25"),
+    ("try_to_date('2024-01-02'::date)::varchar", "2024-01-02"),
+    // Numbers.
+    (
+        "to_timestamp(1798178400)::varchar",
+        "2026-12-25 06:00:00.000",
+    ),
+    (
+        "to_timestamp(1798178400123, 3)::varchar",
+        "2026-12-25 06:00:00.123",
+    ),
+    (
+        "to_timestamp(1798178400123456, 6)::varchar",
+        "2026-12-25 06:00:00.123",
+    ),
+    (
+        "to_timestamp_ntz(1798178400.5)::varchar",
+        "2026-12-25 06:00:00.500",
+    ),
+    (
+        "to_char(to_timestamp(1.123456789987::number(20,12)), 'FF9')",
+        "123456789",
+    ),
+    (
+        "to_char(to_timestamp(-1.0000000005::number(20,12)), 'SS.FF9')",
+        "59.000000000",
+    ),
+    ("to_timestamp_ntz(-1.5)::varchar", "1969-12-31 23:59:58.500"),
+    (
+        "to_timestamp_ltz(1798178400)::varchar",
+        "2026-12-24 22:00:00.000 -0800",
+    ),
+    // With a format.
+    ("date('02/01/2024','DD/MM/YYYY')::varchar", "2024-01-02"),
+    ("try_to_date('x', 'YYYY')::varchar", "NULL"),
+    ("try_to_time('10','HH24')::varchar", "10:00:00"),
+    ("to_date('12/25/2026', 'auto')::varchar", "2026-12-25"),
+    (
+        "to_timestamp('2024-01-02 03','YYYY-MM-DD HH24')::varchar",
+        "2024-01-02 03:00:00.000",
+    ),
+    (
+        "to_timestamp_ntz('2024-01-02 03 +09','YYYY-MM-DD HH24 TZH')::varchar",
+        "2024-01-02 03:00:00.000",
+    ),
+    (
+        "to_timestamp_ltz('2024-01-02 03 +09','YYYY-MM-DD HH24 TZH')::varchar",
+        "2024-01-01 10:00:00.000 -0800",
+    ),
+    (
+        "to_timestamp_ltz('2024-03-10 02:30','YYYY-MM-DD HH24:MI')::varchar",
+        "2024-03-10 01:30:00.000 -0800",
+    ),
+    ("to_varchar('10:00'::time,'HH12 AM')", "10 AM"),
+    ("to_char('2024-01-02'::date, 'AUTO')", "AUTO"),
+    (
+        "to_varchar('2024-03-10 09:59:59.5 Z'::timestamp_ltz, 'YYYY-MM-DD HH24:MI:SS.FF TZHTZM')",
+        "2024-03-10 01:59:59.500000000 -0800",
+    ),
+    (
+        "to_char('2026-03-05 16:07:08.12 +0900'::timestamp_tz, 'YYYY-MM-DD HH24 TZH TZHTZM TZH:TZM')",
+        "2026-03-05 16 +09 +0900 +09:00",
+    ),
+    (
+        "to_char('2026-03-05 16:07:08.120'::timestamp_ntz(3), 'FF')",
+        "120",
+    ),
+    (
+        "to_char('2026-03-05 16:07:08.120'::timestamp_ntz(0), 'SS.FF')",
+        "08.",
+    ),
+    ("to_char('16:07:08.120'::time(2), 'FF')", "12"),
+    ("to_char(null)", "NULL"),
+    ("to_date(null)::varchar", "NULL"),
+    ("to_date(null::varchar, 'YYYY')::varchar", "NULL"),
+];
+
+#[test]
+fn calls_give_snowflakes_values() {
+    let s = session();
+    let mut wrong = Vec::new();
+    for (expr, want) in VALUES {
+        let got = rows(&s, &format!("select {expr}"));
+        if got.as_deref() != Ok(&[want.to_string()]) {
+            wrong.push(format!("{expr}: {got:?}, not {want}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn columns_work_like_constants() {
+    let s = session();
+    for (sql, want) in [
+        (
+            "select id, to_char(d, 'DY DD MON'), to_char(n, 'HH12:MI AM'), \
+             to_char(l, 'HH24 TZH:TZM'), to_char(m, 'HH24MISS') from t",
+            &[
+                "1|Tue 02 Jan|03:04 AM|03 -08:00|160708",
+                "2|Tue 31 Dec|11:59 PM|12 -07:00|000000",
+                "3|NULL|NULL|NULL|NULL",
+                "4|Mon 01 Jan|NULL|NULL|NULL",
+            ][..],
+        ),
+        // The format from a column.
+        (
+            "select id, to_date(x, f)::varchar, to_char(d, f) from t",
+            &[
+                "1|2024-01-02|02/01/2024",
+                "2|2024-12-31|2024-12-31",
+                "3|NULL|NULL",
+                "4|NULL|NULL",
+            ],
+        ),
+        (
+            "select to_char(d, 'YYYY-MM') p, count(*) from t group by p",
+            &["2024-01|2", "2024-12|1", "NULL|1"],
+        ),
+        (
+            "select id from t where to_char(d, 'YYYYMMDD') = '20240102'",
+            &["1"],
+        ),
+        (
+            "select id from t where to_date(x, 'DD/MM/YYYY') = d and id = 1",
+            &["1"],
+        ),
+        // The row that fails is excluded before.
+        (
+            "select id from t where id < 3 and to_date(x, f) > '2024-06-01'",
+            &["2"],
+        ),
+        (
+            "select a.id, b.id from t a join t b on to_date(a.x, a.f) = b.d and a.id < 3",
+            &["1|1", "2|2"],
+        ),
+    ] {
+        assert_eq!(rows(&s, sql).unwrap(), want, "{sql}");
+    }
+}
+
+#[test]
+fn results_have_snowflakes_types() {
+    let s = session();
+    for (expr, ty, nullable) in [
+        ("to_timestamp('2024-01-02')", "TIMESTAMP_NTZ(9)", false),
+        ("to_timestamp_ltz('2024-01-02')", "TIMESTAMP_LTZ(9)", false),
+        ("to_timestamp_tz('2024-01-02')", "TIMESTAMP_TZ(9)", false),
+        ("to_timestamp(1798178400)", "TIMESTAMP_NTZ(0)", false),
+        ("to_timestamp(1798178400123, 3)", "TIMESTAMP_NTZ(3)", false),
+        ("to_timestamp_ntz(1798178400.5)", "TIMESTAMP_NTZ(1)", false),
+        (
+            "to_timestamp_ltz(1798178400123, 3)",
+            "TIMESTAMP_LTZ(3)",
+            false,
+        ),
+        ("to_time('10:00')", "TIME(9)", false),
+        ("to_time('10:00'::time(3))", "TIME(9)", false),
+        (
+            "to_timestamp('2024-01-02'::timestamp_ntz(3))",
+            "TIMESTAMP_NTZ(9)",
+            false,
+        ),
+        (
+            "to_timestamp_ltz('2024-01-02'::timestamp_ltz(3))",
+            "TIMESTAMP_LTZ(9)",
+            false,
+        ),
+        (
+            "to_timestamp(1.5::number(20,12))",
+            "TIMESTAMP_NTZ(9)",
+            false,
+        ),
+        // The largest scale of a conditional's branches.
+        (
+            "coalesce(to_timestamp(null::number), '2024-01-01 00:00:00.123'::timestamp_ntz)",
+            "TIMESTAMP_NTZ(9)",
+            false,
+        ),
+        (
+            "coalesce('2024-01-01'::timestamp_ntz(0), '2024-01-01'::timestamp_ntz(3))",
+            "TIMESTAMP_NTZ(3)",
+            false,
+        ),
+        (
+            "iff(true, '2024-01-01'::timestamp_ntz(0), '2024-01-01'::timestamp_ntz(6))",
+            "TIMESTAMP_NTZ(6)",
+            false,
+        ),
+        (
+            "nvl('2024-01-01'::timestamp_ntz(3), '2024-01-01'::date)",
+            "TIMESTAMP_NTZ(3)",
+            false,
+        ),
+        (
+            "coalesce('2024-01-01'::timestamp_ntz(3), to_timestamp(5))",
+            "TIMESTAMP_NTZ(3)",
+            false,
+        ),
+        (
+            "iff(true, to_timestamp(4), to_timestamp(5))",
+            "TIMESTAMP_NTZ(0)",
+            false,
+        ),
+        ("to_date('2024-01-02')", "DATE", false),
+        ("to_date('2024-01-02','YYYY-MM-DD')", "DATE", false),
+        ("to_time('10','HH24')", "TIME(9)", false),
+        ("to_timestamp('2024','YYYY')", "TIMESTAMP_NTZ(9)", false),
+        ("to_timestamp_ltz('2024','YYYY')", "TIMESTAMP_LTZ(9)", false),
+        ("to_timestamp_tz('2024','YYYY')", "TIMESTAMP_TZ(9)", false),
+        ("try_to_date('2024-01-02')", "DATE", true),
+        ("try_to_time('10','HH24')", "TIME(9)", true),
+        ("try_to_timestamp('2024','YYYY')", "TIMESTAMP_NTZ(9)", true),
+        (
+            "to_char('2024-01-02'::date,'YYYY')",
+            "VARCHAR(134217728)",
+            false,
+        ),
+        ("to_char(1.5)", "VARCHAR(134217728)", false),
+    ] {
+        let result = s.0.execute(&s.1, &format!("select {expr}")).unwrap();
+        let column = &result.columns[0];
+        assert_eq!(
+            (column.ty.to_string().as_str(), column.nullable),
+            (ty, nullable),
+            "{expr}"
+        );
+    }
+}
+
+/// Calls, and the code, the state and a part of the message of their errors.
+const ERRORS: &[(&str, &str, &str, &str)] = &[
+    (
+        "to_date('x','YYYY')",
+        "100097",
+        "22007",
+        "Can't parse 'x' as date with format 'YYYY'",
+    ),
+    (
+        "to_timestamp('x','YYYY')",
+        "100096",
+        "22007",
+        "Can't parse 'x' as timestamp with format 'YYYY'",
+    ),
+    (
+        "to_time('x','HH24')",
+        "100136",
+        "22007",
+        "Can't parse 'x' as time with format 'HH24'",
+    ),
+    (
+        "to_date('nope','AUTO')",
+        "100097",
+        "22007",
+        "Can't parse 'nope' as date with format 'AUTO'",
+    ),
+    (
+        "to_date('nope','')",
+        "100097",
+        "22007",
+        "Can't parse 'nope' as date with format ''",
+    ),
+    (
+        "to_date('2024', 5)",
+        "001026",
+        "42601",
+        "Format argument for function 'TO_DATE' needs to be a string",
+    ),
+    (
+        "to_date('2024', null)",
+        "001026",
+        "42601",
+        "Format argument for function 'TO_DATE' needs to be a string",
+    ),
+    (
+        "to_char('2024-01-02'::date, 5)",
+        "001026",
+        "42601",
+        "Format argument for function 'TO_CHAR' needs to be a string",
+    ),
+    ("to_date(5)", "001007", "22023", "for parameter 'TO_DATE'"),
+    (
+        "to_time('2024-01-02'::date)",
+        "001007",
+        "22023",
+        "for parameter 'TO_TIME'",
+    ),
+    (
+        "to_date('10:00'::time)",
+        "001007",
+        "22023",
+        "for parameter 'TO_DATE'",
+    ),
+    (
+        "to_timestamp(true)",
+        "001007",
+        "22023",
+        "for parameter 'TO_TIMESTAMP_NTZ'",
+    ),
+    (
+        "to_timestamp(1::float)",
+        "001007",
+        "22023",
+        "for parameter 'TO_TIMESTAMP_NTZ'",
+    ),
+    (
+        "to_timestamp(5, 12)",
+        "001040",
+        "22023",
+        "Invalid value [12] for function 'TO_TIMESTAMP_NTZ' at position 2",
+    ),
+    ("to_timestamp(5, 'a')", "001016", "22023", "found: 'a'"),
+    ("to_date()", "000938", "22023", "expected 1, got 0"),
+    ("to_char()", "000938", "22023", "expected 1, got 0"),
+    (
+        "to_date('a','b','c')",
+        "000939",
+        "22023",
+        "expected 2, got 3",
+    ),
+    (
+        "to_date('2024-01-02'::date,'YYYY')",
+        "000939",
+        "22023",
+        "expected 1, got 2",
+    ),
+    (
+        "to_char('2024','YYYY')",
+        "000939",
+        "22023",
+        "expected 1, got 2",
+    ),
+    (
+        "to_char(true,'YYYY')",
+        "000939",
+        "22023",
+        "expected 1, got 2",
+    ),
+    (
+        "to_char('2024-01-02'::date,'YYYY',1)",
+        "000939",
+        "22023",
+        "expected 2, got 3",
+    ),
+    // What snowmock doesn't do, it refuses.
+    (
+        "to_char('2024-01-02'::date,'%Y')",
+        "SNOWMOCK-0001",
+        "0A000",
+        "",
+    ),
+    ("to_char(12.5,'999.99')", "SNOWMOCK-0001", "0A000", ""),
+    ("to_timestamp(1.5, 3)", "SNOWMOCK-0001", "0A000", ""),
+    (
+        "try_to_timestamp('2024-01-01'::date)",
+        "001065",
+        "22023",
+        "arguments of types DATE and TIMESTAMP_NTZ(9)",
+    ),
+    (
+        "try_to_timestamp_tz('2024-01-01'::date)",
+        "001065",
+        "22023",
+        "arguments of types DATE and TIMESTAMP_TZ(9)",
+    ),
+    (
+        "try_to_time('10:00'::time)",
+        "001065",
+        "22023",
+        "arguments of types TIME(9) and TIME(9)",
+    ),
+    (
+        "try_to_timestamp(5, 3)",
+        "001065",
+        "22023",
+        "arguments of types NUMBER(1,0) and TIMESTAMP_NTZ(3)",
+    ),
+    (
+        "try_to_date(parse_json('\"x\"'))",
+        "001065",
+        "22023",
+        "arguments of types VARIANT and DATE",
+    ),
+    (
+        "try_to_date(5)",
+        "001007",
+        "22023",
+        "for parameter 'TO_DATE'",
+    ),
+];
+
+#[test]
+fn calls_fail_as_on_snowflake() {
+    let s = session();
+    let mut wrong = Vec::new();
+    for (expr, code, state, message) in ERRORS {
+        let got = rows(&s, &format!("select {expr}"));
+        let same = got.as_ref().is_err_and(|e| {
+            e.code == *code && e.sqlstate == *state && e.message.contains(*message)
+        });
+        if !same {
+            wrong.push(format!("{expr}: {got:?}, not {code} {message}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn a_union_has_the_largest_scale() {
+    let s = session();
+    let sql = "select '2024-01-01 00:00:00.123'::timestamp_ntz(3) x union all \
+         select to_timestamp(5) union all select '2024-01-01'::date";
+    let result = s.0.execute(&s.1, sql).unwrap();
+    assert_eq!(result.columns[0].ty.to_string(), "TIMESTAMP_NTZ(3)");
+    let sql = "select n from t where id = 1 union all select to_timestamp(5)";
+    let result = s.0.execute(&s.1, sql).unwrap();
+    assert_eq!(result.columns[0].ty.to_string(), "TIMESTAMP_NTZ(9)");
+}
+
+#[test]
+fn values_lists_mix_calls_with_other_values() {
+    let s = session();
+    let run = |sql: &str| s.0.execute(&s.1, sql).unwrap();
+    run("create table v (id int, n timestamp_ntz, l timestamp_ltz, m time, d date)");
+    run(
+        "insert into v (id, n) values (1, to_timestamp('2024-01-01')), (2, null), \
+         (3, to_timestamp(1700000000)), (4, to_timestamp(1700000000.5)), \
+         (5, to_timestamp('01/02/2024', 'DD/MM/YYYY')), (6, to_timestamp('2024-02-01'::date))",
+    );
+    run(
+        "insert into v (id, l) values (7, to_timestamp_ltz('2024-01-01')), (8, null), \
+         (9, to_timestamp_ltz(1700000000)), (10, try_to_timestamp_ltz('x'))",
+    );
+    run(
+        "insert into v (id, m, d) values (11, to_time('10:00'), to_date('2024', 'YYYY')), \
+         (12, null, null), (13, to_time('11', 'HH24'), '2024-01-02')",
+    );
+    check_rows(
+        &s,
+        "select id, n::varchar, l::varchar, m::varchar, d::varchar from v",
+        &[
+            "10|NULL|NULL|NULL|NULL",
+            "11|NULL|NULL|10:00:00|2024-01-01",
+            "12|NULL|NULL|NULL|NULL",
+            "13|NULL|NULL|11:00:00|2024-01-02",
+            "1|2024-01-01 00:00:00.000|NULL|NULL|NULL",
+            "2|NULL|NULL|NULL|NULL",
+            "3|2023-11-14 22:13:20.000|NULL|NULL|NULL",
+            "4|2023-11-14 22:13:20.500|NULL|NULL|NULL",
+            "5|2024-02-01 00:00:00.000|NULL|NULL|NULL",
+            "6|2024-02-01 00:00:00.000|NULL|NULL|NULL",
+            "7|NULL|2024-01-01 00:00:00.000 -0800|NULL|NULL",
+            "8|NULL|NULL|NULL|NULL",
+            "9|NULL|2023-11-14 14:13:20.000 -0800|NULL|NULL",
+        ],
+    );
+}
+
+fn check_rows(session: &(Service, String), sql: &str, want: &[&str]) {
+    assert_eq!(rows(session, sql).unwrap(), want, "{sql}");
+}
+
+#[test]
+fn a_fraction_has_the_digits_of_the_values_scale() {
+    let s = session();
+    let run = |sql: &str| s.0.execute(&s.1, sql).unwrap();
+    run(
+        "create table c (id int, n0 timestamp_ntz(0), n3 timestamp_ntz(3), n9 timestamp_ntz, \
+         l0 timestamp_ltz(0), l3 timestamp_ltz(3), d date)",
+    );
+    run(
+        "insert into c values (1, '2024-01-01', '2024-01-01 00:00:00.123', '2024-01-01 00:00:00.5', \
+         '2024-01-01', '2024-01-01 00:00:00.123', '2024-01-01')",
+    );
+    check_rows(
+        &s,
+        "select to_char(n0,'SS.FF'), to_char(n3,'SS.FF'), to_char(n9,'SS.FF') from c",
+        &["00.|00.123|00.500000000"],
+    );
+    for (from, want) in [
+        (
+            "n3 x from c union all select to_timestamp(5)",
+            &["00.123", "05.000"][..],
+        ),
+        (
+            "to_timestamp(5) x union all select n3 from c",
+            &["00.123", "05.000"],
+        ),
+        ("n3 x from c union select n0 from c", &["00.000", "00.123"]),
+        (
+            "max(n3) x from c union all select n0 from c",
+            &["00.000", "00.123"],
+        ),
+        ("coalesce(n0, n3) x from c", &["00.000"]),
+        ("n3 x from c except select n9 from c", &["00.123000000"]),
+        (
+            "n3 x from c intersect select '2024-01-01 00:00:00.123'::timestamp_ntz(9)",
+            &["00.123000000"],
+        ),
+        (
+            "'10:00:00.123'::time(3) x union all select '11:00'::time(0)",
+            &["00.000", "00.123"],
+        ),
+        // A union with a TIMESTAMP_LTZ is one too, with the largest scale.
+        (
+            "l3 x from c union all select d from c",
+            &["00.000", "00.123"],
+        ),
+        ("d x from c union select l3 from c", &["00.000", "00.123"]),
+        (
+            "n3 x from c union all select l3 from c",
+            &["00.123", "00.123"],
+        ),
+        ("l0 x from c union all select n0 from c", &["00.", "00."]),
+    ] {
+        let sql = format!("select to_char(x,'SS.FF') from (select {from})");
+        check_rows(&s, &sql, want);
+    }
+    // Scales of columns and casts together, without a function of this module.
+    for sql in [
+        "select coalesce(n3, '2024-01-01'::timestamp_ntz(3)) from c",
+        "select n3 x from c union all select '2024-01-01'::timestamp_ntz(3)",
+        "select n3 as n9 from c",
+    ] {
+        let result = s.0.execute(&s.1, sql).unwrap();
+        assert_eq!(
+            result.columns[0].ty.to_string(),
+            "TIMESTAMP_NTZ(3)",
+            "{sql}"
+        );
+    }
+}
+
+/// The rows of a list must have equal metadata while the engine plans it.
+#[test]
+fn conditionals_stand_beside_other_values_in_a_list() {
+    let s = session();
+    let run = |sql: &str| s.0.execute(&s.1, sql).unwrap();
+    run("create table w (a timestamp_ntz(3))");
+    let rows = [
+        "(iff(true, '2024-01-01'::timestamp_ntz, null)), (null)",
+        "(iff(true, to_timestamp(5), null)), (null)",
+        "(coalesce(to_timestamp(5), null)), (null)",
+        "(case when true then to_timestamp('2024-01-01') end), ('2024-01-01')",
+        "(nvl(to_timestamp(5), to_timestamp('2024-01-01'))), ('2024-01-01')",
+        "(decode(1, 1, to_timestamp(5))), (null)",
+        "(iff(true, to_timestamp(5), null)), (to_timestamp(5))",
+    ];
+    for row in rows {
+        run(&format!("insert into w values {row}"));
+    }
+    check_rows(&s, "select count(*), count(a) from w", &["14|10"]);
+    for sql in [
+        "select iff(true, a, null) from w",
+        "select iff(true, coalesce(a, null), null) from w",
+        "select nvl(case when true then a end, a) from w",
+    ] {
+        assert_eq!(
+            run(sql).columns[0].ty.to_string(),
+            "TIMESTAMP_NTZ(3)",
+            "{sql}"
+        );
+    }
+}
+
+#[test]
+fn grouping_finds_calls_among_the_keys() {
+    let s = session();
+    for key in [
+        "to_timestamp(id)",
+        "to_timestamp(l)",
+        "to_time(n)",
+        "to_date(to_timestamp(id))",
+        "to_char(d, 'YYYY')",
+        "to_char(n, 'FF')",
+    ] {
+        for keys in [format!("rollup({key})"), format!("cube({key})")] {
+            let sql =
+                format!("select count(*), grouping({key}) from t where id = 1 group by {keys}");
+            check_rows(&s, &sql, &["1|0", "1|1"]);
+        }
+        // A key that is text with a length isn't found, whatever the function.
+        if key.starts_with("to_char") {
+            continue;
+        }
+        let sql = format!("select count(*), grouping({key}) from t where id = 1 group by {key}");
+        check_rows(&s, &sql, &["1|0"]);
+    }
+}
