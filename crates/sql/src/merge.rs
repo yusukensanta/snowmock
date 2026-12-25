@@ -437,6 +437,8 @@ fn subquery_reads(on: &Expr, using: &Ident) -> bool {
 
 /// Writes `db.schema.t.a` as `t.a`, for the tables whose name in the
 /// statement is their only one: in the source query they have an alias.
+/// `db.schema.t.NEXTVAL` stays, as it can be the sequence of that name; see
+/// [`SqlQuery::short_names`].
 struct Shorten(Vec<(ObjectName, Ident)>, usize);
 
 impl VisitorMut for Shorten {
@@ -456,6 +458,7 @@ impl VisitorMut for Shorten {
             && let Expr::CompoundIdentifier(parts) = expr
             && parts.len() > 2
             && let Some(column) = parts.last()
+            && canon(column) != "NEXTVAL"
             && let Some((_, alias)) = self.0.iter().find(|(name, _)| {
                 name.0.len() + 1 == parts.len()
                     && name
@@ -1097,7 +1100,7 @@ impl Parts {
             table: name,
             clauses: clauses.into_iter().map(|c| c.action).collect(),
             condition_sequences,
-            source: SqlQuery::new(query, sql),
+            source: SqlQuery::new(query, sql).with_short_names(&shorten.0),
             by_name,
         })))
     }

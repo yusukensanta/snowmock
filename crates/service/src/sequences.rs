@@ -15,7 +15,7 @@ use std::sync::Arc;
 use snowmock_catalog::{ColumnDef, MetadataStore, ObjectKey, Table, sequence};
 use snowmock_core::stack::{ORDINARY, on_stack};
 use snowmock_core::{SfError, SfResult, SfType};
-use snowmock_exec::Sequences;
+use snowmock_exec::{Sequences, TableInput};
 use snowmock_sql::{
     EngineExpr, ObjName, Relation, SequenceName, SqlQuery, default_reference, engine_expr,
     engine_expr_with_sequences, expr_sequences, is_large, nextval_call, stack_size,
@@ -98,13 +98,32 @@ impl CatalogExec<'_> {
         self.store.object(&key(&full)).ok().flatten().map(|_| full)
     }
 
-    /// Whether `<name>.NEXTVAL` is a column of one of `relations`: it wins
+    /// What `query` calls the table that `name`, with a schema or a database,
+    /// means in its statement, if that is another name.
+    fn short_name(&self, query: &SqlQuery, name: &ObjName) -> Option<String> {
+        let tables = query.short_names();
+        if name.0.len() < 2 || tables.is_empty() {
+            return None;
+        }
+        let full = |name: &ObjName| self.resolve_table(name, "SELECT").ok();
+        let own = full(name)?;
+        let (_, short) = tables
+            .iter()
+            .find(|(table, _)| full(table).as_ref() == Some(&own))?;
+        Some(short.clone())
+    }
+
+    /// Whether `<name>.NEXTVAL` is a column of one of `relations`, those of `query`: it wins
     /// over a sequence of the same name, and only a relation that has the
     /// column does (recorded 2026-12-25).
-    fn names_a_column(&self, relations: &[Relation], name: &ObjName) -> bool {
+    fn names_a_column(&self, query: &SqlQuery, relations: &[Relation], name: &ObjName) -> bool {
         let full = |name: &ObjName| self.resolve_table(name, "SELECT").ok();
         let own = full(name);
+        let short = self.short_name(query, name);
         relations.iter().filter(|r| r.has_nextval).any(|relation| {
+            if let Some(short) = &short {
+                return relation.alias.as_ref() == Some(short);
+            }
             match (&relation.alias, name.0.as_slice(), &relation.table) {
                 (Some(alias), [one], _) => alias == one,
                 (None, [one], Some(table)) => table.last() == one,
@@ -115,8 +134,13 @@ impl CatalogExec<'_> {
     }
 
     /// `query` with its references to sequences as calls of the engine's
-    /// function; `None` when it has none.
-    pub(crate) fn with_sequences(&self, query: &SqlQuery) -> Option<SqlQuery> {
+    /// function; `None` when it has none. `target` is the table that the
+    /// query reads as [`snowmock_sql::TARGET`].
+    pub(crate) fn with_sequences(
+        &self,
+        query: &SqlQuery,
+        target: Option<&TableInput>,
+    ) -> Option<SqlQuery> {
         let candidates = query.sequence_candidates();
         if candidates.is_empty() {
             return None;
@@ -124,6 +148,11 @@ impl CatalogExec<'_> {
         // A statement can read a table many times.
         let known: RefCell<BTreeMap<Vec<String>, bool>> = RefCell::default();
         let has_nextval = |table: &ObjName| {
+            if let ([one], Some(target)) = (table.0.as_slice(), target)
+                && one == snowmock_sql::TARGET
+            {
+                return target.columns.iter().any(|c| c.name == "NEXTVAL");
+            }
             if let Some(has) = known.borrow().get(&table.0) {
                 return *has;
             }
@@ -136,20 +165,26 @@ impl CatalogExec<'_> {
             has
         };
         let relations = query.relations(&has_nextval);
+        let short = candidates
+            .iter()
+            .any(|n| self.short_name(query, n).is_some());
         let sequences: Vec<(ObjName, SequenceName)> = candidates
             .into_iter()
-            .filter(|name| !self.names_a_column(&relations, name))
+            .filter(|name| !self.names_a_column(query, &relations, name))
             .filter_map(|name| self.sequence(&name, None).map(|full| (name, full)))
             .collect();
-        if sequences.is_empty() {
+        if sequences.is_empty() && !short {
             return None;
         }
-        Some(query.with_sequences(&|name| {
-            sequences
-                .iter()
-                .find(|(written, _)| written == name)
-                .map(|(_, full)| full.clone())
-        }))
+        Some(query.with_sequences(
+            &|name| {
+                sequences
+                    .iter()
+                    .find(|(written, _)| written == name)
+                    .map(|(_, full)| full.clone())
+            },
+            &|name| self.short_name(query, name),
+        ))
     }
 
     /// Gives the DEFAULT of a new column its sequence's full name, as
@@ -600,6 +635,79 @@ mod tests {
         // The table is there, so its default isn't looked at.
         let again = "create table if not exists one (a int default gone.nextval)";
         run(&svc, &token, again);
+    }
+
+    /// Recorded 2026-12-25.
+    #[test]
+    fn a_column_of_the_changed_table_wins_too() {
+        let (svc, token) = session();
+        run(&svc, &token, "create schema apart");
+        for name in ["public.t", "apart.t"] {
+            let columns = "(nextval int, a int, b int)";
+            run(&svc, &token, &format!("create table {name} {columns}"));
+            run(&svc, &token, &format!("create sequence {name} start 1000"));
+            run(
+                &svc,
+                &token,
+                &format!("insert into {name} values (42, 0, 0)"),
+            );
+        }
+        for name in ["public.one", "apart.one"] {
+            run(&svc, &token, &format!("create table {name} (a int)"));
+            run(&svc, &token, &format!("insert into {name} values (0)"));
+        }
+        run(&svc, &token, "create sequence public.one start 1");
+        run(&svc, &token, "create sequence apart.one start 2000");
+        run(&svc, &token, "use schema public");
+        for (n, sql) in [
+            "update t set a = t.nextval + 0",
+            "update public.t set a = public.t.nextval + 1",
+            "update t set a = shop.public.t.nextval + 2 from one where t.nextval = 42",
+            "update t x set a = x.nextval + 3",
+            "merge into t using (select 42 k) s on t.nextval = s.k \
+             when matched then update set a = t.nextval + 4",
+            "merge into shop.public.t using (select 42 k) s on shop.public.t.nextval = s.k \
+             when matched then update set a = shop.public.t.nextval + 5",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            run(&svc, &token, sql);
+            let a = i128::try_from(n).unwrap() + 42;
+            assert_eq!(values(&svc, &token, "select a from t"), [[a]], "{sql}");
+        }
+        run(&svc, &token, "update apart.t set a = apart.t.nextval");
+        assert_eq!(values(&svc, &token, "select a from apart.t"), [[42]]);
+        run(
+            &svc,
+            &token,
+            "merge into one using apart.t on one.a = apart.t.b \
+             when matched then update set a = apart.t.nextval",
+        );
+        assert_eq!(values(&svc, &token, "select a from one"), [[42]]);
+        run(&svc, &token, "delete from t where t.nextval = 42");
+        assert_eq!(values(&svc, &token, "select count(*) from t"), [[0]]);
+        run(
+            &svc,
+            &token,
+            "delete from apart.t where apart.t.nextval = 42",
+        );
+        assert_eq!(values(&svc, &token, "select count(*) from apart.t"), [[0]]);
+        // The sequence of the name as written, not of the short one.
+        run(&svc, &token, "update apart.one set a = apart.one.nextval");
+        assert_eq!(values(&svc, &token, "select a from apart.one"), [[2000]]);
+        run(
+            &svc,
+            &token,
+            "update apart.one set a = shop.apart.one.nextval",
+        );
+        assert_eq!(values(&svc, &token, "select a from apart.one"), [[2001]]);
+        run(&svc, &token, "update apart.one set a = one.nextval");
+        assert_eq!(values(&svc, &token, "select a from apart.one"), [[1]]);
+        assert_eq!(
+            failure(&svc, &token, "update apart.one set a = apart.gone.nextval"),
+            "000904"
+        );
     }
 
     #[test]
