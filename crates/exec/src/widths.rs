@@ -45,6 +45,10 @@ pub(crate) enum Width {
     Ltz(u8),
     /// A `TIMESTAMP_NTZ` of this scale.
     Ntz(u8),
+    /// A `TIMESTAMP_LTZ` of this scale that some branches give as a
+    /// `TIMESTAMP_NTZ`. The engine casts them later, or in an `INTERSECT` or
+    /// `EXCEPT` keeps the left type.
+    Mixed(u8),
     /// A `DATE`, which has neither, and beside a timestamp takes its scale.
     Date,
     /// A type with neither.
@@ -135,8 +139,12 @@ pub(crate) fn widest(branches: &[Width], rule: Rule) -> Option<Width> {
             (Some(Width::Ntz(s)), Width::Date) | (Some(Width::Date), Width::Ntz(s)) => {
                 Some(Width::Ntz(s))
             }
-            (Some(Width::Ltz(a)), Width::Ntz(b)) | (Some(Width::Ntz(a)), Width::Ltz(b)) => {
-                Some(Width::Ltz(a.max(b)))
+            (
+                Some(Width::Ltz(a) | Width::Ntz(a) | Width::Mixed(a)),
+                Width::Ltz(b) | Width::Ntz(b) | Width::Mixed(b),
+            ) => Some(Width::Mixed(a.max(b))),
+            (Some(Width::Mixed(s)), Width::Date) | (Some(Width::Date), Width::Mixed(s)) => {
+                Some(Width::Mixed(s))
             }
             (Some(Width::Date), Width::Date) => Some(Width::Date),
             (Some(_), _) => return None,
@@ -153,7 +161,9 @@ pub(crate) fn widest(branches: &[Width], rule: Rule) -> Option<Width> {
 fn entry(width: Width) -> Option<(&'static str, String)> {
     match width {
         Width::Text(n) | Width::Binary(n) => Some((sized::LENGTH, n.to_string())),
-        Width::Time(s) | Width::Ltz(s) | Width::Ntz(s) => Some((now::SCALE, s.to_string())),
+        Width::Time(s) | Width::Ltz(s) | Width::Ntz(s) | Width::Mixed(s) => {
+            Some((now::SCALE, s.to_string()))
+        }
         Width::Null | Width::Date | Width::Other => None,
     }
 }
@@ -184,9 +194,8 @@ fn with_width(
 
 /// `field` with `width`'s length or scale in place of its own.
 pub(crate) fn field_with(field: &Field, width: Option<Width>) -> Field {
-    // Beside a `TIMESTAMP_LTZ`, an `INTERSECT` or `EXCEPT` keeps its left type.
     let width = match (width, field.data_type()) {
-        (Some(Width::Ltz(scale)), DataType::Timestamp(_, None)) => Some(Width::Ntz(scale)),
+        (Some(Width::Mixed(scale)), DataType::Timestamp(_, None)) => Some(Width::Ntz(scale)),
         (width, _) => width,
     };
     field

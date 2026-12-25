@@ -208,11 +208,11 @@ fn unscaled(value: Expr, width: Width) -> Expr {
 }
 
 /// [`widths::tag`] for a conditional, called while the engine still plans the
-/// statement: a `TIMESTAMP_NTZ` gets its scale from [`with_scales`], for the
-/// reason given at [`Unscaled`].
+/// statement: a `TIMESTAMP_NTZ`, also one beside a `TIMESTAMP_LTZ`, gets its
+/// scale from [`with_scales`], for the reason given at [`Unscaled`].
 pub(crate) fn tag(udf: &Arc<ScalarUDF>, expr: Expr, width: Option<Width>) -> Expr {
     match width {
-        Some(ntz @ Width::Ntz(_)) => unscaled(expr, ntz),
+        Some(width @ (Width::Ntz(_) | Width::Mixed(_))) => unscaled(expr, width),
         width => widths::tag(udf, expr, width),
     }
 }

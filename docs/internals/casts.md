@@ -241,7 +241,8 @@ Recorded on a trial account (#109, 2026-12-14 and 2026-12-15):
   - Number formats (`TO_CHAR(12.5, '999.99')`), `TO_TIMESTAMP(1.5, 3)`, `TO_TIMESTAMP_TZ` of a number, and `TO_DATE` and the like over a `TIMESTAMP_TZ` fail with `SNOWMOCK-0001`.
   - `TRY_TO_DATE(NULL)` is `NULL`; Snowflake rejects the literal (`001065`).
   - `TWO_DIGIT_CENTURY_START` has no effect.
-  - In a `VALUES` list that a query reads, `TO_TIMESTAMP(5)` has scale 9, not 0. A list fails that has one of these functions beside a cast to a timestamp or `TIME`, `CURRENT_TIMESTAMP` or a conditional that gives a `TIME` or `TIMESTAMP_LTZ` in the same column, as casts do beside `NULL` (#300).
+  - In a `VALUES` list that a query reads, `TO_TIMESTAMP(5)` has scale 9, not 0. A list fails that has one of these functions beside a cast to a timestamp or `TIME`, `CURRENT_TIMESTAMP` or a conditional that gives a `TIME` or `TIMESTAMP_LTZ` in the same column, as casts do beside `NULL` (#300). So does one with `TO_CHAR` of one argument beside another text. `002023` for a cell with `TO_TIMESTAMP(5)` names scale 9.
+  - `INTERSECT` and `EXCEPT` of a `TIMESTAMP_NTZ` on the left and a `TIMESTAMP_LTZ` are a `TIMESTAMP_NTZ`; Snowflake gives a `TIMESTAMP_LTZ` (recorded). A union of three branches, of which the first two are a `TIMESTAMP_NTZ` and a `DATE` or `NULL` and the third is a `TIMESTAMP_LTZ`, reports scale 9.
   - `GROUPING(TO_CHAR(…))` fails with a plain `GROUP BY`, as with other functions that give text; with `ROLLUP` and `CUBE` it works.
   - A `TIMESTAMP_NTZ(3)` column keeps all digits of what is inserted, and `FF9` shows them.
   - An offset of a day or more, such as `+99`, is kept as on Snowflake, but the Python connector can't show it.

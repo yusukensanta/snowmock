@@ -662,11 +662,13 @@ fn conditionals_stand_beside_other_values_in_a_list() {
         "(nvl(to_timestamp(5), to_timestamp('2024-01-01'))), ('2024-01-01')",
         "(decode(1, 1, to_timestamp(5))), (null)",
         "(iff(true, to_timestamp(5), null)), (to_timestamp(5))",
+        "(iff(true, '2024-01-01'::timestamp_ntz(3), '2024-01-01'::timestamp_ltz(3))), (null)",
+        "(coalesce(to_timestamp(5), '2024-01-01'::timestamp_ltz(3))), (null)",
     ];
     for row in rows {
         run(&format!("insert into w values {row}"));
     }
-    check_rows(&s, "select count(*), count(a) from w", &["14|10"]);
+    check_rows(&s, "select count(*), count(a) from w", &["18|12"]);
     for sql in [
         "select iff(true, a, null) from w",
         "select iff(true, coalesce(a, null), null) from w",
