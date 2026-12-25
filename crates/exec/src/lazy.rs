@@ -155,6 +155,13 @@ impl ScalarUDFImpl for Conditional {
     }
 
     fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
+        // The engine takes bytes beside a NULL for text.
+        if self.name() != "nvl2"
+            && let Some(bytes) = arg_types.iter().find(|t| t.is_binary())
+            && arg_types.iter().all(|t| t == bytes || t.is_null())
+        {
+            return Ok(vec![bytes.clone(); arg_types.len()]);
+        }
         self.engine.coerce_types(arg_types)
     }
 

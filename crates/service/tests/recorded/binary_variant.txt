@@ -1,0 +1,88 @@
+> CREATE OR REPLACE TABLE ~t (x BINARY, s VARCHAR, n INT, v VARIANT)
+ok
+
+> INSERT INTO ~t SELECT x'50', '50', 1, PARSE_JSON('{"a":"50"}') UNION ALL SELECT NULL, NULL, 2, NULL
+[{"#rows inserted":2}]
+
+> SELECT COUNT(*) r FROM ~t WHERE v = x'50'
+ERR 1038 22023 SQL compilation error:
+Can not convert parameter 'X'50'' of type [BINARY(1)] into expected type [VARIANT]
+snowmock: ERR SNOWMOCK-0001
+
+> SELECT COUNT(*) r FROM ~t WHERE x = v
+ERR 1038 22023 SQL compilation error:
+Can not convert parameter 'T.V' of type [VARIANT] into expected type [BINARY(8388608)]
+snowmock: ERR SNOWMOCK-0001
+
+> SELECT COUNT(*) r FROM ~t WHERE v:a = x
+ERR 1038 22023 SQL compilation error:
+Can not convert parameter 'T.X' of type [BINARY(8388608)] into expected type [VARIANT]
+snowmock: ERR SNOWMOCK-0001
+
+> SELECT COUNT(*) r FROM ~t WHERE x IN (v)
+ERR 1038 22023 SQL compilation error:
+Can not convert parameter 'T.V' of type [VARIANT] into expected type [BINARY(8388608)]
+snowmock: ERR SNOWMOCK-0001
+
+> SELECT TYPEOF(TO_VARIANT(x)) r FROM ~t ORDER BY n
+[{"R":"BINARY"},{"R":null}]
+snowmock: ERR SNOWMOCK-0001
+
+> SELECT TO_VARIANT(x)::VARCHAR r FROM ~t ORDER BY n
+[{"R":"50"},{"R":null}]
+snowmock: ERR SNOWMOCK-0001
+
+> SELECT x::VARIANT::BINARY::VARCHAR r FROM ~t ORDER BY n
+[{"R":"50"},{"R":null}]
+snowmock: ERR SNOWMOCK-0001
+
+> SELECT (v:a::BINARY)::VARCHAR r FROM ~t ORDER BY n
+[{"R":"50"},{"R":null}]
+
+> SELECT COUNT(*) r FROM ~t WHERE v:a::BINARY = x'50'
+[{"R":1}]
+
+> SELECT TO_VARIANT(x) = TO_VARIANT(s) r FROM ~t ORDER BY n
+[{"R":false},{"R":null}]
+snowmock: ERR SNOWMOCK-0001
+
+> SELECT TO_VARIANT(x) = TO_VARIANT(x) r FROM ~t ORDER BY n
+[{"R":true},{"R":null}]
+snowmock: ERR SNOWMOCK-0001
+
+> SELECT TO_VARIANT(x) = '50' r FROM ~t ORDER BY n
+[{"R":true},{"R":null}]
+snowmock: ERR SNOWMOCK-0001
+
+> SELECT COALESCE(x, v) r FROM ~t ORDER BY n
+ERR 1038 22023 SQL compilation error:
+Can not convert parameter 'T.V' of type [VARIANT] into expected type [BINARY(8388608)]
+snowmock: ERR SNOWMOCK-0001
+
+> SELECT COALESCE(v, x) r FROM ~t ORDER BY n
+ERR 1038 22023 SQL compilation error:
+Can not convert parameter 'T.X' of type [BINARY(8388608)] into expected type [VARIANT]
+snowmock: ERR SNOWMOCK-0001
+
+> SELECT IFF(n = 1, x, v:a) r FROM ~t ORDER BY n
+ERR 1038 22023 SQL compilation error:
+Can not convert parameter 'GET(T.V, 'a')' of type [VARIANT] into expected type [BINARY(8388608)]
+snowmock: ERR SNOWMOCK-0001
+
+> SELECT v || x r FROM ~t ORDER BY n
+ERR 1044 42P13 SQL compilation error: error line 1 at position 9
+Invalid argument types for function '||': (VARIANT, BINARY(8388608))
+snowmock: ERR 1044 42P13 SQL compilation error: error line 0 at position 0
+Invalid argument types for function '||': (VARCHAR(16777216), BINARY(8388608))
+
+> SELECT ARRAY_CONTAINS(x::VARIANT, ARRAY_CONSTRUCT(x)) r FROM ~t ORDER BY n
+[{"R":true},{"R":true}]
+snowmock: ERR SNOWMOCK-0001
+
+> SELECT x r FROM ~t UNION ALL SELECT v FROM ~t
+ERR 1790 42601 SQL compilation error:
+inconsistent data type for result columns for set operator input branches, expected VARIANT, got BINARY(8388608)
+snowmock: ERR SNOWMOCK-0001
+
+> SELECT LEFT(v:a, 1) r FROM ~t ORDER BY n
+[{"R":"5"},{"R":null}]

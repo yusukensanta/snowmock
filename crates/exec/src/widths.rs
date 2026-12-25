@@ -232,6 +232,14 @@ pub(crate) fn tag(udf: &Arc<ScalarUDF>, expr: Expr, width: Option<Width>) -> Exp
     udf.call(vec![expr, lit(ScalarValue::Int64(value))])
 }
 
+/// `expr` without the [`tag`] around it.
+pub(crate) fn untagged(expr: &Expr) -> &Expr {
+    match expr {
+        Expr::ScalarFunction(f) if f.func.name() == TAG => f.args.first().unwrap_or(expr),
+        _ => expr,
+    }
+}
+
 /// The engine function behind [`tag`].
 pub(crate) fn tag_function() -> ScalarUDF {
     ScalarUDF::from(Tag {
