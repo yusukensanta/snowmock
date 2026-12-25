@@ -70,7 +70,6 @@ Options of `COPY INTO <location>`: `FILE_FORMAT`, `HEADER`, `SINGLE`, `OVERWRITE
 
 ## Differences
 
-- **Dates.** `12/25/2026`, `25-Dec-2026` and numbers as timestamps are not read yet (#428).
 - **The `PUT` and `GET` answers are snowmock's own.** It always says GCS, whatever cloud a real account is on, with a fixed token and no encryption key, and it has only the fields that the Python connector 5.4.0 reads. Only that connector is tested. Staged files are not encrypted, so `LIST` shows the size and MD5 of the file as it was sent. On Snowflake they are those of the encrypted file: the size is rounded up to 16 bytes.
 - **Uploads are not authenticated,** like everything in snowmock, and a file is held in memory while it is uploaded and while it is loaded.
 - **Only internal stages.** A stage with a `URL` is refused. Queries over staged files (`SELECT $1 FROM @s`), and directory tables are not supported (`SNOWMOCK-0001`, #408). Array binds still never go through a `SYSTEM$BIND` stage (#91).

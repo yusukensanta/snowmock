@@ -30,7 +30,9 @@ mod date_part;
 mod date_trunc;
 mod decimal_step;
 mod decode;
+mod detect;
 mod exact_statistics;
+mod formats;
 mod grand_totals;
 mod guard;
 mod guarded_filter;
@@ -485,10 +487,10 @@ impl Engine {
             let counter = Arc::new(ScanCounter::default());
             let ctx = context(&read, &tables, &counter, &time)?;
             sequence::register(&ctx, sequences);
-            let written = positions
+            let written: Vec<ColumnSpec> = positions
                 .iter()
-                .map(|&i| arrow_type(target.columns[i].ty))
-                .collect::<SfResult<Vec<_>>>()?;
+                .map(|&i| target.columns[i].clone())
+                .collect();
             let plan = Plan::new(&ctx, &sql, &time.time_zone, &written).await?;
             Ok((plan, target, positions, time, counter))
         };
@@ -628,7 +630,7 @@ fn parser_config() -> SessionConfig {
 }
 
 /// The engine's logical rules, with snowmock's.
-fn optimizer_rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
+fn optimizer_rules(time_zone: &str) -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
     let rules = guard::optimizer_rules(unions::optimizer_rules(join_order::optimizer_rules(
         correlated::optimizer_rules(),
     )));
@@ -636,7 +638,16 @@ fn optimizer_rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
     let mut rules = grand_totals::optimizer_rules(rules);
     // Before the engine takes a `BETWEEN` apart.
     rules.insert(0, Arc::new(lazy::KeepBetween));
-    rules
+    // Each time before the engine computes constants, or `long` does.
+    let read = Arc::new(ltz::ReadConstants::new(time_zone));
+    let mut all: Vec<Arc<dyn OptimizerRule + Send + Sync>> = Vec::with_capacity(rules.len() + 1);
+    for rule in rules {
+        if ["snowmock_keep_order", "simplify_expressions"].contains(&rule.name()) {
+            all.push(read.clone());
+        }
+        all.push(rule);
+    }
+    all
 }
 
 /// A session that sees `tables` under their three-part names. Nothing is read
@@ -673,7 +684,7 @@ fn context(
         ])
         .with_default_features()
         .with_analyzer_rule(Arc::new(as_text::Rule))
-        .with_optimizer_rules(optimizer_rules())
+        .with_optimizer_rules(optimizer_rules(&time.time_zone))
         .with_physical_optimizer_rules(guard::physical_optimizer_rules())
         .with_statistics_registry(exact_statistics::registry())
         .with_query_planner(Arc::new(ltz::ReadZulu::new(&time.time_zone)))
@@ -861,8 +872,12 @@ async fn plan(
     ctx: &SessionContext,
     sql: &str,
     time_zone: &str,
-    columns: &[DataType],
+    columns: &[ColumnSpec],
 ) -> SfResult<DataFrame> {
+    let types = columns
+        .iter()
+        .map(|column| arrow_type(column.ty))
+        .collect::<SfResult<Vec<_>>>()?;
     let start = ctx
         .state_ref()
         .read()
@@ -881,8 +896,8 @@ async fn plan(
         .and_then(aggregates::retype)
         .and_then(plan_widths::widest)
         .and_then(coerce::rewrite)
-        .and_then(|p| ltz::rewrite(p, time_zone, columns))
-        .and_then(|p| as_text::exact_cells(p, columns))
+        .and_then(|p| ltz::rewrite(p, time_zone, &types))
+        .and_then(|p| as_text::exact_cells(p, columns, &types))
         .map_err(|e| engine_error(&e))?;
     Ok(DataFrame::new(state, plan))
 }
@@ -899,7 +914,7 @@ impl Plan {
         ctx: &SessionContext,
         sql: &str,
         time_zone: &str,
-        columns: &[DataType],
+        columns: &[ColumnSpec],
     ) -> SfResult<Self> {
         let df = plan(ctx, sql, time_zone, columns).await?;
         let schema = Arc::new(df.schema().as_arrow().clone());
