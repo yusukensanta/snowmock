@@ -180,9 +180,11 @@ fn a_backslash_in_a_constant_is_read_once() {
         (r"'a\\b'::varchar(3)", r"'a\b'"),
     ];
     values(&session(), "", &cases);
-    let table = r" from values ('a\\b', 'a\\b'), ('a%', 'a\\%'), ('ab', 'a%') as t (s, p)";
-    let sql = format!("select s like p{table}");
-    assert_eq!(column(&session(), &sql).unwrap(), "true, false, true");
+    // A pattern from a column, recorded too.
+    let table =
+        r" from values ('a\\b', 'a\\b'), ('a%b', 'a\\%b'), ('axb', 'a\\%b'), ('a_b', 'a_b')";
+    let sql = format!("select column1{table} where column1 like column2");
+    assert_eq!(column(&session(), &sql).unwrap(), r"'a\b', 'a_b'");
     let session = session();
     column(&session, r"set v = 'a\\%'").unwrap();
     let like = r"'a%' like $v, 'a\\b' like $v";
@@ -742,6 +744,52 @@ fn conditions_that_can_fail_keep_their_order() {
             ),
         ],
     );
+}
+
+/// `ACOS` and `ASIN` come before conversions to numbers wherever they are written, as what
+/// can't fail does. The other functions keep the order written (all recorded).
+#[test]
+fn acos_and_asin_go_before_conversions() {
+    let session = session();
+    let t = "(select column1 id, column2::float x, column3 s from values (1, 1, 'abc'), \
+        (2, 0, '3'))";
+    let excludes = |condition: &str| {
+        let sql = |filter: &str| format!("select id from {t} where {filter}");
+        (
+            column(&session, &sql(&format!("s::int > 1 and {condition}"))),
+            column(&session, &sql(&format!("{condition} and s::int > 1"))),
+        )
+    };
+    for condition in [
+        "acos(x) > 0.1",
+        "asin(x) < 0.5",
+        "1 / (x + 1) > 0.6",
+        "abs(x) < 1",
+        "x < 1",
+        "(acos(x) > 0.1 or asin(x) > 2)",
+    ] {
+        let (after, before) = excludes(condition);
+        assert_eq!(after.unwrap(), "2", "{condition}");
+        assert_eq!(before.unwrap(), "2", "{condition}");
+    }
+    for condition in [
+        "ln(x + 1) < 0.5",
+        "log(2, x + 1) < 0.5",
+        "sqrt(x) < 0.5",
+        "acosh(x + 1) < 0.5",
+        "atanh(x / 2) < 0.5",
+        "power(x, 0.5) < 0.5",
+    ] {
+        let (after, before) = excludes(condition);
+        assert_eq!(after.unwrap_err().code, "100038", "{condition}");
+        assert_eq!(before.unwrap(), "2", "{condition}");
+    }
+    // Among each other in the order written.
+    let two = "(select column1::float x, column2::float y from values (0.5, 5), (0, 0.5))";
+    let first = format!("select x from {two} where acos(x) > 1.5 and asin(y) > 0.1");
+    assert_eq!(column(&session, &first).unwrap(), "0.0");
+    let second = format!("select x from {two} where asin(y) > 0.1 and acos(x) > 1.5");
+    assert_eq!(column(&session, &second).unwrap_err().code, "100044");
 }
 
 /// Both readings of a CTE have the same numbers, as on Snowflake (recorded).

@@ -164,7 +164,7 @@ impl OptimizerRule for PushDownFilters {
             for condition in std::mem::take(&mut pushed) {
                 let side = side_of(&condition, join);
                 let class = side.and_then(|_| class_of(&condition, input.schema()));
-                if class.is_none_or(|(class, _)| class < Class::Number) {
+                if class.is_none_or(|(class, _)| class < Class::Angle) {
                     pushed.push(condition);
                     continue;
                 }
@@ -250,7 +250,7 @@ fn loses_order(conditions: &[Expr], schema: &DFSchema) -> bool {
         }
         any_last
             && compared_column(condition).is_none()
-            && class_of(condition, schema).is_none_or(|(class, _)| class >= Class::Number)
+            && class_of(condition, schema).is_none_or(|(class, _)| class >= Class::Angle)
     })
 }
 
@@ -403,7 +403,7 @@ fn early(condition: &Expr, schema: &DFSchema) -> Result<Option<Expr>> {
 
 /// Whether `expr` has a result for every row, but for those at the end of a type's range.
 pub(crate) fn never_fails(expr: &Expr, schema: &DFSchema) -> bool {
-    class_of(expr, schema).is_some_and(|(class, _)| class < Class::Number)
+    class_of(expr, schema).is_some_and(|(class, _)| class < Class::Angle)
 }
 
 /// `sides` of an `OR`, with those that compare one conversion with constants of
@@ -1200,7 +1200,7 @@ fn guard_first(filter: Filter) -> Result<Transformed<LogicalPlan>> {
     let conditions: Vec<_> = written.iter().cloned().zip(classes).collect();
     if conditions
         .iter()
-        .all(|(_, (class, _))| *class < Class::Number)
+        .all(|(_, (class, _))| *class < Class::Angle)
     {
         return Ok(Transformed::no(LogicalPlan::Filter(filter)));
     }
@@ -1327,6 +1327,9 @@ pub(crate) enum Class {
     /// It fails only at the end of a type's range: sums, products, rounding,
     /// division by a constant and parts of dates.
     Edge,
+    /// `ACOS` and `ASIN`. They can fail, but Snowflake evaluates them before
+    /// conversions to numbers wherever they are written (recorded 2026-12-25, #384).
+    Angle,
     /// It can fail, on a row that all other conditions of the filter keep:
     /// conversions to numbers and booleans, and division.
     Number,
@@ -1467,6 +1470,7 @@ fn call_class(call: &ScalarFunctionExpr, schema: &Schema) -> Class {
         "power" if literal(1).is_some_and(is_whole) => Class::Plain,
         "split_part" if call.args().get(2).is_some_and(nonzero) => Class::Text,
         "snowmock_divide" | "snowmock_modulo" | "split_part" => Class::Number,
+        "acos" | "asin" => Class::Angle,
         _ if domains::is_one(name) => Class::Number,
         _ if domains::is_tried(name) => Class::Plain,
         // With digits to spare the result fits.
@@ -1781,7 +1785,7 @@ fn guarded_pairs(filter: &JoinFilter, moves: bool) -> Option<JoinFilter> {
         .expression()
         .downcast_ref::<BinaryExpr>()
         .is_some_and(|b| matches!(b.op(), Operator::And | Operator::Or));
-    if !joined || classify(filter.expression(), schema).0 < Class::Number {
+    if !joined || classify(filter.expression(), schema).0 < Class::Angle {
         return None;
     }
     let input = |e: &Arc<dyn PhysicalExpr>| {
@@ -1873,7 +1877,8 @@ fn guards_first<T>(conditions: Vec<(T, (Class, bool))>) -> Vec<(T, Class)> {
     conditions
 }
 
-/// Moves each condition of class `Number` after those behind it of a lower class.
+/// Moves each condition of class `Number` after those behind it of a lower class, and
+/// `Angle` after those that can't fail.
 fn numbers_last<T>(conditions: &mut [(T, Class)]) {
     for part in conditions.split_mut(|(_, class)| *class == Class::Date) {
         part.sort_by_key(|(_, class)| *class);
@@ -2495,7 +2500,7 @@ mod tests {
     #[allow(clippy::too_many_lines)] // a list of expressions
     #[tokio::test]
     async fn rewritten_expressions_have_the_class_they_were_written_with() {
-        use Class::{Date, Edge, Number, Plain, Text};
+        use Class::{Angle, Date, Edge, Number, Plain, Text};
         let t = "(select column1 k, column2 s, column3 q, column4 r, column5 p, column6 f, \
             column7 d, column8 z, column9 b, column10 l from (values \
             ('d', '2024-05-17', 2::number(38,0), 1::number(38,0), 1.5::number(10,2), 2.5::float, \
@@ -2582,7 +2587,9 @@ mod tests {
             ("sqrt(abs(q)) > 1", Plain),
             ("ln(q) > 1", Number),
             ("log(2, q) > 1", Number),
-            ("acos(q) > 1", Number),
+            ("acos(q) > 1", Angle),
+            ("asin(q) > 1", Angle),
+            ("acos(s) > 1", Number),
             ("atanh(q) > 1", Number),
             ("factorial(q) > 1", Number),
             ("exp(q) > 1", Plain),

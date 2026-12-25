@@ -230,8 +230,8 @@ pub(crate) fn regexp_operator(expr: &mut Expr) {
 }
 
 /// Escapes the backslashes of the `pattern` of a `LIKE` without `ESCAPE`: they
-/// are plain text on Snowflake (recorded for constants, #384) and escapes in the
-/// engine.
+/// are plain text on Snowflake (recorded for constants and columns, #384) and escapes
+/// in the engine.
 pub(crate) fn plain_backslashes(pattern: &mut Expr) {
     use sqlparser::ast::DollarQuotedString;
     match pattern {
