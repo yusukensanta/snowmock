@@ -242,6 +242,7 @@ impl CatalogExec<'_> {
             | Compiled::List(_)
             | Compiled::Remove(_)
             | Compiled::CopyInto(_)
+            | Compiled::Unload(_)
             | Compiled::InferSchema(_) => Err(SfError::internal("stage statement sent to catalog")),
             Compiled::Grant(_) | Compiled::ShowGrants(_) => {
                 Err(SfError::internal("grant statement sent to catalog"))

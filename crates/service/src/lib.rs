@@ -41,6 +41,7 @@ use gate::{Lane, Turn};
 
 pub use snowmock_exec::ScanStats;
 pub use snowmock_storage::stage::StagedFile;
+use stage_exec::unload;
 pub use stage_exec::{Download, Stored, Transfer, Upload};
 
 /// The most values that a short statement binds as arrays.
@@ -235,6 +236,8 @@ pub enum StatementKind {
     Remove,
     /// `COPY INTO <table>`.
     CopyInto,
+    /// `COPY INTO <location>`.
+    Unload,
     /// `GRANT`.
     Grant,
     /// `REVOKE`.
@@ -301,6 +304,7 @@ impl StatementKind {
             Compiled::List(_) => Self::List,
             Compiled::Remove(_) => Self::Remove,
             Compiled::CopyInto(_) => Self::CopyInto,
+            Compiled::Unload(_) => Self::Unload,
         }
     }
 }
@@ -805,9 +809,12 @@ impl Service {
                     held: RefCell::default(),
                 };
                 let around = (session.user.as_str(), &self.stages, &session.txn);
-                let (out, asked) =
+                let (out, asked) = if matches!(other, Compiled::Unload(_)) {
+                    unload::run(&mut exec, other, around, mode, &query_id)
+                } else {
                     grant_exec::run(&mut exec, other, around, mode, &session.account)
-                        .map_err(with_id)?;
+                }
+                .map_err(with_id)?;
                 transfer = asked;
                 (out.columns, out.rows, out.scan)
             }
