@@ -12,6 +12,7 @@ use snowmock_core::SfResult;
 
 use snowmock_core::Timestamp;
 
+use crate::constraint::Renamed;
 use crate::grant::{Grant, Revoke};
 use crate::load::LoadedFile;
 use crate::model::{CreateMode, Created, Database, Schema, Table};
@@ -55,6 +56,9 @@ pub trait MetadataStore: Send + Sync + std::fmt::Debug {
     /// Replaces the DEFAULT `old` of every column of every table by `new`, in
     /// one step: a sequence was renamed.
     fn replace_defaults(&self, old: &str, new: &str) -> SfResult<()>;
+    /// Has every foreign key that refers to a renamed table or key refer to
+    /// its new name, in one step.
+    fn follow_renamed(&self, renamed: &Renamed) -> SfResult<()>;
     /// Notes that a statement wrote to a table at `at`
     /// ([`crate::Changed::altered_on`]), unless a later time is noted. A table
     /// that is gone is left alone.

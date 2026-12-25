@@ -11,7 +11,7 @@ use arrow::datatypes::{DataType, Decimal128Type, Field, Float64Type, TimeUnit};
 use arrow::util::display::{ArrayFormatter, FormatOptions};
 use snowmock_core::{SfError, SfResult, SfType};
 
-use crate::{ColumnSpec, cast, ltz, now, sf_type_of, sized, variant};
+use crate::{ColumnSpec, cast, engine_error, ltz, now, sf_type_of, sized, variant};
 
 /// The table that a statement writes to.
 #[derive(Debug, Clone, Default)]
@@ -20,6 +20,14 @@ pub struct Target {
     pub table: String,
     /// Its columns, in order.
     pub columns: Vec<ColumnSpec>,
+}
+
+impl Target {
+    /// Whether a column of it holds bytes.
+    pub(crate) fn has_binary(&self) -> bool {
+        let is_binary = |c: &ColumnSpec| matches!(c.ty, SfType::Binary { .. });
+        self.columns.iter().any(is_binary)
+    }
 }
 
 impl From<Vec<ColumnSpec>> for Target {
@@ -33,14 +41,14 @@ impl From<Vec<ColumnSpec>> for Target {
 
 /// Whether a column of type `to` takes values of type `from`: `Err` with
 /// Snowflake's error if not.
-fn check_type(column: &ColumnSpec, from: SfType) -> SfResult<()> {
+pub(crate) fn check_type(column: &ColumnSpec, from: SfType) -> SfResult<()> {
     let is_timestamp = matches!(
         from,
         SfType::TimestampNtz { .. } | SfType::TimestampLtz { .. } | SfType::TimestampTz { .. }
     );
     let is_number = matches!(from, SfType::Number { .. } | SfType::Float);
     let is_text = matches!(from, SfType::Varchar { .. });
-    // Snowflake converts it, snowmock doesn't yet: [`Target::stored`] says so.
+    // It depends on the value inside ([`variant::read_as`]).
     if from == SfType::Variant && !matches!(column.ty, SfType::Binary { .. }) {
         return Ok(());
     }
@@ -68,20 +76,34 @@ fn check_type(column: &ColumnSpec, from: SfType) -> SfResult<()> {
                 || (is_timestamp && !matches!(from, SfType::TimestampTz { .. }))
         }
         SfType::Binary { .. } => is_text || matches!(from, SfType::Binary { .. }),
-        // Semi-structured columns check their values themselves ([`variant::store`]).
-        _ => true,
+        SfType::Variant => matches!(
+            from,
+            SfType::Variant
+                | SfType::Object
+                | SfType::Array
+                | SfType::Number { .. }
+                | SfType::Float
+                | SfType::Boolean
+        ),
+        SfType::Object | SfType::Array => from == column.ty || from == SfType::Variant,
+        SfType::TimestampTz { .. } => true,
     };
     if takes {
         return Ok(());
     }
-    Err(SfError::new(
-        "002023",
-        "22000",
-        format!(
-            "SQL compilation error:\nExpression type does not match column data type, expecting {} but got {from} for column {}",
-            column.ty, column.name
-        ),
+    Err(variant::mismatch(
+        &column.name,
+        column.ty,
+        &from.to_string(),
     ))
+}
+
+/// `002023` for the type of `field`.
+fn mismatch(column: &ColumnSpec, field: &Field) -> SfError {
+    let got = sf_type_of(field.data_type())
+        .map(|t| sized::with_length(now::with_scale(t, field), field))
+        .map_or_else(|_| field.data_type().to_string(), |t| t.to_string());
+    variant::mismatch(&column.name, column.ty, &got)
 }
 
 /// Fails where a column doesn't take values of the type of its source field.
@@ -235,22 +257,32 @@ fn conversion_error(
     )
 }
 
+/// `error` as Snowflake reports it for a value of `column` of `table`.
+pub(crate) fn failed(table: &str, column: &str, mut error: SfError) -> SfError {
+    if !error.code.starts_with("SNOWMOCK") {
+        error.message = format!(
+            "DML operation to table {table} failed on column {column} with error: {}",
+            error.message
+        );
+    }
+    error
+}
+
 impl Target {
     /// `error` as Snowflake reports it for a value of `column`.
-    fn failed(&self, column: &ColumnSpec, mut error: SfError) -> SfError {
-        error.message = format!(
-            "DML operation to table {} failed on column {} with error: {}",
-            self.table, column.name, error.message
-        );
-        error
+    fn failed(&self, column: &ColumnSpec, error: SfError) -> SfError {
+        failed(&self.table, &column.name, error)
     }
 
-    /// `from` as the stored type `to` of the column at `at`.
+    /// `from`, whose type is that of `field`, as the stored type `to` of the
+    /// column at `at`. A semi-structured column reads a `constant` string as
+    /// JSON.
     pub(crate) fn stored(
         &self,
         at: usize,
         to: &DataType,
-        from: &ArrayRef,
+        (field, from): (&Field, &ArrayRef),
+        constant: bool,
         zone: Tz,
     ) -> SfResult<ArrayRef> {
         let column = self
@@ -258,13 +290,24 @@ impl Target {
             .get(at)
             .ok_or_else(|| SfError::internal("no such column"))?;
         if let Some(kind) = variant::Kind::of_sf(column.ty) {
-            return variant::store(kind, from);
+            let stored =
+                variant::store(kind, from, constant).map_err(|e| self.failed(column, e))?;
+            return stored.ok_or_else(|| mismatch(column, field));
         }
-        if variant::Kind::of(from.data_type()).is_some() {
-            return Err(SfError::not_supported(format!(
-                "writing a VARIANT to a {} column without a cast",
-                column.ty
-            )));
+        let read;
+        let from = match variant::Kind::of(from.data_type()) {
+            Some(variant::Kind::Variant) => {
+                read = variant::read_as(from, to, column.ty, zone)
+                    .map_err(|e| self.failed(column, e))?;
+                &read
+            }
+            Some(_) => return Err(mismatch(column, field)),
+            None => from,
+        };
+        if let SfType::Binary { length } = column.ty {
+            let length = usize::try_from(length).unwrap_or(usize::MAX);
+            return sized::column_bytes(from, length)
+                .map_err(|e| self.failed(column, engine_error(&e)));
         }
         let cast = ltz::convert(from, to, zone, false).map_err(|_| {
             let error = conversion_error(column, from, |one| {
