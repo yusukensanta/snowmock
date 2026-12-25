@@ -149,13 +149,16 @@ pub struct Remove {
 }
 
 /// `SELECT * FROM TABLE(INFER_SCHEMA(LOCATION => ..., FILE_FORMAT => ...))`:
-/// the columns of staged files. Only this form of the statement is known.
+/// the columns of staged files. Only this form of the statement is known, and
+/// the same with `COLUMN_NAME, TYPE` for the `*`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InferSchema {
     /// `LOCATION`: a string that holds a stage location, or a bind.
     pub location: OptionValue,
     /// `FILE_FORMAT`: a string that holds a file format's name, or a bind.
     pub format: OptionValue,
+    /// `COLUMN_NAME, TYPE` in place of `*`: only the first two columns.
+    pub names_and_types: bool,
 }
 
 /// `COPY INTO <table> [(columns)] FROM <location> [options]`
@@ -1065,8 +1068,8 @@ fn copy_into(s: &mut Scanner<'_>) -> SfResult<Compiled> {
     }))
 }
 
-/// `* FROM TABLE(INFER_SCHEMA(LOCATION => v, FILE_FORMAT => v))` after
-/// `SELECT`, or `None` when the statement is anything else.
+/// `* FROM TABLE(INFER_SCHEMA(LOCATION => v, FILE_FORMAT => v))`, or
+/// `COLUMN_NAME, TYPE FROM` the same, after `SELECT`, or `None` when the statement is anything else.
 fn infer_schema(s: &mut Scanner<'_>) -> Option<Compiled> {
     let word = |s: &mut Scanner<'_>, word: &str| s.eat_word(word).then_some(());
     let tok = |s: &mut Scanner<'_>, tok: Tok| (s.next().ok()? == Some(tok)).then_some(());
@@ -1080,7 +1083,13 @@ fn infer_schema(s: &mut Scanner<'_>) -> Option<Compiled> {
             _ => None,
         }
     };
-    tok(s, Tok::Other('*'))?;
+    let names_and_types = s.eat_word("COLUMN_NAME");
+    if names_and_types {
+        tok(s, Tok::Comma)?;
+        word(s, "TYPE")?;
+    } else {
+        tok(s, Tok::Other('*'))?;
+    }
     word(s, "FROM")?;
     word(s, "TABLE")?;
     tok(s, Tok::LParen)?;
@@ -1091,8 +1100,11 @@ fn infer_schema(s: &mut Scanner<'_>) -> Option<Compiled> {
     let format = argument(s, "FILE_FORMAT")?;
     tok(s, Tok::RParen)?;
     tok(s, Tok::RParen)?;
-    s.done()
-        .then_some(Compiled::InferSchema(InferSchema { location, format }))
+    s.done().then_some(Compiled::InferSchema(InferSchema {
+        location,
+        format,
+        names_and_types,
+    }))
 }
 
 /// Compiles a statement about staged files, or returns `None` when `sql` is
@@ -1499,12 +1511,24 @@ mod tests {
     }
 
     #[test]
-    fn infer_schema_in_its_one_form() {
+    fn infer_schema_in_its_two_forms() {
         assert_eq!(
             compiled("SELECT * FROM TABLE(INFER_SCHEMA(LOCATION => ?, FILE_FORMAT => ?))"),
             Compiled::InferSchema(InferSchema {
                 location: OptionValue::Bind(1),
                 format: OptionValue::Bind(2),
+                names_and_types: false,
+            })
+        );
+        // What `write_pandas` of the Python connector 4.x sends.
+        assert_eq!(
+            compiled(
+                "SELECT COLUMN_NAME, TYPE FROM table(infer_schema(location=>?, file_format=>?))"
+            ),
+            Compiled::InferSchema(InferSchema {
+                location: OptionValue::Bind(1),
+                format: OptionValue::Bind(2),
+                names_and_types: true,
             })
         );
         assert_eq!(
@@ -1514,6 +1538,7 @@ mod tests {
             Compiled::InferSchema(InferSchema {
                 location: text("@s/dir"),
                 format: text("ff"),
+                names_and_types: false,
             })
         );
         // Any other statement goes to the query parser.

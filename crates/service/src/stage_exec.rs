@@ -2250,6 +2250,7 @@ pub(crate) fn run(
             ..exec.list(&list, user, stages)?
         },
         (Compiled::InferSchema(infer), mode) => {
+            let names_and_types = infer.names_and_types;
             let both = vec![
                 ("LOCATION".to_string(), infer.location),
                 ("FILE_FORMAT".to_string(), infer.format),
@@ -2258,8 +2259,16 @@ pub(crate) fn run(
             let (Some(location), Some(format)) = (both.next(), both.next()) else {
                 return Err(SfError::internal("INFER_SCHEMA arguments"));
             };
-            let infer = InferSchema { location, format };
-            let out = exec.infer_schema(&infer, user, stages)?;
+            let infer = InferSchema {
+                location,
+                format,
+                names_and_types,
+            };
+            let mut out = exec.infer_schema(&infer, user, stages)?;
+            if names_and_types {
+                out.columns.truncate(2);
+                out.rows.iter_mut().for_each(|row| row.truncate(2));
+            }
             match mode {
                 Mode::Execute => out,
                 Mode::Describe => Output {
@@ -3689,6 +3698,9 @@ mod tests {
                 "ORDER_ID"
             ]
         );
+        let two = infer("@db.public.s/in/", "db.public.pq").replace('*', "COLUMN_NAME, TYPE");
+        assert_eq!(f.run(&two).columns, out.columns[..2]);
+        assert!(f.run(&two).rows.iter().all(|row| row.len() == 2));
         let files = "in/p.parquet, in/q.parquet";
         assert_eq!(
             f.texts(&infer("@db.public.s/in/", "db.public.pq")),

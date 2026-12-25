@@ -264,16 +264,18 @@ fn file_url(base: &str, location: &str, name: &str) -> String {
 
 /// The URL that an old Python connector uploads one file of `upload` to.
 ///
-/// For a `PUT` in SQL it asks again for each file, by the name in the stage
-/// alone, and uses only those answers. `write_pandas` doesn't: all its files
-/// go to the URL of the first answer. For a pattern that would leave one file
-/// of many, so it gets a URL that is not found and says why.
+/// For most `PUT`s in SQL it asks again for each file, by the name in the
+/// stage alone, and uses only those answers. `write_pandas` doesn't, nor does
+/// a `PUT` after a `--` comment: all files go to the URL of the first answer.
+/// For a pattern that would leave one file of many, so it gets a URL that is
+/// not found and says why. `[` is also taken for a file's own name when there
+/// is no directory, since `a[1].csv` is a common one.
 fn upload_url(upload: &Upload, base: &str) -> String {
     let (dir, name) = upload
         .source
         .rsplit_once(['/', '\\'])
         .unwrap_or(("", &upload.source));
-    if !dir.is_empty() && name.contains(['*', '?', '[']) {
+    if name.contains(['*', '?']) || (!dir.is_empty() && name.contains('[')) {
         return format!("{base}/snowmock-needs-one-PUT-for-each-file-from-this-connector");
     }
     let mut url = file_url(base, &upload.location, name);

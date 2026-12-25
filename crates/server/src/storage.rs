@@ -537,9 +537,11 @@ mod tests {
         let app = app();
         let token = session(&app).await;
         let url = |res: &Value| target(&res["data"]["stageInfo"]["presignedUrl"]).to_string();
-        let res = sql_4x(&app, &token, "PUT 'file:///tmp/x/*' @s").await;
-        let status = upload(&app, &url(&res), b"x", &[]).await;
-        assert_eq!(status, StatusCode::NOT_FOUND);
+        for pattern in ["/tmp/x/*", "/tmp/x/a[12].csv", "*.csv", "a?.csv"] {
+            let res = sql_4x(&app, &token, &format!("PUT 'file://{pattern}' @s")).await;
+            let status = upload(&app, &url(&res), b"x", &[]).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{pattern}");
+        }
         // The name of one file, in the PUT that the connector sends for it.
         let res = sql_4x(&app, &token, "PUT 'file://a[1].csv' @s").await;
         let status = upload(&app, &url(&res), b"x", &[]).await;
