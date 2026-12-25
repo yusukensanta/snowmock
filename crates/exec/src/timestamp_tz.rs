@@ -85,6 +85,14 @@ pub(crate) fn is_timestamp_tz(t: &DataType) -> bool {
     matches!(t, DataType::Struct(f) if *f == fields())
 }
 
+/// A column of UTC instants and their offsets in minutes.
+pub(crate) fn column(instants: Vec<Option<i64>>, offsets: Vec<Option<i16>>) -> Result<ArrayRef> {
+    let instants = TimestampNanosecondArray::from(instants).with_timezone("UTC");
+    let nulls = instants.nulls().cloned();
+    let columns: Vec<ArrayRef> = vec![Arc::new(instants), Arc::new(Int16Array::from(offsets))];
+    Ok(Arc::new(StructArray::try_new(fields(), columns, nulls)?))
+}
+
 /// The scale and `try` arguments, which the rewrite writes as literals.
 fn options(scale: Option<&ScalarValue>, try_: Option<&ScalarValue>) -> Result<(u32, bool)> {
     let scale = match scale {
