@@ -214,3 +214,19 @@ fn an_update_that_snowmock_cannot_run_changes_nothing() {
         }
     }
 }
+
+#[test]
+fn a_rollback_brings_the_overwritten_rows_back() {
+    let s = session();
+    s.run("create table t (id int, n int)");
+    s.run("insert into t values (1, 10), (2, 20)");
+    s.run("begin");
+    s.run("insert overwrite into t values (9, 90)");
+    assert_eq!(s.rows("select * from t"), ["9|90"]);
+    s.run("rollback");
+    assert_eq!(s.rows("select * from t order by id"), ["1|10", "2|20"]);
+    s.run("begin");
+    s.run("insert overwrite into t select id + 1, n from t");
+    s.run("commit");
+    assert_eq!(s.rows("select * from t order by id"), ["2|10", "3|20"]);
+}

@@ -24,7 +24,8 @@ How far each Snowflake command and function is supported is tracked in `registry
 | Session parameters | Set at login or by `ALTER SESSION`; only `TIMEZONE`, `WEEK_START`, `WEEK_OF_YEAR_POLICY`, `ERROR_ON_NONDETERMINISTIC_MERGE` and `ERROR_ON_NONDETERMINISTIC_UPDATE` have an effect | [parameters](internals/parameters.md) |
 | `UPDATE`, `DELETE`, `TRUNCATE TABLE` | One table, with `WHERE` and subqueries; each statement writes the whole table again; results and errors are not recorded yet | [micro-partitions](internals/micro-partitions.md) |
 | `MERGE`, `UPDATE … FROM`, `DELETE … USING` | `MERGE` with `UPDATE`, `DELETE` and `INSERT` clauses and conditions; the shape dbt's incremental models send works; `ALL BY NAME` is refused. `UPDATE … FROM` and `DELETE … USING` take one source. The result columns follow Snowflake's documentation; nothing is recorded from an account yet | [merge](internals/merge.md) |
-| Views, transactions, Time Travel | Not yet; Time Travel clauses and `SAMPLE` are rejected, not ignored | [micro-partitions](internals/micro-partitions.md) |
+| Transactions | `BEGIN`, `COMMIT`, `ROLLBACK` and autocommit off work for one session; no isolation between sessions | [transactions](internals/transactions.md) |
+| Views, Time Travel | Not yet; Time Travel clauses and `SAMPLE` are rejected, not ignored | [micro-partitions](internals/micro-partitions.md) |
 
 ## Limitations
 
@@ -99,7 +100,7 @@ How far each Snowflake command and function is supported is tracked in `registry
 
 ### Storage and execution
 
-- No transactions: each `INSERT` is its own table version, written at once.
+- Transactions undo but don't isolate ([transactions](internals/transactions.md), [ADR 0013](adr/0013-transactions-undo-without-isolation.md)). `BEGIN`, `COMMIT`, `ROLLBACK` and `AUTOCOMMIT` off work for one session: a `ROLLBACK` takes back the session's `INSERT`, `UPDATE`, `DELETE` and `COPY`. Other sessions see the changes before the `COMMIT`, and nothing is locked. Versions up to v0.14.13 rejected `BEGIN`, and `ROLLBACK` did nothing.
 - No Time Travel retention and no garbage collection of old partitions.
 - Partitions are sized by rows (100 000 by default), not megabytes, and are never reclustered. Pruning uses min, max and NULL count only. There is no join or `LIMIT` pruning. Its numbers are in the server log, not a query profile.
 - Warehouses run nothing: no compute is started or sized, whatever warehouse is current.

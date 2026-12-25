@@ -68,7 +68,7 @@ Partitions are never edited, so these statements are copy-on-write: each writes 
 
 - Pruning uses min, max and NULL count only, and its numbers are in the server log rather than a query profile (see [pruning](pruning.md)). Metadata-only `COUNT(*)`/MIN/MAX and `GET_QUERY_OPERATOR_STATS` come next.
 - Partition files of dropped or replaced tables stay in the store; there's no garbage collection or Time Travel retention yet.
-- No transactions: each INSERT, UPDATE, DELETE, MERGE and TRUNCATE is its own version, written immediately.
+- Each INSERT, UPDATE, DELETE, MERGE and TRUNCATE is its own version, written immediately, also inside a transaction, which only remembers how to undo it ([transactions](transactions.md)).
 - `UPDATE` and `DELETE` write every row that stays into new partitions, also the rows they don't change. Snowflake replaces only the partitions that hold changed rows. The whole table is held in memory while it is written.
 - Nothing about `UPDATE`, `DELETE` and `TRUNCATE` is recorded from Snowflake yet. Best knowledge, to be compared with a real account:
   - the result columns, their types and `TRUNCATE`'s status text;
@@ -77,13 +77,14 @@ Partitions are never edited, so these statements are copy-on-write: each writes 
   - `TRUNCATE TABLE IF EXISTS` of a missing table succeeds with the same status text;
   - `UPDATE` that sets one column twice is rejected with `SNOWMOCK-0001`; Snowflake's error isn't known.
 - The `WHERE` of an `UPDATE` or `DELETE` is computed as a column, not as a filter, so the order of its conditions doesn't protect a conversion as it does in a `SELECT`: `DELETE FROM y WHERE k = 'd' AND s::DATE >= '2024-01-01'` can fail for a row whose `k` isn't `'d'` and whose `s` isn't a date. The statement then changes nothing.
-- `COMMIT` and `ROLLBACK` succeed and do nothing, so a `ROLLBACK` doesn't bring back what an `UPDATE` or `DELETE` changed.
+- Outside a transaction `COMMIT` and `ROLLBACK` succeed and do nothing. Inside one, a `ROLLBACK` brings back what an `UPDATE` or `DELETE` changed, but not what a `TRUNCATE` removed.
 - `SET a = DEFAULT` isn't supported. A window function in the `SET` or the `WHERE` of an `UPDATE`, or in the `WHERE` of a `DELETE`, is refused with `SNOWMOCK-0001`: it would be computed over every row of the table. One inside a subquery there is the subquery's own, and works (`where id in (select id from t qualify row_number() over (…) > 1)`). With a column named `__SNOWMOCK_MATCHED` or `__SNOWMOCK_SET_<n>`, the names the rewrite uses, an `UPDATE` or a `DELETE` can fail; it then changes nothing, and it never writes a NULL in place of a value.
 - `INSERT OVERWRITE` isn't recorded from Snowflake. To check there (`insert.overwrite_*` in `scripts/record/cases/round1/14_insert.sql`):
   - [ ] the result of `INSERT OVERWRITE INTO i2 VALUES (10, 'x')`. snowmock: `number of rows inserted`, 1;
   - [ ] `INSERT OVERWRITE i5 VALUES (1)` and `INSERT OVERWRITE TABLE i5 VALUES (1)`. snowmock: `SNOWMOCK-0001`;
   - [ ] whether a `COPY` loads the same staged file again after an `INSERT OVERWRITE`. snowmock: yes, as after a `TRUNCATE`;
   - [ ] array binds (`executemany`) with `INSERT OVERWRITE INTO i2 VALUES (?, ?)`. snowmock: one overwrite that keeps every bound row, and a describe that says array binds are supported;
+  - [ ] `INSERT OVERWRITE` inside a transaction, then `ROLLBACK`. snowmock: the old rows are back ([transactions](transactions.md)), but the load history that the overwrite emptied stays empty, so a `COPY` loads a file again that was loaded before the transaction;
   - [ ] a statement that runs while another overwrites the table. snowmock: the overwrite replaces whatever the table holds when it finishes, also rows that were added while it ran.
 - A column in `SET` or `WHERE` can be qualified with the table's alias or name, not with its schema or database (`update s.t set s.t.a = 1` fails).
 - A `WHERE` that isn't a boolean (`where 1`) fails in the engine with `SNOWMOCK-0001`, as it does in a SELECT.

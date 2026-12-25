@@ -1061,3 +1061,23 @@ fn subqueries_in_the_conditions() {
     }
     assert_eq!(s.rows("select * from t"), ["1|C"]);
 }
+
+#[test]
+fn a_rollback_takes_a_merge_back_out() {
+    let s = session();
+    s.all(&[
+        "create table t (id int, v varchar)",
+        "insert into t values (1, 'a'), (2, 'b')",
+        "begin",
+    ]);
+    assert_eq!(
+        s.merge(
+            "merge into t using (select 2 as id union all select 3) s on t.id = s.id \
+             when matched then delete when not matched then insert (id, v) values (s.id, 'new')"
+        ),
+        counts(&["inserted", "deleted"], "1|1")
+    );
+    assert_eq!(s.rows("select * from t order by id"), ["1|a", "3|new"]);
+    s.run("rollback");
+    assert_eq!(s.rows("select * from t order by id"), ["1|a", "2|b"]);
+}
