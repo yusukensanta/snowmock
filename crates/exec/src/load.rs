@@ -487,6 +487,45 @@ fn column_text(
     }
 }
 
+/// The Snowflake type that a Parquet column of the Arrow type `ty` is read
+/// as, in the text form that `INFER_SCHEMA` shows; `None` for a type that
+/// can't be loaded or that has no type of its own (a column of only NULLs).
+/// With `binary_as_text`, bytes without a string type are text, as a `COPY`
+/// with that file format loads them.
+#[must_use]
+pub fn parquet_type(ty: &DataType, binary_as_text: bool) -> Option<String> {
+    Some(match ty {
+        DataType::Boolean => "BOOLEAN".to_string(),
+        DataType::Int8
+        | DataType::Int16
+        | DataType::Int32
+        | DataType::Int64
+        | DataType::UInt8
+        | DataType::UInt16
+        | DataType::UInt32
+        | DataType::UInt64 => "NUMBER(38, 0)".to_string(),
+        DataType::Float16 | DataType::Float32 | DataType::Float64 => "REAL".to_string(),
+        DataType::Decimal128(precision, scale) if *scale >= 0 => {
+            format!("NUMBER({precision}, {scale})")
+        }
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => "TEXT".to_string(),
+        DataType::Dictionary(_, value)
+            if matches!(**value, DataType::Utf8 | DataType::LargeUtf8) =>
+        {
+            "TEXT".to_string()
+        }
+        DataType::Binary
+        | DataType::LargeBinary
+        | DataType::FixedSizeBinary(_)
+        | DataType::BinaryView => if binary_as_text { "TEXT" } else { "BINARY" }.to_string(),
+        DataType::Date32 | DataType::Date64 => "DATE".to_string(),
+        DataType::Time32(_) | DataType::Time64(_) => "TIME".to_string(),
+        DataType::Timestamp(_, None) => "TIMESTAMP_NTZ".to_string(),
+        DataType::Timestamp(_, Some(_)) => "TIMESTAMP_LTZ".to_string(),
+        _ => return None,
+    })
+}
+
 /// The columns of a Parquet file as text.
 ///
 /// # Errors
@@ -767,6 +806,39 @@ mod tests {
             "SNOWMOCK-0001"
         );
         assert_eq!(parquet("f.parquet", &[], false).unwrap().rows, 0);
+    }
+
+    #[test]
+    fn parquet_types_as_infer_schema_shows_them() {
+        let ty = |ty: DataType| parquet_type(&ty, true);
+        assert_eq!(ty(DataType::Int32).as_deref(), Some("NUMBER(38, 0)"));
+        assert_eq!(ty(DataType::Float64).as_deref(), Some("REAL"));
+        assert_eq!(
+            ty(DataType::Decimal128(10, 2)).as_deref(),
+            Some("NUMBER(10, 2)")
+        );
+        assert_eq!(ty(DataType::Utf8).as_deref(), Some("TEXT"));
+        assert_eq!(ty(DataType::Date32).as_deref(), Some("DATE"));
+        assert_eq!(
+            ty(DataType::Timestamp(TimeUnit::Microsecond, None)).as_deref(),
+            Some("TIMESTAMP_NTZ")
+        );
+        assert_eq!(
+            ty(DataType::Timestamp(
+                TimeUnit::Microsecond,
+                Some("UTC".into())
+            ))
+            .as_deref(),
+            Some("TIMESTAMP_LTZ")
+        );
+        assert_eq!(ty(DataType::Duration(TimeUnit::Second)), None);
+        assert_eq!(ty(DataType::Null), None);
+        // Bytes are what the file format's BINARY_AS_TEXT makes of them.
+        assert_eq!(ty(DataType::Binary).as_deref(), Some("TEXT"));
+        assert_eq!(
+            parquet_type(&DataType::Binary, false).as_deref(),
+            Some("BINARY")
+        );
     }
 
     fn gzip(bytes: &[u8]) -> Vec<u8> {

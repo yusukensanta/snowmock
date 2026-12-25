@@ -876,7 +876,7 @@
 - { id: 'fn.ilike', kind: function, name: '[ NOT ] ILIKE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/ilike', level: L0, measured: same, crate: null }
 - { id: 'fn.ilike_any', kind: function, name: 'ILIKE ANY', docs: 'https://docs.snowflake.com/en/sql-reference/functions/ilike_any', level: L0, crate: null }
 - { id: 'fn.in', kind: function, name: '[ NOT ] IN', docs: 'https://docs.snowflake.com/en/sql-reference/functions/in', level: L0, measured: same, crate: null }
-- { id: 'fn.infer_schema', kind: function, name: 'INFER_SCHEMA', docs: 'https://docs.snowflake.com/en/sql-reference/functions/infer_schema', level: L0, crate: null }
+- { id: 'fn.infer_schema', kind: function, name: 'INFER_SCHEMA', docs: 'https://docs.snowflake.com/en/sql-reference/functions/infer_schema', level: L2, crate: snowmock-service, internals_note: docs/internals/stages.md }
 - { id: 'fn.initcap', kind: function, name: 'INITCAP', docs: 'https://docs.snowflake.com/en/sql-reference/functions/initcap', level: L0, measured: partial, crate: null }
 - { id: 'fn.insert', kind: function, name: 'INSERT', docs: 'https://docs.snowflake.com/en/sql-reference/functions/insert', level: L0, crate: null }
 - { id: 'fn.integration', kind: function, name: 'INTEGRATION', docs: 'https://docs.snowflake.com/en/sql-reference/functions/integration', level: L0, crate: null }
@@ -1737,11 +1737,11 @@
 - { id: 'sql.alter_view', kind: command, name: 'ALTER VIEW', docs: 'https://docs.snowflake.com/en/sql-reference/sql/alter-view', level: L1, crate: snowmock-catalog }
 - { id: 'sql.alter_warehouse', kind: command, name: 'ALTER WAREHOUSE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/alter-warehouse', level: L2, crate: snowmock-catalog, internals_note: docs/internals/warehouses-roles-users.md }
 - { id: 'sql.alter_zerocopy_connector', kind: command, name: 'ALTER ZEROCOPY CONNECTOR', docs: 'https://docs.snowflake.com/en/sql-reference/sql/alter-zerocopy-connector', level: L1, crate: snowmock-catalog }
-- { id: 'sql.begin', kind: command, name: 'BEGIN', docs: 'https://docs.snowflake.com/en/sql-reference/sql/begin', level: L0, crate: null }
+- { id: 'sql.begin', kind: command, name: 'BEGIN', docs: 'https://docs.snowflake.com/en/sql-reference/sql/begin', level: L2, crate: snowmock-service, internals_note: docs/internals/transactions.md }
 - { id: 'sql.call', kind: command, name: 'CALL', docs: 'https://docs.snowflake.com/en/sql-reference/sql/call', level: L0, crate: null }
 - { id: 'sql.call_with', kind: command, name: 'CALL (with anonymous procedure)', docs: 'https://docs.snowflake.com/en/sql-reference/sql/call-with', level: L0, crate: null }
 - { id: 'sql.comment', kind: command, name: 'COMMENT', docs: 'https://docs.snowflake.com/en/sql-reference/sql/comment', level: L0, crate: null }
-- { id: 'sql.commit', kind: command, name: 'COMMIT', docs: 'https://docs.snowflake.com/en/sql-reference/sql/commit', level: L1, crate: snowmock-service }
+- { id: 'sql.commit', kind: command, name: 'COMMIT', docs: 'https://docs.snowflake.com/en/sql-reference/sql/commit', level: L2, crate: snowmock-service, internals_note: docs/internals/transactions.md }
 - { id: 'sql.copy_files', kind: command, name: 'COPY FILES', docs: 'https://docs.snowflake.com/en/sql-reference/sql/copy-files', level: L0, crate: null }
 - { id: 'sql.copy_into_location', kind: command, name: 'COPY INTO <location>', docs: 'https://docs.snowflake.com/en/sql-reference/sql/copy-into-location', level: L0, crate: null }
 - { id: 'sql.copy_into_table', kind: command, name: 'COPY INTO <table>', docs: 'https://docs.snowflake.com/en/sql-reference/sql/copy-into-table', level: L2, crate: snowmock-service, internals_note: docs/internals/stages.md }
@@ -2137,7 +2137,7 @@
 - { id: 'sql.revoke_privilege_user', kind: command, name: 'REVOKE <privileges> ... FROM USER', docs: 'https://docs.snowflake.com/en/sql-reference/sql/revoke-privilege-user', level: L0, crate: null }
 - { id: 'sql.revoke_role', kind: command, name: 'REVOKE ROLE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/revoke-role', level: L2, crate: snowmock-service, internals_note: docs/internals/grants.md }
 - { id: 'sql.revoke_service_role', kind: command, name: 'REVOKE SERVICE ROLE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/revoke-service-role', level: L0, crate: null }
-- { id: 'sql.rollback', kind: command, name: 'ROLLBACK', docs: 'https://docs.snowflake.com/en/sql-reference/sql/rollback', level: L1, crate: snowmock-service }
+- { id: 'sql.rollback', kind: command, name: 'ROLLBACK', docs: 'https://docs.snowflake.com/en/sql-reference/sql/rollback', level: L2, crate: snowmock-service, internals_note: docs/internals/transactions.md }
 - { id: 'sql.set', kind: command, name: 'SET', docs: 'https://docs.snowflake.com/en/sql-reference/sql/set', level: L2, crate: snowmock-service, internals_note: docs/internals/sessions.md }
 - { id: 'sql.show', kind: command, name: 'SHOW <objects>', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show', level: L0, crate: null }
 - { id: 'sql.show_accounts', kind: command, name: 'SHOW ACCOUNTS', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-accounts', level: L1, crate: snowmock-catalog }

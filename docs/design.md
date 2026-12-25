@@ -120,7 +120,7 @@ Done when the Node.js suite passes and 50% of commands are at L1 or higher. Both
 - ✅ Parquet partitions, statistics, table versions and pruning
 - ✅ `INSERT` and `SELECT`
 - 🟡 Views, `CREATE TABLE … AS` and `LIKE`, sequences, `AUTOINCREMENT`, `INSERT OVERWRITE`: at most their definition is stored
-- 🟡 `PUT`, `GET`, `LIST`, `REMOVE` and `COPY INTO <table>` for CSV and Parquet files in internal stages, with `write_pandas` ([stages](internals/stages.md)); `COPY INTO <location>`, JSON and `INFER_SCHEMA` are missing
+- 🟡 `PUT`, `GET`, `LIST`, `REMOVE` and `COPY INTO <table>` for CSV and Parquet files in internal stages, with `write_pandas` ([stages](internals/stages.md)); `COPY INTO <location>` and JSON are missing
 - ⬜ Answers from metadata alone, `EXPLAIN`, `GET_QUERY_OPERATOR_STATS`
 
 Done when a query profile shows pruned partitions.
@@ -146,7 +146,7 @@ Done when 60% of the core conformance cases pass.
 - ⬜ `MERGE`, `UPDATE … FROM`, `DELETE … USING`; replacing only the partitions that hold changed rows
 - ⬜ Time Travel, retention, `UNDROP TABLE`, `CLONE`
 - ⬜ Reading streams
-- ⬜ Transactions with snapshot isolation
+- 🟡 Transactions: `BEGIN`, `COMMIT`, `ROLLBACK` and autocommit off undo a session's changes ([transactions](internals/transactions.md)); isolation between sessions is missing
 - 🟡 Client suites: Python is done, Go is missing
 - ⬜ Model tests for storage
 

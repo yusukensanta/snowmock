@@ -90,3 +90,43 @@ def test_write_pandas_in_chunks_with_unquoted_names(cur):
     (stage,) = cur.fetchall()
     cur.execute(f'LIST @"{stage[1]}"')
     assert cur.fetchall() == []
+
+
+def test_write_pandas_creates_the_table(cur):
+    df = pd.DataFrame(
+        {
+            "id": [1, 2],
+            "name": ["Ada", None],
+            "score": [1.5, 2.5],
+            "day": [datetime.date(2026, 12, 25), datetime.date(2026, 12, 26)],
+            "at": [pd.Timestamp("2026-12-25 06:07:08"), pd.Timestamp("2026-12-26 00:00:00")],
+            "ok": [True, False],
+        }
+    )
+    success, _, nrows, _ = write_pandas(cur.connection, df, "made", auto_create_table=True)
+    assert (success, nrows) == (True, 2)
+    cur.execute('describe table "made"')
+    types = {row[0]: row[1] for row in cur.fetchall()}
+    assert types == {
+        "id": "NUMBER(38,0)",
+        "name": "VARCHAR(16777216)",
+        "score": "FLOAT",
+        "day": "DATE",
+        "at": "TIMESTAMP_NTZ(9)",
+        "ok": "BOOLEAN",
+    }
+    cur.execute('select "id", "name", "score", "day", "at", "ok" from "made" order by "id"')
+    assert cur.fetchall() == [
+        (1, "Ada", 1.5, datetime.date(2026, 12, 25), datetime.datetime(2026, 12, 25, 6, 7, 8), True),
+        (2, None, 2.5, datetime.date(2026, 12, 26), datetime.datetime(2026, 12, 26), False),
+    ]
+
+    # Again: the rows are added.
+    write_pandas(cur.connection, df, "made", auto_create_table=True)
+    cur.execute('select count(*) from "made"')
+    assert cur.fetchone() == (4,)
+
+    # overwrite replaces the table's rows.
+    write_pandas(cur.connection, df.head(1), "made", overwrite=True)
+    cur.execute('select "id" from "made"')
+    assert cur.fetchall() == [(1,)]

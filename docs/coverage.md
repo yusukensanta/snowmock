@@ -187,11 +187,11 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`ALTER VIEW`](https://docs.snowflake.com/en/sql-reference/sql/alter-view) | Stored only |
 | [`ALTER WAREHOUSE`](https://docs.snowflake.com/en/sql-reference/sql/alter-warehouse) | Emulated |
 | [`ALTER ZEROCOPY CONNECTOR`](https://docs.snowflake.com/en/sql-reference/sql/alter-zerocopy-connector) | Stored only |
-| [`BEGIN`](https://docs.snowflake.com/en/sql-reference/sql/begin) | Not supported |
+| [`BEGIN`](https://docs.snowflake.com/en/sql-reference/sql/begin) | Emulated |
 | [`CALL`](https://docs.snowflake.com/en/sql-reference/sql/call) | Not supported |
 | [`CALL (with anonymous procedure)`](https://docs.snowflake.com/en/sql-reference/sql/call-with) | Not supported |
 | [`COMMENT`](https://docs.snowflake.com/en/sql-reference/sql/comment) | Not supported |
-| [`COMMIT`](https://docs.snowflake.com/en/sql-reference/sql/commit) | Stored only |
+| [`COMMIT`](https://docs.snowflake.com/en/sql-reference/sql/commit) | Emulated |
 | [`COPY FILES`](https://docs.snowflake.com/en/sql-reference/sql/copy-files) | Not supported |
 | [`COPY INTO <location>`](https://docs.snowflake.com/en/sql-reference/sql/copy-into-location) | Not supported |
 | [`COPY INTO <table>`](https://docs.snowflake.com/en/sql-reference/sql/copy-into-table) | Emulated |
@@ -567,7 +567,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`GRANT <privilege> ... TO SHARE`](https://docs.snowflake.com/en/sql-reference/sql/grant-privilege-share) | Not supported |
 | [`GRANT <privileges> ... TO APPLICATION`](https://docs.snowflake.com/en/sql-reference/sql/grant-privilege-application) | Not supported |
 | [`GRANT <privileges> ... TO APPLICATION ROLE`](https://docs.snowflake.com/en/sql-reference/sql/grant-privilege-application-role) | Not supported |
-| [`GRANT <privileges> ... TO ROLE`](https://docs.snowflake.com/en/sql-reference/sql/grant-privilege) | Not supported |
+| [`GRANT <privileges> ... TO ROLE`](https://docs.snowflake.com/en/sql-reference/sql/grant-privilege) | Emulated |
 | [`GRANT <privileges> ... TO USER`](https://docs.snowflake.com/en/sql-reference/sql/grant-privilege-user) | Not supported |
 | [`GRANT APPLICATION ROLE`](https://docs.snowflake.com/en/sql-reference/sql/grant-application-role) | Not supported |
 | [`GRANT CALLER`](https://docs.snowflake.com/en/sql-reference/sql/grant-caller) | Not supported |
@@ -575,7 +575,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`GRANT DATABASE ROLE ... TO SHARE`](https://docs.snowflake.com/en/sql-reference/sql/grant-database-role-share) | Not supported |
 | [`GRANT OWNERSHIP`](https://docs.snowflake.com/en/sql-reference/sql/grant-ownership) | Not supported |
 | [`GRANT OWNERSHIP ON ARTIFACT`](https://docs.snowflake.com/en/sql-reference/sql/grant-ownership-artifact) | Not supported |
-| [`GRANT ROLE`](https://docs.snowflake.com/en/sql-reference/sql/grant-role) | Not supported |
+| [`GRANT ROLE`](https://docs.snowflake.com/en/sql-reference/sql/grant-role) | Emulated |
 | [`GRANT SERVICE ROLE`](https://docs.snowflake.com/en/sql-reference/sql/grant-service-role) | Not supported |
 | [`GRANT and REVOKE privileges on an artifact`](https://docs.snowflake.com/en/sql-reference/sql/grant-artifact) | Not supported |
 | [`INSERT`](https://docs.snowflake.com/en/sql-reference/sql/insert) | Emulated |
@@ -587,15 +587,15 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`REVOKE <privilege> ... FROM SHARE`](https://docs.snowflake.com/en/sql-reference/sql/revoke-privilege-share) | Not supported |
 | [`REVOKE <privileges> ... FROM APPLICATION`](https://docs.snowflake.com/en/sql-reference/sql/revoke-privilege-application) | Not supported |
 | [`REVOKE <privileges> ... FROM APPLICATION ROLE`](https://docs.snowflake.com/en/sql-reference/sql/revoke-privilege-application-role) | Not supported |
-| [`REVOKE <privileges> ... FROM ROLE`](https://docs.snowflake.com/en/sql-reference/sql/revoke-privilege) | Not supported |
+| [`REVOKE <privileges> ... FROM ROLE`](https://docs.snowflake.com/en/sql-reference/sql/revoke-privilege) | Emulated |
 | [`REVOKE <privileges> ... FROM USER`](https://docs.snowflake.com/en/sql-reference/sql/revoke-privilege-user) | Not supported |
 | [`REVOKE APPLICATION ROLE`](https://docs.snowflake.com/en/sql-reference/sql/revoke-application-role) | Not supported |
 | [`REVOKE CALLER`](https://docs.snowflake.com/en/sql-reference/sql/revoke-caller) | Not supported |
 | [`REVOKE DATABASE ROLE`](https://docs.snowflake.com/en/sql-reference/sql/revoke-database-role) | Not supported |
 | [`REVOKE DATABASE ROLE ... FROM SHARE`](https://docs.snowflake.com/en/sql-reference/sql/revoke-database-role-share) | Not supported |
-| [`REVOKE ROLE`](https://docs.snowflake.com/en/sql-reference/sql/revoke-role) | Not supported |
+| [`REVOKE ROLE`](https://docs.snowflake.com/en/sql-reference/sql/revoke-role) | Emulated |
 | [`REVOKE SERVICE ROLE`](https://docs.snowflake.com/en/sql-reference/sql/revoke-service-role) | Not supported |
-| [`ROLLBACK`](https://docs.snowflake.com/en/sql-reference/sql/rollback) | Stored only |
+| [`ROLLBACK`](https://docs.snowflake.com/en/sql-reference/sql/rollback) | Emulated |
 | [`SELECT`](https://docs.snowflake.com/en/sql-reference/sql/select) | Emulated |
 | [`SET`](https://docs.snowflake.com/en/sql-reference/sql/set) | Emulated |
 | [`SHOW <objects>`](https://docs.snowflake.com/en/sql-reference/sql/show) | Not supported |
@@ -665,7 +665,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`SHOW GIT REPOSITORIES`](https://docs.snowflake.com/en/sql-reference/sql/show-git-repositories) | Stored only |
 | [`SHOW GIT TAGS`](https://docs.snowflake.com/en/sql-reference/sql/show-git-tags) | Not supported |
 | [`SHOW GLOBAL ACCOUNTS`](https://docs.snowflake.com/en/sql-reference/sql/show-global-accounts) | Not supported |
-| [`SHOW GRANTS`](https://docs.snowflake.com/en/sql-reference/sql/show-grants) | Not supported |
+| [`SHOW GRANTS`](https://docs.snowflake.com/en/sql-reference/sql/show-grants) | Emulated |
 | [`SHOW GRANTS IN DCM PROJECT`](https://docs.snowflake.com/en/sql-reference/sql/show-grants-in-dcm-project) | Not supported |
 | [`SHOW HTTP RULES`](https://docs.snowflake.com/en/sql-reference/sql/show-http-rules) | Stored only |
 | [`SHOW HYBRID TABLES`](https://docs.snowflake.com/en/sql-reference/sql/show-hybrid-tables) | Stored only |
@@ -1236,7 +1236,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`IFF`](https://docs.snowflake.com/en/sql-reference/functions/iff) | Emulated |
 | [`IFNULL`](https://docs.snowflake.com/en/sql-reference/functions/ifnull) | Emulated |
 | [`ILIKE ANY`](https://docs.snowflake.com/en/sql-reference/functions/ilike_any) | Not supported |
-| [`INFER_SCHEMA`](https://docs.snowflake.com/en/sql-reference/functions/infer_schema) | Not supported |
+| [`INFER_SCHEMA`](https://docs.snowflake.com/en/sql-reference/functions/infer_schema) | Emulated |
 | [`INITCAP`](https://docs.snowflake.com/en/sql-reference/functions/initcap) | Partly works |
 | [`INSERT`](https://docs.snowflake.com/en/sql-reference/functions/insert) | Not supported |
 | [`INTEGRATION`](https://docs.snowflake.com/en/sql-reference/functions/integration) | Not supported |

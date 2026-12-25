@@ -35,6 +35,8 @@ References: [GRANT privileges](https://docs.snowflake.com/en/sql-reference/sql/g
    - a created table, schema or object gets the future grants for its type.
 5. **Show.** `SHOW GRANTS ON <object>` puts a row for the owner first (`OWNERSHIP`, held by and granted by the object's `owner`), then the stored grants in the order granted. `SHOW GRANTS TO ROLE` lists what the role owns the same way, then its grants. `SHOW ROLES` counts the grants for `assigned_to_users`, `granted_to_roles` and `granted_roles`.
 
+`GRANT` and `REVOKE` commit an open transaction first, like other statements that change the catalog ([transactions](transactions.md)).
+
 Both statements report the `statementTypeId` recorded for `GRANT ROLE` and `REVOKE ROLE` (`0x6600`, `0x6700`), and return `Statement executed successfully.`
 
 ## Differences
@@ -77,6 +79,8 @@ Nothing here was run on a real account. `scripts/record/cases/round2/40_grants.s
 - [ ] `DROP TABLE t`, `UNDROP TABLE t`, `SHOW GRANTS ON TABLE t`. snowmock has no `UNDROP TABLE` yet; for the object types that have it, the grants don't come back.
 - [ ] `REVOKE ALL ON ALL TABLES IN DATABASE d FROM ROLE PUBLIC`: the documented syntax has only `IN SCHEMA` for `REVOKE`. snowmock accepts both.
 - [ ] `SHOW GRANTS ON TABLE t LIMIT 1`. snowmock: the first row.
+
+- [ ] `BEGIN`, `INSERT INTO t VALUES (1)`, `GRANT SELECT ON TABLE t TO ROLE PUBLIC`, `ROLLBACK`: is the row there? snowmock: yes, `GRANT` and `REVOKE` commit the open transaction like other DDL ([transactions](transactions.md)).
 
 Needing roles and a user (`CREATE ROLE a`, `CREATE ROLE b`, `CREATE USER u`):
 

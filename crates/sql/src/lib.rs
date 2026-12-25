@@ -36,6 +36,7 @@ mod session;
 mod show;
 mod source;
 pub mod stage;
+mod transaction;
 mod types;
 mod unnamed;
 mod using;
@@ -274,9 +275,9 @@ pub enum Compiled {
     },
     /// `USE ...`
     Use(UseTarget),
-    /// `COMMIT` or `ROLLBACK`. snowmock has no explicit transactions yet
-    /// (`BEGIN` is not supported), so there is never one open and both succeed
-    /// without doing anything, as Snowflake does outside a transaction.
+    /// `BEGIN` or `START TRANSACTION`: opens a transaction.
+    Begin,
+    /// `COMMIT` or `ROLLBACK`: ends the transaction, if one is open.
     EndTransaction {
         /// `COMMIT` (true) or `ROLLBACK` (false).
         commit: bool,
@@ -431,6 +432,8 @@ pub enum Compiled {
     Grant(grant::Grant),
     /// `SHOW GRANTS` and `SHOW FUTURE GRANTS`.
     ShowGrants(grant::ShowGrants),
+    /// `SELECT * FROM TABLE(INFER_SCHEMA(...))`: the columns of staged files.
+    InferSchema(stage::InferSchema),
     /// `SHOW <plural>`
     ShowObjects {
         /// The object type (as named in the plural).
@@ -468,6 +471,9 @@ impl Compiled {
 /// - `000002` / `0A000` for `FOR UPDATE`.
 /// - `SNOWMOCK-0001` / `0A000` for valid SQL that snowmock cannot run yet.
 pub fn compile(sql: &str) -> SfResult<Compiled> {
+    if let Some(begin) = transaction::compile(sql) {
+        return Ok(begin);
+    }
     if let Some(staged) = stage::compile(sql) {
         return staged;
     }
@@ -1017,7 +1023,7 @@ mod tests {
             compiled("rollback"),
             Compiled::EndTransaction { commit: false }
         );
-        assert_eq!(compile("begin").unwrap_err().code, "SNOWMOCK-0001");
+        assert_eq!(compile("begin").unwrap(), Compiled::Begin);
     }
 
     #[test]

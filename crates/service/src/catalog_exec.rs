@@ -228,7 +228,8 @@ impl CatalogExec<'_> {
             | Compiled::Get(_)
             | Compiled::List(_)
             | Compiled::Remove(_)
-            | Compiled::CopyInto(_) => Err(SfError::internal("stage statement sent to catalog")),
+            | Compiled::CopyInto(_)
+            | Compiled::InferSchema(_) => Err(SfError::internal("stage statement sent to catalog")),
             Compiled::Grant(_) | Compiled::ShowGrants(_) => {
                 Err(SfError::internal("grant statement sent to catalog"))
             }
@@ -257,8 +258,8 @@ impl CatalogExec<'_> {
                 changes,
             } => self.alter_table(&name, if_exists, changes),
             Compiled::Use(target) => self.use_(target),
-            // No transaction is ever open (no BEGIN yet): nothing to end.
-            Compiled::EndTransaction { .. } => Ok(Output::status(SUCCESS)),
+            // Ended and begun where statements are dispatched (`stage_exec::run`).
+            Compiled::Begin | Compiled::EndTransaction { .. } => Ok(Output::status(SUCCESS)),
             Compiled::ShowDatabases(filter) => {
                 let current = self.current();
                 Ok(Output::show(show::show_databases(

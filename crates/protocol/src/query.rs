@@ -98,7 +98,7 @@ pub mod statement_type {
     pub const COMMIT: u32 = 0x5100;
     /// `ROLLBACK`. Recorded.
     pub const ROLLBACK: u32 = 0x5200;
-    /// `BEGIN`. Recorded; snowmock does not support the statement yet.
+    /// `BEGIN`. Recorded.
     pub const BEGIN: u32 = 0x5400;
     /// `CREATE` of most object types (recorded for DATABASE, SCHEMA and
     /// WAREHOUSE).

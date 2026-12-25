@@ -23,6 +23,7 @@ use snowmock_storage::stage::StageStore;
 use crate::Mode;
 use crate::catalog_exec::{CatalogExec, Output, SUCCESS};
 use crate::stage_exec::{self, Transfer};
+use crate::txn::Transaction;
 
 /// The session's user and account.
 #[derive(Clone, Copy)]
@@ -32,28 +33,37 @@ pub(crate) struct Who<'a> {
 }
 
 /// Runs or describes a statement: a grant statement here, any other where
-/// statements about stages and the catalog run.
+/// statements about stages and the catalog run. `GRANT` and `REVOKE` change
+/// the catalog, so they commit an open transaction first, like other DDL.
 pub(crate) fn run(
     exec: &mut CatalogExec<'_>,
     compiled: Compiled,
-    who: Who<'_>,
-    stages: &StageStore,
+    around: (&str, &StageStore, &Transaction),
+    account: &str,
     mode: Mode,
 ) -> SfResult<(Output, Option<Transfer>)> {
+    if !matches!(compiled, Compiled::Grant(_) | Compiled::ShowGrants(_)) {
+        return stage_exec::run(exec, compiled, around, mode);
+    }
+    let who = Who {
+        user: around.0,
+        account,
+    };
+    if mode == Mode::Execute {
+        stage_exec::transaction(exec, &compiled, around.2)?;
+    }
     let output = match (compiled, mode) {
         (Compiled::Grant(statement), Mode::Execute) => exec.grant(&statement, who)?,
-        (Compiled::Grant(_), Mode::Describe) => Output {
+        (Compiled::ShowGrants(show), Mode::Execute) => exec.show_grants(&show, who)?,
+        (Compiled::ShowGrants(show), Mode::Describe) => Output {
+            rows: Vec::new(),
+            ..exec.show_grants(&show, who)?
+        },
+        (_, Mode::Describe) => Output {
             rows: Vec::new(),
             ..Output::status(String::new())
         },
-        (Compiled::ShowGrants(show), mode) => {
-            let mut output = exec.show_grants(&show, who)?;
-            if mode == Mode::Describe {
-                output.rows.clear();
-            }
-            output
-        }
-        (other, mode) => return stage_exec::run(exec, other, who.user, stages, mode),
+        (_, Mode::Execute) => return Err(SfError::internal("not a grant statement")),
     };
     Ok((output, None))
 }
@@ -1287,6 +1297,17 @@ mod tests {
             f.rows("show grants to role r_new", ON),
             Vec::<String>::new()
         );
+    }
+
+    #[test]
+    fn a_grant_commits_the_open_transaction() {
+        let f = Fixture::new();
+        f.run("begin");
+        f.run("insert into t values (1)");
+        f.run("grant select on t to role r");
+        f.run("rollback");
+        assert_eq!(f.run("select id from t").rows.len(), 1);
+        assert_eq!(f.rows("show grants on t", ON).len(), 2);
     }
 
     #[test]
