@@ -227,7 +227,8 @@ impl CatalogExec<'_> {
             | Compiled::Get(_)
             | Compiled::List(_)
             | Compiled::Remove(_)
-            | Compiled::CopyInto(_) => Err(SfError::internal("stage statement sent to catalog")),
+            | Compiled::CopyInto(_)
+            | Compiled::InferSchema(_) => Err(SfError::internal("stage statement sent to catalog")),
             Compiled::CreateDatabase {
                 name,
                 mode,
