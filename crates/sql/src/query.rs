@@ -620,6 +620,26 @@ fn timestamp_tz_cast(expr: &mut Expr) {
 /// The output columns of `FLATTEN`.
 const FLATTEN_COLUMNS: [&str; 6] = ["SEQ", "KEY", "PATH", "INDEX", "VALUE", "THIS"];
 
+/// Finds what can't be copied into each of a `FLATTEN`'s six columns: a `?`,
+/// which would be six, and a subquery, whose own `FLATTEN` would be six times six.
+struct Copied;
+impl sqlparser::ast::Visitor for Copied {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, _query: &Query) -> ControlFlow<()> {
+        ControlFlow::Break(())
+    }
+
+    fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+        match expr {
+            Expr::Value(value) if matches!(value.value, sqlparser::ast::Value::Placeholder(_)) => {
+                ControlFlow::Break(())
+            }
+            _ => ControlFlow::Continue(()),
+        }
+    }
+}
+
 /// The arguments of a `FLATTEN` as the five that the engine function takes:
 /// the input, then `PATH`, `OUTER`, `RECURSIVE` and `MODE` with their
 /// defaults. `None` for arguments it doesn't have, which are left to fail.
@@ -666,7 +686,10 @@ fn flatten_arguments(args: &[FunctionArg]) -> Option<Vec<Expr>> {
     }
     let mut all = vec![input?];
     all.extend(options.into_iter().map(|(_, value)| value));
-    Some(all)
+    let copied_safely = all
+        .iter()
+        .all(|arg| Visit::visit(arg, &mut Copied).is_continue());
+    copied_safely.then_some(all)
 }
 
 /// `FLATTEN(INPUT => v, …)` in a `FROM` clause (also inside `TABLE(…)` and
@@ -690,10 +713,13 @@ fn flatten_factor(factor: &mut TableFactor) {
         TableFactor::TableFunction {
             expr: Expr::Function(f),
             alias,
-        } if is_flatten(&f.name) => {
+        } if is_flatten(&f.name) && f.over.is_none() && f.filter.is_none() => {
             let FunctionArguments::List(list) = &f.args else {
                 return;
             };
+            if list.duplicate_treatment.is_some() || !list.clauses.is_empty() {
+                return;
+            }
             (list.args.clone(), alias.take())
         }
         _ => return,
@@ -706,7 +732,9 @@ fn flatten_factor(factor: &mut TableFactor) {
             *a = alias;
         }
     };
-    let Some(arguments) = flatten_arguments(&args) else {
+    // New names for the columns (`f(a, b, …)`) are not supported.
+    let renamed = alias.as_ref().is_some_and(|a| !a.columns.is_empty());
+    let Some(arguments) = flatten_arguments(&args).filter(|_| !renamed) else {
         restore(factor, alias);
         return;
     };

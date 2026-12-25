@@ -1344,7 +1344,52 @@ fn lateral_flatten_reads_the_row_beside_it() {
         ),
         ["30e-0"]
     );
+    // Before a join with another table, and inside a subquery that reads no other row.
+    assert_eq!(
+        lines(
+            &svc,
+            &t,
+            "select fl.id, f.value, u.tag from fl, lateral flatten(input => fl.j) f join tags u on u.tag = f.value::varchar order by 3"
+        ),
+        ["1e-0|10|10", "1e-0|20|20"]
+    );
+    assert_eq!(
+        lines(
+            &svc,
+            &t,
+            "select fl.id, u.tag from fl, lateral flatten(input => fl.j) f cross join tags u where f.index = 1 order by 2"
+        ),
+        ["1e-0|10", "1e-0|20"]
+    );
+    assert_eq!(
+        lines(
+            &svc,
+            &t,
+            "select id from fl where id in (select value::int / 10 from table(flatten(input => parse_json('[10, 50]')))) order by id"
+        ),
+        ["1e-0", "5e-0"]
+    );
+    assert_eq!(
+        lines(
+            &svc,
+            &t,
+            "select (select count(*) from table(flatten(input => parse_json('[1, 2]'))))"
+        ),
+        ["2e-0"]
+    );
+    let bound = svc.execute_with_binds(
+        &t,
+        "select value from table(flatten(input => parse_json(?)))",
+        &[(1, snowmock_service::Bind::new("TEXT", Some("[1]")))].into(),
+    );
+    assert_eq!(bound.unwrap_err().error.code, "SNOWMOCK-0001");
     for sql in [
+        "select (select count(*) from table(flatten(input => fl.j))) from fl",
+        "select fl.id from fl where exists (select 1 from tags, lateral flatten(input => fl.j) f)",
+        "select fl.id from fl, tags join lateral flatten(input => fl.j) f on true",
+        "select * from table(flatten(input => (select array_agg(value) from table(flatten(input => parse_json('[1]'))))))",
+        "select f.k from fl, lateral flatten(input => fl.j) f(s, k, p, i, val, t)",
+        "select * from table(flatten(input => iff(random() < 0.5, parse_json('[1]'), parse_json('[1,2,3]'))))",
         "select id from fl left join lateral flatten(input => fl.j) f on true",
         "select id from fl, lateral flatten(input => fl.id) f",
         "select id from fl, lateral flatten(input => fl.j, path => fl.id::varchar) f",

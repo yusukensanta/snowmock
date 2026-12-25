@@ -94,14 +94,23 @@ struct Options {
     mode: Mode,
 }
 
-/// One output row; `None` in a field is NULL.
+/// One output row; `None` in a field is NULL. `value` and `this` are stored
+/// text, and are only made for the call that returns that column: a row of
+/// each element of a large array, each with a copy of the array, is large.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct Row {
     key: Option<String>,
     path: Option<String>,
     index: Option<i64>,
-    value: Option<Json>,
-    this: Option<Json>,
+    value: Option<String>,
+    this: Option<Arc<str>>,
+}
+
+/// Which of the two large columns to make.
+#[derive(Debug, Clone, Copy)]
+struct Want {
+    value: bool,
+    this: bool,
 }
 
 /// A key as a step of a path: a name after a dot, or in brackets when it is
@@ -122,18 +131,19 @@ fn key_step(prefix: &str, key: &str) -> String {
 }
 
 /// The rows of `value`, whose path so far is `prefix`.
-fn expand(value: &Json, prefix: &str, options: &Options, rows: &mut Vec<Row>) {
+fn expand(value: &Json, prefix: &str, options: &Options, want: Want, rows: &mut Vec<Row>) {
+    let this: Option<Arc<str>> = want.this.then(|| Arc::from(value.stored()));
     let mut child = |key: Option<&str>, index: Option<usize>, path: String, item: &Json| {
         rows.push(Row {
             key: key.map(str::to_string),
             path: Some(path.clone()),
             index: index.and_then(|i| i64::try_from(i).ok()),
             // A place that holds a SQL NULL has no value.
-            value: (*item != Json::Undefined).then(|| item.clone()),
-            this: Some(value.clone()),
+            value: (want.value && *item != Json::Undefined).then(|| item.stored()),
+            this: this.clone(),
         });
         if options.recursive {
-            expand(item, &path, options, rows);
+            expand(item, &path, options, want, rows);
         }
     };
     match value {
@@ -152,7 +162,7 @@ fn expand(value: &Json, prefix: &str, options: &Options, rows: &mut Vec<Row>) {
 }
 
 /// The rows `FLATTEN` gives for one input value (`None`: NULL).
-fn rows(input: Option<Json>, options: &Options) -> Vec<Row> {
+fn rows(input: Option<Json>, options: &Options, want: Want) -> Vec<Row> {
     let mut out = Vec::new();
     let at_path = match input {
         Some(value) if options.path.is_empty() => Some(value),
@@ -160,7 +170,7 @@ fn rows(input: Option<Json>, options: &Options) -> Vec<Row> {
         None => None,
     };
     if let Some(value) = at_path {
-        expand(&value, &options.prefix, options, &mut out);
+        expand(&value, &options.prefix, options, want, &mut out);
     }
     if out.is_empty() && options.outer {
         out.push(Row {
@@ -173,6 +183,10 @@ fn rows(input: Option<Json>, options: &Options) -> Vec<Row> {
     }
     out
 }
+
+/// The most text one call may put into `VALUE` or `THIS`. An array of 50,000
+/// elements has 50,000 copies of itself in `THIS`, and a list holds 2 GiB.
+const MOST_TEXT: usize = 1 << 30;
 
 fn sf(e: SfError) -> DataFusionError {
     DataFusionError::External(Box::new(e))
@@ -294,8 +308,8 @@ fn lists(column: Column, rows_of: &[Vec<Row>], first_seq: i64) -> SfResult<Array
         }
         Column::Key => Arc::new(texts(&|r| r.key.clone())),
         Column::Path => Arc::new(texts(&|r| r.path.clone())),
-        Column::Value => Kind::Variant.column(texts(&|r| r.value.as_ref().map(Json::stored))),
-        Column::This => Kind::Variant.column(texts(&|r| r.this.as_ref().map(Json::stored))),
+        Column::Value => Kind::Variant.column(texts(&|r| r.value.clone())),
+        Column::This => Kind::Variant.column(texts(&|r| r.this.as_ref().map(ToString::to_string))),
     };
     let field = Arc::new(Field::new_list_field(column.data_type(), true));
     ListArray::try_new(field, offsets, values, None)
@@ -361,6 +375,11 @@ impl ScalarUDFImpl for Flatten {
         };
         let input = input.to_array(args.number_rows)?;
         let column_of = Kind::of(input.data_type()).map(|_| input.as_struct());
+        let want = Want {
+            value: column == Column::Value,
+            this: column == Column::This,
+        };
+        let mut text = 0usize;
         let mut rows_of = Vec::with_capacity(input.len());
         for i in 0..input.len() {
             let value = column_of
@@ -368,7 +387,18 @@ impl ScalarUDFImpl for Flatten {
                 .map(json::read)
                 .transpose()
                 .map_err(sf)?;
-            rows_of.push(rows(value, &options));
+            let rows = rows(value, &options, want);
+            for row in &rows {
+                text = text
+                    .saturating_add(row.value.as_ref().map_or(0, String::len))
+                    .saturating_add(row.this.as_ref().map_or(0, |t| t.len()));
+            }
+            if text > MOST_TEXT {
+                return Err(refused(
+                    "a FLATTEN whose VALUE or THIS is more than 1 GiB for one batch of rows",
+                ));
+            }
+            rows_of.push(rows);
         }
         let first_seq = if column == Column::Seq {
             let count = i64::try_from(rows_of.len()).unwrap_or(i64::MAX);
@@ -400,9 +430,14 @@ mod tests {
             recursive,
             mode,
         };
+        let want = Want {
+            value: true,
+            this: true,
+        };
         rows(
             Some(json::parse(text, Duplicates::Reject).unwrap()),
             &options,
+            want,
         )
         .into_iter()
         .map(|r| {
@@ -411,7 +446,7 @@ mod tests {
                 r.key.unwrap_or_else(|| "-".into()),
                 r.path.unwrap_or_else(|| "-".into()),
                 r.index.map_or_else(|| "-".into(), |i| i.to_string()),
-                r.value.map_or_else(|| "-".into(), |v| v.compact()),
+                r.value.unwrap_or_else(|| "-".into()),
             )
         })
         .collect()

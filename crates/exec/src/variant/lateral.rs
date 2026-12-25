@@ -19,7 +19,7 @@ use std::sync::Arc;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{Column, TableReference};
 use datafusion::error::{DataFusionError, Result};
-use datafusion::logical_expr::{Expr, Join, JoinType, LogicalPlan, LogicalPlanBuilder};
+use datafusion::logical_expr::{Expr, Join, JoinType, LogicalPlan, LogicalPlanBuilder, Subquery};
 use snowmock_core::SfError;
 
 use super::flatten::FLATTEN;
@@ -48,14 +48,23 @@ fn flattens(plan: &LogicalPlan) -> Result<bool> {
     Ok(found)
 }
 
-/// The subquery of a `FLATTEN` that is the right side of a join, and the name
-/// it has there.
-fn flatten_side(right: &LogicalPlan) -> Result<Option<(Option<TableReference>, &LogicalPlan)>> {
-    let (alias, inner) = match right {
+/// The lateral subquery that is one side of a join, and the name it has
+/// there.
+fn subquery_of(side: &LogicalPlan) -> Option<(Option<TableReference>, &Subquery)> {
+    let (alias, inner) = match side {
         LogicalPlan::SubqueryAlias(alias) => (Some(alias.alias.clone()), alias.input.as_ref()),
         other => (None, other),
     };
-    let LogicalPlan::Subquery(subquery) = inner else {
+    match inner {
+        LogicalPlan::Subquery(subquery) => Some((alias, subquery)),
+        _ => None,
+    }
+}
+
+/// The subquery of a `FLATTEN` that is the right side of a join, and the name
+/// it has there.
+fn flatten_side(right: &LogicalPlan) -> Result<Option<(Option<TableReference>, &LogicalPlan)>> {
+    let Some((alias, subquery)) = subquery_of(right) else {
         return Ok(None);
     };
     if subquery.outer_ref_columns.is_empty() || !flattens(&subquery.subquery)? {
@@ -110,14 +119,63 @@ fn over(
     }
 }
 
+/// `t, LATERAL FLATTEN(…) f JOIN u ON …` joins `f` with `u` first, and that
+/// with `t`. Inner joins can be taken in any order, so `join` becomes
+/// `(t, f) JOIN u`, where `f` is beside the row it reads.
+fn rotated(join: &Join) -> Result<Option<LogicalPlan>> {
+    let LogicalPlan::Join(inner) = join.right.as_ref() else {
+        return Ok(None);
+    };
+    let plain = join.join_type == JoinType::Inner && join.on.is_empty();
+    if !plain || inner.join_type != JoinType::Inner || flatten_side(&inner.left)?.is_none() {
+        return Ok(None);
+    }
+    let beside = LogicalPlanBuilder::from(join.left.as_ref().clone())
+        .cross_join(inner.left.as_ref().clone())?
+        .build()?;
+    let LogicalPlan::Join(beside) = beside else {
+        return Ok(None);
+    };
+    let beside = rewrite(beside)?.data;
+    let mut conditions: Vec<Expr> = inner
+        .on
+        .iter()
+        .map(|(l, r)| l.clone().eq(r.clone()))
+        .collect();
+    conditions.extend(inner.filter.clone());
+    conditions.extend(join.filter.clone());
+    let builder = LogicalPlanBuilder::from(beside);
+    let joined = if conditions.is_empty() {
+        builder.cross_join(inner.right.as_ref().clone())?
+    } else {
+        builder.join_on(inner.right.as_ref().clone(), JoinType::Inner, conditions)?
+    };
+    joined.build().map(Some)
+}
+
+const PLACE: &str =
+    "a FLATTEN that reads a table which is not beside it in a comma, CROSS JOIN or INNER JOIN";
+
 fn rewrite(join: Join) -> Result<Transformed<LogicalPlan>> {
     let Some((name, chain)) = flatten_side(&join.right)? else {
-        return Ok(Transformed::no(LogicalPlan::Join(join)));
+        return Ok(match rotated(&join)? {
+            Some(plan) => Transformed::yes(plan),
+            None => Transformed::no(LogicalPlan::Join(join)),
+        });
     };
     if join.join_type != JoinType::Inner || !join.on.is_empty() {
-        return Err(refused(
-            "a FLATTEN that reads another table in a join that is not a comma, CROSS JOIN or INNER JOIN",
-        ));
+        return Err(refused(PLACE));
+    }
+    // Every row it reads must be the one beside it.
+    if let Some((_, subquery)) = subquery_of(&join.right) {
+        let left = join.left.schema();
+        let beside = subquery.outer_ref_columns.iter().all(|e| match e {
+            Expr::OuterReferenceColumn(_, column) => left.has_column(column),
+            _ => false,
+        });
+        if !beside {
+            return Err(refused(PLACE));
+        }
     }
     if !matches!(chain, LogicalPlan::Projection(_)) {
         return Err(refused("a FLATTEN in this place"));
@@ -137,17 +195,22 @@ pub(super) fn decorrelate(plan: LogicalPlan) -> Result<LogicalPlan> {
     if !flattens_anywhere(&plan)? {
         return Ok(plan);
     }
-    plan.transform_up_with_subqueries(|node| match node {
-        LogicalPlan::Join(join) => rewrite(join),
-        // One that reads no other row needs no join: the engine runs it.
+    let plan = plan
+        .transform_up_with_subqueries(|node| match node {
+            LogicalPlan::Join(join) => rewrite(join),
+            other => Ok(Transformed::no(other)),
+        })?
+        .data;
+    // What is left reads a row that is not beside it in a join.
+    plan.apply_with_subqueries(|node| match node {
         LogicalPlan::Subquery(subquery)
-            if subquery.outer_ref_columns.is_empty() && flattens(&subquery.subquery)? =>
+            if !subquery.outer_ref_columns.is_empty() && flattens(&subquery.subquery)? =>
         {
-            Ok(Transformed::yes(Arc::unwrap_or_clone(subquery.subquery)))
+            Err(refused(PLACE))
         }
-        other => Ok(Transformed::no(other)),
-    })
-    .map(|t| t.data)
+        _ => Ok(TreeNodeRecursion::Continue),
+    })?;
+    Ok(plan)
 }
 
 fn flattens_anywhere(plan: &LogicalPlan) -> Result<bool> {
