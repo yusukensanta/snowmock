@@ -224,6 +224,28 @@ impl AnalyzerRule for Rule {
     }
 }
 
+/// `plan` with `LENGTH` of bytes as their number. The engine's `LENGTH` counts
+/// the characters of a string, for which it casts bytes to one.
+pub(crate) fn byte_lengths(plan: LogicalPlan) -> Result<LogicalPlan> {
+    plan.transform_up_with_subqueries(|node| {
+        let schema = input_schema(&node)?;
+        map_named(node, |e| {
+            e.transform_up(|e| match e {
+                Expr::ScalarFunction(mut f)
+                    if f.func.name() == "character_length"
+                        && let [value] = f.args.as_slice()
+                        && value.get_type(&schema).is_ok_and(|t| t.is_binary()) =>
+                {
+                    f.func = datafusion::functions::string::octet_length();
+                    Ok(Transformed::yes(Expr::ScalarFunction(f)))
+                }
+                e => Ok(Transformed::no(e)),
+            })
+        })
+    })
+    .map(|t| t.data)
+}
+
 /// Refuses a statement in which the engine itself casts bytes to text or text
 /// to bytes. It takes the characters for the bytes then, while a `BINARY`
 /// column reads text as hexadecimal. So `LEFT(x'3431', 2)`, which is text here
@@ -262,7 +284,17 @@ pub(crate) fn no_characters_as_bytes(plan: &LogicalPlan) -> Result<()> {
     };
     plan.apply_with_subqueries(|node| {
         let schema = input_schema(node)?;
+        let is_list = matches!(node, LogicalPlan::Values(_));
         node.apply_expressions(|expr| {
+            // A `VALUES` list has its cells as text; [`exact_cells`] sees to that.
+            let mut cell = expr;
+            while let Expr::Alias(alias) = cell {
+                cell = &alias.expr;
+            }
+            let expr = match cell {
+                Expr::Cast(c) if is_list && c.field.data_type().is_string() => &c.expr,
+                _ => expr,
+            };
             expr.apply(|e| {
                 let mixes = match e {
                     Expr::ScalarFunction(f) if f.func.name() == shield.name() => {
@@ -334,8 +366,9 @@ fn cell_type(cell: &Expr, from: &DataType) -> SfType {
     }
 }
 
-/// Checks the cells that a `VALUES` list has for a `column` of bytes or of text, and writes bytes as hexadecimal, which is how a `BINARY` column reads
-/// text. Whether there were any bytes.
+/// Checks the cells that a `VALUES` list has for a `column` of bytes or of text,
+/// and writes bytes as hexadecimal, which is how a `BINARY` column reads text.
+/// Whether there were any bytes.
 fn hex_cells(
     rows: &mut [Vec<Expr>],
     index: usize,

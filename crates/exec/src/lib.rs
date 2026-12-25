@@ -874,6 +874,19 @@ async fn plan(
     time_zone: &str,
     columns: &[ColumnSpec],
 ) -> SfResult<DataFrame> {
+    planned(ctx, sql, time_zone, columns, false).await
+}
+
+/// [`plan`]; with `writes_bytes` for a statement that writes to a table with a
+/// `BINARY` column, which is refused where [`as_text::no_characters_as_bytes`]
+/// says so.
+async fn planned(
+    ctx: &SessionContext,
+    sql: &str,
+    time_zone: &str,
+    columns: &[ColumnSpec],
+    writes_bytes: bool,
+) -> SfResult<DataFrame> {
     let types = columns
         .iter()
         .map(|column| arrow_type(column.ty))
@@ -896,6 +909,14 @@ async fn plan(
         .and_then(aggregates::retype)
         .and_then(plan_widths::widest)
         .and_then(coerce::rewrite)
+        .and_then(as_text::byte_lengths)
+        .and_then(|p| {
+            // Before the next step, which can add the engine's implied casts.
+            if writes_bytes {
+                as_text::no_characters_as_bytes(&p)?;
+            }
+            Ok(p)
+        })
         .and_then(|p| ltz::rewrite(p, time_zone, &types))
         .and_then(|p| as_text::exact_cells(p, columns, &types))
         .map_err(|e| engine_error(&e))?;
@@ -927,11 +948,7 @@ impl Plan {
         columns: &[ColumnSpec],
         target: &Target,
     ) -> SfResult<Self> {
-        let df = plan(ctx, sql, time_zone, columns).await?;
-        if target.has_binary() {
-            as_text::no_characters_as_bytes(df.logical_plan()).map_err(|e| engine_error(&e))?;
-        }
-        Self::of(df).await
+        Self::of(planned(ctx, sql, time_zone, columns, target.has_binary()).await?).await
     }
 
     async fn of(df: DataFrame) -> SfResult<Self> {

@@ -7116,7 +7116,7 @@ mod tests {
             .execute(&token, "insert into w (a) values (x'ff'), (null)")
             .unwrap_err()
             .error;
-        assert_ne!(err.code, "");
+        assert_eq!(err.code, "002023");
         // Text cannot pass for an instant.
         let err = svc
             .execute(&token, "insert into w (l) values (chr(1) || 'ltz:123')")
@@ -8282,8 +8282,8 @@ mod tests {
         let token = login(&svc).session_token;
         for sql in [
             "create database d",
-            "create table b (id int, x binary, v varchar)",
-            "insert into b values (1, x'3431', 'a')",
+            "create table b (id int, x binary, v varchar, l timestamp_ltz)",
+            "insert into b values (1, x'3431', 'a', '2026-01-01 00:00:00')",
         ] {
             run(&svc, &token, sql);
         }
@@ -8296,6 +8296,11 @@ mod tests {
             "update b set x = iff(id = 1, '41', x)",
             "update b set v = 'b' where x = '3431'",
             "merge into b using (select 1 i) s on id = i when matched then update set x = right(x, 2)",
+            // A TIMESTAMP_LTZ has the engine add its casts early.
+            "insert into b (x, l) values (left(x'3431', 2), current_timestamp())",
+            "insert into b (x, l) select left(x'3431', 2), current_timestamp()",
+            "update b set x = coalesce('41', x) where l > '2020-01-01'",
+            "update b set x = left(x'3431', 2) where l > '2020-01-01'::date",
             "insert into b (x) values (parse_json('\"41\"'))",
             "insert into b (x) values (parse_json('12'))",
         ] {
@@ -8318,10 +8323,37 @@ mod tests {
             ("update b set x = left(x::varchar, 2)", vec![0x34]),
             ("update b set x = iff(id = 1, '41'::binary, x)", vec![0x41]),
             ("update b set x = 'ab' where x = '41'::binary", vec![0xab]),
+            // Bytes among bytes are right as they are.
+            (
+                "update b set x = coalesce(x, x'00') || x'ff'",
+                vec![0xab, 0xff],
+            ),
+            (
+                "update b set x = iff(length(x) = 2, x'0102', x) where l > '2020-01-01'",
+                vec![1, 2],
+            ),
+            (
+                "merge into b using (select x'0102' y union all select x'ff') s on x = y \
+                 when matched then update set x = s.y || s.y",
+                vec![1, 2, 1, 2],
+            ),
+            ("delete from b where x in (x'00', x'01')", vec![1, 2, 1, 2]),
         ] {
             run(&svc, &token, sql);
             assert_eq!(rows("select x from b"), [[Value::Binary(bytes)]], "{sql}");
         }
+        // The number of bytes, also of those that are no text.
+        run(
+            &svc,
+            &token,
+            "insert into b (x) values (x'ff'), (x''), (null)",
+        );
+        let lengths = run(&svc, &token, "select length(x) n from b order by n").rows;
+        let count = |n: i128| Value::Number {
+            unscaled: n,
+            scale: 0,
+        };
+        assert_eq!(lengths, [[count(0)], [count(1)], [count(4)], [Value::Null]]);
     }
 
     #[test]
