@@ -29,7 +29,9 @@ mod date_part;
 mod date_trunc;
 mod decimal_step;
 mod decode;
+mod detect;
 mod exact_statistics;
+mod formats;
 mod grand_totals;
 mod guard;
 mod guarded_filter;
@@ -692,7 +694,7 @@ fn parser_config() -> SessionConfig {
 }
 
 /// The engine's logical rules, with snowmock's.
-fn optimizer_rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
+fn optimizer_rules(time_zone: &str) -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
     let rules = guard::optimizer_rules(unions::optimizer_rules(join_order::optimizer_rules(
         correlated::optimizer_rules(),
     )));
@@ -700,7 +702,16 @@ fn optimizer_rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
     let mut rules = grand_totals::optimizer_rules(rules);
     // Before the engine takes a `BETWEEN` apart.
     rules.insert(0, Arc::new(lazy::KeepBetween));
-    rules
+    // Each time before the engine computes constants, or `long` does.
+    let read = Arc::new(ltz::ReadConstants::new(time_zone));
+    let mut all: Vec<Arc<dyn OptimizerRule + Send + Sync>> = Vec::with_capacity(rules.len() + 1);
+    for rule in rules {
+        if ["snowmock_keep_order", "simplify_expressions"].contains(&rule.name()) {
+            all.push(read.clone());
+        }
+        all.push(rule);
+    }
+    all
 }
 
 /// A session that sees `tables` under their three-part names. Nothing is read
@@ -737,7 +748,7 @@ fn context(
         ])
         .with_default_features()
         .with_analyzer_rule(Arc::new(as_text::Rule))
-        .with_optimizer_rules(optimizer_rules())
+        .with_optimizer_rules(optimizer_rules(&time.time_zone))
         .with_physical_optimizer_rules(guard::physical_optimizer_rules())
         .with_statistics_registry(exact_statistics::registry())
         .with_query_planner(Arc::new(ltz::ReadZulu::new(&time.time_zone)))

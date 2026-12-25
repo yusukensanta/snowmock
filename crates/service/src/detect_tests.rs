@@ -1,0 +1,352 @@
+//! Strings read as dates, times and timestamps in statements (#428). What
+//! Snowflake gives was recorded on 2026-12-25 on release 10.44. The texts
+//! themselves are tested in `snowmock-exec` (`detect.rs`).
+
+use std::sync::Arc;
+
+use snowmock_core::{SfError, Timestamp, Value, VirtualClock};
+
+use crate::{Credentials, RequestedContext, Service};
+
+fn session() -> (Service, String) {
+    let clock = VirtualClock::starting_at(Timestamp::from_micros(0));
+    let service = Service::new(Arc::new(clock));
+    let user = Credentials {
+        account: None,
+        user: Some("alice".into()),
+    };
+    let login = service.login(&user, &RequestedContext::default());
+    let token = login.unwrap().session_token;
+    for sql in [
+        "create database d",
+        "use schema d.public",
+        "alter session set timezone = 'America/Los_Angeles'",
+        "create table s (id int, x varchar)",
+        "insert into s values (1, '12/25/2026'), (2, '25-Dec-2026'), (3, '1798178400'), \
+         (4, ' 2026-12-25T06:07:08+09:00 '), (5, '2026/12/25'), (6, '2026-12-25T06:07:08+0900'), \
+         (7, null)",
+    ] {
+        service.execute(&token, sql).unwrap();
+    }
+    (service, token)
+}
+
+/// The rows of the result of `sql`, sorted.
+fn rows((service, token): &(Service, String), sql: &str) -> Result<Vec<String>, SfError> {
+    let result = service.execute(token, sql).map_err(|e| e.error)?;
+    let shown = |value: &Value| match value {
+        Value::Null => "NULL".into(),
+        Value::Text(text) => text.clone(),
+        Value::Boolean(b) => b.to_string(),
+        Value::Number { unscaled, scale: 0 } => unscaled.to_string(),
+        other => format!("{other:?}"),
+    };
+    let row = |row: &Vec<Value>| row.iter().map(shown).collect::<Vec<_>>().join("|");
+    let mut rows: Vec<_> = result.rows.iter().map(row).collect();
+    rows.sort_unstable();
+    Ok(rows)
+}
+
+#[test]
+fn constants_are_read_as_recorded() {
+    let s = session();
+    let mut wrong = Vec::new();
+    for (expr, want) in [
+        ("'12/25/2026'::date::varchar", "2026-12-25"),
+        ("'20261225'::date::varchar", "1970-08-23"),
+        ("date '2026-1-5'::varchar", "2026-01-05"),
+        ("(date '25-Dec-2026')::varchar", "2026-12-25"),
+        (
+            "(timestamp '25-Dec-2026')::varchar",
+            "2026-12-25 00:00:00.000",
+        ),
+        ("to_date('1798178400')::varchar", "2026-12-25"),
+        (
+            "'2026-12-25T06:07:08+09:00'::timestamp_ntz::varchar",
+            "2026-12-25 06:07:08.000",
+        ),
+        ("'2026-12-25 06:07:08 +0900'::date::varchar", "2026-12-25"),
+        (
+            "'2026-12-25 06:07:08.123456789'::timestamp_ntz(3)::varchar",
+            "2026-12-25 06:07:08.123",
+        ),
+        (
+            "'1798178400'::timestamp_ltz::varchar",
+            "2026-12-24 22:00:00.000 -0800",
+        ),
+        (
+            "'2026-12-25 06:07:08 +9'::timestamp_ltz::varchar",
+            "2026-12-24 13:07:08.000 -0800",
+        ),
+        (
+            "'2026-12-25 06:07:08 +24:00'::timestamp_ltz::varchar",
+            "2026-12-23 22:07:08.000 -0800",
+        ),
+        (
+            "'12/25/2026'::timestamp_ltz::varchar",
+            "2026-12-25 00:00:00.000 -0800",
+        ),
+        ("try_cast('6:7' as time)::varchar", "06:07:00"),
+        ("'06:07:08 PM'::time::varchar", "18:07:08"),
+        (
+            "try_cast('2026-12-25T06:07:08+0900' as timestamp_ntz)",
+            "NULL",
+        ),
+        ("try_cast('2026/12/25' as date)", "NULL"),
+        ("'2026-12-25'::date = '12/25/2026'", "true"),
+        (
+            "'2026-12-25 06:00:00'::timestamp_ntz = '1798178400'",
+            "true",
+        ),
+        (
+            "'1798178400'::timestamp_ltz = '2026-12-25 06:00:00 Z'::timestamp_ltz",
+            "true",
+        ),
+        ("'25-Dec-2026' in ('2026-12-25'::date)", "true"),
+        ("iff('12/25/2026' > '2026-12-24'::date, 'gt', 'le')", "gt"),
+        (
+            "date_trunc('month', '12/25/2026'::date)::varchar",
+            "2026-12-01",
+        ),
+        ("year('25-Dec-2026'::date)", "2026"),
+        (
+            "nvl(try_cast('nope' as date), '12/25/2026'::date)::varchar",
+            "2026-12-25",
+        ),
+        (
+            "'2026-12-25 06:07:08.9999999999'::timestamp_ntz \
+             = '2026-12-25 06:07:08.999999999'::timestamp_ntz",
+            "true",
+        ),
+    ] {
+        let got = rows(&s, &format!("select {expr}"));
+        if got.as_deref() != Ok(&[want.to_string()]) {
+            wrong.push(format!("{expr}: {got:?}, not {want}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn columns_are_read_like_constants() {
+    let s = session();
+    for (sql, want) in [
+        (
+            "select id, try_cast(x as date)::varchar from s",
+            &[
+                "1|2026-12-25",
+                "2|2026-12-25",
+                "3|2026-12-25",
+                "4|2026-12-25",
+                "5|NULL",
+                "6|NULL",
+                "7|NULL",
+            ][..],
+        ),
+        (
+            "select id, x::timestamp_ntz::varchar from s where id < 5",
+            &[
+                "1|2026-12-25 00:00:00.000",
+                "2|2026-12-25 00:00:00.000",
+                "3|2026-12-25 06:00:00.000",
+                "4|2026-12-25 06:07:08.000",
+            ],
+        ),
+        (
+            "select id, x::timestamp_ltz::varchar from s where id < 5",
+            &[
+                "1|2026-12-25 00:00:00.000 -0800",
+                "2|2026-12-25 00:00:00.000 -0800",
+                "3|2026-12-24 22:00:00.000 -0800",
+                "4|2026-12-24 13:07:08.000 -0800",
+            ],
+        ),
+        (
+            "select id from s where id < 5 and x::date = '12/25/2026'::date",
+            &["1", "2", "3", "4"],
+        ),
+        (
+            "select id from s where id < 5 and x = '2026-12-25'::date",
+            &["1", "2", "3", "4"],
+        ),
+        (
+            "select count(*) from s a join s b on try_cast(a.x as date) = try_cast(b.x as date)",
+            &["16"],
+        ),
+        (
+            "select id from s where id < 5 and exists (select 1 from \
+             (select '2026-12-25'::date d) t where t.d = s.x::date)",
+            &["1", "2", "3", "4"],
+        ),
+    ] {
+        assert_eq!(rows(&s, sql).unwrap(), want, "{sql}");
+    }
+}
+
+#[test]
+fn inserts_read_them_too() {
+    let s = session();
+    let run = |sql: &str| s.0.execute(&s.1, sql).unwrap();
+    run("create table t (id int, d date, n timestamp_ntz, l timestamp_ltz, m time)");
+    run("insert into t values (1, '12/25/2026', '25-Dec-2026', '1798178400', '6:07')");
+    run("insert into t select 2, x, x, x, '06:07:08 PM' from s where id = 4");
+    run("update t set d = '1/5/2026' where id = 2");
+    let sql = "select id, d::varchar, n::varchar, l::varchar, m::varchar from t";
+    assert_eq!(
+        rows(&s, sql).unwrap(),
+        [
+            "1|2026-12-25|2026-12-25 00:00:00.000|2026-12-24 22:00:00.000 -0800|06:07:00",
+            "2|2026-01-05|2026-12-25 06:07:08.000|2026-12-24 13:07:08.000 -0800|18:07:08",
+        ]
+    );
+}
+
+#[test]
+fn a_text_that_is_no_date_fails_as_written() {
+    let s = session();
+    for (sql, code, message) in [
+        (
+            "select '2026/12/25'::timestamp_ntz",
+            "100035",
+            "Timestamp '2026/12/25' is not recognized",
+        ),
+        (
+            "select '2026-12-25T06:07:08+0900'::timestamp_ntz",
+            "100035",
+            "Timestamp '2026-12-25T06:07:08+0900' is not recognized",
+        ),
+        (
+            "select '13/25/2026'::date",
+            "100040",
+            "Date '13/25/2026' is not recognized",
+        ),
+        (
+            "select '06:07:08 +0900'::time",
+            "100108",
+            "Time '06:07:08 +0900' is not recognized",
+        ),
+        (
+            "select x::date from s where id = 5",
+            "100040",
+            "Date '2026/12/25' is not recognized",
+        ),
+        (
+            "select x::timestamp_ltz from s where id = 6",
+            "100035",
+            "Timestamp '2026-12-25T06:07:08+0900' is not recognized",
+        ),
+    ] {
+        let e = rows(&s, sql).unwrap_err();
+        assert_eq!(
+            (e.code.as_str(), e.sqlstate.as_str(), e.message.as_str()),
+            (code, "22007", message),
+            "{sql}"
+        );
+    }
+}
+
+#[test]
+fn constants_of_a_cte_are_read_like_others() {
+    // The engine puts them in place of the CTE's columns.
+    let s = session();
+    for (text, select, want) in [
+        (
+            "12/25/2026",
+            "select count(*) from (select try_cast(x as date) d from a) where d is not null",
+            "1",
+        ),
+        (
+            "12/25/2026",
+            "select count(*) from (select iff(try_cast(x as date) is null, 'bad', 'ok') r from a) \
+             where r = 'bad'",
+            "0",
+        ),
+        (
+            "12/25/2026",
+            "select count(*) from (select x::date d from a) where d >= '2026-01-01'",
+            "1",
+        ),
+        (
+            "12/25/2026",
+            "select count(*) from a where x = '2026-12-25'::date",
+            "1",
+        ),
+        (
+            "20261225",
+            "select count(*) from a where x::date > '2000-01-01'",
+            "0",
+        ),
+        (
+            "2026-12-25T06:07:08+09:00",
+            "select count(*) from a where x::timestamp_ntz = '2026-12-25 06:07:08'",
+            "1",
+        ),
+        (
+            "2026-12-25T06:07:08+0900",
+            "select count(*) from a where try_cast(x as timestamp_ntz) is null",
+            "1",
+        ),
+        (
+            "2026-12-25 00:00:00 Z",
+            "select count(*) from a where x::date = '2026-12-25'",
+            "1",
+        ),
+        (
+            "6:07",
+            "select count(*) from a where x::time = '06:07:00'",
+            "1",
+        ),
+    ] {
+        let sql = format!("with a as (select '{text}' x) {select}");
+        assert_eq!(rows(&s, &sql).unwrap(), [want], "{sql}");
+    }
+    // The engine doesn't simplify so long a filter by itself.
+    for count in [100, 600] {
+        let others: Vec<_> = (100..100 + count).map(|id| format!("id = {id}")).collect();
+        let sql = format!(
+            "select id from s where '20261225'::date > '2026-01-01' \
+             or try_cast('12/25/2026' as date) is null or id = 2 or {}",
+            others.join(" or ")
+        );
+        assert_eq!(rows(&s, &sql).unwrap(), ["2"], "{count}");
+    }
+    let two = "with a as (select 1 id, '12/25/2026' x union all select 2, '2026-12-25') \
+         select id from a where x::date = '2026-12-25'";
+    assert_eq!(rows(&s, two).unwrap(), ["1", "2"]);
+}
+
+#[test]
+fn a_condition_above_a_join_reads_only_the_rows_that_are_left() {
+    let s = session();
+    let run = |sql: &str| s.0.execute(&s.1, sql).unwrap();
+    run("create table t (id int, l timestamp_ltz)");
+    run("insert into t values (1, '2026-12-25 00:00:00')");
+    for value in ["", ", t.l::date::varchar"] {
+        for condition in [
+            "s.x::date >= '2024-05-01'",
+            "to_date(s.x) >= '2024-05-01'",
+            "s.x::timestamp_ntz >= '2024-05-01'",
+            "s.x::timestamp_ltz >= '2024-05-01'",
+        ] {
+            let sql = format!("select s.id{value} from s join t on s.id = t.id where {condition}");
+            let want = if value.is_empty() {
+                "1"
+            } else {
+                "1|2026-12-25"
+            };
+            assert_eq!(rows(&s, &sql).unwrap(), [want], "{sql}");
+        }
+    }
+}
+
+#[test]
+fn dates_past_the_engines_calendar_fail_and_dont_panic() {
+    let s = session();
+    for text in ["9999999-12-31", "9223372036854775807999999999"] {
+        let e = rows(&s, &format!("select '{text}'::date")).unwrap_err();
+        assert_eq!(e.code, "SNOWMOCK-0001", "{text}: {}", e.message);
+    }
+    // One second more has no 64 bits, and is no date on Snowflake either.
+    let e = rows(&s, "select '9223372036854775808000000000'::date").unwrap_err();
+    assert_eq!(e.code, "100040", "{}", e.message);
+}
