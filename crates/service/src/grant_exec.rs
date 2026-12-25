@@ -1952,6 +1952,7 @@ mod tests {
             .unwrap();
         assert_eq!(current(&f), r#"{"roles":"","value":""}"#);
         f.run("use secondary roles all");
+        f.fails("use secondary roles r");
         assert_eq!(current(&f), r#"{"roles":"R,R2","value":"ALL"}"#);
         f.run("set mine = current_secondary_roles()");
         assert_eq!(

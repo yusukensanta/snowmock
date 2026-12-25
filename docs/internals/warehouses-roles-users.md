@@ -42,8 +42,8 @@ These three types build on the generic object store ([generic-objects.md](generi
   - The logged-in user does not appear in `SHOW USERS`.
 - `USE WAREHOUSE` / `USE ROLE` do not check that the object exists.
 - `USE SECONDARY ROLES` changes only what `CURRENT_SECONDARY_ROLES()` returns, because nothing checks privileges. A list of roles is refused (`SNOWMOCK-0001`), and `002043` if one doesn't exist (recorded).
-- A login finds a stored user, and so its `DEFAULT_SECONDARY_ROLES`, by the user's name and not by its `LOGIN_NAME`. Any other login starts with `ALL`.
-- `CURRENT_SECONDARY_ROLES()` works as an item of a `SELECT` without a table and in `SET`, like the other context functions. The text for `ALL` follows the documentation's example, and the one for nothing active (`{"roles":"","value":""}`) is recorded. Not verified:
+- A login finds a stored user, and so its `DEFAULT_SECONDARY_ROLES`, by the user's name and not by its `LOGIN_NAME`. Any other login starts with `ALL`, and so does one of a user whose `DEFAULT_SECONDARY_ROLES` holds anything else than `()`: snowmock stores the property without checking it.
+- `CURRENT_SECONDARY_ROLES()` works as an item of a `SELECT` without a table and in `SET`, like the other context functions. The text for `ALL` follows the documentation: its example, and that it names only the roles granted to the user directly, not those below them. The text for nothing active (`{"roles":"","value":""}`) is recorded. Not verified:
   - [ ] The order of the names, and whether the primary role and `PUBLIC` are among them. snowmock: by name; the primary role if it is granted to the user, `PUBLIC` only if it was granted.
   - [ ] The text after `USE SECONDARY ROLES NONE`. snowmock: the one for nothing active.
   - [ ] The text after `USE SECONDARY ROLES a, b`. Refused by snowmock.
