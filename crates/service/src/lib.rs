@@ -34,6 +34,7 @@ use gate::{Lane, Turn};
 
 pub use snowmock_exec::ScanStats;
 pub use snowmock_storage::stage::StagedFile;
+use stage_exec::Staging;
 pub use stage_exec::{Download, Stored, Transfer, Upload};
 
 /// The most values that a short statement binds as arrays.
@@ -754,6 +755,7 @@ impl Service {
                     large: &self.large,
                     turn: Cell::new(turn),
                     held: RefCell::default(),
+                    staging: Some(Staging::new(&session.user, &self.stages, mode)),
                 };
                 let evaluated = exec.set_values(query, names.len(), mode).map_err(with_id)?;
                 drop(exec);
@@ -765,15 +767,7 @@ impl Service {
                 let out = catalog_exec::Output::status("Statement executed successfully.");
                 (out.columns, out.rows, None)
             }
-            Compiled::UnsetVariables(names) => {
-                if mode == Mode::Execute {
-                    for name in &names {
-                        s.variables.remove(name);
-                    }
-                }
-                let out = catalog_exec::Output::status("Statement executed successfully.");
-                (out.columns, out.rows, None)
-            }
+            Compiled::UnsetVariables(names) => unset_variables(s, &names, mode),
             Compiled::AlterSession(c) => alter_session(s, c, mode).map_err(with_id)?,
             Compiled::ShowVariables(filter) => {
                 let rows = match mode {
@@ -796,6 +790,7 @@ impl Service {
                     large: &self.large,
                     turn: Cell::new(turn),
                     held: RefCell::default(),
+                    staging: Some(Staging::new(&session.user, &self.stages, mode)),
                 };
                 let around = (session.user.as_str(), &self.stages, &session.txn);
                 let (out, asked) =
@@ -818,6 +813,17 @@ impl Service {
             transfer,
         })
     }
+}
+
+/// `UNSET`: removes the variables that are there.
+fn unset_variables(s: &mut Session, names: &[String], mode: Mode) -> StatementOutput {
+    if mode == Mode::Execute {
+        for name in names {
+            s.variables.remove(name);
+        }
+    }
+    let out = catalog_exec::Output::status("Statement executed successfully.");
+    (out.columns, out.rows, None)
 }
 
 /// Evaluates a constant SELECT (literals, context functions, binds) to its

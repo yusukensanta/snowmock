@@ -25,6 +25,10 @@ use snowmock_sql::{Compiled, ObjName, ObjectAlter, TableChange};
 use snowmock_storage::stage::{StageStore, StagedFile};
 use snowmock_storage::stage::{parquet_schema, read_parquet};
 
+mod query;
+
+pub(crate) use query::Staging;
+
 use crate::catalog_exec::{CatalogExec, Output};
 use crate::txn::Transaction;
 use crate::{Bind, Column, Mode, Service};
@@ -1969,6 +1973,7 @@ impl CatalogExec<'_> {
                 std::cell::Cell::new(None)
             },
             held: std::cell::RefCell::new(held),
+            staging: self.staging,
         };
         insert.run_insert(&table, &columns, source).map(drop)
     }
@@ -2216,6 +2221,8 @@ impl Service {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+    mod query;
+
     use std::sync::Arc;
 
     use snowmock_core::VirtualClock;

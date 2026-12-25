@@ -117,7 +117,7 @@ Warehouses, account roles and users are tested with apply, plan and destroy. Oth
 | `INSERT` and `SELECT`: joins, CTEs, window functions, `QUALIFY` | Works, with gaps |
 | Number types, casts and arithmetic | Compared with a real Snowflake account; [known differences](docs/compatibility.md) are listed |
 | Warehouses, roles and users | Stored, but nothing runs on a warehouse, permissions are not checked, and `GRANT` fails |
-| `PUT`, `GET`, `LIST`, `REMOVE` and `COPY INTO <table>` with the Python connector | Works for CSV and Parquet files in internal stages, and for `write_pandas`; see the [stages note](docs/internals/stages.md) |
+| `PUT`, `GET`, `LIST`, `REMOVE` and `COPY INTO <table>` with the Python connector | Works for CSV, JSON and Parquet files in internal stages, and for `write_pandas`; staged CSV and JSON files can also be queried (`SELECT $1 FROM @s`); see the [stages note](docs/internals/stages.md) |
 | Views, streams, tasks, functions, procedures and policies | `CREATE` succeeds, but they have no effect and can't be queried or run |
 | `UPDATE`, `DELETE` and `TRUNCATE TABLE` | Works; `UPDATE … FROM` and `DELETE … USING` take one other table or subquery |
 | `MERGE` with `UPDATE`, `DELETE` and `INSERT` clauses | Works, also for dbt's incremental models; no `ALL BY NAME`; see the [merge note](docs/internals/merge.md) |

@@ -115,6 +115,8 @@ pub(crate) struct CatalogExec<'a> {
     /// The rows of the `INFORMATION_SCHEMA` views the statement reads, kept
     /// until it ends (`info_schema.rs`).
     pub held: RefCell<Vec<snowmock_exec::HeldTable>>,
+    /// Where staged files are, for a query that reads them.
+    pub staging: Option<crate::stage_exec::Staging<'a>>,
 }
 
 impl CatalogExec<'_> {

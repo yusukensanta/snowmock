@@ -28,6 +28,10 @@ use snowmock_core::{Ident, SfError, SfResult};
 use crate::names::ObjName;
 use crate::{Compiled, limits};
 
+pub(crate) mod source;
+
+pub use source::{StagedSource, is_staged};
+
 /// Which stage a location names.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StageRef {

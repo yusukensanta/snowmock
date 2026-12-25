@@ -107,7 +107,7 @@ impl CatalogExec<'_> {
         let sequenced = self.with_sequences(query);
         let query = sequenced.as_ref().unwrap_or(query);
         let mut inputs: Vec<(ObjName, TableInput)> = Vec::new();
-        for name in query.tables() {
+        for name in Self::catalog_tables(query) {
             // The records of staged files, for the INSERT of a COPY.
             let held = self
                 .held
@@ -124,6 +124,8 @@ impl CatalogExec<'_> {
             };
             inputs.push((name, input));
         }
+        let staged = self.with_staged(query, &mut inputs)?;
+        let query = staged.as_ref().unwrap_or(query);
         let resolve = |name: &ObjName| {
             inputs
                 .iter()

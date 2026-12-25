@@ -11,8 +11,9 @@
   - The file format comes from the statement, or else from the stage, and can be a named `FILE FORMAT`.
   - Snowflake keeps a *load history* for each table. A file that was loaded is skipped the next time, unless its content changed or the statement says `FORCE = TRUE`.
   - With the default `ON_ERROR = ABORT_STATEMENT`, one bad record means that nothing is loaded.
+- **Queries over staged files.** A location can stand in a `FROM` like a table: `SELECT $1 FROM @s/path (FILE_FORMAT => 'f', PATTERN => '…') t`. A warehouse parses the files as for a `COPY`, each time the query runs. Such a table has no list of columns: a query names the fields it wants by number, and the `METADATA$` columns.
 
-References: [PUT](https://docs.snowflake.com/en/sql-reference/sql/put), [GET](https://docs.snowflake.com/en/sql-reference/sql/get), [LIST](https://docs.snowflake.com/en/sql-reference/sql/list), [REMOVE](https://docs.snowflake.com/en/sql-reference/sql/remove), [COPY INTO \<table\>](https://docs.snowflake.com/en/sql-reference/sql/copy-into-table), [CREATE FILE FORMAT](https://docs.snowflake.com/en/sql-reference/sql/create-file-format), [Choosing an internal stage](https://docs.snowflake.com/en/user-guide/data-load-local-file-system-create-stage), [Load metadata](https://docs.snowflake.com/en/user-guide/data-load-considerations-load#load-metadata).
+References: [PUT](https://docs.snowflake.com/en/sql-reference/sql/put), [GET](https://docs.snowflake.com/en/sql-reference/sql/get), [LIST](https://docs.snowflake.com/en/sql-reference/sql/list), [REMOVE](https://docs.snowflake.com/en/sql-reference/sql/remove), [COPY INTO \<table\>](https://docs.snowflake.com/en/sql-reference/sql/copy-into-table), [CREATE FILE FORMAT](https://docs.snowflake.com/en/sql-reference/sql/create-file-format), [Choosing an internal stage](https://docs.snowflake.com/en/user-guide/data-load-local-file-system-create-stage), [Load metadata](https://docs.snowflake.com/en/user-guide/data-load-considerations-load#load-metadata), [Querying staged files](https://docs.snowflake.com/en/user-guide/querying-stage), [Metadata of staged files](https://docs.snowflake.com/en/user-guide/querying-metadata).
 
 ## How snowmock does it
 
@@ -44,6 +45,12 @@ The path of a file, from the driver to a table:
    - does that by a query instead when a value has to be computed: for JSON files, for a CSV field that goes to a semi-structured column (`PARSE_JSON` of it), and for a transformation with expressions. The records become a table in memory that lives as long as the statement (`snowmock-exec`, `held.rs`), with a column `$1`, `$2`, … for each field that is read, and the `METADATA$` columns; the `COPY` is then an `INSERT … SELECT <items> FROM` that table, each item cast to its column's type;
    - records the files in the load history, removes them with `PURGE = TRUE`, and returns one row for each file.
 
+**A query over staged files** (`SELECT $1 FROM @s`) takes the same way as an `INFORMATION_SCHEMA` view: its rows are computed for the statement, and the engine reads them as a table.
+
+1. `snowmock-sql` (`stage/source.rs`) replaces each location that stands where a table can, with its arguments, by a quoted table name that holds their text. It does so before the parser reads the statement, because a path isn't made of SQL tokens: `@s/a--b` has no comment in it. A location in a string constant, a comment or a call is left alone. Because it is a table name, it works in every statement that reads tables.
+2. When the statement is prepared, `snowmock-sql` (`staged.rs`) finds out which source each `$n` and `METADATA$` name reads, by the rules under **Recorded** below, and writes out each `*`.
+3. `snowmock-service` (`stage_exec/query.rs`) reads the files with the functions of `COPY`. It keeps the fields and `METADATA$` columns that the query names, and one row for each record in any case, in a table in memory that lives as long as the statement. `$n` is `VARCHAR` for CSV and `VARIANT` for JSON.
+
 A name can be given as `IDENTIFIER('db.schema.t')` or `IDENTIFIER(?)` in any statement, not only these: `snowmock-sql` (`identifier_fn.rs`) replaces the call by the quoted name before the statement is compiled, and reads the string as an object name, so nothing else can come out of a bind. A `?` can also stand for the value of an option (`ON_ERROR = ?`). This is what the Python connector's `write_pandas` sends: a temporary stage named by a bind, `PUT` of Parquet files, and a `COPY` with `$1:"column"` for each column.
 
 `SELECT * FROM TABLE(INFER_SCHEMA(LOCATION => '@s/path', FILE_FORMAT => 'name'))` lists the columns of the Parquet files at a location: the name, the type the column is read as (`NUMBER(38, 0)` for integers, `REAL` for floating point, `NUMBER(p, s)` for decimals, `TEXT`, `BINARY` (bytes are `TEXT` unless the file format says `BINARY_AS_TEXT = FALSE`), `BOOLEAN`, `DATE`, `TIME`, `TIMESTAMP_NTZ`, and `TIMESTAMP_LTZ` for a timestamp with a zone), whether it can be NULL, the expression that reads it (`$1:name::TYPE`, the name unquoted), the files, and its position. `write_pandas` asks this when it creates the table itself (`auto_create_table`, `overwrite`), then creates the table with those types and casts to them in its `COPY`.
@@ -55,8 +62,9 @@ Parquet file format options that are read: `TYPE = PARQUET`, `BINARY_AS_TEXT`, a
 - **Dates.** `12/25/2026`, `25-Dec-2026` and numbers as timestamps are not read yet (#428).
 - **The `PUT` and `GET` answers are snowmock's own.** It always says GCS, whatever cloud a real account is on, with a fixed token and no encryption key, and it has only the fields that the Python connector 5.4.0 reads. Only that connector is tested. Staged files are not encrypted, so `LIST` shows the size and MD5 of the file as it was sent. On Snowflake they are those of the encrypted file: the size is rounded up to 16 bytes.
 - **Uploads are not authenticated,** like everything in snowmock, and a file is held in memory while it is uploaded and while it is loaded.
-- **Only internal stages.** A stage with a `URL` is refused. `COPY INTO <location>`, queries over staged files (`SELECT $1 FROM @s`), and directory tables are not supported (`SNOWMOCK-0001`, #408). Array binds still never go through a `SYSTEM$BIND` stage (#91).
+- **Only internal stages.** A stage with a `URL` is refused. `COPY INTO <location>` and directory tables are not supported (`SNOWMOCK-0001`, #408). Array binds still never go through a `SYSTEM$BIND` stage (#91).
 - **Transformations.** For CSV and JSON files an item can be any expression over `$1`, `$2`, …, `METADATA$FILENAME`, `METADATA$FILE_ROW_NUMBER`, `METADATA$FILE_LAST_MODIFIED` and `METADATA$START_SCAN_TIME`; `METADATA$FILE_CONTENT_KEY` doesn't exist here. Snowflake allows only some functions for CSV files: `UPPER($1)` and `$1 + 1` fail there with `002300` (recorded 2026-12-25), and work here. An aggregate such as `MAX($1:a)` and `SELECT DISTINCT` are accepted there and change nothing; here an aggregate gives one row, and `DISTINCT` is refused. For Parquet files an item is still only `$1:<name>`, with a cast to the column's own type or none. With a transformation the number of fields in a CSV record is not checked.
+- **Queries over staged files** work for CSV and JSON files, not for Parquet. These are refused (`SNOWMOCK-0001`): a `PATTERN` or `FILE_FORMAT` that is a variable, a bind or a number, or is given twice; `NATURAL JOIN` with a location; a `*` with `EXCLUDE`, `RENAME` or the like, or beside a join with `USING` or an unnamed subquery; and `$1` without a table's name beside a source whose columns snowmock can't list, such as `(SELECT * …)`. `$n` reads the n-th column of an ordinary table only in a statement that also reads staged files. All selected files are read, also for a `LIMIT 1`. An error position after a location counts three characters more than were written. The message for a missing stage or file format leaves out the sentence about the role's privileges.
 - **JSON errors.** The place of text that isn't JSON is Snowflake's, but the file's name is its path in the stage, where Snowflake puts `stages/<id>/` before it. An error in the value of an expression over a CSV file has no place here. JSON in a CSV field that is an array and goes to an `OBJECT` column fails here with `100071`; Snowflake stored it (recorded 2026-12-25).
 - **Parquet needs a mapping.** A Parquet file is loaded by a transformation or by `MATCH_BY_COLUMN_NAME`. Loading whole records into one `VARIANT` column is refused, and so are nested columns (lists, structs, maps), `USE_LOGICAL_TYPE = FALSE` and a `$1` without an element. A file with two columns that match one target column (`id` and `ID` without regard to case) is refused, and so is a value that doesn't fit the text form, such as a timestamp beyond the year 2262. Avro, ORC and XML files are refused.
 - **`INFER_SCHEMA` has one form.** Only `SELECT * FROM TABLE(INFER_SCHEMA(LOCATION => …, FILE_FORMAT => …))` with two strings or binds is known, for Parquet files whose columns of one name have one type. A column list, a `WHERE`, the other arguments (`FILES`, `IGNORE_CASE`, `MAX_FILE_COUNT`, …), CSV and JSON files, and its use in `CREATE TABLE … USING TEMPLATE` are not supported. A column of only NULLs has no type in the file and is refused. 
@@ -88,6 +96,15 @@ Run on 2026-12-25 against Snowflake 10.44 (AWS), with files written by `COPY INT
 - **Transformations**: an error in an enclosure names the field (`"T"["$2":2]`), not the target column; the last field is the highest `$n` in the statement. `$5` of a record with two fields is NULL. A cast to another type than the column's is allowed.
 - **Parquet**: `MATCH_BY_COLUMN_NAME` ignores file columns the table lacks and leaves table columns the file lacks NULL. `$1:name` doesn't find `Name`. Without a mapping, a table with several columns is `002019` (`0A000`), and a file that isn't Parquet is `100152`.
 - **JSON** (2026-12-25): a file `{…}{…} 3 "s" null` has five records, also with commas between them. Without a mapping, a table with several columns is `002019`, and so is `$2`. `MATCH_BY_COLUMN_NAME = CASE_INSENSITIVE` prefers the attribute `ID` over `id` for a column `ID`; an attribute the record lacks is NULL, not the column's `DEFAULT`; a record that is no object gives a row of NULLs; JSON `null` stays JSON `null` in a `VARIANT` column. A string that is too long (`100074`), a value that can't be cast (`100071`) and NULL in a `NOT NULL` column (`100072`) are reported without the file. `WHERE` in a transformation is `002098`.
+- **Queries over staged files** (2026-12-25; the tests in `stage_exec/tests/query.rs` have the statements):
+  - There is one row for each record, also for `SELECT 1`, and none when no file matches. A field beyond the record's is NULL. The result's column is `$1`, also for `t.$1`; `$01` reads the same field and is named `$01`.
+  - `$n` works on any source, also a table or a subquery: it is the column *named* `$n`, or else the n-th. So `$2` of `(SELECT $2, $1 FROM @s)` is its first column. When two sources of a `FROM` have one, it is ambiguous (`002028`); a source with fewer columns doesn't count.
+  - A location without an alias is named `STAGE` (`STAGE.$1`), so two of them are a duplicate alias (`002027`).
+  - `*` and `t.*` show nothing of a location (`001080` when nothing is left), with one exception: a `$n` that is the input of a `LATERAL FLATTEN` in the same `FROM`, or that its path starts with, is shown.
+  - A location ends at white space, `(`, `)`, `,` or `;`. `@s/a.csv--x` and `@s/a.csv/*x*/` are paths, and `@s//a.csv` finds nothing.
+  - `METADATA$FILENAME` is the path in the stage and `METADATA$FILE_CONTENT_KEY` the MD5 that `LIST` shows (both `VARCHAR`); `METADATA$FILE_ROW_NUMBER` is `NUMBER(18,0)`, `METADATA$FILE_LAST_MODIFIED` `TIMESTAMP_NTZ(3)` and `METADATA$START_SCAN_TIME` `TIMESTAMP_LTZ(9)`.
+  - An argument other than `FILE_FORMAT` and `PATTERN` is `000002` (`0A000`); options in parentheses as `FILE_FORMAT` are `002018` for one and `001003` for several; an invalid pattern is `091003` (`22000`).
+  - A file that can't be read gives the error of a `COPY` without its last sentence, and with `TRANSIENT_STAGE_TABLE` as the table.
 - **`INFER_SCHEMA`**: types such as `NUMBER(10, 0)`, `REAL`, `TEXT`, `TIMESTAMP_NTZ`; `EXPRESSION` is `$1:my col::NUMBER(10, 0)`, unquoted; `FILENAMES` are paths in the stage; `ORDER_ID` starts at 0. Over files with different columns it lists all, and a column that a file lacks is nullable.
 
 ## Not verified against Snowflake
@@ -134,6 +151,10 @@ Protocol (record the raw response, for example with the connector's debug log):
 Stages:
 
 
+Queries over staged files:
+
+- [ ] `SELECT $1 FROM @s (PATTERN => $p)` with a session variable, and with `PATTERN => ?`. snowmock refuses both. (`PATTERN => 5` returned rows, by a rule that isn't clear.)
+
 ## Try it
 
 ```python
@@ -143,6 +164,7 @@ cur.execute("PUT file:///tmp/people.csv @s")     # ('people.csv', 'people.csv.gz
 cur.execute("LIST @s")                            # ('s/people.csv.gz', 34, '4926…', 'Fri, 25 Dec 2026 07:12:39 GMT')
 cur.execute("COPY INTO people FROM @s")           # ('s/people.csv.gz', 'LOADED', 2, 2, 1, 0, None, None, None, None)
 cur.execute("COPY INTO people FROM @s")           # ('Copy executed with 0 files processed.',)
+cur.execute("SELECT $1, $2 FROM @s")              # [('1', 'one'), ('2', 'two')]
 cur.execute("GET @s file:///tmp/out")             # ('people.csv.gz', 34, 'DOWNLOADED', '')
 cur.execute("REMOVE @s")                          # ('s/people.csv.gz', 'removed')
 ```
