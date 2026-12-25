@@ -493,6 +493,9 @@ pub fn show_objects(
         .into_iter()
         .filter(|o| ty.stored_as.is_none() || o.subtype.as_deref() == Some(ty.name))
         .collect();
+    if ty.storage_name() == crate::sequence::KIND {
+        return crate::sequence::show(&filter.apply(objects, |o| &o.key.name));
+    }
     if typed::is_typed(ty.storage_name()) {
         let kept = filter.apply(objects, |o| &o.key.name);
         if let Some(mut result) = typed::show(ty.storage_name(), &kept, session) {

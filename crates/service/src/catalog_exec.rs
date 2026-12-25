@@ -197,7 +197,10 @@ impl CatalogExec<'_> {
                 return Err(SfError::internal("constant SELECT sent to catalog"));
             }
             Compiled::Query(query) => self.describe_query(&query)?,
-            Compiled::Insert { table, columns, .. } => self.describe_insert(&table, &columns)?,
+            Compiled::Insert { table, columns, .. }
+            | Compiled::InsertOverwrite { table, columns, .. } => {
+                self.describe_insert(&table, &columns)?
+            }
             Compiled::Delete { table, .. } => self.describe_change(&table, None)?,
             Compiled::Update { table, columns, .. } => {
                 self.describe_change(&table, Some(&columns))?
@@ -279,6 +282,11 @@ impl CatalogExec<'_> {
                 columns,
                 source,
             } => self.run_insert(&table, &columns, source),
+            Compiled::InsertOverwrite {
+                table,
+                columns,
+                source,
+            } => self.insert(&table, &columns, source, true),
             Compiled::Delete { table, source } => self.run_change(&table, None, &source),
             Compiled::Update {
                 table,
@@ -601,6 +609,10 @@ impl CatalogExec<'_> {
         action: ObjectAlter,
     ) -> SfResult<Output> {
         let key = self.find_object(ty, name, signature, "ALTER")?;
+        // An ALTER reads the object and writes it back. A statement that takes
+        // values of the sequence in between would have its move undone.
+        let _no_values_meanwhile =
+            (key.kind == snowmock_catalog::sequence::KIND).then(snowmock_catalog::sequence::hold);
         let Some(mut object) = self.store.object(&key)? else {
             return if if_exists {
                 Ok(Output::status(SUCCESS))
@@ -623,6 +635,9 @@ impl CatalogExec<'_> {
                 }
             }
             ObjectAlter::Set(mut props) => {
+                if key.kind == snowmock_catalog::sequence::KIND {
+                    snowmock_catalog::sequence::check_alter(&object, &props)?;
+                }
                 if let Some(c) = props.remove("COMMENT") {
                     object.comment = Some(c);
                 }

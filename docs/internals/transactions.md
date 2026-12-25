@@ -33,7 +33,7 @@ A table version is a list of partitions ([micro-partitions](micro-partitions.md)
 - **No locks.** Two transactions can change the same rows at once. Neither waits, and the later `UPDATE` or `DELETE` starts again from the other's result as outside a transaction; Snowflake makes one wait or fail (`LOCK_TIMEOUT`).
 - **A transaction is lost when the server stops.** What it changed stays, as if it had committed.
 - **A rollback after another session rewrote partitions the transaction wrote** (an `UPDATE` or `DELETE` that touched a partition the transaction had inserted or rewritten) fails with `SNOWMOCK-0001` for that table: both sessions' rows are in one partition by then. The transaction ends, and its changes to that table are kept. On Snowflake the other session would have waited for the transaction.
-- **A `TRUNCATE` by another session** of a table from which the transaction only deleted rows is undone in part by the `ROLLBACK`: the rows the transaction deleted come back.
+- **A `TRUNCATE` or an `INSERT OVERWRITE` by another session** of a table from which the transaction only deleted rows is undone in part by the `ROLLBACK`: the rows the transaction deleted come back.
 - **A table that another session renames** keeps the transaction's changes at a `ROLLBACK`: the transaction knows it by its name.
 - `TRUNCATE TABLE` commits like DDL and is not undone, as on Snowflake (recorded 2026-12-25).
 - Not supported: `SHOW TRANSACTIONS`, `CURRENT_TRANSACTION()`, `TRANSACTION_ABORT_ON_ERROR`, `SYSTEM$ABORT_TRANSACTION`, transactions in stored procedures, and `BEGIN … END` scripting blocks.

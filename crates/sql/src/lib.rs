@@ -33,6 +33,7 @@ mod placeholder;
 mod print;
 mod query;
 mod select;
+mod sequence;
 mod session;
 mod show;
 mod source;
@@ -61,6 +62,7 @@ pub use query::{
     BindLiteral, CAST_BINARY_LENGTH, CAST_VARCHAR_LENGTH, ColumnsOf, SqlQuery, VariableRef,
     column_name, engine_expr,
 };
+pub use sequence::{NEXTVAL_FUNCTION, SequenceName, engine_expr_with_sequences, expr_sequences};
 pub use session::{SessionChange, SessionValue};
 pub use types::sf_type as type_of;
 pub use unnamed::{is_hidden_alias, without_hidden};
@@ -372,6 +374,16 @@ pub enum Compiled {
         /// The rows to insert.
         source: SqlQuery,
     },
+    /// `INSERT OVERWRITE INTO t [(cols)] { VALUES ... | SELECT ... }`: the rows
+    /// replace the table's.
+    InsertOverwrite {
+        /// Target table.
+        table: ObjName,
+        /// Target columns, canonical; empty means all, in table order.
+        columns: Vec<String>,
+        /// The table's new rows. It may read the table, as it was.
+        source: SqlQuery,
+    },
     /// `DELETE FROM t [WHERE ...]`
     Delete {
         /// The table to delete from.
@@ -463,7 +475,8 @@ impl Compiled {
     /// with exactly one row, which each array element repeats.
     #[must_use]
     pub fn supports_array_binding(&self) -> bool {
-        matches!(self, Compiled::Insert { source, .. } if source.is_single_row_values())
+        matches!(self, Compiled::Insert { source, .. } | Compiled::InsertOverwrite { source, .. }
+            if source.is_single_row_values())
     }
 }
 
@@ -533,8 +546,9 @@ fn insert_statement(insert: sqlparser::ast::Insert, sql: &str) -> SfResult<Compi
     let sqlparser::ast::TableObject::TableName(table) = &insert.table else {
         return Err(SfError::not_supported("INSERT INTO TABLE(<function>)"));
     };
-    if insert.overwrite {
-        return Err(SfError::not_supported("INSERT OVERWRITE"));
+    // Snowflake writes it `INSERT OVERWRITE INTO <table>`.
+    if insert.overwrite && (!insert.into || insert.has_table_keyword) {
+        return Err(SfError::not_supported("INSERT OVERWRITE without INTO"));
     }
     let Some(source) = insert.source else {
         return Err(SfError::not_supported("INSERT without VALUES or SELECT"));
@@ -545,10 +559,19 @@ fn insert_statement(insert: sqlparser::ast::Insert, sql: &str) -> SfResult<Compi
         .iter()
         .map(|c| names::obj_name(c, 1).map(|n| n.last().to_string()))
         .collect::<SfResult<Vec<_>>>()?;
-    Ok(Compiled::Insert {
-        table: names::obj_name(table, 3)?,
-        columns,
-        source,
+    let table = names::obj_name(table, 3)?;
+    Ok(if insert.overwrite {
+        Compiled::InsertOverwrite {
+            table,
+            columns,
+            source,
+        }
+    } else {
+        Compiled::Insert {
+            table,
+            columns,
+            source,
+        }
     })
 }
 
@@ -1375,12 +1398,18 @@ mod tests {
             compiled("insert into t select * from u"),
             Compiled::Insert { .. }
         ));
-        assert_eq!(
-            compile("insert overwrite into t values (1)")
-                .unwrap_err()
-                .code,
-            "SNOWMOCK-0001"
-        );
+        let Compiled::InsertOverwrite { table, columns, .. } =
+            compiled("insert overwrite into t (a) select a from t")
+        else {
+            panic!("not an insert overwrite")
+        };
+        assert_eq!((table, columns), (name(&["T"]), vec!["A".to_string()]));
+        for sql in [
+            "insert overwrite t values (1)",
+            "insert overwrite table t values (1)",
+        ] {
+            assert_eq!(compile(sql).unwrap_err().code, "SNOWMOCK-0001", "{sql}");
+        }
     }
 
     #[test]

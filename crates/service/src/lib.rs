@@ -12,6 +12,7 @@ mod data_exec;
 mod gate;
 mod grant_exec;
 mod info_schema;
+mod sequences;
 mod stage_exec;
 mod txn;
 mod variables;
@@ -239,7 +240,7 @@ impl StatementKind {
             Compiled::ConstSelect(_) | Compiled::Query(_) | Compiled::InferSchema(_) => {
                 Self::Select
             }
-            Compiled::Insert { .. } => Self::Insert,
+            Compiled::Insert { .. } | Compiled::InsertOverwrite { .. } => Self::Insert,
             Compiled::Update { .. } => Self::Update,
             Compiled::Delete { .. } => Self::Delete,
             Compiled::Merge(merge) => match merge.statement {
@@ -498,9 +499,10 @@ impl Service {
     ) -> Self {
         Self {
             clock,
-            catalog,
             stages: storage.stages(),
-            engine: snowmock_exec::Engine::new(storage),
+            engine: snowmock_exec::Engine::new(storage)
+                .with_sequences(Arc::new(sequences::CatalogSequences(Arc::clone(&catalog)))),
+            catalog,
             sessions: RwLock::new(HashMap::new()),
             next_session_id: AtomicU64::new(1),
             large: Lane::default(),

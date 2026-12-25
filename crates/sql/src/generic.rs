@@ -357,6 +357,62 @@ fn properties(c: &mut Cursor<'_>) -> SfResult<BTreeMap<String, String>> {
     Ok(props)
 }
 
+/// A whole number, with a minus sign or without, as written.
+fn integer(c: &mut Cursor<'_>) -> SfResult<String> {
+    let negative = c.peek() == Some(&Token::Minus);
+    if negative {
+        c.next();
+    }
+    match c.next() {
+        Some(Token::Number(n, _)) => Ok(if negative { format!("-{n}") } else { n.clone() }),
+        _ => Err(syntax("expected a number")),
+    }
+}
+
+/// The options of `CREATE SEQUENCE`, or of `ALTER SEQUENCE` when `altering`,
+/// to the end of the statement: `[WITH] [START [WITH] [=] n] [INCREMENT [BY]
+/// [=] n] [ORDER | NOORDER] [COMMENT = '...']`, in any order. A sequence's
+/// start can't be altered, so `START` is no option then.
+///
+/// The properties are `START`, `INCREMENT`, `ORDER` (`TRUE` or `FALSE`) and
+/// `COMMENT`. Whether the numbers fit is checked where they are stored.
+fn sequence_options(c: &mut Cursor<'_>, altering: bool) -> SfResult<BTreeMap<String, String>> {
+    let mut props = BTreeMap::new();
+    if !altering {
+        let _ = c.eat(&["WITH"]);
+    }
+    while let Some(word) = c.word_at(0) {
+        let (key, value) = match word.as_str() {
+            "START" | "INCREMENT" if !(altering && word == "START") => {
+                c.pos += 1;
+                let _ = c.eat(&[if word == "START" { "WITH" } else { "BY" }]);
+                if c.peek() == Some(&Token::Eq) {
+                    c.next();
+                }
+                (word, integer(c)?)
+            }
+            "ORDER" | "NOORDER" => {
+                c.pos += 1;
+                let order = if word == "ORDER" { "TRUE" } else { "FALSE" };
+                ("ORDER".to_string(), order.to_string())
+            }
+            "COMMENT" if c.peek_at(1) == Some(&Token::Eq) => {
+                c.pos += 2;
+                match c.next() {
+                    Some(Token::SingleQuotedString(text)) => (word, text.clone()),
+                    _ => return Err(syntax("expected a string after COMMENT =")),
+                }
+            }
+            _ => break,
+        };
+        if props.insert(key.clone(), value).is_some() {
+            return Err(syntax(&format!("{key} is given twice")));
+        }
+    }
+    end(c)?;
+    Ok(props)
+}
+
 fn type_after(c: &mut Cursor<'_>, verb: Verb) -> Option<SfResult<&'static ObjectType>> {
     let words = c.upcoming_words();
     let refs: Vec<&str> = words.iter().map(String::as_str).collect();
@@ -418,7 +474,11 @@ fn create(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
         } else {
             String::new()
         };
-        let mut properties = properties(c)?;
+        let mut properties = if ty.name == "SEQUENCE" {
+            sequence_options(c, false)?
+        } else {
+            properties(c)?
+        };
         if !modifiers.is_empty() {
             properties.insert("MODIFIERS".to_string(), modifiers.join(" "));
         }
@@ -459,6 +519,13 @@ fn alter(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
             let new = name(c, max_parts(ty))?;
             end(c)?;
             ObjectAlter::RenameTo(new)
+        } else if ty.name == "SEQUENCE" && c.word_at(0).as_deref() != Some("UNSET") {
+            let _ = c.eat(&["SET"]);
+            let props = sequence_options(c, true)?;
+            if props.is_empty() {
+                return Err(syntax("expected INCREMENT, ORDER, NOORDER or COMMENT"));
+            }
+            ObjectAlter::Set(props)
         } else if c.word_at(0).as_deref() == Some("SET") && matches!(c.peek_at(2), Some(Token::Eq))
         {
             c.pos += 1;
@@ -475,6 +542,9 @@ fn alter(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
                 }
             }
             end(c)?;
+            if ty.name == "SEQUENCE" && keys != ["COMMENT"] {
+                return Err(syntax("only COMMENT can be unset for a sequence"));
+            }
             ObjectAlter::Unset(keys)
         } else {
             ObjectAlter::Other(c.rest_text())

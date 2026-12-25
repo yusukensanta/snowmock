@@ -779,7 +779,7 @@ fn scaled_ceil_floor(f: &mut Function) {
 }
 
 /// A call to the engine function `name` with `args`.
-fn call(name: &str, args: Vec<Expr>) -> Expr {
+pub(crate) fn call(name: &str, args: Vec<Expr>) -> Expr {
     Expr::Function(Function {
         name: ObjectName::from(vec![Ident::new(name)]),
         uses_odbc_syntax: false,
@@ -843,6 +843,12 @@ fn decode_case(expr: &mut Expr) {
         return;
     };
     let mut rest: Vec<Expr> = args.collect();
+    // The subject is written once for each search value. One that reads a
+    // sequence would take a new value each time, so such a call is left as it
+    // is, and the engine refuses it.
+    if rest.len() > 3 && !crate::sequence::candidates(&subject).is_empty() {
+        return;
+    }
     let else_result = if rest.len() % 2 == 1 {
         rest.pop().map(Box::new)
     } else {
@@ -1530,7 +1536,7 @@ impl BindLiteral {
 /// prints a quoted string with only the quote doubled, and the engine's SQL
 /// reader treats a backslash as an escape, so a text with a backslash goes in
 /// dollar quotes, which have no escapes.
-fn string_literal(text: String) -> sqlparser::ast::Value {
+pub(crate) fn string_literal(text: String) -> sqlparser::ast::Value {
     use sqlparser::ast::{DollarQuotedString, Value as V};
     if !text.contains('\\') {
         return V::SingleQuotedString(text);
@@ -1903,6 +1909,25 @@ impl SqlQuery {
         Ok(out)
     }
 
+    /// The names the query reads `.NEXTVAL` of: sequences, or tables with a
+    /// column of that name (`sequence.rs`).
+    #[must_use]
+    pub fn sequence_candidates(&self) -> Vec<ObjName> {
+        crate::sequence::candidates(&*self.query)
+    }
+
+    /// The query with each `<name>.NEXTVAL` for which `resolve` gives a
+    /// sequence replaced by a call of the engine's function for it.
+    #[must_use]
+    pub fn with_sequences(
+        &self,
+        resolve: &dyn Fn(&ObjName) -> Option<crate::sequence::SequenceName>,
+    ) -> Self {
+        let mut out = self.clone();
+        crate::sequence::replace(&mut *out.query, resolve);
+        out
+    }
+
     /// The query with every placeholder replaced by its bind's literal.
     ///
     /// # Errors
@@ -2017,7 +2042,11 @@ impl SqlQuery {
 /// # Errors
 /// `001003` when the text is not an expression.
 pub fn engine_expr(text: &str) -> snowmock_core::SfResult<String> {
-    let mut expr = limits::parse_expr(text)?;
+    Ok(engine_expr_of(limits::parse_expr(text)?))
+}
+
+/// [`engine_expr`] for an expression that is parsed already.
+pub(crate) fn engine_expr_of(mut expr: Expr) -> String {
     let _ = VisitMut::visit(
         &mut expr,
         &mut Normalize {
@@ -2025,7 +2054,7 @@ pub fn engine_expr(text: &str) -> snowmock_core::SfResult<String> {
             values_seen: 0,
         },
     );
-    Ok(sql_text(expr))
+    sql_text(expr)
 }
 
 #[cfg(test)]

@@ -150,7 +150,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`ALTER SECURITY INTEGRATION (SCIM)`](https://docs.snowflake.com/en/sql-reference/sql/alter-security-integration-scim) | Not supported |
 | [`ALTER SECURITY INTEGRATION (Snowflake OAuth)`](https://docs.snowflake.com/en/sql-reference/sql/alter-security-integration-oauth-snowflake) | Not supported |
 | [`ALTER SEMANTIC VIEW`](https://docs.snowflake.com/en/sql-reference/sql/alter-semantic-view) | Stored only |
-| [`ALTER SEQUENCE`](https://docs.snowflake.com/en/sql-reference/sql/alter-sequence) | Stored only |
+| [`ALTER SEQUENCE`](https://docs.snowflake.com/en/sql-reference/sql/alter-sequence) | Emulated |
 | [`ALTER SERVICE`](https://docs.snowflake.com/en/sql-reference/sql/alter-service) | Stored only |
 | [`ALTER SESSION`](https://docs.snowflake.com/en/sql-reference/sql/alter-session) | Emulated |
 | [`ALTER SESSION POLICY`](https://docs.snowflake.com/en/sql-reference/sql/alter-session-policy) | Stored only |
@@ -324,7 +324,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`CREATE SECURITY INTEGRATION (SCIM)`](https://docs.snowflake.com/en/sql-reference/sql/create-security-integration-scim) | Not supported |
 | [`CREATE SECURITY INTEGRATION (Snowflake OAuth)`](https://docs.snowflake.com/en/sql-reference/sql/create-security-integration-oauth-snowflake) | Not supported |
 | [`CREATE SEMANTIC VIEW`](https://docs.snowflake.com/en/sql-reference/sql/create-semantic-view) | Stored only |
-| [`CREATE SEQUENCE`](https://docs.snowflake.com/en/sql-reference/sql/create-sequence) | Stored only |
+| [`CREATE SEQUENCE`](https://docs.snowflake.com/en/sql-reference/sql/create-sequence) | Emulated |
 | [`CREATE SERVICE`](https://docs.snowflake.com/en/sql-reference/sql/create-service) | Stored only |
 | [`CREATE SESSION POLICY`](https://docs.snowflake.com/en/sql-reference/sql/create-session-policy) | Stored only |
 | [`CREATE SHARE`](https://docs.snowflake.com/en/sql-reference/sql/create-share) | Stored only |
@@ -424,7 +424,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`DESCRIBE SEARCH OPTIMIZATION`](https://docs.snowflake.com/en/sql-reference/sql/desc-search-optimization) | Not supported |
 | [`DESCRIBE SECRET`](https://docs.snowflake.com/en/sql-reference/sql/desc-secret) | Stored only |
 | [`DESCRIBE SEMANTIC VIEW`](https://docs.snowflake.com/en/sql-reference/sql/desc-semantic-view) | Stored only |
-| [`DESCRIBE SEQUENCE`](https://docs.snowflake.com/en/sql-reference/sql/desc-sequence) | Stored only |
+| [`DESCRIBE SEQUENCE`](https://docs.snowflake.com/en/sql-reference/sql/desc-sequence) | Emulated |
 | [`DESCRIBE SERVICE`](https://docs.snowflake.com/en/sql-reference/sql/desc-service) | Stored only |
 | [`DESCRIBE SESSION POLICY`](https://docs.snowflake.com/en/sql-reference/sql/desc-session-policy) | Stored only |
 | [`DESCRIBE SHARE`](https://docs.snowflake.com/en/sql-reference/sql/desc-share) | Stored only |
@@ -745,7 +745,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`SHOW SEMANTIC FACTS`](https://docs.snowflake.com/en/sql-reference/sql/show-semantic-facts) | Not supported |
 | [`SHOW SEMANTIC METRICS`](https://docs.snowflake.com/en/sql-reference/sql/show-semantic-metrics) | Not supported |
 | [`SHOW SEMANTIC VIEWS`](https://docs.snowflake.com/en/sql-reference/sql/show-semantic-views) | Stored only |
-| [`SHOW SEQUENCES`](https://docs.snowflake.com/en/sql-reference/sql/show-sequences) | Stored only |
+| [`SHOW SEQUENCES`](https://docs.snowflake.com/en/sql-reference/sql/show-sequences) | Emulated |
 | [`SHOW SERVICE CONTAINERS IN SERVICE`](https://docs.snowflake.com/en/sql-reference/sql/show-service-containers-in-service) | Not supported |
 | [`SHOW SERVICE INSTANCES IN SERVICE`](https://docs.snowflake.com/en/sql-reference/sql/show-service-instances-in-service) | Not supported |
 | [`SHOW SERVICE VOLUMES IN SERVICE`](https://docs.snowflake.com/en/sql-reference/sql/show-service-volumes-in-service) | Not supported |
