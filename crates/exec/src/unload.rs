@@ -4,8 +4,8 @@
 //! threads writes files of up to about `MAX_FILE_SIZE` bytes. Here one thread
 //! writes them, one file after another. This module turns rows into the bytes
 //! of files; where the files go and what they are called is the service's
-//! part. It is the counterpart of [`crate::load`], and what it writes with a
-//! file format, that reads with the same one.
+//! part. It is the counterpart of [`crate::load`], which reads the files with
+//! the same file format, but for the escape characters that it doesn't know.
 //!
 //! The forms of the values were recorded on Snowflake
 //! (`docs/internals/stages.md`).
@@ -195,7 +195,7 @@ impl CsvFormat {
     }
 
     fn field(&self, value: Option<String>, ty: SfType, out: &mut String) -> SfResult<()> {
-        // NULL is never in quotes, which tells it from the same string.
+        // NULL is never in quotes (recorded).
         let Some(value) = value else {
             return match &self.null {
                 // An empty string is refused here too, `NULL_IF = ()` isn't

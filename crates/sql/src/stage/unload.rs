@@ -112,8 +112,9 @@ pub(super) fn parse(s: &mut Scanner<'_>) -> SfResult<Compiled> {
     let start = s.pos;
     let location = s.location()?;
     let written = &s.text[start..s.pos];
-    let written = match written.strip_prefix('\'') {
-        Some(rest) => rest.trim_end_matches('\'').replace("''", "'"),
+    let quoted = written.strip_prefix('\'');
+    let written = match quoted.and_then(|w| w.strip_suffix('\'')) {
+        Some(inner) => inner.replace("''", "'"),
         None => written.to_string(),
     };
     if !s.eat_word("FROM") {
@@ -227,6 +228,7 @@ mod tests {
         assert_eq!(u.written, "@~/it's here");
         assert!(u.partitioned);
         assert_eq!(u.options, vec![("SINGLE".into(), OptionValue::Bind(1))]);
+        assert_eq!(unload("COPY INTO '@s/x''' FROM t").written, "@s/x'");
         assert!(unload("COPY INTO @%t FROM (SELECT 1 a -- x\n) PARTITION BY a").partitioned);
         // Binds are counted over the whole statement.
         let u = unload("COPY INTO @s FROM (SELECT ? a) PARTITION BY (a || ?) HEADER = ?");

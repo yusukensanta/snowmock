@@ -723,17 +723,18 @@ impl CatalogExec<'_> {
             &target.stem,
         )?;
         let rows = result_rows(&named, options.detailed);
-        let mut stored = Vec::with_capacity(named.len());
+        let mut stored: Vec<String> = Vec::with_capacity(named.len());
         for file in named {
-            let put = stages.put(&file.key, file.written.bytes, None, self.now);
-            stored.push(file.key);
-            if let Err(e) = put {
+            // The key that fails is left alone: a file that it was to replace
+            // can still be there.
+            if let Err(e) = stages.put(&file.key, file.written.bytes, None, self.now) {
                 for key in &stored {
                     // The first error is the one to report.
                     let _ = stages.remove(key);
                 }
                 return Err(e);
             }
+            stored.push(file.key);
         }
         Ok(Output {
             columns,
@@ -743,15 +744,13 @@ impl CatalogExec<'_> {
     }
 }
 
-fn without_missing(options: &mut Options, binds: &BTreeMap<usize, Bind>) {
-    options.retain_mut(|(_, value)| match value {
+/// Whether every bind in `value` was sent.
+fn is_given(value: &OptionValue, binds: &BTreeMap<usize, Bind>) -> bool {
+    match value {
         OptionValue::Bind(position) => binds.contains_key(position),
-        OptionValue::Options(inner) => {
-            without_missing(inner, binds);
-            true
-        }
+        OptionValue::Options(inner) => inner.iter().all(|(_, value)| is_given(value, binds)),
         _ => true,
-    });
+    }
 }
 
 /// [`super::run`], and `COPY INTO <location>`, which needs the statement's
@@ -771,8 +770,11 @@ pub(crate) fn run(
         return super::run(exec, compiled, around, mode);
     };
     if mode == Mode::Describe {
-        // A describe-only request may lack binds; their options are left out.
-        without_missing(&mut unload.options, exec.binds);
+        // A describe-only request may lack binds. Their options are left out,
+        // and so is a file format with one, which may be its type.
+        unload
+            .options
+            .retain(|(_, value)| is_given(value, exec.binds));
     }
     unload.options = bound(std::mem::take(&mut unload.options), exec.binds)?;
     let output = exec.unload(*unload, (user, stages), mode, query_id)?;
@@ -1054,6 +1056,9 @@ mod tests {
             ("null::varchar", "TYPE = CSV NULL_IF = ()", "__NULL__"),
             ("null::varchar", "TYPE = CSV NULL_IF = ('q,r', 's')", "q,r"),
             ("null::varchar", "TYPE = PARQUET", "__NULL__"),
+            // The text of a VARIANT is JSON.
+            ("parse_json('\"US\"')", "TYPE = JSON", "\"US\""),
+            ("parse_json('null')", "TYPE = JSON", "null"),
             (
                 "''",
                 "TYPE = CSV FIELD_OPTIONALLY_ENCLOSED_BY = '\"'",
@@ -1431,6 +1436,27 @@ mod tests {
                    PARTITION BY (p)";
         f.error(sql);
         assert_eq!(f.list("@s"), ["s/ok_0_0_0.csv"]);
+        // A file and a directory of one name can't both be there (#455).
+        f.run("COPY INTO @s/x FROM t SINGLE = TRUE");
+        f.error("COPY INTO @s/x/ FROM t");
+        assert_eq!(f.list("@s"), ["s/ok_0_0_0.csv", "s/x"]);
+
+        // A file whose replacement can't be stored stays. The store writes
+        // `<name>#1` first, which is too long for a name of 254 bytes, so the
+        // file is put there by hand.
+        let long = "y".repeat(254);
+        let stage = "named/DB/PUBLIC/S/0";
+        for root in ["stages", "stage-meta"] {
+            let at = dir.join(root).join(stage);
+            let content = std::fs::read_to_string(at.join("x")).unwrap();
+            let content = content.replace(&format!("{stage}/x\n"), &format!("{stage}/{long}\n"));
+            std::fs::write(at.join(&long), content).unwrap();
+        }
+        let before = f.text("@s/yyy");
+        f.error(&format!(
+            "COPY INTO @s/{long} FROM (SELECT 9) SINGLE = TRUE OVERWRITE = TRUE"
+        ));
+        assert_eq!(f.text("@s/yyy"), before);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1451,6 +1477,9 @@ mod tests {
             let out = f.svc.describe(&f.token, sql, &binds).unwrap();
             assert_eq!(out.columns.len(), columns);
         }
+        // The missing bind may be the type that the other options belong to.
+        let sql = "COPY INTO @s FROM t FILE_FORMAT = (TYPE = ? STRIP_OUTER_ARRAY = TRUE)";
+        f.svc.describe(&f.token, sql, &BTreeMap::new()).unwrap();
         assert_eq!(described.rows, Vec::<Vec<Value>>::new());
         assert_eq!(f.list("@s"), Vec::<String>::new());
     }
