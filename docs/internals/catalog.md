@@ -65,6 +65,7 @@ References: [CREATE DATABASE](https://docs.snowflake.com/en/sql-reference/sql/cr
 
 - There is no RBAC yet. Owners are the current role, and `USE ROLE` and `USE WAREHOUSE` accept any name.
 - Temporary tables are stored like permanent ones: they are neither session-scoped nor dropped at logout.
+- `AUTOINCREMENT` / `IDENTITY` columns are described in [sequences](sequences.md). `DESCRIBE TABLE` shows `IDENTITY START n INCREMENT n ORDER|NOORDER` as their default, which is not recorded.
 - `SHOW ... HISTORY`, `CLONE`, `CREATE TABLE ... AS SELECT`/`LIKE`, check constraints, and most `ALTER TABLE` actions other than add column, drop column and rename are not supported (`SNOWMOCK-0001`).
 - An unqualified target of `ALTER TABLE ... RENAME TO` stays in the table's own schema.
 - `ADD COLUMN` follows the recorded rules (#153). See [micro-partitions](micro-partitions.md) for how existing rows read the new column.

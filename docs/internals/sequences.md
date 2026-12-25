@@ -1,4 +1,4 @@
-# Sequences (fidelity L2)
+# Sequences and `AUTOINCREMENT` / `IDENTITY` columns (fidelity L2)
 
 ## How Snowflake does it
 
@@ -12,7 +12,9 @@ A sequence is a schema-level object that generates numbers which are unique acro
 - **Range.** A value outside the 64-bit range fails the query.
 - **`ORDER` by default** depends on the parameter `NOORDER_SEQUENCE_AS_DEFAULT`, which is true: a sequence created without either word has `NOORDER`.
 
-References: [Using sequences](https://docs.snowflake.com/en/user-guide/querying-sequences), [CREATE SEQUENCE](https://docs.snowflake.com/en/sql-reference/sql/create-sequence), [ALTER SEQUENCE](https://docs.snowflake.com/en/sql-reference/sql/alter-sequence), [SHOW SEQUENCES](https://docs.snowflake.com/en/sql-reference/sql/show-sequences), [DESCRIBE SEQUENCE](https://docs.snowflake.com/en/sql-reference/sql/desc-sequence), [the `ordered` column](https://docs.snowflake.com/en/release-notes/bcr-bundles/2023_06/bcr-1225).
+- **`AUTOINCREMENT` / `IDENTITY` columns.** The two words mean the same. A column declared with one has a sequence of its own, with `(start, step)` or `START n INCREMENT n` (1 and 1 without) and `ORDER` or `NOORDER`. A row that doesn't name the column gets the next value. Only numeric columns can have one, and not together with a `DEFAULT`. A value that an `INSERT` gives for the column is stored as it is and doesn't move the sequence, so the same value can come again later. The documentation says that Snowflake uses a sequence for these columns and that its limits apply.
+
+References: [Using sequences](https://docs.snowflake.com/en/user-guide/querying-sequences), [CREATE SEQUENCE](https://docs.snowflake.com/en/sql-reference/sql/create-sequence), [ALTER SEQUENCE](https://docs.snowflake.com/en/sql-reference/sql/alter-sequence), [SHOW SEQUENCES](https://docs.snowflake.com/en/sql-reference/sql/show-sequences), [DESCRIBE SEQUENCE](https://docs.snowflake.com/en/sql-reference/sql/desc-sequence), [the `ordered` column](https://docs.snowflake.com/en/release-notes/bcr-bundles/2023_06/bcr-1225), [CREATE TABLE](https://docs.snowflake.com/en/sql-reference/sql/create-table) (the column options).
 
 ## How snowmock does it
 
@@ -24,6 +26,8 @@ A sequence is still a [generic object](generic-objects.md) of type `SEQUENCE`, w
 4. **Handing out values (`snowmock-exec`, `sequence.rs`).** The engine has no metadata, so the service gives it a `Sequences` to ask. The function is volatile: the engine doesn't fold it or merge two calls. For each batch of rows it takes as many values as the batch has rows in one step, which is what makes every row's and every occurrence's value distinct. Planning a statement (a describe-only request) calls nothing and uses up nothing. The result type is `NUMBER(19,0)`.
 5. **Defaults (`data_exec.rs`).** A column `DEFAULT` is kept as text. When an `INSERT` (or a `COPY`, which is an `INSERT` inside) needs it, the text goes through step 3, with one difference: a sequence named without database or schema is looked for in the table's schema, not the session's.
 6. **`SHOW SEQUENCES` and `DESCRIBE SEQUENCE`** return `created_on`, `name`, `database_name`, `schema_name`, `next_value`, `interval`, `owner`, `comment`, `owner_role_type` and `ordered` (`Y` or `N`); `DESCRIBE` is the one row of its sequence.
+
+7. **`AUTOINCREMENT` / `IDENTITY` columns.** `snowmock-sql` (`ddl.rs`) reads the column option into the column's definition: start, increment, order, and the next value (`snowmock-catalog`, `Identity`). No sequence object is made. When an `INSERT`, or the `INSERT` inside a `COPY INTO`, doesn't name the column, the service gives the engine the same function as in step 4 with four names, the table's and the column's, and `next_identity_values` moves the next value in the table's definition under the lock of step 2. `ALTER TABLE` holds that lock too, because it reads the table and writes it back. `DESCRIBE TABLE` shows `IDENTITY START n INCREMENT n ORDER|NOORDER` as the column's default, and `INFORMATION_SCHEMA.COLUMNS` fills `IS_IDENTITY` and the `IDENTITY_…` columns.
 
 What a statement gets: the block starts at the sequence's next value, so one statement's values are contiguous and a second run continues where the first stopped (1, 6, 11, 16 and then 21, where Snowflake's documentation shows 36). That is within what Snowflake promises and is not a promise of snowmock's: tests of an application should check that values are distinct, not what they are. Rows that a later step of the plan drops (a `WHERE` above the subquery that made them) have used their values, as on Snowflake.
 
@@ -39,6 +43,12 @@ What a statement gets: the block starts at the sequence's next value, so one sta
 - **Not supported (`SNOWMOCK-0001` or an engine error):** `TABLE(GETNEXTVAL(seq))`, `CREATE OR ALTER SEQUENCE`, `DEFAULT` as a value in `INSERT … VALUES (DEFAULT, …)` (#421), and `INFORMATION_SCHEMA.SEQUENCES`.
 - **The last value of the range.** A sequence can't hand out `9223372036854775807`, because the value after it has nowhere to be stored. The statement fails with `SNOWMOCK-0001`; Snowflake fails a query too when its internal next value leaves the range, with a code that is not recorded.
 - **`ALTER SEQUENCE … SET ORDER` on a `NOORDER` sequence** is refused with `SNOWMOCK-0001`. Snowflake refuses it too; its code is not recorded.
+- **Identity columns:**
+  - `ALTER TABLE … ADD COLUMN … AUTOINCREMENT` is not supported (`SNOWMOCK-0001`): the rows a table has would need values. Nor are `ALTER TABLE … ALTER COLUMN … SET/DROP DEFAULT` and `CREATE TABLE … LIKE` of such a table (the latter arrives with #404 and will copy the definition, next value included, until it is taught otherwise).
+  - A column that is not numeric, or has a `DEFAULT` too, is refused with `SNOWMOCK-0001`. Snowflake refuses both; its codes are not recorded. A start or increment that is no 64-bit integer, or an increment of 0, is `001008`.
+  - The text in `DESCRIBE TABLE`'s `default` column, and `IDENTITY_GENERATION` = `BY DEFAULT`, `IDENTITY_CYCLE` = `NO` in `INFORMATION_SCHEMA.COLUMNS`, are from the documentation's descriptions, not from a recording.
+  - The column's sequence is part of the table: it follows a renamed table and starts again with `CREATE OR REPLACE TABLE`. `TRUNCATE TABLE` doesn't reset it; whether Snowflake's does is not recorded.
+  - Like every `DEFAULT`, the value is given only to a row that doesn't name the column. `INSERT … VALUES (DEFAULT, …)` is not supported (#421).
 - **Errors for bad options** are `001008` (a number that is no 64-bit integer, an increment of 0) and `001003` (anything else). Both are guesses of the nearest Snowflake code.
 - **`SHOW SEQUENCES` columns** are from memory of the command's output, apart from `ordered`, which the release note documents. The reference page lists no columns.
 - **Result type** `NUMBER(19,0)`, nullable. Not recorded.
@@ -63,6 +73,11 @@ Nothing in this note has been recorded from a real account. `scripts/record/case
 - [ ] `CREATE TABLE nv (nextval INT); CREATE SEQUENCE nv; SELECT nv.NEXTVAL FROM nv;`: the column or the sequence? snowmock: the sequence.
 - [ ] `SELECT s.CURRVAL`. snowmock: `000904`.
 - [ ] `UPDATE t SET v = s.NEXTVAL` over three rows: three values? snowmock: yes.
+- [ ] `CREATE TABLE ai (id INT IDENTITY(5, 2) ORDER, v INT); DESCRIBE TABLE ai;` and `SELECT column_name, is_identity, identity_generation, identity_start, identity_increment, identity_cycle, identity_ordered, column_default FROM INFORMATION_SCHEMA.COLUMNS WHERE table_name = 'AI'`. snowmock: `default` is `IDENTITY START 5 INCREMENT 2 ORDER`; `YES`, `BY DEFAULT`, `5`, `2`, `NO`, `YES`, and `COLUMN_DEFAULT` NULL.
+- [ ] `INSERT INTO ai (v) VALUES (1), (2), (3)`, then `INSERT INTO ai VALUES (100, 0)`, then `INSERT INTO ai (v) VALUES (4)`: the ids. snowmock: 5, 7, 9, then 100, then 11.
+- [ ] `TRUNCATE TABLE ai; INSERT INTO ai (v) VALUES (1);`: does the column start again? snowmock: no, 13.
+- [ ] `CREATE TABLE b (id VARCHAR AUTOINCREMENT)`, `CREATE TABLE b (id INT AUTOINCREMENT DEFAULT 5)`, `CREATE TABLE b (id INT IDENTITY(1, 0))`, `ALTER TABLE ai ADD COLUMN id2 INT AUTOINCREMENT`. snowmock: `SNOWMOCK-0001`, `SNOWMOCK-0001`, `001008`, `SNOWMOCK-0001`.
+- [ ] `COPY INTO ai (v) FROM @stage` with three records: the ids. snowmock: the next three values.
 
 ## Try it
 
@@ -75,4 +90,8 @@ INSERT INTO orders VALUES (order_ids.NEXTVAL, 'c');
 SHOW SEQUENCES;                                  -- next_value 104, interval 1, ordered N
 ALTER SEQUENCE order_ids SET INCREMENT = 10;
 SELECT order_ids.NEXTVAL, order_ids.NEXTVAL;     -- 104, 114
+
+CREATE TABLE people (id INT AUTOINCREMENT START 10 INCREMENT 10, name VARCHAR);
+INSERT INTO people (name) VALUES ('Ada'), ('Grace');   -- ids 10 and 20
+DESCRIBE TABLE people;                           -- default: IDENTITY START 10 INCREMENT 10 NOORDER
 ```

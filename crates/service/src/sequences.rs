@@ -16,7 +16,7 @@ use snowmock_core::{SfError, SfResult};
 use snowmock_exec::Sequences;
 use snowmock_sql::{
     ObjName, SequenceName, SqlQuery, engine_expr, engine_expr_with_sequences, expr_sequences,
-    stack_size,
+    nextval_call, stack_size,
 };
 
 use crate::catalog_exec::CatalogExec;
@@ -37,22 +37,39 @@ fn key(name: &SequenceName) -> ObjectKey {
 pub(crate) struct CatalogSequences(pub Arc<dyn MetadataStore>);
 
 impl Sequences for CatalogSequences {
-    fn take(&self, name: &SequenceName, count: u64) -> SfResult<(i64, i64)> {
-        let key = key(name);
-        // The sequence was there when the statement was compiled. One that
-        // is gone by now was dropped in between.
-        let block = sequence::next_values(self.0.as_ref(), &key, count)?.ok_or_else(|| {
+    fn take(&self, name: &[String], count: u64) -> SfResult<(i64, i64)> {
+        // The sequence or column was there when the statement was compiled.
+        // One that is gone by now was dropped in between.
+        let gone = |kind: &str, name: String| {
             SfError::new(
                 "002003",
                 "02000",
                 format!(
-                    "SQL compilation error:\nSequence '{}' does not exist or not authorized.",
-                    key.qualified()
+                    "SQL compilation error:\n{kind} '{name}' does not exist or not authorized."
                 ),
             )
-        })?;
+        };
+        let store = self.0.as_ref();
+        let block = match name {
+            [database, schema, sequence] => {
+                let key = key(&[database.clone(), schema.clone(), sequence.clone()]);
+                sequence::next_values(store, &key, count)?
+                    .ok_or_else(|| gone("Sequence", key.qualified()))?
+            }
+            [database, schema, table, column] => {
+                sequence::next_identity_values(store, (database, schema, table), column, count)?
+                    .ok_or_else(|| gone("Column", name.join(".")))?
+            }
+            _ => return Err(SfError::internal("a sequence name of the wrong length")),
+        };
         Ok((block.first, block.increment))
     }
+}
+
+/// The engine's SQL for the next value of the `AUTOINCREMENT` / `IDENTITY`
+/// column `column` of `table`: what a row gets that doesn't name the column.
+pub(crate) fn identity_expr(table: &Table, column: &str) -> String {
+    nextval_call(&[&table.database, &table.schema, &table.name, column])
 }
 
 impl CatalogExec<'_> {
@@ -472,6 +489,199 @@ mod tests {
         let distinct: BTreeSet<i128> = all.iter().copied().collect();
         assert_eq!(all.len(), 120);
         assert_eq!(distinct.len(), 120);
+        assert_eq!(distinct, (1..=120).collect());
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod identity_tests {
+    use std::collections::BTreeSet;
+    use std::sync::Arc;
+
+    use snowmock_core::{Timestamp, Value, VirtualClock};
+
+    use crate::{Credentials, RequestedContext, Service};
+
+    fn login(svc: &Service) -> String {
+        let credentials = Credentials {
+            account: None,
+            user: Some("alice".into()),
+        };
+        let context = RequestedContext {
+            database: Some("shop".into()),
+            schema: Some("public".into()),
+            ..RequestedContext::default()
+        };
+        svc.login(&credentials, &context).unwrap().session_token
+    }
+
+    fn session() -> (Service, String) {
+        let clock = VirtualClock::starting_at(Timestamp::from_micros(0));
+        let svc = Service::new(Arc::new(clock));
+        let token = login(&svc);
+        svc.execute(&token, "create database shop").unwrap();
+        (svc, token)
+    }
+
+    fn run(svc: &Service, token: &str, sql: &str) {
+        svc.execute(token, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {}", e.error));
+    }
+
+    fn failure(svc: &Service, token: &str, sql: &str) -> String {
+        svc.execute(token, sql).map(|_| ()).unwrap_err().error.code
+    }
+
+    /// The first column of a result, as integers.
+    fn column(svc: &Service, token: &str, sql: &str) -> Vec<i128> {
+        let out = svc
+            .execute(token, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {}", e.error));
+        out.rows
+            .iter()
+            .map(|row| match &row[0] {
+                Value::Number { unscaled, scale: 0 } => *unscaled,
+                other => panic!("{other:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn rows_without_the_column_get_the_next_values() {
+        let (svc, token) = session();
+        run(&svc, &token, "create table t (id int autoincrement, v int)");
+        run(
+            &svc,
+            &token,
+            "create table s (id int identity(5, 2), f float identity start 1 increment -1, v int)",
+        );
+        run(&svc, &token, "insert into t (v) values (1)");
+        run(&svc, &token, "insert into t (v) values (2), (3)");
+        run(&svc, &token, "insert into t (v) select v from t");
+        assert_eq!(
+            column(&svc, &token, "select id from t order by id"),
+            [1, 2, 3, 4, 5, 6]
+        );
+        // A value that is given is kept, and the column's sequence stays where it is.
+        run(&svc, &token, "insert into t values (100, 0)");
+        run(&svc, &token, "insert into t (v) values (9)");
+        assert_eq!(column(&svc, &token, "select id from t where v = 9"), [7]);
+
+        run(&svc, &token, "insert into s (v) values (1), (2), (3)");
+        assert_eq!(
+            column(&svc, &token, "select id from s order by id"),
+            [5, 7, 9]
+        );
+        assert_eq!(
+            column(&svc, &token, "select f::int from s order by 1"),
+            [-1, 0, 1]
+        );
+
+        // Any name reaches the engine as it is.
+        run(
+            &svc,
+            &token,
+            r#"create table "a\b's" ("i\d" int autoincrement, v int)"#,
+        );
+        run(&svc, &token, r#"insert into "a\b's" (v) values (1), (2)"#);
+        assert_eq!(
+            column(&svc, &token, r#"select "i\d" from "a\b's" order by 1"#),
+            [1, 2]
+        );
+
+        // The sequence follows the table through ALTER, and starts again when
+        // the table is replaced.
+        run(&svc, &token, "alter table t add column note varchar");
+        run(&svc, &token, "alter table t rename to t2");
+        run(&svc, &token, "insert into t2 (v) values (10)");
+        assert_eq!(column(&svc, &token, "select id from t2 where v = 10"), [8]);
+        run(
+            &svc,
+            &token,
+            "create or replace table t2 (id int autoincrement, v int)",
+        );
+        run(&svc, &token, "insert into t2 (v) values (1)");
+        assert_eq!(column(&svc, &token, "select id from t2"), [1]);
+        // An UPDATE leaves the column alone.
+        run(&svc, &token, "update t2 set v = 2");
+        assert_eq!(column(&svc, &token, "select id from t2"), [1]);
+    }
+
+    #[test]
+    fn what_snowflake_refuses_fails() {
+        let (svc, token) = session();
+        run(&svc, &token, "create table t (v int)");
+        for (sql, code) in [
+            (
+                "create table bad (id varchar autoincrement)",
+                "SNOWMOCK-0001",
+            ),
+            (
+                "create table bad (id int autoincrement default 5)",
+                "SNOWMOCK-0001",
+            ),
+            (
+                "create table bad (id int default 5 identity)",
+                "SNOWMOCK-0001",
+            ),
+            (
+                "create table bad (id int autoincrement identity)",
+                "SNOWMOCK-0001",
+            ),
+            ("create table bad (id int identity(1, 0))", "001008"),
+            ("create table bad (id int identity(1.5, 1))", "001008"),
+            (
+                "create table bad (id int identity start 9223372036854775808 increment 1)",
+                "001008",
+            ),
+            (
+                "alter table t add column id int autoincrement",
+                "SNOWMOCK-0001",
+            ),
+        ] {
+            assert_eq!(failure(&svc, &token, sql), code, "{sql}");
+        }
+        // The last value of the range has no next value to store.
+        run(
+            &svc,
+            &token,
+            "create table last (id int identity(9223372036854775807, 1), v int)",
+        );
+        assert_eq!(
+            failure(&svc, &token, "insert into last (v) values (1)"),
+            "SNOWMOCK-0001"
+        );
+    }
+
+    #[test]
+    fn inserts_at_the_same_time_get_different_values() {
+        let (svc, token) = session();
+        run(&svc, &token, "create table t (id int autoincrement, v int)");
+        let svc = Arc::new(svc);
+        let workers: Vec<_> = (0..4)
+            .map(|worker| {
+                let svc = Arc::clone(&svc);
+                std::thread::spawn(move || {
+                    let token = login(&svc);
+                    for _ in 0..10 {
+                        run(&svc, &token, "insert into t (v) values (1), (2), (3)");
+                    }
+                    // An ALTER in between must not move the column back.
+                    run(
+                        &svc,
+                        &token,
+                        &format!("alter table t add column c{worker} int"),
+                    );
+                })
+            })
+            .collect();
+        for worker in workers {
+            worker.join().unwrap();
+        }
+        let ids = column(&svc, &token, "select id from t");
+        let distinct: BTreeSet<i128> = ids.iter().copied().collect();
+        assert_eq!(ids.len(), 120);
         assert_eq!(distinct, (1..=120).collect());
     }
 }

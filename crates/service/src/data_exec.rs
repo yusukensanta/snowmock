@@ -427,8 +427,12 @@ impl CatalogExec<'_> {
             .iter()
             .enumerate()
             .filter(|(i, _)| !positions.contains(i))
-            .filter_map(|(i, c)| c.default.as_deref().map(|d| (i, d)))
-            .map(|(i, d)| {
+            .filter(|(_, c)| c.default.is_some() || c.identity.is_some())
+            .map(|(i, c)| {
+                let Some(d) = c.default.as_deref() else {
+                    // An AUTOINCREMENT / IDENTITY column: its own sequence.
+                    return Ok((i, crate::sequences::identity_expr(&target, &c.name)));
+                };
                 if is_large(d) {
                     self.take_turn();
                 }
