@@ -1,0 +1,728 @@
+//! Writing files for `COPY INTO <location>`: CSV, JSON and Parquet.
+//!
+//! In Snowflake a warehouse computes the rows of an unload, and each of its
+//! threads writes files of up to about `MAX_FILE_SIZE` bytes. Here one thread
+//! writes them, one file after another. This module turns rows into the bytes
+//! of files; where the files go and what they are called is the service's
+//! part. It is the counterpart of [`crate::load`], which reads the files with
+//! the same file format, but for the escape characters that it doesn't know.
+//!
+//! The forms of the values were recorded on Snowflake
+//! (`docs/internals/stages.md`).
+
+use std::io::Write as _;
+use std::sync::Arc;
+
+use arrow::array::{
+    Array, ArrayRef, BinaryArray, BooleanArray, Date32Array, Decimal128Array, Float64Array,
+    RecordBatch, StringArray, Time32MillisecondArray, TimestampMillisecondArray,
+};
+use arrow::datatypes::{Field, Schema};
+use flate2::write::GzEncoder;
+use snowmock_core::{SfError, SfResult, SfType, Value, civil};
+use snowmock_storage::unload::write_parquet_files;
+
+use crate::as_text;
+use crate::load::decimal_text;
+use crate::ltz;
+use crate::variant::json::{self, Json};
+
+/// How a CSV file is written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CsvFormat {
+    /// `FIELD_DELIMITER`: one character.
+    pub field_delimiter: char,
+    /// `FIELD_OPTIONALLY_ENCLOSED_BY`: the quote character, if any.
+    pub enclosed_by: Option<char>,
+    /// `ESCAPE`: the escape character everywhere, if any.
+    pub escape: Option<char>,
+    /// `ESCAPE_UNENCLOSED_FIELD`: the escape character outside quotes when
+    /// there is no `ESCAPE`.
+    pub escape_unenclosed: Option<char>,
+    /// What NULL is written as: the first string of `NULL_IF`. Without any,
+    /// a field with nothing in it.
+    pub null: Option<String>,
+    /// `EMPTY_FIELD_AS_NULL`: whether an empty string can't be written
+    /// without quotes, as it would be read as NULL.
+    pub empty_field_as_null: bool,
+}
+
+/// The type of the files, with what is particular to it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FileType {
+    /// CSV, gzip or not.
+    Csv {
+        /// How values are written.
+        format: CsvFormat,
+        /// Whether the file is compressed.
+        gzip: bool,
+    },
+    /// JSON: one value on each line, gzip or not.
+    Json {
+        /// Whether the file is compressed.
+        gzip: bool,
+    },
+    /// Parquet, with Snappy or without compression.
+    Parquet {
+        /// Whether the pages are compressed.
+        snappy: bool,
+    },
+}
+
+/// A column that is written.
+#[derive(Debug, Clone, Copy)]
+pub struct UnloadColumn<'a> {
+    /// Its name in the file.
+    pub name: &'a str,
+    /// Its type.
+    pub ty: SfType,
+    /// Whether it can be NULL; a Parquet file says that.
+    pub nullable: bool,
+}
+
+/// The columns that are written, and how.
+#[derive(Debug, Clone, Copy)]
+pub struct Unloading<'a> {
+    /// The columns, in the order of a row's values.
+    pub columns: &'a [UnloadColumn<'a>],
+    /// The type of the files.
+    pub file_type: &'a FileType,
+    /// `HEADER`: whether the column names are in the file.
+    pub header: bool,
+    /// `MAX_FILE_SIZE`: a file is full once it has that many bytes.
+    pub max_file_size: u64,
+    /// The session's `TIMEZONE`, for `TIMESTAMP_LTZ` values.
+    pub time_zone: &'a str,
+}
+
+/// A file that was written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Written {
+    /// Its content.
+    pub bytes: Vec<u8>,
+    /// The size before compression. For Parquet the same as after it.
+    pub input_bytes: u64,
+    /// The number of rows in it.
+    pub rows: u64,
+}
+
+fn count(n: usize) -> u64 {
+    u64::try_from(n).unwrap_or(u64::MAX)
+}
+
+/// The semi-structured value that `text`, as a driver receives it, stands for.
+fn semi_structured(text: &str) -> SfResult<Json> {
+    json::read(text)
+}
+
+fn is_semi_structured(ty: SfType) -> bool {
+    matches!(ty, SfType::Variant | SfType::Object | SfType::Array)
+}
+
+/// Instant and offset, both in nanoseconds, as Snowflake's default output
+/// format writes a timestamp with a zone.
+fn zoned_text(nanos: i128, offset: i128) -> String {
+    ltz::format_ltz(nanos + offset, offset)
+}
+
+/// A value as text, in the session's default output formats; `None` is NULL.
+///
+/// # Errors
+/// For a timestamp that the session's time zone has no wall clock for.
+pub fn text(value: &Value, ty: SfType, time_zone: &str) -> SfResult<Option<String>> {
+    Ok(Some(match value {
+        Value::Null => return Ok(None),
+        Value::Text(t) if is_semi_structured(ty) => semi_structured(t)?.compact(),
+        Value::Text(t) => t.clone(),
+        Value::Number { unscaled, scale } => {
+            decimal_text(*unscaled, i8::try_from(*scale).unwrap_or(0))
+        }
+        Value::Float(v) => as_text::float(*v),
+        Value::Boolean(b) => b.to_string(),
+        Value::Date(days) => civil::date_text(*days),
+        Value::Time(nanos) => as_text::time(i128::from(*nanos)),
+        Value::TimestampNtz(nanos) => as_text::timestamp(*nanos),
+        Value::TimestampLtz(nanos) => zoned_text(*nanos, ltz::offset_at(*nanos, time_zone)?),
+        Value::TimestampTz {
+            nanos,
+            offset_minutes,
+        } => zoned_text(*nanos, i128::from(*offset_minutes) * 60_000_000_000),
+        Value::Binary(bytes) => civil::hex_text(bytes),
+    }))
+}
+
+/// Whether values of this type are never in the enclosing character.
+fn never_enclosed(ty: SfType) -> bool {
+    matches!(ty, SfType::Number { .. } | SfType::Float | SfType::Boolean)
+}
+
+impl CsvFormat {
+    /// Adds `text` without quotes: the escape character is put before itself,
+    /// a delimiter and a line feed.
+    fn unenclosed(&self, text: &str, out: &mut String) {
+        let escape = self.escape.or(self.escape_unenclosed);
+        for c in text.chars() {
+            if let Some(e) = escape
+                && (c == e || c == self.field_delimiter || c == '\n')
+            {
+                out.push(e);
+            }
+            out.push(c);
+        }
+    }
+
+    fn enclosed(&self, quote: char, text: &str, out: &mut String) {
+        out.push(quote);
+        self.escaped(quote, text, out);
+        out.push(quote);
+    }
+
+    /// `text` as it stands between the quotes when values of type `ty` are
+    /// enclosed, and otherwise as it is: the name of a partition (recorded).
+    #[must_use]
+    pub fn partition(&self, text: String, ty: SfType) -> String {
+        match self.enclosed_by {
+            Some(quote) if !never_enclosed(ty) => {
+                let mut out = String::new();
+                self.escaped(quote, &text, &mut out);
+                out
+            }
+            _ => text,
+        }
+    }
+
+    fn escaped(&self, quote: char, text: &str, out: &mut String) {
+        for c in text.chars() {
+            match self.escape {
+                Some(e) if c == quote || c == e => out.push(e),
+                None if c == quote => out.push(quote),
+                _ => {}
+            }
+            out.push(c);
+        }
+    }
+
+    /// An empty string without quotes: nothing, or an error when that would
+    /// be read as NULL.
+    fn empty_string(&self) -> SfResult<()> {
+        if self.empty_field_as_null {
+            return Err(SfError::new(
+                "100093",
+                "22000",
+                "Cannot unload empty string without file format option \
+                 field_optionally_enclosed_by being specified.",
+            ));
+        }
+        Ok(())
+    }
+
+    fn field(&self, value: Option<String>, ty: SfType, out: &mut String) -> SfResult<()> {
+        // NULL is never in quotes (recorded).
+        let Some(value) = value else {
+            return match &self.null {
+                // An empty string is refused here too, `NULL_IF = ()` isn't
+                // (recorded).
+                Some(null) if null.is_empty() && self.enclosed_by.is_none() => self.empty_string(),
+                null => {
+                    self.unenclosed(null.as_deref().unwrap_or_default(), out);
+                    Ok(())
+                }
+            };
+        };
+        match self.enclosed_by {
+            Some(quote) if !never_enclosed(ty) => self.enclosed(quote, &value, out),
+            _ if value.is_empty() => self.empty_string()?,
+            _ => self.unenclosed(&value, out),
+        }
+        Ok(())
+    }
+
+    /// The line of the column names. Nothing in a name is escaped (recorded).
+    fn header(&self, columns: &[UnloadColumn<'_>]) -> String {
+        let quote = self.enclosed_by.map(String::from).unwrap_or_default();
+        let names: Vec<_> = columns
+            .iter()
+            .map(|c| format!("{quote}{}{quote}", c.name))
+            .collect();
+        format!("{}\n", names.join(&self.field_delimiter.to_string()))
+    }
+}
+
+/// A text file while it is written.
+enum Output {
+    Plain(Vec<u8>),
+    Gzip(Box<GzEncoder<Vec<u8>>>),
+}
+
+fn write_error(e: impl std::fmt::Display) -> SfError {
+    SfError::internal(format!("unload: {e}"))
+}
+
+impl Output {
+    fn new(gzip: bool) -> Self {
+        if gzip {
+            Self::Gzip(Box::new(GzEncoder::new(
+                Vec::new(),
+                flate2::Compression::default(),
+            )))
+        } else {
+            Self::Plain(Vec::new())
+        }
+    }
+
+    fn write(&mut self, text: &str) -> SfResult<()> {
+        match self {
+            Self::Plain(bytes) => bytes.extend_from_slice(text.as_bytes()),
+            Self::Gzip(gzip) => gzip.write_all(text.as_bytes()).map_err(write_error)?,
+        }
+        Ok(())
+    }
+
+    /// How many bytes the file has so far; what the compression still holds
+    /// back is not in it.
+    fn len(&self) -> usize {
+        match self {
+            Self::Plain(bytes) => bytes.len(),
+            Self::Gzip(gzip) => gzip.get_ref().len(),
+        }
+    }
+
+    fn finish(self) -> SfResult<Vec<u8>> {
+        match self {
+            Self::Plain(bytes) => Ok(bytes),
+            Self::Gzip(gzip) => gzip.finish().map_err(write_error),
+        }
+    }
+}
+
+impl Unloading<'_> {
+    /// The files for `rows`: none when there are no rows, and a new one
+    /// whenever the one before has reached the maximum size.
+    ///
+    /// # Errors
+    /// `000002` for JSON files of anything but one semi-structured column,
+    /// also without rows; `100093` for an empty string that a CSV file can't
+    /// hold; `100171` for a timestamp with a zone in a Parquet file.
+    pub fn files(&self, rows: &[&[Value]]) -> SfResult<Vec<Written>> {
+        match self.file_type {
+            FileType::Csv { format, gzip } => {
+                self.text_files(rows, *gzip, &format.header(self.columns), |row, line| {
+                    for (i, (value, column)) in row.iter().zip(self.columns).enumerate() {
+                        if i > 0 {
+                            line.push(format.field_delimiter);
+                        }
+                        let value = text(value, column.ty, self.time_zone)?;
+                        format.field(value, column.ty, line)?;
+                    }
+                    Ok(())
+                })
+            }
+            FileType::Json { gzip } => {
+                let [UnloadColumn { name, ty, .. }] = self.columns else {
+                    return Err(not_json());
+                };
+                if !is_semi_structured(*ty) {
+                    return Err(not_json());
+                }
+                let header = format!("{}\n", Json::String((*name).to_string()).compact());
+                self.text_files(rows, *gzip, &header, |row, line| {
+                    // SQL NULL is an empty line.
+                    let value = row.first().unwrap_or(&Value::Null);
+                    line.push_str(&text(value, *ty, self.time_zone)?.unwrap_or_default());
+                    Ok(())
+                })
+            }
+            FileType::Parquet { snappy } => {
+                if rows.is_empty() {
+                    return Ok(Vec::new());
+                }
+                let batch = self.batch(rows)?;
+                Ok(write_parquet_files(&batch, *snappy, self.max_file_size)?
+                    .into_iter()
+                    .map(|(bytes, rows)| Written {
+                        input_bytes: count(bytes.len()),
+                        bytes,
+                        rows: count(rows),
+                    })
+                    .collect())
+            }
+        }
+    }
+
+    fn text_files(
+        &self,
+        rows: &[&[Value]],
+        gzip: bool,
+        header: &str,
+        line: impl Fn(&[Value], &mut String) -> SfResult<()>,
+    ) -> SfResult<Vec<Written>> {
+        let mut files = Vec::new();
+        let mut rows = rows.iter().peekable();
+        while rows.peek().is_some() {
+            let mut out = Output::new(gzip);
+            let (mut input_bytes, mut written) = (0, 0);
+            if self.header {
+                out.write(header)?;
+                input_bytes += count(header.len());
+            }
+            let mut buffer = String::new();
+            for row in rows.by_ref() {
+                buffer.clear();
+                line(row, &mut buffer)?;
+                buffer.push('\n');
+                out.write(&buffer)?;
+                input_bytes += count(buffer.len());
+                written += 1;
+                if count(out.len()) >= self.max_file_size {
+                    break;
+                }
+            }
+            files.push(Written {
+                bytes: out.finish()?,
+                input_bytes,
+                rows: written,
+            });
+        }
+        Ok(files)
+    }
+
+    /// The rows as Arrow columns of the types that Snowflake writes.
+    fn batch(&self, rows: &[&[Value]]) -> SfResult<RecordBatch> {
+        let (mut fields, mut arrays) = (Vec::new(), Vec::new());
+        for (i, column) in self.columns.iter().enumerate() {
+            let values = rows.iter().map(|row| row.get(i).unwrap_or(&Value::Null));
+            let array = parquet_column(values, column.ty, self.time_zone)?;
+            let name = if self.header {
+                column.name.to_string()
+            } else {
+                format!("_COL_{i}")
+            };
+            let nullable = column.nullable || array.null_count() > 0;
+            fields.push(Field::new(name, array.data_type().clone(), nullable));
+            arrays.push(array);
+        }
+        RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays).map_err(write_error)
+    }
+}
+
+fn not_json() -> SfError {
+    SfError::new(
+        "000002",
+        "0A000",
+        "Unsupported feature 'unloading of more than one column or non-json values'.",
+    )
+}
+
+/// `unscaled` with `to` instead of `from` digits after the point, which are
+/// at least as many.
+fn rescaled(unscaled: i128, from: u8, to: u8) -> SfResult<i128> {
+    to.checked_sub(from)
+        .and_then(|digits| 10_i128.checked_pow(u32::from(digits)))
+        .and_then(|factor| unscaled.checked_mul(factor))
+        .ok_or_else(|| write_error(format!("NUMBER of scale {from} in a column of scale {to}")))
+}
+
+/// One column of a Parquet file. Times and timestamps have milliseconds, as
+/// Snowflake writes them whatever their scale is; semi-structured values are
+/// text.
+fn parquet_column<'a>(
+    values: impl Iterator<Item = &'a Value>,
+    ty: SfType,
+    time_zone: &str,
+) -> SfResult<ArrayRef> {
+    let wrong = |v: &Value| write_error(format!("{v:?} in a column of type {ty}"));
+    let millis = |nanos: i128| i64::try_from(nanos.div_euclid(1_000_000)).map_err(write_error);
+    // One arm for each kind of column; NULL is the same in all of them.
+    macro_rules! array {
+        ($array:ty, $($pattern:pat => $value:expr),+ $(,)?) => {
+            values
+                .map(|v| match v {
+                    Value::Null => Ok(None),
+                    $($pattern => $value.map(Some),)+
+                    other => Err(wrong(other)),
+                })
+                .collect::<SfResult<$array>>()?
+        };
+    }
+    Ok(match ty {
+        SfType::Number { precision, scale } => Arc::new(
+            array!(Decimal128Array, Value::Number { unscaled, scale: s } => rescaled(*unscaled, *s, scale))
+                .with_precision_and_scale(precision, i8::try_from(scale).map_err(write_error)?)
+                .map_err(write_error)?,
+        ),
+        SfType::Float => Arc::new(array!(Float64Array, Value::Float(f) => Ok(*f))),
+        SfType::Boolean => Arc::new(array!(BooleanArray, Value::Boolean(b) => Ok(*b))),
+        SfType::Date => Arc::new(array!(Date32Array, Value::Date(days) => Ok(*days))),
+        SfType::Time { .. } => Arc::new(array!(
+            Time32MillisecondArray,
+            Value::Time(nanos) => i32::try_from(nanos / 1_000_000).map_err(write_error)
+        )),
+        SfType::TimestampNtz { .. } => Arc::new(array!(
+            TimestampMillisecondArray,
+            Value::TimestampNtz(nanos) => millis(*nanos)
+        )),
+        SfType::Binary { .. } => {
+            let bytes: Vec<Option<&[u8]>> = values
+                .map(|v| match v {
+                    Value::Null => Ok(None),
+                    Value::Binary(bytes) => Ok(Some(bytes.as_slice())),
+                    other => Err(wrong(other)),
+                })
+                .collect::<SfResult<_>>()?;
+            Arc::new(BinaryArray::from(bytes))
+        }
+        SfType::Varchar { .. } | SfType::Variant | SfType::Object | SfType::Array => Arc::new(
+            values
+                .map(|v| match v {
+                    Value::Null | Value::Text(_) => text(v, ty, time_zone),
+                    other => Err(wrong(other)),
+                })
+                .collect::<SfResult<StringArray>>()?,
+        ),
+        SfType::TimestampLtz { .. } | SfType::TimestampTz { .. } => {
+            let name = if matches!(ty, SfType::TimestampLtz { .. }) {
+                "TIMESTAMP_LTZ"
+            } else {
+                "TIMESTAMP_TZ"
+            };
+            return Err(SfError::new(
+                "100171",
+                "22000",
+                format!(
+                    "Error encountered when unloading to PARQUET: TIMESTAMP_TZ and LTZ types are \
+                     not supported for unloading to Parquet. value get: {name}"
+                ),
+            ));
+        }
+    })
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    const UTC: &str = "UTC";
+
+    fn csv() -> CsvFormat {
+        CsvFormat {
+            field_delimiter: ',',
+            enclosed_by: None,
+            escape: None,
+            escape_unenclosed: Some('\\'),
+            null: Some("\\N".into()),
+            empty_field_as_null: true,
+        }
+    }
+
+    fn files(
+        columns: &[(&str, SfType)],
+        rows: &[Vec<Value>],
+        file_type: &FileType,
+        header: bool,
+        max_file_size: u64,
+    ) -> SfResult<Vec<Written>> {
+        let rows: Vec<&[Value]> = rows.iter().map(Vec::as_slice).collect();
+        let columns: Vec<_> = columns
+            .iter()
+            .map(|(name, ty)| UnloadColumn {
+                name,
+                ty: *ty,
+                nullable: true,
+            })
+            .collect();
+        Unloading {
+            columns: &columns,
+            file_type,
+            header,
+            max_file_size,
+            time_zone: UTC,
+        }
+        .files(&rows)
+    }
+
+    fn line(format: &CsvFormat, values: &[&str]) -> String {
+        let columns = vec![("C", SfType::TEXT); values.len()];
+        let row = values
+            .iter()
+            .map(|v| match *v {
+                "NULL" => Value::Null,
+                v => Value::text(v),
+            })
+            .collect();
+        let file_type = FileType::Csv {
+            format: format.clone(),
+            gzip: false,
+        };
+        let files = files(&columns, &[row], &file_type, false, 1000).unwrap();
+        String::from_utf8(files[0].bytes.clone()).unwrap()
+    }
+
+    #[test]
+    fn values_have_the_default_output_formats() {
+        // Recorded 2026-12-25.
+        let instant = 1_577_934_245_123_456_000;
+        let time = 11_045_678_900_000;
+        for (value, ty, expected) in [
+            (
+                Value::Number {
+                    unscaled: 150,
+                    scale: 2,
+                },
+                SfType::Number {
+                    precision: 5,
+                    scale: 2,
+                },
+                "1.50",
+            ),
+            (Value::Time(time), SfType::Time { scale: 9 }, "03:04:05"),
+            (
+                Value::TimestampNtz(instant),
+                SfType::TimestampNtz { scale: 9 },
+                "2020-01-02 03:04:05.123",
+            ),
+            (
+                Value::TimestampTz {
+                    nanos: instant,
+                    offset_minutes: -510,
+                },
+                SfType::TimestampTz { scale: 9 },
+                "2020-01-01 18:34:05.123 -0830",
+            ),
+            (
+                Value::TimestampLtz(instant),
+                SfType::TimestampLtz { scale: 9 },
+                "2020-01-01 19:04:05.123 -0800",
+            ),
+            (
+                Value::Binary(vec![0xab]),
+                SfType::Binary { length: 1 },
+                "AB",
+            ),
+            // As a task writes it. A session of the SQL API has 17 digits.
+            (Value::Float(0.1), SfType::Float, "0.1"),
+            (Value::Float(1e15), SfType::Float, "1e+15"),
+            (Value::Date(18_263), SfType::Date, "2020-01-02"),
+            (Value::Boolean(true), SfType::Boolean, "true"),
+            (
+                Value::text("[\n  1,\n  undefined\n]"),
+                SfType::Array,
+                "[1,undefined]",
+            ),
+        ] {
+            let text = text(&value, ty, "America/Los_Angeles").unwrap();
+            assert_eq!(text.as_deref(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn csv_fields_are_escaped_or_enclosed() {
+        // Recorded 2026-12-25.
+        let mut f = csv();
+        assert_eq!(
+            line(&f, &["a\\b", "x\ny", "q\"q", "a,b", "NULL", "\\N"]),
+            "a\\\\b,x\\\ny,q\"q,a\\,b,\\\\N,\\\\N\n"
+        );
+        f.null = Some("N,A".into());
+        assert_eq!(line(&f, &["NULL", "x"]), "N\\,A,x\n");
+        f = csv();
+        f.escape_unenclosed = None;
+        assert_eq!(line(&f, &["a\\b", "x,y", "NULL"]), "a\\b,x,y,\\N\n");
+        f.escape_unenclosed = Some('^');
+        assert_eq!(line(&f, &["a^,b", "NULL", "x\ny"]), "a^^^,b,\\N,x^\ny\n");
+        f = csv();
+        f.enclosed_by = Some('"');
+        assert_eq!(
+            line(&f, &["a\\b", "x,y", "q\"q", "x\ny", "", "NULL"]),
+            "\"a\\b\",\"x,y\",\"q\"\"q\",\"x\ny\",\"\",\\\\N\n"
+        );
+        f.escape = Some('\\');
+        assert_eq!(line(&f, &["a\\b", "q\"q"]), "\"a\\\\b\",\"q\\\"q\"\n");
+        f = csv();
+        f.escape = Some('\\');
+        f.escape_unenclosed = None;
+        f.field_delimiter = '|';
+        assert_eq!(line(&f, &["a|b", "c,d", "\\"]), "a\\|b|c,d|\\\\\n");
+        f = csv();
+        f.empty_field_as_null = false;
+        f.null = None;
+        assert_eq!(line(&f, &["", "NULL", "x"]), ",,x\n");
+    }
+
+    #[test]
+    fn an_empty_string_needs_an_enclosure() {
+        let file_type = FileType::Csv {
+            format: csv(),
+            gzip: false,
+        };
+        let columns = [("A", SfType::TEXT)];
+        let rows = [vec![Value::text("")]];
+        let e = files(&columns, &rows, &file_type, false, 1000).unwrap_err();
+        assert_eq!((e.code.as_str(), e.sqlstate.as_str()), ("100093", "22000"));
+        // NULL that is written as an empty string, too; but not as nothing.
+        for (null, code) in [(Some(String::new()), Some("100093")), (None, None)] {
+            let file_type = FileType::Csv {
+                format: CsvFormat { null, ..csv() },
+                gzip: false,
+            };
+            let written = files(&columns, &[vec![Value::Null]], &file_type, false, 1000);
+            assert_eq!(written.err().map(|e| e.code).as_deref(), code);
+        }
+    }
+
+    #[test]
+    fn a_full_file_is_followed_by_another_one() {
+        let file_type = FileType::Csv {
+            format: csv(),
+            gzip: false,
+        };
+        let rows: Vec<_> = (0..5).map(|i| vec![Value::text(format!("r{i}"))]).collect();
+        let columns = [("A", SfType::TEXT)];
+        // A header of 2 bytes and rows of 3: full after the second row.
+        let written = files(&columns, &rows, &file_type, true, 7).unwrap();
+        let texts: Vec<_> = written
+            .iter()
+            .map(|f| (String::from_utf8(f.bytes.clone()).unwrap(), f.rows))
+            .collect();
+        assert_eq!(
+            texts,
+            [
+                ("A\nr0\nr1\n".into(), 2),
+                ("A\nr2\nr3\n".into(), 2),
+                ("A\nr4\n".into(), 1)
+            ]
+        );
+        assert_eq!(files(&columns, &[], &file_type, true, 7).unwrap(), []);
+    }
+
+    #[test]
+    fn json_is_one_value_on_each_line() {
+        let json = FileType::Json { gzip: false };
+        let rows = [
+            vec![Value::text("{\n  \"a\": 1\n}")],
+            vec![Value::Null],
+            vec![Value::text("null")],
+        ];
+        let columns = [("low q", SfType::Variant)];
+        let written = files(&columns, &rows, &json, true, 1000).unwrap();
+        assert_eq!(written[0].bytes, b"\"low q\"\n{\"a\":1}\n\nnull\n");
+        assert_eq!(written[0].rows, 3);
+        for columns in [
+            vec![("A", SfType::TEXT)],
+            vec![("A", SfType::Variant), ("B", SfType::Variant)],
+        ] {
+            let e = files(&columns, &[], &json, false, 1000).unwrap_err();
+            assert_eq!(e.code, "000002");
+        }
+    }
+
+    #[test]
+    fn parquet_has_no_zoned_timestamps() {
+        let parquet = FileType::Parquet { snappy: true };
+        let columns = [("A", SfType::TimestampLtz { scale: 9 })];
+        // Without rows nothing is written, so nothing fails (recorded).
+        assert_eq!(files(&columns, &[], &parquet, true, 1).unwrap(), []);
+        let e = files(&columns, &[vec![Value::Null]], &parquet, true, 1).unwrap_err();
+        assert_eq!((e.code.as_str(), e.sqlstate.as_str()), ("100171", "22000"));
+    }
+}
