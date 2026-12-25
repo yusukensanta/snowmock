@@ -26,7 +26,7 @@ How far each Snowflake command and function is supported is tracked in `registry
 | `UPDATE`, `DELETE`, `TRUNCATE TABLE` | Results, conversions and most errors match recordings; each statement writes the whole table again | [micro-partitions](internals/micro-partitions.md) |
 | `MERGE`, `UPDATE … FROM`, `DELETE … USING` | Results, clauses, `ALL BY NAME`, several sources and most errors match recordings; a window function in a `MERGE`'s values is refused | [merge](internals/merge.md) |
 | Sequences, `AUTOINCREMENT` / `IDENTITY` columns | `CREATE`/`ALTER`/`SHOW SEQUENCE`, `seq.NEXTVAL` in queries, `INSERT` and column defaults; identity columns in `INSERT`, `MERGE` and `COPY INTO`; results and errors match recordings; values are distinct and, unlike Snowflake's, contiguous | [sequences](internals/sequences.md) |
-| `INFORMATION_SCHEMA` | `TABLES`, `COLUMNS`, `SCHEMATA`, `VIEWS`, `DATABASES`, `SEQUENCES`, `STAGES`, `FILE_FORMATS` and `FUNCTIONS` can be queried in every database; columns, types and values match recordings | [information-schema](internals/information-schema.md) |
+| `INFORMATION_SCHEMA` | `TABLES`, `COLUMNS`, `SCHEMATA`, `VIEWS`, `DATABASES`, `SEQUENCES`, `STAGES`, `FILE_FORMATS`, `FUNCTIONS`, `PROCEDURES`, `TABLE_CONSTRAINTS`, `REFERENTIAL_CONSTRAINTS` and `INFORMATION_SCHEMA_CATALOG_NAME` can be queried in every database; columns, types and values match recordings | [information-schema](internals/information-schema.md) |
 | Transactions | `BEGIN`, `COMMIT`, `ROLLBACK` and autocommit off work for one session; no isolation between sessions | [transactions](internals/transactions.md) |
 | Views, Time Travel | Not yet; Time Travel clauses and `SAMPLE` are rejected, not ignored | [micro-partitions](internals/micro-partitions.md) |
 
@@ -110,8 +110,9 @@ How far each Snowflake command and function is supported is tracked in `registry
 - Columns for features snowmock doesn't model have fixed values. A few match a recording (`SHOW SCHEMAS` `is_nested`, `DESCRIBE TABLE` `write default`); the rest are snowmock's choice. `SHOW TABLES` `bytes` is the size of snowmock's Parquet files.
 - Dropped objects are kept forever; there is no retention period.
 - Sequences hand out contiguous values (1, 2, 3, …). Snowflake promises only distinct values and skips some, so a test that relies on the exact ids can pass here and fail there. `TABLE(GETNEXTVAL(seq))` is not supported, a sequence in the condition of a `MERGE`'s `WHEN … AND` is refused, and a default reads a sequence that was replaced, where Snowflake fails ([sequences](internals/sequences.md)). `AUTOINCREMENT` / `IDENTITY` columns have the same contiguous values.
-- `INFORMATION_SCHEMA` has nine views: `TABLES`, `COLUMNS`, `SCHEMATA`, `VIEWS`, `DATABASES`, `SEQUENCES`, `STAGES`, `FILE_FORMATS` and `FUNCTIONS`. Any other view of Snowflake's fails with `SNOWMOCK-0001`, and so do the schema's table functions ([information-schema](internals/information-schema.md)).
-  - Of the schema's own views only these nine are listed, without a comment, and `COLUMNS` has no rows for the columns of views.
+- Primary, unique and foreign keys are kept and shown, and as on Snowflake not enforced. `RELY` and `COMMENT` on a constraint are syntax errors ([catalog](internals/catalog.md)).
+- `INFORMATION_SCHEMA` has thirteen views: `TABLES`, `COLUMNS`, `SCHEMATA`, `VIEWS`, `DATABASES`, `SEQUENCES`, `STAGES`, `FILE_FORMATS`, `FUNCTIONS`, `PROCEDURES`, `TABLE_CONSTRAINTS`, `REFERENTIAL_CONSTRAINTS` and `INFORMATION_SCHEMA_CATALOG_NAME`. Any other view of Snowflake's fails with `SNOWMOCK-0001`, and so do the schema's table functions ([information-schema](internals/information-schema.md)).
+  - Of the schema's own views only these are listed, without a comment, and `COLUMNS` has no rows for the columns of views.
   - `VIEW_DEFINITION` keeps a view's `COMMENT` clause and its first name, which Snowflake takes out or replaces.
   - Every object is shown whatever the role, and a result has no size limit.
 

@@ -3,8 +3,8 @@
 use snowmock_catalog::{ColumnDef, CreateMode, Identity, TableKind, sequence};
 use snowmock_core::{SfError, SfResult, SfType, Value};
 use sqlparser::ast::{
-    AlterTableOperation, ColumnOption, CommentDef, ConstraintReferenceMatchKind, CreateTable,
-    CreateTableOptions, Expr, ForeignKeyConstraint, IdentityPropertyFormatKind,
+    AlterTable, AlterTableOperation, ColumnOption, CommentDef, ConstraintReferenceMatchKind,
+    CreateTable, CreateTableOptions, Expr, ForeignKeyConstraint, IdentityPropertyFormatKind,
     IdentityPropertyKind, IdentityPropertyOrder, IndexColumn, ObjectName, ObjectType,
     ReferentialAction, RenameTableNameKind, SchemaName, SqlOption, Statement, TableConstraint,
     UnaryOperator,
@@ -406,6 +406,65 @@ fn added_column(def: &sqlparser::ast::ColumnDef) -> SfResult<ColumnDef> {
     Ok(column)
 }
 
+/// `ALTER TABLE` with one change or more.
+fn alter_table(alter: &AlterTable) -> SfResult<Compiled> {
+    let mut changes = Vec::new();
+    for op in &alter.operations {
+        changes.push(match op {
+            AlterTableOperation::AddColumn {
+                column_def,
+                if_not_exists,
+                ..
+            } => {
+                let column = added_column(column_def)?;
+                let keys = inline_constraints(column_def, &column.name)?;
+                if *if_not_exists && !keys.is_empty() {
+                    return Err(SfError::not_supported(
+                        "ALTER TABLE ... ADD COLUMN IF NOT EXISTS with a key",
+                    ));
+                }
+                changes.push(TableChange::AddColumn {
+                    column,
+                    if_not_exists: *if_not_exists,
+                });
+                changes.extend(keys.into_iter().map(TableChange::AddConstraint));
+                continue;
+            }
+            AlterTableOperation::AddConstraint {
+                constraint,
+                not_valid: false,
+            } => TableChange::AddConstraint(table_constraint(constraint)?),
+            AlterTableOperation::DropConstraint {
+                name,
+                if_exists: false,
+                ..
+            } => TableChange::DropConstraint(Some(canon(name))),
+            AlterTableOperation::DropPrimaryKey { .. } => TableChange::DropConstraint(None),
+            AlterTableOperation::DropColumn {
+                column_names,
+                if_exists,
+                ..
+            } => TableChange::DropColumns {
+                names: column_names.iter().map(canon).collect(),
+                if_exists: *if_exists,
+            },
+            AlterTableOperation::RenameTable { table_name } => {
+                let (RenameTableNameKind::To(n) | RenameTableNameKind::As(n)) = table_name;
+                TableChange::RenameTo(obj_name(n, 3)?)
+            }
+            other => {
+                return Err(SfError::not_supported(format!("ALTER TABLE ... {other}")));
+            }
+        });
+    }
+    check_rename_alone(&changes)?;
+    Ok(Compiled::AlterTable {
+        name: obj_name(&alter.name, 3)?,
+        if_exists: alter.if_exists,
+        changes,
+    })
+}
+
 /// Compiles the DDL statements snowmock supports, or returns `None` for others.
 pub(crate) fn compile(stmt: &Statement) -> Option<SfResult<Compiled>> {
     Some(match stmt {
@@ -460,63 +519,7 @@ pub(crate) fn compile(stmt: &Statement) -> Option<SfResult<Compiled>> {
                 if_exists: *if_exists,
             })
         }
-        Statement::AlterTable(alter) => (|| {
-            let mut changes = Vec::new();
-            for op in &alter.operations {
-                changes.push(match op {
-                    AlterTableOperation::AddColumn {
-                        column_def,
-                        if_not_exists,
-                        ..
-                    } => {
-                        let column = added_column(column_def)?;
-                        let keys = inline_constraints(column_def, &column.name)?;
-                        if *if_not_exists && !keys.is_empty() {
-                            return Err(SfError::not_supported(
-                                "ALTER TABLE ... ADD COLUMN IF NOT EXISTS with a key",
-                            ));
-                        }
-                        changes.push(TableChange::AddColumn {
-                            column,
-                            if_not_exists: *if_not_exists,
-                        });
-                        changes.extend(keys.into_iter().map(TableChange::AddConstraint));
-                        continue;
-                    }
-                    AlterTableOperation::AddConstraint {
-                        constraint,
-                        not_valid: false,
-                    } => TableChange::AddConstraint(table_constraint(constraint)?),
-                    AlterTableOperation::DropConstraint {
-                        name,
-                        if_exists: false,
-                        ..
-                    } => TableChange::DropConstraint(Some(canon(name))),
-                    AlterTableOperation::DropPrimaryKey { .. } => TableChange::DropConstraint(None),
-                    AlterTableOperation::DropColumn {
-                        column_names,
-                        if_exists,
-                        ..
-                    } => TableChange::DropColumns {
-                        names: column_names.iter().map(canon).collect(),
-                        if_exists: *if_exists,
-                    },
-                    AlterTableOperation::RenameTable { table_name } => {
-                        let (RenameTableNameKind::To(n) | RenameTableNameKind::As(n)) = table_name;
-                        TableChange::RenameTo(obj_name(n, 3)?)
-                    }
-                    other => {
-                        return Err(SfError::not_supported(format!("ALTER TABLE ... {other}")));
-                    }
-                });
-            }
-            check_rename_alone(&changes)?;
-            Ok(Compiled::AlterTable {
-                name: obj_name(&alter.name, 3)?,
-                if_exists: alter.if_exists,
-                changes,
-            })
-        })(),
+        Statement::AlterTable(alter) => alter_table(alter),
         _ => return None,
     })
 }

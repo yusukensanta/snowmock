@@ -731,8 +731,8 @@ pub const SHOW_KEYS: &[ShowColumn] = &[
     text("comment"),
 ];
 
-/// Columns of `SHOW IMPORTED KEYS` (recorded 2026-12-25) and `SHOW EXPORTED
-/// KEYS`.
+/// Columns of `SHOW IMPORTED KEYS` and `SHOW EXPORTED KEYS` (recorded
+/// 2026-12-25).
 pub const SHOW_FOREIGN_KEYS: &[ShowColumn] = &[
     ltz("created_on"),
     text("pk_database_name"),
@@ -1212,7 +1212,7 @@ mod tests {
     }
 
     #[test]
-    fn show_sequences_and_show_views_match_golden() {
+    fn shows_of_what_schemas_hold_match_golden() {
         assert_matches_golden(
             crate::sequence::SHOW_SEQUENCES,
             include_str!("../../../registry/schemas/show_sequences.yaml"),
@@ -1228,6 +1228,14 @@ mod tests {
         assert_matches_golden(
             SHOW_COLUMNS,
             include_str!("../../../registry/schemas/show_columns.yaml"),
+        );
+        assert_matches_golden(
+            SHOW_KEYS,
+            include_str!("../../../registry/schemas/show_primary_keys.yaml"),
+        );
+        assert_matches_golden(
+            SHOW_FOREIGN_KEYS,
+            include_str!("../../../registry/schemas/show_imported_keys.yaml"),
         );
     }
 

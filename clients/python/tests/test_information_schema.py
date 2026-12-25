@@ -68,6 +68,35 @@ def test_what_dbt_and_jdbc_ask_first(cur):
     cur.execute("drop table noted")
 
 
+def test_keys_as_bi_tools_find_joins(cur):
+    cur.execute("create or replace table keyed (a int, b int, constraint keyed_pk primary key (b, a))")
+    cur.execute(
+        "create or replace table keyed_child (x int, y int, "
+        "constraint child_fk foreign key (x, y) references keyed (b, a))"
+    )
+    cur.execute("show primary keys in table keyed")
+    names = [d.name for d in cur.description]
+    shown = [dict(zip(names, row)) for row in cur.fetchall()]
+    assert [(k["column_name"], k["key_sequence"], k["constraint_name"]) for k in shown] == [
+        ("B", 1, "KEYED_PK"),
+        ("A", 2, "KEYED_PK"),
+    ]
+    cur.execute("show imported keys in table keyed_child")
+    names = [d.name for d in cur.description]
+    shown = [dict(zip(names, row)) for row in cur.fetchall()]
+    assert [(k["pk_table_name"], k["pk_column_name"], k["fk_column_name"], k["pk_name"]) for k in shown] == [
+        ("KEYED", "B", "X", "KEYED_PK"),
+        ("KEYED", "A", "Y", "KEYED_PK"),
+    ]
+    rows = cur.execute(
+        "select constraint_name, constraint_type from information_schema.table_constraints "
+        "where table_name like 'KEYED%' order by 1"
+    ).fetchall()
+    assert rows == [("CHILD_FK", "FOREIGN KEY"), ("KEYED_PK", "PRIMARY KEY")]
+    cur.execute("drop table keyed_child")
+    cur.execute("drop table keyed")
+
+
 def test_another_database_is_read_by_its_name(cur):
     rows = cur.execute(
         "select table_name from py_info_other.information_schema.tables where table_schema = 'PUBLIC'"

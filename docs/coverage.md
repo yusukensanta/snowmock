@@ -347,7 +347,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`CREATE VIEW`](https://docs.snowflake.com/en/sql-reference/sql/create-view) | Stored only |
 | [`CREATE WAREHOUSE`](https://docs.snowflake.com/en/sql-reference/sql/create-warehouse) | Emulated |
 | [`CREATE ZEROCOPY CONNECTOR`](https://docs.snowflake.com/en/sql-reference/sql/create-zerocopy-connector) | Stored only |
-| [`CREATE \| ALTER TABLE ... CONSTRAINT`](https://docs.snowflake.com/en/sql-reference/sql/create-table-constraint) | Not supported |
+| [`CREATE \| ALTER TABLE ... CONSTRAINT`](https://docs.snowflake.com/en/sql-reference/sql/create-table-constraint) | Emulated |
 | [`DELETE`](https://docs.snowflake.com/en/sql-reference/sql/delete) | Emulated |
 | [`DESC TABLE`](https://docs.snowflake.com/en/sql-reference/sql/desc-table) | Emulated |
 | [`DESCRIBE <object>`](https://docs.snowflake.com/en/sql-reference/sql/desc) | Not supported |
@@ -717,7 +717,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`SHOW PIPES`](https://docs.snowflake.com/en/sql-reference/sql/show-pipes) | Stored only |
 | [`SHOW POSTGRES INSTANCES`](https://docs.snowflake.com/en/sql-reference/sql/show-postgres-instances) | Stored only |
 | [`SHOW PRICING PLANS`](https://docs.snowflake.com/en/sql-reference/sql/show-pricing-plans) | Not supported |
-| [`SHOW PRIMARY KEYS`](https://docs.snowflake.com/en/sql-reference/sql/show-primary-keys) | Not supported |
+| [`SHOW PRIMARY KEYS`](https://docs.snowflake.com/en/sql-reference/sql/show-primary-keys) | Emulated |
 | [`SHOW PRIVACY POLICIES`](https://docs.snowflake.com/en/sql-reference/sql/show-privacy-policies) | Stored only |
 | [`SHOW PRIVILEGES`](https://docs.snowflake.com/en/sql-reference/sql/show-privileges) | Not supported |
 | [`SHOW PROCEDURES`](https://docs.snowflake.com/en/sql-reference/sql/show-procedures) | Stored only |

@@ -1883,7 +1883,7 @@
 - { id: 'sql.create_storage_lifecycle_policy', kind: command, name: 'CREATE STORAGE LIFECYCLE POLICY', docs: 'https://docs.snowflake.com/en/sql-reference/sql/create-storage-lifecycle-policy', level: L1, crate: snowmock-catalog }
 - { id: 'sql.create_stream', kind: command, name: 'CREATE STREAM', docs: 'https://docs.snowflake.com/en/sql-reference/sql/create-stream', level: L1, crate: snowmock-catalog }
 - { id: 'sql.create_streamlit', kind: command, name: 'CREATE STREAMLIT', docs: 'https://docs.snowflake.com/en/sql-reference/sql/create-streamlit', level: L1, crate: snowmock-catalog }
-- { id: 'sql.create_table_constraint', kind: command, name: 'CREATE | ALTER TABLE ... CONSTRAINT', docs: 'https://docs.snowflake.com/en/sql-reference/sql/create-table-constraint', level: L0, crate: null }
+- { id: 'sql.create_table_constraint', kind: command, name: 'CREATE | ALTER TABLE ... CONSTRAINT', docs: 'https://docs.snowflake.com/en/sql-reference/sql/create-table-constraint', level: L2, crate: snowmock-service, internals_note: docs/internals/catalog.md }
 - { id: 'sql.create_tag', kind: command, name: 'CREATE TAG', docs: 'https://docs.snowflake.com/en/sql-reference/sql/create-tag', level: L1, crate: snowmock-catalog }
 - { id: 'sql.create_task', kind: command, name: 'CREATE TASK', docs: 'https://docs.snowflake.com/en/sql-reference/sql/create-task', level: L1, crate: snowmock-catalog }
 - { id: 'sql.create_task_graph', kind: command, name: 'CREATE TASK GRAPH', docs: 'https://docs.snowflake.com/en/sql-reference/sql/create-task-graph', level: L1, crate: snowmock-catalog }
@@ -2258,7 +2258,7 @@
 - { id: 'sql.show_pipes', kind: command, name: 'SHOW PIPES', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-pipes', level: L1, crate: snowmock-catalog }
 - { id: 'sql.show_postgres_instances', kind: command, name: 'SHOW POSTGRES INSTANCES', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-postgres-instances', level: L1, crate: snowmock-catalog }
 - { id: 'sql.show_pricing_plans', kind: command, name: 'SHOW PRICING PLANS', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-pricing-plans', level: L0, crate: null }
-- { id: 'sql.show_primary_keys', kind: command, name: 'SHOW PRIMARY KEYS', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-primary-keys', level: L0, crate: null }
+- { id: 'sql.show_primary_keys', kind: command, name: 'SHOW PRIMARY KEYS', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-primary-keys', level: L2, crate: snowmock-service, internals_note: docs/internals/catalog.md }
 - { id: 'sql.show_privacy_policies', kind: command, name: 'SHOW PRIVACY POLICIES', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-privacy-policies', level: L1, crate: snowmock-catalog }
 - { id: 'sql.show_privileges', kind: command, name: 'SHOW PRIVILEGES', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-privileges', level: L0, crate: null }
 - { id: 'sql.show_procedures', kind: command, name: 'SHOW PROCEDURES', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-procedures', level: L1, crate: snowmock-catalog }
