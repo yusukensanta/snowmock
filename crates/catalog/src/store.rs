@@ -12,7 +12,7 @@ use snowmock_core::SfResult;
 
 use snowmock_core::Timestamp;
 
-use crate::grant::{Grant, Revoke};
+use crate::grant::{Grant, NewOwner, Revoke};
 use crate::load::LoadedFile;
 use crate::model::{CreateMode, Created, Database, Schema, Table};
 use crate::object::{CatalogObject, ObjectKey};
@@ -118,6 +118,12 @@ pub trait MetadataStore: Send + Sync + std::fmt::Debug {
     /// Takes away what one statement revokes, all of it or nothing. Returns
     /// how many grants each of `revokes` changed, in their order.
     fn revoke(&self, revokes: &[Revoke]) -> SfResult<Vec<usize>>;
+    /// Gives objects a new owner and changes the grants on them, all of them or
+    /// none. Errors with 002003 if one does not exist.
+    fn transfer(&self, transfers: &[NewOwner]) -> SfResult<()>;
+    /// Makes `to` the owner of everything that `from` owns. Renaming a role
+    /// with [`Self::update_object`] does this by itself.
+    fn reassign(&self, from: &str, to: &str) -> SfResult<()>;
     /// Every grant, in the order they were made.
     fn grants(&self) -> SfResult<Vec<Grant>>;
 }

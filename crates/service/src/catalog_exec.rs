@@ -458,6 +458,7 @@ impl CatalogExec<'_> {
             } => {
                 let key = self.find_object(ty, &name, signature, "DROP")?;
                 let shown = key.name.clone();
+                self.inherit_from_role(&key)?;
                 match (self.store.drop_object(&key, self.now)?, if_exists) {
                     (true, _) => Ok(Output::status(format!("{shown} successfully dropped."))),
                     (false, true) => Ok(Output::status(format!(
@@ -598,6 +599,19 @@ impl CatalogExec<'_> {
             [only] => only.clone(),
             _ => key,
         })
+    }
+
+    /// The role that drops a role becomes the owner of what that one owned.
+    /// A stored role with a system role's name is only a copy of it: the system
+    /// role still exists, and keeps its objects.
+    fn inherit_from_role(&self, key: &ObjectKey) -> SfResult<()> {
+        if key.kind == snowmock_catalog::grant::ROLE
+            && !snowmock_governance::roles::SYSTEM_ROLES.contains(&key.name.as_str())
+            && self.store.object(key)?.is_some()
+        {
+            self.store.reassign(&key.name, &self.context.role)?;
+        }
+        Ok(())
     }
 
     fn alter_object(

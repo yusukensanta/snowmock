@@ -7,7 +7,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 use snowmock_core::{SfError, SfResult, SfType, Timestamp};
 
-use crate::grant::{self, Grant, Grantee, Revoke, Securable};
+use crate::grant::{self, Grant, Grantee, NewOwner, Revoke, Securable};
 use crate::load::LoadedFile;
 use crate::model::{
     ColumnDef, CreateMode, Created, Database, Schema, Table, already_exists, does_not_exist,
@@ -526,6 +526,54 @@ fn change_grants<T>(
     Ok(out)
 }
 
+/// Gives one object of any kind a new owner and returns the old one, or `None`
+/// if the object does not exist.
+fn set_owner(tx: &Transaction<'_>, key: &ObjectKey, owner: &str) -> SfResult<Option<String>> {
+    let live = format!("{OBJECT_KEY_MATCH} AND dropped_on IS NULL");
+    let (table, place, mut args): (&str, &str, Vec<&dyn rusqlite::ToSql>) = match key.kind.as_str()
+    {
+        grant::DATABASE => ("databases", "name = ?1", vec![&key.name]),
+        grant::SCHEMA => (
+            "schemas",
+            "database = ?1 AND name = ?2",
+            vec![&key.database, &key.name],
+        ),
+        grant::TABLE => (
+            "tables",
+            "database = ?1 AND schema = ?2 AND name = ?3",
+            vec![&key.database, &key.schema, &key.name],
+        ),
+        _ => ("objects", &live, key_params(key).to_vec()),
+    };
+    let old = tx
+        .query_row(
+            &format!("SELECT owner FROM {table} WHERE {place}"),
+            args.as_slice(),
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| sql_err(&e))?;
+    args.push(&owner);
+    tx.execute(
+        &format!("UPDATE {table} SET owner = ?{} WHERE {place}", args.len()),
+        args.as_slice(),
+    )
+    .map_err(|e| sql_err(&e))?;
+    Ok(old)
+}
+
+/// Everything `from` owns goes to `to`, dropped objects included.
+fn reassign_all(tx: &Transaction<'_>, from: &str, to: &str) -> SfResult<()> {
+    for table in ["databases", "schemas", "tables", "objects"] {
+        tx.execute(
+            &format!("UPDATE {table} SET owner = ?2 WHERE owner = ?1"),
+            [from, to],
+        )
+        .map_err(|e| sql_err(&e))?;
+    }
+    Ok(())
+}
+
 fn mark_dropped(conn: &Connection, key: &ObjectKey, at: Timestamp) -> SfResult<bool> {
     let k = key_params(key);
     let at = at.as_micros();
@@ -944,6 +992,9 @@ impl MetadataStore for SqliteStore {
         insert_object(&tx, &object)?;
         if &object.key != old {
             change_grants(&tx, |g| grant::renamed(g, old, &object.key))?;
+            if old.kind == grant::ROLE {
+                reassign_all(&tx, &old.name, &object.key.name)?;
+            }
         }
         tx.commit().map_err(|e| sql_err(&e))
     }
@@ -1104,6 +1155,29 @@ impl MetadataStore for SqliteStore {
         let changed = change_grants(&tx, |g| grant::remove_all(g, revokes))?;
         tx.commit().map_err(|e| sql_err(&e))?;
         Ok(changed)
+    }
+
+    fn transfer(&self, transfers: &[NewOwner]) -> SfResult<()> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction().map_err(|e| sql_err(&e))?;
+        let mut old_owners = Vec::with_capacity(transfers.len());
+        for t in transfers {
+            let old = set_owner(&tx, &t.key, &t.owner)?;
+            old_owners.push(old.ok_or_else(|| does_not_exist("Object", &t.key.qualified()))?);
+        }
+        change_grants(&tx, |g| {
+            for (t, old) in transfers.iter().zip(&old_owners) {
+                grant::transferred(g, t, old);
+            }
+        })?;
+        tx.commit().map_err(|e| sql_err(&e))
+    }
+
+    fn reassign(&self, from: &str, to: &str) -> SfResult<()> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction().map_err(|e| sql_err(&e))?;
+        reassign_all(&tx, from, to)?;
+        tx.commit().map_err(|e| sql_err(&e))
     }
 
     fn grants(&self) -> SfResult<Vec<Grant>> {

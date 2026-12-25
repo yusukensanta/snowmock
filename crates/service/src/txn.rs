@@ -378,6 +378,14 @@ impl MetadataStore for Recording<'_> {
         let _writes = Writes::hold()?;
         self.inner.revoke(revokes)
     }
+    fn transfer(&self, transfers: &[snowmock_catalog::NewOwner]) -> SfResult<()> {
+        let _writes = Writes::hold()?;
+        self.inner.transfer(transfers)
+    }
+    fn reassign(&self, from: &str, to: &str) -> SfResult<()> {
+        let _writes = Writes::hold()?;
+        self.inner.reassign(from, to)
+    }
     fn grants(&self) -> SfResult<Vec<snowmock_catalog::Grant>> {
         self.inner.grants()
     }

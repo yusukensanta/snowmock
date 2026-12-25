@@ -13,7 +13,7 @@ Grants also depend on almost every other object. They must go when a table, sche
 1. **Grants are stored in the catalog**, behind `MetadataStore` (`grant`, `revoke`, `grants`), next to the objects they are on. `governance` holds what needs no state: the privileges of each object type and the rules of the role hierarchy. The service connects the two.
 2. **The store keeps grants in step with objects.** `create_*`, `drop_*` and `update_*` of the store change the grants themselves. No caller can create or drop an object and forget its grants.
 3. **Both stores share one implementation.** A store keeps the grants as one ordered list and changes it with the functions of `snowmock-catalog`'s `grant.rs`. `SqliteStore` reads the list, applies the function and writes the list back when it changed, in the transaction of the change it belongs to, instead of expressing each rule a second time in SQL. A statement that makes many grants hands them over at once, so the list is written once.
-4. **Ownership is not a grant.** It stays the `owner` of the object, and `SHOW GRANTS` adds the `OWNERSHIP` row when it builds its output.
+4. **Ownership is not a grant.** It stays the `owner` of the object, and `SHOW GRANTS` adds the `OWNERSHIP` row when it builds its output. `GRANT OWNERSHIP` changes the owner and the grants on the object in one step of the store (`transfer`).
 5. **Nothing is checked yet.** A grant has no effect on what a statement may do.
 
 ## Consequences
@@ -21,4 +21,4 @@ Grants also depend on almost every other object. They must go when a table, sche
 - A new way to create or drop an object gets the right grants without knowing about them.
 - Rewriting the list is linear in the number of grants for every change that touches one. An emulator holds hundreds of grants, not millions; if that changes, the SQLite store can move to targeted statements behind the same functions' tests.
 - Privilege checks, when they come, read grants through the store and the role graph from `governance`; the split made here stays.
-- An owner is a name on the object, so dropping a role leaves the objects it owned with an owner that no longer exists. `GRANT OWNERSHIP` and the transfer on `DROP ROLE` are later work.
+- An owner is a name on the object, so the store changes it on every object when a role is renamed. When a role is dropped, the service has the store give its objects to the role that drops it (`reassign`).
