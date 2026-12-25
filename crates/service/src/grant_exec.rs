@@ -1319,7 +1319,7 @@ mod tests {
             .describe(&f.token, "grant select on t to role r", &binds)
             .unwrap();
         assert_eq!(described.columns[0].name, "status");
-        assert!(described.rows.is_empty());
+        assert_eq!(described.rows, Vec::<Vec<Value>>::new());
         assert_eq!(f.rows("show grants to role r", ON), Vec::<String>::new());
         f.run("grant select on t to role r");
         let described = f
@@ -1327,6 +1327,6 @@ mod tests {
             .describe(&f.token, "show grants to role r", &binds)
             .unwrap();
         assert_eq!(described.columns.len(), 8);
-        assert!(described.rows.is_empty());
+        assert_eq!(described.rows, Vec::<Vec<Value>>::new());
     }
 }
