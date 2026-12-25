@@ -389,7 +389,16 @@ impl CatalogExec<'_> {
         let bound = self.bound_rows(&source)?;
         drop(source);
         let (mut sql, tables) = self.prepare(&bound, "INSERT")?;
-        if let Some(text_rows) = bound.values_as_text() {
+        let semi_structured: Vec<bool> = positions
+            .iter()
+            .map(|&p| {
+                matches!(
+                    target.columns[p].ty,
+                    SfType::Variant | SfType::Object | SfType::Array
+                )
+            })
+            .collect();
+        if let Some(text_rows) = bound.values_for_columns(&semi_structured) {
             sql = text_rows;
         }
         drop(bound);

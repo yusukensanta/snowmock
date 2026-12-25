@@ -994,7 +994,7 @@
 - { id: 'fn.online_feature_table_refresh_history', kind: function, name: 'ONLINE_FEATURE_TABLE_REFRESH_HISTORY', docs: 'https://docs.snowflake.com/en/sql-reference/functions/online-feature-table-refresh-history', level: L0, crate: null }
 - { id: 'fn.parse_document_snowflake_cortex', kind: function, name: 'PARSE_DOCUMENT (SNOWFLAKE.CORTEX)', docs: 'https://docs.snowflake.com/en/sql-reference/functions/parse_document-snowflake-cortex', level: L0, crate: null }
 - { id: 'fn.parse_ip', kind: function, name: 'PARSE_IP', docs: 'https://docs.snowflake.com/en/sql-reference/functions/parse_ip', level: L0, crate: null }
-- { id: 'fn.parse_json', kind: function, name: 'PARSE_JSON', docs: 'https://docs.snowflake.com/en/sql-reference/functions/parse_json', level: L0, crate: null }
+- { id: 'fn.parse_json', kind: function, name: 'PARSE_JSON', docs: 'https://docs.snowflake.com/en/sql-reference/functions/parse_json', level: L2, crate: snowmock-exec, internals_note: docs/internals/semi-structured.md }
 - { id: 'fn.parse_url', kind: function, name: 'PARSE_URL', docs: 'https://docs.snowflake.com/en/sql-reference/functions/parse_url', level: L0, crate: null }
 - { id: 'fn.parse_xml', kind: function, name: 'PARSE_XML', docs: 'https://docs.snowflake.com/en/sql-reference/functions/parse_xml', level: L0, crate: null }
 - { id: 'fn.percent_rank', kind: function, name: 'PERCENT_RANK', docs: 'https://docs.snowflake.com/en/sql-reference/functions/percent_rank', level: L0, measured: same, crate: null }
@@ -1493,7 +1493,7 @@
 - { id: 'fn.timestamp_from_parts', kind: function, name: 'TIMESTAMP_FROM_PARTS', docs: 'https://docs.snowflake.com/en/sql-reference/functions/timestamp_from_parts', level: L0, crate: null }
 - { id: 'fn.timestampadd', kind: function, name: 'TIMESTAMPADD', docs: 'https://docs.snowflake.com/en/sql-reference/functions/timestampadd', level: L0, crate: null }
 - { id: 'fn.timestampdiff', kind: function, name: 'TIMESTAMPDIFF', docs: 'https://docs.snowflake.com/en/sql-reference/functions/timestampdiff', level: L0, crate: null }
-- { id: 'fn.to_array', kind: function, name: 'TO_ARRAY', docs: 'https://docs.snowflake.com/en/sql-reference/functions/to_array', level: L0, crate: null }
+- { id: 'fn.to_array', kind: function, name: 'TO_ARRAY', docs: 'https://docs.snowflake.com/en/sql-reference/functions/to_array', level: L2, crate: snowmock-exec, internals_note: docs/internals/semi-structured.md }
 - { id: 'fn.to_binary', kind: function, name: 'TO_BINARY', docs: 'https://docs.snowflake.com/en/sql-reference/functions/to_binary', level: L0, crate: null }
 - { id: 'fn.to_boolean', kind: function, name: 'TO_BOOLEAN', docs: 'https://docs.snowflake.com/en/sql-reference/functions/to_boolean', level: L0, crate: null }
 - { id: 'fn.to_char', kind: function, name: 'TO_CHAR , TO_VARCHAR', docs: 'https://docs.snowflake.com/en/sql-reference/functions/to_char', level: L0, measured: differs, crate: null }
@@ -1505,13 +1505,13 @@
 - { id: 'fn.to_geography', kind: function, name: 'TO_GEOGRAPHY', docs: 'https://docs.snowflake.com/en/sql-reference/functions/to_geography', level: L0, crate: null }
 - { id: 'fn.to_geometry', kind: function, name: 'TO_GEOMETRY', docs: 'https://docs.snowflake.com/en/sql-reference/functions/to_geometry', level: L0, crate: null }
 - { id: 'fn.to_ipaddress', kind: function, name: 'TO_IPADDRESS', docs: 'https://docs.snowflake.com/en/sql-reference/functions/to_ipaddress', level: L0, crate: null }
-- { id: 'fn.to_json', kind: function, name: 'TO_JSON', docs: 'https://docs.snowflake.com/en/sql-reference/functions/to_json', level: L0, crate: null }
-- { id: 'fn.to_object', kind: function, name: 'TO_OBJECT', docs: 'https://docs.snowflake.com/en/sql-reference/functions/to_object', level: L0, crate: null }
+- { id: 'fn.to_json', kind: function, name: 'TO_JSON', docs: 'https://docs.snowflake.com/en/sql-reference/functions/to_json', level: L2, crate: snowmock-exec, internals_note: docs/internals/semi-structured.md }
+- { id: 'fn.to_object', kind: function, name: 'TO_OBJECT', docs: 'https://docs.snowflake.com/en/sql-reference/functions/to_object', level: L2, crate: snowmock-exec, internals_note: docs/internals/semi-structured.md }
 - { id: 'fn.to_query', kind: function, name: 'TO_QUERY', docs: 'https://docs.snowflake.com/en/sql-reference/functions/to_query', level: L0, crate: null }
 - { id: 'fn.to_time', kind: function, name: 'TO_TIME , TIME', docs: 'https://docs.snowflake.com/en/sql-reference/functions/to_time', level: L0, crate: null }
 - { id: 'fn.to_timestamp', kind: function, name: 'TO_TIMESTAMP / TO_TIMESTAMP_', docs: 'https://docs.snowflake.com/en/sql-reference/functions/to_timestamp', level: L0, measured: partial, crate: null }
 - { id: 'fn.to_uuid', kind: function, name: 'TO_UUID', docs: 'https://docs.snowflake.com/en/sql-reference/functions/to_uuid', level: L0, crate: null }
-- { id: 'fn.to_variant', kind: function, name: 'TO_VARIANT', docs: 'https://docs.snowflake.com/en/sql-reference/functions/to_variant', level: L0, crate: null }
+- { id: 'fn.to_variant', kind: function, name: 'TO_VARIANT', docs: 'https://docs.snowflake.com/en/sql-reference/functions/to_variant', level: L2, crate: snowmock-exec, internals_note: docs/internals/semi-structured.md }
 - { id: 'fn.to_xml', kind: function, name: 'TO_XML', docs: 'https://docs.snowflake.com/en/sql-reference/functions/to_xml', level: L0, crate: null }
 - { id: 'fn.transform', kind: function, name: 'TRANSFORM', docs: 'https://docs.snowflake.com/en/sql-reference/functions/transform', level: L0, crate: null }
 - { id: 'fn.translate', kind: function, name: 'TRANSLATE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/translate', level: L0, measured: same, crate: null }
