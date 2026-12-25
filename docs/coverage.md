@@ -347,7 +347,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`CREATE VIEW`](https://docs.snowflake.com/en/sql-reference/sql/create-view) | Stored only |
 | [`CREATE WAREHOUSE`](https://docs.snowflake.com/en/sql-reference/sql/create-warehouse) | Emulated |
 | [`CREATE ZEROCOPY CONNECTOR`](https://docs.snowflake.com/en/sql-reference/sql/create-zerocopy-connector) | Stored only |
-| [`CREATE \| ALTER TABLE ... CONSTRAINT`](https://docs.snowflake.com/en/sql-reference/sql/create-table-constraint) | Not supported |
+| [`CREATE \| ALTER TABLE ... CONSTRAINT`](https://docs.snowflake.com/en/sql-reference/sql/create-table-constraint) | Emulated |
 | [`DELETE`](https://docs.snowflake.com/en/sql-reference/sql/delete) | Emulated |
 | [`DESC TABLE`](https://docs.snowflake.com/en/sql-reference/sql/desc-table) | Emulated |
 | [`DESCRIBE <object>`](https://docs.snowflake.com/en/sql-reference/sql/desc) | Not supported |
@@ -621,7 +621,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`SHOW CHANNELS`](https://docs.snowflake.com/en/sql-reference/sql/show-channels) | Not supported |
 | [`SHOW CLASSES`](https://docs.snowflake.com/en/sql-reference/sql/show-classes) | Not supported |
 | [`SHOW CODE BUNDLES`](https://docs.snowflake.com/en/sql-reference/sql/show-code-bundles) | Stored only |
-| [`SHOW COLUMNS`](https://docs.snowflake.com/en/sql-reference/sql/show-columns) | Not supported |
+| [`SHOW COLUMNS`](https://docs.snowflake.com/en/sql-reference/sql/show-columns) | Emulated |
 | [`SHOW COMMITTED TASKS`](https://docs.snowflake.com/en/sql-reference/sql/show-committed-tasks) | Not supported |
 | [`SHOW COMPUTE POOL INSTANCE FAMILIES`](https://docs.snowflake.com/en/sql-reference/sql/show-compute-pool-instance-families) | Not supported |
 | [`SHOW COMPUTE POOLS`](https://docs.snowflake.com/en/sql-reference/sql/show-compute-pools) | Stored only |
@@ -696,7 +696,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`SHOW NOTEBOOK PROJECTS`](https://docs.snowflake.com/en/sql-reference/sql/show-notebook-projects) | Stored only |
 | [`SHOW NOTEBOOKS`](https://docs.snowflake.com/en/sql-reference/sql/show-notebooks) | Stored only |
 | [`SHOW NOTIFICATION INTEGRATIONS`](https://docs.snowflake.com/en/sql-reference/sql/show-notification-integrations) | Stored only |
-| [`SHOW OBJECTS`](https://docs.snowflake.com/en/sql-reference/sql/show-objects) | Not supported |
+| [`SHOW OBJECTS`](https://docs.snowflake.com/en/sql-reference/sql/show-objects) | Emulated |
 | [`SHOW OBJECTS OWNED BY APPLICATION`](https://docs.snowflake.com/en/sql-reference/sql/show-objects-owned-by-application) | Not supported |
 | [`SHOW OFFERS`](https://docs.snowflake.com/en/sql-reference/sql/show-offers) | Not supported |
 | [`SHOW ONLINE FEATURE TABLES`](https://docs.snowflake.com/en/sql-reference/sql/show-online-feature-tables) | Stored only |
@@ -717,7 +717,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`SHOW PIPES`](https://docs.snowflake.com/en/sql-reference/sql/show-pipes) | Stored only |
 | [`SHOW POSTGRES INSTANCES`](https://docs.snowflake.com/en/sql-reference/sql/show-postgres-instances) | Stored only |
 | [`SHOW PRICING PLANS`](https://docs.snowflake.com/en/sql-reference/sql/show-pricing-plans) | Not supported |
-| [`SHOW PRIMARY KEYS`](https://docs.snowflake.com/en/sql-reference/sql/show-primary-keys) | Not supported |
+| [`SHOW PRIMARY KEYS`](https://docs.snowflake.com/en/sql-reference/sql/show-primary-keys) | Emulated |
 | [`SHOW PRIVACY POLICIES`](https://docs.snowflake.com/en/sql-reference/sql/show-privacy-policies) | Stored only |
 | [`SHOW PRIVILEGES`](https://docs.snowflake.com/en/sql-reference/sql/show-privileges) | Not supported |
 | [`SHOW PROCEDURES`](https://docs.snowflake.com/en/sql-reference/sql/show-procedures) | Stored only |
@@ -2093,8 +2093,8 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`TO_ARRAY`](https://docs.snowflake.com/en/sql-reference/functions/to_array) | Emulated |
 | [`TO_BINARY`](https://docs.snowflake.com/en/sql-reference/functions/to_binary) | Not supported |
 | [`TO_BOOLEAN`](https://docs.snowflake.com/en/sql-reference/functions/to_boolean) | Not supported |
-| [`TO_CHAR , TO_VARCHAR`](https://docs.snowflake.com/en/sql-reference/functions/to_char) | Wrong results |
-| [`TO_DATE , DATE`](https://docs.snowflake.com/en/sql-reference/functions/to_date) | Partly works |
+| [`TO_CHAR , TO_VARCHAR`](https://docs.snowflake.com/en/sql-reference/functions/to_char) | Emulated |
+| [`TO_DATE , DATE`](https://docs.snowflake.com/en/sql-reference/functions/to_date) | Emulated |
 | [`TO_DECFLOAT`](https://docs.snowflake.com/en/sql-reference/functions/to_decfloat) | Not supported |
 | [`TO_DECIMAL , TO_NUMBER , TO_NUMERIC`](https://docs.snowflake.com/en/sql-reference/functions/to_decimal) | Not supported |
 | [`TO_DOUBLE`](https://docs.snowflake.com/en/sql-reference/functions/to_double) | Not supported |
@@ -2105,8 +2105,8 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`TO_JSON`](https://docs.snowflake.com/en/sql-reference/functions/to_json) | Emulated |
 | [`TO_OBJECT`](https://docs.snowflake.com/en/sql-reference/functions/to_object) | Emulated |
 | [`TO_QUERY`](https://docs.snowflake.com/en/sql-reference/functions/to_query) | Not supported |
-| [`TO_TIME , TIME`](https://docs.snowflake.com/en/sql-reference/functions/to_time) | Not supported |
-| [`TO_TIMESTAMP / TO_TIMESTAMP_`](https://docs.snowflake.com/en/sql-reference/functions/to_timestamp) | Partly works |
+| [`TO_TIME , TIME`](https://docs.snowflake.com/en/sql-reference/functions/to_time) | Emulated |
+| [`TO_TIMESTAMP / TO_TIMESTAMP_`](https://docs.snowflake.com/en/sql-reference/functions/to_timestamp) | Emulated |
 | [`TO_UUID`](https://docs.snowflake.com/en/sql-reference/functions/to_uuid) | Not supported |
 | [`TO_VARIANT`](https://docs.snowflake.com/en/sql-reference/functions/to_variant) | Emulated |
 | [`TO_XML`](https://docs.snowflake.com/en/sql-reference/functions/to_xml) | Not supported |
@@ -2129,7 +2129,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`TRY_PARSE_JSON`](https://docs.snowflake.com/en/sql-reference/functions/try_parse_json) | Emulated |
 | [`TRY_TO_BINARY`](https://docs.snowflake.com/en/sql-reference/functions/try_to_binary) | Not supported |
 | [`TRY_TO_BOOLEAN`](https://docs.snowflake.com/en/sql-reference/functions/try_to_boolean) | Not supported |
-| [`TRY_TO_DATE`](https://docs.snowflake.com/en/sql-reference/functions/try_to_date) | Not supported |
+| [`TRY_TO_DATE`](https://docs.snowflake.com/en/sql-reference/functions/try_to_date) | Emulated |
 | [`TRY_TO_DECFLOAT`](https://docs.snowflake.com/en/sql-reference/functions/try_to_decfloat) | Not supported |
 | [`TRY_TO_DECIMAL, TRY_TO_NUMBER, TRY_TO_NUMERIC`](https://docs.snowflake.com/en/sql-reference/functions/try_to_decimal) | Not supported |
 | [`TRY_TO_DOUBLE`](https://docs.snowflake.com/en/sql-reference/functions/try_to_double) | Not supported |
@@ -2137,8 +2137,8 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`TRY_TO_GEOGRAPHY`](https://docs.snowflake.com/en/sql-reference/functions/try_to_geography) | Not supported |
 | [`TRY_TO_GEOMETRY`](https://docs.snowflake.com/en/sql-reference/functions/try_to_geometry) | Not supported |
 | [`TRY_TO_IPADDRESS`](https://docs.snowflake.com/en/sql-reference/functions/try_to_ipaddress) | Not supported |
-| [`TRY_TO_TIME`](https://docs.snowflake.com/en/sql-reference/functions/try_to_time) | Not supported |
-| [`TRY_TO_TIMESTAMP / TRY_TO_TIMESTAMP_`](https://docs.snowflake.com/en/sql-reference/functions/try_to_timestamp) | Not supported |
+| [`TRY_TO_TIME`](https://docs.snowflake.com/en/sql-reference/functions/try_to_time) | Emulated |
+| [`TRY_TO_TIMESTAMP / TRY_TO_TIMESTAMP_`](https://docs.snowflake.com/en/sql-reference/functions/try_to_timestamp) | Emulated |
 | [`TRY_TO_UUID`](https://docs.snowflake.com/en/sql-reference/functions/try_to_uuid) | Not supported |
 | [`TYPEOF`](https://docs.snowflake.com/en/sql-reference/functions/typeof) | Emulated |
 | [`UNICODE`](https://docs.snowflake.com/en/sql-reference/functions/unicode) | Not supported |

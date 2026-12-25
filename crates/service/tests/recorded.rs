@@ -235,6 +235,7 @@ recorded! {
     delete_using
     dml_errors
     identity
+    insert_by_name
     insert_overwrite_and_truncate
     merge_by_name
     merge_clauses

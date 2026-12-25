@@ -11,14 +11,19 @@
 #[allow(clippy::unwrap_used)]
 mod as_text_tests;
 mod catalog_exec;
+mod constraints;
 mod data_exec;
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod detect_tests;
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod format_tests;
 mod gate;
 mod grant_exec;
 mod info_schema;
 mod sequences;
+mod show_exec;
 mod stage_exec;
 mod txn;
 mod variables;
@@ -286,6 +291,10 @@ impl StatementKind {
             Compiled::ShowDatabases(_)
             | Compiled::ShowSchemas { .. }
             | Compiled::ShowTables { .. }
+            | Compiled::ShowRelations { .. }
+            | Compiled::ShowColumns { .. }
+            | Compiled::ShowKeys { .. }
+            | Compiled::ShowTerse(_)
             | Compiled::ShowParameters { .. }
             | Compiled::ShowVariables(_)
             | Compiled::ShowGrants(_)
@@ -1099,6 +1108,10 @@ mod tests {
         assert_eq!(kind("select 1"), StatementKind::Select);
         assert_eq!(
             kind("alter table t add column a int"),
+            StatementKind::AlterTableAddColumn
+        );
+        assert_eq!(
+            kind("alter table t add column a int unique"),
             StatementKind::AlterTableAddColumn
         );
         assert_eq!(

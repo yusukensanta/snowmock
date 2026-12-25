@@ -321,3 +321,62 @@ pub(super) const FUNCTIONS: &[ViewColumn] = &[
     flag("IS_AGGREGATE"),
     text("ARTIFACT_REPOSITORY"),
 ];
+
+pub(super) const TABLE_CONSTRAINTS: &[ViewColumn] = &[
+    name("CONSTRAINT_CATALOG"),
+    name("CONSTRAINT_SCHEMA"),
+    name("CONSTRAINT_NAME"),
+    name("TABLE_CATALOG"),
+    name("TABLE_SCHEMA"),
+    name("TABLE_NAME"),
+    name("CONSTRAINT_TYPE"),
+    flag("IS_DEFERRABLE"),
+    flag("INITIALLY_DEFERRED"),
+    flag("ENFORCED"),
+    text("COMMENT"),
+    ltz("CREATED"),
+    ltz("LAST_ALTERED"),
+    flag("RELY"),
+];
+
+pub(super) const REFERENTIAL_CONSTRAINTS: &[ViewColumn] = &[
+    name("CONSTRAINT_CATALOG"),
+    name("CONSTRAINT_SCHEMA"),
+    name("CONSTRAINT_NAME"),
+    name("UNIQUE_CONSTRAINT_CATALOG"),
+    name("UNIQUE_CONSTRAINT_SCHEMA"),
+    name("UNIQUE_CONSTRAINT_NAME"),
+    name("MATCH_OPTION"),
+    name("UPDATE_RULE"),
+    name("DELETE_RULE"),
+    text("COMMENT"),
+    ltz("CREATED"),
+    ltz("LAST_ALTERED"),
+];
+
+pub(super) const PROCEDURES: &[ViewColumn] = &[
+    name("PROCEDURE_CATALOG"),
+    name("PROCEDURE_SCHEMA"),
+    name("PROCEDURE_NAME"),
+    name("PROCEDURE_OWNER"),
+    name("ARGUMENT_SIGNATURE"),
+    name("DATA_TYPE"),
+    number("CHARACTER_MAXIMUM_LENGTH"),
+    number("CHARACTER_OCTET_LENGTH"),
+    number("NUMERIC_PRECISION"),
+    radix("NUMERIC_PRECISION_RADIX"),
+    number("NUMERIC_SCALE"),
+    name("PROCEDURE_LANGUAGE"),
+    text("PROCEDURE_DEFINITION"),
+    ltz("CREATED"),
+    ltz("LAST_ALTERED"),
+    text("COMMENT"),
+    text("EXTERNAL_ACCESS_INTEGRATIONS"),
+    text("SECRETS"),
+    text("RUNTIME_VERSION"),
+    text("PACKAGES"),
+    text("INSTALLED_PACKAGES"),
+    text("ARTIFACT_REPOSITORY"),
+];
+
+pub(super) const INFORMATION_SCHEMA_CATALOG_NAME: &[ViewColumn] = &[name("CATALOG_NAME")];
