@@ -57,8 +57,9 @@ static HANDING_OUT: Mutex<()> = Mutex::new(());
 /// Keeps every sequence from handing out values until the guard is dropped.
 /// For a change that reads a sequence or a table and writes it back (`ALTER
 /// SEQUENCE`, `ALTER TABLE`): values taken in between would be handed out
-/// again. `ALTER` of any other object and a change of owner hold it too, so that
-/// neither undoes the other. It can't be taken twice in one thread.
+/// again. `CREATE TABLE`, `CREATE`, `ALTER` and `DROP` of any other object and a
+/// change of owner hold it too, so that none undoes another. It can't be taken
+/// twice in one thread.
 pub fn hold() -> MutexGuard<'static, ()> {
     HANDING_OUT.lock().unwrap_or_else(PoisonError::into_inner)
 }
