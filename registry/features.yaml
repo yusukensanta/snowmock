@@ -2105,7 +2105,7 @@
 - { id: 'sql.execute_task_graph', kind: command, name: 'EXECUTE TASK GRAPH', docs: 'https://docs.snowflake.com/en/sql-reference/sql/execute-task-graph', level: L0, crate: null }
 - { id: 'sql.experiment', kind: command, name: 'EXPERIMENT (CREATE / EXECUTE / SHOW / DROP)', docs: 'https://docs.snowflake.com/en/sql-reference/sql/experiment', level: L0, crate: null }
 - { id: 'sql.explain', kind: command, name: 'EXPLAIN', docs: 'https://docs.snowflake.com/en/sql-reference/sql/explain', level: L0, crate: null }
-- { id: 'sql.get', kind: command, name: 'GET', docs: 'https://docs.snowflake.com/en/sql-reference/sql/get', level: L0, crate: null }
+- { id: 'sql.get', kind: command, name: 'GET', docs: 'https://docs.snowflake.com/en/sql-reference/sql/get', level: L2, crate: snowmock-service, internals_note: docs/internals/stages.md }
 - { id: 'sql.grant_application_role', kind: command, name: 'GRANT APPLICATION ROLE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/grant-application-role', level: L0, crate: null }
 - { id: 'sql.grant_artifact', kind: command, name: 'GRANT and REVOKE privileges on an artifact', docs: 'https://docs.snowflake.com/en/sql-reference/sql/grant-artifact', level: L0, crate: null }
 - { id: 'sql.grant_caller', kind: command, name: 'GRANT CALLER', docs: 'https://docs.snowflake.com/en/sql-reference/sql/grant-caller', level: L0, crate: null }
@@ -2125,7 +2125,7 @@
 - { id: 'sql.list', kind: command, name: 'LIST', docs: 'https://docs.snowflake.com/en/sql-reference/sql/list', level: L2, crate: snowmock-service, internals_note: docs/internals/stages.md }
 - { id: 'sql.merge', kind: command, name: 'MERGE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/merge', level: L0, crate: null }
 - { id: 'sql.put', kind: command, name: 'PUT', docs: 'https://docs.snowflake.com/en/sql-reference/sql/put', level: L2, crate: snowmock-service, internals_note: docs/internals/stages.md }
-- { id: 'sql.remove', kind: command, name: 'REMOVE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/remove', level: L0, crate: null }
+- { id: 'sql.remove', kind: command, name: 'REMOVE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/remove', level: L2, crate: snowmock-service, internals_note: docs/internals/stages.md }
 - { id: 'sql.revoke_application_role', kind: command, name: 'REVOKE APPLICATION ROLE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/revoke-application-role', level: L0, crate: null }
 - { id: 'sql.revoke_caller', kind: command, name: 'REVOKE CALLER', docs: 'https://docs.snowflake.com/en/sql-reference/sql/revoke-caller', level: L0, crate: null }
 - { id: 'sql.revoke_database_role', kind: command, name: 'REVOKE DATABASE ROLE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/revoke-database-role', level: L0, crate: null }

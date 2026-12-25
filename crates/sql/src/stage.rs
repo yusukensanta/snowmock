@@ -1,4 +1,5 @@
-//! Statements about staged files: `PUT`, `LIST` and `COPY INTO <table>`.
+//! Statements about staged files: `PUT`, `GET`, `LIST`, `REMOVE` and
+//! `COPY INTO <table>`.
 //!
 //! sqlparser doesn't know `PUT`, and a stage location (`@db.schema.stage/path`,
 //! `@~`, `@%table`) and a `file://` path are not SQL tokens, so these statements
@@ -10,7 +11,9 @@
 //!
 //! ```text
 //! PUT file://<path> <location> [ <KEY> = <value> ... ]
+//! GET <location> file://<path> [ <KEY> = <value> ... ]
 //! { LIST | LS } <location> [ PATTERN = '<regex>' ]
+//! { REMOVE | RM } <location> [ PATTERN = '<regex>' ]
 //! COPY INTO <table> [ ( <column>, ... ) ] FROM <location> [ <KEY> = <value> ... ]
 //! ```
 
@@ -71,6 +74,27 @@ pub struct Put {
 /// `LIST <location> [PATTERN = '<regex>']`
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct List {
+    /// Which files.
+    pub location: StageLocation,
+    /// `PATTERN`.
+    pub options: Options,
+}
+
+/// `GET <location> file://<path> [options]`
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Get {
+    /// Which files.
+    pub location: StageLocation,
+    /// The local directory, as written, `file://` included. Only the driver
+    /// reads it.
+    pub target: String,
+    /// `PARALLEL`, `PATTERN`.
+    pub options: Options,
+}
+
+/// `REMOVE <location> [PATTERN = '<regex>']`
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Remove {
     /// Which files.
     pub location: StageLocation,
     /// `PATTERN`.
@@ -550,9 +574,10 @@ pub fn object_name(text: &str) -> SfResult<ObjName> {
     Ok(name)
 }
 
-fn put(s: &mut Scanner<'_>) -> SfResult<Compiled> {
+/// A local path at the cursor: `file://...` up to whitespace, or in quotes.
+fn file_url(s: &mut Scanner<'_>, statement: &str) -> SfResult<String> {
     s.skip();
-    let source = if s.peek_char() == Some('\'') {
+    let url = if s.peek_char() == Some('\'') {
         // Kept as written: a Windows path has backslashes that are not escapes.
         s.bump();
         let rest = s.rest();
@@ -564,9 +589,17 @@ fn put(s: &mut Scanner<'_>) -> SfResult<Compiled> {
     } else {
         s.take_while(|c| !c.is_whitespace()).to_string()
     };
-    if !source.starts_with("file://") {
-        return Err(syntax("expected a local file as 'file://<path>' after PUT"));
+    if url.starts_with("file://") {
+        Ok(url)
+    } else {
+        Err(syntax(format!(
+            "expected a local path as 'file://<path>' in {statement}"
+        )))
     }
+}
+
+fn put(s: &mut Scanner<'_>) -> SfResult<Compiled> {
+    let source = file_url(s, "PUT")?;
     let location = s.location()?;
     let options = s.options()?;
     s.end()?;
@@ -575,6 +608,25 @@ fn put(s: &mut Scanner<'_>) -> SfResult<Compiled> {
         location,
         options,
     }))
+}
+
+fn get(s: &mut Scanner<'_>) -> SfResult<Compiled> {
+    let location = s.location()?;
+    let target = file_url(s, "GET")?;
+    let options = s.options()?;
+    s.end()?;
+    Ok(Compiled::Get(Get {
+        location,
+        target,
+        options,
+    }))
+}
+
+fn remove(s: &mut Scanner<'_>) -> SfResult<Compiled> {
+    let location = s.location()?;
+    let options = s.options()?;
+    s.end()?;
+    Ok(Compiled::Remove(Remove { location, options }))
 }
 
 fn list(s: &mut Scanner<'_>) -> SfResult<Compiled> {
@@ -638,7 +690,9 @@ pub(crate) fn compile(sql: &str) -> Option<SfResult<Compiled>> {
     };
     match verb.as_str() {
         "PUT" => Some(put(&mut s)),
+        "GET" => Some(get(&mut s)),
         "LIST" | "LS" => Some(list(&mut s)),
+        "REMOVE" | "RM" => Some(remove(&mut s)),
         "COPY" if s.eat_word("INTO") => Some(copy_into(&mut s)),
         _ => None,
     }
@@ -747,6 +801,52 @@ mod tests {
     }
 
     #[test]
+    fn get_and_remove() {
+        assert_eq!(
+            compiled("GET @s/dir/ file:///tmp/out PARALLEL = 2 PATTERN = '.*[.]gz'"),
+            Compiled::Get(Get {
+                location: named(&["S"], "dir/"),
+                target: "file:///tmp/out".into(),
+                options: vec![
+                    ("PARALLEL".into(), word("2")),
+                    ("PATTERN".into(), text(".*[.]gz")),
+                ],
+            })
+        );
+        assert_eq!(
+            compiled("get '@~/my dir/a.csv' 'file://C:\\temp\\my out';"),
+            Compiled::Get(Get {
+                location: StageLocation {
+                    stage: StageRef::User,
+                    path: "my dir/a.csv".into()
+                },
+                target: "file://C:\\temp\\my out".into(),
+                options: Vec::new(),
+            })
+        );
+        assert_eq!(error("GET @s /tmp/out").code, "001003");
+        assert_eq!(error("GET file:///tmp/out @s").code, "001003");
+        assert_eq!(
+            compiled("REMOVE @s/dir PATTERN = '.*[.]gz'"),
+            Compiled::Remove(Remove {
+                location: named(&["S"], "dir"),
+                options: vec![("PATTERN".into(), text(".*[.]gz"))],
+            })
+        );
+        assert_eq!(
+            compiled("rm @%t"),
+            Compiled::Remove(Remove {
+                location: StageLocation {
+                    stage: StageRef::Table(name(&["T"])),
+                    path: String::new()
+                },
+                options: Vec::new(),
+            })
+        );
+        assert_eq!(error("REMOVE s").code, "001003");
+    }
+
+    #[test]
     fn list_takes_a_pattern() {
         assert_eq!(
             compiled("LIST @s/in PATTERN = '.*[.]csv'"),
@@ -845,8 +945,8 @@ mod tests {
         for sql in [
             "SELECT 1",
             "COPY GRANTS",
-            "REMOVE @s",
-            "GET @s file:///tmp",
+            "REMOVE_ME(1)",
+            "GET_DDL('table', 't')",
             "",
         ] {
             assert!(compile(sql).is_none(), "{sql}");

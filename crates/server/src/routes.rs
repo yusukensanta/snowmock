@@ -17,7 +17,7 @@ use snowmock_core::SfError;
 use snowmock_protocol::Envelope;
 use snowmock_protocol::login::{LoginQuery, LoginRequest, LoginResponseData};
 use snowmock_protocol::query::{QueryQuery, QueryRequest};
-use snowmock_service::{Credentials, RequestedContext, Service};
+use snowmock_service::{Credentials, RequestedContext, Service, Transfer};
 
 use crate::wire;
 
@@ -169,15 +169,23 @@ pub(crate) async fn query(
                 describe_only,
                 "query ok"
             );
-            match &out.upload {
-                // A PUT: the driver uploads to this server, at the address it
-                // reached it by.
-                Some(upload) => match base_url(&headers) {
-                    Ok(base) => Json(Envelope::ok(wire::upload_response(&out, upload, &base)))
-                        .into_response(),
-                    Err(e) => error_response(&e, Some(out.query_id)),
-                },
-                None => Json(Envelope::ok(wire::query_response(&out))).into_response(),
+            // A PUT or a GET: the driver transfers to or from this server,
+            // at the address it reached it by.
+            let Some(transfer) = &out.transfer else {
+                return Json(Envelope::ok(wire::query_response(&out))).into_response();
+            };
+            let base = match base_url(&headers) {
+                Ok(base) => base,
+                Err(e) => return error_response(&e, Some(out.query_id)),
+            };
+            match transfer {
+                Transfer::Upload(upload) => {
+                    Json(Envelope::ok(wire::upload_response(&out, upload, &base))).into_response()
+                }
+                Transfer::Download(download) => {
+                    Json(Envelope::ok(wire::download_response(&out, download, &base)))
+                        .into_response()
+                }
             }
         }
         Err(e) => {

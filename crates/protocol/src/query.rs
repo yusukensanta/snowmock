@@ -142,6 +142,10 @@ pub mod statement_type {
     pub const PUT: u32 = 0x7102;
     /// `LIST`.
     pub const LIST: u32 = 0x7103;
+    /// `GET`.
+    pub const GET: u32 = 0x7101;
+    /// `REMOVE`.
+    pub const REMOVE: u32 = 0x7104;
 }
 
 /// `data` of a successful query response in the JSON result format.
@@ -218,8 +222,8 @@ impl QueryResponseData {
     }
 }
 
-/// Where and how a driver uploads the files of a `PUT`: the `stageInfo` of
-/// the answer. snowmock names itself as a Google Cloud Storage endpoint,
+/// Where and how a driver uploads the files of a `PUT`, or downloads those
+/// of a `GET`: the `stageInfo` of the answer. snowmock names itself as a Google Cloud Storage endpoint,
 /// because that protocol is one plain HTTP request per file, and every field
 /// here is one that drivers read for it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -261,6 +265,39 @@ pub struct UploadResponseData {
     /// Where the files go.
     pub stage_info: StageInfo,
     /// Id of the `PUT`.
+    pub query_id: String,
+    /// See [`statement_type`].
+    pub statement_type_id: u32,
+    /// Session parameters, as in every answer.
+    pub parameters: Vec<NameValue>,
+    /// Current database after the statement.
+    pub final_database_name: Option<String>,
+    /// Current schema after the statement.
+    pub final_schema_name: Option<String>,
+    /// Current warehouse after the statement.
+    pub final_warehouse_name: Option<String>,
+    /// Current role after the statement.
+    pub final_role_name: Option<String>,
+}
+
+/// `data` of the answer to a `GET` that found files: no rows, but what the
+/// driver is to do. It downloads the files and makes the statement's result
+/// itself.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DownloadResponseData {
+    /// Always `DOWNLOAD`.
+    pub command: String,
+    /// The staged files to download, as paths below the stage's location.
+    #[serde(rename = "src_locations")]
+    pub src_locations: Vec<String>,
+    /// The local directory the files go to.
+    pub local_location: String,
+    /// How many files the driver may download at once.
+    pub parallel: u32,
+    /// Where the files are.
+    pub stage_info: StageInfo,
+    /// Id of the `GET`.
     pub query_id: String,
     /// See [`statement_type`].
     pub statement_type_id: u32,

@@ -1,10 +1,12 @@
-//! Staged files: `PUT`, `LIST` and `COPY INTO <table>` (see `docs/internals/stages.md`).
+//! Staged files: `PUT`, `GET`, `LIST`, `REMOVE` and `COPY INTO <table>` (see
+//! `docs/internals/stages.md`).
 //!
 //! The service resolves a stage location against the session and the catalog
 //! (cloud services), keeps the files in the stage store (storage), and for a
 //! `COPY` has the engine read them and write the table's new partitions
-//! (compute). A `PUT` moves no bytes here: its answer tells the driver where
-//! to upload, and the upload arrives over HTTP through [`Service::stage_put`].
+//! (compute). A `PUT` and a `GET` move no bytes here: the answer tells the
+//! driver where to upload to or download from, and the transfer goes over
+//! HTTP through [`Service::stage_put`] and [`Service::stage_read`].
 
 use std::collections::BTreeMap;
 use std::fmt::Write;
@@ -14,8 +16,8 @@ use snowmock_catalog::{CatalogObject, LoadedFile, Table};
 use snowmock_core::{SfError, SfResult, SfType, Timestamp, Value, civil};
 use snowmock_exec::load::{self, Compression, CsvFormat};
 use snowmock_sql::stage::{
-    CopyInto, List, OptionValue, Options, Put, StageLocation, StageRef, format_options, list_items,
-    object_name,
+    CopyInto, Get, List, OptionValue, Options, Put, Remove, StageLocation, StageRef,
+    format_options, list_items, object_name,
 };
 use snowmock_sql::{Compiled, ObjName};
 use snowmock_storage::stage::{StageStore, StagedFile};
@@ -39,6 +41,29 @@ pub struct Upload {
     pub source_compression: String,
     /// `OVERWRITE`: whether a file that is already staged is replaced.
     pub overwrite: bool,
+}
+
+/// What a `GET` answers: which staged files the driver downloads, and where to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Download {
+    /// The files, as paths below `location`.
+    pub files: Vec<String>,
+    /// The key of the stage in the stage store: the file `path` is the staged
+    /// file `<location>/<path>`.
+    pub location: String,
+    /// The local directory, as written after `file://`.
+    pub target: String,
+    /// `PARALLEL`: how many threads the driver may use.
+    pub parallel: u32,
+}
+
+/// What a statement asks the driver to do instead of returning rows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Transfer {
+    /// A `PUT`.
+    Upload(Upload),
+    /// A `GET`.
+    Download(Download),
 }
 
 /// The values of `SOURCE_COMPRESSION`.
@@ -163,6 +188,15 @@ fn invalid(key: &str, found: &str) -> SfError {
         "22023",
         format!("SQL compilation error:\ninvalid value [{found}] for parameter '{key}'"),
     )
+}
+
+/// `PARALLEL`: 1 to 99.
+fn parallel(key: &str, value: &OptionValue) -> SfResult<u32> {
+    let n = word(key, value)?;
+    n.parse()
+        .ok()
+        .filter(|n| (1..=99).contains(n))
+        .ok_or_else(|| invalid(key, &n))
 }
 
 fn boolean(key: &str, value: &OptionValue) -> SfResult<bool> {
@@ -522,14 +556,7 @@ impl CatalogExec<'_> {
         for (key, value) in &put.options {
             let key = key.as_str();
             match key {
-                "PARALLEL" => {
-                    let n = word(key, value)?;
-                    upload.parallel = n
-                        .parse()
-                        .ok()
-                        .filter(|n| (1..=99).contains(n))
-                        .ok_or_else(|| invalid(key, &n))?;
-                }
+                "PARALLEL" => upload.parallel = parallel(key, value)?,
                 "AUTO_COMPRESS" => upload.auto_compress = boolean(key, value)?,
                 "OVERWRITE" => upload.overwrite = boolean(key, value)?,
                 "SOURCE_COMPRESSION" => {
@@ -573,6 +600,91 @@ impl CatalogExec<'_> {
             .collect();
         Ok(Output {
             columns,
+            rows,
+            scan: None,
+        })
+    }
+
+    /// A `GET`: the files that the location and `PATTERN` select. Without
+    /// any, the statement has a result of its own, with no rows.
+    fn get(
+        &self,
+        get: &Get,
+        user: &str,
+        stages: &StageStore,
+    ) -> SfResult<(Output, Option<Transfer>)> {
+        let stage = self.stage(&get.location, user, "GET")?;
+        let (mut pattern, mut threads) = (None, 10);
+        for (key, value) in &get.options {
+            let key = key.as_str();
+            match key {
+                "PATTERN" => pattern = Some(string(key, value)?),
+                "PARALLEL" => threads = parallel(key, value)?,
+                other => return Err(SfError::not_supported(format!("the GET option {other}"))),
+            }
+        }
+        let skip = stage.root.len() + 1;
+        let files: Vec<String> = select(stages, &stage, &get.location.path, pattern.as_deref())?
+            .into_iter()
+            .filter_map(|s| s.file.key.get(skip..).map(str::to_string))
+            .collect();
+        if files.is_empty() {
+            let columns = vec![
+                column("file", SfType::TEXT),
+                column("size", SfType::INTEGER),
+                column("status", SfType::TEXT),
+                column("message", SfType::TEXT),
+            ];
+            return Ok((
+                Output {
+                    columns,
+                    rows: Vec::new(),
+                    scan: None,
+                },
+                None,
+            ));
+        }
+        let download = Download {
+            files,
+            location: stage.root,
+            target: get
+                .target
+                .strip_prefix("file://")
+                .unwrap_or(&get.target)
+                .to_string(),
+            parallel: threads,
+        };
+        Ok((nothing(), Some(Transfer::Download(download))))
+    }
+
+    /// A `REMOVE`: deletes the files that the location and `PATTERN` select,
+    /// and returns one row for each.
+    fn remove(
+        &self,
+        remove: &Remove,
+        user: &str,
+        stages: &StageStore,
+        mode: Mode,
+    ) -> SfResult<Output> {
+        let stage = self.stage(&remove.location, user, "REMOVE")?;
+        let mut pattern = None;
+        for (key, value) in &remove.options {
+            match key.as_str() {
+                "PATTERN" => pattern = Some(string(key, value)?),
+                other => {
+                    return Err(SfError::not_supported(format!("the REMOVE option {other}")));
+                }
+            }
+        }
+        let mut rows = Vec::new();
+        if mode == Mode::Execute {
+            for s in select(stages, &stage, &remove.location.path, pattern.as_deref())? {
+                stages.remove(&s.file.key)?;
+                rows.push(vec![text(s.shown), text("removed")]);
+            }
+        }
+        Ok(Output {
+            columns: vec![column("name", SfType::TEXT), column("result", SfType::TEXT)],
             rows,
             scan: None,
         })
@@ -802,25 +914,32 @@ impl CatalogExec<'_> {
     }
 }
 
-/// Runs or describes a statement for the catalog executor: a `PUT`, `LIST`
-/// or `COPY INTO <table>` here, any other by `exec` itself. A `PUT` gives the
-/// upload it asks the driver for, and no rows.
+/// The result of a statement that has no rows and no columns of its own.
+fn nothing() -> Output {
+    Output {
+        columns: Vec::new(),
+        rows: Vec::new(),
+        scan: None,
+    }
+}
+
+/// Runs or describes a statement for the catalog executor: a statement about
+/// staged files here, any other by `exec` itself. A `PUT`, and a `GET` that
+/// finds files, give the transfer they ask the driver for, and no rows.
 pub(crate) fn run(
     exec: &mut CatalogExec<'_>,
     compiled: Compiled,
     user: &str,
     stages: &StageStore,
     mode: Mode,
-) -> SfResult<(Output, Option<Upload>)> {
+) -> SfResult<(Output, Option<Transfer>)> {
     let output = match (compiled, mode) {
         (Compiled::Put(put), _) => {
-            let nothing = Output {
-                columns: Vec::new(),
-                rows: Vec::new(),
-                scan: None,
-            };
-            return Ok((nothing, Some(exec.put(&put, user)?)));
+            let upload = exec.put(&put, user)?;
+            return Ok((nothing(), Some(Transfer::Upload(upload))));
         }
+        (Compiled::Get(get), _) => return exec.get(&get, user, stages),
+        (Compiled::Remove(remove), mode) => exec.remove(&remove, user, stages, mode)?,
         (Compiled::List(list), Mode::Execute) => exec.list(&list, user, stages)?,
         (Compiled::List(list), Mode::Describe) => Output {
             rows: Vec::new(),
@@ -876,6 +995,17 @@ impl Service {
         self.stages.put(key, bytes, digest, self.clock.now())?;
         Ok(Stored::Created)
     }
+
+    /// The staged file `key` and its bytes, if there is one.
+    ///
+    /// # Errors
+    /// For a key that is not a file key, or when storage fails.
+    pub fn stage_read(&self, key: &str) -> SfResult<Option<(StagedFile, Vec<u8>)>> {
+        match self.stages.head(key)? {
+            Some(file) => Ok(Some((file, self.stages.read(key)?))),
+            None => Ok(None),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -930,13 +1060,20 @@ mod tests {
                 .unwrap_or_else(|e| panic!("{sql}: {:?}", e.error))
         }
 
+        fn upload(&self, sql: &str) -> Upload {
+            match self.run(sql).transfer {
+                Some(Transfer::Upload(upload)) => upload,
+                other => panic!("{sql}: {other:?}"),
+            }
+        }
+
         fn error(&self, sql: &str) -> SfError {
             self.svc.execute(&self.token, sql).unwrap_err().error
         }
 
         /// What a driver does with a `PUT`: asks where to upload, then uploads.
         fn put(&self, sql: &str, name: &str, content: &str) -> Stored {
-            let upload = self.run(sql).upload.unwrap();
+            let upload = self.upload(sql);
             self.svc
                 .stage_put(
                     &format!("{}/{name}", upload.location),
@@ -972,7 +1109,7 @@ mod tests {
         assert_eq!(out.kind, crate::StatementKind::Put);
         assert!(out.rows.is_empty() && out.columns.is_empty());
         assert_eq!(
-            out.upload.unwrap(),
+            f.upload("PUT file:///tmp/data/a.csv @s"),
             Upload {
                 source: "/tmp/data/a.csv".into(),
                 location: format!("named/DB/PUBLIC/S/{START}"),
@@ -982,10 +1119,7 @@ mod tests {
                 overwrite: false,
             }
         );
-        let upload = f
-            .run("put 'file:///tmp/my data/*.csv' @db.public.s/in/2026/ parallel = 8 auto_compress = false source_compression = gzip overwrite = true")
-            .upload
-            .unwrap();
+        let upload = f.upload("put 'file:///tmp/my data/*.csv' @db.public.s/in/2026/ parallel = 8 auto_compress = false source_compression = gzip overwrite = true");
         assert_eq!(
             upload,
             Upload {
@@ -998,14 +1132,11 @@ mod tests {
             }
         );
         assert_eq!(
-            f.run("PUT file:///a.csv @~/staged")
-                .upload
-                .unwrap()
-                .location,
+            f.upload("PUT file:///a.csv @~/staged").location,
             "user/TESTER/staged"
         );
         assert_eq!(
-            f.run("PUT file:///a.csv @%t").upload.unwrap().location,
+            f.upload("PUT file:///a.csv @%t").location,
             format!("table/DB/PUBLIC/T/{START}")
         );
     }
@@ -1064,6 +1195,109 @@ mod tests {
         assert_eq!(
             f.texts("select id, name from t order by id"),
             [["1", "a"], ["2", "b"]]
+        );
+    }
+
+    #[test]
+    fn get_answers_with_the_files_to_download() {
+        let f = Fixture::new();
+        f.put("PUT file:///a.csv @s", "a.csv", "1,a\n");
+        f.put("PUT file:///b.csv @s/dir", "b.csv", "2,b\n");
+        f.put("PUT file:///c.txt @s/dir", "c.txt", "c");
+        let download = |sql: &str| match f.run(sql).transfer {
+            Some(Transfer::Download(download)) => download,
+            other => panic!("{sql}: {other:?}"),
+        };
+        let out = f.run("GET @s file:///tmp/out");
+        assert_eq!(out.kind, crate::StatementKind::Get);
+        assert_eq!((out.rows.len(), out.columns.len()), (0, 0));
+        assert_eq!(
+            download("GET @s file:///tmp/out"),
+            Download {
+                files: vec!["a.csv".into(), "dir/b.csv".into(), "dir/c.txt".into()],
+                location: format!("named/DB/PUBLIC/S/{START}"),
+                target: "/tmp/out".into(),
+                parallel: 10,
+            }
+        );
+        let one = download("get @s/dir/ 'file:///tmp/my out/' pattern = '.*[.]csv' parallel = 3");
+        assert_eq!(one.files, ["dir/b.csv"]);
+        assert_eq!((one.target.as_str(), one.parallel), ("/tmp/my out/", 3));
+        // What a driver downloads is what was uploaded.
+        let key = format!("{}/{}", one.location, one.files[0]);
+        let (file, bytes) = f.svc.stage_read(&key).unwrap().unwrap();
+        assert_eq!((bytes.as_slice(), file.size), (b"2,b\n".as_slice(), 4));
+        assert_eq!(
+            f.svc.stage_read(&format!("{}/nope", one.location)).unwrap(),
+            None
+        );
+
+        // Without files there is nothing to transfer: an empty result.
+        let none = f.run("GET @s/nope file:///tmp/out");
+        assert_eq!(none.transfer, None);
+        assert_eq!(
+            none.columns
+                .iter()
+                .map(|c| c.name.as_str())
+                .collect::<Vec<_>>(),
+            ["file", "size", "status", "message"]
+        );
+        assert_eq!(none.rows.len(), 0);
+
+        assert_eq!(f.error("GET @nope file:///tmp/out").code, "002003");
+        assert_eq!(
+            f.error("GET @s file:///tmp/out parallel = 100").code,
+            "001008"
+        );
+        assert_eq!(
+            f.error("GET @s file:///tmp/out overwrite = true").code,
+            "SNOWMOCK-0001"
+        );
+    }
+
+    #[test]
+    fn remove_deletes_the_selected_files() {
+        let f = Fixture::new();
+        f.put("PUT file:///a.csv @s", "a.csv", "1,a\n");
+        f.put("PUT file:///b.csv @s/dir", "b.csv", "2,b\n");
+        f.put("PUT file:///c.txt @s/dir", "c.txt", "c");
+        f.put("PUT file:///d.csv @%t", "d.csv", "4,d\n");
+        let out = f.run("REMOVE @s/dir/ PATTERN = '.*[.]txt'");
+        assert_eq!(out.kind, crate::StatementKind::Remove);
+        assert_eq!(
+            out.columns
+                .iter()
+                .map(|c| c.name.as_str())
+                .collect::<Vec<_>>(),
+            ["name", "result"]
+        );
+        assert_eq!(f.texts("LIST @s").len(), 2);
+        // Describing removes nothing.
+        let described = f
+            .svc
+            .describe(&f.token, "REMOVE @s", &BTreeMap::new())
+            .unwrap();
+        assert_eq!((described.rows.len(), described.columns.len()), (0, 2));
+        assert_eq!(f.texts("LIST @s").len(), 2);
+        assert_eq!(
+            f.texts("rm @s"),
+            [["s/a.csv", "removed"], ["s/dir/b.csv", "removed"]]
+        );
+        assert_eq!(f.texts("LIST @s"), Vec::<Vec<String>>::new());
+        // Nothing left: no rows, and no error.
+        assert_eq!(f.texts("REMOVE @s"), Vec::<Vec<String>>::new());
+        assert_eq!(f.texts("REMOVE @%t"), [["d.csv", "removed"]]);
+        assert_eq!(f.error("REMOVE @nope").code, "002003");
+        assert_eq!(f.error("REMOVE @s FORCE = TRUE").code, "SNOWMOCK-0001");
+
+        // A removed file that is staged again is loaded again only if it changed.
+        f.put("PUT file:///a.csv @s", "a.csv", "1,a\n");
+        f.run("COPY INTO t FROM @s");
+        f.run("REMOVE @s");
+        f.put("PUT file:///a.csv @s", "a.csv", "1,a\n");
+        assert_eq!(
+            f.texts("COPY INTO t FROM @s"),
+            [["Copy executed with 0 files processed."]]
         );
     }
 

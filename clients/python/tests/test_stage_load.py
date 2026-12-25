@@ -213,3 +213,54 @@ def test_truncate_lets_the_same_file_load_again(cur, tmp_path):
     assert cur.fetchall()[0][:4] == ("s/a.csv.gz", "LOADED", 1, 1)
     cur.execute("select count(*) from t")
     assert cur.fetchone() == (1,)
+
+
+def test_get_downloads_what_was_put(cur, tmp_path):
+    src = tmp_path / "in" / "people.csv"
+    src.parent.mkdir()
+    src.write_text("1,Ada,1815-12-10\n2,Grace,1906-12-09\n")
+    put(cur, src, "@s/dir")
+    plain = tmp_path / "in" / "plain.txt"
+    plain.write_text("as it is\n")
+    put(cur, plain, "@s", "AUTO_COMPRESS = FALSE")
+
+    out = tmp_path / "out"
+    out.mkdir()
+    cur.execute(f"GET @s file://{out}")
+    names = [d[0] for d in cur.description]
+    rows = [dict(zip(names, row)) for row in cur.fetchall()]
+    assert sorted(r["file"] for r in rows) == ["people.csv.gz", "plain.txt"]
+    assert {r["status"] for r in rows} == {"DOWNLOADED"}
+    assert gzip.decompress((out / "people.csv.gz").read_bytes()) == src.read_bytes()
+    assert (out / "plain.txt").read_bytes() == plain.read_bytes()
+
+    # A path and a pattern choose among the files.
+    one = tmp_path / "one"
+    one.mkdir()
+    cur.execute(f"GET @s/dir/ file://{one} PATTERN = '.*[.]gz'")
+    assert [r[0] for r in cur.fetchall()] == ["people.csv.gz"]
+    assert [p.name for p in one.iterdir()] == ["people.csv.gz"]
+
+    # Nothing matches: no rows, and no error.
+    cur.execute(f"GET @s/nothing file://{one}")
+    assert cur.fetchall() == []
+
+
+def test_remove(cur, tmp_path):
+    for name in ["a.csv", "b.csv", "c.txt"]:
+        (tmp_path / name).write_text("1,x,2020-01-01\n")
+    put(cur, tmp_path / "*.csv", "@s")
+    put(cur, tmp_path / "c.txt", "@s/other")
+
+    cur.execute("REMOVE @s PATTERN = '.*b[.]csv[.]gz'")
+    assert [d[0] for d in cur.description] == ["name", "result"]
+    assert cur.fetchall() == [("s/b.csv.gz", "removed")]
+    cur.execute("RM @s/other/")
+    assert cur.fetchall() == [("s/other/c.txt.gz", "removed")]
+    cur.execute("LIST @s")
+    assert [r[0] for r in cur.fetchall()] == ["s/a.csv.gz"]
+    cur.execute("REMOVE @s")
+    cur.execute("REMOVE @s")
+    assert cur.fetchall() == []
+    cur.execute("LIST @s")
+    assert cur.fetchall() == []

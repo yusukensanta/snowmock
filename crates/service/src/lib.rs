@@ -31,7 +31,7 @@ use gate::{Lane, Turn};
 
 pub use snowmock_exec::ScanStats;
 pub use snowmock_storage::stage::StagedFile;
-pub use stage_exec::{Stored, Upload};
+pub use stage_exec::{Download, Stored, Transfer, Upload};
 
 /// The most values that a short statement binds as arrays.
 const SHORT_BINDS: usize = 500;
@@ -209,8 +209,12 @@ pub enum StatementKind {
     AlterSession,
     /// `PUT`.
     Put,
+    /// `GET`.
+    Get,
     /// `LIST`.
     List,
+    /// `REMOVE`.
+    Remove,
     /// `COPY INTO <table>`.
     CopyInto,
 }
@@ -262,7 +266,9 @@ impl StatementKind {
             Compiled::EndTransaction { commit: true } => Self::Commit,
             Compiled::EndTransaction { commit: false } => Self::Rollback,
             Compiled::Put(_) => Self::Put,
+            Compiled::Get(_) => Self::Get,
             Compiled::List(_) => Self::List,
+            Compiled::Remove(_) => Self::Remove,
             Compiled::CopyInto(_) => Self::CopyInto,
         }
     }
@@ -292,9 +298,10 @@ pub struct QueryOutcome {
     /// The session's effective `TIMEZONE`, which drivers use to render
     /// `TIMESTAMP_LTZ` values.
     pub time_zone: String,
-    /// For a `PUT`: the upload the driver is to make. The statement has no
-    /// rows of its own; the driver reports what it uploaded.
-    pub upload: Option<Upload>,
+    /// For a `PUT` or a `GET` that found files: the transfer the driver is to
+    /// make. The statement has no rows of its own then; the driver reports
+    /// what it transferred.
+    pub transfer: Option<Transfer>,
 }
 
 /// Whether a statement runs or is only described (see [`Service::describe`]).
@@ -683,7 +690,7 @@ impl Service {
         // From the statement, not its output: a describe-only request reports
         // the same kind as running the statement would.
         let kind = StatementKind::of(&compiled);
-        let mut upload = None;
+        let mut transfer = None;
         let (columns, rows, scan) = match compiled {
             Compiled::ConstSelect(items) => {
                 let (columns, row) = const_select(s, items, binds, mode).map_err(with_id)?;
@@ -755,7 +762,7 @@ impl Service {
                 let user = &session.user;
                 let (out, asked) =
                     stage_exec::run(&mut exec, other, user, &self.stages, mode).map_err(with_id)?;
-                upload = asked;
+                transfer = asked;
                 (out.columns, out.rows, out.scan)
             }
         };
@@ -770,7 +777,7 @@ impl Service {
             bind_count,
             array_bind_supported,
             time_zone: s.time_zone(),
-            upload,
+            transfer,
         })
     }
 }

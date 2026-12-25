@@ -15,7 +15,7 @@ snowmock has no cloud storage, so it has to give drivers a place they can upload
 ## Decision
 
 - snowmock answers every `PUT` with `locationType: GCS` and an `endPoint` that is its own address, taken from the request's `Host` header.
-- The server has two more routes, `HEAD` and `PUT /storage/<key>`, which are the two GCS requests that drivers make.
+- The server has routes for `HEAD`, `PUT` and `GET /storage/<key>`, which are the GCS requests that drivers make. A `GET` statement is answered the same way as a `PUT`, and the driver downloads from snowmock.
 - No encryption key is sent, so drivers upload the file as it is (after their own gzip).
 - The uploaded bytes go to the same object store as the micro-partitions, under `stages/`.
 
