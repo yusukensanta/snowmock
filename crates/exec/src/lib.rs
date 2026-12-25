@@ -428,7 +428,7 @@ impl Engine {
     ///
     /// # Errors
     /// `002020` when the source has the wrong number of columns, `100038` /
-    /// `100037` / `100040` when a value does not convert, `100074` for a too
+    /// `100037` / `100040` when a value does not convert, `100078` for a too
     /// long string, `100072` for NULL in a NOT NULL column.
     pub fn insert(
         &self,
