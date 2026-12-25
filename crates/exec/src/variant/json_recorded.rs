@@ -1,7 +1,8 @@
 //! What Snowflake's `CHECK_JSON`, `TO_JSON(TRY_PARSE_JSON(…))` and casts of a
 //! `FLOAT` gave (recorded 2026-12-25), as tests of [`super::json`].
 
-use super::json::{Duplicates, float_text, parse};
+use super::json::{Duplicates, parse};
+use crate::as_text::float;
 
 /// A text and its value as `TO_JSON` writes it; `-` is SQL NULL.
 const VALUES: &[(&str, &str)] = &[
@@ -319,6 +320,6 @@ fn texts_fail_as_on_snowflake() {
 #[test]
 fn floats_are_written_as_a_cast_to_varchar_does() {
     for (v, want) in FLOATS {
-        assert_eq!(float_text(*v), *want, "{v:e}");
+        assert_eq!(float(*v), *want, "{v:e}");
     }
 }

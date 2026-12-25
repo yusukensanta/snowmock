@@ -314,7 +314,7 @@ fn plain(v: f64) -> String {
 /// `100046`: a number that no `NUMBER` holds.
 fn out_of_range(number: Number) -> SfError {
     let shown = match number {
-        Number::Double(v) => json::float_text(v),
+        Number::Double(v) => crate::as_text::float(v),
         fixed @ Number::Fixed { .. } => fixed.text(),
     };
     SfError::new(

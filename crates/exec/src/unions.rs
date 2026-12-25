@@ -396,7 +396,7 @@ mod tests {
                 "select x::varchar, count(*) from (select '2024-05-01'::timestamp x, 1 y \
                  union select '2024-05-02'::date, 2 union select '2024-05-03'::date, 3) z \
                  where y > 1 group by x",
-                &["2024-05-02T00:00:00 1", "2024-05-03T00:00:00 1"],
+                &["2024-05-02 00:00:00.000 1", "2024-05-03 00:00:00.000 1"],
             ),
             (
                 "select x, y from (select 'zz' x, 1 y union select null, 2 from s where 1 = 0 \

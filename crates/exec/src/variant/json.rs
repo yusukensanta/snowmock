@@ -607,41 +607,6 @@ fn double(out: &mut String, v: f64) {
     let _ = write!(out, "{mantissa}e{sign}{digits:0>2}");
 }
 
-/// `v` as Snowflake casts a `FLOAT` to `VARCHAR` in a driver's session: C's
-/// `%g` with 9 digits after the point, but 10 to 15 digits in all (recorded
-/// 2026-12-25 through a task; the SQL API's sessions write 17 digits).
-pub(crate) fn float_text(v: f64) -> String {
-    if v.is_nan() {
-        return "NaN".into();
-    }
-    if v.is_infinite() {
-        return if v < 0.0 { "-inf" } else { "inf" }.into();
-    }
-    if v == 0.0 {
-        return if v.is_sign_negative() { "-0" } else { "0" }.into();
-    }
-    let exponent_of = |text: &str| -> i32 {
-        text.split_once('e')
-            .and_then(|(_, e)| e.parse().ok())
-            .unwrap_or_default()
-    };
-    let digits = (exponent_of(&format!("{v:e}")) + 10).clamp(10, 15);
-    let places = usize::try_from(digits - 1).unwrap_or_default();
-    let text = format!("{v:.places$e}");
-    let exponent = exponent_of(&text);
-    let trim = |s: &str| {
-        let trimmed = s.trim_end_matches('0').trim_end_matches('.');
-        if s.contains('.') { trimmed } else { s }.to_string()
-    };
-    if (-4..digits).contains(&exponent) {
-        let places = usize::try_from(digits - 1 - exponent).unwrap_or_default();
-        return trim(&format!("{v:.places$}"));
-    }
-    let mantissa = trim(text.split_once('e').map_or(&text, |(m, _)| m));
-    let sign = if exponent < 0 { '-' } else { '+' };
-    format!("{mantissa}e{sign}{:02}", exponent.unsigned_abs())
-}
-
 fn fixed(out: &mut String, unscaled: i128, scale: u8) {
     let digits = unscaled.unsigned_abs().to_string();
     if unscaled < 0 {
@@ -811,7 +776,7 @@ impl Json {
         match self {
             Self::Null | Self::Undefined => None,
             Self::String(s) => Some(s),
-            Self::Number(Number::Double(v)) => Some(float_text(v)),
+            Self::Number(Number::Double(v)) => Some(crate::as_text::float(v)),
             other => Some(other.compact()),
         }
     }
