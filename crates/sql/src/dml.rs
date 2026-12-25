@@ -164,6 +164,10 @@ pub(crate) fn delete(mut delete: Delete, sql: &str) -> SfResult<Compiled> {
     if let Some(using) = using {
         return merge::delete_using(table, using, selection, sql);
     }
+    if selection.as_ref().is_some_and(merge::has_window) {
+        // It would be computed over every row of the table.
+        return Err(SfError::not_supported("a window function in a DELETE"));
+    }
     let (name, _) = target(&table, "DELETE")?;
     let mut query = template(DELETE)?;
     matched_rows(&mut query.body, table.relation, selection)?;
@@ -230,6 +234,12 @@ pub(crate) fn update(mut update: Update, sql: &str) -> SfResult<Compiled> {
     }
     if let Some(from) = from {
         return merge::update_from(table, assignments, from, selection, sql);
+    }
+    if assignments.iter().any(merge::has_window)
+        || selection.as_ref().is_some_and(merge::has_window)
+    {
+        // It would be computed over every row of the table, not the matched ones.
+        return Err(SfError::not_supported("a window function in an UPDATE"));
     }
     let (name, qualifier) = target(&table, "UPDATE")?;
     let mut query = template(UPDATE)?;
@@ -391,6 +401,17 @@ mod tests {
     }
 
     #[test]
+    fn a_window_function_inside_a_subquery_is_the_subquery_s() {
+        for sql in [
+            "update t set n = 0 where id in (select id from t qualify row_number() over (partition by n order by id) > 1)",
+            "update t set n = (select max(x) from (select sum(n) over () as x from u))",
+            "delete from t where id in (select id from t qualify row_number() over (order by id) > 1)",
+        ] {
+            assert!(compile(sql).is_ok(), "{sql}");
+        }
+    }
+
+    #[test]
     fn truncate_names_one_table() {
         for (sql, if_exists) in [
             ("truncate table s.t", false),
@@ -420,6 +441,15 @@ mod tests {
                 "UPDATE ... FROM with several tables",
             ),
             ("update t set (a, b) = (1, 2)", "SET (a, b)"),
+            ("update t set n = sum(n) over ()", "window function"),
+            (
+                "delete from t where rank() over (order by n) = 1",
+                "window function",
+            ),
+            (
+                "update t set n = 1 where row_number() over (order by n) = 1",
+                "window function",
+            ),
             ("truncate table t, u", "several tables"),
             ("delete from t at (offset => -60) where a = 1", ""),
             ("update t join u on t.k = u.k set t.a = 1", "join"),

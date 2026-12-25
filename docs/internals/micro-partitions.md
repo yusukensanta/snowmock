@@ -35,6 +35,7 @@ The work follows Snowflake's three layers. Each layer's crate does only its own 
 4. **`snowmock-service`** (`data_exec.rs`) resolves every table name through the session context, as DDL does, and loads the table's columns and current partitions from the catalog.
    - It renders the SQL with fully qualified names and calls the engine.
    - For `INSERT` it maps the target columns, adds `DEFAULT` expressions for omitted columns, and appends the engine's new partitions to the table.
+   - For `INSERT OVERWRITE INTO` the new partitions become the table's only ones: the catalog swaps the list, as for `TRUNCATE`, instead of appending to it. The source reads the version before, so it can read the table itself (`insert overwrite into t select … from t`), and a statement whose rows can't be written (a value that doesn't fit, a NULL in a NOT NULL column) leaves the old rows. Array binds give one statement with all their rows, as for `INSERT`. The table's load history is emptied, as by `TRUNCATE`. The result counts the inserted rows only ([INSERT](https://docs.snowflake.com/en/sql-reference/sql/insert) describes `OVERWRITE` as truncating the table before the insert).
    - For `DELETE` and `UPDATE` see [below](#update-delete-and-truncate).
 5. **`snowmock-exec` (compute)** registers each table with DataFusion under its three-part name and runs the SQL with identifier normalisation off.
    - Each table is a `SnowTable` provider. When a query scans it, the provider first prunes partitions with their statistics, then reads only the rest. See [pruning](pruning.md).
@@ -77,13 +78,20 @@ Partitions are never edited, so these statements are copy-on-write: each writes 
   - `UPDATE` that sets one column twice is rejected with `SNOWMOCK-0001`; Snowflake's error isn't known.
 - The `WHERE` of an `UPDATE` or `DELETE` is computed as a column, not as a filter, so the order of its conditions doesn't protect a conversion as it does in a `SELECT`: `DELETE FROM y WHERE k = 'd' AND s::DATE >= '2024-01-01'` can fail for a row whose `k` isn't `'d'` and whose `s` isn't a date. The statement then changes nothing.
 - Outside a transaction `COMMIT` and `ROLLBACK` succeed and do nothing. Inside one, a `ROLLBACK` brings back what an `UPDATE` or `DELETE` changed, but not what a `TRUNCATE` removed.
-- `SET a = DEFAULT` isn't supported. A table with a column named `__SNOWMOCK_MATCHED` or `__SNOWMOCK_SET_<n>`, the names the rewrite uses, can't be updated: the statement fails and changes nothing.
+- `SET a = DEFAULT` isn't supported. A window function in the `SET` or the `WHERE` of an `UPDATE`, or in the `WHERE` of a `DELETE`, is refused with `SNOWMOCK-0001`: it would be computed over every row of the table. One inside a subquery there is the subquery's own, and works (`where id in (select id from t qualify row_number() over (…) > 1)`). With a column named `__SNOWMOCK_MATCHED` or `__SNOWMOCK_SET_<n>`, the names the rewrite uses, an `UPDATE` or a `DELETE` can fail; it then changes nothing, and it never writes a NULL in place of a value.
+- `INSERT OVERWRITE` isn't recorded from Snowflake. To check there (`insert.overwrite_*` in `scripts/record/cases/round1/14_insert.sql`):
+  - [ ] the result of `INSERT OVERWRITE INTO i2 VALUES (10, 'x')`. snowmock: `number of rows inserted`, 1;
+  - [ ] `INSERT OVERWRITE i5 VALUES (1)` and `INSERT OVERWRITE TABLE i5 VALUES (1)`. snowmock: `SNOWMOCK-0001`;
+  - [ ] whether a `COPY` loads the same staged file again after an `INSERT OVERWRITE`. snowmock: yes, as after a `TRUNCATE`;
+  - [ ] array binds (`executemany`) with `INSERT OVERWRITE INTO i2 VALUES (?, ?)`. snowmock: one overwrite that keeps every bound row, and a describe that says array binds are supported;
+  - [ ] `INSERT OVERWRITE` inside a transaction, then `ROLLBACK`. snowmock: the old rows are back ([transactions](transactions.md)), but the load history that the overwrite emptied stays empty, so a `COPY` loads a file again that was loaded before the transaction;
+  - [ ] a statement that runs while another overwrites the table. snowmock: the overwrite replaces whatever the table holds when it finishes, also rows that were added while it ran. When its source reads the table itself, it starts again instead, like an `UPDATE`.
 - A column in `SET` or `WHERE` can be qualified with the table's alias or name, not with its schema or database (`update s.t set s.t.a = 1` fails).
 - A `WHERE` that isn't a boolean (`where 1`) fails in the engine with `SNOWMOCK-0001`, as it does in a SELECT.
 - A concurrent statement makes an `UPDATE` or `DELETE` start again, so one with a function like `RANDOM()` can be evaluated more than once; Snowflake locks the table instead.
 - Unsupported so far, reported as `SNOWMOCK-0001`:
   - `VARIANT`/`OBJECT`/`ARRAY`/`TIMESTAMP_TZ` columns with data;
-  - `INSERT OVERWRITE` and multi-table INSERT;
+  - multi-table INSERT, and `INSERT OVERWRITE` written without `INTO` or with `TABLE`;
   - views;
   - `* RENAME …` over anything but one plain table, which the engine doesn't implement (#145);
   - `UPDATE … SET (a, b) = …`;

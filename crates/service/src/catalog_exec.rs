@@ -193,7 +193,10 @@ impl CatalogExec<'_> {
                 return Err(SfError::internal("constant SELECT sent to catalog"));
             }
             Compiled::Query(query) => self.describe_query(&query)?,
-            Compiled::Insert { table, columns, .. } => self.describe_insert(&table, &columns)?,
+            Compiled::Insert { table, columns, .. }
+            | Compiled::InsertOverwrite { table, columns, .. } => {
+                self.describe_insert(&table, &columns)?
+            }
             Compiled::Delete { table, .. } => self.describe_change(&table, None)?,
             Compiled::Update { table, columns, .. } => {
                 self.describe_change(&table, Some(&columns))?
@@ -272,6 +275,11 @@ impl CatalogExec<'_> {
                 columns,
                 source,
             } => self.run_insert(&table, &columns, source),
+            Compiled::InsertOverwrite {
+                table,
+                columns,
+                source,
+            } => self.insert(&table, &columns, source, true),
             Compiled::Delete { table, source } => self.run_change(&table, None, &source),
             Compiled::Update {
                 table,
