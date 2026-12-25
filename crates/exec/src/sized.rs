@@ -256,7 +256,8 @@ fn binary(array: &ArrayRef, length: usize, try_: bool) -> Result<ArrayRef> {
     Ok(Arc::new(out.finish()))
 }
 
-fn from_hex(s: &str) -> Option<Vec<u8>> {
+/// The bytes that hexadecimal text of either case stands for.
+pub(crate) fn from_hex(s: &str) -> Option<Vec<u8>> {
     if !s.len().is_multiple_of(2) {
         return None;
     }
