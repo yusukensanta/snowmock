@@ -437,7 +437,13 @@ fn parse_column(array: &ArrayRef, mode: Duplicates) -> SfResult<ArrayRef> {
     let text = text.as_string::<i32>();
     let mut out = StringBuilder::new();
     for i in 0..text.len() {
-        if text.is_null(i) || text.value(i).trim().is_empty() {
+        // Only JSON's own white space counts.
+        if text.is_null(i)
+            || text
+                .value(i)
+                .trim_matches([' ', '\t', '\n', '\r'])
+                .is_empty()
+        {
             out.append_null();
         } else {
             out.append_value(json::parse(text.value(i), mode)?.stored());

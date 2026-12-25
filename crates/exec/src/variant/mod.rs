@@ -153,9 +153,9 @@ pub(crate) fn store(kind: Kind, from: &ArrayRef) -> SfResult<ArrayRef> {
             kind.sf_type()
         ))
     };
-    if kind != Kind::Variant && from.logical_null_count() != from.len() {
+    if kind != Kind::Variant {
         match Kind::of(from.data_type()) {
-            None => return Err(refused()),
+            Some(own) if own == kind => {}
             Some(Kind::Variant) => {
                 let fits = functions::values(from)?.iter().all(|v| match v {
                     None | Some(Json::Null) => true,
@@ -167,7 +167,10 @@ pub(crate) fn store(kind: Kind, from: &ArrayRef) -> SfResult<ArrayRef> {
                     return Err(refused());
                 }
             }
-            Some(_) => {}
+            // A bare NULL has no type; any other type is refused whatever
+            // its rows hold.
+            None if *from.data_type() == arrow::datatypes::DataType::Null => {}
+            _ => return Err(refused()),
         }
     }
     functions::convert(kind, from)

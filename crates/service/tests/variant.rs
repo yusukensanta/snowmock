@@ -437,6 +437,11 @@ fn tables_hold_semi_structured_columns() {
         "insert into s (a) values (1)",
         "insert into s (a) select parse_json('{\"a\": 1}')",
         "insert into s (o) values ('{}')",
+        "insert into s (a) select parse_json('{\"a\":1}')::object",
+        "insert into s (o) select parse_json('[1]')::array",
+        "update s set a = o",
+        "insert into s (a) select 'x' from s where false",
+        "insert into s (o) select null::varchar",
         "update s set a = 1",
     ] {
         assert_eq!(code(&svc, &t, sql), "SNOWMOCK-0001", "{sql}");

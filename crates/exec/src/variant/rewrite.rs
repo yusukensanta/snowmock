@@ -243,6 +243,9 @@ fn check_expr(expr: &Expr, schema: &DFSchema) -> Result<()> {
                 )?;
             }
             // A struct from elsewhere that only looks like one.
+            Expr::Cast(_) | Expr::TryCast(_) if Kind::of(&e.get_type(schema)?).is_some() => {
+                return Err(refused("a cast to a struct that looks like a VARIANT"));
+            }
             Expr::ScalarFunction(_) | Expr::Literal(ScalarValue::Struct(_), _)
                 if kind(e, schema)?.is_some() =>
             {
