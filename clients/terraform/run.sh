@@ -60,6 +60,14 @@ echo "::group::terraform init"
 terraform init -input=false -no-color
 echo "::endgroup::"
 
+echo "::group::create the objects to grant on"
+python3 sfexec.py "$PORT" \
+  "create database TF_E2E_DB" \
+  "create table TF_E2E_DB.PUBLIC.T (id int)" \
+  "create schema TF_E2E_DB.OWNED" \
+  "create table TF_E2E_DB.OWNED.T (id int)"
+echo "::endgroup::"
+
 echo "::group::terraform apply"
 terraform apply -input=false -no-color -auto-approve
 echo "::endgroup::"

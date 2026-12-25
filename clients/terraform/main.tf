@@ -47,3 +47,98 @@ resource "snowflake_user" "bot" {
   default_warehouse = snowflake_warehouse.etl.name
   comment           = "managed by the snowmock e2e test"
 }
+
+# Grants. Their database and tables are made by run.sh, outside Terraform, so
+# that only the grant resources are tested here.
+locals {
+  schema = "\"TF_E2E_DB\".\"PUBLIC\""
+}
+
+resource "snowflake_account_role" "parent" {
+  name    = "TF_E2E_PARENT"
+  comment = "managed by the snowmock e2e test"
+}
+
+resource "snowflake_grant_account_role" "to_role" {
+  role_name        = snowflake_account_role.reader.name
+  parent_role_name = snowflake_account_role.parent.name
+}
+
+resource "snowflake_grant_account_role" "to_user" {
+  role_name = snowflake_account_role.reader.name
+  user_name = snowflake_user.bot.name
+}
+
+resource "snowflake_grant_privileges_to_account_role" "account" {
+  account_role_name = snowflake_account_role.reader.name
+  privileges        = ["MONITOR USAGE"]
+  on_account        = true
+}
+
+resource "snowflake_grant_privileges_to_account_role" "warehouse" {
+  account_role_name = snowflake_account_role.reader.name
+  privileges        = ["OPERATE", "USAGE"]
+  on_account_object {
+    object_type = "WAREHOUSE"
+    object_name = snowflake_warehouse.etl.name
+  }
+}
+
+resource "snowflake_grant_privileges_to_account_role" "database" {
+  account_role_name = snowflake_account_role.reader.name
+  all_privileges    = true
+  on_account_object {
+    object_type = "DATABASE"
+    object_name = "TF_E2E_DB"
+  }
+}
+
+resource "snowflake_grant_privileges_to_account_role" "schema" {
+  account_role_name = snowflake_account_role.reader.name
+  privileges        = ["CREATE TABLE", "USAGE"]
+  with_grant_option = true
+  on_schema {
+    schema_name = local.schema
+  }
+}
+
+resource "snowflake_grant_privileges_to_account_role" "table" {
+  account_role_name = snowflake_account_role.reader.name
+  privileges        = ["INSERT", "SELECT"]
+  on_schema_object {
+    object_type = "TABLE"
+    object_name = "${local.schema}.\"T\""
+  }
+}
+
+resource "snowflake_grant_privileges_to_account_role" "all_tables" {
+  account_role_name = snowflake_account_role.parent.name
+  privileges        = ["SELECT"]
+  on_schema_object {
+    all {
+      object_type_plural = "TABLES"
+      in_schema          = local.schema
+    }
+  }
+}
+
+resource "snowflake_grant_privileges_to_account_role" "future_tables" {
+  account_role_name = snowflake_account_role.parent.name
+  privileges        = ["SELECT"]
+  on_schema_object {
+    future {
+      object_type_plural = "TABLES"
+      in_schema          = local.schema
+    }
+  }
+}
+
+# In a schema of its own: `all_tables` would grant on it at the same time.
+resource "snowflake_grant_ownership" "table" {
+  account_role_name   = snowflake_account_role.reader.name
+  outbound_privileges = "COPY"
+  on {
+    object_type = "TABLE"
+    object_name = "\"TF_E2E_DB\".\"OWNED\".\"T\""
+  }
+}
