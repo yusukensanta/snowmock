@@ -101,7 +101,9 @@ use datafusion::logical_expr::simplify::SimplifyContext;
 use datafusion::logical_expr::{ColumnarValue, ScalarUDF};
 use datafusion::optimizer::OptimizerRule;
 use datafusion::optimizer::simplify_expressions::ExprSimplifier;
+use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_plan::ExecutionPlan;
+use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::prelude::{DataFrame, SessionConfig, SessionContext};
 use snowmock_catalog::PartitionMeta;
 use snowmock_core::stack::{self, on_statement_thread};
@@ -531,6 +533,91 @@ impl Engine {
     }
 }
 
+impl Engine {
+    /// The values of `source_sql` that an insert of it into the columns
+    /// `positions` of `target` would fail on, each with its place among
+    /// `positions`: what a `COPY` that goes on after an error leaves out.
+    /// Nothing is written. `source_sql` has one more column, the last, with
+    /// the numbers of the rows, which the result has too.
+    ///
+    /// The statement is planned once. Its expressions are then computed for
+    /// halves of the rows, down to those that fail.
+    ///
+    /// # Errors
+    /// As [`Self::insert`], but for errors of single rows; `SNOWMOCK-0001`
+    /// when the rows aren't computed one by one, as with an aggregate.
+    pub fn refused_values(
+        &self,
+        target: impl Into<Target>,
+        positions: Vec<usize>,
+        source_sql: &str,
+        tables: Vec<TableInput>,
+        time: impl Into<StatementTime>,
+        planning: Planning<impl FnOnce()>,
+    ) -> SfResult<Vec<(usize, Refused)>> {
+        let (sql, time) = (source_sql.to_string(), time.into());
+        let read = self.storage.clone();
+        let target: Target = target.into();
+        let sequences = self.sequences.clone();
+        let plan = async move {
+            let counter = Arc::new(ScanCounter::default());
+            let ctx = context(&read, &tables, &counter, &time)?;
+            sequence::register(&ctx, sequences);
+            let written: Vec<ColumnSpec> = positions
+                .iter()
+                .map(|&i| target.columns[i].clone())
+                .collect();
+            let plan = Plan::writing(&ctx, &sql, &time.time_zone, &written, &target).await?;
+            Ok((plan, target, positions, time))
+        };
+        self.run(
+            planning,
+            plan,
+            |(plan, target, positions, time)| async move {
+                let fields = plan.schema.fields().clone();
+                let columns: Vec<&ColumnSpec> =
+                    positions.iter().map(|&i| &target.columns[i]).collect();
+                assign::check_types(
+                    columns
+                        .iter()
+                        .copied()
+                        .zip(fields.iter().map(AsRef::as_ref)),
+                )?;
+                let (exprs, input) = plan.projection().ok_or_else(|| {
+                    SfError::not_supported("ON_ERROR with a transformation that isn't row by row")
+                })?;
+                let schema = input.schema();
+                let batches = datafusion::physical_plan::collect(input, plan.context)
+                    .await
+                    .map_err(|e| engine_error(&e))?;
+                let batch = concat_batches(&schema, &batches)
+                    .map_err(|e| SfError::internal(format!("concat: {e}")))?;
+                let zone = ltz::zone(&time.time_zone).map_err(|e| engine_error(&e))?;
+                let value = |i: usize, start: usize, len: usize| {
+                    let value = exprs[i].evaluate(&batch.slice(start, len));
+                    let value = value.and_then(|v| v.into_array(len));
+                    value.map_err(|e| engine_error(&e))
+                };
+                let numbers = value(columns.len(), 0, batch.num_rows())?;
+                let numbers = arrow::compute::cast(&numbers, &DataType::Int64)
+                    .map_err(|e| SfError::internal(format!("row numbers: {e}")))?;
+                let numbers = numbers.as_primitive::<arrow::datatypes::Int64Type>();
+                let mut found = Vec::new();
+                for (i, column) in columns.into_iter().enumerate() {
+                    let part = |start, len| value(i, start, len);
+                    let rows = batch.num_rows();
+                    let refused = assign::refused_parts(column, &fields[i], rows, zone, &part)?;
+                    found.extend(refused.into_iter().map(|mut r| {
+                        r.row = usize::try_from(numbers.value(r.row)).unwrap_or(usize::MAX);
+                        (i, r)
+                    }));
+                }
+                Ok(found)
+            },
+        )
+    }
+}
+
 /// Runs `job` on the engine's threads, which all statements share, and waits for it. Calls
 /// `if_long` when its evaluation, which starts when `begins` has no sender any more, has taken
 /// [`LONG_AFTER`]. What it waited before that doesn't count: until it is planned, it still
@@ -943,6 +1030,9 @@ struct Plan {
     context: Arc<TaskContext>,
 }
 
+/// Expressions and the plan whose rows they read.
+type Projection = (Vec<Arc<dyn PhysicalExpr>>, Arc<dyn ExecutionPlan>);
+
 impl Plan {
     async fn new(
         ctx: &SessionContext,
@@ -973,6 +1063,38 @@ impl Plan {
             root: root.map_err(|e| engine_error(&e))?,
             context,
         })
+    }
+
+    /// The expressions of the columns and what they read, if the plan ends in
+    /// a projection of the rows of a table.
+    fn projection(&self) -> Option<Projection> {
+        // These only hand rows on.
+        let passes = |node: &Arc<dyn ExecutionPlan>| {
+            matches!(
+                node.name(),
+                "CoalescePartitionsExec"
+                    | "RepartitionExec"
+                    | "CoalesceBatchesExec"
+                    | "CooperativeExec"
+            )
+        };
+        let mut node = &self.root;
+        loop {
+            if let Some(found) = node.downcast_ref::<ProjectionExec>() {
+                let exprs = found.expr().iter().map(|e| Arc::clone(&e.expr)).collect();
+                let input = Arc::clone(found.input());
+                let mut below = &input;
+                while passes(below) {
+                    below = below.children().first()?;
+                }
+                let whole = below.children().is_empty();
+                return whole.then(|| (exprs, Arc::clone(&input)));
+            }
+            if !passes(node) {
+                return None;
+            }
+            node = node.children().first()?;
+        }
     }
 
     async fn collect(self) -> SfResult<(SchemaRef, Vec<RecordBatch>)> {

@@ -422,7 +422,7 @@ pub fn refused(
             } else if let Err(error) = target.stored(0, to, (&text, &part), false, zone) {
                 found.push(Refused {
                     row: start,
-                    error: in_copy(column, values[start].as_deref(), error),
+                    error: in_copy(column, error),
                 });
             }
         }
@@ -440,21 +440,65 @@ pub fn refused(
     Ok(found)
 }
 
-/// The error of writing `value` in the words of a `COPY`, which names the
+/// The rows among `rows` for which `column` can't store what `value` gives for
+/// a part of them: the part's first row and its length. `value` fails where
+/// the value itself can't be computed.
+pub(crate) fn refused_parts(
+    column: &ColumnSpec,
+    field: &Field,
+    rows: usize,
+    zone: Tz,
+    value: &dyn Fn(usize, usize) -> SfResult<ArrayRef>,
+) -> SfResult<Vec<Refused>> {
+    let schema = crate::file_schema(std::slice::from_ref(column))?;
+    let to = schema.field(0).data_type();
+    let target = Target::from(vec![column.clone()]);
+    let mut found = Vec::new();
+    let mut parts = vec![(0, rows)];
+    while let Some((start, len)) = parts.pop() {
+        if len == 0 {
+            continue;
+        }
+        let stored = value(start, len)
+            .and_then(|from| target.convert(0, to, (field, &from), false, zone, len == 1));
+        match stored {
+            Ok(stored) if !column.nullable && stored.null_count() > 0 => {
+                let nulls = (0..len).filter(|&at| stored.is_null(at));
+                found.extend(nulls.map(|at| Refused {
+                    row: start + at,
+                    error: null_error(),
+                }));
+            }
+            Ok(_) => {}
+            Err(error) if len == 1 => found.push(Refused {
+                row: start,
+                error: in_copy(column, error),
+            }),
+            Err(error) if error.code.starts_with("SNOWMOCK-0001") => return Err(error),
+            Err(_) => {
+                let half = len / 2;
+                parts.push((start + half, len - half));
+                parts.push((start, half));
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// The error of writing a value in the words of a `COPY`, which names the
 /// place itself.
-fn in_copy(column: &ColumnSpec, value: Option<&str>, mut error: SfError) -> SfError {
-    if let (SfType::Varchar { length }, "100078") = (column.ty, error.code.as_str()) {
+fn in_copy(column: &ColumnSpec, mut error: SfError) -> SfError {
+    if let Some((_, reason)) = error.message.split_once(" with error: ") {
+        error.message = reason.to_string();
+    }
+    let long = error.message.strip_prefix("String '");
+    let long = long.and_then(|m| m.strip_suffix("' is too long and would be truncated"));
+    if let (SfType::Varchar { length }, Some(value)) = (column.ty, long) {
         return SfError::new(
             "100074",
             "54000",
-            format!(
-                "User character length limit ({length}) exceeded by string '{}'",
-                value.unwrap_or_default()
-            ),
+            format!("User character length limit ({length}) exceeded by string '{value}'"),
         );
-    }
-    if let Some((_, reason)) = error.message.split_once(" with error: ") {
-        error.message = reason.to_string();
     }
     error
 }

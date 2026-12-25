@@ -55,6 +55,21 @@ def test_copy_goes_on_after_errors(cur, tmp_path):
     assert cur.execute("select id from t").fetchall() == [(1,)]
 
 
+def test_copy_json_goes_on_after_errors(cur, tmp_path):
+    src = tmp_path / "people.json"
+    src.write_text('{"id": 1, "name": "Ada"}\n{"id": "x"}\n{bad}\n{"id": 4, "born": "1815-12-10"}\n')
+    put(cur, src)
+    cur.execute(
+        "COPY INTO t FROM @s FILE_FORMAT = (TYPE = JSON) "
+        "MATCH_BY_COLUMN_NAME = CASE_INSENSITIVE ON_ERROR = CONTINUE"
+    )
+    names = [d[0] for d in cur.description]
+    (loaded,) = [dict(zip(names, row)) for row in cur.fetchall()]
+    assert (loaded["status"], loaded["rows_parsed"], loaded["errors_seen"]) == ("PARTIALLY_LOADED", 4, 2)
+    assert loaded["first_error"] == 'Failed to cast variant value "x" to FIXED'
+    assert cur.execute("select id, name from t order by id").fetchall() == [(1, "Ada"), (4, None)]
+
+
 def test_copy_matches_the_names_of_a_csv_header(cur, tmp_path):
     src = tmp_path / "people.csv"
     src.write_text("born, Name ,id\n1815-12-10, Ada ,1\n1906-12-09,Grace,2\n")

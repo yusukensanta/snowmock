@@ -657,6 +657,49 @@ pub fn json(text: &str, format: JsonFormat) -> Result<Vec<JsonRecord>, BrokenFil
         .collect())
 }
 
+/// [`json`] for a `COPY` that goes on after an error: the records with their
+/// numbers in the file, from 1, the broken values, and how many both are.
+#[must_use]
+pub fn json_all(text: &str, format: JsonFormat) -> (Vec<(u64, JsonRecord)>, Vec<BrokenFile>, u64) {
+    let duplicates = if format.allow_duplicate {
+        Duplicates::KeepLast
+    } else {
+        Duplicates::Reject
+    };
+    let (values, mut broken) = json::records_all(text, duplicates);
+    let mut bad = broken.iter_mut().peekable();
+    let (mut records, mut row) = (Vec::new(), 0);
+    let mut add = |value: Json, row: &mut u64| {
+        *row += 1;
+        let value = if format.strip_null_values {
+            without_nulls(value)
+        } else {
+            value
+        };
+        records.push((*row, JsonRecord(value)));
+    };
+    for (number, value) in values {
+        // An array that is taken apart moves the numbers of what follows.
+        while let Some(found) = bad.next_if(|b| b.row + 1 < number) {
+            found.row = row;
+            row += 1;
+        }
+        match value {
+            Json::Array(items) if format.strip_outer_array => {
+                for item in items {
+                    add(item, &mut row);
+                }
+            }
+            value => add(value, &mut row),
+        }
+    }
+    for found in bad {
+        found.row = row;
+        row += 1;
+    }
+    (records, broken, row)
+}
+
 /// The rows of a file whose records are objects (Parquet), by column.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Columns {

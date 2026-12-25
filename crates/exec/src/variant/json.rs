@@ -652,6 +652,71 @@ pub fn records(text: &str, duplicates: Duplicates) -> Result<Vec<Json>, BrokenFi
     }
 }
 
+/// [`records`] for a `COPY` that goes on after an error: the values with
+/// their numbers in the file, from 1, and the broken ones. After a broken
+/// value the next one starts right behind the character that was wrong
+/// (recorded 2026-12-25).
+#[must_use]
+pub fn records_all(text: &str, duplicates: Duplicates) -> (Vec<(u64, Json)>, Vec<BrokenFile>) {
+    let (mut values, mut broken) = (Vec::new(), Vec::new());
+    // The part of the text that is still to be read starts at `base`, which
+    // is in line `line` behind `taken` bytes of it.
+    let (mut base, mut line, mut taken) = (0, 1_u64, 0);
+    let mut row = 0;
+    loop {
+        let mut parser = Parser {
+            text: &text[base..],
+            pos: 0,
+            duplicates,
+        };
+        let failed = loop {
+            let start = parser.pos;
+            let mut first = parser.next();
+            while first == Some(',') {
+                parser.pos += 1;
+                first = parser.next();
+            }
+            let Some(first) = first else {
+                return (values, broken);
+            };
+            row += 1;
+            match parser.value(first, 0) {
+                Ok(value) => values.push((row, value)),
+                Err(found) => break (found, parser.line(start).0, parser.pos),
+            }
+        };
+        let (mut found, start, pos) = failed;
+        let rest = &text[base..];
+        let mut lines = rest.split_inclusive('\n');
+        let skipped = usize::try_from(found.line - 1).unwrap_or(usize::MAX);
+        let before: usize = lines.by_ref().take(skipped).map(str::len).sum();
+        let mut next = (before + found.character).max(pos + 1).min(rest.len());
+        while !rest.is_char_boundary(next) {
+            next += 1;
+        }
+        let first_line = found.line == 1;
+        found.line += line - 1;
+        if first_line {
+            found.character += taken;
+        }
+        broken.push(BrokenFile {
+            broken: found,
+            row: row - 1,
+            start: start + line - 1,
+        });
+        let read = &rest[..next];
+        line += u64::try_from(read.matches('\n').count()).unwrap_or(0);
+        taken = match read.rfind('\n') {
+            Some(at) => read.len() - at - 1,
+            None => taken + read.len(),
+        };
+        base += next;
+        if base >= text.len() {
+            return (values, broken);
+        }
+    }
+}
+
 /// The value of text that [`Json::stored`] wrote.
 ///
 /// # Errors

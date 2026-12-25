@@ -13,8 +13,8 @@ use snowmock_catalog::{ColumnStats, ObjectKey, PartitionMeta, Table, model::does
 use snowmock_core::stack::{self, on_own_stack};
 use snowmock_core::{Ident, SfError, SfResult, SfType, Value};
 use snowmock_exec::{
-    ColumnSpec, Inserted, Planning, ResultColumn, ScanStats, StatementTime, TableInput, Target,
-    stack_for,
+    ColumnSpec, Inserted, Planning, Refused, ResultColumn, ScanStats, StatementTime, TableInput,
+    Target, stack_for,
 };
 use snowmock_sql::{BindLiteral, ObjName, SqlQuery, VariableRef};
 use snowmock_storage::PartitionInfo;
@@ -633,6 +633,26 @@ impl CatalogExec<'_> {
             // INSERT ... VALUES reads no table.
             scan: (inserted.scan.partitions_total > 0).then_some(inserted.scan),
         }))
+    }
+
+    /// The values of `source` that an INSERT of it into `columns` of `table`
+    /// fails on, with their places among the columns and the rows' numbers,
+    /// which are the last column of `source`. For a `COPY`.
+    pub(crate) fn refused_by(
+        &self,
+        table: &ObjName,
+        columns: &[String],
+        source: &SqlQuery,
+    ) -> SfResult<Vec<(usize, Refused)>> {
+        let (target, input) = self.insert_target(table)?;
+        let positions = column_positions(&target, columns)?;
+        let bound = self.bound(source)?;
+        let (sql, tables) = self.prepare(&bound, "INSERT", Some(&input))?;
+        let planning = self.planning(stack_for(&sql, &tables));
+        let time = self.statement_time();
+        let target = written_table(&input);
+        self.engine
+            .refused_values(target, positions, &sql, tables, time, planning)
     }
 
     /// Has the engine write the rows of `sql` for `input`. `typed` is a
