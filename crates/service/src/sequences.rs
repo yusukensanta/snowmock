@@ -17,8 +17,8 @@ use snowmock_core::stack::{ORDINARY, on_stack};
 use snowmock_core::{SfError, SfResult, SfType};
 use snowmock_exec::Sequences;
 use snowmock_sql::{
-    DefaultOf, EngineExpr, ObjName, SequenceName, SqlQuery, default_reference, engine_expr,
-    engine_expr_with_sequences, expr_sequences, is_large, nextval_call, stack_size,
+    DefaultOf, EngineExpr, ObjName, Relation, SequenceName, SqlQuery, default_reference,
+    engine_expr, engine_expr_with_sequences, expr_sequences, is_large, nextval_call, stack_size,
 };
 
 use crate::catalog_exec::CatalogExec;
@@ -98,34 +98,47 @@ impl CatalogExec<'_> {
         self.store.object(&key(&full)).ok().flatten().map(|_| full)
     }
 
-    /// Whether `<name>.NEXTVAL` is a column of a relation of `query`: it wins
+    /// Whether `<name>.NEXTVAL` is a column of one of `relations`: it wins
     /// over a sequence of the same name, and only a relation that has the
     /// column does (recorded 2026-12-25).
-    fn names_a_column(&self, query: &SqlQuery, name: &ObjName) -> bool {
+    fn names_a_column(&self, relations: &[Relation], name: &ObjName) -> bool {
         let full = |name: &ObjName| self.resolve_table(name, "SELECT").ok();
-        let has_it = |table: &ObjName| {
-            full(table)
-                .and_then(|(d, s, t)| self.store.table(&d, &s, &t).ok().flatten())
-                .is_some_and(|t| t.columns.iter().any(|c| c.name == "NEXTVAL"))
-        };
-        query.relations().iter().any(|relation| {
-            let named = match (&relation.alias, name.0.as_slice(), &relation.table) {
+        let own = full(name);
+        relations.iter().filter(|r| r.has_nextval).any(|relation| {
+            match (&relation.alias, name.0.as_slice(), &relation.table) {
                 (Some(alias), [one], _) => alias == one,
                 (None, [one], Some(table)) => table.last() == one,
-                (None, _, Some(table)) => full(name).is_some() && full(name) == full(table),
+                (None, _, Some(table)) => own.is_some() && own == full(table),
                 _ => false,
-            };
-            named && (relation.nextval.known || relation.nextval.tables.iter().any(has_it))
+            }
         })
     }
 
     /// `query` with its references to sequences as calls of the engine's
     /// function; `None` when it has none.
     pub(crate) fn with_sequences(&self, query: &SqlQuery) -> Option<SqlQuery> {
-        let sequences: Vec<(ObjName, SequenceName)> = query
-            .sequence_candidates()
+        let candidates = query.sequence_candidates();
+        if candidates.is_empty() {
+            return None;
+        }
+        // A statement can read a table many times.
+        let known: RefCell<BTreeMap<Vec<String>, bool>> = RefCell::default();
+        let has_nextval = |table: &ObjName| {
+            if let Some(has) = known.borrow().get(&table.0) {
+                return *has;
+            }
+            let has = self
+                .resolve_table(table, "SELECT")
+                .ok()
+                .and_then(|(d, s, t)| self.store.table(&d, &s, &t).ok().flatten())
+                .is_some_and(|t| t.columns.iter().any(|c| c.name == "NEXTVAL"));
+            known.borrow_mut().insert(table.0.clone(), has);
+            has
+        };
+        let relations = query.relations(&has_nextval);
+        let sequences: Vec<(ObjName, SequenceName)> = candidates
             .into_iter()
-            .filter(|name| !self.names_a_column(query, name))
+            .filter(|name| !self.names_a_column(&relations, name))
             .filter_map(|name| self.sequence(&name, None).map(|full| (name, full)))
             .collect();
         if sequences.is_empty() {
@@ -607,6 +620,8 @@ mod tests {
             "select x.nextval from (select 42) x(nextval)",
             "with x(nextval) as (select 42 a) select x.nextval from x",
             "select x.nextval from (values (42)) x(nextval)",
+            "select max(nextval) from (select x.nextval from \
+             (select 1 a union all by name select 42 nextval) x)",
             "select x.nextval from (select y.* from one join nextvals y on true) x",
             "select x.nextval from (select * from (one cross join nextvals)) x",
             "select x.nextval from (select * rename (a as nextval) from one) x",
