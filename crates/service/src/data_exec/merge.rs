@@ -23,7 +23,7 @@ use crate::catalog_exec::{CatalogExec, Output};
 /// `000904` for a column the table does not have, `002025` for one named
 /// twice, `002020` for an `INSERT` with another number of values than columns.
 fn actions(target: &Table, clauses: &[MergeClause]) -> SfResult<(Vec<MergeAction>, Vec<usize>)> {
-    let first = target.columns.len() + 3;
+    let first = first_value(target);
     let values: usize = clauses
         .iter()
         .map(|clause| match clause {
@@ -93,6 +93,12 @@ fn actions(target: &Table, clauses: &[MergeClause]) -> SfResult<(Vec<MergeAction
         });
     }
     Ok((actions, defaults))
+}
+
+/// The place of the first value column in a source: after the target's
+/// columns and the three that say what a row is.
+fn first_value(target: &Table) -> usize {
+    target.columns.len() + 3
 }
 
 /// The counts a `MERGE` returns: one for each kind of action its clauses name.
@@ -259,6 +265,7 @@ impl CatalogExec<'_> {
         for _ in 0..CHANGE_ATTEMPTS {
             let (target, input) = self.changed_table(merge)?;
             let merge = self.named(merge, &target)?;
+            let first = first_value(&target);
             let (actions, defaults) = actions(&target, &merge.clauses)?;
             let bound = self.bound(&merge.source)?;
             let (sql, tables) = self.prepare(&bound, action, Some(&input))?;
@@ -271,6 +278,7 @@ impl CatalogExec<'_> {
                 written_table(&input),
                 snowmock_exec::Merge {
                     actions,
+                    constants: merge.constants.iter().map(|c| first + c).collect(),
                     error_on_nondeterministic,
                 },
                 &sql,

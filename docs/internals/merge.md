@@ -64,7 +64,6 @@ A partition is never edited, so a `MERGE`, an `UPDATE` and a `DELETE` all write 
   - a random value or a sequence in a clause's `AND` condition, which is computed more than once. Snowflake accepts a sequence there (recorded);
   - in a `MERGE` with a `WHEN NOT MATCHED` clause, a subquery in `ON` that depends on the source's columns (`exists (select 1 from u where u.id = s.id)`), or one beside a source with a random value or a sequence (not recorded). A subquery that depends on the target, or on neither, works. One that names a source column without its table isn't recognised and fails in the engine, which can be `000904`;
   - `MERGE … WHEN NOT MATCHED BY SOURCE` or `BY TARGET` (not recorded);
-  - a `VARIANT` value for a column of another type without a cast, which Snowflake converts;
   - `TIMESTAMP_TZ` columns with data, Time Travel and `SAMPLE` on either side, as in a `SELECT`.
 - snowmock accepts what Snowflake refuses in two places: `WHEN MATCHED AND 1` runs, where Snowflake fails with `001044`; and an `UPDATE` clause's value isn't computed for a row that the clause's `AND` excludes, where Snowflake can fail on it.
 - In a `MERGE` with a `WHEN NOT MATCHED` clause the conditions of `ON` don't guard each other: `on s.k = 'n' and s.v::int = t.id` can fail for a row whose `k` isn't `'n'`. What Snowflake does there isn't recorded.

@@ -16,9 +16,11 @@
 //! column's cells, and [`super::lateral`] lets the subquery read the row
 //! beside it.
 //!
-//! An array gives a row for each element (`INDEX`, and `[i]` in `PATH`), an
-//! object one for each attribute (`KEY`, and the key in `PATH`), anything
-//! else none. `OUTER` gives one row of NULLs where there would be none.
+//! What the rows are was recorded 2026-12-25. An array gives a row for each
+//! element (`INDEX`, and `[i]` in `PATH`) but the places that hold a SQL NULL,
+//! an object one for each attribute (`KEY`, and the key in `PATH`), anything
+//! else none. `OUTER` gives one row where there would be none: with `PATH` and
+//! `THIS` for an empty array or object, all NULL but for `SEQ` otherwise.
 //! `RECURSIVE` follows each element that is an array or object, depth first.
 //! `MODE` limits the rows to those of objects or of arrays.
 
@@ -83,12 +85,38 @@ enum Mode {
     Both,
 }
 
-/// The constant arguments of one `FLATTEN`.
-#[derive(Debug, Clone)]
-struct Options {
+/// Where in its input a `FLATTEN` starts.
+#[derive(Debug, Clone, Default)]
+struct Start {
     path: Vec<Key>,
-    /// The path as written, which starts each row's `PATH`.
+    /// The path as `PATH` writes it, which starts each row's.
     prefix: String,
+}
+
+impl Start {
+    /// The place that the argument `PATH` names; `None` is the input itself.
+    fn at(path: Option<&str>) -> SfResult<Self> {
+        let Some(path) = path.filter(|p| !p.is_empty()) else {
+            return Ok(Self::default());
+        };
+        let keys = parse_path(path).map_err(|_| {
+            SfError::new(
+                "100073",
+                "22000",
+                format!("Bad compound object's field path name '{path}' in FLATTEN"),
+            )
+        })?;
+        let prefix = keys.iter().fold(String::new(), |prefix, key| match key {
+            Key::Name(name) => key_step(&prefix, name),
+            Key::Index(i) => format!("{prefix}[{i}]"),
+        });
+        Ok(Self { path: keys, prefix })
+    }
+}
+
+/// The constant arguments of one `FLATTEN`.
+#[derive(Debug, Clone, Copy)]
+struct Options {
     outer: bool,
     recursive: bool,
     mode: Mode,
@@ -146,8 +174,8 @@ fn key_step(prefix: &str, key: &str) -> String {
     let plain = key
         .chars()
         .next()
-        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-        && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        .is_some_and(|c| c.is_alphabetic() || c == '_')
+        && key.chars().all(|c| c.is_alphanumeric() || c == '_');
     if !plain {
         format!("{prefix}['{}']", key.replace('\'', "\\'"))
     } else if prefix.is_empty() {
@@ -158,7 +186,7 @@ fn key_step(prefix: &str, key: &str) -> String {
 }
 
 /// The rows of `value`, whose path so far is `prefix`.
-fn expand(value: &Json, prefix: &str, options: &Options, rows: &mut Rows<'_>) {
+fn expand(value: &Json, prefix: &str, options: Options, rows: &mut Rows<'_>) {
     let this: Option<Arc<str>> = rows.wants(Column::This).then(|| Arc::from(value.stored()));
     let mut child = |key: Option<&str>, index: Option<usize>, path: String, item: &Json| {
         if rows.left.is_none() {
@@ -168,8 +196,7 @@ fn expand(value: &Json, prefix: &str, options: &Options, rows: &mut Rows<'_>) {
             key: key.filter(|_| rows.wants(Column::Key)).map(str::to_string),
             path: rows.wants(Column::Path).then(|| path.clone()),
             index: index.and_then(|i| i64::try_from(i).ok()),
-            // A place that holds a SQL NULL has no value.
-            value: (rows.wants(Column::Value) && *item != Json::Undefined).then(|| item.stored()),
+            value: rows.wants(Column::Value).then(|| item.stored()),
             this: this.clone(),
         });
         if options.recursive {
@@ -178,7 +205,8 @@ fn expand(value: &Json, prefix: &str, options: &Options, rows: &mut Rows<'_>) {
     };
     match value {
         Json::Array(items) if options.mode != Mode::Object => {
-            for (i, item) in items.iter().enumerate() {
+            let held = |(_, item): &(usize, &Json)| **item != Json::Undefined;
+            for (i, item) in items.iter().enumerate().filter(held) {
                 child(None, Some(i), format!("{prefix}[{i}]"), item);
             }
         }
@@ -196,7 +224,8 @@ fn expand(value: &Json, prefix: &str, options: &Options, rows: &mut Rows<'_>) {
 /// is more.
 fn rows(
     input: Option<Json>,
-    options: &Options,
+    start: &Start,
+    options: Options,
     want: &[Column],
     left: &mut usize,
 ) -> Option<Vec<Row>> {
@@ -206,17 +235,27 @@ fn rows(
         left: Some(*left),
     };
     let at_path = match input {
-        Some(value) if options.path.is_empty() => Some(value),
-        Some(value) => walk(value, &options.path),
+        Some(value) => walk(value, &start.path),
         None => None,
     };
-    if let Some(value) = at_path {
-        expand(&value, &options.prefix, options, &mut out);
+    if let Some(value) = &at_path {
+        expand(value, &start.prefix, options, &mut out);
+    }
+    if out.made.is_empty() && options.outer {
+        let empty = at_path.filter(|v| match v {
+            Json::Array(items) => items.is_empty(),
+            Json::Object(pairs) => pairs.is_empty(),
+            _ => false,
+        });
+        out.push(Row {
+            path: (empty.is_some() && want.contains(&Column::Path)).then(|| start.prefix.clone()),
+            this: empty
+                .filter(|_| want.contains(&Column::This))
+                .map(|v| Arc::from(v.stored())),
+            ..Row::default()
+        });
     }
     *left = out.left?;
-    if out.made.is_empty() && options.outer {
-        out.made.push(Row::default());
-    }
     Some(out.made)
 }
 
@@ -233,52 +272,64 @@ fn refused(what: &str) -> DataFusionError {
     sf(SfError::not_supported(what))
 }
 
-/// The options from the function's constant arguments 1 to 4.
+/// `001007`: an argument of a type that the parameter `name` doesn't take.
+fn wrong_type(ty: &DataType, constant: Option<&ScalarValue>, name: &str) -> DataFusionError {
+    let shown = match constant {
+        Some(ScalarValue::Int64(Some(n))) => {
+            format!("NUMBER({},0)", n.unsigned_abs().to_string().len())
+        }
+        Some(value) if matches!(value.try_as_str(), Some(Some(_))) => format!(
+            "VARCHAR({})",
+            crate::literal::length(value).unwrap_or_default()
+        ),
+        _ => crate::sf_type_of(ty).map_or_else(|_| ty.to_string(), |t| t.to_string()),
+    };
+    sf(SfError::new(
+        "001007",
+        "22023",
+        format!("SQL compilation error:\ninvalid type [{shown}] for parameter '{name}'"),
+    ))
+}
+
+/// The options from the function's constant arguments 2 to 4. A NULL is the
+/// default.
 fn options(args: &[Option<&ScalarValue>]) -> Result<Options> {
-    let text = |v: Option<&ScalarValue>| match v {
-        Some(v) if v.is_null() => Some(None),
-        Some(v) => v.try_as_str().map(|s| s.map(str::to_string)),
-        None => None,
-    };
-    let flag = |v: Option<&ScalarValue>| match v {
-        Some(ScalarValue::Boolean(Some(b))) => Some(*b),
-        _ => None,
-    };
-    let [path, outer, recursive, mode] = args else {
+    let [outer, recursive, mode] = args else {
         return Err(refused("FLATTEN with these arguments"));
     };
-    let Some(path) = text(*path) else {
-        return Err(refused("FLATTEN with a PATH that is not a constant string"));
+    let flag = |value: Option<&ScalarValue>, name: &str| match value {
+        Some(ScalarValue::Boolean(Some(b))) => Ok(*b),
+        Some(value) if value.is_null() => Ok(false),
+        Some(value) => Err(wrong_type(&value.data_type(), Some(value), name)),
+        None => Err(refused(&format!(
+            "FLATTEN with an {} that is not a constant",
+            name.to_ascii_uppercase()
+        ))),
     };
-    let prefix = path.unwrap_or_default();
-    let (Some(outer), Some(recursive)) = (flag(*outer), flag(*recursive)) else {
-        return Err(refused(
-            "FLATTEN with an OUTER or RECURSIVE that is not TRUE or FALSE",
-        ));
-    };
-    let mode = match text(*mode)
-        .flatten()
-        .map(|m| m.to_ascii_uppercase())
-        .as_deref()
-    {
-        Some("OBJECT") => Mode::Object,
-        Some("ARRAY") => Mode::Array,
-        Some("BOTH") => Mode::Both,
-        _ => {
-            return Err(refused(
-                "FLATTEN with a MODE that is not 'OBJECT', 'ARRAY' or 'BOTH'",
-            ));
-        }
+    let mode = match mode {
+        Some(value) if value.is_null() => Mode::Both,
+        Some(value) => match value.try_as_str().flatten() {
+            Some(text) => match text.to_ascii_uppercase().as_str() {
+                "OBJECT" => Mode::Object,
+                "ARRAY" => Mode::Array,
+                "BOTH" => Mode::Both,
+                _ => {
+                    return Err(sf(SfError::new(
+                        "001043",
+                        "22023",
+                        format!(
+                            "SQL compilation error:\nBad flattening mode '{text}' (not 'BOTH', 'ARRAY', or 'OBJECT')"
+                        ),
+                    )));
+                }
+            },
+            None => return Err(wrong_type(&value.data_type(), Some(value), "mode")),
+        },
+        None => return Err(refused("FLATTEN with a MODE that is not a constant")),
     };
     Ok(Options {
-        path: if prefix.is_empty() {
-            Vec::new()
-        } else {
-            parse_path(&prefix).map_err(sf)?
-        },
-        prefix,
-        outer,
-        recursive,
+        outer: flag(*outer, "outer")?,
+        recursive: flag(*recursive, "recursive")?,
         mode,
     })
 }
@@ -368,13 +419,33 @@ impl ScalarUDFImpl for Flatten {
     }
 
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
-        let input = args.arg_fields.first().map(|f| f.data_type());
-        if !input.is_some_and(|t| Kind::of(t).is_some() || *t == DataType::Null) {
-            return Err(refused(
-                "FLATTEN of a value that is not a VARIANT, OBJECT or ARRAY",
-            ));
+        let constant = |i: usize| args.scalar_arguments.get(i).copied().flatten();
+        for (i, name) in [(0, "input"), (1, "path")] {
+            let Some(ty) = args.arg_fields.get(i).map(|f| f.data_type()) else {
+                return Err(refused("FLATTEN without an INPUT"));
+            };
+            let fits = match i {
+                0 => Kind::of(ty).is_some(),
+                _ => matches!(
+                    ty,
+                    DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+                ),
+            };
+            if !fits && *ty != DataType::Null {
+                return Err(wrong_type(ty, constant(i), name));
+            }
         }
-        options(args.scalar_arguments.get(1..5).unwrap_or_default())?;
+        if constant(1).is_none() {
+            return Err(sf(SfError::new(
+                "001015",
+                "22023",
+                format!(
+                    "SQL compilation error:\nargument 2 to function FLATTEN_STRUCT needs to be constant, found '{}'",
+                    args.arg_fields[1].name()
+                ),
+            )));
+        }
+        options(args.scalar_arguments.get(2..5).unwrap_or_default())?;
         let column = args
             .scalar_arguments
             .get(5)
@@ -399,7 +470,7 @@ impl ScalarUDFImpl for Flatten {
                 ColumnarValue::Array(_) => None,
             })
             .collect();
-        let options = options(constants.get(1..5).unwrap_or_default())?;
+        let options = options(constants.get(2..5).unwrap_or_default())?;
         let column = constants
             .get(5)
             .copied()
@@ -407,10 +478,13 @@ impl ScalarUDFImpl for Flatten {
             .and_then(|c| c.try_as_str().flatten())
             .and_then(Column::named)
             .ok_or_else(|| refused("FLATTEN without its column"))?;
-        let Some(input) = args.args.first() else {
-            return Err(refused("FLATTEN without an INPUT"));
+        let [input, ColumnarValue::Scalar(path), ..] = args.args.as_slice() else {
+            return Err(refused(
+                "FLATTEN without an INPUT or with a PATH that changes",
+            ));
         };
         let input = input.to_array(args.number_rows)?;
+        let start = Start::at(path.try_as_str().flatten()).map_err(sf)?;
         let column_of = Kind::of(input.data_type()).map(|_| input.as_struct());
         let mut left = MOST_TEXT;
         let mut rows_of = Vec::with_capacity(input.len());
@@ -420,7 +494,7 @@ impl ScalarUDFImpl for Flatten {
                 .map(json::read)
                 .transpose()
                 .map_err(sf)?;
-            let Some(rows) = rows(value, &options, &[column], &mut left) else {
+            let Some(rows) = rows(value, &start, options, &[column], &mut left) else {
                 return Err(refused(
                     "a FLATTEN with a column of more than 1 GiB for one batch of rows",
                 ));
@@ -450,15 +524,15 @@ mod tests {
     #[test]
     fn the_text_of_every_column_counts() {
         let options = Options {
-            path: Vec::new(),
-            prefix: String::new(),
             outer: false,
             recursive: true,
             mode: Mode::Both,
         };
         // PATH: `long`, `long[0]`, `long[1]`. KEY: `long`. VALUE: `[1,2]`, `1`, `2`.
         // THIS: the object once, the array twice.
-        let doc = json::parse(r#"{"long": [1, 2]}"#, Duplicates::Reject).unwrap();
+        let doc = json::parse(r#"{"long": [1, 2]}"#, Duplicates::Reject)
+            .unwrap()
+            .unwrap();
         for (column, length) in [
             (Column::Path, 18),
             (Column::Key, 4),
@@ -467,7 +541,8 @@ mod tests {
             (Column::Index, 0),
         ] {
             let made = |mut left: usize| {
-                let made = rows(Some(doc.clone()), &options, &[column], &mut left);
+                let start = Start::default();
+                let made = rows(Some(doc.clone()), &start, options, &[column], &mut left);
                 made.map(|rows| (rows.len(), left))
             };
             assert_eq!(made(length + 1), Some((3, 1)), "{column:?}");
@@ -479,19 +554,14 @@ mod tests {
 
     fn flat(text: &str, path: &str, outer: bool, recursive: bool, mode: Mode) -> Vec<String> {
         let options = Options {
-            path: if path.is_empty() {
-                Vec::new()
-            } else {
-                parse_path(path).unwrap()
-            },
-            prefix: path.to_string(),
             outer,
             recursive,
             mode,
         };
         rows(
-            Some(json::parse(text, Duplicates::Reject).unwrap()),
-            &options,
+            json::parse(text, Duplicates::Reject).unwrap(),
+            &Start::at(Some(path)).unwrap(),
+            options,
             &ALL,
             &mut MOST_TEXT.clone(),
         )
@@ -525,7 +595,33 @@ mod tests {
             ),
             ["a|a|-|[1,2]", "b|b|-|1", "x y|['x y']|-|0"]
         );
-        for scalar in ["1", "\"s\"", "null", "[]", "{}"] {
+        for (empty, outer) in [("[]", "-||-|-"), ("{}", "-||-|-")] {
+            assert_eq!(flat(empty, "", false, false, Mode::Both), [""; 0]);
+            assert_eq!(flat(empty, "", true, false, Mode::Both), [outer]);
+        }
+        // A SQL NULL in an array has no row; the names of keys as recorded.
+        assert_eq!(
+            flat("[1,,2]", "", false, false, Mode::Both),
+            ["-|[0]|0|1", "-|[2]|2|2"]
+        );
+        let names = r#"{"1x":1,"A$":1,"a.b":1,"it's":1,"select":1,"é":1,"":1}"#;
+        let paths: Vec<String> = flat(names, "", false, false, Mode::Both)
+            .iter()
+            .map(|row| row.split('|').nth(1).unwrap().to_string())
+            .collect();
+        assert_eq!(
+            paths,
+            [
+                "['']",
+                "['1x']",
+                "['A$']",
+                "['a.b']",
+                "['it\\'s']",
+                "select",
+                "é"
+            ]
+        );
+        for scalar in ["1", "\"s\"", "null"] {
             assert!(
                 flat(scalar, "", false, false, Mode::Both).is_empty(),
                 "{scalar}"

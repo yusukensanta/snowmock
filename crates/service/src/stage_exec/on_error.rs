@@ -1242,6 +1242,16 @@ mod tests {
             ("time", "zz", "100108 22007 Time 'zz' is not recognized"),
             ("variant", "{bad", "100069 22P02 Error parsing JSON: {bad"),
             ("array", "zz", "100069 22P02 Error parsing JSON: zz"),
+            (
+                "binary",
+                "zz",
+                "100115 22000 The following string is not a legal hex-encoded value: 'zz'",
+            ),
+            (
+                "binary(2)",
+                "abcdef",
+                "100145 22000 Binary value 'ABCDEF' is too long and would be truncated",
+            ),
         ] {
             f.run(&format!("create or replace table y (k int, v {ty})"));
             f.put(

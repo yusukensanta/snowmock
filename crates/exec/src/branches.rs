@@ -29,12 +29,13 @@ use datafusion::logical_expr::{
 };
 
 use crate::arith::Fixed;
+use crate::format_funcs;
 use crate::iff::{self, Branch};
 use crate::lazy;
 use crate::widths::{self, Rule, Width};
 
 /// The name of the function the query rewrite wraps each `CASE` in.
-const CASE: &str = "snowmock_case";
+pub(crate) const CASE: &str = "snowmock_case";
 
 /// The functions to register in every engine session.
 pub(crate) fn functions() -> Vec<ScalarUDF> {
@@ -154,7 +155,7 @@ impl ExprPlanner for Planner {
                     case => case,
                 };
                 return Ok(PlannerResult::Planned(match width {
-                    Some(_) => widths::tag(&self.width, case, width),
+                    Some(_) => format_funcs::tag(&self.width, case, width),
                     None => case,
                 }));
             }
@@ -195,11 +196,14 @@ impl ExprPlanner for Planner {
             }
         }
         let call = Expr::ScalarFunction(ScalarFunction::new_udf(expr.func, args));
-        // Tagged even without a width, which drops any one branch's.
-        let tagged = widths::tag(&self.width, call, width);
-        Ok(PlannerResult::Planned(
-            self.nullable.call(vec![tagged, lit(nullable)]),
-        ))
+        let call = self.nullable.call(vec![call, lit(nullable)]);
+        // Tagged even without a width, which drops any one branch's. The tag
+        // is outermost, where a conditional around this one looks for it.
+        Ok(PlannerResult::Planned(format_funcs::tag(
+            &self.width,
+            call,
+            width,
+        )))
     }
 }
 

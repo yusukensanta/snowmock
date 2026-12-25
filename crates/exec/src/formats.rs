@@ -1,7 +1,7 @@
 //! Snowflake's date and time format strings, read and applied to text.
 //!
-//! [`Format::new`] takes a format string apart and [`Format::parse`] reads a
-//! text with it. All of it was recorded on Snowflake 10.44 on 2026-12-25 (#355,
+//! [`Format::new`] takes a format string apart, [`Format::parse`] reads a text
+//! with it and [`Format::write`] writes one. All of it was recorded on Snowflake 10.44 on 2026-12-25 (#355,
 //! #428):
 //!
 //! - Elements match in any case and the longest one wins, so `MMM` is `MM` and
@@ -13,8 +13,19 @@
 //!   the end of the text are skipped.
 //! - What the format doesn't name is taken from 1970-01-01 00:00:00, and an
 //!   element that comes twice counts the second time.
+//! - Names are written in one case (`Mar`, `March`, `Thu`, `PM`), however the
+//!   element is written. An offset of zero is `Z`, whatever the elements for it.
+
+use std::fmt::Write as _;
 
 use crate::date_trunc::{civil_from_days, days_from_civil};
+
+/// Whether a number is written with a leading zero.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Pad {
+    Zero,
+    None,
+}
 
 /// An element of a format.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,22 +38,23 @@ pub(crate) enum Element {
     Month,
     /// `MON` and `MMMM`, which read the same names. True for the full one.
     MonthName(bool),
-    /// `DD` and `D`.
-    Day,
+    /// `DD`, and `D`, which is written without a leading zero.
+    Day(Pad),
     /// `DY`. The name must be a day's, not that of the date.
     Weekday,
-    /// `HH24`, `HH` and `H`.
-    Hour,
+    /// `HH24` and `HH`, and `H` without a leading zero.
+    Hour(Pad),
     /// `HH12`.
     HalfDayHour,
     /// `AM` and `PM`, which mean the same.
     HalfDay,
     /// `MI`.
     Minute,
-    /// `SS` and `S`.
-    Second,
-    /// `FF` and `FF0` to `FF9`, which read any number of digits.
-    Fraction,
+    /// `SS`, and `S` without a leading zero.
+    Second(Pad),
+    /// `FF0` to `FF9`, and `FF`, which writes as many digits as the value's type
+    /// has. All read any number of digits.
+    Fraction(Option<u8>),
     /// `TZH`: hours, maybe with a sign, or `Z`.
     OffsetHour,
     /// `TZM`, also after a `:` that belongs to it.
@@ -54,7 +66,7 @@ pub(crate) enum Element {
 }
 
 /// Element names, a longer one before any that it starts with.
-const NAMES: [(&str, Element); 28] = [
+const NAMES: [(&str, Element); 32] = [
     ("YYYY", Element::Year),
     ("UUUU", Element::Year),
     ("YY", Element::ShortYear),
@@ -63,25 +75,29 @@ const NAMES: [(&str, Element); 28] = [
     ("MON", Element::MonthName(false)),
     ("MM", Element::Month),
     ("MI", Element::Minute),
-    ("DD", Element::Day),
+    ("DD", Element::Day(Pad::Zero)),
     ("DY", Element::Weekday),
-    ("D", Element::Day),
-    ("HH24", Element::Hour),
+    ("D", Element::Day(Pad::None)),
+    ("HH24", Element::Hour(Pad::Zero)),
     ("HH12", Element::HalfDayHour),
-    ("HH", Element::Hour),
-    ("H", Element::Hour),
+    ("HH", Element::Hour(Pad::Zero)),
+    ("H", Element::Hour(Pad::None)),
     ("AM", Element::HalfDay),
     ("PM", Element::HalfDay),
-    ("SS", Element::Second),
-    ("S", Element::Second),
+    ("SS", Element::Second(Pad::Zero)),
+    ("S", Element::Second(Pad::None)),
     ("TZH", Element::OffsetHour),
-    ("FF0", Element::Fraction),
-    ("FF1", Element::Fraction),
-    ("FF2", Element::Fraction),
-    ("FF3", Element::Fraction),
-    ("FF6", Element::Fraction),
-    ("FF9", Element::Fraction),
-    ("FF", Element::Fraction),
+    ("FF0", Element::Fraction(Some(0))),
+    ("FF1", Element::Fraction(Some(1))),
+    ("FF2", Element::Fraction(Some(2))),
+    ("FF3", Element::Fraction(Some(3))),
+    ("FF4", Element::Fraction(Some(4))),
+    ("FF5", Element::Fraction(Some(5))),
+    ("FF6", Element::Fraction(Some(6))),
+    ("FF7", Element::Fraction(Some(7))),
+    ("FF8", Element::Fraction(Some(8))),
+    ("FF9", Element::Fraction(Some(9))),
+    ("FF", Element::Fraction(None)),
     (" ", Element::Space),
 ];
 
@@ -174,7 +190,7 @@ impl Format {
         while let Some(element) = elements.next() {
             // A fraction may be missing with its point.
             if *element == Element::Char('.')
-                && elements.peek() == Some(&&Element::Fraction)
+                && matches!(elements.peek(), Some(Element::Fraction(_)))
                 && !cursor.text.starts_with('.')
             {
                 elements.next();
@@ -186,6 +202,88 @@ impl Format {
             return None;
         }
         found.moment()
+    }
+}
+
+/// A date and time to write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Written {
+    /// Days since 1970.
+    pub days: i64,
+    /// Nanoseconds since midnight.
+    pub nanos: i64,
+    /// Minutes east of UTC.
+    pub offset: i32,
+    /// How many digits the fraction has in the value's type.
+    pub scale: u8,
+}
+
+impl Format {
+    /// The text of `value`.
+    pub(crate) fn write(&self, value: &Written) -> String {
+        let (year, month, day) = civil_from_days(value.days);
+        let seconds = value.nanos / 1_000_000_000;
+        let (hour, minute, second) = (seconds / 3_600, seconds / 60 % 60, seconds % 60);
+        let fraction = format!("{:09}", value.nanos % 1_000_000_000);
+        let number = |n: i64, pad: Pad| match pad {
+            Pad::Zero => format!("{n:02}"),
+            Pad::None => n.to_string(),
+        };
+        let name = |names: &[&'static str], at: i64| {
+            usize::try_from(at)
+                .ok()
+                .and_then(|at| names.get(at).copied())
+                .unwrap_or("")
+        };
+        let mut out = String::new();
+        for element in &self.0 {
+            match element {
+                Element::Year if year < 0 => out.push_str(&year.to_string()),
+                Element::Year => {
+                    let _ = write!(out, "{year:04}");
+                }
+                Element::ShortYear => out.push_str(&number(year.rem_euclid(100), Pad::Zero)),
+                Element::Month => out.push_str(&number(month, Pad::Zero)),
+                Element::MonthName(full) => {
+                    let name = name(&MONTHS, month - 1);
+                    out.push_str(if *full {
+                        name
+                    } else {
+                        name.get(..3).unwrap_or(name)
+                    });
+                }
+                Element::Day(pad) => out.push_str(&number(day, *pad)),
+                Element::Weekday => {
+                    // 1970-01-01 was a Thursday.
+                    let name = name(&DAYS, (value.days + 3).rem_euclid(7));
+                    out.push_str(name.get(..3).unwrap_or(name));
+                }
+                Element::Hour(pad) => out.push_str(&number(hour, *pad)),
+                Element::HalfDayHour => {
+                    out.push_str(&number((hour + 11) % 12 + 1, Pad::Zero));
+                }
+                Element::HalfDay => out.push_str(if hour < 12 { "AM" } else { "PM" }),
+                Element::Minute => out.push_str(&number(minute, Pad::Zero)),
+                Element::Second(pad) => out.push_str(&number(second, *pad)),
+                Element::Fraction(digits) => {
+                    let digits = usize::from(digits.unwrap_or(value.scale).min(9));
+                    out.push_str(&fraction[..digits]);
+                }
+                Element::OffsetHour if value.offset == 0 => out.push('Z'),
+                Element::OffsetHour => {
+                    let sign = if value.offset < 0 { '-' } else { '+' };
+                    let _ = write!(out, "{sign}{:02}", value.offset.abs() / 60);
+                }
+                Element::OffsetMinute { .. } if value.offset == 0 => {}
+                Element::OffsetMinute { colon } => {
+                    let colon = if *colon { ":" } else { "" };
+                    let _ = write!(out, "{colon}{:02}", value.offset.abs() % 60);
+                }
+                Element::Space => out.push(' '),
+                Element::Char(c) => out.push(*c),
+            }
+        }
+        out
     }
 }
 
@@ -282,11 +380,11 @@ impl Found {
             }
             Element::Month => self.month = Some(cursor.two(1..=12)?),
             Element::MonthName(_) => self.month = Some(cursor.name(&MONTHS)? + 1),
-            Element::Day => self.day = Some(cursor.two(1..=31)?),
+            Element::Day(_) => self.day = Some(cursor.two(1..=31)?),
             Element::Weekday => {
                 cursor.name(&DAYS)?;
             }
-            Element::Hour => {
+            Element::Hour(_) => {
                 self.hour = Some(cursor.two(0..=23)?);
                 self.twelve = false;
             }
@@ -302,8 +400,8 @@ impl Found {
                 cursor.skip(2);
             }
             Element::Minute => self.minute = cursor.two(0..=59)?,
-            Element::Second => self.second = cursor.two(0..=59)?,
-            Element::Fraction => {
+            Element::Second(_) => self.second = cursor.two(0..=59)?,
+            Element::Fraction(_) => {
                 let digits = cursor.text.bytes().take_while(u8::is_ascii_digit).count();
                 self.fraction = 0;
                 for at in 0..9 {
@@ -362,5 +460,118 @@ impl Found {
             offset,
             bare: self.bare,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    const RECORDED: &str = include_str!("formats_recorded.txt");
+
+    /// 2026-03-05.
+    const DAYS: i64 = 20_517;
+    /// 16:07:08.123456789.
+    const NANOS: i64 = 58_028_123_456_789;
+
+    fn cases(kind: &str) -> Vec<Vec<&'static str>> {
+        let lines = RECORDED.lines().filter_map(|l| l.strip_prefix(kind));
+        lines
+            .map(|line| {
+                let line = line.strip_prefix(" `").unwrap().strip_suffix('`').unwrap();
+                line.split("` `").collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn values_are_written_as_recorded() {
+        let at = |days, nanos, scale| Written {
+            days,
+            nanos,
+            offset: 0,
+            scale,
+        };
+        let mut wrong = Vec::new();
+        for case in cases("write") {
+            let [format, timestamp, date] = case[..] else {
+                panic!("{case:?}")
+            };
+            // Snowflake's output for these isn't understood. `TO_CHAR` refuses them.
+            if format.contains('%') {
+                continue;
+            }
+            let format = Format::new(format);
+            let got = [
+                format.write(&at(DAYS, NANOS, 9)),
+                format.write(&at(DAYS, 0, 0)),
+            ];
+            if got != [timestamp, date] {
+                wrong.push(format!("{case:?}: {got:?}"));
+            }
+        }
+        for case in cases("time") {
+            let got = Format::new(case[0]).write(&at(0, NANOS, 9));
+            if got != case[1] {
+                wrong.push(format!("{case:?}: {got:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    #[test]
+    fn years_offsets_and_scales_are_written_as_recorded() {
+        let write = |format: &str, year, offset, scale| {
+            Format::new(format).write(&Written {
+                days: days_from_civil(year, 3, 5),
+                nanos: NANOS,
+                offset,
+                scale,
+            })
+        };
+        for (format, year, offset, scale, want) in [
+            ("YYYY-MM-DD", 12026, 0, 0, "12026-03-05"),
+            ("YYYY YY", 26, 0, 0, "0026 26"),
+            ("YYYY YY", -26, 0, 0, "-26 74"),
+            ("TZH TZHTZM TZH:TZM", 2026, 540, 9, "+09 +0900 +09:00"),
+            ("TZHTZM", 2026, -210, 9, "-0330"),
+            ("FF", 2026, 0, 3, "123"),
+            ("SS.FF", 2026, 0, 0, "08."),
+        ] {
+            assert_eq!(write(format, year, offset, scale), want, "{format} {year}");
+        }
+    }
+
+    #[test]
+    fn texts_are_read_as_recorded() {
+        let mut wrong = Vec::new();
+        for case in cases("read") {
+            let [text, format, want] = case[..] else {
+                panic!("{case:?}")
+            };
+            if format.eq_ignore_ascii_case("auto") {
+                continue;
+            }
+            let got = Format::new(format).parse(text).map_or_else(
+                || "- | - | -".to_string(),
+                |moment| {
+                    let value = Written {
+                        days: moment.days,
+                        nanos: moment.nanos,
+                        offset: 0,
+                        scale: 9,
+                    };
+                    let date = Format::new("YYYY-MM-DD").write(&value);
+                    let time = Format::new("HH24:MI:SS.FF").write(&value);
+                    format!("{date} | {date} {time} | {time}")
+                },
+            );
+            if got != want {
+                wrong.push(format!("{case:?}: {got}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 }
