@@ -75,6 +75,9 @@ Partitions are never edited, so these statements are copy-on-write: each writes 
   - a number with more digits after the point than its column is rounded, and a number is written into a `VARCHAR` column as text, as INSERT does;
   - `TRUNCATE TABLE IF EXISTS` of a missing table succeeds with the same status text;
   - `UPDATE` that sets one column twice is rejected with `SNOWMOCK-0001`; Snowflake's error isn't known.
+- The `WHERE` of an `UPDATE` or `DELETE` is computed as a column, not as a filter, so the order of its conditions doesn't protect a conversion as it does in a `SELECT`: `DELETE FROM y WHERE k = 'd' AND s::DATE >= '2024-01-01'` can fail for a row whose `k` isn't `'d'` and whose `s` isn't a date. The statement then changes nothing.
+- `COMMIT` and `ROLLBACK` succeed and do nothing, so a `ROLLBACK` doesn't bring back what an `UPDATE` or `DELETE` changed.
+- `SET a = DEFAULT` isn't supported. A table with a column named `__SNOWMOCK_MATCHED` or `__SNOWMOCK_SET_<n>`, the names the rewrite uses, can't be updated: the statement fails and changes nothing.
 - A column in `SET` or `WHERE` can be qualified with the table's alias or name, not with its schema or database (`update s.t set s.t.a = 1` fails).
 - A `WHERE` that isn't a boolean (`where 1`) fails in the engine with `SNOWMOCK-0001`, as it does in a SELECT.
 - A concurrent statement makes an `UPDATE` or `DELETE` start again, so one with a function like `RANDOM()` can be evaluated more than once; Snowflake locks the table instead.

@@ -510,8 +510,20 @@ impl CatalogExec<'_> {
                 Some(columns) => Change::Update(assigned_positions(&target, columns)?),
                 None => Change::Delete,
             };
-            let read: Vec<String> = input.partitions.iter().map(|p| p.path.clone()).collect();
             let (sql, tables) = self.prepare(&bound, action)?;
+            // The version that the engine reads is the one that must still be current
+            // when the next one replaces it, so it is taken from the same read. A table
+            // that was emptied and filled again in between would else look unchanged.
+            let read: Vec<String> = tables
+                .iter()
+                .find(|t| t.name == input.name)
+                .ok_or_else(|| {
+                    SfError::internal(format!("{action}: the source doesn't read its table"))
+                })?
+                .partitions
+                .iter()
+                .map(|p| p.path.clone())
+                .collect();
             let planning = self.planning(stack_for(&sql, &tables));
             let time = self.statement_time();
             let written =
