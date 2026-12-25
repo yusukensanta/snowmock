@@ -165,8 +165,8 @@ impl CatalogExec<'_> {
 
     /// The source's SQL with one more column for each of `defaults`, columns
     /// of `target` that have a DEFAULT or number their rows. Every joined row
-    /// takes a value of a sequence, also one that is not inserted, as on
-    /// Snowflake.
+    /// of the source takes a value of a sequence, also one that is not
+    /// inserted, as on Snowflake; a row of the target alone takes none.
     fn with_defaults(&self, sql: String, target: &Table, defaults: &[usize]) -> SfResult<String> {
         if defaults.is_empty() {
             return Ok(sql);
@@ -185,7 +185,9 @@ impl CatalogExec<'_> {
                         self.default_expr(target, default)?
                     }
                 };
-                Ok(format!("{value} AS \"__DEFAULT_{n}\""))
+                Ok(format!(
+                    "CASE WHEN \"__SNOWMOCK_SOURCE\" THEN {value} END AS \"__DEFAULT_{n}\""
+                ))
             })
             .collect::<SfResult<Vec<_>>>()?;
         Ok(format!(
