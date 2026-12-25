@@ -25,7 +25,7 @@ The path of a file, from the driver to a table:
    | `@~` | `user/<user>` |
    | `@%t` | `table/<database>/<schema>/<table>/<created_on>` |
 
-   The time of creation is part of the key, so a stage that is dropped and created again starts empty.
+   The time of creation is part of the key, so a stage that is dropped and created again starts empty, unless the clock didn't move in between (a test's virtual clock).
 3. **`PUT`** moves no bytes. Its answer says `command: UPLOAD`, the local path, the options, and a `stageInfo` that names snowmock itself as a Google Cloud Storage endpoint ([ADR 0011](../adr/0011-stage-uploads-as-gcs.md)): `locationType: GCS`, `endPoint: http://<host>/storage` and `location: <stage key>[/<path>]`.
 4. **The driver** gzips the file and sends it to `PUT /storage/<stage key>/<path>/<file>`. Without `OVERWRITE = TRUE` it first asks with `HEAD` whether the file is there, and uploads with a header that makes the upload fail (412) if it is.
 5. **`snowmock-server`** (`storage.rs`) has those two routes. They don't decompress the body, and they have no size limit.
@@ -44,17 +44,19 @@ File format options that are read: `TYPE = CSV`, `COMPRESSION` (`AUTO`, `GZIP`, 
 
 - **The `PUT` answer is snowmock's own.** It always says GCS, whatever cloud a real account is on, with a fixed token and no encryption key, and it has only the fields that the Python connector 5.4.0 reads. Only that connector is tested. Staged files are not encrypted, so `LIST` shows the size and MD5 of the gzip file the driver made.
 - **Uploads are not authenticated,** like everything in snowmock, and a file is held in memory while it is uploaded and while it is loaded.
-- **Only internal stages.** A stage with a `URL` is refused. `GET`, `REMOVE`, `COPY INTO <location>`, queries over staged files (`SELECT $1 FROM @s`), directory tables and `COPY` with a transformation are not supported (`SNOWMOCK-0001`). Array binds still never go through a `SYSTEM$BIND` stage (#91).
+- **Only internal stages.** A stage with a `URL` is refused. `GET`, `REMOVE`, `COPY INTO <location>`, queries over staged files (`SELECT $1 FROM @s`), directory tables and `COPY` with a transformation are not supported (`SNOWMOCK-0001`, #408). Array binds still never go through a `SYSTEM$BIND` stage (#91).
 - **Only CSV, and only `ON_ERROR = ABORT_STATEMENT`.** Any other file type, `ON_ERROR` value, copy option (`VALIDATION_MODE`, `MATCH_BY_COLUMN_NAME`, `SIZE_LIMIT`, …) or file format option that is not listed above, or not at its default, fails with `SNOWMOCK-0001` instead of being ignored.
 - **What the documentation leaves open is refused,** not guessed: a backslash in an unenclosed field while `ESCAPE_UNENCLOSED_FIELD` is the backslash, an enclosed field that is one of the `NULL_IF` strings, and a backslash escape in a string constant of these statements that isn't one of Snowflake's (`PATTERN = '.*\.csv'`; write `'.*[.]csv'`).
 - **Conversion errors are the `INSERT`'s.** They have Snowflake's code for the cast (`100038`, …) and don't name the file, line and column, as a `COPY` on Snowflake does.
-- **The load history never expires.** Snowflake keeps it for 64 days. `TRUNCATE TABLE`, which clears it on Snowflake, doesn't exist in snowmock yet.
-- **Files are found by the stage's name.** After `ALTER STAGE … RENAME TO` or `ALTER TABLE … RENAME TO` the stage is empty, and the old files stay in storage. Files of a dropped stage are never deleted.
+- **The load history never expires, and `TRUNCATE TABLE` doesn't clear it.** Snowflake keeps it for 64 days and clears it when the table is truncated, so there the same files load again after a `TRUNCATE`; in snowmock they are skipped until `FORCE = TRUE` (#408).
+- **Files are found by the stage's name.** After `ALTER STAGE … RENAME TO` or `ALTER TABLE … RENAME TO` the stage is empty, and the old files stay in storage. Files of a dropped stage are never deleted (#408).
+- **A stage's `COPY_OPTIONS` are not applied.** A `COPY` from a stage that has them is refused. A named file format keeps its values without quotes, so a one-character option whose value is the string `'NONE'` reads as none.
+- **Nothing is serialised.** Two uploads of one file at once can both succeed, and two `COPY` statements at once can both load the same file.
 - **Statement type ids** of `PUT`, `LIST` and `COPY` (`0x7102`, `0x7103`, `0x3600`) are the JDBC driver's, not recorded.
 
 ## Not verified against Snowflake
 
-Nothing in this note has been recorded from a real account yet. The list below is what to run there. Each item says what snowmock does today, so that a recording shows at once whether it differs. Setup for all of them: `CREATE STAGE s; CREATE TABLE t (id NUMBER, name VARCHAR);` and a file `a.csv` with `1,one` and `2,two`.
+Nothing in this note has been recorded from a real account yet. The list below is what to run there (#407). Each item says what snowmock does today, so that a recording shows at once whether it differs. Setup for all of them: `CREATE STAGE s; CREATE TABLE t (id NUMBER, name VARCHAR);` and a file `a.csv` with `1,one` and `2,two`.
 
 Protocol (record the raw response, for example with the connector's debug log):
 
@@ -70,7 +72,7 @@ Protocol (record the raw response, for example with the connector's debug log):
 
 `LIST`:
 
-- [ ] The four values of `LIST @s` for one file: the form of `name` (snowmock: `s/a.csv.gz`, the stage's name in lower case), also for `CREATE STAGE "My Stage"`, `@~` and `@%t` (snowmock: the path alone); `size` and `md5` compared with the local gzip file (snowmock: equal, as nothing is encrypted); the format of `last_modified` (snowmock: `Fri, 25 Dec 2026 06:00:00 GMT`).
+- [ ] The four values of `LIST @s` for one file: the form of `name` (snowmock: `s/a.csv.gz`, the stage's name in lower case), also for `CREATE STAGE "My Stage"`, `@~` and `@%t` (snowmock: the path alone); `size` and `md5` compared with the local gzip file (snowmock: equal, as nothing is encrypted); the format of `last_modified` (snowmock: `Fri, 25 Dec 2026 06:00:00 GMT`, the day with two digits).
 - [ ] With `dir/b.csv.gz` and `dir2/c.csv.gz` staged: `LIST @s/dir`, `LIST @s/dir/`, `LIST @s/di`. snowmock: the path is a prefix of the file's path, so the first and third list both files.
 - [ ] `LIST @s PATTERN = '.*b.*'`, `PATTERN = 'b[.]csv[.]gz'`, `LIST @s/dir/ PATTERN = 'b[.]csv[.]gz'`, `PATTERN = 's/dir/b[.]csv[.]gz'`: which string must the pattern match, and all of it? snowmock: all of what follows the location's path, so only the first and third find the file.
 - [ ] `LIST @s PATTERN = '.*\.gz'`: is the backslash dropped from the string constant? snowmock refuses the statement.

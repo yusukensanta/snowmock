@@ -141,7 +141,7 @@ fn http_date(at: Timestamp) -> String {
     let weekday = DAYS[usize::try_from(days.rem_euclid(7)).unwrap_or(0)];
     let month = MONTHS[usize::try_from(month - 1).unwrap_or(0).min(11)];
     format!(
-        "{weekday}, {day} {month} {year} {:02}:{:02}:{:02} GMT",
+        "{weekday}, {day:02} {month} {year} {:02}:{:02}:{:02} GMT",
         of_day / 3600,
         of_day % 3600 / 60,
         of_day % 60
@@ -233,7 +233,8 @@ fn csv_format(options: &Options) -> SfResult<CsvFormat> {
                     })?;
             }
             "RECORD_DELIMITER" => match value {
-                OptionValue::Text(t) if t == "\n" => {}
+                // A named file format's value has lost its quotes.
+                OptionValue::Text(t) | OptionValue::Word(t) if t == "\n" => {}
                 other => {
                     return Err(SfError::not_supported(format!(
                         "RECORD_DELIMITER other than '\\n' ({other:?})"
@@ -614,6 +615,8 @@ impl CatalogExec<'_> {
         Ok(object
             .properties
             .into_iter()
+            // `TEMPORARY` and the like are kept as a property of the object.
+            .filter(|(k, _)| k != "MODIFIERS")
             .map(|(k, v)| (k, OptionValue::Word(v)))
             .collect())
     }
@@ -643,7 +646,11 @@ impl CatalogExec<'_> {
                 };
                 let mut found = Vec::new();
                 for name in names {
-                    let path = format!("{dir}{}", clean_path(name)?);
+                    let name = clean_path(name)?;
+                    if name.is_empty() {
+                        return Err(invalid("FILES", "an empty file name"));
+                    }
+                    let path = format!("{dir}{name}");
                     let shown = format!("{}{path}", stage.shown);
                     let file =
                         stages
@@ -655,7 +662,10 @@ impl CatalogExec<'_> {
                                     format!("Remote file '{shown}' was not found."),
                                 )
                             })?;
-                    found.push(Selected { file, shown });
+                    // A file that is named twice is loaded once.
+                    if !found.iter().any(|f: &Selected| f.file.key == file.key) {
+                        found.push(Selected { file, shown });
+                    }
                 }
                 found
             }
@@ -675,6 +685,12 @@ impl CatalogExec<'_> {
         let (table, [d, s, t]) = self.staged_table(&copy.table, "COPY INTO")?;
         let stage = self.stage(&copy.location, user, "COPY INTO")?;
         let options = CopyOptions::read(&copy.options)?;
+        let has_copy_options = |o: &CatalogObject| o.properties.contains_key("COPY_OPTIONS");
+        if stage.object.as_ref().is_some_and(has_copy_options) {
+            return Err(SfError::not_supported(
+                "COPY from a stage that has COPY_OPTIONS",
+            ));
+        }
         let format = csv_format(&self.format_of(options.format, &stage)?)?;
         let columns: Vec<&str> = if copy.columns.is_empty() {
             table.columns.iter().map(|c| c.name.as_str()).collect()
@@ -1198,6 +1214,12 @@ mod tests {
             f.error("COPY INTO t FROM @s FILES = ('nope.csv')").code,
             "091016"
         );
+        assert_eq!(f.error("COPY INTO t FROM @s FILES = ('')").code, "001008");
+        assert_eq!(
+            files("COPY INTO t FROM @s/in FILES = ('a.csv', 'a.csv') FORCE = TRUE"),
+            ["s/in/a.csv"]
+        );
+        assert_eq!(f.texts("select count(*) from t where id = 1"), [["2"]]);
         assert_eq!(
             f.error("COPY INTO t FROM @s FILES = ('a.csv') PATTERN = '.*'")
                 .code,
@@ -1243,6 +1265,30 @@ mod tests {
                 .code,
             "002003"
         );
+
+        // What a stage or a named format keeps is read back as it was written:
+        // backslashes, quotes and a line end among the values.
+        f.run("create or replace table t (name varchar, id number)");
+        let options = "field_delimiter = ';' field_optionally_enclosed_by = '''' \
+                       null_if = ('\\\\N') escape_unenclosed_field = '\\\\' record_delimiter = '\\n'";
+        f.run(&format!(
+            "create stage s4 file_format = (type = csv {options})"
+        ));
+        f.put("PUT file:///q.csv @s4", "q.csv", "'it''s';\\N\n");
+        f.run("COPY INTO t FROM @s4");
+        f.run(&format!(
+            "create temporary file format quoted type = csv {options}"
+        ));
+        f.run("COPY INTO t FROM @s4 FILE_FORMAT = (FORMAT_NAME = quoted) FORCE = TRUE");
+        assert_eq!(
+            f.texts("select name, id from t"),
+            [["it's", "NULL"], ["it's", "NULL"]]
+        );
+
+        // A stage's own copy options would change what a COPY does.
+        f.run("create stage s5 copy_options = (purge = true)");
+        f.put("PUT file:///a.csv @s5", "a.csv", "x,1\n");
+        assert_eq!(f.error("COPY INTO t FROM @s5").code, "SNOWMOCK-0001");
     }
 
     #[test]
@@ -1350,7 +1396,7 @@ mod tests {
     fn http_dates() {
         assert_eq!(
             http_date(Timestamp::from_micros(0)),
-            "Thu, 1 Jan 1970 00:00:00 GMT"
+            "Thu, 01 Jan 1970 00:00:00 GMT"
         );
         assert_eq!(
             http_date(Timestamp::from_micros(START + 3_723_000_000)),

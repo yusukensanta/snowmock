@@ -121,6 +121,9 @@ fn syntax(detail: impl std::fmt::Display) -> SfError {
 struct Scanner<'a> {
     text: &'a str,
     pos: usize,
+    /// For text the catalog kept: its string constants were unescaped when
+    /// the statement was stored, so they are read as they are.
+    stored: bool,
 }
 
 impl<'a> Scanner<'a> {
@@ -169,6 +172,9 @@ impl<'a> Scanner<'a> {
     /// A single-quoted string constant at the cursor, with Snowflake's escape
     /// sequences. An escape that Snowflake's list doesn't have is refused.
     fn string(&mut self) -> SfResult<String> {
+        if self.stored {
+            return self.stored_string();
+        }
         self.bump();
         let mut out = String::new();
         loop {
@@ -198,6 +204,27 @@ impl<'a> Scanner<'a> {
                     }
                     None => return Err(syntax("unterminated string constant")),
                 }),
+                Some(c) => out.push(c),
+            }
+        }
+    }
+
+    /// A string constant of stored text at the cursor. Nothing in it is an
+    /// escape, and a quote ends it only where a value can end: before
+    /// whitespace, `,`, `)` or the end of the text.
+    fn stored_string(&mut self) -> SfResult<String> {
+        self.bump();
+        let mut out = String::new();
+        loop {
+            match self.bump() {
+                None => return Err(syntax("unterminated string constant")),
+                Some('\'')
+                    if self
+                        .peek_char()
+                        .is_none_or(|c| c.is_whitespace() || c == ',' || c == ')') =>
+                {
+                    return Ok(out);
+                }
                 Some(c) => out.push(c),
             }
         }
@@ -348,6 +375,7 @@ impl<'a> Scanner<'a> {
                 let mut inner = Scanner {
                     text: &text,
                     pos: 0,
+                    stored: false,
                 };
                 // Inside quotes the path runs to the end, spaces included.
                 inner.location_text(|_| true)
@@ -475,7 +503,11 @@ impl<'a> Scanner<'a> {
 /// # Errors
 /// `001003` when the text is not `( KEY = value ... )`.
 pub fn format_options(text: &str) -> SfResult<Options> {
-    let mut s = Scanner { text, pos: 0 };
+    let mut s = Scanner {
+        text,
+        pos: 0,
+        stored: true,
+    };
     s.expect(&Tok::LParen, "'('")?;
     let options = s.options()?;
     s.expect(&Tok::RParen, "')'")?;
@@ -489,7 +521,11 @@ pub fn format_options(text: &str) -> SfResult<Options> {
 /// # Errors
 /// `001003` when the text is not a list.
 pub fn list_items(text: &str) -> SfResult<Vec<String>> {
-    let mut s = Scanner { text, pos: 0 };
+    let mut s = Scanner {
+        text,
+        pos: 0,
+        stored: true,
+    };
     match s.value()? {
         OptionValue::List(items) => {
             s.end()?;
@@ -504,7 +540,11 @@ pub fn list_items(text: &str) -> SfResult<Vec<String>> {
 /// # Errors
 /// `001003` when the text is not a name, `002003` for more than three parts.
 pub fn object_name(text: &str) -> SfResult<ObjName> {
-    let mut s = Scanner { text, pos: 0 };
+    let mut s = Scanner {
+        text,
+        pos: 0,
+        stored: true,
+    };
     let name = s.name(3)?;
     s.end()?;
     Ok(name)
@@ -584,7 +624,11 @@ fn copy_into(s: &mut Scanner<'_>) -> SfResult<Compiled> {
 /// Compiles a statement about staged files, or returns `None` when `sql` is
 /// not one.
 pub(crate) fn compile(sql: &str) -> Option<SfResult<Compiled>> {
-    let mut s = Scanner { text: sql, pos: 0 };
+    let mut s = Scanner {
+        text: sql,
+        pos: 0,
+        stored: false,
+    };
     let verb = match s.next() {
         Ok(Some(Tok::Word {
             text,
@@ -820,6 +864,23 @@ mod tests {
         );
         assert_eq!(list_items("('NULL', '')").unwrap(), ["NULL", ""]);
         assert!(format_options("TYPE = CSV").is_err());
+        // Stored text was unescaped once already: a backslash and a quote are data.
+        assert_eq!(
+            format_options(
+                "(NULL_IF = ('\\N', '') ESCAPE_UNENCLOSED_FIELD = '\\' \
+                 FIELD_OPTIONALLY_ENCLOSED_BY = ''' SKIP_HEADER = 1)"
+            )
+            .unwrap(),
+            vec![
+                (
+                    "NULL_IF".into(),
+                    OptionValue::List(vec!["\\N".into(), String::new()])
+                ),
+                ("ESCAPE_UNENCLOSED_FIELD".into(), text("\\")),
+                ("FIELD_OPTIONALLY_ENCLOSED_BY".into(), text("'")),
+                ("SKIP_HEADER".into(), word("1")),
+            ]
+        );
         assert_eq!(
             object_name("db.sc.\"my fmt\"").unwrap(),
             name(&["DB", "SC", "my fmt"])

@@ -13,8 +13,9 @@
 //! This module knows nothing about stages as objects. The service decides
 //! which key a stage's files live under.
 //!
-//! The calls block. Statements run on threads that may block, and both kinds
-//! of object store answer without waiting for anything else.
+//! The calls block, so they belong on threads that may block, where
+//! statements run. An upload first writes the bytes and then the metadata, and
+//! nothing serialises two uploads of one key.
 
 use std::sync::Arc;
 
