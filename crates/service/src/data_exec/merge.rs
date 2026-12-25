@@ -1,15 +1,15 @@
-//! `MERGE`: like `DELETE` and `UPDATE`, the engine reads the table's current
-//! version through the statement's source query, here a join with the
-//! statement's source, and writes the next one, which replaces it in the
-//! catalog.
+//! `MERGE`, `UPDATE … FROM` and `DELETE … USING`: like `DELETE` and `UPDATE`
+//! over one table, the engine reads the table's current version through the
+//! statement's source query, here a join with the statement's source, and
+//! writes the next one, which replaces it in the catalog.
 
 use snowmock_catalog::{Table, model::does_not_exist};
 use snowmock_core::stack::on_stack;
 use snowmock_core::{SfError, SfResult, SfType, Value};
 use snowmock_exec::{MergeAction, stack_for};
-use snowmock_sql::{Merge, MergeClause, engine_expr, is_large, stack_size};
+use snowmock_sql::{Merge, MergeClause, MergeStatement, engine_expr, is_large, stack_size};
 
-use super::{CHANGE_ATTEMPTS, assigned_positions, insert_positions, version_read};
+use super::{CHANGE_ATTEMPTS, assigned_positions, change_columns, insert_positions, version_read};
 use crate::Column;
 use crate::catalog_exec::{CatalogExec, Output};
 
@@ -100,10 +100,17 @@ fn kinds(clauses: &[MergeClause]) -> [bool; 3] {
     ]
 }
 
-fn result_columns(clauses: &[MergeClause]) -> Vec<Column> {
+/// The columns a statement returns: a `MERGE`'s counts, or those of an
+/// `UPDATE` or a `DELETE`.
+fn result_columns(merge: &Merge) -> Vec<Column> {
+    match merge.statement {
+        MergeStatement::Update => return change_columns(true),
+        MergeStatement::Delete => return change_columns(false),
+        MergeStatement::Merge => {}
+    }
     ["inserted", "updated", "deleted"]
         .into_iter()
-        .zip(kinds(clauses))
+        .zip(kinds(&merge.clauses))
         .filter(|(_, named)| *named)
         .map(|(what, _)| Column {
             name: format!("number of rows {what}"),
@@ -113,14 +120,43 @@ fn result_columns(clauses: &[MergeClause]) -> Vec<Column> {
         .collect()
 }
 
+/// The row a statement returns.
+fn result_row(merge: &Merge, merged: &snowmock_exec::Merged) -> Vec<Value> {
+    let count = |n: u64| Value::Number {
+        unscaled: i128::from(n),
+        scale: 0,
+    };
+    match merge.statement {
+        MergeStatement::Update => vec![count(merged.updated), count(merged.multi_joined)],
+        MergeStatement::Delete => vec![count(merged.deleted)],
+        MergeStatement::Merge => [merged.inserted, merged.updated, merged.deleted]
+            .into_iter()
+            .zip(kinds(&merge.clauses))
+            .filter(|(_, named)| *named)
+            .map(|(n, _)| count(n))
+            .collect(),
+    }
+}
+
+/// The session parameter that makes a target row that several source rows
+/// change an error, and its default.
+fn nondeterministic_parameter(statement: MergeStatement) -> Option<(&'static str, bool)> {
+    match statement {
+        MergeStatement::Merge => Some(("ERROR_ON_NONDETERMINISTIC_MERGE", true)),
+        MergeStatement::Update => Some(("ERROR_ON_NONDETERMINISTIC_UPDATE", false)),
+        // A row is deleted once, however many source rows it joins.
+        MergeStatement::Delete => None,
+    }
+}
+
 impl CatalogExec<'_> {
     /// A MERGE's result shape, after the checks compiling it does (the table
     /// and the named columns exist). Nothing is written.
     pub(crate) fn describe_merge(&self, merge: &Merge) -> SfResult<Output> {
-        let (target, _) = self.table_input(&merge.table, "MERGE")?;
+        let (target, _) = self.table_input(&merge.table, merge.statement.name())?;
         actions(&target, &merge.clauses)?;
         Ok(Output {
-            columns: result_columns(&merge.clauses),
+            columns: result_columns(merge),
             rows: Vec::new(),
             scan: None,
         })
@@ -157,19 +193,20 @@ impl CatalogExec<'_> {
     /// `MERGE`. A statement that changes no row leaves the version as it is.
     pub(crate) fn run_merge(&self, merge: &Merge) -> SfResult<Output> {
         let bound = self.bound(&merge.source)?;
-        let error_on_nondeterministic = snowmock_catalog::parameters::effective(
-            self.session_parameters,
-            "ERROR_ON_NONDETERMINISTIC_MERGE",
-        )
-        .is_none_or(|v| !v.eq_ignore_ascii_case("false"));
+        let action = merge.statement.name();
+        let error_on_nondeterministic =
+            nondeterministic_parameter(merge.statement).is_some_and(|(name, default)| {
+                snowmock_catalog::parameters::effective(self.session_parameters, name)
+                    .map_or(default, |v| v.eq_ignore_ascii_case("true"))
+            });
         // As for DELETE and UPDATE: when another statement changed the table
         // while this one computed its next version, this one starts again.
         for _ in 0..CHANGE_ATTEMPTS {
-            let (target, input) = self.table_input(&merge.table, "MERGE")?;
+            let (target, input) = self.table_input(&merge.table, action)?;
             let (actions, defaults) = actions(&target, &merge.clauses)?;
-            let (sql, tables) = self.prepare(&bound, "MERGE")?;
+            let (sql, tables) = self.prepare(&bound, action)?;
             let sql = self.with_defaults(sql, &target, &defaults)?;
-            let read = version_read(&tables, &input.name, "MERGE")?;
+            let read = version_read(&tables, &input.name, action)?;
             let planning = self.planning(stack_for(&sql, &tables));
             let merged = self.engine.merge_as(
                 input.columns,
@@ -183,14 +220,13 @@ impl CatalogExec<'_> {
                 planning,
             )?;
             let [d, s, t] = &input.name;
-            let counts = [merged.inserted, merged.updated, merged.deleted];
             let replaced = merged.changed() == 0
                 || self
                     .store
                     .replace_partitions(
                         (d, s, t),
                         Some(&read),
-                        self.catalog_partitions(merged.partitions),
+                        self.catalog_partitions(merged.partitions.clone()),
                     )
                     .map_err(|e| {
                         if e.code == "002003" {
@@ -200,24 +236,16 @@ impl CatalogExec<'_> {
                         }
                     })?;
             if replaced {
-                let row = counts
-                    .into_iter()
-                    .zip(kinds(&merge.clauses))
-                    .filter(|(_, named)| *named)
-                    .map(|(n, _)| Value::Number {
-                        unscaled: i128::from(n),
-                        scale: 0,
-                    })
-                    .collect();
+                let row = result_row(merge, &merged);
                 return Ok(Output {
-                    columns: result_columns(&merge.clauses),
+                    columns: result_columns(merge),
                     rows: vec![row],
                     scan: Some(merged.scan),
                 });
             }
         }
         Err(SfError::internal(format!(
-            "MERGE: table '{}' kept changing while the statement ran",
+            "{action}: table '{}' kept changing while the statement ran",
             merge.table
         )))
     }

@@ -26,8 +26,8 @@ use snowmock_catalog::{MemoryStore, MetadataStore};
 use snowmock_core::stack::{on_own_stack, on_stack};
 use snowmock_core::{Clock, Ident, SfError, SfResult, SfType, Timestamp, Value};
 use snowmock_sql::{
-    Compiled, ConstExpr, ConstItem, ContextFunction, SessionChange, SessionValue, TableChange,
-    is_large, stack_size,
+    Compiled, ConstExpr, ConstItem, ContextFunction, MergeStatement, SessionChange, SessionValue,
+    TableChange, is_large, stack_size,
 };
 
 use gate::{Lane, Turn};
@@ -242,7 +242,11 @@ impl StatementKind {
             Compiled::Insert { .. } => Self::Insert,
             Compiled::Update { .. } => Self::Update,
             Compiled::Delete { .. } => Self::Delete,
-            Compiled::Merge(_) => Self::Merge,
+            Compiled::Merge(merge) => match merge.statement {
+                MergeStatement::Merge => Self::Merge,
+                MergeStatement::Update => Self::Update,
+                MergeStatement::Delete => Self::Delete,
+            },
             Compiled::Truncate { .. } => Self::Truncate,
             Compiled::CreateDatabase { .. } => Self::CreateDatabase,
             Compiled::CreateTable { .. } => Self::CreateTable,
@@ -7858,9 +7862,12 @@ mod tests {
             ("update t set n = 'abc'", "100038"),
             // Out of scope, by name.
             ("update t set n = 1, n = 2", "SNOWMOCK-0001"),
-            ("delete from t using t u where t.id = u.id", "SNOWMOCK-0001"),
             (
-                "update t set n = u.n from t u where t.id = u.id",
+                "delete from t using t u, t v where t.id = u.id",
+                "SNOWMOCK-0001",
+            ),
+            (
+                "update t set n = u.n from t u, t v where t.id = u.id",
                 "SNOWMOCK-0001",
             ),
         ] {

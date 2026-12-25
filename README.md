@@ -118,7 +118,7 @@ Warehouses, account roles and users are tested with apply, plan and destroy. Oth
 | Warehouses, roles and users | Stored, but nothing runs on a warehouse, permissions are not checked, and `GRANT` fails |
 | `PUT`, `GET`, `LIST`, `REMOVE` and `COPY INTO <table>` with the Python connector | Works for CSV and Parquet files in internal stages, and for `write_pandas`; see the [stages note](docs/internals/stages.md) |
 | Views, streams, tasks, functions, procedures and policies | `CREATE` succeeds, but they have no effect and can't be queried or run |
-| `UPDATE`, `DELETE` and `TRUNCATE TABLE` over one table | Works, with gaps: no `UPDATE … FROM`, no `DELETE … USING` |
+| `UPDATE`, `DELETE` and `TRUNCATE TABLE` | Works; `UPDATE … FROM` and `DELETE … USING` take one other table or subquery |
 | `MERGE` with `UPDATE`, `DELETE` and `INSERT` clauses | Works, also for dbt's incremental models; no `ALL BY NAME`; see the [merge note](docs/internals/merge.md) |
 | `CREATE TABLE … AS SELECT` | Not yet |
 | Transactions | `BEGIN`, `COMMIT` and `ROLLBACK` work for one session; other sessions see uncommitted changes |
