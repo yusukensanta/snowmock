@@ -132,10 +132,9 @@ def test_errors(cur, sql, errno):
     [
         "select id from events order by v",
         "select v, count(*) from events group by v",
-        "select id from events where v = 1",
-        "select v:a from events",
-        "select a[0] from events",
         "select to_variant(current_date)",
+        "select id from events where v:a = v:b",
+        "select id from events order by v:a",
         "insert into events (o) select parse_json('[1]')",
         "insert into events (a) values ('x')",
     ],
@@ -144,3 +143,27 @@ def test_what_is_not_emulated_fails(cur, sql):
     with pytest.raises(DatabaseError) as e:
         cur.execute(sql)
     assert "is not supported by snowmock yet" in str(e.value)
+
+
+def test_paths_and_comparisons(cur):
+    cur.execute(
+        """insert into events (id, v) select column1, parse_json(column2) from values
+             (1, '{"user": {"name": "Ada", "tags": ["x", "y"]}, "n": 1.5}'),
+             (2, '{"user": {"name": "Bob"}, "n": 2}'),
+             (3, '[10, 20]')"""
+    )
+    cur.execute("select v:user.name, v['user']['tags'][1], get(v, 'n'), get_path(v, 'user.tags[0]'), v[0], v:USER from events order by id")
+    assert [c.name for c in cur.description][:2] == ["V:USER.NAME", "V['USER']['TAGS'][1]"]
+    assert types(cur) == ["VARIANT"] * 6
+    assert cur.fetchall() == [
+        ('"Ada"', '"y"', "1.5", '"x"', None, None),
+        ('"Bob"', None, "2", None, None, None),
+        (None, None, None, None, "10", None),
+    ]
+    cur.execute("select id, v:user.name::varchar from events where v:n > 1 and v:user.name <> 'Bob'")
+    assert cur.fetchall() == [(1, "Ada")]
+    cur.execute("select id from events where v:user.name = %s", ("Bob",))
+    assert cur.fetchall() == [(2,)]
+    cur.execute("select v:user.name::string as name, v:n::float as n from events where v:n is not null order by n desc")
+    assert cur.fetchall() == [("Bob", 2.0), ("Ada", 1.5)]
+

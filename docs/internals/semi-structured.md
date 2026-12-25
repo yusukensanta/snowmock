@@ -13,7 +13,9 @@
 - **Drivers** get all three as JSON text, with the type's name in the column's `rowtype`.
 - **`INSERT … VALUES`** can't call `PARSE_JSON` or `TO_VARIANT`; such a value is written with `INSERT … SELECT`.
 
-References: [semi-structured data types](https://docs.snowflake.com/en/sql-reference/data-types-semistructured), [PARSE_JSON](https://docs.snowflake.com/en/sql-reference/functions/parse_json), [TO_JSON](https://docs.snowflake.com/en/sql-reference/functions/to_json), [TO_VARIANT](https://docs.snowflake.com/en/sql-reference/functions/to_variant), [TO_OBJECT](https://docs.snowflake.com/en/sql-reference/functions/to_object), [TO_ARRAY](https://docs.snowflake.com/en/sql-reference/functions/to_array), [TYPEOF](https://docs.snowflake.com/en/sql-reference/functions/typeof), [data type conversion](https://docs.snowflake.com/en/sql-reference/data-type-conversion), [considerations for semi-structured data](https://docs.snowflake.com/en/user-guide/semistructured-considerations).
+- **Paths.** `v:a.b`, `v['a']` and `v[0]` read into a value, and `GET` and `GET_PATH` are the functions behind them. Keys are case-sensitive, indexes count from 0, and the result is a `VARIANT`, or NULL when the path leads nowhere.
+
+References: [querying semi-structured data](https://docs.snowflake.com/en/user-guide/querying-semistructured), [GET](https://docs.snowflake.com/en/sql-reference/functions/get), [GET_PATH](https://docs.snowflake.com/en/sql-reference/functions/get_path), [semi-structured data types](https://docs.snowflake.com/en/sql-reference/data-types-semistructured), [PARSE_JSON](https://docs.snowflake.com/en/sql-reference/functions/parse_json), [TO_JSON](https://docs.snowflake.com/en/sql-reference/functions/to_json), [TO_VARIANT](https://docs.snowflake.com/en/sql-reference/functions/to_variant), [TO_OBJECT](https://docs.snowflake.com/en/sql-reference/functions/to_object), [TO_ARRAY](https://docs.snowflake.com/en/sql-reference/functions/to_array), [TYPEOF](https://docs.snowflake.com/en/sql-reference/functions/typeof), [data type conversion](https://docs.snowflake.com/en/sql-reference/data-type-conversion), [considerations for semi-structured data](https://docs.snowflake.com/en/user-guide/semistructured-considerations).
 
 ## How snowmock does it
 
@@ -39,14 +41,25 @@ The representation and the reasons for it are in [ADR 0012](../adr/0012-semi-str
    | array, object | the compact text | `100071` | `100071` | `100071` |
 
    An `OBJECT` or `ARRAY` casts only to `VARCHAR`.
-7. **Everything else is refused.** The same pass fails, with `SNOWMOCK-0001`, any expression over a semi-structured value except those functions, `IS [NOT] NULL`, `COUNT`, a `CASE` (so `IFF`) whose results are all of one of the three types, and the SELECT list itself; and `ORDER BY`, `GROUP BY`, `DISTINCT`, a join key and a set operation over one. A statement without a semi-structured column or function is not looked at.
-8. **Results.** The engine's result conversion turns the struct into the pretty text and the type into `VARIANT`, `OBJECT` or `ARRAY`; `snowmock-server` writes `variant`, `object` or `array` into `rowtype`.
+7. **Path access** (`variant/path.rs`). `snowmock-sql` rewrites `v:a.b`, `v['a']` and `v[0]` to one call of `get` for each step, `get(get(v, 'a'), 'b')`, before it puts names in canonical form, so a key keeps the case it is written in. `get(v, key)` gives the attribute of an object for a string and the element of an array for a whole number, counted from 0, as a `VARIANT`. A key that isn't there, an index outside the array, a value of the other kind and a place that holds a SQL NULL give NULL. `get_path(v, 'a.b[0]')` does the same for a constant path of names, `[index]` and `['name']` steps, separated by `.` or `:`.
+8. **Comparison with a scalar** (`variant/rewrite.rs`, `Planner`). `v:n > 1` is planned as `snowmock_variant_compare(v:n, 1) > 0`. The function compares the value inside with the scalar by the scalar's type, as a cast to that type would read it, but without a type's rounding or length:
+
+   | Scalar | Value inside the `VARIANT` |
+   | --- | --- |
+   | number | a number by its value, exactly where both are exact; a string is read as a number (`100038` if it isn't one); a boolean is refused; an array or object fails with `100071` |
+   | string | a string by its content; anything else by its compact text |
+   | boolean | a boolean; a string or number is refused; an array or object fails with `100071` |
+
+   JSON `null`, a missing key and NULL compare as NULL. Strings compare by code point.
+9. **Everything else is refused.** The pass over the plan fails, with `SNOWMOCK-0001`, any expression over a semi-structured value except those functions, `IS [NOT] NULL`, `COUNT`, a `CASE` (so `IFF`) whose results are all of one of the three types, and the SELECT list itself; and `ORDER BY`, `GROUP BY`, `DISTINCT`, a join key and a set operation over one. A statement without a semi-structured column or function is not looked at.
+10. **Results.** The engine's result conversion turns the struct into the pretty text and the type into `VARIANT`, `OBJECT` or `ARRAY`; `snowmock-server` writes `variant`, `object` or `array` into `rowtype`.
 
 ## Differences
 
 - **Only JSON kinds.** A `VARIANT` can't hold a date, a time, a timestamp or a binary value: `TO_VARIANT` of one, and an `INSERT` of one into a `VARIANT` column, fail with `SNOWMOCK-0001`. So does a `FLOAT` that is NaN or infinite.
-- **No path access yet.** `v:a`, `v['a']`, `v[0]`, `GET` and `GET_PATH` fail; so do comparing, ordering, grouping and joining on a value, `DISTINCT`, set operations other than `UNION ALL` of one type, and every function not named above (`COALESCE`, `TYPEOF`, `OBJECT_CONSTRUCT`, `ARRAY_AGG`, `FLATTEN`, …). All with `SNOWMOCK-0001` (#22).
-- **Refused because nothing settles the result:** `PARSE_JSON` of a value that isn't a string; a second argument of `PARSE_JSON` that isn't the constant `'d'` or `'s'`; `TRY_CAST` to or from a semi-structured type; a cast of a `VARIANT` to `BINARY` or `TIMESTAMP_TZ`; a cast of a number inside a `VARIANT` to a date, time or timestamp, and of a boolean to a number; a cast of an `OBJECT` or `ARRAY` to anything but `VARCHAR`; a value that isn't a `VARIANT` or `OBJECT` as an `OBJECT` (`'x'::OBJECT`); a semi-structured value written to a column of another type without a cast; a value that is neither an object nor a `VARIANT` holding one written to an `OBJECT` column, and the same for `ARRAY`; a struct made by another function (`NAMED_STRUCT`); a recursive CTE with a semi-structured column; `VARIANT`, `OBJECT` and `ARRAY` bind variables.
+- **Two values don't compare yet.** `v:a = w:a`, ordering, grouping and joining on a value, `DISTINCT`, and set operations other than `UNION ALL` of one type fail; so do `BETWEEN`, `IN`, `LIKE` and `IS DISTINCT FROM` over a value, a comparison with a date, time or timestamp, and every function not named above (`COALESCE`, `TYPEOF`, `OBJECT_CONSTRUCT`, `ARRAY_AGG`, `FLATTEN`, …). All with `SNOWMOCK-0001` (#22).
+- **Paths.** `GET` takes a string for an `OBJECT` and a whole number for an `ARRAY`; the other way round, and a key of another type, is refused. `GET_PATH` takes a constant path; an empty one, a backslash in a quoted name and `:['a']` are refused. `GET_IGNORE_CASE` and a slice (`v[0:1]`) are not supported.
+- **Refused because nothing settles the result:** a boolean inside a `VARIANT` compared with a number, and a string or number compared with a boolean; `PARSE_JSON` of a value that isn't a string; a second argument of `PARSE_JSON` that isn't the constant `'d'` or `'s'`; `TRY_CAST` to or from a semi-structured type; a cast of a `VARIANT` to `BINARY` or `TIMESTAMP_TZ`; a cast of a number inside a `VARIANT` to a date, time or timestamp, and of a boolean to a number; a cast of an `OBJECT` or `ARRAY` to anything but `VARCHAR`; a value that isn't a `VARIANT` or `OBJECT` as an `OBJECT` (`'x'::OBJECT`); a semi-structured value written to a column of another type without a cast; a value that is neither an object nor a `VARIANT` holding one written to an `OBJECT` column, and the same for `ARRAY`; a struct made by another function (`NAMED_STRUCT`); a recursive CTE with a semi-structured column; `VARIANT`, `OBJECT` and `ARRAY` bind variables.
 - **`VALUES` lists.** Any `VALUES` list that calls `PARSE_JSON`, `TO_JSON`, `TO_VARIANT`, `TO_OBJECT` or `TO_ARRAY`, or casts to one of the three types, fails with `002014`. The message names the function and not the whole expression.
 - **The error for text that isn't JSON** has Snowflake's code and SQLSTATE (`100069`, `22P02`) and starts with `Error parsing JSON:`, but the reason and the position after it are snowmock's own.
 - **JSON nested deeper than 1,000 levels** fails with `100069`, and `TO_ARRAY` of a value that is 1,000 levels deep with `SNOWMOCK-0001`.
@@ -100,6 +113,14 @@ Casts from a `VARIANT`:
 - [ ] `SELECT PARSE_JSON('"abc"')::VARCHAR(2)`. snowmock: `100078`, as for the string `'abc'`.
 - [ ] `SELECT PARSE_JSON('[1]')::ARRAY::INT`, `PARSE_JSON('{"a":1}')::OBJECT::VARCHAR`, `PARSE_JSON('[1,2]')::ARRAY::VARCHAR`. snowmock: refused, `{"a":1}`, `[1,2]`.
 
+Paths and comparisons (most are in the case `variant.paths_and_casts` already):
+
+- [ ] `SELECT GET(PARSE_JSON('[1,2]'), -1), GET(PARSE_JSON('[1,2]'), 1.0), GET(PARSE_JSON('[1,2]'), 1.5), GET(PARSE_JSON('[1,2]'), '0'), GET(PARSE_JSON('{"0":1}'), 0), GET(PARSE_JSON('{"a":1}')::OBJECT, 0), GET(PARSE_JSON('[1]')::ARRAY, 'a')`. snowmock: NULL, `2` (the constant `1.0` is the number 1), refused, NULL, NULL, refused, refused.
+- [ ] `SELECT GET_PATH(v, ''), GET_PATH(v, 'a..b'), GET_PATH(v, '["a b"].c'), GET_PATH(v, 'a:b')`. snowmock refuses the first two and reads the others as two steps.
+- [ ] The name of the result column of `SELECT v:a.b, v['a'], v[0] FROM t`. snowmock: the text as written, in upper case (`V:A.B`, `V['A']`, `V[0]`).
+- [ ] With `j` holding `{"name": "Ada", "n": 1.5, "s": "12", "t": true}`: `WHERE j:name = 'Ada'`, `j:n > 1`, `j:n = 1.50`, `j:s = 12`, `j:n = '1.5'`, `j:t = TRUE` (snowmock: all true), `j:name = 1` (snowmock: `100038`, `Numeric value 'Ada' is not recognized`), `j:t = 1` and `j:n = TRUE` (snowmock refuses), `j:missing = 1` (snowmock: NULL).
+- [ ] `WHERE j:name = j:name`, `ORDER BY j:n`, `GROUP BY j:name`, `j:n BETWEEN 1 AND 2`, `j:n IN (1, 2)`, `j:name LIKE 'A%'`. snowmock refuses each.
+
 Types and nullability in a result:
 
 - [ ] `DESCRIBE RESULT` (or the driver's `description`) of `SELECT PARSE_JSON('1') AS pj, TO_VARIANT(1) AS tv, 1::VARIANT AS cv, PARSE_JSON('{}')::OBJECT AS o, PARSE_JSON('[]')::ARRAY AS a, TO_JSON(PARSE_JSON('1')) AS tj, IFF(TRUE, PARSE_JSON('1'), NULL) AS i`. snowmock: `VARIANT` three times, `OBJECT`, `ARRAY`, `VARCHAR(16777216)`, `VARIANT`, all nullable.
@@ -120,5 +141,6 @@ SELECT id, payload, TO_JSON(payload), tags FROM events ORDER BY id;
 -- 3  7                    7                        NULL
 
 SELECT payload::VARCHAR, payload::INT FROM events WHERE id = 3;   -- 7, 7
-SELECT payload:user FROM events;                                  -- SNOWMOCK-0001: not yet
+SELECT payload:user, payload['n'] FROM events WHERE payload:n > 1; -- "ada", 1.5
+SELECT payload:user FROM events ORDER BY payload:n;               -- SNOWMOCK-0001: not yet; ORDER BY payload:n::FLOAT works
 ```

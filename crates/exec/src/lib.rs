@@ -792,7 +792,7 @@ fn context(
     ctx.register_udf(date_trunc::date_trunc_function());
     strict_nulls::wrap_all(&ctx);
     null_args::wrap_all(&ctx);
-    variant::register(&ctx);
+    variant::register(&mut ctx)?;
     for t in tables {
         let fills = t.columns.iter().map(|c| fill(&ctx, c)).collect();
         let table = SnowTable::new(

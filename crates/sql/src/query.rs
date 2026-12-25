@@ -177,6 +177,7 @@ impl VisitorMut for Normalize<'_> {
     }
 
     fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+        path_access(expr);
         sized_cast(expr);
         match expr {
             Expr::Identifier(id) => canon_ident(id),
@@ -612,6 +613,77 @@ fn timestamp_tz_cast(expr: &mut Expr) {
             Expr::value(sqlparser::ast::Value::Boolean(try_)),
         ],
     );
+}
+
+/// A path into a semi-structured value (`v:a.b`, `v['a']`, `v[0]`), as nested
+/// calls of the engine function `get`, one for each step: `get(get(v, 'a'), 'b')`.
+///
+/// It runs before the expression's children are visited: a key keeps the case
+/// it is written in, where a name would be put in canonical form, and the
+/// calls it makes are visited like any others. A step that is neither a key
+/// nor one subscript (a slice) is left to fail in the engine.
+fn path_access(expr: &mut Expr) {
+    use sqlparser::ast::{AccessExpr, JsonPathElem, Subscript};
+    let text = |key: &str| Expr::value(sqlparser::ast::Value::SingleQuotedString(key.into()));
+    let keys: Vec<Expr> = match expr {
+        Expr::JsonAccess { path, .. } => {
+            let keys: Option<Vec<Expr>> = path
+                .path
+                .iter()
+                .map(|step| match step {
+                    JsonPathElem::Dot { key, .. } => Some(text(key)),
+                    JsonPathElem::Bracket { key } => Some(key.clone()),
+                    JsonPathElem::ColonBracket { .. } => None,
+                })
+                .collect();
+            keys.unwrap_or_default()
+        }
+        Expr::CompoundFieldAccess { root, access_chain } => {
+            // `t.v[0]`: the names before the first subscript are the column's
+            // qualifiers. A path has no dot before its first colon or bracket.
+            let names = access_chain
+                .iter()
+                .take_while(|step| matches!(step, AccessExpr::Dot(Expr::Identifier(_))))
+                .count();
+            if !matches!(access_chain.get(names), Some(AccessExpr::Subscript(_))) {
+                return;
+            }
+            if names > 0 {
+                let Expr::Identifier(first) = root.as_ref() else {
+                    return;
+                };
+                let mut column = vec![first.clone()];
+                for step in access_chain.drain(..names) {
+                    if let AccessExpr::Dot(Expr::Identifier(name)) = step {
+                        column.push(name);
+                    }
+                }
+                **root = Expr::CompoundIdentifier(column);
+            }
+            let keys: Option<Vec<Expr>> = access_chain
+                .iter()
+                .map(|step| match step {
+                    AccessExpr::Subscript(Subscript::Index { index }) => Some(index.clone()),
+                    AccessExpr::Dot(Expr::Identifier(name)) => Some(text(&name.value)),
+                    _ => None,
+                })
+                .collect();
+            keys.unwrap_or_default()
+        }
+        _ => return,
+    };
+    if keys.is_empty() {
+        return;
+    }
+    let (Expr::JsonAccess { value: root, .. } | Expr::CompoundFieldAccess { root, .. }) = expr
+    else {
+        return;
+    };
+    let mut value = std::mem::replace(&mut **root, Expr::value(sqlparser::ast::Value::Null));
+    for key in keys {
+        value = call("get", vec![value, key]);
+    }
+    *expr = value;
 }
 
 /// A cast to `VARIANT`, `OBJECT` or `ARRAY`, as the engine function that makes
