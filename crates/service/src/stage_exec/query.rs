@@ -14,6 +14,7 @@ use snowmock_sql::stage::{OptionValue, is_staged};
 use snowmock_sql::{ObjName, STAGED_METADATA, SqlQuery, StagedRead};
 use snowmock_storage::stage::StageStore;
 
+use super::parquet::value_rows;
 use super::{
     FileFormat, Loading, Origin, Plan, Source, csv_rows, file_format, json_rows, number,
     one_column, select, text,
@@ -137,10 +138,8 @@ impl CatalogExec<'_> {
         let field_type = match &format {
             FileFormat::Csv(_) => SfType::TEXT,
             FileFormat::Json(_) if last > 1 => return Err(one_column("JSON")),
-            FileFormat::Json(_) => SfType::Variant,
-            FileFormat::Parquet { .. } => {
-                return Err(SfError::not_supported("a query over staged Parquet files"));
-            }
+            FileFormat::Parquet(_) if last > 1 => return Err(one_column("PARQUET")),
+            FileFormat::Json(_) | FileFormat::Parquet(_) => SfType::Variant,
         };
 
         // The files are read as by a COPY whose items name the last field.
@@ -164,6 +163,7 @@ impl CatalogExec<'_> {
             cells: Vec::new(),
             fields: read.fields.iter().map(|n| (*n, Vec::new())).collect(),
             origins: Vec::new(),
+            parquet: matches!(format, FileFormat::Parquet(_)),
         };
         let mut digests: BTreeMap<std::rc::Rc<str>, String> = BTreeMap::new();
         let files = Self::staged_files(read, &stage, &staging)?;
@@ -172,9 +172,13 @@ impl CatalogExec<'_> {
             let path = stage.path(&file.file);
             let origin = (path, file.file.last_modified);
             match &format {
-                FileFormat::Csv(csv) => csv_rows(origin, bytes, csv, &plan, &mut into),
-                FileFormat::Json(json) => json_rows(origin, bytes, *json, &plan, &mut into),
-                FileFormat::Parquet { .. } => Err(SfError::internal("staged Parquet files")),
+                FileFormat::Csv(csv) => csv_rows(origin, bytes, csv, &plan, &mut into).map(drop),
+                FileFormat::Json(json) => {
+                    json_rows(origin, bytes, *json, &plan, &mut into).map(drop)
+                }
+                FileFormat::Parquet(options) => {
+                    value_rows(origin, bytes, *options, (&plan, &[]), &mut into).map(drop)
+                }
             }
             .map_err(|e| of_query(e, last))?;
             digests.insert(path.into(), file.file.md5.clone());
