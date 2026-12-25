@@ -8248,6 +8248,43 @@ mod tests {
     }
 
     #[test]
+    fn a_filter_on_a_binary_column_finds_its_rows() {
+        let svc = service();
+        let token = login(&svc).session_token;
+        for sql in [
+            "create database d",
+            "create table b (x binary)",
+            "insert into b select x'50'",
+            "insert into b select x'ABCD'",
+        ] {
+            run(&svc, &token, sql);
+        }
+        let count = |n: i128| Value::Number {
+            unscaled: n,
+            scale: 0,
+        };
+        for (filter, rows, scanned) in [
+            ("x = x'50'", 1, 1),
+            ("x = 'abcd'::binary", 1, 1),
+            ("x > x'50'", 1, 1),
+            ("x >= x'50'", 2, 2),
+            ("x < x'50'", 0, 0),
+        ] {
+            let out = run(
+                &svc,
+                &token,
+                &format!("select count(*) from b where {filter}"),
+            );
+            assert_eq!(out.rows, [[count(rows)]], "{filter}");
+            let scan = out.scan.unwrap();
+            assert_eq!(scan.partitions_scanned, scanned, "{filter}");
+        }
+        run(&svc, &token, "delete from b where x = x'50'");
+        let left = run(&svc, &token, "select count(*) from b");
+        assert_eq!(left.rows, [[count(1)]]);
+    }
+
+    #[test]
     fn filters_prune_the_partitions_of_earlier_inserts() {
         let svc = service();
         let token = login(&svc).session_token;
