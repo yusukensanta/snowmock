@@ -1,0 +1,668 @@
+//! Transactions: `BEGIN`, `COMMIT` and `ROLLBACK` (see `docs/internals/transactions.md`).
+//!
+//! A table version is a list of partitions, and a statement that changes a
+//! table swaps the list. A transaction's changes are applied as they are
+//! made, and remembered: for each table it changed, the partitions it added
+//! and the ones it removed. `COMMIT` forgets what was remembered. `ROLLBACK` takes the partitions the transaction added out of
+//! the table's current list and puts back the ones it removed, so that what
+//! other sessions did to the table meanwhile stays.
+//!
+//! So a transaction can be undone, but it is not isolated: other sessions see
+//! its changes before it commits (ADR 0013).
+//!
+//! The changes are seen where they all pass: [`Recording`] is the metadata
+//! store that statements of a session write through.
+
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+
+use snowmock_catalog::{
+    CatalogObject, CreateMode, Created, Database, LoadedFile, MetadataStore, ObjectKey,
+    PartitionMeta, Schema, Table,
+};
+use snowmock_core::{SfError, SfResult, Timestamp};
+
+/// What a transaction did to one table.
+#[derive(Debug)]
+struct Change {
+    /// When the table was created: a table of the same name that was made
+    /// later is another table.
+    created_on: Timestamp,
+    /// The table's partitions before the transaction's first change.
+    before: Vec<PartitionMeta>,
+    /// The paths of the partitions the transaction added and has not removed.
+    added: Vec<String>,
+    /// The partitions the transaction removed that it had not added itself.
+    removed: Vec<PartitionMeta>,
+    /// The files the transaction recorded as loaded.
+    loaded: Vec<LoadedFile>,
+}
+
+impl Change {
+    /// Takes in one change of the table: its lists before and after.
+    fn add(&mut self, before: &[PartitionMeta], after: &[PartitionMeta]) {
+        for new in after
+            .iter()
+            .filter(|p| !before.iter().any(|b| b.path == p.path))
+        {
+            self.added.push(new.path.clone());
+        }
+        for gone in before
+            .iter()
+            .filter(|p| !after.iter().any(|a| a.path == p.path))
+        {
+            match self.added.iter().position(|path| *path == gone.path) {
+                // Added and removed again: as if it never was.
+                Some(own) => drop(self.added.remove(own)),
+                None => self.removed.push(gone.clone()),
+            }
+        }
+    }
+
+    /// The table's list without this transaction's changes, given the list
+    /// it has now.
+    fn undone(&self, current: &[PartitionMeta]) -> Vec<PartitionMeta> {
+        let mut rest: Vec<PartitionMeta> = current
+            .iter()
+            .filter(|p| !self.added.contains(&p.path))
+            .cloned()
+            .collect();
+        let back: Vec<&PartitionMeta> = self
+            .removed
+            .iter()
+            .filter(|r| !current.iter().any(|p| p.path == r.path))
+            .collect();
+        // Nobody else changed the table: it gets its old list, in its old order.
+        let same = |list: &[PartitionMeta]| {
+            list.len() == rest.len() + back.len()
+                && list.iter().all(|p| {
+                    rest.iter()
+                        .chain(back.iter().copied())
+                        .any(|q| q.path == p.path)
+                })
+        };
+        if same(&self.before) {
+            return self.before.clone();
+        }
+        rest.extend(back.into_iter().cloned());
+        rest
+    }
+}
+
+type TableKey = (String, String, String);
+
+/// A session's transaction: open or not, and what it changed so far.
+#[derive(Debug, Default)]
+pub(crate) struct Transaction {
+    /// `None` when no transaction is open.
+    changes: Mutex<Option<BTreeMap<TableKey, Change>>>,
+}
+
+/// Held while a table, its partition list or its load history is changed, by
+/// any session: a transaction learns what it did from the lists around its
+/// change, and a rollback puts a list back that it has just read.
+static WRITES: Mutex<()> = Mutex::new(());
+
+thread_local! {
+    /// Whether this thread holds [`WRITES`]: a rollback changes tables through
+    /// the same store that takes the lock for each change.
+    static HOLDS_WRITES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// [`WRITES`], held until this is dropped. Taking it again on the same
+/// thread gives a guard that holds nothing more.
+struct Writes(Option<std::sync::MutexGuard<'static, ()>>);
+
+impl Writes {
+    fn hold() -> SfResult<Self> {
+        if HOLDS_WRITES.get() {
+            return Ok(Self(None));
+        }
+        let guard = WRITES.lock().map_err(|_| poisoned())?;
+        HOLDS_WRITES.set(true);
+        Ok(Self(Some(guard)))
+    }
+}
+
+impl Drop for Writes {
+    fn drop(&mut self) {
+        if self.0.is_some() {
+            HOLDS_WRITES.set(false);
+        }
+    }
+}
+
+fn poisoned() -> SfError {
+    SfError::internal("transaction poisoned")
+}
+
+impl Transaction {
+    /// Whether a transaction is open.
+    pub(crate) fn is_open(&self) -> bool {
+        self.changes.lock().is_ok_and(|c| c.is_some())
+    }
+
+    /// Opens a transaction. In an open one this changes nothing.
+    pub(crate) fn begin(&self) -> SfResult<()> {
+        self.changes
+            .lock()
+            .map_err(|_| poisoned())?
+            .get_or_insert_with(BTreeMap::new);
+        Ok(())
+    }
+
+    /// Ends the transaction and keeps its changes.
+    pub(crate) fn commit(&self) -> SfResult<()> {
+        *self.changes.lock().map_err(|_| poisoned())? = None;
+        Ok(())
+    }
+
+    /// Ends the transaction and takes its changes back out of `store`. A
+    /// table that is gone by now is left alone.
+    pub(crate) fn rollback(&self, store: &dyn MetadataStore) -> SfResult<()> {
+        let Some(changes) = self.changes.lock().map_err(|_| poisoned())?.take() else {
+            return Ok(());
+        };
+        // No table changes while its list is worked out and put back.
+        let _writes = Writes::hold()?;
+        let mut kept = Vec::new();
+        for ((d, s, t), change) in changes {
+            let table = (d.as_str(), s.as_str(), t.as_str());
+            // A table that is gone, or another one of its name, is left alone.
+            if store.table(&d, &s, &t)?.map(|found| found.created_on) != Some(change.created_on) {
+                continue;
+            }
+            let current = store.partitions(table)?;
+            // Another session rewrote partitions this transaction wrote: its
+            // rows and this transaction's are in one partition now, and no
+            // list of partitions holds the one without the other.
+            if change
+                .added
+                .iter()
+                .any(|path| !current.iter().any(|p| p.path == *path))
+            {
+                kept.push(format!("{d}.{s}.{t}"));
+                continue;
+            }
+            let paths: Vec<String> = current.iter().map(|p| p.path.clone()).collect();
+            if !store.replace_partitions(table, Some(&paths), change.undone(&current))? {
+                kept.push(format!("{d}.{s}.{t}"));
+                continue;
+            }
+            if !change.loaded.is_empty() {
+                let left: Vec<LoadedFile> = store
+                    .loads(table)?
+                    .into_iter()
+                    .filter(|l| !change.loaded.contains(l))
+                    .collect();
+                store.clear_loads(table)?;
+                store.record_loads(table, left)?;
+            }
+        }
+        if kept.is_empty() {
+            return Ok(());
+        }
+        Err(SfError::not_supported(format!(
+            "ROLLBACK of changes to {} after another session changed the same rows; \
+             the transaction has ended and these changes are kept",
+            kept.join(", ")
+        )))
+    }
+}
+
+/// The metadata store as a session's statements see it: every call goes to
+/// the store, and changes of a table's partitions and load history are
+/// remembered by the session's transaction while one is open.
+#[derive(Debug)]
+pub(crate) struct Recording<'a> {
+    inner: &'a dyn MetadataStore,
+    txn: &'a Transaction,
+}
+
+impl<'a> Recording<'a> {
+    pub(crate) fn new(inner: &'a dyn MetadataStore, txn: &'a Transaction) -> Self {
+        Self { inner, txn }
+    }
+
+    /// Runs `change`, which changes the partitions of `table`, and remembers
+    /// the table's lists around it. `loaded` are files it records as loaded.
+    fn changing<T>(
+        &self,
+        table: (&str, &str, &str),
+        loaded: &[LoadedFile],
+        change: impl FnOnce() -> SfResult<T>,
+    ) -> SfResult<T> {
+        // One change of a table's list at a time, over all sessions, so that
+        // the lists before and after it differ by this change alone.
+        let _writes = Writes::hold()?;
+        if !self.txn.is_open() {
+            return change();
+        }
+        let Some(created_on) = self
+            .inner
+            .table(table.0, table.1, table.2)?
+            .map(|found| found.created_on)
+        else {
+            return change();
+        };
+        let before = self.inner.partitions(table)?;
+        let done = change()?;
+        let after = self.inner.partitions(table)?;
+        let mut changes = self.txn.changes.lock().map_err(|_| poisoned())?;
+        if let Some(changes) = changes.as_mut() {
+            let key = (
+                table.0.to_string(),
+                table.1.to_string(),
+                table.2.to_string(),
+            );
+            let entry = changes.entry(key).or_insert_with(|| Change {
+                created_on,
+                before: before.clone(),
+                added: Vec::new(),
+                removed: Vec::new(),
+                loaded: Vec::new(),
+            });
+            // A table of this name that was made since is not the one the
+            // transaction changed before.
+            if entry.created_on == created_on {
+                entry.add(&before, &after);
+                entry.loaded.extend_from_slice(loaded);
+            }
+        }
+        Ok(done)
+    }
+}
+
+impl MetadataStore for Recording<'_> {
+    fn create_database(&self, db: Database, mode: CreateMode) -> SfResult<Created> {
+        let _writes = Writes::hold()?;
+        self.inner.create_database(db, mode)
+    }
+    fn drop_database(&self, name: &str) -> SfResult<bool> {
+        let _writes = Writes::hold()?;
+        self.inner.drop_database(name)
+    }
+    fn database(&self, name: &str) -> SfResult<Option<Database>> {
+        self.inner.database(name)
+    }
+    fn databases(&self) -> SfResult<Vec<Database>> {
+        self.inner.databases()
+    }
+    fn create_schema(&self, schema: Schema, mode: CreateMode) -> SfResult<Created> {
+        let _writes = Writes::hold()?;
+        self.inner.create_schema(schema, mode)
+    }
+    fn drop_schema(&self, database: &str, name: &str) -> SfResult<bool> {
+        let _writes = Writes::hold()?;
+        self.inner.drop_schema(database, name)
+    }
+    fn schema(&self, database: &str, name: &str) -> SfResult<Option<Schema>> {
+        self.inner.schema(database, name)
+    }
+    fn schemas(&self, database: Option<&str>) -> SfResult<Vec<Schema>> {
+        self.inner.schemas(database)
+    }
+    fn create_table(&self, table: Table, mode: CreateMode) -> SfResult<Created> {
+        let _writes = Writes::hold()?;
+        self.inner.create_table(table, mode)
+    }
+    fn drop_table(&self, database: &str, schema: &str, name: &str) -> SfResult<bool> {
+        let _writes = Writes::hold()?;
+        self.inner.drop_table(database, schema, name)
+    }
+    fn table(&self, database: &str, schema: &str, name: &str) -> SfResult<Option<Table>> {
+        self.inner.table(database, schema, name)
+    }
+    fn tables(&self, database: Option<&str>, schema: Option<&str>) -> SfResult<Vec<Table>> {
+        self.inner.tables(database, schema)
+    }
+    fn update_table(&self, old_name: (&str, &str, &str), table: Table) -> SfResult<()> {
+        let _writes = Writes::hold()?;
+        self.inner.update_table(old_name, table)
+    }
+    fn create_object(&self, object: CatalogObject, mode: CreateMode) -> SfResult<Created> {
+        self.inner.create_object(object, mode)
+    }
+    fn object(&self, key: &ObjectKey) -> SfResult<Option<CatalogObject>> {
+        self.inner.object(key)
+    }
+    fn objects(
+        &self,
+        kind: &str,
+        database: Option<&str>,
+        schema: Option<&str>,
+    ) -> SfResult<Vec<CatalogObject>> {
+        self.inner.objects(kind, database, schema)
+    }
+    fn drop_object(&self, key: &ObjectKey, at: Timestamp) -> SfResult<bool> {
+        self.inner.drop_object(key, at)
+    }
+    fn undrop_object(&self, key: &ObjectKey) -> SfResult<()> {
+        self.inner.undrop_object(key)
+    }
+    fn update_object(&self, old: &ObjectKey, object: CatalogObject) -> SfResult<()> {
+        self.inner.update_object(old, object)
+    }
+    fn add_partitions(&self, table: (&str, &str, &str), parts: Vec<PartitionMeta>) -> SfResult<()> {
+        self.changing(table, &[], || self.inner.add_partitions(table, parts))
+    }
+    fn replace_partitions(
+        &self,
+        table: (&str, &str, &str),
+        expected: Option<&[String]>,
+        parts: Vec<PartitionMeta>,
+    ) -> SfResult<bool> {
+        self.changing(table, &[], || {
+            self.inner.replace_partitions(table, expected, parts)
+        })
+    }
+    fn partitions(&self, table: (&str, &str, &str)) -> SfResult<Vec<PartitionMeta>> {
+        self.inner.partitions(table)
+    }
+    fn record_loads(&self, table: (&str, &str, &str), files: Vec<LoadedFile>) -> SfResult<()> {
+        let loaded = files.clone();
+        self.changing(table, &loaded, || self.inner.record_loads(table, files))
+    }
+    fn loads(&self, table: (&str, &str, &str)) -> SfResult<Vec<LoadedFile>> {
+        self.inner.loads(table)
+    }
+    fn clear_loads(&self, table: (&str, &str, &str)) -> SfResult<()> {
+        let _writes = Writes::hold()?;
+        self.inner.clear_loads(table)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use std::sync::Arc;
+
+    use snowmock_core::{SfError, Timestamp, Value, VirtualClock};
+
+    use crate::{Credentials, RequestedContext, Service, StatementKind};
+
+    struct Fixture {
+        svc: Service,
+        clock: Arc<VirtualClock>,
+        token: String,
+    }
+
+    impl Fixture {
+        /// A session in `DB.PUBLIC` with the table `T (ID NUMBER, NAME VARCHAR)`.
+        fn new() -> Self {
+            let clock = Arc::new(VirtualClock::starting_at(Timestamp::from_micros(0)));
+            let svc = Service::new(clock.clone());
+            let token = Self::login(&svc);
+            let fixture = Self { svc, clock, token };
+            fixture.run("create database db");
+            fixture.run("create table t (id number, name varchar)");
+            fixture
+        }
+
+        fn login(svc: &Service) -> String {
+            let who = Credentials {
+                account: None,
+                user: Some("tester".into()),
+            };
+            let context = RequestedContext {
+                database: Some("DB".into()),
+                ..RequestedContext::default()
+            };
+            svc.login(&who, &context).unwrap().session_token
+        }
+
+        fn run_as(&self, token: &str, sql: &str) -> Vec<Vec<String>> {
+            self.svc
+                .execute(token, sql)
+                .unwrap_or_else(|e| panic!("{sql}: {:?}", e.error))
+                .rows
+                .into_iter()
+                .map(|row| {
+                    row.into_iter()
+                        .map(|v| match v {
+                            Value::Text(t) => t,
+                            Value::Number { unscaled, .. } => unscaled.to_string(),
+                            other => format!("{other:?}"),
+                        })
+                        .collect()
+                })
+                .collect()
+        }
+
+        fn run(&self, sql: &str) -> Vec<Vec<String>> {
+            self.run_as(&self.token, sql)
+        }
+
+        fn error(&self, sql: &str) -> SfError {
+            self.svc.execute(&self.token, sql).unwrap_err().error
+        }
+
+        fn ids(&self) -> Vec<String> {
+            let rows = self.run("select id from t order by id");
+            rows.into_iter().map(|mut r| r.remove(0)).collect()
+        }
+    }
+
+    #[test]
+    fn rollback_undoes_and_commit_keeps() {
+        let f = Fixture::new();
+        f.run("insert into t values (1, 'kept')");
+        let begun = f.svc.execute(&f.token, "BEGIN").unwrap();
+        assert_eq!(begun.kind, StatementKind::Begin);
+        assert_eq!(
+            begun.rows,
+            [[Value::text("Statement executed successfully.")]]
+        );
+        f.run("insert into t values (2, 'gone')");
+        f.run("update t set name = 'changed' where id = 1");
+        f.run("delete from t where id = 2");
+        f.run("insert into t values (3, 'gone')");
+        // The transaction sees its own changes.
+        assert_eq!(
+            f.run("select id, name from t order by id"),
+            [["1", "changed"], ["3", "gone"]]
+        );
+        f.run("ROLLBACK");
+        assert_eq!(f.run("select id, name from t order by id"), [["1", "kept"]]);
+
+        f.run("begin transaction name load");
+        f.run("insert into t values (4, 'stays')");
+        f.run("commit");
+        // Nothing is open: a ROLLBACK has nothing to undo.
+        f.run("rollback");
+        assert_eq!(f.ids(), ["1", "4"]);
+        // A second BEGIN in a transaction opens no second one.
+        f.run("start transaction");
+        f.run("insert into t values (5, 'x')");
+        f.run("begin");
+        f.run("insert into t values (6, 'x')");
+        f.run("rollback");
+        assert_eq!(f.ids(), ["1", "4"]);
+    }
+
+    #[test]
+    fn without_a_transaction_every_statement_is_kept() {
+        let f = Fixture::new();
+        f.run("insert into t values (1, 'a')");
+        f.run("rollback");
+        assert_eq!(f.ids(), ["1"]);
+    }
+
+    #[test]
+    fn autocommit_off_opens_a_transaction_with_the_first_statement() {
+        let f = Fixture::new();
+        f.run("alter session set autocommit = false");
+        f.run("insert into t values (1, 'a')");
+        f.run("rollback");
+        assert_eq!(f.ids(), Vec::<String>::new());
+        f.run("insert into t values (2, 'b')");
+        f.run("commit");
+        f.run("insert into t values (3, 'c')");
+        // Turning it on commits what is open.
+        f.run("alter session set autocommit = true");
+        f.run("rollback");
+        assert_eq!(f.ids(), ["2", "3"]);
+        f.run("insert into t values (4, 'd')");
+        f.run("rollback");
+        assert_eq!(f.ids(), ["2", "3", "4"]);
+        // Another parameter leaves a transaction open.
+        f.run("begin");
+        f.run("insert into t values (5, 'e')");
+        f.run("alter session set timezone = 'UTC'");
+        f.run("rollback");
+        assert_eq!(f.ids(), ["2", "3", "4"]);
+    }
+
+    #[test]
+    fn a_change_of_the_catalog_commits() {
+        let f = Fixture::new();
+        f.run("begin");
+        f.run("insert into t values (1, 'a')");
+        f.run("create table u (id number)");
+        f.run("rollback");
+        assert_eq!(f.ids(), ["1"]);
+        assert_eq!(f.run("select count(*) from u"), [["0"]]);
+        // TRUNCATE is such a statement too, and is not undone itself.
+        f.run("begin");
+        f.run("insert into t values (2, 'b')");
+        f.run("truncate table t");
+        f.run("rollback");
+        assert_eq!(f.ids(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn rollback_keeps_what_other_sessions_did() {
+        let f = Fixture::new();
+        let other = Fixture::login(&f.svc);
+        f.run("insert into t values (1, 'base')");
+        f.run("begin");
+        f.run("insert into t values (2, 'mine')");
+        f.run("delete from t where id = 1");
+        // Not isolated: the other session sees the open transaction's rows.
+        assert_eq!(f.run_as(&other, "select id from t order by id"), [["2"]]);
+        f.run_as(&other, "insert into t values (3, 'theirs')");
+        f.run("rollback");
+        assert_eq!(f.ids(), ["1", "3"]);
+    }
+
+    #[test]
+    fn rollback_keeps_what_others_did_between_its_statements() {
+        let f = Fixture::new();
+        let other = Fixture::login(&f.svc);
+        f.run("begin");
+        f.run("insert into t values (2, 'mine')");
+        f.run_as(&other, "insert into t values (3, 'theirs')");
+        f.run("insert into t values (4, 'mine')");
+        f.run("rollback");
+        assert_eq!(f.ids(), ["3"]);
+    }
+
+    #[test]
+    fn rollback_refuses_when_another_session_rewrote_its_rows() {
+        let f = Fixture::new();
+        let other = Fixture::login(&f.svc);
+        f.run("insert into t values (1, 'a')");
+        f.run("insert into t values (2, 'b')");
+        f.run("begin");
+        f.run("delete from t where id = 1");
+        // The other session rewrites the partition the DELETE wrote.
+        f.run_as(&other, "update t set name = 'theirs' where id = 2");
+        let refused = f.error("rollback");
+        assert_eq!(refused.code, "SNOWMOCK-0001");
+        assert!(
+            refused.message.contains("DB.PUBLIC.T"),
+            "{}",
+            refused.message
+        );
+        // Nothing was put back half: the rows are as the two sessions left them.
+        assert_eq!(
+            f.run("select id, name from t order by id"),
+            [["2", "theirs"]]
+        );
+        // The transaction is over.
+        f.run("insert into t values (3, 'c')");
+        f.run("rollback");
+        assert_eq!(f.ids(), ["2", "3"]);
+    }
+
+    #[test]
+    fn rollback_gives_an_untouched_table_its_old_order_back() {
+        let f = Fixture::new();
+        f.run("insert into t values (1, 'a')");
+        f.run("insert into t values (2, 'b')");
+        let before = f.run("select id from t");
+        f.run("begin");
+        f.run("update t set name = 'x' where id = 1");
+        f.run("insert into t values (3, 'c')");
+        f.run("delete from t where id = 3");
+        f.run("rollback");
+        assert_eq!(f.run("select id from t"), before);
+        assert_eq!(f.run("select name from t order by id"), [["a"], ["b"]]);
+    }
+
+    #[test]
+    fn rollback_leaves_a_table_alone_that_was_made_anew() {
+        let f = Fixture::new();
+        let other = Fixture::login(&f.svc);
+        f.run("insert into t values (1, 'old')");
+        f.run("begin");
+        f.run("delete from t");
+        // Another session replaces the table; in a test the clock stands
+        // still, so it is moved to give the new table another time.
+        f.clock.advance_micros(1);
+        f.run_as(
+            &other,
+            "create or replace table t (id number, name varchar)",
+        );
+        f.run_as(&other, "insert into t values (9, 'new')");
+        f.run("rollback");
+        assert_eq!(f.ids(), ["9"]);
+    }
+
+    #[test]
+    fn closing_a_session_rolls_its_transaction_back() {
+        let f = Fixture::new();
+        let other = Fixture::login(&f.svc);
+        f.run_as(&other, "begin");
+        f.run_as(&other, "insert into t values (1, 'a')");
+        f.svc.close(&other).unwrap();
+        assert_eq!(f.ids(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_rolled_back_copy_can_load_its_files_again() {
+        let f = Fixture::new();
+        f.run("create stage s");
+        let key = match f
+            .svc
+            .execute(&f.token, "PUT file:///a.csv @s")
+            .unwrap()
+            .transfer
+        {
+            Some(crate::Transfer::Upload(upload)) => format!("{}/a.csv", upload.location),
+            other => panic!("{other:?}"),
+        };
+        f.svc
+            .stage_put(&key, b"1,a\n".to_vec(), None, true)
+            .unwrap();
+        f.run("begin");
+        assert_eq!(f.run("COPY INTO t FROM @s").len(), 1);
+        f.run("rollback");
+        assert_eq!(f.ids(), Vec::<String>::new());
+        // The load is forgotten with the rows.
+        assert_eq!(f.run("COPY INTO t FROM @s")[0][1], "LOADED");
+        assert_eq!(f.ids(), ["1"]);
+    }
+
+    #[test]
+    fn describing_begins_and_ends_nothing() {
+        let f = Fixture::new();
+        f.run("begin");
+        f.run("insert into t values (1, 'a')");
+        let binds = std::collections::BTreeMap::new();
+        f.svc.describe(&f.token, "commit", &binds).unwrap();
+        f.run("rollback");
+        assert_eq!(f.ids(), Vec::<String>::new());
+        assert_eq!(f.error("begin work now").code, "001003");
+    }
+}
