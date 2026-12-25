@@ -23,25 +23,33 @@ A table version is a list of partitions ([micro-partitions](micro-partitions.md)
    - `ALTER SESSION SET AUTOCOMMIT = TRUE` (or `UNSET AUTOCOMMIT`) commits an open transaction, as a driver expects when autocommit is turned back on.
 3. A session's statements write through `Recording`, a wrapper around the metadata store. While a transaction is open, it remembers for each table whose partitions change: the partitions each change added and removed, and the files recorded in the load history ([stages](stages.md)). So `INSERT`, `UPDATE`, `DELETE` and `COPY INTO` are all covered without knowing about transactions, and so is any statement added later that changes a table through the store.
 4. **`ROLLBACK`** goes through the remembered tables. From a table's current list it removes the partitions the transaction added, and it appends the ones the transaction removed. Partitions that other sessions added meanwhile stay; a table that nobody else touched gets its old list back, in its old order. The files the transaction loaded leave the load history, so a `COPY` can load them again. A table that was dropped, replaced or renamed meanwhile is skipped.
-5. Closing a session rolls back its open transaction.
+5. Changes of a table's partition list are made one at a time over all sessions (a lock in `txn.rs`), so that a transaction learns exactly what its own change added and removed.
+6. Closing a session rolls back its open transaction.
 
 ## Differences
 
 - **No isolation.** Other sessions see a transaction's changes before it commits, and see them disappear at a `ROLLBACK`. A statement inside a transaction sees what other sessions change meanwhile. Snowflake is read committed.
 - **No locks.** Two transactions can change the same rows at once. Neither waits, and the later `UPDATE` or `DELETE` starts again from the other's result as outside a transaction; Snowflake makes one wait or fail (`LOCK_TIMEOUT`).
 - **A transaction is lost when the server stops.** What it changed stays, as if it had committed.
-- **A rollback after another session rewrote the same partitions** (an `UPDATE` or `DELETE` of rows the transaction had inserted) keeps the other session's rewritten partitions, with the transaction's rows in them.
+- **A rollback after another session rewrote partitions the transaction wrote** (an `UPDATE` or `DELETE` that touched a partition the transaction had inserted or rewritten) fails with `SNOWMOCK-0001` for that table: both sessions' rows are in one partition by then. The transaction ends, and its changes to that table are kept. On Snowflake the other session would have waited for the transaction.
 - **A table that another session renames** keeps the transaction's changes at a `ROLLBACK`: the transaction knows it by its name.
-- `TRUNCATE TABLE` commits like DDL and is not undone. Whether Snowflake treats it so is not recorded.
+- `TRUNCATE TABLE` commits like DDL and is not undone, as on Snowflake (recorded 2026-12-25).
 - Not supported: `SHOW TRANSACTIONS`, `CURRENT_TRANSACTION()`, `TRANSACTION_ABORT_ON_ERROR`, `SYSTEM$ABORT_TRANSACTION`, transactions in stored procedures, and `BEGIN … END` scripting blocks.
 - The statement type id of `BEGIN` (`0x5400`) is recorded ([catalog](catalog.md)); those of `COMMIT` and `ROLLBACK` are too.
+
+## Recorded on Snowflake
+
+Run on 2026-12-25 against Snowflake 10.44, in one Snowflake Scripting block for each case, so that the statements share a session:
+
+- `BEGIN; INSERT …; BEGIN; INSERT …; ROLLBACK;` leaves 0 rows: a second `BEGIN` opens no second transaction, and the `ROLLBACK` undoes both inserts. snowmock does the same.
+- `BEGIN; INSERT …; TRUNCATE TABLE t; ROLLBACK;` leaves 0 rows: the `TRUNCATE` commits the transaction and is not undone. snowmock does the same.
+- `BEGIN; INSERT …; CREATE OR REPLACE TABLE u (…); ROLLBACK;` leaves 1 row: DDL commits the open transaction. snowmock does the same.
+- `ALTER SESSION SET AUTOCOMMIT` can't be run in a scripting block (`090246`, `25000`), so the autocommit cases below need a driver session.
 
 ## Not verified against Snowflake
 
 Setup: `CREATE TABLE t (id NUMBER, name VARCHAR);`
 
-- [ ] `BEGIN; INSERT INTO t VALUES (1, 'a'); BEGIN; INSERT INTO t VALUES (2, 'b'); ROLLBACK;` then `SELECT COUNT(*) FROM t`. snowmock: 0, the second `BEGIN` opens nothing.
-- [ ] `BEGIN; INSERT INTO t VALUES (1, 'a'); TRUNCATE TABLE t; ROLLBACK;` then the count, and the same with `CREATE TABLE u (id NUMBER)` in place of the `TRUNCATE`. snowmock: 0 and 1: both commit the `INSERT`, and the `TRUNCATE` is not undone.
 - [ ] `ALTER SESSION SET AUTOCOMMIT = FALSE; INSERT INTO t VALUES (1, 'a'); ALTER SESSION SET AUTOCOMMIT = TRUE; ROLLBACK;` then the count. snowmock: 1, turning `AUTOCOMMIT` on commits the open transaction. The same after an explicit `BEGIN`.
 - [ ] With `AUTOCOMMIT` off: does a `SELECT` open a transaction, and does `SHOW TABLES`? snowmock: yes to both, which changes nothing that can be seen.
 - [ ] `BEGIN NAME t1`, `BEGIN WORK`, `START TRANSACTION NAME t1`: accepted? And `BEGIN TRANSACTION READ ONLY`. snowmock: the first three, not the last.

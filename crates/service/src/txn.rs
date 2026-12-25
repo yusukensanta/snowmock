@@ -98,8 +98,39 @@ pub(crate) struct Transaction {
     changes: Mutex<Option<BTreeMap<TableKey, Change>>>,
 }
 
-/// How often a rollback starts again because the table changed under it.
-const ATTEMPTS: usize = 16;
+/// Held while a table's partition list or load history is changed, by any
+/// session: a transaction learns what it did from the lists around its
+/// change, and a rollback puts a list back that it has just read.
+static WRITES: Mutex<()> = Mutex::new(());
+
+thread_local! {
+    /// Whether this thread holds [`WRITES`]: a rollback changes tables through
+    /// the same store that takes the lock for each change.
+    static HOLDS_WRITES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// [`WRITES`], held until this is dropped. Taking it again on the same
+/// thread gives a guard that holds nothing more.
+struct Writes(Option<std::sync::MutexGuard<'static, ()>>);
+
+impl Writes {
+    fn hold() -> SfResult<Self> {
+        if HOLDS_WRITES.get() {
+            return Ok(Self(None));
+        }
+        let guard = WRITES.lock().map_err(|_| poisoned())?;
+        HOLDS_WRITES.set(true);
+        Ok(Self(Some(guard)))
+    }
+}
+
+impl Drop for Writes {
+    fn drop(&mut self) {
+        if self.0.is_some() {
+            HOLDS_WRITES.set(false);
+        }
+    }
+}
 
 fn poisoned() -> SfError {
     SfError::internal("transaction poisoned")
@@ -132,33 +163,50 @@ impl Transaction {
         let Some(changes) = self.changes.lock().map_err(|_| poisoned())?.take() else {
             return Ok(());
         };
+        // No table changes while its list is worked out and put back.
+        let _writes = Writes::hold()?;
+        let mut kept = Vec::new();
         for ((d, s, t), change) in changes {
             let table = (d.as_str(), s.as_str(), t.as_str());
             // A table that is gone, or another one of its name, is left alone.
             if store.table(&d, &s, &t)?.map(|found| found.created_on) != Some(change.created_on) {
                 continue;
             }
-            // What the transaction added goes, what it removed comes back,
-            // and what others did meanwhile stays. If the table changes
-            // while this is worked out, it is worked out again.
-            for _ in 0..ATTEMPTS {
-                let current = store.partitions(table)?;
-                let paths: Vec<String> = current.iter().map(|p| p.path.clone()).collect();
-                if store.replace_partitions(table, Some(&paths), change.undone(&current))? {
-                    break;
-                }
+            let current = store.partitions(table)?;
+            // Another session rewrote partitions this transaction wrote: its
+            // rows and this transaction's are in one partition now, and no
+            // list of partitions holds the one without the other.
+            if change
+                .added
+                .iter()
+                .any(|path| !current.iter().any(|p| p.path == *path))
+            {
+                kept.push(format!("{d}.{s}.{t}"));
+                continue;
+            }
+            let paths: Vec<String> = current.iter().map(|p| p.path.clone()).collect();
+            if !store.replace_partitions(table, Some(&paths), change.undone(&current))? {
+                kept.push(format!("{d}.{s}.{t}"));
+                continue;
             }
             if !change.loaded.is_empty() {
-                let kept: Vec<LoadedFile> = store
+                let left: Vec<LoadedFile> = store
                     .loads(table)?
                     .into_iter()
                     .filter(|l| !change.loaded.contains(l))
                     .collect();
                 store.clear_loads(table)?;
-                store.record_loads(table, kept)?;
+                store.record_loads(table, left)?;
             }
         }
-        Ok(())
+        if kept.is_empty() {
+            return Ok(());
+        }
+        Err(SfError::not_supported(format!(
+            "ROLLBACK of changes to {} after another session changed the same rows; \
+             the transaction has ended and these changes are kept",
+            kept.join(", ")
+        )))
     }
 }
 
@@ -184,6 +232,9 @@ impl<'a> Recording<'a> {
         loaded: &[LoadedFile],
         change: impl FnOnce() -> SfResult<T>,
     ) -> SfResult<T> {
+        // One change of a table's list at a time, over all sessions, so that
+        // the lists before and after it differ by this change alone.
+        let _writes = Writes::hold()?;
         if !self.txn.is_open() {
             return change();
         }
@@ -496,6 +547,34 @@ mod tests {
         f.run("insert into t values (4, 'mine')");
         f.run("rollback");
         assert_eq!(f.ids(), ["3"]);
+    }
+
+    #[test]
+    fn rollback_refuses_when_another_session_rewrote_its_rows() {
+        let f = Fixture::new();
+        let other = Fixture::login(&f.svc);
+        f.run("insert into t values (1, 'a')");
+        f.run("insert into t values (2, 'b')");
+        f.run("begin");
+        f.run("delete from t where id = 1");
+        // The other session rewrites the partition the DELETE wrote.
+        f.run_as(&other, "update t set name = 'theirs' where id = 2");
+        let refused = f.error("rollback");
+        assert_eq!(refused.code, "SNOWMOCK-0001");
+        assert!(
+            refused.message.contains("DB.PUBLIC.T"),
+            "{}",
+            refused.message
+        );
+        // Nothing was put back half: the rows are as the two sessions left them.
+        assert_eq!(
+            f.run("select id, name from t order by id"),
+            [["2", "theirs"]]
+        );
+        // The transaction is over.
+        f.run("insert into t values (3, 'c')");
+        f.run("rollback");
+        assert_eq!(f.ids(), ["2", "3"]);
     }
 
     #[test]

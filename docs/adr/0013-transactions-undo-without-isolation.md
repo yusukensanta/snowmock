@@ -22,5 +22,5 @@ A table version is a list of partitions, and a change swaps the list. That is en
 
 - `BEGIN`, `COMMIT` and `ROLLBACK` work for one session, which is how a test or a script uses them.
 - Other sessions see a transaction's changes before it commits, and a statement in a transaction sees what others commit meanwhile. Snowflake shows neither. A test of two sessions that relies on isolation will see the difference; it is in [the transactions note](../internals/transactions.md) and in `docs/compatibility.md`.
-- There are no locks: two transactions can change the same rows, and neither waits or fails as on Snowflake.
+- There are no locks on rows: two transactions can change the same rows, and neither waits as on Snowflake. When another session has rewritten partitions that a transaction wrote, its rows can't be told apart any more, and the `ROLLBACK` fails for that table instead of undoing half.
 - When the private versions of M4 are built, `Recording` is where they go: the same place sees every change.
