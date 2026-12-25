@@ -374,8 +374,9 @@ enum Source {
     Field(usize),
     /// The element of this name of a Parquet record.
     Element(String),
-    /// The value of this expression over the record's fields.
-    Expr(String),
+    /// The value of this expression over the record's fields, and which of
+    /// them it reads.
+    Expr(String, BTreeSet<usize>),
 }
 
 /// How the records of a file become rows of the target columns.
@@ -451,7 +452,7 @@ fn plan(
             ),
         ));
     }
-    if matches!(format, FileFormat::Json(_)) && items.iter().any(|i| fields_read(&i.expr) > 1) {
+    if matches!(format, FileFormat::Json(_)) && items.iter().any(|i| i.reads.last() > Some(&1)) {
         return Err(one_column("JSON"));
     }
     items
@@ -462,19 +463,6 @@ fn plan(
         .map(Plan::Items)
 }
 
-/// The `n` of each field `"$<n>"` that `expr` reads.
-fn fields_of(expr: &str) -> impl Iterator<Item = usize> {
-    let names = expr.split("\"$").skip(1);
-    names
-        .filter_map(|rest| rest.split_once('"')?.0.parse().ok())
-        .filter(|n| *n > 0)
-}
-
-/// The highest `n` of the fields `"$<n>"` that `expr` reads, or 0.
-fn fields_read(expr: &str) -> usize {
-    fields_of(expr).max().unwrap_or(0)
-}
-
 /// The source that one item of a transformation names, for a column of type `ty`.
 fn source(item: &CopyItem, column: &str, ty: SfType, format: &FileFormat) -> SfResult<Source> {
     // The value is converted when it is inserted into the column, so a cast
@@ -483,9 +471,15 @@ fn source(item: &CopyItem, column: &str, ty: SfType, format: &FileFormat) -> SfR
         Some(cast) => snowmock_sql::type_of(cast).map(|t| t != ty),
         None => Ok(false),
     };
-    let expr = || Ok(Source::Expr(item.expr.clone()));
+    let expr = || Ok(Source::Expr(item.expr.clone(), item.reads.clone()));
+    // Text for a semi-structured column is read as JSON, unless a cast makes
+    // it a value of that type before (recorded).
+    let as_it_is = |field: &CopyField| match &field.cast {
+        Some(_) if semi_structured(ty) => Ok(false),
+        _ => other_cast(field).map(|other| !other),
+    };
     match (format, &item.field) {
-        (FileFormat::Csv(_), Some(field)) if field.element.is_none() && !other_cast(field)? => {
+        (FileFormat::Csv(_), Some(field)) if field.element.is_none() && as_it_is(field)? => {
             Ok(Source::Field(field.field - 1))
         }
         (FileFormat::Csv(_) | FileFormat::Json(_), _) => expr(),
@@ -519,7 +513,7 @@ fn csv_rows(
         Plan::Items(sources) => {
             let last = sources.iter().filter_map(|s| match s {
                 Source::Field(index) => Some(index + 1),
-                Source::Expr(expr) => Some(fields_read(expr)),
+                Source::Expr(_, reads) => reads.last().copied(),
                 Source::Element(_) => None,
             });
             Some(last.max().unwrap_or(0))
@@ -558,7 +552,7 @@ fn csv_rows(
             for (column, source) in into.cells.iter_mut().zip(sources) {
                 let index = match source {
                     Source::Field(index) => index,
-                    Source::Expr(_) => {
+                    Source::Expr(..) => {
                         starts.push((record.line, 1));
                         continue;
                     }
@@ -576,7 +570,8 @@ fn csv_rows(
                 );
             }
             for (n, field) in &mut into.fields {
-                field.push(record.fields.get(*n - 1).cloned().flatten());
+                let value = n.checked_sub(1).and_then(|at| record.fields.get(at));
+                field.push(value.cloned().flatten());
             }
         } else {
             if format.error_on_column_count_mismatch && record.fields.len() != into.cells.len() {
@@ -684,7 +679,7 @@ fn parquet_rows(
         let found = match plan {
             Plan::Items(sources) => match &sources[index] {
                 Source::Element(element) => one(&|n| n == element)?,
-                Source::Field(_) | Source::Expr(_) => {
+                Source::Field(_) | Source::Expr(..) => {
                     return Err(SfError::internal("field of a Parquet record"));
                 }
             },
@@ -930,6 +925,7 @@ fn typed_columns<'a>(table: &Table, columns: &[&'a str]) -> SfResult<Vec<(&'a st
 fn converts_to(code: &str, ty: SfType) -> bool {
     match code {
         "100038" => matches!(ty, SfType::Number { .. } | SfType::Float),
+        "100039" | "100046" => matches!(ty, SfType::Number { .. }),
         "100037" => ty == SfType::Boolean,
         "100040" => ty == SfType::Date,
         "100108" => matches!(ty, SfType::Time { .. }),
@@ -963,7 +959,7 @@ struct Loading<'a> {
     /// The values of each target column; none for one that gets an
     /// expression's.
     cells: Vec<Vec<Option<String>>>,
-    /// The number and the values of each field `$n` that expressions read.
+    /// The values of each field `$<n>` that expressions read.
     fields: Vec<(usize, Vec<Option<String>>)>,
     /// Where each row comes from; empty for Parquet files.
     origins: Vec<Origin>,
@@ -1131,17 +1127,52 @@ fn cast_name(ty: SfType) -> String {
     }
 }
 
-/// The fields of a record that the expressions of the plan read, by number.
+/// What the `INSERT` of a `COPY` selects for each column. `objects`: the
+/// records are objects. `texts`: the items that are text to read as JSON.
+fn inserted_items(
+    plan: &Plan,
+    columns: &[(&str, SfType)],
+    objects: bool,
+    texts: &[usize],
+) -> Vec<String> {
+    columns
+        .iter()
+        .enumerate()
+        .map(|(i, (_, ty))| {
+            let to = cast_name(*ty);
+            match plan {
+                Plan::Items(sources) => match &sources[i] {
+                    // Text becomes JSON here as well: also a constant.
+                    Source::Expr(expr, _) if texts.contains(&i) => {
+                        format!("PARSE_JSON({expr})::{to}")
+                    }
+                    Source::Expr(expr, _) => format!("({expr})::{to}"),
+                    _ if semi_structured(*ty) => format!("PARSE_JSON(\"$c{i}\")::{to}"),
+                    _ => format!("\"$c{i}\""),
+                },
+                Plan::Positional if objects => format!("\"$1\"::{to}"),
+                Plan::Positional if semi_structured(*ty) => {
+                    format!("PARSE_JSON(\"$c{i}\")::{to}")
+                }
+                Plan::Positional => format!("\"$c{i}\""),
+                Plan::ByName { .. } => format!("\"$c{i}\"::{to}"),
+            }
+        })
+        .collect()
+}
+
+/// The `n` of the fields `$<n>` of a record that the expressions of the plan read.
 fn expression_fields(plan: &Plan, format: &FileFormat) -> BTreeSet<usize> {
     match (plan, format) {
-        (Plan::Items(_) | Plan::Positional, FileFormat::Json(_)) => BTreeSet::from([1]),
+        (Plan::Positional, FileFormat::Json(_)) => BTreeSet::from([1]),
         (Plan::Items(sources), _) => sources
             .iter()
             .filter_map(|source| match source {
-                Source::Expr(expr) => Some(fields_of(expr)),
+                Source::Expr(_, reads) => Some(reads),
                 _ => None,
             })
             .flatten()
+            .copied()
             .collect(),
         _ => BTreeSet::new(),
     }
@@ -1153,7 +1184,7 @@ fn as_text(plan: &Plan, format: &FileFormat, columns: &[(&str, SfType)]) -> bool
         FileFormat::Json(_) => false,
         FileFormat::Parquet { .. } => true,
         FileFormat::Csv(_) => {
-            let computed = |s: &Source| matches!(s, Source::Expr(_));
+            let computed = |s: &Source| matches!(s, Source::Expr(..));
             !columns.iter().any(|(_, ty)| semi_structured(*ty))
                 && !matches!(plan, Plan::Items(sources) if sources.iter().any(computed))
         }
@@ -1798,7 +1829,7 @@ impl CatalogExec<'_> {
                 .collect();
             self.insert_text(table, into.columns, &binds).map_err(|e| {
                 let cells: Vec<_> = binds.values().filter_map(|b| b.array.as_deref()).collect();
-                into.located(&cells, e)
+                too_long(typed, into.located(&cells, e))
             })?;
         } else {
             self.insert_records(table, copy.alias.as_deref(), plan, typed, &cells, &into)
@@ -1873,32 +1904,13 @@ impl CatalogExec<'_> {
         for (i, values) in &read.fields {
             held.push((spec(format!("${i}"), given), HeldColumn::Texts(values)));
         }
-        let items: Vec<String> = columns
-            .iter()
-            .enumerate()
-            .map(|(i, (_, ty))| {
-                let to = cast_name(*ty);
-                match plan {
-                    Plan::Items(sources) => match &sources[i] {
-                        Source::Expr(expr) => format!("({expr})::{to}"),
-                        _ if semi_structured(*ty) => format!("PARSE_JSON(\"$c{i}\")::{to}"),
-                        _ => format!("\"$c{i}\""),
-                    },
-                    Plan::Positional if objects => format!("\"$1\"::{to}"),
-                    Plan::Positional if semi_structured(*ty) => {
-                        format!("PARSE_JSON(\"$c{i}\")::{to}")
-                    }
-                    Plan::Positional => format!("\"$c{i}\""),
-                    Plan::ByName { .. } => format!("\"$c{i}\"::{to}"),
-                }
-            })
-            .collect();
         let origins = &read.origins;
         let nanos = |at: Timestamp| i128::from(at.as_micros()) * 1000;
-        if items
-            .iter()
-            .any(|i| i.to_ascii_uppercase().contains("METADATA$"))
-        {
+        let metadata = |s: &Source| match s {
+            Source::Expr(expr, _) => expr.to_ascii_uppercase().contains("METADATA$"),
+            _ => false,
+        };
+        if matches!(plan, Plan::Items(sources) if sources.iter().any(metadata)) {
             let each = |value: &dyn Fn(&Origin) -> Value| {
                 HeldColumn::Values(origins.iter().map(value).collect())
             };
@@ -1931,12 +1943,26 @@ impl CatalogExec<'_> {
                 ),
             ]);
         }
+        let nothing = vec![None; origins.len()];
+        if held.is_empty() {
+            // Only constants: the rows still count.
+            held.push((spec("$".into(), SfType::TEXT), HeldColumn::Texts(&nothing)));
+        }
         let name = RECORDS.map(str::to_string);
         let held = self
             .engine
             .hold_columns(name, held, origins.len(), self.now)?;
+        let from = format!(
+            "{}{}",
+            RECORDS.map(quoted).join("."),
+            alias.map_or_else(String::new, |a| format!(" AS {}", quoted(a)))
+        );
+        let binds = self.binds;
+        let insert = self.with_held(binds, vec![held]);
+        let texts = insert.text_items(plan, columns, &from)?;
+        let items = inserted_items(plan, columns, objects, &texts);
         let sql = format!(
-            "INSERT INTO {} ({}) SELECT {} FROM {}{}",
+            "INSERT INTO {} ({}) SELECT {} FROM {}",
             table.map(quoted).join("."),
             columns
                 .iter()
@@ -1944,11 +1970,46 @@ impl CatalogExec<'_> {
                 .collect::<Vec<_>>()
                 .join(", "),
             items.join(", "),
-            RECORDS.map(quoted).join("."),
-            alias.map_or_else(String::new, |a| format!(" AS {}", quoted(a)))
+            from
         );
-        let binds = self.binds;
-        self.insert_as(&sql, binds, vec![held])
+        insert.run_insert_text(&sql)
+    }
+
+    /// Which items of a transformation are text for a semi-structured column.
+    fn text_items(
+        &self,
+        plan: &Plan,
+        columns: &[(&str, SfType)],
+        from: &str,
+    ) -> SfResult<Vec<usize>> {
+        let Plan::Items(sources) = plan else {
+            return Ok(Vec::new());
+        };
+        // All of them, so that each `?` keeps its number.
+        let asked: Vec<(usize, &str, bool)> = sources
+            .iter()
+            .zip(columns)
+            .enumerate()
+            .filter_map(|(i, (source, (_, ty)))| match source {
+                Source::Expr(expr, _) => Some((i, expr.as_str(), semi_structured(*ty))),
+                _ => None,
+            })
+            .collect();
+        if !asked.iter().any(|(_, _, semi)| *semi) {
+            return Ok(Vec::new());
+        }
+        let list: Vec<&str> = asked.iter().map(|(_, expr, _)| *expr).collect();
+        let sql = format!("SELECT {} FROM {from}", list.join(", "));
+        let Compiled::Query(query) = snowmock_sql::compile(&sql)? else {
+            return Err(SfError::internal("the items of a COPY are no query"));
+        };
+        let types = self.describe_query(&query)?.columns;
+        Ok(asked
+            .iter()
+            .zip(types)
+            .filter(|((_, _, semi), column)| *semi && matches!(column.ty, SfType::Varchar { .. }))
+            .map(|((i, _, _), _)| *i)
+            .collect())
     }
 
     /// Runs an `INSERT` that a `COPY` consists of, with the tables `held` for it.
@@ -1958,15 +2019,16 @@ impl CatalogExec<'_> {
         binds: &BTreeMap<usize, Bind>,
         held: Vec<HeldTable>,
     ) -> SfResult<()> {
-        let Compiled::Insert {
-            table,
-            columns,
-            source,
-        } = snowmock_sql::compile(sql)?
-        else {
-            return Err(SfError::internal("COPY did not compile to an INSERT"));
-        };
-        let insert = CatalogExec {
+        self.with_held(binds, held).run_insert_text(sql)
+    }
+
+    /// This statement's context with other binds and the tables `held`.
+    fn with_held<'b>(
+        &'b mut self,
+        binds: &'b BTreeMap<usize, Bind>,
+        held: Vec<HeldTable>,
+    ) -> CatalogExec<'b> {
+        CatalogExec {
             store: self.store,
             engine: self.engine,
             binds,
@@ -1983,8 +2045,29 @@ impl CatalogExec<'_> {
             },
             held: std::cell::RefCell::new(held),
             staging: self.staging,
+        }
+    }
+
+    fn run_insert_text(self, sql: &str) -> SfResult<()> {
+        let Compiled::Insert {
+            table,
+            columns,
+            source,
+        } = snowmock_sql::compile(sql)?
+        else {
+            return Err(SfError::internal("COPY did not compile to an INSERT"));
         };
-        insert.run_insert(&table, &columns, source).map(drop)
+        self.run_insert(&table, &columns, source)
+            .map(drop)
+            .map_err(|mut e| {
+                // A COPY names the file and the column at the end instead (recorded).
+                if e.message.starts_with("DML operation to table ")
+                    && let Some((_, reason)) = e.message.split_once(" with error: ")
+                {
+                    e.message = reason.to_string();
+                }
+                e
+            })
     }
 }
 
@@ -2054,7 +2137,7 @@ fn bound(options: Options, binds: &BTreeMap<usize, Bind>) -> SfResult<Options> {
 /// `BEGIN`, `COMMIT` and `ROLLBACK` are done here, and their result returned.
 /// A statement that changes the catalog first commits an open transaction,
 /// as on Snowflake. With `AUTOCOMMIT` off, any other statement opens one.
-fn transaction(
+pub(crate) fn transaction(
     exec: &CatalogExec<'_>,
     compiled: &Compiled,
     txn: &Transaction,
@@ -2987,6 +3070,17 @@ mod tests {
         f.put("PUT file:///b.csv @s overwrite = true", "b.csv", "x,b\n");
         assert_eq!(f.error("COPY INTO t FROM @s").code, "100038");
         assert_eq!(f.texts("select count(*) from t"), [["0"]]);
+        // The same text in a column that isn't a number is not what fails.
+        f.run("create table v (v variant, n number(3,0))");
+        f.put("PUT file:///r.csv @s/range", "r.csv", "1234,1\n1,1234\n");
+        let e = f.error("COPY INTO v FROM @s/range");
+        assert_eq!(e.code, "100039");
+        assert!(
+            e.message.contains("line 2, character 3") && e.message.contains("[\"N\":2]"),
+            "{}",
+            e.message
+        );
+        f.run("remove @s/range");
         // Nothing was recorded as loaded, so a good file loads later.
         f.put("PUT file:///b.csv @s overwrite = true", "b.csv", "2,b\n");
         assert_eq!(f.texts("COPY INTO t FROM @s").len(), 2);
@@ -3188,9 +3282,9 @@ mod tests {
                 "select d::varchar, b::varchar, n::varchar, ts::varchar from t5 order by ts, n"
             ),
             [
-                ["2026-12-25", "true", "7.00", "2026-12-25T06:00:00"],
-                ["2026-12-25", "true", "1.50", "2026-12-25T06:07:08"],
-                ["2026-12-25", "true", "1000.00", "2026-12-25T06:07:08"],
+                ["2026-12-25", "true", "7.00", "2026-12-25 06:00:00.000"],
+                ["2026-12-25", "true", "1.50", "2026-12-25 06:07:08.000"],
+                ["2026-12-25", "true", "1000.00", "2026-12-25 06:07:08.000"],
             ]
         );
     }
@@ -3349,6 +3443,22 @@ mod tests {
             "COPY INTO t FROM @s {parquet} MATCH_BY_COLUMN_NAME = CASE_SENSITIVE FORCE = TRUE"
         ));
         assert_eq!(f.texts("select count(*) from t where id is null"), [["2"]]);
+        f.run("create table short (id number, name varchar(2))");
+        let long = f.error(&format!(
+            "COPY INTO short FROM @s {parquet} MATCH_BY_COLUMN_NAME = CASE_INSENSITIVE"
+        ));
+        assert_eq!(
+            (
+                long.code.as_str(),
+                long.sqlstate.as_str(),
+                long.message.as_str()
+            ),
+            (
+                "100074",
+                "54000",
+                "User character length limit (2) exceeded by string 'Ada'"
+            )
+        );
         f.run("create or replace table t (\"id\" number, \"Name\" varchar)");
         f.run(&format!(
             "COPY INTO t FROM @s {parquet} MATCH_BY_COLUMN_NAME = CASE_SENSITIVE"
@@ -3640,6 +3750,89 @@ mod tests {
         assert_eq!((e.code.as_str(), e.sqlstate.as_str()), ("100072", "22000"));
     }
 
+    /// Recorded from Snowflake 2026-12-25, except for the constant and the place of its error.
+    #[test]
+    fn text_of_a_transformation_becomes_json() {
+        let f = Fixture::new();
+        f.run("create table j (v variant)");
+        f.put("PUT file:///r1.csv @s", "r1.csv", "[1]\n2\n\"x\"\n");
+        f.put(
+            "PUT file:///r2.json @s",
+            "r2.json",
+            "{\"a\":\"[1]\",\"from\":7,\"$2\":8,\"x\":{\"from\":\"9\"}}",
+        );
+        let texts = ["\"[1]\"", "\"2\"", "\"\\\"x\\\"\""];
+        let parsed = ["[1]", "2", "\"x\""];
+        for (item, csv, expected) in [
+            ("$1", true, &parsed[..]),
+            ("$1 || ''", true, &parsed),
+            ("$1::varchar", true, &parsed),
+            ("$1::varchar(10)", true, &parsed),
+            ("$1::variant", true, &texts),
+            ("$1::varchar::variant", true, &texts),
+            ("to_variant($1)", true, &texts),
+            ("1", true, &["1", "1", "1"]),
+            ("'[3]'", true, &["[3]", "[3]", "[3]"]),
+            ("$1 is distinct from $2", true, &["true", "true", "true"]),
+            ("max($1)", true, &["[1]"]),
+            ("all $1", true, &parsed),
+            ("$1 is distinct from $4096", true, &["true", "true", "true"]),
+            ("$1:a::varchar", false, &["[1]"]),
+            ("$1:a", false, &["\"[1]\""]),
+            ("$1:from", false, &["7"]),
+            ("$1:\"$2\"", false, &["8"]),
+            ("t.$1:x.from::varchar", false, &["9"]),
+        ] {
+            f.run("truncate table j");
+            let (file, ty) = if csv {
+                ("r1.csv", "CSV")
+            } else {
+                ("r2.json", "JSON")
+            };
+            f.run(&format!(
+                "COPY INTO j FROM (SELECT {item} FROM @s/{file} t) FILE_FORMAT = (TYPE = {ty})"
+            ));
+            let rows: Vec<String> = f.texts("select to_json(v) from j").concat();
+            assert_eq!(rows, expected, "{item}");
+        }
+        // A bind of an item before keeps its number, and so its type.
+        f.run("create table tv (a varchar, v variant)");
+        let binds = BTreeMap::from([
+            (1, Bind::new("FIXED", Some("7"))),
+            (2, Bind::new("TEXT", Some("[1]"))),
+        ]);
+        f.svc
+            .execute_with_binds(
+                &f.token,
+                "COPY INTO tv FROM (SELECT $1 || ?, ? FROM @s/r1.csv)",
+                &binds,
+            )
+            .map_err(|e| e.error)
+            .unwrap();
+        assert_eq!(
+            f.texts("select a, to_json(v) from tv where a = '27'"),
+            [["27", "[1]"]]
+        );
+        for (item, code, state) in [
+            ("top 1 $1", "002355", "0A000"),
+            ("$1 limit 1", "001003", "42000"),
+            ("$1 where false", "001003", "42000"),
+            ("$0", "001431", "42601"),
+            ("$4097", "001431", "42601"),
+            ("$1 || $9999999", "001431", "42601"),
+            ("$18446744073709551616", "001431", "42601"),
+        ] {
+            let e = f.error(&format!(
+                "COPY INTO j FROM (SELECT {item} FROM @s/r1.csv) FORCE = TRUE"
+            ));
+            assert_eq!(
+                (e.code.as_str(), e.sqlstate.as_str()),
+                (code, state),
+                "{item}"
+            );
+        }
+    }
+
     #[test]
     fn copy_computes_the_expressions_of_a_transformation() {
         let f = Fixture::new();
@@ -3662,7 +3855,7 @@ mod tests {
                     "Q",
                     "dir/x.json",
                     "1",
-                    "2026-12-25T06:00:00",
+                    "2026-12-25 06:00:00.000",
                     "Boolean(false)"
                 ],
                 [
@@ -3670,7 +3863,7 @@ mod tests {
                     "none",
                     "dir/x.json",
                     "2",
-                    "2026-12-25T06:00:00",
+                    "2026-12-25 06:00:00.000",
                     "Boolean(false)"
                 ],
             ]

@@ -1,0 +1,492 @@
+//! Grants: which privilege on what was granted to whom, and by whom.
+//!
+//! Grants are stored and shown, and nothing checks them: any role can do
+//! anything (see `docs/internals/grants.md`). The owner of an object is not a
+//! grant here; it is the `owner` of the object.
+//!
+//! Both stores keep a plain list of [`Grant`]s in the order they were made and
+//! change it with the functions of this module, so that what follows a dropped,
+//! renamed or newly created object is the same in both.
+
+use snowmock_core::Timestamp;
+
+use crate::object::ObjectKey;
+use crate::show::{ShowColumn, ltz, text};
+
+/// [`ObjectKey::kind`] of a database as a securable.
+pub const DATABASE: &str = "DATABASE";
+/// [`ObjectKey::kind`] of a schema as a securable.
+pub const SCHEMA: &str = "SCHEMA";
+/// [`ObjectKey::kind`] of a table as a securable.
+pub const TABLE: &str = "TABLE";
+/// [`ObjectKey::kind`] of a role, and the kind of a role granted to a grantee.
+pub const ROLE: &str = "ROLE";
+/// [`ObjectKey::kind`] of a user.
+pub const USER: &str = "USER";
+/// The privilege a role granted to a role or user is shown as.
+pub const USAGE: &str = "USAGE";
+
+/// Who holds a grant. Names are canonical.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Grantee {
+    /// An account role.
+    Role(String),
+    /// A user.
+    User(String),
+}
+
+impl Grantee {
+    /// The grantee's name.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Role(name) | Self::User(name) => name,
+        }
+    }
+
+    /// `ROLE` or `USER`, as `SHOW GRANTS` prints it in `granted_to`.
+    #[must_use]
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Role(_) => ROLE,
+            Self::User(_) => USER,
+        }
+    }
+}
+
+/// What a privilege is granted on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Securable {
+    /// The account (`ON ACCOUNT`).
+    Account,
+    /// One object. Databases, schemas and tables use the kinds [`DATABASE`],
+    /// [`SCHEMA`] and [`TABLE`]; every other object its storage type. A role
+    /// granted to a grantee is `USAGE` on the role.
+    Object(ObjectKey),
+    /// Objects of one type that are created later in a schema or database
+    /// (`ON FUTURE <plural> IN ...`).
+    Future {
+        /// The type, as [`ObjectKey::kind`] has it.
+        kind: String,
+        /// The database.
+        database: String,
+        /// The schema, for `IN SCHEMA`.
+        schema: Option<String>,
+    },
+}
+
+impl Securable {
+    /// A database.
+    #[must_use]
+    pub fn database(name: &str) -> Self {
+        Self::Object(account_key(DATABASE, name))
+    }
+
+    /// A schema.
+    #[must_use]
+    pub fn schema(database: &str, name: &str) -> Self {
+        Self::Object(schema_key(database, name))
+    }
+
+    /// A table.
+    #[must_use]
+    pub fn table(database: &str, schema: &str, name: &str) -> Self {
+        Self::Object(table_key(database, schema, name))
+    }
+
+    /// A role, as what `GRANT ROLE` grants.
+    #[must_use]
+    pub fn role(name: &str) -> Self {
+        Self::Object(account_key(ROLE, name))
+    }
+}
+
+/// The key of an account-level object of `kind`.
+#[must_use]
+pub fn account_key(kind: &str, name: &str) -> ObjectKey {
+    ObjectKey {
+        kind: kind.to_string(),
+        database: None,
+        schema: None,
+        name: name.to_string(),
+        signature: String::new(),
+    }
+}
+
+/// The key of a schema as a securable.
+#[must_use]
+pub fn schema_key(database: &str, name: &str) -> ObjectKey {
+    ObjectKey {
+        database: Some(database.to_string()),
+        ..account_key(SCHEMA, name)
+    }
+}
+
+/// The key of a table as a securable.
+#[must_use]
+pub fn table_key(database: &str, schema: &str, name: &str) -> ObjectKey {
+    ObjectKey {
+        database: Some(database.to_string()),
+        schema: Some(schema.to_string()),
+        ..account_key(TABLE, name)
+    }
+}
+
+/// One grant.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Grant {
+    /// The privilege, upper-case with single spaces (`SELECT`, `CREATE TABLE`).
+    pub privilege: String,
+    /// What it is on.
+    pub on: Securable,
+    /// Who holds it.
+    pub grantee: Grantee,
+    /// Whether the grantee may grant it on (`WITH GRANT OPTION`).
+    pub grant_option: bool,
+    /// The role that granted it.
+    pub granted_by: String,
+    /// When it was granted.
+    pub created_on: Timestamp,
+}
+
+/// A privilege to take away from a grantee.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Revoke {
+    /// The privilege.
+    pub privilege: String,
+    /// What it is on.
+    pub on: Securable,
+    /// Who loses it.
+    pub grantee: Grantee,
+    /// Only the grant this role made; without one, whoever granted it.
+    pub granted_by: Option<String>,
+    /// Take only the grant option (`REVOKE GRANT OPTION FOR`).
+    pub option_only: bool,
+}
+
+pub(crate) fn add_all(grants: &mut Vec<Grant>, new: Vec<Grant>) {
+    for grant in new {
+        add(grants, grant);
+    }
+}
+
+pub(crate) fn remove_all(grants: &mut Vec<Grant>, revokes: &[Revoke]) -> Vec<usize> {
+    revokes.iter().map(|r| remove(grants, r)).collect()
+}
+
+/// Adds a grant. The same privilege on the same thing to the same grantee by
+/// the same role is one grant: granting it again keeps the first, and adds the
+/// grant option when the new one has it.
+fn add(grants: &mut Vec<Grant>, grant: Grant) {
+    let same = grants.iter_mut().find(|g| {
+        g.privilege == grant.privilege
+            && g.on == grant.on
+            && g.grantee == grant.grantee
+            && g.granted_by == grant.granted_by
+    });
+    match same {
+        Some(existing) => existing.grant_option |= grant.grant_option,
+        None => grants.push(grant),
+    }
+}
+
+/// Removes a privilege from a grantee, or only its grant option. Returns how many grants changed.
+fn remove(grants: &mut Vec<Grant>, revoke: &Revoke) -> usize {
+    let hit = |g: &Grant| {
+        g.privilege == revoke.privilege
+            && g.on == revoke.on
+            && g.grantee == revoke.grantee
+            && (revoke.granted_by.as_ref()).is_none_or(|by| by == &g.granted_by)
+    };
+    if revoke.option_only {
+        let mut changed = 0;
+        for g in grants.iter_mut().filter(|g| hit(g) && g.grant_option) {
+            g.grant_option = false;
+            changed += 1;
+        }
+        return changed;
+    }
+    let before = grants.len();
+    grants.retain(|g| !hit(g));
+    before - grants.len()
+}
+
+/// Whether a securable is inside `database`, and inside `schema` of it when
+/// one is given. The database or schema itself counts.
+fn inside(on: &Securable, database: &str, schema: Option<&str>) -> bool {
+    match on {
+        Securable::Account => false,
+        Securable::Object(key) => match (key.kind.as_str(), schema) {
+            (DATABASE, None) => key.name == database,
+            (DATABASE, Some(_)) => false,
+            (SCHEMA, Some(s)) => key.database.as_deref() == Some(database) && key.name == s,
+            (_, None) => key.database.as_deref() == Some(database),
+            (_, Some(s)) => {
+                key.database.as_deref() == Some(database) && key.schema.as_deref() == Some(s)
+            }
+        },
+        Securable::Future {
+            database: d,
+            schema: sc,
+            ..
+        } => d == database && schema.is_none_or(|s| sc.as_deref() == Some(s)),
+    }
+}
+
+/// A database, or one schema of it, is gone: so are the grants on it, on
+/// everything in it and on its future objects.
+pub(crate) fn dropped_container(grants: &mut Vec<Grant>, database: &str, schema: Option<&str>) {
+    grants.retain(|g| !inside(&g.on, database, schema));
+}
+
+/// An object is gone: so are the grants on it. With a role go the grants to
+/// it, and with a user the roles granted to the user.
+pub(crate) fn dropped(grants: &mut Vec<Grant>, key: &ObjectKey) {
+    let grantee = grantee_of(key);
+    grants.retain(|g| {
+        !(matches!(&g.on, Securable::Object(k) if k == key) || Some(&g.grantee) == grantee.as_ref())
+    });
+}
+
+/// An object has a new key: its grants follow it, and so do the grants to a
+/// renamed role or user, and what a renamed role granted.
+pub(crate) fn renamed(grants: &mut Vec<Grant>, old: &ObjectKey, new: &ObjectKey) {
+    let (from, to) = (grantee_of(old), grantee_of(new));
+    for g in grants.iter_mut() {
+        if matches!(&g.on, Securable::Object(k) if k == old) {
+            g.on = Securable::Object(new.clone());
+        }
+        if let (Some(from), Some(to)) = (&from, &to)
+            && &g.grantee == from
+        {
+            g.grantee = to.clone();
+        }
+        if old.kind == ROLE && g.granted_by == old.name {
+            g.granted_by.clone_from(&new.name);
+        }
+    }
+    if from.is_some() {
+        // The new name can have the same grant already: a dropped role may have
+        // made it, and the session's user holds roles without being stored.
+        let all = std::mem::take(grants);
+        add_all(grants, all);
+    }
+}
+
+/// The grantee an object is, if it is a role or a user.
+fn grantee_of(key: &ObjectKey) -> Option<Grantee> {
+    match key.kind.as_str() {
+        ROLE => Some(Grantee::Role(key.name.clone())),
+        USER => Some(Grantee::User(key.name.clone())),
+        _ => None,
+    }
+}
+
+/// An object was created: no older grant is on it unless it is a role (one
+/// could be left by a `GRANT` that ran while the object was dropped), and the
+/// future grants for its type become grants on
+/// it. Those of its schema count; those of its database only when the schema
+/// has none for the type.
+pub(crate) fn created(grants: &mut Vec<Grant>, key: &ObjectKey, at: Timestamp) {
+    // The system roles are granted without being stored, so a role that is new
+    // to the store can have grants already.
+    if key.kind != ROLE {
+        grants.retain(|g| !matches!(&g.on, Securable::Object(k) if k == key));
+    }
+    let Some(database) = key.database.as_deref() else {
+        return;
+    };
+    let matching = |g: &Grant, in_schema: bool| match &g.on {
+        Securable::Future {
+            kind,
+            database: d,
+            schema,
+        } => {
+            kind == &key.kind
+                && d == database
+                && if in_schema {
+                    schema.is_some() && schema == &key.schema
+                } else {
+                    schema.is_none()
+                }
+        }
+        _ => false,
+    };
+    let in_schema = grants.iter().any(|g| matching(g, true));
+    let new = grants
+        .iter()
+        .filter(|g| matching(g, in_schema))
+        .map(|g| Grant {
+            on: Securable::Object(key.clone()),
+            created_on: at,
+            ..g.clone()
+        })
+        .collect();
+    add_all(grants, new);
+}
+
+/// Columns of `SHOW GRANTS ON ...`.
+pub const SHOW_GRANTS_ON: &[ShowColumn] = &[
+    ltz("created_on"),
+    text("privilege"),
+    text("granted_on"),
+    text("name"),
+    text("granted_to"),
+    text("grantee_name"),
+    text("grant_option"),
+    text("granted_by"),
+    text("granted_by_role_type"),
+];
+
+/// Columns of `SHOW GRANTS TO ROLE ...`.
+pub const SHOW_GRANTS_TO_ROLE: &[ShowColumn] = &[
+    ltz("created_on"),
+    text("privilege"),
+    text("granted_on"),
+    text("name"),
+    text("granted_to"),
+    text("grantee_name"),
+    text("grant_option"),
+    text("granted_by"),
+];
+
+/// Columns of `SHOW GRANTS OF ROLE ...`.
+pub const SHOW_GRANTS_OF_ROLE: &[ShowColumn] = &[
+    ltz("created_on"),
+    text("role"),
+    text("granted_to"),
+    text("grantee_name"),
+    text("granted_by"),
+    ltz("expires_on"),
+];
+
+/// Columns of `SHOW GRANTS TO USER ...` and of `SHOW GRANTS` without a clause.
+pub const SHOW_GRANTS_TO_USER: &[ShowColumn] = &[
+    ltz("created_on"),
+    text("privilege"),
+    text("granted_on"),
+    text("name"),
+    text("role"),
+    text("granted_to"),
+    text("grantee_name"),
+    text("grant_option"),
+    text("granted_by"),
+    ltz("expires_on"),
+];
+
+/// Columns of `SHOW FUTURE GRANTS ...`.
+pub const SHOW_FUTURE_GRANTS: &[ShowColumn] = &[
+    ltz("created_on"),
+    text("privilege"),
+    text("grant_on"),
+    text("name"),
+    text("grant_to"),
+    text("grantee_name"),
+    text("grant_option"),
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn grant(privilege: &str, on: Securable, role: &str) -> Grant {
+        Grant {
+            privilege: privilege.into(),
+            on,
+            grantee: Grantee::Role(role.into()),
+            grant_option: false,
+            granted_by: "SYSADMIN".into(),
+            created_on: Timestamp::from_micros(1),
+        }
+    }
+
+    fn future(kind: &str, schema: Option<&str>) -> Securable {
+        Securable::Future {
+            kind: kind.into(),
+            database: "D".into(),
+            schema: schema.map(Into::into),
+        }
+    }
+
+    #[test]
+    fn schema_level_future_grants_hide_those_of_the_database() {
+        let mut grants = vec![
+            grant("SELECT", future(TABLE, None), "R"),
+            grant("INSERT", future(TABLE, Some("S")), "R"),
+            grant("SELECT", future("VIEW", None), "R"),
+        ];
+        created(
+            &mut grants,
+            &table_key("D", "S", "T"),
+            Timestamp::from_micros(9),
+        );
+        created(
+            &mut grants,
+            &table_key("D", "OTHER", "T"),
+            Timestamp::from_micros(9),
+        );
+        let on = |schema: &str| -> Vec<&str> {
+            grants
+                .iter()
+                .filter(|g| g.on == Securable::table("D", schema, "T"))
+                .map(|g| g.privilege.as_str())
+                .collect()
+        };
+        assert_eq!(on("S"), ["INSERT"]);
+        assert_eq!(on("OTHER"), ["SELECT"]);
+        assert_eq!(grants[3].created_on, Timestamp::from_micros(9));
+    }
+
+    #[test]
+    fn what_a_renamed_role_granted_is_still_its_own() {
+        let mut grants = vec![
+            Grant {
+                granted_by: "OLD".into(),
+                ..grant("SELECT", Securable::table("D", "S", "T"), "R")
+            },
+            grant("USAGE", Securable::Account, "OLD"),
+        ];
+        let table = table_key("D", "S", "OLD");
+        renamed(&mut grants, &table, &table_key("D", "S", "NEW"));
+        assert_eq!(grants[0].granted_by, "OLD", "a table of that name");
+        renamed(
+            &mut grants,
+            &account_key(ROLE, "OLD"),
+            &account_key(ROLE, "NEW"),
+        );
+        assert_eq!(grants[0].granted_by, "NEW");
+        assert_eq!(grants[1].grantee, Grantee::Role("NEW".into()));
+        assert_eq!(grants[1].granted_by, "SYSADMIN");
+        // The same grant by a dropped role of the new name: one is left.
+        grants.push(Grant {
+            granted_by: "OTHER".into(),
+            grant_option: true,
+            ..grants[0].clone()
+        });
+        renamed(
+            &mut grants,
+            &account_key(ROLE, "OTHER"),
+            &account_key(ROLE, "NEW"),
+        );
+        assert_eq!(grants.len(), 2);
+        assert!(grants[0].grant_option);
+    }
+
+    #[test]
+    fn a_dropped_schema_takes_only_its_own_grants() {
+        let mut grants = vec![
+            grant("USAGE", Securable::database("D"), "R"),
+            grant("USAGE", Securable::schema("D", "S"), "R"),
+            grant("SELECT", Securable::table("D", "S", "T"), "R"),
+            grant("SELECT", future(TABLE, Some("S")), "R"),
+            grant("SELECT", future(TABLE, None), "R"),
+            grant("SELECT", Securable::table("D", "S2", "T"), "R"),
+            grant("USAGE", Securable::Account, "R"),
+        ];
+        dropped_container(&mut grants, "D", Some("S"));
+        assert_eq!(grants.len(), 4);
+        dropped_container(&mut grants, "D", None);
+        assert_eq!(grants.len(), 1);
+        assert_eq!(grants[0].on, Securable::Account);
+    }
+}

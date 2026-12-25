@@ -71,27 +71,31 @@ fn metadata_type(name: &str) -> SfType {
 
 impl CatalogExec<'_> {
     /// If `query` reads staged files: the query over the tables that hold
-    /// them, which are added to `inputs`, the tables that it reads.
+    /// them, which are added to `inputs`, the tables that it reads, and to
+    /// `names`, what the query calls them.
     pub(crate) fn with_staged(
         &self,
         query: &SqlQuery,
-        inputs: &mut Vec<(ObjName, TableInput)>,
+        names: &mut Vec<(ObjName, [String; 3])>,
+        inputs: &mut Vec<TableInput>,
     ) -> SfResult<Option<SqlQuery>> {
         if !query.reads_staged() {
             return Ok(None);
         }
-        let find = |name: &ObjName| inputs.iter().find(|(n, _)| n == name);
         let resolve = |name: &ObjName| {
-            find(name).map_or_else(|| name.clone(), |(_, t)| ObjName(t.name.to_vec()))
+            let mut known = names.iter();
+            let full = known.find(|(n, _)| n == name);
+            full.map_or_else(|| name.clone(), |(_, full)| ObjName(full.to_vec()))
         };
         let columns = |full: &[String]| {
-            let (_, table) = inputs.iter().find(|(_, t)| t.name.as_slice() == full)?;
+            let table = inputs.iter().find(|t| t.name.as_slice() == full)?;
             Some(table.columns.iter().map(|c| c.name.clone()).collect())
         };
         let (query, reads) = query.with_staged(&resolve, &columns)?;
         for read in reads {
             let held = self.staged_records(&read)?;
-            inputs.push((read.name, held));
+            names.push((read.name, held.name.clone()));
+            inputs.push(held);
         }
         Ok(Some(query))
     }
@@ -139,7 +143,7 @@ impl CatalogExec<'_> {
         // The files are read as by a COPY whose items name the last field.
         let plan = Plan::Items(match last {
             0 => Vec::new(),
-            n => vec![Source::Expr(format!("\"${n}\""))],
+            n => vec![Source::Expr(format!("\"${n}\""), read.fields.clone())],
         });
         let table = snowmock_catalog::Table {
             database: HELD[0].to_string(),

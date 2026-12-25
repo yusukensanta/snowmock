@@ -173,8 +173,7 @@ impl ScalarUDFImpl for Sized {
 }
 
 /// Text no longer than `length` characters. Bytes are written as hex (the
-/// default `BINARY_OUTPUT_FORMAT`); other types as the engine's own cast to
-/// text formats them.
+/// default `BINARY_OUTPUT_FORMAT`); other types as [`crate::as_text`] does.
 fn varchar(array: &ArrayRef, length: usize, try_: bool) -> Result<ArrayRef> {
     let text: ArrayRef = if matches!(
         array.data_type(),
@@ -189,7 +188,7 @@ fn varchar(array: &ArrayRef, length: usize, try_: bool) -> Result<ArrayRef> {
                 .collect::<arrow::array::StringArray>(),
         )
     } else {
-        arrow::compute::cast(array, &DataType::Utf8)?
+        crate::as_text::to_text(array)?
     };
     let text = text.as_string::<i32>();
     let mut out = StringBuilder::with_capacity(text.len(), text.value_data().len());

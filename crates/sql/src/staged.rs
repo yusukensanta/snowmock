@@ -26,6 +26,7 @@ use sqlparser::tokenizer::Span;
 use crate::ctes::Ctes;
 use crate::names::ObjName;
 use crate::query::{ColumnsOf, SqlQuery, column_ref, known_columns, number_repeats, parts};
+use crate::stage::MAX_FIELD;
 use crate::stage::source::{StagedSource, is_staged, staged_source};
 
 /// The columns of a staged file besides its fields.
@@ -39,9 +40,6 @@ pub const METADATA: [&str; 5] = [
 
 /// The name that a staged location without an alias has.
 const DEFAULT_ALIAS: &str = "STAGE";
-
-/// The highest `n` of a field `$n` of staged files (recorded).
-const FIELDS: usize = 4096;
 
 /// How the name of a subquery without one starts: with a control character,
 /// so that no name that someone wrote is the same.
@@ -544,7 +542,7 @@ impl Resolver<'_> {
                 )));
             }
             let column = match &source.columns {
-                Columns::Staged(_) if field.is_some_and(|n| n > FIELDS) => {
+                Columns::Staged(_) if field.is_some_and(|n| n > MAX_FIELD) => {
                     // Beyond 32 bits it is no field at all (recorded).
                     let is_field = field.is_some_and(|n| i32::try_from(n).is_ok());
                     return Err(if is_field {

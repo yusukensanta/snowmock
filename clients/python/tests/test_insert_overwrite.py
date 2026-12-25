@@ -1,6 +1,6 @@
 """INSERT OVERWRITE: the new rows replace the table's, in one statement.
 
-Not recorded from a real account yet; docs/internals/micro-partitions.md lists what to check.
+Results and errors are as recorded from Snowflake (docs/internals/micro-partitions.md).
 """
 
 import pytest
@@ -40,7 +40,7 @@ def test_overwrite_replaces_the_rows_and_counts_the_new_ones(cur):
 @pytest.mark.parametrize(
     ("sql", "errno"),
     [
-        ("insert overwrite into t values (4, 'much too long')", 100074),
+        ("insert overwrite into t values (4, 'much too long')", 100078),
         ("insert overwrite into t values (null, 'd')", 100072),
         ("insert overwrite into t values (4)", 2020),
         ("insert overwrite into no_such_table values (4, 'd')", 2003),

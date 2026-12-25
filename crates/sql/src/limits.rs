@@ -154,17 +154,37 @@ pub(crate) fn parse_item(parser: &mut Parser<'_>) -> Option<SelectItem> {
     Some(item)
 }
 
+/// The select list of the one statement, a `SELECT`.
+fn projection(statements: &mut [Statement]) -> Option<&mut Vec<SelectItem>> {
+    let [Statement::Query(query)] = statements else {
+        return None;
+    };
+    match &mut *query.body {
+        SetExpr::Select(select) => Some(&mut select.projection),
+        _ => None,
+    }
+}
+
 /// The one item of a select list that `text` is, without its name, printed
 /// as this crate prints a statement.
 pub(crate) fn unnamed_item(text: &str) -> SfResult<String> {
     let mut statements = parse(&format!("SELECT {text}"))?;
-    let Some(Statement::Query(query)) = statements.pop() else {
-        return Err(SfError::internal("a select list is no query"));
-    };
-    let SetExpr::Select(select) = *query.body else {
-        return Err(SfError::internal("a select list is no SELECT"));
-    };
-    match <[SelectItem; 1]>::try_from(select.projection) {
+    // Anything but the list, such as a LIMIT, would be lost.
+    let mut bare = parse("SELECT 1")?;
+    let projection = projection(&mut statements)
+        .cloned()
+        .ok_or_else(|| SfError::internal("a select list is no SELECT"))?;
+    if let Some(list) = self::projection(&mut bare) {
+        list.clone_from(&projection);
+    }
+    if bare != statements {
+        return Err(SfError::new(
+            "001003",
+            "42000",
+            "SQL compilation error:\nsyntax error: expected ',' or FROM after an item of the SELECT",
+        ));
+    }
+    match <[SelectItem; 1]>::try_from(projection) {
         Ok([SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. }]) => {
             Ok(crate::print::sql_text(expr))
         }
