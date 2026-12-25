@@ -909,6 +909,7 @@ impl CatalogExec<'_> {
                 drop(self.turn.take());
                 std::cell::Cell::new(None)
             },
+            held: std::cell::RefCell::default(),
         };
         insert.run_insert(&table, &columns, source).map(drop)
     }

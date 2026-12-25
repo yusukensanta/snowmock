@@ -14,12 +14,16 @@
 //!   memory otherwise), and returns a [`PartitionInfo`] with its statistics
 //!   for the catalog to record.
 //! - [`PartitionStore::read`] reads a partition back as Arrow record batches.
+//! - [`PartitionStore::hold`] keeps rows that were never a file, such as those
+//!   of an `INFORMATION_SCHEMA` view, readable like a partition for as long as
+//!   one statement needs them ([`held`]).
 //! - [`PartitionStore::stages`] gives the files of internal stages, which live
 //!   in the same object store ([`stage`]).
 //!
 //! This crate knows nothing about tables or SQL; the catalog decides which
 //! partitions make up a table version.
 
+pub mod held;
 pub mod stage;
 
 use std::path::Path;
@@ -76,6 +80,7 @@ pub struct PartitionInfo {
 pub struct PartitionStore {
     store: Arc<dyn ObjectStore>,
     rows_per_partition: usize,
+    held: held::Shelf,
 }
 
 fn storage_error(context: &str, e: impl std::fmt::Display) -> SfError {
@@ -89,6 +94,7 @@ impl PartitionStore {
         Self {
             store: Arc::new(InMemory::new()),
             rows_per_partition: DEFAULT_ROWS_PER_PARTITION,
+            held: held::Shelf::default(),
         }
     }
 
@@ -103,6 +109,7 @@ impl PartitionStore {
         Ok(Self {
             store: Arc::new(fs),
             rows_per_partition: DEFAULT_ROWS_PER_PARTITION,
+            held: held::Shelf::default(),
         })
     }
 
@@ -110,6 +117,13 @@ impl PartitionStore {
     #[must_use]
     pub fn stages(&self) -> stage::StageStore {
         stage::StageStore::new(Arc::clone(&self.store))
+    }
+
+    /// Keeps `batch` in memory and readable with [`Self::read`] under the
+    /// path of the returned [`held::Held`], until that is dropped.
+    #[must_use]
+    pub fn hold(&self, batch: RecordBatch) -> held::Held {
+        self.held.hold(batch)
     }
 
     /// Sets the row target per partition (at least 1).
@@ -177,6 +191,9 @@ impl PartitionStore {
     /// # Errors
     /// When the object is missing or not valid Parquet.
     pub async fn read(&self, path: &str) -> SfResult<Vec<RecordBatch>> {
+        if held::is_held(path) {
+            return self.held.read(path);
+        }
         let bytes = self
             .store
             .get(&ObjectPath::from(path))

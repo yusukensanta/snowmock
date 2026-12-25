@@ -10,10 +10,11 @@
 mod catalog_exec;
 mod data_exec;
 mod gate;
+mod info_schema;
 mod stage_exec;
 mod variables;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -717,6 +718,7 @@ impl Service {
                     now: self.clock.now(),
                     large: &self.large,
                     turn: Cell::new(turn),
+                    held: RefCell::default(),
                 };
                 let evaluated = exec.set_values(query, names.len(), mode).map_err(with_id)?;
                 drop(exec);
@@ -758,6 +760,7 @@ impl Service {
                     now: self.clock.now(),
                     large: &self.large,
                     turn: Cell::new(turn),
+                    held: RefCell::default(),
                 };
                 let user = &session.user;
                 let (out, asked) =

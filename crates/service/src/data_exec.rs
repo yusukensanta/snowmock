@@ -106,7 +106,10 @@ impl CatalogExec<'_> {
     fn prepare(&self, query: &SqlQuery, action: &str) -> SfResult<(String, Vec<TableInput>)> {
         let mut inputs: Vec<(ObjName, TableInput)> = Vec::new();
         for name in query.tables() {
-            let (_, input) = self.table_input(&name, action)?;
+            let input = match self.metadata_view(&name, action)? {
+                Some(view) => view,
+                None => self.table_input(&name, action)?.1,
+            };
             inputs.push((name, input));
         }
         let resolve = |name: &ObjName| {
