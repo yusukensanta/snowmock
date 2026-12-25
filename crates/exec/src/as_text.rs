@@ -7,10 +7,11 @@
 //! - A `TIMESTAMP_NTZ` is `2026-01-01 10:00:00.123`: always three fraction
 //!   digits, the others cut off and not rounded.
 //! - A `TIME` is `10:11:12`, without its fraction.
-//! - A `FLOAT` is written as C's `%g` writes it, without the zeros at the end,
-//!   and with an exponent of at least two digits below `1e-04` and from `1e+15`.
-//!   It has 10 significant digits below 10, one more for each power of ten above
-//!   that, and never more than 15 ([`float_digits`]).
+//! - A `FLOAT` is written as C's `%g` writes it, with 9 digits after the point
+//!   but 10 to 15 significant digits in all: `0.3333333333`, `3.333333333`,
+//!   `12345.678901235`, `123456789012.346`. The zeros at the end are left out,
+//!   and there is an exponent of at least two digits below `1e-04` and from
+//!   `1e+15`.
 //!
 //! These are the texts that a driver's session and a task get. A session of
 //! Snowflake's SQL API writes a `FLOAT` with 17 digits.
@@ -48,16 +49,6 @@ use crate::date_trunc::civil_from_days;
 use crate::ltz::{input_schema, map_named};
 
 const DAY: i128 = 86_400_000_000_000;
-
-/// How many significant digits `value` has as text: `0.3333333333`,
-/// `33.333333333`, `333333.333333333`. The rule fits all of some 190 values
-/// that tasks wrote on Snowflake on 2026-12-25.
-fn float_digits(value: f64) -> usize {
-    let text = format!("{value:e}");
-    let exponent = text.split_once('e').and_then(|(_, e)| e.parse().ok());
-    // Below 1 the exponent is negative.
-    (10 + exponent.unwrap_or(0_usize)).min(15)
-}
 
 /// Whether the engine writes a value of this type as other text than Snowflake.
 fn differs(ty: &DataType) -> bool {
@@ -118,18 +109,22 @@ pub(crate) fn timestamp(nanos: i128) -> String {
     format!("{year:04}-{month:02}-{day:02} {}.{millis:03}", time(in_day))
 }
 
-/// `value` as C's `%g` writes it with [`float_digits`].
+/// `value` as C's `%g` writes it with 9 digits after the point, but 10 to 15 in
+/// all.
 pub(crate) fn float(value: f64) -> String {
     if !value.is_finite() {
         // `NaN`, `inf` and `-inf`.
         return value.to_string();
     }
-    let digits = float_digits(value) - 1;
-    let scientific = format!("{value:.digits$e}");
-    let Some((mantissa, exponent)) = scientific.split_once('e') else {
-        return scientific;
+    let exponent_of = |text: &str| -> i32 {
+        let exponent = text.split_once('e').map(|(_, exponent)| exponent);
+        exponent.and_then(|e| e.parse().ok()).unwrap_or_default()
     };
-    let exponent: i32 = exponent.parse().unwrap_or(0);
+    let digits = (exponent_of(&format!("{value:e}")) + 10).clamp(10, 15);
+    let decimals = usize::try_from(digits - 1).unwrap_or_default();
+    let scientific = format!("{value:.decimals$e}");
+    // Rounding can have made it one larger.
+    let exponent = exponent_of(&scientific);
     let trim = |text: &str| {
         let text = if text.contains('.') {
             text.trim_end_matches('0').trim_end_matches('.')
@@ -138,13 +133,13 @@ pub(crate) fn float(value: f64) -> String {
         };
         text.to_string()
     };
-    match usize::try_from(i64::try_from(digits).unwrap_or(0) - i64::from(exponent)) {
-        Ok(decimals) if exponent >= -4 => trim(&format!("{value:.decimals$}")),
-        _ => {
-            let sign = if exponent < 0 { '-' } else { '+' };
-            format!("{}e{sign}{:02}", trim(mantissa), exponent.abs())
-        }
+    if (-4..digits).contains(&exponent) {
+        let decimals = usize::try_from(digits - 1 - exponent).unwrap_or_default();
+        return trim(&format!("{value:.decimals$}"));
     }
+    let mantissa = scientific.split_once('e').map_or("", |(m, _)| m);
+    let sign = if exponent < 0 { '-' } else { '+' };
+    format!("{}e{sign}{:02}", trim(mantissa), exponent.abs())
 }
 
 #[derive(Debug, PartialEq, Eq, Hash)]
