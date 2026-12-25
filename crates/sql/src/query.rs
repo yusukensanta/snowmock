@@ -1940,12 +1940,13 @@ impl BindLiteral {
 }
 
 /// A string value as a literal that prints back the same text. sqlparser
-/// prints a quoted string with only the quote doubled, and the engine's SQL
-/// reader treats a backslash as an escape, so a text with a backslash goes in
+/// prints a quoted string with only the quote doubled, but not a quote beside
+/// another, which it takes for one that is doubled already. The engine's SQL
+/// reader treats a backslash as an escape. So a text with either goes in
 /// dollar quotes, which have no escapes.
 fn string_literal(text: String) -> sqlparser::ast::Value {
     use sqlparser::ast::{DollarQuotedString, Value as V};
-    if !text.contains('\\') {
+    if !text.contains('\\') && !text.contains("''") {
         return V::SingleQuotedString(text);
     }
     let mut tag = String::new();
@@ -2363,6 +2364,28 @@ impl SqlQuery {
     pub fn is_single_row_values(&self) -> bool {
         matches!(self.query.body.as_ref(), SetExpr::Values(v) if v.rows.len() == 1)
     }
+}
+
+/// The text of `expr`, for the catalog: read again, it has the same constants. sqlparser
+/// prints those without their escapes (see [`string_literal`]).
+pub(crate) fn kept_text(expr: &Expr) -> String {
+    struct Quote;
+    impl VisitorMut for Quote {
+        type Break = std::convert::Infallible;
+
+        fn pre_visit_value(&mut self, value: &mut ValueWithSpan) -> ControlFlow<Self::Break> {
+            use sqlparser::ast::Value as V;
+            if let V::SingleQuotedString(text) = &value.value {
+                let text = text.replace('\\', r"\\").replace('\'', "''");
+                // A placeholder is printed as it is.
+                value.value = V::Placeholder(format!("'{text}'"));
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    let mut expr = expr.clone();
+    let _ = VisitMut::visit(&mut expr, &mut Quote);
+    expr.to_string()
 }
 
 /// Normalises a stand-alone expression (a column DEFAULT, kept as text in the

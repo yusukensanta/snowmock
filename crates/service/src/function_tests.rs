@@ -561,6 +561,12 @@ fn bad_input_from_a_column_fails() {
             "in replace string",
         ),
         (
+            "regexp_replace(repeat('a', 1000000), 'a', repeat('x', 200))",
+            "100078",
+            "22000",
+            "String '(regexp_replace result)' is too long and would be truncated",
+        ),
+        (
             "regexp_replace(s, 'a', 'b', x)",
             "100050",
             "22023",
@@ -578,6 +584,7 @@ fn bad_input_from_a_column_fails() {
 
 /// A condition guards the ones after it, those of joins and of the select list.
 #[test]
+#[allow(clippy::too_many_lines)] // one case after the other
 fn conditions_guard_functions() {
     let t = "(select column1 i, column2 x, column3 s, column4 p from values \
         (1, 4, 'abcb', 'a.*'), (2, 1, 'b', 'b'), (3, null, null, null), (4, 0, 'ab', '('), \
@@ -617,6 +624,111 @@ fn conditions_guard_functions() {
             "1",
         ),
         (format!("sum(iff(x > 0, sqrt(x), 0)) from {t}"), "3.0"),
+        // The sides of an AND or OR inside other expressions.
+        (
+            format!("iff(x > 0 and ln(x) > 0, 1, 0) from {t} order by i"),
+            "1, 0, 0, 0, 0",
+        ),
+        (
+            format!("iff(x <= 0 or ln(x) > 0, 1, 0) from {t} order by i"),
+            "1, 0, 0, 1, 1",
+        ),
+        (
+            format!("iff(x > 0 and (x > 2 or ln(x) > 0), 1, 0) from {t} order by i"),
+            "1, 0, 0, 0, 0",
+        ),
+        (
+            format!(
+                "case when x > 0 and ln(x) > 0 then 'a' when x <= 0 or ln(x) = 0 then 'b' end \
+                 from {t} order by i"
+            ),
+            "'a', 'b', NULL, 'b', 'b'",
+        ),
+        (
+            format!("i from {t} where iff(x > 0 and ln(x) > 0, true, false)"),
+            "1",
+        ),
+        (
+            format!("i from {t} where iff(x > 0 and ln(x) > 0, i, 0) + 1 = 2 and i > 0"),
+            "1",
+        ),
+        (format!("sum(iff(x > 0 and ln(x) > 0, 1, 0)) from {t}"), "1"),
+        (
+            format!("count(iff(x between -1 and 1 and acos(x) > 1, 1, null)) from {t}"),
+            "2",
+        ),
+        (
+            format!(
+                "count(*) from {t} group by iff(x > 0 and ln(x) > 0, 1, 0) \
+                 order by iff(x > 0 and ln(x) > 0, 1, 0)"
+            ),
+            "4, 1",
+        ),
+        (
+            format!("count(*) from {t} group by rollup(iff(x > 0 and ln(x) > 0, 1, 0)) order by 1"),
+            "1, 4, 5",
+        ),
+        (
+            format!(
+                "i from {t} qualify row_number() over \
+                 (order by iff(x > 0 and ln(x) > 0, 0, 1), i) = 1"
+            ),
+            "1",
+        ),
+        (
+            format!("not (x <= 0 or ln(x) <= 0) from {t} order by i"),
+            "true, false, NULL, false, false",
+        ),
+        (
+            format!("nvl(nullif(iff(x > 0 and ln(x) > 0, 1, 0), 0), -1) from {t} order by i"),
+            "1, -1, -1, -1, -1",
+        ),
+        (
+            format!(
+                "iff(a.x > 0 and ln(b.x) > 0, 1, 0) from {t} a left join {t} b \
+                 on a.i = b.i and iff(b.x > 0 and ln(b.x) > 0, true, false) order by a.i"
+            ),
+            "1, 0, 0, 0, 0",
+        ),
+        // The same call at several places, each with its guard.
+        (
+            format!(
+                "iff(x > 0 and ln(x) > 0, 1, 0) + iff(x > 1 and ln(x) > 1, 1, 0) \
+                 + iff(x > 0, ln(x), 0) * 0 from {t} order by i"
+            ),
+            "2.0, 0.0, 0.0, 0.0, 0.0",
+        ),
+        (
+            format!(
+                "iff(x > 0 and x > (select 0) and ln(x) > (select 0), 1, 0) from {t} order by i"
+            ),
+            "1, 0, 0, 0, 0",
+        ),
+        // So are other operations that can fail.
+        (
+            format!("iff(x <> 0 and 10 / x > 3, 1, 0) from {t} order by i"),
+            "0, 1, 0, 0, 0",
+        ),
+        (
+            format!("iff(x >= 0 and sqrt(x) > 1, 1, 0) from {t} order by i"),
+            "1, 0, 0, 0, 0",
+        ),
+        (
+            format!("iff(x >= 0 and power(x, 0.5) > 1, 1, 0) from {t} order by i"),
+            "1, 0, 0, 0, 0",
+        ),
+        (
+            "iff(v rlike '[0-9]+' and v::int > 1, 1, 0) from \
+             (select column1 v from values ('1'), ('2'), ('a'), (null)) order by v"
+                .to_string(),
+            "0, 1, 0, 0",
+        ),
+        (
+            "iff(ok and to_date(d) > '2020-01-01', 1, 0) from (select column1 d, \
+             column1 rlike '[0-9-]+' ok from values ('2021-01-01'), ('x')) order by d"
+                .to_string(),
+            "1, 0",
+        ),
         (
             format!("count(*) from {t} where iff(x > 0, ln(x), -1) = -1"),
             "3",
@@ -627,6 +739,126 @@ fn conditions_guard_functions() {
         .map(|(sql, want)| (sql.as_str(), *want))
         .collect();
     values(&session(), "", &cases);
+}
+
+/// The left side is evaluated on every row, and the right side where the left leaves
+/// the result open.
+#[test]
+fn a_condition_guards_only_what_comes_after_it() {
+    let t = " from (select column1 x from values (2), (0), (-1), (null))";
+    let logarithm = "Invalid floating point operation: log(e,0)";
+    let error = |expr| (expr, "100043", "2201E", logarithm);
+    let cases = [
+        error("iff(ln(x) > 0 and x > 0, 1, 0)"),
+        error("iff(ln(x) > 0 or x <= 0, 1, 0)"),
+        error("ln(x) > 0 and x > 0"),
+        (
+            "iff(x <> 0 or 10 / x > 3, 1, 0)",
+            "100051",
+            "22012",
+            "Division by zero",
+        ),
+    ];
+    errors(&session(), t, &cases);
+}
+
+/// As long as they can be, with one that can fail at the end.
+#[test]
+fn long_conditions_guard_too() {
+    let session = session();
+    let t = "(select column1 x from values (2), (0), (20000), (null))";
+    for (op, compared, last, want) in [
+        (" or ", "=", "ln(x) > 5", "1, 1, 1, 0"),
+        (" and ", "<>", "ln(x) > 5", "0, 0, 1, 0"),
+    ] {
+        let conditions: Vec<_> = (0..9_000).map(|i| format!("x {compared} {i}")).collect();
+        let long = conditions.join(op);
+        for condition in [
+            format!("{long}{op}{last}"),
+            format!("({long}){op}{last}{op}{last}"),
+            format!("{long}{op}(x > 0 and {last})"),
+        ] {
+            let sql = format!("select iff({condition}, 1, 0) from {t}");
+            assert_eq!(column(&session, &sql).unwrap(), want, "{op}");
+        }
+    }
+}
+
+#[test]
+fn constants_are_read_once() {
+    let cases = [
+        ("length('a''''b')", "4"),
+        ("length('a''''''b')", "5"),
+        ("'a''b'", "'a'b'"),
+        ("length('''')", "1"),
+        ("''''''", "''''"),
+        ("length('''''$$')", "4"),
+        ("length('$$''''')", "4"),
+        ("length('''''$')", "3"),
+        (r"length('\'\'')", "2"),
+        (r"length('\\\'\'$t$ $$')", "9"),
+        ("$$a''b$$", "'a''b'"),
+        ("'a''''b' like 'a''''b'", "true"),
+        ("'a''''b' like 'a''''%'", "true"),
+        ("'a''''b' in ('a''''b', 'c')", "true"),
+        ("replace('a''''b', '''''', '-')", "'a-b'"),
+        (r#""a""""b" from (select 1 "a""""b")"#, "1"),
+        ("column1 from values ('a''''b')", "'a''b'"),
+    ];
+    let session = session();
+    values(&session, "", &cases);
+    for sql in [
+        "create table t (v varchar comment 'it''''s') comment = 'a''''b'",
+        r"insert into t values ('a''''b'), ('$$''''$')",
+        "insert into t select 'c''''d'",
+        "set v = 'a''''b'",
+    ] {
+        column(&session, sql).unwrap();
+    }
+    values(
+        &session,
+        "",
+        &[
+            ("v from t order by v", "'$$''$', 'a''b', 'c''d'"),
+            ("$v", "'a''b'"),
+        ],
+    );
+}
+
+#[test]
+fn defaults_are_read_once() {
+    let session = session();
+    let run = |sql: &str| column(&session, sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    for (default, want) in [
+        (r"'x\\y'", r"'x\y'"),
+        (r"'\\'", r"'\'"),
+        (r"'\\\''", r"'\''"),
+        (r"'\\\\'", r"'\\'"),
+        ("'a''''b'", "'a''b'"),
+        ("''''", "'''"),
+        (r"regexp_replace('a.b','\\.','x')", "'axb'"),
+        (r"'a\tb'", "'a\tb'"),
+        (r"$$x\y''z$$", r"'x\y''z'"),
+        ("'n/a'", "'n/a'"),
+    ] {
+        run(&format!(
+            "create or replace table d1 (id int, d varchar default {default})"
+        ));
+        run("insert into d1 (id) values (1)");
+        assert_eq!(run("select d from d1"), want, "{default}");
+        if default.contains("regexp") {
+            continue;
+        }
+        run(&format!(
+            "alter table d1 add column e varchar default {default}"
+        ));
+        run("insert into d1 (id) values (2)");
+        assert_eq!(
+            run("select e from d1"),
+            format!("{want}, {want}"),
+            "{default}"
+        );
+    }
 }
 
 /// 20,000 rows, more than the engine evaluates at once.

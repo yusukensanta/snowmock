@@ -105,7 +105,7 @@ fn column(def: &sqlparser::ast::ColumnDef) -> SfResult<ColumnDef> {
         match &opt.option {
             ColumnOption::Null => col.nullable = true,
             ColumnOption::NotNull => col.nullable = false,
-            ColumnOption::Default(expr) => col.default = Some(expr.to_string()),
+            ColumnOption::Default(expr) => col.default = Some(crate::query::kept_text(expr)),
             ColumnOption::PrimaryKey(_) => {
                 col.primary_key = true;
                 col.nullable = false;

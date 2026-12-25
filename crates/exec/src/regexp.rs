@@ -33,7 +33,7 @@ use std::sync::Arc;
 use arrow::array::{ArrayRef, BooleanArray, Int64Array, StringBuilder};
 use arrow::datatypes::DataType;
 use datafusion::common::{exec_err, plan_err};
-use datafusion::error::Result;
+use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::{
     ColumnarValue, Expr, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility,
 };
@@ -41,7 +41,7 @@ use regex::{Regex, RegexBuilder};
 use snowmock_core::SfError;
 
 use crate::args::{self, Integers, Texts, text_type};
-use crate::int_args::sf;
+use crate::int_args::{MAX_STRING, sf};
 use crate::regexp_syntax;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -168,32 +168,49 @@ impl Parameters {
 #[derive(Debug)]
 struct Compiled {
     regex: Regex,
+    /// The crate leaves out one that can't match, as in `(a){0}`.
+    groups: usize,
     pattern: String,
     parameters: Parameters,
+    /// About the most memory that it takes, in bytes.
+    size: usize,
 }
 
 impl Compiled {
     /// `pattern` for a `whole` text or any part of it.
     fn new(pattern: &str, parameters: Parameters, whole: bool) -> Result<Self> {
-        let mut text = regexp_syntax::translate(pattern).map_err(|e| sf(invalid(pattern, &e)))?;
+        let (mut text, groups) =
+            regexp_syntax::translate(pattern).map_err(|e| sf(invalid(pattern, &e)))?;
         if whole {
             text = format!(r"\A(?:{text})\z");
         }
-        let regex = RegexBuilder::new(&text)
-            .case_insensitive(parameters.ignore_case)
-            .multi_line(parameters.lines)
-            .dot_matches_new_line(parameters.any)
-            .build()
-            .map_err(|e| {
-                let text = e.to_string();
-                let reason = text.lines().last().unwrap_or_default();
-                let reason = reason.strip_prefix("error: ").unwrap_or(reason);
-                sf(invalid(pattern, reason))
-            })?;
+        let build = |size: usize| {
+            RegexBuilder::new(&text)
+                .case_insensitive(parameters.ignore_case)
+                .multi_line(parameters.lines)
+                .dot_matches_new_line(parameters.any)
+                .size_limit(size)
+                .build()
+        };
+        // The crate doesn't tell the size, only whether it is above a limit.
+        let mut size = SMALL;
+        let mut regex = build(size);
+        while matches!(regex, Err(regex::Error::CompiledTooBig(_))) && size < LARGEST {
+            size = (size * 2).min(LARGEST);
+            regex = build(size);
+        }
+        let regex = regex.map_err(|e| {
+            let text = e.to_string();
+            let reason = text.lines().last().unwrap_or_default();
+            let reason = reason.strip_prefix("error: ").unwrap_or(reason);
+            sf(invalid(pattern, reason))
+        })?;
         Ok(Self {
             regex,
             pattern: pattern.to_string(),
+            groups,
             parameters,
+            size,
         })
     }
 }
@@ -204,31 +221,77 @@ fn invalid(pattern: &str, reason: &str) -> SfError {
     SfError::new("100048", "2201B", message)
 }
 
-/// The most patterns that a thread keeps for the next batches.
-const KEPT: usize = 256;
+/// The size of a compiled pattern, in bytes, up to which it counts as a small one: most
+/// are far below. Then the largest that there can be, which is the crate's own limit.
+const SMALL: usize = 64 << 10;
+const LARGEST: usize = 10 << 20;
 
-/// Compiled patterns, by how they are read and by pattern.
-type Kept = HashMap<(Parameters, bool), HashMap<String, Rc<Compiled>>>;
+/// The size of the compiled patterns that a thread keeps for the next batches: 256 small
+/// ones, or fewer large ones.
+const KEPT: usize = 256 * SMALL;
 
-thread_local! {
-    static COMPILED: RefCell<Kept> = RefCell::default();
+/// The most that they take during a batch. One with more has to compile some of its
+/// patterns again.
+const IN_USE: usize = 4 * KEPT;
+
+/// The compiled patterns of a thread.
+#[derive(Default)]
+struct Cache {
+    /// By how they are read and by pattern, each with the time of its last use.
+    patterns: HashMap<(Parameters, bool), HashMap<String, (u64, Rc<Compiled>)>>,
+    size: usize,
+    /// Counts the uses.
+    now: u64,
 }
 
-/// The compiled `pattern`, which is kept.
-fn compiled(pattern: &str, parameters: Parameters, whole: bool) -> Result<Rc<Compiled>> {
-    COMPILED.with_borrow_mut(|kept| {
-        let known = kept.get(&(parameters, whole));
-        if let Some(compiled) = known.and_then(|known| known.get(pattern)) {
+impl Cache {
+    /// The compiled `pattern`, which is kept.
+    fn get(&mut self, pattern: &str, parameters: Parameters, whole: bool) -> Result<Rc<Compiled>> {
+        self.now += 1;
+        let read = (parameters, whole);
+        let known = self.patterns.get_mut(&read);
+        if let Some((used, compiled)) = known.and_then(|known| known.get_mut(pattern)) {
+            *used = self.now;
             return Ok(Rc::clone(compiled));
         }
         let compiled = Rc::new(Compiled::new(pattern, parameters, whole)?);
-        if kept.values().map(HashMap::len).sum::<usize>() >= KEPT {
-            kept.clear();
+        if self.size + compiled.size > IN_USE {
+            self.keep(IN_USE / 2);
         }
-        let known = kept.entry((parameters, whole)).or_default();
-        known.insert(pattern.to_string(), Rc::clone(&compiled));
+        self.size += compiled.size;
+        let known = self.patterns.entry(read).or_default();
+        known.insert(pattern.to_string(), (self.now, Rc::clone(&compiled)));
         Ok(compiled)
-    })
+    }
+
+    /// Keeps those used last, at most `limit` bytes.
+    fn keep(&mut self, limit: usize) {
+        if self.size <= limit {
+            return;
+        }
+        let all = self.patterns.values().flat_map(HashMap::values);
+        let mut all: Vec<_> = all.map(|(used, c)| (*used, c.size)).collect();
+        all.sort_unstable_by(|a, b| b.cmp(a));
+        let (mut size, mut oldest) = (0, u64::MAX);
+        for (used, more) in all {
+            if size + more > limit {
+                break;
+            }
+            (size, oldest) = (size + more, used);
+        }
+        for known in self.patterns.values_mut() {
+            known.retain(|_, (used, _)| *used >= oldest);
+        }
+        self.size = size;
+    }
+}
+
+thread_local! {
+    static COMPILED: RefCell<Cache> = RefCell::default();
+}
+
+fn compiled(pattern: &str, parameters: Parameters, whole: bool) -> Result<Rc<Compiled>> {
+    COMPILED.with_borrow_mut(|cache| cache.get(pattern, parameters, whole))
 }
 
 /// The patterns of a call.
@@ -238,6 +301,12 @@ struct Patterns {
     whole: bool,
     /// The one that all rows have.
     constant: Option<Rc<Compiled>>,
+}
+
+impl Drop for Patterns {
+    fn drop(&mut self) {
+        COMPILED.with_borrow_mut(|cache| cache.keep(KEPT));
+    }
 }
 
 impl Patterns {
@@ -287,7 +356,7 @@ fn replacement(text: &str, compiled: &Compiled) -> Result<Vec<Part>> {
         let group = next.and_then(|c| c.to_digit(10)).map(|n| n as usize);
         match (next, group) {
             (Some('\\'), _) => plain.push('\\'),
-            (_, Some(group)) if group < compiled.regex.captures_len() => {
+            (_, Some(group)) if group <= compiled.groups => {
                 if !plain.is_empty() {
                     parts.push(Part::Text(std::mem::take(&mut plain)));
                 }
@@ -325,62 +394,92 @@ fn offset(text: &str, position: i64) -> Option<usize> {
     starts.nth(skipped)
 }
 
+/// A result of `REGEXP_REPLACE` while it is built. It fails with `100078` before it takes
+/// more memory than the longest string and a part of the replacement.
+#[derive(Default)]
+struct Replaced {
+    text: String,
+    /// The characters of `text`, counted once it has more bytes than a string can have
+    /// characters.
+    chars: Option<usize>,
+}
+
+impl Replaced {
+    fn push(&mut self, part: &str) -> Result<()> {
+        self.text.push_str(part);
+        if self.text.len() <= MAX_STRING as usize {
+            return Ok(());
+        }
+        let chars = match self.chars {
+            Some(before) => before + part.chars().count(),
+            None => self.text.chars().count(),
+        };
+        self.chars = Some(chars);
+        if chars <= MAX_STRING as usize {
+            return Ok(());
+        }
+        let message = "String '(regexp_replace result)' is too long and would be truncated";
+        Err(sf(SfError::new("100078", "22000", message)))
+    }
+}
+
 /// `text` with the matches in it from `position` replaced by `parts`: all of them,
 /// or only the one that `occurrence` names. `None` if that changes nothing.
-fn replace(
+fn replace<'t>(
     compiled: &Compiled,
-    text: &str,
+    text: &'t str,
     parts: &[Part],
     position: i64,
     occurrence: i64,
-) -> Option<String> {
+) -> Result<Option<String>> {
     if compiled.pattern.is_empty() {
-        return None;
+        return Ok(None);
     }
-    let from = offset(text, position)?;
+    let Some(from) = offset(text, position) else {
+        return Ok(None);
+    };
     let searched = &text[from..];
     let (skip, take) = match usize::try_from(occurrence) {
         Ok(n) if n > 0 => (n - 1, 1),
         _ => (0, usize::MAX),
     };
-    let mut result = String::new();
+    let mut result = Replaced::default();
     let mut end = 0;
     let mut changed = false;
-    let mut add = |start: usize, stop: usize, push_group: &dyn Fn(usize, &mut String)| {
+    let mut add = |start: usize, stop: usize, group: &dyn Fn(usize) -> &'t str| {
         if !changed {
-            result.reserve(text.len());
-            result.push_str(&text[..from]);
+            result.text.reserve(text.len());
+            result.push(&text[..from])?;
             changed = true;
         }
-        result.push_str(&searched[end..start]);
+        result.push(&searched[end..start])?;
         for part in parts {
-            match part {
-                Part::Text(text) => result.push_str(text),
-                Part::Group(n) => push_group(*n, &mut result),
-            }
+            result.push(match part {
+                Part::Text(text) => text,
+                Part::Group(n) => group(*n),
+            })?;
         }
         end = stop;
+        Ok::<_, DataFusionError>(())
     };
     // Finding the groups takes longer than finding the match.
     if parts.iter().any(|p| matches!(p, Part::Group(1..))) {
         for found in compiled.regex.captures_iter(searched).skip(skip).take(take) {
             let whole = found.get_match();
             // A group that is not part of the match is empty.
-            let push = |n: usize, result: &mut String| {
-                result.push_str(found.get(n).map_or("", |group| group.as_str()));
-            };
-            add(whole.start(), whole.end(), &push);
+            let group = |n: usize| found.get(n).map_or("", |group| group.as_str());
+            add(whole.start(), whole.end(), &group)?;
         }
     } else {
         for found in compiled.regex.find_iter(searched).skip(skip).take(take) {
-            let push = |_: usize, result: &mut String| result.push_str(found.as_str());
-            add(found.start(), found.end(), &push);
+            add(found.start(), found.end(), &|_| found.as_str())?;
         }
     }
-    changed.then(|| {
-        result.push_str(&searched[end..]);
-        result
-    })
+    if !changed {
+        return Ok(None);
+    }
+    result.push(&searched[end..])?;
+    Ok(Some(result.text))
 }
 
 /// The character at which the match that `occurrence` names starts, or that its
@@ -495,7 +594,7 @@ impl Matcher {
                 parsed = match replacement(new, &compiled) {
                     Ok(parts) => Some((Rc::clone(&compiled), new.to_string(), parts)),
                     // Without a match nobody reads it.
-                    Err(_) if replace(&compiled, text, &[], position, occurrence).is_none() => {
+                    Err(_) if replace(&compiled, text, &[], position, occurrence)?.is_none() => {
                         results.append_value(text);
                         continue;
                     }
@@ -506,7 +605,13 @@ impl Matcher {
                 results.append_null();
                 continue;
             };
-            let replaced = replace(&compiled, text, parts, position, occurrence);
+            let replaced = match replace(&compiled, text, parts, position, occurrence) {
+                Err(_) if self.tries => {
+                    results.append_null();
+                    continue;
+                }
+                replaced => replaced?,
+            };
             let replaced = replaced.as_deref().unwrap_or(text);
             // The builder panics past 2 GB.
             let length = results.values_slice().len() + replaced.len();
@@ -722,6 +827,14 @@ mod tests {
         ] {
             assert_eq!(replacement(new, &compiled).unwrap(), parts, "{new}");
         }
+        // A group that can't match is empty.
+        let never = super::compiled("(a){0}b(c)", Parameters::default(), false).unwrap();
+        for (new, result) in [(r"<\1>", "x<>"), (r"<\2>", "x<c>")] {
+            let parts = replacement(new, &never).unwrap();
+            let replaced = replace(&never, "xbc", &parts, 1, 0).unwrap();
+            assert_eq!(replaced.as_deref(), Some(result), "{new}");
+        }
+        assert!(replacement(r"\3", &never).is_err());
         for new in [r"\3", r"\", r"\x"] {
             let error = replacement(new, &compiled).unwrap_err().to_string();
             assert!(error.contains("Replace string"), "{error}");
@@ -743,9 +856,63 @@ mod tests {
         // Valid between brackets only.
         assert!(compiled("a)(b", Parameters::default(), true).is_err());
         // More patterns than are kept.
-        for n in 0..2 * KEPT {
+        for n in 0..600 {
             let one = compiled(&n.to_string(), Parameters::default(), true).unwrap();
             assert!(one.regex.is_match(&n.to_string()));
         }
+    }
+
+    #[test]
+    fn the_patterns_used_last_are_kept() {
+        let mut cache = Cache::default();
+        let get = |cache: &mut Cache, pattern: &str| {
+            cache.get(pattern, Parameters::default(), true).unwrap()
+        };
+        let sizes = |cache: &Cache| -> Vec<usize> {
+            let all = cache.patterns.values().flat_map(HashMap::values);
+            let sizes: Vec<usize> = all.map(|(_, compiled)| compiled.size).collect();
+            assert_eq!(sizes.iter().sum::<usize>(), cache.size);
+            sizes
+        };
+        let first = get(&mut cache, "a0");
+        for n in 0..300 {
+            get(&mut cache, &format!("a{n}"));
+            get(&mut cache, "a0");
+        }
+        assert_eq!(sizes(&cache).len(), 300);
+        cache.keep(KEPT);
+        assert_eq!(sizes(&cache), [SMALL; 256]);
+        assert!(Rc::ptr_eq(&first, &get(&mut cache, "a0")));
+
+        // Large ones take the place of the small ones that were used before.
+        let large: Vec<_> = (0..12)
+            .map(|n| get(&mut cache, &format!("k.{{0,200}}{n}")))
+            .collect();
+        cache.keep(KEPT);
+        assert!(sizes(&cache).len() < 256);
+        for (n, one) in large.iter().enumerate() {
+            assert!(one.size > SMALL);
+            let again = get(&mut cache, &format!("k.{{0,200}}{n}"));
+            assert!(Rc::ptr_eq(one, &again));
+        }
+        for n in 0..200 {
+            get(&mut cache, &format!("(a{{1000}}b{{1000}}){{4}}{n}"));
+            assert!(cache.size <= IN_USE);
+        }
+        let huge = "(a{1000}){1000}";
+        assert!(cache.get(huge, Parameters::default(), true).is_err());
+        cache.keep(KEPT);
+        assert!(!sizes(&cache).is_empty() && cache.size <= KEPT);
+    }
+
+    /// The limit is one of characters, which can have several bytes.
+    #[test]
+    fn a_replaced_text_has_a_longest_length() {
+        let mut replaced = Replaced::default();
+        let half = "é".repeat(MAX_STRING as usize / 2);
+        replaced.push(&half).unwrap();
+        replaced.push(&half).unwrap();
+        let error = replaced.push("a").unwrap_err().to_string();
+        assert!(error.contains("too long"), "{error}");
     }
 }

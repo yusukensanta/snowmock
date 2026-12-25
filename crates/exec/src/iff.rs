@@ -61,7 +61,7 @@ pub(crate) fn functions() -> Vec<ScalarUDF> {
 }
 
 /// The name of the function the condition is passed through.
-const CONDITION: &str = "snowmock_iff_condition";
+pub(crate) const CONDITION: &str = "snowmock_iff_condition";
 
 /// What a branch contributes to the result type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

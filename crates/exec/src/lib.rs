@@ -35,6 +35,7 @@ mod guarded_filter;
 mod iff;
 mod in_names;
 mod in_order;
+mod inside;
 mod int_args;
 mod join_order;
 mod lazy;

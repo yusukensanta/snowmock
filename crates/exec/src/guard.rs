@@ -723,7 +723,7 @@ const STRICT: [&str; 23] = [
     "snowmock_timestamp_scale",
 ];
 
-const EARLY: &str = "snowmock_early";
+pub(crate) const EARLY: &str = "snowmock_early";
 
 /// Its argument: an early condition ([`early`]).
 #[derive(Debug, PartialEq, Eq, Hash)]
@@ -1196,7 +1196,7 @@ const EDGE: [&str; 15] = [
 
 /// What evaluating an expression on a row can do, from the least to the most.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum Class {
+pub(crate) enum Class {
     /// It has a result for every row.
     Plain,
     /// So does this, but Snowflake evaluates it late.
@@ -1213,14 +1213,14 @@ enum Class {
 }
 
 impl Class {
-    fn can_fail(self) -> bool {
+    pub(crate) fn can_fail(self) -> bool {
         self >= Class::Edge
     }
 }
 
 /// The class of `expr`, and whether it calls a function or matches a pattern,
 /// before which the engine moves other conditions.
-fn classify(expr: &Arc<dyn PhysicalExpr>, schema: &Schema) -> (Class, bool) {
+pub(crate) fn classify(expr: &Arc<dyn PhysicalExpr>, schema: &Schema) -> (Class, bool) {
     // Its arguments are only the columns that it reads.
     if let Some(call) = expr.downcast_ref::<ScalarFunctionExpr>()
         && let Some((call, schema)) = Lazy::of(call)
@@ -1228,7 +1228,13 @@ fn classify(expr: &Arc<dyn PhysicalExpr>, schema: &Schema) -> (Class, bool) {
         return classify(call, schema);
     }
     let inputs = expr.children().into_iter().map(|e| classify(e, schema));
-    let (inputs, mut moved) = inputs.fold((Class::Plain, false), |a, b| (a.0.max(b.0), a.1 | b.1));
+    let own = own_class(expr, schema);
+    inputs.fold(own, |a, b| (a.0.max(b.0), a.1 | b.1))
+}
+
+/// [`classify`] for `expr` alone, whatever is inside it.
+pub(crate) fn own_class(expr: &Arc<dyn PhysicalExpr>, schema: &Schema) -> (Class, bool) {
+    let mut moved = false;
     let own = if let Some(cast) = expr.downcast_ref::<CastExpr>() {
         match cast.expr().data_type(schema) {
             Ok(from) => cast_class(&from, cast.cast_type()),
@@ -1299,7 +1305,7 @@ fn classify(expr: &Arc<dyn PhysicalExpr>, schema: &Schema) -> (Class, bool) {
         moved = true;
         Class::Date
     };
-    (own.max(inputs), moved)
+    (own, moved)
 }
 
 fn call_class(call: &ScalarFunctionExpr, schema: &Schema) -> Class {
@@ -1781,31 +1787,44 @@ fn in_order(
     sides: Vec<(Arc<dyn PhysicalExpr>, Class)>,
     op: Operator,
 ) -> Option<Arc<dyn PhysicalExpr>> {
-    let mut steps: Vec<Arc<dyn PhysicalExpr>> = Vec::new();
+    let mut steps: Vec<Vec<Arc<dyn PhysicalExpr>>> = Vec::new();
     for (side, class) in sides {
         match steps.last_mut() {
-            Some(step) if !class.can_fail() => {
-                *step = Arc::new(BinaryExpr::new(Arc::clone(step), op, side));
-            }
-            _ => steps.push(side),
+            Some(step) if !class.can_fail() => step.push(side),
+            _ => steps.push(vec![side]),
         }
     }
+    let mut steps: Vec<_> = steps.into_iter().filter_map(|s| joined(s, op)).collect();
     if steps.len() > 1 {
         return Some(Arc::new(InOrder::new(op, steps)));
     }
     steps.pop()
 }
 
-/// The sides of nested `op`s, in order.
-fn sides_of(expr: &Arc<dyn PhysicalExpr>, op: Operator) -> Vec<Arc<dyn PhysicalExpr>> {
-    match expr.downcast_ref::<BinaryExpr>() {
-        Some(binary) if *binary.op() == op => {
-            let mut sides = sides_of(binary.left(), op);
-            sides.extend(sides_of(binary.right(), op));
-            sides
-        }
-        _ => vec![Arc::clone(expr)],
+/// `sides` joined by `op`: many of them in halves, as in [`crate::long`].
+pub(crate) fn joined(
+    mut sides: Vec<Arc<dyn PhysicalExpr>>,
+    op: Operator,
+) -> Option<Arc<dyn PhysicalExpr>> {
+    let join = |left, right| Arc::new(BinaryExpr::new(left, op, right)) as _;
+    if sides.len() < LONG {
+        return sides.into_iter().reduce(join);
     }
+    let right = sides.split_off(sides.len().div_ceil(2));
+    Some(join(joined(sides, op)?, joined(right, op)?))
+}
+
+/// The sides of nested `op`s, in order.
+pub(crate) fn sides_of(expr: &Arc<dyn PhysicalExpr>, op: Operator) -> Vec<Arc<dyn PhysicalExpr>> {
+    let mut sides = Vec::new();
+    let mut open = vec![expr];
+    while let Some(expr) = open.pop() {
+        match expr.downcast_ref::<BinaryExpr>() {
+            Some(binary) if *binary.op() == op => open.extend([binary.right(), binary.left()]),
+            _ => sides.push(Arc::clone(expr)),
+        }
+    }
+    sides
 }
 
 #[cfg(test)]

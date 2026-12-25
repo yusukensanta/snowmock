@@ -27,18 +27,18 @@ References: [POSITION](https://docs.snowflake.com/en/sql-reference/functions/pos
 - the operators `RLIKE` and `REGEXP` become calls of `regexp_like`;
 - the three window functions get the frame `ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING` if none is written;
 - a call that Snowflake refuses for the name of the function becomes one of `snowmock_unknown`, which fails (`names.rs`). The engine keeps the functions, as it needs some itself (`TRIM` is its `btrim`). The names that Snowflake has come from the registry (`registry/features.yaml`), so an update of the engine adds none; a test checks that each engine function is in the registry or refused;
-- a string constant with a backslash goes to the engine in dollar quotes. The statement is printed and parsed again, and the second parser would read the backslash as another escape: `'\\.'` arrived as `.`. The pattern of a `LIKE` without `ESCAPE` gets its backslashes doubled (by a call of `REPLACE` if it isn't a constant), as they are plain on Snowflake and escapes in the engine.
+- a string constant with a backslash or two quotes side by side goes to the engine in dollar quotes. The statement is printed and parsed again. The second parser would read the backslash as another escape, so `'\\.'` arrived as `.`, and sqlparser prints `''` as one quote, so `'a''''b'` lost one. The default of a column is kept in the catalog as text, with its constants escaped again (`kept_text` in `query.rs`); one that an earlier version stored is read as before. The pattern of a `LIKE` without `ESCAPE` gets its backslashes doubled (by a call of `REPLACE` if it isn't a constant), as they are plain on Snowflake and escapes in the engine.
 
 `snowmock-exec` registers its own functions over the engine's:
 
 - `text_search.rs`: `POSITION` and `ASCII`. `POSITION(a IN b)` is planned as the same function (`null_args.rs`).
-- `regexp.rs`: the regular expression functions, on the `regex` crate. `regexp_syntax.rs` writes a pattern in the crate's syntax and finds most errors. Each thread keeps the last compiled patterns, also when they come from a column.
+- `regexp.rs`: the regular expression functions, on the `regex` crate. `regexp_syntax.rs` writes a pattern in the crate's syntax and finds most errors. Each thread keeps the last compiled patterns, also when they come from a column: those used last, 256 small ones or fewer large ones, 16 MB in all (64 MB while a batch is read). A result of `REGEXP_REPLACE` or `REPLACE` (`concat.rs`) longer than 134,217,728 characters fails with `100078` before it is built. That is the limit of `||` and `REPEAT`. Snowflake has the error (recorded for results from 200 million characters), but the exact limit for these two isn't recorded.
 - `domains.rs`: the functions that fail for some numbers.
 - `random.rs`: `RANDOM`. A call with a seed counts its rows, so a statement with one runs in a single thread.
 - `value_windows.rs`: the errors of the window functions.
 - `args.rs`: which other types are read as text.
 
-**Guards.** A bad number, or a bad pattern from a column, fails only on rows that are evaluated. `IFF`, `CASE`, `NVL` and `COALESCE` skip the others, and in a `WHERE` these functions run after the conditions that can't fail, as conversions do ([casts](casts.md)). For a condition above a join, `domains.rs` and `regexp.rs` have a second form of each function that gives NULL where it would fail. It is used in the copy of the condition that goes below the join.
+**Guards.** A bad number, or a bad pattern from a column, fails only on rows that are evaluated. `IFF`, `CASE`, `NVL` and `COALESCE` skip the others. In their arguments and conditions `AND` and `OR` evaluate a side that can fail only where the sides before it leave the result open (`inside.rs`), so `IFF(x > 0 AND LN(x) > 0, 1, 0)` runs, and `IFF(LN(x) > 0 AND x > 0, 1, 0)` fails, as on Snowflake. This holds for divisions and conversions too. In a `WHERE` these functions run after the conditions that can't fail, as conversions do ([casts](casts.md)). For a condition above a join, `domains.rs` and `regexp.rs` have a second form of each function that gives NULL where it would fail. It is used in the copy of the condition that goes below the join.
 
 **Pruning.** `REGEXP_LIKE(col, 'abc.*')` skips partitions as `col LIKE 'abc%'` would ([pruning](pruning.md)). This works for a pattern that starts with plain characters and has no `|` and no parameters.
 
@@ -50,7 +50,10 @@ References: [POSITION](https://docs.snowflake.com/en/sql-reference/functions/pos
 - The reason in `100048` is the `regex` crate's for errors that aren't recorded.
 - `REGEXP_REPLACE('aaa', 'a*?', 'x')` is `xaxaxax`, and `xx` on Snowflake.
 - Not recorded, so snowmock's choice: which error comes first if a call has several, and that a single backslash in an open bracket (`[a\`) is the trailing one.
-- `REGEXP_INSTR` with the parameter `e` and no group, or with option 1 and a group but no `e`, fails with `SNOWMOCK-0001`; neither is recorded. `REGEXP_SUBSTR` isn't supported.
+- `SELECT x > 0 AND LN(x) > 0` and `COALESCE(IFF(x > 0, NULL, 0), LN(x))` give a result where Snowflake reads the logarithm on every row and fails with `100043` ([casts](casts.md)).
+- Recorded on Snowflake, but not followed: `UPPER('a') OVER ()` fails with `002060` and runs here; `DEFAULT PUBLIC.FOO(1)` fails with `002141` at `CREATE TABLE`, here at the first `INSERT`; `ALTER TABLE … ADD COLUMN … DEFAULT NOW()` fails with `002139`, here with `002263`; `REGEXP_INSTR` works with `e` and no group, and with option 1 and a group but no `e` (both `SNOWMOCK-0001` here), and `REGEXP_INSTR('abcb', '(b)(x)?', 1, 1, 1, 'e', 2)`, where the group isn't part of the match, is 1 (0 here); `NTH_VALUE(x, '1.5')` reads 2; and `LAST_VALUE` with the frame `RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW` fails with `002303`.
+- `REGEXP_SUBSTR` isn't supported.
+- A table or column whose name has two double quotes side by side (`"a""""b"`) can be created but not queried.
 - `NTH_VALUE … FROM LAST` is a syntax error (`001003`), and a position such as `1 + 1` fails with `SNOWMOCK-0001`. `NTH_VALUE(id)` without a position and an `OVER` fails with `002064`, on Snowflake with `000938`.
 - `LIKE` with `ESCAPE`, or with a number or boolean as pattern, isn't supported (#384).
 - A `FLOAT` as text in `POSITION`, `ASCII` and `REGEXP_LIKE`, and a time or timestamp in all of these functions, fail with `SNOWMOCK-0001`, as the text of snowmock's `::VARCHAR` isn't Snowflake's: it gives `1.0` for `1::FLOAT` and `2026-01-01T10:00:00` for a timestamp. `REGEXP_REPLACE`, `REGEXP_COUNT` and `REGEXP_INSTR` read a `FLOAT` with that text.

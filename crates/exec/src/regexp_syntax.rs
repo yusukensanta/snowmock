@@ -17,15 +17,16 @@ const WORD: &str = "0-9A-Za-z_";
 const DIGIT: &str = "0-9";
 const SPACE: &str = r"\t\n\f\r ";
 
-/// `pattern` for the `regex` crate, or the reason why Snowflake rejects it. The
-/// crate can still reject the result.
-pub(crate) fn translate(pattern: &str) -> Result<String, String> {
+/// `pattern` for the `regex` crate and its number of groups, or the reason why
+/// Snowflake rejects it. The crate can still reject the result.
+pub(crate) fn translate(pattern: &str) -> Result<(String, usize), String> {
     let mut reader = Reader {
         pattern,
         at: 0,
         out: String::with_capacity(pattern.len() + 8),
     };
     let mut groups = 0_usize;
+    let mut open = 0_usize;
     // Whether there is something before this place that can be repeated.
     let mut repeatable = false;
     while let Some(c) = reader.next() {
@@ -35,10 +36,11 @@ pub(crate) fn translate(pattern: &str) -> Result<String, String> {
             '[' => reader.class(start)?,
             '(' => {
                 groups += 1;
+                open += 1;
                 reader.out.push(c);
             }
             ')' => {
-                groups = groups
+                open = open
                     .checked_sub(1)
                     .ok_or_else(|| format!("unexpected ): {pattern}"))?;
                 reader.out.push(c);
@@ -67,10 +69,10 @@ pub(crate) fn translate(pattern: &str) -> Result<String, String> {
         }
         repeatable = !matches!(c, '(' | '|');
     }
-    if groups > 0 {
+    if open > 0 {
         return Err(format!("missing ): {pattern}"));
     }
-    Ok(reader.out)
+    Ok((reader.out, groups))
 }
 
 /// The count such as `{2}`, `{2,}` or `{2,3}` at the start of `text`.
@@ -82,10 +84,12 @@ fn count(text: &str) -> Option<&str> {
     (!least.is_empty() && digits(least) && digits(most)).then(|| &text[..=end])
 }
 
-/// Whether the numbers of a `count` are at most 1000.
+/// Whether the numbers of a `count` are at most 1000 and in order.
 fn is_size(count: &str) -> bool {
-    let mut numbers = count.trim_matches(['{', '}']).split(',');
-    numbers.all(|n| n.is_empty() || n.parse().is_ok_and(|n: u32| n <= 1000))
+    let numbers = count.trim_matches(['{', '}']).split(',');
+    let numbers = numbers.filter(|n| !n.is_empty());
+    let numbers: Option<Vec<u32>> = numbers.map(|n| n.parse().ok()).collect();
+    numbers.is_some_and(|n| n.is_sorted() && n.iter().all(|n| *n <= 1000))
 }
 
 struct Reader<'a> {
@@ -245,7 +249,7 @@ mod tests {
 
     /// Whether `pattern` matches the whole of each text.
     fn matches<const N: usize>(pattern: &str, texts: [&str; N]) -> [bool; N] {
-        let regex = regex::Regex::new(&format!(r"\A(?:{})\z", translate(pattern).unwrap()));
+        let regex = regex::Regex::new(&format!(r"\A(?:{})\z", translate(pattern).unwrap().0));
         let regex = regex.unwrap_or_else(|e| panic!("{pattern}: {e}"));
         texts.map(|text| regex.is_match(text))
     }
@@ -339,6 +343,7 @@ mod tests {
             (r"\pL", r"invalid escape sequence: \p".into()),
             ("a{1001}", "invalid repetition size: {1001}".into()),
             ("a{2,1001}", "invalid repetition size: {2,1001}".into()),
+            ("a{3,2}", "invalid repetition size: {3,2}".into()),
             ("[z-a]", "invalid character class range: z-a".into()),
             (r"[a\]-\[]", r"invalid character class range: \]-\[".into()),
             (r"[\b]", r"invalid escape sequence: \b".into()),
@@ -347,9 +352,9 @@ mod tests {
             assert_eq!(translate(pattern), Err(reason), "{pattern}");
         }
         // The crate finds these.
-        for pattern in [r"[a-\d]", r"\x{", "a{3,2}"] {
+        for pattern in [r"[a-\d]", r"\x{"] {
             assert!(
-                regex::Regex::new(&translate(pattern).unwrap()).is_err(),
+                regex::Regex::new(&translate(pattern).unwrap().0).is_err(),
                 "{pattern}"
             );
         }

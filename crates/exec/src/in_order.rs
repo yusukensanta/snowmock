@@ -13,6 +13,7 @@ use arrow::array::{
     Array, AsArray, BooleanArray, BooleanBufferBuilder, RecordBatch, RecordBatchOptions,
     UInt32Array, as_boolean_array,
 };
+use arrow::buffer::NullBuffer;
 use arrow::compute::{filter, prep_null_mask_filter, take};
 use arrow::datatypes::{DataType, Schema};
 use datafusion::common::{exec_datafusion_err, internal_err};
@@ -22,19 +23,30 @@ use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_expr::utils::collect_columns;
 
-/// The sides of an `AND` or `OR`, evaluated in order. Only for a condition whose
-/// rows are kept if it is true: it is false where the operator would be NULL, as
-/// a side that is NULL ends an `AND`.
+/// The sides of an `AND` or `OR`, evaluated in order.
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub(crate) struct InOrder {
     op: Operator,
     sides: Vec<Arc<dyn PhysicalExpr>>,
+    /// Whether it is NULL where the operator is, and not false.
+    keeps_nulls: bool,
     /// The positions of the columns that each side reads.
     columns: Vec<Vec<usize>>,
 }
 
 impl InOrder {
+    /// For a condition of which it counts only whether it is true: it is false where
+    /// the operator would be NULL, as a side that is NULL ends an `AND`.
     pub(crate) fn new(op: Operator, sides: Vec<Arc<dyn PhysicalExpr>>) -> Self {
+        Self::build(op, sides, false)
+    }
+
+    /// With the value of the operator on every row. A side that is NULL decides nothing.
+    pub(crate) fn with_nulls(op: Operator, sides: Vec<Arc<dyn PhysicalExpr>>) -> Self {
+        Self::build(op, sides, true)
+    }
+
+    fn build(op: Operator, sides: Vec<Arc<dyn PhysicalExpr>>, keeps_nulls: bool) -> Self {
         let columns = sides
             .iter()
             .map(|side| {
@@ -43,7 +55,12 @@ impl InOrder {
                 columns
             })
             .collect();
-        Self { op, sides, columns }
+        Self {
+            op,
+            sides,
+            keeps_nulls,
+            columns,
+        }
     }
 }
 
@@ -72,7 +89,12 @@ impl PhysicalExpr for InOrder {
         Ok(DataType::Boolean)
     }
 
-    fn nullable(&self, _input_schema: &Schema) -> Result<bool> {
+    fn nullable(&self, input_schema: &Schema) -> Result<bool> {
+        for side in &self.sides {
+            if self.keeps_nulls && side.nullable(input_schema)? {
+                return Ok(true);
+            }
+        }
         Ok(false)
     }
 
@@ -80,6 +102,8 @@ impl PhysicalExpr for InOrder {
         let is_or = self.op == Operator::Or;
         let mut result = BooleanBufferBuilder::new(batch.num_rows());
         result.append_n(batch.num_rows(), !is_or);
+        // Where a side was NULL and none has decided yet. Empty until there is one.
+        let mut unknown = BooleanBufferBuilder::new(0);
         let rows = u32::try_from(batch.num_rows()).map_err(|e| exec_datafusion_err!("{e}"))?;
         let mut undecided = UInt32Array::from_iter_values(0..rows);
         for (side, columns) in self.sides.iter().zip(&self.columns) {
@@ -93,29 +117,46 @@ impl PhysicalExpr for InOrder {
             };
             let value = value.into_array(undecided.len())?;
             let kept = as_boolean_array(&value);
-            let kept = if kept.null_count() > 0 {
+            let nulls = kept.nulls().filter(|nulls| nulls.null_count() > 0);
+            let kept = if nulls.is_some() {
                 prep_null_mask_filter(kept)
             } else {
                 kept.clone()
             };
             // True decides an `OR`, anything else an `AND`.
-            let decided = if is_or {
+            let mut decided = if is_or {
                 kept.values().clone()
             } else {
                 !kept.values()
             };
+            if self.keeps_nulls
+                && let Some(nulls) = nulls
+            {
+                decided = &decided & nulls.inner();
+                if unknown.is_empty() {
+                    unknown.append_n(batch.num_rows(), false);
+                }
+                for at in (!nulls.inner()).set_indices() {
+                    unknown.set_bit(undecided.value(at) as usize, true);
+                }
+            }
             if decided.count_set_bits() == 0 {
                 continue;
             }
             for at in decided.set_indices() {
-                result.set_bit(undecided.value(at) as usize, is_or);
+                let row = undecided.value(at) as usize;
+                result.set_bit(row, is_or);
+                if !unknown.is_empty() {
+                    unknown.set_bit(row, false);
+                }
             }
             let left = filter(&undecided, &BooleanArray::new(!&decided, None))?;
             undecided = left.as_primitive().clone();
         }
+        let known = (!unknown.is_empty()).then(|| NullBuffer::new(!&unknown.finish()));
         Ok(ColumnarValue::Array(Arc::new(BooleanArray::new(
             result.finish(),
-            None,
+            known,
         ))))
     }
 
@@ -130,7 +171,7 @@ impl PhysicalExpr for InOrder {
         if children.len() != self.sides.len() {
             return internal_err!("{} sides in place of {}", children.len(), self.sides.len());
         }
-        Ok(Arc::new(Self::new(self.op, children)))
+        Ok(Arc::new(Self::build(self.op, children, self.keeps_nulls)))
     }
 
     fn fmt_sql(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -148,5 +189,62 @@ impl fmt::Display for InOrder {
             write!(f, "{side}")?;
         }
         write!(f, ")")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use arrow::array::ArrayRef;
+    use arrow::datatypes::Field;
+    use datafusion::physical_expr::expressions::BinaryExpr;
+
+    use super::*;
+
+    /// The operator on every combination of true, false and NULL in three columns, and
+    /// where only one value of the first is left.
+    #[test]
+    fn it_has_the_value_of_the_operator() {
+        let known = [Some(true), Some(false), None];
+        let columns: Vec<ArrayRef> = [9, 3, 1]
+            .map(|every| {
+                let column: BooleanArray = (0..27).map(|row| known[row / every % 3]).collect();
+                Arc::new(column) as ArrayRef
+            })
+            .into();
+        let fields = ["a", "b", "c"].map(|name| Field::new(name, DataType::Boolean, true));
+        let schema = Arc::new(Schema::new(fields.to_vec()));
+        let batch = RecordBatch::try_new(Arc::clone(&schema), columns).unwrap();
+        let sides: Vec<Arc<dyn PhysicalExpr>> = (0..3)
+            .map(|at| Arc::new(Column::new(["a", "b", "c"][at], at)) as _)
+            .collect();
+        let value = |expr: &dyn PhysicalExpr, batch: &RecordBatch| -> Vec<Option<bool>> {
+            let rows = batch.num_rows();
+            let value = expr.evaluate(batch).unwrap().into_array(rows).unwrap();
+            value.as_boolean().iter().collect()
+        };
+        for op in [Operator::And, Operator::Or] {
+            let engine = sides.iter().cloned();
+            let engine = engine.reduce(|l, r| Arc::new(BinaryExpr::new(l, op, r)));
+            let engine = engine.unwrap();
+            let (new, with_nulls) = (
+                InOrder::new(op, sides.clone()),
+                InOrder::with_nulls(op, sides.clone()),
+            );
+            assert!(!new.nullable(&schema).unwrap());
+            assert!(with_nulls.nullable(&schema).unwrap());
+            for rows in [
+                batch.clone(),
+                batch.slice(0, 9),
+                batch.slice(9, 9),
+                batch.slice(18, 9),
+            ] {
+                let want = value(engine.as_ref(), &rows);
+                assert_eq!(value(&with_nulls, &rows), want, "{op}");
+                let want: Vec<_> = want.iter().map(|v| Some(*v == Some(true))).collect();
+                assert_eq!(value(&new, &rows), want, "{op}");
+            }
+        }
     }
 }
