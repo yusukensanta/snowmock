@@ -715,7 +715,7 @@ fn json_rows(
             ),
             (file, broken.line, broken.character),
             (e.row, e.start),
-            "$1",
+            broken_column(plan, into.columns),
         )
     })?;
     let count = u64::try_from(records.len()).unwrap_or(u64::MAX);
@@ -725,6 +725,16 @@ fn json_rows(
         parsed: count,
         loaded: count,
     })
+}
+
+/// What an error calls the place of a JSON value that can't be read: the
+/// column that would get it, or `$1` with a transformation (recorded
+/// 2026-12-25).
+fn broken_column<'c>(plan: &Plan, columns: &[&'c str]) -> &'c str {
+    match (plan, columns) {
+        (Plan::Positional, [column]) => column,
+        _ => "$1",
+    }
 }
 
 /// Adds the records of a JSON file with their numbers in it.
@@ -4023,7 +4033,7 @@ mod tests {
         assert!(
             bad.message.starts_with(
                 "Error parsing JSON: misplaced }\n  File 'bad.json', line 2, character 8\n  \
-                 Row 1 starts at line 1, column $1\n  If you would like to continue"
+                 Row 1 starts at line 1, column V\n  If you would like to continue"
             ),
             "{}",
             bad.message

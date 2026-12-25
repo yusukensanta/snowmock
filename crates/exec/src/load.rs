@@ -22,8 +22,8 @@ use arrow::datatypes::{
 };
 use snowmock_core::{SfError, SfResult, civil};
 
-pub use crate::variant::json::BrokenFile;
 use crate::variant::json::{self, Duplicates, Json};
+pub use crate::variant::json::{BrokenFile, Readable};
 
 /// How a staged file is compressed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -627,77 +627,48 @@ pub fn is_json_null(text: &str, nested: bool) -> bool {
     }
 }
 
+impl JsonFormat {
+    fn duplicates(self) -> Duplicates {
+        if self.allow_duplicate {
+            Duplicates::KeepLast
+        } else {
+            Duplicates::Reject
+        }
+    }
+
+    fn record(self, value: Json) -> JsonRecord {
+        JsonRecord(if self.strip_null_values {
+            without_nulls(value)
+        } else {
+            value
+        })
+    }
+}
+
 /// Splits the text of a JSON file into records: the values in it, one after
 /// another.
 ///
 /// # Errors
 /// [`BrokenFile`] for the first value that is not JSON.
 pub fn json(text: &str, format: JsonFormat) -> Result<Vec<JsonRecord>, BrokenFile> {
-    let duplicates = if format.allow_duplicate {
-        Duplicates::KeepLast
-    } else {
-        Duplicates::Reject
-    };
-    let mut records = Vec::new();
-    for value in json::records(text, duplicates)? {
-        match value {
-            Json::Array(items) if format.strip_outer_array => records.extend(items),
-            value => records.push(value),
-        }
-    }
-    Ok(records
-        .into_iter()
-        .map(|value| {
-            JsonRecord(if format.strip_null_values {
-                without_nulls(value)
-            } else {
-                value
-            })
-        })
-        .collect())
+    let values = json::records(text, format.duplicates(), format.strip_outer_array)?;
+    Ok(values.into_iter().map(|v| format.record(v)).collect())
 }
 
-/// [`json`] for a `COPY` that goes on after an error: the records with their
-/// numbers in the file, from 1, the broken values, and how many both are.
+/// [`json`] for a `COPY` that goes on after an error.
 #[must_use]
-pub fn json_all(text: &str, format: JsonFormat) -> (Vec<(u64, JsonRecord)>, Vec<BrokenFile>, u64) {
-    let duplicates = if format.allow_duplicate {
-        Duplicates::KeepLast
-    } else {
-        Duplicates::Reject
-    };
-    let (values, mut broken) = json::records_all(text, duplicates);
-    let mut bad = broken.iter_mut().peekable();
-    let (mut records, mut row) = (Vec::new(), 0);
-    let mut add = |value: Json, row: &mut u64| {
-        *row += 1;
-        let value = if format.strip_null_values {
-            without_nulls(value)
-        } else {
-            value
-        };
-        records.push((*row, JsonRecord(value)));
-    };
-    for (number, value) in values {
-        // An array that is taken apart moves the numbers of what follows.
-        while let Some(found) = bad.next_if(|b| b.row + 1 < number) {
-            found.row = row;
-            row += 1;
-        }
-        match value {
-            Json::Array(items) if format.strip_outer_array => {
-                for item in items {
-                    add(item, &mut row);
-                }
-            }
-            value => add(value, &mut row),
-        }
+pub fn json_all(text: &str, format: JsonFormat) -> Readable<JsonRecord> {
+    let Readable {
+        values,
+        first,
+        broken,
+    } = json::records_all(text, format.duplicates(), format.strip_outer_array);
+    let values = values.into_iter().map(|(row, v)| (row, format.record(v)));
+    Readable {
+        values: values.collect(),
+        first,
+        broken,
     }
-    for found in bad {
-        found.row = row;
-        row += 1;
-    }
-    (records, broken, row)
 }
 
 /// The rows of a file whose records are objects (Parquet), by column.

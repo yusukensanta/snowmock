@@ -22,6 +22,7 @@ mod as_text;
 mod assign;
 mod average;
 mod branches;
+mod by_row;
 mod cast;
 mod coerce;
 mod concat;
@@ -101,9 +102,7 @@ use datafusion::logical_expr::simplify::SimplifyContext;
 use datafusion::logical_expr::{ColumnarValue, ScalarUDF};
 use datafusion::optimizer::OptimizerRule;
 use datafusion::optimizer::simplify_expressions::ExprSimplifier;
-use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_plan::ExecutionPlan;
-use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::prelude::{DataFrame, SessionConfig, SessionContext};
 use snowmock_catalog::PartitionMeta;
 use snowmock_core::stack::{self, on_statement_thread};
@@ -583,10 +582,11 @@ impl Engine {
                         .copied()
                         .zip(fields.iter().map(AsRef::as_ref)),
                 )?;
-                let (exprs, input) = plan.projection().ok_or_else(|| {
+                let by_row = by_row::ByRow::of(&plan.root).ok_or_else(|| {
                     SfError::not_supported("ON_ERROR with a transformation that isn't row by row")
                 })?;
-                let schema = input.schema();
+                let schema = by_row.input.schema();
+                let input = Arc::clone(&by_row.input);
                 let batches = datafusion::physical_plan::collect(input, plan.context)
                     .await
                     .map_err(|e| engine_error(&e))?;
@@ -594,8 +594,7 @@ impl Engine {
                     .map_err(|e| SfError::internal(format!("concat: {e}")))?;
                 let zone = ltz::zone(&time.time_zone).map_err(|e| engine_error(&e))?;
                 let value = |i: usize, start: usize, len: usize| {
-                    let value = exprs[i].evaluate(&batch.slice(start, len));
-                    let value = value.and_then(|v| v.into_array(len));
+                    let value = by_row.column(i, &batch.slice(start, len));
                     value.map_err(|e| engine_error(&e))
                 };
                 let numbers = value(columns.len(), 0, batch.num_rows())?;
@@ -1030,9 +1029,6 @@ struct Plan {
     context: Arc<TaskContext>,
 }
 
-/// Expressions and the plan whose rows they read.
-type Projection = (Vec<Arc<dyn PhysicalExpr>>, Arc<dyn ExecutionPlan>);
-
 impl Plan {
     async fn new(
         ctx: &SessionContext,
@@ -1063,38 +1059,6 @@ impl Plan {
             root: root.map_err(|e| engine_error(&e))?,
             context,
         })
-    }
-
-    /// The expressions of the columns and what they read, if the plan ends in
-    /// a projection of the rows of a table.
-    fn projection(&self) -> Option<Projection> {
-        // These only hand rows on.
-        let passes = |node: &Arc<dyn ExecutionPlan>| {
-            matches!(
-                node.name(),
-                "CoalescePartitionsExec"
-                    | "RepartitionExec"
-                    | "CoalesceBatchesExec"
-                    | "CooperativeExec"
-            )
-        };
-        let mut node = &self.root;
-        loop {
-            if let Some(found) = node.downcast_ref::<ProjectionExec>() {
-                let exprs = found.expr().iter().map(|e| Arc::clone(&e.expr)).collect();
-                let input = Arc::clone(found.input());
-                let mut below = &input;
-                while passes(below) {
-                    below = below.children().first()?;
-                }
-                let whole = below.children().is_empty();
-                return whole.then(|| (exprs, Arc::clone(&input)));
-            }
-            if !passes(node) {
-                return None;
-            }
-            node = node.children().first()?;
-        }
     }
 
     async fn collect(self) -> SfResult<(SchemaRef, Vec<RecordBatch>)> {

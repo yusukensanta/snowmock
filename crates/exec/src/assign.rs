@@ -470,11 +470,12 @@ pub(crate) fn refused_parts(
                 }));
             }
             Ok(_) => {}
+            // What snowmock can't do is no error of the file, wherever it is.
+            Err(error) if len == 1 && error.code.starts_with("SNOWMOCK") => return Err(error),
             Err(error) if len == 1 => found.push(Refused {
                 row: start,
                 error: in_copy(column, error),
             }),
-            Err(error) if error.code.starts_with("SNOWMOCK-0001") => return Err(error),
             Err(_) => {
                 let half = len / 2;
                 parts.push((start + half, len - half));
@@ -488,7 +489,8 @@ pub(crate) fn refused_parts(
 /// The error of writing a value in the words of a `COPY`, which names the
 /// place itself.
 fn in_copy(column: &ColumnSpec, mut error: SfError) -> SfError {
-    if let Some((_, reason)) = error.message.split_once(" with error: ") {
+    let place = error.message.split_once(" with error: ");
+    if let Some((_, reason)) = place.filter(|(place, _)| place.starts_with("DML operation")) {
         error.message = reason.to_string();
     }
     let long = error.message.strip_prefix("String '");

@@ -119,7 +119,7 @@ pub(super) struct Failure {
     /// The line.
     pub(super) line: u64,
     /// The position in the line; 0 for a record that is an object, whose
-    /// number `line` is then.
+    /// number `line` is then, and for a string that a line break ends.
     pub(super) character: usize,
     /// The record's number in the file.
     pub(super) row: u64,
@@ -127,7 +127,8 @@ pub(super) struct Failure {
     pub(super) row_line: u64,
     /// Where the next record starts, or a place after the file's end.
     pub(super) next: (u64, usize),
-    /// The column, as [`column_text`] names it.
+    /// The column, as [`column_text`] names it; empty for the value of an
+    /// object, for which Snowflake gives no place.
     pub(super) column: String,
 }
 
@@ -271,7 +272,8 @@ struct Checked {
     parsed: u64,
     /// How many of them are bad.
     seen: u64,
-    /// What is wrong, in the file's order.
+    /// What is wrong, in the file's order; of the values of a JSON file that
+    /// can't be read only the first.
     failures: Vec<Failure>,
 }
 
@@ -377,11 +379,7 @@ fn as_variant(error: SfError, value: Option<&str>, ty: SfType) -> SfError {
 fn broken_object(job: &Job<'_>, file: &str, found: &load::BrokenFile) -> Failure {
     let broken = &found.broken;
     let message = format!("Error parsing JSON: {}", broken.reason);
-    // The column itself without a transformation (recorded).
-    let column = match (job.plan, job.typed) {
-        (Plan::Positional, [(name, _)]) => (*name).to_string(),
-        _ => "$1".to_string(),
-    };
+    let columns: Vec<&str> = job.typed.iter().map(|(name, _)| *name).collect();
     Failure {
         error: SfError::new("100069", "22P02", message),
         file: file.to_string(),
@@ -389,8 +387,8 @@ fn broken_object(job: &Job<'_>, file: &str, found: &load::BrokenFile) -> Failure
         character: broken.character,
         row: found.row + 1,
         row_line: found.start,
-        next: super::on_error::FILE_END,
-        column,
+        next: FILE_END,
+        column: super::broken_column(job.plan, &columns).to_string(),
     }
 }
 
@@ -469,6 +467,8 @@ impl CatalogExec<'_> {
         let origin = (path, file.file.last_modified);
         let bytes = stages.read(&file.file.key)?;
         let mut failures = Vec::new();
+        // The broken values of a JSON file, of which `failures` gets one.
+        let mut unread = 0;
         let mut content = String::new();
         let mut by_row: BTreeMap<usize, Vec<Failure>> = BTreeMap::new();
         let parsed = match job.format {
@@ -481,11 +481,12 @@ impl CatalogExec<'_> {
             }
             FileFormat::Json(json) => {
                 let text = load::text(path, bytes, json.compression)?;
-                let (records, broken, parsed) = load::json_all(&text, *json);
-                let records = records.iter().map(|(row, record)| (*row, record));
+                let read = load::json_all(&text, *json);
+                let records = read.values.iter().map(|(row, record)| (*row, record));
                 push_objects(origin, records, job.plan, into);
-                failures.extend(broken.iter().map(|b| broken_object(job, path, b)));
-                parsed
+                failures.extend(read.first.iter().map(|b| broken_object(job, path, b)));
+                unread = read.broken;
+                count(read.values.len()) + unread
             }
             FileFormat::Parquet { binary_as_text } => {
                 let cells = &mut into.cells;
@@ -517,14 +518,22 @@ impl CatalogExec<'_> {
                 self.check_column(into, index, &mut by_row)?;
             }
         } else if !into.origins.is_empty() {
-            for (index, refused) in self.refused_records(job, into)? {
+            for (index, mut refused) in self.refused_records(job, into)? {
+                // A field that is no JSON is told as without a transformation.
+                if refused.error.code == "100069"
+                    && let Plan::Items(sources) = job.plan
+                    && let Source::Field(_) = sources[index]
+                    && let Some(value) = &into.cells[index][refused.row]
+                {
+                    refused.error.message = format!("Error parsing JSON: {value}");
+                }
                 let failure = failure(into, (refused.row, index), refused.error);
                 by_row.entry(refused.row).or_default().push(failure);
             }
         }
         check_unnamed(into, &mut by_row);
         let bad: BTreeSet<usize> = by_row.keys().copied().collect();
-        let seen = count(failures.len() + bad.len());
+        let seen = unread.max(count(failures.len())) + count(bad.len());
         for mut found in by_row.into_values() {
             // The length of a string counts only in a record that is right
             // otherwise.
@@ -671,7 +680,8 @@ impl CatalogExec<'_> {
             let failed = (checked.seen > 0 && good == 0)
                 || (on_error != OnError::Continue && checked.seen >= limit);
             let first = checked.failures.into_iter().next().map(|f| {
-                let place = (f.line, (f.character > 0).then_some((f.character, f.column)));
+                let place = (!f.column.is_empty()).then_some((f.character, f.column));
+                let place = (f.line, place);
                 (f.error.message, Some(place))
             });
             let summary = Summary {
@@ -1327,6 +1337,18 @@ mod tests {
             bad("lt", dates, "SKIP_FILE"),
             format!("LOAD_FAILED|5|0|1|3|{first}")
         );
+        // What is used twice is computed once, below the rest.
+        f.run("truncate table n");
+        let twice = "$1::INT + 1, $2, ($1::INT + 1) * 2 + LENGTH($2)";
+        let first = "Numeric value 'x' is not recognized|2|1|\"N\"[\"A\":1]";
+        assert_eq!(
+            bad("n", twice, "CONTINUE"),
+            format!("PARTIALLY_LOADED|5|3|5|2|{first}")
+        );
+        assert_eq!(
+            f.texts("select a, c from n order by a"),
+            [["12", "27"], ["15", "34"], ["16", "36"]]
+        );
         // An aggregate has no rows to leave out.
         let sql =
             format!("COPY INTO lt (a) FROM (SELECT MAX($1) FROM @s/f/) {CSV} ON_ERROR = CONTINUE");
@@ -1416,6 +1438,39 @@ mod tests {
                 "COPY INTO j FROM @s FILE_FORMAT = (TYPE = JSON {strip}) {options} ON_ERROR = CONTINUE"
             ));
             assert_eq!(rows[0][1..].join("|"), result, "{content} {columns}");
+        }
+    }
+
+    #[test]
+    fn broken_json_is_left_out() {
+        let f = Fixture::new();
+        // A string that a line break ends has its place at position 0, and
+        // what `null` is for a comma is a row.
+        f.run("create or replace table j (v variant)");
+        let copy =
+            "COPY INTO j FROM @s FORCE = TRUE FILE_FORMAT = (TYPE = JSON) ON_ERROR = CONTINUE";
+        f.put(
+            "PUT file:///x @s OVERWRITE = TRUE",
+            "x.json",
+            "\"x\n1,,{\"a\":4}",
+        );
+        assert_eq!(
+            f.texts(copy)[0][1..].join("|"),
+            "PARTIALLY_LOADED|4|3|4|1|Error parsing JSON: unterminated string|2|0|V"
+        );
+        assert_eq!(
+            f.texts("select to_json(v) from j"),
+            [["1"], ["null"], ["{\"a\":4}"]]
+        );
+        // What snowmock can't read is no error of the file, alone or not.
+        f.run("create or replace table j (t timestamp_ntz)");
+        for content in [
+            "{\"t\":99999999999999999}",
+            "{\"t\":1}\n{\"t\":99999999999999999}\n{\"t\":\"x\"}",
+        ] {
+            f.put("PUT file:///x @s OVERWRITE = TRUE", "x.json", content);
+            let e = f.error(&format!("{copy} MATCH_BY_COLUMN_NAME = CASE_INSENSITIVE"));
+            assert_eq!(e.code, "SNOWMOCK-0001", "{content}");
         }
         // With a transformation a broken value is in `$1`.
         f.run("create or replace table j (a int, b int)");
