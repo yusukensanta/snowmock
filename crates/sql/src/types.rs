@@ -17,7 +17,10 @@ fn invalid(text: &str) -> SfError {
 }
 
 /// Maps a data type as written (`sqlparser`'s `DataType` rendered to text).
-pub(crate) fn sf_type(text: &str) -> SfResult<SfType> {
+///
+/// # Errors
+/// `SNOWMOCK-0001` for a type snowmock doesn't know.
+pub fn sf_type(text: &str) -> SfResult<SfType> {
     let upper = text.trim().to_uppercase();
     // Time zone suffixes: `TIMESTAMP(3) WITH TIME ZONE` and friends.
     let (core, tz) = if let Some(c) = upper.strip_suffix(" WITH LOCAL TIME ZONE") {

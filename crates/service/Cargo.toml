@@ -19,3 +19,6 @@ regex = "1.13.2"
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+arrow.workspace = true
