@@ -11,7 +11,7 @@ use arrow::datatypes::{DataType, Decimal128Type, Field, Float64Type, TimeUnit};
 use arrow::util::display::{ArrayFormatter, FormatOptions};
 use snowmock_core::{SfError, SfResult, SfType};
 
-use crate::{ColumnSpec, cast, ltz, now, sf_type_of, sized, variant};
+use crate::{ColumnSpec, cast, engine_error, ltz, now, sf_type_of, sized, variant};
 
 /// The table that a statement writes to.
 #[derive(Debug, Clone, Default)]
@@ -265,6 +265,11 @@ impl Target {
                 "writing a VARIANT to a {} column without a cast",
                 column.ty
             )));
+        }
+        if let SfType::Binary { length } = column.ty {
+            let length = usize::try_from(length).unwrap_or(usize::MAX);
+            return sized::column_bytes(from, length)
+                .map_err(|e| self.failed(column, engine_error(&e)));
         }
         let cast = ltz::convert(from, to, zone, false).map_err(|_| {
             let error = conversion_error(column, from, |one| {

@@ -21,7 +21,8 @@
 //! which is a different condition: two timestamps can have the same text.
 //!
 //! An `INSERT ... VALUES` passes each cell to its column as text. There
-//! [`exact_cells`] keeps the digits that this text leaves out.
+//! [`exact_cells`] keeps the digits that this text leaves out, and writes bytes
+//! as hexadecimal.
 
 use std::sync::Arc;
 
@@ -35,13 +36,14 @@ use arrow::datatypes::{
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::{DFSchema, ScalarValue, internal_err};
-use datafusion::error::Result;
+use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::expr::{Cast, ScalarFunction};
 use datafusion::logical_expr::{
     ColumnarValue, Expr, ExprSchemable, LogicalPlan, ReturnFieldArgs, ScalarFunctionArgs,
-    ScalarUDF, ScalarUDFImpl, Signature, Volatility,
+    ScalarUDF, ScalarUDFImpl, Signature, Volatility, lit,
 };
 use datafusion::optimizer::AnalyzerRule;
+use snowmock_core::{SfError, SfType};
 
 use crate::date_trunc::civil_from_days;
 use crate::ltz::{input_schema, map_named};
@@ -238,6 +240,95 @@ fn is_ours(value: &Expr, to: &DataType, schema: &DFSchema) -> Result<bool> {
     Ok(to.is_string() && differs(&value.get_type(schema)?))
 }
 
+/// The type of a cell, as Snowflake's errors name it: a constant has the
+/// length of what it holds.
+fn cell_type(cell: &Expr, from: &DataType) -> SfType {
+    let length = |n: usize| u32::try_from(n.max(1)).unwrap_or(u32::MAX);
+    match cell {
+        Expr::Literal(ScalarValue::Binary(Some(b)), _) => SfType::Binary {
+            length: length(b.len()),
+        },
+        Expr::Literal(ScalarValue::Utf8(Some(t)), _) => SfType::Varchar {
+            length: length(t.chars().count()),
+        },
+        _ if from.is_binary() => SfType::Binary {
+            length: snowmock_sql::CAST_BINARY_LENGTH,
+        },
+        _ if from.is_string() => SfType::Varchar {
+            length: snowmock_sql::CAST_VARCHAR_LENGTH,
+        },
+        _ => crate::sf_type_of(from).unwrap_or(SfType::Variant),
+    }
+}
+
+/// Checks the cells that a `VALUES` list has for a column `to` of bytes or of
+/// text, and writes bytes as hexadecimal, which is how a `BINARY` column reads
+/// text. Whether there were any bytes.
+fn hex_cells(
+    rows: &mut [Vec<Expr>],
+    index: usize,
+    to: &DataType,
+    schema: &DFSchema,
+) -> Result<bool> {
+    let failed = |code: &str, what: String| {
+        let message = format!("SQL compilation error:\n{what}");
+        DataFusionError::External(Box::new(SfError::new(code, "22000", message)))
+    };
+    // Whether the cells so far are bytes; `None` while all are NULL.
+    let mut bytes = None;
+    for row in rows {
+        let Some(mut cell) = row.get_mut(index) else {
+            continue;
+        };
+        // A cell that a rewrite before this one changed keeps its name.
+        while let Expr::Alias(alias) = cell {
+            cell = alias.expr.as_mut();
+        }
+        // The value itself, before the list has it as text.
+        let (value, as_text) = match cell {
+            Expr::Cast(c) if c.field.data_type().is_string() => (c.expr.as_mut(), true),
+            cell => (cell, false),
+        };
+        let from = value.get_type(schema)?;
+        if from.is_null() {
+            continue;
+        }
+        if !as_text && !from.is_string() {
+            // A list with its own types, whose columns are checked by name.
+            return Ok(false);
+        }
+        let ty = cell_type(value, &from);
+        // Bytes don't go together with anything else in one column.
+        if *bytes.get_or_insert(from.is_binary()) != from.is_binary() {
+            return Err(failed(
+                "002013",
+                format!("Invalid data type [{ty}] in VALUES clause"),
+            ));
+        }
+        let takes = if to.is_binary() {
+            from.is_binary() || from.is_string()
+        } else {
+            !from.is_binary()
+        };
+        if !takes {
+            let column = if to.is_binary() { "BINARY" } else { "VARCHAR" };
+            return Err(failed(
+                "002023",
+                format!(
+                    "Expression type does not match column data type, expecting {column} but got \
+                     {ty}"
+                ),
+            ));
+        }
+        if from.is_binary() {
+            let hex = vec![std::mem::take(value), lit(i64::from(i32::MAX)), lit(false)];
+            let udf = Arc::new(crate::sized::varchar_cast());
+            *value = Expr::ScalarFunction(ScalarFunction::new_udf(udf, hex));
+        }
+    }
+    Ok(bytes == Some(true))
+}
+
 /// `plan` with every digit in the cells of a `VALUES` list that `columns`, the
 /// types an `INSERT` writes them to, read again. A query has no such columns.
 /// It comes after [`crate::ltz::rewrite`], which writes the cells that are a
@@ -252,6 +343,11 @@ pub(crate) fn exact_cells(plan: LogicalPlan, columns: &[DataType]) -> Result<Log
         };
         let schema = DFSchema::empty();
         let mut changed = false;
+        for (index, to) in columns.iter().enumerate() {
+            if to.is_binary() || to.is_string() {
+                changed |= hex_cells(&mut values.values, index, to, &schema)?;
+            }
+        }
         for row in &mut values.values {
             for (cell, to) in row.iter_mut().zip(columns) {
                 // A cell that the rewrite before this one changed keeps its name.

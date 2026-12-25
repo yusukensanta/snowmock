@@ -229,6 +229,7 @@ macro_rules! recorded {
 }
 
 recorded! {
+    binary
     defaults_and_conditions
     delete
     delete_using

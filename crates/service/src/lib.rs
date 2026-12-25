@@ -7091,13 +7091,11 @@ mod tests {
             &token,
             "create table w (a varchar, l timestamp_ltz, b binary)",
         );
-        for sql in [
-            "insert into w (b) values (x'ff'), (null)",
-            "insert into w (a) values (x'ff'), (null)",
-        ] {
-            let err = svc.execute(&token, sql).unwrap_err().error;
-            assert!(!err.code.is_empty(), "{sql}");
-        }
+        let err = svc
+            .execute(&token, "insert into w (a) values (x'ff'), (null)")
+            .unwrap_err()
+            .error;
+        assert_ne!(err.code, "");
         // Text cannot pass for an instant.
         let err = svc
             .execute(&token, "insert into w (l) values (chr(1) || 'ltz:123')")
@@ -8228,6 +8226,33 @@ mod tests {
             .describe(&token, "insert into t (nope) values (?)", &none)
             .unwrap_err();
         assert_eq!(column.error.code, "000904");
+    }
+
+    #[test]
+    fn a_number_bound_to_a_binary_column_is_no_text() {
+        let svc = service();
+        let token = login(&svc).session_token;
+        for sql in ["create database d", "create table b (x binary)"] {
+            run(&svc, &token, sql);
+        }
+        let insert = |bind: Bind| {
+            let binds = BTreeMap::from([(1, bind)]);
+            svc.execute_with_binds(&token, "insert into b values (?)", &binds)
+        };
+        let numbers = vec![Some("12".to_string()), None];
+        for bind in [
+            Bind::new("FIXED", Some("12")),
+            Bind::new("REAL", Some("12")),
+            Bind::array("FIXED", numbers),
+        ] {
+            assert_eq!(insert(bind).unwrap_err().error.code, "002023");
+        }
+        insert(Bind::new("TEXT", Some("12"))).unwrap();
+        run(&svc, &token, "set n = 1234");
+        let e = svc.execute(&token, "insert into b values ($n)");
+        assert_eq!(e.unwrap_err().error.code, "002023");
+        let rows = run(&svc, &token, "select x from b").rows;
+        assert_eq!(rows, [[Value::Binary(vec![0x12])]]);
     }
 
     #[test]
