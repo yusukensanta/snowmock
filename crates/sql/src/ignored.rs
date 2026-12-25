@@ -1,0 +1,356 @@
+//! Clauses that the parser reads and the engine then drops.
+//!
+//! The engine plans a statement from the parser's tree and looks only at the fields it
+//! knows. A clause in any other field would change nothing: `t SAMPLE (0)` would return
+//! every row and `t AT(OFFSET => -3600)` the current table, without an error (#354). So
+//! each such clause is refused here, before the statement goes anywhere.
+//!
+//! The patterns for `Query`, `Select`, `Join` and the three table factors that the engine
+//! plans (a table, a subquery, a function) name all their fields, without `..`. A new
+//! version of the parser that adds a field to one of them then fails to compile here, and
+//! whoever updates it has to decide whether the engine applies the field. Other types
+//! aren't covered: the types of an alias's columns (`t AS x (a INT)`) are still dropped.
+
+use std::ops::ControlFlow;
+
+use snowmock_core::{SfError, SfResult};
+use sqlparser::ast::{Join, LockType, Query, Select, TableFactor, TableVersion, Visit, Visitor};
+
+/// Fails if `tree`, a statement or a query, holds a clause at any depth that the engine
+/// would drop.
+///
+/// # Errors
+/// - `000002` / `0A000` for `FOR UPDATE`, as on Snowflake.
+/// - `SNOWMOCK-0001` / `0A000` for every other such clause.
+pub(crate) fn check(tree: &impl Visit) -> SfResult<()> {
+    match tree.visit(&mut Ignored) {
+        ControlFlow::Break(error) => Err(error),
+        ControlFlow::Continue(()) => Ok(()),
+    }
+}
+
+struct Ignored;
+
+fn refuse(clause: &str) -> ControlFlow<SfError> {
+    ControlFlow::Break(SfError::not_supported(clause))
+}
+
+/// Refuses a `GLOBAL` before one of `joins`, which the engine doesn't read.
+fn global_join(joins: &[Join]) -> ControlFlow<SfError> {
+    for join in joins {
+        let Join {
+            relation: _,
+            global,
+            join_operator: _,
+        } = join;
+        if *global {
+            return refuse("GLOBAL before a join");
+        }
+    }
+    ControlFlow::Continue(())
+}
+
+impl Visitor for Ignored {
+    type Break = SfError;
+
+    fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<SfError> {
+        let Query {
+            with: _,
+            body: _,
+            order_by: _,
+            limit_clause: _,
+            // The engine refuses it.
+            fetch: _,
+            locks,
+            for_clause,
+            settings,
+            format_clause,
+            pipe_operators: _,
+        } = query;
+        if let Some(lock) = locks.first() {
+            return match lock.lock_type {
+                LockType::Update => ControlFlow::Break(SfError::new(
+                    "000002",
+                    "0A000",
+                    "Unsupported feature 'FOR UPDATE clause'.",
+                )),
+                LockType::Share => refuse("FOR SHARE"),
+            };
+        }
+        if for_clause.is_some() {
+            return refuse("FOR XML, FOR JSON and FOR BROWSE");
+        }
+        if settings.is_some() {
+            return refuse("SETTINGS");
+        }
+        if format_clause.is_some() {
+            return refuse("FORMAT");
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_select(&mut self, select: &Select) -> ControlFlow<SfError> {
+        let Select {
+            select_token: _,
+            // A hint never changes a result.
+            optimizer_hints: _,
+            distinct: _,
+            select_modifiers,
+            // The engine refuses `TOP`, wherever it stands.
+            top: _,
+            top_before_distinct: _,
+            projection: _,
+            exclude,
+            into,
+            from,
+            // The engine refuses `lateral_views`, `cluster_by` and `sort_by`, and a
+            // `distribute_by` only repartitions.
+            lateral_views: _,
+            prewhere,
+            selection: _,
+            connect_by,
+            group_by: _,
+            cluster_by: _,
+            distribute_by: _,
+            sort_by: _,
+            having: _,
+            named_window: _,
+            qualify: _,
+            // Where `WINDOW` stands, and whether `FROM` comes first, change no result.
+            window_before_qualify: _,
+            value_table_mode,
+            flavor: _,
+        } = select;
+        if select_modifiers.is_some() {
+            return refuse("a modifier such as HIGH_PRIORITY or SQL_NO_CACHE after SELECT");
+        }
+        if exclude.is_some() {
+            return refuse("EXCLUDE after the select list");
+        }
+        if into.is_some() {
+            return refuse("SELECT … INTO");
+        }
+        if prewhere.is_some() {
+            return refuse("PREWHERE");
+        }
+        if !connect_by.is_empty() {
+            return refuse("CONNECT BY");
+        }
+        if value_table_mode.is_some() {
+            return refuse("SELECT AS STRUCT and SELECT AS VALUE");
+        }
+        for table in from {
+            global_join(&table.joins)?;
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<SfError> {
+        match factor {
+            TableFactor::Table {
+                name: _,
+                alias: _,
+                args: _,
+                with_hints,
+                version,
+                with_ordinality,
+                partitions,
+                json_path,
+                sample,
+                index_directives,
+                inheritance,
+            } => {
+                if let Some(version) = version {
+                    return refuse(match version {
+                        TableVersion::Changes { .. } => "the CHANGES clause",
+                        TableVersion::Function(_) => "Time Travel (AT and BEFORE)",
+                        TableVersion::ForSystemTimeAsOf(_)
+                        | TableVersion::TimestampAsOf(_)
+                        | TableVersion::VersionAsOf(_) => "reading a table AS OF a version",
+                    });
+                }
+                if sample.is_some() {
+                    return refuse("SAMPLE and TABLESAMPLE");
+                }
+                if !with_hints.is_empty() {
+                    return refuse("WITH (<hint>) after a table");
+                }
+                if *with_ordinality {
+                    return refuse("WITH ORDINALITY");
+                }
+                if !partitions.is_empty() {
+                    return refuse("PARTITION (…) after a table");
+                }
+                if json_path.is_some() {
+                    return refuse("a path after a table name");
+                }
+                if !index_directives.is_empty() {
+                    return refuse("USE, IGNORE and FORCE INDEX");
+                }
+                if inheritance.is_some() {
+                    return refuse("ONLY before a table and * after it");
+                }
+            }
+            TableFactor::Derived {
+                lateral: _,
+                subquery: _,
+                alias: _,
+                sample,
+            } => {
+                if sample.is_some() {
+                    return refuse("SAMPLE and TABLESAMPLE");
+                }
+            }
+            TableFactor::Function {
+                // The engine reads its arguments against the outer query either way.
+                lateral: _,
+                name: _,
+                args: _,
+                with_ordinality,
+                alias: _,
+            } => {
+                if *with_ordinality {
+                    return refuse("WITH ORDINALITY");
+                }
+            }
+            TableFactor::NestedJoin {
+                table_with_joins,
+                alias: _,
+            } => global_join(&table_with_joins.joins)?,
+            // The engine plans every field of these, or refuses the whole factor.
+            TableFactor::TableFunction { .. }
+            | TableFactor::UNNEST { .. }
+            | TableFactor::JsonTable { .. }
+            | TableFactor::OpenJsonTable { .. }
+            | TableFactor::Pivot { .. }
+            | TableFactor::Unpivot { .. }
+            | TableFactor::UnpivotExpr { .. }
+            | TableFactor::MatchRecognize { .. }
+            | TableFactor::XmlTable { .. }
+            | TableFactor::SemanticView { .. } => {}
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use crate::compile;
+
+    fn error(sql: &str) -> (String, String, String) {
+        match compile(sql) {
+            Ok(compiled) => panic!("{sql}: compiled to {compiled:?}"),
+            Err(e) => (e.code, e.sqlstate, e.message),
+        }
+    }
+
+    #[test]
+    fn for_update_fails_as_on_snowflake() {
+        // Recorded in #354.
+        for sql in [
+            "select id from t for update",
+            "select id from (select id from t for update)",
+            "select id from t where id in (select id from t for update)",
+            "with c as (select id from t for update) select * from c",
+            "insert into u select id from t for update",
+        ] {
+            let (code, state, message) = error(sql);
+            assert_eq!(
+                (code.as_str(), state.as_str()),
+                ("000002", "0A000"),
+                "{sql}"
+            );
+            assert_eq!(message, "Unsupported feature 'FOR UPDATE clause'.", "{sql}");
+        }
+    }
+
+    #[test]
+    fn clauses_that_the_engine_would_drop_are_refused() {
+        for (sql, clause) in [
+            ("select count(*) from t at(offset => -3600)", "Time Travel"),
+            (
+                "select count(*) from t at(timestamp => '2001-01-01'::timestamp)",
+                "Time Travel",
+            ),
+            (
+                "select count(*) from t before(statement => '01b1c1c1-0000-0000-0000-000000000000')",
+                "Time Travel",
+            ),
+            (
+                "select count(*) from t changes(information => default) at(offset => -1)",
+                "CHANGES",
+            ),
+            ("select count(*) from t sample (0)", "SAMPLE"),
+            ("select count(*) from t tablesample (0)", "SAMPLE"),
+            ("select count(*) from t sample bernoulli (0)", "SAMPLE"),
+            ("select count(*) from t sample (1 rows)", "SAMPLE"),
+            ("select count(*) from t as x sample (0)", "SAMPLE"),
+            (
+                "select count(*) from (select * from t) sample (0)",
+                "SAMPLE",
+            ),
+            (
+                "select count(*) from t join u sample (0) on t.id = u.id",
+                "SAMPLE",
+            ),
+            (
+                "select id from t start with id = 1 connect by id = prior id + 1",
+                "CONNECT BY",
+            ),
+            ("select id from t for share", "FOR SHARE"),
+            (
+                "select count(*) from t x global join u on x.id = u.id",
+                "GLOBAL",
+            ),
+            (
+                "select count(*) from (t x global join u on x.id = u.id)",
+                "GLOBAL",
+            ),
+            ("select id into x from t", "INTO"),
+            ("select id from t with (nolock)", "hint"),
+            ("select id from t for json auto", "FOR JSON"),
+            ("select count(*) from t natural join u sample (0)", "SAMPLE"),
+            ("select count(*) from (t sample (0))", "SAMPLE"),
+            // The query of a SET.
+            ("set n = (select count(*) from t sample (0))", "SAMPLE"),
+            // In the source of an INSERT and below other statements too.
+            ("insert into u select id from t sample (0)", "SAMPLE"),
+            (
+                "insert into u select id from t at(offset => -1)",
+                "Time Travel",
+            ),
+            (
+                "select 1 where exists (select 1 from t sample (0))",
+                "SAMPLE",
+            ),
+            (
+                "select id from t union all select id from u sample (0)",
+                "SAMPLE",
+            ),
+        ] {
+            let (code, state, message) = error(sql);
+            assert_eq!(
+                (code.as_str(), state.as_str()),
+                ("SNOWMOCK-0001", "0A000"),
+                "{sql}: {message}"
+            );
+            assert!(message.contains(clause), "{sql}: {message}");
+        }
+    }
+
+    #[test]
+    fn statements_without_such_a_clause_still_compile() {
+        for sql in [
+            "select id from t",
+            "select t.id from t as x join u on x.id = u.id where x.id > 1 order by 1 limit 2",
+            "select id from (select id from t) as d",
+            "with c as (select id from t) select * from c",
+            "select id from t qualify row_number() over (order by id) = 1",
+            "insert into u select id from t",
+            "select 1",
+        ] {
+            assert!(compile(sql).is_ok(), "{sql}");
+        }
+    }
+}

@@ -51,6 +51,8 @@ pub fn view_definition(definition: &str) -> SfResult<ViewDefinition> {
             "SQL compilation error:\nsyntax error: a view needs one query",
         ));
     };
+    // A clause that the engine would drop is refused in a view's query too (#354).
+    crate::ignored::check(&query)?;
     select::reject_sign_stacks(&query)?;
     Ok(ViewDefinition {
         columns,
@@ -261,6 +263,10 @@ mod tests {
             ),
             ("(a masking policy m) as select 1", "SNOWMOCK-0001"),
             ("with tag (t = 'x') as select 1 a", "SNOWMOCK-0001"),
+            // Clauses that the engine would drop (#354).
+            ("as select a from t sample (10)", "SNOWMOCK-0001"),
+            ("as select a from t at(offset => -60)", "SNOWMOCK-0001"),
+            ("as select a from t for update", "000002"),
         ] {
             let err = view_definition(definition).unwrap_err();
             assert_eq!(err.code, code, "{definition}: {err}");

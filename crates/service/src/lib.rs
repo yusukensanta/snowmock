@@ -8101,21 +8101,18 @@ mod tests {
                     format!("select count(*) as n from (s x cross join s y) as {v} having n = 4"),
                     "N",
                 ),
-                (
-                    format!("select * from (select id from s where id = 1 for xml path({v})) q"),
-                    "ID",
-                ),
-                (
-                    format!(
-                        "select * from (select id from s where id = 1 for json path, root({v})) q"
-                    ),
-                    "ID",
-                ),
             ] {
                 let (columns, rows) = table_of(&svc, &token, &sql);
                 assert_eq!(columns, [name], "{sql}");
                 let want = if name == "N" { 4 } else { 1 };
                 assert_eq!(rows, [[int(want)]], "{sql}");
+            }
+            // Clauses that the engine would drop are refused, whatever they hold (#354).
+            for sql in [
+                format!("select * from (select id from s where id = 1 for xml path({v})) q"),
+                format!("select * from (select id from s where id = 1 for json path, root({v})) q"),
+            ] {
+                assert_eq!(failure(&svc, &token, &sql).0, "SNOWMOCK-0001", "{sql}");
             }
             assert_eq!(
                 table_of(
@@ -8131,10 +8128,10 @@ mod tests {
         }
         assert_eq!(table_of(&svc, &token, "select 1 as 'k'").0, ["'K'"]);
 
-        // The path after a table, which the engine ignores.
+        // The path after a table, which the engine would ignore, is refused (#354).
         for path in [r#""a""#, r#""a\"" where id=2 --""#] {
             let sql = format!("select id from s[0].{path} where id=1");
-            assert_eq!(table_of(&svc, &token, &sql).1, [[int(1)]], "{sql}");
+            assert_eq!(failure(&svc, &token, &sql).0, "SNOWMOCK-0001", "{sql}");
         }
 
         // Options of a column in a type, which the engine ignores too.
@@ -8220,7 +8217,6 @@ mod tests {
                 format!(
                     "select * replace ({n} - 1 as {n}) from (select {n} from {n}) where {n} = 8"
                 ),
-                format!("select {n} from {n}[0].{n} where k = 1"),
                 format!("with {n} as (select {n} from d.public.{n} where k = 1) select * from {n}"),
                 format!("with c ({n}) as (select 7) select c.{n} from c"),
                 format!("select {n} from (select {n} from {n} where k = 1)"),

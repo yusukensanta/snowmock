@@ -22,7 +22,7 @@ How far each Snowflake command and function is supported is tracked in `registry
 | Pruning | min/max/NULL-count only | [pruning](internals/pruning.md) |
 | Session parameters | Set at login or by `ALTER SESSION`; only `TIMEZONE`, `WEEK_START` and `WEEK_OF_YEAR_POLICY` have an effect | [parameters](internals/parameters.md) |
 | Views, `CREATE TABLE … AS SELECT`, `CREATE TABLE … LIKE` | Work; a view's query is checked when it is read, not when it is created; errors not recorded yet | [views-and-ctas](internals/views-and-ctas.md) |
-| `UPDATE`, `DELETE`, `MERGE`, transactions, Time Travel | Not yet | |
+| `UPDATE`, `DELETE`, `MERGE`, transactions, Time Travel | Not yet; Time Travel clauses and `SAMPLE` are rejected, not ignored | [micro-partitions](internals/micro-partitions.md) |
 
 ## Limitations
 
@@ -52,7 +52,9 @@ How far each Snowflake command and function is supported is tracked in `registry
   - `INSERT OVERWRITE` and multi-table `INSERT`;
   - `CLONE`, materialized and recursive views, `CREATE TABLE … AS SELECT` with column types;
   - `VARIANT`, `OBJECT`, `ARRAY` and `TIMESTAMP_TZ` columns holding data;
-  - most `ALTER TABLE` actions.
+  - most `ALTER TABLE` actions;
+  - clauses after a table that the engine doesn't apply: Time Travel (`AT`, `BEFORE`), `CHANGES`, `SAMPLE` and `TABLESAMPLE`; and `CONNECT BY`. Until v0.14.13 they were ignored and the query read the whole current table (#354).
+- `FOR UPDATE` fails with `000002` (`0A000`), as recorded on Snowflake. For the Time Travel clauses Snowflake has errors of its own, recorded for a table without history (`000707`, `000709`) and without change tracking (`091930`); snowmock answers `SNOWMOCK-0001` in every case.
 - A query reads a view as the view's query in its place, also in joins, subqueries, CTEs and other views, with the view's names resolved in the view's own schema. `CREATE VIEW` doesn't check the query: a view over a missing table is created and fails when it is read, where Snowflake rejects the `CREATE`. A view's columns follow its tables, where Snowflake fixes them at creation. A table and a view can share a name (the table is read), `INSERT` into a view fails with `002003`, and `schema.view.*` fails in the engine. `CREATE TABLE … AS SELECT` gives the table the names, types and nullability the `SELECT` reports here, and runs the query before the catalog changes; `CREATE TABLE … LIKE` copies columns, defaults and nullability. The errors for an unnamed CTAS column (`002022`), a wrong number of names (`002026`), a repeated name (`002025`) and a view that can't be read are not recorded ([views-and-ctas](internals/views-and-ctas.md)).
 - Context functions (`CURRENT_USER()`, …) work only in statements that need no table.
 - A correlated subquery groups by the value its filter converts, except in a scalar subquery with a `GROUP BY` over the converted column and in a `LATERAL (SELECT DISTINCT …)` whose filter is not an `=`, which can repeat an outer row. Text that can't be converted fails unless the subquery's own conditions exclude it: a match with the outer row isn't enough, as on Snowflake ([casts](internals/casts.md), #299).

@@ -20,6 +20,7 @@ mod ambiguous;
 mod ctes;
 mod ddl;
 mod generic;
+mod ignored;
 mod limits;
 pub mod names;
 mod placeholder;
@@ -447,6 +448,7 @@ impl Compiled {
 /// # Errors
 /// - `001003` / `42000` when the text does not parse.
 /// - `001796` / `42601` for too many conditions in `AND`s and `OR`s.
+/// - `000002` / `0A000` for `FOR UPDATE`.
 /// - `SNOWMOCK-0001` / `0A000` for valid SQL that snowmock cannot run yet.
 pub fn compile(sql: &str) -> SfResult<Compiled> {
     if let Some(generic) = generic::compile(sql) {
@@ -470,6 +472,7 @@ pub fn compile(sql: &str) -> SfResult<Compiled> {
         ));
     }
     let stmt = statements.remove(0);
+    ignored::check(&stmt)?;
     match stmt {
         // Engine-free SELECT statements (constants, context functions, binds) first;
         // anything else is a query for the engine.
