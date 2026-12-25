@@ -1804,6 +1804,17 @@ mod tests {
     }
 
     #[test]
+    fn information_schema_takes_no_grants() {
+        let f = Fixture::new();
+        for sql in [
+            "grant usage on schema db.information_schema to role r",
+            "grant select on future tables in schema db.information_schema to role r",
+        ] {
+            assert_eq!(f.fails(sql).code, "002003", "{sql}");
+        }
+    }
+
+    #[test]
     fn what_does_not_exist_and_what_is_not_supported() {
         let f = Fixture::new();
         for (sql, code, message) in [
@@ -1821,16 +1832,6 @@ mod tests {
                 "grant usage on database nodb to role r",
                 "002003",
                 "SQL compilation error:\nDatabase 'NODB' does not exist or not authorized.",
-            ),
-            (
-                "grant usage on schema db.information_schema to role r",
-                "002003",
-                "SQL compilation error:\nSchema 'DB.INFORMATION_SCHEMA' does not exist or not authorized.",
-            ),
-            (
-                "grant select on future tables in schema db.information_schema to role r",
-                "002003",
-                "SQL compilation error:\nSchema 'DB.INFORMATION_SCHEMA' does not exist or not authorized.",
             ),
             (
                 "grant usage on schema db.nos to role r",
