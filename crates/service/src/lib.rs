@@ -7,9 +7,13 @@
 //! Like Snowflake's cloud services layer, the service runs metadata-only work
 //! itself; queries that need data will be handed to a warehouse from M2 on.
 
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod as_text_tests;
 mod catalog_exec;
 mod data_exec;
 mod gate;
+mod grant_exec;
 mod info_schema;
 mod sequences;
 mod stage_exec;
@@ -228,6 +232,10 @@ pub enum StatementKind {
     Remove,
     /// `COPY INTO <table>`.
     CopyInto,
+    /// `GRANT`.
+    Grant,
+    /// `REVOKE`.
+    Revoke,
 }
 
 impl StatementKind {
@@ -238,8 +246,6 @@ impl StatementKind {
                 Self::Select
             }
             Compiled::Insert { .. } | Compiled::InsertOverwrite { .. } => Self::Insert,
-            Compiled::Update { .. } => Self::Update,
-            Compiled::Delete { .. } => Self::Delete,
             Compiled::Merge(merge) => match merge.statement {
                 MergeStatement::Merge => Self::Merge,
                 MergeStatement::Update => Self::Update,
@@ -276,7 +282,10 @@ impl StatementKind {
             | Compiled::ShowTables { .. }
             | Compiled::ShowParameters { .. }
             | Compiled::ShowVariables(_)
+            | Compiled::ShowGrants(_)
             | Compiled::ShowObjects { .. } => Self::Show,
+            Compiled::Grant(grant) if grant.revoke => Self::Revoke,
+            Compiled::Grant(_) => Self::Grant,
             Compiled::SetVariables(_) | Compiled::SetVariablesFromQuery { .. } => Self::SetVariable,
             Compiled::UnsetVariables(_) => Self::UnsetVariable,
             Compiled::AlterSession(_) => Self::AlterSession,
@@ -768,15 +777,7 @@ impl Service {
                 let out = catalog_exec::Output::status("Statement executed successfully.");
                 (out.columns, out.rows, None)
             }
-            Compiled::UnsetVariables(names) => {
-                if mode == Mode::Execute {
-                    for name in &names {
-                        s.variables.remove(name);
-                    }
-                }
-                let out = catalog_exec::Output::status("Statement executed successfully.");
-                (out.columns, out.rows, None)
-            }
+            Compiled::UnsetVariables(names) => unset_variables(s, &names, mode),
             Compiled::AlterSession(c) => alter_session(s, c, mode).map_err(with_id)?,
             Compiled::ShowVariables(filter) => {
                 let rows = match mode {
@@ -802,7 +803,8 @@ impl Service {
                 };
                 let around = (session.user.as_str(), &self.stages, &session.txn);
                 let (out, asked) =
-                    stage_exec::run(&mut exec, other, around, mode).map_err(with_id)?;
+                    grant_exec::run(&mut exec, other, around, mode, &session.account)
+                        .map_err(with_id)?;
                 transfer = asked;
                 (out.columns, out.rows, out.scan)
             }
@@ -926,6 +928,17 @@ fn set_variables(
 
 /// A statement's columns and rows, and what it scanned.
 type StatementOutput = (Vec<Column>, Vec<Vec<Value>>, Option<ScanStats>);
+
+/// `UNSET`: a variable that is not set is no error. Describing removes nothing.
+fn unset_variables(s: &mut Session, names: &[String], mode: Mode) -> StatementOutput {
+    if mode == Mode::Execute {
+        for name in names {
+            s.variables.remove(name);
+        }
+    }
+    let out = catalog_exec::Output::status("Statement executed successfully.");
+    (out.columns, out.rows, None)
+}
 
 /// `ALTER SESSION SET` and `UNSET`: every change is checked before any is
 /// made. Describing checks the names and is then refused, as on Snowflake
@@ -1328,14 +1341,14 @@ mod tests {
         run(&svc, &token, "insert into deep (a) values (1)");
         let out = run(&svc, &token, "select b from deep where b = 7");
         assert_eq!(out.rows.len(), 1);
-        // The keyword would put the deep tree into the query.
-        for sql in [
-            "insert into deep values (2, default)",
-            "update deep set b = default",
-        ] {
-            let refused = svc.execute(&token, sql).map(|_| ()).unwrap_err();
-            assert_eq!(refused.error.code, "SNOWMOCK-0001", "{sql}");
-        }
+        run(&svc, &token, "update deep set b = 8");
+        run(&svc, &token, "update deep set b = default");
+        let out = run(&svc, &token, "select b from deep where b = 7");
+        assert_eq!(out.rows.len(), 1);
+        // Here the keyword would put the deep tree into the query.
+        let sql = "insert into deep values (2, default)";
+        let refused = svc.execute(&token, sql).map(|_| ()).unwrap_err();
+        assert_eq!(refused.error.code, "SNOWMOCK-0001");
     }
 
     /// Chains that are each too short to be balanced. 16 of them ended a debug build.
@@ -7314,7 +7327,9 @@ mod tests {
             let text = format!("{date} {} {offset}", &time[..12]);
             let got = strings(&svc, &token, &sql);
             assert_eq!(got[0][0].as_deref(), Some(date), "{zone}");
-            assert_eq!(got[0][1].as_deref(), Some(time), "{zone}");
+            assert_eq!(got[0][1].as_deref(), Some(&time[..8]), "{zone}");
+            let kept = format!("select 'all' where {ltz}::time = '{time}'::time");
+            assert_eq!(strings(&svc, &token, &kept), text_row(&["all"]), "{zone}");
             assert_eq!(got[0][3].as_deref(), Some(text.as_str()), "{zone}");
             assert_eq!(got[0][4].as_deref(), Some(text.as_str()), "{zone}");
             assert_eq!(got[0][5].as_deref(), Some(date), "{zone}");
@@ -7579,14 +7594,14 @@ mod tests {
                 .map(|s| (!s.is_empty()).then(|| (*s).to_string()))
                 .collect::<Vec<_>>()
         };
-        let ntz = "2024-05-18T08:30:00.123456";
+        let ntz = "2024-05-18 08:30:00.123";
         let cast = |k| {
             row([
                 k,
                 "2024-05-17 16:30:00.123 -0700",
                 ntz,
                 "2024-05-18",
-                "08:30:00.123456",
+                "08:30:00",
                 "2024-05-18 08:30:00.123 +0900",
                 "2024-05-17",
             ])
@@ -7744,7 +7759,14 @@ mod tests {
                 .iter()
                 .map(|c| (c.name.as_str(), c.ty, c.nullable))
                 .collect::<Vec<_>>(),
-            [("number of rows deleted", SfType::INTEGER, false)]
+            [(
+                "number of rows deleted",
+                SfType::Number {
+                    precision: 19,
+                    scale: 0
+                },
+                false
+            )]
         );
         assert_eq!(cells(&out), ["2"]);
         assert_eq!(dml_rows(&svc, &token), ["2|NULL|b|yes", "4|0|d|yes"]);
@@ -7788,10 +7810,20 @@ mod tests {
                 .map(|c| (c.name.as_str(), c.ty, c.nullable))
                 .collect::<Vec<_>>(),
             [
-                ("number of rows updated", SfType::INTEGER, false),
+                (
+                    "number of rows updated",
+                    SfType::Number {
+                        precision: 19,
+                        scale: 0
+                    },
+                    false
+                ),
                 (
                     "number of multi-joined rows updated",
-                    SfType::INTEGER,
+                    SfType::Number {
+                        precision: 19,
+                        scale: 0
+                    },
                     false
                 )
             ]
@@ -7859,18 +7891,9 @@ mod tests {
             ("update t set n = 1 where nope = 1", "000904"),
             // New values are checked like inserted ones.
             ("update t set id = null where id = 1", "100072"),
-            ("update t set note = 'toolong'", "100074"),
+            ("update t set note = 'toolong'", "100078"),
             ("update t set n = 'abc'", "100038"),
-            // Out of scope, by name.
-            ("update t set n = 1, n = 2", "SNOWMOCK-0001"),
-            (
-                "delete from t using t u, t v where t.id = u.id",
-                "SNOWMOCK-0001",
-            ),
-            (
-                "update t set n = u.n from t u, t v where t.id = u.id",
-                "SNOWMOCK-0001",
-            ),
+            ("update t set n = 1, n = 2", "002025"),
         ] {
             assert_eq!(failure(&svc, &token, sql).0, code, "{sql}");
         }

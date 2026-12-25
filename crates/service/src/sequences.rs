@@ -17,8 +17,8 @@ use snowmock_core::stack::{ORDINARY, on_stack};
 use snowmock_core::{SfError, SfResult, SfType};
 use snowmock_exec::Sequences;
 use snowmock_sql::{
-    DefaultOf, EngineExpr, ObjName, Relation, SequenceName, SqlQuery, default_reference,
-    engine_expr, engine_expr_with_sequences, expr_sequences, is_large, nextval_call, stack_size,
+    EngineExpr, ObjName, Relation, SequenceName, SqlQuery, default_reference, engine_expr,
+    engine_expr_with_sequences, expr_sequences, is_large, nextval_call, stack_size,
 };
 
 use crate::catalog_exec::CatalogExec;
@@ -230,9 +230,9 @@ impl CatalogExec<'_> {
         }
     }
 
-    /// `query` with the values that its statement wrote as `DEFAULT`; `None`
-    /// when it has none. `positions` are the columns of `table` that the
-    /// values of an `INSERT`'s row are for.
+    /// The source of an `INSERT` with the values that it wrote as `DEFAULT`;
+    /// `None` when it has none. `positions` are the columns of `table` that
+    /// the values of a row are for.
     ///
     /// # Errors
     /// As for [`Self::default_as`]; `SNOWMOCK-0001` for a DEFAULT that takes
@@ -246,12 +246,9 @@ impl CatalogExec<'_> {
     ) -> SfResult<Option<SqlQuery>> {
         // Each column's once: a VALUES list can have many rows.
         let known: RefCell<BTreeMap<usize, EngineExpr>> = RefCell::default();
-        query.with_defaults(&|of| {
-            let place = match of {
-                DefaultOf::Column(name) => table.columns.iter().position(|c| c.name == name),
-                DefaultOf::Value(at) => positions.get(at).copied(),
-            };
-            // Too many values, or a column that isn't there, fails elsewhere.
+        query.with_defaults(&|at| {
+            let place = positions.get(at).copied();
+            // Too many values fail elsewhere.
             let Some((place, column)) = place.and_then(|p| Some((p, table.columns.get(p)?))) else {
                 return Ok(EngineExpr::null());
             };

@@ -34,6 +34,7 @@ What a statement gets: the block starts at the sequence's next value, so one sta
 
 ## Differences
 
+- **A failed `INSERT … VALUES` can take values twice**, because the list runs again to find Snowflake's error ([micro-partitions](micro-partitions.md)). Only a gap remains.
 - **Values are contiguous.** Snowflake skips values (see the example above). A test that passes here because its ids are 1, 2, 3 can fail there. In the recording a statement with one or three references to a sequence used up no more values than it returned, one with two used 3, and one with four used 7.
 - **`ORDER` and `NOORDER`** decide only whether a block is set aside: values always grow with each statement.
 - **`DECODE` over a sequence** works when every search value is a literal other than NULL. With any other, it is refused (`SNOWMOCK-0001`): snowmock would have to write the subject once for each search value, and each copy would take a value of its own. The same goes for `RANDOM()` and the other functions with a new value for each call.
@@ -44,7 +45,7 @@ What a statement gets: the block starts at the sequence's next value, so one sta
 - **Identity columns:**
   - `ALTER TABLE … ALTER COLUMN … SET/DROP DEFAULT` and `CREATE TABLE … LIKE` of such a table are not supported (the latter arrives with #404). On Snowflake `DROP DEFAULT` makes it an ordinary column, a `LIKE` copy starts again at the start value, and a `CLONE` goes on after the block that is set aside (recorded: 1010 after 10, 20 and 30 with a step of 10).
   - The column's sequence is part of the table: it follows a renamed table and starts again with `CREATE OR REPLACE TABLE`. Neither `TRUNCATE TABLE` nor `INSERT OVERWRITE` resets it, as on Snowflake (recorded 2026-12-25).
-  - Like every `DEFAULT`, the value is given to a row that doesn't name the column, or that has the keyword `DEFAULT` for it (`INSERT … VALUES (DEFAULT, …)`, `UPDATE … SET c = DEFAULT`). The keyword is refused (`SNOWMOCK-0001`) for a column whose `DEFAULT` has more than about 80 words and operators (about 25 in a debug build of snowmock, whose stacks go less far).
+  - Like every `DEFAULT`, the value is given to a row that doesn't name the column, or that has the keyword `DEFAULT` for it (`INSERT … VALUES (DEFAULT, …)`, `UPDATE … SET c = DEFAULT`). In an `INSERT` the keyword is refused (`SNOWMOCK-0001`) for a column whose `DEFAULT` has more than about 80 words and operators (about 25 in a debug build of snowmock, whose stacks go less far).
   - A row that another statement adds while `ALTER TABLE … ADD COLUMN` runs has NULL in the new column, also when it is an identity column or its default reads a sequence.
 - **Syntax errors** have Snowflake's code (`001003`) and not its position.
 - A sequence dropped while a statement that reads it runs fails that statement with `002003`.

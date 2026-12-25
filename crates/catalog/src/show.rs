@@ -610,7 +610,10 @@ pub fn show_objects(
     }
     if typed::is_typed(ty.storage_name()) {
         let kept = filter.apply(objects, |o| &o.key.name);
-        if let Some(result) = typed::show(ty.storage_name(), &kept, session) {
+        if let Some(mut result) = typed::show(ty.storage_name(), &kept, session) {
+            if ty.storage_name() == crate::grant::ROLE {
+                typed::count_role_grants(&mut result.rows, &store.grants()?);
+            }
             return Ok(result);
         }
         return Err(snowmock_core::SfError::internal(
