@@ -1,0 +1,80 @@
+> CREATE OR REPLACE TABLE ~m1 (id INT, v VARCHAR)
+ok
+
+> CREATE OR REPLACE TABLE ~m1_src (id INT, v VARCHAR)
+ok
+
+> INSERT INTO ~m1 VALUES (1, 'a'), (2, 'b'), (3, 'c')
+[{"#rows inserted":3}]
+
+> INSERT INTO ~m1_src VALUES (2, 'B'), (3, 'C'), (4, 'D'), (5, 'E')
+[{"#rows inserted":4}]
+
+> MERGE INTO ~m1 USING ~m1_src s ON m1.id = s.id WHEN NOT MATCHED THEN INSERT (id, v) VALUES (s.id, s.v)
+[{"#rows inserted":2}]
+
+> MERGE INTO ~m1 USING ~m1_src s ON m1.id = s.id WHEN MATCHED THEN UPDATE SET v = s.v
+[{"#rows updated":4}]
+
+> MERGE INTO ~m1 USING ~m1_src s ON m1.id = s.id WHEN MATCHED THEN DELETE
+[{"#rows deleted":4}]
+
+> SELECT * FROM ~m1 ORDER BY id
+[{"ID":1,"V":"a"}]
+
+> MERGE INTO ~m1 USING ~m1_src s ON m1.id = s.id
+    WHEN MATCHED THEN UPDATE SET v = s.v
+    WHEN NOT MATCHED THEN INSERT (id, v) VALUES (s.id, s.v)
+[{"#rows inserted":4,"#rows updated":0}]
+
+> MERGE INTO ~m1 USING ~m1_src s ON m1.id = s.id
+    WHEN MATCHED THEN DELETE
+    WHEN NOT MATCHED THEN INSERT (id, v) VALUES (s.id, s.v)
+[{"#rows deleted":4,"#rows inserted":0}]
+
+> MERGE INTO ~m1 USING ~m1_src s ON m1.id = s.id
+    WHEN MATCHED AND s.id = 2 THEN DELETE
+    WHEN MATCHED THEN UPDATE SET v = 'upd'
+    WHEN NOT MATCHED THEN INSERT (id, v) VALUES (s.id, s.v)
+[{"#rows deleted":0,"#rows inserted":4,"#rows updated":0}]
+
+> SELECT * FROM ~m1 ORDER BY id
+[{"ID":1,"V":"a"},{"ID":2,"V":"B"},{"ID":3,"V":"C"},{"ID":4,"V":"D"},{"ID":5,"V":"E"}]
+
+> MERGE INTO ~m1 USING ~m1_src s ON m1.id = s.id
+    WHEN MATCHED AND s.id = 3 THEN UPDATE SET v = 'three'
+    WHEN MATCHED AND s.id = 4 THEN DELETE
+[{"#rows deleted":1,"#rows updated":1}]
+
+> SELECT * FROM ~m1 ORDER BY id
+[{"ID":1,"V":"a"},{"ID":2,"V":"B"},{"ID":3,"V":"three"},{"ID":5,"V":"E"}]
+
+> CREATE OR REPLACE TABLE ~m2 (id INT, v VARCHAR, n INT)
+ok
+
+> CREATE OR REPLACE TABLE ~m2_src (id INT, v VARCHAR, n INT)
+ok
+
+> INSERT INTO ~m2 VALUES (1, 'a', 1), (2, 'b', 2), (3, 'c', NULL), (4, 'd', 4)
+[{"#rows inserted":4}]
+
+> INSERT INTO ~m2_src VALUES (1, 'A', 10), (2, 'B', NULL), (3, 'C', 30), (5, 'E', 50), (6, 'F', NULL), (7, 'G', 70)
+[{"#rows inserted":6}]
+
+> MERGE INTO ~m2 t USING ~m2_src s ON t.id = s.id
+    WHEN MATCHED AND s.n > 5 THEN UPDATE SET v = s.v, n = s.n
+    WHEN MATCHED AND t.n > 100 THEN DELETE
+    WHEN NOT MATCHED AND s.n > 60 THEN INSERT (id, v, n) VALUES (s.id, s.v, s.n)
+    WHEN NOT MATCHED AND s.n IS NULL THEN INSERT (id, v) VALUES (s.id, 'null n')
+[{"#rows deleted":0,"#rows inserted":2,"#rows updated":2}]
+
+> SELECT * FROM ~m2 ORDER BY id
+[{"ID":1,"N":10,"V":"A"},{"ID":2,"N":2,"V":"b"},{"ID":3,"N":30,"V":"C"},{"ID":4,"N":4,"V":"d"},{"ID":6,"N":null,"V":"null n"},{"ID":7,"N":70,"V":"G"}]
+
+> MERGE INTO ~m2 t USING ~m2_src s ON t.id = s.id
+    WHEN MATCHED AND t.n = s.n THEN DELETE
+    WHEN MATCHED THEN UPDATE SET n = -1
+[{"#rows deleted":3,"#rows updated":2}]
+
+> SELECT * FROM ~m2 ORDER BY id
+[{"ID":2,"N":-1,"V":"b"},{"ID":4,"N":4,"V":"d"},{"ID":6,"N":-1,"V":"null n"}]

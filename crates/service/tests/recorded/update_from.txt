@@ -1,0 +1,256 @@
+> CREATE OR REPLACE TABLE ~u7 (id INT, v VARCHAR)
+ok
+
+> CREATE OR REPLACE TABLE ~u7_src (id INT, v VARCHAR)
+ok
+
+> INSERT INTO ~u7 VALUES (1, 'a'), (2, 'b'), (3, 'c'), (NULL, 'n')
+[{"#rows inserted":4}]
+
+> INSERT INTO ~u7_src VALUES (1, 'A'), (2, 'B'), (9, 'X'), (NULL, 'N')
+[{"#rows inserted":4}]
+
+> UPDATE ~u7 SET v = u7_src.v FROM ~u7_src WHERE u7.id = u7_src.id
+[{"#multi-joined rows updated":0,"#rows updated":2}]
+
+> UPDATE ~u7 t SET v = s.v || '!' FROM (SELECT id, v FROM ~u7_src WHERE id < 2) s WHERE t.id = s.id
+[{"#multi-joined rows updated":0,"#rows updated":1}]
+
+> SELECT * FROM ~u7 ORDER BY id
+[{"ID":1,"V":"A!"},{"ID":2,"V":"B"},{"ID":3,"V":"c"},{"ID":null,"V":"n"}]
+
+> UPDATE ~u7 SET v = 'all' FROM ~u7_src WHERE u7_src.id = 9
+[{"#multi-joined rows updated":0,"#rows updated":4}]
+
+> UPDATE ~u7 SET v = v FROM ~u7_src WHERE u7.id = u7_src.id
+ERR 2028 42601 SQL compilation error:
+ambiguous column name 'V'
+
+> UPDATE ~u7 SET v = 'k' FROM ~u7_src
+[{"#multi-joined rows updated":4,"#rows updated":4}]
+
+> CREATE OR REPLACE TABLE ~u8 (id INT, v VARCHAR)
+ok
+
+> CREATE OR REPLACE TABLE ~u8_src (id INT, v VARCHAR)
+ok
+
+> INSERT INTO ~u8 VALUES (1, 'a'), (2, 'b'), (3, 'c')
+[{"#rows inserted":3}]
+
+> INSERT INTO ~u8_src VALUES (1, 'X'), (1, 'X'), (1, 'X'), (2, 'Y'), (2, 'Y')
+[{"#rows inserted":5}]
+
+> UPDATE ~u8 SET v = u8_src.v FROM ~u8_src WHERE u8.id = u8_src.id
+[{"#multi-joined rows updated":2,"#rows updated":2}]
+
+> SELECT * FROM ~u8 ORDER BY id
+[{"ID":1,"V":"X"},{"ID":2,"V":"Y"},{"ID":3,"V":"c"}]
+
+> INSERT INTO ~u8_src VALUES (3, 'P'), (3, 'Q')
+[{"#rows inserted":2}]
+
+> UPDATE ~u8 SET v = u8_src.v FROM ~u8_src WHERE u8.id = u8_src.id AND u8.id = 3
+[{"#multi-joined rows updated":1,"#rows updated":1}]
+
+> SELECT * FROM ~u8 ORDER BY id
+[{"ID":1,"V":"X"},{"ID":2,"V":"Y"},{"ID":3,"V":"P"}]
+
+> ALTER SESSION SET ERROR_ON_NONDETERMINISTIC_UPDATE = TRUE
+[{"status":"Statement executed successfully."}]
+
+> UPDATE ~u8 SET v = u8_src.v FROM ~u8_src WHERE u8.id = u8_src.id AND u8.id = 3
+ERR 100090 42P18 Duplicate row detected during DML action
+Row Values: [3, "P"]
+
+> UPDATE ~u8 SET v = u8_src.v FROM ~u8_src WHERE u8.id = u8_src.id AND u8.id = 1
+ERR 100090 42P18 Duplicate row detected during DML action
+Row Values: [1, "X"]
+
+> UPDATE ~u8 SET v = 'k' FROM ~u8_src WHERE u8.id = u8_src.id AND u8.id = 3
+ERR 100090 42P18 Duplicate row detected during DML action
+Row Values: [3, "P"]
+
+> ALTER SESSION UNSET ERROR_ON_NONDETERMINISTIC_UPDATE
+[{"status":"Statement executed successfully."}]
+
+> CREATE OR REPLACE TABLE ~u9 (id INT, total INT)
+ok
+
+> CREATE OR REPLACE TABLE ~u9_a (id INT, x INT)
+ok
+
+> CREATE OR REPLACE TABLE ~u9_b (id INT, y INT)
+ok
+
+> INSERT INTO ~u9 VALUES (1, 0), (2, 0), (3, 0)
+[{"#rows inserted":3}]
+
+> INSERT INTO ~u9_a VALUES (1, 10), (2, 20)
+[{"#rows inserted":2}]
+
+> INSERT INTO ~u9_b VALUES (1, 1), (3, 3)
+[{"#rows inserted":2}]
+
+> UPDATE ~u9 SET total = a.x + b.y FROM ~u9_a a, ~u9_b b WHERE u9.id = a.id AND a.id = b.id
+[{"#multi-joined rows updated":0,"#rows updated":1}]
+
+> SELECT * FROM ~u9 ORDER BY id
+[{"ID":1,"TOTAL":11},{"ID":2,"TOTAL":0},{"ID":3,"TOTAL":0}]
+
+> UPDATE ~u9 SET total = prev.total + 1 FROM ~u9 prev WHERE u9.id = prev.id + 1
+[{"#multi-joined rows updated":0,"#rows updated":2}]
+
+> SELECT * FROM ~u9 ORDER BY id
+[{"ID":1,"TOTAL":11},{"ID":2,"TOTAL":12},{"ID":3,"TOTAL":1}]
+
+> UPDATE ~u9 SET total = x FROM ~u9_a JOIN ~u9_b ON u9_a.id = u9_b.id WHERE u9.id = u9_a.id
+[{"#multi-joined rows updated":0,"#rows updated":1}]
+
+> SELECT * FROM ~u9 ORDER BY id
+[{"ID":1,"TOTAL":10},{"ID":2,"TOTAL":12},{"ID":3,"TOTAL":1}]
+
+> UPDATE ~u9 SET total = 5 FROM ~u9 WHERE u9.id = 1
+ERR 2027 42601 SQL compilation error:
+duplicate alias 'U9'
+
+> UPDATE ~u9 t SET total = 5 FROM ~u9 WHERE t.id = u9.id AND t.id = 1
+[{"#multi-joined rows updated":0,"#rows updated":1}]
+
+> UPDATE ~u9 SET total = COALESCE(y, -1) FROM ~u9_a LEFT JOIN ~u9_b ON u9_a.id = u9_b.id WHERE u9.id = u9_a.id
+[{"#multi-joined rows updated":0,"#rows updated":2}]
+
+> SELECT * FROM ~u9 ORDER BY id
+[{"ID":1,"TOTAL":1},{"ID":2,"TOTAL":-1},{"ID":3,"TOTAL":1}]
+
+> UPDATE ~u9 SET total = 6 FROM ~u9_a WHERE u9.id = u9_a.id AND u9.id IN (SELECT id FROM ~u9_b)
+[{"#multi-joined rows updated":0,"#rows updated":1}]
+
+> UPDATE ~u9 SET total = 6 FROM ~u9_a WHERE id = 1
+ERR 2028 42601 SQL compilation error:
+ambiguous column name 'ID'
+
+> UPDATE ~u9 SET total = 0 FROM ~u9_a a LEFT JOIN ~u9_b b ON b.id = u9.id WHERE u9.id = a.id
+ERR 904 42000 SQL compilation error: error line 1 at position 159
+invalid identifier 'U9.ID'
+
+> CREATE OR REPLACE TABLE ~u10 (id INT, v INT)
+ok
+
+> CREATE OR REPLACE TABLE ~u10_src (id INT, v INT)
+ok
+
+> INSERT INTO ~u10 VALUES (1, 0), (2, 0), (3, 0)
+[{"#rows inserted":3}]
+
+> INSERT INTO ~u10_src VALUES (1, 10), (2, 20), (2, 21)
+[{"#rows inserted":3}]
+
+> UPDATE ~u10 SET v = (SELECT MAX(v) FROM ~u10_src s WHERE s.id = u10.id)
+[{"#multi-joined rows updated":0,"#rows updated":3}]
+
+> SELECT * FROM ~u10 ORDER BY id
+[{"ID":1,"V":10},{"ID":2,"V":21},{"ID":3,"V":null}]
+
+> UPDATE ~u10 SET v = (SELECT v FROM ~u10_src s WHERE s.id = u10.id) WHERE id = 1
+ERR 2031 42601 SQL compilation error:
+Unsupported subquery type cannot be evaluated at line 1, position 52
+snowmock: ERR 2031 42601 SQL compilation error:
+Unsupported subquery type cannot be evaluated at line 0, position 0
+
+> UPDATE ~u10 SET v = (SELECT v FROM ~u10_src s WHERE s.id = u10.id) WHERE id = 2
+ERR 2031 42601 SQL compilation error:
+Unsupported subquery type cannot be evaluated at line 1, position 52
+snowmock: ERR 2031 42601 SQL compilation error:
+Unsupported subquery type cannot be evaluated at line 0, position 0
+
+> UPDATE ~u10 SET v = (SELECT v FROM ~u10_src)
+ERR 90150 22000 Single-row subquery returns more than one row.
+
+> UPDATE ~u10 SET v = (SELECT COUNT(*) FROM ~u10)
+[{"#multi-joined rows updated":0,"#rows updated":3}]
+
+> UPDATE ~u10 SET v = v + 1 WHERE id IN (SELECT id FROM ~u10_src)
+[{"#multi-joined rows updated":0,"#rows updated":2}]
+
+> SELECT * FROM ~u10 ORDER BY id
+[{"ID":1,"V":4},{"ID":2,"V":4},{"ID":3,"V":3}]
+
+> CREATE OR REPLACE TABLE ~u11 (id INT, v VARCHAR)
+ok
+
+> INSERT INTO ~u11 VALUES (1, 'a'), (2, 'b')
+[{"#rows inserted":2}]
+
+> UPDATE ~no_such_table_u SET v = 1
+ERR 2003 42S02 SQL compilation error:
+Object '~NO_SUCH_TABLE_U' does not exist or not authorized. Your primary role SNOWMOCK_CLAUDE_ROLE must have at least one privilege granted on TABLE ~NO_SUCH_TABLE_U.
+
+> UPDATE ~u11 SET nope = 1
+ERR 904 42000 SQL compilation error: error line 1 at position 47
+invalid identifier 'NOPE'
+
+> UPDATE ~u11 SET v = nope
+ERR 904 42000 SQL compilation error: error line 1 at position 51
+invalid identifier 'NOPE'
+
+> UPDATE ~u11 SET v = 'x' WHERE nope = 1
+ERR 904 42000 SQL compilation error: error line 1 at position 61
+invalid identifier 'NOPE'
+
+> UPDATE ~u11 SET id = COUNT(*)
+ERR 979 42601 SQL compilation error:
+[PSEUDOCOLUMN(VOL_ID)] is not a valid group by expression
+snowmock: ERR SNOWMOCK-0001
+
+> SELECT * FROM ~u11 ORDER BY id
+[{"ID":1,"V":"a"},{"ID":2,"V":"b"}]
+
+> UPDATE ~u11 SET id = 5 + ROW_NUMBER() OVER (ORDER BY id)
+ERR 90026 0A000 Analytic function not allowed as target of UPDATE.
+
+> SELECT * FROM ~u11 ORDER BY id
+[{"ID":1,"V":"a"},{"ID":2,"V":"b"}]
+
+> UPDATE ~u11 SET id = ROW_NUMBER() OVER (ORDER BY id) WHERE id = 7
+ERR 90026 0A000 Analytic function not allowed as target of UPDATE.
+
+> SELECT * FROM ~u11 ORDER BY id
+[{"ID":1,"V":"a"},{"ID":2,"V":"b"}]
+
+> UPDATE ~u11 SET v = 'x' WHERE 'abc'
+ERR 2034 22000 SQL compilation error:
+Invalid data type [VARCHAR(3)] for predicate ['abc']
+
+> UPDATE ~u11 SET v = 'x' WHERE ROW_NUMBER() OVER (ORDER BY id) = 1
+ERR 90026 0A000 Analytic function not allowed as target of UPDATE.
+
+> UPDATE ~u11 SET
+ERR 1003 42000 SQL compilation error:
+syntax error line 1 at position 46 unexpected '<EOF>'.
+
+> UPDATE ~u11 SET v
+ERR 1003 42000 SQL compilation error:
+syntax error line 1 at position 48 unexpected '<EOF>'.
+
+> UPDATE ~u11 v = 'x'
+ERR 1003 42000 SQL compilation error:
+syntax error line 1 at position 45 unexpected '='.
+
+> UPDATE ~u11 SET v = 'x' LIMIT 1
+ERR 1003 42000 SQL compilation error:
+syntax error line 1 at position 55 unexpected 'LIMIT'.
+
+> UPDATE ~u11 SET v = 'x' ORDER BY id
+ERR 1003 42000 SQL compilation error:
+syntax error line 1 at position 55 unexpected 'ORDER'.
+
+> UPDATE ~u11 SET id = 'abc'
+ERR 100038 22018 DML operation to table ~U11 failed on column ID with error: Numeric value 'abc' is not recognized
+
+> UPDATE ~u11 SET v = 'x' FROM ~no_such_table_u WHERE TRUE
+ERR 2003 42S02 SQL compilation error:
+Object '~NO_SUCH_TABLE_U' does not exist or not authorized. Your primary role SNOWMOCK_CLAUDE_ROLE must have at least one privilege granted on TABLE ~NO_SUCH_TABLE_U.
+
+> SELECT * FROM ~u11 ORDER BY id
+[{"ID":1,"V":"a"},{"ID":2,"V":"b"}]

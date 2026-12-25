@@ -177,7 +177,7 @@ def test_qualified_wildcards_and_exclude(cur):
     ("sql", "errno"),
     [
         ("insert into orders (price) values (1)", 100072),  # NOT NULL column omitted
-        ("insert into orders (id, note) values (9, 'this note is far too long')", 100074),
+        ("insert into orders (id, note) values (9, 'this note is far too long')", 100078),
         ("insert into orders (id) values ('abc')", 100038),
         ("select * from nope", 2003),
         ("select nope from orders", 904),
