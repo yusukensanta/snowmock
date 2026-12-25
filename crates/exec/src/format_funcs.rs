@@ -40,7 +40,7 @@ use crate::formats::{Format, Written};
 use crate::now;
 use crate::week::{arity_error, sf};
 use crate::widths::{self, Width};
-use crate::{detect, ltz, outer_refs, sized, timestamp_tz};
+use crate::{detect, ltz, outer_refs, sized, timestamp_scale, timestamp_tz};
 
 const DAY: i128 = 86_400_000_000_000;
 const MINUTE: i128 = 60_000_000_000;
@@ -197,6 +197,7 @@ struct Unscaled {
 }
 
 const UNSCALED: &str = "snowmock_unscaled";
+const EPOCH: &str = "snowmock_epoch";
 
 /// `value`, to get this width from [`with_scales`].
 fn unscaled(value: Expr, width: Width) -> Expr {
@@ -262,6 +263,7 @@ pub(crate) fn with_scales(plan: LogicalPlan) -> Result<LogicalPlan> {
     rewrite(
         plan,
         true,
+        false,
         |e| waiting(e).is_some(),
         |e, _| match (waiting(&e), e) {
             (Some(width), Expr::ScalarFunction(mut call)) => {
@@ -289,6 +291,7 @@ pub(crate) fn with_fractions(plan: LogicalPlan) -> Result<LogicalPlan> {
         plan,
         // Otherwise the scales of set operations would be worked out again.
         false,
+        false,
         |e| open(e).is_some(),
         |e, schema| match (open(&e), e) {
             (Some(time_zone), Expr::ScalarFunction(mut call)) => {
@@ -301,12 +304,130 @@ pub(crate) fn with_fractions(plan: LogicalPlan) -> Result<LogicalPlan> {
     )
 }
 
-/// `plan` with `change` made to its expressions, outside `VALUES` lists, if
-/// `concerns` is true for one of them. With `types_change` the nodes above get
-/// the new types.
+/// Whether `expr` is a number that was made a timestamp.
+fn is_epoch(expr: &Expr) -> bool {
+    let of = |expr: &Expr, name: &str| match expr {
+        Expr::ScalarFunction(f) if f.func.name() == name => f.args.first().cloned(),
+        _ => None,
+    };
+    of(expr, UNSCALED).is_some_and(|value| of(&value, EPOCH).is_some())
+}
+
+/// The cast of a number to a timestamp that `expr` is: the number, the kind of
+/// timestamp, and whether it is a `TRY_CAST`.
+fn number_cast(expr: &Expr) -> Option<(&Expr, Target, bool)> {
+    let of = |ty: &DataType| match ty {
+        DataType::Timestamp(TimeUnit::Nanosecond, None) => Some(Target::Ntz),
+        DataType::Timestamp(TimeUnit::Nanosecond, Some(_)) => Some(Target::Ltz),
+        _ => None,
+    };
+    match expr {
+        Expr::Cast(c) => {
+            let target = of(c.field.data_type())?;
+            // The engine plans a 64-bit integer as seconds.
+            let value = match c.expr.as_ref() {
+                Expr::Cast(inner)
+                    if matches!(
+                        inner.field.data_type(),
+                        DataType::Timestamp(TimeUnit::Second, _)
+                    ) =>
+                {
+                    inner.expr.as_ref()
+                }
+                value => value,
+            };
+            Some((value, target, false))
+        }
+        Expr::TryCast(c) => Some((&c.expr, of(c.field.data_type())?, true)),
+        Expr::ScalarFunction(f) => {
+            let try_ = match f.func.name() {
+                "snowmock_to_ltz" => false,
+                "snowmock_try_to_ltz" => true,
+                _ => return None,
+            };
+            Some((f.args.first()?, Target::Ltz, try_))
+        }
+        _ => None,
+    }
+}
+
+/// The width that `expr` will have if it is a cast of a number to a timestamp,
+/// which [`from_numbers`] replaces only once the statement is planned.
+pub(crate) fn number_width(expr: &Expr, schema: &DFSchema) -> Result<Option<Width>> {
+    let cast = match expr {
+        Expr::ScalarFunction(f) if f.func.name() == timestamp_scale::NAME => f.args.first(),
+        expr => Some(expr),
+    };
+    let Some((value, target, _)) = cast.and_then(number_cast) else {
+        return Ok(None);
+    };
+    let ty = value.get_type(schema)?;
+    Ok(
+        (ty.is_integer() || matches!(ty, DataType::Decimal128(..))).then(|| {
+            let scale = places(&ty).min(9);
+            match target {
+                Target::Ltz => Width::Ltz(scale),
+                _ => Width::Ntz(scale),
+            }
+        }),
+    )
+}
+
+/// How many decimal places a number of type `ty` has.
+fn places(ty: &DataType) -> u8 {
+    match ty {
+        DataType::Decimal128(_, scale) => u8::try_from(*scale).unwrap_or(0),
+        _ => 0,
+    }
+}
+
+/// `plan` with each written cast of a number to a timestamp made as
+/// `TO_TIMESTAMP` makes it: in seconds, with the number's scale. A `FLOAT` has
+/// no such cast, and no number has a `TRY_CAST` (recorded on Snowflake 10.44 on
+/// 2026-12-25, #301). It comes first, as other rewrites add casts that count
+/// nanoseconds.
+pub(crate) fn from_numbers(plan: LogicalPlan) -> Result<LogicalPlan> {
+    rewrite(
+        plan,
+        false,
+        true,
+        |e| number_cast(e).is_some(),
+        |mut e, schema| {
+            // A declared scale changes nothing: `5.55::TIMESTAMP_NTZ(1)` has
+            // scale 2.
+            if let Expr::ScalarFunction(f) = &mut e
+                && f.func.name() == timestamp_scale::NAME
+                && f.args.first().is_some_and(is_epoch)
+            {
+                return Ok(Transformed::yes(f.args.swap_remove(0)));
+            }
+            let Some((value, target, try_)) = number_cast(&e) else {
+                return Ok(Transformed::no(e));
+            };
+            let ty = value.get_type(schema)?;
+            if !ty.is_numeric() {
+                return Ok(Transformed::no(e));
+            }
+            if ty.is_floating() && !try_ {
+                let message = format!(
+                    "SQL compilation error:\ninvalid type [CAST({value} AS {})] for parameter '{}'",
+                    target.type_name(9),
+                    target.function()
+                );
+                return Err(sf(SfError::new("001007", "22023", message)));
+            }
+            epoch(target, try_, value.clone(), None, schema).map(Transformed::yes)
+        },
+    )
+}
+
+/// `plan` with `change` made to its expressions, those of `VALUES` lists only
+/// `in_lists`, if `concerns` is true for one of them. With `types_change` the
+/// nodes above get the new types.
 fn rewrite(
     plan: LogicalPlan,
     types_change: bool,
+    in_lists: bool,
     concerns: impl Fn(&Expr) -> bool,
     change: impl Fn(Expr, &DFSchema) -> Result<Transformed<Expr>>,
 ) -> Result<LogicalPlan> {
@@ -325,7 +446,7 @@ fn rewrite(
         return Ok(plan);
     };
     let changed = outer_refs::transform_up(marked, |node| {
-        if matches!(node, LogicalPlan::Values(_)) {
+        if !in_lists && matches!(node, LogicalPlan::Values(_)) {
             return Ok(Transformed::no(node));
         }
         let schema = ltz::input_schema(&node)?;
@@ -549,10 +670,7 @@ fn epoch(
     schema: &DFSchema,
 ) -> Result<Expr> {
     let function = target.function();
-    let places = match value.get_type(schema)? {
-        DataType::Decimal128(_, s) => u8::try_from(s).unwrap_or(0),
-        _ => 0,
-    };
+    let places = places(&value.get_type(schema)?);
     let compile = |code: &str, message: String| {
         sf(SfError::new(
             code,
@@ -907,7 +1025,7 @@ struct Epoch {
 
 impl ScalarUDFImpl for Epoch {
     fn name(&self) -> &'static str {
-        "snowmock_epoch"
+        EPOCH
     }
 
     fn signature(&self) -> &Signature {
