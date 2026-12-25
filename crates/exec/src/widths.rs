@@ -97,6 +97,9 @@ impl Width {
         if let Some(width) = crate::format_funcs::waiting(expr) {
             return Ok(width);
         }
+        if let Some(width) = crate::format_funcs::number_width(expr, schema)? {
+            return Ok(width);
+        }
         if let Expr::Literal(value, None) = expr {
             if value.is_null() && value.data_type().is_null() {
                 return Ok(Self::Null);
