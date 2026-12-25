@@ -1347,7 +1347,7 @@ mod tests {
                 location: named(&["DB", "PUBLIC", "st"], ""),
                 select: Some(vec![
                     item(
-                        "\"$1\":\"id\"::NUMBER(38,0)",
+                        "\"$1\":\"id\"::NUMBER(38, 0)",
                         1,
                         Some("id"),
                         Some("NUMBER(38, 0)")

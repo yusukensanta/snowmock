@@ -523,6 +523,26 @@ fn uses_that_are_not_emulated_fail() {
     );
 }
 
+/// Recorded from Snowflake 2026-12-25.
+#[test]
+fn parse_json_reads_more_than_json() {
+    let (svc, t) = session();
+    assert_eq!(
+        row(
+            &svc,
+            &t,
+            "select to_json(parse_json('[1E400, nan, 01, , {a: 1,}]')), parse_json('undefined') is null, parse_json(',') is null, typeof(parse_json('NaN')), parse_json('1e999')::float = 'inf'::float"
+        ),
+        some(&[
+            "[Infinity,NaN,1,undefined,{\"a\":1}]",
+            "true",
+            "false",
+            "DOUBLE",
+            "true"
+        ])
+    );
+}
+
 /// The answers that docs/internals/semi-structured.md lists as not verified.
 #[test]
 fn choices_the_note_lists() {
@@ -542,21 +562,6 @@ fn choices_the_note_lists() {
             "-0.000000000000000e+00",
             "3.000000000000000e+00",
             "1.5"
-        ])
-    );
-    // Recorded from Snowflake 2026-12-25.
-    assert_eq!(
-        row(
-            &svc,
-            &t,
-            "select to_json(parse_json('[1E400, nan, 01, , {a: 1,}]')), parse_json('undefined') is null, parse_json(',') is null, typeof(parse_json('NaN')), parse_json('1e999')::float = 'inf'::float"
-        ),
-        some(&[
-            "[Infinity,NaN,1,undefined,{\"a\":1}]",
-            "true",
-            "false",
-            "DOUBLE",
-            "true"
         ])
     );
     let e = svc
