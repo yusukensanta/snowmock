@@ -2257,7 +2257,7 @@ impl SqlQuery {
     /// can mean instead of a sequence.
     #[must_use]
     pub fn relations(&self) -> Vec<crate::sequence::Relation> {
-        crate::sequence::relations(&self.query, &|name| self.is_cte(name))
+        crate::sequence::relations(&self.query)
     }
 
     /// The query with each `<name>.NEXTVAL` for which `resolve` gives a
