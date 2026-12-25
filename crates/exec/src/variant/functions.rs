@@ -148,7 +148,7 @@ fn duplicates(mode: Option<&ScalarValue>) -> Result<Duplicates> {
 
 /// A value of an engine type as the semi-structured value `TO_VARIANT` makes
 /// of it, row by row.
-fn values(array: &ArrayRef) -> SfResult<Vec<Option<Json>>> {
+pub(super) fn values(array: &ArrayRef) -> SfResult<Vec<Option<Json>>> {
     let n = array.len();
     let each = |f: &dyn Fn(usize) -> SfResult<Json>| -> SfResult<Vec<Option<Json>>> {
         (0..n)
@@ -268,9 +268,14 @@ pub(super) fn convert(kind: Kind, from: &ArrayRef) -> SfResult<ArrayRef> {
             (Kind::Object, Some(v)) if matches!(v, Json::Object(_)) => Some(v),
             (Kind::Object, Some(v)) => return Err(failed_cast(&v, "OBJECT")),
             (Kind::Array, Some(v)) if matches!(v, Json::Array(_)) => Some(v),
+            (Kind::Array, Some(v)) if v.depth() >= json::MAX_DEPTH => {
+                return Err(SfError::not_supported(
+                    "an array around a value that is nested 1,000 levels deep",
+                ));
+            }
             (Kind::Array, Some(v)) => Some(Json::Array(vec![v])),
         };
-        out.append_option(value.map(|v| v.compact()));
+        out.append_option(value.map(|v| v.stored()));
     }
     Ok(kind.column(out.finish()))
 }
@@ -435,7 +440,7 @@ fn parse_column(array: &ArrayRef, mode: Duplicates) -> SfResult<ArrayRef> {
         if text.is_null(i) || text.value(i).trim().is_empty() {
             out.append_null();
         } else {
-            out.append_value(json::parse(text.value(i), mode)?.compact());
+            out.append_value(json::parse(text.value(i), mode)?.stored());
         }
     }
     Ok(Kind::Variant.column(out.finish()))

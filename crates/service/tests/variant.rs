@@ -365,7 +365,7 @@ fn tables_hold_semi_structured_columns() {
         &t,
         "insert into s (id, v, o, a) values (6, null, null, null)",
     );
-    run(&svc, &t, "insert into s (id, a) select 7, 'x'");
+    run(&svc, &t, "insert into s (id, a) select 7, 'x'::array");
     run(
         &svc,
         &t,
@@ -428,12 +428,19 @@ fn tables_hold_semi_structured_columns() {
 
     assert_eq!(
         code(&svc, &t, "insert into s (o) select parse_json('[1]')"),
-        "100071"
-    );
-    assert_eq!(
-        code(&svc, &t, "insert into s (o) select 'x'"),
         "SNOWMOCK-0001"
     );
+    // A column takes less than a cast does: nothing is wrapped in an array.
+    for sql in [
+        "insert into s (o) select 'x'",
+        "insert into s (a) select 'x'",
+        "insert into s (a) values (1)",
+        "insert into s (a) select parse_json('{\"a\": 1}')",
+        "insert into s (o) values ('{}')",
+        "update s set a = 1",
+    ] {
+        assert_eq!(code(&svc, &t, sql), "SNOWMOCK-0001", "{sql}");
+    }
     assert_eq!(
         code(&svc, &t, "insert into s (v) select current_date"),
         "SNOWMOCK-0001"
@@ -496,6 +503,9 @@ fn uses_that_are_not_emulated_fail() {
         "select v.variant from u",
         "select v['variant'] from u",
         "select id from u where v in (select w from u)",
+        "with recursive r as (select v from u union select v from r) select to_json(v) from r",
+        "select named_struct('variant', '[1, 2]')",
+        "select to_json(named_struct('variant', 'x'))",
     ] {
         assert_eq!(code(&svc, &t, sql), "SNOWMOCK-0001", "{sql}");
     }
@@ -576,11 +586,32 @@ fn choices_the_note_lists() {
         "002014"
     );
     assert_eq!(code(&svc, &t, "select parse_json('[1,,2]')"), "100069");
+    assert_eq!(code(&svc, &t, "select parse_json('01')"), "100069");
+    // A double keeps all its digits, though it prints with 16.
+    assert_eq!(
+        row(
+            &svc,
+            &t,
+            "select (0.1::float + 0.2::float)::variant::float = 0.1::float + 0.2::float, parse_json('1.7976931348623157e308'), parse_json('1.7976931348623157e308')::float = 1.7976931348623157e308::float"
+        ),
+        some(&["true", "1.797693134862316e+308", "true"])
+    );
+    // 1,000 levels are the most, also for the array that TO_ARRAY adds.
+    let deep = |levels: usize| {
+        format!("parse_json(repeat('{{\"a\":', {levels}) || '1' || repeat('}}', {levels}))")
+    };
+    run(&svc, &t, &format!("select {}", deep(1000)));
+    assert_eq!(code(&svc, &t, &format!("select {}", deep(1001))), "100069");
+    assert_eq!(
+        code(&svc, &t, &format!("select to_array({})", deep(1000))),
+        "SNOWMOCK-0001"
+    );
+    run(&svc, &t, &format!("select to_array({})", deep(999)));
     // A DEFAULT is converted like an inserted value.
     run(
         &svc,
         &t,
-        "create table d (id int, v variant default 'x', a array default 1)",
+        "create table d (id int, v variant default 'x', a array default 1::array)",
     );
     run(&svc, &t, "insert into d (id) values (1)");
     assert_eq!(

@@ -1,16 +1,21 @@
 //! The value inside a `VARIANT`, and its text forms.
 //!
-//! A value is read from JSON text ([`parse`]) and written in two forms:
-//! [`Json::compact`], which is what the engine holds and stores and what
-//! `TO_JSON` returns, and [`Json::pretty`], which is what a driver receives.
-//! The compact form reads back to the same value ([`read`]), so it is the
-//! canonical one: object keys are sorted, there is no white space, and a
-//! number says by its form whether it is exact or a double.
+//! A value is read from JSON text ([`parse`]) and written in three forms:
+//!
+//! - [`Json::stored`], the canonical text that the engine holds and a
+//!   partition stores. It has no white space, sorted keys, and every digit of
+//!   a double, so [`read`] gives the same value back.
+//! - [`Json::compact`], what `TO_JSON` returns: the same, with a double as
+//!   Snowflake prints one.
+//! - [`Json::pretty`], what a driver receives: that on several lines.
 //!
 //! Numbers follow Snowflake's two kinds. A number written without an exponent
 //! that fits `NUMBER(38, s)` is exact, with trailing fractional zeros dropped.
-//! One with an exponent, or with more digits, is a double, written with 15
-//! fractional digits and an exponent (`1.912000000000000e+02`).
+//! One with an exponent, or with more digits, is a double. Snowflake prints a
+//! double with 15 fractional digits and an exponent (`1.912000000000000e+02`),
+//! which is one digit short of what tells two doubles apart; the stored text
+//! has the shortest form that does (`1.912e2`). Either way the exponent says
+//! that the number is a double.
 
 use std::fmt::Write as _;
 
@@ -69,7 +74,7 @@ fn bad(reason: impl std::fmt::Display, pos: usize) -> SfError {
 
 /// How deep arrays and objects can nest; deeper text fails instead of
 /// exhausting the stack.
-const MAX_DEPTH: usize = 1000;
+pub const MAX_DEPTH: usize = 1000;
 
 struct Parser<'a> {
     text: &'a str,
@@ -99,10 +104,15 @@ impl Parser<'_> {
         }
     }
 
-    fn value(&mut self, depth: usize) -> Result<Json, SfError> {
-        if depth > MAX_DEPTH {
+    /// Fails for an array or object inside `depth` others when that is too deep.
+    fn enter(&self, depth: usize) -> Result<(), SfError> {
+        if depth >= MAX_DEPTH {
             return Err(bad("nested too deep", self.pos));
         }
+        Ok(())
+    }
+
+    fn value(&mut self, depth: usize) -> Result<Json, SfError> {
         self.skip_space();
         match self.peek() {
             None => Err(bad("unexpected end of text", self.pos)),
@@ -132,7 +142,8 @@ impl Parser<'_> {
         if bytes.get(pos) == Some(&b'-') {
             pos += 1;
         }
-        if !digits(&mut pos) {
+        let whole = pos;
+        if !digits(&mut pos) || (bytes[whole] == b'0' && pos > whole + 1) {
             return Err(bad("bad number", start));
         }
         if bytes.get(pos) == Some(&b'.') {
@@ -225,6 +236,9 @@ impl Parser<'_> {
             let Some(stop) = rest.find(['"', '\\']) else {
                 return Err(bad("unterminated string", start));
             };
+            if let Some(control) = rest[..stop].bytes().position(|b| b < 0x20) {
+                return Err(bad("control character in a string", self.pos + control));
+            }
             out.push_str(&rest[..stop]);
             self.pos += stop + 1;
             if rest.as_bytes()[stop] == b'"' {
@@ -235,6 +249,7 @@ impl Parser<'_> {
     }
 
     fn array(&mut self, depth: usize) -> Result<Json, SfError> {
+        self.enter(depth)?;
         self.pos += 1;
         let mut items = Vec::new();
         self.skip_space();
@@ -257,6 +272,7 @@ impl Parser<'_> {
     }
 
     fn object(&mut self, depth: usize) -> Result<Json, SfError> {
+        self.enter(depth)?;
         self.pos += 1;
         let mut pairs: Vec<(String, Json)> = Vec::new();
         self.skip_space();
@@ -324,7 +340,7 @@ pub fn parse(text: &str, duplicates: Duplicates) -> Result<Json, SfError> {
     .document()
 }
 
-/// The value of text that [`Json::compact`] wrote.
+/// The value of text that [`Json::stored`] wrote.
 ///
 /// # Errors
 /// `SNOWMOCK-0500` for any other text: stored values are always canonical.
@@ -387,16 +403,25 @@ fn quoted(out: &mut String, text: &str) {
 }
 
 impl Number {
-    /// The number as text: plain digits for an exact one, exponent form for a
-    /// double.
+    /// The number as text: plain digits for an exact one, and for a double
+    /// the form Snowflake prints, which is rounded to 16 digits.
     #[must_use]
     pub fn text(self) -> String {
         let mut out = String::new();
-        match self {
-            Self::Fixed { unscaled, scale } => fixed(&mut out, unscaled, scale),
-            Self::Double(v) => double(&mut out, v),
-        }
+        self.write(&mut out, false);
         out
+    }
+
+    /// `stored` writes a double with all its digits, so that it reads back
+    /// as the same double.
+    fn write(self, out: &mut String, stored: bool) {
+        match self {
+            Self::Fixed { unscaled, scale } => fixed(out, unscaled, scale),
+            Self::Double(v) if stored => {
+                let _ = write!(out, "{v:e}");
+            }
+            Self::Double(v) => double(out, v),
+        }
     }
 
     /// An exact number without the trailing zeros of its fraction.
@@ -411,7 +436,7 @@ impl Number {
 }
 
 impl Json {
-    fn write(&self, out: &mut String, indent: Option<usize>) {
+    fn write(&self, out: &mut String, indent: Option<usize>, stored: bool) {
         let line = |out: &mut String, level: usize| {
             out.push('\n');
             out.extend(std::iter::repeat_n(' ', level * 2));
@@ -420,7 +445,7 @@ impl Json {
             Self::Null => out.push_str("null"),
             Self::Undefined => out.push_str("undefined"),
             Self::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-            Self::Number(n) => out.push_str(&n.text()),
+            Self::Number(n) => n.write(out, stored),
             Self::String(s) => quoted(out, s),
             Self::Array(items) => {
                 out.push('[');
@@ -431,7 +456,7 @@ impl Json {
                     if let Some(level) = indent {
                         line(out, level + 1);
                     }
-                    item.write(out, indent.map(|l| l + 1));
+                    item.write(out, indent.map(|l| l + 1), stored);
                 }
                 if let Some(level) = indent.filter(|_| !items.is_empty()) {
                     line(out, level);
@@ -452,7 +477,7 @@ impl Json {
                     if indent.is_some() {
                         out.push(' ');
                     }
-                    value.write(out, indent.map(|l| l + 1));
+                    value.write(out, indent.map(|l| l + 1), stored);
                 }
                 if let Some(level) = indent.filter(|_| !pairs.is_empty()) {
                     line(out, level);
@@ -462,13 +487,34 @@ impl Json {
         }
     }
 
-    /// The canonical text: no white space, keys sorted. What the engine holds
-    /// and what `TO_JSON` returns.
+    /// The canonical text, which the engine holds and stores: no white
+    /// space, keys sorted, every digit of a double. [`read`] gives the same
+    /// value back.
+    #[must_use]
+    pub fn stored(&self) -> String {
+        let mut out = String::new();
+        self.write(&mut out, None, true);
+        out
+    }
+
+    /// What `TO_JSON` returns: no white space, keys sorted, a double as
+    /// Snowflake prints it.
     #[must_use]
     pub fn compact(&self) -> String {
         let mut out = String::new();
-        self.write(&mut out, None);
+        self.write(&mut out, None, false);
         out
+    }
+
+    /// How many arrays and objects are inside each other at the deepest
+    /// place; 0 for a value that is neither.
+    #[must_use]
+    pub fn depth(&self) -> usize {
+        match self {
+            Self::Array(items) => 1 + items.iter().map(Self::depth).max().unwrap_or(0),
+            Self::Object(pairs) => 1 + pairs.iter().map(|(_, v)| v.depth()).max().unwrap_or(0),
+            _ => 0,
+        }
     }
 
     /// The text a driver receives: one element or attribute on each line,
@@ -476,7 +522,7 @@ impl Json {
     #[must_use]
     pub fn pretty(&self) -> String {
         let mut out = String::new();
-        self.write(&mut out, Some(0));
+        self.write(&mut out, Some(0), false);
         out
     }
 
@@ -538,7 +584,7 @@ mod tests {
             "1.234567890123457e+38"
         );
         assert!(parse("1e400", Duplicates::Reject).is_err());
-        for bad in ["01x", "1.", "-", "1e", ".5", "+1"] {
+        for bad in ["01x", "1.", "-", "1e", ".5", "+1", "01", "-00.5", "00"] {
             assert!(parse(bad, Duplicates::Reject).is_err(), "{bad}");
         }
     }
@@ -546,13 +592,21 @@ mod tests {
     #[test]
     fn canonical_text_reads_back() {
         for text in [
-            r#"{"a":[1,undefined,null,1.500000000000000e+00,"x"],"b":{"c":false}}"#,
+            r#"{"a":[1,undefined,null,1.5e0,"x"],"b":{"c":false}}"#,
             "1.5",
             "\"\\u0001\"",
+            "1.7976931348623157e308",
+            "3.0000000000000004e-1",
+            "-0e0",
+            "5e-324",
         ] {
-            assert_eq!(read(text).unwrap().compact(), text);
+            assert_eq!(read(text).unwrap().stored(), text);
         }
         assert!(read("{").is_err());
+        // What is printed is rounded; what is stored is not.
+        let value = parse("1.7976931348623157e308", Duplicates::Reject).unwrap();
+        assert_eq!(value.compact(), "1.797693134862316e+308");
+        assert_eq!(read(&value.stored()).unwrap(), value);
     }
 
     #[test]
@@ -579,6 +633,7 @@ mod tests {
             "\"abc",
             "undefined",
             "\"\\x\"",
+            "\"a\tb\"",
         ] {
             let e = parse(bad, Duplicates::Reject).unwrap_err();
             assert_eq!(
@@ -609,5 +664,10 @@ mod tests {
     fn deep_nesting_fails_without_overflowing() {
         let deep = "[".repeat(100_000);
         assert!(parse(&deep, Duplicates::Reject).is_err());
+        let nested = |levels: usize| format!("{}1{}", "[".repeat(levels), "]".repeat(levels));
+        let most = parse(&nested(MAX_DEPTH), Duplicates::Reject).unwrap();
+        assert_eq!(most.depth(), MAX_DEPTH);
+        assert_eq!(read(&most.stored()).unwrap(), most);
+        assert!(parse(&nested(MAX_DEPTH + 1), Duplicates::Reject).is_err());
     }
 }

@@ -242,6 +242,15 @@ fn check_expr(expr: &Expr, schema: &DFSchema) -> Result<()> {
                     "a CASE, IFF or DECODE",
                 )?;
             }
+            // A struct from elsewhere that only looks like one.
+            Expr::ScalarFunction(_) | Expr::Literal(ScalarValue::Struct(_), _)
+                if kind(e, schema)?.is_some() =>
+            {
+                return Err(refused(format!(
+                    "{} as a VARIANT, OBJECT or ARRAY value",
+                    described(e)
+                )));
+            }
             other => no_operand(other, schema)?,
         }
         Ok(TreeNodeRecursion::Continue)
@@ -290,6 +299,9 @@ fn check_node(node: &LogicalPlan, schema: &DFSchema) -> Result<()> {
             return Err(over("GROUP BY"));
         }
         LogicalPlan::Distinct(_) if has_semi(schema) => return Err(over("DISTINCT")),
+        LogicalPlan::RecursiveQuery(query) if query.is_distinct && has_semi(schema) => {
+            return Err(over("a recursive UNION"));
+        }
         LogicalPlan::Unnest(_) if has_semi(schema) => return Err(over("UNNEST")),
         LogicalPlan::Join(join) => {
             for (left, right) in &join.on {

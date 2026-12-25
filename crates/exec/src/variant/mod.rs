@@ -2,7 +2,7 @@
 //!
 //! The engine has no such types, so a semi-structured value is a struct with
 //! one string field that holds the value's canonical JSON text
-//! ([`json::Json::compact`]). The field's name says which of the three types
+//! ([`json::Json::stored`]). The field's name says which of the three types
 //! it is (`variant`, `object`, `array`), so the engine's type checks tell them
 //! apart from each other and from a string, and a function that doesn't know
 //! them fails instead of reading the text. SQL NULL is a NULL struct; JSON
@@ -141,6 +141,34 @@ fn failed_cast(value: &Json, target: &str) -> SfError {
 /// `from` as a column of `kind`, the way an `INSERT` or `UPDATE` writes a
 /// value to a column declared with that type: what `TO_VARIANT`, `TO_OBJECT`
 /// or `TO_ARRAY` gives.
+///
+/// A column takes less than the cast of the same name does. An `OBJECT` or
+/// `ARRAY` column takes a value of its own type or a `VARIANT` that holds one.
+/// `TO_ARRAY` would wrap anything else in an array and `TO_OBJECT` would fail;
+/// what an `INSERT` does with it is not known, so it is refused.
 pub(crate) fn store(kind: Kind, from: &ArrayRef) -> SfResult<ArrayRef> {
+    let refused = || {
+        SfError::not_supported(format!(
+            "writing a value that is not an {0} to an {0} column without a cast",
+            kind.sf_type()
+        ))
+    };
+    if kind != Kind::Variant && from.logical_null_count() != from.len() {
+        match Kind::of(from.data_type()) {
+            None => return Err(refused()),
+            Some(Kind::Variant) => {
+                let fits = functions::values(from)?.iter().all(|v| match v {
+                    None | Some(Json::Null) => true,
+                    Some(Json::Array(_)) => kind == Kind::Array,
+                    Some(Json::Object(_)) => kind == Kind::Object,
+                    Some(_) => false,
+                });
+                if !fits {
+                    return Err(refused());
+                }
+            }
+            Some(_) => {}
+        }
+    }
     functions::convert(kind, from)
 }

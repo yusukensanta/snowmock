@@ -117,7 +117,7 @@ def test_qmark_binds_reach_parse_json(connect):
         ("""select parse_json('{"a": 1, "a": 2}')""", 100069),
         ("""select parse_json('"abc"')::int""", 100038),
         ("select parse_json('[1]')::int", 100071),
-        ("insert into events (o) select parse_json('[1]')", 100071),
+        ("select parse_json('[1]')::object", 100071),
         ("insert into events (v) values (parse_json('1'))", 2014),
     ],
 )
@@ -136,6 +136,8 @@ def test_errors(cur, sql, errno):
         "select v:a from events",
         "select a[0] from events",
         "select to_variant(current_date)",
+        "insert into events (o) select parse_json('[1]')",
+        "insert into events (a) values ('x')",
     ],
 )
 def test_what_is_not_emulated_fails(cur, sql):
