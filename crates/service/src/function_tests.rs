@@ -746,8 +746,8 @@ fn conditions_that_can_fail_keep_their_order() {
     );
 }
 
-/// `ACOS` and `ASIN` come before conversions to numbers wherever they are written, as what
-/// can't fail does. The other functions keep the order written (all recorded).
+/// `ACOS` and `ASIN` come before conversions to numbers wherever they are written. The other
+/// functions keep the order written, and so do these beside them and in an `OR` (all recorded).
 #[test]
 fn acos_and_asin_go_before_conversions() {
     let session = session();
@@ -790,6 +790,30 @@ fn acos_and_asin_go_before_conversions() {
     assert_eq!(column(&session, &first).unwrap(), "0.0");
     let second = format!("select x from {two} where asin(y) > 0.1 and acos(x) > 1.5");
     assert_eq!(column(&session, &second).unwrap_err().code, "100044");
+
+    let t4 = "(select column1 id, column2::float x, column3::float y, column4 n, column5 s \
+        from values (1, 5, 0.5, 0, 'abc'), (2, 0.5, 2, 1, '3'))";
+    for (filter, want) in [
+        ("s::int > 1 and 1 / n > 0.6", "100038"),
+        ("ln(y) > 0 and acos(x) > 0.1", "2"),
+        ("acos(x) > 0.1 and ln(y) > 0", "100044"),
+        ("sqrt(y) > 1 and acos(x) > 0.1", "2"),
+        ("n = 1 and 1 / n > 0.6 and acos(x) > 0.1", "2"),
+        ("1 / n > 0.6 and acos(x) > 0.1", "100051"),
+        ("ln(y) < 0 or acos(x) > 0.1", "1, 2"),
+        ("s::int > 1 or acos(x / 5) > 0.1", "100038"),
+        ("y > 1 or acos(x) > 0.1", "100044"),
+        ("y < 1 or acos(x) > 0.1", "1, 2"),
+        ("acos(x) > 0.1 or s = 'abc'", "1, 2"),
+        // Three aren't recorded: with a logarithm between them the order written stays.
+        ("s::int > 1 and ln(y) > 0 and acos(x) > 0.1", "100038"),
+        ("ln(y) > 0 and s::int > 1 and acos(x) > 0.1", "2"),
+        ("s::int > 1 and acos(x / 5) > 1 and ln(y) > 0", "2"),
+    ] {
+        let sql = format!("select id from {t4} where {filter}");
+        let got = column(&session, &sql).unwrap_or_else(|e| e.code);
+        assert_eq!(got, want, "{filter}");
+    }
 }
 
 /// Both readings of a CTE have the same numbers, as on Snowflake (recorded).

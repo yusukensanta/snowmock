@@ -1327,12 +1327,14 @@ pub(crate) enum Class {
     /// It fails only at the end of a type's range: sums, products, rounding,
     /// division by a constant and parts of dates.
     Edge,
-    /// `ACOS` and `ASIN`. They can fail, but Snowflake evaluates them before
-    /// conversions to numbers wherever they are written (recorded 2026-12-25, #384).
+    /// `ACOS` and `ASIN`: as `Domain`, but after an `AND` Snowflake evaluates them
+    /// before the conversions to numbers that they follow ([`angles_first`]).
     Angle,
-    /// It can fail, on a row that all other conditions of the filter keep:
-    /// conversions to numbers and booleans, and division.
+    /// It can fail, on a row that all conditions of the filter that can't fail keep:
+    /// conversions to numbers and booleans.
     Number,
+    /// So can this: divisions, and functions such as `LN`.
+    Domain,
     /// It can fail, on a row that the conditions written before it keep:
     /// conversions to dates and times, and what isn't known here.
     Date,
@@ -1383,7 +1385,7 @@ pub(crate) fn own_class(expr: &Arc<dyn PhysicalExpr>, schema: &Schema) -> (Class
                 // By zero too: that gives infinity or NaN.
                 Ok(ty) if ty.is_floating() => Class::Plain,
                 _ if matches!(binary.op(), Divide | Modulo) && !nonzero(binary.right()) => {
-                    Class::Number
+                    Class::Domain
                 }
                 _ => Class::Edge,
             },
@@ -1469,9 +1471,9 @@ fn call_class(call: &ScalarFunctionExpr, schema: &Schema) -> Class {
         "sqrt" | "power" if call.args().first().is_some_and(not_negative) => Class::Plain,
         "power" if literal(1).is_some_and(is_whole) => Class::Plain,
         "split_part" if call.args().get(2).is_some_and(nonzero) => Class::Text,
-        "snowmock_divide" | "snowmock_modulo" | "split_part" => Class::Number,
+        "snowmock_divide" | "snowmock_modulo" | "split_part" => Class::Domain,
         "acos" | "asin" => Class::Angle,
-        _ if domains::is_one(name) => Class::Number,
+        _ if domains::is_one(name) => Class::Domain,
         _ if domains::is_tried(name) => Class::Plain,
         // With digits to spare the result fits.
         "snowmock_add" | "snowmock_subtract" | "snowmock_multiply"
@@ -1874,14 +1876,31 @@ fn guards_first<T>(conditions: Vec<(T, (Class, bool))>) -> Vec<(T, Class)> {
         });
     }
     numbers_last(&mut conditions);
+    angles_first(&mut conditions);
     conditions
 }
 
-/// Moves each condition of class `Number` after those behind it of a lower class, and
-/// `Angle` after those that can't fail.
+/// Moves each condition that can fail, other than `Date`, after those behind it that can't.
 fn numbers_last<T>(conditions: &mut [(T, Class)]) {
     for part in conditions.split_mut(|(_, class)| *class == Class::Date) {
-        part.sort_by_key(|(_, class)| *class);
+        part.sort_by_key(|(_, class)| (*class).min(Class::Angle));
+    }
+}
+
+/// Moves each `Angle` before the conversions to numbers right before it. Of the conditions of
+/// a filter Snowflake evaluates `ACOS(x) > 0` before `s::INT > 1` in either order, but after
+/// an `LN(x) > 0` or a division that is written first, and the sides of an `OR` as written
+/// (recorded 2026-12-25, #384). One with an `LN` between it and the conversion stays: that
+/// isn't recorded, and the `LN` may guard it and be guarded by the conversion.
+fn angles_first<T>(conditions: &mut [(T, Class)]) {
+    for at in 1..conditions.len() {
+        if conditions[at].1 != Class::Angle {
+            continue;
+        }
+        let before = conditions[..at].iter().rev();
+        let passed = before.take_while(|(_, class)| *class == Class::Number);
+        let to = at - passed.count();
+        conditions[to..=at].rotate_right(1);
     }
 }
 
@@ -2500,7 +2519,7 @@ mod tests {
     #[allow(clippy::too_many_lines)] // a list of expressions
     #[tokio::test]
     async fn rewritten_expressions_have_the_class_they_were_written_with() {
-        use Class::{Angle, Date, Edge, Number, Plain, Text};
+        use Class::{Angle, Date, Domain, Edge, Number, Plain, Text};
         let t = "(select column1 k, column2 s, column3 q, column4 r, column5 p, column6 f, \
             column7 d, column8 z, column9 b, column10 l from (values \
             ('d', '2024-05-17', 2::number(38,0), 1::number(38,0), 1.5::number(10,2), 2.5::float, \
@@ -2569,9 +2588,9 @@ mod tests {
             ("f / 2 > 1", Plain),
             ("f / 0 > 1", Plain),
             ("q / 2 > 1", Edge),
-            ("q / r > 1", Number),
+            ("q / r > 1", Domain),
             ("q % 2 = 1", Edge),
-            ("q % r = 1", Number),
+            ("q % r = 1", Domain),
             ("q / f > 1", Plain),
             ("f / q > 1", Plain),
             ("p % f > 1", Plain),
@@ -2583,26 +2602,26 @@ mod tests {
             ("round(p, 1) > 1", Edge),
             ("abs(q) > 1", Plain),
             ("sign(q) > 0", Plain),
-            ("sqrt(q) > 1", Number),
+            ("sqrt(q) > 1", Domain),
             ("sqrt(abs(q)) > 1", Plain),
-            ("ln(q) > 1", Number),
-            ("log(2, q) > 1", Number),
+            ("ln(q) > 1", Domain),
+            ("log(2, q) > 1", Domain),
             ("acos(q) > 1", Angle),
             ("asin(q) > 1", Angle),
             ("acos(s) > 1", Number),
-            ("atanh(q) > 1", Number),
-            ("factorial(q) > 1", Number),
+            ("atanh(q) > 1", Domain),
+            ("factorial(q) > 1", Domain),
             ("exp(q) > 1", Plain),
             ("power(q, 2) > 1", Plain),
             ("power(q, -1) > 1", Plain),
-            ("power(q, 0.5) > 1", Number),
-            ("power(q, r) > 1", Number),
+            ("power(q, 0.5) > 1", Domain),
+            ("power(q, r) > 1", Domain),
             ("power(2, r) > 1", Plain),
-            ("power(-2, r) > 1", Number),
+            ("power(-2, r) > 1", Domain),
             // Conditionals.
-            ("iff(q = 0, 0, 10 / q) > 1", Number),
+            ("iff(q = 0, 0, 10 / q) > 1", Domain),
             ("iff(q = 0, 0, 1) = 1", Plain),
-            ("case when q > 0 then 10 / q end > 1", Number),
+            ("case when q > 0 then 10 / q end > 1", Domain),
             ("decode(k, 'd', 1, 0) = 1", Plain),
             ("coalesce(k, 'x') = 'd'", Plain),
             ("nvl(q, 0) = 1", Plain),
@@ -2615,7 +2634,7 @@ mod tests {
             ("substr(s, 1, 4) = '2024'", Text),
             ("left(s, 4) = '2024'", Text),
             ("split_part(s, '-', 1) = '2024'", Text),
-            ("split_part(s, '-', r) = '2024'", Number),
+            ("split_part(s, '-', r) = '2024'", Domain),
             ("regexp_count(k, 'd') > 0", Text),
             ("regexp_count(k, 'd', 1) > 0", Text),
             ("regexp_count(k, 'd', r) > 0", Date),
