@@ -139,7 +139,7 @@ def test_show_describe_and_drop_view(cur):
     assert err.value.errno == 2003
 
 
-def test_create_table_as_select_has_the_querys_columns_and_rows(cur):
+def test_create_table_as_select_has_the_columns_and_rows_of_its_query(cur):
     query = """select customer, count(*) as n, sum(amount) as total, 'x' as tag
                  from orders where id <= 3 group by customer"""
     cur.execute(f"create table summary as {query}")
