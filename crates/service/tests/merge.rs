@@ -302,6 +302,18 @@ fn sequences_and_identity_columns_number_the_rows() {
          when matched and s.nextval = 1 then update set v = 7",
     ]);
     assert_eq!(s.rows("select v from alone where k = 4"), ["7"]);
+    s.run(
+        "merge into alone t using named s on t.k = s.k \
+         when matched and s.k in (select n.k from named n where n.nextval = 1) then update set v = 8",
+    );
+    assert_eq!(s.rows("select v from alone where k = 4"), ["8"]);
+    // With a sequence of the alias's name, the sequence is what is read.
+    s.run("create sequence s");
+    let e = s.error(
+        "merge into alone t using named s on t.k = s.k \
+         when matched and s.nextval = 1 then update set v = 9",
+    );
+    assert_eq!(e.code, "SNOWMOCK-0001");
 
     // In a value of each clause, and in an UPDATE ... FROM.
     s.all(&[
