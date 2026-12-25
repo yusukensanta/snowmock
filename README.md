@@ -115,14 +115,14 @@ Warehouses, account roles and users are tested with apply, plan and destroy. Oth
 | `INSERT` and `SELECT`: joins, CTEs, window functions, `QUALIFY` | Works, with gaps |
 | Number types, casts and arithmetic | Compared with a real Snowflake account; [known differences](docs/compatibility.md) are listed |
 | Warehouses, roles and users | Stored, but nothing runs on a warehouse, permissions are not checked, and `GRANT` fails |
-| `PUT`, `GET`, `LIST`, `REMOVE` and `COPY INTO <table>` with the Python connector | Works for CSV files in internal stages; see the [stages note](docs/internals/stages.md) |
+| `PUT`, `GET`, `LIST`, `REMOVE` and `COPY INTO <table>` with the Python connector | Works for CSV and Parquet files in internal stages, and for `write_pandas` into an existing table; see the [stages note](docs/internals/stages.md) |
 | `INFORMATION_SCHEMA.TABLES`, `COLUMNS`, `SCHEMATA` and `VIEWS` | Can be queried in every database; other views are not yet there; see the [information schema note](docs/internals/information-schema.md) |
 | Views, streams, tasks, functions, procedures and policies | `CREATE` succeeds, but they have no effect and can't be queried or run |
 | `UPDATE`, `DELETE` and `TRUNCATE TABLE` over one table | Works, with gaps: no `UPDATE … FROM`, no `DELETE … USING` |
 | `MERGE`, `CREATE TABLE … AS SELECT` | Not yet |
 | Transactions, Time Travel, cloning | Not yet |
 | `VARIANT`, `OBJECT`, `ARRAY`, `FLATTEN` | Not yet |
-| `COPY INTO <location>`, loading JSON or Parquet | Not yet |
+| `COPY INTO <location>`, loading JSON | Not yet |
 | Many functions, including `DATEADD`, `DATEDIFF` and `LISTAGG` | Not yet |
 
 Most unsupported statements and functions fail with an error. Some SQL is accepted but behaves differently from Snowflake:
