@@ -641,6 +641,10 @@ fn insert_statement(insert: sqlparser::ast::Insert, sql: &str) -> SfResult<Compi
     if !insert.into || insert.has_table_keyword {
         return Err(dml_errors::Tokens::of(sql).insert_target());
     }
+    // Snowflake has it in a MERGE only (recorded 2026-12-25).
+    if insert.by_name {
+        return Err(dml_errors::Tokens::of(sql).insert_by_name());
+    }
     let Some(source) = insert.source else {
         return Err(SfError::not_supported("INSERT without VALUES or SELECT"));
     };
@@ -1626,6 +1630,26 @@ mod tests {
         ] {
             // Recorded: `INTO`, and no `TABLE`.
             assert_eq!(compile(sql).unwrap_err().code, "001003", "{sql}");
+        }
+        for (sql, position) in [
+            ("insert into t by name select 1 as a", 14),
+            ("insert overwrite into t by name select 1 as a", 24),
+            ("insert into t (a, b) by name select 1 as a, 2 as b", 21),
+            ("insert into t by name values (1)", 14),
+            ("insert into \"by\" by name select 1 as a", 17),
+        ] {
+            let error = compile(sql).unwrap_err();
+            assert_eq!(
+                (error.code.as_str(), error.sqlstate.as_str()),
+                ("001003", "42000")
+            );
+            assert_eq!(
+                error.message,
+                format!(
+                    "SQL compilation error:\nsyntax error line 1 at position {position} unexpected 'by'."
+                ),
+                "{sql}"
+            );
         }
     }
 
