@@ -1,6 +1,6 @@
 //! CREATE, DROP and ALTER for databases, schemas and tables.
 
-use snowmock_catalog::{ColumnDef, CreateMode, Identity, TableKind};
+use snowmock_catalog::{ColumnDef, CreateMode, Identity, TableKind, sequence};
 use snowmock_core::{SfError, SfResult, SfType, Value};
 use sqlparser::ast::{
     AlterTableOperation, ColumnOption, CommentDef, CreateTable, Expr, IdentityPropertyFormatKind,
@@ -101,11 +101,17 @@ fn check_added_default(col: &ColumnDef, expr: &Expr) -> SfResult<()> {
 }
 
 fn column(def: &sqlparser::ast::ColumnDef) -> SfResult<ColumnDef> {
-    let mut col = ColumnDef::new(canon(&def.name), sf_type(&def.data_type.to_string())?);
+    let declared = def.data_type.to_string();
+    let mut col = ColumnDef::new(canon(&def.name), sf_type(&declared)?);
+    // The parser prints `NUMBER(10, 2)`, Snowflake `NUMBER(10,2)`.
+    col.declared = Some(declared.to_uppercase().replace(", ", ","));
     for opt in &def.options {
         match &opt.option {
             ColumnOption::Null => col.nullable = true,
             ColumnOption::NotNull => col.nullable = false,
+            ColumnOption::Default(_) if col.default.is_some() || col.identity.is_some() => {
+                return Err(two_defaults(&col));
+            }
             ColumnOption::Default(expr) => col.default = Some(sql_text(expr.clone())),
             ColumnOption::PrimaryKey(_) => {
                 col.primary_key = true;
@@ -114,8 +120,8 @@ fn column(def: &sqlparser::ast::ColumnDef) -> SfResult<ColumnDef> {
             ColumnOption::Unique(_) => col.unique = true,
             ColumnOption::Comment(c) => col.comment = Some(c.clone()),
             ColumnOption::Identity(kind) => {
-                if col.identity.is_some() {
-                    return Err(identity_error("is given twice", &col));
+                if col.default.is_some() || col.identity.is_some() {
+                    return Err(two_defaults(&col));
                 }
                 col.identity = Some(identity(kind)?);
             }
@@ -124,53 +130,59 @@ fn column(def: &sqlparser::ast::ColumnDef) -> SfResult<ColumnDef> {
             }
         }
     }
-    if col.identity.is_some() {
-        // Snowflake allows it for numeric types only, and not next to a DEFAULT.
-        if col.default.is_some() {
-            return Err(identity_error("can't have a DEFAULT too", &col));
-        }
-        if !matches!(col.ty, SfType::Number { .. } | SfType::Float) {
-            return Err(identity_error("needs a numeric type", &col));
-        }
+    if col.identity.is_some() && !matches!(col.ty, SfType::Number { .. } | SfType::Float) {
+        return Err(SfError::new(
+            "002261",
+            "0A000",
+            format!(
+                "SQL compilation error: Autoincrement/Identity is not supported on non-numeric column '{} {}'.",
+                col.name, col.ty
+            ),
+        ));
     }
     Ok(col)
 }
 
-/// A column that Snowflake doesn't accept as `AUTOINCREMENT` / `IDENTITY`.
-/// Snowflake's own codes for these are not recorded.
-fn identity_error(what: &str, col: &ColumnDef) -> SfError {
-    SfError::not_supported(format!(
-        "An AUTOINCREMENT or IDENTITY column that {what} (column '{}'; Snowflake refuses it too)",
-        col.name
-    ))
+/// `002092`: a column has one default, and `AUTOINCREMENT` counts as one
+/// (recorded 2026-12-25).
+fn two_defaults(col: &ColumnDef) -> SfError {
+    SfError::new(
+        "002092",
+        "42601",
+        format!(
+            "SQL compilation error: \nMultiple DEFAULT or AUTOINCREMENT expressions declared for column {}.",
+            col.name
+        ),
+    )
 }
 
-/// A whole number written as a literal, with a minus sign or without.
-fn identity_number(expr: &Expr, what: &str) -> SfResult<i64> {
-    let text = match expr {
-        Expr::Value(v) => match &v.value {
-            sqlparser::ast::Value::Number(n, _) => Some(n.clone()),
-            _ => None,
-        },
+/// The start or the increment (`key`) of an identity column: a whole number
+/// written as a literal, with a minus sign or without.
+fn identity_number(expr: &Expr, key: &str) -> SfResult<i64> {
+    let (sign, digits) = match expr {
         Expr::UnaryOp {
             op: UnaryOperator::Minus,
             expr,
-        } => match expr.as_ref() {
-            Expr::Value(v) => match &v.value {
-                sqlparser::ast::Value::Number(n, _) => Some(format!("-{n}")),
-                _ => None,
-            },
-            _ => None,
-        },
-        _ => None,
+        } => ("-", expr.as_ref()),
+        other => ("", other),
     };
-    text.and_then(|t| t.parse::<i64>().ok()).ok_or_else(|| {
-        SfError::new(
-            "001008",
-            "22023",
-            format!("SQL compilation error:\ninvalid value [{expr}] for parameter '{what}'"),
-        )
-    })
+    let text = match digits {
+        Expr::Value(v) => match &v.value {
+            sqlparser::ast::Value::Number(n, _) if n.bytes().all(|b| b.is_ascii_digit()) => {
+                format!("{sign}{n}")
+            }
+            _ => String::new(),
+        },
+        _ => String::new(),
+    };
+    if text.is_empty() {
+        return Err(SfError::new(
+            "001003",
+            "42000",
+            format!("SQL compilation error:\nsyntax error unexpected '{expr}'."),
+        ));
+    }
+    sequence::parse_integer(key, &text)
 }
 
 /// `AUTOINCREMENT` and `IDENTITY` are the same thing: `(start, step)`,
@@ -183,17 +195,13 @@ fn identity(kind: &IdentityPropertyKind) -> SfResult<Identity> {
             IdentityPropertyFormatKind::FunctionCall(p)
             | IdentityPropertyFormatKind::StartAndIncrement(p),
         ) => (
-            identity_number(&p.seed, "START")?,
-            identity_number(&p.increment, "INCREMENT")?,
+            identity_number(&p.seed, sequence::START)?,
+            identity_number(&p.increment, sequence::INCREMENT)?,
         ),
         None => (1, 1),
     };
     if increment == 0 {
-        return Err(SfError::new(
-            "001008",
-            "22023",
-            "SQL compilation error:\ninvalid value [0] for parameter 'INCREMENT'",
-        ));
+        return Err(sequence::zero_increment());
     }
     Ok(Identity {
         start,
@@ -297,14 +305,12 @@ fn check_rename_alone(changes: &[TableChange]) -> SfResult<()> {
 /// The column of `ALTER TABLE ... ADD COLUMN`, checked.
 fn added_column(def: &sqlparser::ast::ColumnDef) -> SfResult<ColumnDef> {
     let column = column(def)?;
-    if column.identity.is_some() {
-        // The rows a table has would need values too.
-        return Err(SfError::not_supported(
-            "ALTER TABLE ... ADD COLUMN with AUTOINCREMENT or IDENTITY",
-        ));
-    }
     for opt in &def.options {
-        if let ColumnOption::Default(expr) = &opt.option {
+        // One that reads a sequence is checked with the table at hand: it is
+        // allowed while the table is empty.
+        if let ColumnOption::Default(expr) = &opt.option
+            && crate::sequence::candidates(expr).is_empty()
+        {
             check_added_default(&column, expr)?;
         }
     }

@@ -1,0 +1,20 @@
+# Golden output columns of SHOW VIEWS.
+# Recorded from a real Snowflake account on 2026-12-25 (SQL API, DESCRIBE RESULT).
+command: SHOW VIEWS
+source: docs/internals/information-schema.md
+docs: https://docs.snowflake.com/en/sql-reference/sql/show-views
+verified: true
+note: ""
+columns:
+  - { name: created_on, type: "TIMESTAMP_LTZ(3)", nullable: true }
+  - { name: name, type: "VARCHAR(16777216)", nullable: true }
+  - { name: reserved, type: "VARCHAR(16777216)", nullable: true }
+  - { name: database_name, type: "VARCHAR(16777216)", nullable: true }
+  - { name: schema_name, type: "VARCHAR(16777216)", nullable: true }
+  - { name: owner, type: "VARCHAR(16777216)", nullable: true }
+  - { name: comment, type: "VARCHAR(16777216)", nullable: true }
+  - { name: text, type: "VARCHAR(16777216)", nullable: true }
+  - { name: is_secure, type: "VARCHAR(16777216)", nullable: true }
+  - { name: is_materialized, type: "VARCHAR(16777216)", nullable: true }
+  - { name: owner_role_type, type: "VARCHAR(16777216)", nullable: true }
+  - { name: change_tracking, type: "VARCHAR(16777216)", nullable: true }
