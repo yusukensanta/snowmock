@@ -733,7 +733,7 @@ impl Service {
                 (out.0, out.1, None)
             }
             Compiled::SetVariablesFromQuery { names, query } => {
-                let session = &mut *s;
+                let (session, now) = (&mut *s, self.clock.now());
                 let exec = catalog_exec::CatalogExec {
                     store: self.catalog.as_ref(),
                     engine: &self.engine,
@@ -741,7 +741,7 @@ impl Service {
                     context: &mut session.context,
                     session_parameters: &session.parameters,
                     variables: &session.variables,
-                    now: self.clock.now(),
+                    now,
                     large: &self.large,
                     turn: Cell::new(turn),
                     held: RefCell::default(),
@@ -749,7 +749,6 @@ impl Service {
                 let evaluated = exec.set_values(query, names.len(), mode).map_err(with_id)?;
                 drop(exec);
                 if let Some(values) = evaluated {
-                    let now = self.clock.now();
                     for (name, (value, ty)) in names.into_iter().zip(values) {
                         variables::set(&mut session.variables, name, value, ty, now);
                     }
