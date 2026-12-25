@@ -876,6 +876,25 @@ impl MetadataStore for SqliteStore {
         tx.commit().map_err(|e| sql_err(&e))
     }
 
+    fn clear_loads(&self, table: (&str, &str, &str)) -> SfResult<()> {
+        let (db, sc, name) = table;
+        let mut conn = self.conn()?;
+        let tx = conn.transaction().map_err(|e| sql_err(&e))?;
+        if !exists(
+            &tx,
+            "SELECT 1 FROM tables WHERE database = ?1 AND schema = ?2 AND name = ?3",
+            &[&db, &sc, &name],
+        )? {
+            return Err(does_not_exist("Table", &format!("{db}.{sc}.{name}")));
+        }
+        tx.execute(
+            "DELETE FROM loads WHERE database = ?1 AND schema = ?2 AND tbl = ?3",
+            params![db, sc, name],
+        )
+        .map_err(|e| sql_err(&e))?;
+        tx.commit().map_err(|e| sql_err(&e))
+    }
+
     fn loads(&self, table: (&str, &str, &str)) -> SfResult<Vec<LoadedFile>> {
         let (db, sc, name) = table;
         let conn = self.conn()?;

@@ -416,6 +416,22 @@ mod conformance {
             "002003"
         );
 
+        // Clearing empties one table's history and no other's.
+        store
+            .create_table(table("LDB", "S", "OTHER"), CreateMode::Fail)
+            .unwrap();
+        store
+            .record_loads(("LDB", "S", "OTHER"), vec![loaded("s/a.csv", "m1")])
+            .unwrap();
+        store.clear_loads(("LDB", "S", "OTHER")).unwrap();
+        store.clear_loads(("LDB", "S", "OTHER")).unwrap();
+        assert_eq!(store.loads(("LDB", "S", "OTHER")).unwrap(), Vec::new());
+        assert_eq!(store.loads(key).unwrap().len(), 3);
+        assert_eq!(
+            store.clear_loads(("LDB", "S", "NOPE")).unwrap_err().code,
+            "002003"
+        );
+
         // Rename carries the history; replace and drop remove it.
         let mut renamed = store.table("LDB", "S", "T").unwrap().unwrap();
         renamed.name = "T2".into();

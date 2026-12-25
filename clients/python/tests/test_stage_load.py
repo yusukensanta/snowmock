@@ -195,3 +195,21 @@ def test_errors(cur, tmp_path):
     with pytest.raises(ProgrammingError) as failed:
         cur.execute("COPY INTO t FROM @s FILE_FORMAT = (TYPE = JSON)")
     assert "SNOWMOCK-0001" in str(failed.value) or failed.value.errno == 13
+
+
+def test_truncate_lets_the_same_file_load_again(cur, tmp_path):
+    src = tmp_path / "a.csv"
+    src.write_text("1,a,2020-01-01\n")
+    put(cur, src)
+    cur.execute("COPY INTO t FROM @s")
+
+    # Deleting the rows doesn't forget the load.
+    cur.execute("DELETE FROM t")
+    cur.execute("COPY INTO t FROM @s")
+    assert cur.fetchall() == [("Copy executed with 0 files processed.",)]
+
+    cur.execute("TRUNCATE TABLE t")
+    cur.execute("COPY INTO t FROM @s")
+    assert cur.fetchall()[0][:4] == ("s/a.csv.gz", "LOADED", 1, 1)
+    cur.execute("select count(*) from t")
+    assert cur.fetchone() == (1,)

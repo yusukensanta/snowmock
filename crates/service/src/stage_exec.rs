@@ -1187,6 +1187,33 @@ mod tests {
     }
 
     #[test]
+    fn truncate_empties_the_load_history_and_delete_does_not() {
+        let f = Fixture::new();
+        f.put("PUT file:///a.csv @s", "a.csv", "1,one\n2,two\n");
+        f.run("COPY INTO t FROM @s");
+        // A DELETE of every row leaves the history: the file stays loaded.
+        f.run("DELETE FROM t");
+        assert_eq!(
+            f.texts("COPY INTO t FROM @s"),
+            [["Copy executed with 0 files processed."]]
+        );
+        assert_eq!(f.texts("select count(*) from t"), [["0"]]);
+        // After a TRUNCATE the same file loads again.
+        f.run("COPY INTO t FROM @s FORCE = TRUE");
+        f.run("TRUNCATE TABLE t");
+        assert_eq!(
+            f.texts("COPY INTO t FROM @s")[0][..4],
+            ["s/a.csv", "LOADED", "2", "2"]
+        );
+        assert_eq!(f.texts("select count(*) from t"), [["2"]]);
+        // And only once.
+        assert_eq!(
+            f.texts("COPY INTO t FROM @s"),
+            [["Copy executed with 0 files processed."]]
+        );
+    }
+
+    #[test]
     fn copy_selects_files_by_path_files_and_pattern() {
         let f = Fixture::new();
         f.put("PUT file:///a.csv @s/in", "a.csv", "1,a\n");

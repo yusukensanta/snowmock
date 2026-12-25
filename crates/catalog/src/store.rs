@@ -98,4 +98,8 @@ pub trait MetadataStore: Send + Sync + std::fmt::Debug {
     /// A table's load history in the order it was recorded (empty for a table
     /// that nothing was loaded into or one that does not exist).
     fn loads(&self, table: (&str, &str, &str)) -> SfResult<Vec<LoadedFile>>;
+    /// Empties a table's load history, as `TRUNCATE TABLE` does, so that the
+    /// same files can be loaded again. Errors with 002003 if the table does
+    /// not exist.
+    fn clear_loads(&self, table: (&str, &str, &str)) -> SfResult<()>;
 }

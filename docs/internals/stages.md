@@ -33,7 +33,7 @@ The path of a file, from the driver to a table:
 7. **`LIST`** reads that metadata. A named stage's files are shown as `<stage name in lower case>/<path>`, the others as their path.
 8. **`COPY INTO <table>`**:
    - selects the files: those whose path starts with the location's path, or the `FILES`, or those whose path after the location's path matches the whole `PATTERN`;
-   - drops the ones the table's load history has with the same MD5, unless `FORCE = TRUE`. The history is in the catalog (`MetadataStore::loads`), and like the table's partitions it goes with a dropped or replaced table and follows a renamed one;
+   - drops the ones the table's load history has with the same MD5, unless `FORCE = TRUE`. The history is in the catalog (`MetadataStore::loads`), and like the table's partitions it goes with a dropped or replaced table and follows a renamed one. `TRUNCATE TABLE` empties it;
    - reads every remaining file in **`snowmock-exec`** (`load.rs`): gzip if the file starts with gzip's magic bytes, then CSV by the file format's options;
    - inserts all records with one bulk `INSERT` of text values, the same one a driver sends with array binds. So a field is converted by the cast an inserted string gets ([casts](casts.md)), a column that isn't named gets its default, and nothing is written if any record fails;
    - records the files in the load history, removes them with `PURGE = TRUE`, and returns one row for each file.
@@ -48,7 +48,7 @@ File format options that are read: `TYPE = CSV`, `COMPRESSION` (`AUTO`, `GZIP`, 
 - **Only CSV, and only `ON_ERROR = ABORT_STATEMENT`.** Any other file type, `ON_ERROR` value, copy option (`VALIDATION_MODE`, `MATCH_BY_COLUMN_NAME`, `SIZE_LIMIT`, …) or file format option that is not listed above, or not at its default, fails with `SNOWMOCK-0001` instead of being ignored.
 - **What the documentation leaves open is refused,** not guessed: a backslash in an unenclosed field while `ESCAPE_UNENCLOSED_FIELD` is the backslash, an enclosed field that is one of the `NULL_IF` strings, and a backslash escape in a string constant of these statements that isn't one of Snowflake's (`PATTERN = '.*\.csv'`; write `'.*[.]csv'`).
 - **Conversion errors are the `INSERT`'s.** They have Snowflake's code for the cast (`100038`, …) and don't name the file, line and column, as a `COPY` on Snowflake does.
-- **The load history never expires, and `TRUNCATE TABLE` doesn't clear it.** Snowflake keeps it for 64 days and clears it when the table is truncated, so there the same files load again after a `TRUNCATE`; in snowmock they are skipped until `FORCE = TRUE` (#408).
+- **The load history never expires.** Snowflake keeps it for 64 days (#408). `TRUNCATE TABLE` empties it, as on Snowflake, so the same files load again afterwards; a `DELETE` of every row doesn't.
 - **Files are found by the stage's name.** After `ALTER STAGE … RENAME TO` or `ALTER TABLE … RENAME TO` the stage is empty, and the old files stay in storage. Files of a dropped stage are never deleted (#408).
 - **A stage's `COPY_OPTIONS` are not applied.** A `COPY` from a stage that has them is refused. A named file format keeps its values without quotes, so a one-character option whose value is the string `'NONE'` reads as none.
 - **Nothing is serialised.** Two uploads of one file at once can both succeed, and two `COPY` statements at once can both load the same file.
@@ -83,7 +83,7 @@ Protocol (record the raw response, for example with the connector's debug log):
 
 - [ ] Columns, types and values of `COPY INTO t FROM @s`. snowmock: `file` = `s/a.csv.gz`, `status` = `LOADED`, `rows_parsed`, `rows_loaded`, `error_limit` = 1, `errors_seen` = 0 and four NULLs.
 - [ ] The same statement again. snowmock: one column `status`, `Copy executed with 0 files processed.`
-- [ ] Load history: after `PUT … OVERWRITE = TRUE` of the same content, and of other content under the same name (snowmock: skipped, loaded); after `CREATE OR REPLACE TABLE t` (snowmock: loaded again); with `FORCE = TRUE`.
+- [ ] Load history: after `PUT … OVERWRITE = TRUE` of the same content, and of other content under the same name (snowmock: skipped, loaded); after `CREATE OR REPLACE TABLE t` and after `TRUNCATE TABLE t` (snowmock: loaded again); after `DELETE FROM t` (snowmock: skipped); with `FORCE = TRUE`.
 - [ ] A record with too few fields. snowmock: `100080` (`22000`), `Number of columns in file (1) does not match that of the corresponding table (2), use file format option error_on_column_count_mismatch=false to ignore this error`, then `File 's/a.csv.gz', line 2, character 1`. The real message has more lines.
 - [ ] A field that doesn't convert (`x,one` into `id`). snowmock: the `INSERT`'s `100038`, without file, line and column.
 - [ ] With `FIELD_OPTIONALLY_ENCLOSED_BY = '"'`: `"a"b` (snowmock: `100065`, a guess), an enclosure that never ends (`100066`, a guess), `""` (snowmock: an empty string, not NULL), and `"NULL"` with `NULL_IF = ('NULL')` (snowmock refuses).

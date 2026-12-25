@@ -437,6 +437,18 @@ impl MetadataStore for MemoryStore {
         Ok(())
     }
 
+    fn clear_loads(&self, table: (&str, &str, &str)) -> SfResult<()> {
+        let (db, sc, name) = table;
+        let mut dbs = self.lock()?;
+        let schema = dbs
+            .get_mut(db)
+            .and_then(|d| d.schemas.get_mut(sc))
+            .filter(|s| s.tables.contains_key(name))
+            .ok_or_else(|| does_not_exist("Table", &format!("{db}.{sc}.{name}")))?;
+        schema.loads.remove(name);
+        Ok(())
+    }
+
     fn loads(&self, table: (&str, &str, &str)) -> SfResult<Vec<LoadedFile>> {
         let (db, sc, name) = table;
         Ok(self
