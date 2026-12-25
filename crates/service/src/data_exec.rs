@@ -195,7 +195,7 @@ impl CatalogExec<'_> {
         action: &str,
         target: Option<&TableInput>,
     ) -> SfResult<(String, Vec<TableInput>)> {
-        let sequenced = self.with_sequences(query);
+        let sequenced = self.with_sequences(query, target);
         let query = sequenced.as_ref().unwrap_or(query);
         let mut names: Vec<(ObjName, [String; 3])> = Vec::new();
         let mut inputs: Vec<TableInput> = Vec::new();
@@ -525,7 +525,7 @@ impl CatalogExec<'_> {
         let bound = self.bound_rows(&source)?;
         drop(source);
         // Here, and not only in `prepare`: a VALUES list is written out again below.
-        let bound = self.with_sequences(&bound).unwrap_or(bound);
+        let bound = self.with_sequences(&bound, None).unwrap_or(bound);
         // Only a source that reads a table can have to be read again.
         let again = (overwrite && !bound.tables().is_empty()).then(|| bound.clone());
         let mut next = Some(bound);

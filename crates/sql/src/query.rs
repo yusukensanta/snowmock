@@ -2045,6 +2045,8 @@ pub struct SqlQuery {
     query: Box<Query>,
     /// Names defined by `WITH` anywhere in the query: not tables.
     ctes: BTreeSet<String>,
+    /// Tables' names in the statement and what the query calls them instead.
+    short: Vec<(ObjName, String)>,
 }
 
 impl SqlQuery {
@@ -2064,7 +2066,30 @@ impl SqlQuery {
         Self {
             query: Box::new(query),
             ctes: ctes.0,
+            short: Vec::new(),
         }
+    }
+
+    /// Notes that the query has the alias on the right for the table on the
+    /// left. The statement doesn't, so `<table>.NEXTVAL` can still be in it.
+    pub(crate) fn with_short_names(mut self, names: &[(ObjectName, Ident)]) -> Self {
+        self.short = names
+            .iter()
+            .map(|(name, alias)| {
+                (
+                    crate::sequence::table_name(name),
+                    crate::names::canon(alias),
+                )
+            })
+            .collect();
+        self
+    }
+
+    /// The tables that the query calls by another name than its statement:
+    /// that of the statement, and the query's.
+    #[must_use]
+    pub fn short_names(&self) -> &[(ObjName, String)] {
+        &self.short
     }
 
     pub(crate) fn query(&self) -> &Query {
@@ -2262,14 +2287,20 @@ impl SqlQuery {
     }
 
     /// The query with each `<name>.NEXTVAL` for which `resolve` gives a
-    /// sequence replaced by a call of the engine's function for it.
+    /// sequence replaced by a call of the engine's function for it. Any other
+    /// is a column; `short` gives the query's name of its table, if that is
+    /// one of [`Self::short_names`].
     #[must_use]
     pub fn with_sequences(
         &self,
         resolve: &dyn Fn(&ObjName) -> Option<crate::sequence::SequenceName>,
+        short: &dyn Fn(&ObjName) -> Option<String>,
     ) -> Self {
         let mut out = self.clone();
         crate::sequence::replace(&mut *out.query, resolve);
+        if !self.short.is_empty() {
+            crate::sequence::shorten(&mut *out.query, short);
+        }
         out
     }
 

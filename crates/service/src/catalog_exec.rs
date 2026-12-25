@@ -168,10 +168,18 @@ impl CatalogExec<'_> {
         }
     }
 
+    /// The schema, or `INFORMATION_SCHEMA`, must exist.
     pub(crate) fn require_schema(&self, db: &str, schema: &str) -> SfResult<()> {
+        if self.is_information_schema(db, schema)? {
+            return Ok(());
+        }
+        self.require_stored_schema(db, schema)
+    }
+
+    /// The schema must exist, and not be `INFORMATION_SCHEMA`.
+    pub(crate) fn require_stored_schema(&self, db: &str, schema: &str) -> SfResult<()> {
         match self.store.schema(db, schema)? {
             Some(_) => Ok(()),
-            None if self.is_information_schema(db, schema)? => Ok(()),
             None => Err(does_not_exist("Schema", &format!("{db}.{schema}"))),
         }
     }

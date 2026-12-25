@@ -93,6 +93,18 @@ pub(crate) fn replace<T: VisitMut>(
     });
 }
 
+/// Writes each `<name>.NEXTVAL` in `node` for which `short` gives another name
+/// with that one.
+pub(crate) fn shorten<T: VisitMut>(node: &mut T, short: &dyn Fn(&ObjName) -> Option<String>) {
+    let _ = sqlparser::ast::visit_expressions_mut(node, |e| {
+        if let Some(short) = sequence_of(e).and_then(|name| short(&name)) {
+            let column = Ident::with_quote('"', NEXTVAL);
+            *e = Expr::CompoundIdentifier(vec![Ident::with_quote('"', short), column]);
+        }
+        ControlFlow::<()>::Continue(())
+    });
+}
+
 /// The engine's SQL for a call of [`NEXTVAL_FUNCTION`] with `names`: a
 /// sequence's three, or a table's three and a column's for the sequence of an
 /// `AUTOINCREMENT` / `IDENTITY` column. The names are written as literals
@@ -156,7 +168,7 @@ fn canonical(id: &Ident) -> String {
     id.value
 }
 
-fn table_name(name: &ObjectName) -> ObjName {
+pub(crate) fn table_name(name: &ObjectName) -> ObjName {
     ObjName(
         name.0
             .iter()

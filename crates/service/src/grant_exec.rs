@@ -501,7 +501,7 @@ impl CatalogExec<'_> {
             }
             Within::Schema(name) => {
                 let (database, schema) = self.resolve_schema(name, action)?;
-                self.require_schema(&database, &schema)?;
+                self.require_stored_schema(&database, &schema)?;
                 Ok((database, Some(schema)))
             }
         }
@@ -619,7 +619,7 @@ impl CatalogExec<'_> {
             }
             GrantType::Schema => {
                 let (database, schema) = self.resolve_schema(name, &action)?;
-                self.require_schema(&database, &schema)?;
+                self.require_stored_schema(&database, &schema)?;
                 Ok(Resolved::object(grant::schema_key(&database, &schema)))
             }
             GrantType::Table => self.table_or_view("Table", name, &action),
@@ -781,7 +781,7 @@ impl CatalogExec<'_> {
         for kind in kinds {
             for o in self.store.objects(kind, None, None)? {
                 // A function's name in this column has its arguments and its
-                // return type, which snowmock does not keep.
+                // return type, which is not put there yet (#432).
                 if o.owner == role && o.key.signature.is_empty() {
                     owned.push((o.key, o.created_on));
                 }
@@ -1821,6 +1821,16 @@ mod tests {
                 "grant usage on database nodb to role r",
                 "002003",
                 "SQL compilation error:\nDatabase 'NODB' does not exist or not authorized.",
+            ),
+            (
+                "grant usage on schema db.information_schema to role r",
+                "002003",
+                "SQL compilation error:\nSchema 'DB.INFORMATION_SCHEMA' does not exist or not authorized.",
+            ),
+            (
+                "grant select on future tables in schema db.information_schema to role r",
+                "002003",
+                "SQL compilation error:\nSchema 'DB.INFORMATION_SCHEMA' does not exist or not authorized.",
             ),
             (
                 "grant usage on schema db.nos to role r",
