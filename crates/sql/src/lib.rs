@@ -56,7 +56,9 @@ pub use query::{
     BindLiteral, CAST_BINARY_LENGTH, CAST_VARCHAR_LENGTH, ColumnsOf, SqlQuery, VariableRef,
     column_name, engine_expr,
 };
-pub use sequence::{NEXTVAL_FUNCTION, SequenceName, engine_expr_with_sequences, expr_sequences};
+pub use sequence::{
+    NEXTVAL_FUNCTION, SequenceName, engine_expr_with_sequences, expr_sequences, nextval_call,
+};
 pub use session::{SessionChange, SessionValue};
 pub use types::sf_type as type_of;
 pub use unnamed::{is_hidden_alias, without_hidden};

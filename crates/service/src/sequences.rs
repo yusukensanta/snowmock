@@ -15,8 +15,8 @@ use snowmock_core::stack::on_stack;
 use snowmock_core::{SfError, SfResult};
 use snowmock_exec::Sequences;
 use snowmock_sql::{
-    NEXTVAL_FUNCTION, ObjName, SequenceName, SqlQuery, engine_expr, engine_expr_with_sequences,
-    expr_sequences, stack_size,
+    ObjName, SequenceName, SqlQuery, engine_expr, engine_expr_with_sequences, expr_sequences,
+    nextval_call, stack_size,
 };
 
 use crate::catalog_exec::CatalogExec;
@@ -69,14 +69,7 @@ impl Sequences for CatalogSequences {
 /// The engine's SQL for the next value of the `AUTOINCREMENT` / `IDENTITY`
 /// column `column` of `table`: what a row gets that doesn't name the column.
 pub(crate) fn identity_expr(table: &Table, column: &str) -> String {
-    let literal = |text: &str| format!("'{}'", text.replace('\'', "''"));
-    format!(
-        "{NEXTVAL_FUNCTION}({}, {}, {}, {})",
-        literal(&table.database),
-        literal(&table.schema),
-        literal(&table.name),
-        literal(column)
-    )
+    nextval_call(&[&table.database, &table.schema, &table.name, column])
 }
 
 impl CatalogExec<'_> {
@@ -583,6 +576,18 @@ mod identity_tests {
         assert_eq!(
             column(&svc, &token, "select f::int from s order by 1"),
             [-1, 0, 1]
+        );
+
+        // Any name reaches the engine as it is.
+        run(
+            &svc,
+            &token,
+            r#"create table "a\b's" ("i\d" int autoincrement, v int)"#,
+        );
+        run(&svc, &token, r#"insert into "a\b's" (v) values (1), (2)"#);
+        assert_eq!(
+            column(&svc, &token, r#"select "i\d" from "a\b's" order by 1"#),
+            [1, 2]
         );
 
         // The sequence follows the table through ALTER, and starts again when

@@ -39,13 +39,15 @@ pub const ORDER: &str = "ORDER";
 /// parser upper-cases every key.
 pub const NEXT: &str = "snowmock.next";
 
-/// Serialises [`next_values`]: reading a sequence and writing it back are two
-/// calls of the store.
+/// Serialises [`next_values`] and [`next_identity_values`]: reading a sequence
+/// (or a table with an identity column) and writing it back are two calls of
+/// the store.
 static HANDING_OUT: Mutex<()> = Mutex::new(());
 
 /// Keeps every sequence from handing out values until the guard is dropped.
-/// For a change that reads a sequence and writes it back (`ALTER SEQUENCE`):
-/// values taken in between would be handed out again.
+/// For a change that reads a sequence or a table and writes it back (`ALTER
+/// SEQUENCE`, `ALTER TABLE`): values taken in between would be handed out
+/// again.
 pub fn hold() -> MutexGuard<'static, ()> {
     HANDING_OUT.lock().unwrap_or_else(PoisonError::into_inner)
 }
