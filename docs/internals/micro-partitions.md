@@ -62,7 +62,7 @@ Partitions are never edited, so these statements are copy-on-write: each writes 
 - Outside a transaction `COMMIT` and `ROLLBACK` succeed and do nothing. Inside one, a `ROLLBACK` brings back what an `UPDATE`, a `DELETE` or an `INSERT OVERWRITE` changed, but not what a `TRUNCATE` removed.
 - An expression in a `VALUES` list that fails or that isn't simple is `002014` on Snowflake (`values (1 / 0)`, `values (repeat('x', 300))`). snowmock computes it, and reports what fails in it.
 - Unsupported so far, reported as `SNOWMOCK-0001`:
-  - `VARIANT`/`OBJECT`/`ARRAY`/`TIMESTAMP_TZ` columns with data;
+  - `TIMESTAMP_TZ` columns with data;
   - multi-table INSERT;
   - views;
   - `* RENAME …` over anything but one plain table, which the engine doesn't implement (#145);

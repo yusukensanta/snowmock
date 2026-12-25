@@ -1178,3 +1178,35 @@ fn all_by_name_takes_binds_and_can_be_described() {
     assert_eq!(cells(&out), ["0|1"]);
     assert_eq!(s.rows("select * from t"), ["1|z"]);
 }
+
+#[test]
+fn semi_structured_columns_are_kept_and_changed() {
+    let s = session();
+    s.all(&[
+        "create table t (id int, v variant, a array)",
+        "insert into t select 1, parse_json('{\"k\":1}'), parse_json('[1]')::array",
+        "insert into t select 2, parse_json('2'), null",
+    ]);
+    // Rows that a statement doesn't change keep their values.
+    assert_eq!(s.rows("update t set id = 3 where id = 2"), ["1|0"]);
+    assert_eq!(
+        s.rows("select id, to_json(v), to_json(a) from t order by id"),
+        ["1|{\"k\":1}|[1]", "3|2|NULL"]
+    );
+    assert_eq!(
+        s.merge(
+            "merge into t using (select 1 id, parse_json('[7]') j union all select 9, parse_json('8')) s \
+             on t.id = s.id when matched then update set v = s.j \
+             when not matched then insert (id, v) values (s.id, s.j)"
+        ),
+        counts(&["inserted", "updated"], "1|1")
+    );
+    assert_eq!(
+        s.rows("update t set v = null, a = default where id = 3"),
+        ["1|0"]
+    );
+    assert_eq!(
+        s.rows("select id, to_json(v), to_json(a) from t order by id"),
+        ["1|[7]|[1]", "3|NULL|NULL", "9|8|NULL"]
+    );
+}
