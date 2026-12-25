@@ -1236,7 +1236,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`IFF`](https://docs.snowflake.com/en/sql-reference/functions/iff) | Emulated |
 | [`IFNULL`](https://docs.snowflake.com/en/sql-reference/functions/ifnull) | Emulated |
 | [`ILIKE ANY`](https://docs.snowflake.com/en/sql-reference/functions/ilike_any) | Not supported |
-| [`INFER_SCHEMA`](https://docs.snowflake.com/en/sql-reference/functions/infer_schema) | Not supported |
+| [`INFER_SCHEMA`](https://docs.snowflake.com/en/sql-reference/functions/infer_schema) | Emulated |
 | [`INITCAP`](https://docs.snowflake.com/en/sql-reference/functions/initcap) | Partly works |
 | [`INSERT`](https://docs.snowflake.com/en/sql-reference/functions/insert) | Not supported |
 | [`INTEGRATION`](https://docs.snowflake.com/en/sql-reference/functions/integration) | Not supported |

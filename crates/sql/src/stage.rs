@@ -14,7 +14,11 @@
 //! GET <location> file://<path> [ <KEY> = <value> ... ]
 //! { LIST | LS } <location> [ PATTERN = '<regex>' ]
 //! { REMOVE | RM } <location> [ PATTERN = '<regex>' ]
-//! COPY INTO <table> [ ( <column>, ... ) ] FROM <location> [ <KEY> = <value> ... ]
+//! SELECT * FROM TABLE(INFER_SCHEMA(LOCATION => '<location>', FILE_FORMAT => '<name>'))
+//! COPY INTO <table> [ ( <column>, ... ) ]
+//!   FROM { <location> | ( SELECT <item>, ... FROM <location> [ <alias> ] ) }
+//!   [ <KEY> = <value> ... ]
+//! <item> ::= [ <alias>. ] $<n> [ :<element> ] [ ::<type> ] [ [ AS ] <name> ]
 //! ```
 
 use snowmock_core::{Ident, SfError, SfResult};
@@ -54,6 +58,22 @@ pub enum OptionValue {
     List(Vec<String>),
     /// `( KEY = value ... )`.
     Options(Vec<(String, OptionValue)>),
+    /// `?`: the bind at this position, counted from 1 over the statement.
+    Bind(usize),
+}
+
+/// One item of the `SELECT` of a `COPY` with a transformation: a field of the
+/// staged file's records.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CopyItem {
+    /// `$<n>`: the n-th field of a record, counted from 1. A file whose
+    /// records are objects (Parquet, JSON) has one field, the object.
+    pub field: usize,
+    /// `:<element>`: the element of that name in the field, as written
+    /// (quoted or not, a path element keeps its case).
+    pub element: Option<String>,
+    /// `::<type>`: the type the value is cast to, as written.
+    pub cast: Option<String>,
 }
 
 /// `KEY = value` options in the order written, keys upper-case.
@@ -101,6 +121,16 @@ pub struct Remove {
     pub options: Options,
 }
 
+/// `SELECT * FROM TABLE(INFER_SCHEMA(LOCATION => ..., FILE_FORMAT => ...))`:
+/// the columns of staged files. Only this form of the statement is known.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InferSchema {
+    /// `LOCATION`: a string that holds a stage location, or a bind.
+    pub location: OptionValue,
+    /// `FILE_FORMAT`: a string that holds a file format's name, or a bind.
+    pub format: OptionValue,
+}
+
 /// `COPY INTO <table> [(columns)] FROM <location> [options]`
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CopyInto {
@@ -110,6 +140,9 @@ pub struct CopyInto {
     pub columns: Vec<String>,
     /// Which files.
     pub location: StageLocation,
+    /// With a transformation: what each target column is loaded from, in the
+    /// order of the columns.
+    pub select: Option<Vec<CopyItem>>,
     /// `FILES`, `PATTERN`, `FILE_FORMAT` and the copy options.
     pub options: Options,
 }
@@ -130,6 +163,8 @@ enum Tok {
     RParen,
     Comma,
     Period,
+    /// `?`: a bind, with its position.
+    Placeholder(usize),
     /// Any other character.
     Other(char),
 }
@@ -148,6 +183,8 @@ struct Scanner<'a> {
     /// For text the catalog kept: its string constants were unescaped when
     /// the statement was stored, so they are read as they are.
     stored: bool,
+    /// How many `?` placeholders were read so far.
+    binds: usize,
 }
 
 impl<'a> Scanner<'a> {
@@ -322,6 +359,10 @@ impl<'a> Scanner<'a> {
                     ')' => Tok::RParen,
                     ',' => Tok::Comma,
                     '.' => Tok::Period,
+                    '?' => {
+                        self.binds += 1;
+                        Tok::Placeholder(self.binds)
+                    }
                     other => Tok::Other(other),
                 }
             }
@@ -329,9 +370,9 @@ impl<'a> Scanner<'a> {
     }
 
     fn peek(&mut self) -> SfResult<Option<Tok>> {
-        let at = self.pos;
+        let at = (self.pos, self.binds);
         let tok = self.next();
-        self.pos = at;
+        (self.pos, self.binds) = at;
         tok
     }
 
@@ -400,6 +441,7 @@ impl<'a> Scanner<'a> {
                     text: &text,
                     pos: 0,
                     stored: false,
+                    binds: 0,
                 };
                 // Inside quotes the path runs to the end, spaces included.
                 inner.location_text(|_| true)
@@ -444,6 +486,7 @@ impl<'a> Scanner<'a> {
         Ok(match self.next()? {
             Some(Tok::Str(s)) => OptionValue::Text(s),
             Some(Tok::Number(n)) => OptionValue::Word(n),
+            Some(Tok::Placeholder(position)) => OptionValue::Bind(position),
             Some(Tok::Word { text, quoted }) => {
                 // A word may be a qualified name (`FORMAT_NAME = db.schema.fmt`).
                 let written = |text: String, quoted: bool| {
@@ -461,10 +504,10 @@ impl<'a> Scanner<'a> {
             }
             Some(Tok::LParen) => {
                 // `( KEY = value ... )` or `( 'a', 'b' )`.
-                let at = self.pos;
+                let at = (self.pos, self.binds);
                 let keyed = matches!(self.next()?, Some(Tok::Word { quoted: false, .. }))
                     && self.next()? == Some(Tok::Eq);
-                self.pos = at;
+                (self.pos, self.binds) = at;
                 if keyed {
                     let options = self.options()?;
                     self.expect(&Tok::RParen, "')'")?;
@@ -531,6 +574,7 @@ pub fn format_options(text: &str) -> SfResult<Options> {
         text,
         pos: 0,
         stored: true,
+        binds: 0,
     };
     s.expect(&Tok::LParen, "'('")?;
     let options = s.options()?;
@@ -549,6 +593,7 @@ pub fn list_items(text: &str) -> SfResult<Vec<String>> {
         text,
         pos: 0,
         stored: true,
+        binds: 0,
     };
     match s.value()? {
         OptionValue::List(items) => {
@@ -557,6 +602,21 @@ pub fn list_items(text: &str) -> SfResult<Vec<String>> {
         }
         _ => Err(syntax("expected a list in parentheses")),
     }
+}
+
+/// A stage location that is kept as text: the `LOCATION` of `INFER_SCHEMA`.
+///
+/// # Errors
+/// `001003` when the text is not a location; `SNOWMOCK-0001` when it is not
+/// an internal stage's.
+pub fn location(text: &str) -> SfResult<StageLocation> {
+    let mut s = Scanner {
+        text,
+        pos: 0,
+        stored: false,
+        binds: 0,
+    };
+    s.location_text(|_| true)
 }
 
 /// An object name that is kept as text: the `FORMAT_NAME` of a file format.
@@ -568,6 +628,7 @@ pub fn object_name(text: &str) -> SfResult<ObjName> {
         text,
         pos: 0,
         stored: true,
+        binds: 0,
     };
     let name = s.name(3)?;
     s.end()?;
@@ -636,6 +697,142 @@ fn list(s: &mut Scanner<'_>) -> SfResult<Compiled> {
     Ok(Compiled::List(List { location, options }))
 }
 
+/// What a transformation can't be: anything but fields of the file.
+fn transformation(detail: &str) -> SfError {
+    SfError::not_supported(format!(
+        "COPY with a transformation other than fields of the file ($1, $1:name, with a cast): {detail}"
+    ))
+}
+
+/// The words that some type names go on with after their first.
+const TYPE_WORDS: [&str; 7] = [
+    "WITH",
+    "WITHOUT",
+    "LOCAL",
+    "TIME",
+    "ZONE",
+    "PRECISION",
+    "VARYING",
+];
+
+/// The element name after the `:` of an item: quoted or bare, with its case.
+fn element(s: &mut Scanner<'_>) -> SfResult<String> {
+    let name = if s.peek_char() == Some('"') {
+        s.quoted_ident()?
+    } else {
+        s.take_while(|c| c.is_alphanumeric() || c == '_' || c == '$')
+            .to_string()
+    };
+    if name.is_empty() {
+        return Err(syntax("expected an element name after ':'"));
+    }
+    if matches!(s.peek_char(), Some('.' | '[' | ':')) && !s.rest().starts_with("::") {
+        return Err(transformation("a path of more than one element"));
+    }
+    Ok(name)
+}
+
+/// The type after the `::` of an item, as written: a word, a parenthesised
+/// size (`NUMBER(10, 2)`), and the words that some type names go on with.
+fn cast_type(s: &mut Scanner<'_>) -> SfResult<String> {
+    let start = s.pos;
+    if !matches!(s.next()?, Some(Tok::Word { quoted: false, .. })) {
+        return Err(syntax("expected a type after '::'"));
+    }
+    loop {
+        let at = s.pos;
+        match s.next()? {
+            Some(Tok::LParen) => loop {
+                match s.next()? {
+                    Some(Tok::RParen) => break,
+                    Some(Tok::Number(_) | Tok::Comma) => {}
+                    _ => return Err(syntax("expected a size in the type of a cast")),
+                }
+            },
+            Some(Tok::Word {
+                text,
+                quoted: false,
+            }) if TYPE_WORDS.contains(&text.to_ascii_uppercase().as_str()) => {}
+            _ => {
+                s.pos = at;
+                return Ok(s.text[start..s.pos].trim().to_string());
+            }
+        }
+    }
+}
+
+/// One item of a transformation, at the cursor.
+fn copy_item(s: &mut Scanner<'_>) -> SfResult<CopyItem> {
+    s.skip();
+    // `t.$1`: the alias of the location says nothing more.
+    let at = s.pos;
+    if matches!(s.next(), Ok(Some(Tok::Word { .. }))) && s.peek_char() == Some('.') {
+        s.bump();
+    } else {
+        s.pos = at;
+    }
+    if s.bump() != Some('$') {
+        return Err(transformation("an item that doesn't start with $<n>"));
+    }
+    let field: usize = s
+        .take_while(|c| c.is_ascii_digit())
+        .parse()
+        .ok()
+        .filter(|n| *n > 0)
+        .ok_or_else(|| syntax("expected a field number after '$'"))?;
+    let mut item = CopyItem {
+        field,
+        element: None,
+        cast: None,
+    };
+    if s.peek_char() == Some(':') && !s.rest().starts_with("::") {
+        s.bump();
+        item.element = Some(element(s)?);
+    }
+    if s.rest().starts_with("::") {
+        s.pos += 2;
+        item.cast = Some(cast_type(s)?);
+    }
+    // `[AS] name`: the columns are matched by position, so the name says nothing.
+    let named = s.eat_word("AS");
+    let at = s.pos;
+    match s.next()? {
+        Some(Tok::Word { text, quoted }) if quoted || !text.eq_ignore_ascii_case("FROM") => {}
+        _ if named => return Err(syntax("expected a name after AS")),
+        _ => s.pos = at,
+    }
+    Ok(item)
+}
+
+/// `SELECT <item>, ... FROM <location> [<alias>] )`, after the opening parenthesis.
+fn copy_select(s: &mut Scanner<'_>) -> SfResult<(Vec<CopyItem>, StageLocation)> {
+    if !s.eat_word("SELECT") {
+        return Err(syntax("expected SELECT after '(' in COPY INTO ... FROM"));
+    }
+    let mut items = Vec::new();
+    loop {
+        items.push(copy_item(s)?);
+        match s.next()? {
+            Some(Tok::Comma) => {}
+            Some(Tok::Word {
+                text,
+                quoted: false,
+            }) if text.eq_ignore_ascii_case("FROM") => break,
+            _ => return Err(transformation("an expression in the SELECT list")),
+        }
+    }
+    let location = s.location()?;
+    match s.next()? {
+        Some(Tok::RParen) => {}
+        // An alias for the location.
+        Some(Tok::Word { .. }) if s.peek()? == Some(Tok::RParen) => {
+            s.next()?;
+        }
+        _ => return Err(transformation("a clause after the location")),
+    }
+    Ok((items, location))
+}
+
 fn copy_into(s: &mut Scanner<'_>) -> SfResult<Compiled> {
     s.skip();
     if matches!(s.peek_char(), Some('@' | '\'')) {
@@ -657,20 +854,52 @@ fn copy_into(s: &mut Scanner<'_>) -> SfResult<Compiled> {
     if !s.eat_word("FROM") {
         return Err(syntax("expected FROM after the table of COPY INTO"));
     }
-    if s.peek()? == Some(Tok::LParen) {
-        return Err(SfError::not_supported(
-            "COPY INTO <table> FROM a query (a transformation)",
-        ));
-    }
-    let location = s.location()?;
+    let (select, location) = if s.peek()? == Some(Tok::LParen) {
+        s.next()?;
+        let (items, location) = copy_select(s)?;
+        (Some(items), location)
+    } else {
+        (None, s.location()?)
+    };
     let options = s.options()?;
     s.end()?;
     Ok(Compiled::CopyInto(CopyInto {
         table,
         columns,
         location,
+        select,
         options,
     }))
+}
+
+/// `* FROM TABLE(INFER_SCHEMA(LOCATION => v, FILE_FORMAT => v))` after
+/// `SELECT`, or `None` when the statement is anything else.
+fn infer_schema(s: &mut Scanner<'_>) -> Option<Compiled> {
+    let word = |s: &mut Scanner<'_>, word: &str| s.eat_word(word).then_some(());
+    let tok = |s: &mut Scanner<'_>, tok: Tok| (s.next().ok()? == Some(tok)).then_some(());
+    let argument = |s: &mut Scanner<'_>, name: &str| {
+        word(s, name)?;
+        tok(s, Tok::Eq)?;
+        tok(s, Tok::Other('>'))?;
+        match s.next().ok()? {
+            Some(Tok::Str(text)) => Some(OptionValue::Text(text)),
+            Some(Tok::Placeholder(position)) => Some(OptionValue::Bind(position)),
+            _ => None,
+        }
+    };
+    tok(s, Tok::Other('*'))?;
+    word(s, "FROM")?;
+    word(s, "TABLE")?;
+    tok(s, Tok::LParen)?;
+    word(s, "INFER_SCHEMA")?;
+    tok(s, Tok::LParen)?;
+    let location = argument(s, "LOCATION")?;
+    tok(s, Tok::Comma)?;
+    let format = argument(s, "FILE_FORMAT")?;
+    tok(s, Tok::RParen)?;
+    tok(s, Tok::RParen)?;
+    s.done()
+        .then_some(Compiled::InferSchema(InferSchema { location, format }))
 }
 
 /// Compiles a statement about staged files, or returns `None` when `sql` is
@@ -680,6 +909,7 @@ pub(crate) fn compile(sql: &str) -> Option<SfResult<Compiled>> {
         text: sql,
         pos: 0,
         stored: false,
+        binds: 0,
     };
     let verb = match s.next() {
         Ok(Some(Tok::Word {
@@ -694,6 +924,7 @@ pub(crate) fn compile(sql: &str) -> Option<SfResult<Compiled>> {
         "LIST" | "LS" => Some(list(&mut s)),
         "REMOVE" | "RM" => Some(remove(&mut s)),
         "COPY" if s.eat_word("INTO") => Some(copy_into(&mut s)),
+        "SELECT" => infer_schema(&mut s).map(Ok),
         _ => None,
     }
 }
@@ -874,6 +1105,7 @@ mod tests {
                 table: name(&["T"]),
                 columns: Vec::new(),
                 location: named(&["S"], ""),
+                select: None,
                 options: Vec::new(),
             })
         );
@@ -888,6 +1120,7 @@ mod tests {
                 table: name(&["DB", "SC", "t"]),
                 columns: vec!["ID".into(), "Name".into()],
                 location: named(&["S"], "dir/"),
+                select: None,
                 options: vec![
                     (
                         "FILES".into(),
@@ -917,6 +1150,7 @@ mod tests {
                 table: name(&["T"]),
                 columns: Vec::new(),
                 location: named(&["S"], ""),
+                select: None,
                 options: vec![(
                     "FILE_FORMAT".into(),
                     OptionValue::Options(vec![("FORMAT_NAME".into(), word("db.sc.\"my fmt\""))])
@@ -926,11 +1160,110 @@ mod tests {
     }
 
     #[test]
+    fn copy_with_a_transformation_and_binds() {
+        let item = |field: usize, element: Option<&str>, cast: Option<&str>| CopyItem {
+            field,
+            element: element.map(str::to_string),
+            cast: cast.map(str::to_string),
+        };
+        // What the Python connector's write_pandas sends.
+        let sql = "COPY INTO \"PEOPLE\" (\"id\", \"name\") \
+                   FROM (SELECT $1:\"id\"::NUMBER(38, 0) AS \"id\", $1:\"name\" AS \"name\" \
+                   FROM '@\"DB\".\"PUBLIC\".\"st\"') \
+                   FILE_FORMAT = (TYPE=PARQUET COMPRESSION=auto) PURGE=TRUE ON_ERROR=?";
+        assert_eq!(
+            compiled(sql),
+            Compiled::CopyInto(CopyInto {
+                table: name(&["PEOPLE"]),
+                columns: vec!["id".into(), "name".into()],
+                location: named(&["DB", "PUBLIC", "st"], ""),
+                select: Some(vec![
+                    item(1, Some("id"), Some("NUMBER(38, 0)")),
+                    item(1, Some("name"), None),
+                ]),
+                options: vec![
+                    (
+                        "FILE_FORMAT".into(),
+                        OptionValue::Options(vec![
+                            ("TYPE".into(), word("PARQUET")),
+                            ("COMPRESSION".into(), word("auto")),
+                        ])
+                    ),
+                    ("PURGE".into(), word("TRUE")),
+                    ("ON_ERROR".into(), OptionValue::Bind(1)),
+                ],
+            })
+        );
+        let select = |sql: &str| match compiled(sql) {
+            Compiled::CopyInto(copy) => copy.select.unwrap(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(
+            select(
+                "copy into t from (select t.$2, $1::date d, $3:Key::timestamp_ntz(9) from @s/dir/ t) force = ?"
+            ),
+            [
+                item(2, None, None),
+                item(1, None, Some("date")),
+                item(3, Some("Key"), Some("timestamp_ntz(9)")),
+            ]
+        );
+        assert_eq!(error("COPY INTO t FROM (SELECT $0 FROM @s)").code, "001003");
+        assert_eq!(
+            error("COPY INTO t FROM (SELECT $1 FROM @s").code,
+            "SNOWMOCK-0001"
+        );
+        // A placeholder in a string is no bind.
+        match compiled("LIST @s PATTERN = '.?' ") {
+            Compiled::List(list) => assert_eq!(list.options[0].1, text(".?")),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn infer_schema_in_its_one_form() {
+        assert_eq!(
+            compiled("SELECT * FROM TABLE(INFER_SCHEMA(LOCATION => ?, FILE_FORMAT => ?))"),
+            Compiled::InferSchema(InferSchema {
+                location: OptionValue::Bind(1),
+                format: OptionValue::Bind(2),
+            })
+        );
+        assert_eq!(
+            compiled(
+                "select * from table(infer_schema(location => '@s/dir', file_format => 'ff'));"
+            ),
+            Compiled::InferSchema(InferSchema {
+                location: text("@s/dir"),
+                format: text("ff"),
+            })
+        );
+        // Any other statement goes to the query parser.
+        for sql in [
+            "SELECT * FROM t",
+            "SELECT column_name FROM TABLE(INFER_SCHEMA(LOCATION => '@s', FILE_FORMAT => 'ff'))",
+            "SELECT * FROM TABLE(INFER_SCHEMA(LOCATION => '@s', FILE_FORMAT => 'ff')) WHERE 1 = 1",
+            "SELECT * FROM TABLE(INFER_SCHEMA(LOCATION => '@s'))",
+        ] {
+            assert!(compile(sql).is_none(), "{sql}");
+        }
+        assert_eq!(
+            location("@db.sc.s/a b/").unwrap(),
+            named(&["DB", "SC", "S"], "a b/")
+        );
+        assert!(location("s").is_err());
+    }
+
+    #[test]
     fn copy_forms_that_are_not_supported_say_so() {
         for sql in [
             "COPY INTO @s FROM t",
             "COPY INTO 's3://b/x' FROM t",
-            "COPY INTO t FROM (SELECT $1 FROM @s)",
+            "COPY INTO t FROM (SELECT $1:a.b FROM @s)",
+            "COPY INTO t FROM (SELECT UPPER($1) FROM @s)",
+            "COPY INTO t FROM (SELECT $1 + 1 FROM @s)",
+            "COPY INTO t FROM (SELECT $1 FROM @s WHERE $1 > 0)",
+            "COPY INTO t FROM (SELECT 1 FROM @s)",
             "COPY INTO t FROM 's3://bucket/data/'",
         ] {
             assert_eq!(error(sql).code, "SNOWMOCK-0001", "{sql}");

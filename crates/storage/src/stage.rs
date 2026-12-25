@@ -19,6 +19,9 @@
 
 use std::sync::Arc;
 
+use arrow::array::RecordBatch;
+use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+
 use futures::TryStreamExt;
 use md5::{Digest, Md5};
 use object_store::path::Path as ObjectPath;
@@ -212,6 +215,43 @@ impl StageStore {
     }
 }
 
+/// The rows of a staged Parquet file, as Arrow record batches. `None` when
+/// the bytes are not a Parquet file.
+#[must_use]
+pub fn read_parquet(bytes: Vec<u8>) -> Option<Vec<RecordBatch>> {
+    ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(bytes))
+        .ok()?
+        .build()
+        .ok()?
+        .collect::<Result<Vec<_>, _>>()
+        .ok()
+}
+
+/// The columns of a staged Parquet file, as an Arrow schema. `None` when the
+/// bytes are not a Parquet file.
+#[must_use]
+pub fn parquet_schema(bytes: Vec<u8>) -> Option<arrow::datatypes::SchemaRef> {
+    let reader = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(bytes)).ok()?;
+    Some(reader.schema().clone())
+}
+
+/// `batch` as the bytes of a Parquet file.
+///
+/// # Errors
+/// When the batch can't be encoded.
+pub fn write_parquet(batch: &RecordBatch) -> SfResult<Vec<u8>> {
+    let mut bytes = Vec::new();
+    let mut writer = parquet::arrow::ArrowWriter::try_new(&mut bytes, batch.schema(), None)
+        .map_err(|e| stage_error("parquet writer", e))?;
+    writer
+        .write(batch)
+        .map_err(|e| stage_error("parquet write", e))?;
+    writer
+        .close()
+        .map_err(|e| stage_error("parquet close", e))?;
+    Ok(bytes)
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -285,6 +325,25 @@ mod tests {
             b"x"
         );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn parquet_files_are_written_and_read_back() {
+        use arrow::array::{ArrayRef, Int64Array, StringArray};
+        let columns: Vec<(&str, ArrayRef)> = vec![
+            ("id", Arc::new(Int64Array::from(vec![1, 2]))),
+            ("name", Arc::new(StringArray::from(vec![Some("a"), None]))),
+        ];
+        let batch = RecordBatch::try_from_iter(columns).unwrap();
+        let bytes = write_parquet(&batch).unwrap();
+        assert_eq!(read_parquet(bytes).unwrap(), vec![batch.clone()]);
+        assert_eq!(
+            parquet_schema(write_parquet(&batch).unwrap()),
+            Some(batch.schema())
+        );
+        assert_eq!(parquet_schema(b"1,2\n".to_vec()), None);
+        assert_eq!(read_parquet(b"1,2\n".to_vec()), None);
+        assert_eq!(read_parquet(Vec::new()), None);
     }
 
     #[test]

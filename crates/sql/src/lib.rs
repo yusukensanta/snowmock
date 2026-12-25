@@ -21,6 +21,7 @@ mod ctes;
 mod ddl;
 mod dml;
 mod generic;
+mod identifier_fn;
 mod ignored;
 mod limits;
 mod merge;
@@ -47,6 +48,7 @@ use snowmock_core::{SfError, SfResult, SfType, Value};
 use sqlparser::ast::Statement;
 
 pub use generic::ObjectAlter;
+pub use identifier_fn::{Named, resolve_identifiers};
 pub use limits::{is_large, stack_size};
 pub use merge::{Merge, MergeClause};
 pub use names::ObjName;
@@ -56,6 +58,7 @@ pub use query::{
     column_name, engine_expr,
 };
 pub use session::{SessionChange, SessionValue};
+pub use types::sf_type as type_of;
 pub use unnamed::{is_hidden_alias, without_hidden};
 pub use variable::count_mismatch as variable_count_mismatch;
 
@@ -425,6 +428,8 @@ pub enum Compiled {
     Remove(stage::Remove),
     /// `COPY INTO <table> FROM <location>`: loads staged files.
     CopyInto(stage::CopyInto),
+    /// `SELECT * FROM TABLE(INFER_SCHEMA(...))`: the columns of staged files.
+    InferSchema(stage::InferSchema),
     /// `SHOW <plural>`
     ShowObjects {
         /// The object type (as named in the plural).

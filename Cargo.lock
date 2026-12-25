@@ -3166,6 +3166,7 @@ dependencies = [
 name = "snowmock-service"
 version = "0.14.13"
 dependencies = [
+ "arrow",
  "regex",
  "snowmock-catalog",
  "snowmock-core",
