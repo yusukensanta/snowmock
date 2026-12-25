@@ -645,6 +645,9 @@ fn path_access(expr: &mut Expr) {
                 .iter()
                 .take_while(|step| matches!(step, AccessExpr::Dot(Expr::Identifier(_))))
                 .count();
+            if !matches!(access_chain.get(names), Some(AccessExpr::Subscript(_))) {
+                return;
+            }
             if names > 0 {
                 let Expr::Identifier(first) = root.as_ref() else {
                     return;
@@ -656,9 +659,6 @@ fn path_access(expr: &mut Expr) {
                     }
                 }
                 **root = Expr::CompoundIdentifier(column);
-            }
-            if !matches!(access_chain.first(), Some(AccessExpr::Subscript(_))) {
-                return;
             }
             let keys: Option<Vec<Expr>> = access_chain
                 .iter()
