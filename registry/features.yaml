@@ -2111,7 +2111,7 @@
 - { id: 'sql.grant_caller', kind: command, name: 'GRANT CALLER', docs: 'https://docs.snowflake.com/en/sql-reference/sql/grant-caller', level: L0, crate: null }
 - { id: 'sql.grant_database_role', kind: command, name: 'GRANT DATABASE ROLE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/grant-database-role', level: L0, crate: null }
 - { id: 'sql.grant_database_role_share', kind: command, name: 'GRANT DATABASE ROLE ... TO SHARE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/grant-database-role-share', level: L0, crate: null }
-- { id: 'sql.grant_ownership', kind: command, name: 'GRANT OWNERSHIP', docs: 'https://docs.snowflake.com/en/sql-reference/sql/grant-ownership', level: L0, crate: null }
+- { id: 'sql.grant_ownership', kind: command, name: 'GRANT OWNERSHIP', docs: 'https://docs.snowflake.com/en/sql-reference/sql/grant-ownership', level: L2, crate: snowmock-service, internals_note: docs/internals/grants.md }
 - { id: 'sql.grant_ownership_artifact', kind: command, name: 'GRANT OWNERSHIP ON ARTIFACT', docs: 'https://docs.snowflake.com/en/sql-reference/sql/grant-ownership-artifact', level: L0, crate: null }
 - { id: 'sql.grant_privilege', kind: command, name: 'GRANT <privileges> ... TO ROLE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/grant-privilege', level: L2, crate: snowmock-service, internals_note: docs/internals/grants.md }
 - { id: 'sql.grant_privilege_application', kind: command, name: 'GRANT <privileges> ... TO APPLICATION', docs: 'https://docs.snowflake.com/en/sql-reference/sql/grant-privilege-application', level: L0, crate: null }

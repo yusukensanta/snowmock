@@ -120,6 +120,14 @@ pub(crate) struct CatalogExec<'a> {
     pub held: RefCell<Vec<snowmock_exec::HeldTable>>,
 }
 
+/// Whether an object is a role that can own things. A stored role with a system
+/// role's name can't: what has that owner is the system role's, which exists
+/// whatever happens to the stored one.
+fn is_own_role(key: &ObjectKey) -> bool {
+    key.kind == snowmock_catalog::grant::ROLE
+        && !snowmock_governance::roles::SYSTEM_ROLES.contains(&key.name.as_str())
+}
+
 impl CatalogExec<'_> {
     pub(crate) fn current_database(&self, action: &str) -> SfResult<String> {
         self.context
@@ -494,8 +502,12 @@ impl CatalogExec<'_> {
                     definition,
                     key,
                 };
-                let shown = object.key.name.clone();
+                let key = object.key.clone();
                 let created = self.store.create_object(object, mode)?;
+                if created == Created::Replaced {
+                    self.reassign_from_role(&key, &self.context.role)?;
+                }
+                let shown = key.name;
                 Ok(Self::created(created, &ty.display_name(), &shown))
             }
             Compiled::AlterObject {
@@ -510,17 +522,7 @@ impl CatalogExec<'_> {
                 name,
                 signature,
                 if_exists,
-            } => {
-                let key = self.find_object(ty, &name, signature, "DROP")?;
-                let shown = key.name.clone();
-                match (self.store.drop_object(&key, self.now)?, if_exists) {
-                    (true, _) => Ok(Output::status(format!("{shown} successfully dropped."))),
-                    (false, true) => Ok(Output::status(format!(
-                        "Drop statement executed successfully ({shown} already dropped)."
-                    ))),
-                    (false, false) => Err(does_not_exist(&ty.display_name(), &key.qualified())),
-                }
-            }
+            } => self.drop_object(ty, &name, signature, if_exists),
             Compiled::UndropObject {
                 ty,
                 name,
@@ -660,6 +662,38 @@ impl CatalogExec<'_> {
         })
     }
 
+    fn drop_object(
+        &self,
+        ty: &'static ObjectType,
+        name: &ObjName,
+        signature: String,
+        if_exists: bool,
+    ) -> SfResult<Output> {
+        let key = self.find_object(ty, name, signature, "DROP")?;
+        let shown = key.name.clone();
+        let dropped = self.store.drop_object(&key, self.now)?;
+        if dropped {
+            self.reassign_from_role(&key, &self.context.role)?;
+        }
+        match (dropped, if_exists) {
+            (true, _) => Ok(Output::status(format!("{shown} successfully dropped."))),
+            (false, true) => Ok(Output::status(format!(
+                "Drop statement executed successfully ({shown} already dropped)."
+            ))),
+            (false, false) => Err(does_not_exist(&ty.display_name(), &key.qualified())),
+        }
+    }
+
+    /// Everything a stored role owns gets the owner `to`.
+    fn reassign_from_role(&self, role: &ObjectKey, to: &str) -> SfResult<()> {
+        if is_own_role(role) {
+            // A sequence is written back whole when it hands out a value.
+            let _no_values_meanwhile = snowmock_catalog::sequence::hold();
+            self.store.reassign(&role.name, to)?;
+        }
+        Ok(())
+    }
+
     fn alter_object(
         &mut self,
         ty: &'static ObjectType,
@@ -669,9 +703,10 @@ impl CatalogExec<'_> {
         action: ObjectAlter,
     ) -> SfResult<Output> {
         let key = self.find_object(ty, name, signature, "ALTER")?;
-        // An ALTER reads the object and writes it back. A statement that takes
-        // values of the sequence in between would have its move undone.
-        let _no_values_meanwhile = (key.kind == sequence::KIND).then(sequence::hold);
+        // An ALTER reads the object and writes it back. In between, a statement
+        // that takes values of a sequence, or gives the object another owner,
+        // would have its change undone.
+        let alone = sequence::hold();
         let Some(mut object) = self.store.object(&key)? else {
             if let ObjectAlter::CreateOrAlter(mut properties) = action {
                 let comment = properties.remove("COMMENT");
@@ -762,6 +797,15 @@ impl CatalogExec<'_> {
         if key.kind == sequence::KIND && new != key {
             self.store
                 .replace_defaults(&sequence::default_of(&key), &sequence::default_of(&new))?;
+        }
+        // `reassign_from_role` takes the lock itself.
+        drop(alone);
+        if new.name != key.name {
+            self.reassign_from_role(&key, &new.name)?;
+            // The session goes on with its role under the new name.
+            if is_own_role(&key) && self.context.role == key.name {
+                self.context.role = new.name;
+            }
         }
         Ok(Output::status(SUCCESS))
     }

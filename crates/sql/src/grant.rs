@@ -5,6 +5,7 @@
 //! GRANT ROLE <role> TO { ROLE <role> [WITH GRANT OPTION] | USER <user> }
 //! GRANT { <privilege> [, ...] | ALL [PRIVILEGES] } ON <target> TO [ROLE] <role>
 //!       [WITH GRANT OPTION]
+//! GRANT OWNERSHIP ON <target> TO [ROLE] <role> [{ COPY | REVOKE } CURRENT GRANTS]
 //! REVOKE [GRANT OPTION FOR] ROLE <role> FROM { ROLE <role> | USER <user> }
 //!       [RESTRICT | CASCADE]
 //! REVOKE [GRANT OPTION FOR] { <privilege> [, ...] | ALL [PRIVILEGES] } ON <target>
@@ -17,10 +18,11 @@
 //! ```
 //!
 //! Everything else Snowflake's grammar has here (database roles, shares,
-//! applications, privileges for users, `GRANT OWNERSHIP`, timed grants of a
+//! applications, privileges for users, timed grants of a
 //! role, `INCLUDE HIERARCHY`) is refused as not supported. What a privilege
 //! or a type means is not decided here: the service does that.
 
+use snowmock_catalog::CurrentGrants;
 use snowmock_catalog::object_types::{self, ObjectType};
 use snowmock_core::{SfError, SfResult};
 use sqlparser::tokenizer::Token;
@@ -106,6 +108,13 @@ pub enum Who {
 pub enum What {
     /// `ROLE <name>`
     Role(String),
+    /// `OWNERSHIP`, which is not granted like other privileges: it moves.
+    Ownership {
+        /// Of what.
+        on: Target,
+        /// `COPY` or `REVOKE CURRENT GRANTS`, if the statement says so.
+        current: Option<CurrentGrants>,
+    },
     /// Privileges on something.
     Privileges {
         /// Which.
@@ -369,6 +378,43 @@ fn end_of_grantee(c: &Cursor<'_>, ahead: usize) -> bool {
     ) || c.peek_at(ahead).is_none()
 }
 
+/// `OWNERSHIP ON <target> { TO | FROM } [ROLE] <role> ...`
+fn ownership(c: &mut Cursor<'_>, revoke: bool) -> SfResult<Compiled> {
+    c.pos += 1;
+    if !c.eat(&["ON"]) {
+        return Err(syntax("expected ON"));
+    }
+    let on = target(c)?;
+    if !revoke && c.clone().eat(&["TO", "USER"]) && !end_of_grantee(c, 2) {
+        return Err(SfError::new(
+            "511501",
+            "23001",
+            "SQL execution error: Cannot grant OWNERSHIP to users.",
+        ));
+    }
+    let who = who(c, revoke, false)?;
+    let current = if revoke {
+        let _ = c.eat(&["CASCADE"]) || c.eat(&["RESTRICT"]);
+        None
+    } else if c.eat(&["COPY", "CURRENT", "GRANTS"]) {
+        Some(CurrentGrants::Copy)
+    } else if c.eat(&["REVOKE", "CURRENT", "GRANTS"]) {
+        Some(CurrentGrants::Revoke)
+    } else {
+        // Accepted, and says nothing: an owner can grant everything.
+        c.eat(&["WITH", "GRANT", "OPTION"]);
+        None
+    };
+    end(c)?;
+    Ok(Compiled::Grant(Grant {
+        revoke,
+        what: What::Ownership { on, current },
+        who,
+        grant_option: false,
+        cascade: false,
+    }))
+}
+
 /// `GRANT ...` and `REVOKE ...`, after the verb.
 pub(crate) fn compile(c: &mut Cursor<'_>, revoke: bool) -> SfResult<Compiled> {
     let verb = if revoke { "REVOKE" } else { "GRANT" };
@@ -376,7 +422,7 @@ pub(crate) fn compile(c: &mut Cursor<'_>, revoke: bool) -> SfResult<Compiled> {
     // In a list with other privileges it is left to the service, which refuses
     // it with Snowflake's error.
     if c.word_at(0).as_deref() == Some("OWNERSHIP") && c.peek_at(1) != Some(&Token::Comma) {
-        return Err(SfError::not_supported(format!("{verb} OWNERSHIP")));
+        return ownership(c, revoke);
     }
     for unsupported in [
         &["DATABASE", "ROLE"][..],
@@ -813,6 +859,57 @@ mod tests {
     }
 
     #[test]
+    fn ownership_and_the_current_grants() {
+        for (sql, expected) in [
+            ("grant ownership on table t to role r", None),
+            ("grant ownership on t to r", None),
+            ("grant ownership on model.t to role r", None),
+            (
+                "grant ownership on table t to role r with grant option",
+                None,
+            ),
+            (
+                "grant ownership on table t to role r copy current grants",
+                Some(CurrentGrants::Copy),
+            ),
+            (
+                "grant ownership on table t to r revoke current grants;",
+                Some(CurrentGrants::Revoke),
+            ),
+        ] {
+            let g = grant(sql);
+            assert_eq!(g.who, Who::Role("R".into()), "{sql}");
+            let What::Ownership { on, current } = g.what else {
+                panic!("{sql}")
+            };
+            assert_eq!(current, expected, "{sql}");
+            assert!(matches!(
+                on,
+                Target::Object {
+                    ty: GrantType::Table,
+                    ..
+                }
+            ));
+        }
+        let g = grant("grant ownership on table t to role copy copy current grants");
+        assert_eq!(g.who, Who::Role("COPY".into()));
+        assert!(grant("revoke ownership on table t from role r").revoke);
+        assert!(grant("revoke grant option for ownership on table t from role r").revoke);
+        let err = compile("grant ownership on table t to user u").unwrap_err();
+        assert_eq!(
+            (err.code.as_str(), err.sqlstate.as_str()),
+            ("511501", "23001")
+        );
+        for sql in [
+            "grant ownership on table t to role r copy grants",
+            "grant ownership table t to role r",
+            "revoke ownership on table t from role r copy current grants",
+        ] {
+            assert_eq!(compile(sql).unwrap_err().code, "001003", "{sql}");
+        }
+    }
+
+    #[test]
     fn a_limit_of_zero_is_refused() {
         let err = compile("show grants on t limit 0").unwrap_err();
         assert_eq!(
@@ -824,7 +921,6 @@ mod tests {
     #[test]
     fn what_is_not_supported_says_so() {
         for sql in [
-            "grant ownership on table t to role r",
             "grant database role d.dr to role r",
             "grant select on t to database role d.dr",
             "grant select on t to share s",
