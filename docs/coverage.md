@@ -573,7 +573,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`GRANT CALLER`](https://docs.snowflake.com/en/sql-reference/sql/grant-caller) | Not supported |
 | [`GRANT DATABASE ROLE`](https://docs.snowflake.com/en/sql-reference/sql/grant-database-role) | Not supported |
 | [`GRANT DATABASE ROLE ... TO SHARE`](https://docs.snowflake.com/en/sql-reference/sql/grant-database-role-share) | Not supported |
-| [`GRANT OWNERSHIP`](https://docs.snowflake.com/en/sql-reference/sql/grant-ownership) | Not supported |
+| [`GRANT OWNERSHIP`](https://docs.snowflake.com/en/sql-reference/sql/grant-ownership) | Emulated |
 | [`GRANT OWNERSHIP ON ARTIFACT`](https://docs.snowflake.com/en/sql-reference/sql/grant-ownership-artifact) | Not supported |
 | [`GRANT ROLE`](https://docs.snowflake.com/en/sql-reference/sql/grant-role) | Emulated |
 | [`GRANT SERVICE ROLE`](https://docs.snowflake.com/en/sql-reference/sql/grant-service-role) | Not supported |

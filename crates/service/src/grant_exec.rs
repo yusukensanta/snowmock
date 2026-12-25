@@ -11,9 +11,10 @@ use snowmock_catalog::grant::{
     self, DATABASE, ROLE, SCHEMA, SHOW_FUTURE_GRANTS, SHOW_GRANTS_OF_ROLE, SHOW_GRANTS_ON,
     SHOW_GRANTS_TO_ROLE, SHOW_GRANTS_TO_USER, TABLE, USAGE, USER,
 };
+use snowmock_catalog::model::does_not_exist;
 use snowmock_catalog::object_types::{OBJECT_TYPES, ObjectType, Scope};
 use snowmock_catalog::show::ShowResult;
-use snowmock_catalog::{Grant, Grantee, ObjectKey, Revoke, Securable, model::does_not_exist};
+use snowmock_catalog::{CurrentGrants, Grant, Grantee, NewOwner, ObjectKey, Revoke, Securable};
 use snowmock_core::{Ident, SfError, SfResult, Timestamp, Value};
 use snowmock_governance::privileges::{self, Fit};
 use snowmock_governance::roles;
@@ -320,6 +321,7 @@ impl CatalogExec<'_> {
             What::Privileges { privileges, on } => {
                 self.grant_privileges(statement, privileges, on, who)
             }
+            What::Ownership { on, current } => self.grant_ownership(statement, on, *current, who),
         }
     }
 
@@ -345,6 +347,83 @@ impl CatalogExec<'_> {
                 .grant(vec![self.new_grant(statement, privilege, &on, &grantee)])?;
         }
         Ok(Output::status(SUCCESS))
+    }
+
+    /// `GRANT OWNERSHIP`: the objects get a new owner. Without `COPY` or
+    /// `REVOKE CURRENT GRANTS`, a grant on one of them stops the statement
+    /// unless the object is the role's already.
+    fn grant_ownership(
+        &self,
+        statement: &sql::Grant,
+        on: &Target,
+        current: Option<CurrentGrants>,
+        who: Who<'_>,
+    ) -> SfResult<Output> {
+        let bulk = match on {
+            Target::Account => {
+                return Err(SfError::not_supported("GRANT OWNERSHIP ON ACCOUNT"));
+            }
+            Target::Future { .. } => {
+                return Err(SfError::not_supported("GRANT OWNERSHIP ON FUTURE objects"));
+            }
+            Target::All { .. } => true,
+            Target::Object { .. } => false,
+        };
+        let targets = self.securables(on)?;
+        self.grantee(&statement.who, who)?;
+        if statement.revoke {
+            return Err(SfError::new(
+                "003937",
+                "23001",
+                "SQL execution error: OWNERSHIP can only be transferred.",
+            ));
+        }
+        if let Target::All {
+            ty: GrantType::Other(ty),
+            ..
+        } = on
+            && ty.name == "PIPE"
+        {
+            return Err(SfError::new(
+                "003111",
+                "0A000",
+                "SQL compilation error:\nBulk grant on objects of type PIPE to ROLE is restricted.",
+            ));
+        }
+        let sql::Who::Role(new_owner) = &statement.who else {
+            return Err(SfError::internal("ownership for a user"));
+        };
+        // A sequence is written back whole when it hands out a value: its owner
+        // must not change in between.
+        let _no_values_meanwhile = snowmock_catalog::sequence::hold();
+        let grants = self.store.grants()?;
+        let mut transfers = Vec::with_capacity(targets.len());
+        for target in targets {
+            let Securable::Object(key) = target.on else {
+                return Err(SfError::internal("ownership of no object"));
+            };
+            let Some((owner, _)) = self.owner(&key)? else {
+                // The system roles aren't stored, and belong to nobody.
+                return Err(SfError::not_supported(format!(
+                    "GRANT OWNERSHIP ON {} {}",
+                    key.kind, key.name
+                )));
+            };
+            if current.is_none() && &owner != new_owner {
+                no_dependent_grant(&grants, &key)?;
+            }
+            transfers.push(NewOwner {
+                key,
+                owner: new_owner.clone(),
+                grants: current.unwrap_or(CurrentGrants::Copy),
+            });
+        }
+        self.store.transfer(&transfers)?;
+        Ok(Output::status(if bulk {
+            format!("{SUCCESS} {} objects affected.", transfers.len())
+        } else {
+            SUCCESS.to_string()
+        }))
     }
 
     fn new_grant(
@@ -792,6 +871,32 @@ impl CatalogExec<'_> {
             .map(|(key, created_on)| ownership_row(key, role, *created_on, false))
             .collect())
     }
+}
+
+/// Fails with the first grant on an object, by grantee and privilege.
+fn no_dependent_grant(grants: &[Grant], key: &ObjectKey) -> SfResult<()> {
+    let first = grants
+        .iter()
+        .filter(|g| matches!(&g.on, Securable::Object(k) if k == key))
+        .min_by_key(|g| (g.grantee.name(), g.privilege.as_str()));
+    let Some(g) = first else {
+        return Ok(());
+    };
+    Err(SfError::new(
+        "003036",
+        "23001",
+        format!(
+            "SQL execution error: Dependent grant of privilege '{}' on securable '{}' to {} '{}' \
+             exists.  It must be revoked first.  More than one dependent grant may exist: use \
+             'SHOW GRANTS' command to view them.  To revoke all dependent grants while \
+             transferring object ownership, use convenience command 'GRANT OWNERSHIP ON \
+             <target_objects> TO <target_role> REVOKE CURRENT GRANTS'.",
+            g.privilege,
+            key_name(key),
+            g.grantee.kind().to_lowercase(),
+            g.grantee.name()
+        ),
+    ))
 }
 
 /// The grants that lose their ground when `grantee` loses `privilege` on `on`:
@@ -1603,6 +1708,271 @@ mod tests {
         assert_eq!(f.rows("show grants on t", &["grantee_name"]), ["SYSADMIN"]);
     }
 
+    /// An `ALTER` reads the object and writes it back whole, the owner too.
+    #[test]
+    fn an_alter_in_another_session_does_not_undo_a_transfer() {
+        let f = Fixture::new();
+        let login = f.svc.login(
+            &Credentials {
+                account: Some("acme".into()),
+                user: Some("other".into()),
+            },
+            &RequestedContext::default(),
+        );
+        let other = login.unwrap().session_token;
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let wrong = std::thread::scope(|threads| {
+            threads.spawn(|| {
+                // An end, should the other side panic.
+                for _ in 0..100_000 {
+                    if done.load(std::sync::atomic::Ordering::Relaxed) {
+                        break;
+                    }
+                    let alter = "alter view db.public.v set comment = 'x'";
+                    assert!(f.svc.execute(&other, alter).is_ok());
+                }
+            });
+            let wrong = (0..300).find(|i| {
+                let owner = if i % 2 == 0 { "R" } else { "R2" };
+                f.run(&format!("grant ownership on view v to role {owner}"));
+                std::thread::yield_now();
+                f.rows("show grants on view v", &["grantee_name"]) != [owner]
+            });
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+            wrong
+        });
+        assert_eq!(wrong, None, "the transfer that was undone");
+    }
+
+    #[test]
+    fn a_sequence_goes_on_after_a_transfer() {
+        let f = Fixture::new();
+        f.run("create sequence s");
+        f.run("create table ids (id number autoincrement, n number)");
+        f.run("select s.nextval");
+        f.run("insert into ids (n) values (1)");
+        f.run("grant ownership on sequence s to role r");
+        f.run("grant ownership on table ids to role r");
+        f.run("alter role r rename to c");
+        f.run("select s.nextval");
+        f.run("insert into ids (n) values (2)");
+        assert_eq!(f.rows("select s.nextval as v", &["V"]), ["3"]);
+        assert_eq!(
+            f.rows("select id from ids order by id", &["ID"]),
+            ["1", "2"]
+        );
+        for on in ["sequence s", "table ids"] {
+            let owner = f.rows(&format!("show grants on {on}"), &["grantee_name"]);
+            assert_eq!(owner, ["C"], "{on}");
+        }
+        let owners = "select sequence_owner from information_schema.sequences";
+        assert_eq!(f.rows(owners, &["SEQUENCE_OWNER"]), ["C"]);
+    }
+
+    /// Without a clause, a grant on the object stops the transfer, also one to
+    /// the role that is to own it.
+    #[test]
+    fn ownership_moves() {
+        let f = Fixture::new();
+        assert_eq!(f.status("grant ownership on table t to role r"), SUCCESS);
+        assert_eq!(
+            f.rows("show grants on t", ON),
+            ["OWNERSHIP|TABLE|DB.PUBLIC.T|ROLE|R|true|R"]
+        );
+        assert_eq!(f.rows("show tables like 'T'", &["owner"]), ["R"]);
+        f.run("grant ownership on t to sysadmin with grant option");
+        f.run("grant select, insert on t to role r2");
+        let err = f.fails("grant ownership on table t to role r");
+        assert_eq!(
+            (err.code.as_str(), err.sqlstate.as_str()),
+            ("003036", "23001")
+        );
+        assert_eq!(
+            err.message,
+            "SQL execution error: Dependent grant of privilege 'INSERT' on securable \
+             'DB.PUBLIC.T' to role 'R2' exists.  It must be revoked first.  More than one \
+             dependent grant may exist: use 'SHOW GRANTS' command to view them.  To revoke all \
+             dependent grants while transferring object ownership, use convenience command \
+             'GRANT OWNERSHIP ON <target_objects> TO <target_role> REVOKE CURRENT GRANTS'."
+        );
+        // To its owner it changes nothing, so no grant is in the way.
+        f.run("grant ownership on table t to role sysadmin");
+        assert_eq!(f.rows("show grants on t", ON).len(), 3);
+        f.run("grant ownership on table t to role r copy current grants");
+        let who = &["privilege", "grantee_name", "granted_by"];
+        assert_eq!(
+            f.rows("show grants on t", who),
+            ["OWNERSHIP|R|R", "INSERT|R2|R", "SELECT|R2|R"]
+        );
+        f.run("grant ownership on table t to role r2 revoke current grants");
+        assert_eq!(f.rows("show grants on t", who), ["OWNERSHIP|R2|R2"]);
+        f.run("grant select on t to role r");
+        assert_eq!(f.fails("grant ownership on t to role r").code, "003036");
+        // Also for its owner, REVOKE CURRENT GRANTS takes them.
+        f.run("grant ownership on t to role r2 revoke current grants");
+        assert_eq!(f.rows("show grants on t", who), ["OWNERSHIP|R2|R2"]);
+    }
+
+    #[test]
+    fn ownership_of_other_objects() {
+        let f = Fixture::new();
+        f.run("create stage st");
+        f.run("create warehouse wh");
+        for on in [
+            "database db",
+            "schema db.public",
+            "view v",
+            "table v",
+            "stage st",
+            "warehouse wh",
+            "role r2",
+        ] {
+            assert_eq!(
+                f.status(&format!("grant ownership on {on} to role r")),
+                SUCCESS,
+                "{on}"
+            );
+        }
+        assert_eq!(
+            f.rows("show grants to role r", &["privilege", "name"]),
+            [
+                "OWNERSHIP|DB",
+                "OWNERSHIP|R2",
+                "OWNERSHIP|DB.PUBLIC",
+                "OWNERSHIP|DB.PUBLIC.ST",
+                "OWNERSHIP|DB.PUBLIC.V",
+                "OWNERSHIP|WH"
+            ]
+        );
+        f.run("create role r3");
+        f.run("grant role r3 to role r2");
+        let err = f.fails("grant ownership on role r3 to role r");
+        assert!(
+            err.message
+                .contains("privilege 'USAGE' on securable 'R3' to role 'R2'")
+        );
+    }
+
+    /// All of them, or none when a grant on one is in the way.
+    #[test]
+    fn ownership_of_all_objects_in_a_schema() {
+        let f = Fixture::new();
+        f.run("create table t2 (id number)");
+        f.run("grant select on t2 to role r2");
+        let all = "grant ownership on all tables in schema public to role r";
+        assert_eq!(f.fails(all).code, "003036");
+        assert_eq!(f.rows("show grants to role r", ON), Vec::<String>::new());
+        let two = "Statement executed successfully. 2 objects affected.";
+        assert_eq!(f.status(&format!("{all} copy current grants")), two);
+        assert_eq!(f.status(all), two, "they are R's already");
+        assert_eq!(
+            f.rows("show grants to role r", &["privilege", "name"]),
+            ["OWNERSHIP|DB.PUBLIC.T", "OWNERSHIP|DB.PUBLIC.T2"]
+        );
+        let err = f.fails("grant ownership on all pipes in schema public to role r");
+        assert_eq!(err.code, "003111");
+    }
+
+    #[test]
+    fn ownership_errors() {
+        let f = Fixture::new();
+        for (sql, code) in [
+            ("revoke ownership on table t from role sysadmin", "003937"),
+            (
+                "revoke grant option for ownership on table t from role r",
+                "003937",
+            ),
+            ("grant ownership on table t to role nobody", "002003"),
+            ("grant ownership on table nope to role r", "002003"),
+            ("grant ownership on table t to user tester", "511501"),
+        ] {
+            assert_eq!(f.fails(sql).code, code, "{sql}");
+        }
+        assert_eq!(f.rows("show grants on t", &["grantee_name"]), ["SYSADMIN"]);
+    }
+
+    fn owners(f: &Fixture) -> Vec<String> {
+        ["database db", "table t", "view v"]
+            .iter()
+            .flat_map(|on| f.rows(&format!("show grants on {on}"), &["grantee_name"]))
+            .collect()
+    }
+
+    /// The role that drops or replaces a role gets its objects; a renamed role
+    /// keeps them.
+    #[test]
+    fn ownership_when_the_role_changes() {
+        let f = Fixture::new();
+        f.run("grant ownership on table t to role r");
+        f.run("grant ownership on view v to role r");
+        f.run("alter role r rename to c");
+        assert_eq!(owners(&f), ["SYSADMIN", "C", "C"]);
+        f.run("drop role if exists nobody");
+        f.run("use role r2");
+        f.run("drop role c");
+        assert_eq!(owners(&f), ["SYSADMIN", "R2", "R2"]);
+        f.run("create role r");
+        f.run("grant ownership on table t to role r");
+        f.run("create role if not exists r");
+        assert_eq!(owners(&f), ["SYSADMIN", "R", "R2"]);
+        f.run("create or replace role r");
+        assert_eq!(owners(&f), ["SYSADMIN", "R2", "R2"]);
+    }
+
+    /// A stored role with the name of a system role is not that role, which
+    /// keeps its objects.
+    #[test]
+    fn a_system_role_keeps_its_objects() {
+        let f = Fixture::new();
+        let all = ["SYSADMIN", "SYSADMIN", "SYSADMIN"];
+        f.run("use role r2");
+        for sql in [
+            "create role sysadmin",
+            "create or replace role sysadmin",
+            "alter role sysadmin rename to c",
+            "drop role c",
+            "create role sysadmin",
+            "drop role sysadmin",
+        ] {
+            f.run(sql);
+            assert_eq!(owners(&f), all, "{sql}");
+        }
+        f.run("use role sysadmin");
+        f.run("create role sysadmin");
+        f.run("alter role sysadmin rename to c");
+        f.run("create table later (id number)");
+        assert_eq!(
+            f.rows("show grants on later", &["grantee_name"]),
+            ["SYSADMIN"]
+        );
+    }
+
+    #[test]
+    fn a_session_keeps_its_renamed_role() {
+        let f = Fixture::new();
+        f.run("use role r");
+        f.run("alter role r rename to c");
+        f.run("create table later (id number)");
+        assert_eq!(f.rows("show grants on later", &["grantee_name"]), ["C"]);
+        f.run("use role r2");
+        f.run("drop role c");
+        assert_eq!(f.rows("show grants on later", &["grantee_name"]), ["R2"]);
+    }
+
+    /// The table's rows, and the transaction, are not touched.
+    #[test]
+    fn a_transfer_keeps_the_rows() {
+        let f = Fixture::new();
+        f.run("insert into t values (1)");
+        f.run("begin");
+        f.run("insert into t values (2)");
+        f.run("grant ownership on table t to role r");
+        assert_eq!(f.run("select id from t").rows.len(), 2);
+        f.run("rollback");
+        assert_eq!(f.run("select id from t").rows.len(), 1);
+        assert_eq!(f.rows("show grants on t", &["grantee_name"]), ["R"]);
+    }
+
     /// `TESTER` can hold a role before a user of that name is stored.
     #[test]
     fn a_user_renamed_to_the_sessions_has_each_role_once() {
@@ -1888,7 +2258,10 @@ mod tests {
         }
         f.run("create function f(a number) returns number as 'a'");
         for sql in [
-            "grant ownership on table t to role r",
+            "grant ownership on account to role r",
+            "grant ownership on role sysadmin to role r",
+            "grant ownership on future tables in schema public to role r",
+            "grant ownership on function f(number) to role r",
             "grant usage on function f(number) to role r",
             "grant monitor on role r2 to role r",
             "grant select on future functions in schema db.public to role r",

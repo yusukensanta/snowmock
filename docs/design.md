@@ -160,9 +160,9 @@ Done when the storage model tests and the Python and Go suites pass.
 ### M5 Governance and Terraform (#24) 🟡
 
 - 🟡 Roles, policies and tags are stored, and have no effect
-- 🟡 Terraform works for warehouses, account roles and users
-- 🟡 Grants are stored and shown (`GRANT`, `REVOKE`, `SHOW GRANTS`), and nothing is checked ([grants](internals/grants.md))
-- ⬜ `GRANT OWNERSHIP`, privilege checks, masking, row access, tag-based policies, access history
+- 🟡 Terraform works for warehouses, account roles, users, and grants of roles, privileges and ownership
+- 🟡 Grants are stored and shown (`GRANT`, `REVOKE`, `GRANT OWNERSHIP`, `SHOW GRANTS`), and nothing is checked ([grants](internals/grants.md))
+- ⬜ Privilege checks, masking, row access, tag-based policies, access history
 
 Done when all Terraform samples apply and the next plan shows no changes.
 
