@@ -242,6 +242,7 @@ recorded! {
     merge_results
     merge_sources_and_casts
     numbers
+    select_star
     update
     update_casts
     update_from
