@@ -209,6 +209,7 @@ Recorded on a trial account (#109, 2026-12-14 and 2026-12-15):
 - A cast in `INSERT … VALUES` that fails its length check fails with `100078`; Snowflake rejects it at compile time with `002014` (`Invalid expression … in VALUES clause`).
 - `UPPER`, `LIKE`, `SPLIT_PART`, `POSITION`, `REGEXP_LIKE` and other functions that need a string refuse a `FLOAT`, a `TIME` or a timestamp, or fail to plan, where Snowflake reads its text (recorded 2026-12-25 for `UPPER`, `LIKE`, `SPLIT_PART` and `POSITION`). With `::VARCHAR` they work.
 - `INSERT … VALUES` of a `TIMESTAMP_NTZ` into a `TIME` column fails with `100108`; `INSERT … SELECT` works, as both do on Snowflake.
+- `INSERT … VALUES` stores a `TIMESTAMP_LTZ` that stands beside an untyped `NULL` in a conditional, as in `COALESCE(l, NULL)`, in UTC and cut to milliseconds. Snowflake rejects such a cell at compile time (recorded 2026-12-25, #443).
 - An error for a value of `INSERT … VALUES` shows the engine's text of a `FLOAT` or timestamp: `Numeric value '2026-01-01T10:00:00' is not recognized`. Snowflake's is not recorded.
 - The output format parameters (`TIMESTAMP_NTZ_OUTPUT_FORMAT`, `TIME_OUTPUT_FORMAT` and the others) have no effect on text; the defaults always apply (#355).
 - A `TIMESTAMP_TZ` can't be cast to text yet. Snowflake writes `2026-01-01 10:00:00.123 +0900` (recorded 2026-12-25), as for a `TIMESTAMP_LTZ`.
