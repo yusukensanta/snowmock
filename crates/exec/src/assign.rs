@@ -6,7 +6,9 @@
 //! (`crates/service/tests/recorded/`, 2026-12-25).
 
 use arrow::array::timezone::Tz;
-use arrow::array::{Array, ArrayRef, AsArray};
+use std::sync::Arc;
+
+use arrow::array::{Array, ArrayRef, AsArray, StringArray};
 use arrow::datatypes::{DataType, Decimal128Type, Field, Float64Type, TimeUnit};
 use arrow::util::display::{ArrayFormatter, FormatOptions};
 use snowmock_core::{SfError, SfResult, SfType};
@@ -295,12 +297,7 @@ impl Target {
     pub(crate) fn check_not_null(&self, columns: &[ArrayRef]) -> SfResult<()> {
         for (spec, values) in self.columns.iter().zip(columns) {
             if !spec.nullable && values.null_count() > 0 {
-                let error = SfError::new(
-                    "100072",
-                    "22000",
-                    "NULL result in a non-nullable column".to_string(),
-                );
-                return Err(self.failed(spec, error));
+                return Err(self.failed(spec, null_error()));
             }
         }
         Ok(())
@@ -318,6 +315,108 @@ impl Target {
             .collect();
         format!("[{}]", values.join(", "))
     }
+}
+
+/// A value that a column doesn't take.
+#[derive(Debug, Clone)]
+pub struct Refused {
+    /// The value's row.
+    pub row: usize,
+    /// Why, as Snowflake's `COPY` says it.
+    pub error: SfError,
+}
+
+/// The texts among `values` that the column `column` can't store, with the
+/// error that writing each of them gives: what a `COPY` that goes on after an
+/// error leaves out. A semi-structured column isn't checked but for NULL.
+///
+/// # Errors
+/// An unknown `time_zone`.
+pub fn refused(
+    column: &ColumnSpec,
+    values: &[Option<String>],
+    time_zone: &str,
+) -> SfResult<Vec<Refused>> {
+    let zone = ltz::zone(time_zone).map_err(|e| crate::engine_error(&e))?;
+    let schema = crate::file_schema(std::slice::from_ref(column))?;
+    let to = schema.field(0).data_type();
+    let target = Target::from(vec![column.clone()]);
+    let mut found: Vec<Refused> = Vec::new();
+    if variant::Kind::of_sf(column.ty).is_none() {
+        let texts: ArrayRef = Arc::new(StringArray::from_iter(values));
+        // Halves of what fails, down to single values: most rows are good.
+        let mut parts = vec![(0, values.len())];
+        while let Some((start, len)) = parts.pop() {
+            if len == 0 {
+                continue;
+            }
+            let part = texts.slice(start, len);
+            if len > 1 {
+                // Without the error, which looks for the value again.
+                if !fits(column, to, &part, zone) {
+                    let half = len / 2;
+                    parts.push((start + half, len - half));
+                    parts.push((start, half));
+                }
+            } else if let Err(error) = target.stored(0, to, &part, zone) {
+                found.push(Refused {
+                    row: start,
+                    error: in_copy(column, values[start].as_deref(), error),
+                });
+            }
+        }
+    }
+    if !column.nullable {
+        found.extend(
+            (0..values.len())
+                .filter(|&row| values[row].is_none())
+                .map(|row| Refused {
+                    row,
+                    error: null_error(),
+                }),
+        );
+    }
+    Ok(found)
+}
+
+/// Whether [`Target::stored`] takes all of the texts `from`.
+fn fits(column: &ColumnSpec, to: &DataType, from: &ArrayRef, zone: Tz) -> bool {
+    let Ok(cast) = ltz::convert(from, to, zone, false) else {
+        return false;
+    };
+    let SfType::Varchar { length } = column.ty else {
+        return true;
+    };
+    let length = usize::try_from(length).unwrap_or(usize::MAX);
+    let mut texts = cast.as_string::<i32>().iter().flatten();
+    texts.all(|s| s.chars().count() <= length)
+}
+
+/// The error of writing `value` in the words of a `COPY`, which names the
+/// place itself.
+fn in_copy(column: &ColumnSpec, value: Option<&str>, mut error: SfError) -> SfError {
+    if let (SfType::Varchar { length }, "100078") = (column.ty, error.code.as_str()) {
+        return SfError::new(
+            "100074",
+            "54000",
+            format!(
+                "User character length limit ({length}) exceeded by string '{}'",
+                value.unwrap_or_default()
+            ),
+        );
+    }
+    if let Some((_, reason)) = error.message.split_once(" with error: ") {
+        error.message = reason.to_string();
+    }
+    error
+}
+
+fn null_error() -> SfError {
+    SfError::new(
+        "100072",
+        "22000",
+        "NULL result in a non-nullable column".to_string(),
+    )
 }
 
 /// One stored value, for [`Target::row_values`].

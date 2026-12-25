@@ -32,6 +32,29 @@ def put(cur, path, location="@s", options=""):
     return [dict(zip(names, row)) for row in cur.fetchall()]
 
 
+def test_copy_goes_on_after_errors(cur, tmp_path):
+    src = tmp_path / "people.csv"
+    src.write_text("1,Ada,1815-12-10\nx,Grace,1906-12-09\n3,Edsger,someday\n")
+    put(cur, src)
+
+    def rows(options):
+        cur.execute(f"COPY INTO t FROM @s FILE_FORMAT = (TYPE = CSV) {options}")
+        names = [d[0] for d in cur.description]
+        return [dict(zip(names, row)) for row in cur.fetchall()]
+
+    errors = rows("VALIDATION_MODE = RETURN_ERRORS")
+    assert [(e["LINE"], e["CODE"], e["REJECTED_RECORD"]) for e in errors] == [
+        (2, 100038, "x,Grace,1906-12-09\n"),
+        (3, 100040, "3,Edsger,someday\n"),
+    ]
+    (skipped,) = rows("ON_ERROR = SKIP_FILE")
+    assert (skipped["status"], skipped["rows_loaded"], skipped["errors_seen"]) == ("LOAD_FAILED", 0, 2)
+    (loaded,) = rows("ON_ERROR = CONTINUE")
+    assert (loaded["status"], loaded["rows_loaded"], loaded["error_limit"]) == ("PARTIALLY_LOADED", 1, 3)
+    assert loaded["first_error"] == "Numeric value 'x' is not recognized"
+    assert cur.execute("select id from t").fetchall() == [(1,)]
+
+
 def test_put_list_copy_csv(cur, tmp_path):
     src = tmp_path / "people.csv"
     src.write_text("1,Ada,1815-12-10\n2,Grace,1906-12-09\n3,,\n")

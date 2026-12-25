@@ -116,6 +116,16 @@ pub struct Problem {
     pub field: usize,
 }
 
+/// A record that can't be read, when the others are.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unread {
+    /// What is wrong with it.
+    pub problem: Problem,
+    /// The line and the position in it where the next record starts, or the
+    /// file ends.
+    pub next: (u64, usize),
+}
+
 /// Why a file was not read.
 #[derive(Debug, Clone)]
 pub enum CsvError {
@@ -338,6 +348,15 @@ impl Reader<'_> {
         Some(text)
     }
 
+    /// Goes on to the next line, after a record that can't be read.
+    fn skip_line(&mut self) {
+        while let Some(c) = self.next() {
+            if c == '\n' {
+                break;
+            }
+        }
+    }
+
     fn record(&mut self) -> Result<Record, CsvError> {
         let line = self.line;
         self.record_line = line;
@@ -380,6 +399,36 @@ impl Reader<'_> {
 /// # Errors
 /// A [`Problem`] for a field whose enclosure doesn't end where a field can end.
 pub fn csv(text: &str, format: &CsvFormat, columns: usize) -> Result<Parsed, CsvError> {
+    records(text, format, columns, &mut |unread| {
+        Err(CsvError::Problem(unread.problem))
+    })
+}
+
+/// [`csv`] for a `COPY` that goes on after an error: the records that can be
+/// read, and those that can't. After one that can't, the next line starts a
+/// record (recorded 2026-12-25).
+///
+/// # Errors
+/// As [`csv`], but for a [`Problem`].
+pub fn csv_all(
+    text: &str,
+    format: &CsvFormat,
+    columns: usize,
+) -> Result<(Parsed, Vec<Unread>), CsvError> {
+    let mut unread = Vec::new();
+    let parsed = records(text, format, columns, &mut |found| {
+        unread.push(found);
+        Ok(())
+    })?;
+    Ok((parsed, unread))
+}
+
+fn records(
+    text: &str,
+    format: &CsvFormat,
+    columns: usize,
+    failed: &mut dyn FnMut(Unread) -> Result<(), CsvError>,
+) -> Result<Parsed, CsvError> {
     let mut reader = Reader {
         format,
         columns,
@@ -402,7 +451,15 @@ pub fn csv(text: &str, format: &CsvFormat, columns: usize) -> Result<Parsed, Csv
             reader.take_record_end();
             continue;
         }
-        records.push(reader.record()?);
+        match reader.record() {
+            Ok(record) => records.push(record),
+            Err(CsvError::Problem(problem)) => {
+                reader.skip_line();
+                let next = (reader.line, reader.character);
+                failed(Unread { problem, next })?;
+            }
+            Err(other) => return Err(other),
+        }
     }
     Ok(Parsed {
         records,
