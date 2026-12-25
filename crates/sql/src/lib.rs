@@ -21,6 +21,7 @@
 mod ambiguous;
 mod ctes;
 mod ddl;
+mod default_value;
 mod dml;
 mod dml_errors;
 mod generic;
@@ -53,6 +54,7 @@ use snowmock_catalog::{ColumnDef, CreateMode, TableKind};
 use snowmock_core::{SfError, SfResult, SfType, Value};
 use sqlparser::ast::Statement;
 
+pub use default_value::EngineExpr;
 pub use generic::ObjectAlter;
 pub use identifier_fn::{Named, resolve_identifiers};
 pub use limits::{is_large, stack_size};
@@ -64,7 +66,8 @@ pub use query::{
     column_name, engine_expr,
 };
 pub use sequence::{
-    NEXTVAL_FUNCTION, SequenceName, engine_expr_with_sequences, expr_sequences, nextval_call,
+    NEXTVAL_FUNCTION, Relation, SequenceName, default_reference, engine_expr_with_sequences,
+    expr_sequences, nextval_call,
 };
 pub use session::{SessionChange, SessionValue};
 pub use types::sf_type as type_of;
@@ -539,10 +542,16 @@ fn insert_statement(insert: sqlparser::ast::Insert, sql: &str) -> SfResult<Compi
     if !insert.into || insert.has_table_keyword {
         return Err(dml_errors::Tokens::of(sql).insert_target());
     }
+    // Snowflake has it in a MERGE only (recorded 2026-12-25).
+    if insert.by_name {
+        return Err(dml_errors::Tokens::of(sql).insert_by_name());
+    }
     let Some(source) = insert.source else {
         return Err(SfError::not_supported("INSERT without VALUES or SELECT"));
     };
-    let source = SqlQuery::new(*source, sql);
+    let mut source = *source;
+    default_value::mark_values(&mut source);
+    let source = SqlQuery::new(source, sql);
     let columns = insert
         .columns
         .iter()
@@ -930,7 +939,10 @@ mod tests {
                 name: name(&["ORDERS"]),
                 if_exists: false,
                 changes: vec![TableChange::AddColumn {
-                    column: ColumnDef::new("STATUS", SfType::TEXT),
+                    column: ColumnDef {
+                        declared: Some("STRING".into()),
+                        ..ColumnDef::new("STATUS", SfType::TEXT)
+                    },
                     if_not_exists: false,
                 }],
             }
@@ -1101,6 +1113,122 @@ mod tests {
         assert_eq!(
             properties.get("DEFAULT_ROLE").map(String::as_str),
             Some("ANALYST")
+        );
+    }
+
+    /// The facts about a function or view that its text gives, without the
+    /// `snowmock.` in front of their names, and its comment.
+    fn facts(sql: &str) -> (Vec<String>, Option<String>) {
+        let Compiled::CreateObject {
+            properties,
+            comment,
+            ..
+        } = compiled(sql)
+        else {
+            panic!("not generic")
+        };
+        let facts = properties
+            .iter()
+            .filter_map(|(k, v)| Some(format!("{}={v}", k.strip_prefix("snowmock.")?)));
+        (facts.collect(), comment)
+    }
+
+    #[test]
+    fn the_text_of_a_function_says_what_it_is() {
+        let (known, comment) = facts(
+            "create function f(x int, \"y \"\"z\" string default 'a') returns int as 'x + 1'",
+        );
+        assert_eq!(
+            known,
+            [
+                "arguments=(X NUMBER, y \"z VARCHAR)",
+                "body=x + 1",
+                "returns=NUMBER(38,0)"
+            ]
+        );
+        assert_eq!(comment, None);
+        let (known, comment) = facts(
+            "create or replace secure function js(a float) returns varchar(10) not null \
+             language javascript returns null on null input immutable memoizable \
+             comment = 'c' as $$ return 'as'; $$",
+        );
+        assert_eq!(
+            known,
+            [
+                "arguments=(A FLOAT)",
+                "body= return 'as'; ",
+                "language=JAVASCRIPT",
+                "memoizable=TRUE",
+                "null_call=FALSE",
+                "returns=VARCHAR(10)",
+                "volatility=IMMUTABLE"
+            ]
+        );
+        assert_eq!(comment.as_deref(), Some("c"));
+        assert_eq!(
+            facts(
+                "create function t() returns table (a number, b varchar) language python \
+                 runtime_version = '3.11' packages = ('numpy') handler = 'f' as 'x'"
+            )
+            .0,
+            [
+                "arguments=()",
+                "body=x",
+                "handler=f",
+                "language=PYTHON",
+                "packages=('numpy')",
+                "returns=TABLE (A NUMBER, B VARCHAR)",
+                "runtime_version=3.11"
+            ]
+        );
+        // A body without quotes, and types of several words.
+        assert_eq!(
+            facts(
+                "create procedure p() returns double precision language sql strict \
+                 execute as caller as begin return 1 end"
+            )
+            .0,
+            [
+                "arguments=()",
+                "body=begin return 1 end",
+                "language=SQL",
+                "null_call=FALSE",
+                "returns=FLOAT"
+            ]
+        );
+        assert_eq!(
+            facts("create function g() returns string as 'x'").0[2],
+            "returns=VARCHAR(134217728)"
+        );
+        assert_eq!(
+            facts(" create view v as\n select 1 ").0,
+            ["text=create view v as\n select 1"]
+        );
+    }
+
+    #[test]
+    fn secure_is_set_and_unset() {
+        for (sql, action) in [
+            ("alter view v set secure", ObjectAlter::Secure(true)),
+            (
+                "alter view if exists v unset secure",
+                ObjectAlter::Secure(false),
+            ),
+            (
+                "alter function f(int) set secure",
+                ObjectAlter::Secure(true),
+            ),
+        ] {
+            let Compiled::AlterObject { action: found, .. } = compiled(sql) else {
+                panic!("not generic")
+            };
+            assert_eq!(found, action, "{sql}");
+        }
+        assert_eq!(
+            compile("alter view v set secure, comment = 'x'")
+                .unwrap_err()
+                .code,
+            "001003"
         );
     }
 
@@ -1401,6 +1529,26 @@ mod tests {
         ] {
             // Recorded: `INTO`, and no `TABLE`.
             assert_eq!(compile(sql).unwrap_err().code, "001003", "{sql}");
+        }
+        for (sql, position) in [
+            ("insert into t by name select 1 as a", 14),
+            ("insert overwrite into t by name select 1 as a", 24),
+            ("insert into t (a, b) by name select 1 as a, 2 as b", 21),
+            ("insert into t by name values (1)", 14),
+            ("insert into \"by\" by name select 1 as a", 17),
+        ] {
+            let error = compile(sql).unwrap_err();
+            assert_eq!(
+                (error.code.as_str(), error.sqlstate.as_str()),
+                ("001003", "42000")
+            );
+            assert_eq!(
+                error.message,
+                format!(
+                    "SQL compilation error:\nsyntax error line 1 at position {position} unexpected 'by'."
+                ),
+                "{sql}"
+            );
         }
     }
 

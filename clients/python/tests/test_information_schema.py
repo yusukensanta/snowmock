@@ -35,7 +35,7 @@ def test_tables_lists_tables_and_views_of_every_schema(cur):
         " from information_schema.tables where table_schema != 'INFORMATION_SCHEMA' order by table_name"
     ).fetchall()
     assert rows == [
-        ("PY_INFO", "SHOP", "BIG_ORDERS", "VIEW", "NO", None),
+        ("PY_INFO", "SHOP", "BIG_ORDERS", "VIEW", None, None),
         ("PY_INFO", "SHOP", "Mixed Case", "BASE TABLE", "NO", 0),
         ("PY_INFO", "SHOP", "ORDERS", "BASE TABLE", "NO", 3),
         ("PY_INFO", "SHOP", "STAGING", "BASE TABLE", "YES", 0),
@@ -52,7 +52,9 @@ def test_tables_lists_tables_and_views_of_every_schema(cur):
 
 
 def test_another_database_is_read_by_its_name(cur):
-    rows = cur.execute("select table_name from py_info_other.information_schema.tables").fetchall()
+    rows = cur.execute(
+        "select table_name from py_info_other.information_schema.tables where table_schema = 'PUBLIC'"
+    ).fetchall()
     assert rows == [("ELSEWHERE",)]
     # Names are compared as they are stored: an unquoted name is upper case.
     assert cur.execute("select count(*) from information_schema.tables where table_name = 'orders'").fetchone() == (0,)
@@ -61,15 +63,15 @@ def test_another_database_is_read_by_its_name(cur):
 def test_columns_describes_each_column_like_dbt_reads_it(cur):
     rows = cur.execute(
         "select column_name, ordinal_position, data_type, is_nullable, column_default,"
-        " character_maximum_length, numeric_precision, numeric_scale, comment"
+        " character_maximum_length, numeric_precision, numeric_scale, comment, data_type_alias"
         " from information_schema.columns"
         " where table_schema ilike 'shop' and table_name ilike 'orders' order by ordinal_position"
     ).fetchall()
     assert rows == [
-        ("ID", 1, "NUMBER", "NO", None, None, 38, 0, None),
-        ("CUSTOMER", 2, "TEXT", "YES", "'nobody'", 100, None, None, "who bought"),
-        ("AMOUNT", 3, "NUMBER", "YES", None, None, 12, 2, None),
-        ("PLACED", 4, "TIMESTAMP_NTZ", "YES", None, None, None, None, None),
+        ("ID", 1, "NUMBER", "NO", None, None, 38, 0, None, "INT"),
+        ("CUSTOMER", 2, "TEXT", "YES", "'nobody'", 100, None, None, "who bought", "VARCHAR(100)"),
+        ("AMOUNT", 3, "NUMBER", "YES", None, None, 12, 2, None, "NUMBER(12,2)"),
+        ("PLACED", 4, "TIMESTAMP_NTZ", "YES", None, None, None, None, None, "TIMESTAMP_NTZ"),
     ]
 
 
@@ -92,8 +94,18 @@ def test_schemata_and_views(cur):
         ("PY_INFO", "PUBLIC", "NO"),
         ("PY_INFO", "SHOP", "NO"),
     ]
-    rows = cur.execute("select table_schema, table_name, is_secure, view_definition from information_schema.views").fetchall()
-    assert rows == [("SHOP", "BIG_ORDERS", "NO", None)]
+    rows = cur.execute(
+        "select table_schema, table_name, is_secure, view_definition from information_schema.views"
+        " where table_schema != 'INFORMATION_SCHEMA'"
+    ).fetchall()
+    assert rows == [
+        ("SHOP", "BIG_ORDERS", "NO", "create view big_orders as select id from orders where amount > 15")
+    ]
+    # The schema's own views are listed, as on Snowflake.
+    own = "select count(*) from information_schema.{} where table_schema = 'INFORMATION_SCHEMA' and table_name = 'TABLES'"
+    assert cur.execute(own.format("tables")).fetchone() == (1,)
+    assert cur.execute(own.format("views")).fetchone() == (1,)
+    assert cur.execute(own.format("columns")).fetchone() == (33,)
 
 
 def test_select_star_has_snowflakes_columns_and_a_timestamp(cur):
@@ -101,9 +113,9 @@ def test_select_star_has_snowflakes_columns_and_a_timestamp(cur):
         row = dict_cur.execute("select * from information_schema.tables where table_name = 'ORDERS'").fetchone()
         names = [d.name for d in dict_cur.description]
     assert names[:5] == ["TABLE_CATALOG", "TABLE_SCHEMA", "TABLE_NAME", "TABLE_OWNER", "TABLE_TYPE"]
-    assert names[-1] == "IS_CLUSTER_BY_AUTO" and len(names) == 31
+    assert names[-1] == "IS_CLUSTER_BY_AUTO" and len(names) == 33
     assert isinstance(row["CREATED"], datetime) and row["CREATED"].tzinfo is not None
-    assert row["LAST_ALTERED"] is None and row["IS_TEMPORARY"] == "NO" and row["BYTES"] > 0
+    assert row["LAST_ALTERED"] >= row["CREATED"] and row["IS_TEMPORARY"] == "NO" and row["BYTES"] > 0
 
 
 def test_the_schema_can_be_in_use(cur):
@@ -123,7 +135,7 @@ def test_databases_sequences_stages_file_formats_and_functions(cur):
     cur.execute("create function add_one(x number) returns number as 'x + 1'")
     assert cur.execute(
         'select sequence_name, start_value, next_value, "INCREMENT", ordered from information_schema.sequences'
-    ).fetchall() == [("ORDER_IDS", "100", "110", "10", "NO")]
+    ).fetchall() == [("ORDER_IDS", "100", "1100", "10", "NO")]
     assert cur.execute("select stage_name, stage_type, comment from information_schema.stages").fetchall() == [
         ("LANDING", "Internal Named", "raw files")
     ]
@@ -132,7 +144,7 @@ def test_databases_sequences_stages_file_formats_and_functions(cur):
     ).fetchall() == [("PIPES", "CSV", "|", 1)]
     assert cur.execute(
         "select function_name, argument_signature, is_secure from information_schema.functions"
-    ).fetchall() == [("ADD_ONE", "(NUMBER)", "NO")]
+    ).fetchall() == [("ADD_ONE", "(X NUMBER)", "NO")]
     names = [row[0] for row in cur.execute("select database_name from information_schema.databases").fetchall()]
     assert {"PY_INFO", "PY_INFO_OTHER"} <= set(names)
 
@@ -146,4 +158,4 @@ def test_what_snowmock_does_not_answer_fails(cur):
     assert missing.value.errno == 2003 and missing.value.sqlstate == "42S02"
     with pytest.raises(ProgrammingError) as read_only:
         cur.execute("insert into information_schema.tables (table_name) values ('X')")
-    assert read_only.value.errno == 2003
+    assert read_only.value.errno == 3001 and read_only.value.sqlstate == "42501"
