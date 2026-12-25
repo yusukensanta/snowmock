@@ -193,7 +193,7 @@ def test_errors(cur, tmp_path):
         cur.execute(f"PUT file://{src} @no_such_stage")
     assert failed.value.errno == 2003
     with pytest.raises(ProgrammingError) as failed:
-        cur.execute("COPY INTO t FROM @s FILE_FORMAT = (TYPE = JSON)")
+        cur.execute("COPY INTO t FROM @s FILE_FORMAT = (TYPE = AVRO)")
     assert "SNOWMOCK-0001" in str(failed.value) or failed.value.errno == 13
 
 
@@ -264,3 +264,33 @@ def test_remove(cur, tmp_path):
     assert cur.fetchall() == []
     cur.execute("LIST @s")
     assert cur.fetchall() == []
+
+
+def test_json_files(cur, tmp_path):
+    src = tmp_path / "events.json"
+    src.write_text('{"id": 1, "who": {"name": "Ada"}, "tags": ["x"]}\n{"id": 2, "name": "Grace"}\n')
+    put(cur, src)
+    cur.execute("create table raw (v variant)")
+    cur.execute("COPY INTO raw FROM @s FILE_FORMAT = (TYPE = JSON)")
+    assert cur.fetchone()[1:4] == ("LOADED", 2, 2)
+    cur.execute("select v:id::int, v:who.name::varchar, v:tags[0]::varchar from raw order by 1")
+    assert cur.fetchall() == [(1, "Ada", "x"), (2, None, None)]
+
+    cur.execute(
+        "COPY INTO t (id, name) FROM (SELECT $1:id, coalesce($1:name::varchar, $1:who.name::varchar) FROM @s) "
+        "FILE_FORMAT = (TYPE = JSON)"
+    )
+    cur.execute(
+        "COPY INTO t FROM @s FILE_FORMAT = (TYPE = JSON) "
+        "MATCH_BY_COLUMN_NAME = CASE_INSENSITIVE FORCE = TRUE"
+    )
+    cur.execute("select id, name from t order by id, name")
+    assert cur.fetchall() == [(1, "Ada"), (1, None), (2, "Grace"), (2, "Grace")]
+
+    broken = tmp_path / "broken.json"
+    broken.write_text('{"id": }')
+    put(cur, broken, "@s/broken/")
+    with pytest.raises(ProgrammingError) as e:
+        cur.execute("COPY INTO raw FROM @s/broken/ FILE_FORMAT = (TYPE = JSON)")
+    assert (e.value.errno, e.value.sqlstate) == (100069, "22P02")
+    assert "line 1, character 8\n  Row 0, column $1" in e.value.msg
