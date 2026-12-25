@@ -5,17 +5,17 @@
 //! them into files (`snowmock_exec::unload`), names the files and puts them
 //! into the stage store, where `LIST`, `GET` and `COPY INTO <table>` find
 //! them like uploaded ones. Nothing is stored before every file is written,
-//! so a statement that fails leaves no files.
+//! and when one can't be stored, those before it are removed again.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use snowmock_exec::unload::{self as files, CsvFormat, FileType, UnloadColumn, Unloading, Written};
 use snowmock_sql::stage::Unload;
 
 use super::{
-    CatalogExec, CatalogObject, Column, Compiled, Mode, OptionValue, Options, Output, SfError,
-    SfResult, SfType, Stage, StageStore, Transaction, Transfer, Value, bound, character, column,
-    csv_format, invalid, json_format, number, parameters, parquet_format, select, text,
+    Bind, CatalogExec, CatalogObject, Column, Compiled, Mode, OptionValue, Options, Output,
+    SfError, SfResult, SfType, Stage, StageStore, Transaction, Transfer, Value, bound, character,
+    column, csv_format, invalid, json_format, number, parameters, parquet_format, select, text,
     transaction,
 };
 
@@ -297,8 +297,18 @@ fn file_type(options: &Options) -> SfResult<(FileType, String)> {
     let (mut escape, mut escape_unenclosed) = (None, Some('\\'));
     // The options that mean the same as for reading.
     let mut shared = Options::new();
-    for (written, value) in options {
+    for (i, (written, value)) in options.iter().enumerate() {
         let key = written.to_ascii_uppercase();
+        let repeated = |(other, before): &(String, OptionValue)| {
+            other.eq_ignore_ascii_case(&key) && before != value
+                || key == "SNAPPY_COMPRESSION" && other.eq_ignore_ascii_case("COMPRESSION")
+                || key == "COMPRESSION" && other.eq_ignore_ascii_case("SNAPPY_COMPRESSION")
+        };
+        if options[..i].iter().any(repeated) {
+            return Err(SfError::not_supported(format!(
+                "a file format with several values for {key}"
+            )));
+        }
         if !known.contains(&key.as_str()) {
             return Err(not_of_type(written, &ty));
         }
@@ -364,7 +374,7 @@ fn file_type(options: &Options) -> SfResult<(FileType, String)> {
 /// snowmock writes only the default ones, so a column that another one would
 /// change is refused.
 fn check_output_formats(exec: &CatalogExec<'_>, columns: &[Column]) -> SfResult<()> {
-    let defaults = std::collections::BTreeMap::new();
+    let defaults = BTreeMap::new();
     for column in columns {
         let names: &[&str] = match column.ty {
             SfType::Date => &["DATE_OUTPUT_FORMAT"],
@@ -653,9 +663,11 @@ impl CatalogExec<'_> {
                 });
             }
         }
-        for (partition, rows) in groups {
+        for (at, (partition, rows)) in groups.into_iter().enumerate() {
             for (i, written) in unloading.files(&rows)?.into_iter().enumerate() {
-                let name = format!("{partition}/{stem}_0_0_{i}{ending}");
+                // Where Snowflake has a thread's number, the partition's: a GET
+                // puts the files of all directories into one.
+                let name = format!("{partition}/{stem}_0_{at}_{i}{ending}");
                 named.push(Named {
                     partition: Some(partition.clone()),
                     key: key(&name)?,
@@ -711,8 +723,17 @@ impl CatalogExec<'_> {
             &target.stem,
         )?;
         let rows = result_rows(&named, options.detailed);
+        let mut stored = Vec::with_capacity(named.len());
         for file in named {
-            stages.put(&file.key, file.written.bytes, None, self.now)?;
+            let put = stages.put(&file.key, file.written.bytes, None, self.now);
+            stored.push(file.key);
+            if let Err(e) = put {
+                for key in &stored {
+                    // The first error is the one to report.
+                    let _ = stages.remove(key);
+                }
+                return Err(e);
+            }
         }
         Ok(Output {
             columns,
@@ -720,6 +741,17 @@ impl CatalogExec<'_> {
             scan: result.scan,
         })
     }
+}
+
+fn without_missing(options: &mut Options, binds: &BTreeMap<usize, Bind>) {
+    options.retain_mut(|(_, value)| match value {
+        OptionValue::Bind(position) => binds.contains_key(position),
+        OptionValue::Options(inner) => {
+            without_missing(inner, binds);
+            true
+        }
+        _ => true,
+    });
 }
 
 /// [`super::run`], and `COPY INTO <location>`, which needs the statement's
@@ -738,15 +770,11 @@ pub(crate) fn run(
     let Compiled::Unload(mut unload) = compiled else {
         return super::run(exec, compiled, around, mode);
     };
-    if mode == Mode::Execute {
-        unload.options = bound(std::mem::take(&mut unload.options), exec.binds)?;
-    } else {
-        // A bind that a describe-only request doesn't have decides nothing
-        // about the statement but the columns of its result.
-        unload
-            .options
-            .retain(|(_, value)| !matches!(value, OptionValue::Bind(_)));
+    if mode == Mode::Describe {
+        // A describe-only request may lack binds; their options are left out.
+        without_missing(&mut unload.options, exec.binds);
     }
+    unload.options = bound(std::mem::take(&mut unload.options), exec.binds)?;
     let output = exec.unload(*unload, (user, stages), mode, query_id)?;
     Ok((output, None))
 }
@@ -771,7 +799,10 @@ mod tests {
         /// without compression, and the table `T`.
         fn new() -> Self {
             let clock = VirtualClock::starting_at(Timestamp::from_micros(1_798_178_400_000_000));
-            let svc = Service::new(Arc::new(clock));
+            Self::of(Service::new(Arc::new(clock)))
+        }
+
+        fn of(svc: Service) -> Self {
             let credentials = Credentials {
                 account: None,
                 user: Some("tester".into()),
@@ -1006,7 +1037,8 @@ mod tests {
         assert_eq!(out.rows.len(), 3);
         assert_eq!(
             f.list("@s"),
-            ["\\N", "k=x", "k=y"].map(|p| format!("s/part/{p}/data_{id}_0_0_0.csv"))
+            [("\\N", 2), ("k=x", 0), ("k=y", 1)]
+                .map(|(p, at)| format!("s/part/{p}/data_{id}_0_{at}_0.csv"))
         );
         let mut lines: Vec<_> = f.text("@s/part/k=x/").lines().map(String::from).collect();
         // The order of rows is not kept.
@@ -1131,7 +1163,14 @@ mod tests {
         let back = f.run("select * from back").rows;
         let before = f.run("select * from ty").rows;
         assert_eq!(back[0][..6], before[0][..6]);
-        assert_eq!(back[0][8], before[0][8]);
+        // Read as text, because a string that is inserted into a BINARY column
+        // isn't read as hexadecimal yet.
+        f.run("create table bytes (bi varchar)");
+        f.run(
+            "COPY INTO bytes FROM @s/pt/ FILE_FORMAT = (FORMAT_NAME = pq) \
+             MATCH_BY_COLUMN_NAME = CASE_SENSITIVE",
+        );
+        assert_eq!(f.texts("select bi from bytes"), [["AB"]]);
         // Times keep milliseconds.
         assert_eq!(back[0][6], Value::Time(11_045_678_000_000));
         assert_eq!(back[0][7], Value::TimestampNtz(1_577_934_245_123_000_000));
@@ -1155,6 +1194,12 @@ mod tests {
                 ["a_0_0_0.csv", "1049000", "1049"],
                 ["a_0_0_1.csv", "951000", "951"]
             ]
+        );
+        let id = f.run("COPY INTO @s/p/ FROM big PARTITION BY ('q') MAX_FILE_SIZE = 10");
+        let id = id.query_id;
+        assert_eq!(
+            f.list("@s/p/"),
+            [0, 1].map(|i| format!("s/p/q/data_{id}_0_0_{i}.csv"))
         );
         let e = f.error("COPY INTO @s/b FROM big MAX_FILE_SIZE = 10 SINGLE = TRUE");
         assert_eq!((&*e.0, &*e.1), ("100083", "22000"));
@@ -1299,6 +1344,8 @@ mod tests {
             "FILE_FORMAT = (DATE_FORMAT = 'DD.MM.YYYY')",
             "FILE_FORMAT = (RECORD_DELIMITER = ';')",
             "FILE_FORMAT = (FIELD_DELIMITER = '||')",
+            "FILE_FORMAT = (TYPE = PARQUET TYPE = CSV)",
+            "FILE_FORMAT = (TYPE = PARQUET COMPRESSION = NONE SNAPPY_COMPRESSION = TRUE)",
         ] {
             let e = f.error(&format!("COPY INTO @s FROM t {options}"));
             assert_eq!(e.0, "SNOWMOCK-0001", "{options}");
@@ -1335,7 +1382,7 @@ mod tests {
     fn queries_with_binds_and_without_tables() {
         let f = Fixture::new();
         let binds = [(1, "z"), (2, "TRUE")]
-            .map(|(i, v)| (i, crate::Bind::new("TEXT", Some(v))))
+            .map(|(i, v)| (i, Bind::new("TEXT", Some(v))))
             .into();
         f.svc
             .execute_with_binds(
@@ -1354,8 +1401,37 @@ mod tests {
             "COPY INTO @s/c FROM (WITH x AS (SELECT 7 a) SELECT * FROM x) PARTITION BY (a || 'x')",
         );
         assert_eq!(f.text("@s/c/7x/"), "7\n");
+        let binds = [(1, "z"), (2, "k=")]
+            .map(|(i, v)| (i, Bind::new("TEXT", Some(v))))
+            .into();
+        f.svc
+            .execute_with_binds(
+                &f.token,
+                "COPY INTO @s/p FROM (SELECT ? v) PARTITION BY (? || v)",
+                &binds,
+            )
+            .unwrap();
+        assert_eq!(f.text("@s/p/k=z/"), "z\n");
         f.run("COPY INTO @s/d FROM (SELECT 1 a, 2 a) HEADER = TRUE");
         assert_eq!(f.text("@s/d"), "A,A\n1,2\n");
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_stored_takes_the_others_with_it() {
+        let dir = std::env::temp_dir().join(format!("snowmock-unload-{}", uuid::Uuid::new_v4()));
+        let svc = Service::with_storage(
+            Arc::new(VirtualClock::starting_at(Timestamp::from_micros(0))),
+            Arc::new(snowmock_catalog::MemoryStore::default()),
+            snowmock_storage::PartitionStore::local(&dir).unwrap(),
+        );
+        let f = Fixture::of(svc);
+        f.run("COPY INTO @s/ok FROM t");
+        // A file system's names have at most 255 bytes.
+        let sql = "COPY INTO @s/p FROM (SELECT 'a' p UNION ALL SELECT repeat('x', 300)) \
+                   PARTITION BY (p)";
+        f.error(sql);
+        assert_eq!(f.list("@s"), ["s/ok_0_0_0.csv"]);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -1363,13 +1439,18 @@ mod tests {
         let f = Fixture::new();
         let described = f
             .svc
-            .describe(
-                &f.token,
-                "COPY INTO @s FROM t",
-                &std::collections::BTreeMap::new(),
-            )
+            .describe(&f.token, "COPY INTO @s FROM t", &BTreeMap::new())
             .unwrap();
         assert_eq!(described.columns.len(), 3);
+        let sql = "COPY INTO @s FROM t PARTITION BY (id) DETAILED_OUTPUT = ? \
+                   FILE_FORMAT = (COMPRESSION = ?)";
+        for (binds, columns) in [
+            (BTreeMap::new(), 3),
+            ([(1, Bind::new("TEXT", Some("TRUE")))].into(), 4),
+        ] {
+            let out = f.svc.describe(&f.token, sql, &binds).unwrap();
+            assert_eq!(out.columns.len(), columns);
+        }
         assert_eq!(described.rows, Vec::<Vec<Value>>::new());
         assert_eq!(f.list("@s"), Vec::<String>::new());
     }

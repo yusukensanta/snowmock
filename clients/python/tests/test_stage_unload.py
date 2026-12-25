@@ -84,12 +84,15 @@ def test_partitions_and_detailed_output(cur, tmp_path):
         "FILE_SIZE",
         "ROW_COUNT",
     ]
-    assert sorted(cur.fetchall()) == [
-        (f"id={i}", f"id={i}/data_{query_id}_0_0_0.json", 9, 1) for i in (1, 2, 3)
+    files = cur.fetchall()
+    assert all(name.startswith(f"{p}/data_{query_id}_") for p, name, _, _ in files)
+    assert sorted((p, size, rows) for p, _, size, rows in files) == [
+        (f"id={i}", 9, 1) for i in (1, 2, 3)
     ]
-    cur.execute(f"GET @s/by/id=2/ file://{tmp_path}")
-    (file,) = tmp_path.iterdir()
-    assert json.loads(file.read_text()) == {"id": 2}
+    # GET puts the files of all directories into one, so their names differ.
+    cur.execute(f"GET @s/by/ file://{tmp_path}")
+    loaded = [json.loads(file.read_text())["id"] for file in tmp_path.iterdir()]
+    assert sorted(loaded) == [1, 2, 3]
 
 
 def test_existing_files_need_overwrite(cur):

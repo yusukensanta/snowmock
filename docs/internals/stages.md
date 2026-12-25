@@ -48,7 +48,7 @@ The path of a file, from the driver to a table:
    - The statement's query is an ordinary query of the engine; a table is `SELECT *` from it. With `PARTITION BY`, the query goes into a `WITH`, and the partition is one more column over it: `WITH q AS (<query>) SELECT *, (<expr>) FROM q`.
    - Before the query runs, the stage is searched for files that are in the way, unless `OVERWRITE = TRUE` or the names have the query's id in them. With `SINGLE = TRUE` that is the one file of the name, otherwise every file whose path starts with the location's path (with `data` after a `/`).
    - `snowmock-exec` turns the rows into the bytes of one or more files. A CSV or JSON file is full once it has `MAX_FILE_SIZE` bytes, measured after compression as far as the compressor has given them out; a Parquet file is checked after every 4,096 rows.
-   - The files get their names and go to the stage store together, after the last one is written. So a statement that fails leaves nothing behind, and the files are in the same place as uploaded ones.
+   - The files get their names and go to the stage store together, after the last one is written. When one can't be stored, those before it are removed again (a file that `OVERWRITE` replaced is lost then). The files are in the same place as uploaded ones.
 
     | Statement | File |
     | --- | --- |
@@ -56,9 +56,9 @@ The path of a file, from the driver to a table:
     | `@s/dir/p` | `dir/p_0_0_0.csv.gz` |
     | `@s/dir/p.csv` with `SINGLE = TRUE` | `dir/p.csv` |
     | `@s/p` with `INCLUDE_QUERY_ID = TRUE` | `p/data_<query id>_0_0_0.csv.gz` |
-    | `@s/p PARTITION BY (x)` | `p/<x>/data_<query id>_0_0_0.csv.gz` |
+    | `@s/p PARTITION BY (x)` | `p/<x>/data_<query id>_0_<n>_0.csv.gz`, `<n>` counting the partitions |
 
-    The last number counts the files. The end is `.csv` or `.json` or the `FILE_EXTENSION` in lower case, then `.gz`; for Parquet `.snappy.parquet` or `.parquet`.
+    The last number counts the files that `MAX_FILE_SIZE` makes. The end is `.csv` or `.json` or the `FILE_EXTENSION` in lower case, then `.gz`; for Parquet `.snappy.parquet` or `.parquet`.
 
 A name can be given as `IDENTIFIER('db.schema.t')` or `IDENTIFIER(?)` in any statement, not only these: `snowmock-sql` (`identifier_fn.rs`) replaces the call by the quoted name before the statement is compiled, and reads the string as an object name, so nothing else can come out of a bind. A `?` can also stand for the value of an option (`ON_ERROR = ?`). This is what the Python connector's `write_pandas` sends: a temporary stage named by a bind, `PUT` of Parquet files, and a `COPY` with `$1:"column"` for each column.
 
@@ -79,8 +79,11 @@ Options of `COPY INTO <location>`: `FILE_FORMAT`, `HEADER`, `SINGLE`, `OVERWRITE
 - **Parquet needs a mapping.** A Parquet file is loaded by a transformation or by `MATCH_BY_COLUMN_NAME`. Loading whole records into one `VARIANT` column is refused, and so are nested columns (lists, structs, maps), `USE_LOGICAL_TYPE = FALSE` and a `$1` without an element. A file with two columns that match one target column (`id` and `ID` without regard to case) is refused, and so is a value that doesn't fit the text form, such as a timestamp beyond the year 2262. Avro, ORC and XML files are refused.
 - **`INFER_SCHEMA` has one form.** Only `SELECT * FROM TABLE(INFER_SCHEMA(LOCATION => …, FILE_FORMAT => …))` with two strings or binds is known, for Parquet files whose columns of one name have one type. A column list, a `WHERE`, the other arguments (`FILES`, `IGNORE_CASE`, `MAX_FILE_COUNT`, …), CSV and JSON files, and its use in `CREATE TABLE … USING TEMPLATE` are not supported. A column of only NULLs has no type in the file and is refused. 
 - **A temporary stage outlives its session.** `TEMPORARY` is stored and has no effect ([generic objects](generic-objects.md)), so the stages that `write_pandas` creates stay, empty after its `PURGE = TRUE`.
-- **An unload has one thread.** The first two numbers of a file's name are always `0_0`, where Snowflake counts threads (`_03_6_0` with `PARTITION BY`), and all rows of a partition are in one file until it is full. So the files are split elsewhere than on Snowflake, and with gzip or Parquet, whose output is not Snowflake's byte for byte, `output_bytes` can differ. The query's result is held in memory. With `PARTITION BY`, an `ORDER BY` in the query is not kept. A query that the engine can't run fails here as anywhere, and one without a table always goes to the engine, so `COPY INTO @s FROM (SELECT CURRENT_USER())` is `002140`.
+- **An unload has one thread.** Where Snowflake's file names count threads (`_03_6_0` with `PARTITION BY`), the first number is always 0 and the second is 0 or the partition's number, so that a `GET` of several partitions into one directory doesn't overwrite a file; Snowflake can give files of two partitions one name (recorded). And all rows of a partition are in one file until it is full. So the files are split elsewhere than on Snowflake, and with gzip or Parquet, whose output is not Snowflake's byte for byte, `output_bytes` can differ. The query's result is held in memory. With `PARTITION BY`, an `ORDER BY` in the query is not kept. A query that the engine can't run fails here as anywhere, and one without a table always goes to the engine, so `COPY INTO @s FROM (SELECT CURRENT_USER())` is `002140`.
 - **Unloading refuses** (`SNOWMOCK-0001`) the compressions other than gzip and Snappy, `VALIDATION_MODE`, a `RECORD_DELIMITER` other than a line feed, delimiters of several characters, formats for dates, times and binary values, and a path with an empty, `.` or `..` part, which Snowflake writes as it is (`@s//w`, or a partition value that ends with `/`). A `DATE_OUTPUT_FORMAT`, `TIME_OUTPUT_FORMAT` or `TIMESTAMP_…_OUTPUT_FORMAT` that the session has set changes CSV files on Snowflake (recorded); here the statement is refused when it has a column that this concerns. `PARTITION BY` over a query that has two columns of one name fails; Snowflake runs it.
+- **What an unload loses.** A CSV value at the end of a line that ends with a carriage return, outside the enclosing character, is loaded without it, and the empty line that a JSON file has for NULL is no record when the file is loaded. The files are as recorded; loading them back wasn't.
+- **A string that goes to a `BINARY` column** is stored as its UTF-8 bytes, not read as hexadecimal, by `INSERT … VALUES` and by `COPY INTO <table>`. So binary values that are unloaded don't come back (#452).
+- **A file format with two values for one option**, or with both `COMPRESSION` and `SNAPPY_COMPRESSION`, is refused in an unload; what Snowflake does isn't recorded.
 - **`PARTITION BY (NULL)`** without a type fails on Snowflake (`002329`, `Partitioning expression needs to be a string, found data type 'NULL'`); here it is a partition like any NULL.
 - **Only CSV, JSON and Parquet, and only `ON_ERROR = ABORT_STATEMENT`.** Any other file type, `ON_ERROR` value, copy option (`VALIDATION_MODE`, `SIZE_LIMIT`, …) or file format option that is not listed above, or not at its default, fails with `SNOWMOCK-0001` instead of being ignored.
 - **String constants** in these statements have Snowflake's escape sequences (recorded), so a backslash before any other character is dropped: `PATTERN = '.*\.csv'` is the pattern `.*.csv`.
@@ -164,6 +167,7 @@ Protocol (record the raw response, for example with the connector's debug log):
 `COPY INTO <location>`:
 
 - [ ] `statementTypeId` of `COPY INTO @s FROM t`. snowmock: `0x3700`.
+- [ ] Unload `('a', 'x\r')` to CSV and an SQL NULL to JSON, and load both files. snowmock: `x`, and one row less.
 
 ## Try it
 
