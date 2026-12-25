@@ -636,14 +636,17 @@ impl CatalogExec<'_> {
         match typed {
             None => insert(sql, positions, tables),
             Some(typed) => insert(sql, positions.clone(), tables.clone()).map_err(|error| {
-                if !is_conversion(&error) {
-                    return error;
-                }
                 // Snowflake's error depends on the type that the value has
-                // before it becomes the column's. Only errors of writing a
-                // column count: the engine also fails on lists of mixed types.
+                // before it becomes the column's: whether the column takes
+                // that type, or why the value doesn't convert. Nothing else
+                // counts, as the engine also fails on lists of mixed types.
                 match insert(typed, positions, tables) {
-                    Err(own) if own.code == "002023" || is_conversion(&own) => own,
+                    Err(own)
+                        if matches!(own.code.as_str(), "002023" | "001010")
+                            || (is_conversion(&error) && is_conversion(&own)) =>
+                    {
+                        own
+                    }
                     _ => error,
                 }
             }),
@@ -689,7 +692,12 @@ impl CatalogExec<'_> {
         let (d, s, t) = self.resolve_table(table, "TRUNCATE TABLE")?;
         if self.store.table(&d, &s, &t)?.is_none() {
             // IF EXISTS is about the table, not about its schema.
-            if s != "INFORMATION_SCHEMA" && self.store.schema(&d, &s)?.is_none() {
+            let exists = if s == "INFORMATION_SCHEMA" {
+                self.store.database(&d)?.is_some()
+            } else {
+                self.store.schema(&d, &s)?.is_some()
+            };
+            if !exists {
                 return Err(does_not_exist("Schema", &format!("{d}.{s}")));
             }
             return if if_exists {

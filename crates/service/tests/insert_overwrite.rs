@@ -293,5 +293,24 @@ fn truncate_looks_for_the_schema_and_then_for_the_table() {
     s.run("truncate table if exists information_schema.nope");
     s.run("truncate table if exists nope");
     assert_eq!(s.code("truncate table nope"), "002003");
-    assert_eq!(s.code("truncate table if exists nowhere.nope"), "002003");
+    for table in ["nowhere.nope", "nodb.public.x", "nodb.information_schema.x"] {
+        let sql = format!("truncate table if exists {table}");
+        assert_eq!(s.code(&sql), "002003", "{sql}");
+    }
+}
+
+#[test]
+fn a_values_list_reports_a_type_that_the_column_does_not_take() {
+    let s = session();
+    s.run("create table t (a timestamp_ntz, b varchar(2))");
+    for (insert, code) in [
+        ("(a) values ('12:00:00'::time)", "001010"),
+        ("(a) select '12:00:00'::time", "001010"),
+        ("(b) values (x'aabbcc')", "002023"),
+        ("(b) values (x'616263')", "002023"),
+        ("(b) select x'616263'", "002023"),
+        ("(b) values ('abc')", "100078"),
+    ] {
+        assert_eq!(s.code(&format!("insert into t {insert}")), code, "{insert}");
+    }
 }
