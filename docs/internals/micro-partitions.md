@@ -18,7 +18,7 @@ The work follows Snowflake's three layers. Each layer's crate does only its own 
 
 1. **`snowmock-storage` (storage).** `PartitionStore::write` splits rows into partitions of at most `rows_per_partition` rows (100 000 by default; snowmock counts rows instead of bytes, so tests can make many small partitions).
    - Each partition is written as one Parquet file `partitions/<uuid>.parquet` in an `object_store`: files under `--data-dir`, otherwise memory.
-   - It returns each partition's statistics: min, max and NULL count per column, computed with Arrow's comparators and rendered as text.
+   - It returns each partition's statistics: min, max and NULL count per column, computed with Arrow's comparators and rendered as text. A `VARIANT`, `OBJECT` or `ARRAY` column has a NULL count and no min or max ([semi-structured](semi-structured.md)).
    - **Column ids.** Each file column carries the catalog's column id as its Parquet field id, and the statistics record it too ([ADR 0009](../adr/0009-column-ids-in-partitions.md)). A partition keeps the columns it was written with; `ADD COLUMN` and `DROP COLUMN` only change the catalog.
 2. **`snowmock-catalog` (cloud services).** `add_partitions` appends partitions to a table, and `partitions` returns the current version in insertion order.
    - `replace_partitions` swaps the whole list for another: the version that `DELETE`, `UPDATE` and `TRUNCATE` write. It can be told which list the new one was computed from, and then does nothing when the table's list is another by now.
@@ -92,7 +92,7 @@ Run on 2026-12-25 against Snowflake 10.44 (AWS). The statements and their answer
 ## Not verified against Snowflake
 
 - [ ] Array binds (`executemany`) with `INSERT OVERWRITE INTO t VALUES (?, ?)`. snowmock: one overwrite that keeps every bound row, and a describe that says array binds are supported.
-- [ ] A statement that runs while another overwrites the table. snowmock: the overwrite replaces whatever the table holds when it finishes, also rows that were added while it ran.
+- [ ] A statement that runs while another overwrites the table. snowmock: the overwrite replaces whatever the table holds when it finishes, also rows that were added while it ran. When its source reads the table itself, it starts again instead, like an `UPDATE`.
 
 ## Try it
 

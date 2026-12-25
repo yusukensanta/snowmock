@@ -10,11 +10,12 @@
 mod catalog_exec;
 mod data_exec;
 mod gate;
+mod info_schema;
 mod stage_exec;
 mod txn;
 mod variables;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -737,7 +738,7 @@ impl Service {
                 (out.0, out.1, None)
             }
             Compiled::SetVariablesFromQuery { names, query } => {
-                let session = &mut *s;
+                let (session, now) = (&mut *s, self.clock.now());
                 let exec = catalog_exec::CatalogExec {
                     store: self.catalog.as_ref(),
                     engine: &self.engine,
@@ -745,14 +746,14 @@ impl Service {
                     context: &mut session.context,
                     session_parameters: &session.parameters,
                     variables: &session.variables,
-                    now: self.clock.now(),
+                    now,
                     large: &self.large,
                     turn: Cell::new(turn),
+                    held: RefCell::default(),
                 };
                 let evaluated = exec.set_values(query, names.len(), mode).map_err(with_id)?;
                 drop(exec);
                 if let Some(values) = evaluated {
-                    let now = self.clock.now();
                     for (name, (value, ty)) in names.into_iter().zip(values) {
                         variables::set(&mut session.variables, name, value, ty, now);
                     }
@@ -790,6 +791,7 @@ impl Service {
                     now: self.clock.now(),
                     large: &self.large,
                     turn: Cell::new(turn),
+                    held: RefCell::default(),
                 };
                 let around = (session.user.as_str(), &self.stages, &session.txn);
                 let (out, asked) =

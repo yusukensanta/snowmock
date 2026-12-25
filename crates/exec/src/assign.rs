@@ -11,7 +11,7 @@ use arrow::datatypes::{DataType, Decimal128Type, Field, Float64Type, TimeUnit};
 use arrow::util::display::{ArrayFormatter, FormatOptions};
 use snowmock_core::{SfError, SfResult, SfType};
 
-use crate::{ColumnSpec, cast, ltz, now, sf_type_of, sized};
+use crate::{ColumnSpec, cast, ltz, now, sf_type_of, sized, variant};
 
 /// The table that a statement writes to.
 #[derive(Debug, Clone, Default)]
@@ -40,6 +40,10 @@ fn check_type(column: &ColumnSpec, from: SfType) -> SfResult<()> {
     );
     let is_number = matches!(from, SfType::Number { .. } | SfType::Float);
     let is_text = matches!(from, SfType::Varchar { .. });
+    // Snowflake converts it, snowmock doesn't yet: [`Target::stored`] says so.
+    if from == SfType::Variant && !matches!(column.ty, SfType::Binary { .. }) {
+        return Ok(());
+    }
     let takes = match column.ty {
         SfType::Number { .. } | SfType::Float => is_number || is_text,
         SfType::Varchar { .. } => {
@@ -64,7 +68,7 @@ fn check_type(column: &ColumnSpec, from: SfType) -> SfResult<()> {
                 || (is_timestamp && !matches!(from, SfType::TimestampTz { .. }))
         }
         SfType::Binary { .. } => is_text || matches!(from, SfType::Binary { .. }),
-        // Columns that can't hold data yet, which fails elsewhere.
+        // Semi-structured columns check their values themselves ([`variant::store`]).
         _ => true,
     };
     if takes {
@@ -253,6 +257,15 @@ impl Target {
             .columns
             .get(at)
             .ok_or_else(|| SfError::internal("no such column"))?;
+        if let Some(kind) = variant::Kind::of_sf(column.ty) {
+            return variant::store(kind, from);
+        }
+        if variant::Kind::of(from.data_type()).is_some() {
+            return Err(SfError::not_supported(format!(
+                "writing a VARIANT to a {} column without a cast",
+                column.ty
+            )));
+        }
         let cast = ltz::convert(from, to, zone, false).map_err(|_| {
             let error = conversion_error(column, from, |one| {
                 ltz::convert(one, to, zone, false).is_ok()

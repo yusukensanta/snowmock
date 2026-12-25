@@ -38,7 +38,7 @@ snowmock follows Snowflake's three layers. Each crate has a rank in [`layers.tom
 | | `node` | Runs snowmock inside a Node.js process | Empty (M8) |
 | Cloud services | `service` | Sessions and the life of a query | In use |
 | | `sql` | Parses Snowflake SQL and prepares it for the engine | In use |
-| | `catalog` | Metadata of all objects, in memory or SQLite | In use |
+| | `catalog` | Metadata of all objects, in memory or SQLite, and the rows of `SHOW` and of `INFORMATION_SCHEMA` views | In use |
 | | `optimizer` | Answers from metadata alone, result cache | Empty (M2) |
 | | `txn` | Transactions over table versions | Empty (M4) |
 | | `governance` | Roles, privileges and policies | Empty (M5) |
@@ -49,9 +49,10 @@ snowmock follows Snowflake's three layers. Each crate has a rank in [`layers.tom
 | Storage | `storage` | Immutable Parquet partitions with statistics | In use |
 | Foundation | `core` | Clock, errors, identifiers and types | In use |
 
-Two parts of the first plan have changed:
+Three parts of the first plan have changed:
 
 - **SQL functions stay in `exec`.** The plan had a `functions` crate for them ([ADR 0010](adr/0010-functions-in-exec.md)).
+- **`INFORMATION_SCHEMA` views of catalog objects are in `catalog`, not `telemetry`,** and reach the engine as rows held in memory ([ADR 0012](adr/0012-information-schema-as-held-rows.md)). `telemetry` keeps what needs a history.
 - **Pruning is in `exec`, not `optimizer`,** because it needs typed filters ([ADR 0008](adr/0008-pruning-in-the-engine.md)).
 
 ### How a query runs
@@ -133,7 +134,7 @@ Done when a query profile shows pruned partitions.
 - 🟡 Snowflake's error codes
 - ⬜ `DATEADD`, `DATEDIFF`, `TO_NUMBER`, `LISTAGG` and many other common functions
 - ⬜ Format strings in `TO_CHAR`, `TO_DATE` and `TO_TIMESTAMP` (#355)
-- ⬜ `VARIANT`, `OBJECT`, `ARRAY`, path access and `FLATTEN`
+- 🟡 `VARIANT`, `OBJECT` and `ARRAY` columns, `PARSE_JSON`, `TO_JSON` and casts ([semi-structured](internals/semi-structured.md), [ADR 0012](adr/0012-semi-structured-values-as-json-text.md)); path access, comparison, the constructors and `FLATTEN` are missing
 - ⬜ `TABLE(…)` functions, `PIVOT`, `TOP`, `LIKE ANY`
 - 🟡 User-defined functions and procedures are stored, and can't be called
 - ⬜ `EXECUTE IMMEDIATE`
@@ -173,7 +174,8 @@ Done when the scheduler tests pass on the virtual clock.
 
 ### M7 Monitoring (#26) 🟡
 
-- ⬜ Event log, `INFORMATION_SCHEMA`, `ACCOUNT_USAGE`
+- 🟡 `INFORMATION_SCHEMA`: `TABLES`, `COLUMNS`, `SCHEMATA` and `VIEWS` can be queried ([information-schema](internals/information-schema.md)); the other views and the table functions are missing
+- ⬜ Event log, `ACCOUNT_USAGE`
 - 🟡 Resource monitors, event tables and notification integrations are stored, and have no effect
 - ⬜ Traces, metrics and dashboards
 

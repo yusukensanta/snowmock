@@ -229,3 +229,41 @@ fn a_rollback_brings_the_overwritten_rows_back() {
     s.run("commit");
     assert_eq!(s.rows("select * from t order by id"), ["2|10", "3|20"]);
 }
+
+/// Every order of the statements keeps every row, so none may be missing.
+#[test]
+fn an_overwrite_from_the_table_itself_keeps_what_others_write_meanwhile() {
+    let s = session();
+    s.run("create table busy (id int)");
+    s.run("insert into busy values (0)");
+    // A session runs one statement at a time.
+    let credentials = Credentials {
+        account: None,
+        user: Some("other".into()),
+    };
+    let other = s
+        .svc
+        .login(&credentials, &RequestedContext::default())
+        .unwrap()
+        .session_token;
+    let done = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                // It gives up when the table changes again and again.
+                let _ = s.svc.execute(
+                    &other,
+                    "insert overwrite into d.public.busy select id from d.public.busy",
+                );
+            }
+        });
+        for id in 1..=60 {
+            s.run(&format!("insert into d.public.busy values ({id})"));
+        }
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+    });
+    assert_eq!(
+        s.rows("select count(*), count(distinct id) from busy"),
+        ["61|61"]
+    );
+}

@@ -112,6 +112,7 @@ Warehouses, account roles and users are tested with apply, plan and destroy. Oth
 | Terraform provider | Tested in CI with warehouses, account roles and users |
 | Go driver, Snowflake CLI, other clients | Not tested |
 | Databases, schemas and tables, `SHOW`, `DESCRIBE` | Works, with gaps |
+| `INFORMATION_SCHEMA.TABLES`, `COLUMNS`, `SCHEMATA` and `VIEWS` | Can be queried in every database; other views are not yet there; see the [information schema note](docs/internals/information-schema.md) |
 | `INSERT` and `SELECT`: joins, CTEs, window functions, `QUALIFY` | Works, with gaps |
 | Number types, casts and arithmetic | Compared with a real Snowflake account; [known differences](docs/compatibility.md) are listed |
 | Warehouses, roles and users | Stored, but nothing runs on a warehouse, permissions are not checked, and `GRANT` fails |
@@ -123,7 +124,7 @@ Warehouses, account roles and users are tested with apply, plan and destroy. Oth
 | Transactions | `BEGIN`, `COMMIT` and `ROLLBACK` work for one session; other sessions see uncommitted changes |
 | Time Travel, cloning | Not yet |
 | `VARIANT`, `OBJECT`, `ARRAY`, `FLATTEN` | Not yet |
-| `COPY INTO <location>`, loading JSON, `INFORMATION_SCHEMA` | Not yet |
+| `COPY INTO <location>`, loading JSON | Not yet |
 | Many functions, including `DATEADD`, `DATEDIFF` and `LISTAGG` | Not yet |
 
 Most unsupported statements and functions fail with an error. Some SQL is accepted but behaves differently from Snowflake:

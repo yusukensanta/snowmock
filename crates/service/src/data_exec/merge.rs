@@ -10,12 +10,9 @@ use snowmock_core::{SfError, SfResult, Value};
 use snowmock_exec::{MergeAction, TableInput, stack_for};
 use snowmock_sql::{Merge, MergeClause, MergeStatement, engine_expr, is_large, stack_size};
 
-use super::{COUNT, column_positions, written_table};
+use super::{CHANGE_ATTEMPTS, COUNT, column_positions, partition_paths, written_table};
 use crate::Column;
 use crate::catalog_exec::{CatalogExec, Output};
-
-/// How often a statement starts again because the table changed under it.
-const CHANGE_ATTEMPTS: usize = 16;
 
 /// The engine's actions for a statement's clauses over `target`, and the
 /// columns of `target` whose DEFAULT the source has to compute as well: an
@@ -256,7 +253,7 @@ impl CatalogExec<'_> {
             let sql = self.with_defaults(sql, &target, &defaults)?;
             // The version that the engine reads is the one that must still be
             // current when the next one replaces it.
-            let read: Vec<String> = input.partitions.iter().map(|p| p.path.clone()).collect();
+            let read = partition_paths(&input);
             let planning = self.planning(stack_for(&sql, &tables));
             let merged = self.engine.merge_as(
                 written_table(&input),

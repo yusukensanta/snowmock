@@ -33,6 +33,7 @@ mod exact_statistics;
 mod grand_totals;
 mod guard;
 mod guarded_filter;
+mod held;
 mod hidden_aliases;
 mod iff;
 mod in_names;
@@ -64,6 +65,7 @@ mod time_scale;
 mod timestamp_scale;
 mod timestamp_tz;
 mod unions;
+pub mod variant;
 mod week;
 mod widen;
 mod widths;
@@ -101,6 +103,7 @@ use snowmock_storage::{PartitionInfo, PartitionStore};
 use tokio::runtime::Handle;
 
 pub use assign::Target;
+pub use held::HeldTable;
 pub use merge::{Merge, MergeAction, Merged};
 pub use table::ScanStats;
 use table::{ScanCounter, SnowTable};
@@ -547,7 +550,10 @@ pub fn arrow_type(ty: SfType) -> SfResult<DataType> {
         SfType::TimestampLtz { .. } => {
             DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into()))
         }
-        other => {
+        SfType::Variant => variant::Kind::Variant.data_type(),
+        SfType::Object => variant::Kind::Object.data_type(),
+        SfType::Array => variant::Kind::Array.data_type(),
+        other @ SfType::TimestampTz { .. } => {
             return Err(SfError::not_supported(format!(
                 "{other} columns in table data (planned)"
             )));
@@ -702,6 +708,7 @@ fn context(
     ctx.register_udf(date_trunc::date_trunc_function());
     strict_nulls::wrap_all(&ctx);
     null_args::wrap_all(&ctx);
+    variant::register(&ctx);
     for t in tables {
         let fills = t.columns.iter().map(|c| fill(&ctx, c)).collect();
         let [db, sc, name] = &t.name;
@@ -765,6 +772,11 @@ fn fill(ctx: &SessionContext, column: &ColumnSpec) -> Result<Option<ScalarValue>
         return Ok(None);
     };
     let ty = arrow_type(column.ty)?;
+    if variant::Kind::of(&ty).is_some() {
+        return Err(SfError::not_supported(
+            "a DEFAULT of a VARIANT, OBJECT or ARRAY column added to a table that has rows",
+        ));
+    }
     let sql = snowmock_sql::engine_expr(sql)?;
     let schema = Arc::new(DFSchema::empty());
     // Planning an expression alone does not fold the current-time functions;
@@ -829,7 +841,8 @@ async fn plan(
         .map_err(|e| engine_error(&e))?
         .into_parts();
     state.execution_props_mut().query_execution_start_time = start;
-    let plan = shift::rewrite(plan)
+    let plan = variant::rewrite(plan)
+        .and_then(shift::rewrite)
         .and_then(literal::with_lengths)
         .and_then(text_lengths::with_lengths)
         .and_then(aggregates::retype)
@@ -1077,6 +1090,9 @@ fn sf_type_of(t: &DataType) -> SfResult<SfType> {
         DataType::Timestamp(_, None) => SfType::TimestampNtz { scale: 9 },
         DataType::Timestamp(_, Some(_)) => SfType::TimestampLtz { scale: 9 },
         t if timestamp_tz::is_timestamp_tz(t) => SfType::TimestampTz { scale: 9 },
+        t if variant::Kind::of(t).is_some() => {
+            variant::Kind::of(t).map_or(SfType::Variant, variant::Kind::sf_type)
+        }
         other => {
             return Err(SfError::not_supported(format!("result type {other}")));
         }
@@ -1141,6 +1157,9 @@ fn value_at(col: &ArrayRef, i: usize) -> SfResult<Value> {
             }
         }
         DataType::Null => Value::Null,
+        t if variant::Kind::of(t).is_some() => {
+            variant::display_at(col, i)?.map_or(Value::Null, Value::Text)
+        }
         t if timestamp_tz::is_timestamp_tz(t) => {
             let s = col.as_struct();
             let instant = s.column(0).as_primitive::<TimestampNanosecondType>();

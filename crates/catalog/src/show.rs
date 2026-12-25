@@ -268,7 +268,8 @@ pub fn show_databases(
 }
 
 /// Snowflake lists a read-only `INFORMATION_SCHEMA` in every database.
-fn information_schema(db: &Database) -> Schema {
+#[must_use]
+pub fn information_schema(db: &Database) -> Schema {
     Schema {
         database: db.name.clone(),
         name: "INFORMATION_SCHEMA".to_string(),

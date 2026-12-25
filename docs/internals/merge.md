@@ -62,7 +62,8 @@ A partition is never edited, so a `MERGE`, an `UPDATE` and a `DELETE` all write 
   - a view as a source, which is `002003`;
   - a number or a text among the conditions that `AND`, `OR` and `NOT` join (`where 1 and id = 2`), which Snowflake reads as a boolean;
   - `MERGE … WHEN NOT MATCHED BY SOURCE` or `BY TARGET` (not recorded);
-  - `VARIANT`, `OBJECT`, `ARRAY` and `TIMESTAMP_TZ` columns with data, Time Travel and `SAMPLE` on either side, as in a `SELECT`.
+  - a `VARIANT` value for a column of another type without a cast, which Snowflake converts;
+  - `TIMESTAMP_TZ` columns with data, Time Travel and `SAMPLE` on either side, as in a `SELECT`.
 - snowmock accepts what Snowflake refuses in two places: `WHEN MATCHED AND 1` runs, where Snowflake fails with `001044`; and an `UPDATE` clause's value isn't computed for a row that the clause's `AND` excludes, where Snowflake can fail on it.
 - Messages, where the code is the same:
   - an expression that fails while an `UPDATE` or an `INSERT` computes a new value (`set n = 1 / 0`, `s::int`) isn't reported as `DML operation to table … failed on column …`. A value that doesn't fit its column is;
