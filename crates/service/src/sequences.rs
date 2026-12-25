@@ -371,7 +371,36 @@ mod tests {
         // Replacing a sequence starts it again.
         run(&svc, &token, "create or replace sequence a");
         assert_eq!(values(&svc, &token, "select a.nextval"), [[1]]);
+    }
 
+    #[test]
+    fn what_snowflake_refuses_fails() {
+        let (svc, token) = session();
+        run(&svc, &token, "create sequence a");
+        run(&svc, &token, "create sequence b");
+        run(&svc, &token, "create table filled (x int)");
+        run(&svc, &token, "insert into filled values (1)");
+        // DECODE writes its subject once for each search value, so it can't read a sequence.
+        assert!(
+            svc.execute(
+                &token,
+                "select decode(a.nextval, 1, 'one', 2, 'two', 'other')"
+            )
+            .is_err()
+        );
+        run(&svc, &token, "create sequence \"Mixed\" start 3");
+        assert_eq!(
+            values(
+                &svc,
+                &token,
+                "select \"Mixed\".nextval, public.\"Mixed\".\"NEXTVAL\""
+            ),
+            [[3, 4]]
+        );
+        assert_eq!(
+            failure(&svc, &token, "select \"Mixed\".\"nextval\""),
+            "000904"
+        );
         for (sql, code) in [
             ("create sequence bad increment 0", "001008"),
             ("create sequence bad start 1.5", "001008"),
@@ -382,13 +411,22 @@ mod tests {
             ("alter sequence a set start = 5", "001003"),
             ("alter sequence a set increment = 0", "001008"),
             ("alter sequence a set", "001003"),
+            ("alter sequence a unset start", "001003"),
+            ("alter sequence a unset comment, increment", "001003"),
+            ("create sequence bad start 1, increment 2", "001003"),
+            ("create sequence bad start - -1", "001003"),
+            // A default that reads a sequence can't fill the rows a table has.
+            (
+                "alter table filled add column c int default a.nextval",
+                "002263",
+            ),
             ("alter sequence b set order", "SNOWMOCK-0001"),
             ("select * from table(getnextval(a))", "SNOWMOCK-0001"),
         ] {
             assert_eq!(failure(&svc, &token, sql), code, "{sql}");
         }
         let shown = run(&svc, &token, "show sequences");
-        assert_eq!(shown.rows.len(), 2);
+        assert_eq!(shown.rows.len(), 3);
 
         // The last value of the range can't be handed out: the value after it has no room.
         run(

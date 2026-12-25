@@ -356,13 +356,11 @@ fn properties(c: &mut Cursor<'_>) -> SfResult<BTreeMap<String, String>> {
     Ok(props)
 }
 
-/// A whole number with any number of minus signs, as written without them
-/// or with one.
+/// A whole number, with a minus sign or without, as written.
 fn integer(c: &mut Cursor<'_>) -> SfResult<String> {
-    let mut negative = false;
-    while c.peek() == Some(&Token::Minus) {
+    let negative = c.peek() == Some(&Token::Minus);
+    if negative {
         c.next();
-        negative = !negative;
     }
     match c.next() {
         Some(Token::Number(n, _)) => Ok(if negative { format!("-{n}") } else { n.clone() }),
@@ -408,9 +406,6 @@ fn sequence_options(c: &mut Cursor<'_>, altering: bool) -> SfResult<BTreeMap<Str
         };
         if props.insert(key.clone(), value).is_some() {
             return Err(syntax(&format!("{key} is given twice")));
-        }
-        if c.peek() == Some(&Token::Comma) {
-            c.next();
         }
     }
     end(c)?;
@@ -546,6 +541,9 @@ fn alter(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
                 }
             }
             end(c)?;
+            if ty.name == "SEQUENCE" && keys != ["COMMENT"] {
+                return Err(syntax("only COMMENT can be unset for a sequence"));
+            }
             ObjectAlter::Unset(keys)
         } else {
             ObjectAlter::Other(c.rest_text())

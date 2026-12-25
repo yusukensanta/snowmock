@@ -33,7 +33,11 @@ fn sequence_of(expr: &Expr) -> Option<ObjName> {
         return None;
     };
     let (last, name) = parts.split_last()?;
-    let reads = |id: &Ident| id.value.eq_ignore_ascii_case(NEXTVAL);
+    // A quoted name is the pseudo-column only as `"NEXTVAL"`.
+    let reads = |id: &Ident| match id.quote_style {
+        None => id.value.eq_ignore_ascii_case(NEXTVAL),
+        Some(_) => id.value == NEXTVAL,
+    };
     (reads(last) && (1..=3).contains(&name.len())).then(|| {
         ObjName(
             name.iter()
@@ -133,6 +137,8 @@ mod tests {
             r#""T"."NEXTVAL""#
         );
         assert_eq!(expr_sequences("1 + 2").unwrap().len(), 0);
+        assert_eq!(expr_sequences(r#"seq1."nextval""#).unwrap().len(), 0);
+        assert_eq!(expr_sequences(r#"seq1."NEXTVAL""#).unwrap().len(), 1);
         assert_eq!(expr_sequences("nextval").unwrap().len(), 0);
         assert_eq!(expr_sequences("a.b.c.d.nextval").unwrap().len(), 0);
     }

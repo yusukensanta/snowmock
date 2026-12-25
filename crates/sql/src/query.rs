@@ -819,6 +819,12 @@ fn decode_case(expr: &mut Expr) {
         return;
     };
     let mut rest: Vec<Expr> = args.collect();
+    // The subject is written once for each search value. One that reads a
+    // sequence would take a new value each time, so such a call is left as it
+    // is, and the engine refuses it.
+    if rest.len() > 3 && !crate::sequence::candidates(&subject).is_empty() {
+        return;
+    }
     let else_result = if rest.len() % 2 == 1 {
         rest.pop().map(Box::new)
     } else {

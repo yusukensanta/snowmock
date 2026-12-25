@@ -592,6 +592,10 @@ impl CatalogExec<'_> {
         action: ObjectAlter,
     ) -> SfResult<Output> {
         let key = self.find_object(ty, name, signature, "ALTER")?;
+        // An ALTER reads the object and writes it back. A statement that takes
+        // values of the sequence in between would have its move undone.
+        let _no_values_meanwhile =
+            (key.kind == snowmock_catalog::sequence::KIND).then(snowmock_catalog::sequence::hold);
         let Some(mut object) = self.store.object(&key)? else {
             return if if_exists {
                 Ok(Output::status(SUCCESS))

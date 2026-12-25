@@ -19,7 +19,7 @@
 //! one step, so two statements never get the same value.
 
 use std::collections::BTreeMap;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use snowmock_core::{SfError, SfResult, Value};
 
@@ -42,6 +42,13 @@ pub const NEXT: &str = "snowmock.next";
 /// Serialises [`next_values`]: reading a sequence and writing it back are two
 /// calls of the store.
 static HANDING_OUT: Mutex<()> = Mutex::new(());
+
+/// Keeps every sequence from handing out values until the guard is dropped.
+/// For a change that reads a sequence and writes it back (`ALTER SEQUENCE`):
+/// values taken in between would be handed out again.
+pub fn hold() -> MutexGuard<'static, ()> {
+    HANDING_OUT.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 fn integer(props: &BTreeMap<String, String>, key: &str) -> SfResult<Option<i64>> {
     props
@@ -135,7 +142,7 @@ pub fn next_values(
     key: &ObjectKey,
     count: u64,
 ) -> SfResult<Option<Block>> {
-    let _one_at_a_time = HANDING_OUT.lock().unwrap_or_else(PoisonError::into_inner);
+    let _one_at_a_time = hold();
     let Some(mut sequence) = store.object(key)? else {
         return Ok(None);
     };
