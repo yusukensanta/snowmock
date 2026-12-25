@@ -221,6 +221,7 @@ impl VisitorMut for Normalize<'_> {
         timestamp_cast(expr);
         timestamp_tz_cast(expr);
         semi_structured_cast(expr);
+        array_agg_order(expr);
         decode_case(expr);
         case_marker(expr);
         ControlFlow::Continue(())
@@ -684,6 +685,32 @@ fn path_access(expr: &mut Expr) {
         value = call("get", vec![value, key]);
     }
     *expr = value;
+}
+
+/// `ARRAY_AGG(x) WITHIN GROUP (ORDER BY y)` as the engine writes it,
+/// `array_agg(x ORDER BY y)`.
+fn array_agg_order(expr: &mut Expr) {
+    use sqlparser::ast::FunctionArgumentClause;
+    let Expr::Function(f) = expr else {
+        return;
+    };
+    if f.within_group.is_empty() || f.name.to_string() != "array_agg" {
+        return;
+    }
+    let FunctionArguments::List(list) = &mut f.args else {
+        return;
+    };
+    if list
+        .clauses
+        .iter()
+        .any(|c| matches!(c, FunctionArgumentClause::OrderBy(_)))
+    {
+        return;
+    }
+    list.clauses
+        .push(FunctionArgumentClause::OrderBy(std::mem::take(
+            &mut f.within_group,
+        )));
 }
 
 /// A cast to `VARIANT`, `OBJECT` or `ARRAY`, as the engine function that makes
