@@ -137,7 +137,7 @@ fn out_of_range(text: &str) -> Option<SfError> {
 }
 
 /// The bytes a fixed-point column of `precision` digits is stored in.
-fn width_of_precision(precision: usize) -> u8 {
+pub(crate) fn width_of_precision(precision: usize) -> u8 {
     match precision {
         0..=2 => 1,
         3..=4 => 2,

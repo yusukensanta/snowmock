@@ -3171,6 +3171,7 @@ dependencies = [
  "snowmock-catalog",
  "snowmock-core",
  "snowmock-exec",
+ "snowmock-governance",
  "snowmock-sql",
  "snowmock-storage",
  "uuid",

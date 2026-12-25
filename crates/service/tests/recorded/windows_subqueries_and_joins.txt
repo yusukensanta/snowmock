@@ -1,0 +1,149 @@
+> CREATE OR REPLACE TABLE ~w1 (id INT, v VARCHAR, n INT)
+ok
+
+> CREATE OR REPLACE TABLE ~w2 (id INT, v VARCHAR)
+ok
+
+> CREATE OR REPLACE TABLE ~w3 (id INT)
+ok
+
+> INSERT INTO ~w1 VALUES (1, 'a', 0), (2, 'b', 0), (3, 'c', 0), (4, 'd', 0)
+[{"#rows inserted":4}]
+
+> INSERT INTO ~w2 VALUES (2, 'x'), (3, 'y'), (3, 'z'), (9, 'q')
+[{"#rows inserted":4}]
+
+> INSERT INTO ~w3 VALUES (2), (9)
+[{"#rows inserted":2}]
+
+> MERGE INTO ~w1 USING (SELECT DISTINCT id FROM ~w2) s ON w1.id = s.id WHEN MATCHED THEN UPDATE SET n = RANK() OVER (ORDER BY w1.id DESC)
+[{"#rows updated":2}]
+snowmock: ERR SNOWMOCK-0001
+
+> SELECT * FROM ~w1 ORDER BY id
+[{"ID":1,"N":0,"V":"a"},{"ID":2,"N":2,"V":"b"},{"ID":3,"N":1,"V":"c"},{"ID":4,"N":0,"V":"d"}]
+snowmock: [{"ID":1,"N":0,"V":"a"},{"ID":2,"N":0,"V":"b"},{"ID":3,"N":0,"V":"c"},{"ID":4,"N":0,"V":"d"}]
+
+> MERGE INTO ~w1 USING (SELECT DISTINCT id FROM ~w2) s ON w1.id = s.id WHEN MATCHED AND s.id = 3 THEN UPDATE SET n = 100 + ROW_NUMBER() OVER (ORDER BY w1.id) WHEN MATCHED THEN UPDATE SET n = 200 + ROW_NUMBER() OVER (ORDER BY w1.id) WHEN NOT MATCHED THEN INSERT (id, n) VALUES (s.id, 300 + ROW_NUMBER() OVER (ORDER BY s.id))
+[{"#rows inserted":1,"#rows updated":2}]
+snowmock: ERR SNOWMOCK-0001
+
+> SELECT * FROM ~w1 ORDER BY id
+[{"ID":1,"N":0,"V":"a"},{"ID":2,"N":201,"V":"b"},{"ID":3,"N":102,"V":"c"},{"ID":4,"N":0,"V":"d"},{"ID":9,"N":303,"V":null}]
+snowmock: [{"ID":1,"N":0,"V":"a"},{"ID":2,"N":0,"V":"b"},{"ID":3,"N":0,"V":"c"},{"ID":4,"N":0,"V":"d"}]
+
+> UPDATE ~w1 SET n = ROW_NUMBER() OVER (ORDER BY w2.id) FROM ~w2 WHERE w1.id = w2.id
+ERR 90026 0A000 Analytic function not allowed as target of UPDATE.
+
+> UPDATE ~w1 SET n = 1 FROM ~w2 WHERE w1.id = w2.id AND ROW_NUMBER() OVER (ORDER BY w2.id) = 1
+ERR 90026 0A000 Analytic function not allowed as target of UPDATE.
+
+> DELETE FROM ~w1 USING ~w2 WHERE w1.id = w2.id AND ROW_NUMBER() OVER (ORDER BY w2.id) = 1
+ERR 2063 42601 SQL compilation error:
+Window function [ROW_NUMBER() OVER (ORDER BY W2.ID ASC NULLS LAST)] appears outside of SELECT, QUALIFY, and ORDER BY clauses.
+
+> MERGE INTO ~w1 USING ~w2 ON w1.id = w2.id AND ROW_NUMBER() OVER (ORDER BY w2.id) = 1 WHEN MATCHED THEN DELETE
+ERR 2063 42601 SQL compilation error:
+Window function [ROW_NUMBER() OVER (ORDER BY W2.ID ASC NULLS LAST)] appears outside of SELECT, QUALIFY, and ORDER BY clauses.
+
+> DELETE FROM ~w1 WHERE id = 9
+[{"#rows deleted":1}]
+snowmock: [{"#rows deleted":0}]
+
+> MERGE INTO ~w1 USING ~w2 s ON w1.id = s.id AND w1.id IN (SELECT id FROM ~w3) WHEN MATCHED THEN UPDATE SET n = 7
+[{"#rows updated":1}]
+
+> MERGE INTO ~w1 USING ~w2 s ON w1.id = s.id AND EXISTS (SELECT 1 FROM ~w3 WHERE w3.id = s.id) WHEN MATCHED THEN UPDATE SET n = 8
+[{"#rows updated":1}]
+
+> MERGE INTO ~w1 USING ~w2 s ON w1.id = (SELECT MIN(id) FROM ~w3) AND s.id = 9 WHEN MATCHED THEN UPDATE SET n = 9
+[{"#rows updated":1}]
+
+> MERGE INTO ~w1 USING ~w2 s ON w1.id = s.id AND s.id <> 3 WHEN MATCHED AND w1.id IN (SELECT id FROM ~w3) THEN UPDATE SET n = 10
+[{"#rows updated":1}]
+
+> MERGE INTO ~w1 USING ~w2 s ON w1.id = s.id AND s.id <> 3 WHEN NOT MATCHED AND s.id IN (SELECT id FROM ~w3) THEN INSERT (id, n) VALUES (s.id, (SELECT MAX(id) FROM ~w3))
+[{"#rows inserted":1}]
+
+> SELECT * FROM ~w1 ORDER BY id
+[{"ID":1,"N":0,"V":"a"},{"ID":2,"N":10,"V":"b"},{"ID":3,"N":102,"V":"c"},{"ID":4,"N":0,"V":"d"},{"ID":9,"N":9,"V":null}]
+snowmock: [{"ID":1,"N":0,"V":"a"},{"ID":2,"N":10,"V":"b"},{"ID":3,"N":0,"V":"c"},{"ID":4,"N":0,"V":"d"},{"ID":9,"N":9,"V":null}]
+
+> DELETE FROM ~w1 WHERE id = 9
+[{"#rows deleted":1}]
+
+> UPDATE ~w1 SET n = 20 FROM ~w2 WHERE w1.id = w2.id AND EXISTS (SELECT 1 FROM ~w3 WHERE w3.id = w2.id)
+[{"#multi-joined rows updated":0,"#rows updated":1}]
+
+> DELETE FROM ~w1 USING ~w2 WHERE w1.id = w2.id AND NOT EXISTS (SELECT 1 FROM ~w3 WHERE w3.id = w1.id)
+[{"#rows deleted":1}]
+
+> SELECT * FROM ~w1 ORDER BY id
+[{"ID":1,"N":0,"V":"a"},{"ID":2,"N":20,"V":"b"},{"ID":4,"N":0,"V":"d"}]
+
+> MERGE INTO ~w1 USING ~w2 JOIN ~w3 ON w2.id = w3.id ON w1.id = w2.id WHEN MATCHED THEN UPDATE SET n = 30
+ERR 989 42601 SQL compilation error:
+[TOK_JOIN] is not a valid FROM item
+
+> MERGE INTO ~w1 USING (~w2 JOIN ~w3 ON w2.id = w3.id) ON w1.id = w2.id WHEN MATCHED THEN UPDATE SET n = 30
+ERR 989 42601 SQL compilation error:
+[TOK_JOIN] is not a valid FROM item
+
+> MERGE INTO ~w1 USING ~w2, ~w3 ON w1.id = w2.id WHEN MATCHED THEN UPDATE SET n = 30
+ERR 1003 42000 SQL compilation error:
+syntax error line 1 at position 86 unexpected ','.
+
+> MERGE INTO ~w1 USING TABLE(FLATTEN(ARRAY_CONSTRUCT(1, 2))) f ON w1.id = f.value WHEN MATCHED THEN UPDATE SET n = 31
+[{"#rows updated":2}]
+
+> MERGE INTO ~w1 USING (WITH c AS (SELECT 1 AS id) SELECT * FROM c) s ON w1.id = s.id WHEN MATCHED THEN UPDATE SET n = 32
+[{"#rows updated":1}]
+
+> UPDATE ~w1 SET n = 33 FROM TABLE(FLATTEN(ARRAY_CONSTRUCT(1, 2))) f WHERE w1.id = f.value
+[{"#multi-joined rows updated":0,"#rows updated":2}]
+
+> UPDATE ~w1 SET n = 34 FROM ~w2, ~w2 WHERE w1.id = 1
+ERR 2027 42601 SQL compilation error:
+duplicate alias 'W2'
+
+> UPDATE ~w1 SET n = 35 FROM ~w2 a, LATERAL (SELECT a.id + 0 AS k) b WHERE w1.id = b.k
+[{"#multi-joined rows updated":0,"#rows updated":1}]
+snowmock: ERR SNOWMOCK-0001
+
+> UPDATE ~w1 SET n = 36 FROM ~w2 a, LATERAL FLATTEN(ARRAY_CONSTRUCT(a.id)) b WHERE w1.id = b.value
+[{"#multi-joined rows updated":0,"#rows updated":1}]
+
+> DELETE FROM ~w1 USING ~w2 w1 WHERE w1.id = 77
+ERR 2027 42601 SQL compilation error:
+duplicate alias 'W1'
+
+> UPDATE ~w1 SET n = 37 FROM ~w2 NATURAL JOIN ~w3 WHERE w1.id = w2.id
+[{"#multi-joined rows updated":0,"#rows updated":1}]
+
+> UPDATE ~w1 SET n = 38 FROM ~w2 JOIN ~w3 USING (id) WHERE w1.id = w2.id
+[{"#multi-joined rows updated":0,"#rows updated":1}]
+
+> UPDATE ~w1 SET n = 39 FROM ~w3, ~w2 WHERE w1.id = w2.id AND n = 38
+[{"#multi-joined rows updated":1,"#rows updated":1}]
+
+> UPDATE ~w1 SET n = 40 FROM ~w2 LEFT JOIN ~w3 ON w2.id = w3.id AND w3.id = w1.id WHERE w1.id = w2.id
+ERR 904 42000 SQL compilation error: error line 1 at position 167
+invalid identifier 'W1.ID'
+
+> SELECT * FROM ~w1 ORDER BY id
+[{"ID":1,"N":33,"V":"a"},{"ID":2,"N":39,"V":"b"},{"ID":4,"N":0,"V":"d"}]
+
+> UPDATE ~w1 a SET n = 1 FROM ~w1 WHERE a.id = 77 AND w1.id = a.id
+[{"#multi-joined rows updated":0,"#rows updated":0}]
+
+> UPDATE ~w1 SET n = 1 FROM (SELECT 1 AS id) WHERE w1.id = 77
+[{"#multi-joined rows updated":0,"#rows updated":0}]
+
+> UPDATE ~w1 SET n = 1 FROM (SELECT 1 AS k), (SELECT 2 AS j) WHERE w1.id = 77 AND k = j
+ERR 2027 42601 SQL compilation error:
+duplicate alias 'values'
+snowmock: [{"#multi-joined rows updated":0,"#rows updated":0}]
+
+> MERGE INTO ~w1 USING ~w2 s ON w1.id = s.id AND s.id <> 3 WHEN MATCHED AND s.id = 2 THEN DELETE WHEN NOT MATCHED THEN INSERT VALUES (s.id, 'x', w1.n)
+ERR 904 42000 SQL compilation error: error line 1 at position 205
+invalid identifier 'W1.N'
