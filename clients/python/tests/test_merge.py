@@ -213,3 +213,27 @@ def test_a_missing_table_is_an_error(cur):
         with pytest.raises(ProgrammingError) as error:
             cur.execute(sql)
         assert error.value.errno == 2003
+
+
+def test_update_from_and_delete_using_join_another_table(cur):
+    cur.execute("update orders o set price = s.price, note = s.note from staged s where o.id = s.id and not s.gone")
+    assert [d.name for d in cur.description] == ["number of rows updated", "number of multi-joined rows updated"]
+    assert cur.fetchall() == [(1, 0)]
+    assert cur.rowcount == 1
+    assert orders(cur)[0] == (1, Decimal("99.50"), "changed", date(2024, 2, 29), "new")
+    # Two source rows for one target row: one of them is used, and the row counts as multi-joined.
+    cur.execute("insert into staged values (1, '5', 'again', null, false)")
+    cur.execute("update orders set status = 'seen' from staged s where orders.id = s.id")
+    assert cur.fetchall() == [(2, 1)]
+    cur.execute("alter session set error_on_nondeterministic_update = true")
+    try:
+        with pytest.raises(ProgrammingError) as error:
+            cur.execute("update orders set note = s.note from staged s where orders.id = s.id")
+        assert error.value.errno == 100090
+    finally:
+        cur.execute("alter session unset error_on_nondeterministic_update")
+    cur.execute("delete from orders using (select id from staged where not gone) s where orders.id = s.id")
+    assert [d.name for d in cur.description] == ["number of rows deleted"]
+    assert cur.fetchall() == [(1,)]
+    assert cur.rowcount == 1
+    assert [row[0] for row in orders(cur)] == [2, 3]
