@@ -16,6 +16,9 @@ mod data_exec;
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod detect_tests;
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod format_tests;
 mod gate;
 mod grant_exec;
 mod info_schema;

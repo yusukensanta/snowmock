@@ -43,8 +43,13 @@ pub(crate) enum Width {
     Time(u8),
     /// A `TIMESTAMP_LTZ` of this scale.
     Ltz(u8),
-    /// A `DATE`, which has neither, and beside a `TIMESTAMP_LTZ` takes its
-    /// scale.
+    /// A `TIMESTAMP_NTZ` of this scale.
+    Ntz(u8),
+    /// A `TIMESTAMP_LTZ` of this scale that some branches give as a
+    /// `TIMESTAMP_NTZ`. The engine casts them later, or in an `INTERSECT` or
+    /// `EXCEPT` keeps the left type.
+    Mixed(u8),
+    /// A `DATE`, which has neither, and beside a timestamp takes its scale.
     Date,
     /// A type with neither.
     Other,
@@ -79,6 +84,7 @@ impl Width {
             SfType::Binary { length } => Self::Binary(length),
             SfType::Time { scale } => Self::Time(scale),
             SfType::TimestampLtz { scale } => Self::Ltz(scale),
+            SfType::TimestampNtz { scale } => Self::Ntz(scale),
             SfType::Date => Self::Date,
             _ => Self::Other,
         }
@@ -88,6 +94,9 @@ impl Width {
     /// has its own length, which it carries only once the plan is finished
     /// ([`literal::with_lengths`]).
     pub(crate) fn of_expr(expr: &Expr, schema: &DFSchema) -> Result<Self> {
+        if let Some(width) = crate::format_funcs::waiting(expr) {
+            return Ok(width);
+        }
         if let Expr::Literal(value, None) = expr {
             if value.is_null() && value.data_type().is_null() {
                 return Ok(Self::Null);
@@ -125,6 +134,18 @@ pub(crate) fn widest(branches: &[Width], rule: Rule) -> Option<Width> {
             (Some(Width::Ltz(s)), Width::Date) | (Some(Width::Date), Width::Ltz(s)) => {
                 Some(Width::Ltz(s))
             }
+            // The largest scale too (recorded 2026-12-25, #355).
+            (Some(Width::Ntz(a)), Width::Ntz(b)) => Some(Width::Ntz(a.max(b))),
+            (Some(Width::Ntz(s)), Width::Date) | (Some(Width::Date), Width::Ntz(s)) => {
+                Some(Width::Ntz(s))
+            }
+            (
+                Some(Width::Ltz(a) | Width::Ntz(a) | Width::Mixed(a)),
+                Width::Ltz(b) | Width::Ntz(b) | Width::Mixed(b),
+            ) => Some(Width::Mixed(a.max(b))),
+            (Some(Width::Mixed(s)), Width::Date) | (Some(Width::Date), Width::Mixed(s)) => {
+                Some(Width::Mixed(s))
+            }
             (Some(Width::Date), Width::Date) => Some(Width::Date),
             (Some(_), _) => return None,
         };
@@ -140,7 +161,9 @@ pub(crate) fn widest(branches: &[Width], rule: Rule) -> Option<Width> {
 fn entry(width: Width) -> Option<(&'static str, String)> {
     match width {
         Width::Text(n) | Width::Binary(n) => Some((sized::LENGTH, n.to_string())),
-        Width::Time(s) | Width::Ltz(s) => Some((now::SCALE, s.to_string())),
+        Width::Time(s) | Width::Ltz(s) | Width::Ntz(s) | Width::Mixed(s) => {
+            Some((now::SCALE, s.to_string()))
+        }
         Width::Null | Width::Date | Width::Other => None,
     }
 }
@@ -159,6 +182,10 @@ fn with_width(
 ) -> HashMap<String, String> {
     metadata.remove(sized::LENGTH);
     metadata.remove(now::SCALE);
+    metadata.remove(now::NTZ_SCALE);
+    if let Some(Width::Ntz(scale)) = width {
+        metadata.insert(now::NTZ_SCALE.to_string(), scale.to_string());
+    }
     if let Some((key, value)) = width.and_then(entry) {
         metadata.insert(key.to_string(), value);
     }
@@ -167,6 +194,10 @@ fn with_width(
 
 /// `field` with `width`'s length or scale in place of its own.
 pub(crate) fn field_with(field: &Field, width: Option<Width>) -> Field {
+    let width = match (width, field.data_type()) {
+        (Some(Width::Mixed(scale)), DataType::Timestamp(_, None)) => Some(Width::Ntz(scale)),
+        (width, _) => width,
+    };
     field
         .clone()
         .with_metadata(with_width(HashMap::from(field.metadata()), width))
@@ -180,6 +211,7 @@ pub(crate) fn declared(ty: SfType) -> HashMap<String, String> {
         SfType::Binary { length } => Some(Width::Binary(length)),
         SfType::Time { scale } => Some(Width::Time(scale)),
         SfType::TimestampLtz { scale } => Some(Width::Ltz(scale)),
+        SfType::TimestampNtz { scale } => Some(Width::Ntz(scale)),
         _ => None,
     };
     with_width(HashMap::new(), width)
@@ -235,7 +267,8 @@ impl ScalarUDFImpl for Tag {
             Some(match input.data_type() {
                 DataType::Binary | DataType::LargeBinary | DataType::BinaryView => Width::Binary(n),
                 DataType::Time32(_) | DataType::Time64(_) => Width::Time(u8::try_from(n).ok()?),
-                DataType::Timestamp(_, _) => Width::Ltz(u8::try_from(n).ok()?),
+                DataType::Timestamp(_, None) => Width::Ntz(u8::try_from(n).ok()?),
+                DataType::Timestamp(_, Some(_)) => Width::Ltz(u8::try_from(n).ok()?),
                 _ => Width::Text(n),
             })
         });
