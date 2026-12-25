@@ -8399,6 +8399,10 @@ mod tests {
             "case when x is null then 'none' else v end = 'P'",
             "nvl2(x, 'some', 'none') = 'some'",
             "x || x = x'5050'",
+            "nvl(x, null) = x'50'",
+            "nvl(null, x) = x'50'",
+            "coalesce(null, x, null) = x'50'",
+            "ifnull(x, null) is not null",
             // Bytes on Snowflake, text of the same characters here (#287).
             "left(x, 1) = x'50'",
             "x in (reverse(x), x'51')",
@@ -8437,11 +8441,13 @@ mod tests {
             ("select 1 from m group by iff(v = 'P', x, 'P')", "001038"),
             ("select x from m order by nvl(v, x)", "001038"),
             ("select x'50' = '50'", "001038"),
+            ("select x = ('5' || '0') from m", "001038"),
             ("select x from m except select v from m", "001790"),
             ("select lpad(v, length(v), x) from m", "001044"),
         ] {
             let error = svc.execute(&token, sql).map(|out| out.rows).unwrap_err();
             assert_eq!(error.error.code, code, "{sql}: {}", error.error.message);
+            assert!(!error.error.message.contains("snowmock_width"), "{sql}");
         }
     }
 

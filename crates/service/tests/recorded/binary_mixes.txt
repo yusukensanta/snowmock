@@ -170,7 +170,6 @@ inconsistent data type for result columns for set operator input branches, expec
 
 > SELECT COALESCE(x, NULL) IS NULL r FROM ~m ORDER BY 1
 [{"R":false},{"R":true}]
-snowmock: ERR SNOWMOCK-0001
 
 > SELECT UPPER(x) r FROM ~m
 ERR 1044 42P13 SQL compilation error: error line 1 at position 7

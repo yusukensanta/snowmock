@@ -275,8 +275,9 @@ pub(crate) fn gives_bytes(expr: &Expr, schema: &DFSchema) -> Result<bool> {
 /// is for all others.
 ///
 /// `LEFT(x'3431', 2)` is text here and bytes on Snowflake ([`BYTE_FUNCTIONS`]).
-/// A query shows it, and compares it with bytes as their characters, but a `BINARY` column would read it as hexadecimal, so
-/// it is refused in a statement that writes to one (`writes_bytes`).
+/// A query shows it, and compares it with bytes as their characters, but a
+/// `BINARY` column would read it as hexadecimal, so it is refused in a
+/// statement that writes to one (`writes_bytes`).
 ///
 /// The engine implies the casts later. Of a constant it leaves nothing but the
 /// new constant, so this looks at a copy of the plan where every constant of

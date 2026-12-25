@@ -14,7 +14,7 @@
 
 use arrow::datatypes::DataType;
 use datafusion::common::NullEquality;
-use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{DFSchema, ScalarValue};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::{
@@ -155,7 +155,18 @@ fn written(expr: &Expr) -> String {
             Some(relation) => format!("{}.{}", relation.table(), c.name),
             None => c.name.clone(),
         },
-        other => other.schema_name().to_string(),
+        other => {
+            let plain = other.clone().transform_up(|e| {
+                Ok(match widths::untagged(&e) {
+                    inner if std::ptr::eq(inner, &raw const e) => Transformed::no(e),
+                    inner => Transformed::yes(inner.clone()),
+                })
+            });
+            plain.map_or_else(
+                |_| other.schema_name().to_string(),
+                |t| t.data.schema_name().to_string(),
+            )
+        }
     }
 }
 
