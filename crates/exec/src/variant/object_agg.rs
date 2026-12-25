@@ -1,0 +1,141 @@
+//! `OBJECT_AGG(key, value)`: an object of a group's pairs. A pair with a NULL
+//! in it is left out, and a key that comes twice fails, whatever its values
+//! (recorded 2026-12-25).
+
+use std::sync::Arc;
+
+use arrow::array::{ArrayRef, AsArray, StringArray};
+use arrow::datatypes::{DataType, Field, FieldRef};
+use datafusion::common::ScalarValue;
+use datafusion::error::{DataFusionError, Result};
+use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
+use datafusion::logical_expr::{
+    Accumulator, AggregateUDF, AggregateUDFImpl, Signature, Volatility,
+};
+use snowmock_core::SfError;
+
+use super::Kind;
+use super::arrays::duplicate_key;
+use super::functions::{convertible, values};
+use super::json::{self, Json};
+
+pub(super) const OBJECT_AGG: &str = "object_agg";
+
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct ObjectAgg {
+    signature: Signature,
+}
+
+/// The aggregate to register in every engine session.
+pub(super) fn function() -> AggregateUDF {
+    AggregateUDF::from(ObjectAgg {
+        signature: Signature::any(2, Volatility::Immutable),
+    })
+}
+
+fn sf(e: SfError) -> DataFusionError {
+    DataFusionError::External(Box::new(e))
+}
+
+impl AggregateUDFImpl for ObjectAgg {
+    fn name(&self) -> &'static str {
+        OBJECT_AGG
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
+        match arg_types.iter().find(|t| !convertible(t)) {
+            Some(t) => Err(sf(SfError::not_supported(format!(
+                "OBJECT_AGG of a value of the engine type {t}"
+            )))),
+            None => Ok(Kind::Object.data_type()),
+        }
+    }
+
+    fn accumulator(&self, args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
+        if args.is_distinct {
+            return Err(sf(SfError::not_supported("OBJECT_AGG(DISTINCT …)")));
+        }
+        Ok(Box::new(Pairs(Vec::new())))
+    }
+
+    fn state_fields(&self, _args: StateFieldsArgs) -> Result<Vec<FieldRef>> {
+        Ok(vec![Arc::new(Field::new("pairs", DataType::Utf8, true))])
+    }
+}
+
+/// A group's pairs so far, in the order of their keys.
+#[derive(Debug)]
+struct Pairs(Vec<(String, Json)>);
+
+impl Pairs {
+    fn add(&mut self, name: String, value: Json) -> Result<()> {
+        match self.0.binary_search_by(|(k, _)| k.as_str().cmp(&name)) {
+            Ok(_) => Err(sf(duplicate_key(&name))),
+            Err(at) => {
+                self.0.insert(at, (name, value));
+                Ok(())
+            }
+        }
+    }
+
+    fn value(&self) -> Json {
+        Json::Object(self.0.clone())
+    }
+}
+
+impl Accumulator for Pairs {
+    fn update_batch(&mut self, columns: &[ArrayRef]) -> Result<()> {
+        let [names, items] = columns else {
+            return datafusion::common::internal_err!("{OBJECT_AGG} takes two columns");
+        };
+        let (names, items) = (values(names).map_err(sf)?, values(items).map_err(sf)?);
+        for (name, item) in names.into_iter().zip(items) {
+            if let (Some(name), Some(item)) = (name.and_then(Json::varchar), item) {
+                self.add(name, item)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn evaluate(&mut self) -> Result<ScalarValue> {
+        let value = self.value();
+        if value.depth() > json::MAX_DEPTH {
+            return Err(sf(SfError::not_supported(
+                "a value nested deeper than 1,000 levels",
+            )));
+        }
+        let column = Kind::Object.column(StringArray::from(vec![Some(value.stored())]));
+        ScalarValue::try_from_array(&column, 0)
+    }
+
+    fn size(&self) -> usize {
+        size_of_val(self)
+            + self
+                .0
+                .iter()
+                .map(|(name, _)| name.len() + size_of::<Json>())
+                .sum::<usize>()
+    }
+
+    fn state(&mut self) -> Result<Vec<ScalarValue>> {
+        Ok(vec![ScalarValue::Utf8(Some(self.value().stored()))])
+    }
+
+    fn merge_batch(&mut self, states: &[ArrayRef]) -> Result<()> {
+        let Some(states) = states.first() else {
+            return Ok(());
+        };
+        for text in states.as_string::<i32>().iter().flatten() {
+            if let Json::Object(pairs) = json::read(text).map_err(sf)? {
+                for (name, value) in pairs {
+                    self.add(name, value)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
