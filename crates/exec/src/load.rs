@@ -106,6 +106,8 @@ pub struct Problem {
     pub character: usize,
     /// The record's number, counted from 1.
     pub row: u64,
+    /// The line the record starts on.
+    pub record_line: u64,
     /// The index of the field in the record, counted from 0.
     pub field: usize,
 }
@@ -197,6 +199,8 @@ struct Reader<'a> {
     character: usize,
     /// The number of the record being read.
     row: u64,
+    /// The line that record starts on.
+    record_line: u64,
 }
 
 impl Reader<'_> {
@@ -246,6 +250,7 @@ impl Reader<'_> {
             line: at.0,
             character: at.1,
             row: self.row,
+            record_line: self.record_line,
             field,
         })
     }
@@ -331,6 +336,7 @@ impl Reader<'_> {
 
     fn record(&mut self) -> Result<Record, CsvError> {
         let line = self.line;
+        self.record_line = line;
         let (mut fields, mut starts) = (Vec::new(), Vec::new());
         loop {
             starts.push((self.line, self.character));
@@ -377,6 +383,7 @@ pub fn csv(text: &str, format: &CsvFormat, columns: usize) -> Result<Parsed, Csv
         line: 1,
         character: 1,
         row: 0,
+        record_line: 1,
     };
     // A header is lines, whatever they hold: enclosures don't count.
     while reader.line <= format.skip_header {

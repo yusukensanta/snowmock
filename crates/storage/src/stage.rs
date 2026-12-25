@@ -203,6 +203,10 @@ impl StageStore {
     /// # Errors
     /// For an invalid key, or when the object store fails.
     pub fn rename(&self, from: &str, to: &str) -> SfResult<()> {
+        // Moving a file onto itself would end with removing it.
+        if from == to {
+            return Ok(());
+        }
         for mut file in self.list(from)? {
             let old = file.key.clone();
             let rest = old.get(from.len()..).unwrap_or_default();
@@ -328,6 +332,8 @@ mod tests {
         assert_ne!(again.md5, put.md5);
         assert_eq!(store.head("s1/a.csv").unwrap(), Some(again));
 
+        store.rename("s10", "s10").unwrap();
+        assert_eq!(keys("s10"), ["s10/c.csv"]);
         store.rename("s10", "s11/new").unwrap();
         assert_eq!(keys("s10"), Vec::<String>::new());
         assert_eq!(keys("s11"), ["s11/new/c.csv"]);

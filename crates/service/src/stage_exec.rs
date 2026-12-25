@@ -423,19 +423,37 @@ fn csv_rows(
     into: &mut Loading<'_>,
 ) -> SfResult<FileLoad> {
     let content = load::text(file, bytes, format.compression)?;
-    let read = load::csv(&content, format, into.columns.len()).map_err(|e| match e {
-        load::CsvError::Problem(p) => load_error(
-            (p.code, p.sqlstate, &p.message),
-            (file, p.line, p.character),
-            (p.row, p.line),
-            into.column(match plan {
-                Plan::Items(sources) => {
-                    let from = |s: &Source| *s == Source::Field(p.field);
-                    sources.iter().position(from).unwrap_or(p.field)
+    // A transformation reads as many fields as the highest `$n` it names.
+    let selected = match plan {
+        Plan::Items(sources) => {
+            let last = sources.iter().filter_map(|s| match s {
+                Source::Field(index) => Some(index + 1),
+                Source::Element(_) => None,
+            });
+            Some(last.max().unwrap_or(0))
+        }
+        _ => None,
+    };
+    let expected = selected.unwrap_or(into.columns.len());
+    let read = load::csv(&content, format, expected).map_err(|e| match e {
+        load::CsvError::Problem(p) => {
+            // With a transformation Snowflake names the field, `$n`, and not
+            // the target column (recorded).
+            let field = format!("${}", p.field + 1);
+            let column = match selected {
+                Some(fields) => {
+                    let name = (p.field < fields).then_some(field.as_str());
+                    (into.table.name.as_str(), name, p.field + 1)
                 }
-                _ => p.field,
-            }),
-        ),
+                None => into.column(p.field),
+            };
+            load_error(
+                (p.code, p.sqlstate, &p.message),
+                (file, p.line, p.character),
+                (p.row, p.record_line),
+                column,
+            )
+        }
         load::CsvError::Other(e) => e,
     })?;
     let loaded = u64::try_from(read.records.len()).unwrap_or(u64::MAX);
@@ -770,6 +788,7 @@ fn converts_to(code: &str, ty: SfType) -> bool {
         "100038" => matches!(ty, SfType::Number { .. } | SfType::Float),
         "100037" => ty == SfType::Boolean,
         "100040" => ty == SfType::Date,
+        "100108" => matches!(ty, SfType::Time { .. }),
         "100035" => matches!(
             ty,
             SfType::TimestampNtz { .. } | SfType::TimestampLtz { .. } | SfType::TimestampTz { .. }
@@ -2319,6 +2338,18 @@ mod tests {
             );
         }
         assert_eq!(f.texts("LIST @s")[0][0], "s/keep.csv");
+        // One statement renames once and does nothing else (recorded).
+        for sql in [
+            "ALTER TABLE t RENAME TO x, RENAME TO t",
+            "ALTER TABLE t RENAME TO x, ADD COLUMN z number",
+        ] {
+            let e = f.error(sql);
+            assert_eq!(
+                (e.code.as_str(), e.sqlstate.as_str()),
+                ("001003", "42000"),
+                "{sql}"
+            );
+        }
     }
 
     #[test]
@@ -2346,20 +2377,66 @@ mod tests {
             "{}",
             e.message
         );
-        // With a transformation, the target column that takes the field.
-        f.put(
-            "PUT file:///f.csv @s OVERWRITE = TRUE",
-            "f.csv",
-            "\"1\"x,a\n",
-        );
-        let e = f.error(&format!(
-            "COPY INTO t (name, id) FROM (SELECT $2, $1 FROM @s) {quoted}"
-        ));
+        // The TIME fails, not the DATE with the same text.
+        f.run("create table dt (d date, t time)");
+        let content = "2026-12-25,2026-12-25\n";
+        f.put("PUT file:///f.csv @s OVERWRITE = TRUE", "f.csv", content);
+        let e = f.error("COPY INTO dt FROM @s");
         assert!(
-            e.message.contains("column \"T\"[\"ID\":1]"),
+            e.message.contains("column \"DT\"[\"T\":2]"),
             "{}",
             e.message
         );
+    }
+
+    /// Recorded on Snowflake 10.44 on 2026-12-25: the column is the field, and
+    /// the last field is the highest that the transformation names.
+    #[test]
+    fn enclosure_errors_in_a_transformation_name_the_field() {
+        let f = Fixture::new();
+        for (content, copy, code, place) in [
+            (
+                "1,\"a\nb\"x",
+                "t",
+                "100066",
+                "line 2, character 3\n  Row 1 starts at line 1, column \"T\"[\"NAME\":2]",
+            ),
+            (
+                "\"1\"x,5",
+                "t (id) SELECT $2",
+                "100065",
+                "line 1, character 4\n  Row 1, column \"T\"[\"$1\":1]",
+            ),
+            (
+                "5,\"1\"x",
+                "t (id) SELECT $1",
+                "100065",
+                "line 1, character 6\n  Row 1, column \"T\"[2]",
+            ),
+            (
+                "5,\"1\"x",
+                "t (id) SELECT $2",
+                "100066",
+                "line 1, character 6\n  Row 1, column \"T\"[\"$2\":2]",
+            ),
+            (
+                "5,6,\"1\"x,7",
+                "t (id, name) SELECT $3, $1",
+                "100066",
+                "line 1, character 8\n  Row 1, column \"T\"[\"$3\":3]",
+            ),
+        ] {
+            f.put("PUT file:///f.csv @s OVERWRITE = TRUE", "f.csv", content);
+            let from = match copy.split_once(" SELECT ") {
+                Some((target, items)) => format!("{target} FROM (SELECT {items} FROM @s)"),
+                None => format!("{copy} FROM @s"),
+            };
+            let e = f.error(&format!(
+                "COPY INTO {from} FILE_FORMAT = (FIELD_OPTIONALLY_ENCLOSED_BY = '\"')"
+            ));
+            assert_eq!(e.code, code, "{copy}: {}", e.message);
+            assert!(e.message.contains(place), "{copy}: {}", e.message);
+        }
     }
 
     #[test]
