@@ -10,6 +10,7 @@
 mod catalog_exec;
 mod data_exec;
 mod gate;
+mod grant_exec;
 mod stage_exec;
 mod variables;
 
@@ -217,6 +218,10 @@ pub enum StatementKind {
     Remove,
     /// `COPY INTO <table>`.
     CopyInto,
+    /// `GRANT`.
+    Grant,
+    /// `REVOKE`.
+    Revoke,
 }
 
 impl StatementKind {
@@ -258,7 +263,10 @@ impl StatementKind {
             | Compiled::ShowTables { .. }
             | Compiled::ShowParameters { .. }
             | Compiled::ShowVariables(_)
+            | Compiled::ShowGrants(_)
             | Compiled::ShowObjects { .. } => Self::Show,
+            Compiled::Grant(grant) if grant.revoke => Self::Revoke,
+            Compiled::Grant(_) => Self::Grant,
             Compiled::SetVariables(_) | Compiled::SetVariablesFromQuery { .. } => Self::SetVariable,
             Compiled::UnsetVariables(_) => Self::UnsetVariable,
             Compiled::AlterSession(_) => Self::AlterSession,
@@ -766,8 +774,12 @@ impl Service {
                     turn: Cell::new(turn),
                 };
                 let user = &session.user;
+                let who = grant_exec::Who {
+                    user,
+                    account: &session.account,
+                };
                 let (out, asked) =
-                    stage_exec::run(&mut exec, other, user, &self.stages, mode).map_err(with_id)?;
+                    grant_exec::run(&mut exec, other, who, &self.stages, mode).map_err(with_id)?;
                 transfer = asked;
                 (out.columns, out.rows, out.scan)
             }

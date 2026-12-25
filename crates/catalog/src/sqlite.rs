@@ -7,6 +7,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use snowmock_core::{SfError, SfResult, SfType, Timestamp};
 
+use crate::grant::{self, Grant, Grantee, Securable};
 use crate::load::LoadedFile;
 use crate::model::{
     ColumnDef, CreateMode, Created, Database, Schema, Table, already_exists, does_not_exist,
@@ -96,6 +97,25 @@ CREATE TABLE IF NOT EXISTS loads (
     loaded_on INTEGER NOT NULL,
     FOREIGN KEY (database, schema, tbl) REFERENCES tables(database, schema, name)
         ON DELETE CASCADE ON UPDATE CASCADE
+);
+-- Grants, in the order they were made (id order). `scope` is ACCOUNT, OBJECT
+-- or FUTURE; an object's key is in kind, database, schema, name and signature,
+-- and a future grant's type and place in kind, database and schema. No foreign
+-- keys: the store changes this list itself (see `grant.rs`).
+CREATE TABLE IF NOT EXISTS grants (
+    id           INTEGER PRIMARY KEY,
+    privilege    TEXT NOT NULL,
+    scope        TEXT NOT NULL,
+    kind         TEXT NOT NULL,
+    database     TEXT,
+    schema       TEXT,
+    name         TEXT NOT NULL,
+    signature    TEXT NOT NULL,
+    grantee_kind TEXT NOT NULL,
+    grantee      TEXT NOT NULL,
+    grant_option INTEGER NOT NULL,
+    granted_by   TEXT NOT NULL,
+    created_on   INTEGER NOT NULL
 );
 ";
 
@@ -401,6 +421,106 @@ fn insert_object(conn: &Connection, o: &CatalogObject) -> SfResult<()> {
     Ok(())
 }
 
+/// Every grant, in the order they were made.
+fn load_grants(conn: &Connection) -> SfResult<Vec<Grant>> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT privilege, scope, kind, database, schema, name, signature, grantee_kind, \
+             grantee, grant_option, granted_by, created_on FROM grants ORDER BY id",
+        )
+        .map_err(|e| sql_err(&e))?;
+    let rows = stmt
+        .query_map([], |r| {
+            let scope: String = r.get(1)?;
+            let key = ObjectKey {
+                kind: r.get(2)?,
+                database: r.get(3)?,
+                schema: r.get(4)?,
+                name: r.get(5)?,
+                signature: r.get(6)?,
+            };
+            let on = match scope.as_str() {
+                "ACCOUNT" => Securable::Account,
+                "FUTURE" => Securable::Future {
+                    kind: key.kind,
+                    database: key.database.unwrap_or_default(),
+                    schema: key.schema,
+                },
+                _ => Securable::Object(key),
+            };
+            let grantee_kind: String = r.get(7)?;
+            let grantee: String = r.get(8)?;
+            Ok(Grant {
+                privilege: r.get(0)?,
+                on,
+                grantee: if grantee_kind == grant::USER {
+                    Grantee::User(grantee)
+                } else {
+                    Grantee::Role(grantee)
+                },
+                grant_option: r.get(9)?,
+                granted_by: r.get(10)?,
+                created_on: Timestamp::from_micros(r.get(11)?),
+            })
+        })
+        .map_err(|e| sql_err(&e))?;
+    rows.collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(|e| sql_err(&e))
+}
+
+/// Changes the list of grants with one of the functions of `grant.rs`, and
+/// writes it back when it is not the same afterwards. The list is short, and
+/// one code path for every change keeps this store and the memory store alike.
+fn change_grants<T>(conn: &Connection, change: impl FnOnce(&mut Vec<Grant>) -> T) -> SfResult<T> {
+    let before = load_grants(conn)?;
+    let mut grants = before.clone();
+    let out = change(&mut grants);
+    if grants == before {
+        return Ok(out);
+    }
+    conn.execute("DELETE FROM grants", [])
+        .map_err(|e| sql_err(&e))?;
+    for g in &grants {
+        let (scope, key) = match &g.on {
+            Securable::Account => ("ACCOUNT", grant::account_key("ACCOUNT", "")),
+            Securable::Object(key) => ("OBJECT", key.clone()),
+            Securable::Future {
+                kind,
+                database,
+                schema,
+            } => (
+                "FUTURE",
+                ObjectKey {
+                    database: Some(database.clone()),
+                    schema: schema.clone(),
+                    ..grant::account_key(kind, "")
+                },
+            ),
+        };
+        conn.execute(
+            "INSERT INTO grants (privilege, scope, kind, database, schema, name, signature, \
+             grantee_kind, grantee, grant_option, granted_by, created_on) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![
+                g.privilege,
+                scope,
+                key.kind,
+                key.database,
+                key.schema,
+                key.name,
+                key.signature,
+                g.grantee.kind(),
+                g.grantee.name(),
+                g.grant_option,
+                g.granted_by,
+                g.created_on.as_micros()
+            ],
+        )
+        .map_err(|e| sql_err(&e))?;
+    }
+    Ok(out)
+}
+
 fn mark_dropped(conn: &Connection, key: &ObjectKey, at: Timestamp) -> SfResult<bool> {
     let k = key_params(key);
     let at = at.as_micros();
@@ -429,6 +549,7 @@ impl MetadataStore for SqliteStore {
             Some(Created::Replaced) => {
                 conn.execute("DELETE FROM databases WHERE name = ?1", [&db.name])
                     .map_err(|e| sql_err(&e))?;
+                change_grants(&conn, |g| grant::dropped_container(g, &db.name, None))?;
             }
             _ => {}
         }
@@ -441,10 +562,11 @@ impl MetadataStore for SqliteStore {
     }
 
     fn drop_database(&self, name: &str) -> SfResult<bool> {
-        let n = self
-            .conn()?
+        let conn = self.conn()?;
+        let n = conn
             .execute("DELETE FROM databases WHERE name = ?1", [name])
             .map_err(|e| sql_err(&e))?;
+        change_grants(&conn, |g| grant::dropped_container(g, name, None))?;
         Ok(n > 0)
     }
 
@@ -497,6 +619,11 @@ impl MetadataStore for SqliteStore {
             }
             _ => {}
         }
+        change_grants(&conn, |g| {
+            grant::dropped_container(g, &schema.database, Some(&schema.name));
+            let key = grant::schema_key(&schema.database, &schema.name);
+            grant::created(g, &key, schema.created_on);
+        })?;
         conn.execute(
             "INSERT INTO schemas (database, name, created_on, owner, comment, transient) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![
@@ -513,13 +640,16 @@ impl MetadataStore for SqliteStore {
     }
 
     fn drop_schema(&self, database: &str, name: &str) -> SfResult<bool> {
-        let n = self
-            .conn()?
+        let conn = self.conn()?;
+        let n = conn
             .execute(
                 "DELETE FROM schemas WHERE database = ?1 AND name = ?2",
                 [database, name],
             )
             .map_err(|e| sql_err(&e))?;
+        change_grants(&conn, |g| {
+            grant::dropped_container(g, database, Some(name));
+        })?;
         Ok(n > 0)
     }
 
@@ -578,17 +708,27 @@ impl MetadataStore for SqliteStore {
             _ => {}
         }
         insert_table(&conn, &table)?;
+        change_grants(&conn, |g| {
+            let key = grant::table_key(&table.database, &table.schema, &table.name);
+            if outcome == Some(Created::Replaced) {
+                grant::dropped(g, &key);
+            }
+            grant::created(g, &key, table.created_on);
+        })?;
         Ok(outcome.unwrap_or(Created::New))
     }
 
     fn drop_table(&self, database: &str, schema: &str, name: &str) -> SfResult<bool> {
-        let n = self
-            .conn()?
+        let conn = self.conn()?;
+        let n = conn
             .execute(
                 "DELETE FROM tables WHERE database = ?1 AND schema = ?2 AND name = ?3",
                 [database, schema, name],
             )
             .map_err(|e| sql_err(&e))?;
+        change_grants(&conn, |g| {
+            grant::dropped(g, &grant::table_key(database, schema, name));
+        })?;
         Ok(n > 0)
     }
 
@@ -680,6 +820,12 @@ impl MetadataStore for SqliteStore {
             ],
         )
         .map_err(|e| sql_err(&e))?;
+        if renamed {
+            change_grants(&tx, |g| {
+                let new = grant::table_key(&table.database, &table.schema, &table.name);
+                grant::renamed(g, &grant::table_key(db, sc, name), &new);
+            })?;
+        }
         tx.commit().map_err(|e| sql_err(&e))
     }
 
@@ -697,6 +843,12 @@ impl MetadataStore for SqliteStore {
             _ => {}
         }
         insert_object(&tx, &object)?;
+        change_grants(&tx, |g| {
+            if outcome == Some(Created::Replaced) {
+                grant::dropped(g, &object.key);
+            }
+            grant::created(g, &object.key, object.created_on);
+        })?;
         tx.commit().map_err(|e| sql_err(&e))?;
         Ok(outcome.unwrap_or(Created::New))
     }
@@ -728,7 +880,12 @@ impl MetadataStore for SqliteStore {
     }
 
     fn drop_object(&self, key: &ObjectKey, at: Timestamp) -> SfResult<bool> {
-        mark_dropped(&*self.conn()?, key, at)
+        let conn = self.conn()?;
+        let existed = mark_dropped(&conn, key, at)?;
+        if existed {
+            change_grants(&conn, |g| grant::dropped(g, key))?;
+        }
+        Ok(existed)
     }
 
     fn undrop_object(&self, key: &ObjectKey) -> SfResult<()> {
@@ -770,6 +927,9 @@ impl MetadataStore for SqliteStore {
         )
         .map_err(|e| sql_err(&e))?;
         insert_object(&tx, &object)?;
+        if &object.key != old {
+            change_grants(&tx, |g| grant::renamed(g, old, &object.key))?;
+        }
         tx.commit().map_err(|e| sql_err(&e))
     }
 
@@ -914,6 +1074,26 @@ impl MetadataStore for SqliteStore {
         })
         .and_then(Iterator::collect)
         .map_err(|e| sql_err(&e))
+    }
+
+    fn grant(&self, grant: Grant) -> SfResult<()> {
+        change_grants(&*self.conn()?, |g| grant::add(g, grant))
+    }
+
+    fn revoke(
+        &self,
+        privilege: &str,
+        on: &Securable,
+        grantee: &Grantee,
+        option_only: bool,
+    ) -> SfResult<usize> {
+        change_grants(&*self.conn()?, |g| {
+            grant::remove(g, privilege, on, grantee, option_only)
+        })
+    }
+
+    fn grants(&self) -> SfResult<Vec<Grant>> {
+        load_grants(&*self.conn()?)
     }
 }
 

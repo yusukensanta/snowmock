@@ -6,6 +6,7 @@
 //!
 //! Tables are metadata only until the storage layer lands in M2.
 
+pub mod grant;
 pub mod load;
 pub mod memory;
 pub mod model;
@@ -18,6 +19,7 @@ pub mod sqlite;
 pub mod store;
 pub mod typed;
 
+pub use grant::{Grant, Grantee, Securable};
 pub use load::LoadedFile;
 pub use memory::MemoryStore;
 pub use model::{
@@ -94,6 +96,7 @@ mod conformance {
         object_cascade(store);
         partitions(store);
         loads(store);
+        grants(store);
     }
 
     fn databases(store: &dyn MetadataStore) {
@@ -579,6 +582,231 @@ mod conformance {
             "002003",
             "gone with its database"
         );
+    }
+
+    fn granted(privilege: &str, on: Securable, role: &str) -> Grant {
+        Grant {
+            privilege: privilege.into(),
+            on,
+            grantee: Grantee::Role(role.into()),
+            grant_option: false,
+            granted_by: "SYSADMIN".into(),
+            created_on: Timestamp::from_micros(5),
+        }
+    }
+
+    /// What `role` holds, as `PRIVILEGE on NAME` in the order granted.
+    fn held(store: &dyn MetadataStore, role: &str) -> Vec<String> {
+        store
+            .grants()
+            .unwrap()
+            .into_iter()
+            .filter(|g| g.grantee == Grantee::Role(role.into()))
+            .map(|g| {
+                let on = match g.on {
+                    Securable::Account => "ACCOUNT".to_string(),
+                    Securable::Object(key) => format!("{} {}", key.kind, key.qualified()),
+                    Securable::Future { kind, .. } => format!("FUTURE {kind}"),
+                };
+                format!("{} on {on}", g.privilege)
+            })
+            .collect()
+    }
+
+    fn grants(store: &dyn MetadataStore) {
+        grant_and_revoke(store);
+        grants_follow_tables(store);
+        future_grants(store);
+        grants_follow_objects(store);
+        grants_go_with_containers(store);
+    }
+
+    fn grant_and_revoke(store: &dyn MetadataStore) {
+        store.create_database(db("GDB"), CreateMode::Fail).unwrap();
+        store
+            .create_schema(schema("GDB", "S"), CreateMode::Fail)
+            .unwrap();
+        store
+            .create_table(table("GDB", "S", "T"), CreateMode::Fail)
+            .unwrap();
+        let t = Securable::table("GDB", "S", "T");
+        let r = Grantee::Role("GR".into());
+
+        // The same grant twice is one grant, with the grant option of either.
+        store.grant(granted("SELECT", t.clone(), "GR")).unwrap();
+        store
+            .grant(Grant {
+                grant_option: true,
+                created_on: Timestamp::from_micros(6),
+                ..granted("SELECT", t.clone(), "GR")
+            })
+            .unwrap();
+        // Another grantor's is another grant.
+        let other = Grant {
+            granted_by: "OTHER".into(),
+            ..granted("SELECT", t.clone(), "GR")
+        };
+        store.grant(other.clone()).unwrap();
+        let all = store.grants().unwrap();
+        let mine: Vec<&Grant> = all.iter().filter(|g| g.grantee == r).collect();
+        assert_eq!(mine.len(), 2);
+        assert!(mine[0].grant_option, "the option is added");
+        assert_eq!(mine[0].created_on, Timestamp::from_micros(5));
+        assert_eq!(*mine[1], other, "round-trips");
+
+        // Revoking the option leaves the privilege; revoking takes every grantor's.
+        assert_eq!(store.revoke("SELECT", &t, &r, true).unwrap(), 1);
+        assert_eq!(held(store, "GR").len(), 2);
+        assert!(store.grants().unwrap().iter().all(|g| !g.grant_option));
+        assert_eq!(store.revoke("SELECT", &t, &r, false).unwrap(), 2);
+        assert_eq!(store.revoke("SELECT", &t, &r, false).unwrap(), 0);
+        assert_eq!(held(store, "GR"), Vec::<String>::new());
+    }
+
+    /// Grants move with a renamed table and go with a dropped or replaced one.
+    fn grants_follow_tables(store: &dyn MetadataStore) {
+        let t = Securable::table("GDB", "S", "T");
+        store.grant(granted("SELECT", t, "GR")).unwrap();
+        store
+            .grant(granted("USAGE", Securable::Account, "GR"))
+            .unwrap();
+        let mut renamed = table("GDB", "S", "T");
+        renamed.name = "T2".into();
+        store.update_table(("GDB", "S", "T"), renamed).unwrap();
+        assert_eq!(
+            held(store, "GR"),
+            ["SELECT on TABLE GDB.S.T2", "USAGE on ACCOUNT"]
+        );
+        store
+            .create_table(table("GDB", "S", "T2"), CreateMode::IfNotExists)
+            .unwrap();
+        assert_eq!(held(store, "GR").len(), 2, "left alone, grants stay");
+        store
+            .create_table(table("GDB", "S", "T2"), CreateMode::Replace)
+            .unwrap();
+        assert_eq!(held(store, "GR"), ["USAGE on ACCOUNT"]);
+        store
+            .grant(granted("SELECT", Securable::table("GDB", "S", "T2"), "GR"))
+            .unwrap();
+        store.drop_table("GDB", "S", "T2").unwrap();
+        assert_eq!(held(store, "GR"), ["USAGE on ACCOUNT"]);
+    }
+
+    /// Future grants become grants on what is created later: the schema's, or
+    /// the database's when the schema has none for the type.
+    fn future_grants(store: &dyn MetadataStore) {
+        let future = |kind: &str, schema: Option<&str>| Securable::Future {
+            kind: kind.into(),
+            database: "GDB".into(),
+            schema: schema.map(Into::into),
+        };
+        for (privilege, on) in [
+            ("SELECT", future("TABLE", None)),
+            ("INSERT", future("TABLE", Some("S"))),
+            ("USAGE", future("SCHEMA", None)),
+            ("USAGE", future("STAGE", Some("S"))),
+        ] {
+            store.grant(granted(privilege, on, "FR")).unwrap();
+        }
+        store
+            .create_table(table("GDB", "S", "NEW"), CreateMode::Fail)
+            .unwrap();
+        store
+            .create_schema(schema("GDB", "S2"), CreateMode::Fail)
+            .unwrap();
+        store
+            .create_table(table("GDB", "S2", "NEW"), CreateMode::Fail)
+            .unwrap();
+        let stage = object("STAGE", Some("GDB"), Some("S"), "ST", 7);
+        store.create_object(stage, CreateMode::Fail).unwrap();
+        assert_eq!(
+            held(store, "FR")[4..],
+            [
+                "INSERT on TABLE GDB.S.NEW",
+                "USAGE on SCHEMA GDB.S2",
+                "SELECT on TABLE GDB.S2.NEW",
+                "USAGE on STAGE GDB.S.ST"
+            ]
+        );
+    }
+
+    fn grants_follow_objects(store: &dyn MetadataStore) {
+        // An object's grants go with it and do not come back with UNDROP; a
+        // renamed object keeps them.
+        let stage = object("STAGE", Some("GDB"), Some("S"), "ST", 7);
+        let mut moved = stage.clone();
+        moved.key.name = "ST2".into();
+        store.update_object(&stage.key, moved.clone()).unwrap();
+        assert_eq!(held(store, "FR")[7], "USAGE on STAGE GDB.S.ST2");
+        store
+            .drop_object(&moved.key, Timestamp::from_micros(8))
+            .unwrap();
+        store.undrop_object(&moved.key).unwrap();
+        assert_eq!(held(store, "FR").len(), 7);
+
+        // A role's grants, and the grants of the role to others, go with it; a
+        // renamed role and a renamed user keep theirs.
+        let role = object("ROLE", None, None, "GR", 1);
+        let user = object("USER", None, None, "GU", 1);
+        store.create_object(role.clone(), CreateMode::Fail).unwrap();
+        store.create_object(user.clone(), CreateMode::Fail).unwrap();
+        store
+            .grant(Grant {
+                grantee: Grantee::User("GU".into()),
+                ..granted("USAGE", Securable::role("GR"), "")
+            })
+            .unwrap();
+        store
+            .grant(granted("USAGE", Securable::role("GR"), "PARENT"))
+            .unwrap();
+        let mut role2 = role.clone();
+        role2.key.name = "GR2".into();
+        store.update_object(&role.key, role2.clone()).unwrap();
+        let mut user2 = user.clone();
+        user2.key.name = "GU2".into();
+        store.update_object(&user.key, user2.clone()).unwrap();
+        assert_eq!(held(store, "GR2"), ["USAGE on ACCOUNT"]);
+        assert_eq!(held(store, "PARENT"), ["USAGE on ROLE GR2"]);
+        let to_users = || -> Vec<Grantee> {
+            let all = store.grants().unwrap();
+            let grantees = all.into_iter().map(|g| g.grantee);
+            grantees.filter(|g| matches!(g, Grantee::User(_))).collect()
+        };
+        assert_eq!(to_users(), [Grantee::User("GU2".into())]);
+        store
+            .drop_object(&user2.key, Timestamp::from_micros(9))
+            .unwrap();
+        assert_eq!(to_users(), []);
+        store
+            .drop_object(&role2.key, Timestamp::from_micros(9))
+            .unwrap();
+        assert_eq!(held(store, "GR2"), Vec::<String>::new());
+        assert_eq!(held(store, "PARENT"), Vec::<String>::new());
+    }
+
+    /// A schema takes the grants on it and in it; a database takes the rest.
+    fn grants_go_with_containers(store: &dyn MetadataStore) {
+        store
+            .grant(granted("USAGE", Securable::schema("GDB", "S"), "FR"))
+            .unwrap();
+        store
+            .grant(granted("USAGE", Securable::database("GDB"), "FR"))
+            .unwrap();
+        store.drop_schema("GDB", "S").unwrap();
+        assert_eq!(
+            held(store, "FR"),
+            [
+                "SELECT on FUTURE TABLE",
+                "USAGE on FUTURE SCHEMA",
+                "USAGE on SCHEMA GDB.S2",
+                "SELECT on TABLE GDB.S2.NEW",
+                "USAGE on DATABASE GDB"
+            ]
+        );
+        store
+            .create_database(db("GDB"), CreateMode::Replace)
+            .unwrap();
+        assert_eq!(held(store, "FR"), Vec::<String>::new());
     }
 
     #[test]

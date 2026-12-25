@@ -506,6 +506,37 @@ fn role_row(o: &CatalogObject, s: Session<'_>) -> Vec<Value> {
     ]
 }
 
+/// Fills the three counters of `SHOW ROLES` rows from the grants: the users a
+/// role is granted to, the roles it is granted to, and the roles granted to it.
+pub(crate) fn count_role_grants(rows: &mut [Vec<Value>], grants: &[crate::Grant]) {
+    use crate::grant::{Grantee, ROLE, Securable};
+    for row in rows {
+        let Some(Value::Text(name)) = row.get(1).cloned() else {
+            continue;
+        };
+        let (mut users, mut parents, mut children) = (0, 0, 0);
+        for g in grants {
+            let Securable::Object(key) = &g.on else {
+                continue;
+            };
+            if key.kind != ROLE {
+                continue;
+            }
+            match &g.grantee {
+                Grantee::User(_) if key.name == name => users += 1,
+                Grantee::Role(_) if key.name == name => parents += 1,
+                Grantee::Role(parent) if *parent == name => children += 1,
+                _ => {}
+            }
+        }
+        for (column, count) in [(5, users), (6, parents), (7, children)] {
+            if let Some(cell) = row.get_mut(column) {
+                *cell = int(count);
+            }
+        }
+    }
+}
+
 /// `DEFAULT_SECONDARY_ROLES = ('ALL')` is shown as `["ALL"]`.
 fn secondary_roles(o: &CatalogObject) -> String {
     prop(o, "DEFAULT_SECONDARY_ROLES").map_or_else(

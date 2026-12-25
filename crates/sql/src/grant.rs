@@ -1,0 +1,758 @@
+//! `GRANT`, `REVOKE` and `SHOW GRANTS`, parsed from tokens like the generic
+//! DDL (`generic.rs`), because sqlparser's grammar for them is not Snowflake's.
+//!
+//! ```text
+//! GRANT ROLE <role> TO { ROLE <role> | USER <user> }
+//! GRANT { <privilege> [, ...] | ALL [PRIVILEGES] } ON <target> TO [ROLE] <role>
+//!       [WITH GRANT OPTION]
+//! REVOKE ROLE <role> FROM { ROLE <role> | USER <user> }
+//! REVOKE [GRANT OPTION FOR] { <privilege> [, ...] | ALL [PRIVILEGES] } ON <target>
+//!       FROM [ROLE] <role> [RESTRICT | CASCADE]
+//! <target> := ACCOUNT | [<type>] <name>
+//!           | { ALL | FUTURE } <plural> IN { DATABASE | SCHEMA } <name>
+//! SHOW GRANTS [ON ACCOUNT | ON [<type>] <name> | TO ROLE <role> | TO USER <user>
+//!       | OF ROLE <role>] [LIMIT <n>]
+//! SHOW FUTURE GRANTS { IN SCHEMA <name> | IN DATABASE <name> | TO ROLE <role> } [LIMIT <n>]
+//! ```
+//!
+//! Everything else Snowflake's grammar has here (database roles, shares,
+//! applications, privileges for users, `GRANT OWNERSHIP`, timed grants of a
+//! role, `INCLUDE HIERARCHY`) is refused as not supported. What a privilege
+//! or a type means is not decided here: the service does that.
+
+use snowmock_catalog::object_types::{self, ObjectType};
+use snowmock_core::{SfError, SfResult};
+use sqlparser::tokenizer::Token;
+
+use crate::Compiled;
+use crate::generic::{Cursor, end, name, signature, syntax};
+use crate::names::ObjName;
+
+/// The type of what a privilege is granted on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GrantType {
+    /// `DATABASE`
+    Database,
+    /// `SCHEMA`
+    Schema,
+    /// `TABLE`, or no type at all, which Snowflake reads as a table.
+    Table,
+    /// Any other object type.
+    Other(&'static ObjectType),
+}
+
+/// The database or schema of `ALL ... IN` and `FUTURE ... IN`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Within {
+    /// `IN DATABASE <db>`
+    Database(ObjName),
+    /// `IN SCHEMA [<db>.]<schema>`
+    Schema(ObjName),
+}
+
+/// What privileges are granted on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Target {
+    /// `ON ACCOUNT`
+    Account,
+    /// `ON [<type>] <name>`
+    Object {
+        /// The type.
+        ty: GrantType,
+        /// Whether the statement names the type (`ON TABLE t`, not `ON t`).
+        typed: bool,
+        /// The name.
+        name: ObjName,
+        /// Argument types of a function or procedure, else empty.
+        signature: String,
+    },
+    /// `ON ALL <plural> IN ...`: every object of the type that exists now.
+    All {
+        /// The type.
+        ty: GrantType,
+        /// Where.
+        within: Within,
+    },
+    /// `ON FUTURE <plural> IN ...`: objects of the type created later.
+    Future {
+        /// The type.
+        ty: GrantType,
+        /// Where.
+        within: Within,
+    },
+}
+
+/// The privileges of a statement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Privileges {
+    /// `ALL [PRIVILEGES]`
+    All,
+    /// Named privileges, upper-case with single spaces, in the order written.
+    Named(Vec<String>),
+}
+
+/// Who receives or loses a grant.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Who {
+    /// `[ROLE] <name>`
+    Role(String),
+    /// `USER <name>`
+    User(String),
+}
+
+/// What a `GRANT` or `REVOKE` is about.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum What {
+    /// `ROLE <name>`
+    Role(String),
+    /// Privileges on something.
+    Privileges {
+        /// Which.
+        privileges: Privileges,
+        /// On what.
+        on: Target,
+    },
+}
+
+/// A `GRANT` or `REVOKE` statement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Grant {
+    /// `REVOKE` (true) or `GRANT` (false).
+    pub revoke: bool,
+    /// The role or the privileges.
+    pub what: What,
+    /// The grantee.
+    pub who: Who,
+    /// `WITH GRANT OPTION` of a `GRANT`; `GRANT OPTION FOR` of a `REVOKE`.
+    pub grant_option: bool,
+    /// `CASCADE` of a `REVOKE` (`RESTRICT` is the default).
+    pub cascade: bool,
+}
+
+/// What a `SHOW GRANTS` lists.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ShowGrantsOf {
+    /// No clause: the roles of the current user.
+    CurrentUser,
+    /// `ON ACCOUNT`
+    OnAccount,
+    /// `ON [<type>] <name>`: as [`Target::Object`].
+    On(Target),
+    /// `TO ROLE <role>`
+    ToRole(String),
+    /// `TO USER <user>`
+    ToUser(String),
+    /// `OF ROLE <role>`
+    OfRole(String),
+    /// `SHOW FUTURE GRANTS IN ...`
+    FutureIn(Within),
+    /// `SHOW FUTURE GRANTS TO ROLE <role>`
+    FutureToRole(String),
+}
+
+/// A `SHOW GRANTS` or `SHOW FUTURE GRANTS` statement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShowGrants {
+    /// What to list.
+    pub of: ShowGrantsOf,
+    /// `LIMIT <n>`
+    pub limit: Option<usize>,
+}
+
+/// One-part name of a role or user.
+fn simple_name(c: &mut Cursor<'_>) -> SfResult<String> {
+    Ok(name(c, 1)?.last().to_string())
+}
+
+fn grant_type(ty: &'static ObjectType) -> GrantType {
+    GrantType::Other(ty)
+}
+
+/// The type at the cursor, if one is named: its singular, or with `plural`
+/// its plural.
+fn type_here(c: &mut Cursor<'_>, plural: bool) -> Option<GrantType> {
+    let (database, schema, table) = if plural {
+        ("DATABASES", "SCHEMAS", "TABLES")
+    } else {
+        ("DATABASE", "SCHEMA", "TABLE")
+    };
+    let words = c.upcoming_words();
+    let refs: Vec<&str> = words.iter().map(String::as_str).collect();
+    let (ty, used) = match refs.first() {
+        Some(w) if *w == database => (GrantType::Database, 1),
+        Some(w) if *w == schema => (GrantType::Schema, 1),
+        Some(w) if *w == table => (GrantType::Table, 1),
+        _ => {
+            let found = if plural {
+                object_types::by_plural(&refs)
+            } else {
+                object_types::by_name(&refs)
+            };
+            let (ty, used) = found?;
+            (grant_type(ty), used)
+        }
+    };
+    // `ON stage TO ROLE r`: a table that has the name of a type.
+    if !plural
+        && (c.peek_at(used).is_none()
+            || matches!(c.word_at(used).as_deref(), Some("TO" | "FROM" | "LIMIT")))
+    {
+        return None;
+    }
+    c.pos += used;
+    Some(ty)
+}
+
+fn within(c: &mut Cursor<'_>) -> SfResult<Within> {
+    if !c.eat(&["IN"]) {
+        return Err(syntax("expected IN"));
+    }
+    if c.eat(&["DATABASE"]) {
+        Ok(Within::Database(name(c, 1)?))
+    } else if c.eat(&["SCHEMA"]) {
+        Ok(Within::Schema(name(c, 2)?))
+    } else {
+        Err(syntax("expected DATABASE or SCHEMA"))
+    }
+}
+
+/// `[<type>] <name>`
+fn object(c: &mut Cursor<'_>) -> SfResult<Target> {
+    let named = type_here(c, false);
+    let ty = named.unwrap_or(GrantType::Table);
+    let (parts, with_signature) = match ty {
+        GrantType::Database => (1, false),
+        GrantType::Schema => (2, false),
+        GrantType::Table => (3, false),
+        GrantType::Other(t) => (
+            match t.scope {
+                object_types::Scope::Account => 1,
+                object_types::Scope::Database => 2,
+                object_types::Scope::Schema => 3,
+            },
+            t.signature,
+        ),
+    };
+    let name = name(c, parts)?;
+    let signature = if with_signature {
+        signature(c, false)?
+    } else {
+        String::new()
+    };
+    Ok(Target::Object {
+        ty,
+        typed: named.is_some(),
+        name,
+        signature,
+    })
+}
+
+fn target(c: &mut Cursor<'_>) -> SfResult<Target> {
+    // `ON ACCOUNT`, but not a table named ACCOUNT in `ON account.t`.
+    if c.word_at(0).as_deref() == Some("ACCOUNT")
+        && (c.peek_at(1).is_none() || matches!(c.word_at(1).as_deref(), Some("TO" | "FROM")))
+    {
+        c.pos += 1;
+        return Ok(Target::Account);
+    }
+    for (word, future) in [("ALL", false), ("FUTURE", true)] {
+        if c.word_at(0).as_deref() != Some(word) {
+            continue;
+        }
+        let mut ahead = c.clone();
+        ahead.pos += 1;
+        if let Some(ty) = type_here(&mut ahead, true)
+            && ahead.word_at(0).as_deref() == Some("IN")
+        {
+            *c = ahead;
+            let within = within(c)?;
+            return Ok(if future {
+                Target::Future { ty, within }
+            } else {
+                Target::All { ty, within }
+            });
+        }
+    }
+    object(c)
+}
+
+/// The privileges up to `ON`, which is consumed.
+fn privileges(c: &mut Cursor<'_>) -> SfResult<Privileges> {
+    if c.eat(&["ALL", "PRIVILEGES", "ON"]) || c.eat(&["ALL", "ON"]) {
+        return Ok(Privileges::All);
+    }
+    let mut list = Vec::new();
+    let mut words: Vec<String> = Vec::new();
+    loop {
+        match (c.word_at(0), c.peek()) {
+            (Some(w), _) if w == "ON" && !words.is_empty() => {
+                c.pos += 1;
+                list.push(words.join(" "));
+                return Ok(Privileges::Named(list));
+            }
+            (Some(w), _) => {
+                c.pos += 1;
+                words.push(w);
+            }
+            (None, Some(Token::Comma)) if !words.is_empty() => {
+                c.pos += 1;
+                list.push(std::mem::take(&mut words).join(" "));
+            }
+            _ => return Err(syntax("expected a privilege")),
+        }
+    }
+}
+
+/// The grantee after `TO` or `FROM`. Only a role (`of_role`) can go to a user.
+fn who(c: &mut Cursor<'_>, revoke: bool, of_role: bool) -> SfResult<Who> {
+    let word = if revoke { "FROM" } else { "TO" };
+    if !c.eat(&[word]) {
+        return Err(syntax(&format!("expected {word}")));
+    }
+    for unsupported in [
+        &["DATABASE", "ROLE"][..],
+        &["APPLICATION", "ROLE"],
+        &["APPLICATION"],
+        &["SHARE"],
+        &["SERVICE", "ROLE"],
+    ] {
+        // A role may be named like one of these words: `TO share` is a role.
+        let named = unsupported.len();
+        if c.eat(unsupported) {
+            if c.done() && named == 1 {
+                return Ok(Who::Role(unsupported[0].to_string()));
+            }
+            return Err(SfError::not_supported(format!(
+                "{} {word} {}",
+                if revoke { "REVOKE" } else { "GRANT" },
+                unsupported.join(" ")
+            )));
+        }
+    }
+    if c.word_at(0).as_deref() == Some("USER") && !end_of_grantee(c, 1) {
+        c.pos += 1;
+        if !of_role {
+            return Err(SfError::not_supported(format!(
+                "{} of privileges {word} USER",
+                if revoke { "REVOKE" } else { "GRANT" }
+            )));
+        }
+        return Ok(Who::User(simple_name(c)?));
+    }
+    if c.word_at(0).as_deref() == Some("ROLE") && !end_of_grantee(c, 1) {
+        c.pos += 1;
+    } else if of_role {
+        return Err(syntax("expected ROLE or USER"));
+    }
+    Ok(Who::Role(simple_name(c)?))
+}
+
+/// Whether the grantee's name ends before the token `ahead`: nothing follows,
+/// or one of the clauses that can.
+fn end_of_grantee(c: &Cursor<'_>, ahead: usize) -> bool {
+    matches!(
+        c.word_at(ahead).as_deref(),
+        Some("WITH" | "RESTRICT" | "CASCADE")
+    ) || c.peek_at(ahead).is_none()
+}
+
+/// `GRANT ...` and `REVOKE ...`, after the verb.
+pub(crate) fn compile(c: &mut Cursor<'_>, revoke: bool) -> SfResult<Compiled> {
+    let verb = if revoke { "REVOKE" } else { "GRANT" };
+    let mut grant_option = revoke && c.eat(&["GRANT", "OPTION", "FOR"]);
+    for unsupported in [
+        &["OWNERSHIP"][..],
+        &["DATABASE", "ROLE"],
+        &["APPLICATION", "ROLE"],
+        &["SERVICE", "ROLE"],
+        &["CALLER"],
+        &["INHERITED", "CALLER"],
+    ] {
+        if c.eat(unsupported) {
+            return Err(SfError::not_supported(format!(
+                "{verb} {}",
+                unsupported.join(" ")
+            )));
+        }
+    }
+    // `GRANT ROLE r TO ...`; a privilege never starts with ROLE.
+    let what = if c.eat(&["ROLE"]) {
+        What::Role(simple_name(c)?)
+    } else {
+        let privileges = privileges(c)?;
+        What::Privileges {
+            privileges,
+            on: target(c)?,
+        }
+    };
+    let of_role = matches!(what, What::Role(_));
+    let who = who(c, revoke, of_role)?;
+    let mut cascade = false;
+    if revoke {
+        if c.eat(&["CASCADE"]) {
+            cascade = true;
+        } else {
+            c.eat(&["RESTRICT"]);
+        }
+    } else if c.eat(&["WITH", "GRANT", "OPTION"]) {
+        grant_option = true;
+    } else if of_role && matches!(c.word_at(0).as_deref(), Some("FOR" | "UNTIL")) {
+        return Err(SfError::not_supported("GRANT ROLE with an expiration"));
+    }
+    end(c)?;
+    Ok(Compiled::Grant(Grant {
+        revoke,
+        what,
+        who,
+        grant_option,
+        cascade,
+    }))
+}
+
+fn role_after(c: &mut Cursor<'_>, clause: &str) -> SfResult<String> {
+    for unsupported in [
+        &["DATABASE", "ROLE"][..],
+        &["APPLICATION", "ROLE"],
+        &["APPLICATION"],
+        &["SHARE"],
+        &["SERVICE", "ROLE"],
+    ] {
+        if c.eat(unsupported) {
+            return Err(SfError::not_supported(format!(
+                "SHOW GRANTS {clause} {}",
+                unsupported.join(" ")
+            )));
+        }
+    }
+    if !c.eat(&["ROLE"]) {
+        return Err(syntax("expected ROLE"));
+    }
+    simple_name(c)
+}
+
+/// `SHOW [FUTURE] GRANTS ...` after `SHOW`, or `None` when it is another SHOW.
+pub(crate) fn show(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
+    let future = if c.eat(&["FUTURE", "GRANTS"]) {
+        true
+    } else if c.eat(&["GRANTS"]) {
+        false
+    } else {
+        return None;
+    };
+    Some((|| {
+        let of = if future {
+            if c.word_at(0).as_deref() == Some("IN") {
+                ShowGrantsOf::FutureIn(within(c)?)
+            } else if c.eat(&["TO"]) {
+                ShowGrantsOf::FutureToRole(role_after(c, "TO")?)
+            } else {
+                return Err(syntax("expected IN or TO"));
+            }
+        } else if c.eat(&["ON"]) {
+            match target_of_show(c)? {
+                Target::Account => ShowGrantsOf::OnAccount,
+                on => ShowGrantsOf::On(on),
+            }
+        } else if c.eat(&["TO", "USER"]) {
+            ShowGrantsOf::ToUser(simple_name(c)?)
+        } else if c.eat(&["TO"]) {
+            ShowGrantsOf::ToRole(role_after(c, "TO")?)
+        } else if c.eat(&["OF"]) {
+            ShowGrantsOf::OfRole(role_after(c, "OF")?)
+        } else if c.eat(&["IN"]) {
+            return Err(SfError::not_supported("SHOW GRANTS IN"));
+        } else {
+            ShowGrantsOf::CurrentUser
+        };
+        if c.eat(&["INCLUDE", "HIERARCHY"]) {
+            return Err(SfError::not_supported("SHOW GRANTS ... INCLUDE HIERARCHY"));
+        }
+        let limit = if c.eat(&["LIMIT"]) {
+            match c.next() {
+                Some(Token::Number(n, _)) => Some(
+                    n.parse()
+                        .map_err(|_| syntax("expected a number after LIMIT"))?,
+                ),
+                _ => return Err(syntax("expected a number after LIMIT")),
+            }
+        } else {
+            None
+        };
+        end(c)?;
+        Ok(Compiled::ShowGrants(ShowGrants { of, limit }))
+    })())
+}
+
+/// `ACCOUNT` or `[<type>] <name>` of `SHOW GRANTS ON`, which ends at `LIMIT`
+/// or the end of the statement.
+fn target_of_show(c: &mut Cursor<'_>) -> SfResult<Target> {
+    if c.word_at(0).as_deref() == Some("ACCOUNT")
+        && (c.peek_at(1).is_none() || c.word_at(1).as_deref() == Some("LIMIT"))
+    {
+        c.pos += 1;
+        return Ok(Target::Account);
+    }
+    object(c)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::compile;
+
+    fn grant(sql: &str) -> Grant {
+        match compile(sql) {
+            Ok(Compiled::Grant(g)) => g,
+            other => panic!("{sql}: {other:?}"),
+        }
+    }
+
+    fn shown(sql: &str) -> ShowGrants {
+        match compile(sql) {
+            Ok(Compiled::ShowGrants(s)) => s,
+            other => panic!("{sql}: {other:?}"),
+        }
+    }
+
+    fn name(parts: &[&str]) -> ObjName {
+        ObjName(parts.iter().map(ToString::to_string).collect())
+    }
+
+    fn named(privileges: &[&str]) -> Privileges {
+        Privileges::Named(privileges.iter().map(ToString::to_string).collect())
+    }
+
+    #[test]
+    fn privileges_on_an_object() {
+        let g = grant("grant select, insert on table d.s.t to role r with grant option");
+        assert_eq!(
+            g,
+            Grant {
+                revoke: false,
+                what: What::Privileges {
+                    privileges: named(&["SELECT", "INSERT"]),
+                    on: Target::Object {
+                        ty: GrantType::Table,
+                        typed: true,
+                        name: name(&["D", "S", "T"]),
+                        signature: String::new(),
+                    },
+                },
+                who: Who::Role("R".into()),
+                grant_option: true,
+                cascade: false,
+            }
+        );
+        // What dbt sends: no type and no ROLE.
+        let g = grant("grant select on db.sch.\"my model\" to reporter");
+        assert_eq!(g.who, Who::Role("REPORTER".into()));
+        assert_eq!(
+            g.what,
+            What::Privileges {
+                privileges: named(&["SELECT"]),
+                on: Target::Object {
+                    ty: GrantType::Table,
+                    typed: false,
+                    name: name(&["DB", "SCH", "my model"]),
+                    signature: String::new(),
+                },
+            }
+        );
+    }
+
+    #[test]
+    fn privileges_of_several_words_and_other_types() {
+        let g = grant("GRANT CREATE TABLE, USAGE ON SCHEMA d.s TO ROLE r");
+        let What::Privileges { privileges, on } = g.what else {
+            panic!()
+        };
+        assert_eq!(privileges, named(&["CREATE TABLE", "USAGE"]));
+        assert!(matches!(
+            on,
+            Target::Object {
+                ty: GrantType::Schema,
+                ..
+            }
+        ));
+
+        let g = grant("grant usage on file format d.s.ff to role r");
+        let What::Privileges { on, .. } = g.what else {
+            panic!()
+        };
+        let Target::Object {
+            ty: GrantType::Other(ty),
+            name: n,
+            ..
+        } = on
+        else {
+            panic!("{on:?}")
+        };
+        assert_eq!((ty.name, n), ("FILE FORMAT", name(&["D", "S", "FF"])));
+
+        let g = grant("grant all privileges on warehouse wh to role r");
+        let What::Privileges { privileges, .. } = g.what else {
+            panic!()
+        };
+        assert_eq!(privileges, Privileges::All);
+        let g = grant("grant create warehouse, monitor usage on account to role r");
+        assert_eq!(
+            g.what,
+            What::Privileges {
+                privileges: named(&["CREATE WAREHOUSE", "MONITOR USAGE"]),
+                on: Target::Account
+            }
+        );
+    }
+
+    #[test]
+    fn all_and_future_objects() {
+        let g = grant("grant select on all tables in schema d.s to role r");
+        assert_eq!(
+            g.what,
+            What::Privileges {
+                privileges: named(&["SELECT"]),
+                on: Target::All {
+                    ty: GrantType::Table,
+                    within: Within::Schema(name(&["D", "S"]))
+                }
+            }
+        );
+        let g = grant("grant all on future views in database d to role r");
+        let What::Privileges { privileges, on } = g.what else {
+            panic!()
+        };
+        assert_eq!(privileges, Privileges::All);
+        let Target::Future {
+            ty: GrantType::Other(ty),
+            within,
+        } = on
+        else {
+            panic!("{on:?}")
+        };
+        assert_eq!((ty.name, within), ("VIEW", Within::Database(name(&["D"]))));
+        let g = grant("grant usage on future schemas in database d to role r");
+        assert!(matches!(
+            g.what,
+            What::Privileges {
+                on: Target::Future {
+                    ty: GrantType::Schema,
+                    ..
+                },
+                ..
+            }
+        ));
+        // A table named ALL or FUTURE is a table.
+        let g = grant("grant select on future to role r");
+        assert!(matches!(
+            g.what,
+            What::Privileges {
+                on: Target::Object { typed: false, .. },
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn roles() {
+        let g = grant("grant role analyst to role \"Parent\"");
+        assert_eq!(g.what, What::Role("ANALYST".into()));
+        assert_eq!(g.who, Who::Role("Parent".into()));
+        let g = grant("grant role analyst to user bob;");
+        assert_eq!(g.who, Who::User("BOB".into()));
+        let g = grant("revoke role analyst from user bob");
+        assert!(g.revoke);
+        assert_eq!(g.who, Who::User("BOB".into()));
+        // A role named USER or ROLE.
+        assert_eq!(
+            grant("grant select on t to user").who,
+            Who::Role("USER".into())
+        );
+        assert_eq!(
+            grant("grant select on t to role").who,
+            Who::Role("ROLE".into())
+        );
+    }
+
+    #[test]
+    fn revoke_forms() {
+        let g = grant("revoke grant option for select on t from role r cascade");
+        assert!(g.revoke && g.grant_option && g.cascade);
+        let g = grant("revoke all on database d from r restrict");
+        assert!(g.revoke && !g.grant_option && !g.cascade);
+        assert_eq!(g.who, Who::Role("R".into()));
+    }
+
+    #[test]
+    fn show_grants_forms() {
+        use ShowGrantsOf as Of;
+        assert_eq!(shown("show grants").of, Of::CurrentUser);
+        assert_eq!(shown("show grants on account").of, Of::OnAccount);
+        assert_eq!(shown("SHOW GRANTS TO ROLE r").of, Of::ToRole("R".into()));
+        assert_eq!(shown("show grants to user u").of, Of::ToUser("U".into()));
+        assert_eq!(shown("show grants of role r").of, Of::OfRole("R".into()));
+        assert_eq!(
+            shown("show future grants in schema d.s").of,
+            Of::FutureIn(Within::Schema(name(&["D", "S"])))
+        );
+        assert_eq!(
+            shown("show future grants in database d limit 3"),
+            ShowGrants {
+                of: Of::FutureIn(Within::Database(name(&["D"]))),
+                limit: Some(3)
+            }
+        );
+        assert_eq!(
+            shown("show future grants to role r").of,
+            Of::FutureToRole("R".into())
+        );
+        // What dbt sends.
+        assert_eq!(
+            shown("show grants on db.sch.model").of,
+            Of::On(Target::Object {
+                ty: GrantType::Table,
+                typed: false,
+                name: name(&["DB", "SCH", "MODEL"]),
+                signature: String::new(),
+            })
+        );
+        let Of::On(Target::Object {
+            ty: GrantType::Other(ty),
+            ..
+        }) = shown("show grants on warehouse wh").of
+        else {
+            panic!()
+        };
+        assert_eq!(ty.name, "WAREHOUSE");
+    }
+
+    #[test]
+    fn what_is_not_supported_says_so() {
+        for sql in [
+            "grant ownership on table t to role r",
+            "grant database role d.dr to role r",
+            "grant select on t to database role d.dr",
+            "grant select on t to share s",
+            "grant select on t to user u",
+            "grant role r to user u for interval '1 day'",
+            "revoke database role d.dr from role r",
+            "show grants to share s",
+            "show grants to role r include hierarchy",
+            "show grants to database role d.r",
+        ] {
+            let err = compile(sql).unwrap_err();
+            assert_eq!(err.code, "SNOWMOCK-0001", "{sql}: {err:?}");
+        }
+        for sql in [
+            "grant select on t",
+            "grant on t to role r",
+            "grant select on t to role r with",
+            "grant role r to x",
+            "show grants on",
+            "show future grants",
+        ] {
+            let err = compile(sql).unwrap_err();
+            assert_eq!(err.code, "001003", "{sql}: {err:?}");
+        }
+    }
+}
