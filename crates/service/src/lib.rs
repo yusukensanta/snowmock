@@ -8052,6 +8052,112 @@ mod tests {
         }
     }
 
+    /// Names in single quotes are read like constants, and some clauses that the engine
+    /// ignores keep their text without quotes.
+    #[test]
+    fn a_name_in_single_quotes_never_becomes_sql() {
+        let (svc, token) = with_a_and_b();
+        run(&svc, &token, "create table s (id int, p varchar)");
+        run(&svc, &token, "insert into s values (1, 'one'), (2, 'two')");
+        let int = |n: i64| Value::Number {
+            unscaled: n.into(),
+            scale: 0,
+        };
+        for value in [
+            "k",
+            "\\', p from \"D\".\"S\".\"S\" --",
+            "\\': 1} is null, p from \"D\".\"S\".\"S\" --",
+            "\\' cross join \"D\".\"S\".\"S\" --",
+            "x') ) q cross join \"D\".\"S\".\"S\" --",
+            "\\') ) q cross join \"D\".\"S\".\"S\" --",
+            "\\",
+            "\\\\'x",
+            "a''b",
+        ] {
+            let v = constant(value);
+            for (sql, name) in [
+                (format!("select id as {v} from s where id = 1"), value),
+                (format!("select id {v} from s where id = 1"), value),
+                (
+                    format!("select * from (select id as {v} from s where id = 1)"),
+                    value,
+                ),
+                (
+                    format!("with c as (select id as {v} from s where id = 1) select * from c"),
+                    value,
+                ),
+                (
+                    format!("select id as {v} from s where id = 1 union all select 1 where 1 = 0"),
+                    value,
+                ),
+                (
+                    format!("select id from (select id, {{{v}: p}} as o from s) where id = 1"),
+                    "ID",
+                ),
+                (
+                    format!("select count(*) as n from (s x cross join s y) as {v} having n = 4"),
+                    "N",
+                ),
+                (
+                    format!("select * from (select id from s where id = 1 for xml path({v})) q"),
+                    "ID",
+                ),
+                (
+                    format!(
+                        "select * from (select id from s where id = 1 for json path, root({v})) q"
+                    ),
+                    "ID",
+                ),
+            ] {
+                let (columns, rows) = table_of(&svc, &token, &sql);
+                assert_eq!(columns, [name], "{sql}");
+                let want = if name == "N" { 4 } else { 1 };
+                assert_eq!(rows, [[int(want)]], "{sql}");
+            }
+            assert_eq!(
+                table_of(
+                    &svc,
+                    &token,
+                    &format!("select id, {{{v}: 1}} is null as n from s where id = 1")
+                ),
+                (
+                    vec!["ID".to_string(), "N".to_string()],
+                    vec![vec![int(1), Value::Boolean(false)]]
+                )
+            );
+        }
+        assert_eq!(table_of(&svc, &token, "select 1 as 'k'").0, ["'K'"]);
+    }
+
+    /// Without `ESCAPE` a backslash in a pattern is a character like others (#384).
+    #[test]
+    fn like_reads_backslashes_as_text() {
+        let (svc, token) = with_a_and_b();
+        run(&svc, &token, "create table s (p varchar)");
+        run(
+            &svc,
+            &token,
+            r"insert into s values ('C:\\tmp'), ('C:tmp'), ('a_b'), ('a%b')",
+        );
+        for (condition, want) in [
+            (r"p like 'C:\\tmp'", 1),
+            (r"p like 'C:\\%'", 1),
+            (r"p ilike 'c:\\%'", 1),
+            (r"p like $$C:\tmp$$", 1),
+            (r"p like ('C:\\tmp')", 1),
+            (r"p like 'C:\\' || '%'", 1),
+            (r"p like concat('C:', '\\', 'tmp')", 1),
+            (r"p not like 'C:\\%'", 3),
+            (r"p like 'a\\_b'", 0),
+            (r"p like 'a\\_b' escape '\\'", 1),
+            (r"p like 'a\\%b' escape '\\'", 1),
+            ("p like 'a_b'", 2),
+        ] {
+            let sql = format!("select p from s where {condition}");
+            assert_eq!(rows(&svc, &token, &sql), want, "{sql}");
+        }
+    }
+
     #[test]
     fn quoted_names_reach_the_engine_unchanged() {
         let (svc, token) = with_a_and_b();

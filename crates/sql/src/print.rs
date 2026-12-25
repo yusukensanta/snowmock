@@ -13,8 +13,10 @@ use std::fmt::Display;
 use std::ops::ControlFlow;
 
 use sqlparser::ast::{
-    DataType, Expr, Ident, JsonPathElem, Select, SelectItem, TypeModifier, Value, ValueWithSpan,
-    VisitMut, VisitorMut,
+    ArrayElemTypeDef, ColumnDef, DataType, EnumMember, Expr, ForClause, ForXml, FunctionArg,
+    FunctionArgExpr, FunctionArguments, Ident, JsonPathElem, JsonTableColumn, OneOrManyWithParens,
+    Query, Select, SelectItem, TableAlias, TableFactor, TypeModifier, Value, ValueWithSpan,
+    VisitMut, VisitorMut, WildcardAdditionalOptions, XmlTableColumnOption,
 };
 
 /// `node` as SQL text.
@@ -39,14 +41,109 @@ fn escape_constant(text: &mut String) {
     }
 }
 
+/// The types that an alias gives its columns.
+fn escape_alias(alias: &mut TableAlias) {
+    for column in &mut alias.columns {
+        column.data_type.iter_mut().for_each(escape_type);
+    }
+}
+
+/// The pattern of `* ILIKE`.
+fn escape_wildcard(options: &mut WildcardAdditionalOptions) {
+    if let Some(ilike) = &mut options.opt_ilike {
+        escape_constant(&mut ilike.pattern);
+    }
+}
+
+fn escape_args(args: &mut [FunctionArg]) {
+    for arg in args {
+        let (FunctionArg::Named { arg, .. }
+        | FunctionArg::ExprNamed { arg, .. }
+        | FunctionArg::Unnamed(arg)) = arg;
+        if let FunctionArgExpr::WildcardWithOptions(options) = arg {
+            escape_wildcard(options);
+        }
+    }
+}
+
+fn escape_json_columns(columns: &mut [JsonTableColumn]) {
+    for column in columns {
+        match column {
+            JsonTableColumn::Named(column) => escape_type(&mut column.r#type),
+            JsonTableColumn::Nested(nested) => escape_json_columns(&mut nested.columns),
+            JsonTableColumn::ForOrdinality(_) => {}
+        }
+    }
+}
+
+/// The constants in the arguments of a type, which the visitor has no hook for.
+fn escape_type(data_type: &mut DataType) {
+    let columns = |columns: &mut [ColumnDef]| {
+        for column in columns {
+            escape_type(&mut column.data_type);
+        }
+    };
+    match data_type {
+        DataType::Custom(_, modifiers) => {
+            for modifier in modifiers {
+                if let TypeModifier::String(text) = modifier {
+                    escape_constant(text);
+                }
+            }
+        }
+        DataType::Enum(members, _) => {
+            for member in members {
+                let (EnumMember::Name(name) | EnumMember::NamedValue(name, _)) = member;
+                escape_constant(name);
+            }
+        }
+        DataType::Set(names) => names.iter_mut().for_each(escape_constant),
+        DataType::Datetime64(_, zone) => zone.iter_mut().for_each(escape_constant),
+        DataType::Zerofill(inner)
+        | DataType::Collate(inner, _)
+        | DataType::Nullable(inner)
+        | DataType::LowCardinality(inner)
+        | DataType::Array(
+            ArrayElemTypeDef::AngleBracket(inner)
+            | ArrayElemTypeDef::SquareBracket(inner, _)
+            | ArrayElemTypeDef::Parenthesis(inner)
+            | ArrayElemTypeDef::ParenthesisNotNull(inner)
+            | ArrayElemTypeDef::Qualified(inner, _),
+        ) => escape_type(inner),
+        DataType::Map(key, value, _) => {
+            escape_type(key);
+            escape_type(value);
+        }
+        DataType::Tuple(fields) | DataType::Struct(fields, _) => {
+            for field in fields {
+                escape_type(&mut field.field_type);
+            }
+        }
+        DataType::Union(fields) => {
+            for field in fields {
+                escape_type(&mut field.field_type);
+            }
+        }
+        DataType::Nested(defs)
+        | DataType::Object(defs)
+        | DataType::Table(Some(defs))
+        | DataType::NamedTable { columns: defs, .. } => columns(defs),
+        _ => {}
+    }
+}
+
 impl VisitorMut for Escape {
     type Break = Infallible;
 
     fn pre_visit_ident(&mut self, ident: &mut Ident) -> ControlFlow<Infallible> {
-        if let Some(quote) = ident.quote_style
-            && ident.value.contains(quote)
-        {
-            ident.value = ident.value.replace(quote, &format!("{quote}{quote}"));
+        match ident.quote_style {
+            // An alias or a dictionary key in single quotes is read like a constant.
+            Some('\'') => escape_constant(&mut ident.value),
+            // Double quotes and backticks, where a backslash is an ordinary character.
+            Some(quote) if ident.value.contains(quote) => {
+                ident.value = ident.value.replace(quote, &format!("{quote}{quote}"));
+            }
+            _ => {}
         }
         ControlFlow::Continue(())
     }
@@ -78,14 +175,29 @@ impl VisitorMut for Escape {
                     }
                 }
             }
-            Expr::Cast {
-                data_type: DataType::Custom(_, modifiers),
+            Expr::TypedString(typed) => escape_type(&mut typed.data_type),
+            Expr::Cast { data_type, .. }
+            | Expr::Convert {
+                data_type: Some(data_type),
                 ..
-            } => {
-                for modifier in modifiers {
-                    if let TypeModifier::String(text) = modifier {
-                        escape_constant(text);
-                    }
+            } => escape_type(data_type),
+            Expr::Lambda(lambda) => {
+                let params = match &mut lambda.params {
+                    OneOrManyWithParens::One(param) => std::slice::from_mut(param),
+                    OneOrManyWithParens::Many(params) => params.as_mut_slice(),
+                };
+                for param in params {
+                    param.data_type.iter_mut().for_each(escape_type);
+                }
+            }
+            Expr::Function(function) => {
+                if let FunctionArguments::List(list) = &mut function.args {
+                    escape_args(&mut list.args);
+                }
+            }
+            Expr::Struct { fields, .. } => {
+                for field in fields {
+                    escape_type(&mut field.field_type);
                 }
             }
             _ => {}
@@ -93,12 +205,71 @@ impl VisitorMut for Escape {
         ControlFlow::Continue(())
     }
 
+    fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<Infallible> {
+        for cte in query.with.iter_mut().flat_map(|with| &mut with.cte_tables) {
+            escape_alias(&mut cte.alias);
+        }
+        match &mut query.for_clause {
+            Some(ForClause::Json { root, .. }) => root.iter_mut().for_each(escape_constant),
+            Some(ForClause::Xml { for_xml, root, .. }) => {
+                root.iter_mut().for_each(escape_constant);
+                if let ForXml::Raw(Some(name)) | ForXml::Path(Some(name)) = for_xml {
+                    escape_constant(name);
+                }
+            }
+            Some(ForClause::Browse) | None => {}
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_table_factor(&mut self, factor: &mut TableFactor) -> ControlFlow<Infallible> {
+        match factor {
+            TableFactor::Table {
+                args: Some(args), ..
+            } => escape_args(&mut args.args),
+            TableFactor::Function { args, .. } => escape_args(args),
+            TableFactor::JsonTable { columns, .. } => escape_json_columns(columns),
+            TableFactor::OpenJsonTable { columns, .. } => {
+                for column in columns {
+                    escape_type(&mut column.r#type);
+                    column.path.iter_mut().for_each(escape_constant);
+                }
+            }
+            TableFactor::XmlTable { columns, .. } => {
+                for column in columns {
+                    if let XmlTableColumnOption::NamedInfo { r#type, .. } = &mut column.option {
+                        escape_type(r#type);
+                    }
+                }
+            }
+            _ => {}
+        }
+        match factor {
+            TableFactor::Table { alias, .. }
+            | TableFactor::Derived { alias, .. }
+            | TableFactor::TableFunction { alias, .. }
+            | TableFactor::Function { alias, .. }
+            | TableFactor::UNNEST { alias, .. }
+            | TableFactor::JsonTable { alias, .. }
+            | TableFactor::OpenJsonTable { alias, .. }
+            | TableFactor::NestedJoin { alias, .. }
+            | TableFactor::Pivot { alias, .. }
+            | TableFactor::Unpivot { alias, .. }
+            | TableFactor::MatchRecognize { alias, .. }
+            | TableFactor::XmlTable { alias, .. }
+            | TableFactor::SemanticView { alias, .. } => {
+                alias.iter_mut().for_each(escape_alias);
+            }
+            TableFactor::UnpivotExpr { .. } => {}
+        }
+        ControlFlow::Continue(())
+    }
+
     fn pre_visit_select(&mut self, select: &mut Select) -> ControlFlow<Infallible> {
         for item in &mut select.projection {
             if let SelectItem::Wildcard(options) | SelectItem::QualifiedWildcard(_, options) = item
-                && let Some(ilike) = &mut options.opt_ilike
             {
-                escape_constant(&mut ilike.pattern);
+                escape_wildcard(options);
             }
         }
         ControlFlow::Continue(())
@@ -189,9 +360,43 @@ mod tests {
             "insert into @.@ (@, @) values (#, #)",
             "insert into @ select @, # from @",
             "create table @ (@ int default #, b int)",
+            // Names in single quotes, which are read like constants.
+            "select {#: 1, 'k': #, @: {#: @}} from t",
+            "select a as #, b # from t as #",
+            "select 1 from (select 1) #, #.#, u as # (#)",
+            "select t.#, #.@, #.* from t",
+            "with # as (select 1), @ (#) as (select 1) select * from #",
+            "select * exclude #, * rename # as #, * replace (1 as #) from t",
+            "select 1 from t join u using (#) where a window # as (order by a)",
+            "select a collate #, extract(# from a), sum(1) over # from t",
+            // Text that the tree keeps without its quotes.
+            "select 1 from t for xml raw(#), root(#)",
+            "select 1 from t for xml path(#)",
+            "select 1 from t for json path, root(#)",
+            "select cast(a as foo(#)), a::foo(@), a::enum(#, # = 1), a::set(#, #) from t",
+            "select a::object(@ foo(#)), a::map(foo(#), foo(#)), a::array(foo(#)) from t",
+            "select filter(a, (x foo(#)) -> #), count(* ilike #) from t",
+            "select 1 from f(* ilike #), lateral g(* ilike #) as @",
+            "select 1 from table(f(1)) as @ (@ foo(#))",
+            "select 1 from openjson(a, #) with (@ foo(#) #) as @",
+            "select 1 from json_table(a, # columns (@ foo(#) path #)) as @",
+            "select 1 from xmltable(# passing a columns @ foo(#) path # default #) as @",
         ] {
             for text in &texts {
                 reads_back(template, text);
+            }
+        }
+    }
+
+    #[test]
+    fn a_name_in_backticks_reads_back_the_same() {
+        for text in nasty(3) {
+            for text in [text.clone(), format!("{text}`"), format!("``{text}")] {
+                let name = format!("`{}`", text.replace('`', "``"));
+                let parsed = parse(&format!(
+                    "select {name}, a.{name}, a:{name} as {name} from {name}"
+                ));
+                assert_eq!(parse(&sql_text(parsed.clone())), parsed, "{name}");
             }
         }
     }

@@ -190,6 +190,16 @@ impl VisitorMut for Normalize<'_> {
                     }
                 }
             }
+            Expr::Like {
+                escape_char: None,
+                pattern,
+                ..
+            }
+            | Expr::ILike {
+                escape_char: None,
+                pattern,
+                ..
+            } => plain_backslashes(pattern),
             Expr::Cast {
                 kind,
                 expr: inner,
@@ -212,6 +222,47 @@ impl VisitorMut for Normalize<'_> {
         decode_case(expr);
         case_marker(expr);
         ControlFlow::Continue(())
+    }
+}
+
+/// Escapes the backslashes that constants bring into the `pattern` of a `LIKE` without
+/// `ESCAPE`: they are plain text on Snowflake (recorded, #384) and escapes in the engine.
+fn plain_backslashes(pattern: &mut Expr) {
+    use sqlparser::ast::{DollarQuotedString, Value};
+    match pattern {
+        Expr::Nested(inner) => plain_backslashes(inner),
+        Expr::Tuple(patterns) => patterns.iter_mut().for_each(plain_backslashes),
+        Expr::Value(value) => {
+            if let Value::SingleQuotedString(text)
+            | Value::DollarQuotedString(DollarQuotedString { value: text, .. }) =
+                &mut value.value
+            {
+                *text = text.replace('\\', r"\\");
+            }
+        }
+        _ => {
+            let found = sqlparser::ast::visit_expressions(pattern, |expr| match expr {
+                Expr::Value(value) if text_of(&value.value).contains('\\') => {
+                    ControlFlow::Break(())
+                }
+                _ => ControlFlow::Continue(()),
+            });
+            if found.is_break() {
+                let text = |text: &str| Expr::value(Value::SingleQuotedString(text.into()));
+                let source = std::mem::replace(pattern, Expr::value(Value::Null));
+                *pattern = call("replace", vec![source, text(r"\"), text(r"\\")]);
+            }
+        }
+    }
+}
+
+/// The text of a string constant, or nothing.
+fn text_of(value: &sqlparser::ast::Value) -> &str {
+    use sqlparser::ast::Value;
+    match value {
+        Value::SingleQuotedString(text) => text,
+        Value::DollarQuotedString(dollar) => &dollar.value,
+        _ => "",
     }
 }
 

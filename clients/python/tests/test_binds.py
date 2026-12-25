@@ -132,5 +132,13 @@ def test_pyformat_values_stay_values(connect, setup, value):
         cur.execute(f"{plain} union all {plain}", (value, value))
         assert cur.fetchall() == [(value.upper(),)] * 2
         assert cur.execute("select id from quotes where v = %s", (value,)).fetchall() == []
+        # The parser also reads names in single quotes: an alias, the key of an object.
+        cur.execute("select id as %s from quotes where id = 1", (value,))
+        assert [column.name for column in cur.description] == [value]
+        assert cur.fetchall() == [(1,)]
+        cur.execute("select id, {%s: v} is null from quotes where id = 1", (value,))
+        assert cur.fetchall() == [(1, False)]
+        cur.execute("select * from (select id from quotes where id = 1 for xml path(%s)) q", (value,))
+        assert cur.fetchall() == [(1,)]
         cur.execute("insert into quotes values (3, %s)", (value,))
         assert cur.execute("select id, v from quotes where v = %s", (value,)).fetchall() == [(3, value)]

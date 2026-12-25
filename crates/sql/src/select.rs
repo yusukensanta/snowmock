@@ -97,7 +97,8 @@ pub(crate) fn compile_query(query: &Query, sql: &str) -> SfResult<Compiled> {
         let const_expr = const_expr(expr, &mut positions)?.ok_or_else(|| not_supported(query))?;
         let name = match alias {
             // Aliases follow identifier rules: `as x` -> X, `as "x"` -> x.
-            Some(alias) => canon(alias),
+            Some(alias) if alias.quote_style == Some('"') => canon(alias),
+            Some(alias) => Ident::normalize(&alias.to_string()).as_str().to_string(),
             // Without an alias, Snowflake names the column after the item's
             // text, upper-cased: `select 1` -> 1, `current_role()` -> CURRENT_ROLE().
             None => match texts.as_ref().and_then(|t| t.get(i)) {
