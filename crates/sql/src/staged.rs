@@ -28,6 +28,7 @@ use crate::names::ObjName;
 use crate::query::{ColumnsOf, SqlQuery, column_ref, known_columns, number_repeats, parts};
 use crate::stage::MAX_FIELD;
 use crate::stage::source::{StagedSource, is_staged, staged_source};
+use crate::unnamed::HIDDEN;
 
 /// The columns of a staged file besides its fields.
 pub const METADATA: [&str; 5] = [
@@ -41,9 +42,9 @@ pub const METADATA: [&str; 5] = [
 /// The name that a staged location without an alias has.
 const DEFAULT_ALIAS: &str = "STAGE";
 
-/// How the name of a subquery without one starts: with a control character,
-/// so that no name that someone wrote is the same.
-const UNNAMED: char = '\u{1e}';
+/// The number of the first subquery that gets a hidden name here: beyond the
+/// number of queries that a statement can have, which `unnamed.rs` counts.
+const UNNAMED: usize = 1_000_000;
 
 fn named(name: &str) -> TableAlias {
     TableAlias {
@@ -86,30 +87,14 @@ fn number(name: &str) -> Option<usize> {
     all.then(|| digits.parse().unwrap_or(usize::MAX))
 }
 
-/// `$1`, which the parser takes for a placeholder, as the column of that
-/// name. A digit in front changes nothing: `$01` is `$1`.
+/// `$1`, which the parser takes for a placeholder, as the column of that name.
 pub(crate) fn field(expr: &mut Expr) {
-    match expr {
-        Expr::Value(value) => {
-            if let Value::Placeholder(name) = &value.value
-                && let Some(n) = number(name)
-            {
-                let name = if n == usize::MAX {
-                    name.clone()
-                } else {
-                    format!("${n}")
-                };
-                *expr = Expr::Identifier(Ident::with_quote_and_span('"', value.span, name));
-            }
-        }
-        Expr::CompoundIdentifier(ids) => {
-            if let Some(last) = ids.last_mut()
-                && let Some(n) = number(&last.value)
-            {
-                last.value = format!("${n}");
-            }
-        }
-        _ => {}
+    if let Expr::Value(value) = expr
+        && let Value::Placeholder(name) = &value.value
+        && number(name).is_some()
+    {
+        let name = Ident::with_quote_and_span('"', value.span, name.clone());
+        *expr = Expr::Identifier(name);
     }
 }
 
@@ -378,7 +363,8 @@ impl Resolver<'_> {
                 // that no other source around them can have it.
                 if alias.is_none() {
                     self.unnamed += 1;
-                    *alias = Some(named(&format!("{UNNAMED}{}", self.unnamed)));
+                    let number = UNNAMED + self.unnamed;
+                    *alias = Some(named(&format!("{HIDDEN}{number}")));
                 }
                 (
                     alias.clone(),
@@ -565,9 +551,10 @@ impl Resolver<'_> {
                     }
                     read.metadata
                         .extend(METADATA.iter().filter(|m| **m == name.value));
-                    name.value.clone()
+                    // `$01` is `$1`, unless a source has a column of that name.
+                    field.map_or_else(|| name.value.clone(), |n| format!("${n}"))
                 }
-                Columns::Known(names) => match field.and_then(|n| names.get(n - 1)) {
+                Columns::Known(names) => match field.and_then(|n| names.get(n.checked_sub(1)?)) {
                     Some(nth) if !names.contains(&name.value) => nth.clone(),
                     _ => return Ok(None),
                 },

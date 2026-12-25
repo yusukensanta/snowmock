@@ -89,7 +89,10 @@ impl CatalogExec<'_> {
         };
         let columns = |full: &[String]| {
             let table = inputs.iter().find(|t| t.name.as_slice() == full)?;
-            Some(table.columns.iter().map(|c| c.name.clone()).collect())
+            // Not the number of the row, which a changed table has beside its own.
+            let columns = table.columns.iter().map(|c| &c.name);
+            let own = columns.filter(|name| *name != snowmock_sql::ROW_NUMBER);
+            Some(own.cloned().collect())
         };
         let (query, reads) = query.with_staged(&resolve, &columns)?;
         for read in reads {

@@ -211,7 +211,10 @@ pub(crate) fn mark(sql: &str) -> SfResult<Cow<'_, str>> {
         s.skip();
         let start = s.pos;
         if table && (s.rest().starts_with('@') || s.rest().starts_with("'@")) {
-            if changes && outer.is_empty() {
+            // Brackets around the location alone change nothing.
+            let in_query = !outer.is_empty()
+                && (level.select || outer.iter().skip(1).any(|around| around.select));
+            if changes && !in_query {
                 return Err(SfError::not_supported(
                     "a staged location as the source of a MERGE, UPDATE or DELETE itself; read it \
                      in a subquery (USING (SELECT $1 AS a FROM @s) t)",
@@ -443,7 +446,8 @@ mod tests {
     fn a_location_is_no_source_of_a_change() {
         for sql in [
             "merge into t using @s s on t.a = s.$1 when matched then delete",
-            "update t set a = s.$1 from @s s",
+            "merge into t using (@s) s on t.a = s.$1 when matched then delete",
+            "update t set a = s.$1 from ((@s s))",
             "delete from t using '@s' s where t.a = s.$1",
         ] {
             assert_eq!(mark(sql).unwrap_err().code, "SNOWMOCK-0001", "{sql}");

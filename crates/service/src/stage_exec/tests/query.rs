@@ -269,6 +269,16 @@ fn staged_files_are_a_source_like_any_other() {
                 "1|tone|1 2|ttwo|2",
             ),
             ("select * from (select 1 as x), @c/a.csv", "1 1"),
+            // The name as it is written comes before the number.
+            ("select $01 from (select $2, $01 from @c/a.csv)", "1 2"),
+            ("select $1 from (select $2, $01 from @c/a.csv)", "one two"),
+            ("select $0 from (select 5 as \"$0\"), @c/a.csv", "5 5"),
+            (
+                "select t.id, q.n from t, lateral (select n from \
+                 (select max(x.name) n from t x where x.id = t.id)) q \
+                 where t.id in (select $1 from @c)",
+                "1|tone 2|ttwo",
+            ),
             // Wildcards don't show staged files.
             (
                 "select * from t, @c/a.csv s where s.$1 = t.id",
@@ -574,5 +584,24 @@ fn an_order_by_place_never_sorts_by_another_column() {
     let f = recorded();
     // Snowflake sorts by the source's column here (recorded): -1, -2.
     let sql = "select -a as a from (select $1::int as a from @c/a.csv) order by $1";
-    assert_eq!(f.error(sql).code, "SNOWMOCK-0001");
+    let e = f.error(sql);
+    assert_eq!(e.code, "SNOWMOCK-0001");
+    assert!(!e.message.contains(char::is_control), "{:?}", e.message);
+}
+
+#[test]
+fn a_changed_table_has_only_its_own_columns() {
+    let f = recorded();
+    for sql in [
+        "delete from t where $3 = 1 and id in (select $1 from @c)",
+        "update t set name = 'n' || $3 where id in (select $1 from @c)",
+        "merge into t using (select $1 as a, $2 as b from @c) s on t.id = s.a \
+         when matched and t.$3 = 1 then update set name = s.b",
+    ] {
+        let e = f.error(sql);
+        assert_eq!(e.code, "000904", "{sql}: {}", e.message);
+    }
+    check(&f, &[("select * from t", "1|tone 2|ttwo")]);
+    f.run("update t set name = $2 || '!' where id in (select $1 from @c where $2 = 'one')");
+    check(&f, &[("select * from t", "1|tone! 2|ttwo")]);
 }
