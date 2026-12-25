@@ -55,13 +55,13 @@ Both statements report the `statementTypeId` recorded for `GRANT ROLE` and `REVO
 - "Does not exist" errors end after "not authorized." Snowflake adds a sentence about the privileges the primary role needs.
 - Functions and procedures take no grants (`SNOWMOCK-0001`): their name in `SHOW GRANTS` includes the return type, which snowmock doesn't keep (#432). For the same reason `SHOW GRANTS TO ROLE` leaves out the functions a role owns.
 - Grants on a dropped object are gone, and `UNDROP` doesn't bring them back. Snowflake's come back (recorded for a table, #439).
-- `DROP ROLE` leaves the objects the role owned with an owner that no longer exists. In Snowflake the role that drops it becomes the owner.
+- An object's owner is a name that doesn't follow the role: after `ALTER ROLE … RENAME` the object still names the old one, and `DROP ROLE` leaves it with an owner that no longer exists. In Snowflake the role that drops it becomes the owner.
 - `SHOW GRANTS ON ACCOUNT` lists only what was granted. Snowflake also lists the privileges its system roles have from the start. In the same way the forms for roles leave out that the system roles are granted to each other; the test for a cycle knows it.
 - Privileges can't be granted to users (`SNOWMOCK-0001`, #433). In Snowflake they can, and `SHOW GRANTS TO USER` lists them and what belongs to the user's personal database, which snowmock doesn't have.
 - `expires_on` is always NULL, and timed grants of a role are refused.
 - The session's own user can be granted roles without being a stored user. It still doesn't appear in `SHOW USERS`, and `… ON USER` doesn't find it.
 - `CREATE OR REPLACE TABLE … COPY GRANTS` is not supported (`SNOWMOCK-0001`), so a replaced table never loses its grants silently. `CREATE OR REPLACE VIEW … COPY GRANTS` is still accepted, and the view's grants are dropped (#431).
-- Two sessions that change the same grants or object at the same moment can both succeed where Snowflake would let one fail: the checks and the change are two steps.
+- Two sessions that change the same grants or object at the same moment can both succeed where Snowflake would let one fail: the checks and the change are two steps. A grant made to a role while another session drops it is stored, and a later role of that name has it.
 - No conformance cases exist yet, so these commands are L2.
 
 ## Recorded on Snowflake
@@ -87,6 +87,7 @@ Run on 2026-12-25 against Snowflake 10.44 with a role that may create roles but 
 - [ ] Future grants on stages. snowmock doesn't apply the rules for stages to them: a new internal stage can get `USAGE`, or `WRITE` without `READ`, and `ALL` stands for `READ` and `WRITE` on an external stage too.
 - [ ] `GRANT READ, USAGE ON ALL STAGES` where some are internal. snowmock grants on each stage the ones that fit.
 - [ ] `ALTER ROLE a RENAME TO c`: `granted_by` of what `a` granted. snowmock: the new name.
+- [ ] `ALTER ROLE a RENAME TO c` where `a` owns objects: the `OWNERSHIP` row. snowmock: the old name.
 - [ ] `DROP ROLE a`: what becomes of the grants `a` made. snowmock keeps them, with the name in `granted_by`.
 
 ## Try it

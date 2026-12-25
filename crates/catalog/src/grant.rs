@@ -250,9 +250,9 @@ pub(crate) fn dropped(grants: &mut Vec<Grant>, key: &ObjectKey) {
 
 /// An object has a new key: its grants follow it, and so do the grants to a
 /// renamed role or user, and what a renamed role granted.
-pub(crate) fn renamed(grants: &mut [Grant], old: &ObjectKey, new: &ObjectKey) {
+pub(crate) fn renamed(grants: &mut Vec<Grant>, old: &ObjectKey, new: &ObjectKey) {
     let (from, to) = (grantee_of(old), grantee_of(new));
-    for g in grants {
+    for g in grants.iter_mut() {
         if matches!(&g.on, Securable::Object(k) if k == old) {
             g.on = Securable::Object(new.clone());
         }
@@ -264,6 +264,11 @@ pub(crate) fn renamed(grants: &mut [Grant], old: &ObjectKey, new: &ObjectKey) {
         if old.kind == ROLE && g.granted_by == old.name {
             g.granted_by.clone_from(&new.name);
         }
+    }
+    if old.kind == ROLE {
+        // A dropped role of the new name may have made the same grant.
+        let all = std::mem::take(grants);
+        add_all(grants, all);
     }
 }
 
@@ -281,7 +286,11 @@ fn grantee_of(key: &ObjectKey) -> Option<Grantee> {
 /// it. Those of its schema count; those of its database only when the schema
 /// has none for the type.
 pub(crate) fn created(grants: &mut Vec<Grant>, key: &ObjectKey, at: Timestamp) {
-    grants.retain(|g| !matches!(&g.on, Securable::Object(k) if k == key));
+    // The system roles are granted without being stored, so a role that is new
+    // to the store can have grants already.
+    if key.kind != ROLE {
+        grants.retain(|g| !matches!(&g.on, Securable::Object(k) if k == key));
+    }
     let Some(database) = key.database.as_deref() else {
         return;
     };
@@ -446,6 +455,19 @@ mod tests {
         assert_eq!(grants[0].granted_by, "NEW");
         assert_eq!(grants[1].grantee, Grantee::Role("NEW".into()));
         assert_eq!(grants[1].granted_by, "SYSADMIN");
+        // The same grant by a dropped role of the new name: one is left.
+        grants.push(Grant {
+            granted_by: "OTHER".into(),
+            grant_option: true,
+            ..grants[0].clone()
+        });
+        renamed(
+            &mut grants,
+            &account_key(ROLE, "OTHER"),
+            &account_key(ROLE, "NEW"),
+        );
+        assert_eq!(grants.len(), 2);
+        assert!(grants[0].grant_option);
     }
 
     #[test]

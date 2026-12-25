@@ -1873,9 +1873,18 @@ mod tests {
         }
         // Nothing was stored by a statement that failed half-way.
         assert_eq!(f.rows("show grants to role r", ON), Vec::<String>::new());
-        // System roles are not stored objects, and can be granted to.
+        // System roles are not stored objects, and can be granted to. Storing
+        // one, as a setup script may ask, keeps their grants.
         f.run("grant select on t to role public");
         f.run("grant role r to role accountadmin");
+        f.run("grant role sysadmin to user tester");
+        f.run("grant role r2 to role sysadmin");
+        f.run("create role if not exists sysadmin");
+        assert_eq!(f.rows("show grants of role sysadmin", &["role"]).len(), 1);
+        assert_eq!(
+            f.rows("show grants of role r2", &["grantee_name"]),
+            ["SYSADMIN"]
+        );
     }
 
     #[test]

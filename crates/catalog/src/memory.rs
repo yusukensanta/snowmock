@@ -297,7 +297,7 @@ impl MetadataStore for MemoryStore {
         }
         if renamed {
             grant::renamed(
-                &mut self.lock_grants()?,
+                &mut *self.lock_grants()?,
                 &grant::table_key(db, sc, name),
                 &grant::table_key(&table.database, &table.schema, &table.name),
             );
@@ -412,7 +412,7 @@ impl MetadataStore for MemoryStore {
             return Err(already_exists(&object.key.qualified()));
         }
         if &object.key != old {
-            grant::renamed(&mut self.lock_grants()?, old, &object.key);
+            grant::renamed(&mut *self.lock_grants()?, old, &object.key);
         }
         if let Some(entry) = live(&mut objects, old) {
             entry.object = object;
