@@ -128,7 +128,7 @@ Conversions to a semi-structured type:
 
 Casts from a `VARIANT`:
 
-- [ ] `SELECT PARSE_JSON('"Ada"')::VARCHAR, PARSE_JSON('1.50')::VARCHAR, PARSE_JSON('true')::VARCHAR, PARSE_JSON('null')::VARCHAR, PARSE_JSON('{"k": [1, "x"]}')::VARCHAR, PARSE_JSON('1.5e0')::VARCHAR`. snowmock: `Ada`, `1.5`, `true`, NULL, `{"k":[1,"x"]}`, `1.500000000000000e+00`.
+- [ ] `SELECT PARSE_JSON('"Ada"')::VARCHAR, PARSE_JSON('1.50')::VARCHAR, PARSE_JSON('true')::VARCHAR, PARSE_JSON('null')::VARCHAR, PARSE_JSON('{"k": [1, "x"]}')::VARCHAR, PARSE_JSON('1.5e0')::VARCHAR`. snowmock: `Ada`, `1.5`, `true`, NULL, `{"k":[1,"x"]}`, `1.5` (the last one is recorded, 2026-12-25).
 - [ ] `SELECT PARSE_JSON('1.5')::INT, PARSE_JSON('"12"')::INT, PARSE_JSON('"1.5"')::INT, PARSE_JSON('2.5e0')::NUMBER(5,1), PARSE_JSON('null')::INT, PARSE_JSON('"1e2"')::FLOAT`. snowmock: `2`, `12`, `2`, `2.5`, NULL, `100`.
 - [ ] `SELECT PARSE_JSON('"abc"')::INT`. snowmock: `100038`, `Numeric value 'abc' is not recognized`.
 - [ ] `SELECT PARSE_JSON('[1]')::INT`, `PARSE_JSON('{"a":1}')::BOOLEAN`, `PARSE_JSON('true')::DATE`. snowmock: `100071`, `Failed to cast variant value [1] to FIXED` (`… to BOOLEAN`, `… to DATE`).
