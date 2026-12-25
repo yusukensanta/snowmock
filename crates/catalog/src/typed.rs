@@ -27,6 +27,10 @@ pub const STATE: &str = "snowmock.state";
 pub const RESUMED_ON: &str = "snowmock.resumed_on";
 /// When the object was last altered (micros since the epoch).
 pub const UPDATED_ON: &str = "snowmock.updated_on";
+/// The user of the last statement that created or changed the object.
+pub const CHANGED_BY: &str = "snowmock.changed_by";
+/// The statement that created a view, as the client sent it.
+pub const TEXT: &str = "snowmock.text";
 
 /// Whether `kind` (a storage type name) has type-specific behaviour.
 #[must_use]

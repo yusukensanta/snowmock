@@ -48,8 +48,17 @@ pub trait MetadataStore: Send + Sync + std::fmt::Debug {
     fn tables(&self, database: Option<&str>, schema: Option<&str>) -> SfResult<Vec<Table>>;
     /// Replaces an existing table's definition, possibly under a new name: for `ALTER TABLE`,
     /// and when an identity column hands out values (`sequence.rs`).
+    /// A later `altered_on` than the one in `table` is kept.
     /// Errors with 002003 if the old table is missing and 002002 if the new name is taken.
     fn update_table(&self, old_name: (&str, &str, &str), table: Table) -> SfResult<()>;
+
+    /// Replaces the DEFAULT `old` of every column of every table by `new`, in
+    /// one step: a sequence was renamed.
+    fn replace_defaults(&self, old: &str, new: &str) -> SfResult<()>;
+    /// Notes that a statement wrote to a table at `at`
+    /// ([`crate::Changed::altered_on`]), unless a later time is noted. A table
+    /// that is gone is left alone.
+    fn touch_table(&self, table: (&str, &str, &str), at: Timestamp) -> SfResult<()>;
 
     /// Creates a generic object. Errors with 002003 if its database or schema
     /// does not exist. `OR REPLACE` keeps the old version as dropped, like Time Travel.

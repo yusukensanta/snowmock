@@ -73,6 +73,8 @@ pub struct RequestedContext {
 /// The current role, warehouse, database and schema of a session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionContext {
+    /// The user who logged in.
+    pub user: String,
     /// Current role; never empty (defaults to PUBLIC).
     pub role: String,
     /// Current warehouse, if any.
@@ -547,6 +549,7 @@ impl Service {
             (None, _) => None,
         };
         let context = SessionContext {
+            user: Ident::normalize(user).as_str().to_string(),
             role: canonical(&requested.role).unwrap_or_else(|| "PUBLIC".to_string()),
             warehouse: canonical(&requested.warehouse),
             database,
@@ -557,7 +560,7 @@ impl Service {
             account: Ident::normalize(creds.account.as_deref().unwrap_or("SNOWMOCK"))
                 .as_str()
                 .to_string(),
-            user: Ident::normalize(user).as_str().to_string(),
+            user: context.user.clone(),
             master_token: new_token(),
             context: context.clone(),
             parameters: snowmock_catalog::parameters::session_values(
@@ -1338,6 +1341,14 @@ mod tests {
         run(&svc, &token, "insert into deep (a) values (1)");
         let out = run(&svc, &token, "select b from deep where b = 7");
         assert_eq!(out.rows.len(), 1);
+        run(&svc, &token, "update deep set b = 8");
+        run(&svc, &token, "update deep set b = default");
+        let out = run(&svc, &token, "select b from deep where b = 7");
+        assert_eq!(out.rows.len(), 1);
+        // Here the keyword would put the deep tree into the query.
+        let sql = "insert into deep values (2, default)";
+        let refused = svc.execute(&token, sql).map(|_| ()).unwrap_err();
+        assert_eq!(refused.error.code, "SNOWMOCK-0001");
     }
 
     /// Chains that are each too short to be balanced. 16 of them ended a debug build.

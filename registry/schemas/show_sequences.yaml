@@ -1,0 +1,18 @@
+# Golden output columns of SHOW SEQUENCES and DESCRIBE SEQUENCE.
+# Recorded from a real Snowflake account on 2026-12-25 (SQL API, DESCRIBE RESULT).
+command: SHOW SEQUENCES
+source: docs/internals/sequences.md
+docs: https://docs.snowflake.com/en/sql-reference/sql/show-sequences
+verified: true
+note: DESCRIBE SEQUENCE returns the same columns.
+columns:
+  - { name: name, type: "VARCHAR(16777216)", nullable: true }
+  - { name: database_name, type: "VARCHAR(16777216)", nullable: true }
+  - { name: schema_name, type: "VARCHAR(16777216)", nullable: true }
+  - { name: next_value, type: "NUMBER(38,0)", nullable: true }
+  - { name: interval, type: "NUMBER(38,0)", nullable: true }
+  - { name: created_on, type: "TIMESTAMP_LTZ(3)", nullable: true }
+  - { name: owner, type: "VARCHAR(16777216)", nullable: true }
+  - { name: comment, type: "VARCHAR(16777216)", nullable: true }
+  - { name: owner_role_type, type: "VARCHAR(16777216)", nullable: true }
+  - { name: ordered, type: "VARCHAR(16777216)", nullable: true }
