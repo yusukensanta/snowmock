@@ -48,7 +48,7 @@ The path of a file, from the driver to a table:
    - The statement's query is an ordinary query of the engine; a table is `SELECT *` from it. With `PARTITION BY`, the query goes into a `WITH`, and the partition is one more column over it: `WITH q AS (<query>) SELECT *, (<expr>) FROM q`.
    - Before the query runs, the stage is searched for files that are in the way, unless `OVERWRITE = TRUE` or the names have the query's id in them. With `SINGLE = TRUE` that is the one file of the name, otherwise every file whose path starts with the location's path (with `data` after a `/`).
    - `snowmock-exec` turns the rows into the bytes of one or more files. A CSV or JSON file is full once it has `MAX_FILE_SIZE` bytes, measured after compression as far as the compressor has given them out; a Parquet file is checked after every 4,096 rows.
-   - The files get their names and go to the stage store together, after the last one is written. When one can't be stored, those before it are removed again (a file that `OVERWRITE` replaced is lost then). The files are in the same place as uploaded ones.
+   - The files get their names and go to the stage store together, after the last one is written. When one can't be stored, those before it are removed again (a file that `OVERWRITE` replaced is lost then). Bytes and metadata are written one after the other, so a disk that fills up in between can leave a file's new bytes with its old size and MD5, or unlisted. The files are in the same place as uploaded ones.
 
     | Statement | File |
     | --- | --- |

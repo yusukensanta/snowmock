@@ -299,8 +299,15 @@ fn file_type(options: &Options) -> SfResult<(FileType, String)> {
     let mut shared = Options::new();
     for (i, (written, value)) in options.iter().enumerate() {
         let key = written.to_ascii_uppercase();
+        if !known.contains(&key.as_str()) {
+            return Err(not_of_type(written, &ty));
+        }
+        let same = |a: &OptionValue, b: &OptionValue| {
+            let (a, b) = (as_written(a), as_written(b));
+            a == b || key == "TYPE" && a.eq_ignore_ascii_case(&b)
+        };
         let repeated = |(other, before): &(String, OptionValue)| {
-            other.eq_ignore_ascii_case(&key) && before != value
+            other.eq_ignore_ascii_case(&key) && !same(before, value)
                 || key == "SNAPPY_COMPRESSION" && other.eq_ignore_ascii_case("COMPRESSION")
                 || key == "COMPRESSION" && other.eq_ignore_ascii_case("SNAPPY_COMPRESSION")
         };
@@ -308,9 +315,6 @@ fn file_type(options: &Options) -> SfResult<(FileType, String)> {
             return Err(SfError::not_supported(format!(
                 "a file format with several values for {key}"
             )));
-        }
-        if !known.contains(&key.as_str()) {
-            return Err(not_of_type(written, &ty));
         }
         match key.as_str() {
             "COMPRESSION" if ty.eq_ignore_ascii_case("PARQUET") => {
@@ -771,7 +775,13 @@ pub(crate) fn run(
     };
     if mode == Mode::Describe {
         // A describe-only request may lack binds. Their options are left out,
-        // and so is a file format with one, which may be its type.
+        // and a file format with one, which may be its type, counts as given
+        // but isn't looked into.
+        for (key, value) in &mut unload.options {
+            if key.eq_ignore_ascii_case("FILE_FORMAT") && !is_given(value, exec.binds) {
+                *value = OptionValue::Options(Vec::new());
+            }
+        }
         unload
             .options
             .retain(|(_, value)| is_given(value, exec.binds));
@@ -1037,11 +1047,14 @@ mod tests {
             ["PARTITION_NAME", "FILE_NAME", "FILE_SIZE", "ROW_COUNT"]
         );
         assert_eq!(out.rows.len(), 3);
-        assert_eq!(
-            f.list("@s"),
-            [("\\N", 2), ("k=x", 0), ("k=y", 1)]
-                .map(|(p, at)| format!("s/part/{p}/data_{id}_0_{at}_0.csv"))
-        );
+        // Each partition has a number of its own, in no order to rely on.
+        let mut numbers = Vec::new();
+        for (name, p) in f.list("@s").iter().zip(["\\N", "k=x", "k=y"]) {
+            let rest = name.strip_prefix(&format!("s/part/{p}/data_{id}_0_"));
+            numbers.push(rest.unwrap().strip_suffix("_0.csv").unwrap().to_string());
+        }
+        numbers.sort();
+        assert_eq!(numbers, ["0", "1", "2"]);
         let mut lines: Vec<_> = f.text("@s/part/k=x/").lines().map(String::from).collect();
         // The order of rows is not kept.
         lines[1..].sort();
@@ -1328,6 +1341,12 @@ mod tests {
                 format!("{sql}\nOption FIELD_DELIMITER is not valid for file format type json."),
             ),
             (
+                "file_format=(type=csv compression=none snappy_compression=true)",
+                "002135",
+                "42601",
+                format!("{sql}\nOption SNAPPY_COMPRESSION is not valid for file format type csv."),
+            ),
+            (
                 "file_format=(type=parquet file_extension='pq')",
                 "002135",
                 "42601",
@@ -1361,7 +1380,7 @@ mod tests {
         assert_eq!(f.error("COPY INTO @s FROM nope").0, "002003");
         assert_eq!(f.error("COPY INTO @s//w FROM t").0, "SNOWMOCK-0001");
         // An option that only loading uses changes nothing.
-        f.run("COPY INTO @s/x FROM t FILE_FORMAT = (TYPE = CSV SKIP_HEADER = 1)");
+        f.run("COPY INTO @s/x FROM t FILE_FORMAT = (TYPE = CSV SKIP_HEADER = 1 TYPE = 'csv')");
         assert_eq!(f.list("@s"), ["s/x_0_0_0.csv.gz"]);
     }
 
@@ -1432,9 +1451,12 @@ mod tests {
         let f = Fixture::of(svc);
         f.run("COPY INTO @s/ok FROM t");
         // A file system's names have at most 255 bytes.
-        let sql = "COPY INTO @s/p FROM (SELECT 'a' p UNION ALL SELECT repeat('x', 300)) \
-                   PARTITION BY (p)";
-        f.error(sql);
+        // The rows of one INSERT are read in their order, so `a` is first.
+        let long = "x".repeat(300);
+        f.run("create table names (p varchar)");
+        f.run(&format!("insert into names values ('a'), ('{long}')"));
+        let e = f.error("COPY INTO @s/p FROM names PARTITION BY (p)");
+        assert!(e.2.contains("stage storage"), "{e:?}");
         assert_eq!(f.list("@s"), ["s/ok_0_0_0.csv"]);
         // A file and a directory of one name can't both be there (#455).
         f.run("COPY INTO @s/x FROM t SINGLE = TRUE");
@@ -1479,6 +1501,10 @@ mod tests {
         }
         // The missing bind may be the type that the other options belong to.
         let sql = "COPY INTO @s FROM t FILE_FORMAT = (TYPE = ? STRIP_OUTER_ARRAY = TRUE)";
+        f.svc.describe(&f.token, sql, &BTreeMap::new()).unwrap();
+        // Nor does the stage's format count then.
+        f.run("create stage a file_format = (type = avro)");
+        let sql = "COPY INTO @a FROM t FILE_FORMAT = (TYPE = ?)";
         f.svc.describe(&f.token, sql, &BTreeMap::new()).unwrap();
         assert_eq!(described.rows, Vec::<Vec<Value>>::new());
         assert_eq!(f.list("@s"), Vec::<String>::new());
