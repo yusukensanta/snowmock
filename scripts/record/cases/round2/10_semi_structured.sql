@@ -165,3 +165,24 @@ SELECT PARSE_JSON('{"a": 1}')::ARRAY;
 SELECT PARSE_JSON('01');
 SELECT PARSE_JSON('-00.5');
 SELECT PARSE_JSON('0.30000000000000004e0')::FLOAT = 0.1::FLOAT + 0.2::FLOAT, PARSE_JSON('1.7976931348623157e308');
+
+-- case: variant.path_edges
+-- Keys and indexes at the edges, and comparisons of a path with scalars.
+SELECT GET(PARSE_JSON('[1,2]'), -1), GET(PARSE_JSON('[1,2]'), '0'), GET(PARSE_JSON('{"0":1}'), 0);
+SELECT GET(PARSE_JSON('[1,2]'), 1.0);
+SELECT GET(PARSE_JSON('{"a":1}')::OBJECT, 0);
+SELECT GET(PARSE_JSON('[1]')::ARRAY, 'a');
+SELECT GET_PATH(PARSE_JSON('{"a b": {"c": 1}, "a": {"b": 2}}'), '["a b"].c'), GET_PATH(PARSE_JSON('{"a": {"b": 2}}'), 'a:b');
+SELECT GET_PATH(PARSE_JSON('{"a": 1}'), '');
+SELECT GET_PATH(PARSE_JSON('{"a": 1}'), 'a..b');
+CREATE OR REPLACE TABLE vp (id INT, j VARIANT);
+INSERT INTO vp SELECT 1, PARSE_JSON('{"name": "Ada", "n": 1.5, "s": "12", "t": true}');
+SELECT j:n = 1.50, j:s = 12, j:n = '1.5', j:t = TRUE, j:missing = 1, 1 < j:n FROM vp;
+SELECT j:t = 1 FROM vp;
+SELECT j:n = TRUE FROM vp;
+SELECT id FROM vp WHERE j:name = j:name;
+SELECT id FROM vp ORDER BY j:n;
+SELECT j:name, COUNT(*) FROM vp GROUP BY j:name;
+SELECT id FROM vp WHERE j:n BETWEEN 1 AND 2;
+SELECT id FROM vp WHERE j:n IN (1, 2);
+SELECT id FROM vp WHERE j:name LIKE 'A%';

@@ -1154,7 +1154,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`GENERATE_POSTGRES_ACCESS_TOKEN_FOR_USER`](https://docs.snowflake.com/en/sql-reference/functions/generate_postgres_access_token_for_user) | Not supported |
 | [`GENERATOR`](https://docs.snowflake.com/en/sql-reference/functions/generator) | Not supported |
 | [`GEOMETRIC_MEAN (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_geometric_mean) | Not supported |
-| [`GET`](https://docs.snowflake.com/en/sql-reference/functions/get) | Not supported |
+| [`GET`](https://docs.snowflake.com/en/sql-reference/functions/get) | Emulated |
 | [`GETBIT`](https://docs.snowflake.com/en/sql-reference/functions/getbit) | Not supported |
 | [`GETDATE`](https://docs.snowflake.com/en/sql-reference/functions/getdate) | Emulated |
 | [`GETVARIABLE`](https://docs.snowflake.com/en/sql-reference/functions/getvariable) | Emulated |
@@ -1172,7 +1172,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`GET_JOB_HISTORY`](https://docs.snowflake.com/en/sql-reference/functions/get_job_history) | Not supported |
 | [`GET_LINEAGE (SNOWFLAKE.CORE)`](https://docs.snowflake.com/en/sql-reference/functions/get_lineage-snowflake-core) | Not supported |
 | [`GET_OBJECT_REFERENCES`](https://docs.snowflake.com/en/sql-reference/functions/get_object_references) | Not supported |
-| [`GET_PATH , :`](https://docs.snowflake.com/en/sql-reference/functions/get_path) | Not supported |
+| [`GET_PATH , :`](https://docs.snowflake.com/en/sql-reference/functions/get_path) | Emulated |
 | [`GET_PRESIGNED_URL`](https://docs.snowflake.com/en/sql-reference/functions/get_presigned_url) | Not supported |
 | [`GET_PYTHON_PROFILER_OUTPUT (SNOWFLAKE.CORE)`](https://docs.snowflake.com/en/sql-reference/functions/get_python_profiler_output) | Not supported |
 | [`GET_QUERY_OPERATOR_STATS`](https://docs.snowflake.com/en/sql-reference/functions/get_query_operator_stats) | Not supported |
