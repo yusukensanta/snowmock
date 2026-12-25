@@ -431,8 +431,15 @@ def scalar(conn, sql: str):
         cursor.close()
 
 
+# Needs a running warehouse, unlike a SELECT of constants, and costs next to nothing.
+WAREHOUSE_PROBE = "SELECT COUNT(*) FROM TABLE(GENERATOR(ROWCOUNT => 1))"
+
+
 def check_warehouse(conn, allow_any_size: bool) -> str | None:
-    """Refuses to run without a warehouse or on one larger than X-Small. Returns the size."""
+    """Refuses to run without a warehouse that is known to be X-Small and can run a query.
+
+    Returns the size, or None when it could not be read and allow_any_size is set.
+    """
     name = scalar(conn, "SELECT CURRENT_WAREHOUSE()")
     if not name:
         sys.exit(
@@ -447,17 +454,31 @@ def check_warehouse(conn, allow_any_size: bool) -> str | None:
         for row in cursor.fetchall():
             if row[names.index("name")] == name:
                 size = row[names.index("size")]
-    except Exception as exc:  # the size is a safety check, not a need
+    except Exception as exc:
         print(f"warning: could not read the warehouse size: {exc}", file=sys.stderr)
     finally:
         cursor.close()
-    if size is not None and size.replace("-", "").upper() not in ("XSMALL",) and not allow_any_size:
-        sys.exit(f"Warehouse {name} is {size}, not X-Small. Use an X-Small one, or pass --any-warehouse-size.")
+    if not allow_any_size:
+        if size is None:
+            sys.exit(
+                f"Could not find out the size of warehouse {name} (SHOW WAREHOUSES failed or gave no row for it). "
+                "Use a role that can see the warehouse, or pass --any-warehouse-size if you know its size."
+            )
+        if str(size).replace("-", "").upper() != "XSMALL":
+            sys.exit(f"Warehouse {name} is {size}, not X-Small. Use an X-Small one, or pass --any-warehouse-size.")
+    # Nothing is created before the warehouse has run one statement.
+    try:
+        scalar(conn, WAREHOUSE_PROBE)
+    except Exception as exc:
+        sys.exit(
+            f"Warehouse {name} could not run a query ({WAREHOUSE_PROBE}): {exc}\n"
+            "Nothing was created. Is the warehouse suspended without AUTO_RESUME, or may the role not use it?"
+        )
     return size
 
 
-class Interrupted(Exception):
-    pass
+class Interrupted(BaseException):
+    """SIGTERM. Not an Exception, so that no `except Exception` takes it for a statement's error."""
 
 
 def record(args, files: dict[str, list[Case]], out_path: Path) -> int:
@@ -508,8 +529,10 @@ def record(args, files: dict[str, list[Case]], out_path: Path) -> int:
                     "python": platform.python_version(),
                 }
             )
-            runner(f"CREATE DATABASE {database}", "create the throwaway database", must=True)
+            # Set before the statement: an interrupt can arrive after the server made the
+            # database and before the answer is here, and the drop is IF EXISTS.
             created = True
+            runner(f"CREATE DATABASE {database}", "create the throwaway database", must=True)
             runner("ALTER SESSION SET TIMEZONE = 'UTC'", "fixed session time zone")
             runner(
                 f"ALTER SESSION SET STATEMENT_TIMEOUT_IN_SECONDS = {args.statement_timeout}",
@@ -548,10 +571,22 @@ def record(args, files: dict[str, list[Case]], out_path: Path) -> int:
                     for sql in cleanup_statements(case):
                         runner(sql, f"reset the session after {case.id}")
         except (KeyboardInterrupt, Interrupted) as exc:
-            print(f"interrupted ({exc or 'Ctrl-C'}); dropping {database}", file=sys.stderr)
+            print(f"interrupted ({str(exc) or 'Ctrl-C'})", file=sys.stderr)
             counts["interrupted"] = True
         finally:
-            dropped = not created or drop_database(args, conn, database)
+            # None: no CREATE DATABASE was sent. Otherwise whether the DROP statement succeeded.
+            dropped = None
+            if created:
+                # Said first, so that it is on the screen whatever happens to the drop.
+                print(
+                    f"dropping {database}; if this does not finish, run: DROP DATABASE IF EXISTS {database};",
+                    file=sys.stderr,
+                )
+                try:
+                    dropped = drop_database(args, conn, database)
+                except BaseException as exc:  # a second Ctrl-C or SIGTERM
+                    dropped = False
+                    print(f"drop interrupted ({str(exc) or type(exc).__name__})", file=sys.stderr)
             write(
                 {
                     "kind": "summary",
@@ -564,7 +599,7 @@ def record(args, files: dict[str, list[Case]], out_path: Path) -> int:
                 conn.close()
             except Exception:
                 pass
-            if not dropped:
+            if dropped is False:
                 print(
                     f"\n!!! Could not drop the database. Run this yourself:\n    DROP DATABASE IF EXISTS {database};\n",
                     file=sys.stderr,
@@ -577,7 +612,7 @@ def record(args, files: dict[str, list[Case]], out_path: Path) -> int:
     )
     if counts["runner_errors"]:
         print(f"{counts['runner_errors']} statements of the runner itself failed; see above", file=sys.stderr)
-    if not dropped:
+    if dropped is False:
         return 2
     return 1 if counts.get("interrupted") else 0
 
@@ -617,6 +652,8 @@ NOW_COLUMNS = {
     "last_ddl",
     "created",
 }
+# Only there: a user table may have a column of one of these names.
+SHOW_OR_DESCRIBE = re.compile(r"\s*(SHOW|DESCRIBE|DESC)\b", re.I)
 COLUMN_FIELDS = ("name", "type", "precision", "scale", "internal_size", "display_size", "nullable")
 ERROR_FIELDS = ("errno", "sqlstate", "message")
 
@@ -660,7 +697,9 @@ def outcome_of(line: dict, database: str | None, ignore: set[str]) -> dict:
     if "rowcount" in ignore:
         del out["rowcount"]
     if not line.get("volatile"):
-        masked = [i for i, c in enumerate(result["columns"]) if (c.get("name") or "").lower() in NOW_COLUMNS]
+        masked = []
+        if SHOW_OR_DESCRIBE.match(line.get("sql") or ""):
+            masked = [i for i, c in enumerate(result["columns"]) if (c.get("name") or "").lower() in NOW_COLUMNS]
         rows = [
             ["<NOW>" if i in masked and v is not None else normalise_text(v, database) for i, v in enumerate(row)]
             for row in result["rows"]
@@ -679,6 +718,14 @@ def compare(path_a: Path, path_b: Path, ignore: set[str]) -> int:
     different = same = 0
     for key in a:
         if key not in b:
+            continue
+        if a[key].get("sql") != b[key].get("sql"):
+            # The case files changed between the two runs; the outcomes say nothing about each other.
+            different += 1
+            print(f"=== {key}")
+            print("  different SQL under the same id:")
+            print(f"    - {label_a}: {a[key].get('sql')}")
+            print(f"    + {label_b}: {b[key].get('sql')}")
             continue
         left = outcome_of(a[key], meta_a.get("database"), ignore)
         right = outcome_of(b[key], meta_b.get("database"), ignore)

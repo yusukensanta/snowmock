@@ -19,8 +19,11 @@ the two answers differ.
   snowflake-connector-python==5.4.0` and run the script with `python`.
 - A Snowflake user who may create a database, and an existing **X-Small**
   warehouse that the user may use. The script never creates, resizes or resumes
-  a warehouse by hand; it refuses to start when the connection has no warehouse
-  or the warehouse is larger than X-Small (`--any-warehouse-size` overrides).
+  a warehouse by hand; it refuses to start when the connection has no warehouse,
+  when the warehouse is larger than X-Small or its size can't be read
+  (`--any-warehouse-size` overrides both), or when the warehouse can't run one
+  small query. That query is sent before anything is created, and a suspended
+  warehouse with `AUTO_RESUME` resumes for it.
 
 ## Pointing it at the account
 
@@ -92,9 +95,10 @@ What a run does to the account:
   one schema per case file and the tables and views of the cases;
 - changes session parameters of its own session only;
 - drops the database at the end, also after Ctrl-C, a lost connection (it
-  reconnects to drop) or a crash of the script. If the drop fails, the last
-  lines printed give the `DROP DATABASE` statement to run by hand, and the exit
-  code is 2.
+  reconnects to drop) or a crash of the script. The `DROP DATABASE` statement
+  is printed before the drop starts, so it is on the screen even if the drop is
+  interrupted too. If the drop fails, the last lines printed give it again, and
+  the exit code is 2.
 
 Nothing else is created, and no account-level setting is changed.
 
@@ -122,8 +126,9 @@ One JSON object per line.
   - `result`: `columns` (name, type, precision, scale, internal_size,
     display_size, nullable), `rows`, `rowcount`, and `reprs`, or
   - `error`: `errno`, `sqlstate`, `message`, `class`.
-- The last line (`"kind": "summary"`) has the counts and whether the database
-  was dropped. Lines with `"kind": "runner"` appear only when a statement of
+- The last line (`"kind": "summary"`) has the counts and `dropped_database`:
+  `true` when the `DROP DATABASE` statement succeeded, `false` when it didn't,
+  `null` when the run ended before `CREATE DATABASE` was sent. Lines with `"kind": "runner"` appear only when a statement of
   the runner itself failed (creating a schema, resetting the session).
 
 Values in `rows` are text: strings as they are, numbers in plain decimal form,
@@ -133,9 +138,11 @@ string, in the same positions. The connector hands over timestamps as Python
 `datetime`, which stops at microseconds; cases that care about nanoseconds
 print them with `TO_VARCHAR`.
 
-Not in the output: the account, the user, passwords or tokens, query ids. A few
-`SHOW` statements return the name of the owning role, and error messages name
-the throwaway database.
+Not in the output: the account, the user, passwords or tokens. A few `SHOW`
+statements return the name of the owning role, and error messages name the
+throwaway database. The query id the driver adds to every error is left out,
+but the Time Travel cases pass query ids of their own statements, and an error
+message can quote one.
 
 An error is a recorded answer like any other; many cases exist to get one. The
 run never stops at a failing statement.
@@ -155,12 +162,15 @@ Snowflake credentials are read in this mode, and `--out` is required so that a
 snowmock answer never lands in `recordings/`.
 
 `--compare` prints each statement whose outcome differs, with both sides, and
-exits 1 if there is any. It leaves out what can't be equal:
+exits 1 if there is any. An id whose `sql` is not the same in the two files is
+reported as "different SQL under the same id" and its outcomes are not
+compared: one of the files was recorded from other case files. It leaves out
+what can't be equal:
 
 - the name of the throwaway database, and anything shaped like a UUID (query
   ids, `UUID_STRING()`), are masked;
-- columns that hold the time something happened (`created_on` and the like in
-  `SHOW` output) are masked;
+- columns that hold the time something happened (`created_on` and the like)
+  are masked in the output of `SHOW` and `DESCRIBE` statements;
 - for statements marked `--@ volatile` only the columns and the number of rows
   are compared;
 - rows of statements marked `--@ unordered` are compared sorted.
@@ -194,7 +204,8 @@ SELECT CURRENT_TIMESTAMP();
 - A `SELECT` that is nothing but a list of expressions (no `FROM`, `WHERE`, …)
   is run one expression at a time. One expression that fails then doesn't hide
   the answers of its neighbours. `--@ together` before the statement keeps it
-  whole.
+  whole. A list whose items refer to each other's aliases (`SELECT 1 AS a,
+  a + 1`) needs `--@ together`, because each item is run alone.
 - `--@ volatile` marks a statement whose values depend on the time or on
   chance; `--@ unordered` one whose row order is not fixed.
 - `{{DB}}` in a statement stands for the throwaway database.
