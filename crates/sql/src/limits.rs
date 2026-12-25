@@ -154,6 +154,26 @@ pub(crate) fn parse_item(parser: &mut Parser<'_>) -> Option<SelectItem> {
     Some(item)
 }
 
+/// The one item of a select list that `text` is, without its name, printed
+/// as this crate prints a statement.
+pub(crate) fn unnamed_item(text: &str) -> SfResult<String> {
+    let mut statements = parse(&format!("SELECT {text}"))?;
+    let Some(Statement::Query(query)) = statements.pop() else {
+        return Err(SfError::internal("a select list is no query"));
+    };
+    let SetExpr::Select(select) = *query.body else {
+        return Err(SfError::internal("a select list is no SELECT"));
+    };
+    match <[SelectItem; 1]>::try_from(select.projection) {
+        Ok([SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. }]) => {
+            Ok(crate::print::sql_text(expr))
+        }
+        _ => Err(SfError::not_supported(
+            "an item of a COPY transformation that is not an expression",
+        )),
+    }
+}
+
 /// The stack that reading, planning and dropping `sql` can need. `sql` can be the text of a
 /// statement or what it becomes for the engine.
 ///

@@ -21,10 +21,12 @@
 //! <item> ::= [ <alias>. ] $<n> [ :<element> ] [ ::<type> ] [ [ AS ] <name> ]
 //! ```
 
+use std::fmt::Write as _;
+
 use snowmock_core::{Ident, SfError, SfResult};
 
-use crate::Compiled;
 use crate::names::ObjName;
+use crate::{Compiled, limits};
 
 /// Which stage a location names.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,10 +64,19 @@ pub enum OptionValue {
     Bind(usize),
 }
 
-/// One item of the `SELECT` of a `COPY` with a transformation: a field of the
-/// staged file's records.
+/// One item of the `SELECT` of a `COPY` with a transformation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CopyItem {
+    /// The item without its name, as a query's expression over a table that
+    /// holds the records: `$<n>` is its column `"$<n>"`.
+    pub expr: String,
+    /// The same when it is only a field, or an element of one.
+    pub field: Option<CopyField>,
+}
+
+/// A field of the staged file's records, as one item of a transformation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CopyField {
     /// `$<n>`: the n-th field of a record, counted from 1. A file whose
     /// records are objects (Parquet, JSON) has one field, the object.
     pub field: usize,
@@ -143,6 +154,8 @@ pub struct CopyInto {
     /// With a transformation: what each target column is loaded from, in the
     /// order of the columns.
     pub select: Option<Vec<CopyItem>>,
+    /// The name that the transformation gives the location, canonical.
+    pub alias: Option<String>,
     /// `FILES`, `PATTERN`, `FILE_FORMAT` and the copy options.
     pub options: Options,
 }
@@ -748,13 +761,6 @@ fn list(s: &mut Scanner<'_>) -> SfResult<Compiled> {
     Ok(Compiled::List(List { location, options }))
 }
 
-/// What a transformation can't be: anything but fields of the file.
-fn transformation(detail: &str) -> SfError {
-    SfError::not_supported(format!(
-        "COPY with a transformation other than fields of the file ($1, $1:name, with a cast): {detail}"
-    ))
-}
-
 /// The words that some type names go on with after their first.
 const TYPE_WORDS: [&str; 7] = [
     "WITH",
@@ -767,20 +773,15 @@ const TYPE_WORDS: [&str; 7] = [
 ];
 
 /// The element name after the `:` of an item: quoted or bare, with its case.
-fn element(s: &mut Scanner<'_>) -> SfResult<String> {
+fn element(s: &mut Scanner<'_>) -> Option<String> {
     let name = if s.peek_char() == Some('"') {
-        s.quoted_ident()?
+        s.quoted_ident().ok()?
     } else {
         s.take_while(|c| c.is_alphanumeric() || c == '_' || c == '$')
             .to_string()
     };
-    if name.is_empty() {
-        return Err(syntax("expected an element name after ':'"));
-    }
-    if matches!(s.peek_char(), Some('.' | '[' | ':')) && !s.rest().starts_with("::") {
-        return Err(transformation("a path of more than one element"));
-    }
-    Ok(name)
+    let path = matches!(s.peek_char(), Some('.' | '[' | ':')) && !s.rest().starts_with("::");
+    (!name.is_empty() && !path).then_some(name)
 }
 
 /// The type after the `::` of an item, as written: a word, a parenthesised
@@ -812,8 +813,9 @@ fn cast_type(s: &mut Scanner<'_>) -> SfResult<String> {
     }
 }
 
-/// One item of a transformation, at the cursor.
-fn copy_item(s: &mut Scanner<'_>) -> SfResult<CopyItem> {
+/// The item at the cursor if it is only a field or an element of one, up to
+/// the comma or the `FROM` after it.
+fn copy_field(s: &mut Scanner<'_>) -> Option<CopyField> {
     s.skip();
     // `t.$1`: the alias of the location says nothing more.
     let at = s.pos;
@@ -823,15 +825,14 @@ fn copy_item(s: &mut Scanner<'_>) -> SfResult<CopyItem> {
         s.pos = at;
     }
     if s.bump() != Some('$') {
-        return Err(transformation("an item that doesn't start with $<n>"));
+        return None;
     }
     let field: usize = s
         .take_while(|c| c.is_ascii_digit())
         .parse()
         .ok()
-        .filter(|n| *n > 0)
-        .ok_or_else(|| syntax("expected a field number after '$'"))?;
-    let mut item = CopyItem {
+        .filter(|n| *n > 0)?;
+    let mut item = CopyField {
         field,
         element: None,
         cast: None,
@@ -842,46 +843,122 @@ fn copy_item(s: &mut Scanner<'_>) -> SfResult<CopyItem> {
     }
     if s.rest().starts_with("::") {
         s.pos += 2;
-        item.cast = Some(cast_type(s)?);
+        item.cast = Some(cast_type(s).ok()?);
     }
     // `[AS] name`: the columns are matched by position, so the name says nothing.
     let named = s.eat_word("AS");
     let at = s.pos;
-    match s.next()? {
+    match s.next().ok()? {
         Some(Tok::Word { text, quoted }) if quoted || !text.eq_ignore_ascii_case("FROM") => {}
-        _ if named => return Err(syntax("expected a name after AS")),
+        _ if named => return None,
         _ => s.pos = at,
     }
-    Ok(item)
+    let from = |text: &str| text.eq_ignore_ascii_case("FROM");
+    match s.peek().ok()? {
+        Some(Tok::Comma) => Some(item),
+        Some(Tok::Word {
+            text,
+            quoted: false,
+        }) if from(&text) => Some(item),
+        _ => None,
+    }
 }
 
+/// One item of a transformation, at the cursor, and the comma or `FROM`
+/// after it. The second value is whether another item follows.
+fn copy_item(s: &mut Scanner<'_>) -> SfResult<(CopyItem, bool)> {
+    s.skip();
+    let at = (s.pos, s.binds);
+    let field = copy_field(s);
+    (s.pos, s.binds) = at;
+    let (mut text, mut depth) = (String::new(), 0_usize);
+    loop {
+        let before = s.pos;
+        s.skip();
+        if s.pos > before {
+            // White space or a comment.
+            text.push(' ');
+        }
+        let start = s.pos;
+        let digits = |rest: &str| rest.starts_with(|c: char| c.is_ascii_digit());
+        if s.rest().strip_prefix('$').is_some_and(digits) {
+            s.bump();
+            let n = s.take_while(|c| c.is_ascii_digit());
+            let _ = write!(text, "\"${n}\"");
+        } else {
+            let more = match s.next()? {
+                Some(Tok::Comma) if depth == 0 => Some(true),
+                Some(Tok::Word {
+                    text,
+                    quoted: false,
+                }) if depth == 0 && text.eq_ignore_ascii_case("FROM") => Some(false),
+                Some(Tok::LParen) => {
+                    depth += 1;
+                    None
+                }
+                Some(Tok::RParen) if depth > 0 => {
+                    depth -= 1;
+                    None
+                }
+                None | Some(Tok::RParen) => {
+                    return Err(syntax("expected FROM after the items of the SELECT"));
+                }
+                Some(_) => None,
+            };
+            if let Some(more) = more {
+                let expr = limits::unnamed_item(&text)?;
+                return Ok((CopyItem { expr, field }, more));
+            }
+            text.push_str(&s.text[start..s.pos]);
+        }
+    }
+}
+
+/// What a `COPY` with a transformation reads: the items, the location and its
+/// alias.
+type CopySelect = (Vec<CopyItem>, StageLocation, Option<String>);
+
 /// `SELECT <item>, ... FROM <location> [<alias>] )`, after the opening parenthesis.
-fn copy_select(s: &mut Scanner<'_>) -> SfResult<(Vec<CopyItem>, StageLocation)> {
+fn copy_select(s: &mut Scanner<'_>) -> SfResult<CopySelect> {
     if !s.eat_word("SELECT") {
         return Err(syntax("expected SELECT after '(' in COPY INTO ... FROM"));
     }
+    if s.eat_word("DISTINCT") {
+        return Err(SfError::not_supported("COPY with SELECT DISTINCT"));
+    }
     let mut items = Vec::new();
     loop {
-        items.push(copy_item(s)?);
-        match s.next()? {
-            Some(Tok::Comma) => {}
-            Some(Tok::Word {
-                text,
-                quoted: false,
-            }) if text.eq_ignore_ascii_case("FROM") => break,
-            _ => return Err(transformation("an expression in the SELECT list")),
+        let (item, more) = copy_item(s)?;
+        items.push(item);
+        if !more {
+            break;
         }
     }
     let location = s.location()?;
-    match s.next()? {
-        Some(Tok::RParen) => {}
+    let named = s.eat_word("AS");
+    let alias = match s.next()? {
+        Some(Tok::RParen) if !named => None,
         // An alias for the location.
-        Some(Tok::Word { .. }) if s.peek()? == Some(Tok::RParen) => {
+        Some(Tok::Word { text, quoted }) if s.peek()? == Some(Tok::RParen) => {
             s.next()?;
+            Some(if quoted {
+                text
+            } else {
+                text.to_ascii_uppercase()
+            })
         }
-        _ => return Err(transformation("a clause after the location")),
-    }
-    Ok((items, location))
+        None => return Err(syntax("expected ')' after the location")),
+        // Recorded 2026-12-25.
+        _ => {
+            return Err(SfError::new(
+                "002098",
+                "0A000",
+                "SQL compilation error: \n COPY statement only supports simple SELECT from stage \
+                 statements for import.",
+            ));
+        }
+    };
+    Ok((items, location, alias))
 }
 
 fn copy_into(s: &mut Scanner<'_>) -> SfResult<Compiled> {
@@ -905,12 +982,12 @@ fn copy_into(s: &mut Scanner<'_>) -> SfResult<Compiled> {
     if !s.eat_word("FROM") {
         return Err(syntax("expected FROM after the table of COPY INTO"));
     }
-    let (select, location) = if s.peek()? == Some(Tok::LParen) {
+    let (select, location, alias) = if s.peek()? == Some(Tok::LParen) {
         s.next()?;
-        let (items, location) = copy_select(s)?;
-        (Some(items), location)
+        let (items, location, alias) = copy_select(s)?;
+        (Some(items), location, alias)
     } else {
-        (None, s.location()?)
+        (None, s.location()?, None)
     };
     let options = s.options()?;
     s.end()?;
@@ -919,6 +996,7 @@ fn copy_into(s: &mut Scanner<'_>) -> SfResult<Compiled> {
         columns,
         location,
         select,
+        alias,
         options,
     }))
 }
@@ -1190,6 +1268,7 @@ mod tests {
                 columns: Vec::new(),
                 location: named(&["S"], ""),
                 select: None,
+                alias: None,
                 options: Vec::new(),
             })
         );
@@ -1205,6 +1284,7 @@ mod tests {
                 columns: vec!["ID".into(), "Name".into()],
                 location: named(&["S"], "dir/"),
                 select: None,
+                alias: None,
                 options: vec![
                     (
                         "FILES".into(),
@@ -1235,6 +1315,7 @@ mod tests {
                 columns: Vec::new(),
                 location: named(&["S"], ""),
                 select: None,
+                alias: None,
                 options: vec![(
                     "FILE_FORMAT".into(),
                     OptionValue::Options(vec![("FORMAT_NAME".into(), word("db.sc.\"my fmt\""))])
@@ -1245,10 +1326,13 @@ mod tests {
 
     #[test]
     fn copy_with_a_transformation_and_binds() {
-        let item = |field: usize, element: Option<&str>, cast: Option<&str>| CopyItem {
-            field,
-            element: element.map(str::to_string),
-            cast: cast.map(str::to_string),
+        let item = |expr: &str, field: usize, element: Option<&str>, cast: Option<&str>| CopyItem {
+            expr: expr.into(),
+            field: Some(CopyField {
+                field,
+                element: element.map(str::to_string),
+                cast: cast.map(str::to_string),
+            }),
         };
         // What the Python connector's write_pandas sends.
         let sql = "COPY INTO \"PEOPLE\" (\"id\", \"name\") \
@@ -1262,9 +1346,15 @@ mod tests {
                 columns: vec!["id".into(), "name".into()],
                 location: named(&["DB", "PUBLIC", "st"], ""),
                 select: Some(vec![
-                    item(1, Some("id"), Some("NUMBER(38, 0)")),
-                    item(1, Some("name"), None),
+                    item(
+                        "\"$1\":\"id\"::NUMBER(38,0)",
+                        1,
+                        Some("id"),
+                        Some("NUMBER(38, 0)")
+                    ),
+                    item("\"$1\":\"name\"", 1, Some("name"), None),
                 ]),
+                alias: None,
                 options: vec![
                     (
                         "FILE_FORMAT".into(),
@@ -1287,16 +1377,47 @@ mod tests {
                 "copy into t from (select t.$2, $1::date d, $3:Key::timestamp_ntz(9) from @s/dir/ t) force = ?"
             ),
             [
-                item(2, None, None),
-                item(1, None, Some("date")),
-                item(3, Some("Key"), Some("timestamp_ntz(9)")),
+                item("t.\"$2\"", 2, None, None),
+                item("\"$1\"::DATE", 1, None, Some("date")),
+                item(
+                    "\"$3\":Key::TIMESTAMP_NTZ(9)",
+                    3,
+                    Some("Key"),
+                    Some("timestamp_ntz(9)")
+                ),
             ]
         );
-        assert_eq!(error("COPY INTO t FROM (SELECT $0 FROM @s)").code, "001003");
+        // Any other expression.
+        let exprs: Vec<_> = select(
+            "copy into t from (select upper(t.$1:a.b[0]) as x, trim('$1 from,' from $2) || ', ' y, \
+             case when $1 -- first,\n > 1 then 'a' else $10 end, metadata$filename, $1:a.b::int, 1 from @s t)",
+        )
+        .into_iter()
+        .map(|item| {
+            assert_eq!(item.field, None);
+            item.expr
+        })
+        .collect();
         assert_eq!(
-            error("COPY INTO t FROM (SELECT $1 FROM @s").code,
-            "SNOWMOCK-0001"
+            exprs,
+            [
+                "upper(t.\"$1\":a.b[0])",
+                "TRIM('$1 from,' FROM \"$2\") || ', '",
+                "CASE WHEN \"$1\" > 1 THEN 'a' ELSE \"$10\" END",
+                "metadata$filename",
+                "\"$1\":a.b::INT",
+                "1",
+            ]
         );
+        for sql in [
+            "COPY INTO t FROM (SELECT $1 FROM @s",
+            "COPY INTO t FROM (SELECT $1, FROM @s)",
+            "COPY INTO t FROM (SELECT $1 +)",
+        ] {
+            assert_eq!(error(sql).code, "001003", "{sql}");
+        }
+        let e = error("COPY INTO t FROM (SELECT $1 FROM @s WHERE $1 > 0)");
+        assert_eq!((e.code.as_str(), e.sqlstate.as_str()), ("002098", "0A000"));
         // A placeholder in a string is no bind.
         match compiled("LIST @s PATTERN = '.?' ") {
             Compiled::List(list) => assert_eq!(list.options[0].1, text(".?")),
@@ -1343,11 +1464,8 @@ mod tests {
         for sql in [
             "COPY INTO @s FROM t",
             "COPY INTO 's3://b/x' FROM t",
-            "COPY INTO t FROM (SELECT $1:a.b FROM @s)",
-            "COPY INTO t FROM (SELECT UPPER($1) FROM @s)",
-            "COPY INTO t FROM (SELECT $1 + 1 FROM @s)",
-            "COPY INTO t FROM (SELECT $1 FROM @s WHERE $1 > 0)",
-            "COPY INTO t FROM (SELECT 1 FROM @s)",
+            "COPY INTO t FROM (SELECT * FROM @s)",
+            "COPY INTO t FROM (SELECT DISTINCT $1 FROM @s)",
             "COPY INTO t FROM 's3://bucket/data/'",
         ] {
             assert_eq!(error(sql).code, "SNOWMOCK-0001", "{sql}");

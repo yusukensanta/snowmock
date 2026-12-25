@@ -1,4 +1,5 @@
-//! Reading staged files for `COPY INTO <table>`: decompression, CSV and Parquet.
+//! Reading staged files for `COPY INTO <table>`: decompression, CSV, JSON and
+//! Parquet.
 //!
 //! In Snowflake a warehouse reads the staged files of a `COPY`, splits them
 //! into records and fields as the file format says, and converts each field to
@@ -20,6 +21,9 @@ use arrow::datatypes::{
     TimestampNanosecondType, UInt64Type,
 };
 use snowmock_core::{SfError, SfResult, civil};
+
+pub use crate::variant::json::BrokenFile;
+use crate::variant::json::{self, Duplicates, Json};
 
 /// How a staged file is compressed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -404,6 +408,115 @@ pub fn csv(text: &str, format: &CsvFormat, columns: usize) -> Result<Parsed, Csv
         records,
         parsed: reader.row,
     })
+}
+
+/// The options of a JSON file format that snowmock reads. The defaults are
+/// Snowflake's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JsonFormat {
+    /// `COMPRESSION`.
+    pub compression: Compression,
+    /// `STRIP_OUTER_ARRAY`: whether each element of an array is a record.
+    pub strip_outer_array: bool,
+    /// `STRIP_NULL_VALUES`: whether attributes that are null are left out.
+    pub strip_null_values: bool,
+    /// `ALLOW_DUPLICATE`: whether an attribute's last value counts, instead
+    /// of an error for the second.
+    pub allow_duplicate: bool,
+}
+
+impl Default for JsonFormat {
+    fn default() -> Self {
+        Self {
+            compression: Compression::Auto,
+            strip_outer_array: false,
+            strip_null_values: false,
+            allow_duplicate: false,
+        }
+    }
+}
+
+/// A record of a JSON file.
+#[derive(Debug, Clone, PartialEq)]
+pub struct JsonRecord(Json);
+
+impl JsonRecord {
+    /// The record as a VARIANT column stores it.
+    #[must_use]
+    pub fn stored(&self) -> Option<String> {
+        stored(&self.0)
+    }
+
+    /// The attribute `name`, stored the same way: the one of that very name,
+    /// or else the first one that differs in case only, unless that counts.
+    #[must_use]
+    pub fn attribute(&self, name: &str, case_sensitive: bool) -> Option<String> {
+        let Json::Object(pairs) = &self.0 else {
+            return None;
+        };
+        let find = |same: &dyn Fn(&str) -> bool| pairs.iter().find(|(key, _)| same(key));
+        find(&|key| key == name)
+            .or_else(|| {
+                let same = |key: &str| !case_sensitive && key.eq_ignore_ascii_case(name);
+                find(&same)
+            })
+            .and_then(|(_, value)| stored(value))
+    }
+}
+
+/// `None` for no value at all.
+fn stored(value: &Json) -> Option<String> {
+    (*value != Json::Undefined).then(|| value.stored())
+}
+
+fn without_nulls(value: Json) -> Json {
+    match value {
+        Json::Object(pairs) => Json::Object(
+            pairs
+                .into_iter()
+                .filter(|(_, v)| *v != Json::Null)
+                .map(|(k, v)| (k, without_nulls(v)))
+                .collect(),
+        ),
+        Json::Array(items) => Json::Array(items.into_iter().map(without_nulls).collect()),
+        other => other,
+    }
+}
+
+/// Whether `text` is JSON as `PARSE_JSON` reads it.
+#[must_use]
+pub fn is_json(text: &str) -> bool {
+    json::parse(text, Duplicates::Reject).is_ok()
+}
+
+/// Splits the text of a JSON file into records: the values in it, one after
+/// another.
+///
+/// # Errors
+/// [`BrokenFile`] for the first value that is not JSON.
+pub fn json(text: &str, format: &JsonFormat) -> Result<Vec<JsonRecord>, BrokenFile> {
+    let duplicates = if format.allow_duplicate {
+        Duplicates::KeepLast
+    } else {
+        Duplicates::Reject
+    };
+    let mut records = Vec::new();
+    for value in json::records(text, duplicates)? {
+        match value {
+            Json::Array(items) if format.strip_outer_array => records.extend(items),
+            value => records.push(value),
+        }
+    }
+    Ok(records
+        .into_iter()
+        .map(|value| {
+            JsonRecord(if format.strip_null_values {
+                without_nulls(value)
+            } else {
+                value
+            })
+        })
+        .collect())
 }
 
 /// The rows of a file whose records are objects (Parquet), by column.

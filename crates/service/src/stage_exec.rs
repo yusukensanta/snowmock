@@ -15,10 +15,11 @@ use snowmock_catalog::object_types::{self, ObjectType};
 use snowmock_catalog::parameters;
 use snowmock_catalog::{CatalogObject, LoadedFile, Table};
 use snowmock_core::{SfError, SfResult, SfType, Timestamp, Value, civil};
-use snowmock_exec::load::{self, Compression, CsvFormat};
+use snowmock_exec::load::{self, Compression, CsvFormat, JsonFormat};
+use snowmock_exec::{ColumnSpec, HeldColumn, HeldTable};
 use snowmock_sql::stage::{
-    CopyInto, CopyItem, Get, InferSchema, List, OptionValue, Options, Put, Remove, StageLocation,
-    StageRef, format_options, list_items, object_name,
+    CopyField, CopyInto, CopyItem, Get, InferSchema, List, OptionValue, Options, Put, Remove,
+    StageLocation, StageRef, format_options, list_items, object_name,
 };
 use snowmock_sql::{Compiled, ObjName, ObjectAlter, TableChange};
 use snowmock_storage::stage::{StageStore, StagedFile};
@@ -270,9 +271,20 @@ fn character(key: &str, value: &OptionValue) -> SfResult<Option<char>> {
     }
 }
 
+/// How a CSV or JSON file is compressed.
+fn compression(key: &str, value: &OptionValue) -> SfResult<Compression> {
+    match word(key, value)?.as_str() {
+        "AUTO" => Ok(Compression::Auto),
+        "GZIP" => Ok(Compression::Gzip),
+        "NONE" => Ok(Compression::None),
+        other => Err(SfError::not_supported(format!("COMPRESSION = {other}"))),
+    }
+}
+
 /// How the files of a `COPY` are read.
 enum FileFormat {
     Csv(CsvFormat),
+    Json(JsonFormat),
     Parquet {
         /// `BINARY_AS_TEXT`: bytes without a string type are text.
         binary_as_text: bool,
@@ -289,11 +301,42 @@ fn file_format(options: &Options) -> SfResult<FileFormat> {
         .transpose()?;
     match ty.as_deref() {
         None | Some("CSV") => csv_format(options).map(FileFormat::Csv),
+        Some("JSON") => json_format(options).map(FileFormat::Json),
         Some("PARQUET") => parquet_format(options),
         Some(other) => Err(SfError::not_supported(format!(
             "COPY from files of TYPE = {other}"
         ))),
     }
+}
+
+/// The options of a JSON file format.
+fn json_format(options: &Options) -> SfResult<JsonFormat> {
+    let mut format = JsonFormat::default();
+    for (key, value) in options {
+        let key = key.as_str();
+        match key {
+            "TYPE" => {}
+            "COMPRESSION" => format.compression = compression(key, value)?,
+            "STRIP_OUTER_ARRAY" => format.strip_outer_array = boolean(key, value)?,
+            "STRIP_NULL_VALUES" => format.strip_null_values = boolean(key, value)?,
+            "ALLOW_DUPLICATE" => format.allow_duplicate = boolean(key, value)?,
+            // Only for a file that COPY INTO <location> writes.
+            "FILE_EXTENSION" => {}
+            "SKIP_BYTE_ORDER_MARK" => only(key, value, &["TRUE"])?,
+            "DATE_FORMAT" | "TIME_FORMAT" | "TIMESTAMP_FORMAT" => only(key, value, &["AUTO"])?,
+            "BINARY_FORMAT" => only(key, value, &["HEX"])?,
+            "MULTI_LINE" => only(key, value, &["TRUE"])?,
+            "TRIM_SPACE" | "ENABLE_OCTAL" | "REPLACE_INVALID_CHARACTERS" | "IGNORE_UTF8_ERRORS" => {
+                only(key, value, &["FALSE"])?
+            }
+            other => {
+                return Err(SfError::not_supported(format!(
+                    "the JSON file format option {other}"
+                )));
+            }
+        }
+    }
+    Ok(format)
 }
 
 /// The options of a Parquet file format. A Parquet file says itself how it
@@ -329,16 +372,38 @@ enum Source {
     Field(usize),
     /// The element of this name of a Parquet record.
     Element(String),
+    /// The value of this expression over the record's fields.
+    Expr(String),
 }
 
 /// How the records of a file become rows of the target columns.
 enum Plan {
-    /// A CSV record's fields are the columns, in order.
+    /// A CSV record's fields are the columns, in order; a JSON record is the
+    /// one column.
     Positional,
     /// A transformation: one source for each column.
     Items(Vec<Source>),
     /// `MATCH_BY_COLUMN_NAME`: a column takes the element of its name.
     ByName { case_sensitive: bool },
+}
+
+/// Whether a column of type `ty` holds semi-structured values.
+fn semi_structured(ty: SfType) -> bool {
+    matches!(ty, SfType::Variant | SfType::Object | SfType::Array)
+}
+
+/// The error for a file whose records are objects and that has no one column
+/// to go to.
+fn one_column(format: &str) -> SfError {
+    SfError::new(
+        "002019",
+        "0A000",
+        format!(
+            "SQL compilation error:\n{format} file format can produce one and only one column of \
+             type variant, object, or array. Load data into separate columns using the \
+             MATCH_BY_COLUMN_NAME copy option or copy with transformation."
+        ),
+    )
 }
 
 /// The plan for a `COPY`: from its transformation, or its
@@ -349,22 +414,23 @@ fn plan(
     format: &FileFormat,
     columns: &[(&str, SfType)],
 ) -> SfResult<Plan> {
-    let parquet = matches!(format, FileFormat::Parquet { .. });
     let Some(items) = &copy.select else {
-        return match (options.match_by, parquet) {
-            (None, false) => Ok(Plan::Positional),
-            (Some(case_sensitive), true) => Ok(Plan::ByName { case_sensitive }),
-            (Some(_), false) => Err(SfError::not_supported(
+        return match (options.match_by, format) {
+            (None, FileFormat::Csv(_)) => Ok(Plan::Positional),
+            (Some(_), FileFormat::Csv(_)) => Err(SfError::not_supported(
                 "MATCH_BY_COLUMN_NAME for CSV files (it needs PARSE_HEADER)",
             )),
-            // One VARIANT column can take whole records; tables can't have one yet.
-            (None, true) => Err(SfError::new(
-                "002019",
-                "0A000",
-                "SQL compilation error:\nPARQUET file format can produce one and only one column of \
-                 type variant, object, or array. Load data into separate columns using the \
-                 MATCH_BY_COLUMN_NAME copy option or copy with transformation.",
-            )),
+            (Some(case_sensitive), _) => Ok(Plan::ByName { case_sensitive }),
+            (None, FileFormat::Json(_)) => match columns {
+                [(_, ty)] if semi_structured(*ty) => Ok(Plan::Positional),
+                _ => Err(one_column("JSON")),
+            },
+            (None, FileFormat::Parquet { .. }) => match columns {
+                [(_, ty)] if semi_structured(*ty) => Err(SfError::not_supported(
+                    "COPY of whole Parquet records into one column",
+                )),
+                _ => Err(one_column("PARQUET")),
+            },
         };
     };
     if options.match_by.is_some() {
@@ -383,40 +449,59 @@ fn plan(
             ),
         ));
     }
+    if matches!(format, FileFormat::Json(_)) && items.iter().any(|i| fields_read(&i.expr) > 1) {
+        return Err(one_column("JSON"));
+    }
     items
         .iter()
         .zip(columns)
-        .map(|(item, (name, ty))| source(item, name, *ty, parquet))
+        .map(|(item, (name, ty))| source(item, name, *ty, format))
         .collect::<SfResult<_>>()
         .map(Plan::Items)
 }
 
+/// The highest `n` of the fields `"$<n>"` that `expr` reads, or 0.
+fn fields_read(expr: &str) -> usize {
+    expr.split("\"$")
+        .skip(1)
+        .filter_map(|rest| rest.split_once('"')?.0.parse().ok())
+        .max()
+        .unwrap_or(0)
+}
+
 /// The source that one item of a transformation names, for a column of type `ty`.
-fn source(item: &CopyItem, column: &str, ty: SfType, parquet: bool) -> SfResult<Source> {
+fn source(item: &CopyItem, column: &str, ty: SfType, format: &FileFormat) -> SfResult<Source> {
     // The value is converted when it is inserted into the column, so a cast
     // to the column's own type changes nothing. Any other cast would.
-    if let Some(cast) = &item.cast
-        && snowmock_sql::type_of(cast)? != ty
-    {
-        return Err(SfError::not_supported(format!(
-            "a cast to {cast} in a COPY transformation for the column {column} of type {ty}"
-        )));
-    }
-    match (&item.element, parquet) {
-        (None, false) => Ok(Source::Field(item.field - 1)),
-        (Some(element), true) if item.field == 1 => Ok(Source::Element(element.clone())),
-        (Some(_), false) => Err(SfError::not_supported(
-            "an element of a field ($1:name) of a CSV file",
-        )),
-        (_, true) => Err(SfError::not_supported(
-            "a whole Parquet record ($1) as a value; select its columns ($1:name)",
+    let other_cast = |field: &CopyField| match &field.cast {
+        Some(cast) => snowmock_sql::type_of(cast).map(|t| t != ty),
+        None => Ok(false),
+    };
+    let expr = || Ok(Source::Expr(item.expr.clone()));
+    match (format, &item.field) {
+        (FileFormat::Csv(_), Some(field)) if field.element.is_none() && !other_cast(field)? => {
+            Ok(Source::Field(field.field - 1))
+        }
+        (FileFormat::Csv(_) | FileFormat::Json(_), _) => expr(),
+        (FileFormat::Parquet { .. }, Some(field)) => match (&field.element, &field.cast) {
+            (_, Some(cast)) if other_cast(field)? => Err(SfError::not_supported(format!(
+                "a cast to {cast} in a COPY transformation for the column {column} of type {ty}"
+            ))),
+            (Some(element), _) if field.field == 1 => Ok(Source::Element(element.clone())),
+            _ => Err(SfError::not_supported(
+                "a whole Parquet record ($1) as a value; select its columns ($1:name)",
+            )),
+        },
+        (FileFormat::Parquet { .. }, None) => Err(SfError::not_supported(
+            "COPY from Parquet files with a transformation other than their columns ($1:name, \
+             with a cast)",
         )),
     }
 }
 
 /// Adds the rows of one CSV file, whose path in the stage is `file`.
 fn csv_rows(
-    file: &str,
+    (file, modified): (&str, Timestamp),
     bytes: Vec<u8>,
     format: &CsvFormat,
     plan: &Plan,
@@ -428,6 +513,7 @@ fn csv_rows(
         Plan::Items(sources) => {
             let last = sources.iter().filter_map(|s| match s {
                 Source::Field(index) => Some(index + 1),
+                Source::Expr(expr) => Some(fields_read(expr)),
                 Source::Element(_) => None,
             });
             Some(last.max().unwrap_or(0))
@@ -451,7 +537,7 @@ fn csv_rows(
                 (p.code, p.sqlstate, &p.message),
                 (file, p.line, p.character),
                 (p.row, p.record_line),
-                column,
+                &column_text(column),
             )
         }
         load::CsvError::Other(e) => e,
@@ -464,8 +550,15 @@ fn csv_rows(
             // A field the record doesn't have is NULL.
             starts.clear();
             for (column, source) in into.cells.iter_mut().zip(sources) {
-                let Source::Field(index) = source else {
-                    return Err(SfError::internal("element of a CSV record"));
+                let index = match source {
+                    Source::Field(index) => index,
+                    Source::Expr(_) => {
+                        starts.push((record.line, 1));
+                        continue;
+                    }
+                    Source::Element(_) => {
+                        return Err(SfError::internal("element of a CSV record"));
+                    }
                 };
                 column.push(record.fields.get(*index).cloned().flatten());
                 starts.push(
@@ -475,6 +568,9 @@ fn csv_rows(
                         .copied()
                         .unwrap_or((record.line, 1)),
                 );
+            }
+            for (index, field) in into.fields.iter_mut().enumerate() {
+                field.push(record.fields.get(index).cloned().flatten());
             }
         } else {
             if format.error_on_column_count_mismatch && record.fields.len() != into.cells.len() {
@@ -489,6 +585,7 @@ fn csv_rows(
         }
         into.origins.push(Origin {
             file: name.clone(),
+            modified,
             line: record.line,
             row: record.row,
             starts,
@@ -497,6 +594,52 @@ fn csv_rows(
     Ok(FileLoad::Loaded {
         parsed: read.parsed,
         loaded,
+    })
+}
+
+/// Adds the rows of one JSON file, whose path in the stage is `file`.
+fn json_rows(
+    (file, modified): (&str, Timestamp),
+    bytes: Vec<u8>,
+    format: &JsonFormat,
+    plan: &Plan,
+    into: &mut Loading<'_>,
+) -> SfResult<FileLoad> {
+    let content = load::text(file, bytes, format.compression)?;
+    let records = load::json(&content, format).map_err(|e| {
+        let broken = &e.broken;
+        load_error(
+            (
+                "100069",
+                "22P02",
+                &format!("Error parsing JSON: {}", broken.reason),
+            ),
+            (file, broken.line, broken.character),
+            (e.row, e.start),
+            "$1",
+        )
+    })?;
+    let count = u64::try_from(records.len()).unwrap_or(u64::MAX);
+    let name: std::rc::Rc<str> = file.into();
+    for (row, record) in (1..).zip(&records) {
+        if let Plan::ByName { case_sensitive } = plan {
+            for (column, name) in into.cells.iter_mut().zip(into.columns) {
+                column.push(record.attribute(name, *case_sensitive));
+            }
+        } else {
+            into.fields[0].push(record.stored());
+        }
+        into.origins.push(Origin {
+            file: name.clone(),
+            modified,
+            line: 0,
+            row,
+            starts: Vec::new(),
+        });
+    }
+    Ok(FileLoad::Loaded {
+        parsed: count,
+        loaded: count,
     })
 }
 
@@ -533,7 +676,9 @@ fn parquet_rows(
         let found = match plan {
             Plan::Items(sources) => match &sources[index] {
                 Source::Element(element) => one(&|n| n == element)?,
-                Source::Field(_) => return Err(SfError::internal("field of a Parquet record")),
+                Source::Field(_) | Source::Expr(_) => {
+                    return Err(SfError::internal("field of a Parquet record"));
+                }
             },
             Plan::ByName {
                 case_sensitive: true,
@@ -567,16 +712,7 @@ fn csv_format(options: &Options) -> SfResult<CsvFormat> {
                     )));
                 }
             }
-            "COMPRESSION" => {
-                format.compression = match word(key, value)?.as_str() {
-                    "AUTO" => Compression::Auto,
-                    "GZIP" => Compression::Gzip,
-                    "NONE" => Compression::None,
-                    other => {
-                        return Err(SfError::not_supported(format!("COMPRESSION = {other}")));
-                    }
-                };
-            }
+            "COMPRESSION" => format.compression = compression(key, value)?,
             "FIELD_DELIMITER" => {
                 format.field_delimiter = character(key, value)?
                     .filter(|c| *c != '\n' && *c != '\r')
@@ -801,6 +937,8 @@ fn converts_to(code: &str, ty: SfType) -> bool {
 struct Origin {
     /// The file's path in its stage.
     file: std::rc::Rc<str>,
+    /// When the file was staged.
+    modified: Timestamp,
     /// The line the record starts on.
     line: u64,
     /// The record's number in the file.
@@ -814,30 +952,36 @@ struct Loading<'a> {
     table: &'a Table,
     /// The target columns, in the order of the values.
     columns: &'a [&'a str],
-    /// The values of each target column.
+    /// The values of each target column; none for one that gets an
+    /// expression's.
     cells: Vec<Vec<Option<String>>>,
+    /// The values of the fields `$1`, `$2`, … as far as expressions read them.
+    fields: Vec<Vec<Option<String>>>,
     /// Where each row comes from; empty for Parquet files.
     origins: Vec<Origin>,
 }
 
-/// Snowflake's message for something wrong at a place in a file. `column`
-/// is the target column's name, unless there is none for the field, and its
-/// number in the table.
+/// How an error names a target column: by the table, the column's name, unless
+/// there is none for the field, and its number in the table.
+fn column_text((table, column, ordinal): (&str, Option<&str>, usize)) -> String {
+    column.map_or_else(
+        || format!("\"{table}\"[{ordinal}]"),
+        |name| format!("\"{table}\"[\"{name}\":{ordinal}]"),
+    )
+}
+
+/// Snowflake's message for something wrong at a place in a file.
 fn load_error(
     (code, sqlstate, message): (&str, &str, &str),
     (file, line, character): (&str, u64, usize),
     (row, row_line): (u64, u64),
-    (table, column, ordinal): (&str, Option<&str>, usize),
+    column: &str,
 ) -> SfError {
     let starts = if row_line == line {
         String::new()
     } else {
         format!(" starts at line {row_line}")
     };
-    let column = column.map_or_else(
-        || format!("\"{table}\"[{ordinal}]"),
-        |name| format!("\"{table}\"[\"{name}\":{ordinal}]"),
-    );
     SfError::new(
         code,
         sqlstate,
@@ -878,7 +1022,12 @@ impl Loading<'_> {
                 column.2
             );
             let place = (file, record.end.0, record.end.1);
-            return load_error(("100068", "22000", &message), place, row, column);
+            return load_error(
+                ("100068", "22000", &message),
+                place,
+                row,
+                &column_text(column),
+            );
         }
         let message = format!(
             "Number of columns in file ({fields}) does not match that of the corresponding table \
@@ -892,12 +1041,17 @@ impl Loading<'_> {
             (file, record.end.0 + 1, 1)
         };
         let column = (self.table.name.as_str(), None, columns + 1);
-        load_error(("100080", "22000", &message), place, row, column)
+        load_error(
+            ("100080", "22000", &message),
+            place,
+            row,
+            &column_text(column),
+        )
     }
 
     /// The error `e` of the `INSERT` of these rows, with the place of the
     /// value that caused it: the first one, by rows, that can have.
-    fn located(&self, binds: &BTreeMap<usize, Bind>, e: SfError) -> SfError {
+    fn located(&self, cells: &[&[Option<String>]], e: SfError) -> SfError {
         let types: Vec<_> = self
             .columns
             .iter()
@@ -906,9 +1060,11 @@ impl Loading<'_> {
         for (at, origin) in self.origins.iter().enumerate() {
             for (index, column) in types.iter().enumerate() {
                 let Some(column) = column else { continue };
-                let value = binds
-                    .get(&(index + 1))
-                    .and_then(|b| b.array.as_ref()?.get(at)?.as_deref());
+                // An expression's values aren't known here.
+                let Some(value) = cells.get(index).and_then(|values| values.get(at)) else {
+                    continue;
+                };
+                let value = value.as_deref();
                 let start = origin.starts.get(index).copied();
                 let start = start.unwrap_or((origin.line, 1));
                 let (code, sqlstate, message, place) = match (e.code.as_str(), value, column.ty) {
@@ -924,7 +1080,12 @@ impl Loading<'_> {
                         );
                         ("100074", "54000", message, start)
                     }
-                    ("100072" | "100074" | "100078", _, _) | (_, _, SfType::Varchar { .. }) => {
+                    ("100069", Some(v), ty) if semi_structured(ty) && !load::is_json(v) => {
+                        let message = format!("Error parsing JSON: {v}");
+                        ("100069", "22P02", message, start)
+                    }
+                    ("100069" | "100072" | "100074" | "100078", _, _)
+                    | (_, _, SfType::Varchar { .. }) => {
                         continue;
                     }
                     (code, Some(v), ty)
@@ -938,11 +1099,85 @@ impl Loading<'_> {
                     (code, sqlstate, &message),
                     (&origin.file, place.0, place.1),
                     (origin.row, origin.line),
-                    self.column(index),
+                    &column_text(self.column(index)),
                 );
             }
         }
         e
+    }
+}
+
+/// The name under which the `INSERT` of a `COPY` reads the staged records.
+const RECORDS: [&str; 3] = ["SNOWMOCK", "STAGED", "RECORDS"];
+
+fn quoted(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+/// The type that a value is cast to for a column of type `ty`: without the
+/// length of a string, which the `INSERT` checks with an error of its own.
+fn cast_name(ty: SfType) -> String {
+    match ty {
+        SfType::Varchar { .. } => "VARCHAR".to_string(),
+        ty => ty.to_string(),
+    }
+}
+
+/// How many fields of a record the expressions of the plan read.
+fn expression_fields(plan: &Plan, format: &FileFormat) -> usize {
+    match (plan, format) {
+        (Plan::Items(_) | Plan::Positional, FileFormat::Json(_)) => 1,
+        (Plan::Items(sources), _) => sources
+            .iter()
+            .map(|source| match source {
+                Source::Expr(expr) => fields_read(expr),
+                _ => 0,
+            })
+            .max()
+            .unwrap_or(0),
+        _ => 0,
+    }
+}
+
+/// Whether the values are texts that go to their columns as they are.
+fn as_text(plan: &Plan, format: &FileFormat, columns: &[(&str, SfType)]) -> bool {
+    match format {
+        FileFormat::Json(_) => false,
+        FileFormat::Parquet { .. } => true,
+        FileFormat::Csv(_) => {
+            let computed = |s: &Source| matches!(s, Source::Expr(_));
+            !columns.iter().any(|(_, ty)| semi_structured(*ty))
+                && !matches!(plan, Plan::Items(sources) if sources.iter().any(computed))
+        }
+    }
+}
+
+/// The error for a string that is too long for its column in the words of a
+/// `COPY`.
+fn too_long(columns: &[(&str, SfType)], e: SfError) -> SfError {
+    let found = (e.code == "100078")
+        .then(|| {
+            let rest = e.message.strip_prefix("String '")?;
+            rest.strip_suffix("' is too long and would be truncated")
+        })
+        .flatten();
+    // Which column it was isn't known: the first one that is too short for it.
+    let limit = found.and_then(|value| {
+        let length = value.chars().count();
+        columns.iter().find_map(|(_, ty)| match ty {
+            SfType::Varchar { length: limit } => {
+                (usize::try_from(*limit).unwrap_or(usize::MAX) < length).then_some(*limit)
+            }
+            _ => None,
+        })
+    });
+    match (found, limit) {
+        (Some(value), Some(limit)) => SfError::new(
+            "100074",
+            "54000",
+            format!("User character length limit ({limit}) exceeded by string '{value}'"),
+        ),
+        _ => e,
     }
 }
 
@@ -1478,6 +1713,7 @@ impl CatalogExec<'_> {
             table: &table,
             columns: &columns,
             cells: vec![Vec::new(); columns.len()],
+            fields: vec![Vec::new(); expression_fields(&plan, &format)],
             origins: Vec::new(),
         };
         let mut done: Vec<(Selected, FileLoad)> = Vec::with_capacity(selected.len());
@@ -1490,10 +1726,10 @@ impl CatalogExec<'_> {
                 continue;
             }
             let bytes = stages.read(&file.file.key)?;
+            let origin = (stage.path(&file.file), file.file.last_modified);
             let load = match &format {
-                FileFormat::Csv(csv) => {
-                    csv_rows(stage.path(&file.file), bytes, csv, &plan, &mut into)?
-                }
+                FileFormat::Csv(csv) => csv_rows(origin, bytes, csv, &plan, &mut into)?,
+                FileFormat::Json(json) => json_rows(origin, bytes, json, &plan, &mut into)?,
                 FileFormat::Parquet { binary_as_text } => {
                     let cells = &mut into.cells;
                     let rows =
@@ -1507,18 +1743,29 @@ impl CatalogExec<'_> {
             done.push((file, load));
         }
 
-        let binds: BTreeMap<usize, Bind> = std::mem::take(&mut into.cells)
-            .into_iter()
-            .enumerate()
-            .map(|(i, values)| (i + 1, Bind::array("TEXT", values)))
-            .collect();
-        let rows = binds
-            .values()
-            .filter_map(|b| b.array.as_ref())
-            .map(Vec::len);
-        if rows.max().unwrap_or(0) > 0 {
-            self.insert_text(&[&d, &s, &t], &columns, &binds)
-                .map_err(|e| into.located(&binds, e))?;
+        let cells = std::mem::take(&mut into.cells);
+        if done
+            .iter()
+            .any(|(_, load)| matches!(load, FileLoad::Loaded { loaded, .. } if *loaded > 0))
+        {
+            let name = [&*d, &s, &t];
+            if as_text(&plan, &format, &typed) {
+                let binds: BTreeMap<usize, Bind> = cells
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, values)| (i + 1, Bind::array("TEXT", values)))
+                    .collect();
+                self.insert_text(&name, &columns, &binds).map_err(|e| {
+                    let cells: Vec<_> = binds.values().filter_map(|b| b.array.as_deref()).collect();
+                    into.located(&cells, e)
+                })?;
+            } else {
+                self.insert_records(&name, copy.alias.as_deref(), &plan, &typed, &cells, &into)
+                    .map_err(|e| {
+                        let cells: Vec<_> = cells.iter().map(Vec::as_slice).collect();
+                        too_long(&typed, into.located(&cells, e))
+                    })?;
+            }
         }
         let loaded = done.iter().filter_map(|(file, load)| match load {
             FileLoad::Loaded { loaded, .. } => {
@@ -1551,7 +1798,6 @@ impl CatalogExec<'_> {
         columns: &[&str],
         binds: &BTreeMap<usize, Bind>,
     ) -> SfResult<()> {
-        let quoted = |name: &str| format!("\"{}\"", name.replace('"', "\"\""));
         let sql = format!(
             "INSERT INTO {} ({}) VALUES ({})",
             table.map(quoted).join("."),
@@ -1562,11 +1808,135 @@ impl CatalogExec<'_> {
                 .join(", "),
             vec!["?"; columns.len()].join(", ")
         );
+        self.insert_as(&sql, binds, Vec::new())
+    }
+
+    /// Inserts the records that a `COPY` has read by a query over them, as an
+    /// `INSERT … SELECT` does it: the engine computes the expressions of a
+    /// transformation and converts semi-structured values. For the query the
+    /// records are a table that lives as long as the statement. It has a
+    /// column `$<n>` for each field that an expression reads and `$c<i>` for
+    /// the value of target column `i`, where that is known already.
+    fn insert_records(
+        &mut self,
+        table: &[&str; 3],
+        alias: Option<&str>,
+        plan: &Plan,
+        columns: &[(&str, SfType)],
+        cells: &[Vec<Option<String>>],
+        read: &Loading<'_>,
+    ) -> SfResult<()> {
+        let spec = |name: String, ty: SfType| ColumnSpec {
+            id: 0,
+            name,
+            ty,
+            nullable: true,
+            fill: None,
+        };
+        // JSON gives values that are semi-structured, CSV gives text.
+        let objects = read.origins.first().is_some_and(|o| o.line == 0);
+        let given = if objects {
+            SfType::Variant
+        } else {
+            SfType::TEXT
+        };
+        let mut held: Vec<(ColumnSpec, HeldColumn<'_>)> = Vec::new();
+        for (i, values) in cells.iter().enumerate().filter(|(_, v)| !v.is_empty()) {
+            held.push((spec(format!("$c{i}"), given), HeldColumn::Texts(values)));
+        }
+        for (i, values) in (1..).zip(&read.fields) {
+            held.push((spec(format!("${i}"), given), HeldColumn::Texts(values)));
+        }
+        let items: Vec<String> = columns
+            .iter()
+            .enumerate()
+            .map(|(i, (_, ty))| {
+                let to = cast_name(*ty);
+                match plan {
+                    Plan::Items(sources) => match &sources[i] {
+                        Source::Expr(expr) => format!("({expr})::{to}"),
+                        _ if semi_structured(*ty) => format!("PARSE_JSON(\"$c{i}\")::{to}"),
+                        _ => format!("\"$c{i}\""),
+                    },
+                    Plan::Positional if objects => format!("\"$1\"::{to}"),
+                    Plan::Positional if semi_structured(*ty) => {
+                        format!("PARSE_JSON(\"$c{i}\")::{to}")
+                    }
+                    Plan::Positional => format!("\"$c{i}\""),
+                    Plan::ByName { .. } => format!("\"$c{i}\"::{to}"),
+                }
+            })
+            .collect();
+        let origins = &read.origins;
+        let nanos = |at: Timestamp| i128::from(at.as_micros()) * 1000;
+        if items
+            .iter()
+            .any(|i| i.to_ascii_uppercase().contains("METADATA$"))
+        {
+            let each = |value: &dyn Fn(&Origin) -> Value| {
+                HeldColumn::Values(origins.iter().map(value).collect())
+            };
+            let numbers = SfType::Number {
+                precision: 18,
+                scale: 0,
+            };
+            held.extend([
+                (
+                    spec("METADATA$FILENAME".into(), SfType::TEXT),
+                    each(&|o| text(&*o.file)),
+                ),
+                (
+                    spec("METADATA$FILE_ROW_NUMBER".into(), numbers),
+                    each(&|o| number(o.row)),
+                ),
+                (
+                    spec(
+                        "METADATA$FILE_LAST_MODIFIED".into(),
+                        SfType::TimestampNtz { scale: 3 },
+                    ),
+                    each(&|o| Value::TimestampNtz(nanos(o.modified))),
+                ),
+                (
+                    spec(
+                        "METADATA$START_SCAN_TIME".into(),
+                        SfType::TimestampLtz { scale: 9 },
+                    ),
+                    each(&|_| Value::TimestampLtz(nanos(self.now))),
+                ),
+            ]);
+        }
+        let name = RECORDS.map(str::to_string);
+        let held = self
+            .engine
+            .hold_columns(name, held, origins.len(), self.now)?;
+        let sql = format!(
+            "INSERT INTO {} ({}) SELECT {} FROM {}{}",
+            table.map(quoted).join("."),
+            columns
+                .iter()
+                .map(|(c, _)| quoted(c))
+                .collect::<Vec<_>>()
+                .join(", "),
+            items.join(", "),
+            RECORDS.map(quoted).join("."),
+            alias.map_or_else(String::new, |a| format!(" AS {}", quoted(a)))
+        );
+        let binds = self.binds;
+        self.insert_as(&sql, binds, vec![held])
+    }
+
+    /// Runs an `INSERT` that a `COPY` consists of, with the tables `held` for it.
+    fn insert_as(
+        &mut self,
+        sql: &str,
+        binds: &BTreeMap<usize, Bind>,
+        held: Vec<HeldTable>,
+    ) -> SfResult<()> {
         let Compiled::Insert {
             table,
             columns,
             source,
-        } = snowmock_sql::compile(&sql)?
+        } = snowmock_sql::compile(sql)?
         else {
             return Err(SfError::internal("COPY did not compile to an INSERT"));
         };
@@ -1585,7 +1955,7 @@ impl CatalogExec<'_> {
                 drop(self.turn.take());
                 std::cell::Cell::new(None)
             },
-            held: std::cell::RefCell::default(),
+            held: std::cell::RefCell::new(held),
         };
         insert.run_insert(&table, &columns, source).map(drop)
     }
