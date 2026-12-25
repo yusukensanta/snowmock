@@ -101,6 +101,32 @@ fn ordered(o: &CatalogObject) -> bool {
     o.properties.get(ORDER).is_some_and(|v| v == "TRUE")
 }
 
+/// What a sequence is and where it stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct State {
+    /// The first value.
+    pub start: i64,
+    /// The step between two values.
+    pub increment: i64,
+    /// The value handed out next.
+    pub next: i64,
+    /// Whether the sequence has `ORDER`.
+    pub ordered: bool,
+}
+
+/// The state of the sequence `o`.
+///
+/// # Errors
+/// An internal error for a stored property that is no integer.
+pub fn state(o: &CatalogObject) -> SfResult<State> {
+    Ok(State {
+        start: start(o)?,
+        increment: increment(o)?,
+        next: next(o)?,
+        ordered: ordered(o),
+    })
+}
+
 /// Refuses `ALTER SEQUENCE ... SET ORDER` on a sequence that has `NOORDER`,
 /// which Snowflake doesn't allow. `changes` are the properties being set.
 ///

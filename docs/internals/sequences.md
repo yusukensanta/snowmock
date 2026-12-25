@@ -43,7 +43,7 @@ What a statement gets: the block starts at the sequence's next value, so one sta
 - **`ADD COLUMN … DEFAULT seq.NEXTVAL`** fails with `002263`, like every default that is not a literal ([catalog](catalog.md)).
 - **A sequence and a table alias of the same name.** `SELECT s.NEXTVAL FROM t AS s` reads the sequence `s` if one exists, even though `s` is an alias in the statement. Which one Snowflake picks is not recorded.
 - **A default's sequence is looked up when a row is inserted,** by the name as written, in the table's schema. Snowflake resolves it when the table is created; what `DESCRIBE TABLE` shows there (snowmock: the text as written) is not recorded. After the sequence is dropped or renamed, an insert fails with `000904` (invalid identifier), which is the documentation's description; the exact code is not recorded.
-- **Not supported (`SNOWMOCK-0001` or an engine error):** `TABLE(GETNEXTVAL(seq))`, `CREATE OR ALTER SEQUENCE`, `DEFAULT` as a value in `INSERT … VALUES (DEFAULT, …)` (#421), and `INFORMATION_SCHEMA.SEQUENCES`.
+- **Not supported (`SNOWMOCK-0001` or an engine error):** `TABLE(GETNEXTVAL(seq))`, `CREATE OR ALTER SEQUENCE`, and `DEFAULT` as a value in `INSERT … VALUES (DEFAULT, …)` (#421). `INFORMATION_SCHEMA.SEQUENCES` is described in [information-schema](information-schema.md).
 - **The last value of the range.** A sequence can't hand out `9223372036854775807`, because the value after it has nowhere to be stored. The statement fails with `SNOWMOCK-0001`; Snowflake fails a query too when its internal next value leaves the range, with a code that is not recorded.
 - **`ALTER SEQUENCE … SET ORDER` on a `NOORDER` sequence** is refused with `SNOWMOCK-0001`. Snowflake refuses it too; its code is not recorded.
 - **Identity columns:**

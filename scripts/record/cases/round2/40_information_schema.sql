@@ -57,3 +57,25 @@ DELETE FROM INFORMATION_SCHEMA.TABLES;
 CREATE TABLE INFORMATION_SCHEMA.mine (a INT);
 CREATE SCHEMA INFORMATION_SCHEMA;
 DROP SCHEMA INFORMATION_SCHEMA;
+
+-- case: info_schema.other_views
+CREATE SEQUENCE sq START 5 INCREMENT 2;
+SELECT sq.NEXTVAL;
+SELECT data_type, numeric_precision, numeric_precision_radix, numeric_scale, start_value, minimum_value, maximum_value, next_value, "INCREMENT", cycle_option, ordered FROM INFORMATION_SCHEMA.SEQUENCES WHERE sequence_schema = CURRENT_SCHEMA() AND sequence_name = 'SQ';
+CREATE STAGE st;
+SELECT stage_url, stage_region, stage_type FROM INFORMATION_SCHEMA.STAGES WHERE stage_schema = CURRENT_SCHEMA() AND stage_name = 'ST';
+CREATE FILE FORMAT ff TYPE = CSV FIELD_DELIMITER = '|' SKIP_HEADER = 1 NULL_IF = ('NULL');
+--@ volatile
+SELECT * FROM INFORMATION_SCHEMA.FILE_FORMATS WHERE file_format_schema = CURRENT_SCHEMA() AND file_format_name = 'FF';
+SELECT file_format_type, record_delimiter, field_delimiter, skip_header, date_format, escape, trim_space, field_optionally_enclosed_by, null_if, compression, error_on_column_count_mismatch FROM INFORMATION_SCHEMA.FILE_FORMATS WHERE file_format_schema = CURRENT_SCHEMA() AND file_format_name = 'FF';
+CREATE FUNCTION add_one(x NUMBER) RETURNS NUMBER AS 'x + 1';
+--@ volatile
+SELECT * FROM INFORMATION_SCHEMA.FUNCTIONS WHERE function_schema = CURRENT_SCHEMA() AND function_name = 'ADD_ONE';
+SELECT argument_signature, data_type, function_language, function_definition, volatility, is_null_call, is_secure, is_external, is_aggregate FROM INFORMATION_SCHEMA.FUNCTIONS WHERE function_schema = CURRENT_SCHEMA() AND function_name = 'ADD_ONE';
+SELECT is_transient, retention_time, type, owner_role_type, last_altered IS NULL FROM INFORMATION_SCHEMA.DATABASES WHERE database_name = CURRENT_DATABASE();
+--@ volatile
+SELECT * FROM INFORMATION_SCHEMA.DATABASES;
+--@ volatile
+SELECT * FROM INFORMATION_SCHEMA.SEQUENCES;
+--@ volatile
+SELECT * FROM INFORMATION_SCHEMA.STAGES;
