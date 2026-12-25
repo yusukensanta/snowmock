@@ -828,7 +828,7 @@ fn fill(ctx: &SessionContext, column: &ColumnSpec) -> Result<Option<ScalarValue>
             "a DEFAULT of a VARIANT, OBJECT or ARRAY column added to a table that has rows",
         ));
     }
-    let sql = snowmock_sql::engine_expr(sql)?;
+    let sql = snowmock_sql::engine_expr(sql)?.sql();
     let schema = Arc::new(DFSchema::empty());
     // Planning an expression alone does not fold the current-time functions;
     // simplifying it with the session's start time does.
