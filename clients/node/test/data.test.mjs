@@ -74,7 +74,7 @@ describe("INSERT and SELECT on tables", () => {
     const notNull = await query(conn, "insert into orders (price) values (1)").catch((e) => e);
     expect(notNull.code).toBe("100072");
     const tooLong = await query(conn, "insert into orders (id, note) values (9, 'this note is far too long')").catch((e) => e);
-    expect(tooLong.code).toBe("100074");
+    expect(tooLong.code).toBe("100078");
     const badNumber = await query(conn, "insert into orders (id) values ('abc')").catch((e) => e);
     expect(badNumber.code).toBe("100038");
     const noTable = await query(conn, "select * from nope").catch((e) => e);

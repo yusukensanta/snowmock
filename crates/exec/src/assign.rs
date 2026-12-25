@@ -1,0 +1,467 @@
+//! Writing values into a table's columns, for `INSERT`, `UPDATE` and `MERGE`.
+//!
+//! Snowflake converts a new value to its column's type, but not from every
+//! type ([`check_types`]), and names the table and the column when a value
+//! doesn't fit ([`Target::stored`]). Both are recorded
+//! (`crates/service/tests/recorded/`, 2026-12-25).
+
+use arrow::array::timezone::Tz;
+use arrow::array::{Array, ArrayRef, AsArray};
+use arrow::datatypes::{DataType, Decimal128Type, Field, Float64Type, TimeUnit};
+use arrow::util::display::{ArrayFormatter, FormatOptions};
+use snowmock_core::{SfError, SfResult, SfType};
+
+use crate::{ColumnSpec, cast, ltz, now, sf_type_of, sized};
+
+/// The table that a statement writes to.
+#[derive(Debug, Clone, Default)]
+pub struct Target {
+    /// Its name as Snowflake's errors give it.
+    pub table: String,
+    /// Its columns, in order.
+    pub columns: Vec<ColumnSpec>,
+}
+
+impl From<Vec<ColumnSpec>> for Target {
+    fn from(columns: Vec<ColumnSpec>) -> Self {
+        Self {
+            table: String::new(),
+            columns,
+        }
+    }
+}
+
+/// Whether a column of type `to` takes values of type `from`: `Err` with
+/// Snowflake's error if not.
+fn check_type(column: &ColumnSpec, from: SfType) -> SfResult<()> {
+    let is_timestamp = matches!(
+        from,
+        SfType::TimestampNtz { .. } | SfType::TimestampLtz { .. } | SfType::TimestampTz { .. }
+    );
+    let is_number = matches!(from, SfType::Number { .. } | SfType::Float);
+    let is_text = matches!(from, SfType::Varchar { .. });
+    let takes = match column.ty {
+        SfType::Number { .. } | SfType::Float => is_number || is_text,
+        SfType::Varchar { .. } => {
+            !matches!(from, SfType::Binary { .. } | SfType::Array | SfType::Object)
+        }
+        SfType::Boolean => is_number || is_text || from == SfType::Boolean,
+        SfType::Date => is_timestamp || is_text || from == SfType::Date,
+        SfType::Time { .. } => is_timestamp || is_text || matches!(from, SfType::Time { .. }),
+        SfType::TimestampNtz { .. } | SfType::TimestampLtz { .. } => {
+            if matches!(from, SfType::Time { .. }) {
+                return Err(SfError::new(
+                    "001010",
+                    "42846",
+                    format!(
+                        "SQL compilation error:\nincompatible types: [{from}] and [{}]",
+                        column.ty
+                    ),
+                ));
+            }
+            is_text
+                || from == SfType::Date
+                || (is_timestamp && !matches!(from, SfType::TimestampTz { .. }))
+        }
+        SfType::Binary { .. } => is_text || matches!(from, SfType::Binary { .. }),
+        // Columns that can't hold data yet, which fails elsewhere.
+        _ => true,
+    };
+    if takes {
+        return Ok(());
+    }
+    Err(SfError::new(
+        "002023",
+        "22000",
+        format!(
+            "SQL compilation error:\nExpression type does not match column data type, expecting {} but got {from} for column {}",
+            column.ty, column.name
+        ),
+    ))
+}
+
+/// Fails where a column doesn't take values of the type of its source field.
+/// This is known before any row is read.
+pub(crate) fn check_types<'a>(
+    pairs: impl IntoIterator<Item = (&'a ColumnSpec, &'a Field)>,
+) -> SfResult<()> {
+    for (column, field) in pairs {
+        if field.data_type().is_null() {
+            continue;
+        }
+        // A type that snowmock has no name for is left to the conversion.
+        let Ok(ty) = sf_type_of(field.data_type()) else {
+            continue;
+        };
+        check_type(
+            column,
+            sized::with_length(now::with_scale(ty, field), field),
+        )?;
+    }
+    Ok(())
+}
+
+/// The bytes a fixed-point column needs for the largest of `values`, which
+/// have `from` digits after the point, once they have `to`.
+fn width(values: &ArrayRef, from: i8, to: u8) -> u8 {
+    let shift = i32::from(to) - i32::from(from);
+    let power = 10_u128.checked_pow(shift.unsigned_abs());
+    values
+        .as_primitive::<Decimal128Type>()
+        .iter()
+        .flatten()
+        .map(|v| {
+            let scaled = match power {
+                Some(power) if shift >= 0 => v.unsigned_abs().checked_mul(power),
+                Some(power) => Some((v.unsigned_abs() + power / 2) / power),
+                None => None,
+            };
+            match scaled {
+                Some(v) if v <= 0x7f => 1,
+                Some(v) if v <= 0x7fff => 2,
+                Some(v) if v <= 0x7fff_ffff => 4,
+                Some(v) if v <= 0x7fff_ffff_ffff_ffff => 8,
+                _ => 16,
+            }
+        })
+        .max()
+        .unwrap_or(16)
+}
+
+/// `f` with six digits, as C's `%g` writes it.
+fn general(f: f64) -> String {
+    if f.is_nan() {
+        return "nan".into();
+    }
+    if f.is_infinite() {
+        return if f > 0.0 { "inf" } else { "-inf" }.into();
+    }
+    let text = format!("{f:.5e}");
+    let (mantissa, exponent) = text.split_once('e').unwrap_or((&text, "0"));
+    let trim = |text: &str| {
+        if text.contains('.') {
+            text.trim_end_matches('0').trim_end_matches('.').to_string()
+        } else {
+            text.to_string()
+        }
+    };
+    let exponent: i32 = exponent.parse().unwrap_or(0);
+    if (-4..6).contains(&exponent) {
+        let digits = usize::try_from(5 - exponent).unwrap_or(0);
+        trim(&format!("{f:.digits$}"))
+    } else {
+        let sign = if exponent < 0 { '-' } else { '+' };
+        format!("{}e{sign}{:02}", trim(mantissa), exponent.abs())
+    }
+}
+
+/// One value as text.
+fn shown(values: &ArrayRef, i: usize) -> String {
+    if let Some(floats) = values.as_primitive_opt::<Float64Type>() {
+        return general(floats.value(i));
+    }
+    ArrayFormatter::try_new(values.as_ref(), &FormatOptions::default())
+        .map(|f| f.value(i).to_string())
+        .unwrap_or_default()
+}
+
+/// Snowflake's error for the first of `values` that `convert` fails on.
+fn conversion_error(
+    column: &ColumnSpec,
+    values: &ArrayRef,
+    convert: impl Fn(&ArrayRef) -> bool,
+) -> SfError {
+    let at = (0..values.len())
+        .find(|&i| values.is_valid(i) && !convert(&values.slice(i, 1)))
+        .unwrap_or(0);
+    let sample = shown(values, at);
+    let not_recognized = |code: &str, state: &str, what: &str| {
+        SfError::new(code, state, format!("{what} '{sample}' is not recognized"))
+    };
+    let (precision, scale) = match column.ty {
+        SfType::Boolean => return not_recognized("100037", "22018", "Boolean value"),
+        SfType::Date => return not_recognized("100040", "22007", "Date"),
+        SfType::Time { .. } => return not_recognized("100108", "22007", "Time"),
+        SfType::TimestampNtz { .. } | SfType::TimestampLtz { .. } | SfType::TimestampTz { .. } => {
+            return not_recognized("100035", "22007", "Timestamp");
+        }
+        SfType::Number { precision, scale } => (precision, scale),
+        _ => return cast::numeric_not_recognized(&sample),
+    };
+    let widest = DataType::Decimal128(38, 0);
+    let bytes = match values.data_type() {
+        DataType::Float32 | DataType::Float64 => cast::width_of_precision(precision.into()),
+        DataType::Decimal128(_, from) => width(values, *from, scale),
+        t if t.is_integer() => {
+            arrow::compute::cast(values, &widest).map_or(16, |values| width(&values, 0, scale))
+        }
+        // Text: a number that doesn't fit, or no number.
+        _ => {
+            return if arrow::compute::kernels::cast::cast_with_options(
+                &values.slice(at, 1),
+                &widest,
+                &arrow::compute::CastOptions {
+                    safe: false,
+                    ..Default::default()
+                },
+            )
+            .is_ok()
+            {
+                SfError::new(
+                    "100039",
+                    "22003",
+                    format!("Numeric value '{sample}' is out of range"),
+                )
+            } else {
+                cast::numeric_not_recognized(&sample)
+            };
+        }
+    };
+    let null = if column.nullable {
+        "nullable"
+    } else {
+        "not null"
+    };
+    SfError::new(
+        "100046",
+        "22003",
+        format!(
+            "Number out of representable range: type FIXED[SB{bytes}]({precision},{scale}){{{null}}}, value {sample}"
+        ),
+    )
+}
+
+impl Target {
+    /// `error` as Snowflake reports it for a value of `column`.
+    fn failed(&self, column: &ColumnSpec, mut error: SfError) -> SfError {
+        error.message = format!(
+            "DML operation to table {} failed on column {} with error: {}",
+            self.table, column.name, error.message
+        );
+        error
+    }
+
+    /// `from` as the stored type `to` of the column at `at`.
+    pub(crate) fn stored(
+        &self,
+        at: usize,
+        to: &DataType,
+        from: &ArrayRef,
+        zone: Tz,
+    ) -> SfResult<ArrayRef> {
+        let column = self
+            .columns
+            .get(at)
+            .ok_or_else(|| SfError::internal("no such column"))?;
+        let cast = ltz::convert(from, to, zone, false).map_err(|_| {
+            let error = conversion_error(column, from, |one| {
+                ltz::convert(one, to, zone, false).is_ok()
+            });
+            self.failed(column, error)
+        })?;
+        if let SfType::Varchar { length } = column.ty {
+            let length = usize::try_from(length).unwrap_or(usize::MAX);
+            if let Some(long) = cast
+                .as_string::<i32>()
+                .iter()
+                .flatten()
+                .find(|s| s.chars().count() > length)
+            {
+                let error = SfError::new(
+                    "100078",
+                    "22000",
+                    format!("String '{long}' is too long and would be truncated"),
+                );
+                return Err(self.failed(column, error));
+            }
+        }
+        Ok(cast)
+    }
+
+    /// `100072` when a NOT NULL column holds a NULL in `columns`.
+    pub(crate) fn check_not_null(&self, columns: &[ArrayRef]) -> SfResult<()> {
+        for (spec, values) in self.columns.iter().zip(columns) {
+            if !spec.nullable && values.null_count() > 0 {
+                let error = SfError::new(
+                    "100072",
+                    "22000",
+                    "NULL result in a non-nullable column".to_string(),
+                );
+                return Err(self.failed(spec, error));
+            }
+        }
+        Ok(())
+    }
+
+    /// Row `row` of the table as `100090` shows it: every value as Snowflake
+    /// stores it. A number is without its point, a date the days since 1970,
+    /// a time or a timestamp counts units of the column's scale.
+    pub(crate) fn row_values(&self, columns: &[ArrayRef], row: usize) -> String {
+        let values: Vec<String> = self
+            .columns
+            .iter()
+            .zip(columns)
+            .map(|(spec, values)| raw(spec.ty, values, row))
+            .collect();
+        format!("[{}]", values.join(", "))
+    }
+}
+
+/// One stored value, for [`Target::row_values`].
+fn raw(ty: SfType, values: &ArrayRef, row: usize) -> String {
+    if values.is_null(row) {
+        return "NULL".into();
+    }
+    let units = |scale: u8| {
+        let nanos = arrow::compute::cast(values, &DataType::Int64).map_or(0, |v| {
+            v.as_primitive::<arrow::datatypes::Int64Type>().value(row)
+        });
+        (nanos / 10_i64.pow(9 - u32::from(scale.min(9)))).to_string()
+    };
+    match (ty, values.data_type()) {
+        (SfType::Varchar { .. }, _) => format!("\"{}\"", shown(values, row)),
+        (SfType::Boolean, DataType::Boolean) => {
+            u8::from(values.as_boolean().value(row)).to_string()
+        }
+        (SfType::Number { .. }, DataType::Decimal128(..)) => values
+            .as_primitive::<Decimal128Type>()
+            .value(row)
+            .to_string(),
+        (SfType::Date, DataType::Date32) => values
+            .as_primitive::<arrow::datatypes::Date32Type>()
+            .value(row)
+            .to_string(),
+        (
+            SfType::Time { scale }
+            | SfType::TimestampNtz { scale }
+            | SfType::TimestampLtz { scale },
+            DataType::Time64(TimeUnit::Nanosecond) | DataType::Timestamp(TimeUnit::Nanosecond, _),
+        ) => units(scale),
+        (SfType::Binary { .. }, DataType::Binary) => {
+            let bytes = values.as_binary::<i32>().value(row);
+            bytes.iter().fold("0x".to_string(), |mut text, b| {
+                let _ = std::fmt::Write::write_fmt(&mut text, format_args!("{b:02x}"));
+                text
+            })
+        }
+        _ => shown(values, row),
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    use arrow::array::{
+        BinaryArray, BooleanArray, Date32Array, Decimal128Array, Float64Array, StringArray,
+        Time64NanosecondArray, TimestampNanosecondArray,
+    };
+
+    #[test]
+    fn floats_have_six_digits() {
+        // Recorded in the `Row Values` of `100090`.
+        for (value, text) in [
+            (0.1, "0.1"),
+            (2.5, "2.5"),
+            (3.0, "3"),
+            (-1_234_567.891, "-1.23457e+06"),
+            (1e20, "1e+20"),
+            (123_456_789.0, "1.23457e+08"),
+            (0.000_012_345_67, "1.23457e-05"),
+            (12_345.5, "12345.5"),
+            (0.0, "0"),
+            (f64::NAN, "nan"),
+        ] {
+            assert_eq!(general(value), text);
+        }
+    }
+
+    #[test]
+    fn row_values_are_the_stored_ones() {
+        // Recorded: a row of the tables RV and RP.
+        let column = |ty| ColumnSpec {
+            id: 1,
+            name: "C".into(),
+            ty,
+            nullable: true,
+            fill: None,
+        };
+        let instant = 1_709_212_455_123_000_000;
+        let cells: Vec<(SfType, ArrayRef, &str)> = vec![
+            (
+                SfType::Number {
+                    precision: 10,
+                    scale: 2,
+                },
+                Arc::new(
+                    Decimal128Array::from(vec![150])
+                        .with_precision_and_scale(10, 2)
+                        .unwrap(),
+                ),
+                "150",
+            ),
+            (
+                SfType::Float,
+                Arc::new(Float64Array::from(vec![2.5])),
+                "2.5",
+            ),
+            (
+                SfType::TEXT,
+                Arc::new(StringArray::from(vec!["a\"b\\c"])),
+                "\"a\"b\\c\"",
+            ),
+            (
+                SfType::Boolean,
+                Arc::new(BooleanArray::from(vec![true])),
+                "1",
+            ),
+            (
+                SfType::Date,
+                Arc::new(Date32Array::from(vec![19782])),
+                "19782",
+            ),
+            (
+                SfType::Time { scale: 9 },
+                Arc::new(Time64NanosecondArray::from(vec![47_655_123_000_000])),
+                "47655123000000",
+            ),
+            (
+                SfType::Time { scale: 0 },
+                Arc::new(Time64NanosecondArray::from(vec![47_655_000_000_000])),
+                "47655",
+            ),
+            (
+                SfType::TimestampNtz { scale: 9 },
+                Arc::new(TimestampNanosecondArray::from(vec![instant])),
+                "1709212455123000000",
+            ),
+            (
+                SfType::TimestampNtz { scale: 3 },
+                Arc::new(TimestampNanosecondArray::from(vec![instant])),
+                "1709212455123",
+            ),
+            (
+                SfType::Binary { length: 10 },
+                Arc::new(BinaryArray::from(vec![&[0xab_u8][..]])),
+                "0xab",
+            ),
+            (
+                SfType::TEXT,
+                Arc::new(StringArray::from(vec![None::<&str>])),
+                "NULL",
+            ),
+        ];
+        let target = Target {
+            table: "T".into(),
+            columns: cells.iter().map(|(ty, _, _)| column(*ty)).collect(),
+        };
+        let values: Vec<ArrayRef> = cells.iter().map(|(_, v, _)| Arc::clone(v)).collect();
+        let texts: Vec<&str> = cells.iter().map(|(_, _, text)| *text).collect();
+        assert_eq!(
+            target.row_values(&values, 0),
+            format!("[{}]", texts.join(", "))
+        );
+    }
+}

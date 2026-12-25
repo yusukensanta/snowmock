@@ -137,7 +137,7 @@ fn a_failed_overwrite_keeps_the_old_rows() {
     s.run("create table i4 (id int not null, v varchar(2))");
     s.run("insert into i4 values (1, 'a'), (2, 'b')");
     for (sql, code) in [
-        ("insert overwrite into i4 values (3, 'toolong')", "100074"),
+        ("insert overwrite into i4 values (3, 'toolong')", "100078"),
         ("insert overwrite into i4 values (null, 'c')", "100072"),
         ("insert overwrite into i4 select 'abc', 'c'", "100038"),
         (
@@ -146,8 +146,8 @@ fn a_failed_overwrite_keeps_the_old_rows() {
         ),
         ("insert overwrite into i4 (nope) values (1)", "000904"),
         ("insert overwrite into nope values (1)", "002003"),
-        ("insert overwrite i4 values (1, 'a')", "SNOWMOCK-0001"),
-        ("insert overwrite table i4 values (1, 'a')", "SNOWMOCK-0001"),
+        ("insert overwrite i4 values (1, 'a')", "001003"),
+        ("insert overwrite table i4 values (1, 'a')", "001003"),
     ] {
         assert_eq!(s.code(sql), code, "{sql}");
     }
@@ -156,19 +156,18 @@ fn a_failed_overwrite_keeps_the_old_rows() {
 
 /// Issue #406, points 3 and 5.
 #[test]
-fn an_update_that_snowmock_cannot_run_changes_nothing() {
+fn an_update_that_fails_changes_nothing() {
     let s = session();
     s.run("create table t (id int, n int)");
     s.run("insert into t values (1, 10), (2, 20)");
-    // A window function would be computed over the whole table.
-    assert_eq!(s.code("update t set n = sum(n) over ()"), "SNOWMOCK-0001");
+    assert_eq!(s.code("update t set n = sum(n) over ()"), "090026");
     assert_eq!(
         s.code("update t set n = 0 where rank() over (order by n) = 1"),
-        "SNOWMOCK-0001"
+        "090026"
     );
     assert_eq!(
         s.code("delete from t where rank() over (order by n) = 1"),
-        "SNOWMOCK-0001"
+        "002063"
     );
     assert_eq!(s.rows("select * from t order by id"), ["1|10", "2|20"]);
     // Inside a subquery it is the subquery's, and works.

@@ -1,9 +1,10 @@
-//! `MERGE`: a table's next version from the rows its source query joined.
+//! `MERGE`, `UPDATE` and `DELETE`: a table's next version from the rows of the
+//! statement's source query.
 //!
 //! The source ([`Engine::merge_as`] describes it) has one row for every pair
-//! of a target row and a source row that the `ON` condition joins, and one
+//! of a target row and a source row that the statement joins, and one
 //! for every row of either side that has no partner. Each row names the
-//! `WHEN` clause that takes it. This module decides from them what becomes of
+//! `WHEN` clause that takes it; an `UPDATE` or a `DELETE` has one. This module decides from them what becomes of
 //! each target row: it stays, gets new values or is left out; and which
 //! source rows become new rows.
 //!
@@ -24,8 +25,8 @@ use snowmock_storage::PartitionInfo;
 
 use crate::table::ScanCounter;
 use crate::{
-    ColumnSpec, Engine, Plan, Planning, ScanStats, StatementTime, TableInput, check_not_null,
-    context, engine_error, file_schema, ltz, stored,
+    Engine, Plan, Planning, ScanStats, StatementTime, TableInput, Target, assign, context,
+    engine_error, file_schema, ltz,
 };
 
 /// What one `WHEN` clause does with the rows it takes. A pair is a column of
@@ -62,6 +63,8 @@ pub struct Merged {
     /// Target rows that got new values and that more than one source row
     /// would have changed; counted in `updated` too.
     pub multi_joined: u64,
+    /// Target rows that the source query had: all rows of the table.
+    pub target_rows: u64,
     /// The partitions of the table's new version, for the catalog. Empty
     /// when no row changed (the version stays) and when no row is left.
     pub partitions: Vec<PartitionInfo>,
@@ -77,12 +80,16 @@ impl Merged {
     }
 }
 
-/// Snowflake's error for a target row that several source rows change.
-fn duplicate_row() -> SfError {
+/// Snowflake's error for a target row that several source rows change. It
+/// shows the row.
+fn duplicate_row(target: &Target, source: &RecordBatch, joined: usize) -> SfError {
     SfError::new(
         "100090",
         "42P18",
-        "Duplicate row detected during DML action",
+        format!(
+            "Duplicate row detected during DML action\nRow Values: {}",
+            target.row_values(source.columns(), joined)
+        ),
     )
 }
 
@@ -112,7 +119,7 @@ impl Engine {
     /// not convert, is too long or is NULL in a NOT NULL column.
     pub fn merge_as(
         &self,
-        target: Vec<ColumnSpec>,
+        target: impl Into<Target>,
         merge: Merge,
         source_sql: &str,
         tables: Vec<TableInput>,
@@ -121,6 +128,13 @@ impl Engine {
     ) -> SfResult<Merged> {
         let (sql, time) = (source_sql.to_string(), time.into());
         let (read, storage) = (self.storage.clone(), self.storage.clone());
+        let target: Target = target.into();
+        let rows: u64 = tables
+            .iter()
+            .filter(|t| t.name[2] == snowmock_sql::TARGET)
+            .flat_map(|t| &t.partitions)
+            .map(|p| p.row_count)
+            .sum();
         let plan = async move {
             let counter = Arc::new(ScanCounter::default());
             let ctx = context(&read, &tables, &counter, &time)?;
@@ -130,11 +144,32 @@ impl Engine {
         self.run(
             planning,
             plan,
-            |(plan, target, merge, time, counter)| async move {
+            move |(plan, target, merge, time, counter)| async move {
+                assign::check_types(merge.actions.iter().flat_map(|action| {
+                    let (MergeAction::Update(pairs) | MergeAction::Insert(pairs)) = action else {
+                        return Vec::new();
+                    };
+                    pairs
+                        .iter()
+                        .filter_map(|&(to, from)| {
+                            Some((
+                                target.columns.get(to)?,
+                                plan.schema.fields().get(from)?.as_ref(),
+                            ))
+                        })
+                        .collect()
+                }))?;
                 let (schema, batches) = plan.collect().await?;
                 let source = concat_batches(&schema, &batches).map_err(arrow_error)?;
                 let zone = ltz::zone(&time.time_zone).map_err(|e| engine_error(&e))?;
                 let (mut merged, batch) = merged(&target, &merge, &source, zone)?;
+                // A row that the source left out would be lost without a word.
+                if merged.target_rows != rows {
+                    return Err(internal(format!(
+                        "the source has {} of the table's {rows} rows",
+                        merged.target_rows
+                    )));
+                }
                 if let Some(batch) = batch {
                     merged.partitions = storage.write(&batch).await?;
                 }
@@ -168,6 +203,7 @@ fn fates(
     merge: &Merge,
     row_numbers: &arrow::array::PrimitiveArray<Int64Type>,
     clauses: &arrow::array::PrimitiveArray<Int64Type>,
+    duplicate: impl Fn(usize) -> SfError,
 ) -> SfResult<Fates> {
     let mut targets: BTreeMap<i64, Fate> = BTreeMap::new();
     let mut inserts = Vec::new();
@@ -205,7 +241,7 @@ fn fates(
                 if merge.error_on_nondeterministic
                     && !matches!((before, action), (MergeAction::Delete, MergeAction::Delete)) =>
             {
-                return Err(duplicate_row());
+                return Err(duplicate(joined));
             }
             // The first one is used.
             (Some(_), Some(_)) => fate.2 = true,
@@ -220,12 +256,12 @@ fn fates(
 /// [`Engine::merge_as`] describes, and the counts. No batch when no row
 /// changed: the version stays as it is.
 fn merged(
-    target: &[ColumnSpec],
+    target: &Target,
     merge: &Merge,
     source: &RecordBatch,
     zone: Tz,
 ) -> SfResult<(Merged, Option<RecordBatch>)> {
-    let width = target.len();
+    let width = target.columns.len();
     if source.num_columns() < width + 3 {
         return Err(internal("the source is not shaped like the table"));
     }
@@ -234,12 +270,15 @@ fn merged(
             .map(|c| c.as_primitive::<Int64Type>().clone())
             .map_err(arrow_error)
     };
-    let (targets, inserts) = fates(merge, &int(width)?, &int(width + 2)?)?;
+    let (targets, inserts) = fates(merge, &int(width)?, &int(width + 2)?, |joined| {
+        duplicate_row(target, source, joined)
+    })?;
     let mut counts = Merged {
         inserted: u64::try_from(inserts.len()).unwrap_or(u64::MAX),
         updated: 0,
         deleted: 0,
         multi_joined: 0,
+        target_rows: u64::try_from(targets.len()).unwrap_or(u64::MAX),
         partitions: Vec::new(),
         scan: ScanStats::default(),
     };
@@ -277,21 +316,21 @@ fn merged(
 /// The batch of `rows`: each column is put together from the target's old
 /// values, the clauses' new ones and NULL.
 fn next_version(
-    target: &[ColumnSpec],
+    target: &Target,
     merge: &Merge,
     source: &RecordBatch,
     zone: Tz,
     rows: &[Origin],
     written: &[Vec<usize>],
 ) -> SfResult<RecordBatch> {
-    let schema = file_schema(target)?;
+    let schema = file_schema(&target.columns)?;
     let index = |row: usize| u32::try_from(row).map_err(|_| internal("too many rows"));
     let written: Vec<UInt32Array> = written
         .iter()
         .map(|joined| joined.iter().map(|&row| index(row)).collect())
         .collect::<SfResult<_>>()?;
-    let mut columns: Vec<ArrayRef> = Vec::with_capacity(target.len());
-    for (i, (spec, field)) in target.iter().zip(schema.fields()).enumerate() {
+    let mut columns: Vec<ArrayRef> = Vec::with_capacity(target.columns.len());
+    for (i, field) in schema.fields().iter().enumerate() {
         let old = source.column(i);
         let old = if old.data_type() == field.data_type() {
             Arc::clone(old)
@@ -317,7 +356,7 @@ fn next_version(
             // Only the values of the rows the clause writes are converted.
             let values = take(values, &written[n], None).map_err(arrow_error)?;
             of_clause[n] = Some(arrays.len());
-            arrays.push(stored(spec, field.data_type(), &values, zone)?);
+            arrays.push(target.stored(i, field.data_type(), &values, zone)?);
         }
         let from: Vec<(usize, usize)> = rows
             .iter()
@@ -333,7 +372,7 @@ fn next_version(
         let arrays: Vec<&dyn Array> = arrays.iter().map(AsRef::as_ref).collect();
         columns.push(interleave(&arrays, &from).map_err(arrow_error)?);
     }
-    check_not_null(target, &columns)?;
+    target.check_not_null(&columns)?;
     RecordBatch::try_new(schema, columns).map_err(|e| internal(format!("batch: {e}")))
 }
 
@@ -345,7 +384,9 @@ mod tests {
     use arrow::datatypes::{Field, Schema};
     use snowmock_core::SfType;
 
-    fn target() -> Vec<ColumnSpec> {
+    use crate::ColumnSpec;
+
+    fn target() -> Target {
         let column = |id, name: &str, ty, nullable| ColumnSpec {
             id,
             name: name.to_string(),
@@ -357,6 +398,7 @@ mod tests {
             column(1, "ID", SfType::INTEGER, false),
             column(2, "V", SfType::Varchar { length: 3 }, true),
         ]
+        .into()
     }
 
     /// Joined rows: the target's `id` and `v`, the target row's number, the
@@ -553,7 +595,7 @@ mod tests {
         let code = |rows: &[Joined]| run(&upsert(true), rows).unwrap_err().code;
         assert_eq!(
             code(&[(Some(1), Some("a"), Some(1), Some(1), Some(1), Some("long"))]),
-            "100074"
+            "100078"
         );
         // An INSERT without the NOT NULL column.
         let merge = Merge {

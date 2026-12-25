@@ -1,66 +1,90 @@
-//! `MERGE INTO t USING s ON … WHEN [NOT] MATCHED [AND …] THEN …`.
+//! The statements that change rows: `MERGE`, `UPDATE` and `DELETE`, the last
+//! two also with a source of their own (`UPDATE … FROM`, `DELETE … USING`).
 //!
-//! Like `DELETE` and `UPDATE` (`dml.rs`), a `MERGE` writes the table's next
-//! version, and what the engine needs for that is a query. This module writes
-//! it: a full outer join of the target with the source, so that it has a row
-//! for every pair that the `ON` condition joins, for every target row without
-//! a source row and for every source row without a target row. It gives, in
+//! Partitions are immutable, so such a statement writes the table's next
+//! version. What the engine needs for that is a query, and this module writes
+//! it. It has a row for every row of the table and, for a target row that
+//! several source rows change, one for each of those; for a `MERGE` that
+//! inserts, also one for every source row without a target row. It gives, in
 //! order:
 //!
 //! 1. the target's columns;
-//! 2. `__SNOWMOCK_ROW`, the number of the target row, NULL where the source
-//!    row found none. The engine tells with it which joined rows are one
-//!    target row;
+//! 2. `__SNOWMOCK_ROW`, the number of the target row, NULL where there is
+//!    none. The engine tells with it which rows of the query are one target row;
 //! 3. `__SNOWMOCK_SOURCE`, true where there is a source row, else NULL;
 //! 4. `__SNOWMOCK_CLAUSE`, the index of the first `WHEN` clause of the row's
-//!    kind (matched, not matched) whose condition holds, else NULL;
+//!    kind (matched, not matched) whose condition holds, else NULL. An `UPDATE`
+//!    and a `DELETE` have one clause, which takes every row they match;
 //! 5. one column per value of the clauses, in the order of the statement:
-//!    an `UPDATE`'s new values and an `INSERT`'s values.
+//!    an `UPDATE`'s new values and an `INSERT`'s values. The keyword `DEFAULT`
+//!    has none.
 //!
-//! An `UPDATE`'s value is computed only for the rows that its clause takes.
-//! A `WHEN NOT MATCHED` clause reads the source alone: a name that both
-//! sides have is the source's there. So its condition and its values are
-//! computed in the subquery that reads the source, for every source row
-//! whose condition holds, matched or not.
+//! The target is read as [`TARGET`], a table that has one column more: the
+//! number of the row. Two reads of it give a row the same number. So the rows
+//! that change are found in a query of their own, and joined to all rows of the
+//! table by that number:
+//!
+//! - An `UPDATE` or a `DELETE` is `SELECT <number>, <new values> FROM <target>,
+//!   <sources> WHERE <condition>`: what the statement says, so that its names,
+//!   joins, subqueries and the order of its conditions work as in a `SELECT`.
+//! - A `MERGE` first finds the target rows of each source row. The conditions
+//!   and values of its `WHEN NOT MATCHED` clauses are computed over the result,
+//!   where the source's columns alone are in scope and only for the source rows
+//!   without a target row, as in Snowflake. The other clauses are computed last,
+//!   where both sides are.
 //!
 //! The statement's expressions are used more than once (a clause's condition
-//! guards each of its values), so every `?` first gets the position it has in
-//! the statement and is written `:n`.
+//! guards each of its values), so every `?` of a `MERGE` first gets the position
+//! it has in the statement and is written `:n`.
 
 use std::fmt::Write as _;
 use std::ops::ControlFlow;
 
 use snowmock_core::{SfError, SfResult};
 use sqlparser::ast::{
-    Assignment, Expr, Ident, Merge as ParsedMerge, MergeAction, MergeClause as ParsedClause,
-    MergeClauseKind, MergeInsertExpr, MergeInsertKind, MergeUpdateExpr, MergeUpdateKind,
-    ObjectNamePart, Query, SetExpr, Statement, TableAlias, TableFactor, TableWithJoins,
-    UpdateTableFromKind, Value as AstValue, Visit, VisitMut, VisitorMut, visit_expressions_mut,
+    Assignment, BinaryOperator, Expr, Function, Ident, Merge as ParsedMerge, MergeAction,
+    MergeClause as ParsedClause, MergeClauseKind, MergeInsertExpr, MergeInsertKind,
+    MergeUpdateExpr, MergeUpdateKind, ObjectName, ObjectNamePart, Query, SetExpr, Statement,
+    TableAlias, TableFactor, TableWithJoins, Value as AstValue, Visit, VisitMut, VisitorMut,
+    visit_expressions_mut,
 };
 
+use crate::dml_errors::{self, Tokens};
 use crate::names::{ObjName, canon, obj_name};
 use crate::placeholder::Positions;
 use crate::{Compiled, SqlQuery, dml, limits};
+
+/// The name a statement's source query gives the table it changes, with the
+/// number of each row in [`ROW_NUMBER`], its last column.
+pub const TARGET: &str = "__SNOWMOCK_TARGET";
+/// The column of [`TARGET`] with the number of the row.
+pub const ROW_NUMBER: &str = "__SNOWMOCK_ROW";
 
 /// The alias of a source that has none of its own (a subquery).
 const USING: &str = "__SNOWMOCK_USING";
 /// What an expression of the statement stands in for in the template, and a number.
 const SLOT: &str = "__SNOWMOCK_E_";
+/// What the parser reads in place of `ALL BY NAME`, which it doesn't know.
+const BY_NAME: &str = "__SNOWMOCK_BY_NAME";
 
 /// What one `WHEN` clause does, and which of the source's value columns are its own.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MergeClause {
-    /// `WHEN MATCHED … THEN UPDATE SET`: the assigned columns, canonical, in
-    /// order. The source has one value column for each.
-    Update(Vec<String>),
+    /// `WHEN MATCHED … THEN UPDATE SET`.
+    Update {
+        /// The assigned columns, canonical, in order.
+        columns: Vec<String>,
+        /// For each, whether its new value is an expression (and has a value
+        /// column in the source) or the keyword `DEFAULT` (and has none).
+        given: Vec<bool>,
+    },
     /// `WHEN MATCHED … THEN DELETE`. No value column.
     Delete,
     /// `WHEN NOT MATCHED … THEN INSERT [(columns)] VALUES (…)`.
     Insert {
         /// The named columns, canonical; empty means all, in table order.
         columns: Vec<String>,
-        /// For each value, whether it is an expression (and has a value
-        /// column in the source) or the keyword `DEFAULT` (and has none).
+        /// For each value, as for an `Update`.
         given: Vec<bool>,
     },
 }
@@ -70,9 +94,9 @@ pub enum MergeClause {
 pub enum MergeStatement {
     /// `MERGE`.
     Merge,
-    /// `UPDATE … FROM`: one clause, which updates the matched rows.
+    /// `UPDATE`: one clause, which updates the matched rows.
     Update,
-    /// `DELETE … USING`: one clause, which deletes the matched rows.
+    /// `DELETE`: one clause, which deletes the matched rows.
     Delete,
 }
 
@@ -86,33 +110,99 @@ impl MergeStatement {
             Self::Delete => "DELETE",
         }
     }
-
-    /// The statement in an error message.
-    fn described(self) -> &'static str {
-        match self {
-            Self::Merge => "a MERGE",
-            Self::Update => "an UPDATE ... FROM",
-            Self::Delete => "a DELETE ... USING",
-        }
-    }
 }
 
-/// A compiled `MERGE`, or an `UPDATE … FROM` or a `DELETE … USING`, which
-/// join their table with a source in the same way.
+/// A compiled `MERGE`, `UPDATE` or `DELETE`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Merge {
     /// How the statement was written.
     pub statement: MergeStatement,
     /// The table to change.
     pub table: ObjName,
-    /// The `WHEN` clauses, in order.
+    /// The `WHEN` clauses, in order. One written `ALL BY NAME` has no columns yet.
     pub clauses: Vec<MergeClause>,
-    /// The joined rows, and what happens to each (see the module).
+    /// The rows, and what happens to each (see the module). With `by_name`,
+    /// the rows of the statement's source instead.
     pub source: SqlQuery,
+    /// A `MERGE` with `ALL BY NAME`: it can be compiled when the columns of
+    /// both sides are known.
+    pub by_name: Option<Box<ByName>>,
+}
+
+/// A `MERGE` with `UPDATE ALL BY NAME` or `INSERT ALL BY NAME`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ByName {
+    parts: Parts,
+    clauses: Vec<Clause>,
+    sql: String,
+}
+
+impl ByName {
+    /// The statement with the columns written out: each column of the
+    /// target gets the source's column of the same name.
+    ///
+    /// # Errors
+    /// `002032` when the sides have another number of columns, `002033` when
+    /// the source lacks a column of the target.
+    pub fn with_columns(&self, target: &[String], source: &[String]) -> SfResult<Merge> {
+        let fail = |code: &str, state: &str, message: String| {
+            SfError::new(
+                code,
+                state,
+                format!("SQL compilation error: error line 1 at position 0\n{message}"),
+            )
+        };
+        if target.len() != source.len() {
+            return Err(fail(
+                "002032",
+                "21000",
+                format!(
+                    "Column count mismatch in MERGE statement with ALL BY NAME subclause, source table has ({}) columns but target table has ({}).",
+                    source.len(),
+                    target.len()
+                ),
+            ));
+        }
+        if let Some(missing) = target.iter().find(|c| !source.contains(c)) {
+            return Err(fail(
+                "002033",
+                "42601",
+                format!(
+                    "Missing column in MERGE statement with ALL BY NAME subclause, the column {missing} is in the target table but not the source."
+                ),
+            ));
+        }
+        let using = source_qualifier(self.parts.source()?)?;
+        let mut clauses = self.clauses.clone();
+        for clause in clauses.iter_mut().filter(|c| c.by_name) {
+            clause.by_name = false;
+            clause.values = target
+                .iter()
+                .map(|c| {
+                    Expr::CompoundIdentifier(vec![using.clone(), Ident::with_quote('"', c.clone())])
+                })
+                .collect();
+            let (names, all) = (target.to_vec(), vec![true; target.len()]);
+            clause.action = match clause.action {
+                MergeClause::Insert { .. } => MergeClause::Insert {
+                    columns: names,
+                    given: all,
+                },
+                _ => MergeClause::Update {
+                    columns: names,
+                    given: all,
+                },
+            };
+        }
+        match self.parts.clone().compile(clauses, &self.sql)? {
+            Compiled::Merge(merge) => Ok(*merge),
+            _ => Err(broken()),
+        }
+    }
 }
 
 fn broken() -> SfError {
-    SfError::internal("the MERGE source template has another shape")
+    SfError::internal("the source template of a statement has another shape")
 }
 
 /// The expressions of the statement that the template has a slot for.
@@ -163,8 +253,8 @@ pub(crate) fn number_placeholders(statement: &mut impl VisitMut) {
     });
 }
 
-/// The name the source's columns are qualified with.
-fn source_qualifier(source: &TableFactor, statement: &str) -> SfResult<Ident> {
+/// The name the columns of a `MERGE`'s source are qualified with.
+fn source_qualifier(source: &TableFactor) -> SfResult<Ident> {
     match source {
         TableFactor::Table {
             alias: Some(TableAlias { name, .. }),
@@ -181,36 +271,56 @@ fn source_qualifier(source: &TableFactor, statement: &str) -> SfResult<Ident> {
             _ => Err(SfError::not_supported(format!("name '{name}'"))),
         },
         TableFactor::Derived { alias: None, .. } => Ok(Ident::with_quote('"', USING)),
+        TableFactor::NestedJoin { .. } => Err(dml_errors::merged_join()),
         other => Err(SfError::not_supported(format!(
-            "{statement} with a source that is neither a table nor a subquery ('{other}')"
+            "MERGE with a source that is neither a table nor a subquery ('{other}')"
         ))),
     }
 }
 
-/// Whether a condition or a value has a window function of its own. One
-/// inside a subquery is computed over the subquery's rows, and doesn't count.
-pub(crate) fn has_window(tree: &impl Visit) -> bool {
+/// The names of the tables and subqueries that `from` joins.
+fn source_names(from: &[TableWithJoins], names: &mut Vec<Ident>) {
+    let mut add = |factor: &TableFactor| match factor {
+        TableFactor::NestedJoin {
+            table_with_joins, ..
+        } => source_names(std::slice::from_ref(table_with_joins), names),
+        TableFactor::Table { .. } | TableFactor::Derived { alias: Some(_), .. } => {
+            names.extend(source_qualifier(factor));
+        }
+        _ => {}
+    };
+    for table in from {
+        add(&table.relation);
+        for join in &table.joins {
+            add(&join.relation);
+        }
+    }
+}
+
+/// The first window function of a condition or a value. One inside a
+/// subquery is computed over the subquery's rows, and doesn't count.
+fn window(tree: &impl Visit) -> Option<Function> {
     struct Windows(usize);
     impl sqlparser::ast::Visitor for Windows {
-        type Break = ();
-        fn pre_visit_query(&mut self, _: &Query) -> ControlFlow<()> {
+        type Break = Function;
+        fn pre_visit_query(&mut self, _: &Query) -> ControlFlow<Function> {
             self.0 += 1;
             ControlFlow::Continue(())
         }
-        fn post_visit_query(&mut self, _: &Query) -> ControlFlow<()> {
+        fn post_visit_query(&mut self, _: &Query) -> ControlFlow<Function> {
             self.0 -= 1;
             ControlFlow::Continue(())
         }
-        fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+        fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<Function> {
             match expr {
                 Expr::Function(function) if self.0 == 0 && function.over.is_some() => {
-                    ControlFlow::Break(())
+                    ControlFlow::Break(function.clone())
                 }
                 _ => ControlFlow::Continue(()),
             }
         }
     }
-    tree.visit(&mut Windows(0)).is_break()
+    tree.visit(&mut Windows(0)).break_value()
 }
 
 /// Whether an expression has a subquery.
@@ -225,7 +335,44 @@ fn has_query(expr: &Expr) -> bool {
     expr.visit(&mut Queries).is_break()
 }
 
+/// Writes `db.schema.t.a` as `t.a`, for the tables whose name in the
+/// statement is their only one: in the source query they have an alias.
+struct Shorten(Vec<(ObjectName, Ident)>, usize);
+
+impl VisitorMut for Shorten {
+    type Break = ();
+
+    // A subquery can read the same table itself.
+    fn pre_visit_query(&mut self, _: &mut Query) -> ControlFlow<()> {
+        self.1 += 1;
+        ControlFlow::Continue(())
+    }
+    fn post_visit_query(&mut self, _: &mut Query) -> ControlFlow<()> {
+        self.1 -= 1;
+        ControlFlow::Continue(())
+    }
+    fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+        if self.1 == 0
+            && let Expr::CompoundIdentifier(parts) = expr
+            && parts.len() > 2
+            && let Some(column) = parts.last()
+            && let Some((_, alias)) = self.0.iter().find(|(name, _)| {
+                name.0.len() + 1 == parts.len()
+                    && name
+                        .0
+                        .iter()
+                        .zip(parts.iter())
+                        .all(|(n, p)| n.as_ident().is_some_and(|n| canon(n) == canon(p)))
+            })
+        {
+            *expr = Expr::CompoundIdentifier(vec![alias.clone(), column.clone()]);
+        }
+        ControlFlow::Continue(())
+    }
+}
+
 /// One clause as the template needs it.
+#[derive(Debug, Clone, PartialEq)]
 struct Clause {
     /// `WHEN MATCHED`, as opposed to `WHEN NOT MATCHED`.
     matched: bool,
@@ -235,10 +382,16 @@ struct Clause {
     action: MergeClause,
     /// Its value expressions, in order.
     values: Vec<Expr>,
+    /// `ALL BY NAME`: the columns and the values aren't known yet.
+    by_name: bool,
 }
 
 /// `UPDATE SET a = …[, …]` of a `WHEN MATCHED` clause.
-fn update(update: MergeUpdateExpr, target: &Ident) -> SfResult<(MergeClause, Vec<Expr>)> {
+fn update(
+    update: MergeUpdateExpr,
+    target: &Ident,
+    sql: &str,
+) -> SfResult<(MergeClause, Vec<Expr>)> {
     let MergeUpdateExpr {
         update_token: _,
         kind,
@@ -251,28 +404,43 @@ fn update(update: MergeUpdateExpr, target: &Ident) -> SfResult<(MergeClause, Vec
     if update_predicate.is_some() || delete_predicate.is_some() {
         return Err(SfError::not_supported("MERGE ... UPDATE ... WHERE"));
     }
-    set(assignments, target)
+    set(assignments, target, sql)
 }
 
 /// The columns `SET` assigns, and their new values.
-fn set(assignments: Vec<Assignment>, target: &Ident) -> SfResult<(MergeClause, Vec<Expr>)> {
+fn set(
+    assignments: Vec<Assignment>,
+    target: &Ident,
+    sql: &str,
+) -> SfResult<(MergeClause, Vec<Expr>)> {
     let mut columns = Vec::with_capacity(assignments.len());
+    let mut given = Vec::with_capacity(assignments.len());
     let mut values = Vec::with_capacity(assignments.len());
     for Assignment {
         target: column,
         value,
     } in assignments
     {
-        columns.push(dml::assigned(&column, target)?);
-        values.push(value);
+        columns.push(dml::assigned(&column, target, sql)?);
+        given.push(!is_default(&value));
+        if !is_default(&value) {
+            values.push(value);
+        }
     }
-    Ok((MergeClause::Update(columns), values))
+    Ok((MergeClause::Update { columns, given }, values))
 }
 
-/// Whether a value of an `INSERT` is the keyword `DEFAULT`.
+/// Whether a value is the keyword `DEFAULT`, also in brackets.
 fn is_default(expr: &Expr) -> bool {
-    matches!(expr, Expr::Identifier(Ident { value, quote_style: None, .. })
-        if value.eq_ignore_ascii_case("DEFAULT"))
+    match expr {
+        Expr::Nested(inner) => is_default(inner),
+        Expr::Identifier(Ident {
+            value,
+            quote_style: None,
+            ..
+        }) => value.eq_ignore_ascii_case("DEFAULT"),
+        _ => false,
+    }
 }
 
 /// `INSERT [(a, …)] VALUES (…)` of a `WHEN NOT MATCHED` clause.
@@ -309,8 +477,13 @@ fn insert(insert: MergeInsertExpr) -> SfResult<(MergeClause, Vec<Expr>)> {
     Ok((MergeClause::Insert { columns, given }, values))
 }
 
+/// Whether the parser read `ALL BY NAME` here ([`unparsed`]).
+fn is_by_name(expr: Option<&Expr>) -> bool {
+    matches!(expr, Some(Expr::Identifier(Ident { value, quote_style: Some('"'), .. })) if value == BY_NAME)
+}
+
 /// One `WHEN` clause.
-fn clause(parsed: ParsedClause, target: &Ident) -> SfResult<Clause> {
+fn clause(parsed: ParsedClause, target: &Ident, sql: &str) -> SfResult<Clause> {
     let ParsedClause {
         when_token: _,
         clause_kind,
@@ -327,7 +500,7 @@ fn clause(parsed: ParsedClause, target: &Ident) -> SfResult<Clause> {
         }
     };
     let (action, values) = match (matched, action) {
-        (true, MergeAction::Update(set)) => update(set, target)?,
+        (true, MergeAction::Update(set)) => update(set, target, sql)?,
         (true, MergeAction::Delete { .. }) => (MergeClause::Delete, Vec::new()),
         (false, MergeAction::Insert(values)) => insert(values)?,
         (_, action) => {
@@ -340,31 +513,74 @@ fn clause(parsed: ParsedClause, target: &Ident) -> SfResult<Clause> {
         matched,
         condition: predicate,
         action,
+        by_name: is_by_name(values.first()),
         values,
     })
 }
 
 /// The clauses of a statement. A clause without a condition takes every row
 /// of its kind, so no clause of that kind may follow it.
-fn clauses(parsed: Vec<ParsedClause>, target: &Ident) -> SfResult<Vec<Clause>> {
+fn clauses(parsed: Vec<ParsedClause>, target: &Ident, sql: &str) -> SfResult<Vec<Clause>> {
     if parsed.is_empty() {
-        return Err(SfError::not_supported("MERGE without a WHEN clause"));
+        let tokens = Tokens::of(sql);
+        return Err(tokens.unexpected(&[tokens.end()]));
     }
+    let when: Vec<_> = parsed.iter().map(|c| c.when_token.0.span.start).collect();
     let clauses = parsed
         .into_iter()
-        .map(|c| clause(c, target))
+        .map(|c| clause(c, target, sql))
         .collect::<SfResult<Vec<_>>>()?;
     for (n, clause) in clauses.iter().enumerate() {
-        if clause.condition.is_none()
-            && clauses[n + 1..].iter().any(|c| c.matched == clause.matched)
+        if clauses[..n]
+            .iter()
+            .any(|c| c.condition.is_none() && c.matched == clause.matched)
         {
-            return Err(SfError::not_supported(format!(
-                "MERGE with a WHEN {}MATCHED clause after one of that kind without a condition",
-                if clause.matched { "" } else { "NOT " }
-            )));
+            return Err(Tokens::of(sql).unreachable(when[n]));
         }
     }
     Ok(clauses)
+}
+
+/// The conditions that `condition` joins with `AND`, in order.
+fn conjuncts<'e>(condition: &'e Expr, found: &mut Vec<&'e Expr>) {
+    match condition {
+        Expr::Nested(inner) => conjuncts(inner, found),
+        Expr::BinaryOp {
+            left,
+            op: BinaryOperator::And,
+            right,
+        } => {
+            conjuncts(left, found);
+            conjuncts(right, found);
+        }
+        other => found.push(other),
+    }
+}
+
+/// The most conditions of a clause that are kept in order.
+const IN_ORDER: usize = 32;
+
+/// `condition` as template text. Snowflake reads a clause's conditions in
+/// order and stops at the first that doesn't hold, so that one can guard a
+/// conversion in the next. The engine does that for the conditions of a
+/// filter, not in a value, where a `CASE` does.
+fn in_order(condition: &Expr, slots: &mut Slots) -> String {
+    let mut parts = Vec::new();
+    conjuncts(condition, &mut parts);
+    if parts.len() == 1 || parts.len() > IN_ORDER {
+        return slots.slot(condition.clone());
+    }
+    let mut text = String::new();
+    let guards = parts.len() - 1;
+    for (n, part) in parts.into_iter().enumerate() {
+        let part = slots.slot(part.clone());
+        if n < guards {
+            let _ = write!(text, "CASE WHEN {part} THEN ");
+        } else {
+            text.push_str(&part);
+        }
+    }
+    text + &" END".repeat(guards)
 }
 
 /// The index of the first clause of one kind (`WHEN MATCHED`, or `WHEN NOT
@@ -377,8 +593,8 @@ fn first(clauses: &[Clause], matched: bool, slots: &mut Slots) -> String {
         }
         let condition = clause
             .condition
-            .clone()
-            .map_or_else(|| "TRUE".to_string(), |c| slots.slot(c));
+            .as_ref()
+            .map_or_else(|| "TRUE".to_string(), |c| in_order(c, slots));
         let _ = write!(arms, " WHEN {condition} THEN {n}");
     }
     if arms.is_empty() {
@@ -388,34 +604,139 @@ fn first(clauses: &[Clause], matched: bool, slots: &mut Slots) -> String {
     }
 }
 
-/// The query of the module's description, with the statement's parts in it.
-fn joined(
-    table: TableFactor,
-    source: TableFactor,
-    on: Expr,
-    clauses: &[Clause],
-    qualifiers: (&Ident, &Ident),
+/// The one query of a template.
+fn template(text: &str) -> SfResult<Query> {
+    match limits::parse(text)?.pop() {
+        Some(Statement::Query(query)) => Ok(*query),
+        _ => Err(broken()),
+    }
+}
+
+/// Puts tables of the statement in the places that the template has for them:
+/// each table `name` becomes what `factor` returns.
+struct Tables<'a, F: FnMut() -> Vec<TableWithJoins>> {
+    name: &'a str,
+    tables: F,
+}
+
+impl<F: FnMut() -> Vec<TableWithJoins>> VisitorMut for Tables<'_, F> {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
+        self.body(&mut query.body);
+        ControlFlow::Continue(())
+    }
+}
+
+impl<F: FnMut() -> Vec<TableWithJoins>> Tables<'_, F> {
+    fn body(&mut self, body: &mut SetExpr) {
+        match body {
+            SetExpr::Select(select) => {
+                let from = std::mem::take(&mut select.from);
+                for table in from {
+                    let ours = matches!(&table.relation, TableFactor::Table { name, .. }
+                        if matches!(name.0.as_slice(), [ObjectNamePart::Identifier(i)] if i.value == self.name));
+                    if ours {
+                        let mut tables = (self.tables)();
+                        // The template's joins are with its only table here.
+                        if let Some(last) = tables.last_mut() {
+                            last.joins.extend(table.joins);
+                        }
+                        select.from.extend(tables);
+                    } else {
+                        select.from.push(table);
+                    }
+                }
+            }
+            SetExpr::SetOperation { left, right, .. } => {
+                self.body(left);
+                self.body(right);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// What the template has in place of the statement's sources.
+const SOURCES: &str = "__SNOWMOCK_SOURCES";
+
+/// The source query of an `UPDATE` or a `DELETE` with these new values.
+fn changed(
+    target: &Ident,
+    sources: &[TableWithJoins],
+    condition: Option<Expr>,
+    values: Vec<Expr>,
 ) -> SfResult<Query> {
-    let (target, using) = qualifiers;
+    const NEW: &str = "\"__SNOWMOCK_NEW\"";
     let mut slots = Slots::default();
-    // The clause of a row that has a target row and a source row.
+    let mut outer = String::new();
+    let mut inner = String::new();
+    for (n, value) in values.into_iter().enumerate() {
+        let _ = write!(outer, ", {NEW}.\"__SNOWMOCK_SET_{n}\"");
+        let _ = write!(inner, ", {} AS \"__SNOWMOCK_SET_{n}\"", slots.slot(value));
+    }
+    let condition = condition.map_or_else(String::new, |c| format!(" WHERE {}", slots.slot(c)));
+    let from = if sources.is_empty() {
+        String::new()
+    } else {
+        format!(", {SOURCES}")
+    };
+    let mut query = template(&format!(
+        "SELECT \"__SNOWMOCK_ALL\".*, {NEW}.\"__SNOWMOCK_SOURCE\", \
+         CASE WHEN {NEW}.\"__SNOWMOCK_SOURCE\" THEN 0 END AS \"__SNOWMOCK_CLAUSE\"{outer} \
+         FROM \"{TARGET}\" AS \"__SNOWMOCK_ALL\" LEFT JOIN (\
+         SELECT {target}.\"{ROW_NUMBER}\" AS \"__SNOWMOCK_MATCH\", TRUE AS \"__SNOWMOCK_SOURCE\"{inner} \
+         FROM \"{TARGET}\" AS {target}{from}{condition}) AS {NEW} \
+         ON \"__SNOWMOCK_ALL\".\"{ROW_NUMBER}\" = {NEW}.\"__SNOWMOCK_MATCH\""
+    ))?;
+    let _ = VisitMut::visit(&mut query, &mut slots);
+    let _ = VisitMut::visit(
+        &mut query,
+        &mut Tables {
+            name: SOURCES,
+            tables: || sources.to_vec(),
+        },
+    );
+    Ok(query)
+}
+
+/// The source query of a `MERGE`.
+fn merged(
+    target: &Ident,
+    using: &Ident,
+    source: &TableFactor,
+    on: &Expr,
+    clauses: &[Clause],
+) -> SfResult<Query> {
+    let mut slots = Slots::default();
+    let inserts = clauses.iter().any(|c| !c.matched);
+    // The clause of a row that has a source row, and maybe a target row.
     let update = |slots: &mut Slots| {
         format!(
-            "CASE WHEN {target}.\"__SNOWMOCK_ROW\" IS NULL THEN NULL \
-             WHEN {using}.\"__SNOWMOCK_SOURCE\" THEN {} END",
+            "CASE WHEN {using}.\"__SNOWMOCK_SOURCE\" THEN {} END",
             first(clauses, true, slots)
         )
     };
-    let mut outer = format!(
-        "SELECT {target}.*, {using}.\"__SNOWMOCK_SOURCE\", \
-         CASE WHEN {target}.\"__SNOWMOCK_ROW\" IS NULL THEN {using}.\"__SNOWMOCK_INSERT\" \
-         ELSE {} END AS \"__SNOWMOCK_CLAUSE\"",
+    let insert = |slots: &mut Slots| {
+        format!(
+            "CASE WHEN {using}.\"__SNOWMOCK_MATCH\" IS NULL THEN {} END",
+            first(clauses, false, slots)
+        )
+    };
+    let mut outer = if inserts {
+        format!(
+            "CASE WHEN {target}.\"{ROW_NUMBER}\" IS NULL THEN {using}.\"__SNOWMOCK_INSERT\" ELSE {} END",
+            update(&mut slots)
+        )
+    } else {
         update(&mut slots)
-    );
-    let mut inner = format!(
-        "SELECT *, TRUE AS \"__SNOWMOCK_SOURCE\", {} AS \"__SNOWMOCK_INSERT\"",
-        first(clauses, false, &mut slots)
-    );
+    };
+    outer.push_str(" AS \"__SNOWMOCK_CLAUSE\"");
+    let mut inner = if inserts {
+        format!(", {} AS \"__SNOWMOCK_INSERT\"", insert(&mut slots))
+    } else {
+        String::new()
+    };
     let mut column = 0;
     for (n, clause) in clauses.iter().enumerate() {
         for value in &clause.values {
@@ -427,8 +748,7 @@ fn joined(
                     ", CASE WHEN {taken} = {n} THEN {value} END AS \"__SNOWMOCK_SET_{column}\""
                 );
             } else {
-                // An INSERT reads the source only, so its values are computed there.
-                let taken = first(clauses, false, &mut slots);
+                let taken = insert(&mut slots);
                 let value = slots.slot(value.clone());
                 let _ = write!(
                     inner,
@@ -439,65 +759,102 @@ fn joined(
             column += 1;
         }
     }
-    let text = format!(
-        "{outer} FROM (SELECT *, row_number() OVER () AS \"__SNOWMOCK_ROW\" FROM x) AS {target} \
-         FULL JOIN ({inner} FROM y) AS {using} ON {}",
-        slots.slot(on)
+    // The source rows, each with the target rows it matches.
+    let pairs = format!(
+        "SELECT {using}.*, TRUE AS \"__SNOWMOCK_SOURCE\", {target}.\"{ROW_NUMBER}\" AS \"__SNOWMOCK_MATCH\" \
+         FROM {SOURCES}"
     );
-    let Some(Statement::Query(mut query)) = limits::parse(&text)?.pop() else {
-        return Err(broken());
+    let target_table = format!("\"{TARGET}\" AS {target}");
+    let found = if !inserts {
+        format!("{pairs}, {target_table} WHERE {}", slots.slot(on.clone()))
+    } else if has_query(on) {
+        // The engine doesn't plan a subquery in an outer join's condition.
+        format!(
+            "{pairs}, {target_table} WHERE {} UNION ALL \
+             SELECT {using}.*, TRUE, NULL FROM {SOURCES} \
+             WHERE NOT EXISTS (SELECT 1 FROM {target_table} WHERE {})",
+            slots.slot(on.clone()),
+            slots.slot(on.clone())
+        )
+    } else {
+        format!(
+            "{pairs} LEFT JOIN {target_table} ON {}",
+            slots.slot(on.clone())
+        )
     };
-    let _ = VisitMut::visit(query.as_mut(), &mut slots);
-    let SetExpr::Select(select) = query.body.as_mut() else {
-        return Err(broken());
-    };
-    let [TableWithJoins { relation, joins }] = select.from.as_mut_slice() else {
-        return Err(broken());
-    };
-    let [join] = joins.as_mut_slice() else {
-        return Err(broken());
-    };
-    for (side, factor) in [(relation, table), (&mut join.relation, source)] {
-        let TableFactor::Derived { subquery, .. } = side else {
-            return Err(broken());
-        };
-        let SetExpr::Select(inner) = subquery.body.as_mut() else {
-            return Err(broken());
-        };
-        let [from] = inner.from.as_mut_slice() else {
-            return Err(broken());
-        };
-        from.relation = factor;
-    }
-    Ok(*query)
+    let join = if inserts { "FULL" } else { "LEFT" };
+    let mut query = template(&format!(
+        "SELECT {target}.*, {using}.\"__SNOWMOCK_SOURCE\", {outer} \
+         FROM {target_table} {join} JOIN (SELECT *{inner} FROM ({found}) AS {using}) AS {using} \
+         ON {target}.\"{ROW_NUMBER}\" = {using}.\"__SNOWMOCK_MATCH\""
+    ))?;
+    let _ = VisitMut::visit(&mut query, &mut slots);
+    let _ = VisitMut::visit(
+        &mut query,
+        &mut Tables {
+            name: SOURCES,
+            tables: || {
+                vec![TableWithJoins {
+                    relation: source.clone(),
+                    joins: Vec::new(),
+                }]
+            },
+        },
+    );
+    Ok(query)
 }
 
-/// The error for a statement that didn't parse, if it is a `MERGE` with
-/// `UPDATE ALL BY NAME` or `INSERT ALL BY NAME`: Snowflake has these, the
-/// parser doesn't.
-pub(crate) fn unparsed(sql: &str) -> Option<SfError> {
-    let mut words = sql
-        .split(|c: char| !c.is_alphanumeric() && c != '_')
-        .filter(|word| !word.is_empty())
-        .map(str::to_ascii_uppercase);
-    if words.next()? != "MERGE" {
-        return None;
-    }
-    let words: Vec<String> = words.collect();
-    words
-        .windows(4)
-        .any(|w| matches!(w[0].as_str(), "UPDATE" | "INSERT") && w[1..] == ["ALL", "BY", "NAME"])
-        .then(|| SfError::not_supported("MERGE ... ALL BY NAME"))
+/// What the parser is given in place of `ALL BY NAME`, which it doesn't know.
+fn read_by_name() -> (String, String) {
+    (
+        format!("UPDATE SET \"{BY_NAME}\" = \"{BY_NAME}\""),
+        format!("INSERT VALUES (\"{BY_NAME}\")"),
+    )
 }
 
-/// The parts of a statement that joins its table with a source.
+/// What a statement that didn't parse, with `error`, is if it is one that
+/// Snowflake reads, or refuses, in another way than the parser.
+pub(crate) fn unparsed(sql: &str, error: SfError) -> SfResult<Compiled> {
+    let tokens = Tokens::of(sql);
+    if tokens.is(0, "DELETE") && !tokens.is(1, "FROM") {
+        return Err(tokens.unexpected(&[1]));
+    }
+    if !tokens.is(0, "MERGE") || sql.contains(BY_NAME) {
+        return Err(error);
+    }
+    if let Some(wrong) = tokens.wrong_action() {
+        return Err(wrong);
+    }
+    let (update, insert) = read_by_name();
+    match tokens.without_by_name(sql, &update, &insert) {
+        Some(sql) => crate::compile(&sql),
+        None if tokens.merges_a_join() => Err(dml_errors::merged_join()),
+        None => Err(error),
+    }
+}
+
+/// The parts of a statement.
+#[derive(Debug, Clone, PartialEq)]
 struct Parts {
     statement: MergeStatement,
     /// The table to change.
     table: TableWithJoins,
-    source: TableFactor,
-    /// The condition that joins them.
-    on: Expr,
+    /// What it is joined with: one table or subquery for a `MERGE`, any
+    /// number for the others.
+    sources: Vec<TableWithJoins>,
+    /// The condition that joins them, or the `WHERE`.
+    on: Option<Expr>,
+}
+
+/// The name of a table that has no alias, and that its columns are
+/// qualified with.
+fn unaliased(factor: &TableFactor) -> Option<(ObjectName, Ident)> {
+    match factor {
+        TableFactor::Table {
+            name, alias: None, ..
+        } => Some((name.clone(), name.0.last()?.as_ident()?.clone())),
+        _ => None,
+    }
 }
 
 impl Parts {
@@ -506,55 +863,106 @@ impl Parts {
         dml::target(&self.table, self.statement.name()).map(|(_, qualifier)| qualifier)
     }
 
+    /// The source of a `MERGE`.
+    fn source(&self) -> SfResult<&TableFactor> {
+        match self.sources.as_slice() {
+            [TableWithJoins { relation, joins }] if joins.is_empty() => Ok(relation),
+            _ => Err(SfError::internal("a MERGE has one source")),
+        }
+    }
+
+    /// Fails for a window function where Snowflake has none.
+    fn check_windows(&self, clauses: &[Clause], target: &Ident) -> SfResult<()> {
+        let conditions = clauses.iter().filter_map(|c| c.condition.as_ref());
+        let in_condition = self.on.iter().chain(conditions).find_map(window);
+        let in_value = clauses.iter().flat_map(|c| &c.values).find_map(window);
+        match (self.statement, in_condition, in_value) {
+            (_, None, None) => Ok(()),
+            (MergeStatement::Update, ..) => Err(dml_errors::window_in_update()),
+            (_, Some(function), _) => {
+                let only = self.sources.is_empty().then_some(target);
+                Err(dml_errors::window_in_condition(&function, only))
+            }
+            // Snowflake computes it over all joined rows.
+            _ => Err(SfError::not_supported(
+                "a window function in a value of a MERGE",
+            )),
+        }
+    }
+
     /// The compiled statement, with `clauses`.
-    fn compile(self, clauses: Vec<Clause>, sql: &str) -> SfResult<Compiled> {
-        let statement = self.statement.name();
+    fn compile(mut self, mut clauses: Vec<Clause>, sql: &str) -> SfResult<Compiled> {
+        let kind = self.statement;
+        let statement = kind.name();
         let (name, target) = dml::target(&self.table, statement)?;
-        let using = source_qualifier(&self.source, statement)?;
-        // Both are written into the template's text.
-        if let Some(odd) = [&target, &using]
-            .into_iter()
+        let mut names = vec![target.clone()];
+        source_names(&self.sources, &mut names);
+        // They are written into the template's text.
+        if let Some(odd) = names
+            .iter()
             .find(|q| !matches!(q.quote_style, None | Some('"')))
         {
             return Err(SfError::not_supported(format!(
                 "{statement} with the alias {odd}"
             )));
         }
-        let windows = clauses
-            .iter()
-            .flat_map(|c| c.condition.iter().chain(&c.values))
-            .any(has_window);
-        if windows || has_window(&self.on) {
-            // It would be computed over all joined rows, not those of its clause.
-            return Err(SfError::not_supported(format!(
-                "a window function in {}",
-                self.statement.described()
-            )));
+        dml_errors::distinct_aliases(&names)?;
+        self.check_windows(&clauses, &target)?;
+        // The target's only alias is the one the template gives it.
+        let mut shorten = Shorten(unaliased(&self.table.relation).into_iter().collect(), 0);
+        if self.statement == MergeStatement::Merge {
+            shorten.0.extend(unaliased(self.source()?));
         }
-        if has_query(&self.on) {
-            // The engine doesn't plan a subquery in an outer join's condition.
-            return Err(SfError::not_supported(format!(
-                "a subquery in the condition that joins the tables of {}",
-                self.statement.described()
-            )));
+        let expressions = self.on.iter_mut().chain(
+            clauses
+                .iter_mut()
+                .flat_map(|c| c.condition.iter_mut().chain(&mut c.values)),
+        );
+        for expr in expressions {
+            let _ = VisitMut::visit(expr, &mut shorten);
         }
-        if canon(&using) == canon(&target) {
-            return Err(SfError::not_supported(format!(
-                "{statement} whose target and source are both named '{target}'"
-            )));
-        }
-        let query = joined(
-            self.table.relation,
-            self.source,
-            self.on,
-            &clauses,
-            (&target, &using),
-        )?;
+        let mut by_name = None;
+        let query = if self.statement != MergeStatement::Merge {
+            let values = clauses.iter().flat_map(|c| c.values.clone()).collect();
+            changed(&target, &self.sources, self.on, values)?
+        } else if clauses.iter().any(|c| c.by_name) {
+            let mut query = template(&format!("SELECT * FROM {SOURCES}"))?;
+            let _ = VisitMut::visit(
+                &mut query,
+                &mut Tables {
+                    name: SOURCES,
+                    tables: || self.sources.clone(),
+                },
+            );
+            by_name = Some(Box::new(ByName {
+                parts: self,
+                clauses: clauses.clone(),
+                sql: sql.to_string(),
+            }));
+            query
+        } else {
+            let using = source_qualifier(self.source()?)?;
+            let mut source = self.source()?.clone();
+            if let TableFactor::Table { alias, .. } | TableFactor::Derived { alias, .. } =
+                &mut source
+                && alias.is_none()
+            {
+                *alias = Some(TableAlias {
+                    explicit: true,
+                    name: using.clone(),
+                    columns: Vec::new(),
+                    at: None,
+                });
+            }
+            let on = self.on.ok_or_else(broken)?;
+            merged(&target, &using, &source, &on, &clauses)?
+        };
         Ok(Compiled::Merge(Box::new(Merge {
-            statement: self.statement,
+            statement: kind,
             table: name,
             clauses: clauses.into_iter().map(|c| c.action).collect(),
             source: SqlQuery::new(query, sql),
+            by_name,
         })))
     }
 }
@@ -575,90 +983,77 @@ pub(crate) fn merge(mut statement: Statement, sql: &str) -> SfResult<Compiled> {
     else {
         return Err(SfError::internal("not a MERGE"));
     };
-    if !into || output.is_some() || !optimizer_hints.is_empty() {
+    if !into {
+        return Err(Tokens::of(sql).unexpected(&[1]));
+    }
+    if output.is_some() || !optimizer_hints.is_empty() {
         return Err(SfError::not_supported(
             "MERGE with anything but INTO, USING, ON and WHEN clauses",
         ));
     }
+    source_qualifier(&source)?;
     let parts = Parts {
         statement: MergeStatement::Merge,
         table: TableWithJoins {
             relation: table,
             joins: Vec::new(),
         },
-        source,
-        on: *on,
+        sources: vec![TableWithJoins {
+            relation: source,
+            joins: Vec::new(),
+        }],
+        on: Some(*on),
     };
-    let clauses = clauses(parsed, &parts.target()?)?;
+    let clauses = clauses(parsed, &parts.target()?, sql)?;
     parts.compile(clauses, sql)
 }
 
-/// The one table or subquery after `FROM` or `USING`.
-fn one_source(mut sources: Vec<TableWithJoins>, clause: &str) -> SfResult<TableFactor> {
-    match (sources.pop(), sources.is_empty()) {
-        (Some(TableWithJoins { relation, joins }), true) if joins.is_empty() => Ok(relation),
-        _ => Err(SfError::not_supported(format!(
-            "{clause} with several tables or a join"
-        ))),
-    }
-}
-
-/// `UPDATE t SET … FROM s [WHERE …]`: a `MERGE` that updates every target
-/// row the condition joins with a source row. The caller has numbered the
-/// placeholders ([`number_placeholders`]).
-pub(crate) fn update_from(
+/// `UPDATE t SET … [FROM s, …] [WHERE …]`.
+pub(crate) fn update_table(
     table: TableWithJoins,
     assignments: Vec<Assignment>,
-    from: UpdateTableFromKind,
-    selection: Option<Expr>,
+    sources: Vec<TableWithJoins>,
+    on: Option<Expr>,
     sql: &str,
 ) -> SfResult<Compiled> {
-    let UpdateTableFromKind::AfterSet(from) = from else {
-        return Err(SfError::not_supported("UPDATE ... FROM before SET"));
-    };
     let parts = Parts {
         statement: MergeStatement::Update,
         table,
-        source: one_source(from, "UPDATE ... FROM")?,
-        on: selection.unwrap_or_else(always),
+        sources,
+        on,
     };
-    let (action, values) = set(assignments, &parts.target()?)?;
+    let (action, values) = set(assignments, &parts.target()?, sql)?;
     let clause = Clause {
         matched: true,
         condition: None,
         action,
         values,
+        by_name: false,
     };
     parts.compile(vec![clause], sql)
 }
 
-/// `DELETE FROM t USING s [WHERE …]`: a `MERGE` that deletes every target
-/// row the condition joins with a source row. The caller has numbered the
-/// placeholders ([`number_placeholders`]).
-pub(crate) fn delete_using(
+/// `DELETE FROM t [USING s, …] [WHERE …]`.
+pub(crate) fn delete_from(
     table: TableWithJoins,
-    using: Vec<TableWithJoins>,
-    selection: Option<Expr>,
+    sources: Vec<TableWithJoins>,
+    on: Option<Expr>,
     sql: &str,
 ) -> SfResult<Compiled> {
     let parts = Parts {
         statement: MergeStatement::Delete,
         table,
-        source: one_source(using, "DELETE ... USING")?,
-        on: selection.unwrap_or_else(always),
+        sources,
+        on,
     };
     let clause = Clause {
         matched: true,
         condition: None,
         action: MergeClause::Delete,
         values: Vec::new(),
+        by_name: false,
     };
     parts.compile(vec![clause], sql)
-}
-
-/// The condition of a statement without `WHERE`.
-fn always() -> Expr {
-    Expr::value(AstValue::Boolean(true))
 }
 
 #[cfg(test)]
@@ -691,7 +1086,10 @@ mod tests {
             merge.clauses,
             [
                 MergeClause::Delete,
-                MergeClause::Update(vec!["V".into(), "n".into()]),
+                MergeClause::Update {
+                    columns: vec!["V".into(), "n".into()],
+                    given: vec![true, true]
+                },
                 MergeClause::Insert {
                     columns: vec!["ID".into(), "V".into()],
                     given: vec![true, false]
@@ -700,16 +1098,16 @@ mod tests {
         );
         assert_eq!(
             merge.source.tables(),
-            [
-                ObjName(vec!["RAW".into(), "T".into()]),
-                ObjName(vec!["SRC".into()])
-            ]
+            [ObjName(vec![TARGET.into()]), ObjName(vec!["SRC".into()])]
         );
         let update = concat!(
-            r#"snowmock_case(CASE WHEN "T"."__SNOWMOCK_ROW" IS NULL THEN NULL "#,
-            r#"WHEN "S"."__SNOWMOCK_SOURCE" THEN snowmock_case(CASE WHEN ("S"."GONE") THEN 0 WHEN true THEN 1 END) END)"#
+            r#"snowmock_case(CASE WHEN "S"."__SNOWMOCK_SOURCE" THEN "#,
+            r#"snowmock_case(CASE WHEN ("S"."GONE") THEN 0 WHEN true THEN 1 END) END)"#
         );
-        let insert = r#"snowmock_case(CASE WHEN ("S"."ID" > 0) THEN 2 END)"#;
+        let insert = concat!(
+            r#"snowmock_case(CASE WHEN "S"."__SNOWMOCK_MATCH" IS NULL THEN "#,
+            r#"snowmock_case(CASE WHEN ("S"."ID" > 0) THEN 2 END) END)"#
+        );
         assert_eq!(
             merge.source.render(&|name| name.clone()),
             format!(
@@ -719,10 +1117,12 @@ mod tests {
                     r#"snowmock_case(CASE WHEN {update} = 1 THEN ("S"."V") END) AS "__SNOWMOCK_SET_0", "#,
                     r#"snowmock_case(CASE WHEN {update} = 1 THEN ("T"."n" + 1) END) AS "__SNOWMOCK_SET_1", "#,
                     r#""S"."__SNOWMOCK_SET_2" AS "__SNOWMOCK_SET_2" "#,
-                    r#"FROM (SELECT *, row_number() OVER () AS "__SNOWMOCK_ROW" FROM "RAW"."T") AS "T" "#,
-                    r#"FULL JOIN (SELECT *, true AS "__SNOWMOCK_SOURCE", {insert} AS "__SNOWMOCK_INSERT", "#,
-                    r#"snowmock_case(CASE WHEN {insert} = 2 THEN ("S"."ID") END) AS "__SNOWMOCK_SET_2" FROM "SRC" "S") AS "S" "#,
-                    r#"ON ("T"."ID" = "S"."ID")"#
+                    r#"FROM "__SNOWMOCK_TARGET" AS "T" "#,
+                    r#"FULL JOIN (SELECT *, {insert} AS "__SNOWMOCK_INSERT", "#,
+                    r#"snowmock_case(CASE WHEN {insert} = 2 THEN ("S"."ID") END) AS "__SNOWMOCK_SET_2" "#,
+                    r#"FROM (SELECT "S".*, true AS "__SNOWMOCK_SOURCE", "T"."__SNOWMOCK_ROW" AS "__SNOWMOCK_MATCH" "#,
+                    r#"FROM "SRC" "S" LEFT JOIN "__SNOWMOCK_TARGET" AS "T" ON ("T"."ID" = "S"."ID")) AS "S") AS "S" "#,
+                    r#"ON "T"."__SNOWMOCK_ROW" = "S"."__SNOWMOCK_MATCH""#
                 ),
                 update = update,
                 insert = insert
@@ -732,12 +1132,16 @@ mod tests {
 
     #[test]
     fn aliases_name_the_two_sides() {
+        // Without a WHEN NOT MATCHED clause only the matches are needed.
         let sql = rendered(
             "merge into t x using (select 1 id) on x.id = id when matched then update set x.id = 2",
         );
-        assert!(sql.contains(r#"FROM "T" "X") AS "X" FULL JOIN"#), "{sql}");
         assert!(
-            sql.ends_with(r#") AS "__SNOWMOCK_USING" ON ("X"."ID" = "ID")"#),
+            sql.ends_with(concat!(
+                r#"FROM (SELECT 1 AS "ID") AS "__SNOWMOCK_USING", "__SNOWMOCK_TARGET" AS "X" "#,
+                r#"WHERE ("X"."ID" = "ID")) AS "__SNOWMOCK_USING") AS "__SNOWMOCK_USING" "#,
+                r#"ON "X"."__SNOWMOCK_ROW" = "__SNOWMOCK_USING"."__SNOWMOCK_MATCH""#
+            )),
             "{sql}"
         );
         assert_eq!(
@@ -746,6 +1150,76 @@ mod tests {
                 .code,
             "000904"
         );
+    }
+
+    #[test]
+    fn a_subquery_in_on_is_a_filter() {
+        let sql = rendered(
+            "merge into t using s on t.a = s.a and t.a in (select a from u) \
+             when not matched then insert values (s.a)",
+        );
+        let on = r#"("T"."A" = "S"."A" AND "T"."A" IN (SELECT "A" AS "A" FROM "U"))"#;
+        assert!(
+            sql.contains(&format!(
+                concat!(
+                    r#"WHERE {on} UNION ALL SELECT "S".*, true AS "TRUE", NULL AS "NULL" FROM "S" AS "S" "#,
+                    r#"WHERE NOT EXISTS (SELECT 1 AS "1" FROM "__SNOWMOCK_TARGET" AS "T" WHERE {on})"#
+                ),
+                on = on
+            )),
+            "{sql}"
+        );
+    }
+
+    #[test]
+    fn the_conditions_of_a_clause_guard_those_after_them() {
+        let sql = rendered(
+            "merge into t using s on t.a = s.a \
+             when matched and s.k = 'n' and (s.v::int = 1 or s.v::int = 2) then delete",
+        );
+        assert!(
+            sql.contains(r#"WHEN snowmock_case(CASE WHEN ("S"."K" = 'n') THEN ("#),
+            "{sql}"
+        );
+    }
+
+    #[test]
+    fn by_name_pairs_the_columns_when_they_are_known() {
+        let by_name = |sql: &str| merge(sql).by_name.unwrap();
+        let names =
+            |names: &[&str]| -> Vec<String> { names.iter().map(ToString::to_string).collect() };
+        // A comment before the statement, as dbt sends it.
+        let both = by_name(
+            "/* {\"app\": \"dbt\"} */\nMerge into t using s on t.a = s.a\n\
+             when matched then update all by  name when not matched then\n insert ALL by name",
+        );
+        let merge = both
+            .with_columns(&names(&["A", "b"]), &names(&["b", "A"]))
+            .unwrap();
+        let (columns, given) = (names(&["A", "b"]), vec![true, true]);
+        assert_eq!(
+            merge.clauses,
+            [
+                MergeClause::Update {
+                    columns: columns.clone(),
+                    given: given.clone()
+                },
+                MergeClause::Insert { columns, given }
+            ]
+        );
+        assert!(merge.by_name.is_none());
+        let sql = merge.source.render(&|name| name.clone());
+        assert!(
+            sql.contains(r#"THEN ("S"."b") END) AS "__SNOWMOCK_SET_1""#),
+            "{sql}"
+        );
+        let code = |source: &[&str]| {
+            both.with_columns(&names(&["A", "b"]), &names(source))
+                .unwrap_err()
+                .code
+        };
+        assert_eq!(code(&["A"]), "002032");
+        assert_eq!(code(&["A", "B"]), "002033");
     }
 
     #[test]
@@ -786,64 +1260,75 @@ mod tests {
     fn forms_that_snowmock_cannot_run_as_snowflake_are_refused() {
         for (sql, what) in [
             (
-                "merge t using s on t.a = s.a when matched then delete",
-                "INTO",
-            ),
-            (
-                "merge into t using s on t.a = s.a when matched then delete when matched then delete",
-                "after one of that kind without a condition",
-            ),
-            (
-                "merge into t using s on t.a = s.a when not matched then insert values (1) \
-                 when not matched and s.a = 1 then insert values (2)",
-                "after one of that kind without a condition",
+                "merge into t using s on t.a = s.a when not matched then do nothing",
+                "DO NOTHING",
             ),
             (
                 "merge into t using s on t.a = s.a when matched then update set a = rank() over (order by s.a)",
                 "window function",
             ),
             (
-                "merge into t using s on t.a = s.a when not matched and row_number() over (order by s.a) = 1 \
-                 then insert (a) values (s.a)",
-                "window function",
-            ),
-            (
-                "merge into t using s on t.a = s.a when not matched then do nothing",
-                "DO NOTHING",
-            ),
-            (
-                "merge into t using t on t.a = t.a when matched then delete",
-                "both named",
-            ),
-            (
-                "merge into t using s on t.a = s.a when matched then update set (a, b) = (1, 2)",
-                "SET (a, b)",
-            ),
-            (
                 "merge into t using s on t.a = s.a when not matched by source then delete",
                 "BY SOURCE",
             ),
             (
-                "merge into t join u on t.a = u.a using s on t.a = s.a when matched then delete",
-                "",
-            ),
-            (
-                "merge into t using s on t.a = s.a when matched then update all by name",
-                "ALL BY NAME",
-            ),
-            (
-                "Merge into t using s on t.a = s.a when not matched then\n insert all by name",
-                "ALL BY NAME",
+                "merge into t using table(f(1)) s on t.a = s.a when matched then delete",
+                "neither a table nor a subquery",
             ),
         ] {
-            match compile(sql) {
-                Err(e) if e.code == "SNOWMOCK-0001" => {
-                    assert!(e.message.contains(what), "{sql}: {}", e.message);
-                }
-                // What the parser refuses is a syntax error.
-                Err(e) => assert_eq!(e.code, "001003", "{sql}: {}", e.message),
-                Ok(other) => panic!("{sql}: {other:?}"),
-            }
+            let error = compile(sql).unwrap_err();
+            assert_eq!(error.code, "SNOWMOCK-0001", "{sql}: {}", error.message);
+            assert!(error.message.contains(what), "{sql}: {}", error.message);
+        }
+    }
+
+    #[test]
+    fn statements_that_snowflake_refuses_have_its_errors() {
+        // Their messages are in `crates/service/tests/recorded/`.
+        for (sql, code) in [
+            (
+                "merge t using s on t.a = s.a when matched then delete",
+                "001003",
+            ),
+            ("merge into t using s on t.a = s.a", "001003"),
+            (
+                "merge into t using s on t.a = s.a when matched then update set (a, b) = (1, 2)",
+                "001003",
+            ),
+            (
+                "merge into t using s on t.a = s.a when matched then delete when matched then delete",
+                "002045",
+            ),
+            (
+                "merge into t using s on t.a = s.a when not matched then insert values (1) \
+                 when not matched and s.a = 1 then insert values (2)",
+                "002045",
+            ),
+            (
+                "merge into t using s on t.a = s.a when matched and case when s.a = 1 then true end \
+                 then insert values (1)",
+                "002047",
+            ),
+            (
+                "merge into t using s on t.a = s.a when not matched then delete",
+                "002048",
+            ),
+            (
+                "merge into t using s on t.a = s.a when not matched and row_number() over (order by s.a) = 1 \
+                 then insert (a) values (s.a)",
+                "002063",
+            ),
+            (
+                "merge into t using t on t.a = t.a when matched then delete",
+                "002027",
+            ),
+            (
+                "merge into t using (s join u on s.a = u.a) on t.a = s.a when matched then delete",
+                "000989",
+            ),
+        ] {
+            let error = compile(sql).unwrap_err();
+            assert_eq!(error.code, code, "{sql}: {}", error.message);
         }
     }
 }
