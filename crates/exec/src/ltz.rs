@@ -51,6 +51,7 @@ use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_planner::{DefaultPhysicalPlanner, PhysicalPlanner};
 use snowmock_core::{SfError, SfResult};
 
+use crate::as_text;
 use crate::date_trunc::{civil_from_days, instant, local};
 use crate::lazy;
 use crate::outer_refs;
@@ -130,6 +131,9 @@ pub(crate) fn convert(array: &ArrayRef, to: &DataType, tz: Tz, safe: bool) -> Re
         if *to == DataType::Boolean && matches!(from, DataType::Decimal128(..)) {
             let float = cast_with_options(array, &DataType::Float64, &options)?;
             return Ok(cast_with_options(&float, to, &options)?);
+        }
+        if is_text(to) {
+            return Ok(cast_with_options(&as_text::to_text(array)?, to, &options)?);
         }
         return Ok(cast_with_options(array, to, &options)?);
     }
@@ -269,14 +273,6 @@ pub(crate) fn offset_at(nanos: i128, name: &str) -> SfResult<i128> {
 
 /// A `TIMESTAMP_LTZ` as text, in the default output format.
 pub(crate) fn format_ltz(wall: i128, offset: i128) -> String {
-    let (year, month, day) = civil_from_days(i64::try_from(wall.div_euclid(DAY)).unwrap_or(0));
-    let millis = wall.rem_euclid(DAY) / 1_000_000;
-    let (hour, minute, second, milli) = (
-        millis / 3_600_000,
-        millis / 60_000 % 60,
-        millis / 1_000 % 60,
-        millis % 1_000,
-    );
     let minutes = offset.abs() / (60 * SECOND);
     let offset = match offset.signum() {
         0 => "Z".to_string(),
@@ -287,7 +283,7 @@ pub(crate) fn format_ltz(wall: i128, offset: i128) -> String {
             minutes % 60
         ),
     };
-    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}.{milli:03} {offset}")
+    format!("{} {offset}", as_text::timestamp(wall))
 }
 
 /// The instant `ns` as text a column of type `to` reads.

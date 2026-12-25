@@ -1016,7 +1016,7 @@ mod tests {
 
         for (i, (value, format, name)) in [
             ("1.50::number(5,2)", "TYPE = CSV", "1.50"),
-            ("0.1::float", "TYPE = CSV", "0.10000000000000001"),
+            ("0.1::float", "TYPE = CSV", "0.1"),
             ("'2020-01-02'::date", "TYPE = CSV", "2020-01-02"),
             ("true", "TYPE = CSV", "true"),
             ("null::varchar", "TYPE = CSV NULL_IF = ()", "__NULL__"),

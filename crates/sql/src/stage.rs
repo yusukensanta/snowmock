@@ -18,11 +18,12 @@
 //! COPY INTO <table> [ ( <column>, ... ) ]
 //!   FROM { <location> | ( SELECT <item>, ... FROM <location> [ <alias> ] ) }
 //!   [ <KEY> = <value> ... ]
-//! <item> ::= [ <alias>. ] $<n> [ :<element> ] [ ::<type> ] [ [ AS ] <name> ]
+//! <item> ::= an expression over [ <alias>. ] $<n> [ :<element> ] [ [ AS ] <name> ]
 //! ```
 
 mod unload;
 
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 use snowmock_core::{Ident, SfError, SfResult};
@@ -74,6 +75,8 @@ pub struct CopyItem {
     /// The item without its name, as a query's expression over a table that
     /// holds the records: `$<n>` is its column `"$<n>"`.
     pub expr: String,
+    /// The `<n>` of the fields that it reads.
+    pub reads: BTreeSet<usize>,
     /// The same when it is only a field, or an element of one.
     pub field: Option<CopyField>,
 }
@@ -868,6 +871,9 @@ fn copy_field(s: &mut Scanner<'_>) -> Option<CopyField> {
     }
 }
 
+/// The highest `n` of a field `$<n>` (recorded 2026-12-25).
+const MAX_FIELD: usize = 4096;
+
 /// One item of a transformation, at the cursor, and the comma or `FROM`
 /// after it. The second value is whether another item follows.
 fn copy_item(s: &mut Scanner<'_>) -> SfResult<(CopyItem, bool)> {
@@ -876,6 +882,10 @@ fn copy_item(s: &mut Scanner<'_>) -> SfResult<(CopyItem, bool)> {
     let field = copy_field(s);
     (s.pos, s.binds) = at;
     let (mut text, mut depth) = (String::new(), 0_usize);
+    let mut reads = BTreeSet::new();
+    // Whether a FROM here is a name in a path (`$1:from`) or belongs to
+    // `IS DISTINCT FROM`.
+    let mut inside = false;
     loop {
         let before = s.pos;
         s.skip();
@@ -889,18 +899,44 @@ fn copy_item(s: &mut Scanner<'_>) -> SfResult<(CopyItem, bool)> {
             s.bump();
             let n = s.take_while(|c| c.is_ascii_digit());
             let _ = write!(text, "\"${n}\"");
+            match n.parse() {
+                Ok(n) if (1..=MAX_FIELD).contains(&n) => reads.insert(n),
+                _ => {
+                    return Err(SfError::new(
+                        "001431",
+                        "42601",
+                        format!("SQL compilation error:\ncolumn '${n}' does not exist"),
+                    ));
+                }
+            };
+            inside = false;
         } else {
-            let more = match s.next()? {
+            let token = s.next()?;
+            let from_inside = std::mem::replace(
+                &mut inside,
+                match &token {
+                    Some(Tok::Period) => true,
+                    Some(Tok::Other(':')) => !text.ends_with(':'),
+                    Some(Tok::Word {
+                        text,
+                        quoted: false,
+                    }) => text.eq_ignore_ascii_case("DISTINCT"),
+                    _ => false,
+                },
+            );
+            let more = match token {
                 Some(Tok::Comma) if depth == 0 => Some(true),
                 Some(Tok::Word {
                     text,
                     quoted: false,
-                }) if depth == 0 && text.eq_ignore_ascii_case("FROM") => Some(false),
-                Some(Tok::LParen) => {
+                }) if depth == 0 && !from_inside && text.eq_ignore_ascii_case("FROM") => {
+                    Some(false)
+                }
+                Some(Tok::LParen | Tok::Other('[' | '{')) => {
                     depth += 1;
                     None
                 }
-                Some(Tok::RParen) if depth > 0 => {
+                Some(Tok::RParen | Tok::Other(']' | '}')) if depth > 0 => {
                     depth -= 1;
                     None
                 }
@@ -911,7 +947,7 @@ fn copy_item(s: &mut Scanner<'_>) -> SfResult<(CopyItem, bool)> {
             };
             if let Some(more) = more {
                 let expr = limits::unnamed_item(&text)?;
-                return Ok((CopyItem { expr, field }, more));
+                return Ok((CopyItem { expr, reads, field }, more));
             }
             text.push_str(&s.text[start..s.pos]);
         }
@@ -929,6 +965,15 @@ fn copy_select(s: &mut Scanner<'_>) -> SfResult<CopySelect> {
     }
     if s.eat_word("DISTINCT") {
         return Err(SfError::not_supported("COPY with SELECT DISTINCT"));
+    }
+    s.eat_word("ALL");
+    if s.eat_word("TOP") {
+        return Err(SfError::new(
+            "002355",
+            "0A000",
+            "SQL compilation error:\nLIMIT and TOP are not supported for COPY with transform \
+             during loading.",
+        ));
     }
     let mut items = Vec::new();
     loop {
@@ -1332,6 +1377,7 @@ mod tests {
     fn copy_with_a_transformation_and_binds() {
         let item = |expr: &str, field: usize, element: Option<&str>, cast: Option<&str>| CopyItem {
             expr: expr.into(),
+            reads: BTreeSet::from([field]),
             field: Some(CopyField {
                 field,
                 element: element.map(str::to_string),

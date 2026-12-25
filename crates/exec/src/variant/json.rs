@@ -17,6 +17,8 @@
 //! has the shortest form that does (`1.912e2`). Either way the exponent says
 //! that the number is a double.
 
+use std::collections::BTreeMap;
+
 use std::fmt::Write as _;
 
 use snowmock_core::{SfError, Value};
@@ -417,17 +419,16 @@ impl Parser<'_> {
         const OPEN: &str = "incomplete object value";
         self.enter(depth)?;
         self.pos += 1;
-        let mut pairs: Vec<(String, Json)> = Vec::new();
+        let mut pairs: BTreeMap<String, Json> = BTreeMap::new();
         loop {
             self.skip_space();
             // Also after a comma.
             if self.peek() == Some(b'}') {
                 self.pos += 1;
-                return Ok(Json::Object(pairs));
+                return Ok(Json::Object(pairs.into_iter().collect()));
             }
             let key = self.name()?;
-            let at = pairs.binary_search_by(|(k, _)| k.as_str().cmp(&key));
-            if at.is_ok() && self.duplicates == Duplicates::Reject {
+            if pairs.contains_key(&key) && self.duplicates == Duplicates::Reject {
                 let reason = format!("duplicate object attribute \"{key}\"");
                 return Err(self.bad(reason, self.pos));
             }
@@ -445,17 +446,14 @@ impl Parser<'_> {
                 Json::Undefined => Json::Null,
                 value => value,
             };
-            match at {
-                Ok(at) => pairs[at].1 = value,
-                Err(at) => pairs.insert(at, (key, value)),
-            }
+            pairs.insert(key, value);
             self.skip_space();
             match self.peek() {
                 None => return Err(self.here(OPEN)),
                 Some(b',') => self.pos += 1,
                 Some(b'}') => {
                     self.pos += 1;
-                    return Ok(Json::Object(pairs));
+                    return Ok(Json::Object(pairs.into_iter().collect()));
                 }
                 Some(b'{' | b'[') => return Err(self.here("missing comma")),
                 Some(_) => return Err(self.unexpected("missing comma")),
@@ -811,14 +809,8 @@ impl Json {
     /// one of the same key.
     #[must_use]
     pub fn object(pairs: impl IntoIterator<Item = (String, Self)>) -> Self {
-        let mut sorted: Vec<(String, Self)> = Vec::new();
-        for (key, value) in pairs {
-            match sorted.binary_search_by(|(k, _)| k.as_str().cmp(&key)) {
-                Ok(at) => sorted[at].1 = value,
-                Err(at) => sorted.insert(at, (key, value)),
-            }
-        }
-        Self::Object(sorted)
+        let sorted: BTreeMap<String, Self> = pairs.into_iter().collect();
+        Self::Object(sorted.into_iter().collect())
     }
 }
 

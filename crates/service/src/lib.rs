@@ -7,6 +7,9 @@
 //! Like Snowflake's cloud services layer, the service runs metadata-only work
 //! itself; queries that need data will be handed to a warehouse from M2 on.
 
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod as_text_tests;
 mod catalog_exec;
 mod data_exec;
 mod gate;
@@ -7307,7 +7310,9 @@ mod tests {
             let text = format!("{date} {} {offset}", &time[..12]);
             let got = strings(&svc, &token, &sql);
             assert_eq!(got[0][0].as_deref(), Some(date), "{zone}");
-            assert_eq!(got[0][1].as_deref(), Some(time), "{zone}");
+            assert_eq!(got[0][1].as_deref(), Some(&time[..8]), "{zone}");
+            let kept = format!("select 'all' where {ltz}::time = '{time}'::time");
+            assert_eq!(strings(&svc, &token, &kept), text_row(&["all"]), "{zone}");
             assert_eq!(got[0][3].as_deref(), Some(text.as_str()), "{zone}");
             assert_eq!(got[0][4].as_deref(), Some(text.as_str()), "{zone}");
             assert_eq!(got[0][5].as_deref(), Some(date), "{zone}");
@@ -7572,14 +7577,14 @@ mod tests {
                 .map(|s| (!s.is_empty()).then(|| (*s).to_string()))
                 .collect::<Vec<_>>()
         };
-        let ntz = "2024-05-18T08:30:00.123456";
+        let ntz = "2024-05-18 08:30:00.123";
         let cast = |k| {
             row([
                 k,
                 "2024-05-17 16:30:00.123 -0700",
                 ntz,
                 "2024-05-18",
-                "08:30:00.123456",
+                "08:30:00",
                 "2024-05-18 08:30:00.123 +0900",
                 "2024-05-17",
             ])

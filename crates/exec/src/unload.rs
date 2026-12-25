@@ -22,6 +22,7 @@ use flate2::write::GzEncoder;
 use snowmock_core::{SfError, SfResult, SfType, Value, civil};
 use snowmock_storage::unload::write_parquet_files;
 
+use crate::as_text;
 use crate::load::decimal_text;
 use crate::ltz;
 use crate::variant::json::{self, Duplicates, Json};
@@ -109,30 +110,6 @@ fn count(n: usize) -> u64 {
     u64::try_from(n).unwrap_or(u64::MAX)
 }
 
-/// A float as C's `%.17g` writes it: 17 significant digits without trailing
-/// zeros, and an exponent below 1e-4 and from 1e17.
-fn float_text(v: f64) -> String {
-    if v.is_nan() {
-        return "NaN".to_string();
-    }
-    if v.is_infinite() {
-        return if v < 0.0 { "-inf" } else { "inf" }.to_string();
-    }
-    let scientific = format!("{v:.16e}");
-    let (mantissa, exponent) = scientific.split_once('e').unwrap_or((&scientific, "0"));
-    let exponent: i32 = exponent.parse().unwrap_or(0);
-    let short = |text: &str| match text.split_once('.') {
-        Some(_) => text.trim_end_matches('0').trim_end_matches('.').to_string(),
-        None => text.to_string(),
-    };
-    if (-4..17).contains(&exponent) {
-        let decimals = usize::try_from(16 - exponent).unwrap_or(0);
-        return short(&format!("{v:.decimals$}"));
-    }
-    let sign = if exponent < 0 { '-' } else { '+' };
-    format!("{}e{sign}{:02}", short(mantissa), exponent.unsigned_abs())
-}
-
 /// The semi-structured value that `text`, as a driver receives it, stands for.
 fn semi_structured(text: &str) -> SfResult<Json> {
     json::parse(text, Duplicates::KeepLast)
@@ -154,8 +131,6 @@ fn zoned_text(nanos: i128, offset: i128) -> String {
 /// # Errors
 /// For a timestamp that the session's time zone has no wall clock for.
 pub fn text(value: &Value, ty: SfType, time_zone: &str) -> SfResult<Option<String>> {
-    // `HH:MM:SS` and `.fff` of text with nine fraction digits.
-    let cut = |text: String, drop: usize| text[..text.len() - drop].to_string();
     Ok(Some(match value {
         Value::Null => return Ok(None),
         Value::Text(t) if is_semi_structured(ty) => semi_structured(t)?.compact(),
@@ -163,11 +138,11 @@ pub fn text(value: &Value, ty: SfType, time_zone: &str) -> SfResult<Option<Strin
         Value::Number { unscaled, scale } => {
             decimal_text(*unscaled, i8::try_from(*scale).unwrap_or(0))
         }
-        Value::Float(v) => float_text(*v),
+        Value::Float(v) => as_text::float(*v),
         Value::Boolean(b) => b.to_string(),
         Value::Date(days) => civil::date_text(*days),
-        Value::Time(nanos) => cut(civil::time_text(*nanos), 10),
-        Value::TimestampNtz(nanos) => cut(civil::timestamp_text(*nanos), 6),
+        Value::Time(nanos) => as_text::time(i128::from(*nanos)),
+        Value::TimestampNtz(nanos) => as_text::timestamp(*nanos),
         Value::TimestampLtz(nanos) => zoned_text(*nanos, ltz::offset_at(*nanos, time_zone)?),
         Value::TimestampTz {
             nanos,
@@ -563,33 +538,6 @@ mod tests {
     }
 
     #[test]
-    fn floats_have_seventeen_digits() {
-        // Recorded 2026-12-25.
-        for (v, expected) in [
-            (0.1, "0.10000000000000001"),
-            (1.0, "1"),
-            (1.5, "1.5"),
-            (0.0, "0"),
-            (-0.0, "-0"),
-            (123_456.789, "123456.789"),
-            (-1.25, "-1.25"),
-            (1e15, "1000000000000000"),
-            (1e16, "10000000000000000"),
-            (1e17, "1e+17"),
-            (1e30, "1e+30"),
-            (1e100, "1e+100"),
-            (0.0001, "0.0001"),
-            (1e-5, "1.0000000000000001e-05"),
-            (0.333_333, "0.33333299999999999"),
-            (123_456_789_012.0, "123456789012"),
-            (f64::NAN, "NaN"),
-            (f64::INFINITY, "inf"),
-        ] {
-            assert_eq!(float_text(v), expected);
-        }
-    }
-
-    #[test]
     fn values_have_the_default_output_formats() {
         // Recorded 2026-12-25.
         let instant = 1_577_934_245_123_456_000;
@@ -630,6 +578,9 @@ mod tests {
                 SfType::Binary { length: 1 },
                 "AB",
             ),
+            // As a task writes it. A session of the SQL API has 17 digits.
+            (Value::Float(0.1), SfType::Float, "0.1"),
+            (Value::Float(1e15), SfType::Float, "1e+15"),
             (Value::Date(18_263), SfType::Date, "2020-01-02"),
             (Value::Boolean(true), SfType::Boolean, "true"),
             (
