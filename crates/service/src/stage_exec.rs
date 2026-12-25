@@ -2465,7 +2465,11 @@ mod tests {
         let out = f.run_bound(sql, &["@\"S\"/in"]).unwrap();
         let written = f.upload("PUT 'file:///tmp/file0.txt' @s/in parallel=4");
         assert_eq!(out.transfer, Some(Transfer::Upload(written)));
-        assert_eq!(f.run_bound(sql, &["s"]).unwrap_err().code, "001003");
+        // Without the `@` it is read as the URL of an external location, as
+        // a string in the statement is.
+        let no_stage = f.run_bound(sql, &["s"]).unwrap_err();
+        assert_eq!(no_stage, f.error("PUT 'file:///tmp/file0.txt' 's'"));
+        assert_eq!(no_stage.code, "SNOWMOCK-0001");
         assert_eq!(f.run_bound(sql, &["@nope"]).unwrap_err().code, "002003");
         assert_eq!(f.run_bound(sql, &[]).unwrap_err().code, "002049");
     }

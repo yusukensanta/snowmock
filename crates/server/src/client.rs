@@ -14,6 +14,7 @@
 //! nothing has to be remembered from the login.
 
 use std::convert::Infallible;
+use std::future::{Future, ready};
 
 use axum::extract::FromRequestParts;
 use axum::http::header::USER_AGENT;
@@ -60,9 +61,12 @@ impl Client {
 impl<S: Sync> FromRequestParts<S> for Client {
     type Rejection = Infallible;
 
-    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Infallible> {
+    fn from_request_parts(
+        parts: &mut Parts,
+        _: &S,
+    ) -> impl Future<Output = Result<Self, Infallible>> + Send {
         let user_agent = parts.headers.get(USER_AGENT).and_then(|v| v.to_str().ok());
-        Ok(Self::from_user_agent(user_agent.unwrap_or_default()))
+        ready(Ok(Self::from_user_agent(user_agent.unwrap_or_default())))
     }
 }
 
