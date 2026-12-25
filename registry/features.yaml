@@ -1894,7 +1894,7 @@
 - { id: 'sql.create_view', kind: command, name: 'CREATE VIEW', docs: 'https://docs.snowflake.com/en/sql-reference/sql/create-view', level: L2, crate: snowmock-catalog, internals_note: docs/internals/views-and-ctas.md }
 - { id: 'sql.create_warehouse', kind: command, name: 'CREATE WAREHOUSE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/create-warehouse', level: L2, crate: snowmock-catalog, internals_note: docs/internals/warehouses-roles-users.md }
 - { id: 'sql.create_zerocopy_connector', kind: command, name: 'CREATE ZEROCOPY CONNECTOR', docs: 'https://docs.snowflake.com/en/sql-reference/sql/create-zerocopy-connector', level: L1, crate: snowmock-catalog }
-- { id: 'sql.delete', kind: command, name: 'DELETE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/delete', level: L0, crate: null }
+- { id: 'sql.delete', kind: command, name: 'DELETE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/delete', level: L2, crate: snowmock-service, internals_note: docs/internals/micro-partitions.md }
 - { id: 'sql.desc', kind: command, name: 'DESCRIBE <object>', docs: 'https://docs.snowflake.com/en/sql-reference/sql/desc', level: L0, crate: null }
 - { id: 'sql.desc_agent', kind: command, name: 'DESCRIBE AGENT', docs: 'https://docs.snowflake.com/en/sql-reference/sql/desc-agent', level: L1, crate: snowmock-catalog }
 - { id: 'sql.desc_aggregation_policy', kind: command, name: 'DESCRIBE AGGREGATION POLICY', docs: 'https://docs.snowflake.com/en/sql-reference/sql/desc-aggregation-policy', level: L1, crate: snowmock-catalog }
@@ -2330,7 +2330,7 @@
 - { id: 'sql.show_workspaces', kind: command, name: 'SHOW WORKSPACES', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-workspaces', level: L0, crate: null }
 - { id: 'sql.show_zerocopy_connectors', kind: command, name: 'SHOW ZEROCOPY CONNECTORS', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-zerocopy-connectors', level: L1, crate: snowmock-catalog }
 - { id: 'sql.truncate_materialized_view', kind: command, name: 'TRUNCATE MATERIALIZED VIEW', docs: 'https://docs.snowflake.com/en/sql-reference/sql/truncate-materialized-view', level: L0, crate: null }
-- { id: 'sql.truncate_table', kind: command, name: 'TRUNCATE TABLE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/truncate-table', level: L0, crate: null }
+- { id: 'sql.truncate_table', kind: command, name: 'TRUNCATE TABLE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/truncate-table', level: L2, crate: snowmock-service, internals_note: docs/internals/micro-partitions.md }
 - { id: 'sql.undrop', kind: command, name: 'UNDROP <object>', docs: 'https://docs.snowflake.com/en/sql-reference/sql/undrop', level: L0, crate: null }
 - { id: 'sql.undrop_account', kind: command, name: 'UNDROP ACCOUNT', docs: 'https://docs.snowflake.com/en/sql-reference/sql/undrop-account', level: L1, crate: snowmock-catalog }
 - { id: 'sql.undrop_agent', kind: command, name: 'UNDROP AGENT', docs: 'https://docs.snowflake.com/en/sql-reference/sql/undrop-agent', level: L1, crate: snowmock-catalog }
@@ -2348,6 +2348,6 @@
 - { id: 'sql.undrop_type', kind: command, name: 'UNDROP TYPE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/undrop-type', level: L1, crate: snowmock-catalog }
 - { id: 'sql.undrop_variable', kind: command, name: 'UNDROP VARIABLE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/undrop-variable', level: L1, crate: snowmock-catalog }
 - { id: 'sql.unset', kind: command, name: 'UNSET', docs: 'https://docs.snowflake.com/en/sql-reference/sql/unset', level: L2, crate: snowmock-service, internals_note: docs/internals/sessions.md }
-- { id: 'sql.update', kind: command, name: 'UPDATE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/update', level: L0, crate: null }
+- { id: 'sql.update', kind: command, name: 'UPDATE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/update', level: L2, crate: snowmock-service, internals_note: docs/internals/micro-partitions.md }
 - { id: 'sql.use', kind: command, name: 'USE <object>', docs: 'https://docs.snowflake.com/en/sql-reference/sql/use', level: L0, crate: null }
 - { id: 'sql.use_secondary_roles', kind: command, name: 'USE SECONDARY ROLES', docs: 'https://docs.snowflake.com/en/sql-reference/sql/use-secondary-roles', level: L0, crate: null }

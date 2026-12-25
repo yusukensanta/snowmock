@@ -163,6 +163,12 @@ pub enum StatementKind {
     Select,
     /// `INSERT`.
     Insert,
+    /// `UPDATE`.
+    Update,
+    /// `DELETE`.
+    Delete,
+    /// `TRUNCATE TABLE`.
+    Truncate,
     /// `CREATE DATABASE`.
     CreateDatabase,
     /// `CREATE TABLE`.
@@ -207,6 +213,9 @@ impl StatementKind {
         match compiled {
             Compiled::ConstSelect(_) | Compiled::Query(_) => Self::Select,
             Compiled::Insert { .. } => Self::Insert,
+            Compiled::Update { .. } => Self::Update,
+            Compiled::Delete { .. } => Self::Delete,
+            Compiled::Truncate { .. } => Self::Truncate,
             Compiled::CreateDatabase { .. } => Self::CreateDatabase,
             Compiled::CreateTable { .. }
             | Compiled::CreateTableAs { .. }
@@ -1772,6 +1781,8 @@ mod tests {
                 out.kind,
                 StatementKind::Select
                     | StatementKind::Insert
+                    | StatementKind::Update
+                    | StatementKind::Delete
                     | StatementKind::Show
                     | StatementKind::Describe
             ),
@@ -7592,6 +7603,251 @@ mod tests {
             .unwrap_err()
             .error;
         assert_eq!((e.code.as_str(), e.sqlstate.as_str()), ("100035", "22007"));
+    }
+
+    /// A result's rows as text, one string per row: `1|x|NULL`.
+    fn cells(out: &QueryOutcome) -> Vec<String> {
+        out.rows
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .map(|v| match v {
+                        Value::Null => "NULL".to_string(),
+                        Value::Text(t) => t.clone(),
+                        Value::Boolean(b) => b.to_string(),
+                        Value::Number { unscaled, scale: 0 } => unscaled.to_string(),
+                        other => format!("{other:?}"),
+                    })
+                    .collect::<Vec<_>>()
+                    .join("|")
+            })
+            .collect()
+    }
+
+    /// A database with `t (id int not null, n int, note varchar(5), added
+    /// string default 'yes')` and four rows, written as two versions.
+    fn dml_table(svc: &Service) -> String {
+        let token = login(svc).session_token;
+        status(svc, &token, "create database d");
+        status(
+            svc,
+            &token,
+            "create table t (id int not null, n int, note varchar(5), added string default 'yes')",
+        );
+        run(
+            svc,
+            &token,
+            "insert into t (id, n, note) values (1, 10, 'a'), (2, null, 'b')",
+        );
+        run(
+            svc,
+            &token,
+            "insert into t (id, n, note) values (3, 30, null), (4, 0, 'd')",
+        );
+        token
+    }
+
+    fn dml_rows(svc: &Service, token: &str) -> Vec<String> {
+        cells(&run(
+            svc,
+            token,
+            "select id, n, note, added from t order by id",
+        ))
+    }
+
+    #[test]
+    fn delete_writes_a_version_without_the_matched_rows() {
+        let svc = service();
+        let token = dml_table(&svc);
+        // A condition that is NULL (row 2) keeps the row.
+        let out = run(&svc, &token, "delete from t where n >= 10");
+        assert_eq!(out.kind, StatementKind::Delete);
+        assert_eq!(
+            out.columns
+                .iter()
+                .map(|c| (c.name.as_str(), c.ty, c.nullable))
+                .collect::<Vec<_>>(),
+            [("number of rows deleted", SfType::INTEGER, false)]
+        );
+        assert_eq!(cells(&out), ["2"]);
+        assert_eq!(dml_rows(&svc, &token), ["2|NULL|b|yes", "4|0|d|yes"]);
+        // Nothing matches: nothing is written.
+        let out = run(&svc, &token, "delete from d.public.t x where x.id > 100");
+        assert_eq!(cells(&out), ["0"]);
+        assert_eq!(dml_rows(&svc, &token).len(), 2);
+        // A subquery over the table itself, and a bind.
+        let out = svc
+            .execute_with_binds(
+                &token,
+                "delete from t where id = (select max(id) from t) or note = ?",
+                &BTreeMap::from([(1, Bind::new("TEXT", Some("nope")))]),
+            )
+            .unwrap();
+        assert_eq!(cells(&out), ["1"]);
+        assert_eq!(dml_rows(&svc, &token), ["2|NULL|b|yes"]);
+        // No WHERE deletes every row; the table takes rows again.
+        assert_eq!(cells(&run(&svc, &token, "delete from t")), ["1"]);
+        assert_eq!(dml_rows(&svc, &token), Vec::<String>::new());
+        assert_eq!(cells(&run(&svc, &token, "delete from t")), ["0"]);
+        run(&svc, &token, "insert into t (id) values (9)");
+        assert_eq!(dml_rows(&svc, &token), ["9|NULL|NULL|yes"]);
+    }
+
+    #[test]
+    fn update_writes_a_version_with_the_new_values() {
+        let svc = service();
+        let token = dml_table(&svc);
+        // Every expression reads the row as it was; a NULL condition (row 2)
+        // leaves the row alone.
+        let out = run(
+            &svc,
+            &token,
+            "update t set n = id * 100, note = upper(note) || n where n > 5",
+        );
+        assert_eq!(out.kind, StatementKind::Update);
+        assert_eq!(
+            out.columns
+                .iter()
+                .map(|c| (c.name.as_str(), c.ty, c.nullable))
+                .collect::<Vec<_>>(),
+            [
+                ("number of rows updated", SfType::INTEGER, false),
+                (
+                    "number of multi-joined rows updated",
+                    SfType::INTEGER,
+                    false
+                )
+            ]
+        );
+        assert_eq!(cells(&out), ["2|0"]);
+        assert_eq!(
+            dml_rows(&svc, &token),
+            [
+                "1|100|A10|yes",
+                "2|NULL|b|yes",
+                "3|300|NULL|yes",
+                "4|0|d|yes"
+            ]
+        );
+        // A value is cast to its column's type, as INSERT casts it; a new value is
+        // computed only for the rows that match.
+        let out = run(
+            &svc,
+            &token,
+            "update t x set x.n = '7', added = 100 / n where n <> 0",
+        );
+        assert_eq!(cells(&out), ["2|0"]);
+        assert_eq!(
+            cells(&run(&svc, &token, "select id, n, added from t order by id")),
+            ["1|7|1.000000", "2|NULL|yes", "3|7|0.333333", "4|0|yes"]
+        );
+        // No WHERE updates every row, NULL is a value, and binds keep their order.
+        let out = svc
+            .execute_with_binds(
+                &token,
+                "update t set note = ?, n = null where id < ?",
+                &BTreeMap::from([
+                    (1, Bind::new("TEXT", Some("z"))),
+                    (2, Bind::new("FIXED", Some("3"))),
+                ]),
+            )
+            .unwrap();
+        assert_eq!(cells(&out), ["2|0"]);
+        assert_eq!(
+            cells(&run(&svc, &token, "update t set added = 'no'")),
+            ["4|0"]
+        );
+        assert_eq!(
+            dml_rows(&svc, &token),
+            ["1|NULL|z|no", "2|NULL|z|no", "3|7|NULL|no", "4|0|d|no"]
+        );
+        assert_eq!(
+            cells(&run(&svc, &token, "update t set n = 1 where id > 9")),
+            ["0|0"]
+        );
+    }
+
+    #[test]
+    fn dml_errors_follow_insert_and_select() {
+        let svc = service();
+        let token = dml_table(&svc);
+        for (sql, code) in [
+            // The table and the columns, as SELECT and INSERT report them.
+            ("delete from nope", "002003"),
+            ("update nope set a = 1", "002003"),
+            ("truncate table nope", "002003"),
+            ("delete from t where nope = 1", "000904"),
+            ("update t set nope = 1", "000904"),
+            ("update t set n = nope", "000904"),
+            ("update t set n = 1 where nope = 1", "000904"),
+            // New values are checked like inserted ones.
+            ("update t set id = null where id = 1", "100072"),
+            ("update t set note = 'toolong'", "100074"),
+            ("update t set n = 'abc'", "100038"),
+            // Out of scope, by name.
+            ("update t set n = 1, n = 2", "SNOWMOCK-0001"),
+            ("delete from t using t u where t.id = u.id", "SNOWMOCK-0001"),
+            (
+                "update t set n = u.n from t u where t.id = u.id",
+                "SNOWMOCK-0001",
+            ),
+        ] {
+            assert_eq!(failure(&svc, &token, sql).0, code, "{sql}");
+        }
+        // A failed statement changes nothing.
+        assert_eq!(
+            dml_rows(&svc, &token),
+            ["1|10|a|yes", "2|NULL|b|yes", "3|30|NULL|yes", "4|0|d|yes"]
+        );
+        // A row that does not match is not checked.
+        run(&svc, &token, "update t set note = 'toolong' where id > 9");
+        // Describing checks the names and writes nothing.
+        let none = BTreeMap::new();
+        let described = svc.describe(&token, "delete from t", &none).unwrap();
+        assert_eq!(described.kind, StatementKind::Delete);
+        assert_eq!(described.columns[0].name, "number of rows deleted");
+        assert_eq!(described.rows, Vec::<Vec<Value>>::new());
+        let described = svc.describe(&token, "update t set n = 1", &none).unwrap();
+        assert_eq!(described.columns.len(), 2);
+        let error = svc.describe(&token, "update t set nope = 1", &none);
+        assert_eq!(error.unwrap_err().error.code, "000904");
+        assert_eq!(dml_rows(&svc, &token).len(), 4);
+    }
+
+    #[test]
+    fn truncate_empties_a_table() {
+        let svc = service();
+        let token = dml_table(&svc);
+        let out = run(&svc, &token, "truncate table t");
+        assert_eq!(out.kind, StatementKind::Truncate);
+        assert_eq!(cells(&out), ["Statement executed successfully."]);
+        assert_eq!(dml_rows(&svc, &token), Vec::<String>::new());
+        // The table and its columns stay, and it takes rows again.
+        run(&svc, &token, "insert into t (id) values (5)");
+        assert_eq!(dml_rows(&svc, &token), ["5|NULL|NULL|yes"]);
+        assert_eq!(
+            status(&svc, &token, "truncate d.public.t"),
+            "Statement executed successfully."
+        );
+        assert_eq!(
+            status(&svc, &token, "truncate table if exists nope"),
+            "Statement executed successfully."
+        );
+        assert_eq!(dml_rows(&svc, &token), Vec::<String>::new());
+    }
+
+    #[test]
+    fn changed_rows_keep_columns_added_and_dropped_later() {
+        let svc = service();
+        let token = dml_table(&svc);
+        status(&svc, &token, "alter table t add column extra int default 5");
+        status(&svc, &token, "alter table t drop column note");
+        run(&svc, &token, "update t set n = 1 where id = 1");
+        run(&svc, &token, "delete from t where id = 4");
+        assert_eq!(
+            cells(&run(&svc, &token, "select * from t order by id")),
+            ["1|1|yes|5", "2|NULL|yes|5", "3|30|yes|5"]
+        );
     }
 
     #[test]

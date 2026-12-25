@@ -67,7 +67,7 @@ fn column(c: &ShowColumn) -> Column {
     }
 }
 
-const SUCCESS: &str = "Statement executed successfully.";
+pub(crate) const SUCCESS: &str = "Statement executed successfully.";
 
 /// Snowflake's error when an unqualified name needs a current database.
 fn no_current_database(action: &str) -> SfError {
@@ -191,6 +191,10 @@ impl CatalogExec<'_> {
             }
             Compiled::Query(query) => self.describe_query(&query)?,
             Compiled::Insert { table, columns, .. } => self.describe_insert(&table, &columns)?,
+            Compiled::Delete { table, .. } => self.describe_change(&table, None)?,
+            Compiled::Update { table, columns, .. } => {
+                self.describe_change(&table, Some(&columns))?
+            }
             read @ (Compiled::ShowDatabases(_)
             | Compiled::ShowSchemas { .. }
             | Compiled::ShowTables { .. }
@@ -273,6 +277,13 @@ impl CatalogExec<'_> {
                 columns,
                 source,
             } => self.run_insert(&table, &columns, source),
+            Compiled::Delete { table, source } => self.run_change(&table, None, &source),
+            Compiled::Update {
+                table,
+                columns,
+                source,
+            } => self.run_change(&table, Some(&columns), &source),
+            Compiled::Truncate { table, if_exists } => self.run_truncate(&table, if_exists),
             generic @ (Compiled::CreateObject { .. }
             | Compiled::AlterObject { .. }
             | Compiled::DropObject { .. }

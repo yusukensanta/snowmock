@@ -41,6 +41,9 @@ References: [CREATE DATABASE](https://docs.snowflake.com/en/sql-reference/sql/cr
    |---|---|---|
    | `SELECT` | `0x1000` | recorded |
    | `INSERT` | `0x3100` | recorded |
+   | `UPDATE` | `0x3200` | recorded |
+   | `DELETE` | `0x3300` | recorded |
+   | `TRUNCATE TABLE` | `0x6210` | recorded |
    | `USE` (any target) | `0x4300` | recorded for DATABASE, SCHEMA, ROLE and WAREHOUSE |
    | `SHOW` (any) | `0x4400` | recorded for eight object types |
    | `DESCRIBE` (any) | `0x4500` | recorded for TABLE, WAREHOUSE, DATABASE, SCHEMA and VIEW |
@@ -56,7 +59,7 @@ References: [CREATE DATABASE](https://docs.snowflake.com/en/sql-reference/sql/cr
    | `DROP` (any type) | `0x6300` | recorded for TABLE, DATABASE, SCHEMA and VIEW |
    | `UNDROP` (any type) | `0x6800` | recorded for TABLE and SCHEMA |
 
-   Recordings: Python connector 5.4.0 against Snowflake, tables in #36 and #116. Where every recorded variant of a statement shares one id (USE, SHOW, DESCRIBE, DROP, UNDROP), the other variants get it too. CREATE and ALTER ids vary with the object type or the action, so variants snowmock does not tell apart get the value recorded for most types (`0x6100`, `0x6200`); some unrecorded ones (a materialized view, a database role) may differ on Snowflake. `BEGIN` (`0x5400`), `UPDATE`/`DELETE`/`MERGE` (`0x3200`/`0x3300`/`0x3400`), `TRUNCATE TABLE` (`0x6210`), `ALTER TABLE ... RENAME COLUMN` (`0x6402`), `GRANT`/`REVOKE` (`0x6600`/`0x6700`) and `SET`/`UNSET` of a variable (`0x6901`/`0x6902`) were recorded too, and their constants are in `snowmock-protocol`, but snowmock does not support those statements yet.
+   Recordings: Python connector 5.4.0 against Snowflake, tables in #36 and #116. Where every recorded variant of a statement shares one id (USE, SHOW, DESCRIBE, DROP, UNDROP), the other variants get it too. CREATE and ALTER ids vary with the object type or the action, so variants snowmock does not tell apart get the value recorded for most types (`0x6100`, `0x6200`); some unrecorded ones (a materialized view, a database role) may differ on Snowflake. `UPDATE` (`0x3200`), `DELETE` (`0x3300`) and `TRUNCATE TABLE` (`0x6210`) report their recorded ids ([micro-partitions](micro-partitions.md#update-delete-and-truncate)). `BEGIN` (`0x5400`), `MERGE` (`0x3400`), `ALTER TABLE ... RENAME COLUMN` (`0x6402`), `GRANT`/`REVOKE` (`0x6600`/`0x6700`) and `SET`/`UNSET` of a variable (`0x6901`/`0x6902`) were recorded too, and their constants are in `snowmock-protocol`, but snowmock does not support those statements yet.
 
 ## Differences
 

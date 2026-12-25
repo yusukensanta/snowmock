@@ -10,6 +10,7 @@
 //! - `CREATE` / `DROP` for databases, schemas and tables; `ALTER TABLE` add/drop
 //!   column and rename; `CREATE TABLE ... AS SELECT` and `... LIKE`
 //! - queries over tables and views, and `INSERT` (`query.rs`, `views.rs`)
+//! - `DELETE`, `UPDATE` and `TRUNCATE TABLE` over one table (`dml.rs`)
 //! - `USE`, `SHOW DATABASES | SCHEMAS | TABLES`, `DESCRIBE TABLE`
 //! - `CREATE` / `ALTER` / `DROP` / `UNDROP` / `DESCRIBE` / `SHOW` for every
 //!   generic object type (`generic.rs`, types from `snowmock_catalog::object_types`)
@@ -19,6 +20,7 @@
 mod ambiguous;
 mod ctes;
 mod ddl;
+mod dml;
 mod generic;
 mod ignored;
 mod limits;
@@ -391,6 +393,31 @@ pub enum Compiled {
         /// The rows to insert.
         source: SqlQuery,
     },
+    /// `DELETE FROM t [WHERE ...]`
+    Delete {
+        /// The table to delete from.
+        table: ObjName,
+        /// The table's rows, and which of them the statement matches (see
+        /// `dml.rs`).
+        source: SqlQuery,
+    },
+    /// `UPDATE t SET c = expr [, ...] [WHERE ...]`
+    Update {
+        /// The table to update.
+        table: ObjName,
+        /// The assigned columns, canonical, in the order of the `SET` list.
+        columns: Vec<String>,
+        /// The table's rows, which of them the statement matches and their
+        /// new values, one column per assignment (see `dml.rs`).
+        source: SqlQuery,
+    },
+    /// `TRUNCATE [TABLE] [IF EXISTS] t`
+    Truncate {
+        /// The table to empty.
+        table: ObjName,
+        /// Skip silently if missing.
+        if_exists: bool,
+    },
     /// `SHOW PARAMETERS ...`
     ShowParameters {
         /// Where to look.
@@ -489,6 +516,9 @@ pub fn compile(sql: &str) -> SfResult<Compiled> {
             };
         }
         Statement::Insert(insert) => return insert_statement(insert, sql),
+        Statement::Delete(delete) => return dml::delete(delete, sql),
+        Statement::Update(update) => return dml::update(update, sql),
+        Statement::Truncate(truncate) => return dml::truncate(&truncate),
         // Drivers send COMMIT when a connection's context manager exits.
         Statement::Commit { .. } => return Ok(Compiled::EndTransaction { commit: true }),
         Statement::Rollback {

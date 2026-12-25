@@ -7,7 +7,7 @@
 snowmock is a local emulator of [Snowflake](https://www.snowflake.com), written in Rust. It speaks the Snowflake driver protocol, so the official drivers connect to it without changes. You need no account and spend no credits.
 
 > [!WARNING]
-> **snowmock is an early release (0.x) and covers a small part of Snowflake.** Tables, views, `INSERT` and many `SELECT` queries work. `UPDATE`, `DELETE`, `MERGE`, transactions and semi-structured data don't work yet. Check [what works](#what-works) before you build on it.
+> **snowmock is an early release (0.x) and covers a small part of Snowflake.** Tables, views, `INSERT`, `UPDATE`, `DELETE` and many `SELECT` queries work. `MERGE`, transactions and semi-structured data don't work yet. Check [what works](#what-works) before you build on it.
 
 snowmock is an independent project. It is not affiliated with or endorsed by Snowflake Inc.
 
@@ -117,7 +117,8 @@ Warehouses, account roles and users are tested with apply, plan and destroy. Oth
 | Warehouses, roles and users | Stored, but nothing runs on a warehouse, permissions are not checked, and `GRANT` fails |
 | Views, `CREATE TABLE … AS SELECT`, `CREATE TABLE … LIKE` | Works, with gaps: a view's query is checked when it is read |
 | Streams, tasks, stages, functions, procedures and policies | `CREATE` succeeds, but they have no effect and can't be queried or run |
-| `UPDATE`, `DELETE`, `MERGE`, `TRUNCATE` | Not yet |
+| `UPDATE`, `DELETE` and `TRUNCATE TABLE` over one table | Works, with gaps: no `UPDATE … FROM`, no `DELETE … USING` |
+| `MERGE` | Not yet |
 | Transactions, Time Travel, cloning | Not yet |
 | `VARIANT`, `OBJECT`, `ARRAY`, `FLATTEN` | Not yet |
 | `COPY INTO`, `PUT`, `INFORMATION_SCHEMA` | Not yet |

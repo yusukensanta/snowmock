@@ -348,7 +348,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`CREATE WAREHOUSE`](https://docs.snowflake.com/en/sql-reference/sql/create-warehouse) | Emulated |
 | [`CREATE ZEROCOPY CONNECTOR`](https://docs.snowflake.com/en/sql-reference/sql/create-zerocopy-connector) | Stored only |
 | [`CREATE \| ALTER TABLE ... CONSTRAINT`](https://docs.snowflake.com/en/sql-reference/sql/create-table-constraint) | Not supported |
-| [`DELETE`](https://docs.snowflake.com/en/sql-reference/sql/delete) | Not supported |
+| [`DELETE`](https://docs.snowflake.com/en/sql-reference/sql/delete) | Emulated |
 | [`DESC TABLE`](https://docs.snowflake.com/en/sql-reference/sql/desc-table) | Emulated |
 | [`DESCRIBE <object>`](https://docs.snowflake.com/en/sql-reference/sql/desc) | Not supported |
 | [`DESCRIBE AGENT`](https://docs.snowflake.com/en/sql-reference/sql/desc-agent) | Stored only |
@@ -792,7 +792,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`SHOW WORKSPACES`](https://docs.snowflake.com/en/sql-reference/sql/show-workspaces) | Not supported |
 | [`SHOW ZEROCOPY CONNECTORS`](https://docs.snowflake.com/en/sql-reference/sql/show-zerocopy-connectors) | Stored only |
 | [`TRUNCATE MATERIALIZED VIEW`](https://docs.snowflake.com/en/sql-reference/sql/truncate-materialized-view) | Not supported |
-| [`TRUNCATE TABLE`](https://docs.snowflake.com/en/sql-reference/sql/truncate-table) | Not supported |
+| [`TRUNCATE TABLE`](https://docs.snowflake.com/en/sql-reference/sql/truncate-table) | Emulated |
 | [`UNDROP <object>`](https://docs.snowflake.com/en/sql-reference/sql/undrop) | Not supported |
 | [`UNDROP ACCOUNT`](https://docs.snowflake.com/en/sql-reference/sql/undrop-account) | Stored only |
 | [`UNDROP AGENT`](https://docs.snowflake.com/en/sql-reference/sql/undrop-agent) | Stored only |
@@ -810,7 +810,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`UNDROP TYPE`](https://docs.snowflake.com/en/sql-reference/sql/undrop-type) | Stored only |
 | [`UNDROP VARIABLE`](https://docs.snowflake.com/en/sql-reference/sql/undrop-variable) | Stored only |
 | [`UNSET`](https://docs.snowflake.com/en/sql-reference/sql/unset) | Emulated |
-| [`UPDATE`](https://docs.snowflake.com/en/sql-reference/sql/update) | Not supported |
+| [`UPDATE`](https://docs.snowflake.com/en/sql-reference/sql/update) | Emulated |
 | [`USE <object>`](https://docs.snowflake.com/en/sql-reference/sql/use) | Not supported |
 | [`USE DATABASE`](https://docs.snowflake.com/en/sql-reference/sql/use-database) | Emulated |
 | [`USE ROLE`](https://docs.snowflake.com/en/sql-reference/sql/use-role) | Stored only |
