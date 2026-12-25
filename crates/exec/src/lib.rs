@@ -32,6 +32,7 @@ mod exact_statistics;
 mod grand_totals;
 mod guard;
 mod guarded_filter;
+mod hidden_aliases;
 mod iff;
 mod in_names;
 mod in_order;
@@ -893,22 +894,38 @@ impl Plan {
     }
 }
 
+/// The name at the start of `text` without its quotes: `"B"."Y". Did you …`
+/// gives `B.Y`.
+fn written_name(text: &str) -> String {
+    let mut name = String::new();
+    let mut quoted = false;
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' if quoted && chars.peek() == Some(&'"') => name.extend(chars.next()),
+            '"' => quoted = !quoted,
+            // A dot before anything else than a name ends the sentence.
+            '.' if !quoted && chars.peek().is_none_or(|next| next.is_whitespace()) => break,
+            c if !quoted && c.is_whitespace() => break,
+            c => name.push(c),
+        }
+    }
+    name
+}
+
 /// Maps engine errors to Snowflake's where there is a clear equivalent.
 fn engine_error(e: &DataFusionError) -> SfError {
     if let Some(sf) = now::sf_cause(e) {
-        return sf.clone();
+        let mut sf = sf.clone();
+        sf.message = snowmock_sql::without_hidden(&sf.message);
+        return sf;
     }
-    let text = e.to_string();
+    let text = snowmock_sql::without_hidden(&e.to_string());
     if let Some(sf) = cast::error(&text) {
         return sf;
     }
     if let Some(rest) = text.split("No field named ").nth(1) {
-        let name = rest
-            .split(['.', ' '])
-            .next()
-            .unwrap_or(rest)
-            .trim_matches('"');
-        return names::invalid_identifier(name);
+        return names::invalid_identifier(&written_name(rest));
     }
     if text.contains("Invalid function") {
         let name = text.split('\'').nth(1).unwrap_or("?");
@@ -2457,6 +2474,26 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.code, "000904");
         assert!(err.message.contains("'NOPE'"), "{}", err.message);
+        for (column, name) in [
+            (r#""B"."Y""#, "B.Y"),
+            (r#""B"."y""#, "B.y"),
+            (r#""a.b"."Y z""#, "a.b.Y z"),
+            (r#""D"."S"."T"."NOPE""#, "D.S.T.NOPE"),
+        ] {
+            let err = engine
+                .query(
+                    &format!(r#"SELECT {column} AS "C" FROM "DB"."S"."T""#),
+                    vec![table(&[])],
+                    T0,
+                )
+                .unwrap_err();
+            assert_eq!(err.code, "000904");
+            assert!(
+                err.message.ends_with(&format!("'{name}'")),
+                "{}",
+                err.message
+            );
+        }
         let err = engine
             .query(r#"SELECT no_such_fn(1) AS "X""#, vec![], T0)
             .unwrap_err();

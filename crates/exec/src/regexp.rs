@@ -234,11 +234,14 @@ const KEPT: usize = 256 * SMALL;
 /// patterns again.
 const IN_USE: usize = 4 * KEPT;
 
+/// By pattern, each with the time of its last use.
+type Known = HashMap<String, (u64, Rc<Compiled>)>;
+
 /// The compiled patterns of a thread.
 #[derive(Default)]
 struct Cache {
-    /// By how they are read and by pattern, each with the time of its last use.
-    patterns: HashMap<(Parameters, bool), HashMap<String, (u64, Rc<Compiled>)>>,
+    /// By how they are read.
+    patterns: HashMap<(Parameters, bool), Known>,
     size: usize,
     /// Counts the uses.
     now: u64,

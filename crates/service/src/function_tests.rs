@@ -762,6 +762,41 @@ fn a_condition_guards_only_what_comes_after_it() {
     errors(&session(), t, &cases);
 }
 
+/// The subqueries without an alias get a hidden one.
+#[test]
+fn conditions_guard_in_subqueries() {
+    let session = session();
+    let with = "with t as (select column1 x from values (2), (0), (-1), (null))";
+    let guard = "iff(x > 0 and ln(x) > 0, true, false)";
+    for (sql, want) in [
+        (
+            format!("select iff({guard}, 1, 0) from (select * from (select * from t))"),
+            "1, 0, 0, 0",
+        ),
+        (
+            format!(
+                "select t.x from t where exists \
+                 (select 1 from (select x y, x from t) where y = t.x and {guard})"
+            ),
+            "2",
+        ),
+        (
+            format!(
+                "select q.k from t, lateral (select k from \
+                 (select max(z) k from (select x z, x from t) where z = t.x and {guard})) q \
+                 where t.x > 0"
+            ),
+            "2",
+        ),
+    ] {
+        assert_eq!(
+            column(&session, &format!("{with} {sql}")).unwrap(),
+            want,
+            "{sql}"
+        );
+    }
+}
+
 /// As long as they can be, with one that can fail at the end.
 #[test]
 fn long_conditions_guard_too() {
