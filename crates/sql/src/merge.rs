@@ -531,6 +531,24 @@ impl Parts {
                 self.statement.described()
             )));
         }
+        // The template writes a condition more than once, and each copy would
+        // take a value of its own. `t.nextval` can also be a column.
+        let sequence = clauses
+            .iter()
+            .filter_map(|c| c.condition.as_ref())
+            .flat_map(crate::sequence::candidates)
+            .any(|name| {
+                let [name] = name.0.as_slice() else {
+                    return true;
+                };
+                *name != canon(&target) && *name != canon(&using)
+            });
+        if sequence {
+            return Err(SfError::not_supported(format!(
+                "a sequence in the condition of a WHEN clause of {}",
+                self.statement.described()
+            )));
+        }
         if has_query(&self.on) {
             // The engine doesn't plan a subquery in an outer join's condition.
             return Err(SfError::not_supported(format!(
