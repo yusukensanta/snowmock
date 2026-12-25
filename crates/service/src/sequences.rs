@@ -15,10 +15,12 @@ use std::sync::Arc;
 use snowmock_catalog::{ColumnDef, MetadataStore, ObjectKey, Table, sequence};
 use snowmock_core::stack::{ORDINARY, on_stack};
 use snowmock_core::{SfError, SfResult, SfType};
+use snowmock_exec::variant::json::{self, Duplicates, Json};
 use snowmock_exec::{Sequences, TableInput};
 use snowmock_sql::{
     EngineExpr, ObjName, Relation, SequenceName, SqlQuery, default_reference, engine_expr,
     engine_expr_with_sequences, expr_sequences, is_large, nextval_call, stack_size,
+    string_constant,
 };
 
 use crate::catalog_exec::CatalogExec;
@@ -72,6 +74,31 @@ impl Sequences for CatalogSequences {
 /// column `column` of `table`: what a row gets that doesn't name the column.
 fn identity_expr(table: &Table, column: &str) -> EngineExpr {
     nextval_call(&[&table.database, &table.schema, &table.name, column])
+}
+
+/// Whether a column of the type `ty` can have the string constant `text` as its
+/// DEFAULT. Snowflake checks it when the table is used (recorded 2026-12-25).
+fn check_json(ty: SfType, text: &str) -> SfResult<()> {
+    if text.trim().is_empty() {
+        return Err(SfError::new(
+            "100069",
+            "22P02",
+            "Error parsing JSON: no JSON document, pos 0",
+        ));
+    }
+    let value = json::parse(text, Duplicates::Reject)?;
+    let (code, what) = match (ty, value) {
+        (SfType::Object, Some(Json::Object(_)))
+        | (SfType::Array, Some(Json::Array(_)))
+        | (SfType::Variant, _) => return Ok(()),
+        (SfType::Object, _) => ("100106", "object"),
+        _ => ("100107", "array"),
+    };
+    Err(SfError::new(
+        code,
+        "22000",
+        format!("Not an {what}: '{text}'"),
+    ))
 }
 
 impl CatalogExec<'_> {
@@ -243,13 +270,26 @@ impl CatalogExec<'_> {
     /// DEFAULT, the next value of an identity column, or NULL. As the engine's
     /// SQL.
     ///
+    /// A semi-structured column reads a string constant as JSON; `'x'::VARIANT`
+    /// is a value already. The keyword `DEFAULT` in a `VALUES` list is only the
+    /// text, which fails as a string does (both recorded 2026-12-25).
+    ///
     /// # Errors
     /// As for [`Self::default_as`].
     pub(crate) fn value_without_one(&self, table: &Table, column: &ColumnDef) -> SfResult<String> {
         if column.default.as_deref().is_some_and(is_large) {
             self.take_turn();
         }
-        self.value_as(table, column, EngineExpr::sql)
+        let value = self.value_as(table, column, EngineExpr::sql)?;
+        let semi = matches!(column.ty, SfType::Variant | SfType::Object | SfType::Array);
+        let Some(default) = column.default.as_deref().filter(|_| semi) else {
+            return Ok(value);
+        };
+        let Some(text) = on_stack(stack_size(default), || string_constant(default))? else {
+            return Ok(value);
+        };
+        check_json(column.ty, &text)?;
+        Ok(format!("parse_json({value})"))
     }
 
     fn value_as<T: Send>(

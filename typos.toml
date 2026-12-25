@@ -10,5 +10,7 @@ mape = "mape" # MAPE: mean absolute percentage error
 tme = "tme" # TME: text-minimal format with an exponent
 # A cut-off `true` in a recorded JSON error (crates/exec/src/variant/json.rs).
 tru = "tru"
+# A cut-off `infinity`, the same (json_recorded.rs).
+infinit = "infinit"
 # Snowflake output column names.
 pendings = "pendings" # SHOW WAREHOUSES column
