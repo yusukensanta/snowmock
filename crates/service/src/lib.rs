@@ -38,6 +38,7 @@ use gate::{Lane, Turn};
 
 pub use snowmock_exec::ScanStats;
 pub use snowmock_storage::stage::StagedFile;
+use stage_exec::unload;
 pub use stage_exec::{Download, Stored, Transfer, Upload};
 
 /// The most values that a short statement binds as arrays.
@@ -73,6 +74,8 @@ pub struct RequestedContext {
 /// The current role, warehouse, database and schema of a session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionContext {
+    /// The user who logged in.
+    pub user: String,
     /// Current role; never empty (defaults to PUBLIC).
     pub role: String,
     /// Current warehouse, if any.
@@ -230,6 +233,8 @@ pub enum StatementKind {
     Remove,
     /// `COPY INTO <table>`.
     CopyInto,
+    /// `COPY INTO <location>`.
+    Unload,
     /// `GRANT`.
     Grant,
     /// `REVOKE`.
@@ -296,6 +301,7 @@ impl StatementKind {
             Compiled::List(_) => Self::List,
             Compiled::Remove(_) => Self::Remove,
             Compiled::CopyInto(_) => Self::CopyInto,
+            Compiled::Unload(_) => Self::Unload,
         }
     }
 }
@@ -547,6 +553,7 @@ impl Service {
             (None, _) => None,
         };
         let context = SessionContext {
+            user: Ident::normalize(user).as_str().to_string(),
             role: canonical(&requested.role).unwrap_or_else(|| "PUBLIC".to_string()),
             warehouse: canonical(&requested.warehouse),
             database,
@@ -557,7 +564,7 @@ impl Service {
             account: Ident::normalize(creds.account.as_deref().unwrap_or("SNOWMOCK"))
                 .as_str()
                 .to_string(),
-            user: Ident::normalize(user).as_str().to_string(),
+            user: context.user.clone(),
             master_token: new_token(),
             context: context.clone(),
             parameters: snowmock_catalog::parameters::session_values(
@@ -799,9 +806,12 @@ impl Service {
                     held: RefCell::default(),
                 };
                 let around = (session.user.as_str(), &self.stages, &session.txn);
-                let (out, asked) =
+                let (out, asked) = if matches!(other, Compiled::Unload(_)) {
+                    unload::run(&mut exec, other, around, mode, &query_id)
+                } else {
                     grant_exec::run(&mut exec, other, around, mode, &session.account)
-                        .map_err(with_id)?;
+                }
+                .map_err(with_id)?;
                 transfer = asked;
                 (out.columns, out.rows, out.scan)
             }
@@ -1338,6 +1348,14 @@ mod tests {
         run(&svc, &token, "insert into deep (a) values (1)");
         let out = run(&svc, &token, "select b from deep where b = 7");
         assert_eq!(out.rows.len(), 1);
+        run(&svc, &token, "update deep set b = 8");
+        run(&svc, &token, "update deep set b = default");
+        let out = run(&svc, &token, "select b from deep where b = 7");
+        assert_eq!(out.rows.len(), 1);
+        // Here the keyword would put the deep tree into the query.
+        let sql = "insert into deep values (2, default)";
+        let refused = svc.execute(&token, sql).map(|_| ()).unwrap_err();
+        assert_eq!(refused.error.code, "SNOWMOCK-0001");
     }
 
     /// Chains that are each too short to be balanced. 16 of them ended a debug build.
@@ -8253,6 +8271,55 @@ mod tests {
         assert_eq!(e.unwrap_err().error.code, "002023");
         let rows = run(&svc, &token, "select x from b").rows;
         assert_eq!(rows, [[Value::Binary(vec![0x12])]]);
+    }
+
+    #[test]
+    fn characters_are_not_written_as_bytes() {
+        let svc = service();
+        let token = login(&svc).session_token;
+        for sql in [
+            "create database d",
+            "create table b (id int, x binary, v varchar)",
+            "insert into b values (1, x'3431', 'a')",
+        ] {
+            run(&svc, &token, sql);
+        }
+        // LEFT of bytes is text here (#287), IFF mixes both (#466).
+        for sql in [
+            "insert into b (x) select left(x'3431', 2)",
+            "insert into b (x) values (left(x'3431', 2))",
+            "insert into b (x) select reverse(x) from b",
+            "update b set x = left(x, 2)",
+            "update b set x = iff(id = 1, '41', x)",
+            "update b set v = 'b' where x = '3431'",
+            "merge into b using (select 1 i) s on id = i when matched then update set x = right(x, 2)",
+            "insert into b (x) values (parse_json('\"41\"'))",
+            "insert into b (x) values (parse_json('12'))",
+        ] {
+            let error = match svc.execute(&token, sql) {
+                Err(e) => e.error,
+                Ok(_) => panic!("{sql} ran"),
+            };
+            // A list can't have a value that is built.
+            let expected = if sql.contains("parse_json") {
+                "002014"
+            } else {
+                "SNOWMOCK-0001"
+            };
+            assert_eq!(error.code, expected, "{sql}: {}", error.message);
+        }
+        let rows = |sql: &str| run(&svc, &token, sql).rows;
+        assert_eq!(rows("select x from b"), [[Value::Binary(vec![0x34, 0x31])]]);
+        // A cast that is written says what is meant.
+        for (sql, bytes) in [
+            ("update b set x = left(x::varchar, 2)", vec![0x34]),
+            ("update b set x = iff(id = 1, '41'::binary, x)", vec![0x41]),
+            ("update b set x = 'ab' where x = '41'::binary", vec![0xab]),
+        ] {
+            run(&svc, &token, sql);
+            assert_eq!(rows("select x from b"), [[Value::Binary(bytes)]], "{sql}");
+        }
+        run(&svc, &token);
     }
 
     #[test]

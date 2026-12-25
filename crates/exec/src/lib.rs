@@ -67,6 +67,7 @@ mod time_scale;
 mod timestamp_scale;
 mod timestamp_tz;
 mod unions;
+pub mod unload;
 pub mod variant;
 mod week;
 mod widen;
@@ -488,7 +489,7 @@ impl Engine {
                 .iter()
                 .map(|&i| arrow_type(target.columns[i].ty))
                 .collect::<SfResult<Vec<_>>>()?;
-            let plan = Plan::new(&ctx, &sql, &time.time_zone, &written).await?;
+            let plan = Plan::writing(&ctx, &sql, &time.time_zone, &written, &target).await?;
             Ok((plan, target, positions, time, counter))
         };
         self.run(planning, plan, |(plan, target, positions, time, counter)| async move {
@@ -809,7 +810,7 @@ fn fill(ctx: &SessionContext, column: &ColumnSpec) -> Result<Option<ScalarValue>
             "a DEFAULT of a VARIANT, OBJECT or ARRAY column added to a table that has rows",
         ));
     }
-    let sql = snowmock_sql::engine_expr(sql)?;
+    let sql = snowmock_sql::engine_expr(sql)?.sql();
     let schema = Arc::new(DFSchema::empty());
     // Planning an expression alone does not fold the current-time functions;
     // simplifying it with the session's start time does.
@@ -900,7 +901,25 @@ impl Plan {
         time_zone: &str,
         columns: &[DataType],
     ) -> SfResult<Self> {
+        Self::of(plan(ctx, sql, time_zone, columns).await?).await
+    }
+
+    /// The plan of a statement that writes to `target`.
+    async fn writing(
+        ctx: &SessionContext,
+        sql: &str,
+        time_zone: &str,
+        columns: &[DataType],
+        target: &Target,
+    ) -> SfResult<Self> {
         let df = plan(ctx, sql, time_zone, columns).await?;
+        if target.has_binary() {
+            as_text::no_characters_as_bytes(df.logical_plan()).map_err(|e| engine_error(&e))?;
+        }
+        Self::of(df).await
+    }
+
+    async fn of(df: DataFrame) -> SfResult<Self> {
         let schema = Arc::new(df.schema().as_arrow().clone());
         let context = Arc::new(df.task_ctx());
         let root = df.create_physical_plan().await;

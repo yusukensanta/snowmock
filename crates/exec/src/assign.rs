@@ -22,6 +22,14 @@ pub struct Target {
     pub columns: Vec<ColumnSpec>,
 }
 
+impl Target {
+    /// Whether a column of it holds bytes.
+    pub(crate) fn has_binary(&self) -> bool {
+        let is_binary = |c: &ColumnSpec| matches!(c.ty, SfType::Binary { .. });
+        self.columns.iter().any(is_binary)
+    }
+}
+
 impl From<Vec<ColumnSpec>> for Target {
     fn from(columns: Vec<ColumnSpec>) -> Self {
         Self {

@@ -141,7 +141,7 @@ impl Engine {
             let counter = Arc::new(ScanCounter::default());
             let ctx = context(&read, &tables, &counter, &time)?;
             sequence::register(&ctx, sequences);
-            let plan = Plan::new(&ctx, &sql, &time.time_zone, &[]).await?;
+            let plan = Plan::writing(&ctx, &sql, &time.time_zone, &[], &target).await?;
             Ok((plan, target, merge, time, counter))
         };
         self.run(
