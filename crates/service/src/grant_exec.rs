@@ -371,6 +371,10 @@ impl CatalogExec<'_> {
             Target::All { .. } => true,
             Target::Object { .. } => false,
         };
+        // An object is written back whole by an ALTER, and a sequence when it
+        // hands out a value: its owner must not change in between. The new owner
+        // must not be renamed or dropped after the check either.
+        let _alone = snowmock_catalog::sequence::hold();
         let targets = self.securables(on)?;
         self.grantee(&statement.who, who)?;
         if statement.revoke {
@@ -395,9 +399,6 @@ impl CatalogExec<'_> {
         let sql::Who::Role(new_owner) = &statement.who else {
             return Err(SfError::internal("ownership for a user"));
         };
-        // A sequence is written back whole when it hands out a value: its owner
-        // must not change in between.
-        let _no_values_meanwhile = snowmock_catalog::sequence::hold();
         let grants = self.store.grants()?;
         let mut transfers = Vec::with_capacity(targets.len());
         for target in targets {
@@ -1214,6 +1215,16 @@ mod tests {
             fixture
         }
 
+        /// The token of a second session, of user `OTHER`.
+        fn other_session(&self) -> String {
+            let credentials = Credentials {
+                account: Some("acme".into()),
+                user: Some("other".into()),
+            };
+            let login = self.svc.login(&credentials, &RequestedContext::default());
+            login.unwrap().session_token
+        }
+
         fn run(&self, sql: &str) -> crate::QueryOutcome {
             match self.svc.execute(&self.token, sql) {
                 Ok(outcome) => outcome,
@@ -1726,14 +1737,7 @@ mod tests {
     #[test]
     fn an_alter_in_another_session_does_not_undo_a_transfer() {
         let f = Fixture::new();
-        let login = f.svc.login(
-            &Credentials {
-                account: Some("acme".into()),
-                user: Some("other".into()),
-            },
-            &RequestedContext::default(),
-        );
-        let other = login.unwrap().session_token;
+        let other = f.other_session();
         let done = std::sync::atomic::AtomicBool::new(false);
         let wrong = std::thread::scope(|threads| {
             threads.spawn(|| {
@@ -1743,7 +1747,9 @@ mod tests {
                         break;
                     }
                     let alter = "alter view db.public.v set comment = 'x'";
-                    assert!(f.svc.execute(&other, alter).is_ok());
+                    if let Err(e) = f.svc.execute(&other, alter) {
+                        panic!("{alter}: {}", e.error);
+                    }
                 }
             });
             let wrong = (0..300).find(|i| {
@@ -1756,6 +1762,110 @@ mod tests {
             wrong
         });
         assert_eq!(wrong, None, "the transfer that was undone");
+    }
+
+    /// `CREATE OR REPLACE` doesn't come between the reading and the writing of
+    /// an `ALTER`, which would put the old object back.
+    #[test]
+    fn an_alter_in_another_session_does_not_undo_a_replacement() {
+        let f = Fixture::new();
+        let other = f.other_session();
+        for (alter, show) in [
+            ("alter view db.public.v set comment = 'x'", "show views"),
+            (
+                "alter table db.public.t add column if not exists id number",
+                "show tables",
+            ),
+        ] {
+            let done = std::sync::atomic::AtomicBool::new(false);
+            let wrong = std::thread::scope(|threads| {
+                threads.spawn(|| {
+                    // An end, should the other side panic.
+                    for _ in 0..100_000 {
+                        if done.load(std::sync::atomic::Ordering::Relaxed) {
+                            break;
+                        }
+                        if let Err(e) = f.svc.execute(&other, alter) {
+                            panic!("{alter}: {}", e.error);
+                        }
+                    }
+                });
+                let wrong = (0..300).find(|i| {
+                    let role = if i % 2 == 0 { "R" } else { "R2" };
+                    f.run(&format!("use role {role}"));
+                    f.run(match show {
+                        "show views" => "create or replace view v as select 1 as n",
+                        _ => "create or replace table t (id number)",
+                    });
+                    std::thread::yield_now();
+                    f.rows(&format!("{show} in schema db.public"), &["name", "owner"])
+                        .iter()
+                        .all(|row| !row.ends_with(&format!("|{role}")))
+                });
+                done.store(true, std::sync::atomic::Ordering::Relaxed);
+                wrong
+            });
+            assert_eq!(wrong, None, "the replacement that {alter} undid");
+        }
+    }
+
+    /// The new owner is looked up, and gets the object, in one go.
+    #[test]
+    fn a_role_renamed_in_another_session_owns_what_it_gets() {
+        let f = Fixture::new();
+        let other = f.other_session();
+        for i in 0..200 {
+            let (old, new) = if i % 2 == 0 { ("R", "C") } else { ("C", "R") };
+            std::thread::scope(|threads| {
+                threads.spawn(|| {
+                    let rename = format!("alter role {old} rename to {new}");
+                    if let Err(e) = f.svc.execute(&other, &rename) {
+                        panic!("{rename}: {}", e.error);
+                    }
+                });
+                let grant = format!("grant ownership on view v to role {old}");
+                if let Err(e) = f.svc.execute(&f.token, &grant) {
+                    // The role has its new name already.
+                    assert_eq!(e.error.code, "002003", "{}", e.error);
+                }
+            });
+            let owner = f.rows("show grants on view v", &["grantee_name"]);
+            assert!(owner == ["SYSADMIN"] || owner == [new], "{i}: {owner:?}");
+        }
+        let owner = f.rows("show grants on view v", &["grantee_name"]);
+        assert_ne!(owner, ["SYSADMIN"], "no transfer succeeded");
+    }
+
+    /// A default is looked up, and the table stored, in one go.
+    #[test]
+    fn a_sequence_renamed_in_another_session_stays_a_default() {
+        let f = Fixture::new();
+        let other = f.other_session();
+        f.run("create sequence s0");
+        let mut created = 0;
+        for i in 0..200 {
+            let (old, new) = if i % 2 == 0 {
+                ("s0", "s1")
+            } else {
+                ("s1", "s0")
+            };
+            f.run("drop table if exists d");
+            let made = std::thread::scope(|threads| {
+                threads.spawn(|| {
+                    let rename = format!("alter sequence db.public.{old} rename to {new}");
+                    if let Err(e) = f.svc.execute(&other, &rename) {
+                        panic!("{rename}: {}", e.error);
+                    }
+                });
+                let table = format!("create table d (id number default {old}.nextval, n number)");
+                f.svc.execute(&f.token, &table).is_ok()
+            });
+            if made {
+                created += 1;
+                f.run("insert into d (n) values (1)");
+            }
+        }
+        assert_ne!(created, 0, "no table was created");
     }
 
     #[test]
