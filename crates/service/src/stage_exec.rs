@@ -921,6 +921,7 @@ fn typed_columns<'a>(table: &Table, columns: &[&'a str]) -> SfResult<Vec<(&'a st
 fn converts_to(code: &str, ty: SfType) -> bool {
     match code {
         "100038" => matches!(ty, SfType::Number { .. } | SfType::Float),
+        "100039" | "100046" => matches!(ty, SfType::Number { .. }),
         "100037" => ty == SfType::Boolean,
         "100040" => ty == SfType::Date,
         "100108" => matches!(ty, SfType::Time { .. }),
@@ -1824,7 +1825,7 @@ impl CatalogExec<'_> {
                 .collect();
             self.insert_text(table, into.columns, &binds).map_err(|e| {
                 let cells: Vec<_> = binds.values().filter_map(|b| b.array.as_deref()).collect();
-                into.located(&cells, e)
+                too_long(typed, into.located(&cells, e))
             })?;
         } else {
             self.insert_records(table, copy.alias.as_deref(), plan, typed, &cells, &into)
@@ -2051,7 +2052,17 @@ impl CatalogExec<'_> {
         else {
             return Err(SfError::internal("COPY did not compile to an INSERT"));
         };
-        self.run_insert(&table, &columns, source).map(drop)
+        self.run_insert(&table, &columns, source)
+            .map(drop)
+            .map_err(|mut e| {
+                // A COPY names the file and the column at the end instead (recorded).
+                if e.message.starts_with("DML operation to table ")
+                    && let Some((_, reason)) = e.message.split_once(" with error: ")
+                {
+                    e.message = reason.to_string();
+                }
+                e
+            })
     }
 }
 
@@ -3052,6 +3063,17 @@ mod tests {
         f.put("PUT file:///b.csv @s overwrite = true", "b.csv", "x,b\n");
         assert_eq!(f.error("COPY INTO t FROM @s").code, "100038");
         assert_eq!(f.texts("select count(*) from t"), [["0"]]);
+        // The same text in a column that isn't a number is not what fails.
+        f.run("create table v (v variant, n number(3,0))");
+        f.put("PUT file:///r.csv @s/range", "r.csv", "1234,1\n1,1234\n");
+        let e = f.error("COPY INTO v FROM @s/range");
+        assert_eq!(e.code, "100039");
+        assert!(
+            e.message.contains("line 2, character 3") && e.message.contains("[\"N\":2]"),
+            "{}",
+            e.message
+        );
+        f.run("remove @s/range");
         // Nothing was recorded as loaded, so a good file loads later.
         f.put("PUT file:///b.csv @s overwrite = true", "b.csv", "2,b\n");
         assert_eq!(f.texts("COPY INTO t FROM @s").len(), 2);
@@ -3231,9 +3253,7 @@ mod tests {
         assert_eq!(blank[0][1..4], ["LOADED", "3", "2"]);
     }
 
-    /// The conversions Snowflake 10.44 made of these texts on 2026-12-25. It
-    /// also reads `12/25/2026`, `25-Dec-2026` and `1798178400` (#428), and
-    /// writes a timestamp as `2026-12-25 06:07:08.000` (#394).
+    /// The conversions Snowflake 10.44 made of these texts on 2026-12-25.
     #[test]
     fn copy_converts_texts_as_recorded() {
         let f = Fixture::new();
@@ -3414,6 +3434,22 @@ mod tests {
             "COPY INTO t FROM @s {parquet} MATCH_BY_COLUMN_NAME = CASE_SENSITIVE FORCE = TRUE"
         ));
         assert_eq!(f.texts("select count(*) from t where id is null"), [["2"]]);
+        f.run("create table short (id number, name varchar(2))");
+        let long = f.error(&format!(
+            "COPY INTO short FROM @s {parquet} MATCH_BY_COLUMN_NAME = CASE_INSENSITIVE"
+        ));
+        assert_eq!(
+            (
+                long.code.as_str(),
+                long.sqlstate.as_str(),
+                long.message.as_str()
+            ),
+            (
+                "100074",
+                "54000",
+                "User character length limit (2) exceeded by string 'Ada'"
+            )
+        );
         f.run("create or replace table t (\"id\" number, \"Name\" varchar)");
         f.run(&format!(
             "COPY INTO t FROM @s {parquet} MATCH_BY_COLUMN_NAME = CASE_SENSITIVE"
@@ -3867,6 +3903,48 @@ mod tests {
             e.message.starts_with(
                 "Numeric value 'x' is not recognized\n  File 'e.csv', line 2, character 1\n"
             ),
+            "{}",
+            e.message
+        );
+    }
+
+    #[test]
+    fn copy_detects_the_format_of_dates() {
+        let f = Fixture::new();
+        f.run("create table x (id number, d date, at timestamp_ntz)");
+        let csv = "FILE_FORMAT = (TYPE = CSV) FORCE = TRUE";
+        f.put(
+            "PUT file:///d.csv @s",
+            "d.csv",
+            "1,12/25/2026,1798178400\n2,25-Dec-2026,12/25/2026 06:00:00\n",
+        );
+        f.put(
+            "PUT file:///d.json @s",
+            "d.json",
+            "{\"id\":5,\"d\":\"12/25/2026\",\"at\":\"1798178400\"} \
+             {\"id\":6,\"d\":\"25-Dec-2026\",\"at\":\"12/25/2026 06:00:00\"}",
+        );
+        f.run(&format!("COPY INTO x FROM @s/d.csv {csv}"));
+        f.run(&format!(
+            "COPY INTO x FROM (SELECT $1 + 2, $2, $3::timestamp_ntz FROM @s/d.csv) {csv}"
+        ));
+        f.run(
+            "COPY INTO x FROM (SELECT $1:id, $1:d, $1:at::timestamp_ntz FROM @s/d.json) \
+             FILE_FORMAT = (TYPE = JSON)",
+        );
+        let rows = f.texts("select id, d::varchar, at::varchar from x order by id");
+        let ids: Vec<_> = rows.iter().map(|row| row[0].as_str()).collect();
+        assert_eq!(ids, ["1", "2", "3", "4", "5", "6"]);
+        for row in &rows {
+            assert_eq!(row[1..], ["2026-12-25", "2026-12-25 06:00:00.000"]);
+        }
+
+        f.put("PUT file:///bad.csv @s", "bad.csv", "1,25/12/2026,\n");
+        let e = f.error(&format!(
+            "COPY INTO x (id, d) FROM (SELECT $1, $2 FROM @s/bad.csv) {csv}"
+        ));
+        assert!(
+            e.message.contains("Date '25/12/2026' is not recognized"),
             "{}",
             e.message
         );

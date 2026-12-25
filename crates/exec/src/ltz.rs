@@ -19,7 +19,6 @@
 //! `VALUES` list passes its cells as text, so a `TIMESTAMP_LTZ` cell is written
 //! there as the column reads it.
 
-use std::borrow::Cow;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -45,14 +44,15 @@ use datafusion::logical_expr::{
     ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Subquery, Union,
     Values, Volatility, binary_expr, lit,
 };
-use datafusion::optimizer::AnalyzerRule;
 use datafusion::optimizer::analyzer::type_coercion::TypeCoercion;
+use datafusion::optimizer::{AnalyzerRule, ApplyOrder, OptimizerConfig, OptimizerRule};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_planner::{DefaultPhysicalPlanner, PhysicalPlanner};
 use snowmock_core::SfError;
 
 use crate::as_text;
 use crate::date_trunc::{civil_from_days, instant, local};
+use crate::detect;
 use crate::lazy;
 use crate::outer_refs;
 use crate::widths::{self, Width};
@@ -118,13 +118,12 @@ pub(crate) fn convert(array: &ArrayRef, to: &DataType, tz: Tz, safe: bool) -> Re
         ..CastOptions::default()
     };
     let readable;
-    let array =
-        if is_text(array.data_type()) && matches!(to, DataType::Date32 | DataType::Timestamp(..)) {
-            readable = zulu(array)?;
-            &readable
-        } else {
-            array
-        };
+    let array = if is_text(array.data_type()) && detect::reads(to) {
+        readable = detect::readable(array, to, safe)?;
+        &readable
+    } else {
+        array
+    };
     let from = array.data_type();
     if !needs_zone(from, to) {
         // The engine casts a `FLOAT` to `BOOLEAN`, but not a `NUMBER`.
@@ -209,33 +208,6 @@ pub(crate) fn convert(array: &ArrayRef, to: &DataType, tz: Tz, safe: bool) -> Re
     })
 }
 
-/// `array`'s strings with no space before a `Z`. A `TIMESTAMP_LTZ` writes
-/// one there, which Snowflake reads back and the engine's parser doesn't.
-fn zulu(array: &ArrayRef) -> Result<ArrayRef> {
-    let options = CastOptions::default();
-    let text = cast_with_options(array, &DataType::Utf8, &options)?;
-    let utc = zone("UTC")?;
-    let out: StringArray = text
-        .as_string::<i32>()
-        .iter()
-        .map(|v| {
-            v.map(|v| match v.strip_suffix(" Z") {
-                // Only where that makes it readable, so an error shows the
-                // text as it is.
-                Some(time) => {
-                    let joined = format!("{time}Z");
-                    match string_to_datetime(&utc, &joined) {
-                        Ok(_) => Cow::Owned(joined),
-                        Err(_) => Cow::Borrowed(v),
-                    }
-                }
-                None => Cow::Borrowed(v),
-            })
-        })
-        .collect();
-    Ok(cast_with_options(&out, array.data_type(), &options)?)
-}
-
 /// Whether the timestamp string names its offset, given its nanoseconds as
 /// read in UTC: one that doesn't is read differently an hour to the east.
 fn has_offset(text: &str, in_utc: i64) -> bool {
@@ -307,8 +279,9 @@ fn cell_text(ns: i64, to: &DataType, tz: Tz) -> Result<String> {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Op {
-    /// Text made readable as a date or time, see [`zulu`].
-    Zulu,
+    /// Text made readable to the engine as this type, NULL where it isn't one
+    /// if the flag is set, see [`detect::readable`].
+    Readable(DataType, bool),
     /// `snowmock_to_ltz(x)`, a written cast to `TIMESTAMP_LTZ`.
     ToLtz,
     /// The same for `TRY_CAST`.
@@ -343,6 +316,7 @@ pub(crate) fn tried(func: &ScalarUDF, from: &DataType) -> Option<ScalarUDF> {
     let ltz = func.inner().downcast_ref::<Ltz>()?;
     let op = match &ltz.op {
         Op::ToLtz if from.is_string() => Op::TryToLtz,
+        Op::Readable(to, false) => Op::Readable(to.clone(), true),
         Op::Cast(to, false) => Op::Cast(to.clone(), true),
         _ => return None,
     };
@@ -354,7 +328,7 @@ impl ScalarUDFImpl for Ltz {
         match self.op {
             Op::ToLtz => "snowmock_to_ltz",
             Op::TryToLtz => "snowmock_try_to_ltz",
-            Op::Zulu => "snowmock_zulu",
+            Op::Readable(..) => "snowmock_zulu",
             Op::Cell(_) => "snowmock_ltz_cell",
             Op::Cast(_, false) => "snowmock_ltz_cast",
             Op::Cast(_, true) => "snowmock_try_ltz_cast",
@@ -373,11 +347,12 @@ impl ScalarUDFImpl for Ltz {
         let Some(input) = args.arg_fields.first() else {
             return internal_err!("{} takes one argument", self.name());
         };
-        if self.op == Op::Zulu {
-            return Ok(Arc::new(input.as_ref().clone().with_name(self.name())));
+        if let Op::Readable(_, try_) = self.op {
+            let field = input.as_ref().clone().with_name(self.name());
+            return Ok(Arc::new(field.with_nullable(try_ || input.is_nullable())));
         }
         let (ty, try_) = match &self.op {
-            Op::Zulu => return internal_err!("handled above"),
+            Op::Readable(..) => return internal_err!("handled above"),
             Op::ToLtz => (ltz_type(), false),
             Op::TryToLtz => (ltz_type(), true),
             Op::Cell(_) => (DataType::Utf8, false),
@@ -396,7 +371,7 @@ impl ScalarUDFImpl for Ltz {
         let array = value.to_array(if is_scalar { 1 } else { args.number_rows })?;
         let tz = zone(&self.time_zone)?;
         let out = match &self.op {
-            Op::Zulu => zulu(&array)?,
+            Op::Readable(to, try_) => detect::readable(&array, to, *try_)?,
             Op::Cell(to) => cells(&array, to, tz)?,
             Op::Cast(to, try_) => convert(&array, to, tz, *try_)?,
             op => {
@@ -540,7 +515,7 @@ pub(crate) fn rewrite(
     // engine folds it into a literal.
     let read = rewritten
         .data
-        .transform_up_with_subqueries(|node| read_zulu(node, time_zone))?;
+        .transform_up_with_subqueries(|node| read_texts(node, time_zone, false))?;
     let read = read.data.transform_up_with_subqueries(positions_as_keys)?;
     // Coercion rebuilds a `UNION`'s columns, so give them their widths again.
     crate::plan_widths::widest(read.data)
@@ -621,9 +596,10 @@ fn positions_as_keys(node: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
 }
 
 /// Plans a statement with the text it reads as a date or timestamp made
-/// readable to the engine ([`zulu`]). The engine has optimized the plan by now,
+/// readable to the engine ([`detect::readable`]). The engine has optimized the plan by now,
 /// implied casts and all, so it simplifies and decorrelates a statement as it
 /// would without this: an earlier function call would hide the columns from it.
+/// Constants have none, and [`ReadConstants`] has read them before.
 #[derive(Debug)]
 pub(crate) struct ReadZulu {
     time_zone: String,
@@ -645,7 +621,8 @@ impl QueryPlanner for ReadZulu {
         session: &dyn Session,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         let read = plan.clone().transform_up_with_subqueries(|node| {
-            crate::long::balance(node)?.transform_data(|node| read_zulu(node, &self.time_zone))
+            crate::long::balance(node)?
+                .transform_data(|node| read_texts(node, &self.time_zone, false))
         })?;
         let bound = lazy::bind(read.data, session.execution_props())?;
         DefaultPhysicalPlanner::default()
@@ -654,29 +631,77 @@ impl QueryPlanner for ReadZulu {
     }
 }
 
-/// [`ReadZulu`] on one node. A literal stays as it is.
-fn read_zulu(node: LogicalPlan, time_zone: &str) -> Result<Transformed<LogicalPlan>> {
+/// Makes the text that constants are read from as a date, time or timestamp
+/// readable to the engine, before each time it computes them: it can put a
+/// constant in place of a column of a CTE. It would read some texts
+/// otherwise than Snowflake, and a `TRY_CAST` of those it can't read is NULL.
+#[derive(Debug)]
+pub(crate) struct ReadConstants {
+    time_zone: String,
+}
+
+impl ReadConstants {
+    pub(crate) fn new(time_zone: &str) -> Self {
+        Self {
+            time_zone: time_zone.to_string(),
+        }
+    }
+}
+
+impl OptimizerRule for ReadConstants {
+    fn name(&self) -> &'static str {
+        "snowmock_read_constants"
+    }
+
+    fn apply_order(&self) -> Option<ApplyOrder> {
+        Some(ApplyOrder::BottomUp)
+    }
+
+    fn rewrite(
+        &self,
+        plan: LogicalPlan,
+        _config: &dyn OptimizerConfig,
+    ) -> Result<Transformed<LogicalPlan>> {
+        read_texts(plan, &self.time_zone, true)
+    }
+}
+
+/// [`ReadZulu`], or with `constants` [`ReadConstants`], on one node.
+fn read_texts(
+    node: LogicalPlan,
+    time_zone: &str,
+    constants: bool,
+) -> Result<Transformed<LogicalPlan>> {
     let schema = input_schema(&node)?;
-    let wrap = |arg: &mut Expr| -> Result<bool> {
+    let wrap = |arg: &mut Expr, to: &DataType, try_: bool| -> Result<bool> {
         let read = matches!(arg, Expr::ScalarFunction(f) if f.func.name() == "snowmock_zulu");
-        if read || matches!(arg, Expr::Literal(..)) || !is_text(&arg.get_type(&schema)?) {
+        if read
+            || !detect::reads(to)
+            || (constants && (arg.any_column_refs() || arg.contains_outer()))
+            || !is_text(&arg.get_type(&schema)?)
+        {
             return Ok(false);
         }
         let value = std::mem::take(arg);
         *arg = Expr::ScalarFunction(ScalarFunction::new_udf(
-            Arc::new(udf(Op::Zulu, time_zone)),
+            Arc::new(udf(Op::Readable(to.clone(), try_), time_zone)),
             vec![value],
         ));
         Ok(true)
     };
-    let temporal = |ty: &DataType| matches!(ty, DataType::Date32 | DataType::Timestamp(..));
     map_named(node, |e| {
         e.transform_up(|mut e| {
             let changed = match &mut e {
-                Expr::Cast(c) if temporal(c.field.data_type()) => wrap(&mut c.expr)?,
-                Expr::TryCast(c) if temporal(c.field.data_type()) => wrap(&mut c.expr)?,
-                Expr::ScalarFunction(f) if f.func.name() == "to_date" && f.args.len() == 1 => {
-                    wrap(&mut f.args[0])?
+                Expr::Cast(c) => wrap(&mut c.expr, c.field.data_type(), false)?,
+                Expr::TryCast(c) => wrap(&mut c.expr, c.field.data_type(), true)?,
+                Expr::ScalarFunction(f) if f.args.len() == 1 => {
+                    let to = match f.func.name() {
+                        "to_date" => DataType::Date32,
+                        "to_time" => DataType::Time64(TimeUnit::Nanosecond),
+                        "to_timestamp" => DataType::Timestamp(TimeUnit::Nanosecond, None),
+                        _ => return Ok(Transformed::no(e)),
+                    };
+                    wrap(&mut f.args[0], &to, false)?
                 }
                 _ => false,
             };

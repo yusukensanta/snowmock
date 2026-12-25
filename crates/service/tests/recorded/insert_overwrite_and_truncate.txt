@@ -1,0 +1,159 @@
+> CREATE OR REPLACE TABLE ~i2 (id INT, v VARCHAR)
+ok
+
+> INSERT INTO ~i2 VALUES (1, 'a'), (2, 'b'), (3, 'c')
+[{"#rows inserted":3}]
+
+> INSERT OVERWRITE INTO ~i2 VALUES (10, 'x')
+[{"#rows inserted":1}]
+
+> INSERT OVERWRITE INTO ~i2 SELECT 20, 'y' UNION ALL SELECT 21, 'z'
+[{"#rows inserted":2}]
+
+> INSERT OVERWRITE INTO ~i2 (id) VALUES (30)
+[{"#rows inserted":1}]
+
+> SELECT * FROM ~i2 ORDER BY id
+[{"ID":30,"V":null}]
+
+> CREATE OR REPLACE TABLE ~i3 (id INT, v VARCHAR)
+ok
+
+> INSERT INTO ~i3 VALUES (1, 'a'), (2, 'b'), (3, 'c')
+[{"#rows inserted":3}]
+
+> INSERT OVERWRITE INTO ~i3 SELECT id * 10, v FROM ~i3 WHERE id > 1
+[{"#rows inserted":2}]
+
+> SELECT * FROM ~i3 ORDER BY id
+[{"ID":20,"V":"b"},{"ID":30,"V":"c"}]
+
+> INSERT OVERWRITE INTO ~i3 SELECT * FROM ~i3 WHERE FALSE
+[{"#rows inserted":0}]
+
+> SELECT COUNT(*) c FROM ~i3
+[{"C":0}]
+
+> CREATE OR REPLACE TABLE ~i4 (id INT NOT NULL, v VARCHAR(2))
+ok
+
+> INSERT INTO ~i4 VALUES (1, 'a'), (2, 'b')
+[{"#rows inserted":2}]
+
+> INSERT OVERWRITE INTO ~i4 VALUES (3, 'toolong')
+ERR 100078 22000 DML operation to table ~I4 failed on column V with error: String 'toolong' is too long and would be truncated
+
+> INSERT OVERWRITE INTO ~i4 VALUES (NULL, 'c')
+ERR 100072 22000 DML operation to table ~I4 failed on column ID with error: NULL result in a non-nullable column
+
+> INSERT OVERWRITE INTO ~i4 SELECT 'abc', 'c'
+ERR 100038 22018 DML operation to table ~I4 failed on column ID with error: Numeric value 'abc' is not recognized
+
+> INSERT OVERWRITE INTO ~i4 VALUES (1, 'a', 'extra')
+ERR 2020 21S01 SQL compilation error:
+Insert value list does not match column list expecting 2 but got 3
+
+> SELECT * FROM ~i4 ORDER BY id
+[{"ID":1,"V":"a"},{"ID":2,"V":"b"}]
+
+> CREATE OR REPLACE TABLE ~i5 (id INT)
+ok
+
+> CREATE OR REPLACE VIEW ~i5_v AS SELECT id FROM ~i5
+ok
+
+> INSERT OVERWRITE INTO ~no_such_table_i VALUES (1)
+ERR 2003 42S02 SQL compilation error:
+Table '~NO_SUCH_TABLE_I' does not exist or not authorized. Your primary role SNOWMOCK_CLAUDE_ROLE must have at least one privilege granted on TABLE ~NO_SUCH_TABLE_I.
+
+> INSERT OVERWRITE INTO ~i5_v VALUES (1)
+ERR 1759 42601 SQL compilation error:
+INSERT statement's target must be a table
+
+> INSERT INTO OVERWRITE ~i5 VALUES (1)
+ERR 1003 42000 SQL compilation error:
+syntax error line 1 at position 22 unexpected 'SNOWMOCK_CLAUDE_DB'.
+
+> INSERT OVERWRITE ~i5 VALUES (1)
+ERR 1003 42000 SQL compilation error:
+syntax error line 1 at position 17 unexpected 'SNOWMOCK_CLAUDE_DB'.
+
+> INSERT OVERWRITE TABLE ~i5 VALUES (1)
+ERR 1003 42000 SQL compilation error:
+syntax error line 1 at position 17 unexpected 'TABLE'.
+
+> INSERT ~i5 VALUES (1)
+ERR 1003 42000 SQL compilation error:
+syntax error line 1 at position 7 unexpected 'SNOWMOCK_CLAUDE_DB'.
+
+> INSERT INTO TABLE ~i5 VALUES (1)
+ERR 1003 42000 SQL compilation error:
+syntax error line 1 at position 12 unexpected 'TABLE'.
+syntax error line 1 at position 53 unexpected 'VALUES'.
+
+> SELECT COUNT(*) c FROM ~i5
+[{"C":0}]
+
+> DELETE FROM ~i5_v
+ERR 1759 42601 SQL compilation error:
+DELETE statement's target must be a table
+
+> UPDATE ~i5_v SET id = 1
+ERR 1759 42601 SQL compilation error:
+UPDATE statement's target must be a table
+
+> MERGE INTO ~i5_v USING ~i5 s ON i5_v.id = s.id WHEN MATCHED THEN DELETE
+ERR 1759 42601 SQL compilation error:
+MERGE statement's target must be a table
+
+> MERGE INTO ~i5 USING ~i5_v s ON i5.id = s.id WHEN MATCHED THEN UPDATE SET id = 4
+[{"#rows updated":0}]
+snowmock: ERR 2003 42S02 SQL compilation error:
+Object '~I5_V' does not exist or not authorized.
+
+> TRUNCATE TABLE ~i5_v
+ERR 2203 02000 SQL compilation error: Object found is of type 'VIEW', not specified type 'TABLE'.
+
+> TRUNCATE TABLE IF EXISTS ~i5_v
+ERR 2203 02000 SQL compilation error: Object found is of type 'VIEW', not specified type 'TABLE'.
+
+> TRUNCATE TABLE ~i5
+[{"status":"Statement executed successfully."}]
+
+> TRUNCATE ~i5
+[{"status":"Statement executed successfully."}]
+
+> TRUNCATE IF EXISTS ~i5
+[{"status":"Statement executed successfully."}]
+
+> TRUNCATE TABLE ~nope_t
+ERR 2003 42S02 SQL compilation error:
+Table '~NOPE_T' does not exist or not authorized. Your primary role SNOWMOCK_CLAUDE_ROLE must have at least one privilege granted on TABLE ~NOPE_T.
+
+> TRUNCATE TABLE IF EXISTS ~nope_t
+[{"status":"Statement executed successfully."}]
+
+> TRUNCATE TABLE IF EXISTS SNOWMOCK_CLAUDE_DB.NO_SCHEMA_X.nope_t
+ERR 2003 02000 SQL compilation error:
+Schema 'SNOWMOCK_CLAUDE_DB.NO_SCHEMA_X' does not exist or not authorized. Your primary role SNOWMOCK_CLAUDE_ROLE must have USAGE or any other privilege granted on SCHEMA SNOWMOCK_CLAUDE_DB.NO_SCHEMA_X.
+
+> INSERT INTO ~i2 VALUES (1, 'old')
+[{"#rows inserted":1}]
+
+> BEGIN
+[{"status":"Statement executed successfully."}]
+
+> INSERT OVERWRITE INTO ~i2 VALUES (99, 'new')
+[{"#rows inserted":1}]
+
+> ROLLBACK
+[{"status":"Statement executed successfully."}]
+
+> SELECT * FROM ~i2 ORDER BY id
+[{"ID":1,"V":"old"},{"ID":30,"V":null}]
+
+> BEGIN
+[{"status":"Statement executed successfully."}]
+
+> ROLLBACK
+[{"status":"Statement executed successfully."}]
