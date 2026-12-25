@@ -146,8 +146,8 @@ Done when 60% of the core conformance cases pass.
 ### M4 Versions and transactions (#23) 🟡
 
 - ✅ `UPDATE`, `DELETE` and `TRUNCATE TABLE` over one table: a statement writes the whole table as a new version
-- ✅ `MERGE` with `UPDATE`, `DELETE` and `INSERT` clauses ([merge](internals/merge.md)); `ALL BY NAME` is missing
-- ✅ `UPDATE … FROM` and `DELETE … USING` with one source (#420 for several)
+- ✅ `MERGE` with `UPDATE`, `DELETE` and `INSERT` clauses and `ALL BY NAME` ([merge](internals/merge.md))
+- ✅ `UPDATE … FROM` and `DELETE … USING`, with several sources and joins
 - ⬜ Replacing only the partitions that hold changed rows
 - ⬜ Time Travel, retention, `UNDROP TABLE`, `CLONE`
 - ⬜ Reading streams

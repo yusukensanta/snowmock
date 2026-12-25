@@ -1,0 +1,197 @@
+> CREATE OR REPLACE TABLE ~td (id INT, n NUMBER(5,2) DEFAULT 1.5, v VARCHAR(2) DEFAULT 'q', d DATE DEFAULT CURRENT_DATE(), a INT)
+ok
+
+> INSERT INTO ~td (id) VALUES (1)
+[{"#rows inserted":1}]
+
+> UPDATE ~td SET n = 7, v = 'z', d = NULL, a = 3
+[{"#multi-joined rows updated":0,"#rows updated":1}]
+
+> UPDATE ~td t SET n = default, v = Default, d = DEFAULT, a = DEFAULT
+[{"#multi-joined rows updated":0,"#rows updated":1}]
+
+> SELECT id, n, v, d = CURRENT_DATE() AS dd, a FROM ~td
+[{"A":null,"DD":true,"ID":1,"N":1.5,"V":"q"}]
+
+> UPDATE ~td SET id = "DEFAULT"
+ERR 904 42000 SQL compilation error: error line 1 at position 51
+invalid identifier 'DEFAULT'
+
+> MERGE INTO ~td USING (SELECT 5 AS "DEFAULT", 1 AS id) s ON td.id = s.id WHEN MATCHED THEN UPDATE SET a = "DEFAULT"
+[{"#rows updated":1}]
+
+> SELECT a FROM ~td
+[{"A":5}]
+
+> UPDATE ~td SET a = (DEFAULT)
+[{"#multi-joined rows updated":0,"#rows updated":1}]
+
+> SELECT a FROM ~td
+[{"A":null}]
+
+> SELECT * FROM ~td WHERE DEFAULT = 1
+ERR 904 42000 SQL compilation error: error line 1 at position 55
+invalid identifier 'DEFAULT'
+
+> MERGE INTO ~td USING (SELECT 9 AS id) s ON td.id = s.id WHEN NOT MATCHED THEN INSERT (id, n) VALUES (s.id, DEFAULT + 1)
+ERR 904 42000 SQL compilation error: error line 1 at position 138
+invalid identifier 'DEFAULT'
+
+> UPDATE ~td SET id = 1, id = 2 WHERE nope = 1
+ERR 2025 42S21 SQL compilation error:
+duplicate column name 'ID'
+
+> UPDATE ~td SET id = (SELECT 1, 2)
+ERR 2023 22000 SQL compilation error:
+Expression type does not match column data type, expecting NUMBER(38,0) but got ROW(NUMBER(1,0), NUMBER(1,0)) for column ID
+snowmock: ERR SNOWMOCK-0001
+
+> UPDATE ~td SET id = SUM(id)
+ERR 979 42601 SQL compilation error:
+[PSEUDOCOLUMN(VOL_ID)] is not a valid group by expression
+snowmock: ERR SNOWMOCK-0001
+
+> UPDATE ~td SET id = 1 WHERE SUM(id) = 1
+ERR 2035 42601 SQL compilation error:
+Invalid aggregate function in where clause [SUM(TD.ID)]
+snowmock: ERR SNOWMOCK-0001
+
+> DELETE FROM ~td WHERE id = SUM(id)
+ERR 2035 42601 SQL compilation error:
+Invalid aggregate function in where clause [SUM(TD.ID)]
+snowmock: ERR SNOWMOCK-0001
+
+> MERGE INTO ~td USING (SELECT 1 AS id) s ON td.id = s.id AND SUM(s.id) = 1 WHEN MATCHED THEN DELETE
+ERR 2083 42601 SQL compilation error:
+Invalid aggregate function in ON clause [SUM(S.ID)]
+snowmock: ERR SNOWMOCK-0001
+
+> MERGE INTO ~td USING (SELECT 1 AS id) s ON td.id = s.id WHEN MATCHED THEN UPDATE SET n = SUM(s.id)
+ERR 979 42601 SQL compilation error:
+[PSEUDOCOLUMN(VOL_ID)] is not a valid group by expression
+snowmock: ERR SNOWMOCK-0001
+
+> MERGE INTO ~td USING (SELECT 1 AS id) s ON td.id = s.id WHEN MATCHED AND SUM(s.id) = 1 THEN UPDATE SET n = 1
+ERR 979 42601 SQL compilation error:
+[PSEUDOCOLUMN(VOL_ID)] is not a valid group by expression
+snowmock: ERR SNOWMOCK-0001
+
+> MERGE INTO ~td USING (SELECT 1 AS id) s ON td.id = s.id WHEN MATCHED AND 1 THEN UPDATE SET n = 1
+ERR 1044 42P13 SQL compilation error: error line 1 at position 104
+Invalid argument types for function 'IFF': (NUMBER(1,0), NUMBER(1,0), NUMBER(1,0))
+snowmock: [{"#rows updated":1}]
+
+> MERGE INTO ~td USING (SELECT 1 AS id) s ON td.id = s.id WHEN NOT MATCHED AND 'x' THEN INSERT (id) VALUES (1)
+ERR 1044 42P13 SQL compilation error: error line 0 at position -1
+Invalid argument types for function 'IFF': (VARCHAR(1), NUMBER(1,0), NUMBER(1,0))
+snowmock: ERR 100037 22018 Boolean value 'x' is not recognized
+
+> DELETE FROM ~td WHERE id + 1
+ERR 2034 22000 SQL compilation error:
+Invalid data type [NUMBER(38,0)] for predicate [TD.ID + 1]
+snowmock: ERR 2034 22000 SQL compilation error:
+Invalid data type [NUMBER(38,0)] for predicate [...]
+
+> DELETE FROM ~td WHERE v
+ERR 2034 22000 SQL compilation error:
+Invalid data type [VARCHAR(2)] for predicate [TD.V]
+snowmock: ERR 2034 22000 SQL compilation error:
+Invalid data type [VARCHAR(16777216)] for predicate [TD.V]
+
+> DELETE FROM ~td WHERE 1 AND id = 2
+[{"#rows deleted":0}]
+snowmock: ERR SNOWMOCK-0001
+
+> DELETE FROM ~td WHERE id = 1 OR 'x'
+[{"#rows deleted":1}]
+snowmock: ERR SNOWMOCK-0001
+
+> DELETE FROM ~td WHERE d
+ERR 2034 22000 SQL compilation error:
+Invalid data type [DATE] for predicate [TD.D]
+
+> DELETE FROM ~td WHERE UPPER(v)
+ERR 2034 22000 SQL compilation error:
+Invalid data type [VARCHAR(6)] for predicate [UPPER(TD.V)]
+snowmock: ERR 2034 22000 SQL compilation error:
+Invalid data type [VARCHAR(16777216)] for predicate [...]
+
+> DELETE FROM ~td WHERE 'true'
+ERR 2034 22000 SQL compilation error:
+Invalid data type [VARCHAR(4)] for predicate ['true']
+
+> DELETE FROM ~td WHERE NOT 0
+[{"#rows deleted":0}]
+snowmock: ERR SNOWMOCK-0001
+
+> SELECT COUNT(*) c FROM ~td
+[{"C":0}]
+snowmock: [{"C":1}]
+
+> CREATE OR REPLACE TABLE ~rw (i INT, n NUMBER(10,2), f FLOAT, s VARCHAR, b BOOLEAN, d DATE, t TIME, ntz TIMESTAMP_NTZ, t0 TIME(0), n3 TIMESTAMP_NTZ(3), nul INT)
+ok
+
+> INSERT INTO ~rw SELECT 1, 1.5, 2.5, 'a"b', TRUE, '2024-02-29', '13:14:15.123', '2024-02-29 13:14:15.123', '13:14:15', '2024-02-29 13:14:15.123', NULL
+[{"#rows inserted":1}]
+
+> MERGE INTO ~rw USING (SELECT 1 AS id UNION ALL SELECT 1) s ON rw.i = s.id WHEN MATCHED THEN UPDATE SET n = 1
+ERR 100090 42P18 Duplicate row detected during DML action
+Row Values: [1, 150, 2.5, "a"b", 1, 19782, 47655123000000, 1709212455123000000, 47655, 1709212455123, NULL]
+
+> CREATE OR REPLACE TABLE ~co (id INT, s VARCHAR)
+ok
+
+> INSERT INTO ~co VALUES (1, 'x'), (2, '7'), (3, '8')
+[{"#rows inserted":3}]
+
+> MERGE INTO ~co USING (SELECT 1 AS id, 'q' AS v UNION ALL SELECT 2, '5') s ON co.id = s.id WHEN MATCHED AND s.v::INT = 5 AND s.id = 2 THEN UPDATE SET s = 'hit'
+ERR 100038 22018 Numeric value 'q' is not recognized
+
+> MERGE INTO ~co USING (SELECT 1 AS id, 'q' AS v UNION ALL SELECT 2, '5') s ON co.id = s.id WHEN MATCHED AND s.id = 2 THEN UPDATE SET s = s.v::INT + 1
+ERR 100038 22018 Numeric value 'q' is not recognized
+snowmock: [{"#rows updated":1}]
+
+> MERGE INTO ~co USING (SELECT 1 AS id, 'q' AS v UNION ALL SELECT 2, '5') s ON co.id = s.id WHEN MATCHED AND s.id = 2 AND (s.v::INT = 6 OR s.v::INT = 5) THEN UPDATE SET s = 'or'
+[{"#rows updated":1}]
+
+> SELECT * FROM ~co ORDER BY id
+[{"ID":1,"S":"x"},{"ID":2,"S":"or"},{"ID":3,"S":"8"}]
+
+> UPDATE ~co SET ~co.s = 'x'
+ERR 1003 42000 SQL compilation error:
+syntax error line 1 at position 77 unexpected '.'.
+
+> UPDATE ~co SET s = 'y' FROM (SELECT 1 AS id) s WHERE ~co.id = s.id
+[{"#multi-joined rows updated":0,"#rows updated":1}]
+
+> DELETE FROM ~co WHERE id = 1 LIMIT 1
+ERR 1003 42000 SQL compilation error:
+syntax error line 1 at position 60 unexpected 'LIMIT'.
+
+> DELETE FROM ~co WHERE id = 1 ORDER BY id
+ERR 1003 42000 SQL compilation error:
+syntax error line 1 at position 60 unexpected 'ORDER'.
+
+> UPDATE ~co SET s = 'x' WHERE id = 1 LIMIT 1
+ERR 1003 42000 SQL compilation error:
+syntax error line 1 at position 67 unexpected 'LIMIT'.
+
+> DELETE FROM ~co USING (SELECT 1 AS id) s WHERE co.id = s.id LIMIT 1
+ERR 1003 42000 SQL compilation error:
+syntax error line 1 at position 91 unexpected 'LIMIT'.
+
+> TRUNCATE TABLE SNOWMOCK_CLAUDE_DB.NO_SCHEMA_X.nope_t
+ERR 2003 02000 SQL compilation error:
+Schema 'SNOWMOCK_CLAUDE_DB.NO_SCHEMA_X' does not exist or not authorized. Your primary role SNOWMOCK_CLAUDE_ROLE must have USAGE or any other privilege granted on SCHEMA SNOWMOCK_CLAUDE_DB.NO_SCHEMA_X.
+
+> SELECT (SELECT id FROM ~co) AS x
+ERR 90150 22000 Single-row subquery returns more than one row.
+
+> SELECT (SELECT s FROM ~co b WHERE b.id = a.id) AS x FROM ~co a
+ERR 2031 42601 SQL compilation error:
+Unsupported subquery type cannot be evaluated at line 1, position 8
+snowmock: ERR 2031 42601 SQL compilation error:
+Unsupported subquery type cannot be evaluated at line 0, position 0
+
+> SELECT * FROM ~co ORDER BY id
+[{"ID":1,"S":"y"},{"ID":2,"S":"or"},{"ID":3,"S":"8"}]
