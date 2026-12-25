@@ -59,6 +59,9 @@ pub struct Merged {
     pub updated: u64,
     /// Target rows that were left out.
     pub deleted: u64,
+    /// Target rows that got new values and that more than one source row
+    /// would have changed; counted in `updated` too.
+    pub multi_joined: u64,
     /// The partitions of the table's new version, for the catalog. Empty
     /// when no row changed (the version stays) and when no row is left.
     pub partitions: Vec<PartitionInfo>,
@@ -152,8 +155,9 @@ enum Origin {
 }
 
 /// What the joined rows seen so far make of one target row: the joined row
-/// that decides, and the clause that takes it, if one does.
-type Fate = (usize, Option<usize>);
+/// that decides, the clause that takes it, if one does, and whether a clause
+/// takes more than one of the target row's joined rows.
+type Fate = (usize, Option<usize>, bool);
 
 /// What becomes of each target row, by its number, and the joined rows that
 /// become new rows, each with its clause.
@@ -192,10 +196,10 @@ fn fates(
         }
         let fate = targets
             .entry(row_numbers.value(joined))
-            .or_insert((joined, None));
+            .or_insert((joined, None, false));
         let before = fate.1.and_then(|n| merge.actions.get(n));
         match (before, action) {
-            (None, Some(_)) => *fate = (joined, clause),
+            (None, Some(_)) => *fate = (joined, clause, false),
             // Deleted by several source rows is deleted once.
             (Some(before), Some(action))
                 if merge.error_on_nondeterministic
@@ -203,8 +207,10 @@ fn fates(
             {
                 return Err(duplicate_row());
             }
-            // No clause takes this joined row, or the first one is used.
-            _ => {}
+            // The first one is used.
+            (Some(_), Some(_)) => fate.2 = true,
+            // No clause takes this joined row.
+            (_, None) => {}
         }
     }
     Ok((targets, inserts))
@@ -233,6 +239,7 @@ fn merged(
         inserted: u64::try_from(inserts.len()).unwrap_or(u64::MAX),
         updated: 0,
         deleted: 0,
+        multi_joined: 0,
         partitions: Vec::new(),
         scan: ScanStats::default(),
     };
@@ -241,18 +248,20 @@ fn merged(
     let mut written: Vec<Vec<usize>> = vec![Vec::new(); merge.actions.len()];
     let changes = targets
         .into_values()
-        .map(|(joined, clause)| (clause, joined))
+        .map(|(joined, clause, several)| (clause, joined, several))
         .chain(
             inserts
                 .into_iter()
-                .map(|(clause, joined)| (Some(clause), joined)),
+                .map(|(clause, joined)| (Some(clause), joined, false)),
         );
-    for (clause, joined) in changes {
+    for (clause, joined, several) in changes {
         match clause.and_then(|n| merge.actions.get(n).map(|action| (n, action))) {
             None => rows.push(Origin::Kept(joined)),
             Some((_, MergeAction::Delete)) => counts.deleted += 1,
             Some((n, action)) => {
-                counts.updated += u64::from(matches!(action, MergeAction::Update(_)));
+                let update = matches!(action, MergeAction::Update(_));
+                counts.updated += u64::from(update);
+                counts.multi_joined += u64::from(update && several);
                 rows.push(Origin::Written(n, joined, written[n].len()));
                 written[n].push(joined);
             }
@@ -482,6 +491,16 @@ mod tests {
                 ("100090", "42P18")
             );
             // Allowed: the first of them is used.
+            let multi = merged(
+                &target(),
+                &upsert(false),
+                &joined(&rows),
+                Tz::from_str_utc(),
+            )
+            .unwrap()
+            .0
+            .multi_joined;
+            assert_eq!(multi, u64::from(first == 1));
             let (counts, rows) = run(&upsert(false), &rows).unwrap();
             let expected: &[&str] = if first == 0 {
                 &["2|b"]

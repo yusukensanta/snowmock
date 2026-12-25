@@ -35,7 +35,8 @@ use sqlparser::ast::{
     Assignment, Expr, Ident, Merge as ParsedMerge, MergeAction, MergeClause as ParsedClause,
     MergeClauseKind, MergeInsertExpr, MergeInsertKind, MergeUpdateExpr, MergeUpdateKind,
     ObjectNamePart, Query, SetExpr, Statement, TableAlias, TableFactor, TableWithJoins,
-    Value as AstValue, Visit, VisitMut, VisitorMut, visit_expressions, visit_expressions_mut,
+    UpdateTableFromKind, Value as AstValue, Visit, VisitMut, VisitorMut, visit_expressions,
+    visit_expressions_mut,
 };
 
 use crate::names::{ObjName, canon, obj_name};
@@ -65,9 +66,44 @@ pub enum MergeClause {
     },
 }
 
-/// A compiled `MERGE`.
+/// The statement a [`Merge`] was written as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MergeStatement {
+    /// `MERGE`.
+    Merge,
+    /// `UPDATE … FROM`: one clause, which updates the matched rows.
+    Update,
+    /// `DELETE … USING`: one clause, which deletes the matched rows.
+    Delete,
+}
+
+impl MergeStatement {
+    /// The statement's first word.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Merge => "MERGE",
+            Self::Update => "UPDATE",
+            Self::Delete => "DELETE",
+        }
+    }
+
+    /// The statement in an error message.
+    fn described(self) -> &'static str {
+        match self {
+            Self::Merge => "a MERGE",
+            Self::Update => "an UPDATE ... FROM",
+            Self::Delete => "a DELETE ... USING",
+        }
+    }
+}
+
+/// A compiled `MERGE`, or an `UPDATE … FROM` or a `DELETE … USING`, which
+/// join their table with a source in the same way.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Merge {
+    /// How the statement was written.
+    pub statement: MergeStatement,
     /// The table to change.
     pub table: ObjName,
     /// The `WHEN` clauses, in order.
@@ -114,7 +150,7 @@ impl VisitorMut for Slots {
 }
 
 /// Gives every `?` its position as `:n`, in the order of the statement.
-fn number_placeholders(statement: &mut Statement) {
+pub(crate) fn number_placeholders(statement: &mut impl VisitMut) {
     let mut positions = Positions::new();
     let _ = visit_expressions_mut(statement, |e| {
         if let Expr::Value(v) = e
@@ -129,7 +165,7 @@ fn number_placeholders(statement: &mut Statement) {
 }
 
 /// The name the source's columns are qualified with.
-fn source_qualifier(source: &TableFactor) -> SfResult<Ident> {
+fn source_qualifier(source: &TableFactor, statement: &str) -> SfResult<Ident> {
     match source {
         TableFactor::Table {
             alias: Some(TableAlias { name, .. }),
@@ -147,7 +183,7 @@ fn source_qualifier(source: &TableFactor) -> SfResult<Ident> {
         },
         TableFactor::Derived { alias: None, .. } => Ok(Ident::with_quote('"', USING)),
         other => Err(SfError::not_supported(format!(
-            "MERGE ... USING anything but a table or a subquery ('{other}')"
+            "{statement} with a source that is neither a table nor a subquery ('{other}')"
         ))),
     }
 }
@@ -159,6 +195,18 @@ fn has_window(tree: &impl Visit) -> bool {
         _ => ControlFlow::Continue(()),
     })
     .is_break()
+}
+
+/// Whether an expression has a subquery.
+fn has_query(expr: &Expr) -> bool {
+    struct Queries;
+    impl sqlparser::ast::Visitor for Queries {
+        type Break = ();
+        fn pre_visit_query(&mut self, _: &Query) -> ControlFlow<()> {
+            ControlFlow::Break(())
+        }
+    }
+    expr.visit(&mut Queries).is_break()
 }
 
 /// One clause as the template needs it.
@@ -187,6 +235,11 @@ fn update(update: MergeUpdateExpr, target: &Ident) -> SfResult<(MergeClause, Vec
     if update_predicate.is_some() || delete_predicate.is_some() {
         return Err(SfError::not_supported("MERGE ... UPDATE ... WHERE"));
     }
+    set(assignments, target)
+}
+
+/// The columns `SET` assigns, and their new values.
+fn set(assignments: Vec<Assignment>, target: &Ident) -> SfResult<(MergeClause, Vec<Expr>)> {
     let mut columns = Vec::with_capacity(assignments.len());
     let mut values = Vec::with_capacity(assignments.len());
     for Assignment {
@@ -421,6 +474,75 @@ pub(crate) fn unparsed(sql: &str) -> Option<SfError> {
         .then(|| SfError::not_supported("MERGE ... ALL BY NAME"))
 }
 
+/// The parts of a statement that joins its table with a source.
+struct Parts {
+    statement: MergeStatement,
+    /// The table to change.
+    table: TableWithJoins,
+    source: TableFactor,
+    /// The condition that joins them.
+    on: Expr,
+}
+
+impl Parts {
+    /// The name the target's columns are qualified with.
+    fn target(&self) -> SfResult<Ident> {
+        dml::target(&self.table, self.statement.name()).map(|(_, qualifier)| qualifier)
+    }
+
+    /// The compiled statement, with `clauses`.
+    fn compile(self, clauses: Vec<Clause>, sql: &str) -> SfResult<Compiled> {
+        let statement = self.statement.name();
+        let (name, target) = dml::target(&self.table, statement)?;
+        let using = source_qualifier(&self.source, statement)?;
+        // Both are written into the template's text.
+        if let Some(odd) = [&target, &using]
+            .into_iter()
+            .find(|q| !matches!(q.quote_style, None | Some('"')))
+        {
+            return Err(SfError::not_supported(format!(
+                "{statement} with the alias {odd}"
+            )));
+        }
+        let windows = clauses
+            .iter()
+            .flat_map(|c| c.condition.iter().chain(&c.values))
+            .any(has_window);
+        if windows || has_window(&self.on) {
+            // It would be computed over all joined rows, not those of its clause.
+            return Err(SfError::not_supported(format!(
+                "a window function in {}",
+                self.statement.described()
+            )));
+        }
+        if has_query(&self.on) {
+            // The engine doesn't plan a subquery in an outer join's condition.
+            return Err(SfError::not_supported(format!(
+                "a subquery in the condition that joins the tables of {}",
+                self.statement.described()
+            )));
+        }
+        if canon(&using) == canon(&target) {
+            return Err(SfError::not_supported(format!(
+                "{statement} whose target and source are both named '{target}'"
+            )));
+        }
+        let query = joined(
+            self.table.relation,
+            self.source,
+            self.on,
+            &clauses,
+            (&target, &using),
+        )?;
+        Ok(Compiled::Merge(Box::new(Merge {
+            statement: self.statement,
+            table: name,
+            clauses: clauses.into_iter().map(|c| c.action).collect(),
+            source: SqlQuery::new(query, sql),
+        })))
+    }
+}
+
 /// `MERGE INTO t USING s ON … WHEN …`.
 pub(crate) fn merge(mut statement: Statement, sql: &str) -> SfResult<Compiled> {
     number_placeholders(&mut statement);
@@ -442,37 +564,85 @@ pub(crate) fn merge(mut statement: Statement, sql: &str) -> SfResult<Compiled> {
             "MERGE with anything but INTO, USING, ON and WHEN clauses",
         ));
     }
-    let table = TableWithJoins {
-        relation: table,
-        joins: Vec::new(),
+    let parts = Parts {
+        statement: MergeStatement::Merge,
+        table: TableWithJoins {
+            relation: table,
+            joins: Vec::new(),
+        },
+        source,
+        on: *on,
     };
-    let (name, target) = dml::target(&table, "MERGE")?;
-    let using = source_qualifier(&source)?;
-    // Both are written into the template's text.
-    if let Some(odd) = [&target, &using]
-        .into_iter()
-        .find(|q| !matches!(q.quote_style, None | Some('"')))
-    {
-        return Err(SfError::not_supported(format!(
-            "MERGE with the alias {odd}"
-        )));
+    let clauses = clauses(parsed, &parts.target()?)?;
+    parts.compile(clauses, sql)
+}
+
+/// The one table or subquery after `FROM` or `USING`.
+fn one_source(mut sources: Vec<TableWithJoins>, clause: &str) -> SfResult<TableFactor> {
+    match (sources.pop(), sources.is_empty()) {
+        (Some(TableWithJoins { relation, joins }), true) if joins.is_empty() => Ok(relation),
+        _ => Err(SfError::not_supported(format!(
+            "{clause} with several tables or a join"
+        ))),
     }
-    if has_window(on.as_ref()) || parsed.iter().any(has_window) {
-        // It would be computed over all joined rows, not those of its clause.
-        return Err(SfError::not_supported("a window function in a MERGE"));
-    }
-    if canon(&using) == canon(&target) {
-        return Err(SfError::not_supported(format!(
-            "MERGE whose target and source are both named '{target}'"
-        )));
-    }
-    let clauses = clauses(parsed, &target)?;
-    let query = joined(table.relation, source, *on, &clauses, (&target, &using))?;
-    Ok(Compiled::Merge(Box::new(Merge {
-        table: name,
-        clauses: clauses.into_iter().map(|c| c.action).collect(),
-        source: SqlQuery::new(query, sql),
-    })))
+}
+
+/// `UPDATE t SET … FROM s [WHERE …]`: a `MERGE` that updates every target
+/// row the condition joins with a source row. The caller has numbered the
+/// placeholders ([`number_placeholders`]).
+pub(crate) fn update_from(
+    table: TableWithJoins,
+    assignments: Vec<Assignment>,
+    from: UpdateTableFromKind,
+    selection: Option<Expr>,
+    sql: &str,
+) -> SfResult<Compiled> {
+    let UpdateTableFromKind::AfterSet(from) = from else {
+        return Err(SfError::not_supported("UPDATE ... FROM before SET"));
+    };
+    let parts = Parts {
+        statement: MergeStatement::Update,
+        table,
+        source: one_source(from, "UPDATE ... FROM")?,
+        on: selection.unwrap_or_else(always),
+    };
+    let (action, values) = set(assignments, &parts.target()?)?;
+    let clause = Clause {
+        matched: true,
+        condition: None,
+        action,
+        values,
+    };
+    parts.compile(vec![clause], sql)
+}
+
+/// `DELETE FROM t USING s [WHERE …]`: a `MERGE` that deletes every target
+/// row the condition joins with a source row. The caller has numbered the
+/// placeholders ([`number_placeholders`]).
+pub(crate) fn delete_using(
+    table: TableWithJoins,
+    using: Vec<TableWithJoins>,
+    selection: Option<Expr>,
+    sql: &str,
+) -> SfResult<Compiled> {
+    let parts = Parts {
+        statement: MergeStatement::Delete,
+        table,
+        source: one_source(using, "DELETE ... USING")?,
+        on: selection.unwrap_or_else(always),
+    };
+    let clause = Clause {
+        matched: true,
+        condition: None,
+        action: MergeClause::Delete,
+        values: Vec::new(),
+    };
+    parts.compile(vec![clause], sql)
+}
+
+/// The condition of a statement without `WHERE`.
+fn always() -> Expr {
+    Expr::value(AstValue::Boolean(true))
 }
 
 #[cfg(test)]

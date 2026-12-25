@@ -65,7 +65,7 @@ References: [Parameters](https://docs.snowflake.com/en/sql-reference/parameters)
 ## Differences
 
 - `ALTER ACCOUNT SET …` is not supported yet, so the account level always shows defaults.
-- Of the session's parameters, only `TIMEZONE`, `WEEK_START` and `WEEK_OF_YEAR_POLICY` ([weeks](weeks.md)) and `ERROR_ON_NONDETERMINISTIC_MERGE` ([merge](merge.md)) change behaviour. The others (`AUTOCOMMIT` and `QUERY_TAG` included) only change what `SHOW PARAMETERS` reports.
+- Of the session's parameters, only `TIMEZONE`, `WEEK_START` and `WEEK_OF_YEAR_POLICY` ([weeks](weeks.md)) and `ERROR_ON_NONDETERMINISTIC_MERGE` and `ERROR_ON_NONDETERMINISTIC_UPDATE` ([merge](merge.md)) change behaviour. The others (`AUTOCOMMIT` and `QUERY_TAG` included) only change what `SHOW PARAMETERS` reports.
 - `ALTER SESSION` (#255):
   - Some parameters have rules on Snowflake that snowmock does not check, so it accepts any string: `BINARY_OUTPUT_FORMAT` (`002104`), `LOG_LEVEL` (`394007`), `TIMESTAMP_TYPE_MAPPING` and `S3_STAGE_VPCE_DNS_NAME` (`001008`). Login and DDL don't check them either.
   - Snowflake stores some odd values that snowmock rejects as syntax errors: `('x')` is stored as `TOK_CONSTANT_LIST`, `:1` as `:` and `x'41'` as written.

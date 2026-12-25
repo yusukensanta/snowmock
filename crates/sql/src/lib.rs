@@ -51,7 +51,7 @@ use sqlparser::ast::Statement;
 pub use generic::ObjectAlter;
 pub use identifier_fn::{Named, resolve_identifiers};
 pub use limits::{is_large, stack_size};
-pub use merge::{Merge, MergeClause};
+pub use merge::{Merge, MergeClause, MergeStatement};
 pub use names::ObjName;
 pub use placeholder::Placeholder;
 pub use query::{
