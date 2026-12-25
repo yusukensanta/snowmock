@@ -18,6 +18,7 @@
 
 mod aggregates;
 mod arith;
+mod as_text;
 mod average;
 mod branches;
 mod cast;
@@ -102,7 +103,7 @@ use snowmock_core::{SfError, SfResult, SfType, Timestamp, Value};
 use snowmock_storage::{PartitionInfo, PartitionStore};
 use tokio::runtime::Handle;
 
-pub use held::HeldTable;
+pub use held::{HeldColumn, HeldTable};
 pub use merge::{Merge, MergeAction, Merged};
 pub use sequence::Sequences;
 pub use table::ScanStats;
@@ -735,6 +736,7 @@ fn context(
             Arc::new(number_funcs::Planner::new()),
         ])
         .with_default_features()
+        .with_analyzer_rule(Arc::new(as_text::Rule))
         .with_optimizer_rules(optimizer_rules())
         .with_physical_optimizer_rules(guard::physical_optimizer_rules())
         .with_statistics_registry(exact_statistics::registry())
@@ -932,6 +934,7 @@ async fn plan(
         .and_then(plan_widths::widest)
         .and_then(coerce::rewrite)
         .and_then(|p| ltz::rewrite(p, time_zone, columns))
+        .and_then(|p| as_text::exact_cells(p, columns))
         .map_err(|e| engine_error(&e))?;
     Ok(DataFrame::new(state, plan))
 }
@@ -3878,17 +3881,17 @@ mod tests {
         check_typed(
             "from (select cast(1e30 as double) f, cast(2024 as decimal(4,0)) y)",
             &[
-                ("coalesce(y, f)", "FLOAT", "2024.0"),
-                ("coalesce(f, y)", "FLOAT", "1e30"),
-                ("nvl(y, f)", "FLOAT", "2024.0"),
-                ("iff(false, y, f)", "FLOAT", "1e30"),
+                ("coalesce(y, f)", "FLOAT", "2024"),
+                ("coalesce(f, y)", "FLOAT", "1e+30"),
+                ("nvl(y, f)", "FLOAT", "2024"),
+                ("iff(false, y, f)", "FLOAT", "1e+30"),
                 (
                     "snowmock_case(case when true then y else f end)",
                     "FLOAT",
-                    "2024.0",
+                    "2024",
                 ),
-                ("greatest(y, f)", "FLOAT", "1e30"),
-                ("least(y, f)", "FLOAT", "2024.0"),
+                ("greatest(y, f)", "FLOAT", "1e+30"),
+                ("least(y, f)", "FLOAT", "2024"),
                 ("y = f", "BOOLEAN", "false"),
                 ("y < f", "BOOLEAN", "true"),
                 ("y in (f)", "BOOLEAN", "false"),
@@ -4002,7 +4005,7 @@ mod tests {
             (&union, "x % 2", &["0.25", "0.5", "0.5", "1.5"]),
             (&reversed, "x / 2", &["0.125", "0.75", "1.25", "1.25"]),
             (&with_null, "x + 1", &["1.25", "2.5", "3.5", "3.5", "NULL"]),
-            (&with_zero, "x + 1", &["1.0", "1.25", "2.5", "3.5", "3.5"]),
+            (&with_zero, "x + 1", &["1", "1.25", "2.5", "3.5", "3.5"]),
             (&intersect, "x / 2", &["1.25"]),
             (&except, "x / 2", &["0.125"]),
         ];
@@ -4018,7 +4021,7 @@ mod tests {
             ("sum(x - 1)", "2.75"),
             ("sum(x) * 2", "13.5"),
             ("avg(x) * 4", "6.75"),
-            ("median(x) * 2", "4.0"),
+            ("median(x) * 2", "4"),
         ] {
             let got = doubles(&engine, &union, expr);
             assert_eq!(got, [expected], "{expr}");
