@@ -34,7 +34,7 @@ References: [GRANT OWNERSHIP](https://docs.snowflake.com/en/sql-reference/sql/gr
    - `granted_by` is the session's current role.
    - A role granted to a role or a user is stored as `USAGE` on the role, which is how `SHOW GRANTS TO ROLE` shows it. The clauses `WITH GRANT OPTION` (to a role only), `GRANT OPTION FOR`, `RESTRICT` and `CASCADE` are accepted as in Snowflake; the last two change nothing. A cycle is `003010`.
    - `GRANT OWNERSHIP` changes the `owner` of the objects, all or none. A grant on one of them stops it (`003036`) without a clause, except where the role owns the object already. `ON FUTURE` is refused (`SNOWMOCK-0001`).
-   - `DROP ROLE` and `CREATE OR REPLACE ROLE` make the current role the owner of what the role owned, and `ALTER ROLE … RENAME` the new name; a session whose role is renamed goes on under the new name. A stored role with a system role's name owns nothing: the system role is still there.
+   - `DROP ROLE` and `CREATE OR REPLACE ROLE` make the current role the owner of what the role owned, and `ALTER ROLE … RENAME` the new name; the session that renames its own role goes on under the new name. A stored role with a system role's name owns nothing: the system role is still there.
 4. **Store (`snowmock-catalog`, `grant.rs`).** `MetadataStore` has `grant`, `revoke` and `grants`, and `transfer` and `reassign` for owners. A grant is a privilege, a securable (the account, an object's key, or a future rule for a type in a schema or database), a grantee (role or user), the grant option, the grantor and the time. Both stores keep one list in the order granted and change it with the same functions ([ADR 0014](../adr/0014-grants-in-the-catalog.md)):
    - a dropped or replaced object, schema or database takes the grants on it and in it;
    - a dropped role takes the grants to it and the grants of it; a dropped user takes the roles granted to the user;
@@ -61,11 +61,12 @@ Both statements report the `statementTypeId` recorded for `GRANT ROLE` and `REVO
 - `SHOW GRANTS ON ACCOUNT` lists only what was granted. Snowflake also lists the privileges its system roles have from the start. In the same way the forms for roles leave out that the system roles are granted to each other; the test for a cycle knows it.
 - Privileges can't be granted to users (`SNOWMOCK-0001`, #433). In Snowflake they can, and `SHOW GRANTS TO USER` lists them and what belongs to the user's personal database, which snowmock doesn't have.
 - `expires_on` is always NULL, and timed grants of a role are refused.
-- The system roles aren't stored, so `CREATE ROLE`, `DROP ROLE` and a rename take their names like any other. Once `sysadmin` is stored that way, dropping or replacing it drops the grants to it and of it.
+- The system roles aren't stored, so `CREATE ROLE`, `DROP ROLE` and a rename take their names like any other. Once `sysadmin` is stored that way, dropping or replacing it drops the grants to it and of it, and renaming it takes them along. What the system role owns stays.
 - The session's own user can be granted roles without being a stored user. It still doesn't appear in `SHOW USERS`, and `… ON USER` doesn't find it.
 - `CREATE OR REPLACE TABLE … COPY GRANTS` is not supported (`SNOWMOCK-0001`), so a replaced table never loses its grants silently. `CREATE OR REPLACE VIEW … COPY GRANTS` is still accepted, and the view's grants are dropped (#431).
 - `GRANT OWNERSHIP ON FUTURE …`, and of a system role, is refused (`SNOWMOCK-0001`).
-- Two sessions that change the same grants or object at the same moment can both succeed where Snowflake would let one fail: the checks and the change are two steps. A grant to or of a role made while another session drops the role is stored, and a later role of that name has it.
+- Another session that uses a role goes on with the old name when the role is renamed, and what it creates then belongs to a role that doesn't exist.
+- Two sessions that change the same grants or object at the same moment can both succeed where Snowflake would let one fail: the checks and the change are two steps. So are the change of a role and that of the owner of its objects. A grant to or of a role made while another session drops the role is stored, and a later role of that name has it.
 - No conformance cases exist yet, so these commands are L2.
 
 ## Recorded on Snowflake
