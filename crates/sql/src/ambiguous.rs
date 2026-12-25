@@ -822,7 +822,7 @@ mod tests {
                 "select 1 from (select * from a, b) q where exists \
                  (select 1 from t, lateral (select max(b.y) v from b where b.id = x) k)",
                 "select k.v from a join b using (id), \
-                 lateral (select max(y) v from (select y from b) where y = id) k",
+                 lateral (select max(y) v from (select y from b) where y = a.id) k",
             ],
         );
     }
