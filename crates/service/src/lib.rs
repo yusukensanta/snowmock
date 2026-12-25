@@ -8319,7 +8319,6 @@ mod tests {
             run(&svc, &token, sql);
             assert_eq!(rows("select x from b"), [[Value::Binary(bytes)]], "{sql}");
         }
-        run(&svc, &token);
     }
 
     #[test]
