@@ -384,6 +384,22 @@ impl CatalogExec<'_> {
         columns: &[String],
         source: SqlQuery,
     ) -> SfResult<Output> {
+        self.insert(table, columns, source, false)
+    }
+
+    /// `INSERT`: the engine writes the source's rows into new partitions,
+    /// which the catalog appends to the table. With `overwrite` they become
+    /// the table's only ones instead, and its load history is emptied as by a
+    /// `TRUNCATE`: the next version has the new rows alone. The source reads
+    /// the version before it, and nothing changes when the engine can't write
+    /// the new rows.
+    pub(crate) fn insert(
+        &self,
+        table: &ObjName,
+        columns: &[String],
+        source: SqlQuery,
+        overwrite: bool,
+    ) -> SfResult<Output> {
         let (target, input) = self.table_input(table, "INSERT")?;
         let mut positions = insert_positions(&target, columns)?;
         let bound = self.bound_rows(&source)?;
@@ -441,7 +457,14 @@ impl CatalogExec<'_> {
         )?;
         let [d, s, t] = &input.name;
         let parts = self.catalog_partitions(inserted.partitions);
-        self.store.add_partitions((d, s, t), parts).map_err(|e| {
+        let written = if overwrite {
+            self.store
+                .replace_partitions((d, s, t), None, parts)
+                .and_then(|_| self.store.clear_loads((d, s, t)))
+        } else {
+            self.store.add_partitions((d, s, t), parts)
+        };
+        written.map_err(|e| {
             if e.code == "002003" {
                 does_not_exist("Table", t)
             } else {
