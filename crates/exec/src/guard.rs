@@ -630,6 +630,7 @@ fn tried_call(mut call: ScalarFunction, schema: &DFSchema) -> Result<Transformed
             | "snowmock_cast_binary"
             | "snowmock_to_ltz"
             | "snowmock_ltz_cast"
+            | "snowmock_zulu"
             | "split_part"
             | "sqrt"
             | "power"
@@ -661,7 +662,7 @@ fn tried_call(mut call: ScalarFunction, schema: &DFSchema) -> Result<Transformed
             call.args.push(constant(true));
             Transformed::yes(Expr::ScalarFunction(call))
         }
-        ("snowmock_to_ltz" | "snowmock_ltz_cast", [from]) => {
+        ("snowmock_to_ltz" | "snowmock_ltz_cast" | "snowmock_zulu", [from]) => {
             match crate::ltz::tried(&call.func, from) {
                 Some(func) => {
                     call.func = Arc::new(func);
@@ -702,7 +703,9 @@ fn tried_call(mut call: ScalarFunction, schema: &DFSchema) -> Result<Transformed
 }
 
 /// Functions that are NULL if an argument is, beside the parts of dates.
-const STRICT: [&str; 25] = [
+const STRICT: [&str; 27] = [
+    "snowmock_zulu",
+    "snowmock_text",
     "power",
     "split_part",
     "snowmock_cast_varchar",
@@ -1092,8 +1095,9 @@ fn guard_first(filter: Filter) -> Result<Transformed<LogicalPlan>> {
 
 /// Functions that have a result for all arguments and that Snowflake evaluates
 /// where they are written.
-const PLAIN: [&str; 43] = [
+const PLAIN: [&str; 44] = [
     BETWEEN,
+    "snowmock_text",
     "snowmock_try_ltz_cast",
     EARLY,
     "coalesce",
@@ -2427,7 +2431,7 @@ mod tests {
             ("s::timestamp_tz is not null", Date),
             ("to_date(s) > '2024-05-01'", Date),
             ("try_cast(s as date) > '2024-05-01'", Text),
-            ("try_cast(s as time) > '01:00'", Plain),
+            ("try_cast(s as time) > '01:00'", Text),
             ("try_cast(s as timestamp_ntz) > '2024-05-01'", Text),
             ("try_cast(s as timestamp_ltz) > '2024-05-01'", Plain),
             ("try_cast(s as timestamp_tz) is not null", Plain),

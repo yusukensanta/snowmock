@@ -1,8 +1,8 @@
 """DELETE, UPDATE and TRUNCATE TABLE: each writes a new table version; no partition is edited.
 
-The result shapes (column names, the status text) and the errors are snowmock's
-best knowledge of Snowflake; they are not recorded from a real account yet. The
-statement type ids, which make `rowcount` the number of changed rows, are.
+The result shapes (column names, the status text), the errors and the statement
+type ids, which make `rowcount` the number of changed rows, are recorded from
+Snowflake (docs/internals/micro-partitions.md).
 """
 
 from datetime import date
@@ -174,7 +174,7 @@ def test_changes_survive_columns_added_and_dropped(cur):
         ("update orders set price = nope", 904),
         # Values: the errors INSERT gives.
         ("update orders set id = null where id = 1", 100072),
-        ("update orders set note = 'much too long'", 100074),
+        ("update orders set note = 'much too long'", 100078),
         ("update orders set price = 'abc'", 100038),
         ("update orders set day = 'not a date'", 100040),
     ],
@@ -191,16 +191,16 @@ def test_errors_and_nothing_changes(cur, sql, errno):
     ]
 
 
-@pytest.mark.parametrize(
-    "sql",
-    [
-        "delete from orders using orders o, orders p where orders.id = o.id",
-        "update orders set price = o.price from orders o join orders p on true where orders.id = o.id",
-        "update orders set (price, note) = (1, 'x')",
-    ],
-)
-def test_forms_out_of_scope_say_so(cur, sql):
+def test_several_sources_and_forms_snowflake_refuses(cur):
+    cur.execute(
+        "update orders set price = o.price from orders o join orders p on o.id = p.id "
+        "where orders.id = o.id + 1 and p.id = 1"
+    )
+    assert cur.fetchall() == [(1, 0)]
+    cur.execute("delete from orders using orders o, orders p where orders.id = o.id and p.id = o.id and p.id > 3")
+    assert cur.fetchall() == [(1,)]
+    assert ids(cur) == [1, 2, 3]
     with pytest.raises(DatabaseError) as err:
-        cur.execute(sql)
-    assert "not supported" in str(err.value).lower() or "SNOWMOCK-0001" in str(err.value), err.value
-    assert ids(cur) == [1, 2, 3, 4]
+        cur.execute("update orders set (price, note) = (1, 'x')")
+    assert err.value.errno == 1003
+

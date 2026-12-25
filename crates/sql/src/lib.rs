@@ -22,6 +22,7 @@ mod ambiguous;
 mod ctes;
 mod ddl;
 mod dml;
+mod dml_errors;
 mod generic;
 pub mod grant;
 mod identifier_fn;
@@ -55,7 +56,7 @@ use sqlparser::ast::Statement;
 pub use generic::ObjectAlter;
 pub use identifier_fn::{Named, resolve_identifiers};
 pub use limits::{is_large, stack_size};
-pub use merge::{Merge, MergeClause, MergeStatement};
+pub use merge::{ByName, Merge, MergeClause, MergeStatement, ROW_NUMBER, TARGET};
 pub use names::ObjName;
 pub use placeholder::Placeholder;
 pub use query::{
@@ -386,25 +387,8 @@ pub enum Compiled {
         /// The table's new rows. It may read the table, as it was.
         source: SqlQuery,
     },
-    /// `DELETE FROM t [WHERE ...]`
-    Delete {
-        /// The table to delete from.
-        table: ObjName,
-        /// The table's rows, and which of them the statement matches (see
-        /// `dml.rs`).
-        source: SqlQuery,
-    },
-    /// `UPDATE t SET c = expr [, ...] [WHERE ...]`
-    Update {
-        /// The table to update.
-        table: ObjName,
-        /// The assigned columns, canonical, in the order of the `SET` list.
-        columns: Vec<String>,
-        /// The table's rows, which of them the statement matches and their
-        /// new values, one column per assignment (see `dml.rs`).
-        source: SqlQuery,
-    },
-    /// `MERGE INTO t USING s ON ... WHEN ...`
+    /// `MERGE INTO t USING s ON ... WHEN ...`, `UPDATE t SET c = expr [, ...]
+    /// [FROM ...] [WHERE ...]` and `DELETE FROM t [USING ...] [WHERE ...]`
     Merge(Box<Merge>),
     /// `TRUNCATE [TABLE] [IF EXISTS] t`
     Truncate {
@@ -499,7 +483,10 @@ pub fn compile(sql: &str) -> SfResult<Compiled> {
     if let Some(generic) = generic::compile(sql) {
         return generic;
     }
-    let mut statements = limits::parse(sql).map_err(|e| merge::unparsed(sql).unwrap_or(e))?;
+    let mut statements = match limits::parse(sql) {
+        Ok(statements) => statements,
+        Err(e) => return merge::unparsed(sql, e),
+    };
     if statements.len() != 1 {
         return Err(SfError::new(
             "000008",
@@ -548,9 +535,9 @@ fn insert_statement(insert: sqlparser::ast::Insert, sql: &str) -> SfResult<Compi
     let sqlparser::ast::TableObject::TableName(table) = &insert.table else {
         return Err(SfError::not_supported("INSERT INTO TABLE(<function>)"));
     };
-    // Snowflake writes it `INSERT OVERWRITE INTO <table>`.
-    if insert.overwrite && (!insert.into || insert.has_table_keyword) {
-        return Err(SfError::not_supported("INSERT OVERWRITE without INTO"));
+    // Only `INSERT [OVERWRITE] INTO <table>`, without the word TABLE.
+    if !insert.into || insert.has_table_keyword {
+        return Err(dml_errors::Tokens::of(sql).insert_target());
     }
     let Some(source) = insert.source else {
         return Err(SfError::not_supported("INSERT without VALUES or SELECT"));
@@ -1409,8 +1396,11 @@ mod tests {
         for sql in [
             "insert overwrite t values (1)",
             "insert overwrite table t values (1)",
+            "insert t values (1)",
+            "insert into table t values (1)",
         ] {
-            assert_eq!(compile(sql).unwrap_err().code, "SNOWMOCK-0001", "{sql}");
+            // Recorded: `INTO`, and no `TABLE`.
+            assert_eq!(compile(sql).unwrap_err().code, "001003", "{sql}");
         }
     }
 
