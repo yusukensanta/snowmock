@@ -469,6 +469,8 @@ pub fn engine_expr_with_sequences(
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+    use std::fmt::Write as _;
+
     use super::*;
 
     fn in_db(name: &ObjName) -> Option<SequenceName> {
@@ -532,9 +534,10 @@ mod tests {
         }
         // Many CTEs over a wide join: nothing is copied for each of them.
         let wide = "o, ".repeat(500);
-        let many: String = (0..2000)
-            .map(|i| format!(", c{i} as (select * from b)"))
-            .collect();
+        let many = (0..2000).fold(String::new(), |mut sql, i| {
+            let _ = write!(sql, ", c{i} as (select * from b)");
+            sql
+        });
         let sql = format!("with b as (select * from {wide} n){many} select 1 from c1999");
         assert!(found(&sql).ends_with("B+ C1999+"));
     }
