@@ -119,7 +119,8 @@ Done when the Node.js suite passes and 50% of commands are at L1 or higher. Both
 
 - ✅ Parquet partitions, statistics, table versions and pruning
 - ✅ `INSERT` and `SELECT`
-- 🟡 Views, `CREATE TABLE … AS` and `LIKE`, sequences, `AUTOINCREMENT`, `INSERT OVERWRITE`: at most their definition is stored
+- ✅ Views in queries, `CREATE TABLE … AS SELECT` and `LIKE` ([views and CTAS](internals/views-and-ctas.md))
+- 🟡 Materialized views, sequences, `AUTOINCREMENT`, `INSERT OVERWRITE`: at most their definition is stored
 - ⬜ `PUT`, `LIST` and `COPY INTO`
 - ⬜ Answers from metadata alone, `EXPLAIN`, `GET_QUERY_OPERATOR_STATS`
 
@@ -186,7 +187,7 @@ Done when the criteria below are met.
 Milestones describe areas, not a strict order. Decided on 2026-12-24:
 
 1. **Wrong answers:** functions marked `differs` in the registry (#384), clauses that are ignored (#354), format strings (#355), and every other open issue about a silently wrong result (#287, #301, #317, #336, #345, #346, #351, #362).
-2. **Basic SQL:** `UPDATE`, `DELETE`, `MERGE`, `TRUNCATE`; views and `CREATE TABLE … AS`; common functions, starting with `DATEADD` and `DATEDIFF`.
+2. **Basic SQL:** `UPDATE`, `DELETE`, `MERGE`, `TRUNCATE`; common functions, starting with `DATEADD` and `DATEDIFF`. Views and `CREATE TABLE … AS` are done.
 3. **The rest of M2,** then `VARIANT` and `FLATTEN`, then transactions and Time Travel.
 4. **M5 to M8.**
 

@@ -1,0 +1,91 @@
+# Views, `CREATE TABLE … AS SELECT` and `CREATE TABLE … LIKE` (fidelity L2)
+
+## How Snowflake does it
+
+- **Views.** A view is a named query. `CREATE VIEW` compiles the query once, to check it and to fix the view's columns, and stores its text. A statement that reads the view is compiled with the view's query in the place of the reference, so the view always shows the tables as they are now and has no rows of its own.
+  - Unqualified names in the view's query belong to the view's own schema, not to the session that reads the view.
+  - A view shares its namespace with tables, and it can't be the target of `INSERT`, `UPDATE` or `DELETE`.
+  - A secure view hides its text from other roles and gives up some optimisations; its rows are the same.
+- **`CREATE TABLE … AS SELECT` (CTAS).** The table gets one column for each column of the query, with the query's names and result types, and the query's rows, in one step: a failed query leaves no table. A list of names after the table's name renames the columns; with types it also converts them. `OR REPLACE` swaps the new table in, and the query may read the table it replaces.
+- **`CREATE TABLE … LIKE`.** The new table has the source's column definitions and no rows. Nothing connects the two afterwards.
+
+References: [CREATE VIEW](https://docs.snowflake.com/en/sql-reference/sql/create-view), [Overview of views](https://docs.snowflake.com/en/user-guide/views-introduction), [CREATE TABLE](https://docs.snowflake.com/en/sql-reference/sql/create-table) (the sections on `AS SELECT` and `LIKE`).
+
+## How snowmock does it
+
+### Views
+
+A view stays a [generic object](generic-objects.md): `CREATE VIEW` stores the text after the view's name as the object's *definition*, without parsing it, and `SHOW VIEWS`, `DESCRIBE VIEW`, `ALTER VIEW` and `DROP VIEW` work as for every generic type. What is new is that a query can read it. The design is Snowflake's: the view's query replaces the reference before the statement is planned. The engine never hears of views.
+
+1. **Finding views (`snowmock-service`, `data_exec.rs`).** `prepare` resolves each name of a query against the session, as before. A name that is no table is looked up as a `VIEW` object. Without one the statement fails with `002003` as before. A table wins over a view of the same name.
+2. **Reading a definition (`snowmock-sql`, `views.rs` and `generic.rs`).** `view_definition` splits the stored text into an optional column list (`(a, b)`, each name with an optional `COMMENT`), `COMMENT = '…'`, `COPY GRANTS` and the query after `AS`, and compiles the query like any other into a `SqlQuery`. Its computed columns are named from the view's own text. Any other clause (a policy, a tag) is `SNOWMOCK-0001`.
+3. **Expanding (`snowmock-service`, `views.rs`).** `Views::expand` works through a query's names:
+   - `SqlQuery::qualified` rewrites every table reference to its full name. For the statement these are the names the session resolved; for a view's query they are built from the view's own database and schema, which is how a view reads the same tables from any session.
+   - A name that is a view is expanded the same way first, so a view can read views. The list of views being read stops a view that reads itself through others, and a count stops a statement at 1,000 expansions.
+   - `SqlQuery::with_views` replaces each reference to a view by a subquery in `FROM`: `FROM v` becomes `FROM (<the view's query>) AS "V"`, and `FROM v AS x` keeps `x`. The view's column list becomes the alias's column list. The CTE names of the view's query are added to the statement's, which is safe because every table has its full name by then.
+   - The result is checked against the [statement limits](statement-limits.md) again, since a view adds depth that the statement's text didn't show.
+4. **Rendering and running.** The expanded query reads tables only. `prepare` loads them, renders the SQL with `render_checked` and hands both to the engine, exactly as for a statement that had the subquery written out. Wildcards, repeated names and `USING` joins over a view therefore behave like those over a subquery with an alias.
+
+All of step 3 and the rendering run on a thread with a statement-sized stack of its own, because a short `SELECT * FROM v` can turn into a deep query. A long definition also takes a turn in the lane for large statements.
+
+`INSERT INTO <view>` fails as it did before views could be read: the target is looked up among tables only, so it is `002003`.
+
+### `CREATE TABLE … AS SELECT`
+
+`ddl.rs` compiles it to `Compiled::CreateTableAs` with the query as a `SqlQuery`. A list of names (`t (a, b) AS …`) is cut out of the text before parsing, because the parser reads a column only with a type; blanks take its place so that positions in errors stay right.
+
+`CatalogExec::create_table_as` (`data_exec.rs`) reuses the paths of `SELECT` and `INSERT … SELECT`:
+
+1. It checks the target first: an existing table is `002002`, or the "already exists" status with `IF NOT EXISTS`, before the query runs.
+2. It binds and prepares the query (views included) and asks the engine to describe it. The result columns give the table its column names, types and nullability: the same ones a client would see for the `SELECT`.
+3. It numbers the columns (`Table::assign_column_ids`) and lets the engine run the query and write the partitions (`Engine::insert_as`) *before* the catalog changes. A query that fails leaves the catalog as it was, and `CREATE OR REPLACE TABLE t AS SELECT … FROM t` still reads the old partitions.
+4. It creates the table and appends the partitions.
+
+### `CREATE TABLE … LIKE`
+
+`Compiled::CreateTableLike` copies the source table's columns in the catalog (`catalog_exec.rs`): names, types, nullability, defaults, key flags and comments. Column ids start again from 1. No partition is shared or copied.
+
+## Differences
+
+Recorded on Snowflake: nothing yet. The codes and messages below that are marked *not recorded* are from memory.
+
+Views:
+
+- A view's query is not checked when the view is created. A view over a missing table, with a syntax error or with the wrong number of column names is created, and fails when it is read. Snowflake rejects the `CREATE VIEW`.
+- The error for a view that can't be read keeps the code of its cause and says `Failure during expansion of view 'V': …` (*not recorded*). A view whose column list doesn't fit its query fails in the engine with `SNOWMOCK-0001`.
+- A view's columns are those of its query *now*. Snowflake fixes them when the view is created: after a column is added to a table, a `SELECT *` view there fails until it is created again, and here it shows the new column.
+- Tables and views don't share a namespace. Both can exist under one name, and a query then reads the table.
+- A view is named in a query by its name or alias (`v.a`, `v.*`) and in column references also by longer names (`s.v.a`). `s.v.*` and `db.s.v.*` fail in the engine.
+- `INSERT` into a view fails with `002003` / `42S02`, as for a name that doesn't exist (*not recorded*).
+- A secure view is read like any view. A recursive view (`CREATE RECURSIVE VIEW`), a view with a policy or tag clause, and a reference with `SAMPLE`, `AT` or `BEFORE` are `SNOWMOCK-0001`. Materialized views are still stored only.
+- Bind placeholders and session variables (`$name`) inside a view's query are not filled in, and fail in the engine.
+- What a subquery in `FROM` can't do, a view can't either: see the differences for wildcards and repeated names in [micro-partitions](micro-partitions.md) and [joins](joins.md).
+- `DESCRIBE VIEW` and `SHOW VIEWS` still return the generic columns, and `SHOW COLUMNS` doesn't exist.
+
+`CREATE TABLE … AS SELECT` and `LIKE`:
+
+- A CTAS column has the type and nullability that the `SELECT` reports here, so it differs from Snowflake wherever a result type does (see [arithmetic](arithmetic.md) and [casts](casts.md)). That a `NOT NULL` source column stays `NOT NULL` is *not recorded*.
+- An item of the `SELECT` list that is neither a column nor has an alias is `002022` `Missing column specification`, a list of names of the wrong length is `002026` `Invalid column definition list`, and a repeated column name is `002025` `duplicate column name 'A'` (all three *not recorded*). The first is checked on the first branch of a set operation.
+- A column list with types (`t (a INT) AS SELECT …`), `CLUSTER BY`, policies, tags and constraints on a CTAS or `LIKE`, `LIKE … INCLUDING | EXCLUDING DEFAULTS`, and `CLONE` are rejected (`SNOWMOCK-0001`, or `001003` where the parser stops first). `COPY GRANTS` is accepted and does nothing: there are no grants.
+- A describe-only request for a CTAS reports the status column without checking the query.
+- The table is created and its partitions are appended in two catalog steps, not one transaction.
+- `LIKE` copies the primary-key and unique flags and the column comments, and not the table's comment (*not recorded*). A view as the source is `002003`.
+- Both report the `statementTypeId` of `CREATE TABLE` (*not recorded* for these forms).
+
+## Try it
+
+```sql
+CREATE DATABASE shop;
+CREATE TABLE orders (id INT NOT NULL, customer VARCHAR(10), amount NUMBER(10,2) DEFAULT 0);
+INSERT INTO orders VALUES (1, 'ann', 12.50), (2, 'bob', 7), (3, 'ann', 1.25);
+
+CREATE VIEW totals (who, total) AS SELECT customer, SUM(amount) FROM orders GROUP BY customer;
+SELECT * FROM totals ORDER BY who;                   -- ann 13.75, bob 7.00
+CREATE VIEW best AS SELECT who FROM totals WHERE total > 10;
+SELECT o.id FROM orders o JOIN best b ON b.who = o.customer;
+
+CREATE TABLE summary AS SELECT * FROM totals;        -- the view's columns and its two rows
+CREATE OR REPLACE TABLE summary AS SELECT who FROM summary WHERE total > 10;
+CREATE TABLE orders_empty LIKE orders;               -- same columns and defaults, no rows
+INSERT INTO totals VALUES ('cy', 1);                 -- fails
+```

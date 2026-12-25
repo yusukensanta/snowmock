@@ -1,0 +1,770 @@
+//! Views in a query: reading their definitions and putting them in.
+//!
+//! `CREATE VIEW` stores the view's text as a generic object. When a query
+//! names something that is not a table, the service looks for a view of that
+//! name, and replaces the reference by the view's query
+//! (`snowmock_sql::SqlQuery::with_views`). The names inside a view resolve
+//! against the view's own database and schema, not the session's, so every
+//! table of a definition gets its full name before the definition is put in.
+//! A view may read other views; one that reads itself, directly or through
+//! others, is an error.
+//!
+//! Nothing here touches the session: the trees are built on a thread with a
+//! stack of its own, because a definition can be deeper than the statement
+//! that reads it.
+
+use snowmock_catalog::{CatalogObject, MetadataStore, ObjectKey};
+use snowmock_core::{SfError, SfResult};
+use snowmock_sql::{ObjName, SqlQuery, ViewDefinition, view_definition};
+
+/// The most views one statement reads, counted each time one is put in: a
+/// view that reads another twice doubles the query at each level.
+const MOST: usize = 1000;
+
+/// A full name: database, schema, object.
+pub(crate) type Full = [String; 3];
+
+/// The stored view of a name, if there is one.
+pub(crate) fn object(store: &dyn MetadataStore, name: &Full) -> SfResult<Option<CatalogObject>> {
+    let [database, schema, view] = name;
+    store.object(&ObjectKey {
+        kind: "VIEW".to_string(),
+        database: Some(database.clone()),
+        schema: Some(schema.clone()),
+        name: view.clone(),
+        signature: String::new(),
+    })
+}
+
+/// Snowflake's error for a view whose query can't be compiled: the view's
+/// name, then what failed. The wording is from memory, not recorded.
+fn in_view(view: &Full, cause: &SfError) -> SfError {
+    let detail = cause
+        .message
+        .strip_prefix("SQL compilation error:")
+        .map_or(cause.message.as_str(), str::trim_start);
+    SfError::new(
+        cause.code.clone(),
+        cause.sqlstate.clone(),
+        format!(
+            "SQL compilation error:\nFailure during expansion of view '{}': SQL compilation error:\n{detail}",
+            view[2]
+        ),
+    )
+}
+
+/// Puts views into queries.
+pub(crate) struct Views<'a> {
+    pub store: &'a dyn MetadataStore,
+    /// How many were put in.
+    pub count: usize,
+}
+
+impl Views<'_> {
+    /// `query` with a full name for every table (`full` gives it) and every
+    /// view replaced by its query. `open` are the views being read: `query` is
+    /// the definition of the last one.
+    ///
+    /// # Errors
+    /// `002003` / `42S02` for a name inside a view that is neither a table
+    /// nor a view; `SNOWMOCK-0001` for a view that reads itself, a recursive
+    /// view and too many views; whatever is wrong with a definition.
+    pub(crate) fn expand(
+        &mut self,
+        query: &SqlQuery,
+        full: &dyn Fn(&ObjName) -> Full,
+        open: &mut Vec<Full>,
+    ) -> SfResult<SqlQuery> {
+        let mut found: Vec<(Full, ViewDefinition)> = Vec::new();
+        for written in query.tables() {
+            let name = full(&written);
+            let [database, schema, table] = &name;
+            // A table and a view can have one name here; the table is read.
+            if self.store.table(database, schema, table)?.is_some() {
+                continue;
+            }
+            let Some(view) = object(self.store, &name)? else {
+                // The statement's own names are checked when its tables are loaded.
+                if open.is_empty() {
+                    continue;
+                }
+                return Err(SfError::new(
+                    "002003",
+                    "42S02",
+                    format!(
+                        "SQL compilation error:\nObject '{}' does not exist or not authorized.",
+                        name.join(".")
+                    ),
+                ));
+            };
+            if open.contains(&name) {
+                return Err(SfError::not_supported(format!(
+                    "view '{}' that reads itself",
+                    name.join(".")
+                )));
+            }
+            self.count += 1;
+            if self.count > MOST {
+                return Err(SfError::not_supported(format!(
+                    "a statement that reads more than {MOST} views"
+                )));
+            }
+            open.push(name.clone());
+            let definition = self.definition(&view, open);
+            open.pop();
+            found.push((name.clone(), definition.map_err(|e| in_view(&name, &e))?));
+        }
+        let qualified = query.qualified(&|written| ObjName(full(written).to_vec()));
+        if found.is_empty() {
+            return Ok(qualified);
+        }
+        let lookup = |name: &ObjName| {
+            let mut views = found.iter();
+            views
+                .find(|(view, _)| view.as_slice() == name.0.as_slice())
+                .map(|(_, definition)| definition)
+        };
+        qualified.with_views(&lookup)
+    }
+
+    /// A view's definition with its own views put in. Its names resolve in
+    /// the view's database and schema.
+    fn definition(
+        &mut self,
+        view: &CatalogObject,
+        open: &mut Vec<Full>,
+    ) -> SfResult<ViewDefinition> {
+        let recursive = view
+            .properties
+            .get("MODIFIERS")
+            .is_some_and(|m| m.split(' ').any(|word| word == "RECURSIVE"));
+        if recursive {
+            return Err(SfError::not_supported("a recursive view"));
+        }
+        let (database, schema) = match (&view.key.database, &view.key.schema) {
+            (Some(database), Some(schema)) => (database.clone(), schema.clone()),
+            _ => return Err(SfError::internal("view without a schema")),
+        };
+        let definition = view_definition(view.definition.as_deref().unwrap_or_default())?;
+        let within = |written: &ObjName| -> Full {
+            match written.0.as_slice() {
+                [d, s, t] => [d.clone(), s.clone(), t.clone()],
+                [s, t] => [database.clone(), s.clone(), t.clone()],
+                other => [
+                    database.clone(),
+                    schema.clone(),
+                    other.last().cloned().unwrap_or_default(),
+                ],
+            }
+        };
+        Ok(ViewDefinition {
+            query: self.expand(&definition.query, &within, open)?,
+            columns: definition.columns,
+        })
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use std::sync::Arc;
+
+    use snowmock_core::{SfError, Timestamp, Value, VirtualClock};
+
+    use crate::{Credentials, QueryOutcome, RequestedContext, Service, StatementKind};
+
+    /// A service and a session in `SHOP.PUBLIC`, with two tables.
+    fn shop() -> (Service, String) {
+        let svc = Service::new(Arc::new(VirtualClock::starting_at(Timestamp::from_micros(
+            0,
+        ))));
+        let credentials = Credentials {
+            account: None,
+            user: Some("tester".into()),
+        };
+        let token = svc
+            .login(&credentials, &RequestedContext::default())
+            .unwrap()
+            .session_token;
+        for sql in [
+            "create database shop",
+            "create table orders (id int not null, customer varchar(10), amount number(10,2) default 0, note string)",
+            "insert into orders (id, customer, amount) values (1, 'ann', 12.50), (2, 'bob', 7), (3, 'ann', 1.25)",
+            "create table customers (name varchar(10), city varchar(20))",
+            "insert into customers values ('ann', 'Oslo'), ('bob', 'Rome')",
+        ] {
+            run(&svc, &token, sql);
+        }
+        (svc, token)
+    }
+
+    fn run(svc: &Service, token: &str, sql: &str) -> QueryOutcome {
+        svc.execute(token, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {}", e.error))
+    }
+
+    fn fails(svc: &Service, token: &str, sql: &str) -> SfError {
+        match svc.execute(token, sql) {
+            Ok(_) => panic!("{sql}: works"),
+            Err(e) => e.error,
+        }
+    }
+
+    fn cell(value: &Value) -> String {
+        match value {
+            Value::Null => "NULL".to_string(),
+            Value::Text(text) => text.clone(),
+            Value::Boolean(b) => b.to_string(),
+            Value::Number { unscaled, scale: 0 } => unscaled.to_string(),
+            Value::Number { unscaled, scale } => {
+                let digits = format!(
+                    "{:0>width$}",
+                    unscaled.abs(),
+                    width = usize::from(*scale) + 1
+                );
+                let (int, frac) = digits.split_at(digits.len() - usize::from(*scale));
+                format!("{}{int}.{frac}", if *unscaled < 0 { "-" } else { "" })
+            }
+            other => format!("{other:?}"),
+        }
+    }
+
+    /// The rows of a query, each as its values joined by `|`.
+    fn rows(svc: &Service, token: &str, sql: &str) -> Vec<String> {
+        run(svc, token, sql)
+            .rows
+            .iter()
+            .map(|row| row.iter().map(cell).collect::<Vec<_>>().join("|"))
+            .collect()
+    }
+
+    /// Each column of a query as `NAME TYPE`, with `NOT NULL` where it is.
+    fn columns(out: &QueryOutcome) -> Vec<String> {
+        out.columns
+            .iter()
+            .map(|c| {
+                let null = if c.nullable { "" } else { " NOT NULL" };
+                format!("{} {}{null}", c.name, c.ty)
+            })
+            .collect()
+    }
+
+    fn status(svc: &Service, token: &str, sql: &str) -> String {
+        rows(svc, token, sql).remove(0)
+    }
+
+    #[test]
+    fn a_view_is_read_like_its_query() {
+        let (svc, token) = shop();
+        let created = run(
+            &svc,
+            &token,
+            "create view big as select id, customer, amount * 2 as doubled from orders where amount > 5",
+        );
+        assert_eq!(created.kind, StatementKind::CreateView);
+        let out = run(&svc, &token, "select * from big order by id");
+        assert_eq!(out.kind, StatementKind::Select);
+        assert_eq!(
+            columns(&out),
+            [
+                "ID NUMBER(38,0) NOT NULL",
+                "CUSTOMER VARCHAR(10)",
+                "DOUBLED NUMBER(11,2)"
+            ]
+        );
+        assert_eq!(
+            rows(&svc, &token, "select * from big order by id"),
+            ["1|ann|25.00", "2|bob|14.00"]
+        );
+        // The view reads the table as it is now.
+        run(
+            &svc,
+            &token,
+            "insert into orders (id, customer, amount) values (4, 'cy', 50)",
+        );
+        assert_eq!(
+            rows(
+                &svc,
+                &token,
+                "select big.id, b.doubled from big, big b where big.id = b.id and b.id > 1 order by 1"
+            ),
+            ["2|14.00", "4|100.00"]
+        );
+        assert_eq!(
+            rows(
+                &svc,
+                &token,
+                "select count(*), max(doubled) from shop.public.big"
+            ),
+            ["3|100.00"]
+        );
+        // A describe-only request plans it too.
+        let described = svc
+            .describe(
+                &token,
+                "select doubled from big",
+                &std::collections::BTreeMap::new(),
+            )
+            .unwrap();
+        assert_eq!(columns(&described), ["DOUBLED NUMBER(11,2)"]);
+    }
+
+    #[test]
+    fn a_view_is_read_in_joins_subqueries_ctes_and_other_views() {
+        let (svc, token) = shop();
+        for sql in [
+            "create view totals (who, total) as select customer, sum(amount) from orders group by customer",
+            "create view located as select t.who, t.total, c.city from totals t join customers c on c.name = t.who",
+            "create or replace view top_city as with best as (select max(total) m from located) select city from located, best where total = m",
+        ] {
+            run(&svc, &token, sql);
+        }
+        assert_eq!(
+            rows(&svc, &token, "select who, total from totals order by who"),
+            ["ann|13.75", "bob|7.00"]
+        );
+        assert_eq!(
+            rows(
+                &svc,
+                &token,
+                "select c.city, t.total from customers c join totals t on t.who = c.name order by 1"
+            ),
+            ["Oslo|13.75", "Rome|7.00"]
+        );
+        assert_eq!(
+            rows(
+                &svc,
+                &token,
+                "select name from customers where name in (select who from totals where total > 10)"
+            ),
+            ["ann"]
+        );
+        assert_eq!(
+            rows(
+                &svc,
+                &token,
+                "with t as (select * from located where city = 'Rome') select who, (select count(*) from totals) from t"
+            ),
+            ["bob|2"]
+        );
+        assert_eq!(rows(&svc, &token, "select * from top_city"), ["Oslo"]);
+        assert_eq!(
+            rows(
+                &svc,
+                &token,
+                "select who from totals union all select city from top_city order by 1"
+            ),
+            ["Oslo", "ann", "bob"]
+        );
+        // A table next to a view keeps its own name for a wildcard.
+        assert_eq!(
+            rows(
+                &svc,
+                &token,
+                "select customers.*, totals.* from customers join totals on who = name where who = 'bob'"
+            ),
+            ["bob|Rome|bob|7.00"]
+        );
+        // INSERT ... SELECT reads a view as well.
+        run(
+            &svc,
+            &token,
+            "create table copy (who varchar, total number(12,2))",
+        );
+        assert_eq!(
+            rows(&svc, &token, "insert into copy select * from totals"),
+            ["2"]
+        );
+    }
+
+    #[test]
+    fn names_inside_a_view_resolve_where_the_view_is() {
+        let (svc, token) = shop();
+        for sql in [
+            "create schema shop.other",
+            "create table shop.other.orders (id int)",
+            "insert into shop.other.orders values (10), (20)",
+            // In OTHER now: `orders` is OTHER.ORDERS, `public.customers` is in SHOP.
+            "create view shop.other.v as select o.id, (select count(*) from public.customers) n from orders o",
+            "create view shop.other.w as select id + n as s from v",
+            "create database elsewhere",
+        ] {
+            run(&svc, &token, sql);
+        }
+        // The session is in ELSEWHERE.PUBLIC, which has neither table.
+        assert_eq!(
+            rows(&svc, &token, "select * from shop.other.v order by id"),
+            ["10|2", "20|2"]
+        );
+        assert_eq!(
+            rows(&svc, &token, "select s from shop.other.w order by 1"),
+            ["12", "22"]
+        );
+        run(&svc, &token, "use schema shop.public");
+        assert_eq!(
+            rows(
+                &svc,
+                &token,
+                "select count(*) from other.v join orders using (id)"
+            ),
+            ["0"]
+        );
+    }
+
+    #[test]
+    fn what_a_view_cannot_read_is_an_error_when_it_is_read() {
+        let (svc, token) = shop();
+        let missing = fails(&svc, &token, "select * from nothing");
+        assert_eq!(
+            (missing.code.as_str(), missing.sqlstate.as_str()),
+            ("002003", "42S02")
+        );
+        // Nothing checks a view when it is created.
+        run(&svc, &token, "create view broken as select * from nowhere");
+        let err = fails(&svc, &token, "select * from broken");
+        assert_eq!(
+            (err.code.as_str(), err.sqlstate.as_str()),
+            ("002003", "42S02")
+        );
+        assert_eq!(
+            err.message,
+            "SQL compilation error:\nFailure during expansion of view 'BROKEN': SQL compilation error:\nObject 'SHOP.PUBLIC.NOWHERE' does not exist or not authorized."
+        );
+        // A view that reads itself through another.
+        run(&svc, &token, "create view a as select 1 x");
+        run(&svc, &token, "create view b as select x from a");
+        run(&svc, &token, "create or replace view a as select x from b");
+        assert_eq!(fails(&svc, &token, "select * from a").code, "SNOWMOCK-0001");
+        run(
+            &svc,
+            &token,
+            "create recursive view r (n) as select 1 union all select n + 1 from r where n < 3",
+        );
+        assert_eq!(fails(&svc, &token, "select * from r").code, "SNOWMOCK-0001");
+        run(
+            &svc,
+            &token,
+            "create view not_a_query as insert into orders values (1)",
+        );
+        assert_eq!(
+            fails(&svc, &token, "select * from not_a_query").code,
+            "001003"
+        );
+        // Dropped, it is gone.
+        run(&svc, &token, "create view gone as select 1 x");
+        assert_eq!(rows(&svc, &token, "select x from gone"), ["1"]);
+        run(&svc, &token, "drop view gone");
+        assert_eq!(fails(&svc, &token, "select x from gone").code, "002003");
+    }
+
+    #[test]
+    fn a_view_cannot_be_written_to() {
+        let (svc, token) = shop();
+        run(&svc, &token, "create view v as select id from orders");
+        for sql in [
+            "insert into v values (9)",
+            "insert into v select id from orders",
+        ] {
+            let err = fails(&svc, &token, sql);
+            assert_eq!(
+                (err.code.as_str(), err.sqlstate.as_str()),
+                ("002003", "42S02"),
+                "{sql}"
+            );
+        }
+        assert_eq!(rows(&svc, &token, "select count(*) from orders"), ["3"]);
+        assert_eq!(rows(&svc, &token, "select count(*) from v"), ["3"]);
+    }
+
+    #[test]
+    fn show_describe_and_drop_view_still_work() {
+        let (svc, token) = shop();
+        run(
+            &svc,
+            &token,
+            "create view v comment = 'c' as select id from orders",
+        );
+        let shown = run(&svc, &token, "show views like 'v'");
+        assert_eq!(shown.rows.len(), 1);
+        assert_ne!(run(&svc, &token, "describe view v").rows.len(), 0);
+        assert_eq!(
+            status(&svc, &token, "drop view v"),
+            "V successfully dropped."
+        );
+        assert_eq!(run(&svc, &token, "show views").rows.len(), 0);
+    }
+
+    #[test]
+    fn create_table_as_select_takes_columns_types_and_rows_from_the_query() {
+        let (svc, token) = shop();
+        let out = run(
+            &svc,
+            &token,
+            "create table summary as select customer, count(*) as n, sum(amount) as total, max(id) > 2 as late, 'x' as tag from orders group by customer",
+        );
+        assert_eq!(out.kind, StatementKind::CreateTable);
+        assert_eq!(
+            rows(&svc, &token, "select 1 from summary where false").len(),
+            0
+        );
+        assert_eq!(
+            status(
+                &svc,
+                &token,
+                "create table if not exists s2 as select 1 as a"
+            ),
+            "Table S2 successfully created."
+        );
+        let read = run(&svc, &token, "select * from summary order by customer");
+        let selected = run(
+            &svc,
+            &token,
+            "select customer, count(*) as n, sum(amount) as total, max(id) > 2 as late, 'x' as tag from orders group by customer order by customer",
+        );
+        assert_eq!(columns(&read), columns(&selected));
+        assert_eq!(read.rows, selected.rows);
+        assert_eq!(
+            rows(&svc, &token, "select * from summary order by customer"),
+            ["ann|2|13.75|true|x", "bob|1|7.00|false|x"]
+        );
+        // Plain columns keep their declared types and NOT NULL.
+        run(
+            &svc,
+            &token,
+            "create transient table copy as select * from orders where id < 3",
+        );
+        let copy = run(&svc, &token, "select * from copy order by id");
+        assert_eq!(
+            columns(&copy),
+            [
+                "ID NUMBER(38,0) NOT NULL",
+                "CUSTOMER VARCHAR(10)",
+                "AMOUNT NUMBER(10,2)",
+                "NOTE VARCHAR(16777216)"
+            ]
+        );
+        assert_eq!(copy.rows.len(), 2);
+        // The table is a table like any other.
+        run(
+            &svc,
+            &token,
+            "insert into copy (id, customer) values (7, 'di')",
+        );
+        assert_eq!(
+            rows(&svc, &token, "select id, amount from copy where id = 7"),
+            ["7|NULL"]
+        );
+        let shown = run(&svc, &token, "show tables like 'copy'");
+        let kind = shown.columns.iter().position(|c| c.name == "kind").unwrap();
+        let count = shown.columns.iter().position(|c| c.name == "rows").unwrap();
+        assert_eq!(cell(&shown.rows[0][kind]), "TRANSIENT");
+        assert_eq!(cell(&shown.rows[0][count]), "3");
+    }
+
+    #[test]
+    fn create_table_as_select_with_names_modes_and_views() {
+        let (svc, token) = shop();
+        run(
+            &svc,
+            &token,
+            "create table t (a, \"b\") as select id, customer from orders where id = 1",
+        );
+        assert_eq!(rows(&svc, &token, "select a, \"b\" from t"), ["1|ann"]);
+        // It exists now.
+        let exists = fails(&svc, &token, "create table t as select 1 as a");
+        assert_eq!(
+            (exists.code.as_str(), exists.sqlstate.as_str()),
+            ("002002", "42710")
+        );
+        assert_eq!(
+            status(
+                &svc,
+                &token,
+                "create table if not exists t as select 1 as z"
+            ),
+            "T already exists, statement succeeded."
+        );
+        assert_eq!(rows(&svc, &token, "select a from t"), ["1"]);
+        // Replacing a table by a query that reads it.
+        assert_eq!(
+            status(
+                &svc,
+                &token,
+                "create or replace table t as select a + 1 as a, 'x' as c from t"
+            ),
+            "Table T successfully created."
+        );
+        assert_eq!(rows(&svc, &token, "select * from t"), ["2|x"]);
+        // From a view, with a bind.
+        run(
+            &svc,
+            &token,
+            "create view v as select id, amount from orders",
+        );
+        let bind = crate::Bind::new("FIXED", Some("1"));
+        svc.execute_with_binds(
+            &token,
+            "create table from_view as select id, amount from v where id > ?",
+            &std::collections::BTreeMap::from([(1, bind)]),
+        )
+        .unwrap();
+        assert_eq!(
+            rows(&svc, &token, "select * from from_view order by id"),
+            ["2|7.00", "3|1.25"]
+        );
+        // No rows is a table too.
+        run(
+            &svc,
+            &token,
+            "create table none as select * from orders where false",
+        );
+        assert_eq!(rows(&svc, &token, "select count(*) from none"), ["0"]);
+    }
+
+    #[test]
+    fn a_create_table_as_select_that_fails_leaves_nothing() {
+        let (svc, token) = shop();
+        for (sql, code) in [
+            ("create table bad as select * from nowhere", "002003"),
+            ("create table bad as select id, id from orders", "002025"),
+            (
+                "create table bad (a) as select id, customer from orders",
+                "002026",
+            ),
+            ("create table bad as select id + 1 from orders", "002022"),
+            (
+                "create table bad as select customer::int as n from orders",
+                "100038",
+            ),
+            ("create table nowhere.bad as select 1 as a", "002003"),
+        ] {
+            let err = fails(&svc, &token, sql);
+            assert_eq!(err.code, code, "{sql}: {err}");
+        }
+        assert_eq!(fails(&svc, &token, "select * from bad").code, "002003");
+        // A table that was to be replaced is still there.
+        run(&svc, &token, "create table keep as select 1 as a");
+        fails(
+            &svc,
+            &token,
+            "create or replace table keep as select customer::int as n from orders",
+        );
+        assert_eq!(rows(&svc, &token, "select a from keep"), ["1"]);
+    }
+
+    #[test]
+    fn create_table_like_copies_the_columns_and_no_rows() {
+        let (svc, token) = shop();
+        assert_eq!(
+            status(&svc, &token, "create table empty like orders"),
+            "Table EMPTY successfully created."
+        );
+        assert_eq!(rows(&svc, &token, "select count(*) from empty"), ["0"]);
+        assert_eq!(
+            run(&svc, &token, "describe table empty").rows,
+            run(&svc, &token, "describe table orders").rows
+        );
+        // Defaults and NOT NULL work in the copy.
+        run(&svc, &token, "insert into empty (id) values (5)");
+        assert_eq!(
+            rows(&svc, &token, "select id, amount from empty"),
+            ["5|0.00"]
+        );
+        assert_eq!(
+            fails(&svc, &token, "insert into empty (customer) values ('x')").code,
+            "100072"
+        );
+        assert_eq!(rows(&svc, &token, "select count(*) from orders"), ["3"]);
+        // Modes and errors as for any CREATE TABLE.
+        assert_eq!(
+            fails(&svc, &token, "create table empty like orders").code,
+            "002002"
+        );
+        assert_eq!(
+            status(
+                &svc,
+                &token,
+                "create table if not exists empty like customers"
+            ),
+            "EMPTY already exists, statement succeeded."
+        );
+        run(
+            &svc,
+            &token,
+            "create or replace table empty like shop.public.customers",
+        );
+        assert_eq!(run(&svc, &token, "select * from empty").columns.len(), 2);
+        let err = fails(&svc, &token, "create table other like nowhere");
+        assert_eq!(
+            (err.code.as_str(), err.sqlstate.as_str()),
+            ("002003", "42S02")
+        );
+    }
+
+    #[test]
+    fn a_view_is_named_by_its_name_or_an_alias() {
+        let (svc, token) = shop();
+        run(&svc, &token, "create view v as select * from orders");
+        assert_eq!(
+            rows(
+                &svc,
+                &token,
+                "select v.id, public.v.id, shop.public.v.id from v where v.id = 2"
+            ),
+            ["2|2|2"]
+        );
+        assert_eq!(
+            rows(
+                &svc,
+                &token,
+                "select x.id, y.customer from v x join v as y using (id) order by 1"
+            ),
+            ["1|ann", "2|bob", "3|ann"]
+        );
+        // A repeated name in a view is found like one in a subquery.
+        run(&svc, &token, "create view dup as select id, id from orders");
+        assert_eq!(fails(&svc, &token, "select id from dup").code, "002028");
+        assert_eq!(rows(&svc, &token, "select * from dup where 1 = 0").len(), 0);
+        // What a subquery in FROM can't have, a view can't have either.
+        for sql in [
+            "select * from v sample (10)",
+            "select * from v at (offset => -10)",
+        ] {
+            assert_eq!(fails(&svc, &token, sql).code, "SNOWMOCK-0001", "{sql}");
+        }
+    }
+
+    /// A definition is only text until it is read. One that is too deep fails
+    /// then, like a statement that deep, and the server goes on.
+    #[test]
+    fn a_view_that_is_too_deep_fails_when_it_is_read() {
+        let (svc, token) = shop();
+        let sum = vec!["1"; 20_000].join(" + ");
+        let nested = format!("{}1{}", "(".repeat(5000), ")".repeat(5000));
+        run(
+            &svc,
+            &token,
+            &format!("create view long as select {sum} as a"),
+        );
+        run(
+            &svc,
+            &token,
+            &format!("create view deep as select {nested} as a"),
+        );
+        // A definition longer than the statement that reads it, but fine.
+        let items: Vec<String> = (0..300).map(|i| format!("id + {i} as c{i}")).collect();
+        let wide = format!(
+            "create view wide as select {} from orders",
+            items.join(", ")
+        );
+        run(&svc, &token, &wide);
+        for view in ["long", "deep"] {
+            let err = fails(&svc, &token, &format!("select * from {view}"));
+            assert_eq!(err.code, "SNOWMOCK-0001", "{view}: {err}");
+            assert_eq!(
+                rows(&svc, &token, "select c299 from wide order by 1"),
+                ["300", "301", "302"]
+            );
+        }
+    }
+}

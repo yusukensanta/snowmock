@@ -160,14 +160,14 @@ impl CatalogExec<'_> {
         }
     }
 
-    fn require_schema(&self, db: &str, schema: &str) -> SfResult<()> {
+    pub(crate) fn require_schema(&self, db: &str, schema: &str) -> SfResult<()> {
         match self.store.schema(db, schema)? {
             Some(_) => Ok(()),
             None => Err(does_not_exist("Schema", &format!("{db}.{schema}"))),
         }
     }
 
-    fn created(created: Created, kind: &str, name: &str) -> Output {
+    pub(crate) fn created(created: Created, kind: &str, name: &str) -> Output {
         match created {
             Created::New | Created::Replaced => {
                 Output::status(format!("{kind} {name} successfully created."))
@@ -230,6 +230,21 @@ impl CatalogExec<'_> {
                 columns,
                 comment,
             } => self.create_table(&name, mode, kind, columns, comment),
+            Compiled::CreateTableAs {
+                name,
+                mode,
+                kind,
+                columns,
+                comment,
+                query,
+            } => self.create_table_as(&name, mode, kind, &columns, comment, query),
+            Compiled::CreateTableLike {
+                name,
+                mode,
+                kind,
+                comment,
+                source,
+            } => self.create_table_like(&name, mode, kind, comment, &source),
             Compiled::Drop {
                 kind,
                 name,
@@ -284,6 +299,47 @@ impl CatalogExec<'_> {
         comment: Option<String>,
     ) -> SfResult<Output> {
         let (database, schema, name) = self.resolve_table(name, "CREATE TABLE")?;
+        let table = Table {
+            database,
+            schema,
+            name,
+            kind,
+            created_on: self.now,
+            owner: self.context.role.clone(),
+            comment,
+            columns,
+        };
+        let name = table.name.clone();
+        let created = self.store.create_table(table, mode)?;
+        Ok(Self::created(created, "Table", &name))
+    }
+
+    /// `CREATE TABLE ... LIKE source`: the source's columns with their
+    /// defaults, nullability, keys and comments, and no rows.
+    fn create_table_like(
+        &mut self,
+        name: &ObjName,
+        mode: CreateMode,
+        kind: TableKind,
+        comment: Option<String>,
+        source: &ObjName,
+    ) -> SfResult<Output> {
+        let (database, schema, name) = self.resolve_table(name, "CREATE TABLE")?;
+        let (d, s, t) = self.resolve_table(source, "CREATE TABLE")?;
+        let like = self.store.table(&d, &s, &t)?.ok_or_else(|| {
+            SfError::new(
+                "002003",
+                "42S02",
+                format!(
+                    "SQL compilation error:\nObject '{source}' does not exist or not authorized."
+                ),
+            )
+        })?;
+        let mut columns = like.columns;
+        // The new table numbers its own columns.
+        for column in &mut columns {
+            column.id = 0;
+        }
         let table = Table {
             database,
             schema,

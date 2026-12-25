@@ -8,7 +8,8 @@
 //! Supported so far:
 //! - engine-free `SELECT` (literals and context functions, no `FROM`)
 //! - `CREATE` / `DROP` for databases, schemas and tables; `ALTER TABLE` add/drop
-//!   column and rename
+//!   column and rename; `CREATE TABLE ... AS SELECT` and `... LIKE`
+//! - queries over tables and views, and `INSERT` (`query.rs`, `views.rs`)
 //! - `USE`, `SHOW DATABASES | SCHEMAS | TABLES`, `DESCRIBE TABLE`
 //! - `CREATE` / `ALTER` / `DROP` / `UNDROP` / `DESCRIBE` / `SHOW` for every
 //!   generic object type (`generic.rs`, types from `snowmock_catalog::object_types`)
@@ -32,6 +33,7 @@ mod types;
 mod unnamed;
 mod using;
 mod variable;
+mod views;
 
 use snowmock_catalog::show::ShowFilter;
 use std::collections::BTreeMap;
@@ -52,6 +54,7 @@ pub use query::{
 pub use session::{SessionChange, SessionValue};
 pub use unnamed::{is_hidden_alias, without_hidden};
 pub use variable::count_mismatch as variable_count_mismatch;
+pub use views::{ViewDefinition, view_definition};
 
 /// A context function: its value comes from the session, not the data.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -244,6 +247,34 @@ pub enum Compiled {
         /// Comment.
         comment: Option<String>,
     },
+    /// `CREATE [OR REPLACE] TABLE [IF NOT EXISTS] name [(names)] AS <query>`
+    CreateTableAs {
+        /// Table name (one to three parts).
+        name: ObjName,
+        /// What to do if it exists.
+        mode: CreateMode,
+        /// Permanent, transient or temporary.
+        kind: TableKind,
+        /// Column names, canonical; empty means the query's.
+        columns: Vec<String>,
+        /// Comment.
+        comment: Option<String>,
+        /// What gives the table its column types and its rows.
+        query: SqlQuery,
+    },
+    /// `CREATE [OR REPLACE] TABLE [IF NOT EXISTS] name LIKE source`
+    CreateTableLike {
+        /// Table name (one to three parts).
+        name: ObjName,
+        /// What to do if it exists.
+        mode: CreateMode,
+        /// Permanent, transient or temporary.
+        kind: TableKind,
+        /// Comment.
+        comment: Option<String>,
+        /// The table whose columns are copied.
+        source: ObjName,
+    },
     /// `DROP { DATABASE | SCHEMA | TABLE } [IF EXISTS] name`
     Drop {
         /// What to drop.
@@ -421,6 +452,12 @@ pub fn compile(sql: &str) -> SfResult<Compiled> {
     if let Some(generic) = generic::compile(sql) {
         return generic;
     }
+    // The list of names in `CREATE TABLE t (a, b) AS ...` is read here.
+    let without_names = ddl::without_ctas_names(sql);
+    let (sql, ctas_names) = match &without_names {
+        Some((text, names)) => (text.as_str(), names.as_slice()),
+        None => (sql, &[][..]),
+    };
     let mut statements = limits::parse(sql)?;
     if statements.len() != 1 {
         return Err(SfError::new(
@@ -456,7 +493,7 @@ pub fn compile(sql: &str) -> SfResult<Compiled> {
         } => return Ok(Compiled::EndTransaction { commit: false }),
         _ => {}
     }
-    ddl::compile(&stmt)
+    ddl::compile(&stmt, sql, ctas_names)
         .or_else(|| show::compile(&stmt))
         .unwrap_or_else(|| Err(not_supported(&stmt)))
 }
@@ -1313,6 +1350,107 @@ mod tests {
                 .code,
             "SNOWMOCK-0001"
         );
+    }
+
+    #[test]
+    fn create_table_as_select_keeps_the_query() {
+        let Compiled::CreateTableAs {
+            name: table,
+            mode,
+            kind,
+            columns,
+            comment,
+            query,
+        } = compiled(
+            "create or replace transient table raw.t comment = 'c' as select a, b + 1 as c from u",
+        )
+        else {
+            panic!("not a CTAS")
+        };
+        assert_eq!(table, name(&["RAW", "T"]));
+        assert_eq!(mode, CreateMode::Replace);
+        assert_eq!(kind, TableKind::Transient);
+        assert_eq!(columns, [""; 0]);
+        assert_eq!(comment.as_deref(), Some("c"));
+        assert_eq!(query.tables(), [name(&["U"])]);
+        assert_eq!(
+            query.render(&|n| n.clone()),
+            "SELECT \"A\" AS \"A\", \"B\" + 1 AS \"C\" FROM \"U\""
+        );
+        // A list of names renames the query's columns.
+        let Compiled::CreateTableAs { columns, mode, .. } =
+            compiled("create table if not exists t (x, \"y\") as select 1, 2")
+        else {
+            panic!("not a CTAS")
+        };
+        assert_eq!(columns, ["X", "y"]);
+        assert_eq!(mode, CreateMode::IfNotExists);
+        assert!(matches!(
+            compiled("create table t copy grants as (select * from u)"),
+            Compiled::CreateTableAs { .. }
+        ));
+    }
+
+    #[test]
+    fn create_table_as_select_needs_a_name_for_every_column() {
+        for sql in [
+            "create table t as select 1",
+            "create table t as select a, a + 1 from u",
+            "create table t as select count(*) from u union all select 1 as n",
+        ] {
+            let err = compile(sql).unwrap_err();
+            assert_eq!(
+                (err.code.as_str(), err.sqlstate.as_str()),
+                ("002022", "42601"),
+                "{sql}: {err}"
+            );
+        }
+        for sql in [
+            "create table t as select 1 as a, (b), u.c, * from u",
+            "create table t (a) as select 1",
+            "create table t(a , \"b\")as select 1, 2",
+            "create table t as select * from values (1, 2)",
+        ] {
+            assert!(
+                matches!(compiled(sql), Compiled::CreateTableAs { .. }),
+                "{sql}"
+            );
+        }
+        let err = compile("create table t (a, A) as select 1, 2").unwrap_err();
+        assert_eq!(
+            (err.code.as_str(), err.sqlstate.as_str()),
+            ("002025", "42S21")
+        );
+    }
+
+    #[test]
+    fn create_table_like_names_its_source() {
+        assert_eq!(
+            compiled("create temporary table t like db.s.u"),
+            Compiled::CreateTableLike {
+                name: name(&["T"]),
+                mode: CreateMode::Fail,
+                kind: TableKind::Temporary,
+                comment: None,
+                source: name(&["DB", "S", "U"]),
+            }
+        );
+    }
+
+    #[test]
+    fn create_table_forms_snowmock_cannot_run_are_rejected() {
+        for sql in [
+            "create table t clone u",
+            "create table t (a int, b varchar) as select 1, 'x'",
+            "create table t like u cluster by (a)",
+            "create table t (a int) like u",
+            "create table t with tag (x = 'y') as select 1 as a",
+        ] {
+            let err = compile(sql).unwrap_err();
+            assert_eq!(err.code, "SNOWMOCK-0001", "{sql}: {err}");
+        }
+        let err = compile("create or replace table t if not exists as select 1 a").unwrap_err();
+        assert_eq!(err.code, "001003", "{err}");
     }
 
     #[test]

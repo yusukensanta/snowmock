@@ -21,7 +21,8 @@ How far each Snowflake command and function is supported is tracked in `registry
 | `JOIN … USING`, `NATURAL JOIN` | Merged keys, their types and order, wildcards and most errors match recordings | [joins](internals/joins.md) |
 | Pruning | min/max/NULL-count only | [pruning](internals/pruning.md) |
 | Session parameters | Set at login or by `ALTER SESSION`; only `TIMEZONE`, `WEEK_START` and `WEEK_OF_YEAR_POLICY` have an effect | [parameters](internals/parameters.md) |
-| `UPDATE`, `DELETE`, `MERGE`, views, transactions, Time Travel | Not yet | |
+| Views, `CREATE TABLE … AS SELECT`, `CREATE TABLE … LIKE` | Work; a view's query is checked when it is read, not when it is created; errors not recorded yet | [views-and-ctas](internals/views-and-ctas.md) |
+| `UPDATE`, `DELETE`, `MERGE`, transactions, Time Travel | Not yet | |
 
 ## Limitations
 
@@ -49,10 +50,10 @@ How far each Snowflake command and function is supported is tracked in `registry
 - Not supported yet (`SNOWMOCK-0001`):
   - `UPDATE`, `DELETE` and `MERGE`;
   - `INSERT OVERWRITE` and multi-table `INSERT`;
-  - views;
-  - `CREATE TABLE … AS SELECT` / `LIKE`, and `CLONE`;
+  - `CLONE`, materialized and recursive views, `CREATE TABLE … AS SELECT` with column types;
   - `VARIANT`, `OBJECT`, `ARRAY` and `TIMESTAMP_TZ` columns holding data;
   - most `ALTER TABLE` actions.
+- A query reads a view as the view's query in its place, also in joins, subqueries, CTEs and other views, with the view's names resolved in the view's own schema. `CREATE VIEW` doesn't check the query: a view over a missing table is created and fails when it is read, where Snowflake rejects the `CREATE`. A view's columns follow its tables, where Snowflake fixes them at creation. A table and a view can share a name (the table is read), `INSERT` into a view fails with `002003`, and `schema.view.*` fails in the engine. `CREATE TABLE … AS SELECT` gives the table the names, types and nullability the `SELECT` reports here, and runs the query before the catalog changes; `CREATE TABLE … LIKE` copies columns, defaults and nullability. The errors for an unnamed CTAS column (`002022`), a wrong number of names (`002026`), a repeated name (`002025`) and a view that can't be read are not recorded ([views-and-ctas](internals/views-and-ctas.md)).
 - Context functions (`CURRENT_USER()`, …) work only in statements that need no table.
 - A correlated subquery groups by the value its filter converts, except in a scalar subquery with a `GROUP BY` over the converted column and in a `LATERAL (SELECT DISTINCT …)` whose filter is not an `=`, which can repeat an outer row. Text that can't be converted fails unless the subquery's own conditions exclude it: a match with the outer row isn't enough, as on Snowflake ([casts](internals/casts.md), #299).
 - A conversion or division in a condition of a `WHERE` reads only the rows that the conditions before it keep, as on Snowflake, also through CTEs, derived tables, joins and each side of an `OR`. An `AND` or `OR` inside another expression doesn't do so yet. Above a join, a condition with a function that can fail (`TO_TIMESTAMP`, `FACTORIAL`), or a large one (such as `COALESCE` or `NVL` of conversions nested 3 deep, a sum of four `COALESCE`s or five conversions, a `CASE` with a conversion in each of 7 results, `IFF` nested 6 deep, `SQRT` nested 4 deep; not a long `IN` list, `DECODE` or `OR` of values), no longer drops rows before the join, so a conversion in the `ON` can fail on a row it excludes. Some statements that Snowflake fails run, such as a condition on a converted date over `DISTINCT` or `GROUP BY` ([casts](internals/casts.md), #318).

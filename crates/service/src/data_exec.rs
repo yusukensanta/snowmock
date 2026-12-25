@@ -1,12 +1,17 @@
-//! Data statements (issue #61): `SELECT ... FROM` and `INSERT`.
+//! Data statements (issue #61): `SELECT ... FROM`, `INSERT` and
+//! `CREATE TABLE ... AS SELECT`.
 //!
 //! The service resolves table names against the session (cloud services),
 //! picks the partitions of each table's current version from the catalog, and
 //! hands the normalised SQL to the engine (compute). For `INSERT` the engine
 //! writes new partitions and the catalog appends them to the table: a new
-//! table version, as in Snowflake.
+//! table version, as in Snowflake. A view in a query is replaced by its own
+//! query before the engine sees the statement (`views.rs`).
 
-use snowmock_catalog::{ColumnStats, PartitionMeta, Table, model::does_not_exist};
+use snowmock_catalog::{
+    ColumnDef, ColumnStats, CreateMode, Created, MetadataStore, PartitionMeta, Table, TableKind,
+    already_exists, model::does_not_exist,
+};
 use snowmock_core::stack::{self, on_own_stack, on_stack};
 use snowmock_core::{SfError, SfResult, SfType, Value};
 use snowmock_exec::{
@@ -17,6 +22,7 @@ use snowmock_sql::{
 };
 
 use crate::catalog_exec::{CatalogExec, Output};
+use crate::views::{self, Full, Views};
 use crate::{Bind, Column};
 
 /// Snowflake's error for a single-row subquery that returns several rows.
@@ -61,6 +67,75 @@ fn bind_literal(bind: &Bind, row: Option<usize>) -> SfResult<BindLiteral> {
     literal(v)
 }
 
+/// Snowflake's error for a name in a query that is no table and no view.
+fn missing(name: &str) -> SfError {
+    SfError::new(
+        "002003",
+        "42S02",
+        format!("SQL compilation error:\nObject '{name}' does not exist or not authorized."),
+    )
+}
+
+/// A table and its current partitions, by its full name.
+fn load_table(store: &dyn MetadataStore, name: &Full) -> SfResult<Option<(Table, TableInput)>> {
+    let [d, s, t] = name;
+    let Some(table) = store.table(d, s, t)? else {
+        return Ok(None);
+    };
+    let input = TableInput {
+        name: name.clone(),
+        columns: spec(&table),
+        partitions: store.partitions((d, s, t))?,
+    };
+    Ok(Some((table, input)))
+}
+
+/// [`CatalogExec::prepare`] for a query that reads views: `views` are those
+/// the statement names, with their full names, and `inputs` its tables. The
+/// query that comes out reads tables only, each by its full name.
+fn with_views(
+    store: &dyn MetadataStore,
+    query: &SqlQuery,
+    inputs: &[(ObjName, TableInput)],
+    views: &[(ObjName, Full)],
+) -> SfResult<(String, Vec<TableInput>)> {
+    let full = |written: &ObjName| -> Full {
+        let table = inputs.iter().find(|(n, _)| n == written);
+        let view = views.iter().find(|(n, _)| n == written);
+        match (table, view) {
+            (Some((_, input)), _) => input.name.clone(),
+            (None, Some((_, full))) => full.clone(),
+            // Every name of the statement is one of the two.
+            (None, None) => [String::new(), String::new(), written.to_string()],
+        }
+    };
+    let mut reader = Views { store, count: 0 };
+    let expanded = reader.expand(query, &full, &mut Vec::new())?;
+    let mut tables: Vec<TableInput> = Vec::new();
+    for name in expanded.tables() {
+        let Ok(name) = Full::try_from(name.0) else {
+            return Err(SfError::internal("a table without its full name"));
+        };
+        let known = inputs.iter().find(|(_, input)| input.name == name);
+        tables.push(match known {
+            Some((_, input)) => input.clone(),
+            None => {
+                load_table(store, &name)?
+                    .ok_or_else(|| missing(&name.join(".")))?
+                    .1
+            }
+        });
+    }
+    let columns = |full: &[String]| {
+        tables
+            .iter()
+            .find(|t| t.name.as_slice() == full)
+            .map(|t| t.columns.iter().map(|c| c.name.clone()).collect())
+    };
+    let sql = expanded.render_checked(&ObjName::clone, &columns)?;
+    Ok((sql, tables))
+}
+
 /// The engine's view of a table's columns. A column's DEFAULT is also what
 /// partitions written before the column was added hold in it.
 fn spec(t: &Table) -> Vec<ColumnSpec> {
@@ -80,30 +155,37 @@ impl CatalogExec<'_> {
     /// Loads a table and its current partitions for the engine.
     fn table_input(&self, name: &ObjName, action: &str) -> SfResult<(Table, TableInput)> {
         let (d, s, t) = self.resolve_table(name, action)?;
-        let table = self.store.table(&d, &s, &t)?.ok_or_else(|| {
-            SfError::new(
-                "002003",
-                "42S02",
-                format!(
-                    "SQL compilation error:\nObject '{name}' does not exist or not authorized."
-                ),
-            )
-        })?;
-        let partitions = self.store.partitions((&d, &s, &t))?;
-        let input = TableInput {
-            name: [d, s, t],
-            columns: spec(&table),
-            partitions,
-        };
-        Ok((table, input))
+        load_table(self.store, &[d, s, t])?.ok_or_else(|| missing(&name.to_string()))
     }
 
     /// Resolves every table a query reads; returns them and the engine SQL.
+    /// A name that is a view and not a table is replaced by the view's query.
     fn prepare(&self, query: &SqlQuery, action: &str) -> SfResult<(String, Vec<TableInput>)> {
         let mut inputs: Vec<(ObjName, TableInput)> = Vec::new();
+        let mut views: Vec<(ObjName, Full)> = Vec::new();
         for name in query.tables() {
-            let (_, input) = self.table_input(&name, action)?;
-            inputs.push((name, input));
+            match self.table_input(&name, action) {
+                Ok((_, input)) => inputs.push((name, input)),
+                Err(e) if e.code == "002003" => {
+                    let (d, s, v) = self.resolve_table(&name, action)?;
+                    let full = [d, s, v];
+                    let Some(view) = views::object(self.store, &full)? else {
+                        return Err(e);
+                    };
+                    if view.definition.as_deref().is_some_and(is_large) {
+                        self.take_turn();
+                    }
+                    views.push((name, full));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        if !views.is_empty() {
+            let store = self.store;
+            // What a view adds to the statement, its text didn't tell.
+            return on_own_stack(stack::STATEMENT, move || {
+                with_views(store, query, &inputs, &views)
+            })?;
         }
         let resolve = |name: &ObjName| {
             inputs
@@ -362,6 +444,124 @@ impl CatalogExec<'_> {
         })
     }
 
+    /// `CREATE TABLE ... AS <query>`: the table gets the query's columns, with
+    /// the names and types its result would report, and its rows.
+    ///
+    /// The query runs and its partitions are written before the catalog
+    /// changes, so a query that fails leaves no table behind, and one that
+    /// reads the table it replaces still finds the rows.
+    ///
+    /// # Errors
+    /// `002002` when the table exists, `002026` when `names` are not as many
+    /// as the query's columns, `002025` for a column name that repeats;
+    /// whatever the query fails with.
+    pub(crate) fn create_table_as(
+        &self,
+        name: &ObjName,
+        mode: CreateMode,
+        kind: TableKind,
+        names: &[String],
+        comment: Option<String>,
+        query: SqlQuery,
+    ) -> SfResult<Output> {
+        let (database, schema, name) = self.resolve_table(name, "CREATE TABLE")?;
+        self.require_schema(&database, &schema)?;
+        if self.store.table(&database, &schema, &name)?.is_some() {
+            match mode {
+                CreateMode::Fail => return Err(already_exists(&name)),
+                CreateMode::IfNotExists => {
+                    return Ok(Self::created(Created::AlreadyExisted, "Table", &name));
+                }
+                CreateMode::Replace => {}
+            }
+        }
+        let bound = self.bound(&query)?;
+        drop(query);
+        let (sql, tables) = self.prepare(&bound, "SELECT")?;
+        drop(bound);
+        let time = self.statement_time();
+        let planning = self.planning(stack_for(&sql, &tables));
+        let described = self
+            .engine
+            .describe_as(&sql, tables.clone(), time.clone(), planning)?;
+        if !names.is_empty() && names.len() != described.len() {
+            // Not recorded: the code and the wording are from memory.
+            return Err(SfError::new(
+                "002026",
+                "42601",
+                "SQL compilation error:\nInvalid column definition list",
+            ));
+        }
+        let mut columns: Vec<ColumnDef> = Vec::with_capacity(described.len());
+        for (i, column) in described.into_iter().enumerate() {
+            let name = names.get(i).cloned().unwrap_or(column.name);
+            if columns.iter().any(|c| c.name == name) {
+                return Err(SfError::new(
+                    "002025",
+                    "42S21",
+                    format!("SQL compilation error:\nduplicate column name '{name}'"),
+                ));
+            }
+            let mut def = ColumnDef::new(name, column.ty);
+            def.nullable = column.nullable;
+            columns.push(def);
+        }
+        let mut table = Table {
+            database,
+            schema,
+            name,
+            kind,
+            created_on: self.now,
+            owner: self.context.role.clone(),
+            comment,
+            columns,
+        };
+        // Now, not when the catalog stores it: the partitions carry the ids.
+        table.assign_column_ids();
+        let planning = self.planning(stack_for(&sql, &tables));
+        let positions = (0..table.columns.len()).collect();
+        let inserted =
+            self.engine
+                .insert_as(spec(&table), positions, &sql, tables, time, planning)?;
+        let (d, s, t) = (
+            table.database.clone(),
+            table.schema.clone(),
+            table.name.clone(),
+        );
+        let created = self.store.create_table(table, mode)?;
+        if created == Created::AlreadyExisted {
+            // Another session made it in between.
+            return Ok(Self::created(created, "Table", &t));
+        }
+        self.store
+            .add_partitions((&d, &s, &t), self.partition_metas(inserted.partitions))?;
+        Ok(Self::created(created, "Table", &t))
+    }
+
+    /// What the catalog keeps of the partitions an INSERT wrote.
+    fn partition_metas(&self, written: Vec<snowmock_storage::PartitionInfo>) -> Vec<PartitionMeta> {
+        written
+            .into_iter()
+            .map(|p| PartitionMeta {
+                path: p.path,
+                row_count: p.row_count,
+                bytes: p.bytes,
+                created_on: self.now,
+                columns: p
+                    .columns
+                    .into_iter()
+                    .map(|c| ColumnStats {
+                        id: c.id,
+                        name: c.name,
+                        min: c.min,
+                        max: c.max,
+                        null_count: c.null_count,
+                    })
+                    .collect(),
+            })
+            .collect()
+    }
+
     pub(crate) fn run_insert(
         &self,
         table: &ObjName,
@@ -415,27 +615,7 @@ impl CatalogExec<'_> {
             planning,
         )?;
         let [d, s, t] = &input.name;
-        let parts = inserted
-            .partitions
-            .into_iter()
-            .map(|p| PartitionMeta {
-                path: p.path,
-                row_count: p.row_count,
-                bytes: p.bytes,
-                created_on: self.now,
-                columns: p
-                    .columns
-                    .into_iter()
-                    .map(|c| ColumnStats {
-                        id: c.id,
-                        name: c.name,
-                        min: c.min,
-                        max: c.max,
-                        null_count: c.null_count,
-                    })
-                    .collect(),
-            })
-            .collect();
+        let parts = self.partition_metas(inserted.partitions);
         self.store.add_partitions((d, s, t), parts).map_err(|e| {
             if e.code == "002003" {
                 does_not_exist("Table", t)

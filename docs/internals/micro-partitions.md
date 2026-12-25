@@ -32,6 +32,7 @@ The work follows Snowflake's three layers. Each layer's crate does only its own 
    - **Printing.** The rewritten query goes to the engine as text, always through `sql_text` (`print.rs`), which escapes every quoted name and constant first. A name in single quotes (an alias, the key of an object) is escaped like a constant, because it is read like one. sqlparser's `to_string` alone doesn't: it takes a quote after a backslash, or next to another quote, for one that is escaped already. A value then ends early and the rest of it is read as SQL. Column defaults, the argument of `GETVARIABLE` and other text that is parsed again are written the same way.
    - **Routing.** Engine-free `SELECT`s (constants, context functions, binds) keep their own path. Anything else is a `Compiled::Query`.
 4. **`snowmock-service`** (`data_exec.rs`) resolves every table name through the session context, as DDL does, and loads the table's columns and current partitions from the catalog.
+   - A name that is a view is replaced by the view's query first, and `CREATE TABLE … AS SELECT` runs a query through the same path: see [views and CTAS](views-and-ctas.md).
    - It renders the SQL with fully qualified names and calls the engine.
    - For `INSERT` it maps the target columns, adds `DEFAULT` expressions for omitted columns, and appends the engine's new partitions to the table.
 5. **`snowmock-exec` (compute)** registers each table with DataFusion under its three-part name and runs the SQL with identifier normalisation off.
@@ -50,7 +51,6 @@ The work follows Snowflake's three layers. Each layer's crate does only its own 
 - Unsupported so far, reported as `SNOWMOCK-0001`:
   - `VARIANT`/`OBJECT`/`ARRAY`/`TIMESTAMP_TZ` columns with data;
   - `INSERT OVERWRITE` and multi-table INSERT;
-  - views;
   - `* RENAME …` over anything but one plain table, which the engine doesn't implement (#145);
   - `UPDATE`/`DELETE`/`MERGE`.
 - Functions and operators are DataFusion's. Many match Snowflake's names and behaviour, but not all.

@@ -1683,9 +1683,9 @@ impl Visitor for WrittenOut {
 /// A query over tables, normalised for the engine.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SqlQuery {
-    query: Box<Query>,
+    pub(crate) query: Box<Query>,
     /// Names defined by `WITH` anywhere in the query: not tables.
-    ctes: BTreeSet<String>,
+    pub(crate) ctes: BTreeSet<String>,
 }
 
 impl SqlQuery {

@@ -435,6 +435,61 @@ fn create(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
     })())
 }
 
+/// The column names and the query text of a view, from the definition that
+/// `CREATE VIEW` kept: `[(<column> [COMMENT '<text>'], ...)] [COMMENT = '<text>']
+/// [COPY GRANTS] AS <query>`. `COPY GRANTS` changes nothing where there are
+/// no grants.
+///
+/// # Errors
+/// `SNOWMOCK-0001` for any other clause (a policy, a tag), `001003` when
+/// there is no query.
+pub(crate) fn view_parts(definition: &str) -> SfResult<(Vec<String>, String)> {
+    let (tokens, spans): (Vec<Token>, Vec<Span>) = Tokenizer::new(&SnowflakeDialect {}, definition)
+        .tokenize_with_location()
+        .map_err(|e| syntax(&e.to_string()))?
+        .into_iter()
+        .map(|t| (t.token, t.span))
+        .unzip();
+    let mut c = Cursor::new(&tokens, &spans);
+    let mut columns = Vec::new();
+    if c.peek() == Some(&Token::LParen) {
+        c.next();
+        loop {
+            let column = c
+                .next()
+                .and_then(canon_word)
+                .ok_or_else(|| syntax("expected a column name"))?;
+            columns.push(column);
+            if c.eat(&["COMMENT"]) && !matches!(c.next(), Some(Token::SingleQuotedString(_))) {
+                return Err(syntax("expected a comment"));
+            }
+            match c.next() {
+                Some(Token::Comma) => {}
+                Some(Token::RParen) => break,
+                _ => return Err(SfError::not_supported("a view column with options")),
+            }
+        }
+    }
+    loop {
+        if c.eat(&["AS"]) {
+            break;
+        }
+        if c.eat(&["COPY", "GRANTS"]) {
+            continue;
+        }
+        if c.word_at(0).as_deref() == Some("COMMENT") && c.peek_at(1) == Some(&Token::Eq) {
+            c.pos += 2;
+            value(&mut c)?;
+            continue;
+        }
+        return Err(match c.word_at(0) {
+            Some(word) => SfError::not_supported(format!("a view with {word}")),
+            None => syntax("a view needs AS and a query"),
+        });
+    }
+    Ok((columns, c.rest_text()))
+}
+
 /// Whether `ALTER` is followed by `SESSION`, and not by the object type
 /// `SESSION POLICY`.
 fn is_session(c: &Cursor<'_>) -> bool {

@@ -1,0 +1,348 @@
+//! Views inside a query.
+//!
+//! A view is a query with a name. Snowflake keeps the text of `CREATE VIEW`
+//! and puts the view's query in place of each reference when it compiles a
+//! statement that reads the view. snowmock does the same on the parsed query:
+//! a reference to a view becomes a subquery in FROM that carries the view's
+//! name as its alias, so `v.a` and `v.*` still mean the view.
+//!
+//! The service knows which names are views. It reads their definitions from
+//! the catalog ([`view_definition`]), gives every table inside a definition
+//! its full name from the view's own database and schema
+//! ([`SqlQuery::qualified`]), and replaces the references
+//! ([`SqlQuery::with_views`]).
+
+use std::ops::ControlFlow;
+
+use snowmock_core::{SfError, SfResult};
+use sqlparser::ast::{
+    Ident, ObjectName, Statement, TableAlias, TableAliasColumnDef, TableFactor, VisitMut,
+    VisitorMut, visit_relations_mut,
+};
+
+use crate::names::ObjName;
+use crate::query::{SqlQuery, parts};
+use crate::{generic, limits, select};
+
+/// What `CREATE VIEW` defined: the view's query and the names it gives the
+/// query's columns.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ViewDefinition {
+    /// The column names of `CREATE VIEW v (a, b)`, canonical; empty when the
+    /// query names the columns.
+    pub columns: Vec<String>,
+    /// The query, with names as written in the definition.
+    pub query: SqlQuery,
+}
+
+/// Reads the definition that `CREATE VIEW` stored: everything after the
+/// view's name and its leading `KEY = value` properties.
+///
+/// # Errors
+/// `001003` / `42000` when the query does not parse, `SNOWMOCK-0001` for a
+/// clause snowmock doesn't model and for a query that is too deep.
+pub fn view_definition(definition: &str) -> SfResult<ViewDefinition> {
+    let (columns, text) = generic::view_parts(definition)?;
+    let mut statements = limits::parse(&text)?;
+    let (Some(Statement::Query(query)), true) = (statements.pop(), statements.is_empty()) else {
+        return Err(SfError::new(
+            "001003",
+            "42000",
+            "SQL compilation error:\nsyntax error: a view needs one query",
+        ));
+    };
+    select::reject_sign_stacks(&query)?;
+    Ok(ViewDefinition {
+        columns,
+        query: SqlQuery::new(*query, &text),
+    })
+}
+
+fn quoted(name: &str) -> Ident {
+    Ident::with_quote('"', name)
+}
+
+/// Puts a view's query where the view is read.
+struct Expand<'a> {
+    sql: &'a SqlQuery,
+    view: &'a dyn Fn(&ObjName) -> Option<&'a ViewDefinition>,
+    /// The CTE names of the views that were put in.
+    ctes: Vec<String>,
+    failure: Option<SfError>,
+}
+
+impl VisitorMut for Expand<'_> {
+    type Break = ();
+
+    // After the factor's own parts: what is put in is not looked at again.
+    fn post_visit_table_factor(&mut self, factor: &mut TableFactor) -> ControlFlow<()> {
+        let TableFactor::Table {
+            name,
+            alias,
+            args,
+            with_hints,
+            version,
+            with_ordinality,
+            partitions,
+            json_path,
+            sample,
+            index_directives,
+            inheritance,
+        } = factor
+        else {
+            return ControlFlow::Continue(());
+        };
+        if self.sql.is_cte(name) {
+            return ControlFlow::Continue(());
+        }
+        let name = ObjName(parts(name));
+        let Some(view) = (self.view)(&name) else {
+            return ControlFlow::Continue(());
+        };
+        let plain = args.is_none()
+            && with_hints.is_empty()
+            && version.is_none()
+            && !*with_ordinality
+            && partitions.is_empty()
+            && json_path.is_none()
+            && sample.is_none()
+            && index_directives.is_empty()
+            && inheritance.is_none();
+        if !plain {
+            self.failure = Some(SfError::not_supported(format!(
+                "view '{name}' with SAMPLE, AT, BEFORE or arguments"
+            )));
+            return ControlFlow::Break(());
+        }
+        // The reference's own alias and column list count; without them the
+        // view's name and its column list do.
+        let mut alias = alias.take().unwrap_or_else(|| TableAlias {
+            explicit: true,
+            name: quoted(name.last()),
+            columns: Vec::new(),
+            at: None,
+        });
+        if alias.columns.is_empty() {
+            alias.columns = view
+                .columns
+                .iter()
+                .map(|column| TableAliasColumnDef {
+                    name: quoted(column),
+                    data_type: None,
+                })
+                .collect();
+        }
+        self.ctes.extend(view.query.ctes.iter().cloned());
+        *factor = TableFactor::Derived {
+            lateral: false,
+            subquery: view.query.query.clone(),
+            alias: Some(alias),
+            sample: None,
+        };
+        ControlFlow::Continue(())
+    }
+}
+
+impl SqlQuery {
+    /// The query with every table reference written as the full name
+    /// `resolve` returns for it. No name in it then depends on where the
+    /// query is read from, and none can be taken for a CTE.
+    #[must_use]
+    pub fn qualified(&self, resolve: &dyn Fn(&ObjName) -> ObjName) -> Self {
+        let mut out = self.clone();
+        let _ = visit_relations_mut(&mut *out.query, |relation| {
+            if !self.is_cte(relation) {
+                let full = resolve(&ObjName(parts(relation)));
+                *relation =
+                    ObjectName::from(full.0.iter().map(|part| quoted(part)).collect::<Vec<_>>());
+            }
+            ControlFlow::<()>::Continue(())
+        });
+        out
+    }
+
+    /// The query with every reference to a view replaced by the view's query
+    /// as a subquery, named like the reference. `view` returns the definition
+    /// of a name that is a view; the tables in it must have full names
+    /// already ([`Self::qualified`]), as must those of this query when a
+    /// definition has a `WITH`.
+    ///
+    /// # Errors
+    /// `SNOWMOCK-0001` for a reference with `SAMPLE`, `AT` or `BEFORE`, and
+    /// when the query gets too deep or too large.
+    pub fn with_views<'a>(
+        &'a self,
+        view: &'a dyn Fn(&ObjName) -> Option<&'a ViewDefinition>,
+    ) -> SfResult<Self> {
+        let mut out = self.clone();
+        let mut expand = Expand {
+            sql: self,
+            view,
+            ctes: Vec::new(),
+            failure: None,
+        };
+        let _ = VisitMut::visit(&mut *out.query, &mut expand);
+        if let Some(failure) = expand.failure {
+            return Err(failure);
+        }
+        out.ctes.extend(expand.ctes);
+        limits::check(&mut out.query)?;
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::{Compiled, compile};
+
+    fn query(sql: &str) -> SqlQuery {
+        match compile(sql).unwrap() {
+            Compiled::Query(query) => query,
+            other => panic!("{sql}: {other:?}"),
+        }
+    }
+
+    /// Names resolve in `DB.S`, as a session there would have them.
+    fn full(name: &ObjName) -> ObjName {
+        let mut parts = vec!["DB".to_string(), "S".to_string()];
+        let given = name.0.len().min(3);
+        parts.truncate(3 - given);
+        parts.extend(name.0.iter().cloned());
+        ObjName(parts)
+    }
+
+    fn expanded(sql: &str, views: &[(&str, &str)]) -> String {
+        let views: Vec<(ObjName, ViewDefinition)> = views
+            .iter()
+            .map(|(name, definition)| {
+                let mut view = view_definition(definition).unwrap();
+                // A view in another schema reads its tables there.
+                view.query = view.query.qualified(&|n| {
+                    let mut name = full(n);
+                    if n.0.len() == 1 {
+                        name.0[1] = "VS".to_string();
+                    }
+                    name
+                });
+                (ObjName(name.split('.').map(str::to_string).collect()), view)
+            })
+            .collect();
+        let lookup = |name: &ObjName| views.iter().find(|(n, _)| n == name).map(|(_, v)| v);
+        let out = query(sql).qualified(&full).with_views(&lookup).unwrap();
+        out.render(&|name| name.clone())
+    }
+
+    #[test]
+    fn a_definition_has_columns_a_comment_and_a_query() {
+        let view = view_definition("as select a, b+1 from t").unwrap();
+        assert_eq!(view.columns, [""; 0]);
+        assert_eq!(view.query.tables(), [ObjName(vec!["T".into()])]);
+        let view = view_definition(
+            "(x comment 'first', \"y\") comment = 'two' copy grants as select 1, 2",
+        )
+        .unwrap();
+        assert_eq!(view.columns, ["X", "y"]);
+        assert_eq!(view.query.tables(), []);
+    }
+
+    #[test]
+    fn a_definition_snowmock_cannot_read_says_so() {
+        for (definition, code) in [
+            ("", "001003"),
+            ("(a, b)", "001003"),
+            ("as select from where", "001003"),
+            ("as insert into t values (1)", "001003"),
+            ("as select 1; select 2", "001003"),
+            (
+                "with row access policy p on (a) as select 1 a",
+                "SNOWMOCK-0001",
+            ),
+            ("(a masking policy m) as select 1", "SNOWMOCK-0001"),
+            ("with tag (t = 'x') as select 1 a", "SNOWMOCK-0001"),
+        ] {
+            let err = view_definition(definition).unwrap_err();
+            assert_eq!(err.code, code, "{definition}: {err}");
+        }
+    }
+
+    #[test]
+    fn a_view_becomes_a_subquery_named_like_the_reference() {
+        let views = [("DB.S.V", "as select a, b+1 from t where a > 1")];
+        assert_eq!(
+            expanded("select a from v", &views),
+            "SELECT \"A\" AS \"A\" FROM (SELECT \"A\" AS \"A\", \"B\" + 1 AS \"B+1\" FROM \
+             \"DB\".\"VS\".\"T\" WHERE \"A\" > 1) AS \"V\""
+        );
+        // The alias of the reference names it, and a table next to it stays.
+        assert_eq!(
+            expanded("select x.a from s.v x join t on t.a = x.a", &views),
+            "SELECT \"X\".\"A\" AS \"A\" FROM (SELECT \"A\" AS \"A\", \"B\" + 1 AS \"B+1\" FROM \
+             \"DB\".\"VS\".\"T\" WHERE \"A\" > 1) \"X\" JOIN \"DB\".\"S\".\"T\" ON \
+             \"T\".\"A\" = \"X\".\"A\""
+        );
+    }
+
+    #[test]
+    fn a_view_is_read_in_subqueries_and_ctes_but_a_cte_of_its_name_is_not_the_view() {
+        let views = [("DB.S.V", "as select 1 a")];
+        let sub = "(SELECT 1 AS \"A\") AS \"V\"";
+        assert_eq!(
+            expanded(
+                "with c as (select a from v) select (select max(a) from v) from c",
+                &views
+            ),
+            format!(
+                "WITH \"C\" AS (SELECT \"A\" AS \"A\" FROM {sub}) SELECT (SELECT max(\"A\") \
+                 AS \"MAX(A)\" FROM {sub}) AS \"(SELECT MAX(A) FROM V)\" FROM \"C\""
+            )
+        );
+        assert_eq!(
+            expanded("with v as (select 2 a) select a from v", &views),
+            "WITH \"V\" AS (SELECT 2 AS \"A\") SELECT \"A\" AS \"A\" FROM \"V\""
+        );
+    }
+
+    #[test]
+    fn the_column_list_of_a_view_renames_its_columns() {
+        let views = [("DB.S.V", "(x, y) as select 1, 2")];
+        assert_eq!(
+            expanded("select x from v", &views),
+            "SELECT \"X\" AS \"X\" FROM (SELECT 1 AS \"1\", 2 AS \"2\") AS \"V\" (\"X\", \"Y\")"
+        );
+        assert_eq!(
+            expanded("select p from v as w (p, q)", &views),
+            "SELECT \"P\" AS \"P\" FROM (SELECT 1 AS \"1\", 2 AS \"2\") AS \"W\" (\"P\", \"Q\")"
+        );
+    }
+
+    #[test]
+    fn a_cte_inside_a_view_is_not_a_table_of_the_query_around_it() {
+        // `C` in the query is a table; `C` in the view is the view's CTE.
+        let views = [("DB.S.V", "as with c as (select 1 a) select a from c")];
+        let out = query("select v.a from v join c on c.a = v.a").qualified(&full);
+        let view = view_definition(views[0].1).unwrap();
+        let lookup = |name: &ObjName| (name.to_string() == "DB.S.V").then_some(&view);
+        let out = out.with_views(&lookup).unwrap();
+        assert_eq!(
+            out.tables(),
+            [ObjName(vec!["DB".into(), "S".into(), "C".into()])]
+        );
+        assert_eq!(
+            out.render(&|name| name.clone()),
+            "SELECT \"V\".\"A\" AS \"A\" FROM (WITH \"C\" AS (SELECT 1 AS \"A\") SELECT \"A\" \
+             AS \"A\" FROM \"C\") AS \"V\" JOIN \"DB\".\"S\".\"C\" ON \"C\".\"A\" = \"V\".\"A\""
+        );
+    }
+
+    #[test]
+    fn a_view_cannot_be_sampled() {
+        let view = view_definition("as select 1 a").unwrap();
+        let lookup = |_: &ObjName| Some(&view);
+        let err = query("select a from v sample (10)")
+            .with_views(&lookup)
+            .unwrap_err();
+        assert_eq!(err.code, "SNOWMOCK-0001", "{err}");
+    }
+}
