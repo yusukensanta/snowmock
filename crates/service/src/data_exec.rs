@@ -19,9 +19,6 @@ use snowmock_sql::{
 use crate::catalog_exec::{CatalogExec, Output};
 use crate::{Bind, Column};
 
-/// The most columns that a short statement is written out to.
-const SHORT_COLUMNS: usize = 500;
-
 /// Snowflake's error for a single-row subquery that returns several rows.
 fn single_row_error() -> SfError {
     SfError::new(
@@ -108,30 +105,28 @@ impl CatalogExec<'_> {
             let (_, input) = self.table_input(&name, action)?;
             inputs.push((name, input));
         }
-        let render = || {
-            query.render_checked(
-                &|name| {
-                    inputs
-                        .iter()
-                        .find(|(n, _)| n == name)
-                        .map_or_else(|| name.clone(), |(_, t)| ObjName(t.name.to_vec()))
-                },
-                &|full| {
-                    inputs
-                        .iter()
-                        .find(|(_, t)| t.name.as_slice() == full)
-                        .map(|(_, t)| t.columns.iter().map(|c| c.name.clone()).collect())
-                },
-            )
+        let resolve = |name: &ObjName| {
+            inputs
+                .iter()
+                .find(|(n, _)| n == name)
+                .map_or_else(|| name.clone(), |(_, t)| ObjName(t.name.to_vec()))
+        };
+        let columns = |full: &[String]| {
+            inputs
+                .iter()
+                .find(|(_, t)| t.name.as_slice() == full)
+                .map(|(_, t)| t.columns.iter().map(|c| c.name.clone()).collect())
         };
         let widest = inputs.iter().map(|(_, t)| t.columns.len()).max();
-        let sql = if query.written_columns(widest.unwrap_or(0)) > SHORT_COLUMNS {
+        let sql = if let Some(sql) = query.render_short(&resolve, &columns, widest.unwrap_or(0))? {
+            sql
+        } else {
             // A short text becomes a large one, whose trees need a turn and a stack that the
             // text didn't tell. Nothing large is held while this waits.
             self.take_turn();
-            on_own_stack(stack::STATEMENT, render)??
-        } else {
-            render()?
+            on_own_stack(stack::STATEMENT, || {
+                query.render_checked(&resolve, &columns)
+            })??
         };
         Ok((sql, inputs.into_iter().map(|(_, t)| t).collect()))
     }

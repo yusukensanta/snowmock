@@ -52,10 +52,11 @@ use datafusion::optimizer::decorrelate::PullUpCorrelatedExpr;
 use datafusion::optimizer::optimizer::{ApplyOrder, Optimizer};
 use datafusion::optimizer::{OptimizerConfig, OptimizerRule};
 
+use crate::hidden_aliases::ProjectHiddenAliases;
 use crate::in_names::NameInOutputs;
 
-/// The engine's rules, with [`DropTrueFilters`], [`NameInOutputs`] and
-/// [`ComputeCorrelatedKeys`] before the first one that decorrelates.
+/// The engine's rules, with [`ProjectHiddenAliases`], [`DropTrueFilters`],
+/// [`NameInOutputs`] and [`ComputeCorrelatedKeys`] before the first one that decorrelates.
 pub(crate) fn optimizer_rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
     let mut rules = Optimizer::new().rules;
     let at = rules
@@ -65,6 +66,7 @@ pub(crate) fn optimizer_rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
     rules.insert(at, Arc::new(ComputeCorrelatedKeys));
     rules.insert(at, Arc::new(NameInOutputs));
     rules.insert(at, Arc::new(DropTrueFilters));
+    rules.insert(at, Arc::new(ProjectHiddenAliases));
     rules
 }
 
