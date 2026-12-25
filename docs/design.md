@@ -135,7 +135,7 @@ Done when a query profile shows pruned partitions.
 - 🟡 Snowflake's error codes
 - ⬜ `DATEADD`, `DATEDIFF`, `TO_NUMBER`, `LISTAGG` and many other common functions
 - ✅ Format strings in `TO_CHAR`, `TO_DATE` and `TO_TIMESTAMP` (#355)
-- 🟡 `VARIANT`, `OBJECT` and `ARRAY` columns, `PARSE_JSON`, casts, path access, the constructors, `ARRAY_AGG` and `FLATTEN` ([semi-structured](internals/semi-structured.md), [ADR 0012](adr/0012-semi-structured-values-as-json-text.md)); comparing two values (#425), dates inside a `VARIANT` (#426) and most array and object functions are missing
+- 🟡 `VARIANT`, `OBJECT` and `ARRAY` columns, `PARSE_JSON`, casts, path access, the constructors, `ARRAY_AGG` and `FLATTEN` ([semi-structured](internals/semi-structured.md), [ADR 0012](adr/0012-semi-structured-values-as-json-text.md)); compared, ordered and grouped as recorded on Snowflake (#425), with about 50 array and object functions; dates inside a `VARIANT` (#426) are missing
 - ⬜ `TABLE(…)` functions, `PIVOT`, `TOP`, `LIKE ANY`
 - 🟡 User-defined functions and procedures are stored, and can't be called
 - ⬜ `EXECUTE IMMEDIATE`
@@ -160,9 +160,9 @@ Done when the storage model tests and the Python and Go suites pass.
 ### M5 Governance and Terraform (#24) 🟡
 
 - 🟡 Roles, policies and tags are stored, and have no effect
-- 🟡 Terraform works for warehouses, account roles and users
-- 🟡 Grants are stored and shown (`GRANT`, `REVOKE`, `SHOW GRANTS`), and nothing is checked ([grants](internals/grants.md))
-- ⬜ `GRANT OWNERSHIP`, privilege checks, masking, row access, tag-based policies, access history
+- 🟡 Terraform works for warehouses, account roles, users, and grants of roles, privileges and ownership
+- 🟡 Grants are stored and shown (`GRANT`, `REVOKE`, `GRANT OWNERSHIP`, `SHOW GRANTS`), and nothing is checked ([grants](internals/grants.md))
+- ⬜ Privilege checks, masking, row access, tag-based policies, access history
 
 Done when all Terraform samples apply and the next plan shows no changes.
 
