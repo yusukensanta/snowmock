@@ -567,7 +567,9 @@ impl CatalogExec<'_> {
     }
 
     /// `TRUNCATE [TABLE] [IF EXISTS]`: the table's next version has no
-    /// partitions. The files of the old one stay in the store.
+    /// partitions. The files of the old one stay in the store. The table's
+    /// load history is emptied too, as on Snowflake, so that a `COPY` loads
+    /// the same staged files again.
     pub(crate) fn run_truncate(&self, table: &ObjName, if_exists: bool) -> SfResult<Output> {
         let (d, s, t) = self.resolve_table(table, "TRUNCATE TABLE")?;
         if self.store.table(&d, &s, &t)?.is_none() {
@@ -579,6 +581,7 @@ impl CatalogExec<'_> {
         }
         self.store
             .replace_partitions((&d, &s, &t), None, Vec::new())?;
+        self.store.clear_loads((&d, &s, &t))?;
         Ok(Output::status(crate::catalog_exec::SUCCESS))
     }
 }

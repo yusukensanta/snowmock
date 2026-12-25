@@ -57,7 +57,7 @@ Partitions are never edited, so these statements are copy-on-write: each writes 
 2. **`snowmock-service`** (`data_exec.rs`, `run_change`) loads the table and its partitions, maps the assigned columns (`000904` for one the table doesn't have), and gives the query to the engine.
    - When the engine has written the new partitions, the catalog replaces the list, but only if it is still the one the statement read. If another statement changed the table meanwhile, this one starts again (up to 16 times).
    - A statement that matches no row writes nothing and keeps the version.
-   - `TRUNCATE` replaces the list with an empty one, without the engine.
+   - `TRUNCATE` replaces the list with an empty one, without the engine. It also empties the table's load history, so that a `COPY` loads the same staged files again ([stages](stages.md)); a `DELETE` doesn't.
 3. **`snowmock-exec`** (`Engine::rewrite_as`) runs the query and builds the next version in memory.
    - `DELETE` drops the matched rows. `UPDATE` casts each new value to its column's type with INSERT's casts and errors, and puts it in the matched rows. Then INSERT's NOT NULL check runs over all rows.
    - The rows are written through `PartitionStore::write`, so the next version is split into partitions again. Columns added later are written out with their DEFAULT, and dropped ones are left out.
