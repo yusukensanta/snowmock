@@ -1239,7 +1239,7 @@ mod tests {
         );
 
         // The columns of these sources aren't known, so a wildcard lists the keys to leave out.
-        let f = "table(flatten(input => parse_json('[1]')))";
+        let f = "table(generator(rowcount => 1))";
         let list = (0..79)
             .map(|i| format!("k{i}"))
             .collect::<Vec<_>>()

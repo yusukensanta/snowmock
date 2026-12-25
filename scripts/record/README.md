@@ -83,7 +83,7 @@ A second run on the same day needs `--force` or `--out`.
 
 Round 2 is a smaller starter list for VARIANT/OBJECT/ARRAY, `FLATTEN`,
 `PARSE_JSON`, transactions, Time Travel after a change, and the
-`INFORMATION_SCHEMA` views `TABLES`, `COLUMNS`, `SCHEMATA` and `VIEWS`. It is not part of
+`INFORMATION_SCHEMA` views, sequences and identity columns. It is not part of
 the default run:
 
 ```sh

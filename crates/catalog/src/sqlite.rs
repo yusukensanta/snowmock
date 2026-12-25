@@ -118,6 +118,10 @@ struct StoredColumn {
     primary_key: bool,
     unique: bool,
     comment: Option<String>,
+    /// Absent in tables stored before identity columns existed, and for
+    /// every other column.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    identity: Option<crate::Identity>,
 }
 
 fn sql_err(e: &rusqlite::Error) -> SfError {
@@ -238,6 +242,7 @@ fn table_from_raw(raw: RawTable) -> SfResult<Table> {
                 primary_key: c.primary_key,
                 unique: c.unique,
                 comment: c.comment,
+                identity: c.identity,
             })
         })
         .collect::<SfResult<Vec<_>>>()?;
@@ -268,6 +273,7 @@ fn columns_json(table: &Table) -> SfResult<String> {
             primary_key: c.primary_key,
             unique: c.unique,
             comment: c.comment.clone(),
+            identity: c.identity,
         })
         .collect();
     serde_json::to_string(&stored).map_err(|e| SfError::internal(e.to_string()))

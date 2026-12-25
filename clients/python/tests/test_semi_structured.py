@@ -132,10 +132,9 @@ def test_errors(cur, sql, errno):
     [
         "select id from events order by v",
         "select v, count(*) from events group by v",
-        "select id from events where v = 1",
-        "select v:a from events",
-        "select a[0] from events",
         "select to_variant(current_date)",
+        "select id from events where v:a = v:b",
+        "select id from events order by v:a",
         "insert into events (o) select parse_json('[1]')",
         "insert into events (a) values ('x')",
     ],
@@ -144,3 +143,70 @@ def test_what_is_not_emulated_fails(cur, sql):
     with pytest.raises(DatabaseError) as e:
         cur.execute(sql)
     assert "is not supported by snowmock yet" in str(e.value)
+
+
+def test_paths_and_comparisons(cur):
+    cur.execute(
+        """insert into events (id, v) select column1, parse_json(column2) from values
+             (1, '{"user": {"name": "Ada", "tags": ["x", "y"]}, "n": 1.5}'),
+             (2, '{"user": {"name": "Bob"}, "n": 2}'),
+             (3, '[10, 20]')"""
+    )
+    cur.execute("select v:user.name, v['user']['tags'][1], get(v, 'n'), get_path(v, 'user.tags[0]'), v[0], v:USER from events order by id")
+    assert [c.name for c in cur.description][:2] == ["V:USER.NAME", "V['USER']['TAGS'][1]"]
+    assert types(cur) == ["VARIANT"] * 6
+    assert cur.fetchall() == [
+        ('"Ada"', '"y"', "1.5", '"x"', None, None),
+        ('"Bob"', None, "2", None, None, None),
+        (None, None, None, None, "10", None),
+    ]
+    cur.execute("select id, v:user.name::varchar from events where v:n > 1 and v:user.name <> 'Bob'")
+    assert cur.fetchall() == [(1, "Ada")]
+    cur.execute("select id from events where v:user.name = %s", ("Bob",))
+    assert cur.fetchall() == [(2,)]
+    cur.execute("select v:user.name::string as name, v:n::float as n from events where v:n is not null order by n desc")
+    assert cur.fetchall() == [("Bob", 2.0), ("Ada", 1.5)]
+
+
+def test_constructors_and_array_agg(cur):
+    cur.execute(
+        """insert into events (id, o, a)
+           select column1, object_construct('k', column1, 'tag', column2, 'gone', null), array_construct(column1, column2, null)
+           from values (1, 'x'), (2, 'y'), (3, null)"""
+    )
+    cur.execute("select o, a, array_size(a), typeof(o:k), is_array(a::variant), object_keys(o) from events order by id")
+    assert types(cur) == ["OBJECT", "ARRAY", "FIXED", "TEXT", "BOOLEAN", "ARRAY"]
+    rows = cur.fetchall()
+    assert rows[0] == ('{\n  "k": 1,\n  "tag": "x"\n}', '[\n  1,\n  "x",\n  undefined\n]', 3, "INTEGER", True, '[\n  "k",\n  "tag"\n]')
+    assert rows[2][0] == '{\n  "k": 3\n}'
+    cur.execute(
+        """select array_agg(o:tag) within group (order by id desc), array_agg(id) within group (order by id),
+                  array_agg(o:missing), try_parse_json('{oops'), try_parse_json('[1]')
+           from events"""
+    )
+    assert types(cur) == ["ARRAY", "ARRAY", "ARRAY", "VARIANT", "VARIANT"]
+    assert cur.fetchone() == ('[\n  "y",\n  "x"\n]', "[\n  1,\n  2,\n  3\n]", "[]", None, "[\n  1\n]")
+
+
+def test_flatten(cur):
+    cur.execute(
+        """insert into events (id, v) select column1, parse_json(column2) from values
+             (1, '{"tags": ["x", "y"], "dims": {"w": 2, "h": 3}}'), (2, '{"tags": []}'), (3, null)"""
+    )
+    cur.execute("select * from table(flatten(input => parse_json('[10, {\"k\": 1}]'))) order by index")
+    assert [c.name for c in cur.description] == ["SEQ", "KEY", "PATH", "INDEX", "VALUE", "THIS"]
+    assert types(cur) == ["FIXED", "TEXT", "TEXT", "FIXED", "VARIANT", "VARIANT"]
+    rows = cur.fetchall()
+    assert [r[:4] for r in rows] == [(1, None, "[0]", 0), (1, None, "[1]", 1)]
+    assert rows[1][4] == '{\n  "k": 1\n}'
+
+    cur.execute("select e.id, t.index, t.value::string from events e, lateral flatten(input => e.v:tags) t order by e.id, t.index")
+    assert cur.fetchall() == [(1, 0, "x"), (1, 1, "y")]
+    cur.execute("select id, f.value::string from events, table(flatten(input => v:tags, outer => true)) f order by id, f.index")
+    assert cur.fetchall() == [(1, "x"), (1, "y"), (2, None), (3, None)]
+    cur.execute("select d.key, d.value::int from events e, lateral flatten(input => e.v:dims) d where e.id = %s order by d.key", (1,))
+    assert cur.fetchall() == [("h", 3), ("w", 2)]
+    with pytest.raises(DatabaseError) as e:
+        cur.execute("select id from events e left join lateral flatten(input => e.v) f on true")
+    assert "is not supported by snowmock yet" in str(e.value)
+
