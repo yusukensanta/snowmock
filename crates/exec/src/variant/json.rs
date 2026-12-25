@@ -958,6 +958,7 @@ mod tests {
 
     /// Recorded from Snowflake 2026-12-25.
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn text_that_is_not_json_fails() {
         for (bad, message) in [
             ("{\"a\": }", "misplaced }, pos 7"),
@@ -1073,7 +1074,7 @@ mod tests {
         assert_eq!(values("{\"a\":1},{\"a\":2}"), ["{\"a\":1}", "{\"a\":2}"]);
         assert_eq!(values("1 2"), ["1", "2"]);
         assert_eq!(values("\n {\"a\":1}\n\n"), ["{\"a\":1}"]);
-        assert!(values(",").is_empty());
+        assert_eq!(values(","), Vec::<String>::new());
         for (text, reason, line, character, row, start) in [
             ("{\"a\": 1\n", "incomplete object value", 2, 1, 0, 1),
             ("{\"a\":1}x", "unknown keyword \"x\"", 1, 9, 1, 1),

@@ -494,7 +494,7 @@ pub fn is_json(text: &str) -> bool {
 ///
 /// # Errors
 /// [`BrokenFile`] for the first value that is not JSON.
-pub fn json(text: &str, format: &JsonFormat) -> Result<Vec<JsonRecord>, BrokenFile> {
+pub fn json(text: &str, format: JsonFormat) -> Result<Vec<JsonRecord>, BrokenFile> {
     let duplicates = if format.allow_duplicate {
         Duplicates::KeepLast
     } else {

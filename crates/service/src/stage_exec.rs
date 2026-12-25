@@ -315,19 +315,17 @@ fn json_format(options: &Options) -> SfResult<JsonFormat> {
     for (key, value) in options {
         let key = key.as_str();
         match key {
-            "TYPE" => {}
+            // The extension is for a file that COPY INTO <location> writes.
+            "TYPE" | "FILE_EXTENSION" => {}
             "COMPRESSION" => format.compression = compression(key, value)?,
             "STRIP_OUTER_ARRAY" => format.strip_outer_array = boolean(key, value)?,
             "STRIP_NULL_VALUES" => format.strip_null_values = boolean(key, value)?,
             "ALLOW_DUPLICATE" => format.allow_duplicate = boolean(key, value)?,
-            // Only for a file that COPY INTO <location> writes.
-            "FILE_EXTENSION" => {}
-            "SKIP_BYTE_ORDER_MARK" => only(key, value, &["TRUE"])?,
+            "SKIP_BYTE_ORDER_MARK" | "MULTI_LINE" => only(key, value, &["TRUE"])?,
             "DATE_FORMAT" | "TIME_FORMAT" | "TIMESTAMP_FORMAT" => only(key, value, &["AUTO"])?,
             "BINARY_FORMAT" => only(key, value, &["HEX"])?,
-            "MULTI_LINE" => only(key, value, &["TRUE"])?,
             "TRIM_SPACE" | "ENABLE_OCTAL" | "REPLACE_INVALID_CHARACTERS" | "IGNORE_UTF8_ERRORS" => {
-                only(key, value, &["FALSE"])?
+                only(key, value, &["FALSE"])?;
             }
             other => {
                 return Err(SfError::not_supported(format!(
@@ -601,7 +599,7 @@ fn csv_rows(
 fn json_rows(
     (file, modified): (&str, Timestamp),
     bytes: Vec<u8>,
-    format: &JsonFormat,
+    format: JsonFormat,
     plan: &Plan,
     into: &mut Loading<'_>,
 ) -> SfResult<FileLoad> {
@@ -1155,7 +1153,7 @@ fn as_text(plan: &Plan, format: &FileFormat, columns: &[(&str, SfType)]) -> bool
 /// The error for a string that is too long for its column in the words of a
 /// `COPY`.
 fn too_long(columns: &[(&str, SfType)], e: SfError) -> SfError {
-    let found = (e.code == "100078")
+    let found = matches!(e.code.as_str(), "100074" | "100078")
         .then(|| {
             let rest = e.message.strip_prefix("String '")?;
             rest.strip_suffix("' is too long and would be truncated")
@@ -1729,7 +1727,7 @@ impl CatalogExec<'_> {
             let origin = (stage.path(&file.file), file.file.last_modified);
             let load = match &format {
                 FileFormat::Csv(csv) => csv_rows(origin, bytes, csv, &plan, &mut into)?,
-                FileFormat::Json(json) => json_rows(origin, bytes, json, &plan, &mut into)?,
+                FileFormat::Json(json) => json_rows(origin, bytes, *json, &plan, &mut into)?,
                 FileFormat::Parquet { binary_as_text } => {
                     let cells = &mut into.cells;
                     let rows =
@@ -1743,29 +1741,11 @@ impl CatalogExec<'_> {
             done.push((file, load));
         }
 
-        let cells = std::mem::take(&mut into.cells);
         if done
             .iter()
             .any(|(_, load)| matches!(load, FileLoad::Loaded { loaded, .. } if *loaded > 0))
         {
-            let name = [&*d, &s, &t];
-            if as_text(&plan, &format, &typed) {
-                let binds: BTreeMap<usize, Bind> = cells
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, values)| (i + 1, Bind::array("TEXT", values)))
-                    .collect();
-                self.insert_text(&name, &columns, &binds).map_err(|e| {
-                    let cells: Vec<_> = binds.values().filter_map(|b| b.array.as_deref()).collect();
-                    into.located(&cells, e)
-                })?;
-            } else {
-                self.insert_records(&name, copy.alias.as_deref(), &plan, &typed, &cells, &into)
-                    .map_err(|e| {
-                        let cells: Vec<_> = cells.iter().map(Vec::as_slice).collect();
-                        too_long(&typed, into.located(&cells, e))
-                    })?;
-            }
+            self.insert_loaded(&[&d, &s, &t], copy, (&plan, &format, &typed), into)?;
         }
         let loaded = done.iter().filter_map(|(file, load)| match load {
             FileLoad::Loaded { loaded, .. } => {
@@ -1786,6 +1766,39 @@ impl CatalogExec<'_> {
             }
         }
         Ok(copy_output(done))
+    }
+
+    /// Inserts what a `COPY` has read into `table`.
+    fn insert_loaded(
+        &mut self,
+        table: &[&str; 3],
+        copy: &CopyInto,
+        (plan, format, typed): (&Plan, &FileFormat, &[(&str, SfType)]),
+        mut into: Loading<'_>,
+    ) -> SfResult<()> {
+        let cells = std::mem::take(&mut into.cells);
+        if as_text(plan, format, typed) {
+            let binds: BTreeMap<usize, Bind> = cells
+                .into_iter()
+                .enumerate()
+                .map(|(i, values)| (i + 1, Bind::array("TEXT", values)))
+                .collect();
+            self.insert_text(table, into.columns, &binds).map_err(|e| {
+                let cells: Vec<_> = binds.values().filter_map(|b| b.array.as_deref()).collect();
+                into.located(&cells, e)
+            })?;
+        } else {
+            self.insert_records(table, copy.alias.as_deref(), plan, typed, &cells, &into)
+                .map_err(|e| {
+                    // An error in a JSON file's value has no place (recorded).
+                    if matches!(format, FileFormat::Json(_)) {
+                        return too_long(typed, e);
+                    }
+                    let cells: Vec<_> = cells.iter().map(Vec::as_slice).collect();
+                    too_long(typed, into.located(&cells, e))
+                })?;
+        }
+        Ok(())
     }
 
     /// Inserts rows of text, given by column as array binds, into `columns` of a table: the
@@ -3201,7 +3214,8 @@ mod tests {
             "ON_ERROR = SKIP_FILE",
             "VALIDATION_MODE = RETURN_ERRORS",
             "MATCH_BY_COLUMN_NAME = CASE_INSENSITIVE",
-            "FILE_FORMAT = (TYPE = JSON)",
+            "FILE_FORMAT = (TYPE = JSON TRIM_SPACE = TRUE)",
+            "FILE_FORMAT = (TYPE = AVRO)",
             "FILE_FORMAT = (COMPRESSION = BZ2)",
             "FILE_FORMAT = (FIELD_DELIMITER = '||')",
             "FILE_FORMAT = (RECORD_DELIMITER = ';')",
@@ -3460,13 +3474,237 @@ mod tests {
             [["1", "x"], ["2", "NULL"]]
         );
         assert_eq!(
-            f.error("COPY INTO t FROM (SELECT $1:a, $2 FROM @s) FORCE = TRUE")
-                .code,
-            "SNOWMOCK-0001"
-        );
-        assert_eq!(
             f.error("COPY INTO t (nope) FROM (SELECT $1 FROM @s)").code,
             "000904"
+        );
+    }
+
+    /// Recorded from Snowflake 2026-12-25, except for the file's path in the
+    /// error, which has the stage's id before it there.
+    #[test]
+    fn copy_loads_json_records() {
+        let f = Fixture::new();
+        f.run("create file format js type = json");
+        f.run("create table v (v variant)");
+        let put = |name: &str, content: &str| {
+            let sql = format!("PUT file:///{name} @s OVERWRITE = TRUE");
+            f.put(&sql, name, content);
+        };
+        put(
+            "nd.json",
+            "{\"id\": 1, \"n\": null}\n{\"id\":2.50} 3 \"s\" null [1,2]",
+        );
+        let out = f.run("COPY INTO v FROM @s/nd.json FILE_FORMAT = (FORMAT_NAME = js)");
+        assert_eq!(out.rows[0][1..4], [text("LOADED"), number(6), number(6)]);
+        assert_eq!(
+            f.texts("select to_json(v) from v"),
+            [
+                ["{\"id\":1,\"n\":null}"],
+                ["{\"id\":2.5}"],
+                ["3"],
+                ["\"s\""],
+                ["null"],
+                ["[1,2]"]
+            ]
+        );
+        // Not again.
+        let out = f.run("COPY INTO v FROM @s/nd.json FILE_FORMAT = (TYPE = JSON)");
+        assert_eq!(
+            out.rows[0][0],
+            text("Copy executed with 0 files processed.")
+        );
+
+        put("array.json", "[{\"a\":1,\"b\":null},{\"a\":2,\"a\":3}]");
+        f.run("truncate table v");
+        f.run(
+            "COPY INTO v FROM @s/array.json FILE_FORMAT = (TYPE = JSON STRIP_OUTER_ARRAY = TRUE \
+             STRIP_NULL_VALUES = TRUE ALLOW_DUPLICATE = TRUE)",
+        );
+        assert_eq!(
+            f.texts("select to_json(v) from v"),
+            [["{\"a\":1}"], ["{\"a\":3}"]]
+        );
+
+        put("bad.json", "{\"id\":1}\n{\"id\": }\n");
+        let bad = f.error("COPY INTO v FROM @s/bad.json FILE_FORMAT = (TYPE = JSON)");
+        assert_eq!(
+            (bad.code.as_str(), bad.sqlstate.as_str()),
+            ("100069", "22P02")
+        );
+        assert!(
+            bad.message.starts_with(
+                "Error parsing JSON: misplaced }\n  File 'bad.json', line 2, character 8\n  \
+                 Row 1 starts at line 1, column $1\n  If you would like to continue"
+            ),
+            "{}",
+            bad.message
+        );
+        let whole = f.error("COPY INTO t FROM @s/nd.json FILE_FORMAT = (TYPE = JSON)");
+        assert_eq!(
+            (whole.code.as_str(), whole.sqlstate.as_str()),
+            ("002019", "0A000")
+        );
+        assert_eq!(f.texts("select count(*) from v"), [["2"]]);
+    }
+
+    /// Recorded from Snowflake 2026-12-25.
+    #[test]
+    fn copy_loads_json_by_column_name() {
+        let f = Fixture::new();
+        f.run("create table m (id number(5,1), s varchar(3), d date, o object, a array, v variant, n int default 9)");
+        let load = |name: &str, content: &str, case: &str| {
+            f.put(
+                &format!("PUT file:///{name} @s OVERWRITE = TRUE"),
+                name,
+                content,
+            );
+            format!(
+                "COPY INTO m FROM @s/{name} MATCH_BY_COLUMN_NAME = {case} \
+                 FILE_FORMAT = (TYPE = JSON) FORCE = TRUE"
+            )
+        };
+        let one = "{\"id\":1.26,\"ID\":2,\"s\":\"abc\",\"d\":\"2024-01-02\",\"o\":{\"k\":1},\"a\":[1],\"v\":\"x\"}";
+        f.run(&load("m1.json", one, "CASE_INSENSITIVE"));
+        // Without the attribute it is NULL, not the DEFAULT; a record that is no object is all NULL.
+        f.run(&load(
+            "m2.json",
+            "{\"v\":null,\"id\":\"2.5\"} 5",
+            "CASE_INSENSITIVE",
+        ));
+        f.run(&load("m3.json", "{\"S\":7,\"id\":1}", "CASE_SENSITIVE"));
+        assert_eq!(
+            f.texts(
+                "select id::varchar, s, d::varchar, to_json(o), to_json(a), to_json(v), n from m"
+            ),
+            [
+                [
+                    "2.0",
+                    "abc",
+                    "2024-01-02",
+                    "{\"k\":1}",
+                    "[1]",
+                    "\"x\"",
+                    "NULL"
+                ],
+                ["2.5", "NULL", "NULL", "NULL", "NULL", "null", "NULL"],
+                ["NULL", "NULL", "NULL", "NULL", "NULL", "NULL", "NULL"],
+                ["NULL", "7", "NULL", "NULL", "NULL", "NULL", "NULL"],
+            ]
+        );
+        for (content, code, sqlstate, message) in [
+            (
+                "{\"s\":\"abcd\"}",
+                "100074",
+                "54000",
+                "User character length limit (3) exceeded by string 'abcd'",
+            ),
+            (
+                "{\"s\":{\"k\":1.50}}",
+                "100074",
+                "54000",
+                "User character length limit (3) exceeded by string '{\"k\":1.5}'",
+            ),
+            (
+                "{\"o\":[1]}",
+                "100071",
+                "22000",
+                "Failed to cast variant value [1] to OBJECT",
+            ),
+        ] {
+            let e = f.error(&load("m4.json", content, "CASE_INSENSITIVE"));
+            assert_eq!(
+                (e.code.as_str(), e.sqlstate.as_str(), e.message.as_str()),
+                (code, sqlstate, message)
+            );
+        }
+        f.run("create table q (q int not null)");
+        let e = f.error(
+            "COPY INTO q FROM @s/m1.json MATCH_BY_COLUMN_NAME = CASE_INSENSITIVE FILE_FORMAT = (TYPE = JSON)",
+        );
+        assert_eq!((e.code.as_str(), e.sqlstate.as_str()), ("100072", "22000"));
+    }
+
+    #[test]
+    fn copy_computes_the_expressions_of_a_transformation() {
+        let f = Fixture::new();
+        f.run("create table x (id number, s varchar, file varchar, row_no int, at timestamp_ntz, scanned timestamp_ltz)");
+        f.put(
+            "PUT file:///x.json @s/dir",
+            "x.json",
+            "{\"id\":1,\"a\":{\"b\":[\"p\",{\"c\":\"q\"}]}} {\"id\":2}",
+        );
+        f.run(
+            "COPY INTO x FROM (SELECT t.$1:id::int * 10, coalesce(upper($1:a.b[1].c::varchar), 'none') as s, \
+             metadata$filename, METADATA$FILE_ROW_NUMBER, metadata$file_last_modified, metadata$start_scan_time \
+             FROM @s/dir/ t) FILE_FORMAT = (TYPE = JSON)",
+        );
+        assert_eq!(
+            f.texts("select id, s, file, row_no, at::varchar, scanned is null from x order by id"),
+            [
+                [
+                    "10",
+                    "Q",
+                    "dir/x.json",
+                    "1",
+                    "2026-12-25T06:00:00",
+                    "Boolean(false)"
+                ],
+                [
+                    "20",
+                    "none",
+                    "dir/x.json",
+                    "2",
+                    "2026-12-25T06:00:00",
+                    "Boolean(false)"
+                ],
+            ]
+        );
+        let e =
+            f.error("COPY INTO x (id) FROM (SELECT $2 FROM @s/dir/) FILE_FORMAT = (TYPE = JSON)");
+        assert_eq!(e.code, "002019");
+
+        // A CSV record's fields are text; they become JSON for a column that holds it.
+        f.run("create table c (id number, s varchar, o object, a array, v variant)");
+        f.put(
+            "PUT file:///c.csv @s",
+            "c.csv",
+            "1|a|{\"k\":1.50}|[1,2]|{\"z\":null}\n2|b||5|null\n",
+        );
+        let format = "FILE_FORMAT = (TYPE = CSV FIELD_DELIMITER = '|') FORCE = TRUE";
+        f.run(&format!("COPY INTO c FROM @s/c.csv {format}"));
+        f.run(&format!(
+            "COPY INTO c (id, s, v) FROM (SELECT $1 + 2, substr($2, 1, 1) || $4, $3 FROM @s/c.csv) {format}"
+        ));
+        assert_eq!(
+            f.texts("select id, s, to_json(o), to_json(a), to_json(v) from c order by id"),
+            [
+                ["1", "a", "{\"k\":1.5}", "[1,2]", "{\"z\":null}"],
+                ["2", "b", "NULL", "[5]", "null"],
+                ["3", "a[1,2]", "NULL", "NULL", "{\"k\":1.5}"],
+                ["4", "b5", "NULL", "NULL", "NULL"],
+            ]
+        );
+        f.put("PUT file:///d.csv @s", "d.csv", "1|a|{\"a\": }|[1,2]|1\n");
+        let e = f.error(&format!("COPY INTO c FROM @s/d.csv {format}"));
+        assert!(
+            e.message.starts_with(
+                "Error parsing JSON: {\"a\": }\n  File 'd.csv', line 1, character 5\n  \
+                 Row 1, column \"C\"[\"O\":3]\n"
+            ),
+            "{}",
+            e.message
+        );
+        // A bad number is still placed when another column is computed.
+        f.put("PUT file:///e.csv @s", "e.csv", "1|a\nx|b\n");
+        let e = f.error(&format!(
+            "COPY INTO c (id, s) FROM (SELECT $1, $2 || '!' FROM @s/e.csv) {format}"
+        ));
+        assert!(
+            e.message.starts_with(
+                "Numeric value 'x' is not recognized\n  File 'e.csv', line 2, character 1\n"
+            ),
+            "{}",
+            e.message
         );
     }
 
