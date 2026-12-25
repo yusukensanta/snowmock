@@ -1,0 +1,129 @@
+-- LISTAGG, COUNT_IF and ARRAY_AGG.
+
+-- case: listagg.basics
+-- The delimiter defaults to nothing. NULL values are skipped. Without WITHIN
+-- GROUP the order is not fixed, so those calls are only compared by shape
+-- unless every value is the same.
+CREATE OR REPLACE TABLE la (grp VARCHAR, v VARCHAR, n INT);
+INSERT INTO la VALUES ('x', 'b', 2), ('x', 'a', 1), ('x', NULL, 3), ('x', 'c', NULL), ('y', NULL, 1), ('y', NULL, 2), ('z', 'q', 1), ('z', 'q', 2), ('z', 'Q', 3);
+SELECT LISTAGG(v, ',') WITHIN GROUP (ORDER BY v) FROM la;
+SELECT LISTAGG(v) WITHIN GROUP (ORDER BY v) FROM la;
+SELECT LISTAGG(v, ', ') WITHIN GROUP (ORDER BY v DESC) FROM la;
+SELECT grp, LISTAGG(v, '|') WITHIN GROUP (ORDER BY v) FROM la GROUP BY grp ORDER BY grp;
+--@ volatile
+SELECT LISTAGG(v, ',') FROM la;
+SELECT LISTAGG(v, ',') FROM la WHERE grp = 'y';
+SELECT LISTAGG('same', ',') FROM la;
+SELECT LISTAGG(v, '') WITHIN GROUP (ORDER BY v) FROM la WHERE grp = 'x';
+SELECT LISTAGG(v, NULL) WITHIN GROUP (ORDER BY v) FROM la WHERE grp = 'x';
+
+-- case: listagg.ordering
+-- Ordering by another column, by several, with NULLS FIRST / LAST, by a
+-- column that is NULL for some rows, and by an expression.
+SELECT LISTAGG(v, ',') WITHIN GROUP (ORDER BY n) FROM la WHERE grp = 'x';
+SELECT LISTAGG(v, ',') WITHIN GROUP (ORDER BY n DESC) FROM la WHERE grp = 'x';
+SELECT LISTAGG(v, ',') WITHIN GROUP (ORDER BY n NULLS FIRST) FROM la WHERE grp = 'x';
+SELECT LISTAGG(v, ',') WITHIN GROUP (ORDER BY n DESC NULLS LAST) FROM la WHERE grp = 'x';
+SELECT LISTAGG(n, ',') WITHIN GROUP (ORDER BY v NULLS FIRST) FROM la WHERE grp = 'x';
+SELECT LISTAGG(n, ',') WITHIN GROUP (ORDER BY v DESC) FROM la WHERE grp = 'x';
+SELECT LISTAGG(v, ',') WITHIN GROUP (ORDER BY grp DESC, n DESC) FROM la;
+SELECT LISTAGG(v, ',') WITHIN GROUP (ORDER BY -n) FROM la WHERE grp = 'x';
+SELECT LISTAGG(v, ',') WITHIN GROUP (ORDER BY LOWER(v), v) FROM la WHERE grp = 'z';
+SELECT LISTAGG(v, ',') WITHIN GROUP (ORDER BY v) FROM la WHERE grp = 'z';
+SELECT LISTAGG(v, ',') WITHIN GROUP (ORDER BY v COLLATE 'en-ci', n) FROM la WHERE grp = 'z';
+SELECT LISTAGG(v, ',') WITHIN GROUP (ORDER BY 1) FROM la WHERE grp = 'x';
+
+-- case: listagg.distinct
+-- DISTINCT drops repeated values; the ORDER BY may then only name the value.
+SELECT LISTAGG(DISTINCT v, ',') WITHIN GROUP (ORDER BY v) FROM la;
+SELECT LISTAGG(DISTINCT v, ',') WITHIN GROUP (ORDER BY v DESC) FROM la WHERE grp = 'z';
+SELECT grp, LISTAGG(DISTINCT v, ',') WITHIN GROUP (ORDER BY v) FROM la GROUP BY grp ORDER BY grp;
+SELECT LISTAGG(DISTINCT grp, ',') WITHIN GROUP (ORDER BY grp) FROM la;
+SELECT LISTAGG(DISTINCT v, ',') WITHIN GROUP (ORDER BY n) FROM la;
+SELECT LISTAGG(DISTINCT v, ',') WITHIN GROUP (ORDER BY v, n) FROM la;
+SELECT LISTAGG(DISTINCT UPPER(v), ',') WITHIN GROUP (ORDER BY UPPER(v)) FROM la;
+SELECT LISTAGG(DISTINCT UPPER(v), ',') WITHIN GROUP (ORDER BY v) FROM la;
+--@ volatile
+SELECT LISTAGG(DISTINCT grp, ',') FROM la;
+SELECT COUNT(DISTINCT v), COUNT(v), COUNT(*) FROM la;
+
+-- case: listagg.empty_and_null
+-- No rows at all and only NULLs give an empty string, not NULL; a group
+-- that exists only through other columns likewise.
+SELECT LISTAGG(v, ',') FROM la WHERE FALSE;
+SELECT LISTAGG(v, ',') WITHIN GROUP (ORDER BY v) FROM la WHERE FALSE;
+SELECT LISTAGG(v, ',') IS NULL, LISTAGG(v, ',') = '', LENGTH(LISTAGG(v, ',')) FROM la WHERE FALSE;
+SELECT LISTAGG(v, ',') IS NULL, LISTAGG(v, ',') = '' FROM la WHERE grp = 'y';
+SELECT grp, LISTAGG(v, ',') WITHIN GROUP (ORDER BY v) AS l, COUNT(v) FROM la WHERE FALSE GROUP BY grp;
+SELECT LISTAGG(NULL, ',') FROM la;
+SELECT LISTAGG(NULL) FROM la WHERE FALSE;
+SELECT LISTAGG(DISTINCT v, ',') FROM la WHERE grp = 'y';
+
+-- case: listagg.value_types
+-- Numbers, dates, booleans and floats are turned into text as a cast would.
+CREATE OR REPLACE TABLE la_t (i INT, n NUMBER(10,2), f FLOAT, d DATE, b BOOLEAN, ts TIMESTAMP_NTZ);
+INSERT INTO la_t VALUES (1, 1.5, 0.5, '2024-01-02', TRUE, '2024-01-02 03:04:05'), (2, 2, 1e20, '2024-12-31', FALSE, '2024-12-31 23:59:59.5'), (10, 10.25, 3, NULL, NULL, NULL);
+SELECT LISTAGG(i, ',') WITHIN GROUP (ORDER BY i), LISTAGG(n, ',') WITHIN GROUP (ORDER BY i), LISTAGG(f, ',') WITHIN GROUP (ORDER BY i),
+       LISTAGG(d, ',') WITHIN GROUP (ORDER BY i), LISTAGG(b, ',') WITHIN GROUP (ORDER BY i), LISTAGG(ts, ',') WITHIN GROUP (ORDER BY i)
+FROM la_t;
+SELECT LISTAGG(i, ',') WITHIN GROUP (ORDER BY i::VARCHAR) FROM la_t;
+SELECT LISTAGG(i, 1) WITHIN GROUP (ORDER BY i) FROM la_t;
+SELECT LISTAGG(i, i) WITHIN GROUP (ORDER BY i) FROM la_t;
+CREATE OR REPLACE TABLE la_types AS
+SELECT LISTAGG(v, ',') AS l_str, LISTAGG(n, ',') AS l_int, LISTAGG(v) AS l_no_delim, LISTAGG(DISTINCT v, ',') AS l_distinct,
+       COUNT_IF(n > 1) AS c_if, ARRAY_AGG(v) AS a_str, ARRAY_AGG(n) AS a_int
+FROM la;
+DESCRIBE TABLE la_types;
+
+-- case: listagg.window_and_errors
+SELECT grp, v, LISTAGG(v, ',') WITHIN GROUP (ORDER BY v) OVER (PARTITION BY grp) FROM la ORDER BY grp, v;
+SELECT grp, v, LISTAGG(v, ',') OVER (PARTITION BY grp ORDER BY v) FROM la ORDER BY grp, v;
+SELECT LISTAGG() FROM la;
+SELECT LISTAGG(v, ',', 'x') FROM la;
+SELECT LISTAGG(v, ',') WITHIN GROUP () FROM la;
+SELECT LISTAGG(v, ',') WITHIN GROUP (ORDER BY nope) FROM la;
+SELECT LISTAGG(v, grp) WITHIN GROUP (ORDER BY v) FROM la;
+SELECT LISTAGG(LISTAGG(v, ','), ';') FROM la;
+SELECT grp, LISTAGG(v, ',') FROM la;
+SELECT LISTAGG(*) FROM la;
+SELECT LISTAGG(v, ',') WITHIN GROUP (ORDER BY v) FILTER (WHERE n > 1) FROM la;
+
+-- case: count_if.basics
+-- Counts rows where the condition is true; NULL and false don't count; no
+-- rows gives 0, not NULL.
+SELECT COUNT_IF(n > 1), COUNT_IF(n >= 1), COUNT_IF(v IS NULL), COUNT_IF(TRUE), COUNT_IF(FALSE), COUNT_IF(NULL), COUNT_IF(v = 'a' OR NULL) FROM la;
+SELECT COUNT_IF(n > 1) FROM la WHERE FALSE;
+SELECT grp, COUNT_IF(n > 1), COUNT_IF(v IS NOT NULL) FROM la GROUP BY grp ORDER BY grp;
+SELECT grp, n, COUNT_IF(n > 1) OVER (PARTITION BY grp), COUNT_IF(n > 1) OVER (PARTITION BY grp ORDER BY n ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)
+FROM la ORDER BY grp, n;
+SELECT COUNT_IF(n) FROM la;
+SELECT COUNT_IF(v) FROM la;
+SELECT COUNT_IF('true') FROM la;
+SELECT COUNT_IF(1) FROM la;
+SELECT COUNT_IF() FROM la;
+SELECT COUNT_IF(n > 1, n > 2) FROM la;
+SELECT COUNT_IF(DISTINCT n > 1) FROM la;
+SELECT COUNT_IF(*) FROM la;
+
+-- case: array_agg.basics
+-- NULLs are left out, an empty input gives an empty array (not NULL), and
+-- the elements keep their type in the JSON text.
+SELECT ARRAY_AGG(v) WITHIN GROUP (ORDER BY v) FROM la;
+SELECT ARRAY_AGG(n) WITHIN GROUP (ORDER BY n DESC) FROM la;
+SELECT ARRAY_AGG(DISTINCT v) WITHIN GROUP (ORDER BY v) FROM la;
+SELECT grp, ARRAY_AGG(v) WITHIN GROUP (ORDER BY v), ARRAY_SIZE(ARRAY_AGG(v)) FROM la GROUP BY grp ORDER BY grp;
+SELECT ARRAY_AGG(v) FROM la WHERE FALSE;
+SELECT ARRAY_AGG(v) IS NULL, ARRAY_SIZE(ARRAY_AGG(v)) FROM la WHERE FALSE;
+SELECT ARRAY_AGG(v) FROM la WHERE grp = 'y';
+SELECT ARRAY_AGG(NULL) FROM la;
+SELECT ARRAY_AGG(i) WITHIN GROUP (ORDER BY i), ARRAY_AGG(n) WITHIN GROUP (ORDER BY i), ARRAY_AGG(f) WITHIN GROUP (ORDER BY i),
+       ARRAY_AGG(d) WITHIN GROUP (ORDER BY i), ARRAY_AGG(b) WITHIN GROUP (ORDER BY i), ARRAY_AGG(ts) WITHIN GROUP (ORDER BY i)
+FROM la_t;
+SELECT TO_VARCHAR(ARRAY_AGG(n) WITHIN GROUP (ORDER BY n)), TO_JSON(ARRAY_AGG(v) WITHIN GROUP (ORDER BY v)) FROM la WHERE grp = 'x';
+SELECT ARRAYAGG(v) WITHIN GROUP (ORDER BY v) FROM la WHERE grp = 'x';
+--@ volatile
+SELECT ARRAY_AGG(v) FROM la;
+SELECT grp, v, ARRAY_AGG(v) WITHIN GROUP (ORDER BY v) OVER (PARTITION BY grp) FROM la ORDER BY grp, v;
+SELECT ARRAY_AGG(DISTINCT v) WITHIN GROUP (ORDER BY n) FROM la;
+SELECT ARRAY_AGG() FROM la;
+SELECT ARRAY_AGG(v, n) FROM la;

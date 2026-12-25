@@ -6,5 +6,7 @@ extend-exclude = ["fixtures/**", "LICENSE", "*.lock", "CHANGELOG.md"]
 [default.extend-words]
 # Snowflake function names that look like misspellings.
 mape = "mape" # MAPE: mean absolute percentage error
+# Snowflake number format elements (scripts/record/cases).
+tme = "tme" # TME: text-minimal format with an exponent
 # Snowflake output column names.
 pendings = "pendings" # SHOW WAREHOUSES column
