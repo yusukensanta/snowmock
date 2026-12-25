@@ -10,14 +10,12 @@
 //! catalog swaps the table's list for them. `TRUNCATE` swaps it for an empty one.
 
 use snowmock_catalog::{ColumnStats, ObjectKey, PartitionMeta, Table, model::does_not_exist};
-use snowmock_core::stack::{self, on_own_stack, on_stack};
+use snowmock_core::stack::{self, on_own_stack};
 use snowmock_core::{Ident, SfError, SfResult, SfType, Value};
 use snowmock_exec::{
     ColumnSpec, Planning, ResultColumn, ScanStats, StatementTime, TableInput, Target, stack_for,
 };
-use snowmock_sql::{
-    BindLiteral, ObjName, SqlQuery, VariableRef, engine_expr, is_large, stack_size,
-};
+use snowmock_sql::{BindLiteral, ObjName, SqlQuery, VariableRef, is_large};
 use snowmock_storage::PartitionInfo;
 
 use crate::catalog_exec::{CatalogExec, Output};
@@ -175,6 +173,8 @@ impl CatalogExec<'_> {
         action: &str,
         target: Option<&TableInput>,
     ) -> SfResult<(String, Vec<TableInput>)> {
+        let sequenced = self.with_sequences(query);
+        let query = sequenced.as_ref().unwrap_or(query);
         let mut names: Vec<(ObjName, [String; 3])> = Vec::new();
         let mut inputs: Vec<TableInput> = Vec::new();
         for name in query.tables() {
@@ -491,6 +491,8 @@ impl CatalogExec<'_> {
             .and_then(|(target, _)| column_positions(&target, columns))?;
         let bound = self.bound_rows(&source)?;
         drop(source);
+        // Here, and not only in `prepare`: a VALUES list is written out again below.
+        let bound = self.with_sequences(&bound).unwrap_or(bound);
         // Only a source that reads a table can have to be read again.
         let again = (overwrite && !bound.tables().is_empty()).then(|| bound.clone());
         let mut next = Some(bound);
@@ -542,13 +544,16 @@ impl CatalogExec<'_> {
             .iter()
             .enumerate()
             .filter(|(i, _)| !positions.contains(i))
-            .filter_map(|(i, c)| c.default.as_deref().map(|d| (i, d)))
-            .map(|(i, d)| {
+            .filter(|(_, c)| c.default.is_some() || c.identity.is_some())
+            .map(|(i, c)| {
+                let Some(d) = c.default.as_deref() else {
+                    // An AUTOINCREMENT / IDENTITY column: its own sequence.
+                    return Ok((i, crate::sequences::identity_expr(&target, &c.name)));
+                };
                 if is_large(d) {
                     self.take_turn();
                 }
-                // Its own stack: the statement can be shorter than the DEFAULT.
-                on_stack(stack_size(d), || engine_expr(d))?.map(|e| (i, e))
+                self.default_expr(&target, d).map(|e| (i, e))
             })
             .collect::<SfResult<_>>()?;
         if !defaults.is_empty() {

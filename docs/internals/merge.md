@@ -58,13 +58,16 @@ A partition is never edited, so a `MERGE`, an `UPDATE` and a `DELETE` all write 
 - Refused with `SNOWMOCK-0001`, where Snowflake has an answer (recorded unless marked):
   - a window function in a value of a `MERGE`. Snowflake computes it over all joined rows, also those of other clauses;
   - an aggregate in a value or a condition: Snowflake fails with `000979`, `002035` or `002083`, but `INSERT … VALUES (COUNT(*))` in a `MERGE` adds a row;
-  - a table function as the source of a `MERGE`, and `LATERAL` and `FLATTEN` in an `UPDATE` or a `DELETE`;
+  - a `LATERAL` subquery in an `UPDATE` or a `DELETE` (`FLATTEN` works, and as the source of a `MERGE` it needs an alias);
   - a view as a source, which is `002003`;
   - a number or a text among the conditions that `AND`, `OR` and `NOT` join (`where 1 and id = 2`), which Snowflake reads as a boolean;
+  - a random value or a sequence in a clause's `AND` condition, which is computed more than once (not recorded);
+  - in a `MERGE` with a `WHEN NOT MATCHED` clause, a subquery in `ON` that depends on the source's columns (`exists (select 1 from u where u.id = s.id)`), or one beside a source with a random value or a sequence (not recorded). A subquery that depends on the target, or on neither, works;
   - `MERGE … WHEN NOT MATCHED BY SOURCE` or `BY TARGET` (not recorded);
   - a `VARIANT` value for a column of another type without a cast, which Snowflake converts;
   - `TIMESTAMP_TZ` columns with data, Time Travel and `SAMPLE` on either side, as in a `SELECT`.
 - snowmock accepts what Snowflake refuses in two places: `WHEN MATCHED AND 1` runs, where Snowflake fails with `001044`; and an `UPDATE` clause's value isn't computed for a row that the clause's `AND` excludes, where Snowflake can fail on it.
+- In a `MERGE` with a `WHEN NOT MATCHED` clause the conditions of `ON` don't guard each other: `on s.k = 'n' and s.v::int = t.id` can fail for a row whose `k` isn't `'n'`. What Snowflake does there isn't recorded.
 - Messages, where the code is the same:
   - an expression that fails while an `UPDATE` or an `INSERT` computes a new value (`set n = 1 / 0`, `s::int`) isn't reported as `DML operation to table … failed on column …`. A value that doesn't fit its column is;
   - a number literal is `NUMBER(38,0)` in `002023`, where Snowflake counts its digits;

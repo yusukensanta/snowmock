@@ -5,17 +5,16 @@
 use std::borrow::Cow;
 
 use snowmock_catalog::{Table, model::does_not_exist};
-use snowmock_core::stack::on_stack;
 use snowmock_core::{SfError, SfResult, Value};
 use snowmock_exec::{MergeAction, TableInput, stack_for};
-use snowmock_sql::{Merge, MergeClause, MergeStatement, engine_expr, is_large, stack_size};
+use snowmock_sql::{Merge, MergeClause, MergeStatement, is_large};
 
 use super::{CHANGE_ATTEMPTS, COUNT, column_positions, partition_paths, written_table};
 use crate::Column;
 use crate::catalog_exec::{CatalogExec, Output};
 
 /// The engine's actions for a statement's clauses over `target`, and the
-/// columns of `target` whose DEFAULT the source has to compute as well: an
+/// columns of `target` whose DEFAULT or next identity value the source has to compute as well: an
 /// `INSERT` gives it to the columns it leaves out. The value columns follow
 /// the table's columns and three more, in the order of the clauses; those of
 /// the defaults follow them.
@@ -81,9 +80,11 @@ fn actions(target: &Table, clauses: &[MergeClause]) -> SfResult<(Vec<MergeAction
                     .map(|(position, _)| *position)
                     .zip(&mut next)
                     .collect();
-                // Every other column gets its DEFAULT, if it has one.
+                // Every other column gets its DEFAULT or, as an AUTOINCREMENT / IDENTITY
+                // column, its next value.
                 for (position, column) in target.columns.iter().enumerate() {
-                    if column.default.is_some() && !pairs.iter().any(|(p, _)| *p == position) {
+                    let filled = column.default.is_some() || column.identity.is_some();
+                    if filled && !pairs.iter().any(|(p, _)| *p == position) {
                         pairs.push((position, default_of(position)));
                     }
                 }
@@ -206,7 +207,9 @@ impl CatalogExec<'_> {
     }
 
     /// The source's SQL with one more column for each of `defaults`, columns
-    /// of `target` that have a DEFAULT.
+    /// of `target` that have a DEFAULT or number their rows. Every joined row
+    /// takes a value of a sequence, also one that is not inserted, as on
+    /// Snowflake. A table row without a source row is no joined row.
     fn with_defaults(&self, sql: String, target: &Table, defaults: &[usize]) -> SfResult<String> {
         if defaults.is_empty() {
             return Ok(sql);
@@ -215,16 +218,23 @@ impl CatalogExec<'_> {
             .iter()
             .enumerate()
             .map(|(n, &position)| {
-                let default = target.columns[position]
-                    .default
-                    .as_deref()
-                    .unwrap_or("NULL");
-                if is_large(default) {
-                    self.take_turn();
-                }
-                // Its own stack: the statement can be shorter than the DEFAULT.
-                on_stack(stack_size(default), || engine_expr(default))?
-                    .map(|e| format!("{e} AS \"__DEFAULT_{n}\""))
+                let column = &target.columns[position];
+                let value = match column.default.as_deref() {
+                    None if column.identity.is_some() => {
+                        crate::sequences::identity_expr(target, &column.name)
+                    }
+                    // `SET a = DEFAULT` of a column without one.
+                    None => "NULL".to_string(),
+                    Some(default) => {
+                        if is_large(default) {
+                            self.take_turn();
+                        }
+                        self.default_expr(target, default)?
+                    }
+                };
+                Ok(format!(
+                    "CASE WHEN \"__SOURCE\".\"__SNOWMOCK_SOURCE\" THEN {value} END AS \"__DEFAULT_{n}\""
+                ))
             })
             .collect::<SfResult<Vec<_>>>()?;
         Ok(format!(

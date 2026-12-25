@@ -31,6 +31,7 @@ mod placeholder;
 mod print;
 mod query;
 mod select;
+mod sequence;
 mod session;
 mod show;
 mod source;
@@ -58,6 +59,9 @@ pub use placeholder::Placeholder;
 pub use query::{
     BindLiteral, CAST_BINARY_LENGTH, CAST_VARCHAR_LENGTH, ColumnsOf, SqlQuery, VariableRef,
     column_name, engine_expr,
+};
+pub use sequence::{
+    NEXTVAL_FUNCTION, SequenceName, engine_expr_with_sequences, expr_sequences, nextval_call,
 };
 pub use session::{SessionChange, SessionValue};
 pub use types::sf_type as type_of;

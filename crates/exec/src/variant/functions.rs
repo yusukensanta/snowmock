@@ -227,7 +227,7 @@ fn unconvertible(t: &DataType) -> SfError {
 }
 
 /// Whether [`values`] reads this type.
-fn convertible(t: &DataType) -> bool {
+pub(super) fn convertible(t: &DataType) -> bool {
     Kind::of(t).is_some()
         || is_text(t)
         || t.is_integer()

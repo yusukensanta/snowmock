@@ -14,6 +14,7 @@ pub mod object;
 pub mod object_types;
 pub mod parameters;
 pub mod partition;
+pub mod sequence;
 pub mod show;
 pub mod sqlite;
 pub mod store;
@@ -22,7 +23,7 @@ pub mod typed;
 pub use load::LoadedFile;
 pub use memory::MemoryStore;
 pub use model::{
-    ColumnDef, CreateMode, Created, Database, Schema, Table, TableKind, already_exists,
+    ColumnDef, CreateMode, Created, Database, Identity, Schema, Table, TableKind, already_exists,
     does_not_exist,
 };
 pub use object::{CatalogObject, ObjectKey};
@@ -74,6 +75,12 @@ mod conformance {
                     id: 1,
                     nullable: false,
                     primary_key: true,
+                    identity: Some(crate::Identity {
+                        start: 10,
+                        increment: 5,
+                        order: Some(true),
+                        next: 20,
+                    }),
                     ..ColumnDef::new("ID", SfType::INTEGER)
                 },
                 ColumnDef {

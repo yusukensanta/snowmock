@@ -55,6 +55,7 @@ mod outer_refs;
 mod plan_widths;
 mod recursive_types;
 mod round_types;
+mod sequence;
 mod set_numbers;
 mod shift;
 mod sized;
@@ -105,6 +106,7 @@ use tokio::runtime::Handle;
 pub use assign::Target;
 pub use held::HeldTable;
 pub use merge::{Merge, MergeAction, Merged};
+pub use sequence::Sequences;
 pub use table::ScanStats;
 use table::{ScanCounter, SnowTable};
 
@@ -233,6 +235,8 @@ pub struct Engine {
     /// Started on first use, so creating an engine cannot fail.
     runtime: Mutex<Option<tokio::runtime::Runtime>>,
     storage: PartitionStore,
+    /// Where `<sequence>.NEXTVAL` gets its values, if anywhere.
+    sequences: Option<Arc<dyn Sequences>>,
     planned_on: Arc<Mutex<Option<String>>>,
 }
 
@@ -261,8 +265,17 @@ impl Engine {
         Self {
             runtime: Mutex::new(None),
             storage,
+            sequences: None,
             planned_on: Arc::default(),
         }
+    }
+
+    /// This engine with `sequences` as the source of `<sequence>.NEXTVAL`
+    /// (`sequence.rs`). Without one, no statement can read a sequence.
+    #[must_use]
+    pub fn with_sequences(mut self, sequences: Arc<dyn Sequences>) -> Self {
+        self.sequences = Some(sequences);
+        self
     }
 
     /// The name of the thread that planned the last statement, for tests. Only a debug build
@@ -374,9 +387,11 @@ impl Engine {
         planning: Planning<impl FnOnce()>,
     ) -> SfResult<QueryResult> {
         let (storage, sql, time) = (self.storage.clone(), sql.to_string(), time.into());
+        let sequences = self.sequences.clone();
         let plan = async move {
             let counter = Arc::new(ScanCounter::default());
             let ctx = context(&storage, &tables, &counter, &time)?;
+            sequence::register(&ctx, sequences);
             let plan = Plan::new(&ctx, &sql, &time.time_zone, &[]).await?;
             Ok((plan, tables, counter))
         };
@@ -415,9 +430,11 @@ impl Engine {
         planning: Planning<impl FnOnce()>,
     ) -> SfResult<Vec<ResultColumn>> {
         let (storage, sql, time) = (self.storage.clone(), sql.to_string(), time.into());
+        let sequences = self.sequences.clone();
         let plan = async move {
             let counter = Arc::new(ScanCounter::default());
             let ctx = context(&storage, &tables, &counter, &time)?;
+            sequence::register(&ctx, sequences);
             let df = plan(&ctx, &sql, &time.time_zone, &[]).await?;
             columns(df.schema().as_arrow(), &tables)
         };
@@ -461,9 +478,11 @@ impl Engine {
         let (sql, time) = (source_sql.to_string(), time.into());
         let (read, storage) = (self.storage.clone(), self.storage.clone());
         let target: Target = target.into();
+        let sequences = self.sequences.clone();
         let plan = async move {
             let counter = Arc::new(ScanCounter::default());
             let ctx = context(&read, &tables, &counter, &time)?;
+            sequence::register(&ctx, sequences);
             let written = positions
                 .iter()
                 .map(|&i| arrow_type(target.columns[i].ty))
@@ -708,7 +727,7 @@ fn context(
     ctx.register_udf(date_trunc::date_trunc_function());
     strict_nulls::wrap_all(&ctx);
     null_args::wrap_all(&ctx);
-    variant::register(&ctx);
+    variant::register(&mut ctx)?;
     for t in tables {
         let fills = t.columns.iter().map(|c| fill(&ctx, c)).collect();
         let [db, sc, name] = &t.name;

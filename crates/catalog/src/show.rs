@@ -408,7 +408,11 @@ pub fn describe_table(table: &Table) -> ShowResult {
                 Value::text(c.ty.to_string()),
                 Value::text("COLUMN"),
                 yn(c.nullable),
-                Value::opt_text(c.default.clone()),
+                Value::opt_text(
+                    c.identity
+                        .map(|identity| identity.describe())
+                        .or_else(|| c.default.clone()),
+                ),
                 yn(c.primary_key),
                 yn(c.unique),
                 Value::Null,
@@ -493,6 +497,9 @@ pub fn show_objects(
         .into_iter()
         .filter(|o| ty.stored_as.is_none() || o.subtype.as_deref() == Some(ty.name))
         .collect();
+    if ty.storage_name() == crate::sequence::KIND {
+        return crate::sequence::show(&filter.apply(objects, |o| &o.key.name));
+    }
     if typed::is_typed(ty.storage_name()) {
         let kept = filter.apply(objects, |o| &o.key.name);
         if let Some(result) = typed::show(ty.storage_name(), &kept, session) {

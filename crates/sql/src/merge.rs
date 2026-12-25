@@ -42,7 +42,7 @@ use std::ops::ControlFlow;
 
 use snowmock_core::{SfError, SfResult};
 use sqlparser::ast::{
-    Assignment, BinaryOperator, Expr, Function, Ident, Merge as ParsedMerge, MergeAction,
+    Assignment, BinaryOperator, Expr, Function, Ident, InTarget, Merge as ParsedMerge, MergeAction,
     MergeClause as ParsedClause, MergeClauseKind, MergeInsertExpr, MergeInsertKind,
     MergeUpdateExpr, MergeUpdateKind, ObjectName, ObjectNamePart, Query, SetExpr, Statement,
     TableAlias, TableFactor, TableWithJoins, Value as AstValue, Visit, VisitMut, VisitorMut,
@@ -263,6 +263,14 @@ fn source_qualifier(source: &TableFactor) -> SfResult<Ident> {
         | TableFactor::Derived {
             alias: Some(TableAlias { name, .. }),
             ..
+        }
+        | TableFactor::TableFunction {
+            alias: Some(TableAlias { name, .. }),
+            ..
+        }
+        | TableFactor::Function {
+            alias: Some(TableAlias { name, .. }),
+            ..
         } => Ok(name.clone()),
         TableFactor::Table {
             name, alias: None, ..
@@ -273,7 +281,7 @@ fn source_qualifier(source: &TableFactor) -> SfResult<Ident> {
         TableFactor::Derived { alias: None, .. } => Ok(Ident::with_quote('"', USING)),
         TableFactor::NestedJoin { .. } => Err(dml_errors::merged_join()),
         other => Err(SfError::not_supported(format!(
-            "MERGE with a source that is neither a table nor a subquery ('{other}')"
+            "MERGE with a source that is neither a table, a subquery nor a function with an alias ('{other}')"
         ))),
     }
 }
@@ -284,7 +292,10 @@ fn source_names(from: &[TableWithJoins], names: &mut Vec<Ident>) {
         TableFactor::NestedJoin {
             table_with_joins, ..
         } => source_names(std::slice::from_ref(table_with_joins), names),
-        TableFactor::Table { .. } | TableFactor::Derived { alias: Some(_), .. } => {
+        TableFactor::Table { .. }
+        | TableFactor::Derived { alias: Some(_), .. }
+        | TableFactor::TableFunction { alias: Some(_), .. }
+        | TableFactor::Function { alias: Some(_), .. } => {
             names.extend(source_qualifier(factor));
         }
         _ => {}
@@ -333,6 +344,92 @@ fn has_query(expr: &Expr) -> bool {
         }
     }
     expr.visit(&mut Queries).is_break()
+}
+
+/// Functions that can give another value each time they are computed.
+const VOLATILE: [&str; 11] = [
+    "RANDOM",
+    "RANDSTR",
+    "UNIFORM",
+    "NORMAL",
+    "ZIPF",
+    "UUID_STRING",
+    "SEQ1",
+    "SEQ2",
+    "SEQ4",
+    "SEQ8",
+    "RAND",
+];
+
+/// Whether a part of the statement can have another value when it is
+/// computed again.
+fn is_volatile(tree: &impl Visit) -> bool {
+    struct Volatile;
+    impl sqlparser::ast::Visitor for Volatile {
+        type Break = ();
+        fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+            let found = match expr {
+                Expr::Function(function) => function
+                    .name
+                    .0
+                    .last()
+                    .and_then(ObjectNamePart::as_ident)
+                    .is_some_and(|name| VOLATILE.contains(&canon(name).as_str())),
+                Expr::CompoundIdentifier(parts) => {
+                    parts.last().is_some_and(|name| canon(name) == "NEXTVAL")
+                }
+                _ => false,
+            };
+            if found {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        }
+    }
+    tree.visit(&mut Volatile).is_break()
+}
+
+/// Whether `on` has a subquery that depends on the columns of `using`: it
+/// names one, or is compared with one by `IN`.
+fn subquery_reads(on: &Expr, using: &Ident) -> bool {
+    struct Reads<'a>(&'a Ident, usize);
+    impl Reads<'_> {
+        fn names(&self, expr: &Expr) -> bool {
+            matches!(expr, Expr::CompoundIdentifier(parts)
+                if parts.len() == 2 && canon(&parts[0]) == canon(self.0))
+        }
+    }
+    impl sqlparser::ast::Visitor for Reads<'_> {
+        type Break = ();
+        fn pre_visit_query(&mut self, _: &Query) -> ControlFlow<()> {
+            self.1 += 1;
+            ControlFlow::Continue(())
+        }
+        fn post_visit_query(&mut self, _: &Query) -> ControlFlow<()> {
+            self.1 -= 1;
+            ControlFlow::Continue(())
+        }
+        fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+            let compared = match expr {
+                Expr::In {
+                    expr,
+                    target: InTarget::Subquery(_),
+                    ..
+                } => {
+                    // Inside it, a name counts as in the subquery.
+                    expr.visit(&mut Reads(self.0, 1)).is_break()
+                }
+                _ => false,
+            };
+            if compared || (self.1 > 0 && self.names(expr)) {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        }
+    }
+    on.visit(&mut Reads(using, 0)).is_break()
 }
 
 /// Writes `db.schema.t.a` as `t.a`, for the tables whose name in the
@@ -401,6 +498,11 @@ fn update(
     let MergeUpdateKind::Set(assignments) = kind else {
         return Err(SfError::not_supported("MERGE ... UPDATE SET *"));
     };
+    if assignments.len() > 1 && is_by_name(assignments.first().map(|a| &a.value)) {
+        return Err(SfError::not_supported(
+            "MERGE ... UPDATE ALL BY NAME with more assignments",
+        ));
+    }
     if update_predicate.is_some() || delete_predicate.is_some() {
         return Err(SfError::not_supported("MERGE ... UPDATE ... WHERE"));
     }
@@ -955,6 +1057,29 @@ impl Parts {
                 });
             }
             let on = self.on.ok_or_else(broken)?;
+            // Each condition is computed for the clause and for each of its values.
+            if clauses
+                .iter()
+                .filter_map(|c| c.condition.as_ref())
+                .any(is_volatile)
+            {
+                return Err(SfError::not_supported(
+                    "a random value or a sequence in a WHEN condition of a MERGE",
+                ));
+            }
+            // Then the source is read twice (see `merged`).
+            if has_query(&on) && clauses.iter().any(|c| !c.matched) {
+                if is_volatile(&source) || is_volatile(&on) {
+                    return Err(SfError::not_supported(
+                        "a MERGE that inserts, with a subquery in ON and a random value or a sequence in its source",
+                    ));
+                }
+                if subquery_reads(&on, &using) {
+                    return Err(SfError::not_supported(
+                        "a MERGE that inserts, with a subquery in ON that depends on the source's columns",
+                    ));
+                }
+            }
             merged(&target, &using, &source, &on, &clauses)?
         };
         Ok(Compiled::Merge(Box::new(Merge {
@@ -1272,8 +1397,31 @@ mod tests {
                 "BY SOURCE",
             ),
             (
-                "merge into t using table(f(1)) s on t.a = s.a when matched then delete",
-                "neither a table nor a subquery",
+                "merge into t using s on t.a = s.a when matched then update all by name, a = 1",
+                "more assignments",
+            ),
+            (
+                "merge into t using s on t.a = s.a when matched and random() > 0 then delete",
+                "a random value",
+            ),
+            (
+                "merge into t using (select a from s order by random() limit 1) s \
+                 on t.a = s.a and t.a in (select a from u) when not matched then insert values (1)",
+                "a random value",
+            ),
+            (
+                "merge into t using s on t.a = s.a and exists (select 1 from u where u.a = s.a) \
+                 when not matched then insert values (1)",
+                "depends on the source",
+            ),
+            (
+                "merge into t using s on t.a = s.a and s.a in (select a from u) \
+                 when not matched then insert values (1)",
+                "depends on the source",
+            ),
+            (
+                "merge into t using table(f(1)) on t.a = 1 when matched then delete",
+                "neither a table",
             ),
         ] {
             let error = compile(sql).unwrap_err();

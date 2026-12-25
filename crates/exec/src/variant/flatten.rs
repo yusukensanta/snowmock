@@ -1,0 +1,510 @@
+//! `FLATTEN`: the rows inside a semi-structured value.
+//!
+//! The engine has no table function that reads the row beside it, so
+//! `FLATTEN` is made of two parts it does have. The query rewrite
+//! (`snowmock_sql`) turns `FLATTEN(INPUT => v, …)` in a `FROM` clause into a
+//! lateral subquery that unnests six lists side by side, one for each output
+//! column:
+//!
+//! ```sql
+//! LATERAL (SELECT unnest(snowmock_flatten(v, path, outer, recursive, mode, 'SEQ')) AS "SEQ",
+//!                 unnest(snowmock_flatten(v, path, outer, recursive, mode, 'KEY')) AS "KEY",
+//!                 … "PATH", "INDEX", "VALUE", "THIS")
+//! ```
+//!
+//! `snowmock_flatten` here gives, for each input value, the list of that
+//! column's cells, and [`super::lateral`] lets the subquery read the row
+//! beside it.
+//!
+//! An array gives a row for each element (`INDEX`, and `[i]` in `PATH`), an
+//! object one for each attribute (`KEY`, and the key in `PATH`), anything
+//! else none. `OUTER` gives one row of NULLs where there would be none.
+//! `RECURSIVE` follows each element that is an array or object, depth first.
+//! `MODE` limits the rows to those of objects or of arrays.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
+
+use arrow::array::{Array, ArrayRef, AsArray, Int64Builder, ListArray, StringArray, StringBuilder};
+use arrow::buffer::OffsetBuffer;
+use arrow::datatypes::{DataType, Field, FieldRef};
+use datafusion::common::ScalarValue;
+use datafusion::error::{DataFusionError, Result};
+use datafusion::logical_expr::{
+    ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature,
+    Volatility,
+};
+use snowmock_core::{SfError, SfResult};
+
+use super::json::{self, Json};
+use super::path::{Key, parse_path, walk};
+use super::{Kind, text_at};
+
+pub(super) const FLATTEN: &str = "snowmock_flatten";
+
+/// One output column of `FLATTEN`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Column {
+    Seq,
+    Key,
+    Path,
+    Index,
+    Value,
+    This,
+}
+
+impl Column {
+    fn named(name: &str) -> Option<Self> {
+        Some(match name {
+            "SEQ" => Self::Seq,
+            "KEY" => Self::Key,
+            "PATH" => Self::Path,
+            "INDEX" => Self::Index,
+            "VALUE" => Self::Value,
+            "THIS" => Self::This,
+            _ => return None,
+        })
+    }
+
+    fn data_type(self) -> DataType {
+        match self {
+            Self::Seq | Self::Index => DataType::Int64,
+            Self::Key | Self::Path => DataType::Utf8,
+            Self::Value | Self::This => Kind::Variant.data_type(),
+        }
+    }
+}
+
+/// Which values `FLATTEN` takes apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Object,
+    Array,
+    Both,
+}
+
+/// The constant arguments of one `FLATTEN`.
+#[derive(Debug, Clone)]
+struct Options {
+    path: Vec<Key>,
+    /// The path as written, which starts each row's `PATH`.
+    prefix: String,
+    outer: bool,
+    recursive: bool,
+    mode: Mode,
+}
+
+/// One output row; `None` in a field is NULL. `value` and `this` are stored
+/// text, and are only made for the call that returns that column: a row of
+/// each element of a large array, each with a copy of the array, is large.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Row {
+    key: Option<String>,
+    path: Option<String>,
+    index: Option<i64>,
+    value: Option<String>,
+    this: Option<Arc<str>>,
+}
+
+/// Which of the two large columns to make.
+#[derive(Debug, Clone, Copy)]
+struct Want {
+    value: bool,
+    this: bool,
+}
+
+/// A key as a step of a path: a name after a dot, or in brackets when it is
+/// not a plain name.
+fn key_step(prefix: &str, key: &str) -> String {
+    let plain = key
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    if !plain {
+        format!("{prefix}['{}']", key.replace('\'', "\\'"))
+    } else if prefix.is_empty() {
+        key.to_string()
+    } else {
+        format!("{prefix}.{key}")
+    }
+}
+
+/// The rows of `value`, whose path so far is `prefix`.
+fn expand(value: &Json, prefix: &str, options: &Options, want: Want, rows: &mut Vec<Row>) {
+    let this: Option<Arc<str>> = want.this.then(|| Arc::from(value.stored()));
+    let mut child = |key: Option<&str>, index: Option<usize>, path: String, item: &Json| {
+        rows.push(Row {
+            key: key.map(str::to_string),
+            path: Some(path.clone()),
+            index: index.and_then(|i| i64::try_from(i).ok()),
+            // A place that holds a SQL NULL has no value.
+            value: (want.value && *item != Json::Undefined).then(|| item.stored()),
+            this: this.clone(),
+        });
+        if options.recursive {
+            expand(item, &path, options, want, rows);
+        }
+    };
+    match value {
+        Json::Array(items) if options.mode != Mode::Object => {
+            for (i, item) in items.iter().enumerate() {
+                child(None, Some(i), format!("{prefix}[{i}]"), item);
+            }
+        }
+        Json::Object(pairs) if options.mode != Mode::Array => {
+            for (key, item) in pairs {
+                child(Some(key), None, key_step(prefix, key), item);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The rows `FLATTEN` gives for one input value (`None`: NULL).
+fn rows(input: Option<Json>, options: &Options, want: Want) -> Vec<Row> {
+    let mut out = Vec::new();
+    let at_path = match input {
+        Some(value) if options.path.is_empty() => Some(value),
+        Some(value) => walk(value, &options.path),
+        None => None,
+    };
+    if let Some(value) = at_path {
+        expand(&value, &options.prefix, options, want, &mut out);
+    }
+    if out.is_empty() && options.outer {
+        out.push(Row {
+            key: None,
+            path: None,
+            index: None,
+            value: None,
+            this: None,
+        });
+    }
+    out
+}
+
+/// The most text one call may put into `VALUE` or `THIS`. An array of 50,000
+/// elements has 50,000 copies of itself in `THIS`, and a list holds 2 GiB.
+const MOST_TEXT: usize = 1 << 30;
+
+fn sf(e: SfError) -> DataFusionError {
+    DataFusionError::External(Box::new(e))
+}
+
+fn refused(what: &str) -> DataFusionError {
+    sf(SfError::not_supported(what))
+}
+
+/// The options from the function's constant arguments 1 to 4.
+fn options(args: &[Option<&ScalarValue>]) -> Result<Options> {
+    let text = |v: Option<&ScalarValue>| match v {
+        Some(v) if v.is_null() => Some(None),
+        Some(v) => v.try_as_str().map(|s| s.map(str::to_string)),
+        None => None,
+    };
+    let flag = |v: Option<&ScalarValue>| match v {
+        Some(ScalarValue::Boolean(Some(b))) => Some(*b),
+        _ => None,
+    };
+    let [path, outer, recursive, mode] = args else {
+        return Err(refused("FLATTEN with these arguments"));
+    };
+    let Some(path) = text(*path) else {
+        return Err(refused("FLATTEN with a PATH that is not a constant string"));
+    };
+    let prefix = path.unwrap_or_default();
+    let (Some(outer), Some(recursive)) = (flag(*outer), flag(*recursive)) else {
+        return Err(refused(
+            "FLATTEN with an OUTER or RECURSIVE that is not TRUE or FALSE",
+        ));
+    };
+    let mode = match text(*mode)
+        .flatten()
+        .map(|m| m.to_ascii_uppercase())
+        .as_deref()
+    {
+        Some("OBJECT") => Mode::Object,
+        Some("ARRAY") => Mode::Array,
+        Some("BOTH") => Mode::Both,
+        _ => {
+            return Err(refused(
+                "FLATTEN with a MODE that is not 'OBJECT', 'ARRAY' or 'BOTH'",
+            ));
+        }
+    };
+    Ok(Options {
+        path: if prefix.is_empty() {
+            Vec::new()
+        } else {
+            parse_path(&prefix).map_err(sf)?
+        },
+        prefix,
+        outer,
+        recursive,
+        mode,
+    })
+}
+
+#[derive(Debug)]
+struct Flatten {
+    signature: Signature,
+    /// The number of the next input value, which `SEQ` gives to its rows.
+    next: Arc<AtomicI64>,
+}
+
+impl PartialEq for Flatten {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.next, &other.next)
+    }
+}
+
+impl Eq for Flatten {}
+
+impl std::hash::Hash for Flatten {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        FLATTEN.hash(state);
+    }
+}
+
+/// The function to register in every engine session.
+pub(super) fn function() -> ScalarUDF {
+    ScalarUDF::from(Flatten {
+        signature: Signature::any(6, Volatility::Immutable),
+        next: Arc::new(AtomicI64::new(1)),
+    })
+}
+
+/// The cells of `column` for all `rows_of` each input value, as a list for
+/// each.
+fn lists(column: Column, rows_of: &[Vec<Row>], first_seq: i64) -> SfResult<ArrayRef> {
+    let lengths = rows_of.iter().map(Vec::len);
+    let offsets = OffsetBuffer::<i32>::from_lengths(lengths);
+    let all = || rows_of.iter().flatten();
+    let texts = |f: &dyn Fn(&Row) -> Option<String>| -> StringArray {
+        let mut out = StringBuilder::new();
+        for row in all() {
+            out.append_option(f(row));
+        }
+        out.finish()
+    };
+    let values: ArrayRef = match column {
+        Column::Seq => {
+            let mut out = Int64Builder::new();
+            for (i, rows) in rows_of.iter().enumerate() {
+                let seq = first_seq.saturating_add(i64::try_from(i).unwrap_or(i64::MAX));
+                for _ in rows {
+                    out.append_value(seq);
+                }
+            }
+            Arc::new(out.finish())
+        }
+        Column::Index => {
+            let mut out = Int64Builder::new();
+            for row in all() {
+                out.append_option(row.index);
+            }
+            Arc::new(out.finish())
+        }
+        Column::Key => Arc::new(texts(&|r| r.key.clone())),
+        Column::Path => Arc::new(texts(&|r| r.path.clone())),
+        Column::Value => Kind::Variant.column(texts(&|r| r.value.clone())),
+        Column::This => Kind::Variant.column(texts(&|r| r.this.as_ref().map(ToString::to_string))),
+    };
+    let field = Arc::new(Field::new_list_field(column.data_type(), true));
+    ListArray::try_new(field, offsets, values, None)
+        .map(|list| Arc::new(list) as ArrayRef)
+        .map_err(|e| SfError::internal(format!("FLATTEN list: {e}")))
+}
+
+impl ScalarUDFImpl for Flatten {
+    fn name(&self) -> &'static str {
+        FLATTEN
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        datafusion::common::internal_err!("return_field_from_args is used instead")
+    }
+
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
+        let input = args.arg_fields.first().map(|f| f.data_type());
+        if !input.is_some_and(|t| Kind::of(t).is_some() || *t == DataType::Null) {
+            return Err(refused(
+                "FLATTEN of a value that is not a VARIANT, OBJECT or ARRAY",
+            ));
+        }
+        options(args.scalar_arguments.get(1..5).unwrap_or_default())?;
+        let column = args
+            .scalar_arguments
+            .get(5)
+            .copied()
+            .flatten()
+            .and_then(|c| c.try_as_str().flatten())
+            .and_then(Column::named)
+            .ok_or_else(|| refused("FLATTEN without its column"))?;
+        Ok(Arc::new(Field::new(
+            FLATTEN,
+            DataType::List(Arc::new(Field::new_list_field(column.data_type(), true))),
+            false,
+        )))
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let constants: Vec<Option<&ScalarValue>> = args
+            .args
+            .iter()
+            .map(|a| match a {
+                ColumnarValue::Scalar(s) => Some(s),
+                ColumnarValue::Array(_) => None,
+            })
+            .collect();
+        let options = options(constants.get(1..5).unwrap_or_default())?;
+        let column = constants
+            .get(5)
+            .copied()
+            .flatten()
+            .and_then(|c| c.try_as_str().flatten())
+            .and_then(Column::named)
+            .ok_or_else(|| refused("FLATTEN without its column"))?;
+        let Some(input) = args.args.first() else {
+            return Err(refused("FLATTEN without an INPUT"));
+        };
+        let input = input.to_array(args.number_rows)?;
+        let column_of = Kind::of(input.data_type()).map(|_| input.as_struct());
+        let want = Want {
+            value: column == Column::Value,
+            this: column == Column::This,
+        };
+        let mut text = 0usize;
+        let mut rows_of = Vec::with_capacity(input.len());
+        for i in 0..input.len() {
+            let value = column_of
+                .and_then(|c| text_at(c, i))
+                .map(json::read)
+                .transpose()
+                .map_err(sf)?;
+            let rows = rows(value, &options, want);
+            for row in &rows {
+                text = text
+                    .saturating_add(row.value.as_ref().map_or(0, String::len))
+                    .saturating_add(row.this.as_ref().map_or(0, |t| t.len()));
+            }
+            if text > MOST_TEXT {
+                return Err(refused(
+                    "a FLATTEN whose VALUE or THIS is more than 1 GiB for one batch of rows",
+                ));
+            }
+            rows_of.push(rows);
+        }
+        let first_seq = if column == Column::Seq {
+            let count = i64::try_from(rows_of.len()).unwrap_or(i64::MAX);
+            self.next.fetch_add(count, Ordering::Relaxed)
+        } else {
+            0
+        };
+        Ok(ColumnarValue::Array(
+            lists(column, &rows_of, first_seq).map_err(sf)?,
+        ))
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::variant::json::Duplicates;
+
+    fn flat(text: &str, path: &str, outer: bool, recursive: bool, mode: Mode) -> Vec<String> {
+        let options = Options {
+            path: if path.is_empty() {
+                Vec::new()
+            } else {
+                parse_path(path).unwrap()
+            },
+            prefix: path.to_string(),
+            outer,
+            recursive,
+            mode,
+        };
+        let want = Want {
+            value: true,
+            this: true,
+        };
+        rows(
+            Some(json::parse(text, Duplicates::Reject).unwrap()),
+            &options,
+            want,
+        )
+        .into_iter()
+        .map(|r| {
+            format!(
+                "{}|{}|{}|{}",
+                r.key.unwrap_or_else(|| "-".into()),
+                r.path.unwrap_or_else(|| "-".into()),
+                r.index.map_or_else(|| "-".into(), |i| i.to_string()),
+                r.value.unwrap_or_else(|| "-".into()),
+            )
+        })
+        .collect()
+    }
+
+    #[test]
+    fn arrays_and_objects_give_a_row_for_each_part() {
+        assert_eq!(
+            flat(r#"[10, "a", null]"#, "", false, false, Mode::Both),
+            ["-|[0]|0|10", "-|[1]|1|\"a\"", "-|[2]|2|null"]
+        );
+        assert_eq!(
+            flat(
+                r#"{"b": 1, "a": [1, 2], "x y": 0}"#,
+                "",
+                false,
+                false,
+                Mode::Both
+            ),
+            ["a|a|-|[1,2]", "b|b|-|1", "x y|['x y']|-|0"]
+        );
+        for scalar in ["1", "\"s\"", "null", "[]", "{}"] {
+            assert!(
+                flat(scalar, "", false, false, Mode::Both).is_empty(),
+                "{scalar}"
+            );
+            assert_eq!(flat(scalar, "", true, false, Mode::Both), ["-|-|-|-"]);
+        }
+    }
+
+    #[test]
+    fn a_path_a_mode_and_recursion() {
+        let doc = r#"{"a": [1, {"b": 2}], "c": {"d": 3}}"#;
+        assert_eq!(
+            flat(doc, "a", false, false, Mode::Both),
+            ["-|a[0]|0|1", "-|a[1]|1|{\"b\":2}"]
+        );
+        assert_eq!(flat(doc, "c.d", false, false, Mode::Both), [""; 0]);
+        assert_eq!(flat(doc, "missing", false, false, Mode::Both), [""; 0]);
+        assert_eq!(
+            flat(doc, "", false, true, Mode::Both),
+            [
+                "a|a|-|[1,{\"b\":2}]",
+                "-|a[0]|0|1",
+                "-|a[1]|1|{\"b\":2}",
+                "b|a[1].b|-|2",
+                "c|c|-|{\"d\":3}",
+                "d|c.d|-|3"
+            ]
+        );
+        assert_eq!(
+            flat(r#"{"a": [1, 2]}"#, "", false, false, Mode::Array),
+            [""; 0]
+        );
+        assert_eq!(flat("[1, 2]", "", false, false, Mode::Object), [""; 0]);
+        assert_eq!(
+            flat(r#"{"a": [1, {"b": 2}]}"#, "", false, true, Mode::Object),
+            ["a|a|-|[1,{\"b\":2}]"]
+        );
+    }
+}

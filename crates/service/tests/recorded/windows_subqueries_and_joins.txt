@@ -95,14 +95,12 @@ syntax error line 1 at position 86 unexpected ','.
 
 > MERGE INTO ~w1 USING TABLE(FLATTEN(ARRAY_CONSTRUCT(1, 2))) f ON w1.id = f.value WHEN MATCHED THEN UPDATE SET n = 31
 [{"#rows updated":2}]
-snowmock: ERR SNOWMOCK-0001
 
 > MERGE INTO ~w1 USING (WITH c AS (SELECT 1 AS id) SELECT * FROM c) s ON w1.id = s.id WHEN MATCHED THEN UPDATE SET n = 32
 [{"#rows updated":1}]
 
 > UPDATE ~w1 SET n = 33 FROM TABLE(FLATTEN(ARRAY_CONSTRUCT(1, 2))) f WHERE w1.id = f.value
 [{"#multi-joined rows updated":0,"#rows updated":2}]
-snowmock: ERR SNOWMOCK-0001
 
 > UPDATE ~w1 SET n = 34 FROM ~w2, ~w2 WHERE w1.id = 1
 ERR 2027 42601 SQL compilation error:
@@ -114,8 +112,6 @@ snowmock: ERR SNOWMOCK-0001
 
 > UPDATE ~w1 SET n = 36 FROM ~w2 a, LATERAL FLATTEN(ARRAY_CONSTRUCT(a.id)) b WHERE w1.id = b.value
 [{"#multi-joined rows updated":0,"#rows updated":1}]
-snowmock: ERR 2140 42601 SQL compilation error:
-Unknown function ARRAY_CONSTRUCT
 
 > DELETE FROM ~w1 USING ~w2 w1 WHERE w1.id = 77
 ERR 2027 42601 SQL compilation error:
@@ -136,7 +132,6 @@ invalid identifier 'W1.ID'
 
 > SELECT * FROM ~w1 ORDER BY id
 [{"ID":1,"N":33,"V":"a"},{"ID":2,"N":39,"V":"b"},{"ID":4,"N":0,"V":"d"}]
-snowmock: [{"ID":1,"N":32,"V":"a"},{"ID":2,"N":39,"V":"b"},{"ID":4,"N":0,"V":"d"}]
 
 > UPDATE ~w1 a SET n = 1 FROM ~w1 WHERE a.id = 77 AND w1.id = a.id
 [{"#multi-joined rows updated":0,"#rows updated":0}]

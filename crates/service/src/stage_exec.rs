@@ -1587,7 +1587,18 @@ impl CatalogExec<'_> {
             },
             held: std::cell::RefCell::default(),
         };
-        insert.run_insert(&table, &columns, source).map(drop)
+        insert
+            .run_insert(&table, &columns, source)
+            .map(drop)
+            .map_err(|mut e| {
+                // A COPY names the file and the column at the end instead (recorded).
+                if e.message.starts_with("DML operation to table ")
+                    && let Some((_, reason)) = e.message.split_once(" with error: ")
+                {
+                    e.message = reason.to_string();
+                }
+                e
+            })
     }
 }
 

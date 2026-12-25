@@ -11,6 +11,7 @@ mod catalog_exec;
 mod data_exec;
 mod gate;
 mod info_schema;
+mod sequences;
 mod stage_exec;
 mod txn;
 mod variables;
@@ -488,9 +489,10 @@ impl Service {
     ) -> Self {
         Self {
             clock,
-            catalog,
             stages: storage.stages(),
-            engine: snowmock_exec::Engine::new(storage),
+            engine: snowmock_exec::Engine::new(storage)
+                .with_sequences(Arc::new(sequences::CatalogSequences(Arc::clone(&catalog)))),
+            catalog,
             sessions: RwLock::new(HashMap::new()),
             next_session_id: AtomicU64::new(1),
             large: Lane::default(),
@@ -1232,7 +1234,7 @@ mod tests {
         );
 
         // The columns of these sources aren't known, so a wildcard lists the keys to leave out.
-        let f = "table(flatten(input => parse_json('[1]')))";
+        let f = "table(generator(rowcount => 1))";
         let list = (0..79)
             .map(|i| format!("k{i}"))
             .collect::<Vec<_>>()
@@ -7729,7 +7731,14 @@ mod tests {
                 .iter()
                 .map(|c| (c.name.as_str(), c.ty, c.nullable))
                 .collect::<Vec<_>>(),
-            [("number of rows deleted", SfType::INTEGER, false)]
+            [(
+                "number of rows deleted",
+                SfType::Number {
+                    precision: 19,
+                    scale: 0
+                },
+                false
+            )]
         );
         assert_eq!(cells(&out), ["2"]);
         assert_eq!(dml_rows(&svc, &token), ["2|NULL|b|yes", "4|0|d|yes"]);
@@ -7773,10 +7782,20 @@ mod tests {
                 .map(|c| (c.name.as_str(), c.ty, c.nullable))
                 .collect::<Vec<_>>(),
             [
-                ("number of rows updated", SfType::INTEGER, false),
+                (
+                    "number of rows updated",
+                    SfType::Number {
+                        precision: 19,
+                        scale: 0
+                    },
+                    false
+                ),
                 (
                     "number of multi-joined rows updated",
-                    SfType::INTEGER,
+                    SfType::Number {
+                        precision: 19,
+                        scale: 0
+                    },
                     false
                 )
             ]
