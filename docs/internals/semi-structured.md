@@ -27,7 +27,7 @@ The representation and the reasons for it are in [ADR 0012](../adr/0012-semi-str
    - The *pretty* text is the compact one with one element or attribute on each line and two spaces of indentation.
 2. **In the engine** a value is a struct with one string field that holds the canonical text. The field's name (`variant`, `object`, `array`) is the type, so the engine tells the three apart and never takes one for a string (`variant/mod.rs`). SQL NULL is a NULL struct.
 3. **In a micro-partition** the column is that struct. `snowmock-storage` keeps its NULL count and no min/max ([micro-partitions](micro-partitions.md)).
-4. **Functions** (`variant/functions.rs`): `parse_json`, `to_json`, `to_variant`, `to_object`, `to_array`, `get`, `get_path`. `snowmock-sql` (`query.rs`) rewrites `x::VARIANT`, `x::OBJECT` and `x::ARRAY`, and `CAST(x AS …)`, to the last three.
+4. **Functions** (`variant/functions.rs`): `parse_json`, `to_json`, `to_variant`, `to_object`, `to_array`. `snowmock-sql` (`query.rs`) rewrites `x::VARIANT`, `x::OBJECT` and `x::ARRAY`, and `CAST(x AS …)`, to the last three.
 5. **`INSERT` and `UPDATE`** (`store`). A value written to a `VARIANT` column is converted as `TO_VARIANT` converts it. An `OBJECT` or `ARRAY` column takes a value of its own type, or a `VARIANT` that holds an object or an array (or JSON `null`, which becomes NULL); anything else is refused, where the cast would wrap it in an array or fail. `INSERT … VALUES` normally hands every value over as text ([casts](casts.md)); a value for a semi-structured column keeps its type instead, wrapped as `snowmock_cell(…)`, because the number `1` and the string `'1'` are different `VARIANT`s.
 6. **Casts from a value** (`variant/rewrite.rs`). A pass over the plan puts `snowmock_variant_scalar(v, target)` under each cast of a semi-structured value. It reads the value as text, and the cast the statement wrote converts that text like any string:
 
@@ -115,7 +115,7 @@ Casts from a `VARIANT`:
 
 Paths and comparisons (most are in the case `variant.paths_and_casts` already):
 
-- [ ] `SELECT GET(PARSE_JSON('[1,2]'), -1), GET(PARSE_JSON('[1,2]'), 1.0), GET(PARSE_JSON('[1,2]'), '0'), GET(PARSE_JSON('{"0":1}'), 0), GET(PARSE_JSON('{"a":1}')::OBJECT, 0), GET(PARSE_JSON('[1]')::ARRAY, 'a')`. snowmock: NULL, then refused, NULL, NULL, refused, refused.
+- [ ] `SELECT GET(PARSE_JSON('[1,2]'), -1), GET(PARSE_JSON('[1,2]'), 1.0), GET(PARSE_JSON('[1,2]'), 1.5), GET(PARSE_JSON('[1,2]'), '0'), GET(PARSE_JSON('{"0":1}'), 0), GET(PARSE_JSON('{"a":1}')::OBJECT, 0), GET(PARSE_JSON('[1]')::ARRAY, 'a')`. snowmock: NULL, `2` (the constant `1.0` is the number 1), refused, NULL, NULL, refused, refused.
 - [ ] `SELECT GET_PATH(v, ''), GET_PATH(v, 'a..b'), GET_PATH(v, '["a b"].c'), GET_PATH(v, 'a:b')`. snowmock refuses the first two and reads the others as two steps.
 - [ ] The name of the result column of `SELECT v:a.b, v['a'], v[0] FROM t`. snowmock: the text as written, in upper case (`V:A.B`, `V['A']`, `V[0]`).
 - [ ] With `j` holding `{"name": "Ada", "n": 1.5, "s": "12", "t": true}`: `WHERE j:name = 'Ada'`, `j:n > 1`, `j:n = 1.50`, `j:s = 12`, `j:n = '1.5'`, `j:t = TRUE` (snowmock: all true), `j:name = 1` (snowmock: `100038`, `Numeric value 'Ada' is not recognized`), `j:t = 1` and `j:n = TRUE` (snowmock refuses), `j:missing = 1` (snowmock: NULL).

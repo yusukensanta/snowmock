@@ -726,6 +726,19 @@ fn paths_read_into_a_value() {
         ),
         some(&["false", "true", "false"])
     );
+    // A qualified column, and a constant index written with a fraction of zeros.
+    assert_eq!(
+        row(
+            &svc,
+            &t,
+            "select p.v['name'], p.a[0], db.public.p.a[1].x, p.v['tags'][1], x.v['nested'].k.deep, get(a, 1.0):x, a[0.0] from p, (select v from p where id = 1) x where p.id = 1"
+        ),
+        some(&["\"Ada\"", "10", "1", "\"y\"", "true", "1", "10"])
+    );
+    assert_eq!(
+        code(&svc, &t, "select p.v['variant'], p.zz[0] from p"),
+        "000904"
+    );
     assert_eq!(code(&svc, &t, "select get(v) from p"), "000938");
     assert_eq!(code(&svc, &t, "select get(v, 'a', 'b') from p"), "000939");
     for sql in [

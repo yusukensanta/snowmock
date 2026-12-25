@@ -638,9 +638,28 @@ fn path_access(expr: &mut Expr) {
                 .collect();
             keys.unwrap_or_default()
         }
-        Expr::CompoundFieldAccess { access_chain, .. }
-            if matches!(access_chain.first(), Some(AccessExpr::Subscript(_))) =>
-        {
+        Expr::CompoundFieldAccess { root, access_chain } => {
+            // `t.v[0]`: the names before the first subscript are the column's
+            // qualifiers. A path has no dot before its first colon or bracket.
+            let names = access_chain
+                .iter()
+                .take_while(|step| matches!(step, AccessExpr::Dot(Expr::Identifier(_))))
+                .count();
+            if names > 0 {
+                let Expr::Identifier(first) = root.as_ref() else {
+                    return;
+                };
+                let mut column = vec![first.clone()];
+                for step in access_chain.drain(..names) {
+                    if let AccessExpr::Dot(Expr::Identifier(name)) = step {
+                        column.push(name);
+                    }
+                }
+                **root = Expr::CompoundIdentifier(column);
+            }
+            if !matches!(access_chain.first(), Some(AccessExpr::Subscript(_))) {
+                return;
+            }
             let keys: Option<Vec<Expr>> = access_chain
                 .iter()
                 .map(|step| match step {
