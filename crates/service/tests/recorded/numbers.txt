@@ -1,0 +1,59 @@
+> CREATE OR REPLACE TABLE ~nr (a NUMBER(1,0), b NUMBER(2,0), c NUMBER(3,0), d NUMBER(4,0), e NUMBER(5,0), f NUMBER(9,0), g NUMBER(10,0), h NUMBER(18,0), i NUMBER(19,0), j NUMBER(38,0), k NUMBER(38,37), l NUMBER(4,1) NOT NULL DEFAULT 0, m FLOAT)
+ok
+
+> INSERT INTO ~nr (a) VALUES (100)
+ERR 100046 22003 DML operation to table ~NR failed on column A with error: Number out of representable range: type FIXED[SB1](1,0){nullable}, value 100
+
+> INSERT INTO ~nr (b) VALUES (100)
+ERR 100046 22003 DML operation to table ~NR failed on column B with error: Number out of representable range: type FIXED[SB1](2,0){nullable}, value 100
+
+> INSERT INTO ~nr (c) VALUES (1000)
+ERR 100046 22003 DML operation to table ~NR failed on column C with error: Number out of representable range: type FIXED[SB2](3,0){nullable}, value 1000
+
+> INSERT INTO ~nr (d) VALUES (100000)
+ERR 100046 22003 DML operation to table ~NR failed on column D with error: Number out of representable range: type FIXED[SB4](4,0){nullable}, value 100000
+
+> INSERT INTO ~nr (e) VALUES (1000000)
+ERR 100046 22003 DML operation to table ~NR failed on column E with error: Number out of representable range: type FIXED[SB4](5,0){nullable}, value 1000000
+
+> INSERT INTO ~nr (f) VALUES (10000000000)
+ERR 100046 22003 DML operation to table ~NR failed on column F with error: Number out of representable range: type FIXED[SB8](9,0){nullable}, value 10000000000
+
+> INSERT INTO ~nr (g) VALUES (100000000000)
+ERR 100046 22003 DML operation to table ~NR failed on column G with error: Number out of representable range: type FIXED[SB8](10,0){nullable}, value 100000000000
+
+> INSERT INTO ~nr (h) VALUES (10000000000000000000)
+ERR 100046 22003 DML operation to table ~NR failed on column H with error: Number out of representable range: type FIXED[SB16](18,0){nullable}, value 10000000000000000000
+
+> INSERT INTO ~nr (i) VALUES (100000000000000000000)
+ERR 100046 22003 DML operation to table ~NR failed on column I with error: Number out of representable range: type FIXED[SB16](19,0){nullable}, value 100000000000000000000
+
+> INSERT INTO ~nr (k) VALUES (100)
+ERR 100046 22003 DML operation to table ~NR failed on column K with error: Number out of representable range: type FIXED[SB16](38,37){nullable}, value 100
+
+> INSERT INTO ~nr (l) VALUES (12345)
+ERR 100046 22003 DML operation to table ~NR failed on column L with error: Number out of representable range: type FIXED[SB4](4,1){not null}, value 12345
+
+> INSERT INTO ~nr (l) VALUES ('12345')
+ERR 100039 22003 DML operation to table ~NR failed on column L with error: Numeric value '12345' is out of range
+
+> INSERT INTO ~nr (l) VALUES ('12345.678')
+ERR 100039 22003 DML operation to table ~NR failed on column L with error: Numeric value '12345.678' is out of range
+
+> INSERT INTO ~nr (l) VALUES (12345.5::FLOAT)
+ERR 100046 22003 DML operation to table ~NR failed on column L with error: Number out of representable range: type FIXED[SB2](4,1){not null}, value 12345.5
+
+> INSERT INTO ~nr (l) VALUES (-12345.678)
+ERR 100046 22003 DML operation to table ~NR failed on column L with error: Number out of representable range: type FIXED[SB4](4,1){not null}, value -12345.678
+
+> INSERT INTO ~nr (a) SELECT '100'
+ERR 100039 22003 DML operation to table ~NR failed on column A with error: Numeric value '100' is out of range
+
+> INSERT INTO ~nr (a) VALUES ('100'), ('1')
+ERR 100039 22003 DML operation to table ~NR failed on column A with error: Numeric value '100' is out of range
+
+> INSERT INTO ~nr (a) VALUES (1e10::FLOAT)
+ERR 100046 22003 DML operation to table ~NR failed on column A with error: Number out of representable range: type FIXED[SB1](1,0){nullable}, value 1e+10
+
+> INSERT INTO ~nr (a) VALUES (1), (100), (200)
+ERR 100046 22003 DML operation to table ~NR failed on column A with error: Number out of representable range: type FIXED[SB2](1,0){nullable}, value 100

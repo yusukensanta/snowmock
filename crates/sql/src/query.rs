@@ -2125,21 +2125,25 @@ impl SqlQuery {
     /// errors. `None` when the query is not a bare `VALUES` list.
     #[must_use]
     pub fn values_as_text(&self) -> Option<String> {
-        self.values_for_columns(&[])
+        self.values_for_columns(&[], "", true)
     }
 
     /// [`Self::values_as_text`] for an INSERT of which some target columns are
     /// `VARIANT`, `OBJECT` or `ARRAY`: `semi_structured` has their names and
-    /// types, by the position of the value in a row.
+    /// types, by the position of the value in a row, and `table` is the name
+    /// that errors give the table. Without `as_text` the other values keep
+    /// their type too.
     ///
     /// A value for such a column keeps its type, because a number is a
     /// `VARIANT` value and a string can't be written to the column. Each cell
-    /// is `snowmock_cell(x, column, type)`, which the engine's plan takes the
+    /// is `snowmock_cell(x, column, type, table)`, which the engine's plan takes the
     /// types and the errors from.
     #[must_use]
     pub fn values_for_columns(
         &self,
         semi_structured: &[Option<(String, SfType)>],
+        table: &str,
+        as_text: bool,
     ) -> Option<String> {
         let quoted =
             |text: &str| Expr::value(sqlparser::ast::Value::SingleQuotedString(text.into()));
@@ -2156,7 +2160,13 @@ impl SqlQuery {
                     .map(|(i, e)| {
                         let text = sql_text(e.clone());
                         if let Some(Some((name, ty))) = semi_structured.get(i) {
-                            format!("snowmock_cell({text}, {}, '{ty}')", quoted(name))
+                            format!(
+                                "snowmock_cell({text}, {}, '{ty}', {})",
+                                sql_text(quoted(name)),
+                                sql_text(quoted(table))
+                            )
+                        } else if !as_text {
+                            text
                         } else {
                             format!("CAST({text} AS VARCHAR)")
                         }
@@ -2191,7 +2201,8 @@ pub fn engine_expr(text: &str) -> snowmock_core::SfResult<String> {
     Ok(engine_expr_of(limits::parse_expr(text)?))
 }
 
-/// Whether `text` is an expression that is only a string constant.
+/// Whether `text` is an expression that is only a string constant, with or
+/// without a cast to `VARCHAR`.
 #[must_use]
 pub fn is_string_constant(text: &str) -> bool {
     limits::parse_expr(text).is_ok_and(|e| is_string(&e))
@@ -2201,6 +2212,15 @@ pub fn is_string_constant(text: &str) -> bool {
 pub(crate) fn is_string(expr: &Expr) -> bool {
     match expr {
         Expr::Nested(inner) => is_string(inner),
+        Expr::Cast {
+            expr, data_type, ..
+        } => {
+            is_string(expr)
+                && matches!(
+                    crate::types::sf_type(&data_type.to_string()),
+                    Ok(SfType::Varchar { .. })
+                )
+        }
         Expr::Value(v) => matches!(
             v.value,
             sqlparser::ast::Value::SingleQuotedString(_)

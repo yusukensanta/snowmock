@@ -291,6 +291,10 @@ fn messages() {
             "SQL compilation error:\nExpression type does not match column data type, expecting VARIANT but got VARCHAR(4) for column J",
         ),
         (
+            "insert into w values (1), ('b')",
+            "DML operation to table DB.PUBLIC.W failed on column J with error: Numeric value 'b' is not recognized",
+        ),
+        (
             "insert into w values (parse_json('1'))",
             "SQL compilation error:\nInvalid expression [PARSE_JSON('1')] in VALUES clause",
         ),
@@ -506,6 +510,11 @@ fn times_from_a_variant_use_the_sessions_zone() {
             "T",
         ),
         ("select f::timestamp_ntz from tm", "100071"),
+        // Two instants of an hour that the clock repeats.
+        (
+            "select parse_json('\"1699173000\"')::timestamp_ltz = parse_json('\"1699176600\"')::timestamp_ltz, parse_json('1699173000')::timestamp_ltz = parse_json('1699176600')::timestamp_ltz, parse_json('1699173000')::timestamp_ltz = parse_json('\"1699173000\"')::timestamp_ltz",
+            "F|F|T",
+        ),
         // Each of these reads the number inside a comparison.
         (
             "select n = '2023-11-14 14:13:20'::timestamp_ntz, n between '2023-11-14 14:13:19'::timestamp_ntz and '2023-11-14 14:13:21'::timestamp_ntz, n in ('2023-11-14 14:13:20'::timestamp_ntz) from tm",
@@ -526,7 +535,7 @@ fn times_from_a_variant_use_the_sessions_zone() {
 fn string_constants_for_a_column() {
     check(&[
         (
-            "create table dv (id int, v variant default 'x'::variant, o variant default '{\"a\": 1}')",
+            "create table dv (id int, v variant default 'x'::variant, o object default '{\"a\": 1}')",
             "TableDVsuccessfullycreated.",
         ),
         ("insert into dv (id) values (1)", "1"),
@@ -536,6 +545,38 @@ fn string_constants_for_a_column() {
         ("select v from dv", "[1,2]"),
         // Only a constant is read as JSON.
         ("update dv set v = id::varchar", "002023"),
+        ("update dv set v = '[3]'::varchar", "1|0"),
+        ("select v from dv", "[3]"),
+        (
+            "update dv set v = '[4]' from (select 1 i) q where q.i = dv.id",
+            "1|0",
+        ),
+        ("select v from dv", "[4]"),
+        (
+            "merge into dv using (select 1 i) q on q.i = dv.id when matched then update set v = '[5]'",
+            "1",
+        ),
+        (
+            "merge into dv using (select 2 i) q on q.i = dv.id when not matched then insert (id, v) values (q.i, '[6]')",
+            "1",
+        ),
+        (
+            "merge into dv using (select 3 i) q on q.i = dv.id when not matched then insert (id) values (q.i)",
+            "1",
+        ),
+        (
+            "select id, v, o from dv order by id",
+            r#"1|[5]|{"a":1};2|[6]|{"a":1};3|"x"|{"a":1}"#,
+        ),
+        // The type counts, also where no row is written.
+        ("update dv set v = current_date() where id = 99", "002023"),
+        (
+            "insert into dv (v) select id::varchar from dv where false",
+            "002023",
+        ),
+        // An OBJECT column stores any JSON of a constant.
+        ("update dv set o = '[1]' where id = 1", "1|0"),
+        ("update dv set o = parse_json('[1]') where id = 1", "100071"),
         ("update dv set v = s.x from (select '1' x) s", "002023"),
     ]);
 }
@@ -588,6 +629,76 @@ fn numbers_at_the_end_of_the_range() {
         (
             "select array_repeat(repeat('x', 1000000), 1000)",
             "SNOWMOCK-0001",
+        ),
+    ]);
+}
+
+#[test]
+fn a_failed_write_names_the_column() {
+    let (svc, token) = session();
+    let run = |sql: &str| svc.execute(&token, sql);
+    run("create table ux (id int, v variant, o object, b boolean, n number(3,1), s varchar(2))")
+        .unwrap();
+    run("insert into ux (id) values (1)").unwrap();
+    for (sql, column, reason) in [
+        (
+            "update ux set v = 'x'",
+            "V",
+            "Error parsing JSON: unknown keyword \"x\", pos 2",
+        ),
+        (
+            "update ux set o = parse_json('[1]')",
+            "O",
+            "Failed to cast variant value [1] to OBJECT",
+        ),
+        (
+            "insert into ux (o) select parse_json('1')",
+            "O",
+            "Failed to cast variant value 1 to OBJECT",
+        ),
+        (
+            "update ux set b = parse_json('1')",
+            "B",
+            "Failed to cast variant value 1 to BOOLEAN",
+        ),
+        (
+            "update ux set n = parse_json('100')",
+            "N",
+            "Number out of representable range: type FIXED, value 100.0",
+        ),
+        (
+            "update ux set s = parse_json('\"abc\"')",
+            "S",
+            "String 'abc' is too long and would be truncated",
+        ),
+    ] {
+        let message = run(sql).unwrap_err().error.message;
+        assert_eq!(
+            message,
+            format!(
+                "DML operation to table DB.PUBLIC.UX failed on column {column} with error: {reason}"
+            ),
+            "{sql}"
+        );
+    }
+}
+
+#[test]
+fn flattened_columns_beside_a_using_join() {
+    check(&[
+        (
+            "create table ja (value varchar, a int)",
+            "TableJAsuccessfullycreated.",
+        ),
+        (
+            "create table jb (value varchar, b int)",
+            "TableJBsuccessfullycreated.",
+        ),
+        ("insert into ja values ('[1,2]', 1)", "1"),
+        ("insert into jb values ('[1,2]', 1)", "1"),
+        (
+            "select f.value from ja join jb using (value), lateral flatten(input => parse_json(value)) f order by f.index",
+            "1;2",
         ),
     ]);
 }

@@ -1,6 +1,6 @@
-//! `MERGE` through the service: the statements of `scripts/record/cases/round1/12_merge.sql`
-//! and what snowmock answers. None of it is recorded from Snowflake yet; the
-//! open points are listed in `docs/internals/merge.md`.
+//! `MERGE`, `UPDATE … FROM` and `DELETE … USING` through the service. What
+//! Snowflake answers is replayed in `recorded.rs`; these are the cases beside
+//! it (binds, describing, transactions, statements that change nothing).
 
 #![allow(clippy::unwrap_used)]
 
@@ -65,7 +65,11 @@ impl Session {
         let out = self.run(sql);
         assert_eq!(out.kind, StatementKind::Merge, "{sql}");
         for column in &out.columns {
-            assert_eq!((column.ty, column.nullable), (SfType::INTEGER, false));
+            let count = SfType::Number {
+                precision: 19,
+                scale: 0,
+            };
+            assert_eq!((column.ty, column.nullable), (count, false));
         }
         let names = out
             .columns
@@ -236,7 +240,7 @@ fn an_insert_gives_the_columns_it_leaves_out_their_default() {
         ("and m4.id is null then insert (id) values (s.id)", "000904"),
         ("then insert (id, n) values (s.id, n)", "000904"),
         ("then insert (id, nope) values (s.id, 1)", "000904"),
-        ("then insert (id, id) values (s.id, 1)", "SNOWMOCK-0001"),
+        ("then insert (id, id) values (s.id, 1)", "002025"),
     ] {
         assert_eq!(s.error(&format!("{on} {clause}")).code, code, "{clause}");
     }
@@ -359,7 +363,7 @@ fn a_target_row_that_several_source_rows_change_fails_by_default() {
         (
             "100090",
             "42P18",
-            "Duplicate row detected during DML action"
+            "Duplicate row detected during DML action\nRow Values: [1, \"a\"]"
         )
     );
     // Also when every source row would write the same value.
@@ -532,11 +536,11 @@ fn values_are_converted_and_checked_as_in_insert_and_update() {
     for (sql, code) in [
         (
             format!("{on} when matched then update set s = 'long!'"),
-            "100074",
+            "100078",
         ),
         (
             format!("{on} when matched then update set n = 12345"),
-            "100038",
+            "100046",
         ),
         (
             format!("{on} when matched and s.id = '2' then update set s = null"),
@@ -588,7 +592,7 @@ fn names_that_do_not_resolve_fail_as_in_a_select() {
         ),
         (
             format!("{on} when matched then update set v = 'a', v = 'b'"),
-            "SNOWMOCK-0001",
+            "002025",
         ),
         (
             "merge into m10 using m10_src s on m10.id = s.nope when matched then delete"
@@ -601,7 +605,7 @@ fn names_that_do_not_resolve_fail_as_in_a_select() {
         ),
         (
             "merge m10 using m10_src s on m10.id = s.id when matched then delete".to_string(),
-            "SNOWMOCK-0001",
+            "001003",
         ),
     ] {
         assert_eq!(s.error(&sql).code, code, "{sql}");
@@ -708,15 +712,11 @@ fn what_the_note_says_about_the_edges_holds() {
         "insert into m11_src values (1, 'not a number'), (2, '22')",
     ]);
     let on = "merge into m11 using m11_src s on m11.id = s.id";
-    // An INSERT's values are computed for every source row, so the value of
-    // the matched row fails the statement; a condition keeps it away.
+    // An INSERT's values are computed for the source rows without a target
+    // row only: the matched row's text is no number.
     let insert = "then insert (id, n) values (s.id, s.v::int)";
     assert_eq!(
-        s.error(&format!("{on} when not matched {insert}")).code,
-        "100038"
-    );
-    assert_eq!(
-        s.merge(&format!("{on} when not matched and s.id = 2 {insert}")),
+        s.merge(&format!("{on} when not matched {insert}")),
         counts(&["inserted"], "1")
     );
     // An UPDATE's values are computed for the rows its clause takes only.
@@ -733,11 +733,11 @@ fn what_the_note_says_about_the_edges_holds() {
     for (sql, code) in [
         (
             "merge into m11 using m11 on m11.id = m11.id when matched then delete",
-            "SNOWMOCK-0001",
+            "002027",
         ),
         (
             "merge into m11 using m11_src s on 'abc' when matched then delete",
-            "SNOWMOCK-0001",
+            "002034",
         ),
         (
             "merge into m11 using m11_src s on m11.id = s.id when not matched then insert (id) values (count(*))",
@@ -745,11 +745,12 @@ fn what_the_note_says_about_the_edges_holds() {
         ),
         (
             "merge into m11 using table(flatten(1)) s on m11.id = s.id when matched then delete",
-            "SNOWMOCK-0001",
+            // Recorded from Snowflake 2026-12-25.
+            "001007",
         ),
         (
             "merge into m11 using m11_src s on m11.id = s.id when matched then update all by name",
-            "SNOWMOCK-0001",
+            "002032",
         ),
     ] {
         assert_eq!(s.error(sql).code, code, "{sql}");
@@ -980,17 +981,13 @@ fn an_update_from_that_fails_changes_nothing() {
             "100038",
         ),
         (
-            "update t set v = 1 from src, src s2 where t.id = src.id",
-            "SNOWMOCK-0001",
+            "update t set v = 1 from src, src where t.id = src.id",
+            "002027",
         ),
-        (
-            "update t set v = 1 from src join src s2 on true where t.id = src.id",
-            "SNOWMOCK-0001",
-        ),
-        ("update t set v = 1 from t where t.id = 1", "SNOWMOCK-0001"),
+        ("update t set v = 1 from t where t.id = 1", "002027"),
         (
             "update t set n = sum(src.n) over () from src where t.id = src.id",
-            "SNOWMOCK-0001",
+            "090026",
         ),
     ] {
         assert_eq!(s.error(sql).code, code, "{sql}");
@@ -1045,11 +1042,7 @@ fn delete_using_takes_the_joined_rows() {
     for (sql, code) in [
         ("delete from t using src where id = 2", "002028"),
         ("delete from t using nope where t.id = nope.id", "002003"),
-        (
-            "delete from t using src, src s2 where t.id = src.id",
-            "SNOWMOCK-0001",
-        ),
-        ("delete from t using t where t.id = 2", "SNOWMOCK-0001"),
+        ("delete from t using t where t.id = 2", "002027"),
     ] {
         assert_eq!(s.error(sql).code, code, "{sql}");
     }
@@ -1117,21 +1110,32 @@ fn subqueries_in_the_conditions() {
         "insert into src values (1, 'A'), (2, 'B'), (3, 'C')",
         "insert into u values (2), (3)",
     ]);
-    // In the condition that joins the two sides, a subquery is refused.
-    for sql in [
-        "update t set v = s.v from src s where t.id = s.id and t.id in (select id from u)",
-        "merge into t using src s on t.id = s.id and s.id > (select min(id) from u) when matched then delete",
-        "delete from t using src s where t.id = s.id and exists (select 1 from u where u.id = t.id)",
+    // In the condition that joins the two sides, also for the source rows
+    // that it leaves without a target row.
+    s.run("begin");
+    for (sql, row) in [
+        (
+            "update t set v = s.v from src s where t.id = s.id and t.id in (select id from u)",
+            "2|0",
+        ),
+        (
+            "merge into t using src s on t.id = s.id and s.id > (select min(id) from u) \
+             when matched then delete when not matched then insert values (s.id * 10, s.v)",
+            "2|1",
+        ),
+        (
+            "delete from t using src s where t.id = s.id and exists (select 1 from u where u.id = t.id)",
+            "1",
+        ),
     ] {
-        let e = s.error(sql);
-        assert_eq!(e.code, "SNOWMOCK-0001", "{sql}");
-        assert!(
-            e.message.contains("a subquery in the condition"),
-            "{}",
-            e.message
-        );
+        assert_eq!(s.rows(sql), [row], "{sql}");
     }
-    // Elsewhere it works: in a value, in a clause's condition and in the source.
+    assert_eq!(
+        s.rows("select * from t order by id"),
+        ["1|a", "10|A", "20|B"]
+    );
+    s.run("rollback");
+    // In a value, in a clause's condition and in the source.
     for (sql, row) in [
         (
             "update t set v = (select max(v) from src) from src s where t.id = s.id and s.id = 1",
@@ -1174,4 +1178,141 @@ fn a_rollback_takes_a_merge_back_out() {
     assert_eq!(s.rows("select * from t order by id"), ["1|a", "3|new"]);
     s.run("rollback");
     assert_eq!(s.rows("select * from t order by id"), ["1|a", "2|b"]);
+}
+
+#[test]
+fn rows_of_several_partitions_keep_their_numbers() {
+    let s = session();
+    s.all(&[
+        "create table t (id int, v varchar)",
+        "create table src (id int, v varchar)",
+    ]);
+    // Each INSERT writes a partition, and the conditions prune some of them.
+    for id in 1..=5 {
+        s.run(&format!("insert into t values ({id}, 'a'), ({id}0, 'b')"));
+    }
+    s.run("insert into src values (30, 'S'), (4, 'S'), (77, 'S')");
+    assert_eq!(s.rows("update t set v = 'x' where id = 4"), ["1|0"]);
+    for id in [6, 7] {
+        s.run(&format!("insert into t values ({id}, 'a')"));
+    }
+    assert_eq!(s.rows("delete from t where id between 2 and 3"), ["2"]);
+    assert_eq!(
+        s.rows("update t set v = s.v from src s where t.id = s.id and t.id > 20"),
+        ["1|0"]
+    );
+    assert_eq!(
+        s.merge(
+            "merge into t using src s on t.id = s.id and t.id < 10 \
+             when matched then update set v = 'm' \
+             when not matched and s.id > 50 then insert values (s.id, s.v)"
+        ),
+        counts(&["inserted", "updated"], "1|1")
+    );
+    assert_eq!(
+        s.rows("select * from t order by id"),
+        [
+            "1|a", "4|m", "5|a", "6|a", "7|a", "10|b", "20|b", "30|S", "40|b", "50|b", "77|S"
+        ]
+    );
+}
+
+#[test]
+fn conditions_guard_the_conversions_after_them() {
+    let s = session();
+    s.all(&[
+        "create table y (k varchar, s varchar)",
+        "insert into y values ('d', '2024-01-02'), ('d', '2023-01-01'), ('x', 'no date')",
+    ]);
+    assert_eq!(
+        s.rows("update y set s = s where k = 'd' and s::date >= '2024-01-01'"),
+        ["1|0"]
+    );
+    assert_eq!(
+        s.rows("delete from y where k = 'd' and s::date >= '2024-01-01'"),
+        ["1"]
+    );
+    assert_eq!(s.rows("select count(*) from y"), ["2"]);
+}
+
+#[test]
+fn a_table_can_be_named_in_several_ways() {
+    let s = session();
+    s.all(&["create table t (id int)", "insert into t values (1), (2)"]);
+    assert_eq!(
+        s.rows("select * from d.public.t where id = (select max(id) from t)"),
+        ["2"]
+    );
+    assert_eq!(
+        s.rows("select count(*) from t a, public.t b, d.public.t c"),
+        ["8"]
+    );
+    assert_eq!(
+        s.rows(
+            "delete from d.public.t where id = (select max(id) from public.t) and d.public.t.id > 0"
+        ),
+        ["1"]
+    );
+    assert_eq!(
+        s.rows(
+            "select count(*) from information_schema.schemata a, d.information_schema.schemata b \
+             where a.schema_name = 'PUBLIC' and b.schema_name = 'PUBLIC'"
+        ),
+        ["1"]
+    );
+    assert_eq!(s.rows("insert into t select id + 1 from d.public.t"), ["1"]);
+    assert_eq!(s.rows("select * from t order by id"), ["1", "2"]);
+}
+
+#[test]
+fn all_by_name_takes_binds_and_can_be_described() {
+    let s = session();
+    s.all(&[
+        "create table t (id int, v varchar)",
+        "insert into t values (1, 'a')",
+    ]);
+    let sql = "merge into t using (select ? as v, ? as id) s on t.id = s.id and s.id < ? \
+               when matched then update all by name when not matched then insert all by name";
+    let binds = BTreeMap::from([
+        (1, Bind::new("TEXT", Some("z"))),
+        (2, Bind::new("FIXED", Some("1"))),
+        (3, Bind::new("FIXED", Some("5"))),
+    ]);
+    let described = s.svc.describe(&s.token, sql, &BTreeMap::new()).unwrap();
+    assert_eq!(described.columns.len(), 2);
+    let out = s.svc.execute_with_binds(&s.token, sql, &binds).unwrap();
+    assert_eq!(cells(&out), ["0|1"]);
+    assert_eq!(s.rows("select * from t"), ["1|z"]);
+}
+
+#[test]
+fn semi_structured_columns_are_kept_and_changed() {
+    let s = session();
+    s.all(&[
+        "create table t (id int, v variant, a array)",
+        "insert into t select 1, parse_json('{\"k\":1}'), parse_json('[1]')::array",
+        "insert into t select 2, parse_json('2'), null",
+    ]);
+    // Rows that a statement doesn't change keep their values.
+    assert_eq!(s.rows("update t set id = 3 where id = 2"), ["1|0"]);
+    assert_eq!(
+        s.rows("select id, to_json(v), to_json(a) from t order by id"),
+        ["1|{\"k\":1}|[1]", "3|2|NULL"]
+    );
+    assert_eq!(
+        s.merge(
+            "merge into t using (select 1 id, parse_json('[7]') j union all select 9, parse_json('8')) s \
+             on t.id = s.id when matched then update set v = s.j \
+             when not matched then insert (id, v) values (s.id, s.j)"
+        ),
+        counts(&["inserted", "updated"], "1|1")
+    );
+    assert_eq!(
+        s.rows("update t set v = null, a = default where id = 3"),
+        ["1|0"]
+    );
+    assert_eq!(
+        s.rows("select id, to_json(v), to_json(a) from t order by id"),
+        ["1|[7]|[1]", "3|NULL|NULL", "9|8|NULL"]
+    );
 }

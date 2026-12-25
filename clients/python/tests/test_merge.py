@@ -1,10 +1,9 @@
 """MERGE: the rows a source matches are updated or deleted, the others inserted.
 
 The result columns are those of Snowflake's documentation: one count for each
-kind of action the statement names. The error for a target row that several
-source rows change, and everything else here, is snowmock's best knowledge and
-not recorded from a real account yet (docs/internals/merge.md lists the open
-points). The statement type id makes `rowcount` the sum of the counts.
+kind of action the statement names. Counts and errors are as recorded from
+Snowflake (docs/internals/merge.md). The statement type id makes `rowcount` the
+sum of the counts.
 """
 
 from datetime import date
@@ -175,7 +174,7 @@ def test_server_side_binds_keep_their_order(connect, cur, monkeypatch):
         ("when not matched then insert (id) values (o.id)", 904),
         ("when not matched and o.id is null then insert (id) values (s.id)", 904),
         # Values: converted and checked as INSERT and UPDATE do.
-        ("when matched then update set note = 'much too long'", 100074),
+        ("when matched then update set note = 'much too long'", 100078),
         ("when matched then update set price = 'abc'", 100038),
         ("when matched then update set id = null", 100072),
         ("when not matched then insert (note) values (s.note)", 100072),
@@ -189,19 +188,38 @@ def test_errors_change_nothing(cur, clauses, errno):
     assert orders(cur) == before
 
 
+def test_all_by_name_pairs_the_columns(cur):
+    cur.execute(
+        """merge into orders o using (
+             select 'by name' note, 1 price, id, day::date day, 'x' status from staged
+           ) s on o.id = s.id
+           when matched and o.id = 1 then update all by name
+           when not matched then insert all by name"""
+    )
+    assert cur.fetchall() == [(1, 1)]
+    assert [(row[0], row[2], row[4]) for row in orders(cur)] == [
+        (1, "by name", "x"),
+        (2, None, "new"),
+        (3, "third", "new"),
+        (4, "by name", "x"),
+    ]
+
+
 @pytest.mark.parametrize(
-    "clauses",
+    ("clauses", "errno"),
     [
-        "when matched then update all by name",
-        "when not matched then insert all by name",
-        "when matched then delete when matched then delete",
+        ("when matched then update all by name", 2033),
+        ("when matched then delete when matched then delete", 2045),
+        ("when matched then insert (id) values (s.id)", 2047),
+        ("when not matched then delete", 2048),
+        ("", 1003),
     ],
 )
-def test_what_snowmock_cannot_merge_as_snowflake_is_refused(cur, clauses):
+def test_clauses_that_do_not_fit_are_refused(cur, clauses, errno):
     before = orders(cur)
-    with pytest.raises(DatabaseError) as error:
+    with pytest.raises(ProgrammingError) as error:
         cur.execute(f"merge into orders o using staged s on o.id = s.id {clauses}")
-    assert "not supported by snowmock" in str(error.value), error.value
+    assert error.value.errno == errno, error.value
     assert orders(cur) == before
 
 

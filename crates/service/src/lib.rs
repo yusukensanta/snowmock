@@ -244,8 +244,6 @@ impl StatementKind {
                 Self::Select
             }
             Compiled::Insert { .. } | Compiled::InsertOverwrite { .. } => Self::Insert,
-            Compiled::Update { .. } => Self::Update,
-            Compiled::Delete { .. } => Self::Delete,
             Compiled::Merge(merge) => match merge.statement {
                 MergeStatement::Merge => Self::Merge,
                 MergeStatement::Update => Self::Update,
@@ -7750,7 +7748,14 @@ mod tests {
                 .iter()
                 .map(|c| (c.name.as_str(), c.ty, c.nullable))
                 .collect::<Vec<_>>(),
-            [("number of rows deleted", SfType::INTEGER, false)]
+            [(
+                "number of rows deleted",
+                SfType::Number {
+                    precision: 19,
+                    scale: 0
+                },
+                false
+            )]
         );
         assert_eq!(cells(&out), ["2"]);
         assert_eq!(dml_rows(&svc, &token), ["2|NULL|b|yes", "4|0|d|yes"]);
@@ -7794,10 +7799,20 @@ mod tests {
                 .map(|c| (c.name.as_str(), c.ty, c.nullable))
                 .collect::<Vec<_>>(),
             [
-                ("number of rows updated", SfType::INTEGER, false),
+                (
+                    "number of rows updated",
+                    SfType::Number {
+                        precision: 19,
+                        scale: 0
+                    },
+                    false
+                ),
                 (
                     "number of multi-joined rows updated",
-                    SfType::INTEGER,
+                    SfType::Number {
+                        precision: 19,
+                        scale: 0
+                    },
                     false
                 )
             ]
@@ -7865,18 +7880,9 @@ mod tests {
             ("update t set n = 1 where nope = 1", "000904"),
             // New values are checked like inserted ones.
             ("update t set id = null where id = 1", "100072"),
-            ("update t set note = 'toolong'", "100074"),
+            ("update t set note = 'toolong'", "100078"),
             ("update t set n = 'abc'", "100038"),
-            // Out of scope, by name.
-            ("update t set n = 1, n = 2", "SNOWMOCK-0001"),
-            (
-                "delete from t using t u, t v where t.id = u.id",
-                "SNOWMOCK-0001",
-            ),
-            (
-                "update t set n = u.n from t u, t v where t.id = u.id",
-                "SNOWMOCK-0001",
-            ),
+            ("update t set n = 1, n = 2", "002025"),
         ] {
             assert_eq!(failure(&svc, &token, sql).0, code, "{sql}");
         }

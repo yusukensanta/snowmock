@@ -1,0 +1,32 @@
+> CREATE OR REPLACE TABLE ~i6 (id INT AUTOINCREMENT START 1 INCREMENT 1, v VARCHAR)
+ok
+
+> INSERT INTO ~i6 (v) VALUES ('a'), ('b')
+[{"#rows inserted":2}]
+
+> INSERT OVERWRITE INTO ~i6 (v) VALUES ('c')
+[{"#rows inserted":1}]
+
+> SELECT id, v FROM ~i6
+[{"ID":3,"V":"c"}]
+
+> CREATE OR REPLACE TABLE ~td (id INT, n NUMBER(5,2) DEFAULT 1.5, v VARCHAR(2) DEFAULT 'q', d DATE DEFAULT CURRENT_DATE(), a INT AUTOINCREMENT)
+ok
+
+> INSERT INTO ~td (id) VALUES (1)
+[{"#rows inserted":1}]
+
+> UPDATE ~td SET n = 7, v = 'z', d = NULL
+[{"#multi-joined rows updated":0,"#rows updated":1}]
+
+> UPDATE ~td t SET n = default, v = Default, d = DEFAULT
+[{"#multi-joined rows updated":0,"#rows updated":1}]
+
+> SELECT id, n, v, d = CURRENT_DATE() AS dd, a FROM ~td
+[{"A":1,"DD":true,"ID":1,"N":1.5,"V":"q"}]
+
+> UPDATE ~td SET a = DEFAULT
+[{"#multi-joined rows updated":0,"#rows updated":1}]
+
+> SELECT a FROM ~td
+[{"A":2}]

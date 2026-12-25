@@ -137,7 +137,7 @@ fn a_failed_overwrite_keeps_the_old_rows() {
     s.run("create table i4 (id int not null, v varchar(2))");
     s.run("insert into i4 values (1, 'a'), (2, 'b')");
     for (sql, code) in [
-        ("insert overwrite into i4 values (3, 'toolong')", "100074"),
+        ("insert overwrite into i4 values (3, 'toolong')", "100078"),
         ("insert overwrite into i4 values (null, 'c')", "100072"),
         ("insert overwrite into i4 select 'abc', 'c'", "100038"),
         (
@@ -146,8 +146,8 @@ fn a_failed_overwrite_keeps_the_old_rows() {
         ),
         ("insert overwrite into i4 (nope) values (1)", "000904"),
         ("insert overwrite into nope values (1)", "002003"),
-        ("insert overwrite i4 values (1, 'a')", "SNOWMOCK-0001"),
-        ("insert overwrite table i4 values (1, 'a')", "SNOWMOCK-0001"),
+        ("insert overwrite i4 values (1, 'a')", "001003"),
+        ("insert overwrite table i4 values (1, 'a')", "001003"),
     ] {
         assert_eq!(s.code(sql), code, "{sql}");
     }
@@ -156,19 +156,18 @@ fn a_failed_overwrite_keeps_the_old_rows() {
 
 /// Issue #406, points 3 and 5.
 #[test]
-fn an_update_that_snowmock_cannot_run_changes_nothing() {
+fn an_update_that_fails_changes_nothing() {
     let s = session();
     s.run("create table t (id int, n int)");
     s.run("insert into t values (1, 10), (2, 20)");
-    // A window function would be computed over the whole table.
-    assert_eq!(s.code("update t set n = sum(n) over ()"), "SNOWMOCK-0001");
+    assert_eq!(s.code("update t set n = sum(n) over ()"), "090026");
     assert_eq!(
         s.code("update t set n = 0 where rank() over (order by n) = 1"),
-        "SNOWMOCK-0001"
+        "090026"
     );
     assert_eq!(
         s.code("delete from t where rank() over (order by n) = 1"),
-        "SNOWMOCK-0001"
+        "002063"
     );
     assert_eq!(s.rows("select * from t order by id"), ["1|10", "2|20"]);
     // Inside a subquery it is the subquery's, and works.
@@ -267,4 +266,55 @@ fn an_overwrite_from_the_table_itself_keeps_what_others_write_meanwhile() {
         s.rows("select count(*), count(distinct id) from busy"),
         ["61|61"]
     );
+}
+
+#[test]
+fn a_values_list_of_mixed_types_reports_the_value_that_does_not_fit() {
+    let s = session();
+    s.run("create table w (v variant, x varchar(2), n int not null)");
+    // Recorded from Snowflake 2026-12-25: a string beside a number has to be one,
+    // for a VARIANT column too, and fails before the other columns' values.
+    for (values, code) in [
+        ("(1, 'toolong', 1), ('b', 'b', 2)", "100038"),
+        ("(1, 'a', null), ('b', 'b', 2)", "100038"),
+        ("(1, 'a', 'x'), ('b', 'b', 2)", "100038"),
+        ("(1, 'toolong', 1), (2, 'b', 2)", "100078"),
+        ("(1, 'a', null), (2, 'b', 2)", "100072"),
+    ] {
+        assert_eq!(
+            s.code(&format!("insert into w values {values}")),
+            code,
+            "{values}"
+        );
+    }
+    s.run("insert into w values (1, 'a', 5), ('2', 'b', 2)");
+    assert_eq!(s.rows("select count(*) from w"), ["2"]);
+}
+
+#[test]
+fn truncate_looks_for_the_schema_and_then_for_the_table() {
+    let s = session();
+    s.run("truncate table if exists information_schema.nope");
+    s.run("truncate table if exists nope");
+    assert_eq!(s.code("truncate table nope"), "002003");
+    for table in ["nowhere.nope", "nodb.public.x", "nodb.information_schema.x"] {
+        let sql = format!("truncate table if exists {table}");
+        assert_eq!(s.code(&sql), "002003", "{sql}");
+    }
+}
+
+#[test]
+fn a_values_list_reports_a_type_that_the_column_does_not_take() {
+    let s = session();
+    s.run("create table t (a timestamp_ntz, b varchar(2))");
+    for (insert, code) in [
+        ("(a) values ('12:00:00'::time)", "001010"),
+        ("(a) select '12:00:00'::time", "001010"),
+        ("(b) values (x'aabbcc')", "002023"),
+        ("(b) values (x'616263')", "002023"),
+        ("(b) select x'616263'", "002023"),
+        ("(b) values ('abc')", "100078"),
+    ] {
+        assert_eq!(s.code(&format!("insert into t {insert}")), code, "{insert}");
+    }
 }

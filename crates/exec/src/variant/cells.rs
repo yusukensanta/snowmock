@@ -6,8 +6,8 @@
 //! `VARIANT` column then takes numbers and booleans and refuses strings, dates
 //! and the like with `002023`; an `OBJECT` or `ARRAY` column refuses them all.
 //!
-//! The service writes each such value as `snowmock_cell(x, column, type)`, and
-//! [`cells`] replaces the calls.
+//! The service writes each such value as `snowmock_cell(x, column, type,
+//! table)`, and [`cells`] replaces the calls.
 
 use datafusion::common::{DFSchema, ScalarValue};
 use datafusion::error::{DataFusionError, Result};
@@ -23,8 +23,8 @@ fn sf(e: SfError) -> DataFusionError {
     DataFusionError::External(Box::new(e))
 }
 
-/// `x`, the column's name and its type, of a `snowmock_cell`.
-fn parts(cell: &Expr) -> Option<(&Expr, &str, SfType)> {
+/// `x`, the column's name, its type and the table's name, of a `snowmock_cell`.
+fn parts(cell: &Expr) -> Option<(&Expr, &str, SfType, &str)> {
     let Expr::ScalarFunction(f) = cell else {
         return None;
     };
@@ -32,7 +32,7 @@ fn parts(cell: &Expr) -> Option<(&Expr, &str, SfType)> {
         Expr::Literal(ScalarValue::Utf8(Some(t)), _) => Some(t.clone()),
         _ => None,
     };
-    let [x, name, ty] = f.args.as_slice() else {
+    let [x, name, ty, table] = f.args.as_slice() else {
         return None;
     };
     if f.func.name() != CELL {
@@ -43,10 +43,14 @@ fn parts(cell: &Expr) -> Option<(&Expr, &str, SfType)> {
         "ARRAY" => SfType::Array,
         _ => SfType::Variant,
     };
-    let Expr::Literal(ScalarValue::Utf8(Some(name)), _) = name else {
+    let (
+        Expr::Literal(ScalarValue::Utf8(Some(name)), _),
+        Expr::Literal(ScalarValue::Utf8(Some(table)), _),
+    ) = (name, table)
+    else {
         return None;
     };
-    Some((x, name, ty))
+    Some((x, name, ty, table))
 }
 
 /// The Snowflake type of `x`, with a string's length. `None` for a NULL.
@@ -75,7 +79,7 @@ fn type_of(x: &Expr, schema: &DFSchema) -> Result<Option<SfType>> {
 }
 
 /// `x`, a string beside numbers, as the number it has to be.
-fn number(x: &Expr) -> Result<Expr> {
+fn number(x: &Expr, table: &str, column: &str) -> Result<Expr> {
     let text = match x {
         Expr::Literal(value, _) => value.try_as_str().flatten(),
         _ => None,
@@ -85,7 +89,10 @@ fn number(x: &Expr) -> Result<Expr> {
             "a VALUES column of numbers and a string that is not a constant, for a VARIANT column",
         ))
     })?;
-    let not_a_number = || sf(crate::cast::numeric_not_recognized(text));
+    let not_a_number = || {
+        let error = crate::cast::numeric_not_recognized(text);
+        sf(crate::assign::failed(table, column, error))
+    };
     Ok(
         match Value::numeric_literal(text.trim()).ok_or_else(not_a_number)? {
             Value::Number { unscaled, scale } => lit(ScalarValue::Decimal128(
@@ -104,10 +111,10 @@ pub(super) fn cells(rows: &mut [Vec<Expr>], schema: &DFSchema) -> Result<bool> {
     let width = rows.first().map_or(0, Vec::len);
     let mut changed = false;
     for column in 0..width {
-        let Some((_, name, to)) = rows
+        let Some((name, to, table)) = rows
             .iter()
             .find_map(|row| row.get(column).and_then(parts))
-            .map(|(x, name, to)| (x.clone(), name.to_string(), to))
+            .map(|(_, name, to, table)| (name.to_string(), to, table.to_string()))
         else {
             continue;
         };
@@ -136,7 +143,7 @@ pub(super) fn cells(rows: &mut [Vec<Expr>], schema: &DFSchema) -> Result<bool> {
         }
         for (row, (x, ty)) in rows.iter_mut().zip(values) {
             let x = match ty {
-                Some(SfType::Varchar { .. }) => number(&x)?,
+                Some(SfType::Varchar { .. }) => number(&x, &table, &name)?,
                 Some(ty) if booleans && is_number(ty) => x.not_eq(lit(0i64)),
                 _ => x,
             };

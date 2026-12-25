@@ -12,11 +12,11 @@ use std::sync::Arc;
 
 use snowmock_catalog::{MetadataStore, ObjectKey, Table, sequence};
 use snowmock_core::stack::on_stack;
-use snowmock_core::{SfError, SfResult};
+use snowmock_core::{SfError, SfResult, SfType};
 use snowmock_exec::Sequences;
 use snowmock_sql::{
     ObjName, SequenceName, SqlQuery, engine_expr, engine_expr_with_sequences, expr_sequences,
-    nextval_call, stack_size,
+    is_string_constant, nextval_call, stack_size,
 };
 
 use crate::catalog_exec::CatalogExec;
@@ -113,6 +113,24 @@ impl CatalogExec<'_> {
                 .find(|(written, _)| written == name)
                 .map(|(_, full)| full.clone())
         }))
+    }
+
+    /// The DEFAULT of a column of the type `ty`. A semi-structured column reads
+    /// a string constant as JSON (recorded 2026-12-25); `'x'::VARIANT` is a
+    /// value already.
+    pub(crate) fn column_default(
+        &self,
+        table: &Table,
+        ty: SfType,
+        default: &str,
+    ) -> SfResult<String> {
+        let value = self.default_expr(table, default)?;
+        let semi = matches!(ty, SfType::Variant | SfType::Object | SfType::Array);
+        Ok(if semi && is_string_constant(default) {
+            format!("parse_json({value})")
+        } else {
+            value
+        })
     }
 
     /// A column DEFAULT of `table` as the engine's SQL. A sequence that the

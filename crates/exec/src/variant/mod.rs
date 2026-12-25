@@ -226,7 +226,7 @@ pub(crate) fn mismatch(name: &str, column: SfType, got: &str) -> SfError {
 /// A `VARIANT` column takes any semi-structured value, a number and a boolean,
 /// an `OBJECT` or `ARRAY` column a value of its own type or a `VARIANT`, which
 /// is cast. A string is no `VARIANT` value here, though `TO_VARIANT` makes one
-/// of it; a constant one in an `UPDATE` (`constant`) is read as `PARSE_JSON` reads it.
+/// of it; a constant one in an `UPDATE` or a `MERGE` (`constant`) is read as `PARSE_JSON` reads it.
 pub(crate) fn store(kind: Kind, from: &ArrayRef, constant: bool) -> SfResult<Option<ArrayRef>> {
     let ty = from.data_type();
     let takes = match (kind, Kind::of(ty)) {
@@ -246,8 +246,8 @@ pub(crate) fn store(kind: Kind, from: &ArrayRef, constant: bool) -> SfResult<Opt
             DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
         )
     {
-        let parsed = functions::parse_column(from, json::Duplicates::Reject)?;
-        return functions::convert(kind, &parsed).map(Some);
+        // An OBJECT or ARRAY column takes JSON of any kind this way.
+        return functions::parse_column(from, kind, json::Duplicates::Reject).map(Some);
     }
     Ok(None)
 }

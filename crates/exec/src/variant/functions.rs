@@ -382,28 +382,34 @@ fn seconds(number: Number, zone: Tz) -> Option<String> {
     Some(civil::timestamp_text(wall))
 }
 
+/// [`seconds`] as text that names the instant: a wall clock in the session's
+/// zone would name two when the clock repeats an hour.
+fn instant(number: Number) -> Option<String> {
+    let wall = seconds(number, DEFAULT_ZONE.parse().ok()?)?;
+    Some(format!("{wall} {DEFAULT_ZONE}"))
+}
+
 /// The time that a string of digits stands for, as text for a cast to `target`.
 /// How large the number is says what it counts: seconds since 1970 began, or
 /// milli-, micro- or nanoseconds. It is an instant, which a type without a zone
 /// shows in UTC, though a number is shown in the session's zone (recorded
 /// 2026-12-25 for seconds and milliseconds).
-fn digits(text: &str, target: &str, zone: Tz) -> Option<SfResult<String>> {
+fn digits(text: &str, target: &str) -> Option<SfResult<String>> {
     const YEAR: i128 = 31_536_000_000;
     let text = text.trim();
     let bare = text.strip_prefix(['-', '+']).unwrap_or(text);
     if bare.is_empty() || !bare.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    let zone = match target {
-        "DATE" | "TIMESTAMP_NTZ" => DEFAULT_ZONE.parse().ok()?,
-        "TIMESTAMP_LTZ" => zone,
+    match target {
+        "DATE" | "TIMESTAMP_NTZ" | "TIMESTAMP_LTZ" => {}
         "TIMESTAMP_TZ" => {
             return Some(Err(SfError::not_supported(
                 "a cast of a VARIANT that holds digits to TIMESTAMP_TZ",
             )));
         }
         _ => return None,
-    };
+    }
     let count: i128 = text.parse().ok()?;
     let scale = match count {
         ..YEAR => 0,
@@ -415,7 +421,12 @@ fn digits(text: &str, target: &str, zone: Tz) -> Option<SfResult<String>> {
         unscaled: count,
         scale,
     };
-    let Some(mut wall) = seconds(number, zone) else {
+    let time = if target == "TIMESTAMP_LTZ" {
+        instant(number)
+    } else {
+        seconds(number, DEFAULT_ZONE.parse().ok()?)
+    };
+    let Some(mut wall) = time else {
         return Some(Err(SfError::not_supported(format!(
             "a timestamp of {count} seconds"
         ))));
@@ -482,7 +493,7 @@ fn scalar(value: Json, target: &str, zone: Tz) -> SfResult<Option<String>> {
         Number::Double(v) => v.abs() < 1e38,
     };
     if let Json::String(s) = &value
-        && let Some(time) = digits(s, target, zone)
+        && let Some(time) = digits(s, target)
     {
         return time.map(Some);
     }
@@ -496,7 +507,12 @@ fn scalar(value: Json, target: &str, zone: Tz) -> SfResult<Option<String>> {
         ("FIXED" | "REAL", Json::Bool(b)) => u8::from(b).to_string(),
         ("BOOLEAN", Json::Bool(b)) => b.to_string(),
         ("TIMESTAMP_NTZ" | "TIMESTAMP_LTZ", Json::Number(n)) => {
-            seconds(n, zone).ok_or_else(|| {
+            let time = if target == "TIMESTAMP_LTZ" {
+                instant(n)
+            } else {
+                seconds(n, zone)
+            };
+            time.ok_or_else(|| {
                 SfError::not_supported(format!("a timestamp of {} seconds", n.text()))
             })?
         }
@@ -547,7 +563,8 @@ impl Function {
         let name = Self::name_of(self.which);
         let (least, most) = match self.which {
             Which::ParseJson => (1, 2),
-            Which::Scalar | Which::Cell => (3, 3),
+            Which::Scalar => (3, 3),
+            Which::Cell => (4, 4),
             _ => (1, 1),
         };
         if types.len() < least {
@@ -640,7 +657,7 @@ impl ScalarUDFImpl for Function {
                     Some(mode) => duplicates(Some(mode))?,
                     None => Duplicates::Reject,
                 };
-                parse_column(&array, mode).map_err(sf)?
+                parse_column(&array, Kind::Variant, mode).map_err(sf)?
             }
             Which::To(kind) => convert(kind, &array).map_err(sf)?,
             Which::Cell => {
@@ -669,10 +686,10 @@ impl ScalarUDFImpl for Function {
     }
 }
 
-/// `PARSE_JSON` over a column of text.
-pub(super) fn parse_column(array: &ArrayRef, mode: Duplicates) -> SfResult<ArrayRef> {
+/// `PARSE_JSON` over a column of text, as values of `kind`.
+pub(super) fn parse_column(array: &ArrayRef, kind: Kind, mode: Duplicates) -> SfResult<ArrayRef> {
     if *array.data_type() == DataType::Null {
-        return Ok(Kind::Variant.column(StringArray::new_null(array.len())));
+        return Ok(kind.column(StringArray::new_null(array.len())));
     }
     let text = cast(array, &DataType::Utf8).map_err(|e| SfError::internal(format!("text: {e}")))?;
     let text = text.as_string::<i32>();
@@ -684,7 +701,7 @@ pub(super) fn parse_column(array: &ArrayRef, mode: Duplicates) -> SfResult<Array
         };
         out.append_option(value.map(|v| v.stored()));
     }
-    Ok(Kind::Variant.column(out.finish()))
+    Ok(kind.column(out.finish()))
 }
 
 /// `f` of each value of a semi-structured column, as a column of text.

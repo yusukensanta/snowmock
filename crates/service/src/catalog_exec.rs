@@ -201,10 +201,6 @@ impl CatalogExec<'_> {
             | Compiled::InsertOverwrite { table, columns, .. } => {
                 self.describe_insert(&table, &columns)?
             }
-            Compiled::Delete { table, .. } => self.describe_change(&table, None)?,
-            Compiled::Update { table, columns, .. } => {
-                self.describe_change(&table, Some(&columns))?
-            }
             Compiled::Merge(merge) => self.describe_merge(&merge)?,
             read @ (Compiled::ShowDatabases(_)
             | Compiled::ShowSchemas { .. }
@@ -287,13 +283,6 @@ impl CatalogExec<'_> {
                 columns,
                 source,
             } => self.insert(&table, &columns, source, true),
-            Compiled::Delete { table, source } => self.run_change(&table, None, &source),
-            Compiled::Update {
-                table,
-                columns,
-                constants,
-                source,
-            } => self.run_change(&table, Some((&columns, &constants)), &source),
             Compiled::Merge(merge) => self.run_merge(&merge),
             Compiled::Truncate { table, if_exists } => self.run_truncate(&table, if_exists),
             generic @ (Compiled::CreateObject { .. }

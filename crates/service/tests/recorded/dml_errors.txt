@@ -1,0 +1,194 @@
+> CREATE OR REPLACE TABLE ~e1 (id INT NOT NULL, n NUMBER(4,1), s VARCHAR(3), b BOOLEAN, d DATE, ts TIMESTAMP_NTZ, tm TIME, f FLOAT)
+ok
+
+> CREATE OR REPLACE TABLE ~e2 (id INT, v VARCHAR)
+ok
+
+> INSERT INTO ~e2 VALUES (1, 'not a number'), (2, '22'), (3, 'bad')
+[{"#rows inserted":3}]
+
+> INSERT INTO ~e1 (id, s) VALUES (1, 'long!')
+ERR 100078 22000 DML operation to table ~E1 failed on column S with error: String 'long!' is too long and would be truncated
+
+> INSERT INTO ~e1 (id, s) SELECT 1, 'long!'
+ERR 100078 22000 DML operation to table ~E1 failed on column S with error: String 'long!' is too long and would be truncated
+
+> INSERT INTO ~e1 (id, s) SELECT id, v FROM ~e2
+ERR 100078 22000 DML operation to table ~E1 failed on column S with error: String 'not a number' is too long and would be truncated
+
+> INSERT INTO ~e1 (id) VALUES (NULL)
+ERR 100072 22000 DML operation to table ~E1 failed on column ID with error: NULL result in a non-nullable column
+
+> INSERT INTO ~e1 (n) VALUES (1)
+ERR 100072 22000 DML operation to table ~E1 failed on column ID with error: NULL result in a non-nullable column
+
+> INSERT INTO ~e1 (id, n) VALUES (1, 12345)
+ERR 100046 22003 DML operation to table ~E1 failed on column N with error: Number out of representable range: type FIXED[SB4](4,1){nullable}, value 12345
+
+> INSERT INTO ~e1 (id, n) VALUES (1, 'abc')
+ERR 100038 22018 DML operation to table ~E1 failed on column N with error: Numeric value 'abc' is not recognized
+
+> INSERT INTO ~e1 (id, n) VALUES (1, 'abc'), (2, 'def')
+ERR 100038 22018 DML operation to table ~E1 failed on column N with error: Numeric value 'abc' is not recognized
+
+> INSERT INTO ~e1 (id, n) SELECT id, v FROM ~e2
+ERR 100038 22018 DML operation to table ~E1 failed on column N with error: Numeric value 'not a number' is not recognized
+
+> INSERT INTO ~e1 (id, n) SELECT id, v::INT FROM ~e2
+ERR 100038 22018 DML operation to table ~E1 failed on column N with error: Numeric value 'not a number' is not recognized
+snowmock: ERR 100038 22018 Numeric value 'not a number' is not recognized
+
+> INSERT INTO ~e1 (id, n) SELECT id, 1 / (id - 1) FROM ~e2
+ERR 100051 22012 DML operation to table ~E1 failed on column N with error: Division by zero
+snowmock: ERR 100051 22012 Division by zero
+
+> INSERT INTO ~e1 (id, n) VALUES (1, 1 / 0)
+ERR 2014 22000 SQL compilation error:
+Invalid expression [1 / 0] in VALUES clause
+snowmock: ERR 100051 22012 Division by zero
+
+> INSERT INTO ~e1 (id, b) VALUES (1, 'maybe')
+ERR 100037 22018 DML operation to table ~E1 failed on column B with error: Boolean value 'maybe' is not recognized
+
+> INSERT INTO ~e1 (id, d) VALUES (1, 'nodate')
+ERR 100040 22007 DML operation to table ~E1 failed on column D with error: Date 'nodate' is not recognized
+
+> INSERT INTO ~e1 (id, ts) VALUES (1, 'nots')
+ERR 100035 22007 DML operation to table ~E1 failed on column TS with error: Timestamp 'nots' is not recognized
+
+> INSERT INTO ~e1 (id, tm) VALUES (1, 'notm')
+ERR 100108 22007 DML operation to table ~E1 failed on column TM with error: Time 'notm' is not recognized
+
+> INSERT INTO ~e1 (id, f) VALUES (1, 'nof')
+ERR 100038 22018 DML operation to table ~E1 failed on column F with error: Numeric value 'nof' is not recognized
+
+> INSERT INTO ~e1 (id, d) VALUES (1, 19000)
+ERR 2023 22000 SQL compilation error:
+Expression type does not match column data type, expecting DATE but got NUMBER(5,0) for column D
+snowmock: ERR 2023 22000 SQL compilation error:
+Expression type does not match column data type, expecting DATE but got NUMBER(38,0) for column D
+
+> INSERT INTO ~e1 (id) VALUES (TRUE)
+ERR 2023 22000 SQL compilation error:
+Expression type does not match column data type, expecting NUMBER(38,0) but got BOOLEAN for column ID
+
+> INSERT INTO ~e1 (id, id) VALUES (1, 2)
+ERR 2025 42S21 SQL compilation error:
+duplicate column name 'ID'
+
+> INSERT INTO ~e1 (id, nope) VALUES (1, 2)
+ERR 904 42000 SQL compilation error: error line 1 at position 52
+invalid identifier 'NOPE'
+
+> UPDATE ~e1 SET id = 1
+[{"#multi-joined rows updated":0,"#rows updated":0}]
+
+> INSERT INTO ~e1 (id, s) VALUES (1, 'ok')
+[{"#rows inserted":1}]
+
+> UPDATE ~e1 SET ts = 'nots'
+ERR 100035 22007 DML operation to table ~E1 failed on column TS with error: Timestamp 'nots' is not recognized
+
+> UPDATE ~e1 SET tm = 'notm'
+ERR 100108 22007 DML operation to table ~E1 failed on column TM with error: Time 'notm' is not recognized
+
+> UPDATE ~e1 SET f = 'nof'
+ERR 100038 22018 DML operation to table ~E1 failed on column F with error: Numeric value 'nof' is not recognized
+
+> UPDATE ~e1 SET n = 'abc'::INT
+ERR 100038 22018 DML operation to table ~E1 failed on column N with error: Numeric value 'abc' is not recognized
+snowmock: ERR 100038 22018 Numeric value 'abc' is not recognized
+
+> UPDATE ~e1 SET n = s::INT
+ERR 100038 22018 DML operation to table ~E1 failed on column N with error: Numeric value 'ok' is not recognized
+snowmock: ERR 100038 22018 Numeric value 'ok' is not recognized
+
+> UPDATE ~e1 SET n = 1 WHERE s::INT = 1
+ERR 100038 22018 Numeric value 'ok' is not recognized
+
+> MERGE INTO ~e1 USING ~e2 s ON e1.id = s.id WHEN MATCHED THEN UPDATE SET n = s.v::INT
+ERR 100038 22018 Numeric value 'not a number' is not recognized
+
+> MERGE INTO ~e1 USING ~e2 s ON e1.id = s.id WHEN NOT MATCHED AND s.v::INT = 22 THEN INSERT (id) VALUES (s.id)
+ERR 100038 22018 Numeric value 'bad' is not recognized
+
+> DELETE FROM ~e2 WHERE id = 3
+[{"#rows deleted":1}]
+
+> MERGE INTO ~e1 USING ~e2 s ON e1.id = s.id WHEN NOT MATCHED AND s.v::INT = 22 THEN INSERT (id) VALUES (s.id)
+[{"#rows inserted":1}]
+
+> MERGE INTO ~e1 USING ~e2 s ON e1.id = s.id WHEN MATCHED AND s.v::INT = 22 THEN UPDATE SET n = 1
+ERR 100038 22018 Numeric value 'not a number' is not recognized
+
+> MERGE INTO ~e1 USING ~e2 s ON e1.id = s.id WHEN MATCHED AND s.v = '22' AND s.v::INT = 22 THEN UPDATE SET n = 1
+[{"#rows updated":1}]
+
+> MERGE INTO ~e1 USING ~e2 s ON e1.id = s.id AND s.v::INT = 22 WHEN MATCHED THEN UPDATE SET n = 1
+ERR 100038 22018 Numeric value 'not a number' is not recognized
+
+> MERGE INTO ~e1 USING ~e2 s ON e1.id = s.id AND s.id = 2 AND s.v::INT = 22 WHEN MATCHED THEN UPDATE SET n = 1
+[{"#rows updated":1}]
+
+> MERGE INTO ~e1 USING ~e2 s ON e1.id = s.id WHEN MATCHED THEN UPDATE SET d = 19000
+ERR 2023 22000 SQL compilation error:
+Expression type does not match column data type, expecting DATE but got NUMBER(5,0) for column D
+
+> MERGE INTO ~e1 USING ~e2 s ON e1.id = s.id WHEN NOT MATCHED THEN INSERT (id, d) VALUES (s.id, 19000)
+ERR 2023 22000 SQL compilation error:
+Expression type does not match column data type, expecting DATE but got NUMBER(5,0) for column D
+
+> MERGE INTO ~e1 USING ~e2 s ON e1.id = s.id WHEN MATCHED THEN UPDATE SET id = DEFAULT
+ERR 100072 22000 DML operation to table ~E1 failed on column ID with error: NULL result in a non-nullable column
+
+> MERGE INTO ~e1 USING ~e2 s ON e1.id = s.id
+    WHEN MATCHED THEN DELETE
+    WHEN NOT MATCHED THEN INSERT (id) VALUES (s.id)
+    WHEN MATCHED THEN DELETE
+ERR 2045 42601 SQL compilation error: error line 4 at position 7
+Unreachable merge case.
+
+> MERGE INTO ~e1 USING ~e2 s ON e1.id = s.id
+    WHEN MATCHED THEN INSERT (id) VALUES (s.id)
+ERR 2047 42601 SQL compilation error: error line 2 at position 20
+MATCHED clause in MERGE statement must be followed by UPDATE or DELETE clause.
+
+> MERGE INTO ~e1 USING ~e2 s ON e1.id = s.id
+    WHEN NOT MATCHED THEN
+      DELETE
+ERR 2048 42601 SQL compilation error: error line 3 at position 4
+NOT MATCHED clause in MERGE statement must be followed by INSERT clause.
+
+> MERGE INTO ~e1 USING ~e2 s ON e1.id = s.id
+    WHEN NOT MATCHED AND s.id = 1 THEN UPDATE SET id = 1
+ERR 2048 42601 SQL compilation error: error line 2 at position 37
+NOT MATCHED clause in MERGE statement must be followed by INSERT clause.
+
+> UPDATE ~e1
+    SET (id, n) = (1, 2)
+ERR 1003 42000 SQL compilation error:
+syntax error line 2 at position 6 unexpected '('.
+syntax error line 2 at position 12 unexpected ')'.
+
+> MERGE INTO ~e1 USING ~e1 ON TRUE WHEN MATCHED THEN DELETE
+ERR 2027 42601 SQL compilation error:
+duplicate alias 'E1'
+
+> MERGE INTO ~e1 USING ~e2 AS e1 ON TRUE WHEN MATCHED THEN DELETE
+ERR 2027 42601 SQL compilation error:
+duplicate alias 'E1'
+
+> MERGE INTO ~e1 USING ~e2 s ON e1.id = s.id WHEN MATCHED THEN UPDATE SET d = 1, nope = 1
+ERR 904 42000 SQL compilation error: error line 1 at position 141
+invalid identifier 'NOPE'
+
+> UPDATE ~e1 SET n = 1, N = 2, nope = 3
+ERR 2025 42S21 SQL compilation error:
+duplicate column name 'N'
+
+> UPDATE ~e1 SET n = 1, nope = 3, N = 2
+ERR 904 42000 SQL compilation error: error line 1 at position 53
+invalid identifier 'NOPE'
+
+> SELECT id, n FROM ~e1 ORDER BY 1, 2
+[{"ID":1,"N":null},{"ID":2,"N":1}]
