@@ -135,6 +135,9 @@ pub(crate) fn widest(branches: &[Width], rule: Rule) -> Option<Width> {
             (Some(Width::Ntz(s)), Width::Date) | (Some(Width::Date), Width::Ntz(s)) => {
                 Some(Width::Ntz(s))
             }
+            (Some(Width::Ltz(a)), Width::Ntz(b)) | (Some(Width::Ntz(a)), Width::Ltz(b)) => {
+                Some(Width::Ltz(a.max(b)))
+            }
             (Some(Width::Date), Width::Date) => Some(Width::Date),
             (Some(_), _) => return None,
         };
@@ -181,6 +184,11 @@ fn with_width(
 
 /// `field` with `width`'s length or scale in place of its own.
 pub(crate) fn field_with(field: &Field, width: Option<Width>) -> Field {
+    // Beside a `TIMESTAMP_LTZ`, an `INTERSECT` or `EXCEPT` keeps its left type.
+    let width = match (width, field.data_type()) {
+        (Some(Width::Ltz(scale)), DataType::Timestamp(_, None)) => Some(Width::Ntz(scale)),
+        (width, _) => width,
+    };
     field
         .clone()
         .with_metadata(with_width(HashMap::from(field.metadata()), width))

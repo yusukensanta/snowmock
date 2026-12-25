@@ -633,6 +633,19 @@ fn a_fraction_has_the_digits_of_the_values_scale() {
             "{sql}"
         );
     }
+    // Beside a TIMESTAMP_LTZ.
+    for sql in [
+        "select n3 x from c intersect select l3 from c",
+        "select l3 x from c except select n0 from c",
+        "select n0 x from c except select l3 from c",
+        "select n0 x from c union all select l3 from c",
+        "select coalesce(n3, l3) from c",
+        "select iff(true, l0, n3) from c",
+        "select case when true then n0 else l3 end from c",
+    ] {
+        let ty = s.0.execute(&s.1, sql).unwrap().columns[0].ty.to_string();
+        assert!(ty.ends_with("(3)"), "{sql}: {ty}");
+    }
 }
 
 /// The rows of a list must have equal metadata while the engine plans it.
