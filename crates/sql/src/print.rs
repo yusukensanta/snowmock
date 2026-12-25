@@ -14,9 +14,10 @@ use std::ops::ControlFlow;
 
 use sqlparser::ast::{
     ArrayElemTypeDef, ColumnDef, DataType, EnumMember, Expr, ForClause, ForXml, FunctionArg,
-    FunctionArgExpr, FunctionArguments, Ident, JsonPathElem, JsonTableColumn, OneOrManyWithParens,
-    Query, Select, SelectItem, TableAlias, TableFactor, TypeModifier, Value, ValueWithSpan,
-    VisitMut, VisitorMut, WildcardAdditionalOptions, XmlTableColumnOption,
+    FunctionArgExpr, FunctionArgumentClause, FunctionArguments, Ident, JsonPath, JsonPathElem,
+    JsonTableColumn, OneOrManyWithParens, Query, Select, SelectItem, TableAlias, TableFactor,
+    TypeModifier, Value, ValueWithSpan, VisitMut, VisitorMut, WildcardAdditionalOptions,
+    XmlTableColumnOption,
 };
 
 /// `node` as SQL text.
@@ -62,6 +63,15 @@ fn escape_args(args: &mut [FunctionArg]) {
         | FunctionArg::Unnamed(arg)) = arg;
         if let FunctionArgExpr::WildcardWithOptions(options) = arg {
             escape_wildcard(options);
+        }
+    }
+}
+
+/// The quoted keys of a path into a value.
+fn escape_path(path: &mut JsonPath) {
+    for element in &mut path.path {
+        if let JsonPathElem::Dot { key, quoted: true } = element {
+            *key = key.replace('"', "\"\"");
         }
     }
 }
@@ -154,12 +164,35 @@ impl VisitorMut for Escape {
             | Value::NationalStringLiteral(text)
             | Value::HexStringLiteral(text) => escape_constant(text),
             // Dollar quotes have no escapes, and a dollar sign inside can end them.
-            Value::DollarQuotedString(dollar) if dollar.value.contains('$') => {
-                let mut text = std::mem::take(&mut dollar.value);
-                escape_constant(&mut text);
-                value.value = Value::SingleQuotedString(text);
+            Value::DollarQuotedString(dollar) => {
+                if dollar.value.contains('$') {
+                    let mut text = std::mem::take(&mut dollar.value);
+                    escape_constant(&mut text);
+                    value.value = Value::SingleQuotedString(text);
+                }
             }
-            _ => {}
+            // A quoted name where the parser expects a constant, as in `DATE "x"`.
+            Value::DoubleQuotedString(text) => *text = text.replace('"', "\"\""),
+            // No text in quotes, or not read by Snowflake's dialect. They are listed so that
+            // a new kind of constant in sqlparser has to be looked at here.
+            Value::Number(..)
+            | Value::Boolean(_)
+            | Value::Null
+            | Value::Placeholder(_)
+            | Value::TripleSingleQuotedString(_)
+            | Value::TripleDoubleQuotedString(_)
+            | Value::EscapedStringLiteral(_)
+            | Value::UnicodeStringLiteral(_)
+            | Value::SingleQuotedByteStringLiteral(_)
+            | Value::DoubleQuotedByteStringLiteral(_)
+            | Value::TripleSingleQuotedByteStringLiteral(_)
+            | Value::TripleDoubleQuotedByteStringLiteral(_)
+            | Value::SingleQuotedRawStringLiteral(_)
+            | Value::DoubleQuotedRawStringLiteral(_)
+            | Value::TripleSingleQuotedRawStringLiteral(_)
+            | Value::TripleDoubleQuotedRawStringLiteral(_)
+            | Value::QuoteDelimitedStringLiteral(_)
+            | Value::NationalQuoteDelimitedStringLiteral(_) => {}
         }
         ControlFlow::Continue(())
     }
@@ -168,13 +201,7 @@ impl VisitorMut for Escape {
 
     fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<Infallible> {
         match expr {
-            Expr::JsonAccess { path, .. } => {
-                for element in &mut path.path {
-                    if let JsonPathElem::Dot { key, quoted: true } = element {
-                        *key = key.replace('"', "\"\"");
-                    }
-                }
-            }
+            Expr::JsonAccess { path, .. } => escape_path(path),
             Expr::TypedString(typed) => escape_type(&mut typed.data_type),
             Expr::Cast { data_type, .. }
             | Expr::Convert {
@@ -193,6 +220,11 @@ impl VisitorMut for Escape {
             Expr::Function(function) => {
                 if let FunctionArguments::List(list) = &mut function.args {
                     escape_args(&mut list.args);
+                    for clause in &mut list.clauses {
+                        if let FunctionArgumentClause::JsonReturningClause(returning) = clause {
+                            escape_type(&mut returning.data_type);
+                        }
+                    }
                 }
             }
             Expr::Struct { fields, .. } => {
@@ -225,8 +257,13 @@ impl VisitorMut for Escape {
     fn pre_visit_table_factor(&mut self, factor: &mut TableFactor) -> ControlFlow<Infallible> {
         match factor {
             TableFactor::Table {
-                args: Some(args), ..
-            } => escape_args(&mut args.args),
+                args, json_path, ..
+            } => {
+                if let Some(args) = args {
+                    escape_args(&mut args.args);
+                }
+                json_path.iter_mut().for_each(escape_path);
+            }
             TableFactor::Function { args, .. } => escape_args(args),
             TableFactor::JsonTable { columns, .. } => escape_json_columns(columns),
             TableFactor::OpenJsonTable { columns, .. } => {
@@ -360,6 +397,10 @@ mod tests {
             "insert into @.@ (@, @) values (#, #)",
             "insert into @ select @, # from @",
             "create table @ (@ int default #, b int)",
+            // The path after a table, and double quotes where a constant is expected.
+            "select @ from t[0].@, @[0].a.@[#] as @ where @ = 1",
+            "select date @, time @, timestamp @, cast(a as varchar format @) from t fetch first @ rows only",
+            "select 1 from json_table(a, @ columns (b int path @)), openjson(a, @) as @",
             // Names in single quotes, which are read like constants.
             "select {#: 1, 'k': #, @: {#: @}} from t",
             "select a as #, b # from t as #",
@@ -376,6 +417,7 @@ mod tests {
             "select cast(a as foo(#)), a::foo(@), a::enum(#, # = 1), a::set(#, #) from t",
             "select a::object(@ foo(#)), a::map(foo(#), foo(#)), a::array(foo(#)) from t",
             "select filter(a, (x foo(#)) -> #), count(* ilike #) from t",
+            "select json_array(# returning foo(#)), json_array(returning foo(#)) from t",
             "select 1 from f(* ilike #), lateral g(* ilike #) as @",
             "select 1 from table(f(1)) as @ (@ foo(#))",
             "select 1 from openjson(a, #) with (@ foo(#) #) as @",

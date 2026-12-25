@@ -8127,6 +8127,12 @@ mod tests {
             );
         }
         assert_eq!(table_of(&svc, &token, "select 1 as 'k'").0, ["'K'"]);
+
+        // The path after a table, which the engine ignores.
+        for path in [r#""a""#, r#""a\"" where id=2 --""#] {
+            let sql = format!("select id from s[0].{path} where id=1");
+            assert_eq!(table_of(&svc, &token, &sql).1, [[int(1)]], "{sql}");
+        }
     }
 
     /// Without `ESCAPE` a backslash in a pattern is a character like others (#384).
@@ -8199,6 +8205,7 @@ mod tests {
                 format!(
                     "select * replace ({n} - 1 as {n}) from (select {n} from {n}) where {n} = 8"
                 ),
+                format!("select {n} from {n}[0].{n} where k = 1"),
                 format!("with {n} as (select {n} from d.public.{n} where k = 1) select * from {n}"),
                 format!("with c ({n}) as (select 7) select c.{n} from c"),
                 format!("select {n} from (select {n} from {n} where k = 1)"),
