@@ -135,7 +135,14 @@ impl CatalogExec<'_> {
                 query.render_checked(&resolve, &columns)
             })??
         };
-        Ok((sql, inputs.into_iter().map(|(_, t)| t).collect()))
+        // Two spellings of one name (`t` and `s.t`) are one table to the engine.
+        let mut tables: Vec<TableInput> = Vec::with_capacity(inputs.len());
+        for (_, input) in inputs {
+            if tables.iter().all(|t| t.name != input.name) {
+                tables.push(input);
+            }
+        }
+        Ok((sql, tables))
     }
 
     /// The query with `$name` and `GETVARIABLE('name')` replaced by the

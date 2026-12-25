@@ -109,6 +109,13 @@ impl Engine {
         rows: &[Vec<Value>],
         now: Timestamp,
     ) -> SfResult<HeldTable> {
+        if let Some(row) = rows.iter().find(|row| row.len() != columns.len()) {
+            return Err(SfError::internal(format!(
+                "held table: a row of {} values for {} columns",
+                row.len(),
+                columns.len()
+            )));
+        }
         if rows.is_empty() {
             let input = TableInput {
                 name,

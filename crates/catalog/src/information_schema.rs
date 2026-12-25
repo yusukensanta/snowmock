@@ -12,7 +12,7 @@
 //! their order ([`VIEWS`] links each page). A column that snowmock has no
 //! value for is NULL; `docs/internals/information-schema.md` lists them.
 
-use snowmock_core::{SfResult, SfType, Value};
+use snowmock_core::{SfError, SfResult, SfType, Value};
 
 use crate::{CatalogObject, MetadataStore, Table, TableKind};
 
@@ -337,7 +337,11 @@ pub fn rows(store: &dyn MetadataStore, database: &str, view: &View) -> SfResult<
         "TABLES" => tables(store, database)?,
         "VIEWS" => views(store, database)?,
         "COLUMNS" => columns(store, database)?,
-        _ => Vec::new(),
+        other => {
+            return Err(SfError::internal(format!(
+                "no rows for the view {SCHEMA}.{other}"
+            )));
+        }
     };
     Ok(rows.into_iter().map(|row| row.values).collect())
 }

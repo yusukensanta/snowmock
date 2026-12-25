@@ -251,6 +251,43 @@ mod tests {
         assert_eq!(out.rows, vec![vec![n(4)]]);
         let out = run(&svc, &token, "select count(*) from shop.raw.names");
         assert_eq!(out.rows, vec![vec![n(4)]]);
+        // A view under two spellings is one table, and a view feeds a
+        // variable, an UPDATE and a DELETE like a table does.
+        let out = run(
+            &svc,
+            &token,
+            "select count(*) from shop.information_schema.schemata a, schemata b",
+        );
+        assert_eq!(out.rows, vec![vec![n(9)]]);
+        run(
+            &svc,
+            &token,
+            "set tables_in_raw = (select count(*) from tables where table_schema = 'RAW')",
+        );
+        let out = run(&svc, &token, "select $tables_in_raw");
+        assert_eq!(out.rows, vec![vec![n(4)]]);
+        let out = run(
+            &svc,
+            &token,
+            "update shop.raw.names set name = 'a view' \
+             where name in (select table_name from views)",
+        );
+        assert_eq!(out.rows, vec![vec![n(1), n(0)]]);
+        let out = run(
+            &svc,
+            &token,
+            "delete from shop.raw.names \
+             where name not in (select table_name from tables)",
+        );
+        assert_eq!(out.rows, vec![vec![n(1)]]);
+        // SHOW and DESCRIBE don't know the schema.
+        for sql in [
+            "show tables in schema shop.information_schema",
+            "show views in schema shop.information_schema",
+            "describe view shop.information_schema.tables",
+        ] {
+            assert_eq!(failure(&svc, &token, sql).0, "002003", "{sql}");
+        }
         // Describing plans the query over the view's columns and reads nothing.
         let described = svc
             .describe(
