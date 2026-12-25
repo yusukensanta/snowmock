@@ -391,13 +391,13 @@ fn is_volatile(tree: &impl Visit) -> bool {
 }
 
 /// Whether `on` has a subquery that depends on the columns of `using`: it
-/// names one, or is compared with one by `IN`.
+/// names one with its table, or is compared with one by `IN`, `ANY` or `ALL`.
 fn subquery_reads(on: &Expr, using: &Ident) -> bool {
     struct Reads<'a>(&'a Ident, usize);
     impl Reads<'_> {
         fn names(&self, expr: &Expr) -> bool {
             matches!(expr, Expr::CompoundIdentifier(parts)
-                if parts.len() == 2 && canon(&parts[0]) == canon(self.0))
+                if parts.len() > 1 && canon(&parts[parts.len() - 2]) == canon(self.0))
         }
     }
     impl sqlparser::ast::Visitor for Reads<'_> {
@@ -416,7 +416,9 @@ fn subquery_reads(on: &Expr, using: &Ident) -> bool {
                     expr,
                     target: InTarget::Subquery(_),
                     ..
-                } => {
+                }
+                | Expr::AnyOp { left: expr, .. }
+                | Expr::AllOp { left: expr, .. } => {
                     // Inside it, a name counts as in the subquery.
                     expr.visit(&mut Reads(self.0, 1)).is_break()
                 }
@@ -1411,6 +1413,11 @@ mod tests {
             ),
             (
                 "merge into t using s on t.a = s.a and exists (select 1 from u where u.a = s.a) \
+                 when not matched then insert values (1)",
+                "depends on the source",
+            ),
+            (
+                "merge into t using s on t.a = s.a and s.a > all (select a from u) \
                  when not matched then insert values (1)",
                 "depends on the source",
             ),

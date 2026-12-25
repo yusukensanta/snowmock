@@ -357,6 +357,10 @@ fn raw(ty: SfType, values: &ArrayRef, row: usize) -> String {
                 text
             })
         }
+        (_, stored) if variant::Kind::of(stored).is_some() => {
+            let text = variant::display_at(values, row).ok().flatten();
+            text.unwrap_or_else(|| "NULL".into())
+        }
         _ => shown(values, row),
     }
 }

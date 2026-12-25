@@ -62,7 +62,7 @@ A partition is never edited, so a `MERGE`, an `UPDATE` and a `DELETE` all write 
   - a view as a source, which is `002003`;
   - a number or a text among the conditions that `AND`, `OR` and `NOT` join (`where 1 and id = 2`), which Snowflake reads as a boolean;
   - a random value or a sequence in a clause's `AND` condition, which is computed more than once (not recorded);
-  - in a `MERGE` with a `WHEN NOT MATCHED` clause, a subquery in `ON` that depends on the source's columns (`exists (select 1 from u where u.id = s.id)`), or one beside a source with a random value or a sequence (not recorded). A subquery that depends on the target, or on neither, works;
+  - in a `MERGE` with a `WHEN NOT MATCHED` clause, a subquery in `ON` that depends on the source's columns (`exists (select 1 from u where u.id = s.id)`), or one beside a source with a random value or a sequence (not recorded). A subquery that depends on the target, or on neither, works. One that names a source column without its table isn't recognised and fails in the engine, which can be `000904`;
   - `MERGE … WHEN NOT MATCHED BY SOURCE` or `BY TARGET` (not recorded);
   - a `VARIANT` value for a column of another type without a cast, which Snowflake converts;
   - `TIMESTAMP_TZ` columns with data, Time Travel and `SAMPLE` on either side, as in a `SELECT`.
@@ -76,7 +76,6 @@ A partition is never edited, so a `MERGE`, an `UPDATE` and a `DELETE` all write 
 - The query uses names that begin with `__SNOWMOCK_`. With a column of such a name in the target or the source a statement can fail; it then changes nothing. It never reads the wrong column.
 - A bind of a `MERGE` that isn't set is reported as `:n` with its position (`Bind variable :2 not set.`), also when the statement has `?`.
 - A describe-only request checks the table and the columns of the clauses, not the source or the expressions.
-- A column's DEFAULT is computed for every row of the query when a clause needs it, not only for the rows written. This shows only with a default that has an effect, and snowmock has none yet.
 
 ## Recorded on Snowflake
 
@@ -100,6 +99,7 @@ Run on 2026-12-25 against Snowflake 10.44 (AWS), in stored procedures with calle
 
 - [ ] A describe-only request for a `MERGE` through a driver. snowmock: the count columns, and nothing is written.
 - [ ] `Bind variable … not set` in a `MERGE` with `?`: the position and the name.
+- [ ] How `100090` shows a `VARIANT`: Snowflake writes its internal bytes, snowmock the JSON text.
 - [ ] Which row `100090` shows when several target rows are ambiguous. snowmock: the first in the join's order.
 
 ## Try it

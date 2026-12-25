@@ -13,7 +13,8 @@ use snowmock_catalog::{ColumnStats, ObjectKey, PartitionMeta, Table, model::does
 use snowmock_core::stack::{self, on_own_stack};
 use snowmock_core::{Ident, SfError, SfResult, SfType, Value};
 use snowmock_exec::{
-    ColumnSpec, Planning, ResultColumn, ScanStats, StatementTime, TableInput, Target, stack_for,
+    ColumnSpec, Inserted, Planning, ResultColumn, ScanStats, StatementTime, TableInput, Target,
+    stack_for,
 };
 use snowmock_sql::{BindLiteral, ObjName, SqlQuery, VariableRef, is_large};
 use snowmock_storage::PartitionInfo;
@@ -87,6 +88,14 @@ fn no_such_table(name: &ObjName) -> SfError {
         "42S02",
         format!("SQL compilation error:\nTable '{name}' does not exist or not authorized."),
     )
+}
+
+/// Whether a value didn't convert to the type of the column it was written to.
+fn is_conversion(error: &SfError) -> bool {
+    matches!(
+        error.code.as_str(),
+        "100035" | "100037" | "100038" | "100039" | "100040" | "100046" | "100108"
+    ) && error.message.starts_with("DML operation to table ")
 }
 
 /// `table` as [`snowmock_sql::TARGET`]: its last column is the number of the row.
@@ -568,28 +577,7 @@ impl CatalogExec<'_> {
             }
             positions.extend(defaults.iter().map(|(i, _)| *i));
         }
-        let insert = |sql: &str, positions: Vec<usize>, tables: Vec<TableInput>| {
-            let planning = self.planning(stack_for(sql, &tables));
-            self.engine.insert_as(
-                written_table(&input),
-                positions,
-                sql,
-                tables,
-                self.statement_time(),
-                planning,
-            )
-        };
-        let inserted = match typed {
-            None => insert(&sql, positions, tables)?,
-            Some(typed) => insert(&sql, positions.clone(), tables.clone()).map_err(|error| {
-                // Snowflake's error depends on the type that the value has
-                // before it becomes the column's.
-                match insert(&typed, positions, tables) {
-                    Err(own) if !own.code.starts_with("SNOWMOCK") => own,
-                    _ => error,
-                }
-            })?,
-        };
+        let inserted = self.engine_insert(&input, positions, (&sql, typed.as_deref()), tables)?;
         let [d, s, t] = &input.name;
         let parts = self.catalog_partitions(inserted.partitions);
         let written = if overwrite {
@@ -623,6 +611,43 @@ impl CatalogExec<'_> {
             // INSERT ... VALUES reads no table.
             scan: (inserted.scan.partitions_total > 0).then_some(inserted.scan),
         }))
+    }
+
+    /// Has the engine write the rows of `sql` for `input`. `typed` is a
+    /// `VALUES` list with its own types, where `sql` has it as text.
+    fn engine_insert(
+        &self,
+        input: &TableInput,
+        positions: Vec<usize>,
+        (sql, typed): (&str, Option<&str>),
+        tables: Vec<TableInput>,
+    ) -> SfResult<Inserted> {
+        let insert = |sql: &str, positions: Vec<usize>, tables: Vec<TableInput>| {
+            let planning = self.planning(stack_for(sql, &tables));
+            self.engine.insert_as(
+                written_table(input),
+                positions,
+                sql,
+                tables,
+                self.statement_time(),
+                planning,
+            )
+        };
+        match typed {
+            None => insert(sql, positions, tables),
+            Some(typed) => insert(sql, positions.clone(), tables.clone()).map_err(|error| {
+                if !is_conversion(&error) {
+                    return error;
+                }
+                // Snowflake's error depends on the type that the value has
+                // before it becomes the column's. Only errors of writing a
+                // column count: the engine also fails on lists of mixed types.
+                match insert(typed, positions, tables) {
+                    Err(own) if own.code == "002023" || is_conversion(&own) => own,
+                    _ => error,
+                }
+            }),
+        }
     }
 
     /// What the engine wrote, as the catalog records it.
@@ -664,7 +689,7 @@ impl CatalogExec<'_> {
         let (d, s, t) = self.resolve_table(table, "TRUNCATE TABLE")?;
         if self.store.table(&d, &s, &t)?.is_none() {
             // IF EXISTS is about the table, not about its schema.
-            if self.store.schema(&d, &s)?.is_none() {
+            if s != "INFORMATION_SCHEMA" && self.store.schema(&d, &s)?.is_none() {
                 return Err(does_not_exist("Schema", &format!("{d}.{s}")));
             }
             return if if_exists {

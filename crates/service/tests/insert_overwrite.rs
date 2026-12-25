@@ -267,3 +267,31 @@ fn an_overwrite_from_the_table_itself_keeps_what_others_write_meanwhile() {
         ["61|61"]
     );
 }
+
+#[test]
+fn a_values_list_of_mixed_types_reports_the_value_that_does_not_fit() {
+    let s = session();
+    s.run("create table w (v variant, x varchar(2), n int not null)");
+    for (values, code) in [
+        ("(1, 'toolong', 1), ('b', 'b', 2)", "100078"),
+        ("(1, 'a', null), ('b', 'b', 2)", "100072"),
+        ("(1, 'a', 'x'), ('b', 'b', 2)", "100038"),
+    ] {
+        assert_eq!(
+            s.code(&format!("insert into w values {values}")),
+            code,
+            "{values}"
+        );
+    }
+    s.run("insert into w values (1, 'a', 5), ('b', 'b', 2)");
+    assert_eq!(s.rows("select count(*) from w"), ["2"]);
+}
+
+#[test]
+fn truncate_looks_for_the_schema_and_then_for_the_table() {
+    let s = session();
+    s.run("truncate table if exists information_schema.nope");
+    s.run("truncate table if exists nope");
+    assert_eq!(s.code("truncate table nope"), "002003");
+    assert_eq!(s.code("truncate table if exists nowhere.nope"), "002003");
+}

@@ -35,6 +35,7 @@ What a statement gets: the block starts at the sequence's next value, so one sta
 
 ## Differences
 
+- **A failed `INSERT … VALUES` can take values twice**, because the list runs again to find Snowflake's error ([micro-partitions](micro-partitions.md)). Only a gap remains.
 - **Values are contiguous, and none is reserved.** Snowflake skips values (see the example above) and reserves `|increment| - 1` numbers after each. A test that passes here because its ids are 1, 2, 3 can fail there.
 - **`ORDER` and `NOORDER` are stored and shown, and change nothing:** values always grow with each statement.
 - **The increment after `ALTER`** applies from the next value on. That matches the documentation's example (4, then 0); whether Snowflake always behaves that way is not recorded.
