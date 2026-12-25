@@ -356,6 +356,10 @@ impl CatalogExec<'_> {
         if self.is_information_schema(&database, &schema)? {
             return Err(no_privileges("schema", &schema));
         }
+        // A sequence of a default, or a table that a foreign key refers to, must
+        // not get another name before this table is stored, and an ALTER that has
+        // read the table must not write it back over its replacement.
+        let _alone = sequence::hold();
         let kept = mode == CreateMode::IfNotExists
             && self.store.table(&database, &schema, &name)?.is_some();
         if !kept {
@@ -375,10 +379,6 @@ impl CatalogExec<'_> {
             constraints: Vec::new(),
             changed: Some(self.changed()),
         };
-        // A table that a foreign key refers to must not get another name before
-        // this one is stored, and an ALTER that has read the table must not write
-        // it back over its replacement.
-        let _alone = sequence::hold();
         if !kept {
             // A foreign key can refer to a key of its own table that is
             // written after it (recorded 2026-12-25).
@@ -965,6 +965,8 @@ impl CatalogExec<'_> {
     }
 
     fn drop(&mut self, kind: DropKind, name: &ObjName, if_exists: bool) -> SfResult<Output> {
+        // Not while another statement goes by what it has read of the object.
+        let _alone = sequence::hold();
         let (existed, label) = match kind {
             DropKind::Database => (self.store.drop_database(name.last())?, "Database"),
             DropKind::Schema => {

@@ -67,7 +67,7 @@ Both statements report the `statementTypeId` recorded for `GRANT ROLE` and `REVO
 - `CREATE OR REPLACE TABLE … COPY GRANTS` is not supported (`SNOWMOCK-0001`), so a replaced table never loses its grants silently. `CREATE OR REPLACE VIEW … COPY GRANTS` is still accepted, and the view's grants are dropped (#431).
 - `GRANT OWNERSHIP ON FUTURE …`, and of a system role, is refused (`SNOWMOCK-0001`).
 - Another session that uses a role goes on with the old name when the role is renamed, and what it creates then belongs to a role that doesn't exist.
-- Two sessions that change the same grants or object at the same moment can both succeed where Snowflake would let one fail: the checks and the change are two steps. So are the change of a role and that of the owner of its objects. A grant to or of a role made while another session drops the role is stored, and a later role of that name has it.
+- Two sessions that grant or revoke privileges or roles on the same object at the same moment can both succeed where Snowflake would let one fail: the checks and the change are two steps. (`GRANT OWNERSHIP`, and the rename, replacement or drop of a role with the change of owner of its objects, are one.) A grant to or of a role made while another session drops the role is stored, and a later role of that name has it.
 - No conformance cases exist yet, so these commands are L2.
 
 ## Recorded on Snowflake

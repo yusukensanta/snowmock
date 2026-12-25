@@ -1823,13 +1823,49 @@ mod tests {
                         panic!("{rename}: {}", e.error);
                     }
                 });
-                // Fails when the role has its new name already.
                 let grant = format!("grant ownership on view v to role {old}");
-                let _ = f.svc.execute(&f.token, &grant);
+                if let Err(e) = f.svc.execute(&f.token, &grant) {
+                    // The role has its new name already.
+                    assert_eq!(e.error.code, "002003", "{}", e.error);
+                }
             });
             let owner = f.rows("show grants on view v", &["grantee_name"]);
             assert!(owner == ["SYSADMIN"] || owner == [new], "{i}: {owner:?}");
         }
+        let owner = f.rows("show grants on view v", &["grantee_name"]);
+        assert_ne!(owner, ["SYSADMIN"], "no transfer succeeded");
+    }
+
+    /// A default is looked up, and the table stored, in one go.
+    #[test]
+    fn a_sequence_renamed_in_another_session_stays_a_default() {
+        let f = Fixture::new();
+        let other = f.other_session();
+        f.run("create sequence s0");
+        let mut created = 0;
+        for i in 0..200 {
+            let (old, new) = if i % 2 == 0 {
+                ("s0", "s1")
+            } else {
+                ("s1", "s0")
+            };
+            f.run("drop table if exists d");
+            let made = std::thread::scope(|threads| {
+                threads.spawn(|| {
+                    let rename = format!("alter sequence db.public.{old} rename to {new}");
+                    if let Err(e) = f.svc.execute(&other, &rename) {
+                        panic!("{rename}: {}", e.error);
+                    }
+                });
+                let table = format!("create table d (id number default {old}.nextval, n number)");
+                f.svc.execute(&f.token, &table).is_ok()
+            });
+            if made {
+                created += 1;
+                f.run("insert into d (n) values (1)");
+            }
+        }
+        assert_ne!(created, 0, "no table was created");
     }
 
     #[test]
