@@ -1,4 +1,4 @@
-# Micro-partitions, INSERT and SELECT (fidelity L2)
+# Micro-partitions, INSERT, SELECT, UPDATE, DELETE and TRUNCATE (fidelity L2)
 
 ## How Snowflake does it
 
@@ -10,7 +10,7 @@
   - Some queries (`COUNT(*)`, `MIN`, `MAX`) are answered from metadata alone.
 - **Execution.** A virtual warehouse reads only the partitions that survived pruning and executes the plan.
 
-References: [Micro-partitions & data clustering](https://docs.snowflake.com/en/user-guide/tables-clustering-micropartitions), [INSERT](https://docs.snowflake.com/en/sql-reference/sql/insert), [SELECT](https://docs.snowflake.com/en/sql-reference/sql/select).
+References: [Micro-partitions & data clustering](https://docs.snowflake.com/en/user-guide/tables-clustering-micropartitions), [INSERT](https://docs.snowflake.com/en/sql-reference/sql/insert), [SELECT](https://docs.snowflake.com/en/sql-reference/sql/select), [UPDATE](https://docs.snowflake.com/en/sql-reference/sql/update), [DELETE](https://docs.snowflake.com/en/sql-reference/sql/delete), [TRUNCATE TABLE](https://docs.snowflake.com/en/sql-reference/sql/truncate-table).
 
 ## How snowmock does it
 
@@ -21,6 +21,7 @@ The work follows Snowflake's three layers. Each layer's crate does only its own 
    - It returns each partition's statistics: min, max and NULL count per column, computed with Arrow's comparators and rendered as text.
    - **Column ids.** Each file column carries the catalog's column id as its Parquet field id, and the statistics record it too ([ADR 0009](../adr/0009-column-ids-in-partitions.md)). A partition keeps the columns it was written with; `ADD COLUMN` and `DROP COLUMN` only change the catalog.
 2. **`snowmock-catalog` (cloud services).** `add_partitions` appends partitions to a table, and `partitions` returns the current version in insertion order.
+   - `replace_partitions` swaps the whole list for another: the version that `DELETE`, `UPDATE` and `TRUNCATE` write. It can be told which list the new one was computed from, and then does nothing when the table's list is another by now.
    - In SQLite, partitions reference their table with `ON DELETE CASCADE ON UPDATE CASCADE`, so they disappear with a dropped or replaced table and follow a renamed one. The memory store does the same.
 3. **`snowmock-sql`.**
    - **Identifier rules.** Snowflake upper-cases unquoted identifiers and DataFusion lower-cases them. Instead of translating at run time, `SqlQuery` normalises once: every identifier becomes canonical and quoted, function names are lower-cased (DataFusion's convention), and every projected expression gets an alias with the name Snowflake would give the column.
@@ -34,6 +35,7 @@ The work follows Snowflake's three layers. Each layer's crate does only its own 
 4. **`snowmock-service`** (`data_exec.rs`) resolves every table name through the session context, as DDL does, and loads the table's columns and current partitions from the catalog.
    - It renders the SQL with fully qualified names and calls the engine.
    - For `INSERT` it maps the target columns, adds `DEFAULT` expressions for omitted columns, and appends the engine's new partitions to the table.
+   - For `DELETE` and `UPDATE` see [below](#update-delete-and-truncate).
 5. **`snowmock-exec` (compute)** registers each table with DataFusion under its three-part name and runs the SQL with identifier normalisation off.
    - Each table is a `SnowTable` provider. When a query scans it, the provider first prunes partitions with their statistics, then reads only the rest. See [pruning](pruning.md).
    - **Older partitions.** The provider matches the table's columns to a file's by column id (by name in files written before ids existed). A column the file doesn't have was added later, and its rows read the column's DEFAULT, or NULL. A column that was dropped and added again therefore reads NULL in old rows, as recorded on Snowflake (#153).
@@ -42,17 +44,49 @@ The work follows Snowflake's three layers. Each layer's crate does only its own 
    - **Result types.** A result column that is a plain table column keeps its declared type (`VARCHAR(20)`, `NUMBER(10,2)`). Computed columns get the type of their Arrow result.
    - **Runtime.** The engine owns a small Tokio runtime and its API is synchronous. The server runs statements on a blocking thread.
 
+## UPDATE, DELETE and TRUNCATE
+
+Partitions are never edited, so these statements are copy-on-write: each writes the table's next version, and the catalog swaps the table's list of partitions for the new one. The old files stay in the store.
+
+1. **`snowmock-sql`** (`dml.rs`) turns the statement into a query over the table's current version. It gives the table's columns, then a flag that is true for the rows the `WHERE` matches, then, for an `UPDATE`, one column per assignment with the row's new value.
+   - `delete from t where a > 1` becomes `SELECT *, ("A" > 1) IS TRUE AS "__SNOWMOCK_MATCHED" FROM "T"`. `IS TRUE` makes a condition that is NULL keep the row, and a statement without `WHERE` matches every row.
+   - `update t set a = a + 1 where b = 2` becomes `SELECT *, CASE WHEN "__SNOWMOCK_MATCHED" THEN "A" + 1 END AS "__SNOWMOCK_SET_0" FROM (SELECT *, ("B" = 2) IS TRUE AS "__SNOWMOCK_MATCHED" FROM "T") AS "T"`. The `CASE` computes a new value only for the rows that match, so `set a = 1 / b where b <> 0` never divides by zero. Every expression reads the row as it was before the statement.
+   - The query is built from the statement's parsed expressions and goes through `SqlQuery` like any `SELECT`, so names, casts, subqueries, session variables and binds behave the same. In the `UPDATE` query the assignments come before the subquery with the condition, as `SET` comes before `WHERE` in the statement: `?` placeholders keep their numbers.
+   - The subquery has the table's alias, or its name, so `t.a` and `x.a` (with `update t x`) work in `SET` and `WHERE`.
+   - `DELETE … USING`, `UPDATE … FROM`, `SET (a, b) = …`, Time Travel clauses, joins and several tables in `TRUNCATE` are rejected with `SNOWMOCK-0001`. `MERGE` isn't compiled at all.
+2. **`snowmock-service`** (`data_exec.rs`, `run_change`) loads the table and its partitions, maps the assigned columns (`000904` for one the table doesn't have), and gives the query to the engine.
+   - When the engine has written the new partitions, the catalog replaces the list, but only if it is still the one the statement read. If another statement changed the table meanwhile, this one starts again (up to 16 times).
+   - A statement that matches no row writes nothing and keeps the version.
+   - `TRUNCATE` replaces the list with an empty one, without the engine.
+3. **`snowmock-exec`** (`Engine::rewrite_as`) runs the query and builds the next version in memory.
+   - `DELETE` drops the matched rows. `UPDATE` casts each new value to its column's type with INSERT's casts and errors, and puts it in the matched rows. Then INSERT's NOT NULL check runs over all rows.
+   - The rows are written through `PartitionStore::write`, so the next version is split into partitions again. Columns added later are written out with their DEFAULT, and dropped ones are left out.
+4. **Results.** `DELETE` returns one row with `number of rows deleted`. `UPDATE` returns `number of rows updated` and `number of multi-joined rows updated`; the second is always 0, because there is no `UPDATE … FROM`. `TRUNCATE` returns the status `Statement executed successfully.` The server reports the statement type ids recorded for `UPDATE`, `DELETE` and `TRUNCATE TABLE` ([catalog](catalog.md)); with them the Python connector's `rowcount` is the number of changed rows.
+
 ## Differences
 
 - Pruning uses min, max and NULL count only, and its numbers are in the server log rather than a query profile (see [pruning](pruning.md)). Metadata-only `COUNT(*)`/MIN/MAX and `GET_QUERY_OPERATOR_STATS` come next.
 - Partition files of dropped or replaced tables stay in the store; there's no garbage collection or Time Travel retention yet.
-- No transactions: each INSERT is its own version, written immediately.
+- No transactions: each INSERT, UPDATE, DELETE and TRUNCATE is its own version, written immediately.
+- `UPDATE` and `DELETE` write every row that stays into new partitions, also the rows they don't change. Snowflake replaces only the partitions that hold changed rows. The whole table is held in memory while it is written.
+- Nothing about `UPDATE`, `DELETE` and `TRUNCATE` is recorded from Snowflake yet. Best knowledge, to be compared with a real account:
+  - the result columns, their types and `TRUNCATE`'s status text;
+  - the errors: a value that doesn't fit its column fails as in INSERT (`100038`, `100037`, `100040`, `100074`, `100072`), an unknown table with `002003` and an unknown column with `000904`, and their messages and positions are INSERT's and SELECT's;
+  - a number with more digits after the point than its column is rounded, and a number is written into a `VARCHAR` column as text, as INSERT does;
+  - `TRUNCATE TABLE IF EXISTS` of a missing table succeeds with the same status text;
+  - `UPDATE` that sets one column twice is rejected with `SNOWMOCK-0001`; Snowflake's error isn't known.
+- The `WHERE` of an `UPDATE` or `DELETE` is computed as a column, not as a filter, so the order of its conditions doesn't protect a conversion as it does in a `SELECT`: `DELETE FROM y WHERE k = 'd' AND s::DATE >= '2024-01-01'` can fail for a row whose `k` isn't `'d'` and whose `s` isn't a date. The statement then changes nothing.
+- `COMMIT` and `ROLLBACK` succeed and do nothing, so a `ROLLBACK` doesn't bring back what an `UPDATE` or `DELETE` changed.
+- `SET a = DEFAULT` isn't supported. A table with a column named `__SNOWMOCK_MATCHED` or `__SNOWMOCK_SET_<n>`, the names the rewrite uses, can't be updated: the statement fails and changes nothing.
+- A column in `SET` or `WHERE` can be qualified with the table's alias or name, not with its schema or database (`update s.t set s.t.a = 1` fails).
+- A `WHERE` that isn't a boolean (`where 1`) fails in the engine with `SNOWMOCK-0001`, as it does in a SELECT.
+- A concurrent statement makes an `UPDATE` or `DELETE` start again, so one with a function like `RANDOM()` can be evaluated more than once; Snowflake locks the table instead.
 - Unsupported so far, reported as `SNOWMOCK-0001`:
   - `VARIANT`/`OBJECT`/`ARRAY`/`TIMESTAMP_TZ` columns with data;
   - `INSERT OVERWRITE` and multi-table INSERT;
   - views;
   - `* RENAME …` over anything but one plain table, which the engine doesn't implement (#145);
-  - `UPDATE`/`DELETE`/`MERGE`;
+  - `MERGE`, `UPDATE … FROM`, `DELETE … USING` and `UPDATE … SET (a, b) = …`;
   - Time Travel (`AT`, `BEFORE`), `CHANGES`, `SAMPLE`/`TABLESAMPLE` and `CONNECT BY`. Snowflake reads an old version, the changes or a part of the rows; for a table without history it fails with `000707` or `000709`, and without change tracking with `091930` (recorded 2026-12-24, #354). snowmock refuses all of them, whatever the table.
 - `FOR UPDATE` fails with `000002` as on Snowflake (recorded, #354).
 - The engine's planner reads only the fields of the parsed statement that it knows, so a clause in any other field would be dropped without an error. `ignored.rs` in `snowmock-sql` refuses each such clause, in a query at any depth, the source of an `INSERT` and the query of a `SET`. Its patterns name every field of the parser's `Query`, `Select`, `Join` and of the three table factors that the engine plans (a table, a subquery, a function), so a parser update that adds a field to one of them doesn't compile until someone decides about it. Other types aren't covered: the types of an alias's columns (`t AS x (a INT)`) are still dropped.
@@ -71,4 +105,7 @@ INSERT INTO orders (id, price, note) VALUES (1, 12.50, 'first'), (2, NULL, NULL)
 SELECT id, price, status FROM orders WHERE price IS NOT NULL;   -- 1, 12.50, new
 SELECT COUNT(*), SUM(price) FROM orders;
 SHOW TABLES;                                                     -- rows / bytes now reflect the data
+UPDATE orders SET price = price * 2, note = UPPER(note) WHERE id = 1;  -- 1 row updated
+DELETE FROM orders WHERE price IS NULL;                          -- 1 row deleted
+TRUNCATE TABLE orders;
 ```

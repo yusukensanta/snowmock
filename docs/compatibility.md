@@ -22,7 +22,8 @@ How far each Snowflake command and function is supported is tracked in `registry
 | `JOIN … USING`, `NATURAL JOIN` | Merged keys, their types and order, wildcards and most errors match recordings | [joins](internals/joins.md) |
 | Pruning | min/max/NULL-count only | [pruning](internals/pruning.md) |
 | Session parameters | Set at login or by `ALTER SESSION`; only `TIMEZONE`, `WEEK_START` and `WEEK_OF_YEAR_POLICY` have an effect | [parameters](internals/parameters.md) |
-| `UPDATE`, `DELETE`, `MERGE`, views, transactions, Time Travel | Not yet; Time Travel clauses and `SAMPLE` are rejected, not ignored | [micro-partitions](internals/micro-partitions.md) |
+| `UPDATE`, `DELETE`, `TRUNCATE TABLE` | One table, with `WHERE` and subqueries; each statement writes the whole table again; results and errors are not recorded yet | [micro-partitions](internals/micro-partitions.md) |
+| `MERGE`, `UPDATE … FROM`, `DELETE … USING`, views, transactions, Time Travel | Not yet; Time Travel clauses and `SAMPLE` are rejected, not ignored | [micro-partitions](internals/micro-partitions.md) |
 
 ## Limitations
 
@@ -53,7 +54,7 @@ How far each Snowflake command and function is supported is tracked in `registry
   - Refused because the documentation doesn't settle the result: a backslash in an unenclosed field under the default `ESCAPE_UNENCLOSED_FIELD`, an enclosed field that is one of the `NULL_IF` strings, and a backslash escape that Snowflake doesn't list in a string constant of these statements (`PATTERN = '.*\.csv'`).
   - A value that doesn't convert fails with the `INSERT`'s error, which doesn't name the file and line. The load history never expires (64 days on Snowflake). Renaming a stage, or a table with a table stage, leaves its files behind.
 - Not supported yet (`SNOWMOCK-0001`):
-  - `UPDATE`, `DELETE` and `MERGE`;
+  - `MERGE`, `UPDATE … FROM`, `DELETE … USING`, `UPDATE … SET (a, b) = …`, and an `UPDATE` that sets one column twice;
   - `INSERT OVERWRITE` and multi-table `INSERT`;
   - views;
   - `CREATE TABLE … AS SELECT` / `LIKE`, and `CLONE`;
@@ -62,6 +63,7 @@ How far each Snowflake command and function is supported is tracked in `registry
   - clauses after a table that the engine doesn't apply: Time Travel (`AT`, `BEFORE`), `CHANGES`, `SAMPLE` and `TABLESAMPLE`; and `CONNECT BY`. Until v0.14.13 they were ignored and the query read the whole current table (#354).
 - `FOR UPDATE` fails with `000002` (`0A000`), as recorded on Snowflake. For the Time Travel clauses Snowflake has errors of its own, recorded for a table without history (`000707`, `000709`) and without change tracking (`091930`); snowmock answers `SNOWMOCK-0001` in every case.
 - Context functions (`CURRENT_USER()`, …) work only in statements that need no table.
+- `UPDATE`, `DELETE` and `TRUNCATE TABLE` change one table ([micro-partitions](internals/micro-partitions.md)). Nothing about them is recorded from Snowflake yet: the result columns (`number of rows deleted`; `number of rows updated` and `number of multi-joined rows updated`, always 0), `TRUNCATE`'s status text, and the errors, which are `INSERT`'s for a value that doesn't fit its column (`100038`, `100072`, `100074`, …) and `SELECT`'s for a name (`002003`, `000904`). A statement writes every row that stays into new partitions, also the rows it doesn't touch, where Snowflake replaces only the partitions with changed rows; a statement that matches no row writes nothing. A column in `SET` or `WHERE` can be qualified with the table's alias or name, but not with its schema or database. There are no transactions: each statement is its own version, and one that fails changes nothing.
 - A correlated subquery groups by the value its filter converts, except in a scalar subquery with a `GROUP BY` over the converted column and in a `LATERAL (SELECT DISTINCT …)` whose filter is not an `=`, which can repeat an outer row. Text that can't be converted fails unless the subquery's own conditions exclude it: a match with the outer row isn't enough, as on Snowflake ([casts](internals/casts.md), #299).
 - A conversion or division in a condition of a `WHERE` reads only the rows that the conditions before it keep, as on Snowflake, also through CTEs, derived tables, joins and each side of an `OR`. An `AND` or `OR` inside another expression doesn't do so yet. Above a join, a condition with a function that can fail (`TO_TIMESTAMP`, `FACTORIAL`), or a large one (such as `COALESCE` or `NVL` of conversions nested 3 deep, a sum of four `COALESCE`s or five conversions, a `CASE` with a conversion in each of 7 results, `IFF` nested 6 deep, `SQRT` nested 4 deep; not a long `IN` list, `DECODE` or `OR` of values), no longer drops rows before the join, so a conversion in the `ON` can fail on a row it excludes. Some statements that Snowflake fails run, such as a condition on a converted date over `DISTINCT` or `GROUP BY` ([casts](internals/casts.md), #318).
 - A scalar subquery correlated by a comparison other than `=` (`(SELECT COUNT(*) FROM u WHERE u.id > t.id)`) isn't supported and fails with `SNOWMOCK-0001`. Above an aggregate without `GROUP BY`, versions up to v0.14.3 ignored the condition when the aggregate's input is known to be empty or its value isn't used elsewhere, and returned the row whether the condition holds or not (#330).

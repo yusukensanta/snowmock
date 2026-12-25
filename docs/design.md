@@ -142,7 +142,8 @@ Done when 60% of the core conformance cases pass.
 
 ### M4 Versions and transactions (#23) 🟡
 
-- ⬜ `UPDATE`, `DELETE`, `MERGE` and `TRUNCATE`
+- ✅ `UPDATE`, `DELETE` and `TRUNCATE TABLE` over one table: a statement writes the whole table as a new version
+- ⬜ `MERGE`, `UPDATE … FROM`, `DELETE … USING`; replacing only the partitions that hold changed rows
 - ⬜ Time Travel, retention, `UNDROP TABLE`, `CLONE`
 - ⬜ Reading streams
 - ⬜ Transactions with snapshot isolation
@@ -186,7 +187,7 @@ Done when the criteria below are met.
 Milestones describe areas, not a strict order. Decided on 2026-12-24:
 
 1. **Wrong answers:** functions marked `differs` in the registry (#384), format strings (#355), and every other open issue about a silently wrong result (#287, #301, #317, #336, #345, #346, #351, #362).
-2. **Basic SQL:** `UPDATE`, `DELETE`, `MERGE`, `TRUNCATE`; views and `CREATE TABLE … AS`; common functions, starting with `DATEADD` and `DATEDIFF`.
+2. **Basic SQL:** `MERGE` (`UPDATE`, `DELETE` and `TRUNCATE` are done); views and `CREATE TABLE … AS`; common functions, starting with `DATEADD` and `DATEDIFF`.
 3. **The rest of M2,** then `VARIANT` and `FLATTEN`, then transactions and Time Travel.
 4. **M5 to M8.**
 

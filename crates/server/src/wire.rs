@@ -145,6 +145,9 @@ fn statement_type_id(kind: StatementKind) -> u32 {
     match kind {
         StatementKind::Select => statement_type::SELECT,
         StatementKind::Insert => statement_type::INSERT,
+        StatementKind::Update => statement_type::UPDATE,
+        StatementKind::Delete => statement_type::DELETE,
+        StatementKind::Truncate => statement_type::TRUNCATE_TABLE,
         StatementKind::CreateDatabase | StatementKind::CreateOther => statement_type::CREATE,
         StatementKind::CreateTable => statement_type::CREATE_TABLE,
         StatementKind::CreateRole => statement_type::CREATE_ROLE,

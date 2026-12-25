@@ -389,6 +389,27 @@ impl MetadataStore for MemoryStore {
         Ok(())
     }
 
+    fn replace_partitions(
+        &self,
+        table: (&str, &str, &str),
+        expected: Option<&[String]>,
+        parts: Vec<PartitionMeta>,
+    ) -> SfResult<bool> {
+        let (db, sc, name) = table;
+        let mut dbs = self.lock()?;
+        let schema = dbs
+            .get_mut(db)
+            .and_then(|d| d.schemas.get_mut(sc))
+            .filter(|s| s.tables.contains_key(name))
+            .ok_or_else(|| does_not_exist("Table", &format!("{db}.{sc}.{name}")))?;
+        let current = schema.partitions.entry(name.to_string()).or_default();
+        if expected.is_some_and(|paths| !current.iter().map(|p| &p.path).eq(paths)) {
+            return Ok(false);
+        }
+        *current = parts;
+        Ok(true)
+    }
+
     fn partitions(&self, table: (&str, &str, &str)) -> SfResult<Vec<PartitionMeta>> {
         let (db, sc, name) = table;
         Ok(self

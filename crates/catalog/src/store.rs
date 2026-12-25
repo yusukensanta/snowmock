@@ -75,6 +75,18 @@ pub trait MetadataStore: Send + Sync + std::fmt::Debug {
     /// if the table does not exist. Dropping, replacing or renaming the table
     /// drops or carries its partitions with it.
     fn add_partitions(&self, table: (&str, &str, &str), parts: Vec<PartitionMeta>) -> SfResult<()>;
+    /// Replaces a table's partitions with `parts`: the new table version that
+    /// `DELETE`, `UPDATE` and `TRUNCATE` write. The files of the old version
+    /// are left alone. With `expected`, only when the current version is
+    /// exactly these paths in this order; `false` when it is not (another
+    /// statement changed the table meanwhile), and nothing changes. Errors
+    /// with 002003 when the table does not exist.
+    fn replace_partitions(
+        &self,
+        table: (&str, &str, &str),
+        expected: Option<&[String]>,
+        parts: Vec<PartitionMeta>,
+    ) -> SfResult<bool>;
     /// A table's partitions in the order they were added (empty for a table
     /// without data or one that does not exist).
     fn partitions(&self, table: (&str, &str, &str)) -> SfResult<Vec<PartitionMeta>>;

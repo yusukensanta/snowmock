@@ -77,9 +77,9 @@ pub mod statement_type {
     pub const SELECT: u32 = 0x1000;
     /// INSERT. Recorded.
     pub const INSERT: u32 = 0x3100;
-    /// UPDATE. Recorded; snowmock does not support the statement yet.
+    /// UPDATE. Recorded.
     pub const UPDATE: u32 = 0x3200;
-    /// DELETE. Recorded; snowmock does not support the statement yet.
+    /// DELETE. Recorded.
     pub const DELETE: u32 = 0x3300;
     /// MERGE. Recorded; snowmock does not support the statement yet.
     pub const MERGE: u32 = 0x3400;
@@ -116,8 +116,7 @@ pub mod statement_type {
     pub const ALTER_TABLE_ADD_COLUMN: u32 = 0x6202;
     /// `ALTER TABLE ... DROP COLUMN`. Recorded.
     pub const ALTER_TABLE_DROP_COLUMN: u32 = 0x6203;
-    /// `TRUNCATE TABLE`. Recorded; snowmock does not support the statement
-    /// yet.
+    /// `TRUNCATE TABLE`. Recorded.
     pub const TRUNCATE_TABLE: u32 = 0x6210;
     /// `ALTER TABLE ... RENAME COLUMN`. Recorded; snowmock does not support
     /// the statement yet.
