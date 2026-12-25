@@ -16,6 +16,7 @@
 use crate::ctes::Ctes;
 use crate::limits::{self, Budget};
 use crate::placeholder::{Placeholder, Positions};
+use crate::print::sql_text;
 use crate::source::{Source, computed_name};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::ControlFlow;
@@ -1718,7 +1719,7 @@ impl SqlQuery {
         let budget = Budget::full();
         let mut query = self.rendered(resolve, columns, &budget);
         let _ = crate::unnamed::hide_inner_names(&mut query, columns, &budget);
-        query.to_string()
+        sql_text(query)
     }
 
     /// [`render_with_columns`](Self::render_with_columns), with the keys of
@@ -1771,7 +1772,7 @@ impl SqlQuery {
         budget.check()?;
         crate::unnamed::hide_inner_names(&mut query, columns, budget)?;
         crate::ambiguous::check(&query, columns)?;
-        Ok(query.to_string())
+        Ok(sql_text(query))
     }
 
     /// When the columns are too many for `budget`, some wildcards stay as they are.
@@ -1893,7 +1894,7 @@ impl SqlQuery {
             .map(|row| {
                 let cells: Vec<String> = row
                     .iter()
-                    .map(|e| format!("CAST({e} AS VARCHAR)"))
+                    .map(|e| format!("CAST({} AS VARCHAR)", sql_text(e.clone())))
                     .collect();
                 format!("({})", cells.join(", "))
             })
@@ -1929,7 +1930,7 @@ pub fn engine_expr(text: &str) -> snowmock_core::SfResult<String> {
             values_seen: 0,
         },
     );
-    Ok(expr.to_string())
+    Ok(sql_text(expr))
 }
 
 #[cfg(test)]

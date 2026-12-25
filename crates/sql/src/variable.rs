@@ -262,13 +262,14 @@ fn wraps(tokens: &[&Token]) -> bool {
     false
 }
 
-/// A token as SQL text. The tokenizer unescapes string literals, so they are
-/// quoted again; every other token prints as it was written.
+/// A token as SQL text. The tokenizer unescapes string literals and quoted names, so they
+/// are quoted again; every other token prints as it was written.
 fn token_text(token: &Token) -> String {
     match token {
         Token::SingleQuotedString(s) => {
             format!("'{}'", s.replace('\\', "\\\\").replace('\'', "''"))
         }
+        Token::Word(w) if w.quote_style == Some('"') => crate::print::quoted_name(&w.value),
         other => other.to_string(),
     }
 }

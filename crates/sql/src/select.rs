@@ -10,6 +10,8 @@ use sqlparser::ast::{
 use sqlparser::tokenizer::Location;
 use std::ops::ControlFlow;
 
+use crate::names::canon;
+use crate::print::sql_text;
 use crate::source::{Source, computed_name};
 use crate::{Compiled, ConstExpr, ConstItem, ContextFunction, not_supported};
 
@@ -95,7 +97,7 @@ pub(crate) fn compile_query(query: &Query, sql: &str) -> SfResult<Compiled> {
         let const_expr = const_expr(expr, &mut positions)?.ok_or_else(|| not_supported(query))?;
         let name = match alias {
             // Aliases follow identifier rules: `as x` -> X, `as "x"` -> x.
-            Some(alias) => Ident::normalize(&alias.to_string()).as_str().to_string(),
+            Some(alias) => canon(alias),
             // Without an alias, Snowflake names the column after the item's
             // text, upper-cased: `select 1` -> 1, `current_role()` -> CURRENT_ROLE().
             None => match texts.as_ref().and_then(|t| t.get(i)) {
@@ -267,7 +269,7 @@ pub(crate) fn getvariable_computed(f: &sqlparser::ast::Function) -> Option<Strin
     let [FunctionArg::Unnamed(FunctionArgExpr::Expr(arg))] = list.args.as_slice() else {
         return None;
     };
-    Some(arg.to_string())
+    Some(sql_text(arg.clone()))
 }
 
 /// `expr` without any enclosing parentheses: `+(5)` types like `+5`.
