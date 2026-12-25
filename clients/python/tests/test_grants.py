@@ -48,7 +48,7 @@ def test_grants_of_a_dbt_model(cur):
     cur.execute(f"grant select on {relation} to py_analyst")
     cur.execute(f"grant insert on {relation} to py_analyst")
     assert grants_as_dbt_reads_them(cur, relation) == {
-        "SELECT": ["PY_REPORTER", "PY_ANALYST"],
+        "SELECT": ["PY_ANALYST", "PY_REPORTER"],
         "INSERT": ["PY_ANALYST"],
     }
 
@@ -72,22 +72,12 @@ def test_show_grants_on_has_snowflakes_columns_and_the_owner(cur):
         "granted_to",
         "grantee_name",
         "grant_option",
-        "granted_by_role_type",
         "granted_by",
+        "granted_by_role_type",
     ]
     for row in rows:
         row.pop("created_on")
     assert rows == [
-        {
-            "privilege": "OWNERSHIP",
-            "granted_on": "TABLE",
-            "name": "PY_GRANTS.PUBLIC.T",
-            "granted_to": "ROLE",
-            "grantee_name": "SYSADMIN",
-            "grant_option": "true",
-            "granted_by_role_type": "ROLE",
-            "granted_by": "SYSADMIN",
-        },
         {
             "privilege": "SELECT",
             "granted_on": "TABLE",
@@ -95,8 +85,18 @@ def test_show_grants_on_has_snowflakes_columns_and_the_owner(cur):
             "granted_to": "ROLE",
             "grantee_name": "PY_REPORTER",
             "grant_option": "true",
-            "granted_by_role_type": "ROLE",
             "granted_by": "SYSADMIN",
+            "granted_by_role_type": "ROLE",
+        },
+        {
+            "privilege": "OWNERSHIP",
+            "granted_on": "TABLE",
+            "name": "PY_GRANTS.PUBLIC.T",
+            "granted_to": "ROLE",
+            "grantee_name": "SYSADMIN",
+            "grant_option": "true",
+            "granted_by": "SYSADMIN",
+            "granted_by_role_type": "ROLE",
         },
     ]
 
@@ -140,13 +140,22 @@ def test_roles_granted_to_roles_and_users(cur):
     cur.execute("grant role py_reporter to role py_parent")
     cur.execute("grant role py_reporter to user tester")
     rows = cur.execute("show grants of role py_reporter").fetchall()
-    assert [d.name for d in cur.description] == ["created_on", "role", "granted_to", "grantee_name", "granted_by"]
+    assert [d.name for d in cur.description] == [
+        "created_on",
+        "role",
+        "granted_to",
+        "grantee_name",
+        "granted_by",
+        "expires_on",
+    ]
     assert [(r["role"], r["granted_to"], r["grantee_name"]) for r in rows] == [
         ("PY_REPORTER", "ROLE", "PY_PARENT"),
         ("PY_REPORTER", "USER", "TESTER"),
     ]
     mine = cur.execute("show grants to user tester").fetchall()
-    assert [(r["role"], r["grantee_name"]) for r in mine] == [("PY_REPORTER", "TESTER")]
+    assert [(r["privilege"], r["granted_on"], r["role"], r["grantee_name"], r["expires_on"]) for r in mine] == [
+        ("USAGE", "ROLE", "PY_REPORTER", "TESTER", None)
+    ]
     assert cur.execute("show grants").fetchall() == mine
 
     inherited = cur.execute("show grants to role py_parent").fetchall()
@@ -157,27 +166,67 @@ def test_roles_granted_to_roles_and_users(cur):
     assert cur.execute("show grants of role py_reporter").fetchall() == []
 
 
-def test_what_does_not_exist_fails_as_in_snowflake(cur):
+def test_errors_are_snowflakes(cur):
     cur.execute("create or replace table py_grants.public.e (id int)")
-    for sql, message in [
-        ("grant select on py_grants.public.e to role py_nobody", "Role 'PY_NOBODY' does not exist or not authorized."),
+    for sql, errno, sqlstate, message in [
+        (
+            "grant select on py_grants.public.e to role py_nobody",
+            2003,
+            "02000",
+            "Role 'PY_NOBODY' does not exist or not authorized.",
+        ),
         (
             "grant select on py_grants.public.missing to role py_analyst",
+            2003,
+            "42S02",
             "Table 'PY_GRANTS.PUBLIC.MISSING' does not exist or not authorized.",
         ),
-        ("grant role py_analyst to user py_nobody", "User 'PY_NOBODY' does not exist or not authorized."),
+        (
+            "grant role py_analyst to user py_nobody",
+            2003,
+            "02000",
+            "User 'PY_NOBODY' does not exist or not authorized.",
+        ),
+        (
+            "grant usage on table py_grants.public.e to role py_analyst",
+            3008,
+            "42601",
+            "Invalid object type 'TABLE' for privilege 'USAGE'.",
+        ),
+        (
+            "grant role py_analyst to role py_analyst",
+            3010,
+            "42601",
+            "Granting role PY_ANALYST to PY_ANALYST would create a cycle.",
+        ),
     ]:
         with pytest.raises(ProgrammingError) as err:
             cur.execute(sql)
-        assert err.value.errno == 2003, sql
-        assert err.value.sqlstate == "02000", sql
+        assert err.value.errno == errno, sql
+        assert err.value.sqlstate == sqlstate, sql
         assert message in err.value.msg, sql
+
+
+def test_the_status_counts_what_changed(cur):
+    cur.execute("create or replace schema py_grants.counted")
+    cur.execute("create table py_grants.counted.a (id int)")
+    cur.execute("create table py_grants.counted.b (id int)")
+    in_schema = "on all tables in schema py_grants.counted"
+    for sql, status in [
+        (f"grant select, insert {in_schema} to role py_analyst", " 2 objects affected."),
+        ("revoke all on table py_grants.counted.a from role py_analyst", " 2 objects affected."),
+        ("revoke all on table py_grants.counted.a from role py_analyst", " 0 objects affected."),
+        (f"revoke all {in_schema} from role py_analyst", " 1 objects affected."),
+        ("grant role py_analyst to role py_parent", ""),
+        ("revoke role py_analyst from role py_parent", ""),
+    ]:
+        row = cur.execute(sql).fetchone()
+        assert row == {"status": f"Statement executed successfully.{status}"}, sql
 
 
 def test_what_snowmock_cannot_do_is_refused(cur):
     for sql in [
         "grant ownership on table py_grants.public.e to role py_analyst",
-        "grant usage on table py_grants.public.e to role py_analyst",
         "grant select on py_grants.public.e to user tester",
         "show grants to role py_analyst include hierarchy",
     ]:

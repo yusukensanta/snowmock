@@ -1350,7 +1350,6 @@ pub(crate) fn transaction(
         | Compiled::Drop { .. }
         | Compiled::DropObject { .. }
         | Compiled::UndropObject { .. }
-        | Compiled::Grant(_)
         | Compiled::Truncate { .. } => {
             txn.commit()?;
             Ok(None)

@@ -5,9 +5,11 @@ use std::collections::BTreeSet;
 
 /// Whether granting `child` to `parent` would make a role contain itself:
 /// they are the same role, or `parent` is already below `child`. `edges` are
-/// the existing grants of a role to a role, as `(child, parent)`.
+/// the existing grants of a role to a role, as `(child, parent)`; those between
+/// the system roles are always counted.
 #[must_use]
 pub fn would_cycle(edges: &[(&str, &str)], child: &str, parent: &str) -> bool {
+    let edges = || edges.iter().chain(SYSTEM_GRANTS);
     let mut below: BTreeSet<&str> = BTreeSet::new();
     let mut todo = vec![child];
     while let Some(role) = todo.pop() {
@@ -15,7 +17,7 @@ pub fn would_cycle(edges: &[(&str, &str)], child: &str, parent: &str) -> bool {
             return true;
         }
         if below.insert(role) {
-            todo.extend(edges.iter().filter(|(_, p)| *p == role).map(|(c, _)| *c));
+            todo.extend(edges().filter(|(_, p)| *p == role).map(|(c, _)| *c));
         }
     }
     false
@@ -32,6 +34,14 @@ pub const SYSTEM_ROLES: &[&str] = &[
     "USERADMIN",
 ];
 
+/// The system roles granted to each other in every account, as
+/// `(child, parent)`. `ORGADMIN` is granted to no role.
+const SYSTEM_GRANTS: &[(&str, &str)] = &[
+    ("SECURITYADMIN", "ACCOUNTADMIN"),
+    ("SYSADMIN", "ACCOUNTADMIN"),
+    ("USERADMIN", "SECURITYADMIN"),
+];
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -45,5 +55,13 @@ mod tests {
         assert!(!would_cycle(&edges, "C", "A"), "again, the long way");
         assert!(!would_cycle(&edges, "D", "A"));
         assert!(!would_cycle(&edges, "C", "D"));
+    }
+
+    #[test]
+    fn the_system_roles_have_a_hierarchy() {
+        assert!(would_cycle(&[], "ACCOUNTADMIN", "USERADMIN"));
+        assert!(would_cycle(&[("R", "SYSADMIN")], "ACCOUNTADMIN", "R"));
+        assert!(!would_cycle(&[("R", "SYSADMIN")], "R", "ACCOUNTADMIN"));
+        assert!(!would_cycle(&[], "SYSADMIN", "SECURITYADMIN"));
     }
 }

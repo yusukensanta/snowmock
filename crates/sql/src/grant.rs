@@ -2,10 +2,11 @@
 //! DDL (`generic.rs`), because sqlparser's grammar for them is not Snowflake's.
 //!
 //! ```text
-//! GRANT ROLE <role> TO { ROLE <role> | USER <user> }
+//! GRANT ROLE <role> TO { ROLE <role> [WITH GRANT OPTION] | USER <user> }
 //! GRANT { <privilege> [, ...] | ALL [PRIVILEGES] } ON <target> TO [ROLE] <role>
 //!       [WITH GRANT OPTION]
-//! REVOKE ROLE <role> FROM { ROLE <role> | USER <user> }
+//! REVOKE [GRANT OPTION FOR] ROLE <role> FROM { ROLE <role> | USER <user> }
+//!       [RESTRICT | CASCADE]
 //! REVOKE [GRANT OPTION FOR] { <privilege> [, ...] | ALL [PRIVILEGES] } ON <target>
 //!       FROM [ROLE] <role> [RESTRICT | CASCADE]
 //! <target> := ACCOUNT | [<type>] <name>
@@ -125,7 +126,8 @@ pub struct Grant {
     pub who: Who,
     /// `WITH GRANT OPTION` of a `GRANT`; `GRANT OPTION FOR` of a `REVOKE`.
     pub grant_option: bool,
-    /// `CASCADE` of a `REVOKE` (`RESTRICT` is the default).
+    /// `CASCADE` of a `REVOKE` (`RESTRICT` is the default). It says nothing
+    /// for a role.
     pub cascade: bool,
 }
 
@@ -192,9 +194,10 @@ fn type_here(c: &mut Cursor<'_>, plural: bool) -> Option<GrantType> {
             (grant_type(ty), used)
         }
     };
-    // `ON stage TO ROLE r`: a table that has the name of a type.
+    // `ON stage TO ROLE r`, `ON model.public.t TO ROLE r`: a table or its
+    // database or schema has the name of a type.
     if !plural
-        && (c.peek_at(used).is_none()
+        && (matches!(c.peek_at(used), None | Some(Token::Period))
             || matches!(c.word_at(used).as_deref(), Some("TO" | "FROM" | "LIMIT")))
     {
         return None;
@@ -309,6 +312,9 @@ fn who(c: &mut Cursor<'_>, revoke: bool, of_role: bool) -> SfResult<Who> {
     if !c.eat(&[word]) {
         return Err(syntax(&format!("expected {word}")));
     }
+    if of_role && !matches!(c.word_at(0).as_deref(), Some("ROLE" | "USER")) {
+        return Err(syntax("expected ROLE or USER"));
+    }
     for unsupported in [
         &["DATABASE", "ROLE"][..],
         &["APPLICATION", "ROLE"],
@@ -400,6 +406,13 @@ pub(crate) fn compile(c: &mut Cursor<'_>, revoke: bool) -> SfResult<Compiled> {
         return Err(SfError::not_supported("GRANT ROLE with an expiration"));
     }
     end(c)?;
+    if !revoke && of_role && grant_option && matches!(who, Who::User(_)) {
+        return Err(SfError::new(
+            "000002",
+            "0A000",
+            "Unsupported feature 'GRANT ROLE TO USER WITH GRANT OPTION'.",
+        ));
+    }
     Ok(Compiled::Grant(Grant {
         revoke,
         what,
@@ -469,10 +482,17 @@ pub(crate) fn show(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
         }
         let limit = if c.eat(&["LIMIT"]) {
             match c.next() {
-                Some(Token::Number(n, _)) => Some(
-                    n.parse()
-                        .map_err(|_| syntax("expected a number after LIMIT"))?,
-                ),
+                Some(Token::Number(n, _)) => match n.parse() {
+                    Ok(0) => {
+                        return Err(SfError::new(
+                            "090037",
+                            "22023",
+                            "page size \"0\" must be greater than 0 in limit clause",
+                        ));
+                    }
+                    Ok(n) => Some(n),
+                    Err(_) => return Err(syntax("expected a number after LIMIT")),
+                },
                 _ => return Err(syntax("expected a number after LIMIT")),
             }
         } else {
@@ -663,6 +683,17 @@ mod tests {
         let g = grant("revoke role analyst from user bob");
         assert!(g.revoke);
         assert_eq!(g.who, Who::User("BOB".into()));
+        // The clauses of privileges are accepted for a role too.
+        let g = grant("grant role a to role b with grant option");
+        assert!(g.grant_option);
+        let g = grant("revoke grant option for role a from role b cascade");
+        assert_eq!(g.what, What::Role("A".into()));
+        assert!(g.grant_option && g.cascade);
+        let err = compile("grant role a to user u with grant option").unwrap_err();
+        assert_eq!(
+            (err.code.as_str(), err.sqlstate.as_str()),
+            ("000002", "0A000")
+        );
         // A role named USER or ROLE.
         assert_eq!(
             grant("grant select on t to user").who,
@@ -672,6 +703,33 @@ mod tests {
             grant("grant select on t to role").who,
             Who::Role("ROLE".into())
         );
+    }
+
+    #[test]
+    fn names_that_start_with_the_word_of_a_type() {
+        for (sql, parts) in [
+            (
+                "grant select on model.public.t to role r",
+                &["MODEL", "PUBLIC", "T"][..],
+            ),
+            ("grant select on tag.t to role r", &["TAG", "T"]),
+            ("grant select on table tag.t to role r", &["TAG", "T"]),
+            ("grant select on schema.t to role r", &["SCHEMA", "T"]),
+            ("grant select on stage to role r", &["STAGE"]),
+        ] {
+            let What::Privileges { on, .. } = grant(sql).what else {
+                panic!("{sql}")
+            };
+            let Target::Object { ty, name: n, .. } = on else {
+                panic!("{sql}: {on:?}")
+            };
+            assert_eq!((ty, n), (GrantType::Table, name(parts)), "{sql}");
+        }
+        let ShowGrantsOf::On(Target::Object { name: n, .. }) = shown("show grants on tag.t").of
+        else {
+            panic!()
+        };
+        assert_eq!(n, name(&["TAG", "T"]));
     }
 
     #[test]
@@ -727,6 +785,15 @@ mod tests {
     }
 
     #[test]
+    fn a_limit_of_zero_is_refused() {
+        let err = compile("show grants on t limit 0").unwrap_err();
+        assert_eq!(
+            (err.code.as_str(), err.sqlstate.as_str()),
+            ("090037", "22023")
+        );
+    }
+
+    #[test]
     fn what_is_not_supported_says_so() {
         for sql in [
             "grant ownership on table t to role r",
@@ -748,6 +815,9 @@ mod tests {
             "grant on t to role r",
             "grant select on t to role r with",
             "grant role r to x",
+            "grant role r to share",
+            "grant role r to share s",
+            "grant role r to database role d.dr",
             "show grants on",
             "show future grants",
         ] {

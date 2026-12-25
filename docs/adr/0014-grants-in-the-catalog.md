@@ -1,4 +1,4 @@
-# 0012: Grants are catalog state that the store keeps in step
+# 0014: Grants are catalog state that the store keeps in step
 
 Date: 2026-12-25
 
@@ -12,7 +12,7 @@ Grants also depend on almost every other object. They must go when a table, sche
 
 1. **Grants are stored in the catalog**, behind `MetadataStore` (`grant`, `revoke`, `grants`), next to the objects they are on. `governance` holds what needs no state: the privileges of each object type and the rules of the role hierarchy. The service connects the two.
 2. **The store keeps grants in step with objects.** `create_*`, `drop_*` and `update_*` of the store change the grants themselves. No caller can create or drop an object and forget its grants.
-3. **Both stores share one implementation.** A store keeps the grants as one ordered list and changes it with the functions of `snowmock-catalog`'s `grant.rs`. `SqliteStore` reads the list, applies the function and writes the list back when it changed, instead of expressing each rule a second time in SQL.
+3. **Both stores share one implementation.** A store keeps the grants as one ordered list and changes it with the functions of `snowmock-catalog`'s `grant.rs`. `SqliteStore` reads the list, applies the function and writes the list back when it changed, in the transaction of the change it belongs to, instead of expressing each rule a second time in SQL. A statement that makes many grants hands them over at once, so the list is written once.
 4. **Ownership is not a grant.** It stays the `owner` of the object, and `SHOW GRANTS` adds the `OWNERSHIP` row when it builds its output.
 5. **Nothing is checked yet.** A grant has no effect on what a statement may do.
 

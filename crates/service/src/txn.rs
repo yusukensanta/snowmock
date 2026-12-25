@@ -370,19 +370,13 @@ impl MetadataStore for Recording<'_> {
         let _writes = Writes::hold()?;
         self.inner.clear_loads(table)
     }
-    fn grant(&self, grant: snowmock_catalog::Grant) -> SfResult<()> {
+    fn grant(&self, grants: Vec<snowmock_catalog::Grant>) -> SfResult<()> {
         let _writes = Writes::hold()?;
-        self.inner.grant(grant)
+        self.inner.grant(grants)
     }
-    fn revoke(
-        &self,
-        privilege: &str,
-        on: &snowmock_catalog::Securable,
-        grantee: &snowmock_catalog::Grantee,
-        option_only: bool,
-    ) -> SfResult<usize> {
+    fn revoke(&self, revokes: &[snowmock_catalog::Revoke]) -> SfResult<Vec<usize>> {
         let _writes = Writes::hold()?;
-        self.inner.revoke(privilege, on, grantee, option_only)
+        self.inner.revoke(revokes)
     }
     fn grants(&self) -> SfResult<Vec<snowmock_catalog::Grant>> {
         self.inner.grants()

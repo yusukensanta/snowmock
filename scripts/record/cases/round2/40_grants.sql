@@ -117,7 +117,8 @@ UNDROP TABLE g6r;
 SHOW GRANTS ON TABLE g6r;
 
 -- case: grants.in_a_transaction
--- Whether GRANT commits the open transaction, as DDL does.
+-- GRANT leaves the open transaction alone: it neither commits it nor is
+-- undone with it.
 CREATE OR REPLACE TABLE g7 (id INT);
 BEGIN;
 INSERT INTO g7 VALUES (1);

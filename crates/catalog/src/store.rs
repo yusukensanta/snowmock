@@ -12,7 +12,7 @@ use snowmock_core::SfResult;
 
 use snowmock_core::Timestamp;
 
-use crate::grant::{Grant, Grantee, Securable};
+use crate::grant::{Grant, Revoke};
 use crate::load::LoadedFile;
 use crate::model::{CreateMode, Created, Database, Schema, Table};
 use crate::object::{CatalogObject, ObjectKey};
@@ -104,25 +104,20 @@ pub trait MetadataStore: Send + Sync + std::fmt::Debug {
     /// not exist.
     fn clear_loads(&self, table: (&str, &str, &str)) -> SfResult<()>;
 
-    /// Stores a grant. The same privilege on the same thing to the same
-    /// grantee by the same role is one grant: granting it again keeps the
-    /// first and adds the grant option when the new one has it. Nothing is
-    /// checked: neither that the object exists nor that the grantee does.
+    /// Stores the grants of one statement, all of them or none. The same
+    /// privilege on the same thing to the same grantee by the same role is one
+    /// grant: granting it again keeps the first and adds the grant option when
+    /// the new one has it. Nothing is checked: neither that the object exists
+    /// nor that the grantee does.
     ///
     /// Grants follow their object: they go with a dropped or replaced object,
     /// database, schema, role or user, move with a renamed one, and an object
     /// created in a schema or database gets the future grants for its type
     /// (those of the schema; those of the database when the schema has none).
-    fn grant(&self, grant: Grant) -> SfResult<()>;
-    /// Takes a privilege on something from a grantee, whoever granted it; with
-    /// `option_only`, only its grant option. Returns how many grants changed.
-    fn revoke(
-        &self,
-        privilege: &str,
-        on: &Securable,
-        grantee: &Grantee,
-        option_only: bool,
-    ) -> SfResult<usize>;
+    fn grant(&self, grants: Vec<Grant>) -> SfResult<()>;
+    /// Takes away what one statement revokes, all of it or nothing. Returns
+    /// how many grants each of `revokes` changed, in their order.
+    fn revoke(&self, revokes: &[Revoke]) -> SfResult<Vec<usize>>;
     /// Every grant, in the order they were made.
     fn grants(&self) -> SfResult<Vec<Grant>>;
 }

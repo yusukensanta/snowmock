@@ -9,13 +9,14 @@ use std::collections::BTreeSet;
 
 use snowmock_catalog::grant::{
     self, DATABASE, ROLE, SCHEMA, SHOW_FUTURE_GRANTS, SHOW_GRANTS_OF_ROLE, SHOW_GRANTS_ON,
-    SHOW_GRANTS_TO_ROLE, TABLE, USAGE, USER,
+    SHOW_GRANTS_TO_ROLE, SHOW_GRANTS_TO_USER, TABLE, USAGE, USER,
 };
 use snowmock_catalog::object_types::{OBJECT_TYPES, ObjectType, Scope};
 use snowmock_catalog::show::ShowResult;
-use snowmock_catalog::{Grant, Grantee, ObjectKey, Securable, model::does_not_exist};
+use snowmock_catalog::{Grant, Grantee, ObjectKey, Revoke, Securable, model::does_not_exist};
 use snowmock_core::{Ident, SfError, SfResult, Timestamp, Value};
-use snowmock_governance::{privileges, roles};
+use snowmock_governance::privileges::{self, Fit};
+use snowmock_governance::roles;
 use snowmock_sql::grant::{self as sql, GrantType, Privileges, ShowGrantsOf, Target, What, Within};
 use snowmock_sql::{Compiled, ObjName};
 use snowmock_storage::stage::StageStore;
@@ -33,14 +34,15 @@ pub(crate) struct Who<'a> {
 }
 
 /// Runs or describes a statement: a grant statement here, any other where
-/// statements about stages and the catalog run. `GRANT` and `REVOKE` change
-/// the catalog, so they commit an open transaction first, like other DDL.
+/// statements about stages and the catalog run. `GRANT` and `REVOKE` leave an
+/// open transaction alone, unlike other statements that change the catalog:
+/// they neither commit it nor are undone with it.
 pub(crate) fn run(
     exec: &mut CatalogExec<'_>,
     compiled: Compiled,
     around: (&str, &StageStore, &Transaction),
-    account: &str,
     mode: Mode,
+    account: &str,
 ) -> SfResult<(Output, Option<Transfer>)> {
     if !matches!(compiled, Compiled::Grant(_) | Compiled::ShowGrants(_)) {
         return stage_exec::run(exec, compiled, around, mode);
@@ -49,7 +51,7 @@ pub(crate) fn run(
         user: around.0,
         account,
     };
-    if mode == Mode::Execute {
+    if mode == Mode::Execute && matches!(compiled, Compiled::ShowGrants(_)) {
         stage_exec::transaction(exec, &compiled, around.2)?;
     }
     let output = match (compiled, mode) {
@@ -141,6 +143,112 @@ fn syntax(detail: &str) -> SfError {
     )
 }
 
+/// Fails unless each named privilege is one of the kind's, and `ALL` has a
+/// list for it.
+fn check_privileges(kind: &str, privileges: &Privileges) -> SfResult<()> {
+    let named: &[String] = match privileges {
+        Privileges::All => &[],
+        Privileges::Named(named) => named,
+    };
+    if named.iter().any(|p| p == "OWNERSHIP") {
+        return Err(SfError::new(
+            "003950",
+            "42601",
+            "Cannot specify OWNERSHIP in privilege list.",
+        ));
+    }
+    if kind == ROLE && named.iter().any(|p| p == USAGE) {
+        return Err(SfError::new(
+            "391811",
+            "0A000",
+            "Unsupported feature GRANT/REVOKE USAGE ON ROLE'.",
+        ));
+    }
+    if !privileges::knows(kind) {
+        return Err(SfError::not_supported(format!("privileges on a {kind}")));
+    }
+    if named.is_empty() && privileges::all(kind, false).is_none() {
+        return Err(SfError::not_supported(format!(
+            "ALL PRIVILEGES on a {kind}"
+        )));
+    }
+    for privilege in named {
+        match privileges::fit(kind, privilege) {
+            Fit::Grantable => {}
+            Fit::OtherKind => {
+                return Err(SfError::new(
+                    "003008",
+                    "42601",
+                    format!(
+                        "SQL compilation error:\nInvalid object type '{}' for privilege \
+                         '{privilege}'.",
+                        kind_in_errors(kind)
+                    ),
+                ));
+            }
+            Fit::NoSuchType => {
+                let ty = privilege.trim_start_matches("CREATE ");
+                return Err(SfError::new(
+                    "398014",
+                    "02000",
+                    format!(
+                        "SQL compilation error: Object type or Class '{ty}' does not exist or \
+                         not authorized."
+                    ),
+                ));
+            }
+            Fit::NoSuchPrivilege => {
+                return Err(syntax(&format!("{privilege} is not a known privilege")));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The type `003008` names: views are tables there, and policies are one type.
+fn kind_in_errors(kind: &str) -> String {
+    match kind {
+        "MASKING POLICY" | "ROW ACCESS POLICY" => "POLICY".to_string(),
+        kind if TABLE_LIKE.contains(&kind) => TABLE.to_string(),
+        kind => type_column(kind),
+    }
+}
+
+/// Whether a privilege can't be granted on (or revoked from) a stage as the
+/// statement has it: an internal stage has no `USAGE`, and `WRITE` is never
+/// held without `READ`. `held` is what the grantee has on the stage.
+fn stage_refuses(
+    privilege: &str,
+    named: &[String],
+    held: &BTreeSet<&str>,
+    (external, revoke): (bool, bool),
+) -> Option<SfError> {
+    let named = |p: &str| named.iter().any(|n| n == p);
+    let order = || {
+        SfError::new(
+            "003040",
+            "42601",
+            format!(
+                "SQL Compilation error:\nInvalid grant/revoke order for an {} staging location. \
+                 If granting WRITE, must grant READ first. If revoking READ, must revoke WRITE \
+                 first.",
+                if external { "external" } else { "internal" }
+            ),
+        )
+    };
+    match privilege {
+        "USAGE" if !external && !revoke => Some(SfError::new(
+            "003038",
+            "42601",
+            "SQL Compilation error:\nCannot grant or revoke USAGE on an internal staging \
+             location; use READ and/or WRITE instead.",
+        )),
+        "WRITE" if !revoke && !named("READ") && !held.contains("READ") => Some(order()),
+        "READ" if revoke && !named("WRITE") && held.contains("WRITE") => Some(order()),
+        _ => None,
+    }
+}
+
 /// A securable, with what the privilege lists need to know of it.
 struct Resolved {
     on: Securable,
@@ -207,42 +315,104 @@ impl CatalogExec<'_> {
 
     /// `GRANT` and `REVOKE`.
     fn grant(&mut self, statement: &sql::Grant, who: Who<'_>) -> SfResult<Output> {
-        let grantee = self.grantee(&statement.who, who)?;
-        let pairs: Vec<(String, Securable)> = match &statement.what {
-            What::Role(role) => {
-                self.require_role(role)?;
-                if !statement.revoke
-                    && let Grantee::Role(parent) = &grantee
-                {
-                    self.check_hierarchy(role, parent)?;
-                }
-                vec![(USAGE.to_string(), Securable::role(role))]
-            }
+        match &statement.what {
+            What::Role(role) => self.grant_role(statement, role, who),
             What::Privileges { privileges, on } => {
-                let mut pairs = Vec::new();
-                for resolved in self.securables(on)? {
-                    for privilege in privileges_of(privileges, &resolved)? {
-                        pairs.push((privilege, resolved.on.clone()));
-                    }
-                }
-                pairs
-            }
-        };
-        if statement.revoke {
-            self.revoke(&pairs, &grantee, statement.grant_option, statement.cascade)?;
-        } else {
-            for (privilege, on) in pairs {
-                self.store.grant(Grant {
-                    privilege,
-                    on,
-                    grantee: grantee.clone(),
-                    grant_option: statement.grant_option,
-                    granted_by: self.context.role.clone(),
-                    created_on: self.now,
-                })?;
+                self.grant_privileges(statement, privileges, on, who)
             }
         }
+    }
+
+    /// `GRANT ROLE` and `REVOKE ROLE`. `CASCADE` and `RESTRICT` say nothing
+    /// here: no other grant depends on a role's.
+    fn grant_role(&self, statement: &sql::Grant, role: &str, who: Who<'_>) -> SfResult<Output> {
+        self.require_role(role)?;
+        let grantee = self.grantee(&statement.who, who)?;
+        let (privilege, on) = (USAGE.to_string(), Securable::role(role));
+        if statement.revoke {
+            self.store.revoke(&[Revoke {
+                privilege,
+                on,
+                grantee,
+                granted_by: None,
+                option_only: statement.grant_option,
+            }])?;
+        } else {
+            if let Grantee::Role(parent) = &grantee {
+                self.check_hierarchy(role, parent)?;
+            }
+            self.store
+                .grant(vec![self.new_grant(statement, privilege, &on, &grantee)])?;
+        }
         Ok(Output::status(SUCCESS))
+    }
+
+    fn new_grant(
+        &self,
+        statement: &sql::Grant,
+        privilege: String,
+        on: &Securable,
+        grantee: &Grantee,
+    ) -> Grant {
+        Grant {
+            privilege,
+            on: on.clone(),
+            grantee: grantee.clone(),
+            grant_option: statement.grant_option,
+            granted_by: self.context.role.clone(),
+            created_on: self.now,
+        }
+    }
+
+    /// `GRANT` and `REVOKE` of privileges. The object is looked for first, then
+    /// the grantee, and then the privileges are checked, all before anything
+    /// changes. `ON ALL` checks them too when there is no object.
+    fn grant_privileges(
+        &self,
+        statement: &sql::Grant,
+        privileges: &Privileges,
+        on: &Target,
+        who: Who<'_>,
+    ) -> SfResult<Output> {
+        let targets = self.securables(on)?;
+        let grantee = self.grantee(&statement.who, who)?;
+        let bulk = matches!(on, Target::All { .. });
+        if let Target::All { ty, .. } = on {
+            check_privileges(future_kind(*ty)?, privileges)?;
+        }
+        let grants = self.store.grants()?;
+        // Per target, the privileges to grant or revoke on it.
+        let mut wanted: Vec<(Securable, Vec<String>)> = Vec::new();
+        for target in targets {
+            check_privileges(&target.kind, privileges)?;
+            let held = grants
+                .iter()
+                .filter(|g| g.on == target.on && g.grantee == grantee)
+                .map(|g| g.privilege.as_str())
+                .collect();
+            let names = privileges_of(privileges, &target, &held, statement, bulk)?;
+            wanted.push((target.on, names));
+        }
+        let affected = if statement.revoke {
+            let revoked = self.revoke(&grants, &wanted, &grantee, statement)?;
+            if bulk {
+                Some(revoked.iter().filter(|n| **n > 0).count())
+            } else {
+                (!matches!(on, Target::Future { .. })).then(|| revoked.iter().sum())
+            }
+        } else {
+            let new = wanted.iter().flat_map(|(on, names)| {
+                names
+                    .iter()
+                    .map(|p| self.new_grant(statement, p.clone(), on, &grantee))
+            });
+            self.store.grant(new.collect())?;
+            bulk.then(|| wanted.iter().filter(|(_, names)| !names.is_empty()).count())
+        };
+        Ok(Output::status(match affected {
+            Some(n) => format!("{SUCCESS} {n} objects affected."),
+            None => SUCCESS.to_string(),
+        }))
     }
 
     /// A role can't be granted to itself or to a role below it.
@@ -258,72 +428,67 @@ impl CatalogExec<'_> {
             })
             .collect();
         if roles::would_cycle(&edges, child, parent) {
-            return Err(SfError::not_supported(format!(
-                "GRANT ROLE {child} TO ROLE {parent} (the role would contain itself; Snowflake \
-                 refuses this with an error that snowmock does not know)"
-            )));
+            return Err(SfError::new(
+                "003010",
+                "42601",
+                format!(
+                    "SQL execution error: Circular role grants not allowed.\nGranting role \
+                     {child} to {parent} would create a cycle."
+                ),
+            ));
         }
         Ok(())
     }
 
-    /// Takes privileges away. Without `CASCADE`, a privilege that the grantee
-    /// granted on to others stays, and the statement fails; with it, theirs go
-    /// too, and so on.
+    /// Takes privileges away and returns how many grants went, or lost their
+    /// option, per target. Without `CASCADE`, the statement fails when the
+    /// grantee granted a privilege on to others with its grant option; with
+    /// it, theirs go too, and so on.
     fn revoke(
         &self,
-        pairs: &[(String, Securable)],
+        grants: &[Grant],
+        wanted: &[(Securable, Vec<String>)],
         grantee: &Grantee,
-        option_only: bool,
-        cascade: bool,
-    ) -> SfResult<()> {
-        let grants = self.store.grants()?;
-        // Whom `role` granted this privilege on this securable to.
-        let regranted = |privilege: &str, on: &Securable, role: &str| -> Vec<Grantee> {
-            grants
-                .iter()
-                .filter(|g| g.privilege == privilege && &g.on == on && g.granted_by == role)
-                .map(|g| g.grantee.clone())
-                .filter(|other| other != &Grantee::Role(role.to_string()))
-                .collect()
-        };
-        let mut dependents: Vec<(&str, &Securable, Grantee)> = Vec::new();
-        if let Grantee::Role(role) = grantee {
-            for (privilege, on) in pairs {
-                let held = grants
-                    .iter()
-                    .any(|g| &g.privilege == privilege && &g.on == on && &g.grantee == grantee);
-                if !held {
-                    continue;
-                }
-                let mut seen: BTreeSet<Grantee> = BTreeSet::from([grantee.clone()]);
-                let mut todo = vec![role.clone()];
-                while let Some(role) = todo.pop() {
-                    for other in regranted(privilege, on, &role) {
-                        if seen.insert(other.clone()) {
-                            if let Grantee::Role(next) = &other {
-                                todo.push(next.clone());
-                            }
-                            dependents.push((privilege, on, other));
-                        }
-                    }
-                }
+        statement: &sql::Grant,
+    ) -> SfResult<Vec<usize>> {
+        let mut revokes = Vec::new();
+        let mut dependents = Vec::new();
+        for (on, names) in wanted {
+            for privilege in names {
+                revokes.push(Revoke {
+                    privilege: privilege.clone(),
+                    on: on.clone(),
+                    grantee: grantee.clone(),
+                    granted_by: None,
+                    option_only: statement.grant_option,
+                });
+                dependents.extend(dependents_of(grants, privilege, on, grantee));
             }
         }
-        if !cascade && let Some((privilege, _, other)) = dependents.first() {
+        if !statement.cascade
+            && let Some(first) = dependents.first()
+        {
             return Err(SfError::not_supported(format!(
-                "REVOKE without CASCADE of {privilege}, which the grantee granted on to {} {} \
-                 (Snowflake refuses this with an error that snowmock does not know),",
-                other.kind(),
-                other.name()
+                "REVOKE without CASCADE of {}, which the grantee granted on to {} {} (Snowflake \
+                 refuses this with an error that snowmock does not know),",
+                first.privilege,
+                first.grantee.kind(),
+                first.grantee.name()
             )));
         }
-        for (privilege, on, other) in dependents {
-            self.store.revoke(privilege, on, &other, false)?;
-        }
-        for (privilege, on) in pairs {
-            self.store.revoke(privilege, on, grantee, option_only)?;
-        }
-        Ok(())
+        revokes.extend(dependents.into_iter().map(|g| Revoke {
+            privilege: g.privilege.clone(),
+            on: g.on.clone(),
+            grantee: g.grantee.clone(),
+            granted_by: Some(g.granted_by.clone()),
+            option_only: false,
+        }));
+        let changed = self.store.revoke(&revokes)?;
+        let mut changed = changed.into_iter();
+        Ok(wanted
+            .iter()
+            .map(|(_, names)| changed.by_ref().take(names.len()).sum())
+            .collect())
     }
 
     /// `IN DATABASE d` or `IN SCHEMA [d.]s`, which must exist.
@@ -409,6 +574,34 @@ impl CatalogExec<'_> {
         }
     }
 
+    /// A table or view. Either word finds both, and other kinds of table.
+    /// `called` is what the error calls it.
+    fn table_or_view(&self, called: &str, name: &ObjName, action: &str) -> SfResult<Resolved> {
+        let (d, s, t) = self.resolve_table(name, action)?;
+        if self.store.table(&d, &s, &t)?.is_some() {
+            return Ok(Resolved::object(grant::table_key(&d, &s, &t)));
+        }
+        for kind in TABLE_LIKE {
+            let key = ObjectKey {
+                kind: (*kind).to_string(),
+                ..grant::table_key(&d, &s, &t)
+            };
+            if self.store.object(&key)?.is_some() {
+                return Ok(Resolved::object(key));
+            }
+        }
+        // A name of one part is shown as written.
+        let shown = if name.0.len() == 1 {
+            t
+        } else {
+            format!("{d}.{s}.{t}")
+        };
+        Err(SfError {
+            sqlstate: "42S02".to_string(),
+            ..does_not_exist(called, &shown)
+        })
+    }
+
     /// One named object, which must exist.
     fn securable(
         &self,
@@ -429,24 +622,14 @@ impl CatalogExec<'_> {
                 self.require_schema(&database, &schema)?;
                 Ok(Resolved::object(grant::schema_key(&database, &schema)))
             }
-            GrantType::Table => {
-                let (d, s, t) = self.resolve_table(name, &action)?;
-                if self.store.table(&d, &s, &t)?.is_some() {
-                    return Ok(Resolved::object(grant::table_key(&d, &s, &t)));
-                }
-                for kind in TABLE_LIKE {
-                    let key = ObjectKey {
-                        kind: (*kind).to_string(),
-                        ..grant::table_key(&d, &s, &t)
-                    };
-                    if self.store.object(&key)?.is_some() {
-                        return Ok(Resolved::object(key));
-                    }
-                }
-                Err(does_not_exist("Table", &format!("{d}.{s}.{t}")))
-            }
+            GrantType::Table => self.table_or_view("Table", name, &action),
+            GrantType::Other(t) if t.name == "VIEW" => self.table_or_view("View", name, &action),
             GrantType::Other(t) if t.signature => {
                 Err(SfError::not_supported(format!("grants on a {}", t.name)))
+            }
+            // The system roles are not stored.
+            GrantType::Other(t) if t.name == ROLE && self.role_exists(name.last())? => {
+                Ok(Resolved::object(grant::account_key(ROLE, name.last())))
             }
             GrantType::Other(t) => {
                 let key = self.find_object(t, name, signature.to_string(), verb)?;
@@ -477,13 +660,13 @@ impl CatalogExec<'_> {
             }
             ShowGrantsOf::OnAccount => {
                 let on = Securable::Account;
+                let on_it = grants.iter().filter(|g| g.on == on);
                 ShowResult {
                     columns: SHOW_GRANTS_ON,
-                    rows: grants
-                        .iter()
-                        .filter(|g| g.on == on)
-                        .map(|g| privilege_row(g, who, true))
-                        .collect(),
+                    rows: sorted(
+                        on_it.map(|g| privilege_row(g, who, true)).collect(),
+                        BY_GRANTEE,
+                    ),
                 }
             }
             ShowGrantsOf::On(target) => self.grants_on(&grants, target, who)?,
@@ -498,7 +681,7 @@ impl CatalogExec<'_> {
                 );
                 ShowResult {
                     columns: SHOW_GRANTS_TO_ROLE,
-                    rows,
+                    rows: sorted(rows, BY_OBJECT),
                 }
             }
             ShowGrantsOf::FutureIn(within) => {
@@ -517,20 +700,22 @@ impl CatalogExec<'_> {
         Ok(Output::show(result))
     }
 
-    /// `SHOW GRANTS ON <object>`: the owner's `OWNERSHIP`, then the grants.
+    /// `SHOW GRANTS ON <object>`: the owner's `OWNERSHIP` and the grants.
     fn grants_on(&self, grants: &[Grant], target: &Target, who: Who<'_>) -> SfResult<ShowResult> {
         let Target::Object {
             ty,
+            typed,
             name,
             signature,
-            ..
         } = target
         else {
             return Err(SfError::internal("SHOW GRANTS ON without an object"));
         };
-        // `SHOW GRANTS ON ROLE r` and `ON USER u` have no privilege list, and
-        // do have an owner.
-        let resolved = self.securable(*ty, name, signature, "SHOW GRANTS")?;
+        let resolved = if *typed {
+            self.securable(*ty, name, signature, "SHOW GRANTS")?
+        } else {
+            self.table_or_view("Object", name, "SHOW GRANTS")?
+        };
         let Securable::Object(key) = &resolved.on else {
             return Err(SfError::internal("an object that is not one"));
         };
@@ -538,11 +723,14 @@ impl CatalogExec<'_> {
         if let Some((owner, created_on)) = self.owner(key)? {
             rows.push(ownership_row(key, &owner, created_on, true));
         }
-        let on_it = grants.iter().filter(|g| g.on == resolved.on);
+        // The users a role is granted to are not listed here.
+        let on_it = grants
+            .iter()
+            .filter(|g| g.on == resolved.on && matches!(g.grantee, Grantee::Role(_)));
         rows.extend(on_it.map(|g| privilege_row(g, who, true)));
         Ok(ShowResult {
             columns: SHOW_GRANTS_ON,
-            rows,
+            rows: sorted(rows, BY_GRANTEE),
         })
     }
 
@@ -606,34 +794,102 @@ impl CatalogExec<'_> {
     }
 }
 
-/// The privileges a statement names, checked against the securable's type.
-fn privileges_of(privileges: &Privileges, on: &Resolved) -> SfResult<Vec<String>> {
-    if !privileges::knows(&on.kind) {
-        return Err(SfError::not_supported(format!(
-            "privileges on a {}",
-            on.kind
-        )));
+/// The grants that lose their ground when `grantee` loses `privilege` on `on`:
+/// those a role made with a grant option it then no longer has, and so on.
+/// Grants a role made without the option stay: it had another reason, such as
+/// owning the object.
+fn dependents_of<'a>(
+    grants: &'a [Grant],
+    privilege: &str,
+    on: &Securable,
+    grantee: &Grantee,
+) -> Vec<&'a Grant> {
+    let same: Vec<&Grant> = grants
+        .iter()
+        .filter(|g| g.privilege == privilege && &g.on == on)
+        .collect();
+    let mut lost: Vec<&Grant> = same
+        .iter()
+        .copied()
+        .filter(|g| &g.grantee == grantee)
+        .collect();
+    let of_the_grantee = lost.len();
+    let has_option = |g: &Grant, by: &str| {
+        g.grant_option && matches!(&g.grantee, Grantee::Role(role) if role == by)
+    };
+    while let Some(next) = same.iter().copied().find(|g| {
+        !lost.contains(g)
+            && lost.iter().any(|l| has_option(l, &g.granted_by))
+            && !same
+                .iter()
+                .any(|kept| has_option(kept, &g.granted_by) && !lost.contains(kept))
+    }) {
+        lost.push(next);
     }
-    match privileges {
-        Privileges::All => privileges::all(&on.kind, on.external)
-            .map(|all| all.iter().map(ToString::to_string).collect())
-            .ok_or_else(|| SfError::not_supported(format!("ALL PRIVILEGES on a {}", on.kind))),
-        Privileges::Named(named) => {
-            for privilege in named {
-                if privilege == "OWNERSHIP" {
-                    return Err(SfError::not_supported("OWNERSHIP as a privilege"));
-                }
-                if !privileges::grantable(&on.kind, privilege) {
-                    return Err(SfError::not_supported(format!(
-                        "the privilege {privilege} on a {} (not one that snowmock knows for the \
-                         type)",
-                        on.kind
-                    )));
-                }
-            }
-            Ok(named.clone())
+    lost.split_off(of_the_grantee)
+}
+
+/// The privileges a statement means on one target, which has them
+/// ([`check_privileges`]). On a stage they must also go together with what the
+/// grantee holds; `ON ALL STAGES` leaves out those that don't.
+fn privileges_of(
+    privileges: &Privileges,
+    on: &Resolved,
+    held: &BTreeSet<&str>,
+    statement: &sql::Grant,
+    bulk: bool,
+) -> SfResult<Vec<String>> {
+    let named = match privileges {
+        Privileges::All => {
+            let all = privileges::all(&on.kind, on.external).unwrap_or_default();
+            return Ok(all.iter().map(ToString::to_string).collect());
+        }
+        Privileges::Named(named) => named,
+    };
+    if named.iter().any(|p| p == "IMPORTED PRIVILEGES")
+        && let Securable::Object(key) = &on.on
+    {
+        return Err(SfError::new(
+            "003022",
+            "0A000",
+            format!(
+                "SQL compilation error:\nDatabase '{}' was not imported from a share.",
+                key.name
+            ),
+        ));
+    }
+    let takes_option = statement.revoke && statement.grant_option;
+    if on.kind != "STAGE" || takes_option || matches!(on.on, Securable::Future { .. }) {
+        return Ok(named.clone());
+    }
+    let mut kept = Vec::new();
+    for privilege in named {
+        match stage_refuses(privilege, named, held, (on.external, statement.revoke)) {
+            None => kept.push(privilege.clone()),
+            Some(_) if bulk => {}
+            Some(refused) => return Err(refused),
         }
     }
+    Ok(kept)
+}
+
+/// The columns `SHOW GRANTS ON` is sorted by: grantee, then privilege.
+const BY_GRANTEE: &[usize] = &[5, 1];
+/// The columns the grants to a role or user are sorted by: type, name, then
+/// privilege.
+const BY_OBJECT: &[usize] = &[2, 3, 1];
+
+/// Rows in the order of the text in some columns.
+fn sorted(mut rows: Vec<Vec<Value>>, by: &[usize]) -> Vec<Vec<Value>> {
+    rows.sort_by_cached_key(|row| -> Vec<String> {
+        by.iter()
+            .map(|column| match row.get(*column) {
+                Some(Value::Text(text)) => text.clone(),
+                _ => String::new(),
+            })
+            .collect()
+    });
+    rows
 }
 
 /// The `granted_on` and `name` columns of a securable.
@@ -666,10 +922,10 @@ fn privilege_row(g: &Grant, who: Who<'_>, role_type: bool) -> Vec<Value> {
         Value::text(g.grantee.name()),
         flag(g.grant_option),
     ];
+    row.push(Value::text(&g.granted_by));
     if role_type {
         row.push(Value::text(ROLE));
     }
-    row.push(Value::text(&g.granted_by));
     row
 }
 
@@ -690,21 +946,11 @@ fn ownership_row(
         Value::text(owner),
         flag(true),
     ];
+    row.push(Value::text(owner));
     if role_type {
         row.push(Value::text(ROLE));
     }
-    row.push(Value::text(owner));
     row
-}
-
-fn role_grant_row(g: &Grant, role: &str) -> Vec<Value> {
-    vec![
-        Value::timestamp_ltz(g.created_on),
-        Value::text(role),
-        Value::text(g.grantee.kind()),
-        Value::text(g.grantee.name()),
-        Value::text(&g.granted_by),
-    ]
 }
 
 /// The role a grant grants, if it grants one.
@@ -721,24 +967,47 @@ fn roles_of_user(grants: &[Grant], user: &str) -> ShowResult {
     let rows = grants
         .iter()
         .filter(|g| g.grantee == to)
-        .filter_map(|g| granted_role(g).map(|role| role_grant_row(g, role)))
+        .filter_map(|g| {
+            let role = granted_role(g)?;
+            Some(vec![
+                Value::timestamp_ltz(g.created_on),
+                Value::text(USAGE),
+                Value::text(ROLE),
+                Value::text(quoted(role)),
+                Value::text(role),
+                Value::text(USER),
+                Value::text(user),
+                flag(g.grant_option),
+                Value::text(&g.granted_by),
+                Value::Null,
+            ])
+        })
         .collect();
     ShowResult {
-        columns: SHOW_GRANTS_OF_ROLE,
-        rows,
+        columns: SHOW_GRANTS_TO_USER,
+        rows: sorted(rows, BY_OBJECT),
     }
 }
 
-/// `SHOW GRANTS OF ROLE`: the roles and users a role is granted to.
+/// `SHOW GRANTS OF ROLE`: the roles and users a role is granted to, by name.
 fn holders_of_role(grants: &[Grant], role: &str) -> ShowResult {
     let rows = grants
         .iter()
         .filter(|g| granted_role(g) == Some(role))
-        .map(|g| role_grant_row(g, role))
+        .map(|g| {
+            vec![
+                Value::timestamp_ltz(g.created_on),
+                Value::text(role),
+                Value::text(g.grantee.kind()),
+                Value::text(g.grantee.name()),
+                Value::text(&g.granted_by),
+                Value::Null,
+            ]
+        })
         .collect();
     ShowResult {
         columns: SHOW_GRANTS_OF_ROLE,
-        rows,
+        rows: sorted(rows, &[3]),
     }
 }
 
@@ -861,11 +1130,24 @@ mod tests {
             outcome.rows.iter().map(line).collect()
         }
 
+        /// The one text a statement returns.
+        fn status(&self, sql: &str) -> String {
+            match self.run(sql).rows.as_slice() {
+                [row] => match row.as_slice() {
+                    [Value::Text(text)] => text.clone(),
+                    other => panic!("{sql}: {other:?}"),
+                },
+                other => panic!("{sql}: {other:?}"),
+            }
+        }
+
         fn column_names(&self, sql: &str) -> Vec<String> {
             let outcome = self.run(sql);
             outcome.columns.into_iter().map(|c| c.name).collect()
         }
     }
+
+    const REVOKED_1: &str = "Statement executed successfully. 1 objects affected.";
 
     const ON: &[&str] = &[
         "privilege",
@@ -890,8 +1172,8 @@ mod tests {
         assert_eq!(
             f.rows("show grants on db.public.t", ON),
             [
-                "OWNERSHIP|TABLE|DB.PUBLIC.T|ROLE|SYSADMIN|true|SYSADMIN",
-                "SELECT|TABLE|DB.PUBLIC.T|ROLE|R|false|SYSADMIN"
+                "SELECT|TABLE|DB.PUBLIC.T|ROLE|R|false|SYSADMIN",
+                "OWNERSHIP|TABLE|DB.PUBLIC.T|ROLE|SYSADMIN|true|SYSADMIN"
             ]
         );
         assert_eq!(
@@ -904,8 +1186,8 @@ mod tests {
                 "granted_to",
                 "grantee_name",
                 "grant_option",
-                "granted_by_role_type",
-                "granted_by"
+                "granted_by",
+                "granted_by_role_type"
             ]
         );
         // A view is granted on like a table, with or without the type.
@@ -915,14 +1197,29 @@ mod tests {
             f.rows(
                 "show grants on view v",
                 &["privilege", "granted_on", "name"]
-            )[1..],
-            ["SELECT|VIEW|DB.PUBLIC.V", "REFERENCES|VIEW|DB.PUBLIC.V"]
+            ),
+            [
+                "REFERENCES|VIEW|DB.PUBLIC.V",
+                "SELECT|VIEW|DB.PUBLIC.V",
+                "OWNERSHIP|VIEW|DB.PUBLIC.V"
+            ]
         );
+        // The word VIEW finds a table too.
+        f.run("grant insert on view t to role r");
+        assert_eq!(
+            f.rows("show grants on t", &["privilege", "granted_on"]),
+            ["INSERT|TABLE", "SELECT|TABLE", "OWNERSHIP|TABLE"]
+        );
+        assert_eq!(f.status("revoke insert on t from r"), REVOKED_1);
         let revoked = f.run("revoke select on db.public.t from \"R\"");
         assert_eq!(revoked.kind, StatementKind::Revoke);
         assert_eq!(f.rows("show grants on t", ON).len(), 1);
+        assert_eq!(revoked.rows, [[Value::text(REVOKED_1)]]);
         // Revoking what is not granted is fine.
-        f.run("revoke select on db.public.t from r");
+        assert_eq!(
+            f.status("revoke select on db.public.t from r"),
+            "Statement executed successfully. 0 objects affected."
+        );
     }
 
     #[test]
@@ -945,24 +1242,28 @@ mod tests {
             "show grants to role r",
             &["privilege", "granted_on", "name", "grant_option"],
         );
+        // Sorted by type, name and privilege; a quoted name before a plain one.
         assert_eq!(
             to,
             [
+                "CREATE WAREHOUSE|ACCOUNT|ACME|false",
+                "MONITOR USAGE|ACCOUNT|ACME|false",
                 "USAGE|DATABASE|DB|false",
-                "USAGE|SCHEMA|DB.PUBLIC|true",
                 "CREATE TABLE|SCHEMA|DB.PUBLIC|true",
+                "USAGE|SCHEMA|DB.PUBLIC|true",
+                "READ|STAGE|DB.PUBLIC.EXT|false",
+                "USAGE|STAGE|DB.PUBLIC.EXT|false",
+                "WRITE|STAGE|DB.PUBLIC.EXT|false",
+                "READ|STAGE|DB.PUBLIC.ST|false",
+                "WRITE|STAGE|DB.PUBLIC.ST|false",
+                "SELECT|TABLE|DB.PUBLIC.\"lower\"|false",
+                "SELECT|TABLE|DB.PUBLIC.T|true",
                 "APPLYBUDGET|WAREHOUSE|WH|false",
+                "MANAGE ATTACHED TABLES|WAREHOUSE|WH|false",
                 "MODIFY|WAREHOUSE|WH|false",
                 "MONITOR|WAREHOUSE|WH|false",
                 "OPERATE|WAREHOUSE|WH|false",
                 "USAGE|WAREHOUSE|WH|false",
-                "READ|STAGE|DB.PUBLIC.ST|false",
-                "WRITE|STAGE|DB.PUBLIC.ST|false",
-                "USAGE|STAGE|DB.PUBLIC.EXT|false",
-                "CREATE WAREHOUSE|ACCOUNT|ACME|false",
-                "MONITOR USAGE|ACCOUNT|ACME|false",
-                "SELECT|TABLE|DB.PUBLIC.\"lower\"|false",
-                "SELECT|TABLE|DB.PUBLIC.T|true",
             ]
         );
         assert_eq!(
@@ -984,23 +1285,33 @@ mod tests {
         );
         assert_eq!(f.rows("show grants to role r limit 2", ON).len(), 2);
         // The option goes, the privilege stays; then all of them go.
-        f.run("revoke grant option for select on t from role r");
+        let option = "revoke grant option for select on t from role r";
+        assert_eq!(f.status(option), REVOKED_1);
         assert_eq!(
-            f.rows("show grants on t", &["privilege", "grant_option"])[1],
+            f.status(option),
+            "Statement executed successfully. 0 objects affected."
+        );
+        assert_eq!(
+            f.rows("show grants on t", &["privilege", "grant_option"])[0],
             "SELECT|false"
         );
-        f.run("revoke all on warehouse wh from role r");
+        assert_eq!(
+            f.status("revoke all on warehouse wh from role r"),
+            "Statement executed successfully. 6 objects affected."
+        );
         assert_eq!(f.rows("show grants on warehouse wh", ON).len(), 1);
         // The owner of what a role made is shown as OWNERSHIP.
         assert_eq!(
             f.rows(
                 "show grants to role sysadmin",
                 &["privilege", "granted_on", "name"]
-            )[..3],
+            )[..5],
             [
                 "OWNERSHIP|DATABASE|DB",
+                "OWNERSHIP|ROLE|R",
+                "OWNERSHIP|ROLE|R2",
                 "OWNERSHIP|SCHEMA|DB.PUBLIC",
-                "OWNERSHIP|TABLE|DB.PUBLIC.T"
+                "OWNERSHIP|STAGE|DB.PUBLIC.EXT"
             ]
         );
     }
@@ -1012,16 +1323,26 @@ mod tests {
         f.run("create table o1 (id number)");
         f.run("use schema public");
         f.run("grant select on all tables in schema db.public to role r");
+        assert_eq!(
+            f.status("grant select, insert on all tables in database db to role r2"),
+            "Statement executed successfully. 2 objects affected."
+        );
+        // Objects, not grants: OTHER.O1 lost two of them.
+        f.run("revoke all on table t from role r2");
+        assert_eq!(
+            f.status("revoke all on all tables in database db from role r2"),
+            REVOKED_1
+        );
         f.run("grant select on all views in database db to role r");
         f.run("grant usage on all schemas in database db to role r");
         let names = |f: &Fixture| f.rows("show grants to role r", &["privilege", "name"]);
         assert_eq!(
             names(&f),
             [
-                "SELECT|DB.PUBLIC.T",
-                "SELECT|DB.PUBLIC.V",
                 "USAGE|DB.OTHER",
-                "USAGE|DB.PUBLIC"
+                "USAGE|DB.PUBLIC",
+                "SELECT|DB.PUBLIC.T",
+                "SELECT|DB.PUBLIC.V"
             ]
         );
         f.run("grant select, insert on future tables in schema db.public to role r");
@@ -1070,18 +1391,18 @@ mod tests {
             f.rows(
                 "show grants on db.public.t2",
                 &["privilege", "grantee_name"]
-            )[1..],
-            ["SELECT|R", "INSERT|R"]
+            )[..2],
+            ["INSERT|R", "SELECT|R"]
         );
         assert_eq!(
-            f.rows("show grants on db.s3.t3", &["privilege", "grantee_name"])[1..],
+            f.rows("show grants on db.s3.t3", &["privilege", "grantee_name"])[..1],
             ["SELECT|R2"]
         );
         assert_eq!(
             f.rows(
                 "show grants on schema db.s3",
                 &["privilege", "grantee_name", "grant_option"]
-            )[1..],
+            )[..1],
             ["USAGE|R2|true"]
         );
         // Future grants are not grants a role holds now.
@@ -1105,8 +1426,8 @@ mod tests {
             f.rows("show grants of role r", of),
             [
                 "R|ROLE|R2|SYSADMIN",
-                "R|USER|U|SYSADMIN",
-                "R|USER|TESTER|SYSADMIN"
+                "R|USER|TESTER|SYSADMIN",
+                "R|USER|U|SYSADMIN"
             ]
         );
         assert_eq!(
@@ -1116,8 +1437,37 @@ mod tests {
                 "role",
                 "granted_to",
                 "grantee_name",
-                "granted_by"
+                "granted_by",
+                "expires_on"
             ]
+        );
+        assert_eq!(
+            f.column_names("show grants to user u"),
+            [
+                "created_on",
+                "privilege",
+                "granted_on",
+                "name",
+                "role",
+                "granted_to",
+                "grantee_name",
+                "grant_option",
+                "granted_by",
+                "expires_on"
+            ]
+        );
+        assert_eq!(
+            f.rows("show grants to user u", ON),
+            ["USAGE|ROLE|R|USER|U|false|SYSADMIN"]
+        );
+        // The roles it is granted to, not the users.
+        assert_eq!(
+            f.rows("show grants on role r", &["privilege", "grantee_name"]),
+            ["USAGE|R2", "OWNERSHIP|SYSADMIN"]
+        );
+        assert_eq!(
+            f.rows("show grants on role sysadmin", ON),
+            Vec::<String>::new()
         );
         assert_eq!(f.rows("show grants to user u", of), ["R|USER|U|SYSADMIN"]);
         assert_eq!(f.rows("show grants", of), ["R|USER|TESTER|SYSADMIN"]);
@@ -1138,11 +1488,25 @@ mod tests {
             "{shown:?}"
         );
         // A role can't contain itself.
-        for sql in ["grant role r to role r", "grant role r2 to role r"] {
-            assert_eq!(f.fails(sql).code, "SNOWMOCK-0001", "{sql}");
+        let err = f.fails("grant role r2 to role r");
+        assert_eq!(
+            (err.code.as_str(), err.sqlstate.as_str()),
+            ("003010", "42601")
+        );
+        assert_eq!(
+            err.message,
+            "SQL execution error: Circular role grants not allowed.\nGranting role R2 to R would \
+             create a cycle."
+        );
+        for sql in [
+            "grant role r to role r",
+            "grant role sysadmin to role r",
+            "grant role accountadmin to role r",
+        ] {
+            assert_eq!(f.fails(sql).code, "003010", "{sql}");
         }
-        f.run("revoke role r from user u");
-        f.run("revoke role r from role r2");
+        assert_eq!(f.status("revoke role r from user u"), SUCCESS);
+        assert_eq!(f.status("revoke role r from role r2"), SUCCESS);
         assert_eq!(f.rows("show grants of role r", of).len(), 1);
         f.run("grant role r2 to role r");
         // Grants go with a dropped role, and the grants of it too.
@@ -1151,6 +1515,35 @@ mod tests {
         assert_eq!(f.rows("show grants on t", ON).len(), 1);
         assert_eq!(f.rows("show grants of role r2", of).len(), 1);
         assert_eq!(f.rows("show grants", of), Vec::<String>::new());
+    }
+
+    /// A role's grants have no dependents: what the role granted itself, or
+    /// was granted, does not stop a REVOKE ROLE.
+    #[test]
+    fn revoking_a_role_ignores_what_it_granted_on() {
+        let f = Fixture::new();
+        f.run("create role r3");
+        f.run("grant role r to role r2 with grant option");
+        assert_eq!(
+            f.rows("show grants to role r2", &["name", "grant_option"]),
+            ["R|true"]
+        );
+        f.run("use role r2");
+        f.run("grant role r to role r3");
+        f.run("use role sysadmin");
+        assert_eq!(
+            f.status("revoke grant option for role r from role r2"),
+            SUCCESS
+        );
+        assert_eq!(
+            f.rows("show grants to role r2", &["name", "grant_option"]),
+            ["R|false"]
+        );
+        f.run("grant role r to role r2 with grant option");
+        f.run("revoke role r from role r2");
+        assert_eq!(f.rows("show grants of role r", &["grantee_name"]), ["R3"]);
+        f.run("revoke role r from role r3 cascade");
+        assert_eq!(f.rows("show grants of role r", &["role"]).len(), 0);
     }
 
     #[test]
@@ -1163,24 +1556,217 @@ mod tests {
         f.run("use role r2");
         f.run("grant select on t to role r3");
         f.run("use role sysadmin");
-        let err = f.fails("revoke select on t from role r");
-        assert_eq!(err.code, "SNOWMOCK-0001");
-        assert_eq!(
-            f.fails("revoke select on t from role r restrict").code,
-            "SNOWMOCK-0001"
-        );
-        assert_eq!(f.rows("show grants on t", ON).len(), 4);
-        // Only the option, with CASCADE: what was granted on goes, the grant stays.
+        f.run("grant select on t to role r3");
+        for sql in [
+            "revoke select on t from role r",
+            "revoke select on t from role r restrict",
+            "revoke grant option for select on t from role r",
+        ] {
+            assert_eq!(f.fails(sql).code, "SNOWMOCK-0001", "{sql}");
+        }
+        assert_eq!(f.rows("show grants on t", ON).len(), 5);
+        // Only the option, with CASCADE: what was granted on goes, the grant
+        // stays, and so does what another role granted.
         f.run("revoke grant option for select on t from role r cascade");
+        let left = &["grantee_name", "grant_option", "granted_by"];
         assert_eq!(
-            f.rows(
-                "show grants on t",
-                &["privilege", "grantee_name", "grant_option"]
-            )[1..],
-            ["SELECT|R|false"]
+            f.rows("show grants on t", left),
+            [
+                "R|false|SYSADMIN",
+                "R3|false|SYSADMIN",
+                "SYSADMIN|true|SYSADMIN"
+            ]
         );
+        // Without the option, what R granted does not depend on its grant.
+        f.run("use role r");
+        f.run("grant select on t to role r2");
+        f.run("use role sysadmin");
+        assert_eq!(f.status("revoke select on t from role r"), REVOKED_1);
+        assert_eq!(
+            f.rows("show grants on t", left)[0],
+            "R2|false|R",
+            "still there"
+        );
+    }
+
+    #[test]
+    fn a_dependent_with_another_grant_option_keeps_its_grants() {
+        let f = Fixture::new();
+        f.run("create role r3");
+        f.run("grant select on t to role r with grant option");
+        f.run("grant select on t to role r2 with grant option");
+        f.run("use role r");
+        f.run("grant select on t to role r2 with grant option");
+        f.run("use role r2");
+        f.run("grant select on t to role r3");
+        f.run("use role sysadmin");
         f.run("revoke select on t from role r cascade");
-        assert_eq!(f.rows("show grants on t", ON).len(), 1);
+        assert_eq!(
+            f.rows("show grants on t", &["grantee_name", "granted_by"]),
+            ["R2|SYSADMIN", "R3|R2", "SYSADMIN|SYSADMIN"]
+        );
+    }
+
+    /// `WRITE` is never held without `READ`, and an internal stage has no
+    /// `USAGE`. `ON ALL STAGES` passes over the stages where that fails.
+    #[test]
+    fn privileges_on_stages() {
+        let f = Fixture::new();
+        f.run("create stage st");
+        f.run("create stage ext url = 's3://bucket/path'");
+        let code = |sql: &str| {
+            let err = f.fails(sql);
+            assert_eq!(err.sqlstate, "42601", "{sql}");
+            err.code
+        };
+        assert_eq!(code("grant usage on stage st to role r"), "003038");
+        assert_eq!(code("grant write on stage st to role r"), "003040");
+        let err = f.fails("grant write on stage ext to role r");
+        assert_eq!(
+            err.message,
+            "SQL Compilation error:\nInvalid grant/revoke order for an external staging \
+             location. If granting WRITE, must grant READ first. If revoking READ, must revoke \
+             WRITE first."
+        );
+        let none = "Statement executed successfully. 0 objects affected.";
+        assert_eq!(
+            f.status("grant write on all stages in schema public to role r"),
+            none
+        );
+        assert_eq!(
+            f.status("grant usage on all stages in schema public to role r"),
+            "Statement executed successfully. 1 objects affected."
+        );
+        f.run("grant write, read on stage st to role r");
+        assert_eq!(code("revoke read on stage st from role r"), "003040");
+        assert_eq!(f.status("revoke usage on stage st from role r"), none);
+        assert_eq!(f.status("revoke write on stage st from role r"), REVOKED_1);
+        f.run("grant write on stage st to role r");
+        assert_eq!(
+            f.status("revoke read, write on stage st from role r"),
+            "Statement executed successfully. 2 objects affected."
+        );
+    }
+
+    /// The privilege is checked although there is no object to grant it on.
+    #[test]
+    fn a_wrong_privilege_fails_on_an_empty_schema() {
+        let f = Fixture::new();
+        f.run("create schema empty");
+        for (sql, code) in [
+            (
+                "grant usage on all tables in schema empty to role r",
+                "003008",
+            ),
+            (
+                "revoke usage on all tables in schema empty from role r",
+                "003008",
+            ),
+            (
+                "grant usage on future tables in schema empty to role r",
+                "003008",
+            ),
+            (
+                "grant fly on all tables in schema empty to role r",
+                "001003",
+            ),
+            (
+                "grant select on all tables in schema nos to role r",
+                "002003",
+            ),
+        ] {
+            assert_eq!(f.fails(sql).code, code, "{sql}");
+        }
+        assert_eq!(
+            f.status("grant select on all tables in schema empty to role r"),
+            "Statement executed successfully. 0 objects affected."
+        );
+    }
+
+    /// Snowflake looks for the object, then the grantee, then at the privilege.
+    #[test]
+    fn privileges_that_do_not_fit() {
+        let f = Fixture::new();
+        f.run("create file format ff type = csv");
+        for (sql, code, sqlstate, message) in [
+            (
+                "grant usage on table t to role r",
+                "003008",
+                "42601",
+                "SQL compilation error:\nInvalid object type 'TABLE' for privilege 'USAGE'.",
+            ),
+            (
+                "grant select, usage on view v to role r",
+                "003008",
+                "42601",
+                "SQL compilation error:\nInvalid object type 'TABLE' for privilege 'USAGE'.",
+            ),
+            (
+                "grant select on file format ff to role r",
+                "003008",
+                "42601",
+                "SQL compilation error:\nInvalid object type 'FILE_FORMAT' for privilege 'SELECT'.",
+            ),
+            (
+                "grant create table on account to role r",
+                "003008",
+                "42601",
+                "SQL compilation error:\nInvalid object type 'ACCOUNT' for privilege 'CREATE TABLE'.",
+            ),
+            (
+                "grant create banana on schema public to role r",
+                "398014",
+                "02000",
+                "SQL compilation error: Object type or Class 'BANANA' does not exist or not \
+                 authorized.",
+            ),
+            (
+                "grant select, ownership on table t to role r",
+                "003950",
+                "42601",
+                "Cannot specify OWNERSHIP in privilege list.",
+            ),
+            (
+                "grant usage on role r2 to role r",
+                "391811",
+                "0A000",
+                "Unsupported feature GRANT/REVOKE USAGE ON ROLE'.",
+            ),
+            (
+                "grant imported privileges on database db to role r",
+                "003022",
+                "0A000",
+                "SQL compilation error:\nDatabase 'DB' was not imported from a share.",
+            ),
+            (
+                "grant usage on table nope to role nobody",
+                "002003",
+                "42S02",
+                "SQL compilation error:\nTable 'NOPE' does not exist or not authorized.",
+            ),
+            (
+                "grant usage on table t to role nobody",
+                "002003",
+                "02000",
+                "SQL compilation error:\nRole 'NOBODY' does not exist or not authorized.",
+            ),
+        ] {
+            let err = f.fails(sql);
+            assert_eq!(
+                (
+                    err.code.as_str(),
+                    err.sqlstate.as_str(),
+                    err.message.as_str()
+                ),
+                (code, sqlstate, message),
+                "{sql}"
+            );
+        }
+        // Nothing was stored by a statement that failed half-way.
+        assert_eq!(f.rows("show grants to role r", ON), Vec::<String>::new());
+        // ALL on the account is the recorded list.
+        f.run("grant all on account to role r");
+        assert_eq!(f.rows("show grants on account", ON).len(), 133);
     }
 
     #[test]
@@ -1230,7 +1816,17 @@ mod tests {
             (
                 "show grants on table nope",
                 "002003",
-                "SQL compilation error:\nTable 'DB.PUBLIC.NOPE' does not exist or not authorized.",
+                "SQL compilation error:\nTable 'NOPE' does not exist or not authorized.",
+            ),
+            (
+                "show grants on nope",
+                "002003",
+                "SQL compilation error:\nObject 'NOPE' does not exist or not authorized.",
+            ),
+            (
+                "show grants on view public.nope",
+                "002003",
+                "SQL compilation error:\nView 'DB.PUBLIC.NOPE' does not exist or not authorized.",
             ),
             (
                 "show future grants in schema db.nos",
@@ -1246,16 +1842,10 @@ mod tests {
             );
         }
         f.run("create function f(a number) returns number as 'a'");
-        f.run("create tag tg");
         for sql in [
-            "grant usage on table t to role r",
-            "grant fly on table t to role r",
             "grant ownership on table t to role r",
-            "grant select, ownership on table t to role r",
             "grant usage on function f(number) to role r",
-            "grant all on tag tg to role r",
-            "grant all on account to role r",
-            "grant usage on role r2 to role r",
+            "grant monitor on role r2 to role r",
             "grant select on future functions in schema db.public to role r",
             "grant select on t to user tester",
         ] {
@@ -1277,12 +1867,12 @@ mod tests {
         f.run("alter table t rename to t9");
         assert_eq!(
             f.rows("show grants to role r", &["name"]),
-            ["DB.PUBLIC.T9", "DB.PUBLIC", "DB"]
+            ["DB", "DB.PUBLIC", "DB.PUBLIC.T9"]
         );
         f.run("create or replace table t9 (id number)");
         assert_eq!(
             f.rows("show grants to role r", &["name"]),
-            ["DB.PUBLIC", "DB"]
+            ["DB", "DB.PUBLIC"]
         );
         // Keeping the grants of a replaced table is refused, not ignored.
         let err = f.fails("create or replace table t9 (id number) copy grants");
@@ -1290,7 +1880,7 @@ mod tests {
         f.run("alter role r rename to r_new");
         assert_eq!(
             f.rows("show grants to role r_new", &["name", "grantee_name"]),
-            ["DB.PUBLIC|R_NEW", "DB|R_NEW"]
+            ["DB|R_NEW", "DB.PUBLIC|R_NEW"]
         );
         f.run("drop database db");
         assert_eq!(
@@ -1299,15 +1889,29 @@ mod tests {
         );
     }
 
+    /// Recorded on Snowflake: the rollback undoes the insert before the
+    /// statement, and not the statement.
     #[test]
-    fn a_grant_commits_the_open_transaction() {
+    fn a_grant_stands_outside_the_open_transaction() {
         let f = Fixture::new();
+        for (sql, grants) in [
+            ("grant select on t to role r", 2),
+            ("revoke select on t from role r", 1),
+            ("grant role r to role r2", 1),
+        ] {
+            f.run("begin");
+            f.run("insert into t values (1)");
+            f.run(sql);
+            f.run("rollback");
+            assert_eq!(f.run("select id from t").rows.len(), 0, "{sql}");
+            assert_eq!(f.rows("show grants on t", ON).len(), grants, "{sql}");
+        }
+        assert_eq!(f.rows("show grants of role r", &["role"]).len(), 1);
         f.run("begin");
         f.run("insert into t values (1)");
         f.run("grant select on t to role r");
-        f.run("rollback");
+        f.run("commit");
         assert_eq!(f.run("select id from t").rows.len(), 1);
-        assert_eq!(f.rows("show grants on t", ON).len(), 2);
     }
 
     #[test]

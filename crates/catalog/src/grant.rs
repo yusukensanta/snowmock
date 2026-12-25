@@ -149,10 +149,35 @@ pub struct Grant {
     pub created_on: Timestamp,
 }
 
+/// A privilege to take away from a grantee.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Revoke {
+    /// The privilege.
+    pub privilege: String,
+    /// What it is on.
+    pub on: Securable,
+    /// Who loses it.
+    pub grantee: Grantee,
+    /// Only the grant this role made; without one, whoever granted it.
+    pub granted_by: Option<String>,
+    /// Take only the grant option (`REVOKE GRANT OPTION FOR`).
+    pub option_only: bool,
+}
+
+pub(crate) fn add_all(grants: &mut Vec<Grant>, new: Vec<Grant>) {
+    for grant in new {
+        add(grants, grant);
+    }
+}
+
+pub(crate) fn remove_all(grants: &mut Vec<Grant>, revokes: &[Revoke]) -> Vec<usize> {
+    revokes.iter().map(|r| remove(grants, r)).collect()
+}
+
 /// Adds a grant. The same privilege on the same thing to the same grantee by
 /// the same role is one grant: granting it again keeps the first, and adds the
 /// grant option when the new one has it.
-pub(crate) fn add(grants: &mut Vec<Grant>, grant: Grant) {
+fn add(grants: &mut Vec<Grant>, grant: Grant) {
     let same = grants.iter_mut().find(|g| {
         g.privilege == grant.privilege
             && g.on == grant.on
@@ -165,17 +190,15 @@ pub(crate) fn add(grants: &mut Vec<Grant>, grant: Grant) {
     }
 }
 
-/// Removes a privilege from a grantee, whoever granted it, or only its grant
-/// option. Returns how many grants changed.
-pub(crate) fn remove(
-    grants: &mut Vec<Grant>,
-    privilege: &str,
-    on: &Securable,
-    grantee: &Grantee,
-    option_only: bool,
-) -> usize {
-    let hit = |g: &Grant| g.privilege == privilege && &g.on == on && &g.grantee == grantee;
-    if option_only {
+/// Removes a privilege from a grantee, or only its grant option. Returns how many grants changed.
+fn remove(grants: &mut Vec<Grant>, revoke: &Revoke) -> usize {
+    let hit = |g: &Grant| {
+        g.privilege == revoke.privilege
+            && g.on == revoke.on
+            && g.grantee == revoke.grantee
+            && (revoke.granted_by.as_ref()).is_none_or(|by| by == &g.granted_by)
+    };
+    if revoke.option_only {
         let mut changed = 0;
         for g in grants.iter_mut().filter(|g| hit(g) && g.grant_option) {
             g.grant_option = false;
@@ -274,7 +297,7 @@ pub(crate) fn created(grants: &mut Vec<Grant>, key: &ObjectKey, at: Timestamp) {
         _ => false,
     };
     let in_schema = grants.iter().any(|g| matching(g, true));
-    let new: Vec<Grant> = grants
+    let new = grants
         .iter()
         .filter(|g| matching(g, in_schema))
         .map(|g| Grant {
@@ -283,9 +306,7 @@ pub(crate) fn created(grants: &mut Vec<Grant>, key: &ObjectKey, at: Timestamp) {
             ..g.clone()
         })
         .collect();
-    for grant in new {
-        add(grants, grant);
-    }
+    add_all(grants, new);
 }
 
 /// Columns of `SHOW GRANTS ON ...`.
@@ -297,8 +318,8 @@ pub const SHOW_GRANTS_ON: &[ShowColumn] = &[
     text("granted_to"),
     text("grantee_name"),
     text("grant_option"),
-    text("granted_by_role_type"),
     text("granted_by"),
+    text("granted_by_role_type"),
 ];
 
 /// Columns of `SHOW GRANTS TO ROLE ...`.
@@ -313,14 +334,28 @@ pub const SHOW_GRANTS_TO_ROLE: &[ShowColumn] = &[
     text("granted_by"),
 ];
 
-/// Columns of `SHOW GRANTS OF ROLE ...`, of `SHOW GRANTS TO USER ...` and of
-/// `SHOW GRANTS` without a clause.
+/// Columns of `SHOW GRANTS OF ROLE ...`.
 pub const SHOW_GRANTS_OF_ROLE: &[ShowColumn] = &[
     ltz("created_on"),
     text("role"),
     text("granted_to"),
     text("grantee_name"),
     text("granted_by"),
+    ltz("expires_on"),
+];
+
+/// Columns of `SHOW GRANTS TO USER ...` and of `SHOW GRANTS` without a clause.
+pub const SHOW_GRANTS_TO_USER: &[ShowColumn] = &[
+    ltz("created_on"),
+    text("privilege"),
+    text("granted_on"),
+    text("name"),
+    text("role"),
+    text("granted_to"),
+    text("grantee_name"),
+    text("grant_option"),
+    text("granted_by"),
+    ltz("expires_on"),
 ];
 
 /// Columns of `SHOW FUTURE GRANTS ...`.

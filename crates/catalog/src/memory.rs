@@ -5,7 +5,7 @@ use std::sync::Mutex;
 
 use snowmock_core::{SfError, SfResult, Timestamp};
 
-use crate::grant::{self, Grant, Grantee, Securable};
+use crate::grant::{self, Grant, Revoke};
 use crate::load::LoadedFile;
 use crate::model::{CreateMode, Created, Database, Schema, Table, already_exists, does_not_exist};
 use crate::object::{CatalogObject, ObjectKey};
@@ -507,25 +507,13 @@ impl MetadataStore for MemoryStore {
             .unwrap_or_default())
     }
 
-    fn grant(&self, grant: Grant) -> SfResult<()> {
-        grant::add(&mut *self.lock_grants()?, grant);
+    fn grant(&self, grants: Vec<Grant>) -> SfResult<()> {
+        grant::add_all(&mut *self.lock_grants()?, grants);
         Ok(())
     }
 
-    fn revoke(
-        &self,
-        privilege: &str,
-        on: &Securable,
-        grantee: &Grantee,
-        option_only: bool,
-    ) -> SfResult<usize> {
-        Ok(grant::remove(
-            &mut *self.lock_grants()?,
-            privilege,
-            on,
-            grantee,
-            option_only,
-        ))
+    fn revoke(&self, revokes: &[Revoke]) -> SfResult<Vec<usize>> {
+        Ok(grant::remove_all(&mut *self.lock_grants()?, revokes))
     }
 
     fn grants(&self) -> SfResult<Vec<Grant>> {

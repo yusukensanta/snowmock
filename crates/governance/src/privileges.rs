@@ -1,6 +1,8 @@
 //! Which privileges exist for which kind of object.
 //!
-//! The lists follow Snowflake's privilege reference
+//! What `ALL` grants was recorded on a Snowflake account for most kinds
+//! (`docs/internals/grants.md` lists them). The other lists follow the
+//! privilege reference
 //! (<https://docs.snowflake.com/en/user-guide/security-access-control-privileges>)
 //! and the syntax of `GRANT <privileges>`
 //! (<https://docs.snowflake.com/en/sql-reference/sql/grant-privilege>). A kind
@@ -18,18 +20,162 @@ struct Privileges {
     more: &'static [&'static str],
 }
 
+/// A table, and what a view and a materialized view have too.
 const TABLE: &[&str] = &[
+    "APPLY COMMENT",
     "APPLYBUDGET",
     "DELETE",
+    "DELETE ERROR TABLE",
     "EVOLVE SCHEMA",
     "INSERT",
+    "REBUILD",
     "REFERENCES",
     "SELECT",
+    "SELECT ERROR TABLE",
     "TRUNCATE",
     "UPDATE",
 ];
 
 const KINDS: &[Privileges] = &[
+    Privileges {
+        kind: "ACCOUNT",
+        all: &[
+            "APPLY AGGREGATION POLICY",
+            "APPLY AUTHENTICATION POLICY",
+            "APPLY BACKUP RETENTION LOCK",
+            "APPLY CONTACT",
+            "APPLY DATA MOVEMENT POLICY",
+            "APPLY FEATURE POLICY",
+            "APPLY INGRESS POLICY",
+            "APPLY JOIN POLICY",
+            "APPLY LEGAL HOLD",
+            "APPLY MAINTENANCE POLICY",
+            "APPLY MASKING POLICY",
+            "APPLY MULTI PARTY APPROVAL POLICY",
+            "APPLY PACKAGES POLICY",
+            "APPLY PASSWORD POLICY",
+            "APPLY PRIVACY POLICY",
+            "APPLY PROJECTION POLICY",
+            "APPLY RESOURCE GROUP",
+            "APPLY ROW ACCESS POLICY",
+            "APPLY SESSION POLICY",
+            "APPLY STORAGE LIFECYCLE POLICY",
+            "APPLY TAG",
+            "APPLY TOKENIZATION POLICY",
+            "ATTACH POLICY",
+            "AUDIT",
+            "BIND SERVICE ENDPOINT",
+            "CANCEL QUERY",
+            "CREATE ACCOUNT",
+            "CREATE AI GATEWAY",
+            "CREATE API INTEGRATION",
+            "CREATE APPLICATION",
+            "CREATE APPLICATION PACKAGE",
+            "CREATE CATALOG INTEGRATION",
+            "CREATE COLLABORATION",
+            "CREATE COMPUTE POOL",
+            "CREATE CUSTOM RUNTIME ENVIRONMENT",
+            "CREATE DATA CONNECTIVITY PROXY",
+            "CREATE DATABASE",
+            "CREATE DATASTREAM SYSTEM",
+            "CREATE EXTERNAL ACCESS INTEGRATION",
+            "CREATE EXTERNAL CONSUMER",
+            "CREATE EXTERNAL VOLUME",
+            "CREATE FAILOVER GROUP",
+            "CREATE INTEGRATION",
+            "CREATE KAFKA SYSTEM",
+            "CREATE LISTING",
+            "CREATE MANAGED VPC",
+            "CREATE MIGRATION",
+            "CREATE NETWORK POLICY",
+            "CREATE OPENFLOW DATA PLANE INTEGRATION",
+            "CREATE OPENFLOW DEPLOYMENT",
+            "CREATE OPENFLOW RUNTIME INTEGRATION",
+            "CREATE ORGANIZATION LISTING",
+            "CREATE POSTGRES INSTANCE",
+            "CREATE PREVIEW APPLICATION",
+            "CREATE PROVISIONED THROUGHPUT",
+            "CREATE REPLICATION GROUP",
+            "CREATE ROLE",
+            "CREATE SECURITY INTEGRATION",
+            "CREATE SHARE",
+            "CREATE SNOWFLAKE INTELLIGENCE",
+            "CREATE UPSTREAM REPOSITORY",
+            "CREATE USER",
+            "CREATE WAREHOUSE",
+            "DELETE LINEAGE",
+            "EXECUTE AGENT TASK",
+            "EXECUTE ALERT",
+            "EXECUTE AUTO CLASSIFICATION",
+            "EXECUTE DATA METRIC FUNCTION",
+            "EXECUTE MANAGED ALERT",
+            "EXECUTE MANAGED TASK",
+            "EXECUTE SPARK APPLICATION",
+            "EXECUTE TASK",
+            "IMPORT COLLABORATION",
+            "IMPORT ORGANIZATION LISTING",
+            "IMPORT ORGANIZATION USER GROUPS",
+            "IMPORT SHARE",
+            "INGEST LINEAGE",
+            "MANAGE ACCESS ON",
+            "MANAGE ACCOUNT SUPPORT CASES",
+            "MANAGE AI ACCESS BLOCKS",
+            "MANAGE APPLICATION SPECIFICATIONS",
+            "MANAGE ARTIFACT PUBLICATION",
+            "MANAGE BILLING",
+            "MANAGE BILLING SUBSCRIPTIONS",
+            "MANAGE CALLER GRANTS",
+            "MANAGE CORTEX EXTENSION SECURITY SCAN",
+            "MANAGE DATA QUALITY",
+            "MANAGE EVENT SHARING",
+            "MANAGE FIREWALL_CONFIGURATION",
+            "MANAGE GRANTS",
+            "MANAGE LISTING AUTO FULFILLMENT",
+            "MANAGE METADATA CONNECTORS",
+            "MANAGE ORGANIZATION ACCESS",
+            "MANAGE ORGANIZATION SUPPORT CASES",
+            "MANAGE POLARIS CONNECTIONS",
+            "MANAGE POSTGRES PRIVATE CONNECTIVITY",
+            "MANAGE SERVICE CALLER ACCESS",
+            "MANAGE SHARE TARGET",
+            "MANAGE TENANTS",
+            "MANAGE USER SUPPORT CASES",
+            "MANAGE VISIBILITY",
+            "MANAGE WAREHOUSES",
+            "MODIFY EVENT TABLE",
+            "MODIFY LOG EVENT LEVEL",
+            "MODIFY LOG LEVEL",
+            "MODIFY METRIC LEVEL",
+            "MODIFY SESSION LOG EVENT LEVEL",
+            "MODIFY SESSION LOG LEVEL",
+            "MODIFY SESSION METRIC LEVEL",
+            "MODIFY SESSION TRACE LEVEL",
+            "MODIFY TRACE LEVEL",
+            "MONITOR",
+            "MONITOR CORTEX EXTENSIONS",
+            "MONITOR EXECUTION",
+            "MONITOR ROLE",
+            "MONITOR SECURITY",
+            "MONITOR SPARK APPLICATION",
+            "MONITOR USAGE",
+            "MONITOR USER",
+            "OVERRIDE SHARE RESTRICTIONS",
+            "PROVISION APPLICATION",
+            "PURCHASE DATA EXCHANGE LISTING",
+            "READ AI ACCESS BLOCKS",
+            "READ PRIVATE IMAGE",
+            "READ SESSION",
+            "READ UNREDACTED AI OBSERVABILITY EVENTS TABLE",
+            "READ UNREDACTED ERROR TABLE",
+            "REPLICATE",
+            "RESOLVE ALL",
+            "SKIP CORTEX GUARD ACCOUNT ENFORCEMENT",
+            "USE AI FUNCTIONS",
+            "USE CORTEX TRAINING",
+            "VIEW LINEAGE",
+        ],
+        more: &["CREATE DATA EXCHANGE LISTING"],
+    },
     Privileges {
         kind: "ALERT",
         all: &["MONITOR", "OPERATE"],
@@ -38,15 +184,16 @@ const KINDS: &[Privileges] = &[
     Privileges {
         kind: "DATABASE",
         all: &[
+            "APPLY COMMENT",
             "APPLYBUDGET",
             "CREATE DATABASE ROLE",
             "CREATE SCHEMA",
+            "EXECUTE AUTO CLASSIFICATION",
             "MODIFY",
             "MONITOR",
             "USAGE",
         ],
         more: &[
-            "EXECUTE AUTO CLASSIFICATION",
             "IMPORTED PRIVILEGES",
             "MANAGE DATA QUALITY",
             "MANAGE GRANTS",
@@ -102,12 +249,12 @@ const KINDS: &[Privileges] = &[
     },
     Privileges {
         kind: "MASKING POLICY",
-        all: &[],
-        more: &["APPLY"],
+        all: &["APPLY"],
+        more: &[],
     },
     Privileges {
         kind: "MATERIALIZED VIEW",
-        all: &["APPLYBUDGET", "REFERENCES", "SELECT"],
+        all: TABLE,
         more: &[],
     },
     Privileges {
@@ -117,7 +264,7 @@ const KINDS: &[Privileges] = &[
     },
     Privileges {
         kind: "PIPE",
-        all: &["APPLYBUDGET", "MONITOR", "OPERATE"],
+        all: &["APPLY COMMENT", "APPLYBUDGET", "MONITOR", "OPERATE"],
         more: &[],
     },
     Privileges {
@@ -132,49 +279,111 @@ const KINDS: &[Privileges] = &[
     },
     Privileges {
         kind: "ROW ACCESS POLICY",
-        all: &[],
-        more: &["APPLY"],
+        all: &["APPLY"],
+        more: &[],
     },
     Privileges {
         kind: "SCHEMA",
         all: &[
             "ADD SEARCH OPTIMIZATION",
+            "ADD SEMANTIC VIEW MATERIALIZATION",
+            "APPLY COMMENT",
             "APPLYBUDGET",
+            "CREATE AGENT",
+            "CREATE AGENT TASK",
+            "CREATE AGGREGATION POLICY",
             "CREATE ALERT",
+            "CREATE APPLICATION SERVICE",
+            "CREATE ARTIFACT REPOSITORY",
+            "CREATE AUTHENTICATION POLICY",
+            "CREATE BACKUP POLICY",
+            "CREATE BACKUP SET",
+            "CREATE COLLABORATION CODE OFFERING",
+            "CREATE COLLABORATION DATA OFFERING",
+            "CREATE COLLABORATION TEMPLATE OFFERING",
+            "CREATE CONTACT",
+            "CREATE CORTEX EXTENSION",
+            "CREATE CORTEX SEARCH SERVICE",
+            "CREATE DATA METRIC FUNCTION",
+            "CREATE DATA MOVEMENT POLICY",
+            "CREATE DATA MOVEMENT RULE",
+            "CREATE DATASET",
+            "CREATE DBT PROJECT",
+            "CREATE DCM PROJECT",
             "CREATE DYNAMIC TABLE",
             "CREATE EVENT TABLE",
+            "CREATE EXPERIMENT",
+            "CREATE EXTERNAL AGENT",
+            "CREATE EXTERNAL MCP SERVER",
             "CREATE EXTERNAL TABLE",
+            "CREATE FEATURE POLICY",
             "CREATE FILE FORMAT",
             "CREATE FUNCTION",
+            "CREATE GATEWAY",
+            "CREATE GIT REPOSITORY",
+            "CREATE HTTP RULE",
+            "CREATE HYBRID TABLE",
             "CREATE ICEBERG TABLE",
+            "CREATE IMAGE REPOSITORY",
+            "CREATE INGRESS POLICY",
+            "CREATE INTERACTIVE TABLE",
+            "CREATE JOIN POLICY",
+            "CREATE MAINTENANCE POLICY",
+            "CREATE MANAGED MCP SERVER",
             "CREATE MASKING POLICY",
             "CREATE MATERIALIZED VIEW",
+            "CREATE MCP SERVER",
+            "CREATE METADATA CONNECTOR",
+            "CREATE MODEL",
+            "CREATE MODEL MONITOR",
+            "CREATE MULTI PARTY APPROVAL POLICY",
             "CREATE NETWORK RULE",
+            "CREATE NOTEBOOK",
+            "CREATE NOTEBOOK PROJECT",
+            "CREATE ONLINE FEATURE TABLE",
+            "CREATE OPENFLOW CONNECTOR",
+            "CREATE OPENFLOW RUNTIME",
+            "CREATE PACKAGES POLICY",
+            "CREATE PASSWORD POLICY",
             "CREATE PIPE",
+            "CREATE PRIVACY POLICY",
             "CREATE PROCEDURE",
+            "CREATE PROJECTION POLICY",
+            "CREATE RESOURCE GROUP",
+            "CREATE RESTRICTED SESSION SCOPE",
             "CREATE ROW ACCESS POLICY",
             "CREATE SECRET",
+            "CREATE SEMANTIC VIEW",
             "CREATE SEQUENCE",
+            "CREATE SERVICE",
+            "CREATE SERVICE CLASS",
+            "CREATE SESSION POLICY",
+            "CREATE SNAPSHOT",
             "CREATE STAGE",
+            "CREATE STORAGE LIFECYCLE POLICY",
             "CREATE STREAM",
+            "CREATE STREAMLIT",
             "CREATE TABLE",
             "CREATE TAG",
             "CREATE TASK",
+            "CREATE TEMPORARY TABLE",
+            "CREATE TOKENIZATION POLICY",
+            "CREATE TYPE",
+            "CREATE VARIABLE",
             "CREATE VIEW",
+            "CREATE WORKSPACE",
+            "CREATE ZEROCOPY CONNECTOR",
+            "EXECUTE AUTO CLASSIFICATION",
             "MODIFY",
             "MONITOR",
             "USAGE",
         ],
-        more: &[
-            "EXECUTE AUTO CLASSIFICATION",
-            "MANAGE DATA QUALITY",
-            "MANAGE GRANTS",
-        ],
+        more: &["MANAGE DATA QUALITY", "MANAGE GRANTS"],
     },
     Privileges {
         kind: "SECRET",
-        all: &[],
-        more: &["MODIFY", "READ", "USAGE"],
+        all: &["MODIFY", "READ", "USAGE"],
+        more: &[],
     },
     Privileges {
         kind: "SEQUENCE",
@@ -189,16 +398,16 @@ const KINDS: &[Privileges] = &[
     Privileges {
         kind: "TABLE",
         all: TABLE,
-        more: &["SELECT ERROR TABLE"],
+        more: &[],
     },
     Privileges {
         kind: "TAG",
-        all: &[],
-        more: &["APPLY", "READ"],
+        all: &["APPLY", "APPLYBUDGET", "MODIFY", "MONITOR", "READ"],
+        more: &[],
     },
     Privileges {
         kind: "TASK",
-        all: &["APPLYBUDGET", "MONITOR", "OPERATE"],
+        all: &["APPLY COMMENT", "APPLYBUDGET", "MONITOR", "OPERATE"],
         more: &[],
     },
     Privileges {
@@ -212,66 +421,39 @@ const KINDS: &[Privileges] = &[
     },
     Privileges {
         kind: "VIEW",
-        all: &["REFERENCES", "SELECT"],
+        all: &[
+            "APPLY COMMENT",
+            "APPLYBUDGET",
+            "DELETE",
+            "DELETE ERROR TABLE",
+            "EVOLVE SCHEMA",
+            "INSERT",
+            "REBUILD",
+            "REFERENCES",
+            "SELECT",
+            "SELECT ERROR TABLE",
+            "TRUNCATE",
+            "UPDATE",
+            "VIEW EXPANDED QUERY PROFILE",
+        ],
         more: &[],
     },
     Privileges {
         kind: "WAREHOUSE",
-        all: &["APPLYBUDGET", "MODIFY", "MONITOR", "OPERATE", "USAGE"],
-        more: &["MANAGE ATTACHED TABLES"],
+        all: &[
+            "APPLYBUDGET",
+            "MANAGE ATTACHED TABLES",
+            "MODIFY",
+            "MONITOR",
+            "OPERATE",
+            "USAGE",
+        ],
+        more: &[],
     },
 ];
 
-/// Privileges of a stage. Which of them `ALL` grants depends on whether the
-/// stage is internal (`READ`, `WRITE`) or external (`USAGE`).
+/// Privileges of a stage. `ALL` grants `USAGE` only on an external stage.
 const STAGE: &[&str] = &["READ", "USAGE", "WRITE"];
-
-/// Global privileges (`ON ACCOUNT`) with a fixed name. A privilege to create
-/// something (`CREATE <type>`) is accepted for any type, here and on a schema.
-const ACCOUNT: &[&str] = &[
-    "APPLY AGGREGATION POLICY",
-    "APPLY AUTHENTICATION POLICY",
-    "APPLY JOIN POLICY",
-    "APPLY MASKING POLICY",
-    "APPLY PACKAGES POLICY",
-    "APPLY PASSWORD POLICY",
-    "APPLY PRIVACY POLICY",
-    "APPLY PROJECTION POLICY",
-    "APPLY ROW ACCESS POLICY",
-    "APPLY SESSION POLICY",
-    "APPLY TAG",
-    "ATTACH POLICY",
-    "AUDIT",
-    "BIND SERVICE ENDPOINT",
-    "CANCEL QUERY",
-    "EXECUTE ALERT",
-    "EXECUTE DATA METRIC FUNCTION",
-    "EXECUTE MANAGED ALERT",
-    "EXECUTE MANAGED TASK",
-    "EXECUTE TASK",
-    "IMPORT ORGANIZATION LISTING",
-    "IMPORT SHARE",
-    "MANAGE ACCOUNT SUPPORT CASES",
-    "MANAGE DATA QUALITY",
-    "MANAGE GRANTS",
-    "MANAGE USER SUPPORT CASES",
-    "MANAGE WAREHOUSES",
-    "MODIFY LOG LEVEL",
-    "MODIFY METRIC LEVEL",
-    "MODIFY SESSION LOG LEVEL",
-    "MODIFY SESSION METRIC LEVEL",
-    "MODIFY SESSION TRACE LEVEL",
-    "MODIFY TRACE LEVEL",
-    "MONITOR",
-    "MONITOR EXECUTION",
-    "MONITOR SECURITY",
-    "MONITOR USAGE",
-    "OVERRIDE SHARE RESTRICTIONS",
-    "PURCHASE DATA EXCHANGE LISTING",
-    "READ SESSION",
-    "RESOLVE ALL",
-    "VIEW LINEAGE",
-];
 
 fn find(kind: &str) -> Option<&'static Privileges> {
     KINDS.iter().find(|k| k.kind == kind)
@@ -281,19 +463,34 @@ fn find(kind: &str) -> Option<&'static Privileges> {
 /// any other kind is refused as not supported.
 #[must_use]
 pub fn knows(kind: &str) -> bool {
-    kind == "ACCOUNT" || kind == "STAGE" || find(kind).is_some()
+    kind == "STAGE" || find(kind).is_some()
 }
 
-/// Whether `privilege` (upper-case, single spaces) can be granted on an object
-/// of `kind`.
+/// How a privilege and a kind of object go together.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fit {
+    /// The privilege can be granted on the kind.
+    Grantable,
+    /// It is a privilege, of other kinds.
+    OtherKind,
+    /// `CREATE <type>` of a type that no kind has a privilege for.
+    NoSuchType,
+    /// No kind has it: not a privilege at all, as far as snowmock knows.
+    NoSuchPrivilege,
+}
+
+/// How `privilege` (upper-case, single spaces) goes with an object of `kind`.
 #[must_use]
-pub fn grantable(kind: &str, privilege: &str) -> bool {
-    let creates = privilege.starts_with("CREATE ") && privilege.len() > "CREATE ".len();
-    match kind {
-        "ACCOUNT" => creates || ACCOUNT.contains(&privilege),
-        "STAGE" => STAGE.contains(&privilege),
-        "SCHEMA" if creates => true,
-        _ => find(kind).is_some_and(|k| k.all.contains(&privilege) || k.more.contains(&privilege)),
+pub fn fit(kind: &str, privilege: &str) -> Fit {
+    let of = |k: &Privileges| k.all.contains(&privilege) || k.more.contains(&privilege);
+    if (kind == "STAGE" && STAGE.contains(&privilege)) || find(kind).is_some_and(of) {
+        Fit::Grantable
+    } else if STAGE.contains(&privilege) || KINDS.iter().any(of) {
+        Fit::OtherKind
+    } else if privilege.starts_with("CREATE ") {
+        Fit::NoSuchType
+    } else {
+        Fit::NoSuchPrivilege
     }
 }
 
@@ -302,7 +499,7 @@ pub fn grantable(kind: &str, privilege: &str) -> bool {
 #[must_use]
 pub fn all(kind: &str, external: bool) -> Option<&'static [&'static str]> {
     match kind {
-        "STAGE" if external => Some(&["USAGE"]),
+        "STAGE" if external => Some(STAGE),
         "STAGE" => Some(&["READ", "WRITE"]),
         _ => find(kind).map(|k| k.all).filter(|all| !all.is_empty()),
     }
@@ -321,25 +518,33 @@ mod tests {
             assert!(!k.all.contains(&"OWNERSHIP") && !k.more.contains(&"OWNERSHIP"));
         }
         assert!(KINDS.is_sorted_by_key(|k| k.kind));
-        assert!(ACCOUNT.is_sorted());
     }
 
     #[test]
     fn privileges_by_kind() {
-        assert!(grantable("TABLE", "SELECT"));
-        assert!(!grantable("TABLE", "USAGE"));
-        assert!(grantable("SCHEMA", "CREATE TABLE"));
-        assert!(grantable("SCHEMA", "CREATE SOMETHING NEW"));
-        assert!(!grantable("SCHEMA", "CREATE "));
-        assert!(grantable("ACCOUNT", "CREATE WAREHOUSE"));
-        assert!(grantable("ACCOUNT", "MANAGE GRANTS"));
-        assert!(!grantable("DATABASE", "CREATE TABLE"));
-        assert!(!grantable("ROLE", "USAGE"));
+        for (kind, privilege, expected) in [
+            ("TABLE", "SELECT", Fit::Grantable),
+            ("TABLE", "USAGE", Fit::OtherKind),
+            ("TABLE", "CREATE TABLE", Fit::OtherKind),
+            ("TABLE", "FLY", Fit::NoSuchPrivilege),
+            ("VIEW", "DELETE", Fit::Grantable),
+            ("STAGE", "READ", Fit::Grantable),
+            ("STAGE", "SELECT", Fit::OtherKind),
+            ("SCHEMA", "CREATE TABLE", Fit::Grantable),
+            ("SCHEMA", "CREATE WAREHOUSE", Fit::OtherKind),
+            ("SCHEMA", "CREATE BANANA", Fit::NoSuchType),
+            ("SCHEMA", "CREATE ", Fit::NoSuchType),
+            ("ACCOUNT", "CREATE WAREHOUSE", Fit::Grantable),
+            ("ACCOUNT", "CREATE TABLE", Fit::OtherKind),
+            ("ACCOUNT", "CREATE BANANA", Fit::NoSuchType),
+            ("ACCOUNT", "MANAGE GRANTS", Fit::Grantable),
+            ("DATABASE", "CREATE DATABASE ROLE", Fit::Grantable),
+        ] {
+            assert_eq!(fit(kind, privilege), expected, "{privilege} on {kind}");
+        }
         assert!(!knows("ROLE"));
-        assert_eq!(all("VIEW", false), Some(&["REFERENCES", "SELECT"][..]));
-        assert_eq!(all("STAGE", true), Some(&["USAGE"][..]));
+        assert_eq!(all("STAGE", true), Some(&["READ", "USAGE", "WRITE"][..]));
         assert_eq!(all("STAGE", false), Some(&["READ", "WRITE"][..]));
-        assert_eq!(all("TAG", false), None);
-        assert_eq!(all("ACCOUNT", false), None);
+        assert_eq!(all("NETWORK POLICY", false), None);
     }
 }

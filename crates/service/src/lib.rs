@@ -795,9 +795,9 @@ impl Service {
                     turn: Cell::new(turn),
                 };
                 let around = (session.user.as_str(), &self.stages, &session.txn);
-                let account = &session.account;
                 let (out, asked) =
-                    grant_exec::run(&mut exec, other, around, account, mode).map_err(with_id)?;
+                    grant_exec::run(&mut exec, other, around, mode, &session.account)
+                        .map_err(with_id)?;
                 transfer = asked;
                 (out.columns, out.rows, out.scan)
             }

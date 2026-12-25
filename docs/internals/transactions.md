@@ -19,6 +19,7 @@ A table version is a list of partitions ([micro-partitions](micro-partitions.md)
    - `BEGIN` opens one; in an open one it changes nothing.
    - `COMMIT` and `ROLLBACK` end it; without one they succeed and do nothing.
    - `CREATE`, `ALTER`, `DROP`, `UNDROP` and `TRUNCATE TABLE` commit an open transaction first.
+   - `GRANT` and `REVOKE` do nothing to it, and are not undone with it ([grants](grants.md)).
    - With `AUTOCOMMIT` off, any other statement that reads or changes tables or the catalog opens one. `SET`, `USE`, `ALTER SESSION` and a `SELECT` of constants don't.
    - `ALTER SESSION SET AUTOCOMMIT = TRUE` (or `UNSET AUTOCOMMIT`) commits an open transaction, as a driver expects when autocommit is turned back on.
 3. A session's statements write through `Recording`, a wrapper around the metadata store. While a transaction is open, it remembers for each table whose partitions change: the partitions each change added and removed, and the files recorded in the load history ([stages](stages.md)). So `INSERT`, `UPDATE`, `DELETE` and `COPY INTO` are all covered without knowing about transactions, and so is any statement added later that changes a table through the store.
@@ -45,6 +46,7 @@ Run on 2026-12-25 against Snowflake 10.44, in one Snowflake Scripting block for 
 - `BEGIN; INSERT …; BEGIN; INSERT …; ROLLBACK;` leaves 0 rows: a second `BEGIN` opens no second transaction, and the `ROLLBACK` undoes both inserts. snowmock does the same.
 - `BEGIN; INSERT …; TRUNCATE TABLE t; ROLLBACK;` leaves 0 rows: the `TRUNCATE` commits the transaction and is not undone. snowmock does the same.
 - `BEGIN; INSERT …; CREATE OR REPLACE TABLE u (…); ROLLBACK;` leaves 1 row: DDL commits the open transaction. snowmock does the same.
+- `BEGIN; INSERT …; GRANT SELECT ON TABLE t TO ROLE r; ROLLBACK;` leaves 0 rows and the grant: `GRANT` and `REVOKE` neither commit the open transaction nor belong to it. snowmock does the same.
 - `ALTER SESSION SET AUTOCOMMIT` can't be run in a scripting block (`090246`, `25000`), so the autocommit cases below need a driver session.
 
 ## Not verified against Snowflake
