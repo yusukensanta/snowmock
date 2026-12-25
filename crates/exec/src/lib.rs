@@ -488,10 +488,10 @@ impl Engine {
             let counter = Arc::new(ScanCounter::default());
             let ctx = context(&read, &tables, &counter, &time)?;
             sequence::register(&ctx, sequences);
-            let written = positions
+            let written: Vec<ColumnSpec> = positions
                 .iter()
-                .map(|&i| arrow_type(target.columns[i].ty))
-                .collect::<SfResult<Vec<_>>>()?;
+                .map(|&i| target.columns[i].clone())
+                .collect();
             let plan = Plan::new(&ctx, &sql, &time.time_zone, &written).await?;
             Ok((plan, target, positions, time, counter))
         };
@@ -879,8 +879,12 @@ async fn plan(
     ctx: &SessionContext,
     sql: &str,
     time_zone: &str,
-    columns: &[DataType],
+    columns: &[ColumnSpec],
 ) -> SfResult<DataFrame> {
+    let types = columns
+        .iter()
+        .map(|column| arrow_type(column.ty))
+        .collect::<SfResult<Vec<_>>>()?;
     let start = ctx
         .state_ref()
         .read()
@@ -900,9 +904,9 @@ async fn plan(
         .and_then(aggregates::retype)
         .and_then(plan_widths::widest)
         .and_then(coerce::rewrite)
-        .and_then(|p| ltz::rewrite(p, time_zone, columns))
+        .and_then(|p| ltz::rewrite(p, time_zone, &types))
         .and_then(format_funcs::with_fractions)
-        .and_then(|p| as_text::exact_cells(p, columns))
+        .and_then(|p| as_text::exact_cells(p, columns, &types))
         .map_err(|e| engine_error(&e))?;
     Ok(DataFrame::new(state, plan))
 }
@@ -919,7 +923,7 @@ impl Plan {
         ctx: &SessionContext,
         sql: &str,
         time_zone: &str,
-        columns: &[DataType],
+        columns: &[ColumnSpec],
     ) -> SfResult<Self> {
         let df = plan(ctx, sql, time_zone, columns).await?;
         let schema = Arc::new(df.schema().as_arrow().clone());
