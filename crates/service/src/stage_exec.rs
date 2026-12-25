@@ -12,6 +12,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write;
 
 use snowmock_catalog::object_types::{self, ObjectType};
+use snowmock_catalog::parameters;
 use snowmock_catalog::{CatalogObject, LoadedFile, Table};
 use snowmock_core::{SfError, SfResult, SfType, Timestamp, Value, civil};
 use snowmock_exec::load::{self, Compression, CsvFormat};
@@ -24,6 +25,7 @@ use snowmock_storage::stage::{StageStore, StagedFile};
 use snowmock_storage::stage::{parquet_schema, read_parquet};
 
 use crate::catalog_exec::{CatalogExec, Output};
+use crate::txn::Transaction;
 use crate::{Bind, Column, Mode, Service};
 
 /// What a `PUT` answers: where the driver uploads the files, and how.
@@ -1316,6 +1318,54 @@ fn bound(options: Options, binds: &BTreeMap<usize, Bind>) -> SfResult<Options> {
         .collect()
 }
 
+/// What a statement means for the session's transaction, before it runs:
+/// `BEGIN`, `COMMIT` and `ROLLBACK` are done here, and their result returned.
+/// A statement that changes the catalog first commits an open transaction,
+/// as on Snowflake. With `AUTOCOMMIT` off, any other statement opens one.
+fn transaction(
+    exec: &CatalogExec<'_>,
+    compiled: &Compiled,
+    txn: &Transaction,
+) -> SfResult<Option<Output>> {
+    let done = || Ok(Some(Output::status("Statement executed successfully.")));
+    match compiled {
+        Compiled::Begin => {
+            txn.begin()?;
+            done()
+        }
+        Compiled::EndTransaction { commit: true } => {
+            txn.commit()?;
+            done()
+        }
+        Compiled::EndTransaction { commit: false } => {
+            txn.rollback(exec.store)?;
+            done()
+        }
+        Compiled::CreateDatabase { .. }
+        | Compiled::CreateSchema { .. }
+        | Compiled::CreateTable { .. }
+        | Compiled::CreateObject { .. }
+        | Compiled::AlterTable { .. }
+        | Compiled::AlterObject { .. }
+        | Compiled::Drop { .. }
+        | Compiled::DropObject { .. }
+        | Compiled::UndropObject { .. }
+        | Compiled::Truncate { .. } => {
+            txn.commit()?;
+            Ok(None)
+        }
+        // The session's own state.
+        Compiled::Use(_) | Compiled::ShowParameters { .. } => Ok(None),
+        _ => {
+            let autocommit = parameters::effective(exec.session_parameters, "AUTOCOMMIT");
+            if autocommit.as_deref() == Some("false") {
+                txn.begin()?;
+            }
+            Ok(None)
+        }
+    }
+}
+
 /// The result of a statement that has no rows and no columns of its own.
 fn nothing() -> Output {
     Output {
@@ -1331,10 +1381,14 @@ fn nothing() -> Output {
 pub(crate) fn run(
     exec: &mut CatalogExec<'_>,
     compiled: Compiled,
-    user: &str,
-    stages: &StageStore,
+    (user, stages, txn): (&str, &StageStore, &Transaction),
     mode: Mode,
 ) -> SfResult<(Output, Option<Transfer>)> {
+    if mode == Mode::Execute
+        && let Some(done) = transaction(exec, &compiled, txn)?
+    {
+        return Ok((done, None));
+    }
     let output = match (compiled, mode) {
         (Compiled::Put(put), _) => {
             let upload = exec.put(&put, user)?;

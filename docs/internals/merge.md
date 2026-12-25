@@ -59,7 +59,7 @@ These two are a `MERGE` with one clause, and run through the same code (`merge.r
 ## Differences
 
 - A `MERGE` writes every row of the table into new partitions, also the rows it doesn't change, and holds the joined rows in memory. Snowflake replaces only the partitions that hold changed rows.
-- No transactions: a `MERGE` is its own version, and a `ROLLBACK` doesn't bring back what it changed.
+- A `MERGE` is its own version, written immediately, also inside a transaction; a `ROLLBACK` takes its change back out ([transactions](transactions.md)).
 - A concurrent statement makes a `MERGE` start again, so its expressions can be evaluated more than once; Snowflake locks the table instead.
 - With `ERROR_ON_NONDETERMINISTIC_MERGE = FALSE`, and in an `UPDATE … FROM` by default, snowmock uses the first joined row that a clause takes. Snowflake doesn't define which one it uses, so the result can differ.
 - `UPDATE … FROM` and `DELETE … USING` take one source, a table or a subquery. Several sources (`from a, b`) and a join among them are refused with `SNOWMOCK-0001` (#420), and so is the target's own name as the source without an alias (`update t set … from t`); what Snowflake answers there isn't recorded.
