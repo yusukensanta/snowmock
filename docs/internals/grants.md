@@ -56,7 +56,7 @@ Both statements report the `statementTypeId` recorded for `GRANT ROLE` and `REVO
 - Kinds without a privilege list (most of the newer object types) take no grants (`SNOWMOCK-0001`). A privilege that Snowflake has and snowmock doesn't know fails with `001003`, as if it were no privilege. `ALL` on a network policy is refused.
 - `003008` names the type `TABLE` for every kind of table and view, and `POLICY` for a masking or row access policy. That is recorded for a table, a view and a masking policy only.
 - "Does not exist" errors end after "not authorized." Snowflake adds a sentence about the privileges the primary role needs.
-- Functions and procedures take no grants (`SNOWMOCK-0001`): their name in `SHOW GRANTS` includes the return type, which snowmock doesn't keep (#432). For the same reason `SHOW GRANTS TO ROLE` leaves out the functions a role owns.
+- Functions and procedures take no grants (`SNOWMOCK-0001`): their name in `SHOW GRANTS` includes the return type, which snowmock doesn't put there yet (#432). For the same reason `SHOW GRANTS TO ROLE` leaves out the functions a role owns.
 - Grants on a dropped object are gone, and `UNDROP` doesn't bring them back. Snowflake's come back (recorded for a table, #439).
 - Without `MANAGE GRANTS`, a role in Snowflake can give away a view (`003645` otherwise), or use `COPY CURRENT GRANTS` (`003001` otherwise), only if the new owner is a role that its session has too. snowmock doesn't check that.
 - `SHOW GRANTS ON ACCOUNT` lists only what was granted. Snowflake also lists the privileges its system roles have from the start. In the same way the forms for roles leave out that the system roles are granted to each other; the test for a cycle knows it.

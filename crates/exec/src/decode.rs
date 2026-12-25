@@ -28,6 +28,14 @@ impl ExprPlanner for Planner {
         if expr.func.name() != NAME {
             return Ok(PlannerResult::Original(expr));
         }
+        // The query rewrite leaves a longer call only when the subject has a
+        // new value each time it is evaluated.
+        if expr.args.len() > 2 {
+            return Err(DataFusionError::External(Box::new(SfError::not_supported(
+                "DECODE of a value that is new each time (a sequence, RANDOM) \
+                     with a search value that is NULL or no literal",
+            ))));
+        }
         Err(DataFusionError::External(Box::new(SfError::new(
             "000938",
             "22023",

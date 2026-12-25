@@ -350,3 +350,38 @@ fn dates_past_the_engines_calendar_fail_and_dont_panic() {
     let e = rows(&s, "select '9223372036854775808000000000'::date").unwrap_err();
     assert_eq!(e.code, "100040", "{}", e.message);
 }
+
+/// Recorded on Snowflake 10.44 on 2026-12-25. The text of the number is a date.
+#[test]
+fn a_number_is_no_date_in_a_values_list() {
+    let s = session();
+    s.0.execute(
+        &s.1,
+        "create table c (i int, d date, t time, n timestamp_ntz, l timestamp_ltz)",
+    )
+    .unwrap();
+    for (values, ty) in [
+        ("(d) values (19000)", "DATE"),
+        ("(d) values (19000::float)", "DATE"),
+        ("(d) values (null::int)", "DATE"),
+        ("(d) values (1 + 1)", "DATE"),
+        ("(d) values (iff(true, 19000, null))", "DATE"),
+        ("(d) values (19000), (null)", "DATE"),
+        ("(d) values ('2026-12-25'), (19000)", "DATE"),
+        ("(d) values (19000), ('2026-12-25')", "DATE"),
+        ("(i, d) values (1, '2026-12-25'), (2, 19000)", "DATE"),
+        ("(d) select 19000", "DATE"),
+        ("(t) values (3600)", "TIME(9)"),
+        ("(n) values (1798178400)", "TIMESTAMP_NTZ(9)"),
+        ("(l) values (1798178400)", "TIMESTAMP_LTZ(9)"),
+        ("(n) values (1798178400.5)", "TIMESTAMP_NTZ(9)"),
+    ] {
+        let e = rows(&s, &format!("insert into c {values}")).unwrap_err();
+        assert_eq!(e.code, "002023", "{values}: {}", e.message);
+        assert!(e.message.contains(&format!("expecting {ty} but got ")));
+        assert!(e.message.contains(" for column "), "{}", e.message);
+    }
+    for values in ["('19000')", "(19000::varchar)", "(null)"] {
+        rows(&s, &format!("insert into c (d) values {values}")).unwrap();
+    }
+}

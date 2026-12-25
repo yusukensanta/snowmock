@@ -15,6 +15,7 @@ pub mod object;
 pub mod object_types;
 pub mod parameters;
 pub mod partition;
+pub mod routine;
 pub mod sequence;
 pub mod show;
 pub mod sqlite;
@@ -25,8 +26,8 @@ pub use grant::{CurrentGrants, Grant, Grantee, NewOwner, Revoke, Securable};
 pub use load::LoadedFile;
 pub use memory::MemoryStore;
 pub use model::{
-    ColumnDef, CreateMode, Created, Database, Identity, Schema, Table, TableKind, already_exists,
-    does_not_exist,
+    Changed, ColumnDef, CreateMode, Created, Database, Identity, Schema, Table, TableKind,
+    already_exists, does_not_exist,
 };
 pub use object::{CatalogObject, ObjectKey};
 pub use object_types::{ObjectType, Scope, Verb};
@@ -89,9 +90,15 @@ mod conformance {
                     id: 2,
                     default: Some("'n/a'".into()),
                     comment: Some("free text".into()),
+                    declared: Some("STRING(30)".into()),
                     ..ColumnDef::new("NOTE", SfType::Varchar { length: 30 })
                 },
             ],
+            changed: Some(Changed {
+                altered_on: Timestamp::from_micros(5),
+                ddl_on: Timestamp::from_micros(4),
+                ddl_by: Some("ALICE".into()),
+            }),
         }
     }
 
@@ -219,6 +226,36 @@ mod conformance {
         store
             .create_table(table("U", "S", "OTHER"), CreateMode::Fail)
             .unwrap();
+
+        store
+            .create_table(table("U", "S", "TOUCHED"), CreateMode::Fail)
+            .unwrap();
+        let touched = ("U", "S", "TOUCHED");
+        store
+            .touch_table(touched, Timestamp::from_micros(9))
+            .unwrap();
+        let found = store.table("U", "S", "TOUCHED").unwrap().unwrap();
+        let mut expected = table("U", "S", "TOUCHED");
+        expected.changed.as_mut().unwrap().altered_on = Timestamp::from_micros(9);
+        assert_eq!(found, expected);
+        store
+            .touch_table(("U", "S", "GONE"), Timestamp::from_micros(9))
+            .unwrap();
+        // An earlier time doesn't take the later one back.
+        store
+            .touch_table(touched, Timestamp::from_micros(7))
+            .unwrap();
+        store
+            .update_table(touched, table("U", "S", "TOUCHED"))
+            .unwrap();
+        assert_eq!(
+            store.table("U", "S", "TOUCHED").unwrap(),
+            Some(expected.clone())
+        );
+        store.replace_defaults("'n/a'", "'none'").unwrap();
+        expected.columns[1].default = Some("'none'".into());
+        assert_eq!(store.table("U", "S", "TOUCHED").unwrap(), Some(expected));
+        assert!(store.drop_table("U", "S", "TOUCHED").unwrap());
 
         let mut t = table("U", "S", "T");
         t.columns.push(ColumnDef::new("EXTRA", SfType::Boolean));
@@ -1041,6 +1078,36 @@ mod conformance {
             store.table("P", "S", "T").unwrap(),
             Some(table("P", "S", "T"))
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_without_the_last_changes_is_read() {
+        let dir = std::env::temp_dir().join(format!("snowmock-old-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("metadata.sqlite3");
+        let _ = std::fs::remove_file(&path);
+        let old = rusqlite::Connection::open(&path).unwrap();
+        old.execute_batch(
+            "CREATE TABLE databases (name TEXT PRIMARY KEY, created_on INTEGER NOT NULL, \
+             owner TEXT NOT NULL, comment TEXT, transient INTEGER NOT NULL);
+             CREATE TABLE schemas (database TEXT NOT NULL, name TEXT NOT NULL, \
+             created_on INTEGER NOT NULL, owner TEXT NOT NULL, comment TEXT, \
+             transient INTEGER NOT NULL, PRIMARY KEY (database, name));
+             CREATE TABLE tables (database TEXT NOT NULL, schema TEXT NOT NULL, \
+             name TEXT NOT NULL, kind TEXT NOT NULL, created_on INTEGER NOT NULL, \
+             owner TEXT NOT NULL, comment TEXT, columns TEXT NOT NULL, \
+             PRIMARY KEY (database, schema, name));
+             INSERT INTO databases VALUES ('D', 1, 'R', NULL, 0);
+             INSERT INTO schemas VALUES ('D', 'S', 1, 'R', NULL, 0);
+             INSERT INTO tables VALUES ('D', 'S', 'T', 'TABLE', 1, 'R', NULL, '[]');",
+        )
+        .unwrap();
+        drop(old);
+        for _ in 0..2 {
+            let store = SqliteStore::open(&path).unwrap();
+            assert_eq!(store.table("D", "S", "T").unwrap().unwrap().changed, None);
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
