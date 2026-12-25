@@ -23,7 +23,7 @@ def conn(connect):
 
 @pytest.fixture
 def cur(conn):
-    """A cursor over a fresh `orders` table of four rows, written by two INSERTs."""
+    """A cursor over a fresh `orders` table of four rows, written by two `INSERT` statements."""
     cur = conn.cursor()
     cur.execute(
         """create or replace table orders (
