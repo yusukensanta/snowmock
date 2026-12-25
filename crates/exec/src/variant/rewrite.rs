@@ -272,6 +272,16 @@ fn check_expr(expr: &Expr, schema: &DFSchema) -> Result<()> {
     expr.apply(|e| {
         match e {
             Expr::Alias(_) | Expr::IsNull(_) | Expr::IsNotNull(_) => {}
+            // The six columns of a FLATTEN each evaluate its input: they must
+            // all see the same value.
+            Expr::ScalarFunction(f)
+                if f.func.name() == super::flatten::FLATTEN
+                    && f.args.first().is_some_and(Expr::is_volatile) =>
+            {
+                return Err(refused(
+                    "FLATTEN of a value that changes each time it is read",
+                ));
+            }
             Expr::ScalarFunction(f) if ours(f.func.name()) || PASS.contains(&f.func.name()) => {}
             Expr::AggregateFunction(f)
                 if f.func.name() == "count"
