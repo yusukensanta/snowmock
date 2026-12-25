@@ -37,7 +37,7 @@ These three types build on the generic object store ([generic-objects.md](generi
 - Whether negative values are allowed is recorded only for `AUTO_SUSPEND`, `DAYS_TO_EXPIRY`, `MAX_CONCURRENCY_LEVEL` and `STATEMENT_QUEUED_TIMEOUT_IN_SECONDS`. snowmock treats `MINS_TO_UNLOCK` and `MINS_TO_BYPASS_MFA` like `DAYS_TO_EXPIRY` (any 32-bit integer). Ranges of the parameters a warehouse carries (statement timeouts, concurrency) are parameter rules, shared with users and login (see [parameters.md](parameters.md)).
 - There is no RBAC yet:
   - System roles (`ACCOUNTADMIN`, `SYSADMIN`, …) are not listed.
-  - `is_default`, `is_inherited` and the grant counts are always `N`/0.
+  - `is_default` and `is_inherited` are always `N`. The three counters of `SHOW ROLES` count the stored grants ([grants](grants.md)), which nothing checks.
   - The logged-in user does not appear in `SHOW USERS`.
 - `USE WAREHOUSE` / `USE ROLE` do not check that the object exists.
 - The last-login, expiry and lock columns are always NULL. The MFA and PAT flags are `false`.

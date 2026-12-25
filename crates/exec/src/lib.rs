@@ -8,8 +8,8 @@
 //! see `snowmock_sql::SqlQuery`) and converts the Arrow results to snowmock
 //! values with Snowflake column types. It also prepares `INSERT` data: casting
 //! source rows to the target columns' types and writing new partitions.
-//! For `DELETE` and `UPDATE` it writes the rows of the table's next version
-//! ([`Engine::rewrite_as`]).
+//! For `DELETE`, `UPDATE` and `MERGE` it writes the rows of the table's next
+//! version ([`Engine::merge_as`]).
 //!
 //! The API is synchronous, like the service that calls it. DataFusion and the
 //! object store are async, so the engine owns a small Tokio runtime and waits
@@ -19,6 +19,7 @@
 mod aggregates;
 mod arith;
 mod as_text;
+mod assign;
 mod average;
 mod branches;
 mod cast;
@@ -105,6 +106,7 @@ use snowmock_core::{SfError, SfResult, SfType, Timestamp, Value};
 use snowmock_storage::{PartitionInfo, PartitionStore};
 use tokio::runtime::Handle;
 
+pub use assign::Target;
 pub use held::{HeldColumn, HeldTable};
 pub use merge::{Merge, MergeAction, Merged};
 pub use sequence::Sequences;
@@ -194,28 +196,6 @@ pub struct Inserted {
     /// Rows inserted.
     pub rows: u64,
     /// New partitions, for the catalog.
-    pub partitions: Vec<PartitionInfo>,
-    /// Partitions the source query considered and read.
-    pub scan: ScanStats,
-}
-
-/// How a `DELETE` or an `UPDATE` changes the rows it matches.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Change {
-    /// The matched rows are left out of the new version.
-    Delete,
-    /// The matched rows get new values in these columns (indexes into the
-    /// table's columns), in the order the source gives them.
-    Update(Vec<usize>),
-}
-
-/// What a `DELETE` or an `UPDATE` wrote.
-#[derive(Debug, Clone)]
-pub struct Rewritten {
-    /// Rows the statement matched: deleted, or updated.
-    pub rows: u64,
-    /// The partitions of the table's new version, for the catalog. Empty
-    /// when no row matched (the version stays) and when no row is left.
     pub partitions: Vec<PartitionInfo>,
     /// Partitions the source query considered and read.
     pub scan: ScanStats,
@@ -471,11 +451,11 @@ impl Engine {
     ///
     /// # Errors
     /// `002020` when the source has the wrong number of columns, `100038` /
-    /// `100037` / `100040` when a value does not convert, `100074` for a too
+    /// `100037` / `100040` when a value does not convert, `100078` for a too
     /// long string, `100072` for NULL in a NOT NULL column.
     pub fn insert(
         &self,
-        target: Vec<ColumnSpec>,
+        target: impl Into<Target>,
         positions: Vec<usize>,
         source_sql: &str,
         tables: Vec<TableInput>,
@@ -491,7 +471,7 @@ impl Engine {
     /// As [`Self::insert`].
     pub fn insert_as(
         &self,
-        target: Vec<ColumnSpec>,
+        target: impl Into<Target>,
         positions: Vec<usize>,
         source_sql: &str,
         tables: Vec<TableInput>,
@@ -500,6 +480,7 @@ impl Engine {
     ) -> SfResult<Inserted> {
         let (sql, time) = (source_sql.to_string(), time.into());
         let (read, storage) = (self.storage.clone(), self.storage.clone());
+        let target: Target = target.into();
         let sequences = self.sequences.clone();
         let plan = async move {
             let counter = Arc::new(ScanCounter::default());
@@ -507,13 +488,13 @@ impl Engine {
             sequence::register(&ctx, sequences);
             let written = positions
                 .iter()
-                .map(|&i| arrow_type(target[i].ty))
+                .map(|&i| arrow_type(target.columns[i].ty))
                 .collect::<SfResult<Vec<_>>>()?;
             let plan = Plan::new(&ctx, &sql, &time.time_zone, &written).await?;
             Ok((plan, target, positions, time, counter))
         };
         self.run(planning, plan, |(plan, target, positions, time, counter)| async move {
-            let (schema, batches) = plan.collect().await?;
+            let schema = Arc::clone(&plan.schema);
             if schema.fields().len() != positions.len() {
                 return Err(SfError::new(
                     "002020",
@@ -525,6 +506,13 @@ impl Engine {
                     ),
                 ));
             }
+            assign::check_types(
+                positions
+                    .iter()
+                    .filter_map(|&i| target.columns.get(i))
+                    .zip(schema.fields().iter().map(AsRef::as_ref)),
+            )?;
+            let (schema, batches) = plan.collect().await?;
             let source = concat_batches(&schema, &batches)
                 .map_err(|e| SfError::internal(format!("concat: {e}")))?;
             let zone = ltz::zone(&time.time_zone).map_err(|e| engine_error(&e))?;
@@ -537,59 +525,6 @@ impl Engine {
                 scan: counter.stats(),
             })
         })
-    }
-
-    /// Writes a table's next version for a `DELETE` or an `UPDATE`: no
-    /// partition is edited, the rows that stay are written again.
-    ///
-    /// `source_sql` reads the table and gives its columns in order (as
-    /// `target` has them), then a `BOOLEAN` that is true for the rows the
-    /// statement matches, then for an `UPDATE` one column per assignment
-    /// with the row's new value (anything in the rows that do not match).
-    /// New values are cast to their column's type as an `INSERT` casts them.
-    ///
-    /// # Errors
-    /// As [`Self::insert`] for a new value that does not convert, is too long
-    /// or is NULL in a NOT NULL column.
-    pub fn rewrite_as(
-        &self,
-        target: Vec<ColumnSpec>,
-        change: Change,
-        source_sql: &str,
-        tables: Vec<TableInput>,
-        time: impl Into<StatementTime>,
-        planning: Planning<impl FnOnce()>,
-    ) -> SfResult<Rewritten> {
-        let (sql, time) = (source_sql.to_string(), time.into());
-        let (read, storage) = (self.storage.clone(), self.storage.clone());
-        let sequences = self.sequences.clone();
-        let plan = async move {
-            let counter = Arc::new(ScanCounter::default());
-            let ctx = context(&read, &tables, &counter, &time)?;
-            sequence::register(&ctx, sequences);
-            let plan = Plan::new(&ctx, &sql, &time.time_zone, &[]).await?;
-            Ok((plan, target, change, time, counter))
-        };
-        self.run(
-            planning,
-            plan,
-            |(plan, target, change, time, counter)| async move {
-                let (schema, batches) = plan.collect().await?;
-                let source = concat_batches(&schema, &batches)
-                    .map_err(|e| SfError::internal(format!("concat: {e}")))?;
-                let zone = ltz::zone(&time.time_zone).map_err(|e| engine_error(&e))?;
-                let (rows, batch) = changed(&target, &change, &source, zone)?;
-                let partitions = match batch {
-                    Some(batch) => storage.write(&batch).await?,
-                    None => Vec::new(),
-                };
-                Ok(Rewritten {
-                    rows,
-                    partitions,
-                    scan: counter.stats(),
-                })
-            },
-        )
     }
 }
 
@@ -806,36 +741,48 @@ fn context(
     strict_nulls::wrap_all(&ctx);
     null_args::wrap_all(&ctx);
     variant::register(&mut ctx)?;
-    for t in tables {
-        let fills = t.columns.iter().map(|c| fill(&ctx, c)).collect();
-        let table = SnowTable::new(
-            table_schema(&t.columns)?,
-            t.columns.iter().map(|c| (c.id, c.name.clone())).collect(),
-            fills,
-            t.partitions.clone(),
-            storage.clone(),
-            counter.clone(),
-        );
-        let [db, sc, name] = &t.name;
-        let catalog = ctx.catalog(db).unwrap_or_else(|| {
-            let c = Arc::new(MemoryCatalogProvider::new());
-            ctx.register_catalog(db, c.clone());
-            c
-        });
-        let schema_provider = if let Some(s) = catalog.schema(sc) {
-            s
-        } else {
-            let s = Arc::new(MemorySchemaProvider::new());
-            catalog
-                .register_schema(sc, s.clone())
-                .map_err(|e| SfError::internal(format!("register schema: {e}")))?;
-            s
-        };
-        schema_provider
-            .register_table(name.clone(), Arc::new(table))
-            .map_err(|e| SfError::internal(format!("register table: {e}")))?;
+    for table in tables {
+        register(&ctx, table, storage, counter)?;
     }
     Ok(ctx)
+}
+
+/// Makes a table known to `ctx` under its three-part name.
+fn register(
+    ctx: &SessionContext,
+    t: &TableInput,
+    storage: &PartitionStore,
+    counter: &Arc<ScanCounter>,
+) -> SfResult<()> {
+    let fills = t.columns.iter().map(|c| fill(ctx, c)).collect();
+    let [db, sc, name] = &t.name;
+    let table = SnowTable::new(
+        table_schema(&t.columns)?,
+        t.columns.iter().map(|c| (c.id, c.name.clone())).collect(),
+        fills,
+        t.partitions.clone(),
+        storage.clone(),
+        counter.clone(),
+        name == snowmock_sql::TARGET,
+    );
+    let catalog = ctx.catalog(db).unwrap_or_else(|| {
+        let c = Arc::new(MemoryCatalogProvider::new());
+        ctx.register_catalog(db, c.clone());
+        c
+    });
+    let schema_provider = if let Some(s) = catalog.schema(sc) {
+        s
+    } else {
+        let s = Arc::new(MemorySchemaProvider::new());
+        catalog
+            .register_schema(sc, s.clone())
+            .map_err(|e| SfError::internal(format!("register schema: {e}")))?;
+        s
+    };
+    schema_provider
+        .register_table(name.clone(), Arc::new(table))
+        .map_err(|e| SfError::internal(format!("register table: {e}")))?;
+    Ok(())
 }
 
 /// Snowflake's `AVG` and `MEDIAN`, in place of the engine's.
@@ -1000,6 +947,54 @@ fn written_name(text: &str) -> String {
     name
 }
 
+/// `002034` for a condition that isn't a boolean, if `text` (an engine error)
+/// is about one: `… non-boolean predicate 'T.ID' returning Decimal128(38, 0)`.
+/// The condition is shown as Snowflake does for a constant and a column, and as
+/// `...` for others; the length of a text is known for a constant only.
+fn predicate_error(text: &str) -> Option<SfError> {
+    let (_, rest) = text.split_once("non-boolean predicate '")?;
+    let (predicate, ty) = rest.rsplit_once("' returning ")?;
+    let mut shown = predicate.to_string();
+    let mut constant = None;
+    for (open, close, quote) in [("Int64(", ")", ""), ("Utf8(\"", "\")", "'")] {
+        while let Some((before, after)) = shown.split_once(open) {
+            let (value, after) = after.split_once(close)?;
+            if before.is_empty() && after.is_empty() {
+                constant = Some(value.trim_start_matches('-').chars().count());
+            }
+            shown = format!("{before}{quote}{value}{quote}{after}");
+        }
+    }
+    if constant.is_none() {
+        if shown.contains([' ', '(', '\'']) {
+            // The engine writes functions and operators in its own way.
+            shown = "...".to_string();
+        } else {
+            // A column by its table's name alone.
+            let parts: Vec<&str> = shown.split('.').collect();
+            shown = parts[parts.len().saturating_sub(2)..].join(".");
+        }
+    }
+    let ty = if ty.starts_with("Int64") {
+        format!("NUMBER({},0)", constant.unwrap_or(38))
+    } else if let Some(size) = ty.strip_prefix("Decimal128(") {
+        format!("NUMBER({}", size.replace(", ", ","))
+    } else if ty.starts_with("Utf8") {
+        format!("VARCHAR({})", constant.unwrap_or(16_777_216))
+    } else if ty.starts_with("Date32") {
+        "DATE".to_string()
+    } else if ty.starts_with("Float64") {
+        "FLOAT".to_string()
+    } else {
+        return None;
+    };
+    Some(SfError::new(
+        "002034",
+        "22000",
+        format!("SQL compilation error:\nInvalid data type [{ty}] for predicate [{shown}]"),
+    ))
+}
+
 /// Maps engine errors to Snowflake's where there is a clear equivalent.
 fn engine_error(e: &DataFusionError) -> SfError {
     if let Some(sf) = now::sf_cause(e) {
@@ -1020,6 +1015,23 @@ fn engine_error(e: &DataFusionError) -> SfError {
                 "SQL compilation error: error line 0 at position 0\ninvalid identifier '{name}'"
             ),
         );
+    }
+    if text.contains("Scalar subquery returned more than one row") {
+        return SfError::new(
+            "090150",
+            "22000",
+            "Single-row subquery returns more than one row.",
+        );
+    }
+    if text.contains("Correlated scalar subquery must be aggregated") {
+        return SfError::new(
+            "002031",
+            "42601",
+            "SQL compilation error:\nUnsupported subquery type cannot be evaluated at line 0, position 0",
+        );
+    }
+    if let Some(error) = predicate_error(&text) {
+        return error;
     }
     if text.contains("Invalid function") {
         let name = text.split('\'').nth(1).unwrap_or("?").to_ascii_uppercase();
@@ -1209,92 +1221,14 @@ fn value_at(col: &ArrayRef, i: usize) -> SfResult<Value> {
     })
 }
 
-/// Snowflake's error for a value that does not convert to `ty`.
-fn conversion_error(ty: SfType, sample: &str) -> SfError {
-    let (code, what) = match ty {
-        SfType::Boolean => ("100037", "Boolean value"),
-        SfType::Date => ("100040", "Date"),
-        SfType::Time { .. } => ("100108", "Time"),
-        SfType::TimestampNtz { .. } | SfType::TimestampLtz { .. } | SfType::TimestampTz { .. } => {
-            ("100035", "Timestamp")
-        }
-        _ => return cast::numeric_not_recognized(sample),
-    };
-    SfError::new(
-        code,
-        "22018",
-        format!("{what} '{sample}' is not recognized"),
-    )
-}
-
-/// `from` as the stored type `to` of the column `spec`, with an INSERT's
-/// conversion errors.
-fn stored(spec: &ColumnSpec, to: &DataType, from: &ArrayRef, zone: Tz) -> SfResult<ArrayRef> {
-    if let Some(kind) = variant::Kind::of_sf(spec.ty) {
-        return variant::store(kind, from);
-    }
-    if variant::Kind::of(from.data_type()).is_some() {
-        return Err(SfError::not_supported(format!(
-            "writing a VARIANT, OBJECT or ARRAY to a {} column without a cast",
-            spec.ty
-        )));
-    }
-    let cast = ltz::convert(from, to, zone, false).map_err(|_| {
-        // Find the first offending value for the message.
-        let sample = (0..from.len())
-            .find(|&i| {
-                from.is_valid(i) && ltz::convert(&from.slice(i, 1), to, zone, false).is_err()
-            })
-            .and_then(|i| {
-                arrow::util::display::ArrayFormatter::try_new(
-                    from.as_ref(),
-                    &arrow::util::display::FormatOptions::default(),
-                )
-                .ok()
-                .map(|f| f.value(i).to_string())
-            })
-            .unwrap_or_default();
-        conversion_error(spec.ty, &sample)
-    })?;
-    if let SfType::Varchar { length } = spec.ty {
-        let strings = cast.as_string::<i32>();
-        if let Some(long) = strings
-            .iter()
-            .flatten()
-            .find(|s| s.chars().count() > usize::try_from(length).unwrap_or(usize::MAX))
-        {
-            return Err(SfError::new(
-                "100074",
-                "22000",
-                format!("String '{long}' is too long and would be truncated"),
-            ));
-        }
-    }
-    Ok(cast)
-}
-
-/// `100072` when a NOT NULL column of `target` holds a NULL in `columns`.
-fn check_not_null(target: &[ColumnSpec], columns: &[ArrayRef]) -> SfResult<()> {
-    for (spec, col) in target.iter().zip(columns) {
-        if !spec.nullable && col.null_count() > 0 {
-            return Err(SfError::new(
-                "100072",
-                "22000",
-                format!("NULL result in a non-nullable column '{}'", spec.name),
-            ));
-        }
-    }
-    Ok(())
-}
-
 /// Casts the source columns into a batch shaped like `target`.
 fn shape(
-    target: &[ColumnSpec],
+    target: &Target,
     positions: &[usize],
     source: &RecordBatch,
     zone: Tz,
 ) -> SfResult<RecordBatch> {
-    let schema = file_schema(target)?;
+    let schema = file_schema(&target.columns)?;
     let rows = source.num_rows();
     let mut columns: Vec<ArrayRef> = schema
         .fields()
@@ -1303,95 +1237,10 @@ fn shape(
         .collect();
     for (src_idx, &dst_idx) in positions.iter().enumerate() {
         let to = schema.field(dst_idx).data_type();
-        columns[dst_idx] = stored(&target[dst_idx], to, source.column(src_idx), zone)?;
+        columns[dst_idx] = target.stored(dst_idx, to, source.column(src_idx), zone)?;
     }
-    check_not_null(target, &columns)?;
+    target.check_not_null(&columns)?;
     RecordBatch::try_new(schema, columns).map_err(|e| SfError::internal(format!("batch: {e}")))
-}
-
-/// The rows of a table's next version after `change`, from the source
-/// [`Engine::rewrite_as`] describes, and how many rows it matched. `None`
-/// when no row matched: the version stays as it is.
-fn changed(
-    target: &[ColumnSpec],
-    change: &Change,
-    source: &RecordBatch,
-    zone: Tz,
-) -> SfResult<(u64, Option<RecordBatch>)> {
-    let assigned: &[usize] = match change {
-        Change::Delete => &[],
-        Change::Update(assigned) => assigned,
-    };
-    let schema = file_schema(target)?;
-    let flag = target.len();
-    let matched = (source.num_columns() == flag + 1 + assigned.len())
-        .then(|| source.column(flag).as_boolean_opt())
-        .flatten()
-        .ok_or_else(|| SfError::internal("rewrite: the source is not shaped like the table"))?;
-    // A condition that is NULL matches nothing.
-    let matched = if matched.null_count() > 0 {
-        arrow::compute::prep_null_mask_filter(matched)
-    } else {
-        matched.clone()
-    };
-    let rows = u64::try_from(matched.true_count()).unwrap_or(u64::MAX);
-    if rows == 0 {
-        return Ok((0, None));
-    }
-    let arrow_error = |e: arrow::error::ArrowError| SfError::internal(format!("rewrite: {e}"));
-    let mut columns: Vec<ArrayRef> = Vec::with_capacity(flag);
-    for (i, field) in schema.fields().iter().enumerate() {
-        let old = source.column(i);
-        columns.push(if old.data_type() == field.data_type() {
-            Arc::clone(old)
-        } else {
-            arrow::compute::cast(old, field.data_type()).map_err(arrow_error)?
-        });
-    }
-    if matches!(change, Change::Delete) {
-        let kept = arrow::compute::not(&matched).map_err(arrow_error)?;
-        for column in &mut columns {
-            *column = arrow::compute::filter(column, &kept).map_err(arrow_error)?;
-        }
-    }
-    for (n, &i) in assigned.iter().enumerate() {
-        let spec = target
-            .get(i)
-            .ok_or_else(|| SfError::internal("rewrite: no such column"))?;
-        // Only the matched rows' values are converted: the others hold
-        // whatever the source gave them, and keep their old value.
-        let new =
-            arrow::compute::filter(source.column(flag + 1 + n), &matched).map_err(arrow_error)?;
-        let new = stored(spec, schema.field(i).data_type(), &new, zone)?;
-        // A later assignment to the same column wins over an earlier one.
-        let scattered = scatter(&new, &matched).map_err(arrow_error)?;
-        columns[i] = arrow::compute::kernels::zip::zip(&matched, &scattered, &columns[i])
-            .map_err(arrow_error)?;
-    }
-    check_not_null(target, &columns)?;
-    RecordBatch::try_new(schema, columns)
-        .map(|batch| (rows, Some(batch)))
-        .map_err(|e| SfError::internal(format!("batch: {e}")))
-}
-
-/// `values`, one per true bit of `mask`, at the rows of those bits; the
-/// other rows are NULL.
-fn scatter(
-    values: &ArrayRef,
-    mask: &arrow::array::BooleanArray,
-) -> Result<ArrayRef, arrow::error::ArrowError> {
-    let mut next = 0u32;
-    let indices: arrow::array::UInt32Array = mask
-        .values()
-        .iter()
-        .map(|bit| {
-            bit.then(|| {
-                next += 1;
-                next - 1
-            })
-        })
-        .collect();
-    arrow::compute::take(values, &indices, None)
 }
 
 #[cfg(test)]
@@ -2651,7 +2500,7 @@ mod tests {
         );
         assert_eq!(
             code("VALUES ('1', '1', 'toolong', NULL)", vec![0, 1, 2, 3]),
-            "100074"
+            "100078"
         );
         assert_eq!(
             code("VALUES (NULL, '1', 'a', NULL)", vec![0, 1, 2, 3]),

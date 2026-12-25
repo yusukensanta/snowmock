@@ -1,0 +1,165 @@
+> CREATE OR REPLACE TABLE ~m10 (id INT, v VARCHAR)
+ok
+
+> CREATE OR REPLACE TABLE ~m10_src (id INT, v VARCHAR)
+ok
+
+> INSERT INTO ~m10 VALUES (1, 'a')
+[{"#rows inserted":1}]
+
+> INSERT INTO ~m10_src VALUES (1, 'A')
+[{"#rows inserted":1}]
+
+> MERGE INTO ~no_such_table_m USING ~m10_src s ON no_such_table_m.id = s.id WHEN MATCHED THEN DELETE
+ERR 2003 42S02 SQL compilation error:
+Object '~NO_SUCH_TABLE_M' does not exist or not authorized. Your primary role SNOWMOCK_CLAUDE_ROLE must have at least one privilege granted on TABLE ~NO_SUCH_TABLE_M.
+
+> MERGE INTO ~m10 USING ~no_such_table_m s ON m10.id = s.id WHEN MATCHED THEN DELETE
+ERR 2003 42S02 SQL compilation error:
+Object '~NO_SUCH_TABLE_M' does not exist or not authorized. Your primary role SNOWMOCK_CLAUDE_ROLE must have at least one privilege granted on TABLE ~NO_SUCH_TABLE_M.
+
+> MERGE INTO ~m10 USING ~m10_src s ON id = s.id WHEN MATCHED THEN UPDATE SET v = 'q'
+ERR 2028 42601 SQL compilation error:
+ambiguous column name 'ID'
+
+> MERGE INTO ~m10 USING ~m10_src s ON m10.id = s.id WHEN MATCHED THEN UPDATE SET v = v
+ERR 2028 42601 SQL compilation error:
+ambiguous column name 'V'
+
+> SELECT * FROM ~m10
+[{"ID":1,"V":"a"}]
+
+> MERGE INTO ~m10 USING ~m10_src s ON m10.id = s.id WHEN MATCHED THEN UPDATE SET nope = 1
+ERR 904 42000 SQL compilation error: error line 1 at position 141
+invalid identifier 'NOPE'
+
+> MERGE INTO ~m10 USING ~m10_src s ON m10.id = s.id WHEN MATCHED THEN UPDATE SET v = 'a', v = 'b'
+ERR 2025 42S21 SQL compilation error:
+duplicate column name 'V'
+
+> MERGE INTO ~m10 USING ~m10_src s ON m10.id = s.nope WHEN MATCHED THEN DELETE
+ERR 904 42000 SQL compilation error: error line 1 at position 107
+invalid identifier 'S.NOPE'
+
+> MERGE INTO ~m10 USING ~m10_src s WHEN MATCHED THEN DELETE
+ERR 1003 42000 SQL compilation error:
+syntax error line 1 at position 95 unexpected 'WHEN'.
+
+> MERGE ~m10 USING ~m10_src s ON m10.id = s.id WHEN MATCHED THEN UPDATE SET v = 'nointo'
+ERR 1003 42000 SQL compilation error:
+syntax error line 1 at position 6 unexpected 'SNOWMOCK_CLAUDE_DB'.
+
+> MERGE INTO ~m10 USING ~m10_src s ON m10.id = s.id WHEN MATCHED THEN UPDATE SET m10.v = s.v
+[{"#rows updated":1}]
+
+> MERGE INTO ~m10 t USING ~m10_src s ON t.id = s.id WHEN MATCHED THEN UPDATE SET t.v = s.v
+[{"#rows updated":1}]
+
+> MERGE INTO ~m10 t USING ~m10_src s ON t.id = s.id WHEN MATCHED THEN UPDATE SET m10.v = s.v
+ERR 904 42000 SQL compilation error: error line 1 at position 141
+invalid identifier 'M10.V'
+
+> MERGE INTO ~m10 t USING ~m10_src s ON t.id = s.id WHEN MATCHED THEN UPDATE SET s.v = 'src'
+ERR 904 42000 SQL compilation error: error line 1 at position 141
+invalid identifier 'S.V'
+
+> MERGE INTO ~m10 USING ~m10_src s ON m10.id = s.id WHEN NOT MATCHED THEN INSERT (id) VALUES (COUNT(*))
+[{"#rows inserted":1}]
+snowmock: ERR SNOWMOCK-0001
+
+> MERGE INTO ~m10 USING ~m10_src s ON 'abc' WHEN MATCHED THEN DELETE
+ERR 2034 22000 SQL compilation error:
+Invalid data type [VARCHAR(3)] for predicate ['abc']
+
+> MERGE INTO ~m10 USING ~m10_src s ON m10.id = s.id WHEN MATCHED THEN UPDATE SET v = RANK() OVER (ORDER BY s.id)
+[{"#rows updated":1}]
+snowmock: ERR SNOWMOCK-0001
+
+> MERGE INTO ~m10 USING ~m10_src s ON m10.id = s.id WHEN MATCHED AND RANK() OVER (ORDER BY s.id) = 1 THEN UPDATE SET v = 'w'
+ERR 2063 42601 SQL compilation error:
+Window function [RANK() OVER (ORDER BY S.ID ASC NULLS LAST)] appears outside of SELECT, QUALIFY, and ORDER BY clauses.
+
+> MERGE INTO ~m10 USING ~m10_src s ON m10.id = s.id WHEN MATCHED THEN UPDATE SET (id, v) = (3, 'x')
+ERR 1003 42000 SQL compilation error:
+syntax error line 1 at position 141 unexpected '('.
+syntax error line 1 at position 147 unexpected ')'.
+
+> SELECT * FROM ~m10
+[{"ID":1,"V":"1"},{"ID":0,"V":null}]
+snowmock: [{"ID":1,"V":"A"}]
+
+> CREATE OR REPLACE TABLE ~m11 (id INT, v VARCHAR, n INT)
+ok
+
+> CREATE OR REPLACE TABLE ~m11_src (id INT, v VARCHAR)
+ok
+
+> INSERT INTO ~m11 VALUES (1, 'a', 1)
+[{"#rows inserted":1}]
+
+> INSERT INTO ~m11_src VALUES (1, 'not a number'), (2, '22')
+[{"#rows inserted":2}]
+
+> MERGE INTO ~m11 USING ~m11_src s ON m11.id = s.id WHEN NOT MATCHED AND id = 2 THEN INSERT (id, v) VALUES (id, v)
+[{"#rows inserted":1}]
+
+> SELECT * FROM ~m11 ORDER BY id
+[{"ID":1,"N":1,"V":"a"},{"ID":2,"N":null,"V":"22"}]
+
+> MERGE INTO ~m11 USING ~m11_src s ON m11.id = s.id + 10 WHEN NOT MATCHED THEN INSERT (id, v) VALUES ("ID" + 10, "V")
+[{"#rows inserted":2}]
+
+> SELECT * FROM ~m11 ORDER BY id
+[{"ID":1,"N":1,"V":"a"},{"ID":2,"N":null,"V":"22"},{"ID":11,"N":null,"V":"not a number"},{"ID":12,"N":null,"V":"22"}]
+
+> DELETE FROM ~m11 WHERE id <> 1
+[{"#rows deleted":3}]
+
+> MERGE INTO ~m11 USING ~m11_src s ON m11.id = s.id WHEN NOT MATCHED THEN INSERT (id, n) VALUES (s.id, s.v::INT)
+[{"#rows inserted":1}]
+
+> SELECT * FROM ~m11 ORDER BY id
+[{"ID":1,"N":1,"V":"a"},{"ID":2,"N":22,"V":null}]
+
+> DELETE FROM ~m11 WHERE id <> 1
+[{"#rows deleted":1}]
+
+> MERGE INTO ~m11 USING ~m11_src s ON m11.id = s.id WHEN NOT MATCHED AND m11.id IS NULL THEN INSERT (id) VALUES (s.id)
+ERR 904 42000 SQL compilation error: error line 1 at position 133
+invalid identifier 'M11.ID'
+
+> MERGE INTO ~m11 USING ~m11_src s ON m11.id = s.id WHEN NOT MATCHED THEN INSERT (id, n) VALUES (s.id, n)
+ERR 904 42000 SQL compilation error: error line 1 at position 163
+invalid identifier 'N'
+
+> MERGE INTO ~m11 USING ~m11 ON m11.id = m11.id WHEN MATCHED THEN DELETE
+ERR 2027 42601 SQL compilation error:
+duplicate alias 'M11'
+
+> SELECT * FROM ~m11 ORDER BY id
+[{"ID":1,"N":1,"V":"a"}]
+
+> MERGE INTO ~m11 USING ~m11_src s ON m11.id = s.id WHEN NOT MATCHED THEN INSERT (id, id) VALUES (s.id, s.id)
+ERR 2025 42S21 SQL compilation error:
+duplicate column name 'ID'
+
+> SELECT * FROM ~m11 ORDER BY id
+[{"ID":1,"N":1,"V":"a"}]
+
+> CREATE OR REPLACE TABLE ~m12 (id INT, x INT, y VARCHAR)
+ok
+
+> CREATE OR REPLACE TABLE ~m12_src (y VARCHAR, id INT, x INT)
+ok
+
+> INSERT INTO ~m12 VALUES (1, 10, 'a')
+[{"#rows inserted":1}]
+
+> INSERT INTO ~m12_src VALUES ('A', 1, 11), ('B', 2, 20)
+[{"#rows inserted":2}]
+
+> MERGE INTO ~m12 USING ~m12_src s ON m12.id = s.id WHEN MATCHED THEN UPDATE ALL BY NAME WHEN NOT MATCHED THEN INSERT ALL BY NAME
+[{"#rows inserted":1,"#rows updated":1}]
+
+> SELECT * FROM ~m12 ORDER BY id
+[{"ID":1,"X":11,"Y":"A"},{"ID":2,"X":20,"Y":"B"}]

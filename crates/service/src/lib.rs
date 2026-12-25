@@ -16,6 +16,7 @@ mod data_exec;
 #[allow(clippy::unwrap_used)]
 mod detect_tests;
 mod gate;
+mod grant_exec;
 mod info_schema;
 mod sequences;
 mod stage_exec;
@@ -232,6 +233,10 @@ pub enum StatementKind {
     Remove,
     /// `COPY INTO <table>`.
     CopyInto,
+    /// `GRANT`.
+    Grant,
+    /// `REVOKE`.
+    Revoke,
 }
 
 impl StatementKind {
@@ -242,8 +247,6 @@ impl StatementKind {
                 Self::Select
             }
             Compiled::Insert { .. } | Compiled::InsertOverwrite { .. } => Self::Insert,
-            Compiled::Update { .. } => Self::Update,
-            Compiled::Delete { .. } => Self::Delete,
             Compiled::Merge(merge) => match merge.statement {
                 MergeStatement::Merge => Self::Merge,
                 MergeStatement::Update => Self::Update,
@@ -280,7 +283,10 @@ impl StatementKind {
             | Compiled::ShowTables { .. }
             | Compiled::ShowParameters { .. }
             | Compiled::ShowVariables(_)
+            | Compiled::ShowGrants(_)
             | Compiled::ShowObjects { .. } => Self::Show,
+            Compiled::Grant(grant) if grant.revoke => Self::Revoke,
+            Compiled::Grant(_) => Self::Grant,
             Compiled::SetVariables(_) | Compiled::SetVariablesFromQuery { .. } => Self::SetVariable,
             Compiled::UnsetVariables(_) => Self::UnsetVariable,
             Compiled::AlterSession(_) => Self::AlterSession,
@@ -771,15 +777,7 @@ impl Service {
                 let out = catalog_exec::Output::status("Statement executed successfully.");
                 (out.columns, out.rows, None)
             }
-            Compiled::UnsetVariables(names) => {
-                if mode == Mode::Execute {
-                    for name in &names {
-                        s.variables.remove(name);
-                    }
-                }
-                let out = catalog_exec::Output::status("Statement executed successfully.");
-                (out.columns, out.rows, None)
-            }
+            Compiled::UnsetVariables(names) => unset_variables(s, &names, mode),
             Compiled::AlterSession(c) => alter_session(s, c, mode).map_err(with_id)?,
             Compiled::ShowVariables(filter) => {
                 let rows = match mode {
@@ -805,7 +803,8 @@ impl Service {
                 };
                 let around = (session.user.as_str(), &self.stages, &session.txn);
                 let (out, asked) =
-                    stage_exec::run(&mut exec, other, around, mode).map_err(with_id)?;
+                    grant_exec::run(&mut exec, other, around, mode, &session.account)
+                        .map_err(with_id)?;
                 transfer = asked;
                 (out.columns, out.rows, out.scan)
             }
@@ -929,6 +928,17 @@ fn set_variables(
 
 /// A statement's columns and rows, and what it scanned.
 type StatementOutput = (Vec<Column>, Vec<Vec<Value>>, Option<ScanStats>);
+
+/// `UNSET`: a variable that is not set is no error. Describing removes nothing.
+fn unset_variables(s: &mut Session, names: &[String], mode: Mode) -> StatementOutput {
+    if mode == Mode::Execute {
+        for name in names {
+            s.variables.remove(name);
+        }
+    }
+    let out = catalog_exec::Output::status("Statement executed successfully.");
+    (out.columns, out.rows, None)
+}
 
 /// `ALTER SESSION SET` and `UNSET`: every change is checked before any is
 /// made. Describing checks the names and is then refused, as on Snowflake
@@ -7741,7 +7751,14 @@ mod tests {
                 .iter()
                 .map(|c| (c.name.as_str(), c.ty, c.nullable))
                 .collect::<Vec<_>>(),
-            [("number of rows deleted", SfType::INTEGER, false)]
+            [(
+                "number of rows deleted",
+                SfType::Number {
+                    precision: 19,
+                    scale: 0
+                },
+                false
+            )]
         );
         assert_eq!(cells(&out), ["2"]);
         assert_eq!(dml_rows(&svc, &token), ["2|NULL|b|yes", "4|0|d|yes"]);
@@ -7785,10 +7802,20 @@ mod tests {
                 .map(|c| (c.name.as_str(), c.ty, c.nullable))
                 .collect::<Vec<_>>(),
             [
-                ("number of rows updated", SfType::INTEGER, false),
+                (
+                    "number of rows updated",
+                    SfType::Number {
+                        precision: 19,
+                        scale: 0
+                    },
+                    false
+                ),
                 (
                     "number of multi-joined rows updated",
-                    SfType::INTEGER,
+                    SfType::Number {
+                        precision: 19,
+                        scale: 0
+                    },
                     false
                 )
             ]
@@ -7856,18 +7883,9 @@ mod tests {
             ("update t set n = 1 where nope = 1", "000904"),
             // New values are checked like inserted ones.
             ("update t set id = null where id = 1", "100072"),
-            ("update t set note = 'toolong'", "100074"),
+            ("update t set note = 'toolong'", "100078"),
             ("update t set n = 'abc'", "100038"),
-            // Out of scope, by name.
-            ("update t set n = 1, n = 2", "SNOWMOCK-0001"),
-            (
-                "delete from t using t u, t v where t.id = u.id",
-                "SNOWMOCK-0001",
-            ),
-            (
-                "update t set n = u.n from t u, t v where t.id = u.id",
-                "SNOWMOCK-0001",
-            ),
+            ("update t set n = 1, n = 2", "002025"),
         ] {
             assert_eq!(failure(&svc, &token, sql).0, code, "{sql}");
         }

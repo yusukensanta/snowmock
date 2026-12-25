@@ -41,7 +41,7 @@ snowmock follows Snowflake's three layers. Each crate has a rank in [`layers.tom
 | | `catalog` | Metadata of all objects, in memory or SQLite, and the rows of `SHOW` and of `INFORMATION_SCHEMA` views | In use |
 | | `optimizer` | Answers from metadata alone, result cache | Empty (M2) |
 | | `txn` | Transactions over table versions | Empty (M4) |
-| | `governance` | Roles, privileges and policies | Empty (M5) |
+| | `governance` | Roles, privileges and policies | In use: the privileges of each object type; no checks yet |
 | | `telemetry` | Event log, `ACCOUNT_USAGE`, metrics | Empty (M7) |
 | Compute | `exec` | Runs queries with DataFusion, and holds the SQL functions | In use |
 | | `warehouse` | Warehouse state, queues and credits | Empty (M6) |
@@ -146,8 +146,8 @@ Done when 60% of the core conformance cases pass.
 ### M4 Versions and transactions (#23) 🟡
 
 - ✅ `UPDATE`, `DELETE` and `TRUNCATE TABLE` over one table: a statement writes the whole table as a new version
-- ✅ `MERGE` with `UPDATE`, `DELETE` and `INSERT` clauses ([merge](internals/merge.md)); `ALL BY NAME` is missing
-- ✅ `UPDATE … FROM` and `DELETE … USING` with one source (#420 for several)
+- ✅ `MERGE` with `UPDATE`, `DELETE` and `INSERT` clauses and `ALL BY NAME` ([merge](internals/merge.md))
+- ✅ `UPDATE … FROM` and `DELETE … USING`, with several sources and joins
 - ⬜ Replacing only the partitions that hold changed rows
 - ⬜ Time Travel, retention, `UNDROP TABLE`, `CLONE`
 - ⬜ Reading streams
@@ -161,7 +161,8 @@ Done when the storage model tests and the Python and Go suites pass.
 
 - 🟡 Roles, policies and tags are stored, and have no effect
 - 🟡 Terraform works for warehouses, account roles and users
-- ⬜ Grants, ownership, privilege checks, masking, row access, tag-based policies, access history
+- 🟡 Grants are stored and shown (`GRANT`, `REVOKE`, `SHOW GRANTS`), and nothing is checked ([grants](internals/grants.md))
+- ⬜ `GRANT OWNERSHIP`, privilege checks, masking, row access, tag-based policies, access history
 
 Done when all Terraform samples apply and the next plan shows no changes.
 
