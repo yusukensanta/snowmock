@@ -642,6 +642,17 @@ fn quoted(out: &mut String, text: &str) {
     out.push('"');
 }
 
+/// `value / one`, rounded half away from zero.
+pub(super) const fn rounded(value: i128, one: i128) -> i128 {
+    let (whole, rest) = (value / one, value % one);
+    // Twice the rest can be past 128 bits with a sign.
+    if rest.unsigned_abs() * 2 >= one.unsigned_abs() {
+        whole + value.signum()
+    } else {
+        whole
+    }
+}
+
 impl Number {
     /// The number as text: plain digits for an exact one, and for a double
     /// the form Snowflake prints, which is rounded to 16 digits.

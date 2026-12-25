@@ -468,3 +468,124 @@ fn functions_over_objects_and_strings() {
         ("select parse_json('1', 'x')", "100050"),
     ]);
 }
+
+#[test]
+fn a_second_plan_keeps_the_constants() {
+    check(&[
+        // NOT and an aggregate make the engine plan the statement again.
+        (
+            r"select not j:t, 'a\\b''c\n' = 'a\\b''c' || chr(10), length('\\') from w",
+            "F|T|1",
+        ),
+        (r"select sum(j:n), max('it''s \\') from w", r"1.5f|it's\"),
+    ]);
+}
+
+#[test]
+fn times_from_a_variant_use_the_sessions_zone() {
+    check(&[
+        (
+            "alter session set timezone = 'America/Los_Angeles'",
+            "Statementexecutedsuccessfully.",
+        ),
+        // A number is shown in the session's zone, a string of digits in UTC.
+        (
+            "create table tm as select parse_json('1700000000') n, parse_json('\"1700000000\"') s, parse_json('\"1700000000000\"') ms, parse_json('\"-5\"') m, parse_json('\"1700000000.5\"') f",
+            "TableTMsuccessfullycreated.",
+        ),
+        (
+            "select n::timestamp_ntz::varchar, s::timestamp_ntz::varchar, ms::timestamp_ntz::varchar, m::timestamp_ntz::varchar, s::date::varchar from tm",
+            "2023-11-1414:13:20.000|2023-11-1422:13:20.000|2023-11-1422:13:20.000|1969-12-3123:59:55.000|2023-11-14",
+        ),
+        (
+            "select s::timestamp_ltz = '2023-11-14 14:13:20'::timestamp_ltz from tm",
+            "T",
+        ),
+        ("select f::timestamp_ntz from tm", "100071"),
+        // Each of these reads the number inside a comparison.
+        (
+            "select n = '2023-11-14 14:13:20'::timestamp_ntz, n between '2023-11-14 14:13:19'::timestamp_ntz and '2023-11-14 14:13:21'::timestamp_ntz, n in ('2023-11-14 14:13:20'::timestamp_ntz) from tm",
+            "T|T|T",
+        ),
+        (
+            "select count(*) from tm where n in (select '2023-11-14 14:13:20'::timestamp_ntz)",
+            "1",
+        ),
+        (
+            "select count(*) from tm join (select '2023-11-14 14:13:20'::timestamp_ntz t) u on tm.n = u.t",
+            "1",
+        ),
+    ]);
+}
+
+#[test]
+fn string_constants_for_a_column() {
+    check(&[
+        (
+            "create table dv (id int, v variant default 'x'::variant, o variant default '{\"a\": 1}')",
+            "TableDVsuccessfullycreated.",
+        ),
+        ("insert into dv (id) values (1)", "1"),
+        ("select v, o from dv", r#""x"|{"a":1}"#),
+        ("update dv set v = '[1]'", "1|0"),
+        ("update dv set v = ('[1, 2]')", "1|0"),
+        ("select v from dv", "[1,2]"),
+        // Only a constant is read as JSON.
+        ("update dv set v = id::varchar", "002023"),
+        ("update dv set v = s.x from (select '1' x) s", "002023"),
+    ]);
+}
+
+#[test]
+fn a_subquery_with_a_column_of_the_same_name() {
+    check(&[
+        ("create table na (a int)", "TableNAsuccessfullycreated."),
+        ("insert into na values (12), (3)", "2"),
+        (
+            "create table nb as select parse_json('12') a",
+            "TableNBsuccessfullycreated.",
+        ),
+        ("select a from na where a in (select a from nb)", "12"),
+        ("select a from nb where a in (select a from na)", "12"),
+        ("select a from nb where a not in (select a from na)", ""),
+        ("select a from nb where a in (select a from nb)", "12"),
+    ]);
+}
+
+#[test]
+fn groups_and_windows_count_and_refuse_as_elsewhere() {
+    check(&[
+        (
+            "select count(distinct value) over () from w, lateral flatten(parse_json('[1, 1e0, null]'))",
+            "1;1;1",
+        ),
+        // An aggregate that is refused without the group is refused with it.
+        ("select approx_distinct(j) from w", "SNOWMOCK-0001"),
+        (
+            "select approx_distinct(j) from w group by j",
+            "SNOWMOCK-0001",
+        ),
+    ]);
+}
+
+#[test]
+fn numbers_at_the_end_of_the_range() {
+    check(&[
+        (
+            "select as_integer(parse_json('123456789012345678901234567890123456789'))",
+            "100071",
+        ),
+        (
+            "select array_slice([1, 2], 0, parse_json('170141183460469231731687303715884105727'))",
+            "[1,2]",
+        ),
+        (
+            "select array_size(array_repeat(1, 3)), array_repeat('ab', 2)",
+            r#"3|["ab","ab"]"#,
+        ),
+        (
+            "select array_repeat(repeat('x', 1000000), 1000)",
+            "SNOWMOCK-0001",
+        ),
+    ]);
+}

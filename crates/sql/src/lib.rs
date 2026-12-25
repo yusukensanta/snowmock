@@ -25,6 +25,7 @@ mod generic;
 mod identifier_fn;
 mod ignored;
 mod limits;
+mod marked;
 mod merge;
 pub mod names;
 mod placeholder;
@@ -53,12 +54,13 @@ use sqlparser::ast::Statement;
 pub use generic::ObjectAlter;
 pub use identifier_fn::{Named, resolve_identifiers};
 pub use limits::{is_large, stack_size};
+pub use marked::mark_arguments;
 pub use merge::{Merge, MergeClause, MergeStatement};
 pub use names::ObjName;
 pub use placeholder::Placeholder;
 pub use query::{
     BindLiteral, CAST_BINARY_LENGTH, CAST_VARCHAR_LENGTH, ColumnsOf, SqlQuery, VariableRef,
-    column_name, engine_expr,
+    column_name, engine_expr, is_string_constant,
 };
 pub use sequence::{
     NEXTVAL_FUNCTION, SequenceName, engine_expr_with_sequences, expr_sequences, nextval_call,
@@ -398,6 +400,9 @@ pub enum Compiled {
         table: ObjName,
         /// The assigned columns, canonical, in the order of the `SET` list.
         columns: Vec<String>,
+        /// Which of the new values are string constants (or bind variables):
+        /// a semi-structured column reads those as JSON.
+        constants: Vec<bool>,
         /// The table's rows, which of them the statement matches and their
         /// new values, one column per assignment (see `dml.rs`).
         source: SqlQuery,

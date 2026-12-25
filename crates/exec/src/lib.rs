@@ -203,8 +203,10 @@ pub enum Change {
     /// The matched rows are left out of the new version.
     Delete,
     /// The matched rows get new values in these columns (indexes into the
-    /// table's columns), in the order the source gives them.
-    Update(Vec<usize>),
+    /// table's columns), in the order the source gives them. With each goes
+    /// whether the value is a string constant, which a semi-structured column
+    /// reads as JSON.
+    Update(Vec<(usize, bool)>),
 }
 
 /// What a `DELETE` or an `UPDATE` wrote.
@@ -1229,11 +1231,11 @@ fn conversion_error(ty: SfType, sample: &str) -> SfError {
 /// Where a value written to a table comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Written {
-    /// `INSERT` and `MERGE`.
+    /// A column of a query.
     Row,
-    /// The `SET` of an `UPDATE`, which reads a string for a semi-structured
-    /// column as JSON.
-    Assigned,
+    /// A string constant in the `SET` of an `UPDATE`, which a semi-structured
+    /// column reads as JSON.
+    Constant,
 }
 
 /// `from`, whose type is that of `field`, as the stored type `to` of the
@@ -1252,7 +1254,7 @@ fn stored(
         variant::mismatch(&spec.name, spec.ty, &got)
     };
     if let Some(kind) = variant::Kind::of_sf(spec.ty) {
-        return variant::store(kind, from, written == Written::Assigned)?.ok_or_else(mismatch);
+        return variant::store(kind, from, written == Written::Constant)?.ok_or_else(mismatch);
     }
     let read;
     let from = match variant::Kind::of(from.data_type()) {
@@ -1343,7 +1345,7 @@ fn changed(
     source: &RecordBatch,
     zone: Tz,
 ) -> SfResult<(u64, Option<RecordBatch>)> {
-    let assigned: &[usize] = match change {
+    let assigned: &[(usize, bool)] = match change {
         Change::Delete => &[],
         Change::Update(assigned) => assigned,
     };
@@ -1379,7 +1381,7 @@ fn changed(
             *column = arrow::compute::filter(column, &kept).map_err(arrow_error)?;
         }
     }
-    for (n, &i) in assigned.iter().enumerate() {
+    for (n, &(i, constant)) in assigned.iter().enumerate() {
         let spec = target
             .get(i)
             .ok_or_else(|| SfError::internal("rewrite: no such column"))?;
@@ -1389,7 +1391,12 @@ fn changed(
             arrow::compute::filter(source.column(flag + 1 + n), &matched).map_err(arrow_error)?;
         let from = (source.schema_ref().field(flag + 1 + n), &new);
         let to = schema.field(i).data_type();
-        let new = stored(spec, to, from, Written::Assigned, zone)?;
+        let written = if constant {
+            Written::Constant
+        } else {
+            Written::Row
+        };
+        let new = stored(spec, to, from, written, zone)?;
         // A later assignment to the same column wins over an earlier one.
         let scattered = scatter(&new, &matched).map_err(arrow_error)?;
         columns[i] = arrow::compute::kernels::zip::zip(&matched, &scattered, &columns[i])

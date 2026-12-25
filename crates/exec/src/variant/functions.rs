@@ -113,7 +113,7 @@ pub(super) fn to_variant_call(value: Expr) -> Expr {
 }
 
 /// Gives a call of `snowmock_variant_scalar` the session's time zone, which a
-/// number read as a timestamp needs. Whether it is such a call.
+/// number read as a timestamp needs. Whether that changed it.
 pub(super) fn set_zone(f: &mut ScalarFunction, zone: &str) -> bool {
     let timestamp = matches!(
         constant_text(f.args.get(1).and_then(Expr::as_literal)),
@@ -122,8 +122,10 @@ pub(super) fn set_zone(f: &mut ScalarFunction, zone: &str) -> bool {
     if f.func.name() != SCALAR || !timestamp || f.args.len() != 3 {
         return false;
     }
-    f.args[2] = lit(zone);
-    true
+    let zone = lit(zone);
+    let changed = f.args[2] != zone;
+    f.args[2] = zone;
+    changed
 }
 
 fn sf(e: SfError) -> DataFusionError {
@@ -380,6 +382,50 @@ fn seconds(number: Number, zone: Tz) -> Option<String> {
     Some(civil::timestamp_text(wall))
 }
 
+/// The time that a string of digits stands for, as text for a cast to `target`.
+/// How large the number is says what it counts: seconds since 1970 began, or
+/// milli-, micro- or nanoseconds. It is an instant, which a type without a zone
+/// shows in UTC, though a number is shown in the session's zone (recorded
+/// 2026-12-25 for seconds and milliseconds).
+fn digits(text: &str, target: &str, zone: Tz) -> Option<SfResult<String>> {
+    const YEAR: i128 = 31_536_000_000;
+    let text = text.trim();
+    let bare = text.strip_prefix(['-', '+']).unwrap_or(text);
+    if bare.is_empty() || !bare.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let zone = match target {
+        "DATE" | "TIMESTAMP_NTZ" => DEFAULT_ZONE.parse().ok()?,
+        "TIMESTAMP_LTZ" => zone,
+        "TIMESTAMP_TZ" => {
+            return Some(Err(SfError::not_supported(
+                "a cast of a VARIANT that holds digits to TIMESTAMP_TZ",
+            )));
+        }
+        _ => return None,
+    };
+    let count: i128 = text.parse().ok()?;
+    let scale = match count {
+        ..YEAR => 0,
+        n if n < YEAR * 1000 => 3,
+        n if n < YEAR * 1_000_000 => 6,
+        _ => 9,
+    };
+    let number = Number::Fixed {
+        unscaled: count,
+        scale,
+    };
+    let Some(mut wall) = seconds(number, zone) else {
+        return Some(Err(SfError::not_supported(format!(
+            "a timestamp of {count} seconds"
+        ))));
+    };
+    if target == "DATE" {
+        wall.truncate(wall.find([' ', 'T']).unwrap_or(wall.len()));
+    }
+    Some(Ok(wall))
+}
+
 /// `100046`: whether `text`, rounded to `NUMBER(precision, scale)`, has too
 /// many digits.
 fn too_many_digits(text: &str, precision: u8, scale: u8) -> Option<SfError> {
@@ -388,7 +434,7 @@ fn too_many_digits(text: &str, precision: u8, scale: u8) -> Option<SfError> {
     };
     let shift = 10i128.checked_pow(u32::from(s.abs_diff(scale)))?;
     let rounded = if s > scale {
-        (unscaled + unscaled.signum() * (shift / 2)) / shift
+        json::rounded(unscaled, shift)
     } else {
         unscaled.checked_mul(shift)?
     };
@@ -435,6 +481,11 @@ fn scalar(value: Json, target: &str, zone: Tz) -> SfResult<Option<String>> {
         Number::Fixed { unscaled, .. } => unscaled.unsigned_abs() < 10u128.pow(38),
         Number::Double(v) => v.abs() < 1e38,
     };
+    if let Json::String(s) = &value
+        && let Some(time) = digits(s, target, zone)
+    {
+        return time.map(Some);
+    }
     Ok(Some(match (target, value) {
         ("VARCHAR", v) => return Ok(v.varchar()),
         (_, Json::Null) => return Ok(None),

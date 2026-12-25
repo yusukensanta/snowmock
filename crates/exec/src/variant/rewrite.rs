@@ -26,9 +26,10 @@
 //! A statement that names no semi-structured column and calls none of the
 //! functions is not looked at.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
-use arrow::datatypes::DataType;
+use arrow::datatypes::{DataType, Field};
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{Column, DFSchema, ScalarValue};
 use datafusion::error::{DataFusionError, Result};
@@ -289,17 +290,33 @@ fn in_list(list: &InList, schema: &DFSchema) -> Result<Option<Expr>> {
 }
 
 /// `x IN (SELECT y …)` where one of the two is semi-structured.
-fn in_subquery(e: &InSubquery, schema: &DFSchema) -> Result<Option<Expr>> {
+///
+/// The comparison sees `y` under a name that no column of the outer query has:
+/// `a IN (SELECT a …)` is about two columns.
+fn in_subquery(e: &InSubquery, schema: &DFSchema, zone: &str) -> Result<Option<Expr>> {
+    const INNER: &str = "$in_subquery";
     let inner = e.subquery.subquery.schema();
     let Some((qualifier, field)) = inner.iter().next() else {
         return Ok(None);
     };
-    let y = Expr::Column(Column::from((qualifier, field)));
+    let named = Field::new(INNER, field.data_type().clone(), true);
     let mut both = schema.clone();
-    both.merge(inner);
-    let Some((x, new)) = sides(&e.expr, &y, &both)? else {
+    both.merge(&DFSchema::from_unqualified_fields(
+        vec![named].into(),
+        HashMap::new(),
+    )?);
+    let stand_in = Column::new_unqualified(INNER);
+    let Some((x, new)) = sides(&e.expr, &Expr::Column(stand_in.clone()), &both)? else {
         return Ok(None);
     };
+    let y = Column::from((qualifier, field));
+    let new = new.transform(|e| {
+        Ok(match e {
+            Expr::Column(c) if c == stand_in => Transformed::yes(Expr::Column(y.clone())),
+            e => Transformed::no(e),
+        })
+    })?;
+    let new = zoned(new.data, zone)?;
     let name = field.name().clone();
     let plan = LogicalPlanBuilder::from(e.subquery.subquery.as_ref().clone())
         .project([new.alias(name)])?
@@ -309,6 +326,18 @@ fn in_subquery(e: &InSubquery, schema: &DFSchema) -> Result<Option<Expr>> {
         e.subquery.with_plan(Arc::new(plan)),
         e.negated,
     ))))
+}
+
+/// `expr` with the session's time zone in the calls that a comparison put in it.
+fn zoned(expr: Expr, zone: &str) -> Result<Expr> {
+    let zoned = expr.transform(|mut e| {
+        let changed = match &mut e {
+            Expr::ScalarFunction(f) => set_zone(f, zone),
+            _ => false,
+        };
+        Ok(Transformed::new_transformed(e, changed))
+    })?;
+    Ok(zoned.data)
 }
 
 /// Replaces each key that is semi-structured with the bytes that order like
@@ -375,7 +404,7 @@ fn resolve(mut expr: Expr, schema: &DFSchema, zone: &str) -> Result<Transformed<
         Expr::BinaryExpr(b) => comparison(&b.left, b.op, &b.right, schema)?,
         Expr::Between(b) => between(b, schema)?,
         Expr::InList(list) => in_list(list, schema)?,
-        Expr::InSubquery(e) => in_subquery(e, schema)?,
+        Expr::InSubquery(e) => in_subquery(e, schema, zone)?,
         Expr::Like(like) | Expr::SimilarTo(like) => {
             let mut changed = read_variant(&mut like.expr, As::Text, schema);
             changed |= read_variant(&mut like.pattern, As::Text, schema);
@@ -418,13 +447,17 @@ fn resolve(mut expr: Expr, schema: &DFSchema, zone: &str) -> Result<Transformed<
                 let max = w.fun.name() == "max";
                 w.fun = WindowFunctionDefinition::AggregateUDF(Arc::new(extreme::function(max)));
                 changed = true;
+            } else if of.is_some() && w.fun.name() == "count" && w.params.distinct {
+                let value = std::mem::take(&mut w.params.args[0]);
+                w.params.args[0] = count_key_call(value);
+                changed = true;
             }
             return Ok(Transformed::new_transformed(expr, changed));
         }
         _ => None,
     };
     Ok(match new {
-        Some(new) => Transformed::yes(new),
+        Some(new) => Transformed::yes(zoned(new, zone)?),
         None => Transformed::no(expr),
     })
 }
@@ -440,6 +473,10 @@ fn grouped(aggregate: Aggregate) -> Result<LogicalPlan> {
         .collect::<Result<Vec<_>>>()?;
     if !semi.contains(&true) {
         return Ok(LogicalPlan::Aggregate(aggregate));
+    }
+    // The pass sees only the projection that comes back from here.
+    for expr in aggregate.group_expr.iter().chain(&aggregate.aggr_expr) {
+        check_expr(expr, &input)?;
     }
     let shown = |i: usize| format!("$variant_group{i}");
     let mut groups = Vec::new();
@@ -523,7 +560,7 @@ fn united(mut union: Union) -> Result<Transformed<LogicalPlan>> {
 
 /// `node` with its keys (of an order, a group, a join) made of bytes where
 /// they are semi-structured.
-fn with_keys(node: LogicalPlan, schema: &DFSchema) -> Result<Transformed<LogicalPlan>> {
+fn with_keys(node: LogicalPlan, schema: &DFSchema, zone: &str) -> Result<Transformed<LogicalPlan>> {
     match node {
         LogicalPlan::Sort(mut sort) => {
             let changed = order_keys(&mut sort.expr, schema)?;
@@ -560,7 +597,7 @@ fn with_keys(node: LogicalPlan, schema: &DFSchema) -> Result<Transformed<Logical
             let mut changed = false;
             for (left, right) in &mut join.on {
                 if let Some((l, r)) = sides(left, right, schema)? {
-                    (*left, *right) = (l, r);
+                    (*left, *right) = (zoned(l, zone)?, zoned(r, zone)?);
                     changed = true;
                 }
             }
@@ -834,7 +871,7 @@ pub(crate) fn rewrite(plan: LogicalPlan, zone: &str) -> Result<LogicalPlan> {
     let rewritten = plan.transform_up_with_subqueries(|node| {
         let schema = input_schema(&node)?;
         let node = map_named(node, |e| e.transform_up(|e| resolve(e, &schema, zone)))?
-            .transform_data(|node| with_keys(node, &schema))?;
+            .transform_data(|node| with_keys(node, &schema, zone))?;
         check_node(&node.data, &input_schema(&node.data)?)?;
         if node.transformed {
             node.map_data(LogicalPlan::recompute_schema)

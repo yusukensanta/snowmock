@@ -77,6 +77,16 @@ pub(crate) fn planner() -> (Arc<dyn ExprPlanner>, Arc<implicit::Arguments>) {
     (Arc::new(planner), arguments)
 }
 
+/// Whether `error` names the engine type of a semi-structured value. A
+/// `TIMESTAMP_TZ` is a struct too.
+fn about_value(error: &DataFusionError) -> bool {
+    let text = error.to_string();
+    text.contains("Struct(")
+        && Kind::ALL
+            .iter()
+            .any(|kind| text.contains(&format!("\"{}\"", kind.field())))
+}
+
 /// Plans `sql` once more if it failed over a struct with `error`: this time
 /// the planner says what an aggregate reads a `VARIANT` as.
 pub(crate) async fn plan_again(
@@ -89,7 +99,7 @@ pub(crate) async fn plan_again(
         .read()
         .config()
         .get_extension::<implicit::Arguments>();
-    let Some(arguments) = arguments.filter(|_| error.to_string().contains("Struct(")) else {
+    let Some(arguments) = arguments.filter(|_| about_value(&error)) else {
         return Err(error);
     };
     arguments.set(true);
@@ -97,13 +107,7 @@ pub(crate) async fn plan_again(
     let planned = ctx.sql(text.as_deref().unwrap_or(sql)).await;
     arguments.set(false);
     // What is still about a struct says less than the first error.
-    planned.map_err(|e| {
-        if e.to_string().contains("Struct(") {
-            error
-        } else {
-            e
-        }
-    })
+    planned.map_err(|e| if about_value(&e) { error } else { e })
 }
 
 /// Which of the three semi-structured types a value has.
@@ -222,8 +226,8 @@ pub(crate) fn mismatch(name: &str, column: SfType, got: &str) -> SfError {
 /// A `VARIANT` column takes any semi-structured value, a number and a boolean,
 /// an `OBJECT` or `ARRAY` column a value of its own type or a `VARIANT`, which
 /// is cast. A string is no `VARIANT` value here, though `TO_VARIANT` makes one
-/// of it; in an `UPDATE` (`assigned`) it is read as `PARSE_JSON` reads it.
-pub(crate) fn store(kind: Kind, from: &ArrayRef, assigned: bool) -> SfResult<Option<ArrayRef>> {
+/// of it; a constant one in an `UPDATE` (`constant`) is read as `PARSE_JSON` reads it.
+pub(crate) fn store(kind: Kind, from: &ArrayRef, constant: bool) -> SfResult<Option<ArrayRef>> {
     let ty = from.data_type();
     let takes = match (kind, Kind::of(ty)) {
         (Kind::Variant, Some(_)) | (_, Some(Kind::Variant)) => true,
@@ -236,7 +240,7 @@ pub(crate) fn store(kind: Kind, from: &ArrayRef, assigned: bool) -> SfResult<Opt
     if takes {
         return functions::convert(kind, from).map(Some);
     }
-    if assigned
+    if constant
         && matches!(
             ty,
             DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View

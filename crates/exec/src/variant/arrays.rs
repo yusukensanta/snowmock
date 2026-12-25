@@ -275,7 +275,7 @@ fn whole(value: Option<Json>) -> Option<i64> {
     match value? {
         Json::Number(Number::Fixed { unscaled, scale }) => {
             let one = 10i128.checked_pow(u32::from(scale))?;
-            let rounded = (unscaled + unscaled.signum() * (one / 2)) / one;
+            let rounded = json::rounded(unscaled, one);
             Some(i64::try_from(rounded).unwrap_or(if rounded < 0 { i64::MIN } else { i64::MAX }))
         }
         #[allow(clippy::cast_possible_truncation)] // it stops at the ends
@@ -310,10 +310,13 @@ pub(super) fn duplicate_key(key: &str) -> SfError {
 
 /// The most elements a function makes out of nothing.
 const MOST: u64 = 1 << 24;
+/// The most bytes that `ARRAY_REPEAT` makes, which is what a value can have on
+/// Snowflake.
+const MOST_TEXT: u64 = 128 << 20;
 
 fn too_large(name: &str) -> SfError {
     SfError::not_supported(format!(
-        "{} with more than {MOST} elements",
+        "{} with more than {MOST} elements or 128 MiB",
         name.to_ascii_uppercase()
     ))
 }
@@ -635,7 +638,8 @@ fn answer(name: &str, args: Vec<Option<Json>>) -> SfResult<Option<Json>> {
         "array_repeat" => {
             let value = element(args.next().flatten());
             let times = next!(whole).max(0).unsigned_abs();
-            if times > MOST {
+            let size = u64::try_from(value.stored().len() + 1).unwrap_or(u64::MAX);
+            if times > MOST || size.saturating_mul(times) > MOST_TEXT {
                 return Err(too_large(name));
             }
             array(vec![value; usize::try_from(times).unwrap_or_default()])
@@ -751,13 +755,23 @@ fn answer(name: &str, args: Vec<Option<Json>>) -> SfResult<Option<Json>> {
                 .and_then(Json::varchar)
                 .map(Json::String))
         }
+        "as_integer" => match args.next().flatten() {
+            Some(Json::Number(Number::Fixed { unscaled, scale: 0 }))
+                if unscaled.unsigned_abs() >= 10u128.pow(38) =>
+            {
+                // The digits come in quotes, as a string's.
+                Err(failed_cast(&Json::String(unscaled.to_string()), "FIXED"))
+            }
+            value => {
+                Ok(value.filter(|v| matches!(v, Json::Number(Number::Fixed { scale: 0, .. }))))
+            }
+        },
         "strip_null_value" => Ok(args.next().flatten().filter(|v| *v != Json::Null)),
         _ => Ok(args.next().flatten().filter(|value| match name {
             "as_array" => matches!(value, Json::Array(_)),
             "as_object" => matches!(value, Json::Object(_)),
             "as_boolean" => matches!(value, Json::Bool(_)),
             "as_varchar" | "as_char" => matches!(value, Json::String(_)),
-            "as_integer" => matches!(value, Json::Number(Number::Fixed { scale: 0, .. })),
             _ => matches!(value, Json::Number(_)),
         })),
     }

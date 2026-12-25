@@ -24,7 +24,6 @@
 //! puts the cast in its place. [`second_text`] does the same for `NOT`, `TRIM`
 //! and `POSITION`, which the engine doesn't plan as functions either.
 
-use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -40,8 +39,7 @@ use datafusion::logical_expr::{
     ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility,
 };
 use datafusion::prelude::lit;
-use datafusion::sql::sqlparser::ast::{self, BinaryOperator, UnaryOperator, VisitMut, VisitorMut};
-use datafusion::sql::sqlparser::{dialect::SnowflakeDialect, parser::Parser};
+use datafusion::sql::sqlparser::ast::BinaryOperator;
 
 use super::Kind;
 use super::compare::key_call;
@@ -547,72 +545,9 @@ pub(super) fn is_marker(name: &str) -> bool {
     As::ALL.iter().any(|how| how.marker() == name)
 }
 
-/// `value` in a call of the marker of `how`.
-fn mark(value: &mut Box<ast::Expr>, how: As) {
-    let call = Parser::new(&SnowflakeDialect {})
-        .try_with_sql(&format!("{}(NULL)", how.marker()))
-        .and_then(|mut p| p.parse_expr());
-    let Ok(mut call) = call else {
-        return;
-    };
-    if let ast::Expr::Function(f) = &mut call
-        && let ast::FunctionArguments::List(list) = &mut f.args
-        && let Some(ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(arg))) =
-            list.args.first_mut()
-    {
-        std::mem::swap(arg, value);
-    }
-    **value = call;
-}
-
-/// `sql` for a second try: marked arguments, and `IS [NOT] DISTINCT FROM` as
-/// the operator `<=>`, which a planner is asked about.
+/// `sql` for a second try, with the markers in it.
 pub(super) fn second_text(sql: &str) -> Option<String> {
-    struct Rewrite;
-    impl VisitorMut for Rewrite {
-        type Break = ();
-
-        fn post_visit_expr(&mut self, expr: &mut ast::Expr) -> ControlFlow<()> {
-            let null = || Box::new(ast::Expr::value(ast::Value::Null));
-            let nested = |e: Box<ast::Expr>| Box::new(ast::Expr::Nested(e));
-            match expr {
-                ast::Expr::UnaryOp {
-                    op: UnaryOperator::Not,
-                    expr: inner,
-                } => mark(inner, As::Boolean),
-                ast::Expr::Trim { expr: inner, .. } => mark(inner, As::Text),
-                ast::Expr::Position { expr: inner, r#in } => {
-                    mark(inner, As::Text);
-                    mark(r#in, As::Text);
-                }
-                ast::Expr::IsDistinctFrom(left, right)
-                | ast::Expr::IsNotDistinctFrom(left, right) => {
-                    let equal = Box::new(ast::Expr::BinaryOp {
-                        left: nested(std::mem::replace(left, null())),
-                        op: BinaryOperator::Spaceship,
-                        right: nested(std::mem::replace(right, null())),
-                    });
-                    *expr = match expr {
-                        ast::Expr::IsDistinctFrom(..) => ast::Expr::UnaryOp {
-                            op: UnaryOperator::Not,
-                            expr: nested(equal),
-                        },
-                        _ => ast::Expr::Nested(equal),
-                    };
-                }
-                _ => {}
-            }
-            ControlFlow::Continue(())
-        }
-    }
-
-    let mut statement = Parser::new(&SnowflakeDialect {})
-        .with_recursion_limit(2500)
-        .try_with_sql(sql)
-        .and_then(|mut p| p.parse_statement())
-        .ok()?;
-    let _ = VisitMut::visit(&mut statement, &mut Rewrite);
-    Some(statement.to_string())
+    snowmock_sql::mark_arguments(sql, As::Text.marker(), As::Boolean.marker())
 }
 
 /// What `call`, a marker, stands for.

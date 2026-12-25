@@ -2191,6 +2191,25 @@ pub fn engine_expr(text: &str) -> snowmock_core::SfResult<String> {
     Ok(engine_expr_of(limits::parse_expr(text)?))
 }
 
+/// Whether `text` is an expression that is only a string constant.
+#[must_use]
+pub fn is_string_constant(text: &str) -> bool {
+    limits::parse_expr(text).is_ok_and(|e| is_string(&e))
+}
+
+/// [`is_string_constant`] for an expression that is parsed already.
+pub(crate) fn is_string(expr: &Expr) -> bool {
+    match expr {
+        Expr::Nested(inner) => is_string(inner),
+        Expr::Value(v) => matches!(
+            v.value,
+            sqlparser::ast::Value::SingleQuotedString(_)
+                | sqlparser::ast::Value::DollarQuotedString(_)
+        ),
+        _ => false,
+    }
+}
+
 /// [`engine_expr`] for an expression that is parsed already.
 pub(crate) fn engine_expr_of(mut expr: Expr) -> String {
     let _ = VisitMut::visit(

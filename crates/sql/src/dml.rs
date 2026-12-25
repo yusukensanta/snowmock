@@ -20,10 +20,11 @@
 use snowmock_core::{SfError, SfResult};
 use sqlparser::ast::{
     Assignment, AssignmentTarget, Delete, Expr, FromTable, Ident, ObjectNamePart, SelectItem,
-    SetExpr, Statement, TableAlias, TableFactor, TableWithJoins, Truncate, Update,
+    SetExpr, Statement, TableAlias, TableFactor, TableWithJoins, Truncate, Update, Value,
 };
 
 use crate::names::{ObjName, canon, obj_name};
+use crate::query::is_string;
 use crate::{Compiled, SqlQuery, limits, merge};
 
 /// The source columns of an UPDATE's new values are this and a number.
@@ -261,8 +262,11 @@ pub(crate) fn update(mut update: Update, sql: &str) -> SfResult<Compiled> {
     alias.name = qualifier.clone();
     let value = outer.projection.pop().ok_or_else(broken)?;
     let mut columns = Vec::with_capacity(assignments.len());
+    let mut constants = Vec::with_capacity(assignments.len());
     for (n, Assignment { target, value: new }) in assignments.into_iter().enumerate() {
         columns.push(assigned(&target, &qualifier)?);
+        let bound = matches!(&new, Expr::Value(v) if matches!(v.value, Value::Placeholder(_)));
+        constants.push(bound || is_string(&new));
         let mut item = value.clone();
         let SelectItem::ExprWithAlias {
             expr: Expr::Case { conditions, .. },
@@ -281,6 +285,7 @@ pub(crate) fn update(mut update: Update, sql: &str) -> SfResult<Compiled> {
     Ok(Compiled::Update {
         table: name,
         columns,
+        constants,
         source: SqlQuery::new(query, sql),
     })
 }
@@ -351,6 +356,7 @@ mod tests {
         let Compiled::Update {
             table,
             columns,
+            constants,
             source,
         } = compile("update t set a = a + 1, \"b\" = upper(t.c) where c like 'x%'").unwrap()
         else {
@@ -358,6 +364,7 @@ mod tests {
         };
         assert_eq!(table, ObjName(vec!["T".into()]));
         assert_eq!(columns, ["A", "b"]);
+        assert_eq!(constants, [false, false]);
         assert_eq!(source.tables(), [ObjName(vec!["T".into()])]);
         assert_eq!(
             source.render(&|name| name.clone()),

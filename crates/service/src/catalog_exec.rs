@@ -284,8 +284,9 @@ impl CatalogExec<'_> {
             Compiled::Update {
                 table,
                 columns,
+                constants,
                 source,
-            } => self.run_change(&table, Some(&columns), &source),
+            } => self.run_change(&table, Some((&columns, &constants)), &source),
             Compiled::Merge(merge) => self.run_merge(&merge),
             Compiled::Truncate { table, if_exists } => self.run_truncate(&table, if_exists),
             generic @ (Compiled::CreateObject { .. }

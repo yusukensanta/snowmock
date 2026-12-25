@@ -15,7 +15,7 @@ use snowmock_core::{SfError, SfResult, SfType, Value};
 use snowmock_exec::{
     Change, ColumnSpec, Planning, ResultColumn, ScanStats, StatementTime, TableInput, stack_for,
 };
-use snowmock_sql::{BindLiteral, ObjName, SqlQuery, VariableRef, is_large};
+use snowmock_sql::{BindLiteral, ObjName, SqlQuery, VariableRef, is_large, is_string_constant};
 use snowmock_storage::PartitionInfo;
 
 use crate::catalog_exec::{CatalogExec, Output};
@@ -472,10 +472,10 @@ impl CatalogExec<'_> {
                     self.take_turn();
                 }
                 let e = self.default_expr(&target, d)?;
-                // Snowflake reads a string for such a column as JSON (recorded
-                // 2026-12-25).
+                // Snowflake reads a string constant for such a column as JSON
+                // (recorded 2026-12-25); `'x'::VARIANT` is a value already.
                 let semi = matches!(c.ty, SfType::Variant | SfType::Object | SfType::Array);
-                let string = semi && d.trim_start().starts_with('\'');
+                let string = semi && is_string_constant(d);
                 Ok((
                     i,
                     if string {
@@ -592,12 +592,13 @@ impl CatalogExec<'_> {
 
     /// `DELETE` (`assigned` is `None`) and `UPDATE`: the engine reads the
     /// table's current version through `source` and writes the next one,
-    /// which replaces it in the catalog. A statement that matches no row
+    /// which replaces it in the catalog. `assigned` has the columns of the
+    /// `SET` list, and which of their values are string constants. A statement that matches no row
     /// leaves the version as it is.
     pub(crate) fn run_change(
         &self,
         table: &ObjName,
-        assigned: Option<&[String]>,
+        assigned: Option<(&[String], &[bool])>,
         source: &SqlQuery,
     ) -> SfResult<Output> {
         let action = if assigned.is_some() {
@@ -611,7 +612,12 @@ impl CatalogExec<'_> {
         for _ in 0..CHANGE_ATTEMPTS {
             let (target, input) = self.table_input(table, action)?;
             let change = match assigned {
-                Some(columns) => Change::Update(assigned_positions(&target, columns)?),
+                Some((columns, constants)) => Change::Update(
+                    assigned_positions(&target, columns)?
+                        .into_iter()
+                        .zip(constants.iter().copied())
+                        .collect(),
+                ),
                 None => Change::Delete,
             };
             let (sql, tables) = self.prepare(&bound, action)?;
