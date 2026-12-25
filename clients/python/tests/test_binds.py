@@ -138,7 +138,9 @@ def test_pyformat_values_stay_values(connect, setup, value):
         assert cur.fetchall() == [(1,)]
         cur.execute("select id, {%s: v} is null from quotes where id = 1", (value,))
         assert cur.fetchall() == [(1, False)]
-        cur.execute("select * from (select id from quotes where id = 1 for xml path(%s)) q", (value,))
-        assert cur.fetchall() == [(1,)]
+        # A clause that the engine would drop is refused, whatever it holds (#354).
+        with pytest.raises(ProgrammingError) as err:
+            cur.execute("select * from (select id from quotes where id = 1 for xml path(%s)) q", (value,))
+        assert err.value.sqlstate == "0A000"
         cur.execute("insert into quotes values (3, %s)", (value,))
         assert cur.execute("select id, v from quotes where v = %s", (value,)).fetchall() == [(3, value)]

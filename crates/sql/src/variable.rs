@@ -289,6 +289,7 @@ fn values(sql: &str) -> SfResult<Values> {
     let (1, Some(Statement::Query(query))) = (statements.len(), statements.pop()) else {
         return Err(syntax("expected a list of values"));
     };
+    crate::ignored::check(&query)?;
     select::reject_sign_stacks(&query)?;
     match select::compile_query(&query, sql) {
         Ok(Compiled::ConstSelect(items)) => Ok(Values::Constants(
