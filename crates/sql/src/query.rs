@@ -22,6 +22,7 @@ use crate::print::sql_text;
 use crate::source::{Source, computed_name};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::ControlFlow;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use snowmock_core::Ident as SfIdent;
 use snowmock_core::SfType;
@@ -348,6 +349,9 @@ fn is_plain(cell: &Expr) -> bool {
     }
 }
 
+/// How many lists have a number, see [`wrap_cells`].
+static LISTS: AtomicU64 = AtomicU64::new(1);
+
 /// The function around the cells of a `VALUES` list, see [`wrap_cells`].
 pub const LIST_CELL: &str = "snowmock_list_cell";
 
@@ -358,7 +362,7 @@ pub const LIST_CELL: &str = "snowmock_list_cell";
 /// The engine crate gives them all one type with it.
 fn wrap_cells(values: &mut sqlparser::ast::Values) {
     use sqlparser::ast::Value;
-    let [first, .., last] = values.rows.as_slice() else {
+    let [first, _, ..] = values.rows.as_slice() else {
         return;
     };
     let is_default = |cell: &Expr| matches!(cell, Expr::Identifier(_));
@@ -372,10 +376,7 @@ fn wrap_cells(values: &mut sqlparser::ast::Values) {
         return;
     }
     // Two lists of a statement, one of a view perhaps, need different numbers.
-    let mut hasher = std::hash::DefaultHasher::new();
-    let ends = (values.rows.len(), &first.content, &last.content);
-    std::hash::Hash::hash(&ends, &mut hasher);
-    let number = std::hash::Hasher::finish(&hasher) >> 24 << 12;
+    let number = LISTS.fetch_add(1, Ordering::Relaxed) << 12;
     for row in &mut values.rows {
         for (at, cell) in row.iter_mut().enumerate() {
             if !typed.get(at).copied().unwrap_or(false) || is_default(cell) {

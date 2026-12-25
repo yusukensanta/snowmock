@@ -978,6 +978,74 @@ fn what_reads_a_column_of_a_values_list_has_its_type() {
     }
 }
 
+#[test]
+fn each_values_list_has_its_own_types() {
+    let s = session();
+    let run = |sql: &str| s.0.execute(&s.1, sql).unwrap();
+    // The lists differ in the middle alone.
+    for (one, other, types) in [
+        (
+            "abs(1)",
+            "to_timestamp_ltz(5)",
+            ["NUMBER(2,0)", "TIMESTAMP_LTZ(0)"],
+        ),
+        (
+            "'2024-05-18 08:00'::timestamp_ntz(3)",
+            "'2024-05-18 08:00'::timestamp_ltz(6)",
+            ["TIMESTAMP_NTZ(3)", "TIMESTAMP_LTZ(6)"],
+        ),
+        (
+            "'ab'::varchar(5)",
+            "'abcdefgh'::varchar(9)",
+            ["VARCHAR(5)", "VARCHAR(9)"],
+        ),
+        (
+            "'10:00'::time(3)",
+            "'2024-05-18'::timestamp_ltz(6)",
+            ["TIME(3)", "TIMESTAMP_LTZ(6)"],
+        ),
+    ] {
+        let sql = format!(
+            "select a.x, b.y from (values (null), ({one}), (null)) a(x), \
+             (values (null), ({other}), (null)) b(y) where a.x is not null and b.y is not null"
+        );
+        let result = run(&sql);
+        let got: Vec<_> = result.columns.iter().map(|c| c.ty.to_string()).collect();
+        assert_eq!(got, types, "{sql}");
+        assert_eq!(result.rows.len(), 1);
+    }
+    // An INSERT that reads a list through a SELECT.
+    let list = "(values ('2024-05-18 08:00'::timestamp_ltz(6)), ('2024-05-18'::date)) v(x)";
+    run("create table w (v varchar)");
+    run(&format!("insert into w select x::varchar from {list}"));
+    run(&format!(
+        "insert overwrite into w select x::varchar from {list}"
+    ));
+    check_rows(
+        &s,
+        "select v from w",
+        &[
+            "2024-05-18 00:00:00.000 -0700",
+            "2024-05-18 08:00:00.000 -0700",
+        ],
+    );
+    // An error names the cells' own scale.
+    run("create table i (n int)");
+    let ntz = "('2024-05-18'::timestamp_ntz(3))";
+    for insert in [
+        format!("insert into i values {ntz}, {ntz}"),
+        format!("insert into i select x from (values {ntz}, {ntz}) v(x)"),
+    ] {
+        let e = rows(&s, &insert).unwrap_err();
+        assert_eq!(e.code, "002023");
+        assert!(
+            e.message.contains("but got TIMESTAMP_NTZ(3) for"),
+            "{}",
+            e.message
+        );
+    }
+}
+
 /// Recorded on Snowflake 10.44 on 2026-12-25 (#443), but for the first cell,
 /// which Snowflake refuses (`002014`).
 #[test]

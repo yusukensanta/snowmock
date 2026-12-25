@@ -245,7 +245,7 @@ Recorded on a trial account (#109, 2026-12-14 and 2026-12-15):
   - Number formats (`TO_CHAR(12.5, '999.99')`), `TO_TIMESTAMP(1.5, 3)`, `TO_TIMESTAMP_TZ` of a number, and `TO_DATE` and the like over a `TIMESTAMP_TZ` fail with `SNOWMOCK-0001`.
   - `TRY_TO_DATE(NULL)` is `NULL`; Snowflake rejects the literal (`001065`).
   - `TWO_DIGIT_CENTURY_START` has no effect.
-  - In a `VALUES` list with one row, `TO_TIMESTAMP(5)` and `5.5::TIMESTAMP_NTZ` have scale 9, where Snowflake gives 0 and 1 (recorded). `002023` for a cell of an `INSERT … VALUES` names scale 9, too.
+  - In a `VALUES` list with one row, `TO_TIMESTAMP(5)` and `5.5::TIMESTAMP_NTZ` have scale 9, where Snowflake gives 0 and 1 (recorded). `002023` names scale 9 for such a cell, too.
   - `INTERSECT` and `EXCEPT` of a `TIMESTAMP_NTZ` on the left and a `TIMESTAMP_LTZ` are a `TIMESTAMP_NTZ`; Snowflake gives a `TIMESTAMP_LTZ` (recorded). A union of three branches, of which the first two are a `TIMESTAMP_NTZ` and a `DATE` or `NULL` and the third is a `TIMESTAMP_LTZ`, reports scale 9. So does one with a `NULL` as the last branch after both kinds of timestamp, or with a `DATE` and a `NULL` after a `TIMESTAMP_LTZ`.
   - `GROUPING(TO_CHAR(…))` fails with a plain `GROUP BY`, as with other functions that give text; with `ROLLUP` and `CUBE` it works.
   - An offset of a day or more, such as `+99`, is kept as on Snowflake, but the Python connector can't show it.

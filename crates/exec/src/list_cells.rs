@@ -32,6 +32,9 @@ use snowmock_sql::LIST_CELL;
 use crate::ltz;
 use crate::widths::{self, Rule, Width};
 
+/// The name of an `INSERT`'s source beside the columns that it leaves out.
+const SOURCE: &str = "__SOURCE";
+
 /// The types of a statement's columns, by the number of the column.
 pub(crate) type Columns = HashMap<i64, Column>;
 
@@ -128,15 +131,15 @@ impl ScalarUDFImpl for Cell {
 }
 
 /// `plan` without [`Cell`], and the columns that have a length, a scale or a
-/// zone. An `INSERT` reads the cells of its own list as they are, so that their
-/// common type doesn't matter if the plan is `inserted`.
+/// zone. If the plan is `inserted` and is the `INSERT`'s own list, its cells
+/// that are cast to text don't count: each goes to its table's column alone.
 pub(crate) fn typed(plan: LogicalPlan, inserted: bool) -> Result<(LogicalPlan, Columns)> {
     let mut columns = Columns::new();
     let own_list = inserted && is_list(&plan);
     let plan = plan.transform_up_with_subqueries(|node| match node {
         LogicalPlan::Values(values) => {
-            let found = (!own_list).then_some(&mut columns);
-            Ok(Transformed::yes(LogicalPlan::Values(list(values, found)?)))
+            let list = list(values, own_list, &mut columns)?;
+            Ok(Transformed::yes(LogicalPlan::Values(list)))
         }
         node => Ok(Transformed::no(node)),
     })?;
@@ -144,14 +147,17 @@ pub(crate) fn typed(plan: LogicalPlan, inserted: bool) -> Result<(LogicalPlan, C
 }
 
 /// Whether `plan` is a `VALUES` list, perhaps with the columns of a table that
-/// the statement leaves out.
+/// the statement leaves out. The service writes those beside the list, which it
+/// names [`SOURCE`].
 fn is_list(plan: &LogicalPlan) -> bool {
-    match plan {
-        LogicalPlan::Values(_) => true,
-        LogicalPlan::Projection(p) => is_list(&p.input),
-        LogicalPlan::SubqueryAlias(a) => is_list(&a.input),
-        _ => false,
-    }
+    let plan = match plan {
+        LogicalPlan::Projection(p) => match p.input.as_ref() {
+            LogicalPlan::SubqueryAlias(a) if a.alias.table() == SOURCE => a.input.as_ref(),
+            _ => return false,
+        },
+        plan => plan,
+    };
+    matches!(plan, LogicalPlan::Values(_))
 }
 
 /// What a column's cells are so far.
@@ -162,14 +168,15 @@ struct Found {
     widths: Vec<Width>,
 }
 
-fn list(mut list: Values, columns: Option<&mut Columns>) -> Result<Values> {
+fn list(mut list: Values, own_list: bool, columns: &mut Columns) -> Result<Values> {
     let none = DFSchema::empty();
     let mut found: Vec<Found> = Vec::new();
     found.resize_with(list.schema.fields().len(), Found::default);
     for row in &mut list.values {
         for ((cell, field), found) in row.iter_mut().zip(list.schema.fields()).zip(&mut found) {
+            let as_text = matches!(&*cell, Expr::Cast(c) if c.field.data_type().is_string());
             let mut own = |own: &Expr, number: i64| -> Result<()> {
-                if columns.is_none() {
+                if own_list && as_text {
                     return Ok(());
                 }
                 let ty = own.get_type(&none)?;
@@ -187,16 +194,14 @@ fn list(mut list: Values, columns: Option<&mut Columns>) -> Result<Values> {
             unwrap(cell, &none, &mut own)?;
         }
     }
-    if let Some(columns) = columns {
-        for found in found {
-            let width = widths::widest(&found.widths, Rule::Union);
-            let recorded = !matches!(width, None | Some(Width::Null | Width::Date | Width::Other));
-            if let Some(number) = found.number
-                && (found.zoned || recorded)
-            {
-                let zoned = found.zoned;
-                columns.insert(number, Column { zoned, width });
-            }
+    for found in found {
+        let width = widths::widest(&found.widths, Rule::Union);
+        let recorded = !matches!(width, None | Some(Width::Null | Width::Date | Width::Other));
+        if let Some(number) = found.number
+            && (found.zoned || recorded)
+        {
+            let zoned = found.zoned;
+            columns.insert(number, Column { zoned, width });
         }
     }
     Ok(list)
