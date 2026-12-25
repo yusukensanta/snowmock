@@ -21,7 +21,9 @@
 mod ambiguous;
 mod ctes;
 mod ddl;
+mod default_value;
 mod dml;
+mod dml_errors;
 mod generic;
 pub mod grant;
 mod identifier_fn;
@@ -52,10 +54,11 @@ use snowmock_catalog::{ColumnDef, CreateMode, TableKind};
 use snowmock_core::{SfError, SfResult, SfType, Value};
 use sqlparser::ast::Statement;
 
+pub use default_value::EngineExpr;
 pub use generic::ObjectAlter;
 pub use identifier_fn::{Named, resolve_identifiers};
 pub use limits::{is_large, stack_size};
-pub use merge::{Merge, MergeClause, MergeStatement};
+pub use merge::{ByName, Merge, MergeClause, MergeStatement, ROW_NUMBER, TARGET};
 pub use names::ObjName;
 pub use placeholder::Placeholder;
 pub use query::{
@@ -63,7 +66,8 @@ pub use query::{
     column_name, engine_expr,
 };
 pub use sequence::{
-    NEXTVAL_FUNCTION, SequenceName, engine_expr_with_sequences, expr_sequences, nextval_call,
+    NEXTVAL_FUNCTION, Relation, SequenceName, default_reference, engine_expr_with_sequences,
+    expr_sequences, nextval_call,
 };
 pub use session::{SessionChange, SessionValue};
 pub use types::sf_type as type_of;
@@ -386,25 +390,8 @@ pub enum Compiled {
         /// The table's new rows. It may read the table, as it was.
         source: SqlQuery,
     },
-    /// `DELETE FROM t [WHERE ...]`
-    Delete {
-        /// The table to delete from.
-        table: ObjName,
-        /// The table's rows, and which of them the statement matches (see
-        /// `dml.rs`).
-        source: SqlQuery,
-    },
-    /// `UPDATE t SET c = expr [, ...] [WHERE ...]`
-    Update {
-        /// The table to update.
-        table: ObjName,
-        /// The assigned columns, canonical, in the order of the `SET` list.
-        columns: Vec<String>,
-        /// The table's rows, which of them the statement matches and their
-        /// new values, one column per assignment (see `dml.rs`).
-        source: SqlQuery,
-    },
-    /// `MERGE INTO t USING s ON ... WHEN ...`
+    /// `MERGE INTO t USING s ON ... WHEN ...`, `UPDATE t SET c = expr [, ...]
+    /// [FROM ...] [WHERE ...]` and `DELETE FROM t [USING ...] [WHERE ...]`
     Merge(Box<Merge>),
     /// `TRUNCATE [TABLE] [IF EXISTS] t`
     Truncate {
@@ -501,7 +488,10 @@ pub fn compile(sql: &str) -> SfResult<Compiled> {
     if let Some(generic) = generic::compile(sql) {
         return generic;
     }
-    let mut statements = limits::parse(sql).map_err(|e| merge::unparsed(sql).unwrap_or(e))?;
+    let mut statements = match limits::parse(sql) {
+        Ok(statements) => statements,
+        Err(e) => return merge::unparsed(sql, e),
+    };
     if statements.len() != 1 {
         return Err(SfError::new(
             "000008",
@@ -550,14 +540,16 @@ fn insert_statement(insert: sqlparser::ast::Insert, sql: &str) -> SfResult<Compi
     let sqlparser::ast::TableObject::TableName(table) = &insert.table else {
         return Err(SfError::not_supported("INSERT INTO TABLE(<function>)"));
     };
-    // Snowflake writes it `INSERT OVERWRITE INTO <table>`.
-    if insert.overwrite && (!insert.into || insert.has_table_keyword) {
-        return Err(SfError::not_supported("INSERT OVERWRITE without INTO"));
+    // Only `INSERT [OVERWRITE] INTO <table>`, without the word TABLE.
+    if !insert.into || insert.has_table_keyword {
+        return Err(dml_errors::Tokens::of(sql).insert_target());
     }
     let Some(source) = insert.source else {
         return Err(SfError::not_supported("INSERT without VALUES or SELECT"));
     };
-    let source = SqlQuery::new(*source, sql);
+    let mut source = *source;
+    default_value::mark_values(&mut source);
+    let source = SqlQuery::new(source, sql);
     let columns = insert
         .columns
         .iter()
@@ -945,7 +937,10 @@ mod tests {
                 name: name(&["ORDERS"]),
                 if_exists: false,
                 changes: vec![TableChange::AddColumn {
-                    column: ColumnDef::new("STATUS", SfType::TEXT),
+                    column: ColumnDef {
+                        declared: Some("STRING".into()),
+                        ..ColumnDef::new("STATUS", SfType::TEXT)
+                    },
                     if_not_exists: false,
                 }],
             }
@@ -1116,6 +1111,122 @@ mod tests {
         assert_eq!(
             properties.get("DEFAULT_ROLE").map(String::as_str),
             Some("ANALYST")
+        );
+    }
+
+    /// The facts about a function or view that its text gives, without the
+    /// `snowmock.` in front of their names, and its comment.
+    fn facts(sql: &str) -> (Vec<String>, Option<String>) {
+        let Compiled::CreateObject {
+            properties,
+            comment,
+            ..
+        } = compiled(sql)
+        else {
+            panic!("not generic")
+        };
+        let facts = properties
+            .iter()
+            .filter_map(|(k, v)| Some(format!("{}={v}", k.strip_prefix("snowmock.")?)));
+        (facts.collect(), comment)
+    }
+
+    #[test]
+    fn the_text_of_a_function_says_what_it_is() {
+        let (known, comment) = facts(
+            "create function f(x int, \"y \"\"z\" string default 'a') returns int as 'x + 1'",
+        );
+        assert_eq!(
+            known,
+            [
+                "arguments=(X NUMBER, y \"z VARCHAR)",
+                "body=x + 1",
+                "returns=NUMBER(38,0)"
+            ]
+        );
+        assert_eq!(comment, None);
+        let (known, comment) = facts(
+            "create or replace secure function js(a float) returns varchar(10) not null \
+             language javascript returns null on null input immutable memoizable \
+             comment = 'c' as $$ return 'as'; $$",
+        );
+        assert_eq!(
+            known,
+            [
+                "arguments=(A FLOAT)",
+                "body= return 'as'; ",
+                "language=JAVASCRIPT",
+                "memoizable=TRUE",
+                "null_call=FALSE",
+                "returns=VARCHAR(10)",
+                "volatility=IMMUTABLE"
+            ]
+        );
+        assert_eq!(comment.as_deref(), Some("c"));
+        assert_eq!(
+            facts(
+                "create function t() returns table (a number, b varchar) language python \
+                 runtime_version = '3.11' packages = ('numpy') handler = 'f' as 'x'"
+            )
+            .0,
+            [
+                "arguments=()",
+                "body=x",
+                "handler=f",
+                "language=PYTHON",
+                "packages=('numpy')",
+                "returns=TABLE (A NUMBER, B VARCHAR)",
+                "runtime_version=3.11"
+            ]
+        );
+        // A body without quotes, and types of several words.
+        assert_eq!(
+            facts(
+                "create procedure p() returns double precision language sql strict \
+                 execute as caller as begin return 1 end"
+            )
+            .0,
+            [
+                "arguments=()",
+                "body=begin return 1 end",
+                "language=SQL",
+                "null_call=FALSE",
+                "returns=FLOAT"
+            ]
+        );
+        assert_eq!(
+            facts("create function g() returns string as 'x'").0[2],
+            "returns=VARCHAR(134217728)"
+        );
+        assert_eq!(
+            facts(" create view v as\n select 1 ").0,
+            ["text=create view v as\n select 1"]
+        );
+    }
+
+    #[test]
+    fn secure_is_set_and_unset() {
+        for (sql, action) in [
+            ("alter view v set secure", ObjectAlter::Secure(true)),
+            (
+                "alter view if exists v unset secure",
+                ObjectAlter::Secure(false),
+            ),
+            (
+                "alter function f(int) set secure",
+                ObjectAlter::Secure(true),
+            ),
+        ] {
+            let Compiled::AlterObject { action: found, .. } = compiled(sql) else {
+                panic!("not generic")
+            };
+            assert_eq!(found, action, "{sql}");
+        }
+        assert_eq!(
+            compile("alter view v set secure, comment = 'x'")
+                .unwrap_err()
+                .code,
+            "001003"
         );
     }
 
@@ -1411,8 +1522,11 @@ mod tests {
         for sql in [
             "insert overwrite t values (1)",
             "insert overwrite table t values (1)",
+            "insert t values (1)",
+            "insert into table t values (1)",
         ] {
-            assert_eq!(compile(sql).unwrap_err().code, "SNOWMOCK-0001", "{sql}");
+            // Recorded: `INTO`, and no `TABLE`.
+            assert_eq!(compile(sql).unwrap_err().code, "001003", "{sql}");
         }
     }
 

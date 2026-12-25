@@ -268,6 +268,35 @@ impl MetadataStore for MemoryStore {
             .collect())
     }
 
+    fn replace_defaults(&self, old: &str, new: &str) -> SfResult<()> {
+        let mut dbs = self.lock()?;
+        for column in dbs
+            .values_mut()
+            .flat_map(|db| db.schemas.values_mut())
+            .flat_map(|s| s.tables.values_mut())
+            .flat_map(|t| &mut t.columns)
+        {
+            if column.default.as_deref() == Some(old) {
+                column.default = Some(new.to_string());
+            }
+        }
+        Ok(())
+    }
+
+    fn touch_table(&self, table: (&str, &str, &str), at: Timestamp) -> SfResult<()> {
+        let (db, sc, name) = table;
+        if let Some(changed) = self
+            .lock()?
+            .get_mut(db)
+            .and_then(|d| d.schemas.get_mut(sc))
+            .and_then(|s| s.tables.get_mut(name))
+            .and_then(|t| t.changed.as_mut())
+        {
+            changed.altered_on = changed.altered_on.max(at);
+        }
+        Ok(())
+    }
+
     fn update_table(&self, old: (&str, &str, &str), mut table: Table) -> SfResult<()> {
         table.assign_column_ids();
         let mut dbs = self.lock()?;
@@ -305,7 +334,10 @@ impl MetadataStore for MemoryStore {
         let mut parts = Vec::new();
         let mut loads = Vec::new();
         if let Some(s) = dbs.get_mut(db).and_then(|d| d.schemas.get_mut(sc)) {
-            s.tables.remove(name);
+            let old = s.tables.remove(name).and_then(|old| old.changed);
+            if let (Some(old), Some(new)) = (old, table.changed.as_mut()) {
+                new.altered_on = new.altered_on.max(old.altered_on);
+            }
             parts = s.partitions.remove(name).unwrap_or_default();
             loads = s.loads.remove(name).unwrap_or_default();
         }

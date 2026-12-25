@@ -923,6 +923,7 @@ fn typed_columns<'a>(table: &Table, columns: &[&'a str]) -> SfResult<Vec<(&'a st
 fn converts_to(code: &str, ty: SfType) -> bool {
     match code {
         "100038" => matches!(ty, SfType::Number { .. } | SfType::Float),
+        "100039" | "100046" => matches!(ty, SfType::Number { .. }),
         "100037" => ty == SfType::Boolean,
         "100040" => ty == SfType::Date,
         "100108" => matches!(ty, SfType::Time { .. }),
@@ -1826,7 +1827,7 @@ impl CatalogExec<'_> {
                 .collect();
             self.insert_text(table, into.columns, &binds).map_err(|e| {
                 let cells: Vec<_> = binds.values().filter_map(|b| b.array.as_deref()).collect();
-                into.located(&cells, e)
+                too_long(typed, into.located(&cells, e))
             })?;
         } else {
             self.insert_records(table, copy.alias.as_deref(), plan, typed, &cells, &into)
@@ -2053,7 +2054,17 @@ impl CatalogExec<'_> {
         else {
             return Err(SfError::internal("COPY did not compile to an INSERT"));
         };
-        self.run_insert(&table, &columns, source).map(drop)
+        self.run_insert(&table, &columns, source)
+            .map(drop)
+            .map_err(|mut e| {
+                // A COPY names the file and the column at the end instead (recorded).
+                if e.message.starts_with("DML operation to table ")
+                    && let Some((_, reason)) = e.message.split_once(" with error: ")
+                {
+                    e.message = reason.to_string();
+                }
+                e
+            })
     }
 }
 
@@ -3054,6 +3065,17 @@ mod tests {
         f.put("PUT file:///b.csv @s overwrite = true", "b.csv", "x,b\n");
         assert_eq!(f.error("COPY INTO t FROM @s").code, "100038");
         assert_eq!(f.texts("select count(*) from t"), [["0"]]);
+        // The same text in a column that isn't a number is not what fails.
+        f.run("create table v (v variant, n number(3,0))");
+        f.put("PUT file:///r.csv @s/range", "r.csv", "1234,1\n1,1234\n");
+        let e = f.error("COPY INTO v FROM @s/range");
+        assert_eq!(e.code, "100039");
+        assert!(
+            e.message.contains("line 2, character 3") && e.message.contains("[\"N\":2]"),
+            "{}",
+            e.message
+        );
+        f.run("remove @s/range");
         // Nothing was recorded as loaded, so a good file loads later.
         f.put("PUT file:///b.csv @s overwrite = true", "b.csv", "2,b\n");
         assert_eq!(f.texts("COPY INTO t FROM @s").len(), 2);
@@ -3416,6 +3438,22 @@ mod tests {
             "COPY INTO t FROM @s {parquet} MATCH_BY_COLUMN_NAME = CASE_SENSITIVE FORCE = TRUE"
         ));
         assert_eq!(f.texts("select count(*) from t where id is null"), [["2"]]);
+        f.run("create table short (id number, name varchar(2))");
+        let long = f.error(&format!(
+            "COPY INTO short FROM @s {parquet} MATCH_BY_COLUMN_NAME = CASE_INSENSITIVE"
+        ));
+        assert_eq!(
+            (
+                long.code.as_str(),
+                long.sqlstate.as_str(),
+                long.message.as_str()
+            ),
+            (
+                "100074",
+                "54000",
+                "User character length limit (2) exceeded by string 'Ada'"
+            )
+        );
         f.run("create or replace table t (\"id\" number, \"Name\" varchar)");
         f.run(&format!(
             "COPY INTO t FROM @s {parquet} MATCH_BY_COLUMN_NAME = CASE_SENSITIVE"

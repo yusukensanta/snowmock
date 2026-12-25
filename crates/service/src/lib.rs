@@ -74,6 +74,8 @@ pub struct RequestedContext {
 /// The current role, warehouse, database and schema of a session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionContext {
+    /// The user who logged in.
+    pub user: String,
     /// Current role; never empty (defaults to PUBLIC).
     pub role: String,
     /// Current warehouse, if any.
@@ -247,8 +249,6 @@ impl StatementKind {
                 Self::Select
             }
             Compiled::Insert { .. } | Compiled::InsertOverwrite { .. } => Self::Insert,
-            Compiled::Update { .. } => Self::Update,
-            Compiled::Delete { .. } => Self::Delete,
             Compiled::Merge(merge) => match merge.statement {
                 MergeStatement::Merge => Self::Merge,
                 MergeStatement::Update => Self::Update,
@@ -553,6 +553,7 @@ impl Service {
             (None, _) => None,
         };
         let context = SessionContext {
+            user: Ident::normalize(user).as_str().to_string(),
             role: canonical(&requested.role).unwrap_or_else(|| "PUBLIC".to_string()),
             warehouse: canonical(&requested.warehouse),
             database,
@@ -563,7 +564,7 @@ impl Service {
             account: Ident::normalize(creds.account.as_deref().unwrap_or("SNOWMOCK"))
                 .as_str()
                 .to_string(),
-            user: Ident::normalize(user).as_str().to_string(),
+            user: context.user.clone(),
             master_token: new_token(),
             context: context.clone(),
             parameters: snowmock_catalog::parameters::session_values(
@@ -1347,6 +1348,14 @@ mod tests {
         run(&svc, &token, "insert into deep (a) values (1)");
         let out = run(&svc, &token, "select b from deep where b = 7");
         assert_eq!(out.rows.len(), 1);
+        run(&svc, &token, "update deep set b = 8");
+        run(&svc, &token, "update deep set b = default");
+        let out = run(&svc, &token, "select b from deep where b = 7");
+        assert_eq!(out.rows.len(), 1);
+        // Here the keyword would put the deep tree into the query.
+        let sql = "insert into deep values (2, default)";
+        let refused = svc.execute(&token, sql).map(|_| ()).unwrap_err();
+        assert_eq!(refused.error.code, "SNOWMOCK-0001");
     }
 
     /// Chains that are each too short to be balanced. 16 of them ended a debug build.
@@ -7757,7 +7766,14 @@ mod tests {
                 .iter()
                 .map(|c| (c.name.as_str(), c.ty, c.nullable))
                 .collect::<Vec<_>>(),
-            [("number of rows deleted", SfType::INTEGER, false)]
+            [(
+                "number of rows deleted",
+                SfType::Number {
+                    precision: 19,
+                    scale: 0
+                },
+                false
+            )]
         );
         assert_eq!(cells(&out), ["2"]);
         assert_eq!(dml_rows(&svc, &token), ["2|NULL|b|yes", "4|0|d|yes"]);
@@ -7801,10 +7817,20 @@ mod tests {
                 .map(|c| (c.name.as_str(), c.ty, c.nullable))
                 .collect::<Vec<_>>(),
             [
-                ("number of rows updated", SfType::INTEGER, false),
+                (
+                    "number of rows updated",
+                    SfType::Number {
+                        precision: 19,
+                        scale: 0
+                    },
+                    false
+                ),
                 (
                     "number of multi-joined rows updated",
-                    SfType::INTEGER,
+                    SfType::Number {
+                        precision: 19,
+                        scale: 0
+                    },
                     false
                 )
             ]
@@ -7872,18 +7898,9 @@ mod tests {
             ("update t set n = 1 where nope = 1", "000904"),
             // New values are checked like inserted ones.
             ("update t set id = null where id = 1", "100072"),
-            ("update t set note = 'toolong'", "100074"),
+            ("update t set note = 'toolong'", "100078"),
             ("update t set n = 'abc'", "100038"),
-            // Out of scope, by name.
-            ("update t set n = 1, n = 2", "SNOWMOCK-0001"),
-            (
-                "delete from t using t u, t v where t.id = u.id",
-                "SNOWMOCK-0001",
-            ),
-            (
-                "update t set n = u.n from t u, t v where t.id = u.id",
-                "SNOWMOCK-0001",
-            ),
+            ("update t set n = 1, n = 2", "002025"),
         ] {
             assert_eq!(failure(&svc, &token, sql).0, code, "{sql}");
         }
@@ -8229,6 +8246,43 @@ mod tests {
             .describe(&token, "insert into t (nope) values (?)", &none)
             .unwrap_err();
         assert_eq!(column.error.code, "000904");
+    }
+
+    #[test]
+    fn a_filter_on_a_binary_column_finds_its_rows() {
+        let svc = service();
+        let token = login(&svc).session_token;
+        for sql in [
+            "create database d",
+            "create table b (x binary)",
+            "insert into b select x'50'",
+            "insert into b select x'ABCD'",
+        ] {
+            run(&svc, &token, sql);
+        }
+        let count = |n: i128| Value::Number {
+            unscaled: n,
+            scale: 0,
+        };
+        for (filter, rows, scanned) in [
+            ("x = x'50'", 1, 1),
+            ("x = 'abcd'::binary", 1, 1),
+            ("x > x'50'", 1, 1),
+            ("x >= x'50'", 2, 2),
+            ("x < x'50'", 0, 0),
+        ] {
+            let out = run(
+                &svc,
+                &token,
+                &format!("select count(*) from b where {filter}"),
+            );
+            assert_eq!(out.rows, [[count(rows)]], "{filter}");
+            let scan = out.scan.unwrap();
+            assert_eq!(scan.partitions_scanned, scanned, "{filter}");
+        }
+        run(&svc, &token, "delete from b where x = x'50'");
+        let left = run(&svc, &token, "select count(*) from b");
+        assert_eq!(left.rows, [[count(1)]]);
     }
 
     #[test]

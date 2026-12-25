@@ -69,16 +69,20 @@ def test_describe_and_information_schema_show_the_identity(cur):
         "select column_name, is_identity, identity_start, identity_increment, identity_ordered"
         " from information_schema.columns where table_name = 'SHOWN' order by ordinal_position"
     ).fetchall()
-    assert rows == [("ID", "YES", "5", "2", "YES"), ("V", "NO", None, None, None)]
+    assert rows == [("ID", "YES", 5, 2, "YES"), ("V", "NO", None, None, None)]
 
 
-def test_what_snowmock_does_not_do_fails(cur):
+def test_what_snowflake_refuses_fails(cur):
     cur.execute("create table existing (v int)")
+    # While the table is empty the column can be added.
+    cur.execute("alter table existing add column n int autoincrement")
+    cur.execute("insert into existing (v) values (1)")
+    assert cur.execute("select * from existing").fetchall() == [(1, 1)]
     for sql, errno in [
-        ("create table bad (id varchar autoincrement)", 13),
-        ("create table bad (id int autoincrement default 5)", 13),
-        ("create table bad (id int identity(1, 0))", 1008),
-        ("alter table existing add column id int autoincrement", 13),
+        ("create table bad (id varchar autoincrement)", 2261),
+        ("create table bad (id int autoincrement default 5)", 2092),
+        ("create table bad (id int identity(1, 0))", 1422),
+        ("alter table existing add column id int autoincrement", 2201),
     ]:
         with pytest.raises(ProgrammingError) as failed:
             cur.execute(sql)
