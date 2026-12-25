@@ -167,3 +167,23 @@ def test_paths_and_comparisons(cur):
     cur.execute("select v:user.name::string as name, v:n::float as n from events where v:n is not null order by n desc")
     assert cur.fetchall() == [("Bob", 2.0), ("Ada", 1.5)]
 
+
+def test_constructors_and_array_agg(cur):
+    cur.execute(
+        """insert into events (id, o, a)
+           select column1, object_construct('k', column1, 'tag', column2, 'gone', null), array_construct(column1, column2, null)
+           from values (1, 'x'), (2, 'y'), (3, null)"""
+    )
+    cur.execute("select o, a, array_size(a), typeof(o:k), is_array(a::variant), object_keys(o) from events order by id")
+    assert types(cur) == ["OBJECT", "ARRAY", "FIXED", "TEXT", "BOOLEAN", "ARRAY"]
+    rows = cur.fetchall()
+    assert rows[0] == ('{\n  "k": 1,\n  "tag": "x"\n}', '[\n  1,\n  "x",\n  undefined\n]', 3, "INTEGER", True, '[\n  "k",\n  "tag"\n]')
+    assert rows[2][0] == '{\n  "k": 3\n}'
+    cur.execute(
+        """select array_agg(o:tag) within group (order by id desc), array_agg(id) within group (order by id),
+                  array_agg(o:missing), try_parse_json('{oops'), try_parse_json('[1]')
+           from events"""
+    )
+    assert types(cur) == ["ARRAY", "ARRAY", "ARRAY", "VARIANT", "VARIANT"]
+    assert cur.fetchone() == ('[\n  "y",\n  "x"\n]', "[\n  1,\n  2,\n  3\n]", "[]", None, "[\n  1\n]")
+
