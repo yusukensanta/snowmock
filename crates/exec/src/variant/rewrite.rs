@@ -13,7 +13,8 @@
 //!   text as it converts any string, with the same rounding and errors.
 //! - Every other expression over a semi-structured value fails with
 //!   `SNOWMOCK-0001`, unless it is known to give Snowflake's answer: the
-//!   functions of [`super::functions`], `IS [NOT] NULL`, a `CASE` whose
+//!   functions of [`super::functions`], [`super::path`] and
+//!   [`super::construct`], `IS [NOT] NULL`, a `CASE` whose
 //!   results are of one type, `COUNT`, and the SELECT list itself. So do
 //!   `ORDER BY`, `GROUP BY`, `DISTINCT`, a join key and a set operation over
 //!   one, and a `VALUES` list that builds one.
@@ -31,6 +32,7 @@ use datafusion::logical_expr::{BinaryExpr, Expr, ExprSchemable, LogicalPlan, Ope
 use snowmock_core::SfError;
 
 use super::Kind;
+use super::construct::{self, ARRAY_AGG};
 use super::functions::{CELL, NAMES, SCALAR, scalar_call};
 use super::path::{self, COMPARE, compare_call};
 use crate::ltz::{input_schema, map_named};
@@ -41,7 +43,7 @@ const PASS: [&str; 2] = [CELL, "snowmock_width"];
 
 /// Whether `name` is one of the functions that know semi-structured values.
 fn ours(name: &str) -> bool {
-    NAMES.contains(&name) || path::NAMES.contains(&name)
+    NAMES.contains(&name) || path::NAMES.contains(&name) || construct::is_ours(name)
 }
 
 fn refused(what: impl std::fmt::Display) -> DataFusionError {
@@ -68,7 +70,9 @@ fn mentions(plan: &LogicalPlan) -> Result<bool> {
         }
         node.apply_expressions(|expr| {
             expr.apply(|e| {
-                found |= matches!(e, Expr::ScalarFunction(f) if ours(f.func.name()));
+                found |= matches!(e, Expr::ScalarFunction(f) if ours(f.func.name()))
+                    || matches!(e, Expr::AggregateFunction(f) if f.func.name() == ARRAY_AGG)
+                    || matches!(e, Expr::WindowFunction(w) if w.fun.name() == ARRAY_AGG);
                 Ok(TreeNodeRecursion::Continue)
             })
         })?;
@@ -270,6 +274,21 @@ fn check_expr(expr: &Expr, schema: &DFSchema) -> Result<()> {
                 if f.func.name() == "count"
                     && !f.params.distinct
                     && f.params.order_by.is_empty() => {}
+            Expr::AggregateFunction(f) if f.func.name() == ARRAY_AGG && f.params.distinct => {
+                return Err(refused("ARRAY_AGG(DISTINCT …)"));
+            }
+            // The accumulator gives a group's values once, not row by row.
+            Expr::WindowFunction(w) if w.fun.name() == ARRAY_AGG => {
+                return Err(refused("ARRAY_AGG as a window function"));
+            }
+            // Its values can be semi-structured; what it is ordered by can't.
+            Expr::AggregateFunction(f) if f.func.name() == ARRAY_AGG && !f.params.distinct => {
+                for key in &f.params.order_by {
+                    if kind(&key.expr, schema)?.is_some() {
+                        return Err(refused("ORDER BY over a VARIANT, OBJECT or ARRAY value"));
+                    }
+                }
+            }
             Expr::Case(case) => {
                 if let Some(operand) = &case.expr
                     && kind(operand, schema)?.is_some()

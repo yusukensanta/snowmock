@@ -855,3 +855,218 @@ fn a_variant_compares_with_a_scalar_by_its_value() {
         ["Bob", "Ada"]
     );
 }
+
+#[test]
+#[allow(clippy::too_many_lines)] // a list of statements
+fn values_are_built_and_asked_what_they_hold() {
+    let (svc, t) = session();
+    let out = run(
+        &svc,
+        &t,
+        r#"select array_construct(), array_construct(1, null, 'a', 1.50, true, parse_json('null'), parse_json('[2]')), object_construct(), object_construct('b', 1, 'a', 'x', 'c', null, null, 2, 'd', parse_json('null'), 'e', array_construct(1)), object_keys(object_construct('b', 1, 'a', 2)), try_parse_json('[1, 2'), try_parse_json('{"a": 1}'), try_parse_json(null), try_parse_json('')"#,
+    );
+    let types: Vec<String> = out.columns.iter().map(|c| c.ty.to_string()).collect();
+    assert_eq!(
+        types,
+        [
+            "ARRAY", "ARRAY", "OBJECT", "OBJECT", "ARRAY", "VARIANT", "VARIANT", "VARIANT",
+            "VARIANT"
+        ]
+    );
+    assert_eq!(
+        cells(&out.rows[0]),
+        [
+            Some("[]".into()),
+            Some(
+                "[\n  1,\n  undefined,\n  \"a\",\n  1.5,\n  true,\n  null,\n  [\n    2\n  ]\n]"
+                    .into()
+            ),
+            Some("{}".into()),
+            Some(
+                "{\n  \"a\": \"x\",\n  \"b\": 1,\n  \"d\": null,\n  \"e\": [\n    1\n  ]\n}".into()
+            ),
+            Some("[\n  \"a\",\n  \"b\"\n]".into()),
+            None,
+            Some("{\n  \"a\": 1\n}".into()),
+            None,
+            None,
+        ]
+    );
+    assert_eq!(
+        row(
+            &svc,
+            &t,
+            r#"select array_size(array_construct()), array_size(array_construct(1, null)), array_size(parse_json('[1,2,3]')), array_size(parse_json('{"a":1}')), array_size(parse_json('1')), array_size(null), to_json(array_construct(1, null, 'a')), array_construct(1, 2)[1], array_construct(1, null)[1], object_construct('a', 1):a, object_construct('a', 1)['b'], get(array_construct(1), 0)::int"#
+        ),
+        [
+            Some("0e-0".into()),
+            Some("2e-0".into()),
+            Some("3e-0".into()),
+            None,
+            None,
+            None,
+            Some("[1,undefined,\"a\"]".into()),
+            Some("2".into()),
+            None,
+            Some("1".into()),
+            None,
+            Some("1e-0".into()),
+        ]
+    );
+    assert_eq!(
+        row(
+            &svc,
+            &t,
+            r#"select typeof(parse_json('-17')), typeof(parse_json('123.12')), typeof(parse_json('1.912e2')), typeof(parse_json('"x"')), typeof(parse_json('true')), typeof(parse_json('null')), typeof(parse_json('[1]')), typeof(parse_json('{}')), typeof(parse_json('')), typeof(array_construct()), typeof(object_construct()), typeof(to_variant('x')), typeof(1.5::float::variant), typeof(parse_json('1.0'))"#
+        ),
+        [
+            Some("INTEGER".into()),
+            Some("DECIMAL".into()),
+            Some("DOUBLE".into()),
+            Some("VARCHAR".into()),
+            Some("BOOLEAN".into()),
+            Some("NULL_VALUE".into()),
+            Some("ARRAY".into()),
+            Some("OBJECT".into()),
+            None,
+            Some("ARRAY".into()),
+            Some("OBJECT".into()),
+            Some("VARCHAR".into()),
+            Some("DOUBLE".into()),
+            Some("INTEGER".into()),
+        ]
+    );
+    assert_eq!(
+        row(
+            &svc,
+            &t,
+            r#"select is_array(parse_json('[1]')), is_array(parse_json('1')), is_object(parse_json('{}')), is_boolean(parse_json('true')), is_varchar(parse_json('"x"')), is_char(parse_json('1')), is_integer(parse_json('1')), is_integer(parse_json('1.5')), is_decimal(parse_json('1')), is_decimal(parse_json('1.5e0')), is_double(parse_json('1')), is_real(parse_json('1.5e0')), is_null_value(parse_json('null')), is_null_value(parse_json('1')), is_null_value(parse_json('')), is_array(array_construct()), is_object(null)"#
+        ),
+        [
+            Some("true".into()),
+            Some("false".into()),
+            Some("true".into()),
+            Some("true".into()),
+            Some("true".into()),
+            Some("false".into()),
+            Some("true".into()),
+            Some("false".into()),
+            Some("true".into()),
+            Some("false".into()),
+            Some("true".into()),
+            Some("true".into()),
+            Some("true".into()),
+            Some("false".into()),
+            None,
+            Some("true".into()),
+            None,
+        ]
+    );
+    // A built value goes into a column, and a path reads it back.
+    run(
+        &svc,
+        &t,
+        "create table b (id int, o object, a array, v variant)",
+    );
+    run(
+        &svc,
+        &t,
+        "insert into b select 1, object_construct('k', 1, 'n', object_construct('x', 'y')), array_construct(1, 'a', null), array_construct(1)",
+    );
+    assert_eq!(
+        row(
+            &svc,
+            &t,
+            "select o:n.x::varchar, a[1]::varchar, array_size(a), typeof(v), to_json(object_keys(o)) from b"
+        ),
+        some(&["y", "a", "3e-0", "ARRAY", "[\"k\",\"n\"]"])
+    );
+    assert_eq!(code(&svc, &t, "select typeof()"), "000938");
+    assert_eq!(code(&svc, &t, "select try_parse_json('1', 'd')"), "000939");
+    assert_eq!(
+        code(&svc, &t, "select array_size(array_construct(), 1)"),
+        "000939"
+    );
+    for sql in [
+        "select object_construct('a')",
+        "select object_construct(1, 2)",
+        "select object_construct('a', 1, 'a', 2)",
+        "select object_construct('a', current_date)",
+        "select array_construct(current_date)",
+        "select array_size(object_construct())",
+        "select array_size('x')",
+        "select object_keys(array_construct())",
+        "select object_keys(parse_json('1'))",
+        "select typeof(1)",
+        "select is_array(1)",
+        "select try_parse_json(1)",
+        "select array_construct(1) = array_construct(1)",
+        "select id from b order by a",
+        "select object_construct(*) from b",
+    ] {
+        assert_eq!(code(&svc, &t, sql), "SNOWMOCK-0001", "{sql}");
+    }
+    assert_eq!(
+        code(&svc, &t, "insert into b (a) values (array_construct(1))"),
+        "002014"
+    );
+}
+
+#[test]
+fn array_agg_collects_a_group() {
+    let (svc, t) = session();
+    run(&svc, &t, "create table g (k varchar, n int, v variant)");
+    run(
+        &svc,
+        &t,
+        r#"insert into g select column1, column2, parse_json(column3) from values ('a', 2, '{"x": 2}'), ('a', 1, 'null'), ('a', null, null), ('b', 3, '"s"'), ('c', null, null)"#,
+    );
+    let out = run(
+        &svc,
+        &t,
+        "select k, to_json(array_agg(n) within group (order by n)), to_json(array_agg(n) within group (order by n desc)), to_json(array_agg(v) within group (order by n)), to_json(array_agg(k) within group (order by n)) from g group by k order by k",
+    );
+    let got: Vec<Vec<Option<String>>> = out.rows.iter().map(|r| cells(r)).collect();
+    assert_eq!(
+        got,
+        [
+            some(&[
+                "a",
+                "[1,2]",
+                "[2,1]",
+                r#"[null,{"x":2}]"#,
+                r#"["a","a","a"]"#
+            ]),
+            some(&["b", "[3]", "[3]", r#"["s"]"#, r#"["b"]"#]),
+            some(&["c", "[]", "[]", "[]", r#"["c"]"#]),
+        ]
+    );
+    let out = run(
+        &svc,
+        &t,
+        "select array_agg(n), array_agg(n) from g where k = 'zz'",
+    );
+    assert_eq!(out.columns[0].ty, SfType::Array);
+    assert_eq!(cells(&out.rows[0]), some(&["[]", "[]"]));
+    assert_eq!(
+        row(
+            &svc,
+            &t,
+            "select array_size(array_agg(n)), to_json(array_agg(n order by n)) from g"
+        ),
+        some(&["3e-0", "[1,2,3]"])
+    );
+    for sql in [
+        "select array_agg(distinct v) from g",
+        "select n, array_agg(n) over (order by n) from g",
+        "select n, array_agg(n) over (partition by k) from g",
+        "select array_agg(n) within group (order by n) over (partition by k) from g",
+        "select array_agg(distinct n) from g",
+        "select array_agg(distinct n), array_agg(distinct k) from g",
+        "select array_agg(n) within group (order by v) from g",
+        "select array_agg(current_date) from g",
+        "select k from g group by k order by array_agg(n)",
+    ] {
+        assert_eq!(code(&svc, &t, sql), "SNOWMOCK-0001", "{sql}");
+    }
+}

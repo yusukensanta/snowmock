@@ -17,6 +17,7 @@
 //!   written to a column of these types.
 //! - The result conversion (`crate::value_at`) hands a driver the pretty text.
 
+mod construct;
 mod functions;
 pub mod json;
 mod path;
@@ -37,7 +38,13 @@ use json::Json;
 /// though its argument is not.
 pub(crate) fn register(ctx: &mut datafusion::prelude::SessionContext) -> SfResult<()> {
     use datafusion::execution::FunctionRegistry as _;
-    for f in functions::functions().into_iter().chain(path::functions()) {
+    let scalars = functions::functions()
+        .into_iter()
+        .chain(path::functions())
+        .chain(construct::functions());
+    ctx.register_udaf(std::sync::Arc::new(construct::array_agg()))
+        .map_err(|e| SfError::internal(format!("register aggregate: {e}")))?;
+    for f in scalars {
         datafusion::prelude::SessionContext::register_udf(ctx, f);
     }
     ctx.register_expr_planner(std::sync::Arc::new(rewrite::Planner))
