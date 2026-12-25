@@ -8,5 +8,7 @@ extend-exclude = ["fixtures/**", "LICENSE", "*.lock", "CHANGELOG.md"]
 mape = "mape" # MAPE: mean absolute percentage error
 # Snowflake number format elements (scripts/record/cases).
 tme = "tme" # TME: text-minimal format with an exponent
+# A cut-off `true` in a recorded JSON error (crates/exec/src/variant/json.rs).
+tru = "tru"
 # Snowflake output column names.
 pendings = "pendings" # SHOW WAREHOUSES column

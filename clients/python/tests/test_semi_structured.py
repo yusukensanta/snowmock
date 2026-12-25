@@ -113,7 +113,7 @@ def test_qmark_binds_reach_parse_json(connect):
 @pytest.mark.parametrize(
     "sql, errno",
     [
-        ("select parse_json('{a: 1}')", 100069),
+        ("select parse_json('{a 1}')", 100069),
         ("""select parse_json('{"a": 1, "a": 2}')""", 100069),
         ("""select parse_json('"abc"')::int""", 100038),
         ("select parse_json('[1]')::int", 100071),

@@ -108,9 +108,19 @@ impl CatalogExec<'_> {
         let query = sequenced.as_ref().unwrap_or(query);
         let mut inputs: Vec<(ObjName, TableInput)> = Vec::new();
         for name in query.tables() {
-            let input = match self.metadata_view(&name, action)? {
-                Some(view) => view,
-                None => self.table_input(&name, action)?.1,
+            // The records of staged files, for the INSERT of a COPY.
+            let held = self
+                .held
+                .borrow()
+                .iter()
+                .find(|h| name.0 == h.input.name)
+                .map(|h| h.input.clone());
+            let input = match held {
+                Some(held) => held,
+                None => match self.metadata_view(&name, action)? {
+                    Some(view) => view,
+                    None => self.table_input(&name, action)?.1,
+                },
             };
             inputs.push((name, input));
         }
