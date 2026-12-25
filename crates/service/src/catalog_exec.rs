@@ -610,6 +610,9 @@ impl CatalogExec<'_> {
                 }
             }
             ObjectAlter::Set(mut props) => {
+                if key.kind == snowmock_catalog::sequence::KIND {
+                    snowmock_catalog::sequence::check_alter(&object, &props)?;
+                }
                 if let Some(c) = props.remove("COMMENT") {
                     object.comment = Some(c);
                 }
