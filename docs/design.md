@@ -147,7 +147,7 @@ Done when 60% of the core conformance cases pass.
 - ⬜ `MERGE`, `UPDATE … FROM`, `DELETE … USING`; replacing only the partitions that hold changed rows
 - ⬜ Time Travel, retention, `UNDROP TABLE`, `CLONE`
 - ⬜ Reading streams
-- ⬜ Transactions with snapshot isolation
+- 🟡 Transactions: `BEGIN`, `COMMIT`, `ROLLBACK` and autocommit off undo a session's changes ([transactions](internals/transactions.md)); isolation between sessions is missing
 - 🟡 Client suites: Python is done, Go is missing
 - ⬜ Model tests for storage
 
