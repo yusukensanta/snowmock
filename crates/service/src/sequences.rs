@@ -17,8 +17,8 @@ use snowmock_core::stack::{ORDINARY, on_stack};
 use snowmock_core::{SfError, SfResult, SfType};
 use snowmock_exec::Sequences;
 use snowmock_sql::{
-    DefaultOf, EngineExpr, ObjName, RelationSource, SequenceName, SqlQuery, default_reference,
-    engine_expr, engine_expr_with_sequences, expr_sequences, is_large, nextval_call, stack_size,
+    EngineExpr, ObjName, Relation, SequenceName, SqlQuery, default_reference, engine_expr,
+    engine_expr_with_sequences, expr_sequences, is_large, nextval_call, stack_size,
 };
 
 use crate::catalog_exec::CatalogExec;
@@ -98,41 +98,47 @@ impl CatalogExec<'_> {
         self.store.object(&key(&full)).ok().flatten().map(|_| full)
     }
 
-    /// Whether `<name>.NEXTVAL` is a column of a relation of `query`: it wins
-    /// over a sequence of the same name (recorded 2026-12-25). A CTE and a
-    /// table function are taken to have the column.
-    fn names_a_column(&self, query: &SqlQuery, name: &ObjName) -> bool {
+    /// Whether `<name>.NEXTVAL` is a column of one of `relations`: it wins
+    /// over a sequence of the same name, and only a relation that has the
+    /// column does (recorded 2026-12-25).
+    fn names_a_column(&self, relations: &[Relation], name: &ObjName) -> bool {
         let full = |name: &ObjName| self.resolve_table(name, "SELECT").ok();
-        let has_it = |table: &ObjName| {
-            full(table)
-                .and_then(|(d, s, t)| self.store.table(&d, &s, &t).ok().flatten())
-                .is_some_and(|t| t.columns.iter().any(|c| c.name == "NEXTVAL"))
-        };
-        query.relations().iter().any(|relation| {
-            let named = match (&relation.alias, name.0.as_slice(), &relation.source) {
+        let own = full(name);
+        relations.iter().filter(|r| r.has_nextval).any(|relation| {
+            match (&relation.alias, name.0.as_slice(), &relation.table) {
                 (Some(alias), [one], _) => alias == one,
-                (None, [one], RelationSource::Table(table)) => table.last() == one,
-                (None, _, RelationSource::Table(table)) => {
-                    full(name).is_some() && full(name) == full(table)
-                }
+                (None, [one], Some(table)) => table.last() == one,
+                (None, _, Some(table)) => own.is_some() && own == full(table),
                 _ => false,
-            };
-            named
-                && match &relation.source {
-                    RelationSource::Table(table) => has_it(table),
-                    RelationSource::Everything(tables) => tables.iter().any(has_it),
-                    RelationSource::Known(has) => *has,
-                }
+            }
         })
     }
 
     /// `query` with its references to sequences as calls of the engine's
     /// function; `None` when it has none.
     pub(crate) fn with_sequences(&self, query: &SqlQuery) -> Option<SqlQuery> {
-        let sequences: Vec<(ObjName, SequenceName)> = query
-            .sequence_candidates()
+        let candidates = query.sequence_candidates();
+        if candidates.is_empty() {
+            return None;
+        }
+        // A statement can read a table many times.
+        let known: RefCell<BTreeMap<Vec<String>, bool>> = RefCell::default();
+        let has_nextval = |table: &ObjName| {
+            if let Some(has) = known.borrow().get(&table.0) {
+                return *has;
+            }
+            let has = self
+                .resolve_table(table, "SELECT")
+                .ok()
+                .and_then(|(d, s, t)| self.store.table(&d, &s, &t).ok().flatten())
+                .is_some_and(|t| t.columns.iter().any(|c| c.name == "NEXTVAL"));
+            known.borrow_mut().insert(table.0.clone(), has);
+            has
+        };
+        let relations = query.relations(&has_nextval);
+        let sequences: Vec<(ObjName, SequenceName)> = candidates
             .into_iter()
-            .filter(|name| !self.names_a_column(query, name))
+            .filter(|name| !self.names_a_column(&relations, name))
             .filter_map(|name| self.sequence(&name, None).map(|full| (name, full)))
             .collect();
         if sequences.is_empty() {
@@ -224,9 +230,9 @@ impl CatalogExec<'_> {
         }
     }
 
-    /// `query` with the values that its statement wrote as `DEFAULT`; `None`
-    /// when it has none. `positions` are the columns of `table` that the
-    /// values of an `INSERT`'s row are for.
+    /// The source of an `INSERT` with the values that it wrote as `DEFAULT`;
+    /// `None` when it has none. `positions` are the columns of `table` that
+    /// the values of a row are for.
     ///
     /// # Errors
     /// As for [`Self::default_as`]; `SNOWMOCK-0001` for a DEFAULT that takes
@@ -240,12 +246,9 @@ impl CatalogExec<'_> {
     ) -> SfResult<Option<SqlQuery>> {
         // Each column's once: a VALUES list can have many rows.
         let known: RefCell<BTreeMap<usize, EngineExpr>> = RefCell::default();
-        query.with_defaults(&|of| {
-            let place = match of {
-                DefaultOf::Column(name) => table.columns.iter().position(|c| c.name == name),
-                DefaultOf::Value(at) => positions.get(at).copied(),
-            };
-            // Too many values, or a column that isn't there, fails elsewhere.
+        query.with_defaults(&|at| {
+            let place = positions.get(at).copied();
+            // Too many values fail elsewhere.
             let Some((place, column)) = place.and_then(|p| Some((p, table.columns.get(p)?))) else {
                 return Ok(EngineExpr::null());
             };
@@ -597,6 +600,66 @@ mod tests {
         // The table is there, so its default isn't looked at.
         let again = "create table if not exists one (a int default gone.nextval)";
         run(&svc, &token, again);
+    }
+
+    #[test]
+    fn a_relation_hides_a_sequence_only_with_the_column() {
+        let (svc, token) = session();
+        run(&svc, &token, "create table nextvals (nextval int, b int)");
+        run(&svc, &token, "insert into nextvals values (42, 1)");
+        run(&svc, &token, "create table one (a int)");
+        run(&svc, &token, "insert into one values (42)");
+        run(&svc, &token, "create sequence x start 1000");
+        // All recorded on 2026-12-25.
+        for sql in [
+            "select x.nextval from (select * from (select 42 nextval)) x",
+            "with c as (select 42 nextval) select x.nextval from (select * from c) x",
+            "select x.nextval from (select 42) x(nextval)",
+            "with x(nextval) as (select 42 a) select x.nextval from x",
+            "select x.nextval from (values (42)) x(nextval)",
+            "select max(nextval) from (select x.nextval from \
+             (select 1 a union all by name select 42 nextval) x)",
+            "select x.nextval from (select y.* from one join nextvals y on true) x",
+            "select x.nextval from (select * from (one cross join nextvals)) x",
+            "select x.nextval from (select * rename (a as nextval) from one) x",
+            "select x.nextval from (select * ilike 'n%' from nextvals) x",
+        ] {
+            assert_eq!(values(&svc, &token, sql), [[42]], "{sql}");
+        }
+        for (at, sql) in [
+            "select x.nextval from (select 42 a) x",
+            "select x.nextval from (select * from (select 42 a)) x",
+            "select x.nextval from (select * from values (42)) x",
+            "with c as (select 42 a) select x.nextval from c x",
+            "with x as (select 42 a) select x.nextval from x",
+            "select x.nextval from (values (42)) x(a)",
+            "select x.nextval from table(flatten(input => parse_json('[1]'))) x",
+            "select x.nextval from (select * from one where a in (select nextval from nextvals)) x",
+            "select x.nextval from (select one.* from one join nextvals y on true) x",
+            "select x.nextval from (select * exclude nextval from nextvals) x",
+            "select x.nextval from (select * rename nextval as n from nextvals) x",
+            "select x.nextval from (select * ilike 'b%' from nextvals) x",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let next = i128::try_from(at).unwrap() + 1000;
+            assert_eq!(values(&svc, &token, sql), [[next]], "{sql}");
+        }
+        // The source of a MERGE and of an UPDATE.
+        run(
+            &svc,
+            &token,
+            "merge into one using (select 42 k, 5 nextval) x on one.a = x.k \
+             when matched then update set a = x.nextval",
+        );
+        assert_eq!(values(&svc, &token, "select a from one"), [[5]]);
+        run(
+            &svc,
+            &token,
+            "update one set a = x.nextval from (select * from (select 6 nextval)) x",
+        );
+        assert_eq!(values(&svc, &token, "select a from one"), [[6]]);
     }
 
     #[test]

@@ -1,0 +1,209 @@
+> CREATE OR REPLACE TABLE ~u4 (id INT, n NUMBER(5,2), i INT, s VARCHAR(5), d DATE, b BOOLEAN, f FLOAT, ts TIMESTAMP_NTZ)
+ok
+
+> INSERT INTO ~u4 (id) VALUES (1)
+[{"#rows inserted":1}]
+
+> UPDATE ~u4 SET n = '12.345'
+[{"#multi-joined rows updated":0,"#rows updated":1}]
+
+> SELECT n FROM ~u4
+[{"N":12.35}]
+
+> UPDATE ~u4 SET n = 1.005
+[{"#multi-joined rows updated":0,"#rows updated":1}]
+
+> SELECT n FROM ~u4
+[{"N":1.01}]
+
+> UPDATE ~u4 SET n = 1.015::FLOAT
+[{"#multi-joined rows updated":0,"#rows updated":1}]
+
+> SELECT n FROM ~u4
+[{"N":1.01}]
+
+> UPDATE ~u4 SET i = 2.5
+[{"#multi-joined rows updated":0,"#rows updated":1}]
+
+> SELECT i FROM ~u4
+[{"I":3}]
+
+> UPDATE ~u4 SET i = -2.5
+[{"#multi-joined rows updated":0,"#rows updated":1}]
+
+> SELECT i FROM ~u4
+[{"I":-3}]
+
+> UPDATE ~u4 SET i = '7'
+[{"#multi-joined rows updated":0,"#rows updated":1}]
+
+> UPDATE ~u4 SET i = ' 8 '
+[{"#multi-joined rows updated":0,"#rows updated":1}]
+
+> SELECT i FROM ~u4
+[{"I":8}]
+
+> UPDATE ~u4 SET i = TRUE
+ERR 2023 22000 SQL compilation error:
+Expression type does not match column data type, expecting NUMBER(38,0) but got BOOLEAN for column I
+
+> SELECT i FROM ~u4
+[{"I":8}]
+
+> UPDATE ~u4 SET s = 123
+[{"#multi-joined rows updated":0,"#rows updated":1}]
+
+> SELECT s FROM ~u4
+[{"S":"123"}]
+
+> UPDATE ~u4 SET s = 1.50
+[{"#multi-joined rows updated":0,"#rows updated":1}]
+
+> SELECT s FROM ~u4
+[{"S":"1.5"}]
+
+> UPDATE ~u4 SET s = TRUE
+[{"#multi-joined rows updated":0,"#rows updated":1}]
+
+> SELECT s FROM ~u4
+[{"S":"true"}]
+
+> UPDATE ~u4 SET s = DATE '2024-02-29'
+ERR 100078 22000 DML operation to table ~U4 failed on column S with error: String '2024-02-29' is too long and would be truncated
+
+> UPDATE ~u4 SET d = '2024-02-29'
+[{"#multi-joined rows updated":0,"#rows updated":1}]
+
+> SELECT d FROM ~u4
+[{"D":"2024-02-29"}]
+
+> UPDATE ~u4 SET d = '2024-02-29 13:14:15'
+[{"#multi-joined rows updated":0,"#rows updated":1}]
+
+> SELECT d FROM ~u4
+[{"D":"2024-02-29"}]
+
+> UPDATE ~u4 SET d = TIMESTAMP '2024-03-01 23:59:59'
+[{"#multi-joined rows updated":0,"#rows updated":1}]
+
+> SELECT d FROM ~u4
+[{"D":"2024-03-01"}]
+
+> UPDATE ~u4 SET d = 19000
+ERR 2023 22000 SQL compilation error:
+Expression type does not match column data type, expecting DATE but got NUMBER(5,0) for column D
+snowmock: ERR 2023 22000 SQL compilation error:
+Expression type does not match column data type, expecting DATE but got NUMBER(38,0) for column D
+
+> UPDATE ~u4 SET b = 'yes'
+[{"#multi-joined rows updated":0,"#rows updated":1}]
+
+> SELECT b FROM ~u4
+[{"B":true}]
+
+> UPDATE ~u4 SET b = 0
+[{"#multi-joined rows updated":0,"#rows updated":1}]
+
+> SELECT b FROM ~u4
+[{"B":false}]
+
+> UPDATE ~u4 SET b = 2
+[{"#multi-joined rows updated":0,"#rows updated":1}]
+
+> SELECT b FROM ~u4
+[{"B":true}]
+
+> UPDATE ~u4 SET b = 'maybe'
+ERR 100037 22018 DML operation to table ~U4 failed on column B with error: Boolean value 'maybe' is not recognized
+
+> UPDATE ~u4 SET f = '1e3'
+[{"#multi-joined rows updated":0,"#rows updated":1}]
+
+> SELECT f FROM ~u4
+[{"F":1.000000000000000e+03}]
+
+> UPDATE ~u4 SET f = 'inf'
+[{"#multi-joined rows updated":0,"#rows updated":1}]
+
+> SELECT f::VARCHAR f FROM ~u4
+[{"F":"inf"}]
+
+> UPDATE ~u4 SET ts = '2024-01-02'
+[{"#multi-joined rows updated":0,"#rows updated":1}]
+
+> UPDATE ~u4 SET ts = DATE '2024-01-03'
+[{"#multi-joined rows updated":0,"#rows updated":1}]
+
+> SELECT ts FROM ~u4
+[{"TS":"2024-01-03 00:00:00.000"}]
+
+> UPDATE ~u4 SET ts = 1700000000
+ERR 2023 22000 SQL compilation error:
+Expression type does not match column data type, expecting TIMESTAMP_NTZ(9) but got NUMBER(10,0) for column TS
+snowmock: ERR 2023 22000 SQL compilation error:
+Expression type does not match column data type, expecting TIMESTAMP_NTZ(9) but got NUMBER(38,0) for column TS
+
+> SELECT ts FROM ~u4
+[{"TS":"2024-01-03 00:00:00.000"}]
+
+> CREATE OR REPLACE TABLE ~u5 (id INT, n NUMBER(5,2), s VARCHAR(3), t TINYINT, d DATE)
+ok
+
+> INSERT INTO ~u5 VALUES (1, 1, 'a', 1, '2024-01-01'), (2, 2, 'b', 2, '2024-01-02')
+[{"#rows inserted":2}]
+
+> UPDATE ~u5 SET n = 1000
+ERR 100046 22003 DML operation to table ~U5 failed on column N with error: Number out of representable range: type FIXED[SB4](5,2){nullable}, value 1000
+
+> UPDATE ~u5 SET n = 999.995
+ERR 100046 22003 DML operation to table ~U5 failed on column N with error: Number out of representable range: type FIXED[SB4](5,2){nullable}, value 999.995
+
+> UPDATE ~u5 SET n = 999.994
+[{"#multi-joined rows updated":0,"#rows updated":2}]
+
+> UPDATE ~u5 SET n = -999.999
+ERR 100046 22003 DML operation to table ~U5 failed on column N with error: Number out of representable range: type FIXED[SB4](5,2){nullable}, value -999.999
+
+> UPDATE ~u5 SET n = n * 1000 WHERE id = 2
+ERR 100046 22003 DML operation to table ~U5 failed on column N with error: Number out of representable range: type FIXED[SB4](5,2){nullable}, value 999990.00
+
+> UPDATE ~u5 SET s = 'abcd'
+ERR 100078 22000 DML operation to table ~U5 failed on column S with error: String 'abcd' is too long and would be truncated
+
+> UPDATE ~u5 SET s = 'abc '
+ERR 100078 22000 DML operation to table ~U5 failed on column S with error: String 'abc ' is too long and would be truncated
+
+> UPDATE ~u5 SET s = 12345
+ERR 100078 22000 DML operation to table ~U5 failed on column S with error: String '12345' is too long and would be truncated
+
+> UPDATE ~u5 SET s = IFF(id = 2, 'toolong', 'ok')
+ERR 100078 22000 DML operation to table ~U5 failed on column S with error: String 'toolong' is too long and would be truncated
+
+> UPDATE ~u5 SET t = 300
+[{"#multi-joined rows updated":0,"#rows updated":2}]
+
+> UPDATE ~u5 SET t = 99999999999
+[{"#multi-joined rows updated":0,"#rows updated":2}]
+
+> UPDATE ~u5 SET n = 'abc'
+ERR 100038 22018 DML operation to table ~U5 failed on column N with error: Numeric value 'abc' is not recognized
+
+> UPDATE ~u5 SET n = ''
+ERR 100038 22018 DML operation to table ~U5 failed on column N with error: Numeric value '' is not recognized
+
+> UPDATE ~u5 SET d = 'not a date'
+ERR 100040 22007 DML operation to table ~U5 failed on column D with error: Date 'not a date' is not recognized
+
+> UPDATE ~u5 SET d = '2024-02-30'
+ERR 100040 22007 DML operation to table ~U5 failed on column D with error: Date '2024-02-30' is not recognized
+
+> UPDATE ~u5 SET n = 1 / 0
+ERR 100051 22012 DML operation to table ~U5 failed on column N with error: Division by zero
+snowmock: ERR 100051 22012 Division by zero
+
+> UPDATE ~u5 SET n = 1 / (id - 2)
+ERR 100051 22012 DML operation to table ~U5 failed on column N with error: Division by zero
+snowmock: ERR 100051 22012 Division by zero
+
+> SELECT * FROM ~u5 ORDER BY id
+[{"D":"2024-01-01","ID":1,"N":999.99,"S":"a","T":99999999999},{"D":"2024-01-02","ID":2,"N":999.99,"S":"b","T":99999999999}]

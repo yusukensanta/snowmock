@@ -6,7 +6,7 @@ A sequence is a schema-level object that generates numbers which are unique acro
 
 - **`CREATE SEQUENCE`** takes `START [WITH] [=] n` (default 1), `INCREMENT [BY] [=] n` (default 1, never 0), `ORDER` or `NOORDER`, and a comment. Both numbers are 64-bit integers. The start can't be changed afterwards. `ALTER SEQUENCE` changes the increment, the comment and the name, and may turn `ORDER` into `NOORDER` but not back.
 - **`seq.NEXTVAL`** reads a sequence in an expression. Every occurrence gives every row a distinct value, so `SELECT s.NEXTVAL a, s.NEXTVAL b` returns two different numbers. `CURRVAL` does not exist. `TABLE(GETNEXTVAL(seq))` is a table function for the same thing, with control over where in a join the values are made.
-- **A column named `NEXTVAL` wins.** `t.NEXTVAL` is the column when `t` is a table or alias of the statement that has one, and the sequence `t` otherwise.
+- **A column named `NEXTVAL` wins.** `t.NEXTVAL` is the column when `t` is a relation of the statement that has one (a table, a subquery, a CTE, or a list of column names after the alias), also through any number of `*`, and the sequence `t` otherwise (recorded 2026-12-25).
 - **As a column default** (`DEFAULT seq.NEXTVAL`), a row that doesn't name the column gets a new value. The name is resolved against the session when the table is created, and the default stays with that sequence: it follows a rename, and an insert that needs it fails with `002073` once the sequence is dropped or replaced. `DESCRIBE TABLE` shows the full name, or `[sequence cannot be found or accessed]`. The default can be nothing more than the sequence (`seq.NEXTVAL + 1` is `002263`), on a numeric column (`002262`).
 - **What is promised.** Values are distinct. With `ORDER`, a statement that starts after another one has finished gets larger values (smaller for a negative increment). Nothing else: values are not contiguous, no order of values among the rows of one statement is promised, and a statement can use up more values than it returns. Each value also reserves the `|increment| - 1` numbers next to it. The documentation's own example with an increment of 5 and four references in a statement returns 1, 6, 11, 16, and then 36, 41, 46, 51 from the same statement run again.
 - **Values are set aside in blocks.** Without `ORDER`, the first use of a sequence sets 100 values aside, and `next_value` in `SHOW SEQUENCES` is the one after them: 307 for `START 7 INCREMENT 3` after one value, 301 after 250 values with a step of 1. Values still come one after the other from the block. A new increment gives the block up: after 1, 2, 3 and `SET INCREMENT = -4` the next values are 101 and 97. With `ORDER` nothing is set aside, and the next value is worked out before the change: after 1, 2 and `SET INCREMENT = 10` come 3 and 13.
@@ -34,17 +34,18 @@ What a statement gets: the block starts at the sequence's next value, so one sta
 
 ## Differences
 
+- **A failed `INSERT … VALUES` can take values twice**, because the list runs again to find Snowflake's error ([micro-partitions](micro-partitions.md)). Only a gap remains.
 - **Values are contiguous.** Snowflake skips values (see the example above). A test that passes here because its ids are 1, 2, 3 can fail there. In the recording a statement with one or three references to a sequence used up no more values than it returned, one with two used 3, and one with four used 7.
 - **`ORDER` and `NOORDER`** decide only whether a block is set aside: values always grow with each statement.
 - **`DECODE` over a sequence** works when every search value is a literal other than NULL. With any other, it is refused (`SNOWMOCK-0001`): snowmock would have to write the subject once for each search value, and each copy would take a value of its own. The same goes for `RANDOM()` and the other functions with a new value for each call.
 - **A default goes by its sequence's name.** After `CREATE OR REPLACE SEQUENCE`, or a drop and a new sequence of the same name, the default reads the new one; on Snowflake it is lost (`002073`).
-- **The name of a CTE or a table function** always wins over a sequence, whether it has a column `NEXTVAL` or not.
+- **The name of a table function** other than `GENERATOR`, `FLATTEN` and `SPLIT_TO_TABLE` always wins over a sequence, whether it has a column `NEXTVAL` or not.
 - **Not supported (`SNOWMOCK-0001` or an engine error):** `TABLE(GETNEXTVAL(seq))`. `INFORMATION_SCHEMA.SEQUENCES` is described in [information-schema](information-schema.md).
 - **A sequence in the condition of a `MERGE`'s `WHEN … AND`** is refused with `SNOWMOCK-0001`, because snowmock computes the condition more than once. Snowflake accepts it (recorded 2026-12-25).
 - **Identity columns:**
   - `ALTER TABLE … ALTER COLUMN … SET/DROP DEFAULT` and `CREATE TABLE … LIKE` of such a table are not supported (the latter arrives with #404). On Snowflake `DROP DEFAULT` makes it an ordinary column, a `LIKE` copy starts again at the start value, and a `CLONE` goes on after the block that is set aside (recorded: 1010 after 10, 20 and 30 with a step of 10).
   - The column's sequence is part of the table: it follows a renamed table and starts again with `CREATE OR REPLACE TABLE`. Neither `TRUNCATE TABLE` nor `INSERT OVERWRITE` resets it, as on Snowflake (recorded 2026-12-25).
-  - Like every `DEFAULT`, the value is given to a row that doesn't name the column, or that has the keyword `DEFAULT` for it (`INSERT … VALUES (DEFAULT, …)`, `UPDATE … SET c = DEFAULT`). The keyword is refused (`SNOWMOCK-0001`) for a column whose `DEFAULT` has hundreds of operators.
+  - Like every `DEFAULT`, the value is given to a row that doesn't name the column, or that has the keyword `DEFAULT` for it (`INSERT … VALUES (DEFAULT, …)`, `UPDATE … SET c = DEFAULT`). In an `INSERT` the keyword is refused (`SNOWMOCK-0001`) for a column whose `DEFAULT` has more than about 80 words and operators (about 25 in a debug build of snowmock, whose stacks go less far).
   - A row that another statement adds while `ALTER TABLE … ADD COLUMN` runs has NULL in the new column, also when it is an identity column or its default reads a sequence.
 - **Syntax errors** have Snowflake's code (`001003`) and not its position.
 - A sequence dropped while a statement that reads it runs fails that statement with `002003`.
@@ -57,7 +58,6 @@ Recorded on a real account on 2026-12-25, with the statements of `scripts/record
 Not verified against Snowflake:
 
 - [ ] `COPY INTO ai (v) FROM @stage` with three records: the ids. snowmock: the next three values.
-- [ ] `SELECT s.NEXTVAL FROM (SELECT 1 a) s` with a sequence `s` in the current schema. snowmock: `000904`.
 
 ## Try it
 

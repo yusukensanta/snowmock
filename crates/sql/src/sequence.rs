@@ -13,9 +13,12 @@
 use std::ops::ControlFlow;
 
 use sqlparser::ast::{
-    Expr, Ident, ObjectName, Query, SelectItem, SetExpr, TableFactor, Visit, VisitMut, Visitor,
-    visit_relations,
+    ExcludeSelectItem, Expr, Ident, IdentWithAlias, ObjectName, Query, RenameSelectItem, Select,
+    SelectItem, SelectItemQualifiedWildcardKind, SetExpr, SetQuantifier, TableAlias, TableFactor,
+    TableWithJoins, Visit, VisitMut, Visitor, WildcardAdditionalOptions,
 };
+
+use snowmock_catalog::show::like_matches;
 
 use crate::default_value::EngineExpr;
 use crate::names::ObjName;
@@ -120,23 +123,31 @@ pub fn default_reference(text: &str) -> snowmock_core::SfResult<Option<ObjName>>
 /// A relation in a FROM clause, as far as `<name>.NEXTVAL` needs it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Relation {
-    /// What it reads.
-    pub source: Source,
+    /// The table's name as written, when it is a table.
+    pub table: Option<ObjName>,
     /// The name its columns are reached by: the alias, or a CTE's name.
     pub alias: Option<String>,
+    /// Whether it has a column `NEXTVAL`, or can have one.
+    pub has_nextval: bool,
 }
 
-/// What a [`Relation`] reads, and so whether it has a column `NEXTVAL`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Source {
-    /// A table of this name.
-    Table(ObjName),
-    /// A subquery with `*`: it has one if one of these tables has.
-    Everything(Vec<ObjName>),
-    /// Anything else: whether it has one. Taken to be so when it isn't known
-    /// (a CTE, a table function).
-    Known(bool),
+/// The CTEs that can be read at a place in the query, the innermost last, and
+/// whether each has a column `NEXTVAL`.
+type Ctes = Vec<(String, bool)>;
+
+/// `has`, or whether `alias` names the column, if it names columns.
+fn renamed(has: bool, alias: Option<&TableAlias>) -> bool {
+    match alias {
+        Some(alias) if !alias.columns.is_empty() => {
+            alias.columns.iter().any(|c| canonical(&c.name) == NEXTVAL)
+        }
+        _ => has,
+    }
 }
+
+/// The table functions that are known to have no column `NEXTVAL`. Another
+/// one, such as `RESULT_SCAN`, can have it.
+const WITHOUT_NEXTVAL: &[&str] = &["GENERATOR", "FLATTEN", "SPLIT_TO_TABLE"];
 
 /// The canonical text of an identifier.
 fn canonical(id: &Ident) -> String {
@@ -154,82 +165,281 @@ fn table_name(name: &ObjectName) -> ObjName {
     )
 }
 
-/// What a subquery in a FROM clause gives, by its first SELECT.
-fn subquery(query: &Query) -> Source {
-    let mut body = query.body.as_ref();
-    let select = loop {
-        match body {
-            SetExpr::Select(select) => break select,
-            SetExpr::Query(inner) => body = &inner.body,
-            SetExpr::SetOperation { left, .. } => body = left,
-            _ => return Source::Known(true),
-        }
-    };
-    let named = select.projection.iter().any(|item| match item {
-        SelectItem::ExprWithAlias { alias, .. } => canonical(alias) == NEXTVAL,
-        SelectItem::UnnamedExpr(Expr::Identifier(id)) => canonical(id) == NEXTVAL,
-        SelectItem::UnnamedExpr(Expr::CompoundIdentifier(parts)) => {
-            parts.last().is_some_and(|id| canonical(id) == NEXTVAL)
-        }
-        _ => false,
-    });
-    let everything = select.projection.iter().any(|item| {
-        matches!(
-            item,
-            SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..)
-        )
-    });
-    if named || !everything {
-        return Source::Known(named);
-    }
-    let mut tables = Vec::new();
-    let _ = visit_relations(query, |name| {
-        tables.push(table_name(name));
-        ControlFlow::<()>::Continue(())
-    });
-    Source::Everything(tables)
+/// Whether the result of a table function can have the column.
+fn function(name: &ObjectName) -> bool {
+    !name
+        .0
+        .last()
+        .and_then(|part| part.as_ident())
+        .is_some_and(|id| WITHOUT_NEXTVAL.contains(&id.value.to_ascii_uppercase().as_str()))
 }
 
-/// The relations of every FROM clause in `query`. `is_cte` tells a CTE's name
-/// from a table's.
-pub(crate) fn relations(query: &Query, is_cte: &dyn Fn(&ObjectName) -> bool) -> Vec<Relation> {
-    struct Find<'a>(&'a dyn Fn(&ObjectName) -> bool, Vec<Relation>);
-    impl Visitor for Find<'_> {
-        type Break = ();
-        fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<()> {
-            let (source, alias, own) = match factor {
-                TableFactor::Table {
-                    name,
-                    alias,
-                    args: None,
+/// Finds the relations of a query and whether they have a column `NEXTVAL`.
+struct Finder<'a> {
+    /// Whether the table of this name has the column.
+    table: &'a dyn Fn(&ObjName) -> bool,
+    ctes: Ctes,
+    /// The queries around the place that is visited.
+    open: Vec<Open>,
+    found: Vec<Relation>,
+}
+
+/// A query whose parts are being visited.
+struct Open {
+    /// How many CTEs could be read outside it.
+    outside: usize,
+    /// Its CTEs that are not visited yet, the first one last.
+    ctes: Vec<TableAlias>,
+}
+
+impl Finder<'_> {
+    /// Whether the result of `query` has the column.
+    fn query(&mut self, query: &Query) -> bool {
+        let outside = self.ctes.len();
+        for cte in query.with.iter().flat_map(|with| &with.cte_tables) {
+            // Each can read the ones before it.
+            let has = renamed(self.query(&cte.query), Some(&cte.alias));
+            self.ctes.push((canonical(&cte.alias.name), has));
+        }
+        let has = self.body(&query.body);
+        self.ctes.truncate(outside);
+        has
+    }
+
+    fn body(&mut self, body: &SetExpr) -> bool {
+        let mut parts = vec![body];
+        while let Some(part) = parts.pop() {
+            let has = match part {
+                SetExpr::Select(select) => self.select(select),
+                SetExpr::Query(inner) => self.query(inner),
+                SetExpr::SetOperation {
+                    left,
+                    right,
+                    set_quantifier,
                     ..
-                } if !(self.0)(name) => (Source::Table(table_name(name)), alias, None),
-                TableFactor::Table {
-                    name, alias, args, ..
                 } => {
-                    let own = args.is_none().then(|| table_name(name).last().to_string());
-                    (Source::Known(true), alias, own)
+                    parts.push(left);
+                    // The names are the first query's, or both's `BY NAME`
+                    // (recorded 2026-12-25).
+                    if matches!(
+                        set_quantifier,
+                        SetQuantifier::ByName
+                            | SetQuantifier::AllByName
+                            | SetQuantifier::DistinctByName
+                    ) {
+                        parts.push(right);
+                    }
+                    false
                 }
-                TableFactor::Derived {
-                    subquery: inner,
-                    alias,
-                    ..
-                } => (subquery(inner), alias, None),
-                TableFactor::TableFunction { alias, .. } | TableFactor::Function { alias, .. } => {
-                    (Source::Known(true), alias, None)
-                }
-                _ => return ControlFlow::Continue(()),
+                // Its columns are COLUMN1, COLUMN2, ...
+                SetExpr::Values(_) => false,
+                _ => true,
             };
-            self.1.push(Relation {
-                source,
-                alias: alias.as_ref().map(|alias| canonical(&alias.name)).or(own),
+            if has {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn select(&mut self, select: &Select) -> bool {
+        // Only a `*` needs them.
+        let mut from: Option<Vec<Relation>> = None;
+        for item in &select.projection {
+            let (of, options) = match item {
+                SelectItem::ExprWithAlias { alias, .. } if canonical(alias) == NEXTVAL => {
+                    return true;
+                }
+                SelectItem::UnnamedExpr(Expr::Identifier(id)) if canonical(id) == NEXTVAL => {
+                    return true;
+                }
+                SelectItem::UnnamedExpr(Expr::CompoundIdentifier(parts))
+                    if parts.last().is_some_and(|id| canonical(id) == NEXTVAL) =>
+                {
+                    return true;
+                }
+                SelectItem::Wildcard(options) => (None, options),
+                SelectItem::QualifiedWildcard(
+                    SelectItemQualifiedWildcardKind::ObjectName(name),
+                    options,
+                ) => (Some(table_name(name)), options),
+                SelectItem::QualifiedWildcard(..) => return true,
+                _ => continue,
+            };
+            let from = from.get_or_insert_with(|| {
+                let mut from = Vec::new();
+                for tables in &select.from {
+                    self.joined(tables, &mut from);
+                }
+                from
             });
-            ControlFlow::Continue(())
+            if wildcard(from, of.as_ref(), options) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Adds the relations of `tables` to `out`.
+    fn joined(&mut self, tables: &TableWithJoins, out: &mut Vec<Relation>) {
+        let joins = tables.joins.iter().map(|j| &j.relation);
+        for factor in std::iter::once(&tables.relation).chain(joins) {
+            match factor {
+                TableFactor::NestedJoin {
+                    table_with_joins, ..
+                } => self.joined(table_with_joins, out),
+                _ => out.push(self.relation(factor)),
+            }
         }
     }
-    let mut find = Find(is_cte, Vec::new());
-    let _ = query.visit(&mut find);
-    find.1
+
+    /// The relation that `factor` is.
+    fn relation(&mut self, factor: &TableFactor) -> Relation {
+        let mut table = None;
+        let mut own = None;
+        let (has, alias) = match factor {
+            TableFactor::Table {
+                name,
+                alias,
+                args: None,
+                ..
+            } => {
+                let name = table_name(name);
+                let cte = match name.0.as_slice() {
+                    [one] => self.ctes.iter().rev().find(|(cte, _)| cte == one),
+                    _ => None,
+                };
+                let has = if let Some((cte, has)) = cte {
+                    own = Some(cte.clone());
+                    *has
+                } else {
+                    let has = (self.table)(&name);
+                    table = Some(name);
+                    has
+                };
+                (has, alias.as_ref())
+            }
+            TableFactor::Table { name, alias, .. } | TableFactor::Function { name, alias, .. } => {
+                (function(name), alias.as_ref())
+            }
+            TableFactor::TableFunction { expr, alias } => {
+                let has = match expr {
+                    Expr::Function(f) => function(&f.name),
+                    _ => true,
+                };
+                (has, alias.as_ref())
+            }
+            TableFactor::Derived {
+                subquery, alias, ..
+            } => (self.query(subquery), alias.as_ref()),
+            TableFactor::Pivot { alias, .. }
+            | TableFactor::Unpivot { alias, .. }
+            | TableFactor::MatchRecognize { alias, .. } => (true, alias.as_ref()),
+            _ => (true, None),
+        };
+        Relation {
+            table,
+            alias: alias.map(|alias| canonical(&alias.name)).or(own),
+            has_nextval: renamed(has, alias),
+        }
+    }
+}
+
+/// Whether `*`, or `<of>.*`, takes the column from the relations `from`.
+fn wildcard(from: &[Relation], of: Option<&ObjName>, options: &WildcardAdditionalOptions) -> bool {
+    let renames: &[IdentWithAlias] = match &options.opt_rename {
+        Some(RenameSelectItem::Single(one)) => std::slice::from_ref(one),
+        Some(RenameSelectItem::Multiple(all)) => all,
+        None => &[],
+    };
+    if renames.iter().any(|r| canonical(&r.alias) == NEXTVAL) {
+        return true;
+    }
+    let excluded: &[ObjectName] = match &options.opt_exclude {
+        Some(ExcludeSelectItem::Single(one)) => std::slice::from_ref(one),
+        Some(ExcludeSelectItem::Multiple(all)) => all,
+        None => &[],
+    };
+    let left_out = options
+        .opt_ilike
+        .as_ref()
+        .is_some_and(|ilike| !like_matches(&ilike.pattern.to_uppercase(), NEXTVAL));
+    let is_it = |name: &ObjectName| table_name(name).0.last().is_some_and(|n| n == NEXTVAL);
+    if left_out
+        || renames.iter().any(|r| canonical(&r.ident) == NEXTVAL)
+        || excluded.iter().any(is_it)
+    {
+        return false;
+    }
+    let Some(of) = of else {
+        return from.iter().any(|relation| relation.has_nextval);
+    };
+    let mut named = from
+        .iter()
+        .filter(|relation| {
+            let table = || relation.table.as_ref()?.0.last();
+            relation.alias.as_ref().or_else(table) == of.0.last()
+        })
+        .peekable();
+    // `<of>` can be a relation of an outer query.
+    named.peek().is_none() || named.any(|relation| relation.has_nextval)
+}
+
+impl Visitor for Finder<'_> {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
+        let outside = self.ctes.len();
+        // A query's CTEs are visited first, in their order. A recursive one
+        // can read itself.
+        if let Some(alias) = self.open.last().and_then(|open| open.ctes.last())
+            && matches!(*query.body, SetExpr::SetOperation { .. })
+        {
+            let alias = alias.clone();
+            let has = renamed(self.query(query), Some(&alias));
+            self.ctes.push((canonical(&alias.name), has));
+        }
+        let ctes = query.with.iter().flat_map(|with| &with.cte_tables);
+        self.open.push(Open {
+            outside,
+            ctes: ctes.rev().map(|cte| cte.alias.clone()).collect(),
+        });
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
+        if let Some(open) = self.open.pop() {
+            self.ctes.truncate(open.outside);
+        }
+        // The CTEs after this one, and the query itself, can read it.
+        if let Some(alias) = self.open.last_mut().and_then(|open| open.ctes.pop()) {
+            let has = renamed(self.query(query), Some(&alias));
+            self.ctes.push((canonical(&alias.name), has));
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<()> {
+        // The relations in the brackets are visited too.
+        if !matches!(factor, TableFactor::NestedJoin { .. }) {
+            let relation = self.relation(factor);
+            self.found.push(relation);
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+/// The relations of every FROM clause in `query`. `table` tells whether the
+/// table of a name has a column `NEXTVAL`.
+pub(crate) fn relations(query: &Query, table: &dyn Fn(&ObjName) -> bool) -> Vec<Relation> {
+    let mut finder = Finder {
+        table,
+        ctes: Vec::new(),
+        open: Vec::new(),
+        found: Vec::new(),
+    };
+    let _ = query.visit(&mut finder);
+    finder.found
 }
 
 /// The names that the expression `text` (a column DEFAULT) reads `.NEXTVAL`
@@ -259,10 +469,77 @@ pub fn engine_expr_with_sequences(
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+    use std::fmt::Write as _;
+
     use super::*;
 
     fn in_db(name: &ObjName) -> Option<SequenceName> {
         (name.last() != "T").then(|| ["DB".to_string(), "S".to_string(), name.last().to_string()])
+    }
+
+    #[test]
+    fn a_cte_is_read_after_it_and_by_itself_when_it_is_recursive() {
+        // The relations by their names, with `+` for the column. The tables
+        // N and T have it.
+        let found = |sql: &str| {
+            let dialect = sqlparser::dialect::SnowflakeDialect {};
+            let mut parsed = sqlparser::parser::Parser::parse_sql(&dialect, sql).unwrap();
+            let Some(sqlparser::ast::Statement::Query(query)) = parsed.pop() else {
+                panic!("{sql}")
+            };
+            relations(&query, &|table| matches!(table.last(), "N" | "T"))
+                .iter()
+                .map(|r| {
+                    let table = r.table.as_ref().map(|t| t.last().to_string());
+                    let name = r.alias.clone().or(table).unwrap_or_default();
+                    format!("{name}{}", if r.has_nextval { "+" } else { "-" })
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        for (sql, relations) in [
+            // The table T, then the CTE.
+            (
+                "with a as (select 1 b from t), t as (select 1 c) select 1 from a, t",
+                "T+ A- T-",
+            ),
+            ("with t as (select 1 c from t) select 1 from t", "T+ T-"),
+            (
+                "with t as (select 1 c) select 1 from (with t as (select * from n) select 1 from t) x, t",
+                "X- N+ T+ T-",
+            ),
+            (
+                "with r as (select 1 nextval union all select 2 from r) select 1 from r",
+                "R+ R+",
+            ),
+            (
+                "with r(nextval) as (select 1 union all select 2 from r) select 1 from r",
+                "R+ R+",
+            ),
+            (
+                "select 1 from (select 1 a union all by name select * from n) x",
+                "X+ N+",
+            ),
+            (
+                "select 1 from (select 1 a union all select * from n) x",
+                "X- N+",
+            ),
+            (
+                "select 1 from (select * from (t cross join o)) x",
+                "X+ T+ O-",
+            ),
+            ("select 1 from (select o.* from t, o) x", "X- T+ O-"),
+        ] {
+            assert_eq!(found(sql), relations, "{sql}");
+        }
+        // Many CTEs over a wide join: nothing is copied for each of them.
+        let wide = "o, ".repeat(500);
+        let many = (0..2000).fold(String::new(), |mut sql, i| {
+            let _ = write!(sql, ", c{i} as (select * from b)");
+            sql
+        });
+        let sql = format!("with b as (select * from {wide} n){many} select 1 from c1999");
+        assert!(found(&sql).ends_with("B+ C1999+"));
     }
 
     #[test]

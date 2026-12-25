@@ -36,6 +36,8 @@ struct Change {
     removed: Vec<PartitionMeta>,
     /// The files the transaction recorded as loaded.
     loaded: Vec<LoadedFile>,
+    /// The load history that the transaction emptied, as it was before.
+    emptied: Option<Vec<LoadedFile>>,
 }
 
 impl Change {
@@ -189,12 +191,18 @@ impl Transaction {
                 kept.push(format!("{d}.{s}.{t}"));
                 continue;
             }
-            if !change.loaded.is_empty() {
-                let left: Vec<LoadedFile> = store
+            if !change.loaded.is_empty() || change.emptied.is_some() {
+                let mut left: Vec<LoadedFile> = store
                     .loads(table)?
                     .into_iter()
                     .filter(|l| !change.loaded.contains(l))
                     .collect();
+                // What it emptied comes back; what others loaded since stays.
+                for file in change.emptied.iter().flatten() {
+                    if !left.contains(file) {
+                        left.push(file.clone());
+                    }
+                }
                 store.clear_loads(table)?;
                 store.record_loads(table, left)?;
             }
@@ -261,6 +269,7 @@ impl<'a> Recording<'a> {
                 added: Vec::new(),
                 removed: Vec::new(),
                 loaded: Vec::new(),
+                emptied: None,
             });
             // A table of this name that was made since is not the one the
             // transaction changed before.
@@ -376,7 +385,33 @@ impl MetadataStore for Recording<'_> {
     }
     fn clear_loads(&self, table: (&str, &str, &str)) -> SfResult<()> {
         let _writes = Writes::hold()?;
-        self.inner.clear_loads(table)
+        let before = self.inner.loads(table)?;
+        self.changing(table, &[], || self.inner.clear_loads(table))?;
+        let mut changes = self.txn.changes.lock().map_err(|_| poisoned())?;
+        let key = (
+            table.0.to_string(),
+            table.1.to_string(),
+            table.2.to_string(),
+        );
+        if let Some(change) = changes.as_mut().and_then(|c| c.get_mut(&key)) {
+            let own = std::mem::take(&mut change.loaded);
+            // Emptied twice, only the first time counts.
+            change
+                .emptied
+                .get_or_insert_with(|| before.into_iter().filter(|f| !own.contains(f)).collect());
+        }
+        Ok(())
+    }
+    fn grant(&self, grants: Vec<snowmock_catalog::Grant>) -> SfResult<()> {
+        let _writes = Writes::hold()?;
+        self.inner.grant(grants)
+    }
+    fn revoke(&self, revokes: &[snowmock_catalog::Revoke]) -> SfResult<Vec<usize>> {
+        let _writes = Writes::hold()?;
+        self.inner.revoke(revokes)
+    }
+    fn grants(&self) -> SfResult<Vec<snowmock_catalog::Grant>> {
+        self.inner.grants()
     }
 }
 
@@ -660,6 +695,26 @@ mod tests {
         // The load is forgotten with the rows.
         assert_eq!(f.run("COPY INTO t FROM @s")[0][1], "LOADED");
         assert_eq!(f.ids(), ["1"]);
+        // An overwrite forgets the load, and a rollback brings that back too
+        // (recorded on Snowflake, 2026-12-25).
+        f.run("begin");
+        f.run("insert overwrite into t values (2, 'b')");
+        f.run("rollback");
+        assert_eq!(
+            f.run("COPY INTO t FROM @s"),
+            [["Copy executed with 0 files processed."]]
+        );
+        assert_eq!(f.ids(), ["1"]);
+        // Loaded again inside the transaction: once, as before it.
+        f.run("begin");
+        f.run("insert overwrite into t values (2, 'b')");
+        assert_eq!(f.run("COPY INTO t FROM @s")[0][1], "LOADED");
+        f.run("rollback");
+        assert_eq!(f.ids(), ["1"]);
+        assert_eq!(f.run("COPY INTO t FROM @s").len(), 1);
+        assert_eq!(f.ids(), ["1"]);
+        f.run("insert overwrite into t values (2, 'b')");
+        assert_eq!(f.run("COPY INTO t FROM @s")[0][1], "LOADED");
     }
 
     #[test]

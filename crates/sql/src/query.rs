@@ -2254,10 +2254,11 @@ impl SqlQuery {
     }
 
     /// The relations of the query's FROM clauses, whose columns `<name>.NEXTVAL`
-    /// can mean instead of a sequence.
+    /// can mean instead of a sequence. `table` tells whether the table of a
+    /// name has a column `NEXTVAL`.
     #[must_use]
-    pub fn relations(&self) -> Vec<crate::sequence::Relation> {
-        crate::sequence::relations(&self.query, &|name| self.is_cte(name))
+    pub fn relations(&self, table: &dyn Fn(&ObjName) -> bool) -> Vec<crate::sequence::Relation> {
+        crate::sequence::relations(&self.query, table)
     }
 
     /// The query with each `<name>.NEXTVAL` for which `resolve` gives a

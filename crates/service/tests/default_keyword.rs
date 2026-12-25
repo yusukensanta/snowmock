@@ -77,6 +77,12 @@ fn a_value_in_an_insert() {
             "102|20|nobody|1.5|b|-",
         ]
     );
+    // In brackets too, with a sequence, and as the only rows.
+    s.run("insert overwrite into t (id, note) values ((default), 'c'), (((default)), 'd')");
+    assert_eq!(
+        s.run("select id, n, note from t order by n"),
+        ["103|25|c", "104|30|d"]
+    );
     s.run("create table strict (a int not null, b int)");
     assert_eq!(s.code("insert into strict values (default, 1)"), "100072");
     s.run("insert overwrite into strict values (3, default)");
@@ -99,6 +105,38 @@ fn a_new_value_in_an_update_and_a_merge() {
         s.run("select * from t order by id"),
         ["2|2|nobody", "3|7|m", "4|7|new", "11|7|a"]
     );
+    s.run("update t set id = (default) where id = 11");
+    assert_eq!(s.run("select count(*) from t where id is null"), ["1"]);
+}
+
+#[test]
+fn a_sequence_in_every_way_to_write_rows() {
+    let s = Session::new();
+    s.run("create sequence ids start 100 order");
+    s.run("create table t (k int, id int default ids.nextval, n int identity(1, 1))");
+    let rows = || s.run("select k, id, n from t order by k");
+    s.run("insert into t (k) select 1");
+    s.run("insert into t (k, id) select 2, ids.nextval");
+    assert_eq!(rows(), ["1|100|1", "2|101|2"]);
+    s.run("update t set id = default where k = 1");
+    s.run("update t set id = ids.nextval from (select 2 k) s where t.k = s.k");
+    assert_eq!(rows(), ["1|102|1", "2|103|2"]);
+    s.run(
+        "merge into t using (select 3 k) s on t.k = s.k \
+         when not matched then insert (k) values (s.k)",
+    );
+    s.run(
+        "merge into t using (select 3 k) s on t.k = s.k \
+         when matched then update set id = ids.nextval",
+    );
+    s.run(
+        "merge into t using (select 4 k) s on t.k = s.k \
+         when not matched then insert (k, id, n) values (s.k, default, default)",
+    );
+    assert_eq!(rows(), ["1|102|1", "2|103|2", "3|105|3", "4|106|4"]);
+    s.run("merge into t using (select 5 k, 7 id, 9 n) s on t.k = s.k when not matched then insert all by name");
+    s.run("insert overwrite into t (k) select k from t where k > 3");
+    assert_eq!(rows(), ["4|107|5", "5|108|6"]);
 }
 
 #[test]

@@ -1,0 +1,89 @@
+> CREATE OR REPLACE TABLE ~m3 (id INT, v VARCHAR)
+ok
+
+> CREATE OR REPLACE TABLE ~m3_src (id INT, v VARCHAR)
+ok
+
+> INSERT INTO ~m3 VALUES (1, 'a')
+[{"#rows inserted":1}]
+
+> INSERT INTO ~m3_src VALUES (1, 'A'), (2, 'B')
+[{"#rows inserted":2}]
+
+> MERGE INTO ~m3 USING ~m3_src s ON m3.id = s.id WHEN MATCHED THEN UPDATE SET v = s.v WHEN MATCHED AND s.id = 1 THEN DELETE
+ERR 2045 42601 SQL compilation error: error line 1 at position 151
+Unreachable merge case.
+
+> MERGE INTO ~m3 USING ~m3_src s ON m3.id = s.id WHEN MATCHED THEN UPDATE SET v = s.v WHEN MATCHED THEN DELETE
+ERR 2045 42601 SQL compilation error: error line 1 at position 151
+Unreachable merge case.
+
+> MERGE INTO ~m3 USING ~m3_src s ON m3.id = s.id WHEN NOT MATCHED THEN INSERT (id, v) VALUES (s.id, s.v) WHEN NOT MATCHED AND s.id = 2 THEN INSERT (id) VALUES (s.id)
+ERR 2045 42601 SQL compilation error: error line 1 at position 170
+Unreachable merge case.
+
+> MERGE INTO ~m3 USING ~m3_src s ON m3.id = s.id
+ERR 1003 42000 SQL compilation error:
+syntax error line 1 at position 108 unexpected '<EOF>'.
+
+> MERGE INTO ~m3 USING ~m3_src s ON m3.id = s.id WHEN NOT MATCHED THEN UPDATE SET v = s.v
+ERR 2048 42601 SQL compilation error: error line 1 at position 131
+NOT MATCHED clause in MERGE statement must be followed by INSERT clause.
+
+> MERGE INTO ~m3 USING ~m3_src s ON m3.id = s.id WHEN MATCHED THEN INSERT (id) VALUES (s.id)
+ERR 2047 42601 SQL compilation error: error line 1 at position 127
+MATCHED clause in MERGE statement must be followed by UPDATE or DELETE clause.
+
+> MERGE INTO ~m3 USING ~m3_src s ON m3.id = s.id WHEN NOT MATCHED THEN DELETE
+ERR 2048 42601 SQL compilation error: error line 1 at position 131
+NOT MATCHED clause in MERGE statement must be followed by INSERT clause.
+
+> SELECT * FROM ~m3 ORDER BY id
+[{"ID":1,"V":"a"}]
+
+> CREATE OR REPLACE TABLE ~m4 (id INT, v VARCHAR DEFAULT 'dflt', n INT NOT NULL DEFAULT 7)
+ok
+
+> CREATE OR REPLACE TABLE ~m4_src (id INT, v VARCHAR)
+ok
+
+> INSERT INTO ~m4_src VALUES (1, 'A'), (2, 'B'), (3, 'C'), (4, 'D')
+[{"#rows inserted":4}]
+
+> MERGE INTO ~m4 USING ~m4_src s ON m4.id = s.id WHEN NOT MATCHED AND s.id = 1 THEN INSERT VALUES (s.id, s.v, 1)
+[{"#rows inserted":1}]
+
+> MERGE INTO ~m4 USING ~m4_src s ON m4.id = s.id WHEN NOT MATCHED AND s.id = 2 THEN INSERT (id) VALUES (s.id)
+[{"#rows inserted":1}]
+
+> MERGE INTO ~m4 USING ~m4_src s ON m4.id = s.id WHEN NOT MATCHED AND s.id = 3 THEN INSERT (id, v, n) VALUES (s.id, DEFAULT, DEFAULT)
+[{"#rows inserted":1}]
+
+> SELECT * FROM ~m4 ORDER BY id
+[{"ID":1,"N":1,"V":"A"},{"ID":2,"N":7,"V":"dflt"},{"ID":3,"N":7,"V":"dflt"}]
+
+> MERGE INTO ~m4 USING ~m4_src s ON m4.id = s.id WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.v)
+ERR 2020 21S01 SQL compilation error:
+Insert value list does not match column list expecting 3 but got 2
+
+> MERGE INTO ~m4 USING ~m4_src s ON m4.id = s.id WHEN NOT MATCHED THEN INSERT (id, v) VALUES (s.id)
+ERR 2020 21S01 SQL compilation error:
+Insert value list does not match column list expecting 2 but got 1
+
+> MERGE INTO ~m4 USING ~m4_src s ON m4.id = s.id WHEN NOT MATCHED THEN INSERT (id) VALUES (s.id, s.v)
+ERR 2020 21S01 SQL compilation error:
+Insert value list does not match column list expecting 1 but got 2
+
+> MERGE INTO ~m4 USING ~m4_src s ON m4.id = s.id WHEN NOT MATCHED THEN INSERT (id, n) VALUES (s.id, NULL)
+ERR 100072 22000 DML operation to table ~M4 failed on column N with error: NULL result in a non-nullable column
+
+> MERGE INTO ~m4 USING ~m4_src s ON m4.id = s.id WHEN NOT MATCHED THEN INSERT (id, v) VALUES (s.id, m4.v)
+ERR 904 42000 SQL compilation error: error line 1 at position 160
+invalid identifier 'M4.V'
+
+> MERGE INTO ~m4 USING ~m4_src s ON m4.id = s.id WHEN NOT MATCHED THEN INSERT (id, nope) VALUES (s.id, 1)
+ERR 904 42000 SQL compilation error: error line 1 at position 143
+invalid identifier 'NOPE'
+
+> SELECT * FROM ~m4 ORDER BY id
+[{"ID":1,"N":1,"V":"A"},{"ID":2,"N":7,"V":"dflt"},{"ID":3,"N":7,"V":"dflt"}]
