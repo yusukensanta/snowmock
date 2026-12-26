@@ -32,11 +32,11 @@ use snowmock_core::types::MAX_NUMBER_PRECISION;
 use sqlparser::ast::{
     CaseWhen, CastKind, DataType, DateTimeField, ExactNumberInfo, ExcludeSelectItem, Expr,
     Function, FunctionArg, FunctionArgExpr, FunctionArgumentList, FunctionArguments, Ident,
-    JoinConstraint, JoinOperator, ObjectName, ObjectNamePart, Query, RenameSelectItem, Select,
-    SelectItem, SelectItemQualifiedWildcardKind, SetExpr, SetQuantifier, TableAlias,
-    TableAliasColumnDef, TableFactor, TableWithJoins, TimezoneInfo, Visit, VisitMut, Visitor,
-    VisitorMut, WildcardAdditionalOptions, WindowFrameBound, WindowSpec, WindowType,
-    visit_relations,
+    JoinConstraint, JoinOperator, LambdaFunction, ObjectName, ObjectNamePart, OneOrManyWithParens,
+    Query, RenameSelectItem, Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr,
+    SetQuantifier, TableAlias, TableAliasColumnDef, TableFactor, TableWithJoins, TimezoneInfo,
+    Visit, VisitMut, Visitor, VisitorMut, WildcardAdditionalOptions, WindowFrameBound, WindowSpec,
+    WindowType, visit_relations,
 };
 
 use crate::names::ObjName;
@@ -119,6 +119,79 @@ fn output_name(item: &SelectItem, text: Option<&str>) -> Option<String> {
             None => computed_name(&text.map_or_else(|| expr.to_string(), str::to_string)),
         }),
         _ => None,
+    }
+}
+
+/// Normalises a lambda's parameters as its body's names are. The engine takes no
+/// parameter with a type, so one that has a type is cast where it is read.
+fn lambda_parameters(lambda: &mut LambdaFunction) {
+    let parameters = match &mut lambda.params {
+        OneOrManyWithParens::One(parameter) => std::slice::from_mut(parameter),
+        OneOrManyWithParens::Many(parameters) => parameters.as_mut_slice(),
+    };
+    for parameter in parameters {
+        canon_ident(&mut parameter.name);
+        let Some(data_type) = parameter.data_type.take() else {
+            continue;
+        };
+        let mut reads = TypedReads {
+            name: parameter.name.value.clone(),
+            data_type,
+            hidden: 0,
+        };
+        let _ = VisitMut::visit(&mut *lambda.body, &mut reads);
+    }
+}
+
+/// Casts what reads a lambda's typed parameter, which a lambda inside it that
+/// has a parameter of the same name hides.
+struct TypedReads {
+    name: String,
+    data_type: DataType,
+    /// The lambdas around the current expression that hide the parameter.
+    hidden: usize,
+}
+
+impl TypedReads {
+    fn hides(&self, expr: &Expr) -> bool {
+        let Expr::Lambda(lambda) = expr else {
+            return false;
+        };
+        lambda.params.iter().any(|parameter| {
+            let mut name = parameter.name.clone();
+            canon_ident(&mut name);
+            name.value == self.name
+        })
+    }
+}
+
+impl VisitorMut for TypedReads {
+    type Break = ();
+
+    fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+        self.hidden += usize::from(self.hides(expr));
+        ControlFlow::Continue(())
+    }
+
+    /// After what is in it, so that the new cast isn't looked at again.
+    fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+        if self.hides(expr) {
+            self.hidden -= 1;
+        } else if let Expr::Identifier(id) = expr
+            && self.hidden == 0
+        {
+            let mut read = id.clone();
+            canon_ident(&mut read);
+            if read.value == self.name {
+                *expr = Expr::Cast {
+                    kind: CastKind::Cast,
+                    expr: Box::new(Expr::Identifier(read)),
+                    data_type: self.data_type.clone(),
+                    format: None,
+                };
+            }
+        }
+        ControlFlow::Continue(())
     }
 }
 
@@ -228,6 +301,7 @@ impl VisitorMut for Normalize<'_> {
         match expr {
             Expr::Identifier(id) => canon_ident(id),
             Expr::CompoundIdentifier(ids) => ids.iter_mut().for_each(canon_ident),
+            Expr::Lambda(lambda) => lambda_parameters(lambda),
             Expr::Function(f) => {
                 for part in &mut f.name.0 {
                     if let ObjectNamePart::Identifier(id) = part
@@ -285,6 +359,7 @@ impl VisitorMut for Normalize<'_> {
 
     fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
         interval_marker(expr);
+        between_intervals(expr);
         number_literal(expr);
         unary_plus(expr);
         unary_minus(expr);
@@ -295,12 +370,80 @@ impl VisitorMut for Normalize<'_> {
         semi_structured_cast(expr);
         array_unique_agg(expr);
         crate::aggregates::rewrite(expr);
+        equal_null(expr);
         decode_case(expr);
         case_marker(expr);
         functions::regexp_operator(expr);
         extract(expr);
         ControlFlow::Continue(())
     }
+}
+
+/// Whether `expr` reads a sequence or a random number.
+fn changes_each_time(expr: &Expr) -> bool {
+    const RANDOM: [&str; 9] = [
+        "random",
+        "uniform",
+        "randstr",
+        "normal",
+        "uuid_string",
+        "seq1",
+        "seq2",
+        "seq4",
+        "seq8",
+    ];
+    sqlparser::ast::visit_expressions(expr, |e| {
+        let changes = match e {
+            Expr::Function(f) => RANDOM.contains(&f.name.to_string().to_ascii_lowercase().as_str()),
+            Expr::CompoundIdentifier(ids) => ids
+                .last()
+                .is_some_and(|id| id.value.eq_ignore_ascii_case("nextval")),
+            _ => false,
+        };
+        if changes {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    })
+    .is_break()
+}
+
+/// `x BETWEEN INTERVAL … AND …` as its two comparisons, which `snowmock-exec`
+/// can read an interval in.
+fn between_intervals(expr: &mut Expr) {
+    let Expr::Between {
+        expr: value,
+        negated,
+        low,
+        high,
+    } = expr
+    else {
+        return;
+    };
+    let is_interval = |e: &Expr| matches!(e, Expr::Function(f) if f.name.to_string() == INTERVAL);
+    // The value is written twice, so it must give the same each time.
+    if (!is_interval(low) && !is_interval(high)) || changes_each_time(value) {
+        return;
+    }
+    let compare = |op, bound: &Expr| Expr::BinaryOp {
+        left: value.clone(),
+        op,
+        right: Box::new(bound.clone()),
+    };
+    let both = Expr::Nested(Box::new(Expr::BinaryOp {
+        left: Box::new(compare(sqlparser::ast::BinaryOperator::GtEq, low)),
+        op: sqlparser::ast::BinaryOperator::And,
+        right: Box::new(compare(sqlparser::ast::BinaryOperator::LtEq, high)),
+    }));
+    *expr = if *negated {
+        Expr::UnaryOp {
+            op: sqlparser::ast::UnaryOperator::Not,
+            expr: Box::new(both),
+        }
+    } else {
+        both
+    };
 }
 
 /// Writes an `INTERVAL` as `snowmock_interval(value, unit)`, which
@@ -1265,6 +1408,43 @@ fn is_long_conditional(expr: &Expr) -> bool {
         }
     });
     long.is_break()
+}
+
+/// `EQUAL_NULL(a, b)` as `a <=> b`, the engine's `IS NOT DISTINCT FROM` that it
+/// asks its planners about. A call with another number of arguments stays, for
+/// the engine to fail it (`snowmock-exec`, `bool_funcs.rs`).
+fn equal_null(expr: &mut Expr) {
+    let Expr::Function(f) = expr else {
+        return;
+    };
+    let [ObjectNamePart::Identifier(name)] = f.name.0.as_slice() else {
+        return;
+    };
+    if name.quote_style.is_some()
+        || !name.value.eq_ignore_ascii_case("equal_null")
+        || f.over.is_some()
+        || f.filter.is_some()
+        || !f.within_group.is_empty()
+    {
+        return;
+    }
+    let FunctionArguments::List(list) = &f.args else {
+        return;
+    };
+    if !list.clauses.is_empty() || list.duplicate_treatment.is_some() {
+        return;
+    }
+    let [
+        FunctionArg::Unnamed(FunctionArgExpr::Expr(left)),
+        FunctionArg::Unnamed(FunctionArgExpr::Expr(right)),
+    ] = list.args.as_slice()
+    else {
+        return;
+    };
+    let nested = |e: &Expr| Box::new(Expr::Nested(Box::new(e.clone())));
+    let (left, right) = (nested(left), nested(right));
+    let op = sqlparser::ast::BinaryOperator::Spaceship;
+    *expr = Expr::Nested(Box::new(Expr::BinaryOp { left, op, right }));
 }
 
 /// `DECODE(e, s1, r1, …[, default])` as `CASE WHEN e IS NOT DISTINCT FROM s1

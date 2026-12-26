@@ -9,19 +9,21 @@
 //!   go with a `TIME`.
 //!
 //! `snowmock-sql` writes an `INTERVAL` as `snowmock_interval(text, unit)`, and
-//! [`Planner`] replaces the operator beside it. Elsewhere, and compared or
-//! multiplied, an interval isn't supported.
+//! [`Planner`] replaces the operator beside it. It also compares one with a
+//! unit outside its text with the difference of two timestamps. Elsewhere an
+//! interval isn't supported.
 
 use datafusion::common::{DFSchema, ScalarValue, internal_err};
 use datafusion::error::{DataFusionError, Result};
+use datafusion::logical_expr::Operator;
 use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawBinaryExpr};
 use datafusion::logical_expr::sqlparser::ast::BinaryOperator;
 use datafusion::logical_expr::{
     ColumnarValue, Expr, ExprSchemable, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature,
-    Volatility, lit,
+    Volatility, binary_expr, lit,
 };
 
-use arrow::datatypes::DataType;
+use arrow::datatypes::{DataType, TimeUnit};
 use snowmock_core::SfError;
 
 use crate::StatementTime;
@@ -320,6 +322,63 @@ fn shown(expr: &Expr, schema: &DFSchema) -> Result<String> {
     })
 }
 
+/// A comparison of a subtraction of two timestamps with an `INTERVAL` whose
+/// unit is outside its text (recorded, #577): the engine's difference beside a
+/// duration of the same length.
+fn compared(expr: &RawBinaryExpr, schema: &DFSchema) -> Result<Option<Expr>> {
+    let op = match expr.op {
+        BinaryOperator::Eq => Operator::Eq,
+        BinaryOperator::NotEq => Operator::NotEq,
+        BinaryOperator::Lt => Operator::Lt,
+        BinaryOperator::LtEq => Operator::LtEq,
+        BinaryOperator::Gt => Operator::Gt,
+        BinaryOperator::GtEq => Operator::GtEq,
+        _ => return Ok(None),
+    };
+    let (difference, (text, unit), first) = match (interval(&expr.left), interval(&expr.right)) {
+        (None, Some(interval)) => (&expr.left, interval, false),
+        (Some(interval), None) => (&expr.right, interval, true),
+        _ => return Ok(None),
+    };
+    let ty = difference.get_type(schema)?;
+    let DataType::Duration(TimeUnit::Nanosecond) = ty else {
+        return Ok(None);
+    };
+    // The subtraction itself: the engine's sum of differences wraps past 292
+    // years, and a column could hold one.
+    let subtracted = matches!(difference, Expr::BinaryExpr(b) if b.op == Operator::Minus);
+    if unit.is_empty() || !subtracted {
+        return Ok(None);
+    }
+    let (ScalarValue::Int64(Some(amount)), part) = typed(text, unit)? else {
+        return Ok(None);
+    };
+    let Some(step) = part.step() else {
+        let unit = part.canonical().to_ascii_uppercase();
+        return Err(sf(SfError::new(
+            "001038",
+            "22023",
+            format!(
+                "SQL compilation error:\nCan not convert parameter 'CAST('{text}' AS INTERVAL \
+                 {unit}(9))' of type [INTERVAL {unit}(9)] into expected type [INTERVAL DAY(9) TO \
+                 SECOND(9)]"
+            ),
+        )));
+    };
+    let Some(nanos) = amount.checked_mul(step) else {
+        return Err(sf(SfError::not_supported(
+            "an INTERVAL of more than 292 years",
+        )));
+    };
+    let length = lit(ScalarValue::DurationNanosecond(Some(nanos)));
+    let difference = difference.clone();
+    Ok(Some(if first {
+        binary_expr(length, op, difference)
+    } else {
+        binary_expr(difference, op, length)
+    }))
+}
+
 impl ExprPlanner for Planner {
     fn plan_binary_op(
         &self,
@@ -329,6 +388,9 @@ impl ExprPlanner for Planner {
         let (left, right) = (interval(&expr.left), interval(&expr.right));
         if left.is_none() && right.is_none() {
             return Ok(PlannerResult::Original(expr));
+        }
+        if let Some(compared) = compared(&expr, schema)? {
+            return Ok(PlannerResult::Planned(compared));
         }
         let is_typed = |side: Option<(&str, &str)>, expr: &Expr| -> Result<bool> {
             Ok(match side {

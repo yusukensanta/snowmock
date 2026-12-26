@@ -1,0 +1,14 @@
+> CREATE OR REPLACE TABLE ~jn (g INT, v VARIANT) AS SELECT column1, PARSE_JSON(column2) FROM VALUES (1,'null'),(1,'1'),(2,'{"a":null}'),(2,NULL)
+ok
+
+> SELECT COUNT(v) a, COUNT(v,1) b, COUNT(v:a) c, COUNT(DISTINCT v) d, COUNT(*) e, COUNT(v:a::VARCHAR) f, COUNT(v,v:a) g, COUNT(IFF(1=1,v,v)) h, COUNT(TO_VARIANT(n)) i FROM (SELECT PARSE_JSON(column1) v, column2 n FROM VALUES ('null',1),('null',NULL),('{"a":null}',2),('{"a":2}',3),(NULL,NULL))
+[{"A":2,"B":2,"C":1,"D":2,"E":5,"F":1,"G":1,"H":2,"I":3}]
+
+> SELECT g, COUNT(v) a, COUNT(v:a) b, COUNT(*) c, COUNT(v) + COUNT(v) d FROM ~jn GROUP BY ROLLUP (g) HAVING COUNT(v) >= 0 ORDER BY g
+[{"A":1,"B":0,"C":2,"D":2,"G":1},{"A":1,"B":0,"C":2,"D":2,"G":2},{"A":2,"B":0,"C":4,"D":4,"G":null}]
+
+> SELECT g, COUNT(v) OVER (PARTITION BY g) a, COUNT(v:a) OVER () b, COUNT(v) OVER (ORDER BY g, TO_JSON(v)) c FROM (SELECT column1 g, PARSE_JSON(column2) v FROM VALUES (1,'null'),(1,'1'),(2,'{"a":null}'),(2,NULL)) ORDER BY g, TO_JSON(v)
+[{"A":1,"B":0,"C":1,"G":1},{"A":1,"B":0,"C":1,"G":1},{"A":1,"B":0,"C":2,"G":2},{"A":1,"B":0,"C":2,"G":2}]
+
+> SELECT COUNT(v), COUNT(v:a), ARRAY_SIZE(ARRAY_AGG(ARRAY_CONSTRUCT_COMPACT(v, g))) n FROM ~jn
+[{"COUNT(V)":2,"COUNT(V:A)":0,"N":4}]

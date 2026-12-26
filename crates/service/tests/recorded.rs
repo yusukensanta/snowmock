@@ -276,6 +276,7 @@ macro_rules! recorded {
 }
 
 recorded! {
+    array_compact
     binary
     binary_functions
     binary_mixes
@@ -296,6 +297,7 @@ recorded! {
     insert_by_name
     insert_multi
     insert_overwrite_and_truncate
+    json_null
     lateral_further_in
     lateral_having
     like_any
@@ -313,6 +315,7 @@ recorded! {
     qualified_in_subquery
     select_aliases
     select_star
+    set_operation_names
     sums
     scalar_subqueries
     star_arguments

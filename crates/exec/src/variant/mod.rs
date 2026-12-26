@@ -39,7 +39,7 @@ mod split_to_table;
 pub(crate) mod typed;
 
 pub(crate) use arrays::invalid_types;
-pub(crate) use functions::SCALAR;
+pub(crate) use functions::{SCALAR, convert, values};
 pub(crate) use implicit::VARIANT_TEXT;
 use std::sync::Arc;
 
@@ -81,6 +81,8 @@ use json::Json;
 /// derive a result's nullability from the arguments: `PARSE_JSON('')` is NULL
 /// though its argument is not.
 pub(crate) fn register(ctx: &SessionContext) {
+    // The functions that take a lambda over an array.
+    crate::higher_order::register(ctx);
     let scalars = functions::functions()
         .into_iter()
         .chain(path::functions())

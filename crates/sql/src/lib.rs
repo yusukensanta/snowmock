@@ -850,6 +850,7 @@ pub fn compile(sql: &str) -> SfResult<Compiled> {
     if let Some(cloned) = clone::compile(sql) {
         return cloned;
     }
+    let written = sql;
     // Staged locations in a query are no SQL tokens: names stand for them.
     let marked = stage::source::mark(sql)?;
     // The list of names in `CREATE TABLE t (a, b) AS ...` is read here.
@@ -865,7 +866,11 @@ pub fn compile(sql: &str) -> SfResult<Compiled> {
     ddl::check_clone(sql)?;
     let (mut statements, keys) = match limits::parse_with_keys(sql) {
         Ok(parsed) => parsed,
-        Err(e) => return merge::unparsed(sql, e),
+        Err(e) => {
+            // Also where a comma follows the clause, which the parser doesn't read.
+            dml_errors::Tokens::check_null_treatment(written)?;
+            return merge::unparsed(sql, e);
+        }
     };
     if statements.len() != 1 {
         return Err(SfError::new(
@@ -878,6 +883,8 @@ pub fn compile(sql: &str) -> SfResult<Compiled> {
         ));
     }
     let stmt = statements.remove(0);
+    // The parser reads most of these, so the tokens are looked at once it has.
+    dml_errors::Tokens::check_null_treatment(written)?;
     ignored::check(&stmt)?;
     types::check_casts(&stmt)?;
     star::check(&stmt)?;
