@@ -318,6 +318,11 @@ impl CatalogExec<'_> {
 
     /// `GRANT` and `REVOKE`.
     fn grant(&mut self, statement: &sql::Grant, who: Who<'_>) -> SfResult<Output> {
+        // What the statement has looked up (the object, the grantee, the grants
+        // there are) must not be dropped, renamed or changed before it writes. An
+        // object is also written back whole by an ALTER, and a sequence when it
+        // hands out a value: its owner must not change in between.
+        let _alone = snowmock_catalog::sequence::hold();
         match &statement.what {
             What::Role(role) => self.grant_role(statement, role, who),
             What::Privileges { privileges, on } => {
@@ -353,7 +358,7 @@ impl CatalogExec<'_> {
 
     /// `GRANT OWNERSHIP`: the objects get a new owner. Without `COPY` or
     /// `REVOKE CURRENT GRANTS`, a grant on one of them stops the statement
-    /// unless the object is the role's already.
+    /// unless the object is the role's already. The caller holds the lock.
     fn grant_ownership(
         &self,
         statement: &sql::Grant,
@@ -371,10 +376,6 @@ impl CatalogExec<'_> {
             Target::All { .. } => true,
             Target::Object { .. } => false,
         };
-        // An object is written back whole by an ALTER, and a sequence when it
-        // hands out a value: its owner must not change in between. The new owner
-        // must not be renamed or dropped after the check either.
-        let _alone = snowmock_catalog::sequence::hold();
         let targets = self.securables(on)?;
         self.grantee(&statement.who, who)?;
         if statement.revoke {
@@ -1834,6 +1835,83 @@ mod tests {
         }
         let owner = f.rows("show grants on view v", &["grantee_name"]);
         assert_ne!(owner, ["SYSADMIN"], "no transfer succeeded");
+    }
+
+    /// Runs `mine` and `theirs` in two sessions at the same moment and returns the
+    /// code of the error of each, if it has one.
+    fn at_once(f: &Fixture, other: &str, mine: &str, theirs: &str) -> [Option<String>; 2] {
+        let start = std::sync::Barrier::new(2);
+        let run = |token: &str, sql: &str| {
+            start.wait();
+            f.svc.execute(token, sql).err().map(|e| e.error.code)
+        };
+        std::thread::scope(|threads| {
+            let theirs = threads.spawn(|| run(other, theirs));
+            let mine = run(&f.token, mine);
+            [mine, theirs.join().unwrap()]
+        })
+    }
+
+    /// The grantee is looked up, and the grant stored, in one go (#488).
+    #[test]
+    fn a_role_dropped_in_another_session_gets_no_grant() {
+        let f = Fixture::new();
+        let other = f.other_session();
+        for (grant, show) in [
+            (
+                "grant select on table t to role gone",
+                "show grants to role gone",
+            ),
+            ("grant role r to role gone", "show grants to role gone"),
+            ("grant role gone to role r", "show grants of role gone"),
+        ] {
+            let mut granted = 0;
+            for i in 0..200 {
+                f.run("create role gone");
+                let errors = at_once(&f, &other, grant, "drop role gone");
+                match &errors {
+                    [None, None] => granted += 1,
+                    [Some(code), None] if code == "002003" => {}
+                    errors => panic!("{grant}: {errors:?}"),
+                }
+                f.run("create role gone");
+                assert_eq!(f.run(show).rows.len(), 0, "{i}: {grant}");
+                f.run("drop role gone");
+            }
+            assert_ne!(granted, 0, "{grant} never came first");
+        }
+    }
+
+    /// Of two grants that make a circle, one fails.
+    #[test]
+    fn two_sessions_make_no_circle_of_roles() {
+        let f = Fixture::new();
+        let other = f.other_session();
+        for i in 0..200 {
+            let mut errors = at_once(
+                &f,
+                &other,
+                "grant role r to role r2",
+                "grant role r2 to role r",
+            );
+            errors.sort();
+            assert_eq!(errors, [None, Some("003010".into())], "{i}");
+            f.run("revoke role r from role r2");
+            f.run("revoke role r2 from role r");
+        }
+    }
+
+    /// A table is looked up, and kept or stored, in one go (#486).
+    #[test]
+    fn a_schema_replaced_in_another_session_can_get_a_table() {
+        let f = Fixture::new();
+        let other = f.other_session();
+        f.run("create schema s");
+        for i in 0..200 {
+            let create = "create table if not exists db.s.t (id number)";
+            let errors = at_once(&f, &other, create, "create or replace schema db.s");
+            assert_eq!(errors, [None, None], "{i}");
+        }
     }
 
     /// A default is looked up, and the table stored, in one go.
