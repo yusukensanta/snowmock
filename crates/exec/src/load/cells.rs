@@ -1,0 +1,311 @@
+//! A column of a Parquet file that goes to a typed column is converted as a
+//! `VARIANT` value of it is (recorded 2026-12-26). `COPY` gives the column a
+//! text, so this makes the text that the column's cast reads as that.
+
+use arrow::array::{Array, ArrayRef, AsArray};
+use arrow::datatypes::{DataType, Field, TimeUnit, TimestampNanosecondType};
+use snowmock_core::{SfError, SfResult, SfType, civil};
+
+use super::{Columns, one_type};
+use crate::session_formats::{OWN_TEXT, SessionFormats};
+use crate::{as_text, format_funcs, ltz};
+
+/// How `COPY` converts the values of a Parquet file.
+#[derive(Debug, Clone, Copy)]
+pub struct CellFormat<'a> {
+    /// The session's input and output formats.
+    pub formats: &'a SessionFormats,
+    /// The session's time zone.
+    pub zone: &'a str,
+    /// `USE_LOGICAL_TYPE = TRUE`.
+    pub logical_types: bool,
+}
+
+/// Around a value that its column has to refuse and the name of the column's
+/// type. No column takes a text with it.
+const REFUSED: char = '\u{2}';
+
+/// `100071` for an error about a text of [`Columns::cells`] that its column
+/// had to refuse; any other error as it is. Snowflake converts a column of a
+/// Parquet file as a `VARIANT` value (recorded 2026-12-26).
+#[must_use]
+pub fn refused_cell(error: SfError) -> SfError {
+    let mut parts = error.message.split(REFUSED).skip(1);
+    let (Some(shown), Some(to), Some(_)) = (parts.next(), parts.next(), parts.next()) else {
+        return error;
+    };
+    let message = format!("Failed to cast variant value {shown} to {to}");
+    SfError::new("100071", "22000", message)
+}
+
+/// The name of a column type in `100071`; `None` for a type that takes text.
+fn variant_target(to: SfType) -> Option<&'static str> {
+    Some(match to {
+        SfType::Boolean => "BOOLEAN",
+        SfType::Date => "DATE",
+        SfType::Time { .. } => "TIME",
+        SfType::TimestampNtz { .. } => "TIMESTAMP_NTZ",
+        SfType::TimestampLtz { .. } => "TIMESTAMP_LTZ",
+        SfType::TimestampTz { .. } => "TIMESTAMP_TZ",
+        SfType::Binary { .. } => "BINARY",
+        _ => return None,
+    })
+}
+
+/// Whether Snowflake converts no `VARIANT` value of the file's type `from`
+/// to `to`.
+fn never_converts(from: &DataType, to: SfType) -> bool {
+    let number = from.is_integer() || from.is_floating() || from.is_decimal();
+    let date = matches!(from, DataType::Date32 | DataType::Date64);
+    match to {
+        SfType::Boolean | SfType::Time { .. } => number,
+        SfType::Date => number || matches!(from, DataType::Timestamp(_, _)),
+        SfType::Binary { .. } => number || matches!(from, DataType::Boolean),
+        SfType::TimestampNtz { .. } | SfType::TimestampLtz { .. } | SfType::TimestampTz { .. } => {
+            date
+        }
+        _ => false,
+    }
+}
+
+/// The largest whole number that is seconds since 1970 as a timestamp for
+/// certain; the engine reads a larger one as milliseconds or finer.
+const SECONDS: i128 = 31_536_000_000;
+
+impl Columns {
+    /// The values of the column at `at` for a target column of type `to`. A
+    /// column that goes to a typed column is converted as a `VARIANT` value of
+    /// it is, not as a string (recorded 2026-12-26): a value that has no such
+    /// conversion becomes a text that the column refuses ([`refused_cell`]).
+    /// A date, time or timestamp of the file isn't text that the input formats
+    /// read, and becomes text in the output formats (recorded 2026-12-26).
+    ///
+    /// # Errors
+    /// `SNOWMOCK-0001` for a value that an output format can't write, and for
+    /// a number that isn't seconds as a timestamp for certain: a large one, or
+    /// one with a fraction.
+    pub fn cells(
+        &self,
+        at: usize,
+        to: SfType,
+        format: CellFormat<'_>,
+    ) -> SfResult<Vec<Option<String>>> {
+        let CellFormat {
+            formats,
+            zone,
+            logical_types,
+        } = format;
+        let from = &self.types[at];
+        // A decimal of a `VARIANT` has no zeros at its end.
+        let trimmed: Vec<Option<String>>;
+        let values = if from.is_decimal() {
+            trimmed = self.values[at]
+                .iter()
+                .map(|v| v.as_deref().map(without_zeros))
+                .collect();
+            &trimmed
+        } else {
+            &self.values[at]
+        };
+        let own = |text: &String| format!("{OWN_TEXT}{text}");
+        if never_converts(from, to)
+            && let Some(target) = variant_target(to)
+        {
+            return Ok(refused(from, values, target));
+        }
+        let timestamp = matches!(
+            to,
+            SfType::TimestampNtz { .. } | SfType::TimestampLtz { .. } | SfType::TimestampTz { .. }
+        );
+        // Also decimals: whole numbers of a file that Snowflake wrote are those.
+        if timestamp && (from.is_integer() || from.is_decimal()) {
+            return self.seconds(at, values, to, zone);
+        }
+        if self.bytes[at] && matches!(to, SfType::Binary { .. }) && formats.reads_binary() {
+            return Ok(values.iter().map(|v| v.as_ref().map(own)).collect());
+        }
+        let text = matches!(to, SfType::Varchar { .. });
+        if text && from.is_floating() {
+            let float = |v: &String| v.parse().map_or_else(|_| v.clone(), as_text::float);
+            return Ok(values.iter().map(|v| v.as_ref().map(float)).collect());
+        }
+        let Some(first) = self.moments[at].first() else {
+            return Ok(values.clone());
+        };
+        let reads = match to {
+            SfType::Varchar { .. } => false,
+            SfType::Date
+            | SfType::Time { .. }
+            | SfType::TimestampNtz { .. }
+            | SfType::TimestampLtz { .. }
+            | SfType::TimestampTz { .. } => formats.reads(),
+            _ => return Ok(values.clone()),
+        };
+        let name = &self.names[at];
+        let (typed, in_utc) = one_type("", name, first)?;
+        // With the logical types one in UTC is a `TIMESTAMP_LTZ`: any other
+        // column gets its time in the session's zone.
+        let local = in_utc && logical_types;
+        if reads && !local {
+            return Ok(values.iter().map(|v| v.as_ref().map(own)).collect());
+        }
+        if local && matches!(to, SfType::TimestampNtz { .. }) {
+            let walls = self.walls(at, zone)?;
+            let written = |wall: (i128, i128)| civil::timestamp_text(wall.0);
+            return Ok(walls.into_iter().map(|w| w.map(written)).collect());
+        }
+        if !text {
+            return Ok(values.clone());
+        }
+        self.written(at, &typed, local.then_some(zone), (in_utc, values, formats))
+    }
+
+    /// The values of the dates, times or timestamps at `at` as text for a
+    /// `VARCHAR` column. `zone`: the values are of `TIMESTAMP_LTZ` in it.
+    fn written(
+        &self,
+        at: usize,
+        typed: &ArrayRef,
+        zone: Option<&str>,
+        (in_utc, values, formats): (bool, &[Option<String>], &SessionFormats),
+    ) -> SfResult<Vec<Option<String>>> {
+        let name = &self.names[at];
+        // Which of the two types one in UTC has here isn't recorded.
+        let ntz = DataType::Timestamp(TimeUnit::Nanosecond, None);
+        if in_utc && (formats.output(&ntz).or(formats.output(typed.data_type()))).is_some() {
+            return Err(SfError::not_supported(format!(
+                "COPY of the Parquet column '{name}', a timestamp in UTC, as text with \
+                 TIMESTAMP_NTZ_OUTPUT_FORMAT or TIMESTAMP_LTZ_OUTPUT_FORMAT"
+            )));
+        }
+        let Some(format) = formats.output(typed.data_type()) else {
+            // The default formats of the three types.
+            return Ok(match typed.data_type() {
+                DataType::Timestamp(_, _) if zone.is_some() => self
+                    .walls(at, zone.unwrap_or_default())?
+                    .into_iter()
+                    .map(|w| w.map(|(wall, offset)| with_offset(wall, offset)))
+                    .collect(),
+                DataType::Timestamp(_, _) => values
+                    .iter()
+                    .map(|v| v.as_deref().map(milliseconds))
+                    .collect(),
+                DataType::Time64(_) => values
+                    .iter()
+                    .map(|v| v.as_deref().map(|t| t.chars().take(8).collect()))
+                    .collect(),
+                _ => values.to_vec(),
+            });
+        };
+        let utc = ltz::zone("UTC").map_err(|e| crate::engine_error(&e))?;
+        let mut texts = Vec::with_capacity(values.len());
+        for array in &self.moments[at] {
+            let (typed, _) = one_type("", name, array)?;
+            let field = Field::new(name, typed.data_type().clone(), true);
+            let written = format_funcs::write_column(&typed, &field, utc, format)
+                .map_err(|e| crate::engine_error(&e))?;
+            texts.extend(
+                written
+                    .as_string::<i32>()
+                    .iter()
+                    .map(|t| t.map(str::to_string)),
+            );
+        }
+        Ok(texts)
+    }
+
+    /// The instants of the timestamps at `at` as the wall clock in `zone`, each
+    /// with its offset.
+    fn walls(&self, at: usize, zone: &str) -> SfResult<Vec<Option<(i128, i128)>>> {
+        let mut walls = Vec::with_capacity(self.values[at].len());
+        for array in &self.moments[at] {
+            let (typed, _) = one_type("", &self.names[at], array)?;
+            for nanos in typed.as_primitive::<TimestampNanosecondType>() {
+                let wall = nanos.map(|nanos| {
+                    let nanos = i128::from(nanos);
+                    ltz::offset_at(nanos, zone).map(|offset| (nanos + offset, offset))
+                });
+                walls.push(wall.transpose()?);
+            }
+        }
+        Ok(walls)
+    }
+
+    /// Whole numbers as timestamps of type `to`: seconds since 1970, which a
+    /// `TIMESTAMP_NTZ` shows in the session's zone (recorded 2026-12-26).
+    fn seconds(
+        &self,
+        at: usize,
+        values: &[Option<String>],
+        to: SfType,
+        zone: &str,
+    ) -> SfResult<Vec<Option<String>>> {
+        let written = |value: &String| {
+            let seconds: Option<i128> = value.parse().ok().filter(|s: &i128| s.abs() < SECONDS);
+            let Some(seconds) = seconds else {
+                return Err(SfError::not_supported(format!(
+                    "COPY of the number {value} of the Parquet column '{}' into a timestamp \
+                     column, as seconds since 1970",
+                    self.names[at]
+                )));
+            };
+            let nanos = seconds * 1_000_000_000;
+            if matches!(to, SfType::TimestampNtz { .. }) {
+                let offset = ltz::offset_at(nanos, zone)?;
+                return Ok(civil::timestamp_text(nanos + offset));
+            }
+            Ok(format!("{} +00:00", civil::timestamp_text(nanos)))
+        };
+        let values = values.iter();
+        values
+            .map(|v| v.as_ref().map(written).transpose())
+            .collect()
+    }
+}
+
+/// The texts of values of the type `from` that a column of the type `target`
+/// has to refuse.
+fn refused(from: &DataType, values: &[Option<String>], target: &str) -> Vec<Option<String>> {
+    let shown = |text: &String| {
+        let text = match from {
+            DataType::Timestamp(_, _) => milliseconds(text),
+            _ => text.clone(),
+        };
+        let quote = if from.is_temporal() { "\"" } else { "" };
+        format!("{REFUSED}{quote}{text}{quote}{REFUSED}{target}{REFUSED}")
+    };
+    values.iter().map(|v| v.as_ref().map(shown)).collect()
+}
+
+/// A decimal's text without the zeros at its end.
+fn without_zeros(text: &str) -> String {
+    if text.contains('.') {
+        text.trim_end_matches('0').trim_end_matches('.').to_string()
+    } else {
+        text.to_string()
+    }
+}
+
+/// A timestamp's text with three digits of a second, as Snowflake writes it by
+/// default.
+fn milliseconds(text: &str) -> String {
+    match text.split_once('.') {
+        Some((seconds, fraction)) => format!("{seconds}.{fraction:.3}"),
+        None => format!("{text}.000"),
+    }
+}
+
+/// A `TIMESTAMP_LTZ` in its default format.
+fn with_offset(wall: i128, offset: i128) -> String {
+    let minutes = offset.abs() / 60_000_000_000;
+    let offset = match offset.signum() {
+        0 => "Z".to_string(),
+        sign => format!(
+            "{}{:02}{:02}",
+            if sign < 0 { '-' } else { '+' },
+            minutes / 60,
+            minutes % 60
+        ),
+    };
+    format!("{} {offset}", milliseconds(&civil::timestamp_text(wall)))
+}

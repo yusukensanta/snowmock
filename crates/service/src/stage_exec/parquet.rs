@@ -48,6 +48,12 @@ impl ParquetOptions {
         })
     }
 
+    /// How columns are read that go to their targets as text:
+    /// `BINARY_AS_TEXT` and `USE_LOGICAL_TYPE`.
+    fn of_texts(self) -> (bool, bool) {
+        (self.binary_as_text, self.logical_types == Some(true))
+    }
+
     /// How single columns are read as values. The vectorized scanner has
     /// other defaults (recorded 2026-12-25).
     fn of_columns(self) -> ParquetFormat {
@@ -84,7 +90,7 @@ pub(super) fn copy_rows(
         return parquet_rows(
             origin.0,
             bytes,
-            options.binary_as_text,
+            options.of_texts(),
             (plan, columns, formats),
             into,
             &text,
@@ -95,7 +101,7 @@ pub(super) fn copy_rows(
         parquet_rows(
             origin.0,
             bytes,
-            options.binary_as_text,
+            options.of_texts(),
             (plan, columns, formats),
             into,
             &text,
