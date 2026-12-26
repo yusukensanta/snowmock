@@ -40,6 +40,7 @@ use snowmock_core::{SfError, SfType};
 use snowmock_sql::{LIST_CELL, OWN_CELL};
 
 use crate::arith::Fixed;
+use crate::session_formats::SessionFormats;
 use crate::widths::{self, Rule, Width};
 use crate::{
     ColumnSpec, assign, cast, iff, literal, ltz, sized, timestamp_scale, timestamp_tz, variant,
@@ -142,6 +143,8 @@ struct Seen {
     /// Whether this is all that can be known of the cell: [`Cell`] sees only the
     /// type of one that isn't a constant.
     whole: bool,
+    /// Whether it is a `NULL` with a type.
+    null: bool,
     kind: Kind,
     width: Width,
 }
@@ -162,9 +165,10 @@ impl Seen {
         };
         let mut seen = Self::new(field.data_type(), constant, number, width);
         seen.whole = true;
+        seen.null = is_null(own);
         match &mut seen.kind {
             Kind::Typed(Type::Number(_), digits) if digits.is_none() => *digits = digits_of(own),
-            Kind::Text(text) if is_null(own) => *text = Text::Null,
+            Kind::Text(text) if seen.null => *text = Text::Null,
             _ => {}
         }
         Ok(seen)
@@ -221,7 +225,12 @@ impl Seen {
             _ => Kind::Other,
         };
         let whole = constant.is_some();
-        Self { whole, kind, width }
+        Self {
+            whole,
+            null: false,
+            kind,
+            width,
+        }
     }
 
     /// As Snowflake's errors name it.
@@ -246,7 +255,8 @@ impl Seen {
 /// places.
 fn digits(constant: &ScalarValue) -> Option<String> {
     let ScalarValue::Decimal128(Some(unscaled), _, scale) = constant else {
-        return (!constant.is_null()).then(|| constant.to_string());
+        let whole = constant.data_type().is_integer() && !constant.is_null();
+        return whole.then(|| constant.to_string());
     };
     let places = usize::try_from(*scale).ok()?;
     let digits = unscaled.unsigned_abs().to_string();
@@ -334,8 +344,11 @@ fn fits(cells: &[Seen], to: Type) -> Result<()> {
         return Ok(());
     };
     for cell in cells {
-        if let Kind::Typed(Type::Number((p, s)), Some(digits)) = &cell.kind
-            && p.saturating_sub(*s) > precision.saturating_sub(scale)
+        // Not by its type: `1::INT` is a `NUMBER(38,0)`, and fits beside `2.5`.
+        if let Kind::Typed(Type::Number(_), Some(digits)) = &cell.kind
+            && let whole = digits.trim_start_matches('-').split('.').next()
+            && whole.map_or(0, |w| w.trim_start_matches('0').len())
+                > usize::from(precision.saturating_sub(scale))
         {
             let message = format!("Numeric value '{digits}' is out of range");
             return Err(failed("100039", "22003", message));
@@ -443,13 +456,14 @@ fn common(cells: &[Seen]) -> Result<Option<(Type, bool)>> {
                     )));
                 }
                 // It is looked at again once the list is planned.
-                None if !cell.whole => T::Boolean,
+                None if !cell.whole || cell.null => T::Boolean,
                 None => {
                     return Err(unsupported(
                         "a number that isn't a constant after a BOOLEAN",
                     ));
                 }
             },
+            (T::Boolean, T::Float) if !cell.whole || cell.null => T::Boolean,
             (T::Boolean, T::Float) => {
                 return Err(unsupported("a FLOAT after a BOOLEAN"));
             }
@@ -578,8 +592,8 @@ struct Converted {
 }
 
 impl Converted {
-    /// Whether an error with this code about `value` can come from here.
-    fn fails(&self, code: &str, value: &str) -> bool {
+    /// Whether an error with this code can come from here.
+    fn fails(&self, code: &str) -> bool {
         let codes: &[&str] = match self.to {
             None => return true,
             Some(Type::Number(_) | Type::Float) => &["100038", "100039"],
@@ -588,7 +602,7 @@ impl Converted {
             Some(Type::Time(_)) => &["100108"],
             Some(Type::Ntz(_) | Type::Ltz(_) | Type::Tz(_)) => &["100035"],
         };
-        codes.contains(&code) && (self.computed || self.constants.iter().any(|c| c == value))
+        codes.contains(&code)
     }
 }
 
@@ -611,8 +625,11 @@ pub(crate) fn named(ctx: &SessionContext, table: &str, error: SfError) -> SfErro
     let column = with_state(ctx, |state| {
         // The last one can be the one that failed at once.
         let last = state.converted.last().filter(|c| c.to.is_none());
-        let found = || state.converted.iter().find(|c| c.fails(&error.code, value));
-        last.or_else(found).map(|c| c.column.clone())
+        let can = || state.converted.iter().filter(|c| c.fails(&error.code));
+        let holds = |c: &&Converted| c.constants.iter().any(|constant| constant == value);
+        let found = last.or_else(|| can().find(holds));
+        let found = found.or_else(|| can().find(|c| c.computed));
+        found.map(|c| c.column.clone())
     });
     match column {
         Ok(Some(column)) => assign::failed(table, &column, error),
@@ -664,7 +681,10 @@ pub(crate) fn learn(ctx: &SessionContext) -> Result<bool> {
 /// The column of a queried list with these cells.
 fn column(cells: &[Seen]) -> Result<Column> {
     let common = common(cells)?;
-    if let Some((to, _)) = common {
+    // A cell that isn't known yet can make the type narrower than it is.
+    if let Some((to, _)) = common
+        && cells.iter().all(|cell| cell.whole)
+    {
         fits(cells, to)?;
     }
     let to = match common {
@@ -766,6 +786,7 @@ pub(crate) fn typed(
     ctx: &SessionContext,
     plan: LogicalPlan,
     inserted: &[ColumnSpec],
+    formats: &SessionFormats,
 ) -> Result<(LogicalPlan, Columns)> {
     let mut columns = Columns::new();
     let mut converted = Vec::new();
@@ -776,7 +797,7 @@ pub(crate) fn typed(
             wrapped(&mut values, &convert, &mut columns)?;
             if own_list {
                 converted.clear();
-                as_text(&mut values, inserted, &convert, &mut converted)?;
+                as_text(&mut values, inserted, &convert, formats, &mut converted)?;
             }
             Ok(Transformed::yes(LogicalPlan::Values(values)))
         }
@@ -871,6 +892,7 @@ fn as_text(
     list: &mut Values,
     columns: &[ColumnSpec],
     convert: &Convert,
+    formats: &SessionFormats,
     converted: &mut Vec<Converted>,
 ) -> Result<()> {
     /// The value of a cell that is cast to text, or that a VARIANT takes.
@@ -957,7 +979,9 @@ fn as_text(
             // The engine's timestamps end in 2262, and a DATE column doesn't
             // need them, nor does the text of one without a zone.
             let day = matches!(seen.kind, Kind::Typed(Type::Date, _));
-            let far = far_date(&own);
+            // A format of the session could read or write another date.
+            let formatted = formats.reads() || formats.writes();
+            let far = far_date(&own).filter(|_| !formatted);
             if column.ty == SfType::Date && (day || far.is_some()) {
                 **cell = Expr::Cast(Cast::new(Box::new(own), DataType::Date32));
                 continue;

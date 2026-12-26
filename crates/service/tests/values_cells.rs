@@ -169,6 +169,7 @@ fn an_error_names_the_column_it_is_about() {
         // Both columns have the string; it is only wrong in one.
         ("(b, n) values (true, 1), ('yes', 'yes')", Some("N")),
         ("(b, s) values (true, 1), ('yes', upper('x'))", Some("S")),
+        ("(s, n) values (1, 1), (upper('2'), 'x')", Some("N")),
     ] {
         let sql = format!("insert into e.public.t {values}");
         let error = svc.execute(&token, &sql).err().unwrap().error;
@@ -185,4 +186,20 @@ fn an_error_names_the_column_it_is_about() {
             error.message
         );
     }
+}
+
+#[test]
+fn a_date_past_2262_under_a_format_of_the_session() {
+    // Never the date in another format than the other rows.
+    let (svc, token) = session();
+    for sql in [
+        "create database f",
+        "create table f.public.t (s string)",
+        "alter session set timestamp_ntz_output_format = 'DD.MM.YYYY'",
+    ] {
+        svc.execute(&token, sql).ok().unwrap();
+    }
+    let sql = "insert into f.public.t values \
+               ('2024-01-01 10:00:00'::timestamp_ntz), ('9999-12-31')";
+    assert_eq!(run(&svc, &token, sql), "SNOWMOCK-0001");
 }
