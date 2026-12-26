@@ -99,7 +99,7 @@ References: [POSITION](https://docs.snowflake.com/en/sql-reference/functions/pos
 - A `VARIANT` in a `BIT…` function counts as a string from a column for the precision, so `BITAND(PARSE_JSON('5'), 1)` is `NUMBER(13,0)` here and `NUMBER(2,0)` for a JSON `null` on Snowflake.
 - A CTE with `UUID_STRING()` that is read twice has other values in each reading; on Snowflake both have the same (recorded).
 - Without a seed, a CTE with `RANDOM()` that is read twice has other numbers in each reading. On Snowflake both have the same.
-- `INITCAP` of a number, boolean, date or timestamp, and `REPLACE` of a number, fail with `SNOWMOCK-0001`; Snowflake reads them as text.
+- `INITCAP` and `REPLACE` of a `TIMESTAMP_LTZ`, a `TIMESTAMP_TZ` or a binary value fail with `SNOWMOCK-0001`; not recorded on Snowflake.
 - `ACOSH` and `CBRT` can differ in the last digit.
 - The reason in `100048` is the `regex` crate's for errors that aren't recorded.
 - Not recorded, so snowmock's choice: which error comes first if a call has several, and that a single backslash in an open bracket (`[a\`) is the trailing one.
