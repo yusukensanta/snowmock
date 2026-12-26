@@ -210,6 +210,15 @@ fn urls() {
     replay("urls", include_str!("recorded_calls/urls.txt"));
 }
 
+/// `GREATEST_IGNORE_NULLS` and `LEAST_IGNORE_NULLS`.
+#[test]
+fn ignoring_nulls() {
+    replay(
+        "ignore_nulls",
+        include_str!("recorded_calls/ignore_nulls.txt"),
+    );
+}
+
 /// `DIV0`, `DIV0NULL`, `ZEROIFNULL`, `NULLIFZERO`, `SQUARE` and `MOD`.
 #[test]
 fn zero() {

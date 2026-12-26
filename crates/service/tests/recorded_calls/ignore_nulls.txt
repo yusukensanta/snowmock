@@ -1,0 +1,33 @@
+LEAST_IGNORE_NULLS(1, NULL, 3) => ["1","1","1"] NUMBER(1,0)[SB1]
+LEAST_IGNORE_NULLS(NULL, NULL) => ["-","-","-"] NULL[LOB]
+snowmock: ["-","-","-"] VARCHAR(0)
+LEAST_IGNORE_NULLS(NULL) => ["-","-","-"] NULL[LOB]
+snowmock: ["-","-","-"] VARCHAR(0)
+LEAST_IGNORE_NULLS(n, f) => ["1.5","-","0"] FLOAT[DOUBLE]
+LEAST_IGNORE_NULLS(n, 100) => ["100","100","100"] NUMBER(38,0)[SB2]
+GREATEST_IGNORE_NULLS(n, 100, NULL) => ["256","100","224"] NUMBER(38,0)[SB2]
+GREATEST_IGNORE_NULLS(1.5, 2, NULL) => ["2.0","2.0","2.0"] NUMBER(2,1)[SB1]
+GREATEST_IGNORE_NULLS('a', NULL, 'b') => ["b","b","b"] VARCHAR(134217728)[LOB]
+GREATEST_IGNORE_NULLS('10', 9) => ["10","10","10"] NUMBER(2,0)[SB1]
+snowmock: ["10","10","10"] NUMBER(38,0)
+GREATEST_IGNORE_NULLS('x', 9, NULL) => ERR 100038 22018 Numeric value 'x' is not recognized
+GREATEST_IGNORE_NULLS(d, NULL, '2000-01-01') => ["2024-05-17","2000-01-01","2000-01-01"] DATE[SB4]
+snowmock: ERR SNOWMOCK-0001
+GREATEST_IGNORE_NULLS(d, t) => ["2024-05-17 10:11:12.000","-","1970-01-01 00:00:00.000"] TIMESTAMP_NTZ(9)[SB16]
+GREATEST_IGNORE_NULLS(o, false) => ["true","false","false"] BOOLEAN[SB1]
+GREATEST_IGNORE_NULLS(o, 1) => ["true","true","true"] BOOLEAN[SB1]
+snowmock: ERR SNOWMOCK-0001
+GREATEST_IGNORE_NULLS(b, x'02') => ["02","02","02"] BINARY(8)[LOB]
+GREATEST_IGNORE_NULLS(v, 1) => ["{\"a\":1}","1","ab"] VARIANT[LOB]
+GREATEST_IGNORE_NULLS(v, v) => ["{\"a\":1}","-","ab"] VARIANT[LOB]
+GREATEST_IGNORE_NULLS(m, 'a') => ["a","a","a"] VARCHAR(16777216)[LOB]
+GREATEST_IGNORE_NULLS(m, m) => ["-","-","-"] VARCHAR(16777216)[LOB]
+GREATEST_IGNORE_NULLS(u, 'a') => ["ab","a","a"] VARCHAR(5)[LOB]
+LEAST_IGNORE_NULLS(1) => ["1","1","1"] NUMBER(1,0)[SB1]
+snowmock: ["1","1","1"] NUMBER(38,0)
+LEAST_IGNORE_NULLS(1e0, 2.50) => ["1.0","1.0","1.0"] NUMBER(2,1)[SB1]
+LEAST_IGNORE_NULLS(NULL, '2024-01-01'::DATE, t) => ["2024-01-01 00:00:00.000","2024-01-01 00:00:00.000","1970-01-01 00:00:00.000"] TIMESTAMP_NTZ(9)[SB16]
+LEAST_IGNORE_NULLS(d, 1) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter '1' of type [NUMBER(1,0)] into expected type [DATE]
+snowmock: ERR SNOWMOCK-0001
+GREATEST_IGNORE_NULLS() => ERR 938 22023 SQL compilation error: error line 1 at position 137\nnot enough arguments for function [GREATEST_IGNORE_NULLS()], expected 1, got 0
+snowmock: ERR 2139 02000 SQL compilation error:\nUnknown function GREATEST_IGNORE_NULLS.

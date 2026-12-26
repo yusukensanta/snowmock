@@ -827,7 +827,7 @@
 - { id: 'fn.getdate', kind: function, name: 'GETDATE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/getdate', level: L2, crate: snowmock-exec, internals_note: docs/internals/parameters.md }
 - { id: 'fn.getvariable', kind: function, name: 'GETVARIABLE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/getvariable', level: L2, crate: snowmock-service, internals_note: docs/internals/sessions.md }
 - { id: 'fn.greatest', kind: function, name: 'GREATEST', docs: 'https://docs.snowflake.com/en/sql-reference/functions/greatest', level: L2, crate: snowmock-exec, internals_note: docs/internals/casts.md }
-- { id: 'fn.greatest_ignore_nulls', kind: function, name: 'GREATEST_IGNORE_NULLS', docs: 'https://docs.snowflake.com/en/sql-reference/functions/greatest_ignore_nulls', level: L0, crate: null }
+- { id: 'fn.greatest_ignore_nulls', kind: function, name: 'GREATEST_IGNORE_NULLS', docs: 'https://docs.snowflake.com/en/sql-reference/functions/greatest_ignore_nulls', level: L2, crate: snowmock-exec, internals_note: docs/internals/functions.md }
 - { id: 'fn.grouping', kind: function, name: 'GROUPING', docs: 'https://docs.snowflake.com/en/sql-reference/functions/grouping', level: L0, measured: same, crate: null }
 - { id: 'fn.grouping_id', kind: function, name: 'GROUPING_ID', docs: 'https://docs.snowflake.com/en/sql-reference/functions/grouping_id', level: L0, crate: null }
 - { id: 'fn.h3_cell_to_boundary', kind: function, name: 'H3_CELL_TO_BOUNDARY', docs: 'https://docs.snowflake.com/en/sql-reference/functions/h3_cell_to_boundary', level: L0, crate: null }
@@ -932,7 +932,7 @@
 - { id: 'fn.last_value', kind: function, name: 'LAST_VALUE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/last_value', level: L2, crate: snowmock-exec, internals_note: docs/internals/functions.md }
 - { id: 'fn.lead', kind: function, name: 'LEAD', docs: 'https://docs.snowflake.com/en/sql-reference/functions/lead', level: L0, measured: same, crate: null }
 - { id: 'fn.least', kind: function, name: 'LEAST', docs: 'https://docs.snowflake.com/en/sql-reference/functions/least', level: L2, crate: snowmock-exec, internals_note: docs/internals/casts.md }
-- { id: 'fn.least_ignore_nulls', kind: function, name: 'LEAST_IGNORE_NULLS', docs: 'https://docs.snowflake.com/en/sql-reference/functions/least_ignore_nulls', level: L0, crate: null }
+- { id: 'fn.least_ignore_nulls', kind: function, name: 'LEAST_IGNORE_NULLS', docs: 'https://docs.snowflake.com/en/sql-reference/functions/least_ignore_nulls', level: L2, crate: snowmock-exec, internals_note: docs/internals/functions.md }
 - { id: 'fn.left', kind: function, name: 'LEFT', docs: 'https://docs.snowflake.com/en/sql-reference/functions/left', level: L2, crate: snowmock-exec, internals_note: docs/internals/casts.md }
 - { id: 'fn.length', kind: function, name: 'LENGTH, LEN', docs: 'https://docs.snowflake.com/en/sql-reference/functions/length', level: L0, measured: partial, crate: null }
 - { id: 'fn.like', kind: function, name: '[ NOT ] LIKE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/like', level: L0, measured: partial, crate: null }
