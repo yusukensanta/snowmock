@@ -62,6 +62,7 @@ impl RelationPlanner for Planner {
             && let Some(time) = time
         {
             let time = context.sql_to_expr(time, &DFSchema::empty())?;
+            let time = ExprSimplifier::new(SimplifyContext::default()).simplify(time)?;
             if !matches!(&time, Expr::Literal(value, _) if value.is_null()) {
                 let what = "GENERATOR with a TIMELIMIT and no ROWCOUNT";
                 return Err(DataFusionError::External(Box::new(SfError::not_supported(
