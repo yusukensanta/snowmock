@@ -13,6 +13,8 @@ extend-exclude = [
 ]
 
 [default.extend-words]
+# Snowflake's own spelling in an APPROX_PERCENTILE error message.
+numberic = "numberic"
 # Snowflake function names that look like misspellings.
 mape = "mape" # MAPE: mean absolute percentage error
 # REGEXP_REPLACE('ab', '(a)(b)', '\\2\\1')
