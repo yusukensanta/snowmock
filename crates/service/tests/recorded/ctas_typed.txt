@@ -1,0 +1,203 @@
+> create or replace table ts(id int, v varchar(10), n number(10,2), f float, d date, j variant, b boolean)
+ok
+
+> insert into ts select 1, 'ab', 1.25, 2.5, '2026-01-02'::date, 7, true
+[{"#rows inserted":1}]
+
+> insert into ts(id, v) values (2, null)
+[{"#rows inserted":1}]
+
+> create or replace transient table tc1 (id integer not null, name varchar, primary key (id)) as (select id, name from (select id, v as name from ts) as model_subq)
+ok
+
+> describe table tc1
+ID NUMBER(38,0) not null primary key
+NAME VARCHAR(16777216) null
+
+> select * from tc1 order by id
+[{"ID":1,"NAME":"ab"},{"ID":2,"NAME":null}]
+
+> create or replace table tc2 (a number(5,1) default 3 comment 'ca', b varchar(50) unique, c float) comment = 'x' as select n, v, f from ts
+ok
+
+> describe table tc2
+A NUMBER(5,1) null default 3 comment ca
+B VARCHAR(50) null unique
+C FLOAT null
+
+> insert into tc2(b) values ('zz')
+[{"#rows inserted":1}]
+
+> select a, b from tc2 order by b
+[{"A":1.3,"B":"ab"},{"A":3,"B":"zz"},{"A":null,"B":null}]
+
+> create or replace table tc3 (a int autoincrement start 10 increment 5, b varchar) as select id, v from ts
+ok
+
+> describe table tc3
+A NUMBER(38,0) null default IDENTITY START 10 INCREMENT 5 NOORDER
+B VARCHAR(16777216) null
+
+> insert into tc3(b) values ('new')
+[{"#rows inserted":1}]
+
+> select * from tc3 order by a
+[{"A":1,"B":"ab"},{"A":2,"B":null},{"A":10,"B":"new"}]
+
+> create or replace table tc4 (a int) as select v from ts
+ERR 100038 22018 DML operation to table ~TC4 failed on column A with error: Numeric value 'ab' is not recognized
+
+> create or replace table tc4 (a int) as select '12' as v
+ok
+
+> create or replace table tc4 (a date) as select v from ts
+ERR 100040 22007 DML operation to table ~TC4 failed on column A with error: Date 'ab' is not recognized
+
+> create or replace table tc4 (a varchar) as select id from ts
+ok
+
+> describe table tc4
+A VARCHAR(16777216) null
+
+> create or replace table tc4 (a varchar) as select d from ts
+ok
+
+> create or replace table tc4 (a varchar) as select j from ts
+ok
+
+> create or replace table tc4 (a variant) as select v from ts
+ERR 1010 42846 SQL compilation error:
+incompatible types: [VARCHAR(10)] and [VARIANT]
+
+> create or replace table tc4 (a variant) as select id from ts
+ok
+
+> create or replace table tc4 (a boolean) as select id from ts
+ok
+
+> create or replace table tc4 (a int) as select b from ts
+ERR 1010 42846 SQL compilation error:
+incompatible types: [BOOLEAN] and [NUMBER(38,0)]
+
+> create or replace table tc4 (a int) as select f from ts
+ok
+
+> select * from tc4 order by a
+[{"A":3},{"A":null}]
+
+> create or replace table tc4 (a int) as select j from ts
+ok
+
+> create or replace table tc4 (a timestamp_ntz) as select d from ts
+ok
+
+> create or replace table tc4 (a date) as select '2026-01-02 03:04:05'::timestamp_ntz as x
+ok
+
+> create or replace table tc4 (a int) as select d from ts
+ERR 1010 42846 SQL compilation error:
+incompatible types: [DATE] and [NUMBER(38,0)]
+
+> create or replace table tc4 (a varchar(1)) as select v from ts
+ERR 100078 22000 DML operation to table ~TC4 failed on column A with error: String 'ab' is too long and would be truncated
+
+> create or replace table tc4 (a number(2,0)) as select 12345 as x
+ERR 100046 22003 DML operation to table ~TC4 failed on column A with error: Number out of representable range: type FIXED[SB2](2,0){nullable}, value 12345
+
+> create or replace table tc4 (a varchar not null) as select v from ts
+ERR 100072 22000 DML operation to table ~TC4 failed on column A with error: NULL result in a non-nullable column
+
+> create or replace table tc4 (a int, b int) as select id from ts
+ERR 2026 42601 SQL compilation error:
+Invalid column definition list
+
+> create or replace table tc4 (a int) as select id, v from ts
+ERR 2026 42601 SQL compilation error:
+Invalid column definition list
+
+> create or replace table tc4 (a int, a int) as select id, id as x from ts
+ERR 2025 42S21 SQL compilation error:
+duplicate column name 'A'
+
+> create or replace table tc4 (a int, primary key (nope)) as select id from ts
+ERR 904 42000 SQL compilation error: error line 1 at position 49
+invalid identifier 'NOPE'
+
+> create or replace table tc4 (a int references nosuch(id)) as select id from ts
+ERR 2003 42S02 SQL compilation error:
+Table '~NOSUCH' does not exist or not authorized.
+
+> create or replace table tc4 (a int) as select id + 1 from ts
+ok
+
+> create or replace table tc4 (a int) as select null as x
+ok
+
+> create table if not exists tc4 (a int) as select nosuch from ts
+ok
+
+> create table tc4 (a int) as select nosuch from ts
+ERR 2002 42710 SQL compilation error:
+Object 'TC4' already exists.
+
+> create or replace table tc5 (a int references tc1(id), b int, constraint k unique (a, b)) as select id, id as b from ts
+ok
+
+> create or replace table tc4 (a binary) as select 'abcd' as x
+ok
+
+> create or replace table tc4 (a time) as select d from ts
+ERR 1010 42846 SQL compilation error:
+incompatible types: [DATE] and [TIME(9)]
+
+> create or replace table tc4 (a timestamp_ntz) as select '12:00:00'::time as x
+ERR 1010 42846 SQL compilation error:
+incompatible types: [TIME(9)] and [TIMESTAMP_NTZ(9)]
+
+> create or replace table tc4 (a float) as select n from ts
+ok
+
+> create or replace table tc4 (a boolean) as select v from ts
+ERR 100037 22018 DML operation to table ~TC4 failed on column A with error: Boolean value 'ab' is not recognized
+
+> create or replace table tc4 (a variant) as select null as x
+ok
+
+> create or replace table tc4 (a variant) as select d from ts
+ERR 1010 42846 SQL compilation error:
+incompatible types: [DATE] and [VARIANT]
+
+> create or replace table tc4 (a array) as select j from ts
+ok
+
+> create or replace table tc4 (a varchar) as select b from ts
+ok
+
+> create or replace table tc4 (a varchar) as select f from ts
+ok
+
+> create or replace table tc4 (a varchar) as select x'ab' as x
+ERR 1010 42846 SQL compilation error:
+incompatible types: [BINARY(1)] and [VARCHAR(16777216)]
+
+> create or replace table tc4 (a int not null) as select null as x
+ERR 100072 22000 NULL result in a non-nullable column
+snowmock: ERR 100072 22000 DML operation to table ~TC4 failed on column A with error: NULL result in a non-nullable column
+
+> create or replace table tc4 (a int not null) as select id from ts where false
+ok
+
+> create or replace table tc4 (a int default nosq.nextval) as select id from ts
+ERR 904 42000 SQL compilation error: error line 1 at position 43
+invalid identifier 'NOSQ.NEXTVAL'
+
+> create or replace table tc4 (a int references tc1(id)) as select v from ts
+ERR 100038 22018 DML operation to table ~TC4 failed on column A with error: Numeric value 'ab' is not recognized
+
+> create or replace table tc4 (a int references nosuch(id)) as select v from ts
+ERR 2003 42S02 SQL compilation error:
+Table '~NOSUCH' does not exist or not authorized.
+
+> create or replace table tc4 (a int references nosuch(id)) as select nosuch from ts
+ERR 2003 42S02 SQL compilation error:
+Table '~NOSUCH' does not exist or not authorized.

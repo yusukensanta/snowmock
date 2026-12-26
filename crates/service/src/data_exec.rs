@@ -13,7 +13,7 @@
 
 use snowmock_catalog::show;
 use snowmock_catalog::{
-    CatalogObject, ColumnDef, ColumnStats, CreateMode, Created, PartitionMeta, Table, TableKind,
+    CatalogObject, ColumnDef, ColumnStats, CreateMode, Created, PartitionMeta, Table,
     already_exists, model::does_not_exist, sequence,
 };
 use snowmock_core::stack::{self, on_own_stack, on_stack};
@@ -21,7 +21,7 @@ use snowmock_core::types::{MAX_BINARY_LENGTH, MAX_VARCHAR_LENGTH};
 use snowmock_core::{Ident, SfError, SfResult, SfType, Value};
 use snowmock_exec::{
     ColumnSpec, Inserted, Planning, Refused, ResultColumn, ScanStats, StatementTime, TableInput,
-    Target, stack_for,
+    Target, incompatible, stack_for, takes,
 };
 use snowmock_sql::{
     BindLiteral, Compiled, ObjName, SqlQuery, VariableRef, is_large, view_comments,
@@ -629,16 +629,21 @@ impl CatalogExec<'_> {
     /// `002002` when the table exists, `002026` when `names` are not as many
     /// as the query's columns, `002025` for a column name that repeats,
     /// `003001` in `INFORMATION_SCHEMA`; whatever the query fails with.
-    pub(crate) fn create_table_as(
-        &self,
-        name: &ObjName,
-        mode: CreateMode,
-        kind: TableKind,
-        names: &[String],
-        comment: Option<String>,
-        query: SqlQuery,
-    ) -> SfResult<Output> {
-        let (database, schema, name) = self.resolve_table(name, "CREATE TABLE")?;
+    pub(crate) fn create_table_as(&self, ctas: Compiled) -> SfResult<Output> {
+        let Compiled::CreateTableAs {
+            name,
+            mode,
+            kind,
+            columns: names,
+            definitions,
+            constraints,
+            comment,
+            query,
+        } = ctas
+        else {
+            return Err(SfError::internal("not a CREATE TABLE ... AS SELECT"));
+        };
+        let (database, schema, name) = self.resolve_table(&name, "CREATE TABLE")?;
         if self.is_information_schema(&database, &schema)? {
             return Err(no_privileges("schema", &schema));
         }
@@ -653,6 +658,25 @@ impl CatalogExec<'_> {
                 CreateMode::Replace => {}
             }
         }
+        let mut table = Table {
+            database,
+            schema,
+            name,
+            kind,
+            created_on: self.now,
+            owner: self.context.role.clone(),
+            comment,
+            columns: definitions,
+            constraints: Vec::new(),
+            changed: Some(self.changed()),
+        };
+        // A wrong default or key is found before the query is even read
+        // (recorded 2026-12-26). What they refer to can change meanwhile, so
+        // they are resolved again below.
+        if !table.columns.is_empty() {
+            let _alone = sequence::hold();
+            self.define(&mut table.clone(), constraints.clone())?;
+        }
         let (sql, tables) = self.prepared(&query)?;
         drop(query);
         let planning = self.planning(stack_for(&sql, &tables));
@@ -666,26 +690,17 @@ impl CatalogExec<'_> {
                 "SQL compilation error:\nInvalid column definition list",
             ));
         }
-        let mut columns: Vec<ColumnDef> = Vec::with_capacity(described.len());
-        for (i, column) in described.into_iter().enumerate() {
-            let name = names.get(i).cloned().unwrap_or(column.name);
-            if columns.iter().any(|c| c.name == name) {
-                return Err(snowmock_sql::duplicate_column(&name));
+        if table.columns.is_empty() {
+            table.columns = named_columns(described, &names)?;
+        } else {
+            for (column, source) in table.columns.iter().zip(&described) {
+                // Only NULLs have the length 0, and every column takes them.
+                let only_null = source.ty == SfType::Varchar { length: 0 };
+                if !only_null && !takes(column.ty, source.ty) {
+                    return Err(incompatible(column.ty, source.ty));
+                }
             }
-            columns.push(ColumnDef::new(name, stored_type(column.ty)));
         }
-        let mut table = Table {
-            database,
-            schema,
-            name,
-            kind,
-            created_on: self.now,
-            owner: self.context.role.clone(),
-            comment,
-            columns,
-            constraints: Vec::new(),
-            changed: Some(self.changed()),
-        };
         // Now, not when the catalog stores it: the partitions carry the ids.
         table.assign_column_ids();
         let full = [&table.database, &table.schema, &table.name].map(Clone::clone);
@@ -700,6 +715,7 @@ impl CatalogExec<'_> {
         // Not while the query runs, which can take values of a sequence. No
         // other DDL may write back what it has read of the replaced table.
         let _alone = sequence::hold();
+        self.define(&mut table, constraints)?;
         // When another session made the table in between, nothing changes.
         let created = self.store.create_filled_table(table, mode, parts)?;
         Ok(Self::created(created, "Table", &full[2]))
@@ -965,6 +981,20 @@ impl CatalogExec<'_> {
         self.store.touch_table((&d, &s, &t), self.now)?;
         Ok(Output::status(crate::catalog_exec::SUCCESS))
     }
+}
+
+/// The columns of a `CREATE TABLE … AS SELECT` whose list has no types: those
+/// of the query, by `names` if there are any.
+fn named_columns(described: Vec<ResultColumn>, names: &[String]) -> SfResult<Vec<ColumnDef>> {
+    let mut columns: Vec<ColumnDef> = Vec::with_capacity(described.len());
+    for (i, column) in described.into_iter().enumerate() {
+        let name = names.get(i).cloned().unwrap_or(column.name);
+        if columns.iter().any(|c| c.name == name) {
+            return Err(snowmock_sql::duplicate_column(&name));
+        }
+        columns.push(ColumnDef::new(name, stored_type(column.ty)));
+    }
+    Ok(columns)
 }
 
 /// The type of a table's column that gets the values of a query's column of

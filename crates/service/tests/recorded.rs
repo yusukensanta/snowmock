@@ -276,6 +276,7 @@ recorded! {
     binary_mixes
     binary_variant
     create_table_as_and_like
+    ctas_typed
     defaults_and_conditions
     delete
     describe_views

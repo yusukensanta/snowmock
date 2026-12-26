@@ -167,7 +167,6 @@ B VARCHAR(10) null
 
 > CREATE OR REPLACE TABLE c8 (a NUMBER(5,1), b INT) AS SELECT id, v FROM c8_src
 ok
-snowmock: ERR SNOWMOCK-0001
 
 > CREATE OR REPLACE TABLE c8 (a) AS SELECT id, v FROM c8_src
 ERR 2026 42601 SQL compilation error:

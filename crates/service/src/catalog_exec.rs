@@ -335,14 +335,7 @@ impl CatalogExec<'_> {
                 constraints,
                 comment,
             } => self.create_table(&name, mode, kind, (columns, constraints), comment),
-            Compiled::CreateTableAs {
-                name,
-                mode,
-                kind,
-                columns,
-                comment,
-                query,
-            } => self.create_table_as(&name, mode, kind, &columns, comment, query),
+            ctas @ Compiled::CreateTableAs { .. } => self.create_table_as(ctas),
             Compiled::CreateTableLike {
                 name,
                 mode,
@@ -381,7 +374,7 @@ impl CatalogExec<'_> {
         name: &ObjName,
         mode: CreateMode,
         kind: TableKind,
-        (mut columns, mut constraints): (Vec<ColumnDef>, Vec<NewConstraint>),
+        (columns, constraints): (Vec<ColumnDef>, Vec<NewConstraint>),
         comment: Option<String>,
     ) -> SfResult<Output> {
         let (database, schema, name) = self.resolve_table(name, "CREATE TABLE")?;
@@ -394,11 +387,6 @@ impl CatalogExec<'_> {
         let _alone = sequence::hold();
         let kept = mode == CreateMode::IfNotExists
             && self.has_table_of(kind, (&database, &schema, &name))?;
-        if !kept {
-            for column in &mut columns {
-                self.bind_default(column)?;
-            }
-        }
         let mut table = Table {
             database,
             schema,
@@ -412,16 +400,30 @@ impl CatalogExec<'_> {
             changed: Some(self.changed()),
         };
         if !kept {
-            // A foreign key can refer to a key of its own table that is
-            // written after it (recorded 2026-12-25).
-            constraints.sort_by_key(|new| matches!(new.kind, NewKey::Foreign { .. }));
-            for new in constraints {
-                self.add_constraint(&mut table, new)?;
-            }
+            self.define(&mut table, constraints)?;
         }
         let name = table.name.clone();
         let created = self.store.create_table(table, mode)?;
         Ok(Self::created(created, "Table", &name))
+    }
+
+    /// Resolves the defaults of a new table's columns and gives it its keys.
+    /// The caller holds [`sequence::hold`].
+    pub(crate) fn define(
+        &self,
+        table: &mut Table,
+        mut constraints: Vec<NewConstraint>,
+    ) -> SfResult<()> {
+        for column in &mut table.columns {
+            self.bind_default(column)?;
+        }
+        // A foreign key can refer to a key of its own table that is
+        // written after it (recorded 2026-12-25).
+        constraints.sort_by_key(|new| matches!(new.kind, NewKey::Foreign { .. }));
+        for new in constraints {
+            self.add_constraint(table, new)?;
+        }
+        Ok(())
     }
 
     /// `CREATE TABLE ... LIKE source`: the source's columns with their

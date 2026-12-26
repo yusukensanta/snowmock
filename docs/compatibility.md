@@ -72,7 +72,7 @@ How far each Snowflake command and function is supported is tracked in `registry
 - Not supported yet (`SNOWMOCK-0001`):
   - in a `MERGE`: a window function or an aggregate in a value, a random value or a sequence in a clause's condition, and with a `WHEN NOT MATCHED` clause a subquery in `ON` that depends on the source ([merge](internals/merge.md));
   - multi-table `INSERT`;
-  - `CLONE`, materialized and recursive views, `CREATE TABLE … AS SELECT` with column types, and `COPY GRANTS`;
+  - `CLONE`, materialized and recursive views, and `COPY GRANTS`;
   - `TIMESTAMP_TZ` columns holding data;
   - most `ALTER TABLE` actions;
   - clauses after a table that the engine doesn't apply: Time Travel (`AT`, `BEFORE`), `CHANGES`, `SAMPLE` and `TABLESAMPLE`; and `CONNECT BY`. Until v0.14.13 they were ignored and the query read the whole current table (#354).
@@ -82,7 +82,7 @@ How far each Snowflake command and function is supported is tracked in `registry
   - `CREATE VIEW` doesn't check the query: a view over a missing table is created and fails when it is read (`002037`), where Snowflake rejects the `CREATE`. A view's columns follow its tables, where Snowflake fixes them at creation and then answers `002057`. `DESCRIBE` of a view plans its query too, so it fails when a table is gone; on Snowflake it still shows the columns.
   - A table and a view can share a name here, and the table is read; Snowflake refuses the second one (`001998`).
   - A view that reads a sequence, a session variable or staged files fails, and `SAMPLE` on a view is refused. All of these work on Snowflake.
-  - `CREATE TABLE … AS SELECT` with column types, `CLUSTER BY`, `COPY GRANTS`, policies, tags, `CHANGE_TRACKING` and the retention and collation settings are `SNOWMOCK-0001`, and so are those clauses on `CREATE TABLE … LIKE`. `LIKE` doesn't take a view as its source.
+  - `CREATE TABLE … AS SELECT` with `CLUSTER BY`, `COPY GRANTS`, policies, tags, `CHANGE_TRACKING` and the retention and collation settings are `SNOWMOCK-0001`, and so are those clauses on `CREATE TABLE … LIKE`. `LIKE` doesn't take a view as its source.
   - A CTAS that loses a race for its name leaves the files it wrote in the object store.
 - Context functions (`CURRENT_USER()`, …) work only in a plain `SELECT` that needs no table, not in a view or a `CREATE TABLE … AS SELECT`.
 - `MERGE`, `UPDATE` and `DELETE` ([merge](internals/merge.md)) write the whole table again. Their results and errors were compared with a real account on 2026-12-25, about 700 statements; a test replays them (`crates/service/tests/recorded/`). Where Snowflake doesn't define which of several source rows changes a target row, snowmock takes the first. An expression that fails while a new value is computed is reported without the table and the column.

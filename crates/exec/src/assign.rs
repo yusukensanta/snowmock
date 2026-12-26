@@ -36,9 +36,9 @@ impl From<Vec<ColumnSpec>> for Target {
     }
 }
 
-/// Whether a column of type `to` takes values of type `from`: `Err` with
-/// Snowflake's error if not.
-pub(crate) fn check_type(column: &ColumnSpec, from: SfType) -> SfResult<()> {
+/// Whether a column of type `to` takes values of type `from`.
+#[must_use]
+pub fn takes(to: SfType, from: SfType) -> bool {
     let is_timestamp = matches!(
         from,
         SfType::TimestampNtz { .. } | SfType::TimestampLtz { .. } | SfType::TimestampTz { .. }
@@ -46,10 +46,10 @@ pub(crate) fn check_type(column: &ColumnSpec, from: SfType) -> SfResult<()> {
     let is_number = matches!(from, SfType::Number { .. } | SfType::Float);
     let is_text = matches!(from, SfType::Varchar { .. });
     // It depends on the value inside ([`variant::read_as`]).
-    if from == SfType::Variant && !matches!(column.ty, SfType::Binary { .. }) {
-        return Ok(());
+    if from == SfType::Variant && !matches!(to, SfType::Binary { .. }) {
+        return true;
     }
-    let takes = match column.ty {
+    match to {
         SfType::Number { .. } | SfType::Float => is_number || is_text,
         SfType::Varchar { .. } => {
             !matches!(from, SfType::Binary { .. } | SfType::Array | SfType::Object)
@@ -58,16 +58,6 @@ pub(crate) fn check_type(column: &ColumnSpec, from: SfType) -> SfResult<()> {
         SfType::Date => is_timestamp || is_text || from == SfType::Date,
         SfType::Time { .. } => is_timestamp || is_text || matches!(from, SfType::Time { .. }),
         SfType::TimestampNtz { .. } | SfType::TimestampLtz { .. } => {
-            if matches!(from, SfType::Time { .. }) {
-                return Err(SfError::new(
-                    "001010",
-                    "42846",
-                    format!(
-                        "SQL compilation error:\nincompatible types: [{from}] and [{}]",
-                        column.ty
-                    ),
-                ));
-            }
             is_text
                 || from == SfType::Date
                 || (is_timestamp && !matches!(from, SfType::TimestampTz { .. }))
@@ -82,11 +72,34 @@ pub(crate) fn check_type(column: &ColumnSpec, from: SfType) -> SfResult<()> {
                 | SfType::Float
                 | SfType::Boolean
         ),
-        SfType::Object | SfType::Array => from == column.ty || from == SfType::Variant,
+        SfType::Object | SfType::Array => from == to || from == SfType::Variant,
         SfType::TimestampTz { .. } => true,
-    };
-    if takes {
+    }
+}
+
+/// `001010`: a `CREATE TABLE … AS SELECT` has it for every column that doesn't
+/// take the query's type, the other statements for a time in a timestamp.
+#[must_use]
+pub fn incompatible(to: SfType, from: SfType) -> SfError {
+    SfError::new(
+        "001010",
+        "42846",
+        format!("SQL compilation error:\nincompatible types: [{from}] and [{to}]"),
+    )
+}
+
+/// Whether `column` takes values of type `from`: `Err` with Snowflake's error
+/// if not.
+pub(crate) fn check_type(column: &ColumnSpec, from: SfType) -> SfResult<()> {
+    if takes(column.ty, from) {
         return Ok(());
+    }
+    if matches!(
+        column.ty,
+        SfType::TimestampNtz { .. } | SfType::TimestampLtz { .. }
+    ) && matches!(from, SfType::Time { .. })
+    {
+        return Err(incompatible(column.ty, from));
     }
     Err(variant::mismatch(
         &column.name,
