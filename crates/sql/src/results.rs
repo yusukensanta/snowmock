@@ -8,11 +8,11 @@
 
 use std::ops::ControlFlow;
 
+use crate::walk::{Visit, VisitMut};
 use snowmock_core::{SfError, SfResult};
 use sqlparser::ast::{
     CastKind, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, ObjectName,
-    Select, Spanned, TableAlias, TableFactor, UnaryOperator, Value, Visit, VisitMut, Visitor,
-    VisitorMut,
+    Select, Spanned, TableAlias, TableFactor, UnaryOperator, Value, Visitor, VisitorMut,
 };
 
 use crate::names::ObjName;

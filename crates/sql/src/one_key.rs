@@ -12,11 +12,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::ControlFlow;
 use std::rc::Rc;
 
+use crate::walk::{Visit, VisitMut, visit_expressions};
 use snowmock_core::{SfError, SfResult};
 use sqlparser::ast::{
     Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments, GroupByExpr, Ident,
     ObjectName, Query, Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, TableFactor,
-    TableWithJoins, Value, Visit, VisitMut, Visitor, VisitorMut, visit_expressions,
+    TableWithJoins, Value, Visitor, VisitorMut,
 };
 
 use crate::merge::{TARGET, is_added};

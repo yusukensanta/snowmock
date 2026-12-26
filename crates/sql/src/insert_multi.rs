@@ -14,10 +14,11 @@ use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::ops::{ControlFlow, Range};
 
+use crate::walk::{Visit, VisitMut};
 use snowmock_core::{SfError, SfResult};
 use sqlparser::ast::{
     Expr, Function, Ident, Insert, MultiTableInsertIntoClause, MultiTableInsertType,
-    MultiTableInsertValue, Query, SetExpr, Value as AstValue, Visit, VisitMut, Visitor, VisitorMut,
+    MultiTableInsertValue, Query, SetExpr, Value as AstValue, Visitor, VisitorMut,
 };
 
 use crate::aliases::is_aggregate;

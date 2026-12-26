@@ -83,6 +83,7 @@ mod unpivot;
 mod using;
 mod variable;
 mod views;
+mod walk;
 
 use snowmock_catalog::show::ShowFilter;
 use std::collections::BTreeMap;
@@ -1065,7 +1066,7 @@ fn insert_statement(insert: sqlparser::ast::Insert, sql: &str) -> SfResult<Compi
 
 /// Fails a statement, or a query that is in one as text, with a call that
 /// Snowflake doesn't compile.
-pub(crate) fn check_functions(tree: &impl sqlparser::ast::Visit) -> SfResult<()> {
+pub(crate) fn check_functions(tree: &impl crate::walk::Visit) -> SfResult<()> {
     flatten::check(tree)?;
     getnextval::check(tree)?;
     aggregates::check(tree)?;

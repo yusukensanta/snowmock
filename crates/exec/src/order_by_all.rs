@@ -23,6 +23,7 @@ pub(crate) async fn sql(ctx: &SessionContext, sql: &str) -> Result<DataFrame> {
     let dialect = state.config().options().sql_parser.dialect;
     let mut statement = state.sql_to_statement(sql, &dialect)?;
     if let Statement::Statement(statement) = &mut statement {
+        #[expect(clippy::disallowed_methods, reason = "the only visitor of this crate")]
         let _ = VisitMut::visit(statement.as_mut(), &mut All);
     }
     let plan = state.statement_to_plan(statement).await?;

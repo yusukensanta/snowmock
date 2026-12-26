@@ -16,12 +16,12 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::ControlFlow;
 
+use crate::walk::{VisitMut, visit_expressions, visit_relations_mut};
 use snowmock_core::{SfError, SfResult};
 use sqlparser::ast::{
     Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, ObjectName, ObjectNamePart,
     Query, Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, Statement, TableAlias,
-    TableAliasColumnDef, TableFactor, TableWithJoins, Value, VisitMut, VisitorMut,
-    visit_expressions, visit_relations_mut,
+    TableAliasColumnDef, TableFactor, TableWithJoins, Value, VisitorMut,
 };
 
 use crate::names::ObjName;

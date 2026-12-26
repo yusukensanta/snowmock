@@ -11,8 +11,9 @@
 use std::collections::BTreeMap;
 use std::ops::ControlFlow;
 
+use crate::walk::Visit;
 use snowmock_core::{SfError, SfResult, SfType};
-use sqlparser::ast::{Expr, Query, SelectItem, SetExpr, Statement, Visit, Visitor};
+use sqlparser::ast::{Expr, Query, SelectItem, SetExpr, Statement, Visitor};
 use sqlparser::dialect::SnowflakeDialect;
 use sqlparser::keywords::Keyword;
 use sqlparser::tokenizer::{Location, Token, Tokenizer};
