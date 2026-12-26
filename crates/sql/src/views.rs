@@ -666,7 +666,6 @@ mod tests {
             ("with tag (t = 'x') as select 1 a", "SNOWMOCK-0001"),
             ("as select $1 a from @s/f", "SNOWMOCK-0001"),
             // Clauses that the engine would drop (#354).
-            ("as select a from t sample (10)", "SNOWMOCK-0001"),
             ("as select a from t at(offset => -60)", "SNOWMOCK-0001"),
             ("as select a from t for update", "000002"),
         ] {
@@ -772,13 +771,5 @@ mod tests {
                 inner("VIEW_CTE_4", "VIEW_CTE_5")
             )
         );
-    }
-
-    #[test]
-    fn a_view_cannot_be_sampled() {
-        // `compile` refuses the clause for a table or a view alike (#354), before the
-        // view is looked up.
-        let err = compile("select a from v sample (10)").unwrap_err();
-        assert_eq!(err.code, "SNOWMOCK-0001", "{err}");
     }
 }

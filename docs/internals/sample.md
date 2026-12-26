@@ -24,6 +24,8 @@ Recorded on Snowflake 2026-12-26 (#655).
 - A table with a sample is known by its name or alias, not by `schema.table`.
 - A sample of a table function (`TABLE(...)`) is a syntax error here.
 - A `PIVOT` over `ANY` or a subquery of sampled rows is not supported.
+- A `MERGE` that inserts, with a subquery in `ON`, takes no sample in its source.
+- The size can't come from `GETVARIABLE`, and the seed from no variable.
 - A `WITH` query with a sample that is read twice may be sampled twice.
 
 ## Try it

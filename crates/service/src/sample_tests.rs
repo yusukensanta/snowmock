@@ -200,3 +200,21 @@ fn sample_fails_as_on_snowflake() {
         .collect();
     errors(&s, &cases);
 }
+
+#[test]
+fn a_merge_that_reads_its_source_twice_takes_no_sample() {
+    let s = thousand();
+    table(&s, "create table h as select i from n where i < 500");
+    errors(
+        &s,
+        &[(
+            "merge into h using (select * from n sample (10 rows)) x \
+             on h.i = x.i and exists (select 1) \
+             when matched then update set i = h.i \
+             when not matched then insert values (x.i)",
+            "SNOWMOCK-0001",
+            "0A000",
+            "is not supported by snowmock yet",
+        )],
+    );
+}

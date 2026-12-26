@@ -83,9 +83,18 @@ fn number_text(expr: &Expr) -> Option<&str> {
     }
 }
 
+/// The error for a size that is no number.
+fn no_number(expr: &Expr) -> SfError {
+    match expr {
+        Expr::Value(_) | Expr::UnaryOp { .. } | Expr::BinaryOp { .. } => syntax(expr),
+        // A call, also one that snowmock wrote, such as for `GETVARIABLE`.
+        _ => SfError::not_supported("a SAMPLE size that isn't a number"),
+    }
+}
+
 fn percentage(expr: &Expr) -> SfResult<Choice> {
     let Some((whole, fraction)) = number_text(expr).and_then(digits) else {
-        return Err(syntax(expr));
+        return Err(no_number(expr));
     };
     let range = || out_of_range("sample percentage. Must be between 0 and 100");
     let whole: u64 = match whole {
@@ -106,7 +115,7 @@ fn percentage(expr: &Expr) -> SfResult<Choice> {
 
 fn row_count(expr: &Expr) -> SfResult<Choice> {
     let Some((whole, _)) = number_text(expr).and_then(digits) else {
-        return Err(syntax(expr));
+        return Err(no_number(expr));
     };
     let count = match whole {
         "" => Some(0),
