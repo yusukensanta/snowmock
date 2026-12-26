@@ -307,6 +307,8 @@ pub enum StatementKind {
     UnsetVariable,
     /// `ALTER SESSION`.
     AlterSession,
+    /// `INSERT ALL` or `INSERT FIRST`.
+    MultiInsert,
     /// `PUT`.
     Put,
     /// `GET`.
@@ -333,6 +335,7 @@ impl StatementKind {
                 Self::Select
             }
             Compiled::Insert { .. } | Compiled::InsertOverwrite { .. } => Self::Insert,
+            Compiled::MultiInsert(_) => Self::MultiInsert,
             Compiled::Merge(merge) => match merge.statement {
                 MergeStatement::Merge => Self::Merge,
                 MergeStatement::Update => Self::Update,
@@ -1055,6 +1058,7 @@ fn changes_rows(kind: StatementKind, compiled: &Compiled) -> bool {
     matches!(
         kind,
         StatementKind::Insert
+            | StatementKind::MultiInsert
             | StatementKind::Update
             | StatementKind::Delete
             | StatementKind::Merge

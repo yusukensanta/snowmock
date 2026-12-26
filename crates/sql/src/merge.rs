@@ -220,11 +220,11 @@ fn broken() -> SfError {
 
 /// The expressions of the statement that the template has a slot for.
 #[derive(Default)]
-struct Slots(Vec<Option<Expr>>);
+pub(crate) struct Slots(Vec<Option<Expr>>);
 
 impl Slots {
     /// The text that stands for `expr` in the template.
-    fn slot(&mut self, expr: Expr) -> String {
+    pub(crate) fn slot(&mut self, expr: Expr) -> String {
         self.0.push(Some(expr));
         format!("(\"{SLOT}{}\")", self.0.len() - 1)
     }
@@ -253,7 +253,12 @@ impl VisitorMut for Slots {
 
 /// Gives every `?` its position as `:n`, in the order of the statement.
 pub(crate) fn number_placeholders(statement: &mut impl VisitMut) {
-    let mut positions = Positions::new();
+    number_from(statement, &mut Positions::new());
+}
+
+/// [`number_placeholders`] for a part of a statement, after the parts that
+/// `positions` has seen.
+pub(crate) fn number_from(statement: &mut impl VisitMut, positions: &mut Positions) {
     let _ = visit_expressions_mut(statement, |e| {
         if let Expr::Value(v) = e
             && let AstValue::Placeholder(p) = &mut v.value
@@ -349,7 +354,7 @@ fn window(tree: &impl Visit) -> Option<Function> {
 }
 
 /// Whether an expression has a subquery.
-fn has_query(expr: &Expr) -> bool {
+pub(crate) fn has_query(expr: &Expr) -> bool {
     struct Queries;
     impl sqlparser::ast::Visitor for Queries {
         type Break = ();
@@ -573,7 +578,7 @@ fn set(
 }
 
 /// Whether a value is a string constant or a bind variable.
-fn is_constant(expr: &Expr) -> bool {
+pub(crate) fn is_constant(expr: &Expr) -> bool {
     crate::query::constant_text(expr).is_some()
         || matches!(expr, Expr::Value(v) if matches!(&v.value, AstValue::Placeholder(name)
             // `$1` is a column.
@@ -742,7 +747,7 @@ fn first(clauses: &[Clause], matched: bool, slots: &mut Slots) -> String {
 }
 
 /// The one query of a template.
-fn template(text: &str) -> SfResult<Query> {
+pub(crate) fn template(text: &str) -> SfResult<Query> {
     match limits::parse(text)?.pop() {
         Some(Statement::Query(query)) => Ok(*query),
         _ => Err(broken()),
@@ -953,6 +958,9 @@ fn read_by_name() -> (String, String) {
 /// Snowflake reads, or refuses, in another way than the parser.
 pub(crate) fn unparsed(sql: &str, error: SfError) -> SfResult<Compiled> {
     let tokens = Tokens::of(sql);
+    if let Some(wrong) = tokens.multi_table_insert() {
+        return Err(wrong);
+    }
     if tokens.is(0, "DELETE") && !tokens.is(1, "FROM") {
         return Err(tokens.unexpected(&[1]));
     }

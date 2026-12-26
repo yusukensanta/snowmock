@@ -2918,6 +2918,14 @@ pub(crate) mod tests {
             login.unwrap().session_token
         }
 
+        /// Keeps the table `DB.PUBLIC.<name>` busy, as a statement that
+        /// changes it does.
+        pub(crate) fn busy(&self, name: &str) -> crate::table_writes::TableWrites {
+            let table = self.svc.catalog.table("DB", "PUBLIC", name);
+            let created_on = table.unwrap().unwrap().created_on;
+            crate::table_writes::TableWrites::hold(&self.svc.large, created_on).0
+        }
+
         /// Another session, in `DB.PUBLIC`.
         pub(crate) fn other_session(&self) -> Self {
             let other = Self {

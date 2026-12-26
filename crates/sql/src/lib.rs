@@ -38,6 +38,7 @@ mod getnextval;
 pub mod grant;
 mod identifier_fn;
 mod ignored;
+mod insert_multi;
 mod key_options;
 mod lexical;
 mod like_any;
@@ -85,6 +86,7 @@ pub use functions::{
 pub use generic::ObjectAlter;
 pub use getnextval::PER_ROW;
 pub use identifier_fn::{Given, Named, resolve_identifiers};
+pub use insert_multi::{IntoRows, MultiInsert, MultiInto, MultiRows, SOURCE_ROWS};
 pub use key_options::KeyOptions;
 pub use limits::{is_large, stack_size};
 pub use marked::mark_arguments;
@@ -713,6 +715,8 @@ pub enum Compiled {
     /// `MERGE INTO t USING s ON ... WHEN ...`, `UPDATE t SET c = expr [, ...]
     /// [FROM ...] [WHERE ...]` and `DELETE FROM t [USING ...] [WHERE ...]`
     Merge(Box<Merge>),
+    /// `INSERT [OVERWRITE] ALL | FIRST`
+    MultiInsert(Box<MultiInsert>),
     /// `TRUNCATE [TABLE] [IF EXISTS] t`
     Truncate {
         /// The table to empty.
@@ -892,6 +896,9 @@ pub fn compile(sql: &str) -> SfResult<Compiled> {
 }
 
 fn insert_statement(insert: sqlparser::ast::Insert, sql: &str) -> SfResult<Compiled> {
+    if insert.multi_table_insert_type.is_some() {
+        return insert_multi::compile(insert, sql);
+    }
     let sqlparser::ast::TableObject::TableName(table) = &insert.table else {
         return Err(SfError::not_supported("INSERT INTO TABLE(<function>)"));
     };

@@ -293,6 +293,7 @@ recorded! {
     group_keys
     identity
     insert_by_name
+    insert_multi
     insert_overwrite_and_truncate
     lateral_further_in
     lateral_having

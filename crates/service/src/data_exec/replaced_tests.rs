@@ -709,3 +709,28 @@ fn an_overwrite_keeps_no_rows_whose_load_it_would_forget() {
     let done = Value::text("Copy executed with 0 files processed.");
     assert_eq!(f.then("copy into race_forget from @s").rows, [[done]]);
 }
+
+/// An `INSERT OVERWRITE ALL` that waits for its turn can find other columns in
+/// its table then. Its values go to the columns that it names.
+#[test]
+fn a_multi_table_overwrite_finds_its_columns_anew() {
+    let f = Fixture::new();
+    f.run("create table MULTI_W (a int, b int, c int)");
+    f.run("insert into MULTI_W values (1, 2, 3)");
+    let sql = "insert overwrite all into MULTI_W (b, c) values (x, y) \
+               select 10 x, 20 y from MULTI_W limit 1";
+    let guard = f.busy("MULTI_W");
+    let other = f.other_session();
+    // The column goes while the statement waits for the table.
+    let change = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        other.then("alter table MULTI_W drop column a");
+        drop(guard);
+    });
+    f.then(sql);
+    assert!(change.join().is_ok(), "the other session failed");
+    assert_eq!(
+        f.texts("select b::varchar, c::varchar from MULTI_W"),
+        [["10", "20"]]
+    );
+}

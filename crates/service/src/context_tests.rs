@@ -159,6 +159,7 @@ fn the_transactions_of_the_session() {
     let mut before = first;
     for sql in [
         "insert into t values (1)",
+        "insert all into t values (b) select 1 as b",
         "update t set a = 2 where a = 9",
         "delete from t where a = 9",
         "truncate table t",
