@@ -35,7 +35,7 @@ use std::cmp::{max, min};
 use std::sync::Arc;
 
 use crate::cast::numeric_not_recognized;
-use crate::domains;
+use crate::{domains, iff, int_args, timestamp_tz};
 use arrow::array::{Array, ArrayRef, AsArray, Decimal128Array, Decimal128Builder};
 use arrow::datatypes::{DataType, Decimal128Type, Field, FieldRef, i256};
 use datafusion::common::{DFSchema, ScalarValue, internal_err};
@@ -249,6 +249,7 @@ impl Planner {
     }
 
     fn plan(&self, op: Op, left: Expr, right: Expr, schema: &DFSchema) -> Result<Planned> {
+        check_dates(op, &left, &right, schema)?;
         let (left, right) = read_string_columns(left, right, schema);
         let (left, right, tweak) = match convert_strings(op, left, right, schema)? {
             Converted::Planned(planned) => {
@@ -264,7 +265,7 @@ impl Planner {
         if can_divide_by_zero(op, &left, &right, schema) {
             return Ok(Planned::Done(domains::float_division(op, left, right)));
         }
-        if let Some(planned) = date_and_days(op, &left, &right, schema) {
+        if let Some(planned) = date_and_days(op, &left, &right, schema)? {
             return Ok(Planned::Done(planned));
         }
         let (Some(l), Some(r)) = (operand(&left, schema), operand(&right, schema)) else {
@@ -330,31 +331,100 @@ fn is_finite(value: &ScalarValue) -> bool {
     !matches!(value, ScalarValue::Float64(Some(v)) if !v.is_finite())
 }
 
-/// A `DATE` plus or minus a number of scale 0 is that many days later or
-/// earlier, and the number may come first in a sum (recorded on Snowflake
-/// 2026-12-23). The engine adds only its own integers to a date, so such a
-/// number becomes one; an integer literal already is.
-fn date_and_days(op: Op, left: &Expr, right: &Expr, schema: &DFSchema) -> Option<Expr> {
+/// The dates and times that arithmetic knows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Temporal {
+    Date,
+    Time,
+    Timestamp,
+}
+
+fn temporal(ty: &DataType) -> Option<Temporal> {
+    match ty {
+        DataType::Date32 => Some(Temporal::Date),
+        DataType::Time64(_) => Some(Temporal::Time),
+        DataType::Timestamp(..) => Some(Temporal::Timestamp),
+        ty if timestamp_tz::is_timestamp_tz(ty) => Some(Temporal::Timestamp),
+        _ => None,
+    }
+}
+
+/// Whether a value of this type is a number of days beside a `DATE`: a fixed
+/// one, typed `NULL` too.
+fn is_days(ty: &DataType) -> bool {
+    ty.is_integer() || matches!(ty, DataType::Decimal128(..))
+}
+
+/// `001044` for arithmetic that Snowflake refuses on a date or time (recorded
+/// 2026-12-26, #540): all but a `DATE` plus or minus a number, a number plus a
+/// `DATE`, and the difference of two dates or of two timestamps. An
+/// `INTERVAL` is planned before this.
+fn check_dates(op: Op, left: &Expr, right: &Expr, schema: &DFSchema) -> Result<()> {
+    if op == Op::Div0 {
+        return Ok(());
+    }
+    let (Ok(l), Ok(r)) = (left.get_type(schema), right.get_type(schema)) else {
+        return Ok(());
+    };
+    // The difference of two timestamps goes back onto one, as the engine does
+    // it; its other uses keep the engine's answer.
+    if matches!(l, DataType::Duration(_)) || matches!(r, DataType::Duration(_)) {
+        return Ok(());
+    }
+    let (a, b) = (temporal(&l), temporal(&r));
+    let allowed = match (op, a, b) {
+        (_, None, None) => true,
+        (Op::Add | Op::Subtract, Some(Temporal::Date), None) => is_days(&r),
+        (Op::Add, None, Some(Temporal::Date)) => is_days(&l),
+        (Op::Subtract, Some(a), Some(b)) => a == b && a != Temporal::Time,
+        _ => false,
+    };
+    if allowed {
+        return Ok(());
+    }
+    Err(sf(SfError::new(
+        "001044",
+        "42P13",
+        format!(
+            "SQL compilation error: error line 0 at position 0\nInvalid argument types for \
+             function '{}': ({}, {})",
+            op.symbol(),
+            iff::type_name(left, schema)?,
+            iff::type_name(right, schema)?
+        ),
+    )))
+}
+
+/// A `DATE` plus or minus a number is that many days later or earlier, the
+/// number rounded to a whole one, and the number may come first in a sum. Two
+/// dates differ by a `NUMBER(9,0)` of days (recorded on Snowflake 2026-12-23
+/// and 2026-12-26). The engine adds only its own integers to a date.
+fn date_and_days(op: Op, left: &Expr, right: &Expr, schema: &DFSchema) -> Result<Option<Expr>> {
     let operator = match op {
         Op::Add => Operator::Plus,
         Op::Subtract => Operator::Minus,
-        _ => return None,
+        _ => return Ok(None),
     };
-    let date = |e: &Expr| e.get_type(schema).is_ok_and(|t| t == DataType::Date32);
-    let number = |e: &Expr| {
-        !matches!(e, Expr::Literal(..))
-            && e.get_type(schema)
-                .is_ok_and(|t| matches!(t, DataType::Decimal128(_, 0) | DataType::Int64))
+    let ty = |e: &Expr| e.get_type(schema).ok();
+    let date = |e: &Expr| ty(e) == Some(DataType::Date32);
+    let number = |e: &Expr| ty(e).is_some_and(|t| is_days(&t));
+    let days = |e: &Expr| -> Result<Expr> {
+        let whole = int_args::Planner::new().whole(e.clone(), false)?;
+        Ok(Expr::Cast(Cast::new(Box::new(whole), DataType::Int32)))
     };
-    let days = |e: &Expr| Expr::Cast(Cast::new(Box::new(e.clone()), DataType::Int32));
+    if op == Op::Subtract && date(left) && date(right) {
+        let difference = binary_expr(left.clone(), operator, right.clone());
+        let to = DataType::Decimal128(9, 0);
+        return Ok(Some(Expr::Cast(Cast::new(Box::new(difference), to))));
+    }
     let (left, right) = if date(left) && number(right) {
-        (left.clone(), days(right))
-    } else if matches!(op, Op::Add) && number(left) && date(right) {
-        (days(left), right.clone())
+        (left.clone(), days(right)?)
+    } else if op == Op::Add && number(left) && date(right) {
+        (days(left)?, right.clone())
     } else {
-        return None;
+        return Ok(None);
     };
-    Some(binary_expr(left, operator, right))
+    Ok(Some(binary_expr(left, operator, right)))
 }
 
 /// A string column or expression is read as a number (recorded on Snowflake

@@ -106,13 +106,22 @@ def test_alter_sequence_changes_the_increment(cur):
     assert gone.value.errno == 904
 
 
+def test_getnextval_in_a_from_clause(cur):
+    cur.execute("create sequence in_from")
+    rows = cur.execute(
+        "select t.x, s.nextval, s.nextval from values (1), (2), (3) t(x), table(getnextval(in_from)) s"
+    ).fetchall()
+    assert [first == second for _, first, second in rows] == [True, True, True]
+    assert len({value for _, value, _ in rows}) == 3
+    assert cur.execute("select * from table(getnextval(in_from))").fetchone()[0] is None
+
+
 def test_what_snowmock_does_not_do_fails(cur):
     cur.execute("create sequence refused")
     for sql, errno in [
         ("create sequence zero increment 0", 1422),
         ("create sequence cycling cycle", 1003),
         ("alter sequence refused set start = 5", 1420),
-        ("select * from table(getnextval(refused))", 13),
         ("alter sequence refused set order", 2008),
     ]:
         with pytest.raises(ProgrammingError) as failed:

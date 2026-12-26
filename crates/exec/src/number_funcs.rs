@@ -45,12 +45,13 @@ use datafusion::logical_expr::expr::{Case, ScalarFunction};
 use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawScalarExpr};
 use datafusion::logical_expr::{
     Cast, ColumnarValue, Expr, ExprSchemable, Operator, ScalarFunctionArgs, ScalarUDF,
-    ScalarUDFImpl, Signature, Volatility, lit, when,
+    ScalarUDFImpl, Signature, Volatility, lit,
 };
 use snowmock_core::SfError;
 
 use crate::arith::{Fixed, MAX_PRECISION, Operand, Parsed, operand, parse_number, string_literal};
 use crate::cast::numeric_not_recognized;
+use crate::float_step;
 use crate::round_types::{Scale, result_type as round_type, scale_of};
 
 /// The engine name of unary plus.
@@ -121,7 +122,6 @@ pub(crate) struct Planner {
     floor: Arc<ScalarUDF>,
     /// The exact cut of a `NUMBER` ([`crate::decimal_step`]): ceiling, floor.
     steps: (Arc<ScalarUDF>, Arc<ScalarUDF>),
-    power: Arc<ScalarUDF>,
 }
 
 impl Planner {
@@ -131,7 +131,6 @@ impl Planner {
             ceil: wrap(datafusion::functions::math::ceil()),
             floor: wrap(datafusion::functions::math::floor()),
             steps: crate::decimal_step::functions(),
-            power: wrap(datafusion::functions::math::power()),
         }
     }
 }
@@ -224,7 +223,7 @@ impl Planner {
             || scale_type.is_floating()
             || (is_text(&arg_type) && (is_text(&scale_type) || scale_type == DataType::Null))
         {
-            return self.with_float_scale(ceil, arg, (scale, written), expr);
+            return Ok(with_float_scale(ceil, arg, (scale, written), expr));
         }
         let converted;
         let arg = match string_as_number(arg, schema)? {
@@ -262,120 +261,43 @@ impl Planner {
             None => Ok(PlannerResult::Original(expr)),
         }
     }
-
-    /// `CEIL` or `FLOOR` as a `FLOAT`: `arg` cut at the place `scale` names,
-    /// a whole number or any real one (#278), `10^scale` apart.
-    fn with_float_scale(
-        &self,
-        ceil: bool,
-        arg: &Expr,
-        (scale, written): (Scale, &Expr),
-        expr: RawScalarExpr,
-    ) -> Result<PlannerResult<RawScalarExpr>> {
-        let func = if ceil { &self.ceil } else { &self.floor };
-        let x = Expr::Cast(Cast::new(Box::new(arg.clone()), DataType::Float64));
-        let rounded =
-            |v: Expr| Expr::ScalarFunction(ScalarFunction::new_udf(func.clone(), vec![v]));
-        let planned = match scale {
-            Scale::Constant(k) => {
-                let Ok(places) = i32::try_from(k) else {
-                    return Ok(PlannerResult::Original(expr));
-                };
-                // Past the range of a double every value has no digit below
-                // the place: the value stays as it is.
-                if places > 300 {
-                    x
-                } else if places < -300 {
-                    return Ok(PlannerResult::Original(expr));
-                } else {
-                    float_to(
-                        ceil,
-                        &rounded,
-                        &x,
-                        places >= 0,
-                        lit(10_f64.powi(places.abs())),
-                    )?
-                }
-            }
-            Scale::Variable => {
-                let places = Expr::Cast(Cast::new(Box::new(written.clone()), DataType::Float64));
-                let power = |exponent: Expr| {
-                    Expr::ScalarFunction(ScalarFunction::new_udf(
-                        self.power.clone(),
-                        vec![lit(10_f64), exponent],
-                    ))
-                };
-                let compare = |op, k: f64| {
-                    Expr::BinaryExpr(datafusion::logical_expr::BinaryExpr::new(
-                        Box::new(places.clone()),
-                        op,
-                        Box::new(lit(k)),
-                    ))
-                };
-                let above = float_to(ceil, &rounded, &x, true, power(places.clone()))?;
-                let below = float_to(
-                    ceil,
-                    &rounded,
-                    &x,
-                    false,
-                    power(Expr::Negative(Box::new(places.clone()))),
-                )?;
-                // Out of the range of a double the value stays as it is; a
-                // NULL scale matches no branch and gives NULL through
-                // `below`.
-                when(compare(Operator::Gt, 300.0), x.clone())
-                    .when(compare(Operator::Lt, -300.0), x.clone())
-                    .when(compare(Operator::GtEq, 0.0), above)
-                    .otherwise(below)?
-            }
-        };
-        Ok(PlannerResult::Planned(planned))
-    }
 }
 
-/// `x`, a `FLOAT`, ceiled or floored (`rounded`) at the place whose power of
-/// ten is `factor` (a `FLOAT`), below the point when `fraction`. A place above
-/// the point divides and multiplies back, so no power of ten below one
-/// (inexact in a double) is used.
-fn float_to(
+/// `CEIL` or `FLOOR` as a `FLOAT`: `arg` cut at the place `scale` names,
+/// a whole number or any real one (#278), `10^scale` apart.
+fn with_float_scale(
     ceil: bool,
-    rounded: &dyn Fn(Expr) -> Expr,
-    x: &Expr,
-    fraction: bool,
-    factor: Expr,
-) -> Result<Expr> {
-    let (up, down) = if fraction {
-        (Operator::Multiply, Operator::Divide)
-    } else {
-        (Operator::Divide, Operator::Multiply)
+    arg: &Expr,
+    (scale, written): (Scale, &Expr),
+    expr: RawScalarExpr,
+) -> PlannerResult<RawScalarExpr> {
+    let x = Expr::Cast(Cast::new(Box::new(arg.clone()), DataType::Float64));
+    let call =
+        |func: Arc<ScalarUDF>, args| Expr::ScalarFunction(ScalarFunction::new_udf(func, args));
+    let planned = match scale {
+        Scale::Constant(k) => {
+            let Ok(places) = i32::try_from(k) else {
+                return PlannerResult::Original(expr);
+            };
+            // Past the range of a double every value has no digit below
+            // the place: the value stays as it is.
+            if places > 300 {
+                x
+            } else if places < -300 {
+                return PlannerResult::Original(expr);
+            } else {
+                call(
+                    float_step::function(ceil, false),
+                    vec![x, lit(10_f64.powi(places.abs())), lit(places >= 0)],
+                )
+            }
+        }
+        Scale::Variable => {
+            let places = Expr::Cast(Cast::new(Box::new(written.clone()), DataType::Float64));
+            call(float_step::function(ceil, true), vec![places, x])
+        }
     };
-    let binary = |l: Expr, op, r: Expr| {
-        Expr::BinaryExpr(datafusion::logical_expr::BinaryExpr::new(
-            Box::new(l),
-            op,
-            Box::new(r),
-        ))
-    };
-    let scaled = binary(x.clone(), up, factor.clone());
-    let result = binary(rounded(scaled), down, factor.clone());
-    // The product can land a hair past a whole number (1.1 * 10 is
-    // 11.000000000000002); then the place one unit nearer x is already on the
-    // right side of it.
-    let (step, side) = if ceil {
-        (Operator::Minus, Operator::GtEq)
-    } else {
-        (Operator::Plus, Operator::LtEq)
-    };
-    let nearer = binary(
-        binary(
-            rounded(binary(x.clone(), up, factor.clone())),
-            step,
-            lit(1_f64),
-        ),
-        down,
-        factor,
-    );
-    when(binary(nearer.clone(), side, x.clone()), nearer).otherwise(result)
+    PlannerResult::Planned(planned)
 }
 
 /// A string given with a scale is a number on Snowflake, as it is for `ROUND`

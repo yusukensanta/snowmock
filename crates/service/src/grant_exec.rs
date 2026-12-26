@@ -282,6 +282,9 @@ impl CatalogExec<'_> {
             | Compiled::CreateTableAs { name, mode, .. } => (self.table_key(name)?, None, *mode),
             Compiled::CreateTableLike {
                 name, mode, source, ..
+            }
+            | Compiled::CreateTableClone {
+                name, mode, source, ..
             } => {
                 // A source that can't be found is the statement's error.
                 let source = self.table_key(source).ok();
@@ -301,9 +304,11 @@ impl CatalogExec<'_> {
         };
         self.one_object_of_that_name(&create, &key)?;
         let replaced = self.grants_to_copy(&key)?;
+        // A clone over a table has that table's grants, not its source's too.
+        let clone_over = matches!(create, Compiled::CreateTableClone { .. }) && replaced.is_some();
         let copied = match &source {
-            Some(source) => self.grants_to_copy(source)?,
-            None => None,
+            Some(source) if !clone_over => self.grants_to_copy(source)?,
+            _ => None,
         };
         let existed = replaced.is_some();
         let output = self.run(create)?;
@@ -342,7 +347,8 @@ impl CatalogExec<'_> {
         let shared = match create {
             Compiled::CreateTable { kind, .. }
             | Compiled::CreateTableAs { kind, .. }
-            | Compiled::CreateTableLike { kind, .. } => {
+            | Compiled::CreateTableLike { kind, .. }
+            | Compiled::CreateTableClone { kind, .. } => {
                 let database = key.database.as_deref().unwrap_or_default();
                 let schema = key.schema.as_deref().unwrap_or_default();
                 let found = self.store.table(database, schema, &key.name)?.is_some();

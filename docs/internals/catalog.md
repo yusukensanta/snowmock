@@ -68,13 +68,54 @@ References: [CREATE DATABASE](https://docs.snowflake.com/en/sql-reference/sql/cr
 
    Recordings: Python connector 5.4.0 against Snowflake, tables in #36 and #116. Where every recorded variant of a statement shares one id (USE, SHOW, DESCRIBE, DROP, UNDROP), the other variants get it too. CREATE and ALTER ids vary with the object type or the action, so variants snowmock does not tell apart get the value recorded for most types (`0x6100`, `0x6200`); some unrecorded ones (a materialized view, a database role) may differ on Snowflake. `UPDATE` (`0x3200`), `DELETE` (`0x3300`) and `TRUNCATE TABLE` (`0x6210`) report their recorded ids ([micro-partitions](micro-partitions.md#update-delete-and-truncate)). `GRANT` and `REVOKE` report the ids recorded for `GRANT ROLE` and `REVOKE ROLE` (`0x6600`, `0x6700`; [grants](grants.md)). `BEGIN` (`0x5400`), `MERGE` (`0x3400`), `ALTER TABLE ... RENAME COLUMN` (`0x6402`) and `SET`/`UNSET` of a variable (`0x6901`/`0x6902`) were recorded too, and their constants are in `snowmock-protocol`, but snowmock does not support those statements yet.
 
+## `CREATE TABLE … CLONE`
+
+`CREATE [OR REPLACE] [TRANSIENT | TEMPORARY] TABLE [IF NOT EXISTS] c CLONE s [COPY GRANTS]`, with a `COMMENT` or `DATA_RETENTION_TIME_IN_DAYS` of its own (`create_table_clone` in `catalog_exec.rs`).
+
+The clone is a new table in the catalog whose partition list names the **source's files**. Nothing is copied. This is what Snowflake calls a zero-copy clone ([CREATE … CLONE](https://docs.snowflake.com/en/sql-reference/sql/create-clone)), and it is safe here for two reasons: a file is never changed, and nothing removes a partition file. A statement that changes one of the two tables writes new files into that table's list only. Whoever adds garbage collection has to count the tables that list a file. The columns keep their ids, by which the files are read ([micro-partitions](micro-partitions.md)).
+
+The catalog lock of the sequences and the lock of the table writes are held from the first read of the source until the clone is stored, so that the definition and the rows are of one moment.
+
+Recorded 2026-12-26:
+
+- **Kept:** columns with their defaults and comments, the comment of the table (the statement's `COMMENT` wins), the clustering key, the retention time, and the keys with their names, also `SYS_CONSTRAINT_…` names, and `RELY`. A transient or temporary clone keeps at most one day of retention.
+- **Not kept:** the comments of keys, the load history (`COPY` loads the same staged files into the clone again) and the grants.
+- A foreign key refers to what the source's refers to, also when that is the source itself.
+- An identity column goes on where the source's stands, and the two count on their own. A default that reads a sequence reads the same sequence.
+- Automatic clustering of a clone with a key is suspended.
+- **`COPY GRANTS`** needs no `OR REPLACE`. Over an existing table the clone has that table's grants only; a new one has the source's.
+- **Errors:** `002002` for a name that is taken, looked at before the source; `002003` for a missing source, also with `IF NOT EXISTS`; `002118` (`0A000`) for a view as the source; `002120` for a permanent clone of a transient table and `002119` of a temporary one, both only when the clone would be made. `CREATE OR REPLACE TABLE t CLONE t` is `002002`.
+
+Refused with `SNOWMOCK-0001`: `AT` and `BEFORE` (there is no Time Travel), `CLUSTER BY` (Snowflake answers `Invalid clustering key` for a column the source has), columns, `LIKE`, a query, and the table options that are refused with `LIKE`.
+
+Not verified against Snowflake: the statement type id of a clone (snowmock reports that of `CREATE TABLE`), and a clone of a temporary table (each recorded statement ran in a session of its own).
+
+## `CREATE SCHEMA … CLONE` and `CREATE DATABASE … CLONE`
+
+`CREATE [OR REPLACE] [TRANSIENT] { SCHEMA | DATABASE } [IF NOT EXISTS] name CLONE source`, with a `COMMENT` of its own. `clone.rs` in `snowmock-sql` reads it from tokens and refuses every other clause, because the parser would drop an `AT`. `clone_exec.rs` in `snowmock-service` reads the whole source before it creates anything, so a schema can be cloned over itself.
+
+Recorded 2026-12-26 for a schema:
+
+- **Cloned:** tables (as for [a table](#create-table--clone); Snowflake gives them one time of creation, snowmock a microsecond apart, because it finds a table again by that time), views, sequences, file formats, functions and external stages. An internal stage is left out. A clone's table stages are empty.
+- **References into the schema point into the clone:** a default that reads a sequence, and a foreign key. Those to another schema stay. A view keeps its text, so a full name in it still reads the source, and a bare name reads the clone.
+- A sequence goes on where the source's stands.
+- The objects keep the grants on them; the schema does not get those on the source schema.
+- A transient clone, also one in a transient database, makes every table transient. A permanent clone of a transient schema is `002120`.
+- `002002` for a name that is taken, `002003` for a missing source, also with `IF NOT EXISTS`, `003001` for `INFORMATION_SCHEMA`. `CREATE OR REPLACE SCHEMA s CLONE s` succeeds. The clone becomes the current schema.
+
+A database clone does the same for every schema, with references between them; the schemas keep their grants, the database does not. **This is not verified against Snowflake**: no database was made on the account. It follows the schema recordings and [Cloning considerations](https://docs.snowflake.com/en/user-guide/object-clone).
+
+`SNOWMOCK-0001`: `AT` and `BEFORE`, `INCLUDING INTERNAL STAGES`, `IGNORE …`, and a source with a temporary table or object, with an object of another type (a task, stream, pipe, dynamic table and so on), or with an object of the database itself, such as a database role. Snowflake clones many of these, each with rules of its own.
+
+Not verified against Snowflake either: who owns the cloned objects (snowmock: the role that clones, as for a table), procedures, future grants of the source schema (not copied), and whether future grants of the database reach the cloned objects (here they do, besides the copied ones).
+
 ## Differences
 
 - There is no RBAC yet. Owners are the current role, and `USE ROLE` and `USE WAREHOUSE` accept any name. Grants are stored and shown, and nothing checks them ([grants](grants.md)).
 - `CREATE TABLE ... AS SELECT` and `CREATE TABLE ... LIKE` work, with the differences listed in [views and CTAS](views-and-ctas.md#differences).
 - Temporary tables (`temporary/tables.rs` in `snowmock-service`): the data files of one that is gone stay in the data directory, as those of any dropped table. What another session renames or drops keeps its name in them: a role in the grants on them and as their owner, a sequence in a default (`002073` on the next `INSERT`), and a permanent table in a foreign key. A foreign key of a permanent table to a temporary one is removed when another session alters that table. A temporary table that a version before this one stored in the data directory stays there for all sessions until it is dropped. `UNDROP TABLE` isn't supported for any table.
 - `AUTOINCREMENT` / `IDENTITY` columns are described in [sequences](sequences.md). `DESCRIBE TABLE` shows `IDENTITY START n INCREMENT n ORDER|NOORDER` as their default, as Snowflake does.
-- `SHOW ... HISTORY`, `CLONE`, check constraints, and most `ALTER TABLE` actions other than add column, drop column, rename, set or unset a comment, and add, rename, drop and alter constraint are not supported (`SNOWMOCK-0001`).
+- `SHOW ... HISTORY`, `CLONE` of anything but a [table](#create-table--clone), a [schema or a database](#create-schema--clone-and-create-database--clone), check constraints, and most `ALTER TABLE` actions other than add column, drop column, rename, set or unset a comment, and add, rename, drop and alter constraint are not supported (`SNOWMOCK-0001`).
 - `COMMENT ON DATABASE` and `COMMENT ON SCHEMA` are not supported (`SNOWMOCK-0001`); they work on Snowflake.
 - `ALTER VIEW … ALTER | MODIFY … COMMENT` changes the comments that `DESCRIBE`, `SHOW COLUMNS` and `INFORMATION_SCHEMA.COLUMNS` show, on a view or a table, with `000904` for an unknown column, and `ALTER TABLE <view> RENAME TO` renames the view, both as recorded 2026-12-26 (#565). The view's definition keeps the comments it was written with. For a view whose query snowmock can't plan the statement is `SNOWMOCK-0001`.
 - **Syntax errors of a list in `ALTER TABLE`.** Snowflake can report two places; snowmock reports the first. For a second `ADD`, `ADD (…)` behind `COLUMN` and `DROP (…)` the code is `001003`, but the message is the parser's and has no place.
@@ -117,7 +158,7 @@ Recorded 2026-12-26; the statements are in `scripts/record/cases/round2/53_tempo
 - **Transactions.** `CREATE` and `DROP` of a temporary table commit an open transaction like any DDL; what is written to one is rolled back like anywhere else.
 - **Files.** The table has its own stage (`@%t`) and its own load history: a file that was loaded into the hidden table is loaded again.
 - **Keys.** A foreign key of a permanent table can refer to a temporary one.
-- **`CREATE TEMPORARY TABLE … AS SELECT`, `LIKE` and `CLONE`** work with a temporary table as the source and as the target; snowmock has no `CLONE` and no `UNDROP TABLE` yet. Only a permanent clone of a temporary table is refused: `002119` (`0A000`), `SQL compilation error: Temp table cannot be cloned to a permanent table; clone to a transient table instead.` A clone has the rows. `CREATE OR REPLACE TABLE tt AS SELECT` beside a temporary `tt` replaces the permanent one. `UNDROP TABLE` restores a temporary table with its rows. When a permanent table of the name was dropped after it, that one comes back.
+- **`CREATE TEMPORARY TABLE … AS SELECT`, `LIKE` and `CLONE`** work with a temporary table as the source and as the target; snowmock has no `UNDROP TABLE` yet. Only a permanent clone of a temporary table is refused: `002119` (`0A000`), `SQL compilation error: Temp table cannot be cloned to a permanent table; clone to a transient table instead.` A clone has the rows. `CREATE OR REPLACE TABLE tt AS SELECT` beside a temporary `tt` replaces the permanent one. `UNDROP TABLE` restores a temporary table with its rows. When a permanent table of the name was dropped after it, that one comes back.
 
 ## Try it
 

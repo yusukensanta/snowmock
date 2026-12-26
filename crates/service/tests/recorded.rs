@@ -282,6 +282,7 @@ recorded! {
     binary_variant
     comments
     create_table_as_and_like
+    ctes
     ctas_typed
     defaults_and_conditions
     delete
@@ -293,7 +294,9 @@ recorded! {
     insert_by_name
     insert_multi
     insert_overwrite_and_truncate
+    lateral_further_in
     lateral_having
+    like_any
     like_escape
     limits
     merge_by_name

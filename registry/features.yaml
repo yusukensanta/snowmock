@@ -880,7 +880,7 @@
 - { id: 'fn.iff', kind: function, name: 'IFF', docs: 'https://docs.snowflake.com/en/sql-reference/functions/iff', level: L2, crate: snowmock-exec, internals_note: docs/internals/conditional-expressions.md }
 - { id: 'fn.ifnull', kind: function, name: 'IFNULL', docs: 'https://docs.snowflake.com/en/sql-reference/functions/ifnull', level: L2, crate: snowmock-exec, internals_note: docs/internals/conditional-expressions.md }
 - { id: 'fn.ilike', kind: function, name: '[ NOT ] ILIKE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/ilike', level: L0, measured: same, crate: null }
-- { id: 'fn.ilike_any', kind: function, name: 'ILIKE ANY', docs: 'https://docs.snowflake.com/en/sql-reference/functions/ilike_any', level: L0, crate: null }
+- { id: 'fn.ilike_any', kind: function, name: 'ILIKE ANY', docs: 'https://docs.snowflake.com/en/sql-reference/functions/ilike_any', level: L2, crate: snowmock-sql, internals_note: docs/internals/functions.md }
 - { id: 'fn.in', kind: function, name: '[ NOT ] IN', docs: 'https://docs.snowflake.com/en/sql-reference/functions/in', level: L0, measured: same, crate: null }
 - { id: 'fn.infer_schema', kind: function, name: 'INFER_SCHEMA', docs: 'https://docs.snowflake.com/en/sql-reference/functions/infer_schema', level: L2, crate: snowmock-service, internals_note: docs/internals/stages.md }
 - { id: 'fn.initcap', kind: function, name: 'INITCAP', docs: 'https://docs.snowflake.com/en/sql-reference/functions/initcap', level: L0, measured: partial, crate: null }
@@ -936,8 +936,8 @@
 - { id: 'fn.left', kind: function, name: 'LEFT', docs: 'https://docs.snowflake.com/en/sql-reference/functions/left', level: L2, crate: snowmock-exec, internals_note: docs/internals/casts.md }
 - { id: 'fn.length', kind: function, name: 'LENGTH, LEN', docs: 'https://docs.snowflake.com/en/sql-reference/functions/length', level: L0, measured: partial, crate: null }
 - { id: 'fn.like', kind: function, name: '[ NOT ] LIKE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/like', level: L0, measured: partial, crate: null }
-- { id: 'fn.like_all', kind: function, name: 'LIKE ALL', docs: 'https://docs.snowflake.com/en/sql-reference/functions/like_all', level: L0, crate: null }
-- { id: 'fn.like_any', kind: function, name: 'LIKE ANY', docs: 'https://docs.snowflake.com/en/sql-reference/functions/like_any', level: L0, crate: null }
+- { id: 'fn.like_all', kind: function, name: 'LIKE ALL', docs: 'https://docs.snowflake.com/en/sql-reference/functions/like_all', level: L2, crate: snowmock-sql, internals_note: docs/internals/functions.md }
+- { id: 'fn.like_any', kind: function, name: 'LIKE ANY', docs: 'https://docs.snowflake.com/en/sql-reference/functions/like_any', level: L2, crate: snowmock-sql, internals_note: docs/internals/functions.md }
 - { id: 'fn.listagg', kind: function, name: 'LISTAGG', docs: 'https://docs.snowflake.com/en/sql-reference/functions/listagg', level: L2, crate: snowmock-exec, internals_note: docs/internals/aggregates.md }
 - { id: 'fn.listing_refresh_history', kind: function, name: 'LISTING_REFRESH_HISTORY', docs: 'https://docs.snowflake.com/en/sql-reference/functions/listing_refresh_history', level: L0, crate: null }
 - { id: 'fn.ln', kind: function, name: 'LN', docs: 'https://docs.snowflake.com/en/sql-reference/functions/ln', level: L2, crate: snowmock-exec, internals_note: docs/internals/functions.md }
@@ -1775,7 +1775,7 @@
 - { id: 'sql.create_catalog_integration_open_catalog', kind: command, name: 'CREATE CATALOG INTEGRATION (Snowflake Open Catalog)', docs: 'https://docs.snowflake.com/en/sql-reference/sql/create-catalog-integration-open-catalog', level: L0, crate: null }
 - { id: 'sql.create_catalog_integration_rest', kind: command, name: 'CREATE CATALOG INTEGRATION (Apache Iceberg™ REST)', docs: 'https://docs.snowflake.com/en/sql-reference/sql/create-catalog-integration-rest', level: L0, crate: null }
 - { id: 'sql.create_catalog_integration_snowflake_postgres', kind: command, name: 'CREATE CATALOG INTEGRATION (Snowflake Postgres)', docs: 'https://docs.snowflake.com/en/sql-reference/sql/create-catalog-integration-snowflake-postgres', level: L0, crate: null }
-- { id: 'sql.create_clone', kind: command, name: 'CREATE <object> ... CLONE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/create-clone', level: L0, crate: null }
+- { id: 'sql.create_clone', kind: command, name: 'CREATE <object> ... CLONE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/create-clone', level: L2, crate: snowmock-service, internals_note: docs/internals/catalog.md }
 - { id: 'sql.create_code_bundle', kind: command, name: 'CREATE CODE BUNDLE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/create-code-bundle', level: L1, crate: snowmock-catalog }
 - { id: 'sql.create_compute_pool', kind: command, name: 'CREATE COMPUTE POOL', docs: 'https://docs.snowflake.com/en/sql-reference/sql/create-compute-pool', level: L1, crate: snowmock-catalog }
 - { id: 'sql.create_connection', kind: command, name: 'CREATE CONNECTION', docs: 'https://docs.snowflake.com/en/sql-reference/sql/create-connection', level: L1, crate: snowmock-catalog }

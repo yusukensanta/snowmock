@@ -151,7 +151,8 @@ Done when 60% of the core conformance cases pass.
 - ✅ `MERGE` with `UPDATE`, `DELETE` and `INSERT` clauses and `ALL BY NAME` ([merge](internals/merge.md))
 - ✅ `UPDATE … FROM` and `DELETE … USING`, with several sources and joins
 - ⬜ Replacing only the partitions that hold changed rows
-- ⬜ Time Travel, retention, `UNDROP TABLE`, `CLONE`
+- 🟡 `CLONE` of tables, schemas and databases ([catalog](internals/catalog.md#create-table--clone)), without Time Travel and without tasks, streams and pipes
+- ⬜ Time Travel, retention, `UNDROP TABLE`
 - ⬜ Reading streams
 - 🟡 Transactions: `BEGIN`, `COMMIT`, `ROLLBACK` and autocommit off undo a session's changes ([transactions](internals/transactions.md)); isolation between sessions is missing
 - 🟡 Client suites: Python is done, Go is missing
