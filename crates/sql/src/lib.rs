@@ -609,6 +609,10 @@ pub enum Compiled {
         /// Skip silently if missing.
         if_exists: bool,
     },
+    /// `UNDROP SCHEMA [db.]name`
+    UndropSchema(ObjName),
+    /// `UNDROP DATABASE name`
+    UndropDatabase(ObjName),
     /// `UNDROP TABLE name`
     UndropTable(ObjName),
     /// `UNDROP <type> name`

@@ -2699,6 +2699,8 @@ pub(crate) fn transaction(
         | Compiled::DropObject { .. }
         | Compiled::UndropObject { .. }
         | Compiled::UndropTable(_)
+        | Compiled::UndropSchema(_)
+        | Compiled::UndropDatabase(_)
         | Compiled::Truncate { .. } => {
             txn.commit()?;
             Ok(None)
