@@ -260,15 +260,19 @@ pub(crate) fn retagged(mut expr: Expr, schema: &DFSchema) -> Result<Transformed<
         && let [value, Expr::Literal(ScalarValue::Int64(Some(scale)), _)] = f.args.as_mut_slice()
         && let Some(branches) = branches(value)
     {
-        let widths = branches
-            .iter()
-            .map(|b| Width::of_expr(b, schema))
-            .collect::<Result<Vec<_>>>()?;
-        if let Some(Width::Time(now) | Width::Ltz(now) | Width::Ntz(now)) =
-            widest(&widths, Rule::Conditional)
-            && i64::from(now) > *scale
-        {
-            *scale = i64::from(now);
+        // Only a branch that records a scale counts: a `DATE` cast to a
+        // timestamp records none, and would count as 9.
+        let mut now = *scale;
+        for branch in branches {
+            let (_, field) = branch.to_field(schema)?;
+            if recorded(&field)
+                && let Width::Time(s) | Width::Ltz(s) | Width::Ntz(s) = Width::of_field(&field)
+            {
+                now = now.max(i64::from(s));
+            }
+        }
+        if now > *scale {
+            *scale = now;
             return Ok(Transformed::yes(expr));
         }
     }
