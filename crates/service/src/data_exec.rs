@@ -31,6 +31,7 @@ use snowmock_storage::PartitionInfo;
 use crate::catalog_exec::{CatalogExec, Output};
 use crate::info_schema::{missing, no_privileges};
 use crate::stage_exec::Unseen;
+use crate::table_writes::TableWrites;
 use crate::txn::Writes;
 use crate::views::{self, Expanded, Full, Views};
 use crate::{Bind, Column};
@@ -829,6 +830,65 @@ impl CatalogExec<'_> {
         Ok(None)
     }
 
+    /// Lets this statement alone change `found`, until the guard is dropped,
+    /// and reads the table anew if another one had it meanwhile. The
+    /// statement's turn as a large one ends while it waits: the statement it
+    /// waits for can need one.
+    fn hold_table(
+        &self,
+        found: (Table, TableInput),
+        read: impl FnOnce(&ObjName) -> SfResult<(Table, TableInput)>,
+    ) -> SfResult<((Table, TableInput), TableWrites)> {
+        let turn = self.turn.take();
+        let had_turn = turn.is_some();
+        drop(turn);
+        let (held, waited) = TableWrites::hold(self.large, found.0.created_on);
+        if had_turn {
+            self.take_turn();
+        }
+        // It can also have changed between the read and now.
+        let name = &found.0;
+        let current = self
+            .store
+            .partitions((&name.database, &name.schema, &name.name))?;
+        let stale = waited
+            || !current
+                .iter()
+                .map(|p| &p.path)
+                .eq(found.1.partitions.iter().map(|p| &p.path));
+        // One that is gone by now is written to nowhere.
+        let now = if stale {
+            self.read_again(&found.0, &found.1.name, read)?
+        } else {
+            None
+        };
+        Ok((now.unwrap_or(found), held))
+    }
+
+    /// Writes `parts` in place of the partitions with the paths `read`; false
+    /// when the table has others by now, and nothing is written. On the `last`
+    /// attempt rows that were added meanwhile don't count: they stay, behind
+    /// `parts`, as if the statement had run before they were added. Call it
+    /// while no other session can write.
+    fn replace_read(
+        &self,
+        name: (&str, &str, &str),
+        read: Option<&[String]>,
+        mut parts: Vec<PartitionMeta>,
+        last: bool,
+    ) -> SfResult<bool> {
+        let Some(read) = read.filter(|_| last) else {
+            return self.store.replace_partitions(name, read, parts);
+        };
+        let current = self.store.partitions(name)?;
+        let paths: Vec<String> = current.iter().map(|p| p.path.clone()).collect();
+        if !read.iter().all(|path| paths.contains(path)) {
+            return Ok(false);
+        }
+        parts.extend(current.into_iter().filter(|p| !read.contains(&p.path)));
+        self.store.replace_partitions(name, Some(&paths), parts)
+    }
+
     /// Runs `write` for `table`, which the statement has read, by the name that
     /// it has now, while no other session changes a table. `None`, and nothing
     /// is written, when the table is gone. On Snowflake the statement succeeds
@@ -872,9 +932,15 @@ impl CatalogExec<'_> {
         let again = (how.replace() && !bound.tables().is_empty()).then(|| bound.clone());
         let mut next = Some(bound);
         let mut found = found;
-        for _ in 0..CHANGE_ATTEMPTS {
+        let mut _held = None;
+        if again.is_some() {
+            let (now, held) = self.hold_table(found, |name| self.insert_target(name))?;
+            (found, _held) = (now, Some(held));
+        }
+        for attempt in 1..=CHANGE_ATTEMPTS {
             let Some(bound) = next.take() else { break };
-            let (written, done) = self.write_rows(&found, columns, bound, how)?;
+            let last = attempt == CHANGE_ATTEMPTS;
+            let (written, done) = self.write_rows(&found, columns, bound, how, last)?;
             if written {
                 return Ok(done);
             }
@@ -898,6 +964,7 @@ impl CatalogExec<'_> {
         columns: &[String],
         bound: SqlQuery,
         how: &Rows,
+        last: bool,
     ) -> SfResult<(bool, Output)> {
         let mut positions = column_positions(target, columns)?;
         let bound = self
@@ -952,7 +1019,10 @@ impl CatalogExec<'_> {
             match how {
                 Rows::Replace => {
                     let read = read.as_deref();
-                    if !self.store.replace_partitions(name, read, parts)? {
+                    // Rows that are kept can be a COPY's, and the history that
+                    // names its files is emptied below.
+                    let last = last && self.store.loads(name)?.is_empty();
+                    if !self.replace_read(name, read, parts, last)? {
                         return Ok(false);
                     }
                     self.store.clear_loads(name)?;

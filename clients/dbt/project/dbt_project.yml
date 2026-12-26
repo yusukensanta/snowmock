@@ -1,0 +1,9 @@
+name: shop
+version: "1.0"
+profile: shop
+model-paths: [models]
+seed-paths: [seeds]
+snapshot-paths: [snapshots]
+# No microbatch model yet: it compares a DATE with a TIMESTAMP_TZ (#575).
+flags:
+  send_anonymous_usage_stats: false

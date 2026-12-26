@@ -733,6 +733,12 @@ fn tried_here(expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
 /// of a text, which reads it as a cast does, a division by zero, and a function
 /// outside its domain or with a pattern that isn't valid.
 fn tried_call(mut call: ScalarFunction, schema: &DFSchema) -> Result<Transformed<Expr>> {
+    if call.func.name() == "snowmock_to_boolean"
+        && let [_] = call.args.as_slice()
+    {
+        let text = call.args.remove(0);
+        return Ok(Transformed::yes(crate::to_boolean::words(text, true)));
+    }
     // The engine takes long to find the types in nested calls.
     if !matches!(
         call.func.name(),
@@ -1533,7 +1539,12 @@ fn call_class(call: &ScalarFunctionExpr, schema: &Schema) -> Class {
         "snowmock_div0" => Class::Edge,
         // Of a string, which may be no number.
         "snowmock_null_if_zero" if are(DataType::is_string) => Class::Number,
-        "snowmock_null_if_zero" | "snowmock_zero_if_null" | "snowmock_square" => Class::Plain,
+        // As the casts of a text that they stand for.
+        "snowmock_to_boolean" => Class::Number,
+        "snowmock_null_if_zero"
+        | "snowmock_zero_if_null"
+        | "snowmock_square"
+        | "snowmock_try_to_boolean" => Class::Plain,
         "snowmock_neg" | "snowmock_plus" if numbers => Class::Plain,
         _ if numbers && EDGE.contains(&name) => Class::Edge,
         "to_char"

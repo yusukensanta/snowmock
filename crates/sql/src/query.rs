@@ -214,6 +214,7 @@ impl VisitorMut for Normalize<'_> {
                 }
                 functions::refuse_unknown(f);
                 functions::default_frame(f);
+                functions::outer_null_treatment(f);
             }
             Expr::Like {
                 escape_char: None,

@@ -21,6 +21,7 @@
 
 mod aggregates;
 mod aliases;
+mod alter_actions;
 mod ambiguous;
 mod cluster;
 mod comment;

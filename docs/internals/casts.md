@@ -125,6 +125,8 @@ Recorded on a trial account (#109, 2026-12-14 and 2026-12-15):
   - A conversion to a date, time or timestamp written before its guard fails (`100040`, `100108`, `100035`). So does one guarded by `LIKE`, `LENGTH`, `UPPER` or `TRY_CAST`, even a guard written first, and one under `DISTINCT`, `GROUP BY`, `UNION ALL` or a window's `PARTITION BY` in the CTE.
   - A condition that compares with the outer query or the other side of a join doesn't guard one beside it: `y.k = x.k AND y.s::DATE = x.d` fails in `EXISTS`, `HAVING`, a scalar subquery, `JOIN` and `LEFT JOIN`, for numbers and division too.
 
+- A string is a boolean if it is `true`, `t`, `yes`, `y`, `on`, `1`, `false`, `f`, `no`, `n`, `off` or `0`, in any case and with white space around it; a part of a word such as `tr` fails (#600).
+
 ## How snowmock does it
 
 - `snowmock-sql` (`query.rs`, `engine_cast`) rewrites each cast's target while it normalises a query. A fixed-point name becomes the engine's `DECIMAL(p,s)`. Those names are `NUMBER`, `DECIMAL`, `NUMERIC` and `DEC`, with or without precision, plus `INT` and the other integer names. Tables store numbers as `DECIMAL` too. The engine knows no `NUMBER`, reads bare `DECIMAL` as `(38,10)`, and truncates when it casts to an integer; `DECIMAL(p,s)` rounds and checks precision as Snowflake does. `FLOAT` and its synonyms become `DOUBLE`, since the engine reads `FLOAT` and `REAL` as 32-bit.

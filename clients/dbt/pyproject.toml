@@ -1,0 +1,18 @@
+[project]
+name = "snowmock-dbt-e2e"
+version = "0"
+description = "A dbt project with the unmodified dbt-snowflake adapter against snowmock"
+requires-python = ">=3.12"
+# Pinned exactly: an adapter bump is a compatibility event (Renovate group
+# "snowflake clients").
+dependencies = ["dbt-core==1.12.8", "dbt-snowflake==1.12.6"]
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[tool.uv]
+package = false
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra --strict-markers"
