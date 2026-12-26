@@ -720,7 +720,8 @@ pub fn object_name(text: &str) -> SfResult<ObjName> {
     Ok(name)
 }
 
-/// A local path at the cursor: `file://...` up to whitespace, or in quotes.
+/// A local path at the cursor: `file://...` up to whitespace, or in quotes. A
+/// location in quotes can follow without a space, as the Node.js driver has it.
 fn file_url(s: &mut Scanner<'_>, statement: &str) -> SfResult<String> {
     s.skip();
     let url = if s.peek_char() == Some('\'') {
@@ -733,7 +734,11 @@ fn file_url(s: &mut Scanner<'_>, statement: &str) -> SfResult<String> {
         s.pos += end + 1;
         rest[..end].to_string()
     } else {
-        s.take_while(|c| !c.is_whitespace()).to_string()
+        let rest = s.rest();
+        let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        let end = rest[..end].find("'@").unwrap_or(end);
+        s.pos += end;
+        rest[..end].to_string()
     };
     if url.starts_with("file://") {
         Ok(url)
@@ -1192,6 +1197,15 @@ mod tests {
                     ("PARALLEL".into(), word("8")),
                     ("SOURCE_COMPRESSION".into(), word("gzip")),
                 ],
+            })
+        );
+        // What the Node.js driver sends for large array binds.
+        assert_eq!(
+            compiled("PUT file://1'@SYSTEM$BIND/a-b' overwrite=true"),
+            Compiled::Put(Put {
+                source: "file://1".into(),
+                location: PutLocation::Written(named(&["SYSTEM$BIND"], "a-b")),
+                options: vec![("OVERWRITE".into(), word("true"))],
             })
         );
         assert_eq!(

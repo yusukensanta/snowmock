@@ -42,21 +42,19 @@ describe("binds in INSERT and SELECT", () => {
     ]);
   });
 
-  it("binds inline above the driver's stage threshold", async () => {
-    // Above CLIENT_STAGE_ARRAY_BINDING_THRESHOLD cells (the driver's own
-    // default is 100000) the driver uploads binds to a stage instead, unless
-    // the server reports a higher threshold (#86).
-    const driverDefault = 100000;
+  it("uploads large array binds to a stage", async () => {
+    // From CLIENT_STAGE_ARRAY_BINDING_THRESHOLD cells on, 65280 as the server
+    // reports it at login, the driver uploads binds instead of sending them
+    // (#91). It falls back to inline binds when the upload fails, so the
+    // staged files show which way they went.
     await query(conn, "create table bulk (id int, name varchar)");
-    const rows = Array.from({ length: driverDefault / 2 + 1 }, (_, i) => [i, `n${i}`]);
+    const rows = Array.from({ length: 65280 / 2 + 1 }, (_, i) => [i, i % 3 ? `n${i}, "x"` : null]);
     const res = await query(conn, "insert into bulk (id, name) values (?, ?)", rows);
     expect(res.rows).toEqual([{ "number of rows inserted": rows.length }]);
-    // The stage path creates this before uploading (and falls back to inline
-    // binds when the upload fails), so its absence shows binds went inline.
-    const { rows: stages } = await query(conn, "show stages like 'SYSTEM$BIND'");
-    expect(stages).toEqual([]);
-    const { rows: counted } = await query(conn, "select count(*) n, max(id) m from bulk");
-    expect(counted).toEqual([{ N: rows.length, M: rows.length - 1 }]);
+    const { rows: files } = await query(conn, "list @SYSTEM$BIND");
+    expect(files.length).toBeGreaterThan(0);
+    const { rows: read } = await query(conn, "select id, name from bulk order by id");
+    expect(read.map((r) => [r.ID, r.NAME])).toEqual(rows);
   });
 
   it("reports a missing bind", async () => {
