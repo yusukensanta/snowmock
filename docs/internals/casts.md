@@ -110,6 +110,7 @@ Recorded on a trial account (#109, 2026-12-14 and 2026-12-15):
 - `TO_NUMBER` takes a string, a number, a boolean, a `VARIANT` and `NULL`; `TO_DOUBLE` takes no boolean, though one in a `VARIANT`. Anything else is `001007`.
   - `TRY_TO_…` takes a string, or a value that already has the target type: `TRY_TO_NUMBER(n)` of a `NUMBER(38,0)` and `TRY_TO_DOUBLE(f)` of a `FLOAT` are the value. Another type is `001065`, which names `TRY_CAST`, a literal `NULL` included. `TRY_CAST` follows the same rule.
 - A second argument that is a string is a number format, and the value has to be a string then (`001045`); the precision and scale follow it (recorded 2026-12-26, #650; `crates/service/tests/recorded/number_formats.lst`).
+- `TO_CHAR` of a `NUMBER` with a format (recorded 2026-12-26; `crates/service/tests/number_formats_written.rs`): digits stand right-aligned in the format's positions, with a place for the sign, which stands before the first digit that shows, then `$`. A `9` after the point leaves a space for a trailing zero, a `0` keeps it, and a group separator shows only after a digit. A value with too many digits is `#` in every position. `FM` takes the padding away, `B` hides a whole part of zero, `%` multiplies by 100, `MI` is a fixed place and `S` a sign of both kinds. A wrong format is `100138` (`22007`); a string or a boolean takes no format (`000939`). Snowflake refuses one after a literal `NULL` too, where snowmock gives `NULL`, as for a `NULL` bind.
   - `9` is a digit and `0` one from which on every digit is required: `'0999'` takes `0012` and not `012`. At least one digit stands before the point. After the point, digits are required up to the last `0` (`'999.00'` takes `1.20`, not `1.2`), and the point may be missing if none is.
   - `,` or `G` may be left out, but stands where the format has it, counted from the point. `.` or `D` is the point.
   - `$` has to be there. Without `S` or `MI`, a sign comes before everything (`-$5`). `S` requires a sign and `MI` allows a minus, where they are written. Spaces around the number, and after a sign or `$` before it, are skipped; a space in the format asks for one in the text.
@@ -303,7 +304,7 @@ Recorded on a trial account (#109, 2026-12-14 and 2026-12-15):
 - Of the functions with a format string (#355):
   - A `%` in a format to write fails with `SNOWMOCK-0001`. Snowflake writes `%-y` for `%Y` and `%-y-03` for `%Y-%m`.
   - Snowflake leaves `FF9` empty for `1969-12-31 23:59:59.999999999`, though not `FF3` (recorded once); snowmock writes the digits.
-  - Writing with a number format (`TO_CHAR(12.5, '999.99')`), `TO_TIMESTAMP(1.5, 3)` and `TO_TIMESTAMP_TZ` of a number fail with `SNOWMOCK-0001`.
+  - `TO_TIMESTAMP(1.5, 3)` and `TO_TIMESTAMP_TZ` of a number fail with `SNOWMOCK-0001`.
   - `TRY_TO_DATE(NULL)` is `NULL`; Snowflake rejects the literal (`001065`).
   - `TWO_DIGIT_CENTURY_START` has no effect.
   - In a `VALUES` list with one row, `TO_TIMESTAMP(5)` and `5.5::TIMESTAMP_NTZ` have scale 9, where Snowflake gives 0 and 1 (recorded). `002023` names scale 9 for such a cell, too.
@@ -311,7 +312,7 @@ Recorded on a trial account (#109, 2026-12-14 and 2026-12-15):
   - `GROUPING(TO_CHAR(…))` fails with a plain `GROUP BY`, as with other functions that give text; with `ROLLUP` and `CUBE` it works.
   - An offset of a day or more, such as `+99`, is kept as on Snowflake, but the Python connector can't show it.
   - The call in the messages of `001007` is as the engine prints it.
-- Of the number formats, what isn't recorded is `SNOWMOCK-0001`: text or punctuation between the digits (`'99-99'`, `'9 9'`), `$` before `S` or `MI`, a sign beside a literal, a literal in another case than the text's, a separator first or after the point, and other punctuation. `TO_CHAR` takes no number format yet.
+- Of the number formats, what isn't recorded is `SNOWMOCK-0001`: text or punctuation between the digits (`'99-99'`, `'9 9'`), `$` before `S` or `MI`, a sign beside a literal, a literal in another case than the text's, a separator first or after the point, and other punctuation. `TO_CHAR` writes a `NUMBER` in a narrower set: `FLOAT` values, `X`, `TME`, `EEEE`, a format without a digit before the point, and `FM` anywhere but at the start (literals apart) are `SNOWMOCK-0001` too.
 - Of `TO_NUMBER`, `TO_DOUBLE` and the `TRY_` forms (#650): a precision of 0 is `SNOWMOCK-0001`. The messages of `001007`, `001015` and `001016` show an expression as the engine prints it.
 - A filter on a `FLOAT` column cast to `NUMBER` reads every micro-partition: the statistics would be rounded as the engine rounds, which isn't Snowflake's way.
 - `'1e40'::NUMBER` is `100039`, where Snowflake has `100038`.

@@ -4,13 +4,61 @@
 use snowmock_catalog::information_schema;
 use snowmock_catalog::show::{self, SHOW_TERSE, ShowFilter};
 use snowmock_catalog::{ObjectKey, Table, model::does_not_exist, typed};
-use snowmock_core::{SfError, SfResult, Value};
-use snowmock_sql::{Compiled, ShowColumnsIn, ShowScope};
+use snowmock_core::{SfError, SfResult, SfType, Value};
+use snowmock_sql::{Compiled, ObjName, ShowColumnsIn, ShowScope};
 
 use crate::catalog_exec::{CatalogExec, Output};
 use crate::views;
 
 impl CatalogExec<'_> {
+    /// `DESCRIBE DATABASE` and `DESCRIBE SCHEMA`: when each of the schemas of
+    /// a database, or of the tables and views of a schema, was created, its
+    /// name and what it is (recorded 2026-12-26).
+    pub(crate) fn describe_container(&mut self, schema: bool, name: ObjName) -> SfResult<Output> {
+        let filter = ShowFilter::default();
+        let mut shown = if schema {
+            self.show_relations(ShowScope::Schema(name), &filter)?
+        } else {
+            self.run(Compiled::ShowSchemas {
+                scope: ShowScope::Database(name),
+                filter,
+            })?
+        };
+        let places = ["created_on", "name", "kind"].map(|column| {
+            let at = shown.columns.iter().position(|c| c.name == column);
+            (column, at)
+        });
+        let rows = shown
+            .rows
+            .iter()
+            .map(|row| {
+                places
+                    .iter()
+                    .map(|(column, at)| match (*column, at) {
+                        ("kind", None) => Value::text("SCHEMA"),
+                        ("kind", Some(at)) if row[*at] != Value::text("VIEW") => {
+                            Value::text("TABLE")
+                        }
+                        (_, at) => at.map_or(Value::Null, |at| row[at].clone()),
+                    })
+                    .collect()
+            })
+            .collect();
+        let columns = places.map(|(name, at)| {
+            at.map_or_else(
+                || crate::Column {
+                    name: name.into(),
+                    ty: SfType::TEXT,
+                    nullable: true,
+                },
+                |at| shown.columns[at].clone(),
+            )
+        });
+        shown.columns = columns.into();
+        shown.rows = rows;
+        Ok(shown)
+    }
+
     pub(crate) fn show_relations(&self, scope: ShowScope, filter: &ShowFilter) -> SfResult<Output> {
         let (database, schema) = self.show_location(scope, "SHOW OBJECTS")?;
         Ok(Output::show(show::show_relations(
@@ -388,5 +436,31 @@ mod tests {
         assert_eq!(s.show("show columns in table", "column_name").len(), 6);
         // A view's columns are those it was created with.
         assert_eq!(s.show("show columns in view v", "column_name"), ["X"]);
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod container_tests {
+    use crate::stage_exec::tests::Fixture;
+
+    #[test]
+    fn a_database_and_a_schema_are_described_by_what_they_hold() {
+        let f = Fixture::new();
+        f.run("create database dd");
+        f.run("create schema dd.s");
+        f.run("create transient table dd.s.t (x int)");
+        f.run("create view dd.s.a as select 1 x");
+        f.run("create stage dd.s.st");
+        let shown = |sql: &str| -> Vec<String> {
+            f.texts(sql).iter().map(|row| row[1..].join("|")).collect()
+        };
+        assert_eq!(shown("desc schema dd.s"), ["A|VIEW", "T|TABLE"]);
+        assert_eq!(
+            shown("describe database dd"),
+            ["INFORMATION_SCHEMA|SCHEMA", "PUBLIC|SCHEMA", "S|SCHEMA"]
+        );
+        assert_eq!(f.error("desc schema dd.nope").code, "002003");
+        assert_eq!(f.error("desc database nope").code, "002003");
     }
 }

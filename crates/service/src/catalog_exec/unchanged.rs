@@ -60,6 +60,10 @@ impl CatalogExec<'_> {
                 let key = self.object_key(ty, name, signature.clone(), "CREATE")?;
                 *mode != CreateMode::Replace && self.store.object(&key)?.is_some()
             }
+            Compiled::CloneObject(clone) => {
+                let key = self.object_key(clone.ty, &clone.name, String::new(), "CREATE")?;
+                clone.mode != CreateMode::Replace && self.store.object(&key)?.is_some()
+            }
             Compiled::Drop {
                 kind: DropKind::Table,
                 name,

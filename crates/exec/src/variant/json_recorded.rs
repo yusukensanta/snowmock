@@ -663,7 +663,7 @@ fn a_file_goes_on_after_its_broken_values() {
     for (strip, text, values, errors) in BROKEN_FILES {
         let file = text.replace('~', "\n").replace('#', "\\");
         let mut found = Vec::new();
-        read_values(&file, Duplicates::Reject, *strip, &mut |value| {
+        read_values(&file, Duplicates::Reject, *strip, &mut |value, _| {
             if let Err(e) = value {
                 let Broken {
                     line, character, ..
