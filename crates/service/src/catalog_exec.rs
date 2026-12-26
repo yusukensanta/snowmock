@@ -509,6 +509,7 @@ impl CatalogExec<'_> {
         }
         match compiled {
             Compiled::ConstSelect(_) => Err(SfError::internal("constant SELECT sent to catalog")),
+            Compiled::Explain { .. } => Err(SfError::internal("EXPLAIN sent to catalog")),
             Compiled::SetVariables(_)
             | Compiled::SetVariablesFromQuery { .. }
             | Compiled::UnsetVariables(_)

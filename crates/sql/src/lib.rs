@@ -36,6 +36,7 @@ mod dml;
 mod dml_errors;
 mod double_dot;
 mod dynamic;
+mod explain;
 mod flatten;
 mod functions;
 mod generic;
@@ -499,6 +500,13 @@ pub struct ContainerClone {
 /// A compiled statement.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Compiled {
+    /// `EXPLAIN [USING <format>] <statement>`: the statement is not run.
+    Explain {
+        /// The form of the answer.
+        format: ExplainFormat,
+        /// The statement it is about.
+        statement: Box<Compiled>,
+    },
     /// A `CREATE ... COPY GRANTS`: the statement inside, whose object keeps
     /// the grants of the one it replaces, or takes those of its source.
     CopyGrants(Box<Compiled>),
@@ -849,6 +857,17 @@ impl Compiled {
     }
 }
 
+/// The form of an `EXPLAIN`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExplainFormat {
+    /// One row for each operator.
+    Tabular,
+    /// One row with a JSON document.
+    Json,
+    /// One row with a text.
+    Text,
+}
+
 /// Compiles one SQL statement.
 ///
 /// # Errors
@@ -872,6 +891,9 @@ pub fn compile(sql: &str) -> SfResult<Compiled> {
             (*transient, *comment) = (options.transient, options.comment);
         }
         return Ok(compiled);
+    }
+    if let Some(explain) = explain::compile(sql) {
+        return explain;
     }
     if let Some(begin) = transaction::compile(sql) {
         return Ok(begin);

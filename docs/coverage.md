@@ -562,7 +562,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`EXECUTE TASK`](https://docs.snowflake.com/en/sql-reference/sql/execute-task) | Not supported |
 | [`EXECUTE TASK GRAPH`](https://docs.snowflake.com/en/sql-reference/sql/execute-task-graph) | Not supported |
 | [`EXPERIMENT (CREATE / EXECUTE / SHOW / DROP)`](https://docs.snowflake.com/en/sql-reference/sql/experiment) | Not supported |
-| [`EXPLAIN`](https://docs.snowflake.com/en/sql-reference/sql/explain) | Not supported |
+| [`EXPLAIN`](https://docs.snowflake.com/en/sql-reference/sql/explain) | Emulated |
 | [`GET`](https://docs.snowflake.com/en/sql-reference/sql/get) | Emulated |
 | [`GRANT <privilege> ... TO SHARE`](https://docs.snowflake.com/en/sql-reference/sql/grant-privilege-share) | Not supported |
 | [`GRANT <privileges> ... TO APPLICATION`](https://docs.snowflake.com/en/sql-reference/sql/grant-privilege-application) | Not supported |

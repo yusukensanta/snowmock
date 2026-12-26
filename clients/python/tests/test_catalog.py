@@ -77,3 +77,12 @@ def test_get_ddl_makes_the_table_again(connect):
         cur.execute("drop table t")
         cur.execute(text)
         assert cur.execute("select get_ddl('table', 't')").fetchone()[0] == text
+
+
+def test_explain_runs_nothing(connect):
+    with connect() as conn, conn.cursor() as cur:
+        cur.execute("create or replace database py_explain")
+        cur.execute("create table t (a int)")
+        cur.execute("explain insert into t values (1)")
+        assert [c.name for c in cur.description][:2] == ["step", "id"]
+        assert cur.execute("select count(*) from t").fetchone() == (0,)

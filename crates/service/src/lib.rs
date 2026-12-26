@@ -22,6 +22,9 @@ mod data_exec;
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod detect_tests;
+mod explain;
+#[cfg(test)]
+mod explain_tests;
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod format_tests;
@@ -337,9 +340,10 @@ impl StatementKind {
     /// The kind of a compiled statement.
     pub(crate) fn of(compiled: &Compiled) -> Self {
         match compiled {
-            Compiled::ConstSelect(_) | Compiled::Query(_) | Compiled::InferSchema(_) => {
-                Self::Select
-            }
+            Compiled::ConstSelect(_)
+            | Compiled::Query(_)
+            | Compiled::InferSchema(_)
+            | Compiled::Explain { .. } => Self::Select,
             Compiled::Insert { .. } | Compiled::InsertOverwrite { .. } => Self::Insert,
             Compiled::MultiInsert(_) => Self::MultiInsert,
             Compiled::Merge(merge) => match merge.statement {
@@ -1087,10 +1091,15 @@ impl Service {
                     table_options,
                 };
                 let around = (session.user.as_str(), &self.stages, &session.txn);
-                let ran = if matches!(other, Compiled::Unload(_)) {
-                    unload::run(&mut exec, other, around, mode, &query_id)
-                } else {
-                    grant_exec::run(&mut exec, other, around, mode, &session.account)
+                let ran = match other {
+                    // Nothing runs, so no transaction begins or ends.
+                    Compiled::Explain { format, statement } => exec
+                        .explain(format, *statement, mode == Mode::Describe)
+                        .map(|out| (out, None)),
+                    other @ Compiled::Unload(_) => {
+                        unload::run(&mut exec, other, around, mode, &query_id)
+                    }
+                    other => grant_exec::run(&mut exec, other, around, mode, &session.account),
                 };
                 if changes_rows {
                     record_own_transaction(&session.txn, ran.as_ref().err(), now);

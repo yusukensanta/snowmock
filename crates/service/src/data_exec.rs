@@ -39,6 +39,7 @@ use crate::{Bind, Column};
 
 mod insert_multi;
 mod merge;
+pub(crate) use merge::actions;
 #[cfg(test)]
 pub(crate) mod replaced_tests;
 
@@ -584,7 +585,7 @@ impl CatalogExec<'_> {
     /// Fills in placeholders for a describe request: the binds that were
     /// sent (an array's first element), NULL for the rest. Only the result's
     /// shape is wanted, and drivers describe before they have values.
-    fn described(&self, query: &SqlQuery) -> SfResult<SqlQuery> {
+    pub(crate) fn described(&self, query: &SqlQuery) -> SfResult<SqlQuery> {
         let query = &self.with_variables(query)?;
         let bound = query.bind(&|pos, _| match self.binds.get(&pos) {
             Some(bind) => bind_literal(bind, bind.array.as_ref().map(|_| 0)),
@@ -796,6 +797,29 @@ impl CatalogExec<'_> {
 
     /// [`Self::describe_query`] for a statement that changes `target`, which is
     /// loaded already.
+    /// The columns of a query and the tables it reads, from planning alone.
+    pub(crate) fn described_with_tables(
+        &self,
+        query: &SqlQuery,
+    ) -> SfResult<(Vec<snowmock_exec::ResultColumn>, Vec<TableInput>)> {
+        let query = self.described(query)?;
+        let (sql, tables) = self.prepare(&query, "SELECT", None)?;
+        let planning = self.planning(stack_for(&sql, &tables));
+        let time = self.statement_time();
+        let columns = self
+            .engine
+            .describe_as(&sql, tables.clone(), time, planning)?;
+        Ok((columns, tables))
+    }
+
+    /// Has the engine plan `sql` without running it.
+    pub(crate) fn planned(&self, sql: &str, tables: Vec<TableInput>) -> SfResult<()> {
+        let planning = self.planning(stack_for(sql, &tables));
+        let time = self.statement_time();
+        self.engine.describe_as(sql, tables, time, planning)?;
+        Ok(())
+    }
+
     fn describe_with(&self, query: &SqlQuery, target: Option<&TableInput>) -> SfResult<Output> {
         let query = self.described(query)?;
         let (sql, tables) = self.prepare(&query, "SELECT", target)?;
@@ -1501,7 +1525,7 @@ fn rows_inserted_column() -> Column {
 /// # Errors
 /// `000904` for a column the table does not have, `002025` for one that is
 /// named twice.
-fn column_positions(target: &Table, columns: &[String]) -> SfResult<Vec<usize>> {
+pub(crate) fn column_positions(target: &Table, columns: &[String]) -> SfResult<Vec<usize>> {
     if columns.is_empty() {
         return Ok((0..target.columns.len()).collect());
     }
