@@ -2395,8 +2395,7 @@ pub(crate) fn transaction(
         // The session's own state.
         Compiled::Use(_) | Compiled::ShowParameters { .. } => Ok(None),
         _ => {
-            let autocommit = parameters::effective(exec.session_parameters, "AUTOCOMMIT");
-            if autocommit.as_deref() == Some("false") {
+            if !crate::autocommit(exec.session_parameters) {
                 txn.begin()?;
             }
             Ok(None)

@@ -435,6 +435,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn responses_report_the_session_s_autocommit() {
+        let reported = |res: &Value| {
+            let parameters = res["data"]["parameters"].as_array().unwrap();
+            let found = parameters.iter().find(|p| p["name"] == "AUTOCOMMIT");
+            found.map_or(Value::Null, |p| p["value"].clone())
+        };
+        let app = app();
+        for (sent, expected) in [(json!({}), true), (json!({"AUTOCOMMIT": false}), false)] {
+            let login = json!({"data": {
+                "LOGIN_NAME": "alice", "PASSWORD": "x", "SESSION_PARAMETERS": sent
+            }});
+            let uri = "/session/v1/login-request?requestId=1";
+            let res = call(&app, uri, None, Some(login)).await;
+            // A boolean: the JDBC driver casts it to one.
+            assert_eq!(reported(&res), expected, "{res}");
+            let token = res["data"]["token"].as_str().unwrap().to_string();
+            for (text, expected) in [
+                ("select 1", expected),
+                ("alter session set autocommit = false", false),
+                ("alter session set autocommit = true", true),
+            ] {
+                let res = sql(&app, &token, text).await;
+                assert_eq!(reported(&res), expected, "{text}: {res}");
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn session_parameters_sent_at_login_show_at_session_level() {
         let app = app();
         let res = call(

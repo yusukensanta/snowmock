@@ -73,7 +73,6 @@ References: [Parameters](https://docs.snowflake.com/en/sql-reference/parameters)
   - With two wrong types in one statement, which one Snowflake names follows no order we could tell; snowmock names the first by parameter name.
   - For two spellings of one name, Snowflake's winner was not always the later one.
   - Words other than `ON` and `SELECT` that Snowflake reserves are read as strings. A path written without quotes (`America/New_York`) is a syntax error on both, with fewer lines in snowmock's message.
-  - A response reports `TIMEZONE` but not `AUTOCOMMIT`, which Snowflake also sends.
   - `SHOW PARAMETERS IN SESSION` lists `MAX_CONCURRENCY_LEVEL`, which Snowflake doesn't list there (not new).
 - The `TIMEZONE` part is described under **Time zone** above. Recorded on Snowflake but not yet in snowmock:
   - `NOW()` is accepted as `CURRENT_TIMESTAMP`; Snowflake has no `NOW` (`002139`).
