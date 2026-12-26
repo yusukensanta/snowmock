@@ -905,6 +905,19 @@ fn is_session(c: &Cursor<'_>) -> bool {
     c.word_at(0).as_deref() == Some("SESSION") && c.word_at(1).as_deref() != Some("POLICY")
 }
 
+/// Snowflake takes no `IF EXISTS` where a view is made secure or not
+/// (recorded 2026-12-26).
+fn no_if_exists(ty: &ObjectType, if_exists: bool) -> SfResult<()> {
+    if ty.name == "VIEW" && if_exists {
+        return Err(SfError::new(
+            "000002",
+            "0A000",
+            "Unsupported feature 'IF EXISTS in ALTER VIEW SET/UNSET SECURE'.",
+        ));
+    }
+    Ok(())
+}
+
 /// The types that `ALTER ... SET SECURE` is for.
 const SECURABLE: &[&str] = &[
     "VIEW",
@@ -1006,7 +1019,7 @@ fn alter(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
     if let Some(altered) = crate::cluster::alter_table(c) {
         return Some(Ok(altered));
     }
-    if let Some(commented) = comment::alter_table(c) {
+    if let Some(commented) = comment::alter_table(c).or_else(|| comment::alter_view_columns(c)) {
         return Some(Ok(commented));
     }
     let ty = match type_after(c, Verb::Alter)? {
@@ -1034,9 +1047,11 @@ fn alter(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
             ObjectAlter::Set(props)
         } else if SECURABLE.contains(&ty.name) && c.eat(&["SET", "SECURE"]) {
             end(c)?;
+            no_if_exists(ty, if_exists)?;
             ObjectAlter::Secure(true)
         } else if SECURABLE.contains(&ty.name) && c.eat(&["UNSET", "SECURE"]) {
             end(c)?;
+            no_if_exists(ty, if_exists)?;
             ObjectAlter::Secure(false)
         } else if c.word_at(0).as_deref() == Some("SET") && matches!(c.peek_at(2), Some(Token::Eq))
         {

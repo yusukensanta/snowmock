@@ -235,6 +235,8 @@ pub enum TableChange {
     SetComment(Option<String>),
     /// `ALTER [COLUMN] <c> COMMENT '…' [, …]`, or `COMMENT ON COLUMN`.
     CommentColumns(Vec<ColumnComment>),
+    /// The same as `ALTER VIEW` has it, which changes a view or a table.
+    ViewColumnComments(Vec<ColumnComment>),
     /// `CLUSTER BY (...)`.
     ClusterBy(ClusterKey),
     /// `DROP CLUSTERING KEY`.
