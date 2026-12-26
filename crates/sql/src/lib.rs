@@ -1128,8 +1128,8 @@ mod tests {
                 "create temporary table t (a int)",
             ),
             (
-                "create scoped temporary table t as select ?",
-                "create temporary table t as select ?",
+                "create scoped temporary table t as select ? a",
+                "create        temporary table t as select ? a",
             ),
             (
                 "CREATE OR REPLACE SCOPED TEMP TABLE t AS SELECT 1 a",
@@ -1158,7 +1158,7 @@ mod tests {
         ] {
             assert!(compile(sql).is_err(), "{sql}");
         }
-        let sql = "create scoped temporary table t as select ?";
+        let sql = "create scoped temporary table t as select ? a";
         assert_eq!(bind_count(sql), 1);
         assert!(script::creates_table(sql));
     }
