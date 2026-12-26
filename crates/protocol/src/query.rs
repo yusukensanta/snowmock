@@ -55,6 +55,10 @@ pub struct QueryRequest {
     /// Bind variables by position.
     #[serde(default)]
     pub bindings: Option<BTreeMap<String, Binding>>,
+    /// Where the driver has uploaded array binds as CSV files, instead of
+    /// sending `bindings`: `@SYSTEM$BIND/<id>`.
+    #[serde(default)]
+    pub bind_stage: Option<String>,
     /// Statement-level parameters, such as `MULTI_STATEMENT_COUNT`.
     #[serde(default)]
     pub parameters: BTreeMap<String, serde_json::Value>,
@@ -347,6 +351,17 @@ mod tests {
         assert_eq!(b["1"].value, BindValue::Scalar(Some("42".into())));
         assert_eq!(b["2"].value, BindValue::Scalar(None));
         assert!(!req.async_exec);
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn parses_a_bind_stage() {
+        let req: QueryRequest = serde_json::from_str(
+            r#"{"sqlText":"insert into t values (?)","bindStage":"@SYSTEM$BIND/1"}"#,
+        )
+        .unwrap();
+        assert_eq!(req.bind_stage.as_deref(), Some("@SYSTEM$BIND/1"));
+        assert_eq!(req.bindings, None);
     }
 
     #[test]
