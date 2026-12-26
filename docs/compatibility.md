@@ -66,6 +66,7 @@ How far each Snowflake command and function is supported is tracked in `registry
 - `ORDER BY` or `LIMIT` after the rows of an `INSERT … VALUES` is `001003`, as on Snowflake (recorded 2026-12-26, #764), and so are `OFFSET` and `FETCH` (not recorded). Up to v0.14.13 they were dropped and every row was inserted.
 - `COUNT(DISTINCT a, b)` counts the combinations without a NULL (recorded 2026-12-26, #720). With a `TIMESTAMP_TZ` or a random value among them it fails with `SNOWMOCK-0001`. Up to v0.14.13 `COUNT(DISTINCT x)` of a `FLOAT` counted `0` and `-0` as two, and both kinds of NaN.
 - `COUNT(DISTINCT *)` fails with `000002`, as on Snowflake (recorded 2026-12-26, #780). Up to v0.14.13 it returned 1.
+- `EXCEPT DISTINCT`, `INTERSECT DISTINCT`, `MINUS DISTINCT` and an `OFFSET` without `LIMIT` or `FETCH` are `001003`, as on Snowflake (recorded 2026-12-26, #795). Up to v0.14.13 they ran.
 - `IS [NOT] NULL` of an expression that can fail fails with its error; up to v0.14.13 it answered without computing it over NOT NULL columns (#599).
 - `FILTER`, `TRANSFORM` and `REDUCE` work with lambdas ([functions](internals/functions.md)); an aggregate inside a lambda is refused with another code than Snowflake's.
 - Up to v0.14.13 an aggregate of a column and of its cast in one `SELECT` (`AVG(i), AVG(i::FLOAT)`) was refused, and `MEDIAN` of an integer was a `FLOAT` (#644). `GROUP BY` of keys that differ only by their casts (`v::INT, v::FLOAT`) was refused too (#671).

@@ -1,0 +1,38 @@
+> SELECT 1 EXCEPT DISTINCT SELECT 2
+ERR 1003 42000 SQL compilation error:
+syntax error line 1 at position 16 unexpected 'DISTINCT'.
+snowmock: ERR 1003 42000 SQL compilation error:
+syntax error unexpected 'DISTINCT'.
+
+> SELECT 1 INTERSECT DISTINCT SELECT 2
+ERR 1003 42000 SQL compilation error:
+syntax error line 1 at position 19 unexpected 'DISTINCT'.
+snowmock: ERR 1003 42000 SQL compilation error:
+syntax error unexpected 'DISTINCT'.
+
+> SELECT 1 UNION DISTINCT SELECT 2 ORDER BY 1
+[{"1":1},{"1":2}]
+
+> SELECT x FROM VALUES (1),(2) t(x) ORDER BY x OFFSET 1
+ERR 1003 42000 SQL compilation error:
+syntax error line 1 at position 53 unexpected '<EOF>'.
+snowmock: ERR 1003 42000 SQL compilation error:
+syntax error unexpected '<EOF>'.
+
+> SELECT x FROM VALUES (1),(2) t(x) OFFSET 1
+ERR 1003 42000 SQL compilation error:
+syntax error line 1 at position 42 unexpected '<EOF>'.
+snowmock: ERR 1003 42000 SQL compilation error:
+syntax error unexpected '<EOF>'.
+
+> SELECT x FROM VALUES (1),(2) t(x) ORDER BY x LIMIT NULL OFFSET 1
+[{"X":2}]
+
+> SELECT x FROM VALUES (1),(2) t(x) ORDER BY x OFFSET 1 FETCH NULL
+[{"X":2}]
+
+> SELECT 1 MINUS DISTINCT SELECT 2
+ERR 1003 42000 SQL compilation error:
+syntax error line 1 at position 15 unexpected 'DISTINCT'.
+snowmock: ERR 1003 42000 SQL compilation error:
+syntax error unexpected 'DISTINCT'.
