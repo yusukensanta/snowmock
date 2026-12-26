@@ -364,8 +364,7 @@ pub struct QueryOutcome {
     /// The session's effective `AUTOCOMMIT`, which drivers take over as their
     /// connection's.
     pub autocommit: bool,
-    /// For a `PUT` or a `GET` that found files: the transfer the driver is to
-    /// make. The statement has no rows of its own then; the driver reports
+    /// For a `PUT` or a `GET`: the transfer the driver is to make. The statement has no rows of its own then; the driver reports
     /// what it transferred.
     pub transfer: Option<Transfer>,
 }
