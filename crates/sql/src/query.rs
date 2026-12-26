@@ -17,6 +17,7 @@ use crate::ctes::Ctes;
 use crate::default_value::EngineExpr;
 use crate::flatten;
 use crate::functions;
+use crate::getnextval;
 use crate::limits::{self, Budget};
 use crate::placeholder::{Placeholder, Positions};
 use crate::print::sql_text;
@@ -152,6 +153,7 @@ impl VisitorMut for Normalize<'_> {
     }
 
     fn pre_visit_select(&mut self, select: &mut Select) -> ControlFlow<()> {
+        getnextval::from(&mut select.from);
         for from in &mut select.from {
             canon_using(from);
             flatten::joins(from);
@@ -167,6 +169,7 @@ impl VisitorMut for Normalize<'_> {
 
     fn pre_visit_table_factor(&mut self, factor: &mut TableFactor) -> ControlFlow<()> {
         flatten::factor(factor);
+        getnextval::factor(factor);
         if let TableFactor::NestedJoin {
             table_with_joins, ..
         } = factor
@@ -2418,6 +2421,25 @@ impl SqlQuery {
     #[must_use]
     pub fn sequence_candidates(&self) -> Vec<ObjName> {
         crate::sequence::candidates(&*self.query)
+    }
+
+    /// The sequences of the query's `TABLE(GETNEXTVAL(…))`, each with the
+    /// place of its name: each has to be a sequence.
+    #[must_use]
+    pub fn required_sequences(&self) -> Vec<(ObjName, sqlparser::tokenizer::Location)> {
+        getnextval::required(&*self.query)
+    }
+
+    /// The query with the sequences of its `TABLE(GETNEXTVAL(…))` for which
+    /// `resolve` gives one.
+    #[must_use]
+    pub fn with_required_sequences(
+        &self,
+        resolve: &dyn Fn(&ObjName) -> Option<crate::sequence::SequenceName>,
+    ) -> Self {
+        let mut out = self.clone();
+        getnextval::replace(&mut *out.query, resolve);
+        out
     }
 
     /// The relations of the query's FROM clauses, whose columns `<name>.NEXTVAL`

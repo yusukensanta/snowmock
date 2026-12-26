@@ -276,6 +276,8 @@ impl CatalogExec<'_> {
         action: &str,
         target: Option<&TableInput>,
     ) -> SfResult<(String, Vec<TableInput>)> {
+        let per_row = self.with_getnextval(query)?;
+        let query = per_row.as_ref().unwrap_or(query);
         let sequenced = self.with_sequences(query, target);
         let query = sequenced.as_ref().unwrap_or(query);
         let expanded = self.with_views(query, action, target.map(|t| &t.name))?;

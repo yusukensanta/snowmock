@@ -77,6 +77,7 @@ mod now;
 mod null_args;
 mod number_funcs;
 mod outer_refs;
+mod per_row;
 mod percentile;
 mod plan_widths;
 mod random;
@@ -821,6 +822,8 @@ fn optimizer_rules(time_zone: &str) -> Vec<Arc<dyn OptimizerRule + Send + Sync>>
     // Before the engine takes a `BETWEEN` apart, or moves a condition before its guard.
     rules.insert(0, Arc::new(lazy::KeepBetween));
     rules.insert(1, Arc::new(chains::KeepChains));
+    // Before anything moves a join's conditions or its sides.
+    rules.insert(0, Arc::new(per_row::ValuePerRow));
     // Each time before the engine computes constants, or `long` does.
     let read = Arc::new(ltz::ReadConstants::new(time_zone));
     let mut all: Vec<Arc<dyn OptimizerRule + Send + Sync>> = Vec::with_capacity(rules.len() + 1);
@@ -1035,7 +1038,10 @@ fn register_aggregates(ctx: &mut SessionContext) -> SfResult<()> {
     SessionContext::register_udaf(ctx, sum::function(sum::Use::Total));
     SessionContext::register_udaf(ctx, median::function());
     SessionContext::register_udaf(ctx, percentile::function());
-    for function in variance::functions() {
+    for function in variance::functions()
+        .into_iter()
+        .chain(variance::deviations())
+    {
         SessionContext::register_udaf(ctx, function);
     }
     for function in events::functions() {

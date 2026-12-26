@@ -16,6 +16,7 @@ use arrow::datatypes::{
 };
 use datafusion::common::{ScalarValue, internal_err};
 use datafusion::error::{DataFusionError, Result};
+use datafusion::functions_aggregate::stddev::{stddev_pop_udaf, stddev_udaf};
 use datafusion::functions_aggregate::variance::{var_pop_udaf, var_samp_udaf};
 use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
 use datafusion::logical_expr::{
@@ -23,6 +24,7 @@ use datafusion::logical_expr::{
 };
 use snowmock_core::SfError;
 
+use crate::aggregates::coerced;
 use crate::percentile;
 
 const PRECISION: u8 = 38;
@@ -44,6 +46,72 @@ pub(crate) fn functions() -> [AggregateUDF; 2] {
             signature: Signature::user_defined(Volatility::Immutable),
         })
     })
+}
+
+/// `STDDEV` and `STDDEV_POP`: the engine's, which also read a string as a `FLOAT`.
+pub(crate) fn deviations() -> [AggregateUDF; 2] {
+    [stddev_udaf(), stddev_pop_udaf()].map(|engine| {
+        AggregateUDF::from(Deviation {
+            engine,
+            signature: Signature::user_defined(Volatility::Immutable),
+        })
+    })
+}
+
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct Deviation {
+    engine: Arc<AggregateUDF>,
+    signature: Signature,
+}
+
+impl AggregateUDFImpl for Deviation {
+    fn name(&self) -> &str {
+        self.engine.name()
+    }
+
+    fn aliases(&self) -> &[String] {
+        self.engine.aliases()
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn coerce_types(&self, types: &[DataType]) -> Result<Vec<DataType>> {
+        if let [ty] = types
+            && ty.is_string()
+        {
+            return Ok(vec![DataType::Float64]);
+        }
+        coerced(&self.engine, types)
+    }
+
+    fn return_type(&self, types: &[DataType]) -> Result<DataType> {
+        self.engine.return_type(types)
+    }
+
+    fn accumulator(&self, args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
+        self.engine.accumulator(args)
+    }
+
+    fn create_sliding_accumulator(&self, args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
+        self.engine.create_sliding_accumulator(args)
+    }
+
+    fn state_fields(&self, args: StateFieldsArgs) -> Result<Vec<FieldRef>> {
+        self.engine.state_fields(args)
+    }
+
+    fn groups_accumulator_supported(&self, args: AccumulatorArgs) -> bool {
+        self.engine.groups_accumulator_supported(args)
+    }
+
+    fn create_groups_accumulator(
+        &self,
+        args: AccumulatorArgs,
+    ) -> Result<Box<dyn GroupsAccumulator>> {
+        self.engine.create_groups_accumulator(args)
+    }
 }
 
 #[derive(Debug, PartialEq, Eq, Hash)]

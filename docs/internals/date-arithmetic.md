@@ -38,6 +38,8 @@ References: [DATEADD](https://docs.snowflake.com/en/sql-reference/functions/date
 - It can come first in a sum, and doesn't go with a `TIME` (`001044`).
 - It is a value like others: `-INTERVAL '1' HOUR`, comparisons, `CASE` and `* 2` work, and one timestamp minus another gives one. The form with the unit in its text goes only after `+` and `-` (`001044`).
 
+**Without an `INTERVAL`** (#540), a `DATE` plus or minus a number is that many days away, the number rounded half away from zero, and a number plus a `DATE` is the same. Two dates differ by a `NUMBER(9,0)`. A typed `NULL` counts as its type (`d + NULL::INT` is a `DATE`, `d - NULL::DATE` a number). Every other `+`, `-`, `*`, `/` or `%` with a date or time is `001044`: an untyped `NULL`, a `FLOAT`, a string, a `BOOLEAN`, a `VARIANT`, two dates added, a number minus a date, a number beside a timestamp or time, the difference of two times or of a date and a timestamp.
+
 ## How snowmock does it
 
 `date_add.rs` in `snowmock-exec`. The planner checks a call, gives its values the types above with casts, rounds the amount as other integer arguments are (`int_args.rs`), and plans a call of `snowmock_date_add` or `snowmock_date_diff`. These know the session's `TIMEZONE` and `WEEK_START` from the statement's `StatementTime`.
@@ -55,7 +57,7 @@ A call with constants is computed while the statement is planned, `CURRENT_DATE(
 - In `002150` the expression is shown as the engine names it. Messages about the number of arguments name the function alone, and the place in `001044` is line 0.
 - An `INTERVAL` that isn't added to or subtracted from a date, time or timestamp fails with `SNOWMOCK-0001`: in a comparison, `CASE`, `COALESCE` or product, beside another one, in a cast (`'1 hour'::INTERVAL`), and on its own. So does one with two units (`'1-2' YEAR TO MONTH`), and adding more than 100 parts to one value, in one text or in several intervals. A table column can't have the type. The messages of `001003` and `260018` are shorter.
 - `'9999-12-31'::DATE - INTERVAL '1' DAY` fails, since its result is a timestamp past 2262 (#228). With `'1 day'` it stays a `DATE` and works. A recursive CTE that adds `INTERVAL '1' DAY` to a `DATE` fails too, as the types of its two parts differ; what Snowflake does there isn't recorded.
-- Without an `INTERVAL`, `date + 1.5` fails, `date - date` is a `NUMBER(38,0)`, a wrong pair of types isn't `001044`, and one timestamp minus another fails (#540).
+- One timestamp minus another fails: there is no interval type (#577). `DIV0` over a date or time keeps the engine's answer. More than 106,751 days (about 292 years) at once is `SNOWMOCK-0001`, where Snowflake adds any number of 32 bits.
 
 ## Try it
 
