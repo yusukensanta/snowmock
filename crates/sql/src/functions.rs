@@ -15,6 +15,9 @@ use sqlparser::ast::{
 /// others before it fails, as Snowflake reports a column that doesn't exist first.
 pub const UNKNOWN: &str = "snowmock_unknown";
 
+/// The engine function that gives the value column of an `UNPIVOT`.
+pub const UNPIVOT: &str = "snowmock_unpivot";
+
 /// A call of a function that Snowflake doesn't have.
 pub const CALL: &str = "call";
 /// The same with `OVER`.

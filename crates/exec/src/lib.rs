@@ -120,6 +120,7 @@ mod ungrouped;
 mod unions;
 mod unique_keys;
 pub mod unload;
+mod unpivot;
 mod uuid_string;
 mod value_windows;
 mod variance;
@@ -1033,7 +1034,7 @@ fn own_scalars() -> impl Iterator<Item = ScalarUDF> {
         .chain([number_text::function()])
         .chain([uuid_string::function()])
         .chain(bitwise::functions())
-        .chain([width_bucket::function()])
+        .chain([width_bucket::function(), unpivot::function()])
 }
 
 /// Makes a table known to `ctx` under its three-part name.

@@ -135,7 +135,10 @@ impl Visitor for FindWork {
     }
 
     fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<()> {
-        if matches!(factor, TableFactor::Pivot { .. }) {
+        if matches!(
+            factor,
+            TableFactor::Pivot { .. } | TableFactor::Unpivot { .. }
+        ) {
             return ControlFlow::Break(());
         }
         FindMerge.pre_visit_table_factor(factor)
@@ -1297,7 +1300,7 @@ impl<'a> Rewriter<'a> {
                     columns: None,
                 }
             }
-            TableFactor::Pivot { .. } => self.pivot(factor, prior)?,
+            TableFactor::Pivot { .. } | TableFactor::Unpivot { .. } => self.pivot(factor, prior)?,
             other => {
                 self.within(prior, |this| this.visit_as(other, ReadBy::Clause))?;
                 self.put_one_key(other)?;
@@ -1308,7 +1311,6 @@ impl<'a> Rewriter<'a> {
                         (alias.as_ref(), alias_columns(alias.as_ref()))
                     }
                     TableFactor::UNNEST { alias, .. }
-                    | TableFactor::Unpivot { alias, .. }
                     | TableFactor::MatchRecognize { alias, .. } => (alias.as_ref(), None),
                     _ => (None, None),
                 };
@@ -1342,9 +1344,11 @@ impl<'a> Rewriter<'a> {
         Ok(entries)
     }
 
-    /// A `PIVOT` becomes a subquery over the columns of its source (`pivot.rs`).
+    /// A `PIVOT` or `UNPIVOT` becomes a subquery over the columns of its source
+    /// (`pivot.rs`, `unpivot.rs`).
     fn pivot(&mut self, factor: &mut TableFactor, prior: &mut Vec<Vec<Entry>>) -> SfResult<Source> {
-        let TableFactor::Pivot { table, .. } = factor else {
+        let unpivot = matches!(factor, TableFactor::Unpivot { .. });
+        let (TableFactor::Pivot { table, .. } | TableFactor::Unpivot { table, .. }) = factor else {
             return Err(SfError::internal("no PIVOT"));
         };
         // Its columns are needed, so a `*` in it is written out.
@@ -1368,7 +1372,11 @@ impl<'a> Rewriter<'a> {
                 }
             }
         }
-        let columns = crate::pivot::rewrite(factor, &columns)?;
+        let columns = if unpivot {
+            crate::unpivot::rewrite(factor, &columns)?
+        } else {
+            crate::pivot::rewrite(factor, &columns)?
+        };
         let TableFactor::Derived { alias, .. } = factor else {
             return Err(SfError::internal("a PIVOT that is no subquery"));
         };
