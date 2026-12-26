@@ -187,20 +187,25 @@ const FLOAT: &[&str] = &[
     "cosh",
     "cot",
     "degrees",
+    "div0",
+    "div0null",
     "exp",
     "factorial",
     "floor",
     "ln",
     "log",
+    "mod",
     "power",
     "radians",
     "round",
     "sin",
     "sinh",
     "sqrt",
+    "square",
     "tan",
     "tanh",
     "trunc",
+    "zeroifnull",
     "snowmock_ceil",
     "snowmock_floor",
     "snowmock_neg",
@@ -692,6 +697,15 @@ impl ExprPlanner for Planner {
                         vec![(Box::new(equal), Box::new(lit(ScalarValue::Null)))],
                         Some(Box::new(value.clone())),
                     ))));
+                }
+            }
+            // `NULLIF(value, 0)`; the engine crate's `zero_funcs` has the other types.
+            ("nullifzero", [value]) => {
+                if let Some(equal) = comparison(value, Operator::Eq, &lit(0_i64), schema)? {
+                    let null = Box::new(lit(ScalarValue::Null));
+                    let rest = Some(Box::new(value.clone()));
+                    let case = Case::new(None, vec![(Box::new(equal), null)], rest);
+                    return Ok(PlannerResult::Planned(Expr::Case(case)));
                 }
             }
             (name, args) => {

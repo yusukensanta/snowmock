@@ -32,6 +32,7 @@ mod generic;
 pub mod grant;
 mod identifier_fn;
 mod ignored;
+mod key_options;
 mod limits;
 mod marked;
 mod merge;
@@ -71,6 +72,7 @@ pub use functions::{
 };
 pub use generic::ObjectAlter;
 pub use identifier_fn::{Given, Named, resolve_identifiers};
+pub use key_options::KeyOptions;
 pub use limits::{is_large, stack_size};
 pub use marked::mark_arguments;
 pub use merge::{ByName, Merge, MergeClause, MergeStatement, ROW_NUMBER, TARGET};
@@ -90,7 +92,7 @@ pub use star::is_own_column;
 pub use types::sf_type as type_of;
 pub use unnamed::{is_hidden_alias, without_hidden};
 pub use variable::count_mismatch as variable_count_mismatch;
-pub use views::{ViewDefinition, view_definition};
+pub use views::{ViewDefinition, view_comments, view_definition};
 
 /// A context function: its value comes from the session, not the data.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -216,6 +218,13 @@ pub enum TableChange {
         /// The name it gets.
         new: String,
     },
+    /// `ALTER CONSTRAINT <name> RELY`, or by its kind and columns.
+    AlterConstraint {
+        /// Which one.
+        key: AlteredKey,
+        /// Whether it gets `RELY` or `NORELY`.
+        rely: bool,
+    },
     /// `DROP CONSTRAINT <name>`, or `DROP PRIMARY KEY` for `None`.
     DropConstraint(Option<String>),
     /// `SET COMMENT = '…'`, `UNSET COMMENT`, or `COMMENT ON TABLE`.
@@ -245,6 +254,8 @@ pub struct NewConstraint {
     pub kind: NewKey,
     /// The table's columns, in order.
     pub columns: Vec<String>,
+    /// What is written behind it.
+    pub options: KeyOptions,
 }
 
 /// What a [`NewConstraint`] says.
@@ -260,10 +271,20 @@ pub enum NewKey {
         table: ObjName,
         /// The columns there; empty when the statement names none.
         columns: Vec<String>,
-        /// Whether it has the default rules. Snowflake checks one with others
-        /// (`ON DELETE CASCADE`, …) and then doesn't keep it.
-        kept: bool,
     },
+}
+
+/// The key that an `ALTER TABLE … ALTER` means.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AlteredKey {
+    /// `CONSTRAINT <name>`
+    Named(String),
+    /// `PRIMARY KEY`
+    Primary,
+    /// `UNIQUE (<columns>)`
+    Unique(Vec<String>),
+    /// `FOREIGN KEY (<columns>)`
+    Foreign(Vec<String>),
 }
 
 /// The keys that a `SHOW ... KEYS` lists.
@@ -393,6 +414,10 @@ pub enum Compiled {
         kind: TableKind,
         /// Column names, canonical; empty means the query's.
         columns: Vec<String>,
+        /// The columns with their types, when the list has types; else empty.
+        definitions: Vec<ColumnDef>,
+        /// The keys that such a list has.
+        constraints: Vec<NewConstraint>,
         /// Comment.
         comment: Option<String>,
         /// What gives the table its column types and its rows.
@@ -674,8 +699,8 @@ pub fn compile(sql: &str) -> SfResult<Compiled> {
         Some((text, names)) => (text.as_str(), names.as_slice()),
         None => (marked.as_ref(), &[][..]),
     };
-    let mut statements = match limits::parse(sql) {
-        Ok(statements) => statements,
+    let (mut statements, keys) = match limits::parse_with_keys(sql) {
+        Ok(parsed) => parsed,
         Err(e) => return merge::unparsed(sql, e),
     };
     if statements.len() != 1 {
@@ -720,7 +745,7 @@ pub fn compile(sql: &str) -> SfResult<Compiled> {
         } => return Ok(Compiled::EndTransaction { commit: false }),
         _ => {}
     }
-    ddl::compile(&stmt, sql, ctas_names)
+    ddl::compile(&stmt, sql, ctas_names, &keys)
         .or_else(|| show::compile(&stmt))
         .unwrap_or_else(|| Err(not_supported(&stmt)))
 }
@@ -1775,6 +1800,7 @@ mod tests {
             columns,
             comment,
             query,
+            ..
         } = compiled(
             "create or replace transient table raw.t comment = 'c' as select a, b + 1 as c from u",
         )
@@ -1839,6 +1865,46 @@ mod tests {
             (err.code.as_str(), err.sqlstate.as_str()),
             ("002025", "42S21")
         );
+    }
+
+    #[test]
+    fn create_table_as_select_with_types_defines_the_columns() {
+        // As dbt writes a model with a contract.
+        let Compiled::CreateTableAs {
+            columns,
+            definitions,
+            constraints,
+            query,
+            ..
+        } = compiled(
+            "create or replace transient table db.s.t (id integer not null, \"n\" varchar(5), \
+             primary key (id)) as (select id, n from (select 1 as id, 'a' as n) as model_subq)",
+        )
+        else {
+            panic!("not a CTAS")
+        };
+        assert_eq!(columns, ["ID", "n"]);
+        assert_eq!(definitions[0].ty, SfType::INTEGER);
+        assert!(definitions[0].primary_key && !definitions[0].nullable);
+        assert_eq!(definitions[1].ty, SfType::Varchar { length: 5 });
+        assert_eq!(constraints.len(), 1);
+        assert!(query.render(&|n| n.clone()).contains("SELECT \"ID\""));
+        // The list names the columns, so the query needn't.
+        let Compiled::CreateTableAs { definitions, .. } =
+            compiled("create table t (a int) as select b + 1 from u")
+        else {
+            panic!("not a CTAS")
+        };
+        assert_eq!(definitions.len(), 1);
+        for (sql, code) in [
+            ("create table t (a int, a int) as select 1, 2", "002025"),
+            (
+                "create table t (a int, primary key (b)) as select 1",
+                "000904",
+            ),
+        ] {
+            assert_eq!(compile(sql).unwrap_err().code, code, "{sql}");
+        }
     }
 
     /// The query of a CTAS, written out for the engine.
@@ -1986,7 +2052,8 @@ mod tests {
     fn create_table_forms_snowmock_cannot_run_are_rejected() {
         for sql in [
             "create table t clone u",
-            "create table t (a int, b varchar) as select 1, 'x'",
+            "create table t (a int) cluster by (a) as select 1",
+            "create or replace table t (a int) copy grants as select 1",
             "create table t like u cluster by (a)",
             "create table t (a int) like u",
             "create table t with tag (x = 'y') as select 1 as a",

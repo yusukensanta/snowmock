@@ -39,6 +39,17 @@ pub struct ViewDefinition {
     pub query: SqlQuery,
 }
 
+/// The comments of the column list in a view's stored definition, one for each
+/// column; empty without a list. Only the text's tokens are read, not the
+/// query, so its depth doesn't matter.
+///
+/// # Errors
+/// As [`view_definition`] for what stands before the query.
+pub fn view_comments(definition: &str) -> SfResult<Vec<Option<String>>> {
+    let (columns, _) = generic::view_parts(definition)?;
+    Ok(columns.into_iter().map(|(_, comment)| comment).collect())
+}
+
 /// Reads the definition that `CREATE VIEW` stored: everything after the
 /// view's name and its leading `KEY = value` properties.
 ///
@@ -47,6 +58,7 @@ pub struct ViewDefinition {
 /// clause snowmock doesn't model and for a query that is too deep.
 pub fn view_definition(definition: &str) -> SfResult<ViewDefinition> {
     let (columns, text) = generic::view_parts(definition)?;
+    let columns = columns.into_iter().map(|(name, _)| name).collect();
     if matches!(mark(&text)?, Cow::Owned(_)) {
         return Err(SfError::not_supported("a view that reads staged files"));
     }
@@ -626,6 +638,14 @@ mod tests {
         )
         .unwrap();
         assert_eq!(view.columns, ["X", "y"]);
+        // As dbt writes it.
+        let definition = "(\"A\" COMMENT $$it's$$, b COMMENT $$$$, c)\n as (select 1, 2, 3)";
+        let view = view_definition(definition).unwrap();
+        assert_eq!(view.columns, ["A", "B", "C"]);
+        assert_eq!(
+            view_comments(definition).unwrap(),
+            [Some("it's".to_string()), Some(String::new()), None]
+        );
         assert_eq!(view.query.tables(), []);
     }
 

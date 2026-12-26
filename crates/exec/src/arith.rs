@@ -35,6 +35,7 @@ use std::cmp::{max, min};
 use std::sync::Arc;
 
 use crate::cast::numeric_not_recognized;
+use crate::domains;
 use arrow::array::{Array, ArrayRef, AsArray, Decimal128Array, Decimal128Builder};
 use arrow::datatypes::{DataType, Decimal128Type, Field, FieldRef, i256};
 use datafusion::common::{DFSchema, ScalarValue, internal_err};
@@ -50,16 +51,25 @@ use snowmock_core::SfError;
 
 /// An arithmetic operator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum Op {
+pub(crate) enum Op {
     Add,
     Subtract,
     Multiply,
     Divide,
+    /// `DIV0`: 0 for a divisor of 0.
+    Div0,
     Modulo,
 }
 
 impl Op {
-    const ALL: [Op; 5] = [Op::Add, Op::Subtract, Op::Multiply, Op::Divide, Op::Modulo];
+    const ALL: [Op; 6] = [
+        Op::Add,
+        Op::Subtract,
+        Op::Multiply,
+        Op::Divide,
+        Op::Div0,
+        Op::Modulo,
+    ];
 
     fn of(op: &BinaryOperator) -> Option<Self> {
         Some(match op {
@@ -78,6 +88,7 @@ impl Op {
             Op::Subtract => "-",
             Op::Multiply => "*",
             Op::Divide => "/",
+            Op::Div0 => "DIV0",
             Op::Modulo => "%",
         }
     }
@@ -87,7 +98,7 @@ impl Op {
             Op::Add => Operator::Plus,
             Op::Subtract => Operator::Minus,
             Op::Multiply => Operator::Multiply,
-            Op::Divide => Operator::Divide,
+            Op::Divide | Op::Div0 => Operator::Divide,
             Op::Modulo => Operator::Modulo,
         }
     }
@@ -98,6 +109,7 @@ impl Op {
             Op::Subtract => "snowmock_subtract",
             Op::Multiply => "snowmock_multiply",
             Op::Divide => "snowmock_divide",
+            Op::Div0 => "snowmock_div0",
             Op::Modulo => "snowmock_modulo",
         }
     }
@@ -127,7 +139,7 @@ fn result_type(op: Op, l: Option<Fixed>, r: Option<Fixed>) -> Fixed {
             (max(max(lead(l), lead(r)), floor) + 1, max(l.1, r.1))
         }
         Op::Multiply => (lead(l) + lead(r), min(l.1 + r.1, max(max(l.1, r.1), 12))),
-        Op::Divide => (lead(l) + r.1, max(l.1, min(l.1 + 6, 12))),
+        Op::Divide | Op::Div0 => (lead(l) + r.1, max(l.1, min(l.1 + 6, 12))),
         Op::Modulo => (max(max(lead(l), lead(r)), 2), max(l.1, r.1)),
     };
     ((lead + scale).clamp(1, MAX_PRECISION), scale)
@@ -214,6 +226,69 @@ fn integer_digits(value: &ScalarValue) -> Option<u8> {
     u8::try_from(digits).ok()
 }
 
+/// What [`Planner::plan`] made of an operation.
+enum Planned {
+    Done(Expr),
+    /// The operands, for the engine's own operator.
+    Engine(Expr, Expr),
+}
+
+impl Planner {
+    /// `left op right` as an expression.
+    pub(crate) fn calculate(
+        &self,
+        op: Op,
+        left: Expr,
+        right: Expr,
+        schema: &DFSchema,
+    ) -> Result<Expr> {
+        Ok(match self.plan(op, left, right, schema)? {
+            Planned::Done(planned) => planned,
+            Planned::Engine(left, right) => binary_expr(left, op.operator(), right),
+        })
+    }
+
+    fn plan(&self, op: Op, left: Expr, right: Expr, schema: &DFSchema) -> Result<Planned> {
+        let (left, right) = read_string_columns(left, right, schema);
+        let (left, right, tweak) = match convert_strings(op, left, right, schema)? {
+            Converted::Planned(planned) => {
+                return Ok(Planned::Done(match planned {
+                    Expr::BinaryExpr(b) if can_divide_by_zero(op, &b.left, &b.right, schema) => {
+                        domains::float_division(op, *b.left, *b.right)
+                    }
+                    planned => planned,
+                }));
+            }
+            Converted::Operands(l, r, tweak) => (l, r, tweak),
+        };
+        if can_divide_by_zero(op, &left, &right, schema) {
+            return Ok(Planned::Done(domains::float_division(op, left, right)));
+        }
+        if let Some(planned) = date_and_days(op, &left, &right, schema) {
+            return Ok(Planned::Done(planned));
+        }
+        let (Some(l), Some(r)) = (operand(&left, schema), operand(&right, schema)) else {
+            return Ok(Planned::Engine(left, right));
+        };
+        let Some((_, udf)) = self.functions.iter().find(|(o, _)| *o == op) else {
+            return Ok(Planned::Engine(left, right));
+        };
+        let (l, r) = (tweak.0.or(l.fixed()), tweak.1.or(r.fixed()));
+        let (precision, scale) = result_type(op, l, r);
+        Ok(Planned::Done(Expr::ScalarFunction(
+            ScalarFunction::new_udf(
+                udf.clone(),
+                vec![
+                    left,
+                    right,
+                    lit(i64::from(precision)),
+                    lit(i64::from(scale)),
+                ],
+            ),
+        )))
+    }
+}
+
 impl ExprPlanner for Planner {
     fn plan_binary_op(
         &self,
@@ -223,39 +298,36 @@ impl ExprPlanner for Planner {
         let Some(op) = Op::of(&expr.op) else {
             return Ok(PlannerResult::Original(expr));
         };
-        let (left, right) = read_string_columns(expr.left, expr.right, schema);
-        let (left, right, tweak) = match convert_strings(op, left, right, schema)? {
-            Converted::Planned(planned) => return Ok(PlannerResult::Planned(planned)),
-            Converted::Operands(l, r, tweak) => (l, r, tweak),
-        };
-        let expr = RawBinaryExpr {
-            op: expr.op,
-            left,
-            right,
-        };
-        if let Some(planned) = date_and_days(op, &expr.left, &expr.right, schema) {
-            return Ok(PlannerResult::Planned(planned));
-        }
-        let (Some(l), Some(r)) = (operand(&expr.left, schema), operand(&expr.right, schema)) else {
-            return Ok(PlannerResult::Original(expr));
-        };
-        let Some((_, udf)) = self.functions.iter().find(|(o, _)| *o == op) else {
-            return Ok(PlannerResult::Original(expr));
-        };
-        let (l, r) = (tweak.0.or(l.fixed()), tweak.1.or(r.fixed()));
-        let (precision, scale) = result_type(op, l, r);
-        Ok(PlannerResult::Planned(Expr::ScalarFunction(
-            ScalarFunction::new_udf(
-                udf.clone(),
-                vec![
-                    expr.left,
-                    expr.right,
-                    lit(i64::from(precision)),
-                    lit(i64::from(scale)),
-                ],
-            ),
-        )))
+        Ok(match self.plan(op, expr.left, expr.right, schema)? {
+            Planned::Done(planned) => PlannerResult::Planned(planned),
+            Planned::Engine(left, right) => PlannerResult::Original(RawBinaryExpr {
+                op: expr.op,
+                left,
+                right,
+            }),
+        })
     }
+}
+
+/// Whether `left op right` is a division with a `FLOAT` whose divisor can be zero, for which the
+/// engine gives infinity or `NaN`: any but a constant that isn't.
+fn can_divide_by_zero(op: Op, left: &Expr, right: &Expr, schema: &DFSchema) -> bool {
+    let ty = |e: &Expr| e.get_type(schema).ok();
+    let is_float = |e: &Expr| ty(e).is_some_and(|t| t.is_floating());
+    let is_number = |e: &Expr| ty(e).is_some_and(|t| t.is_numeric() || t.is_null());
+    let is_safe = match right {
+        Expr::Literal(value, _) => !value.is_null() && !literal_is_zero(value) && is_finite(value),
+        _ => false,
+    };
+    matches!(op, Op::Divide | Op::Div0 | Op::Modulo)
+        && (is_float(left) || is_float(right))
+        && is_number(left)
+        && is_number(right)
+        && !is_safe
+}
+
+fn is_finite(value: &ScalarValue) -> bool {
+    !matches!(value, ScalarValue::Float64(Some(v)) if !v.is_finite())
 }
 
 /// A `DATE` plus or minus a number of scale 0 is that many days later or
@@ -471,18 +543,9 @@ fn convert_strings(op: Op, left: Expr, right: Expr, schema: &DFSchema) -> Result
     if !usable(&pl, &left) || !usable(&pr, &right) {
         return Ok(Converted::Operands(left, right, (None, None)));
     }
-    let zero = |p: &Option<Parsed>, e: &Expr| match p {
-        Some(Parsed::Decimal(v, ..)) => *v == 0,
-        Some(Parsed::Float(v)) => *v == 0.0,
-        None => matches!(e, Expr::Literal(v, _) if literal_is_zero(v)),
-    };
     let any_float = matches!(pl, Some(Parsed::Float(_))) || matches!(pr, Some(Parsed::Float(_)));
     if (pl.is_some() && pr.is_some()) || any_float || is_float(&left) || is_float(&right) {
-        // Two strings, a FLOAT, or a number that isn't exact: a FLOAT. The
-        // engine would give `inf` or `NaN` for a zero divisor.
-        if matches!(op, Op::Divide | Op::Modulo) && zero(&pr, &right) {
-            return Err(sf(SfError::new("100051", "22012", "Division by zero")));
-        }
+        // Two strings, a FLOAT, or a number that isn't exact: a FLOAT.
         let side = |p: &Option<Parsed>, e: Expr| p.as_ref().map_or(e, |p| lit(float(p)));
         return Ok(Converted::Planned(Expr::BinaryExpr(BinaryExpr::new(
             Box::new(side(&pl, left)),
@@ -716,7 +779,10 @@ fn compute(op: Op, l: (i128, u8), r: (i128, u8), scale: u8) -> Result<i128, Fail
                 .and_then(pow10)
                 .and_then(|f| divide_rounded(p, f))
         }),
-        Op::Divide => {
+        Op::Divide | Op::Div0 => {
+            if b == i256::ZERO && op == Op::Div0 {
+                return Ok(0);
+            }
             if b == i256::ZERO {
                 return Err(Failure::DivisionByZero);
             }
@@ -739,7 +805,7 @@ fn approximate(op: Op, l: (i128, u8), r: (i128, u8)) -> f64 {
         Op::Add => a + b,
         Op::Subtract => a - b,
         Op::Multiply => a * b,
-        Op::Divide => a / b,
+        Op::Divide | Op::Div0 => a / b,
         Op::Modulo => a % b,
     }
 }
