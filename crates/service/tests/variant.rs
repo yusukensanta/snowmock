@@ -574,7 +574,10 @@ fn values_keep_their_digits_and_have_a_depth() {
         "select parse_json('1') as pj, parse_json('{}')::object as o, to_json(parse_json('1')) as tj, iff(true, parse_json('1'), null) as i",
     );
     let types: Vec<String> = out.columns.iter().map(|c| c.ty.to_string()).collect();
-    assert_eq!(types, ["VARIANT", "OBJECT", "VARCHAR(16777216)", "VARIANT"]);
+    assert_eq!(
+        types,
+        ["VARIANT", "OBJECT", "VARCHAR(134217728)", "VARIANT"]
+    );
     assert!(out.columns.iter().all(|c| c.nullable));
     // Only what can't be NULL isn't.
     let out = run(
