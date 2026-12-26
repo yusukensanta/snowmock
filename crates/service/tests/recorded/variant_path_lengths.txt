@@ -60,3 +60,9 @@ ok
 
 > select v::varchar(2) a from ~w
 ERR 100078 22000 String 'view' is too long and would be truncated
+
+> select p:type::varchar(2) a, count(*) over () n, row_number() over (order by id) r from ~e
+[{"A":"view","N":1,"R":1}]
+
+> select p:type::varchar(2) a from (select distinct p from ~e)
+ERR 100078 22000 String 'view' is too long and would be truncated

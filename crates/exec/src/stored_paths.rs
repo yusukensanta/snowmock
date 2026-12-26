@@ -4,7 +4,7 @@
 //! It doesn't check the length of a string, a number or a boolean that a path
 //! reads from a column of a table: directly, or through subqueries, `WITH`,
 //! joins and filters. It does of a whole column, of an object or an array, of a
-//! value that was parsed or built, and behind a `UNION`. So the casts that are
+//! value that was parsed or built, and behind a `UNION` or `DISTINCT`. So the casts that are
 //! such are marked here, before `VARIANT` paths become text, and all others
 //! stay as they are.
 
@@ -79,6 +79,8 @@ fn columns(plan: &LogicalPlan) -> Vec<(Column, bool)> {
         LogicalPlan::Filter(filter) => flags(&filter.input),
         LogicalPlan::Limit(limit) => flags(&limit.input),
         LogicalPlan::Repartition(repartition) => flags(&repartition.input),
+        // The columns that a window function adds are none of them.
+        LogicalPlan::Window(window) => flags(&window.input),
         LogicalPlan::Projection(projection) => {
             let input = columns(&projection.input);
             let schema = projection.input.schema();

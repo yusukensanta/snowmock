@@ -37,3 +37,10 @@ ok
 A NUMBER(18,0) null
 C NUMBER(18,0) null
 I NUMBER(18,0) null
+
+> create table ~t4 as select l, count(*) c from (select length(s) l from ~n) group by l
+ok
+
+> describe table ~t4
+L NUMBER(18,0) null
+C NUMBER(18,0) null

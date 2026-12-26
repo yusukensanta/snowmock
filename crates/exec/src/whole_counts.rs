@@ -58,10 +58,14 @@ fn of_column(plan: &LogicalPlan, at: usize) -> Option<u8> {
         LogicalPlan::Limit(l) => of_column(&l.input, at),
         LogicalPlan::Distinct(Distinct::All(input)) => of_column(input, at),
         LogicalPlan::Aggregate(a) => {
-            let column = a.schema.columns().get(at)?.name.clone();
-            let call = a.group_expr.iter().chain(&a.aggr_expr);
-            let mut call = call.filter(|e| e.schema_name().to_string() == column);
-            of(call.next()?, &a.input)
+            // The keys come first, then the calls.
+            let keys = a.schema.fields().len() - a.aggr_expr.len();
+            let listed = !matches!(a.group_expr.first(), Some(Expr::GroupingSet(_)));
+            match at.checked_sub(keys) {
+                Some(call) => of(a.aggr_expr.get(call)?, &a.input),
+                None if listed => of(a.group_expr.get(at)?, &a.input),
+                None => None,
+            }
         }
         LogicalPlan::Window(w) => {
             let inputs = w.input.schema().fields().len();
