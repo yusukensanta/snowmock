@@ -1,0 +1,126 @@
+CONVERT_TIMEZONE('America/Los_Angeles', 'America/New_York', '2024-01-01 14:00:00'::timestamp_ntz) => 2024-01-01 17:00:00.000 TIMESTAMP_NTZ(9)[SB16]
+CONVERT_TIMEZONE('UTC', 'Asia/Tokyo', '2024-01-01 14:00:00.123456789'::timestamp_ntz) => 2024-01-01 23:00:00.123 TIMESTAMP_NTZ(9)[SB16]
+CONVERT_TIMEZONE('UTC', 'Asia/Tokyo', '2024-01-01 14:00:00') => 2024-01-01 23:00:00.000 TIMESTAMP_NTZ(9)[SB16]
+CONVERT_TIMEZONE('UTC', 'Asia/Tokyo', '2024-01-01'::date) => 2024-01-01 09:00:00.000 TIMESTAMP_NTZ(9)[SB16]
+CONVERT_TIMEZONE('UTC', 'Asia/Tokyo', '2024-01-01 14:00:00'::timestamp_ltz) => 2024-01-01 23:00:00.000 TIMESTAMP_NTZ(9)[SB16]
+CONVERT_TIMEZONE('UTC', 'Asia/Tokyo', '2024-01-01 14:00:00 +0200'::timestamp_tz) => ERR 1044 42P13 SQL compilation error: error line 1 at position 17\nInvalid argument types for function 'CONVERT_TIMEZONE': (VARCHAR(3), VARCHAR(10), TIMESTAMP_TZ(9))
+CONVERT_TIMEZONE('UTC', 'Asia/Tokyo', '2024-01-01 14:00:00 +0200') => 2024-01-01 23:00:00.000 TIMESTAMP_NTZ(9)[SB16]
+CONVERT_TIMEZONE('UTC', 'Asia/Tokyo', 1704117600) => ERR 1044 42P13 SQL compilation error: error line 1 at position 17\nInvalid argument types for function 'CONVERT_TIMEZONE': (VARCHAR(3), VARCHAR(10), NUMBER(10,0))
+CONVERT_TIMEZONE('UTC', 'Asia/Tokyo', '14:00:00'::time) => ERR 1010 42846 SQL compilation error:\nincompatible types: [TIME(9)] and [TIMESTAMP_NTZ(9)]
+CONVERT_TIMEZONE('UTC', 'Asia/Tokyo', TRUE) => ERR 1044 42P13 SQL compilation error: error line 1 at position 17\nInvalid argument types for function 'CONVERT_TIMEZONE': (VARCHAR(3), VARCHAR(10), BOOLEAN)
+CONVERT_TIMEZONE('UTC', 'Asia/Tokyo', PARSE_JSON('"2024-01-01 14:00:00"')) => 2024-01-01 23:00:00.000 TIMESTAMP_NTZ(9)[SB16]
+CONVERT_TIMEZONE('UTC', 'Asia/Tokyo', TO_VARIANT('2024-01-01 14:00:00'::timestamp_ntz)) => 2024-01-01 23:00:00.000 TIMESTAMP_NTZ(9)[SB16]
+CONVERT_TIMEZONE('UTC', 'Asia/Tokyo', 'nope') => ERR 100035 22007 Timestamp 'nope' is not recognized
+CONVERT_TIMEZONE('UTC', 'Asia/Tokyo', NULL) => - TIMESTAMP_NTZ(9)[SB16]
+CONVERT_TIMEZONE('UTC', 'Asia/Tokyo', NULL::timestamp_ntz) => - TIMESTAMP_NTZ(9)[SB16]
+CONVERT_TIMEZONE(NULL, 'Asia/Tokyo', '2024-01-01 14:00:00'::timestamp_ntz) => - TIMESTAMP_NTZ(9)[SB16]
+CONVERT_TIMEZONE('UTC', NULL, '2024-01-01 14:00:00'::timestamp_ntz) => - TIMESTAMP_NTZ(9)[SB16]
+CONVERT_TIMEZONE('Asia/Tokyo', '2024-01-01 14:00:00'::timestamp_ntz) => 2024-01-02 07:00:00.000 +0900 TIMESTAMP_TZ(9)[SB16]
+CONVERT_TIMEZONE('Asia/Tokyo', '2024-01-01 14:00:00.123456789'::timestamp_ltz) => 2024-01-02 07:00:00.123 +0900 TIMESTAMP_TZ(9)[SB16]
+CONVERT_TIMEZONE('Asia/Tokyo', '2024-01-01 14:00:00 +0200'::timestamp_tz) => 2024-01-01 21:00:00.000 +0900 TIMESTAMP_TZ(9)[SB16]
+CONVERT_TIMEZONE('Asia/Tokyo', '2024-01-01 14:00:00') => 2024-01-02 07:00:00.000 +0900 TIMESTAMP_TZ(9)[SB16]
+CONVERT_TIMEZONE('Asia/Tokyo', '2024-01-01 14:00:00 +0200') => 2024-01-01 21:00:00.000 +0900 TIMESTAMP_TZ(9)[SB16]
+CONVERT_TIMEZONE('Asia/Tokyo', '2024-01-01'::date) => 2024-01-01 17:00:00.000 +0900 TIMESTAMP_TZ(9)[SB16]
+CONVERT_TIMEZONE('Asia/Tokyo', 1704117600) => ERR 1044 42P13 SQL compilation error: error line 1 at position 17\nInvalid argument types for function 'CONVERT_TIMEZONE': (VARCHAR(10), NUMBER(10,0))
+CONVERT_TIMEZONE('Asia/Tokyo', '14:00:00'::time) => ERR 1010 42846 SQL compilation error:\nincompatible types: [TIME(9)] and [TIMESTAMP_TZ(9)]
+CONVERT_TIMEZONE('Asia/Tokyo', TRUE) => ERR 1044 42P13 SQL compilation error: error line 1 at position 17\nInvalid argument types for function 'CONVERT_TIMEZONE': (VARCHAR(10), BOOLEAN)
+CONVERT_TIMEZONE('Asia/Tokyo', PARSE_JSON('"2024-01-01 14:00:00"')) => 2024-01-02 07:00:00.000 +0900 TIMESTAMP_TZ(9)[SB16]
+CONVERT_TIMEZONE('Asia/Tokyo', 'nope') => ERR 100035 22007 Timestamp 'nope' is not recognized
+CONVERT_TIMEZONE('Asia/Tokyo', NULL) => - TIMESTAMP_TZ(9)[SB16]
+CONVERT_TIMEZONE('Asia/Tokyo', NULL::timestamp_ltz) => - TIMESTAMP_TZ(9)[SB16]
+CONVERT_TIMEZONE(NULL, '2024-01-01 14:00:00'::timestamp_ltz) => - TIMESTAMP_TZ(9)[SB16]
+CONVERT_TIMEZONE(NULL::varchar, '2024-01-01 14:00:00'::timestamp_ltz) => - TIMESTAMP_TZ(9)[SB16]
+CONVERT_TIMEZONE('UTC') => ERR 938 22023 SQL compilation error: error line 1 at position 17\nnot enough arguments for function [CONVERT_TIMEZONE('UTC')], expected 2, got 1
+CONVERT_TIMEZONE() => ERR 938 22023 SQL compilation error: error line 1 at position 17\nnot enough arguments for function [CONVERT_TIMEZONE()], expected 2, got 0
+CONVERT_TIMEZONE('UTC', 'UTC', '2024-01-01', 1) => ERR 939 22023 SQL compilation error: error line 1 at position 17\ntoo many arguments for function [CONVERT_TIMEZONE('UTC', 'UTC', '2024-01-01', 1)] expected 3, got 4
+CONVERT_TIMEZONE(1, '2024-01-01 14:00:00'::timestamp_ltz) => ERR 100094 22000 Unknown timezone: '1'
+CONVERT_TIMEZONE('UTC', 1, '2024-01-01 14:00:00'::timestamp_ntz) => ERR 100094 22000 Unknown timezone: '1'
+CONVERT_TIMEZONE('asia/tokyo', '2024-01-01 14:00:00'::timestamp_ltz) => ERR 100094 22000 Unknown timezone: 'asia/tokyo'
+CONVERT_TIMEZONE('ASIA/TOKYO', '2024-01-01 14:00:00'::timestamp_ltz) => ERR 100094 22000 Unknown timezone: 'ASIA/TOKYO'
+CONVERT_TIMEZONE(' UTC', '2024-01-01 14:00:00'::timestamp_ltz) => ERR 100094 22000 Unknown timezone: ' UTC'
+CONVERT_TIMEZONE('utc', '2024-01-01 14:00:00'::timestamp_ltz) => ERR 100094 22000 Unknown timezone: 'utc'
+CONVERT_TIMEZONE('Etc/UTC', '2024-01-01 14:00:00'::timestamp_ltz) => 2024-01-01 22:00:00.000 Z TIMESTAMP_TZ(9)[SB16]
+CONVERT_TIMEZONE('GMT', '2024-01-01 14:00:00'::timestamp_ltz) => 2024-01-01 22:00:00.000 Z TIMESTAMP_TZ(9)[SB16]
+CONVERT_TIMEZONE('Z', '2024-01-01 14:00:00'::timestamp_ltz) => ERR 100094 22000 Unknown timezone: 'Z'
+CONVERT_TIMEZONE('EST', '2024-07-01 14:00:00'::timestamp_ltz) => 2024-07-01 16:00:00.000 -0500 TIMESTAMP_TZ(9)[SB16]
+CONVERT_TIMEZONE('PST', '2024-01-01 14:00:00'::timestamp_ltz) => ERR 100094 22000 Unknown timezone: 'PST'
+CONVERT_TIMEZONE('PST8PDT', '2024-07-01 14:00:00'::timestamp_ltz) => 2024-07-01 14:00:00.000 -0700 TIMESTAMP_TZ(9)[SB16]
+CONVERT_TIMEZONE('Etc/GMT+1', '2024-01-01 14:00:00'::timestamp_ltz) => 2024-01-01 21:00:00.000 -0100 TIMESTAMP_TZ(9)[SB16]
+CONVERT_TIMEZONE('+09:00', '2024-01-01 14:00:00'::timestamp_ltz) => ERR 100094 22000 Unknown timezone: '+09:00'
+CONVERT_TIMEZONE('', '2024-01-01 14:00:00'::timestamp_ltz) => ERR 100094 22000 Unknown timezone: ''
+CONVERT_TIMEZONE('Mars/Olympus', '2024-01-01 14:00:00'::timestamp_ltz) => ERR 100094 22000 Unknown timezone: 'Mars/Olympus'
+CONVERT_TIMEZONE('Mars/Olympus', 'UTC', '2024-01-01 14:00:00'::timestamp_ntz) => ERR 100094 22000 Unknown timezone: 'Mars/Olympus'
+CONVERT_TIMEZONE('UTC', 'Mars/Olympus', '2024-01-01 14:00:00'::timestamp_ntz) => ERR 100094 22000 Unknown timezone: 'Mars/Olympus'
+CONVERT_TIMEZONE('UTC', 'Mars/Olympus', NULL::timestamp_ntz) => - TIMESTAMP_NTZ(9)[SB16]
+CONVERT_TIMEZONE('America/Los_Angeles', 'UTC', '2024-03-10 02:30:00'::timestamp_ntz) => 2024-03-10 10:30:00.000 TIMESTAMP_NTZ(9)[SB16]
+CONVERT_TIMEZONE('America/Los_Angeles', 'UTC', '2024-11-03 01:30:00'::timestamp_ntz) => 2024-11-03 08:30:00.000 TIMESTAMP_NTZ(9)[SB16]
+CONVERT_TIMEZONE('Europe/Berlin', 'UTC', '2024-03-31 02:30:00'::timestamp_ntz) => 2024-03-31 01:30:00.000 TIMESTAMP_NTZ(9)[SB16]
+CONVERT_TIMEZONE('Europe/Berlin', 'UTC', '2024-10-27 02:30:00'::timestamp_ntz) => 2024-10-27 00:30:00.000 TIMESTAMP_NTZ(9)[SB16]
+CONVERT_TIMEZONE('America/Los_Angeles', 'UTC', '2024-03-10 02:30:00') => 2024-03-10 10:30:00.000 TIMESTAMP_NTZ(9)[SB16]
+CONVERT_TIMEZONE('America/Los_Angeles', 'UTC', '2024-03-10 02:00:00'::timestamp_ntz) => 2024-03-10 10:00:00.000 TIMESTAMP_NTZ(9)[SB16]
+CONVERT_TIMEZONE('America/Vancouver', 'UTC', '2027-01-15 12:00:00'::timestamp_ntz) => 2027-01-15 19:00:00.000 TIMESTAMP_NTZ(9)[SB16]
+snowmock: 2027-01-15 20:00:00.000 TIMESTAMP_NTZ(9)
+CONVERT_TIMEZONE('America/Vancouver', '2027-01-15 12:00:00'::timestamp_ltz) => 2027-01-15 13:00:00.000 -0700 TIMESTAMP_TZ(9)[SB16]
+snowmock: 2027-01-15 12:00:00.000 -0800 TIMESTAMP_TZ(9)
+CONVERT_TIMEZONE('America/New_York', '2024-07-01 14:00:00 +0200'::timestamp_tz) => 2024-07-01 08:00:00.000 -0400 TIMESTAMP_TZ(9)[SB16]
+CONVERT_TIMEZONE('Asia/Kolkata', '1900-01-01 00:00:00'::timestamp_ltz) => 1900-01-01 13:21:10.000 +0521 TIMESTAMP_TZ(9)[SB16]
+snowmock: 1900-01-01 13:21:00.000 +0521 TIMESTAMP_TZ(9)
+CONVERT_TIMEZONE('UTC', 'Asia/Tokyo', '2024-01-01 14:00:00'::timestamp_ntz(3)) => 2024-01-01 23:00:00.000 TIMESTAMP_NTZ(9)[SB16]
+CONVERT_TIMEZONE('Asia/Tokyo', '2024-01-01 14:00:00'::timestamp_ltz(3)) => 2024-01-02 07:00:00.000 +0900 TIMESTAMP_TZ(9)[SB16]
+CONVERT_TIMEZONE('UTC', 'Asia/Tokyo', '9999-12-31 23:00:00'::timestamp_ntz) => 10000-01-01 08:00:00.000 TIMESTAMP_NTZ(9)[SB16]
+snowmock: ERR SNOWMOCK-0001
+CONVERT_TIMEZONE(source_timezone => 'UTC', target_timezone => 'Asia/Tokyo', source_timestamp_ntz => '2024-01-01 14:00:00'::timestamp_ntz) => ERR 945 42601 SQL compilation error: error line 1 at position 17\nfunction CONVERT_TIMEZONE does not support named arguments
+snowmock: ERR 1003 42000 SQL compilation error:\nsyntax error: sql parser error: Expected: ), found: r at Line: 1, Column: 41
+'2024-01-02 03:04:05.123456789 +0530'::timestamp_tz::timestamp_ntz => 2024-01-02 03:04:05.123 TIMESTAMP_NTZ(9)[SB16]
+'2024-01-02 03:04:05.123456789 +0530'::timestamp_tz::timestamp_ltz => 2024-01-01 13:34:05.123 -0800 TIMESTAMP_LTZ(9)[SB16]
+'2024-01-02 03:04:05.123456789 +0530'::timestamp_tz::date => 2024-01-02 DATE[SB4]
+'2024-01-02 03:04:05.123456789 +0530'::timestamp_tz::time => 03:04:05 TIME(9)[SB8]
+'2024-01-02 03:04:05.123456789 +0530'::timestamp_tz::varchar => 2024-01-02 03:04:05.123 +0530 VARCHAR[LOB]
+'2024-01-02 03:04:05.123456789 +0530'::timestamp_tz::timestamp_tz(3) => 2024-01-02 03:04:05.123 +0530 TIMESTAMP_TZ(3)[SB8]
+'2024-01-02 03:04:05.123456789 +0530'::timestamp_tz::timestamp_ntz(3) => 2024-01-02 03:04:05.123 TIMESTAMP_NTZ(3)[SB8]
+'2024-01-02 03:04:05.123456789 +0530'::timestamp_tz::timestamp_ltz(0) => 2024-01-01 13:34:05.000 -0800 TIMESTAMP_LTZ(0)[SB8]
+'2024-01-02 03:04:05.123456789 +0530'::timestamp_tz::varchar(10) => ERR 100078 22000 String '2024-01-02 03:04:05.123 +0530' is too long and would be truncated
+'2024-01-02 03:04:05.123456789 +0530'::timestamp_tz::varchar(40) => 2024-01-02 03:04:05.123 +0530 VARCHAR(40)[LOB]
+'2024-01-02 03:04:05.123456789 +0530'::timestamp_tz::time(0) => 03:04:05 TIME(0)[SB4]
+'2024-01-02 03:04:05.123456789 +0530'::timestamp_tz::number => ERR 1007 22023 SQL compilation error:\ninvalid type [CAST(TO_TIMESTAMP_TZ('2024-01-02 03:04:05.123456789 +0530') AS NUMBER(38,0))] for parameter 'TO_NUMBER'
+snowmock: ERR SNOWMOCK-0001
+'2024-01-02 03:04:05.123456789 +0530'::timestamp_tz::boolean => ERR 1007 22023 SQL compilation error:\ninvalid type [CAST(TO_TIMESTAMP_TZ('2024-01-02 03:04:05.123456789 +0530') AS BOOLEAN)] for parameter 'TO_BOOLEAN'
+snowmock: ERR SNOWMOCK-0001
+'2024-01-02 03:04:05.123456789 +0530'::timestamp_tz::variant => 2024-01-02 03:04:05.123 +0530 VARIANT[LOB]
+'2024-01-02 03:04:05.123456789 +0530'::timestamp_tz::binary => ERR 1007 22023 SQL compilation error:\ninvalid type [CAST(TO_TIMESTAMP_TZ('2024-01-02 03:04:05.123456789 +0530') AS BINARY(67108864))] for parameter 'TO_BINARY'
+snowmock: ERR SNOWMOCK-0001
+'2024-01-02 03:04:05.123456789 +0530'::timestamp_tz::float => ERR 1007 22023 SQL compilation error:\ninvalid type [CAST(TO_TIMESTAMP_TZ('2024-01-02 03:04:05.123456789 +0530') AS FLOAT)] for parameter 'TO_DOUBLE'
+snowmock: ERR SNOWMOCK-0001
+to_timestamp_ntz('2024-01-02 03:04:05.123456789 +0530'::timestamp_tz) => 2024-01-02 03:04:05.123 TIMESTAMP_NTZ(9)[SB16]
+to_timestamp_ltz('2024-01-02 03:04:05.123456789 +0530'::timestamp_tz) => 2024-01-01 13:34:05.123 -0800 TIMESTAMP_LTZ(9)[SB16]
+to_timestamp_tz('2024-01-02 03:04:05.123456789 +0530'::timestamp_tz) => 2024-01-02 03:04:05.123 +0530 TIMESTAMP_TZ(9)[SB16]
+to_timestamp('2024-01-02 03:04:05.123456789 +0530'::timestamp_tz) => 2024-01-02 03:04:05.123 TIMESTAMP_NTZ(9)[SB16]
+to_date('2024-01-02 03:04:05.123456789 +0530'::timestamp_tz) => 2024-01-02 DATE[SB4]
+date('2024-01-02 03:04:05.123456789 +0530'::timestamp_tz) => 2024-01-02 DATE[SB4]
+to_time('2024-01-02 03:04:05.123456789 +0530'::timestamp_tz) => 03:04:05 TIME(9)[SB8]
+to_varchar('2024-01-02 03:04:05.123456789 +0530'::timestamp_tz) => 2024-01-02 03:04:05.123 +0530 VARCHAR[LOB]
+to_char('2024-01-02 03:04:05.123456789 +0530'::timestamp_tz, 'YYYY TZH:TZM FF3') => 2024 +05:30 123 VARCHAR[LOB]
+try_to_date('2024-01-02 03:04:05.123456789 +0530'::timestamp_tz) => ERR 1065 22023 SQL compilation error:\nFunction TRY_CAST cannot be used with arguments of types TIMESTAMP_TZ(9) and DATE
+try_to_timestamp_ntz('2024-01-02 03:04:05.123456789 +0530'::timestamp_tz) => ERR 1065 22023 SQL compilation error:\nFunction TRY_CAST cannot be used with arguments of types TIMESTAMP_TZ(9) and TIMESTAMP_NTZ(9)
+to_timestamp_ntz(convert_timezone('UTC', '2024-01-01 14:00:00'::timestamp_ltz)) => 2024-01-01 22:00:00.000 TIMESTAMP_NTZ(9)[SB16]
+convert_timezone('UTC', '2024-01-01 14:00:00'::timestamp_ltz)::timestamp_ntz => 2024-01-01 22:00:00.000 TIMESTAMP_NTZ(9)[SB16]
+to_timestamp_ntz(null::timestamp_tz) => - TIMESTAMP_NTZ(9)[SB16]
+null::timestamp_tz::varchar => - VARCHAR[LOB]
+null::timestamp_tz::date => - DATE[SB4]
+coalesce(null::timestamp_tz, '2024-01-02 03:04:05.123456789 +0530'::timestamp_tz) => 2024-01-02 03:04:05.123 +0530 TIMESTAMP_TZ(9)[SB16]
+'2024-01-02 03:04:05.123456789 +0530'::timestamp_tz || 'x' => 2024-01-02 03:04:05.123 +0530x VARCHAR(134217728)[LOB]
+snowmock: ERR SNOWMOCK-0001
+convert_timezone('UTC', '2024-01-01 14:00:00'::timestamp_ltz) || '' => 2024-01-01 22:00:00.000 Z VARCHAR(134217728)[LOB]
+snowmock: ERR SNOWMOCK-0001
+'2024-07-02 03:04:05'::timestamp_ntz::timestamp_tz => 2024-07-02 03:04:05.000 -0700 TIMESTAMP_TZ(9)[SB16]
+snowmock: 2024-07-02 03:04:05.000 Z TIMESTAMP_TZ(9)
+'2024-07-02 03:04:05'::timestamp_tz => 2024-07-02 03:04:05.000 -0700 TIMESTAMP_TZ(9)[SB16]
+snowmock: 2024-07-02 03:04:05.000 Z TIMESTAMP_TZ(9)
+'2024-07-02'::date::timestamp_tz => 2024-07-02 00:00:00.000 -0700 TIMESTAMP_TZ(9)[SB16]
+snowmock: 2024-07-02 00:00:00.000 Z TIMESTAMP_TZ(9)
+'2024-07-02 03:04:05'::timestamp_ltz::timestamp_tz => 2024-07-02 03:04:05.000 -0700 TIMESTAMP_TZ(9)[SB16]
+snowmock: 2024-07-02 10:04:05.000 Z TIMESTAMP_TZ(9)
+CONVERT_TIMEZONE('Mars/Olympus', NULL, '2024-01-01 14:00:00'::timestamp_ntz) => - TIMESTAMP_NTZ(9)[SB16]
+CONVERT_TIMEZONE(NULL, 'Mars/Olympus', '2024-01-01 14:00:00'::timestamp_ntz) => - TIMESTAMP_NTZ(9)[SB16]
+CONVERT_TIMEZONE('America/New_York', 'UTC', '2100-07-01 12:00:00'::timestamp_ntz) => 2100-07-01 16:00:00.000 TIMESTAMP_NTZ(9)[SB16]
+snowmock: 2100-07-01 17:00:00.000 TIMESTAMP_NTZ(9)

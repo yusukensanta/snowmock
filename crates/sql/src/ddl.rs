@@ -3,16 +3,17 @@
 use snowmock_catalog::{ColumnDef, CreateMode, Identity, TableKind, sequence};
 use snowmock_core::{SfError, SfResult, SfType, Value};
 use sqlparser::ast::{
-    AlterTable, AlterTableOperation, ColumnOption, CommentDef, ConstraintReferenceMatchKind,
-    CreateTable, CreateTableLikeKind, CreateTableOptions, Expr, ForeignKeyConstraint, Ident,
-    IdentityPropertyFormatKind, IdentityPropertyKind, IdentityPropertyOrder, IndexColumn,
-    ObjectName, ObjectType, Query, ReferentialAction, RenameTableNameKind, SchemaName, SelectItem,
-    SetExpr, SqlOption, Statement, TableConstraint, UnaryOperator,
+    AlterTable, AlterTableOperation, ColumnOption, CommentDef, CreateTable, CreateTableLikeKind,
+    CreateTableOptions, Expr, ForeignKeyConstraint, Ident, IdentityPropertyFormatKind,
+    IdentityPropertyKind, IdentityPropertyOrder, IndexColumn, ObjectName, ObjectType, Query,
+    RenameTableNameKind, SchemaName, SelectItem, SetExpr, SqlOption, Statement, TableConstraint,
+    UnaryOperator,
 };
 use sqlparser::dialect::SnowflakeDialect;
 use sqlparser::tokenizer::{Token, Tokenizer};
 
 use crate::functions::check_default;
+use crate::key_options::{Kind, Written};
 use crate::names::{ObjName, canon, obj_name};
 use crate::print::sql_text;
 use crate::select::literal;
@@ -118,7 +119,8 @@ fn column(def: &sqlparser::ast::ColumnDef) -> SfResult<ColumnDef> {
     for opt in &def.options {
         match &opt.option {
             ColumnOption::Null => col.nullable = true,
-            ColumnOption::NotNull => col.nullable = false,
+            // Keys of the table are read by `inline_constraints`.
+            ColumnOption::NotNull | ColumnOption::PrimaryKey(_) => col.nullable = false,
             ColumnOption::Default(_) if col.default.is_some() || col.identity.is_some() => {
                 return Err(two_defaults(&col));
             }
@@ -126,13 +128,7 @@ fn column(def: &sqlparser::ast::ColumnDef) -> SfResult<ColumnDef> {
                 check_default(expr)?;
                 col.default = Some(sql_text(expr.clone()));
             }
-            ColumnOption::PrimaryKey(_) => {
-                col.primary_key = true;
-                col.nullable = false;
-            }
-            ColumnOption::Unique(_) => col.unique = true,
-            // A key of the table (`inline_constraints`).
-            ColumnOption::ForeignKey(_) => {}
+            ColumnOption::Unique(_) | ColumnOption::ForeignKey(_) => {}
             ColumnOption::Comment(c) => col.comment = Some(c.clone()),
             ColumnOption::Identity(kind) => {
                 if col.default.is_some() || col.identity.is_some() {
@@ -179,7 +175,7 @@ fn reject_table_clauses(ct: &CreateTable, form: &str) -> SfResult<()> {
         "AGGREGATION POLICY"
     } else if ct.with_tags.is_some() {
         "TAG"
-    } else if !ct.constraints.is_empty() {
+    } else if ct.columns.is_empty() && !ct.constraints.is_empty() {
         "a table constraint"
     } else if ct.with_storage_lifecycle_policy.is_some() {
         "STORAGE LIFECYCLE POLICY"
@@ -348,21 +344,63 @@ pub(crate) fn without_ctas_names(sql: &str) -> Option<(String, Vec<String>)> {
     Some((format!("{}{blanks}{}", &sql[..from], &sql[to..]), names))
 }
 
-/// `CREATE TABLE name [(a, b)] AS <query>`. The column list may only rename
-/// (`names`, see [`without_ctas_names`]): a list with types would convert the
-/// query's columns.
+/// The columns of a `CREATE TABLE` with their types, and its keys with the
+/// options that are `written` in it.
+fn columns_and_keys(
+    ct: &CreateTable,
+    keys: &Written,
+) -> SfResult<(Vec<ColumnDef>, Vec<NewConstraint>)> {
+    let mut columns = ct
+        .columns
+        .iter()
+        .map(column)
+        .collect::<SfResult<Vec<_>>>()?;
+    let mut constraints: Vec<NewConstraint> = Vec::new();
+    for (def, column) in ct.columns.iter().zip(&columns) {
+        constraints.extend(inline_constraints(def, &column.name, keys)?);
+    }
+    for constraint in &ct.constraints {
+        constraints.push(table_constraint(constraint, keys)?);
+    }
+    for constraint in &constraints {
+        for name in &constraint.columns {
+            let column = columns.iter_mut().find(|c| c.name == *name).ok_or_else(|| {
+                SfError::new(
+                    "000904",
+                    "42000",
+                    format!("SQL compilation error: error line 0 at position 0\ninvalid identifier '{name}'"),
+                )
+            })?;
+            match constraint.kind {
+                NewKey::Primary => {
+                    column.primary_key |= constraint.options.kept;
+                    column.nullable = false;
+                }
+                NewKey::Unique => column.unique |= constraint.options.kept,
+                NewKey::Foreign { .. } => {}
+            }
+        }
+    }
+    Ok((columns, constraints))
+}
+
+/// `CREATE TABLE name [(a, b)] AS <query>`. A column list without types gives
+/// names (`names`, see [`without_ctas_names`]); one with types defines the
+/// columns, which the query's values are converted to.
 fn create_table_as(
     ct: &CreateTable,
     query: &Query,
     sql: &str,
     names: &[String],
+    keys: &Written,
 ) -> SfResult<Compiled> {
     reject_table_clauses(ct, "AS SELECT")?;
-    if !ct.columns.is_empty() {
-        return Err(SfError::not_supported(
-            "CREATE TABLE ... AS SELECT with column types or options",
-        ));
-    }
+    let (definitions, constraints) = columns_and_keys(ct, keys)?;
+    let names: Vec<String> = if definitions.is_empty() {
+        names.to_vec()
+    } else {
+        definitions.iter().map(|c| c.name.clone()).collect()
+    };
     for (i, name) in names.iter().enumerate() {
         if names[..i].contains(name) {
             return Err(duplicate_column(name));
@@ -381,7 +419,9 @@ fn create_table_as(
         name: obj_name(&ct.name, 3)?,
         mode: mode(ct.or_replace, ct.if_not_exists)?,
         kind: table_kind(ct),
-        columns: names.to_vec(),
+        columns: names,
+        definitions,
+        constraints,
         comment: table_comment(ct),
         query: SqlQuery::new(query.clone(), sql),
     })
@@ -492,34 +532,43 @@ fn key_columns(columns: &[IndexColumn]) -> SfResult<Vec<String>> {
         .collect()
 }
 
-/// A foreign key over `columns`.
-fn foreign_key(key: &ForeignKeyConstraint, columns: Vec<String>) -> SfResult<NewConstraint> {
-    let default_rule =
-        |rule: &Option<ReferentialAction>| matches!(rule, None | Some(ReferentialAction::NoAction));
-    let kept = default_rule(&key.on_delete)
-        && default_rule(&key.on_update)
-        && matches!(
-            key.match_kind,
-            None | Some(ConstraintReferenceMatchKind::Full)
-        );
-    Ok(NewConstraint {
-        name: key.name.as_ref().map(canon),
-        kind: NewKey::Foreign {
-            table: obj_name(&key.foreign_table, 3)?,
-            columns: key.referred_columns.iter().map(canon).collect(),
-            kept,
-        },
-        columns,
+/// What a foreign key refers to.
+fn foreign_key(key: &ForeignKeyConstraint) -> SfResult<NewKey> {
+    Ok(NewKey::Foreign {
+        table: obj_name(&key.foreign_table, 3)?,
+        columns: key.referred_columns.iter().map(canon).collect(),
     })
 }
 
 /// A constraint of a table, in `CREATE TABLE` or `ALTER TABLE ... ADD`.
-fn table_constraint(constraint: &TableConstraint) -> SfResult<NewConstraint> {
-    let (name, kind, columns) = match constraint {
-        TableConstraint::PrimaryKey(key) => (&key.name, NewKey::Primary, &key.columns),
-        TableConstraint::Unique(key) => (&key.name, NewKey::Unique, &key.columns),
+fn table_constraint(constraint: &TableConstraint, keys: &Written) -> SfResult<NewConstraint> {
+    let first = |columns: &[IndexColumn]| match columns.first().map(|c| &c.column.expr) {
+        Some(Expr::Identifier(id)) => Some(id.clone()),
+        _ => None,
+    };
+    let (name, kind, columns, options) = match constraint {
+        TableConstraint::PrimaryKey(key) => {
+            let options = keys.of(Kind::Primary, first(&key.columns).as_ref(), 0);
+            (
+                &key.name,
+                NewKey::Primary,
+                key_columns(&key.columns)?,
+                options,
+            )
+        }
+        TableConstraint::Unique(key) => {
+            let options = keys.of(Kind::Unique, first(&key.columns).as_ref(), 0);
+            (
+                &key.name,
+                NewKey::Unique,
+                key_columns(&key.columns)?,
+                options,
+            )
+        }
         TableConstraint::ForeignKey(key) => {
-            return foreign_key(key, key.columns.iter().map(canon).collect());
+            let options = keys.of(Kind::Foreign, key.columns.first(), 0);
+            let columns = key.columns.iter().map(canon).collect();
+            (&key.name, foreign_key(key)?, columns, options)
         }
         other => {
             return Err(SfError::not_supported(format!(
@@ -530,7 +579,8 @@ fn table_constraint(constraint: &TableConstraint) -> SfResult<NewConstraint> {
     Ok(NewConstraint {
         name: name.as_ref().map(canon),
         kind,
-        columns: key_columns(columns)?,
+        columns,
+        options,
     })
 }
 
@@ -538,25 +588,35 @@ fn table_constraint(constraint: &TableConstraint) -> SfResult<NewConstraint> {
 fn inline_constraints(
     def: &sqlparser::ast::ColumnDef,
     column: &str,
+    keys: &Written,
 ) -> SfResult<Vec<NewConstraint>> {
     let mut found = Vec::new();
+    let mut seen = Vec::new();
     for option in &def.options {
-        let kind = match &option.option {
-            ColumnOption::PrimaryKey(_) => NewKey::Primary,
-            ColumnOption::Unique(_) => NewKey::Unique,
-            ColumnOption::ForeignKey(key) => foreign_key(key, Vec::new())?.kind,
+        let (kind, written) = match &option.option {
+            ColumnOption::PrimaryKey(_) => (NewKey::Primary, Kind::Primary),
+            ColumnOption::Unique(_) => (NewKey::Unique, Kind::Unique),
+            ColumnOption::ForeignKey(key) => (foreign_key(key)?, Kind::Foreign),
             _ => continue,
         };
+        let before = seen.iter().filter(|kind| **kind == written).count();
+        seen.push(written);
         found.push(NewConstraint {
             name: option.name.as_ref().map(canon),
             kind,
             columns: vec![column.to_string()],
+            options: keys.of(written, Some(&def.name), before),
         });
     }
     Ok(found)
 }
 
-fn create_table(ct: &CreateTable, sql: &str, names: &[String]) -> SfResult<Compiled> {
+fn create_table(
+    ct: &CreateTable,
+    sql: &str,
+    names: &[String],
+    keys: &Written,
+) -> SfResult<Compiled> {
     if ct.clone.is_some() {
         return Err(SfError::not_supported("CREATE TABLE ... CLONE"));
     }
@@ -566,7 +626,7 @@ fn create_table(ct: &CreateTable, sql: &str, names: &[String]) -> SfResult<Compi
                 "CREATE TABLE ... LIKE ... AS SELECT",
             ));
         }
-        return create_table_as(ct, query, sql, names);
+        return create_table_as(ct, query, sql, names, keys);
     }
     if let Some(like) = &ct.like {
         let CreateTableLikeKind::Plain(like) = like else {
@@ -593,37 +653,7 @@ fn create_table(ct: &CreateTable, sql: &str, names: &[String]) -> SfResult<Compi
     if ct.copy_grants {
         return Err(SfError::not_supported("CREATE TABLE ... COPY GRANTS"));
     }
-    let mut columns = ct
-        .columns
-        .iter()
-        .map(column)
-        .collect::<SfResult<Vec<_>>>()?;
-    let mut constraints: Vec<NewConstraint> = Vec::new();
-    for (def, column) in ct.columns.iter().zip(&columns) {
-        constraints.extend(inline_constraints(def, &column.name)?);
-    }
-    for constraint in &ct.constraints {
-        constraints.push(table_constraint(constraint)?);
-    }
-    for constraint in &constraints {
-        for name in &constraint.columns {
-            let column = columns.iter_mut().find(|c| c.name == *name).ok_or_else(|| {
-                SfError::new(
-                    "000904",
-                    "42000",
-                    format!("SQL compilation error: error line 0 at position 0\ninvalid identifier '{name}'"),
-                )
-            })?;
-            match constraint.kind {
-                NewKey::Primary => {
-                    column.primary_key = true;
-                    column.nullable = false;
-                }
-                NewKey::Unique => column.unique = true,
-                NewKey::Foreign { .. } => {}
-            }
-        }
-    }
+    let (columns, constraints) = columns_and_keys(ct, keys)?;
     Ok(Compiled::CreateTable {
         name: obj_name(&ct.name, 3)?,
         mode: mode(ct.or_replace, ct.if_not_exists)?,
@@ -679,7 +709,7 @@ fn added_column(def: &sqlparser::ast::ColumnDef) -> SfResult<ColumnDef> {
 }
 
 /// `ALTER TABLE` with one change or more.
-fn alter_table(alter: &AlterTable) -> SfResult<Compiled> {
+fn alter_table(alter: &AlterTable, written: &Written) -> SfResult<Compiled> {
     let mut changes = Vec::new();
     for op in &alter.operations {
         changes.push(match op {
@@ -689,7 +719,7 @@ fn alter_table(alter: &AlterTable) -> SfResult<Compiled> {
                 ..
             } => {
                 let column = added_column(column_def)?;
-                let keys = inline_constraints(column_def, &column.name)?;
+                let keys = inline_constraints(column_def, &column.name, written)?;
                 TableChange::AddColumn {
                     column,
                     keys,
@@ -699,7 +729,7 @@ fn alter_table(alter: &AlterTable) -> SfResult<Compiled> {
             AlterTableOperation::AddConstraint {
                 constraint,
                 not_valid: false,
-            } => TableChange::AddConstraint(table_constraint(constraint)?),
+            } => TableChange::AddConstraint(table_constraint(constraint, written)?),
             AlterTableOperation::DropConstraint {
                 name,
                 if_exists: false,
@@ -738,6 +768,7 @@ pub(crate) fn compile(
     stmt: &Statement,
     sql: &str,
     ctas_names: &[String],
+    keys: &Written,
 ) -> Option<SfResult<Compiled>> {
     Some(match stmt {
         Statement::CreateDatabase {
@@ -772,7 +803,7 @@ pub(crate) fn compile(
                 mode,
             })
         }),
-        Statement::CreateTable(ct) => create_table(ct, sql, ctas_names),
+        Statement::CreateTable(ct) => create_table(ct, sql, ctas_names, keys),
         Statement::Drop {
             object_type,
             if_exists,
@@ -791,7 +822,7 @@ pub(crate) fn compile(
                 if_exists: *if_exists,
             })
         }
-        Statement::AlterTable(alter) => alter_table(alter),
+        Statement::AlterTable(alter) => alter_table(alter, keys),
         _ => return None,
     })
 }

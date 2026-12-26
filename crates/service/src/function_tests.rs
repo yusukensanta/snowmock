@@ -763,7 +763,7 @@ fn acos_and_asin_go_before_conversions() {
     for condition in [
         "acos(x) > 0.1",
         "asin(x) < 0.5",
-        "1 / (x + 1) > 0.6",
+        "x / 2 < 0.4",
         "abs(x) < 1",
         "x < 1",
         "(acos(x) > 0.1 or asin(x) > 2)",
@@ -779,6 +779,8 @@ fn acos_and_asin_go_before_conversions() {
         "acosh(x + 1) < 0.5",
         "atanh(x / 2) < 0.5",
         "power(x, 0.5) < 0.5",
+        // Of a table whose statistics rule a zero divisor out it goes first on Snowflake.
+        "1 / (x + 1) > 0.6",
     ] {
         let (after, before) = excludes(condition);
         assert_eq!(after.unwrap_err().code, "100038", "{condition}");
@@ -2343,4 +2345,147 @@ fn a_pattern_of_another_type_is_refused_as_itself() {
 fn service_first((service, token): &(Service, String), sql: &str) -> Result<String, SfError> {
     let result = service.execute(token, sql).map_err(|e| e.error)?;
     Ok(shown(&result.rows[0][0]))
+}
+
+/// Recorded on 2026-12-26: a `FLOAT` divided by zero is no infinity.
+#[test]
+fn a_float_divided_by_zero_fails() {
+    let session = session();
+    let from = " from (select '0'::varchar(5) s0, 7::number(10,0) n, 0::number(10,0) z, \
+                7::float f, 0::float fz, parse_json('0') v)";
+    let calls = [
+        "f/0",
+        "f%0",
+        "f/z",
+        "f%z",
+        "n/fz",
+        "n%fz",
+        "fz/fz",
+        "f/(-0.0::float)",
+        "f/(fz*-1)",
+        "'nan'::float/0",
+        "'inf'::float/0",
+        "f/'0'",
+        "'7'/fz",
+        "f/s0",
+        "s0/fz",
+        "v/0",
+        "f/v",
+        "v/v",
+        "v%fz",
+        "avg(f)/sum(fz)",
+        "ln(f)/fz",
+        "sqrt(4)/0",
+        "f/0.0",
+        "-f/fz",
+        "1/(f-7)",
+        "f/iff(true,0,1)",
+        "f/try_cast('0' as float)",
+    ];
+    let calls = calls.map(|call| (call, "100051", "22012", "Division by zero"));
+    errors(&session, from, &calls);
+    let cases = [
+        ("null::float/0", "NULL"),
+        ("null/fz", "NULL"),
+        ("f/null", "NULL"),
+        ("'inf'::float%2", "nan"),
+        ("f%'inf'::float", "nan"),
+        ("'nan'::float%2", "nan"),
+        ("f/'nan'::float", "nan"),
+        ("1e308::float/0.1::float", "inf"),
+        ("f/2", "3.5"),
+        ("f%4", "3.0"),
+        ("2.5::float%0.5", "0.0"),
+        ("iff(fz <> 0 and f/fz > 1, 1, 0)", "0"),
+        ("case when fz = 0 then 0 else f/fz end", "0.0"),
+        ("coalesce(1::float, f/fz)", "1.0"),
+        ("nullif(f/nullif(fz,0),1)", "NULL"),
+        ("iff(false, f/0, 1)", "1.0"),
+        ("try_cast('0' as float)/f", "0.0"),
+    ];
+    values(&session, from, &cases);
+    for sql in [
+        "create table fl (id int, f float, z float, s varchar)",
+        "insert into fl values (1, 6, 2, '1'), (2, 5, 0, 'x'), (3, null, 0, 'y')",
+    ] {
+        column(&session, sql).unwrap();
+    }
+    let cases = [
+        ("count(*) from fl where z <> 0 and f/z > 1", "1"),
+        ("count(*) from fl where f/z > 1 and z <> 0", "1"),
+        ("count(*) from fl where f/z > 1 or z = 0", "3"),
+        ("count(*) from fl where z = 0 or f/z > 1", "3"),
+        ("count(*) from fl where f%z = 0 and id = 1", "1"),
+        ("count(*) from fl where id = 3 and f/z > 1", "0"),
+        (
+            "count(*) from fl a join fl b on a.id = b.id where a.z > 0 and a.f/a.z > 1",
+            "1",
+        ),
+    ];
+    values(&session, "", &cases);
+    let cases = [
+        (
+            "count(*) from fl where f/z > 1 and s::int = 1",
+            "100051",
+            "22012",
+            "",
+        ),
+        (
+            "count(*) from fl where s::int = 1 and f/z > 1",
+            "100038",
+            "22018",
+            "",
+        ),
+        (
+            "count(*) from fl where f/z > 1 and ln(z) > 0",
+            "100051",
+            "22012",
+            "",
+        ),
+        ("count(*) from fl where f/z > 1", "100051", "22012", ""),
+    ];
+    errors(&session, "", &cases);
+}
+
+/// Recorded on 2026-12-26, but the last three of `cases` and the one of `bad`.
+#[test]
+fn functions_about_zero_are_guarded() {
+    let session = with_bad_rows();
+    for sql in [
+        "create table zt (id int, n number(38,0), f float, s varchar)",
+        "insert into zt values (1, 5, 1.5, '7'), (2, 0, 0, 'bad'), (3, null, null, null), \
+         (4, 3, 2, '8')",
+    ] {
+        column(&session, sql).unwrap();
+    }
+    for (condition, want) in [
+        ("div0(10, f) > 1", "1, 4"),
+        ("div0(10, n) > 1", "1, 4"),
+        ("div0null(10, n) > 1", "1, 4"),
+        ("zeroifnull(n) > 1", "1, 4"),
+        ("nullifzero(n) > 1", "1, 4"),
+        ("10 / nullifzero(n) > 1", "100038"),
+        ("mod(10, nullifzero(n)) >= 0", "100038"),
+    ] {
+        let sql = format!("select id from zt where s::int > 1 and {condition} order by id");
+        let got = column(&session, &sql).unwrap_or_else(|e| e.code);
+        assert_eq!(got, want, "{condition}");
+    }
+    let cases = [
+        ("nullifzero(parse_json('\"0\"')) is null", "false"),
+        ("id from t where nullifzero(s) = 7 and id > 3", ""),
+        ("sum(iff(n <> 0 and mod(5, n) = 0, 1, 0)) from t", "1"),
+        (
+            "count(*) from t a join t b on a.id = b.id where div0(a.n, b.n) = 1",
+            "1",
+        ),
+    ];
+    values(&session, "", &cases);
+    let bad = [(
+        "sum(iff(mod(5, n) = 0 and n <> 0, 1, 0)) from t",
+        "100051",
+        "22012",
+        "",
+    )];
+    errors(&session, "", &bad);
 }

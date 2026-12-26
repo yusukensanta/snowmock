@@ -141,20 +141,27 @@ class Recorder:
         self.out.flush()
 
     def run(
-        self, part: str, sql: str, *, describe: bool = False, files: Path | None = None, binds: list[Bind] | None = None
+        self, part: str, sql: str, *, describe: bool = False, files: Path | None = None, binds: list[Bind] | None = None, many: list[tuple[Any, ...]] | None = None
     ) -> None:
         """Runs one statement and writes its answer, or its error."""
         cur = self.conn.cursor()
         line: dict[str, Any] = {"sql": sql, "describe": describe}
         if binds:
             line["binds"] = binds
+        if many:
+            line["many"] = many
         moves_files = sql.startswith(("PUT ", "GET "))
         self.raw = None
         try:
             if describe:
                 line["columns"] = [(c.name, c.type_code) for c in cur.describe(sql) or []]
             else:
-                cur.execute(sql, binds)
+                if many:
+                    # Every answer sets it again, to the server's value.
+                    self.conn._session_parameters["CLIENT_STAGE_ARRAY_BINDING_THRESHOLD"] = 1
+                    cur.executemany(sql, many)
+                else:
+                    cur.execute(sql, binds)
                 line["columns"] = [(c.name, c.type_code) for c in cur.description or []]
                 line["rows"] = [list(row) for row in cur.fetchall()]
                 line["rowcount"] = cur.rowcount
@@ -292,6 +299,34 @@ def binds(rec: Recorder) -> None:
     rec.run("binds", "SELECT id, v, TYPEOF(v), o, a FROM b ORDER BY id, v::VARCHAR, o::VARCHAR, a::VARCHAR")
 
 
+def staged_binds(rec: Recorder) -> None:
+    """Array binds that the driver uploads to a stage, however few they are (#91)."""
+
+    def run(sql: str, **kwargs: Any) -> None:
+        rec.run("staged-binds", sql, **kwargs)
+
+    run("CREATE TABLE sb (id INT, s VARCHAR, d DATE, ts TIMESTAMP_NTZ, n NUMBER(5, 2))")
+    insert = "INSERT INTO sb VALUES (?, ?, ?, ?, ?)"
+    at = dt.datetime(2026, 12, 25, 6, 7, 8, 123456)
+    run(
+        insert,
+        many=[
+            (1, 'a "b", \\ c', dt.date(2026, 12, 25), at, "1.255"),
+            (2, "\\N", dt.date(1970, 1, 2), dt.datetime(1970, 1, 1, 0, 0, 1), None),
+            (3, "", dt.date(1969, 12, 31), dt.datetime(1969, 12, 31, 23, 59, 59), "0"),
+            (4, None, dt.date(3000, 1, 1), None, None),
+        ],
+    )
+    run("LIST @SYSTEMBIND")
+    run("SELECT id, s, d::VARCHAR, ts::VARCHAR, n FROM sb ORDER BY id")
+    # A value that doesn't convert, too few binds and too many.
+    run(insert, many=[(5, "x", None, None, "1"), (6, "x", None, None, "no number")])
+    run(insert, many=[(7, "x")])
+    run("INSERT INTO sb (id) VALUES (?)", many=[(8, "x")])
+    run("INSERT INTO sb (id, n) SELECT ?, ?", many=[(9, "1"), (10, "2")])
+    run("SELECT COUNT(*) FROM sb")
+
+
 def grants(rec: Recorder, db: str, first: str) -> None:
     a, b = f"{db}_A", f"{db}_B"
     schema = f"{db}.PUBLIC"
@@ -365,7 +400,7 @@ def grants(rec: Recorder, db: str, first: str) -> None:
     )
 
 
-PARTS = ("stages", "session", "binds", "grants")
+PARTS = ("stages", "session", "binds", "staged-binds", "grants")
 
 
 def main() -> int:
@@ -438,6 +473,7 @@ def main() -> int:
             "stages": lambda rec: stages(rec, Path(tmp).resolve()),
             "session": lambda rec: session(rec, db, login, lambda: connect(args, **limits)),
             "binds": binds,
+            "staged-binds": staged_binds,
             "grants": lambda rec: grants(rec, db, quoted(first)),
         }
         complete = lost = False

@@ -166,6 +166,30 @@ fn encodings() {
     replay("encodings", include_str!("recorded_calls/encodings.txt"));
 }
 
+/// `DIV0`, `DIV0NULL`, `ZEROIFNULL`, `NULLIFZERO`, `SQUARE` and `MOD`.
+#[test]
+fn zero() {
+    replay("zero", include_str!("recorded_calls/zero.txt"));
+}
+
+/// Of aggregates, recorded over the same table.
+#[test]
+fn zero_functions_of_aggregates() {
+    let (svc, token) = session();
+    for sql in TABLE {
+        svc.execute(&token, sql).unwrap();
+    }
+    for (call, value) in [
+        ("div0(sum(n), sum(id - 2))", "0.000000"),
+        ("zeroifnull(sum(n))", "480"),
+        ("zeroifnull(count(n))", "2"),
+    ] {
+        let sql = format!("select ({call})::varchar from d.public.k");
+        let out = svc.execute(&token, &sql).unwrap();
+        assert_eq!(out.rows, [[Value::Text(value.into())]], "{call}");
+    }
+}
+
 /// A bind has no value while a statement is described.
 #[test]
 fn a_size_from_a_bind_is_described() {
