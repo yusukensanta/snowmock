@@ -205,7 +205,10 @@ impl ScalarUDFImpl for TextFunction {
     fn coerce_types(&self, types: &[DataType]) -> Result<Vec<DataType>> {
         let is_text = |ty: &DataType| ty.is_string() || ty.is_null();
         if self.name == INITCAP {
-            if !types.iter().all(is_text) {
+            // The text can be a number, a date or a time, which the engine casts
+            // as `::VARCHAR` writes it; the delimiters are a text.
+            let text = types.first().and_then(crate::args::text_type);
+            if text.is_none() || !types.iter().skip(1).all(is_text) {
                 return plan_err!("INITCAP of {types:?}");
             }
             return Ok(vec![DataType::Utf8; types.len()]);
