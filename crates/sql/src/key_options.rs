@@ -147,13 +147,17 @@ impl Reader<'_> {
                 self.pos += 1;
                 continue;
             }
-            if own
-                && self.is(0, "COMMENT")
-                && let Some(Token::SingleQuotedString(text)) = self.token(1)
-            {
-                found.comment = Some(text.clone());
-                self.pos += 2;
-                continue;
+            if own && self.is(0, "COMMENT") {
+                let text = match self.token(1) {
+                    Some(Token::SingleQuotedString(text)) => Some(text.clone()),
+                    Some(Token::DollarQuotedString(text)) => Some(text.value.clone()),
+                    _ => None,
+                };
+                if text.is_some() {
+                    found.comment = text;
+                    self.pos += 2;
+                    continue;
+                }
             }
             if !self.asks(kind, &mut found.kept) {
                 return Ok(found);
@@ -503,6 +507,9 @@ mod tests {
 
     #[test]
     fn options_are_found_wherever_the_key_is() {
+        // Recorded 2026-12-26.
+        let sql = "create table t (a int, unique (a) comment $$it's$$ rely)";
+        assert_eq!(options(sql), "A:RELY:it's");
         let sql = "alter table t drop constraint k, add foreign key (a) references p (id) \
                    on delete cascade, add b int unique rely";
         assert_eq!(options(sql), "-A:: B:RELY:");
