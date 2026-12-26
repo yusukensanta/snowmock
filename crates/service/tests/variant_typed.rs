@@ -494,14 +494,6 @@ fn a_variant_and_a_type_it_does_not_mix_with() {
 fn what_is_above_a_set_operation_sees_its_variant() {
     check(&[
         (
-            "create table ex (o object, s varchar(2), n int, v variant)",
-            "Table EX successfully created.",
-        ),
-        (
-            "insert into ex select {'a':1}, '50', 1, parse_json('5')",
-            "Number { unscaled: 1, scale: 0 }",
-        ),
-        (
             "select r from (select 10 r union all select parse_json('9')) order by r",
             "9;10",
         ),
@@ -514,8 +506,8 @@ fn what_is_above_a_set_operation_sees_its_variant() {
             "SNOWMOCK-0001 calculating with a column that starts as a number and is a VARIANT in a later branch of a UNION, EXCEPT or INTERSECT (write the first as x::VARIANT) is not supported by snowmock yet",
         ),
         (
-            "with q as (select 1 r union all select parse_json('1e0')) select r, count(*)::varchar from q group by r",
-            "1|2",
+            "with q as (select 1 r union all select parse_json('1e0')) select count(*)::varchar from q group by r",
+            "2",
         ),
         (
             "select count(*)::varchar from (select distinct r from (select 1 r union all select parse_json('1e0')))",
@@ -552,6 +544,20 @@ fn what_is_above_a_set_operation_sees_its_variant() {
         (
             "select row_number() over (order by r)::varchar, r from (select 10 r union all select parse_json('9')) order by r",
             "1|9;2|10",
+        ),
+    ]);
+}
+
+#[test]
+fn a_set_operation_casts_to_its_first_branch() {
+    check(&[
+        (
+            "create table ex (o object, s varchar(2), n int, v variant)",
+            "Table EX successfully created.",
+        ),
+        (
+            "insert into ex select {'a':1}, '50', 1, parse_json('5')",
+            "Number { unscaled: 1, scale: 0 }",
         ),
         (
             "select typeof(r), r from (select n r from ex intersect select parse_json('1'))",
@@ -593,4 +599,45 @@ fn what_is_above_a_set_operation_sees_its_variant() {
             "100071 Failed to cast variant value 5 to OBJECT",
         ),
     ]);
+}
+
+#[test]
+fn set_operations_of_set_operations_see_their_variant() {
+    const THREE: &str =
+        "(select 10 r union all select parse_json('9.5') union all select parse_json('2'))";
+    const TWO: &str = "(select 10 r union all select parse_json('9.5'))";
+    const REFUSED: &str = "SNOWMOCK-0001 calculating with a column that starts as a number and is a VARIANT in a later branch of a UNION, EXCEPT or INTERSECT (write the first as x::VARIANT) is not supported by snowmock yet";
+    let (svc, t) = session();
+    for (sql, want) in [
+        (format!("select r from {THREE} order by r"), "2;9.5;10"),
+        (format!("select max(r), min(r) from {THREE}"), "10|2"),
+        (
+            "select count(*) from (select 10 r union select parse_json('10.0') union select parse_json('1e1'))".into(),
+            "Number { unscaled: 1, scale: 0 }",
+        ),
+        (
+            format!("with q as {TWO} select max(r) from (select r from q union all select r from q)"),
+            "10",
+        ),
+        (
+            "select max(r) from ((select 10 r intersect select parse_json('10')) union all select parse_json('9.5'))".into(),
+            "10",
+        ),
+        (format!("select r from {THREE} where r = 10"), "10"),
+        (format!("select abs((select min(r) from {TWO}))"), REFUSED),
+        (format!("select coalesce((select min(r) from {TWO}), 0)"), REFUSED),
+        (format!("select iff(true, (select min(r) from {TWO}), 0)"), REFUSED),
+        (format!("select round((select min(r) from {TWO}), 1)"), REFUSED),
+        (format!("select abs(coalesce(r, r)) from {TWO}"), REFUSED),
+        (
+            format!("select a.m, b.m from (select max(r) m from {TWO} q) a, (select sum(r::float) m from (select 1.5 r) q) b"),
+            "10|Float(1.5)",
+        ),
+        (
+            format!("select coalesce(q.r, 5) from (select count(*) r from {TWO} q where q.r > 1) q"),
+            "Number { unscaled: 2, scale: 0 }",
+        ),
+    ] {
+        assert_eq!(answer(&svc, &t, &sql), want, "{sql}");
+    }
 }

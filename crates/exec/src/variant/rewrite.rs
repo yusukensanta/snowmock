@@ -679,7 +679,21 @@ fn united(mut union: Union, zone: &str) -> Result<Transformed<LogicalPlan>> {
         .map(|i| mixed(&types(i)))
         .collect();
     if mixed.iter().all(|m| *m == Mixed::Same) {
-        return Ok(Transformed::no(LogicalPlan::Union(union)));
+        // The engine keeps the types it had for the union when an input, itself
+        // a set operation, gets another one.
+        let stale = union.inputs.first().is_some_and(|input| {
+            let pairs = input.schema().fields().iter().zip(union.schema.fields());
+            pairs.into_iter().any(|(new, old)| {
+                Kind::of(new.data_type()).is_some() && Kind::of(old.data_type()).is_none()
+            })
+        });
+        return Ok(if stale {
+            Transformed::yes(LogicalPlan::Union(Union::try_new_with_loose_types(
+                union.inputs,
+            )?))
+        } else {
+            Transformed::no(LogicalPlan::Union(union))
+        });
     }
     let lengths = (0..mixed.len())
         .map(|i| text_length(&union.inputs, i))
@@ -1110,23 +1124,39 @@ fn number_first() -> DataFusionError {
 /// `VARIANT`s, also the new names they get above it.
 type Retyped = HashSet<Column>;
 
-/// Fails for a cast of one of the columns to a number. The engine adds such
-/// casts to a `COALESCE` or a function of a number, and they would round.
+/// Fails for a cast to a number of a `VARIANT` made from one of the columns. The
+/// engine adds such casts to a `COALESCE` or a function of a number, and they
+/// would round.
 fn no_numbers(node: &LogicalPlan, retyped: &Retyped) -> Result<()> {
     if retyped.is_empty() {
         return Ok(());
     }
     let schema = input_schema(node)?;
+    let is_variant = |t: &DataType| Kind::of(t) == Some(Kind::Variant);
     let is_retyped = |e: &Expr| {
-        let Expr::Column(column) = e else {
-            return false;
+        let (schema, column) = match e {
+            Expr::Column(column) => (&schema, column.clone()),
+            Expr::ScalarSubquery(q) => {
+                let schema: &DFSchema = q.subquery.schema();
+                let Some(first) = schema.columns().into_iter().next() else {
+                    return false;
+                };
+                (schema, first)
+            }
+            _ => return false,
         };
-        let field = schema.qualified_field_from_column(column);
-        field.is_ok_and(|field| retyped.contains(&Column::from(field)))
+        let field = schema.qualified_field_from_column(&column);
+        field.is_ok_and(|(qualifier, field)| {
+            is_variant(field.data_type()) && retyped.contains(&Column::from((qualifier, field)))
+        })
     };
     node.apply_expressions(|expr| {
         expr.apply(|e| match e {
-            Expr::Cast(c) if c.field.data_type().is_numeric() && is_retyped(&c.expr) => {
+            Expr::Cast(c)
+                if c.field.data_type().is_numeric()
+                    && c.expr.exists(|e| Ok(is_retyped(e)))?
+                    && c.expr.get_type(&schema).as_ref().map_or(true, is_variant) =>
+            {
                 Err(number_first())
             }
             _ => Ok(TreeNodeRecursion::Continue),
