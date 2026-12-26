@@ -34,7 +34,9 @@ use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{Column, DFSchema, NullEquality, ScalarValue};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::functions_aggregate::first_last::first_value_udaf;
-use datafusion::logical_expr::expr::{Between, Cast, InList, InSubquery, ScalarFunction, Sort};
+use datafusion::logical_expr::expr::{
+    Between, Cast, InList, InSubquery, ScalarFunction, Sort, WindowFunction,
+};
 use datafusion::logical_expr::{
     Aggregate, BinaryExpr, Distinct, Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder,
     Operator, Union, WindowFunctionDefinition,
@@ -409,6 +411,39 @@ fn unsupported(name: &str, kind: Kind) -> DataFusionError {
     )))
 }
 
+/// [`resolve`] for a window function. Whether it changed.
+fn window(w: &mut WindowFunction, schema: &DFSchema, zone: &str) -> Result<bool> {
+    if let (true, [value, _, default]) = (
+        matches!(w.fun.name(), "lag" | "lead"),
+        w.params.args.as_slice(),
+    ) && with_binary(&[value.clone(), default.clone()], schema)
+    {
+        return Err(mixed_bytes::unlike(value, default, schema)?);
+    }
+    let mut changed = order_keys(&mut w.params.order_by, schema)?;
+    if collects(w.fun.name()) {
+        changed |= instants(&mut w.params.args, schema, zone)?;
+    }
+    for key in &mut w.params.partition_by {
+        changed |= keyed(key, schema)?;
+    }
+    let of = w
+        .params
+        .args
+        .first()
+        .map_or(Ok(None), |e| kind(e, schema))?;
+    if of == Some(Kind::Variant) && matches!(w.fun.name(), "min" | "max") {
+        let max = w.fun.name() == "max";
+        w.fun = WindowFunctionDefinition::AggregateUDF(Arc::new(extreme::function(max)));
+        changed = true;
+    } else if of.is_some() && w.fun.name() == "count" && w.params.distinct {
+        let value = std::mem::take(&mut w.params.args[0]);
+        w.params.args[0] = count_key_call(value);
+        changed = true;
+    }
+    Ok(changed)
+}
+
 /// `expr` with what it does to semi-structured values done as Snowflake does.
 fn resolve(mut expr: Expr, schema: &DFSchema, zone: &str) -> Result<Transformed<Expr>> {
     let new = match &mut expr {
@@ -480,34 +515,7 @@ fn resolve(mut expr: Expr, schema: &DFSchema, zone: &str) -> Result<Transformed<
             return Ok(Transformed::new_transformed(expr, changed));
         }
         Expr::WindowFunction(w) => {
-            if let (true, [value, _, default]) = (
-                matches!(w.fun.name(), "lag" | "lead"),
-                w.params.args.as_slice(),
-            ) && with_binary(&[value.clone(), default.clone()], schema)
-            {
-                return Err(mixed_bytes::unlike(value, default, schema)?);
-            }
-            let mut changed = order_keys(&mut w.params.order_by, schema)?;
-            if collects(w.fun.name()) {
-                changed |= instants(&mut w.params.args, schema, zone)?;
-            }
-            for key in &mut w.params.partition_by {
-                changed |= keyed(key, schema)?;
-            }
-            let of = w
-                .params
-                .args
-                .first()
-                .map_or(Ok(None), |e| kind(e, schema))?;
-            if of == Some(Kind::Variant) && matches!(w.fun.name(), "min" | "max") {
-                let max = w.fun.name() == "max";
-                w.fun = WindowFunctionDefinition::AggregateUDF(Arc::new(extreme::function(max)));
-                changed = true;
-            } else if of.is_some() && w.fun.name() == "count" && w.params.distinct {
-                let value = std::mem::take(&mut w.params.args[0]);
-                w.params.args[0] = count_key_call(value);
-                changed = true;
-            }
+            let changed = window(w, schema, zone)?;
             return Ok(Transformed::new_transformed(expr, changed));
         }
         _ => None,

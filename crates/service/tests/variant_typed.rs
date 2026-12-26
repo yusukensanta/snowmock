@@ -420,6 +420,10 @@ fn the_first_branch_of_a_set_operation_decides() {
             "Number { unscaled: 1, scale: 0 }",
         ),
     ]);
+}
+
+#[test]
+fn a_variant_and_a_type_it_does_not_mix_with() {
     let (svc, token) = session();
     for sql in [
         "create table ex (x binary, s varchar(2), n int, v variant, d date)",
