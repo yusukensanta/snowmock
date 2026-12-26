@@ -532,3 +532,23 @@ fn calendar_null_and_columns() {
     let error = svc.execute(&token, "select last_day(d, t.week) from t");
     assert_eq!(error.err().unwrap().error.code, "SNOWMOCK-0001");
 }
+
+/// The weeks of `TIME_SLICE` start as `WEEK_START` says (recorded).
+#[test]
+fn time_slice_weeks() {
+    let (svc, token) = session();
+    for (week_start, one, two) in [
+        (7, "2024-05-12", "2024-05-05"),
+        (1, "2024-05-13", "2024-05-06"),
+    ] {
+        column(
+            &svc,
+            &token,
+            &format!("alter session set week_start = {week_start}"),
+        );
+        for (length, want) in [(1, one), (2, two)] {
+            let sql = format!("select time_slice('2024-05-17'::date, {length}, 'week')::varchar");
+            assert_eq!(column(&svc, &token, &sql), [want], "{sql}");
+        }
+    }
+}
