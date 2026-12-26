@@ -344,7 +344,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`CREATE TYPE`](https://docs.snowflake.com/en/sql-reference/sql/create-type) | Stored only |
 | [`CREATE USER`](https://docs.snowflake.com/en/sql-reference/sql/create-user) | Emulated |
 | [`CREATE VARIABLE`](https://docs.snowflake.com/en/sql-reference/sql/create-variable) | Stored only |
-| [`CREATE VIEW`](https://docs.snowflake.com/en/sql-reference/sql/create-view) | Stored only |
+| [`CREATE VIEW`](https://docs.snowflake.com/en/sql-reference/sql/create-view) | Emulated |
 | [`CREATE WAREHOUSE`](https://docs.snowflake.com/en/sql-reference/sql/create-warehouse) | Emulated |
 | [`CREATE ZEROCOPY CONNECTOR`](https://docs.snowflake.com/en/sql-reference/sql/create-zerocopy-connector) | Stored only |
 | [`CREATE \| ALTER TABLE ... CONSTRAINT`](https://docs.snowflake.com/en/sql-reference/sql/create-table-constraint) | Emulated |
@@ -771,9 +771,9 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`SHOW TELEMETRY EVENT DEFINITIONS`](https://docs.snowflake.com/en/sql-reference/sql/show-telemetry-event-definitions) | Not supported |
 | [`SHOW TRANSACTIONS`](https://docs.snowflake.com/en/sql-reference/sql/show-transactions) | Not supported |
 | [`SHOW TYPES`](https://docs.snowflake.com/en/sql-reference/sql/show-types) | Stored only |
-| [`SHOW USER FUNCTIONS`](https://docs.snowflake.com/en/sql-reference/sql/show-user-functions) | Not supported |
+| [`SHOW USER FUNCTIONS`](https://docs.snowflake.com/en/sql-reference/sql/show-user-functions) | Emulated |
 | [`SHOW USER KEY PAIRS`](https://docs.snowflake.com/en/sql-reference/sql/show-user-key-pairs) | Not supported |
-| [`SHOW USER PROCEDURES`](https://docs.snowflake.com/en/sql-reference/sql/show-user-procedures) | Not supported |
+| [`SHOW USER PROCEDURES`](https://docs.snowflake.com/en/sql-reference/sql/show-user-procedures) | Emulated |
 | [`SHOW USER PROGRAMMATIC ACCESS TOKENS`](https://docs.snowflake.com/en/sql-reference/sql/show-user-programmatic-access-tokens) | Not supported |
 | [`SHOW USER PROGRAMMATIC ACCESS TOKENS FOR EXTERNAL CONSUMER`](https://docs.snowflake.com/en/sql-reference/sql/show-external-consumer-programmatic-access-tokens) | Not supported |
 | [`SHOW USER WORKLOAD IDENTITY AUTHENTICATION METHODS`](https://docs.snowflake.com/en/sql-reference/sql/show-user-workload-identity-authentication-methods) | Not supported |
