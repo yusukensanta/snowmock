@@ -40,7 +40,7 @@ References: [CREATE FUNCTION](https://docs.snowflake.com/en/sql-reference/sql/cr
 2. **Mark** (`snowmock-sql`, `calls.rs`). When a query is normalised, each call of a function that Snowflake doesn't have, and each one with a schema in its name, is marked. Marks that no function of the catalog answers to become `002139` again before the engine sees them.
 3. **Replace** (`snowmock-service`, `function_calls.rs`), from the inside out, until no call is left:
    - The overloads that fit the number and names of the arguments are found, and defaults filled in.
-   - The calls are taken part by part: those in CTEs and subqueries of a `FROM` before the rest of their query, and an `ORDER BY` last. A column that a call computes has its real type by the time that another call reads it.
+   - The calls are taken part by part: those in CTEs and subqueries of a `FROM` first, then the SELECT list, then `HAVING`, `QUALIFY` and `ORDER BY`, which can name an item of the list. A column that a call computes has its real type by the time that another call reads it.
    - The statement is planned with a stand-in for each call (`snowmock_probe`, `exec/probe.rs`), and the types of the arguments are read off the plan. Nothing runs.
    - The overload is picked, the arguments get their casts, and the body takes the place of the call.
    This happens after [views](views-and-ctas.md) were put in, which name functions in their own schema, and before the tables are loaded, so a body's tables are found like the statement's.
@@ -55,6 +55,7 @@ References: [CREATE FUNCTION](https://docs.snowflake.com/en/sql-reference/sql/cr
 - **An argument with a new value each time that the body reads twice** (`f(UUID_STRING())` with `a || a`) is `SNOWMOCK-0001`: the engine would compute two values.
 - **Scripts.** Snowflake takes a block of Snowflake Scripting as the body (`BEGIN RETURN a + 1; END`), and then casts arguments and result. Such a function can be created, and its call is `SNOWMOCK-0001` (#660).
 - **A query in a body** can't have a table function other than `FLATTEN` and `SPLIT_TO_TABLE`, `SAMPLE`, a `WINDOW` clause, a wildcard with options or as an argument, or a view of `INFORMATION_SCHEMA` (`SNOWMOCK-0001` when it is called). Sequences, staged files and lambdas aren't supported in any body, nor is a constant argument as the place of an item in an `ORDER BY`.
+- **A `SELECT DISTINCT` in a subquery of a body** is `SNOWMOCK-0001` when an argument is a column: the engine would give rows twice.
 - **A correlated query** that Snowflake refuses (`002031`) can work here, and one that the engine can't plan fails with `SNOWMOCK-0001`.
 - **A column's `DEFAULT`** takes functions with constants as arguments and an expression without calls of other functions as their body. The default is shown as the body is written, where Snowflake adds brackets (`1 + (10 * 2)`).
 - A function that a version up to v0.14.13 stored has no types of its parameters: its call is `SNOWMOCK-0001` until it is created again.
