@@ -28,6 +28,7 @@ mod info_schema;
 mod sequences;
 mod show_exec;
 mod stage_exec;
+mod temporary;
 mod txn;
 mod variables;
 
@@ -113,6 +114,8 @@ struct Session {
     variables: variables::Variables,
     /// The session's transaction, open or not.
     txn: txn::Transaction,
+    /// The session's own stages and file formats.
+    temporary: temporary::Temporary,
 }
 
 /// A session and what is known of it without waiting for its statement.
@@ -131,12 +134,22 @@ impl Session {
     fn time_zone(&self) -> String {
         time_zone(&self.parameters)
     }
+
+    /// The effective `AUTOCOMMIT`, looked up like the time zone.
+    fn autocommit(&self) -> bool {
+        autocommit(&self.parameters)
+    }
 }
 
 /// The effective `TIMEZONE` among session-level `parameters`: the value sent
 /// at login or set by `ALTER SESSION`, or the default.
 pub(crate) fn time_zone(parameters: &BTreeMap<String, String>) -> String {
     snowmock_catalog::parameters::effective(parameters, "TIMEZONE").unwrap_or_default()
+}
+
+/// The effective `AUTOCOMMIT` among session-level `parameters`.
+pub(crate) fn autocommit(parameters: &BTreeMap<String, String>) -> bool {
+    snowmock_catalog::parameters::effective(parameters, "AUTOCOMMIT").as_deref() != Some("false")
 }
 
 /// The effective `WEEK_START` among session-level `parameters`: 0 to 7, as
@@ -170,6 +183,9 @@ pub struct LoginOutcome {
     /// The session's effective `TIMEZONE`, which drivers use to render
     /// `TIMESTAMP_LTZ` values.
     pub time_zone: String,
+    /// The session's effective `AUTOCOMMIT`, which drivers take over as their
+    /// connection's.
+    pub autocommit: bool,
 }
 
 /// One result column.
@@ -348,6 +364,9 @@ pub struct QueryOutcome {
     /// The session's effective `TIMEZONE`, which drivers use to render
     /// `TIMESTAMP_LTZ` values.
     pub time_zone: String,
+    /// The session's effective `AUTOCOMMIT`, which drivers take over as their
+    /// connection's.
+    pub autocommit: bool,
     /// For a `PUT` or a `GET` that found files: the transfer the driver is to
     /// make. The statement has no rows of its own then; the driver reports
     /// what it transferred.
@@ -600,6 +619,7 @@ impl Service {
             )?,
             variables: variables::Variables::new(),
             txn: txn::Transaction::default(),
+            temporary: temporary::Temporary::default(),
         };
         let outcome = LoginOutcome {
             session_token: new_token(),
@@ -608,6 +628,7 @@ impl Service {
             user: session.user.clone(),
             context,
             time_zone: session.time_zone(),
+            autocommit: session.autocommit(),
         };
         self.sessions
             .write()
@@ -665,6 +686,7 @@ impl Service {
             // The session is gone either way. Changes that can't be undone
             // exactly stay, and there is nobody left to tell.
             let _ = session.txn.rollback(self.catalog.as_ref());
+            session.temporary.end(&self.stages)?;
         }
         Ok(())
     }
@@ -785,8 +807,9 @@ impl Service {
             }
             Compiled::SetVariablesFromQuery { names, query } => {
                 let (session, now) = (&mut *s, self.clock.now());
+                let store = txn::Recording::new(&self.catalog, &session.txn, &session.temporary);
                 let exec = catalog_exec::CatalogExec {
-                    store: self.catalog.as_ref(),
+                    store: &store,
                     engine: &self.engine,
                     binds,
                     context: &mut session.context,
@@ -810,16 +833,10 @@ impl Service {
             }
             Compiled::UnsetVariables(names) => unset_variables(s, &names, mode),
             Compiled::AlterSession(c) => alter_session(s, c, mode).map_err(with_id)?,
-            Compiled::ShowVariables(filter) => {
-                let rows = match mode {
-                    Mode::Execute => variables::show_rows(&s.variables, s.id, &filter),
-                    Mode::Describe => Vec::new(),
-                };
-                (variables::show_columns(), rows, None)
-            }
+            Compiled::ShowVariables(filter) => show_variables(s, &filter, mode),
             other => {
                 let session = &mut *s;
-                let store = txn::Recording::new(self.catalog.as_ref(), &session.txn);
+                let store = txn::Recording::new(&self.catalog, &session.txn, &session.temporary);
                 let mut exec = catalog_exec::CatalogExec {
                     store: &store,
                     engine: &self.engine,
@@ -855,6 +872,7 @@ impl Service {
             bind_count,
             array_bind_supported,
             time_zone: s.time_zone(),
+            autocommit: s.autocommit(),
             transfer,
         })
     }
@@ -967,6 +985,19 @@ fn set_variables(
 
 /// A statement's columns and rows, and what it scanned.
 type StatementOutput = (Vec<Column>, Vec<Vec<Value>>, Option<ScanStats>);
+
+/// The rows of a `SHOW VARIABLES`, or only its columns when describing.
+fn show_variables(
+    s: &Session,
+    filter: &snowmock_catalog::show::ShowFilter,
+    mode: Mode,
+) -> StatementOutput {
+    let rows = match mode {
+        Mode::Execute => variables::show_rows(&s.variables, s.id, filter),
+        Mode::Describe => Vec::new(),
+    };
+    (variables::show_columns(), rows, None)
+}
 
 /// `UNSET`: a variable that is not set is no error. Describing removes nothing.
 fn unset_variables(s: &mut Session, names: &[String], mode: Mode) -> StatementOutput {
@@ -8960,6 +8991,31 @@ mod tests {
             (
                 "select a.id from a, (select id from a where id = 1)",
                 &["1", "2", "3"],
+            ),
+            // The same with a wildcard's options, which are written out (#351).
+            (
+                "select * exclude x from a, \
+                 lateral (select * from (select max(y) k from b where b.id = a.id))",
+                &["1 21", "2 -", "3 -"],
+            ),
+            (
+                "select id, (select * replace (k + 1 as k) \
+                 from (select count(*) k from b where b.id = a.id)) k from a",
+                &["1 2", "2 1", "3 1"],
+            ),
+            (
+                "with recursive r(n, m) as (select id, x from a where id = 1 union all \
+                 select * replace (m as n) from r where n < 3) select * from r",
+                &["1 11", "11 11"],
+            ),
+            (
+                "with recursive r(n, m) as (select id, x from a where id = 1 union all \
+                 select * ilike '%' from r where n > 3) select * from r",
+                &["1 11"],
+            ),
+            (
+                "select y, id from (select * ilike '%' rename (x as y) from (select * from a) q)",
+                &["11 1", "12 2", "13 3"],
             ),
             // The same rule elsewhere.
             (

@@ -5,5 +5,7 @@ node_modules/
 .snowmock-data/
 # Written by snowflake-sdk when its log level is raised
 snowflake.log
+# The driver that clients/jdbc/run.sh downloads
+/clients/jdbc/target
 # Python bytecode (clients/python)
 __pycache__/

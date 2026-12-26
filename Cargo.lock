@@ -3202,6 +3202,7 @@ dependencies = [
  "parquet",
  "snowmock-core",
  "tokio",
+ "tracing",
  "uuid",
 ]
 
