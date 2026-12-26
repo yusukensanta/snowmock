@@ -27,6 +27,7 @@ mod extreme;
 mod flatten;
 mod functions;
 pub(crate) mod implicit;
+mod ip;
 pub mod json;
 #[cfg(test)]
 mod json_recorded;
@@ -103,7 +104,7 @@ pub(crate) fn register(ctx: &SessionContext) {
         .chain(as_number::functions())
         .chain(split_to_table::functions())
         .chain(compare::functions())
-        .chain([flatten::function(), url::function()])
+        .chain([flatten::function(), url::function(), ip::function()])
         .chain(implicit::markers())
         .chain([implicit::ordered_function()]);
     for f in [

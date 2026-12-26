@@ -20,6 +20,7 @@ use std::sync::Arc;
 
 use arrow::datatypes::{DataType, Field, FieldRef};
 use datafusion::common::metadata::FieldMetadata;
+use datafusion::common::tree_node::Transformed;
 use datafusion::common::{DFSchema, ScalarValue, internal_err};
 use datafusion::error::Result;
 use datafusion::logical_expr::{
@@ -243,6 +244,54 @@ pub(crate) fn untagged(expr: &Expr) -> &Expr {
     match expr {
         Expr::ScalarFunction(f) if f.func.name() == TAG => f.args.first().unwrap_or(expr),
         _ => expr,
+    }
+}
+
+/// `expr`, a [`tag`] with the scale of a time or timestamp, with the scale that
+/// its branches have over `schema` now, if that is larger. A conditional is
+/// tagged while the query is planned, and a column of a `UNION` has only one
+/// branch's scale until the plan is finished ([`crate::plan_widths`]); a result
+/// with fewer places than its values is cut. Never narrows.
+pub(crate) fn retagged(mut expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
+    if let Expr::ScalarFunction(f) = &mut expr
+        && f.func.name() == TAG
+        && let [value, Expr::Literal(ScalarValue::Int64(Some(scale)), _)] = f.args.as_mut_slice()
+        && let Some(branches) = branches(value)
+    {
+        // Only a branch that records a scale counts: a `DATE` cast to a
+        // timestamp records none, and would count as 9.
+        let mut now = *scale;
+        for branch in branches {
+            let (_, field) = branch.to_field(schema)?;
+            if recorded(&field)
+                && let Width::Time(s) | Width::Ltz(s) | Width::Ntz(s) = Width::of_field(&field)
+            {
+                now = now.max(i64::from(s));
+            }
+        }
+        if now > *scale {
+            *scale = now;
+            return Ok(Transformed::yes(expr));
+        }
+    }
+    Ok(Transformed::no(expr))
+}
+
+/// The expressions whose value the conditional `expr` returns.
+fn branches(expr: &Expr) -> Option<Vec<&Expr>> {
+    match expr {
+        Expr::Case(case) => {
+            let thens = case.when_then_expr.iter().map(|(_, then)| then.as_ref());
+            Some(thens.chain(case.else_expr.as_deref()).collect())
+        }
+        Expr::ScalarFunction(f) => match f.func.name() {
+            "snowmock_nullable" | TAG => f.args.first().and_then(branches),
+            "coalesce" | "nvl" | "ifnull" | "greatest" | "least" => Some(f.args.iter().collect()),
+            "nvl2" => Some(f.args.iter().skip(1).collect()),
+            "nullif" => Some(f.args.iter().take(1).collect()),
+            _ => None,
+        },
+        _ => None,
     }
 }
 

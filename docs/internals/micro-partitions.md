@@ -97,6 +97,7 @@ This holds for `INSERT`, `INSERT OVERWRITE`, `UPDATE`, `DELETE`, `MERGE`, `COPY`
 
 Run on 2026-12-25 against Snowflake 10.44 (AWS). The statements and their answers are in `crates/service/tests/recorded/` and are replayed by a test. [merge](merge.md#recorded-on-snowflake) has what concerns new values, conditions and joins; the rest:
 
+- A clause of another database after or inside an `INSERT`, `UPDATE` or `DELETE` (`RETURNING`, `ON CONFLICT`, `ON DUPLICATE KEY`, `OR REPLACE`, `REPLACE`, `OVERRIDING`, `OUTPUT`, `PARTITION`) is a syntax error at its first word (2026-12-26). snowmock ran the `INSERT` without it up to v0.14.13.
 - **Counts** are `NUMBER(19,0)` and not nullable.
 - **`WHERE`** has to be a boolean: `where 1`, `where 'yes'` and `where id` are `002034` (`22000`), in a `SELECT` too. A condition that is NULL matches nothing.
 - **A qualifier** is the table's alias or, without one, its name, also with schema and database. With an alias the name is `000904`.

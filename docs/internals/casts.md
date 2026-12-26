@@ -106,6 +106,7 @@ Recorded on a trial account (#109, 2026-12-14 and 2026-12-15):
 - `TO_NUMBER` (`TO_DECIMAL`, `TO_NUMERIC`), `TO_DOUBLE` and their `TRY_` forms without a format are the casts to `NUMBER(p,s)` and `FLOAT` (recorded 2026-12-26, #650; `crates/service/tests/recorded_calls/conversions.txt`).
   - Precision and scale are 38 and 0, or constants: a whole number (`3.0` counts) from 1 to 38 and from 0 to the smaller of the precision and 37 (`001015`, `001016`, `001854`, `001855`). A precision of 0 is taken too, and only 0 fits it.
   - `TRUE::NUMBER(p,s)` is 1 and `FALSE` 0 (`100046` if it doesn't fit), `TRY_CAST` of a boolean to `NUMBER` is `001065`, and a boolean cast to `FLOAT` fails with `001007` (recorded 2026-12-26, #762).
+- `LIKE`, `ILIKE` and their `ANY` and `ALL` forms read a boolean as `'true'` or `'false'` (recorded 2026-12-26).
 - A `VARIANT` that doesn't fit `NUMBER(p,s)` fails with `100046` (`type FIXED`) if it holds a number and `100071` if it holds a string.
 - `TO_NUMBER` takes a string, a number, a boolean, a `VARIANT` and `NULL`; `TO_DOUBLE` takes no boolean, though one in a `VARIANT`. Anything else is `001007`.
   - `TRY_TO_…` takes a string, or a value that already has the target type: `TRY_TO_NUMBER(n)` of a `NUMBER(38,0)` and `TRY_TO_DOUBLE(f)` of a `FLOAT` are the value. Another type is `001065`, which names `TRY_CAST`, a literal `NULL` included. `TRY_CAST` follows the same rule.
@@ -182,6 +183,7 @@ Recorded on a trial account (#109, 2026-12-14 and 2026-12-15):
   - `TO_CHAR` and `TO_VARCHAR` are `VARCHAR(134217728)` for every argument and format tried (recorded 2026-12-23: a number, a string, a binary value, a date, a timestamp, NULL).
   - `GREATEST` and `LEAST` take the longest argument's length (`GREATEST(u, s)` is 20), and `NULLIF(a, b)` the longer of the two, as `COALESCE` does: a NULL literal beside a string gives 134217728 and all NULLs give `VARCHAR(0)`. `NULLIF(NULL, u)` is `VARCHAR(0)`, whatever `u`'s length.
   - `snowmock-exec` (`text_lengths.rs`) tags each such call, after planning, with the engine function `snowmock_width` that the conditionals use (`widths.rs`), so the length rides in the field metadata under `snowmock.length`. It runs on projections and `GROUP BY` keys at any depth and keeps each call's name in the plan (as `literal.rs` does); a recursive query is left alone.
+- A conditional takes its scale while the query is planned, when a column of a `UNION` has one branch's only. `plan_widths.rs` reads the scales again once the columns are widened and raises them, never lowers them (#879): a result with fewer places than its values is cut.
 - A binary result's length is carried the same way (recorded 2026-12-23, #260, on `b BINARY(8)`, `c BINARY(4)`):
   - `CONCAT_WS` is the values' lengths plus the separator's between each two, as for strings: `CONCAT_WS(c, b, b)` is `BINARY(20)`.
   - `||` and `CONCAT` add the lengths: `b || c` is `BINARY(12)`, `b || x'414243'` is 11, `x'' || b` is 9. A NULL literal gives `BINARY(67108864)`, the longest there is, and no result is longer.

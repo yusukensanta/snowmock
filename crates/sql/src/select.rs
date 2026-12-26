@@ -213,6 +213,9 @@ fn const_expr(expr: &Expr, positions: &mut Positions) -> SfResult<Option<ConstEx
             if name.value.eq_ignore_ascii_case("IS_ROLE_IN_SESSION") {
                 return Ok(string_argument(&f.args).map(ConstExpr::RoleInSession));
             }
+            if name.value.eq_ignore_ascii_case("SYSTEM$CANCEL_ALL_QUERIES") {
+                return Ok(session_id(&f.args).map(ConstExpr::CancelAllQueries));
+            }
             if !takes_no_args {
                 return Ok(None);
             }
@@ -235,6 +238,21 @@ pub(crate) fn variable_name(placeholder: &str) -> Option<String> {
     let first = chars.next()?;
     (!first.is_ascii_digit() && (first.is_alphabetic() || first == '_'))
         .then(|| Ident::normalize(name).as_str().to_string())
+}
+
+/// The one argument, a whole number written out; `None` for anything else.
+fn session_id(args: &FunctionArguments) -> Option<u64> {
+    let FunctionArguments::List(list) = args else {
+        return None;
+    };
+    let [FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Value(value)))] = list.args.as_slice()
+    else {
+        return None;
+    };
+    match &value.value {
+        sqlparser::ast::Value::Number(text, _) => text.parse().ok(),
+        _ => None,
+    }
 }
 
 /// `GETVARIABLE('name')`; `None` for any other argument.
