@@ -383,6 +383,16 @@ fn column_of(expr: &Expr) -> Option<String> {
     }
 }
 
+/// Whether `iff` is `IFF(c, 1, 0)`, as `COUNT_IF(c)` is written.
+fn counts(iff: &Function) -> bool {
+    let number = |expr: &Expr, digit: &str| matches!(expr, Expr::Value(value) if matches!(&value.value, Value::Number(n, _) if n == digit));
+    iff.name.to_string().eq_ignore_ascii_case("iff")
+        && matches!(
+            expressions(iff).as_deref(),
+            Some([_, one, zero]) if number(one, "1") && number(zero, "0")
+        )
+}
+
 fn is_text(expr: &Expr, text: &str) -> bool {
     matches!(expr, Expr::Value(value) if matches!(&value.value, Value::SingleQuotedString(s) if s == text))
 }
@@ -408,9 +418,9 @@ fn read_aggregate(expr: &Expr, alias: Option<&Ident>) -> SfResult<Aggregate> {
             (Form::Listagg, Some(*argument))
         }
         ("SNOWMOCK_LISTAGG", _) => return Err(unsupported()),
-        ("SUM", Some([Expr::Function(iff)]))
-            if iff.name.to_string().eq_ignore_ascii_case("iff") =>
-        {
+        // Only that form: a `SUM(IFF(c, x, y))` of the statement's own is a
+        // syntax error on Snowflake.
+        ("SUM", Some([Expr::Function(iff)])) if counts(iff) => {
             let condition = expressions(iff).and_then(|all| all.first().copied());
             (Form::CountIf, condition)
         }

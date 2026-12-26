@@ -817,6 +817,8 @@ fn pivot_refuses_the_aggregates_that_snowflake_refuses() {
         "listagg(distinct amount)",
         "listagg(amount) within group (order by amount)",
         "count_if(amount > 1)",
+        "sum(iff(flag, 100, 5))",
+        "sum(iff(flag, amount, 0))",
     ] {
         let sql = pivot(aggregate);
         errors(
