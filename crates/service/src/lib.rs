@@ -112,7 +112,10 @@ struct Session {
     variables: variables::Variables,
     /// The session's transaction, open or not.
     txn: txn::Transaction,
-    /// The session's own stages and file formats.
+    /// Whether it was closed. A statement that waited for the session then
+    /// would find the tables that its temporary ones hid.
+    closed: bool,
+    /// The session's own tables, stages and file formats.
     temporary: temporary::Temporary,
 }
 
@@ -367,8 +370,7 @@ pub struct QueryOutcome {
     /// The session's effective `AUTOCOMMIT`, which drivers take over as their
     /// connection's.
     pub autocommit: bool,
-    /// For a `PUT` or a `GET` that found files: the transfer the driver is to
-    /// make. The statement has no rows of its own then; the driver reports
+    /// For a `PUT` or a `GET`: the transfer the driver is to make. The statement has no rows of its own then; the driver reports
     /// what it transferred.
     pub transfer: Option<Transfer>,
 }
@@ -509,6 +511,8 @@ pub struct Service {
     clock: Arc<dyn Clock>,
     catalog: Arc<dyn MetadataStore>,
     engine: snowmock_exec::Engine,
+    /// The temporary tables of the sessions.
+    temporary: Arc<temporary::Sessions>,
     /// The files of internal stages, in the same storage as the partitions.
     stages: snowmock_storage::stage::StageStore,
     sessions: RwLock<HashMap<String, Arc<OpenSession>>>,
@@ -541,11 +545,16 @@ impl Service {
         catalog: Arc<dyn MetadataStore>,
         storage: snowmock_storage::PartitionStore,
     ) -> Self {
+        let temporary = Arc::new(temporary::Sessions::default());
+        let sequences = sequences::CatalogSequences {
+            catalog: Arc::clone(&catalog),
+            temporary: Arc::clone(&temporary),
+        };
         Self {
             clock,
             stages: storage.stages(),
-            engine: snowmock_exec::Engine::new(storage)
-                .with_sequences(Arc::new(sequences::CatalogSequences(Arc::clone(&catalog)))),
+            engine: snowmock_exec::Engine::new(storage).with_sequences(Arc::new(sequences)),
+            temporary,
             catalog,
             sessions: RwLock::new(HashMap::new()),
             next_session_id: AtomicU64::new(1),
@@ -619,7 +628,8 @@ impl Service {
             )?,
             variables: variables::Variables::new(),
             txn: txn::Transaction::default(),
-            temporary: temporary::Temporary::default(),
+            closed: false,
+            temporary: temporary::Temporary::new(&self.temporary),
         };
         let outcome = LoginOutcome {
             session_token: new_token(),
@@ -679,10 +689,11 @@ impl Service {
             .remove(token);
         // A transaction that is still open ends without its changes.
         if let Some(closed) = closed {
-            let session = closed
+            let mut session = closed
                 .session
                 .lock()
                 .map_err(|_| SfError::internal("session poisoned"))?;
+            session.closed = true;
             // The session is gone either way. Changes that can't be undone
             // exactly stay, and there is nobody left to tell.
             let _ = session.txn.rollback(self.catalog.as_ref());
@@ -748,6 +759,9 @@ impl Service {
             .lock()
             .map_err(|_| SfError::internal("session poisoned"))?;
         let session = &mut *session;
+        if session.closed {
+            return Err(gone_session().into());
+        }
         // `IDENTIFIER(?)` is a name before the statement is anything else.
         let named = stage_exec::named(sql, binds, &session.variables)?;
         let (sql, binds) = match &named {
@@ -765,6 +779,42 @@ impl Service {
         } else {
             on_stack(stack_size(sql), run)?
         }
+    }
+
+    /// `SET v = (SELECT …)`.
+    fn set_from_query<'a>(
+        &'a self,
+        s: &mut Session,
+        (names, query): (Vec<String>, snowmock_sql::SqlQuery),
+        binds: &BTreeMap<usize, Bind>,
+        mode: Mode,
+        turn: Option<Turn<'a>>,
+    ) -> SfResult<StatementOutput> {
+        let (session, now) = (s, self.clock.now());
+        let store = txn::Recording::new(&self.catalog, &session.txn, &session.temporary);
+        let exec = catalog_exec::CatalogExec {
+            store: &store,
+            temporary: &session.temporary.tables,
+            engine: &self.engine,
+            binds,
+            context: &mut session.context,
+            session_parameters: &session.parameters,
+            variables: &session.variables,
+            now,
+            large: &self.large,
+            turn: Cell::new(turn),
+            held: RefCell::default(),
+            staging: Some(Staging::new(&session.user, &self.stages, mode)),
+        };
+        let evaluated = exec.set_values(query, names.len(), mode)?;
+        drop(exec);
+        if let Some(values) = evaluated {
+            for (name, (value, ty)) in names.into_iter().zip(values) {
+                variables::set(&mut session.variables, name, value, ty, now);
+            }
+        }
+        let out = catalog_exec::Output::status("Statement executed successfully.");
+        Ok((out.columns, out.rows, None))
     }
 
     /// Runs a statement, a large one in its `turn`, which ends with the statement, or when
@@ -805,32 +855,9 @@ impl Service {
                 .map_err(with_id)?;
                 (out.0, out.1, None)
             }
-            Compiled::SetVariablesFromQuery { names, query } => {
-                let (session, now) = (&mut *s, self.clock.now());
-                let store = txn::Recording::new(&self.catalog, &session.txn, &session.temporary);
-                let exec = catalog_exec::CatalogExec {
-                    store: &store,
-                    engine: &self.engine,
-                    binds,
-                    context: &mut session.context,
-                    session_parameters: &session.parameters,
-                    variables: &session.variables,
-                    now,
-                    large: &self.large,
-                    turn: Cell::new(turn),
-                    held: RefCell::default(),
-                    staging: Some(Staging::new(&session.user, &self.stages, mode)),
-                };
-                let evaluated = exec.set_values(query, names.len(), mode).map_err(with_id)?;
-                drop(exec);
-                if let Some(values) = evaluated {
-                    for (name, (value, ty)) in names.into_iter().zip(values) {
-                        variables::set(&mut session.variables, name, value, ty, now);
-                    }
-                }
-                let out = catalog_exec::Output::status("Statement executed successfully.");
-                (out.columns, out.rows, None)
-            }
+            Compiled::SetVariablesFromQuery { names, query } => self
+                .set_from_query(s, (names, query), binds, mode, turn)
+                .map_err(with_id)?,
             Compiled::UnsetVariables(names) => unset_variables(s, &names, mode),
             Compiled::AlterSession(c) => alter_session(s, c, mode).map_err(with_id)?,
             Compiled::ShowVariables(filter) => show_variables(s, &filter, mode),
@@ -839,6 +866,7 @@ impl Service {
                 let store = txn::Recording::new(&self.catalog, &session.txn, &session.temporary);
                 let mut exec = catalog_exec::CatalogExec {
                     store: &store,
+                    temporary: &session.temporary.tables,
                     engine: &self.engine,
                     binds,
                     context: &mut session.context,

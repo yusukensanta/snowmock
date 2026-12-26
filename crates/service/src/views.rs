@@ -1396,4 +1396,35 @@ mod tests {
             ["1|10", "2|20", "9|0"]
         );
     }
+
+    /// A temporary table hides a permanent one of its name. Each form of
+    /// CREATE TABLE makes the one that it says, with the rows in it.
+    #[test]
+    fn temporary_and_permanent_tables_are_filled_apart() {
+        let (svc, token) = shop();
+        for sql in [
+            "create table t as select 1 as a",
+            "create view v as select a from t",
+            "create temporary table t as select 2 as a",
+            "create or replace table t as select 3 as a union all select 4",
+        ] {
+            run(&svc, &token, sql);
+        }
+        assert_eq!(rows(&svc, &token, "select a from t"), ["2"]);
+        assert_eq!(rows(&svc, &token, "select a from v"), ["2"]);
+        run(&svc, &token, "create or replace temporary table t like t");
+        assert_eq!(rows(&svc, &token, "select count(*) from t"), ["0"]);
+        assert_eq!(
+            fails(&svc, &token, "create table t as select 5 as a").code,
+            "002002"
+        );
+        run(&svc, &token, "drop table t");
+        assert_eq!(rows(&svc, &token, "select a from t order by a"), ["3", "4"]);
+        assert_eq!(rows(&svc, &token, "select count(*) from v"), ["2"]);
+        // A temporary table hides a view too.
+        run(&svc, &token, "create temporary table v as select 9 as a");
+        assert_eq!(rows(&svc, &token, "select a from v"), ["9"]);
+        run(&svc, &token, "drop table v");
+        assert_eq!(rows(&svc, &token, "select count(*) from v"), ["2"]);
+    }
 }

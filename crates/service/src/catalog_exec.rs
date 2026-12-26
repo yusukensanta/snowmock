@@ -99,6 +99,8 @@ fn no_current_schema(action: &str) -> SfError {
 /// Statement execution against the catalog for one session.
 pub(crate) struct CatalogExec<'a> {
     pub store: &'a dyn MetadataStore,
+    /// The session's temporary tables, which [`Self::store`] has too.
+    pub temporary: &'a crate::temporary::Tables,
     pub engine: &'a snowmock_exec::Engine,
     /// Bind variables sent with the statement, by position.
     pub binds: &'a std::collections::BTreeMap<usize, crate::Bind>,
@@ -371,6 +373,19 @@ impl CatalogExec<'_> {
         }
     }
 
+    /// Whether there is a table `name` that a new one of `kind` can't be made
+    /// beside: a temporary and a permanent one can have the same name.
+    pub(crate) fn has_table_of(&self, kind: TableKind, name: (&str, &str, &str)) -> SfResult<bool> {
+        let (database, schema, table) = name;
+        let found = self.store.table(database, schema, table)?.is_some();
+        let temporary = found && self.temporary.session(name)?.is_some();
+        Ok(match (kind, temporary) {
+            (TableKind::Temporary, _) => temporary,
+            (_, true) => self.store.hidden_table(database, schema, table)?.is_some(),
+            (_, false) => found,
+        })
+    }
+
     fn create_table(
         &mut self,
         name: &ObjName,
@@ -388,7 +403,7 @@ impl CatalogExec<'_> {
         // read the table must not write it back over its replacement.
         let _alone = sequence::hold();
         let kept = mode == CreateMode::IfNotExists
-            && self.store.table(&database, &schema, &name)?.is_some();
+            && self.has_table_of(kind, (&database, &schema, &name))?;
         if !kept {
             for column in &mut columns {
                 self.bind_default(column)?;
@@ -440,7 +455,7 @@ impl CatalogExec<'_> {
         self.require_database(&database)?;
         self.require_stored_schema(&database, &schema)?;
         // `IF NOT EXISTS` wants a source all the same, a plain CREATE doesn't.
-        if mode == CreateMode::Fail && self.store.table(&database, &schema, &name)?.is_some() {
+        if mode == CreateMode::Fail && self.has_table_of(kind, (&database, &schema, &name))? {
             return Err(already_exists(&name));
         }
         if let Some(view) = self.own_view(source, "CREATE TABLE")? {
@@ -1079,6 +1094,13 @@ impl CatalogExec<'_> {
                 (self.store.drop_table(&d, &s, &t)?, "Table")
             }
         };
+        if kind == DropKind::Table && !existed && self.is_view(name, "DROP TABLE")? {
+            return Err(SfError::new(
+                "002203",
+                "02000",
+                "SQL compilation error: Object found is of type 'VIEW', not specified type 'TABLE'.",
+            ));
+        }
         let last = name.last();
         match (existed, if_exists) {
             (true, _) => Ok(Output::status(format!("{last} successfully dropped."))),
@@ -1252,15 +1274,10 @@ impl CatalogExec<'_> {
             }
         }
         table.changed = Some(self.changed());
-        let new = [&table.database, &table.schema, &table.name].map(Clone::clone);
+        let renamed = Renamed::new([d.clone(), s.clone(), t.clone()], &table, renamed);
         self.store.update_table((&d, &s, &t), table)?;
-        let old = [d, s, t];
-        if new != old || renamed.is_some() {
-            self.store.follow_renamed(&Renamed {
-                old,
-                new,
-                key: renamed,
-            })?;
+        if renamed.new != renamed.old || renamed.key.is_some() {
+            self.store.follow_renamed(&renamed)?;
         }
         Ok(Output::status(SUCCESS))
     }

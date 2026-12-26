@@ -7,7 +7,8 @@
 //! the schema the script ran in, and `#` for `number of ` in a column's name.
 //! Where snowmock answers something else, `snowmock: ` and its answer follow:
 //! these are the known differences, described in `docs/internals/merge.md`,
-//! `micro-partitions.md`, `joins.md` and `views-and-ctas.md`.
+//! `micro-partitions.md`, `joins.md`, `casts.md`, `arithmetic.md` and
+//! `views-and-ctas.md`.
 //!
 //! Recorded on 2026-12-25 and 2026-12-26 against Snowflake 10.44, each file in one session.
 //! `SNOWMOCK_RECORDED=print` prints every difference instead of failing.
@@ -290,6 +291,7 @@ recorded! {
     merge_sources_and_casts
     numbers
     select_star
+    sums
     scalar_subqueries
     unique_keys
     update

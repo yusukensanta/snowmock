@@ -156,9 +156,19 @@ impl CatalogExec<'_> {
         Ok((table, input))
     }
 
-    /// Whether `name` is a view.
-    fn is_view(&self, name: &ObjName, statement: &str) -> SfResult<bool> {
+    /// Whether `name` is a view, and no temporary table that hides one.
+    pub(crate) fn is_view(&self, name: &ObjName, statement: &str) -> SfResult<bool> {
         let (database, schema, name) = self.resolve_table(name, statement)?;
+        // Looked up first: one whose schema is gone counts no more.
+        let table = self.store.table(&database, &schema, &name)?;
+        if table.is_some()
+            && self
+                .temporary
+                .session((&database, &schema, &name))?
+                .is_some()
+        {
+            return Ok(false);
+        }
         Ok(views::object(self.store, &[database, schema, name])?.is_some())
     }
 
@@ -579,7 +589,7 @@ impl CatalogExec<'_> {
         }
         self.require_database(&database)?;
         self.require_stored_schema(&database, &schema)?;
-        if self.store.table(&database, &schema, &name)?.is_some() {
+        if self.has_table_of(kind, (&database, &schema, &name))? {
             match mode {
                 CreateMode::Fail => return Err(already_exists(&name)),
                 CreateMode::IfNotExists => {
@@ -631,18 +641,13 @@ impl CatalogExec<'_> {
         };
         let positions = (0..table.columns.len()).collect();
         let inserted = self.engine_insert(&target, positions, (&sql, None), tables)?;
-        let [d, s, t] = &full;
-        // Not while the query runs, which can take values of a sequence. From
-        // here on no other DDL can put another table of the name between the
-        // two changes, or write back what it has read of the replaced one.
+        let parts = self.catalog_partitions(inserted.partitions);
+        // Not while the query runs, which can take values of a sequence. No
+        // other DDL may write back what it has read of the replaced table.
         let _alone = sequence::hold();
-        let created = self.store.create_table(table, mode)?;
-        // Otherwise another session made it in between.
-        if created != Created::AlreadyExisted {
-            self.store
-                .add_partitions((d, s, t), self.catalog_partitions(inserted.partitions))?;
-        }
-        Ok(Self::created(created, "Table", t))
+        // When another session made the table in between, nothing changes.
+        let created = self.store.create_filled_table(table, mode, parts)?;
+        Ok(Self::created(created, "Table", &full[2]))
     }
 
     pub(crate) fn run_insert(

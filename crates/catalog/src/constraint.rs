@@ -142,11 +142,13 @@ pub fn is_alive(store: &dyn MetadataStore, constraint: &Constraint) -> SfResult<
         return Ok(true);
     };
     let [database, schema, name] = table;
-    let parent = store.table(database, schema, name)?;
-    Ok(parent.is_some_and(|parent| {
+    let has = |parent: Table| {
         let mut keys = parent.constraints.iter().filter(|c| c.is_key());
         keys.any(|c| c.name == *key && c.created_on == *made)
-    }))
+    };
+    // The one it means can be behind a temporary table.
+    let parent = store.table(database, schema, name)?;
+    Ok(parent.is_some_and(has) || store.hidden_table(database, schema, name)?.is_some_and(has))
 }
 
 /// Takes the foreign keys out of `table` whose key is gone ([`is_alive`]), so
@@ -174,6 +176,23 @@ pub struct Renamed {
     pub new: TableName,
     /// A key's name before and now.
     pub key: Option<(String, String)>,
+    /// When its keys were made, in microseconds: a temporary table can have
+    /// the name of a permanent one, whose foreign keys are not for it.
+    pub made: Vec<i64>,
+}
+
+impl Renamed {
+    /// `table`, which has its new name, was `old` before.
+    #[must_use]
+    pub fn new(old: TableName, table: &Table, key: Option<(String, String)>) -> Self {
+        let keys = table.constraints.iter().filter(|c| c.is_key());
+        Self {
+            old,
+            new: [&table.database, &table.schema, &table.name].map(Clone::clone),
+            key,
+            made: keys.map(|c| c.created_on).collect(),
+        }
+    }
 }
 
 /// Has the foreign keys among `constraints` that refer to a renamed table or
@@ -182,8 +201,11 @@ pub struct Renamed {
 pub(crate) fn follow(constraints: &mut [Constraint], renamed: &Renamed) -> bool {
     let mut changed = false;
     for constraint in constraints {
-        if let ConstraintKind::ForeignKey { table, key, .. } = &mut constraint.kind
+        if let ConstraintKind::ForeignKey {
+            table, key, made, ..
+        } = &mut constraint.kind
             && *table == renamed.old
+            && renamed.made.contains(made)
         {
             table.clone_from(&renamed.new);
             if let Some((_, now)) = renamed.key.as_ref().filter(|(before, _)| before == key) {

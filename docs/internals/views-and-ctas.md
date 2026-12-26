@@ -44,7 +44,7 @@ A statement that writes to a view fails with `001759` before anything else is lo
 1. It checks the target first: an existing table is `002002`, or the "already exists" status with `IF NOT EXISTS`, before the query runs.
 2. It binds and prepares the query (views included) and asks the engine to describe it. The result columns give the table its column names and types, the latter cut to the lengths above (`stored_type`). A text has the length that its expression has, or the longest: never that of a table's column which happens to have the name, as the engine's `columns` reported it before.
 3. It numbers the columns (`Table::assign_column_ids`) and lets the engine run the query and write the partitions, as for an `INSERT … SELECT`, *before* the catalog changes. A query that fails leaves the catalog as it was, and `CREATE OR REPLACE TABLE t AS SELECT … FROM t` still reads the old partitions.
-4. It creates the table and appends the partitions. It holds the lock that every DDL statement takes (`sequence::hold`) for these two changes only, not while the query runs: the query can take values of a sequence, which needs the same lock.
+4. It creates the table with these partitions (`MetadataStore::create_filled_table`), as one change of the store that no other session's DDL or DML gets into. It takes the lock of every DDL statement (`sequence::hold`) only here, not while the query runs: the query can take values of a sequence, which needs the same lock. A temporary and a permanent table can have one name: the rows go to the one that was created, also where the other hides it.
 
 Both forms commit the open transaction first, as every DDL statement does (`stage_exec::transaction`). A replaced table loses its grants and its load history, and the new one belongs to the current role.
 
@@ -61,6 +61,7 @@ Views:
 - A view's query is not checked when the view is created. A view over a missing table, with a syntax error or with the wrong number of column names is created, and fails when it is read, with `002037`. Snowflake rejects the `CREATE VIEW`, with the error that the query has by itself: `002003`, `000904`, `001003`, `002026` for the number of names, `002025` for a repeated name, `002022` for a computed column without one, and `002094` for a view that reads the view being defined.
 - A view's columns are those of its query *now*, so there is no `002057` and no `002334`: after a column is added to a table, a `SELECT *` view shows it. A view whose column list doesn't fit its query fails in the engine with `SNOWMOCK-0001`.
 - Tables and views don't share a namespace. Both can exist under one name: a query then reads the table, and a statement that writes fails with `001759`.
+- A temporary table hides a view and a table of its name, also one that a view names, as on Snowflake (recorded 2026-12-26).
 - Two relations of one `FROM` with the same last part, one of them a view (`FROM raw.orders, mart.orders`), can't be named by that part alone: `orders.id` is `SNOWMOCK-0001`. That goes for the `ON` of a join and the argument of a `FLATTEN` too, where the other relation comes later in the `FROM` and can't be meant. Snowflake's answer is not recorded. An error about a column of such a view can name it by its whole name in quotes.
 - A view that reads a sequence (`000904`), a session variable or a bind (in the engine) or staged files (`SNOWMOCK-0001`) can't be read here. Snowflake runs all but the bind.
 - A `TEMPORARY` view is like any view: every session sees it, and it outlives its session.
@@ -81,7 +82,7 @@ Views:
 - A column list with types (`t (a INT) AS SELECT …`) or comments, `CLUSTER BY`, `COPY GRANTS`, policies (a storage lifecycle policy too), tags, constraints, `CHANGE_TRACKING`, `DATA_RETENTION_TIME_IN_DAYS`, `MAX_DATA_EXTENSION_TIME_IN_DAYS`, `DEFAULT_DDL_COLLATION`, `ENABLE_SCHEMA_EVOLUTION`, `VOLATILE` and any table option but `COMMENT` on a CTAS or `LIKE`, `LIKE … INCLUDING | EXCLUDING DEFAULTS`, and `CLONE` are rejected (`SNOWMOCK-0001`, or `001003` where the parser stops first).
 - `LIKE` with a view as its source is `002003`. A table's `CLUSTER BY` isn't kept (#451), so `LIKE` doesn't copy it.
 - A describe-only request for a CTAS reports the status column without checking the query.
-- The table is created and its partitions are appended in two catalog steps. No other DDL gets between them, but a query of another session can see the table empty for a moment.
+- The table is created and its partitions are appended in two catalog steps. No other statement that writes gets between them, but a query of another session can see the table empty for a moment.
 - The partitions of a CTAS are written before the catalog creates the table. If another session creates a table of that name in between, the statement fails with `002002` and the files it wrote stay in the object store, where nothing reads or removes them.
 
 Not recorded: the `statementTypeId` that a driver gets for a CTAS and a `LIKE` (here that of `CREATE TABLE`), and how a foreign key of a table to itself is copied by `LIKE` (here the copy refers to the source).

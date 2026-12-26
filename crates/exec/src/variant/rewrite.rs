@@ -37,11 +37,12 @@ use datafusion::functions_aggregate::first_last::first_value_udaf;
 use datafusion::logical_expr::expr::{
     Between, Cast, InList, InSubquery, ScalarFunction, Sort, WindowFunction,
 };
+use datafusion::logical_expr::utils::grouping_set_to_exprlist;
 use datafusion::logical_expr::{
     Aggregate, BinaryExpr, Distinct, Expr, ExprSchemable, Join, LogicalPlan, LogicalPlanBuilder,
     Operator, Union, WindowFunctionDefinition,
 };
-use datafusion::prelude::lit;
+use datafusion::prelude::{lit, when};
 use snowmock_core::SfError;
 
 use super::Kind;
@@ -74,6 +75,7 @@ fn ours(name: &str) -> bool {
         || arrays::is_ours(name)
         || name == super::flatten::FLATTEN
         || matches!(name, compare::KEY | compare::COUNT_KEY)
+        || matches!(name, extreme::GREATEST | extreme::LEAST)
         || implicit::is_marker(name)
 }
 
@@ -84,7 +86,15 @@ fn collects(name: &str) -> bool {
 
 /// Whether `name` is a function that puts its arguments in a value.
 fn takes_values(name: &str) -> bool {
-    let others = [CELL, SCALAR, LTZ, compare::KEY, compare::COUNT_KEY];
+    let others = [
+        CELL,
+        SCALAR,
+        LTZ,
+        compare::KEY,
+        compare::COUNT_KEY,
+        extreme::GREATEST,
+        extreme::LEAST,
+    ];
     ours(name) && !implicit::is_marker(name) && !others.contains(&name)
 }
 
@@ -469,7 +479,7 @@ fn resolve(mut expr: Expr, schema: &DFSchema, zone: &str) -> Result<Transformed<
             let mut changed = unwrap_cast_function(f, schema)?;
             if matches!(f.func.name(), "coalesce" | "nvl" | "ifnull") {
                 let before = f.args.clone();
-                implicit::one_type(&mut f.args.iter_mut().collect::<Vec<_>>(), schema)?;
+                implicit::conditional(&mut f.args.iter_mut().collect::<Vec<_>>(), schema)?;
                 changed |= before != f.args;
             }
             if changed && let Some(Expr::ScalarFunction(inner)) = f.args.first_mut() {
@@ -534,7 +544,12 @@ fn resolve(mut expr: Expr, schema: &DFSchema, zone: &str) -> Result<Transformed<
 
 /// `aggregate` with each semi-structured key grouped by its bytes, and shown
 /// as the first value of the group.
-fn grouped(aggregate: Aggregate) -> Result<LogicalPlan> {
+fn grouped(mut aggregate: Aggregate) -> Result<LogicalPlan> {
+    // The output has a repeated key once.
+    aggregate.group_expr = grouping_set_to_exprlist(&aggregate.group_expr)?
+        .into_iter()
+        .cloned()
+        .collect();
     let input = Arc::clone(aggregate.input.schema());
     let semi = aggregate
         .group_expr
@@ -544,13 +559,23 @@ fn grouped(aggregate: Aggregate) -> Result<LogicalPlan> {
     if !semi.contains(&true) {
         return Ok(LogicalPlan::Aggregate(aggregate));
     }
+    // `GROUPING` of the keys is 0 without grouping sets.
+    let is_zero = |call: &Expr| {
+        let is_key = |arg: &Expr| {
+            let mut keys = aggregate.group_expr.iter();
+            keys.any(|key| key.clone().unalias() == arg.clone().unalias())
+        };
+        matches!(call.clone().unalias(), Expr::AggregateFunction(f)
+            if f.func.name() == "grouping" && f.params.args.iter().all(is_key))
+    };
+    let (zeros, mut calls): (Vec<Expr>, Vec<Expr>) =
+        aggregate.aggr_expr.iter().cloned().partition(is_zero);
     // The pass sees only the projection that comes back from here.
-    for expr in aggregate.group_expr.iter().chain(&aggregate.aggr_expr) {
+    for expr in aggregate.group_expr.iter().chain(&calls) {
         check_expr(expr, &input)?;
     }
     let shown = |i: usize| format!("$variant_group{i}");
     let mut groups = Vec::new();
-    let mut calls = aggregate.aggr_expr.clone();
     for (i, (expr, semi)) in aggregate.group_expr.iter().zip(&semi).enumerate() {
         if *semi {
             let value = expr.clone().unalias();
@@ -568,12 +593,91 @@ fn grouped(aggregate: Aggregate) -> Result<LogicalPlan> {
             if semi.get(i) == Some(&true) {
                 Expr::Column(Column::new_unqualified(shown(i)))
                     .alias_qualified(qualifier.cloned(), field.name())
+            } else if zeros
+                .iter()
+                .any(|z| z.schema_name().to_string() == *field.name())
+            {
+                Expr::Cast(Cast::new(Box::new(lit(0)), field.data_type().clone()))
+                    .alias_qualified(qualifier.cloned(), field.name())
             } else {
                 Expr::Column(Column::from((qualifier, field)))
             }
         })
         .collect();
     let new = Aggregate::try_new(aggregate.input, groups, calls)?;
+    LogicalPlanBuilder::from(LogicalPlan::Aggregate(new))
+        .project(outs)?
+        .build()
+}
+
+/// [`grouped`] for `ROLLUP`, `CUBE` and `GROUPING SETS`. A key that a row sums
+/// over is NULL there, and so is the value shown.
+fn grouped_by_sets(mut aggregate: Aggregate) -> Result<LogicalPlan> {
+    let input = Arc::clone(aggregate.input.schema());
+    let by: Vec<Expr> = grouping_set_to_exprlist(&aggregate.group_expr)?
+        .into_iter()
+        .cloned()
+        .collect();
+    let mut keys = Vec::new();
+    for expr in &by {
+        keys.push(kind(expr, &input)?.map(|_| key_call(expr.clone().unalias())));
+    }
+    // A key that this pass has rewritten has its old name as an alias.
+    let renamed = by.iter().any(|e| matches!(e, Expr::Alias(_)));
+    if keys.iter().all(Option::is_none) && !renamed {
+        return Ok(LogicalPlan::Aggregate(aggregate));
+    }
+    // The pass sees only the projection that comes back from here.
+    for expr in &by {
+        check_expr(expr, &input)?;
+    }
+    let as_key = |e: Expr| {
+        let plain = e.clone().unalias();
+        match by.iter().position(|by| by.clone().unalias() == plain) {
+            Some(i) => Transformed::yes(keys[i].clone().unwrap_or_else(|| by[i].clone())),
+            None => Transformed::no(e),
+        }
+    };
+    let sets = std::mem::take(&mut aggregate.group_expr)
+        .into_iter()
+        .map(|set| Ok(set.map_children(|e| Ok(as_key(e)))?.data))
+        .collect::<Result<Vec<_>>>()?;
+    let mut calls = Vec::new();
+    for call in aggregate.aggr_expr {
+        // `GROUPING` finds its keys by their expressions.
+        let inner = call.clone().unalias();
+        if !matches!(&inner, Expr::AggregateFunction(f) if f.func.name() == "grouping") {
+            check_expr(&call, &input)?;
+            calls.push(call);
+            continue;
+        }
+        let name = call.schema_name().to_string();
+        let new = inner.map_children(|e| Ok(as_key(e)))?.data;
+        calls.push(new.alias(name));
+    }
+    let mut outs = Vec::new();
+    for (i, (qualifier, field)) in aggregate.schema.iter().enumerate() {
+        // The engine's own column, which nothing above reads: `GROUPING` is
+        // replaced later, and hides it then.
+        if field.name() == Aggregate::INTERNAL_GROUPING_ID {
+            continue;
+        }
+        let Some(Some(key)) = keys.get(i) else {
+            outs.push(Expr::Column(Column::from((qualifier, field))));
+            continue;
+        };
+        let shown = format!("$variant_group{i}");
+        let value = by[i].clone().unalias();
+        calls.push(first_value_udaf().call(vec![value]).alias(&shown));
+        let key = Expr::Column(Column::new_unqualified(key.schema_name().to_string()));
+        let shown = Expr::Column(Column::new_unqualified(shown));
+        outs.push(
+            when(key.is_not_null(), shown)
+                .end()?
+                .alias_qualified(qualifier.cloned(), field.name()),
+        );
+    }
+    let new = Aggregate::try_new(aggregate.input, sets, calls)?;
     LogicalPlanBuilder::from(LogicalPlan::Aggregate(new))
         .project(outs)?
         .build()
@@ -783,10 +887,11 @@ fn with_keys(node: LogicalPlan, schema: &DFSchema, zone: &str) -> Result<Transfo
             ))
         }
         LogicalPlan::Aggregate(aggregate)
-            if !matches!(aggregate.group_expr.as_slice(), [Expr::GroupingSet(_)]) =>
+            if matches!(aggregate.group_expr.as_slice(), [Expr::GroupingSet(_)]) =>
         {
-            Ok(Transformed::yes(grouped(aggregate)?))
+            Ok(Transformed::yes(grouped_by_sets(aggregate)?))
         }
+        LogicalPlan::Aggregate(aggregate) => Ok(Transformed::yes(grouped(aggregate)?)),
         LogicalPlan::Distinct(Distinct::All(input)) if has_semi(input.schema()) => {
             let columns: Vec<Expr> = input
                 .schema()
