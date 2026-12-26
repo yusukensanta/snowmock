@@ -44,6 +44,7 @@ mod events;
 mod exact_statistics;
 mod format_funcs;
 mod formats;
+mod generator;
 mod grand_totals;
 mod guard;
 mod guarded_filter;
@@ -80,6 +81,7 @@ mod regexp;
 mod regexp_syntax;
 mod round_types;
 mod scalar_subqueries;
+mod seeded;
 mod sequence;
 mod session_formats;
 mod set_numbers;
@@ -877,6 +879,8 @@ fn context(
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
     ctx.register_expr_planner(Arc::new(branches::Planner::new()))
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
+    ctx.register_relation_planner(Arc::new(generator::Planner))
+        .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
     ctx.register_expr_planner(Arc::new(date_add::Planner::new(time)))
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
     ctx.register_expr_planner(Arc::new(encodings::Planner))
@@ -892,6 +896,7 @@ fn context(
         .chain(iff::functions())
         .chain(lazy::functions())
         .chain(number_funcs::functions())
+        .chain(seeded::functions())
         .chain(sized::functions())
         .chain(widen::functions())
         .chain([
@@ -1071,6 +1076,7 @@ fn fill(ctx: &SessionContext, column: &ColumnSpec) -> Result<Option<ScalarValue>
     );
     let expr = ctx
         .parse_sql_expr(&sql, &schema)
+        .and_then(|e| Ok(seeded::prepared(e, &schema)?.data))
         .and_then(|e| simplifier.coerce(e, &schema))
         .and_then(|e| simplifier.simplify(e))
         .and_then(|e| ctx.create_physical_expr(e, &schema))
@@ -1154,7 +1160,9 @@ async fn plan(
         .and_then(|p| as_text::exact_cells(p, columns, &types, &time.formats))
         .and_then(|p| as_text::Rule::new(time).write_texts(p))
         .map_err(|e| engine_error(&e))?;
-    if sql.contains("random(") && random::is_seeded(&plan).map_err(|e| engine_error(&e))? {
+    if seeded::counts_in(sql)
+        || (sql.contains("random(") && random::is_seeded(&plan).map_err(|e| engine_error(&e))?)
+    {
         let options = state.config_mut().options_mut();
         options.execution.target_partitions = 1;
     }

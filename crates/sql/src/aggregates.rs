@@ -1,5 +1,5 @@
-//! Snowflake's aggregates that the engine doesn't have: what Snowflake refuses
-//! about them while it compiles a statement, and how they are written for the
+//! Snowflake's aggregates, and a few other functions, that the engine doesn't have:
+//! what Snowflake refuses about them while it compiles a statement, and how they are written for the
 //! engine (`snowmock_exec`'s `collecting.rs`). Recorded 2026-12-26.
 
 use std::ops::ControlFlow;
@@ -8,76 +8,81 @@ use snowmock_core::{SfError, SfResult};
 use sqlparser::ast::{
     BinaryOperator, DuplicateTreatment, Expr, Function, FunctionArg, FunctionArgExpr,
     FunctionArgumentClause, FunctionArguments, Ident, ObjectName, ObjectNamePart, OrderByExpr,
-    OrderBySort, Statement, Value, WindowFrameBound, WindowSpec, WindowType, visit_expressions,
-    visit_expressions_mut,
+    OrderBySort, Select, SelectItem, Statement, TableFactor, Value, Visit, Visitor,
+    WindowFrameBound, WindowSpec, WindowType, visit_expressions, visit_expressions_mut,
 };
 use sqlparser::tokenizer::Location;
 
 use crate::query::call;
 
-/// What a call of an aggregate can be.
+/// The windows that a function can have.
+#[derive(Clone, Copy)]
+enum Over {
+    /// None, or whole partitions.
+    Whole,
+    /// None, or any.
+    Any,
+    /// It needs one, of any kind.
+    Needed,
+    /// It needs one with an order and no frame. Snowflake's message about a missing
+    /// order names this function.
+    Ordered(&'static str),
+    /// None: it is a function of a row.
+    Never,
+}
+
+/// What a call of a function can be.
 struct Rules {
     name: &'static str,
     least: usize,
     most: usize,
     distinct: bool,
-    /// Whether a window can grow or slide.
-    frames: bool,
-    /// The function that Snowflake's message about a missing `ORDER BY` names, for
-    /// one that needs an `OVER` with it.
-    ordered: Option<&'static str>,
-    /// Whether it needs an `OVER`.
-    window: bool,
+    over: Over,
 }
 
-const fn rules(name: &'static str, least: usize, most: usize) -> Rules {
+const fn rules(name: &'static str, least: usize, most: usize, over: Over) -> Rules {
     Rules {
         name,
         least,
         most,
         distinct: true,
-        frames: false,
-        ordered: None,
-        window: false,
+        over,
     }
 }
 
-const fn without_distinct(name: &'static str) -> Rules {
+const fn without_distinct(name: &'static str, over: Over) -> Rules {
     Rules {
         distinct: false,
-        ..rules(name, 1, 1)
+        ..rules(name, 1, 1, over)
     }
 }
 
-const fn event(name: &'static str, named: &'static str) -> Rules {
-    Rules {
-        ordered: Some(named),
-        window: true,
-        ..rules(name, 1, 1)
-    }
-}
-
-const ALL: [Rules; 13] = [
-    event("CONDITIONAL_TRUE_EVENT", "CONDITIONAL_TRUE_EVENT"),
-    event("CONDITIONAL_CHANGE_EVENT", "LAG"),
-    Rules {
-        frames: true,
-        window: true,
-        ..rules("RATIO_TO_REPORT", 1, 1)
-    },
-    rules("LISTAGG", 1, 2),
-    rules("MAX_BY", 2, 3),
-    rules("MIN_BY", 2, 3),
-    rules("ARRAY_UNION_AGG", 1, 1),
-    rules("PERCENTILE_DISC", 1, usize::MAX),
-    without_distinct("MODE"),
-    without_distinct("BOOLAND_AGG"),
-    without_distinct("BOOLOR_AGG"),
-    without_distinct("BOOLXOR_AGG"),
-    Rules {
-        frames: true,
-        ..without_distinct("COUNT_IF")
-    },
+const ALL: [Rules; 20] = [
+    rules("LISTAGG", 1, 2, Over::Whole),
+    rules("MAX_BY", 2, 3, Over::Whole),
+    rules("MIN_BY", 2, 3, Over::Whole),
+    rules("ARRAY_UNION_AGG", 1, 1, Over::Whole),
+    rules("PERCENTILE_DISC", 1, usize::MAX, Over::Whole),
+    without_distinct("MODE", Over::Whole),
+    without_distinct("BOOLAND_AGG", Over::Whole),
+    without_distinct("BOOLOR_AGG", Over::Whole),
+    without_distinct("BOOLXOR_AGG", Over::Whole),
+    without_distinct("COUNT_IF", Over::Any),
+    rules("RATIO_TO_REPORT", 1, 1, Over::Needed),
+    rules(
+        "CONDITIONAL_TRUE_EVENT",
+        1,
+        1,
+        Over::Ordered("CONDITIONAL_TRUE_EVENT"),
+    ),
+    rules("CONDITIONAL_CHANGE_EVENT", 1, 1, Over::Ordered("LAG")),
+    rules("SEQ1", 0, 1, Over::Never),
+    rules("SEQ2", 0, 1, Over::Never),
+    rules("SEQ4", 0, 1, Over::Never),
+    rules("SEQ8", 0, 1, Over::Never),
+    rules("UNIFORM", 3, 3, Over::Never),
+    rules("RANDSTR", 2, 2, Over::Never),
+    rules("NORMAL", 2, 3, Over::Never),
 ];
 
 /// The name of the function that `f` calls, if it isn't quoted or qualified.
@@ -95,19 +100,54 @@ fn name_of(f: &Function) -> Option<&Ident> {
 /// - `001014` for a `DISTINCT` that the function doesn't take;
 /// - `002303` for a window that isn't the whole partition;
 /// - `002074` for a `PERCENTILE_DISC` without one `ORDER BY` element;
-/// - `002024` for a `LISTAGG(DISTINCT …)` ordered by something else.
+/// - `002024` for a `LISTAGG(DISTINCT …)` ordered by something else;
+/// - `001080` for a `*` over nothing but a `GENERATOR`.
 pub(crate) fn check(statement: &Statement) -> SfResult<()> {
-    let found = visit_expressions(statement, |expr| match expr {
-        Expr::Function(f) => match check_call(f) {
-            Ok(()) => ControlFlow::Continue(()),
-            Err(e) => ControlFlow::Break(e),
-        },
-        _ => ControlFlow::Continue(()),
-    });
-    match found {
+    match statement.visit(&mut Check) {
         ControlFlow::Break(e) => Err(e),
         ControlFlow::Continue(()) => Ok(()),
     }
+}
+
+struct Check;
+
+impl Visitor for Check {
+    type Break = SfError;
+
+    fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<SfError> {
+        match expr {
+            Expr::Function(f) => match check_call(f) {
+                Ok(()) => ControlFlow::Continue(()),
+                Err(e) => ControlFlow::Break(e),
+            },
+            _ => ControlFlow::Continue(()),
+        }
+    }
+
+    fn pre_visit_select(&mut self, select: &Select) -> ControlFlow<SfError> {
+        let only_generators = !select.from.is_empty()
+            && select.from.iter().all(|from| {
+                is_generator(&from.relation) && from.joins.iter().all(|j| is_generator(&j.relation))
+            });
+        let all_columns = |item: &SelectItem| {
+            matches!(
+                item,
+                SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..)
+            )
+        };
+        if only_generators && select.projection.iter().all(all_columns) {
+            let start = select.select_token.0.span.start;
+            let what = "SELECT with no columns";
+            return ControlFlow::Break(at("001080", "42601", start, what));
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+/// Whether `factor` is a `TABLE(GENERATOR(…))`, which has no column.
+fn is_generator(factor: &TableFactor) -> bool {
+    matches!(factor, TableFactor::TableFunction { expr: Expr::Function(f), .. }
+        if name_of(f).is_some_and(|name| name.value.eq_ignore_ascii_case("generator")))
 }
 
 fn at(code: &str, sqlstate: &str, location: Location, what: &str) -> SfError {
@@ -185,35 +225,52 @@ fn check_call(f: &Function) -> SfResult<()> {
             ),
         ));
     }
-    if rules.window && f.over.is_none() {
-        return Err(SfError::new(
-            "002064",
-            "42601",
-            format!(
-                "SQL compilation error:\nMissing window specification for function [{shown}({})].",
-                args.to_uppercase()
-            ),
-        ));
-    }
-    if let (Some(named), Some(WindowType::WindowSpec(window))) = (rules.ordered, &f.over) {
+    check_window(rules, f.over.as_ref(), distinct, &args, start)
+}
+
+/// Fails for a window that the function of `rules` can't have, or for none if it
+/// needs one.
+fn check_window(
+    rules: &Rules,
+    over: Option<&WindowType>,
+    distinct: bool,
+    args: &str,
+    start: Location,
+) -> SfResult<()> {
+    let shown = rules.name;
+    let compile = |code: &str, what: String| {
+        let message = format!("SQL compilation error:\n{what}");
+        Err(SfError::new(code, "42601", message))
+    };
+    let window = match (rules.over, over) {
+        (Over::Never, Some(_)) => {
+            let what = format!("Invalid function type [{shown}] for window function.");
+            return compile("002060", what);
+        }
+        (Over::Needed | Over::Ordered(_), None) => {
+            let args = args.to_uppercase();
+            let what = format!("Missing window specification for function [{shown}({args})].");
+            return compile("002064", what);
+        }
+        (Over::Whole | Over::Ordered(_), Some(WindowType::WindowSpec(window))) => window,
+        _ => return Ok(()),
+    };
+    let needs_order = if let Over::Ordered(named) = rules.over {
         if window.order_by.is_empty() {
-            return Err(SfError::new(
-                "002061",
-                "42601",
-                format!(
-                    "SQL compilation error:\nWindow function type [{named}] requires ORDER BY in window specification."
-                ),
-            ));
+            let what = format!(
+                "Window function type [{named}] requires ORDER BY in window specification."
+            );
+            return compile("002061", what);
         }
         if distinct {
             let what = "distinct cannot be used with a window frame or an order.";
             return Err(at("002336", "42601", start, what));
         }
-    }
-    if !rules.frames
-        && let Some(WindowType::WindowSpec(window)) = &f.over
-        && let Some(kind) = part_of(window, rules.ordered.is_some())
-    {
+        true
+    } else {
+        false
+    };
+    if let Some(kind) = part_of(window, needs_order) {
         let what = format!("{kind} window frame unsupported for function {shown}");
         return Err(at("002303", "0A000", start, &what));
     }

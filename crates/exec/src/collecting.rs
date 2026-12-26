@@ -40,7 +40,7 @@ use snowmock_core::SfError;
 use crate::ltz::{input_schema, map_named};
 use crate::timestamp_tz::is_timestamp_tz;
 use crate::variant::{self, Kind};
-use crate::{events, mixed_bytes, sized};
+use crate::{events, mixed_bytes, seeded, sized};
 
 const LISTAGG: &str = "snowmock_listagg";
 const PERCENTILE_DISC: &str = "snowmock_percentile_disc";
@@ -135,10 +135,11 @@ fn compile(code: &str, sqlstate: &str, what: &str) -> DataFusionError {
 pub(crate) fn prepare(plan: LogicalPlan) -> Result<LogicalPlan> {
     plan.transform_up_with_subqueries(|node| {
         let node = map_named(node, |expr| expr.transform_up(outer_row_alone))?.data;
+        let schema = input_schema(&node)?;
+        let node = map_named(node, |expr| seeded::prepared(expr, &schema))?.data;
         if !matches!(node, LogicalPlan::Aggregate(_) | LogicalPlan::Window(_)) {
             return Ok(Transformed::no(node));
         }
-        let schema = input_schema(&node)?;
         map_named(node, |expr| {
             expr.transform_up(|mut expr| {
                 let (name, args) = match &mut expr {
