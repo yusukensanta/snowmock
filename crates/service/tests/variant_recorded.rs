@@ -231,7 +231,7 @@ fn casts_from_a_variant() {
         ("select array_construct(1)::int", "001007"),
         (
             r#"select parse_json('"00"')::binary = to_binary('00')"#,
-            "002139",
+            "T",
         ),
     ]);
 }

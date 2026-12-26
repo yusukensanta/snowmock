@@ -2745,7 +2745,7 @@ mod tests {
                  (select * from {y} where {condition} union all select * from {y} where {condition})"
             );
             let ctx = crate::tests::empty_context();
-            let (state, plan) = crate::plan(&ctx, &rewritten(&sql), "UTC", &[])
+            let (state, plan) = crate::plan(&ctx, &rewritten(&sql), &crate::tests::utc(), &[])
                 .await
                 .unwrap()
                 .into_parts();
@@ -2786,7 +2786,7 @@ mod tests {
 
     async fn physical_plan(sql: &str, ours: bool) -> Arc<dyn ExecutionPlan> {
         let ctx = crate::tests::empty_context();
-        let (state, plan) = crate::plan(&ctx, &rewritten(sql), "UTC", &[])
+        let (state, plan) = crate::plan(&ctx, &rewritten(sql), &crate::tests::utc(), &[])
             .await
             .unwrap()
             .into_parts();

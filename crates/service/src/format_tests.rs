@@ -8,7 +8,7 @@ use snowmock_core::{SfError, Timestamp, Value, VirtualClock};
 
 use crate::{Credentials, RequestedContext, Service};
 
-fn session() -> (Service, String) {
+pub(crate) fn session() -> (Service, String) {
     let clock = VirtualClock::starting_at(Timestamp::from_micros(0));
     let service = Service::new(Arc::new(clock));
     let user = Credentials {
@@ -560,7 +560,7 @@ fn values_lists_mix_calls_with_other_values() {
     );
 }
 
-fn check_rows(session: &(Service, String), sql: &str, want: &[&str]) {
+pub(crate) fn check_rows(session: &(Service, String), sql: &str, want: &[&str]) {
     assert_eq!(rows(session, sql).unwrap(), want, "{sql}");
 }
 

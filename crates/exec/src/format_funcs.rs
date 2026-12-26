@@ -33,14 +33,17 @@ use datafusion::logical_expr::{
     ColumnarValue, Expr, ExprSchemable, LogicalPlan, ReturnFieldArgs, ScalarFunctionArgs,
     ScalarUDF, ScalarUDFImpl, Signature, TypeSignature, Volatility, lit,
 };
-use snowmock_core::{SfError, SfType};
+use snowmock_core::{SfError, SfResult, SfType};
 
+use crate::cast::not_recognized;
 use crate::date_trunc::local;
 use crate::formats::{Format, Written};
 use crate::now;
+use crate::session_formats::{OWN_TEXT, SessionFormats};
+use crate::variant::typed::Typed;
 use crate::week::{arity_error, sf};
 use crate::widths::{self, Width};
-use crate::{detect, ltz, outer_refs, sized, timestamp_scale, timestamp_tz};
+use crate::{StatementTime, detect, ltz, outer_refs, sized, timestamp_scale, timestamp_tz};
 
 const DAY: i128 = 86_400_000_000_000;
 const MINUTE: i128 = 60_000_000_000;
@@ -50,7 +53,7 @@ const WRITERS: [&str; 2] = ["to_char", "to_varchar"];
 
 /// What a function converts to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum Target {
+pub(crate) enum Target {
     Date,
     Time,
     Ntz,
@@ -296,7 +299,7 @@ pub(crate) fn with_fractions(plan: LogicalPlan) -> Result<LogicalPlan> {
         |e, schema| match (open(&e), e) {
             (Some(time_zone), Expr::ScalarFunction(mut call)) => {
                 let (_, field) = call.args[0].to_field(schema)?;
-                call.func = Arc::new(Write::function(time_zone, Some(scale_of(&field))));
+                call.func = Arc::new(Write::function(time_zone, Some(scale_of(&field)), false));
                 Ok(Transformed::yes(Expr::ScalarFunction(call)))
             }
             (_, e) => Ok(Transformed::no(e)),
@@ -467,12 +470,14 @@ fn rewrite(
 #[derive(Debug)]
 pub(crate) struct Planner {
     time_zone: String,
+    formats: SessionFormats,
 }
 
 impl Planner {
-    pub(crate) fn new(time_zone: &str) -> Self {
+    pub(crate) fn new(time: &StatementTime) -> Self {
         Self {
-            time_zone: time_zone.to_string(),
+            time_zone: time.time_zone.clone(),
+            formats: time.formats.clone(),
         }
     }
 
@@ -509,7 +514,7 @@ impl Planner {
         if let Some(format) = crate::arith::string_literal(&format) {
             writable(format)?;
         }
-        let write = Write::function(self.time_zone.clone(), None);
+        let write = Write::function(self.time_zone.clone(), None, false);
         Ok(write.call(vec![value, format]))
     }
 
@@ -565,12 +570,9 @@ impl Planner {
         } else {
             value
         };
-        let read = ScalarUDF::from(Read {
-            target,
-            try_,
-            time_zone: self.time_zone.clone(),
-            signature: Signature::any(2, Volatility::Immutable),
-        });
+        let session = self.formats.input(target).map(str::to_string);
+        let source = Source::Statement(session);
+        let read = Read::function(target, try_, self.time_zone.clone(), source);
         Ok(target.scaled(read.call(vec![value, format]), 9))
     }
 }
@@ -612,10 +614,13 @@ fn format_argument(function: &str, format: Expr, schema: &DFSchema) -> Result<Ex
 /// turns `%Y` into `%-y`, and `%Y-%m` into `%-y-03` (recorded).
 fn writable(format: &str) -> Result<()> {
     if format.contains('%') {
-        let what = format!("'%' in the date format '{format}'");
-        return Err(sf(SfError::not_supported(what)));
+        return Err(sf(percent(format)));
     }
     Ok(())
+}
+
+fn percent(format: &str) -> SfError {
+    SfError::not_supported(format!("'%' in the date format '{format}'"))
 }
 
 /// The cast that a call with one argument is.
@@ -759,22 +764,119 @@ impl Formats {
     }
 }
 
+/// `value`, a date, time or timestamp, as text in `format`, which the session
+/// has for its type.
+pub(crate) fn write_call(
+    value: Expr,
+    schema: &DFSchema,
+    time_zone: &str,
+    format: &str,
+) -> Result<Expr> {
+    let (_, field) = value.to_field(schema)?;
+    let write = Write::function(time_zone.to_string(), Some(scale_of(&field)), true);
+    Ok(write.call(vec![value, lit(format)]))
+}
+
+/// The same for the values of a column.
+pub(crate) fn write_column(
+    array: &ArrayRef,
+    field: &Field,
+    tz: Tz,
+    format: &str,
+) -> Result<ArrayRef> {
+    writable(format)?;
+    let format = Format::new(format);
+    let texts = written(array, tz, scale_of(field))?;
+    let texts = texts.iter().map(|v| v.as_ref().map(|v| format.write(v)));
+    Ok(Arc::new(texts.collect::<StringArray>()))
+}
+
+/// `text` as a `target`, read in `format`, which the session has for it.
+pub(crate) fn read_call(
+    text: Expr,
+    target: Target,
+    try_: bool,
+    time_zone: &str,
+    format: &str,
+) -> Expr {
+    let read = Read::function(target, try_, time_zone.to_string(), Source::Session);
+    read.call(vec![text, lit(format)])
+}
+
+/// What `text` names in the session's `format`, as text that snowmock writes
+/// for itself ([`OWN_TEXT`]).
+pub(crate) fn own_text(target: Target, text: &str, format: &str) -> Option<String> {
+    let (wall, offset) = target.implied(text, format, &mut Formats(None))?;
+    let form = match target {
+        Target::Date => "YYYY-MM-DD",
+        Target::Time => "HH24:MI:SS.FF9",
+        _ => "YYYY-MM-DD HH24:MI:SS.FF9",
+    };
+    let mut out = format!(
+        "{OWN_TEXT}{}",
+        Format::new(form).write(&on_clock(wall, 0, 9))
+    );
+    if let (Target::Ntz | Target::Ltz | Target::Tz, Some(minutes)) = (target, offset) {
+        let sign = if minutes < 0 { '-' } else { '+' };
+        let minutes = minutes.unsigned_abs();
+        let (hours, minutes) = (minutes / 60, minutes % 60);
+        out = format!("{out} {sign}{hours:02}:{minutes:02}");
+    }
+    Some(out)
+}
+
+/// The same for the values of a column.
+pub(crate) fn read_column(
+    array: &ArrayRef,
+    target: Target,
+    tz: Tz,
+    format: &str,
+) -> Result<ArrayRef> {
+    let texts = cast(array, &DataType::Utf8)?;
+    let mut formats = Formats(None);
+    let moments = texts
+        .as_string::<i32>()
+        .iter()
+        .map(|text| {
+            text.map(|text| {
+                target
+                    .implied(text, format, &mut formats)
+                    .ok_or_else(|| sf(target.unrecognized(text)))
+            })
+            .transpose()
+        })
+        .collect::<Result<Vec<_>>>()?;
+    target.array(&moments, tz, false)
+}
+
 /// `TO_CHAR(<date, time or timestamp>, <format>)`.
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct Write {
     time_zone: String,
     /// The value's scale, once [`with_fractions`] knows it.
     scale: Option<u8>,
+    /// Whether it stands for a cast, in the session's format.
+    cast: bool,
     signature: Signature,
 }
 
 impl Write {
-    fn function(time_zone: String, scale: Option<u8>) -> ScalarUDF {
+    fn function(time_zone: String, scale: Option<u8>, cast: bool) -> ScalarUDF {
         ScalarUDF::from(Self {
             time_zone,
             scale,
+            cast,
             signature: Signature::any(2, Volatility::Immutable),
         })
+    }
+}
+
+/// `field`, with the metadata of the value if the function stands for a `cast`:
+/// the engine's cast keeps it, and the nodes above were planned with that.
+fn as_cast(field: Field, cast: bool, args: &ReturnFieldArgs) -> FieldRef {
+    match args.arg_fields.first() {
+        Some(input) if cast => Arc::new(field.with_metadata(input.metadata().clone())),
+        _ => Arc::new(field),
     }
 }
 
@@ -804,6 +906,26 @@ fn on_clock(nanos: i128, offset: i32, scale: u8) -> Written {
         offset,
         scale,
     }
+}
+
+/// A value in a `VARIANT` in `format`. `FF` has nine digits, as the value
+/// doesn't have the scale of the type that it came from.
+pub(crate) fn write_typed(value: &Typed, format: &str) -> SfResult<String> {
+    if format.contains('%') {
+        return Err(percent(format));
+    }
+    let minutes = |n: i16| i128::from(n) * MINUTE;
+    let (wall, offset) = match value {
+        Typed::Date(days) => (i128::from(*days) * DAY, 0),
+        Typed::Time(nanos) | Typed::Ntz(nanos) => (i128::from(*nanos), 0),
+        Typed::Ltz(instant, seconds) => (
+            i128::from(*instant) + i128::from(*seconds) * 1_000_000_000,
+            seconds / 60,
+        ),
+        Typed::Tz(instant, offset) => (i128::from(*instant) + minutes(*offset), i32::from(*offset)),
+        Typed::Binary(_) => return Ok(value.text()),
+    };
+    Ok(Format::new(format).write(&on_clock(wall, offset, 9)))
 }
 
 /// The values of `array` to write, with wall clocks in `tz`.
@@ -869,7 +991,8 @@ impl ScalarUDFImpl for Write {
 
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
         let nullable = args.arg_fields.iter().any(|f| f.is_nullable());
-        Ok(Arc::new(Field::new(self.name(), DataType::Utf8, nullable)))
+        let field = Field::new(self.name(), DataType::Utf8, nullable);
+        Ok(as_cast(field, self.cast, &args))
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
@@ -897,12 +1020,22 @@ impl ScalarUDFImpl for Write {
     }
 }
 
+/// Where the format of a [`Read`] comes from.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum Source {
+    /// The statement. `AUTO` there also reads the session's format, if any.
+    Statement(Option<String>),
+    /// The session: the statement has a cast.
+    Session,
+}
+
 /// `TO_DATE(<text>, <format>)` and the like.
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct Read {
     target: Target,
     try_: bool,
     time_zone: String,
+    source: Source,
     signature: Signature,
 }
 
@@ -911,22 +1044,65 @@ struct Read {
 type Moment = (i128, Option<i32>);
 
 impl Read {
-    fn moment(&self, text: &str, format: &str, formats: &mut Formats) -> Option<Moment> {
-        // Detection, as without a format.
-        if format.eq_ignore_ascii_case("auto") {
-            return match self.target {
-                Target::Date => detect::date(text).map(|days| (i128::from(days) * DAY, None)),
-                Target::Time => detect::time(text).map(|nanos| (nanos.into(), None)),
-                _ => detect::timestamp(text),
-            };
-        }
-        let moment = formats.get(format).parse(text)?;
-        let wall = i128::from(moment.days) * DAY + i128::from(moment.nanos);
-        Some((wall, moment.offset))
+    fn function(target: Target, try_: bool, time_zone: String, source: Source) -> ScalarUDF {
+        ScalarUDF::from(Self {
+            target,
+            try_,
+            time_zone,
+            source,
+            signature: Signature::any(2, Volatility::Immutable),
+        })
     }
 
-    fn array(&self, moments: &[Option<Moment>]) -> Result<ArrayRef> {
-        let tz = ltz::zone(&self.time_zone)?;
+    fn moment(&self, text: &str, format: &str, formats: &mut Formats) -> Option<Moment> {
+        match &self.source {
+            Source::Session => self.target.implied(text, format, formats),
+            Source::Statement(session) if format.eq_ignore_ascii_case("auto") => {
+                let session = || formatted(text, session.as_deref()?, formats);
+                self.target.detected(text).or_else(session)
+            }
+            Source::Statement(_) => formatted(text, format, formats),
+        }
+    }
+}
+
+/// What `text` names in `format`.
+fn formatted(text: &str, format: &str, formats: &mut Formats) -> Option<Moment> {
+    let moment = formats.get(format).parse(text)?;
+    let wall = i128::from(moment.days) * DAY + i128::from(moment.nanos);
+    Some((wall, moment.offset))
+}
+
+impl Target {
+    /// What `text` names in the forms that are read without a format.
+    fn detected(self, text: &str) -> Option<Moment> {
+        match self {
+            Self::Date => detect::date(text).map(|days| (i128::from(days) * DAY, None)),
+            Self::Time => detect::time(text).map(|nanos| (nanos.into(), None)),
+            _ => detect::timestamp(text),
+        }
+    }
+
+    /// What `text` names in the session's `format`.
+    fn implied(self, text: &str, format: &str, formats: &mut Formats) -> Option<Moment> {
+        if text.starts_with(OWN_TEXT) {
+            return self.detected(text);
+        }
+        formatted(text.trim(), format, formats)
+    }
+
+    /// The error for a text that a cast doesn't read.
+    fn unrecognized(self, text: &str) -> SfError {
+        let (code, what) = match self {
+            Self::Date => ("100040", "Date"),
+            Self::Time => ("100108", "Time"),
+            _ => ("100035", "Timestamp"),
+        };
+        not_recognized(code, what, text)
+    }
+
+    /// `moments` as values of this kind, with wall clocks in `tz`.
+    fn array(self, moments: &[Option<Moment>], tz: Tz, try_: bool) -> Result<ArrayRef> {
         let far = || sf(SfError::not_supported("a timestamp this far from 1970"));
         let mut offsets = Vec::with_capacity(moments.len());
         let mut nanos = Vec::with_capacity(moments.len());
@@ -938,7 +1114,7 @@ impl Read {
             };
             // Without an offset, a `TIMESTAMP_TZ` is in UTC here (#221).
             let minutes = offset.unwrap_or(0);
-            let value = match (self.target, offset) {
+            let value = match (self, offset) {
                 (Target::Date, _) => i64::try_from(wall.div_euclid(DAY)).ok(),
                 (Target::Time, _) => i64::try_from(wall.rem_euclid(DAY)).ok(),
                 (Target::Ltz, None) => ltz::from_wall(*wall, tz, true),
@@ -946,12 +1122,12 @@ impl Read {
                 _ => i64::try_from(wall - i128::from(minutes) * MINUTE).ok(),
             };
             match value {
-                None if !self.try_ => return Err(far()),
+                None if !try_ => return Err(far()),
                 value => nanos.push(value),
             }
             offsets.push(i16::try_from(minutes).ok());
         }
-        Ok(match self.target {
+        Ok(match self {
             Target::Date => Arc::new(
                 nanos
                     .into_iter()
@@ -986,7 +1162,7 @@ impl ScalarUDFImpl for Read {
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
         let nullable = self.try_ || args.arg_fields.iter().any(|f| f.is_nullable());
         let field = Field::new(self.name(), self.target.data_type(), nullable);
-        Ok(Arc::new(field))
+        Ok(as_cast(field, self.source == Source::Session, &args))
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
@@ -1006,12 +1182,16 @@ impl ScalarUDFImpl for Read {
                     return Ok(None);
                 };
                 match self.moment(text, format, &mut formats) {
-                    None if !self.try_ => Err(sf(self.target.unreadable(text, format))),
+                    None if !self.try_ => Err(sf(match self.source {
+                        Source::Session => self.target.unrecognized(text),
+                        Source::Statement(_) => self.target.unreadable(text, format),
+                    })),
                     moment => Ok(moment),
                 }
             })
             .collect::<Result<Vec<_>>>()?;
-        result(&self.array(&moments)?, constant)
+        let tz = ltz::zone(&self.time_zone)?;
+        result(&self.target.array(&moments, tz, self.try_)?, constant)
     }
 }
 

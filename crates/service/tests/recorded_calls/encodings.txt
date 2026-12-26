@@ -1,0 +1,329 @@
+MD5(u) => ["187ef4436122d1cc2f40dc2b92f0eba0","-","d41d8cd98f00b204e9800998ecf8427e"] VARCHAR(32)[LOB]
+MD5_HEX(u) => ["187ef4436122d1cc2f40dc2b92f0eba0","-","d41d8cd98f00b204e9800998ecf8427e"] VARCHAR(32)[LOB]
+MD5('é') => ["66ddcd97cfdeabb2f6fb8a999b4bc76f","66ddcd97cfdeabb2f6fb8a999b4bc76f","66ddcd97cfdeabb2f6fb8a999b4bc76f"] VARCHAR(32)[LOB]
+MD5(b) => ["4f989b1ac8e4fab115696571104cfb67","-","d41d8cd98f00b204e9800998ecf8427e"] VARCHAR(32)[LOB]
+MD5(n) => ["f718499c1c8cef6730f9fd03c8125cab","-","13fe9d84310e77f13a6d184dbf1232f3"] VARCHAR(32)[LOB]
+MD5(f) => ["6008647277c4454cecd97d33c069f0ca","-","cfcd208495d565ef66e7dff9f98764da"] VARCHAR(32)[LOB]
+MD5(d) => ["5f064c9a3e3585dd1e12985f8b4b0330","-","0c0fb6b2ee7dbb235035f7f6fdcfe8fb"] VARCHAR(32)[LOB]
+MD5(t) => ["1a9667c00fed2da306600602c8adac92","-","bec4086d1f58051a8ea5ab92bcf2254e"] VARCHAR(32)[LOB]
+MD5(o) => ["b326b5062b2f0e69046810717534cb09","-","68934a3e9455fa72420237eb05902327"] VARCHAR(32)[LOB]
+MD5(NULL) => ["-","-","-"] VARCHAR(32)[LOB]
+MD5(v) => ["bb6cb5c68df4652941caf652a366f2d8","-","187ef4436122d1cc2f40dc2b92f0eba0"] VARCHAR(32)[LOB]
+MD5_BINARY(u) => ["187EF4436122D1CC2F40DC2B92F0EBA0","-","D41D8CD98F00B204E9800998ECF8427E"] BINARY(16)[LOB]
+MD5_BINARY(b) => ["4F989B1AC8E4FAB115696571104CFB67","-","D41D8CD98F00B204E9800998ECF8427E"] BINARY(16)[LOB]
+MD5_NUMBER_LOWER64(u) => ["3404963397999061920","-","16825458760271544958"] NUMBER(38,0)[SB16]
+MD5_NUMBER_UPPER64(u) => ["1765116674205471180","-","15284527576400310788"] NUMBER(38,0)[SB16]
+SHA1(u) => ["da23614e02469a0d7c7bd1bdab5c9c474b1904dc","-","da39a3ee5e6b4b0d3255bfef95601890afd80709"] VARCHAR(40)[LOB]
+SHA1_HEX(b) => ["ce14e11cd864de1ad5a5b9c9627eb036d292e8e5","-","da39a3ee5e6b4b0d3255bfef95601890afd80709"] VARCHAR(40)[LOB]
+SHA1_BINARY(u) => ["DA23614E02469A0D7C7BD1BDAB5C9C474B1904DC","-","DA39A3EE5E6B4B0D3255BFEF95601890AFD80709"] BINARY(20)[LOB]
+SHA2(u) => ["fb8e20fc2e4c3f248c60c39bd652f3c1347298bb977b8b4d5903b85055620603","-","e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"] VARCHAR(128)[LOB]
+SHA2(u, 224) => ["db3cda86d4429a1d39c148989566b38f7bda0156296bd364ba2f878b","-","d14a028c2a3a2bc9476102bb288234c415a2b01f828ea62ac5b3e42f"] VARCHAR(128)[LOB]
+SHA2(u, 256) => ["fb8e20fc2e4c3f248c60c39bd652f3c1347298bb977b8b4d5903b85055620603","-","e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"] VARCHAR(128)[LOB]
+SHA2(u, 384) => ["c7be03ba5bcaa384727076db0018e99248e1a6e8bd1b9ef58a9ec9dd4eeebb3f48b836201221175befa74ddc3d35afdd","-","38b060a751ac96384cd9327eb1b1e36a21fdb71114be07434c0cc7bf63f6e1da274edebfe76f65fbd51ad2f14898b95b"] VARCHAR(128)[LOB]
+SHA2(u, 512) => ["2d408a0717ec188158278a796c689044361dc6fdde28d6f04973b80896e1823975cdbf12eb63f9e0591328ee235d80e9b5bf1aa6a44f4617ff3caf6400eb172d","-","cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e"] VARCHAR(128)[LOB]
+SHA2_HEX(b, 256) => ["0526d0e18ea19dfaad9d79166bec1e18d6221ef6b1830385fe9bf67022ed5f96","-","e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"] VARCHAR(128)[LOB]
+SHA2(u, 0) => ERR 100050 22023 Invalid parameter value: 0. Reason: invalid SHA2 digest size
+SHA2(u, 100) => ERR 100050 22023 Invalid parameter value: 100. Reason: invalid SHA2 digest size
+SHA2(u, NULL) => ERR 100050 22023 Invalid parameter value: 0. Reason: invalid SHA2 digest size
+SHA2(u, n) => ERR 1015 22023 SQL compilation error:\nargument 2 to function SHA2 needs to be constant, found 'K.N'
+SHA2(u, '256') => ["fb8e20fc2e4c3f248c60c39bd652f3c1347298bb977b8b4d5903b85055620603","-","e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"] VARCHAR(128)[LOB]
+SHA2_BINARY(u) => ["FB8E20FC2E4C3F248C60C39BD652F3C1347298BB977B8B4D5903B85055620603","-","E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855"] BINARY(64)[LOB]
+SHA2_BINARY(b, 512) => ["FE8687483673F2181E1E23E2B0B8C96E89F91CB9FBE1C911B119DA524299DB359F14824BFD5B051622DF2070107DEA2734655667778F9B1312896A3A2DE5DE58","-","CF83E1357EEFB8BDF1542850D66D8007D620E4050B5715DC83F4A921D36CE9CE47D0D13C5D85F2B0FF8318D2877EEC2F63B931BD47417A81A538327AF927DA3E"] BINARY(64)[LOB]
+SHA2_BINARY(u, 224) => ["DB3CDA86D4429A1D39C148989566B38F7BDA0156296BD364BA2F878B","-","D14A028C2A3A2BC9476102BB288234C415A2B01F828EA62AC5B3E42F"] BINARY(64)[LOB]
+SHA2(NULL) => ["-","-","-"] VARCHAR(128)[LOB]
+MD5() => ERR 938 22023 SQL compilation error: error line 1 at position 135\nnot enough arguments for function [MD5()], expected 1, got 0
+MD5(u, u) => ERR 939 22023 SQL compilation error: error line 1 at position 135\ntoo many arguments for function [MD5(K.U, K.U)] expected 1, got 2
+SHA2(u, 256, 1) => ERR 939 22023 SQL compilation error: error line 1 at position 135\ntoo many arguments for function [SHA2(K.U, 256, 1)] expected 2, got 3
+MD5(u || NULL) => ["-","-","-"] VARCHAR(32)[LOB]
+HEX_ENCODE(u) => ["6162","-",""] VARCHAR(40)[LOB]
+HEX_ENCODE(b) => ["0102FF","-",""] VARCHAR(16)[LOB]
+HEX_ENCODE(b, 0) => ["0102ff","-",""] VARCHAR(16)[LOB]
+HEX_ENCODE(b, 1) => ["0102FF","-",""] VARCHAR(16)[LOB]
+HEX_ENCODE(b, 2) => ERR 100045 22003 Numeric value is out of range, error: 2
+HEX_ENCODE(b, NULL) => ["-","-","-"] VARCHAR(16)[LOB]
+HEX_ENCODE(n) => ["323536","-","323234"] VARCHAR[LOB]
+HEX_ENCODE('é') => ["C3A9","C3A9","C3A9"] VARCHAR(8)[LOB]
+HEX_DECODE_STRING('6162') => ["ab","ab","ab"] VARCHAR(2)[LOB]
+HEX_DECODE_STRING('6a6B') => ["jk","jk","jk"] VARCHAR(2)[LOB]
+HEX_DECODE_STRING('616') => ERR 100115 22000 The following string is not a legal hex-encoded value: '616'
+HEX_DECODE_STRING('zz') => ERR 100115 22000 The following string is not a legal hex-encoded value: 'zz'
+HEX_DECODE_STRING('FF') => ERR 100146 22000 Invalid UTF8 detected while decoding 'FF'
+HEX_DECODE_STRING(u) => ERR 100146 22000 Invalid UTF8 detected while decoding 'ab'
+HEX_DECODE_STRING('') => ["","",""] VARCHAR(0)[LOB]
+HEX_DECODE_BINARY('0aFF') => ["0AFF","0AFF","0AFF"] BINARY(2)[LOB]
+HEX_DECODE_BINARY('0aF') => ERR 100115 22000 The following string is not a legal hex-encoded value: '0aF'
+HEX_DECODE_BINARY(u) => ["AB","-",""] BINARY(2)[LOB]
+TRY_HEX_DECODE_STRING('zz') => ["-","-","-"] VARCHAR(1)[LOB]
+TRY_HEX_DECODE_STRING('FF') => ["-","-","-"] VARCHAR(1)[LOB]
+TRY_HEX_DECODE_STRING('6162') => ["ab","ab","ab"] VARCHAR(2)[LOB]
+TRY_HEX_DECODE_BINARY('zz') => ["-","-","-"] BINARY(1)[LOB]
+TRY_HEX_DECODE_BINARY('0a') => ["0A","0A","0A"] BINARY(1)[LOB]
+TRY_HEX_DECODE_BINARY(u) => ["AB","-",""] BINARY(2)[LOB]
+HEX_DECODE_BINARY(b) => ERR 1044 42P13 SQL compilation error: error line 1 at position 135\nInvalid argument types for function 'HEX_DECODE_BINARY': (BINARY(8))
+HEX_DECODE_STRING(NULL) => ["-","-","-"] VARCHAR(67108864)[LOB]
+HEX_DECODE_STRING(' 6162') => ERR 100115 22000 The following string is not a legal hex-encoded value: ' 6162'
+HEX_DECODE_STRING('61 62') => ERR 100115 22000 The following string is not a legal hex-encoded value: '61 62'
+HEX_ENCODE() => ERR 938 22023 SQL compilation error: error line 1 at position 135\nnot enough arguments for function [HEX_ENCODE()], expected 1, got 0
+HEX_DECODE_STRING(n) => ERR 100115 22000 The following string is not a legal hex-encoded value: '256'
+TRY_HEX_DECODE_STRING(b) => ERR 1044 42P13 SQL compilation error: error line 1 at position 135\nInvalid argument types for function 'TRY_HEX_DECODE_STRING': (BINARY(8))
+HEX_ENCODE(NULL) => ["-","-","-"] VARCHAR[LOB]
+BASE64_ENCODE(u) => ["YWI=","-",""] VARCHAR(28)[LOB]
+BASE64_ENCODE(b) => ["AQL/","-",""] VARCHAR(12)[LOB]
+BASE64_ENCODE(REPEAT('a',60)) => ["YWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFh","YWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFh","YWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFh"] VARCHAR[LOB]
+BASE64_ENCODE(REPEAT('a',10), 5) => ["YWFhY\nWFhYW\nFhYQ=\n=","YWFhY\nWFhYW\nFhYQ=\n=","YWFhY\nWFhYW\nFhYQ=\n="] VARCHAR[LOB]
+BASE64_ENCODE(REPEAT('a',10), 0) => ["YWFhYWFhYWFhYQ==","YWFhYWFhYWFhYQ==","YWFhYWFhYWFhYQ=="] VARCHAR[LOB]
+BASE64_ENCODE(x'FBFF', 0, '-_') => ["-_8=","-_8=","-_8="] VARCHAR(4)[LOB]
+BASE64_ENCODE(x'FB', 0, '-_.') => ["-w..","-w..","-w.."] VARCHAR(4)[LOB]
+BASE64_ENCODE(x'FB', 0, '-') => ["-w==","-w==","-w=="] VARCHAR(4)[LOB]
+BASE64_ENCODE(x'FB', 0, '') => ["+w==","+w==","+w=="] VARCHAR(4)[LOB]
+BASE64_ENCODE(x'FB', 0, 'abcd') => ERR 100078 22000 String 'abcd' is too long and would be truncated in 'Base64 custom characters'
+BASE64_ENCODE(u, -1) => ERR 937 22023 SQL compilation error: error line 1 at position 135\ninvalid argument for function [BASE64_ENCODE] unexpected argument [maximum line length] at position 2,
+BASE64_ENCODE(u, NULL) => ["-","-","-"] VARCHAR(55)[LOB]
+BASE64_ENCODE(u, 0, NULL) => ["-","-","-"] VARCHAR(28)[LOB]
+BASE64_ENCODE(n) => ["MjU2","-","MjI0"] VARCHAR[LOB]
+BASE64_ENCODE(u, 0, '-_.') => ["YWI.","-",""] VARCHAR(28)[LOB]
+BASE64_DECODE_STRING('YWI=') => ["ab","ab","ab"] VARCHAR(3)[LOB]
+BASE64_DECODE_STRING('YWI') => ERR 100114 22000 The following string is not a legal base64-encoded value: 'YWI'
+BASE64_DECODE_STRING('YW I=') => ERR 100114 22000 The following string is not a legal base64-encoded value: 'YW I='
+BASE64_DECODE_STRING('YW\nI=') => ["ab","ab","ab"] VARCHAR(3)[LOB]
+BASE64_DECODE_STRING('!!') => ERR 100114 22000 The following string is not a legal base64-encoded value: '!!'
+BASE64_DECODE_STRING('/w==') => ERR 100146 22000 Invalid UTF8 detected while decoding '/w=='
+BASE64_DECODE_STRING('') => ["","",""] VARCHAR(0)[LOB]
+BASE64_DECODE_BINARY('/w==') => ["FF","FF","FF"] BINARY(3)[LOB]
+BASE64_DECODE_BINARY('-w==', '-_') => ["FB","FB","FB"] BINARY(3)[LOB]
+BASE64_DECODE_BINARY('+w==', '-_') => ERR 100114 22000 The following string is not a legal base64-encoded value: '+w=='
+BASE64_DECODE_BINARY('-w..', '-_.') => ["FB","FB","FB"] BINARY(3)[LOB]
+BASE64_DECODE_BINARY('-w', '-_.') => ERR 100114 22000 The following string is not a legal base64-encoded value: '-w'
+BASE64_DECODE_BINARY(u) => ERR 100114 22000 The following string is not a legal base64-encoded value: 'ab'
+TRY_BASE64_DECODE_STRING('!!') => ["-","-","-"] VARCHAR(0)[LOB]
+TRY_BASE64_DECODE_STRING('/w==') => ["-","-","-"] VARCHAR(3)[LOB]
+TRY_BASE64_DECODE_BINARY('!!') => ["-","-","-"] BINARY(0)[LOB]
+TRY_BASE64_DECODE_BINARY('/w==') => ["FF","FF","FF"] BINARY(3)[LOB]
+TRY_BASE64_DECODE_STRING('YWI=', '-_') => ["ab","ab","ab"] VARCHAR(3)[LOB]
+BASE64_DECODE_STRING(u) => ERR 100114 22000 The following string is not a legal base64-encoded value: 'ab'
+BASE64_DECODE_STRING(NULL) => ["-","-","-"] VARCHAR(100663296)[LOB]
+BASE64_DECODE_STRING(b) => ERR 1044 42P13 SQL compilation error: error line 1 at position 135\nInvalid argument types for function 'BASE64_DECODE_STRING': (BINARY(8))
+TO_BINARY('0aFF') => ["0AFF","0AFF","0AFF"] BINARY[LOB]
+TO_BINARY('0aFF', 'HEX') => ["0AFF","0AFF","0AFF"] BINARY[LOB]
+TO_BINARY('aé', 'utf-8') => ["61C3A9","61C3A9","61C3A9"] BINARY[LOB]
+TO_BINARY('aé', 'UTF8') => ["61C3A9","61C3A9","61C3A9"] BINARY[LOB]
+TO_BINARY('YWI=', 'base64') => ["6162","6162","6162"] BINARY[LOB]
+TO_BINARY('zz') => ERR 100115 22000 The following string is not a legal hex-encoded value: 'zz'
+TO_BINARY('zz', 'hex') => ERR 100115 22000 The following string is not a legal hex-encoded value: 'zz'
+TO_BINARY('!', 'base64') => ERR 100114 22000 The following string is not a legal base64-encoded value: '!'
+TO_BINARY('ab', 'foo') => ERR 100153 22013 Invalid binary format string 'foo'
+TO_BINARY('ab', NULL) => ["-","-","-"] BINARY[LOB]
+TO_BINARY('ab', '') => ERR 100153 22013 Invalid binary format string ''
+TO_BINARY(u) => ["AB","-",""] BINARY[LOB]
+TO_BINARY(u, 'utf-8') => ["6162","-",""] BINARY[LOB]
+TO_BINARY(b) => ["0102FF","-",""] BINARY[LOB]
+TO_BINARY(b, 'hex') => ERR 939 22023 SQL compilation error: error line 1 at position 135\ntoo many arguments for function [TO_BINARY(K.B, 'hex')] expected 1, got 2
+TO_BINARY(n) => ERR 1007 22023 SQL compilation error:\ninvalid type [TO_BINARY(K.N)] for parameter 'TO_BINARY'
+TO_BINARY(NULL) => ["-","-","-"] BINARY[LOB]
+TO_BINARY(v:a) => ERR 100148 22000 Cannot cast value of type FIXED[SB1](38,0){nullable} to BINARY[LOB](67108864){nullable}, column V:a
+snowmock: ERR 100071 22000 Failed to cast variant value 1 to BINARY
+TO_BINARY(TO_VARIANT(b)) => ["0102FF","-",""] BINARY[LOB]
+TRY_TO_BINARY('zz') => ["-","-","-"] BINARY[LOB]
+TRY_TO_BINARY('0a') => ["0A","0A","0A"] BINARY[LOB]
+TRY_TO_BINARY('!', 'base64') => ["-","-","-"] BINARY[LOB]
+TRY_TO_BINARY('YWI=', 'base64') => ["6162","6162","6162"] BINARY[LOB]
+TRY_TO_BINARY('ab', 'foo') => ["-","-","-"] BINARY[LOB]
+TRY_TO_BINARY(u) => ["AB","-",""] BINARY[LOB]
+TRY_TO_BINARY(b) => ["0102FF","-",""] BINARY[LOB]
+TRY_TO_BINARY('ab', NULL) => ["-","-","-"] BINARY[LOB]
+TO_BINARY(' 0a ') => ["0A","0A","0A"] BINARY[LOB]
+TO_VARCHAR(b, 'hex') => ["0102FF","-",""] VARCHAR[LOB]
+snowmock: ERR 939 22023 SQL compilation error: error line\ntoo many arguments for function [TO_VARCHAR] expected 1, got 2
+TO_VARCHAR(b, 'base64') => ["AQL/","-",""] VARCHAR[LOB]
+snowmock: ERR 939 22023 SQL compilation error: error line\ntoo many arguments for function [TO_VARCHAR] expected 1, got 2
+TO_CHAR(x'6162', 'utf-8') => ["ab","ab","ab"] VARCHAR[LOB]
+snowmock: ERR 939 22023 SQL compilation error: error line\ntoo many arguments for function [TO_CHAR] expected 1, got 2
+TO_VARCHAR(x'FF', 'utf-8') => ERR 100146 22000 Invalid UTF8 detected in binary value 'FF'
+snowmock: ERR 939 22023 SQL compilation error: error line\ntoo many arguments for function [TO_VARCHAR] expected 1, got 2
+TO_VARCHAR(b, 'foo') => ERR 100153 22013 Invalid binary format string 'foo'
+snowmock: ERR 939 22023 SQL compilation error: error line\ntoo many arguments for function [TO_VARCHAR] expected 1, got 2
+TO_BINARY(u, u) => ERR 100153 22013 Invalid binary format string 'ab'
+SPACE(3) => ["   ","   ","   "] VARCHAR(134217728)[LOB]
+SPACE(0) => ["","",""] VARCHAR(134217728)[LOB]
+SPACE(-1) => ["","",""] VARCHAR(134217728)[LOB]
+SPACE(1.5) => ["  ","  ","  "] VARCHAR(134217728)[LOB]
+SPACE('2') => ["  ","  ","  "] VARCHAR(134217728)[LOB]
+SPACE(NULL) => ["-","-","-"] VARCHAR(134217728)[LOB]
+SPACE(LENGTH(u)) => ["  ","-",""] VARCHAR(134217728)[LOB]
+LENGTH(SPACE(134217728)) => ["134217728","134217728","134217728"] NUMBER(18,0)[SB8]
+snowmock: ["134217728","134217728","134217728"] NUMBER(38,0)
+SPACE(134217729) => ERR 100078 22000 String '(padded string)' is too long and would be truncated
+SPACE(TRUE) => ERR 1044 42P13 SQL compilation error: error line 1 at position 135\nInvalid argument types for function 'LPAD': (VARCHAR(1), BOOLEAN, VARCHAR(1))
+SPACE() => ERR 938 22023 SQL compilation error: error line 1 at position 135\nnot enough arguments for function [SPACE()], expected 1, got 0
+INSERT('abcdef', 3, 2, 'XYZ') => ["abXYZef","abXYZef","abXYZef"] VARCHAR(15)[LOB]
+INSERT('abcdef', 1, 0, 'X') => ["Xabcdef","Xabcdef","Xabcdef"] VARCHAR(13)[LOB]
+INSERT('abcdef', 0, 1, 'X') => ["Xabcdef","Xabcdef","Xabcdef"] VARCHAR(13)[LOB]
+INSERT('abcdef', -1, 1, 'X') => ["Xabcdef","Xabcdef","Xabcdef"] VARCHAR(13)[LOB]
+INSERT('abcdef', 7, 1, 'X') => ["abcdefX","abcdefX","abcdefX"] VARCHAR(13)[LOB]
+INSERT('abcdef', 8, 1, 'X') => ["abcdefX","abcdefX","abcdefX"] VARCHAR(13)[LOB]
+INSERT('abcdef', 2, 99, 'X') => ["aX","aX","aX"] VARCHAR(13)[LOB]
+INSERT('abcdef', 2, -1, 'X') => ["aXabcdef","aXabcdef","aXabcdef"] VARCHAR(13)[LOB]
+INSERT('abcdef', 1.5, 1.5, 'X') => ["aXcdef","aXcdef","aXcdef"] VARCHAR(13)[LOB]
+INSERT('abcdef', '2', '1', 'X') => ["aXcdef","aXcdef","aXcdef"] VARCHAR(13)[LOB]
+INSERT('éàü', 2, 1, 'ß') => ["éßü","éßü","éßü"] VARCHAR(7)[LOB]
+INSERT('', 1, 0, 'X') => ["X","X","X"] VARCHAR(3)[LOB]
+INSERT(u, 1, 1, u) => ["abb","-",""] VARCHAR(15)[LOB]
+INSERT('abc', NULL, 1, 'X') => ["-","-","-"] VARCHAR(7)[LOB]
+INSERT('abc', 1, 1, NULL) => ["-","-","-"] VARCHAR(134217728)[LOB]
+INSERT(b, 2, 1, x'AABB') => ["01AABBFF","-","AABB"] BINARY(18)[LOB]
+INSERT(b, 2, 1, 'X') => ERR 1044 42P13 SQL compilation error: error line 1 at position 135\nInvalid argument types for function '||': (BINARY(8), VARCHAR(1), BINARY(8))
+INSERT(n, 1, 1, '9') => ["956","-","924"] VARCHAR(134217728)[LOB]
+INSERT('abc', 1, 1) => ERR 938 22023 SQL compilation error: error line 1 at position 135\nnot enough arguments for function [INSERT('abc', 1, 1)], expected 4, got 3
+INSERT(u, 1, 1, 'ab') => ["abb","-","ab"] VARCHAR(12)[LOB]
+INSERT(u, 1, 3, 'ab') => ["ab","-","ab"] VARCHAR(12)[LOB]
+INSERT(u, 1, 1, 'abcdefghij') => ["abcdefghijb","-","abcdefghij"] VARCHAR(20)[LOB]
+INSERT('ab', 1, 1, u) => ["abb","-","b"] VARCHAR(9)[LOB]
+SOUNDEX('Robert') => ["R163","R163","R163"] VARCHAR(7)[LOB]
+SOUNDEX('Rupert') => ["R163","R163","R163"] VARCHAR(7)[LOB]
+SOUNDEX('Rubin') => ["R150","R150","R150"] VARCHAR(7)[LOB]
+SOUNDEX('Ashcraft') => ["A261","A261","A261"] VARCHAR(7)[LOB]
+SOUNDEX('Ashcroft') => ["A261","A261","A261"] VARCHAR(7)[LOB]
+SOUNDEX('Tymczak') => ["T522","T522","T522"] VARCHAR(7)[LOB]
+SOUNDEX('Pfister') => ["P236","P236","P236"] VARCHAR(7)[LOB]
+SOUNDEX('Honeyman') => ["H555","H555","H555"] VARCHAR(7)[LOB]
+SOUNDEX('a') => ["a000","a000","a000"] VARCHAR(7)[LOB]
+SOUNDEX('') => ["0000","0000","0000"] VARCHAR(7)[LOB]
+SOUNDEX('1abc') => ["1120","1120","1120"] VARCHAR(7)[LOB]
+SOUNDEX('a1b2') => ["a100","a100","a100"] VARCHAR(7)[LOB]
+SOUNDEX('Étienne') => ["É350","É350","É350"] VARCHAR(7)[LOB]
+SOUNDEX('é') => ["é000","é000","é000"] VARCHAR(7)[LOB]
+SOUNDEX(' Robert') => [" 616"," 616"," 616"] VARCHAR(7)[LOB]
+SOUNDEX('O''Hara') => ["O600","O600","O600"] VARCHAR(7)[LOB]
+SOUNDEX('Van Deusen') => ["V532","V532","V532"] VARCHAR(7)[LOB]
+SOUNDEX('lloyd') => ["l300","l300","l300"] VARCHAR(7)[LOB]
+SOUNDEX('Jackson') => ["J250","J250","J250"] VARCHAR(7)[LOB]
+SOUNDEX('bwb') => ["b000","b000","b000"] VARCHAR(7)[LOB]
+SOUNDEX('bhb') => ["b000","b000","b000"] VARCHAR(7)[LOB]
+SOUNDEX('bab') => ["b100","b100","b100"] VARCHAR(7)[LOB]
+SOUNDEX('123') => ["1000","1000","1000"] VARCHAR(7)[LOB]
+SOUNDEX('日本') => ["日000","日000","日000"] VARCHAR(7)[LOB]
+SOUNDEX('aéb') => ["a100","a100","a100"] VARCHAR(7)[LOB]
+SOUNDEX(u) => ["a100","-","0000"] VARCHAR(7)[LOB]
+SOUNDEX(n) => ["2000","-","2000"] VARCHAR(7)[LOB]
+SOUNDEX(NULL) => ["-","-","-"] VARCHAR(7)[LOB]
+SOUNDEX(b) => ERR 1044 42P13 SQL compilation error: error line 1 at position 135\nInvalid argument types for function 'SOUNDEX': (BINARY(8))
+CHAR(65) => ["A","A","A"] VARCHAR(1)[LOB]
+CHR(65) => ["A","A","A"] VARCHAR(1)[LOB]
+CHAR(233) => ["é","é","é"] VARCHAR(1)[LOB]
+CHAR(NULL) => ["-","-","-"] VARCHAR(1)[LOB]
+CHAR(-1) => ERR 100062 22021 Invalid character code -1 in the CHR input
+CHAR(0) => ["\u0000","\u0000","\u0000"] VARCHAR(1)[LOB]
+CHAR('65') => ["A","A","A"] VARCHAR(1)[LOB]
+CHAR(65.5) => ["B","B","B"] VARCHAR(1)[LOB]
+CHAR() => ERR 938 22023 SQL compilation error: error line 1 at position 135\nnot enough arguments for function [CHAR()], expected 1, got 0
+snowmock: ERR 938 22023 SQL compilation error: error line\nnot enough arguments for function [CHR], expected 1, got 0
+SOUNDEX() => ERR 938 22023 SQL compilation error: error line 1 at position 135\nnot enough arguments for function [SOUNDEX()], expected 1, got 0
+SOUNDEX('b1b') => ["b000","b000","b000"] VARCHAR(7)[LOB]
+SOUNDEX('b b') => ["b000","b000","b000"] VARCHAR(7)[LOB]
+SOUNDEX('béb') => ["b000","b000","b000"] VARCHAR(7)[LOB]
+SOUNDEX('bhhb') => ["b000","b000","b000"] VARCHAR(7)[LOB]
+SOUNDEX('bhab') => ["b100","b100","b100"] VARCHAR(7)[LOB]
+SOUNDEX('1bb') => ["1100","1100","1100"] VARCHAR(7)[LOB]
+SOUNDEX('ab1b') => ["a100","a100","a100"] VARCHAR(7)[LOB]
+SOUNDEX('ab-b') => ["a100","a100","a100"] VARCHAR(7)[LOB]
+SOUNDEX('ßb') => ["ß100","ß100","ß100"] VARCHAR(7)[LOB]
+BASE64_DECODE_STRING('YW\rI=') => ERR 100114 22000 The following string is not a legal base64-encoded value: 'YW\rI='
+BASE64_DECODE_STRING('YWI=YWI=') => ERR 100114 22000 The following string is not a legal base64-encoded value: 'YWI=YWI='
+BASE64_DECODE_STRING('YWJ=') => ["ab","ab","ab"] VARCHAR(3)[LOB]
+BASE64_DECODE_STRING('YW\tI=') => ERR 100114 22000 The following string is not a legal base64-encoded value: 'YW	I='
+BASE64_DECODE_STRING('YWI=\n') => ["ab","ab","ab"] VARCHAR(3)[LOB]
+BASE64_DECODE_STRING('\nYWI=') => ["ab","ab","ab"] VARCHAR(3)[LOB]
+BASE64_DECODE_STRING('YWJj', 'abcd') => ERR 100078 22000 String 'abcd' is too long and would be truncated in 'Base64 custom characters'
+BASE64_DECODE_STRING('YWJj', NULL) => ["-","-","-"] VARCHAR(3)[LOB]
+BASE64_DECODE_STRING('YW==', '') => ["a","a","a"] VARCHAR(3)[LOB]
+BASE64_DECODE_STRING('Y===') => ERR 100114 22000 The following string is not a legal base64-encoded value: 'Y==='
+BASE64_ENCODE(u, n) => ERR 1015 22023 SQL compilation error:\nargument 2 to function BASE64_ENCODE needs to be constant, found 'K.N'
+BASE64_ENCODE('abc', 4) => ["YWJj","YWJj","YWJj"] VARCHAR(19)[LOB]
+BASE64_ENCODE('abcd', 4) => ["YWJj\nZA==","YWJj\nZA==","YWJj\nZA=="] VARCHAR(29)[LOB]
+BASE64_ENCODE('ab', 0, 'é') => ["YWI=","YWI=","YWI="] VARCHAR(12)[LOB]
+INSERT('abcdef', -5, 1, 'X') => ["Xcdef","Xcdef","Xcdef"] VARCHAR(13)[LOB]
+INSERT('abcdef', -9, 1, 'X') => ["X","X","X"] VARCHAR(13)[LOB]
+INSERT(u, n, 1, 'X') => ["abX","-","X"] VARCHAR(11)[LOB]
+INSERT('abc', 1, 1, 9) => ["9bc","9bc","9bc"] VARCHAR(134217728)[LOB]
+INSERT(NULL, 1, 1, 'X') => ["-","-","-"] VARCHAR(134217728)[LOB]
+TO_BINARY(' YWI= ', 'base64') => ["6162","6162","6162"] BINARY[LOB]
+TO_BINARY('0a 0b') => ["0A0B","0A0B","0A0B"] BINARY[LOB]
+TO_BINARY('\t0a\n') => ERR 100115 22000 The following string is not a legal hex-encoded value: '	0a\n'
+TO_BINARY('ab', ' hex') => ERR 100153 22013 Invalid binary format string ' hex'
+TO_BINARY(d) => ERR 1007 22023 SQL compilation error:\ninvalid type [TO_BINARY(K.D)] for parameter 'TO_BINARY'
+TRY_TO_BINARY(n) => ERR 1007 22023 SQL compilation error:\ninvalid type [TRY_TO_BINARY(K.N)] for parameter 'TO_BINARY'
+TO_BINARY() => ERR 938 22023 SQL compilation error: error line 1 at position 135\nnot enough arguments for function [TO_BINARY()], expected 1, got 0
+TO_BINARY(u, 'hex', 1) => ERR 939 22023 SQL compilation error: error line 1 at position 135\ntoo many arguments for function [TO_BINARY(K.U, 'hex', 1)] expected 2, got 3
+TRY_TO_BINARY('0a', 'hex', 1) => ERR 939 22023 SQL compilation error: error line 1 at position 135\ntoo many arguments for function [TRY_TO_BINARY('0a', 'hex', 1)] expected 2, got 3
+HEX_ENCODE(u, 0) => ["6162","-",""] VARCHAR(40)[LOB]
+HEX_ENCODE(u, -1) => ERR 100045 22003 Numeric value is out of range, error: -1
+HEX_ENCODE(u, 0, 1) => ERR 939 22023 SQL compilation error: error line 1 at position 135\ntoo many arguments for function [HEX_ENCODE(K.U, 0, 1)] expected 2, got 3
+HEX_ENCODE(u, n) => ERR 100046 22003 Number out of representable range: type FIXED[SB1](38,0){nullable}, value 256
+snowmock: ERR 100045 22003 Numeric value is out of range, error: 256
+HEX_DECODE_STRING() => ERR 938 22023 SQL compilation error: error line 1 at position 135\nnot enough arguments for function [HEX_DECODE_STRING()], expected 1, got 0
+HEX_DECODE_STRING('61', 1) => ERR 939 22023 SQL compilation error: error line 1 at position 135\ntoo many arguments for function [HEX_DECODE_STRING('61', 1)] expected 1, got 2
+BASE64_ENCODE() => ERR 938 22023 SQL compilation error: error line 1 at position 135\nnot enough arguments for function [BASE64_ENCODE()], expected 1, got 0
+BASE64_ENCODE(u, 0, '-', 1) => ERR 939 22023 SQL compilation error: error line 1 at position 135\ntoo many arguments for function [BASE64_ENCODE(K.U, 0, '-', 1)] expected 3, got 4
+BASE64_DECODE_BINARY() => ERR 938 22023 SQL compilation error: error line 1 at position 135\nnot enough arguments for function [BASE64_DECODE_BINARY()], expected 1, got 0
+BASE64_DECODE_BINARY('YQ==', '+', 1) => ERR 939 22023 SQL compilation error: error line 1 at position 135\ntoo many arguments for function [BASE64_DECODE_BINARY('YQ==', '+', 1)] expected 2, got 3
+SHA1() => ERR 938 22023 SQL compilation error: error line 1 at position 135\nnot enough arguments for function [SHA1()], expected 1, got 0
+SHA2() => ERR 938 22023 SQL compilation error: error line 1 at position 135\nnot enough arguments for function [SHA2()], expected 1, got 0
+SOUNDEX('a', 1) => ERR 939 22023 SQL compilation error: error line 1 at position 135\ntoo many arguments for function [SOUNDEX('a', 1)] expected 1, got 2
+SPACE(1, 2) => ERR 939 22023 SQL compilation error: error line 1 at position 135\ntoo many arguments for function [SPACE(1, 2)] expected 1, got 2
+INSERT('a', 1, 1, 'b', 1) => ERR 939 22023 SQL compilation error: error line 1 at position 135\ntoo many arguments for function [INSERT('a', 1, 1, 'b', 1)] expected 4, got 5
+CHAR(1, 2) => ERR 939 22023 SQL compilation error: error line 1 at position 135\ntoo many arguments for function [CHAR(1, 2)] expected 1, got 2
+snowmock: ERR 939 22023 SQL compilation error: error line\ntoo many arguments for function [CHR] expected 1, got 2
+MD5_NUMBER_LOWER64() => ERR 938 22023 SQL compilation error: error line 1 at position 135\nnot enough arguments for function [MD5_NUMBER_LOWER64()], expected 1, got 0
+MD5_NUMBER_LOWER64(NULL) => ["-","-","-"] NUMBER(38,0)[SB16]
+MD5_BINARY(NULL) => ["-","-","-"] BINARY(16)[LOB]
+HEX_ENCODE(m) => ["-","-","-"] VARCHAR(134217728)[LOB]
+BASE64_ENCODE(m) => ["-","-","-"] VARCHAR(89478488)[LOB]
+INSERT(m, 1, 1, 'a') => ["-","-","-"] VARCHAR(33554433)[LOB]
+HEX_DECODE_STRING(m) => ["-","-","-"] VARCHAR(8388608)[LOB]
+SHA2(u, 256.4) => ["fb8e20fc2e4c3f248c60c39bd652f3c1347298bb977b8b4d5903b85055620603","-","e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"] VARCHAR(128)[LOB]
+SHA2(u, 100 + 156) => ["fb8e20fc2e4c3f248c60c39bd652f3c1347298bb977b8b4d5903b85055620603","-","e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"] VARCHAR(128)[LOB]
+SHA2(NULL, 100) => ERR 100050 22023 Invalid parameter value: 100. Reason: invalid SHA2 digest size
+BASE64_ENCODE(u, 5) => ["YWI=","-",""] VARCHAR(33)[LOB]
+BASE64_ENCODE(u, 100) => ["YWI=","-",""] VARCHAR(28)[LOB]
+HEX_ENCODE(o) => ["74727565","-","66616C7365"] VARCHAR[LOB]
+SOUNDEX(v) => ["{000","-","a100"] VARCHAR(7)[LOB]
+HEX_DECODE_BINARY(NULL) => ["-","-","-"] BINARY(67108864)[LOB]
+BASE64_DECODE_BINARY(NULL) => ["-","-","-"] BINARY[LOB]
+TRY_BASE64_DECODE_STRING(NULL) => ["-","-","-"] VARCHAR(100663296)[LOB]
+HEX_ENCODE(x'FF' || b) => ["FF0102FF","-","FF"] VARCHAR(18)[LOB]
+MD5(ARRAY_CONSTRUCT(1, 'a')) => ERR 1044 42P13 SQL compilation error: error line 1 at position 135\nInvalid argument types for function 'MD5': (ARRAY)
+LENGTH(MD5(u)) => ["32","-","32"] NUMBER(18,0)[SB8]
+snowmock: ["32","-","32"] NUMBER(38,0)
+MD5_NUMBER(u) => ERR 2139 02000 SQL compilation error:\nUnknown function MD5_NUMBER.
+SHA1(v:a) => ["356a192b7913b04c54574d18c28d46e6395428ab","-","-"] VARCHAR(40)[LOB]
+MD5(CONCAT_WS('|', u, n)) => ["5f9d422d2803e47ee69048669d4eaeaa","-","176fc093ac4dda788afa01b67206ce24"] VARCHAR(32)[LOB]
+LENGTH(HEX_ENCODE(SPACE(67108865))) => ERR 100078 22000 String '                                                                                                                                                                                                        ...' is too long and would be truncated in 'HEX_ENCODE'
+INSERT('abc', 9223372036854775807, 9223372036854775807, 'X') => ["abcX","abcX","abcX"] VARCHAR(7)[LOB]
+INSERT('abc', -9223372036854775808, 1, 'X') => ["X","X","X"] VARCHAR(7)[LOB]
+INSERT('abc', 2147483648, 1, 'X') => ["abcX","abcX","abcX"] VARCHAR(7)[LOB]
+INSERT('abc', 99999999999999999999999999999999999999, 1, 'X') => ERR 100046 22003 Number out of representable range: type FIXED[SB8](38,0){not null}, value 100000000000000000000000000000000000000
+snowmock: ["abcX","abcX","abcX"] VARCHAR(7)
+INSERT('abc', 99999999999999999999999999999999999999, 99999999999999999999999999999999999999, 'X') => ERR 100046 22003 Number out of representable range: type FIXED[SB16](38,0){not null}, value 2e+38
+snowmock: ERR SNOWMOCK-0001
+INSERT('abc', 1, 9223372036854775807, 'X') => ["X","X","X"] VARCHAR(7)[LOB]
+INSERT('abc', d, 1, 'X') => ERR 1044 42P13 SQL compilation error: error line 1 at position 135\nInvalid argument types for function 'SUBSTR': (VARCHAR(3), NUMBER(1,0), DATE)
+snowmock: ERR 1044 42P13 SQL compilation error: error line\nInvalid argument types for function 'SUBSTR': (VARCHAR(3), DATE)
+INSERT('abc', TRUE, 1, 'X') => ERR 1044 42P13 SQL compilation error: error line 1 at position 135\nInvalid argument types for function '-': (BOOLEAN, NUMBER(1,0))
+snowmock: ERR 1044 42P13 SQL compilation error: error line\nInvalid argument types for function 'SUBSTR': (VARCHAR(3), BOOLEAN)
+INSERT('abc', 1, d, 'X') => ERR 1044 42P13 SQL compilation error: error line 1 at position 135\nInvalid argument types for function 'SUBSTR': (VARCHAR(3), DATE)
+INSERT(d, 1, 1, 'X') => ["X024-05-17","-","X970-01-01"] VARCHAR(134217728)[LOB]
+INSERT(ARRAY_CONSTRUCT(1), 1, 1, 'X') => ERR 1044 42P13 SQL compilation error: error line 1 at position 135\nInvalid argument types for function 'SUBSTR': (ARRAY, NUMBER(1,0), NUMBER(2,0))
+snowmock: ERR 1044 42P13 SQL compilation error: error line\nInvalid argument types for function 'SUBSTR': (ARRAY, NUMBER(1,0), NUMBER(1,0))
+INSERT(v, 1, 1, 'X') => ["X\"a\":1}","-","Xb"] VARCHAR(134217728)[LOB]
+snowmock: ["X\"a\":1}","-","Xb"] VARCHAR(33554433)
+SOUNDEX(ARRAY_CONSTRUCT(1)) => ERR 1044 42P13 SQL compilation error: error line 1 at position 135\nInvalid argument types for function 'SOUNDEX': (ARRAY)
+SOUNDEX(OBJECT_CONSTRUCT()) => ERR 1044 42P13 SQL compilation error: error line 1 at position 135\nInvalid argument types for function 'SOUNDEX': (OBJECT)
+SOUNDEX(d) => ["2000","-","1000"] VARCHAR(7)[LOB]
+TRY_TO_BINARY(TO_VARIANT(b)) => ERR 1065 22023 SQL compilation error:\nFunction TRY_CAST cannot be used with arguments of types VARIANT and BINARY(67108864)
+TRY_TO_BINARY(v) => ERR 1065 22023 SQL compilation error:\nFunction TRY_CAST cannot be used with arguments of types VARIANT and BINARY(67108864)
+TRY_TO_BINARY(TO_VARIANT(b), 'hex') => ERR 1065 22023 SQL compilation error:\nFunction TRY_CAST cannot be used with arguments of types VARIANT and BINARY(67108864)
+TO_BINARY(TO_VARIANT(u), 'hex') => ERR 939 22023 SQL compilation error: error line 1 at position 135\ntoo many arguments for function [TO_BINARY(TO_VARIANT(K.U), 'hex')] expected 1, got 2
+HEX_DECODE_STRING(d) => ERR 100115 22000 The following string is not a legal hex-encoded value: '2024-05-17'
+HEX_ENCODE(ARRAY_CONSTRUCT(1)) => ERR 1044 42P13 SQL compilation error: error line 1 at position 135\nInvalid argument types for function 'HEX_ENCODE': (ARRAY)
+BASE64_ENCODE(v) => ["eyJhIjoxfQ==","-","YWI="] VARCHAR[LOB]
+snowmock: ["eyJhIjoxfQ==","-","YWI="] VARCHAR(89478488)

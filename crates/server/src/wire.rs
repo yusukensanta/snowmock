@@ -24,9 +24,11 @@ use snowmock_service::{
 const STAGE_ARRAY_BINDING_THRESHOLD: i32 = i32::MAX;
 
 /// Session parameters reported to clients. Drivers use `TIMEZONE`, the
-/// session's effective time zone, to render `TIMESTAMP_LTZ` values.
+/// session's effective time zone, to render `TIMESTAMP_LTZ` values, and Node's
+/// writes dates and times in the `output_formats`.
 pub(crate) fn session_parameters(
     time_zone: &str,
+    output_formats: &[(&'static str, String)],
     autocommit: bool,
     client: Client,
 ) -> Vec<NameValue> {
@@ -39,6 +41,8 @@ pub(crate) fn session_parameters(
             STAGE_ARRAY_BINDING_THRESHOLD,
         ),
     ];
+    let formats = output_formats.iter();
+    parameters.extend(formats.map(|(name, value)| NameValue::new(*name, value.as_str())));
     if client == Client::Jdbc {
         parameters.push(NameValue::new("AUTOCOMMIT", autocommit));
     }
@@ -212,7 +216,8 @@ pub(crate) fn query_response(out: &QueryOutcome, client: Client) -> QueryRespons
         session_info(&out.context),
         out.finished_at.as_micros() / 1000,
     );
-    data.parameters = session_parameters(&out.time_zone, out.autocommit, client);
+    data.parameters =
+        session_parameters(&out.time_zone, &out.output_formats, out.autocommit, client);
     data.number_of_binds = u32::try_from(out.bind_count).unwrap_or(u32::MAX);
     data.array_bind_supported = out.array_bind_supported;
     data
@@ -246,7 +251,7 @@ pub(crate) fn upload_response(
         },
         query_id: out.query_id.clone(),
         statement_type_id: statement_type_id(out.kind),
-        parameters: session_parameters(&out.time_zone, out.autocommit, client),
+        parameters: session_parameters(&out.time_zone, &out.output_formats, out.autocommit, client),
         final_database_name: session.database_name,
         final_schema_name: session.schema_name,
         final_warehouse_name: session.warehouse_name,
@@ -355,7 +360,7 @@ pub(crate) fn download_response(
         }),
         query_id: out.query_id.clone(),
         statement_type_id: statement_type_id(out.kind),
-        parameters: session_parameters(&out.time_zone, out.autocommit, client),
+        parameters: session_parameters(&out.time_zone, &out.output_formats, out.autocommit, client),
         final_database_name: session.database_name,
         final_schema_name: session.schema_name,
         final_warehouse_name: session.warehouse_name,
