@@ -8328,20 +8328,11 @@ mod tests {
         ] {
             run(&svc, &token, sql);
         }
-        // LEFT of bytes is text here (#287), IFF mixes both.
         for sql in [
-            "insert into b (x) select left(x'3431', 2)",
-            "insert into b (x) values (left(x'3431', 2))",
-            "insert into b (x) select reverse(x) from b",
-            "update b set x = left(x, 2)",
             "update b set x = iff(id = 1, '41', x)",
             "update b set v = 'b' where x = '3431'",
-            "merge into b using (select 1 i) s on id = i when matched then update set x = right(x, 2)",
             // A TIMESTAMP_LTZ has the engine add its casts early.
-            "insert into b (x, l) values (left(x'3431', 2), current_timestamp())",
-            "insert into b (x, l) select left(x'3431', 2), current_timestamp()",
             "update b set x = coalesce('41', x) where l > '2020-01-01'",
-            "update b set x = left(x'3431', 2) where l > '2020-01-01'::date",
             "insert into b (x) values (parse_json('\"41\"'))",
             "insert into b (x) values (parse_json('12'))",
         ] {
@@ -8367,6 +8358,19 @@ mod tests {
             ("update b set x = iff(id = 1, '41'::binary, x)", vec![0x41]),
             ("update b set x = 'ab' where x = '41'::binary", vec![0xab]),
             // Bytes among bytes are right as they are.
+            (
+                "update b set x = lpad(reverse(x), 2, x'0a')",
+                vec![0x0a, 0xab],
+            ),
+            (
+                "update b set x = right(x, 1) where l > '2020-01-01'",
+                vec![0xab],
+            ),
+            (
+                "merge into b using (select 1 i) s on id = i \
+                 when matched then update set x = left(x || x'00', 1)",
+                vec![0xab],
+            ),
             (
                 "update b set x = coalesce(x, x'00') || x'ff'",
                 vec![0xab, 0xff],
@@ -8431,9 +8435,11 @@ mod tests {
             "nvl(null, x) = x'50'",
             "coalesce(null, x, null) = x'50'",
             "ifnull(x, null) is not null",
-            // Bytes on Snowflake, text of the same characters here (#287).
             "left(x, 1) = x'50'",
             "x in (reverse(x), x'51')",
+            "(select max(left(x, 1)) from m) = x'50'",
+            "iff(v = 'P', left(x, 1), right(x, 1)) || x'41' = x'5041'",
+            "(select count(*) from (select left(x, 1) from m intersect select x from m)) = 1",
             "lpad(x, length(v) + 1, x'41') between x'4150' and x'4151'",
             "(x, v) = (x'50', 'P')",
             "concat(x, x'51') = x'5051'",
@@ -8470,6 +8476,8 @@ mod tests {
             ("select x from m order by nvl(v, x)", "001038"),
             ("select x'50' = '50'", "001038"),
             ("select x = ('5' || '0') from m", "001038"),
+            ("select max(left(x, 1)) = 'P' from m", "001038"),
+            ("select iff(v = 'P', left(x, 1), x) || 'a' from m", "001044"),
             ("select x from m except select v from m", "001790"),
             ("select lpad(v, length(v), x) from m", "001044"),
         ] {
