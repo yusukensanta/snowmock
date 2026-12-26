@@ -29,6 +29,8 @@ use crate::gate::{Lane, Turn};
 use crate::info_schema::{missing, no_privileges};
 use crate::{Column, SessionContext};
 
+mod view_rules;
+
 /// Every database gets this schema when it is created.
 const PUBLIC: &str = "PUBLIC";
 
@@ -664,6 +666,7 @@ impl CatalogExec<'_> {
         // not get another name before this table is stored, and an ALTER that has
         // read the table must not write it back over its replacement.
         let _alone = sequence::hold();
+        self.check_no_view(kind, [&database, &schema, &name])?;
         let kept = mode == CreateMode::IfNotExists
             && self.has_table_of(kind, (&database, &schema, &name))?;
         let mut table = Table {
@@ -736,10 +739,13 @@ impl CatalogExec<'_> {
         if self.is_information_schema(&database, &schema)? {
             return Err(no_privileges("schema", &schema));
         }
+        // Before the lock, as planning a view's query takes its turn.
+        let viewed = self.view_as_source(source)?;
         // As in `create_table`; the source must not change meanwhile either.
         let _alone = sequence::hold();
         self.require_database(&database)?;
         self.require_stored_schema(&database, &schema)?;
+        self.check_no_view(kind, [&database, &schema, &name])?;
         // `IF NOT EXISTS` wants a source all the same, a plain CREATE doesn't.
         if mode == CreateMode::Fail && self.has_table_of(kind, (&database, &schema, &name))? {
             return Err(already_exists(&name));
@@ -747,13 +753,17 @@ impl CatalogExec<'_> {
         if let Some(view) = self.own_view(source, "CREATE TABLE")? {
             return Err(no_privileges("view", view.name));
         }
-        let (d, s, t) = self.resolve_table(source, "CREATE TABLE")?;
-        let mut like = self
-            .store
-            .table(&d, &s, &t)?
-            .ok_or_else(|| missing(source))?;
-        constraint::drop_dead(self.store, &mut like)?;
-        let mut columns = like.columns;
+        let (mut columns, constraints, settings) = if let Some(columns) = viewed {
+            (columns, Vec::new(), TableSettings::default())
+        } else {
+            let (d, s, t) = self.resolve_table(source, "CREATE TABLE")?;
+            let mut like = self
+                .store
+                .table(&d, &s, &t)?
+                .ok_or_else(|| missing(source))?;
+            constraint::drop_dead(self.store, &mut like)?;
+            (like.columns, like.constraints, like.settings)
+        };
         for column in &mut columns {
             // The new table numbers its own columns.
             column.id = 0;
@@ -761,8 +771,7 @@ impl CatalogExec<'_> {
                 identity.next = identity.start;
             }
         }
-        let constraints = like
-            .constraints
+        let constraints = constraints
             .into_iter()
             .map(|c| {
                 let name = if c.name.starts_with(constraint::SYSTEM_NAME) {
@@ -788,8 +797,8 @@ impl CatalogExec<'_> {
             // The key, with its clustering resumed; not the retention
             // (recorded 2026-12-26).
             settings: TableSettings {
-                cluster_by: like.settings.cluster_by,
-                cluster_columns: like.settings.cluster_columns,
+                cluster_by: settings.cluster_by,
+                cluster_columns: settings.cluster_columns,
                 ..TableSettings::default()
             },
         };
@@ -822,6 +831,8 @@ impl CatalogExec<'_> {
         let _writes = crate::txn::Writes::hold()?;
         self.require_database(&database)?;
         self.require_stored_schema(&database, &schema)?;
+        // Before the source is looked for (recorded).
+        self.check_no_view(kind, [&database, &schema, &name])?;
         if mode == CreateMode::Fail && self.has_table_of(kind, (&database, &schema, &name))? {
             return Err(already_exists(&name));
         }
@@ -959,6 +970,9 @@ impl CatalogExec<'_> {
                     } if ty.name == "VIEW" => Some((*ty, name.clone(), signature.clone())),
                     _ => None,
                 };
+                if view.is_some() {
+                    self.check_view(&create)?;
+                }
                 // An ALTER that has read the object must not write it back over
                 // its replacement.
                 let alone = sequence::hold();
@@ -1062,6 +1076,12 @@ impl CatalogExec<'_> {
             && self.is_information_schema(database, schema)?
         {
             return Err(no_privileges("schema", schema));
+        }
+        if key.kind == "VIEW"
+            && let (Some(database), Some(schema)) = (&key.database, &key.schema)
+            && self.has_table_of(TableKind::Permanent, (database, schema, &key.name))?
+        {
+            return Err(view_rules::exists_as(&key.name, "TABLE"));
         }
         let mut properties = properties;
         if key.kind == "VIEW" {
@@ -1222,6 +1242,13 @@ impl CatalogExec<'_> {
         let shown = key.name.clone();
         let _alone = sequence::hold();
         let dropped = self.store.drop_object(&key, self.now)?;
+        if !dropped
+            && key.kind == "VIEW"
+            && let (Some(d), Some(s)) = (&key.database, &key.schema)
+            && self.store.table(d, s, &key.name)?.is_some()
+        {
+            return Err(found_type("TABLE", "VIEW"));
+        }
         if dropped {
             self.reassign_from_role(&key, &self.context.role)?;
         }
@@ -1875,6 +1902,7 @@ impl CatalogExec<'_> {
                         let name = format!("{new_db}.{new_schema}.{new_name}");
                         return Err(already_exists(&name));
                     }
+                    self.check_rename_onto_view(table.kind, [&new_db, &new_schema, &new_name])?;
                     table.database = new_db;
                     table.schema = new_schema;
                     table.name = new_name;
