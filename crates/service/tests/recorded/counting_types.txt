@@ -1,0 +1,46 @@
+> create table ~n (x number(10,2), g int, s string, i int)
+ok
+
+> insert into ~n values (1.5,1,'ab',1)
+[{"#rows inserted":1}]
+
+> create table ~t1 as select count(*) a, count(s) b, count(distinct s) c, length(any_value(s)) e, approx_count_distinct(s) f from ~n
+ok
+
+> describe table ~t1
+A NUMBER(18,0) null
+B NUMBER(18,0) null
+C NUMBER(18,0) null
+E NUMBER(18,0) null
+F NUMBER(18,0) null
+
+> create table ~t2 as select count(*) over () a, row_number() over (order by g) b, rank() over (order by g) c, dense_rank() over (order by g) d, ntile(2) over (order by g) e, length(s) f, regexp_count(s,'a') h, charindex('a', s) i, ascii(s) j, position('a' in s) k, count(s) over (partition by g) m from ~n
+ok
+
+> describe table ~t2
+A NUMBER(18,0) null
+B NUMBER(18,0) null
+C NUMBER(18,0) null
+D NUMBER(18,0) null
+E NUMBER(18,0) null
+F NUMBER(18,0) null
+H NUMBER(18,0) null
+I NUMBER(9,0) null
+J NUMBER(4,0) null
+K NUMBER(9,0) null
+M NUMBER(18,0) null
+
+> create table ~t3 as select grouping(g) a, count(*) c, max(length(s)) i from ~n group by rollup(g)
+ok
+
+> describe table ~t3
+A NUMBER(18,0) null
+C NUMBER(18,0) null
+I NUMBER(18,0) null
+
+> create table ~t4 as select l, count(*) c from (select length(s) l from ~n) group by l
+ok
+
+> describe table ~t4
+L NUMBER(18,0) null
+C NUMBER(18,0) null

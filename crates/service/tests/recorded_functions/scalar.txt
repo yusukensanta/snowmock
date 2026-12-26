@@ -351,7 +351,6 @@ create function f_count2(n int) returns int as 'select count(*) from t where t.a
 => ok
 select f_count(2) x, f_count2(2) y
 => [[2,2]] NUMBER(18,0), NUMBER(18,0)
-snowmock: [[2,2]] NUMBER(38,0), NUMBER(38,0)
 create function f_paren(a int) returns int as '(select max(t.a) from t where t.a < a)'
 => ok
 select f_paren(3)
@@ -379,12 +378,10 @@ create function f_group(a int) returns int as 'select max(c) from (select a, cou
 => ok
 select f_group(1)
 => [[2]] NUMBER(18,0)
-snowmock: [[2]] NUMBER(38,0)
 create function f_using(a int) returns int as 'select count(*) from u join t using (a)'
 => ok
 select f_using(1), f_using(9)
 => [[2,2]] NUMBER(18,0), NUMBER(18,0)
-snowmock: [[2,2]] NUMBER(38,0), NUMBER(38,0)
 create function f_cte(a int) returns int as 'with q as (select a as z) select max(z) + a from q'
 => ok
 select f_cte(4)
@@ -432,10 +429,8 @@ create function f_agg0() returns int as 'count(*)'
 => ok
 select f_agg0()
 => [[1]] NUMBER(18,0)
-snowmock: [[1]] NUMBER(38,0)
 select f_agg0() from t
 => [[3]] NUMBER(18,0)
-snowmock: [[3]] NUMBER(38,0)
 create function f_aggb(a int) returns int as 'sum(a)'
 => ok
 select f_aggb(a) from t
@@ -444,14 +439,13 @@ create function f_win(a int) returns int as 'row_number() over (order by a)'
 => ok
 select a, f_win(a) from t order by a
 => [[1,1],[2,2],[3,3]] NUMBER(1,0), NUMBER(18,0)
-snowmock: [[1,1],[2,2],[3,3]] NUMBER(1,0), NUMBER(38,0)
 create function f_id(a int) returns int as 'a'
 => ok
 select b, a from (select 1 a, 9 b union all select 2, 5) order by f_id(1), a
 => [[9,1],[5,2]] NUMBER(1,0), NUMBER(1,0)
 select 7 as k, count(*) from u group by f_id(1)
 => [[7,2]] NUMBER(1,0), NUMBER(18,0)
-snowmock: [[7,2]] NUMBER(38,0), NUMBER(38,0)
+snowmock: [[7,2]] NUMBER(38,0), NUMBER(18,0)
 create function f_from(a int) returns int as 'select a'
 => ok
 select f_from(a) from t order by 1
@@ -467,24 +461,20 @@ create function f_volsub(r float) returns int as 'select count(distinct r) from 
 => ok
 select f_volsub(random())
 => [[3]] NUMBER(18,0)
-snowmock: [[3]] NUMBER(38,0)
 
 -- Everywhere a call can be.
 select a, f_inc(a) from t where f_inc(a) > 2 order by 1
 => [[2,3],[3,4]] NUMBER(1,0), NUMBER(2,0)
 select f_inc(a) k, count(*) from t group by f_inc(a) order by k
 => [[2,1],[3,1],[4,1]] NUMBER(2,0), NUMBER(18,0)
-snowmock: [[2,1],[3,1],[4,1]] NUMBER(2,0), NUMBER(38,0)
 select f_inc(a) k, count(*) from t group by k having f_inc(a) > 2 order by f_inc(a)
 => [[3,1],[4,1]] NUMBER(2,0), NUMBER(18,0)
-snowmock: [[3,1],[4,1]] NUMBER(2,0), NUMBER(38,0)
 select t.a from t join u on f_inc(t.a) = u.a order by 1
 => [[1]] NUMBER(1,0)
 select f_inc(a) from t union all select f_inc(100) order by 1
 => [[2],[3],[4],[101]] NUMBER(4,0)
 select sum(f_inc(a)) over (order by a) from t order by 1
 => [[2],[5],[9]] NUMBER(14,0)
-snowmock: [[2],[5],[9]] NUMBER(12,0)
 select f_inc((select max(a) from t))
 => [[4]] NUMBER(2,0)
 create view v as select f_inc(a) x, f_small(d, s) y from t
@@ -568,7 +558,6 @@ select * from dd
 -- A constant body is a constant as a key too, and a constant argument is a place.
 select count(*) from t group by f_id(5)
 => [[3]] NUMBER(18,0)
-snowmock: [[3]] NUMBER(38,0)
 select a, count(*) from t group by f_id(1)
 => ERR 1104 42601 SQL compilation error: error line 1 at position 7\n'T.A' in select clause is neither an aggregate nor in the group by clause.
 select a from t group by f_id(1), a order by 1

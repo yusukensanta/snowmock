@@ -203,6 +203,20 @@ impl Visitor for Ignored {
     }
 
     fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<SfError> {
+        // `TRIM(<text>, <characters>)` is all Snowflake has (recorded 2026-12-26).
+        if let Expr::Trim {
+            trim_where,
+            trim_what,
+            ..
+        } = expr
+            && (trim_where.is_some() || trim_what.is_some())
+        {
+            return ControlFlow::Break(SfError::new(
+                "001003",
+                "42000",
+                "SQL compilation error:\nsyntax error: TRIM takes no FROM, BOTH, LEADING or TRAILING",
+            ));
+        }
         // Snowflake counts the rows without a NULL (recorded 2026-12-26), the
         // engine those of a subquery with one too.
         if let Expr::Function(function) = expr

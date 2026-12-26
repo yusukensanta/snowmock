@@ -73,7 +73,6 @@ execute immediate 'rollback'
 => ok
 select count(*) as c from ei
 => [[2]] NUMBER(18,0)
-snowmock: [[2]] NUMBER(38,0)
 
 -- Errors are those of the text, with places in it.
 execute immediate 'select nosuch'

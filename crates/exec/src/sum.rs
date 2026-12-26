@@ -145,8 +145,16 @@ impl AggregateUDFImpl for Sum {
         coerced(&self.engine, types)
     }
 
+    /// `NUMBER(min(38, p+12), s)` for a `NUMBER(p,s)` (recorded in #160, and for
+    /// windows on 2026-12-26, #725), from planning on, so that what is computed
+    /// from a sum has it too. The engine's integers sum to 64 bits.
     fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
-        self.engine.return_type(arg_types)
+        Ok(match arg_types {
+            [DataType::Decimal128(p, s)] => {
+                DataType::Decimal128(MAX_PRECISION.min(p.saturating_add(12)), *s)
+            }
+            _ => self.engine.return_type(arg_types)?,
+        })
     }
 
     fn accumulator(&self, args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
