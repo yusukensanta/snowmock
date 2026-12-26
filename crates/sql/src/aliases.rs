@@ -28,13 +28,14 @@ use crate::ambiguous::{Check, Columns, Found, Source, date_part, fail, output, t
 use crate::limits;
 use crate::merge::is_volatile;
 use crate::query::{
-    ColumnsOf, HIDDEN, canon_ident, column_name, has_new_values, parts, refers_to, repeat_name,
+    ColumnsOf, HIDDEN, canon_ident, column_name, has_backslash, has_new_values, parts,
+    plain_backslashes, refers_to, repeat_name, unescaped_pattern,
 };
 use crate::sequence::NEXTVAL_FUNCTION;
 
-/// How many parts of expressions a statement may get this way. Planning takes much longer
+/// How much a statement may grow this way, in tenths of an operator. Planning takes much longer
 /// the deeper aliases read each other: seconds for a chain of about 80.
-const MOST: usize = 10_000;
+const MOST: usize = 100_000;
 
 /// The functions that make a query one of groups.
 const AGGREGATES: [&str; 55] = [
@@ -363,6 +364,7 @@ impl Aliases<'_> {
             queries: 0,
             date_parts: BTreeSet::new(),
             parameters: Vec::new(),
+            escaped: Vec::new(),
             written: &mut self.written,
         };
         match node.visit(&mut replace) {
@@ -408,6 +410,9 @@ struct Replace<'r> {
     date_parts: BTreeSet<*const Expr>,
     /// The parameters of the lambdas around the current expression.
     parameters: Vec<String>,
+    /// For each `LIKE` around the current expression, which of its patterns have a
+    /// backslash that is escaped already.
+    escaped: Vec<Vec<bool>>,
     written: &'r mut usize,
 }
 
@@ -500,6 +505,10 @@ impl VisitorMut for Replace<'_> {
     }
 
     fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<SfError> {
+        if let Some(pattern) = unescaped_pattern(expr) {
+            let escaped = each_pattern(pattern).iter().map(has_backslash);
+            self.escaped.push(escaped.collect());
+        }
         match expr {
             Expr::Function(function) => {
                 let part = date_part(function).map(std::ptr::from_ref);
@@ -524,6 +533,14 @@ impl VisitorMut for Replace<'_> {
             let outer = self.parameters.len() - lambda.params.len();
             self.parameters.truncate(outer);
         }
+        if let Some(pattern) = unescaped_pattern(expr) {
+            let escaped = self.escaped.pop().unwrap_or_default();
+            for (pattern, escaped) in each_pattern(pattern).iter_mut().zip(escaped) {
+                if !escaped {
+                    plain_backslashes(pattern);
+                }
+            }
+        }
         let Expr::Identifier(id) = &*expr else {
             return ControlFlow::Continue(());
         };
@@ -544,7 +561,7 @@ impl VisitorMut for Replace<'_> {
         *self.written += size.0;
         if *self.written > MOST {
             return ControlFlow::Break(SfError::not_supported(
-                "a SELECT list whose aliases read each other this often",
+                "a statement whose aliases stand for this much",
             ));
         }
         *expr = match by {
@@ -557,14 +574,27 @@ impl VisitorMut for Replace<'_> {
     }
 }
 
-/// How many expressions are in one.
+/// The patterns of a `LIKE`: those of a list, or the one.
+fn each_pattern(pattern: &mut Expr) -> &mut [Expr] {
+    match pattern {
+        Expr::Tuple(patterns) => patterns,
+        one => std::slice::from_mut(one),
+    }
+}
+
+/// How much work an expression is, in tenths of an operator.
 struct Size(usize);
 
 impl Visitor for Size {
     type Break = ();
 
-    fn pre_visit_expr(&mut self, _: &Expr) -> ControlFlow<()> {
-        self.0 += 1;
+    fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+        // Long lists of constants are cheap.
+        self.0 += if matches!(expr, Expr::Value(_)) {
+            1
+        } else {
+            10
+        };
         ControlFlow::Continue(())
     }
 }
@@ -749,6 +779,30 @@ mod tests {
         }
         rendered("select id as k, k + 1 as z, x as k from a").unwrap();
         rendered("select random() as r, id as q from a where q = 1").unwrap();
+    }
+
+    #[test]
+    fn a_long_list_of_constants_is_no_chain() {
+        let list: Vec<_> = (0..20_000).map(|n| n.to_string()).collect();
+        let list = list.join(", ");
+        rendered(&format!("select id in ({list}) as k from a where k")).unwrap();
+    }
+
+    /// A backslash in a pattern is plain text, once.
+    #[test]
+    fn a_pattern_behind_an_alias_is_escaped_as_any_other() {
+        for (pattern, same) in [
+            ("p", r"'a\\_b'"),
+            ("p || 'x'", r"'a\\_b' || 'x'"),
+            (r"p || '\\'", r"'a\\_b' || '\\'"),
+            ("p escape '^'", r"'a\\_b' escape '^'"),
+        ] {
+            let sql = |pattern: &str| {
+                let sql = format!(r"select 'a\\_b' as p, x like {pattern} as m from a");
+                rendered(&sql).unwrap().replace(['(', ')'], "")
+            };
+            assert_eq!(sql(pattern), sql(same), "{pattern}");
+        }
     }
 
     /// Each alias has the one before it twice: 2^40 parts.

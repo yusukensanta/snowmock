@@ -66,3 +66,23 @@ ok
 
 > SELECT k, m FROM ~ct ORDER BY k, m
 [{"K":2,"M":4},{"K":2,"M":20},{"K":3,"M":30}]
+
+> SELECT 'a\\_b' AS p, 'a_b' LIKE p AS m, 'a\\xb' LIKE p AS n
+[{"M":false,"N":true,"P":"a\\_b"}]
+
+> SELECT 'a_b' LIKE 'a\\_b' AS m, 'a\\xb' LIKE 'a\\_b' AS n
+[{"M":false,"N":true}]
+
+> SELECT 'a_b' LIKE p AS m, 'a\\xb' LIKE p AS n FROM (SELECT 'a\\_b' AS p) q
+[{"M":false,"N":true}]
+snowmock: [{"M":true,"N":false}]
+
+> SELECT 'a\\_b' AS p, id FROM ~v WHERE 'a_b' LIKE p ORDER BY id
+[]
+
+> SELECT 'a^_b' AS p, 'a_b' LIKE p ESCAPE '^' AS m
+[{"M":true,"P":"a^_b"}]
+snowmock: ERR SNOWMOCK-0001
+
+> SELECT 'a%' AS p, 'abc' ILIKE p AS m, 'A' || p AS n
+[{"M":true,"N":"Aa%","P":"a%"}]

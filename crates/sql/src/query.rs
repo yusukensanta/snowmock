@@ -207,16 +207,11 @@ impl VisitorMut for Normalize<'_> {
                     canon_name(table);
                 }
             }
-            Expr::Like {
-                escape_char: None,
-                pattern,
-                ..
+            Expr::Like { .. } | Expr::ILike { .. } => {
+                if let Some(pattern) = unescaped_pattern(expr) {
+                    plain_backslashes(pattern);
+                }
             }
-            | Expr::ILike {
-                escape_char: None,
-                pattern,
-                ..
-            } => plain_backslashes(pattern),
             Expr::Cast {
                 kind,
                 expr: inner,
@@ -252,9 +247,35 @@ impl VisitorMut for Normalize<'_> {
     }
 }
 
+/// The pattern of `expr`, if that is a `LIKE` without `ESCAPE`.
+pub(crate) fn unescaped_pattern(expr: &mut Expr) -> Option<&mut Expr> {
+    match expr {
+        Expr::Like {
+            escape_char: None,
+            pattern,
+            ..
+        }
+        | Expr::ILike {
+            escape_char: None,
+            pattern,
+            ..
+        } => Some(pattern),
+        _ => None,
+    }
+}
+
+/// Whether a constant in `expr` has a backslash.
+pub(crate) fn has_backslash(expr: &Expr) -> bool {
+    let found = sqlparser::ast::visit_expressions(expr, |expr| match expr {
+        Expr::Value(value) if text_of(&value.value).contains('\\') => ControlFlow::Break(()),
+        _ => ControlFlow::Continue(()),
+    });
+    found.is_break()
+}
+
 /// Escapes the backslashes that constants bring into the `pattern` of a `LIKE` without
 /// `ESCAPE`: they are plain text on Snowflake (recorded, #384) and escapes in the engine.
-fn plain_backslashes(pattern: &mut Expr) {
+pub(crate) fn plain_backslashes(pattern: &mut Expr) {
     use sqlparser::ast::{DollarQuotedString, Value};
     match pattern {
         Expr::Nested(inner) => plain_backslashes(inner),
@@ -268,13 +289,7 @@ fn plain_backslashes(pattern: &mut Expr) {
             }
         }
         _ => {
-            let found = sqlparser::ast::visit_expressions(pattern, |expr| match expr {
-                Expr::Value(value) if text_of(&value.value).contains('\\') => {
-                    ControlFlow::Break(())
-                }
-                _ => ControlFlow::Continue(()),
-            });
-            if found.is_break() {
+            if has_backslash(pattern) {
                 let text = |text: &str| Expr::value(Value::SingleQuotedString(text.into()));
                 let source = std::mem::replace(pattern, Expr::value(Value::Null));
                 *pattern = call("replace", vec![source, text(r"\"), text(r"\\")]);
