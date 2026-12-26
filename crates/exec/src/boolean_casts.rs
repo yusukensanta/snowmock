@@ -1,9 +1,11 @@
-//! Casts of a `BOOLEAN` to a number (#762).
+//! A `BOOLEAN` where a number or a text is asked for (#762).
 //!
 //! To a `NUMBER` it is 1 or 0, which the engine doesn't cast; `TRY_CAST` of one
 //! is `001065`, and there is no cast to a `FLOAT` (`001007`), which the engine
 //! has (recorded on Snowflake 2026-12-26,
 //! `crates/service/tests/number_conversions.rs`).
+//!
+//! `LIKE` and `ILIKE` read one as `'true'` or `'false'`.
 
 use arrow::datatypes::DataType;
 use datafusion::common::tree_node::{Transformed, TreeNode};
@@ -22,14 +24,29 @@ fn compilation(code: &str, message: &str) -> DataFusionError {
 }
 
 /// `plan` with each written cast of a `BOOLEAN` to a number done or refused as
-/// Snowflake does. It comes before the engine adds casts of its own.
+/// Snowflake does, and each `BOOLEAN` that is matched read as text. It comes before the engine adds casts of its own.
 pub(crate) fn rewrite(plan: LogicalPlan) -> Result<LogicalPlan> {
     plan.transform_up_with_subqueries(|node| {
         let schema = input_schema(&node)?;
         let names = NamePreserver::new(&node);
         let node = node.map_expressions(|expr| {
             let name = names.save(&expr);
-            let done = expr.transform_up(|e| {
+            let done = expr.transform_up(|mut e| {
+                if let Expr::Like(like) = &mut e {
+                    let mut read = false;
+                    for side in [&mut like.expr, &mut like.pattern] {
+                        if side.get_type(&schema)? == DataType::Boolean {
+                            let text = Cast::new(side.clone(), DataType::Utf8);
+                            **side = Expr::Cast(text);
+                            read = true;
+                        }
+                    }
+                    return Ok(if read {
+                        Transformed::yes(e)
+                    } else {
+                        Transformed::no(e)
+                    });
+                }
                 let (value, to, try_) = match &e {
                     Expr::Cast(c) => (&c.expr, c.field.data_type(), false),
                     Expr::TryCast(c) => (&c.expr, c.field.data_type(), true),
