@@ -2128,7 +2128,7 @@
 - { id: 'sql.grant_role', kind: command, name: 'GRANT ROLE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/grant-role', level: L2, crate: snowmock-service, internals_note: docs/internals/grants.md }
 - { id: 'sql.grant_service_role', kind: command, name: 'GRANT SERVICE ROLE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/grant-service-role', level: L0, crate: null }
 - { id: 'sql.insert', kind: command, name: 'INSERT', docs: 'https://docs.snowflake.com/en/sql-reference/sql/insert', level: L2, crate: snowmock-exec, internals_note: docs/internals/micro-partitions.md }
-- { id: 'sql.insert_multi_table', kind: command, name: 'INSERT (multi-table)', docs: 'https://docs.snowflake.com/en/sql-reference/sql/insert-multi-table', level: L0, crate: null }
+- { id: 'sql.insert_multi_table', kind: command, name: 'INSERT (multi-table)', docs: 'https://docs.snowflake.com/en/sql-reference/sql/insert-multi-table', level: L2, crate: snowmock-service, internals_note: docs/internals/multi-table-insert.md }
 - { id: 'sql.list', kind: command, name: 'LIST', docs: 'https://docs.snowflake.com/en/sql-reference/sql/list', level: L2, crate: snowmock-service, internals_note: docs/internals/stages.md }
 - { id: 'sql.merge', kind: command, name: 'MERGE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/merge', level: L2, crate: snowmock-service, internals_note: docs/internals/merge.md }
 - { id: 'sql.put', kind: command, name: 'PUT', docs: 'https://docs.snowflake.com/en/sql-reference/sql/put', level: L2, crate: snowmock-service, internals_note: docs/internals/stages.md }

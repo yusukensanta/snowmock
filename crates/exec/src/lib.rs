@@ -55,6 +55,7 @@ mod hidden_aliases;
 mod iff;
 mod in_names;
 mod in_order;
+mod insert_multi;
 mod inside;
 mod int_args;
 mod interval;
@@ -155,6 +156,7 @@ use tokio::runtime::Handle;
 
 pub use assign::{Refused, Target, refused};
 pub use held::{HeldColumn, HeldTable};
+pub use insert_multi::{HeldRows, IntoTarget, IntoWritten};
 pub use merge::{Merge, MergeAction, Merged};
 pub use sequence::Sequences;
 pub use session_formats::{OWN_TEXT, SessionFormats, Texts};

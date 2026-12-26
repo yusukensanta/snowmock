@@ -163,6 +163,7 @@ fn statement_type_id(kind: StatementKind) -> u32 {
     match kind {
         StatementKind::Select => statement_type::SELECT,
         StatementKind::Insert => statement_type::INSERT,
+        StatementKind::MultiInsert => statement_type::MULTI_TABLE_INSERT,
         StatementKind::Update => statement_type::UPDATE,
         StatementKind::Delete => statement_type::DELETE,
         StatementKind::Merge => statement_type::MERGE,

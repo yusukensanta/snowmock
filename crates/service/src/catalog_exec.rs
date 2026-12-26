@@ -459,6 +459,7 @@ impl CatalogExec<'_> {
                 self.describe_insert(&table, &columns)?
             }
             Compiled::Merge(merge) => self.describe_merge(&merge)?,
+            Compiled::MultiInsert(insert) => self.describe_multi_insert(&insert)?,
             read @ (Compiled::ShowDatabases(_)
             | Compiled::ShowSchemas { .. }
             | Compiled::ShowTables { .. }
@@ -557,6 +558,7 @@ impl CatalogExec<'_> {
                 &Rows::Replace,
             ),
             Compiled::Merge(merge) => self.run_merge(&merge),
+            Compiled::MultiInsert(insert) => self.run_multi_insert(&insert),
             Compiled::Truncate { table, if_exists } => self.run_truncate(&table, if_exists),
             generic @ (Compiled::CreateObject { .. }
             | Compiled::AlterObject { .. }

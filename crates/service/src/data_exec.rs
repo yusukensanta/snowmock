@@ -36,6 +36,7 @@ use crate::txn::Writes;
 use crate::views::{self, Expanded, Full, Views};
 use crate::{Bind, Column};
 
+mod insert_multi;
 mod merge;
 #[cfg(test)]
 pub(crate) mod replaced_tests;
