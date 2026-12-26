@@ -39,6 +39,7 @@ mod concat;
 mod connect_path;
 mod convert_timezone;
 mod correlated;
+mod count;
 mod count_tuples;
 mod date_add;
 mod date_compare;
@@ -1078,8 +1079,7 @@ fn context(
     strict_nulls::wrap_all(&ctx);
     byte_funcs::register(&ctx);
     null_args::wrap_all(&ctx);
-    // Last, as `position` is also an alias of the engine's `strpos`.
-    ctx.register_udf(null_args::wrap(Arc::new(text_search::position())));
+    register_aliased(&ctx)?;
     variant::register(&ctx);
     for table in tables {
         register(&ctx, table, storage, counter)?;
@@ -1098,6 +1098,15 @@ fn own_scalars() -> impl Iterator<Item = ScalarUDF> {
         .chain(bitwise::functions())
         .chain([width_bucket::function(), unpivot::function()])
         .chain(measures::functions())
+}
+
+/// The functions under more names than one, which come last: `position` is also
+/// an alias of the engine's `strpos`, and `LEN` is `LENGTH`.
+fn register_aliased(ctx: &SessionContext) -> SfResult<()> {
+    ctx.register_udf(null_args::wrap(Arc::new(text_search::position())));
+    let length = ctx.udf("character_length").map_err(|e| engine_error(&e))?;
+    ctx.register_udf(length.as_ref().clone().with_aliases(["len"]));
+    Ok(())
 }
 
 /// Makes a table known to `ctx` under its three-part name.
@@ -1157,6 +1166,7 @@ fn register_aggregates(ctx: &mut SessionContext) -> SfResult<()> {
     SessionContext::register_udf(ctx, group_keys::function());
     SessionContext::register_udaf(ctx, average::function());
     SessionContext::register_udaf(ctx, sum::function(sum::Use::Total));
+    SessionContext::register_udaf(ctx, count::function());
     SessionContext::register_udaf(ctx, median::function());
     SessionContext::register_udaf(ctx, percentile::function());
     for function in summaries::functions() {

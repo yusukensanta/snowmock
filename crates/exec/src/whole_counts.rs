@@ -1,5 +1,5 @@
-//! The precision of what counts and places: Snowflake types `COUNT`, the
-//! ranking functions and `LENGTH` as `NUMBER(18,0)`, `CHARINDEX` as
+//! The precision of what counts and places: Snowflake types the ranking
+//! functions and `LENGTH` as `NUMBER(18,0)`, `CHARINDEX` as
 //! `NUMBER(9,0)` and `ASCII` as `NUMBER(4,0)` (recorded 2026-12-26, #724),
 //! where the engine's integers are `NUMBER(38,0)`.
 //!
@@ -97,13 +97,7 @@ fn of(expr: &Expr, input: &LogicalPlan) -> Option<u8> {
     let counted = |name: &str| {
         matches!(
             name,
-            "count"
-                | "approx_distinct"
-                | "grouping"
-                | "row_number"
-                | "rank"
-                | "dense_rank"
-                | "ntile"
+            "approx_distinct" | "grouping" | "row_number" | "rank" | "dense_rank" | "ntile"
         )
         .then_some(18)
     };
@@ -111,7 +105,8 @@ fn of(expr: &Expr, input: &LogicalPlan) -> Option<u8> {
         Expr::Alias(alias) => of(&alias.expr, input),
         Expr::Column(column) => of_column(input, input.schema().maybe_index_of_column(column)?),
         Expr::ScalarFunction(f) => match f.func.name() {
-            "character_length" | "regexp_count" => Some(18),
+            "character_length" | "octet_length" | "regexp_count" => Some(18),
+            "bit_length" => Some(19),
             "strpos" | "position" => Some(9),
             "ascii" => Some(4),
             _ => None,

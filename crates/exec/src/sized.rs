@@ -108,7 +108,9 @@ impl Sized {
 }
 
 /// The `try` argument of a cast that [`crate::stored_paths`] found on a path
-/// into a stored column: only an object or an array must fit.
+/// into a stored column: only an object or an array must fit. Also the metadata
+/// key of its result, which a column takes whatever its length, as on Snowflake
+/// (recorded 2026-12-26, #843).
 pub(crate) const STORED_PATH: &str = "path";
 
 /// The length, `try` and stored-path arguments, which the rewrites write as
@@ -153,13 +155,16 @@ impl ScalarUDFImpl for Sized {
     }
 
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
-        let (length, try_, _) = options(
+        let (length, try_, path) = options(
             args.scalar_arguments.get(1).copied().flatten(),
             args.scalar_arguments.get(2).copied().flatten(),
         )?;
         let nullable = try_ || args.arg_fields.first().is_none_or(|f| f.is_nullable());
-        let metadata: FieldMetadata =
-            BTreeMap::from([(LENGTH.to_string(), length.to_string())]).into();
+        let mut metadata = BTreeMap::from([(LENGTH.to_string(), length.to_string())]);
+        if path {
+            metadata.insert(STORED_PATH.to_string(), STORED_PATH.to_string());
+        }
+        let metadata: FieldMetadata = metadata.into();
         Ok(Arc::new(metadata.add_to_field(Field::new(
             self.name(),
             self.data_type(),
