@@ -703,10 +703,11 @@ impl Resolver<'_> {
     /// Leaves staged files out of what the `*` in `OBJECT_CONSTRUCT(*)` stands
     /// for: it shows nothing of a location (recorded 2026-12-26).
     fn star(&self, function: &mut Function) -> SfResult<()> {
-        let Some(table) = star::of_object(function) else {
-            return Ok(());
+        let table = match star::of_object(function) {
+            None => return Ok(()),
+            Some(star::Star::All) => None,
+            Some(star::Star::Of(name)) => parts(name).pop(),
         };
-        let table = table.map(|name| parts(name).pop().unwrap_or_default());
         let Some(frame) = self.frames.last() else {
             return Ok(());
         };

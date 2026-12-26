@@ -203,7 +203,7 @@ impl VisitorMut for Normalize<'_> {
                     }
                 }
                 // The visitor doesn't reach the name in `f(t.*)`.
-                if let Some(Some(table)) = crate::star::of_object(f) {
+                if let Some(crate::star::Star::Of(table)) = crate::star::of_object(f) {
                     canon_name(table);
                 }
             }

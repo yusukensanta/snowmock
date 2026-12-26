@@ -60,11 +60,11 @@ pub(crate) fn check(statement: &Statement) -> SfResult<()> {
 
 /// Looks for a `*` argument in one clause, but not in its subqueries.
 #[derive(Default)]
-struct Star {
+struct Clause {
     subqueries: usize,
 }
 
-impl Visitor for Star {
+impl Visitor for Clause {
     type Break = SfError;
 
     fn pre_visit_query(&mut self, _: &Query) -> ControlFlow<SfError> {
@@ -117,7 +117,7 @@ struct Clauses;
 impl Clauses {
     fn none_in<'a>(exprs: impl IntoIterator<Item = &'a Expr>) -> ControlFlow<SfError> {
         for expr in exprs {
-            expr.visit(&mut Star::default())?;
+            expr.visit(&mut Clause::default())?;
         }
         ControlFlow::Continue(())
     }
@@ -164,9 +164,16 @@ impl Visitor for Clauses {
     }
 }
 
-/// Which table's columns the only argument of an `OBJECT_CONSTRUCT` stands for:
-/// `Some(None)` for `*`, `None` for other arguments and other functions.
-pub(crate) fn of_object(function: &mut Function) -> Option<Option<&mut ObjectName>> {
+/// What a `*` argument stands for.
+pub(crate) enum Star<'a> {
+    /// `*`.
+    All,
+    /// `t.*`.
+    Of(&'a mut ObjectName),
+}
+
+/// The `*` that is the only argument of an `OBJECT_CONSTRUCT`.
+pub(crate) fn of_object(function: &mut Function) -> Option<Star<'_>> {
     let name = function.name.to_string().to_ascii_uppercase();
     if !["OBJECT_CONSTRUCT", "OBJECT_CONSTRUCT_KEEP_NULL"].contains(&name.as_str()) {
         return None;
@@ -175,8 +182,8 @@ pub(crate) fn of_object(function: &mut Function) -> Option<Option<&mut ObjectNam
         return None;
     };
     match list.args.as_mut_slice() {
-        [FunctionArg::Unnamed(FunctionArgExpr::Wildcard)] => Some(None),
-        [FunctionArg::Unnamed(FunctionArgExpr::QualifiedWildcard(table))] => Some(Some(table)),
+        [FunctionArg::Unnamed(FunctionArgExpr::Wildcard)] => Some(Star::All),
+        [FunctionArg::Unnamed(FunctionArgExpr::QualifiedWildcard(table))] => Some(Star::Of(table)),
         _ => None,
     }
 }
@@ -215,7 +222,7 @@ pub(crate) fn each_table(item: &mut SelectItem, change: &dyn Fn(&mut ObjectName)
         fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
             if self.subqueries == 0
                 && let Expr::Function(function) = expr
-                && let Some(Some(table)) = of_object(function)
+                && let Some(Star::Of(table)) = of_object(function)
             {
                 (self.change)(table);
             }
