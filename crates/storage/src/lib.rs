@@ -105,6 +105,7 @@ impl PartitionStore {
     /// When the directory cannot be created.
     pub fn local(dir: &Path) -> SfResult<Self> {
         std::fs::create_dir_all(dir).map_err(|e| storage_error("creating data dir", e))?;
+        stage::adopt(dir);
         let fs = object_store::local::LocalFileSystem::new_with_prefix(dir)
             .map_err(|e| storage_error("opening data dir", e))?;
         Ok(Self {
