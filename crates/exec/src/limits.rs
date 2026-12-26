@@ -18,7 +18,8 @@
 //! partitions below are merged in order, and gives the sort's limit to that merge, also
 //! when a window function or a filter is in between. [`LimitsAboveSorts`] runs before it
 //! and makes the limit an operator of its own there. The engine's `LimitPushdown` moves it
-//! down again as far as it can go.
+//! down again as far as it can go. A sort whose input has no order keeps its limit, so
+//! that it holds only the first `n` rows.
 
 use std::sync::Arc;
 
@@ -27,7 +28,6 @@ use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode};
 use datafusion::error::Result;
 use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
-use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode};
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::execution_plan::replace_children_if_necessary;
@@ -36,6 +36,7 @@ use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::union::UnionExec;
+use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
 
 use arrow::compute::SortOptions;
 
@@ -98,7 +99,7 @@ impl PhysicalOptimizerRule for LimitsAboveSorts {
             let Some((sort, limit)) = sort.and_then(|sort| Some((sort, sort.fetch()?))) else {
                 return Ok(Transformed::no(plan));
             };
-            if sort.preserve_partitioning() || !needs_rows(sort.input()) {
+            if sort.preserve_partitioning() || !needs_rows(sort.input(), false) {
                 return Ok(Transformed::no(plan));
             }
             let all = Arc::new(sort.with_fetch(None));
@@ -109,13 +110,22 @@ impl PhysicalOptimizerRule for LimitsAboveSorts {
     }
 }
 
-/// Whether an operator that keeps the order of its input, but doesn't pass on the rows as
-/// they are, is above what `plan` gets its order from.
-fn needs_rows(plan: &Arc<dyn ExecutionPlan>) -> bool {
-    if plan.is::<ProjectionExec>() || plan.is::<UnionExec>() || passes_rows(plan) {
-        return plan.children().into_iter().any(needs_rows);
+/// Whether `plan`, the input of a sort, can get an order from below an operator that needs
+/// more rows than the sort keeps, such as a window function, a filter or a join. Without
+/// such an order the sort stays, and with it its limit.
+fn needs_rows(plan: &Arc<dyn ExecutionPlan>, mut below: bool) -> bool {
+    let passes = plan.is::<ProjectionExec>() || plan.is::<UnionExec>() || passes_rows(plan);
+    let keeps_order = plan.maintains_input_order();
+    below |= !passes && keeps_order.contains(&true);
+    let children = plan.children();
+    let ordered = plan.is::<SortExec>()
+        || plan.required_input_ordering().iter().any(Option::is_some)
+        || (children.is_empty() && plan.output_ordering().is_some());
+    if below && ordered {
+        return true;
     }
-    plan.maintains_input_order().contains(&true)
+    let mut children = children.into_iter().zip(keeps_order);
+    children.any(|(child, keeps)| (passes || keeps) && needs_rows(child, below))
 }
 
 /// The rows that a sort keeps.
@@ -281,6 +291,19 @@ mod tests {
             let plan = plan(&sql).await;
             assert_eq!(plan.matches("lim=[").count(), limited, "{sql}\n{plan}");
         }
+    }
+
+    /// The engine would move a sort without its limit below the join.
+    #[tokio::test]
+    async fn a_sort_over_a_join_keeps_its_limit() {
+        let plan = plan(&format!(
+            "select b.x from {T} join (select column1 id from (values (1), (3))) b2 \
+             on b2.id = t.id join (select column1 id, column2 x from (values (1, 2), (3, 4))) b \
+             on b.id = t.id order by b.x limit 1"
+        ))
+        .await;
+        assert!(plan.contains("SortExec: TopK(fetch=1)"), "{plan}");
+        assert!(!plan.contains("SortExec: expr"), "{plan}");
     }
 
     /// The outer limit stays above the window, and the filter keeps all its rows.
