@@ -841,3 +841,294 @@ fn a_repeated_key_is_one_key() {
         ),
     ]);
 }
+
+/// Recorded 2026-12-26.
+#[test]
+fn a_timestamp_ltz_is_printed_in_the_zone_of_the_session_that_reads_it() {
+    let (svc, t) = session();
+    for sql in [
+        "create table lz (l variant, a array, o object)",
+        "insert into lz select to_variant('2024-02-29 01:02:03.5'::timestamp_ltz), array_construct('2024-02-29 01:02:03.5'::timestamp_ltz, 1), object_construct('k', '2024-02-29 01:02:03.5'::timestamp_ltz)",
+        "alter session set timezone = 'Asia/Tokyo'",
+    ] {
+        svc.execute(&t, sql).unwrap();
+    }
+    let at = "2024-02-29 18:02:03.500 +0900";
+    for (sql, want) in [
+        (
+            "select l, a, o, max(l) from lz group by l, a, o",
+            format!("\"{at}\"|[\"{at}\",1]|{{\"k\": \"{at}\"}}|\"{at}\""),
+        ),
+        (
+            "select l::varchar, l || 'x', get(a, 0)::varchar from lz",
+            format!("{at}|{at}x|{at}"),
+        ),
+        (
+            "select to_json(l), to_json(o), a::varchar from lz",
+            format!("\"{at}\"|{{\"k\":\"{at}\"}}|[\"{at}\",1]"),
+        ),
+        ("select array_to_string(a, ',') from lz", format!("{at},1")),
+        (
+            "select strtok(l, ' ', 3), split(l, ' '), strtok_to_array(l, ' '), split_part(l, ' ', 3) from lz",
+            r#"+0900|["2024-02-29","18:02:03.500","+0900"]|["2024-02-29","18:02:03.500","+0900"]|+0900"#
+                .to_string(),
+        ),
+        (
+            "select to_json(object_agg(l, 1)), to_json(object_insert(o, l, 1)) from lz group by o, l",
+            format!("{{\"{at}\":1}}|{{\"{at}\":1,\"k\":\"{at}\"}}"),
+        ),
+        (
+            "select to_json(object_agg(l, 1) over ()), to_json(object_delete(object_construct(l::varchar, 1), l)) from lz",
+            format!("{{\"{at}\":1}}|{{}}"),
+        ),
+        (
+            "select l::object from lz",
+            format!("100071 Failed to cast variant value \"{at}\" to OBJECT"),
+        ),
+        (
+            "select coalesce(l, 'x'), upper(l), concat_ws('|', l, 'b'), greatest(l, 'x') from lz",
+            format!("{at}|{at}|{at}|b|x"),
+        ),
+        (
+            "select l like '%+0900', l in ('2024-02-29 18:02:03.500 +0900'), length(l)::varchar from lz",
+            "T|T|29".to_string(),
+        ),
+        (
+            "select 'a' r union all select l from lz order by 1",
+            format!("100078 String '{at}' is too long and would be truncated"),
+        ),
+        (
+            "select s from (select 'a'::varchar s union all select l from lz) order by 1",
+            format!("{at};a"),
+        ),
+        (
+            "select f.value::varchar from lz, lateral flatten(a) f where f.index = 0",
+            at.to_string(),
+        ),
+        (
+            "select l = to_variant('2024-02-29 18:02:03.5'::timestamp_ltz), l::timestamp_ntz::varchar from lz",
+            "T|2024-02-29 18:02:03.500".to_string(),
+        ),
+    ] {
+        assert_eq!(answer(&svc, &t, sql).replace("{  ", "{"), want, "{sql}");
+    }
+}
+
+/// Recorded 2026-12-26.
+#[test]
+fn as_number_rounds_to_its_scale() {
+    check(&[
+        (
+            "select as_number(v)::varchar, as_number(v, 5)::varchar, as_number(v, 5, 1)::varchar, as_decimal(v, 10, 2)::varchar from (select parse_json('12.55') v)",
+            "13|13|12.6|12.55",
+        ),
+        (
+            "select as_number(1.55::variant, 3, 1)::varchar, as_number((-1.55)::variant, 3, 1)::varchar, as_number(parse_json('1'), 38, 37)::varchar",
+            "1.6|-1.6|1.0000000000000000000000000000000000000",
+        ),
+        (
+            "select as_number(parse_json('\"1\"')), as_number(parse_json('1e1')), as_number(parse_json('null')), as_number(parse_json('true')), as_number(null::variant), as_number(parse_json('12345678901234567890123456789012345678901'))",
+            "-|-|-|-|-|-",
+        ),
+        (
+            "select as_number(parse_json('123456'), 3)",
+            "100046 Number out of representable range: type FIXED, value 123456",
+        ),
+        (
+            "select as_decimal(parse_json('99.96'), 3, 1)",
+            "100046 Number out of representable range: type FIXED, value 100.0",
+        ),
+        (
+            "select as_number(parse_json('123456789012345678901234567890123456789'))",
+            "100046 Number out of representable range: type FIXED, value 123456789012345678901234567890123456789",
+        ),
+        (
+            "select as_number(12)",
+            "001007 SQL compilation error:\ninvalid type [NUMBER(2,0)] for parameter 'AS_NUMBER(variantValue...)'",
+        ),
+        (
+            "select as_decimal(array_construct(1))",
+            "001007 SQL compilation error:\ninvalid type [ARRAY] for parameter 'AS_DECIMAL(variantValue...)'",
+        ),
+        (
+            "select as_number(null)",
+            "001007 SQL compilation error:\ninvalid type [NULL] for parameter 'AS_NUMBER(variantValue...)'",
+        ),
+        (
+            "select as_number(parse_json('1'), 39)",
+            "001008 SQL compilation error:\ninvalid value [39] for parameter 'AS_NUMBER(?, precision...)'",
+        ),
+        (
+            "select as_number(parse_json('1'), 5, 6)",
+            "001008 SQL compilation error:\ninvalid value [6] for parameter 'AS_NUMBER(?, ?, scale)'",
+        ),
+        (
+            "select as_number(parse_json('1'), 5, -1)",
+            "001008 SQL compilation error:\ninvalid value [-1] for parameter 'AS_NUMBER(?, ?, scale)'",
+        ),
+        (
+            "select as_number(parse_json('1'), '5')",
+            "001016 SQL compilation error:\nargument 2 to function AS_NUMBER needs to be an integer, found: ''5''",
+        ),
+        (
+            "select as_number(parse_json('1'), null)",
+            "001016 SQL compilation error:\nargument 2 to function AS_NUMBER needs to be an integer, found: 'null'",
+        ),
+        (
+            "select as_number(parse_json('1'), n) from (select n from (select 5 n union all select 6))",
+            "001015 SQL compilation error:\nargument 2 to function AS_NUMBER needs to be constant, found 'N'",
+        ),
+        (
+            "select as_number()",
+            "000938 SQL compilation error: error line 0 at position 0\nnot enough arguments for function [AS_NUMBER], expected 1, got 0",
+        ),
+        (
+            "select as_number(parse_json('1'), 5, 1, 1)",
+            "000939 SQL compilation error: error line 0 at position 0\ntoo many arguments for function [AS_NUMBER], expected 3, got 4",
+        ),
+    ]);
+}
+
+/// Recorded 2026-12-26.
+#[test]
+fn split_to_table_gives_a_row_for_each_part() {
+    const COLUMNS: &str = "select seq::varchar, index::varchar, value from";
+    let (svc, t) = session();
+    for sql in [
+        "create table st (id int, x varchar, d varchar)",
+        "insert into st values (1, 'a,b', ','), (2, '', ','), (3, null, ','), (4, 'z-z', '-')",
+    ] {
+        svc.execute(&t, sql).unwrap();
+    }
+    let error = |what: &str| format!("SQL compilation error:\n{what}");
+    for (sql, want) in [
+        (format!("{COLUMNS} table(split_to_table('a.b..c', '.'))"), "1|1|a;1|2|b;1|3|;1|4|c".to_string()),
+        (format!("{COLUMNS} table(split_to_table('a--b--', '--'))"), "1|1|a;1|2|b;1|3|".into()),
+        (format!("{COLUMNS} table(split_to_table('abc', ''))"), "1|1|abc".into()),
+        (format!("{COLUMNS} table(strtok_split_to_table('a.b,,c', '.,'))"), "1|1|a;1|2|b;1|3|c".into()),
+        (format!("{COLUMNS} table(strtok_split_to_table('a b', ''))"), "1|1|a b".into()),
+        (format!("{COLUMNS} table(strtok_split_to_table(' a b '))"), "1|1|a;1|2|b".into()),
+        ("select count(*)::varchar from table(split_to_table('a,b', null))".into(), "0".into()),
+        (
+            "select st.id::varchar, s.seq::varchar, s.index::varchar, s.value from st, lateral split_to_table(st.x, ',') s order by st.id, s.index".into(),
+            "1|1|1|a;1|1|2|b;2|2|1|;4|4|1|z-z".into(),
+        ),
+        (
+            "select st.x, s.value from st, table(split_to_table(st.x, st.d)) s where st.id <> 2 order by 1, 2".into(),
+            "a,b|a;a,b|b;z-z|z;z-z|z".into(),
+        ),
+        (
+            "select st.id::varchar, s.value from st left join lateral split_to_table(st.x, ',') s order by 1, 2".into(),
+            "1|a;1|b;2|;4|z-z".into(),
+        ),
+        (
+            "select value from table(split_to_table(123, '2'))".into(),
+            format!("001007 {}", error("invalid type [NUMBER(3,0)] for parameter '1'")),
+        ),
+        (
+            "select value from table(split_to_table('a,b', 1))".into(),
+            format!("001007 {}", error("invalid type [NUMBER(1,0)] for parameter '2'")),
+        ),
+        (
+            "select value from table(split_to_table(parse_json('\"a,b\"'), ','))".into(),
+            format!("001007 {}", error("invalid type [VARIANT] for parameter '1'")),
+        ),
+        (
+            "select value from table(split_to_table())".into(),
+            "000938 SQL compilation error: error line 1 at position 24\nnot enough arguments for function [split_to_table], expected 1, got 0".into(),
+        ),
+        (
+            "select value from table(strtok_split_to_table('a', ',', 1))".into(),
+            "000939 SQL compilation error: error line 1 at position 24\ntoo many arguments for function [strtok_split_to_table] expected 2, got 3".into(),
+        ),
+        (
+            "select value from table(split_to_table(input => 'a,b', delimiter => ','))".into(),
+            "000937 SQL compilation error: error line 1 at position 24\ninvalid argument for function [split_to_table] unexpected argument [DELIMITER] at position 2,".into(),
+        ),
+        ("select value from table(split_to_table('abc'))".into(), "000938 SQL compilation error: error line 0 at position -1\nnot enough arguments for function [SPLIT('abc' AS \"1\")], expected 2, got 1".into()),
+        (
+            "select t.i from (select 1 i, 'a,b' x) t, lateral split_to_table(t.x, ',') s cross join (select 1 k) u".into(),
+            format!("001072 {}", error("Lateral View cannot be on the left side of join")),
+        ),
+        ("select key from table(split_to_table('a', 'r'))".into(), "000904 SQL compilation error: error line 0 at position 0\ninvalid identifier 'KEY'".into()),
+        ("select value from table(split_to_table(random()::varchar, '.'))".into(), "SNOWMOCK-0001 FLATTEN or SPLIT_TO_TABLE of a value that changes each time it is read is not supported by snowmock yet".into()),
+    ] {
+        assert_eq!(answer(&svc, &t, &sql), want, "{sql}");
+    }
+}
+
+/// Recorded 2026-12-26.
+#[test]
+fn seq_numbers_the_input_of_each_call() {
+    check(&[
+        (
+            "create table my_split_to_table (id int, s varchar, v variant)",
+            "Table MY_SPLIT_TO_TABLE successfully created.",
+        ),
+        (
+            "insert into my_split_to_table select column1, column2, split(column2, ',') from values (1, 'a,b'), (2, 'c'), (3, 'd,b')",
+            "Number { unscaled: 3, scale: 0 }",
+        ),
+        (
+            "select a.seq::varchar, b.seq::varchar from table(split_to_table('a,b', ',')) a, table(split_to_table('c', ',')) b",
+            "1|1;1|1",
+        ),
+        (
+            "select a.seq::varchar, b.seq::varchar from table(flatten([1, 2])) a, table(flatten([3])) b",
+            "1|1;1|1",
+        ),
+        (
+            "select t.id::varchar, a.seq::varchar, u.seq::varchar, u.value from my_split_to_table t, lateral split_to_table(t.s, ',') a, lateral split_to_table(a.value, ',') u order by 1, 2, 3",
+            "1|1|1|a;1|1|2|b;2|2|3|c;3|3|4|d;3|3|5|b",
+        ),
+        (
+            "select t.id::varchar, a.seq::varchar, u.seq::varchar from my_split_to_table t, lateral flatten(split(t.s, ',')) a, lateral flatten(array_construct(a.value)) u order by 1, 2, 3",
+            "1|1|1;1|1|2;2|2|3;3|3|4;3|3|5",
+        ),
+        // Only a call can't be in the input of a FLATTEN, not a name like it.
+        (
+            "select f.value::varchar from table(flatten(input => (select v from my_split_to_table where id = 1))) f",
+            "a;b",
+        ),
+        (
+            "select f.value::varchar from table(flatten(input => (select parse_json('[\"flatten\"]')))) f",
+            "flatten",
+        ),
+        (
+            "select id from my_split_to_table t where exists (select 1 from table(split_to_table(t.s, ',')) x where x.value = 'b')",
+            "002031 SQL compilation error:\nUnsupported subquery type cannot be evaluated",
+        ),
+    ]);
+}
+
+/// Recorded 2026-12-26: the output format of the reading session, in its zone.
+#[test]
+fn a_timestamp_ltz_has_the_format_and_the_zone_of_the_session_that_reads_it() {
+    let (svc, t) = session();
+    for sql in [
+        "create table lz (v variant, a array)",
+        "insert into lz select '2024-07-01 12:00:00 +0000'::timestamp_ltz::variant, array_construct('2024-07-01 12:00:00 +0000'::timestamp_ltz)",
+        "alter session set timezone = 'Asia/Tokyo', timestamp_ltz_output_format = 'YYYY/MM/DD HH24:MI TZH:TZM'",
+    ] {
+        svc.execute(&t, sql).unwrap();
+    }
+    let at = "2024/07/01 21:00 +09:00";
+    for (sql, want) in [
+        ("select v, a from lz", format!("\"{at}\"|[\"{at}\"]")),
+        (
+            "select v::varchar, to_json(a), array_to_string(a, ','), v || '!' from lz",
+            format!("{at}|[\"{at}\"]|{at}|{at}!"),
+        ),
+        (
+            "select v = '2024/07/01 21:00 +09:00', split(v, ' ')[1]::varchar from lz",
+            "T|21:00".to_string(),
+        ),
+    ] {
+        assert_eq!(answer(&svc, &t, sql), want, "{sql}");
+    }
+    // Written to a column of text.
+    svc.execute(&t, "create table texts (s varchar)").unwrap();
+    svc.execute(&t, "insert into texts select v from lz")
+        .unwrap();
+    assert_eq!(answer(&svc, &t, "select s from texts"), at);
+}

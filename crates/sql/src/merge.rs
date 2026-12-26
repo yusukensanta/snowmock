@@ -376,7 +376,7 @@ const VOLATILE: [&str; 11] = [
 
 /// Whether a part of the statement can have another value when it is
 /// computed again.
-fn is_volatile(tree: &impl Visit) -> bool {
+pub(crate) fn is_volatile(tree: &impl Visit) -> bool {
     struct Volatile;
     impl sqlparser::ast::Visitor for Volatile {
         type Break = ();
