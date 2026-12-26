@@ -137,3 +137,14 @@ def test_a_backslash_in_a_bound_pattern_is_text(server_side):
         ("a\\xb", "a\\%b", True),
     ]:
         assert cur.execute("select ? like ?", (value, pattern)).fetchall() == [(want,)]
+
+
+@pytest.mark.parametrize("server_side", ["qmark"], indirect=True)
+def test_binds_inside_the_new_aggregates(server_side):
+    # The engine gets a copy of these arguments, but the bind is one.
+    sql = """select ratio_to_report(column1 * ?) over () r, column1 + ? n
+             from values (1), (3) order by 1"""
+    assert server_side.execute(sql, (2, 10)).fetchall() == [(Decimal("0.250000"), 11), (Decimal("0.750000"), 13)]
+    sql = """select percentile_disc(0.5) within group (order by column1 * ?), listagg(column1, ?)
+             within group (order by column1) from values (1), (3)"""
+    assert server_side.execute(sql, (2, "-")).fetchall() == [(2, "1-3")]

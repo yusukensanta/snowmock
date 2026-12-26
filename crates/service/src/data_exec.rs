@@ -14,7 +14,7 @@
 use snowmock_catalog::show;
 use snowmock_catalog::{
     CatalogObject, ColumnDef, ColumnStats, CreateMode, Created, LoadedFile, PartitionMeta, Table,
-    already_exists, model::does_not_exist, sequence,
+    already_exists, model::does_not_exist, sequence, typed,
 };
 use snowmock_core::stack::{self, on_own_stack, on_stack};
 use snowmock_core::types::{MAX_BINARY_LENGTH, MAX_VARCHAR_LENGTH};
@@ -30,6 +30,8 @@ use snowmock_storage::PartitionInfo;
 
 use crate::catalog_exec::{CatalogExec, Output};
 use crate::info_schema::{missing, no_privileges};
+use crate::stage_exec::Unseen;
+use crate::table_writes::TableWrites;
 use crate::txn::Writes;
 use crate::views::{self, Expanded, Full, Views};
 use crate::{Bind, Column};
@@ -519,12 +521,21 @@ impl CatalogExec<'_> {
                 ),
             ));
         };
-        let columns = self.view_columns(&view, &full)?;
+        // Those of the `CREATE VIEW`, as Snowflake shows them also when the
+        // query gives others now.
+        let columns = match typed::view_columns(&view)? {
+            Some(columns) => columns,
+            None => self.view_columns(&view, &full)?,
+        };
         Ok(Output::show(show::describe_columns(&columns)))
     }
 
     /// The columns of a view as its query gives them now.
-    fn view_columns(&self, view: &CatalogObject, name: &Full) -> SfResult<Vec<ColumnDef>> {
+    pub(crate) fn view_columns(
+        &self,
+        view: &CatalogObject,
+        name: &Full,
+    ) -> SfResult<Vec<ColumnDef>> {
         let quoted = name.each_ref().map(|part| part.replace('"', "\"\""));
         let Compiled::Query(query) =
             snowmock_sql::compile(&format!("SELECT * FROM \"{}\"", quoted.join("\".\"")))?
@@ -697,6 +708,7 @@ impl CatalogExec<'_> {
             columns: definitions,
             constraints: Vec::new(),
             changed: Some(self.changed()),
+            settings: snowmock_catalog::TableSettings::default(),
         };
         // A wrong default or key is found before the query is even read
         // (recorded 2026-12-26). What they refer to can change meanwhile, so
@@ -721,6 +733,8 @@ impl CatalogExec<'_> {
         if !has_types {
             table.columns = named_columns(described, &names)?;
         }
+        // Against the new columns, before the query runs.
+        self.set_options(&mut table)?;
         // Now, not when the catalog stores it: the partitions carry the ids.
         table.assign_column_ids();
         let full = [&table.database, &table.schema, &table.name].map(Clone::clone);
@@ -761,7 +775,7 @@ impl CatalogExec<'_> {
             self.insert_target(table)?,
             columns,
             source,
-            &Rows::Add(Vec::new()),
+            &Rows::Add(Vec::new(), None),
         )
     }
 
@@ -772,11 +786,11 @@ impl CatalogExec<'_> {
         table: &Table,
         columns: &[String],
         source: SqlQuery,
-        loads: Vec<LoadedFile>,
+        (loads, unseen): (Vec<LoadedFile>, Option<&Unseen>),
     ) -> SfResult<()> {
         let name = [&table.database, &table.schema, &table.name].map(Clone::clone);
         if let Some(found) = self.read_again(table, &name, |name| self.insert_target(name))? {
-            self.insert(found, columns, source, &Rows::Add(loads))?;
+            self.insert(found, columns, source, &Rows::Add(loads, unseen))?;
         }
         Ok(())
     }
@@ -799,7 +813,7 @@ impl CatalogExec<'_> {
 
     /// The name that `table`, which the statement has read, has now. `None`
     /// when it is gone, also when another one has its name.
-    fn name_now(&self, table: &Table) -> SfResult<Option<[String; 3]>> {
+    pub(crate) fn name_now(&self, table: &Table) -> SfResult<Option<[String; 3]>> {
         let name = (&*table.database, &*table.schema, &*table.name);
         if let Some(now) = sequence::table_now(self.store, name, table.created_on)? {
             return Ok(Some([now.database, now.schema, now.name]));
@@ -814,6 +828,65 @@ impl CatalogExec<'_> {
             }
         }
         Ok(None)
+    }
+
+    /// Lets this statement alone change `found`, until the guard is dropped,
+    /// and reads the table anew if another one had it meanwhile. The
+    /// statement's turn as a large one ends while it waits: the statement it
+    /// waits for can need one.
+    fn hold_table(
+        &self,
+        found: (Table, TableInput),
+        read: impl FnOnce(&ObjName) -> SfResult<(Table, TableInput)>,
+    ) -> SfResult<((Table, TableInput), TableWrites)> {
+        let turn = self.turn.take();
+        let had_turn = turn.is_some();
+        drop(turn);
+        let (held, waited) = TableWrites::hold(self.large, found.0.created_on);
+        if had_turn {
+            self.take_turn();
+        }
+        // It can also have changed between the read and now.
+        let name = &found.0;
+        let current = self
+            .store
+            .partitions((&name.database, &name.schema, &name.name))?;
+        let stale = waited
+            || !current
+                .iter()
+                .map(|p| &p.path)
+                .eq(found.1.partitions.iter().map(|p| &p.path));
+        // One that is gone by now is written to nowhere.
+        let now = if stale {
+            self.read_again(&found.0, &found.1.name, read)?
+        } else {
+            None
+        };
+        Ok((now.unwrap_or(found), held))
+    }
+
+    /// Writes `parts` in place of the partitions with the paths `read`; false
+    /// when the table has others by now, and nothing is written. On the `last`
+    /// attempt rows that were added meanwhile don't count: they stay, behind
+    /// `parts`, as if the statement had run before they were added. Call it
+    /// while no other session can write.
+    fn replace_read(
+        &self,
+        name: (&str, &str, &str),
+        read: Option<&[String]>,
+        mut parts: Vec<PartitionMeta>,
+        last: bool,
+    ) -> SfResult<bool> {
+        let Some(read) = read.filter(|_| last) else {
+            return self.store.replace_partitions(name, read, parts);
+        };
+        let current = self.store.partitions(name)?;
+        let paths: Vec<String> = current.iter().map(|p| p.path.clone()).collect();
+        if !read.iter().all(|path| paths.contains(path)) {
+            return Ok(false);
+        }
+        parts.extend(current.into_iter().filter(|p| !read.contains(&p.path)));
+        self.store.replace_partitions(name, Some(&paths), parts)
     }
 
     /// Runs `write` for `table`, which the statement has read, by the name that
@@ -859,9 +932,15 @@ impl CatalogExec<'_> {
         let again = (how.replace() && !bound.tables().is_empty()).then(|| bound.clone());
         let mut next = Some(bound);
         let mut found = found;
-        for _ in 0..CHANGE_ATTEMPTS {
+        let mut _held = None;
+        if again.is_some() {
+            let (now, held) = self.hold_table(found, |name| self.insert_target(name))?;
+            (found, _held) = (now, Some(held));
+        }
+        for attempt in 1..=CHANGE_ATTEMPTS {
             let Some(bound) = next.take() else { break };
-            let (written, done) = self.write_rows(&found, columns, bound, how)?;
+            let last = attempt == CHANGE_ATTEMPTS;
+            let (written, done) = self.write_rows(&found, columns, bound, how, last)?;
             if written {
                 return Ok(done);
             }
@@ -885,6 +964,7 @@ impl CatalogExec<'_> {
         columns: &[String],
         bound: SqlQuery,
         how: &Rows,
+        last: bool,
     ) -> SfResult<(bool, Output)> {
         let mut positions = column_positions(target, columns)?;
         let bound = self
@@ -939,12 +1019,21 @@ impl CatalogExec<'_> {
             match how {
                 Rows::Replace => {
                     let read = read.as_deref();
-                    if !self.store.replace_partitions(name, read, parts)? {
+                    // Rows that are kept can be a COPY's, and the history that
+                    // names its files is emptied below.
+                    let last = last && self.store.loads(name)?.is_empty();
+                    if !self.replace_read(name, read, parts, last)? {
                         return Ok(false);
                     }
                     self.store.clear_loads(name)?;
                 }
-                Rows::Add(loads) => {
+                Rows::Add(loads, unseen) => {
+                    // The COPY sees this and starts again.
+                    if let Some(unseen) = unseen
+                        && unseen.look(self.store, name)?
+                    {
+                        return Ok(true);
+                    }
                     self.store.add_partitions(name, parts)?;
                     if !loads.is_empty() {
                         self.store.record_loads(name, loads.clone())?;
@@ -1101,14 +1190,15 @@ impl CatalogExec<'_> {
 
 /// What an `INSERT` does with its rows.
 #[derive(Debug)]
-pub(crate) enum Rows {
-    /// Adds them, for a `COPY` with the files that they come from.
-    Add(Vec<LoadedFile>),
+pub(crate) enum Rows<'a> {
+    /// Adds them, for a `COPY` with the files that they come from, unless one
+    /// of those that must be new isn't by now.
+    Add(Vec<LoadedFile>, Option<&'a Unseen>),
     /// `OVERWRITE`: they take the place of the table's.
     Replace,
 }
 
-impl Rows {
+impl Rows<'_> {
     const fn replace(&self) -> bool {
         matches!(self, Self::Replace)
     }
@@ -1153,7 +1243,7 @@ fn partition_paths(input: &TableInput) -> Vec<String> {
 
 /// How often a statement that rewrites the table it reads starts again because the table changed
 /// under it.
-const CHANGE_ATTEMPTS: usize = 16;
+pub(crate) const CHANGE_ATTEMPTS: usize = 16;
 
 /// The table of `input` for the engine to write to, with its name as
 /// Snowflake's errors show it.

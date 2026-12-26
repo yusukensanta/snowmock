@@ -395,12 +395,22 @@ pub fn show_tables(
                 Value::text(&t.schema),
                 Value::text(t.kind.as_show_kind()),
                 Value::text(t.comment.unwrap_or_default()),
-                Value::text(""),
+                Value::text(t.settings.cluster_by.as_deref().unwrap_or_default()),
                 total(|p| p.row_count),
                 total(|p| p.bytes),
                 Value::text(&t.owner),
-                Value::text(RETENTION),
-                Value::text("OFF"),
+                Value::text(
+                    t.settings
+                        .retention_days
+                        .map_or_else(|| RETENTION.to_string(), |days| days.to_string()),
+                ),
+                Value::text(
+                    if t.settings.cluster_by.is_some() && !t.settings.recluster_suspended {
+                        "ON"
+                    } else {
+                        "OFF"
+                    },
+                ),
                 Value::text("OFF"),
                 Value::text("OFF"),
                 Value::Null,
