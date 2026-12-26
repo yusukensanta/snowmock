@@ -1172,6 +1172,14 @@ fn infer_schema(s: &mut Scanner<'_>) -> Option<Compiled> {
     let format = argument(s, "FILE_FORMAT")?;
     tok(s, Tok::RParen)?;
     tok(s, Tok::RParen)?;
+    // Snowpark's order, which the rows are in already: each has its own
+    // `ORDER_ID`.
+    if !names_and_types && s.eat_word("ORDER") {
+        word(s, "BY")?;
+        word(s, "ORDER_ID")?;
+        tok(s, Tok::Comma)?;
+        word(s, "COLUMN_NAME")?;
+    }
     s.done().then_some(Compiled::InferSchema(InferSchema {
         location,
         format,
@@ -1657,8 +1665,17 @@ mod tests {
                 names_and_types: false,
             })
         );
+        // What Snowpark sends.
+        assert!(matches!(
+            compiled(
+                "SELECT  * FROM TABLE (INFER_SCHEMA(LOCATION  => '@s', FILE_FORMAT  => 'ff')) ORDER BY ORDER_ID, COLUMN_NAME"
+            ),
+            Compiled::InferSchema(_)
+        ));
         // Any other statement goes to the query parser.
         for sql in [
+            "SELECT * FROM TABLE(INFER_SCHEMA(LOCATION => '@s', FILE_FORMAT => 'ff')) ORDER BY ORDER_ID, COLUMN_NAME DESC",
+            "SELECT * FROM TABLE(INFER_SCHEMA(LOCATION => '@s', FILE_FORMAT => 'ff')) ORDER BY COLUMN_NAME",
             "SELECT * FROM t",
             "SELECT column_name FROM TABLE(INFER_SCHEMA(LOCATION => '@s', FILE_FORMAT => 'ff'))",
             "SELECT * FROM TABLE(INFER_SCHEMA(LOCATION => '@s', FILE_FORMAT => 'ff')) WHERE 1 = 1",

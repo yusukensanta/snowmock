@@ -145,3 +145,12 @@ def test_describe(emp):
     assert rows["count"] == (4.0, "3", 3.0)
     assert rows["mean"] == (2.5, None, 200.0)
     assert rows["max"] == (4.0, "c", 300.0)
+
+
+def test_read_parquet_without_a_schema(session, tmp_path):
+    pd.DataFrame({"id": [1, 2], "Name": ["x", None]}).to_parquet(tmp_path / "a.parquet")
+    session.sql("create stage st").collect()
+    session.file.put(str(tmp_path / "a.parquet"), "@st", auto_compress=False)
+    frame = session.read.parquet("@st/a.parquet")
+    assert frame.columns == ['"id"', '"Name"']
+    assert frame.collect() == [Row(id=1, Name="x"), Row(id=2, Name=None)]
