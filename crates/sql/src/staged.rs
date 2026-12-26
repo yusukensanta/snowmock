@@ -30,6 +30,7 @@ use crate::query::{
 };
 use crate::stage::MAX_FIELD;
 use crate::stage::source::{StagedSource, is_staged, staged_source};
+use crate::staged_source::{OWN, stands_for, with_fields};
 use crate::unnamed::HIDDEN;
 
 /// The columns of a staged file besides its fields.
@@ -177,7 +178,7 @@ pub(crate) fn reads(query: &Query) -> bool {
 }
 
 /// The `n` of a name `$n`.
-pub(crate) fn number(name: &str) -> Option<usize> {
+fn number(name: &str) -> Option<usize> {
     let digits = name.strip_prefix('$')?;
     let all = !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit());
     all.then(|| digits.parse().unwrap_or(usize::MAX))
@@ -242,6 +243,8 @@ struct Source {
     /// The table's name, for a table without an alias.
     table: Option<ObjectName>,
     columns: Columns,
+    /// Whether it is a subquery that stands for staged files in a `MERGE`.
+    stands_for: bool,
 }
 
 /// Whether a source has a column.
@@ -262,6 +265,11 @@ impl Source {
             Columns::Staged(index) => Some(index),
             _ => None,
         }
+    }
+
+    /// Whether it is a staged location itself.
+    fn is_location(&self) -> bool {
+        self.staged().is_some() && !self.stands_for
     }
 
     fn has(&self, name: &str) -> Has {
@@ -445,6 +453,8 @@ impl Resolver<'_> {
     fn source(&mut self, factor: &mut TableFactor) -> SfResult<Source> {
         let at = std::ptr::from_ref(&*factor);
         let mut table = None;
+        let location = stands_for(factor);
+        let is_subquery = location.is_some();
         let (alias, mut columns) = match factor {
             TableFactor::Table {
                 name, alias, args, ..
@@ -480,10 +490,11 @@ impl Resolver<'_> {
                     let number = UNNAMED + self.unnamed;
                     *alias = Some(named(&format!("{HIDDEN}{number}")));
                 }
-                (
-                    alias.clone(),
-                    known_columns(&subquery.body).map_or(Columns::Unknown, Columns::Known),
-                )
+                let columns = match location {
+                    Some(name) => Columns::Staged(self.staged(name)?),
+                    None => known_columns(&subquery.body).map_or(Columns::Unknown, Columns::Known),
+                };
+                (alias.clone(), columns)
             }
             _ => (None, Columns::Unknown),
         };
@@ -504,6 +515,7 @@ impl Resolver<'_> {
             name,
             table,
             columns,
+            stands_for: is_subquery,
         })
     }
 
@@ -521,7 +533,7 @@ impl Resolver<'_> {
             let input = flattened(factor).map(|(q, n)| (q.map(str::to_string), n.to_string()));
             inputs.push(input);
         }
-        if sources.iter().any(|s| s.staged().is_some()) {
+        if sources.iter().any(Source::is_location) {
             for (at, source) in sources.iter().enumerate() {
                 let Some(name) = &source.name else { continue };
                 let same = |other: &Source| other.is(&name.value);
@@ -561,7 +573,7 @@ impl Resolver<'_> {
     /// can have, because all are staged files. Elsewhere such a name can be
     /// another thing than a column (`DATEADD(day, …)`); the engine knows.
     fn check_items(&self, select: &Select) -> SfResult<()> {
-        let only_staged = |f: &Frame| f.visible().iter().all(|s| s.staged().is_some());
+        let only_staged = |f: &Frame| f.visible().iter().all(Source::is_location);
         let mut around = self.frames.iter();
         if !around.all(only_staged) || self.frames.iter().all(|f| f.visible().is_empty()) {
             return Ok(());
@@ -620,6 +632,10 @@ impl Resolver<'_> {
                 };
                 match source.has(&name.value) {
                     Has::Yes => source,
+                    // A column of the MERGE's query.
+                    Has::No if source.stands_for && name.value.starts_with(OWN) => {
+                        return Ok(None);
+                    }
                     Has::No if source.staged().is_some() || field.is_some() => {
                         return Err(invalid_identifier(&written(), start));
                     }
@@ -1000,6 +1016,8 @@ impl SqlQuery {
         if let ControlFlow::Break(e) = VisitMut::visit(&mut *out.query, &mut resolver) {
             return Err(e);
         }
-        Ok((out, resolver.found))
+        let found = resolver.found;
+        with_fields(&mut out.query, &found);
+        Ok((out, found))
     }
 }

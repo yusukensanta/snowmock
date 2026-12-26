@@ -3,24 +3,25 @@
 //!
 //! The query of an `UPDATE` or a `DELETE` has its sources where the statement's
 //! names are read, so `staged.rs` finds the columns. That of a `MERGE` takes
-//! `x.*` of its source, and a `*` has nothing to show of a location. So the
-//! location becomes a subquery there, `(SELECT x.$1 AS "$1", … FROM @s x) x`,
-//! with the columns that the statement reads.
+//! `x.*` of its source, more than once, and a `*` has nothing to show of a
+//! location. So the location becomes a subquery there. While the names are
+//! resolved, that subquery and those that take all of its columns count as the
+//! location itself, which has every `$n`. Only then is it known which fields are
+//! read, and the subquery gets them: `(SELECT x."$1" AS "$1", … FROM @s x) x`.
 
-use std::collections::BTreeSet;
 use std::ops::ControlFlow;
 
 use snowmock_core::{SfError, SfResult};
 use sqlparser::ast::{
-    Expr, Ident, Query, SetExpr, Statement, TableAlias, TableFactor, TableWithJoins, Value, Visit,
-    Visitor,
+    Expr, Ident, Query, Select, SelectItem, SetExpr, Statement, TableAlias, TableFactor,
+    TableWithJoins, VisitMut, VisitorMut,
 };
 
 use crate::limits;
-use crate::names::{ObjName, canon};
+use crate::names::ObjName;
 use crate::query::parts;
 use crate::stage::source::is_staged;
-use crate::staged::{DEFAULT_ALIAS, METADATA, number};
+use crate::staged::{DEFAULT_ALIAS, StagedRead};
 
 /// Whether `factor` is a staged location.
 pub(crate) fn is_location(factor: &TableFactor) -> bool {
@@ -75,99 +76,17 @@ pub(crate) fn name_locations(sources: &mut [TableWithJoins]) {
     }
 }
 
-/// The fields and `METADATA$` columns that expressions read of the source
-/// `alias`: those with its name before them, and those without a name that can
-/// be its own. None may be missing: `$3` would be the third of the columns that
-/// were found. One too many does no harm.
-struct Read {
-    alias: String,
-    /// For each subquery that the cursor is in, whether it reads a location,
-    /// which has every `$n` itself.
-    subqueries: Vec<bool>,
-    columns: BTreeSet<String>,
-}
+/// The column that marks the subquery which stands for a location. The query's
+/// columns of the location are put beside it once they are known.
+const MARKER: &str = "__SNOWMOCK_FIELDS";
 
-/// Whether a location is among the sources of the `SELECT` that `query` is.
-fn reads_location(query: &Query) -> bool {
-    let SetExpr::Select(select) = query.body.as_ref() else {
-        return false;
-    };
-    select.from.iter().any(|tables| {
-        let joined = tables.joins.iter().map(|join| &join.relation);
-        std::iter::once(&tables.relation)
-            .chain(joined)
-            .any(is_location)
-    })
-}
+/// What the names of the columns that a `MERGE`'s query has of its own start with.
+pub(crate) const OWN: &str = "__SNOWMOCK_";
 
-impl Read {
-    fn add(&mut self, name: &str) {
-        if number(name).is_some() || METADATA.contains(&name) {
-            self.columns.insert(name.to_string());
-        }
-    }
-}
-
-impl Visitor for Read {
-    type Break = ();
-
-    fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
-        self.subqueries.push(reads_location(query));
-        ControlFlow::Continue(())
-    }
-
-    fn post_visit_query(&mut self, _: &Query) -> ControlFlow<()> {
-        self.subqueries.pop();
-        ControlFlow::Continue(())
-    }
-
-    fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
-        let own = !self.subqueries.contains(&true);
-        match expr {
-            Expr::CompoundIdentifier(ids) => {
-                if let [qualifier, name] = ids.as_slice()
-                    && canon(qualifier) == self.alias
-                {
-                    self.add(&canon(name));
-                }
-            }
-            Expr::Identifier(name) if own => self.add(&canon(name)),
-            Expr::Value(value) if own => {
-                if let Value::Placeholder(name) = &value.value {
-                    self.add(name);
-                }
-            }
-            _ => {}
-        }
-        ControlFlow::Continue(())
-    }
-}
-
-/// The location `source`, whose name is `alias`, as a subquery with the columns
-/// that `expressions` read of it.
-pub(crate) fn as_subquery<'a>(
-    source: &TableFactor,
-    alias: &Ident,
-    expressions: impl Iterator<Item = &'a Expr>,
-) -> SfResult<TableFactor> {
-    let mut read = Read {
-        alias: canon(alias),
-        subqueries: Vec::new(),
-        columns: BTreeSet::new(),
-    };
-    for expr in expressions {
-        let _ = Visit::visit(expr, &mut read);
-    }
-    if read.columns.is_empty() {
-        // The rows count, whatever is in them.
-        read.add("METADATA$FILE_ROW_NUMBER");
-    }
-    let items: Vec<String> = read
-        .columns
-        .iter()
-        .map(|name| format!("{alias}.\"{name}\" AS \"{name}\""))
-        .collect();
-    let text = format!("SELECT {} FROM {source}", items.join(", "));
+/// The location `source`, whose name is `alias`, as a subquery whose columns
+/// [`with_fields`] fills in.
+pub(crate) fn as_subquery(source: &TableFactor, alias: &Ident) -> SfResult<TableFactor> {
+    let text = format!("SELECT TRUE AS \"{MARKER}\" FROM {source}");
     let Some(Statement::Query(subquery)) = limits::parse(&text)?.pop() else {
         return Err(SfError::internal("the subquery of a staged location"));
     };
@@ -182,4 +101,72 @@ pub(crate) fn as_subquery<'a>(
         }),
         sample: None,
     })
+}
+
+fn is_marked(select: &Select) -> bool {
+    matches!(select.projection.first(), Some(SelectItem::ExprWithAlias { alias, .. })
+        if alias.value == MARKER)
+}
+
+/// The first `SELECT` of a query.
+fn first_select(body: &SetExpr) -> Option<&Select> {
+    match body {
+        SetExpr::Select(select) => Some(select),
+        SetExpr::SetOperation { left, .. } => first_select(left),
+        SetExpr::Query(query) => first_select(&query.body),
+        _ => None,
+    }
+}
+
+/// The location that a subquery of a `MERGE`'s query stands for: the one that
+/// [`as_subquery`] made, or one that takes all columns of such a subquery.
+pub(crate) fn stands_for(factor: &TableFactor) -> Option<ObjName> {
+    let TableFactor::Derived { subquery, .. } = factor else {
+        return None;
+    };
+    let select = first_select(&subquery.body)?;
+    let from = &select.from.first()?.relation;
+    if is_marked(select) {
+        return match from {
+            TableFactor::Table { name, .. } => Some(ObjName(parts(name))),
+            _ => None,
+        };
+    }
+    match select.projection.first()? {
+        SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..) => stands_for(from),
+        _ => None,
+    }
+}
+
+/// Gives the subqueries that [`as_subquery`] made the columns that the query
+/// reads of their locations.
+pub(crate) fn with_fields(query: &mut Query, reads: &[StagedRead]) {
+    struct Fill<'a>(&'a [StagedRead]);
+    impl VisitorMut for Fill<'_> {
+        type Break = ();
+
+        fn pre_visit_select(&mut self, select: &mut Select) -> ControlFlow<()> {
+            if is_marked(select)
+                && let Some(TableFactor::Table {
+                    name,
+                    alias: Some(alias),
+                    ..
+                }) = select.from.first().map(|tables| &tables.relation)
+                && let Some(read) = self.0.iter().find(|r| r.name.0 == parts(name))
+            {
+                let fields = read.fields.iter().map(|n| format!("${n}"));
+                let names = fields.chain(read.metadata.iter().map(ToString::to_string));
+                let items = names.map(|name| {
+                    let name = Ident::with_quote('"', name);
+                    SelectItem::ExprWithAlias {
+                        expr: Expr::CompoundIdentifier(vec![alias.name.clone(), name.clone()]),
+                        alias: name,
+                    }
+                });
+                select.projection.extend(items);
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    let _ = VisitMut::visit(query, &mut Fill(reads));
 }

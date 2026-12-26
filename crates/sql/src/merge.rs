@@ -1082,10 +1082,7 @@ impl Parts {
                 ));
             }
             let alias = source_qualifier(self.source()?)?;
-            let read = clauses
-                .iter()
-                .flat_map(|c| c.condition.iter().chain(&c.values));
-            let subquery = as_subquery(self.source()?, &alias, self.on.iter().chain(read))?;
+            let subquery = as_subquery(self.source()?, &alias)?;
             self.sources = vec![TableWithJoins {
                 relation: subquery,
                 joins: Vec::new(),

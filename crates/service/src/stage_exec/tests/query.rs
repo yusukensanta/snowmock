@@ -468,53 +468,88 @@ fn a_merge_takes_its_rows_from_a_location() {
     check_changes(&changed(), &cases);
 }
 
-/// A `$n` without a name in a subquery is the field, not the n-th of the
-/// columns that the statement reads.
+/// A `MERGE` finds the same rows as the `DELETE` with its condition, wherever a
+/// name without a source stands.
 #[test]
-fn a_subquery_of_a_merge_reads_the_field_of_the_location() {
+fn a_merge_reads_a_location_as_a_delete_does() {
     let f = changed();
     f.put("PUT file:///w.csv @c/w", "w.csv", "1,one,10\n2,two,20\n");
     f.run("create table one (n number)");
     f.run("insert into one values (1)");
+    f.run("create table r (id number, r varchar)");
+    f.run("insert into r values (1, 'r1')");
     f.run("create table o (id number)");
-    for (condition, left) in [
-        (
-            "x.$3 > 0 and exists (select 1 from one where $2 = '20')",
-            "1 2",
-        ),
-        (
-            "x.$3 > 0 and exists (select 1 from one where $2 = 'two')",
-            "1",
-        ),
-        (
-            "x.$2 is not null and x.metadata$filename is not null \
-             and exists (select 1 from one where $3 = 'w/w.csv')",
-            "1 2",
-        ),
+    let run = |table: &str, sql: &str| {
+        f.run(&format!("truncate table {table}"));
+        f.run(&format!("insert into {table} (id) values (1), (2)"));
+        if table == "u" {
+            f.run("update u set name = 'b'");
+        }
+        let done = f.svc.execute(&f.token, sql).map_err(|e| e.error.code);
+        done.map(|_| rows(&f, &format!("select id from {table}")))
+    };
+    let both = |table: &str, source: &str, condition: &str| {
+        let condition = format!("t.id = {source} and {condition}");
+        let from = if source.contains(':') { "@j/u" } else { "@c/w" };
+        let merged = run(
+            table,
+            &format!("merge into {table} t using {from} x on {condition} when matched then delete"),
+        );
+        let deleted = run(
+            table,
+            &format!("delete from {table} t using {from} x where {condition}"),
+        );
+        assert_eq!(merged, deleted, "{table}: {condition}");
+        merged
+    };
+    let left = |rows: &str| Ok(rows.to_string());
+    let some = "x.$3 > 0 and";
+    for (condition, expected) in [
+        ("exists (select 1 from one where $2 = '20')", "1 2"),
+        ("exists (select 1 from one where $2 = 'two')", "1"),
+        ("exists (select 1 from one where $3 is null)", "1 2"),
         (
             "exists (select 1 from one where metadata$filename = 'w/w.csv')",
             "",
         ),
-        // This one is that of the location in the subquery.
         ("exists (select 1 from @c/u/u.csv where $2 = 'one')", ""),
+        // A subquery beside a location doesn't see that one.
+        (
+            "exists (select 1 from @c/u y, (select n from one where $2 = '20') z)",
+            "1 2",
+        ),
+        (
+            "exists (select 1 from @c/u y join (select n from one where $2 = 'two') z on true)",
+            "1",
+        ),
+        (
+            "exists (with q as (select n from one where $2 = 'two') select 1 from @c/u y, q)",
+            "1",
+        ),
     ] {
-        f.run("truncate table o");
-        f.run("insert into o values (1), (2)");
-        let joins = format!("merge into o t using @c/w x on t.id = x.$1 and {condition}");
-        f.run(&format!("{joins} when matched then delete"));
-        assert_eq!(rows(&f, "select * from o"), left, "{condition}");
-        f.run("truncate table o");
-        f.run("insert into o values (1), (2)");
-        f.run(&format!(
-            "delete from o t using @c/w x where t.id = x.$1 and {condition}"
-        ));
-        assert_eq!(rows(&f, "select * from o"), left, "DELETE: {condition}");
+        assert_eq!(
+            both("o", "x.$1", &format!("{some} {condition}")),
+            left(expected)
+        );
     }
-    let e = f.error(
-        "merge into u t using @c/w x on t.id = x.$1 and exists (select 1 from one where $2 = 'b') \
-         when matched then delete",
-    );
-    assert_eq!(e.code, "002028", "{}", e.message);
+    let error = |code: &str| Err(code.to_string());
+    // The target has a second column too.
+    let second = "exists (select 1 from one where $2 = 'b')";
+    assert_eq!(both("u", "x.$1", second), error("002028"));
+    let beside = "exists (select 1 from @c/u y, (select n from one where $2 = 'b') z)";
+    assert_eq!(both("u", "x.$1", beside), error("002028"));
+    // A column of the table in the subquery, and no field of the file.
+    let own = "t.id in (select id from r where $2 = 'r1')";
+    assert_eq!(both("u", "x.$1:id", own), left("2"));
+    let field = "x.$2 is null";
+    assert_eq!(both("u", "x.$1:id", field), error("002019"));
+    // In a clause too.
+    let clause =
+        "merge into u t using @c/w x on t.id = x.$1 when matched then update set name = $2";
+    assert_eq!(run("u", clause), error("002028"));
+    let clause =
+        "merge into u t using @c/w x on t.id = x.$1 when matched and $3 = '20' then delete";
+    assert_eq!(run("u", clause), left("1"));
 }
 
 /// Recorded on 2026-12-26.
