@@ -232,6 +232,7 @@ impl VisitorMut for Normalize<'_> {
         }
         // Before a `TOP` makes a query of its branch, which has no columns to count.
         order_by_all(query);
+        whole_row_counts(query);
         fetch_as_limit(query);
         top_as_limit(query);
         drop_plus_in_limits(query);
@@ -1240,6 +1241,40 @@ fn semi_structured_cast(expr: &mut Expr) {
     };
     let source = std::mem::replace(&mut **inner, Expr::value(sqlparser::ast::Value::Null));
     *expr = call(function, vec![source]);
+}
+
+/// A row count of `LIMIT`, `OFFSET` or `FETCH` as Snowflake reads it (recorded
+/// 2026-12-26): a fraction is cut off, and an empty text is no count, as NULL.
+fn whole_row_counts(query: &mut Query) {
+    use sqlparser::ast::Value;
+    fn whole(expr: &mut Expr) {
+        let Expr::Value(count) = expr else {
+            return;
+        };
+        match &count.value {
+            Value::SingleQuotedString(text) if text.is_empty() => count.value = Value::Null,
+            Value::DollarQuotedString(text) if text.value.is_empty() => count.value = Value::Null,
+            Value::Number(digits, long) => {
+                let digits = digits.clone();
+                if digits.contains(['.', 'e', 'E'])
+                    && let Ok(number) = digits.parse::<f64>()
+                    && let Ok(cut) = format!("{:.0}", number.trunc()).parse()
+                {
+                    count.value = Value::Number(cut, *long);
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(quantity) = query.fetch.as_mut().and_then(|f| f.quantity.as_mut()) {
+        whole(quantity);
+    }
+    if let Some(LimitClause::LimitOffset { limit, offset, .. }) = &mut query.limit_clause {
+        limit.iter_mut().for_each(whole);
+        if let Some(offset) = offset {
+            whole(&mut offset.value);
+        }
+    }
 }
 
 /// Writes `FETCH n` as the `LIMIT n` of its query, which the engine reads;

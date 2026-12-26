@@ -17,8 +17,8 @@ use crate::walk::Visit;
 use snowmock_core::{SfError, SfResult};
 use sqlparser::ast::{
     DuplicateTreatment, Expr, FromTable, FunctionArg, FunctionArgExpr, FunctionArguments, Join,
-    LimitClause, LockType, ObjectNamePart, Query, Select, SetExpr, SetOperator, SetQuantifier,
-    Statement, TableFactor, TableVersion, Visitor,
+    LimitClause, LockType, ObjectNamePart, OffsetRows, Query, Select, SetExpr, SetOperator,
+    SetQuantifier, Statement, TableFactor, TableVersion, Visitor,
 };
 
 use crate::query::{canon_ident, refers_to};
@@ -65,9 +65,13 @@ fn set_all(body: &SetExpr) -> ControlFlow<SfError> {
     };
     set_all(left)?;
     set_all(right)?;
-    // Snowflake's grammar has `DISTINCT` after `UNION` only.
-    if *set_quantifier == SetQuantifier::Distinct && *op != SetOperator::Union {
-        return syntax_error("DISTINCT");
+    // Snowflake's grammar has `DISTINCT` and `BY NAME` after `UNION` only.
+    if *op != SetOperator::Union {
+        match set_quantifier {
+            SetQuantifier::Distinct => return syntax_error("DISTINCT"),
+            SetQuantifier::ByName | SetQuantifier::DistinctByName => return syntax_error("BY"),
+            _ => {}
+        }
     }
     let shown = match op {
         SetOperator::Union => return ControlFlow::Continue(()),
@@ -170,6 +174,17 @@ impl Visitor for Ignored {
             && !matches!(body.as_ref(), SetExpr::Values(_))
         {
             return syntax_error("<EOF>");
+        }
+        // And `ROWS` with a `FETCH` only (recorded 2026-12-26).
+        if let Some(LimitClause::LimitOffset {
+            limit: Some(_),
+            offset: Some(offset),
+            ..
+        }) = limit_clause
+            && offset.rows != OffsetRows::None
+            && fetch.is_none()
+        {
+            return syntax_error("rows");
         }
         // The engine drops the `FETCH` of a recursive CTE, and Snowflake has no
         // limit in a recursive term.
