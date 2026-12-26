@@ -616,40 +616,229 @@ pub struct BrokenFile {
     pub broken: Broken,
     /// How many values the file has before it.
     pub row: u64,
-    /// The line on which the value before it ended, where Snowflake says that
-    /// the broken one starts.
+    /// The line on which the value before it ended, or the comma behind that,
+    /// where Snowflake says that the broken one starts.
     pub start: u64,
 }
 
-/// The values of a file. White space or commas can be between them, or
-/// nothing at all.
-///
-/// # Errors
-/// [`BrokenFile`] for the first value that is not JSON.
-pub fn records(text: &str, duplicates: Duplicates) -> Result<Vec<Json>, BrokenFile> {
+/// Where a file with `STRIP_OUTER_ARRAY` is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Outer {
+    /// Not in an array, or without that option.
+    Outside,
+    /// In an array whose elements are the values.
+    Inside,
+    /// Right behind such an array, where nothing may come.
+    Behind,
+}
+
+/// Reads the values of a file and gives them to `found`, and what is wrong
+/// with the broken ones, until it returns false. White space can be between
+/// the values, a comma, or nothing at all; a comma without a value before it
+/// stands for `null`. With `strip` the elements of an array are values.
+/// All of it is recorded (2026-12-25).
+pub(super) fn read_values(
+    text: &str,
+    duplicates: Duplicates,
+    strip: bool,
+    found: &mut dyn FnMut(Result<Json, BrokenFile>) -> bool,
+) {
     let mut parser = Parser {
         text,
         pos: 0,
         duplicates,
     };
-    let mut values = Vec::new();
+    // The parser has the text behind the last error, which starts in line
+    // `line` behind `taken` bytes of it: a file of errors is read once.
+    let (mut line, mut taken) = (1_u64, 0);
+    let mut row = 0;
+    let mut outer = Outer::Outside;
+    // Whether a comma would have no value before it.
+    let mut bare = true;
     loop {
         let start = parser.pos;
-        let mut first = parser.next();
-        while first == Some(',') {
-            parser.pos += 1;
-            first = parser.next();
-        }
-        let Some(first) = first else {
-            return Ok(values);
+        let Some(c) = parser.next() else { return };
+        let from = parser.pos;
+        let mut opens = false;
+        let value = match (outer, c) {
+            (Outer::Behind, c) => Err(parser
+                .misplaced(c)
+                .unwrap_or_else(|| parser.at("garbage after outer ]", parser.with_next()))),
+            (Outer::Outside, '[') if strip => {
+                parser.pos += 1;
+                (outer, bare) = (Outer::Inside, true);
+                continue;
+            }
+            (Outer::Inside, ']') => {
+                parser.pos += 1;
+                outer = Outer::Behind;
+                continue;
+            }
+            (_, ',') => {
+                parser.pos += 1;
+                if !bare {
+                    bare = true;
+                    continue;
+                }
+                Ok(Json::Null)
+            }
+            (_, ':') => {
+                opens = true;
+                let reason = "misplaced colon, possibly caused by missing { earlier";
+                Err(parser.at(reason, parser.with_next()))
+            }
+            (_, c) => {
+                bare = false;
+                parser.value(c, 0)
+            }
         };
-        let value = parser.value(first, 0).map_err(|broken| BrokenFile {
-            broken,
-            row: u64::try_from(values.len()).unwrap_or(u64::MAX),
-            start: parser.line(start).0,
-        })?;
-        values.push(value);
+        let broken = match value {
+            Ok(value) => {
+                row += 1;
+                if !found(Ok(value)) {
+                    return;
+                }
+                continue;
+            }
+            Err(mut broken) => {
+                if broken.line == 1 {
+                    broken.character += taken;
+                }
+                broken.line += line - 1;
+                broken
+            }
+        };
+        let start = parser.line(start).0 + line - 1;
+        if !found(Err(BrokenFile { broken, row, start })) {
+            return;
+        }
+        row += 1;
+        bare = false;
+        if outer == Outer::Behind {
+            outer = Outer::Outside;
+        }
+        let next = behind_broken(parser.text, from, parser.pos, opens);
+        let (read, rest) = parser.text.split_at(next);
+        line += u64::try_from(read.matches('\n').count()).unwrap_or(0);
+        taken = match read.rfind('\n') {
+            Some(at) => read.len() - at - 1,
+            None => taken + read.len(),
+        };
+        (parser.text, parser.pos) = (rest, 0);
     }
+}
+
+/// Where Snowflake goes on after a value that starts at `from` and is broken
+/// at `at`: when every bracket that it opened is closed. What is wrong in
+/// between is not told. `opens`: the value is a colon that counts as an
+/// opening brace.
+fn behind_broken(text: &str, from: usize, at: usize, opens: bool) -> usize {
+    let mut open = Vec::new();
+    let mut pos = from;
+    while let Some(c) = text[pos..].chars().next() {
+        // Commas and the like don't end what is left out.
+        let mut token = true;
+        let run = |f: fn(char) -> bool| text.len() - text[pos..].trim_start_matches(f).len();
+        pos = match c {
+            '"' | '\'' => behind_string(text, pos),
+            '[' | '{' => {
+                open.push(c);
+                pos + 1
+            }
+            ']' | '}' => {
+                let opener = if c == ']' { '[' } else { '{' };
+                // One that nothing opened closes everything.
+                open.truncate(open.iter().rposition(|o| *o == opener).unwrap_or(0));
+                pos + 1
+            }
+            ':' if opens && pos == from => {
+                open.push('{');
+                pos + 1
+            }
+            '0'..='9' | '.' | '+' | '-' => {
+                let end = run(|c| is_word(c) || matches!(c, '.' | '+' | '-'));
+                // Nor does a sign without a number.
+                token = !text[pos..end].bytes().all(|b| matches!(b, b'+' | b'-'));
+                end
+            }
+            c if is_word(c) => run(is_word),
+            c => {
+                token = false;
+                pos + c.len_utf8()
+            }
+        };
+        if token && open.is_empty() && pos >= at {
+            return pos;
+        }
+    }
+    text.len()
+}
+
+/// The end of the string that starts at `from`: behind its quotation mark or
+/// the line break that it can't have.
+fn behind_string(text: &str, from: usize) -> usize {
+    let mut chars = text[from..].char_indices();
+    let quote = chars.next().map(|(_, c)| c);
+    while let Some((at, c)) = chars.next() {
+        match c {
+            '\\' => {
+                chars.next();
+            }
+            c if matches!(c, '\n' | '\r') || Some(c) == quote => return from + at + 1,
+            _ => {}
+        }
+    }
+    text.len()
+}
+
+/// The values of a file; with `strip` the elements of an array are values.
+///
+/// # Errors
+/// [`BrokenFile`] for the first value that is not JSON.
+pub fn records(text: &str, duplicates: Duplicates, strip: bool) -> Result<Vec<Json>, BrokenFile> {
+    let (mut values, mut broken) = (Vec::new(), None);
+    read_values(text, duplicates, strip, &mut |value| {
+        match value {
+            Ok(value) => values.push(value),
+            Err(e) => broken = Some(e),
+        }
+        broken.is_none()
+    });
+    broken.map_or(Ok(values), Err)
+}
+
+/// What a `COPY` that goes on after an error reads of a file.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Readable<T> {
+    /// The values with their numbers in the file, from 1.
+    pub values: Vec<(u64, T)>,
+    /// The first broken value.
+    pub first: Option<BrokenFile>,
+    /// How many are broken.
+    pub broken: u64,
+}
+
+/// [`records`] for a `COPY` that goes on after an error.
+#[must_use]
+pub fn records_all(text: &str, duplicates: Duplicates, strip: bool) -> Readable<Json> {
+    let mut all = Readable {
+        values: Vec::new(),
+        first: None,
+        broken: 0,
+    };
+    let mut row = 0;
+    read_values(text, duplicates, strip, &mut |value| {
+        row += 1;
+        match value {
+            Ok(value) => all.values.push((row, value)),
+            Err(e) => {
+                all.first.get_or_insert(e);
+                all.broken += 1;
+            }
+        }
+        true
+    });
+    all
 }
 
 /// The value of text that [`Json::stored`] wrote.
