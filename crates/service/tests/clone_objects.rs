@@ -180,6 +180,36 @@ fn what_cannot_be_cloned_is_an_error_and_makes_nothing() {
     );
     assert_eq!(s.cells("show warehouses like 'w%'", &["name"]), ["W"]);
     // The word is still a name and a value.
+    s.run("create table clone (a int)");
+    for sql in [
+        "create stream s1 on table clone",
+        "create stream s2 on table clone append_only = true",
+        "create task after_it after clone as select 1",
+        "create external table et location = @clone file_format = (type = csv)",
+        "create service sv in compute pool clone from specification 'x'",
+    ] {
+        s.run(sql);
+    }
     s.run("create warehouse clone");
     s.run("create task t2 warehouse = clone as select 1");
+}
+
+/// As a `CREATE` that finds its object, a clone that does leaves the open
+/// transaction open.
+#[test]
+fn a_clone_that_finds_its_object_keeps_the_transaction() {
+    let s = session();
+    for sql in [
+        "create table t (a int)",
+        "create sequence sq",
+        "create sequence other",
+        "begin",
+        "insert into t values (1)",
+        "create sequence if not exists sq clone other",
+    ] {
+        s.run(sql);
+    }
+    assert_eq!(s.code("create sequence sq clone other"), "002002");
+    s.run("rollback");
+    assert_eq!(s.rows("select count(*) from t"), ["0"]);
 }

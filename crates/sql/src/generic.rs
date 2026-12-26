@@ -897,7 +897,15 @@ fn clone_at(mut c: Cursor<'_>) -> Option<usize> {
                 match w.value.to_ascii_uppercase().as_str() {
                     // An alert has no `AS`: its action follows `THEN`.
                     "AS" | "THEN" => return None,
-                    "CLONE" => return Some(passed),
+                    // Unless the word is the name that `before` asks for, or
+                    // no source's name follows it.
+                    "CLONE"
+                        if !before.is_some_and(names_an_object)
+                            && matches!(c.peek(), Some(Token::Word(_)))
+                            && c.peek_at(1) != Some(&Token::Eq) =>
+                    {
+                        return Some(passed);
+                    }
                     _ => {}
                 }
             }
@@ -905,6 +913,17 @@ fn clone_at(mut c: Cursor<'_>) -> Option<usize> {
         }
         before = Some(token);
         passed += 1;
+    }
+}
+
+/// Whether an object's name can follow `token`.
+fn names_an_object(token: &Token) -> bool {
+    match token {
+        Token::AtSign | Token::Comma => true,
+        Token::Word(w) => ["TABLE", "VIEW", "STAGE", "AFTER", "ON", "POOL"]
+            .iter()
+            .any(|word| w.value.eq_ignore_ascii_case(word)),
+        _ => false,
     }
 }
 
