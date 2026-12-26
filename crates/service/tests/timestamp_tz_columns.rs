@@ -7,7 +7,7 @@
 use std::fmt::Write as _;
 use std::sync::Arc;
 
-use snowmock_core::{Timestamp, Value, VirtualClock};
+use snowmock_core::{SfType, Timestamp, Value, VirtualClock};
 use snowmock_service::{Credentials, QueryOutcome, RequestedContext, Service};
 
 struct Session {
@@ -173,6 +173,50 @@ fn rows_are_told_apart_by_the_instant() {
             "4",
         ),
     ]);
+}
+
+/// The largest scale of the branches, as recorded. With a smaller one drivers and a
+/// `CREATE TABLE … AS` would cut the digits of the other branch.
+#[test]
+fn several_values_have_the_largest_scale() {
+    let s = Session::new(&[
+        "create table t (id int, z timestamp_tz, z3 timestamp_tz(3), d date)",
+        "insert into t values (1, '2024-01-01 00:00:00.123456789 +01:00', '2024-01-01 00:00:00.5 Z', null)",
+    ]);
+    let mut wrong = String::new();
+    for (query, scale) in [
+        ("select z3 from t union all select z from t", 9),
+        ("select z from t union all select z3 from t", 9),
+        ("select z3 from t union select z from t", 9),
+        ("select z3 from t union all select z3 from t", 3),
+        ("select z3 from t intersect select z from t", 9),
+        ("select coalesce(z3, z) from t", 9),
+        ("select coalesce(z3, null) from t", 3),
+        ("select iff(id = 1, z3, z3) from t", 3),
+        ("select case when id = 1 then z3 else z end from t", 9),
+        ("select nvl2(id, z3, z) from t", 9),
+        ("select lag(z3, 1, z) over (order by id) from t", 9),
+        ("select lag(z3, 1) over (order by id) from t", 3),
+        ("select max(z3) from t", 3),
+        // Named like a column of another scale.
+        ("select z as z3 from t", 9),
+        ("select z3 as z from t", 3),
+        (
+            "select * from values ('2024-01-01 00:00:00 Z'::timestamp_tz(0)), ('2024-01-01 00:00:00.5 Z'::timestamp_tz(3))",
+            3,
+        ),
+    ] {
+        let ty = s.run(query).columns[0].ty;
+        if ty != (SfType::TimestampTz { scale }) {
+            writeln!(wrong, "{query}: {ty}, not {scale}").unwrap();
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+    s.run("create table u as select z3 a from t union all select z from t");
+    s.check(&[(
+        "select to_varchar(a, 'FF9') from u order by a",
+        "123456789; 500000000",
+    )]);
 }
 
 /// A partition from before the column was added has NULLs, and one from before a

@@ -1586,6 +1586,7 @@ fn columns(schema: &Schema, tables: &[TableInput]) -> SfResult<Vec<ResultColumn>
 fn has_width(ty: &DataType) -> bool {
     ty.is_string()
         || ty.is_binary()
+        || timestamp_tz::is_timestamp_tz(ty)
         || matches!(
             ty,
             DataType::Null | DataType::Time32(_) | DataType::Time64(_) | DataType::Timestamp(_, _)
