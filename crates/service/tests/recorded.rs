@@ -9,7 +9,8 @@
 //! these are the known differences, described in `docs/internals/merge.md`,
 //! `micro-partitions.md`, `joins.md`, `casts.md` and `arithmetic.md`.
 //!
-//! Recorded on 2026-12-25 against Snowflake 10.44, each file in one session.
+//! Recorded on 2026-12-25 (`union_by_name` on 2026-12-26) against Snowflake 10.44,
+//! each file in one session.
 //! `SNOWMOCK_RECORDED=print` prints every difference instead of failing.
 
 #![allow(clippy::unwrap_used)]
@@ -256,6 +257,7 @@ recorded! {
     sums
     scalar_subqueries
     star_arguments
+    union_by_name
     unique_keys
     update
     update_casts

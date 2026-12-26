@@ -37,6 +37,8 @@ Where a name is looked up (recorded 2026-12-24, #362), with `q` for `(SELECT * F
 - A `LATERAL` subquery looks at its own `FROM` first and then at the sources before it. `SELECT k.v FROM q, LATERAL (SELECT MAX(b.y) v FROM b WHERE b.id = q.id) k` fails with `002028`; with `q.x` it works, and so does `b.id = id`, where `id` is `b`'s (recorded 2026-12-25).
 - In the `ORDER BY` and `PARTITION BY` of a window in `QUALIFY`, and in `ROLLUP`, `CUBE` and `GROUPING SETS`, a repeated name fails with `002028` too (recorded 2026-12-25).
 
+`UNION [ALL] BY NAME` (recorded 2026-12-26, #548) gives the columns of its left side and then those that only the right side has. A wildcard, its options, a `USING` list and an unqualified name see all of them. A name that one side has twice fails with `002028`, whichever side it is.
+
 ## How snowmock does it
 
 The engine keeps the key columns of both sides and reads an unqualified name from the table whose name sorts first, so `using.rs` in `snowmock-sql` rewrites such a statement before the engine sees it. `SqlQuery::render_checked` calls it with the catalog's columns.
@@ -93,6 +95,7 @@ The engine can't move a correlated condition out through an alias that hides the
 - **Other codes than Snowflake's** (recorded 2026-12-24, #387). `SELECT b.* FROM (SELECT * FROM b)` fails with `000013`, on Snowflake with `002001` / `02000`.
 - **A `WITH` name used again** (recorded 2026-12-25). `WITH a AS (SELECT * FROM a) SELECT id FROM a` fails with `000013`, on Snowflake with `001100`, `'A' is an invalid Recursive CTE`. An inner `WITH` that reads and reuses the name of an outer one, `WITH w AS (SELECT 1 k) SELECT * FROM (WITH w AS (SELECT k + 1 k FROM w) SELECT k FROM w) p`, runs on Snowflake and fails here with `000013`.
 - **A set operation at the top level** whose left side repeats a name, `SELECT * FROM a, b UNION ALL SELECT * FROM a, b`, calls the second one `ID_1`; Snowflake calls both `ID` (recorded 2026-12-25).
+- **`UNION … BY NAME`**: versions up to v0.14.13 listed only the columns of its left side. `SELECT *` over a join with `USING` or `NATURAL`, and with `REPLACE` or `ILIKE`, lost the others without an error (#548). In a recursive `WITH` it fails with `000013`, on Snowflake with `001100` (recorded 2026-12-26).
 - **Two joined subqueries without an alias** work; Snowflake fails with `002027` (see above).
 - **A correlated condition below an alias that someone wrote** still fails with `000904` when the alias hides its column: `LATERAL (SELECT k FROM (SELECT MAX(y) k FROM b WHERE b.id = a.id) q)`. Without `q` it works.
 - **Some repeated names that a `LATERAL` reads** are still found without an error, where Snowflake fails with `002028` (recorded 2026-12-25): the key of a `USING` or `NATURAL` join before it, as in `a JOIN b USING (id), LATERAL (SELECT MAX(z) v FROM c WHERE z = id)`, and a name read one subquery further in, as in `LATERAL (SELECT v FROM (SELECT MAX(z) v FROM c WHERE z = id))`. A qualified key (`a.id`) works in both.

@@ -1330,6 +1330,14 @@ pub(crate) fn known_columns(body: &SetExpr) -> Option<Vec<String>> {
     }
 }
 
+/// Whether a set operation matches the columns of its sides by their names.
+pub(crate) fn is_by_name(quantifier: SetQuantifier) -> bool {
+    matches!(
+        quantifier,
+        SetQuantifier::ByName | SetQuantifier::AllByName | SetQuantifier::DistinctByName
+    )
+}
+
 /// The names of a set operation: those of its left side, and after them the ones
 /// that only the right side has if it is one `BY NAME` (recorded 2026-12-26).
 pub(crate) fn names_of_both(
@@ -1337,9 +1345,7 @@ pub(crate) fn names_of_both(
     mut left: Vec<String>,
     right: impl FnOnce() -> Option<Vec<String>>,
 ) -> Option<Vec<String>> {
-    if let SetQuantifier::ByName | SetQuantifier::AllByName | SetQuantifier::DistinctByName =
-        quantifier
-    {
+    if is_by_name(quantifier) {
         for name in right()? {
             if !left.contains(&name) {
                 left.push(name);
