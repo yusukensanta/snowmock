@@ -344,7 +344,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`CREATE TYPE`](https://docs.snowflake.com/en/sql-reference/sql/create-type) | Stored only |
 | [`CREATE USER`](https://docs.snowflake.com/en/sql-reference/sql/create-user) | Emulated |
 | [`CREATE VARIABLE`](https://docs.snowflake.com/en/sql-reference/sql/create-variable) | Stored only |
-| [`CREATE VIEW`](https://docs.snowflake.com/en/sql-reference/sql/create-view) | Stored only |
+| [`CREATE VIEW`](https://docs.snowflake.com/en/sql-reference/sql/create-view) | Emulated |
 | [`CREATE WAREHOUSE`](https://docs.snowflake.com/en/sql-reference/sql/create-warehouse) | Emulated |
 | [`CREATE ZEROCOPY CONNECTOR`](https://docs.snowflake.com/en/sql-reference/sql/create-zerocopy-connector) | Stored only |
 | [`CREATE \| ALTER TABLE ... CONSTRAINT`](https://docs.snowflake.com/en/sql-reference/sql/create-table-constraint) | Emulated |

@@ -33,7 +33,7 @@ References: [SQL command reference](https://docs.snowflake.com/en/sql-reference/
 
 ## Differences
 
-These are L1 differences: the object is accepted and stored, and has no runtime effect.
+These are L1 differences: the object is accepted and stored, and has no runtime effect. Views are the exception: a query can read one ([views and CTAS](views-and-ctas.md)), while their DDL, `SHOW` and `DESCRIBE` stay generic.
 
 - For most types `SHOW <objects>` returns generic columns (`created_on`, `name`, `database_name`, `schema_name`, `owner`, `comment`, `owner_role_type`), not each type's own columns. `DESCRIBE <object>` returns `property`/`value` rows. Matching the real columns of each type is the L2 work for that type. Warehouses, roles and users have it ([warehouses-roles-users](warehouses-roles-users.md)), and so do sequences ([sequences](sequences.md)).
 - Properties are stored as written and not validated. Unknown keys and invalid values are accepted.
