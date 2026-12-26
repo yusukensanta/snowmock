@@ -471,7 +471,6 @@ DATEADD(day, PARSE_JSON('2'), '2024-02-28'::date) => 2024-03-01 DATE[SB4]
 DATEADD(day, PARSE_JSON('1.5'), '2024-02-28'::date) => 2024-03-01 DATE[SB4]
 DATEADD(day, PARSE_JSON('"2"'), '2024-02-28'::date) => 2024-03-01 DATE[SB4]
 DATEADD(day, PARSE_JSON('"x"'), '2024-02-28'::date) => ERR 100071 22000 Failed to cast variant value "x" to FIXED
-snowmock: ERR 100071 22000 Failed to cast variant value "x" to REAL
 DATEADD(day, PARSE_JSON('true'), '2024-02-28'::date) => 2024-02-29 DATE[SB4]
 DATEADD(day, PARSE_JSON('null'), '2024-02-28'::date) => - DATE[SB4]
 DATEADD(day, ARRAY_CONSTRUCT(1), '2024-02-28'::date) => ERR 1044 42P13 SQL compilation error: error line 1 at position 15\nInvalid argument types for function 'DATE_ADDDAYSTODATE': (ARRAY, DATE)
@@ -486,3 +485,39 @@ DATEDIFF(day, '2024-02-28 02:00:00 +0900', '2024-02-28 02:00:00 +0000'::timestam
 DATEDIFF(day, '2024-02-28 02:00:00', '2024-02-28 02:00:00 +0000'::timestamp_tz) => 0 NUMBER(9,0)[SB4]
 DATEDIFF(hour, '2024-02-28 02:00:00', '2024-02-28 02:00:00 +0000'::timestamp_tz) => -8 NUMBER(9,0)[SB4]
 DATEDIFF(day, '9999-12-31', '2024-02-28'::date) => -2913115 NUMBER(9,0)[SB4]
+DATEDIFF(ns, '1970-01-01'::timestamp_ntz, DATEADD(ns, PARSE_JSON('9007199254740993'), '1970-01-01'::timestamp_ntz)) => 9007199254740993 NUMBER(38,0)[SB16]
+DATEDIFF(ns, '1970-01-01'::timestamp_ntz, DATEADD(ns, PARSE_JSON('9007199254740993.5'), '1970-01-01'::timestamp_ntz)) => 9007199254740994 NUMBER(38,0)[SB16]
+DATEDIFF(ns, '1970-01-01'::timestamp_ntz, DATEADD(ns, TO_VARIANT('9007199254740993'), '1970-01-01'::timestamp_ntz)) => 9007199254740993 NUMBER(38,0)[SB16]
+DATEDIFF(ns, '1970-01-01'::timestamp_ntz, DATEADD(ns, TO_VARIANT(9007199254740993::float), '1970-01-01'::timestamp_ntz)) => 9007199254740992 NUMBER(38,0)[SB16]
+DATEDIFF(ns, '1970-01-01'::timestamp_ntz, DATEADD(ns, PARSE_JSON('999999999999999999'), '1970-01-01'::timestamp_ntz)) => 999999999999999999 NUMBER(38,0)[SB16]
+DATEADD(ns, PARSE_JSON('1000000000000000000'), '1970-01-01'::timestamp_ntz) => ERR 100046 22003 Number out of representable range: type FIXED, value 1000000000000000000
+snowmock: ERR 100039 22003 Numeric value '1000000000000000000' is out of range
+DATEADD(ns, PARSE_JSON('1700000000000000001'), '1970-01-01'::timestamp_ntz) => ERR 100046 22003 Number out of representable range: type FIXED, value 1700000000000000001
+snowmock: ERR 100039 22003 Numeric value '1700000000000000001' is out of range
+DATEADD(ns, 1700000000000000001, '1970-01-01'::timestamp_ntz) => 2023-11-14 22:13:20.000 TIMESTAMP_NTZ(9)[SB16]
+DATEADD(ns, TO_VARIANT('1700000000000000001'), '1970-01-01'::timestamp_ntz) => ERR 100071 22000 Failed to cast variant value "1700000000000000001" to FIXED
+snowmock: ERR 100039 22003 Numeric value '1700000000000000001' is out of range
+DATEADD(ns, TO_VARIANT(1.7e18::float), '1970-01-01'::timestamp_ntz) => ERR 100046 22003 Number out of representable range: type FIXED, value 1.7e+18
+snowmock: ERR 100039 22003 Numeric value '1700000000000000000' is out of range
+DATEADD(day, TO_VARIANT(1.5), '1970-01-01'::timestamp_ntz) => 1970-01-03 00:00:00.000 TIMESTAMP_NTZ(9)[SB16]
+DATEADD(day, TO_VARIANT(-1.5), '1970-01-01'::timestamp_ntz) => 1969-12-30 00:00:00.000 TIMESTAMP_NTZ(9)[SB16]
+DATEADD(day, TO_VARIANT(2.5::float), '1970-01-01'::timestamp_ntz) => 1970-01-04 00:00:00.000 TIMESTAMP_NTZ(9)[SB16]
+DATEADD(day, TO_VARIANT('1.5'), '1970-01-01'::timestamp_ntz) => 1970-01-03 00:00:00.000 TIMESTAMP_NTZ(9)[SB16]
+DATEADD(day, TO_VARIANT(true), '1970-01-01'::timestamp_ntz) => 1970-01-02 00:00:00.000 TIMESTAMP_NTZ(9)[SB16]
+DATEADD(day, PARSE_JSON('null'), '1970-01-01'::timestamp_ntz) => - TIMESTAMP_NTZ(9)[SB16]
+DATEADD(day, TO_VARIANT(1000000000), '1970-01-01'::timestamp_ntz) => ERR 100046 22003 Number out of representable range: type FIXED, value 1000000000
+snowmock: ERR 100039 22003 Numeric value '1000000000' is out of range
+DATEADD(hour, TO_VARIANT(1000000000), '1970-01-01'::timestamp_ntz) => ERR 100046 22003 Number out of representable range: type FIXED, value 1000000000
+snowmock: ERR 100039 22003 Numeric value '1000000000' is out of range
+DATEADD(minute, TO_VARIANT(1000000000), '1970-01-01'::timestamp_ntz) => 3871-04-29 10:40:00.000 TIMESTAMP_NTZ(9)[SB16]
+snowmock: ERR SNOWMOCK-0001 0A000 a date or timestamp out of range after adding to it is not supported by snowmock yet
+DATEADD(day, TO_VARIANT(99999999999), '1970-01-01'::timestamp_ntz) => ERR 100046 22003 Number out of representable range: type FIXED, value 99999999999
+snowmock: ERR 100039 22003 Numeric value '99999999999' is out of range
+!alter session set timezone='America/Sao_Paulo'
+DATEDIFF(hour, '2018-11-04'::date, '2018-11-04 02:00:00'::timestamp_ltz) => 1 NUMBER(9,0)[SB4]
+DATEDIFF(day, '2018-11-04'::date, '2018-11-04 02:00:00'::timestamp_ltz) => 0 NUMBER(9,0)[SB4]
+DATEDIFF(minute, '2018-11-04', '2018-11-04 02:00:00'::timestamp_ltz) => 60 NUMBER(18,0)[SB8]
+DATEDIFF(minute, '2018-11-04 00:30:00'::timestamp_ntz, '2018-11-04 02:00:00'::timestamp_ltz) => 30 NUMBER(18,0)[SB8]
+DATEDIFF(day, '2018-11-04', '2018-11-04 02:00:00'::timestamp_ltz) => 0 NUMBER(9,0)[SB4]
+DATEDIFF(hour, '2018-11-04'::date, '2018-11-04 02:00:00 -0200'::timestamp_tz) => 1 NUMBER(9,0)[SB4]
+DATEDIFF(hour, '2018-11-03'::date, '2018-11-04 02:00:00'::timestamp_ltz) => 25 NUMBER(9,0)[SB4]

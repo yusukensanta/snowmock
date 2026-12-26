@@ -1,6 +1,6 @@
 # Date arithmetic
 
-`DATEADD` and `DATEDIFF`, and their other names `TIMEADD`, `TIMESTAMPADD`, `TIMEDIFF` and `TIMESTAMPDIFF`. Recorded on Snowflake 2026-12-26 with 450 calls (`crates/service/tests/recorded_dates/date_add.txt`).
+`DATEADD` and `DATEDIFF`, and their other names `TIMEADD`, `TIMESTAMPADD`, `TIMEDIFF` and `TIMESTAMPDIFF`. Recorded on Snowflake 2026-12-26 with about 480 calls (`crates/service/tests/recorded_dates/date_add.txt`).
 
 ## How Snowflake does it
 
@@ -11,7 +11,7 @@ References: [DATEADD](https://docs.snowflake.com/en/sql-reference/functions/date
 **`DATEADD(part, amount, value)`**
 
 - A `DATE` stays one for a day and more. With an hour and less, and for a string, the result is a `TIMESTAMP_NTZ`. The other types stay, with scale 9.
-- The amount is rounded half away from zero (`1.5` months are 2), also from a string or a `FLOAT`. It has 32 bits for an hour and more (`100039`) and 64 below.
+- The amount is rounded half away from zero (`1.5` months are 2), also from a string or a `FLOAT`. It has 32 bits for an hour and more (`100039`) and 64 below. A `VARIANT` is cast to a `NUMBER` of 9 or 18 digits (`100046`), and is exact up to that.
 - After months, quarters and years the day is cut to the month's last: January 31 plus a month is February 29.
 - A `TIME` starts again at midnight.
 - Days and weeks added to a `TIMESTAMP_LTZ` move the instant by 24 hours each, and then by the change of the zone's offset, so the wall clock stays. Months and more are added to the wall clock. Both are the same except for a time that the clock skips: in Los Angeles, `2024-03-09 02:30` plus a day is `01:30`, and `2024-11-10 02:30` minus eight months is `03:30`, both on March 10. Hours and less move the instant.
@@ -36,6 +36,7 @@ A call with constants is computed while the statement is planned, `CURRENT_DATE(
 ## Differences
 
 - A timestamp outside the range of nanoseconds (about 1677-09-21 to 2262-04-11), as a value or a result, fails with `SNOWMOCK-0001` (#228), and so does a `DATE` more than 5.8 million years away. `DATEDIFF` takes any `DATE`, such as `9999-12-31`, also beside a timestamp.
+- A `VARIANT` amount with too many digits is `100039` (#530).
 - In `002150` the expression is shown as the engine names it. Messages about the number of arguments name the function alone, and the place in `001044` is line 0.
 - `date + INTERVAL '1 hour'` stays a `DATE` and loses the hour, and intervals with commas aren't read. On Snowflake an interval is added as `DATEADD` does it.
 

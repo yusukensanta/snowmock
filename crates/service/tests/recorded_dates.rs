@@ -279,3 +279,28 @@ fn a_filter_with_dateadd_skips_partitions() {
         assert_eq!(out.scan.unwrap().partitions_scanned, scanned, "{filter}");
     }
 }
+
+/// The same for a day after a time that the clock skips a day later: the wall
+/// clock of the constant is an hour earlier than that of the row before it.
+#[test]
+fn a_filter_across_a_clock_change_skips_partitions() {
+    let (svc, token) = session();
+    for sql in [
+        "alter session set timezone = 'America/Los_Angeles'",
+        "create database d",
+        "create table t (s timestamp_ltz)",
+        "insert into t values ('2024-03-09 02:30:00')",
+        "insert into t values ('2024-03-10 01:29:59')",
+        "insert into t values ('2024-03-10 01:30:00')",
+        "insert into t values ('2024-03-10 03:00:00')",
+    ] {
+        column(&svc, &token, sql);
+    }
+    let day_later = "dateadd(day, 1, '2024-03-09 02:30:00'::timestamp_ltz)";
+    for (filter, count) in [(">=", 2), ("<", 2), ("=", 1)] {
+        let sql = format!("select count(*) from t where s {filter} {day_later}");
+        let out = svc.execute(&token, &sql).ok().unwrap();
+        assert_eq!(out.scan.unwrap().partitions_scanned, count, "{filter}");
+        assert_eq!(column(&svc, &token, &sql), [count.to_string()], "{filter}");
+    }
+}
