@@ -44,6 +44,7 @@ mod functions;
 mod generic;
 mod getnextval;
 pub mod grant;
+mod group_keys;
 mod identifier_fn;
 mod ignored;
 mod insert_multi;
@@ -59,6 +60,7 @@ mod pivot;
 mod placeholder;
 mod print;
 mod query;
+mod recursion_types;
 mod results;
 mod sample;
 mod schema_options;
@@ -105,6 +107,7 @@ pub use functions::{
 };
 pub use generic::ObjectAlter;
 pub use getnextval::PER_ROW;
+pub use group_keys::NAMED_KEY;
 pub use identifier_fn::{Given, Named, resolve_identifiers};
 pub use insert_multi::{IntoRows, MultiInsert, MultiInto, MultiRows, SOURCE_ROWS};
 pub use key_options::KeyOptions;
@@ -118,6 +121,7 @@ pub use query::{
     BindLiteral, CAST_BINARY_LENGTH, CAST_VARCHAR_LENGTH, ColumnsOf, LIST_CELL, SqlQuery,
     VariableRef, column_name, engine_expr, string_constant,
 };
+pub use recursion_types::retype_recursion;
 pub use results::Results;
 pub use sequence::{
     NEXTVAL_FUNCTION, Relation, SequenceName, default_reference, engine_expr_with_sequences,
@@ -320,6 +324,16 @@ pub enum TableChange {
     RenameTo(ObjName),
     /// `ADD [CONSTRAINT <name>] { PRIMARY KEY | UNIQUE | FOREIGN KEY } (…)`
     AddConstraint(NewConstraint),
+    /// `RENAME COLUMN [IF EXISTS] <column> TO <name>`
+    RenameColumn {
+        /// The column as written: its name, behind the table's if the
+        /// statement has that.
+        column: ObjName,
+        /// Its new name.
+        to: String,
+        /// Skip silently if the column is missing.
+        if_exists: bool,
+    },
     /// `RENAME CONSTRAINT <old> TO <new>`
     RenameConstraint {
         /// The name it has.

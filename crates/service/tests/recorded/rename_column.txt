@@ -1,0 +1,183 @@
+> create table ~t (a int, b int default 7, "c d" int comment 'cmt', e int, constraint pk primary key (a), constraint uq unique (b))
+ok
+
+> insert into ~t values (1,2,3,4)
+[{"#rows inserted":1}]
+
+> create view ~v as select a, b from ~t
+ok
+
+> alter table ~t rename column b to b2
+[{"status":"Statement executed successfully."}]
+
+> select * from ~v
+ERR 904 42000 SQL compilation error: error line 1 at position 0
+invalid identifier 'B'
+
+> describe table ~t
+A NUMBER(38,0) not null primary key
+B2 NUMBER(38,0) null default 7 unique
+c d NUMBER(38,0) null comment cmt
+E NUMBER(38,0) null
+
+> alter table ~t rename column nope to x
+ERR 2001 02000 SQL compilation error:
+Object 'NOPE' does not exist or not authorized.
+
+> alter table if exists ~nope rename column a to x
+[{"status":"Statement executed successfully."}]
+
+> alter table ~nope rename column a to x
+ERR 2003 42S02 SQL compilation error:
+Table '~NOPE' does not exist or not authorized.
+
+> alter table ~t rename column if exists nope to x
+[{"status":"Statement executed successfully."}]
+
+> alter table ~t rename column a to e
+ERR 2002 42710 SQL compilation error:
+Object 'T.E' already exists.
+
+> alter table ~t rename column a to a
+ERR 2002 42710 SQL compilation error:
+Object 'T.A' already exists.
+
+> alter table ~t rename column nope to e
+ERR 2001 02000 SQL compilation error:
+Object 'NOPE' does not exist or not authorized.
+
+> alter table ~t rename column if exists nope to e
+ERR 2002 42710 SQL compilation error:
+Object 'T.E' already exists.
+
+> alter table ~t rename column a to "c d"
+ERR 2002 42710 SQL compilation error:
+Object 'T."c d"' already exists.
+
+> alter table ~t rename column "c d" to "Mixed Case"
+[{"status":"Statement executed successfully."}]
+
+> alter table ~t rename column "Mixed Case" to "mixed case"
+[{"status":"Statement executed successfully."}]
+
+> alter table ~t rename column a to id
+[{"status":"Statement executed successfully."}]
+
+> alter table ~t rename column e to x.y
+[{"status":"Statement executed successfully."}]
+
+> select * from ~t
+[{"B2":2,"ID":1,"Y":4,"mixed case":3}]
+
+> alter table ~t rename column t.y to e
+[{"status":"Statement executed successfully."}]
+
+> alter table ~t rename column x.e to z
+ERR 2001 02000 SQL compilation error:
+Object 'X.E' does not exist or not authorized.
+
+> alter table ~t rename column if exists x.e to z
+[{"status":"Statement executed successfully."}]
+
+> alter table ~t rename column t.nope to z
+ERR 2001 02000 SQL compilation error:
+Object 'T.NOPE' does not exist or not authorized.
+
+> alter table ~t rename column ~t.e to y
+[{"status":"Statement executed successfully."}]
+
+> alter table ~t rename column y to order
+ERR 1003 42000 SQL compilation error:
+syntax error line 1 at position 46 unexpected 'rename'.
+
+> alter table ~t rename y to z
+ERR 1003 42000 SQL compilation error:
+syntax error line 1 at position 46 unexpected 'rename'.
+
+> alter table ~t rename column y z
+ERR 1003 42000 SQL compilation error:
+syntax error line 1 at position 46 unexpected 'rename'.
+
+> alter table ~t rename column y to
+ERR 1003 42000 SQL compilation error:
+syntax error line 1 at position 46 unexpected 'rename'.
+
+> alter table ~t rename column y to z, add column w int
+ERR 1003 42000 SQL compilation error:
+syntax error line 1 at position 46 unexpected 'rename'.
+
+> alter table ~t rename column y to z, rename column id to g
+ERR 1003 42000 SQL compilation error:
+syntax error line 1 at position 46 unexpected 'rename'.
+
+> alter table ~t add column w int, rename column y to z
+ERR 1003 42000 SQL compilation error:
+syntax error line 1 at position 71 unexpected 'column'.
+
+> alter table ~v rename column a to x
+ERR 1757 42601 SQL compilation error:
+Table 'V' does not exist
+
+> alter table if exists ~v rename column nope to x
+ERR 1757 42601 SQL compilation error:
+Table 'V' does not exist
+
+> create table ~c (a int, b int, k int) cluster by (abs(a), b)
+ok
+
+> alter table ~c rename column a to z
+ERR 3320 42601 Cannot rename column 'A' which belongs to a clustering key
+
+> alter table ~c rename column b to k
+ERR 3320 42601 Cannot rename column 'B' which belongs to a clustering key
+
+> alter table ~c rename column k to m
+[{"status":"Statement executed successfully."}]
+
+> create table ~p (id int primary key, x int)
+ok
+
+> create table ~f (pid int references ~p(id))
+ok
+
+> alter table ~p rename column id to pkid
+[{"status":"Statement executed successfully."}]
+
+> alter table ~f rename column pid to p2
+[{"status":"Statement executed successfully."}]
+
+> create table ~df (a int autoincrement, b int not null)
+ok
+
+> alter table ~df rename column a to z
+[{"status":"Statement executed successfully."}]
+
+> insert into ~df (b) values (1)
+[{"#rows inserted":1}]
+
+> select * from ~df
+[{"B":1,"Z":1}]
+
+> create table ~tx (a int, b int)
+ok
+
+> begin
+[{"status":"Statement executed successfully."}]
+
+> insert into ~tx values (1,2)
+[{"#rows inserted":1}]
+
+> alter table ~tx rename column a to z
+[{"status":"Statement executed successfully."}]
+
+> select * from ~tx
+[{"B":2,"Z":1}]
+
+> rollback
+[{"status":"Statement executed successfully."}]
+
+> select * from ~tx
+[]
+
+> select z from ~tx
+[]
