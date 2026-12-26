@@ -818,7 +818,10 @@ mod conformance {
             .unwrap();
         let mut renamed = table("GDB", "S", "T");
         renamed.name = "T2".into();
+        renamed.settings.retention_days = Some(7);
         store.update_table(("GDB", "S", "T"), renamed).unwrap();
+        let stored = store.table("GDB", "S", "T2").unwrap().unwrap();
+        assert_eq!(stored.settings.retention_days, Some(7));
         assert_eq!(
             held(store, "GR"),
             ["SELECT on TABLE GDB.S.T2", "USAGE on ACCOUNT"]

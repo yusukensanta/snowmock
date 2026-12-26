@@ -221,7 +221,7 @@ impl<'a> Cursor<'a> {
     /// The text from the current token to the last one, exactly as written:
     /// cut from the statement, never written out again from the tokens, which
     /// have lost the quoting and the escapes of every string literal.
-    fn written_text(&self) -> String {
+    pub(crate) fn written_text(&self) -> String {
         let (Some(first), Some(last)) = (
             self.idx.get(self.pos).and_then(|&i| self.spans.get(i)),
             self.idx.last().and_then(|&i| self.spans.get(i)),

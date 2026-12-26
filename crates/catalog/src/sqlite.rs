@@ -1082,7 +1082,7 @@ impl MetadataStore for SqliteStore {
         // the table instead of cascading a delete.
         tx.execute(
             "UPDATE tables SET database = ?1, schema = ?2, name = ?3, kind = ?4, created_on = ?5, \
-             owner = ?6, comment = ?7, columns = ?8, altered_on = max(?12, ifnull(altered_on, ?12)), ddl_on = ?13, ddl_by = ?14, constraints = ?15 \
+             owner = ?6, comment = ?7, columns = ?8, altered_on = max(?12, ifnull(altered_on, ?12)), ddl_on = ?13, ddl_by = ?14, constraints = ?15, settings = ?16 \
              WHERE database = ?9 AND schema = ?10 AND name = ?11",
             params![
                 table.database,
@@ -1099,7 +1099,8 @@ impl MetadataStore for SqliteStore {
                 table.changed.as_ref().map(|c| c.altered_on.as_micros()),
                 table.changed.as_ref().map(|c| c.ddl_on.as_micros()),
                 table.changed.as_ref().and_then(|c| c.ddl_by.as_deref()),
-                constraints_json(&table)?
+                constraints_json(&table)?,
+                settings_json(&table)?
             ],
         )
         .map_err(|e| sql_err(&e))?;

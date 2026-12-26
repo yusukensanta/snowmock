@@ -152,6 +152,32 @@ fn create_and_alter_keep_the_settings() {
     );
 }
 
+/// The words for parts of a date are no columns, and an `ALTER` keeps the text
+/// as written too.
+#[test]
+fn date_parts_and_strings_in_a_key() {
+    let (svc, token) = session();
+    run(&svc, &token, "create table t (d date, s string)");
+    for key in [
+        "trunc(d, month), last_day(d, year)",
+        r"position('\n', s), replace(s, '''', '\\')",
+    ] {
+        run(&svc, &token, &format!("alter table t cluster by ({key})"));
+        let [show, _] = shown(&svc, &token, "T");
+        assert_eq!(show, format!("LINEAR({key})|ON|1"));
+        run(
+            &svc,
+            &token,
+            &format!("create or replace table u (d date, s string) cluster by ({key})"),
+        );
+        let [show, _] = shown(&svc, &token, "U");
+        assert_eq!(show, format!("LINEAR({key})|ON|1"));
+    }
+    let error = svc.execute(&token, "alter table t\n cluster by (nope)");
+    let message = error.map(|_| ()).unwrap_err().error.message;
+    assert!(message.contains("line 2 at position 13"), "{message}");
+}
+
 #[test]
 fn what_cannot_be_is_refused() {
     let (svc, token) = session();

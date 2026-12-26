@@ -236,8 +236,14 @@ fn change_setting(table: &mut Table, change: TableChange) -> SfResult<()> {
 /// Makes `key` the clustering key of `table`, if it can be one.
 fn cluster_by(table: &mut Table, key: &ClusterKey) -> SfResult<()> {
     let column = |name: &str| table.columns.iter().find(|c| c.name == name);
-    for (name, line, position) in &key.columns {
-        if column(name).is_none() {
+    for snowmock_sql::KeyColumn {
+        name,
+        line,
+        position,
+        part,
+    } in &key.columns
+    {
+        if column(name).is_none() && !part {
             return Err(SfError::new(
                 "000904",
                 "42000",
@@ -267,7 +273,13 @@ fn cluster_by(table: &mut Table, key: &ClusterKey) -> SfResult<()> {
         }
     }
     table.settings.cluster_by = Some(key.text.clone());
-    table.settings.cluster_columns = key.columns.iter().map(|(n, _, _)| n.clone()).collect();
+    let read: Vec<String> = key
+        .columns
+        .iter()
+        .filter(|c| column(&c.name).is_some())
+        .map(|c| c.name.clone())
+        .collect();
+    table.settings.cluster_columns = read;
     table.settings.recluster_suspended = false;
     Ok(())
 }

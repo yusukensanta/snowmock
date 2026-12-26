@@ -26,13 +26,60 @@ pub struct TableOptions {
 pub struct ClusterKey {
     /// As Snowflake shows it: `LINEAR` and the brackets as written.
     pub text: String,
-    /// The columns it reads, each with its line and position.
-    pub columns: Vec<(String, u64, u64)>,
+    /// The names it reads.
+    pub columns: Vec<KeyColumn>,
     /// Those of its expressions that are a column and nothing else.
     pub plain: Vec<String>,
     /// The first expression that can't be a key, as Snowflake names it.
     pub invalid: Option<String>,
 }
+
+/// A name that a clustering key reads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyColumn {
+    /// Canonical.
+    pub name: String,
+    /// Its line, from 1.
+    pub line: u64,
+    /// Its position in the line, from 0.
+    pub position: u64,
+    /// It can be the word for a part of a date instead: then it need not be a
+    /// column.
+    pub part: bool,
+}
+
+/// The words that functions take for a part of a date.
+const DATE_PARTS: &[&str] = &[
+    "D",
+    "DAY",
+    "DAYOFWEEK",
+    "DAYOFYEAR",
+    "DD",
+    "DY",
+    "HH",
+    "HOUR",
+    "MI",
+    "MICROSECOND",
+    "MILLISECOND",
+    "MINUTE",
+    "MM",
+    "MON",
+    "MONTH",
+    "MS",
+    "NANOSECOND",
+    "NS",
+    "Q",
+    "QTR",
+    "QUARTER",
+    "SECOND",
+    "SS",
+    "US",
+    "WEEK",
+    "WK",
+    "YEAR",
+    "YY",
+    "YYYY",
+];
 
 /// Functions whose result differs from row to row or sums rows up.
 const NO_KEY: &[&str] = &[
@@ -59,7 +106,9 @@ pub(crate) fn alter_table(c: &Cursor<'_>) -> Option<Compiled> {
     let if_exists = c.eat(&["IF", "EXISTS"]);
     let table = name(&mut c, 3).ok()?;
     let change = if c.word_at(0).as_deref() == Some("CLUSTER") {
-        let sql = c.rest_text();
+        // As written: rebuilt from its tokens, a string would lose its escapes.
+        let (line, position) = c.location();
+        let sql = c.written_text();
         let mut parser = Parser::new(&SnowflakeDialect {}).try_with_sql(&sql).ok()?;
         parser
             .expect_keywords(&[Keyword::CLUSTER, Keyword::BY])
@@ -74,7 +123,15 @@ pub(crate) fn alter_table(c: &Cursor<'_>) -> Option<Compiled> {
         };
         let _ = parser.consume_token(&Token::SemiColon);
         (parser.peek_token().token == Token::EOF).then_some(())?;
-        TableChange::ClusterBy(key(&sql, &exprs)?)
+        let mut found = key(&sql, &exprs)?;
+        // Where the names are in the statement.
+        for column in &mut found.columns {
+            if column.line == 1 {
+                column.position += position;
+            }
+            column.line += line - 1;
+        }
+        TableChange::ClusterBy(found)
     } else {
         let change = if c.eat(&["UNSET", "DATA_RETENTION_TIME_IN_DAYS"]) {
             TableChange::SetRetention(None)
@@ -118,7 +175,7 @@ pub(crate) fn key(sql: &str, exprs: &[Expr]) -> Option<ClusterKey> {
         if let Expr::Identifier(ident) = expr {
             out.plain.push(names::canon(ident));
         }
-        // The words that name a part of a date are no columns.
+        // The arguments of functions that can name a part of a date.
         let mut parts: Vec<Location> = Vec::new();
         let _: ControlFlow<()> = visit_expressions(expr, |e| {
             match e {
@@ -130,16 +187,23 @@ pub(crate) fn key(sql: &str, exprs: &[Expr]) -> Option<ClusterKey> {
                             _ => format!("({expr})"),
                         });
                     }
-                    if (name.starts_with("DATE") || name.starts_with("TIME"))
-                        && let Some(Expr::Identifier(part)) = arguments(&f.args).first()
-                    {
-                        parts.push(part.span.start);
-                    }
+                    parts.extend(arguments(&f.args).into_iter().filter_map(|a| {
+                        match a {
+                            Expr::Identifier(part) if part.quote_style.is_none() => DATE_PARTS
+                                .contains(&part.value.to_ascii_uppercase().as_str())
+                                .then_some(part.span.start),
+                            _ => None,
+                        }
+                    }));
                 }
-                Expr::Identifier(ident) if !parts.contains(&ident.span.start) => {
+                Expr::Identifier(ident) => {
                     let at = ident.span.start;
-                    let position = at.column.saturating_sub(1);
-                    out.columns.push((names::canon(ident), at.line, position));
+                    out.columns.push(KeyColumn {
+                        name: names::canon(ident),
+                        line: at.line,
+                        position: at.column.saturating_sub(1),
+                        part: parts.contains(&at),
+                    });
                 }
                 _ => {}
             }
