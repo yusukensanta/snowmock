@@ -3,11 +3,12 @@
 
 use snowmock_catalog::information_schema;
 use snowmock_catalog::show::{self, SHOW_TERSE, ShowFilter};
-use snowmock_catalog::{ObjectKey, Table, model::does_not_exist};
+use snowmock_catalog::{ObjectKey, Table, model::does_not_exist, typed};
 use snowmock_core::{SfError, SfResult, Value};
 use snowmock_sql::{Compiled, ShowColumnsIn, ShowScope};
 
 use crate::catalog_exec::{CatalogExec, Output};
+use crate::views;
 
 impl CatalogExec<'_> {
     pub(crate) fn show_relations(&self, scope: ShowScope, filter: &ShowFilter) -> SfResult<Output> {
@@ -82,10 +83,34 @@ impl CatalogExec<'_> {
                 &database, &views, filter,
             )));
         }
-        let (tables, other) = self.tables_within(within, "SHOW COLUMNS")?;
-        if let Some(kind) = other {
+        // The views whose columns were kept are listed with the tables.
+        let views = match &within {
+            ShowColumnsIn::Scope(scope) => {
+                let (database, schema) = self.scope_within(scope.clone(), "SHOW COLUMNS")?;
+                self.store
+                    .objects("VIEW", database.as_deref(), schema.as_deref())?
+            }
+            ShowColumnsIn::Relation(name) => {
+                let (database, schema, table) = self.resolve_table(name, "SHOW COLUMNS")?;
+                match self.store.table(&database, &schema, &table)? {
+                    Some(_) => Vec::new(),
+                    None => views::object(self.store, &[database, schema, table])?
+                        .into_iter()
+                        .collect(),
+                }
+            }
+        };
+        let (mut tables, other) = self.tables_within(within, "SHOW COLUMNS")?;
+        let views = typed::views_as_tables(views, &tables)?;
+        if let Some(kind) = other
+            && views.is_empty()
+        {
             return Err(SfError::not_supported(format!("SHOW COLUMNS of a {kind}")));
         }
+        tables.extend(views);
+        tables.sort_by(|a, b| {
+            (&a.database, &a.schema, &a.name).cmp(&(&b.database, &b.schema, &b.name))
+        });
         Ok(Output::show(show::show_columns(
             self.store, &tables, filter,
         )?))
@@ -329,14 +354,14 @@ mod tests {
         // Without a name it is the current schema.
         assert_eq!(
             s.show("show columns", "table_name column_name"),
-            ["A|ID", "A|N", "B|X", "TM|Y"]
+            ["A|ID", "A|N", "B|X", "TM|Y", "V|X"]
         );
         assert_eq!(
             s.show(
                 "show columns like 'x' in database d",
                 "schema_name table_name"
             ),
-            ["PUBLIC|OTHER", "S|B"]
+            ["PUBLIC|OTHER", "S|B", "S|V"]
         );
         assert_eq!(
             s.show(
@@ -358,10 +383,10 @@ mod tests {
         assert_eq!(
             s.show("show columns in schema s limit 1", "column_name")
                 .len(),
-            4
+            5
         );
-        assert_eq!(s.show("show columns in table", "column_name").len(), 5);
-        // A view's columns aren't known yet: no empty answer.
-        assert_eq!(s.code("show columns in view v"), "SNOWMOCK-0001");
+        assert_eq!(s.show("show columns in table", "column_name").len(), 6);
+        // A view's columns are those it was created with.
+        assert_eq!(s.show("show columns in view v", "column_name"), ["X"]);
     }
 }

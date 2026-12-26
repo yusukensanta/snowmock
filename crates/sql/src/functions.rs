@@ -6,9 +6,9 @@ use std::sync::LazyLock;
 
 use snowmock_core::{SfError, SfResult};
 use sqlparser::ast::{
-    Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, ObjectNamePart, Select,
-    SelectItem, UnaryOperator, Value, WindowFrame, WindowFrameBound, WindowFrameUnits, WindowType,
-    visit_expressions,
+    Expr, Function, FunctionArg, FunctionArgExpr, FunctionArgumentClause, FunctionArguments, Ident,
+    NullTreatment, ObjectNamePart, Select, SelectItem, UnaryOperator, Value, WindowFrame,
+    WindowFrameBound, WindowFrameUnits, WindowType, visit_expressions,
 };
 
 /// The function that a call becomes that Snowflake refuses for its name. The first
@@ -153,7 +153,10 @@ pub(crate) fn refuse_unknown(function: &mut Function) {
             *id = Ident::new(name);
         }
     }
+    // The engine has aggregates of these names, which Snowflake doesn't.
+    let two_numbers = ["bit_and", "bit_or", "bit_xor"].contains(&id.value.as_str());
     let form = match (is_function(&id.value), &function.over) {
+        (true, Some(_)) if two_numbers => WINDOW,
         (true, None) if WINDOW_ONLY.contains(&id.value.as_str()) => NO_WINDOW,
         (true, _) => return,
         (false, None) => CALL,
@@ -279,6 +282,55 @@ pub(crate) fn default_frame(function: &mut Function) {
             end_bound: Some(WindowFrameBound::Following(None)),
         });
     }
+}
+
+/// The clause that a call took which `expr` ends with: only there can the
+/// window function's own be. Elsewhere in it, one is followed by `)` or `,`.
+fn swallowed(expr: &mut Expr) -> Option<NullTreatment> {
+    match expr {
+        // A function with an `OVER` of its own keeps its clause.
+        Expr::Function(f) if f.over.is_none() => f.null_treatment.take(),
+        Expr::BinaryOp { right: last, .. }
+        | Expr::UnaryOp { expr: last, .. }
+        | Expr::IsDistinctFrom(_, last)
+        | Expr::IsNotDistinctFrom(_, last)
+        | Expr::Between { high: last, .. }
+        | Expr::Like { pattern: last, .. }
+        | Expr::ILike { pattern: last, .. }
+        | Expr::RLike { pattern: last, .. } => swallowed(last),
+        _ => None,
+    }
+}
+
+/// Writes a window function's `IGNORE NULLS` or `RESPECT NULLS` after its
+/// parentheses. Inside them, after a call (`f(g(x) IGNORE NULLS)`), the parser
+/// takes it for `g`'s, which would be dropped (#581). So does the engine's when
+/// it reads the statement again, for a cast that became a call.
+///
+/// It runs before the arguments are rewritten: they still are as written.
+pub(crate) fn outer_null_treatment(function: &mut Function) {
+    if function.over.is_none() || function.null_treatment.is_some() {
+        return;
+    }
+    let FunctionArguments::List(list) = &mut function.args else {
+        return;
+    };
+    let mut found = None;
+    list.clauses.retain(|clause| match clause {
+        FunctionArgumentClause::IgnoreOrRespectNulls(treatment) => {
+            found = Some(*treatment);
+            false
+        }
+        _ => true,
+    });
+    for arg in &mut list.args {
+        if let FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) = arg
+            && found.is_none()
+        {
+            found = swallowed(expr);
+        }
+    }
+    function.null_treatment = found;
 }
 
 #[cfg(test)]
