@@ -289,7 +289,14 @@ fn column(def: &sqlparser::ast::ColumnDef) -> SfResult<ColumnDef> {
                 return Err(two_defaults(&col));
             }
             ColumnOption::Default(expr) => {
-                col.default = Some(sql_text(expr.clone()));
+                let written = sql_text(expr.clone());
+                // Kept as Snowflake writes it, which means the same. A sequence's
+                // name stays: its default is made from the sequence.
+                let shown = crate::ddl_text::ddl_default(&written);
+                // Its brackets can nest a long default deeper than it can be read.
+                let kept = written.to_ascii_lowercase().contains("nextval")
+                    || crate::limits::parse_expr(&shown).is_err();
+                col.default = Some(if kept { written } else { shown });
             }
             ColumnOption::Unique(_) | ColumnOption::ForeignKey(_) => {}
             ColumnOption::Comment(c) => col.comment = Some(c.clone()),
