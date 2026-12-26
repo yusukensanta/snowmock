@@ -233,6 +233,8 @@ incompatible types: [VARCHAR(30)] and [VARIANT]
 > create or replace table tn (a variant) as select column1 from values ('abc'), ('d')
 ERR 1010 42846 SQL compilation error:
 incompatible types: [VARCHAR(3)] and [VARIANT]
+snowmock: ERR 1010 42846 SQL compilation error:
+incompatible types: [VARCHAR(16777216)] and [VARIANT]
 
 > create or replace table tn (a array) as select '[1]' as x
 ok
