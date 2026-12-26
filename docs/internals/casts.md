@@ -184,6 +184,7 @@ Recorded on a trial account (#109, 2026-12-14 and 2026-12-15):
   - `TO_CHAR` and `TO_VARCHAR` are `VARCHAR(134217728)` for every argument and format tried (recorded 2026-12-23: a number, a string, a binary value, a date, a timestamp, NULL).
   - `GREATEST` and `LEAST` take the longest argument's length (`GREATEST(u, s)` is 20), and `NULLIF(a, b)` the longer of the two, as `COALESCE` does: a NULL literal beside a string gives 134217728 and all NULLs give `VARCHAR(0)`. `NULLIF(NULL, u)` is `VARCHAR(0)`, whatever `u`'s length.
   - `snowmock-exec` (`text_lengths.rs`) tags each such call, after planning, with the engine function `snowmock_width` that the conditionals use (`widths.rs`), so the length rides in the field metadata under `snowmock.length`. It runs on projections and `GROUP BY` keys at any depth and keeps each call's name in the plan (as `literal.rs` does); a recursive query is left alone.
+- `GREATEST` and `LEAST` of times or timestamps have the widest scale of their arguments, a `DATE` or `NULL` not counting, and `NULLIF` that of its first (recorded 2026-12-26, #840): `GREATEST(t2, t5)` is `TIME(5)`, `NULLIF(t2, t5)` `TIME(2)`. With a string among them snowmock reports scale 9 and keeps its digits, where Snowflake cuts it to theirs.
 - A conditional takes its scale while the query is planned, when a column of a `UNION` has one branch's only. `plan_widths.rs` reads the scales again once the columns are widened and raises them, never lowers them (#879): a result with fewer places than its values is cut.
 - A binary result's length is carried the same way (recorded 2026-12-23, #260, on `b BINARY(8)`, `c BINARY(4)`):
   - `CONCAT_WS` is the values' lengths plus the separator's between each two, as for strings: `CONCAT_WS(c, b, b)` is `BINARY(20)`.
@@ -260,7 +261,7 @@ Recorded on a trial account (#109, 2026-12-14 and 2026-12-15):
   - The error for a `FLOAT` or a `TRY_CAST` of a number names the value or type in the engine's words (`CAST(…)`), where Snowflake shows its own expression.
   - Timestamps are held in nanoseconds, so seconds past 2262-04-11 23:47:16 fail with `000013` (`9223372037::NUMBER(20,0)::TIMESTAMP_NTZ`, or a column of epoch milliseconds). Snowflake takes the number as seconds whatever its size (`9223372037` is `2262-04-11 23:47:17`; `1700000000000` is a year the driver can't read; `99999999999999999999` fails with `100035`; recorded 2026-12-23).
   - `COALESCE` of a `DATE`, a `TIMESTAMP_LTZ` or another such value and a string fails (`SNOWMOCK-0001`, or `000013` for a `TIMESTAMP_LTZ` column); `NVL` works.
-  - `GREATEST`, `LEAST` and `NULLIF` over a `TIMESTAMP_LTZ(3)` and a `DATE`, and `COALESCE` over a `UNION` CTE or nested `UNION`s with NULL branches, report scale 9, where Snowflake reports 3.
+  - `COALESCE` over a `UNION` CTE or nested `UNION`s with NULL branches reports scale 9, where Snowflake reports 3.
   - Filters that convert the column, `l::DATE = …` and `l::DATE >= …`, or that convert the other side to compare with a `TIMESTAMP_LTZ` (`n > l`), read every micro-partition.
 - Integer arguments (#156):
   - `ROUND(1.5, -37::INT)` fails on Snowflake with `100050` too (shows -37); the rule for a cast scale isn't known, snowmock gives a result (#251).

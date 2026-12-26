@@ -33,8 +33,8 @@ use datafusion::logical_expr::function::{
     ExpressionArgs, PartitionEvaluatorArgs, WindowUDFFieldArgs,
 };
 use datafusion::logical_expr::{
-    Expr, ExprSchemable, LimitEffect, LogicalPlan, PartitionEvaluator, Projection, ReversedUDWF,
-    Signature, Volatility, Window, WindowFunctionDefinition, WindowUDF, WindowUDFImpl, col, lit,
+    Expr, LimitEffect, LogicalPlan, PartitionEvaluator, Projection, ReversedUDWF, Signature,
+    Volatility, Window, WindowFunctionDefinition, WindowUDF, WindowUDFImpl, col, lit,
 };
 use datafusion::physical_expr::PhysicalExpr;
 
@@ -217,7 +217,7 @@ fn window_rewritten(
         let (value, count, default) = (&args[0], &args[1], &args[2]);
         // The casts that the engine adds later, without which its `CASE` of a
         // decimal and a float is a decimal.
-        let (of_value, of_default) = (value.type_of(&input)?, default.get_type(&input)?);
+        let (of_value, of_default) = (value.type_of(&input)?, default.type_of(&input)?);
         let (to_value, to_default) = common_types(&of_value, &of_default);
         let cast_to = |expr: &Expr, from: &DataType, to: &DataType| {
             if from == to {
