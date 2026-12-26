@@ -65,15 +65,15 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::cast::numeric_not_recognized;
-use arrow::array::{Array, ArrayRef, AsArray, Int64Array};
+use arrow::array::{Array, ArrayRef, AsArray, Float64Array, Int64Array};
 use arrow::datatypes::{DataType, Decimal128Type, Field, FieldRef, Float64Type};
 use datafusion::common::{DFSchema, ScalarValue, internal_err};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::expr::ScalarFunction;
 use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawScalarExpr};
 use datafusion::logical_expr::{
-    BinaryExpr, Cast, ColumnarValue, Expr, ExprSchemable, Operator, ReturnFieldArgs,
-    ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility, lit,
+    Cast, ColumnarValue, Expr, ExprSchemable, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF,
+    ScalarUDFImpl, Signature, Volatility, lit,
 };
 use datafusion::optimizer::simplify_expressions::{ExprSimplifier, SimplifyContext};
 use snowmock_core::SfError;
@@ -331,7 +331,7 @@ impl ExprPlanner for Planner {
                 _ => {}
             }
             if matches!(name.as_str(), "round" | "trunc")
-                && let Some(planned) = real_places(&expr.func, &expr.args, schema)?
+                && let Some(planned) = real_places(&name, &expr.args, schema)?
             {
                 return Ok(PlannerResult::Planned(planned));
             }
@@ -390,26 +390,94 @@ impl ExprPlanner for Planner {
 }
 
 /// `ROUND(x, k)` or `TRUNC(x, k)` whose place is a real exponent, not a number
-/// of places: `k` is a `FLOAT`, or `x` is one and `k` has a fraction. The result
-/// is the `FLOAT` `f(x * 10^k) / 10^k`, `NaN` where the power leaves the range
-/// of a double (recorded 2026-12-19 and 2026-12-26, #251). `None` for other
-/// calls.
-fn real_places(func: &Arc<ScalarUDF>, args: &[Expr], schema: &DFSchema) -> Result<Option<Expr>> {
+/// of places: `k` is a `FLOAT`, or `x` is one and `k` has a fraction
+/// ([`RealPlaces`]). `None` for other calls, and for a value that is no number
+/// or string, which the engine's function refuses.
+fn real_places(name: &str, args: &[Expr], schema: &DFSchema) -> Result<Option<Expr>> {
     let [x, places] = args else {
         return Ok(None);
     };
     let (input, ty) = (x.get_type(schema)?, places.get_type(schema)?);
     let fraction = matches!(ty, DataType::Decimal128(_, s) if s > 0);
-    if !(ty.is_floating() || input.is_floating() && fraction) || input.is_null() {
+    if !(ty.is_floating() || input.is_floating() && fraction)
+        || !(input.is_numeric() || input.is_string())
+    {
         return Ok(None);
     }
     let float = |e: &Expr| Expr::Cast(Cast::new(Box::new(e.clone()), DataType::Float64));
-    let binary =
-        |l: Expr, op, r: Expr| Expr::BinaryExpr(BinaryExpr::new(Box::new(l), op, Box::new(r)));
-    let power = datafusion::functions::math::power().call(vec![lit(10_f64), float(places)]);
-    let scaled = binary(float(x), Operator::Multiply, power.clone());
-    let rounded = Expr::ScalarFunction(ScalarFunction::new_udf(func.clone(), vec![scaled]));
-    Ok(Some(binary(rounded, Operator::Divide, power)))
+    let function = Arc::new(ScalarUDF::from(RealPlaces::new(name == "trunc")));
+    Ok(Some(Expr::ScalarFunction(ScalarFunction::new_udf(
+        function,
+        vec![float(x), float(places)],
+    ))))
+}
+
+/// `f(x * 10^k) / 10^k` as a `FLOAT`, `f` rounding half away from zero or
+/// cutting: `NaN` where the power leaves the range of a double (recorded
+/// 2026-12-19 and 2026-12-26, #251). One function, so that `k` is computed
+/// once.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct RealPlaces {
+    cut: bool,
+    signature: Signature,
+}
+
+impl RealPlaces {
+    fn new(cut: bool) -> Self {
+        Self {
+            cut,
+            signature: Signature::exact(
+                vec![DataType::Float64, DataType::Float64],
+                Volatility::Immutable,
+            ),
+        }
+    }
+}
+
+impl ScalarUDFImpl for RealPlaces {
+    fn name(&self) -> &'static str {
+        if self.cut {
+            "snowmock_trunc_places"
+        } else {
+            "snowmock_round_places"
+        }
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, _: &[DataType]) -> Result<DataType> {
+        Ok(DataType::Float64)
+    }
+
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
+        let nullable = args.arg_fields.iter().any(|f| f.is_nullable());
+        Ok(Arc::new(Field::new(
+            self.name(),
+            DataType::Float64,
+            nullable,
+        )))
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let arrays = ColumnarValue::values_to_arrays(&args.args)?;
+        let [x, places] = arrays.as_slice() else {
+            return internal_err!("{} takes two arguments", self.name());
+        };
+        let cut = self.cut;
+        let result: Float64Array = arrow::compute::binary(
+            x.as_primitive::<Float64Type>(),
+            places.as_primitive::<Float64Type>(),
+            |x, places| {
+                let power = 10_f64.powf(places);
+                let scaled = x * power;
+                let whole = if cut { scaled.trunc() } else { scaled.round() };
+                whole / power
+            },
+        )?;
+        Ok(ColumnarValue::Array(Arc::new(result)))
+    }
 }
 
 /// `snowmock_int_arg(x)` (and its 32-bit and count forms): `x` rounded to a

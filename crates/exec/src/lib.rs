@@ -4298,6 +4298,27 @@ mod tests {
             };
             assert!(got.is_nan(), "{sql}: {got}");
         }
+        // The place is computed once for a row.
+        let res = engine
+            .query(
+                "select count(*) from (select round(1.234, cast(uniform(2, 3, random()) \
+                 as double)) r from table(generator(rowcount => 100))) where r not in (1.23, 1.234)",
+                vec![],
+                T0,
+            );
+        if let Ok(res) = res {
+            assert_eq!(
+                res.rows[0][0],
+                Value::Number {
+                    unscaled: 0,
+                    scale: 0
+                }
+            );
+        }
+        for value in ["true", "cast('2026-01-01' as timestamp)"] {
+            let sql = format!("select round({value}, cast(1.5 as double))");
+            assert!(engine.query(&sql, vec![], T0).is_err(), "{sql}");
+        }
         let res = engine
             .query("select round(1.234, cast(null as double))", vec![], T0)
             .unwrap();
