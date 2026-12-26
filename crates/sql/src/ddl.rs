@@ -385,6 +385,7 @@ fn columns_and_keys(
     for constraint in &ct.constraints {
         constraints.push(table_constraint(constraint, keys)?);
     }
+    drop_unique_of_primary(&mut constraints);
     for constraint in &constraints {
         for name in &constraint.columns {
             let column = columns.iter_mut().find(|c| c.name == *name).ok_or_else(|| {
@@ -405,6 +406,18 @@ fn columns_and_keys(
         }
     }
     Ok((columns, constraints))
+}
+
+/// Takes out the unique keys over the columns of a primary key of the same
+/// statement: Snowflake has only the primary key, also when it doesn't keep
+/// that one (recorded 2026-12-26).
+fn drop_unique_of_primary(keys: &mut Vec<NewConstraint>) {
+    let primary: Vec<Vec<String>> = keys
+        .iter()
+        .filter(|k| k.kind == NewKey::Primary)
+        .map(|k| k.columns.clone())
+        .collect();
+    keys.retain(|k| k.kind != NewKey::Unique || !primary.contains(&k.columns));
 }
 
 /// `CREATE TABLE name [(a, b)] AS <query>`. A column list without types gives
@@ -745,7 +758,8 @@ fn alter_table(alter: &AlterTable, written: &Written) -> SfResult<Compiled> {
                 ..
             } => {
                 let column = added_column(column_def)?;
-                let keys = inline_constraints(column_def, &column.name, written)?;
+                let mut keys = inline_constraints(column_def, &column.name, written)?;
+                drop_unique_of_primary(&mut keys);
                 TableChange::AddColumn {
                     column,
                     keys,

@@ -509,6 +509,7 @@ impl CatalogExec<'_> {
         // written after it (recorded 2026-12-25).
         constraints.sort_by_key(|new| matches!(new.kind, NewKey::Foreign { .. }));
         for new in constraints {
+            // Nothing refers to the keys of a new table from outside it.
             self.add_constraint(table, new)?;
         }
         Ok(())
@@ -1313,6 +1314,8 @@ impl CatalogExec<'_> {
         let partitions = self.store.partitions((&d, &s, &t))?;
         // A constraint's old name and its new one.
         let mut renamed: Option<(String, String)> = None;
+        // A unique key that a primary key took the place of.
+        let mut replaced = None;
         for change in changes {
             match change {
                 TableChange::AddColumn {
@@ -1332,7 +1335,9 @@ impl CatalogExec<'_> {
                 TableChange::DropColumns { names, if_exists } => {
                     drop_columns(&mut table, names, if_exists)?;
                 }
-                TableChange::AddConstraint(new) => self.add_constraint(&mut table, new)?,
+                TableChange::AddConstraint(new) => {
+                    replaced = self.add_constraint(&mut table, new)?;
+                }
                 TableChange::AlterConstraint { key, rely } => {
                     Self::alter_constraint(&mut table, &key, rely)?;
                 }
@@ -1389,7 +1394,8 @@ impl CatalogExec<'_> {
         table.changed = Some(self.changed());
         let renamed = Renamed::new([d.clone(), s.clone(), t.clone()], &table, renamed);
         self.store.update_table((&d, &s, &t), table)?;
-        if renamed.new != renamed.old || renamed.key.is_some() {
+        let moved = renamed.new != renamed.old || renamed.key.is_some();
+        for renamed in moved.then_some(renamed).into_iter().chain(replaced) {
             self.store.follow_renamed(&renamed)?;
         }
         Ok(Output::status(SUCCESS))

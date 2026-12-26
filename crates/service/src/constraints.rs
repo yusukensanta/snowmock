@@ -2,7 +2,7 @@
 //! and codes are recorded (2026-12-25); see `snowmock-catalog`,
 //! `constraint.rs`.
 
-use snowmock_catalog::constraint::{self, Constraint, ConstraintKind};
+use snowmock_catalog::constraint::{self, Constraint, ConstraintKind, Renamed};
 use snowmock_catalog::{Table, model::does_not_exist, show};
 use snowmock_core::{SfError, SfResult};
 use snowmock_sql::{AlteredKey, NewConstraint, NewKey, ShowColumnsIn, ShownKeys};
@@ -17,7 +17,11 @@ impl CatalogExec<'_> {
     /// that a foreign key refers to and that isn't there, and those of
     /// [`constraint::add`], [`constraint::referred_key`] and
     /// [`constraint::check_types`].
-    pub(crate) fn add_constraint(&self, table: &mut Table, new: NewConstraint) -> SfResult<()> {
+    pub(crate) fn add_constraint(
+        &self,
+        table: &mut Table,
+        new: NewConstraint,
+    ) -> SfResult<Option<Renamed>> {
         let has = |table: &Table, name: &String| table.columns.iter().any(|c| c.name == *name);
         let unknown = |name: &String| {
             SfError::new(
@@ -61,7 +65,7 @@ impl CatalogExec<'_> {
         };
         if !new.options.kept {
             // Snowflake says nothing about it either.
-            return Ok(());
+            return Ok(None);
         }
         let name = new
             .name
@@ -349,6 +353,109 @@ mod tests {
         assert_eq!(columns(&s), "D E B");
         s.run("alter table t drop column if exists nosuch, d");
         assert_eq!(columns(&s), "E B");
+    }
+
+    /// Recorded 2026-12-26.
+    #[test]
+    fn two_keys_of_a_statement_over_the_same_columns() {
+        let s = Session::new();
+        let code = |keys: &str| s.code(&format!("create table t (a int, b int, {keys})"));
+        assert_eq!(code("unique (a), unique (a)"), "001455");
+        assert_eq!(
+            s.code("create table t (a int unique unique rely)"),
+            "001455"
+        );
+        assert_eq!(
+            s.code("create table t (a int primary key primary key rely)"),
+            "001451"
+        );
+        assert_eq!(
+            code("constraint k unique (a), constraint k unique (a)"),
+            "001452"
+        );
+        let shown = |keys: &str| {
+            s.run(&format!("create or replace table t (a int, b int, {keys})"));
+            let names = "constraint_name column_name";
+            let primary = s.show("show primary keys in table t", names);
+            let unique = s.show("show unique keys in table t", names);
+            (primary.join(" "), unique.join(" "))
+        };
+        // Only the primary key, also when it isn't kept.
+        for (keys, primary) in [
+            ("unique (a), primary key (a)", "SYS|A"),
+            ("primary key (a), unique (a), unique (a)", "SYS|A"),
+            (
+                "constraint k unique (a), constraint k primary key (a)",
+                "K|A",
+            ),
+            ("primary key (a) enable, unique (a)", ""),
+            ("unique (a), primary key (a) enable", ""),
+            ("primary key (b) enable, primary key (a)", "SYS|A"),
+        ] {
+            assert_eq!(shown(keys), (primary.into(), String::new()), "{keys}");
+        }
+        // The column is in neither.
+        s.run("create or replace table t (a int, unique (a), primary key (a) enable)");
+        let rows = s.svc.execute(&s.token, "describe table t").unwrap().rows;
+        assert_eq!(
+            rows[0].iter().filter(|v| **v == Value::text("Y")).count(),
+            0
+        );
+        // One that isn't kept doesn't count, and another order is another key.
+        assert_eq!(shown("unique (a) enable, unique (a)").1, "SYS|A");
+        assert_eq!(
+            shown("unique (a, b), unique (b, a)").1.split(' ').count(),
+            4
+        );
+        let (primary, unique) = shown("primary key (a, b), unique (b, a)");
+        assert_eq!(
+            (primary.as_str(), unique.as_str()),
+            ("SYS|A SYS|B", "SYS|B SYS|A")
+        );
+    }
+
+    /// Recorded 2026-12-26.
+    #[test]
+    fn a_key_added_over_the_columns_of_another() {
+        let s = Session::new();
+        let names = "constraint_name column_name";
+        let primary = || s.show("show primary keys in table t", names);
+        let unique = || s.show("show unique keys in table t", names);
+        s.run("create table t (a int, b int, constraint k primary key (a))");
+        assert_eq!(s.code("alter table t add unique (a)"), "001459");
+        s.run("alter table t add unique (a) enable");
+        s.run("alter table t add primary key (a) enable");
+        assert_eq!((primary(), unique().len()), (vec!["K|A".to_string()], 0));
+
+        s.run("create or replace table t (a int, b int, constraint k unique (a))");
+        assert_eq!(s.code("alter table t add unique (a)"), "001455");
+        assert_eq!(
+            s.code("alter table t add constraint k primary key (a)"),
+            "001452"
+        );
+        assert_eq!(s.code("alter table t add c int unique unique"), "001455");
+        s.run("alter table t add primary key (a) enable");
+        assert_eq!(unique(), ["K|A"]);
+        // The primary key takes the unique key's place, also for the foreign
+        // keys that refer to it, in this table and in others.
+        s.run("alter table t add foreign key (b) references t (a)");
+        s.run("create table f (x int references t (a))");
+        s.run("alter table t add constraint p primary key (a)");
+        assert_eq!((primary(), unique().len()), (vec!["P|A".to_string()], 0));
+        for table in ["t", "f"] {
+            let sql = format!("show imported keys in table {table}");
+            assert_eq!(s.show(&sql, "pk_name"), ["P"], "{table}");
+        }
+        s.run("alter table t drop primary key");
+        assert_eq!(s.show("show imported keys in table f", "pk_name").len(), 0);
+        // Another order is another key.
+        s.run("create or replace table t (a int, b int, constraint k unique (a, b))");
+        s.run("alter table t add primary key (b, a)");
+        assert_eq!((primary().len(), unique().len()), (2, 2));
+        // Within one column definition there is only the primary key.
+        s.run("create or replace table t (a int)");
+        s.run("alter table t add c int unique primary key");
+        assert_eq!((primary(), unique().len()), (vec!["SYS|C".to_string()], 0));
     }
 
     #[test]

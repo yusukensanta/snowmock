@@ -254,6 +254,7 @@ mod conformance {
             new: name("Q"),
             key: Some(("PK".into(), "NEW".into())),
             made: vec![3],
+            remade: None,
         };
         // Keys of another table that has the name.
         let other = Renamed {
