@@ -230,6 +230,10 @@ impl Aliases<'_> {
                 SelectItem::ExprWithAlias { expr, alias } => (expr, Some(&alias.value)),
                 _ => continue,
             };
+            // Its argument means a column of the tables beside it.
+            if crate::flatten::is_column(expr) {
+                continue;
+            }
             let column = match (&*expr, name) {
                 (Expr::Identifier(id), None) => Some(id.clone()),
                 _ => None,
