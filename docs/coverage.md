@@ -1066,8 +1066,8 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`DATA_QUALITY_MONITORING_EXPECTATION_STATUS`](https://docs.snowflake.com/en/sql-reference/functions/data_quality_monitoring_expectation_status) | Not supported |
 | [`DATA_QUALITY_MONITORING_RESULTS`](https://docs.snowflake.com/en/sql-reference/functions/data_quality_monitoring_results) | Not supported |
 | [`DATA_TRANSFER_HISTORY`](https://docs.snowflake.com/en/sql-reference/functions/data_transfer_history) | Not supported |
-| [`DATEADD`](https://docs.snowflake.com/en/sql-reference/functions/dateadd) | Not supported |
-| [`DATEDIFF`](https://docs.snowflake.com/en/sql-reference/functions/datediff) | Not supported |
+| [`DATEADD`](https://docs.snowflake.com/en/sql-reference/functions/dateadd) | Emulated |
+| [`DATEDIFF`](https://docs.snowflake.com/en/sql-reference/functions/datediff) | Emulated |
 | [`DATE_FROM_PARTS`](https://docs.snowflake.com/en/sql-reference/functions/date_from_parts) | Not supported |
 | [`DATE_PART`](https://docs.snowflake.com/en/sql-reference/functions/date_part) | Emulated |
 | [`DATE_TRUNC`](https://docs.snowflake.com/en/sql-reference/functions/date_trunc) | Emulated |
@@ -2083,10 +2083,10 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`TEXT_HTML`](https://docs.snowflake.com/en/sql-reference/functions/text_html) | Not supported |
 | [`TEXT_PLAIN`](https://docs.snowflake.com/en/sql-reference/functions/text_plain) | Not supported |
 | [`THREAD_MESSAGES (SNOWFLAKE.CORTEX)`](https://docs.snowflake.com/en/sql-reference/functions/thread_messages-snowflake-cortex) | Not supported |
-| [`TIMEADD`](https://docs.snowflake.com/en/sql-reference/functions/timeadd) | Not supported |
-| [`TIMEDIFF`](https://docs.snowflake.com/en/sql-reference/functions/timediff) | Not supported |
-| [`TIMESTAMPADD`](https://docs.snowflake.com/en/sql-reference/functions/timestampadd) | Not supported |
-| [`TIMESTAMPDIFF`](https://docs.snowflake.com/en/sql-reference/functions/timestampdiff) | Not supported |
+| [`TIMEADD`](https://docs.snowflake.com/en/sql-reference/functions/timeadd) | Emulated |
+| [`TIMEDIFF`](https://docs.snowflake.com/en/sql-reference/functions/timediff) | Emulated |
+| [`TIMESTAMPADD`](https://docs.snowflake.com/en/sql-reference/functions/timestampadd) | Emulated |
+| [`TIMESTAMPDIFF`](https://docs.snowflake.com/en/sql-reference/functions/timestampdiff) | Emulated |
 | [`TIMESTAMP_FROM_PARTS`](https://docs.snowflake.com/en/sql-reference/functions/timestamp_from_parts) | Not supported |
 | [`TIME_FROM_PARTS`](https://docs.snowflake.com/en/sql-reference/functions/time_from_parts) | Not supported |
 | [`TIME_SLICE`](https://docs.snowflake.com/en/sql-reference/functions/time_slice) | Not supported |

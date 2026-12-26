@@ -303,6 +303,7 @@ recorded! {
     scalar_subqueries
     star_arguments
     ungrouped_columns
+    union_by_name
     unique_keys
     update
     update_casts

@@ -30,6 +30,8 @@ mod chains;
 mod coerce;
 mod concat;
 mod correlated;
+mod date_add;
+mod date_compare;
 mod date_part;
 mod date_trunc;
 mod decimal_step;
@@ -50,6 +52,7 @@ mod in_names;
 mod in_order;
 mod inside;
 mod int_args;
+mod interval;
 mod join_order;
 mod lateral_having;
 mod lazy;
@@ -806,6 +809,7 @@ fn context(
     let (variant_planner, arguments) = variant::planner();
     let mut planners = first_planners(time, &date_part);
     planners.insert(0, variant_planner);
+    planners.insert(0, Arc::new(interval::Planner::new(time)));
     let state = SessionStateBuilder::new()
         .with_config(parser_config().with_extension(arguments))
         .with_expr_planners(planners)
@@ -834,6 +838,8 @@ fn context(
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
     ctx.register_expr_planner(Arc::new(branches::Planner::new()))
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
+    ctx.register_expr_planner(Arc::new(date_add::Planner::new(time)))
+        .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
     ctx.register_expr_planner(Arc::new(encodings::Planner))
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
     ctx.register_expr_planner(Arc::new(text_funcs::Planner::new()))
@@ -858,6 +864,8 @@ fn context(
         ])
         .chain(branches::functions())
         .chain(format_funcs::functions())
+        .chain(date_add::functions())
+        .chain([interval::function()])
         .chain(encodings::functions())
         .chain(text_funcs::functions())
         .chain(ltz::functions(&time.time_zone))
@@ -1089,6 +1097,7 @@ async fn plan(
             }
             Ok(p)
         })
+        .and_then(|p| date_compare::rewrite(p, &time.time_zone))
         .and_then(|p| ltz::rewrite(p, &as_text::Rule::new(time), &types))
         .and_then(format_funcs::with_fractions)
         .and_then(|p| as_text::exact_cells(p, columns, &types, &time.formats))
