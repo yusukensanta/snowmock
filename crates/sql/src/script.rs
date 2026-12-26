@@ -69,6 +69,106 @@ pub struct Fragment {
     pub place: Place,
     /// Whether an expression has a query in it.
     pub has_query: bool,
+    /// An expression that needs no engine if its variables have the right types.
+    pub simple: Option<Simple>,
+}
+
+/// An expression of variables, constants and a few operators.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Simple {
+    /// A variable, by its place in [`Fragment::names`].
+    Name(usize),
+    /// A whole number.
+    Number(i128),
+    /// A string.
+    Text(String),
+    /// `TRUE` and `FALSE`
+    Boolean(bool),
+    /// `NOT …`
+    Not(Box<Simple>),
+    /// `… IS NULL`, or `IS NOT NULL` (`true`).
+    IsNull(Box<Simple>, bool),
+    /// Two of them with an operator between.
+    Two(Box<Simple>, Operator, Box<Simple>),
+}
+
+/// The operators of a [`Simple`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(missing_docs)]
+pub enum Operator {
+    Eq,
+    NotEq,
+    Less,
+    LessEq,
+    Greater,
+    GreaterEq,
+    And,
+    Or,
+    Plus,
+    Minus,
+    Times,
+    Concat,
+}
+
+/// The longest text of a [`Simple`].
+const SIMPLE: usize = 1000;
+
+/// Reads `text`, an expression whose names are a `?` each.
+fn simple(text: &str) -> Option<Simple> {
+    if text.len() > SIMPLE {
+        return None;
+    }
+    let expr = limits::parse_expr(text).ok()?;
+    let mut names = 0;
+    simple_of(&expr, &mut names)
+}
+
+/// The names have to be met in the order of the text.
+fn simple_of(expr: &Expr, names: &mut usize) -> Option<Simple> {
+    use sqlparser::ast::{BinaryOperator, UnaryOperator, Value};
+    let boxed = |simple| Some(Box::new(simple));
+    Some(match expr {
+        Expr::Nested(inner) => simple_of(inner, names)?,
+        Expr::Value(value) => match &value.value {
+            Value::Placeholder(text) if text == "?" => {
+                *names += 1;
+                Simple::Name(*names - 1)
+            }
+            Value::Number(text, false) if text.bytes().all(|b| b.is_ascii_digit()) => {
+                // Longer ones are the engine's.
+                (text.len() < 30).then(|| text.parse().ok().map(Simple::Number))??
+            }
+            Value::SingleQuotedString(text) => Simple::Text(text.clone()),
+            Value::Boolean(yes) => Simple::Boolean(*yes),
+            _ => return None,
+        },
+        Expr::UnaryOp {
+            op: UnaryOperator::Not,
+            expr,
+        } => Simple::Not(simple_of(expr, names).and_then(boxed)?),
+        Expr::IsNull(inner) => Simple::IsNull(simple_of(inner, names).and_then(boxed)?, false),
+        Expr::IsNotNull(inner) => Simple::IsNull(simple_of(inner, names).and_then(boxed)?, true),
+        Expr::BinaryOp { left, op, right } => {
+            let op = match op {
+                BinaryOperator::Eq => Operator::Eq,
+                BinaryOperator::NotEq => Operator::NotEq,
+                BinaryOperator::Lt => Operator::Less,
+                BinaryOperator::LtEq => Operator::LessEq,
+                BinaryOperator::Gt => Operator::Greater,
+                BinaryOperator::GtEq => Operator::GreaterEq,
+                BinaryOperator::And => Operator::And,
+                BinaryOperator::Or => Operator::Or,
+                BinaryOperator::Plus => Operator::Plus,
+                BinaryOperator::Minus => Operator::Minus,
+                BinaryOperator::Multiply => Operator::Times,
+                BinaryOperator::StringConcat => Operator::Concat,
+                _ => return None,
+            };
+            let left = simple_of(left, names).and_then(boxed)?;
+            Simple::Two(left, op, simple_of(right, names).and_then(boxed)?)
+        }
+        _ => return None,
+    })
 }
 
 impl Fragment {
@@ -163,8 +263,48 @@ pub enum Step {
         /// Where the statement is.
         place: Place,
     },
+    /// `FOR i IN [REVERSE] <from> TO <to> DO … END FOR [<label>]`
+    For {
+        /// The variable, which nothing can be assigned to.
+        name: String,
+        /// Whether it counts down.
+        reverse: bool,
+        /// The lower bound.
+        from: Fragment,
+        /// The upper one.
+        to: Fragment,
+        /// What runs for each number.
+        steps: Vec<Step>,
+        /// What a `BREAK` or `CONTINUE` can name.
+        label: Option<String>,
+        /// Where the statement is.
+        place: Place,
+    },
+    /// `WHILE (…) DO … END WHILE`, `REPEAT … UNTIL (…) END REPEAT` and
+    /// `LOOP … END LOOP`, each with a label if it has one.
+    Loop {
+        /// What has to be true before each round.
+        condition: Option<Fragment>,
+        /// What runs.
+        steps: Vec<Step>,
+        /// What ends it after a round.
+        until: Option<Fragment>,
+        /// As in a `FOR`.
+        label: Option<String>,
+    },
+    /// `BREAK [<label>]` and `CONTINUE [<label>]`
+    Leave {
+        /// Which loop; `None` for the innermost.
+        label: Option<String>,
+        /// Whether its next round is next.
+        goes_on: bool,
+        /// Where the statement is.
+        place: Place,
+    },
     /// `x := <expression>`
     Assign {
+        /// Where the `:=` is.
+        place: Place,
         /// The variable.
         to: Reference,
         /// Its new value.
@@ -289,10 +429,7 @@ struct Reader<'a> {
 }
 
 /// The words that start a statement of the language which isn't here yet.
-const MISSING: [&str; 15] = [
-    "FOR", "WHILE", "REPEAT", "LOOP", "OPEN", "FETCH", "CLOSE", "BREAK", "EXIT", "CONTINUE",
-    "ITERATE", "CANCEL", "AWAIT", "ASYNC", "CALL",
-];
+const MISSING: [&str; 7] = ["OPEN", "FETCH", "CLOSE", "CANCEL", "AWAIT", "ASYNC", "CALL"];
 
 /// The words that can stand right before a variable (`RETURN:x`), and are no name of a
 /// column with a path behind it.
@@ -681,7 +818,11 @@ impl<'a> Reader<'a> {
             let end = self.semicolon(start)?;
             let value = self.expression(start + colon + 2, end)?;
             self.at = end;
-            return Ok(Step::Assign { to, value });
+            return Ok(Step::Assign {
+                place: self.place(start + colon + 1),
+                to,
+                value,
+            });
         }
         if self.is(start, "LET") {
             self.at += 1;
@@ -725,26 +866,143 @@ impl<'a> Reader<'a> {
         if self.is(start, "EXECUTE") && self.is(start + 1, "IMMEDIATE") {
             return self.execute();
         }
+        if self.is(start, "FOR") {
+            return self.for_loop(depth);
+        }
+        if ["WHILE", "REPEAT", "LOOP"]
+            .iter()
+            .any(|word| self.is(start, word))
+        {
+            return self.other_loop(depth);
+        }
+        let goes_on = self.is(start, "CONTINUE") || self.is(start, "ITERATE");
+        if goes_on || self.is(start, "BREAK") || self.is(start, "EXIT") {
+            self.at += 1;
+            return Ok(Step::Leave {
+                label: self.label()?,
+                goes_on,
+                place: self.place(start),
+            });
+        }
         if let Some(word) = MISSING.iter().find(|word| self.is(start, word)) {
             return Err(not_yet(word));
         }
         self.sql()
     }
 
+    /// The name before the `;`, if there is one.
+    fn label(&mut self) -> SfResult<Option<String>> {
+        if self.is_token(self.at, &Token::SemiColon) {
+            return Ok(None);
+        }
+        let name = self.name(self.at)?;
+        self.at += 1;
+        Ok(Some(name))
+    }
+
+    /// `{ DO | LOOP } … END { <word> | LOOP } [<label>]`
+    fn body(&mut self, depth: usize, word: &str) -> SfResult<(Vec<Step>, Option<String>)> {
+        let end = if self.is(self.at, "LOOP") {
+            "LOOP"
+        } else {
+            word
+        };
+        if end == word {
+            self.word("DO")?;
+        } else {
+            self.at += 1;
+        }
+        let steps = self.steps(depth + 1, &["END"])?;
+        self.word("END")?;
+        self.word(end)?;
+        Ok((steps, self.label()?))
+    }
+
+    fn for_loop(&mut self, depth: usize) -> SfResult<Step> {
+        let start = self.at;
+        let name = self.name(start + 1)?;
+        self.at += 2;
+        self.word("IN")?;
+        let reverse = self.is(self.at, "REVERSE");
+        self.at += usize::from(reverse);
+        let starts = |at: usize| self.is(at, "DO") || self.is(at, "LOOP");
+        let end = self.find(self.at, &starts);
+        if !starts(end) {
+            return Err(self.unexpected(end));
+        }
+        let to_at = self.find(self.at, &|at| self.is(at, "TO")).min(end);
+        if to_at == end {
+            return Err(not_yet("FOR over a cursor or a RESULTSET"));
+        }
+        let from = self.expression(self.at, to_at)?;
+        let to = self.expression(to_at + 1, end)?;
+        self.at = end;
+        let (steps, label) = self.body(depth, "FOR")?;
+        Ok(Step::For {
+            name,
+            reverse,
+            from,
+            to,
+            steps,
+            label,
+            place: self.place(start),
+        })
+    }
+
+    fn other_loop(&mut self, depth: usize) -> SfResult<Step> {
+        let start = self.at;
+        if self.is(start, "LOOP") {
+            let (steps, label) = self.body(depth, "")?;
+            return Ok(Step::Loop {
+                condition: None,
+                steps,
+                until: None,
+                label,
+            });
+        }
+        self.at += 1;
+        if self.is(start, "WHILE") {
+            let condition = self.condition()?;
+            let (steps, label) = self.body(depth, "WHILE")?;
+            return Ok(Step::Loop {
+                condition: Some(condition),
+                steps,
+                until: None,
+                label,
+            });
+        }
+        let steps = self.steps(depth + 1, &["UNTIL"])?;
+        self.word("UNTIL")?;
+        let until = self.condition()?;
+        self.word("END")?;
+        self.word("REPEAT")?;
+        Ok(Step::Loop {
+            condition: None,
+            steps,
+            until: Some(until),
+            label: self.label()?,
+        })
+    }
+
+    /// `(<expression>)`
+    fn condition(&mut self) -> SfResult<Fragment> {
+        let start = self.at;
+        if !self.is_token(start, &Token::LParen) {
+            return Err(self.unexpected(start));
+        }
+        let end = self.find(start + 1, &|at| self.is_token(at, &Token::RParen));
+        if !self.is_token(end, &Token::RParen) {
+            return Err(self.unexpected(end));
+        }
+        self.at = end + 1;
+        self.expression(start + 1, end)
+    }
+
     fn branches_of_if(&mut self, depth: usize) -> SfResult<Step> {
         let (mut branches, mut otherwise) = (Vec::new(), Vec::new());
         self.word("IF")?;
         loop {
-            if !self.is_token(self.at, &Token::LParen) {
-                return Err(self.unexpected(self.at));
-            }
-            let start = self.at;
-            let end = self.find(start + 1, &|at| self.is_token(at, &Token::RParen));
-            if !self.is_token(end, &Token::RParen) {
-                return Err(self.unexpected(end));
-            }
-            let condition = self.expression(start + 1, end)?;
-            self.at = end + 1;
+            let condition = self.condition()?;
             self.word("THEN")?;
             let steps = self.steps(depth + 1, &["ELSEIF", "ELSE", "END"])?;
             branches.push((condition, steps));
@@ -899,6 +1157,7 @@ impl<'a> Reader<'a> {
             session: Vec::new(),
             place: self.place(from),
             has_query: false,
+            simple: None,
         };
         for at in from..to {
             if let Token::Placeholder(text) = &self.tokens[at].token
@@ -987,6 +1246,7 @@ impl<'a> Reader<'a> {
             }
         }
         fragment.fill();
+        fragment.simple = simple(&fragment.text);
         Ok(fragment)
     }
 
