@@ -20,10 +20,11 @@ use snowmock_catalog::{sequence, typed};
 use snowmock_core::{SfError, SfResult, SfType, Timestamp, Value};
 use snowmock_exec::ScanStats;
 use snowmock_sql::{
-    Compiled, DropKind, NewConstraint, NewKey, ObjName, ObjectAlter, ParamScope, SecondaryRoles,
-    ShowScope, TableChange, UseTarget,
+    ColumnComment, Compiled, DropKind, NewConstraint, NewKey, ObjName, ObjectAlter, ParamScope,
+    SecondaryRoles, ShowScope, TableChange, UseTarget,
 };
 
+use crate::data_exec::no_such_table;
 use crate::gate::{Lane, Turn};
 use crate::info_schema::no_privileges;
 use crate::{Column, SessionContext};
@@ -130,6 +131,59 @@ pub(crate) struct CatalogExec<'a> {
 fn is_own_role(key: &ObjectKey) -> bool {
     key.kind == snowmock_catalog::grant::ROLE
         && !snowmock_governance::roles::SYSTEM_ROLES.contains(&key.name.as_str())
+}
+
+/// `002203`: the name belongs to an object of another type.
+fn found_type(found: &str, named: &str) -> SfError {
+    SfError::new(
+        "002203",
+        "02000",
+        format!(
+            "SQL compilation error: Object found is of type '{found}', not specified type '{named}'."
+        ),
+    )
+}
+
+/// The error of an `ALTER TABLE` that names a view, by its first change
+/// (recorded 2026-12-26). `None` for a change whose error isn't modelled:
+/// Snowflake renames the view.
+fn of_a_view(change: &TableChange) -> Option<SfError> {
+    match change {
+        TableChange::AddColumn { .. }
+        | TableChange::DropColumns { .. }
+        | TableChange::SetComment(_) => Some(found_type("VIEW", "TABLE")),
+        TableChange::CommentColumns(columns) if columns.iter().all(|c| c.at.is_none()) => {
+            Some(found_type("VIEW", "TABLE"))
+        }
+        TableChange::CommentColumns(_) | TableChange::DropConstraint(_) => Some(SfError::new(
+            "001434",
+            "42601",
+            "SQL compilation error:\ncannot use ALTER TABLE on a view; use ALTER VIEW instead",
+        )),
+        TableChange::RenameTo(_)
+        | TableChange::AddConstraint(_)
+        | TableChange::RenameConstraint { .. } => None,
+    }
+}
+
+/// The error of a comment for a column that the table doesn't have.
+fn no_column_to_comment(new: &ColumnComment) -> SfError {
+    let column = &new.column;
+    match new.at {
+        Some((line, position)) => SfError::new(
+            "000904",
+            "42000",
+            format!(
+                "SQL compilation error: error line {line} at position {position}\ninvalid \
+                 identifier '{column}'"
+            ),
+        ),
+        None => SfError::new(
+            "002001",
+            "02000",
+            format!("SQL compilation error:\nObject '{column}' does not exist or not authorized."),
+        ),
+    }
 }
 
 impl CatalogExec<'_> {
@@ -724,6 +778,14 @@ impl CatalogExec<'_> {
         Ok(())
     }
 
+    /// Whether there is a table of a view's name.
+    fn table_of(&self, view: &ObjectKey) -> SfResult<bool> {
+        let (Some(d), Some(s)) = (&view.database, &view.schema) else {
+            return Ok(false);
+        };
+        Ok(self.store.table(d, s, &view.name)?.is_some())
+    }
+
     fn alter_object(
         &mut self,
         ty: &'static ObjectType,
@@ -749,6 +811,17 @@ impl CatalogExec<'_> {
                     properties,
                     definition: None,
                 });
+            }
+            if key.kind == "VIEW" {
+                if matches!(action, ObjectAlter::Set(_) | ObjectAlter::Unset(_))
+                    && self.table_of(&key)?
+                {
+                    return Err(found_type("TABLE", "VIEW"));
+                }
+                if !if_exists {
+                    let missing = does_not_exist("View", &key.qualified());
+                    return Err(SfError::new(&missing.code, "42S02", missing.message));
+                }
             }
             return if if_exists {
                 Ok(Output::status(SUCCESS))
@@ -1000,11 +1073,7 @@ impl CatalogExec<'_> {
             }
         };
         if kind == DropKind::Table && !existed && self.is_view(name, "DROP TABLE")? {
-            return Err(SfError::new(
-                "002203",
-                "02000",
-                "SQL compilation error: Object found is of type 'VIEW', not specified type 'TABLE'.",
-            ));
+            return Err(found_type("VIEW", "TABLE"));
         }
         let last = name.last();
         match (existed, if_exists) {
@@ -1102,10 +1171,15 @@ impl CatalogExec<'_> {
         // an identity column's sequence in between would have its move undone.
         let _no_values_meanwhile = sequence::hold();
         let Some(mut table) = self.store.table(&d, &s, &t)? else {
+            if self.is_view(name, "ALTER TABLE")?
+                && let Some(e) = changes.first().and_then(of_a_view)
+            {
+                return Err(e);
+            }
             return if if_exists {
                 Ok(Output::status(SUCCESS))
             } else {
-                Err(does_not_exist("Table", &name.to_string()))
+                Err(no_such_table(&ObjName(vec![d, s, t])))
             };
         };
         constraint::drop_dead(self.store, &mut table)?;
@@ -1159,6 +1233,16 @@ impl CatalogExec<'_> {
                     if !found {
                         let name = name.as_deref().unwrap_or("primary key");
                         return Err(constraint::no_constraint(name));
+                    }
+                }
+                TableChange::SetComment(comment) => table.comment = comment,
+                TableChange::CommentColumns(comments) => {
+                    for new in comments {
+                        match table.columns.iter_mut().find(|c| c.name == new.column) {
+                            Some(column) => column.comment = new.comment,
+                            None if new.at.is_none() && if_exists => {}
+                            None => return Err(no_column_to_comment(&new)),
+                        }
                     }
                 }
                 TableChange::RenameTo(new) => {

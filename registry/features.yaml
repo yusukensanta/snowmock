@@ -1714,7 +1714,7 @@
 - { id: 'sql.alter_storage_lifecycle_policy', kind: command, name: 'ALTER STORAGE LIFECYCLE POLICY', docs: 'https://docs.snowflake.com/en/sql-reference/sql/alter-storage-lifecycle-policy', level: L1, crate: snowmock-catalog }
 - { id: 'sql.alter_stream', kind: command, name: 'ALTER STREAM', docs: 'https://docs.snowflake.com/en/sql-reference/sql/alter-stream', level: L1, crate: snowmock-catalog }
 - { id: 'sql.alter_streamlit', kind: command, name: 'ALTER STREAMLIT', docs: 'https://docs.snowflake.com/en/sql-reference/sql/alter-streamlit', level: L1, crate: snowmock-catalog }
-- { id: 'sql.alter_table_column', kind: command, name: 'ALTER TABLE ... ALTER COLUMN', docs: 'https://docs.snowflake.com/en/sql-reference/sql/alter-table-column', level: L0, crate: null }
+- { id: 'sql.alter_table_column', kind: command, name: 'ALTER TABLE ... ALTER COLUMN', docs: 'https://docs.snowflake.com/en/sql-reference/sql/alter-table-column', level: L1, crate: snowmock-service, internals_note: docs/internals/catalog.md }
 - { id: 'sql.alter_table_event_table', kind: command, name: 'ALTER TABLE (event tables)', docs: 'https://docs.snowflake.com/en/sql-reference/sql/alter-table-event-table', level: L0, crate: null }
 - { id: 'sql.alter_tag', kind: command, name: 'ALTER TAG', docs: 'https://docs.snowflake.com/en/sql-reference/sql/alter-tag', level: L1, crate: snowmock-catalog }
 - { id: 'sql.alter_task', kind: command, name: 'ALTER TASK', docs: 'https://docs.snowflake.com/en/sql-reference/sql/alter-task', level: L1, crate: snowmock-catalog }
@@ -1740,7 +1740,7 @@
 - { id: 'sql.begin', kind: command, name: 'BEGIN', docs: 'https://docs.snowflake.com/en/sql-reference/sql/begin', level: L2, crate: snowmock-service, internals_note: docs/internals/transactions.md }
 - { id: 'sql.call', kind: command, name: 'CALL', docs: 'https://docs.snowflake.com/en/sql-reference/sql/call', level: L0, crate: null }
 - { id: 'sql.call_with', kind: command, name: 'CALL (with anonymous procedure)', docs: 'https://docs.snowflake.com/en/sql-reference/sql/call-with', level: L0, crate: null }
-- { id: 'sql.comment', kind: command, name: 'COMMENT', docs: 'https://docs.snowflake.com/en/sql-reference/sql/comment', level: L0, crate: null }
+- { id: 'sql.comment', kind: command, name: 'COMMENT', docs: 'https://docs.snowflake.com/en/sql-reference/sql/comment', level: L2, crate: snowmock-service, internals_note: docs/internals/catalog.md }
 - { id: 'sql.commit', kind: command, name: 'COMMIT', docs: 'https://docs.snowflake.com/en/sql-reference/sql/commit', level: L2, crate: snowmock-service, internals_note: docs/internals/transactions.md }
 - { id: 'sql.copy_files', kind: command, name: 'COPY FILES', docs: 'https://docs.snowflake.com/en/sql-reference/sql/copy-files', level: L0, crate: null }
 - { id: 'sql.copy_into_location', kind: command, name: 'COPY INTO <location>', docs: 'https://docs.snowflake.com/en/sql-reference/sql/copy-into-location', level: L2, crate: snowmock-service, internals_note: docs/internals/stages.md }

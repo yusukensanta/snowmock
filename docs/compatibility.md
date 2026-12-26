@@ -74,7 +74,7 @@ How far each Snowflake command and function is supported is tracked in `registry
   - views;
   - `CREATE TABLE … AS SELECT` / `LIKE`, and `CLONE`;
   - `TIMESTAMP_TZ` columns holding data;
-  - most `ALTER TABLE` actions;
+  - most `ALTER TABLE` actions, and `COMMENT ON DATABASE` or `SCHEMA` ([catalog](internals/catalog.md));
   - clauses after a table that the engine doesn't apply: Time Travel (`AT`, `BEFORE`), `CHANGES`, `SAMPLE` and `TABLESAMPLE`; and `CONNECT BY`. Until v0.14.13 they were ignored and the query read the whole current table (#354).
 - `FOR UPDATE` fails with `000002` (`0A000`), as recorded on Snowflake. For the Time Travel clauses Snowflake has errors of its own, recorded for a table without history (`000707`, `000709`) and without change tracking (`091930`); snowmock answers `SNOWMOCK-0001` in every case.
 - Context functions (`CURRENT_USER()`, …) work only in statements that need no table.

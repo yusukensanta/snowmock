@@ -163,7 +163,7 @@ fn comparable(answer: &str) -> String {
         return text.into();
     }
     // Where the parser stops, and what it says.
-    if answer.starts_with("ERR 1003 ") && answer.contains("sql parser error") {
+    if answer.starts_with("ERR 1003 ") && answer.contains("\nsyntax error: ") {
         return "ERR 1003".into();
     }
     // What the engine says about a query it can't run.
@@ -238,6 +238,7 @@ recorded! {
     binary_functions
     binary_mixes
     binary_variant
+    comments
     defaults_and_conditions
     delete
     delete_using

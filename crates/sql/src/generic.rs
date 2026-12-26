@@ -10,6 +10,7 @@
 //!        | UNSET <KEY> [, ...] | <other action: accepted, no effect> }
 //! DROP <type> [IF EXISTS] <name> [(<types>)] [CASCADE | RESTRICT]
 //! UNDROP <type> <name>
+//! COMMENT [IF EXISTS] ON <type> <name> IS '<text>'   (`comment.rs`)
 //! { DESCRIBE | DESC } <type> <name> [(<types>)]
 //! SHOW [TERSE] <plural> [LIKE '<p>'] [IN { ACCOUNT | DATABASE [<db>] | SCHEMA [<s>] | <s> }]
 //!        [STARTS WITH '<s>'] [LIMIT <n>]
@@ -32,7 +33,7 @@ use sqlparser::tokenizer::{Location, Span, Token, Tokenizer};
 use crate::names::ObjName;
 use crate::types::sf_type;
 use crate::{Compiled, ParamScope, ShowColumnsIn as ColumnsOf, ShowScope, ShownKeys, TableChange};
-use crate::{grant, session, variable};
+use crate::{comment, grant, session, variable};
 
 /// Words that may sit between `CREATE [OR REPLACE]` and the object type.
 const MODIFIERS: &[&str] = &[
@@ -153,7 +154,7 @@ impl<'a> Cursor<'a> {
 
     /// Where the next token starts (or the text ends), as Snowflake reports
     /// it in errors: 1-based line and 0-based column of the statement text.
-    fn location(&self) -> (u64, u64) {
+    pub(crate) fn location(&self) -> (u64, u64) {
         let at = match self.idx.get(self.pos) {
             Some(&i) => self.spans.get(i).map(|s| s.start),
             None => self.spans.last().map(|s| s.end),
@@ -188,6 +189,18 @@ impl<'a> Cursor<'a> {
                 .trim()
                 .to_string()
         })
+    }
+
+    /// The text of the tokens from `from` up to `to`, as written.
+    pub(crate) fn text_between(&self, from: usize, to: usize) -> String {
+        let Some(tokens) = self.idx.get(from..to) else {
+            return String::new();
+        };
+        match tokens {
+            [] => String::new(),
+            [first, .., last] => self.all[*first..=*last].iter().map(token_text).collect(),
+            [only] => token_text(&self.all[*only]),
+        }
     }
 
     /// The text of a balanced `( ... )` group starting here, consumed.
@@ -585,7 +598,7 @@ fn type_after(c: &mut Cursor<'_>, verb: Verb) -> Option<SfResult<&'static Object
     })
 }
 
-fn max_parts(ty: &ObjectType) -> usize {
+pub(crate) fn max_parts(ty: &ObjectType) -> usize {
     match ty.scope {
         object_types::Scope::Account => 1,
         object_types::Scope::Database => 2,
@@ -721,6 +734,9 @@ fn rename_constraint(c: &Cursor<'_>) -> Option<SfResult<Compiled>> {
 fn alter(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
     if let Some(renamed) = rename_constraint(c) {
         return Some(renamed);
+    }
+    if let Some(commented) = comment::alter_table(c) {
+        return Some(Ok(commented));
     }
     let ty = match type_after(c, Verb::Alter)? {
         Ok(ty) => ty,
@@ -1182,6 +1198,7 @@ pub(crate) fn compile(sql: &str) -> Option<SfResult<Compiled>> {
             Some(session::compile(sql, &tokens[from..], &spans[from..], end))
         }
         "ALTER" => alter(&mut c),
+        "COMMENT" => Some(comment::compile(&mut c)),
         "DROP" => drop(&mut c),
         "UNDROP" => undrop(&mut c),
         "DESCRIBE" | "DESC" => describe(&mut c),

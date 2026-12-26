@@ -1,0 +1,308 @@
+> create or replace table ~ca(id int comment 'first', "low" varchar)
+ok
+
+> create or replace view ~cv as select * from ~ca
+ok
+
+> comment on table ~ca is 'one'
+[{"status":"Statement executed successfully."}]
+
+> comment if exists on table ~nosuch is 'one'
+[{"status":"Statement executed successfully."}]
+
+> comment on table ~nosuch is 'one'
+ERR 2003 42S02 SQL compilation error:
+Table '~NOSUCH' does not exist or not authorized.
+
+> comment if exists on table ~ca is 'it''s'
+[{"status":"Statement executed successfully."}]
+
+> comment on view ~cv is 'v'
+[{"status":"Statement executed successfully."}]
+
+> comment on table ~cv is 'v2'
+ERR 2203 02000 SQL compilation error: Object found is of type 'VIEW', not specified type 'TABLE'.
+
+> comment if exists on table ~cv is 'x'
+ERR 2203 02000 SQL compilation error: Object found is of type 'VIEW', not specified type 'TABLE'.
+
+> comment on view ~ca is 'v3'
+ERR 2203 02000 SQL compilation error: Object found is of type 'TABLE', not specified type 'VIEW'.
+
+> comment if exists on view ~ca is 'x'
+ERR 2203 02000 SQL compilation error: Object found is of type 'TABLE', not specified type 'VIEW'.
+
+> comment on view ~nosuch is 'v3'
+ERR 2003 42S02 SQL compilation error:
+View '~NOSUCH' does not exist or not authorized.
+
+> comment if exists on view ~nosuch is 'x'
+[{"status":"Statement executed successfully."}]
+
+> comment on column ~ca.id is 'c1'
+[{"status":"Statement executed successfully."}]
+
+> comment on column ~ca."low" is 'c2'
+[{"status":"Statement executed successfully."}]
+
+> comment on column ~ca.nope is 'c2'
+ERR 2001 02000 SQL compilation error:
+Object 'NOPE' does not exist or not authorized.
+
+> comment if exists on column ~ca.nope is 'x'
+[{"status":"Statement executed successfully."}]
+
+> comment on column ~nosuch.id is 'c2'
+ERR 2003 42S02 SQL compilation error:
+Table '~NOSUCH' does not exist or not authorized.
+
+> comment if exists on column ~nosuch.id is 'x'
+[{"status":"Statement executed successfully."}]
+
+> comment on column ~cv.id is 'c3'
+ERR 2203 02000 SQL compilation error: Object found is of type 'VIEW', not specified type 'TABLE'.
+
+> comment if exists on column ~cv.id is 'x'
+ERR 2203 02000 SQL compilation error: Object found is of type 'VIEW', not specified type 'TABLE'.
+
+> comment on column id is 'c3'
+ERR 905 42000 SQL compilation error: error line 1 at position 18
+invalid column identifier 'id'; expected table.column
+
+> comment on column a.~ca.id is 'full'
+ERR 2043 02000 SQL compilation error:
+Object does not exist, or operation cannot be performed.
+
+> alter table ~ca alter id comment 'd1'
+[{"status":"Statement executed successfully."}]
+
+> alter table ~ca alter column id comment 'd2', column "low" comment 'd3'
+[{"status":"Statement executed successfully."}]
+
+> alter table ~ca modify id comment 'd4', "low" comment 'd5'
+[{"status":"Statement executed successfully."}]
+
+> alter table ~ca modify (id comment 'd6', "low" comment 'd7')
+[{"status":"Statement executed successfully."}]
+
+> alter table ~ca alter (column id comment 'd8')
+[{"status":"Statement executed successfully."}]
+
+> alter table ~ca alter id comment = 'd9'
+ERR 1003 42000 SQL compilation error:
+syntax error line 1 at position 32 unexpected '='.
+
+> alter table ~ca alter id unset comment
+[{"status":"Statement executed successfully."}]
+
+> select column_name, comment from SNOWMOCK_CLAUDE_DB.INFORMATION_SCHEMA.COLUMNS where table_name = 'CA' order by ordinal_position
+[{"COLUMN_NAME":"ID","COMMENT":null},{"COLUMN_NAME":"low","COMMENT":"d7"}]
+
+> alter table ~ca alter nope comment 'x'
+ERR 904 42000 SQL compilation error: error line 1 at position 21
+invalid identifier 'NOPE'
+
+> alter table ~ca alter id comment 'z', nope comment 'x'
+ERR 904 42000 SQL compilation error: error line 1 at position 37
+invalid identifier 'NOPE'
+
+> alter table ~ca alter id comment null
+ERR 1003 42000 SQL compilation error:
+syntax error line 1 at position 32 unexpected 'null'.
+
+> alter table ~ca alter id comment
+ERR 1003 42000 SQL compilation error:
+syntax error line 1 at position 31 unexpected '<EOF>'.
+
+> alter table ~ca alter "ID" comment '', "low" unset comment
+[{"status":"Statement executed successfully."}]
+
+> select column_name, comment from SNOWMOCK_CLAUDE_DB.INFORMATION_SCHEMA.COLUMNS where table_name = 'CA' order by ordinal_position
+[{"COLUMN_NAME":"ID","COMMENT":""},{"COLUMN_NAME":"low","COMMENT":null}]
+
+> alter table if exists ~nosuch alter id comment 'x'
+[{"status":"Statement executed successfully."}]
+
+> alter table ~nosuch alter id comment 'x'
+ERR 2003 42S02 SQL compilation error:
+Table '~NOSUCH' does not exist or not authorized.
+
+> alter table ~cv alter id comment 'x'
+ERR 1434 42601 SQL compilation error:
+cannot use ALTER TABLE on a view; use ALTER VIEW instead
+
+> alter table if exists ~cv alter id comment 'x'
+ERR 1434 42601 SQL compilation error:
+cannot use ALTER TABLE on a view; use ALTER VIEW instead
+
+> alter table ~ca set comment 'x'
+ERR 1003 42000 SQL compilation error:
+syntax error line 1 at position 27 unexpected ''x''.
+
+> alter table ~ca set comment = null
+[{"status":"Statement executed successfully."}]
+
+> alter table ~ca set comment = 't1'
+[{"status":"Statement executed successfully."}]
+
+> select table_name, comment from SNOWMOCK_CLAUDE_DB.INFORMATION_SCHEMA.TABLES where table_name in ('CA','CV') order by 1
+[{"COMMENT":"t1","TABLE_NAME":"CA"},{"COMMENT":"v","TABLE_NAME":"CV"}]
+
+> alter table ~ca unset comment
+[{"status":"Statement executed successfully."}]
+
+> alter view ~cv set comment = 't2'
+[{"status":"Statement executed successfully."}]
+
+> alter view ~cv unset comment
+[{"status":"Statement executed successfully."}]
+
+> select table_name, comment from SNOWMOCK_CLAUDE_DB.INFORMATION_SCHEMA.TABLES where table_name in ('CA','CV') order by 1
+[{"COMMENT":null,"TABLE_NAME":"CA"},{"COMMENT":null,"TABLE_NAME":"CV"}]
+
+> alter table ~cv set comment = 'x'
+ERR 2203 02000 SQL compilation error: Object found is of type 'VIEW', not specified type 'TABLE'.
+
+> alter table ~cv unset comment
+ERR 2203 02000 SQL compilation error: Object found is of type 'VIEW', not specified type 'TABLE'.
+
+> alter table if exists ~nosuch set comment = 'x'
+[{"status":"Statement executed successfully."}]
+
+> alter table ~nosuch set comment = 'x'
+ERR 2003 42S02 SQL compilation error:
+Table '~NOSUCH' does not exist or not authorized.
+
+> alter table ~nosuch add column b int
+ERR 2003 42S02 SQL compilation error:
+Table '~NOSUCH' does not exist or not authorized.
+
+> alter table ~nosuch drop column b
+ERR 2003 42S02 SQL compilation error:
+Table '~NOSUCH' does not exist or not authorized.
+
+> alter table ~nosuch rename to other
+ERR 2003 42S02 SQL compilation error:
+Table '~NOSUCH' does not exist or not authorized.
+
+> alter table ~nosuch drop constraint x
+ERR 2003 42S02 SQL compilation error:
+Table '~NOSUCH' does not exist or not authorized.
+
+> alter table ~cv add column b int
+ERR 2203 02000 SQL compilation error: Object found is of type 'VIEW', not specified type 'TABLE'.
+
+> alter table if exists ~cv add column b int
+ERR 2203 02000 SQL compilation error: Object found is of type 'VIEW', not specified type 'TABLE'.
+
+> alter table ~cv drop column id
+ERR 2203 02000 SQL compilation error: Object found is of type 'VIEW', not specified type 'TABLE'.
+
+> alter table ~cv drop constraint x
+ERR 1434 42601 SQL compilation error:
+cannot use ALTER TABLE on a view; use ALTER VIEW instead
+
+> alter view ~nosuch set comment = 'x'
+ERR 2003 42S02 SQL compilation error:
+View '~NOSUCH' does not exist or not authorized.
+
+> alter view ~nosuch rename to other
+ERR 2003 42S02 SQL compilation error:
+View '~NOSUCH' does not exist or not authorized.
+
+> alter view ~nosuch set secure
+ERR 2003 42S02 SQL compilation error:
+View '~NOSUCH' does not exist or not authorized.
+
+> alter view ~ca set comment = 'x'
+ERR 2203 02000 SQL compilation error: Object found is of type 'TABLE', not specified type 'VIEW'.
+
+> alter view if exists ~ca set comment = 'x'
+ERR 2203 02000 SQL compilation error: Object found is of type 'TABLE', not specified type 'VIEW'.
+
+> alter view ~ca unset comment
+ERR 2203 02000 SQL compilation error: Object found is of type 'TABLE', not specified type 'VIEW'.
+
+> comment on table ~ca is null
+ERR 1003 42000 SQL compilation error:
+syntax error line 1 at position 23 unexpected 'null'.
+
+> comment on table ~ca is $x
+ERR 1003 42000 SQL compilation error:
+syntax error line 1 at position 23 unexpected '$x'.
+
+> comment on table ~ca 'x'
+ERR 1003 42000 SQL compilation error:
+syntax error line 1 at position 20 unexpected ''x''.
+
+> comment on table ~ca is 'x' 'y'
+ERR 1003 42000 SQL compilation error:
+syntax error line 1 at position 27 unexpected ''y''.
+
+> comment on index ~ca is 's'
+ERR 1003 42000 SQL compilation error:
+syntax error line 1 at position 11 unexpected 'index'.
+syntax error line 1 at position 17 unexpected 'ca'.
+
+> comment on foo ~ca is 'x'
+ERR 398014 02000 SQL compilation error: Object type or Class 'FOO' does not exist or not authorized.
+
+> comment on constraint ~ca is 's'
+ERR 2 0A000 Unsupported feature 'comment'.
+
+> create or replace sequence ~sq
+ok
+
+> comment on sequence ~sq is 's'
+[{"status":"Statement executed successfully."}]
+
+> select comment from SNOWMOCK_CLAUDE_DB.INFORMATION_SCHEMA.SEQUENCES where sequence_name = 'SQ'
+[{"COMMENT":"s"}]
+
+> comment on sequence ~nosq is 's'
+ERR 2003 02000 SQL compilation error:
+Sequence '~NOSQ' does not exist or not authorized.
+
+> comment on sequence ~ca is 's'
+ERR 2003 02000 SQL compilation error:
+Sequence '~CA' does not exist or not authorized.
+
+> comment on table ~sq is 's'
+ERR 2003 42S02 SQL compilation error:
+Table '~SQ' does not exist or not authorized.
+
+> comment on table ~ca is ''
+[{"status":"Statement executed successfully."}]
+
+> select table_name, comment from SNOWMOCK_CLAUDE_DB.INFORMATION_SCHEMA.TABLES where table_name in ('CA','CV') order by 1
+[{"COMMENT":"","TABLE_NAME":"CA"},{"COMMENT":null,"TABLE_NAME":"CV"}]
+
+> create or replace table ~ca3(id int)
+ok
+
+> insert into ~ca3 values (1)
+[{"#rows inserted":1}]
+
+> begin
+[{"status":"Statement executed successfully."}]
+
+> insert into ~ca3 values (2)
+[{"#rows inserted":1}]
+
+> comment on table ~ca3 is 'x'
+[{"status":"Statement executed successfully."}]
+
+> rollback
+[{"status":"Statement executed successfully."}]
+
+> select count(*) n from ~ca3
+[{"N":2}]
+
+> create or replace temporary table ~tca(id int)
+ok
+
+> comment on table ~tca is 't'
+[{"status":"Statement executed successfully."}]
+
+> comment on column ~tca.id is 'tc'
+[{"status":"Statement executed successfully."}]
