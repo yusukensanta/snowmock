@@ -67,3 +67,15 @@ snowmock: ERR SNOWMOCK-0001
 > select p.id pid, q.id qid from ~b q right join ~a p on p.id = q.id and p.id in (select id from ~a where id > 1) order by 1
 [{"PID":2,"QID":null}]
 snowmock: ERR SNOWMOCK-0001
+
+> select p.id pid, q.id qid from ~a p join ~b q on p.id in (select z.id from ~a z where z.x < q.y) order by 1,2
+[{"PID":1,"QID":1},{"PID":1,"QID":3},{"PID":2,"QID":1},{"PID":2,"QID":3}]
+
+> CREATE TABLE ~c (id INT, x INT)
+ok
+
+> INSERT INTO ~c VALUES (1,10),(2,0)
+[{"#rows inserted":2}]
+
+> select p.id pid from ~c p join ~c q on p.id = q.id and exists (select 1 from ~c z where z.id = p.id and z.x > 0) and q.x / p.x >= 0 order by 1
+[{"PID":1}]

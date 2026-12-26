@@ -816,6 +816,13 @@ fn parser_config() -> SessionConfig {
         .set_usize("datafusion.sql_parser.recursion_limit", 2500)
 }
 
+/// The engine's analyzer rules and, after them, snowmock's.
+fn analyzer_rules(builder: SessionStateBuilder, time: &StatementTime) -> SessionStateBuilder {
+    builder
+        .with_analyzer_rule(Arc::new(as_text::Rule::new(time)))
+        .with_analyzer_rule(Arc::new(on_subqueries::Rule))
+}
+
 /// The engine's logical rules, with snowmock's.
 fn optimizer_rules(time_zone: &str) -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
     let rules = guard::optimizer_rules(unions::optimizer_rules(join_order::optimizer_rules(
@@ -881,12 +888,11 @@ fn context(
     planners.insert(0, variant_planner);
     planners.insert(0, Arc::new(interval::Planner::new(time)));
     planners.insert(0, Arc::new(tz_compare::Planner));
-    let state = SessionStateBuilder::new()
+    let builder = SessionStateBuilder::new()
         .with_config(parser_config().with_extension(arguments))
         .with_expr_planners(planners)
-        .with_default_features()
-        .with_analyzer_rule(Arc::new(as_text::Rule::new(time)))
-        .with_analyzer_rule(Arc::new(on_subqueries::Rule))
+        .with_default_features();
+    let state = analyzer_rules(builder, time)
         .with_optimizer_rules(optimizer_rules(&time.time_zone))
         .with_physical_optimizer_rules(guard::physical_optimizer_rules())
         .with_statistics_registry(exact_statistics::registry())

@@ -119,11 +119,11 @@ Recorded on 2026-12-26 (#332), replayed by `crates/service/tests/recorded/subque
 - An inner join takes `EXISTS`, `IN` and scalar subqueries in its `ON`, also correlated ones.
 - In an outer join, a subquery condition that reads the side whose rows are kept drops rows of that side: with `a` = 1, 2 and no match for 2, `a LEFT JOIN b ON a.id = b.id AND a.id IN (SELECT 2)` gives only `2, NULL`.
 
-The engine runs `EXISTS` and a correlated scalar subquery only in a filter. For an inner join `snowmock-exec` (`on_subqueries.rs`) moves such a condition above the join, which keeps the same rows.
+The engine runs `EXISTS`, and a correlated `IN` or scalar subquery over both sides, only in a filter. For an inner join `snowmock-exec` (`on_subqueries.rs`) moves such a condition into one, which keeps the same rows: on the input whose columns it reads, so that it drops rows before the join and the joins can still be reordered, or above the join when it reads both sides.
 
 ## Differences
 
-- **`EXISTS` and correlated scalar subqueries in the `ON` of an outer join** are not supported (`SNOWMOCK-0001`), and neither is `IN` over the side whose rows are kept. Snowflake runs some of these; its rows for the last kind aren't those of the standard, so they aren't copied.
+- **`EXISTS` and correlated subqueries in the `ON` of an outer join** are not supported (`SNOWMOCK-0001`), and neither is `IN` over the side whose rows are kept. Snowflake runs some of these; its rows for the last kind aren't those of the standard, so they aren't copied.
 
 - **Versions up to v0.14.11** let names outside a subquery without an alias read the tables inside it (#362). A correlated condition could compare the inner table with itself and return wrong rows, `SELECT b.y FROM (SELECT * FROM b)` worked, and the same table beside such a subquery failed with `000013`.
 - **A `WITH` name used again** (recorded 2026-12-25). `WITH a AS (SELECT * FROM a) SELECT id FROM a` fails with `000013`, on Snowflake with `001100`, `'A' is an invalid Recursive CTE`. An inner `WITH` that reads and reuses the name of an outer one, `WITH w AS (SELECT 1 k) SELECT * FROM (WITH w AS (SELECT k + 1 k FROM w) SELECT k FROM w) p`, runs on Snowflake and fails here with `000013`.
