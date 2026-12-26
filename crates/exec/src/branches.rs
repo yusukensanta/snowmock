@@ -19,6 +19,7 @@ use crate::typing::TypeOf as _;
 use std::sync::Arc;
 
 use crate::coerce;
+use crate::mixed_texts;
 use arrow::datatypes::{DataType, Field, FieldRef};
 use datafusion::common::{DFSchema, ScalarValue, internal_err};
 use datafusion::error::Result;
@@ -137,6 +138,62 @@ fn cast_branches(case: Case, ty: &DataType) -> Case {
     )
 }
 
+impl Planner {
+    /// Plans `GREATEST`, `LEAST` and `NULLIF`, which are compared and returned
+    /// as `FLOAT`s when one of them is one.
+    fn compared(
+        &self,
+        expr: RawScalarExpr,
+        schema: &DFSchema,
+    ) -> Result<PlannerResult<RawScalarExpr>> {
+        let mut expr = expr;
+        // `NULLIF` returns its first argument, a text too.
+        if expr.func.name() == "nullif"
+            && let Some(planned) = mixed_texts::nullif_text(&expr.args, schema)?
+        {
+            return Ok(PlannerResult::Planned(planned));
+        }
+        if expr.func.name() != "nullif" {
+            let mut all: Vec<&mut Expr> = expr.args.iter_mut().collect();
+            mixed_texts::convert(&mut all, schema, &self.width)?;
+        }
+        if let Some(ty) = float_type(&expr.args, schema)? {
+            for a in &mut expr.args {
+                *a = cast(a.clone(), ty.clone());
+            }
+        }
+        // A time or timestamp has the scale of the widest argument,
+        // `NULLIF` that of its first (recorded 2026-12-26, #840).
+        let mut temporal = false;
+        for a in &expr.args {
+            let ty = a.type_of(schema)?;
+            temporal |= matches!(ty, DataType::Time64(_) | DataType::Timestamp(..));
+        }
+        if temporal {
+            let counted = if expr.func.name() == "nullif" {
+                1
+            } else {
+                expr.args.len()
+            };
+            let width = width_of(&expr.args[..counted.min(expr.args.len())], schema)?;
+            // The first argument of `NULLIF` can be a string or a
+            // `NULL`, whose length is no scale.
+            if matches!(
+                width,
+                Some(Width::Time(_) | Width::Ltz(_) | Width::Ntz(_) | Width::Mixed(_))
+            ) {
+                let call = ScalarFunction::new_udf(expr.func, expr.args);
+                return Ok(PlannerResult::Planned(format_funcs::tag(
+                    &self.width,
+                    Expr::ScalarFunction(call),
+                    width,
+                )));
+            }
+        }
+        Ok(PlannerResult::Original(expr))
+    }
+}
+
 impl ExprPlanner for Planner {
     fn plan_scalar(
         &self,
@@ -145,11 +202,18 @@ impl ExprPlanner for Planner {
     ) -> Result<PlannerResult<RawScalarExpr>> {
         let skip = match (expr.func.name(), expr.args.as_slice()) {
             (CASE, [Expr::Case(case)]) => {
-                let branches = case_branches(case);
+                let mut case = case.clone();
+                let mut thens: Vec<&mut Expr> = case
+                    .when_then_expr
+                    .iter_mut()
+                    .map(|(_, then)| then.as_mut())
+                    .chain(case.else_expr.as_deref_mut())
+                    .collect();
+                mixed_texts::convert(&mut thens, schema, &self.width)?;
+                let branches = case_branches(&case);
                 let width = width_of(&branches, schema)?;
                 let number = number_type(&branches, schema)?;
-                let [case] = <[Expr; 1]>::try_from(expr.args)
-                    .map_err(|_| datafusion::error::DataFusionError::Internal(CASE.into()))?;
+                let case = Expr::Case(case);
                 let ty = match number {
                     Some((p, s)) => Some(DataType::Decimal128(p, i8::try_from(s).unwrap_or(0))),
                     None => float_type(&branches, schema)?,
@@ -169,47 +233,12 @@ impl ExprPlanner for Planner {
             }
             ("coalesce" | "nvl", [_, ..]) => 0,
             ("nvl2", [_, _, ..]) => 1,
-            // Compared and returned as `FLOAT`s when one of them is one.
-            ("greatest" | "least" | "nullif", _) => {
-                let mut expr = expr;
-                if let Some(ty) = float_type(&expr.args, schema)? {
-                    for a in &mut expr.args {
-                        *a = cast(a.clone(), ty.clone());
-                    }
-                }
-                // A time or timestamp has the scale of the widest argument,
-                // `NULLIF` that of its first (recorded 2026-12-26, #840).
-                let mut temporal = false;
-                for a in &expr.args {
-                    let ty = a.type_of(schema)?;
-                    temporal |= matches!(ty, DataType::Time64(_) | DataType::Timestamp(..));
-                }
-                if temporal {
-                    let counted = if expr.func.name() == "nullif" {
-                        1
-                    } else {
-                        expr.args.len()
-                    };
-                    let width = width_of(&expr.args[..counted.min(expr.args.len())], schema)?;
-                    // The first argument of `NULLIF` can be a string or a
-                    // `NULL`, whose length is no scale.
-                    if matches!(
-                        width,
-                        Some(Width::Time(_) | Width::Ltz(_) | Width::Ntz(_) | Width::Mixed(_))
-                    ) {
-                        let call = ScalarFunction::new_udf(expr.func, expr.args);
-                        return Ok(PlannerResult::Planned(format_funcs::tag(
-                            &self.width,
-                            Expr::ScalarFunction(call),
-                            width,
-                        )));
-                    }
-                }
-                return Ok(PlannerResult::Original(expr));
-            }
+            ("greatest" | "least" | "nullif", _) => return self.compared(expr, schema),
             _ => return Ok(PlannerResult::Original(expr)),
         };
         let mut args = expr.args;
+        let mut returned: Vec<&mut Expr> = args[skip..].iter_mut().collect();
+        mixed_texts::convert(&mut returned, schema, &self.width)?;
         let width = width_of(&args[skip..], schema)?;
         // `COALESCE` and `NVL` are nullable by their last argument, `NVL2` by
         // either branch (#258).

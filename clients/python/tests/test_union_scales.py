@@ -51,11 +51,14 @@ def test_greatest_over_a_union_keeps_its_fractions(conn, branches):
         assert cur.fetchone() == (datetime.time(1, 2, 3, 123000),)
 
 
-@pytest.mark.parametrize(
-    "expr, scale",
-    [("nullif('2024-05-05 01:02:03.123456', n)", 9), ("nullif(null, n)", 9)],
-)
-def test_nullif_takes_no_scale_from_a_string_or_a_null(conn, expr, scale):
+def test_nullif_takes_no_scale_from_a_null(conn):
     with conn.cursor() as cur:
-        cur.execute(f"select {expr} from (select '2024-01-02'::timestamp_ntz(6) n)")
-        assert cur.description[0].scale == scale, expr
+        cur.execute("select nullif(null, n) from (select '2024-01-02'::timestamp_ntz(6) n)")
+        assert cur.description[0].scale == 9
+
+
+def test_nullif_of_a_string_and_a_timestamp_is_the_string(conn):
+    text = "2024-05-05 01:02:03.123456"
+    with conn.cursor() as cur:
+        cur.execute(f"select nullif('{text}', n) from (select '2024-01-02'::timestamp_ntz(6) n)")
+        assert cur.fetchone() == (text,)

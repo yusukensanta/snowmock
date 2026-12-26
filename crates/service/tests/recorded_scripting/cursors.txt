@@ -308,13 +308,11 @@ declare v variant := 1.5; begin let y := v + 1; let z := y; return z; end
 
 declare c cursor for select 'q'::varchar as s; begin for x in c do let y := coalesce(x.s, 'a'); return y; end for; end
 => [["q"]] VARCHAR(134217728)
-snowmock: ERR SNOWMOCK-0001 0A000 a variable without a type whose first value has the type of a row's column is not supported by snowmock yet
 declare c cursor for select 2.5::number(5,2) as p; begin for x in c do let y := nvl(x.p, x.p); return y; end for; end
 => ERR 92228 P0000 SQL compilation error: error line 1 at position 71\n variable 'Y' cannot have its type inferred from initializer
 snowmock: ERR SNOWMOCK-0001 0A000 a variable without a type whose first value has the type of a row's column is not supported by snowmock yet
 declare c cursor for select 2.5::number(5,2) as p; begin for x in c do let y := iff(true, x.p, 1); return y; end for; end
 => [[2.5]] NUMBER(5,2)
-snowmock: ERR SNOWMOCK-0001 0A000 a variable without a type whose first value has the type of a row's column is not supported by snowmock yet
 declare c cursor for select '2024-01-05'::date as d; begin for x in c do let y := x.d + 1; y := 5; return y; end for; end
 => [[5]] NUMBER(38,0)
 snowmock: ERR 1007 22023 Uncaught exception of type 'EXPRESSION_ERROR' on line 1 at position 96 : SQL compilation error:\ninvalid type [CAST(NUMBER(1,0) AS DATE)]
