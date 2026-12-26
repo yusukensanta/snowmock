@@ -74,6 +74,9 @@ fn literal(value: Value) -> SfResult<BindLiteral> {
 
 /// The literal for one bind (scalar binds) or one row of it (array binds).
 fn bind_literal(bind: &Bind, row: Option<usize>) -> SfResult<BindLiteral> {
+    if let Some((ty, value)) = &bind.typed {
+        return crate::variables::typed_literal(*ty, value);
+    }
     let value = match (row, &bind.array) {
         (Some(r), Some(values)) => values.get(r).cloned().flatten(),
         _ => bind.value.clone(),

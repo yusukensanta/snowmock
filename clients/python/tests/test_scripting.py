@@ -41,3 +41,29 @@ def test_an_error_is_that_of_the_text(cur):
 def test_a_file_transfer_is_refused(cur):
     with pytest.raises(ProgrammingError, match="SNOWMOCK-0001|not supported"):
         cur.execute("execute immediate 'put file:///tmp/nosuch @~'")
+
+
+def test_a_block_has_one_value(cur):
+    cur.execute("""
+        declare
+            n int default 0;
+        begin
+            insert into t values (3, 'z');
+            select sum(a) into :n from t;
+            if (n > 5) then
+                return 'sum ' || n;
+            end if;
+        end;
+    """)
+    assert [c.name for c in cur.description] == ["anonymous block"]
+    assert cur.fetchall() == [("sum 6",)]
+
+
+def test_a_block_in_dollar_quotes(cur):
+    assert cur.execute("execute immediate $$ begin let x := 2; return x * 21; end $$").fetchone() == (42,)
+
+
+def test_an_error_in_a_block_says_where_it_was(cur):
+    with pytest.raises(ProgrammingError, match="Uncaught exception of type 'EXPRESSION_ERROR' on line 1 at position 13") as error:
+        cur.execute("begin return 1/0; end")
+    assert error.value.errno == 100051

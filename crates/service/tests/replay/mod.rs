@@ -6,6 +6,7 @@
 //! `=> ERR <code> <SQLSTATE> <message>` with `\n` for a line feed. The place of an
 //! error is not compared, nor are the arguments in the brackets of a message about
 //! their number, nor what Snowflake says about roles after "not authorized".
+//! `⏎` in a statement is a line feed.
 //! Where snowmock answers something else, `snowmock: ` and its answer follow:
 //! these are the known differences.
 //! `SNOWMOCK_RECORDED=print` prints every difference instead of failing.
@@ -112,7 +113,7 @@ pub(crate) fn replay(name: &str, script: &str) {
         let expected = differs.map_or(recorded.clone(), |line| {
             compared(&line["snowmock: ".len()..])
         });
-        let full = answer(&svc, &token, sql);
+        let full = answer(&svc, &token, &sql.replace('⏎', "\n"));
         let got = compared(&full);
         if got != expected || (differs.is_some() && got == recorded) {
             writeln!(wrong, "{sql}\n=> {recorded}\nsnowmock: {full}").unwrap();

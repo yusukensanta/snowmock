@@ -50,6 +50,7 @@ mod placeholder;
 mod print;
 mod query;
 mod results;
+pub mod script;
 mod select;
 mod sequence;
 mod session;

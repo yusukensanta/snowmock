@@ -19,6 +19,8 @@ mape = "mape" # MAPE: mean absolute percentage error
 ba = "ba"
 # REGEXP_LIKE('abc', 'a.c', 'iz'): a bad letter after a good one
 iz = "iz"
+# A wrong SELECT in recorded blocks (crates/service/tests/recorded_scripting).
+selec = "selec"
 # Snowflake number format elements (scripts/record/cases).
 tme = "tme" # TME: text-minimal format with an exponent
 # A cut-off `true` in a recorded JSON error (crates/exec/src/variant/json.rs).

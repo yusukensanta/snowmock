@@ -161,7 +161,8 @@ pub(crate) fn binds(
 /// value recorded for the common case; see `docs/internals/catalog.md`.
 fn statement_type_id(kind: StatementKind) -> u32 {
     match kind {
-        StatementKind::Select => statement_type::SELECT,
+        // A block's own isn't recorded; it has rows, as a SELECT has.
+        StatementKind::Select | StatementKind::Script => statement_type::SELECT,
         StatementKind::Insert => statement_type::INSERT,
         StatementKind::Update => statement_type::UPDATE,
         StatementKind::Delete => statement_type::DELETE,

@@ -39,7 +39,7 @@ A table version is a list of partitions ([micro-partitions](micro-partitions.md)
 - **A table that another session renames to the name of a temporary table** of the transaction's session keeps the changes: the `ROLLBACK` fails with `SNOWMOCK-0001`.
 - `TRUNCATE TABLE` commits like DDL and is not undone, as on Snowflake (recorded 2026-12-25).
 - **DDL that doesn't commit.** On Snowflake (recorded 2026-12-26, with the statements of `scripts/record/cases/round2/53_staged_binds.sql` and more) `CREATE STAGE`, temporary or not, `CREATE FILE FORMAT`, `CREATE SEQUENCE` and `ALTER STAGE … SET` leave an open transaction as it is. `CREATE TABLE`, also a temporary one, and `DROP STAGE` commit it. Here `CREATE SEQUENCE` and `ALTER STAGE` commit it too. Other types aren't recorded.
-- Not supported: `SHOW TRANSACTIONS`, `CURRENT_TRANSACTION()`, `TRANSACTION_ABORT_ON_ERROR`, `SYSTEM$ABORT_TRANSACTION`, transactions in stored procedures, and `BEGIN … END` scripting blocks.
+- Not supported: `SHOW TRANSACTIONS`, `CURRENT_TRANSACTION()`, `TRANSACTION_ABORT_ON_ERROR`, `SYSTEM$ABORT_TRANSACTION`, and transactions in stored procedures. For those in blocks see [scripting](scripting.md).
 - The statement type id of `BEGIN` (`0x5400`) is recorded ([catalog](catalog.md)); those of `COMMIT` and `ROLLBACK` are too.
 
 ## Recorded on Snowflake

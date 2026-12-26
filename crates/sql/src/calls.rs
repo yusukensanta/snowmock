@@ -1330,6 +1330,11 @@ fn quote_date_part(
     Ok(())
 }
 
+/// Writes the date parts in `expr` as strings, so that no name in it is one.
+pub(crate) fn date_parts_as_text(expr: &mut Expr) {
+    let _ = VisitMut::visit(expr, &mut DateParts(&[], &mut None));
+}
+
 /// Writes the date parts in an expression as strings.
 struct DateParts<'a>(&'a [String], &'a mut Option<SfError>);
 

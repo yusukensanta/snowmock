@@ -2101,6 +2101,13 @@ pub enum BindLiteral {
         /// The type to cast to.
         ty: String,
     },
+    /// A VARIANT, ARRAY or OBJECT, as its JSON.
+    Json {
+        /// The value as text.
+        text: String,
+        /// The type to cast to.
+        ty: String,
+    },
 }
 
 impl BindLiteral {
@@ -2120,6 +2127,7 @@ impl BindLiteral {
                 };
                 return cast_expr(text.map(literal), &ty);
             }
+            Self::Json { text, ty } => return json_expr(text, &ty),
         }))
     }
 }
@@ -2141,6 +2149,23 @@ pub(crate) fn string_literal(text: String) -> sqlparser::ast::Value {
         value: text,
         tag: (!tag.is_empty()).then_some(tag),
     })
+}
+
+/// `PARSE_JSON(<text>)` as a `ty`, with the text put in as a value.
+fn json_expr(text: String, ty: &str) -> snowmock_core::SfResult<Expr> {
+    let sql = format!("CAST(PARSE_JSON('') AS {ty})");
+    let mut expr = engine_expr_of(limits::parse_expr(&sql)?).0;
+    let mut literal = Some(string_literal(text));
+    let _ = sqlparser::ast::visit_expressions_mut(&mut expr, |e| {
+        if let Expr::Value(v) = e
+            && matches!(&v.value, sqlparser::ast::Value::SingleQuotedString(s) if s.is_empty())
+            && let Some(literal) = literal.take()
+        {
+            v.value = literal;
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    Ok(expr)
 }
 
 /// `CAST(<text> AS <ty>)`, normalised like any cast in a query. The text is
