@@ -60,11 +60,10 @@ fn a_string_beside_a_date_or_timestamp() {
             "('2024-05-06 12:00:00'), ('2024-05-07'::date)",
             "2024-05-06 ; 2024-05-07",
         ),
-        // Snowflake makes this column a TIMESTAMP_NTZ(9) and keeps 12:00;
-        // snowmock refuses the list.
+        // A TIMESTAMP_NTZ(9), which keeps 12:00.
         (
             "('2024-05-06 12:00:00'), ('2024-05-07'::date), (to_timestamp_ntz('2024-05-07 01:02:03'))",
-            "SNOWMOCK-0001",
+            "2024-05-06 12:00:00.000 ; 2024-05-07 00:00:00.000 ; 2024-05-07 01:02:03.000",
         ),
         (
             "('2024-05-06'), (to_date('2024-05-07'))",
@@ -79,10 +78,9 @@ fn a_string_beside_a_date_or_timestamp() {
             "(current_date()), ('2024-05-06')",
             "1969-12-31 ; 2024-05-06",
         ),
-        // Snowflake makes this a TIMESTAMP_NTZ; snowmock refuses the list.
         (
             "('2024-05-06 12:00:00'), (current_date), ('2024-05-07 01:02:03'::timestamp_ntz)",
-            "SNOWMOCK-0001",
+            "2024-05-06 12:00:00.000 ; 1969-12-31 00:00:00.000 ; 2024-05-07 01:02:03.000",
         ),
         ("('abc'), ('2024-05-07 01:02:03'::timestamp_ntz)", "100035"),
         ("('2024-05-07 01:02:03'::timestamp_ntz), ('abc')", "100035"),
@@ -150,4 +148,107 @@ fn a_float_beside_a_decimal() {
     let sql = "select a::varchar from (select 1.5::float a union all select 1e-20::float) \
                order by a";
     assert!(run(&svc, &token, sql).starts_with("1e-20"));
+}
+
+#[test]
+fn lists_inside_other_statements() {
+    // What reads the column is planned with its type.
+    let (svc, token) = session();
+    for sql in [
+        "create database d",
+        "create table d.public.t (a number(10,2), s string, v variant)",
+        "create view d.public.w as select column1 a from values (1), ('2.50')",
+    ] {
+        svc.execute(&token, sql).ok().unwrap();
+    }
+    for (sql, expected) in [
+        (
+            "select (sum(column1) + 1)::varchar from values (1), ('2.5')",
+            "4.5",
+        ),
+        (
+            "select (x.column1 + y.column1)::varchar from values (1), ('2.5') as x join \
+             (select column1 from values ('7'), (3.25)) y on x.column1 < 2 order by 1",
+            "4.25 ; 8.00",
+        ),
+        ("select a::varchar from d.public.w order by a", "1.0 ; 2.5"),
+        (
+            "with c as (select column1 a from values ('2024-05-06 01:00:00'), \
+             ('2024-05-07'::date)) select dateadd(day, 1, a)::varchar from c order by 1",
+            "2024-05-07 ; 2024-05-08",
+        ),
+        (
+            "merge into d.public.t using (select * from values (1, 'a'), ('2.5', 'b')) u on \
+             t.a = u.column1 when not matched then insert (a, s) values (u.column1, u.column1)",
+            "Number { unscaled: 2, scale: 0 }",
+        ),
+        ("select s from d.public.t order by a", "1.0 ; 2.5"),
+        ("insert into d.public.t (v) values ('a'), (1)", "100038"),
+        // Known to fail on Snowflake with 50 digits; never cut to five places.
+        (
+            "select column1 from values (1), ('3.1415926535897932384626433832795028841971')",
+            "SNOWMOCK-0001",
+        ),
+        (
+            "select column1 from values (true), (+1)",
+            "Boolean(true) ; Boolean(true)",
+        ),
+        (
+            "select column1::varchar from values (1), (2.5), (null) order by 1",
+            "1.0 ; 2.5 ; Null",
+        ),
+    ] {
+        assert_eq!(run(&svc, &token, sql), expected, "{sql}");
+    }
+}
+
+#[test]
+fn an_error_names_the_column_it_is_about() {
+    let (svc, token) = session();
+    for sql in [
+        "create database e",
+        "create table e.public.t (id int, s string, n number(10,2), b boolean, d date)",
+    ] {
+        svc.execute(&token, sql).ok().unwrap();
+    }
+    for (values, column) in [
+        // The cell with the error isn't in the column of strings and numbers.
+        ("(id, s, n) values (1, 1, 'abc'::int), (2, '2', 5)", None),
+        ("(id, n, d) values (1, 1.5::float, to_date('bad'))", None),
+        // Both columns have the string; it is only wrong in one.
+        ("(b, n) values (true, 1), ('yes', 'yes')", Some("N")),
+        ("(b, s) values (true, 1), ('yes', upper('x'))", Some("S")),
+        ("(s, n) values (1, 1), (upper('2'), 'x')", Some("N")),
+    ] {
+        let sql = format!("insert into e.public.t {values}");
+        let error = svc.execute(&token, &sql).err().unwrap().error;
+        let named = column.map(|c| format!("T failed on column {c} with error"));
+        assert_eq!(
+            error.message.contains("failed on column"),
+            named.is_some(),
+            "{sql}: {}",
+            error.message
+        );
+        assert!(
+            named.is_none_or(|n| error.message.contains(&n)),
+            "{sql}: {}",
+            error.message
+        );
+    }
+}
+
+#[test]
+fn a_date_past_2262_under_a_format_of_the_session() {
+    // Never the date in another format than the other rows.
+    let (svc, token) = session();
+    for sql in [
+        "create database f",
+        "create table f.public.t (s string)",
+        "alter session set timestamp_ntz_output_format = 'DD.MM.YYYY'",
+    ] {
+        svc.execute(&token, sql).ok().unwrap();
+    }
+    let sql = "insert into f.public.t values \
+               ('2024-01-01 10:00:00'::timestamp_ntz), ('9999-12-31')";
+    assert_eq!(run(&svc, &token, sql), "SNOWMOCK-0001");
 }

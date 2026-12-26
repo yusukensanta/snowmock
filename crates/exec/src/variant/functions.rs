@@ -55,7 +55,7 @@ const DEFAULT_ZONE: &str = "+00:00";
 pub(super) const LTZ: &str = "snowmock_variant_ltz";
 /// What the service wraps each value of an `INSERT … VALUES` in that goes to a
 /// semi-structured column, with the column's name and type ([`super::cells`]).
-pub(super) const CELL: &str = "snowmock_cell";
+pub(crate) const CELL: &str = "snowmock_cell";
 
 /// The functions that take or return a semi-structured value.
 pub(super) const NAMES: [&str; 7] = [

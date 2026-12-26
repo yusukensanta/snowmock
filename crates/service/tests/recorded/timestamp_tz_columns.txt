@@ -247,15 +247,12 @@ incompatible types: [TIME(9)] and [TIMESTAMP_TZ(9)]
 
 > INSERT INTO ~G VALUES ('2024-07-01 02:00:00 +0200'::TIMESTAMP_TZ, 8), ('2024-07-01 00:00:00'::TIMESTAMP_LTZ, 9)
 [{"#rows inserted":2}]
-snowmock: ERR SNOWMOCK-0001 0A000 a mix
 
 > INSERT INTO ~G VALUES ('2024-07-01 01:00:00'::TIMESTAMP_NTZ, 10), ('2024-07-01 02:00:00'::TIMESTAMP_LTZ, 11)
 [{"#rows inserted":2}]
-snowmock: ERR SNOWMOCK-0001 0A000 a mix
 
 > INSERT INTO ~G VALUES ('2024-03-10 02:30:00', 18), ('2024-03-10 02:30:00 -0800'::TIMESTAMP_TZ(0), 19), ('2024-03-10 02:30:00.55 -0800', 20)
 [{"#rows inserted":3}]
-snowmock: ERR SNOWMOCK-0001 0A000 a scale
 
 > MERGE INTO ~G t USING (SELECT 6 id, 1 x UNION ALL SELECT 6, 2) u ON t.id = u.id WHEN MATCHED THEN UPDATE SET id = u.x
 ERR 100090 42P18 Duplicate row detected during DML action
@@ -307,15 +304,12 @@ Invalid data type [DATE] in VALUES clause
 > INSERT INTO ~DF (id, e) VALUES (10, '10:00:00'::TIME), (11, '2024-01-01')
 ERR 1010 42846 SQL compilation error:
 incompatible types: [TIME(9)] and [TIMESTAMP_TZ(9)]
-snowmock: ERR 100035 22007 DML operation to table ~DF failed on column E with error: Timestamp '10:00:00' is not recognized
 
 > SELECT id, TO_VARCHAR(c, 'YYYY-MM-DD HH24:MI:SS TZHTZM') c, TO_VARCHAR(e, 'YYYY-MM-DD HH24:MI:SS TZHTZM') e FROM ~DF ORDER BY id
 [{"C":"2020-01-01 00:00:00 -0800","E":"2020-01-01 09:00:00 +0530","ID":1},{"C":"2024-01-01 00:00:00 -0800","E":"2020-01-01 09:00:00 +0530","ID":2}]
 
 > INSERT INTO ~DF (id, e) VALUES (3, DEFAULT), (4, '2024-01-01'::DATE), (5, '2024-01-01 09:00:00 +02:00')
 [{"#rows inserted":3}]
-snowmock: ERR SNOWMOCK-0001 0A000 the DEFAULT
 
 > INSERT INTO ~DF (id, e) VALUES (6, DEFAULT), (7, '2024-01-01 09:00:00'::TIMESTAMP_NTZ)
 [{"#rows inserted":2}]
-snowmock: ERR SNOWMOCK-0001 0A000 a mix

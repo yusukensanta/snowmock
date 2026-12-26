@@ -14,6 +14,7 @@ use snowmock_core::SfResult;
 use sqlparser::ast::{Expr, Ident, Query, SetExpr};
 
 use crate::SqlQuery;
+use crate::query::{cell_value, set_cell_value};
 
 /// What a marker is: this and the place (from 0) of the value in its row.
 const MARKER: &str = "__SNOWMOCK_DEFAULT#";
@@ -66,7 +67,7 @@ pub(crate) fn mark_values(source: &mut Query) {
 }
 
 /// The place that a marker says; `None` for any other expression.
-fn marked(expr: &Expr) -> Option<usize> {
+pub(crate) fn marked(expr: &Expr) -> Option<usize> {
     let Expr::Identifier(Ident { value, .. }) = expr else {
         return None;
     };
@@ -90,14 +91,14 @@ impl SqlQuery {
         // Only whole values are marked, so nothing deeper is looked at: there
         // can be many rows.
         let mut cells = values.rows.iter().flat_map(|row| row.iter());
-        if !cells.any(|value| marked(value).is_some()) {
+        if !cells.any(|cell| marked(cell_value(cell)).is_some()) {
             return Ok(None);
         }
         let mut out = self.clone();
         if let SetExpr::Values(values) = out.query_mut().body.as_mut() {
-            for value in values.rows.iter_mut().flat_map(|row| &mut row.content) {
-                if let Some(at) = marked(value) {
-                    *value = default(at)?.0;
+            for cell in values.rows.iter_mut().flat_map(|row| &mut row.content) {
+                if let Some(at) = marked(cell_value(cell)) {
+                    set_cell_value(cell, default(at)?.0);
                 }
             }
         }
