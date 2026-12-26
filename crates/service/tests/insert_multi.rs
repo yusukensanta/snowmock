@@ -208,3 +208,14 @@ fn autocommit_off_holds_the_statement_in_a_transaction() {
     s.run("rollback");
     assert_eq!(s.rows(BOTH), Vec::<String>::new());
 }
+
+#[test]
+fn a_dollar_column_in_a_subquery_is_the_subquery_s() {
+    let s = session();
+    s.run("create table o (m int, n int)");
+    s.run("insert into o values (1, 2)");
+    // Whatever the engine makes of `$1` there, it isn't the query's column.
+    let sql = "insert all into a (id) values ((select max($1) from o)) select 100 as n";
+    assert_eq!(s.code(sql), "SNOWMOCK-0001");
+    assert_eq!(s.rows(BOTH), Vec::<String>::new());
+}

@@ -148,6 +148,10 @@ impl CatalogExec<'_> {
                 targets.tables[i] = Written { table, input };
                 held.push(guard);
             }
+            // A table that was read anew can have other columns by now.
+            for (into, (place, positions)) in insert.intos.iter().zip(&mut targets.clauses) {
+                *positions = column_positions(&targets.tables[*place].table, &into.columns)?;
+            }
         }
         for attempt in 1..=CHANGE_ATTEMPTS {
             let last = attempt == CHANGE_ATTEMPTS;

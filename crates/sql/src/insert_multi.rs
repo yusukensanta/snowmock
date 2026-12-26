@@ -17,8 +17,7 @@ use std::ops::{ControlFlow, Range};
 use snowmock_core::{SfError, SfResult};
 use sqlparser::ast::{
     Expr, Function, Ident, Insert, MultiTableInsertIntoClause, MultiTableInsertType,
-    MultiTableInsertValue, Query, SetExpr, Value as AstValue, Visit, VisitMut, Visitor,
-    visit_expressions_mut,
+    MultiTableInsertValue, Query, SetExpr, Value as AstValue, Visit, VisitMut, Visitor, VisitorMut,
 };
 
 use crate::aliases::is_aggregate;
@@ -281,20 +280,15 @@ impl Names {
                 format!("SQL compilation error:\nambiguous column name '{name}'"),
             ));
         }
+        // `$n` in a subquery is a column of the subquery's own query.
         let mut expr = expr.clone();
-        let mut unknown = None;
-        let _ = visit_expressions_mut(&mut expr, |e| {
-            if let Expr::Value(v) = e
-                && let AstValue::Placeholder(p) = &v.value
-                && let Some(n) = p.strip_prefix('$').and_then(|n| n.parse::<usize>().ok())
-            {
-                match n.checked_sub(1).and_then(|n| self.all.get(n)) {
-                    Some(name) => *e = Expr::Identifier(Ident::with_quote('"', name.clone())),
-                    None => unknown = Some(p.clone()),
-                }
-            }
-            ControlFlow::<()>::Continue(())
-        });
+        let mut columns = Positional {
+            depth: 0,
+            names: &self.all,
+            unknown: None,
+        };
+        let _ = VisitMut::visit(&mut expr, &mut columns);
+        let unknown = columns.unknown;
         match unknown {
             Some(p) => Err(SfError::new(
                 "000904",
@@ -303,6 +297,42 @@ impl Names {
             )),
             None => Ok(expr),
         }
+    }
+}
+
+/// Writes `$n` outside subqueries as the name of the query's n-th column.
+struct Positional<'a> {
+    depth: usize,
+    names: &'a [String],
+    /// A `$n` that the query has no column for.
+    unknown: Option<String>,
+}
+
+impl VisitorMut for Positional<'_> {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, _: &mut Query) -> ControlFlow<()> {
+        self.depth += 1;
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, _: &mut Query) -> ControlFlow<()> {
+        self.depth -= 1;
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+        if self.depth == 0
+            && let Expr::Value(v) = expr
+            && let AstValue::Placeholder(p) = &v.value
+            && let Some(n) = p.strip_prefix('$').and_then(|n| n.parse::<usize>().ok())
+        {
+            match n.checked_sub(1).and_then(|n| self.names.get(n)) {
+                Some(name) => *expr = Expr::Identifier(Ident::with_quote('"', name.clone())),
+                None => self.unknown = Some(p.clone()),
+            }
+        }
+        ControlFlow::Continue(())
     }
 }
 
