@@ -444,13 +444,12 @@ fn keyed(expr: &mut Expr, schema: &DFSchema) -> Result<bool> {
 /// `COUNT` leaves JSON `null` out, as it does SQL NULL, and `COUNT(DISTINCT …)`
 /// counts one value once: it counts the keys, which JSON `null` has none of.
 fn counted(args: &mut [Expr], distinct: bool, schema: &DFSchema) -> Result<bool> {
-    let single = distinct && args.len() == 1;
     let mut changed = false;
     for arg in args {
         // Only a `VARIANT` holds JSON `null`.
         let keyed = match kind(arg, schema)? {
             Some(Kind::Variant) => true,
-            Some(_) => single,
+            Some(_) => distinct,
             None => false,
         };
         if keyed {

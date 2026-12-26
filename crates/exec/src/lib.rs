@@ -34,6 +34,7 @@ mod collecting;
 mod concat;
 mod convert_timezone;
 mod correlated;
+mod count_tuples;
 mod date_add;
 mod date_compare;
 mod date_part;
@@ -1198,6 +1199,7 @@ async fn plan(
         .and_then(concat::joined)
         .and_then(collecting::prepare)
         .and_then(|p| variant::rewrite(p, &time.time_zone))
+        .and_then(count_tuples::rewrite)
         .and_then(typed_texts::rewrite)
         .and_then(shift::rewrite)
         .and_then(format_funcs::from_numbers)

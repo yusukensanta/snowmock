@@ -1,0 +1,8 @@
+> SELECT COUNT(DISTINCT a, b) x, COUNT(DISTINCT b, a) y, COUNT(DISTINCT a, a) z, COUNT(DISTINCT v:k, a) w, COUNT(DISTINCT v, a) vv, COUNT(DISTINCT f, b) ff, COUNT(DISTINCT s, t) st, COUNT(DISTINCT a, NULL) n FROM (SELECT column1 a, column2 b, PARSE_JSON(column3) v, column4 f, column5 s, column6 t FROM VALUES (1,'x','{"k":1}',0e0,'a','bc'),(1,'x','{"k":1.0}',-0e0,'ab','c'),(1,'y','{"k":null}',1e0,'a',NULL),(2,NULL,NULL,NULL,NULL,'q'),(NULL,'z','null',2e0,'','a'))
+[{"FF":3,"N":0,"ST":3,"VV":2,"W":1,"X":2,"Y":2,"Z":2}]
+
+> SELECT g, COUNT(DISTINCT a, b) x, COUNT(*) c, SUM(a) s FROM (SELECT column1 g, column2 a, column3 b FROM VALUES (1,1,'x'),(1,1,'x'),(1,2,'x'),(2,1,'x'),(2,NULL,'x'),(3,NULL,NULL)) GROUP BY g ORDER BY g
+[{"C":3,"G":1,"S":4,"X":2},{"C":2,"G":2,"S":1,"X":1},{"C":1,"G":3,"S":null,"X":0}]
+
+> SELECT COUNT(DISTINCT x) a, COUNT(DISTINCT x, 1) b FROM (SELECT column1::float x FROM VALUES ('NaN'),('inf'),('0'),('-0') UNION ALL SELECT column1::float - column1::float FROM VALUES ('inf'))
+[{"A":3,"B":3}]
