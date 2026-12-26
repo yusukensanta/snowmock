@@ -195,7 +195,17 @@ impl SnowTable {
                     file.fields().iter().position(|f| f.name() == name)
                 };
                 if let Some(i) = found {
-                    return Ok(batch.column(i).clone());
+                    let stored = batch.column(i);
+                    // `ALTER COLUMN` raised the precision of a number, or
+                    // lowered one that all values fit.
+                    if stored.data_type() != field.data_type() {
+                        let exact = CastOptions {
+                            safe: false,
+                            ..CastOptions::default()
+                        };
+                        return Ok(cast_with_options(stored, field.data_type(), &exact)?);
+                    }
+                    return Ok(stored.clone());
                 }
                 match missing {
                     Ok(Some(value)) => value.to_array_of_size(rows),

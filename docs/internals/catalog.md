@@ -155,9 +155,20 @@ Recorded 2026-12-26 for a schema:
 
 A retention time of 0 on a schema or database is not modelled: they can always be restored. Temporary tables of the session go with their schema when the session next looks for them, and are not brought back for certain; what Snowflake does with them is not recorded.
 
+## `ALTER TABLE … ALTER COLUMN`
+
+A list of changes of columns (`ALTER` or `MODIFY`, in brackets or not) is made as a whole or not at all, as recorded 2026-12-26 (#871):
+
+- `SET NOT NULL` (also `NOT NULL`) is `001471` over a column with a NULL, `DROP NOT NULL` takes it away, also from a primary key. A change that has nothing to do says so in the status.
+- A type changes in the length of a text (`040050` when it would shrink) and the precision of a number (`040051` when a value doesn't fit, `040052` for another scale). Another type is `002108`.
+- `DROP DEFAULT` takes the default, or the identity, away. Rows written before the column was added keep the value they had from it.
+- `SET DEFAULT` is `000002`.
+
 ## Differences
 
 - `DESCRIBE TABLE | VIEW … TYPE = COLUMNS` lists the columns, as without the clause, and another word is `001008`. `TYPE = STAGE`, which lists a table stage's properties on Snowflake, is `SNOWMOCK-0001`.
+- A `ROLLBACK`, or a write that began before `SET NOT NULL` or a lower precision, is not kept apart from the `ALTER` ([transactions](transactions.md#differences)). A NULL that comes back is found by queries, though the column says `NOT NULL`; a number too wide for the new precision fails the queries that read it.
+- `ALTER COLUMN`: two changes of one column in a statement, another scale of a time or length of a binary, a lower precision of a column added with a default, and `SET DEFAULT` of a sequence over a default that reads one are `SNOWMOCK-0001`.
 - A statement with `database..name` is read with `PUBLIC` written into it. So the text of a view made that way has `PUBLIC`, an unaliased column that is computed from such a name shows it, and the position in an error on the same line is 6 further for each. A name in the argument of `IDENTIFIER(…)` is not read that way.
 - There is no RBAC yet. Owners are the current role, and `USE ROLE` and `USE WAREHOUSE` accept any name. Grants are stored and shown, and nothing checks them ([grants](grants.md)).
 - `CREATE TABLE ... AS SELECT` and `CREATE TABLE ... LIKE` work, with the differences listed in [views and CTAS](views-and-ctas.md#differences).
