@@ -1,0 +1,655 @@
+//! What Snowflake converts by itself where a `VARIANT` meets another type
+//! (recorded 2026-12-25).
+//!
+//! - Two semi-structured values, and a `VARIANT` with a number or a boolean,
+//!   compare as `VARIANT`s, by their keys ([`super::compare`]): `"12"` is not
+//!   12, and nothing fails. With a string, a `VARIANT` is cast to `VARCHAR`
+//!   first; with a date, time or timestamp, to that type.
+//! - Arithmetic, and a function of numbers, reads a `VARIANT` as a `FLOAT`;
+//!   `||`, `LIKE` and a function of strings as a `VARCHAR`; `AND` and `OR` as
+//!   a `BOOLEAN`.
+//! - The results of `COALESCE`, `NVL`, `IFF`, `CASE` and the like are
+//!   `VARCHAR` when one of them is a string, a date or time when one of them
+//!   is, and `VARIANT` otherwise.
+//!
+//! [`Planner`] does this while the engine plans a statement, because the
+//! engine checks the types of a SELECT list before any pass over the plan
+//! runs. What it can't see then is done by the pass ([`super::rewrite`]).
+//!
+//! The engine tells a planner nothing about the types of an aggregate's
+//! arguments, and doesn't ask it about `NOT` and `IS DISTINCT FROM`. So a
+//! statement that fails over a struct is planned once more, with [`Arguments`]
+//! on: each argument of an aggregate is then wrapped in
+//! a marker ([`Argument`]) that has the type the aggregate reads, and the pass
+//! puts the cast in its place. [`second_text`] does the same for `NOT`, `TRIM`
+//! and `POSITION`, which the engine doesn't plan as functions either.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use arrow::datatypes::{DataType, Field, FieldRef};
+use datafusion::common::{Column, DFSchema, ScalarValue, TableReference};
+use datafusion::error::{DataFusionError, Result};
+use datafusion::logical_expr::expr::{AggregateFunction, Case};
+use datafusion::logical_expr::planner::{
+    ExprPlanner, PlannerResult, RawAggregateExpr, RawBinaryExpr, RawScalarExpr, RawWindowExpr,
+};
+use datafusion::logical_expr::{
+    BinaryExpr, Cast, ColumnarValue, Expr, ExprSchemable, Operator, ReturnFieldArgs,
+    ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility,
+};
+use datafusion::prelude::lit;
+use datafusion::sql::sqlparser::ast::BinaryOperator;
+
+use super::Kind;
+use super::compare::key_call;
+use super::functions::{is_binary, json_type, scalar_call, to_variant_call};
+use super::rewrite::{kind, target};
+use crate::mixed_bytes;
+use crate::timestamp_tz::{self, is_timestamp_tz};
+
+/// Whether a `BINARY` and a semi-structured value are both among `args`.
+pub(super) fn with_binary(args: &[Expr], schema: &DFSchema) -> bool {
+    let binary = |e: &Expr| e.get_type(schema).is_ok_and(|t| is_binary(&t));
+    args.iter().any(binary) && args.iter().any(|e| semi(e, schema).is_some())
+}
+
+/// How a function reads a `VARIANT` argument.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum As {
+    Text,
+    Float,
+    Boolean,
+}
+
+impl As {
+    const ALL: [Self; 3] = [Self::Text, Self::Float, Self::Boolean];
+
+    /// The function that marks an argument to be read so ([`Argument`]).
+    const fn marker(self) -> &'static str {
+        match self {
+            Self::Text => "snowmock_text_argument",
+            Self::Float => "snowmock_float_argument",
+            Self::Boolean => "snowmock_boolean_argument",
+        }
+    }
+
+    fn data_type(self) -> DataType {
+        match self {
+            Self::Text => DataType::Utf8,
+            Self::Float => DataType::Float64,
+            Self::Boolean => DataType::Boolean,
+        }
+    }
+
+    /// `value`, a `VARIANT`, read so.
+    pub(super) fn read(self, value: Expr) -> Expr {
+        match self {
+            Self::Text => scalar_call(value, "VARCHAR"),
+            Self::Float => cast(scalar_call(value, "REAL"), DataType::Float64),
+            Self::Boolean => cast(scalar_call(value, "BOOLEAN"), DataType::Boolean),
+        }
+    }
+}
+
+fn cast(value: Expr, to: DataType) -> Expr {
+    Expr::Cast(Cast::new(Box::new(value), to))
+}
+
+fn is_text(t: &DataType) -> bool {
+    matches!(t, DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View)
+}
+
+fn is_temporal(t: &DataType) -> bool {
+    matches!(
+        t,
+        DataType::Date32 | DataType::Time64(_) | DataType::Timestamp(..)
+    )
+}
+
+/// Functions of strings, with the places of their arguments that are numbers.
+const TEXT: &[(&str, &[usize])] = &[
+    ("ascii", &[]),
+    ("bit_length", &[]),
+    ("btrim", &[]),
+    ("character_length", &[]),
+    ("char_length", &[]),
+    ("concat", &[]),
+    ("concat_ws", &[]),
+    ("contains", &[]),
+    ("ends_with", &[]),
+    ("endswith", &[]),
+    ("initcap", &[]),
+    ("left", &[1]),
+    ("length", &[]),
+    ("levenshtein", &[]),
+    ("lower", &[]),
+    ("lpad", &[1]),
+    ("ltrim", &[]),
+    ("md5", &[]),
+    ("octet_length", &[]),
+    ("regexp_count", &[2]),
+    ("regexp_instr", &[2, 3, 4]),
+    ("regexp_like", &[]),
+    ("regexp_replace", &[]),
+    ("repeat", &[1]),
+    ("replace", &[]),
+    ("reverse", &[]),
+    ("right", &[1]),
+    ("rpad", &[1]),
+    ("rtrim", &[]),
+    ("split_part", &[2]),
+    ("starts_with", &[]),
+    ("startswith", &[]),
+    ("strpos", &[]),
+    ("substr", &[1, 2]),
+    ("substring", &[1, 2]),
+    ("translate", &[]),
+    ("trim", &[]),
+    ("upper", &[]),
+];
+
+/// Functions of numbers.
+const FLOAT: &[&str] = &[
+    "abs",
+    "acos",
+    "asin",
+    "atan",
+    "atan2",
+    "cbrt",
+    "ceil",
+    "cos",
+    "degrees",
+    "exp",
+    "floor",
+    "ln",
+    "log",
+    "power",
+    "radians",
+    "round",
+    "sin",
+    "sqrt",
+    "tan",
+    "trunc",
+    "snowmock_ceil",
+    "snowmock_floor",
+    "snowmock_neg",
+    "snowmock_plus",
+];
+
+/// How the function `name` reads its argument at `place`.
+fn reads(name: &str, place: usize) -> Option<As> {
+    if FLOAT.contains(&name) {
+        return Some(As::Float);
+    }
+    let (_, numbers) = TEXT.iter().find(|(text, _)| *text == name)?;
+    Some(if numbers.contains(&place) {
+        As::Float
+    } else {
+        As::Text
+    })
+}
+
+/// How the aggregate `name` reads its argument, when it isn't as it is.
+fn aggregate_reads(name: &str) -> Option<As> {
+    match name {
+        "sum" | "avg" | "median" | "stddev" | "stddev_pop" | "stddev_samp" | "var" | "var_pop"
+        | "var_samp" | "corr" | "covar_pop" | "covar_samp" => Some(As::Float),
+        "string_agg" | "listagg" => Some(As::Text),
+        _ => None,
+    }
+}
+
+fn is_comparison(op: Operator) -> bool {
+    matches!(
+        op,
+        Operator::Eq
+            | Operator::NotEq
+            | Operator::Lt
+            | Operator::LtEq
+            | Operator::Gt
+            | Operator::GtEq
+            | Operator::IsDistinctFrom
+            | Operator::IsNotDistinctFrom
+    )
+}
+
+/// The kind of `expr`; `None` too when it can't be told yet.
+fn semi(expr: &Expr, schema: &DFSchema) -> Option<Kind> {
+    kind(expr, schema).ok().flatten()
+}
+
+/// `value`, a `VARIANT`, cast to `TIMESTAMP_TZ`.
+pub(super) fn read_tz(value: Expr) -> Expr {
+    Arc::new(timestamp_tz::function()).call(vec![
+        scalar_call(value, "TIMESTAMP_TZ"),
+        lit(9i64),
+        lit(false),
+    ])
+}
+
+/// The two sides of a comparison as the engine can compare them. `None` when
+/// neither is semi-structured, or Snowflake doesn't compare them.
+pub(super) fn sides(left: &Expr, right: &Expr, schema: &DFSchema) -> Result<Option<(Expr, Expr)>> {
+    let (l, r) = (semi(left, schema), semi(right, schema));
+    let keys = || Some((key_call(left.clone()), key_call(right.clone())));
+    let (variant, other, mirrored) = match (l, r) {
+        (None, None) => return Ok(None),
+        (Some(a), Some(b)) => {
+            let known = a == b || a == Kind::Variant || b == Kind::Variant;
+            return Ok(known.then(keys).flatten());
+        }
+        (Some(_), None) => (left, right, false),
+        (None, Some(_)) => (right, left, true),
+    };
+    let to = other.get_type(schema)?;
+    if to == DataType::Null {
+        return Ok(keys());
+    }
+    if l.or(r) != Some(Kind::Variant) {
+        return Ok(None);
+    }
+    let read = if is_text(&to) {
+        As::Text.read(variant.clone())
+    } else if let Some(name) = target(&to).filter(|_| is_temporal(&to)) {
+        cast(scalar_call(variant.clone(), name), to)
+    } else if is_timestamp_tz(&to) {
+        // Both by their instants.
+        let (read, other) = (key_call(read_tz(variant.clone())), key_call(other.clone()));
+        return Ok(Some(if mirrored {
+            (other, read)
+        } else {
+            (read, other)
+        }));
+    } else if is_binary(&to) {
+        return Err(mixed_bytes::unlike(left, right, schema)?);
+    } else if json_type(&to) {
+        return Ok(keys());
+    } else {
+        return Ok(None);
+    };
+    Ok(Some(if mirrored {
+        (other.clone(), read)
+    } else {
+        (read, other.clone())
+    }))
+}
+
+/// `left op right` over a semi-structured value, for a comparison.
+pub(super) fn comparison(
+    left: &Expr,
+    op: Operator,
+    right: &Expr,
+    schema: &DFSchema,
+) -> Result<Option<Expr>> {
+    if !is_comparison(op) {
+        return Ok(None);
+    }
+    Ok(sides(left, right, schema)?
+        .map(|(l, r)| Expr::BinaryExpr(BinaryExpr::new(Box::new(l), op, Box::new(r)))))
+}
+
+/// `value` read as `how` if it is a `VARIANT`.
+pub(super) fn read_variant(value: &mut Expr, how: As, schema: &DFSchema) -> bool {
+    let is_variant = semi(value, schema) == Some(Kind::Variant);
+    if is_variant {
+        let inner = std::mem::replace(value, lit(ScalarValue::Null));
+        *value = how.read(inner);
+    }
+    is_variant
+}
+
+/// Makes the operands of `+` and the like numbers where one is a `VARIANT`.
+fn arithmetic(left: &mut Expr, right: &mut Expr, schema: &DFSchema) {
+    let of_left = read_variant(left, As::Float, schema);
+    let of_right = read_variant(right, As::Float, schema);
+    for (side, other) in [(left, of_right), (right, of_left)] {
+        let number = |t: DataType| t.is_numeric() || t.is_null() || is_text(&t);
+        if other && side.get_type(schema).is_ok_and(number) {
+            let inner = std::mem::replace(side, lit(ScalarValue::Null));
+            *side = cast(inner, DataType::Float64);
+        }
+    }
+}
+
+/// Makes `results`, of which one is what the expression returns, of one type.
+/// Those that Snowflake doesn't mix stay, and are refused later.
+pub(super) fn one_type(results: &mut [&mut Expr], schema: &DFSchema) -> Result<()> {
+    let kinds: Vec<Option<Kind>> = results.iter().map(|e| semi(e, schema)).collect();
+    if !kinds.contains(&Some(Kind::Variant)) {
+        return Ok(());
+    }
+    let types = results
+        .iter()
+        .map(|e| e.get_type(schema))
+        .collect::<Result<Vec<_>>>()?;
+    // A `VARIANT` and a `BINARY` are not mixed; the first of them decides.
+    let first = types
+        .iter()
+        .position(|t| is_binary(t) || Kind::of(t) == Some(Kind::Variant));
+    let other = first.and_then(|first| {
+        let binary = is_binary(&types[first]);
+        let unlike =
+            |t: &DataType| is_binary(t) != binary && (is_binary(t) || Kind::of(t).is_some());
+        types.iter().position(unlike)
+    });
+    if let (Some(first), Some(other)) = (first, other) {
+        return Err(mixed_bytes::unlike(results[first], results[other], schema)?);
+    }
+    let scalar = types
+        .iter()
+        .find(|t| is_text(t))
+        .or_else(|| types.iter().find(|t| is_temporal(t)))
+        .and_then(|t| Some((t.clone(), target(t)?)));
+    let zoned = scalar.is_none() && types.iter().any(is_timestamp_tz);
+    for ((result, kind), ty) in results.iter_mut().zip(kinds).zip(&types) {
+        let inner = std::mem::replace(*result, lit(ScalarValue::Null));
+        **result = match (&scalar, kind) {
+            (Some((to, _)), Some(Kind::Variant)) if is_text(to) => As::Text.read(inner),
+            (Some((to, name)), Some(Kind::Variant)) => cast(scalar_call(inner, name), to.clone()),
+            (None, Some(Kind::Variant)) if zoned => read_tz(inner),
+            (Some(_), _) | (None, Some(Kind::Variant)) => inner,
+            (None, _) if *ty == DataType::Null || !json_type(ty) => inner,
+            (None, _) => to_variant_call(inner),
+        };
+    }
+    Ok(())
+}
+
+/// A `CASE` over semi-structured values: its results of one type, and
+/// `CASE v WHEN x` as `CASE WHEN v = x`.
+fn case(mut case: Case, schema: &DFSchema) -> Result<Case> {
+    let compared = case.expr.as_deref().is_some_and(|operand| {
+        semi(operand, schema).is_some()
+            || case
+                .when_then_expr
+                .iter()
+                .any(|(when, _)| semi(when, schema).is_some())
+    });
+    if compared && let Some(operand) = case.expr.clone() {
+        let mut whens = Vec::new();
+        for (when, _) in &case.when_then_expr {
+            whens.push(comparison(&operand, Operator::Eq, when, schema)?);
+        }
+        // All of them, or the operand stays for the ones that are left.
+        if whens.iter().all(Option::is_some) {
+            case.expr = None;
+            for ((when, _), new) in case
+                .when_then_expr
+                .iter_mut()
+                .zip(whens.into_iter().flatten())
+            {
+                **when = new;
+            }
+        }
+    }
+    let mut results: Vec<&mut Expr> = case
+        .when_then_expr
+        .iter_mut()
+        .map(|(_, then)| then.as_mut())
+        .chain(case.else_expr.as_deref_mut())
+        .collect();
+    one_type(&mut results, schema)?;
+    Ok(case)
+}
+
+/// The arguments that the one of `OBJECT_CONSTRUCT(*)` stands for: the name and
+/// the value of each column, of one table for `t.*`.
+#[allow(deprecated)] // the engine still makes a wildcard of the argument
+fn every_column(args: &[Expr], schema: &DFSchema) -> Option<Vec<Expr>> {
+    let [Expr::Wildcard { qualifier, .. }] = args else {
+        return None;
+    };
+    let of_table = |table: Option<&TableReference>| {
+        qualifier
+            .as_ref()
+            .is_none_or(|q| table.is_some_and(|table| q.resolved_eq(table)))
+    };
+    Some(
+        schema
+            .iter()
+            .filter(|(table, _)| of_table(*table))
+            .flat_map(|(table, field)| {
+                let name = snowmock_sql::column_name(field.name()).to_string();
+                [lit(name), Expr::Column(Column::from((table, field)))]
+            })
+            .collect(),
+    )
+}
+
+/// Whether the arguments of aggregates are wrapped: a statement's second try.
+#[derive(Debug, Default)]
+pub(crate) struct Arguments(AtomicBool);
+
+impl Arguments {
+    pub(super) fn set(&self, on: bool) {
+        self.0.store(on, Ordering::Relaxed);
+    }
+
+    fn on(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+/// Plans what [the module](self) describes. It comes before every other
+/// planner, which then see a `VARIANT` only where it is one for Snowflake too.
+#[derive(Debug)]
+pub(super) struct Planner {
+    pub(super) arguments: Arc<Arguments>,
+}
+
+impl Planner {
+    fn wrap(&self, name: &str, args: &mut [Expr]) {
+        let Some(how) = aggregate_reads(name).filter(|_| self.arguments.on()) else {
+            return;
+        };
+        // A cast is no `VARIANT`, and the engine leaves it out of the name by
+        // which it tells two aggregates apart.
+        if !matches!(args.first(), Some(Expr::Cast(_) | Expr::Literal(..))) {
+            wrap_first(args, how);
+        }
+    }
+}
+
+impl ExprPlanner for Planner {
+    fn plan_binary_op(
+        &self,
+        mut expr: RawBinaryExpr,
+        schema: &DFSchema,
+    ) -> Result<PlannerResult<RawBinaryExpr>> {
+        use BinaryOperator as B;
+        let op = match expr.op {
+            B::Eq => Operator::Eq,
+            B::NotEq => Operator::NotEq,
+            B::Lt => Operator::Lt,
+            B::LtEq => Operator::LtEq,
+            B::Gt => Operator::Gt,
+            B::GtEq => Operator::GtEq,
+            B::Spaceship => Operator::IsNotDistinctFrom,
+            B::Plus | B::Minus | B::Multiply | B::Divide | B::Modulo => {
+                arithmetic(&mut expr.left, &mut expr.right, schema);
+                return Ok(PlannerResult::Original(expr));
+            }
+            B::StringConcat => {
+                let binary = |e: &Expr| e.get_type(schema).is_ok_and(|t| is_binary(&t));
+                let (left, right) = (&expr.left, &expr.right);
+                if (binary(left) && semi(right, schema).is_some())
+                    || (binary(right) && semi(left, schema).is_some())
+                {
+                    let args = [left.as_ref().clone(), right.as_ref().clone()];
+                    return Err(mixed_bytes::no_such_arguments("||", &args, schema)?);
+                }
+                read_variant(&mut expr.left, As::Text, schema);
+                read_variant(&mut expr.right, As::Text, schema);
+                return Ok(PlannerResult::Original(expr));
+            }
+            B::And | B::Or => {
+                read_variant(&mut expr.left, As::Boolean, schema);
+                read_variant(&mut expr.right, As::Boolean, schema);
+                return Ok(PlannerResult::Original(expr));
+            }
+            _ => return Ok(PlannerResult::Original(expr)),
+        };
+        // A type that can't be told yet is not a `VARIANT` column's.
+        Ok(match comparison(&expr.left, op, &expr.right, schema) {
+            Ok(Some(planned)) => PlannerResult::Planned(planned),
+            // Snowflake's own error.
+            Err(e @ DataFusionError::External(_)) => return Err(e),
+            _ => PlannerResult::Original(expr),
+        })
+    }
+
+    fn plan_scalar(
+        &self,
+        mut expr: RawScalarExpr,
+        schema: &DFSchema,
+    ) -> Result<PlannerResult<RawScalarExpr>> {
+        let name = expr.func.name().to_string();
+        match (name.as_str(), expr.args.as_mut_slice()) {
+            ("object_construct" | "object_construct_keep_null", args) => {
+                if let Some(all) = every_column(args, schema) {
+                    expr.args = all;
+                }
+            }
+            (crate::branches::CASE, [arg]) => {
+                if let Expr::Case(c) = arg {
+                    *c = case(c.clone(), schema)?;
+                }
+            }
+            ("coalesce" | "nvl" | "ifnull" | "greatest" | "least", args) => {
+                one_type(&mut args.iter_mut().collect::<Vec<_>>(), schema)?;
+            }
+            (crate::iff::NAME | "nvl2", [_, results @ ..]) => {
+                one_type(&mut results.iter_mut().collect::<Vec<_>>(), schema)?;
+            }
+            ("nullif", [value, other]) => {
+                if let Some(equal) = comparison(value, Operator::Eq, other, schema)? {
+                    return Ok(PlannerResult::Planned(Expr::Case(Case::new(
+                        None,
+                        vec![(Box::new(equal), Box::new(lit(ScalarValue::Null)))],
+                        Some(Box::new(value.clone())),
+                    ))));
+                }
+            }
+            (name, args) => {
+                if matches!(name, "concat" | "concat_ws") && with_binary(args, schema) {
+                    let name = name.to_ascii_uppercase();
+                    return Err(mixed_bytes::no_such_arguments(&name, args, schema)?);
+                }
+                for (place, arg) in args.iter_mut().enumerate() {
+                    if let Some(how) = reads(name, place) {
+                        read_variant(arg, how, schema);
+                    }
+                }
+            }
+        }
+        Ok(PlannerResult::Original(expr))
+    }
+
+    fn plan_substring(&self, mut args: Vec<Expr>) -> Result<PlannerResult<Vec<Expr>>> {
+        if self.arguments.on() {
+            wrap_first(&mut args, As::Text);
+        }
+        Ok(PlannerResult::Original(args))
+    }
+
+    fn plan_aggregate(
+        &self,
+        mut expr: RawAggregateExpr,
+    ) -> Result<PlannerResult<RawAggregateExpr>> {
+        self.wrap(expr.func.name(), &mut expr.args);
+        Ok(PlannerResult::Original(expr))
+    }
+
+    fn plan_window(&self, mut expr: RawWindowExpr) -> Result<PlannerResult<RawWindowExpr>> {
+        let name = expr.func_def.name().to_string();
+        self.wrap(&name, &mut expr.args);
+        Ok(PlannerResult::Original(expr))
+    }
+}
+
+fn wrap_first(args: &mut [Expr], how: As) {
+    if let Some(first) = args.first_mut() {
+        let inner = std::mem::replace(first, lit(ScalarValue::Null));
+        *first = argument_call(inner, how);
+    }
+}
+
+/// The marker of an argument, which the pass takes away again: it has the type
+/// that a `VARIANT` is to be read as, and any other type unchanged.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct Argument {
+    how: As,
+    signature: Signature,
+}
+
+fn argument_function(how: As) -> ScalarUDF {
+    ScalarUDF::from(Argument {
+        how,
+        signature: Signature::any(1, Volatility::Immutable),
+    })
+}
+
+fn argument_call(value: Expr, how: As) -> Expr {
+    Arc::new(argument_function(how)).call(vec![value])
+}
+
+/// The markers, which [`second_text`] calls by name.
+pub(super) fn markers() -> impl Iterator<Item = ScalarUDF> {
+    As::ALL.into_iter().map(argument_function)
+}
+
+/// Whether `name` is a marker's.
+pub(super) fn is_marker(name: &str) -> bool {
+    As::ALL.iter().any(|how| how.marker() == name)
+}
+
+/// `sql` for a second try, with the markers in it.
+pub(super) fn second_text(sql: &str) -> Option<String> {
+    snowmock_sql::mark_arguments(sql, As::Text.marker(), As::Boolean.marker())
+}
+
+/// What `call`, a marker, stands for.
+pub(super) fn argument(
+    call: &datafusion::logical_expr::expr::ScalarFunction,
+    schema: &DFSchema,
+) -> Option<Expr> {
+    let wrapper = call.func.inner().downcast_ref::<Argument>()?;
+    let mut value = call.args.first()?.clone();
+    read_variant(&mut value, wrapper.how, schema);
+    Some(value)
+}
+
+impl ScalarUDFImpl for Argument {
+    fn name(&self) -> &'static str {
+        self.how.marker()
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        datafusion::common::internal_err!("return_field_from_args is used instead")
+    }
+
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
+        let Some(field) = args.arg_fields.first() else {
+            return datafusion::common::internal_err!("{} takes one value", self.name());
+        };
+        Ok(if Kind::of(field.data_type()) == Some(Kind::Variant) {
+            Arc::new(Field::new(self.name(), self.how.data_type(), true))
+        } else {
+            Arc::clone(field)
+        })
+    }
+
+    fn invoke_with_args(&self, _args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        datafusion::common::internal_err!("{} is left in a plan", self.name())
+    }
+}
+
+/// Whether `f` is `MIN` or `MAX`.
+pub(super) fn is_extreme(f: &AggregateFunction) -> bool {
+    matches!(f.func.name(), "min" | "max")
+}

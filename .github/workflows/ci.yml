@@ -272,6 +272,13 @@ jobs:
         working-directory: clients/python
         env:
           SNOWMOCK_BIN: ${{ github.workspace }}/bin/snowmock
+      # The file transfer tests again with the last 4.x, which many projects
+      # pin (#480). Runs also when the suite above failed: each says something.
+      - run: uv run --locked pytest
+        if: ${{ !cancelled() }}
+        working-directory: clients/python/connector-4
+        env:
+          SNOWMOCK_BIN: ${{ github.workspace }}/bin/snowmock
 
   docker-slim:
     needs: changes

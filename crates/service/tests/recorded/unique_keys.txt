@@ -1,0 +1,125 @@
+> CREATE OR REPLACE TABLE ~a (id INT, x INT)
+ok
+
+> CREATE OR REPLACE TABLE ~b (id INT, y INT)
+ok
+
+> INSERT INTO ~a VALUES (1, 10), (2, 20)
+[{"#rows inserted":2}]
+
+> INSERT INTO ~b VALUES (1, 100), (3, 300)
+[{"#rows inserted":2}]
+
+> SELECT y, COUNT(*) c FROM (SELECT DISTINCT * FROM (SELECT DISTINCT a.id i1, x, b.id i2, y, t.id i3 FROM ~a a, ~b b, (SELECT DISTINCT id FROM ~b) t) q2) q3 GROUP BY y ORDER BY y
+[{"C":4,"Y":100},{"C":4,"Y":300}]
+
+> SELECT COUNT(*) c FROM (SELECT DISTINCT * FROM (SELECT DISTINCT a.id i1, b.id i2 FROM ~a a, ~b b) q2) q3
+[{"C":4}]
+
+> SELECT y, COUNT(*) c FROM (SELECT DISTINCT a.id i1, x, b.id i2, y FROM ~a a, ~b b) q GROUP BY y ORDER BY y
+[{"C":2,"Y":100},{"C":2,"Y":300}]
+
+> SELECT y, SUM(x) s FROM (SELECT DISTINCT * FROM (SELECT DISTINCT a.id i1, x, b.id i2, y, t.id i3 FROM ~a a, ~b b, (SELECT DISTINCT id FROM ~b) t) q2) q3 GROUP BY y ORDER BY y
+[{"S":60,"Y":100},{"S":60,"Y":300}]
+
+> SELECT y, x FROM (SELECT DISTINCT * FROM (SELECT DISTINCT a.id i1, x, b.id i2, y, t.id i3 FROM ~a a, ~b b, (SELECT DISTINCT id FROM ~b) t) q2) q3 ORDER BY y, x
+[{"X":10,"Y":100},{"X":10,"Y":100},{"X":20,"Y":100},{"X":20,"Y":100},{"X":10,"Y":300},{"X":10,"Y":300},{"X":20,"Y":300},{"X":20,"Y":300}]
+
+> SELECT y, COUNT(*) c FROM (SELECT i1, x, i2, y, i3 FROM (SELECT a.id i1, x, b.id i2, y, t.id i3 FROM ~a a, ~b b, (SELECT DISTINCT id FROM ~b) t) q2 GROUP BY i1, x, i2, y, i3) q3 GROUP BY y ORDER BY y
+[{"C":4,"Y":100},{"C":4,"Y":300}]
+
+> SELECT y, COUNT(*) c FROM (SELECT DISTINCT * FROM (SELECT DISTINCT a.id i1, x, b.id i2, y FROM ~a a, ~b b) q2) q3 GROUP BY y ORDER BY y
+[{"C":2,"Y":100},{"C":2,"Y":300}]
+
+> SELECT COUNT(*) c FROM (SELECT DISTINCT * FROM (SELECT DISTINCT a.id i1, x, b.id i2, y, t.id i3 FROM ~a a, ~b b, (SELECT DISTINCT id FROM ~b) t) q2) q3
+[{"C":8}]
+
+> SELECT y, COUNT(*) c FROM (SELECT DISTINCT i1, i2, y, i3 FROM (SELECT DISTINCT a.id i1, x, b.id i2, y, t.id i3 FROM ~a a, ~b b, (SELECT DISTINCT id FROM ~b) t) q2) q3 GROUP BY y ORDER BY y
+[{"C":4,"Y":100},{"C":4,"Y":300}]
+
+> SELECT y, COUNT(*) c FROM (SELECT * FROM (SELECT DISTINCT a.id i1, y FROM ~a a, ~b b) p UNION SELECT * FROM (SELECT DISTINCT a.id i1, y FROM ~a a, ~b b) q) q3 GROUP BY y ORDER BY y
+[{"C":2,"Y":100},{"C":2,"Y":300}]
+
+> SELECT DISTINCT i3 FROM (SELECT x, y, t.id i3 FROM ~a a, ~b b, (SELECT id FROM ~b GROUP BY id) t GROUP BY 1, 2, 3) q ORDER BY 1
+[{"I3":1},{"I3":3}]
+
+> SELECT DISTINCT i3 FROM (SELECT DISTINCT x, y, t.id i3 FROM ~a a, ~b b, (SELECT DISTINCT id FROM ~b) t) q ORDER BY 1
+[{"I3":1},{"I3":3}]
+
+> SELECT i3, x, y FROM (SELECT x, y, t.id i3 FROM ~a a, ~b b, (SELECT id FROM ~b GROUP BY id) t GROUP BY 1, 2, 3) q ORDER BY i3, x DESC, y DESC
+[{"I3":1,"X":20,"Y":300},{"I3":1,"X":20,"Y":100},{"I3":1,"X":10,"Y":300},{"I3":1,"X":10,"Y":100},{"I3":3,"X":20,"Y":300},{"I3":3,"X":20,"Y":100},{"I3":3,"X":10,"Y":300},{"I3":3,"X":10,"Y":100}]
+
+> SELECT i3, x, y FROM (SELECT DISTINCT x, y, t.id i3 FROM ~a a, ~b b, (SELECT DISTINCT id FROM ~b) t) q ORDER BY i3 DESC, x, y
+[{"I3":3,"X":10,"Y":100},{"I3":3,"X":10,"Y":300},{"I3":3,"X":20,"Y":100},{"I3":3,"X":20,"Y":300},{"I3":1,"X":10,"Y":100},{"I3":1,"X":10,"Y":300},{"I3":1,"X":20,"Y":100},{"I3":1,"X":20,"Y":300}]
+
+> SELECT i3, x, y, SUM(1) OVER (ORDER BY i3) s FROM (SELECT x, y, t.id i3 FROM ~a a, ~b b, (SELECT id FROM ~b GROUP BY id) t GROUP BY 1, 2, 3) q ORDER BY i3, x, y
+[{"I3":1,"S":4,"X":10,"Y":100},{"I3":1,"S":4,"X":10,"Y":300},{"I3":1,"S":4,"X":20,"Y":100},{"I3":1,"S":4,"X":20,"Y":300},{"I3":3,"S":8,"X":10,"Y":100},{"I3":3,"S":8,"X":10,"Y":300},{"I3":3,"S":8,"X":20,"Y":100},{"I3":3,"S":8,"X":20,"Y":300}]
+
+> SELECT i3, x, RANK() OVER (ORDER BY i3) r, COUNT(*) OVER (ORDER BY i3) c FROM (SELECT x, t.id i3 FROM ~a a, (SELECT id FROM ~b GROUP BY id) t GROUP BY 1, 2) q ORDER BY i3, x
+[{"C":2,"I3":1,"R":1,"X":10},{"C":2,"I3":1,"R":1,"X":20},{"C":4,"I3":3,"R":3,"X":10},{"C":4,"I3":3,"R":3,"X":20}]
+
+> SELECT a.x FROM ~a a LEFT JOIN (SELECT x, y, t.id i3 FROM ~a a, ~b b, (SELECT id FROM ~b GROUP BY id) t GROUP BY 1, 2, 3) q ON q.i3 = a.id ORDER BY 1
+[{"X":10},{"X":10},{"X":10},{"X":10},{"X":20}]
+
+> SELECT i3, COUNT(*) c FROM (SELECT x, y, t.id i3 FROM ~a a, ~b b, (SELECT id FROM ~b GROUP BY id) t GROUP BY 1, 2, 3) q GROUP BY i3 ORDER BY 1
+[{"C":4,"I3":1},{"C":4,"I3":3}]
+
+> SELECT i3, x, COUNT(*) c FROM (SELECT x, y, t.id i3 FROM ~a a, ~b b, (SELECT id FROM ~b GROUP BY id) t GROUP BY 1, 2, 3) q GROUP BY i3, x ORDER BY 1, 2
+[{"C":2,"I3":1,"X":10},{"C":2,"I3":1,"X":20},{"C":2,"I3":3,"X":10},{"C":2,"I3":3,"X":20}]
+
+> WITH t AS (SELECT DISTINCT id FROM ~b), q AS (SELECT DISTINCT x, t.id i3 FROM ~a a, t) SELECT DISTINCT i3 FROM q ORDER BY 1
+[{"I3":1},{"I3":3}]
+
+> WITH t AS (SELECT DISTINCT id FROM ~b), q AS (SELECT DISTINCT x, t.id i3 FROM ~a a, t) SELECT i3, SUM(x) s FROM q GROUP BY i3 ORDER BY 1
+[{"I3":1,"S":30},{"I3":3,"S":30}]
+
+> SELECT DISTINCT i3 FROM (SELECT x, t.id i3 FROM ~a a LEFT JOIN (SELECT id FROM ~b GROUP BY id) t ON TRUE GROUP BY 1, 2) q ORDER BY 1
+[{"I3":1},{"I3":3}]
+
+> SELECT i, c, COUNT(*) n FROM (SELECT id i, COUNT(*) c FROM ~a GROUP BY id) q, ~b GROUP BY i, c ORDER BY 1
+[{"C":1,"I":1,"N":2},{"C":1,"I":2,"N":2}]
+
+> SELECT i3, x FROM (SELECT x, t.id i3 FROM ~a a, (SELECT id FROM ~b GROUP BY id) t GROUP BY 1, 2) q GROUP BY i3
+ERR 1104 42601 SQL compilation error: error line 1 at position 11
+'Q.X' in select clause is neither an aggregate nor in the group by clause.
+snowmock: ERR SNOWMOCK-0001
+
+> SELECT i, c FROM (SELECT id i, COUNT(*) c FROM ~a GROUP BY id) q GROUP BY i
+ERR 1104 42601 SQL compilation error: error line 1 at position 10
+'Q.C' in select clause is neither an aggregate nor in the group by clause.
+snowmock: ERR SNOWMOCK-0001
+
+> SELECT id, x FROM ~a GROUP BY id
+ERR 1104 42601 SQL compilation error: error line 1 at position 11
+'A.X' in select clause is neither an aggregate nor in the group by clause.
+snowmock: ERR SNOWMOCK-0001
+
+> SELECT x FROM ~a WHERE id IN (SELECT i3 FROM (SELECT x, t.id i3 FROM ~a a, (SELECT id FROM ~b GROUP BY id) t GROUP BY 1, 2) q GROUP BY i3 HAVING COUNT(*) = 2) ORDER BY 1
+[{"X":10}]
+
+> SELECT (SELECT COUNT(*) FROM (SELECT DISTINCT i3 FROM (SELECT DISTINCT x, t.id i3 FROM ~a a, (SELECT DISTINCT id FROM ~b) t) q) r) c
+[{"C":2}]
+
+> CREATE OR REPLACE TABLE ~g (g INT)
+ok
+
+> INSERT INTO ~g SELECT 1 FROM ~a a, ~a b, ~a c, ~a d, ~a e, ~a f, ~a h, ~a i
+[{"#rows inserted":256}]
+
+> SELECT g, COUNT(*) n FROM ~g GROUP BY g HAVING RANDOM() IS NOT NULL
+[{"G":1,"N":256}]
+
+> SELECT COUNT(*) c FROM (SELECT g, COUNT(*) n FROM ~g GROUP BY g HAVING RANDOM() > RANDOM()) q WHERE n <> 256
+[{"C":0}]
+
+> SELECT COUNT(*) c FROM (SELECT g, COUNT(*) n FROM ~g GROUP BY g HAVING RANDOM() > RANDOM() AND g = 1) q WHERE n <> 256
+[{"C":0}]
+
+> SELECT COUNT(*) c FROM (SELECT g, COUNT(*) n FROM ~g GROUP BY g HAVING g = 2 AND RANDOM() > RANDOM()) q
+[{"C":0}]
+
+> SELECT COUNT(*) c FROM (SELECT * FROM (SELECT g, COUNT(*) n FROM ~g GROUP BY g) p WHERE RANDOM() > RANDOM()) q WHERE n <> 256
+[{"C":0}]
+
+> SELECT COUNT(*) c FROM (SELECT * FROM (SELECT g, COUNT(*) OVER (PARTITION BY g) n FROM ~g) p WHERE RANDOM() > RANDOM()) q WHERE n <> 256
+[{"C":0}]

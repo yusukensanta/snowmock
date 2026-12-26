@@ -8,6 +8,7 @@
 - **Roles** are account-level and the subject of RBAC. `SHOW ROLES` marks the session's current role.
 - **Users** carry login and default settings: login and display names, default role, warehouse and namespace, secondary roles, and flags such as `DISABLED`.
   - Secrets are never shown. `DESCRIBE USER` masks the password and lists every property with its value and default.
+- **Secondary roles** are used beside the current (primary) role: a session may do what any of them may. `USE SECONDARY ROLES` turns them on (`ALL`: every role granted to the user, looked up for each statement; or a list) and off (`NONE`). A login starts with `ALL` unless the user's `DEFAULT_SECONDARY_ROLES` is `()`. `CURRENT_SECONDARY_ROLES()` returns a JSON text with the roles and what was asked for. ([USE SECONDARY ROLES](https://docs.snowflake.com/en/sql-reference/sql/use-secondary-roles), [CURRENT_SECONDARY_ROLES](https://docs.snowflake.com/en/sql-reference/functions/current_secondary_roles))
 - **Terraform** relies on these outputs. The provider (v2) reads objects back with `SHOW … LIKE` and `DESCRIBE` and compares the columns by name. Any difference in names, value formats or defaults shows up as drift in `terraform plan`.
 
 References: [CREATE WAREHOUSE](https://docs.snowflake.com/en/sql-reference/sql/create-warehouse), [SHOW WAREHOUSES](https://docs.snowflake.com/en/sql-reference/sql/show-warehouses), [SHOW ROLES](https://docs.snowflake.com/en/sql-reference/sql/show-roles), [SHOW USERS](https://docs.snowflake.com/en/sql-reference/sql/show-users), [DESCRIBE USER](https://docs.snowflake.com/en/sql-reference/sql/desc-user), [DESCRIBE WAREHOUSE](https://docs.snowflake.com/en/sql-reference/sql/desc-warehouse).
@@ -37,9 +38,16 @@ These three types build on the generic object store ([generic-objects.md](generi
 - Whether negative values are allowed is recorded only for `AUTO_SUSPEND`, `DAYS_TO_EXPIRY`, `MAX_CONCURRENCY_LEVEL` and `STATEMENT_QUEUED_TIMEOUT_IN_SECONDS`. snowmock treats `MINS_TO_UNLOCK` and `MINS_TO_BYPASS_MFA` like `DAYS_TO_EXPIRY` (any 32-bit integer). Ranges of the parameters a warehouse carries (statement timeouts, concurrency) are parameter rules, shared with users and login (see [parameters.md](parameters.md)).
 - There is no RBAC yet:
   - System roles (`ACCOUNTADMIN`, `SYSADMIN`, …) are not listed.
-  - `is_default`, `is_inherited` and the grant counts are always `N`/0.
+  - `is_default` and `is_inherited` are always `N`. The three counters of `SHOW ROLES` count the stored grants ([grants](grants.md)), which nothing checks.
   - The logged-in user does not appear in `SHOW USERS`.
 - `USE WAREHOUSE` / `USE ROLE` do not check that the object exists.
+- `USE SECONDARY ROLES` changes only what `CURRENT_SECONDARY_ROLES()` returns, because nothing checks privileges. A list of roles is refused (`SNOWMOCK-0001`), and `002043` if one doesn't exist (recorded).
+- A login finds a stored user, and so its `DEFAULT_SECONDARY_ROLES`, by the user's name and not by its `LOGIN_NAME`. Any other login starts with `ALL`, and so does one of a user whose `DEFAULT_SECONDARY_ROLES` holds anything else than `()`: snowmock stores the property without checking it.
+- `CURRENT_SECONDARY_ROLES()` works as an item of a `SELECT` without a table and in `SET`, like the other context functions. The text for `ALL` follows the documentation: its example, and that it names only the roles granted to the user directly, not those below them. The text for nothing active (`{"roles":"","value":""}`) is recorded. Not verified:
+  - [ ] The order of the names, and whether the primary role and `PUBLIC` are among them. snowmock: by name; the primary role if it is granted to the user, `PUBLIC` only if it was granted.
+  - [ ] The text after `USE SECONDARY ROLES NONE`. snowmock: the one for nothing active.
+  - [ ] The text after `USE SECONDARY ROLES a, b`. Refused by snowmock.
+  - [ ] What `USE ROLE` does to the secondary roles. snowmock: nothing.
 - The last-login, expiry and lock columns are always NULL. The MFA and PAT flags are `false`.
 - `SHOW USERS` `allowed_interfaces` is the `ALLOWED_INTERFACES` property, upper-cased in brackets: `[ALL]` by default (recorded). A lowercase value is upper-cased (`streamlit` shows as `[STREAMLIT]`, recorded). A list renders as `[A, B]`, the form Snowflake uses in its `001422` error message. Only `ALL` and `STREAMLIT` were accepted when recorded, and `ALL` can't be combined, so no list display could be recorded.
 - Columns for features snowmock doesn't model show fixed values, chosen by snowmock rather than recorded:

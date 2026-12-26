@@ -15,23 +15,36 @@
 //! - `CREATE` / `ALTER` / `DROP` / `UNDROP` / `DESCRIBE` / `SHOW` for every
 //!   generic object type (`generic.rs`, types from `snowmock_catalog::object_types`)
 //!
+//! - `GRANT`, `REVOKE` and `SHOW GRANTS` (`grant.rs`)
+//!
 //! Anything else is reported as not supported, with a Snowflake-style error.
 
 mod ambiguous;
 mod ctes;
 mod ddl;
+mod default_value;
 mod dml;
+mod dml_errors;
+mod flatten;
 mod generic;
+pub mod grant;
+mod identifier_fn;
 mod ignored;
 mod limits;
+mod marked;
+mod merge;
 pub mod names;
 mod placeholder;
 mod print;
 mod query;
 mod select;
+mod sequence;
 mod session;
 mod show;
 mod source;
+pub mod stage;
+mod staged;
+mod transaction;
 mod types;
 mod unnamed;
 mod using;
@@ -46,15 +59,26 @@ use snowmock_catalog::{ColumnDef, CreateMode, TableKind};
 use snowmock_core::{SfError, SfResult, SfType, Value};
 use sqlparser::ast::Statement;
 
+pub use ddl::duplicate_column;
+pub use default_value::EngineExpr;
 pub use generic::ObjectAlter;
+pub use identifier_fn::{Given, Named, resolve_identifiers};
 pub use limits::{is_large, stack_size};
+pub use marked::mark_arguments;
+pub use merge::{ByName, Merge, MergeClause, MergeStatement, ROW_NUMBER, TARGET};
 pub use names::ObjName;
 pub use placeholder::Placeholder;
 pub use query::{
-    BindLiteral, CAST_BINARY_LENGTH, CAST_VARCHAR_LENGTH, ColumnsOf, SqlQuery, VariableRef,
-    column_name, engine_expr,
+    BindLiteral, CAST_BINARY_LENGTH, CAST_VARCHAR_LENGTH, ColumnsOf, LIST_CELL, SqlQuery,
+    VariableRef, column_name, engine_expr, string_constant,
+};
+pub use sequence::{
+    NEXTVAL_FUNCTION, Relation, SequenceName, default_reference, engine_expr_with_sequences,
+    expr_sequences, nextval_call,
 };
 pub use session::{SessionChange, SessionValue};
+pub use staged::{Keys, METADATA as STAGED_METADATA, StagedRead, keys_read};
+pub use types::sf_type as type_of;
 pub use unnamed::{is_hidden_alias, without_hidden};
 pub use variable::count_mismatch as variable_count_mismatch;
 pub use views::{ViewDefinition, view_definition};
@@ -70,6 +94,8 @@ pub enum ContextFunction {
     User,
     /// `CURRENT_ROLE()`
     Role,
+    /// `CURRENT_SECONDARY_ROLES()`
+    SecondaryRoles,
     /// `CURRENT_WAREHOUSE()`
     Warehouse,
     /// `CURRENT_DATABASE()`
@@ -87,6 +113,7 @@ impl ContextFunction {
             "CURRENT_ACCOUNT" => Self::Account,
             "CURRENT_USER" => Self::User,
             "CURRENT_ROLE" => Self::Role,
+            "CURRENT_SECONDARY_ROLES" => Self::SecondaryRoles,
             "CURRENT_WAREHOUSE" => Self::Warehouse,
             "CURRENT_DATABASE" => Self::Database,
             "CURRENT_SCHEMA" => Self::Schema,
@@ -157,6 +184,8 @@ pub enum TableChange {
     AddColumn {
         /// The new column.
         column: ColumnDef,
+        /// The keys that its definition makes, added with it.
+        keys: Vec<NewConstraint>,
         /// Skip silently if the column exists.
         if_not_exists: bool,
     },
@@ -169,6 +198,60 @@ pub enum TableChange {
     },
     /// `RENAME TO <name>`
     RenameTo(ObjName),
+    /// `ADD [CONSTRAINT <name>] { PRIMARY KEY | UNIQUE | FOREIGN KEY } (…)`
+    AddConstraint(NewConstraint),
+    /// `RENAME CONSTRAINT <old> TO <new>`
+    RenameConstraint {
+        /// The name it has.
+        old: String,
+        /// The name it gets.
+        new: String,
+    },
+    /// `DROP CONSTRAINT <name>`, or `DROP PRIMARY KEY` for `None`.
+    DropConstraint(Option<String>),
+}
+
+/// A key that a statement gives a table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewConstraint {
+    /// The name, if the statement has one.
+    pub name: Option<String>,
+    /// What it says.
+    pub kind: NewKey,
+    /// The table's columns, in order.
+    pub columns: Vec<String>,
+}
+
+/// What a [`NewConstraint`] says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NewKey {
+    /// `PRIMARY KEY`
+    Primary,
+    /// `UNIQUE`
+    Unique,
+    /// `FOREIGN KEY … REFERENCES`
+    Foreign {
+        /// The table it refers to.
+        table: ObjName,
+        /// The columns there; empty when the statement names none.
+        columns: Vec<String>,
+        /// Whether it has the default rules. Snowflake checks one with others
+        /// (`ON DELETE CASCADE`, …) and then doesn't keep it.
+        kept: bool,
+    },
+}
+
+/// The keys that a `SHOW ... KEYS` lists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShownKeys {
+    /// `SHOW PRIMARY KEYS`
+    Primary,
+    /// `SHOW UNIQUE KEYS`
+    Unique,
+    /// `SHOW IMPORTED KEYS`: foreign keys of the table.
+    Imported,
+    /// `SHOW EXPORTED KEYS`: foreign keys that refer to the table.
+    Exported,
 }
 
 /// What a `USE` statement switches.
@@ -182,6 +265,19 @@ pub enum UseTarget {
     Warehouse(ObjName),
     /// `USE ROLE r`
     Role(ObjName),
+    /// `USE SECONDARY ROLES ...`
+    SecondaryRoles(SecondaryRoles),
+}
+
+/// The roles a session uses beside its primary one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SecondaryRoles {
+    /// `ALL`: every role granted to the user, whenever a statement runs.
+    All,
+    /// `NONE`
+    None,
+    /// `r1, r2, ...`
+    List(Vec<String>),
 }
 
 /// Where a SHOW command looks.
@@ -199,6 +295,16 @@ pub enum ShowScope {
     CurrentSchema,
     /// `IN SCHEMA [db.]s` or `IN [db.]s`
     Schema(ObjName),
+}
+
+/// Where `SHOW COLUMNS` looks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ShowColumnsIn {
+    /// Every table of an account, a database or a schema. Without an `IN`
+    /// clause it is the current schema's, else the current database's.
+    Scope(ShowScope),
+    /// `IN [TABLE | VIEW] [[db.]s.]t`
+    Relation(ObjName),
 }
 
 /// Where `SHOW PARAMETERS` looks.
@@ -247,6 +353,8 @@ pub enum Compiled {
         kind: TableKind,
         /// Column definitions.
         columns: Vec<ColumnDef>,
+        /// Its keys, in the order of the statement.
+        constraints: Vec<NewConstraint>,
         /// Comment.
         comment: Option<String>,
     },
@@ -298,9 +406,9 @@ pub enum Compiled {
     },
     /// `USE ...`
     Use(UseTarget),
-    /// `COMMIT` or `ROLLBACK`. snowmock has no explicit transactions yet
-    /// (`BEGIN` is not supported), so there is never one open and both succeed
-    /// without doing anything, as Snowflake does outside a transaction.
+    /// `BEGIN` or `START TRANSACTION`: opens a transaction.
+    Begin,
+    /// `COMMIT` or `ROLLBACK`: ends the transaction, if one is open.
     EndTransaction {
         /// `COMMIT` (true) or `ROLLBACK` (false).
         commit: bool,
@@ -321,6 +429,30 @@ pub enum Compiled {
         /// LIKE / STARTS WITH / LIMIT.
         filter: ShowFilter,
     },
+    /// `SHOW OBJECTS`: tables and views.
+    ShowRelations {
+        /// Where to look.
+        scope: ShowScope,
+        /// LIKE / STARTS WITH / LIMIT.
+        filter: ShowFilter,
+    },
+    /// `SHOW COLUMNS`
+    ShowColumns {
+        /// Where to look.
+        within: ShowColumnsIn,
+        /// LIKE / STARTS WITH / LIMIT, over the columns' names.
+        filter: ShowFilter,
+    },
+    /// `SHOW { PRIMARY | UNIQUE | IMPORTED | EXPORTED } KEYS`
+    ShowKeys {
+        /// Which keys.
+        keys: ShownKeys,
+        /// Where to look.
+        within: ShowColumnsIn,
+    },
+    /// `SHOW TERSE ...` for databases, schemas, tables, views and objects:
+    /// five columns of what the statement without `TERSE` shows.
+    ShowTerse(Box<Compiled>),
     /// `DESCRIBE TABLE name`
     DescribeTable(ObjName),
     /// `CREATE <type> ...` for a generic object type.
@@ -393,24 +525,19 @@ pub enum Compiled {
         /// The rows to insert.
         source: SqlQuery,
     },
-    /// `DELETE FROM t [WHERE ...]`
-    Delete {
-        /// The table to delete from.
+    /// `INSERT OVERWRITE INTO t [(cols)] { VALUES ... | SELECT ... }`: the rows
+    /// replace the table's.
+    InsertOverwrite {
+        /// Target table.
         table: ObjName,
-        /// The table's rows, and which of them the statement matches (see
-        /// `dml.rs`).
-        source: SqlQuery,
-    },
-    /// `UPDATE t SET c = expr [, ...] [WHERE ...]`
-    Update {
-        /// The table to update.
-        table: ObjName,
-        /// The assigned columns, canonical, in the order of the `SET` list.
+        /// Target columns, canonical; empty means all, in table order.
         columns: Vec<String>,
-        /// The table's rows, which of them the statement matches and their
-        /// new values, one column per assignment (see `dml.rs`).
+        /// The table's new rows. It may read the table, as it was.
         source: SqlQuery,
     },
+    /// `MERGE INTO t USING s ON ... WHEN ...`, `UPDATE t SET c = expr [, ...]
+    /// [FROM ...] [WHERE ...]` and `DELETE FROM t [USING ...] [WHERE ...]`
+    Merge(Box<Merge>),
     /// `TRUNCATE [TABLE] [IF EXISTS] t`
     Truncate {
         /// The table to empty.
@@ -441,6 +568,24 @@ pub enum Compiled {
     ShowVariables(ShowFilter),
     /// `ALTER SESSION SET` and `ALTER SESSION UNSET`: session parameters.
     AlterSession(SessionChange),
+    /// `PUT file://<path> <location>`: the driver uploads the files.
+    Put(stage::Put),
+    /// `GET <location> file://<path>`: the driver downloads the files.
+    Get(stage::Get),
+    /// `LIST <location>`: the files in a stage.
+    List(stage::List),
+    /// `REMOVE <location>`: deletes staged files.
+    Remove(stage::Remove),
+    /// `COPY INTO <table> FROM <location>`: loads staged files.
+    CopyInto(stage::CopyInto),
+    /// `COPY INTO <location>`.
+    Unload(Box<stage::Unload>),
+    /// `GRANT` and `REVOKE` of privileges and of roles.
+    Grant(grant::Grant),
+    /// `SHOW GRANTS` and `SHOW FUTURE GRANTS`.
+    ShowGrants(grant::ShowGrants),
+    /// `SELECT * FROM TABLE(INFER_SCHEMA(...))`: the columns of staged files.
+    InferSchema(stage::InferSchema),
     /// `SHOW <plural>`
     ShowObjects {
         /// The object type (as named in the plural).
@@ -456,17 +601,26 @@ pub enum Compiled {
 /// describe request reports it; 0 when there are none or it does not parse.
 #[must_use]
 pub fn bind_count(sql: &str) -> usize {
-    limits::parse(sql).map_or(0, |statements| {
+    let Ok(sql) = stage::source::mark(sql) else {
+        return 0;
+    };
+    limits::parse(&sql).map_or(0, |statements| {
         statements.iter().map(placeholder::count).max().unwrap_or(0)
     })
 }
 
 impl Compiled {
+    /// This `SHOW` statement as `SHOW TERSE`.
+    pub(crate) fn terse(self) -> Self {
+        Self::ShowTerse(Box::new(self))
+    }
+
     /// Whether array binding works for this statement: only `INSERT ... VALUES`
     /// with exactly one row, which each array element repeats.
     #[must_use]
     pub fn supports_array_binding(&self) -> bool {
-        matches!(self, Compiled::Insert { source, .. } if source.is_single_row_values())
+        matches!(self, Compiled::Insert { source, .. } | Compiled::InsertOverwrite { source, .. }
+            if source.is_single_row_values())
     }
 }
 
@@ -478,16 +632,27 @@ impl Compiled {
 /// - `000002` / `0A000` for `FOR UPDATE`.
 /// - `SNOWMOCK-0001` / `0A000` for valid SQL that snowmock cannot run yet.
 pub fn compile(sql: &str) -> SfResult<Compiled> {
+    if let Some(begin) = transaction::compile(sql) {
+        return Ok(begin);
+    }
+    if let Some(staged) = stage::compile(sql) {
+        return staged;
+    }
     if let Some(generic) = generic::compile(sql) {
         return generic;
     }
+    // Staged locations in a query are no SQL tokens: names stand for them.
+    let marked = stage::source::mark(sql)?;
     // The list of names in `CREATE TABLE t (a, b) AS ...` is read here.
-    let without_names = ddl::without_ctas_names(sql);
+    let without_names = ddl::without_ctas_names(&marked);
     let (sql, ctas_names) = match &without_names {
         Some((text, names)) => (text.as_str(), names.as_slice()),
-        None => (sql, &[][..]),
+        None => (marked.as_ref(), &[][..]),
     };
-    let mut statements = limits::parse(sql)?;
+    let mut statements = match limits::parse(sql) {
+        Ok(statements) => statements,
+        Err(e) => return merge::unparsed(sql, e),
+    };
     if statements.len() != 1 {
         return Err(SfError::new(
             "000008",
@@ -500,6 +665,7 @@ pub fn compile(sql: &str) -> SfResult<Compiled> {
     }
     let stmt = statements.remove(0);
     ignored::check(&stmt)?;
+    flatten::check(&stmt)?;
     match stmt {
         // Engine-free SELECT statements (constants, context functions, binds) first;
         // anything else is a query for the engine.
@@ -519,6 +685,7 @@ pub fn compile(sql: &str) -> SfResult<Compiled> {
         Statement::Delete(delete) => return dml::delete(delete, sql),
         Statement::Update(update) => return dml::update(update, sql),
         Statement::Truncate(truncate) => return dml::truncate(&truncate),
+        merge @ Statement::Merge(_) => return merge::merge(merge, sql),
         // Drivers send COMMIT when a connection's context manager exits.
         Statement::Commit { .. } => return Ok(Compiled::EndTransaction { commit: true }),
         Statement::Rollback {
@@ -535,22 +702,38 @@ fn insert_statement(insert: sqlparser::ast::Insert, sql: &str) -> SfResult<Compi
     let sqlparser::ast::TableObject::TableName(table) = &insert.table else {
         return Err(SfError::not_supported("INSERT INTO TABLE(<function>)"));
     };
-    if insert.overwrite {
-        return Err(SfError::not_supported("INSERT OVERWRITE"));
+    // Only `INSERT [OVERWRITE] INTO <table>`, without the word TABLE.
+    if !insert.into || insert.has_table_keyword {
+        return Err(dml_errors::Tokens::of(sql).insert_target());
+    }
+    // Snowflake has it in a MERGE only (recorded 2026-12-25).
+    if insert.by_name {
+        return Err(dml_errors::Tokens::of(sql).insert_by_name());
     }
     let Some(source) = insert.source else {
         return Err(SfError::not_supported("INSERT without VALUES or SELECT"));
     };
-    let source = SqlQuery::new(*source, sql);
+    let mut source = *source;
+    default_value::mark_values(&mut source);
+    let source = SqlQuery::new(source, sql);
     let columns = insert
         .columns
         .iter()
         .map(|c| names::obj_name(c, 1).map(|n| n.last().to_string()))
         .collect::<SfResult<Vec<_>>>()?;
-    Ok(Compiled::Insert {
-        table: names::obj_name(table, 3)?,
-        columns,
-        source,
+    let table = names::obj_name(table, 3)?;
+    Ok(if insert.overwrite {
+        Compiled::InsertOverwrite {
+            table,
+            columns,
+            source,
+        }
+    } else {
+        Compiled::Insert {
+            table,
+            columns,
+            source,
+        }
     })
 }
 
@@ -920,7 +1103,11 @@ mod tests {
                 name: name(&["ORDERS"]),
                 if_exists: false,
                 changes: vec![TableChange::AddColumn {
-                    column: ColumnDef::new("STATUS", SfType::TEXT),
+                    column: ColumnDef {
+                        declared: Some("STRING".into()),
+                        ..ColumnDef::new("STATUS", SfType::TEXT)
+                    },
+                    keys: Vec::new(),
                     if_not_exists: false,
                 }],
             }
@@ -945,12 +1132,30 @@ mod tests {
             compiled("use role sysadmin"),
             Compiled::Use(UseTarget::Role(name(&["SYSADMIN"])))
         );
+        for (sql, roles) in [
+            ("use secondary roles all", SecondaryRoles::All),
+            ("USE SECONDARY ROLES NONE;", SecondaryRoles::None),
+            (
+                "use secondary roles r1, \"r 2\"",
+                SecondaryRoles::List(vec!["R1".into(), "r 2".into()]),
+            ),
+        ] {
+            assert_eq!(
+                compiled(sql),
+                Compiled::Use(UseTarget::SecondaryRoles(roles)),
+                "{sql}"
+            );
+        }
+        for sql in ["use secondary roles", "use secondary roles all, r1"] {
+            assert_eq!(compile(sql).unwrap_err().code, "001003", "{sql}");
+        }
         assert_eq!(
             compiled("show databases like '%prod%' starts with 'P' limit 5"),
             Compiled::ShowDatabases(ShowFilter {
                 like: Some("%prod%".into()),
                 starts_with: Some("P".into()),
                 limit: Some(5),
+                after: None,
             })
         );
         assert_eq!(
@@ -1030,7 +1235,7 @@ mod tests {
             compiled("rollback"),
             Compiled::EndTransaction { commit: false }
         );
-        assert_eq!(compile("begin").unwrap_err().code, "SNOWMOCK-0001");
+        assert_eq!(compile("begin").unwrap(), Compiled::Begin);
     }
 
     #[test]
@@ -1091,6 +1296,122 @@ mod tests {
         assert_eq!(
             properties.get("DEFAULT_ROLE").map(String::as_str),
             Some("ANALYST")
+        );
+    }
+
+    /// The facts about a function or view that its text gives, without the
+    /// `snowmock.` in front of their names, and its comment.
+    fn facts(sql: &str) -> (Vec<String>, Option<String>) {
+        let Compiled::CreateObject {
+            properties,
+            comment,
+            ..
+        } = compiled(sql)
+        else {
+            panic!("not generic")
+        };
+        let facts = properties
+            .iter()
+            .filter_map(|(k, v)| Some(format!("{}={v}", k.strip_prefix("snowmock.")?)));
+        (facts.collect(), comment)
+    }
+
+    #[test]
+    fn the_text_of_a_function_says_what_it_is() {
+        let (known, comment) = facts(
+            "create function f(x int, \"y \"\"z\" string default 'a') returns int as 'x + 1'",
+        );
+        assert_eq!(
+            known,
+            [
+                "arguments=(X NUMBER, y \"z VARCHAR)",
+                "body=x + 1",
+                "returns=NUMBER(38,0)"
+            ]
+        );
+        assert_eq!(comment, None);
+        let (known, comment) = facts(
+            "create or replace secure function js(a float) returns varchar(10) not null \
+             language javascript returns null on null input immutable memoizable \
+             comment = 'c' as $$ return 'as'; $$",
+        );
+        assert_eq!(
+            known,
+            [
+                "arguments=(A FLOAT)",
+                "body= return 'as'; ",
+                "language=JAVASCRIPT",
+                "memoizable=TRUE",
+                "null_call=FALSE",
+                "returns=VARCHAR(10)",
+                "volatility=IMMUTABLE"
+            ]
+        );
+        assert_eq!(comment.as_deref(), Some("c"));
+        assert_eq!(
+            facts(
+                "create function t() returns table (a number, b varchar) language python \
+                 runtime_version = '3.11' packages = ('numpy') handler = 'f' as 'x'"
+            )
+            .0,
+            [
+                "arguments=()",
+                "body=x",
+                "handler=f",
+                "language=PYTHON",
+                "packages=('numpy')",
+                "returns=TABLE (A NUMBER, B VARCHAR)",
+                "runtime_version=3.11"
+            ]
+        );
+        // A body without quotes, and types of several words.
+        assert_eq!(
+            facts(
+                "create procedure p() returns double precision language sql strict \
+                 execute as caller as begin return 1 end"
+            )
+            .0,
+            [
+                "arguments=()",
+                "body=begin return 1 end",
+                "language=SQL",
+                "null_call=FALSE",
+                "returns=FLOAT"
+            ]
+        );
+        assert_eq!(
+            facts("create function g() returns string as 'x'").0[2],
+            "returns=VARCHAR(134217728)"
+        );
+        assert_eq!(
+            facts(" create view v as\n select 1 ").0,
+            ["text=create view v as\n select 1"]
+        );
+    }
+
+    #[test]
+    fn secure_is_set_and_unset() {
+        for (sql, action) in [
+            ("alter view v set secure", ObjectAlter::Secure(true)),
+            (
+                "alter view if exists v unset secure",
+                ObjectAlter::Secure(false),
+            ),
+            (
+                "alter function f(int) set secure",
+                ObjectAlter::Secure(true),
+            ),
+        ] {
+            let Compiled::AlterObject { action: found, .. } = compiled(sql) else {
+                panic!("not generic")
+            };
+            assert_eq!(found, action, "{sql}");
+        }
+        assert_eq!(
+            compile("alter view v set secure, comment = 'x'")
+                .unwrap_err()
+                .code,
+            "001003"
         );
     }
 
@@ -1353,7 +1674,7 @@ mod tests {
         for sql in [
             "show databases history",
             "create table t2 clone t",
-            "grant usage on database d to role r",
+            "grant database role d.r to role r",
         ] {
             assert_eq!(compile(sql).unwrap_err().code, "SNOWMOCK-0001", "{sql}");
         }
@@ -1377,12 +1698,41 @@ mod tests {
             compiled("insert into t select * from u"),
             Compiled::Insert { .. }
         ));
-        assert_eq!(
-            compile("insert overwrite into t values (1)")
-                .unwrap_err()
-                .code,
-            "SNOWMOCK-0001"
-        );
+        let Compiled::InsertOverwrite { table, columns, .. } =
+            compiled("insert overwrite into t (a) select a from t")
+        else {
+            panic!("not an insert overwrite")
+        };
+        assert_eq!((table, columns), (name(&["T"]), vec!["A".to_string()]));
+        for sql in [
+            "insert overwrite t values (1)",
+            "insert overwrite table t values (1)",
+            "insert t values (1)",
+            "insert into table t values (1)",
+        ] {
+            // Recorded: `INTO`, and no `TABLE`.
+            assert_eq!(compile(sql).unwrap_err().code, "001003", "{sql}");
+        }
+        for (sql, position) in [
+            ("insert into t by name select 1 as a", 14),
+            ("insert overwrite into t by name select 1 as a", 24),
+            ("insert into t (a, b) by name select 1 as a, 2 as b", 21),
+            ("insert into t by name values (1)", 14),
+            ("insert into \"by\" by name select 1 as a", 17),
+        ] {
+            let error = compile(sql).unwrap_err();
+            assert_eq!(
+                (error.code.as_str(), error.sqlstate.as_str()),
+                ("001003", "42000")
+            );
+            assert_eq!(
+                error.message,
+                format!(
+                    "SQL compilation error:\nsyntax error line 1 at position {position} unexpected 'by'."
+                ),
+                "{sql}"
+            );
+        }
     }
 
     #[test]
@@ -1419,7 +1769,7 @@ mod tests {
         assert_eq!(columns, ["X", "y"]);
         assert_eq!(mode, CreateMode::IfNotExists);
         assert!(matches!(
-            compiled("create table t copy grants as (select * from u)"),
+            compiled("create table t comment = 'c' as (select * from u)"),
             Compiled::CreateTableAs { .. }
         ));
     }
@@ -1429,7 +1779,8 @@ mod tests {
         for sql in [
             "create table t as select 1",
             "create table t as select a, a + 1 from u",
-            "create table t as select count(*) from u union all select 1 as n",
+            "create table t as (select upper(a) from u)",
+            "create table t as with c as (select a from u) select a || 'x' from c",
         ] {
             let err = compile(sql).unwrap_err();
             assert_eq!(
@@ -1443,6 +1794,9 @@ mod tests {
             "create table t (a) as select 1",
             "create table t(a , \"b\")as select 1, 2",
             "create table t as select * from values (1, 2)",
+            // The names of a set operation do as they are.
+            "create table t as select count(*) from u union all select 1 as n",
+            "create table t as select 1 union all select 2",
         ] {
             assert!(
                 matches!(compiled(sql), Compiled::CreateTableAs { .. }),
@@ -1486,7 +1840,7 @@ mod tests {
                 "WITH \"C\" (\"X\") AS (SELECT 1 AS \"1\") SELECT \"X\" + 1 AS \"Y\" FROM \"C\"",
             ),
             (
-                "create table if not exists db.s.t copy grants as (select (a) as b from u)",
+                "create table if not exists db.s.t comment = 'c' as (select (a) as b from u)",
                 "(SELECT (\"A\") AS \"B\" FROM \"U\")",
             ),
         ] {
@@ -1495,7 +1849,7 @@ mod tests {
         // The list, with clauses between it and the query.
         for sql in [
             "create table t (x, \"y\") as select (a) as b, c from u",
-            "create or replace temp table db.s.\"t\"(x,\"y\")copy grants as select (a) as b, c from u",
+            "create or replace temp table db.s.\"t\"(x,\"y\")comment='c' as select (a) as b, c from u",
             "create table if not exists t\n(x\n, \"y\") comment = '(z) as' as select (a) as b, c from u",
         ] {
             let (columns, rendered) = ctas(sql);
@@ -1599,6 +1953,8 @@ mod tests {
             "create table t with tag (x = 'y') as select 1 as a",
             // Clauses that would be dropped without a word.
             "create table t cluster by (a) as select 1 a",
+            "create or replace table t copy grants as select 1 a",
+            "create or replace table t like u copy grants",
             "create table t (a) cluster by (a) as select 1",
             "create table t change_tracking = true as select 1 a",
             "create table t data_retention_time_in_days = 1 as select 1 a",
@@ -1618,8 +1974,17 @@ mod tests {
             let err = compile(sql).unwrap_err();
             assert_eq!(err.code, "SNOWMOCK-0001", "{sql}: {err}");
         }
-        let err = compile("create or replace table t if not exists as select 1 a").unwrap_err();
-        assert_eq!(err.code, "001003", "{err}");
+        for sql in [
+            "create or replace table if not exists t as select 1 a",
+            "create or replace view if not exists v as select 1 a",
+        ] {
+            let err = compile(sql).unwrap_err();
+            assert_eq!(
+                (err.code.as_str(), err.sqlstate.as_str()),
+                ("001004", "0A000"),
+                "{sql}: {err}"
+            );
+        }
     }
 
     #[test]

@@ -27,11 +27,15 @@ pub const STATE: &str = "snowmock.state";
 pub const RESUMED_ON: &str = "snowmock.resumed_on";
 /// When the object was last altered (micros since the epoch).
 pub const UPDATED_ON: &str = "snowmock.updated_on";
+/// The user of the last statement that created or changed the object.
+pub const CHANGED_BY: &str = "snowmock.changed_by";
+/// The statement that created a view, as the client sent it.
+pub const TEXT: &str = "snowmock.text";
 
 /// Whether `kind` (a storage type name) has type-specific behaviour.
 #[must_use]
 pub fn is_typed(kind: &str) -> bool {
-    matches!(kind, "WAREHOUSE" | "ROLE" | "USER")
+    matches!(kind, "WAREHOUSE" | "ROLE" | "USER" | crate::sequence::KIND)
 }
 
 // Errors for invalid values, as recorded on a real account (#118). Each kind
@@ -122,6 +126,7 @@ pub fn normalize(kind: &str, name: &str, props: &mut BTreeMap<String, String>) -
     match kind {
         "WAREHOUSE" => warehouse(name, props)?,
         "USER" => user(props)?,
+        crate::sequence::KIND => return crate::sequence::normalize(props),
         _ => return Ok(()),
     }
     // Parameters set on the object (e.g. TIMEZONE on a user) are typed too.
@@ -506,6 +511,44 @@ fn role_row(o: &CatalogObject, s: Session<'_>) -> Vec<Value> {
     ]
 }
 
+/// Fills the three counters of `SHOW ROLES` rows from the grants: the users a
+/// role is granted to, the roles it is granted to, and the roles granted to it.
+pub(crate) fn count_role_grants(rows: &mut [Vec<Value>], grants: &[crate::Grant]) {
+    use crate::grant::{Grantee, ROLE, Securable};
+    for row in rows {
+        let Some(Value::Text(name)) = row.get(1).cloned() else {
+            continue;
+        };
+        let (mut users, mut parents, mut children) = (0, 0, 0);
+        for g in grants {
+            let Securable::Object(key) = &g.on else {
+                continue;
+            };
+            if key.kind != ROLE {
+                continue;
+            }
+            match &g.grantee {
+                Grantee::User(_) if key.name == name => users += 1,
+                Grantee::Role(_) if key.name == name => parents += 1,
+                Grantee::Role(parent) if *parent == name => children += 1,
+                _ => {}
+            }
+        }
+        for (column, count) in [(5, users), (6, parents), (7, children)] {
+            if let Some(cell) = row.get_mut(column) {
+                *cell = int(count);
+            }
+        }
+    }
+}
+
+/// Whether a user's sessions start with all of the user's roles as secondary
+/// roles (`DEFAULT_SECONDARY_ROLES`, `('ALL')` unless it is set to `()`).
+#[must_use]
+pub fn starts_with_secondary_roles(user: &CatalogObject) -> bool {
+    secondary_roles(user) != "[]"
+}
+
 /// `DEFAULT_SECONDARY_ROLES = ('ALL')` is shown as `["ALL"]`.
 fn secondary_roles(o: &CatalogObject) -> String {
     prop(o, "DEFAULT_SECONDARY_ROLES").map_or_else(
@@ -692,6 +735,8 @@ pub fn describe(o: &CatalogObject) -> Option<ShowResult> {
                 Value::text("WAREHOUSE"),
             ]],
         }),
+        // One row with the columns of `SHOW SEQUENCES`.
+        crate::sequence::KIND => crate::sequence::show(std::slice::from_ref(o)).ok(),
         _ => None,
     }
 }

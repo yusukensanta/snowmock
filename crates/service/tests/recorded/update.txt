@@ -1,0 +1,151 @@
+> CREATE OR REPLACE TABLE ~u1 (id INT, v VARCHAR, n NUMBER(10,2))
+ok
+
+> INSERT INTO ~u1 VALUES (1, 'a', 1.5), (2, 'b', 2.5), (3, NULL, NULL)
+[{"#rows inserted":3}]
+
+> UPDATE ~u1 SET v = 'z' WHERE id = 1
+[{"#multi-joined rows updated":0,"#rows updated":1}]
+
+> UPDATE ~u1 SET v = 'z' WHERE id = 1
+[{"#multi-joined rows updated":0,"#rows updated":1}]
+
+> UPDATE ~u1 SET v = v
+[{"#multi-joined rows updated":0,"#rows updated":3}]
+
+> UPDATE ~u1 SET v = 'q' WHERE id = 999
+[{"#multi-joined rows updated":0,"#rows updated":0}]
+
+> UPDATE ~u1 SET n = n + 1, v = UPPER(v)
+[{"#multi-joined rows updated":0,"#rows updated":3}]
+
+> SELECT * FROM ~u1 ORDER BY id
+[{"ID":1,"N":2.5,"V":"Z"},{"ID":2,"N":3.5,"V":"B"},{"ID":3,"N":null,"V":null}]
+
+> CREATE OR REPLACE TABLE ~u2 (id INT, v VARCHAR, n INT)
+ok
+
+> INSERT INTO ~u2 VALUES (1, 'a', 10), (2, NULL, 20), (3, 'c', NULL), (4, NULL, NULL)
+[{"#rows inserted":4}]
+
+> UPDATE ~u2 SET n = -1 WHERE v <> 'a'
+[{"#multi-joined rows updated":0,"#rows updated":1}]
+
+> UPDATE ~u2 SET n = -2 WHERE NOT (v = 'a')
+[{"#multi-joined rows updated":0,"#rows updated":1}]
+
+> UPDATE ~u2 SET n = -3 WHERE v NOT IN ('a', NULL)
+[{"#multi-joined rows updated":0,"#rows updated":0}]
+
+> UPDATE ~u2 SET n = -5 WHERE n > 0 OR NULL
+[{"#multi-joined rows updated":0,"#rows updated":2}]
+
+> SELECT * FROM ~u2 ORDER BY id
+[{"ID":1,"N":-5,"V":"a"},{"ID":2,"N":-5,"V":null},{"ID":3,"N":-2,"V":"c"},{"ID":4,"N":null,"V":null}]
+
+> CREATE OR REPLACE TABLE ~u3 (a INT, b INT, c INT)
+ok
+
+> INSERT INTO ~u3 VALUES (1, 2, 3)
+[{"#rows inserted":1}]
+
+> UPDATE ~u3 SET a = b, b = a
+[{"#multi-joined rows updated":0,"#rows updated":1}]
+
+> UPDATE ~u3 SET a = a + 10, c = a
+[{"#multi-joined rows updated":0,"#rows updated":1}]
+
+> SELECT * FROM ~u3
+[{"A":12,"B":1,"C":2}]
+
+> UPDATE ~u3 SET a = 1, a = 2
+ERR 2025 42S21 SQL compilation error:
+duplicate column name 'A'
+
+> UPDATE ~u3 SET u3.a = 5
+[{"#multi-joined rows updated":0,"#rows updated":1}]
+
+> UPDATE ~u3 SET ~u3.a = 5
+ERR 1003 42000 SQL compilation error:
+syntax error line 1 at position 77 unexpected '.'.
+
+> UPDATE ~u3 t SET t.a = 6
+[{"#multi-joined rows updated":0,"#rows updated":1}]
+
+> UPDATE ~u3 t SET u3.a = 6
+ERR 904 42000 SQL compilation error: error line 1 at position 48
+invalid identifier 'U3.A'
+
+> UPDATE ~u3 AS t SET a = t.b + 100
+[{"#multi-joined rows updated":0,"#rows updated":1}]
+
+> SELECT * FROM ~u3
+[{"A":101,"B":1,"C":2}]
+
+> UPDATE ~u3 SET (a, b) = (7, 8)
+ERR 1003 42000 SQL compilation error:
+syntax error line 1 at position 46 unexpected '('.
+syntax error line 1 at position 51 unexpected ')'.
+
+> UPDATE ~u3 SET (a, b) = (SELECT 7, 8)
+ERR 1003 42000 SQL compilation error:
+syntax error line 1 at position 46 unexpected '('.
+syntax error line 1 at position 51 unexpected ')'.
+
+> UPDATE ~u3 SET a = DEFAULT
+[{"#multi-joined rows updated":0,"#rows updated":1}]
+
+> SELECT * FROM ~u3
+[{"A":null,"B":1,"C":2}]
+
+> CREATE OR REPLACE TABLE ~u6 (id INT NOT NULL, v VARCHAR NOT NULL, w VARCHAR NOT NULL DEFAULT 'dflt', x INT)
+ok
+
+> INSERT INTO ~u6 (id, v) VALUES (1, 'a'), (2, 'b')
+[{"#rows inserted":2}]
+
+> UPDATE ~u6 SET v = NULL
+ERR 100072 22000 DML operation to table ~U6 failed on column V with error: NULL result in a non-nullable column
+
+> UPDATE ~u6 SET v = NULL WHERE id = 999
+[{"#multi-joined rows updated":0,"#rows updated":0}]
+
+> UPDATE ~u6 SET v = NULLIF(v, 'b')
+ERR 100072 22000 DML operation to table ~U6 failed on column V with error: NULL result in a non-nullable column
+
+> UPDATE ~u6 SET v = x::VARCHAR
+ERR 100072 22000 DML operation to table ~U6 failed on column V with error: NULL result in a non-nullable column
+
+> UPDATE ~u6 SET w = 'changed'
+[{"#multi-joined rows updated":0,"#rows updated":2}]
+
+> UPDATE ~u6 SET w = DEFAULT WHERE id = 1
+[{"#multi-joined rows updated":0,"#rows updated":1}]
+
+> UPDATE ~u6 SET v = DEFAULT WHERE id = 1
+ERR 100072 22000 DML operation to table ~U6 failed on column V with error: NULL result in a non-nullable column
+
+> UPDATE ~u6 SET w = DEFAULT || 'x' WHERE id = 1
+ERR 904 42000 SQL compilation error: error line 1 at position 50
+invalid identifier 'DEFAULT'
+
+> UPDATE ~u6 SET id = NULL WHERE FALSE
+[{"#multi-joined rows updated":0,"#rows updated":0}]
+
+> UPDATE ~u6 SET v = (SELECT NULL)
+ERR 100072 22000 DML operation to table ~U6 failed on column V with error: NULL result in a non-nullable column
+
+> UPDATE ~u6 SET v = (SELECT 'x' WHERE FALSE)
+ERR 100072 22000 DML operation to table ~U6 failed on column V with error: NULL result in a non-nullable column
+
+> SELECT * FROM ~u6 ORDER BY id
+[{"ID":1,"V":"a","W":"dflt","X":null},{"ID":2,"V":"b","W":"changed","X":null}]
+
+> MERGE INTO ~u6 USING (SELECT 1 id) s ON u6.id = s.id WHEN MATCHED THEN UPDATE SET w = DEFAULT
+[{"#rows updated":1}]
+
+> UPDATE ~u6 SET w = DEFAULT FROM (SELECT 2 id) s WHERE u6.id = s.id
+[{"#multi-joined rows updated":0,"#rows updated":1}]
+
+> SELECT * FROM ~u6 ORDER BY id
+[{"ID":1,"V":"a","W":"dflt","X":null},{"ID":2,"V":"b","W":"dflt","X":null}]

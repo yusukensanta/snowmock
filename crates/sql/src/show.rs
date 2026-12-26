@@ -1,6 +1,6 @@
 //! USE, SHOW and DESCRIBE.
 
-use snowmock_catalog::show::ShowFilter;
+use snowmock_catalog::show::{ShowFilter, checked_limit};
 use snowmock_core::{SfError, SfResult};
 use sqlparser::ast::{
     DescribeAlias, Expr, ShowStatementFilter, ShowStatementFilterPosition,
@@ -8,7 +8,7 @@ use sqlparser::ast::{
 };
 
 use crate::names::obj_name;
-use crate::{Compiled, ShowScope, UseTarget};
+use crate::{Compiled, SecondaryRoles, ShowScope, UseTarget};
 
 fn string_value(v: &sqlparser::ast::ValueWithSpan) -> SfResult<String> {
     match &v.value {
@@ -30,24 +30,16 @@ fn filter(opts: &ShowStatementOptions) -> SfResult<ShowFilter> {
     let limit = match &opts.limit {
         None => None,
         Some(Expr::Value(v)) => match &v.value {
-            AstValue::Number(n, _) => Some(n.parse::<usize>().map_err(|_| {
-                SfError::new(
-                    "001003",
-                    "42000",
-                    format!("SQL compilation error:\ninvalid LIMIT {n}"),
-                )
-            })?),
+            AstValue::Number(n, _) => Some(checked_limit(n)?),
             _ => return Err(SfError::not_supported("non-numeric LIMIT")),
         },
         Some(_) => return Err(SfError::not_supported("non-literal LIMIT")),
     };
-    if opts.limit_from.is_some() {
-        return Err(SfError::not_supported("SHOW ... LIMIT ... FROM"));
-    }
     Ok(ShowFilter {
         like,
         starts_with: opts.starts_with.as_ref().map(string_value).transpose()?,
         limit,
+        after: opts.limit_from.as_ref().map(string_value).transpose()?,
     })
 }
 
@@ -87,6 +79,13 @@ pub(crate) fn compile(stmt: &Statement) -> Option<SfResult<Compiled>> {
                 Use::Schema(n) => UseTarget::Schema(obj_name(n, 2)?),
                 Use::Warehouse(n) => UseTarget::Warehouse(obj_name(n, 1)?),
                 Use::Role(n) => UseTarget::Role(obj_name(n, 1)?),
+                Use::SecondaryRoles(roles) => UseTarget::SecondaryRoles(match roles {
+                    sqlparser::ast::SecondaryRoles::All => SecondaryRoles::All,
+                    sqlparser::ast::SecondaryRoles::None => SecondaryRoles::None,
+                    sqlparser::ast::SecondaryRoles::List(names) => {
+                        SecondaryRoles::List(names.iter().map(crate::names::canon).collect())
+                    }
+                }),
                 // `USE x` means a database; `USE x.y` a schema.
                 Use::Object(n) => {
                     let name = obj_name(n, 2)?;
@@ -100,39 +99,48 @@ pub(crate) fn compile(stmt: &Statement) -> Option<SfResult<Compiled>> {
             }))
         })(),
         Statement::ShowDatabases {
+            terse,
             history,
             show_options,
             ..
-        } => no_history(*history).and_then(|()| {
-            if show_options.show_in.is_some() {
-                return Err(SfError::not_supported("SHOW DATABASES IN ..."));
-            }
-            Ok(Compiled::ShowDatabases(filter(show_options)?))
-        }),
-        Statement::ShowSchemas {
-            history,
-            show_options,
-            ..
-        } => no_history(*history).and_then(|()| {
-            Ok(Compiled::ShowSchemas {
-                scope: scope(show_options)?,
-                filter: filter(show_options)?,
+        } => no_history(*history)
+            .and_then(|()| {
+                if show_options.show_in.is_some() {
+                    return Err(SfError::not_supported("SHOW DATABASES IN ..."));
+                }
+                Ok(Compiled::ShowDatabases(filter(show_options)?))
             })
-        }),
+            .map(|shown| if *terse { shown.terse() } else { shown }),
+        Statement::ShowSchemas {
+            terse,
+            history,
+            show_options,
+            ..
+        } => no_history(*history)
+            .and_then(|()| {
+                Ok(Compiled::ShowSchemas {
+                    scope: scope(show_options)?,
+                    filter: filter(show_options)?,
+                })
+            })
+            .map(|shown| if *terse { shown.terse() } else { shown }),
         Statement::ShowTables {
+            terse,
             history,
             external,
             show_options,
             ..
-        } => no_history(*history).and_then(|()| {
-            if *external {
-                return Err(SfError::not_supported("SHOW EXTERNAL TABLES"));
-            }
-            Ok(Compiled::ShowTables {
-                scope: scope(show_options)?,
-                filter: filter(show_options)?,
+        } => no_history(*history)
+            .and_then(|()| {
+                if *external {
+                    return Err(SfError::not_supported("SHOW EXTERNAL TABLES"));
+                }
+                Ok(Compiled::ShowTables {
+                    scope: scope(show_options)?,
+                    filter: filter(show_options)?,
+                })
             })
-        }),
+            .map(|shown| if *terse { shown.terse() } else { shown }),
         Statement::ExplainTable {
             describe_alias: DescribeAlias::Describe | DescribeAlias::Desc,
             table_name,

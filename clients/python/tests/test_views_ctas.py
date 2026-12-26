@@ -111,14 +111,14 @@ def test_a_view_that_cannot_be_read_and_a_view_that_is_written_to(cur):
     cur.execute("create view broken as select * from nowhere")
     with pytest.raises(DatabaseError) as err:
         cur.execute("select * from broken")
-    assert (err.value.errno, err.value.sqlstate) == (2003, "42S02")
+    assert (err.value.errno, err.value.sqlstate) == (2037, "42601")
     assert "BROKEN" in err.value.msg and "NOWHERE" in err.value.msg
     cur.execute("create view readonly as select id from orders")
     before = cur.execute("select count(*) from orders").fetchone()
     for sql in ["insert into readonly values (9)", "insert into readonly select id from orders"]:
         with pytest.raises(DatabaseError) as err:
             cur.execute(sql)
-        assert err.value.errno == 2003, sql
+        assert (err.value.errno, err.value.sqlstate) == (1759, "42601"), sql
     assert cur.execute("select count(*) from orders").fetchone() == before
     assert cur.execute("select count(*) from readonly").fetchone() == before
 
@@ -147,13 +147,14 @@ def test_create_table_as_select_has_the_columns_and_rows_of_its_query(cur):
     cur.execute(f"{query} order by customer")
     expected_columns, expected_rows = described(cur), cur.fetchall()
     cur.execute("select * from summary order by customer")
-    assert described(cur) == expected_columns
+    # Every column of the table takes NULL, whatever the query says.
+    assert described(cur) == [(*column[:-1], True) for column in expected_columns]
     assert cur.fetchall() == expected_rows == [("ann", 2, Decimal("13.75"), "x"), ("bob", 1, Decimal("7.00"), "x")]
-    # Columns that come straight from a table keep their type and NOT NULL.
+    # Columns that come straight from a table keep their type, but not NOT NULL.
     cur.execute("create transient table copied as select * from orders where id < 3")
     cur.execute("select * from copied order by id")
     assert described(cur)[:3] == [
-        ("ID", "FIXED", 38, 0, None, False),
+        ("ID", "FIXED", 38, 0, None, True),
         ("CUSTOMER", "TEXT", None, None, 10, True),
         ("AMOUNT", "FIXED", 10, 2, None, True),
     ]

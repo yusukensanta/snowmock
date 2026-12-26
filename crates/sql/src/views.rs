@@ -12,6 +12,7 @@
 //! ([`SqlQuery::qualified`]), and replaces the references
 //! ([`SqlQuery::with_views`]).
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::ops::ControlFlow;
 
@@ -23,6 +24,7 @@ use sqlparser::ast::{
 
 use crate::names::ObjName;
 use crate::query::{SqlQuery, parts};
+use crate::stage::source::mark;
 use crate::{generic, limits, select};
 
 /// What `CREATE VIEW` defined: the view's query and the names it gives the
@@ -44,6 +46,9 @@ pub struct ViewDefinition {
 /// clause snowmock doesn't model and for a query that is too deep.
 pub fn view_definition(definition: &str) -> SfResult<ViewDefinition> {
     let (columns, text) = generic::view_parts(definition)?;
+    if matches!(mark(&text)?, Cow::Owned(_)) {
+        return Err(SfError::not_supported("a view that reads staged files"));
+    }
     let mut statements = limits::parse(&text)?;
     let (Some(Statement::Query(query)), true) = (statements.pop(), statements.is_empty()) else {
         return Err(SfError::new(
@@ -54,6 +59,7 @@ pub fn view_definition(definition: &str) -> SfResult<ViewDefinition> {
     };
     // A clause that the engine would drop is refused in a view's query too (#354).
     crate::ignored::check(&query)?;
+    crate::flatten::check(&query)?;
     select::reject_sign_stacks(&query)?;
     Ok(ViewDefinition {
         columns,
@@ -332,6 +338,7 @@ mod tests {
             ),
             ("(a masking policy m) as select 1", "SNOWMOCK-0001"),
             ("with tag (t = 'x') as select 1 a", "SNOWMOCK-0001"),
+            ("as select $1 a from @s/f", "SNOWMOCK-0001"),
             // Clauses that the engine would drop (#354).
             ("as select a from t sample (10)", "SNOWMOCK-0001"),
             ("as select a from t at(offset => -60)", "SNOWMOCK-0001"),

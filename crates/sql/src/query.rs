@@ -14,12 +14,15 @@
 //! a suffix the engine needs and [`column_name`] removes.
 
 use crate::ctes::Ctes;
+use crate::default_value::EngineExpr;
+use crate::flatten;
 use crate::limits::{self, Budget};
 use crate::placeholder::{Placeholder, Positions};
 use crate::print::sql_text;
 use crate::source::{Source, computed_name};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::ControlFlow;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use snowmock_core::Ident as SfIdent;
 use snowmock_core::SfType;
@@ -122,6 +125,8 @@ struct Normalize<'a> {
     source: Option<Source<'a>>,
     /// `VALUES` lists given a made-up alias so far; keeps the aliases apart.
     values_seen: usize,
+    /// Whether the query reads staged files, so that `$1` is a column.
+    staged: bool,
 }
 
 impl VisitorMut for Normalize<'_> {
@@ -147,6 +152,7 @@ impl VisitorMut for Normalize<'_> {
     fn pre_visit_select(&mut self, select: &mut Select) -> ControlFlow<()> {
         for from in &mut select.from {
             canon_using(from);
+            flatten::joins(from);
         }
         ControlFlow::Continue(())
     }
@@ -157,11 +163,13 @@ impl VisitorMut for Normalize<'_> {
     }
 
     fn pre_visit_table_factor(&mut self, factor: &mut TableFactor) -> ControlFlow<()> {
+        flatten::factor(factor);
         if let TableFactor::NestedJoin {
             table_with_joins, ..
         } = factor
         {
             canon_using(table_with_joins);
+            flatten::joins(table_with_joins);
         }
         name_values_columns(factor, &mut self.values_seen);
         let (TableFactor::Table { alias, .. } | TableFactor::Derived { alias, .. }) = factor else {
@@ -177,7 +185,12 @@ impl VisitorMut for Normalize<'_> {
     }
 
     fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+        path_access(expr);
+        semi_structured_constant(expr);
         sized_cast(expr);
+        if self.staged {
+            crate::staged::field(expr);
+        }
         match expr {
             Expr::Identifier(id) => canon_ident(id),
             Expr::CompoundIdentifier(ids) => ids.iter_mut().for_each(canon_ident),
@@ -211,6 +224,13 @@ impl VisitorMut for Normalize<'_> {
         ControlFlow::Continue(())
     }
 
+    fn post_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
+        if let SetExpr::Values(values) = query.body.as_mut() {
+            wrap_cells(values);
+        }
+        ControlFlow::Continue(())
+    }
+
     fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
         number_literal(expr);
         unary_plus(expr);
@@ -219,6 +239,9 @@ impl VisitorMut for Normalize<'_> {
         time_cast(expr);
         timestamp_cast(expr);
         timestamp_tz_cast(expr);
+        semi_structured_cast(expr);
+        array_unique_agg(expr);
+        array_agg_order(expr);
         decode_case(expr);
         case_marker(expr);
         ControlFlow::Continue(())
@@ -299,6 +322,77 @@ fn name_values_columns(factor: &mut TableFactor, seen: &mut usize) {
         columns,
         at: None,
     });
+}
+
+/// Whether the value of a cell can have no length or scale of its own.
+fn is_plain(cell: &Expr) -> bool {
+    match cell {
+        Expr::Value(value) => !matches!(value.value, sqlparser::ast::Value::Placeholder(_)),
+        Expr::Nested(inner) | Expr::UnaryOp { expr: inner, .. } => is_plain(inner),
+        Expr::BinaryOp { left, op, right } => {
+            *op != sqlparser::ast::BinaryOperator::StringConcat && is_plain(left) && is_plain(right)
+        }
+        Expr::Cast {
+            expr, data_type, ..
+        } => {
+            use sqlparser::ast::DataType;
+            let bare = matches!(
+                data_type,
+                DataType::Int(_)
+                    | DataType::Integer(_)
+                    | DataType::BigInt(_)
+                    | DataType::Decimal(_)
+                    | DataType::Numeric(_)
+                    | DataType::Float(_)
+                    | DataType::Double(_)
+                    | DataType::Boolean
+                    | DataType::Date
+            );
+            bare && is_plain(expr)
+        }
+        _ => false,
+    }
+}
+
+/// How many lists have a number, see [`wrap_cells`].
+static LISTS: AtomicU64 = AtomicU64::new(1);
+
+/// The function around the cells of a `VALUES` list, see [`wrap_cells`].
+pub const LIST_CELL: &str = "snowmock_list_cell";
+
+/// The engine plans a `VALUES` list only if the cells of a column agree in the
+/// length or scale that snowmock records for them, and a literal has none
+/// (#300). So in a list with several rows, the cells of each column in which
+/// one can have some go into a function, with a number that stands for the column.
+/// The engine crate gives them all one type with it.
+fn wrap_cells(values: &mut sqlparser::ast::Values) {
+    use sqlparser::ast::Value;
+    let [first, _, ..] = values.rows.as_slice() else {
+        return;
+    };
+    let is_default = |cell: &Expr| matches!(cell, Expr::Identifier(_));
+    let typed: Vec<bool> = (0..first.len())
+        .map(|at| {
+            let mut cells = values.rows.iter().filter_map(|row| row.get(at));
+            cells.any(|cell| !is_default(cell) && !is_plain(cell))
+        })
+        .collect();
+    if !typed.contains(&true) {
+        return;
+    }
+    // Two lists of a statement, one of a view perhaps, need different numbers.
+    let number = LISTS.fetch_add(1, Ordering::Relaxed) << 12;
+    for row in &mut values.rows {
+        for (at, cell) in row.iter_mut().enumerate() {
+            if !typed.get(at).copied().unwrap_or(false) || is_default(cell) {
+                continue;
+            }
+            let value = std::mem::replace(cell, Expr::value(Value::Null));
+            let column = number + u64::try_from(at).unwrap_or(0);
+            let column = Expr::value(Value::Number(column.to_string(), false));
+            *cell = call(LIST_CELL, vec![value, column]);
+        }
+    }
 }
 
 /// A number literal as Snowflake types it: the smallest `NUMBER(p,s)` that
@@ -613,6 +707,160 @@ fn timestamp_tz_cast(expr: &mut Expr) {
     );
 }
 
+/// A path into a semi-structured value (`v:a.b`, `v['a']`, `v[0]`), as nested
+/// calls of the engine function `get`, one for each step: `get(get(v, 'a'), 'b')`.
+///
+/// It runs before the expression's children are visited: a key keeps the case
+/// it is written in, where a name would be put in canonical form, and the
+/// calls it makes are visited like any others. A step that is neither a key
+/// nor one subscript (a slice) is left to fail in the engine.
+fn path_access(expr: &mut Expr) {
+    use sqlparser::ast::{AccessExpr, JsonPathElem, Subscript};
+    let text = |key: &str| Expr::value(sqlparser::ast::Value::SingleQuotedString(key.into()));
+    let keys: Vec<Expr> = match expr {
+        Expr::JsonAccess { path, .. } => {
+            let keys: Option<Vec<Expr>> = path
+                .path
+                .iter()
+                .map(|step| match step {
+                    JsonPathElem::Dot { key, .. } => Some(text(key)),
+                    JsonPathElem::Bracket { key } => Some(key.clone()),
+                    JsonPathElem::ColonBracket { .. } => None,
+                })
+                .collect();
+            keys.unwrap_or_default()
+        }
+        Expr::CompoundFieldAccess { root, access_chain } => {
+            // `t.v[0]`: the names before the first subscript are the column's
+            // qualifiers. A path has no dot before its first colon or bracket.
+            let names = access_chain
+                .iter()
+                .take_while(|step| matches!(step, AccessExpr::Dot(Expr::Identifier(_))))
+                .count();
+            if !matches!(access_chain.get(names), Some(AccessExpr::Subscript(_))) {
+                return;
+            }
+            if names > 0 {
+                let Expr::Identifier(first) = root.as_ref() else {
+                    return;
+                };
+                let mut column = vec![first.clone()];
+                for step in access_chain.drain(..names) {
+                    if let AccessExpr::Dot(Expr::Identifier(name)) = step {
+                        column.push(name);
+                    }
+                }
+                **root = Expr::CompoundIdentifier(column);
+            }
+            let keys: Option<Vec<Expr>> = access_chain
+                .iter()
+                .map(|step| match step {
+                    AccessExpr::Subscript(Subscript::Index { index }) => Some(index.clone()),
+                    AccessExpr::Dot(Expr::Identifier(name)) => Some(text(&name.value)),
+                    _ => None,
+                })
+                .collect();
+            keys.unwrap_or_default()
+        }
+        _ => return,
+    };
+    if keys.is_empty() {
+        return;
+    }
+    let (Expr::JsonAccess { value: root, .. } | Expr::CompoundFieldAccess { root, .. }) = expr
+    else {
+        return;
+    };
+    let mut value = std::mem::replace(&mut **root, Expr::value(sqlparser::ast::Value::Null));
+    for key in keys {
+        value = call("get", vec![value, key]);
+    }
+    *expr = value;
+}
+
+/// `[a, b]` and `{'k': a}` as the calls that make the same values,
+/// `array_construct(a, b)` and `object_construct('k', a)`.
+fn semi_structured_constant(expr: &mut Expr) {
+    let new = match expr {
+        Expr::Array(array) if !array.named => {
+            call("array_construct", std::mem::take(&mut array.elem))
+        }
+        Expr::Dictionary(fields) if fields.iter().all(|f| f.key.quote_style == Some('\'')) => {
+            let args = std::mem::take(fields).into_iter().flat_map(|field| {
+                let key = sqlparser::ast::Value::SingleQuotedString(field.key.value);
+                [Expr::value(key), *field.value]
+            });
+            call("object_construct", args.collect())
+        }
+        _ => return,
+    };
+    *expr = new;
+}
+
+/// `ARRAY_UNIQUE_AGG(x)` is `ARRAY_AGG(DISTINCT x)`.
+fn array_unique_agg(expr: &mut Expr) {
+    let Expr::Function(f) = expr else {
+        return;
+    };
+    if let [ObjectNamePart::Identifier(name)] = f.name.0.as_mut_slice()
+        && name.value == "array_unique_agg"
+        && let FunctionArguments::List(list) = &mut f.args
+        && list.duplicate_treatment.is_none()
+    {
+        name.value = "array_agg".into();
+        list.duplicate_treatment = Some(sqlparser::ast::DuplicateTreatment::Distinct);
+    }
+}
+
+/// `ARRAY_AGG(x) WITHIN GROUP (ORDER BY y)` as the engine writes it,
+/// `array_agg(x ORDER BY y)`.
+fn array_agg_order(expr: &mut Expr) {
+    use sqlparser::ast::FunctionArgumentClause;
+    let Expr::Function(f) = expr else {
+        return;
+    };
+    if f.within_group.is_empty() || f.name.to_string() != "array_agg" {
+        return;
+    }
+    let FunctionArguments::List(list) = &mut f.args else {
+        return;
+    };
+    if list
+        .clauses
+        .iter()
+        .any(|c| matches!(c, FunctionArgumentClause::OrderBy(_)))
+    {
+        return;
+    }
+    list.clauses
+        .push(FunctionArgumentClause::OrderBy(std::mem::take(
+            &mut f.within_group,
+        )));
+}
+
+/// A cast to `VARIANT`, `OBJECT` or `ARRAY`, as the engine function that makes
+/// one (`to_variant`, `to_object`, `to_array`): the engine has no such types
+/// to cast to. A `TRY_CAST` stays, and fails in the engine.
+fn semi_structured_cast(expr: &mut Expr) {
+    let Expr::Cast {
+        kind: CastKind::Cast | CastKind::DoubleColon,
+        expr: inner,
+        data_type,
+        ..
+    } = expr
+    else {
+        return;
+    };
+    let function = match crate::types::sf_type(&data_type.to_string()) {
+        Ok(SfType::Variant) => "to_variant",
+        Ok(SfType::Object) => "to_object",
+        Ok(SfType::Array) => "to_array",
+        _ => return,
+    };
+    let source = std::mem::replace(&mut **inner, Expr::value(sqlparser::ast::Value::Null));
+    *expr = call(function, vec![source]);
+}
+
 /// A `+` before a `LIMIT` or `OFFSET` count is dropped before [`unary_plus`]
 /// sees it: the engine needs an integer there, and `snowmock_plus` gives a
 /// `DECIMAL`. (Snowflake itself rejects such a sign with a syntax error.)
@@ -755,7 +1003,7 @@ fn scaled_ceil_floor(f: &mut Function) {
 }
 
 /// A call to the engine function `name` with `args`.
-fn call(name: &str, args: Vec<Expr>) -> Expr {
+pub(crate) fn call(name: &str, args: Vec<Expr>) -> Expr {
     Expr::Function(Function {
         name: ObjectName::from(vec![Ident::new(name)]),
         uses_odbc_syntax: false,
@@ -773,6 +1021,49 @@ fn call(name: &str, args: Vec<Expr>) -> Expr {
         null_treatment: None,
         over: None,
     })
+}
+
+/// Functions that give another value each time they are called.
+const NEW_VALUES: &[&str] = &[
+    "NORMAL",
+    "RANDOM",
+    "RANDSTR",
+    "UNIFORM",
+    "UUID",
+    "UUID_STRING",
+    "ZIPF",
+];
+
+/// Whether `expr` can have another value when it is evaluated again: it calls
+/// one of [`NEW_VALUES`] or reads a sequence.
+fn has_new_values(expr: &Expr) -> bool {
+    let calls = sqlparser::ast::visit_expressions(expr, |e| match e {
+        Expr::Function(f)
+            if f.name.0.last().is_some_and(|name| {
+                name.as_ident()
+                    .is_some_and(|id| NEW_VALUES.contains(&id.value.to_uppercase().as_str()))
+            }) =>
+        {
+            ControlFlow::Break(())
+        }
+        _ => ControlFlow::Continue(()),
+    });
+    calls.is_break() || !crate::sequence::candidates(expr).is_empty()
+}
+
+/// Whether `expr` is a literal other than NULL.
+fn is_plain_literal(expr: &Expr) -> bool {
+    match expr {
+        Expr::UnaryOp {
+            op: sqlparser::ast::UnaryOperator::Minus,
+            expr,
+        } => is_plain_literal(expr),
+        Expr::Value(v) => !matches!(
+            v.value,
+            sqlparser::ast::Value::Null | sqlparser::ast::Value::Placeholder(_)
+        ),
+        _ => false,
+    }
 }
 
 /// `DECODE(e, s1, r1, …[, default])` as `CASE WHEN e IS NOT DISTINCT FROM s1
@@ -819,6 +1110,20 @@ fn decode_case(expr: &mut Expr) {
         return;
     };
     let mut rest: Vec<Expr> = args.collect();
+    // The subject is written once for each search value, which one with a new
+    // value each time can't be. `CASE <subject> WHEN` evaluates it once, but
+    // there a NULL matches nothing, so this is for searches that aren't NULL.
+    // With any other the call is left as it is, and the engine refuses it.
+    let once = rest.len() > 3 && has_new_values(&subject);
+    if once
+        && !rest
+            .iter()
+            .take(rest.len() / 2 * 2)
+            .step_by(2)
+            .all(is_plain_literal)
+    {
+        return;
+    }
     let else_result = if rest.len() % 2 == 1 {
         rest.pop().map(Box::new)
     } else {
@@ -827,17 +1132,19 @@ fn decode_case(expr: &mut Expr) {
     let mut conditions = Vec::with_capacity(rest.len() / 2);
     let mut pairs = rest.into_iter();
     while let (Some(search), Some(result)) = (pairs.next(), pairs.next()) {
-        conditions.push(CaseWhen {
-            condition: Expr::IsNotDistinctFrom(Box::new(subject.clone()), Box::new(search)),
-            result,
-        });
+        let condition = if once {
+            search
+        } else {
+            Expr::IsNotDistinctFrom(Box::new(subject.clone()), Box::new(search))
+        };
+        conditions.push(CaseWhen { condition, result });
     }
     *expr = Expr::Case {
         case_token: sqlparser::tokenizer::TokenWithSpan::wrap(sqlparser::tokenizer::Token::EOF)
             .into(),
         end_token: sqlparser::tokenizer::TokenWithSpan::wrap(sqlparser::tokenizer::Token::EOF)
             .into(),
-        operand: None,
+        operand: once.then(|| Box::new(subject)),
         conditions,
         else_result,
     };
@@ -995,7 +1302,7 @@ fn result_name(item: &SelectItem) -> Option<String> {
 
 /// The engine names of the columns a query gives, when its SELECT list
 /// names them all (no wildcard); a set operation has those of its left side.
-fn known_columns(body: &SetExpr) -> Option<Vec<String>> {
+pub(crate) fn known_columns(body: &SetExpr) -> Option<Vec<String>> {
     match body {
         SetExpr::Select(select) => select
             .projection
@@ -1506,7 +1813,7 @@ impl BindLiteral {
 /// prints a quoted string with only the quote doubled, and the engine's SQL
 /// reader treats a backslash as an escape, so a text with a backslash goes in
 /// dollar quotes, which have no escapes.
-fn string_literal(text: String) -> sqlparser::ast::Value {
+pub(crate) fn string_literal(text: String) -> sqlparser::ast::Value {
     use sqlparser::ast::{DollarQuotedString, Value as V};
     if !text.contains('\\') {
         return V::SingleQuotedString(text);
@@ -1538,6 +1845,7 @@ fn cast_expr(text: Option<String>, ty: &str) -> snowmock_core::SfResult<Expr> {
         &mut Normalize {
             source: Source::new(&sql),
             values_seen: 0,
+            staged: false,
         },
     );
     Ok(expr)
@@ -1686,6 +1994,8 @@ pub struct SqlQuery {
     pub(crate) query: Box<Query>,
     /// Names defined by `WITH` anywhere in the query: not tables.
     pub(crate) ctes: BTreeSet<String>,
+    /// Tables' names in the statement and what the query calls them instead.
+    short: Vec<(ObjName, String)>,
 }
 
 impl SqlQuery {
@@ -1693,11 +2003,14 @@ impl SqlQuery {
     /// items are named from `sql`, the text the client sent.
     #[must_use]
     pub fn new(mut query: Query, sql: &str) -> Self {
+        flatten::number_binds(&mut query, sql);
+        let staged = crate::staged::reads(&query);
         let _ = VisitMut::visit(
             &mut query,
             &mut Normalize {
                 source: Source::new(sql),
                 values_seen: 0,
+                staged,
             },
         );
         let mut ctes = CteNames(BTreeSet::new());
@@ -1705,7 +2018,38 @@ impl SqlQuery {
         Self {
             query: Box::new(query),
             ctes: ctes.0,
+            short: Vec::new(),
         }
+    }
+
+    /// Notes that the query has the alias on the right for the table on the
+    /// left. The statement doesn't, so `<table>.NEXTVAL` can still be in it.
+    pub(crate) fn with_short_names(mut self, names: &[(ObjectName, Ident)]) -> Self {
+        self.short = names
+            .iter()
+            .map(|(name, alias)| {
+                (
+                    crate::sequence::table_name(name),
+                    crate::names::canon(alias),
+                )
+            })
+            .collect();
+        self
+    }
+
+    /// The tables that the query calls by another name than its statement:
+    /// that of the statement, and the query's.
+    #[must_use]
+    pub fn short_names(&self) -> &[(ObjName, String)] {
+        &self.short
+    }
+
+    pub(crate) fn query(&self) -> &Query {
+        &self.query
+    }
+
+    pub(crate) fn query_mut(&mut self) -> &mut Query {
+        &mut self.query
     }
 
     pub(crate) fn is_cte(&self, name: &ObjectName) -> bool {
@@ -1879,6 +2223,39 @@ impl SqlQuery {
         Ok(out)
     }
 
+    /// The names the query reads `.NEXTVAL` of: sequences, or tables with a
+    /// column of that name (`sequence.rs`).
+    #[must_use]
+    pub fn sequence_candidates(&self) -> Vec<ObjName> {
+        crate::sequence::candidates(&*self.query)
+    }
+
+    /// The relations of the query's FROM clauses, whose columns `<name>.NEXTVAL`
+    /// can mean instead of a sequence. `table` tells whether the table of a
+    /// name has a column `NEXTVAL`.
+    #[must_use]
+    pub fn relations(&self, table: &dyn Fn(&ObjName) -> bool) -> Vec<crate::sequence::Relation> {
+        crate::sequence::relations(&self.query, table)
+    }
+
+    /// The query with each `<name>.NEXTVAL` for which `resolve` gives a
+    /// sequence replaced by a call of the engine's function for it. Any other
+    /// is a column; `short` gives the query's name of its table, if that is
+    /// one of [`Self::short_names`].
+    #[must_use]
+    pub fn with_sequences(
+        &self,
+        resolve: &dyn Fn(&ObjName) -> Option<crate::sequence::SequenceName>,
+        short: &dyn Fn(&ObjName) -> Option<String>,
+    ) -> Self {
+        let mut out = self.clone();
+        crate::sequence::replace(&mut *out.query, resolve);
+        if !self.short.is_empty() {
+            crate::sequence::shorten(&mut *out.query, short);
+        }
+        out
+    }
+
     /// The query with every placeholder replaced by its bind's literal.
     ///
     /// # Errors
@@ -1936,6 +2313,28 @@ impl SqlQuery {
     /// errors. `None` when the query is not a bare `VALUES` list.
     #[must_use]
     pub fn values_as_text(&self) -> Option<String> {
+        self.values_for_columns(&[], "", true)
+    }
+
+    /// [`Self::values_as_text`] for an INSERT of which some target columns are
+    /// `VARIANT`, `OBJECT` or `ARRAY`: `semi_structured` has their names and
+    /// types, by the position of the value in a row, and `table` is the name
+    /// that errors give the table. Without `as_text` the other values keep
+    /// their type too.
+    ///
+    /// A value for such a column keeps its type, because a number is a
+    /// `VARIANT` value and a string can't be written to the column. Each cell
+    /// is `snowmock_cell(x, column, type, table)`, which the engine's plan takes the
+    /// types and the errors from.
+    #[must_use]
+    pub fn values_for_columns(
+        &self,
+        semi_structured: &[Option<(String, SfType)>],
+        table: &str,
+        as_text: bool,
+    ) -> Option<String> {
+        let quoted =
+            |text: &str| Expr::value(sqlparser::ast::Value::SingleQuotedString(text.into()));
         let SetExpr::Values(values) = self.query.body.as_ref() else {
             return None;
         };
@@ -1945,7 +2344,21 @@ impl SqlQuery {
             .map(|row| {
                 let cells: Vec<String> = row
                     .iter()
-                    .map(|e| format!("CAST({} AS VARCHAR)", sql_text(e.clone())))
+                    .enumerate()
+                    .map(|(i, e)| {
+                        let text = sql_text(e.clone());
+                        if let Some(Some((name, ty))) = semi_structured.get(i) {
+                            format!(
+                                "snowmock_cell({text}, {}, '{ty}', {})",
+                                sql_text(quoted(name)),
+                                sql_text(quoted(table))
+                            )
+                        } else if !as_text {
+                            text
+                        } else {
+                            format!("CAST({text} AS VARCHAR)")
+                        }
+                    })
                     .collect();
                 format!("({})", cells.join(", "))
             })
@@ -1972,16 +2385,63 @@ impl SqlQuery {
 ///
 /// # Errors
 /// `001003` when the text is not an expression.
-pub fn engine_expr(text: &str) -> snowmock_core::SfResult<String> {
+pub fn engine_expr(text: &str) -> snowmock_core::SfResult<EngineExpr> {
+    Ok(engine_expr_of(limits::parse_expr(text)?))
+}
+
+/// The string constant that is all of the expression `text`, but for a cast to
+/// `VARCHAR`.
+#[must_use]
+pub fn string_constant(text: &str) -> Option<String> {
+    let expr = limits::parse_expr(text).ok()?;
+    constant_text(&expr).map(str::to_string)
+}
+
+/// [`string_constant`] for an expression that is parsed already.
+pub(crate) fn constant_text(expr: &Expr) -> Option<&str> {
+    use sqlparser::ast::Value;
+    match expr {
+        Expr::Nested(inner) => constant_text(inner),
+        Expr::Cast {
+            expr, data_type, ..
+        } => {
+            let ty = crate::types::sf_type(&data_type.to_string());
+            constant_text(expr).filter(|_| matches!(ty, Ok(SfType::Varchar { .. })))
+        }
+        Expr::Value(v) => match &v.value {
+            Value::SingleQuotedString(text) => Some(text),
+            Value::DollarQuotedString(text) => Some(&text.value),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// An expression over staged files, normalised like [`engine_expr`]'s.
+pub(crate) fn engine_tree(text: &str) -> snowmock_core::SfResult<Expr> {
     let mut expr = limits::parse_expr(text)?;
     let _ = VisitMut::visit(
         &mut expr,
         &mut Normalize {
             source: None,
             values_seen: 0,
+            staged: true,
         },
     );
-    Ok(sql_text(expr))
+    Ok(expr)
+}
+
+/// [`engine_expr`] for an expression that is parsed already.
+pub(crate) fn engine_expr_of(mut expr: Expr) -> EngineExpr {
+    let _ = VisitMut::visit(
+        &mut expr,
+        &mut Normalize {
+            source: None,
+            values_seen: 0,
+            staged: false,
+        },
+    );
+    EngineExpr(expr)
 }
 
 #[cfg(test)]
@@ -2310,10 +2770,10 @@ mod tests {
     #[test]
     fn default_expressions_are_normalised() {
         assert_eq!(
-            engine_expr("CURRENT_TIMESTAMP()").unwrap(),
+            engine_expr("CURRENT_TIMESTAMP()").unwrap().sql(),
             "current_timestamp()"
         );
-        assert_eq!(engine_expr("'n/a'").unwrap(), "'n/a'");
+        assert_eq!(engine_expr("'n/a'").unwrap().sql(), "'n/a'");
     }
 
     #[test]
@@ -2700,11 +3160,15 @@ mod tests {
     #[test]
     fn values_lists_are_recognised() {
         assert!(query("values (1, 'a'), (2, null)").is_values());
+        let text = query("values (1, 'a'), (2 + x, null)")
+            .values_as_text()
+            .unwrap();
+        // The number of the first column, which isn't all literals.
+        let (_, rest) = text.split_once("snowmock_list_cell(1, ").unwrap();
+        let (column, _) = rest.split_once(')').unwrap();
         assert_eq!(
-            query("values (1, 'a'), (2 + x, null)")
-                .values_as_text()
-                .unwrap(),
-            r#"VALUES (CAST(1 AS VARCHAR), CAST('a' AS VARCHAR)), (CAST(2 + "X" AS VARCHAR), CAST(NULL AS VARCHAR))"#
+            text.replace(column, "#"),
+            r#"VALUES (CAST(snowmock_list_cell(1, #) AS VARCHAR), CAST('a' AS VARCHAR)), (CAST(snowmock_list_cell(2 + "X", #) AS VARCHAR), CAST(NULL AS VARCHAR))"#
         );
         assert!(!query("select 1").is_values());
     }

@@ -13,9 +13,13 @@
 //! stack of its own, because a definition can be deeper than the statement
 //! that reads it.
 
+use snowmock_catalog::information_schema::SCHEMA;
 use snowmock_catalog::{CatalogObject, MetadataStore, ObjectKey};
+use snowmock_core::stack::on_stack;
 use snowmock_core::{SfError, SfResult};
 use snowmock_sql::{ObjName, SqlQuery, ViewDefinition, view_definition};
+
+use crate::info_schema::missing;
 
 /// The most views one statement reads. Each query that [`Views::expand`]
 /// works through (the statement, then every definition) counts one for each
@@ -39,20 +43,54 @@ pub(crate) fn object(store: &dyn MetadataStore, name: &Full) -> SfResult<Option<
 }
 
 /// Snowflake's error for a view whose query can't be compiled: the view's
-/// name, then what failed. The wording is from memory, not recorded.
-fn in_view(view: &Full, cause: &SfError) -> SfError {
-    let detail = cause
-        .message
-        .strip_prefix("SQL compilation error:")
-        .map_or(cause.message.as_str(), str::trim_start);
+/// name, then what failed (recorded 2026-12-26). What only snowmock can't do
+/// keeps its code.
+fn in_view(view: &Full, cause: SfError) -> SfError {
+    if cause.code.starts_with("SNOWMOCK-") {
+        return SfError::new(
+            cause.code,
+            cause.sqlstate,
+            format!("In view '{}': {}", view[2], cause.message),
+        );
+    }
     SfError::new(
-        cause.code.clone(),
-        cause.sqlstate.clone(),
+        "002037",
+        "42601",
         format!(
-            "SQL compilation error:\nFailure during expansion of view '{}': SQL compilation error:\n{detail}",
-            view[2]
+            "SQL compilation error:\nFailure during expansion of view '{}': {}",
+            view[2], cause.message
         ),
     )
+}
+
+/// A query that views were put into. Its trees can be deeper than the stack
+/// of the thread that has it, so they are walked, and dropped, on one of
+/// `depth` bytes.
+pub(crate) struct Expanded {
+    /// `None` only while it is dropped.
+    query: Option<SqlQuery>,
+    depth: usize,
+}
+
+impl Expanded {
+    pub(crate) fn new(query: SqlQuery, depth: usize) -> Self {
+        Self {
+            query: Some(query),
+            depth,
+        }
+    }
+
+    pub(crate) fn query(&self) -> Option<&SqlQuery> {
+        self.query.as_ref()
+    }
+}
+
+impl Drop for Expanded {
+    fn drop(&mut self) {
+        let query = self.query.take();
+        // Without a thread, the job and the query in it are dropped here.
+        let _ = on_stack(self.depth, move || drop(query));
+    }
 }
 
 /// Puts views into queries.
@@ -64,41 +102,38 @@ pub(crate) struct Views<'a> {
 }
 
 impl Views<'_> {
-    /// `query` with a full name for every table (`full` gives it) and every
-    /// view replaced by its query. `open` are the views being read: `query` is
+    /// `query` with a full name for every table (`full` gives it, or `None` for
+    /// a name that is none of the catalog's and stays) and every view replaced
+    /// by its query. `open` are the views being read: `query` is
     /// the definition of the last one.
     ///
     /// # Errors
-    /// `002003` / `42S02` for a name inside a view that is neither a table
-    /// nor a view; `SNOWMOCK-0001` for a view that reads itself, a recursive
-    /// view and too many views; whatever is wrong with a definition.
+    /// `002037` / `42601` for a view whose definition is wrong or names what is
+    /// neither a table nor a view; `SNOWMOCK-0001` for a view that reads
+    /// itself, a recursive view and too many views.
     pub(crate) fn expand(
         &mut self,
         query: &SqlQuery,
-        full: &dyn Fn(&ObjName) -> Full,
+        full: &dyn Fn(&ObjName) -> Option<Full>,
         open: &mut Vec<Full>,
     ) -> SfResult<SqlQuery> {
         let mut found: Vec<(Full, ViewDefinition)> = Vec::new();
         for written in query.tables() {
-            let name = full(&written);
+            let Some(name) = full(&written) else {
+                continue;
+            };
             let [database, schema, table] = &name;
+            // Whether it is one of the schema's views is found out when the
+            // statement's tables are loaded.
+            if schema == SCHEMA {
+                continue;
+            }
             // A table and a view can have one name here; the table is read.
             if self.store.table(database, schema, table)?.is_some() {
                 continue;
             }
             let Some(view) = object(self.store, &name)? else {
-                // The statement's own names are checked when its tables are loaded.
-                if open.is_empty() {
-                    continue;
-                }
-                return Err(SfError::new(
-                    "002003",
-                    "42S02",
-                    format!(
-                        "SQL compilation error:\nObject '{}' does not exist or not authorized.",
-                        name.join(".")
-                    ),
-                ));
+                return Err(missing(&ObjName(name.to_vec())));
             };
             if open.contains(&name) {
                 return Err(SfError::not_supported(format!(
@@ -115,9 +150,11 @@ impl Views<'_> {
             open.push(name.clone());
             let definition = self.definition(&view, open);
             open.pop();
-            found.push((name.clone(), definition.map_err(|e| in_view(&name, &e))?));
+            found.push((name.clone(), definition.map_err(|e| in_view(&name, e))?));
         }
-        let qualified = query.qualified(&|written| ObjName(full(written).to_vec()));
+        let qualified = query.qualified(&|written| {
+            full(written).map_or_else(|| written.clone(), |name| ObjName(name.to_vec()))
+        });
         if found.is_empty() {
             return Ok(qualified);
         }
@@ -149,8 +186,8 @@ impl Views<'_> {
             _ => return Err(SfError::internal("view without a schema")),
         };
         let definition = view_definition(view.definition.as_deref().unwrap_or_default())?;
-        let within = |written: &ObjName| -> Full {
-            match written.0.as_slice() {
+        let within = |written: &ObjName| -> Option<Full> {
+            Some(match written.0.as_slice() {
                 [d, s, t] => [d.clone(), s.clone(), t.clone()],
                 [s, t] => [database.clone(), s.clone(), t.clone()],
                 other => [
@@ -158,7 +195,7 @@ impl Views<'_> {
                     schema.clone(),
                     other.last().cloned().unwrap_or_default(),
                 ],
-            }
+            })
         };
         Ok(ViewDefinition {
             query: self.expand(&definition.query, &within, open)?,
@@ -427,7 +464,7 @@ mod tests {
         let err = fails(&svc, &token, "select * from broken");
         assert_eq!(
             (err.code.as_str(), err.sqlstate.as_str()),
-            ("002003", "42S02")
+            ("002037", "42601")
         );
         assert_eq!(
             err.message,
@@ -451,7 +488,7 @@ mod tests {
         );
         assert_eq!(
             fails(&svc, &token, "select * from not_a_query").code,
-            "001003"
+            "002037"
         );
         // Dropped, it is gone.
         run(&svc, &token, "create view gone as select 1 x");
@@ -471,7 +508,7 @@ mod tests {
             let err = fails(&svc, &token, sql);
             assert_eq!(
                 (err.code.as_str(), err.sqlstate.as_str()),
-                ("002003", "42S02"),
+                ("001759", "42601"),
                 "{sql}"
             );
         }
@@ -494,7 +531,7 @@ mod tests {
             status(&svc, &token, "drop view v"),
             "V successfully dropped."
         );
-        assert_eq!(run(&svc, &token, "show views").rows.len(), 0);
+        assert_eq!(run(&svc, &token, "show views like 'v'").rows.len(), 0);
     }
 
     #[test]
@@ -524,13 +561,17 @@ mod tests {
             &token,
             "select customer, count(*) as n, sum(amount) as total, max(id) > 2 as late, 'x' as tag from orders group by customer order by customer",
         );
-        assert_eq!(columns(&read), columns(&selected));
+        let nullable: Vec<String> = columns(&selected)
+            .iter()
+            .map(|c| c.replace(" NOT NULL", ""))
+            .collect();
+        assert_eq!(columns(&read), nullable);
         assert_eq!(read.rows, selected.rows);
         assert_eq!(
             rows(&svc, &token, "select * from summary order by customer"),
             ["ann|2|13.75|true|x", "bob|1|7.00|false|x"]
         );
-        // Plain columns keep their declared types and NOT NULL.
+        // Plain columns keep their declared types, but not NOT NULL.
         run(
             &svc,
             &token,
@@ -540,7 +581,7 @@ mod tests {
         assert_eq!(
             columns(&copy),
             [
-                "ID NUMBER(38,0) NOT NULL",
+                "ID NUMBER(38,0)",
                 "CUSTOMER VARCHAR(10)",
                 "AMOUNT NUMBER(10,2)",
                 "NOTE VARCHAR(16777216)"
@@ -958,5 +999,264 @@ mod tests {
                 ["300", "301", "302"]
             );
         }
+    }
+
+    /// The features that a view, a CTAS and a LIKE meet: each statement goes
+    /// through the paths that a statement over tables has.
+    #[test]
+    fn views_feed_every_statement_that_reads() {
+        let (svc, token) = shop();
+        for sql in [
+            "create view small as select id, amount from orders where amount < 10",
+            "create table t (id int, amount number(10,2))",
+            "insert into t values (2, 0), (9, 0)",
+            "merge into t using small s on t.id = s.id \
+             when matched then update set amount = s.amount \
+             when not matched then insert (id, amount) values (s.id, s.amount)",
+        ] {
+            run(&svc, &token, sql);
+        }
+        assert_eq!(
+            rows(&svc, &token, "select * from t order by id"),
+            ["2|7.00", "3|1.25", "9|0.00"]
+        );
+        // A view of the table that the statement changes.
+        run(
+            &svc,
+            &token,
+            "create view top as select max(id) as id from t",
+        );
+        run(
+            &svc,
+            &token,
+            "delete from t where id = (select id from top)",
+        );
+        assert_eq!(rows(&svc, &token, "select max(id) from t"), ["3"]);
+        run(
+            &svc,
+            &token,
+            "update t set amount = top.id from top where t.id = top.id",
+        );
+        assert_eq!(
+            rows(&svc, &token, "select amount from t where id = 3"),
+            ["3.00"]
+        );
+        run(
+            &svc,
+            &token,
+            "insert overwrite into t select id + 100, 0 from top",
+        );
+        assert_eq!(rows(&svc, &token, "select id from t"), ["103"]);
+        run(&svc, &token, "set most = (select id from top)");
+        assert_eq!(rows(&svc, &token, "select $most"), ["103"]);
+        // A view over INFORMATION_SCHEMA, read from another database.
+        run(
+            &svc,
+            &token,
+            "create view names as select table_name from information_schema.tables \
+             where table_schema = 'PUBLIC'",
+        );
+        run(&svc, &token, "create database elsewhere");
+        assert_eq!(
+            rows(
+                &svc,
+                &token,
+                "select count(*) from shop.public.names where table_name in ('T', 'SMALL', 'TOP')"
+            ),
+            ["3"]
+        );
+        // A name of the statement that is nowhere is reported as it is written.
+        let err = fails(&svc, &token, "select * from shop.public.top, nowhere");
+        assert_eq!(
+            (err.code.as_str(), err.message.as_str()),
+            (
+                "002003",
+                "SQL compilation error:\nObject 'NOWHERE' does not exist or not authorized."
+            )
+        );
+    }
+
+    #[test]
+    fn a_view_is_joined_with_staged_files() {
+        let (svc, token) = shop();
+        run(&svc, &token, "create stage s");
+        run(
+            &svc,
+            &token,
+            "create view v as select id, customer from orders",
+        );
+        run(
+            &svc,
+            &token,
+            "copy into @s/ids.csv from (select id from v where id > 1) single = true file_format = (type = csv compression = none)",
+        );
+        assert_eq!(
+            rows(
+                &svc,
+                &token,
+                "select v.customer from @s/ids.csv f join v on v.id = f.$1::int order by 1"
+            ),
+            ["ann", "bob"]
+        );
+        // Snowflake runs it; until then it must not be read as something else.
+        run(&svc, &token, "create view files as select $1 as a from @s");
+        assert_eq!(
+            fails(&svc, &token, "select * from files").code,
+            "SNOWMOCK-0001"
+        );
+    }
+
+    #[test]
+    fn new_tables_have_an_owner_and_none_of_the_old_grants() {
+        let (svc, token) = shop();
+        for sql in [
+            "create role maker",
+            "create role reader",
+            "use role maker",
+            "create table t as select 1 a",
+            "create table u like t",
+            "create view v as select a from t",
+            "grant select on table t to role reader",
+            "grant select on table u to role reader",
+        ] {
+            run(&svc, &token, sql);
+        }
+        let grants = |name: &str| -> Vec<String> {
+            let out = run(&svc, &token, &format!("show grants on {name}"));
+            let at = |column: &str| out.columns.iter().position(|c| c.name == column).unwrap();
+            let (privilege, grantee) = (at("privilege"), at("grantee_name"));
+            out.rows
+                .iter()
+                .map(|row| format!("{} {}", cell(&row[privilege]), cell(&row[grantee])))
+                .collect()
+        };
+        assert_eq!(grants("table t"), ["OWNERSHIP MAKER", "SELECT READER"]);
+        assert_eq!(grants("view v"), ["OWNERSHIP MAKER"]);
+        run(&svc, &token, "create or replace table t as select 2 a");
+        run(&svc, &token, "create or replace table u like t");
+        assert_eq!(grants("table t"), ["OWNERSHIP MAKER"]);
+        assert_eq!(grants("table u"), ["OWNERSHIP MAKER"]);
+        // Keeping the grants isn't there yet, so it is refused.
+        for sql in [
+            "create or replace table t copy grants as select 3 a",
+            "create or replace table u like t copy grants",
+        ] {
+            assert_eq!(fails(&svc, &token, sql).code, "SNOWMOCK-0001", "{sql}");
+        }
+    }
+
+    #[test]
+    fn like_copies_the_keys() {
+        let (svc, token) = shop();
+        for sql in [
+            "create table parent (id int, constraint own primary key (id))",
+            "create table child (id int unique, p int references parent (id))",
+            "create table copied like child",
+            "create table copied_parent like parent",
+        ] {
+            run(&svc, &token, sql);
+        }
+        let shown = |sql: &str, names: &[&str]| -> Vec<String> {
+            let out = run(&svc, &token, sql);
+            out.rows
+                .iter()
+                .map(|row| {
+                    let of = |name: &&str| {
+                        let at = out.columns.iter().position(|c| c.name == *name).unwrap();
+                        cell(&row[at])
+                    };
+                    names.iter().map(of).collect::<Vec<_>>().join("|")
+                })
+                .collect()
+        };
+        assert_eq!(
+            shown(
+                "show primary keys in table copied_parent",
+                &["table_name", "column_name", "constraint_name"]
+            ),
+            ["COPIED_PARENT|ID|OWN"]
+        );
+        assert_eq!(
+            shown(
+                "show imported keys in table copied",
+                &["pk_table_name", "fk_table_name", "fk_column_name"]
+            ),
+            ["PARENT|COPIED|P"]
+        );
+        // The system names a key of its own for the copy.
+        let unique = |table: &str| {
+            shown(
+                &format!("show unique keys in table {table}"),
+                &["constraint_name"],
+            )
+        };
+        assert_eq!((unique("child").len(), unique("copied").len()), (1, 1));
+        assert_ne!(unique("child"), unique("copied"));
+    }
+
+    #[test]
+    fn a_table_as_select_keeps_values_and_starts_without_loads() {
+        let (svc, token) = shop();
+        for sql in [
+            "create stage s",
+            "copy into @s/ids.csv from (select id from orders) single = true file_format = (type = csv compression = none)",
+            "create table t (id int)",
+            "copy into t from @s/ids.csv",
+            "create or replace table t as select id from t where id = 1",
+        ] {
+            run(&svc, &token, sql);
+        }
+        // The replaced table's load history went with it.
+        run(&svc, &token, "copy into t from @s/ids.csv");
+        assert_eq!(rows(&svc, &token, "select count(*) from t"), ["4"]);
+        run(
+            &svc,
+            &token,
+            "create table typed as select parse_json('{\"a\": [1, 2]}') as v, \
+             '00FF'::binary as b, '2024-02-29 12:34:56.789'::timestamp_ntz(3) as ts, \
+             '12:00:00'::time as at_noon, array_construct(1, 'x') as a from customers limit 1",
+        );
+        assert_eq!(
+            rows(
+                &svc,
+                &token,
+                "select v:a[1]::int, b = '00FF'::binary, ts::varchar, at_noon::varchar, a[1]::varchar from typed"
+            ),
+            ["2|true|2024-02-29 12:34:56.789|12:00:00|x"]
+        );
+    }
+
+    /// A computed column that is named like a table's column is not that
+    /// column: its values can be longer.
+    #[test]
+    fn a_table_as_select_holds_what_its_query_computes() {
+        let (svc, token) = shop();
+        for sql in [
+            "create table t (v varchar(3), n number(5, 2), at timestamp_ntz(0))",
+            "insert into t values ('abc', 1.5, '2024-01-01 10:00:00')",
+            "create table longest as select max(repeat(v, 3)) as v, max(v) as m from t",
+            "create table packed as select to_json(object_construct('a', v)) as v from t",
+            "create table later as select '2024-01-01 10:00:00.123'::timestamp_ntz as at from t",
+            "create table empty as select null as a, iff(true, null, null) as b, '' as c from t",
+            "insert into empty values ('any text', 'at all', 'x')",
+        ] {
+            run(&svc, &token, sql);
+        }
+        assert_eq!(
+            rows(&svc, &token, "select v, m from longest"),
+            ["abcabcabc|abc"]
+        );
+        assert_eq!(
+            rows(&svc, &token, "select v from packed"),
+            [r#"{"a":"abc"}"#]
+        );
+        assert_eq!(
+            rows(&svc, &token, "select at::varchar from later"),
+            ["2024-01-01 10:00:00.123"]
+        );
+        assert_eq!(
+            columns(&run(&svc, &token, "select * from empty")),
+            ["A VARCHAR(16777216)", "B VARCHAR(16777216)", "C VARCHAR(1)"]
+        );
     }
 }

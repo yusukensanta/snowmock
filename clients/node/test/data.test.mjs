@@ -37,6 +37,19 @@ describe("INSERT and SELECT on tables", () => {
     expect(res.rows).toEqual([{ "number of rows inserted": 3 }]);
   });
 
+  it("reads fractions of a second before 1970", async () => {
+    const { rows } = await query(
+      conn,
+      `select '1968-12-31 23:59:59.999'::timestamp_ntz n,
+              '1968-12-31 23:59:59.999 +0000'::timestamp_ltz l,
+              '1969-12-31 23:59:59.5 +0000'::timestamp_tz z`,
+    );
+    const read = (value) => new Date(value).toISOString();
+    expect(read(rows[0].N)).toBe("1968-12-31T23:59:59.999Z");
+    expect(read(rows[0].L)).toBe("1968-12-31T23:59:59.999Z");
+    expect(read(rows[0].Z)).toBe("1969-12-31T23:59:59.500Z");
+  });
+
   it("reads rows back with the driver's types", async () => {
     const { rows, statement } = await query(conn, "select * from orders order by id");
     expect(rows.map((r) => r.ID)).toEqual([1, 2, 3]);
@@ -74,7 +87,7 @@ describe("INSERT and SELECT on tables", () => {
     const notNull = await query(conn, "insert into orders (price) values (1)").catch((e) => e);
     expect(notNull.code).toBe("100072");
     const tooLong = await query(conn, "insert into orders (id, note) values (9, 'this note is far too long')").catch((e) => e);
-    expect(tooLong.code).toBe("100074");
+    expect(tooLong.code).toBe("100078");
     const badNumber = await query(conn, "insert into orders (id) values ('abc')").catch((e) => e);
     expect(badNumber.code).toBe("100038");
     const noTable = await query(conn, "select * from nope").catch((e) => e);

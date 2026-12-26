@@ -7,6 +7,7 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 
+use axum::extract::DefaultBodyLimit;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Serialize;
@@ -15,8 +16,10 @@ use snowmock_service::Service;
 use tower_http::decompression::RequestDecompressionLayer;
 use tower_http::trace::TraceLayer;
 
+mod client;
 pub mod config;
 mod routes;
+mod storage;
 mod wire;
 
 pub use config::Config;
@@ -41,6 +44,16 @@ async fn healthz() -> Json<Health> {
 /// tests can call it without binding a port.
 pub fn router(service: Arc<Service>) -> Router {
     let state = routes::AppState { service };
+    // Uploads of staged files: as large as the file is, and stored as sent.
+    let storage = Router::new()
+        .route(
+            &format!("{}/{{*key}}", wire::STORAGE_PATH),
+            axum::routing::put(storage::put)
+                .head(storage::head)
+                .get(storage::get),
+        )
+        .layer(DefaultBodyLimit::disable())
+        .with_state(state.clone());
     Router::new()
         .route("/healthz", get(healthz))
         .route("/session/v1/login-request", post(routes::login))
@@ -51,6 +64,7 @@ pub fn router(service: Arc<Service>) -> Router {
         .with_state(state)
         // Drivers gzip every request body.
         .layer(RequestDecompressionLayer::new())
+        .merge(storage)
         .layer(TraceLayer::new_for_http())
 }
 
@@ -324,7 +338,7 @@ mod tests {
             &app,
             "/queries/v1/query-request",
             Some(&token),
-            Some(json!({"sqlText": "grant usage on database d to role r"})),
+            Some(json!({"sqlText": "show databases history"})),
         )
         .await;
         assert_eq!(res["success"], false);

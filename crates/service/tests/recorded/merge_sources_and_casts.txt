@@ -1,0 +1,107 @@
+> CREATE OR REPLACE TABLE ~m7 (id INT, v VARCHAR)
+ok
+
+> CREATE OR REPLACE TABLE ~m7_src (id INT, v VARCHAR)
+ok
+
+> INSERT INTO ~m7 VALUES (NULL, 'target null'), (1, 'a')
+[{"#rows inserted":2}]
+
+> INSERT INTO ~m7_src VALUES (NULL, 'source null'), (1, 'A')
+[{"#rows inserted":2}]
+
+> MERGE INTO ~m7 t USING ~m7_src s ON t.id = s.id WHEN MATCHED THEN UPDATE SET v = s.v WHEN NOT MATCHED THEN INSERT (id, v) VALUES (s.id, s.v)
+[{"#rows inserted":1,"#rows updated":1}]
+
+> SELECT * FROM ~m7 ORDER BY id, v
+[{"ID":1,"V":"A"},{"ID":null,"V":"source null"},{"ID":null,"V":"target null"}]
+
+> MERGE INTO ~m7 t USING ~m7_src s ON t.id IS NOT DISTINCT FROM s.id AND t.v = s.v WHEN MATCHED THEN DELETE
+[{"#rows deleted":2}]
+
+> SELECT * FROM ~m7 ORDER BY id, v
+[{"ID":null,"V":"target null"}]
+
+> CREATE OR REPLACE TABLE ~m8 (id INT, v VARCHAR)
+ok
+
+> CREATE OR REPLACE TABLE ~m8_empty (id INT, v VARCHAR)
+ok
+
+> INSERT INTO ~m8 VALUES (1, 'a'), (2, 'b')
+[{"#rows inserted":2}]
+
+> MERGE INTO ~m8 USING ~m8_empty s ON m8.id = s.id WHEN MATCHED THEN UPDATE SET v = s.v WHEN NOT MATCHED THEN INSERT (id, v) VALUES (s.id, s.v)
+[{"#rows inserted":0,"#rows updated":0}]
+
+> MERGE INTO ~m8 USING (SELECT 3 AS id, 'c' AS v) s ON FALSE WHEN NOT MATCHED THEN INSERT (id, v) VALUES (s.id, s.v)
+[{"#rows inserted":1}]
+
+> MERGE INTO ~m8 USING (SELECT 9 AS id) s ON TRUE WHEN MATCHED THEN UPDATE SET v = 'all'
+[{"#rows updated":3}]
+
+> SELECT * FROM ~m8 ORDER BY id
+[{"ID":1,"V":"all"},{"ID":2,"V":"all"},{"ID":3,"V":"all"}]
+
+> MERGE INTO ~m8 USING (SELECT * FROM (VALUES (1, 'one'), (4, 'four')) AS x (id, v)) s ON m8.id = s.id WHEN MATCHED THEN UPDATE SET v = s.v WHEN NOT MATCHED THEN INSERT (id, v) VALUES (s.id, s.v)
+[{"#rows inserted":1,"#rows updated":1}]
+
+> MERGE INTO ~m8 USING (VALUES (1, 'uno')) AS s (id, v) ON m8.id = s.id WHEN MATCHED THEN UPDATE SET v = s.v
+[{"#rows updated":1}]
+
+> MERGE INTO ~m8 USING (SELECT 1 AS id, 'noalias' AS v) ON m8.id = 1 WHEN MATCHED THEN UPDATE SET v = 'na'
+[{"#rows updated":1}]
+
+> SELECT * FROM ~m8 ORDER BY id
+[{"ID":1,"V":"na"},{"ID":2,"V":"all"},{"ID":3,"V":"all"},{"ID":4,"V":"four"}]
+
+> MERGE INTO ~m8 USING ~m8 s ON m8.id = s.id + 1 WHEN MATCHED THEN UPDATE SET v = s.v || '+'
+[{"#rows updated":3}]
+
+> SELECT * FROM ~m8 ORDER BY id
+[{"ID":1,"V":"na"},{"ID":2,"V":"na+"},{"ID":3,"V":"all+"},{"ID":4,"V":"all+"}]
+
+> MERGE INTO ~m8 USING ~m8 s ON m8.id = s.id WHEN MATCHED AND s.id > 2 THEN DELETE
+[{"#rows deleted":2}]
+
+> SELECT * FROM ~m8 ORDER BY id
+[{"ID":1,"V":"na"},{"ID":2,"V":"na+"}]
+
+> CREATE OR REPLACE TABLE ~m9 (id INT NOT NULL, n NUMBER(4,1), s VARCHAR(3) NOT NULL)
+ok
+
+> CREATE OR REPLACE TABLE ~m9_src (id VARCHAR, n VARCHAR, s VARCHAR)
+ok
+
+> INSERT INTO ~m9 VALUES (1, 1.0, 'a')
+[{"#rows inserted":1}]
+
+> INSERT INTO ~m9_src VALUES ('1', '2.25', 'b'), ('2', '3.35', 'c')
+[{"#rows inserted":2}]
+
+> MERGE INTO ~m9 USING ~m9_src s ON m9.id = s.id WHEN MATCHED THEN UPDATE SET n = s.n, s = s.s WHEN NOT MATCHED THEN INSERT (id, n, s) VALUES (s.id, s.n, s.s)
+[{"#rows inserted":1,"#rows updated":1}]
+
+> SELECT * FROM ~m9 ORDER BY id
+[{"ID":1,"N":2.3,"S":"b"},{"ID":2,"N":3.4,"S":"c"}]
+
+> MERGE INTO ~m9 USING ~m9_src s ON m9.id = s.id WHEN MATCHED THEN UPDATE SET s = 'long!'
+ERR 100078 22000 DML operation to table ~M9 failed on column S with error: String 'long!' is too long and would be truncated
+
+> MERGE INTO ~m9 USING ~m9_src s ON m9.id = s.id WHEN MATCHED THEN UPDATE SET n = 12345
+ERR 100046 22003 DML operation to table ~M9 failed on column N with error: Number out of representable range: type FIXED[SB4](4,1){nullable}, value 12345
+
+> MERGE INTO ~m9 USING ~m9_src s ON m9.id = s.id WHEN MATCHED AND s.id = '2' THEN UPDATE SET s = NULL
+ERR 100072 22000 DML operation to table ~M9 failed on column S with error: NULL result in a non-nullable column
+
+> MERGE INTO ~m9 USING (SELECT 'x' AS id) s ON m9.id = s.id WHEN MATCHED THEN DELETE
+ERR 100038 22018 Numeric value 'x' is not recognized
+
+> MERGE INTO ~m9 USING (SELECT 5 AS id) s ON m9.id = s.id WHEN NOT MATCHED THEN INSERT (id, n) VALUES (s.id, 1)
+ERR 100072 22000 DML operation to table ~M9 failed on column S with error: NULL result in a non-nullable column
+
+> MERGE INTO ~m9 USING (SELECT 5 AS id, 'abc' AS n) s ON m9.id = s.id WHEN NOT MATCHED THEN INSERT (id, n, s) VALUES (s.id, s.n, 'a')
+ERR 100038 22018 DML operation to table ~M9 failed on column N with error: Numeric value 'abc' is not recognized
+
+> SELECT * FROM ~m9 ORDER BY id
+[{"ID":1,"N":2.3,"S":"b"},{"ID":2,"N":3.4,"S":"c"}]

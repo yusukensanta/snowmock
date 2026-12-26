@@ -38,10 +38,10 @@ snowmock follows Snowflake's three layers. Each crate has a rank in [`layers.tom
 | | `node` | Runs snowmock inside a Node.js process | Empty (M8) |
 | Cloud services | `service` | Sessions and the life of a query | In use |
 | | `sql` | Parses Snowflake SQL and prepares it for the engine | In use |
-| | `catalog` | Metadata of all objects, in memory or SQLite | In use |
+| | `catalog` | Metadata of all objects, in memory or SQLite, and the rows of `SHOW` and of `INFORMATION_SCHEMA` views | In use |
 | | `optimizer` | Answers from metadata alone, result cache | Empty (M2) |
 | | `txn` | Transactions over table versions | Empty (M4) |
-| | `governance` | Roles, privileges and policies | Empty (M5) |
+| | `governance` | Roles, privileges and policies | In use: the privileges of each object type; no checks yet |
 | | `telemetry` | Event log, `ACCOUNT_USAGE`, metrics | Empty (M7) |
 | Compute | `exec` | Runs queries with DataFusion, and holds the SQL functions | In use |
 | | `warehouse` | Warehouse state, queues and credits | Empty (M6) |
@@ -49,9 +49,10 @@ snowmock follows Snowflake's three layers. Each crate has a rank in [`layers.tom
 | Storage | `storage` | Immutable Parquet partitions with statistics | In use |
 | Foundation | `core` | Clock, errors, identifiers and types | In use |
 
-Two parts of the first plan have changed:
+Three parts of the first plan have changed:
 
 - **SQL functions stay in `exec`.** The plan had a `functions` crate for them ([ADR 0010](adr/0010-functions-in-exec.md)).
+- **`INFORMATION_SCHEMA` views of catalog objects are in `catalog`, not `telemetry`,** and reach the engine as rows held in memory ([ADR 0012](adr/0012-information-schema-as-held-rows.md)). `telemetry` keeps what needs a history.
 - **Pruning is in `exec`, not `optimizer`,** because it needs typed filters ([ADR 0008](adr/0008-pruning-in-the-engine.md)).
 
 ### How a query runs
@@ -119,9 +120,11 @@ Done when the Node.js suite passes and 50% of commands are at L1 or higher. Both
 
 - ✅ Parquet partitions, statistics, table versions and pruning
 - ✅ `INSERT` and `SELECT`
+- ✅ `INSERT OVERWRITE`
+- ✅ Sequences and `AUTOINCREMENT` / `IDENTITY` columns ([sequences](internals/sequences.md))
 - ✅ Views in queries, `CREATE TABLE … AS SELECT` and `LIKE` ([views and CTAS](internals/views-and-ctas.md))
-- 🟡 Materialized views, sequences, `AUTOINCREMENT`, `INSERT OVERWRITE`: at most their definition is stored
-- ⬜ `PUT`, `LIST` and `COPY INTO`
+- 🟡 Materialized views: only their definition is stored
+- 🟡 `PUT`, `GET`, `LIST`, `REMOVE`, `COPY INTO <table>` and `COPY INTO <location>` for CSV, JSON and Parquet files in internal stages, with `write_pandas`, and queries over staged files ([stages](internals/stages.md))
 - ⬜ Answers from metadata alone, `EXPLAIN`, `GET_QUERY_OPERATOR_STATS`
 
 Done when a query profile shows pruned partitions.
@@ -132,8 +135,8 @@ Done when a query profile shows pruned partitions.
 - 🟡 Functions: many string, numeric and window functions work, and some return wrong results (#384)
 - 🟡 Snowflake's error codes
 - ⬜ `DATEADD`, `DATEDIFF`, `TO_NUMBER`, `LISTAGG` and many other common functions
-- ⬜ Format strings in `TO_CHAR`, `TO_DATE` and `TO_TIMESTAMP` (#355)
-- ⬜ `VARIANT`, `OBJECT`, `ARRAY`, path access and `FLATTEN`
+- ✅ Format strings in `TO_CHAR`, `TO_DATE` and `TO_TIMESTAMP` (#355)
+- 🟡 `VARIANT`, `OBJECT` and `ARRAY` columns, `PARSE_JSON`, casts, path access, the constructors, `ARRAY_AGG` and `FLATTEN` ([semi-structured](internals/semi-structured.md), [ADR 0012](adr/0012-semi-structured-values-as-json-text.md)); compared, ordered and grouped as recorded on Snowflake (#425), with about 50 array and object functions; dates, times, timestamps and binary keep their type in a value (#426)
 - ⬜ `TABLE(…)` functions, `PIVOT`, `TOP`, `LIKE ANY`
 - 🟡 User-defined functions and procedures are stored, and can't be called
 - ⬜ `EXECUTE IMMEDIATE`
@@ -144,10 +147,12 @@ Done when 60% of the core conformance cases pass.
 ### M4 Versions and transactions (#23) 🟡
 
 - ✅ `UPDATE`, `DELETE` and `TRUNCATE TABLE` over one table: a statement writes the whole table as a new version
-- ⬜ `MERGE`, `UPDATE … FROM`, `DELETE … USING`; replacing only the partitions that hold changed rows
+- ✅ `MERGE` with `UPDATE`, `DELETE` and `INSERT` clauses and `ALL BY NAME` ([merge](internals/merge.md))
+- ✅ `UPDATE … FROM` and `DELETE … USING`, with several sources and joins
+- ⬜ Replacing only the partitions that hold changed rows
 - ⬜ Time Travel, retention, `UNDROP TABLE`, `CLONE`
 - ⬜ Reading streams
-- ⬜ Transactions with snapshot isolation
+- 🟡 Transactions: `BEGIN`, `COMMIT`, `ROLLBACK` and autocommit off undo a session's changes ([transactions](internals/transactions.md)); isolation between sessions is missing
 - 🟡 Client suites: Python is done, Go is missing
 - ⬜ Model tests for storage
 
@@ -156,8 +161,9 @@ Done when the storage model tests and the Python and Go suites pass.
 ### M5 Governance and Terraform (#24) 🟡
 
 - 🟡 Roles, policies and tags are stored, and have no effect
-- 🟡 Terraform works for warehouses, account roles and users
-- ⬜ Grants, ownership, privilege checks, masking, row access, tag-based policies, access history
+- 🟡 Terraform works for warehouses, account roles, users, and grants of roles, privileges and ownership
+- 🟡 Grants are stored and shown (`GRANT`, `REVOKE`, `GRANT OWNERSHIP`, `SHOW GRANTS`), and nothing is checked ([grants](internals/grants.md))
+- ⬜ Privilege checks, masking, row access, tag-based policies, access history
 
 Done when all Terraform samples apply and the next plan shows no changes.
 
@@ -171,7 +177,8 @@ Done when the scheduler tests pass on the virtual clock.
 
 ### M7 Monitoring (#26) 🟡
 
-- ⬜ Event log, `INFORMATION_SCHEMA`, `ACCOUNT_USAGE`
+- 🟡 `INFORMATION_SCHEMA`: `TABLES`, `COLUMNS`, `SCHEMATA`, `VIEWS`, `DATABASES`, `SEQUENCES`, `STAGES`, `FILE_FORMATS` and `FUNCTIONS` can be queried ([information-schema](internals/information-schema.md)); the other views and the table functions are missing
+- ⬜ Event log, `ACCOUNT_USAGE`
 - 🟡 Resource monitors, event tables and notification integrations are stored, and have no effect
 - ⬜ Traces, metrics and dashboards
 
@@ -187,8 +194,8 @@ Done when the criteria below are met.
 
 Milestones describe areas, not a strict order. Decided on 2026-12-24:
 
-1. **Wrong answers:** functions marked `differs` in the registry (#384), format strings (#355), and every other open issue about a silently wrong result (#287, #301, #317, #336, #345, #346, #351, #362).
-2. **Basic SQL:** `MERGE`; common functions, starting with `DATEADD` and `DATEDIFF`. `UPDATE`, `DELETE`, `TRUNCATE`, views and `CREATE TABLE … AS` are done.
+1. **Wrong answers:** functions marked `differs` in the registry (#384), and every other open issue about a silently wrong result (#317, #351, #362, #475).
+2. **Basic SQL:** common functions, starting with `DATEADD` and `DATEDIFF`. Views and `CREATE TABLE … AS` are done.
 3. **The rest of M2,** then `VARIANT` and `FLATTEN`, then transactions and Time Travel.
 4. **M5 to M8.**
 

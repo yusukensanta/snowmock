@@ -7,13 +7,29 @@
 //! Like Snowflake's cloud services layer, the service runs metadata-only work
 //! itself; queries that need data will be handed to a warehouse from M2 on.
 
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod as_text_tests;
 mod catalog_exec;
+mod constraints;
 mod data_exec;
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod detect_tests;
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod format_tests;
 mod gate;
+mod grant_exec;
+mod info_schema;
+mod sequences;
+mod show_exec;
+mod stage_exec;
+mod txn;
 mod variables;
 mod views;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -23,13 +39,16 @@ use snowmock_catalog::{MemoryStore, MetadataStore};
 use snowmock_core::stack::{on_own_stack, on_stack};
 use snowmock_core::{Clock, Ident, SfError, SfResult, SfType, Timestamp, Value};
 use snowmock_sql::{
-    Compiled, ConstExpr, ConstItem, ContextFunction, SessionChange, SessionValue, TableChange,
-    is_large, stack_size,
+    Compiled, ConstExpr, ConstItem, ContextFunction, MergeStatement, SessionChange, SessionValue,
+    TableChange, is_large, stack_size,
 };
 
 use gate::{Lane, Turn};
 
 pub use snowmock_exec::ScanStats;
+pub use snowmock_storage::stage::StagedFile;
+pub use stage_exec::{Download, Stored, Transfer, Upload};
+use stage_exec::{Staging, unload};
 
 /// The most values that a short statement binds as arrays.
 const SHORT_BINDS: usize = 500;
@@ -64,8 +83,13 @@ pub struct RequestedContext {
 /// The current role, warehouse, database and schema of a session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionContext {
+    /// The user who logged in.
+    pub user: String,
     /// Current role; never empty (defaults to PUBLIC).
     pub role: String,
+    /// Whether every role of the user is in use beside it (`USE SECONDARY ROLES
+    /// ALL`), or none.
+    pub secondary_roles: bool,
     /// Current warehouse, if any.
     pub warehouse: Option<String>,
     /// Current database, if any.
@@ -85,6 +109,8 @@ struct Session {
     parameters: BTreeMap<String, String>,
     /// Variables made with `SET`, by canonical name.
     variables: variables::Variables,
+    /// The session's transaction, open or not.
+    txn: txn::Transaction,
 }
 
 /// A session and what is known of it without waiting for its statement.
@@ -167,6 +193,8 @@ pub enum StatementKind {
     Update,
     /// `DELETE`.
     Delete,
+    /// `MERGE`.
+    Merge,
     /// `TRUNCATE TABLE`.
     Truncate,
     /// `CREATE DATABASE`.
@@ -195,6 +223,8 @@ pub enum StatementKind {
     Show,
     /// `DESCRIBE`.
     Describe,
+    /// `BEGIN`.
+    Begin,
     /// `COMMIT`.
     Commit,
     /// `ROLLBACK`.
@@ -205,16 +235,37 @@ pub enum StatementKind {
     UnsetVariable,
     /// `ALTER SESSION`.
     AlterSession,
+    /// `PUT`.
+    Put,
+    /// `GET`.
+    Get,
+    /// `LIST`.
+    List,
+    /// `REMOVE`.
+    Remove,
+    /// `COPY INTO <table>`.
+    CopyInto,
+    /// `COPY INTO <location>`.
+    Unload,
+    /// `GRANT`.
+    Grant,
+    /// `REVOKE`.
+    Revoke,
 }
 
 impl StatementKind {
     /// The kind of a compiled statement.
     pub(crate) fn of(compiled: &Compiled) -> Self {
         match compiled {
-            Compiled::ConstSelect(_) | Compiled::Query(_) => Self::Select,
-            Compiled::Insert { .. } => Self::Insert,
-            Compiled::Update { .. } => Self::Update,
-            Compiled::Delete { .. } => Self::Delete,
+            Compiled::ConstSelect(_) | Compiled::Query(_) | Compiled::InferSchema(_) => {
+                Self::Select
+            }
+            Compiled::Insert { .. } | Compiled::InsertOverwrite { .. } => Self::Insert,
+            Compiled::Merge(merge) => match merge.statement {
+                MergeStatement::Merge => Self::Merge,
+                MergeStatement::Update => Self::Update,
+                MergeStatement::Delete => Self::Delete,
+            },
             Compiled::Truncate { .. } => Self::Truncate,
             Compiled::CreateDatabase { .. } => Self::CreateDatabase,
             Compiled::CreateTable { .. }
@@ -246,15 +297,29 @@ impl StatementKind {
             Compiled::ShowDatabases(_)
             | Compiled::ShowSchemas { .. }
             | Compiled::ShowTables { .. }
+            | Compiled::ShowRelations { .. }
+            | Compiled::ShowColumns { .. }
+            | Compiled::ShowKeys { .. }
+            | Compiled::ShowTerse(_)
             | Compiled::ShowParameters { .. }
             | Compiled::ShowVariables(_)
+            | Compiled::ShowGrants(_)
             | Compiled::ShowObjects { .. } => Self::Show,
+            Compiled::Grant(grant) if grant.revoke => Self::Revoke,
+            Compiled::Grant(_) => Self::Grant,
             Compiled::SetVariables(_) | Compiled::SetVariablesFromQuery { .. } => Self::SetVariable,
             Compiled::UnsetVariables(_) => Self::UnsetVariable,
             Compiled::AlterSession(_) => Self::AlterSession,
             Compiled::DescribeTable(_) | Compiled::DescribeObject { .. } => Self::Describe,
+            Compiled::Begin => Self::Begin,
             Compiled::EndTransaction { commit: true } => Self::Commit,
             Compiled::EndTransaction { commit: false } => Self::Rollback,
+            Compiled::Put(_) => Self::Put,
+            Compiled::Get(_) => Self::Get,
+            Compiled::List(_) => Self::List,
+            Compiled::Remove(_) => Self::Remove,
+            Compiled::CopyInto(_) => Self::CopyInto,
+            Compiled::Unload(_) => Self::Unload,
         }
     }
 }
@@ -283,6 +348,10 @@ pub struct QueryOutcome {
     /// The session's effective `TIMEZONE`, which drivers use to render
     /// `TIMESTAMP_LTZ` values.
     pub time_zone: String,
+    /// For a `PUT` or a `GET` that found files: the transfer the driver is to
+    /// make. The statement has no rows of its own then; the driver reports
+    /// what it transferred.
+    pub transfer: Option<Transfer>,
 }
 
 /// Whether a statement runs or is only described (see [`Service::describe`]).
@@ -421,6 +490,8 @@ pub struct Service {
     clock: Arc<dyn Clock>,
     catalog: Arc<dyn MetadataStore>,
     engine: snowmock_exec::Engine,
+    /// The files of internal stages, in the same storage as the partitions.
+    stages: snowmock_storage::stage::StageStore,
     sessions: RwLock<HashMap<String, Arc<OpenSession>>>,
     next_session_id: AtomicU64,
     large: Lane,
@@ -453,8 +524,10 @@ impl Service {
     ) -> Self {
         Self {
             clock,
+            stages: storage.stages(),
+            engine: snowmock_exec::Engine::new(storage)
+                .with_sequences(Arc::new(sequences::CatalogSequences(Arc::clone(&catalog)))),
             catalog,
-            engine: snowmock_exec::Engine::new(storage),
             sessions: RwLock::new(HashMap::new()),
             next_session_id: AtomicU64::new(1),
             large: Lane::default(),
@@ -497,8 +570,16 @@ impl Service {
             (Some(db), None) => self.catalog.schema(db, "PUBLIC")?.map(|s| s.name),
             (None, _) => None,
         };
+        let user = Ident::normalize(user).as_str().to_string();
+        let stored = self
+            .catalog
+            .object(&snowmock_catalog::grant::account_key("USER", &user))?;
+        let secondary_roles =
+            stored.is_none_or(|user| snowmock_catalog::typed::starts_with_secondary_roles(&user));
         let context = SessionContext {
+            user,
             role: canonical(&requested.role).unwrap_or_else(|| "PUBLIC".to_string()),
+            secondary_roles,
             warehouse: canonical(&requested.warehouse),
             database,
             schema,
@@ -508,7 +589,7 @@ impl Service {
             account: Ident::normalize(creds.account.as_deref().unwrap_or("SNOWMOCK"))
                 .as_str()
                 .to_string(),
-            user: Ident::normalize(user).as_str().to_string(),
+            user: context.user.clone(),
             master_token: new_token(),
             context: context.clone(),
             parameters: snowmock_catalog::parameters::session_values(
@@ -518,6 +599,7 @@ impl Service {
                     .map(|(name, value)| (name, value)),
             )?,
             variables: variables::Variables::new(),
+            txn: txn::Transaction::default(),
         };
         let outcome = LoginOutcome {
             session_token: new_token(),
@@ -569,10 +651,21 @@ impl Service {
     /// # Errors
     /// Only on internal failures.
     pub fn close(&self, token: &str) -> SfResult<()> {
-        self.sessions
+        let closed = self
+            .sessions
             .write()
             .map_err(|_| SfError::internal("session store poisoned"))?
             .remove(token);
+        // A transaction that is still open ends without its changes.
+        if let Some(closed) = closed {
+            let session = closed
+                .session
+                .lock()
+                .map_err(|_| SfError::internal("session poisoned"))?;
+            // The session is gone either way. Changes that can't be undone
+            // exactly stay, and there is nobody left to tell.
+            let _ = session.txn.rollback(self.catalog.as_ref());
+        }
         Ok(())
     }
 
@@ -633,6 +726,12 @@ impl Service {
             .lock()
             .map_err(|_| SfError::internal("session poisoned"))?;
         let session = &mut *session;
+        // `IDENTIFIER(?)` is a name before the statement is anything else.
+        let named = stage_exec::named(sql, binds, &session.variables)?;
+        let (sql, binds) = match &named {
+            Some((sql, binds)) => (sql.as_str(), binds),
+            None => (sql, binds),
+        };
         // The session first: a statement that waits for the one before it in its session
         // must not take a turn that others could use.
         let bound = binds.values().filter_map(|b| b.array.as_ref());
@@ -668,22 +767,24 @@ impl Service {
         // From the statement, not its output: a describe-only request reports
         // the same kind as running the statement would.
         let kind = StatementKind::of(&compiled);
+        let mut transfer = None;
         let (columns, rows, scan) = match compiled {
             Compiled::ConstSelect(items) => {
-                let (columns, row) = const_select(s, items, binds, mode).map_err(with_id)?;
-                let rows = match mode {
-                    Mode::Execute => vec![row],
-                    Mode::Describe => Vec::new(),
-                };
-                (columns, rows, None)
+                const_select((s, self.catalog.as_ref()), items, binds, mode).map_err(with_id)?
             }
             Compiled::SetVariables(assignments) => {
-                let out = set_variables(s, assignments, binds, mode, self.clock.now())
-                    .map_err(with_id)?;
+                let out = set_variables(
+                    (s, self.catalog.as_ref()),
+                    assignments,
+                    binds,
+                    mode,
+                    self.clock.now(),
+                )
+                .map_err(with_id)?;
                 (out.0, out.1, None)
             }
             Compiled::SetVariablesFromQuery { names, query } => {
-                let session = &mut *s;
+                let (session, now) = (&mut *s, self.clock.now());
                 let exec = catalog_exec::CatalogExec {
                     store: self.catalog.as_ref(),
                     engine: &self.engine,
@@ -691,14 +792,15 @@ impl Service {
                     context: &mut session.context,
                     session_parameters: &session.parameters,
                     variables: &session.variables,
-                    now: self.clock.now(),
+                    now,
                     large: &self.large,
                     turn: Cell::new(turn),
+                    held: RefCell::default(),
+                    staging: Some(Staging::new(&session.user, &self.stages, mode)),
                 };
                 let evaluated = exec.set_values(query, names.len(), mode).map_err(with_id)?;
                 drop(exec);
                 if let Some(values) = evaluated {
-                    let now = self.clock.now();
                     for (name, (value, ty)) in names.into_iter().zip(values) {
                         variables::set(&mut session.variables, name, value, ty, now);
                     }
@@ -706,15 +808,7 @@ impl Service {
                 let out = catalog_exec::Output::status("Statement executed successfully.");
                 (out.columns, out.rows, None)
             }
-            Compiled::UnsetVariables(names) => {
-                if mode == Mode::Execute {
-                    for name in &names {
-                        s.variables.remove(name);
-                    }
-                }
-                let out = catalog_exec::Output::status("Statement executed successfully.");
-                (out.columns, out.rows, None)
-            }
+            Compiled::UnsetVariables(names) => unset_variables(s, &names, mode),
             Compiled::AlterSession(c) => alter_session(s, c, mode).map_err(with_id)?,
             Compiled::ShowVariables(filter) => {
                 let rows = match mode {
@@ -725,8 +819,9 @@ impl Service {
             }
             other => {
                 let session = &mut *s;
+                let store = txn::Recording::new(self.catalog.as_ref(), &session.txn);
                 let mut exec = catalog_exec::CatalogExec {
-                    store: self.catalog.as_ref(),
+                    store: &store,
                     engine: &self.engine,
                     binds,
                     context: &mut session.context,
@@ -735,12 +830,17 @@ impl Service {
                     now: self.clock.now(),
                     large: &self.large,
                     turn: Cell::new(turn),
+                    held: RefCell::default(),
+                    staging: Some(Staging::new(&session.user, &self.stages, mode)),
                 };
-                let out = match mode {
-                    Mode::Execute => exec.run(other),
-                    Mode::Describe => exec.describe(other),
+                let around = (session.user.as_str(), &self.stages, &session.txn);
+                let (out, asked) = if matches!(other, Compiled::Unload(_)) {
+                    unload::run(&mut exec, other, around, mode, &query_id)
+                } else {
+                    grant_exec::run(&mut exec, other, around, mode, &session.account)
                 }
                 .map_err(with_id)?;
+                transfer = asked;
                 (out.columns, out.rows, out.scan)
             }
         };
@@ -755,23 +855,24 @@ impl Service {
             bind_count,
             array_bind_supported,
             time_zone: s.time_zone(),
+            transfer,
         })
     }
 }
 
 /// Evaluates a constant SELECT (literals, context functions, binds) to its
-/// columns and its one row. A missing bind is `002049` when executing; when
-/// describing it is a NULL of type TEXT.
+/// columns and its one row, or no row when describing. A missing bind is
+/// `002049` when executing; when describing it is a NULL of type TEXT.
 fn const_select(
-    s: &Session,
+    from: (&Session, &dyn MetadataStore),
     items: Vec<ConstItem>,
     binds: &BTreeMap<usize, Bind>,
     mode: Mode,
-) -> SfResult<(Vec<Column>, Vec<Value>)> {
+) -> SfResult<StatementOutput> {
     let mut columns = Vec::with_capacity(items.len());
     let mut row = Vec::with_capacity(items.len());
     for item in items {
-        let (value, ty, nullable) = const_item(s, item.expr, binds, mode)?;
+        let (value, ty, nullable) = const_item(from, item.expr, binds, mode)?;
         columns.push(Column {
             name: item.name,
             ty,
@@ -779,12 +880,16 @@ fn const_select(
         });
         row.push(value);
     }
-    Ok((columns, row))
+    let rows = match mode {
+        Mode::Execute => vec![row],
+        Mode::Describe => Vec::new(),
+    };
+    Ok((columns, rows, None))
 }
 
 /// One constant expression's value, type and wire nullability.
 fn const_item(
-    s: &Session,
+    (s, catalog): (&Session, &dyn MetadataStore),
     expr: ConstExpr,
     binds: &BTreeMap<usize, Bind>,
     mode: Mode,
@@ -799,7 +904,7 @@ fn const_item(
         ConstExpr::Literal(Value::Null) => (Value::Null, Some(SfType::Varchar { length: 0 })),
         ConstExpr::Literal(v) => (v, None),
         ConstExpr::Typed { value, ty } => (value, Some(ty)),
-        ConstExpr::Context(f) => (context_value(s, f), None),
+        ConstExpr::Context(f) => (context_value(s, catalog, f)?, None),
         ConstExpr::Bind {
             position,
             placeholder,
@@ -840,7 +945,7 @@ fn const_item(
 /// `SET`: evaluates every value first, so a failure sets nothing. Describing
 /// only checks the values.
 fn set_variables(
-    s: &mut Session,
+    (s, catalog): (&mut Session, &dyn MetadataStore),
     assignments: Vec<(String, ConstExpr)>,
     binds: &BTreeMap<usize, Bind>,
     mode: Mode,
@@ -848,7 +953,7 @@ fn set_variables(
 ) -> SfResult<(Vec<Column>, Vec<Vec<Value>>)> {
     let mut evaluated = Vec::with_capacity(assignments.len());
     for (name, expr) in assignments {
-        let (value, ty, _) = const_item(s, expr, binds, mode)?;
+        let (value, ty, _) = const_item((s, catalog), expr, binds, mode)?;
         evaluated.push((name, value, ty));
     }
     if mode == Mode::Execute {
@@ -862,6 +967,17 @@ fn set_variables(
 
 /// A statement's columns and rows, and what it scanned.
 type StatementOutput = (Vec<Column>, Vec<Vec<Value>>, Option<ScanStats>);
+
+/// `UNSET`: a variable that is not set is no error. Describing removes nothing.
+fn unset_variables(s: &mut Session, names: &[String], mode: Mode) -> StatementOutput {
+    if mode == Mode::Execute {
+        for name in names {
+            s.variables.remove(name);
+        }
+    }
+    let out = catalog_exec::Output::status("Statement executed successfully.");
+    (out.columns, out.rows, None)
+}
 
 /// `ALTER SESSION SET` and `UNSET`: every change is checked before any is
 /// made. Describing checks the names and is then refused, as on Snowflake
@@ -894,6 +1010,11 @@ fn alter_session(s: &mut Session, change: SessionChange, mode: Mode) -> SfResult
         ));
     }
     for (name, value) in parameters::session_changes(read)? {
+        // Turning AUTOCOMMIT on commits the transaction that was opened
+        // without it (ADR 0013).
+        if name == "AUTOCOMMIT" && value.as_deref() != Some("false") {
+            s.txn.commit()?;
+        }
         match value {
             Some(value) => s.parameters.insert(name.to_string(), value),
             None => s.parameters.remove(name),
@@ -946,10 +1067,23 @@ fn variable_literal(
     })
 }
 
-fn context_value(s: &Session, f: ContextFunction) -> Value {
+fn context_value(s: &Session, catalog: &dyn MetadataStore, f: ContextFunction) -> SfResult<Value> {
     let text = |v: &str| Value::Text(v.to_string());
     let opt = |v: &Option<String>| v.as_deref().map_or(Value::Null, text);
-    match f {
+    Ok(match f {
+        ContextFunction::SecondaryRoles => {
+            let (active, requested) = if s.context.secondary_roles {
+                (grant_exec::roles_of(catalog, &s.user)?, "ALL")
+            } else {
+                (Vec::new(), "")
+            };
+            let json = |v: &str| serde_json::Value::from(v).to_string();
+            text(&format!(
+                r#"{{"roles":{},"value":{}}}"#,
+                json(&active.join(",")),
+                json(requested)
+            ))
+        }
         ContextFunction::Version => text(env!("CARGO_PKG_VERSION")),
         ContextFunction::Account => text(&s.account),
         ContextFunction::User => text(&s.user),
@@ -958,7 +1092,7 @@ fn context_value(s: &Session, f: ContextFunction) -> Value {
         ContextFunction::Database => opt(&s.context.database),
         ContextFunction::Schema => opt(&s.context.schema),
         ContextFunction::Session => text(&s.id.to_string()),
-    }
+    })
 }
 
 fn new_token() -> String {
@@ -1007,6 +1141,10 @@ mod tests {
         assert_eq!(kind("select 1"), StatementKind::Select);
         assert_eq!(
             kind("alter table t add column a int"),
+            StatementKind::AlterTableAddColumn
+        );
+        assert_eq!(
+            kind("alter table t add column a int unique"),
             StatementKind::AlterTableAddColumn
         );
         assert_eq!(
@@ -1170,7 +1308,7 @@ mod tests {
         );
 
         // The columns of these sources aren't known, so a wildcard lists the keys to leave out.
-        let f = "table(flatten(input => parse_json('[1]')))";
+        let f = "table(generator(rowcount => 1))";
         let list = (0..79)
             .map(|i| format!("k{i}"))
             .collect::<Vec<_>>()
@@ -1259,6 +1397,14 @@ mod tests {
         run(&svc, &token, "insert into deep (a) values (1)");
         let out = run(&svc, &token, "select b from deep where b = 7");
         assert_eq!(out.rows.len(), 1);
+        run(&svc, &token, "update deep set b = 8");
+        run(&svc, &token, "update deep set b = default");
+        let out = run(&svc, &token, "select b from deep where b = 7");
+        assert_eq!(out.rows.len(), 1);
+        // Here the keyword would put the deep tree into the query.
+        let sql = "insert into deep values (2, default)";
+        let refused = svc.execute(&token, sql).map(|_| ()).unwrap_err();
+        assert_eq!(refused.error.code, "SNOWMOCK-0001");
     }
 
     /// Chains that are each too short to be balanced. 16 of them ended a debug build.
@@ -2589,7 +2735,7 @@ mod tests {
             code("select n::number(2,2) from t").2,
             "Number out of representable range: type FIXED[SB1](2,2){nullable}, value 1.25"
         );
-        assert_eq!(code("select s::date from t").0, "100040");
+        assert_eq!(code("select (s || 'x')::date from t").0, "100040");
     }
 
     #[test]
@@ -6481,7 +6627,7 @@ mod tests {
             let sql = format!(
                 "select x.id::varchar, (select count(*) from y where {eq})::varchar, \
                  (select max(y.id) from y where {eq})::varchar, \
-                 (select sum(y.id) from y where {eq} having count(*) > 1)::varchar, \
+                 (select iff(count(*) > 1, sum(y.id), null) from y where {eq})::varchar, \
                  (select count(*) from (select distinct y.k from y where {eq}))::varchar \
                  from x order by x.id"
             );
@@ -6495,6 +6641,29 @@ mod tests {
             .map(|row| row.iter().map(|v| v.map(str::to_string)).collect())
             .collect();
             assert_eq!(strings(&svc, &token, &sql), want, "{sql}");
+
+            // With a HAVING Snowflake refuses other ways to write an `=` (recorded 2026-12-25).
+            let sql = format!(
+                "select (select sum(y.id) from y where {eq} having count(*) > 1)::varchar \
+                 from x order by x.id"
+            );
+            if ["between", "<= x.d", "not (", "= true"]
+                .iter()
+                .any(|w| eq.contains(w))
+            {
+                assert_eq!(
+                    svc.execute(&token, &sql).unwrap_err().error.code,
+                    "002031",
+                    "{sql}"
+                );
+            } else {
+                let sums = strings(&svc, &token, &sql);
+                assert_eq!(
+                    sums,
+                    [[Some("3".to_string())], [None], [None], [None]],
+                    "{sql}"
+                );
+            }
 
             for (predicate, want) in [
                 (
@@ -6705,13 +6874,6 @@ mod tests {
                  qualify row_number() over (order by y.id) = 2)"
                     .to_string(),
                 &["1"],
-            ),
-            // A scalar subquery that groups by the column converted.
-            (
-                "x where x.id + 1 = (select max(y.id) from y \
-                 where y.n::date = x.d and y.id > 1 group by y.n)"
-                    .to_string(),
-                &["1", "2"],
             ),
             (
                 format!(
@@ -7012,13 +7174,11 @@ mod tests {
             &token,
             "create table w (a varchar, l timestamp_ltz, b binary)",
         );
-        for sql in [
-            "insert into w (b) values (x'ff'), (null)",
-            "insert into w (a) values (x'ff'), (null)",
-        ] {
-            let err = svc.execute(&token, sql).unwrap_err().error;
-            assert!(!err.code.is_empty(), "{sql}");
-        }
+        let err = svc
+            .execute(&token, "insert into w (a) values (x'ff'), (null)")
+            .unwrap_err()
+            .error;
+        assert_eq!(err.code, "002023");
         // Text cannot pass for an instant.
         let err = svc
             .execute(&token, "insert into w (l) values (chr(1) || 'ltz:123')")
@@ -7237,7 +7397,9 @@ mod tests {
             let text = format!("{date} {} {offset}", &time[..12]);
             let got = strings(&svc, &token, &sql);
             assert_eq!(got[0][0].as_deref(), Some(date), "{zone}");
-            assert_eq!(got[0][1].as_deref(), Some(time), "{zone}");
+            assert_eq!(got[0][1].as_deref(), Some(&time[..8]), "{zone}");
+            let kept = format!("select 'all' where {ltz}::time = '{time}'::time");
+            assert_eq!(strings(&svc, &token, &kept), text_row(&["all"]), "{zone}");
             assert_eq!(got[0][3].as_deref(), Some(text.as_str()), "{zone}");
             assert_eq!(got[0][4].as_deref(), Some(text.as_str()), "{zone}");
             assert_eq!(got[0][5].as_deref(), Some(date), "{zone}");
@@ -7502,14 +7664,14 @@ mod tests {
                 .map(|s| (!s.is_empty()).then(|| (*s).to_string()))
                 .collect::<Vec<_>>()
         };
-        let ntz = "2024-05-18T08:30:00.123456";
+        let ntz = "2024-05-18 08:30:00.123";
         let cast = |k| {
             row([
                 k,
                 "2024-05-17 16:30:00.123 -0700",
                 ntz,
                 "2024-05-18",
-                "08:30:00.123456",
+                "08:30:00",
                 "2024-05-18 08:30:00.123 +0900",
                 "2024-05-17",
             ])
@@ -7667,7 +7829,14 @@ mod tests {
                 .iter()
                 .map(|c| (c.name.as_str(), c.ty, c.nullable))
                 .collect::<Vec<_>>(),
-            [("number of rows deleted", SfType::INTEGER, false)]
+            [(
+                "number of rows deleted",
+                SfType::Number {
+                    precision: 19,
+                    scale: 0
+                },
+                false
+            )]
         );
         assert_eq!(cells(&out), ["2"]);
         assert_eq!(dml_rows(&svc, &token), ["2|NULL|b|yes", "4|0|d|yes"]);
@@ -7711,10 +7880,20 @@ mod tests {
                 .map(|c| (c.name.as_str(), c.ty, c.nullable))
                 .collect::<Vec<_>>(),
             [
-                ("number of rows updated", SfType::INTEGER, false),
+                (
+                    "number of rows updated",
+                    SfType::Number {
+                        precision: 19,
+                        scale: 0
+                    },
+                    false
+                ),
                 (
                     "number of multi-joined rows updated",
-                    SfType::INTEGER,
+                    SfType::Number {
+                        precision: 19,
+                        scale: 0
+                    },
                     false
                 )
             ]
@@ -7782,15 +7961,9 @@ mod tests {
             ("update t set n = 1 where nope = 1", "000904"),
             // New values are checked like inserted ones.
             ("update t set id = null where id = 1", "100072"),
-            ("update t set note = 'toolong'", "100074"),
+            ("update t set note = 'toolong'", "100078"),
             ("update t set n = 'abc'", "100038"),
-            // Out of scope, by name.
-            ("update t set n = 1, n = 2", "SNOWMOCK-0001"),
-            ("delete from t using t u where t.id = u.id", "SNOWMOCK-0001"),
-            (
-                "update t set n = u.n from t u where t.id = u.id",
-                "SNOWMOCK-0001",
-            ),
+            ("update t set n = 1, n = 2", "002025"),
         ] {
             assert_eq!(failure(&svc, &token, sql).0, code, "{sql}");
         }
@@ -8136,6 +8309,240 @@ mod tests {
             .describe(&token, "insert into t (nope) values (?)", &none)
             .unwrap_err();
         assert_eq!(column.error.code, "000904");
+    }
+
+    #[test]
+    fn a_number_bound_to_a_binary_column_is_no_text() {
+        let svc = service();
+        let token = login(&svc).session_token;
+        for sql in ["create database d", "create table b (x binary)"] {
+            run(&svc, &token, sql);
+        }
+        let insert = |bind: Bind| {
+            let binds = BTreeMap::from([(1, bind)]);
+            svc.execute_with_binds(&token, "insert into b values (?)", &binds)
+        };
+        let numbers = vec![Some("12".to_string()), None];
+        for bind in [
+            Bind::new("FIXED", Some("12")),
+            Bind::new("REAL", Some("12")),
+            Bind::array("FIXED", numbers),
+        ] {
+            assert_eq!(insert(bind).unwrap_err().error.code, "002023");
+        }
+        insert(Bind::new("TEXT", Some("12"))).unwrap();
+        run(&svc, &token, "set n = 1234");
+        let e = svc.execute(&token, "insert into b values ($n)");
+        assert_eq!(e.unwrap_err().error.code, "002023");
+        let rows = run(&svc, &token, "select x from b").rows;
+        assert_eq!(rows, [[Value::Binary(vec![0x12])]]);
+    }
+
+    #[test]
+    fn characters_are_not_written_as_bytes() {
+        let svc = service();
+        let token = login(&svc).session_token;
+        for sql in [
+            "create database d",
+            "create table b (id int, x binary, v varchar, l timestamp_ltz)",
+            "insert into b values (1, x'3431', 'a', '2026-01-01 00:00:00')",
+        ] {
+            run(&svc, &token, sql);
+        }
+        for sql in [
+            "update b set x = iff(id = 1, '41', x)",
+            "update b set v = 'b' where x = '3431'",
+            // A TIMESTAMP_LTZ has the engine add its casts early.
+            "update b set x = coalesce('41', x) where l > '2020-01-01'",
+            "insert into b (x) values (parse_json('\"41\"'))",
+            "insert into b (x) values (parse_json('12'))",
+        ] {
+            let error = match svc.execute(&token, sql) {
+                Err(e) => e.error,
+                Ok(_) => panic!("{sql} ran"),
+            };
+            // A list can't have a value that is built.
+            let expected = if sql.contains("parse_json") {
+                "002014"
+            } else if sql.contains("iff(") || sql.contains("= '3431'") {
+                "001038"
+            } else {
+                "SNOWMOCK-0001"
+            };
+            assert_eq!(error.code, expected, "{sql}: {}", error.message);
+        }
+        let rows = |sql: &str| run(&svc, &token, sql).rows;
+        assert_eq!(rows("select x from b"), [[Value::Binary(vec![0x34, 0x31])]]);
+        // A cast that is written says what is meant.
+        for (sql, bytes) in [
+            ("update b set x = left(x::varchar, 2)", vec![0x34]),
+            ("update b set x = iff(id = 1, '41'::binary, x)", vec![0x41]),
+            ("update b set x = 'ab' where x = '41'::binary", vec![0xab]),
+            // Bytes among bytes are right as they are.
+            (
+                "update b set x = lpad(reverse(x), 2, x'0a')",
+                vec![0x0a, 0xab],
+            ),
+            (
+                "update b set x = right(x, 1) where l > '2020-01-01'",
+                vec![0xab],
+            ),
+            (
+                "merge into b using (select 1 i) s on id = i \
+                 when matched then update set x = left(x || x'00', 1)",
+                vec![0xab],
+            ),
+            (
+                "update b set x = coalesce(x, x'00') || x'ff'",
+                vec![0xab, 0xff],
+            ),
+            (
+                "update b set x = iff(length(x) = 2, x'0102', x) where l > '2020-01-01'",
+                vec![1, 2],
+            ),
+            (
+                "merge into b using (select x'0102' y union all select x'ff') s on x = y \
+                 when matched then update set x = s.y || s.y",
+                vec![1, 2, 1, 2],
+            ),
+            ("delete from b where x in (x'00', x'01')", vec![1, 2, 1, 2]),
+        ] {
+            run(&svc, &token, sql);
+            assert_eq!(rows("select x from b"), [[Value::Binary(bytes)]], "{sql}");
+        }
+        // The number of bytes, also of those that are no text.
+        run(
+            &svc,
+            &token,
+            "insert into b (x) values (x'ff'), (x''), (null)",
+        );
+        let lengths = run(&svc, &token, "select length(x) n from b order by n").rows;
+        let count = |n: i128| Value::Number {
+            unscaled: n,
+            scale: 0,
+        };
+        assert_eq!(lengths, [[count(0)], [count(1)], [count(4)], [Value::Null]]);
+    }
+
+    #[test]
+    fn bytes_among_bytes_are_no_mix() {
+        let svc = service();
+        let token = login(&svc).session_token;
+        for sql in [
+            "create database d",
+            "create table m (x binary, v varchar, l timestamp_ltz)",
+            "insert into m select x'50', 'P', '2026-01-01 00:00:00'",
+        ] {
+            run(&svc, &token, sql);
+        }
+        let one = Value::Number {
+            unscaled: 1,
+            scale: 0,
+        };
+        for condition in [
+            "x = x'50'",
+            "x = '50'::binary",
+            "x::varchar = '50'",
+            "x in (x'50', x'51')",
+            "x between x'40' and '60'::binary",
+            "x in (select x from m)",
+            "exists (select 1 from m b where b.x = m.x and b.v = m.v)",
+            "coalesce(x, x'41') = iff(v = 'P', x, x'00')",
+            "case x when x'50' then 'a' else 'b' end = 'a'",
+            "case when x is null then 'none' else v end = 'P'",
+            "nvl2(x, 'some', 'none') = 'some'",
+            "x || x = x'5050'",
+            "nvl(x, null) = x'50'",
+            "nvl(null, x) = x'50'",
+            "coalesce(null, x, null) = x'50'",
+            "ifnull(x, null) is not null",
+            "left(x, 1) = x'50'",
+            "x in (reverse(x), x'51')",
+            "(select max(left(x, 1)) from m) = x'50'",
+            "iff(v = 'P', left(x, 1), right(x, 1)) || x'41' = x'5041'",
+            "(select count(*) from (select left(x, 1) from m intersect select x from m)) = 1",
+            "lpad(x, length(v) + 1, x'41') between x'4150' and x'4151'",
+            "(x, v) = (x'50', 'P')",
+            "concat(x, x'51') = x'5051'",
+            "greatest(x, x'41') = x and v || 'x' = 'Px'",
+            "x is not null and v like 'P%'",
+            "x = x'50' and l > '2020-01-01'",
+        ] {
+            let out = run(
+                &svc,
+                &token,
+                &format!("select count(*) from m where {condition}"),
+            );
+            assert_eq!(out.rows, [[one.clone()]], "{condition}");
+        }
+        let union = "select x, v from m union all select x'51', 'Q' union all select null, null";
+        assert_eq!(run(&svc, &token, union).rows.len(), 3);
+        let nested = format!("with u as ({union}) select count(*) from u join m on u.x = m.x");
+        assert_eq!(run(&svc, &token, &nested).rows, [[one]]);
+        // A mix is found wherever it is, also beside a TIMESTAMP_LTZ.
+        for (sql, code) in [
+            (
+                "with u as (select x || v y from m) select count(*) from u",
+                "001044",
+            ),
+            (
+                "select (select count(*) from m b where b.x = m.v) from m",
+                "001038",
+            ),
+            (
+                "select count(*) from m where x = 'P' and l > '2020-01-01'",
+                "001038",
+            ),
+            ("select 1 from m group by iff(v = 'P', x, 'P')", "001038"),
+            ("select x from m order by nvl(v, x)", "001038"),
+            ("select x'50' = '50'", "001038"),
+            ("select x = ('5' || '0') from m", "001038"),
+            ("select max(left(x, 1)) = 'P' from m", "001038"),
+            ("select iff(v = 'P', left(x, 1), x) || 'a' from m", "001044"),
+            ("select x from m except select v from m", "001790"),
+            ("select lpad(v, length(v), x) from m", "001044"),
+        ] {
+            let error = svc.execute(&token, sql).map(|out| out.rows).unwrap_err();
+            assert_eq!(error.error.code, code, "{sql}: {}", error.error.message);
+            assert!(!error.error.message.contains("snowmock_width"), "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_filter_on_a_binary_column_finds_its_rows() {
+        let svc = service();
+        let token = login(&svc).session_token;
+        for sql in [
+            "create database d",
+            "create table b (x binary)",
+            "insert into b select x'50'",
+            "insert into b select x'ABCD'",
+        ] {
+            run(&svc, &token, sql);
+        }
+        let count = |n: i128| Value::Number {
+            unscaled: n,
+            scale: 0,
+        };
+        for (filter, rows, scanned) in [
+            ("x = x'50'", 1, 1),
+            ("x = 'abcd'::binary", 1, 1),
+            ("x > x'50'", 1, 1),
+            ("x >= x'50'", 2, 2),
+            ("x < x'50'", 0, 0),
+        ] {
+            let out = run(
+                &svc,
+                &token,
+                &format!("select count(*) from b where {filter}"),
+            );
+            assert_eq!(out.rows, [[count(rows)]], "{filter}");
+            let scan = out.scan.unwrap();
+            assert_eq!(scan.partitions_scanned, scanned, "{filter}");
+        }
+        run(&svc, &token, "delete from b where x = x'50'");
+        let left = run(&svc, &token, "select count(*) from b");
+        assert_eq!(left.rows, [[count(1)]]);
     }
 
     #[test]

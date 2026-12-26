@@ -98,7 +98,7 @@ pub mod statement_type {
     pub const COMMIT: u32 = 0x5100;
     /// `ROLLBACK`. Recorded.
     pub const ROLLBACK: u32 = 0x5200;
-    /// `BEGIN`. Recorded; snowmock does not support the statement yet.
+    /// `BEGIN`. Recorded.
     pub const BEGIN: u32 = 0x5400;
     /// `CREATE` of most object types (recorded for DATABASE, SCHEMA and
     /// WAREHOUSE).
@@ -123,11 +123,9 @@ pub mod statement_type {
     pub const ALTER_TABLE_RENAME_COLUMN: u32 = 0x6402;
     /// `DROP` (recorded for TABLE, DATABASE, SCHEMA and VIEW).
     pub const DROP: u32 = 0x6300;
-    /// `GRANT` (recorded for GRANT ROLE); snowmock does not support the
-    /// statement yet.
+    /// `GRANT` (recorded for GRANT ROLE).
     pub const GRANT: u32 = 0x6600;
-    /// `REVOKE` (recorded for REVOKE ROLE); snowmock does not support the
-    /// statement yet.
+    /// `REVOKE` (recorded for REVOKE ROLE).
     pub const REVOKE: u32 = 0x6700;
     /// `UNDROP` (recorded for TABLE and SCHEMA).
     pub const UNDROP: u32 = 0x6800;
@@ -135,6 +133,19 @@ pub mod statement_type {
     pub const SET_VARIABLE: u32 = 0x6901;
     /// `UNSET` of a session variable.
     pub const UNSET_VARIABLE: u32 = 0x6902;
+    /// `COPY INTO <table>`. Not recorded: the value the JDBC driver's
+    /// `SFStatementType` has for it, like the two below.
+    pub const COPY: u32 = 0x3600;
+    /// `COPY INTO <location>`, from the same list.
+    pub const UNLOAD: u32 = 0x3700;
+    /// `PUT`.
+    pub const PUT: u32 = 0x7102;
+    /// `LIST`.
+    pub const LIST: u32 = 0x7103;
+    /// `GET`.
+    pub const GET: u32 = 0x7101;
+    /// `REMOVE`.
+    pub const REMOVE: u32 = 0x7104;
 }
 
 /// `data` of a successful query response in the JSON result format.
@@ -209,6 +220,107 @@ impl QueryResponseData {
             query_result_format: "json".to_string(),
         }
     }
+}
+
+/// Where and how a driver uploads the files of a `PUT`, or downloads those
+/// of a `GET`: the `stageInfo` of the answer. snowmock names itself as a Google Cloud Storage endpoint,
+/// because that protocol is one plain HTTP request per file, and every field
+/// here is one that drivers read for it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StageInfo {
+    /// Always `GCS`.
+    pub location_type: String,
+    /// `<bucket>/<path>`: with the file's name appended, the path of the
+    /// upload below `end_point`.
+    pub location: String,
+    /// A region, which drivers require and snowmock has no use for.
+    pub region: String,
+    /// The URL that the upload goes to, in place of Google's.
+    pub end_point: String,
+    /// `GCS_ACCESS_TOKEN`: sent as the bearer token of the upload. Empty for
+    /// a driver that is to use `presigned_url`.
+    pub creds: BTreeMap<String, String>,
+    /// The URL of one upload, complete, for drivers that can't use
+    /// `end_point`. They send the `PUT` again for each file, with the name it
+    /// is to have in the stage, and upload the file to the URL of that answer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub presigned_url: Option<String>,
+    /// Always false: the files are stored as they are sent.
+    pub is_client_side_encrypted: bool,
+}
+
+/// `data` of the answer to a `PUT`: no rows, but what the driver is to do.
+/// It uploads the files and makes the statement's result itself.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UploadResponseData {
+    /// Always `UPLOAD`.
+    pub command: String,
+    /// The local files or patterns to upload.
+    #[serde(rename = "src_locations")]
+    pub src_locations: Vec<String>,
+    /// How many files the driver may upload at once.
+    pub parallel: u32,
+    /// Whether the driver gzips files that aren't compressed.
+    pub auto_compress: bool,
+    /// Whether a file that is already staged is replaced.
+    pub overwrite: bool,
+    /// How the local files are compressed, e.g. `auto_detect`.
+    pub source_compression: String,
+    /// Where the files go.
+    pub stage_info: StageInfo,
+    /// Id of the `PUT`.
+    pub query_id: String,
+    /// See [`statement_type`].
+    pub statement_type_id: u32,
+    /// Session parameters, as in every answer.
+    pub parameters: Vec<NameValue>,
+    /// Current database after the statement.
+    pub final_database_name: Option<String>,
+    /// Current schema after the statement.
+    pub final_schema_name: Option<String>,
+    /// Current warehouse after the statement.
+    pub final_warehouse_name: Option<String>,
+    /// Current role after the statement.
+    pub final_role_name: Option<String>,
+}
+
+/// `data` of the answer to a `GET` that found files: no rows, but what the
+/// driver is to do. It downloads the files and makes the statement's result
+/// itself.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DownloadResponseData {
+    /// Always `DOWNLOAD`.
+    pub command: String,
+    /// The staged files to download, as paths below the stage's location.
+    #[serde(rename = "src_locations")]
+    pub src_locations: Vec<String>,
+    /// The local directory the files go to.
+    pub local_location: String,
+    /// How many files the driver may download at once.
+    pub parallel: u32,
+    /// Where the files are.
+    pub stage_info: StageInfo,
+    /// The URL of each of `src_locations`, for drivers that can't use the
+    /// `end_point` of `stage_info`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub presigned_urls: Option<Vec<String>>,
+    /// Id of the `GET`.
+    pub query_id: String,
+    /// See [`statement_type`].
+    pub statement_type_id: u32,
+    /// Session parameters, as in every answer.
+    pub parameters: Vec<NameValue>,
+    /// Current database after the statement.
+    pub final_database_name: Option<String>,
+    /// Current schema after the statement.
+    pub final_schema_name: Option<String>,
+    /// Current warehouse after the statement.
+    pub final_warehouse_name: Option<String>,
+    /// Current role after the statement.
+    pub final_role_name: Option<String>,
 }
 
 #[cfg(test)]

@@ -31,6 +31,9 @@ use datafusion::logical_expr::{
 
 use crate::widths::{self, Rule, Width};
 
+/// The start of the name that the shift without its default has.
+pub(crate) const VALUE: &str = "__snowmock_shift_value_";
+
 /// `plan` with each `LAG` and `LEAD` whose default is not a literal planned
 /// as a `CASE` over the shift and a marker shift.
 pub(crate) fn rewrite(plan: LogicalPlan) -> Result<LogicalPlan> {
@@ -109,7 +112,7 @@ fn window_rewritten(
         } else {
             lit(true)
         };
-        let value_name = format!("__snowmock_shift_value_{j}");
+        let value_name = format!("{VALUE}{j}");
         let marker_name = format!("__snowmock_shift_marker_{j}");
         exprs.push(with(vec![value.clone(), count.clone()]).alias(&value_name));
         exprs.push(with(vec![marker_value, count.clone()]).alias(&marker_name));

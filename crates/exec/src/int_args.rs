@@ -298,7 +298,7 @@ impl ExprPlanner for Planner {
         // Planned here with the nullability wrapper (#152): the engine's own
         // planner would call its `substr` directly.
         let substr = Arc::new(crate::null_args::wrap(
-            datafusion::functions::unicode::substr(),
+            Arc::new(crate::byte_funcs::substr()),
         ));
         Ok(PlannerResult::Planned(match step {
             Some(step) => ReadOnce::call(substr, step, args),
@@ -781,7 +781,7 @@ fn repeat_counts(
     );
     let count_array = count.to_array(rows)?;
     let counts = read_numbers(&count_array)?;
-    let chars = lengths(&string.to_array(rows)?).unwrap_or_else(|| vec![Some(0); rows]);
+    let chars = row_lengths(string, rows)?.unwrap_or_else(|| vec![Some(0); rows]);
     let fractions = fractional_counts(&count_array, &chars);
     let null = if nullable { "nullable" } else { "not null" };
     let clamp = |n: i128| i64::try_from(n).unwrap_or(if n < 0 { i64::MIN } else { i64::MAX });
@@ -983,10 +983,9 @@ fn substr_start_arg(
         (string, position),
         (ColumnarValue::Scalar(_), ColumnarValue::Scalar(_))
     );
-    let strings = string.to_array(rows)?;
     let positions = position.to_array(rows)?;
     let positions = positions.as_primitive::<arrow::datatypes::Int64Type>();
-    let Some(lengths) = lengths(&strings) else {
+    let Some(lengths) = row_lengths(string, rows)? else {
         return Ok(position.clone());
     };
     let out: Int64Array = positions
@@ -1065,33 +1064,48 @@ fn check_result_length(grow: Grow, args: &[ColumnarValue], rows: usize) -> Resul
     }
     let counts = count.to_array(rows)?;
     let counts = counts.as_primitive::<arrow::datatypes::Int64Type>();
-    let strings = string.to_array(rows)?;
-    // A NULL literal's array has no null buffer: read its logical nulls.
-    let pad_nulls = rest
-        .first()
-        .map(|p| p.to_array(rows))
-        .transpose()?
-        .and_then(|p| p.logical_nulls());
+    let pad_is_null = rest.first().map(|p| nulls(p, rows));
     let chars = match grow {
-        Grow::Repeat => match lengths(&strings) {
+        Grow::Repeat => match row_lengths(string, rows)? {
             Some(chars) => chars,
             None => return Ok(()),
         },
         // A pad's result is `n` characters long, whatever `s` is.
-        Grow::Pad => {
-            let nulls = strings.logical_nulls();
-            (0..rows)
-                .map(|i| nulls.as_ref().is_none_or(|n| n.is_valid(i)).then_some(0))
-                .collect()
-        }
+        Grow::Pad => nulls(string, rows)
+            .into_iter()
+            .map(|null| (!null).then_some(0))
+            .collect(),
     };
     for (i, (n, chars)) in counts.iter().zip(chars).enumerate() {
-        let pad_is_null = pad_nulls.as_ref().is_some_and(|n| n.is_null(i));
+        let pad_is_null = pad_is_null.as_ref().is_some_and(|n| n[i]);
         if let (Some(n), Some(chars), false) = (n, chars, pad_is_null) {
             result_length(grow, chars, n)?;
         }
     }
     Ok(())
+}
+
+/// [`lengths`] for each row. A constant is read once: it can be long, and a
+/// copy for each row could be more than an array holds.
+fn row_lengths(value: &ColumnarValue, rows: usize) -> Result<Option<Vec<Option<usize>>>> {
+    Ok(match value {
+        ColumnarValue::Scalar(_) => lengths(&value.to_array(1)?).map(|l| vec![l[0]; rows]),
+        ColumnarValue::Array(array) => lengths(array),
+    })
+}
+
+/// Whether the value is NULL, for each row.
+fn nulls(value: &ColumnarValue, rows: usize) -> Vec<bool> {
+    match value {
+        ColumnarValue::Scalar(scalar) => vec![scalar.is_null(); rows],
+        ColumnarValue::Array(array) => {
+            // The array of a NULL literal has no null buffer: read its logical nulls.
+            let nulls = array.logical_nulls();
+            (0..rows)
+                .map(|i| nulls.as_ref().is_some_and(|n| n.is_null(i)))
+                .collect()
+        }
+    }
 }
 
 /// Each value's length: characters for a string, bytes for a binary value,
@@ -1304,6 +1318,35 @@ mod tests {
                 "Numeric value '-100000000000000000000' is not recognized"
             )
         );
+    }
+
+    #[test]
+    fn a_long_constant_is_not_copied_for_each_row() {
+        // 300 kB times 8001 rows is more than an array holds (#489). Strings go the
+        // same way, but slowly: `byte_funcs.rs` tests their parts.
+        let engine = engine();
+        let rows: Vec<_> = (0..8001).map(|i| format!("({i}, {})", i % 3 + 1)).collect();
+        for (call, total) in [
+            ("substr(lpad(x'00', 300000, x'01'), n, 1)", 8_001),
+            ("substr(lpad(x'00', 300000, x'01'), -n, 1)", 8_001),
+            ("lpad(x'0a', n, lpad(x'00', 300000, x'01'))", 16_002),
+            ("repeat(repeat('a', 300000), 0 * n)", 0),
+            // Not a whole count: half of the constant for one row in 4000.
+            (
+                "repeat(repeat('a', 300000), CASE WHEN i % 4000 = 0 THEN 0.5 ELSE 0 END)",
+                450_000,
+            ),
+        ] {
+            let sum = format!(
+                "(SELECT SUM(LENGTH({call})) FROM (VALUES {}) AS t(i, n))",
+                rows.join(", ")
+            );
+            let want = snowmock_core::Value::Number {
+                unscaled: total,
+                scale: 0,
+            };
+            assert_eq!(value(&engine, &sum), Ok(want), "{call}");
+        }
     }
 
     #[test]

@@ -17,6 +17,7 @@ datafusion.workspace = true
 arrow.workspace = true
 tokio.workspace = true
 async-trait.workspace = true
+flate2 = "1.1.11"
 
 [lints]
 workspace = true

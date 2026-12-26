@@ -1,0 +1,266 @@
+//! `VARIANT`, `OBJECT` and `ARRAY` values in the engine (ADR 0012).
+//!
+//! The engine has no such types, so a semi-structured value is a struct with
+//! one string field that holds the value's canonical JSON text
+//! ([`json::Json::stored`]). The field's name says which of the three types
+//! it is (`variant`, `object`, `array`), so the engine's type checks tell them
+//! apart from each other and from a string, and a function that doesn't know
+//! them fails instead of reading the text. SQL NULL is a NULL struct; JSON
+//! `null` is the text `null`.
+//!
+//! - [`functions`] has `PARSE_JSON`, `TO_JSON`, `TO_VARIANT`, `TO_OBJECT` and
+//!   `TO_ARRAY`. The query rewrite (`snowmock_sql`) turns `x::VARIANT`,
+//!   `x::OBJECT` and `x::ARRAY` into the last three.
+//! - [`rewrite`] makes the casts *from* a semi-structured value, and refuses
+//!   every other use of one that the engine would answer in its own way.
+//! - [`store`] is the conversion an `INSERT` or `UPDATE` applies to a value
+//!   written to a column of these types.
+//! - The result conversion (`crate::value_at`) hands a driver the pretty text.
+
+mod arrays;
+mod cells;
+mod compare;
+mod construct;
+mod extreme;
+mod flatten;
+mod functions;
+mod implicit;
+pub mod json;
+#[cfg(test)]
+mod json_recorded;
+mod lateral;
+mod object_agg;
+mod path;
+mod rewrite;
+mod typed;
+
+use std::sync::Arc;
+
+use arrow::array::timezone::Tz;
+use arrow::array::{Array, ArrayRef, AsArray, StringArray, StructArray};
+use arrow::datatypes::{DataType, Field, Fields};
+use datafusion::error::DataFusionError;
+use datafusion::logical_expr::planner::ExprPlanner;
+use datafusion::prelude::{DataFrame, SessionContext};
+use snowmock_core::{SfError, SfResult, SfType};
+
+pub(crate) use rewrite::rewrite;
+
+use json::Json;
+
+/// Registers the functions in an engine session. After the wrappers that
+/// derive a result's nullability from the arguments: `PARSE_JSON('')` is NULL
+/// though its argument is not.
+pub(crate) fn register(ctx: &SessionContext) {
+    let scalars = functions::functions()
+        .into_iter()
+        .chain(path::functions())
+        .chain(construct::functions())
+        .chain(arrays::functions())
+        .chain(compare::functions())
+        .chain([flatten::function()])
+        .chain(implicit::markers());
+    for f in [construct::array_agg(), object_agg::function()] {
+        ctx.register_udaf(f);
+    }
+    for f in scalars {
+        ctx.register_udf(f);
+    }
+}
+
+/// The planner of what Snowflake converts by itself, which comes before every
+/// other one, and the switch of its second try ([`plan_again`]).
+pub(crate) fn planner() -> (Arc<dyn ExprPlanner>, Arc<implicit::Arguments>) {
+    let arguments = Arc::new(implicit::Arguments::default());
+    let planner = implicit::Planner {
+        arguments: Arc::clone(&arguments),
+    };
+    (Arc::new(planner), arguments)
+}
+
+/// Whether `error` names the engine type of a semi-structured value. A
+/// `TIMESTAMP_TZ` is a struct too.
+fn about_value(error: &DataFusionError) -> bool {
+    let text = error.to_string();
+    text.contains("Struct(")
+        && Kind::ALL
+            .iter()
+            .any(|kind| text.contains(&format!("\"{}\"", kind.field())))
+}
+
+/// Plans `sql` once more if it failed over a struct with `error`: this time
+/// the planner says what an aggregate reads a `VARIANT` as.
+pub(crate) async fn plan_again(
+    ctx: &SessionContext,
+    sql: &str,
+    error: DataFusionError,
+) -> Result<DataFrame, DataFusionError> {
+    let arguments = ctx
+        .state_ref()
+        .read()
+        .config()
+        .get_extension::<implicit::Arguments>();
+    let Some(arguments) = arguments.filter(|_| about_value(&error)) else {
+        return Err(error);
+    };
+    arguments.set(true);
+    let text = implicit::second_text(sql);
+    let planned = ctx.sql(text.as_deref().unwrap_or(sql)).await;
+    arguments.set(false);
+    // What is still about a struct says less than the first error.
+    planned.map_err(|e| if about_value(&e) { error } else { e })
+}
+
+/// Which of the three semi-structured types a value has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum Kind {
+    Variant,
+    Object,
+    Array,
+}
+
+impl Kind {
+    const ALL: [Self; 3] = [Self::Variant, Self::Object, Self::Array];
+
+    /// The name of the struct's field, which is what tells the types apart.
+    const fn field(self) -> &'static str {
+        match self {
+            Self::Variant => "variant",
+            Self::Object => "object",
+            Self::Array => "array",
+        }
+    }
+
+    fn fields(self) -> Fields {
+        Fields::from(vec![Field::new(self.field(), DataType::Utf8, true)])
+    }
+
+    /// The Snowflake type.
+    pub(crate) const fn sf_type(self) -> SfType {
+        match self {
+            Self::Variant => SfType::Variant,
+            Self::Object => SfType::Object,
+            Self::Array => SfType::Array,
+        }
+    }
+
+    /// The type a value of this kind has in the engine and in a partition.
+    pub(crate) fn data_type(self) -> DataType {
+        DataType::Struct(self.fields())
+    }
+
+    /// The kind `t` is the engine type of, if any.
+    pub(crate) fn of(t: &DataType) -> Option<Self> {
+        let DataType::Struct(fields) = t else {
+            return None;
+        };
+        let [field] = fields.iter().as_slice() else {
+            return None;
+        };
+        Self::ALL
+            .into_iter()
+            .find(|k| field.name() == k.field() && *field.data_type() == DataType::Utf8)
+    }
+
+    /// The kind of a column declared as `ty`, if it is semi-structured.
+    pub(crate) const fn of_sf(ty: SfType) -> Option<Self> {
+        match ty {
+            SfType::Variant => Some(Self::Variant),
+            SfType::Object => Some(Self::Object),
+            SfType::Array => Some(Self::Array),
+            _ => None,
+        }
+    }
+
+    /// A column of this kind from each row's canonical text (`None`: NULL).
+    pub(crate) fn column(self, texts: StringArray) -> ArrayRef {
+        let nulls = texts.nulls().cloned();
+        Arc::new(StructArray::new(
+            self.fields(),
+            vec![Arc::new(texts) as ArrayRef],
+            nulls,
+        ))
+    }
+}
+
+/// The canonical text of row `i` of a semi-structured column, `None` for NULL.
+fn text_at(column: &StructArray, i: usize) -> Option<&str> {
+    let texts = column.column(0).as_string::<i32>();
+    // A NULL struct's child is arbitrary.
+    (column.is_valid(i) && texts.is_valid(i)).then(|| texts.value(i))
+}
+
+/// The text a driver receives for row `i` of a semi-structured column.
+pub(crate) fn display_at(column: &ArrayRef, i: usize) -> SfResult<Option<String>> {
+    text_at(column.as_struct(), i)
+        .map(|text| json::read(text).map(|v| v.pretty()))
+        .transpose()
+}
+
+/// `100071`: a value whose kind does not convert to `target`.
+fn failed_cast(value: &Json, target: &str) -> SfError {
+    SfError::new(
+        "100071",
+        "22000",
+        format!(
+            "Failed to cast variant value {} to {target}",
+            value.compact()
+        ),
+    )
+}
+
+/// `002023`: a value of the type `got` for the column `name`.
+pub(crate) fn mismatch(name: &str, column: SfType, got: &str) -> SfError {
+    SfError::new(
+        "002023",
+        "22000",
+        format!(
+            "SQL compilation error:\nExpression type does not match column data type, expecting {column} but got {got} for column {name}"
+        ),
+    )
+}
+
+/// `from` as a column of `kind`, the way an `INSERT` or `UPDATE` writes a
+/// value to a column declared with that type (recorded 2026-12-25). `None`
+/// for a type that such a column doesn't take, whatever the rows hold.
+///
+/// A `VARIANT` column takes any semi-structured value, a number and a boolean,
+/// an `OBJECT` or `ARRAY` column a value of its own type or a `VARIANT`, which
+/// is cast. A string is no `VARIANT` value here, though `TO_VARIANT` makes one
+/// of it; a constant one in an `UPDATE` or a `MERGE` (`constant`) is read as `PARSE_JSON` reads it.
+pub(crate) fn store(kind: Kind, from: &ArrayRef, constant: bool) -> SfResult<Option<ArrayRef>> {
+    let ty = from.data_type();
+    let takes = match (kind, Kind::of(ty)) {
+        (Kind::Variant, Some(_)) | (_, Some(Kind::Variant)) => true,
+        (kind, Some(own)) => own == kind,
+        (Kind::Variant, None) => {
+            ty.is_numeric() || matches!(ty, DataType::Null | DataType::Boolean)
+        }
+        (_, None) => *ty == DataType::Null,
+    };
+    if takes {
+        return functions::convert(kind, from).map(Some);
+    }
+    if constant
+        && matches!(
+            ty,
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+        )
+    {
+        // An OBJECT or ARRAY column takes JSON of any kind this way.
+        return functions::parse_column(from, kind, json::Duplicates::Reject).map(Some);
+    }
+    Ok(None)
+}
+
+/// The values of a `VARIANT` column as text for a column of the type `ty`,
+/// which the engine then converts like a string written to it. `to` is its
+/// engine type.
+pub(crate) fn read_as(from: &ArrayRef, to: &DataType, ty: SfType, zone: Tz) -> SfResult<ArrayRef> {
+    let Some(target) = rewrite::target(to) else {
+        return Err(SfError::not_supported(format!(
+            "writing a VARIANT to a {ty} column without a cast"
+        )));
+    };
+    functions::read_as(from, target, ty, zone)
+}

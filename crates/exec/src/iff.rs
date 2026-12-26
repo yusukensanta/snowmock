@@ -50,10 +50,10 @@ use snowmock_core::SfError;
 use crate::arith::{Fixed, MAX_PRECISION, Operand, operand};
 use crate::coerce;
 use crate::widths::{self, Rule, Width};
-use crate::{literal, sized};
+use crate::{format_funcs, literal, sized};
 
 /// The engine name of `IFF`.
-const NAME: &str = "iff";
+pub(crate) const NAME: &str = "iff";
 
 /// The functions to register in every engine session.
 pub(crate) fn functions() -> Vec<ScalarUDF> {
@@ -208,7 +208,7 @@ impl ExprPlanner for Planner {
             Typing::Text(length) => sized(&self.varchar, length),
             Typing::Binary(length) => sized(&self.binary, length),
             Typing::Number(_) => case,
-            Typing::Engine => widths::tag(&self.width, case, width),
+            Typing::Engine => format_funcs::tag(&self.width, case, width),
         }))
     }
 }

@@ -1,0 +1,1352 @@
+//! Reading staged files for `COPY INTO <table>`: decompression, CSV, JSON and
+//! Parquet.
+//!
+//! In Snowflake a warehouse reads the staged files of a `COPY`, splits them
+//! into records and fields as the file format says, and converts each field to
+//! its column's type. This module does the first half: it turns a file's bytes
+//! into records of optional text. The service then gives those records to the
+//! engine as text rows, so that the conversion is the same cast an `INSERT` of
+//! strings gets. A Parquet file's values become text the same way: each in
+//! the form that Snowflake's cast from a string reads.
+//!
+//! What a field means, and the error for a file that can't be read, follow
+//! what a Snowflake account answered (`docs/internals/stages.md` has the
+//! recordings).
+
+use std::io::Read;
+
+mod records;
+
+pub use records::{ParquetFormat, ParquetRows};
+
+use arrow::array::{Array, ArrayRef, AsArray, RecordBatch};
+use arrow::datatypes::{
+    DataType, Date32Type, Decimal128Type, Float64Type, Int64Type, Time64NanosecondType, TimeUnit,
+    TimestampNanosecondType, UInt64Type,
+};
+use snowmock_core::{SfError, SfResult, civil};
+
+use crate::variant::json::{self, Duplicates, Json};
+pub use crate::variant::json::{BrokenFile, Readable};
+
+/// How a staged file is compressed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Compression {
+    /// Decide from the file: gzip if it starts with gzip's magic bytes.
+    Auto,
+    /// Gzip.
+    Gzip,
+    /// Not compressed.
+    None,
+}
+
+/// The options of a CSV file format that snowmock reads. The defaults are
+/// Snowflake's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)] // One for each option that is TRUE or FALSE.
+pub struct CsvFormat {
+    /// `COMPRESSION`.
+    pub compression: Compression,
+    /// `FIELD_DELIMITER`: one character.
+    pub field_delimiter: char,
+    /// `SKIP_HEADER`: lines to skip at the start of the file.
+    pub skip_header: u64,
+    /// `FIELD_OPTIONALLY_ENCLOSED_BY`: the quote character, if any.
+    pub enclosed_by: Option<char>,
+    /// `NULL_IF`: field texts that mean NULL.
+    pub null_if: Vec<String>,
+    /// `EMPTY_FIELD_AS_NULL`: whether a field with nothing in it is NULL.
+    pub empty_field_as_null: bool,
+    /// `ESCAPE_UNENCLOSED_FIELD`: the escape character outside quotes, if any.
+    pub escape_unenclosed: Option<char>,
+    /// `ERROR_ON_COLUMN_COUNT_MISMATCH`: whether a record must have exactly
+    /// one field for each column. The caller checks this.
+    pub error_on_column_count_mismatch: bool,
+    /// `SKIP_BLANK_LINES`: whether a line with nothing in it is no record.
+    pub skip_blank_lines: bool,
+    /// `TRIM_SPACE`: whether spaces and tabs around a field, outside its
+    /// quotes, are left out.
+    pub trim_space: bool,
+    /// `PARSE_HEADER`: whether the first record names the fields.
+    pub parse_header: bool,
+}
+
+impl Default for CsvFormat {
+    fn default() -> Self {
+        Self {
+            compression: Compression::Auto,
+            field_delimiter: ',',
+            skip_header: 0,
+            enclosed_by: None,
+            null_if: vec!["\\N".to_string()],
+            empty_field_as_null: true,
+            escape_unenclosed: Some('\\'),
+            error_on_column_count_mismatch: true,
+            skip_blank_lines: false,
+            trim_space: false,
+            parse_header: false,
+        }
+    }
+}
+
+/// One record of a file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Record {
+    /// The line the record starts on, counted from 1 over the whole file.
+    pub line: u64,
+    /// Its number among the file's records, counted from 1 after the header.
+    pub row: u64,
+    /// Its fields; `None` is NULL.
+    pub fields: Vec<Option<String>>,
+    /// Where each field starts: the line and the position in it.
+    pub starts: Vec<(u64, usize)>,
+    /// The places right after the delimiters: before the spaces that
+    /// `TRIM_SPACE` leaves out.
+    pub begins: Vec<(u64, usize)>,
+    /// The line and the position in it right after the record's last field.
+    pub end: (u64, usize),
+    /// Whether the file ends with this record.
+    pub last: bool,
+}
+
+/// A place in a file that can't be read as the format says, as Snowflake
+/// reports it. The caller adds the names of the table and the column.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Problem {
+    /// Snowflake's error code.
+    pub code: &'static str,
+    /// Its SQLSTATE.
+    pub sqlstate: &'static str,
+    /// What is wrong.
+    pub message: String,
+    /// The line, counted from 1.
+    pub line: u64,
+    /// The position in the line, counted from 1.
+    pub character: usize,
+    /// The record's number, counted from 1.
+    pub row: u64,
+    /// The line the record starts on.
+    pub record_line: u64,
+    /// The index of the field in the record, counted from 0.
+    pub field: usize,
+}
+
+/// A record that can't be read, when the others are.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unread {
+    /// What is wrong with it.
+    pub problem: Problem,
+    /// The line and the position in it where the next record starts, or the
+    /// file ends.
+    pub next: (u64, usize),
+}
+
+/// Why a file was not read.
+#[derive(Debug, Clone)]
+pub enum CsvError {
+    /// The file's content is wrong at a place.
+    Problem(Problem),
+    /// Any other reason, such as a case snowmock doesn't support.
+    Other(SfError),
+}
+
+impl From<SfError> for CsvError {
+    fn from(e: SfError) -> Self {
+        Self::Other(e)
+    }
+}
+
+/// The records of a CSV file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Parsed {
+    /// The records, without the blank lines that `SKIP_BLANK_LINES` skips.
+    pub records: Vec<Record>,
+    /// How many records were parsed, the skipped blank lines included.
+    pub parsed: u64,
+    /// The names in the header, with `PARSE_HEADER`, unless the file is empty.
+    pub header: Option<Vec<String>>,
+}
+
+/// The first bytes of every gzip stream.
+const GZIP_MAGIC: [u8; 2] = [0x1f, 0x8b];
+
+/// File name endings of the compressions Snowflake detects and snowmock can't read.
+const OTHER_COMPRESSIONS: [&str; 6] = [".bz2", ".zst", ".br", ".deflate", ".raw_deflate", ".lzo"];
+
+/// The text of a staged file: decompressed, without a byte order mark.
+///
+/// # Errors
+/// `SNOWMOCK-0001` for a compression other than gzip and for text that is not
+/// UTF-8; `100079` when the file is not the gzip it should be.
+pub fn text(file: &str, bytes: Vec<u8>, compression: Compression) -> SfResult<String> {
+    let lower = file.to_ascii_lowercase();
+    let gzip = match compression {
+        Compression::Gzip => true,
+        Compression::None => false,
+        Compression::Auto => {
+            if let Some(ending) = OTHER_COMPRESSIONS.iter().find(|e| lower.ends_with(*e)) {
+                return Err(SfError::not_supported(format!(
+                    "COPY from a file compressed as '{ending}' ('{file}')"
+                )));
+            }
+            bytes.starts_with(&GZIP_MAGIC)
+        }
+    };
+    let plain = if gzip {
+        let mut out = Vec::new();
+        flate2::read::MultiGzDecoder::new(bytes.as_slice())
+            .read_to_end(&mut out)
+            .map_err(|_| {
+                SfError::new(
+                    "100079",
+                    "22000",
+                    format!(
+                        "Invalid data encountered during decompression for file: '{file}',\
+                         compression type used: 'GZIP', cause: 'data error'"
+                    ),
+                )
+            })?;
+        out
+    } else {
+        bytes
+    };
+    let text = String::from_utf8(plain).map_err(|_| {
+        SfError::not_supported(format!("COPY from a file that is not UTF-8 ('{file}')"))
+    })?;
+    // SKIP_BYTE_ORDER_MARK is TRUE by default.
+    Ok(match text.strip_prefix('\u{feff}') {
+        Some(rest) => rest.to_string(),
+        None => text,
+    })
+}
+
+struct Reader<'a> {
+    format: &'a CsvFormat,
+    /// How many fields a record is expected to have.
+    columns: usize,
+    chars: std::iter::Peekable<std::str::Chars<'a>>,
+    line: u64,
+    /// Position in the line, counted from 1.
+    character: usize,
+    /// The number of the record being read.
+    row: u64,
+    /// The line that record starts on.
+    record_line: u64,
+}
+
+impl Reader<'_> {
+    fn next(&mut self) -> Option<char> {
+        let c = self.chars.next()?;
+        if c == '\n' {
+            self.line += 1;
+            self.character = 1;
+        } else {
+            self.character += 1;
+        }
+        Some(c)
+    }
+
+    /// Whether a record end (`\n` or `\r\n`) is at the cursor.
+    fn at_record_end(&mut self) -> bool {
+        match self.chars.peek() {
+            Some('\n') => true,
+            Some('\r') => {
+                let mut ahead = self.chars.clone();
+                ahead.next();
+                ahead.next() == Some('\n')
+            }
+            _ => false,
+        }
+    }
+
+    /// Consumes the record end at the cursor.
+    fn take_record_end(&mut self) {
+        if self.chars.peek() == Some(&'\r') {
+            self.next();
+        }
+        self.next();
+    }
+
+    fn problem(
+        &self,
+        code: &'static str,
+        message: String,
+        at: (u64, usize),
+        field: usize,
+    ) -> CsvError {
+        CsvError::Problem(Problem {
+            code,
+            sqlstate: "22000",
+            message,
+            line: at.0,
+            character: at.1,
+            row: self.row,
+            record_line: self.record_line,
+            field,
+        })
+    }
+
+    /// A field in the enclosing character: it runs to the next one that
+    /// isn't doubled, over delimiters and line ends.
+    fn enclosed(&mut self, quote: char, field: usize) -> Result<Option<String>, CsvError> {
+        let start = (self.line, self.character);
+        self.next();
+        let mut text = String::new();
+        loop {
+            match self.next() {
+                None => {
+                    let message = format!(
+                        "matching enclosing character '{quote}' not found before end of file"
+                    );
+                    return Err(self.problem("100014", message, start, field));
+                }
+                Some(c) if c == quote => {
+                    if self.chars.peek() == Some(&quote) {
+                        self.next();
+                        text.push(quote);
+                    } else {
+                        break;
+                    }
+                }
+                Some(c) => text.push(c),
+            }
+        }
+        self.skip_space();
+        let delimiter = self.format.field_delimiter;
+        match self.chars.peek().copied() {
+            None => {}
+            Some(c) if c == delimiter => {}
+            Some(_) if self.at_record_end() => {}
+            // In the last column only a record can end.
+            Some(found) if field + 1 == self.columns => {
+                let message =
+                    format!("Found character '{found}' instead of record delimiter '\\n'");
+                return Err(self.problem("100066", message, (self.line, self.character), field));
+            }
+            Some(found) => {
+                let message =
+                    format!("Found character '{found}' instead of field delimiter '{delimiter}'");
+                return Err(self.problem("100065", message, (self.line, self.character), field));
+            }
+        }
+        // NULL_IF holds for a field in the enclosing character too.
+        Ok((!self.format.null_if.contains(&text)).then_some(text))
+    }
+
+    /// A field outside the enclosing character: it runs to the next
+    /// delimiter or record end. The escape character takes that meaning from
+    /// a delimiter, a line feed and from itself, and stands for itself before
+    /// anything else.
+    fn unenclosed(&mut self) -> Option<String> {
+        let delimiter = self.format.field_delimiter;
+        let mut text = String::new();
+        // An escaped space isn't trimmed.
+        let mut kept = 0;
+        while let Some(&c) = self.chars.peek() {
+            if c == delimiter || self.at_record_end() {
+                break;
+            }
+            self.next();
+            if Some(c) == self.format.escape_unenclosed
+                && let Some(&escaped) = self.chars.peek()
+                && (escaped == delimiter || escaped == c || escaped == '\n')
+            {
+                self.next();
+                text.push(escaped);
+                kept = text.len();
+            } else {
+                text.push(c);
+            }
+        }
+        if self.format.trim_space {
+            text.truncate(text.trim_end_matches([' ', '\t']).len().max(kept));
+        }
+        // NULL_IF is compared with the text that the escapes stand for: an
+        // unload writes NULL as `\\N`, which is NULL again (recorded).
+        if self.format.null_if.contains(&text) {
+            return None;
+        }
+        if text.is_empty() && self.format.empty_field_as_null {
+            return None;
+        }
+        Some(text)
+    }
+
+    /// Goes over spaces and tabs, if they don't count.
+    fn skip_space(&mut self) {
+        let delimiter = self.format.field_delimiter;
+        while self.format.trim_space
+            && let Some(' ' | '\t') = self.chars.peek()
+            && self.chars.peek() != Some(&delimiter)
+        {
+            self.next();
+        }
+    }
+
+    /// Whether nothing is left of the line, but for spaces that don't count.
+    fn at_blank_line(&mut self) -> bool {
+        let mut chars = self.chars.clone();
+        if self.format.trim_space {
+            let delimiter = self.format.field_delimiter;
+            while chars
+                .next_if(|c| matches!(c, ' ' | '\t') && *c != delimiter)
+                .is_some()
+            {}
+        }
+        let blank = match chars.next() {
+            None | Some('\n') => true,
+            Some('\r') => chars.next() == Some('\n'),
+            Some(_) => false,
+        };
+        if blank {
+            self.skip_space();
+        }
+        blank
+    }
+
+    /// Goes on to the next line, after a record that can't be read.
+    fn skip_line(&mut self) {
+        while let Some(c) = self.next() {
+            if c == '\n' {
+                break;
+            }
+        }
+    }
+
+    fn record(&mut self) -> Result<Record, CsvError> {
+        let line = self.line;
+        self.record_line = line;
+        let (mut fields, mut starts, mut begins) = (Vec::new(), Vec::new(), Vec::new());
+        loop {
+            begins.push((self.line, self.character));
+            self.skip_space();
+            starts.push((self.line, self.character));
+            let field = match self.format.enclosed_by {
+                Some(quote) if self.chars.peek() == Some(&quote) => {
+                    self.enclosed(quote, fields.len())?
+                }
+                _ => self.unenclosed(),
+            };
+            fields.push(field);
+            if self.chars.peek() == Some(&self.format.field_delimiter) {
+                self.next();
+                continue;
+            }
+            let end = (self.line, self.character);
+            if self.at_record_end() {
+                self.take_record_end();
+            }
+            return Ok(Record {
+                line,
+                row: self.row,
+                fields,
+                starts,
+                begins,
+                end,
+                last: self.chars.peek().is_none(),
+            });
+        }
+    }
+}
+
+/// Splits the text of a CSV file into records. `columns` is how many fields a
+/// record is expected to have, which only an error message depends on.
+///
+/// A record ends at a line feed, with or without a carriage return before it,
+/// and the last one may end with the file.
+///
+/// # Errors
+/// A [`Problem`] for a field whose enclosure doesn't end where a field can end.
+pub fn csv(text: &str, format: &CsvFormat, columns: usize) -> Result<Parsed, CsvError> {
+    records(text, format, columns, &mut |unread| {
+        Err(CsvError::Problem(unread.problem))
+    })
+}
+
+/// [`csv`] for a `COPY` that goes on after an error: the records that can be
+/// read, and those that can't. After one that can't, the next line starts a
+/// record (recorded 2026-12-25).
+///
+/// # Errors
+/// As [`csv`], but for a [`Problem`].
+pub fn csv_all(
+    text: &str,
+    format: &CsvFormat,
+    columns: usize,
+) -> Result<(Parsed, Vec<Unread>), CsvError> {
+    let mut unread = Vec::new();
+    let parsed = records(text, format, columns, &mut |found| {
+        unread.push(found);
+        Ok(())
+    })?;
+    Ok((parsed, unread))
+}
+
+fn records(
+    text: &str,
+    format: &CsvFormat,
+    columns: usize,
+    failed: &mut dyn FnMut(Unread) -> Result<(), CsvError>,
+) -> Result<Parsed, CsvError> {
+    // A header has names, not values: nothing in it is NULL.
+    let plain = CsvFormat {
+        null_if: Vec::new(),
+        empty_field_as_null: false,
+        ..format.clone()
+    };
+    // A file that is one line feed has no record and no header. One that is
+    // `\r\n`, or that has more, has (recorded 2026-12-26).
+    let text = if text == "\n" { "" } else { text };
+    let mut reader = Reader {
+        format,
+        columns,
+        chars: text.chars().peekable(),
+        line: 1,
+        character: 1,
+        row: 0,
+        record_line: 1,
+    };
+    // A header is lines, whatever they hold: enclosures don't count.
+    while reader.line <= format.skip_header {
+        if reader.next().is_none() {
+            break;
+        }
+    }
+    let mut header = None;
+    if format.parse_header && reader.chars.peek().is_some() {
+        reader.format = &plain;
+        let names = reader.record()?.fields;
+        reader.format = format;
+        reader.columns = names.len();
+        header = Some(names.into_iter().map(Option::unwrap_or_default).collect());
+    }
+    let mut records = Vec::new();
+    while reader.chars.peek().is_some() {
+        reader.row += 1;
+        if format.skip_blank_lines && reader.at_blank_line() {
+            reader.take_record_end();
+            continue;
+        }
+        match reader.record() {
+            Ok(record) => records.push(record),
+            Err(CsvError::Problem(problem)) => {
+                reader.skip_line();
+                let next = (reader.line, reader.character);
+                failed(Unread { problem, next })?;
+            }
+            Err(other) => return Err(other),
+        }
+    }
+    Ok(Parsed {
+        records,
+        parsed: reader.row,
+        header,
+    })
+}
+
+/// The options of a JSON file format that snowmock reads. The defaults are
+/// Snowflake's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JsonFormat {
+    /// `COMPRESSION`.
+    pub compression: Compression,
+    /// `STRIP_OUTER_ARRAY`: whether each element of an array is a record.
+    pub strip_outer_array: bool,
+    /// `STRIP_NULL_VALUES`: whether attributes that are null are left out.
+    pub strip_null_values: bool,
+    /// `ALLOW_DUPLICATE`: whether an attribute's last value counts, instead
+    /// of an error for the second.
+    pub allow_duplicate: bool,
+}
+
+impl Default for JsonFormat {
+    fn default() -> Self {
+        Self {
+            compression: Compression::Auto,
+            strip_outer_array: false,
+            strip_null_values: false,
+            allow_duplicate: false,
+        }
+    }
+}
+
+/// A record of a JSON file.
+#[derive(Debug, Clone, PartialEq)]
+pub struct JsonRecord(Json);
+
+impl JsonRecord {
+    /// The record as a VARIANT column stores it.
+    #[must_use]
+    pub fn stored(&self) -> Option<String> {
+        stored(&self.0)
+    }
+
+    /// The attribute `name`, stored the same way: the one of that very name,
+    /// or else the first one that differs in case only, unless that counts.
+    #[must_use]
+    pub fn attribute(&self, name: &str, case_sensitive: bool) -> Option<String> {
+        let Json::Object(pairs) = &self.0 else {
+            return None;
+        };
+        let find = |same: &dyn Fn(&str) -> bool| pairs.iter().find(|(key, _)| same(key));
+        find(&|key| key == name)
+            .or_else(|| {
+                let same = |key: &str| !case_sensitive && key.eq_ignore_ascii_case(name);
+                find(&same)
+            })
+            .and_then(|(_, value)| stored(value))
+    }
+}
+
+/// `None` for no value at all.
+fn stored(value: &Json) -> Option<String> {
+    (*value != Json::Undefined).then(|| value.stored())
+}
+
+fn without_nulls(value: Json) -> Json {
+    match value {
+        Json::Object(pairs) => Json::Object(
+            pairs
+                .into_iter()
+                .filter(|(_, v)| *v != Json::Null)
+                .map(|(k, v)| (k, without_nulls(v)))
+                .collect(),
+        ),
+        Json::Array(items) => Json::Array(items.into_iter().map(without_nulls).collect()),
+        other => other,
+    }
+}
+
+/// Whether `text` is JSON as `PARSE_JSON` reads it.
+#[must_use]
+pub fn is_json(text: &str) -> bool {
+    json::parse(text, Duplicates::Reject).is_ok()
+}
+
+/// Whether a column gets NULL for `text`, read as JSON: for no value in it,
+/// and in an ARRAY or OBJECT column (`nested`) for the JSON `null` too.
+#[must_use]
+pub fn is_json_null(text: &str, nested: bool) -> bool {
+    match json::parse(text, Duplicates::Reject) {
+        Ok(None | Some(Json::Undefined)) => true,
+        Ok(Some(Json::Null)) => nested,
+        _ => false,
+    }
+}
+
+impl JsonFormat {
+    fn duplicates(self) -> Duplicates {
+        if self.allow_duplicate {
+            Duplicates::KeepLast
+        } else {
+            Duplicates::Reject
+        }
+    }
+
+    fn record(self, value: Json) -> JsonRecord {
+        JsonRecord(if self.strip_null_values {
+            without_nulls(value)
+        } else {
+            value
+        })
+    }
+}
+
+/// Splits the text of a JSON file into records: the values in it, one after
+/// another.
+///
+/// # Errors
+/// [`BrokenFile`] for the first value that is not JSON.
+pub fn json(text: &str, format: JsonFormat) -> Result<Vec<JsonRecord>, BrokenFile> {
+    let values = json::records(text, format.duplicates(), format.strip_outer_array)?;
+    Ok(values.into_iter().map(|v| format.record(v)).collect())
+}
+
+/// [`json`] for a `COPY` that goes on after an error.
+#[must_use]
+pub fn json_all(text: &str, format: JsonFormat) -> Readable<JsonRecord> {
+    let Readable {
+        values,
+        first,
+        broken,
+    } = json::records_all(text, format.duplicates(), format.strip_outer_array);
+    let values = values.into_iter().map(|(row, v)| (row, format.record(v)));
+    Readable {
+        values: values.collect(),
+        first,
+        broken,
+    }
+}
+
+/// The rows of a file whose records are objects (Parquet), by column.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Columns {
+    /// The file's column names, as written in it.
+    pub names: Vec<String>,
+    /// For each name, its value in every row; `None` is NULL. Empty for a
+    /// column that wasn't asked for.
+    pub values: Vec<Vec<Option<String>>>,
+    /// The number of rows.
+    pub rows: usize,
+}
+
+/// A decimal's unscaled value with its point put in.
+pub(crate) fn decimal_text(unscaled: i128, scale: i8) -> String {
+    let scale = usize::try_from(scale).unwrap_or(0);
+    let digits = unscaled.unsigned_abs().to_string();
+    let padded = format!("{digits:0>width$}", width = scale + 1);
+    let (int, frac) = padded.split_at(padded.len() - scale);
+    let sign = if unscaled < 0 { "-" } else { "" };
+    if frac.is_empty() {
+        format!("{sign}{int}")
+    } else {
+        format!("{sign}{int}.{frac}")
+    }
+}
+
+/// `column` in the one Arrow type of its family that [`column_text`] writes
+/// out, and whether it is a timestamp with a zone.
+fn one_type(file: &str, name: &str, column: &ArrayRef) -> SfResult<(ArrayRef, bool)> {
+    let unsupported = |ty: &DataType| {
+        SfError::not_supported(format!(
+            "COPY of the Parquet column '{name}' of type {ty} ('{file}')"
+        ))
+    };
+    // Not a "safe" cast: that one turns a value out of range into NULL.
+    let strict = arrow::compute::CastOptions {
+        safe: false,
+        ..Default::default()
+    };
+    let cast = |to: &DataType| {
+        arrow::compute::cast_with_options(column, to, &strict).map_err(|e| {
+            SfError::not_supported(format!(
+                "COPY of a value of the Parquet column '{name}' of type {} ('{file}'): {e}",
+                column.data_type()
+            ))
+        })
+    };
+    // One text form for each family of types.
+    Ok(match column.data_type() {
+        DataType::Boolean | DataType::Utf8 | DataType::Null | DataType::Decimal128(_, _) => {
+            (column.clone(), false)
+        }
+        DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64 => {
+            (cast(&DataType::Int64)?, false)
+        }
+        DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64 => {
+            (cast(&DataType::UInt64)?, false)
+        }
+        DataType::Float16 | DataType::Float32 | DataType::Float64 => {
+            (cast(&DataType::Float64)?, false)
+        }
+        DataType::LargeUtf8 | DataType::Utf8View => (cast(&DataType::Utf8)?, false),
+        DataType::Dictionary(_, value)
+            if matches!(**value, DataType::Utf8 | DataType::LargeUtf8) =>
+        {
+            (cast(&DataType::Utf8)?, false)
+        }
+        DataType::Binary
+        | DataType::LargeBinary
+        | DataType::FixedSizeBinary(_)
+        | DataType::BinaryView => (cast(&DataType::Binary)?, false),
+        DataType::Date32 | DataType::Date64 => (cast(&DataType::Date32)?, false),
+        DataType::Time32(_) | DataType::Time64(_) => {
+            (cast(&DataType::Time64(TimeUnit::Nanosecond))?, false)
+        }
+        DataType::Timestamp(_, zone) => (
+            cast(&DataType::Timestamp(TimeUnit::Nanosecond, zone.clone()))?,
+            zone.is_some(),
+        ),
+        other => return Err(unsupported(other)),
+    })
+}
+
+/// One Arrow column as text values. `binary_as_text` reads bytes without a
+/// string type as UTF-8 text; otherwise they become hexadecimal.
+fn column_text(
+    file: &str,
+    name: &str,
+    column: &ArrayRef,
+    binary_as_text: bool,
+) -> SfResult<Vec<Option<String>>> {
+    let unsupported = |ty: &DataType| {
+        SfError::not_supported(format!(
+            "COPY of the Parquet column '{name}' of type {ty} ('{file}')"
+        ))
+    };
+    let (column, tz) = one_type(file, name, column)?;
+    let rows = 0..column.len();
+    let each = |text: &dyn Fn(usize) -> SfResult<String>| -> SfResult<Vec<Option<String>>> {
+        rows.clone()
+            .map(|i| column.is_valid(i).then(|| text(i)).transpose())
+            .collect()
+    };
+    match column.data_type() {
+        DataType::Null => Ok(vec![None; column.len()]),
+        DataType::Boolean => each(&|i| Ok(column.as_boolean().value(i).to_string())),
+        DataType::Int64 => each(&|i| Ok(column.as_primitive::<Int64Type>().value(i).to_string())),
+        DataType::UInt64 => each(&|i| Ok(column.as_primitive::<UInt64Type>().value(i).to_string())),
+        DataType::Float64 => each(&|i| {
+            let value = column.as_primitive::<Float64Type>().value(i);
+            Ok(if value.is_nan() {
+                "NaN".to_string()
+            } else if value.is_infinite() {
+                if value > 0.0 { "inf" } else { "-inf" }.to_string()
+            } else {
+                format!("{value:?}")
+            })
+        }),
+        DataType::Decimal128(_, scale) => each(&|i| {
+            Ok(decimal_text(
+                column.as_primitive::<Decimal128Type>().value(i),
+                *scale,
+            ))
+        }),
+        DataType::Utf8 => each(&|i| Ok(column.as_string::<i32>().value(i).to_string())),
+        DataType::Binary => each(&|i| {
+            let bytes = column.as_binary::<i32>().value(i);
+            if binary_as_text {
+                String::from_utf8(bytes.to_vec()).map_err(|_| {
+                    SfError::not_supported(format!(
+                        "COPY of bytes that are not UTF-8 text in the Parquet column '{name}' \
+                         with BINARY_AS_TEXT = TRUE ('{file}')"
+                    ))
+                })
+            } else {
+                Ok(civil::hex_text(bytes))
+            }
+        }),
+        DataType::Date32 => each(&|i| {
+            Ok(civil::date_text(
+                column.as_primitive::<Date32Type>().value(i),
+            ))
+        }),
+        DataType::Time64(_) => each(&|i| {
+            Ok(civil::time_text(
+                column.as_primitive::<Time64NanosecondType>().value(i),
+            ))
+        }),
+        DataType::Timestamp(_, _) => each(&|i| {
+            let nanos = column.as_primitive::<TimestampNanosecondType>().value(i);
+            let text = civil::timestamp_text(i128::from(nanos));
+            // A timestamp with a zone is an instant, kept in UTC.
+            Ok(if tz { format!("{text} +00:00") } else { text })
+        }),
+        other => Err(unsupported(other)),
+    }
+}
+
+/// The Snowflake type that a Parquet column of the Arrow type `ty` is read
+/// as, in the text form that `INFER_SCHEMA` shows; `None` for a type that
+/// can't be loaded or that has no type of its own (a column of only NULLs).
+/// With `binary_as_text`, bytes without a string type are text, as a `COPY`
+/// with that file format loads them.
+#[must_use]
+pub fn parquet_type(ty: &DataType, binary_as_text: bool) -> Option<String> {
+    Some(match ty {
+        DataType::Boolean => "BOOLEAN".to_string(),
+        DataType::Int8
+        | DataType::Int16
+        | DataType::Int32
+        | DataType::Int64
+        | DataType::UInt8
+        | DataType::UInt16
+        | DataType::UInt32
+        | DataType::UInt64 => "NUMBER(38, 0)".to_string(),
+        DataType::Float16 | DataType::Float32 | DataType::Float64 => "REAL".to_string(),
+        DataType::Decimal128(precision, scale) if *scale >= 0 => {
+            format!("NUMBER({precision}, {scale})")
+        }
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => "TEXT".to_string(),
+        DataType::Dictionary(_, value)
+            if matches!(**value, DataType::Utf8 | DataType::LargeUtf8) =>
+        {
+            "TEXT".to_string()
+        }
+        DataType::Binary
+        | DataType::LargeBinary
+        | DataType::FixedSizeBinary(_)
+        | DataType::BinaryView => if binary_as_text { "TEXT" } else { "BINARY" }.to_string(),
+        DataType::Date32 | DataType::Date64 => "DATE".to_string(),
+        DataType::Time32(_) | DataType::Time64(_) => "TIME".to_string(),
+        DataType::Timestamp(_, None) => "TIMESTAMP_NTZ".to_string(),
+        DataType::Timestamp(_, Some(_)) => "TIMESTAMP_LTZ".to_string(),
+        // Recorded 2026-12-25.
+        DataType::List(_) | DataType::LargeList(_) | DataType::Struct(_) | DataType::Map(_, _) => {
+            "VARIANT".to_string()
+        }
+        _ => return None,
+    })
+}
+
+/// The columns of a Parquet file whose name is `wanted`, as text.
+///
+/// # Errors
+/// `SNOWMOCK-0001` for such a column of a nested or otherwise unsupported type.
+pub fn parquet(
+    file: &str,
+    batches: &[RecordBatch],
+    binary_as_text: bool,
+    wanted: &dyn Fn(&str) -> bool,
+) -> SfResult<Columns> {
+    let Some(first) = batches.first() else {
+        return Ok(Columns {
+            names: Vec::new(),
+            values: Vec::new(),
+            rows: 0,
+        });
+    };
+    let schema = first.schema();
+    let names: Vec<String> = schema.fields().iter().map(|f| f.name().clone()).collect();
+    let mut values = vec![Vec::new(); names.len()];
+    let mut rows = 0;
+    for batch in batches {
+        rows += batch.num_rows();
+        for ((name, column), out) in names.iter().zip(batch.columns()).zip(&mut values) {
+            if wanted(name) {
+                out.extend(column_text(file, name, column, binary_as_text)?);
+            }
+        }
+    }
+    Ok(Columns {
+        names,
+        values,
+        rows,
+    })
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    fn parsed(text: &str, format: &CsvFormat) -> Parsed {
+        match csv(text, format, 2) {
+            Ok(parsed) => parsed,
+            Err(e) => panic!("{e:?}"),
+        }
+    }
+
+    fn fields(text: &str, format: &CsvFormat) -> Vec<Vec<Option<String>>> {
+        parsed(text, format)
+            .records
+            .into_iter()
+            .map(|r| r.fields)
+            .collect()
+    }
+
+    fn problem(text: &str, format: &CsvFormat, columns: usize) -> Problem {
+        match csv(text, format, columns) {
+            Err(CsvError::Problem(problem)) => problem,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn row(cells: &[Option<&str>]) -> Vec<Option<String>> {
+        cells.iter().map(|c| c.map(str::to_string)).collect()
+    }
+
+    #[test]
+    fn records_end_at_line_feeds_and_the_last_may_end_with_the_file() {
+        let f = CsvFormat::default();
+        let expected = vec![row(&[Some("1"), Some("a")]), row(&[Some("2"), Some("b")])];
+        assert_eq!(fields("1,a\n2,b\n", &f), expected);
+        assert_eq!(fields("1,a\n2,b", &f), expected);
+        assert_eq!(fields("1,a\r\n2,b\r\n", &f), expected);
+        assert_eq!(fields("", &f), Vec::<Vec<_>>::new());
+        // A carriage return alone is data.
+        assert_eq!(fields("a\rb\n", &f), vec![row(&[Some("a\rb")])]);
+    }
+
+    #[test]
+    fn records_know_where_they_and_their_fields_are() {
+        let records = parsed("1,ab\n\n22,c", &CsvFormat::default()).records;
+        let places: Vec<_> = records
+            .iter()
+            .map(|r| (r.line, r.row, r.starts.clone(), r.end, r.last))
+            .collect();
+        assert_eq!(
+            places,
+            [
+                (1, 1, vec![(1, 1), (1, 3)], (1, 5), false),
+                // An empty line is a record of one empty field.
+                (2, 2, vec![(2, 1)], (2, 1), false),
+                (3, 3, vec![(3, 1), (3, 4)], (3, 5), true),
+            ]
+        );
+        assert_eq!(records[1].fields, row(&[None]));
+    }
+
+    #[test]
+    fn blank_lines_are_skipped_only_when_asked() {
+        let skipping = CsvFormat {
+            skip_blank_lines: true,
+            ..CsvFormat::default()
+        };
+        // Recorded: rows_parsed counts the blank line, rows_loaded doesn't.
+        let read = parsed("1,a\n\n2,b\n", &skipping);
+        assert_eq!(read.parsed, 3);
+        assert_eq!(
+            read.records.iter().map(|r| r.row).collect::<Vec<_>>(),
+            [1, 3]
+        );
+        assert_eq!(
+            parsed("1,a\n\n2,b\n", &CsvFormat::default()).records.len(),
+            3
+        );
+    }
+
+    #[test]
+    fn empty_fields_and_null_if() {
+        let mut f = CsvFormat::default();
+        assert_eq!(
+            fields("1,,\\N,x\n", &f),
+            vec![row(&[Some("1"), None, None, Some("x")])]
+        );
+        f.empty_field_as_null = false;
+        f.null_if = vec!["NULL".into(), "n/a".into()];
+        f.escape_unenclosed = None;
+        assert_eq!(
+            fields("1,,\\N,NULL,n/a\n", &f),
+            vec![row(&[Some("1"), Some(""), Some("\\N"), None, None])]
+        );
+    }
+
+    #[test]
+    fn the_escape_character_outside_an_enclosure() {
+        // Recorded on Snowflake with the default format: only a delimiter,
+        // a line feed and the escape character itself are escaped.
+        let f = CsvFormat::default();
+        let name = |line: &str| fields(line, &f)[0][1].clone();
+        assert_eq!(name("1,a\\,b\n").as_deref(), Some("a,b"));
+        assert_eq!(name("2,a\\nb\n").as_deref(), Some("a\\nb"));
+        assert_eq!(name("3,C:\\tm\n").as_deref(), Some("C:\\tm"));
+        assert_eq!(name("4,\\N\n"), None);
+        // What an unload writes for NULL and for a line feed.
+        assert_eq!(name("4,\\\\N\n"), None);
+        assert_eq!(name("4,a\\\nb\n").as_deref(), Some("a\nb"));
+        assert_eq!(name("5,x\\\\y\n").as_deref(), Some("x\\y"));
+        assert_eq!(name("6,q\\zq\n").as_deref(), Some("q\\zq"));
+        // Without an escape character every backslash is data.
+        let plain = CsvFormat {
+            escape_unenclosed: None,
+            ..CsvFormat::default()
+        };
+        assert_eq!(
+            fields("1,a\\,b\n", &plain),
+            vec![row(&[Some("1"), Some("a\\"), Some("b")])]
+        );
+    }
+
+    #[test]
+    fn enclosed_fields_hold_delimiters_line_ends_and_doubled_quotes() {
+        let f = CsvFormat {
+            enclosed_by: Some('"'),
+            null_if: vec!["NULL".into()],
+            ..CsvFormat::default()
+        };
+        let text = "1,\"a,b\"\n2,\"x\ny\"\n3,\"say \"\"hi\"\"\"\n4,\"\"\n5,\"NULL\"\n6,z\n";
+        let records = parsed(text, &f).records;
+        assert_eq!(
+            records.iter().map(|r| r.fields.clone()).collect::<Vec<_>>(),
+            vec![
+                row(&[Some("1"), Some("a,b")]),
+                row(&[Some("2"), Some("x\ny")]),
+                row(&[Some("3"), Some("say \"hi\"")]),
+                // Recorded: an enclosed field with nothing in it is an empty
+                // string, and an enclosed NULL_IF string is NULL.
+                row(&[Some("4"), Some("")]),
+                row(&[Some("5"), None]),
+                row(&[Some("6"), Some("z")]),
+            ]
+        );
+        assert_eq!(
+            records.iter().map(|r| r.line).collect::<Vec<_>>(),
+            [1, 2, 4, 5, 6, 7],
+            "a record's line is where it starts"
+        );
+        // Without the option, quotes are data.
+        assert_eq!(
+            fields("\"a\",b\n", &CsvFormat::default()),
+            vec![row(&[Some("\"a\""), Some("b")])]
+        );
+        // A quote inside an unenclosed field is data too.
+        assert_eq!(
+            fields("a\"b,c\n", &f),
+            vec![row(&[Some("a\"b"), Some("c")])]
+        );
+    }
+
+    #[test]
+    fn enclosures_that_do_not_end_at_a_field_end_are_problems() {
+        // The codes, messages and places are recorded from Snowflake.
+        let f = CsvFormat {
+            enclosed_by: Some('"'),
+            ..CsvFormat::default()
+        };
+        let last = problem("1,\"a\"b\n", &f, 2);
+        assert_eq!(
+            (
+                last.code,
+                last.message.as_str(),
+                last.line,
+                last.character,
+                last.row,
+                last.field
+            ),
+            (
+                "100066",
+                "Found character 'b' instead of record delimiter '\\n'",
+                1,
+                6,
+                1,
+                1
+            )
+        );
+        let inner = problem("\"1\"x,a\n", &f, 2);
+        assert_eq!(
+            (
+                inner.code,
+                inner.message.as_str(),
+                inner.line,
+                inner.character,
+                inner.field
+            ),
+            (
+                "100065",
+                "Found character 'x' instead of field delimiter ','",
+                1,
+                4,
+                0
+            )
+        );
+        let open = problem("1,\"open\n", &f, 2);
+        assert_eq!(
+            (
+                open.code,
+                open.message.as_str(),
+                open.line,
+                open.character,
+                open.field
+            ),
+            (
+                "100014",
+                "matching enclosing character '\"' not found before end of file",
+                1,
+                3,
+                1
+            )
+        );
+    }
+
+    #[test]
+    fn other_delimiters_and_headers() {
+        let f = CsvFormat {
+            field_delimiter: '|',
+            skip_header: 2,
+            ..CsvFormat::default()
+        };
+        let records = parsed("id|\"name\nx|y\n1|a,b\n", &f).records;
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].fields, row(&[Some("1"), Some("a,b")]));
+        assert_eq!((records[0].line, records[0].row), (3, 1));
+        // More header lines than the file has: no records.
+        assert_eq!(fields("a\n", &f), Vec::<Vec<_>>::new());
+        let tab = CsvFormat {
+            field_delimiter: '\t',
+            ..CsvFormat::default()
+        };
+        assert_eq!(
+            fields("1\ta b\n", &tab),
+            vec![row(&[Some("1"), Some("a b")])]
+        );
+    }
+
+    #[test]
+    fn parquet_values_become_the_text_a_cast_reads() {
+        use arrow::array::{
+            BinaryArray, BooleanArray, Date32Array, Decimal128Array, Float64Array, Int32Array,
+            ListArray, StringArray, TimestampMicrosecondArray,
+        };
+        use arrow::datatypes::Int32Type;
+        use std::sync::Arc;
+
+        let columns: Vec<(&str, ArrayRef)> = vec![
+            (
+                "i",
+                Arc::new(Int32Array::from(vec![Some(1), None, Some(-7)])),
+            ),
+            ("f", Arc::new(Float64Array::from(vec![1.5, f64::NAN, 1e21]))),
+            (
+                "s",
+                Arc::new(StringArray::from(vec![Some("a'b"), Some(""), None])),
+            ),
+            ("b", Arc::new(BooleanArray::from(vec![true, false, true]))),
+            ("d", Arc::new(Date32Array::from(vec![0, 19_000, -1]))),
+            (
+                "n",
+                Arc::new(
+                    Decimal128Array::from(vec![12_345, -5, 0])
+                        .with_precision_and_scale(10, 2)
+                        .unwrap(),
+                ),
+            ),
+            (
+                "t",
+                Arc::new(TimestampMicrosecondArray::from(vec![
+                    0,
+                    1_700_000_000_123_456,
+                    -1,
+                ])),
+            ),
+            (
+                "z",
+                Arc::new(TimestampMicrosecondArray::from(vec![0, 1, 2]).with_timezone("UTC")),
+            ),
+            (
+                "x",
+                Arc::new(BinaryArray::from(vec![b"ab".as_slice(), b"", b"z"])),
+            ),
+        ];
+        let batch = RecordBatch::try_from_iter(columns).unwrap();
+        let read = parquet("f.parquet", std::slice::from_ref(&batch), false, &|_| true).unwrap();
+        assert_eq!(read.rows, 3);
+        assert_eq!(read.names, ["i", "f", "s", "b", "d", "n", "t", "z", "x"]);
+        let texts = |i: usize| -> Vec<Option<&str>> {
+            read.values[i].iter().map(Option::as_deref).collect()
+        };
+        assert_eq!(texts(0), [Some("1"), None, Some("-7")]);
+        assert_eq!(texts(1), [Some("1.5"), Some("NaN"), Some("1e21")]);
+        assert_eq!(texts(2), [Some("a'b"), Some(""), None]);
+        assert_eq!(texts(3), [Some("true"), Some("false"), Some("true")]);
+        assert_eq!(
+            texts(4),
+            [Some("1970-01-01"), Some("2022-01-08"), Some("1969-12-31")]
+        );
+        assert_eq!(texts(5), [Some("123.45"), Some("-0.05"), Some("0.00")]);
+        assert_eq!(
+            texts(6),
+            [
+                Some("1970-01-01 00:00:00.000000000"),
+                Some("2023-11-14 22:13:20.123456000"),
+                Some("1969-12-31 23:59:59.999999000")
+            ]
+        );
+        assert_eq!(texts(7)[1], Some("1970-01-01 00:00:00.000001000 +00:00"));
+        assert_eq!(texts(8), [Some("6162"), Some(""), Some("7A")]);
+        // Bytes read as text.
+        let as_text = parquet("f.parquet", &[batch], true, &|_| true).unwrap();
+        assert_eq!(as_text.values[8][0].as_deref(), Some("ab"));
+
+        // A timestamp that nanoseconds can't hold is an error, not NULL.
+        let far: ArrayRef = Arc::new(TimestampMicrosecondArray::from(vec![
+            253_402_214_400_000_000,
+        ]));
+        let far = RecordBatch::try_from_iter(vec![("t", far)]).unwrap();
+        assert_eq!(
+            parquet("f.parquet", &[far], false, &|_| true)
+                .unwrap_err()
+                .code,
+            "SNOWMOCK-0001"
+        );
+
+        // A nested value has no text form; it is read as a value (`records.rs`).
+        let list: ArrayRef = Arc::new(ListArray::from_iter_primitive::<Int32Type, _, _>(vec![
+            Some(vec![Some(1)]),
+        ]));
+        let nested = RecordBatch::try_from_iter(vec![("l", list)]).unwrap();
+        assert_eq!(
+            parquet("f.parquet", &[nested], false, &|_| true)
+                .unwrap_err()
+                .code,
+            "SNOWMOCK-0001"
+        );
+        assert_eq!(parquet("f.parquet", &[], false, &|_| true).unwrap().rows, 0);
+    }
+
+    #[test]
+    fn parquet_types_as_infer_schema_shows_them() {
+        let ty = |ty: DataType| parquet_type(&ty, true);
+        assert_eq!(ty(DataType::Int32).as_deref(), Some("NUMBER(38, 0)"));
+        assert_eq!(ty(DataType::Float64).as_deref(), Some("REAL"));
+        assert_eq!(
+            ty(DataType::Decimal128(10, 2)).as_deref(),
+            Some("NUMBER(10, 2)")
+        );
+        assert_eq!(ty(DataType::Utf8).as_deref(), Some("TEXT"));
+        assert_eq!(ty(DataType::Date32).as_deref(), Some("DATE"));
+        assert_eq!(
+            ty(DataType::Timestamp(TimeUnit::Microsecond, None)).as_deref(),
+            Some("TIMESTAMP_NTZ")
+        );
+        assert_eq!(
+            ty(DataType::Timestamp(
+                TimeUnit::Microsecond,
+                Some("UTC".into())
+            ))
+            .as_deref(),
+            Some("TIMESTAMP_LTZ")
+        );
+        assert_eq!(ty(DataType::Duration(TimeUnit::Second)), None);
+        assert_eq!(ty(DataType::Null), None);
+        let items = DataType::new_list(DataType::Int64, true);
+        assert_eq!(ty(items).as_deref(), Some("VARIANT"));
+        // Bytes are what the file format's BINARY_AS_TEXT makes of them.
+        assert_eq!(ty(DataType::Binary).as_deref(), Some("TEXT"));
+        assert_eq!(
+            parquet_type(&DataType::Binary, false).as_deref(),
+            Some("BINARY")
+        );
+    }
+
+    fn gzip(bytes: &[u8]) -> Vec<u8> {
+        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        enc.write_all(bytes).unwrap();
+        enc.finish().unwrap()
+    }
+
+    #[test]
+    fn text_is_decompressed_and_loses_its_byte_order_mark() {
+        assert_eq!(
+            text("a.csv.gz", gzip(b"1,2\n"), Compression::Auto).unwrap(),
+            "1,2\n"
+        );
+        assert_eq!(
+            text("a.csv", gzip(b"1,2\n"), Compression::Auto).unwrap(),
+            "1,2\n"
+        );
+        assert_eq!(
+            text("a.csv", gzip(b"1,2\n"), Compression::Gzip).unwrap(),
+            "1,2\n"
+        );
+        assert_eq!(
+            text("a.csv", b"1,2\n".to_vec(), Compression::Auto).unwrap(),
+            "1,2\n"
+        );
+        assert_eq!(
+            text("a.csv", b"\xef\xbb\xbf1,2\n".to_vec(), Compression::None).unwrap(),
+            "1,2\n"
+        );
+        let not_gzip = text("a.csv", b"1,2\n".to_vec(), Compression::Gzip).unwrap_err();
+        assert_eq!(
+            (not_gzip.code.as_str(), not_gzip.message.as_str()),
+            (
+                "100079",
+                "Invalid data encountered during decompression for file: 'a.csv',compression type used: 'GZIP', cause: 'data error'"
+            )
+        );
+        assert_eq!(
+            text("a.csv.bz2", b"BZh".to_vec(), Compression::Auto)
+                .unwrap_err()
+                .code,
+            "SNOWMOCK-0001"
+        );
+        assert_eq!(
+            text("a.csv", vec![0xff, 0xfe, 0x00], Compression::None)
+                .unwrap_err()
+                .code,
+            "SNOWMOCK-0001"
+        );
+    }
+}

@@ -1,11 +1,13 @@
 //! CREATE, DROP and ALTER for databases, schemas and tables.
 
-use snowmock_catalog::{ColumnDef, CreateMode, TableKind};
+use snowmock_catalog::{ColumnDef, CreateMode, Identity, TableKind, sequence};
 use snowmock_core::{SfError, SfResult, SfType, Value};
 use sqlparser::ast::{
-    AlterTableOperation, ColumnOption, CommentDef, CreateTable, CreateTableLikeKind,
-    CreateTableOptions, Expr, Ident, ObjectName, ObjectType, Query, RenameTableNameKind,
-    SchemaName, SelectItem, SetExpr, SqlOption, Statement, TableConstraint, UnaryOperator,
+    AlterTable, AlterTableOperation, ColumnOption, CommentDef, ConstraintReferenceMatchKind,
+    CreateTable, CreateTableLikeKind, CreateTableOptions, Expr, ForeignKeyConstraint, Ident,
+    IdentityPropertyFormatKind, IdentityPropertyKind, IdentityPropertyOrder, IndexColumn,
+    ObjectName, ObjectType, Query, ReferentialAction, RenameTableNameKind, SchemaName, SelectItem,
+    SetExpr, SqlOption, Statement, TableConstraint, UnaryOperator,
 };
 use sqlparser::dialect::SnowflakeDialect;
 use sqlparser::tokenizer::{Token, Tokenizer};
@@ -14,14 +16,18 @@ use crate::names::{ObjName, canon, obj_name};
 use crate::print::sql_text;
 use crate::select::literal;
 use crate::types::sf_type;
-use crate::{Compiled, DropKind, SqlQuery, TableChange, not_supported};
+use crate::{Compiled, DropKind, NewConstraint, NewKey, SqlQuery, TableChange, not_supported};
 
-fn mode(or_replace: bool, if_not_exists: bool) -> SfResult<CreateMode> {
+/// What a `CREATE` does with an object that exists.
+///
+/// # Errors
+/// `001004` for both clauses (recorded 2026-12-26 for a table and a view).
+pub(crate) fn mode(or_replace: bool, if_not_exists: bool) -> SfResult<CreateMode> {
     match (or_replace, if_not_exists) {
         (true, true) => Err(SfError::new(
-            "001003",
-            "42000",
-            "SQL compilation error:\nOR REPLACE and IF NOT EXISTS cannot be used together.",
+            "001004",
+            "0A000",
+            "SQL compilation error:\noptions IF NOT EXISTS and OR REPLACE are incompatible.",
         )),
         (true, false) => Ok(CreateMode::Replace),
         (false, true) => Ok(CreateMode::IfNotExists),
@@ -103,22 +109,46 @@ fn check_added_default(col: &ColumnDef, expr: &Expr) -> SfResult<()> {
 }
 
 fn column(def: &sqlparser::ast::ColumnDef) -> SfResult<ColumnDef> {
-    let mut col = ColumnDef::new(canon(&def.name), sf_type(&def.data_type.to_string())?);
+    let declared = def.data_type.to_string();
+    let mut col = ColumnDef::new(canon(&def.name), sf_type(&declared)?);
+    // The parser prints `NUMBER(10, 2)`, Snowflake `NUMBER(10,2)`.
+    col.declared = Some(declared.to_uppercase().replace(", ", ","));
     for opt in &def.options {
         match &opt.option {
             ColumnOption::Null => col.nullable = true,
             ColumnOption::NotNull => col.nullable = false,
+            ColumnOption::Default(_) if col.default.is_some() || col.identity.is_some() => {
+                return Err(two_defaults(&col));
+            }
             ColumnOption::Default(expr) => col.default = Some(sql_text(expr.clone())),
             ColumnOption::PrimaryKey(_) => {
                 col.primary_key = true;
                 col.nullable = false;
             }
             ColumnOption::Unique(_) => col.unique = true,
+            // A key of the table (`inline_constraints`).
+            ColumnOption::ForeignKey(_) => {}
             ColumnOption::Comment(c) => col.comment = Some(c.clone()),
+            ColumnOption::Identity(kind) => {
+                if col.default.is_some() || col.identity.is_some() {
+                    return Err(two_defaults(&col));
+                }
+                col.identity = Some(identity(kind)?);
+            }
             other => {
                 return Err(SfError::not_supported(format!("column option '{other}'")));
             }
         }
+    }
+    if col.identity.is_some() && !matches!(col.ty, SfType::Number { .. } | SfType::Float) {
+        return Err(SfError::new(
+            "002261",
+            "0A000",
+            format!(
+                "SQL compilation error: Autoincrement/Identity is not supported on non-numeric column '{} {}'.",
+                col.name, col.ty
+            ),
+        ));
     }
     Ok(col)
 }
@@ -134,8 +164,7 @@ fn table_kind(ct: &CreateTable) -> TableKind {
 }
 
 /// The clauses of a `CREATE TABLE ... AS` or `... LIKE` that would change the
-/// table and that snowmock doesn't model. `COPY GRANTS` is accepted: there
-/// are no grants to copy.
+/// table and that snowmock doesn't model.
 fn reject_table_clauses(ct: &CreateTable, form: &str) -> SfResult<()> {
     let clause = if ct.cluster_by.is_some() {
         "CLUSTER BY"
@@ -161,6 +190,9 @@ fn reject_table_clauses(ct: &CreateTable, form: &str) -> SfResult<()> {
         "ENABLE_SCHEMA_EVOLUTION"
     } else if ct.volatile {
         "VOLATILE"
+    } else if ct.copy_grants {
+        // The grants on a replaced table are dropped with it.
+        "COPY GRANTS"
     } else if has_other_options(ct) {
         "table options other than COMMENT"
     } else {
@@ -183,31 +215,16 @@ fn has_other_options(ct: &CreateTable) -> bool {
 }
 
 /// Whether the SELECT list that names a query's columns has an item that is
-/// neither a column nor aliased.
+/// neither a column nor aliased. In a set operation, a subquery or a CTE such
+/// an item is fine: the column gets the name it has there.
 fn has_unnamed_item(body: &SetExpr) -> bool {
     match body {
         SetExpr::Select(select) => select.projection.iter().any(
             |item| matches!(item, SelectItem::UnnamedExpr(e) if crate::query::column_ref(e).is_none()),
         ),
         SetExpr::Query(query) => has_unnamed_item(&query.body),
-        SetExpr::SetOperation { left, .. } => has_unnamed_item(left),
         _ => false,
     }
-}
-
-/// The `COMMENT = '...'` of a `CREATE TABLE ... AS` or `... LIKE`, which the
-/// parser keeps among the table's options.
-fn table_comment(ct: &CreateTable) -> Option<String> {
-    let (CreateTableOptions::Plain(options) | CreateTableOptions::With(options)) =
-        &ct.table_options
-    else {
-        return ct.comment.as_ref().map(comment_text);
-    };
-    let comment = options.iter().find_map(|option| match option {
-        SqlOption::Comment(comment) => Some(comment_text(comment)),
-        _ => None,
-    });
-    comment.or_else(|| ct.comment.as_ref().map(comment_text))
 }
 
 /// A `CREATE TABLE name (a, b) ... AS <query>` without its list of names, and
@@ -330,8 +347,7 @@ fn create_table_as(
             return Err(duplicate_column(name));
         }
     }
-    // Snowflake wants a name it can use as written for every column (the
-    // code and the message are not recorded).
+    // Snowflake wants a name for every column (recorded 2026-12-26).
     if names.is_empty() && has_unnamed_item(&query.body) {
         return Err(SfError::new(
             "002022",
@@ -351,12 +367,172 @@ fn create_table_as(
 }
 
 /// `002025` / `42S21`: a table can't have two columns of one name.
-pub(crate) fn duplicate_column(name: &str) -> SfError {
+#[must_use]
+pub fn duplicate_column(name: &str) -> SfError {
     SfError::new(
         "002025",
         "42S21",
         format!("SQL compilation error:\nduplicate column name '{name}'"),
     )
+}
+
+/// `002092`: a column has one default, and `AUTOINCREMENT` counts as one
+/// (recorded 2026-12-25).
+fn two_defaults(col: &ColumnDef) -> SfError {
+    SfError::new(
+        "002092",
+        "42601",
+        format!(
+            "SQL compilation error: \nMultiple DEFAULT or AUTOINCREMENT expressions declared for column {}.",
+            col.name
+        ),
+    )
+}
+
+/// The start or the increment (`key`) of an identity column: a whole number
+/// written as a literal, with a minus sign or without.
+fn identity_number(expr: &Expr, key: &str) -> SfResult<i64> {
+    let (sign, digits) = match expr {
+        Expr::UnaryOp {
+            op: UnaryOperator::Minus,
+            expr,
+        } => ("-", expr.as_ref()),
+        other => ("", other),
+    };
+    let text = match digits {
+        Expr::Value(v) => match &v.value {
+            sqlparser::ast::Value::Number(n, _) if n.bytes().all(|b| b.is_ascii_digit()) => {
+                format!("{sign}{n}")
+            }
+            _ => String::new(),
+        },
+        _ => String::new(),
+    };
+    if text.is_empty() {
+        return Err(SfError::new(
+            "001003",
+            "42000",
+            format!("SQL compilation error:\nsyntax error unexpected '{expr}'."),
+        ));
+    }
+    sequence::parse_integer(key, &text)
+}
+
+/// `AUTOINCREMENT` and `IDENTITY` are the same thing: `(start, step)`,
+/// `START n INCREMENT n` or neither (1 and 1), then `ORDER` or `NOORDER`.
+fn identity(kind: &IdentityPropertyKind) -> SfResult<Identity> {
+    let (IdentityPropertyKind::Autoincrement(property) | IdentityPropertyKind::Identity(property)) =
+        kind;
+    let (start, increment) = match &property.parameters {
+        Some(
+            IdentityPropertyFormatKind::FunctionCall(p)
+            | IdentityPropertyFormatKind::StartAndIncrement(p),
+        ) => (
+            identity_number(&p.seed, sequence::START)?,
+            identity_number(&p.increment, sequence::INCREMENT)?,
+        ),
+        None => (1, 1),
+    };
+    if increment == 0 {
+        return Err(sequence::zero_increment());
+    }
+    Ok(Identity {
+        start,
+        increment,
+        order: property
+            .order
+            .as_ref()
+            .map(|order| matches!(order, IdentityPropertyOrder::Order)),
+        next: start,
+    })
+}
+
+/// `COMMENT = '...'` of a table, which the parser keeps among the options.
+fn table_comment(ct: &CreateTable) -> Option<String> {
+    let options: &[SqlOption] = match &ct.table_options {
+        CreateTableOptions::Plain(options) => options,
+        _ => &[],
+    };
+    let written = options.iter().find_map(|option| match option {
+        SqlOption::Comment(comment) => Some(comment),
+        _ => None,
+    });
+    written.or(ct.comment.as_ref()).map(comment_text)
+}
+
+/// The columns of a `PRIMARY KEY (…)` or `UNIQUE (…)`.
+fn key_columns(columns: &[IndexColumn]) -> SfResult<Vec<String>> {
+    columns
+        .iter()
+        .map(|c| match &c.column.expr {
+            Expr::Identifier(id) => Ok(canon(id)),
+            other => Err(SfError::not_supported(format!("constraint on '{other}'"))),
+        })
+        .collect()
+}
+
+/// A foreign key over `columns`.
+fn foreign_key(key: &ForeignKeyConstraint, columns: Vec<String>) -> SfResult<NewConstraint> {
+    let default_rule =
+        |rule: &Option<ReferentialAction>| matches!(rule, None | Some(ReferentialAction::NoAction));
+    let kept = default_rule(&key.on_delete)
+        && default_rule(&key.on_update)
+        && matches!(
+            key.match_kind,
+            None | Some(ConstraintReferenceMatchKind::Full)
+        );
+    Ok(NewConstraint {
+        name: key.name.as_ref().map(canon),
+        kind: NewKey::Foreign {
+            table: obj_name(&key.foreign_table, 3)?,
+            columns: key.referred_columns.iter().map(canon).collect(),
+            kept,
+        },
+        columns,
+    })
+}
+
+/// A constraint of a table, in `CREATE TABLE` or `ALTER TABLE ... ADD`.
+fn table_constraint(constraint: &TableConstraint) -> SfResult<NewConstraint> {
+    let (name, kind, columns) = match constraint {
+        TableConstraint::PrimaryKey(key) => (&key.name, NewKey::Primary, &key.columns),
+        TableConstraint::Unique(key) => (&key.name, NewKey::Unique, &key.columns),
+        TableConstraint::ForeignKey(key) => {
+            return foreign_key(key, key.columns.iter().map(canon).collect());
+        }
+        other => {
+            return Err(SfError::not_supported(format!(
+                "table constraint '{other}'"
+            )));
+        }
+    };
+    Ok(NewConstraint {
+        name: name.as_ref().map(canon),
+        kind,
+        columns: key_columns(columns)?,
+    })
+}
+
+/// The keys that a column's definition gives the table.
+fn inline_constraints(
+    def: &sqlparser::ast::ColumnDef,
+    column: &str,
+) -> SfResult<Vec<NewConstraint>> {
+    let mut found = Vec::new();
+    for option in &def.options {
+        let kind = match &option.option {
+            ColumnOption::PrimaryKey(_) => NewKey::Primary,
+            ColumnOption::Unique(_) => NewKey::Unique,
+            ColumnOption::ForeignKey(key) => foreign_key(key, Vec::new())?.kind,
+            _ => continue,
+        };
+        found.push(NewConstraint {
+            name: option.name.as_ref().map(canon),
+            kind,
+            columns: vec![column.to_string()],
+        });
+    }
+    Ok(found)
 }
 
 fn create_table(ct: &CreateTable, sql: &str, names: &[String]) -> SfResult<Compiled> {
@@ -392,38 +568,38 @@ fn create_table(ct: &CreateTable, sql: &str, names: &[String]) -> SfResult<Compi
             source: obj_name(&like.name, 3)?,
         });
     }
+    // The grants on a replaced table are dropped with it (docs/internals/grants.md).
+    if ct.copy_grants {
+        return Err(SfError::not_supported("CREATE TABLE ... COPY GRANTS"));
+    }
     let mut columns = ct
         .columns
         .iter()
         .map(column)
         .collect::<SfResult<Vec<_>>>()?;
+    let mut constraints: Vec<NewConstraint> = Vec::new();
+    for (def, column) in ct.columns.iter().zip(&columns) {
+        constraints.extend(inline_constraints(def, &column.name)?);
+    }
     for constraint in &ct.constraints {
-        let (cols, pk) = match constraint {
-            TableConstraint::PrimaryKey(pk) => (&pk.columns, true),
-            TableConstraint::Unique(u) => (&u.columns, false),
-            other => {
-                return Err(SfError::not_supported(format!(
-                    "table constraint '{other}'"
-                )));
-            }
-        };
-        for ic in cols {
-            let name = match &ic.column.expr {
-                sqlparser::ast::Expr::Identifier(i) => canon(i),
-                other => return Err(SfError::not_supported(format!("constraint on '{other}'"))),
-            };
-            let col = columns.iter_mut().find(|c| c.name == name).ok_or_else(|| {
+        constraints.push(table_constraint(constraint)?);
+    }
+    for constraint in &constraints {
+        for name in &constraint.columns {
+            let column = columns.iter_mut().find(|c| c.name == *name).ok_or_else(|| {
                 SfError::new(
                     "000904",
                     "42000",
                     format!("SQL compilation error: error line 0 at position 0\ninvalid identifier '{name}'"),
                 )
             })?;
-            if pk {
-                col.primary_key = true;
-                col.nullable = false;
-            } else {
-                col.unique = true;
+            match constraint.kind {
+                NewKey::Primary => {
+                    column.primary_key = true;
+                    column.nullable = false;
+                }
+                NewKey::Unique => column.unique = true,
+                NewKey::Foreign { .. } => {}
             }
         }
     }
@@ -432,7 +608,8 @@ fn create_table(ct: &CreateTable, sql: &str, names: &[String]) -> SfResult<Compi
         mode: mode(ct.or_replace, ct.if_not_exists)?,
         kind: table_kind(ct),
         columns,
-        comment: ct.comment.as_ref().map(comment_text),
+        constraints,
+        comment: table_comment(ct),
     })
 }
 
@@ -450,6 +627,87 @@ fn single(names: &[ObjectName], max_parts: usize) -> SfResult<ObjName> {
             "dropping several objects in one statement",
         )),
     }
+}
+
+/// `RENAME TO` stands alone in a statement (recorded on Snowflake).
+fn check_rename_alone(changes: &[TableChange]) -> SfResult<()> {
+    let renames = |c: &TableChange| matches!(c, TableChange::RenameTo(_));
+    if changes.len() > 1 && changes.iter().any(renames) {
+        return Err(SfError::new(
+            "001003",
+            "42000",
+            "SQL compilation error:\nsyntax error unexpected 'RENAME'.",
+        ));
+    }
+    Ok(())
+}
+
+/// The column of `ALTER TABLE ... ADD COLUMN`, checked.
+fn added_column(def: &sqlparser::ast::ColumnDef) -> SfResult<ColumnDef> {
+    let column = column(def)?;
+    for opt in &def.options {
+        // One that reads a sequence is checked with the table at hand: it is
+        // allowed while the table is empty.
+        if let ColumnOption::Default(expr) = &opt.option
+            && crate::sequence::candidates(expr).is_empty()
+        {
+            check_added_default(&column, expr)?;
+        }
+    }
+    Ok(column)
+}
+
+/// `ALTER TABLE` with one change or more.
+fn alter_table(alter: &AlterTable) -> SfResult<Compiled> {
+    let mut changes = Vec::new();
+    for op in &alter.operations {
+        changes.push(match op {
+            AlterTableOperation::AddColumn {
+                column_def,
+                if_not_exists,
+                ..
+            } => {
+                let column = added_column(column_def)?;
+                let keys = inline_constraints(column_def, &column.name)?;
+                TableChange::AddColumn {
+                    column,
+                    keys,
+                    if_not_exists: *if_not_exists,
+                }
+            }
+            AlterTableOperation::AddConstraint {
+                constraint,
+                not_valid: false,
+            } => TableChange::AddConstraint(table_constraint(constraint)?),
+            AlterTableOperation::DropConstraint {
+                name,
+                if_exists: false,
+                ..
+            } => TableChange::DropConstraint(Some(canon(name))),
+            AlterTableOperation::DropPrimaryKey { .. } => TableChange::DropConstraint(None),
+            AlterTableOperation::DropColumn {
+                column_names,
+                if_exists,
+                ..
+            } => TableChange::DropColumns {
+                names: column_names.iter().map(canon).collect(),
+                if_exists: *if_exists,
+            },
+            AlterTableOperation::RenameTable { table_name } => {
+                let (RenameTableNameKind::To(n) | RenameTableNameKind::As(n)) = table_name;
+                TableChange::RenameTo(obj_name(n, 3)?)
+            }
+            other => {
+                return Err(SfError::not_supported(format!("ALTER TABLE ... {other}")));
+            }
+        });
+    }
+    check_rename_alone(&changes)?;
+    Ok(Compiled::AlterTable {
+        name: obj_name(&alter.name, 3)?,
+        if_exists: alter.if_exists,
+        changes,
+    })
 }
 
 /// Compiles the DDL statements snowmock supports, or returns `None` for others.
@@ -512,49 +770,7 @@ pub(crate) fn compile(
                 if_exists: *if_exists,
             })
         }
-        Statement::AlterTable(alter) => (|| {
-            let mut changes = Vec::new();
-            for op in &alter.operations {
-                changes.push(match op {
-                    AlterTableOperation::AddColumn {
-                        column_def,
-                        if_not_exists,
-                        ..
-                    } => {
-                        let column = column(column_def)?;
-                        for opt in &column_def.options {
-                            if let ColumnOption::Default(expr) = &opt.option {
-                                check_added_default(&column, expr)?;
-                            }
-                        }
-                        TableChange::AddColumn {
-                            column,
-                            if_not_exists: *if_not_exists,
-                        }
-                    }
-                    AlterTableOperation::DropColumn {
-                        column_names,
-                        if_exists,
-                        ..
-                    } => TableChange::DropColumns {
-                        names: column_names.iter().map(canon).collect(),
-                        if_exists: *if_exists,
-                    },
-                    AlterTableOperation::RenameTable { table_name } => {
-                        let (RenameTableNameKind::To(n) | RenameTableNameKind::As(n)) = table_name;
-                        TableChange::RenameTo(obj_name(n, 3)?)
-                    }
-                    other => {
-                        return Err(SfError::not_supported(format!("ALTER TABLE ... {other}")));
-                    }
-                });
-            }
-            Ok(Compiled::AlterTable {
-                name: obj_name(&alter.name, 3)?,
-                if_exists: alter.if_exists,
-                changes,
-            })
-        })(),
+        Statement::AlterTable(alter) => alter_table(alter),
         _ => return None,
     })
 }

@@ -1,0 +1,177 @@
+> CREATE OR REPLACE TABLE ~b (x BINARY)
+ok
+
+> CREATE OR REPLACE TABLE ~b2 (x BINARY(2))
+ok
+
+> CREATE OR REPLACE TABLE ~src (v VARCHAR)
+ok
+
+> INSERT INTO ~src VALUES ('4142')
+[{"#rows inserted":1}]
+
+> INSERT INTO ~b VALUES ('4142')
+[{"#rows inserted":1}]
+
+> INSERT INTO ~b VALUES ('aB'), (NULL), ('')
+[{"#rows inserted":3}]
+
+> INSERT INTO ~b SELECT '4344'
+[{"#rows inserted":1}]
+
+> INSERT INTO ~b SELECT v FROM ~src
+[{"#rows inserted":1}]
+
+> INSERT INTO ~b VALUES (x'4546')
+[{"#rows inserted":1}]
+
+> INSERT INTO ~b VALUES ('4748'::BINARY)
+[{"#rows inserted":1}]
+
+> INSERT INTO ~b VALUES (x'50'), (x'5152')
+[{"#rows inserted":2}]
+
+> INSERT INTO ~b VALUES ('53'), (x'54')
+ERR 2013 22000 SQL compilation error:
+Invalid data type [BINARY(1)] in VALUES clause
+
+> SELECT x::VARCHAR v FROM ~b ORDER BY v
+[{"V":""},{"V":"4142"},{"V":"4142"},{"V":"4344"},{"V":"4546"},{"V":"4748"},{"V":"50"},{"V":"5152"},{"V":"AB"},{"V":null}]
+
+> INSERT INTO ~b VALUES ('xyz')
+ERR 100115 22000 DML operation to table ~B failed on column X with error: The following string is not a legal hex-encoded value: 'xyz'
+
+> INSERT INTO ~b VALUES ('414')
+ERR 100115 22000 DML operation to table ~B failed on column X with error: The following string is not a legal hex-encoded value: '414'
+
+> INSERT INTO ~b VALUES ('41 42')
+ERR 100115 22000 DML operation to table ~B failed on column X with error: The following string is not a legal hex-encoded value: '41 42'
+
+> INSERT INTO ~b SELECT 'zz'
+ERR 100115 22000 DML operation to table ~B failed on column X with error: The following string is not a legal hex-encoded value: 'zz'
+
+> INSERT INTO ~b2 VALUES ('abCDef')
+ERR 100145 22000 DML operation to table ~B2 failed on column X with error: Binary value 'ABCDEF' is too long and would be truncated
+
+> INSERT INTO ~b2 SELECT '414243'
+ERR 100145 22000 DML operation to table ~B2 failed on column X with error: Binary value '414243' is too long and would be truncated
+
+> INSERT INTO ~b2 VALUES (x'414243')
+ERR 100145 22000 DML operation to table ~B2 failed on column X with error: Binary value '414243' is too long and would be truncated
+
+> INSERT INTO ~b VALUES (1)
+ERR 2023 22000 SQL compilation error:
+Expression type does not match column data type, expecting BINARY(8388608) but got NUMBER(1,0) for column X
+snowmock: ERR 2023 22000 SQL compilation error:
+Expression type does not match column data type, expecting BINARY(8388608) but got NUMBER(38,0) for column X
+
+> UPDATE ~b SET x = '60' WHERE x = x'50'
+[{"#multi-joined rows updated":0,"#rows updated":1}]
+
+> UPDATE ~b SET x = '6' WHERE x = x'60'
+ERR 100115 22000 DML operation to table ~B failed on column X with error: The following string is not a legal hex-encoded value: '6'
+
+> MERGE INTO ~b2 t USING (SELECT '4647' v) s ON FALSE WHEN NOT MATCHED THEN INSERT VALUES (s.v)
+[{"#rows inserted":1}]
+
+> SELECT x::VARCHAR v FROM ~b ORDER BY v
+[{"V":""},{"V":"4142"},{"V":"4142"},{"V":"4344"},{"V":"4546"},{"V":"4748"},{"V":"5152"},{"V":"60"},{"V":"AB"},{"V":null}]
+
+> SELECT x::VARCHAR v FROM ~b2
+[{"V":"4647"}]
+
+> CREATE OR REPLACE TABLE ~n (x BINARY)
+ok
+
+> CREATE OR REPLACE TABLE ~w (a VARCHAR)
+ok
+
+> INSERT INTO ~n VALUES (12)
+ERR 2023 22000 SQL compilation error:
+Expression type does not match column data type, expecting BINARY(8388608) but got NUMBER(2,0) for column X
+snowmock: ERR 2023 22000 SQL compilation error:
+Expression type does not match column data type, expecting BINARY(8388608) but got NUMBER(38,0) for column X
+
+> INSERT INTO ~n VALUES (1234), (NULL)
+ERR 2023 22000 SQL compilation error:
+Expression type does not match column data type, expecting BINARY(8388608) but got NUMBER(4,0) for column X
+snowmock: ERR 2023 22000 SQL compilation error:
+Expression type does not match column data type, expecting BINARY(8388608) but got NUMBER(38,0) for column X
+
+> INSERT INTO ~n VALUES ('41'), (12)
+ERR 2023 22000 SQL compilation error:
+Expression type does not match column data type, expecting BINARY(8388608) but got NUMBER(2,0) for column X
+snowmock: ERR 2023 22000 SQL compilation error:
+Expression type does not match column data type, expecting BINARY(8388608) but got NUMBER(38,0) for column X
+
+> INSERT INTO ~n VALUES (12), ('41')
+ERR 2023 22000 SQL compilation error:
+Expression type does not match column data type, expecting BINARY(8388608) but got NUMBER(2,0) for column X
+snowmock: ERR 2023 22000 SQL compilation error:
+Expression type does not match column data type, expecting BINARY(8388608) but got NUMBER(38,0) for column X
+
+> INSERT INTO ~n VALUES (x'41'), (12)
+ERR 2013 22000 SQL compilation error:
+Invalid data type [NUMBER(2,0)] in VALUES clause
+snowmock: ERR 2013 22000 SQL compilation error:
+Invalid data type [NUMBER(38,0)] in VALUES clause
+
+> INSERT INTO ~n VALUES (TRUE)
+ERR 2023 22000 SQL compilation error:
+Expression type does not match column data type, expecting BINARY(8388608) but got BOOLEAN for column X
+
+> INSERT INTO ~n VALUES (1.5::FLOAT)
+ERR 2023 22000 SQL compilation error:
+Expression type does not match column data type, expecting BINARY(8388608) but got FLOAT for column X
+
+> INSERT INTO ~n VALUES ('2020-01-02'::DATE)
+ERR 2023 22000 SQL compilation error:
+Expression type does not match column data type, expecting BINARY(8388608) but got DATE for column X
+
+> INSERT INTO ~n SELECT 12
+ERR 2023 22000 SQL compilation error:
+Expression type does not match column data type, expecting BINARY(8388608) but got NUMBER(2,0) for column X
+snowmock: ERR 2023 22000 SQL compilation error:
+Expression type does not match column data type, expecting BINARY(8388608) but got NUMBER(38,0) for column X
+
+> INSERT INTO ~n VALUES (x'41'), (NULL::VARCHAR)
+ERR 2013 22000 SQL compilation error:
+Invalid data type [VARCHAR(134217728)] in VALUES clause
+
+> INSERT INTO ~n VALUES (x'42'), ('43')
+ERR 2013 22000 SQL compilation error:
+Invalid data type [VARCHAR(2)] in VALUES clause
+
+> INSERT INTO ~n VALUES (NULL::VARCHAR), ('44')
+[{"#rows inserted":2}]
+
+> INSERT INTO ~n VALUES (IFF(CURRENT_TIMESTAMP()::DATE > '2020-01-01', x'3431', x'42'))
+[{"#rows inserted":1}]
+
+> SELECT x::VARCHAR v FROM ~n ORDER BY v
+[{"V":"3431"},{"V":"44"},{"V":null}]
+
+> INSERT INTO ~w VALUES (x'41')
+ERR 2023 22000 SQL compilation error:
+Expression type does not match column data type, expecting VARCHAR(16777216) but got BINARY(1) for column A
+snowmock: ERR 2023 22000 SQL compilation error:
+Expression type does not match column data type, expecting VARCHAR(16777216) but got BINARY(8388608) for column A
+
+> INSERT INTO ~w VALUES (x'41'), (NULL)
+ERR 2023 22000 SQL compilation error:
+Expression type does not match column data type, expecting VARCHAR(16777216) but got BINARY(1) for column A
+snowmock: ERR 2023 22000 SQL compilation error:
+Expression type does not match column data type, expecting VARCHAR(16777216) but got BINARY(8388608) for column A
+
+> INSERT INTO ~w VALUES (x'ff'), (NULL)
+ERR 2023 22000 SQL compilation error:
+Expression type does not match column data type, expecting VARCHAR(16777216) but got BINARY(1) for column A
+snowmock: ERR 2023 22000 SQL compilation error:
+Expression type does not match column data type, expecting VARCHAR(16777216) but got BINARY(8388608) for column A
+
+> INSERT INTO ~w SELECT x'41'
+ERR 2023 22000 SQL compilation error:
+Expression type does not match column data type, expecting VARCHAR(16777216) but got BINARY(1) for column A
+
+> SELECT a FROM ~w ORDER BY a
+[]

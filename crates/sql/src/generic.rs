@@ -22,17 +22,17 @@
 
 use std::collections::BTreeMap;
 
-use snowmock_catalog::CreateMode;
 use snowmock_catalog::object_types::{self, ObjectType, Verb};
-use snowmock_catalog::show::ShowFilter;
-use snowmock_core::{Ident, SfError, SfResult};
+use snowmock_catalog::show::{ShowFilter, checked_limit};
+use snowmock_catalog::{routine, typed};
+use snowmock_core::{Ident, SfError, SfResult, SfType};
 use sqlparser::dialect::SnowflakeDialect;
 use sqlparser::tokenizer::{Location, Span, Token, Tokenizer};
 
 use crate::names::ObjName;
 use crate::types::sf_type;
-use crate::{Compiled, ParamScope, ShowScope};
-use crate::{session, variable};
+use crate::{Compiled, ParamScope, ShowColumnsIn as ColumnsOf, ShowScope, ShownKeys, TableChange};
+use crate::{grant, session, variable};
 
 /// Words that may sit between `CREATE [OR REPLACE]` and the object type.
 const MODIFIERS: &[&str] = &[
@@ -69,6 +69,13 @@ pub enum ObjectAlter {
     RenameTo(ObjName),
     /// `SET <KEY> = <value> ...` (`COMMENT` included)
     Set(BTreeMap<String, String>),
+    /// `CREATE OR ALTER`, with the options of the statement (`COMMENT`
+    /// included): the object gets them if it exists, and is created with them
+    /// if not. Sequences only.
+    CreateOrAlter(BTreeMap<String, String>),
+    /// `SET SECURE` (`true`) or `UNSET SECURE`, of a view, a function or a
+    /// procedure.
+    Secure(bool),
     /// `UNSET <KEY> [, ...]`
     Unset(Vec<String>),
     /// Any other action (`SUSPEND`, `RESUME`, `ADD ...`): accepted with no
@@ -77,7 +84,8 @@ pub enum ObjectAlter {
 }
 
 /// The parts of a statement after the verb, as a cursor over tokens.
-struct Cursor<'a> {
+#[derive(Clone)]
+pub(crate) struct Cursor<'a> {
     /// Every token, whitespace included (for keeping text as written).
     all: &'a [Token],
     /// Where each token of `all` is in the statement text.
@@ -86,7 +94,19 @@ struct Cursor<'a> {
     text: &'a str,
     /// Indexes of the meaningful (non-whitespace) tokens in `all`.
     idx: Vec<usize>,
-    pos: usize,
+    pub(crate) pos: usize,
+}
+
+/// A token as text. A quoted name reads back as the same name: the tokenizer's
+/// own form leaves out the second of two quotes. A string keeps that form, which
+/// the readers of stored options know (`stage.rs`, `information_schema.rs`).
+fn token_text(token: &Token) -> String {
+    match token {
+        Token::Word(w) if w.quote_style == Some('"') => {
+            format!("\"{}\"", w.value.replace('"', "\"\""))
+        }
+        other => other.to_string(),
+    }
 }
 
 impl<'a> Cursor<'a> {
@@ -106,15 +126,15 @@ impl<'a> Cursor<'a> {
         }
     }
 
-    fn peek_at(&self, ahead: usize) -> Option<&'a Token> {
+    pub(crate) fn peek_at(&self, ahead: usize) -> Option<&'a Token> {
         self.idx.get(self.pos + ahead).map(|&i| &self.all[i])
     }
 
-    fn peek(&self) -> Option<&'a Token> {
+    pub(crate) fn peek(&self) -> Option<&'a Token> {
         self.peek_at(0)
     }
 
-    fn next(&mut self) -> Option<&'a Token> {
+    pub(crate) fn next(&mut self) -> Option<&'a Token> {
         let t = self.peek();
         if t.is_some() {
             self.pos += 1;
@@ -122,12 +142,12 @@ impl<'a> Cursor<'a> {
         t
     }
 
-    fn done(&self) -> bool {
+    pub(crate) fn done(&self) -> bool {
         self.peek().is_none()
     }
 
     /// The upper-case keyword at `ahead`, if that token is an unquoted word.
-    fn word_at(&self, ahead: usize) -> Option<String> {
+    pub(crate) fn word_at(&self, ahead: usize) -> Option<String> {
         match self.peek_at(ahead) {
             Some(Token::Word(w)) if w.quote_style.is_none() => Some(w.value.to_ascii_uppercase()),
             _ => None,
@@ -145,7 +165,7 @@ impl<'a> Cursor<'a> {
     }
 
     /// Consumes `words` if they come next.
-    fn eat(&mut self, words: &[&str]) -> bool {
+    pub(crate) fn eat(&mut self, words: &[&str]) -> bool {
         let matches = words
             .iter()
             .enumerate()
@@ -157,14 +177,26 @@ impl<'a> Cursor<'a> {
     }
 
     /// Upper-case words from here on (stopping at the first non-word), for type lookup.
-    fn upcoming_words(&self) -> Vec<String> {
+    pub(crate) fn upcoming_words(&self) -> Vec<String> {
         (0..).map_while(|i| self.word_at(i)).take(6).collect()
+    }
+
+    /// The text from the current token to the end, written out from the tokens.
+    pub(crate) fn rest_text(&self) -> String {
+        self.idx.get(self.pos).map_or_else(String::new, |&start| {
+            self.all[start..]
+                .iter()
+                .map(token_text)
+                .collect::<String>()
+                .trim()
+                .to_string()
+        })
     }
 
     /// The text from the current token to the last one, exactly as written:
     /// cut from the statement, never written out again from the tokens, which
     /// have lost the quoting and the escapes of every string literal.
-    fn rest_text(&self) -> String {
+    fn written_text(&self) -> String {
         let (Some(first), Some(last)) = (
             self.idx.get(self.pos).and_then(|&i| self.spans.get(i)),
             self.idx.last().and_then(|&i| self.spans.get(i)),
@@ -187,10 +219,7 @@ impl<'a> Cursor<'a> {
                     depth -= 1;
                     if depth == 0 {
                         let end = self.idx[self.pos - 1];
-                        return Ok(self.all[start..=end]
-                            .iter()
-                            .map(ToString::to_string)
-                            .collect());
+                        return Ok(self.all[start..=end].iter().map(token_text).collect());
                     }
                 }
                 _ => {}
@@ -218,7 +247,7 @@ pub(crate) fn offset(text: &str, at: Location) -> usize {
     text.len()
 }
 
-fn syntax(detail: &str) -> SfError {
+pub(crate) fn syntax(detail: &str) -> SfError {
     SfError::new(
         "001003",
         "42000",
@@ -237,7 +266,7 @@ fn canon_word(t: &Token) -> Option<String> {
 }
 
 /// `a[.b[.c]]`, canonical.
-fn name(c: &mut Cursor<'_>, max_parts: usize) -> SfResult<ObjName> {
+pub(crate) fn name(c: &mut Cursor<'_>, max_parts: usize) -> SfResult<ObjName> {
     let mut parts = Vec::new();
     loop {
         let part = c
@@ -266,24 +295,42 @@ fn name(c: &mut Cursor<'_>, max_parts: usize) -> SfResult<ObjName> {
 
 /// Canonical argument types, `(NUMBER, VARCHAR)`. In CREATE each argument is
 /// `<name> <type> [DEFAULT ...]`; elsewhere it is just `<type>`.
-fn signature(c: &mut Cursor<'_>, named: bool) -> SfResult<String> {
+pub(crate) fn signature(c: &mut Cursor<'_>, named: bool) -> SfResult<String> {
+    Ok(arguments(c, named)?.0)
+}
+
+/// `<name> <type> ...` as the name and the rest. A quoted name can have spaces.
+fn named_argument(arg: &str) -> (&str, &str) {
+    let mut quoted = false;
+    let end = arg
+        .find(|c: char| {
+            // Two quotes in a quoted name end it and start it again.
+            quoted ^= c == '"';
+            !quoted && c.is_whitespace()
+        })
+        .unwrap_or(arg.len());
+    (&arg[..end], arg[end..].trim())
+}
+
+/// [`signature`], and with the names in front, `(X NUMBER, Y VARCHAR)`, when
+/// the arguments are `named`.
+fn arguments(c: &mut Cursor<'_>, named: bool) -> SfResult<(String, String)> {
     if c.peek() != Some(&Token::LParen) {
-        return Ok(String::new());
+        return Ok((String::new(), String::new()));
     }
     let group = c.group_text()?;
     let inner = &group[1..group.len() - 1];
-    let mut types = Vec::new();
+    let mut types: Vec<String> = Vec::new();
+    let mut with_names = Vec::new();
     for arg in split_top_level(inner) {
         let arg = arg.trim();
         if arg.is_empty() {
             continue;
         }
-        let ty_text = if named {
-            arg.split_once(char::is_whitespace)
-                .map_or("", |(_, t)| t)
-                .trim()
+        let (name, ty_text) = if named {
+            named_argument(arg)
         } else {
-            arg
+            ("", arg)
         };
         let ty_text =
             ty_text
@@ -307,8 +354,104 @@ fn signature(c: &mut Cursor<'_>, named: bool) -> SfResult<String> {
                     .to_string()
             },
         ));
+        if let (true, Some(ty)) = (named, types.last()) {
+            with_names.push(format!("{} {ty}", Ident::normalize(name).as_str()));
+        }
     }
-    Ok(format!("({})", types.join(", ")))
+    let list = |items: &[String]| format!("({})", items.join(", "));
+    Ok((list(&types), list(&with_names)))
+}
+
+/// A return type as Snowflake shows it: `INT` is `NUMBER(38,0)`, and a string
+/// without a length can have 128 MiB (recorded 2026-12-25).
+fn returned_type(written: &str) -> String {
+    match sf_type(written) {
+        Ok(SfType::Varchar { length: 16_777_216 }) if !written.contains('(') => {
+            "VARCHAR(134217728)".to_string()
+        }
+        Ok(ty) => ty.to_string(),
+        Err(_) => written.to_ascii_uppercase(),
+    }
+}
+
+/// What the text of a function or procedure after its arguments says about
+/// it, for `INFORMATION_SCHEMA`: the properties that
+/// [`snowmock_catalog::routine`] names, and the comment. Nothing is checked:
+/// the text is stored as written too.
+fn routine_details(mut c: Cursor<'_>) -> (BTreeMap<String, String>, Option<String>) {
+    let mut details = BTreeMap::new();
+    let mut comment = None;
+    let mut put = |key: &str, value: String| {
+        details.insert(key.to_string(), value);
+    };
+    while let Some(word) = c.word_at(0) {
+        c.pos += 1;
+        match word.as_str() {
+            "RETURNS" if c.eat(&["NULL"]) => put(routine::NULL_CALL, "FALSE".into()),
+            "STRICT" => put(routine::NULL_CALL, "FALSE".into()),
+            "RETURNS" if c.eat(&["TABLE"]) => {
+                let Ok((_, columns)) = arguments(&mut c, true) else {
+                    break;
+                };
+                put(routine::RETURNS, format!("TABLE {columns}"));
+            }
+            "RETURNS" => {
+                let mut ty = c.word_at(0).unwrap_or_default();
+                c.pos += 1;
+                // `DOUBLE PRECISION`, `TIMESTAMP WITH TIME ZONE`, ...
+                while let Some(more) = c.word_at(0).filter(|w| {
+                    [
+                        "PRECISION",
+                        "VARYING",
+                        "WITH",
+                        "WITHOUT",
+                        "LOCAL",
+                        "TIME",
+                        "ZONE",
+                    ]
+                    .contains(&w.as_str())
+                }) {
+                    ty = format!("{ty} {more}");
+                    c.pos += 1;
+                }
+                if c.peek() == Some(&Token::LParen) {
+                    ty += &c.group_text().unwrap_or_default();
+                }
+                put(routine::RETURNS, returned_type(&ty));
+            }
+            "LANGUAGE" => {
+                put(routine::LANGUAGE, c.word_at(0).unwrap_or_default());
+                c.pos += 1;
+            }
+            "VOLATILE" | "IMMUTABLE" => put(routine::VOLATILITY, word),
+            "MEMOIZABLE" => put(routine::MEMOIZABLE, "TRUE".into()),
+            "AS" => {
+                let body = match (c.peek(), c.peek_at(1)) {
+                    (Some(Token::SingleQuotedString(_) | Token::DollarQuotedString(_)), None) => {
+                        value(&mut c).unwrap_or_default()
+                    }
+                    _ => c.rest_text(),
+                };
+                put(routine::BODY, body);
+                break;
+            }
+            _ if c.peek() == Some(&Token::Eq) => {
+                c.pos += 1;
+                let Ok(value) = value(&mut c) else { break };
+                match word.as_str() {
+                    "COMMENT" => comment = Some(value),
+                    "HANDLER" => put(routine::HANDLER, value),
+                    "RUNTIME_VERSION" => put(routine::RUNTIME_VERSION, value),
+                    "PACKAGES" => put(routine::PACKAGES, value),
+                    _ => {}
+                }
+            }
+            // `NOT NULL`, `CALLED ON NULL INPUT`, `EXECUTE AS CALLER`, ...
+            "EXECUTE" => c.pos += 2,
+            _ => {}
+        }
+    }
+    (details, comment)
 }
 
 fn split_top_level(s: &str) -> Vec<&str> {
@@ -380,6 +523,88 @@ fn properties(c: &mut Cursor<'_>) -> SfResult<BTreeMap<String, String>> {
     Ok(props)
 }
 
+/// A whole number, with a minus sign or without, as written.
+fn integer(c: &mut Cursor<'_>) -> SfResult<String> {
+    let negative = c.peek() == Some(&Token::Minus);
+    if negative {
+        c.next();
+    }
+    match c.next() {
+        Some(Token::Number(n, _)) if n.contains(|c: char| !c.is_ascii_digit()) => {
+            Err(syntax(&format!("unexpected '{n}'")))
+        }
+        Some(Token::Number(n, _)) => Ok(if negative { format!("-{n}") } else { n.clone() }),
+        _ => Err(syntax("expected a number")),
+    }
+}
+
+/// An error of a sequence's option, with Snowflake's code and words (recorded
+/// 2026-12-25).
+fn sequence_error(code: &str, detail: &str) -> SfError {
+    SfError::new(code, "22023", format!("SQL compilation error:\n{detail}"))
+}
+
+/// The options of `CREATE SEQUENCE`, or of `ALTER SEQUENCE` when `altering`,
+/// to the end of the statement: `[WITH] [START [WITH] [=] n] [INCREMENT [BY]
+/// [=] n] [ORDER | NOORDER] [COMMENT = '...']`, in any order. A sequence's
+/// start can't be altered, so `START` is no option then (`001420`), nor is any
+/// other `KEY = value`. An option given twice is `001424`.
+///
+/// The properties are `START`, `INCREMENT`, `ORDER` (`TRUE` or `FALSE`) and
+/// `COMMENT`. Whether the numbers fit is checked where they are stored.
+fn sequence_options(c: &mut Cursor<'_>, altering: bool) -> SfResult<BTreeMap<String, String>> {
+    let mut props = BTreeMap::new();
+    if !altering {
+        let _ = c.eat(&["WITH"]);
+    }
+    while let Some(word) = c.word_at(0) {
+        let (key, value) = match word.as_str() {
+            "START" if altering => {
+                return Err(sequence_error(
+                    "001420",
+                    "invalid property 'SEQUENCE_START' for 'SEQUENCE'",
+                ));
+            }
+            "START" | "INCREMENT" => {
+                c.pos += 1;
+                let _ = c.eat(&[if word == "START" { "WITH" } else { "BY" }]);
+                if c.peek() == Some(&Token::Eq) {
+                    c.next();
+                }
+                (word, integer(c)?)
+            }
+            "ORDER" | "NOORDER" => {
+                c.pos += 1;
+                let order = if word == "ORDER" { "TRUE" } else { "FALSE" };
+                ("ORDER".to_string(), order.to_string())
+            }
+            "COMMENT" if c.peek_at(1) == Some(&Token::Eq) => {
+                c.pos += 2;
+                match c.next() {
+                    Some(Token::SingleQuotedString(text)) => (word, text.clone()),
+                    _ => return Err(syntax("expected a string after COMMENT =")),
+                }
+            }
+            _ if altering && c.peek_at(1) == Some(&Token::Eq) => {
+                return Err(sequence_error(
+                    "001420",
+                    &format!("invalid property '{word}' for 'SEQUENCE'"),
+                ));
+            }
+            _ => break,
+        };
+        if props.insert(key.clone(), value).is_some() {
+            let prefix = if key == "COMMENT" { "" } else { "SEQUENCE_" };
+            return Err(sequence_error(
+                "001424",
+                &format!("duplicate property '{prefix}{key}';"),
+            ));
+        }
+    }
+    end(c)?;
+    Ok(props)
+}
+
 fn type_after(c: &mut Cursor<'_>, verb: Verb) -> Option<SfResult<&'static ObjectType>> {
     let words = c.upcoming_words();
     let refs: Vec<&str> = words.iter().map(String::as_str).collect();
@@ -404,7 +629,7 @@ fn max_parts(ty: &ObjectType) -> usize {
     }
 }
 
-fn end(c: &Cursor<'_>) -> SfResult<()> {
+pub(crate) fn end(c: &Cursor<'_>) -> SfResult<()> {
     if c.done() {
         Ok(())
     } else {
@@ -412,7 +637,25 @@ fn end(c: &Cursor<'_>) -> SfResult<()> {
     }
 }
 
+/// `CREATE OR ALTER SEQUENCE <name> [options]`, after `CREATE OR ALTER
+/// SEQUENCE`.
+fn create_or_alter_sequence(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
+    let (ty, _) = object_types::by_name(&["SEQUENCE"])?;
+    Some((|| {
+        Ok(Compiled::AlterObject {
+            ty,
+            name: name(c, max_parts(ty))?,
+            signature: String::new(),
+            if_exists: false,
+            action: ObjectAlter::CreateOrAlter(sequence_options(c, false)?),
+        })
+    })())
+}
+
 fn create(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
+    if c.eat(&["OR", "ALTER", "SEQUENCE"]) {
+        return create_or_alter_sequence(c);
+    }
     let or_replace = c.eat(&["OR", "REPLACE"]);
     let mut modifiers = Vec::new();
     while let Some(w) = c.word_at(0).filter(|w| MODIFIERS.contains(&w.as_str())) {
@@ -425,28 +668,36 @@ fn create(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
     c.pos += n;
     Some((|| {
         let if_not_exists = c.eat(&["IF", "NOT", "EXISTS"]);
-        let mode = match (or_replace, if_not_exists) {
-            (true, true) => {
-                return Err(syntax(
-                    "OR REPLACE and IF NOT EXISTS cannot be used together",
-                ));
-            }
-            (true, false) => CreateMode::Replace,
-            (false, true) => CreateMode::IfNotExists,
-            (false, false) => CreateMode::Fail,
-        };
+        let mode = crate::ddl::mode(or_replace, if_not_exists)?;
         let obj = name(c, max_parts(ty))?;
-        let signature = if ty.signature {
-            signature(c, true)?
+        let (signature, arguments) = if ty.signature {
+            arguments(c, true)?
         } else {
-            String::new()
+            (String::new(), String::new())
         };
-        let mut properties = properties(c)?;
+        let mut properties = if ty.name == "SEQUENCE" {
+            sequence_options(c, false)?
+        } else {
+            properties(c)?
+        };
         if !modifiers.is_empty() {
             properties.insert("MODIFIERS".to_string(), modifiers.join(" "));
         }
-        let comment = properties.remove("COMMENT");
-        let definition = (!c.done()).then(|| c.rest_text());
+        let mut comment = properties.remove("COMMENT");
+        if ty.signature {
+            let (details, written) = routine_details(c.clone());
+            properties.extend(details);
+            properties.insert(routine::ARGUMENTS.to_string(), arguments);
+            comment = comment.or(written);
+        }
+        // A view's text is compiled again when it is read.
+        let definition = (!c.done()).then(|| {
+            if ty.name == "VIEW" {
+                c.written_text()
+            } else {
+                c.rest_text()
+            }
+        });
         Ok(Compiled::CreateObject {
             ty,
             name: obj,
@@ -511,7 +762,7 @@ pub(crate) fn view_parts(definition: &str) -> SfResult<(Vec<String>, String)> {
             None => syntax("a view needs AS and a query"),
         });
     }
-    Ok((columns, c.rest_text()))
+    Ok((columns, c.written_text()))
 }
 
 /// Whether `ALTER` is followed by `SESSION`, and not by the object type
@@ -520,7 +771,46 @@ fn is_session(c: &Cursor<'_>) -> bool {
     c.word_at(0).as_deref() == Some("SESSION") && c.word_at(1).as_deref() != Some("POLICY")
 }
 
+/// The types that `ALTER ... SET SECURE` is for.
+const SECURABLE: &[&str] = &[
+    "VIEW",
+    "MATERIALIZED VIEW",
+    "FUNCTION",
+    "EXTERNAL FUNCTION",
+    "PROCEDURE",
+];
+
+/// `ALTER TABLE [IF EXISTS] <t> RENAME CONSTRAINT <old> TO <new>`, after
+/// `ALTER`: sqlparser doesn't read it. `None` for any other statement.
+fn rename_constraint(c: &Cursor<'_>) -> Option<SfResult<Compiled>> {
+    let mut c = c.clone();
+    if !c.eat(&["TABLE"]) {
+        return None;
+    }
+    let if_exists = c.eat(&["IF", "EXISTS"]);
+    let table = name(&mut c, 3).ok()?;
+    if !c.eat(&["RENAME", "CONSTRAINT"]) {
+        return None;
+    }
+    Some((|| {
+        let old = name(&mut c, 1)?.last().to_string();
+        if !c.eat(&["TO"]) {
+            return Err(syntax("expected TO"));
+        }
+        let new = name(&mut c, 1)?.last().to_string();
+        end(&c)?;
+        Ok(Compiled::AlterTable {
+            name: table,
+            if_exists,
+            changes: vec![TableChange::RenameConstraint { old, new }],
+        })
+    })())
+}
+
 fn alter(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
+    if let Some(renamed) = rename_constraint(c) {
+        return Some(renamed);
+    }
     let ty = match type_after(c, Verb::Alter)? {
         Ok(ty) => ty,
         Err(e) => return Some(Err(e)),
@@ -537,6 +827,19 @@ fn alter(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
             let new = name(c, max_parts(ty))?;
             end(c)?;
             ObjectAlter::RenameTo(new)
+        } else if ty.name == "SEQUENCE" && c.word_at(0).as_deref() != Some("UNSET") {
+            let _ = c.eat(&["SET"]);
+            let props = sequence_options(c, true)?;
+            if props.is_empty() {
+                return Err(syntax("expected INCREMENT, ORDER, NOORDER or COMMENT"));
+            }
+            ObjectAlter::Set(props)
+        } else if SECURABLE.contains(&ty.name) && c.eat(&["SET", "SECURE"]) {
+            end(c)?;
+            ObjectAlter::Secure(true)
+        } else if SECURABLE.contains(&ty.name) && c.eat(&["UNSET", "SECURE"]) {
+            end(c)?;
+            ObjectAlter::Secure(false)
         } else if c.word_at(0).as_deref() == Some("SET") && matches!(c.peek_at(2), Some(Token::Eq))
         {
             c.pos += 1;
@@ -553,6 +856,9 @@ fn alter(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
                 }
             }
             end(c)?;
+            if ty.name == "SEQUENCE" && keys != ["COMMENT"] {
+                return Err(syntax("only COMMENT can be unset for a sequence"));
+            }
             ObjectAlter::Unset(keys)
         } else {
             ObjectAlter::Other(c.rest_text())
@@ -721,8 +1027,130 @@ fn title_case(name: &str) -> String {
         .join(" ")
 }
 
+/// What follows `IN`: `ACCOUNT`, `DATABASE [<db>]`, `SCHEMA [<s>]` or `<s>`.
+fn show_scope(c: &mut Cursor<'_>) -> SfResult<ShowScope> {
+    let named = |c: &Cursor<'_>| {
+        matches!(c.peek(), Some(Token::Word(_)))
+            && !c.word_at(0).is_some_and(|w| w == "STARTS" || w == "LIMIT")
+    };
+    Ok(if c.eat(&["ACCOUNT"]) {
+        ShowScope::Account
+    } else if c.eat(&["DATABASE"]) {
+        if named(c) {
+            ShowScope::Database(name(c, 1)?)
+        } else {
+            ShowScope::CurrentDatabase
+        }
+    } else if c.eat(&["SCHEMA"]) {
+        if named(c) {
+            ShowScope::Schema(name(c, 2)?)
+        } else {
+            ShowScope::CurrentSchema
+        }
+    } else {
+        ShowScope::Schema(name(c, 2)?)
+    })
+}
+
+/// `[STARTS WITH '<p>'] [LIMIT <n> [FROM '<name>']]`.
+fn starts_and_limit(c: &mut Cursor<'_>, filter: &mut ShowFilter) -> SfResult<()> {
+    if c.eat(&["STARTS", "WITH"]) {
+        filter.starts_with = Some(string_lit(c)?);
+    }
+    if c.eat(&["LIMIT"]) {
+        match c.next() {
+            Some(Token::Number(n, _)) => {
+                filter.limit = Some(checked_limit(n)?);
+            }
+            _ => return Err(syntax("expected a number after LIMIT")),
+        }
+        if c.eat(&["FROM"]) {
+            filter.after = Some(string_lit(c)?);
+        }
+    }
+    Ok(())
+}
+
+/// `SHOW OBJECTS`, after the keyword: tables and views.
+fn show_relations(c: &mut Cursor<'_>) -> SfResult<Compiled> {
+    let mut filter = ShowFilter::default();
+    let mut scope = ShowScope::Default;
+    if c.eat(&["LIKE"]) {
+        filter.like = Some(string_lit(c)?);
+    }
+    if c.eat(&["IN"]) {
+        scope = show_scope(c)?;
+    }
+    starts_and_limit(c, &mut filter)?;
+    end(c)?;
+    Ok(Compiled::ShowRelations { scope, filter })
+}
+
+/// What follows `IN` for columns and keys: a scope, or `[TABLE | VIEW] <name>`.
+fn relation_or_scope(c: &mut Cursor<'_>) -> SfResult<ColumnsOf> {
+    let scoped = matches!(
+        c.word_at(0).as_deref(),
+        Some("ACCOUNT" | "DATABASE" | "SCHEMA")
+    );
+    Ok(if scoped {
+        ColumnsOf::Scope(show_scope(c)?)
+    } else {
+        let word = c.eat(&["TABLE"]) || c.eat(&["VIEW"]);
+        if word && (c.done() || c.word_at(0).is_some_and(|w| w == "LIMIT" || w == "STARTS")) {
+            // Every table of the account (recorded 2026-12-25).
+            return Ok(ColumnsOf::Scope(ShowScope::Account));
+        }
+        ColumnsOf::Relation(name(c, 3)?)
+    })
+}
+
+/// `SHOW ... KEYS [IN ...]`, after `KEYS`. There is no `LIKE` (recorded
+/// 2026-12-25).
+fn show_keys(c: &mut Cursor<'_>, keys: ShownKeys) -> SfResult<Compiled> {
+    let within = if c.eat(&["IN"]) {
+        relation_or_scope(c)?
+    } else {
+        ColumnsOf::Scope(ShowScope::Default)
+    };
+    end(c)?;
+    Ok(Compiled::ShowKeys { keys, within })
+}
+
+/// `SHOW COLUMNS [LIKE '<p>'] [IN { ACCOUNT | DATABASE [<db>] | SCHEMA [<s>] |
+/// [TABLE | VIEW] <name> }]`, after the keyword. A name alone is a table's.
+fn show_columns(c: &mut Cursor<'_>) -> SfResult<Compiled> {
+    let mut filter = ShowFilter::default();
+    let mut within = ColumnsOf::Scope(ShowScope::Default);
+    if c.eat(&["LIKE"]) {
+        filter.like = Some(string_lit(c)?);
+    }
+    if c.eat(&["IN"]) {
+        within = relation_or_scope(c)?;
+    }
+    starts_and_limit(c, &mut filter)?;
+    end(c)?;
+    Ok(Compiled::ShowColumns { within, filter })
+}
+
 fn show(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
-    let _terse = c.eat(&["TERSE"]);
+    let terse = c.eat(&["TERSE"]);
+    if c.eat(&["COLUMNS"]) {
+        // TERSE changes nothing here (recorded 2026-12-25).
+        return Some(show_columns(c));
+    }
+    for (word, keys) in [
+        ("PRIMARY", ShownKeys::Primary),
+        ("UNIQUE", ShownKeys::Unique),
+        ("IMPORTED", ShownKeys::Imported),
+        ("EXPORTED", ShownKeys::Exported),
+    ] {
+        if c.eat(&[word, "KEYS"]) {
+            return Some(show_keys(c, keys));
+        }
+    }
+    if c.eat(&["OBJECTS"]) {
+        return Some(show_relations(c).map(|shown| if terse { shown.terse() } else { shown }));
+    }
     if let Some(session) = show_session(c) {
         return Some(session);
     }
@@ -759,27 +1187,7 @@ fn show(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
             ));
         }
         if c.eat(&["IN"]) {
-            scope = if c.eat(&["ACCOUNT"]) {
-                ShowScope::Account
-            } else if c.eat(&["DATABASE"]) {
-                if matches!(c.peek(), Some(Token::Word(_)))
-                    && !c.word_at(0).is_some_and(|w| w == "STARTS" || w == "LIMIT")
-                {
-                    ShowScope::Database(name(c, 1)?)
-                } else {
-                    ShowScope::CurrentDatabase
-                }
-            } else if c.eat(&["SCHEMA"]) {
-                if matches!(c.peek(), Some(Token::Word(_)))
-                    && !c.word_at(0).is_some_and(|w| w == "STARTS" || w == "LIMIT")
-                {
-                    ShowScope::Schema(name(c, 2)?)
-                } else {
-                    ShowScope::CurrentSchema
-                }
-            } else {
-                ShowScope::Schema(name(c, 2)?)
-            };
+            scope = show_scope(c)?;
         }
         if !ty.show_filters {
             if c.eat(&["STARTS", "WITH"]) {
@@ -810,24 +1218,30 @@ fn show(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
                 ));
             }
         }
-        if c.eat(&["STARTS", "WITH"]) {
-            filter.starts_with = Some(string_lit(c)?);
-        }
-        if c.eat(&["LIMIT"]) {
-            match c.next() {
-                Some(Token::Number(n, _)) => {
-                    filter.limit = Some(n.parse().map_err(|_| syntax("invalid LIMIT"))?);
-                }
-                _ => return Err(syntax("expected a number after LIMIT")),
-            }
-        }
+        starts_and_limit(c, &mut filter)?;
         end(c)?;
-        Ok(Compiled::ShowObjects { ty, scope, filter })
+        let shown = Compiled::ShowObjects { ty, scope, filter };
+        // The types without a TERSE form of their own here are shown in full.
+        Ok(if terse && ty.name == "VIEW" {
+            shown.terse()
+        } else {
+            shown
+        })
     })())
 }
 
 /// Compiles generic-object DDL, or returns `None` when `sql` is not about a
 /// generic object type.
+/// `compiled` with the statement's text, when it creates a view.
+fn with_text(mut compiled: Compiled, sql: &str) -> Compiled {
+    if let Compiled::CreateObject { ty, properties, .. } = &mut compiled
+        && ty.name == "VIEW"
+    {
+        properties.insert(typed::TEXT.to_string(), sql.trim().to_string());
+    }
+    compiled
+}
+
 pub(crate) fn compile(sql: &str) -> Option<SfResult<Compiled>> {
     let (mut tokens, mut spans): (Vec<Token>, Vec<Span>) =
         Tokenizer::new(&SnowflakeDialect {}, sql)
@@ -849,7 +1263,7 @@ pub(crate) fn compile(sql: &str) -> Option<SfResult<Compiled>> {
     let verb = c.word_at(0)?;
     c.pos += 1;
     match verb.as_str() {
-        "CREATE" => create(&mut c),
+        "CREATE" => create(&mut c).map(|compiled| compiled.map(|c| with_text(c, sql))),
         "ALTER" if is_session(&c) => {
             c.pos += 1;
             let end = spans.last().map_or(Location::new(1, 1), |s| s.end);
@@ -860,7 +1274,9 @@ pub(crate) fn compile(sql: &str) -> Option<SfResult<Compiled>> {
         "DROP" => drop(&mut c),
         "UNDROP" => undrop(&mut c),
         "DESCRIBE" | "DESC" => describe(&mut c),
-        "SHOW" => show(&mut c),
+        "SHOW" => grant::show(&mut c).or_else(|| show(&mut c)),
+        "GRANT" => Some(grant::compile(&mut c, false)),
+        "REVOKE" => Some(grant::compile(&mut c, true)),
         "SET" | "UNSET" => {
             let from = c.idx.get(c.pos).copied().unwrap_or(tokens.len());
             Some(variable::compile(
