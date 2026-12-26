@@ -25,6 +25,7 @@ mod info_schema;
 mod sequences;
 mod show_exec;
 mod stage_exec;
+mod temporary;
 mod txn;
 mod variables;
 
@@ -110,6 +111,8 @@ struct Session {
     variables: variables::Variables,
     /// The session's transaction, open or not.
     txn: txn::Transaction,
+    /// The session's own stages and file formats.
+    temporary: temporary::Temporary,
 }
 
 /// A session and what is known of it without waiting for its statement.
@@ -597,6 +600,7 @@ impl Service {
             )?,
             variables: variables::Variables::new(),
             txn: txn::Transaction::default(),
+            temporary: temporary::Temporary::default(),
         };
         let outcome = LoginOutcome {
             session_token: new_token(),
@@ -662,6 +666,7 @@ impl Service {
             // The session is gone either way. Changes that can't be undone
             // exactly stay, and there is nobody left to tell.
             let _ = session.txn.rollback(self.catalog.as_ref());
+            session.temporary.end(&self.stages)?;
         }
         Ok(())
     }
@@ -782,8 +787,9 @@ impl Service {
             }
             Compiled::SetVariablesFromQuery { names, query } => {
                 let (session, now) = (&mut *s, self.clock.now());
+                let store = txn::Recording::new(&self.catalog, &session.txn, &session.temporary);
                 let exec = catalog_exec::CatalogExec {
-                    store: self.catalog.as_ref(),
+                    store: &store,
                     engine: &self.engine,
                     binds,
                     context: &mut session.context,
@@ -816,7 +822,7 @@ impl Service {
             }
             other => {
                 let session = &mut *s;
-                let store = txn::Recording::new(self.catalog.as_ref(), &session.txn);
+                let store = txn::Recording::new(&self.catalog, &session.txn, &session.temporary);
                 let mut exec = catalog_exec::CatalogExec {
                     store: &store,
                     engine: &self.engine,
