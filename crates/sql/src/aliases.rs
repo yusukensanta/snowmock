@@ -28,8 +28,7 @@ use crate::ambiguous::{Check, Columns, Found, Source, date_part, fail, output, t
 use crate::limits;
 use crate::merge::is_volatile;
 use crate::query::{
-    ColumnsOf, HIDDEN, canon_ident, column_name, has_backslash, has_new_values, parts,
-    plain_backslashes, refers_to, repeat_name, unescaped_pattern,
+    ColumnsOf, HIDDEN, canon_ident, column_name, has_new_values, parts, refers_to, repeat_name,
 };
 use crate::sequence::NEXTVAL_FUNCTION;
 
@@ -364,7 +363,6 @@ impl Aliases<'_> {
             queries: 0,
             date_parts: BTreeSet::new(),
             parameters: Vec::new(),
-            escaped: Vec::new(),
             written: &mut self.written,
         };
         match node.visit(&mut replace) {
@@ -410,9 +408,6 @@ struct Replace<'r> {
     date_parts: BTreeSet<*const Expr>,
     /// The parameters of the lambdas around the current expression.
     parameters: Vec<String>,
-    /// For each `LIKE` around the current expression, which of its patterns have a
-    /// backslash that is escaped already.
-    escaped: Vec<Vec<bool>>,
     written: &'r mut usize,
 }
 
@@ -505,10 +500,6 @@ impl VisitorMut for Replace<'_> {
     }
 
     fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<SfError> {
-        if let Some(pattern) = unescaped_pattern(expr) {
-            let escaped = each_pattern(pattern).iter().map(has_backslash);
-            self.escaped.push(escaped.collect());
-        }
         match expr {
             Expr::Function(function) => {
                 let part = date_part(function).map(std::ptr::from_ref);
@@ -532,14 +523,6 @@ impl VisitorMut for Replace<'_> {
         if let Expr::Lambda(lambda) = expr {
             let outer = self.parameters.len() - lambda.params.len();
             self.parameters.truncate(outer);
-        }
-        if let Some(pattern) = unescaped_pattern(expr) {
-            let escaped = self.escaped.pop().unwrap_or_default();
-            for (pattern, escaped) in each_pattern(pattern).iter_mut().zip(escaped) {
-                if !escaped {
-                    plain_backslashes(pattern);
-                }
-            }
         }
         let Expr::Identifier(id) = &*expr else {
             return ControlFlow::Continue(());
@@ -571,14 +554,6 @@ impl VisitorMut for Replace<'_> {
             other => Expr::Nested(Box::new(other)),
         };
         ControlFlow::Continue(())
-    }
-}
-
-/// The patterns of a `LIKE`: those of a list, or the one.
-fn each_pattern(pattern: &mut Expr) -> &mut [Expr] {
-    match pattern {
-        Expr::Tuple(patterns) => patterns,
-        one => std::slice::from_mut(one),
     }
 }
 
@@ -788,21 +763,14 @@ mod tests {
         rendered(&format!("select id in ({list}) as k from a where k")).unwrap();
     }
 
-    /// A backslash in a pattern is plain text, once.
+    /// The engine crate doubles the backslashes in the pattern that comes out.
     #[test]
-    fn a_pattern_behind_an_alias_is_escaped_as_any_other() {
-        for (pattern, same) in [
-            ("p", r"'a\\_b'"),
-            ("p || 'x'", r"'a\\_b' || 'x'"),
-            (r"p || '\\'", r"'a\\_b' || '\\'"),
-            ("p escape '^'", r"'a\\_b' escape '^'"),
-        ] {
-            let sql = |pattern: &str| {
-                let sql = format!(r"select 'a\\_b' as p, x like {pattern} as m from a");
-                rendered(&sql).unwrap().replace(['(', ')'], "")
-            };
-            assert_eq!(sql(pattern), sql(same), "{pattern}");
-        }
+    fn a_pattern_behind_an_alias_is_a_pattern() {
+        let text = rendered(r"select 'a\\_b' as p, x like p as m from a").unwrap();
+        assert!(
+            text.contains(r"LIKE snowmock_like_pattern(('a\\_b'))"),
+            "{text}"
+        );
     }
 
     /// Each alias has the one before it twice: 2^40 parts.

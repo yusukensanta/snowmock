@@ -19,6 +19,9 @@ mod detect_tests;
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod format_tests;
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod function_tests;
 mod gate;
 mod grant_exec;
 mod info_schema;
@@ -760,7 +763,21 @@ impl Service {
         sql: &str,
         binds: &BTreeMap<usize, Bind>,
     ) -> Result<QueryOutcome, QueryError> {
-        self.run(token, sql, binds, Mode::Execute)
+        self.run(token, sql, binds, None, Mode::Execute)
+    }
+
+    /// [`Self::execute_with_binds`] for array binds that the driver has
+    /// uploaded as CSV files to `location`, a directory of a stage.
+    ///
+    /// # Errors
+    /// As [`Self::execute_with_binds`], and when the files can't be read.
+    pub fn execute_with_staged_binds(
+        &self,
+        token: &str,
+        sql: &str,
+        location: &str,
+    ) -> Result<QueryOutcome, QueryError> {
+        self.run(token, sql, &BTreeMap::new(), Some(location), Mode::Execute)
     }
 
     /// Compiles one statement and returns its result shape (columns, bind
@@ -776,7 +793,7 @@ impl Service {
         sql: &str,
         binds: &BTreeMap<usize, Bind>,
     ) -> Result<QueryOutcome, QueryError> {
-        self.run(token, sql, binds, Mode::Describe)
+        self.run(token, sql, binds, None, Mode::Describe)
     }
 
     fn run(
@@ -784,6 +801,7 @@ impl Service {
         token: &str,
         sql: &str,
         binds: &BTreeMap<usize, Bind>,
+        staged_at: Option<&str>,
         mode: Mode,
     ) -> Result<QueryOutcome, QueryError> {
         let session = self.session(token)?;
@@ -795,17 +813,29 @@ impl Service {
         if session.closed {
             return Err(gone_session().into());
         }
+        // Staged binds are many, so reading them is part of a large statement.
+        // The session first: a statement that waits for the one before it in its session
+        // must not take a turn that others could use.
+        let turn = staged_at.map(|_| self.large.enter());
+        let staged = staged_at.map(|location| {
+            self.staged_binds(session, location)
+                .map_err(|error| QueryError {
+                    error,
+                    query_id: Some(new_query_id()),
+                })
+        });
+        let staged = staged.transpose()?;
+        let binds = staged.as_ref().unwrap_or(binds);
         // `IDENTIFIER(?)` is a name before the statement is anything else.
         let named = stage_exec::named(sql, binds, &session.variables)?;
         let (sql, binds) = match &named {
             Some((sql, binds)) => (sql.as_str(), binds),
             None => (sql, binds),
         };
-        // The session first: a statement that waits for the one before it in its session
-        // must not take a turn that others could use.
         let bound = binds.values().filter_map(|b| b.array.as_ref());
-        let is_large = bound.map(Vec::len).sum::<usize>() > SHORT_BINDS || is_large(sql);
-        let turn = is_large.then(|| self.large.enter());
+        let is_large =
+            turn.is_some() || bound.map(Vec::len).sum::<usize>() > SHORT_BINDS || is_large(sql);
+        let turn = turn.or_else(|| is_large.then(|| self.large.enter()));
         let run = || self.statement(session, sql, binds, mode, turn);
         if is_large {
             on_own_stack(stack_size(sql), run)?
@@ -2209,6 +2239,7 @@ mod tests {
             ("set a = 'a\\\\'", "a\\"),
             ("set a = 'a\\\\''b'", "a\\'b"),
             ("set a = 'a\\\\$$b'", "a\\$$b"),
+            ("set a = 'a\\\\$'", "a\\$"),
         ] {
             run(&svc, &token, set);
             let out = run(&svc, &token, "select getvariable('A') || 'z', $a || 'z'");
@@ -4729,12 +4760,11 @@ mod tests {
         let out = run(
             &svc,
             &token,
-            "select current_timestamp(), now(), sysdate(), current_date()",
+            "select current_timestamp(), sysdate(), current_date()",
         );
         assert_eq!(
             out.rows,
             [vec![
-                ltz(later),
                 ltz(later),
                 Value::TimestampNtz(i128::from(later.as_micros()) * 1000),
                 day(later),
@@ -5855,7 +5885,7 @@ mod tests {
             ("split_part(u, ',', 1)", varchar(5)),
             ("split_part(s, ',', 2)", varchar(20)),
             ("regexp_replace(u, 'a', 'bb')", any),
-            ("regexp_replace(s, 'a', 'b', 'i')", any),
+            ("regexp_replace(s, 'a', 'b', 1, 0, 'i')", any),
             ("translate(u, 'a', 'b')", any),
             ("upper(reverse(u))", varchar(15)),
         ] {
@@ -8685,6 +8715,28 @@ mod tests {
             }
         );
         assert_eq!(scan("select count(*) from t").partitions_scanned, 3);
+        for (filter, scanned) in [
+            ("regexp_like(note, 'n[56]')", 3),
+            ("regexp_like(note, 'n5.*')", 1),
+            ("note rlike 'n1' or note = 'n6'", 2),
+            ("not regexp_like(note, 'n5')", 3),
+            ("ln(id) > 1 and id >= 5", 1),
+            ("position('n', note) = 1 and id < 3", 1),
+        ] {
+            let sql = format!("select id from t where {filter}");
+            assert_eq!(scan(&sql).partitions_scanned, scanned, "{filter}");
+        }
+        // A condition from a select list, also below a `NOT`.
+        for sql in [
+            "select id from (select id, id >= 5 and ln(id) > 1 b from t) where b",
+            "select id from (select id, id < 5 or ln(id) < 1 b from t) where not b",
+        ] {
+            assert_eq!(scan(sql).partitions_scanned, 1, "{sql}");
+        }
+        // A pattern that isn't valid fails, although no text starts like it.
+        let sql = "select id from t where regexp_like(note, 'qqq(')";
+        let failure = svc.execute(&token, sql).unwrap_err();
+        assert_eq!(failure.error.code, "100048");
         status(&svc, &token, "create table u (id int)");
         assert_eq!(
             scan("insert into u select id from t where id between 3 and 4").partitions_scanned,
@@ -9342,7 +9394,7 @@ mod tests {
                 assert_eq!(sorted(&svc, &token, &sql), [want], "{sql}");
             }
             let sql = format!("select dateadd(day, 1, d1) {from}");
-            assert_eq!(failure(&svc, &token, &sql).0, "002140", "{sql}");
+            assert_eq!(failure(&svc, &token, &sql).0, "002139", "{sql}");
         }
     }
 

@@ -204,8 +204,8 @@ fn comparable(answer: &str) -> String {
     {
         return format!("ERR 1104 42601 {column}");
     }
-    // Where the parser stops, and what it says.
-    if answer.starts_with("ERR 1003 ") && answer.contains("sql parser error") {
+    // Where a parser stops, and what it says: sqlparser, or one of our own.
+    if answer.starts_with("ERR 1003 ") && answer.contains("\nsyntax error: ") {
         return "ERR 1003".into();
     }
     // What the engine says about a query it can't run.
@@ -280,6 +280,7 @@ recorded! {
     binary_functions
     binary_mixes
     binary_variant
+    comments
     create_table_as_and_like
     defaults_and_conditions
     delete

@@ -12,6 +12,7 @@ use sqlparser::ast::{
 use sqlparser::dialect::SnowflakeDialect;
 use sqlparser::tokenizer::{Token, Tokenizer};
 
+use crate::functions::check_default;
 use crate::names::{ObjName, canon, obj_name};
 use crate::print::sql_text;
 use crate::select::literal;
@@ -121,7 +122,10 @@ fn column(def: &sqlparser::ast::ColumnDef) -> SfResult<ColumnDef> {
             ColumnOption::Default(_) if col.default.is_some() || col.identity.is_some() => {
                 return Err(two_defaults(&col));
             }
-            ColumnOption::Default(expr) => col.default = Some(sql_text(expr.clone())),
+            ColumnOption::Default(expr) => {
+                check_default(expr)?;
+                col.default = Some(sql_text(expr.clone()));
+            }
             ColumnOption::PrimaryKey(_) => {
                 col.primary_key = true;
                 col.nullable = false;

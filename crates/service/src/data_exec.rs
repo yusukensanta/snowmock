@@ -95,8 +95,8 @@ fn spec(t: &Table) -> Vec<ColumnSpec> {
         .collect()
 }
 
-/// `002003` as `INSERT` and `TRUNCATE` have it: other statements say `Object`.
-fn no_such_table(name: &ObjName) -> SfError {
+/// `002003` as `INSERT`, `TRUNCATE` and `ALTER TABLE` have it: other statements say `Object`.
+pub(crate) fn no_such_table(name: &ObjName) -> SfError {
     SfError::new(
         "002003",
         "42S02",

@@ -132,7 +132,7 @@ Done when a query profile shows pruned partitions.
 ### M3 SQL breadth (#22) 🟡
 
 - ✅ Identifiers, `::`, `IFF`, `QUALIFY`, conditional functions, number types and arithmetic
-- 🟡 Functions: many string, numeric and window functions work, and some return wrong results (#384)
+- 🟡 Functions: many string, numeric and window functions work, and a few have other result types or lack argument forms (#384)
 - 🟡 Snowflake's error codes
 - ⬜ `DATEADD`, `DATEDIFF`, `TO_NUMBER`, `LISTAGG` and many other common functions
 - ✅ Format strings in `TO_CHAR`, `TO_DATE` and `TO_TIMESTAMP` (#355)
@@ -177,7 +177,7 @@ Done when the scheduler tests pass on the virtual clock.
 
 ### M7 Monitoring (#26) 🟡
 
-- 🟡 `INFORMATION_SCHEMA`: `TABLES`, `COLUMNS`, `SCHEMATA`, `VIEWS`, `DATABASES`, `SEQUENCES`, `STAGES`, `FILE_FORMATS` and `FUNCTIONS` can be queried ([information-schema](internals/information-schema.md)); the other views and the table functions are missing
+- 🟡 `INFORMATION_SCHEMA`: `TABLES`, `COLUMNS`, `SCHEMATA`, `VIEWS`, `DATABASES`, `SEQUENCES`, `STAGES`, `FILE_FORMATS`, `FUNCTIONS`, `PROCEDURES`, `TABLE_CONSTRAINTS`, `REFERENTIAL_CONSTRAINTS`, `APPLICABLE_ROLES`, `ENABLED_ROLES` and `INFORMATION_SCHEMA_CATALOG_NAME` can be queried ([information-schema](internals/information-schema.md)); the other views and the table functions are missing
 - ⬜ Event log, `ACCOUNT_USAGE`
 - 🟡 Resource monitors, event tables and notification integrations are stored, and have no effect
 - ⬜ Traces, metrics and dashboards

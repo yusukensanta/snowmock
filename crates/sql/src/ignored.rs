@@ -135,9 +135,9 @@ impl Visitor for Ignored {
             distribute_by: _,
             sort_by: _,
             having: _,
-            named_window: _,
+            named_window,
             qualify: _,
-            // Where `WINDOW` stands, and whether `FROM` comes first, change no result.
+            // Whether `FROM` comes first changes no result.
             window_before_qualify: _,
             value_table_mode,
             flavor: _,
@@ -156,6 +156,17 @@ impl Visitor for Ignored {
         }
         if !connect_by.is_empty() {
             return refuse("CONNECT BY");
+        }
+        if let Some(window) = named_window.first() {
+            // Snowflake's grammar has no `WINDOW` (recorded 2026-12-26).
+            return ControlFlow::Break(SfError::new(
+                "001003",
+                "42000",
+                format!(
+                    "SQL compilation error:\nsyntax error unexpected '{}'.",
+                    window.0
+                ),
+            ));
         }
         if value_table_mode.is_some() {
             return refuse("SELECT AS STRUCT and SELECT AS VALUE");

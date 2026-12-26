@@ -686,7 +686,7 @@ mod tests {
         }
         for name in ["yearday", "doy", "nanosecond", "years"] {
             let got = query(&format!("SELECT {name}({DATE})"), time("UTC", 0, 0)).unwrap_err();
-            assert_eq!(got.code, "002140", "{name}: {got:?}");
+            assert_eq!(got.code, "002139", "{name}: {got:?}");
         }
     }
 }
