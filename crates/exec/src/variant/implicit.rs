@@ -357,6 +357,11 @@ pub(super) fn read_variant(value: &mut Expr, how: As, schema: &DFSchema) -> bool
 
 /// Makes the operands of `+` and the like numbers where one is a `VARIANT`.
 fn arithmetic(left: &mut Expr, right: &mut Expr, schema: &DFSchema) {
+    // Beside a date or time it stays one, for `001044` (#540).
+    let temporal = |e: &Expr| e.get_type(schema).is_ok_and(|t| is_temporal(&t));
+    if temporal(left) || temporal(right) {
+        return;
+    }
     let of_left = read_variant(left, As::Float, schema);
     let of_right = read_variant(right, As::Float, schema);
     for (side, other) in [(left, of_right), (right, of_left)] {
