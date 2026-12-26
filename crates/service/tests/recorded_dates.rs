@@ -158,6 +158,11 @@ fn date_add() {
 }
 
 #[test]
+fn calendar() {
+    replay("calendar", include_str!("recorded_dates/calendar.txt"));
+}
+
+#[test]
 fn interval() {
     replay("interval", include_str!("recorded_dates/interval.txt"));
 }
@@ -456,4 +461,74 @@ fn a_negated_interval_is_checked() {
     }
     let sql = "select ('2024-01-01'::date + (-interval '-1' hour))::varchar";
     assert_eq!(column(&svc, &token, sql), ["2024-01-01 01:00:00.000"]);
+}
+
+/// The calendar functions over columns, where the values differ by row.
+#[test]
+fn calendar_over_columns() {
+    let (svc, token) = session();
+    for sql in [
+        "alter session set timezone = 'America/Los_Angeles'",
+        "alter session set week_start = 1",
+        "create database d",
+        "create table t (id int, d date, n int, day varchar, zone varchar)",
+        "insert into t values (1, '2024-01-31', 1, 'mo', 'UTC'), (2, '2024-02-29', -12, 'su', \
+         'Asia/Tokyo'), (3, null, null, null, null)",
+    ] {
+        column(&svc, &token, sql);
+    }
+    let check = |call: &str, want: [&str; 3]| {
+        let sql = format!("select ({call})::varchar from t order by id");
+        assert_eq!(column(&svc, &token, &sql), want, "{call}");
+    };
+    check("add_months(d, n)", ["2024-02-29", "2023-02-28", "-"]);
+    check("next_day(d, day)", ["2024-02-05", "2024-03-03", "-"]);
+    check("previous_day(d, day)", ["2024-01-29", "2024-02-25", "-"]);
+    check("dayname(d)", ["Wed", "Thu", "-"]);
+    check("monthname(d)", ["Jan", "Feb", "-"]);
+    check("last_day(d, 'week')", ["2024-02-04", "2024-03-03", "-"]);
+    check(
+        "months_between(d, '2024-01-15'::date)",
+        ["0.516129", "1.451613", "-"],
+    );
+    check(
+        "date_from_parts(2024, id, n)",
+        ["2024-01-01", "2024-01-19", "-"],
+    );
+    check("time_from_parts(id, n, 0)", ["01:01:00", "01:48:00", "-"]);
+    check(
+        "timestamp_tz_from_parts(2024, 1, id, 0, 0, 0, 0, zone)",
+        [
+            "2024-01-01 00:00:00.000 Z",
+            "2024-01-02 00:00:00.000 +0900",
+            "-",
+        ],
+    );
+    // The type of a name of a NULL day.
+    let out = svc.execute(&token, "select dayname(null)").ok().unwrap();
+    assert_eq!(out.columns[0].ty.to_string(), "VARCHAR(3)");
+}
+
+/// The NULL of a call over an untyped NULL goes beside a value of any type, and
+/// a column is no part of `LAST_DAY`.
+#[test]
+fn calendar_null_and_columns() {
+    let (svc, token) = session();
+    for sql in [
+        "create database d",
+        "create table t (d date, week varchar)",
+        "insert into t values ('2024-02-10', 'year')",
+    ] {
+        column(&svc, &token, sql);
+    }
+    for call in [
+        "add_months(null, 1)",
+        "last_day(null)",
+        "next_day(null, 'mo')",
+    ] {
+        let sql = format!("select coalesce({call}, '2024-01-01'::date)::varchar");
+        assert_eq!(column(&svc, &token, &sql), ["2024-01-01"], "{call}");
+    }
+    let error = svc.execute(&token, "select last_day(d, t.week) from t");
+    assert_eq!(error.err().unwrap().error.code, "SNOWMOCK-0001");
 }
