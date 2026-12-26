@@ -77,6 +77,13 @@ The engine notes which columns of a plan determine others, and leaves out what i
 
 A `HAVING` with `RANDOM()` keeps or drops whole groups (recorded 2026-12-25). The engine tested it for each row below the grouping, so counts and sums were too small; `grand_totals.rs` keeps volatile conditions above it (#336).
 
+### A limit above a window function or a grouping
+
+Two rules of the engine let the limit of an `ORDER BY … LIMIT` take away rows that something below the sort needs (#533). `limits.rs` in `snowmock-exec` changes both; the answers were recorded on Snowflake on 2026-12-26 and are replayed (`crates/service/tests/recorded/limits.txt`).
+
+- A grouping that returns its keys, or one `MIN` or `MAX`, forgets the groups that the limit drops. The engine looked for that grouping also below a window function, so `COUNT(*) OVER ()` over a `UNION` was too small, and it followed the sort's column by its name, so `SELECT -id AS id FROM (SELECT DISTINCT id FROM t) ORDER BY id LIMIT 1` kept the first `id`. snowmock's own rule follows the column by its position and stops at anything that doesn't pass on the rows as they are.
+- When the rows are sorted already, as after a subquery with `ORDER BY … LIMIT` or a window function, the engine leaves out the outer sort and merges the partitions in order. It gave that merge the outer limit, even below a `WHERE`, a grouping and another window function. snowmock looks for such a merge in the result of that rule and, if there is one, has it planned again with the limit as an operator of its own, which the engine moves down only as far as it may.
+
 ### A subquery in FROM without an alias
 
 The engine hides the tables of a subquery only behind an alias. Without one it read `a.id` above from the inner `a`. So `unnamed.rs` in `snowmock-sql` gives each such subquery an alias, U+001F and `q1`, `q2` and so on. This happens after the other rewriting, so none of that takes it for a written alias, and it is taken out of the engine's error messages. `(a JOIN b)` in parentheses is a join and keeps its names.
@@ -87,6 +94,10 @@ The `002028` check is in `ambiguous.rs`. It runs last, on the query as the engin
 
 The engine can't move a correlated condition out through an alias that hides the column it needs, as in `LATERAL (SELECT k FROM (SELECT MAX(y) k FROM b WHERE b.id = a.id))`. `hidden_aliases.rs` in `snowmock-exec` therefore turns a hidden alias above such a condition into a projection with the same column names, to which the engine can add the column.
 
+### LATERAL over an aggregate with a HAVING
+
+An aggregate without `GROUP BY` gives a row for every outer row, so `LATERAL (SELECT COUNT(*) c FROM u WHERE u.id = t.id)` keeps them all, with 0 where nothing matches. A `HAVING` then takes outer rows away, unlike in a scalar subquery ([casts](casts.md)), where the value over no rows takes the place (recorded 2026-12-25, replayed by `crates/service/tests/recorded/lateral_having.txt`). The engine kept those rows with `NULL`s. `lateral_having.rs` in `snowmock-exec` therefore leaves only the aggregate in the `LATERAL`, and moves the `HAVING` and the SELECT list above the join (#475). As on Snowflake, `002031` refuses `IN` or `EXISTS` in the `HAVING`, a subquery that reads the aggregate, and a `HAVING` that reads a query further out.
+
 ## Differences
 
 - **Versions up to v0.14.11** let names outside a subquery without an alias read the tables inside it (#362). A correlated condition could compare the inner table with itself and return wrong rows, `SELECT b.y FROM (SELECT * FROM b)` worked, and the same table beside such a subquery failed with `000013`.
@@ -95,8 +106,9 @@ The engine can't move a correlated condition out through an alias that hides the
 - **A set operation at the top level** whose left side repeats a name, `SELECT * FROM a, b UNION ALL SELECT * FROM a, b`, calls the second one `ID_1`; Snowflake calls both `ID` (recorded 2026-12-25).
 - **Two joined subqueries without an alias** work; Snowflake fails with `002027` (see above).
 - **A correlated condition below an alias that someone wrote** still fails with `000904` when the alias hides its column: `LATERAL (SELECT k FROM (SELECT MAX(y) k FROM b WHERE b.id = a.id) q)`. Without `q` it works.
+- **A `LATERAL` over an aggregate with a `HAVING`** fails with `SNOWMOCK-0001` with `SELECT DISTINCT` and with a comparison other than `=`, and so does `LEFT JOIN LATERAL` without an `ON`; Snowflake runs these. `LEFT JOIN LATERAL … ON TRUE` fails on Snowflake with an internal error (recorded 2026-12-25); here it runs, except with a `HAVING` that is true over no rows, which is `SNOWMOCK-0001`.
 - **Some repeated names that a `LATERAL` reads** are still found without an error, where Snowflake fails with `002028` (recorded 2026-12-25): the key of a `USING` or `NATURAL` join before it, as in `a JOIN b USING (id), LATERAL (SELECT MAX(z) v FROM c WHERE z = id)`, and a name read one subquery further in, as in `LATERAL (SELECT v FROM (SELECT MAX(z) v FROM c WHERE z = id))`. A qualified key (`a.id`) works in both.
-- **A wildcard with `ILIKE` or `REPLACE` over columns that aren't known**, such as those of a table function, fails with `SNOWMOCK-0001`, and so do `COUNT(* ILIKE …)` and `COUNT(* EXCLUDE …)`, which Snowflake counts (recorded 2026-12-25). `SELECT * REPLACE (MAX(id) AS id)` is `SNOWMOCK-0001` instead of `000979`. `SELECT * REPLACE (-id AS id) FROM a ORDER BY a.id` fails with `SNOWMOCK-0001`, as `SELECT -id AS id FROM a ORDER BY a.id` does, and so does `REPLACE (n + 1 AS n)` in the recursive part of a CTE, as `n + 1 AS n` does (#483); both run on Snowflake (recorded 2026-12-25). Versions up to v0.14.13 ignored an `ILIKE`, and a `REPLACE` of an unquoted lower-case name (#351), and read the first `id` in `SELECT id FROM (SELECT * REPLACE (0 AS "X") FROM a, b) q` (#386).
+- **A wildcard with `ILIKE` or `REPLACE` over columns that aren't known**, such as those of a table function, fails with `SNOWMOCK-0001`, and so do `COUNT(* ILIKE …)` and `COUNT(* EXCLUDE …)`, which Snowflake counts (recorded 2026-12-25). `SELECT * REPLACE (-id AS id) FROM a ORDER BY a.id` fails with `SNOWMOCK-0001`, as `SELECT -id AS id FROM a ORDER BY a.id` does, and so does `REPLACE (n + 1 AS n)` in the recursive part of a CTE, as `n + 1 AS n` does (#483); both run on Snowflake (recorded 2026-12-25). Versions up to v0.14.13 ignored an `ILIKE`, and a `REPLACE` of an unquoted lower-case name (#351), and read the first `id` in `SELECT id FROM (SELECT * REPLACE (0 AS "X") FROM a, b) q` (#386).
 - **A reference to the outer row from two subqueries further in** isn't supported and fails with `000904` or `000013`; Snowflake doesn't support it either, with `002031` (recorded 2026-12-24 for `EXISTS` in `EXISTS`). Versions up to v0.14.11 ran some of these when a table inside a subquery without an alias had the same name.
 
 - **A conversion in an `ON` can read rows that another join excludes.** With text in `b.s` that isn't a number, in a row that `d` excludes, these fail here with `100038`. Snowflake returns the rows for the first five (recorded 2026-12-24, #361):
@@ -116,7 +128,7 @@ The engine can't move a correlated condition out through an alias that hides the
 
   In the first two, giving the output another name (`a.id AS k … ORDER BY ABS(k)`) works.
 - **An alias on a join in parentheses** fails with `000989` only in a FROM with a `USING` or `NATURAL` join. Elsewhere it is accepted, but its columns aren't found.
-- **`HAVING` over an alias named like the key.** `SELECT MAX(x) AS id FROM a JOIN b USING (id) HAVING id > 1` fails with `SNOWMOCK-0001`, where Snowflake reports `000979` / `42601` (recorded 2026-12-24). In `WHERE`, `GROUP BY`, `HAVING` and `QUALIFY` snowmock takes the key before such an alias, and in `ORDER BY` the alias; other statements of this kind aren't recorded.
+- **`HAVING` over an alias named like the key.** `SELECT MAX(x) AS id FROM a JOIN b USING (id) HAVING id > 1` fails with `000979` as on Snowflake, but names the key `A.ID`, where Snowflake has `SYS_VW.ID` (recorded 2026-12-26). In `WHERE`, `GROUP BY`, `HAVING` and `QUALIFY` snowmock takes the key before such an alias, and in `ORDER BY` the alias; other statements of this kind aren't recorded.
 
 ## Try it
 

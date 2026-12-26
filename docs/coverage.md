@@ -344,7 +344,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`CREATE TYPE`](https://docs.snowflake.com/en/sql-reference/sql/create-type) | Stored only |
 | [`CREATE USER`](https://docs.snowflake.com/en/sql-reference/sql/create-user) | Emulated |
 | [`CREATE VARIABLE`](https://docs.snowflake.com/en/sql-reference/sql/create-variable) | Stored only |
-| [`CREATE VIEW`](https://docs.snowflake.com/en/sql-reference/sql/create-view) | Stored only |
+| [`CREATE VIEW`](https://docs.snowflake.com/en/sql-reference/sql/create-view) | Emulated |
 | [`CREATE WAREHOUSE`](https://docs.snowflake.com/en/sql-reference/sql/create-warehouse) | Emulated |
 | [`CREATE ZEROCOPY CONNECTOR`](https://docs.snowflake.com/en/sql-reference/sql/create-zerocopy-connector) | Stored only |
 | [`CREATE \| ALTER TABLE ... CONSTRAINT`](https://docs.snowflake.com/en/sql-reference/sql/create-table-constraint) | Emulated |
@@ -771,9 +771,9 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`SHOW TELEMETRY EVENT DEFINITIONS`](https://docs.snowflake.com/en/sql-reference/sql/show-telemetry-event-definitions) | Not supported |
 | [`SHOW TRANSACTIONS`](https://docs.snowflake.com/en/sql-reference/sql/show-transactions) | Not supported |
 | [`SHOW TYPES`](https://docs.snowflake.com/en/sql-reference/sql/show-types) | Stored only |
-| [`SHOW USER FUNCTIONS`](https://docs.snowflake.com/en/sql-reference/sql/show-user-functions) | Not supported |
+| [`SHOW USER FUNCTIONS`](https://docs.snowflake.com/en/sql-reference/sql/show-user-functions) | Emulated |
 | [`SHOW USER KEY PAIRS`](https://docs.snowflake.com/en/sql-reference/sql/show-user-key-pairs) | Not supported |
-| [`SHOW USER PROCEDURES`](https://docs.snowflake.com/en/sql-reference/sql/show-user-procedures) | Not supported |
+| [`SHOW USER PROCEDURES`](https://docs.snowflake.com/en/sql-reference/sql/show-user-procedures) | Emulated |
 | [`SHOW USER PROGRAMMATIC ACCESS TOKENS`](https://docs.snowflake.com/en/sql-reference/sql/show-user-programmatic-access-tokens) | Not supported |
 | [`SHOW USER PROGRAMMATIC ACCESS TOKENS FOR EXTERNAL CONSUMER`](https://docs.snowflake.com/en/sql-reference/sql/show-external-consumer-programmatic-access-tokens) | Not supported |
 | [`SHOW USER WORKLOAD IDENTITY AUTHENTICATION METHODS`](https://docs.snowflake.com/en/sql-reference/sql/show-user-workload-identity-authentication-methods) | Not supported |
@@ -950,9 +950,9 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`AVG_CHANGE_PERCENT_LAST_FOUR_PERIODS (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_avg_change_percent_last_four_periods) | Not supported |
 | [`AVG_CHANGE_PERCENT_LAST_PERIOD (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_avg_change_percent_last_period) | Not supported |
 | [`AVG_CHANGE_PERCENT_LAST_TWO_PERIODS (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_avg_change_percent_last_two_periods) | Not supported |
-| [`BASE64_DECODE_BINARY`](https://docs.snowflake.com/en/sql-reference/functions/base64_decode_binary) | Not supported |
-| [`BASE64_DECODE_STRING`](https://docs.snowflake.com/en/sql-reference/functions/base64_decode_string) | Not supported |
-| [`BASE64_ENCODE`](https://docs.snowflake.com/en/sql-reference/functions/base64_encode) | Not supported |
+| [`BASE64_DECODE_BINARY`](https://docs.snowflake.com/en/sql-reference/functions/base64_decode_binary) | Emulated |
+| [`BASE64_DECODE_STRING`](https://docs.snowflake.com/en/sql-reference/functions/base64_decode_string) | Emulated |
+| [`BASE64_ENCODE`](https://docs.snowflake.com/en/sql-reference/functions/base64_encode) | Emulated |
 | [`BIND_VALUES`](https://docs.snowflake.com/en/sql-reference/functions/bind_values) | Not supported |
 | [`BITAND`](https://docs.snowflake.com/en/sql-reference/functions/bitand) | Not supported |
 | [`BITAND_AGG`](https://docs.snowflake.com/en/sql-reference/functions/bitand_agg) | Not supported |
@@ -994,7 +994,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`CHARINDEX`](https://docs.snowflake.com/en/sql-reference/functions/charindex) | Not supported |
 | [`CHECK_JSON`](https://docs.snowflake.com/en/sql-reference/functions/check_json) | Emulated |
 | [`CHECK_XML`](https://docs.snowflake.com/en/sql-reference/functions/check_xml) | Not supported |
-| [`CHR , CHAR`](https://docs.snowflake.com/en/sql-reference/functions/chr) | Not supported |
+| [`CHR , CHAR`](https://docs.snowflake.com/en/sql-reference/functions/chr) | Emulated |
 | [`CLASSIFY_TEXT (SNOWFLAKE.CORTEX)`](https://docs.snowflake.com/en/sql-reference/functions/classify_text-snowflake-cortex) | Not supported |
 | [`COALESCE`](https://docs.snowflake.com/en/sql-reference/functions/coalesce) | Emulated |
 | [`CODE_BUNDLE_HISTORY`](https://docs.snowflake.com/en/sql-reference/functions/code_bundle_history) | Not supported |
@@ -1220,9 +1220,9 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`HASH`](https://docs.snowflake.com/en/sql-reference/functions/hash) | Not supported |
 | [`HASH_AGG`](https://docs.snowflake.com/en/sql-reference/functions/hash_agg) | Not supported |
 | [`HAVERSINE`](https://docs.snowflake.com/en/sql-reference/functions/haversine) | Not supported |
-| [`HEX_DECODE_BINARY`](https://docs.snowflake.com/en/sql-reference/functions/hex_decode_binary) | Not supported |
-| [`HEX_DECODE_STRING`](https://docs.snowflake.com/en/sql-reference/functions/hex_decode_string) | Not supported |
-| [`HEX_ENCODE`](https://docs.snowflake.com/en/sql-reference/functions/hex_encode) | Not supported |
+| [`HEX_DECODE_BINARY`](https://docs.snowflake.com/en/sql-reference/functions/hex_decode_binary) | Emulated |
+| [`HEX_DECODE_STRING`](https://docs.snowflake.com/en/sql-reference/functions/hex_decode_string) | Emulated |
+| [`HEX_ENCODE`](https://docs.snowflake.com/en/sql-reference/functions/hex_encode) | Emulated |
 | [`HLL`](https://docs.snowflake.com/en/sql-reference/functions/hll) | Not supported |
 | [`HLL_ACCUMULATE`](https://docs.snowflake.com/en/sql-reference/functions/hll_accumulate) | Not supported |
 | [`HLL_COMBINE`](https://docs.snowflake.com/en/sql-reference/functions/hll_combine) | Not supported |
@@ -1238,7 +1238,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`ILIKE ANY`](https://docs.snowflake.com/en/sql-reference/functions/ilike_any) | Not supported |
 | [`INFER_SCHEMA`](https://docs.snowflake.com/en/sql-reference/functions/infer_schema) | Emulated |
 | [`INITCAP`](https://docs.snowflake.com/en/sql-reference/functions/initcap) | Partly works |
-| [`INSERT`](https://docs.snowflake.com/en/sql-reference/functions/insert) | Not supported |
+| [`INSERT`](https://docs.snowflake.com/en/sql-reference/functions/insert) | Emulated |
 | [`INTEGRATION`](https://docs.snowflake.com/en/sql-reference/functions/integration) | Not supported |
 | [`INTERPOLATE_BFILL, INTERPOLATE_FFILL, INTERPOLATE_LINEAR`](https://docs.snowflake.com/en/sql-reference/functions/interpolate_bfill) | Not supported |
 | [`INVALID_CA_POSTAL_CODE_COUNT (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_invalid_ca_postal_code_count) | Not supported |
@@ -1401,11 +1401,11 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`MAX_CHANGE_PERCENT_LAST_FOUR_PERIODS (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_max_change_percent_last_four_periods) | Not supported |
 | [`MAX_CHANGE_PERCENT_LAST_PERIOD (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_max_change_percent_last_period) | Not supported |
 | [`MAX_CHANGE_PERCENT_LAST_TWO_PERIODS (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_max_change_percent_last_two_periods) | Not supported |
-| [`MD5 , MD5_HEX`](https://docs.snowflake.com/en/sql-reference/functions/md5) | Not supported |
-| [`MD5_BINARY`](https://docs.snowflake.com/en/sql-reference/functions/md5_binary) | Not supported |
+| [`MD5 , MD5_HEX`](https://docs.snowflake.com/en/sql-reference/functions/md5) | Emulated |
+| [`MD5_BINARY`](https://docs.snowflake.com/en/sql-reference/functions/md5_binary) | Emulated |
 | [`MD5_NUMBER — Obsoleted`](https://docs.snowflake.com/en/sql-reference/functions/md5_number) | Not supported |
-| [`MD5_NUMBER_LOWER64`](https://docs.snowflake.com/en/sql-reference/functions/md5_number_lower64) | Not supported |
-| [`MD5_NUMBER_UPPER64`](https://docs.snowflake.com/en/sql-reference/functions/md5_number_upper64) | Not supported |
+| [`MD5_NUMBER_LOWER64`](https://docs.snowflake.com/en/sql-reference/functions/md5_number_lower64) | Emulated |
+| [`MD5_NUMBER_UPPER64`](https://docs.snowflake.com/en/sql-reference/functions/md5_number_upper64) | Emulated |
 | [`MEAN_ERROR (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_mean_error) | Not supported |
 | [`MEDIAN`](https://docs.snowflake.com/en/sql-reference/functions/median) | Wrong results |
 | [`MEDIAN (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_median) | Not supported |
@@ -1653,20 +1653,20 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`SERVERLESS_ALERT_HISTORY`](https://docs.snowflake.com/en/sql-reference/functions/serverless_alert_history) | Not supported |
 | [`SERVERLESS_TASK_HISTORY`](https://docs.snowflake.com/en/sql-reference/functions/serverless_task_history) | Not supported |
 | [`SET_SYS_CONTEXT`](https://docs.snowflake.com/en/sql-reference/functions/set_sys_context) | Not supported |
-| [`SHA1 , SHA1_HEX`](https://docs.snowflake.com/en/sql-reference/functions/sha1) | Not supported |
-| [`SHA1_BINARY`](https://docs.snowflake.com/en/sql-reference/functions/sha1_binary) | Not supported |
-| [`SHA2 , SHA2_HEX`](https://docs.snowflake.com/en/sql-reference/functions/sha2) | Not supported |
-| [`SHA2_BINARY`](https://docs.snowflake.com/en/sql-reference/functions/sha2_binary) | Not supported |
+| [`SHA1 , SHA1_HEX`](https://docs.snowflake.com/en/sql-reference/functions/sha1) | Emulated |
+| [`SHA1_BINARY`](https://docs.snowflake.com/en/sql-reference/functions/sha1_binary) | Emulated |
+| [`SHA2 , SHA2_HEX`](https://docs.snowflake.com/en/sql-reference/functions/sha2) | Emulated |
+| [`SHA2_BINARY`](https://docs.snowflake.com/en/sql-reference/functions/sha2_binary) | Emulated |
 | [`SHOW_PYTHON_PACKAGES_DEPENDENCIES`](https://docs.snowflake.com/en/sql-reference/functions/show_python_packages_dependencies) | Not supported |
 | [`SIGN`](https://docs.snowflake.com/en/sql-reference/functions/sign) | Emulated |
 | [`SIN`](https://docs.snowflake.com/en/sql-reference/functions/sin) | Works |
 | [`SINH`](https://docs.snowflake.com/en/sql-reference/functions/sinh) | Works |
 | [`SKEW`](https://docs.snowflake.com/en/sql-reference/functions/skew) | Not supported |
 | [`SKEW (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_skew) | Not supported |
-| [`SOUNDEX`](https://docs.snowflake.com/en/sql-reference/functions/soundex) | Not supported |
+| [`SOUNDEX`](https://docs.snowflake.com/en/sql-reference/functions/soundex) | Emulated |
 | [`SOUNDEX_P123`](https://docs.snowflake.com/en/sql-reference/functions/soundex_p123) | Not supported |
 | [`SOURCE_TARGET_LAG (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_source_target_lag) | Not supported |
-| [`SPACE`](https://docs.snowflake.com/en/sql-reference/functions/space) | Not supported |
+| [`SPACE`](https://docs.snowflake.com/en/sql-reference/functions/space) | Emulated |
 | [`SPECIAL_CHARACTER_COUNT (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_special_character_count) | Not supported |
 | [`SPECIAL_CHARACTER_PERCENT (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_special_character_percent) | Not supported |
 | [`SPLIT`](https://docs.snowflake.com/en/sql-reference/functions/split) | Emulated |
@@ -2091,7 +2091,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`TIME_FROM_PARTS`](https://docs.snowflake.com/en/sql-reference/functions/time_from_parts) | Not supported |
 | [`TIME_SLICE`](https://docs.snowflake.com/en/sql-reference/functions/time_slice) | Not supported |
 | [`TO_ARRAY`](https://docs.snowflake.com/en/sql-reference/functions/to_array) | Emulated |
-| [`TO_BINARY`](https://docs.snowflake.com/en/sql-reference/functions/to_binary) | Not supported |
+| [`TO_BINARY`](https://docs.snowflake.com/en/sql-reference/functions/to_binary) | Emulated |
 | [`TO_BOOLEAN`](https://docs.snowflake.com/en/sql-reference/functions/to_boolean) | Not supported |
 | [`TO_CHAR , TO_VARCHAR`](https://docs.snowflake.com/en/sql-reference/functions/to_char) | Emulated |
 | [`TO_DATE , DATE`](https://docs.snowflake.com/en/sql-reference/functions/to_date) | Emulated |
@@ -2118,16 +2118,16 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`TRUE_PERCENT (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_true_percent) | Not supported |
 | [`TRUNCATE , TRUNC`](https://docs.snowflake.com/en/sql-reference/functions/trunc) | Emulated |
 | [`TRUNCATE, TRUNC`](https://docs.snowflake.com/en/sql-reference/functions/trunc2) | Emulated |
-| [`TRY_BASE64_DECODE_BINARY`](https://docs.snowflake.com/en/sql-reference/functions/try_base64_decode_binary) | Not supported |
-| [`TRY_BASE64_DECODE_STRING`](https://docs.snowflake.com/en/sql-reference/functions/try_base64_decode_string) | Not supported |
+| [`TRY_BASE64_DECODE_BINARY`](https://docs.snowflake.com/en/sql-reference/functions/try_base64_decode_binary) | Emulated |
+| [`TRY_BASE64_DECODE_STRING`](https://docs.snowflake.com/en/sql-reference/functions/try_base64_decode_string) | Emulated |
 | [`TRY_CAST`](https://docs.snowflake.com/en/sql-reference/functions/try_cast) | Emulated |
 | [`TRY_COMPLETE (SNOWFLAKE.CORTEX)`](https://docs.snowflake.com/en/sql-reference/functions/try_complete-snowflake-cortex) | Not supported |
 | [`TRY_DECRYPT`](https://docs.snowflake.com/en/sql-reference/functions/try_decrypt) | Not supported |
 | [`TRY_DECRYPT_RAW`](https://docs.snowflake.com/en/sql-reference/functions/try_decrypt_raw) | Not supported |
-| [`TRY_HEX_DECODE_BINARY`](https://docs.snowflake.com/en/sql-reference/functions/try_hex_decode_binary) | Not supported |
-| [`TRY_HEX_DECODE_STRING`](https://docs.snowflake.com/en/sql-reference/functions/try_hex_decode_string) | Not supported |
+| [`TRY_HEX_DECODE_BINARY`](https://docs.snowflake.com/en/sql-reference/functions/try_hex_decode_binary) | Emulated |
+| [`TRY_HEX_DECODE_STRING`](https://docs.snowflake.com/en/sql-reference/functions/try_hex_decode_string) | Emulated |
 | [`TRY_PARSE_JSON`](https://docs.snowflake.com/en/sql-reference/functions/try_parse_json) | Emulated |
-| [`TRY_TO_BINARY`](https://docs.snowflake.com/en/sql-reference/functions/try_to_binary) | Not supported |
+| [`TRY_TO_BINARY`](https://docs.snowflake.com/en/sql-reference/functions/try_to_binary) | Emulated |
 | [`TRY_TO_BOOLEAN`](https://docs.snowflake.com/en/sql-reference/functions/try_to_boolean) | Not supported |
 | [`TRY_TO_DATE`](https://docs.snowflake.com/en/sql-reference/functions/try_to_date) | Emulated |
 | [`TRY_TO_DECFLOAT`](https://docs.snowflake.com/en/sql-reference/functions/try_to_decfloat) | Not supported |

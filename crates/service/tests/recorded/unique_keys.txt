@@ -82,17 +82,14 @@ ok
 > SELECT i3, x FROM (SELECT x, t.id i3 FROM ~a a, (SELECT id FROM ~b GROUP BY id) t GROUP BY 1, 2) q GROUP BY i3
 ERR 1104 42601 SQL compilation error: error line 1 at position 11
 'Q.X' in select clause is neither an aggregate nor in the group by clause.
-snowmock: ERR SNOWMOCK-0001
 
 > SELECT i, c FROM (SELECT id i, COUNT(*) c FROM ~a GROUP BY id) q GROUP BY i
 ERR 1104 42601 SQL compilation error: error line 1 at position 10
 'Q.C' in select clause is neither an aggregate nor in the group by clause.
-snowmock: ERR SNOWMOCK-0001
 
 > SELECT id, x FROM ~a GROUP BY id
 ERR 1104 42601 SQL compilation error: error line 1 at position 11
 'A.X' in select clause is neither an aggregate nor in the group by clause.
-snowmock: ERR SNOWMOCK-0001
 
 > SELECT x FROM ~a WHERE id IN (SELECT i3 FROM (SELECT x, t.id i3 FROM ~a a, (SELECT id FROM ~b GROUP BY id) t GROUP BY 1, 2) q GROUP BY i3 HAVING COUNT(*) = 2) ORDER BY 1
 [{"X":10}]

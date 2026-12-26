@@ -25,7 +25,7 @@ use std::collections::BTreeMap;
 
 use snowmock_catalog::object_types::{self, ObjectType, Verb};
 use snowmock_catalog::show::{ShowFilter, checked_limit};
-use snowmock_catalog::{CreateMode, routine, typed};
+use snowmock_catalog::{routine, typed};
 use snowmock_core::{Ident, SfError, SfResult, SfType};
 use sqlparser::dialect::SnowflakeDialect;
 use sqlparser::tokenizer::{Location, Span, Token, Tokenizer};
@@ -91,6 +91,8 @@ pub(crate) struct Cursor<'a> {
     all: &'a [Token],
     /// Where each token of `all` is in the statement text.
     spans: &'a [Span],
+    /// The statement text.
+    text: &'a str,
     /// Indexes of the meaningful (non-whitespace) tokens in `all`.
     idx: Vec<usize>,
     pub(crate) pos: usize,
@@ -109,7 +111,7 @@ fn token_text(token: &Token) -> String {
 }
 
 impl<'a> Cursor<'a> {
-    fn new(all: &'a [Token], spans: &'a [Span]) -> Self {
+    fn new(all: &'a [Token], spans: &'a [Span], text: &'a str) -> Self {
         let idx = all
             .iter()
             .enumerate()
@@ -119,6 +121,7 @@ impl<'a> Cursor<'a> {
         Self {
             all,
             spans,
+            text,
             idx,
             pos: 0,
         }
@@ -179,7 +182,7 @@ impl<'a> Cursor<'a> {
         (0..).map_while(|i| self.word_at(i)).take(6).collect()
     }
 
-    /// The text from the current token to the end, as written.
+    /// The text from the current token to the end, written out from the tokens.
     pub(crate) fn rest_text(&self) -> String {
         self.idx.get(self.pos).map_or_else(String::new, |&start| {
             self.all[start..]
@@ -203,6 +206,21 @@ impl<'a> Cursor<'a> {
         }
     }
 
+    /// The text from the current token to the last one, exactly as written:
+    /// cut from the statement, never written out again from the tokens, which
+    /// have lost the quoting and the escapes of every string literal.
+    fn written_text(&self) -> String {
+        let (Some(first), Some(last)) = (
+            self.idx.get(self.pos).and_then(|&i| self.spans.get(i)),
+            self.idx.last().and_then(|&i| self.spans.get(i)),
+        ) else {
+            return String::new();
+        };
+        let from = offset(self.text, first.start);
+        let to = offset(self.text, last.end);
+        self.text.get(from..to).unwrap_or_default().to_string()
+    }
+
     /// The text of a balanced `( ... )` group starting here, consumed.
     fn group_text(&mut self) -> SfResult<String> {
         let start = self.idx[self.pos];
@@ -222,6 +240,24 @@ impl<'a> Cursor<'a> {
         }
         Err(syntax("unbalanced parentheses"))
     }
+}
+
+/// The byte offset in `text` of a tokenizer location (a 1-based line and a
+/// 1-based column counted in characters); the length of `text` for a
+/// location past its end.
+pub(crate) fn offset(text: &str, at: Location) -> usize {
+    let (mut line, mut column) = (1u64, 1u64);
+    for (i, c) in text.char_indices() {
+        if (line, column) >= (at.line, at.column) {
+            return i;
+        }
+        (line, column) = if c == '\n' {
+            (line + 1, 1)
+        } else {
+            (line, column + 1)
+        };
+    }
+    text.len()
 }
 
 pub(crate) fn syntax(detail: &str) -> SfError {
@@ -273,7 +309,7 @@ pub(crate) fn name(c: &mut Cursor<'_>, max_parts: usize) -> SfResult<ObjName> {
 /// Canonical argument types, `(NUMBER, VARCHAR)`. In CREATE each argument is
 /// `<name> <type> [DEFAULT ...]`; elsewhere it is just `<type>`.
 pub(crate) fn signature(c: &mut Cursor<'_>, named: bool) -> SfResult<String> {
-    Ok(arguments(c, named)?.0)
+    Ok(arguments(c, named)?.types)
 }
 
 /// `<name> <type> ...` as the name and the rest. A quoted name can have spaces.
@@ -289,17 +325,29 @@ fn named_argument(arg: &str) -> (&str, &str) {
     (&arg[..end], arg[end..].trim())
 }
 
-/// [`signature`], and with the names in front, `(X NUMBER, Y VARCHAR)`, when
-/// the arguments are `named`.
-fn arguments(c: &mut Cursor<'_>, named: bool) -> SfResult<(String, String)> {
+/// The arguments of a function or procedure in the three ways they are shown.
+#[derive(Default)]
+struct Arguments {
+    /// [`signature`]: `(NUMBER, VARCHAR)`.
+    types: String,
+    /// With the names in front, `(X NUMBER, Y VARCHAR)`, when they have names.
+    named: String,
+    /// [`routine::TYPES`]: `(NUMBER, DEFAULT VARCHAR)`.
+    marked: String,
+}
+
+/// The arguments here, each with a name when they are `named`.
+fn arguments(c: &mut Cursor<'_>, named: bool) -> SfResult<Arguments> {
     if c.peek() != Some(&Token::LParen) {
-        return Ok((String::new(), String::new()));
+        return Ok(Arguments::default());
     }
-    let group = c.group_text()?;
-    let inner = &group[1..group.len() - 1];
+    let start = c.idx[c.pos];
+    c.group_text()?;
+    let end = c.idx[c.pos - 1];
     let mut types: Vec<String> = Vec::new();
     let mut with_names = Vec::new();
-    for arg in split_top_level(inner) {
+    let mut marked = Vec::new();
+    for (arg, has_default) in split_arguments(&c.all[start + 1..end]) {
         let arg = arg.trim();
         if arg.is_empty() {
             continue;
@@ -309,18 +357,7 @@ fn arguments(c: &mut Cursor<'_>, named: bool) -> SfResult<(String, String)> {
         } else {
             ("", arg)
         };
-        let ty_text =
-            ty_text
-                .split_once(|ch: char| ch.is_whitespace())
-                .map_or(ty_text, |(t, rest)| {
-                    // Keep multi-word types such as `TIMESTAMP WITH TIME ZONE`
-                    // but drop `DEFAULT ...` clauses.
-                    if rest.to_ascii_uppercase().starts_with("DEFAULT") {
-                        t
-                    } else {
-                        ty_text
-                    }
-                });
+        let default = if has_default { "DEFAULT " } else { "" };
         types.push(sf_type(ty_text).map_or_else(
             |_| ty_text.to_ascii_uppercase(),
             |t| {
@@ -331,12 +368,19 @@ fn arguments(c: &mut Cursor<'_>, named: bool) -> SfResult<(String, String)> {
                     .to_string()
             },
         ));
-        if let (true, Some(ty)) = (named, types.last()) {
-            with_names.push(format!("{} {ty}", Ident::normalize(name).as_str()));
+        if let Some(ty) = types.last() {
+            marked.push(format!("{default}{ty}"));
+            if named {
+                with_names.push(format!("{} {ty}", Ident::normalize(name).as_str()));
+            }
         }
     }
     let list = |items: &[String]| format!("({})", items.join(", "));
-    Ok((list(&types), list(&with_names)))
+    Ok(Arguments {
+        types: list(&types),
+        named: list(&with_names),
+        marked: list(&marked),
+    })
 }
 
 /// A return type as Snowflake shows it: `INT` is `NUMBER(38,0)`, and a string
@@ -367,10 +411,10 @@ fn routine_details(mut c: Cursor<'_>) -> (BTreeMap<String, String>, Option<Strin
             "RETURNS" if c.eat(&["NULL"]) => put(routine::NULL_CALL, "FALSE".into()),
             "STRICT" => put(routine::NULL_CALL, "FALSE".into()),
             "RETURNS" if c.eat(&["TABLE"]) => {
-                let Ok((_, columns)) = arguments(&mut c, true) else {
+                let Ok(columns) = arguments(&mut c, true) else {
                     break;
                 };
-                put(routine::RETURNS, format!("TABLE {columns}"));
+                put(routine::RETURNS, format!("TABLE {}", columns.named));
             }
             "RETURNS" => {
                 let mut ty = c.word_at(0).unwrap_or_default();
@@ -431,21 +475,46 @@ fn routine_details(mut c: Cursor<'_>) -> (BTreeMap<String, String>, Option<Strin
     (details, comment)
 }
 
-fn split_top_level(s: &str) -> Vec<&str> {
-    let (mut depth, mut start, mut out) = (0i32, 0usize, Vec::new());
-    for (i, ch) in s.char_indices() {
-        match ch {
-            '(' => depth += 1,
-            ')' => depth -= 1,
-            ',' if depth == 0 => {
-                out.push(&s[start..i]);
-                start = i + 1;
+/// The arguments between the parentheses of a function, without comments and
+/// each only up to its `DEFAULT` or `NOT NULL`, and whether it has a default.
+fn split_arguments(tokens: &[Token]) -> Vec<(String, bool)> {
+    let mut found = vec![(String::new(), false)];
+    let mut depth = 0_usize;
+    // Behind the type of the last argument.
+    let mut done = false;
+    for token in tokens {
+        match token {
+            Token::LParen => depth += 1,
+            Token::RParen => depth = depth.saturating_sub(1),
+            Token::Comma if depth == 0 => {
+                found.push((String::new(), false));
+                done = false;
+                continue;
+            }
+            // The first word is the argument's name.
+            Token::Word(word)
+                if depth == 0
+                    && word.quote_style.is_none()
+                    && found
+                        .last()
+                        .is_some_and(|(text, _)| !text.trim().is_empty()) =>
+            {
+                let is_default = word.value.eq_ignore_ascii_case("DEFAULT");
+                done |= is_default || word.value.eq_ignore_ascii_case("NOT");
+                if let (true, Some(last)) = (is_default, found.last_mut()) {
+                    last.1 = true;
+                }
             }
             _ => {}
         }
+        if let (false, Some((text, _))) = (done, found.last_mut()) {
+            match token {
+                Token::Whitespace(_) => text.push(' '),
+                token => text.push_str(&token_text(token)),
+            }
+        }
     }
-    out.push(&s[start..]);
-    out
+    found
 }
 
 /// A property value: a string literal (unquoted), a number, a `( ... )` group
@@ -645,22 +714,14 @@ fn create(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
     c.pos += n;
     Some((|| {
         let if_not_exists = c.eat(&["IF", "NOT", "EXISTS"]);
-        let mode = match (or_replace, if_not_exists) {
-            (true, true) => {
-                return Err(syntax(
-                    "OR REPLACE and IF NOT EXISTS cannot be used together",
-                ));
-            }
-            (true, false) => CreateMode::Replace,
-            (false, true) => CreateMode::IfNotExists,
-            (false, false) => CreateMode::Fail,
-        };
+        let mode = crate::ddl::mode(or_replace, if_not_exists)?;
         let obj = name(c, max_parts(ty))?;
-        let (signature, arguments) = if ty.signature {
+        let arguments = if ty.signature {
             arguments(c, true)?
         } else {
-            (String::new(), String::new())
+            Arguments::default()
         };
+        let signature = arguments.types;
         let mut properties = if ty.name == "SEQUENCE" {
             sequence_options(c, false)?
         } else {
@@ -673,10 +734,18 @@ fn create(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
         if ty.signature {
             let (details, written) = routine_details(c.clone());
             properties.extend(details);
-            properties.insert(routine::ARGUMENTS.to_string(), arguments);
+            properties.insert(routine::ARGUMENTS.to_string(), arguments.named);
+            properties.insert(routine::TYPES.to_string(), arguments.marked);
             comment = comment.or(written);
         }
-        let definition = (!c.done()).then(|| c.rest_text());
+        // A view's text is compiled again when it is read.
+        let definition = (!c.done()).then(|| {
+            if ty.name == "VIEW" {
+                c.written_text()
+            } else {
+                c.rest_text()
+            }
+        });
         Ok(Compiled::CreateObject {
             ty,
             name: obj,
@@ -687,6 +756,61 @@ fn create(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
             definition,
         })
     })())
+}
+
+/// The column names and the query text of a view, from the definition that
+/// `CREATE VIEW` kept: `[(<column> [COMMENT '<text>'], ...)] [COMMENT = '<text>']
+/// [COPY GRANTS] AS <query>`. `COPY GRANTS` changes nothing where there are
+/// no grants.
+///
+/// # Errors
+/// `SNOWMOCK-0001` for any other clause (a policy, a tag), `001003` when
+/// there is no query.
+pub(crate) fn view_parts(definition: &str) -> SfResult<(Vec<String>, String)> {
+    let (tokens, spans): (Vec<Token>, Vec<Span>) = Tokenizer::new(&SnowflakeDialect {}, definition)
+        .tokenize_with_location()
+        .map_err(|e| syntax(&e.to_string()))?
+        .into_iter()
+        .map(|t| (t.token, t.span))
+        .unzip();
+    let mut c = Cursor::new(&tokens, &spans, definition);
+    let mut columns = Vec::new();
+    if c.peek() == Some(&Token::LParen) {
+        c.next();
+        loop {
+            let column = c
+                .next()
+                .and_then(canon_word)
+                .ok_or_else(|| syntax("expected a column name"))?;
+            columns.push(column);
+            if c.eat(&["COMMENT"]) && !matches!(c.next(), Some(Token::SingleQuotedString(_))) {
+                return Err(syntax("expected a comment"));
+            }
+            match c.next() {
+                Some(Token::Comma) => {}
+                Some(Token::RParen) => break,
+                _ => return Err(SfError::not_supported("a view column with options")),
+            }
+        }
+    }
+    loop {
+        if c.eat(&["AS"]) {
+            break;
+        }
+        if c.eat(&["COPY", "GRANTS"]) {
+            continue;
+        }
+        if c.word_at(0).as_deref() == Some("COMMENT") && c.peek_at(1) == Some(&Token::Eq) {
+            c.pos += 2;
+            value(&mut c)?;
+            continue;
+        }
+        return Err(match c.word_at(0) {
+            Some(word) => SfError::not_supported(format!("a view with {word}")),
+            None => syntax("a view needs AS and a query"),
+        });
+    }
+    Ok((columns, c.written_text()))
 }
 
 /// Whether `ALTER` is followed by `SESSION`, and not by the object type
@@ -1081,6 +1205,10 @@ fn show(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
     if let Some(session) = show_session(c) {
         return Some(session);
     }
+    // `SHOW USER FUNCTIONS` leaves out Snowflake's own, which aren't listed here.
+    if ["FUNCTIONS", "PROCEDURES"].contains(&c.word_at(1).as_deref().unwrap_or_default()) {
+        let _ = c.eat(&["USER"]);
+    }
     let words = c.upcoming_words();
     let refs: Vec<&str> = words.iter().map(String::as_str).collect();
     let (ty, n) = object_types::by_plural(&refs)?;
@@ -1147,6 +1275,12 @@ fn show(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
         }
         starts_and_limit(c, &mut filter)?;
         end(c)?;
+        if ["FUNCTION", "PROCEDURE"].contains(&ty.name) {
+            // Read and ignored (recorded 2026-12-26).
+            filter.starts_with = None;
+            filter.limit = None;
+            filter.after = None;
+        }
         let shown = Compiled::ShowObjects { ty, scope, filter };
         // The types without a TERSE form of their own here are shown in full.
         Ok(if terse && ty.name == "VIEW" {
@@ -1186,7 +1320,7 @@ pub(crate) fn compile(sql: &str) -> Option<SfResult<Compiled>> {
     if tokens.contains(&Token::SemiColon) {
         return None;
     }
-    let mut c = Cursor::new(&tokens, &spans);
+    let mut c = Cursor::new(&tokens, &spans, sql);
     let verb = c.word_at(0)?;
     c.pos += 1;
     match verb.as_str() {
