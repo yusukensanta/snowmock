@@ -56,6 +56,41 @@ impl Tokens {
         (0..self.0.len()).find(|&n| self.is(n, word))
     }
 
+    /// The `IGNORE NULLS` or `RESPECT NULLS` inside the parentheses of a `LAG`,
+    /// `LEAD` or `NTH_VALUE`, and the parenthesis that closes them: a syntax
+    /// error on Snowflake, which takes the clause inside them in `FIRST_VALUE`
+    /// and `LAST_VALUE` only (recorded 2026-12-26).
+    fn inner_null_treatment(&self) -> Option<[usize; 2]> {
+        (0..self.0.len()).find_map(|call| {
+            let named = ["LAG", "LEAD", "NTH_VALUE"]
+                .iter()
+                .any(|name| self.is(call, name));
+            if !named || !self.is_token(call + 1, &Token::LParen) {
+                return None;
+            }
+            let (mut depth, mut clause) = (0_usize, None);
+            for at in call + 1..self.0.len() {
+                match self.0[at].token {
+                    Token::LParen => depth += 1,
+                    Token::RParen => {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 {
+                            return clause.map(|clause| [clause, at]);
+                        }
+                    }
+                    _ if depth == 1
+                        && (self.is(at, "IGNORE") || self.is(at, "RESPECT"))
+                        && self.is(at + 1, "NULLS") =>
+                    {
+                        clause = Some(at);
+                    }
+                    _ => {}
+                }
+            }
+            None
+        })
+    }
+
     /// `syntax error …` at the token `at`, or at the end.
     fn unexpected_at(&self, at: usize) -> String {
         let (start, found) = match self.0.get(at) {
@@ -79,6 +114,15 @@ impl Tokens {
             "42000",
             format!("SQL compilation error:\n{}", lines.join("\n")),
         )
+    }
+
+    /// Fails a statement that has [`Tokens::inner_null_treatment`].
+    pub(crate) fn check_null_treatment(sql: &str) -> SfResult<()> {
+        let tokens = Self::of(sql);
+        match tokens.inner_null_treatment() {
+            Some(places) => Err(tokens.unexpected(&places)),
+            None => Ok(()),
+        }
     }
 
     /// `001003` for an `INSERT` without `INTO`, or with `TABLE` after it.
@@ -355,5 +399,63 @@ pub(crate) fn distinct_aliases(names: &[Ident]) -> SfResult<()> {
             "42601",
             format!("SQL compilation error:\nduplicate alias '{}'", names[n]),
         )),
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use crate::compile;
+
+    /// Recorded on Snowflake 2026-12-26.
+    #[test]
+    fn a_null_treatment_inside_lag_lead_or_nth_value_is_a_syntax_error() {
+        for (sql, word, at, end) in [
+            (
+                "SELECT LAG(x IGNORE NULLS) OVER (ORDER BY x) FROM t",
+                "IGNORE",
+                "line 1 at position 13",
+                "line 1 at position 25",
+            ),
+            (
+                "SELECT LEAD(x, 1, 0 RESPECT NULLS) OVER (ORDER BY x) FROM t",
+                "RESPECT",
+                "line 1 at position 20",
+                "line 1 at position 33",
+            ),
+            (
+                "SELECT NTH_VALUE(x IGNORE NULLS, 1) OVER (ORDER BY x) FROM t",
+                "IGNORE",
+                "line 1 at position 19",
+                "line 1 at position 34",
+            ),
+            (
+                "SELECT LEAD(x, 1 IGNORE NULLS) OVER (ORDER BY x) FROM t",
+                "IGNORE",
+                "line 1 at position 17",
+                "line 1 at position 29",
+            ),
+            (
+                "SELECT\n  lag(x   ignore nulls) OVER (ORDER BY x)\nFROM t",
+                "ignore",
+                "line 2 at position 10",
+                "line 2 at position 22",
+            ),
+        ] {
+            let error = compile(sql).unwrap_err();
+            assert_eq!(error.code, "001003", "{sql}");
+            let message = format!(
+                "SQL compilation error:\nsyntax error {at} unexpected '{word}'.\nsyntax error {end} unexpected ')'."
+            );
+            assert_eq!(error.message, message, "{sql}");
+        }
+        for sql in [
+            "select first_value(x ignore nulls) over (order by x) from t",
+            "select lag(last_value(x ignore nulls) over (order by x)) over (order by x) from t",
+            "select lag(x) ignore nulls over (order by x), nth_value(x, 1) respect nulls over (order by x) from t",
+            "select 'lag(x ignore nulls)' from t",
+        ] {
+            assert!(compile(sql).is_ok(), "{sql}");
+        }
     }
 }
