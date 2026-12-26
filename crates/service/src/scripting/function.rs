@@ -33,6 +33,10 @@ pub(crate) fn text(
         "returns": returns.to_string(),
         "strict": is_strict,
         "home": home,
+        "account": exec.facts.account,
+        "client": exec.facts.client,
+        "ip_address": exec.facts.ip_address,
+        "statement": exec.facts.statement,
         "user": exec.context.user,
         "role": exec.context.role,
         "secondary_roles": exec.context.secondary_roles,
@@ -43,12 +47,26 @@ pub(crate) fn text(
     .to_string()
 }
 
+/// Functions that read what the block's own service doesn't have: the roles in the
+/// catalog, and the transaction.
+const OF_THE_SESSION: [&str; 5] = [
+    "CURRENT_AVAILABLE_ROLES",
+    "CURRENT_SECONDARY_ROLES",
+    "CURRENT_TRANSACTION",
+    "LAST_TRANSACTION",
+    "IS_ROLE_IN_SESSION",
+];
+
 /// The function of a call, from its [`text`].
 struct Function {
     body: String,
     parameters: Vec<(String, SfType)>,
     returns: SfType,
     is_strict: bool,
+    account: String,
+    client: Option<String>,
+    ip_address: Option<String>,
+    statement: String,
     context: SessionContext,
     session_parameters: BTreeMap<String, String>,
     now: Timestamp,
@@ -76,6 +94,10 @@ impl Function {
                 .collect::<Option<_>>()?,
             returns: snowmock_sql::type_of(&text("returns")?).ok()?,
             is_strict: flag("strict")?,
+            account: text("account")?,
+            client: text("client"),
+            ip_address: text("ip_address"),
+            statement: text("statement")?,
             context: SessionContext {
                 user: text("user")?,
                 role: text("role")?,
@@ -95,7 +117,10 @@ impl Function {
         let service = Service::new(Arc::new(VirtualClock::starting_at(self.now)));
         let mut session = Session {
             id: 0,
-            account: "SNOWMOCK".to_string(),
+            account: self.account.clone(),
+            client: self.client.clone(),
+            ip_address: self.ip_address.clone(),
+            statement: self.statement.clone(),
             user: self.context.user.clone(),
             master_token: String::new(),
             context: self.context.clone(),
@@ -111,6 +136,11 @@ impl Function {
         if let Some(name) = script::reads_session_variables(&self.body) {
             return Err(SfError::not_supported(format!(
                 "the session variable ${name} in a function whose body is a block"
+            )));
+        }
+        if let Some(name) = script::names_one_of(&self.body, &OF_THE_SESSION) {
+            return Err(SfError::not_supported(format!(
+                "{name} in a function whose body is a block"
             )));
         }
         let mut block = script::function_block(&self.body, true)?;

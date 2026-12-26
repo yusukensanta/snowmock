@@ -328,7 +328,7 @@ pub(crate) fn sort_by_alias(query: &mut Query) {
                 aliases.push(alias.value.clone());
             }
         }
-        let _ = sqlparser::ast::visit_expressions(&order.expr, |e| {
+        let _ = crate::walk::visit_expressions(&order.expr, |e| {
             if let Expr::Identifier(id) = e {
                 aliases.push(id.value.clone());
             }

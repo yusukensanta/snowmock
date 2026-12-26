@@ -616,6 +616,19 @@ pub fn gives_new_values(text: &str) -> bool {
     })
 }
 
+/// The first of `names`, in capitals, that is a word of `text`.
+#[must_use]
+pub fn names_one_of<'a>(text: &str, names: &[&'a str]) -> Option<&'a str> {
+    let reader = Reader::new(text).ok()?;
+    reader.tokens.iter().find_map(|t| match &t.token {
+        Token::Word(word) => {
+            let word = word.value.to_uppercase();
+            names.iter().find(|name| **name == word).copied()
+        }
+        _ => None,
+    })
+}
+
 /// Fails for what the body of a function can't have.
 struct Allowed {
     is_call: bool,

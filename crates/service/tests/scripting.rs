@@ -713,3 +713,34 @@ fn a_procedure_with_unknown_statements_is_created() {
         assert_eq!(fails(&svc, &token, &sql).code, "001003", "{body}");
     }
 }
+
+#[test]
+fn a_function_with_a_block_reads_the_session() {
+    let (svc, token) = session();
+    for (name, what) in [
+        (
+            "whose",
+            "current_account() || current_user() || current_role()",
+        ),
+        ("told", "current_statement()"),
+        ("roles", "current_available_roles()"),
+        ("txn", "current_transaction()"),
+    ] {
+        let sql = format!(
+            "create function {name}() returns string language sql as 'begin return {what}; end'"
+        );
+        run(&svc, &token, &sql);
+    }
+    let outside = run(
+        &svc,
+        &token,
+        "select current_account() || current_user() || current_role()",
+    );
+    assert_eq!(run(&svc, &token, "select whose()"), outside);
+    let told = vec![vec![Value::Text("select told()".into())]];
+    assert_eq!(run(&svc, &token, "select told()"), told);
+    // What the block can't see is refused, not answered wrongly.
+    for sql in ["select roles()", "select txn()"] {
+        assert_eq!(fails(&svc, &token, sql).code, "SNOWMOCK-0001", "{sql}");
+    }
+}
