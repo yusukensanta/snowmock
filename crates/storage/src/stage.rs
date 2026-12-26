@@ -33,6 +33,8 @@ use snowmock_core::{SfError, SfResult, Timestamp};
 
 const DATA: &str = "stages";
 const META: &str = "stage-meta";
+/// Where a file is written before it gets its name.
+const NEW: &str = "stage-new";
 
 /// A staged file, without its bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -82,39 +84,49 @@ const FILE: &str = "%-";
 fn path(root: &str, key: &str) -> SfResult<ObjectPath> {
     let plain = directory(root, key)?;
     let (parent, name) = plain.as_ref().rsplit_once('/').unwrap_or_default();
-    marked(parent, name)
-}
-
-fn marked(parent: &str, name: &str) -> SfResult<ObjectPath> {
     ObjectPath::parse(format!("{parent}/{FILE}{name}")).map_err(|e| stage_error("file key", e))
 }
 
-/// Gives every file its [`path`] that an older version of snowmock kept under
-/// its plain name. For a store that was just opened, before anything uses it.
-/// When the older version stored a file again after this one had, its file is
-/// the newer.
-pub(crate) fn adopt(store: &dyn ObjectStore) -> SfResult<()> {
-    let failed = |e| stage_error("moving the files of an older version", e);
-    futures::executor::block_on(async {
-        // The bytes go first: a file is there once its metadata is.
-        for root in [DATA, META] {
-            let files: Vec<_> = store
-                .list(Some(&ObjectPath::from(root)))
-                .try_collect()
-                .await
-                .map_err(failed)?;
-            for old in files.into_iter().map(|f| f.location) {
-                let Some((parent, name)) = old.as_ref().rsplit_once('/') else {
+/// Gives every file below the data directory `dir` its [`path`] that an older
+/// version of snowmock kept under its plain name, and removes what was being
+/// written when snowmock ended. For a directory that is about to be opened. When
+/// the older version stored a file again after this one had, its file is the
+/// newer. What can't be renamed is left where it is, with a warning.
+///
+/// Not through the object store: that runs its calls on the server's async
+/// runtime, which this would block.
+pub(crate) fn adopt(dir: &std::path::Path) {
+    let warn = |path: &std::path::Path, e: &std::io::Error| {
+        tracing::warn!(path = %path.display(), error = %e, "can't move a staged file of an older version");
+    };
+    let _ = std::fs::remove_dir_all(dir.join(NEW));
+    // The bytes go first: a file is there once its metadata is.
+    for root in [DATA, META] {
+        let mut directories = vec![dir.join(root)];
+        while let Some(directory) = directories.pop() {
+            let entries = std::fs::read_dir(&directory).and_then(Iterator::collect);
+            let entries: Vec<std::fs::DirEntry> = match entries {
+                Ok(entries) => entries,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    warn(&directory, &e);
                     continue;
-                };
-                if !name.starts_with(FILE) {
-                    let new = marked(parent, name)?;
-                    store.rename(&old, &new).await.map_err(failed)?;
+                }
+            };
+            for entry in entries {
+                let (old, name) = (entry.path(), entry.file_name());
+                if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                    directories.push(old);
+                } else if !name.as_encoded_bytes().starts_with(FILE.as_bytes()) {
+                    let mut new = std::ffi::OsString::from(FILE);
+                    new.push(name);
+                    if let Err(e) = std::fs::rename(&old, directory.join(new)) {
+                        warn(&old, &e);
+                    }
                 }
             }
         }
-        Ok(())
-    })
+    }
 }
 
 fn sidecar(file: &StagedFile) -> String {
@@ -144,6 +156,19 @@ impl StageStore {
         Self { store }
     }
 
+    /// Writes `bytes` elsewhere and then gives them their name. The object store
+    /// would do that itself, but with a longer name beside the final one, and so
+    /// not for every name that a file system can hold.
+    async fn write(&self, to: &ObjectPath, bytes: Vec<u8>) -> object_store::Result<()> {
+        let new = ObjectPath::from_iter([NEW, &uuid::Uuid::new_v4().to_string()]);
+        self.store.put(&new, PutPayload::from(bytes)).await?;
+        let renamed = self.store.rename(&new, to).await;
+        if renamed.is_err() {
+            let _ = self.store.delete(&new).await;
+        }
+        renamed
+    }
+
     /// Stores `bytes` as the file `key`, replacing any file with that key.
     ///
     /// # Errors
@@ -165,12 +190,10 @@ impl StageStore {
         let (data, meta) = (path(DATA, key)?, path(META, key)?);
         futures::executor::block_on(async {
             // The file is listed once its metadata is there, so the bytes go first.
-            self.store
-                .put(&data, PutPayload::from(bytes))
+            self.write(&data, bytes)
                 .await
                 .map_err(|e| stage_error("put", e))?;
-            self.store
-                .put(&meta, PutPayload::from(sidecar(&file).into_bytes()))
+            self.write(&meta, sidecar(&file).into_bytes())
                 .await
                 .map_err(|e| stage_error("put metadata", e))?;
             Ok(file)
@@ -265,8 +288,7 @@ impl StageStore {
                     .rename(&data, &new_data)
                     .await
                     .map_err(|e| stage_error("rename", e))?;
-                self.store
-                    .put(&new_meta, PutPayload::from(sidecar(&file).into_bytes()))
+                self.write(&new_meta, sidecar(&file).into_bytes())
                     .await
                     .map_err(|e| stage_error("rename metadata", e))
             })?;
@@ -502,6 +524,12 @@ mod tests {
             store.put(key, b"y".to_vec(), None, at).unwrap();
         }
 
+        // A name of any length can be replaced and get another stage.
+        store.put(&long, b"new".to_vec(), None, at).unwrap();
+        store.rename("s", "t").unwrap();
+        store.rename("t", "s").unwrap();
+        assert_eq!(store.read(&long).unwrap(), b"new");
+
         // The older version stores a file again, and this one opens the store
         // twice more.
         for root in ["stages", "stage-meta"] {
@@ -510,6 +538,28 @@ mod tests {
         }
         open();
         assert_eq!(open().read("s/b").unwrap(), b"s/dir/x");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The server opens its store on the async runtime.
+    #[tokio::test]
+    async fn many_files_of_an_older_version_are_moved() {
+        let dir = std::env::temp_dir().join(format!("snowmock-stage-{}", uuid::Uuid::new_v4()));
+        for root in [DATA, META] {
+            std::fs::create_dir_all(dir.join(root).join("s/%-odd")).unwrap();
+            for i in 0..500 {
+                std::fs::write(dir.join(root).join(format!("s/{i}")), "x").unwrap();
+            }
+            // One that can't be moved stays, and the others don't wait for it.
+            std::fs::write(dir.join(root).join("s/odd"), "x").unwrap();
+        }
+        std::fs::create_dir_all(dir.join(NEW)).unwrap();
+        PartitionStore::local(&dir).unwrap();
+        for root in [DATA, META] {
+            assert!((0..500).all(|i| dir.join(root).join(format!("s/%-{i}")).is_file()));
+            assert!(dir.join(root).join("s/odd").is_file());
+        }
+        assert!(!dir.join(NEW).exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

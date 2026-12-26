@@ -1469,22 +1469,13 @@ mod tests {
         let files = ["s/ok_0_0_0.csv", "s/x", "s/x/data_0_0_0.csv"];
         assert_eq!(f.list("@s"), files);
 
-        // A file whose replacement can't be stored stays. The store writes
-        // `%-<name>#1` first, which is too long for a name of 252 bytes, so the
-        // file is put there by hand.
-        let long = "y".repeat(252);
-        let stage = "named/DB/PUBLIC/S/0";
-        for root in ["stages", "stage-meta"] {
-            let at = dir.join(root).join(stage);
-            let content = std::fs::read_to_string(at.join("%-x")).unwrap();
-            let content = content.replace(&format!("{stage}/x\n"), &format!("{stage}/{long}\n"));
-            std::fs::write(at.join(format!("%-{long}")), content).unwrap();
-        }
-        let before = f.text("@s/yyy");
-        f.error(&format!(
-            "COPY INTO @s/{long} FROM (SELECT 9) SINGLE = TRUE OVERWRITE = TRUE"
-        ));
-        assert_eq!(f.text("@s/yyy"), before);
+        // A file whose replacement can't be stored stays: there is a file where
+        // the store writes new ones first.
+        let before = f.text("@s/ok");
+        std::fs::remove_dir_all(dir.join("stage-new")).unwrap();
+        std::fs::write(dir.join("stage-new"), "").unwrap();
+        f.error("COPY INTO @s/ok_0_0_0.csv FROM (SELECT 9) SINGLE = TRUE OVERWRITE = TRUE");
+        assert_eq!(f.text("@s/ok"), before);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
