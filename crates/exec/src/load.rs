@@ -732,16 +732,17 @@ impl Columns {
         }
         let name = &self.names[at];
         let (typed, in_utc) = one_type("", name, first)?;
+        // Which of the two types one in UTC has here isn't recorded.
+        let ntz = DataType::Timestamp(TimeUnit::Nanosecond, None);
+        if in_utc && (formats.output(&ntz).or(formats.output(typed.data_type()))).is_some() {
+            return Err(SfError::not_supported(format!(
+                "COPY of the Parquet column '{name}', a timestamp in UTC, as text with \
+                 TIMESTAMP_NTZ_OUTPUT_FORMAT or TIMESTAMP_LTZ_OUTPUT_FORMAT"
+            )));
+        }
         let Some(format) = formats.output(typed.data_type()) else {
             return Ok(values.clone());
         };
-        if in_utc {
-            // Whether it is a TIMESTAMP_NTZ or a TIMESTAMP_LTZ isn't recorded.
-            return Err(SfError::not_supported(format!(
-                "COPY of the Parquet column '{name}', a timestamp in UTC, as text with \
-                 TIMESTAMP_LTZ_OUTPUT_FORMAT"
-            )));
-        }
         let utc = ltz::zone("UTC").map_err(|e| crate::engine_error(&e))?;
         let mut texts = Vec::with_capacity(values.len());
         for array in &self.moments[at] {

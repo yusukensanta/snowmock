@@ -4600,6 +4600,11 @@ pub(crate) mod tests {
             )),
             [["TIMESTAMP_LTZ", "04 -07", "\"04 -07\""]]
         );
+        // Which format such a one has as text for a column isn't recorded.
+        let utc = format!("COPY INTO y (s) FROM (SELECT $1:U FROM @s/d.parquet) {parquet}");
+        assert_eq!(f.error(&utc).code, "SNOWMOCK-0001");
+        f.run("alter session unset timestamp_ltz_output_format");
+        assert_eq!(f.error(&utc).code, "SNOWMOCK-0001");
         for source in &sources {
             f.run(&format!("COPY INTO y FROM {source}"));
         }
