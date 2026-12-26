@@ -774,7 +774,7 @@
 - { id: 'fn.extract_answer_snowflake_cortex', kind: function, name: 'EXTRACT_ANSWER (SNOWFLAKE.CORTEX)', docs: 'https://docs.snowflake.com/en/sql-reference/functions/extract_answer-snowflake-cortex', level: L0, crate: null }
 - { id: 'fn.extract_semantic_categories', kind: function, name: 'EXTRACT_SEMANTIC_CATEGORIES', docs: 'https://docs.snowflake.com/en/sql-reference/functions/extract_semantic_categories', level: L0, crate: null }
 - { id: 'fn.factorial', kind: function, name: 'FACTORIAL', docs: 'https://docs.snowflake.com/en/sql-reference/functions/factorial', level: L2, crate: snowmock-exec, internals_note: docs/internals/functions.md }
-- { id: 'fn.filter', kind: function, name: 'FILTER', docs: 'https://docs.snowflake.com/en/sql-reference/functions/filter', level: L0, crate: null }
+- { id: 'fn.filter', kind: function, name: 'FILTER', docs: 'https://docs.snowflake.com/en/sql-reference/functions/filter', level: L2, crate: snowmock-exec, internals_note: docs/internals/functions.md }
 - { id: 'fn.finetune_cancel', kind: function, name: 'FINETUNE (''CANCEL'') (SNOWFLAKE.CORTEX)', docs: 'https://docs.snowflake.com/en/sql-reference/functions/finetune-cancel', level: L0, crate: null }
 - { id: 'fn.finetune_create', kind: function, name: 'FINETUNE (''CREATE'') (SNOWFLAKE.CORTEX)', docs: 'https://docs.snowflake.com/en/sql-reference/functions/finetune-create', level: L0, crate: null }
 - { id: 'fn.finetune_describe', kind: function, name: 'FINETUNE (''DESCRIBE'') (SNOWFLAKE.CORTEX)', docs: 'https://docs.snowflake.com/en/sql-reference/functions/finetune-describe', level: L0, crate: null }
@@ -1038,7 +1038,7 @@
 - { id: 'fn.randstr', kind: function, name: 'RANDSTR', docs: 'https://docs.snowflake.com/en/sql-reference/functions/randstr', level: L2, crate: snowmock-exec, internals_note: docs/internals/generated-data.md }
 - { id: 'fn.rank', kind: function, name: 'RANK', docs: 'https://docs.snowflake.com/en/sql-reference/functions/rank', level: L0, measured: same, crate: null }
 - { id: 'fn.ratio_to_report', kind: function, name: 'RATIO_TO_REPORT', docs: 'https://docs.snowflake.com/en/sql-reference/functions/ratio_to_report', level: L2, crate: snowmock-exec, internals_note: docs/internals/aggregates.md }
-- { id: 'fn.reduce', kind: function, name: 'REDUCE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/reduce', level: L0, crate: null }
+- { id: 'fn.reduce', kind: function, name: 'REDUCE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/reduce', level: L2, crate: snowmock-exec, internals_note: docs/internals/functions.md }
 - { id: 'fn.regexp', kind: function, name: '[ NOT ] REGEXP', docs: 'https://docs.snowflake.com/en/sql-reference/functions/regexp', level: L2, crate: snowmock-exec, internals_note: docs/internals/functions.md }
 - { id: 'fn.regexp_extract_all', kind: function, name: 'REGEXP_EXTRACT_ALL', docs: 'https://docs.snowflake.com/en/sql-reference/functions/regexp_substr_all', level: L2, crate: snowmock-exec, internals_note: docs/internals/functions.md }
 - { id: 'fn.regexp_count', kind: function, name: 'REGEXP_COUNT', docs: 'https://docs.snowflake.com/en/sql-reference/functions/regexp_count', level: L2, crate: snowmock-exec, internals_note: docs/internals/functions.md }
@@ -1523,7 +1523,7 @@
 - { id: 'fn.to_uuid', kind: function, name: 'TO_UUID', docs: 'https://docs.snowflake.com/en/sql-reference/functions/to_uuid', level: L0, crate: null }
 - { id: 'fn.to_variant', kind: function, name: 'TO_VARIANT', docs: 'https://docs.snowflake.com/en/sql-reference/functions/to_variant', level: L2, crate: snowmock-exec, internals_note: docs/internals/semi-structured.md }
 - { id: 'fn.to_xml', kind: function, name: 'TO_XML', docs: 'https://docs.snowflake.com/en/sql-reference/functions/to_xml', level: L0, crate: null }
-- { id: 'fn.transform', kind: function, name: 'TRANSFORM', docs: 'https://docs.snowflake.com/en/sql-reference/functions/transform', level: L0, crate: null }
+- { id: 'fn.transform', kind: function, name: 'TRANSFORM', docs: 'https://docs.snowflake.com/en/sql-reference/functions/transform', level: L2, crate: snowmock-exec, internals_note: docs/internals/functions.md }
 - { id: 'fn.translate', kind: function, name: 'TRANSLATE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/translate', level: L0, measured: same, crate: null }
 - { id: 'fn.translate_snowflake_cortex', kind: function, name: 'TRANSLATE (SNOWFLAKE.CORTEX)', docs: 'https://docs.snowflake.com/en/sql-reference/functions/translate-snowflake-cortex', level: L0, crate: null }
 - { id: 'fn.trim', kind: function, name: 'TRIM', docs: 'https://docs.snowflake.com/en/sql-reference/functions/trim', level: L0, measured: same, crate: null }

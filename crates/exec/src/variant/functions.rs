@@ -262,7 +262,7 @@ pub(super) fn duplicates(mode: Option<&ScalarValue>) -> Result<Duplicates> {
 
 /// A value of an engine type as the semi-structured value `TO_VARIANT` makes
 /// of it, row by row.
-pub(super) fn values(array: &ArrayRef) -> SfResult<Vec<Option<Json>>> {
+pub(crate) fn values(array: &ArrayRef) -> SfResult<Vec<Option<Json>>> {
     let n = array.len();
     let each = |f: &dyn Fn(usize) -> SfResult<Json>| -> SfResult<Vec<Option<Json>>> {
         (0..n)
@@ -396,7 +396,7 @@ pub(super) fn json_type(t: &DataType) -> bool {
 }
 
 /// `from` as a column of `kind`: `TO_VARIANT`, `TO_OBJECT` or `TO_ARRAY`.
-pub(super) fn convert(kind: Kind, from: &ArrayRef) -> SfResult<ArrayRef> {
+pub(crate) fn convert(kind: Kind, from: &ArrayRef) -> SfResult<ArrayRef> {
     let source = Kind::of(from.data_type());
     if source == Some(kind) {
         return Ok(Arc::clone(from));

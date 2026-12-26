@@ -1131,7 +1131,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`FACTORIAL`](https://docs.snowflake.com/en/sql-reference/functions/factorial) | Emulated |
 | [`FALSE_COUNT (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_false_count) | Not supported |
 | [`FALSE_PERCENT (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_false_percent) | Not supported |
-| [`FILTER`](https://docs.snowflake.com/en/sql-reference/functions/filter) | Not supported |
+| [`FILTER`](https://docs.snowflake.com/en/sql-reference/functions/filter) | Emulated |
 | [`FINETUNE ('CANCEL') (SNOWFLAKE.CORTEX)`](https://docs.snowflake.com/en/sql-reference/functions/finetune-cancel) | Not supported |
 | [`FINETUNE ('CREATE') (SNOWFLAKE.CORTEX)`](https://docs.snowflake.com/en/sql-reference/functions/finetune-create) | Not supported |
 | [`FINETUNE ('DESCRIBE') (SNOWFLAKE.CORTEX)`](https://docs.snowflake.com/en/sql-reference/functions/finetune-describe) | Not supported |
@@ -1587,7 +1587,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`RANDSTR`](https://docs.snowflake.com/en/sql-reference/functions/randstr) | Emulated |
 | [`RANK`](https://docs.snowflake.com/en/sql-reference/functions/rank) | Works |
 | [`RATIO_TO_REPORT`](https://docs.snowflake.com/en/sql-reference/functions/ratio_to_report) | Emulated |
-| [`REDUCE`](https://docs.snowflake.com/en/sql-reference/functions/reduce) | Not supported |
+| [`REDUCE`](https://docs.snowflake.com/en/sql-reference/functions/reduce) | Emulated |
 | [`REFERENTIAL_INTEGRITY_COUNT (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_referential_integrity_count) | Not supported |
 | [`REGEXP_COUNT`](https://docs.snowflake.com/en/sql-reference/functions/regexp_count) | Emulated |
 | [`REGEXP_EXTRACT_ALL`](https://docs.snowflake.com/en/sql-reference/functions/regexp_substr_all) | Emulated |
@@ -2120,7 +2120,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`TO_UUID`](https://docs.snowflake.com/en/sql-reference/functions/to_uuid) | Not supported |
 | [`TO_VARIANT`](https://docs.snowflake.com/en/sql-reference/functions/to_variant) | Emulated |
 | [`TO_XML`](https://docs.snowflake.com/en/sql-reference/functions/to_xml) | Not supported |
-| [`TRANSFORM`](https://docs.snowflake.com/en/sql-reference/functions/transform) | Not supported |
+| [`TRANSFORM`](https://docs.snowflake.com/en/sql-reference/functions/transform) | Emulated |
 | [`TRANSLATE`](https://docs.snowflake.com/en/sql-reference/functions/translate) | Works |
 | [`TRANSLATE (SNOWFLAKE.CORTEX)`](https://docs.snowflake.com/en/sql-reference/functions/translate-snowflake-cortex) | Not supported |
 | [`TRIM`](https://docs.snowflake.com/en/sql-reference/functions/trim) | Works |

@@ -60,7 +60,16 @@ References: [POSITION](https://docs.snowflake.com/en/sql-reference/functions/pos
 
 **Pruning.** `REGEXP_LIKE(col, 'abc.*')` skips partitions as `col LIKE 'abc%'` would ([pruning](pruning.md)). This works for a pattern that starts with plain characters and has no `|` and no parameters.
 
+## FILTER, TRANSFORM and REDUCE
+
+- The elements of an array reach the lambda as `VARIANT` values, so `x + 1` is a `FLOAT`. A parameter with a type (`x int -> …`) is cast where it is read (`snowmock-sql`).
+- A SQL NULL element is NULL in the lambda, and a NULL that `TRANSFORM` gets is `undefined` in its array. A `VARIANT` that is no array counts as an array of itself; a JSON null as no array.
+- A second parameter is the element's place, from 0.
+- `REDUCE` keeps its value in the type that the lambda gives: the body is planned until the two agree (`higher_order.rs`).
+
 ## Differences
+
+- `REDUCE` is `SNOWMOCK-0001` for a lambda that gives more decimal places each round (`a * 1.5`), and for a start that would be written or rounded otherwise as the lambda's type (a `FLOAT` start with a string lambda). An aggregate in a lambda is `SNOWMOCK-0001` (Snowflake: `001156`). `001044` for these functions has no place.
 
 - `LAG` and `LEAD` take `IGNORE NULLS` inside the parentheses too, a syntax error on Snowflake.
 - `s::INT > 1 AND SQUARE(n) > 1` runs if `n` excludes the rows with a bad `s`. Snowflake converts first and fails with `100038` (recorded 2026-12-26).

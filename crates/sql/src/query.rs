@@ -32,11 +32,11 @@ use snowmock_core::types::MAX_NUMBER_PRECISION;
 use sqlparser::ast::{
     CaseWhen, CastKind, DataType, DateTimeField, ExactNumberInfo, ExcludeSelectItem, Expr,
     Function, FunctionArg, FunctionArgExpr, FunctionArgumentList, FunctionArguments, Ident,
-    JoinConstraint, JoinOperator, ObjectName, ObjectNamePart, Query, RenameSelectItem, Select,
-    SelectItem, SelectItemQualifiedWildcardKind, SetExpr, SetQuantifier, Statement, TableAlias,
-    TableAliasColumnDef, TableFactor, TableWithJoins, TimezoneInfo, Visit, VisitMut, Visitor,
-    VisitorMut, WildcardAdditionalOptions, WindowFrameBound, WindowSpec, WindowType,
-    visit_relations,
+    JoinConstraint, JoinOperator, LambdaFunction, ObjectName, ObjectNamePart, OneOrManyWithParens,
+    Query, RenameSelectItem, Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr,
+    SetQuantifier, Statement, TableAlias, TableAliasColumnDef, TableFactor, TableWithJoins,
+    TimezoneInfo, Visit, VisitMut, Visitor, VisitorMut, WildcardAdditionalOptions,
+    WindowFrameBound, WindowSpec, WindowType, visit_relations,
 };
 
 use crate::names::ObjName;
@@ -119,6 +119,79 @@ fn output_name(item: &SelectItem, text: Option<&str>) -> Option<String> {
             None => computed_name(&text.map_or_else(|| expr.to_string(), str::to_string)),
         }),
         _ => None,
+    }
+}
+
+/// Normalises a lambda's parameters as its body's names are. The engine takes no
+/// parameter with a type, so one that has a type is cast where it is read.
+fn lambda_parameters(lambda: &mut LambdaFunction) {
+    let parameters = match &mut lambda.params {
+        OneOrManyWithParens::One(parameter) => std::slice::from_mut(parameter),
+        OneOrManyWithParens::Many(parameters) => parameters.as_mut_slice(),
+    };
+    for parameter in parameters {
+        canon_ident(&mut parameter.name);
+        let Some(data_type) = parameter.data_type.take() else {
+            continue;
+        };
+        let mut reads = TypedReads {
+            name: parameter.name.value.clone(),
+            data_type,
+            hidden: 0,
+        };
+        let _ = VisitMut::visit(&mut *lambda.body, &mut reads);
+    }
+}
+
+/// Casts what reads a lambda's typed parameter, which a lambda inside it that
+/// has a parameter of the same name hides.
+struct TypedReads {
+    name: String,
+    data_type: DataType,
+    /// The lambdas around the current expression that hide the parameter.
+    hidden: usize,
+}
+
+impl TypedReads {
+    fn hides(&self, expr: &Expr) -> bool {
+        let Expr::Lambda(lambda) = expr else {
+            return false;
+        };
+        lambda.params.iter().any(|parameter| {
+            let mut name = parameter.name.clone();
+            canon_ident(&mut name);
+            name.value == self.name
+        })
+    }
+}
+
+impl VisitorMut for TypedReads {
+    type Break = ();
+
+    fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+        self.hidden += usize::from(self.hides(expr));
+        ControlFlow::Continue(())
+    }
+
+    /// After what is in it, so that the new cast isn't looked at again.
+    fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+        if self.hides(expr) {
+            self.hidden -= 1;
+        } else if let Expr::Identifier(id) = expr
+            && self.hidden == 0
+        {
+            let mut read = id.clone();
+            canon_ident(&mut read);
+            if read.value == self.name {
+                *expr = Expr::Cast {
+                    kind: CastKind::Cast,
+                    expr: Box::new(Expr::Identifier(read)),
+                    data_type: self.data_type.clone(),
+                    format: None,
+                };
+            }
+        }
+        ControlFlow::Continue(())
     }
 }
 
@@ -216,6 +289,7 @@ impl VisitorMut for Normalize<'_> {
         match expr {
             Expr::Identifier(id) => canon_ident(id),
             Expr::CompoundIdentifier(ids) => ids.iter_mut().for_each(canon_ident),
+            Expr::Lambda(lambda) => lambda_parameters(lambda),
             Expr::Function(f) => {
                 for part in &mut f.name.0 {
                     if let ObjectNamePart::Identifier(id) = part

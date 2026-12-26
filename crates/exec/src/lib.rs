@@ -53,6 +53,7 @@ mod guard;
 mod guarded_filter;
 mod held;
 mod hidden_aliases;
+mod higher_order;
 mod iff;
 mod in_names;
 mod in_order;
@@ -971,6 +972,7 @@ fn context(
     // Last, as `position` is also an alias of the engine's `strpos`.
     ctx.register_udf(null_args::wrap(Arc::new(text_search::position())));
     variant::register(&ctx);
+    higher_order::register(&ctx);
     for table in tables {
         register(&ctx, table, storage, counter)?;
     }
