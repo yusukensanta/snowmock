@@ -1,0 +1,29 @@
+> SELECT * FROM VALUES (2,'b',NULL),(1,'z',1),(2,'a',3),(NULL,'q',2) t(a,b,c) ORDER BY ALL
+[{"A":1,"B":"z","C":1},{"A":2,"B":"a","C":3},{"A":2,"B":"b","C":null},{"A":null,"B":"q","C":2}]
+snowmock: ERR 904 42000 SQL compilation error: error line 0 at position 0
+invalid identifier 'ALL'
+
+> SELECT a, b FROM VALUES (2,'b'),(1,'z'),(2,'a'),(NULL,'q') t(a,b) ORDER BY ALL DESC NULLS LAST
+[{"A":2,"B":"b"},{"A":2,"B":"a"},{"A":1,"B":"z"},{"A":null,"B":"q"}]
+
+> SELECT b, a FROM VALUES (1,'b'),(1,'a'),(2,'a'),(NULL,'a') t(a,b) ORDER BY ALL ASC NULLS FIRST
+[{"A":null,"B":"a"},{"A":1,"B":"a"},{"A":2,"B":"a"},{"A":1,"B":"b"}]
+
+> SELECT x FROM VALUES (3),(NULL),(1) t(x) UNION SELECT y FROM VALUES (2) u(y) ORDER BY ALL DESC
+[{"X":null},{"X":3},{"X":2},{"X":1}]
+
+> SELECT x, x % 2 FROM VALUES (3),(1),(2) t(x) ORDER BY ALL LIMIT 2
+[{"X % 2":1,"X":1},{"X % 2":0,"X":2}]
+
+> SELECT TO_JSON(v) j, a FROM (SELECT column1 AS a, PARSE_JSON(column2) AS v FROM VALUES (2,'"b"'),(1,'10'),(1,'9'),(1,NULL),(1,'null')) ORDER BY a, v
+[{"A":1,"J":"9"},{"A":1,"J":"10"},{"A":1,"J":"null"},{"A":1,"J":null},{"A":2,"J":"\"b\""}]
+
+> SELECT * FROM (SELECT column1 AS a, PARSE_JSON(column2) AS v FROM VALUES (2,'"b"'),(1,'10'),(1,'9'),(1,NULL),(1,'null')) ORDER BY ALL
+[{"A":1,"V":"9"},{"A":1,"V":"10"},{"A":1,"V":"null"},{"A":1,"V":null},{"A":2,"V":"\"b\""}]
+snowmock: ERR 904 42000 SQL compilation error: error line 0 at position 0
+invalid identifier 'ALL'
+
+> SELECT 1 a UNION ALL BY NAME SELECT 2 b, 1 a ORDER BY ALL
+[{"A":1,"B":2},{"A":1,"B":null}]
+snowmock: ERR 904 42000 SQL compilation error: error line 0 at position 0
+invalid identifier 'ALL'

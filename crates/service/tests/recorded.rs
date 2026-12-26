@@ -311,6 +311,7 @@ recorded! {
     merge_results
     merge_sources_and_casts
     minus
+    order_by_all
     recursive_names
     numbers
     object_construct_star
