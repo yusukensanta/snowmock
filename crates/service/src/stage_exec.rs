@@ -1075,29 +1075,18 @@ fn remote_file_not_found(shown: &str) -> SfError {
     )
 }
 
-/// The files that `list` selects, with their bytes, for a statement that reads
-/// them without keeping others out. A file that was removed since it was listed
-/// makes it list once more: the answer is then that of a moment later. A file
-/// that is listed and can't be read is an error, never fewer rows.
-fn read_listed(
-    stages: &StageStore,
-    mut list: impl FnMut() -> SfResult<Vec<Selected>>,
-) -> SfResult<Vec<(Selected, Vec<u8>)>> {
-    let mut again = true;
-    'listing: loop {
-        let mut read = Vec::new();
-        for file in list()? {
-            match stages.read_if_there(&file.file.key)? {
-                Some(bytes) => read.push((file, bytes)),
-                None if again && stages.head(&file.file.key)?.is_none() => {
-                    again = false;
-                    continue 'listing;
-                }
-                None => return Err(remote_file_not_found(&file.shown)),
-            }
-        }
-        return Ok(read);
-    }
+/// The listed `files` with their bytes, for a statement that reads them without
+/// keeping others out. One that is gone is an error and never fewer rows.
+/// Listing once more wouldn't do: a stage that is renamed meanwhile lists
+/// nothing under its old place.
+fn read_listed(stages: &StageStore, files: Vec<Selected>) -> SfResult<Vec<(Selected, Vec<u8>)>> {
+    files
+        .into_iter()
+        .map(|file| match stages.read_if_there(&file.file.key)? {
+            Some(bytes) => Ok((file, bytes)),
+            None => Err(remote_file_not_found(&file.shown)),
+        })
+        .collect()
 }
 
 /// The target columns of a `COPY` with their types.
@@ -1954,7 +1943,8 @@ impl CatalogExec<'_> {
             ));
         };
         let mut found: Vec<Inferred> = Vec::new();
-        let mut files = read_listed(stages, || select(stages, &stage, &location.path, None))?;
+        let listed = select(stages, &stage, &location.path, None)?;
+        let mut files = read_listed(stages, listed)?;
         let count = files.len();
         for (file, bytes) in &mut files {
             let name = stage.path(&file.file);

@@ -208,9 +208,8 @@ impl CatalogExec<'_> {
             zone: &zone,
         };
         let mut digests: BTreeMap<std::rc::Rc<str>, String> = BTreeMap::new();
-        let files = read_listed(staging.stages, || {
-            Self::staged_files(read, &stage, &staging)
-        })?;
+        let listed = Self::staged_files(read, &stage, &staging)?;
+        let files = read_listed(staging.stages, listed)?;
         for (file, bytes) in files {
             let path = stage.path(&file.file);
             let origin = (path, file.file.last_modified);
