@@ -60,7 +60,9 @@ pub(crate) fn takes(to: SfType, from: SfType) -> bool {
             !matches!(from, SfType::Binary { .. } | SfType::Array | SfType::Object)
         }
         SfType::Boolean => is_number || is_text || from == SfType::Boolean,
-        SfType::Date => is_timestamp || is_text || from == SfType::Date,
+        SfType::Date | SfType::TimestampTz { .. } => {
+            is_timestamp || is_text || from == SfType::Date
+        }
         SfType::Time { .. } => is_timestamp || is_text || matches!(from, SfType::Time { .. }),
         SfType::TimestampNtz { .. } | SfType::TimestampLtz { .. } => {
             is_text
@@ -78,7 +80,6 @@ pub(crate) fn takes(to: SfType, from: SfType) -> bool {
                 | SfType::Boolean
         ),
         SfType::Object | SfType::Array => from == to || from == SfType::Variant,
-        SfType::TimestampTz { .. } => is_text || is_timestamp || from == SfType::Date,
     }
 }
 

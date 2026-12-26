@@ -131,13 +131,19 @@ fn overflow() -> DataFusionError {
 /// value that doesn't convert NULL, as `TRY_CAST` does. Casts that don't
 /// depend on the zone are the engine's.
 pub(crate) fn convert(array: &ArrayRef, to: &DataType, tz: Tz, safe: bool) -> Result<ArrayRef> {
+    if is_timestamp_tz(to) {
+        timestamp_tz::from_array(array, tz, safe)
+    } else {
+        convert_plain(array, to, tz, safe)
+    }
+}
+
+/// [`convert`] to a type that the engine has.
+fn convert_plain(array: &ArrayRef, to: &DataType, tz: Tz, safe: bool) -> Result<ArrayRef> {
     let options = CastOptions {
         safe,
         ..CastOptions::default()
     };
-    if is_timestamp_tz(to) {
-        return timestamp_tz::from_array(array, tz, safe);
-    }
     let readable;
     let array = if is_text(array.data_type()) && detect::reads(to) {
         readable = detect::readable(array, to, safe)?;
