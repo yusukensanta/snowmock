@@ -871,17 +871,16 @@ fn copy_field(s: &mut Scanner<'_>) -> Option<CopyField> {
     } else {
         s.pos = at;
     }
-    let field = match quoted_field(s) {
-        Some(field) => field,
-        None => {
-            if s.bump() != Some('$') {
-                return None;
-            }
-            s.take_while(|c| c.is_ascii_digit())
-                .parse()
-                .ok()
-                .filter(|n| *n > 0)?
+    let field = if let Some(field) = quoted_field(s) {
+        field
+    } else {
+        if s.bump() != Some('$') {
+            return None;
         }
+        s.take_while(|c| c.is_ascii_digit())
+            .parse()
+            .ok()
+            .filter(|n| *n > 0)?
     };
     let mut item = CopyField {
         field,
