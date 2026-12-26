@@ -36,6 +36,8 @@ All of these were recorded on 2026-12-26 (#652).
 - **`GROUP BY` keys that differ only by their casts** (`v::INT, v::FLOAT`) get names of their own: `snowmock-sql` wraps them in `snowmock_named_key`, which the engine names with the casts (`group_keys.rs`, #671).
 - **`ORDER BY` an alias that is also a column** which another item reads (`SELECT x::INT AS k, k::FLOAT … GROUP BY 1, 2 ORDER BY k`) sorts by the alias: in the statement's own query with a `GROUP BY`, the alias gets an internal name that no column has, for sort keys of names, constants, operators and casts (#784).
 
+A bare `NULL` is summed and averaged as a `NUMBER(18,0)`: `SUM(NULL)` is `NUMBER(30,0)`, `AVG(NULL)` `NUMBER(36,6)`, and over a whole partition `NUMBER(33,3)` (recorded 2026-12-26).
+
 ## Differences
 
 - Such an `ORDER BY` in a subquery or view that keeps only some rows, in other parentheses, or in a sort key that calls a function, is `SNOWMOCK-0001` when another item casts the column (#838): the engine would sort by that item. Snowflake reads the name as the alias in a call too (`ABS(k)`, recorded 2026-12-26).
