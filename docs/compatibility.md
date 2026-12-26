@@ -111,7 +111,7 @@ How far each Snowflake command and function is supported is tracked in `registry
   - Fail with `SNOWMOCK-0001`: `GRANT OWNERSHIP ON FUTURE …` and of a system role, database roles, shares, privileges granted to users (#433), timed grants of a role, grants on functions and procedures (#432), `INCLUDE HIERARCHY`, `CREATE TABLE … COPY GRANTS` (#431), and a `REVOKE` without `CASCADE` of a privilege that was granted on (Snowflake fails too, with an error that isn't recorded).
   - The system roles are granted to each other in Snowflake, and hold privileges from the start. snowmock doesn't list that.
   - Future grants, and what `ALL` means for a few kinds of object, follow the documentation, not a recording.
-  - `UNDROP` doesn't bring an object's grants back; in Snowflake it does (#439). `CREATE OR REPLACE VIEW … COPY GRANTS` drops the view's grants (#431).
+  - Versions up to v0.14.13 lost an object's grants with `UNDROP` (#439). `CREATE OR REPLACE VIEW … COPY GRANTS` drops the view's grants (#431).
 - Temporary tables belong to their session, hide a permanent table or a view of their name, and go when the session ends, as on Snowflake (recorded 2026-12-26; [catalog](internals/catalog.md)). Their data files stay in the data directory, as those of a dropped table do.
 - Object types without their own model are stored as written, without validating their properties. `SHOW` for them returns generic columns, and their runtime actions do nothing: tasks don't run, alerts don't fire, stages hold no files.
 - `SHOW COLUMNS` leaves out the columns of views, and fails for a view by name (`SNOWMOCK-0001`). `CLUSTER BY` and `DATA_RETENTION_TIME_IN_DAYS` in `CREATE TABLE` have no effect ([catalog](internals/catalog.md)).
