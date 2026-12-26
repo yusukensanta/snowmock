@@ -148,6 +148,8 @@ struct Session {
     statement: String,
     /// Session-level parameter values, by upper-case name.
     parameters: BTreeMap<String, String>,
+    /// What the parameters that the running request has set were before it.
+    overridden: BTreeMap<&'static str, Option<String>>,
     /// Variables made with `SET`, by canonical name.
     variables: variables::Variables,
     /// The ids of its statements, for `LAST_QUERY_ID`.
@@ -180,6 +182,34 @@ impl Session {
     /// catalog object, and `ALTER ACCOUNT SET` is not supported.
     fn time_zone(&self) -> String {
         time_zone(&self.parameters)
+    }
+
+    /// Sets the parameters of one request, until
+    /// [`Self::restore_parameters`].
+    fn override_parameters(&mut self, sent: &[(String, String)]) -> SfResult<()> {
+        let values = parameters::request_values(sent)?;
+        // Whether a transaction stays open after the statement isn't known.
+        let autocommit = self.autocommit().to_string();
+        if values
+            .iter()
+            .any(|(name, value)| *name == "AUTOCOMMIT" && *value != autocommit)
+        {
+            return Err(SfError::not_supported("AUTOCOMMIT for one statement"));
+        }
+        for (name, value) in values {
+            let before = self.parameters.insert(name.to_string(), value);
+            self.overridden.insert(name, before);
+        }
+        Ok(())
+    }
+
+    fn restore_parameters(&mut self) {
+        for (name, before) in std::mem::take(&mut self.overridden) {
+            match before {
+                Some(value) => self.parameters.insert(name.to_string(), value),
+                None => self.parameters.remove(name),
+            };
+        }
     }
 
     /// The effective `AUTOCOMMIT`, looked up like the time zone.
@@ -762,6 +792,7 @@ impl Service {
                     .iter()
                     .map(|(name, value)| (name, value)),
             )?,
+            overridden: BTreeMap::new(),
             variables: variables::Variables::new(),
             queries: Vec::new(),
             blocks: 0,
@@ -900,6 +931,29 @@ impl Service {
         self.run(token, sql, binds, None, Mode::Describe)
     }
 
+    /// One query request of a driver: [`Self::execute_with_binds`],
+    /// [`Self::execute_with_staged_binds`] or [`Self::describe`], with the
+    /// parameters that the request sets for its statement alone.
+    ///
+    /// # Errors
+    /// As those, and as `ALTER SESSION` for a parameter's value.
+    pub fn execute_request(
+        &self,
+        token: &str,
+        sql: &str,
+        binds: &BTreeMap<usize, Bind>,
+        staged_at: Option<&str>,
+        describe_only: bool,
+        parameters: &[(String, String)],
+    ) -> Result<QueryOutcome, QueryError> {
+        let mode = if describe_only {
+            Mode::Describe
+        } else {
+            Mode::Execute
+        };
+        self.run_with(token, sql, binds, staged_at, mode, parameters)
+    }
+
     fn run(
         &self,
         token: &str,
@@ -907,6 +961,18 @@ impl Service {
         binds: &BTreeMap<usize, Bind>,
         staged_at: Option<&str>,
         mode: Mode,
+    ) -> Result<QueryOutcome, QueryError> {
+        self.run_with(token, sql, binds, staged_at, mode, &[])
+    }
+
+    fn run_with(
+        &self,
+        token: &str,
+        sql: &str,
+        binds: &BTreeMap<usize, Bind>,
+        staged_at: Option<&str>,
+        mode: Mode,
+        parameters: &[(String, String)],
     ) -> Result<QueryOutcome, QueryError> {
         let session = self.session(token)?;
         let mut session = session
@@ -917,7 +983,12 @@ impl Service {
         if session.closed {
             return Err(gone_session().into());
         }
-        self.run_in(session, sql, binds, staged_at, mode)
+        session
+            .override_parameters(parameters)
+            .map_err(|error| self.failed_early(session, error, mode))?;
+        let done = self.run_in(session, sql, binds, staged_at, mode);
+        session.restore_parameters();
+        done
     }
 
     /// Runs one statement, of a client or of a block, in a session that is locked.
@@ -1425,6 +1496,8 @@ fn alter_session(s: &mut Session, change: SessionChange, mode: Mode) -> SfResult
         if name == "AUTOCOMMIT" && value.as_deref() != Some("false") {
             s.txn.commit()?;
         }
+        // It stays, whatever the request set for this statement.
+        s.overridden.remove(name);
         match value {
             Some(value) => s.parameters.insert(name.to_string(), value),
             None => s.parameters.remove(name),
@@ -5401,6 +5474,54 @@ mod tests {
         };
         assert_eq!(at_login("TIMESTAMP_NTZ"), "ok");
         assert_eq!(at_login("TIMESTAMP_LTZ"), "SNOWMOCK-0001");
+    }
+
+    /// The parameters of a request count for its statement alone (#875).
+    #[test]
+    fn a_request_has_parameters_of_its_own() {
+        let svc = service();
+        let token = login(&svc).session_token;
+        run(&svc, &token, "alter session set timezone = 'UTC'");
+        let with = |sql: &str, sent: &[(&str, &str)]| {
+            let sent: Vec<_> = sent
+                .iter()
+                .map(|(n, v)| ((*n).to_string(), (*v).to_string()))
+                .collect();
+            svc.execute_request(&token, sql, &BTreeMap::new(), None, false, &sent)
+                .map_or_else(
+                    |e| e.error.code.clone(),
+                    |out| format!("{:?}", out.rows[0][0]),
+                )
+        };
+        let plain = |sql: &str| with(sql, &[]);
+        let hour = "select '2024-01-01 12:00:00 +0000'::timestamp_tz::timestamp_ltz::varchar";
+        let utc = plain(hour);
+        let tokyo = [("timezone", "Asia/Tokyo"), ("NEW_SQL_FORMAT", "false")];
+        let there = with(hour, &tokyo);
+        assert!(there.contains("21:00:00.000 +0900"), "{there} {utc}");
+        assert_eq!(plain(hour), utc);
+        let date = [("DATE_OUTPUT_FORMAT", "DD.MM.YYYY")];
+        assert_eq!(
+            with("select '2024-01-02'::date::varchar", &date),
+            r#"Text("02.01.2024")"#
+        );
+        for (name, value, code) in [
+            ("TIMEZONE", "Nowhere", "001008"),
+            ("WEEK_START", "x", "001008"),
+            ("TIMESTAMP_TYPE_MAPPING", "TIMESTAMP_LTZ", "SNOWMOCK-0001"),
+            ("AUTOCOMMIT", "false", "SNOWMOCK-0001"),
+        ] {
+            assert_eq!(with(hour, &[(name, value)]), code, "{name}");
+        }
+        assert!(!with(hour, &[("AUTOCOMMIT", "true")]).starts_with("SNOWMOCK"));
+        // What the statement itself sets stays.
+        with(
+            "alter session set timezone = 'Asia/Tokyo'",
+            &[("TIMEZONE", "UTC")],
+        );
+        assert!(plain(hour).contains("+0900"));
+        with("alter session set query_tag = 'a'", &[("TIMEZONE", "UTC")]);
+        assert!(plain(hour).contains("+0900"));
     }
 
     #[test]
