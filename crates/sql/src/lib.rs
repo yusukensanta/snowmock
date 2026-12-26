@@ -1289,7 +1289,8 @@ mod tests {
             [
                 "arguments=(X NUMBER, y \"z VARCHAR)",
                 "body=x + 1",
-                "returns=NUMBER(38,0)"
+                "returns=NUMBER(38,0)",
+                "types=(NUMBER, DEFAULT VARCHAR)"
             ]
         );
         assert_eq!(comment, None);
@@ -1307,6 +1308,7 @@ mod tests {
                 "memoizable=TRUE",
                 "null_call=FALSE",
                 "returns=VARCHAR(10)",
+                "types=(FLOAT)",
                 "volatility=IMMUTABLE"
             ]
         );
@@ -1324,7 +1326,8 @@ mod tests {
                 "language=PYTHON",
                 "packages=('numpy')",
                 "returns=TABLE (A NUMBER, B VARCHAR)",
-                "runtime_version=3.11"
+                "runtime_version=3.11",
+                "types=()"
             ]
         );
         // A body without quotes, and types of several words.

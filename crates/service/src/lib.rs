@@ -9331,7 +9331,10 @@ mod tests {
             "create function f(x string) returns string as 'x'",
         );
         let fns = run(&svc, &token, "show functions");
-        assert_eq!(texts(&fns, "name"), ["F(NUMBER)", "F(VARCHAR)"]);
+        assert_eq!(
+            texts(&fns, "arguments"),
+            ["F(NUMBER) RETURN NUMBER", "F(VARCHAR) RETURN VARCHAR"]
+        );
         // Two overloads: the name alone is ambiguous, so it matches neither.
         assert_eq!(
             svc.execute(&token, "drop function f")

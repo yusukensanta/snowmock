@@ -12,7 +12,7 @@ use crate::model::{Database, Schema, Table};
 use crate::object::CatalogObject;
 use crate::object_types::{ObjectType, Scope};
 use crate::store::MetadataStore;
-use crate::{information_schema, typed};
+use crate::{information_schema, routine, typed};
 
 /// One output column of a SHOW or DESCRIBE command.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1031,6 +1031,12 @@ pub fn show_objects(
             "typed SHOW without output",
         ));
     }
+    if ty.name == "FUNCTION" || ty.name == "PROCEDURE" {
+        return Ok(show_routines(
+            ty.name,
+            &filter.apply(objects, |o| &o.key.name),
+        ));
+    }
     if ty.name == "VARIABLE" {
         return Ok(show_schema_variables(
             filter.apply(objects, |o| &o.key.name),
@@ -1062,6 +1068,111 @@ pub fn show_objects(
         })
         .collect();
     Ok(ShowResult { columns, rows })
+}
+
+/// The columns of `SHOW FUNCTIONS` (recorded 2026-12-26). `SHOW PROCEDURES`
+/// has those up to `external_access_integrations`.
+pub const SHOW_FUNCTIONS: &[ShowColumn] = &[
+    ltz("created_on"),
+    text("name"),
+    text("schema_name"),
+    text("is_builtin"),
+    text("is_aggregate"),
+    text("is_ansi"),
+    number9("min_num_arguments"),
+    number9("max_num_arguments"),
+    text("arguments"),
+    text("description"),
+    text("catalog_name"),
+    text("is_table_function"),
+    text("valid_for_clustering"),
+    text("is_secure"),
+    text("secrets"),
+    text("external_access_integrations"),
+    text("is_external_function"),
+    text("language"),
+    text("is_memoizable"),
+    text("is_data_metric"),
+    text("is_ai_function"),
+];
+
+/// How many columns of [`SHOW_FUNCTIONS`] `SHOW PROCEDURES` has.
+const PROCEDURE_COLUMNS: usize = 16;
+
+/// How many types `(NUMBER, VECTOR(FLOAT, 3))` lists.
+fn argument_count(types: &str) -> i128 {
+    let (mut depth, mut commas) = (0_i32, 0);
+    for c in types.chars() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            ',' if depth == 1 => commas += 1,
+            _ => {}
+        }
+    }
+    if types.len() <= 2 { 0 } else { commas + 1 }
+}
+
+/// `SHOW FUNCTIONS` and `SHOW PROCEDURES`, with `USER` or without: Snowflake's
+/// own are not listed.
+fn show_routines(kind: &str, routines: &[CatalogObject]) -> ShowResult {
+    let columns = if kind == "PROCEDURE" {
+        &SHOW_FUNCTIONS[..PROCEDURE_COLUMNS]
+    } else {
+        SHOW_FUNCTIONS
+    };
+    let rows = routines
+        .iter()
+        .map(|o| {
+            let fact = |key: &str| o.properties.get(key).map(String::as_str);
+            let types = fact(routine::TYPES).unwrap_or(&o.key.signature);
+            let count = argument_count(types);
+            let returns = fact(routine::RETURNS).unwrap_or_default();
+            let is_table = returns.starts_with("TABLE ");
+            // A type is shown without its length or precision.
+            let returned = if is_table {
+                returns
+            } else {
+                returns.split('(').next().unwrap_or_default()
+            };
+            let of_kind = |subtype: &str| yn(o.subtype.as_deref() == Some(subtype));
+            let count = || Value::Number {
+                unscaled: count,
+                scale: 0,
+            };
+            let mut row = vec![
+                Value::timestamp_ltz(o.created_on),
+                Value::text(&o.key.name),
+                Value::opt_text(o.key.schema.clone()),
+                yn(false),
+                yn(false),
+                yn(false),
+                count(),
+                // The same number, also when some have defaults.
+                count(),
+                Value::text(format!("{}{types} RETURN {returned}", o.key.name)),
+                Value::text(
+                    o.comment
+                        .clone()
+                        .unwrap_or_else(|| format!("user-defined {}", kind.to_ascii_lowercase())),
+                ),
+                Value::opt_text(o.key.database.clone()),
+                yn(is_table),
+                yn(false),
+                yn(information_schema::is_secure(o)),
+                Value::text(""),
+                Value::text(""),
+                of_kind("EXTERNAL FUNCTION"),
+                Value::text(fact(routine::LANGUAGE).unwrap_or("SQL")),
+                yn(fact(routine::MEMOIZABLE) == Some("TRUE")),
+                of_kind("DATA METRIC FUNCTION"),
+                yn(false),
+            ];
+            row.truncate(columns.len());
+            row
+        })
+        .collect();
+    ShowResult { columns, rows }
 }
 
 /// `SHOW SCHEMA VARIABLES`. snowmock stores no data type, value or default

@@ -260,7 +260,7 @@ pub(crate) fn name(c: &mut Cursor<'_>, max_parts: usize) -> SfResult<ObjName> {
 /// Canonical argument types, `(NUMBER, VARCHAR)`. In CREATE each argument is
 /// `<name> <type> [DEFAULT ...]`; elsewhere it is just `<type>`.
 pub(crate) fn signature(c: &mut Cursor<'_>, named: bool) -> SfResult<String> {
-    Ok(arguments(c, named)?.0)
+    Ok(arguments(c, named)?.types)
 }
 
 /// `<name> <type> ...` as the name and the rest. A quoted name can have spaces.
@@ -276,16 +276,27 @@ fn named_argument(arg: &str) -> (&str, &str) {
     (&arg[..end], arg[end..].trim())
 }
 
-/// [`signature`], and with the names in front, `(X NUMBER, Y VARCHAR)`, when
-/// the arguments are `named`.
-fn arguments(c: &mut Cursor<'_>, named: bool) -> SfResult<(String, String)> {
+/// The arguments of a function or procedure in the three ways they are shown.
+#[derive(Default)]
+struct Arguments {
+    /// [`signature`]: `(NUMBER, VARCHAR)`.
+    types: String,
+    /// With the names in front, `(X NUMBER, Y VARCHAR)`, when they have names.
+    named: String,
+    /// [`routine::TYPES`]: `(NUMBER, DEFAULT VARCHAR)`.
+    marked: String,
+}
+
+/// The arguments here, each with a name when they are `named`.
+fn arguments(c: &mut Cursor<'_>, named: bool) -> SfResult<Arguments> {
     if c.peek() != Some(&Token::LParen) {
-        return Ok((String::new(), String::new()));
+        return Ok(Arguments::default());
     }
     let group = c.group_text()?;
     let inner = &group[1..group.len() - 1];
     let mut types: Vec<String> = Vec::new();
     let mut with_names = Vec::new();
+    let mut marked = Vec::new();
     for arg in split_top_level(inner) {
         let arg = arg.trim();
         if arg.is_empty() {
@@ -296,6 +307,7 @@ fn arguments(c: &mut Cursor<'_>, named: bool) -> SfResult<(String, String)> {
         } else {
             ("", arg)
         };
+        let mut default = "";
         let ty_text =
             ty_text
                 .split_once(|ch: char| ch.is_whitespace())
@@ -303,6 +315,7 @@ fn arguments(c: &mut Cursor<'_>, named: bool) -> SfResult<(String, String)> {
                     // Keep multi-word types such as `TIMESTAMP WITH TIME ZONE`
                     // but drop `DEFAULT ...` clauses.
                     if rest.to_ascii_uppercase().starts_with("DEFAULT") {
+                        default = "DEFAULT ";
                         t
                     } else {
                         ty_text
@@ -318,12 +331,19 @@ fn arguments(c: &mut Cursor<'_>, named: bool) -> SfResult<(String, String)> {
                     .to_string()
             },
         ));
-        if let (true, Some(ty)) = (named, types.last()) {
-            with_names.push(format!("{} {ty}", Ident::normalize(name).as_str()));
+        if let Some(ty) = types.last() {
+            marked.push(format!("{default}{ty}"));
+            if named {
+                with_names.push(format!("{} {ty}", Ident::normalize(name).as_str()));
+            }
         }
     }
     let list = |items: &[String]| format!("({})", items.join(", "));
-    Ok((list(&types), list(&with_names)))
+    Ok(Arguments {
+        types: list(&types),
+        named: list(&with_names),
+        marked: list(&marked),
+    })
 }
 
 /// A return type as Snowflake shows it: `INT` is `NUMBER(38,0)`, and a string
@@ -354,10 +374,10 @@ fn routine_details(mut c: Cursor<'_>) -> (BTreeMap<String, String>, Option<Strin
             "RETURNS" if c.eat(&["NULL"]) => put(routine::NULL_CALL, "FALSE".into()),
             "STRICT" => put(routine::NULL_CALL, "FALSE".into()),
             "RETURNS" if c.eat(&["TABLE"]) => {
-                let Ok((_, columns)) = arguments(&mut c, true) else {
+                let Ok(columns) = arguments(&mut c, true) else {
                     break;
                 };
-                put(routine::RETURNS, format!("TABLE {columns}"));
+                put(routine::RETURNS, format!("TABLE {}", columns.named));
             }
             "RETURNS" => {
                 let mut ty = c.word_at(0).unwrap_or_default();
@@ -643,11 +663,12 @@ fn create(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
             (false, false) => CreateMode::Fail,
         };
         let obj = name(c, max_parts(ty))?;
-        let (signature, arguments) = if ty.signature {
+        let arguments = if ty.signature {
             arguments(c, true)?
         } else {
-            (String::new(), String::new())
+            Arguments::default()
         };
+        let signature = arguments.types;
         let mut properties = if ty.name == "SEQUENCE" {
             sequence_options(c, false)?
         } else {
@@ -660,7 +681,8 @@ fn create(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
         if ty.signature {
             let (details, written) = routine_details(c.clone());
             properties.extend(details);
-            properties.insert(routine::ARGUMENTS.to_string(), arguments);
+            properties.insert(routine::ARGUMENTS.to_string(), arguments.named);
+            properties.insert(routine::TYPES.to_string(), arguments.marked);
             comment = comment.or(written);
         }
         let definition = (!c.done()).then(|| c.rest_text());
@@ -1065,6 +1087,10 @@ fn show(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
     if let Some(session) = show_session(c) {
         return Some(session);
     }
+    // `SHOW USER FUNCTIONS` leaves out Snowflake's own, which aren't listed here.
+    if ["FUNCTIONS", "PROCEDURES"].contains(&c.word_at(1).as_deref().unwrap_or_default()) {
+        let _ = c.eat(&["USER"]);
+    }
     let words = c.upcoming_words();
     let refs: Vec<&str> = words.iter().map(String::as_str).collect();
     let (ty, n) = object_types::by_plural(&refs)?;
@@ -1131,6 +1157,12 @@ fn show(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
         }
         starts_and_limit(c, &mut filter)?;
         end(c)?;
+        if ["FUNCTION", "PROCEDURE"].contains(&ty.name) {
+            // Read and ignored (recorded 2026-12-26).
+            filter.starts_with = None;
+            filter.limit = None;
+            filter.after = None;
+        }
         let shown = Compiled::ShowObjects { ty, scope, filter };
         // The types without a TERSE form of their own here are shown in full.
         Ok(if terse && ty.name == "VIEW" {
