@@ -1147,6 +1147,9 @@ impl CatalogExec<'_> {
                     }
                 }
                 TableChange::AddConstraint(new) => self.add_constraint(&mut table, new)?,
+                TableChange::AlterConstraint { key, rely } => {
+                    Self::alter_constraint(&mut table, &key, rely)?;
+                }
                 TableChange::RenameConstraint { old, new } => {
                     constraint::rename(&mut table, &old, &new)?;
                     renamed = Some((old, new));

@@ -29,6 +29,7 @@ mod generic;
 pub mod grant;
 mod identifier_fn;
 mod ignored;
+mod key_options;
 mod limits;
 mod marked;
 mod merge;
@@ -60,6 +61,7 @@ use sqlparser::ast::Statement;
 pub use default_value::EngineExpr;
 pub use generic::ObjectAlter;
 pub use identifier_fn::{Given, Named, resolve_identifiers};
+pub use key_options::KeyOptions;
 pub use limits::{is_large, stack_size};
 pub use marked::mark_arguments;
 pub use merge::{ByName, Merge, MergeClause, MergeStatement, ROW_NUMBER, TARGET};
@@ -203,6 +205,13 @@ pub enum TableChange {
         /// The name it gets.
         new: String,
     },
+    /// `ALTER CONSTRAINT <name> RELY`, or by its kind and columns.
+    AlterConstraint {
+        /// Which one.
+        key: AlteredKey,
+        /// Whether it gets `RELY` or `NORELY`.
+        rely: bool,
+    },
     /// `DROP CONSTRAINT <name>`, or `DROP PRIMARY KEY` for `None`.
     DropConstraint(Option<String>),
 }
@@ -216,6 +225,8 @@ pub struct NewConstraint {
     pub kind: NewKey,
     /// The table's columns, in order.
     pub columns: Vec<String>,
+    /// What is written behind it.
+    pub options: KeyOptions,
 }
 
 /// What a [`NewConstraint`] says.
@@ -231,10 +242,20 @@ pub enum NewKey {
         table: ObjName,
         /// The columns there; empty when the statement names none.
         columns: Vec<String>,
-        /// Whether it has the default rules. Snowflake checks one with others
-        /// (`ON DELETE CASCADE`, …) and then doesn't keep it.
-        kept: bool,
     },
+}
+
+/// The key that an `ALTER TABLE … ALTER` means.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AlteredKey {
+    /// `CONSTRAINT <name>`
+    Named(String),
+    /// `PRIMARY KEY`
+    Primary,
+    /// `UNIQUE (<columns>)`
+    Unique(Vec<String>),
+    /// `FOREIGN KEY (<columns>)`
+    Foreign(Vec<String>),
 }
 
 /// The keys that a `SHOW ... KEYS` lists.
@@ -612,8 +633,8 @@ pub fn compile(sql: &str) -> SfResult<Compiled> {
     // Staged locations in a query are no SQL tokens: names stand for them.
     let marked = stage::source::mark(sql)?;
     let sql = marked.as_ref();
-    let mut statements = match limits::parse(sql) {
-        Ok(statements) => statements,
+    let (mut statements, keys) = match limits::parse_with_keys(sql) {
+        Ok(parsed) => parsed,
         Err(e) => return merge::unparsed(sql, e),
     };
     if statements.len() != 1 {
@@ -656,7 +677,7 @@ pub fn compile(sql: &str) -> SfResult<Compiled> {
         } => return Ok(Compiled::EndTransaction { commit: false }),
         _ => {}
     }
-    ddl::compile(&stmt)
+    ddl::compile(&stmt, &keys)
         .or_else(|| show::compile(&stmt))
         .unwrap_or_else(|| Err(not_supported(&stmt)))
 }

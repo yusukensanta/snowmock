@@ -5,7 +5,7 @@
 use snowmock_catalog::constraint::{self, Constraint, ConstraintKind};
 use snowmock_catalog::{Table, model::does_not_exist, show};
 use snowmock_core::{SfError, SfResult};
-use snowmock_sql::{NewConstraint, NewKey, ShowColumnsIn, ShownKeys};
+use snowmock_sql::{AlteredKey, NewConstraint, NewKey, ShowColumnsIn, ShownKeys};
 
 use crate::catalog_exec::{CatalogExec, Output};
 
@@ -35,7 +35,6 @@ impl CatalogExec<'_> {
             NewKey::Foreign {
                 table: parent,
                 columns,
-                kept,
             } => {
                 let (d, s, t) = self.resolve_table(&parent, "CREATE TABLE")?;
                 let own = (&table.database, &table.schema, &table.name) == (&d, &s, &t);
@@ -52,10 +51,6 @@ impl CatalogExec<'_> {
                 }
                 let (key, theirs) = constraint::referred_key(&parent, &columns, new.columns.len())?;
                 constraint::check_types(table, &new.columns, &parent, &theirs)?;
-                if !kept {
-                    // Snowflake says nothing about it either.
-                    return Ok(());
-                }
                 ConstraintKind::ForeignKey {
                     table: [d, s, t],
                     key: key.name.clone(),
@@ -64,10 +59,47 @@ impl CatalogExec<'_> {
                 }
             }
         };
+        if !new.options.kept {
+            // Snowflake says nothing about it either.
+            return Ok(());
+        }
         let name = new
             .name
             .unwrap_or_else(|| format!("SYS_CONSTRAINT_{}", crate::new_query_id()));
-        constraint::add(table, Constraint::new(name, kind, new.columns, self.now))
+        let rely = new.options.rely.unwrap_or(false);
+        let constraint = Constraint::new(name, kind, new.columns, self.now);
+        constraint::add(table, constraint.described(rely, new.options.comment))
+    }
+
+    /// `ALTER TABLE … ALTER <key> [NO]RELY`.
+    ///
+    /// # Errors
+    /// `002001` when there is no such key.
+    pub(crate) fn alter_constraint(
+        table: &mut Table,
+        key: &AlteredKey,
+        rely: bool,
+    ) -> SfResult<()> {
+        let is = |c: &Constraint| match key {
+            AlteredKey::Named(name) => c.name == *name,
+            AlteredKey::Primary => c.kind == ConstraintKind::PrimaryKey,
+            AlteredKey::Unique(columns) => {
+                c.kind == ConstraintKind::Unique && c.columns == *columns
+            }
+            AlteredKey::Foreign(columns) => !c.is_key() && c.columns == *columns,
+        };
+        // The words of Snowflake.
+        let missing = match key {
+            AlteredKey::Named(name) => name,
+            AlteredKey::Primary => "primary key",
+            AlteredKey::Unique(_) => "UNIQUE KEYon",
+            AlteredKey::Foreign(_) => "FOREIGN KEYon",
+        };
+        let found = table.constraints.iter_mut().find(|c| is(c));
+        found
+            .ok_or_else(|| constraint::none_to_alter(missing))?
+            .rely = rely;
+        Ok(())
     }
 
     pub(crate) fn show_keys(&self, keys: ShownKeys, within: ShowColumnsIn) -> SfResult<Output> {
@@ -357,5 +389,89 @@ mod tests {
         }
         s.run("create table tree (id int primary key, up int references tree (id))");
         assert_eq!(s.show("show imported keys in table tree", FOREIGN).len(), 1);
+    }
+
+    /// Recorded 2026-12-26.
+    #[test]
+    fn options_of_keys_are_kept_or_the_key_is_not() {
+        const TOLD: &str = "column_name rely comment";
+        let s = Session::new();
+        s.run(
+            "create table p (a int constraint pa primary key rely comment 'of a', \
+             b int unique norely, c int, constraint pc unique (c) rely comment 'of pc')",
+        );
+        s.run(
+            "create table f (a int foreign key references p (a) rely, c int, \
+               constraint fc foreign key (c) references p (c) match full comment 'fk')",
+        );
+        // An inline comment is the column's.
+        assert_eq!(s.show("show primary keys in table p", TOLD), ["A|true|-"]);
+        assert_eq!(
+            s.show("show unique keys in table p", TOLD),
+            ["B|false|-", "C|true|of pc"]
+        );
+        let imported = |s: &Session| {
+            s.show(
+                "show imported keys in table f",
+                "fk_column_name rely comment",
+            )
+        };
+        assert_eq!(imported(&s), ["A|true|-", "C|false|fk"]);
+        s.run("alter table p alter constraint pc norely");
+        s.run("alter table p modify primary key norely");
+        s.run("alter table p alter unique (b) rely");
+        s.run("alter table f alter foreign key (c) rely");
+        assert_eq!(
+            s.show("show unique keys in table p", TOLD),
+            ["B|true|-", "C|false|of pc"]
+        );
+        assert_eq!(s.show("show primary keys in table p", TOLD), ["A|false|-"]);
+        // The key is still the one that the foreign keys mean.
+        assert_eq!(imported(&s), ["A|true|-", "C|true|fk"]);
+        assert_eq!(
+            s.show(
+                "select constraint_type, enforced, rely from information_schema.table_constraints \
+                 order by 1, 3",
+                "CONSTRAINT_TYPE ENFORCED RELY"
+            ),
+            [
+                "FOREIGN KEY|NO|YES",
+                "FOREIGN KEY|NO|YES",
+                "PRIMARY KEY|NO|NO",
+                "UNIQUE|NO|NO",
+                "UNIQUE|NO|YES",
+            ]
+        );
+        let comments = |view: &str| {
+            let sql = format!(
+                "select comment from information_schema.{view} where comment <> '' order by 1"
+            );
+            s.show(&sql, "COMMENT")
+        };
+        assert_eq!(comments("table_constraints"), ["fk", "of pc"]);
+        assert_eq!(comments("referential_constraints"), ["fk"]);
+        for sql in [
+            "alter table p alter constraint nope rely",
+            "alter table p alter unique (a) rely",
+            "alter table f alter primary key rely",
+        ] {
+            assert_eq!(s.code(sql), "002001", "{sql}");
+        }
+
+        // What Snowflake can't do makes no key, and says nothing.
+        s.run(
+            "create table n (a int primary key enable, b int unique deferrable, c int primary key, \
+               constraint u unique (c) disable validate, constraint u unique (b) rely)",
+        );
+        assert_eq!(
+            s.show("describe table n", "name null?"),
+            ["A|N", "B|Y", "C|N"]
+        );
+        assert_eq!(s.show("show primary keys in table n", TOLD), ["C|false|-"]);
+        assert_eq!(s.show("show unique keys in table n", TOLD), ["B|true|-"]);
+        assert_eq!(
+            s.code("create table m (a int, unique (nope) enable)"),
+            "000904"
+        );
     }
 }

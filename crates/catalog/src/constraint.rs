@@ -46,6 +46,12 @@ pub struct Constraint {
     pub columns: Vec<String>,
     /// Creation time in microseconds.
     created_on: i64,
+    /// `RELY`: a query may count on the key.
+    #[serde(default)]
+    pub rely: bool,
+    /// `COMMENT`
+    #[serde(default)]
+    pub comment: Option<String>,
 }
 
 impl Constraint {
@@ -57,6 +63,18 @@ impl Constraint {
             kind,
             columns,
             created_on: at.as_micros(),
+            rely: false,
+            comment: None,
+        }
+    }
+
+    /// The constraint with `RELY` if `rely`, and a comment.
+    #[must_use]
+    pub fn described(self, rely: bool, comment: Option<String>) -> Self {
+        Self {
+            rely,
+            comment,
+            ..self
         }
     }
 
@@ -82,6 +100,16 @@ fn error(code: &str, text: &str) -> SfError {
 #[must_use]
 pub fn no_constraint(name: &str) -> SfError {
     error("001450", &format!("constraint '{name}' does not exist"))
+}
+
+/// `002001`: no constraint for an `ALTER TABLE … ALTER` (recorded 2026-12-26).
+#[must_use]
+pub fn none_to_alter(name: &str) -> SfError {
+    SfError::new(
+        "002001",
+        "02000",
+        format!("SQL compilation error:\nObject '{name}' does not exist or not authorized."),
+    )
 }
 
 /// Adds `constraint` to `table`, whose columns it names.
