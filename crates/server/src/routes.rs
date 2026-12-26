@@ -104,7 +104,7 @@ pub(crate) async fn login(
             out.session_id,
             &out.user,
             wire::session_info(&out.context),
-            wire::session_parameters(&out.time_zone, &out.output_formats),
+            wire::session_parameters(&out.time_zone, &out.output_formats, out.autocommit, client),
         )))
         .into_response(),
         Err(e) => error_response(client, &e, None),
@@ -176,7 +176,7 @@ pub(crate) async fn query(
             // A PUT or a GET: the driver transfers to or from this server,
             // at the address it reached it by.
             let Some(transfer) = &out.transfer else {
-                return Json(Envelope::ok(wire::query_response(&out))).into_response();
+                return Json(Envelope::ok(wire::query_response(&out, client))).into_response();
             };
             let base = match base_url(&headers) {
                 Ok(base) => base,

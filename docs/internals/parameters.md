@@ -64,8 +64,12 @@ References: [Parameters](https://docs.snowflake.com/en/sql-reference/parameters)
 - **`CURRENT_DATE`** (with or without parentheses) is the date in the session's `TIMEZONE`, as a `DATE` that is not nullable. With `Pacific/Chatham` (#147) and `Pacific/Kiritimati` (#186) it was already the next day while UTC was not. It takes no argument: `current_date(1)` and `current_date(null)` fail with `000939`. `exec` registers it next to `current_time`, with the same zone and start instant.
 - **Scopes**: `SESSION` (and `SHOW PARAMETERS` with no scope) reports the values sent at login or set by `ALTER SESSION` with level `SESSION` and defaults for the rest. `ACCOUNT` shows defaults. `IN USER u` / `IN WAREHOUSE w` look the object up (`002003` when it is missing) and report its overrides.
 
+- **In answers**: every login and query answer has the session's `TIMEZONE` among its `parameters`, and for the JDBC driver its `AUTOCOMMIT`. Its form, a boolean, comes from that driver: `SFLoginOutput.getAutoCommit` casts it to one, and without it no login works. The other parameters there are fixed.
+
 ## Differences
 
+- **`AUTOCOMMIT` in answers** goes only to the JDBC driver. Snowflake sends it (noted with #255, without the raw answer or the client it was seen with). The Python connector commits at the end of a `with` block unless the server reported `AUTOCOMMIT` as on, so here `with connect(...)` commits what an explicit `BEGIN` opened. On Snowflake it may be rolled back.
+  - [ ] To record: the `parameters` of a login answer, and the rows left after `BEGIN; INSERT` in a `with` block.
 - `ALTER ACCOUNT SET …` is not supported yet, so the account level always shows defaults.
 - Of the session's parameters, only the `*_INPUT_FORMAT` and `*_OUTPUT_FORMAT` ones ([casts](casts.md)), `TIMEZONE`, `WEEK_START` and `WEEK_OF_YEAR_POLICY` ([weeks](weeks.md)) and `ERROR_ON_NONDETERMINISTIC_MERGE` and `ERROR_ON_NONDETERMINISTIC_UPDATE` ([merge](merge.md)) change behaviour. The others (`AUTOCOMMIT` and `QUERY_TAG` included) only change what `SHOW PARAMETERS` reports.
 - `ALTER SESSION` (#255):
@@ -75,7 +79,6 @@ References: [Parameters](https://docs.snowflake.com/en/sql-reference/parameters)
   - With two wrong types in one statement, which one Snowflake names follows no order we could tell; snowmock names the first by parameter name.
   - For two spellings of one name, Snowflake's winner was not always the later one.
   - Words other than `ON` and `SELECT` that Snowflake reserves are read as strings. A path written without quotes (`America/New_York`) is a syntax error on both, with fewer lines in snowmock's message.
-  - A response reports `TIMEZONE` but not `AUTOCOMMIT`, which Snowflake also sends.
   - `SHOW PARAMETERS IN SESSION` lists `MAX_CONCURRENCY_LEVEL`, which Snowflake doesn't list there (not new).
 - The `TIMEZONE` part is described under **Time zone** above. Recorded on Snowflake but not yet in snowmock:
   - `NOW()` is accepted as `CURRENT_TIMESTAMP`; Snowflake has no `NOW` (`002139`).
