@@ -1,0 +1,296 @@
+> CREATE OR REPLACE TABLE ~T (id INT, tz TIMESTAMP_TZ, tz3 TIMESTAMP_TZ(3), tz0 TIMESTAMP_TZ(0) NOT NULL DEFAULT '2020-01-01 00:00:00 +05:30'::TIMESTAMP_TZ(0), s STRING)
+ok
+
+> INSERT INTO ~T (id, tz, tz3, tz0, s) VALUES (1, '2024-01-02 03:04:05.123456789 +01:00', '2024-01-02 03:04:05.123456789 +01:00', '2024-01-02 03:04:05.987 +01:00', 'a'), (2, '2024-01-02 02:04:05.123456789 +00:00', '2024-07-02 03:04:05.9999', '1969-12-31 23:59:59.5 +00:00', 'b'), (3, NULL, NULL, '2024-07-02', 'c')
+[{"#rows inserted":3}]
+
+> INSERT INTO ~T (id, tz, tz3) SELECT 4, '2024-07-02 03:04:05'::TIMESTAMP_NTZ, '2024-07-02 03:04:05.5555'::TIMESTAMP_LTZ
+[{"#rows inserted":1}]
+
+> INSERT INTO ~T (id, tz) SELECT 5, '2024-07-02'::DATE
+[{"#rows inserted":1}]
+
+> SELECT id, TO_VARCHAR(tz, 'YYYY-MM-DD HH24:MI:SS.FF9 TZHTZM') a, TO_VARCHAR(tz3, 'YYYY-MM-DD HH24:MI:SS.FF9 TZHTZM') b, TO_VARCHAR(tz0, 'YYYY-MM-DD HH24:MI:SS.FF9 TZHTZM') c FROM ~T ORDER BY id
+[{"A":"2024-01-02 03:04:05.123456789 +0100","B":"2024-01-02 03:04:05.123000000 +0100","C":"2024-01-02 03:04:05.000000000 +0100","ID":1},{"A":"2024-01-02 02:04:05.123456789 Z","B":"2024-07-02 03:04:05.999000000 -0700","C":"1969-12-31 23:59:59.000000000 Z","ID":2},{"A":null,"B":null,"C":"2024-07-02 00:00:00.000000000 -0700","ID":3},{"A":"2024-07-02 03:04:05.000000000 -0700","B":"2024-07-02 03:04:05.555000000 -0700","C":"2020-01-01 00:00:00.000000000 +0530","ID":4},{"A":"2024-07-02 00:00:00.000000000 -0700","B":null,"C":"2020-01-01 00:00:00.000000000 +0530","ID":5}]
+
+> INSERT INTO ~T (id, tz) SELECT 9, '10:00:00'::TIME
+ERR 1010 42846 SQL compilation error:
+incompatible types: [TIME(9)] and [TIMESTAMP_TZ(9)]
+
+> INSERT INTO ~T (id, tz) SELECT 9, 5
+ERR 2023 22000 SQL compilation error:
+Expression type does not match column data type, expecting TIMESTAMP_TZ(9) but got NUMBER(1,0) for column TZ
+snowmock: ERR 2023 22000 SQL compilation error:
+Expression type does not match column data type, expecting TIMESTAMP_TZ(9) but got NUMBER(38,0) for column TZ
+
+> INSERT INTO ~T (id, tz) SELECT 9, TRUE
+ERR 2023 22000 SQL compilation error:
+Expression type does not match column data type, expecting TIMESTAMP_TZ(9) but got BOOLEAN for column TZ
+
+> INSERT INTO ~T (id, tz) SELECT 9, 'nope'
+ERR 100035 22007 DML operation to table ~T failed on column TZ with error: Timestamp 'nope' is not recognized
+
+> INSERT INTO ~T (id, tz) SELECT 9, 1.5::FLOAT
+ERR 2023 22000 SQL compilation error:
+Expression type does not match column data type, expecting TIMESTAMP_TZ(9) but got FLOAT for column TZ
+
+> INSERT INTO ~T (id, tz) VALUES (9, 5)
+ERR 2023 22000 SQL compilation error:
+Expression type does not match column data type, expecting TIMESTAMP_TZ(9) but got NUMBER(1,0) for column TZ
+snowmock: ERR 2023 22000 SQL compilation error:
+Expression type does not match column data type, expecting TIMESTAMP_TZ(9) but got NUMBER(38,0) for column TZ
+
+> INSERT INTO ~T (id, tz0) VALUES (9, NULL)
+ERR 100072 22000 DML operation to table ~T failed on column TZ0 with error: NULL result in a non-nullable column
+
+> INSERT INTO ~T (id, tz) SELECT 6, PARSE_JSON('"2024-07-02 03:04:05 +0200"')
+[{"#rows inserted":1}]
+
+> SELECT id FROM ~T ORDER BY tz, id
+[{"ID":1},{"ID":2},{"ID":6},{"ID":5},{"ID":4},{"ID":3}]
+
+> SELECT COUNT(DISTINCT tz) n FROM ~T
+[{"N":4}]
+
+> SELECT id FROM ~T WHERE tz = '2024-01-01 18:04:05.123456789'::TIMESTAMP_NTZ ORDER BY id
+[{"ID":1},{"ID":2}]
+
+> SELECT id FROM ~T WHERE tz < '2024-01-02 03:04:05.2 +01:00' ORDER BY id
+[{"ID":1},{"ID":2}]
+
+> SELECT a.id, b.id bid FROM ~T a JOIN ~T b ON a.tz = b.tz ORDER BY 1, 2
+[{"BID":1,"ID":1},{"BID":2,"ID":1},{"BID":1,"ID":2},{"BID":2,"ID":2},{"BID":4,"ID":4},{"BID":5,"ID":5},{"BID":6,"ID":6}]
+
+> DESCRIBE TABLE ~T
+ID NUMBER(38,0) null
+TZ TIMESTAMP_TZ(9) null
+TZ3 TIMESTAMP_TZ(3) null
+TZ0 TIMESTAMP_TZ(0) not null default CAST('2020-01-01 00:00:00 +05:30' AS TIMESTAMP_TZ(0))
+S VARCHAR(16777216) null
+
+> CREATE OR REPLACE TABLE ~O (n TIMESTAMP_NTZ(3), l TIMESTAMP_LTZ, d DATE, t TIME, s STRING, v VARIANT, f FLOAT, sh VARCHAR(5))
+ok
+
+> INSERT INTO ~O (n) SELECT tz FROM ~T WHERE id = 1
+ERR 2023 22000 SQL compilation error:
+Expression type does not match column data type, expecting TIMESTAMP_NTZ(3) but got TIMESTAMP_TZ(9) for column N
+
+> INSERT INTO ~O (l) SELECT tz FROM ~T WHERE id = 1
+ERR 2023 22000 SQL compilation error:
+Expression type does not match column data type, expecting TIMESTAMP_LTZ(9) but got TIMESTAMP_TZ(9) for column L
+
+> INSERT INTO ~O (d) SELECT tz FROM ~T WHERE id = 1
+[{"#rows inserted":1}]
+
+> INSERT INTO ~O (t) SELECT tz FROM ~T WHERE id = 1
+[{"#rows inserted":1}]
+
+> INSERT INTO ~O (v) SELECT tz FROM ~T WHERE id = 1
+ERR 2023 22000 SQL compilation error:
+Expression type does not match column data type, expecting VARIANT but got TIMESTAMP_TZ(9) for column V
+
+> INSERT INTO ~O (f) SELECT tz FROM ~T WHERE id = 1
+ERR 2023 22000 SQL compilation error:
+Expression type does not match column data type, expecting FLOAT but got TIMESTAMP_TZ(9) for column F
+
+> INSERT INTO ~O (n, l, d, t, s) VALUES ('2024-01-02 23:04:05.5 +09:00'::TIMESTAMP_TZ, '2024-01-02 23:04:05.5 +09:00'::TIMESTAMP_TZ, '2024-01-02 23:04:05.5 +09:00'::TIMESTAMP_TZ, '2024-01-02 23:04:05.5 +09:00'::TIMESTAMP_TZ, '2024-01-02 23:04:05.5 +09:00'::TIMESTAMP_TZ)
+ERR 2023 22000 SQL compilation error:
+Expression type does not match column data type, expecting TIMESTAMP_NTZ(3) but got TIMESTAMP_TZ(9) for column N
+
+> SELECT d::VARCHAR d, t::VARCHAR t FROM ~O ORDER BY 1
+[{"D":"2024-01-02","T":null},{"D":null,"T":"03:04:05"}]
+
+> UPDATE ~T SET tz = '2025-05-05 05:05:05.123456789 -03:30', tz3 = tz, tz0 = DATEADD(day, 1, tz0) WHERE tz = '2024-01-02 02:04:05.123456789 Z'
+[{"#multi-joined rows updated":0,"#rows updated":2}]
+
+> MERGE INTO ~T t USING (SELECT '2024-07-02 01:04:05 Z'::TIMESTAMP_TZ k, 60 id UNION ALL SELECT '2030-01-01 00:00:00 +01:00'::TIMESTAMP_TZ, 61) u ON t.tz = u.k WHEN MATCHED THEN UPDATE SET tz3 = u.k, s = 'merged' WHEN NOT MATCHED THEN INSERT (id, tz, tz3) VALUES (u.id, u.k, u.k)
+[{"#rows inserted":1,"#rows updated":1}]
+
+> DELETE FROM ~T WHERE tz = '2024-07-02'::DATE
+[{"#rows deleted":1}]
+
+> SELECT id, TO_VARCHAR(tz, 'YYYY-MM-DD HH24:MI:SS.FF9 TZHTZM') a, TO_VARCHAR(tz3, 'YYYY-MM-DD HH24:MI:SS.FF9 TZHTZM') b, TO_VARCHAR(tz0, 'YYYY-MM-DD HH24:MI:SS.FF9 TZHTZM') c FROM ~T ORDER BY id
+[{"A":"2025-05-05 05:05:05.123456789 -0330","B":"2024-01-02 03:04:05.123000000 +0100","C":"2024-01-03 03:04:05.000000000 +0100","ID":1},{"A":"2025-05-05 05:05:05.123456789 -0330","B":"2024-01-02 02:04:05.123000000 Z","C":"1970-01-01 23:59:59.000000000 Z","ID":2},{"A":null,"B":null,"C":"2024-07-02 00:00:00.000000000 -0700","ID":3},{"A":"2024-07-02 03:04:05.000000000 -0700","B":"2024-07-02 03:04:05.555000000 -0700","C":"2020-01-01 00:00:00.000000000 +0530","ID":4},{"A":"2024-07-02 03:04:05.000000000 +0200","B":"2024-07-02 01:04:05.000000000 Z","C":"2020-01-01 00:00:00.000000000 +0530","ID":6},{"A":"2030-01-01 00:00:00.000000000 +0100","B":"2030-01-01 00:00:00.000000000 +0100","C":"2020-01-01 00:00:00.000000000 +0530","ID":61}]
+
+> CREATE OR REPLACE TABLE ~C1 AS SELECT id, tz, tz3, tz0, CONVERT_TIMEZONE('Asia/Tokyo', tz) j, MAX(tz3) OVER () m FROM ~T
+ok
+
+> DESCRIBE TABLE ~C1
+ID NUMBER(38,0) null
+TZ TIMESTAMP_TZ(9) null
+TZ3 TIMESTAMP_TZ(3) null
+TZ0 TIMESTAMP_TZ(0) null
+J TIMESTAMP_TZ(9) null
+M TIMESTAMP_TZ(3) null
+
+> CREATE OR REPLACE TABLE ~C2 (a TIMESTAMP_TZ(3), b TIMESTAMP_NTZ) AS SELECT tz, tz FROM ~T
+ERR 1010 42846 SQL compilation error:
+incompatible types: [TIMESTAMP_TZ(9)] and [TIMESTAMP_NTZ(9)]
+
+> CREATE OR REPLACE TABLE ~C2 (a TIMESTAMP_TZ(3)) AS SELECT tz FROM ~T
+ok
+
+> CREATE OR REPLACE TABLE ~C3 (a TIMESTAMP_TZ) AS SELECT '2024-01-01 00:00:00'::TIMESTAMP_NTZ
+ok
+
+> CREATE OR REPLACE TABLE ~C4 (a TIMESTAMP_TZ) AS SELECT 5
+ERR 1010 42846 SQL compilation error:
+incompatible types: [NUMBER(1,0)] and [TIMESTAMP_TZ(9)]
+snowmock: ERR 1010 42846 SQL compilation error:
+incompatible types: [NUMBER(38,0)] and [TIMESTAMP_TZ(9)]
+
+> ALTER TABLE ~T ADD COLUMN x TIMESTAMP_TZ(3) DEFAULT '2020-01-01 00:00:00.5 +05:30'::TIMESTAMP_TZ(3)
+ERR 2263 22000 SQL compilation error:
+Invalid column default expression [CAST('2020-01-01 00:00:00.5 +05:30' AS TIMESTAMP_TZ(3))]
+snowmock: ERR 2263 22000 SQL compilation error:
+Invalid column default expression ['2020-01-01 00:00:00.5 +05:30'::TIMESTAMP_TZ(3)]
+
+> ALTER TABLE ~T ADD COLUMN x TIMESTAMP_TZ DEFAULT CURRENT_TIMESTAMP()
+ERR 2263 22000 SQL compilation error:
+Invalid column default expression [CURRENT_TIMESTAMP()]
+
+> ALTER TABLE ~T ADD COLUMN x2 TIMESTAMP_TZ DEFAULT '2020-01-01 00:00:00 +05:30'
+ERR 2023 22000 SQL compilation error:
+Expression type does not match column data type, expecting TIMESTAMP_TZ(9) but got VARCHAR(26) for column X2
+
+> ALTER TABLE ~T ADD COLUMN x5 TIMESTAMP_TZ
+[{"status":"Statement executed successfully."}]
+
+> CREATE OR REPLACE TABLE ~D1 (id INT, a TIMESTAMP_TZ DEFAULT '2020-01-01 00:00:00 +05:30')
+ERR 2262 22000 SQL compilation error:
+Default value data type does not match data type for column A
+snowmock: ok
+
+> CREATE OR REPLACE TABLE ~D5 (id INT, a TIMESTAMP_TZ DEFAULT CURRENT_TIMESTAMP(3))
+ERR 2262 22000 SQL compilation error:
+Default value data type does not match data type for column A
+snowmock: ok
+
+> CREATE OR REPLACE TABLE ~D6 (id INT, a TIMESTAMP_TZ(3) DEFAULT CURRENT_TIMESTAMP(3))
+ok
+
+> CREATE OR REPLACE TABLE ~D8 (id INT, a TIMESTAMP_TZ DEFAULT '2020-01-01 00:00:00 +05:30'::TIMESTAMP_TZ, b TIMESTAMP_TZ DEFAULT TO_TIMESTAMP_TZ('2020-01-01 00:00:00 +05:30'), c TIMESTAMP_TZ DEFAULT CONVERT_TIMEZONE('Asia/Tokyo', '2020-01-01 00:00:00 Z'::TIMESTAMP_TZ), d TIMESTAMP_TZ DEFAULT '2020-01-01'::DATE, e TIMESTAMP_TZ DEFAULT '2020-07-01 01:02:03'::TIMESTAMP_NTZ)
+ok
+
+> INSERT INTO ~D8 (id) VALUES (1)
+[{"#rows inserted":1}]
+
+> SELECT TO_VARCHAR(a, 'YYYY-MM-DD HH24:MI:SS TZHTZM') a, TO_VARCHAR(b, 'YYYY-MM-DD HH24:MI:SS TZHTZM') b, TO_VARCHAR(c, 'YYYY-MM-DD HH24:MI:SS TZHTZM') c, TO_VARCHAR(d, 'YYYY-MM-DD HH24:MI:SS TZHTZM') d, TO_VARCHAR(e, 'YYYY-MM-DD HH24:MI:SS TZHTZM') e FROM ~D8
+[{"A":"2020-01-01 00:00:00 +0530","B":"2020-01-01 00:00:00 +0530","C":"2020-01-01 09:00:00 +0900","D":"2020-01-01 00:00:00 -0800","E":"2020-07-01 01:02:03 -0700"}]
+
+> CREATE OR REPLACE TABLE ~K (tz TIMESTAMP_TZ, id INT) CLUSTER BY (tz)
+ok
+
+> INSERT ALL WHEN tz IS NOT NULL THEN INTO ~K (tz, id) VALUES (tz, id) WHEN tz3 IS NOT NULL THEN INTO ~K (tz, id) VALUES (tz3, id + 100) SELECT id, tz, tz3 FROM ~T
+[{"#rows inserted":10}]
+
+> SELECT id, TO_VARCHAR(tz, 'YYYY-MM-DD HH24:MI:SS.FF9 TZHTZM') a FROM ~K WHERE id > 60 ORDER BY id
+[{"A":"2030-01-01 00:00:00.000000000 +0100","ID":61},{"A":"2024-01-02 03:04:05.123000000 +0100","ID":101},{"A":"2024-01-02 02:04:05.123000000 Z","ID":102},{"A":"2024-07-02 03:04:05.555000000 -0700","ID":104},{"A":"2024-07-02 01:04:05.000000000 Z","ID":106},{"A":"2030-01-01 00:00:00.000000000 +0100","ID":161}]
+
+> SELECT id FROM ~K WHERE tz BETWEEN '2024-07-02 01:04:05 Z' AND '2024-07-02 10:04:05 Z' OR tz IN ('2029-12-31 23:00:00 Z'::TIMESTAMP_TZ, '2025-05-05 08:35:05.123456789 Z'::TIMESTAMP_TZ) ORDER BY id
+[{"ID":1},{"ID":2},{"ID":4},{"ID":6},{"ID":61},{"ID":106},{"ID":161}]
+
+> CREATE OR REPLACE TABLE ~G (tz TIMESTAMP_TZ, id INT)
+ok
+
+> INSERT INTO ~G VALUES ('2024-01-01 00:00:00'::TIMESTAMP_NTZ, 12), ('2024-01-01 00:00:00 +0200'::TIMESTAMP_TZ, 13)
+ERR 2013 22000 SQL compilation error:
+Invalid data type [TIMESTAMP_TZ(9)] in VALUES clause
+
+> INSERT INTO ~G VALUES ('10:00:00'::TIME, 1)
+ERR 1010 42846 SQL compilation error:
+incompatible types: [TIME(9)] and [TIMESTAMP_TZ(9)]
+
+> INSERT INTO ~G VALUES ('2024-01-01 00:00:00.123456789 -09:30'::TIMESTAMP_TZ, 6)
+[{"#rows inserted":1}]
+
+> INSERT INTO ~G VALUES ('2024-01-01 00:00:00.123456789 -09:30'::TIMESTAMP_TZ, 61), ('2024-01-01 00:00:00.123456789 +09:30'::TIMESTAMP_TZ, 62)
+[{"#rows inserted":2}]
+
+> INSERT INTO ~G VALUES ('2024-03-10 02:30:00', 1), ('2024-03-10 02:30:00'::TIMESTAMP_NTZ, 2)
+[{"#rows inserted":2}]
+
+> INSERT INTO ~G VALUES ('2024-03-10'::DATE, 3)
+[{"#rows inserted":1}]
+
+> INSERT INTO ~G VALUES ('2024-11-03 01:30:00'::TIMESTAMP_LTZ, 4)
+[{"#rows inserted":1}]
+
+> INSERT INTO ~G VALUES ('2024-01-01 00:00:00.123456789'::TIMESTAMP_NTZ, 5), ('1700000000', 7), (NULL, 8), ('2024-01-01T10:00:00Z', 9)
+[{"#rows inserted":4}]
+
+> INSERT INTO ~G VALUES ('2024-01-01 00:00:00 +0100', 10), ('2024-01-01 00:00:00 +0200'::TIMESTAMP_TZ, 11)
+[{"#rows inserted":2}]
+
+> INSERT INTO ~G VALUES (NULL, 14), ('2024-01-01 00:00:00 +0200'::TIMESTAMP_TZ, 15)
+[{"#rows inserted":2}]
+
+> INSERT INTO ~G VALUES ('2024-03-10'::DATE, 21), ('2024-03-11 10:00:00 +0100', 22)
+[{"#rows inserted":2}]
+
+> INSERT INTO ~G VALUES ('2024-07-01 00:00:00'::TIMESTAMP_LTZ, 23), ('2024-03-11 10:00:00 +0100', 24), ('2024-03-11 10:00:00', 25)
+[{"#rows inserted":3}]
+
+> INSERT INTO ~G VALUES ('2024-07-01'::DATE, 26), ('2024-07-01 02:00:00 +0200'::TIMESTAMP_TZ, 27)
+[{"#rows inserted":2}]
+
+> INSERT INTO ~G VALUES ('2024-07-01'::DATE, 32), ('2024-07-01 02:00:00'::TIMESTAMP_NTZ, 33)
+[{"#rows inserted":2}]
+
+> INSERT INTO ~G VALUES ('2024-07-01'::DATE, 34), ('2024-07-01 02:00:00'::TIMESTAMP_LTZ, 35)
+[{"#rows inserted":2}]
+
+> INSERT INTO ~G VALUES ('2024-03-10 02:30:00', 43)
+[{"#rows inserted":1}]
+
+> SELECT id, TO_VARCHAR(tz, 'YYYY-MM-DD HH24:MI:SS.FF9 TZHTZM') a FROM ~G ORDER BY id
+[{"A":"2024-03-10 03:30:00.000000000 -0700","ID":1},{"A":"2024-03-10 03:30:00.000000000 -0700","ID":2},{"A":"2024-03-10 00:00:00.000000000 -0800","ID":3},{"A":"2024-11-03 01:30:00.000000000 -0700","ID":4},{"A":"2024-01-01 00:00:00.123456789 -0800","ID":5},{"A":"2024-01-01 00:00:00.123456789 -0930","ID":6},{"A":"2023-11-14 22:13:20.000000000 -0800","ID":7},{"A":null,"ID":8},{"A":"2024-01-01 10:00:00.000000000 -0800","ID":9},{"A":"2024-01-01 00:00:00.000000000 +0100","ID":10},{"A":"2024-01-01 00:00:00.000000000 +0200","ID":11},{"A":null,"ID":14},{"A":"2024-01-01 00:00:00.000000000 +0200","ID":15},{"A":"2024-03-10 00:00:00.000000000 -0800","ID":21},{"A":"2024-03-11 00:00:00.000000000 -0700","ID":22},{"A":"2024-07-01 00:00:00.000000000 -0700","ID":23},{"A":"2024-03-11 02:00:00.000000000 -0700","ID":24},{"A":"2024-03-11 10:00:00.000000000 -0700","ID":25},{"A":"2024-07-01 00:00:00.000000000 -0700","ID":26},{"A":"2024-07-01 02:00:00.000000000 +0200","ID":27},{"A":"2024-07-01 00:00:00.000000000 -0700","ID":32},{"A":"2024-07-01 02:00:00.000000000 -0700","ID":33},{"A":"2024-07-01 00:00:00.000000000 -0700","ID":34},{"A":"2024-07-01 02:00:00.000000000 -0700","ID":35},{"A":"2024-03-10 02:30:00.000000000 -0700","ID":43},{"A":"2024-01-01 00:00:00.123456789 -0930","ID":61},{"A":"2024-01-01 00:00:00.123456789 +0930","ID":62}]
+
+> INSERT INTO ~G VALUES ('2024-07-01 02:00:00 +0200'::TIMESTAMP_TZ, 8), ('2024-07-01 00:00:00'::TIMESTAMP_LTZ, 9)
+[{"#rows inserted":2}]
+snowmock: ERR SNOWMOCK-0001 0A000 a mix
+
+> INSERT INTO ~G VALUES ('2024-07-01 01:00:00'::TIMESTAMP_NTZ, 10), ('2024-07-01 02:00:00'::TIMESTAMP_LTZ, 11)
+[{"#rows inserted":2}]
+snowmock: ERR SNOWMOCK-0001 0A000 a mix
+
+> INSERT INTO ~G VALUES ('2024-03-10 02:30:00', 18), ('2024-03-10 02:30:00 -0800'::TIMESTAMP_TZ(0), 19), ('2024-03-10 02:30:00.55 -0800', 20)
+[{"#rows inserted":3}]
+snowmock: ERR SNOWMOCK-0001 0A000 a scale
+
+> MERGE INTO ~G t USING (SELECT 6 id, 1 x UNION ALL SELECT 6, 2) u ON t.id = u.id WHEN MATCHED THEN UPDATE SET id = u.x
+ERR 100090 42P18 Duplicate row detected during DML action
+Row Values: [27919997339622716031846, 6]
+
+> CREATE OR REPLACE TABLE ~G2 (tz TIMESTAMP_TZ(3), id INT)
+ok
+
+> INSERT INTO ~G2 VALUES ('2024-01-01 00:00:00.123456789 -09:30', 6), ('2024-01-01 00:00:00.5 +09:30', 7)
+[{"#rows inserted":2}]
+
+> MERGE INTO ~G2 t USING (SELECT 6 id, 1 x UNION ALL SELECT 6, 2) u ON t.id = u.id WHEN MATCHED THEN UPDATE SET id = u.x
+ERR 100090 42P18 Duplicate row detected during DML action
+Row Values: [27919997339616102, 6]
+
+> CREATE OR REPLACE VIEW ~VW AS SELECT tz, tz::DATE d, id FROM ~G2 WHERE tz > '2023-12-31 20:00:00 Z'
+ok
+
+> SELECT TO_VARCHAR(tz, 'YYYY-MM-DD HH24:MI:SS.FF9 TZHTZM') a, d::VARCHAR d, id FROM ~VW
+[{"A":"2024-01-01 00:00:00.123000000 -0930","D":"2024-01-01","ID":6}]
+
+> DESCRIBE VIEW ~VW
+TZ TIMESTAMP_TZ(3) null
+D DATE null
+ID NUMBER(38,0) null
+
+> CREATE OR REPLACE TABLE ~CL CLONE ~G2
+ok
+
+> INSERT INTO ~CL SELECT DATEADD(hour, 1, tz), id + 10 FROM ~CL
+[{"#rows inserted":2}]
+
+> SELECT TO_VARCHAR(tz, 'YYYY-MM-DD HH24:MI:SS.FF9 TZHTZM') a, id FROM ~CL ORDER BY id
+[{"A":"2024-01-01 00:00:00.123000000 -0930","ID":6},{"A":"2024-01-01 00:00:00.500000000 +0930","ID":7},{"A":"2024-01-01 01:00:00.123000000 -0930","ID":16},{"A":"2024-01-01 01:00:00.500000000 +0930","ID":17}]
+
+> CREATE OR REPLACE TABLE ~LK LIKE ~T
+ok

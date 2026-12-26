@@ -99,6 +99,39 @@ pub(crate) fn column(instants: Vec<Option<i64>>, offsets: Vec<Option<i16>>) -> R
     Ok(Arc::new(StructArray::try_new(fields(), columns, nulls)?))
 }
 
+/// `array`, strings, dates or timestamps, as a `TIMESTAMP_TZ` column of scale 9:
+/// what a cast gives in a session in the zone `tz`. `safe` makes a string that
+/// is no timestamp NULL.
+pub(crate) fn from_array(array: &ArrayRef, tz: Tz, safe: bool) -> Result<ArrayRef> {
+    let (instants, offsets) = read(array, safe, tz)?;
+    let nulls = instants.nulls().cloned();
+    let columns: Vec<ArrayRef> = vec![Arc::new(instants), Arc::new(offsets)];
+    Ok(Arc::new(StructArray::try_new(fields(), columns, nulls)?))
+}
+
+/// The `TIMESTAMP_TZ` column `array` with its instants cut to `step` nanoseconds.
+pub(crate) fn cut_column(array: &ArrayRef, step: i64) -> Result<ArrayRef> {
+    let (instants, offsets) = parts(array.as_struct());
+    let instants = instants.unary::<_, TimestampNanosecondType>(|v| cut(v, step));
+    let instants = instants.with_timezone("UTC");
+    let nulls = instants.nulls().cloned();
+    let columns: Vec<ArrayRef> = vec![Arc::new(instants), Arc::new(offsets)];
+    Ok(Arc::new(StructArray::try_new(fields(), columns, nulls)?))
+}
+
+/// The instants and the offsets of a `TIMESTAMP_TZ` column. An instant is NULL
+/// where the value is.
+fn parts(array: &StructArray) -> (TimestampNanosecondArray, Int16Array) {
+    let column = array.column(0).as_primitive::<TimestampNanosecondType>();
+    let offsets = array.column(1).as_primitive::<Int16Type>().clone();
+    // A NULL struct's children are arbitrary: mask them.
+    let instants = TimestampNanosecondArray::from_iter(
+        (0..array.len())
+            .map(|i| (array.is_valid(i) && column.is_valid(i)).then(|| column.value(i))),
+    );
+    (instants.with_timezone("UTC"), offsets)
+}
+
 /// The scale and `try` arguments, which the rewrite writes as literals.
 fn options(scale: Option<&ScalarValue>, try_: Option<&ScalarValue>) -> Result<(u32, bool)> {
     let scale = match scale {
@@ -163,17 +196,7 @@ fn read(array: &ArrayRef, try_: bool, tz: Tz) -> Result<(TimestampNanosecondArra
     if let Some(s) = array.as_any().downcast_ref::<StructArray>()
         && is_timestamp_tz(array.data_type())
     {
-        {
-            let column = s.column(0).as_primitive::<TimestampNanosecondType>();
-            let offset = s.column(1).as_primitive::<Int16Type>().clone();
-            // A NULL struct's children are arbitrary: mask them.
-            let instant = TimestampNanosecondArray::from_iter(
-                (0..s.len())
-                    .map(|i| (s.is_valid(i) && column.is_valid(i)).then(|| column.value(i))),
-            )
-            .with_timezone("UTC");
-            return Ok((instant, offset));
-        }
+        return Ok(parts(s));
     }
     match array.data_type() {
         DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => {

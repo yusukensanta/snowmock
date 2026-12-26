@@ -30,7 +30,7 @@ use arrow::array::{
     UInt64Array, new_null_array,
 };
 use arrow::compute::{CastOptions, cast_with_options};
-use arrow::datatypes::{DataType, SchemaRef};
+use arrow::datatypes::{DataType, Schema, SchemaRef};
 use datafusion::catalog::{Session, TableProvider};
 use datafusion::common::pruning::PruningStatistics;
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
@@ -48,6 +48,9 @@ use datafusion::physical_plan::ExecutionPlan;
 use snowmock_catalog::{ColumnStats, PartitionMeta};
 use snowmock_core::SfError;
 use snowmock_storage::PartitionStore;
+
+use crate::ltz;
+use crate::timestamp_tz::is_timestamp_tz;
 
 /// How many partitions the scans of one statement considered and read.
 ///
@@ -118,11 +121,15 @@ impl SnowTable {
     /// Which partitions might hold rows matching `filters` (all, if unsure).
     fn keep(&self, state: &dyn Session, filters: &[Expr]) -> Vec<bool> {
         let all = vec![true; self.partitions.len()];
-        let Some(predicate) = crate::long::balanced(filters.to_vec(), Operator::And) else {
+        let Ok(filters) = of_instants(filters, &self.schema) else {
             return all;
         };
+        let Some(predicate) = crate::long::balanced(filters, Operator::And) else {
+            return all;
+        };
+        let schema = instants(&self.schema);
         // A filter the pruner cannot use is not an error: scan everything.
-        let Ok(expr) = DFSchema::try_from(self.schema.as_ref().clone()).and_then(|df_schema| {
+        let Ok(expr) = DFSchema::try_from(schema.as_ref().clone()).and_then(|df_schema| {
             let predicate = null_tests_of_columns(predicate, &df_schema)?;
             state.create_physical_expr(predicate, &df_schema)
         }) else {
@@ -133,14 +140,14 @@ impl SnowTable {
         };
         // `None` when the filter says nothing about any column's range.
         let Some(pruning) = PruningPredicateBuilder::new()
-            .with_file_schema(self.schema.clone())
+            .with_file_schema(Arc::clone(&schema))
             .build(expr)
         else {
             return all;
         };
         pruning
             .prune(&PartitionStatistics {
-                schema: &self.schema,
+                schema: &schema,
                 columns: &self.columns,
                 partitions: &self.partitions,
             })
@@ -204,6 +211,65 @@ impl SnowTable {
             &RecordBatchOptions::new().with_row_count(Some(rows)),
         )?)
     }
+}
+
+/// `schema` as the pruner sees it: a `TIMESTAMP_TZ` column is its instant, of which
+/// the partitions have the smallest and the largest.
+fn instants(schema: &SchemaRef) -> SchemaRef {
+    if !schema
+        .fields()
+        .iter()
+        .any(|f| is_timestamp_tz(f.data_type()))
+    {
+        return Arc::clone(schema);
+    }
+    let fields = schema.fields().iter().map(|f| {
+        if is_timestamp_tz(f.data_type()) {
+            Arc::new(f.as_ref().clone().with_data_type(ltz::ltz_type()))
+        } else {
+            Arc::clone(f)
+        }
+    });
+    Arc::new(Schema::new(fields.collect::<Vec<_>>()))
+}
+
+/// `filters`, all of which hold, over the columns of [`instants`]: the instant of a
+/// `TIMESTAMP_TZ` column is that column there. A filter that reads such a column in
+/// another way than that or a test for NULL is left out, which only prunes less.
+fn of_instants(filters: &[Expr], schema: &SchemaRef) -> DfResult<Vec<Expr>> {
+    let is_tz = |column: &Column| {
+        schema
+            .field_with_name(&column.name)
+            .is_ok_and(|f| is_timestamp_tz(f.data_type()))
+    };
+    let mut kept = Vec::with_capacity(filters.len());
+    for filter in filters {
+        let mut other = false;
+        let filter = filter.clone().transform_down(|e| {
+            if let Some(column) = ltz::instant_of(&e)
+                && is_tz(column)
+            {
+                let column = Expr::Column(column.clone());
+                return Ok(Transformed::new(column, true, TreeNodeRecursion::Jump));
+            }
+            Ok(match e {
+                Expr::IsNull(ref x) | Expr::IsNotNull(ref x)
+                    if matches!(x.as_ref(), Expr::Column(c) if is_tz(c)) =>
+                {
+                    Transformed::new(e, false, TreeNodeRecursion::Jump)
+                }
+                Expr::Column(ref column) => {
+                    other |= is_tz(column);
+                    Transformed::no(e)
+                }
+                e => Transformed::no(e),
+            })
+        })?;
+        if !other {
+            kept.push(filter.data);
+        }
+    }
+    Ok(kept)
 }
 
 /// Whether a cast of numbers is one that set operations put above their number
@@ -447,7 +513,7 @@ impl PruningStatistics for PartitionStatistics<'_> {
 mod tests {
     #![allow(clippy::unwrap_used)]
 
-    use arrow::datatypes::{Field, Schema};
+    use arrow::datatypes::Field;
     use datafusion::physical_expr::expressions::{binary, case, col, in_list};
 
     use super::*;

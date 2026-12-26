@@ -2328,6 +2328,14 @@ impl CatalogExec<'_> {
             copy.columns.iter().map(String::as_str).collect()
         };
         let typed = typed_columns(&table, &columns)?;
+        if let Some((name, ty)) = typed
+            .iter()
+            .find(|(_, ty)| matches!(ty, SfType::TimestampTz { .. }))
+        {
+            return Err(SfError::not_supported(format!(
+                "COPY INTO a table column of type {ty} ({name})"
+            )));
+        }
         if in_formats {
             check_defaults(&table, &columns)?;
         }

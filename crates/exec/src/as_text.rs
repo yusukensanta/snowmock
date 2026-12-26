@@ -733,6 +733,7 @@ pub(crate) fn exact_cells(
     formats: &SessionFormats,
 ) -> Result<LogicalPlan> {
     let marked = formats.reads_binary();
+    let reads = |to: &DataType| detect::reads(to) || timestamp_tz::is_timestamp_tz(to);
     if columns.is_empty() {
         return Ok(plan);
     }
@@ -755,7 +756,7 @@ pub(crate) fn exact_cells(
                     cell = alias.expr.as_mut();
                 }
                 if let Expr::Cast(c) = cell
-                    && detect::reads(to)
+                    && reads(to)
                     && let from = c.expr.get_type(&schema)?
                     && from.is_numeric()
                 {
@@ -769,7 +770,7 @@ pub(crate) fn exact_cells(
                     && let from = c.expr.get_type(&schema)?
                     && differs(&from)
                 {
-                    let moment = from.is_temporal() && detect::reads(to);
+                    let moment = from.is_temporal() && reads(to);
                     *c.expr = call((true, moment), std::mem::take(c.expr.as_mut()));
                     changed = true;
                 }
