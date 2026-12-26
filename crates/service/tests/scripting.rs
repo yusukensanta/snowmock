@@ -323,14 +323,14 @@ fn what_snowmock_lacks_is_not_caught() {
         for lacks in [
             "execute immediate 'call p()'",
             "execute immediate 'begin call p(); end'",
-            "select add_months('2024-01-31'::date, 1)",
-            "let d := add_months('2024-01-31'::date, 1)",
+            "select zipf(1, 10, 1)",
+            "let d := zipf(1, 10, 1)",
         ] {
             let sql = format!(
                 "begin {lacks}; return 1; exception when statement_error or expression_error {how} then return 2; when other {how} then return 3; end"
             );
             let code = fails(&svc, &token, &sql).code;
-            let expected = if lacks.contains("add_months") {
+            let expected = if lacks.contains("zipf") {
                 "002139"
             } else {
                 "SNOWMOCK-0001"
