@@ -76,6 +76,7 @@ pub(crate) fn rewrite(
         names: ReadBy::Nobody,
         named: false,
         changed: false,
+        equal: Vec::new(),
         budget,
     };
     let result = rewriter.query(query);
@@ -323,7 +324,7 @@ struct Source {
 }
 
 /// A column by its source and its engine name.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct Part {
     source: usize,
     column: String,
@@ -384,6 +385,7 @@ struct Outputs {
     distinct: bool,
     /// Whether it has a `GROUP BY`.
     grouped: bool,
+    one_key: OneKey,
     /// The SELECT list, when the FROM merges.
     items: Vec<SelectItem>,
 }
@@ -468,6 +470,8 @@ struct Rewriter<'a> {
     named: bool,
     /// Whether the wildcards of the current SELECT are written out for their options.
     changed: bool,
+    /// The key columns that the inner joins of the current FROM make equal.
+    equal: Vec<(Part, Part)>,
     /// The columns that keys of full joins became so far, and the others that were named.
     /// When they are too many, nothing more is written, and the rewrite fails.
     budget: &'a Budget,
@@ -671,7 +675,9 @@ impl Rewriter<'_> {
                 if let Some(order_by) = order_by {
                     self.outputs = Some(outputs);
                     self.visit(order_by)?;
-                    self.outputs = None;
+                    if let Some(mut outputs) = self.outputs.take() {
+                        outputs.one_key.put(order_by);
+                    }
                     self.hide_keys(select, order_by, names);
                 }
                 self.scopes.pop();
@@ -757,12 +763,14 @@ impl Rewriter<'_> {
         let written_out = merged || changed || (wildcard && read_by != ReadBy::Nobody);
         let around = std::mem::replace(&mut self.named, written_out);
         let around_changed = std::mem::replace(&mut self.changed, changed);
+        let around_equal = std::mem::take(&mut self.equal);
         let first = self.sources.len();
         let mut entries = Vec::new();
         for tables in &mut from {
             let given = self.tables(tables, merged, &mut entries)?;
             entries.push(given);
         }
+        let equal = std::mem::replace(&mut self.equal, around_equal);
         self.named = around;
         self.changed = around_changed;
         let sources = first..self.sources.len();
@@ -778,11 +786,25 @@ impl Rewriter<'_> {
         // With the FROM set aside, this reaches the select list and every clause.
         self.visit(select)?;
         select.from = from;
+        let grouped = !matches!(&select.group_by, GroupByExpr::Expressions(by, _) if by.is_empty());
+        let mut one_key = OneKey {
+            keys: if grouped {
+                self.one_key(&equal)
+            } else {
+                Vec::new()
+            },
+            around: 0,
+        };
+        one_key.put(&mut select.projection);
+        one_key.put(&mut select.group_by);
+        one_key.put(&mut select.having);
+        one_key.put(&mut select.qualify);
 
         let names = self.expand(&mut select.projection, merged || changed, read_by, sources)?;
         let outputs = Outputs {
             distinct: select.distinct.is_some(),
-            grouped: !matches!(&select.group_by, GroupByExpr::Expressions(by, _) if by.is_empty()),
+            grouped,
+            one_key,
             items: if merged && ordered {
                 select.projection.clone()
             } else {
@@ -992,6 +1014,27 @@ impl Rewriter<'_> {
                 ..WildcardAdditionalOptions::default()
             },
         ))))
+    }
+
+    /// For each column that an inner join makes equal to others, the one of them that
+    /// stands for all.
+    fn one_key(&self, equal: &[(Part, Part)]) -> Vec<(Vec<String>, Expr)> {
+        let mut columns: Vec<(&Part, &Part)> = Vec::new();
+        for (left, right) in equal {
+            // The left side is a key of the joins before this one.
+            let first = columns.iter().find(|(part, _)| *part == left);
+            let first = first.map_or(left, |(_, first)| first);
+            columns.extend([(left, first), (right, first)]);
+        }
+        let named = |part: &Part| {
+            let ids = &self.sources[part.source].qualifier;
+            let ids = ids.iter().map(|id| id.value.clone());
+            ids.chain([part.column.clone()]).collect::<Vec<_>>()
+        };
+        let columns = columns.into_iter().filter_map(|(part, first)| {
+            Some((named(part), self.value(std::slice::from_ref(first))?))
+        });
+        columns.collect()
     }
 
     /// The first of `parts` that isn't NULL. `None` when one can't be named.
@@ -1374,7 +1417,8 @@ impl Rewriter<'_> {
             None => common(&left, &right)?,
         };
         let kept = only.map(|only| if only == Keeps::Left { &left } else { &right }.clone());
-        let (on, entries) = self.merge(&keys, keeps, left, right)?;
+        let inner = matches!(operator, JoinOperator::Join(_) | JoinOperator::Inner(_));
+        let (on, entries) = self.merge(&keys, keeps, inner, left, right)?;
         let on = JoinConstraint::On(on);
         match operator {
             JoinOperator::Join(c)
@@ -1450,9 +1494,10 @@ impl Rewriter<'_> {
 
     /// Merges `keys`: the join condition, and what the join gives.
     fn merge(
-        &self,
+        &mut self,
         keys: &[String],
         keeps: Keeps,
+        inner: bool,
         left: Vec<Entry>,
         right: Vec<Entry>,
     ) -> SfResult<(Expr, Vec<Entry>)> {
@@ -1473,6 +1518,9 @@ impl Rewriter<'_> {
                 op: BinaryOperator::Eq,
                 right: Box::new(self.value(&r).ok_or_else(|| unknown(key))?),
             });
+            if let ([l], [r], true) = (l.as_slice(), r.as_slice(), inner) {
+                self.equal.push((l.clone(), r.clone()));
+            }
             merged.push(Entry::Column {
                 name: key.clone(),
                 parts: match keeps {
@@ -1784,6 +1832,65 @@ impl Visitor for Qualified<'_> {
 
     fn post_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
         self.given -= usize::from(self.is_given(expr));
+        ControlFlow::Continue(())
+    }
+}
+
+/// Puts one column in the place of all that an inner `USING` join makes equal. Snowflake
+/// takes them for one in a `GROUP BY` (recorded 2026-12-26, #551).
+struct OneKey {
+    /// Each column by its full name, and the one that stands for it.
+    keys: Vec<(Vec<String>, Expr)>,
+    /// How many subqueries and aggregate functions are around: what is in them needn't
+    /// be grouped.
+    around: usize,
+}
+
+impl OneKey {
+    fn put(&mut self, node: &mut impl VisitMut) {
+        if !self.keys.is_empty() {
+            let _ = node.visit(self);
+        }
+    }
+
+    fn is_around(expr: &Expr) -> bool {
+        matches!(expr, Expr::Function(f) if f.over.is_none() && crate::aliases::is_aggregate(f))
+    }
+}
+
+impl VisitorMut for OneKey {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, _: &mut Query) -> ControlFlow<()> {
+        self.around += 1;
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, _: &mut Query) -> ControlFlow<()> {
+        self.around -= 1;
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+        self.around += usize::from(Self::is_around(expr));
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+        self.around -= usize::from(Self::is_around(expr));
+        if let Expr::CompoundIdentifier(ids) = &*expr
+            && self.around == 0
+            && let Some((_, one)) = self.keys.iter().find(|(name, _)| {
+                name.len() >= ids.len()
+                    && name
+                        .iter()
+                        .rev()
+                        .zip(ids.iter().rev())
+                        .all(|(n, id)| *n == id.value)
+            })
+        {
+            *expr = one.clone();
+        }
         ControlFlow::Continue(())
     }
 }

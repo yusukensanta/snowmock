@@ -765,7 +765,7 @@ fn first_planners(time: &StatementTime, date_part: &ScalarUDF) -> Vec<Arc<dyn Ex
         Arc::new(format_funcs::Planner::new(time)),
         Arc::new(date_trunc::Planner::new(&time.time_zone, time.week_start)),
         Arc::new(week::Planner),
-        Arc::new(date_part::Planner),
+        Arc::new(date_part::Planner::new(time)),
         Arc::new(int_args::Planner::new()),
         Arc::new(null_args::Planner::new(date_part.clone())),
         Arc::new(number_funcs::Planner::new()),

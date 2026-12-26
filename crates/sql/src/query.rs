@@ -28,12 +28,12 @@ use snowmock_core::Ident as SfIdent;
 use snowmock_core::SfType;
 use snowmock_core::types::MAX_NUMBER_PRECISION;
 use sqlparser::ast::{
-    CaseWhen, CastKind, DataType, ExactNumberInfo, ExcludeSelectItem, Expr, Function, FunctionArg,
-    FunctionArgExpr, FunctionArgumentList, FunctionArguments, Ident, JoinConstraint, JoinOperator,
-    ObjectName, ObjectNamePart, Query, RenameSelectItem, Select, SelectItem,
-    SelectItemQualifiedWildcardKind, SetExpr, SetQuantifier, TableAlias, TableAliasColumnDef,
-    TableFactor, TableWithJoins, TimezoneInfo, Visit, VisitMut, Visitor, VisitorMut,
-    WildcardAdditionalOptions, visit_relations,
+    CaseWhen, CastKind, DataType, DateTimeField, ExactNumberInfo, ExcludeSelectItem, Expr,
+    Function, FunctionArg, FunctionArgExpr, FunctionArgumentList, FunctionArguments, Ident,
+    JoinConstraint, JoinOperator, ObjectName, ObjectNamePart, Query, RenameSelectItem, Select,
+    SelectItem, SelectItemQualifiedWildcardKind, SetExpr, SetQuantifier, TableAlias,
+    TableAliasColumnDef, TableFactor, TableWithJoins, TimezoneInfo, Visit, VisitMut, Visitor,
+    VisitorMut, WildcardAdditionalOptions, visit_relations,
 };
 
 use crate::names::ObjName;
@@ -243,6 +243,7 @@ impl VisitorMut for Normalize<'_> {
         array_agg_order(expr);
         decode_case(expr);
         case_marker(expr);
+        extract(expr);
         ControlFlow::Continue(())
     }
 }
@@ -1040,6 +1041,23 @@ pub(crate) fn call(name: &str, args: Vec<Expr>) -> Expr {
         null_treatment: None,
         over: None,
     })
+}
+
+/// `EXTRACT(YEAR FROM d)` as `DATE_PART('YEAR', d)`, which it is: the engine plans the two
+/// apart, and a `GROUP BY` would take them for two expressions (#551).
+fn extract(expr: &mut Expr) {
+    if let Expr::Extract {
+        field, expr: value, ..
+    } = expr
+    {
+        let part = match field {
+            DateTimeField::Custom(name) => name.value.clone(),
+            field => field.to_string(),
+        };
+        let value = std::mem::replace(value.as_mut(), Expr::value(sqlparser::ast::Value::Null));
+        let part = Expr::value(sqlparser::ast::Value::SingleQuotedString(part));
+        *expr = call("date_part", vec![part, value]);
+    }
 }
 
 /// Functions that give another value each time they are called.

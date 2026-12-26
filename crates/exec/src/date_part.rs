@@ -25,13 +25,15 @@ use arrow::compute::cast;
 use arrow::datatypes::{DataType, Field, FieldRef};
 use datafusion::common::{DFSchema, ScalarValue, internal_err};
 use datafusion::error::Result;
+use datafusion::logical_expr::expr::ScalarFunction;
 use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawScalarExpr};
 use datafusion::logical_expr::{
     ColumnarValue, Expr, ExprSchemable, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF,
     ScalarUDFImpl, Signature, lit,
 };
 
-use crate::week::{Calendar, ISO, Measure, part_error, type_error};
+use crate::StatementTime;
+use crate::week::{Calendar, FUNCTIONS, ISO, Measure, part_error, type_error};
 
 const NAME: &str = "date_part";
 
@@ -97,8 +99,38 @@ pub(crate) fn function(time_zone: &str, week_start: u8, policy: u8) -> ScalarUDF
 
 /// Checks `DATE_PART` calls when they are planned, and takes a word as the
 /// part.
+///
+/// A part that has a function of its own becomes a call of it: `EXTRACT(yy FROM d)`,
+/// `DATE_PART('year', d)` and `YEAR(d)` are one expression in a `GROUP BY`, as are
+/// `DAY(d)` and `DAYOFMONTH(d)` (recorded 2026-12-26, #551).
 #[derive(Debug)]
-pub(crate) struct Planner;
+pub(crate) struct Planner {
+    /// The functions of [`crate::week`], in the order of [`FUNCTIONS`].
+    functions: Vec<Arc<ScalarUDF>>,
+}
+
+impl Planner {
+    pub(crate) fn new(time: &StatementTime) -> Self {
+        Self {
+            functions: crate::week::functions(time)
+                .into_iter()
+                .map(Arc::new)
+                .collect(),
+        }
+    }
+
+    /// `measure` of `value`, with the first function that reads it. As a finished
+    /// expression: the engine puts the written name around a function that a planner
+    /// changes, and two names would make two expressions.
+    fn call(&self, measure: Measure, iso: bool, value: &Expr) -> Option<Expr> {
+        let at = FUNCTIONS
+            .iter()
+            .position(|f| (f.1, f.2) == (measure, iso))?;
+        let function = Arc::clone(self.functions.get(at)?);
+        let call = ScalarFunction::new_udf(function, vec![value.clone()]);
+        Some(Expr::ScalarFunction(call))
+    }
+}
 
 impl ExprPlanner for Planner {
     fn plan_scalar(
@@ -107,6 +139,14 @@ impl ExprPlanner for Planner {
         schema: &DFSchema,
     ) -> Result<PlannerResult<RawScalarExpr>> {
         if expr.func.name() != NAME {
+            let named = FUNCTIONS.iter().find(|f| f.0 == expr.func.name());
+            if let Some(&(_, measure, iso)) = named
+                && let [value] = expr.args.as_slice()
+                && measure.is_of(&value.get_type(schema)?)
+                && let Some(call) = self.call(measure, iso, value)
+            {
+                return Ok(PlannerResult::Planned(call));
+            }
             return Ok(PlannerResult::Original(expr));
         }
         let [part, value] = expr.args.as_slice() else {
@@ -135,6 +175,15 @@ impl ExprPlanner for Planner {
                 return Err(part_error("DATE_PART", &word));
             }
             expr.args[0] = lit(word);
+        }
+        let part = match &expr.args[0] {
+            Expr::Literal(part, _) => text(part).and_then(|part| parse(unquoted(part))),
+            _ => None,
+        };
+        if let Some((measure, iso)) = part.filter(|(measure, _)| measure.is_of(&ty))
+            && let Some(call) = self.call(measure, iso, &expr.args[1])
+        {
+            return Ok(PlannerResult::Planned(call));
         }
         Ok(PlannerResult::Original(expr))
     }
@@ -507,7 +556,7 @@ mod tests {
     fn the_year_family() {
         let calls = |value: &str| {
             format!(
-                "SELECT year({value}), quarter({value}), month({value}), day({value}), dayofmonth({value}), dayofyear({value})"
+                "SELECT year({value}), quarter({value}), month({value}), day({value}), dayofmonth({value}) AS b, dayofyear({value})"
             )
         };
         assert_eq!(row(&calls(DATE)), ["2023", "4", "12", "31", "31", "365"]);
@@ -548,7 +597,7 @@ mod tests {
         // Grouped by another spelling of the same expression.
         assert_eq!(
             row(&format!(
-                r#"SELECT extract(year FROM "D") FROM (SELECT {DATE} AS "D") AS t GROUP BY date_part('YEAR', "D")"#
+                r#"SELECT date_part('yy', "D") FROM (SELECT {DATE} AS "D") AS t GROUP BY year("D")"#
             )),
             ["2023"]
         );

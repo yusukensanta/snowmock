@@ -285,6 +285,7 @@ recorded! {
     delete
     delete_using
     dml_errors
+    group_keys
     identity
     insert_by_name
     insert_overwrite_and_truncate
