@@ -32,6 +32,7 @@ mod dml_errors;
 mod flatten;
 mod functions;
 mod generic;
+mod getnextval;
 pub mod grant;
 mod identifier_fn;
 mod ignored;
@@ -76,6 +77,7 @@ pub use functions::{
     unknown_function,
 };
 pub use generic::ObjectAlter;
+pub use getnextval::PER_ROW;
 pub use identifier_fn::{Given, Named, resolve_identifiers};
 pub use key_options::KeyOptions;
 pub use limits::{is_large, stack_size};
@@ -824,6 +826,7 @@ fn insert_statement(insert: sqlparser::ast::Insert, sql: &str) -> SfResult<Compi
 /// Snowflake doesn't compile.
 pub(crate) fn check_functions(tree: &impl sqlparser::ast::Visit) -> SfResult<()> {
     flatten::check(tree)?;
+    getnextval::check(tree)?;
     aggregates::check(tree)
 }
 
