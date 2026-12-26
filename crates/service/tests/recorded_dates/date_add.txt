@@ -293,7 +293,6 @@ DATEADD('', 1, '2024-02-28'::date) => ERR 2151 22023 SQL compilation error: ['']
 DATEADD('foo', 1, '2024-02-28'::date) => ERR 2151 22023 SQL compilation error: ['foo'] is not a valid date/time component for function DATEADD.
 DATEADD(NULL, 1, '2024-02-28'::date) => - NULL[LOB]
 DATEADD(1, 1, '2024-02-28'::date) => ERR 2150 42601 SQL compilation error: Date/time component [1 ]for function DATEADD needs to be an identifier or a string literal.
-snowmock: ERR 2150 42601 SQL compilation error: Date/time component [Int64(1) ]for function DATEADD needs to be an identifier or a string literal.
 DATEADD('d'||'ay', 1, '2024-02-28'::date) => ERR 2150 42601 SQL compilation error: Date/time component ['d' || 'ay' ]for function DATEADD needs to be an identifier or a string literal.
 snowmock: ERR 2150 42601 SQL compilation error: Date/time component [snowmock_concat(Utf8("d"),Utf8("ay")) ]for function DATEADD needs to be an identifier or a string literal.
 DATEADD(t.day, 1, '2024-02-28'::date) => 2024-02-29 DATE[SB4]
@@ -354,9 +353,8 @@ TIMESTAMPADD(day, 1, '2024-02-28'::date) => 2024-02-29 DATE[SB4]
 TIMESTAMPADD(foo, 1, '2024-02-28'::date) => ERR 2151 22023 SQL compilation error: ['FOO'] is not a valid date/time component for function TIMESTAMPADD.
 TIMEDIFF(foo, '2024-02-28'::date, '2024-03-01'::date) => ERR 2151 22023 SQL compilation error: ['FOO'] is not a valid date/time component for function TIMEDIFF.
 DATE_ADD('2024-02-28'::date, 1) => ERR 2139 02000 SQL compilation error:\nUnknown functions DATE_ADD, DATE_ADD.
-snowmock: ERR 2140 42601 SQL compilation error:\nUnknown function DATE_ADD
+snowmock: ERR 2139 02000 SQL compilation error:\nUnknown function DATE_ADD.
 DATE_DIFF(day, '2024-02-28'::date, '2024-03-01'::date) => ERR 904 42000 SQL compilation error: error line 1 at position 25\ninvalid identifier 'DAY'
-snowmock: ERR 2140 42601 SQL compilation error:\nUnknown function DATE_DIFF
 DATEADD(ns, 1, '1500-01-01'::timestamp_ntz) => 1500-01-01 00:00:00.000 TIMESTAMP_NTZ(9)[SB16]
 snowmock: ERR SNOWMOCK-0001
 DATEADD(year, 10000, '2024-02-28'::date) => 12024-02-28 DATE[SB4]

@@ -8,6 +8,7 @@
 
 use std::collections::BTreeMap;
 
+use snowmock_core::stack::on_stack;
 use snowmock_core::{SfError, SfResult, SfType, Timestamp, Value};
 use snowmock_exec::load;
 use snowmock_exec::{ColumnSpec, HeldColumn, TableInput};
@@ -23,6 +24,7 @@ use super::{
 };
 use crate::Mode;
 use crate::catalog_exec::CatalogExec;
+use crate::views::Expanded;
 
 /// What a statement needs to read staged files.
 #[derive(Clone, Copy)]
@@ -75,13 +77,15 @@ fn metadata_type(name: &str) -> SfType {
 impl CatalogExec<'_> {
     /// If `query` reads staged files: the query over the tables that hold
     /// them, which are added to `inputs`, the tables that it reads, and to
-    /// `names`, what the query calls them.
+    /// `names`, what the query calls them. `depth` is the stack that the
+    /// query's trees need.
     pub(crate) fn with_staged(
         &self,
         query: &SqlQuery,
+        depth: usize,
         names: &mut Vec<(ObjName, [String; 3])>,
         inputs: &mut Vec<TableInput>,
-    ) -> SfResult<Option<SqlQuery>> {
+    ) -> SfResult<Option<Expanded>> {
         if !query.reads_staged() {
             return Ok(None);
         }
@@ -97,7 +101,10 @@ impl CatalogExec<'_> {
             let own = columns.filter(|name| *name != snowmock_sql::ROW_NUMBER);
             Some(own.cloned().collect())
         };
-        let (query, reads) = query.with_staged(&resolve, &columns)?;
+        let (query, reads) = on_stack(depth, || {
+            let (query, reads) = query.with_staged(&resolve, &columns)?;
+            Ok::<_, SfError>((Expanded::new(query, depth), reads))
+        })??;
         for read in reads {
             let held = self.staged_records(&read)?;
             names.push((read.name, held.name.clone()));
@@ -166,6 +173,7 @@ impl CatalogExec<'_> {
             changed: None,
             constraints: Vec::new(),
         };
+        let zone = crate::time_zone(self.session_parameters);
         let mut into = Loading {
             table: &table,
             columns: &[],
@@ -174,6 +182,7 @@ impl CatalogExec<'_> {
             fields: read.fields.iter().map(|n| (*n, Vec::new())).collect(),
             origins: Vec::new(),
             parquet: matches!(format, FileFormat::Parquet(_)),
+            zone: &zone,
         };
         let mut digests: BTreeMap<std::rc::Rc<str>, String> = BTreeMap::new();
         let files = Self::staged_files(read, &stage, &staging)?;

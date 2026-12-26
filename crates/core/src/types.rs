@@ -12,6 +12,10 @@ pub const MAX_NUMBER_PRECISION: u8 = 38;
 pub const MAX_VARCHAR_LENGTH: u32 = 16_777_216;
 /// Length of a BINARY declared without one (8 MiB bytes).
 pub const MAX_BINARY_LENGTH: u32 = 8_388_608;
+/// The longest length that a VARCHAR can be written with.
+pub const LONGEST_VARCHAR: u32 = 134_217_728;
+/// The longest length that a BINARY can be written with.
+pub const LONGEST_BINARY: u32 = 67_108_864;
 /// Fractional-second digits when TIME or TIMESTAMP is declared without a scale.
 pub const DEFAULT_TIME_SCALE: u8 = 9;
 

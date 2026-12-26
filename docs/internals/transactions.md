@@ -14,7 +14,7 @@ References: [Transactions](https://docs.snowflake.com/en/sql-reference/transacti
 
 A table version is a list of partitions ([micro-partitions](micro-partitions.md)), and every change swaps the list. A transaction's changes are applied at once and remembered, so that they can be taken back ([ADR 0013](../adr/0013-transactions-undo-without-isolation.md)).
 
-1. **`snowmock-sql`** (`transaction.rs`) reads `BEGIN [WORK | TRANSACTION] [NAME <name>]` and `START TRANSACTION [NAME <name>]`. Only these whole statements open a transaction; a `BEGIN` with more after it is a scripting block and is left to the other parsers.
+1. **`snowmock-sql`** (`transaction.rs`) reads `BEGIN [WORK | TRANSACTION] [NAME <name>]` and `START TRANSACTION [NAME <name>]`. Comments can stand before, between and after the words, as on Snowflake (recorded 2026-12-26); dbt sends one with every statement. Only these whole statements open a transaction; a `BEGIN` with more after it is a scripting block and is left to the other parsers.
 2. **`snowmock-service`** keeps a `Transaction` in each session (`txn.rs`). Before a statement runs, the dispatcher decides what it means for the transaction:
    - `BEGIN` opens one; in an open one it changes nothing.
    - `COMMIT` and `ROLLBACK` end it; without one they succeed and do nothing.

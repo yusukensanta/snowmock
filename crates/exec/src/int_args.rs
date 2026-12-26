@@ -99,11 +99,14 @@ enum Range {
     Position,
     /// A regular expression's occurrence: as [`Range::Position`].
     Occurrence,
+    /// `REGEXP_REPLACE`'s occurrence: 64 bits, and `100050` below 0, which is
+    /// every one.
+    OccurrenceOrAll,
     /// `CHR`'s code: `100062` unless it is a Unicode scalar value.
     Code,
 }
 
-const RANGES: [Range; 9] = [
+const RANGES: [Range; 10] = [
     Range::Any,
     Range::Length,
     Range::Int64,
@@ -112,6 +115,7 @@ const RANGES: [Range; 9] = [
     Range::Part,
     Range::Position,
     Range::Occurrence,
+    Range::OccurrenceOrAll,
     Range::Code,
 ];
 
@@ -135,7 +139,14 @@ fn integer_args(name: &str) -> Option<&'static [(usize, Range)]> {
         // `FACTORIAL(2.5)` is 3! (recorded on Snowflake 2026-12-23).
         "factorial" => &[(0, Range::Int32)],
         "regexp_count" => &[(2, Range::Position)],
-        "regexp_instr" => &[(2, Range::Position), (3, Range::Occurrence)],
+        "regexp_instr" => &[
+            (2, Range::Position),
+            (3, Range::Occurrence),
+            (4, Range::Any),
+            (6, Range::Any),
+        ],
+        "regexp_replace" => &[(3, Range::Position), (4, Range::OccurrenceOrAll)],
+        "position" => &[(2, Range::Any)],
         "lpad" | "rpad" => &[(1, Range::Int32)],
         "round" | "trunc" => &[(1, Range::Scale)],
         "split_part" => &[(2, Range::Part)],
@@ -185,6 +196,40 @@ impl Planner {
         Ok(self.wrap(vec![amount], &[(0, range)])?.remove(0))
     }
 
+    /// For `INSERT(s, position, length, new)`: how many characters come before
+    /// the new ones, and the position of the first one after them, as `SUBSTR`
+    /// takes it. The sums are rounded, not the arguments.
+    pub(crate) fn around(
+        &self,
+        position: &Expr,
+        length: &Expr,
+        schema: &DFSchema,
+    ) -> Result<(Expr, Expr)> {
+        let number = |e: &Expr| -> Result<Expr> {
+            Ok(if is_text(&e.get_type(schema)?) {
+                self.wrap(vec![e.clone()], &[(0, Range::Any)])?.remove(0)
+            } else {
+                e.clone()
+            })
+        };
+        // With room for the sum of two of the largest integers.
+        let wide = |e: Expr| -> Result<Expr> {
+            let ty = e.get_type(schema)?;
+            Ok(if ty.is_integer() || ty.is_null() {
+                let ty = DataType::Decimal128(38, 0);
+                Expr::Cast(datafusion::logical_expr::Cast::new(Box::new(e), ty))
+            } else {
+                e
+            })
+        };
+        let (position, length) = (wide(number(position)?)?, wide(number(length)?)?);
+        let before = position.clone() - lit(1_i64);
+        let after = position + length;
+        let before = self.wrap(vec![before], &[(0, Range::Length)])?.remove(0);
+        let after = self.wrap(vec![after], &[(0, Range::Any)])?.remove(0);
+        Ok((before, after))
+    }
+
     /// `SUBSTR(s, position [, length])`'s arguments: the length as a
     /// [`Range::Length`], and the position as Snowflake reads it. A constant
     /// position of 0 becomes 1 here; one that may be negative needs each
@@ -216,12 +261,32 @@ fn result_length_step(args: &[Expr]) -> Option<Step> {
     (!fits).then_some(Step::ResultLength(Grow::Pad))
 }
 
+/// A number, rounded to a 64-bit integer.
+pub(crate) fn rounded(value: &ScalarValue) -> Result<ScalarValue> {
+    let out = IntegerArg::new(Range::Int64).to_int64(&value.to_array()?, false)?;
+    ScalarValue::try_from_array(&out, 0)
+}
+
 /// The value of `expr` if it is a constant number.
 ///
 /// A constant is converted while the query is planned, so the function sees
 /// a literal: `round` types its result by a literal scale, and by the input's
 /// scale otherwise.
-fn constant_number(expr: &Expr) -> Option<ScalarValue> {
+pub(crate) fn constant_number(expr: &Expr) -> Option<ScalarValue> {
+    constant_value(expr).filter(|value| is_number(&value.data_type()))
+}
+
+/// The constant number `expr`, rounded, as a 64-bit integer.
+pub(crate) fn constant_integer(expr: &Expr) -> Result<Option<ScalarValue>> {
+    let Some(value) = constant_number(expr) else {
+        return Ok(None);
+    };
+    let out = IntegerArg::new(Range::Int64).to_int64(&value.to_array()?, false)?;
+    ScalarValue::try_from_array(&out, 0).map(Some)
+}
+
+/// The value of `expr` if it is a constant.
+pub(crate) fn constant_value(expr: &Expr) -> Option<ScalarValue> {
     let folded = match expr {
         Expr::Literal(..) => expr.clone(),
         _ if expr.column_refs().is_empty() => {
@@ -234,7 +299,7 @@ fn constant_number(expr: &Expr) -> Option<ScalarValue> {
         _ => return None,
     };
     match folded {
-        Expr::Literal(value, _) if is_number(&value.data_type()) => Some(value),
+        Expr::Literal(value, _) => Some(value),
         _ => None,
     }
 }
@@ -335,7 +400,7 @@ fn is_number(ty: &DataType) -> bool {
     ty.is_integer() || ty.is_floating() || is_text(ty) || matches!(ty, DataType::Decimal128(..))
 }
 
-fn is_text(ty: &DataType) -> bool {
+pub(crate) fn is_text(ty: &DataType) -> bool {
     matches!(
         ty,
         DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
@@ -353,6 +418,7 @@ impl ScalarUDFImpl for IntegerArg {
             Range::Part => "snowmock_part_arg",
             Range::Position => "snowmock_position_arg",
             Range::Occurrence => "snowmock_occurrence_arg",
+            Range::OccurrenceOrAll => "snowmock_occurrence_or_all_arg",
             Range::Code => "snowmock_code_arg",
         }
     }
@@ -451,7 +517,7 @@ impl IntegerArg {
                 Ok(i64::try_from(n.clamp(MIN_ANY.into(), i64::MAX.into())).unwrap_or(MIN_ANY))
             }
             Range::Length => Ok(i64::try_from(n.clamp(0, i64::MAX.into())).unwrap_or_default()),
-            Range::Int64 | Range::Position | Range::Occurrence => {
+            Range::Int64 | Range::Position | Range::Occurrence | Range::OccurrenceOrAll => {
                 let Ok(n64) = i64::try_from(n) else {
                     return Err(not_recognized(&n.to_string()));
                 };
@@ -466,6 +532,13 @@ impl IntegerArg {
                             } else {
                                 "Occurrence"
                             }
+                        ),
+                    ))),
+                    Range::OccurrenceOrAll if n64 < 0 => Err(sf(SfError::new(
+                        "100050",
+                        "22023",
+                        format!(
+                            "Invalid parameter value: {n64}. Reason: Occurrence must not be negative"
                         ),
                     ))),
                     _ => Ok(n64),
@@ -594,7 +667,7 @@ fn out_of_range(bits: &str, null: &str, value: &str) -> DataFusionError {
 
 /// `x` as C's `%g` writes it: 6 significant digits, trailing zeros dropped,
 /// an exponent below -4 or from 6.
-fn format_g(x: f64) -> String {
+pub(crate) fn format_g(x: f64) -> String {
     if x.is_nan() {
         return "nan".into();
     }
@@ -1263,7 +1336,7 @@ fn round(v: i128, scale: i8) -> Option<i128> {
     })
 }
 
-fn sf(e: SfError) -> DataFusionError {
+pub(crate) fn sf(e: SfError) -> DataFusionError {
     DataFusionError::External(Box::new(e))
 }
 
@@ -1688,7 +1761,7 @@ mod tests {
             .query(
                 &format!(
                     r#"SELECT count(*) AS "N" FROM (
-                         SELECT substr(repeat('x', CAST(5 + floor(random() * 20) AS BIGINT)), -3) AS "R"
+                         SELECT substr(repeat('x', CAST(5 + abs(random() % 20) AS BIGINT)), -3) AS "R"
                          FROM {THOUSAND_ROWS})
                        WHERE length("R") <> 3"#
                 ),
@@ -1712,7 +1785,7 @@ mod tests {
         // NULL and an 'x' fails, so no run may give a string: one would mean
         // the check read a NULL and the function an 'x' (#204).
         let e = engine();
-        let s = "CASE WHEN random() < 0.5 THEN 'x' END";
+        let s = "CASE WHEN random() < 0 THEN 'x' END";
         let n = MAX_STRING + 1;
         for f in [
             format!("repeat({s}, {n})"),

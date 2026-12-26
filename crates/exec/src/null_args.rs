@@ -205,7 +205,7 @@ impl ScalarUDFImpl for NullFromArgs {
 pub(crate) struct Planner {
     date_part: Arc<ScalarUDF>,
     timezone: Arc<ScalarUDF>,
-    strpos: Arc<ScalarUDF>,
+    position: Arc<ScalarUDF>,
     overlay: Arc<ScalarUDF>,
 }
 
@@ -216,7 +216,7 @@ impl Planner {
         Self {
             date_part: w(Arc::new(date_part)),
             timezone: w(datafusion::functions::datetime::timezone()),
-            strpos: w(datafusion::functions::unicode::strpos()),
+            position: w(Arc::new(crate::text_search::position())),
             overlay: w(datafusion::functions::core::overlay()),
         }
     }
@@ -231,8 +231,10 @@ impl ExprPlanner for Planner {
         Ok(PlannerResult::Planned(self.timezone.call(args)))
     }
 
-    fn plan_position(&self, args: Vec<Expr>) -> Result<PlannerResult<Vec<Expr>>> {
-        Ok(PlannerResult::Planned(self.strpos.call(args)))
+    /// `args` are the text and what to find in it.
+    fn plan_position(&self, mut args: Vec<Expr>) -> Result<PlannerResult<Vec<Expr>>> {
+        args.reverse();
+        Ok(PlannerResult::Planned(self.position.call(args)))
     }
 
     fn plan_overlay(&self, args: Vec<Expr>) -> Result<PlannerResult<Vec<Expr>>> {

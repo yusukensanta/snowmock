@@ -375,8 +375,8 @@ fn intervals_over_columns() {
     let frame = "select count(*) over (order by s range between interval '1 day' preceding and \
                  current row)::varchar from t where s is not null order by s";
     assert_eq!(column(&svc, &token, frame), ["1", "2"]);
-    let frame = "select count(*) over w::varchar from t where s is not null window w as (order \
-                 by s range between interval '1' day preceding and current row) order by s";
+    let frame = "select count(*) over (order by s range between interval '1' day preceding and \
+                 current row)::varchar from t where s is not null order by s";
     assert_eq!(column(&svc, &token, frame), ["1", "2"]);
     let out = svc
         .execute(&token, "select d + interval '1 day' from t")

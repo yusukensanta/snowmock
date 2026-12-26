@@ -34,6 +34,8 @@ struct DatabaseEntry {
 struct ObjectEntry {
     object: CatalogObject,
     dropped_on: Option<Timestamp>,
+    /// The grants on it when it was dropped, for `UNDROP`.
+    grants: Vec<Grant>,
 }
 
 /// A [`MetadataStore`] that keeps everything in memory.
@@ -57,6 +59,20 @@ impl MemoryStore {
         self.dbs
             .lock()
             .map_err(|_| SfError::internal("metadata store poisoned"))
+    }
+
+    /// The role or user `key`, which this store doesn't have, is gone or has
+    /// the name `new` now: grants to it go or follow.
+    ///
+    /// # Errors
+    /// Only on internal failures.
+    pub fn follow_grantee(&self, key: &ObjectKey, new: Option<&ObjectKey>) -> SfResult<()> {
+        let mut grants = self.lock_grants()?;
+        match new {
+            Some(new) => grant::renamed(&mut grants, key, new),
+            None => grant::dropped(&mut grants, key),
+        }
+        Ok(())
     }
 
     fn lock_objects(&self) -> SfResult<std::sync::MutexGuard<'_, Vec<ObjectEntry>>> {
@@ -144,6 +160,20 @@ fn reassign_all(
     }
     for e in objects {
         give(&mut e.object.owner);
+    }
+}
+
+/// The role or user `key` is gone, or has the name `new` now: it can hold grants on
+/// dropped objects.
+fn grantee_changed(objects: &mut [ObjectEntry], key: &ObjectKey, new: Option<&ObjectKey>) {
+    if !matches!(key.kind.as_str(), grant::ROLE | grant::USER) {
+        return;
+    }
+    for entry in objects {
+        match new {
+            Some(new) => grant::renamed(&mut entry.grants, key, new),
+            None => grant::dropped(&mut entry.grants, key),
+        }
     }
 }
 
@@ -428,18 +458,18 @@ impl MetadataStore for MemoryStore {
         let outcome = decide(existing.is_some(), mode, &object.key.qualified())?;
         match (outcome, existing) {
             (Some(Created::AlreadyExisted), _) => return Ok(Created::AlreadyExisted),
-            (Some(Created::Replaced), Some(old)) => old.dropped_on = Some(now),
+            (Some(Created::Replaced), Some(old)) => {
+                old.dropped_on = Some(now);
+                old.grants = grant::set_aside(&mut *self.lock_grants()?, &object.key);
+                grantee_changed(&mut objects, &object.key, None);
+            }
             _ => {}
         }
-        let mut grants = self.lock_grants()?;
-        if outcome == Some(Created::Replaced) {
-            grant::dropped(&mut grants, &object.key);
-        }
-        grant::created(&mut grants, &object.key, now);
-        drop(grants);
+        grant::created(&mut *self.lock_grants()?, &object.key, now);
         objects.push(ObjectEntry {
             object,
             dropped_on: None,
+            grants: Vec::new(),
         });
         Ok(outcome.unwrap_or(Created::New))
     }
@@ -472,13 +502,13 @@ impl MetadataStore for MemoryStore {
 
     fn drop_object(&self, key: &ObjectKey, at: Timestamp) -> SfResult<bool> {
         let mut objects = self.lock_objects()?;
-        let existed = live(&mut objects, key)
-            .map(|e| e.dropped_on = Some(at))
-            .is_some();
-        if existed {
-            grant::dropped(&mut *self.lock_grants()?, key);
-        }
-        Ok(existed)
+        let Some(entry) = live(&mut objects, key) else {
+            return Ok(false);
+        };
+        entry.dropped_on = Some(at);
+        entry.grants = grant::set_aside(&mut *self.lock_grants()?, key);
+        grantee_changed(&mut objects, key, None);
+        Ok(true)
     }
 
     fn undrop_object(&self, key: &ObjectKey) -> SfResult<()> {
@@ -492,6 +522,8 @@ impl MetadataStore for MemoryStore {
             .max_by_key(|e| e.dropped_on)
             .ok_or_else(|| does_not_exist("Object", &key.qualified()))?;
         latest.dropped_on = None;
+        let kept = std::mem::take(&mut latest.grants);
+        grant::restored(&mut *self.lock_grants()?, key, kept);
         Ok(())
     }
 
@@ -507,6 +539,7 @@ impl MetadataStore for MemoryStore {
         }
         if &object.key != old {
             grant::renamed(&mut *self.lock_grants()?, old, &object.key);
+            grantee_changed(&mut objects, old, Some(&object.key));
         }
         if let Some(entry) = live(&mut objects, old) {
             entry.object = object;

@@ -1,7 +1,6 @@
 """Parquet records as VARIANT values, with files that pyarrow writes.
 
-The values are those that Snowflake gave for the same files on 2026-12-25,
-except for the text of a timestamp, which has all its digits here.
+The values are those that Snowflake gave for the same files on 2026-12-25.
 """
 
 import datetime
@@ -63,7 +62,7 @@ def test_nested_columns(cur, tmp_path):
     )
     rest = ['{"l":[],"ld":[],"ll":[null],"ls":[],"lt":[],"m":null,"s":null}', "null"]
     assert records(cur, "nested") == [first % "1798178828123456", *rest]
-    text = '"2026-12-25 06:07:08.123456"'
+    text = '"2026-12-25 06:07:08.123"'
     assert records(cur, "nested", "(file_format => logical)") == [first % text, *rest]
 
 
@@ -94,7 +93,7 @@ def test_simple_columns(cur, tmp_path):
     assert records(cur, "types") == [
         '{"b":true,"big":1.000000000000000e+30,"bin":"ab","cat":"c","date":"2026-12-25","dec":12.5,'
         '"f32":1.000000014901161e-01,"i8":1,"s":"x","time_ms":3723500,"time_us":3723500000,'
-        '"ts_ms":1798178828123,"ts_utc":"2026-12-25 06:07:08.123456","u64":9223372036854775808}',
+        '"ts_ms":1798178828123,"ts_utc":"2026-12-25 06:07:08.123","u64":9223372036854775808}',
         "null",
     ]
 

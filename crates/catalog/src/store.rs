@@ -41,12 +41,37 @@ pub trait MetadataStore: Send + Sync + std::fmt::Debug {
 
     /// Creates a table. Errors with 002003 if the schema does not exist.
     fn create_table(&self, table: Table, mode: CreateMode) -> SfResult<Created>;
+    /// Creates a table that has `parts` from the start, unless it exists and
+    /// stays. A reader can see it empty between the two steps.
+    fn create_filled_table(
+        &self,
+        table: Table,
+        mode: CreateMode,
+        parts: Vec<PartitionMeta>,
+    ) -> SfResult<Created> {
+        let key = [&table.database, &table.schema, &table.name].map(Clone::clone);
+        let created = self.create_table(table, mode)?;
+        if created != Created::AlreadyExisted {
+            self.add_partitions((&key[0], &key[1], &key[2]), parts)?;
+        }
+        Ok(created)
+    }
     /// Drops a table. Returns whether it existed.
     fn drop_table(&self, database: &str, schema: &str, name: &str) -> SfResult<bool>;
     /// Looks up a table.
     fn table(&self, database: &str, schema: &str, name: &str) -> SfResult<Option<Table>>;
     /// Tables in a database and/or schema (or all), ordered by database, schema, name.
     fn tables(&self, database: Option<&str>, schema: Option<&str>) -> SfResult<Vec<Table>>;
+    /// The permanent tables of `database` that temporary ones of this store
+    /// hide, with their partitions: `INFORMATION_SCHEMA` shows them too.
+    /// Only a store with a session's temporary tables has any.
+    fn hidden_tables(&self, _database: &str) -> SfResult<Vec<(Table, Vec<PartitionMeta>)>> {
+        Ok(Vec::new())
+    }
+    /// The permanent table that a temporary one of this name hides, if any.
+    fn hidden_table(&self, _database: &str, _schema: &str, _name: &str) -> SfResult<Option<Table>> {
+        Ok(None)
+    }
     /// Replaces an existing table's definition, possibly under a new name: for `ALTER TABLE`,
     /// and when an identity column hands out values (`sequence.rs`).
     /// A later `altered_on` than the one in `table` is kept.
@@ -124,7 +149,8 @@ pub trait MetadataStore: Send + Sync + std::fmt::Debug {
     /// the new one has it. Nothing is checked: neither that the object exists
     /// nor that the grantee does.
     ///
-    /// Grants follow their object: they go with a dropped or replaced object,
+    /// Grants follow their object: they go with a dropped or replaced object
+    /// ([`undrop_object`](Self::undrop_object) brings back those on it),
     /// database, schema, role or user, move with a renamed one, and an object
     /// created in a schema or database gets the future grants for its type
     /// (those of the schema; those of the database when the schema has none).

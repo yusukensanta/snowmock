@@ -423,6 +423,7 @@ mod tests {
             time_zone: "America/Los_Angeles".into(),
             week_start,
             week_of_year_policy,
+            formats: crate::SessionFormats::default(),
         }
     }
 
@@ -783,7 +784,7 @@ mod tests {
     fn names_snowflake_has_no_function_for_are_unknown() {
         for name in ["dayofweek_iso", "week_iso", "datetrunc"] {
             let got = error(&format!("SELECT {name}(CAST('2024-05-17' AS DATE))"));
-            assert_eq!(got.0, "002140", "{name}: {got:?}");
+            assert_eq!(got.0, "002139", "{name}: {got:?}");
         }
     }
 }

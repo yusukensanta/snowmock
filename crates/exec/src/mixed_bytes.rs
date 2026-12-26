@@ -26,7 +26,7 @@ use crate::as_text::cell_type;
 use crate::ltz::input_schema;
 use crate::text_lengths::binary_length_of;
 use crate::widths::{self, Width};
-use crate::{now, sf_type_of, sized};
+use crate::{concat, now, sf_type_of, sized};
 
 /// Whether `plan` has a binary value anywhere. Most statements don't, and need
 /// no look at their types.
@@ -137,6 +137,19 @@ pub(crate) fn written(expr: &Expr) -> String {
         Expr::Literal(ScalarValue::Utf8(Some(t)), _) => format!("'{}'", t.replace('\'', "''")),
         Expr::Literal(ScalarValue::Binary(Some(b)), _) => {
             format!("X'{}'", snowmock_core::civil::hex_text(b))
+        }
+        Expr::Literal(value, _)
+            if value.data_type().is_numeric() || value.data_type() == DataType::Boolean =>
+        {
+            value.to_string().to_uppercase()
+        }
+        // A `VARIANT` read as another type.
+        Expr::ScalarFunction(f)
+            if f.func.name() == crate::variant::SCALAR
+                && let [value, Expr::Literal(ScalarValue::Utf8(Some(to)), _), ..] =
+                    f.args.as_slice() =>
+        {
+            format!("CAST({} AS {to})", written(value))
         }
         Expr::Column(c) => match &c.relation {
             Some(relation) => format!("{}.{}", relation.table(), c.name),
@@ -284,7 +297,10 @@ fn check_expr(expr: &Expr, schema: &DFSchema) -> Result<()> {
         Expr::BinaryExpr(b) if b.op.supports_propagation() || is_distinct(b.op) => {
             same_kind([b.left.as_ref(), b.right.as_ref()], schema)
         }
-        Expr::Like(l) => no_mix("LIKE", &[&l.expr, &l.pattern], schema),
+        Expr::Like(l) => {
+            let pattern = concat::written_pattern(&l.pattern);
+            no_mix("LIKE", &[&l.expr, pattern], schema)
+        }
         Expr::Between(b) => same_kind([b.expr.as_ref(), &b.low, &b.high], schema),
         Expr::InList(l) => same_kind(std::iter::once(l.expr.as_ref()).chain(&l.list), schema),
         Expr::InSubquery(q) => {

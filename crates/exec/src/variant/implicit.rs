@@ -41,10 +41,10 @@ use datafusion::logical_expr::{
 use datafusion::prelude::lit;
 use datafusion::sql::sqlparser::ast::BinaryOperator;
 
-use super::Kind;
 use super::compare::key_call;
-use super::functions::{is_binary, json_type, scalar_call, to_variant_call};
+use super::functions::{is_binary, json_type, scalar_call, to_kind_call, to_variant_call};
 use super::rewrite::{kind, target};
+use super::{Kind, extreme};
 use crate::mixed_bytes;
 use crate::timestamp_tz::{self, is_timestamp_tz};
 
@@ -114,6 +114,7 @@ const TEXT: &[(&str, &[usize])] = &[
     ("btrim", &[]),
     ("character_length", &[]),
     ("char_length", &[]),
+    ("charindex", &[2]),
     ("concat", &[]),
     ("concat_ws", &[]),
     ("contains", &[]),
@@ -127,17 +128,38 @@ const TEXT: &[(&str, &[usize])] = &[
     ("lpad", &[1]),
     ("ltrim", &[]),
     ("md5", &[]),
+    ("md5_binary", &[]),
+    ("md5_number_lower64", &[]),
+    ("md5_number_upper64", &[]),
+    ("sha1", &[]),
+    ("sha1_binary", &[]),
+    ("sha2", &[1]),
+    ("sha2_binary", &[1]),
+    ("hex_encode", &[1]),
+    ("hex_decode_string", &[]),
+    ("hex_decode_binary", &[]),
+    ("try_hex_decode_string", &[]),
+    ("try_hex_decode_binary", &[]),
+    ("base64_encode", &[1]),
+    ("base64_decode_string", &[]),
+    ("base64_decode_binary", &[]),
+    ("try_base64_decode_string", &[]),
+    ("try_base64_decode_binary", &[]),
+    ("soundex", &[]),
+    ("insert", &[1, 2]),
     ("octet_length", &[]),
+    ("position", &[2]),
     ("regexp_count", &[2]),
-    ("regexp_instr", &[2, 3, 4]),
+    ("regexp_instr", &[2, 3, 4, 6]),
     ("regexp_like", &[]),
-    ("regexp_replace", &[]),
+    ("regexp_replace", &[3, 4]),
     ("repeat", &[1]),
     ("replace", &[]),
     ("reverse", &[]),
     ("right", &[1]),
     ("rpad", &[1]),
     ("rtrim", &[]),
+    (snowmock_sql::LIKE_PATTERN, &[]),
     ("split_part", &[2]),
     ("starts_with", &[]),
     ("startswith", &[]),
@@ -153,14 +175,20 @@ const TEXT: &[(&str, &[usize])] = &[
 const FLOAT: &[&str] = &[
     "abs",
     "acos",
+    "acosh",
     "asin",
+    "asinh",
     "atan",
     "atan2",
+    "atanh",
     "cbrt",
     "ceil",
     "cos",
+    "cosh",
+    "cot",
     "degrees",
     "exp",
+    "factorial",
     "floor",
     "ln",
     "log",
@@ -168,8 +196,10 @@ const FLOAT: &[&str] = &[
     "radians",
     "round",
     "sin",
+    "sinh",
     "sqrt",
     "tan",
+    "tanh",
     "trunc",
     "snowmock_ceil",
     "snowmock_floor",
@@ -312,9 +342,113 @@ fn arithmetic(left: &mut Expr, right: &mut Expr, schema: &DFSchema) {
     }
 }
 
+/// The place and type of the first of `results` that isn't an untyped NULL.
+fn first_typed(results: &[&mut Expr], schema: &DFSchema) -> Result<Option<(usize, DataType)>> {
+    for (i, result) in results.iter().enumerate() {
+        let ty = result.get_type(schema)?;
+        if !ty.is_null() {
+            return Ok(Some((i, ty)));
+        }
+    }
+    Ok(None)
+}
+
+fn is_container(t: &DataType) -> bool {
+    matches!(Kind::of(t), Some(Kind::Array | Kind::Object))
+}
+
+/// Casts the `VARIANT`s among `results` to `kind`.
+fn cast_variants(results: &mut [&mut Expr], kind: Kind, schema: &DFSchema) {
+    for result in results {
+        if semi(result, schema) == Some(Kind::Variant) {
+            let inner = std::mem::replace(*result, lit(ScalarValue::Null));
+            **result = to_kind_call(inner, kind);
+        }
+    }
+}
+
+/// [`one_type`] for the results of a conditional. Snowflake joins them from the
+/// last to the first, as `IFNULL(a, IFNULL(b, c))`, and the first of two
+/// decides where one is an `ARRAY` or an `OBJECT` (recorded 2026-12-26).
+pub(super) fn conditional(results: &mut [&mut Expr], schema: &DFSchema) -> Result<()> {
+    let containers = results
+        .iter()
+        .any(|e| matches!(semi(e, schema), Some(Kind::Array | Kind::Object)));
+    if !containers {
+        return one_type(results, schema);
+    }
+    let Some((at, first)) = first_typed(results, schema)? else {
+        return Ok(());
+    };
+    let (head, rest) = results.split_at_mut(at + 1);
+    conditional(rest, schema)?;
+    let Some((next, second)) = first_typed(rest, schema)? else {
+        return Ok(());
+    };
+    match (Kind::of(&first), Kind::of(&second)) {
+        (Some(Kind::Variant), _) | (_, Some(Kind::Variant)) if !is_container(&first) => {
+            one_type(results, schema)
+        }
+        (Some(kind), Some(Kind::Variant)) => {
+            cast_variants(rest, kind, schema);
+            Ok(())
+        }
+        (a, b) if a != b => Err(mixed_bytes::unlike(&*head[at], &*rest[next], schema)?),
+        _ => Ok(()),
+    }
+}
+
+/// [`one_type`] for `GREATEST` and `LEAST`, which join their arguments from the
+/// first to the last.
+fn extremes(args: &mut [Expr], schema: &DFSchema) -> Result<()> {
+    let mut results: Vec<&mut Expr> = args.iter_mut().collect();
+    let Some((at, first)) = first_typed(&results, schema)? else {
+        return Ok(());
+    };
+    match Kind::of(&first) {
+        Some(kind @ (Kind::Array | Kind::Object)) => {
+            cast_variants(&mut results, kind, schema);
+            return Ok(());
+        }
+        Some(Kind::Variant) => {}
+        None => {
+            let next = results.iter().find(|e| semi(e, schema).is_some());
+            if let Some(next) = next
+                && semi(next, schema) != Some(Kind::Variant)
+            {
+                return Err(mixed_bytes::unlike(&*results[at], next, schema)?);
+            }
+        }
+    }
+    // What stands before the string that makes all of it text is a `VARIANT`
+    // by then, if one of them is.
+    let mut text = None;
+    for (i, result) in results.iter().enumerate() {
+        if is_text(&result.get_type(schema)?) {
+            text = Some(i);
+            break;
+        }
+    }
+    let variant = results
+        .iter()
+        .position(|e| semi(e, schema) == Some(Kind::Variant));
+    if let (Some(variant), Some(text)) = (variant, text)
+        && variant < text
+    {
+        for result in &mut results[..text] {
+            let ty = result.get_type(schema)?;
+            if !ty.is_null() && json_type(&ty) && Kind::of(&ty) != Some(Kind::Variant) {
+                let inner = std::mem::replace(*result, lit(ScalarValue::Null));
+                **result = to_variant_call(inner);
+            }
+        }
+    }
+    one_type(&mut results, schema)
+}
+
 /// Makes `results`, of which one is what the expression returns, of one type.
 /// Those that Snowflake doesn't mix stay, and are refused later.
-pub(super) fn one_type(results: &mut [&mut Expr], schema: &DFSchema) -> Result<()> {
+fn one_type(results: &mut [&mut Expr], schema: &DFSchema) -> Result<()> {
     let kinds: Vec<Option<Kind>> = results.iter().map(|e| semi(e, schema)).collect();
     if !kinds.contains(&Some(Kind::Variant)) {
         return Ok(());
@@ -356,6 +490,28 @@ pub(super) fn one_type(results: &mut [&mut Expr], schema: &DFSchema) -> Result<(
     Ok(())
 }
 
+/// Whether `args`, of which some can be NULL, are semi-structured values of one
+/// kind. `001038` for an `OBJECT` with an `ARRAY`, or either with a scalar.
+fn of_one_kind(args: &[Expr], schema: &DFSchema) -> Result<bool> {
+    let mut typed = Vec::new();
+    for arg in args {
+        let ty = arg.get_type(schema)?;
+        if !ty.is_null() {
+            typed.push((arg, Kind::of(&ty)));
+        }
+    }
+    let Some((first, kind)) = typed.first().copied() else {
+        return Ok(false);
+    };
+    let other = typed.iter().find(|(_, k)| *k != kind);
+    if let Some((other, _)) = other
+        && typed.iter().any(|(_, k)| k.is_some())
+    {
+        return Err(mixed_bytes::unlike(first, other, schema)?);
+    }
+    Ok(kind.is_some())
+}
+
 /// A `CASE` over semi-structured values: its results of one type, and
 /// `CASE v WHEN x` as `CASE WHEN v = x`.
 fn case(mut case: Case, schema: &DFSchema) -> Result<Case> {
@@ -389,7 +545,7 @@ fn case(mut case: Case, schema: &DFSchema) -> Result<Case> {
         .map(|(_, then)| then.as_mut())
         .chain(case.else_expr.as_deref_mut())
         .collect();
-    one_type(&mut results, schema)?;
+    conditional(&mut results, schema)?;
     Ok(case)
 }
 
@@ -408,7 +564,7 @@ fn every_column(args: &[Expr], schema: &DFSchema) -> Option<Vec<Expr>> {
     Some(
         schema
             .iter()
-            .filter(|(table, _)| of_table(*table))
+            .filter(|(table, field)| of_table(*table) && !snowmock_sql::is_own_column(field.name()))
             .flat_map(|(table, field)| {
                 let name = snowmock_sql::column_name(field.name()).to_string();
                 [lit(name), Expr::Column(Column::from((table, field)))]
@@ -516,11 +672,18 @@ impl ExprPlanner for Planner {
                     *c = case(c.clone(), schema)?;
                 }
             }
-            ("coalesce" | "nvl" | "ifnull" | "greatest" | "least", args) => {
-                one_type(&mut args.iter_mut().collect::<Vec<_>>(), schema)?;
+            ("coalesce" | "nvl" | "ifnull", args) => {
+                conditional(&mut args.iter_mut().collect::<Vec<_>>(), schema)?;
+            }
+            ("greatest" | "least", args) => {
+                extremes(args, schema)?;
+                if of_one_kind(args, schema)? {
+                    let pick = extreme::pick_call(name == "greatest", args.to_vec());
+                    return Ok(PlannerResult::Planned(pick));
+                }
             }
             (crate::iff::NAME | "nvl2", [_, results @ ..]) => {
-                one_type(&mut results.iter_mut().collect::<Vec<_>>(), schema)?;
+                conditional(&mut results.iter_mut().collect::<Vec<_>>(), schema)?;
             }
             ("nullif", [value, other]) => {
                 if let Some(equal) = comparison(value, Operator::Eq, other, schema)? {
