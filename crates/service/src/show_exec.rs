@@ -354,14 +354,14 @@ mod tests {
         // Without a name it is the current schema.
         assert_eq!(
             s.show("show columns", "table_name column_name"),
-            ["A|ID", "A|N", "B|X", "TM|Y"]
+            ["A|ID", "A|N", "B|X", "TM|Y", "V|X"]
         );
         assert_eq!(
             s.show(
                 "show columns like 'x' in database d",
                 "schema_name table_name"
             ),
-            ["PUBLIC|OTHER", "S|B"]
+            ["PUBLIC|OTHER", "S|B", "S|V"]
         );
         assert_eq!(
             s.show(
