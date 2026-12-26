@@ -147,3 +147,22 @@ fn alter_table_renames_a_view() {
     run(&svc, &token, "alter table if exists w rename to v");
     run(&svc, &token, "select id from v");
 }
+
+#[test]
+fn a_temporary_table_hides_neither_the_view_nor_its_name() {
+    let (svc, token) = session();
+    run(&svc, &token, "create temporary table v (id int)");
+    run(
+        &svc,
+        &token,
+        "alter view v alter column id comment 'of the view'",
+    );
+    assert_eq!(comments(&svc, &token, "describe table v"), ["ID:-"]);
+    run(&svc, &token, "drop table v");
+    assert_eq!(
+        comments(&svc, &token, "describe view v"),
+        ["ID:of the view", "NAME:-"]
+    );
+    run(&svc, &token, "create temporary table w (id int)");
+    run(&svc, &token, "alter view v rename to w");
+}

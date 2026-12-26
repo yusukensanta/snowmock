@@ -1167,7 +1167,7 @@ impl CatalogExec<'_> {
                 // A view can't take the name of a table.
                 if key.kind == "VIEW"
                     && let (Some(d), Some(s)) = (&object.key.database, &object.key.schema)
-                    && self.store.table(d, s, &object.key.name)?.is_some()
+                    && self.has_table_of(TableKind::Permanent, (d, s, &object.key.name))?
                 {
                     return Err(already_exists(&object.key.qualified()));
                 }
@@ -1244,8 +1244,8 @@ impl CatalogExec<'_> {
         Ok(Output::status(SUCCESS))
     }
 
-    /// What an `ALTER TABLE` of a name that is no table does to a view as
-    /// Snowflake does it; `None` for anything else.
+    /// What an `ALTER TABLE` does to a view as Snowflake does it; `None` for
+    /// anything else. The caller must not hold [`sequence::hold`].
     fn alter_view_as_table(
         &mut self,
         name: &ObjName,
@@ -1253,6 +1253,13 @@ impl CatalogExec<'_> {
         if_exists: bool,
         changes: &[TableChange],
     ) -> SfResult<Option<Output>> {
+        // `ALTER VIEW` means the view also where a temporary table hides it.
+        let says_view = matches!(changes, [TableChange::ViewColumnComments(_)])
+            && crate::views::object(self.store, &[database, schema, table].map(str::to_string))?
+                .is_some();
+        if !says_view && self.store.table(database, schema, table)?.is_some() {
+            return Ok(None);
+        }
         match changes {
             [TableChange::ViewColumnComments(comments)] => {
                 let full = [database, schema, table].map(str::to_string);
@@ -1309,6 +1316,11 @@ impl CatalogExec<'_> {
             }
         }
         typed::keep_view_columns(&mut view.properties, &columns)?;
+        // As every `ALTER` of a view does.
+        view.properties
+            .insert(typed::UPDATED_ON.into(), self.now.as_micros().to_string());
+        view.properties
+            .insert(typed::CHANGED_BY.into(), self.context.user.clone());
         self.store.update_object(&key, view)?;
         Ok(Output::status(SUCCESS))
     }
@@ -1570,9 +1582,7 @@ impl CatalogExec<'_> {
     ) -> SfResult<Output> {
         let (d, s, t) = self.resolve_table(name, "ALTER TABLE")?;
         // Before the lock below, which these take themselves.
-        if self.store.table(&d, &s, &t)?.is_none()
-            && let Some(done) = self.alter_view_as_table(name, [&d, &s, &t], if_exists, &changes)?
-        {
+        if let Some(done) = self.alter_view_as_table(name, [&d, &s, &t], if_exists, &changes)? {
             return Ok(done);
         }
         // The table is read here and written back below. An INSERT that moved
