@@ -8,12 +8,33 @@
 //! Only these whole statements are recognised here. A `BEGIN` that opens a
 //! Snowflake Scripting block has more after it and goes to the other parsers.
 
+use sqlparser::dialect::SnowflakeDialect;
+use sqlparser::tokenizer::{Token, Tokenizer};
+
 use crate::Compiled;
+
+/// The words of a statement that is made of nothing else, in upper case.
+/// Comments can stand anywhere, as on Snowflake (recorded 2026-12-26).
+fn only_words(sql: &str) -> Option<Vec<String>> {
+    let mut tokens = Tokenizer::new(&SnowflakeDialect {}, sql).tokenize().ok()?;
+    tokens.retain(|token| !matches!(token, Token::Whitespace(_)));
+    while tokens.last() == Some(&Token::SemiColon) {
+        tokens.pop();
+    }
+    let word = |token: Token| match token {
+        Token::Word(word) if word.quote_style.is_none() => Some(word.value.to_ascii_uppercase()),
+        _ => None,
+    };
+    tokens.into_iter().map(word).collect()
+}
 
 /// `Compiled::Begin` when `sql` is one of the forms above, else `None`.
 pub(crate) fn compile(sql: &str) -> Option<Compiled> {
-    // Comments can stand anywhere, as on Snowflake (recorded 2026-12-26).
-    let words = crate::stage::only_words(sql, &["BEGIN", "START"])?;
+    let first = crate::stage::first_word(sql)?;
+    if first != "BEGIN" && first != "START" {
+        return None;
+    }
+    let words = only_words(sql)?;
     let words: Vec<&str> = words.iter().map(String::as_str).collect();
     // In this order: `WORK` and `TRANSACTION` are not names.
     let (["BEGIN", "WORK" | "TRANSACTION", rest @ ..]
@@ -54,6 +75,9 @@ mod tests {
             "begin name a b",
             "start",
             "start transaction read only",
+            "begin; transaction",
+            "begin /* not closed",
+            "begin -- a\n; name x",
             "commit",
             "select 1",
             "",

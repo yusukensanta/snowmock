@@ -1120,26 +1120,15 @@ fn infer_schema(s: &mut Scanner<'_>) -> Option<Compiled> {
     }))
 }
 
-/// The words of a statement that is made of nothing else, in upper case and
-/// without comments and the semicolon at the end. `None` for any other one, or
-/// when the first word is not one of `first`.
-pub(crate) fn only_words(sql: &str, first: &[&str]) -> Option<Vec<String>> {
-    let mut s = Scanner::new(sql);
-    let mut words = Vec::new();
-    while !s.done() {
-        let Ok(Some(Tok::Word {
+/// The first word of a statement in upper case, after any comments.
+pub(crate) fn first_word(sql: &str) -> Option<String> {
+    match Scanner::new(sql).next() {
+        Ok(Some(Tok::Word {
             text,
             quoted: false,
-        })) = s.next()
-        else {
-            return None;
-        };
-        words.push(text.to_ascii_uppercase());
-        if !first.contains(&words[0].as_str()) {
-            return None;
-        }
+        })) => Some(text.to_ascii_uppercase()),
+        _ => None,
     }
-    Some(words)
 }
 
 /// Compiles a statement about staged files, or returns `None` when `sql` is
