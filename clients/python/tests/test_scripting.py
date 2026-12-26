@@ -99,6 +99,24 @@ def test_a_loop_over_a_cursor_with_a_handler(cur):
     assert row == ("1!23",)
 
 
+def test_a_function_whose_body_is_a_block(cur):
+    cur.execute("""
+        create function spelled(n int) returns varchar as
+        $$
+        declare
+            s varchar := '';
+        begin
+            for i in 1 to n do
+                s := s || i;
+            end for;
+            return s;
+        end;
+        $$
+    """)
+    rows = cur.execute("select a, spelled(a) from t order by a").fetchall()
+    assert rows[-1] == (3, "123")
+
+
 def test_a_procedure(cur):
     cur.execute("""
         create procedure total(least int, label varchar default 'sum')

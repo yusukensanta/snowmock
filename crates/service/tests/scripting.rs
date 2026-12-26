@@ -490,6 +490,96 @@ fn a_procedure_is_called_with_binds() {
 /// A caller's session is as before when a procedure with its owner's rights ends, also
 /// with an error.
 #[test]
+fn a_function_runs_its_block_for_each_row() {
+    let (svc, token) = session();
+    for sql in [
+        "create table t (a int, s varchar)",
+        "insert into t values (1, 'it''s \\\\ \"q\"'), (2, null), (3, 'z')",
+        "create function twice(s varchar) returns varchar as 'begin if (s is null) then return ''none''; end if; return s || s; end'",
+        "create function fails(a int) returns int as 'begin return 1 / (a - 2); end'",
+        "create function home() returns varchar as 'begin return current_schema(); end'",
+        "create function zone() returns varchar as 'begin return to_varchar(current_timestamp(), ''TZH''); end'",
+        "create function longer(n int) returns int as 'declare i int := 0; begin while (i < n) do i := i + 1; end while; return i; end'",
+    ] {
+        run(&svc, &token, sql);
+    }
+    let rows = run(&svc, &token, "select twice(s) from t order by a");
+    let text = r#"it's \ "q""#;
+    assert_eq!(
+        rows,
+        [text.repeat(2).as_str(), "none", "zz"].map(|t| vec![Value::text(t)])
+    );
+    // A row that isn't asked for has no error.
+    let sql = "select case when a = 2 then 0 else fails(a) end from t order by a";
+    assert_eq!(
+        run(&svc, &token, sql),
+        [[number(-1)], [number(0)], [number(1)]]
+    );
+    let error = fails(&svc, &token, "select fails(a) from t");
+    assert_eq!(error.code, "100051");
+    assert_eq!(
+        run(&svc, &token, "select longer(5), longer(0)"),
+        [[number(5), number(0)]]
+    );
+    assert_eq!(
+        fails(&svc, &token, "select longer(2000000)").code,
+        "SNOWMOCK-0001"
+    );
+    // Two calls inside each other, and in all kinds of statements.
+    assert_eq!(
+        run(
+            &svc,
+            &token,
+            "select longer(longer(a)) from t where longer(a) = 3"
+        ),
+        [[number(3)]]
+    );
+    run(
+        &svc,
+        &token,
+        "insert into t select longer(a) + 10, twice('i') from t where a = 1",
+    );
+    run(
+        &svc,
+        &token,
+        "update t set s = twice(s) where longer(a) = 11",
+    );
+    run(&svc, &token, "delete from t where longer(a) < 11");
+    assert_eq!(
+        run(&svc, &token, "select * from t"),
+        [[number(11), Value::text("iiii")]]
+    );
+    // The session's settings hold in it, and its own schema is the current one.
+    run(&svc, &token, "alter session set timezone = 'Asia/Tokyo'");
+    assert_eq!(run(&svc, &token, "select zone()"), [[Value::text("+09")]]);
+    run(&svc, &token, "create schema other");
+    assert_eq!(
+        run(&svc, &token, "select public.home()"),
+        [[Value::text("PUBLIC")]]
+    );
+    // One that gives new values isn't computed twice.
+    run(
+        &svc,
+        &token,
+        "create function public.r() returns int as 'begin return abs(mod(random(), 3)); end'",
+    );
+    run(
+        &svc,
+        &token,
+        "create function public.same(a int) returns boolean as 'a = a'",
+    );
+    let twice = "select count(*) from (select public.r() x from public.t where x = 1) where x <> 1";
+    for sql in [twice, "select public.same(public.r())"] {
+        assert_eq!(fails(&svc, &token, sql).code, "SNOWMOCK-0001", "{sql}");
+    }
+    let sql = "select public.same(public.longer(1))";
+    assert_eq!(run(&svc, &token, sql), [[Value::Boolean(true)]]);
+    // A block can call it.
+    let sql = "begin let n int := public.longer(4); return n; end";
+    assert_eq!(run(&svc, &token, sql), [[number(4)]]);
+}
+
+#[test]
 fn a_procedure_leaves_the_session_alone() {
     let (svc, token) = session();
     for sql in [
@@ -621,5 +711,36 @@ fn a_procedure_with_unknown_statements_is_created() {
     ] {
         let sql = format!("create procedure q() returns varchar language sql as '{body}'");
         assert_eq!(fails(&svc, &token, &sql).code, "001003", "{body}");
+    }
+}
+
+#[test]
+fn a_function_with_a_block_reads_the_session() {
+    let (svc, token) = session();
+    for (name, what) in [
+        (
+            "whose",
+            "current_account() || current_user() || current_role()",
+        ),
+        ("told", "current_statement()"),
+        ("roles", "current_available_roles()"),
+        ("txn", "current_transaction()"),
+    ] {
+        let sql = format!(
+            "create function {name}() returns string language sql as 'begin return {what}; end'"
+        );
+        run(&svc, &token, &sql);
+    }
+    let outside = run(
+        &svc,
+        &token,
+        "select current_account() || current_user() || current_role()",
+    );
+    assert_eq!(run(&svc, &token, "select whose()"), outside);
+    let told = vec![vec![Value::Text("select told()".into())]];
+    assert_eq!(run(&svc, &token, "select told()"), told);
+    // What the block can't see is refused, not answered wrongly.
+    for sql in ["select roles()", "select txn()"] {
+        assert_eq!(fails(&svc, &token, sql).code, "SNOWMOCK-0001", "{sql}");
     }
 }

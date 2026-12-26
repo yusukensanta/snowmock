@@ -1621,7 +1621,7 @@ fn extract(expr: &mut Expr) {
 }
 
 /// Functions that give another value each time they are called.
-const NEW_VALUES: &[&str] = &[
+pub(crate) const NEW_VALUES: &[&str] = &[
     "NORMAL",
     "RANDOM",
     "RANDSTR",
@@ -1629,6 +1629,7 @@ const NEW_VALUES: &[&str] = &[
     "UUID",
     "UUID_STRING",
     "ZIPF",
+    "SNOWMOCK_CHANGING_BLOCK_FUNCTION",
 ];
 
 /// Whether `expr` can have another value when it is evaluated again: it calls
@@ -1951,7 +1952,7 @@ fn canon_options(options: &mut WildcardAdditionalOptions) {
 
 /// Separates a column name from the number that keeps a repeat of it
 /// distinct in the engine (see [`column_name`]).
-const REPEAT: char = '\u{1f}';
+pub(crate) const REPEAT: char = '\u{1f}';
 
 /// The Snowflake name of an engine result column. Snowflake lets a result
 /// repeat a name (`select 7, 7`; recorded in #139) but the engine does not, so
@@ -3046,6 +3047,7 @@ impl SqlQuery {
         crate::unnamed::hide_inner_names(&mut query, columns, budget)?;
         crate::aliases::expand(&mut query, columns)?;
         crate::group_keys::name_apart(&mut query, columns);
+        crate::group_keys::sort_by_alias(&mut query);
         crate::one_key::rename_further_in(&mut query, self, resolve);
         crate::one_key::uncover_full_names(&mut query, self, resolve);
         crate::one_key::check_changed_names(&query, self, resolve)?;

@@ -602,7 +602,6 @@ create function v_c3(a int) returns int language sql as 'begin return a + 1; end
 => ok
 select v_c3(1)
 => [[2]] NUMBER(38,0)
-snowmock: ERR SNOWMOCK-0001 0A000 
 create function v_d1() returns int as 'select max($1) from values (1), (2)'
 => ok
 create function v_c1(a int) returns int as 'a + 1 -- add one'

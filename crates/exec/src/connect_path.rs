@@ -10,7 +10,7 @@ use std::sync::Arc;
 use arrow::array::{Array, ArrayRef, StringArray, StringBuilder};
 use arrow::compute::cast;
 use arrow::datatypes::DataType;
-use datafusion::common::cast::as_string_array;
+use datafusion::common::cast::{as_binary_array, as_string_array};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::{
     ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility,
@@ -26,6 +26,26 @@ pub(crate) fn functions() -> Vec<ScalarUDF> {
     vec![ScalarUDF::from(ConnectPath {
         signature: Signature::variadic_any(Volatility::Immutable),
     })]
+}
+
+/// `array` as text that tells its values apart: bytes in hexadecimal, as not
+/// all of them are text.
+fn text(array: &ArrayRef) -> Result<ArrayRef> {
+    let bytes = match array.data_type() {
+        DataType::Binary | DataType::LargeBinary | DataType::BinaryView => {
+            cast(array, &DataType::Binary)?
+        }
+        _ => return Ok(cast(array, &DataType::Utf8)?),
+    };
+    let hex = as_binary_array(&bytes)?.iter().map(|value| {
+        value.map(|bytes| {
+            bytes.iter().fold(String::new(), |mut hex, byte| {
+                let _ = write!(hex, "{byte:02X}");
+                hex
+            })
+        })
+    });
+    Ok(Arc::new(hex.collect::<StringArray>()))
 }
 
 #[derive(Debug, PartialEq, Eq, Hash)]
@@ -50,16 +70,13 @@ impl ScalarUDFImpl for ConnectPath {
         let columns: Vec<ArrayRef> = args
             .args
             .iter()
-            .map(|a| {
-                let array = a.to_array(args.number_rows)?;
-                Ok(cast(&array, &DataType::Utf8)?)
-            })
+            .map(|a| text(&a.to_array(args.number_rows)?))
             .collect::<Result<_>>()?;
         let columns: Vec<&StringArray> = columns
             .iter()
             .map(|c| as_string_array(c))
             .collect::<Result<_>>()?;
-        let Some((path, keys)) = columns.split_first() else {
+        let Some(path) = columns.first() else {
             return Err(DataFusionError::Internal("a path without arguments".into()));
         };
         let mut out = StringBuilder::new();
@@ -69,23 +86,26 @@ impl ScalarUDFImpl for ConnectPath {
             } else {
                 path.value(row).to_string()
             };
-            // No row is found by a NULL, so it ends the branch.
-            if keys.iter().all(|k| k.is_valid(row)) {
-                let mut node = END.to_string();
-                for key in keys {
+            // Every row's values go on the path, a NULL too: a condition can
+            // find rows by one (`PRIOR x IS NULL`).
+            let mut node = END.to_string();
+            for key in &columns[1..] {
+                if key.is_null(row) {
+                    node.push('N');
+                } else {
                     // With its length, two lists of values can't read alike.
                     let value = key.value(row);
                     // Writing to a String can't fail.
                     let _ = write!(node, "{}:{value}", value.len());
                 }
-                node.push(END);
-                if path.contains(&node) {
-                    return Err(DataFusionError::External(Box::new(SfError::not_supported(
-                        "a cycle in CONNECT BY",
-                    ))));
-                }
-                path.push_str(&node);
             }
+            node.push(END);
+            if path.contains(&node) {
+                return Err(DataFusionError::External(Box::new(SfError::not_supported(
+                    "a cycle in CONNECT BY",
+                ))));
+            }
+            path.push_str(&node);
             out.append_value(path);
         }
         Ok(ColumnarValue::Array(Arc::new(out.finish())))

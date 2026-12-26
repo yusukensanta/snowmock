@@ -588,6 +588,237 @@ pub fn check_body(text: &str) -> SfResult<()> {
     }
 }
 
+/// Reads the block that is the body of a function. Snowflake has less of the language
+/// there: no statement of SQL, no query, no cursor and no call of a function of the user.
+///
+/// # Errors
+/// Those of [`block`]; `602000` and `602003` / `0A000` for what a function can't have.
+/// Only a call (`is_call`) fails for an aggregate, as on Snowflake.
+pub fn function_block(text: &str, is_call: bool) -> SfResult<Block> {
+    let block = block(text)?;
+    Allowed { is_call }.block(&block)?;
+    Ok(block)
+}
+
+/// Whether the block in `text` can give another value each time it runs with the same
+/// arguments.
+#[must_use]
+pub fn gives_new_values(text: &str) -> bool {
+    Reader::new(text).is_ok_and(|reader| {
+        reader.tokens.iter().any(|t| match &t.token {
+            Token::Word(word) => {
+                let word = word.value.to_uppercase();
+                crate::query::NEW_VALUES.contains(&word.as_str())
+                    || crate::merge::VOLATILE.contains(&word.as_str())
+            }
+            _ => false,
+        })
+    })
+}
+
+/// The first of `names`, in capitals, that is a word of `text`.
+#[must_use]
+pub fn names_one_of<'a>(text: &str, names: &[&'a str]) -> Option<&'a str> {
+    let reader = Reader::new(text).ok()?;
+    reader.tokens.iter().find_map(|t| match &t.token {
+        Token::Word(word) => {
+            let word = word.value.to_uppercase();
+            names.iter().find(|name| **name == word).copied()
+        }
+        _ => None,
+    })
+}
+
+/// Fails for what the body of a function can't have.
+struct Allowed {
+    is_call: bool,
+}
+
+fn no_statement(kind: &str) -> SfError {
+    let detail = format!("Unsupported statement type for Snowscript UDF: {kind}");
+    SfError::new("602000", "0A000", detail)
+}
+
+impl Allowed {
+    fn block(&self, block: &Block) -> SfResult<()> {
+        for declared in &block.declared {
+            self.declared(declared)?;
+        }
+        self.steps(&block.steps)?;
+        let mut handlers = block.handlers.iter();
+        handlers.try_for_each(|handler| self.steps(&handler.steps))
+    }
+
+    fn declared(&self, declared: &Declared) -> SfResult<()> {
+        match declared {
+            Declared::Variable(variable) => self.maybe(variable.value.as_ref()),
+            Declared::Exception(_) => Ok(()),
+            Declared::Rows(rows) if rows.source.is_cursor() => {
+                Err(no_statement("cursor declaration"))
+            }
+            Declared::Rows(_) => Err(no_statement("resultset declaration")),
+        }
+    }
+
+    fn maybe(&self, value: Option<&Fragment>) -> SfResult<()> {
+        value.map_or(Ok(()), |value| self.expression(value))
+    }
+
+    fn steps(&self, steps: &[Step]) -> SfResult<()> {
+        steps.iter().try_for_each(|step| self.step(step))
+    }
+
+    fn branches(&self, branches: &[(Fragment, Vec<Step>)], otherwise: &[Step]) -> SfResult<()> {
+        for (condition, steps) in branches {
+            self.expression(condition)?;
+            self.steps(steps)?;
+        }
+        self.steps(otherwise)
+    }
+
+    fn step(&self, step: &Step) -> SfResult<()> {
+        match step {
+            Step::Let(declared) => self.declared(declared),
+            Step::Raise { .. } | Step::Leave { .. } | Step::Nothing => Ok(()),
+            Step::For {
+                from, to, steps, ..
+            } => {
+                self.expression(from)?;
+                self.expression(to)?;
+                self.steps(steps)
+            }
+            Step::Loop {
+                condition,
+                steps,
+                until,
+                ..
+            } => {
+                self.maybe(condition.as_ref())?;
+                self.steps(steps)?;
+                self.maybe(until.as_ref())
+            }
+            Step::Assign { value, .. } => self.expression(value),
+            Step::Return(value) => self.maybe(value.as_ref()),
+            Step::If {
+                branches,
+                otherwise,
+            } => self.branches(branches, otherwise),
+            Step::Case {
+                operand,
+                branches,
+                otherwise,
+            } => {
+                self.expression(operand)?;
+                self.branches(branches, otherwise)
+            }
+            Step::Block(block) => self.block(block),
+            // As Snowflake calls it (recorded).
+            Step::Execute { .. } => Err(no_statement("UNKNOWN")),
+            Step::Call { .. } => Err(no_statement("SELECT")),
+            Step::Sql { statement, into } => Err(if into.is_empty() {
+                no_statement(&kind(&statement.text))
+            } else {
+                no_statement("select into statement")
+            }),
+            // It has no cursor, so this is over an array or object.
+            Step::ForRows { steps, .. } => self.steps(steps),
+            Step::AssignRows { .. }
+            | Step::Open { .. }
+            | Step::Fetch { .. }
+            | Step::Close { .. }
+            | Step::ReturnTable { .. } => Err(no_statement("cursor")),
+        }
+    }
+
+    fn expression(&self, expression: &Fragment) -> SfResult<()> {
+        let sql = format!("{BEFORE}{}\n)", expression.text);
+        let mut statements = limits::parse(&sql)?;
+        let Some(Statement::Query(query)) = statements.pop() else {
+            return Ok(());
+        };
+        let Some(expr) = only_item(&query) else {
+            return Ok(());
+        };
+        let mut calls = Calls {
+            is_call: self.is_call,
+        };
+        if Visit::visit(&expr, &mut calls).is_break() {
+            let names: Vec<String> = expression.names.iter().map(|n| n.name.clone()).collect();
+            return Err(SfError::new(
+                "602003",
+                "0A000",
+                format!(
+                    "Unsupported expression for Snowscript UDF: {}",
+                    expression.with(&names)
+                ),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// What Snowflake calls a statement in its error, as far as that is recorded.
+fn kind(sql: &str) -> String {
+    let words = Reader::new(sql).map_or(Vec::new(), |reader| {
+        let words = reader.tokens.iter().map_while(|t| match &t.token {
+            Token::Word(word) => Some(word.value.to_uppercase()),
+            _ => None,
+        });
+        words.take(2).collect()
+    });
+    match words
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .as_slice()
+    {
+        ["BEGIN" | "START", ..] => "BEGIN_TRANSACTION".to_string(),
+        [word @ ("CREATE" | "DROP" | "ALTER"), what] => format!("{word}_{what}"),
+        ["WITH", ..] => "SELECT".to_string(),
+        [word, ..] => (*word).to_string(),
+        [] => "UNKNOWN".to_string(),
+    }
+}
+
+/// Stops at a query, a call of a function that isn't Snowflake's, and an aggregate.
+struct Calls {
+    is_call: bool,
+}
+
+impl Visitor for Calls {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, _: &Query) -> ControlFlow<()> {
+        ControlFlow::Break(())
+    }
+
+    fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+        let Expr::Function(function) = expr else {
+            return ControlFlow::Continue(());
+        };
+        let name = match function.name.0.as_slice() {
+            [one] => one.as_ident().map(|id| id.value.to_lowercase()),
+            _ => None,
+        };
+        let is_known = match name {
+            // Recorded: both are refused.
+            Some(name) => {
+                !["last_query_id", "current_session"].contains(&name.as_str())
+                    && crate::functions::is_function(&name)
+            }
+            // The functions in Snowflake's own database, which snowmock lacks.
+            None => (function.name.0.first())
+                .and_then(|part| part.as_ident())
+                .is_some_and(|id| id.value.eq_ignore_ascii_case("SNOWFLAKE")),
+        };
+        let is_aggregate = function.over.is_some() || crate::aliases::is_aggregate(function);
+        if !is_known || self.is_call && is_aggregate {
+            return ControlFlow::Break(());
+        }
+        ControlFlow::Continue(())
+    }
+}
+
 /// A call of a procedure in a `FROM`: `TABLE(p(1))`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TableCall {

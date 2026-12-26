@@ -291,3 +291,117 @@ impl VisitorMut for Wrap {
         ControlFlow::Continue(())
     }
 }
+
+/// Gives an alias that the `ORDER BY` of `query` reads a name that no column has,
+/// when another item reads a column of the alias's name (#784): the engine takes
+/// the alias in an `ORDER BY` for that column, and then for an item computed
+/// from it, where Snowflake sorts by the alias. The result has the alias's name
+/// all the same ([`crate::column_name`]).
+///
+/// Only for the statement's own query (what reads a subquery needs its names),
+/// only with a `GROUP BY` (without one the engine sorts by the alias), and only
+/// for sort keys of names, constants, operators and casts: a name in a call or a
+/// subquery is the column, or no name at all.
+pub(crate) fn sort_by_alias(query: &mut Query) {
+    let SetExpr::Select(select) = query.body.as_mut() else {
+        return;
+    };
+    let grouped = match &select.group_by {
+        GroupByExpr::All(_) => true,
+        GroupByExpr::Expressions(by, _) => !by.is_empty(),
+    };
+    let Some(OrderByKind::Expressions(by)) = query.order_by.as_mut().map(|o| &mut o.kind) else {
+        return;
+    };
+    if !grouped {
+        return;
+    }
+    let mut aliases: Vec<String> = Vec::new();
+    for order in by.iter().filter(|order| plain(&order.expr)) {
+        if let Expr::Value(value) = &order.expr
+            && let Value::Number(n, _) = &value.value
+        {
+            let at = n.parse::<usize>().ok().and_then(|n| n.checked_sub(1));
+            if let Some(SelectItem::ExprWithAlias { alias, .. }) =
+                at.and_then(|at| select.projection.get(at))
+            {
+                aliases.push(alias.value.clone());
+            }
+        }
+        let _ = crate::walk::visit_expressions(&order.expr, |e| {
+            if let Expr::Identifier(id) = e {
+                aliases.push(id.value.clone());
+            }
+            ControlFlow::<()>::Continue(())
+        });
+    }
+    for name in aliases {
+        let is_it = |item: &SelectItem| matches!(item, SelectItem::ExprWithAlias { alias, .. } if alias.value == name);
+        let Some(at) = select.projection.iter().position(is_it) else {
+            continue;
+        };
+        // Two items of one name are ambiguous to the `ORDER BY` (`002028`).
+        let called = |item: &SelectItem| {
+            matches!(item, SelectItem::ExprWithAlias { alias, .. }
+                if crate::column_name(&alias.value) == name)
+        };
+        if select.projection.iter().filter(|item| called(item)).count() > 1 {
+            continue;
+        }
+        // Another item reads a column of this name: what is left in an item of a
+        // name that is no column has been replaced already (`aliases::expand`).
+        let others = select.projection.iter().enumerate();
+        if !others
+            .filter(|(i, _)| *i != at)
+            .any(|(_, item)| reads(item, &name))
+        {
+            continue;
+        }
+        let Some(SelectItem::ExprWithAlias { alias, .. }) = select.projection.get_mut(at) else {
+            continue;
+        };
+        // No other name has a `0` after the separator.
+        alias.value = format!("{name}{}0", crate::query::REPEAT);
+        let renamed = alias.clone();
+        for order in by.iter_mut().filter(|order| plain(&order.expr)) {
+            let _ = visit_expressions_mut(&mut order.expr, |e| {
+                if matches!(e, Expr::Identifier(id) if id.value == name) {
+                    *e = Expr::Identifier(renamed.clone());
+                }
+                ControlFlow::<()>::Continue(())
+            });
+        }
+    }
+}
+
+/// Whether every name in `expr` is read as a value of the row.
+fn plain(expr: &Expr) -> bool {
+    match expr {
+        Expr::Identifier(_) | Expr::CompoundIdentifier(_) | Expr::Value(_) => true,
+        Expr::Nested(inner)
+        | Expr::UnaryOp { expr: inner, .. }
+        | Expr::Cast { expr: inner, .. } => plain(inner),
+        Expr::BinaryOp { left, right, .. } => plain(left) && plain(right),
+        _ => false,
+    }
+}
+
+/// Whether `item` reads `name`, with or without a table's name before it.
+fn reads(item: &SelectItem, name: &str) -> bool {
+    struct Reads<'a>(&'a str, bool);
+    impl Visitor for Reads<'_> {
+        type Break = ();
+
+        fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+            self.1 |= match expr {
+                Expr::Identifier(id) => id.value == self.0,
+                Expr::CompoundIdentifier(ids) => ids.last().is_some_and(|id| id.value == self.0),
+                _ => false,
+            };
+            ControlFlow::Continue(())
+        }
+    }
+    let mut reads = Reads(name, false);
+    let _ = Visit::visit(item, &mut reads);
+    reads.1
+}
