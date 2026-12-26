@@ -69,7 +69,7 @@ References: [Context functions](https://docs.snowflake.com/en/sql-reference/func
 - snowmock caps neither the number of variables a session holds nor their size.
 - Describe-only replies don't include per-bind metadata (`metaDataOfBinds`), and a describe doesn't report errors that Snowflake would only find at run time.
 
-- Any password is accepted, and only the default (password) authenticator is supported.
+- No credential is checked: password, OAuth, programmatic access token and key-pair logins are all accepted. Browser SSO and Okta don't work.
 - Session and master tokens do not expire yet, and `/session/token-request` (renewal) is not implemented.
 - `CURRENT_VERSION()` returns snowmock's version, not a Snowflake release number.
 - The functions of #656 (`CURRENT_REGION`, `CURRENT_ACCOUNT_NAME`, `CURRENT_ORGANIZATION_NAME`, `CURRENT_CLIENT`, `CURRENT_IP_ADDRESS`, `CURRENT_STATEMENT`, `CURRENT_TRANSACTION`, `LAST_TRANSACTION`, `CURRENT_AVAILABLE_ROLES`, `CURRENT_SCHEMAS`, `CURRENT_ROLE_TYPE`, `INVOKER_ROLE`, `IS_ROLE_IN_SESSION`) need their parentheses, as on Snowflake. They answer a `VARCHAR` of the longest length (`IS_ROLE_IN_SESSION` a `BOOLEAN`):
