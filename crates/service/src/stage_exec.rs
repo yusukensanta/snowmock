@@ -430,8 +430,9 @@ fn parquet_format(options: &Options) -> SfResult<FileFormat> {
 /// Where the value of a target column comes from in a record.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Source {
-    /// The field at this index of a CSV record.
-    Field(usize),
+    /// The field at this index of a CSV record, and whether a cast to the
+    /// column's type is written around it.
+    Field(usize, bool),
     /// The element of this name of a Parquet record.
     Element(String),
     /// The value of this expression over the record's fields, and which of
@@ -575,7 +576,7 @@ fn source(
     };
     match (format, &item.field) {
         (FileFormat::Csv(_), Some(field)) if field.element.is_none() && as_it_is(field)? => {
-            Ok(Source::Field(field.field - 1))
+            Ok(Source::Field(field.field - 1, field.cast.is_some()))
         }
         (FileFormat::Parquet(_), Some(field)) if field.field == 1 && !other_cast(field)? => {
             Ok(match &field.element {
@@ -602,7 +603,7 @@ fn csv_rows(
     let selected = match plan {
         Plan::Items(sources) => {
             let last = sources.iter().filter_map(|s| match s {
-                Source::Field(index) => Some(index + 1),
+                Source::Field(index, _) => Some(index + 1),
                 Source::Expr(_, reads) => reads.last().copied(),
                 Source::Element(_) => None,
             });
@@ -634,10 +635,10 @@ fn csv_rows(
     for record in unread {
         failed(unreadable(into, file, by_number, record))?;
     }
-    // Whether the first record has the right number of fields decides how
-    // Snowflake reports others that don't (recorded 2026-12-25).
-    let first = read.records.first().map(|r| r.fields.len());
-    let first_fits = first.is_none_or(|fields| fields == into.cells.len());
+    // Snowflake reports a wrong number of fields in one way until a record
+    // has had the right one, and in another after it (recorded 2026-12-26).
+    let mut fitted = false;
+    let from = into.origins.len();
     let strict = format.error_on_column_count_mismatch;
     let name: std::rc::Rc<str> = file.into();
     for record in read.records {
@@ -648,7 +649,7 @@ fn csv_rows(
             starts.clear();
             for (column, source) in into.cells.iter_mut().zip(sources) {
                 let index = match source {
-                    Source::Field(index) => index,
+                    Source::Field(index, _) => index,
                     Source::Expr(_, reads) => {
                         // An error in it is shown at the first field it reads.
                         let first = reads.first().and_then(|n| record.starts.get(n - 1));
@@ -682,8 +683,10 @@ fn csv_rows(
             // With a column list nothing is wrong with another number, as with
             // a transformation (recorded 2026-12-25).
             let right = into.cells.len();
+            let before = fitted;
+            fitted |= record.fields.len() == right;
             if strict && !into.listed && record.fields.len() != right {
-                failed(into.column_count(file, &record, (right, first_fits), format))?;
+                failed(into.column_count(file, &record, (right, before), format))?;
                 continue;
             }
             // Without the check, fields that are missing are NULL and fields
@@ -702,7 +705,46 @@ fn csv_rows(
             starts,
         });
     }
+    mark_padded(into, plan, from);
     Ok(read.parsed)
+}
+
+/// Put before a field that a `COPY` doesn't read as a date or a time, though a
+/// cast of it would: no cast reads it then, and messages are told without it.
+const PADDED: char = '\u{2}';
+
+/// Marks those of the rows from `from` on whose padding Snowflake's `COPY`
+/// refuses (recorded 2026-12-26): white space before a date or a timestamp,
+/// and white space around a number that stands for a date or a time.
+fn mark_padded(into: &mut Loading<'_>, plan: &Plan, from: usize) {
+    for (index, (column, values)) in into.columns.iter().zip(&mut into.cells).enumerate() {
+        // A cast that is written reads the field as any cast does.
+        if let Plan::Items(sources) = plan
+            && matches!(sources.get(index), Some(Source::Field(_, true)))
+        {
+            continue;
+        }
+        let ty = into.table.columns.iter().find(|c| c.name == *column);
+        let leading = match ty.map(|c| c.ty) {
+            Some(
+                SfType::Date
+                | SfType::TimestampNtz { .. }
+                | SfType::TimestampLtz { .. }
+                | SfType::TimestampTz { .. },
+            ) => true,
+            Some(SfType::Time { .. }) => false,
+            _ => continue,
+        };
+        for value in values.iter_mut().skip(from).flatten() {
+            let trimmed = value.trim_matches(|c: char| c.is_ascii_whitespace());
+            let number = !trimmed.is_empty() && trimmed.bytes().all(|b| b.is_ascii_digit());
+            let refused = number && trimmed.len() < value.len()
+                || leading && value.starts_with(|c: char| c.is_ascii_whitespace());
+            if refused {
+                value.insert(0, PADDED);
+            }
+        }
+    }
 }
 
 /// The failure of a record that can't be read. `fields`: how many the
@@ -730,6 +772,7 @@ fn unreadable(
         row_line: p.record_line,
         next,
         column: column_text(column),
+        order: 0,
         end: None,
     }
 }
@@ -1213,7 +1256,7 @@ fn load_error(
     column: &str,
 ) -> SfError {
     Failure {
-        error: SfError::new(code, sqlstate, message),
+        error: SfError::new(code, sqlstate, message.replace(PADDED, "")),
         file: file.to_string(),
         line,
         character,
@@ -1221,6 +1264,7 @@ fn load_error(
         row_line,
         next: on_error::FILE_END,
         column: column.to_string(),
+        order: 0,
         end: None,
     }
     .into_error(true)
@@ -1271,12 +1315,12 @@ impl Loading<'_> {
     }
 
     /// The error for a record with more or fewer fields than target columns.
-    /// `columns`: the right number, and whether the file's first record has it.
+    /// `columns`: the right number, and whether an earlier record had it.
     fn column_count(
         &self,
         file: &str,
         record: &load::Record,
-        (columns, first_fits): (usize, bool),
+        (columns, fitted): (usize, bool),
         format: &CsvFormat,
     ) -> Failure {
         let fields = record.fields.len();
@@ -1289,9 +1333,10 @@ impl Loading<'_> {
             row_line: record.line,
             next: after(record),
             column: column_text(column),
+            order: 0,
             end: None,
         };
-        if first_fits && fields < columns {
+        if fitted && fields < columns {
             let column = self.column(fields);
             let message = format!(
                 "End of record reached while expected to parse column '{}'",
@@ -1299,12 +1344,12 @@ impl Loading<'_> {
             );
             return failure("100068", message, record.end, column);
         }
-        if first_fits {
+        if fitted {
             // At the delimiter before the first field that is too many.
             let (line, character) = record.begins[columns];
             let message = format!(
                 "Field delimiter '{}' found while expecting record delimiter '\\n'",
-                format.field_delimiter
+                load::written(format.field_delimiter)
             );
             let place = (line, character.saturating_sub(1));
             let column = self.column(columns.saturating_sub(1));
@@ -1319,7 +1364,7 @@ impl Loading<'_> {
         let column = if fields < columns {
             self.column(fields.saturating_sub(1))
         } else {
-            (self.table.name.as_str(), None, columns + 1)
+            (self.table.name.as_str(), None, fields)
         };
         failure("100080", message, place, column)
     }
