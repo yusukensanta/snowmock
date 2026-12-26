@@ -757,6 +757,7 @@ pub(crate) fn exact_cells(
                     cell = alias.expr.as_mut();
                 }
                 if let Expr::Cast(c) = cell
+                    && c.field.data_type().is_string()
                     && reads(to)
                     && let from = c.expr.type_of(&schema)?
                     && from.is_numeric()

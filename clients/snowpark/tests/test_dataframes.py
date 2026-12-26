@@ -145,3 +145,25 @@ def test_describe(emp):
     assert rows["count"] == (4.0, "3", 3.0)
     assert rows["mean"] == (2.5, None, 200.0)
     assert rows["max"] == (4.0, "c", 300.0)
+
+
+def test_read_parquet_without_a_schema(session, tmp_path):
+    pd.DataFrame({"id": [1, 2], "Name": ["x", None]}).to_parquet(tmp_path / "a.parquet")
+    session.sql("create stage st").collect()
+    session.file.put(str(tmp_path / "a.parquet"), "@st", auto_compress=False)
+    frame = session.read.parquet("@st/a.parquet")
+    assert frame.columns == ['"id"', '"Name"']
+    assert frame.collect() == [Row(id=1, Name="x"), Row(id=2, Name=None)]
+
+
+def test_read_parquet_with_a_pattern_over_files_that_differ(session, tmp_path):
+    pd.DataFrame({"id": [1]}).to_parquet(tmp_path / "a.parquet")
+    pd.DataFrame({"zzz": [2]}).to_parquet(tmp_path / "b.parquet")
+    session.sql("create stage st").collect()
+    for name in ("a.parquet", "b.parquet"):
+        session.file.put(str(tmp_path / name), "@st/dir", auto_compress=False)
+    # The columns of the file that the pattern leaves out are not added: each
+    # record is one VARIANT, as when the schema can't be inferred.
+    frame = session.read.option("PATTERN", ".*a[.]parquet").parquet("@st/dir/")
+    assert frame.columns == ['$1']
+    assert [r[0] for r in frame.collect()] == ['{\n  "id": 1\n}']

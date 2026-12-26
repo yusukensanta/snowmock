@@ -349,6 +349,7 @@ recorded! {
     using_key_types
     using_shared_columns
     using_shadowed_names
+    values_types
     view_forms
     unique_keys
     update

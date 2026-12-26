@@ -42,7 +42,7 @@ mod url;
 
 use crate::typing::TypeOf as _;
 pub(crate) use arrays::invalid_types;
-pub(crate) use functions::{SCALAR, convert, values, values_of_scale};
+pub(crate) use functions::{CELL, SCALAR, convert, values, values_of_scale};
 pub(crate) use implicit::VARIANT_TEXT;
 use std::sync::Arc;
 
