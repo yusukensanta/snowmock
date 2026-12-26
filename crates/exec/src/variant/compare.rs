@@ -113,10 +113,10 @@ fn write(out: &mut Vec<u8>, value: &Json) {
         }
         Json::Typed(v) => {
             let (kind, at) = match v {
-                Typed::Ltz(instant, _) => (3, *instant),
-                Typed::Ntz(wall) => (4, *wall),
-                Typed::Tz(instant, _) => (5, *instant),
-                Typed::Time(nanos) => (6, *nanos),
+                Typed::Ltz(instant, ..) => (3, *instant),
+                Typed::Ntz(wall, _) => (4, *wall),
+                Typed::Tz(instant, ..) => (5, *instant),
+                Typed::Time(nanos, _) => (6, *nanos),
                 Typed::Date(days) => (7, i64::from(*days)),
                 Typed::Binary(bytes) => {
                     out.push(9);

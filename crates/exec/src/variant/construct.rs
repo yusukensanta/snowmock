@@ -32,9 +32,10 @@ use snowmock_core::{SfError, SfResult};
 
 use super::arrays::{duplicate_key, invalid_types};
 use super::compare::key;
-use super::functions::{convertible, duplicates, values};
+use super::functions::{convertible, duplicates, values, values_of_scale};
 use super::json::{self, Duplicates, Json, Number};
 use super::{Kind, failed_cast};
+use crate::format_funcs::scale_of;
 
 pub(crate) const ARRAY_AGG: &str = "array_agg";
 
@@ -212,8 +213,17 @@ fn too_deep() -> SfError {
     SfError::not_supported("a value nested deeper than 1,000 levels")
 }
 
-fn array_construct(args: &[ArrayRef], rows: usize, compact: bool) -> SfResult<ArrayRef> {
-    let columns = args.iter().map(values).collect::<SfResult<Vec<_>>>()?;
+fn array_construct(
+    args: &[ArrayRef],
+    scales: &[u8],
+    rows: usize,
+    compact: bool,
+) -> SfResult<ArrayRef> {
+    let columns = args
+        .iter()
+        .zip(scales)
+        .map(|(a, &scale)| values_of_scale(a, scale))
+        .collect::<SfResult<Vec<_>>>()?;
     let mut built = Vec::with_capacity(rows);
     for i in 0..rows {
         let items: Vec<Json> = columns
@@ -231,14 +241,19 @@ fn array_construct(args: &[ArrayRef], rows: usize, compact: bool) -> SfResult<Ar
     Ok(column(Kind::Array, built))
 }
 
-fn object_construct(args: &[ArrayRef], rows: usize, keep_null: bool) -> SfResult<ArrayRef> {
+fn object_construct(
+    args: &[ArrayRef],
+    scales: &[u8],
+    rows: usize,
+    keep_null: bool,
+) -> SfResult<ArrayRef> {
     let mut pairs = Vec::new();
-    for pair in args.chunks(2) {
-        let [key, value] = pair else {
+    for (pair, scales) in args.chunks(2).zip(scales.chunks(2)) {
+        let ([key, value], [_, scale]) = (pair, scales) else {
             return Err(SfError::internal("OBJECT_CONSTRUCT with an odd argument"));
         };
         let key = cast(key, &DataType::Utf8).map_err(|e| SfError::internal(format!("key: {e}")))?;
-        pairs.push((key, values(value)?));
+        pairs.push((key, values_of_scale(value, *scale)?));
     }
     let mut built = Vec::with_capacity(rows);
     for i in 0..rows {
@@ -399,6 +414,7 @@ impl ScalarUDFImpl for Function {
             .iter()
             .map(|a| a.to_array(rows))
             .collect::<Result<Vec<_>>>()?;
+        let scales: Vec<u8> = args.arg_fields.iter().map(|f| scale_of(f)).collect();
         let first = || {
             arrays
                 .first()
@@ -408,11 +424,11 @@ impl ScalarUDFImpl for Function {
         let out: ArrayRef = match self.which {
             Which::ArrayConstruct | Which::ArrayConstructCompact => {
                 let compact = self.which == Which::ArrayConstructCompact;
-                array_construct(&arrays, rows, compact).map_err(sf)?
+                array_construct(&arrays, &scales, rows, compact).map_err(sf)?
             }
             Which::ObjectConstruct | Which::ObjectConstructKeepNull => {
                 let keep_null = self.which == Which::ObjectConstructKeepNull;
-                object_construct(&arrays, rows, keep_null).map_err(sf)?
+                object_construct(&arrays, &scales, rows, keep_null).map_err(sf)?
             }
             Which::TryParseJson => {
                 let Some(text) = arrays.first() else {
@@ -545,6 +561,7 @@ impl AggregateUDFImpl for ArrayAgg {
             items: Vec::new(),
             keys,
             distinct: args.is_distinct || self.distinct,
+            scale: args.expr_fields.first().map_or(9, |f| scale_of(f)),
         }))
     }
 
@@ -558,6 +575,7 @@ impl AggregateUDFImpl for ArrayAgg {
             items: Vec::new(),
             keys: None,
             distinct: false,
+            scale: 9,
         }
         .evaluate()
     }
@@ -588,6 +606,8 @@ struct Collected {
     keys: Option<RowConverter>,
     /// Whether equal values count once.
     distinct: bool,
+    /// The scale of the type of the values.
+    scale: u8,
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -633,7 +653,8 @@ impl Accumulator for Collected {
             Some(converter) => Some(converter.convert_columns(order)?),
             None => None,
         };
-        for (i, item) in values(column).map_err(sf)?.into_iter().enumerate() {
+        let items = values_of_scale(column, self.scale).map_err(sf)?;
+        for (i, item) in items.into_iter().enumerate() {
             // A SQL NULL is left out; JSON null stays.
             if let Some(item) = item {
                 let key = rows
@@ -737,6 +758,7 @@ mod tests {
                 items: Vec::new(),
                 keys: Some(converter()),
                 distinct: false,
+                scale: 9,
             };
             c.update_batch(&[
                 Arc::new(StringArray::from(items)) as ArrayRef,
@@ -760,6 +782,7 @@ mod tests {
             items: Vec::new(),
             keys: None,
             distinct: false,
+            scale: 9,
         };
         plain
             .update_batch(&[Arc::new(StringArray::from(vec![Some("b"), Some("a")])) as ArrayRef])

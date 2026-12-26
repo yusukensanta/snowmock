@@ -26,10 +26,11 @@ use datafusion::logical_expr::{
 use snowmock_core::{SfError, SfResult, SfType};
 
 use super::compare::key;
-use super::functions::{convertible, is_binary, json_type, values};
+use super::functions::{convertible, is_binary, json_type, values_of_scale};
 use super::json::{self, Duplicates, Json, Number};
 use super::typed::Typed;
 use super::{Kind, failed_cast};
+use crate::format_funcs::scale_of;
 use crate::{literal, sf_type_of, timestamp_tz};
 
 /// What a function gives.
@@ -808,7 +809,7 @@ fn own(name: &str, rows: Vec<Option<Json>>) -> SfResult<ArrayRef> {
         _ => None,
     });
     let nanos = |v: Option<Typed>| match v {
-        Some(Typed::Time(at) | Typed::Ntz(at) | Typed::Ltz(at, _)) => Some(at),
+        Some(Typed::Time(at, _) | Typed::Ntz(at, _) | Typed::Ltz(at, ..)) => Some(at),
         _ => None,
     };
     Ok(match name {
@@ -824,7 +825,7 @@ fn own(name: &str, rows: Vec<Option<Json>>) -> SfResult<ArrayRef> {
         "TIMESTAMP_TZ" => {
             let (instants, offsets) = rows
                 .map(|v| match v {
-                    Some(Typed::Tz(at, offset)) => (Some(at), Some(offset)),
+                    Some(Typed::Tz(at, offset, _)) => (Some(at), Some(offset)),
                     _ => (None, None),
                 })
                 .unzip();
@@ -953,7 +954,11 @@ impl ScalarUDFImpl for Function {
         let mut columns = args
             .args
             .iter()
-            .map(|a| Ok(values(&a.to_array(rows)?).map_err(sf)?.into_iter()))
+            .zip(&args.arg_fields)
+            .map(|(a, field)| {
+                let column = values_of_scale(&a.to_array(rows)?, scale_of(field));
+                Ok(column.map_err(sf)?.into_iter())
+            })
             .collect::<Result<Vec<_>>>()?;
         let mut out = Vec::with_capacity(rows);
         for _ in 0..rows {

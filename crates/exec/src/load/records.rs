@@ -21,7 +21,7 @@ use snowmock_core::{SfError, SfResult, civil};
 use super::one_type;
 use crate::ltz;
 use crate::variant::json::{Json, Number};
-use crate::variant::typed::{Typed, offset};
+use crate::variant::typed::{Scale, Typed, offset};
 
 /// How the values of a Parquet file are read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -281,7 +281,7 @@ impl Reader<'_> {
             }),
             DataType::Time64(_) => each(&|i| {
                 let nanos = column.as_primitive::<Time64NanosecondType>().value(i);
-                Ok(Json::Typed(Typed::Time(nanos)))
+                Ok(Json::Typed(Typed::Time(nanos, Scale::FULL)))
             }),
             DataType::Timestamp(_, _) => {
                 // One in UTC is a TIMESTAMP_LTZ only with the logical types.
@@ -291,11 +291,11 @@ impl Reader<'_> {
                 each(&|i| {
                     let nanos = column.as_primitive::<TimestampNanosecondType>().value(i);
                     let Some(zone) = zone else {
-                        return Ok(Json::Typed(Typed::Ntz(nanos)));
+                        return Ok(Json::Typed(Typed::Ntz(nanos, Scale::FULL)));
                     };
                     let east = offset(nanos, zone)
                         .ok_or_else(|| SfError::internal("the offset of a timestamp"))?;
-                    Ok(Json::Typed(Typed::Ltz(nanos, east)))
+                    Ok(Json::Typed(Typed::Ltz(nanos, east, Scale::FULL)))
                 })
             }
             other => Err(SfError::not_supported(format!(
