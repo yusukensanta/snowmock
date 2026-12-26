@@ -582,6 +582,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`INSERT (multi-table)`](https://docs.snowflake.com/en/sql-reference/sql/insert-multi-table) | Not supported |
 | [`LIST`](https://docs.snowflake.com/en/sql-reference/sql/list) | Emulated |
 | [`MERGE`](https://docs.snowflake.com/en/sql-reference/sql/merge) | Emulated |
+| [`PIVOT`](https://docs.snowflake.com/en/sql-reference/constructs/pivot) | Emulated |
 | [`PUT`](https://docs.snowflake.com/en/sql-reference/sql/put) | Emulated |
 | [`REMOVE`](https://docs.snowflake.com/en/sql-reference/sql/remove) | Emulated |
 | [`REVOKE <privilege> ... FROM SHARE`](https://docs.snowflake.com/en/sql-reference/sql/revoke-privilege-share) | Not supported |

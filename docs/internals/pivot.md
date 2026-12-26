@@ -1,0 +1,40 @@
+# PIVOT
+
+Recorded on Snowflake 2026-12-26 (#654).
+
+## How Snowflake does it
+
+[`PIVOT`](https://docs.snowflake.com/en/sql-reference/constructs/pivot) follows a table or a subquery and turns the values of one column into columns:
+
+- The result has the source's other columns, in their order, then one column per value. The rows are grouped by the other columns. Without other columns there is one row, also over no rows.
+- The grammar has one aggregate of one column (`SUM(amount)`): `SUM(amount + 1)`, `SUM(amount) + 1`, `COUNT(*)`, `COUNT(DISTINCT x)` and two aggregates are syntax errors. So is `FOR (a, b)`.
+- A value matches the rows as `IS NOT DISTINCT FROM` does: `NULL` takes the rows without a value.
+- Without an alias a column is named as the value is written: `'JAN'` with its quotes (a quote inside doubled), `NULL`, `TRUE`, and a number in its shortest form (`1.50` is `1.5`, `1e2` is `100`, `-0` is `0`). With an alias it has the alias. An alias of the aggregate is added after `_`, inside the quotes of a string: `'JAN_TOTAL'`, `J_TOTAL`.
+- Two values that give one name fail with `001085`.
+- A source column whose name has a quote is shown in double quotes (`"'JAN'"`), as after two pivots.
+- `DEFAULT ON NULL (x)` is used where the aggregate is `NULL`; `x` can't read a column (`001144`).
+- An alias after the clause can list new names for the first columns (`AS p (e, j)`); more names than columns is `001087`.
+- A function that is no aggregate fails with `001086`, an unknown column with `000904`.
+
+## How snowmock does it
+
+`crates/sql/src/pivot.rs` replaces the clause with a subquery: the other columns, and per value the aggregate over `CASE WHEN <column> IS NOT DISTINCT FROM <value> THEN <argument> END`, with `GROUP BY` of the other columns. The columns of the source have to be known for that, so `using.rs`, which already follows them through subqueries, joins and `WITH` queries, calls it.
+
+## Differences
+
+- Not supported (`SNOWMOCK-0001`):
+  - `IN (ANY …)` and `IN (<subquery>)`;
+  - a source whose columns aren't known (a table function's);
+  - `ANY_VALUE`, `HASH_AGG`, `LISTAGG`, `COUNT_IF` and other aggregates that would see the rows of other values, or that take more than one argument;
+  - a value that reads a column, and a value without an alias that isn't a string without a backslash, a number, `TRUE`, `FALSE` or `NULL` (Snowflake writes `1+3` as `1 + 3`);
+  - several aggregates, `FOR (a, b)` and other forms that are syntax errors on Snowflake.
+- `COUNT` gives `NUMBER(38,0)`, as elsewhere here (Snowflake: `NUMBER(18,0)`).
+- `DEFAULT ON NULL` over a `SUM` can have less precision than Snowflake's (`NUMBER(21,3)` for `NUMBER(23,3)`), as `COALESCE` over it has.
+
+## Try it
+
+```sql
+create table s (emp int, month varchar, amount number(10,2));
+insert into s values (1, 'JAN', 10), (1, 'FEB', 20), (2, 'JAN', 5);
+select * from s pivot (sum(amount) for month in ('JAN', 'FEB') default on null (0));
+```

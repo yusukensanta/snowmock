@@ -44,6 +44,7 @@ mod marked;
 mod merge;
 pub mod names;
 mod one_key;
+mod pivot;
 mod placeholder;
 mod print;
 mod query;
