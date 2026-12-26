@@ -232,6 +232,16 @@ pub enum Created {
     Replaced,
 }
 
+/// `UNDROP` of a name under which nothing is kept (090025 / 02000).
+#[must_use]
+pub fn not_to_restore(kind: &str, name: &str) -> SfError {
+    SfError::new(
+        "090025",
+        "02000",
+        format!("{kind} {name} did not exist or was purged."),
+    )
+}
+
 /// `SQL compilation error: Object 'X' already exists.` (002002 / 42710).
 #[must_use]
 pub fn already_exists(name: &str) -> SfError {

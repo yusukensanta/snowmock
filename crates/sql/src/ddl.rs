@@ -999,9 +999,6 @@ pub(crate) fn compile(
                 })
             })
         }
-        Statement::CreateSchema { clone: Some(_), .. } => {
-            Err(SfError::not_supported("CREATE SCHEMA … CLONE"))
-        }
         Statement::CreateSchema {
             schema_name,
             or_replace,

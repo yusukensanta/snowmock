@@ -38,6 +38,10 @@ pub(crate) fn take(sql: &str) -> Option<SchemaOptions> {
     if !is(place, "SCHEMA") {
         return None;
     }
+    // A clone reads both words itself (`clone.rs`).
+    if (place..at.len()).any(|i| is(i, "CLONE")) {
+        return None;
+    }
     let mut comment = None;
     let mut depth = 0_usize;
     while place < at.len() {

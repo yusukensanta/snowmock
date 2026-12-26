@@ -19,6 +19,7 @@ use sqlparser::ast::{
     TableWithJoins, Value, Visit, VisitMut, Visitor, VisitorMut, visit_expressions,
 };
 
+use crate::merge::TARGET;
 use crate::names::ObjName;
 use crate::query::{SqlQuery, column_name, parts};
 use crate::using::{new_alias, quoted, unknown};
@@ -27,12 +28,13 @@ use crate::using::{new_alias, quoted, unknown};
 const TABLE_SUFFIX: &str = "\u{1e}__SNOWMOCK_TABLE";
 const KEY_SUFFIX: &str = "\u{1e}__SNOWMOCK_KEY";
 const INNER_SUFFIX: &str = "\u{1e}__SNOWMOCK_INNER";
+const HIDING_SUFFIX: &str = "\u{1e}__SNOWMOCK_ALIAS";
 
 /// The text of an error without the made-up names that tables are given here.
 #[must_use]
 pub fn written_names(message: &str) -> String {
     let mut text = message.replace(TABLE_SUFFIX, "");
-    for suffix in [KEY_SUFFIX, INNER_SUFFIX] {
+    for suffix in [KEY_SUFFIX, INNER_SUFFIX, HIDING_SUFFIX] {
         while let Some(at) = text.find(suffix) {
             let rest = &text[at + suffix.len()..];
             let digits = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_digit()).len();
@@ -62,6 +64,9 @@ fn unquote(text: &mut String, end: usize) {
 #[derive(Clone, PartialEq)]
 enum Table {
     Alias(String),
+    /// The alias of the table that a statement changes, or one that a `MERGE` adds
+    /// to its source: it stands for the table's full name too.
+    Target(String),
     /// The full name of a table that has no alias.
     Full(Vec<String>),
 }
@@ -70,7 +75,7 @@ impl Table {
     /// The name that a column of it can have for its qualifier.
     fn name(&self) -> &str {
         match self {
-            Self::Alias(alias) => alias,
+            Self::Alias(alias) | Self::Target(alias) => alias,
             Self::Full(full) => full.last().map_or("", String::as_str),
         }
     }
@@ -78,7 +83,9 @@ impl Table {
     /// Whether `qualifier` can name it.
     fn is_named(&self, qualifier: &[Ident]) -> bool {
         match self {
-            Self::Alias(alias) => matches!(qualifier, [one] if one.value == *alias),
+            Self::Alias(alias) | Self::Target(alias) => {
+                matches!(qualifier, [one] if one.value == *alias)
+            }
             Self::Full(name) => !qualifier.is_empty() && ends(name, qualifier),
         }
     }
@@ -88,7 +95,9 @@ impl Table {
     /// too.
     fn hides(&self, qualifier: &[Ident]) -> bool {
         match self {
-            Self::Alias(alias) => qualifier.last().is_some_and(|last| last.value == *alias),
+            Self::Alias(alias) | Self::Target(alias) => {
+                qualifier.last().is_some_and(|last| last.value == *alias)
+            }
             Self::Full(_) => self.is_named(qualifier),
         }
     }
@@ -129,7 +138,25 @@ struct Naming<'a> {
 
 impl Naming<'_> {
     fn table(&self, factor: &TableFactor) -> Option<Table> {
+        // The aliases that a `MERGE` gives its source stand for its full name.
+        let shortened = |a: &Ident| {
+            let names = self.sql.short_names().iter();
+            names.map(|(_, alias)| alias).any(|alias| *alias == a.value)
+        };
         match factor {
+            TableFactor::Table {
+                alias: Some(a),
+                name,
+                ..
+            } if parts(name)
+                .last()
+                .is_some_and(|n| n == TARGET || (n == &a.name.value && shortened(&a.name))) =>
+            {
+                Some(Table::Target(a.name.value.clone()))
+            }
+            TableFactor::Derived { alias: Some(a), .. } if shortened(&a.name) => {
+                Some(Table::Target(a.name.value.clone()))
+            }
             TableFactor::Table { alias: Some(a), .. }
             | TableFactor::Derived { alias: Some(a), .. }
             | TableFactor::Function { alias: Some(a), .. }
@@ -986,6 +1013,180 @@ impl VisitorMut for Apart<'_> {
                 self.tables(query, &tables, &Scopes::default());
             }
             _ => self.branches(&mut query.body),
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+/// Gives another name to each table whose alias the engine would take a full name
+/// for (#627). In `FROM k g2 WHERE public.g2.id = …` the engine reads `g2.id` of
+/// `k`; Snowflake reads the table `public.g2` further out, as an alias is named by
+/// itself only.
+pub(crate) fn uncover_full_names(
+    query: &mut Query,
+    sql: &SqlQuery,
+    resolve: &dyn Fn(&ObjName) -> ObjName,
+) {
+    let mut names = LongNames {
+        naming: Naming { sql, resolve },
+        aliases: BTreeSet::new(),
+        long: BTreeSet::new(),
+    };
+    let _ = Visit::visit(&*query, &mut names);
+    if names.aliases.is_disjoint(&names.long) {
+        return;
+    }
+    let mut full = FullNames {
+        naming: Naming { sql, resolve },
+        split: Vec::new(),
+        renamed: 0,
+    };
+    let _ = VisitMut::visit(query, &mut full);
+}
+
+/// The aliases of a statement, and the tables that its longer qualifiers end in.
+struct LongNames<'a> {
+    naming: Naming<'a>,
+    aliases: BTreeSet<String>,
+    long: BTreeSet<String>,
+}
+
+impl Visitor for LongNames<'_> {
+    type Break = ();
+
+    fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<()> {
+        if let TableFactor::Table { alias: Some(a), .. }
+        | TableFactor::Derived { alias: Some(a), .. }
+        | TableFactor::Function { alias: Some(a), .. }
+        | TableFactor::TableFunction { alias: Some(a), .. } = factor
+        {
+            self.aliases.insert(a.name.value.clone());
+        }
+        // A CTE that is read without an alias is named like one.
+        if let TableFactor::Table {
+            alias: None, name, ..
+        } = factor
+            && let Table::Alias(cte) = self.naming.unaliased(name)
+        {
+            self.aliases.insert(cte);
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+        if let Some([_, .., last]) = qualified(expr) {
+            self.long.insert(last.value.clone());
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+/// Stops at a column that the engine would take for one of the alias `alias`,
+/// which is of no table in the scopes.
+struct Takes<'a> {
+    naming: Naming<'a>,
+    scopes: Scopes,
+    alias: &'a str,
+}
+
+impl VisitorMut for Takes<'_> {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
+        self.scopes.enter(self.naming, query);
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, _: &mut Query) -> ControlFlow<()> {
+        self.scopes.leave();
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_select(&mut self, select: &mut Select) -> ControlFlow<()> {
+        self.scopes.enter_select(self.naming, select);
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_select(&mut self, _: &mut Select) -> ControlFlow<()> {
+        self.scopes.leave_select();
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+        if let Some(qualifier @ [_, .., last]) = qualified(expr)
+            && last.value == self.alias
+            && bound(&self.scopes.levels, qualifier).is_none()
+        {
+            return ControlFlow::Break(());
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+/// Renames for [`uncover_full_names`], a scope at a time from the outside in.
+struct FullNames<'a> {
+    naming: Naming<'a>,
+    /// For each query around, whether each SELECT in it has a scope of its own.
+    split: Vec<bool>,
+    renamed: usize,
+}
+
+impl FullNames<'_> {
+    /// Renames the aliases among `tables`, the scope of `node`; `own` is that
+    /// scope where the visit of `node` doesn't enter it.
+    fn scope(&mut self, node: &mut impl VisitMut, mut tables: Vec<Table>, own: Option<&Scopes>) {
+        for at in 0..tables.len() {
+            let Table::Alias(alias) = tables[at].clone() else {
+                continue;
+            };
+            let mut scopes = own.cloned().unwrap_or_default();
+            if let Some(top) = scopes.levels.last_mut() {
+                top.clone_from(&tables);
+            }
+            let mut takes = Takes {
+                naming: self.naming,
+                scopes: scopes.clone(),
+                alias: &alias,
+            };
+            // `Takes` only looks.
+            if VisitMut::visit(node, &mut takes).is_continue() {
+                continue;
+            }
+            self.renamed += 1;
+            let to = format!("{alias}{HIDING_SUFFIX}{}", self.renamed);
+            let mut rename = Rename {
+                naming: self.naming,
+                from: &tables[at],
+                to: &to,
+                scopes,
+            };
+            let _ = VisitMut::visit(node, &mut rename);
+            tables[at] = Table::Alias(to);
+        }
+    }
+}
+
+impl VisitorMut for FullNames<'_> {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
+        let tables = Scopes::of_query(self.naming, query);
+        self.scope(query, tables, None);
+        self.split
+            .push(matches!(&*query.body, SetExpr::SetOperation { .. }));
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, _: &mut Query) -> ControlFlow<()> {
+        self.split.pop();
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_select(&mut self, select: &mut Select) -> ControlFlow<()> {
+        if self.split.last() == Some(&true) {
+            let own = Scopes::of_select(self.naming, select);
+            let tables = self.naming.tables(select);
+            self.scope(select, tables, Some(&own));
         }
         ControlFlow::Continue(())
     }

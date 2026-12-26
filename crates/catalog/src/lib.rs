@@ -28,13 +28,13 @@ pub use load::LoadedFile;
 pub use memory::MemoryStore;
 pub use model::{
     Changed, ColumnDef, CreateMode, Created, Database, Identity, Schema, Table, TableKind,
-    TableSettings, already_exists, does_not_exist,
+    TableSettings, already_exists, does_not_exist, not_to_restore,
 };
 pub use object::{CatalogObject, ObjectKey};
 pub use object_types::{ObjectType, Scope, Verb};
 pub use partition::{ColumnStats, PartitionMeta};
 pub use sqlite::SqliteStore;
-pub use store::MetadataStore;
+pub use store::{DroppedVersion, MetadataStore};
 
 /// Conformance tests every [`MetadataStore`] must pass, run against each implementation.
 #[cfg(test)]
@@ -200,8 +200,16 @@ mod conformance {
             .map(|t| t.name)
             .collect();
         assert_eq!(names, ["T1", "T2"]);
-        assert!(store.drop_table("D", "S", "T2").unwrap());
-        assert!(!store.drop_table("D", "S", "T2").unwrap());
+        assert!(
+            store
+                .drop_table("D", "S", "T2", Timestamp::from_micros(1))
+                .unwrap()
+        );
+        assert!(
+            !store
+                .drop_table("D", "S", "T2", Timestamp::from_micros(1))
+                .unwrap()
+        );
     }
 
     fn replace_and_cascade(store: &dyn MetadataStore) {
@@ -316,7 +324,11 @@ mod conformance {
         store.replace_defaults("'n/a'", "'none'").unwrap();
         expected.columns[1].default = Some("'none'".into());
         assert_eq!(store.table("U", "S", "TOUCHED").unwrap(), Some(expected));
-        assert!(store.drop_table("U", "S", "TOUCHED").unwrap());
+        assert!(
+            store
+                .drop_table("U", "S", "TOUCHED", Timestamp::from_micros(1))
+                .unwrap()
+        );
 
         let mut t = table("U", "S", "T");
         t.columns.push(ColumnDef::new("EXTRA", SfType::Boolean));
@@ -554,7 +566,9 @@ mod conformance {
         store
             .record_loads(("LDB", "S", "T2"), vec![loaded("s/c.csv", "m")])
             .unwrap();
-        store.drop_table("LDB", "S", "T2").unwrap();
+        store
+            .drop_table("LDB", "S", "T2", Timestamp::from_micros(1))
+            .unwrap();
         store
             .create_table(table("LDB", "S", "T2"), CreateMode::Fail)
             .unwrap();
@@ -855,7 +869,9 @@ mod conformance {
             held(store, "GR"),
             ["USAGE on ACCOUNT", "INSERT on TABLE GDB.S.T2"]
         );
-        store.drop_table("GDB", "S", "T2").unwrap();
+        store
+            .drop_table("GDB", "S", "T2", Timestamp::from_micros(1))
+            .unwrap();
         assert_eq!(held(store, "GR"), ["USAGE on ACCOUNT"]);
     }
 
@@ -1253,8 +1269,9 @@ mod conformance {
             .drop_object(&stage.key, Timestamp::from_micros(3))
             .unwrap();
         assert_eq!(kept(), 1);
+        // The schema is kept for `UNDROP`, and its dropped versions with it.
         store.drop_schema("D", "S").unwrap();
-        assert_eq!(kept(), 0);
+        assert_eq!(kept(), 1);
         drop(store);
         std::fs::remove_dir_all(&dir).unwrap();
     }

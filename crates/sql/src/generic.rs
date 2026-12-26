@@ -1111,6 +1111,29 @@ fn drop(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
 }
 
 fn undrop(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
+    if c.eat(&["SCHEMA"]) {
+        return Some((|| {
+            let name = name(c, 2)?;
+            end(c)?;
+            Ok(Compiled::UndropSchema(name))
+        })());
+    }
+    // Not a `DATABASE ROLE`.
+    if c.word_at(0).as_deref() == Some("DATABASE") && c.word_at(1).as_deref() != Some("ROLE") {
+        c.next();
+        return Some((|| {
+            let name = name(c, 1)?;
+            end(c)?;
+            Ok(Compiled::UndropDatabase(name))
+        })());
+    }
+    if c.eat(&["TABLE"]) {
+        return Some((|| {
+            let name = name(c, 3)?;
+            end(c)?;
+            Ok(Compiled::UndropTable(name))
+        })());
+    }
     let ty = match type_after(c, Verb::Undrop)? {
         Ok(ty) => ty,
         Err(e) => return Some(Err(e)),

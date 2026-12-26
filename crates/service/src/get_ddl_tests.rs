@@ -376,16 +376,33 @@ fn words_that_a_column_can_be_named() {
     round_trip(&s, "'table', 'w'", &[]);
 }
 
+/// Recorded: a clone has the source's comment unless it gets one, and can be
+/// transient.
 #[test]
-fn a_schema_is_not_cloned_into_an_empty_one() {
+fn a_cloned_schema() {
     let s = session();
-    for sql in [
-        "create schema x clone s",
-        "create schema x clone s comment = 'c'",
-        "create transient schema x clone s",
-    ] {
-        assert!(s.0.execute(&s.1, sql).is_err(), "{sql}");
-    }
+    run(&s, "create schema d.src comment = 'source'");
+    run(&s, "create table d.src.t (a int)");
+    let table = "create or replace TABLE T (\n\tA NUMBER(38,0)\n);";
+    run(&s, "create schema d.one clone d.src");
+    check(
+        &s,
+        "'schema', 'd.one'",
+        &format!("create or replace schema ONE COMMENT='source';\n\n{table}"),
+    );
+    run(&s, "create schema d.two clone d.src comment = 'new'");
+    check(
+        &s,
+        "'schema', 'd.two'",
+        &format!("create or replace schema TWO COMMENT='new';\n\n{table}"),
+    );
+    run(&s, "create transient schema d.three clone d.src");
+    let transient = table.replace("TABLE", "TRANSIENT TABLE");
+    check(
+        &s,
+        "'schema', 'd.three'",
+        &format!("create or replace transient schema THREE COMMENT='source';\n\n{transient}"),
+    );
 }
 
 #[test]

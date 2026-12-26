@@ -27,6 +27,7 @@ mod branches;
 mod by_row;
 mod byte_funcs;
 mod cast;
+mod cast_names;
 mod chains;
 mod coerce;
 mod collecting;
@@ -59,6 +60,7 @@ mod in_order;
 mod inside;
 mod int_args;
 mod interval;
+mod is_null;
 mod join_order;
 mod lateral_having;
 mod lazy;
@@ -900,7 +902,7 @@ fn context(
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
     ctx.register_expr_planner(Arc::new(concat::Planner))
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
-    ctx.register_expr_planner(Arc::new(decode::Planner))
+    ctx.register_expr_planner(Arc::new(decode::Planner::new()))
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
     ctx.register_expr_planner(Arc::new(iff::Planner::new()))
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
@@ -934,6 +936,7 @@ fn context(
             date_part,
         ])
         .chain(branches::functions())
+        .chain(decode::functions())
         .chain(format_funcs::functions())
         .chain(date_add::functions())
         .chain([interval::function()])
@@ -1034,6 +1037,9 @@ fn register_relations(ctx: &SessionContext) -> SfResult<()> {
 /// Snowflake's `AVG` and `MEDIAN`, in place of the engine's.
 fn register_aggregates(ctx: &mut SessionContext) -> SfResult<()> {
     ctx.register_expr_planner(Arc::new(average::Planner::new()))
+        .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
+    // After the planners that look at an argument as it was written.
+    ctx.register_expr_planner(Arc::new(cast_names::Planner))
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
     SessionContext::register_udaf(ctx, average::function());
     SessionContext::register_udaf(ctx, sum::function(sum::Use::Total));
@@ -1216,6 +1222,7 @@ async fn plan(
         .and_then(format_funcs::with_fractions)
         .and_then(|p| as_text::exact_cells(p, columns, &types, &time.formats))
         .and_then(|p| as_text::Rule::new(time).write_texts(p))
+        .and_then(is_null::rewrite)
         .map_err(|e| engine_error(&e))?;
     if seeded::counts_in(sql)
         || (sql.contains("random(") && random::is_seeded(&plan).map_err(|e| engine_error(&e))?)
