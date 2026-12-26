@@ -59,7 +59,8 @@ pub struct Upload {
 /// What a `GET` answers: which staged files the driver downloads, and where to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Download {
-    /// The files, as paths below `location`.
+    /// The files, as paths below `location`. When there are none, the
+    /// statement's own empty result can be answered instead.
     pub files: Vec<String>,
     /// The key of the stage in the stage store: the file `path` is the staged
     /// file `<location>/<path>`.
@@ -1717,22 +1718,22 @@ impl CatalogExec<'_> {
             .into_iter()
             .filter_map(|s| s.file.key.get(skip..).map(str::to_string))
             .collect();
-        if files.is_empty() {
+        // Without files the result is empty, not made by the driver.
+        let output = if files.is_empty() {
             let columns = vec![
                 column("file", SfType::TEXT),
                 column("size", SfType::INTEGER),
                 column("status", SfType::TEXT),
                 column("message", SfType::TEXT),
             ];
-            return Ok((
-                Output {
-                    columns,
-                    rows: Vec::new(),
-                    scan: None,
-                },
-                None,
-            ));
-        }
+            Output {
+                columns,
+                rows: Vec::new(),
+                scan: None,
+            }
+        } else {
+            nothing()
+        };
         let download = Download {
             files,
             location: stage.root,
@@ -1743,7 +1744,7 @@ impl CatalogExec<'_> {
                 .to_string(),
             parallel: threads,
         };
-        Ok((nothing(), Some(Transfer::Download(download))))
+        Ok((output, Some(Transfer::Download(download))))
     }
 
     /// A `REMOVE`: deletes the files that the location and `PATTERN` select,

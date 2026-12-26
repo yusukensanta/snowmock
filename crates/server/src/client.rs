@@ -2,11 +2,15 @@
 //!
 //! Every client gets the same answers, with these exceptions for drivers that
 //! can't use what the others can (#480): the Python connector before 5, the
-//! JDBC driver and the Go driver.
+//! JDBC driver and the Go driver. The Node.js driver differs in a `GET` only.
 //!
 //! - **File transfers.** They put `https://` before the `endPoint` of a `PUT`
 //!   or `GET` answer when it starts with `http://`. Without an access token
 //!   they use a URL for each file instead, as it is.
+//! - **`GET` with Node.js.** The driver uses the `endPoint`, but reads a URL
+//!   for each file from the answer without looking whether there is one. It
+//!   also takes an ordinary, empty result for a transfer and fails, so a
+//!   `GET` that finds nothing is answered as a transfer of no files.
 //! - **Error codes.** A code that isn't a number makes the Python connector
 //!   raise `ValueError` and the Go driver return the error of its conversion,
 //!   so the message is lost. The JDBC driver shows it as 0.
@@ -39,6 +43,8 @@ pub(crate) enum Client {
     Jdbc,
     /// The Go driver, which the Terraform provider uses too.
     Go,
+    /// The Node.js driver.
+    Node,
     /// Any other client.
     Other,
 }
@@ -52,18 +58,30 @@ impl Client {
             ("PythonConnector", Some(..5)) => Self::OldPython,
             ("JDBC", _) => Self::Jdbc,
             ("Go", _) => Self::Go,
+            ("JavaScript", _) => Self::Node,
             _ => Self::Other,
         }
     }
 
     /// Whether it transfers files by a URL for each one, not by the endpoint.
     pub(crate) fn presigned_urls(self) -> bool {
-        self != Self::Other
+        matches!(self, Self::OldPython | Self::Jdbc | Self::Go)
+    }
+
+    /// Whether the answer to a `GET` has a URL for each file.
+    pub(crate) fn download_urls(self) -> bool {
+        self.presigned_urls() || self == Self::Node
+    }
+
+    /// Whether it takes every answer to a `GET` for a transfer, also when
+    /// there is no file.
+    pub(crate) fn always_transfers(self) -> bool {
+        self == Self::Node
     }
 
     /// Whether it reads error codes as numbers.
     fn numeric_codes(self) -> bool {
-        self != Self::Other
+        self.presigned_urls()
     }
 
     /// `err` in a form that this client can show: with a code that is a
@@ -112,7 +130,7 @@ mod tests {
             ("PythonConnector/", Client::Other),
             ("JDBC/4.4.2 (Linux 6.8) JAVA/21.0.2", Client::Jdbc),
             ("Go/2.4.1 (linux-amd64) gc/go1.27.5", Client::Go),
-            ("JavaScript/3.5.0 (linux-x64) NodeJS/22.0.0", Client::Other),
+            ("JavaScript/3.5.0 (linux-x64) NodeJS/22.0.0", Client::Node),
             ("", Client::Other),
         ] {
             assert_eq!(Client::from_user_agent(user_agent), client, "{user_agent}");

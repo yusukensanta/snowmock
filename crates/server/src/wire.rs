@@ -341,7 +341,7 @@ pub(crate) fn download_response(
         local_location: download.target.clone(),
         parallel: download.parallel,
         stage_info: stage_info(&download.location, base, client),
-        presigned_urls: client.presigned_urls().then(|| {
+        presigned_urls: client.download_urls().then(|| {
             let files = download.files.iter();
             files
                 .map(|file| file_url(base, &download.location, file))
