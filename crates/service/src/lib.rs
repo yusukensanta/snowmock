@@ -198,7 +198,8 @@ impl Session {
         }
         for (name, value) in values {
             let before = self.parameters.insert(name.to_string(), value);
-            self.overridden.insert(name, before);
+            // One name in two spellings: the first saw the session's value.
+            self.overridden.entry(name).or_insert(before);
         }
         Ok(())
     }
@@ -5514,6 +5515,10 @@ mod tests {
             assert_eq!(with(hour, &[(name, value)]), code, "{name}");
         }
         assert!(!with(hour, &[("AUTOCOMMIT", "true")]).starts_with("SNOWMOCK"));
+        // Two spellings of one name leave nothing behind.
+        let both = [("TIMEZONE", "Asia/Tokyo"), ("timezone", "Europe/Paris")];
+        with(hour, &both);
+        assert_eq!(plain(hour), utc);
         // What the statement itself sets stays.
         with(
             "alter session set timezone = 'Asia/Tokyo'",
