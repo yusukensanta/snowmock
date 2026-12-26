@@ -245,7 +245,9 @@ pub(crate) fn of_all(function: &Function) -> Option<WildcardAdditionalOptions> {
         return None;
     }
     match arguments(function) {
-        [FunctionArg::Unnamed(FunctionArgExpr::Wildcard)] => Some(Default::default()),
+        [FunctionArg::Unnamed(FunctionArgExpr::Wildcard)] => {
+            Some(WildcardAdditionalOptions::default())
+        }
         [FunctionArg::Unnamed(FunctionArgExpr::WildcardWithOptions(options))] => {
             Some(options.clone())
         }
