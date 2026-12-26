@@ -133,3 +133,130 @@ fn comments_around_a_statement_change_nothing() {
         }
     }
 }
+
+#[allow(clippy::expect_used)]
+fn refusal(sql: &str) -> (String, String, String) {
+    let (svc, token) = session();
+    let error = svc.execute(&token, sql).map(|_| ()).expect_err(sql).error;
+    (error.code, error.sqlstate, error.message)
+}
+
+/// Recorded on Snowflake, 2026-12-26: nothing runs, and the position is that
+/// of the end of the text.
+#[test]
+fn an_unclosed_comment_is_an_error() {
+    for (sql, line, position) in [
+        ("remove @s /* oops", 1, 17),
+        ("list @s /* oops", 1, 15),
+        ("put file:///tmp/a.csv @s /* oops", 1, 32),
+        ("copy into t from @s /* oops", 1, 27),
+        ("copy into @s/out from t /* oops", 1, 31),
+        ("begin /* oops", 1, 13),
+        ("select 1; /* oops", 1, 17),
+        ("select 1 /*/", 1, 12),
+        ("create view w as select 1 as a /* é", 1, 35),
+        ("select 1\n  /* oops\nmore\n", 4, 0),
+    ] {
+        let expected = format!(
+            "SQL compilation error:\nparse error line {line} at position {position} near '<EOF>'."
+        );
+        assert_eq!(
+            refusal(sql),
+            ("001003".into(), "42000".into(), expected),
+            "{sql}"
+        );
+    }
+}
+
+/// `#` starts no comment on Snowflake (recorded 2026-12-26).
+#[test]
+fn a_hash_is_a_syntax_error() {
+    for (sql, line, position, found) in [
+        ("begin # x", 1, 6, "# "),
+        ("select 1 # x", 1, 9, "# "),
+        ("select 1 as a#b", 1, 13, "#b"),
+        ("select 1,\n  2 #", 2, 4, "#"),
+        ("select 1 #\nx", 1, 9, "#\n"),
+        ("list @s # x", 1, 8, "# "),
+        ("remove @s #x", 1, 10, "#x"),
+    ] {
+        let expected = format!(
+            "SQL compilation error:\nsyntax error line {line} at position {position} unexpected '{found}'."
+        );
+        assert_eq!(
+            refusal(sql),
+            ("001003".into(), "42000".into(), expected),
+            "{sql}"
+        );
+    }
+}
+
+#[test]
+fn a_hash_or_a_comment_opener_in_a_name_a_string_or_a_path_is_taken() {
+    let (svc, token) = session();
+    for sql in [
+        "select '# /* \\' # /*'",
+        "select $$ # /* $$",
+        "select 1 as \"a#/*\"",
+        "select 1 -- # /*",
+        "select 1 // # /*",
+        "select /* # /* */ 1",
+        "list @s/a#b",
+        "list @s/x/*y",
+        "list @\"D\".public.s/a#b",
+        "remove @s/a#b;",
+        "create function f() returns int language python runtime_version = '3.11' handler = 'f' as $$\n# comment /*\ndef f():\n    return 1\n$$",
+    ] {
+        if let Err(e) = svc.execute(&token, sql) {
+            assert!(
+                e.error.code != "001003",
+                "{sql}: {} {}",
+                e.error.code,
+                e.error.message
+            );
+        }
+    }
+    for sql in [
+        "put file:///tmp/a#1/*.csv @s",
+        "get @s/a#b file:///tmp/o#/*",
+    ] {
+        if let Err(e) = svc.execute(&token, sql) {
+            assert!(e.error.code != "001003", "{sql}: {}", e.error.message);
+        }
+    }
+}
+
+/// A stage path keeps quotes, brackets and commas, and a `file://` path has no
+/// escapes: what follows one is still checked, and what is inside one is not.
+#[test]
+fn the_check_splits_paths_as_the_stage_statements_do() {
+    for sql in [
+        "remove @s/a' /* oops",
+        "remove @s/a\"b /* oops",
+        "put 'file://C:\\temp\\' @s /* oops",
+        "get @s 'file://C:\\temp\\' /* oops",
+        "put file://1'@s/my dir' /* oops",
+        "copy into t from @s/o'brien.csv /* oops",
+    ] {
+        let (code, _, message) = refusal(sql);
+        assert_eq!(code, "001003", "{sql}: {message}");
+        assert!(message.contains("parse error"), "{sql}: {message}");
+    }
+    let (svc, token) = session();
+    for sql in [
+        "get @s 'file://C:\\temp\\' pattern='.*#.*'",
+        "put file://1'@s/my dir#1' overwrite=true",
+        "put file://1'@\"D\".public.\"S\"/dir#' overwrite=true",
+        "copy into t from @s/o'brien.csv file_format=(type=csv field_delimiter='#')",
+        "list @s/a(1#2",
+        "remove @s/report(#1",
+        "list @s/a,b/*c",
+        "select $1 from @s(pattern => '.*#.*')",
+        "select $1 from @s/a (pattern => '/*')",
+        "copy into t from (select $1 from @s (pattern=>'#'))",
+    ] {
+        if let Err(e) = svc.execute(&token, sql) {
+            assert!(e.error.code != "001003", "{sql}: {}", e.error.message);
+        }
+    }
+}
