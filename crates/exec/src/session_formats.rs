@@ -246,6 +246,10 @@ impl<'a> Storing<'a> {
         {
             return format_funcs::read_column(array, target, self.tz, format);
         }
+        // The engine's cast of a text to a boolean takes a part of a word too.
+        if array.data_type().is_string() && *to == DataType::Boolean {
+            return crate::to_boolean::column(array);
+        }
         ltz::convert(array, to, self.tz, false)
     }
 }

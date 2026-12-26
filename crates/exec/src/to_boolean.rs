@@ -3,12 +3,12 @@
 //! For a boolean, a number and a `VARIANT` they are the casts to `BOOLEAN`
 //! (recorded on Snowflake 2026-12-26, #569): a `FLOAT`, a date, a time, a
 //! timestamp and binary fail with `001007`, and `TRY_TO_BOOLEAN` takes a text
-//! or a boolean only (`001065`). They read a text themselves, as the engine's
-//! cast also takes a part of a word, such as `tr`.
+//! or a boolean only (`001065`). A text is read here, also for a cast, as the
+//! engine's cast takes a part of a word too, such as `tr`.
 
 use std::sync::Arc;
 
-use arrow::array::BooleanArray;
+use arrow::array::{Array, ArrayRef, BooleanArray};
 use arrow::datatypes::DataType;
 use datafusion::common::{DFSchema, internal_err};
 use datafusion::error::{DataFusionError, Result};
@@ -124,6 +124,32 @@ impl ScalarUDFImpl for Words {
     }
 }
 
+/// `TRY_CAST(value AS BOOLEAN)` of a text if `try_`, else the cast. A constant
+/// that is no boolean fails also without a row, as the engine's cast does.
+pub(crate) fn words(value: Expr, try_: bool) -> Result<Expr> {
+    if !try_
+        && let Expr::Literal(constant, _) = &value
+        && let Some(Some(text)) = constant.try_as_str()
+        && word(text).is_none()
+    {
+        return Err(sf(cast::not_recognized("100037", "Boolean value", text)));
+    }
+    Ok(ScalarUDF::from(Words::new(try_)).call(vec![value]))
+}
+
+/// The texts of `array` as booleans, for a column: one that is none fails.
+pub(crate) fn column(array: &ArrayRef) -> Result<ArrayRef> {
+    let text = Texts::new(&ColumnarValue::Array(Arc::clone(array)))?;
+    let values = (0..array.len()).map(|row| {
+        let Some(text) = text.get(row) else {
+            return Ok(None);
+        };
+        let error = || sf(cast::not_recognized("100037", "Boolean value", text));
+        word(text).map(Some).ok_or_else(error)
+    });
+    Ok(Arc::new(values.collect::<Result<BooleanArray>>()?))
+}
+
 #[derive(Debug)]
 pub(crate) struct Planner;
 
@@ -178,7 +204,7 @@ fn convert(name: &str, try_: bool, value: Expr, schema: &DFSchema) -> Result<Exp
         )));
     }
     if ty.is_string() {
-        return Ok(ScalarUDF::from(Words::new(try_)).call(vec![value]));
+        return words(value, try_);
     }
     let value = Box::new(value);
     Ok(if try_ {

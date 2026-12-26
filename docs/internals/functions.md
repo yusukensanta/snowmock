@@ -14,7 +14,7 @@ Functions that share a name with one of the engine's but not its rules. The stat
 - **`STARTSWITH`, `ENDSWITH` and `CONTAINS`** take two texts or two binary values, which they compare byte by byte, so `CONTAINS(x'ABCD', x'BC')` is false. One of each fails with `001044`.
 - **`EDITDISTANCE(a, b[, max])`** is the Levenshtein distance in characters, `max` at most; a negative `max` is 0.
 - **`TO_BOOLEAN` and `TRY_TO_BOOLEAN`** are the casts to `BOOLEAN` for a text, a boolean and, without `TRY_`, a number (zero is false) or a `VARIANT`. A `FLOAT`, a date, a time, a timestamp or binary fails with `001007`, a number in `TRY_TO_BOOLEAN` with `001065`, also a `VARIANT` or a `NULL` written there.
-- **The words** that `TO_BOOLEAN` takes are `true`, `t`, `yes`, `y`, `on`, `1`, `false`, `f`, `no`, `n`, `off` and `0`, in any case and with white space around them.
+- **The words** that `TO_BOOLEAN`, a cast and a `BOOLEAN` column take are `true`, `t`, `yes`, `y`, `on`, `1`, `false`, `f`, `no`, `n`, `off` and `0`, in any case and with white space around them.
 - **`UUID_STRING()`** is a random UUID of version 4, another one for each call and row. `UUID_STRING(uuid, name)` is the version 5 UUID of the two; a NULL name is an empty one, and a `uuid` that isn't one with hyphens, or is NULL, fails with `100156`.
 - **`BITAND`, `BITOR`, `BITXOR`, `BITNOT`, `BITSHIFTLEFT` and `BITSHIFTRIGHT`**, also as `BIT_AND` and so on, read a number, a string or a `VARIANT` as a whole number, rounded half away from zero, and work on 128 bits in two's complement: `BITSHIFTLEFT(1, 127)` is negative and a shift by 128 or more gives 0, or -1 for a negative number shifted right. A negative shift fails with `100050`. On binary values they keep the length; two of different lengths fail with `100544` without `'LEFT'` or `'RIGHT'`, the side the shorter one is padded on. A result has the digits of the longest argument, one more for `BITOR` and 2 at least for the others (recorded 2026-12-26, #569).
 - **`WIDTH_BUCKET(x, min, max, n)`** is the part of the range that holds `x`, from 1, with 0 before it and `n + 1` from its end on, and counts downwards if `min` is larger. `n` is rounded; unless it is positive and `min` differs from `max` the call fails with `100150`.
@@ -44,7 +44,7 @@ References: [POSITION](https://docs.snowflake.com/en/sql-reference/functions/pos
 
 - `text_search.rs`: `POSITION` and `ASCII`. `POSITION(a IN b)` is planned as the same function (`null_args.rs`).
 - `text_match.rs`: `STARTSWITH`, `ENDSWITH`, `CONTAINS` (in place of the engine's) and `EDITDISTANCE`.
-- `to_boolean.rs` plans `TO_BOOLEAN` and `TRY_TO_BOOLEAN` as casts, and `uuid_string.rs` has `UUID_STRING`.
+- `to_boolean.rs` plans `TO_BOOLEAN` and `TRY_TO_BOOLEAN` as casts and reads the words of a text, which `as_text.rs` and `session_formats.rs` use for casts and columns, and `uuid_string.rs` has `UUID_STRING`.
 - `bitwise.rs` has the `BIT…` functions, one for each name, and `width_bucket.rs` `WIDTH_BUCKET`.
 - `regexp.rs`: the regular expression functions, on the `regex` crate. `regexp_syntax.rs` writes a pattern in the crate's syntax and finds most errors. Each thread keeps the last compiled patterns, also when they come from a column: those used last, 256 small ones or fewer large ones, 16 MB in all (64 MB while a batch is read). A result of `REGEXP_REPLACE` or `REPLACE` (`concat.rs`) longer than 134,217,728 characters fails with `100078` before it is built. That is Snowflake's limit too (recorded for both: 134,217,728 pass, two more fail). The engine evaluates constants again in each of its passes, so a call of constants that is too long becomes one that fails at once.
 - `domains.rs`: the functions that fail for some numbers.
@@ -62,7 +62,6 @@ References: [POSITION](https://docs.snowflake.com/en/sql-reference/functions/pos
 - `s::INT > 1 AND SQUARE(n) > 1` runs if `n` excludes the rows with a bad `s`. Snowflake converts first and fails with `100038` (recorded 2026-12-26).
 - `ZEROIFNULL(COUNT(x))` is a `NUMBER(38,0)`, on Snowflake a `NUMBER(18,0)`, as everywhere a count is used ([arithmetic](arithmetic.md)). `NULLIFZERO(NULL)` has the type `VARCHAR`, as `NULL` itself.
 - The numbers of `RANDOM` with a seed aren't Snowflake's. `SUM(RANDOM(1))` failed there with an internal error (`000603`) and works here.
-- `::BOOLEAN` and an `INSERT` into a `BOOLEAN` column take a part of a word too (`'tr'`, `'ye'`), where Snowflake fails with `100037` (recorded for `TRY_CAST`).
 - The precision of a `BIT…` result differs for some constants: `BITOR(1.5, 1.25)` and `BITOR(-2.5, 0)` are `NUMBER(3,0)` on Snowflake and `NUMBER(2,0)` here. A value that rounds up to more digits than its type (`BITOR(99999999.99, 0)`) is returned as it is; not recorded on Snowflake.
 - A string with more than 38 digits fails with `100038` in the `BIT…` functions, and `WIDTH_BUCKET` counts 12 places of a string. Not recorded.
 - `WIDTH_BUCKET` over a `FLOAT` range that isn't finite, or with numbers too large to divide exactly, fails with `SNOWMOCK-0001`. Not recorded on Snowflake.
