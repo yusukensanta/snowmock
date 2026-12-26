@@ -119,3 +119,22 @@ fn in_statements() {
         ]
     );
 }
+
+/// A string column beside a boolean value of a `PIVOT` is read as a boolean.
+#[test]
+fn pivot_of_strings_by_booleans() {
+    let (svc, token) = session();
+    let sql = "select \"TRUE\"::varchar, \"FALSE\"::varchar from (select id, s, 1 v from t) \
+               pivot (sum(v) for s in (true, false)) order by id";
+    let out = svc.execute(&token, sql).map_err(|e| e.error).unwrap();
+    let one = Value::Text("1".into());
+    assert_eq!(
+        out.rows,
+        [
+            [one.clone(), Value::Null],
+            [Value::Null, one.clone()],
+            [Value::Null, Value::Null],
+            [Value::Null, one],
+        ]
+    );
+}
