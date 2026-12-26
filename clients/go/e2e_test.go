@@ -268,3 +268,25 @@ func TestErrors(t *testing.T) {
 		}
 	}
 }
+
+// From 65280 values on the driver uploads array binds (#91). It doesn't send
+// them with the statement when the upload fails.
+func TestLargeArrayBinds(t *testing.T) {
+	conn := connect(t)
+	ids, names := make([]int, 65280/2), make([]string, 65280/2)
+	expected := make([]string, len(ids))
+	for i := range ids {
+		ids[i], names[i] = i, fmt.Sprintf(`a "b", \%d`, i)
+		expected[i] = fmt.Sprintf("%d|%s", i, names[i])
+	}
+	idArray, err := gosnowflake.Array(&ids)
+	check(t, err)
+	nameArray, err := gosnowflake.Array(&names)
+	check(t, err)
+	_, err = conn.ExecContext(context.Background(), "insert into t values (?, ?)", idArray, nameArray)
+	check(t, err)
+	if files := query(t, conn, "LIST @SYSTEM$BIND"); len(files) != 1 {
+		t.Fatalf("%q", files)
+	}
+	same(t, query(t, conn, "select * from t order by id"), expected)
+}
