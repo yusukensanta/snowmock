@@ -375,8 +375,7 @@ fn a_fetch_in_a_recursive_term_is_refused() {
     }
 }
 
-/// Two tables of one name in a subquery, each of its own schema. Snowflake wasn't
-/// asked: the recordings have one schema.
+/// Two tables of one name, of two schemas, in one `FROM` (recorded 2026-12-26).
 #[test]
 fn two_tables_of_one_name_in_a_subquery() {
     let svc = Service::new(Arc::new(VirtualClock::starting_at(Timestamp::from_micros(
@@ -402,14 +401,14 @@ fn two_tables_of_one_name_in_a_subquery() {
     ] {
         run(sql).unwrap();
     }
-    let out = run(
+    let error = run(
         "select d.one.g1.x, (select count(*) from d.one.g1 join d.oth.g1 using (id) \
                    where d.one.g1.id = d.one.g2.id) n \
                    from d.one.g1 join d.one.g2 using (id) order by 1",
     )
-    .unwrap();
-    let counts: Vec<String> = out.rows.iter().map(|row| json(&row[1])).collect();
-    assert_eq!(counts, ["1", "1", "2", "2"]);
+    .unwrap_err();
+    // Recorded on 2026-12-26.
+    assert_eq!(error, "SQL compilation error:\nduplicate alias 'G1'");
 }
 
 /// Snowflake has no `LIMIT` in a recursive term, so a `TOP` there limits nothing:

@@ -73,6 +73,7 @@ mod session;
 mod session_functions;
 mod show;
 mod source;
+mod source_names;
 pub mod stage;
 mod staged;
 mod staged_source;
@@ -1072,7 +1073,9 @@ pub(crate) fn check_functions(tree: &impl crate::walk::Visit) -> SfResult<()> {
     flatten::check(tree)?;
     getnextval::check(tree)?;
     aggregates::check(tree)?;
-    results::check(tree)
+    results::check(tree)?;
+    // After the results, which have their own name in this.
+    source_names::check(tree)
 }
 
 pub(crate) fn not_supported(stmt: &impl std::fmt::Display) -> SfError {
