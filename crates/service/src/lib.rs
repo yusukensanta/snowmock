@@ -846,13 +846,7 @@ impl Service {
             }
             Compiled::UnsetVariables(names) => unset_variables(s, &names, mode),
             Compiled::AlterSession(c) => alter_session(s, c, mode).map_err(with_id)?,
-            Compiled::ShowVariables(filter) => {
-                let rows = match mode {
-                    Mode::Execute => variables::show_rows(&s.variables, s.id, &filter),
-                    Mode::Describe => Vec::new(),
-                };
-                (variables::show_columns(), rows, None)
-            }
+            Compiled::ShowVariables(filter) => show_variables(s, &filter, mode),
             other => {
                 let session = &mut *s;
                 let store = txn::Recording::new(&self.catalog, &session.txn, &session.temporary);
@@ -895,6 +889,19 @@ impl Service {
             transfer,
         })
     }
+}
+
+/// `SHOW VARIABLES`.
+fn show_variables(
+    s: &Session,
+    filter: &snowmock_catalog::show::ShowFilter,
+    mode: Mode,
+) -> StatementOutput {
+    let rows = match mode {
+        Mode::Execute => variables::show_rows(&s.variables, s.id, filter),
+        Mode::Describe => Vec::new(),
+    };
+    (variables::show_columns(), rows, None)
 }
 
 /// Evaluates a constant SELECT (literals, context functions, binds) to its
