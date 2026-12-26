@@ -849,6 +849,10 @@ fn columns(store: &dyn MetadataStore, database: &str) -> SfResult<Vec<Row>> {
     // Tables come ordered by schema and name; the schema's own views are put
     // where they belong.
     let mut tables = all_tables(store, database)?;
+    let views = store.objects("VIEW", Some(database), None)?;
+    let views = crate::typed::views_as_tables(views, &tables)?;
+    tables.extend(views);
+    tables.sort_by(|a, b| (&a.schema, &a.name).cmp(&(&b.schema, &b.name)));
     let after = tables.split_off(tables.partition_point(|t| t.schema.as_str() < SCHEMA));
     let mut rows = Vec::new();
     for table in tables {
