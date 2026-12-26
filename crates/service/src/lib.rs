@@ -763,7 +763,21 @@ impl Service {
         sql: &str,
         binds: &BTreeMap<usize, Bind>,
     ) -> Result<QueryOutcome, QueryError> {
-        self.run(token, sql, binds, Mode::Execute)
+        self.run(token, sql, binds, None, Mode::Execute)
+    }
+
+    /// [`Self::execute_with_binds`] for array binds that the driver has
+    /// uploaded as CSV files to `location`, a directory of a stage.
+    ///
+    /// # Errors
+    /// As [`Self::execute_with_binds`], and when the files can't be read.
+    pub fn execute_with_staged_binds(
+        &self,
+        token: &str,
+        sql: &str,
+        location: &str,
+    ) -> Result<QueryOutcome, QueryError> {
+        self.run(token, sql, &BTreeMap::new(), Some(location), Mode::Execute)
     }
 
     /// Compiles one statement and returns its result shape (columns, bind
@@ -779,7 +793,7 @@ impl Service {
         sql: &str,
         binds: &BTreeMap<usize, Bind>,
     ) -> Result<QueryOutcome, QueryError> {
-        self.run(token, sql, binds, Mode::Describe)
+        self.run(token, sql, binds, None, Mode::Describe)
     }
 
     fn run(
@@ -787,6 +801,7 @@ impl Service {
         token: &str,
         sql: &str,
         binds: &BTreeMap<usize, Bind>,
+        staged_at: Option<&str>,
         mode: Mode,
     ) -> Result<QueryOutcome, QueryError> {
         let session = self.session(token)?;
@@ -798,17 +813,29 @@ impl Service {
         if session.closed {
             return Err(gone_session().into());
         }
+        // Staged binds are many, so reading them is part of a large statement.
+        // The session first: a statement that waits for the one before it in its session
+        // must not take a turn that others could use.
+        let turn = staged_at.map(|_| self.large.enter());
+        let staged = staged_at.map(|location| {
+            self.staged_binds(session, location)
+                .map_err(|error| QueryError {
+                    error,
+                    query_id: Some(new_query_id()),
+                })
+        });
+        let staged = staged.transpose()?;
+        let binds = staged.as_ref().unwrap_or(binds);
         // `IDENTIFIER(?)` is a name before the statement is anything else.
         let named = stage_exec::named(sql, binds, &session.variables)?;
         let (sql, binds) = match &named {
             Some((sql, binds)) => (sql.as_str(), binds),
             None => (sql, binds),
         };
-        // The session first: a statement that waits for the one before it in its session
-        // must not take a turn that others could use.
         let bound = binds.values().filter_map(|b| b.array.as_ref());
-        let is_large = bound.map(Vec::len).sum::<usize>() > SHORT_BINDS || is_large(sql);
-        let turn = is_large.then(|| self.large.enter());
+        let is_large =
+            turn.is_some() || bound.map(Vec::len).sum::<usize>() > SHORT_BINDS || is_large(sql);
+        let turn = turn.or_else(|| is_large.then(|| self.large.enter()));
         let run = || self.statement(session, sql, binds, mode, turn);
         if is_large {
             on_own_stack(stack_size(sql), run)?
@@ -9364,12 +9391,12 @@ mod tests {
                 ("date_trunc(year, d1)", "2026-01-01"),
                 ("date_part(year, d1)", "2026"),
                 ("extract(year from d1)", "2026"),
+                ("dateadd(day, 1, d1)", "2026-05-06"),
+                ("datediff(year, '2024-12-31', d1)", "2"),
             ] {
                 let sql = format!("select {call}::varchar {from}");
                 assert_eq!(sorted(&svc, &token, &sql), [want], "{sql}");
             }
-            let sql = format!("select dateadd(day, 1, d1) {from}");
-            assert_eq!(failure(&svc, &token, &sql).0, "002139", "{sql}");
         }
     }
 
