@@ -9,7 +9,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use snowmock_catalog::parameters;
+use snowmock_exec::SessionFormats;
 use snowmock_exec::unload::{self as files, CsvFormat, FileType, UnloadColumn, Unloading, Written};
 use snowmock_sql::stage::Unload;
 
@@ -374,37 +374,6 @@ fn file_type(options: &Options) -> SfResult<(FileType, String)> {
     Ok((file_type, ending))
 }
 
-/// The session's output formats decide how a CSV file has dates and times;
-/// snowmock writes only the default ones, so a column that another one would
-/// change is refused.
-fn check_output_formats(exec: &CatalogExec<'_>, columns: &[Column]) -> SfResult<()> {
-    let defaults = BTreeMap::new();
-    for column in columns {
-        let names: &[&str] = match column.ty {
-            SfType::Date => &["DATE_OUTPUT_FORMAT"],
-            SfType::Time { .. } => &["TIME_OUTPUT_FORMAT"],
-            SfType::TimestampNtz { .. } => &["TIMESTAMP_NTZ_OUTPUT_FORMAT"],
-            SfType::TimestampLtz { .. } => {
-                &["TIMESTAMP_LTZ_OUTPUT_FORMAT", "TIMESTAMP_OUTPUT_FORMAT"]
-            }
-            SfType::TimestampTz { .. } => {
-                &["TIMESTAMP_TZ_OUTPUT_FORMAT", "TIMESTAMP_OUTPUT_FORMAT"]
-            }
-            _ => &[],
-        };
-        for name in names {
-            if parameters::effective(exec.session_parameters, name)
-                != parameters::effective(&defaults, name)
-            {
-                return Err(SfError::not_supported(format!(
-                    "COPY INTO <location> with {name} set in the session"
-                )));
-            }
-        }
-    }
-    Ok(())
-}
-
 /// Where the files go: all in the stage below `directory`, which is empty or
 /// ends with `/`.
 struct Target {
@@ -489,9 +458,9 @@ fn partition_name(
     value: &Value,
     ty: SfType,
     file_type: &FileType,
-    time_zone: &str,
+    (time_zone, formats): (&str, &SessionFormats),
 ) -> SfResult<String> {
-    let name = match (files::text(value, ty, time_zone)?, file_type) {
+    let name = match (files::text(value, ty, time_zone, formats)?, file_type) {
         (Some(text), FileType::Csv { format, .. }) => format.partition(text, ty),
         (Some(text), _) => text,
         (None, FileType::Csv { format, .. }) => format.null.clone().unwrap_or_default(),
@@ -618,12 +587,9 @@ impl CatalogExec<'_> {
         stem: &str,
     ) -> SfResult<Vec<Named>> {
         let time_zone = crate::time_zone(self.session_parameters);
+        let formats = crate::formats(self.session_parameters);
         let width = result.columns.len() - usize::from(partitioned);
         let (columns, partition) = result.columns.split_at(width);
-        if matches!(file_type, FileType::Csv { .. }) {
-            check_output_formats(self, columns)?;
-        }
-        check_output_formats(self, partition)?;
         let columns: Vec<_> = columns
             .iter()
             .map(|c| UnloadColumn {
@@ -639,10 +605,11 @@ impl CatalogExec<'_> {
             header: options.header,
             max_file_size: limit,
             time_zone: &time_zone,
+            formats: &formats,
         };
         let groups = match partition {
             [column] => partitions(&result.rows, width, |value| {
-                partition_name(value, column.ty, file_type, &time_zone)
+                partition_name(value, column.ty, file_type, (&time_zone, &formats))
             })?,
             _ => Vec::new(),
         };
@@ -1392,16 +1359,49 @@ mod tests {
     #[test]
     fn output_formats_of_the_session() {
         let f = Fixture::new();
-        f.run("alter session set date_output_format = 'DD.MM.YYYY'");
-        let date = "FROM (SELECT '2020-01-02'::date d)";
+        // Recorded 2026-12-26 (query 01c95172-c805-afd5-0006-11ba000ed6a6).
+        f.run(
+            "alter session set timezone = 'America/Los_Angeles' date_output_format = 'DD/MM/YY' \
+             time_output_format = 'HH24-MI SS.FF' timestamp_ntz_output_format = 'YY, SS.FF' \
+             timestamp_ltz_output_format = 'MM SS.FF TZHTZM' \
+             timestamp_tz_output_format = 'HH TZH' binary_output_format = 'BASE64'",
+        );
+        f.run(
+            "create table u (d date, t time(3), n timestamp_ntz(6), l timestamp_ltz(3), b binary, \
+             v variant, a array)",
+        );
+        f.run(
+            "insert into u select '2026-04-03'::date d, '06:07:08.5'::time(3) t, \
+             '2026-04-03 06:07:08.123456'::timestamp_ntz(6) n, \
+             '2026-04-03 06:07:08.123'::timestamp_ltz(3) l, x'00ff' b, \
+             '2026-04-03'::date::variant v, array_construct('2026-04-03'::date, x'00ff') a",
+        );
+        let csv = "SINGLE = TRUE FILE_FORMAT = (TYPE = CSV COMPRESSION = NONE";
+        f.run(&format!("COPY INTO @s/csv FROM u {csv})"));
         assert_eq!(
-            f.error(&format!("COPY INTO @s/a {date}")).0,
-            "SNOWMOCK-0001"
+            f.text("@s/csv"),
+            "03/04/26,06-07 08.500,26\\, 08.123456,04 08.123 -0700,00FF,\"03/04/26\",\
+             [\"03/04/26\"\\,\"AP8=\"]\n"
         );
         f.run(&format!(
-            "COPY INTO @s/b {date} FILE_FORMAT = (TYPE = PARQUET)"
+            "COPY INTO @s/enc FROM (SELECT d, n, b, v FROM u) {csv} \
+             FIELD_OPTIONALLY_ENCLOSED_BY = '\"')"
         ));
-        f.run("COPY INTO @s/c FROM t");
+        assert_eq!(
+            f.text("@s/enc"),
+            "\"03/04/26\",\"26, 08.123456\",\"00FF\",\"\"\"03/04/26\"\"\"\n"
+        );
+        f.run(
+            "COPY INTO @s/part/ FROM (SELECT d, b FROM u) PARTITION BY (d) \
+             FILE_FORMAT = (TYPE = CSV COMPRESSION = NONE)",
+        );
+        assert_eq!(f.text("@s/part/03/04/26/"), "03/04/26,00FF\n");
+        // A type that has one is kept in a Parquet file.
+        f.run("COPY INTO @s/b FROM (SELECT d FROM u) FILE_FORMAT = (TYPE = PARQUET)");
+        f.run(
+            "alter session unset date_output_format, time_output_format, \
+             timestamp_ntz_output_format, timestamp_ltz_output_format, timestamp_tz_output_format",
+        );
         f.run("alter session set timezone = 'Asia/Tokyo'");
         f.run("COPY INTO @s/d FROM (SELECT '2020-01-02 00:00:00 +0000'::timestamp_ltz)");
         assert_eq!(f.text("@s/d"), "2020-01-02 09:00:00.000 +0900\n");

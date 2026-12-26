@@ -1803,7 +1803,15 @@ impl BindLiteral {
             Self::Number(n) => V::Number(n, false),
             Self::Text(t) => string_literal(t),
             Self::Boolean(b) => V::Boolean(b),
-            Self::Cast { text, ty } => return cast_expr(text, &ty),
+            Self::Cast { text, ty } => {
+                // Bytes are read alike whatever BINARY_INPUT_FORMAT is.
+                let literal = if ty == "BINARY" {
+                    V::HexStringLiteral
+                } else {
+                    string_literal
+                };
+                return cast_expr(text.map(literal), &ty);
+            }
         }))
     }
 }
@@ -1830,14 +1838,14 @@ pub(crate) fn string_literal(text: String) -> sqlparser::ast::Value {
 /// `CAST(<text> AS <ty>)`, normalised like any cast in a query. The text is
 /// put into the tree as a value, never re-read as SQL, so no character in it
 /// (quotes, backslashes) can change its meaning.
-fn cast_expr(text: Option<String>, ty: &str) -> snowmock_core::SfResult<Expr> {
+fn cast_expr(value: Option<sqlparser::ast::Value>, ty: &str) -> snowmock_core::SfResult<Expr> {
     let sql = format!("CAST(NULL AS {ty})");
     let mut expr = sqlparser::parser::Parser::new(&sqlparser::dialect::SnowflakeDialect {})
         .try_with_sql(&sql)
         .and_then(|mut p| p.parse_expr())
         .map_err(|e| snowmock_core::SfError::internal(format!("{sql}: {e}")))?;
-    if let (Some(text), Expr::Cast { expr: inner, .. }) = (text, &mut expr) {
-        **inner = Expr::value(string_literal(text));
+    if let (Some(value), Expr::Cast { expr: inner, .. }) = (value, &mut expr) {
+        **inner = Expr::value(value);
     }
     let _ = VisitMut::visit(
         &mut expr,

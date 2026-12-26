@@ -817,7 +817,9 @@ fn is_strict(name: &str) -> bool {
         || FUNCTIONS.iter().any(|f| f.0 == name)
 }
 
-const STRICT: [&str; 25] = [
+const STRICT: [&str; 27] = [
+    "snowmock_compared_day",
+    "snowmock_midnight",
     "snowmock_zulu",
     "snowmock_text",
     "split_part",
@@ -1229,13 +1231,15 @@ fn guard_first(filter: Filter) -> Result<Transformed<LogicalPlan>> {
 
 /// Functions that have a result for all arguments and that Snowflake evaluates
 /// where they are written.
-const PLAIN: [&str; 43] = [
+const PLAIN: [&str; 45] = [
     BETWEEN,
     chains::AND,
     chains::OR,
     chains::AND_IS_TRUE,
     chains::OR_IS_TRUE,
     "snowmock_text",
+    "snowmock_compared_day",
+    "snowmock_midnight",
     "snowmock_try_ltz_cast",
     EARLY,
     "coalesce",

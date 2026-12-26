@@ -256,7 +256,7 @@ pub(crate) fn store(kind: Kind, from: &ArrayRef, constant: bool) -> SfResult<Opt
     Ok(None)
 }
 
-pub(crate) use functions::set_format;
+pub(crate) use functions::{reads, set_format};
 pub(crate) use printed::{print_arguments, printed_column};
 
 /// The values of a `VARIANT` column as text for a column of the type `ty`,
