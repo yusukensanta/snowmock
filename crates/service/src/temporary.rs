@@ -213,3 +213,109 @@ fn live<'e>(entries: &'e mut [Entry], key: &ObjectKey) -> Option<&'e mut Entry> 
         .iter_mut()
         .find(|e| &e.object.key == key && e.dropped_on.is_none())
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::panic)]
+mod tests {
+    use crate::stage_exec::tests::Fixture;
+
+    fn names(f: &Fixture, sql: &str) -> Vec<String> {
+        let rows = f.texts(sql);
+        rows.into_iter().map(|mut row| row.remove(1)).collect()
+    }
+
+    fn code(f: &Fixture, sql: &str) -> String {
+        f.error(sql).code
+    }
+
+    /// Recorded 2026-12-25.
+    #[test]
+    fn a_temporary_stage_hides_a_permanent_one() {
+        let f = Fixture::new();
+        f.put("PUT file:///x @s", "x.csv", "1,permanent\n");
+        f.then("create temporary stage s");
+        assert!(f.run("list @s").rows.is_empty());
+        f.put("PUT file:///x @s", "y.csv", "2,temporary\n");
+        assert_eq!(f.texts("list @s").len(), 1);
+        assert_eq!(names(&f, "show stages"), ["S"]);
+        // One of each, whichever comes first.
+        assert_eq!(code(&f, "create temporary stage s"), "002002");
+        f.then("create temp stage t2");
+        f.then("create stage if not exists t2");
+        assert_eq!(code(&f, "create stage t2"), "002002");
+        // DROP takes the temporary one, and then the permanent one.
+        f.then("drop stage t2");
+        f.then("drop stage t2");
+        assert_eq!(code(&f, "drop stage t2"), "002003");
+        f.then("drop stage s");
+        let rows = f.texts("list @s");
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0][0].contains("x.csv"), "{rows:?}");
+    }
+
+    /// Recorded 2026-12-25.
+    #[test]
+    fn a_dropped_temporary_stage_comes_back_with_its_files() {
+        let f = Fixture::new();
+        f.then("create temporary stage tq");
+        f.put("PUT file:///x @tq", "x.csv", "1\n");
+        f.then("drop stage tq");
+        f.then("undrop stage tq");
+        assert_eq!(f.texts("list @tq").len(), 1);
+        f.then("create or replace temporary stage tq");
+        assert!(f.run("list @tq").rows.is_empty());
+    }
+
+    /// Recorded 2026-12-25.
+    #[test]
+    fn a_temporary_stage_is_renamed_beside_permanent_ones() {
+        let f = Fixture::new();
+        f.then("create temporary stage tq1");
+        f.put("PUT file:///x @tq1", "t.csv", "1\n");
+        assert_eq!(code(&f, "alter stage tq1 rename to s"), "002002");
+        f.then("alter stage tq1 rename to tq2");
+        assert_eq!(f.texts("list @tq2").len(), 1);
+        // A permanent one can get its name, and is hidden then.
+        f.put("PUT file:///x @s", "p.csv", "1\n");
+        f.then("alter stage s rename to tq2");
+        assert_eq!(names(&f, "show stages"), ["TQ2"]);
+        assert!(f.texts("list @tq2")[0][0].contains("t.csv"));
+        f.then("drop stage tq2");
+        assert!(f.texts("list @tq2")[0][0].contains("p.csv"));
+    }
+
+    #[test]
+    fn temporary_objects_go_with_the_session() {
+        let f = Fixture::new();
+        f.then("create temporary stage ts");
+        f.put("PUT file:///x @ts", "x.csv", "1|a\n");
+        f.then("create temporary file format pipes type = csv field_delimiter = '|'");
+        f.run("copy into t from @ts file_format = (format_name = pipes)");
+        assert_eq!(f.texts("select id, name from t"), [["1", "a"]]);
+        assert_eq!(names(&f, "show file formats"), ["PIPES"]);
+        assert!(f.has_files());
+
+        // Another session neither sees them nor loses its own.
+        let other = f.other_session();
+        assert_eq!(code(&other, "list @ts"), "002003");
+        other.then("create temporary stage ts");
+        assert!(other.run("list @ts").rows.is_empty());
+        assert_eq!(names(&other, "show file formats"), Vec::<String>::new());
+
+        f.close();
+        assert!(!f.has_files());
+        assert_eq!(names(&other, "show stages"), ["S", "TS"]);
+    }
+
+    #[test]
+    fn a_temporary_stage_goes_with_its_schema() {
+        let f = Fixture::new();
+        f.then("create schema sc");
+        f.then("create temporary stage sc.ts");
+        assert_eq!(code(&f, "create temporary stage nope.ts"), "002003");
+        f.then("drop schema sc");
+        f.then("create schema sc");
+        assert_eq!(code(&f, "list @sc.ts"), "002003");
+        f.then("create temporary stage sc.ts");
+    }
+}

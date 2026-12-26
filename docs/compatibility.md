@@ -38,7 +38,7 @@ How far each Snowflake command and function is supported is tracked in `registry
 - Session and master tokens never expire, and token renewal (`/session/token-request`) isn't implemented.
 - Binds are supported only for `FIXED`, `REAL`, `TEXT` and `BOOLEAN`; named binds are not. With the default threshold, large array binds are sent inline and never through a `SYSTEM$BIND` stage, which snowmock doesn't have. A client that sets its own `arrayBindingThreshold` (Node, for one) still tries the stage; the `PUT` fails and the driver falls back to inline binds (#91).
 - `CURRENT_VERSION()` returns snowmock's version.
-- A name can be written as `IDENTIFIER('db.schema.t')` or `IDENTIFIER(?)` in any statement; `IDENTIFIER($variable)` is refused. A `TEMPORARY` stage or file format is stored like any other and stays after the session ends.
+- A name can be written as `IDENTIFIER('db.schema.t')` or `IDENTIFIER(?)` in any statement; `IDENTIFIER($variable)` is refused. A `TEMPORARY` stage or file format belongs to its session, hides a permanent one of its name and goes when the session ends ([stages](internals/stages.md)); other temporary objects stay.
 - A `PUT` or a `GET` is answered as if the account were on Google Cloud Storage, with snowmock's own address as the endpoint, a fixed token and no encryption key; the driver then uploads to snowmock or downloads from it ([stages](internals/stages.md), [ADR 0011](adr/0011-stage-uploads-as-gcs.md)). Only the Python connector 5.4.0 is tested with it. Uploads aren't authenticated.
 - Errors snowmock doesn't support yet come back as `SNOWMOCK-0001` with SQLSTATE `0A000`. The Python connector shows a code that isn't a number as `000013`.
 

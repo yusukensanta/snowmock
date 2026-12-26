@@ -130,3 +130,17 @@ def test_write_pandas_creates_the_table(cur):
     write_pandas(cur.connection, df.head(1), "made", overwrite=True)
     cur.execute('select "id" from "made"')
     assert cur.fetchall() == [(1,)]
+
+
+def test_the_temporary_stage_goes_with_the_session(cur, connect):
+    database, schema = cur.execute("select current_database(), current_schema()").fetchone()
+    where = {"database": database, "schema": schema}
+    with connect(**where) as other:
+        own = other.cursor()
+        own.execute("create table gone (id number)")
+        write_pandas(other, pd.DataFrame({"id": [1]}), "gone", quote_identifiers=False)
+        assert len(own.execute("show stages").fetchall()) == 1
+        assert cur.execute("show stages").fetchall() == []
+    with connect(**where) as other:
+        assert other.cursor().execute("show stages").fetchall() == []
+    assert cur.execute("select id from gone").fetchall() == [(1,)]

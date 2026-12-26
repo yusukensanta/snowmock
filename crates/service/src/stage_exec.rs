@@ -17,7 +17,7 @@ use std::fmt::Write;
 
 use snowmock_catalog::object_types::{self, ObjectType};
 use snowmock_catalog::parameters;
-use snowmock_catalog::{CatalogObject, LoadedFile, Table};
+use snowmock_catalog::{CatalogObject, LoadedFile, ObjectKey, Table};
 use snowmock_core::{SfError, SfResult, SfType, Timestamp, Value, civil};
 use snowmock_exec::load::{self, Compression, CsvFormat, JsonFormat};
 use snowmock_exec::{ColumnSpec, HeldColumn, HeldTable};
@@ -2615,7 +2615,7 @@ impl Service {
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::Arc;
 
     use snowmock_core::VirtualClock;
@@ -2626,8 +2626,8 @@ mod tests {
     /// 2026-12-25 06:00:00 UTC, a Friday.
     const START: i64 = 1_798_178_400_000_000;
 
-    pub(super) struct Fixture {
-        svc: Service,
+    pub(crate) struct Fixture {
+        svc: Arc<Service>,
         clock: Arc<VirtualClock>,
         token: String,
     }
@@ -2635,19 +2635,10 @@ mod tests {
     impl Fixture {
         /// A session in `DB.PUBLIC` with the table `T (ID NUMBER, NAME VARCHAR)`
         /// and the stage `S`.
-        pub(super) fn new() -> Self {
+        pub(crate) fn new() -> Self {
             let clock = Arc::new(VirtualClock::starting_at(Timestamp::from_micros(START)));
-            let svc = Service::new(clock.clone());
-            let token = svc
-                .login(
-                    &Credentials {
-                        account: None,
-                        user: Some("tester".into()),
-                    },
-                    &RequestedContext::default(),
-                )
-                .unwrap()
-                .session_token;
+            let svc = Arc::new(Service::new(clock.clone()));
+            let token = Self::login(&svc);
             let fixture = Self { svc, clock, token };
             for sql in [
                 "create database db",
@@ -2659,7 +2650,42 @@ mod tests {
             fixture
         }
 
-        pub(super) fn run(&self, sql: &str) -> QueryOutcome {
+        fn login(svc: &Service) -> String {
+            let user = Credentials {
+                account: None,
+                user: Some("tester".into()),
+            };
+            let login = svc.login(&user, &RequestedContext::default());
+            login.unwrap().session_token
+        }
+
+        /// Another session, in `DB.PUBLIC`.
+        pub(crate) fn other_session(&self) -> Self {
+            let other = Self {
+                svc: Arc::clone(&self.svc),
+                clock: Arc::clone(&self.clock),
+                token: Self::login(&self.svc),
+            };
+            other.run("use schema db.public");
+            other
+        }
+
+        pub(crate) fn close(&self) {
+            self.svc.close(&self.token).unwrap();
+        }
+
+        /// [`Self::run`] a microsecond later than what ran before.
+        pub(crate) fn then(&self, sql: &str) -> QueryOutcome {
+            self.clock.advance_micros(1);
+            self.run(sql)
+        }
+
+        /// Whether any named stage has files.
+        pub(crate) fn has_files(&self) -> bool {
+            !self.svc.stages.list("named").unwrap().is_empty()
+        }
+
+        pub(crate) fn run(&self, sql: &str) -> QueryOutcome {
             self.svc
                 .execute(&self.token, sql)
                 .unwrap_or_else(|e| panic!("{sql}: {:?}", e.error))
@@ -2672,12 +2698,12 @@ mod tests {
             }
         }
 
-        pub(super) fn error(&self, sql: &str) -> SfError {
+        pub(crate) fn error(&self, sql: &str) -> SfError {
             self.svc.execute(&self.token, sql).unwrap_err().error
         }
 
         /// What a driver does with a `PUT`: asks where to upload, then uploads.
-        pub(super) fn put(&self, sql: &str, name: &str, content: &str) -> Stored {
+        pub(crate) fn put(&self, sql: &str, name: &str, content: &str) -> Stored {
             self.put_bytes(sql, name, content.as_bytes().to_vec())
         }
 
@@ -2700,7 +2726,7 @@ mod tests {
                 .map_err(|e| e.error)
         }
 
-        pub(super) fn texts(&self, sql: &str) -> Vec<Vec<String>> {
+        pub(crate) fn texts(&self, sql: &str) -> Vec<Vec<String>> {
             self.run(sql)
                 .rows
                 .into_iter()

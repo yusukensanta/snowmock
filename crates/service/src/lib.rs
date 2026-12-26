@@ -820,11 +820,8 @@ impl Service {
             }
             other => {
                 let session = &mut *s;
-                let store = txn::Recording::new(
-                    self.catalog.as_ref(),
-                    &session.txn,
-                    &session.temporary,
-                );
+                let store =
+                    txn::Recording::new(self.catalog.as_ref(), &session.txn, &session.temporary);
                 let mut exec = catalog_exec::CatalogExec {
                     store: &store,
                     engine: &self.engine,
