@@ -591,11 +591,8 @@ fn a_star_over_a_location_and_a_flatten_is_not_listed() {
     }
 }
 
-/// What is left of `o` (1 and 2) was recorded on 2026-12-26, or the error is
-/// snowmock's. An inner source that has the name comes before the location; one
-/// that doesn't is passed over, also when it has the location's name.
-#[test]
-fn a_name_in_a_subquery_is_of_the_nearest_source_that_has_it() {
+/// Tables, and a location for statements that read it outside a subquery.
+fn beside_a_location() -> Fixture {
     let f = recorded();
     f.put("PUT file:///w.csv @c/w", "w.csv", "1,one,10\n2,two,20\n");
     f.run("create table o (oid number)");
@@ -603,14 +600,48 @@ fn a_name_in_a_subquery_is_of_the_nearest_source_that_has_it() {
     f.run("insert into r values (1, 'r1')");
     f.run("create table one (n number)");
     f.run("insert into one values (1)");
+    f
+}
+
+/// What is left of `o` (1 and 2) after a `DELETE` and a `MERGE` whose subquery
+/// has each of these `FROM` clauses, or their error.
+fn check_left(f: &Fixture, cases: &[(&str, &str)]) {
+    for (from, left) in cases {
+        for with in ["", "with q as "] {
+            let exists = match (with, from.split_once(')')) {
+                ("", _) => format!("exists (select 1 from {from})"),
+                // The same subquery as a CTE.
+                (_, Some(_)) if from.starts_with("(select * from r) y") => {
+                    let condition = &from["(select * from r) y".len()..];
+                    format!("exists ({with}(select * from r) select 1 from q{condition})")
+                }
+                _ => continue,
+            };
+            let on = format!("t.oid = x.$1 and x.$2 is not null and {exists}");
+            for sql in [
+                format!("delete from o t using @c/w x where {on}"),
+                format!("merge into o t using @c/w x on {on} when matched then delete"),
+            ] {
+                f.run("truncate table o");
+                f.run("insert into o values (1), (2)");
+                let got = match f.svc.execute(&f.token, &sql) {
+                    Ok(_) => rows(f, "select * from o"),
+                    Err(e) => e.error.code,
+                };
+                assert_eq!(got, *left, "{sql}");
+            }
+        }
+    }
+}
+
+/// What is left of `o` (1 and 2) was recorded on 2026-12-26, or the error is
+/// snowmock's. An inner source that has the name comes before the location; one
+/// that doesn't is passed over, also when it has the location's name.
+#[test]
+fn a_name_in_a_subquery_is_of_the_nearest_source_that_has_it() {
+    let f = beside_a_location();
     let refused = "SNOWMOCK-0001";
-    // As a CTE, listed by the names alone.
-    let by_name = "with q as (select id from r union all by name select r from r)";
-    let sql = format!("{by_name} select x.$1, q.$2 from @c/w x, q where $2 = 'two'");
-    assert_eq!(f.error(&sql).code, "002028");
-    let sql = format!("{by_name} select x.$1, q.$2 from @c/w x, q where q.$2 = 'r1'");
-    assert_eq!(rows(&f, &sql), "1|r1 2|r1");
-    for (from, left) in [
+    let cases = [
         ("(select * from r) y where $2 = 'two'", "1 2"),
         ("(select * from r) y where $2 = 'r1'", ""),
         ("(select * from r) x where x.$2 = 'two'", "1 2"),
@@ -645,32 +676,6 @@ fn a_name_in_a_subquery_is_of_the_nearest_source_that_has_it() {
         // Snowflake takes these from the location: 1 and nothing are left.
         ("r x where x.$3 = '20'", refused),
         ("r x where x.metadata$filename = 'w/w.csv'", refused),
-        // `BY NAME` adds the columns that only the right side has.
-        (
-            "(select id from r union all by name select r from r) y where $2 = 'two'",
-            "1 2",
-        ),
-        (
-            "(select id from r union all by name select r from r) y where y.$2 = 'r1'",
-            "",
-        ),
-        (
-            "(select id from r union by name select r from r) y where $2 = 'r1'",
-            "",
-        ),
-        (
-            "(select id from r union all by name select r, id from r) y where $2 = 'r1'",
-            "",
-        ),
-        (
-            "(select id from r union all by name select * from r) y where $3 = '20'",
-            "1",
-        ),
-        (
-            "(with k as (select id from r union all by name select r from r) \
-             select * from k) y where $2 = 'two'",
-            refused,
-        ),
         ("(select * from (r y cross join one z)) q where $3 = 1", ""),
         (
             "(select * from (r y cross join one z)) q where $3 = '20'",
@@ -699,32 +704,48 @@ fn a_name_in_a_subquery_is_of_the_nearest_source_that_has_it() {
             "(select * from r y join r z using (id)) y where $2 = 'two'",
             refused,
         ),
-    ] {
-        for with in ["", "with q as "] {
-            let exists = match (with, from.split_once(')')) {
-                ("", _) => format!("exists (select 1 from {from})"),
-                // The same subquery as a CTE.
-                (_, Some(_)) if from.starts_with("(select * from r) y") => {
-                    let condition = &from["(select * from r) y".len()..];
-                    format!("exists ({with}(select * from r) select 1 from q{condition})")
-                }
-                _ => continue,
-            };
-            let on = format!("t.oid = x.$1 and x.$2 is not null and {exists}");
-            for sql in [
-                format!("delete from o t using @c/w x where {on}"),
-                format!("merge into o t using @c/w x on {on} when matched then delete"),
-            ] {
-                f.run("truncate table o");
-                f.run("insert into o values (1), (2)");
-                let got = match f.svc.execute(&f.token, &sql) {
-                    Ok(_) => rows(&f, "select * from o"),
-                    Err(e) => e.error.code,
-                };
-                assert_eq!(got, left, "{sql}");
-            }
-        }
-    }
+    ];
+    check_left(&f, &cases);
+}
+
+/// Recorded on 2026-12-26: `BY NAME` adds the columns that only the right side has.
+#[test]
+fn a_name_can_be_a_column_that_by_name_adds() {
+    let f = beside_a_location();
+    let cases = [
+        (
+            "(select id from r union all by name select r from r) y where $2 = 'two'",
+            "1 2",
+        ),
+        (
+            "(select id from r union all by name select r from r) y where y.$2 = 'r1'",
+            "",
+        ),
+        (
+            "(select id from r union by name select r from r) y where $2 = 'r1'",
+            "",
+        ),
+        (
+            "(select id from r union all by name select r, id from r) y where $2 = 'r1'",
+            "",
+        ),
+        (
+            "(select id from r union all by name select * from r) y where $3 = '20'",
+            "1",
+        ),
+        (
+            "(with k as (select id from r union all by name select r from r) \
+             select * from k) y where $2 = 'two'",
+            "SNOWMOCK-0001",
+        ),
+    ];
+    check_left(&f, &cases);
+    // As a CTE, listed by the names alone.
+    let by_name = "with q as (select id from r union all by name select r from r)";
+    let sql = format!("{by_name} select x.$1, q.$2 from @c/w x, q where $2 = 'two'");
+    assert_eq!(f.error(&sql).code, "002028");
+    let sql = format!("{by_name} select x.$1, q.$2 from @c/w x, q where q.$2 = 'r1'");
+    assert_eq!(rows(&f, &sql), "1|r1 2|r1");
 }
 
 /// Recorded on 2026-12-26: a text computed from a location's fields is read as
