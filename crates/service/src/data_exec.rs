@@ -189,12 +189,18 @@ impl CatalogExec<'_> {
 
     /// `query` with each view that it names replaced by the view's query and
     /// every other name in full; `None` when it names no view. A table wins
-    /// over a view of its name.
+    /// over a view of its name. `target` is a table that is loaded already, and
+    /// that can have another name by now.
     ///
     /// # Errors
     /// Those of [`Views::expand`]; `002003` for a name of the statement that
     /// is neither a table nor a view.
-    fn with_views(&self, query: &SqlQuery, action: &str) -> SfResult<Option<Expanded>> {
+    fn with_views(
+        &self,
+        query: &SqlQuery,
+        action: &str,
+        target: Option<&Full>,
+    ) -> SfResult<Option<Expanded>> {
         let mut names: Vec<(ObjName, Full)> = Vec::new();
         let (mut any, mut gone) = (false, None);
         for name in Self::catalog_tables(query) {
@@ -206,8 +212,12 @@ impl CatalogExec<'_> {
                 continue;
             }
             let (d, s, t) = self.resolve_table(&name, action)?;
-            if self.store.table(&d, &s, &t)?.is_none() && !self.is_information_schema(&d, &s)? {
-                let full = [d.clone(), s.clone(), t.clone()];
+            let full = [d, s, t];
+            let [d, s, t] = &full;
+            if target != Some(&full)
+                && self.store.table(d, s, t)?.is_none()
+                && !self.is_information_schema(d, s)?
+            {
                 match views::object(self.store, &full)? {
                     Some(view) => {
                         any = true;
@@ -218,7 +228,7 @@ impl CatalogExec<'_> {
                     None => gone = gone.or_else(|| Some(name.clone())),
                 }
             }
-            names.push((name, [d, s, t]));
+            names.push((name, full));
         }
         if !any {
             return Ok(None);
@@ -233,7 +243,11 @@ impl CatalogExec<'_> {
                 let known = names.iter().find(|(name, _)| name == written);
                 known.map(|(_, full)| full.clone())
             };
-            let mut reader = Views { store, count: 0 };
+            let mut reader = Views {
+                store,
+                target,
+                count: 0,
+            };
             reader
                 .expand(query, &full, &mut Vec::new())
                 .map(|expanded| Some(Expanded::new(expanded, stack::STATEMENT)))
@@ -254,7 +268,7 @@ impl CatalogExec<'_> {
     ) -> SfResult<(String, Vec<TableInput>)> {
         let sequenced = self.with_sequences(query, target);
         let query = sequenced.as_ref().unwrap_or(query);
-        let expanded = self.with_views(query, action)?;
+        let expanded = self.with_views(query, action, target.map(|t| &t.name))?;
         // The trees of an expanded query can be deeper than this thread's stack holds.
         let depth = if expanded.is_some() {
             stack::STATEMENT
@@ -533,8 +547,14 @@ impl CatalogExec<'_> {
 
     /// The columns `query` would return, planned but not run.
     pub(crate) fn describe_query(&self, query: &SqlQuery) -> SfResult<Output> {
+        self.describe_with(query, None)
+    }
+
+    /// [`Self::describe_query`] for a statement that changes `target`, which is
+    /// loaded already.
+    fn describe_with(&self, query: &SqlQuery, target: Option<&TableInput>) -> SfResult<Output> {
         let query = self.described(query)?;
-        let (sql, tables) = self.prepare(&query, "SELECT", None)?;
+        let (sql, tables) = self.prepare(&query, "SELECT", target)?;
         let planning = self.planning(stack_for(&sql, &tables));
         let time = self.statement_time();
         let columns = self.engine.describe_as(&sql, tables, time, planning)?;

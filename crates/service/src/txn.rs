@@ -29,9 +29,6 @@ use crate::temporary::Temporary;
 /// What a transaction did to one table.
 #[derive(Debug)]
 struct Change {
-    /// When the table was created: a table of the same name that was made
-    /// later is another table.
-    created_on: Timestamp,
     /// The table's partitions before the transaction's first change.
     before: Vec<PartitionMeta>,
     /// The paths of the partitions the transaction added and has not removed.
@@ -95,7 +92,13 @@ impl Change {
     }
 }
 
-type TableKey = (String, String, String);
+/// A table's name, and when it was created: a table of the same name that was
+/// made later is another table.
+type TableKey = ([String; 3], Timestamp);
+
+fn table_key((database, schema, name): (&str, &str, &str), created_on: Timestamp) -> TableKey {
+    ([database, schema, name].map(String::from), created_on)
+}
 
 /// A session's transaction: open or not, and what it changed so far.
 #[derive(Debug, Default)]
@@ -172,10 +175,10 @@ impl Transaction {
         // No table changes while its list is worked out and put back.
         let _writes = Writes::hold()?;
         let mut kept = Vec::new();
-        for ((d, s, t), change) in changes {
+        for (([d, s, t], created_on), change) in changes {
             let table = (d.as_str(), s.as_str(), t.as_str());
             // A table that is gone, or another one of its name, is left alone.
-            if store.table(&d, &s, &t)?.map(|found| found.created_on) != Some(change.created_on) {
+            if store.table(&d, &s, &t)?.map(|found| found.created_on) != Some(created_on) {
                 continue;
             }
             let current = store.partitions(table)?;
@@ -290,25 +293,15 @@ impl<'a> Recording<'a> {
         let after = store.partitions(table)?;
         let mut changes = self.txn.changes.lock().map_err(|_| poisoned())?;
         if let Some(changes) = changes.as_mut() {
-            let key = (
-                table.0.to_string(),
-                table.1.to_string(),
-                table.2.to_string(),
-            );
-            let new = || Change {
-                created_on,
-                before: before.clone(),
-                added: Vec::new(),
-                removed: Vec::new(),
-                loaded: Vec::new(),
-                emptied: None,
-            };
-            let entry = changes.entry(key).or_insert_with(new);
-            // Another session has replaced the table that the transaction
-            // changed before. A rollback finds that one no more.
-            if entry.created_on != created_on {
-                *entry = new();
-            }
+            let entry = changes
+                .entry(table_key(table, created_on))
+                .or_insert_with(|| Change {
+                    before: before.clone(),
+                    added: Vec::new(),
+                    removed: Vec::new(),
+                    loaded: Vec::new(),
+                    emptied: None,
+                });
             entry.add(&before, &after);
             entry.loaded.extend_from_slice(loaded);
         }
@@ -504,14 +497,15 @@ impl MetadataStore for Recording<'_> {
     }
     fn clear_loads(&self, table: (&str, &str, &str)) -> SfResult<()> {
         let _writes = Writes::hold()?;
-        let before = self.at(table)?.loads(table)?;
+        let store = self.at(table)?;
+        let before = store.loads(table)?;
+        let found = store.table(table.0, table.1, table.2)?;
         self.changing(table, &[], |store| store.clear_loads(table))?;
+        let Some(found) = found else {
+            return Ok(());
+        };
         let mut changes = self.txn.changes.lock().map_err(|_| poisoned())?;
-        let key = (
-            table.0.to_string(),
-            table.1.to_string(),
-            table.2.to_string(),
-        );
+        let key = table_key(table, found.created_on);
         if let Some(change) = changes.as_mut().and_then(|c| c.get_mut(&key)) {
             let own = std::mem::take(&mut change.loaded);
             // Emptied twice, only the first time counts.

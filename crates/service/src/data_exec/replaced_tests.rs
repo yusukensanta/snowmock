@@ -440,3 +440,55 @@ fn a_rollback_undoes_what_went_to_a_renamed_table() {
     f.then("rollback");
     assert_eq!(ids(&f, "RACE_AWAY"), [["1"], ["2"]]);
 }
+
+/// A statement that starts again reads its table by the old name, whatever has
+/// that name now.
+#[test]
+fn a_statement_that_starts_again_reads_its_table_through_views_too() {
+    let moved = [
+        "insert into race_viewed values (3)",
+        "alter table race_viewed rename to race_base",
+    ];
+    let hidden = [
+        moved[0],
+        moved[1],
+        "create view race_viewed as select id from race_base where id > 1",
+    ];
+    let plain = "insert overwrite into race_viewed select id + 10 from race_viewed";
+    let joined = "insert overwrite into race_viewed \
+                  select t.id + 10 from race_viewed t join one on one.n = 1";
+    let through = "insert overwrite into race_viewed select id + 10 from over_it";
+    let merged = "merge into race_viewed t using (select id + 10 as id from race_viewed) s \
+                  on t.id = s.id when not matched then insert all by name";
+    let all = ["1", "11", "12", "13", "2", "3"];
+    for (change, sql, left) in [
+        (&hidden[..], plain, ["11", "12", "13"].as_slice()),
+        (&moved, plain, &["11", "12", "13"]),
+        (&moved, joined, &["11", "12", "13"]),
+        (&moved, through, &["11", "12", "13"]),
+        (&moved, merged, &all),
+        (&hidden, merged, &all),
+    ] {
+        let f = fixture("RACE_VIEWED");
+        f.then("create view one as select 1 n");
+        f.then("create view over_it as select id from race_viewed");
+        race(&f, "RACE_VIEWED", 0, change, sql);
+        let rows: Vec<[&str; 1]> = left.iter().map(|id| [*id]).collect();
+        assert_eq!(ids(&f, "RACE_BASE"), rows, "{sql}");
+    }
+}
+
+#[test]
+fn a_rollback_finds_a_table_that_was_renamed_away_and_back() {
+    let f = fixture("RACE_AWAY_AND_BACK");
+    let other = f.other_session();
+    f.then("begin");
+    f.then("insert into race_away_and_back values (3)");
+    other.then("alter table race_away_and_back rename to race_old");
+    other.then("create table race_away_and_back (id number)");
+    f.then("insert into race_away_and_back values (4)");
+    other.then("drop table race_away_and_back");
+    other.then("alter table race_old rename to race_away_and_back");
+    f.then("rollback");
+    assert_eq!(ids(&f, "RACE_AWAY_AND_BACK"), [["1"], ["2"]]);
+}

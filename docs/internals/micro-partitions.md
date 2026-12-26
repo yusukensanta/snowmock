@@ -63,7 +63,7 @@ A statement reads its table once and writes to that table, not to its name. Befo
 
 This holds for `INSERT`, `INSERT OVERWRITE`, `UPDATE`, `DELETE`, `MERGE`, `COPY` and `TRUNCATE`. The values of an `AUTOINCREMENT` column come from the same table, so a new table of the name starts with its own first value.
 
-`CREATE TABLE … AS` writes its rows to the table that it creates and to no other: the catalog stores both in one step after the query has run. When another session has made a table of the name by then, a plain `CREATE` fails with `002002`, `IF NOT EXISTS` leaves that table alone, and `OR REPLACE` replaces it. A table that was renamed meanwhile keeps its rows.
+`CREATE TABLE … AS` writes its rows to the table that it creates and to no other: the catalog stores both after the query has run, and no other statement that writes gets in between. When another session has made a table of the name by then, a plain `CREATE` fails with `002002`, `IF NOT EXISTS` leaves that table alone, and `OR REPLACE` replaces it. A table that was renamed meanwhile keeps its rows.
 
 ## Differences
 

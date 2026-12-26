@@ -196,11 +196,15 @@ impl CatalogExec<'_> {
 
     /// The statement with the columns of `ALL BY NAME` written out, if it has
     /// that: they are those of `target` and of the source.
-    fn named<'m>(&self, merge: &'m Merge, target: &Table) -> SfResult<Cow<'m, Merge>> {
+    fn named<'m>(
+        &self,
+        merge: &'m Merge,
+        (target, input): &(Table, TableInput),
+    ) -> SfResult<Cow<'m, Merge>> {
         let Some(by_name) = &merge.by_name else {
             return Ok(Cow::Borrowed(merge));
         };
-        let source = self.describe_query(&merge.source)?;
+        let source = self.describe_with(&merge.source, Some(input))?;
         let source: Vec<String> = source.columns.into_iter().map(|c| c.name).collect();
         let target: Vec<String> = target.columns.iter().map(|c| c.name.clone()).collect();
         by_name.with_columns(&target, &source).map(Cow::Owned)
@@ -217,8 +221,8 @@ impl CatalogExec<'_> {
     /// checks compiling it does (the table and the named columns exist).
     /// Nothing is written.
     pub(crate) fn describe_merge(&self, merge: &Merge) -> SfResult<Output> {
-        let (target, _) = self.changed_table(merge)?;
-        actions(&target, &self.named(merge, &target)?.clauses)?;
+        let found = self.changed_table(merge)?;
+        actions(&found.0, &self.named(merge, &found)?.clauses)?;
         Ok(Output {
             columns: result_columns(merge),
             rows: Vec::new(),
@@ -265,7 +269,7 @@ impl CatalogExec<'_> {
         let mut found = self.changed_table(merge)?;
         for _ in 0..CHANGE_ATTEMPTS {
             let (target, input) = &found;
-            let merge = self.named(merge, target)?;
+            let merge = self.named(merge, &found)?;
             let first = first_value(target);
             let (actions, defaults) = actions(target, &merge.clauses)?;
             let bound = self.bound(&merge.source)?;
