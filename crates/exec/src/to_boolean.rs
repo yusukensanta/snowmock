@@ -6,6 +6,7 @@
 //! or a boolean only (`001065`). A text is read here, also for a cast, as the
 //! engine's cast takes a part of a word too, such as `tr`.
 
+use crate::typing::TypeOf as _;
 use std::sync::Arc;
 
 use arrow::array::{Array, ArrayRef, BooleanArray};
@@ -14,8 +15,8 @@ use datafusion::common::{DFSchema, internal_err};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawScalarExpr};
 use datafusion::logical_expr::{
-    Cast, ColumnarValue, Expr, ExprSchemable, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF,
-    ScalarUDFImpl, Signature, TryCast, Volatility,
+    Cast, ColumnarValue, Expr, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl,
+    Signature, TryCast, Volatility,
 };
 use snowmock_core::SfError;
 
@@ -192,7 +193,7 @@ impl ExprPlanner for Planner {
 
 /// The cast that `name` of `value` is.
 fn convert(name: &str, try_: bool, value: Expr, schema: &DFSchema) -> Result<Expr> {
-    let ty = value.get_type(schema)?;
+    let ty = value.type_of(schema)?;
     let number = ty.is_integer() || matches!(ty, DataType::Decimal128(..));
     // A value in a struct is a `VARIANT`, `OBJECT` or `ARRAY`.
     let semi = Kind::of(&ty).is_some();

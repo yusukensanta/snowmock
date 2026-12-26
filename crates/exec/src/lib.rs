@@ -41,6 +41,7 @@ mod concat;
 mod connect_path;
 mod convert_timezone;
 mod correlated;
+mod count;
 mod count_tuples;
 mod date_add;
 mod date_compare;
@@ -131,7 +132,9 @@ mod timestamp_scale;
 mod timestamp_tz;
 mod to_boolean;
 mod to_number;
+mod tuple_in;
 mod typed_texts;
+mod typing;
 mod tz_compare;
 mod ungrouped;
 mod unions;
@@ -834,7 +837,7 @@ fn wait<T: Send + 'static>(
 /// The Arrow type a column is stored as.
 ///
 /// # Errors
-/// `SNOWMOCK-0001` for types tables cannot hold yet.
+/// An internal error for a scale that no type has.
 pub fn arrow_type(ty: SfType) -> SfResult<DataType> {
     Ok(match ty {
         SfType::Number { precision, scale } => DataType::Decimal128(
@@ -854,21 +857,8 @@ pub fn arrow_type(ty: SfType) -> SfResult<DataType> {
         SfType::Variant => variant::Kind::Variant.data_type(),
         SfType::Object => variant::Kind::Object.data_type(),
         SfType::Array => variant::Kind::Array.data_type(),
-        other @ SfType::TimestampTz { .. } => {
-            return Err(SfError::not_supported(format!(
-                "{other} columns in table data (planned)"
-            )));
-        }
+        SfType::TimestampTz { .. } => timestamp_tz::struct_type(),
     })
-}
-
-/// As [`arrow_type`], and for a `TIMESTAMP_TZ`, which only a held table has: no
-/// partition is written with one.
-fn column_type(ty: SfType) -> SfResult<DataType> {
-    match ty {
-        SfType::TimestampTz { .. } => Ok(timestamp_tz::struct_type()),
-        ty => arrow_type(ty),
-    }
 }
 
 fn table_schema(columns: &[ColumnSpec]) -> SfResult<SchemaRef> {
@@ -876,7 +866,7 @@ fn table_schema(columns: &[ColumnSpec]) -> SfResult<SchemaRef> {
         columns
             .iter()
             .map(|c| {
-                Ok(Field::new(&c.name, column_type(c.ty)?, c.nullable)
+                Ok(Field::new(&c.name, arrow_type(c.ty)?, c.nullable)
                     .with_metadata(widths::declared(c.ty)))
             })
             .collect::<SfResult<Vec<_>>>()?,
@@ -1081,8 +1071,7 @@ fn context(
     strict_nulls::wrap_all(&ctx);
     byte_funcs::register(&ctx);
     null_args::wrap_all(&ctx);
-    // Last, as `position` is also an alias of the engine's `strpos`.
-    ctx.register_udf(null_args::wrap(Arc::new(text_search::position())));
+    register_aliased(&ctx)?;
     variant::register(&ctx);
     for table in tables {
         register(&ctx, table, storage, counter)?;
@@ -1101,6 +1090,15 @@ fn own_scalars() -> impl Iterator<Item = ScalarUDF> {
         .chain(bitwise::functions())
         .chain([width_bucket::function(), unpivot::function()])
         .chain(measures::functions())
+}
+
+/// The functions under more names than one, which come last: `position` is also
+/// an alias of the engine's `strpos`, and `LEN` is `LENGTH`.
+fn register_aliased(ctx: &SessionContext) -> SfResult<()> {
+    ctx.register_udf(null_args::wrap(Arc::new(text_search::position())));
+    let length = ctx.udf("character_length").map_err(|e| engine_error(&e))?;
+    ctx.register_udf(length.as_ref().clone().with_aliases(["len"]));
+    Ok(())
 }
 
 /// Makes a table known to `ctx` under its three-part name.
@@ -1160,6 +1158,7 @@ fn register_aggregates(ctx: &mut SessionContext) -> SfResult<()> {
     SessionContext::register_udf(ctx, group_keys::function());
     SessionContext::register_udaf(ctx, average::function());
     SessionContext::register_udaf(ctx, sum::function(sum::Use::Total));
+    SessionContext::register_udaf(ctx, count::function());
     SessionContext::register_udaf(ctx, median::function());
     SessionContext::register_udaf(ctx, percentile::function());
     for function in summaries::functions() {
@@ -1331,6 +1330,7 @@ async fn plan(
         .and_then(|p| variant::rewrite(p, &time.time_zone))
         .and_then(count_tuples::rewrite)
         .and_then(typed_texts::rewrite)
+        .and_then(tuple_in::rewrite)
         .and_then(shift::rewrite)
         .and_then(format_funcs::from_numbers)
         .and_then(format_funcs::with_scales)
@@ -1579,7 +1579,7 @@ fn columns(schema: &Schema, tables: &[TableInput]) -> SfResult<Vec<ResultColumn>
                 .iter()
                 .flat_map(|t| &t.columns)
                 .filter(|_| !has_width(f.data_type()))
-                .find(|c| c.name == name && column_type(c.ty).is_ok_and(|a| a == *f.data_type()))
+                .find(|c| c.name == name && arrow_type(c.ty).is_ok_and(|a| a == *f.data_type()))
                 .map(|c| c.ty);
             let ty = declared.map_or_else(
                 || sf_type_of(f.data_type()).map(|t| sized::with_length(now::with_scale(t, f), f)),
@@ -1600,6 +1600,7 @@ fn columns(schema: &Schema, tables: &[TableInput]) -> SfResult<Vec<ResultColumn>
 fn has_width(ty: &DataType) -> bool {
     ty.is_string()
         || ty.is_binary()
+        || timestamp_tz::is_timestamp_tz(ty)
         || matches!(
             ty,
             DataType::Null | DataType::Time32(_) | DataType::Time64(_) | DataType::Timestamp(_, _)
@@ -4579,6 +4580,38 @@ mod tests {
         let sql = format!("select avg(distinct cast(x as decimal(38,37))) {from}");
         let err = engine.query(&sql, vec![], T0).unwrap_err();
         assert_eq!(err.code, "001814", "{err:?}");
+    }
+
+    /// A tuple `IN` compares part by part, as Snowflake does (recorded
+    /// 2026-12-26, #303).
+    #[test]
+    fn a_tuple_in_list_compares_part_by_part() {
+        let engine = Engine::new(PartitionStore::in_memory());
+        let from = "from (select cast('2024-01-02 00:00:00' as timestamp) n, \
+                    cast('2024-01-02' as date) d, 3 id, cast(null as int) z)";
+        let (yes, no, null) = (Value::Boolean(true), Value::Boolean(false), Value::Null);
+        for (expr, want) in [
+            ("(n, id) in (struct(d, 3))", &yes),
+            ("(d, id) in (struct(n, 3))", &yes),
+            ("(id, 1) in (struct(3, z))", &null),
+            ("(id, 1) not in (struct(3, z))", &null),
+            ("(id, 1) in (struct(4, z))", &no),
+            ("(id, 1) not in (struct(4, z), struct(3, 2))", &yes),
+            ("(id, 1) in (struct(3, z), struct(3, 1))", &yes),
+            ("(id, z) in (struct(3, 1))", &null),
+        ] {
+            let sql = format!(
+                "select {} {from}",
+                expr.replace("(n, id)", "struct(n, id)")
+                    .replace("(d, id)", "struct(d, id)")
+                    .replace("(id, 1)", "struct(id, 1)")
+                    .replace("(id, z)", "struct(id, z)")
+            );
+            let res = engine
+                .query(&sql, vec![], T0)
+                .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+            assert_eq!(&res.rows[0][0], want, "{expr}");
+        }
     }
 
     /// `MEDIAN` reads every value, or fails as Snowflake does (recorded

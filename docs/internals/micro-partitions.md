@@ -18,7 +18,7 @@ The work follows Snowflake's three layers. Each layer's crate does only its own 
 
 1. **`snowmock-storage` (storage).** `PartitionStore::write` splits rows into partitions of at most `rows_per_partition` rows (100 000 by default; snowmock counts rows instead of bytes, so tests can make many small partitions).
    - Each partition is written as one Parquet file `partitions/<uuid>.parquet` in an `object_store`: files under `--data-dir`, otherwise memory.
-   - It returns each partition's statistics: min, max and NULL count per column, computed with Arrow's comparators and rendered as text. A `VARIANT`, `OBJECT` or `ARRAY` column has a NULL count and no min or max ([semi-structured](semi-structured.md)).
+   - It returns each partition's statistics: min, max and NULL count per column, computed with Arrow's comparators and rendered as text. A `VARIANT`, `OBJECT` or `ARRAY` column has a NULL count and no min or max ([semi-structured](semi-structured.md)). A `TIMESTAMP_TZ` column is two in the file, the instant in UTC and the offset in minutes, and its min and max are those of the instant (#221).
    - **Column ids.** Each file column carries the catalog's column id as its Parquet field id, and the statistics record it too ([ADR 0009](../adr/0009-column-ids-in-partitions.md)). A partition keeps the columns it was written with; `ADD COLUMN` and `DROP COLUMN` only change the catalog.
 2. **`snowmock-catalog` (cloud services).** `add_partitions` appends partitions to a table, and `partitions` returns the current version in insertion order.
    - `replace_partitions` swaps the whole list for another: the version that `DELETE`, `UPDATE` and `TRUNCATE` write. It can be told which list the new one was computed from, and then does nothing when the table's list is another by now.
@@ -83,7 +83,7 @@ This holds for `INSERT`, `INSERT OVERWRITE`, `UPDATE`, `DELETE`, `MERGE`, `COPY`
 - Outside a transaction `COMMIT` and `ROLLBACK` succeed and do nothing. Inside one, a `ROLLBACK` brings back what an `UPDATE`, a `DELETE` or an `INSERT OVERWRITE` changed, but not what a `TRUNCATE` removed.
 - An expression in a `VALUES` list that fails or that isn't simple is `002014` on Snowflake (`values (1 / 0)`, `values (repeat('x', 300))`). snowmock computes it, and reports what fails in it.
 - Unsupported so far, reported as `SNOWMOCK-0001`:
-  - `TIMESTAMP_TZ` columns with data;
+  - `COPY INTO <table>` into a `TIMESTAMP_TZ` column (#221);
   - `* RENAME …` over anything but a plain table, a join with `USING` or `NATURAL` whose columns are known, or a wildcard that also has an `ILIKE` or `REPLACE` (#145);
   - Time Travel (`AT`, `BEFORE`) and `CHANGES`. Snowflake reads an old version or the changes; for a table without history it fails with `000707` or `000709`, and without change tracking with `091930` (recorded 2026-12-24, #354). snowmock refuses all of them, whatever the table.
 - `FOR UPDATE` fails with `000002` as on Snowflake (recorded, #354).

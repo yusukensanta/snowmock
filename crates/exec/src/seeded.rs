@@ -19,6 +19,7 @@
 //! A `SEQn` counts from 0 the rows that its place in the statement sees, and starts
 //! again when its bytes are full: `SEQ1` after 127, with a sign (`SEQ1(1)`) at -128.
 
+use crate::typing::TypeOf as _;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -30,8 +31,8 @@ use datafusion::common::{DFSchema, ScalarValue, internal_err};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::expr::{Cast, ScalarFunction};
 use datafusion::logical_expr::{
-    ColumnarValue, Expr, ExprSchemable, Operator, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF,
-    ScalarUDFImpl, Signature, TypeSignature, Volatility,
+    ColumnarValue, Expr, Operator, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl,
+    Signature, TypeSignature, Volatility,
 };
 use snowmock_core::SfError;
 
@@ -222,7 +223,7 @@ fn prepare(f: &mut ScalarFunction, schema: &DFSchema) -> Result<bool> {
         return Err(mixed_bytes::no_such_arguments(&shown, &f.args, schema)?);
     }
     for arg in &f.args {
-        let ty = arg.get_type(schema)?;
+        let ty = arg.type_of(schema)?;
         let container = matches!(Kind::of(&ty), Some(Kind::Array | Kind::Object));
         if ty == DataType::Boolean || ty.is_temporal() || ty.is_binary() || container {
             let shown = which.name().to_ascii_uppercase();
@@ -249,7 +250,7 @@ fn prepare(f: &mut ScalarFunction, schema: &DFSchema) -> Result<bool> {
             }
             let types = parameters
                 .iter()
-                .map(|p| p.get_type(schema))
+                .map(|p| p.type_of(schema))
                 .collect::<Result<Vec<_>>>()?;
             let fixed = |t: &DataType| t.is_integer() || t.is_decimal() || t.is_null();
             if which == Which::Normal || !types.iter().all(fixed) {
@@ -269,7 +270,7 @@ fn read_as(value: &mut Expr, ty: DataType) {
 
 /// Reads `value` as a whole number.
 fn whole(value: &mut Expr, schema: &DFSchema) -> Result<()> {
-    let ty = value.get_type(schema)?;
+    let ty = value.type_of(schema)?;
     if !ty.is_integer() && !matches!(ty, DataType::Decimal128(_, 0)) {
         read_as(value, DataType::Decimal128(38, 0));
     }

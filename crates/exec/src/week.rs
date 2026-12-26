@@ -23,6 +23,7 @@
 //! - Snowflake has no `DAYOFWEEK_ISO` or `WEEK_ISO` function: those are part
 //!   names of `DATE_PART` only.
 
+use crate::typing::TypeOf as _;
 use std::sync::Arc;
 
 use arrow::array::timezone::Tz;
@@ -36,8 +37,8 @@ use datafusion::common::{DFSchema, ScalarValue, internal_err};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawScalarExpr};
 use datafusion::logical_expr::{
-    ColumnarValue, Expr, ExprSchemable, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF,
-    ScalarUDFImpl, Signature, TypeSignature, Volatility,
+    ColumnarValue, Expr, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature,
+    TypeSignature, Volatility,
 };
 use snowmock_core::SfError;
 
@@ -354,7 +355,7 @@ impl ExprPlanner for Planner {
         let [value] = expr.args.as_slice() else {
             return Err(arity_error(&function, 1, expr.args.len()));
         };
-        match value.get_type(schema)? {
+        match value.type_of(schema)? {
             DataType::Null => Ok(PlannerResult::Original(expr)),
             ty if measure.is_of(&ty) => Ok(PlannerResult::Original(expr)),
             DataType::Date32 | DataType::Time64(_) => Err(part_error(&function, &function)),

@@ -30,7 +30,7 @@ pub mod unload;
 use std::path::Path;
 use std::sync::Arc;
 
-use arrow::array::{Array, ArrayRef, RecordBatch};
+use arrow::array::{Array, ArrayRef, AsArray, RecordBatch};
 use arrow::compute::SortOptions;
 use arrow::util::display::{ArrayFormatter, FormatOptions};
 use object_store::memory::InMemory;
@@ -217,15 +217,25 @@ impl PartitionStore {
 /// Min, max and null count of one column, for any Arrow type that can be
 /// ordered. Types that cannot be compared get no min/max, and neither does a
 /// struct: a `VARIANT`, `OBJECT` or `ARRAY` is one (ADR 0012), and the order
-/// of its text is not the order of its values.
+/// of its text is not the order of its values. A struct that begins with a
+/// timestamp is a `TIMESTAMP_TZ`: its order is that of this instant, whatever
+/// the offset, so it has the smallest and the largest instant.
 fn column_stats(name: &str, col: &ArrayRef) -> ColumnStats {
+    use arrow::datatypes::DataType;
+
     let null_count = u64::try_from(col.null_count()).unwrap_or(u64::MAX);
-    let ordered = !matches!(col.data_type(), arrow::datatypes::DataType::Struct(_));
+    let whole = col;
+    let col = match whole.as_struct_opt().and_then(|s| s.columns().first()) {
+        Some(first) if matches!(first.data_type(), DataType::Timestamp(..)) => first,
+        _ => whole,
+    };
+    let ordered = !matches!(col.data_type(), DataType::Struct(_));
     let extremes = arrow::array::make_comparator(col, col, SortOptions::default())
         .ok()
         .filter(|_| ordered)
         .and_then(|cmp| {
-            let mut non_null = (0..col.len()).filter(|&i| col.is_valid(i));
+            // What a NULL struct has in its fields is arbitrary.
+            let mut non_null = (0..col.len()).filter(|&i| whole.is_valid(i) && col.is_valid(i));
             let first = non_null.next()?;
             let (mut lo, mut hi) = (first, first);
             for i in non_null {
@@ -305,6 +315,47 @@ mod tests {
         );
         let read = store.read(&parts[0].path).await.unwrap();
         assert_eq!(read[0].column(0).null_count(), 1);
+    }
+
+    /// The struct that a `TIMESTAMP_TZ` is: an instant, and the offset beside it.
+    #[tokio::test]
+    async fn a_struct_that_begins_with_a_timestamp_has_its_min_and_max() {
+        use arrow::array::{Int16Array, StructArray, TimestampNanosecondArray};
+        use arrow::buffer::NullBuffer;
+        use arrow::datatypes::{Fields, TimeUnit};
+
+        let instant = DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into()));
+        let fields = Fields::from(vec![
+            Field::new("instant", instant, true),
+            Field::new("offset_minutes", DataType::Int16, true),
+        ]);
+        // The NULL's own instant is the smallest, and doesn't count.
+        let instants = TimestampNanosecondArray::from(vec![5, -1, -9, 7]).with_timezone("UTC");
+        let offsets = Int16Array::from(vec![60, 840, 0, -720]);
+        let column = StructArray::new(
+            fields.clone(),
+            vec![Arc::new(instants) as ArrayRef, Arc::new(offsets)],
+            Some(NullBuffer::from(vec![true, true, false, true])),
+        );
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "tz",
+            DataType::Struct(fields),
+            true,
+        )]));
+        let batch = RecordBatch::try_new(schema, vec![Arc::new(column)]).unwrap();
+        let store = PartitionStore::in_memory();
+        let parts = store.write(&batch).await.unwrap();
+        let stats = &parts[0].columns[0];
+        assert_eq!(
+            (stats.min.as_deref(), stats.max.as_deref(), stats.null_count),
+            (
+                Some("1969-12-31T23:59:59.999999999Z"),
+                Some("1970-01-01T00:00:00.000000007Z"),
+                1
+            )
+        );
+        let read = store.read(&parts[0].path).await.unwrap();
+        assert_eq!(read[0].column(0), batch.column(0));
     }
 
     #[tokio::test]
