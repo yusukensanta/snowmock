@@ -223,9 +223,7 @@ pub(crate) fn upload_response(
     client: Client,
 ) -> UploadResponseData {
     let session = session_info(&out.context);
-    let presigned_url = client
-        .old_python_connector
-        .then(|| upload_url(upload, base));
+    let presigned_url = client.presigned_urls.then(|| upload_url(upload, base));
     UploadResponseData {
         command: "UPLOAD".to_string(),
         src_locations: vec![upload.source.clone()],
@@ -292,8 +290,8 @@ fn upload_url(upload: &Upload, base: &str) -> String {
 fn stage_info(location: &str, base: &str, client: Client) -> StageInfo {
     // Not a secret: snowmock checks no credentials (SECURITY.md). With a
     // token the old connector would go to `end_point`, which it can't use.
-    let token = (!client.old_python_connector)
-        .then(|| ("GCS_ACCESS_TOKEN".to_string(), "snowmock".to_string()));
+    let token =
+        (!client.presigned_urls).then(|| ("GCS_ACCESS_TOKEN".to_string(), "snowmock".to_string()));
     StageInfo {
         location_type: "GCS".to_string(),
         location: location.to_string(),
@@ -320,7 +318,7 @@ pub(crate) fn download_response(
         local_location: download.target.clone(),
         parallel: download.parallel,
         stage_info: stage_info(&download.location, base, client),
-        presigned_urls: client.old_python_connector.then(|| {
+        presigned_urls: client.presigned_urls.then(|| {
             let files = download.files.iter();
             files
                 .map(|file| file_url(base, &download.location, file))
