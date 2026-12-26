@@ -79,6 +79,7 @@ fn ours(name: &str) -> bool {
         || matches!(name, compare::KEY | compare::COUNT_KEY)
         || matches!(name, extreme::GREATEST | extreme::LEAST)
         || implicit::is_marker(name)
+        || name == implicit::ORDERED
 }
 
 /// Whether `name` is an aggregate that makes an array or an object.

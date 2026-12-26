@@ -8,6 +8,10 @@
 //!   3. The result is a `NUMBER(12,3)`.
 //! - A percentile outside 0 to 1 fails with `100050`, also without rows.
 //!
+//! - A `VARIANT` is ordered as one, numbers before strings and a JSON `null` last,
+//!   and each value is then read as a `NUMBER(9,0)`; the result is a
+//!   `NUMBER(12,3)`, NULL where it needs a `null`.
+//!
 //! Other types go to the engine.
 
 use std::sync::Arc;
@@ -27,6 +31,8 @@ use datafusion::physical_expr::expressions::Literal;
 use snowmock_core::SfError;
 
 use crate::median;
+use crate::variant::VARIANT_TEXT;
+use crate::variant::json::{self, Json, Number};
 
 pub(crate) fn function() -> AggregateUDF {
     AggregateUDF::from(PercentileCont {
@@ -107,13 +113,10 @@ impl AggregateUDFImpl for PercentileCont {
         }
         let descending = args.order_bys.first().is_some_and(|o| o.options.descending);
         let result = self.return_type(std::slice::from_ref(ty))?;
-        Ok(Box::new(Ordered::new(
-            ty,
-            &result,
-            percentile,
-            descending,
-            args.is_distinct,
-        )?))
+        let values = Ordered::new(ty, &result, percentile, descending, args.is_distinct)?;
+        Ok(Box::new(
+            values.of_variants(is_variant(&args.expr_fields[0])),
+        ))
     }
 
     fn state_fields(&self, args: StateFieldsArgs) -> Result<Vec<FieldRef>> {
@@ -127,6 +130,53 @@ impl AggregateUDFImpl for PercentileCont {
     fn supports_within_group_clause(&self) -> bool {
         true
     }
+}
+
+/// Whether `field` holds the texts of `VARIANT` values.
+pub(crate) fn is_variant(field: &FieldRef) -> bool {
+    field.metadata().contains_key(VARIANT_TEXT)
+}
+
+/// Where a `VARIANT` value stands among others, and the whole number that it is:
+/// none for a JSON `null`.
+fn variant_key(text: &str) -> Result<(u8, Option<i128>, String)> {
+    let value = json::read(text).map_err(crate::int_args::sf)?;
+    let out_of_range = |value: &str| {
+        let message = format!("Number out of representable range: type FIXED, value {value}");
+        failed("100046", "22003", message)
+    };
+    let cast = |value: &str| {
+        let message = format!("Failed to cast variant value {value} to FIXED");
+        failed("100071", "22000", message)
+    };
+    let number = |number: i128| {
+        if number.unsigned_abs() < 10_u128.pow(u32::from(TEXT_DIGITS)) {
+            Ok(Some(number))
+        } else {
+            Err(out_of_range(text))
+        }
+    };
+    Ok(match value {
+        Json::Number(Number::Fixed { .. } | Number::Double(_)) => {
+            let whole = parse_decimal::<Decimal128Type>(text, 38, 0);
+            (
+                0,
+                number(whole.map_err(|_| out_of_range(text))?)?,
+                String::new(),
+            )
+        }
+        Json::String(string) => {
+            let whole = parse_decimal::<Decimal128Type>(string.trim(), 38, 0);
+            (1, number(whole.map_err(|_| cast(text))?)?, string)
+        }
+        Json::Null => (2, None, String::new()),
+        Json::Bool(value) => (0, Some(i128::from(value)), String::new()),
+        Json::Typed(_) => {
+            let what = "MEDIAN or PERCENTILE_CONT of a VARIANT that holds a date or binary";
+            return Err(crate::int_args::sf(SfError::not_supported(what)));
+        }
+        Json::Undefined | Json::Array(_) | Json::Object(_) => return Err(cast(text)),
+    })
 }
 
 /// The partial state of [`Ordered`]: its values of type `ty`.
@@ -150,6 +200,8 @@ pub(crate) struct Ordered {
     percentile: (i256, i256),
     descending: bool,
     distinct: bool,
+    /// Whether the strings are the texts of `VARIANT` values.
+    variants: bool,
 }
 
 /// `value`, which is from 0 to 1, as a fraction of a power of ten: the number that
@@ -200,11 +252,62 @@ impl Ordered {
             percentile,
             descending,
             distinct,
+            variants: false,
         })
     }
 
+    pub(crate) fn of_variants(mut self, variants: bool) -> Self {
+        self.variants = variants;
+        self
+    }
+
+    /// The values of `VARIANT`s in their order, `None` for a JSON `null`.
+    fn sorted_variants(&self) -> Result<Vec<Option<i128>>> {
+        let mut texts = Vec::with_capacity(self.values.len());
+        for value in &self.values {
+            let ScalarValue::Utf8(Some(text)) = value else {
+                return internal_err!("a percentile of {value}");
+            };
+            texts.push(text.as_str());
+        }
+        // Before they are rounded: 1.2 and 1.4 are two values.
+        if self.distinct {
+            texts.sort_unstable();
+            texts.dedup();
+        }
+        let booleans = texts
+            .iter()
+            .filter(|t| matches!(**t, "true" | "false"))
+            .count();
+        let nulls = texts.iter().filter(|t| **t == "null").count();
+        // How a boolean stands among numbers and strings isn't recorded.
+        if booleans > 0 && booleans + nulls < texts.len() {
+            let what = "MEDIAN or PERCENTILE_CONT of booleans among other VARIANT values";
+            return Err(crate::int_args::sf(SfError::not_supported(what)));
+        }
+        let keys = texts.into_iter().map(variant_key);
+        let mut keys = keys.collect::<Result<Vec<_>>>()?;
+        // Numbers by their value, strings as strings.
+        keys.sort_by(|a, b| {
+            a.0.cmp(&b.0).then_with(|| {
+                if a.0 == 0 {
+                    a.1.cmp(&b.1)
+                } else {
+                    a.2.cmp(&b.2)
+                }
+            })
+        });
+        if self.descending {
+            keys.reverse();
+        }
+        Ok(keys.into_iter().map(|key| key.1).collect())
+    }
+
     /// The values in order, as whole numbers, and how many places they have.
-    fn sorted(&self) -> Result<(Vec<i128>, i8)> {
+    fn sorted(&self) -> Result<(Vec<Option<i128>>, i8)> {
+        if self.variants {
+            return Ok((self.sorted_variants()?, 0));
+        }
         let mut values = self.values.clone();
         values.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
         if self.distinct {
@@ -215,11 +318,11 @@ impl Ordered {
         }
         let mut numbers = Vec::with_capacity(values.len());
         for value in &values {
-            numbers.push(match value {
+            numbers.push(Some(match value {
                 ScalarValue::Decimal128(Some(v), ..) => *v,
                 ScalarValue::Utf8(Some(text)) => whole(text)?,
                 other => return internal_err!("a percentile of {other}"),
-            });
+            }));
         }
         let scale = match self.from {
             DataType::Decimal128(_, scale) => scale,
@@ -239,8 +342,13 @@ impl Ordered {
         let below = usize::try_from(below).unwrap_or(0).min(values.len() - 1);
         let above = (below + 1).min(values.len() - 1);
         let shift = ten(u32::try_from(self.result.1 - scale).unwrap_or(0));
-        let low = i256::from_i128(values[below]).wrapping_mul(shift);
-        let step = i256::from_i128(values[above]).wrapping_mul(shift);
+        let between = position % whole != i256::ZERO;
+        let (Some(low), Some(high)) = (values[below], values[if between { above } else { below }])
+        else {
+            return Ok(None);
+        };
+        let low = i256::from_i128(low).wrapping_mul(shift);
+        let step = i256::from_i128(high).wrapping_mul(shift);
         let step = step.wrapping_sub(low).wrapping_mul(position % whole);
         let total = low.wrapping_mul(whole).wrapping_add(step);
         let (mut quotient, rest) = (total / whole, total % whole);
