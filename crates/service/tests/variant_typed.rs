@@ -896,3 +896,78 @@ fn a_timestamp_ltz_is_printed_in_the_zone_of_the_session_that_reads_it() {
         assert_eq!(answer(&svc, &t, sql).replace("{  ", "{"), want, "{sql}");
     }
 }
+
+/// Recorded 2026-12-26.
+#[test]
+fn as_number_rounds_to_its_scale() {
+    check(&[
+        (
+            "select as_number(v)::varchar, as_number(v, 5)::varchar, as_number(v, 5, 1)::varchar, as_decimal(v, 10, 2)::varchar from (select parse_json('12.55') v)",
+            "13|13|12.6|12.55",
+        ),
+        (
+            "select as_number(1.55::variant, 3, 1)::varchar, as_number((-1.55)::variant, 3, 1)::varchar, as_number(parse_json('1'), 38, 37)::varchar",
+            "1.6|-1.6|1.0000000000000000000000000000000000000",
+        ),
+        (
+            "select as_number(parse_json('\"1\"')), as_number(parse_json('1e1')), as_number(parse_json('null')), as_number(parse_json('true')), as_number(null::variant), as_number(parse_json('12345678901234567890123456789012345678901'))",
+            "-|-|-|-|-|-",
+        ),
+        (
+            "select as_number(parse_json('123456'), 3)",
+            "100046 Number out of representable range: type FIXED, value 123456",
+        ),
+        (
+            "select as_decimal(parse_json('99.96'), 3, 1)",
+            "100046 Number out of representable range: type FIXED, value 100.0",
+        ),
+        (
+            "select as_number(parse_json('123456789012345678901234567890123456789'))",
+            "100046 Number out of representable range: type FIXED, value 123456789012345678901234567890123456789",
+        ),
+        (
+            "select as_number(12)",
+            "001007 SQL compilation error:\ninvalid type [NUMBER(2,0)] for parameter 'AS_NUMBER(variantValue...)'",
+        ),
+        (
+            "select as_decimal(array_construct(1))",
+            "001007 SQL compilation error:\ninvalid type [ARRAY] for parameter 'AS_DECIMAL(variantValue...)'",
+        ),
+        (
+            "select as_number(null)",
+            "001007 SQL compilation error:\ninvalid type [NULL] for parameter 'AS_NUMBER(variantValue...)'",
+        ),
+        (
+            "select as_number(parse_json('1'), 39)",
+            "001008 SQL compilation error:\ninvalid value [39] for parameter 'AS_NUMBER(?, precision...)'",
+        ),
+        (
+            "select as_number(parse_json('1'), 5, 6)",
+            "001008 SQL compilation error:\ninvalid value [6] for parameter 'AS_NUMBER(?, ?, scale)'",
+        ),
+        (
+            "select as_number(parse_json('1'), 5, -1)",
+            "001008 SQL compilation error:\ninvalid value [-1] for parameter 'AS_NUMBER(?, ?, scale)'",
+        ),
+        (
+            "select as_number(parse_json('1'), '5')",
+            "001016 SQL compilation error:\nargument 2 to function AS_NUMBER needs to be an integer, found: ''5''",
+        ),
+        (
+            "select as_number(parse_json('1'), null)",
+            "001016 SQL compilation error:\nargument 2 to function AS_NUMBER needs to be an integer, found: 'null'",
+        ),
+        (
+            "select as_number(parse_json('1'), n) from (select n from (select 5 n union all select 6))",
+            "001015 SQL compilation error:\nargument 2 to function AS_NUMBER needs to be constant, found 'N'",
+        ),
+        (
+            "select as_number()",
+            "000938 SQL compilation error: error line 0 at position 0\nnot enough arguments for function [AS_NUMBER], expected 1, got 0",
+        ),
+        (
+            "select as_number(parse_json('1'), 5, 1, 1)",
+            "000939 SQL compilation error: error line 0 at position 0\ntoo many arguments for function [AS_NUMBER], expected 3, got 4",
+        ),
+    ]);
+}

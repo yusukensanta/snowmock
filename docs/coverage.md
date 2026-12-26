@@ -927,7 +927,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`AS_BOOLEAN`](https://docs.snowflake.com/en/sql-reference/functions/as_boolean) | Emulated |
 | [`AS_CHAR , AS_VARCHAR`](https://docs.snowflake.com/en/sql-reference/functions/as_char-varchar) | Emulated |
 | [`AS_DATE`](https://docs.snowflake.com/en/sql-reference/functions/as_date) | Emulated |
-| [`AS_DECIMAL , AS_NUMBER`](https://docs.snowflake.com/en/sql-reference/functions/as_decimal-number) | Not supported |
+| [`AS_DECIMAL , AS_NUMBER`](https://docs.snowflake.com/en/sql-reference/functions/as_decimal-number) | Emulated |
 | [`AS_DOUBLE , AS_REAL`](https://docs.snowflake.com/en/sql-reference/functions/as_double-real) | Emulated |
 | [`AS_INTEGER`](https://docs.snowflake.com/en/sql-reference/functions/as_integer) | Emulated |
 | [`AS_OBJECT`](https://docs.snowflake.com/en/sql-reference/functions/as_object) | Emulated |

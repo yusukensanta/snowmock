@@ -18,6 +18,7 @@
 //! - The result conversion (`crate::value_at`) hands a driver the pretty text.
 
 mod arrays;
+mod as_number;
 mod cells;
 mod compare;
 mod construct;
@@ -58,6 +59,7 @@ pub(crate) fn register(ctx: &SessionContext) {
         .chain(path::functions())
         .chain(construct::functions())
         .chain(arrays::functions())
+        .chain(as_number::functions())
         .chain(compare::functions())
         .chain([flatten::function()])
         .chain(implicit::markers());

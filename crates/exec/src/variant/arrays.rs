@@ -184,7 +184,7 @@ fn sf(e: SfError) -> DataFusionError {
 }
 
 /// `000938` or `000939`: a call with the wrong number of arguments.
-fn arity(name: &str, expected: usize, got: usize) -> SfError {
+pub(super) fn arity(name: &str, expected: usize, got: usize) -> SfError {
     let (code, what) = if got < expected {
         ("000938", "not enough")
     } else {
