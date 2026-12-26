@@ -15,6 +15,8 @@ mod parquet;
 mod query;
 pub(crate) mod unload;
 
+pub(crate) use query::has_csv_fields;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
@@ -1185,6 +1187,11 @@ impl Loading<'_> {
         }
     }
 
+    /// Whether the values are fields of a CSV file.
+    fn csv(&self) -> bool {
+        !self.parquet && !self.objects()
+    }
+
     /// Whether the records are objects, as in a JSON file.
     fn objects(&self) -> bool {
         self.origins.first().is_some_and(|o| o.line == 0)
@@ -1366,6 +1373,13 @@ fn inserted_items(
                     // Text becomes JSON here as well: also a constant.
                     Source::Expr(expr, _) if texts.contains(&i) => {
                         format!("PARSE_JSON({expr})::{to}")
+                    }
+                    // Text of a CSV file is read as bytes by the column, and
+                    // any other as in a cast (recorded 2026-12-26).
+                    Source::Expr(expr, reads)
+                        if matches!(ty, SfType::Binary { .. }) && !objects && !reads.is_empty() =>
+                    {
+                        format!("({expr})")
                     }
                     Source::Expr(expr, _) => format!("({expr})::{to}"),
                     Source::Element(_) if semi_structured(*ty) => format!("\"$c{i}\"::{to}"),
@@ -2124,7 +2138,7 @@ impl CatalogExec<'_> {
                 .enumerate()
                 .map(|(i, values)| (i + 1, Bind::array("TEXT", values)))
                 .collect();
-            self.insert_text(table, into.columns, &binds).map_err(|e| {
+            self.insert_text(table, &into, &binds).map_err(|e| {
                 let cells: Vec<_> = binds.values().filter_map(|b| b.array.as_deref()).collect();
                 too_long(typed, into.located(&cells, e))
             })?;
@@ -2150,20 +2164,21 @@ impl CatalogExec<'_> {
     fn insert_text(
         &mut self,
         table: &[&str; 3],
-        columns: &[&str],
+        into: &Loading<'_>,
         binds: &BTreeMap<usize, Bind>,
     ) -> SfResult<()> {
         let sql = format!(
             "INSERT INTO {} ({}) VALUES ({})",
             table.map(quoted).join("."),
-            columns
+            into.columns
                 .iter()
                 .map(|c| quoted(c))
                 .collect::<Vec<_>>()
                 .join(", "),
-            vec!["?"; columns.len()].join(", ")
+            vec!["?"; into.columns.len()].join(", ")
         );
-        self.insert_as(&sql, binds, Vec::new())
+        self.with_held(binds, Vec::new(), into.csv())
+            .run_insert_text(&sql)
     }
 
     /// Inserts the records that a `COPY` has read by a query over them, as an
@@ -2184,7 +2199,7 @@ impl CatalogExec<'_> {
         let held = self.held_records((plan, columns), cells, read, false)?;
         let from = records_from(alias);
         let binds = self.binds;
-        let insert = self.with_held(binds, vec![held]);
+        let insert = self.with_held(binds, vec![held], read.csv());
         let texts = insert.text_items(plan, columns, &from)?;
         let items = inserted_items(plan, columns, (read.objects(), read.parquet), &texts);
         let sql = format!(
@@ -2334,21 +2349,13 @@ impl CatalogExec<'_> {
             .collect())
     }
 
-    /// Runs an `INSERT` that a `COPY` consists of, with the tables `held` for it.
-    fn insert_as(
-        &mut self,
-        sql: &str,
-        binds: &BTreeMap<usize, Bind>,
-        held: Vec<HeldTable>,
-    ) -> SfResult<()> {
-        self.with_held(binds, held).run_insert_text(sql)
-    }
-
     /// This statement's context with other binds and the tables `held`.
+    /// `loading`: for the texts of a CSV file.
     fn with_held<'b>(
         &'b mut self,
         binds: &'b BTreeMap<usize, Bind>,
         held: Vec<HeldTable>,
+        loading: bool,
     ) -> CatalogExec<'b> {
         CatalogExec {
             store: self.store,
@@ -2357,7 +2364,7 @@ impl CatalogExec<'_> {
             binds,
             context: &mut *self.context,
             session_parameters: self.session_parameters,
-            loading: true,
+            loading,
             variables: self.variables,
             now: self.now,
             large: self.large,
@@ -3735,30 +3742,78 @@ pub(crate) mod tests {
         }
     }
 
-    /// Recorded 2026-12-26 (query 01c95172-c805-afd5-0006-11ba000ed6a6): the
-    /// file format says how a field is read as bytes, and the session how a
-    /// cast is.
+    /// Recorded 2026-12-26 (query 01c951d7-c805-aa50-0006-11ba000f24b6): the
+    /// file format says how a field of a CSV file is read as bytes, and the
+    /// session how any other text is.
     #[test]
-    fn copy_reads_binary_without_the_sessions_format() {
+    fn copy_reads_only_csv_fields_as_hexadecimal() {
         let f = Fixture::new();
-        f.run("create table b (x binary)");
-        f.run("alter session set binary_input_format = 'BASE64'");
-        f.put("PUT file:///a.csv @s", "a.csv", "QUJD\n");
-        let csv = "FILE_FORMAT = (TYPE = CSV)";
-        for from in ["@s/a.csv", "(SELECT $1 FROM @s/a.csv)"] {
-            assert_eq!(
-                f.error(&format!("COPY INTO b FROM {from} {csv}")).code,
-                "100115"
-            );
-            f.run(&format!(
-                "COPY INTO b FROM {from} {csv} ON_ERROR = CONTINUE"
-            ));
+        f.run("create table b (b binary)");
+        f.put("PUT file:///hex @s", "hex", "4142\n");
+        f.put("PUT file:///b64 @s", "b64", "QUJD\n");
+        f.put("PUT file:///jhex @s", "jhex", "{\"b\":\"4142\"}");
+        f.put("PUT file:///jb64 @s", "jb64", "{\"b\":\"QUJD\"}");
+        for (name, text) in [("phex", "4142"), ("pb64", "QUJD")] {
+            use arrow::array::{ArrayRef, RecordBatch, StringArray};
+            let column = Arc::new(StringArray::from(vec![text])) as ArrayRef;
+            let batch = RecordBatch::try_from_iter([("b", column)]).unwrap();
+            let bytes = snowmock_storage::stage::write_parquet(&batch).unwrap();
+            f.put_bytes(&format!("PUT file:///{name} @s"), name, bytes);
         }
-        assert_eq!(f.texts("select count(*) from b"), [["0"]]);
-        f.run(&format!(
-            "COPY INTO b FROM (SELECT $1::binary FROM @s/a.csv) {csv} FORCE = TRUE"
-        ));
-        assert_eq!(f.texts("select x::varchar from b"), [["414243"]]);
+        f.run("alter session set binary_input_format = 'BASE64'");
+        let check = |sql: &str, want: &str| {
+            f.run("delete from b");
+            let got = match f.run_bound(sql, &[]) {
+                Ok(_) => f.texts("select b::varchar from b").concat().concat(),
+                Err(e) => e.code,
+            };
+            assert_eq!(got, want, "{sql}");
+        };
+        let csv = "FILE_FORMAT = (TYPE = CSV) FORCE = TRUE";
+        for (item, hex, base64) in [
+            ("$1", "4142", "100115"),
+            ("$1::varchar", "4142", "100115"),
+            ("$1 || ''", "4142", "100115"),
+            ("nullif($1, '')", "4142", "100115"),
+            ("coalesce($2, '41')", "41", "41"),
+            ("'4142'", "E35E36", "E35E36"),
+            ("'QUJD'", "414243", "414243"),
+            ("$1::binary", "E35E36", "414243"),
+            ("x'4142'", "4142", "4142"),
+        ] {
+            for (file, want) in [("hex", hex), ("b64", base64)] {
+                let copy = format!("COPY INTO b FROM (SELECT {item} FROM @s/{file}) {csv}");
+                check(&copy, want);
+                let skipped = if want == "100115" { "" } else { want };
+                check(&format!("{copy} ON_ERROR = CONTINUE"), skipped);
+            }
+        }
+        check(&format!("COPY INTO b FROM @s/b64 {csv}"), "100115");
+        check("INSERT INTO b SELECT $1 FROM @s/b64", "100115");
+        check("INSERT INTO b SELECT $1::varchar FROM @s/hex", "4142");
+        for (kind, from) in [("JSON", "j"), ("PARQUET", "p")] {
+            let format = format!("FILE_FORMAT = (TYPE = {kind}) FORCE = TRUE");
+            for (file, want) in [("hex", "E35E36"), ("b64", "414243")] {
+                for source in [
+                    format!("@s/{from}{file} MATCH_BY_COLUMN_NAME = CASE_INSENSITIVE"),
+                    format!("(SELECT $1:b::varchar FROM @s/{from}{file})"),
+                    format!("(SELECT $1:b::binary FROM @s/{from}{file})"),
+                ] {
+                    check(&format!("COPY INTO b FROM {source} {format}"), want);
+                }
+            }
+        }
+        // Bytes of a file are no text.
+        let bytes = Arc::new(arrow::array::BinaryArray::from(vec![&b"AB"[..]]));
+        let bytes = bytes as arrow::array::ArrayRef;
+        let batch = arrow::array::RecordBatch::try_from_iter([("b", bytes)]).unwrap();
+        let bytes = snowmock_storage::stage::write_parquet(&batch).unwrap();
+        f.put_bytes("PUT file:///bytes @s", "bytes", bytes);
+        check(
+            "COPY INTO b FROM @s/bytes MATCH_BY_COLUMN_NAME = CASE_INSENSITIVE \
+             FILE_FORMAT = (TYPE = PARQUET BINARY_AS_TEXT = FALSE)",
+            "4142",
+        );
     }
 
     /// The conversions Snowflake 10.44 made of these texts on 2026-12-25.

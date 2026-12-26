@@ -8,7 +8,7 @@
 //! - A string longer than `n` characters fails with `100078`; a binary value
 //!   longer than `n` bytes with `100145`. `TRY_CAST` gives NULL instead.
 //! - A string cast to BINARY is read as hex; one that isn't fails with
-//!   `100115`. With another `BINARY_INPUT_FORMAT` [`read_call`] has made hex
+//!   `100115`. With another `BINARY_INPUT_FORMAT` [`read_call`] has made bytes
 //!   of it before. Snowflake
 //!   doesn't check its length, and neither does this.
 //!
@@ -225,7 +225,7 @@ fn binary(array: &ArrayRef, length: usize, try_: bool) -> Result<ArrayRef> {
     ) {
         let text = arrow::compute::cast(array, &DataType::Utf8)?;
         for s in text.as_string::<i32>() {
-            match s.map(|s| (s, from_hex(s.trim_start_matches(OWN_TEXT)))) {
+            match s.map(|s| (s, from_hex(s))) {
                 None => out.append_null(),
                 Some((_, Some(bytes))) => out.append_value(bytes),
                 Some((_, None)) if try_ => out.append_null(),
@@ -284,38 +284,49 @@ const BASE64: GeneralPurpose = GeneralPurpose::new(
 );
 
 impl Encoding {
-    /// `text` as hexadecimal text that snowmock writes for itself
-    /// ([`OWN_TEXT`]), which `text` can be already. `None` if it is illegal.
-    pub(crate) fn hex(self, text: &str) -> Option<String> {
-        if text.starts_with(OWN_TEXT) {
-            return Some(text.to_string());
-        }
-        let bytes = match self {
+    /// The bytes that `text` is; `None` if it is illegal.
+    pub(crate) fn bytes(self, text: &str) -> Option<Vec<u8>> {
+        match self {
             Self::Base64 => {
                 let digits: String = text.chars().filter(|c| !c.is_whitespace()).collect();
-                BASE64.decode(digits).ok()?
+                BASE64.decode(digits).ok()
             }
-            Self::Utf8 => text.as_bytes().to_vec(),
-        };
-        Some(format!("{OWN_TEXT}{}", to_hex(&bytes)))
+            Self::Utf8 => Some(text.as_bytes().to_vec()),
+        }
     }
 
     /// The same for the values of a column. `100114` for an illegal one, or
-    /// NULL with `try_`.
-    pub(crate) fn hex_column(self, array: &ArrayRef, try_: bool) -> Result<ArrayRef> {
+    /// NULL with `try_`. With `own`, text that begins with [`OWN_TEXT`] is
+    /// hexadecimal, which snowmock wrote.
+    fn column(self, array: &ArrayRef, own: bool, try_: bool) -> Result<ArrayRef> {
         let texts = arrow::compute::cast(array, &DataType::Utf8)?;
-        let hex = texts.as_string::<i32>().iter().map(|text| {
-            let Some(text) = text else { return Ok(None) };
-            match self.hex(text) {
-                None if !try_ => Err(sf(SfError::new(
-                    "100114",
-                    "22000",
-                    format!("The following string is not a legal base64-encoded value: '{text}'"),
-                ))),
-                hex => Ok(hex),
+        let mut out = BinaryBuilder::new();
+        for text in texts.as_string::<i32>() {
+            let Some(text) = text else {
+                out.append_null();
+                continue;
+            };
+            let hex = text.strip_prefix(OWN_TEXT).filter(|_| own);
+            match hex.map_or_else(|| self.bytes(text), from_hex) {
+                Some(bytes) => out.append_value(bytes),
+                None if try_ => out.append_null(),
+                None => {
+                    return Err(sf(SfError::new(
+                        "100114",
+                        "22000",
+                        format!(
+                            "The following string is not a legal base64-encoded value: '{text}'"
+                        ),
+                    )));
+                }
             }
-        });
-        Ok(Arc::new(hex.collect::<Result<StringArray>>()?))
+        }
+        Ok(Arc::new(out.finish()))
+    }
+
+    /// The bytes of texts that a column stores.
+    pub(crate) fn stored(self, array: &ArrayRef) -> Result<ArrayRef> {
+        self.column(array, true, false)
     }
 }
 
@@ -324,7 +335,7 @@ pub(crate) fn base64(bytes: &[u8]) -> String {
     BASE64.encode(bytes)
 }
 
-/// `text` as the hexadecimal text of the bytes that it is in `encoding`.
+/// The bytes that `text` is in `encoding`.
 pub(crate) fn read_call(text: Expr, encoding: Encoding, try_: bool) -> Expr {
     recode(Recode::Read(encoding, try_), text)
 }
@@ -349,7 +360,7 @@ fn recode(what: Recode, value: Expr) -> Expr {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Recode {
-    /// Text to hexadecimal text; NULL for an illegal one if the flag is set.
+    /// Text to bytes; NULL for an illegal one if the flag is set.
     Read(Encoding, bool),
     /// Bytes to Base64.
     Base64,
@@ -367,7 +378,7 @@ struct Recoded {
 impl ScalarUDFImpl for Recoded {
     fn name(&self) -> &'static str {
         match self.what {
-            Recode::Read(..) => "snowmock_bytes_as_hex",
+            Recode::Read(..) => "snowmock_read_bytes",
             Recode::Base64 => "snowmock_base64",
             Recode::Own => "snowmock_own_hex",
         }
@@ -378,7 +389,10 @@ impl ScalarUDFImpl for Recoded {
     }
 
     fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
-        Ok(DataType::Utf8)
+        Ok(match self.what {
+            Recode::Read(..) => DataType::Binary,
+            Recode::Base64 | Recode::Own => DataType::Utf8,
+        })
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
@@ -389,7 +403,7 @@ impl ScalarUDFImpl for Recoded {
             Ok(Arc::new(texts.collect::<StringArray>()))
         };
         let out = match self.what {
-            Recode::Read(encoding, try_) => encoding.hex_column(&array, try_)?,
+            Recode::Read(encoding, try_) => encoding.column(&array, false, try_)?,
             Recode::Base64 => written(&base64)?,
             Recode::Own => written(&|b| format!("{OWN_TEXT}{}", to_hex(b)))?,
         };
@@ -411,7 +425,7 @@ pub(crate) fn from_hex(s: &str) -> Option<Vec<u8>> {
         .collect()
 }
 
-fn to_hex(bytes: &[u8]) -> String {
+pub(crate) fn to_hex(bytes: &[u8]) -> String {
     bytes.iter().fold(String::new(), |mut s, b| {
         let _ = write!(s, "{b:02X}");
         s

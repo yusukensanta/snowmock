@@ -348,7 +348,9 @@ impl Rule {
                     // These go on with a value that is converted already.
                     let first = match f.func.name() {
                         "snowmock_cast_varchar" => self.written(value, schema)?,
-                        "snowmock_cast_binary" if value.get_type(schema)?.is_string() => {
+                        "snowmock_cast_binary"
+                            if value.get_type(schema)?.is_string() && !variant::reads(value) =>
+                        {
                             let try_ = f.args.get(2) == Some(&lit(true));
                             let encoding = self.formats.binary_input();
                             encoding.map(|e| sized::read_call(value.clone(), e, try_))
@@ -557,11 +559,13 @@ pub(crate) fn cell_type(cell: &Expr, from: &DataType) -> SfType {
 
 /// Checks the cells that a `VALUES` list has for a `column` of bytes or of text,
 /// and writes bytes as hexadecimal, which is how a `BINARY` column reads text.
-/// Whether there were any bytes.
+/// With `marked` they say that it is snowmock's own text, so that the session's
+/// `BINARY_INPUT_FORMAT` doesn't read it. Whether there were any bytes.
 fn hex_cells(
     rows: &mut [Vec<Expr>],
     index: usize,
     column: &ColumnSpec,
+    marked: bool,
     schema: &DFSchema,
 ) -> Result<bool> {
     // Whether the cells so far are bytes; `None` while all are NULL.
@@ -598,7 +602,13 @@ fn hex_cells(
         }
         assign::check_type(column, ty).map_err(|e| DataFusionError::External(Box::new(e)))?;
         if from.is_binary() {
-            *value = sized::own_call(std::mem::take(value));
+            let bytes = std::mem::take(value);
+            *value = if marked {
+                sized::own_call(bytes)
+            } else {
+                let hex = vec![bytes, lit(i64::from(i32::MAX)), lit(false)];
+                Arc::new(sized::varchar_cast()).call(hex)
+            };
         }
     }
     Ok(bytes == Some(true))
@@ -615,7 +625,9 @@ pub(crate) fn exact_cells(
     plan: LogicalPlan,
     columns: &[ColumnSpec],
     types: &[DataType],
+    formats: &SessionFormats,
 ) -> Result<LogicalPlan> {
+    let marked = formats.reads_binary();
     if columns.is_empty() {
         return Ok(plan);
     }
@@ -627,7 +639,7 @@ pub(crate) fn exact_cells(
         let mut changed = false;
         for (index, (column, to)) in columns.iter().zip(types).enumerate() {
             if to.is_binary() || to.is_string() {
-                changed |= hex_cells(&mut values.values, index, column, &schema)?;
+                changed |= hex_cells(&mut values.values, index, column, marked, &schema)?;
             }
         }
         for row in &mut values.values {
@@ -652,8 +664,8 @@ pub(crate) fn exact_cells(
                     && let from = c.expr.get_type(&schema)?
                     && (differs(&from) || from == DataType::Date32)
                 {
-                    let marked = from.is_temporal() && detect::reads(to);
-                    *c.expr = call((true, marked), std::mem::take(c.expr.as_mut()));
+                    let moment = from.is_temporal() && detect::reads(to);
+                    *c.expr = call((true, moment), std::mem::take(c.expr.as_mut()));
                     changed = true;
                 }
             }

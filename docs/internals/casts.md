@@ -249,7 +249,7 @@ Recorded on a trial account (#109, 2026-12-14 and 2026-12-15):
 - `INSERT … VALUES` of a `TIMESTAMP_NTZ` into a `TIME` column fails with `100108`; `INSERT … SELECT` works, as both do on Snowflake.
 - `INSERT … VALUES` stores a `TIMESTAMP_LTZ` that stands beside a later untyped `NULL`, as in `COALESCE(l, NULL)`; Snowflake rejects that cell at compile time with `002014` (recorded 2026-12-25, #443). It takes `NVL(NULL, l)` and `IFF(x, l, NULL)`, as snowmock does.
 - An error for a value of `INSERT … VALUES` shows the engine's text of a `FLOAT` or timestamp: `Numeric value '2026-01-01T10:00:00' is not recognized`. Snowflake's is not recorded.
-- `x'00ff'::VARCHAR(2)` fails with `100078`; Snowflake doesn't check the length of bytes that become text and gives `00FF` (recorded 2026-12-26). The other way round, `'QUJDRA=='::BINARY(2)` with `BASE64` gives four bytes here, where Snowflake failed with `100145` inside `HEX_ENCODE`. `TO_BINARY` doesn't exist here.
+- `x'00ff'::VARCHAR(2)` fails with `100078`; Snowflake doesn't check the length of bytes that become text and gives `00FF` (recorded 2026-12-26). A `BINARY` column takes a `DEFAULT` here, which is `002260` there. `TO_BINARY` doesn't exist here.
 - A `%` in an output format fails with `SNOWMOCK-0001` when a value is written, as in `TO_CHAR`.
 - A `UNION` column that is `NULL` in every branch is reported as `VARCHAR(16777216)`, and as `VARCHAR(0)` while the session has an output format. Snowflake's type isn't recorded.
 - A string in a `UNION` with a time or timestamp keeps digits beyond the scale that the column reports. What Snowflake does with them isn't recorded.

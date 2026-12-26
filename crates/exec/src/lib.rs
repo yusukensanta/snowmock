@@ -1037,7 +1037,7 @@ async fn plan(
         })
         .and_then(|p| ltz::rewrite(p, &as_text::Rule::new(time), &types))
         .and_then(format_funcs::with_fractions)
-        .and_then(|p| as_text::exact_cells(p, columns, &types))
+        .and_then(|p| as_text::exact_cells(p, columns, &types, &time.formats))
         .and_then(|p| as_text::Rule::new(time).write_texts(p))
         .map_err(|e| engine_error(&e))?;
     Ok(DataFrame::new(state, plan))

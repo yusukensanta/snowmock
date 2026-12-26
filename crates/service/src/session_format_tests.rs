@@ -681,6 +681,9 @@ fn the_binary_formats_count_for_casts_and_stored_values() {
             ("'+/8='::binary", "FBFF"),
             ("' '::binary", ""),
             ("''::binary", ""),
+            // What snowmock marks its own texts with is no such mark here.
+            ("(chr(1) || '4142')::binary", "100114"),
+            ("'QUJDRA=='::binary(2)", "100145"),
             ("'Q!'::binary", "100114"),
             ("'QUI'::binary", "100114"),
             ("'-_8='::binary", "100114"),
@@ -710,6 +713,7 @@ fn the_binary_formats_count_for_casts_and_stored_values() {
         &[
             ("'QUJD'::binary", "51554A44"),
             ("'é'::binary", "C3A9"),
+            ("(chr(1) || 'ab')::binary", "016162"),
             ("'é'::variant::binary", "C3A9"),
             ("$b", "4142"),
         ],

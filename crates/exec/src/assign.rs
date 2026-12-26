@@ -354,9 +354,11 @@ impl Target {
         };
         if let SfType::Binary { length } = column.ty {
             let length = usize::try_from(length).unwrap_or(usize::MAX);
+            // What a VARIANT gave is hexadecimal already.
+            let text = field.data_type().is_string();
             let hex = match storing.binary_input() {
-                Some(encoding) if from.data_type().is_string() => encoding
-                    .hex_column(from, false)
+                Some(encoding) if text => encoding
+                    .stored(from)
                     .map_err(|e| self.failed(column, engine_error(&e)))?,
                 _ => Arc::clone(from),
             };

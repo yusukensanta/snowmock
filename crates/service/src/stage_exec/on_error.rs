@@ -576,7 +576,7 @@ impl CatalogExec<'_> {
         let held = self.held_records((job.plan, job.typed), &read.cells, read, true)?;
         let from = records_from(job.copy.alias.as_deref());
         let binds = self.binds;
-        let exec = self.with_held(binds, vec![held]);
+        let exec = self.with_held(binds, vec![held], read.csv());
         let texts = exec.text_items(job.plan, job.typed, &from)?;
         let mut items = inserted_items(job.plan, job.typed, (read.objects(), read.parquet), &texts);
         items.push(quoted(ROW));
@@ -620,7 +620,7 @@ impl CatalogExec<'_> {
         };
         let values = &read.cells[index];
         let mut time = self.statement_time();
-        time.formats = time.formats.for_loading(true);
+        time.formats = time.formats.for_loading(read.csv());
         let mut found: Vec<(usize, SfError)> = refused(&spec, values, &time)?
             .into_iter()
             .map(|r| (r.row, r.error))
@@ -872,7 +872,7 @@ impl CatalogExec<'_> {
             return Err(SfError::internal("the rows of a COPY are no query"));
         };
         let binds = self.binds;
-        let mut out = self.with_held(binds, vec![held]).run_query(query)?;
+        let mut out = self.with_held(binds, vec![held], false).run_query(query)?;
         out.scan = None;
         Ok(out)
     }

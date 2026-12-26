@@ -677,6 +677,12 @@ impl CatalogExec<'_> {
         (sql, typed): (&str, Option<&str>),
         tables: Vec<TableInput>,
     ) -> SfResult<Inserted> {
+        // A field of a staged CSV file is read as bytes as a COPY does it
+        // (recorded 2026-12-26).
+        let mut time = self.statement_time();
+        if tables.iter().any(crate::stage_exec::has_csv_fields) {
+            time.formats = time.formats.for_loading(true);
+        }
         let insert = |sql: &str, positions: Vec<usize>, tables: Vec<TableInput>| {
             let planning = self.planning(stack_for(sql, &tables));
             self.engine.insert_as(
@@ -684,7 +690,7 @@ impl CatalogExec<'_> {
                 positions,
                 sql,
                 tables,
-                self.statement_time(),
+                time.clone(),
                 planning,
             )
         };

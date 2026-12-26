@@ -32,7 +32,7 @@ use snowmock_core::{SfError, SfResult, SfType, Value};
 use crate::detect;
 use crate::format_funcs::{self, Target};
 use crate::session_formats::{OWN_TEXT, Storing};
-use crate::sized::Encoding;
+use crate::sized::{self, Encoding};
 use crate::timestamp_tz::is_timestamp_tz;
 
 use super::arrays::invalid_types;
@@ -174,6 +174,12 @@ pub(crate) fn set_format(
     };
     f.args.push(lit(format));
     true
+}
+
+/// Whether `value` is what a `VARIANT` is read as for a cast, in the session's
+/// format already.
+pub(crate) fn reads(value: &Expr) -> bool {
+    matches!(value, Expr::ScalarFunction(f) if f.func.name() == SCALAR)
 }
 
 /// Whether the function `name` writes its first argument as text.
@@ -571,10 +577,13 @@ fn scalar(value: Json, target: &str, zone: Tz, format: Option<&str>) -> SfResult
         } else {
             Encoding::Base64
         };
-        let hex = encoding.hex(text);
-        return hex.map(Some).ok_or_else(|| failed_cast(&value, target));
+        // Hexadecimal text, as without a format.
+        let bytes = encoding.bytes(text);
+        return bytes
+            .map(|bytes| Some(sized::to_hex(&bytes)))
+            .ok_or_else(|| failed_cast(&value, target));
     }
-    if format.is_some() && matches!(value, Json::Typed(_) | Json::Number(_)) {
+    if format.is_some() && target != "BINARY" && matches!(value, Json::Typed(_) | Json::Number(_)) {
         // The format is for strings.
         let text = scalar(value, target, zone, None)?;
         return Ok(text.map(|text| format!("{OWN_TEXT}{text}")));
