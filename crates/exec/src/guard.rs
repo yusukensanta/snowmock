@@ -80,7 +80,7 @@ use crate::guarded_filter::GuardedFilter;
 use crate::in_order::InOrder;
 use crate::lazy::{self, BETWEEN, Lazy};
 use crate::limits::{KeepLimits, TopGroups};
-use crate::long::{KeepOrder, LONG, balance, balanced};
+use crate::long::{KeepOrder, LISTED, LONG, balance, balanced};
 use crate::missing_sorts::AddMissingSorts;
 use crate::regexp;
 use crate::week::FUNCTIONS;
@@ -1279,7 +1279,8 @@ fn guard_first(filter: Filter) -> Result<Transformed<LogicalPlan>> {
 
 /// Functions that have a result for all arguments and that Snowflake evaluates
 /// where they are written.
-const PLAIN: [&str; 51] = [
+const PLAIN: [&str; 52] = [
+    LISTED,
     BETWEEN,
     decode::LET,
     decode::SUBJECT,
@@ -1444,8 +1445,8 @@ pub(crate) fn own_class(expr: &Arc<dyn PhysicalExpr>, schema: &Schema) -> (Class
     } else if let Some(call) = expr.downcast_ref::<ScalarFunctionExpr>() {
         // `ReadZulu` adds the one after the conditions are in place, and the engine sees
         // the second as a range ([`lazy::ranges`]). The others are operators again by then.
-        moved |=
-            !["snowmock_zulu", BETWEEN].contains(&call.name()) && !chains::is_name(call.name());
+        moved |= !["snowmock_zulu", BETWEEN, LISTED].contains(&call.name())
+            && !chains::is_name(call.name());
         call_class(call, schema)
     } else if let Some(binary) = expr.downcast_ref::<BinaryExpr>() {
         use Operator::{

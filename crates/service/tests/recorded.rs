@@ -346,6 +346,7 @@ recorded! {
     update_casts
     update_from
     view_aliases
+    view_sequences
     views
     windows_subqueries_and_joins
 }

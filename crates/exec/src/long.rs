@@ -4,17 +4,24 @@
 //! rules take the conditions apart and join them again one by one, as a tree as deep as
 //! there are conditions. Rules that look at the whole of each part then take time that
 //! grows with the square of their number, so this module groups them again.
+//!
+//! It also keeps a long `IN` list from the engine's estimate of how many rows a filter
+//! keeps, which compares each value with all the others (#368).
 
 use std::collections::HashSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
-use datafusion::common::DFSchema;
+use datafusion::arrow::datatypes::{DataType, FieldRef};
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
+use datafusion::common::{DFSchema, internal_err};
 use datafusion::error::Result;
 use datafusion::logical_expr::simplify::SimplifyContext;
 use datafusion::logical_expr::utils::split_binary_owned;
-use datafusion::logical_expr::{Expr, LogicalPlan, Operator, binary_expr};
+use datafusion::logical_expr::{
+    ColumnarValue, Expr, LogicalPlan, Operator, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF,
+    ScalarUDFImpl, Signature, Volatility, binary_expr,
+};
 use datafusion::optimizer::optimizer::ApplyOrder;
 use datafusion::optimizer::simplify_expressions::ExprSimplifier;
 use datafusion::optimizer::{OptimizerConfig, OptimizerRule};
@@ -29,6 +36,76 @@ pub(crate) const LONG: usize = 500;
 /// The conditions that can fail around and in a chain whose order is kept. Each is a level of
 /// its tree, so there can be as many as other operators may be deep.
 const IN_ORDER: usize = 1000;
+
+/// The values from which [`hold_lists`] hides what an `IN` list tests.
+const LIST: usize = 1000;
+
+/// The engine name of [`Listed`].
+pub(crate) const LISTED: &str = "snowmock_listed";
+
+/// `node`, a filter, with what a long `IN` list tests inside a call that gives it
+/// back, where it is a column. The engine estimates a filter that restricts a column to
+/// a list by counting its different values, one against all, in case the column holds
+/// each value once. Only for the physical plan: scans keep their filters, to prune.
+pub(crate) fn hold_lists(node: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
+    if !matches!(node, LogicalPlan::Filter(_)) {
+        return Ok(Transformed::no(node));
+    }
+    node.map_expressions(|e| {
+        e.transform_up(|e| {
+            Ok(match e {
+                // A negated list isn't counted.
+                Expr::InList(mut list)
+                    if !list.negated
+                        && list.list.len() >= LIST
+                        && matches!(list.expr.as_ref(), Expr::Column(_)) =>
+                {
+                    let listed = ScalarUDF::from(Listed {
+                        signature: Signature::any(1, Volatility::Immutable),
+                    });
+                    *list.expr = listed.call(vec![std::mem::take(list.expr.as_mut())]);
+                    Transformed::yes(Expr::InList(list))
+                }
+                e => Transformed::no(e),
+            })
+        })
+    })
+}
+
+/// Its argument.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct Listed {
+    signature: Signature,
+}
+
+impl ScalarUDFImpl for Listed {
+    fn name(&self) -> &'static str {
+        LISTED
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
+        arg_types
+            .first()
+            .cloned()
+            .map_or_else(|| internal_err!("{LISTED} takes one argument"), Ok)
+    }
+
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
+        args.arg_fields
+            .first()
+            .cloned()
+            .map_or_else(|| internal_err!("{LISTED} takes one argument"), Ok)
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let value = args.args.into_iter().next();
+        value.map_or_else(|| internal_err!("{LISTED} takes one argument"), Ok)
+    }
+}
 
 /// `conditions` joined by `op` (`AND` or `OR`), grouped in halves as `snowmock-sql` does.
 pub(crate) fn balanced(conditions: Vec<Expr>, op: Operator) -> Option<Expr> {
@@ -605,5 +682,41 @@ mod tests {
         let item = disjunction(conditions(500)).unwrap();
         let select = values().project([item]).unwrap().build().unwrap();
         assert!(!balance(select).unwrap().transformed);
+    }
+
+    /// Whether what each `IN` list of a filter over `values` values tests is hidden.
+    fn hidden(values: i64, negated: bool) -> bool {
+        let rows = LogicalPlanBuilder::values(vec![vec![lit(1_i64)]]).unwrap();
+        let list = (0..values).map(lit).collect();
+        let filter = rows.filter(col("column1").in_list(list, negated)).unwrap();
+        let held = hold_lists(filter.build().unwrap()).unwrap().data;
+        let Some(Expr::InList(list)) = held.expressions().pop() else {
+            panic!("not a list");
+        };
+        matches!(list.expr.as_ref(), Expr::ScalarFunction(f) if f.func.name() == LISTED)
+    }
+
+    /// By the form of the plan: the engine takes the time of the square of the values
+    /// for a column.
+    #[test]
+    fn a_long_list_does_not_test_a_column_itself() {
+        let long = i64::try_from(LIST).unwrap();
+        assert!(hidden(long, false));
+        assert!(!hidden(long - 1, false));
+        assert!(!hidden(long, true));
+    }
+
+    #[test]
+    fn a_long_list_keeps_the_same_rows() {
+        let engine = crate::Engine::new(snowmock_storage::PartitionStore::in_memory());
+        let list: Vec<_> = (2..5000).map(|i| i.to_string()).collect();
+        let sql = format!(
+            "select column1 from (values (1), (2), (null), (4999), (5000)) \
+             where column1 in ({}) order by 1",
+            list.join(", ")
+        );
+        let at = snowmock_core::Timestamp::from_micros(0);
+        let rows = engine.query(&sql, vec![], at).unwrap().rows;
+        assert_eq!(rows.len(), 2);
     }
 }

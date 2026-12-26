@@ -1,0 +1,348 @@
+-- Result sets and cursors, recorded as the blocks are.
+create or replace table rt (a int, b int)
+=> ok
+insert into rt values (1,10),(2,20),(3,30)
+=> [[3]] NUMBER(19,0)
+create or replace table rq (a int, b varchar)
+=> ok
+insert into rq values (2,'y')
+=> [[1]] NUMBER(19,0)
+
+declare r resultset; begin r := (select a, b from rt order by a); return table(r); end
+=> [[1,10],[2,20],[3,30]] NUMBER(38,0), NUMBER(38,0)
+begin let r resultset := (select a, b from rt order by a); return table(r); end
+=> [[1,10],[2,20],[3,30]] NUMBER(38,0), NUMBER(38,0)
+begin let r := (select a, b from rt order by a); return table(r); end
+=> ERR 92228 P0000 SQL compilation error: error line 1 at position 6\n variable 'R' cannot have its type inferred from initializer
+snowmock: ERR 904 42000 SQL compilation error: error line 1 at position 62\ninvalid identifier 'R'
+declare r resultset default (select a from rt order by a); begin return table(r); end
+=> [[1],[2],[3]] NUMBER(38,0)
+declare r resultset; begin return table(r); end
+=> ERR 92212 P0000 Uncaught exception of type 'STATEMENT_ERROR' on line 1 at position 40 : Stored procedure execution error: uninitialized resultSet 'R'
+declare r resultset; begin return r; end
+=> ERR 92227 P0000 SQL compilation error: error line 1 at position 27\n return resultset need to be wrapped with table
+declare r resultset; begin r := (select a from rt order by a limit 1); let r2 resultset := r; return table(r2); end
+=> ERR 1003 42000 SQL compilation error:\nsyntax error line 1 at position 91 unexpected 'r'.
+declare r resultset; begin r := (insert into rq values (700, 'rs')); return table(r); end
+=> [[1]] NUMBER(19,0)
+declare r resultset; begin r := (delete from rq where a = 700); return sqlrowcount; end
+=> [[1]] NUMBER(38,0)
+declare r resultset; begin r := (select nosuch); return table(r); end
+=> ERR 904 42000 Uncaught exception of type 'STATEMENT_ERROR' on line 1 at position 32 : SQL compilation error: error line 1 at position 8\ninvalid identifier 'NOSUCH'
+declare r resultset; begin r := (create or replace table rs1 (a int)); return table(r); end
+=> ok
+declare r resultset; begin r := (select 1 as x); r := (select 2 as y, 3 as z); return table(r); end
+=> [[2,3]] NUMBER(1,0), NUMBER(1,0)
+begin return table(select 1 as x); end
+=> ERR 1003 42000 SQL compilation error:\nsyntax error line 1 at position 19 unexpected 'select'.\nsyntax error line 1 at position 32 unexpected ')'.
+snowmock: ERR 1003 42000 SQL compilation error:\nsyntax error line 1 at position 26 unexpected '1'.
+begin return table(nosuch); end
+=> ERR 904 42000 SQL compilation error: error line 1 at position 6\ninvalid identifier 'NOSUCH'
+begin return table(result_scan(last_query_id())); end
+=> ERR 1003 42000 SQL compilation error:\nsyntax error line 1 at position 44 unexpected '('.\nsyntax error line 1 at position 47 unexpected ')'.
+snowmock: ERR 1003 42000 SQL compilation error:\nsyntax error line 1 at position 30 unexpected '('.
+declare n int := 2; r resultset; begin r := (select a from rt where a = :n); return table(r); end
+=> [[2]] NUMBER(38,0)
+declare q varchar := 'select a from rt where a < 3 order by a'; r resultset; begin r := (execute immediate :q); return table(r); end
+=> [[1],[2]] NUMBER(38,0)
+declare q varchar := 'select a from rt where a = ?'; n int := 3; r resultset; begin r := (execute immediate :q using (n)); return table(r); end
+=> [[3]] NUMBER(38,0)
+declare r resultset; begin r := (execute immediate 'begin return 7; end'); return table(r); end
+=> [[7]] NUMBER(1,0)
+declare r resultset; begin r := (execute immediate 'begin let r resultset := (select 8 as eight); return table(r); end'); return table(r); end
+=> [[8]] NUMBER(1,0)
+declare s varchar := ''; r resultset; begin r := (select a, b from rt order by a); for x in r do s := s || x.a || ':' || x.b || ' '; end for; return s; end
+=> [["1:10 2:20 3:30 "]] VARCHAR(134217728)
+declare s varchar := ''; r resultset; begin r := (select a, b from rt order by a); let c cursor for r; for x in c do s := s || x.a; end for; return s; end
+=> [["123"]] VARCHAR(134217728)
+declare s varchar := ''; c cursor for select a, b from rt order by a; begin for x in c do s := s || x.a || ':' || x.b || ' '; end for; return s; end
+=> [["1:10 2:20 3:30 "]] VARCHAR(134217728)
+declare c cursor for select a from rt order by a; begin open c; return table(resultset_from_cursor(c)); end
+=> [[1],[2],[3]] NUMBER(38,0)
+declare c cursor for select a from rt order by a; n int; begin open c; fetch c into n; return table(resultset_from_cursor(c)); end
+=> [[1],[2],[3]] NUMBER(38,0)
+declare c cursor for select a from rt order by a; begin return table(resultset_from_cursor(c)); end
+=> ERR 92201 P0000 CURSOR C is not open
+declare c cursor for select a, b from rt order by a; n int; m int; begin open c; fetch c into n, m; close c; return n || ',' || m; end
+=> [["1,10"]] VARCHAR(134217728)
+declare c cursor for select a, b from rt order by a; n int; begin open c; fetch c into n; return n; end
+=> [[1]] NUMBER(38,0)
+declare c cursor for select a from rt order by a; n int; m int; begin open c; fetch c into n, m; return n; end
+=> [[1]] NUMBER(38,0)
+declare c cursor for select a from rt order by a; n int := 9; begin open c; fetch c into n; fetch c into n; fetch c into n; fetch c into n; return n; end
+=> [[null]] VARCHAR(134217728)
+declare c cursor for select a from rt order by a; n int := 9; begin fetch c into n; return n; end
+=> ERR 92201 P0000 CURSOR C is not open
+declare c cursor for select a from rt order by a; n int := 9; begin close c; return n; end
+=> ERR 92201 P0000 Uncaught exception of type 'STATEMENT_ERROR' on line 1 at position 68 : CURSOR C is not open
+declare c cursor for select a from rt order by a; n int := 9; begin open c; open c; fetch c into n; return n; end
+=> ERR 92215 P0000 Uncaught exception of type 'STATEMENT_ERROR' on line 1 at position 76 : Stored procedure execution error: CURSOR 'C' is already open.
+declare c cursor for select a from rt order by a; n int := 9; begin open c; close c; fetch c into n; return n; end
+=> ERR 92201 P0000 CURSOR C is not open
+declare c cursor for select a from rt order by a; n int := 9; begin open c; close c; close c; return n; end
+=> ERR 92201 P0000 Uncaught exception of type 'STATEMENT_ERROR' on line 1 at position 85 : CURSOR C is not open
+declare c cursor for select a from rt order by a; n int := 9; begin open c; fetch c into n; close c; open c; fetch c into n; return n; end
+=> [[1]] NUMBER(38,0)
+declare c cursor for select a from rt where a > ? order by a; n int := 1; begin open c using (n); fetch c into n; return n; end
+=> [[2]] NUMBER(38,0)
+declare c cursor for select a from rt where a > ? order by a; n int := 1; begin open c; fetch c into n; return n; end
+=> ERR 2049 42601 Uncaught exception of type 'STATEMENT_ERROR' on line 1 at position 80 : SQL compilation error: error line 1 at position 27\nBind variable ? not set.
+declare c cursor for select a from rt where a > :n order by a; n int := 1; begin open c; fetch c into n; return n; end
+=> ERR 2049 42601 Uncaught exception of type 'STATEMENT_ERROR' on line 1 at position 81 : SQL compilation error: error line 1 at position 27\nBind variable :n not set.
+declare n int := 1; c cursor for select a from rt where a > :n order by a; begin n := 2; open c; fetch c into n; return n; end
+=> ERR 2049 42601 Uncaught exception of type 'STATEMENT_ERROR' on line 1 at position 89 : SQL compilation error: error line 1 at position 27\nBind variable :n not set.
+declare n int := 1; c cursor for select a from rt where a > n order by a; begin open c; fetch c into n; return n; end
+=> ERR 904 42000 Uncaught exception of type 'STATEMENT_ERROR' on line 1 at position 80 : SQL compilation error: error line 1 at position 27\ninvalid identifier 'N'
+declare n int := 1; begin let c cursor for select a from rt where a > :n order by a; n := 2; open c; fetch c into n; return n; end
+=> ERR 2049 42601 Uncaught exception of type 'STATEMENT_ERROR' on line 1 at position 93 : SQL compilation error: error line 1 at position 27\nBind variable :n not set.
+
+declare s varchar := ''; begin for x in (select a from rt order by a) do s := s || x.a; end for; return s; end
+=> ERR 904 42000 SQL compilation error: error line 1 at position 83\ninvalid identifier 'X.A'
+snowmock: ERR 1003 42000 SQL compilation error:\nsyntax error line 1 at position 40 unexpected '('.
+declare s varchar := ''; begin let r resultset := (select 'v' as "low", 2 as "UP"); for x in r do s := s || x."low" || x.up; end for; return s; end
+=> [["v2"]] VARCHAR(134217728)
+declare s varchar := ''; begin let r resultset := (select 'v' as "low", 2 as "UP"); for x in r do s := s || x.low; end for; return s; end
+=> ERR 100183 P0000 Uncaught exception of type 'EXPRESSION_ERROR' on line 1 at position 108 : Given column name/index does not exist: LOW
+snowmock: ERR 100183 P0000 Uncaught exception of type 'EXPRESSION_ERROR' on line 1 at position 103 : Given column name/index does not exist: LOW
+declare s varchar := ''; begin let r resultset := (select 1 + 1); for x in r do s := s || x."1 + 1"; end for; return s; end
+=> [["2"]] VARCHAR(134217728)
+declare s varchar := ''; begin let r resultset := (select a from rt where a > 100); for x in r do s := s || x.a; end for; return s || '.'; end
+=> [["."]] VARCHAR(134217728)
+declare s varchar := ''; begin let r resultset := (select a from rt order by a); for x in r do let n int; select max(b) into :n from rt where a = :x.a; s := s || n || ','; end for; return s; end
+=> ERR 1003 42000 SQL compilation error:\nsyntax error line 1 at position 148 unexpected '.'.\nsyntax error line 1 at position 176 unexpected 'for'.
+snowmock: ERR SNOWMOCK-0001 0A000 X as a value: a row, a cursor or a RESULTSET is not supported by snowmock yet
+declare s varchar := ''; begin let r resultset := (select a from rt order by a); for x in r do let v int := x.a; let n int; select max(b) into :n from rt where a = :v; s := s || n || ','; end for; return s; end
+=> [["10,20,30,"]] VARCHAR(134217728)
+declare s varchar := ''; begin let r resultset := (select a from rt order by a); for x in r do s := s || x; end for; return s; end
+=> [[null]] VARCHAR(134217728)
+snowmock: ERR SNOWMOCK-0001 0A000 X as a value: a row, a cursor or a RESULTSET is not supported by snowmock yet
+declare s varchar := ''; begin let r resultset := (select a from rt order by a); for x in r do x.a := 5; s := s || x.a; end for; return s; end
+=> ERR 1003 42000 SQL compilation error:\nsyntax error line 1 at position 96 unexpected '.'.\nsyntax error line 1 at position 99 unexpected ':='.
+snowmock: ERR 1003 42000 SQL compilation error:\nsyntax error: sql parser error: Expected: an SQL statement, found: x at Line: 1, Column: 1
+declare s varchar := ''; begin let r resultset := (select a from rt order by a); for x in r do s := s || x.a; end for; for x in r do s := s || x.a; end for; return s; end
+=> [["123"]] VARCHAR(134217728)
+declare s varchar := ''; c cursor for select a from rt order by a; n int; begin open c; fetch c into n; for x in c do s := s || x.a; end for; return s; end
+=> [["23"]] VARCHAR(134217728)
+declare s varchar := ''; c cursor for select a from rt order by a; n int := 7; begin for x in c do s := s || x.a; end for; fetch c into n; return s || nvl(n, 0); end
+=> [["1230"]] VARCHAR(134217728)
+declare s varchar := ''; c cursor for select a from rt order by a; begin for x in c do s := s || x.a; end for; for x in c do s := s || x.a; end for; return s; end
+=> [["123"]] VARCHAR(134217728)
+declare s varchar := ''; c cursor for select a from rt order by a; begin for x in c do for y in c do s := s || x.a || y.a || ' '; end for; end for; return s; end
+=> [["22 33 "]] VARCHAR(134217728)
+declare c cursor for select a from rt; begin for x in c do return x.a; end for; end
+=> [[1]] NUMBER(38,0)
+declare c cursor for select 1.50::number(5,2) as p, 'a' as q; begin for x in c do return x.p; end for; end
+=> [[1.5]] NUMBER(5,2)
+declare c cursor for select 1.50::number(5,2) as p; begin for x in c do let y := x.p; return y; end for; end
+=> ERR 92228 P0000 SQL compilation error: error line 1 at position 72\n variable 'Y' cannot have its type inferred from initializer
+declare c cursor for select a from rt; c cursor for select b from rt; begin return 1; end
+=> ERR 92210 P0000 SQL compilation error: error line 1 at position 39\n Variable with name 'C' declared twice.
+declare c cursor for select a from rt; begin return c; end
+=> ERR 92224 42601 SQL compilation error: error line 1 at position 52\n Invalid use of cursor 'C'.
+declare c cursor for insert into rt values (1,2); begin return 1; end
+=> ERR 1003 42000 SQL compilation error:\nsyntax error line 1 at position 21 unexpected 'insert'.
+declare c cursor for nosuch; begin return 1; end
+=> ERR 904 42000 SQL compilation error: error line 1 at position 21\ninvalid identifier 'NOSUCH'
+declare c cursor for select nosuch; begin return 1; end
+=> [[1]] NUMBER(1,0)
+declare c cursor for select nosuch; begin open c; return 1; end
+=> ERR 904 42000 Uncaught exception of type 'STATEMENT_ERROR' on line 1 at position 42 : SQL compilation error: error line 1 at position 7\ninvalid identifier 'NOSUCH'
+begin open nosuch; return 1; end
+=> ERR 904 42000 SQL compilation error: error line 1 at position 11\ninvalid identifier 'NOSUCH'
+begin for x in nosuch do null; end for; return 1; end
+=> ERR 904 42000 SQL compilation error: error line 1 at position 15\ninvalid identifier 'NOSUCH'
+declare n int := 3; begin for x in n do null; end for; return 1; end
+=> ERR 92234 P0000 Expression in variant for loop does not evaluate to an array or an object
+snowmock: ERR SNOWMOCK-0001 0A000 FOR over an array or an object is not supported by snowmock yet
+declare r resultset; begin for x in r do null; end for; return 1; end
+=> ERR 92212 P0000 Uncaught exception of type 'STATEMENT_ERROR' on line 0 at position -1 : Stored procedure execution error: uninitialized resultSet 'R'
+snowmock: ERR 92212 P0000 Uncaught exception of type 'STATEMENT_ERROR' on line 1 at position 27 : Stored procedure execution error: uninitialized resultSet 'R'
+declare r resultset; begin r := (select 1 as v); r := null; return table(r); end
+=> ERR 2088 22000 SQL compilation error:\nInvalid expression value (1) for assignment.
+declare r resultset; begin r := 5; return 1; end
+=> ERR 2088 22000 SQL compilation error:\nInvalid expression value (1) for assignment.
+declare r resultset := 5; begin return 1; end
+=> ERR 1003 42000 SQL compilation error:\nsyntax error line 1 at position 23 unexpected '5'.
+begin let r resultset := (select a from rt); return sqlrowcount; end
+=> [[null]] VARCHAR(134217728)
+declare r resultset; begin r := (select a, b from rt); let n int := (select count(*) from table(result_scan(last_query_id()))); return n; end
+=> [[3]] NUMBER(38,0)
+declare c cursor for select a from rt order by a; n varchar(1); begin open c; fetch c into n; return n; end
+=> [["1"]] VARCHAR(134217728)
+declare c cursor for select 'ab' as x; n int; begin open c; fetch c into n; return n; end
+=> ERR 100038 22018 Uncaught exception of type 'EXPRESSION_ERROR' on line 1 at position 66 : Numeric value 'ab' is not recognized
+declare c cursor for select 'ab' as x; n varchar(1); begin open c; fetch c into n; return n; end
+=> ERR 100078 22000 Uncaught exception of type 'EXPRESSION_ERROR' on line 1 at position 73 : String 'ab' is too long and would be truncated
+declare r resultset; begin r := (select null as x, 1.5 as y, 'abc' as z, '2024-01-02'::date as d); return table(r); end
+=> [[null,1.5,"abc","day 19724"]] VARCHAR(0), NUMBER(2,1), VARCHAR(3), DATE
+declare r resultset; begin r := (select a from rt); return table(r) ; return 5; end
+=> [[1],[2],[3]] NUMBER(38,0)
+declare c cursor for select a from rt order by a; r int; begin open c; for i in 1 to 2 do fetch c into r; end for; return r; end
+=> [[2]] NUMBER(38,0)
+declare id varchar; r resultset; begin r := (select a from rt order by a); id := r.query_id; return id is not null; end
+=> ERR 904 42000 SQL compilation error: error line 1 at position 81\ninvalid identifier 'R'
+snowmock: ERR 904 42000 SQL compilation error: error line 1 at position 81\ninvalid identifier 'R.QUERY_ID'
+declare c cursor for select a, a from rt; begin for x in c do return x.a; end for; end
+=> [[1]] NUMBER(38,0)
+
+declare c cursor for select 1.50::number(5,2) as p; begin for x in c do let y := x.p + 1; return y; end for; end
+=> [[2.5]] NUMBER(6,2)
+declare c cursor for select 1.50::number(5,2) as p; begin for x in c do let y := x.p || 'a'; return y; end for; end
+=> [["1.50a"]] VARCHAR(134217728)
+declare c cursor for select 1.50::number(5,2) as p; begin for x in c do let y := upper(x.p); return y; end for; end
+=> [["1.50"]] VARCHAR(134217728)
+snowmock: ERR SNOWMOCK-0001 0A000 this query in the engine (Error during planning: Function 'upper' requires String, but received Decimal(5, 2) (DataType: Decimal128(5, 2)).. No function matches the given name and argument types 'upper(Decimal128(5, 2))'. You might need to add explicit type casts.\n
+declare c cursor for select 1.50::number(5,2) as p; begin for x in c do let y := case when 1 = 1 then x.p end; return y; end for; end
+=> ERR 92228 P0000 SQL compilation error: error line 1 at position 72\n variable 'Y' cannot have its type inferred from initializer
+snowmock: ERR SNOWMOCK-0001 0A000 a variable without a type whose first value has the type of a row's column is not supported by snowmock yet
+declare c cursor for select 1.50::number(5,2) as p; begin for x in c do let y := x.p > 1; return y; end for; end
+=> [[true]] BOOLEAN
+declare c cursor for select 1.50::number(5,2) as p; begin for x in c do return x.p + 1; end for; end
+=> [[2.5]] NUMBER(6,2)
+declare c cursor for select a from rt order by a; n int := 5; m int := 6; begin open c; fetch c into n, m; return n || ',' || nvl(m, -1); end
+=> [["1,6"]] VARCHAR(134217728)
+declare s varchar := ''; r resultset; n int; begin r := (select a from rt order by a); let c cursor for r; open c; fetch c into n; for x in r do s := s || x.a; end for; fetch c into n; return s || nvl(n, -1); end
+=> [["23-1"]] VARCHAR(134217728)
+declare s varchar := ''; begin let r resultset := (select a from rt order by a); for x in r do s := s || x.a; break; end for; for x in r do s := s || x.a; end for; return s; end
+=> [["123"]] VARCHAR(134217728)
+declare s varchar := ''; r resultset; begin r := (select a from rt order by a); for x in r do s := s || x.a; end for; return table(r); end
+=> [[1],[2],[3]] NUMBER(38,0)
+declare s varchar := ''; a array := [1,'b',3]; begin for x in a do s := s || x || ','; end for; return s; end
+=> ERR 100069 22P02 Uncaught exception of type 'EXPRESSION_ERROR' on line 1 at position 72 : Error parsing JSON: unknown keyword "b", pos 2
+snowmock: ERR SNOWMOCK-0001 0A000 FOR over an array or an object is not supported by snowmock yet
+declare s varchar := ''; r resultset; begin r := (select a from rt order by a); for x in r do if (x.a = 2) then s := s || 'two'; end if; case (x.a) when 3 then s := s || 'three'; else null; end; end for; return s; end
+=> ERR 1003 42000 Uncaught exception of type 'EXPRESSION_ERROR' on line 1 at position 153 : SQL compilation error:\nsyntax error line 1 at position 22 unexpected 'NULL'.
+snowmock: [["twothree"]] VARCHAR(134217728)
+declare s varchar := ''; r resultset; begin r := (select a from rt order by a); for x in r do let q varchar := 'select ' || x.a || ' as z'; let r2 resultset := (execute immediate :q); for y in r2 do s := s || y.z; end for; end for; return s; end
+=> [["123"]] VARCHAR(134217728)
+declare s varchar := ''; r resultset; begin r := (select a, b from rt order by a); for x in r do s := s || (x.a + x.b) || ','; end for; return s; end
+=> [["11,22,33,"]] VARCHAR(134217728)
+declare r resultset; begin r := (select parse_json('{"k": [1, 2]}') as v); for x in r do return x.v:k[1]; end for; end
+=> [["2"]] VARIANT
+declare r resultset; begin r := (select 1 as "a b"); for x in r do return x."a b"; end for; end
+=> [[1]] NUMBER(1,0)
+declare r resultset; begin r := (select a from rt order by a); for x in r do return X.A; end for; end
+=> [[1]] NUMBER(38,0)
+declare r resultset; n int := 1; begin r := (select a from rt order by a); for n in r do null; end for; return n; end
+=> [[1]] NUMBER(38,0)
+declare r resultset; begin r := (select a from rt); for x in r do null; end for; return x.a; end
+=> ERR 904 42000 SQL compilation error: error line 1 at position 88\ninvalid identifier 'X'
+snowmock: ERR 904 42000 SQL compilation error: error line 1 at position 88\ninvalid identifier 'X.A'
+declare r resultset; begin r := (select a from rt); return r.a; end
+=> ERR 904 42000 SQL compilation error: error line 1 at position 59\ninvalid identifier 'R'
+snowmock: ERR 904 42000 SQL compilation error: error line 1 at position 59\ninvalid identifier 'R.A'
+declare c cursor for select a from rt order by a; begin open c; insert into rt values (99, 1); let s varchar := ''; for x in c do s := s || x.a; end for; delete from rt where a = 99; return s; end
+=> [["123"]] VARCHAR(134217728)
+declare c cursor for select a from rt order by a; begin open c; let n int; begin fetch c into n; end; begin fetch c into n; end; return n; end
+=> [[2]] NUMBER(38,0)
+declare c cursor for select a from rt order by a; n int; begin open c; fetch c into :n; return n; end
+=> [[1]] NUMBER(38,0)
+declare c cursor for select a from rt order by a; n int; begin open c; fetch c into nosuch; return n; end
+=> ERR 904 42000 SQL compilation error: error line 1 at position 84\ninvalid identifier 'NOSUCH'
+declare n int; begin fetch n into n; return n; end
+=> ERR 904 42000 SQL compilation error: error line 1 at position 27\ninvalid identifier 'N'
+declare r resultset; n int; begin r := (select a from rt); fetch r into n; return n; end
+=> ERR 904 42000 SQL compilation error: error line 1 at position 65\ninvalid identifier 'R'
+declare c cursor for select a from rt order by a; n int; begin open c using (n); fetch c into n; return n; end
+=> [[1]] NUMBER(38,0)
+declare c cursor for select a from rt where a = ? or a = ? order by a; n int := 3; m int := 2; begin open c using (n, m); fetch c into n; return n; end
+=> [[2]] NUMBER(38,0)
+declare c cursor for select a from rt where a = ?; begin for x in c do return x.a; end for; end
+=> ERR 2049 42601 Uncaught exception of type 'STATEMENT_ERROR' on line 1 at position 57 : SQL compilation error: error line 1 at position 27\nBind variable ? not set.
+declare r resultset; begin r := (select 1 as v); exception when other then return table(r); end
+=> [[null]] VARCHAR(134217728)
+declare r resultset; begin r := (select 1 as v); select 1/0; exception when other then return table(r); end
+=> [[1]] NUMBER(1,0)
+begin let r resultset := (select 1 as v); if (1 = 1) then return table(r); else return 5; end if; end
+=> [[1]] NUMBER(1,0)
+declare r resultset; begin r := (select a from rt order by a); let c cursor for r; let s varchar := ''; for x in c do s := s || x.a; end for; for x in r do s := s || x.a; end for; return s; end
+=> [["123"]] VARCHAR(134217728)
+
+declare c cursor for select a from rt order by a; n int; begin open c; begin let c resultset := (select 9); end; fetch c into n; return n; end
+=> [[1]] NUMBER(38,0)
+declare r int := 1; begin begin let r resultset := (select 1); end; r := r + 1; return r; end
+=> [[2]] NUMBER(38,0)
+declare c cursor for select a from rt; begin begin let c int := 3; return c; end; end
+=> [[3]] NUMBER(38,0)
+begin begin let c cursor for select a from rt; open c; end; begin let c int := 5; c := c + 1; return c; end; end
+=> [[6]] NUMBER(38,0)
+declare r resultset; begin r := (select a from rt order by a); begin let r int := 1; return table(r); end; end
+=> ERR 904 42000 SQL compilation error: error line 1 at position 85\ninvalid identifier 'R'
+declare r resultset; s varchar := ''; begin r := (select a from rt order by a); begin let r int := 1; for x in r do s := s || 'x'; end for; end; return s; end
+=> ERR 92234 P0000 Expression in variant for loop does not evaluate to an array or an object
+snowmock: ERR SNOWMOCK-0001 0A000 FOR over an array or an object is not supported by snowmock yet
+begin let r resultset := (select 1 a); select 1/0; exception when other then return table(r); end
+=> ERR 603 XX000 SQL execution internal error:\nProcessing aborted due to error 300010:3443530546; incident 2878594.
+snowmock: ERR SNOWMOCK-0001 0A000 R, which a LET of the block made, in a handler of it in a block of Snowflake Scripting is not supported by snowmock yet
+begin let c cursor for select a from rt order by a; select 1/0; exception when other then open c; for x in c do return x.a; end for; end
+=> ERR 603 XX000 SQL execution internal error:\nProcessing aborted due to error 300010:3443530546; incident 6028390.
+snowmock: ERR SNOWMOCK-0001 0A000 C, which a LET of the block made, in a handler of it in a block of Snowflake Scripting is not supported by snowmock yet
+begin select 1/0; let r resultset := (select 1 a); return 1; exception when other then return table(r); end
+=> ERR 603 XX000 SQL execution internal error:\nProcessing aborted due to error 300010:3443530546; incident 5302957.
+snowmock: ERR SNOWMOCK-0001 0A000 R, which a LET of the block made, in a handler of it in a block of Snowflake Scripting is not supported by snowmock yet
+declare c cursor for select '2024-01-05'::date as d; begin for x in c do let y := dateadd(day, 1, x.d); let w varchar := y; return w; end for; end
+=> [["2024-01-06 00:00:00.000"]] VARCHAR(134217728)
+declare c cursor for select '2024-01-05'::date as d; begin for x in c do let y := x.d + 1; return y; end for; end
+=> [["day 19728"]] DATE
+declare c cursor for select 3 as d; begin for x in c do let y := x.d + 1; y := 2.7; return y; end for; end
+=> [[3]] NUMBER(38,0)
+
+declare c cursor for select 1.50::number(5,2) as p; begin for x in c do let y := x.p + 1; let z := y; return z; end for; end
+=> [[3]] NUMBER(38,0)
+declare c cursor for select 1.50::number(5,2) as p; begin for x in c do let y := x.p + 1; let r varchar; select :y into :r; return r; end for; end
+=> [["3"]] VARCHAR(134217728)
+declare c cursor for select 1.50::number(5,2) as p; begin for x in c do let y := x.p * 2; y := 7.25; return y; end for; end
+=> [[7]] NUMBER(38,0)
+declare c cursor for select 1.50::number(5,2) as p; begin for x in c do let y := x.p * 1.5; y := 7.25; return y; end for; end
+=> [[7.25]] FLOAT
+declare c cursor for select 1.50::float as p; begin for x in c do let y := x.p + 1; y := 7.25; return y; end for; end
+=> [[7]] NUMBER(38,0)
+declare c cursor for select 'a' as p; begin for x in c do let y := x.p || 'b'; y := 7.25; return y; end for; end
+=> [["7.25"]] VARCHAR(134217728)
+declare v variant := 1.5; begin let y := v + 1; y := 7.25; return y; end
+=> [[7.25]] FLOAT
+declare v variant := 1.5; begin let y := v + 1; return y; end
+=> [[2.5]] FLOAT
+declare v variant := 1.5; begin let y := v + 1; let z := y; return z; end
+=> [[2.5]] FLOAT
+
+declare c cursor for select 'q'::varchar as s; begin for x in c do let y := coalesce(x.s, 'a'); return y; end for; end
+=> [["q"]] VARCHAR(134217728)
+snowmock: ERR SNOWMOCK-0001 0A000 a variable without a type whose first value has the type of a row's column is not supported by snowmock yet
+declare c cursor for select 2.5::number(5,2) as p; begin for x in c do let y := nvl(x.p, x.p); return y; end for; end
+=> ERR 92228 P0000 SQL compilation error: error line 1 at position 71\n variable 'Y' cannot have its type inferred from initializer
+snowmock: ERR SNOWMOCK-0001 0A000 a variable without a type whose first value has the type of a row's column is not supported by snowmock yet
+declare c cursor for select 2.5::number(5,2) as p; begin for x in c do let y := iff(true, x.p, 1); return y; end for; end
+=> [[2.5]] NUMBER(5,2)
+snowmock: ERR SNOWMOCK-0001 0A000 a variable without a type whose first value has the type of a row's column is not supported by snowmock yet
+declare c cursor for select '2024-01-05'::date as d; begin for x in c do let y := x.d + 1; y := 5; return y; end for; end
+=> [[5]] NUMBER(38,0)
+snowmock: ERR 1007 22023 Uncaught exception of type 'EXPRESSION_ERROR' on line 1 at position 96 : SQL compilation error:\ninvalid type [CAST(NUMBER(1,0) AS DATE)]
+declare c cursor for select '2024-01-05'::date as d; begin for x in c do let y := x.d + 1; let z := y; let t varchar; select :z into :t; return t; end for; end
+=> ERR 100038 22018 Uncaught exception of type 'EXPRESSION_ERROR' on line 1 at position 100 : Numeric value '2024-01-06' is not recognized
+snowmock: [["2024-01-06"]] VARCHAR(134217728)
+declare c cursor for select '2024-01-05'::date as d; begin for x in c do let y := x.d - 1; return y; end for; end
+=> [["day 19726"]] DATE
+declare c cursor for select '2.5' as s; begin for x in c do let y := x.s + 1; return y; end for; end
+=> [[3.5]] NUMBER(19,5)
+snowmock: [[3.5]] NUMBER(19,1)
+declare c cursor for select 2.5::number(5,2) as p; begin for x in c do let y := x.p + 1; return y; end for; end
+=> [[3.5]] NUMBER(6,2)
+declare c cursor for select 2.5::number(5,2) as p; begin for x in c do let y := round(x.p); return y; end for; end
+=> [[3]] NUMBER(6,0)
+declare c cursor for select 5::number(5,2) as p; begin for x in c do let y := x.p / 2; let t := y; return t; end for; end
+=> [[2.5]] FLOAT
+declare c cursor for select 5::number(5,2) as p; begin for x in c do let y := x.p + x.p; let t := y; y := 2.7; return y; end for; end
+=> [[3]] NUMBER(38,0)
+declare c cursor for select 5.5::number(5,2) as p; begin for x in c do let y := abs(x.p); let t varchar; select :y into :t; return t; end for; end
+=> [["6"]] VARCHAR(134217728)
+declare c cursor for select 5.5::number(5,2) as p; begin for x in c do let y := coalesce(x.p, 0); let t varchar; select :y into :t; return t; end for; end
+=> [["6"]] VARCHAR(134217728)
+declare c cursor for select 5.5::number(5,2) as p; begin for x in c do let y := round(x.p, 1); let t varchar; select :y into :t; return t; end for; end
+=> [["6"]] VARCHAR(134217728)
+declare n int := 3; c cursor for select 5.5::number(5,2) as p; begin for x in c do let y := x.p * n; let t varchar; select :y into :t; return t; end for; end
+=> [["17"]] VARCHAR(134217728)
+declare n number(5,2) := 3; c cursor for select 5.5::number(5,2) as p; begin for x in c do let y := x.p * n; let t varchar; select :y into :t; return t; end for; end
+=> [["16.5"]] VARCHAR(134217728)
+declare c cursor for select 5.5::number(5,2) as p; begin for x in c do let y := -x.p; let t varchar; select :y into :t; return t; end for; end
+=> [["-6"]] VARCHAR(134217728)

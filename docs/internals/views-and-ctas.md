@@ -67,7 +67,7 @@ Views:
 - A table and a view can't have one name (`001998`, `002002` for a rename), as on Snowflake. A catalog written by v0.14.13 or earlier can have both: a query then reads the table.
 - A temporary table hides a view and a table of its name, also one that a view names, as on Snowflake (recorded 2026-12-26).
 - Two relations of one `FROM` with the same last part, one of them a view (`FROM raw.orders, mart.orders`), can't be named by that part alone: `orders.id` is `SNOWMOCK-0001`. That goes for the `ON` of a join and the argument of a `FLATTEN` too, where the other relation comes later in the `FROM` and can't be meant. Snowflake's answer is not recorded. An error about a column of such a view can name it by its whole name in quotes.
-- A view that reads a sequence (`000904`) or staged files (`SNOWMOCK-0001`) can't be read here. Snowflake runs both. `GETVARIABLE` of an expression in a view is `SNOWMOCK-0001`.
+- A view that reads staged files can't be read here (`SNOWMOCK-0001`); Snowflake runs it. A `MERGE` whose source reads a sequence through a view or a function is `SNOWMOCK-0001`. `GETVARIABLE` of an expression in a view is `SNOWMOCK-0001`.
 - A `TEMPORARY` view is like any view: every session sees it, and it outlives its session.
 - A secure view is read like any view. A recursive view (`CREATE RECURSIVE VIEW`), a view with a policy or tag clause, and a reference with `SAMPLE`, `AT` or `BEFORE` are `SNOWMOCK-0001`. Snowflake runs the first and the last. Materialized views are still stored only.
 - What only snowmock can't do in a view keeps its `SNOWMOCK-` code, with the view's name in front of the message.

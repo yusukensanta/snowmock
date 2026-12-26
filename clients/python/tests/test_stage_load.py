@@ -49,7 +49,7 @@ def test_copy_goes_on_after_errors(cur, tmp_path):
     errors = rows("VALIDATION_MODE = RETURN_ERRORS")
     assert [(e["LINE"], e["CODE"], e["REJECTED_RECORD"]) for e in errors] == [
         (2, 100038, "x,Grace,1906-12-09\n"),
-        (3, 100040, "3,Edsger,someday\n"),
+        (3, 100040, "3,Edsger,someday"),
     ]
     (skipped,) = rows("ON_ERROR = SKIP_FILE")
     assert (skipped["status"], skipped["rows_loaded"], skipped["errors_seen"]) == ("LOAD_FAILED", 0, 2)
