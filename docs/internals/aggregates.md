@@ -33,9 +33,11 @@ All of these were recorded on 2026-12-26 (#652).
 - `snowmock-exec` (`collecting.rs`) checks and converts the arguments once their types are known (`prepare`), before the pass for semi-structured values.
 - One accumulator keeps the rows of a group with their keys as bytes that order like them. `MAX_BY` keeps only the best rows, `MODE` one row and a count for each value. Its state is three lists (values, keys, counts), which the engine merges when it has collected parts of a group apart.
 - `ARRAY_UNION_AGG` is in `variant/array_union.rs`, and the two events are window functions of their own in `events.rs`. `snowmock-sql` writes `RATIO_TO_REPORT` as the division.
+- **`GROUP BY` keys that differ only by their casts** (`v::INT, v::FLOAT`) get names of their own: `snowmock-sql` wraps them in `snowmock_named_key`, which the engine names with the casts (`group_keys.rs`, #671).
 
 ## Differences
 
+- Two keys that are one value written two ways (`i::INT, i::NUMBER(38,0)`) fail (`000904`); Snowflake groups by it once.
 - The `APPROX_…` functions and `HLL` are exact. Snowflake estimates for many values, and gives values that occur equally often in an order of its own.
 - `SKEW` and `KURTOSIS` can differ from Snowflake from the 12th digit on.
 - A `VARIANT` in `BITAND_AGG` and its like counts as a string from a column for the digits, so the result is a `NUMBER(13,0)`, on Snowflake `NUMBER(2,0)`.

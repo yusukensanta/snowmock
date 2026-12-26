@@ -39,6 +39,7 @@ mod functions;
 mod generic;
 mod getnextval;
 pub mod grant;
+mod group_keys;
 mod identifier_fn;
 mod ignored;
 mod insert_multi;
@@ -94,6 +95,7 @@ pub use functions::{
 };
 pub use generic::ObjectAlter;
 pub use getnextval::PER_ROW;
+pub use group_keys::NAMED_KEY;
 pub use identifier_fn::{Given, Named, resolve_identifiers};
 pub use insert_multi::{IntoRows, MultiInsert, MultiInto, MultiRows, SOURCE_ROWS};
 pub use key_options::KeyOptions;
