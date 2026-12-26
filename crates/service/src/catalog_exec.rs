@@ -249,6 +249,21 @@ fn rename_column(
     Ok(Some((old, to)))
 }
 
+/// A file from before column ids has its columns by name alone, so such a
+/// column can't get another one.
+fn check_stored_by_id(
+    partitions: &[PartitionMeta],
+    renamed: Option<&(String, String)>,
+) -> SfResult<()> {
+    let mut stored = partitions.iter().flat_map(|p| &p.columns);
+    if renamed.is_some_and(|(old, _)| stored.any(|c| c.id == 0 && c.name == *old)) {
+        return Err(SfError::not_supported(
+            "RENAME COLUMN of a table with data written before columns had ids",
+        ));
+    }
+    Ok(())
+}
+
 /// `ALTER TABLE … DROP COLUMN`. A key goes with any of its columns (recorded
 /// 2026-12-25).
 fn drop_columns(table: &mut Table, names: Vec<String>, if_exists: bool) -> SfResult<()> {
@@ -1857,6 +1872,27 @@ impl CatalogExec<'_> {
         Ok(())
     }
 
+    /// Writes back the table that was `old` before an `ALTER TABLE`, and has
+    /// what refers to it follow. `names` are a key's and a column's, each the
+    /// old one and the new one.
+    fn store_altered(
+        &mut self,
+        [d, s, t]: [String; 3],
+        mut table: Table,
+        [key, column]: [Option<(String, String)>; 2],
+        replaced: Option<Renamed>,
+    ) -> SfResult<()> {
+        table.changed = Some(self.changed());
+        let mut renamed = Renamed::new([d.clone(), s.clone(), t.clone()], &table, key);
+        renamed.column = column;
+        self.store.update_table((&d, &s, &t), table)?;
+        let moved = renamed.new != renamed.old || renamed.key.is_some() || renamed.column.is_some();
+        for renamed in moved.then_some(renamed).into_iter().chain(replaced) {
+            self.store.follow_renamed(&renamed)?;
+        }
+        Ok(())
+    }
+
     fn alter_table(
         &mut self,
         name: &ObjName,
@@ -1926,7 +1962,10 @@ impl CatalogExec<'_> {
                     column,
                     to,
                     if_exists,
-                } => renamed_column = rename_column(&mut table, &column, to, if_exists)?,
+                } => {
+                    renamed_column = rename_column(&mut table, &column, to, if_exists)?;
+                    check_stored_by_id(&partitions, renamed_column.as_ref())?;
+                }
                 TableChange::RenameConstraint { old, new } => {
                     constraint::rename(&mut table, &old, &new)?;
                     renamed = Some((old, new));
@@ -1963,14 +2002,8 @@ impl CatalogExec<'_> {
                 "SQL compilation error:\ncannot drop all the columns of a table",
             ));
         }
-        table.changed = Some(self.changed());
-        let mut renamed = Renamed::new([d.clone(), s.clone(), t.clone()], &table, renamed);
-        renamed.column = renamed_column;
-        self.store.update_table((&d, &s, &t), table)?;
-        let moved = renamed.new != renamed.old || renamed.key.is_some() || renamed.column.is_some();
-        for renamed in moved.then_some(renamed).into_iter().chain(replaced) {
-            self.store.follow_renamed(&renamed)?;
-        }
+        let names = [renamed, renamed_column];
+        self.store_altered([d, s, t], table, names, replaced)?;
         Ok(Output::status(SUCCESS))
     }
 

@@ -228,6 +228,11 @@ mod tests {
         assert_eq!(found, ["F|P2|OTHER", "P|PKID|P2"]);
         let primary = "table_name column_name";
         assert_eq!(s.show("show primary keys in table t", primary), ["T|B"]);
+        // `UNDROP` brings no foreign key back, so none keeps an old name.
+        s.run("drop table f");
+        s.run("alter table p rename column pkid to id");
+        s.run("undrop table f");
+        assert_eq!(s.show("show imported keys in table f", names).len(), 0);
     }
 
     #[test]
