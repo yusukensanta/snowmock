@@ -2335,7 +2335,7 @@ fn replaced(
     };
     let variable = |name: &str| {
         variables.get(name).map(|v| match &v.value {
-            Value::Text(text) => Some(text.to_string()),
+            Value::Text(text) => Some(text.clone()),
             _ => None,
         })
     };

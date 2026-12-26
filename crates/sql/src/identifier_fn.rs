@@ -342,7 +342,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(named.sql, "select a from \"DB\".\"t 1\" x where b = ?");
-        assert!(named.binds.is_empty());
+        assert_eq!(named.binds, Vec::<usize>::new());
         for (name, code, message) in [
             ("n", "000904", "invalid identifier '$N'"),
             ("bad", "000904", "invalid identifier '$BAD'"),

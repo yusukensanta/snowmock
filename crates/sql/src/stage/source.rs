@@ -428,7 +428,9 @@ pub fn resolve_staged_arguments(sql: &str, given: Given<'_>) -> SfResult<Option<
             match value {
                 Some(text) => {
                     let text = text.replace('\\', "\\\\").replace('\'', "''");
-                    out.push_str(&format!("'{text}'"));
+                    out.push('\'');
+                    out.push_str(&text);
+                    out.push('\'');
                 }
                 // A variable that holds no string is ignored.
                 None => out.push_str("NULL"),
