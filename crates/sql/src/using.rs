@@ -798,6 +798,12 @@ impl Rewriter<'_> {
             around: 0,
             inner: Vec::new(),
         };
+        if one_key.is_hidden(&select.projection)
+            || one_key.is_hidden(&select.having)
+            || one_key.is_hidden(&select.qualify)
+        {
+            one_key.take_grouped(&select.group_by);
+        }
         one_key.put(&mut select.group_by);
         one_key.put(&mut select.having);
         one_key.put(&mut select.qualify);
@@ -1854,13 +1860,82 @@ impl Visitor for Qualified<'_> {
 struct OneKey {
     /// Each column by its full name, and the one that stands for it.
     keys: Vec<(Vec<String>, Expr)>,
-    /// How many aggregate functions are around: what is in them needn't be grouped.
+    /// How many aggregate functions of the query itself are around: what is in them
+    /// needn't be grouped.
     around: usize,
     /// The names of the tables in each subquery around, which hide those of the keys.
     inner: Vec<BTreeSet<String>>,
 }
 
 impl OneKey {
+    /// Whether `node` has a place that the columns can't be put in: a subquery with a
+    /// table of the same name, or `OBJECT_CONSTRUCT(t.*)`, which is written out later.
+    fn is_hidden(&self, node: &impl Visit) -> bool {
+        struct Hidden<'k>(&'k OneKey);
+        impl Visitor for Hidden<'_> {
+            type Break = ();
+
+            fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
+                let mut names = TableNames(BTreeSet::new());
+                let _ = Visit::visit(query, &mut names);
+                let mut keys = self.0.keys.iter().filter_map(|(_, one)| table_of(one));
+                if keys.any(|table| names.0.contains(table)) {
+                    return ControlFlow::Break(());
+                }
+                ControlFlow::Continue(())
+            }
+
+            fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+                match expr {
+                    Expr::Function(f)
+                        if parts(&f.name)
+                            .last()
+                            .is_some_and(|name| name.starts_with("object_construct")) =>
+                    {
+                        ControlFlow::Break(())
+                    }
+                    _ => ControlFlow::Continue(()),
+                }
+            }
+        }
+        !self.keys.is_empty() && node.visit(&mut Hidden(self)).is_break()
+    }
+
+    /// Lets the first of equal columns that `group_by` names stand for the others, so
+    /// that a query with one of them only stays as it is.
+    fn take_grouped(&mut self, group_by: &GroupByExpr) {
+        let mut taken: Vec<Expr> = Vec::new();
+        let _ = sqlparser::ast::visit_expressions(group_by, |expr| {
+            if let Some(at) = self.find(expr)
+                && !taken.contains(&self.keys[at].1)
+            {
+                let one = std::mem::replace(&mut self.keys[at].1, expr.clone());
+                for (_, other) in &mut self.keys {
+                    if *other == one {
+                        *other = expr.clone();
+                    }
+                }
+                taken.push(expr.clone());
+            }
+            ControlFlow::<()>::Continue(())
+        });
+    }
+
+    /// The place of the column `expr` among the keys.
+    fn find(&self, expr: &Expr) -> Option<usize> {
+        let Expr::CompoundIdentifier(ids) = expr else {
+            return None;
+        };
+        self.keys.iter().position(|(name, _)| {
+            name.len() >= ids.len()
+                && name
+                    .iter()
+                    .rev()
+                    .zip(ids.iter().rev())
+                    .all(|(n, id)| *n == id.value)
+        })
+    }
+
     fn put(&mut self, node: &mut impl VisitMut) {
         if !self.keys.is_empty() {
             let _ = node.visit(self);
@@ -1875,6 +1950,14 @@ impl OneKey {
         };
         matches!(expr, Expr::Function(f)
             if f.over.is_none() && crate::aliases::is_aggregate(f) && !grouping(f))
+    }
+}
+
+/// The table that a qualified column names.
+fn table_of(expr: &Expr) -> Option<&str> {
+    match expr {
+        Expr::CompoundIdentifier(ids) => ids.iter().rev().nth(1).map(|id| id.value.as_str()),
+        _ => None,
     }
 }
 
@@ -1915,30 +1998,20 @@ impl VisitorMut for OneKey {
     }
 
     fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
-        self.around += usize::from(Self::is_around(expr));
+        self.around += usize::from(self.inner.is_empty() && Self::is_around(expr));
         ControlFlow::Continue(())
     }
 
     fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
-        self.around -= usize::from(Self::is_around(expr));
-        if let Expr::CompoundIdentifier(ids) = &*expr
-            && self.around == 0
-            && let Some((_, one)) = self.keys.iter().find(|(name, _)| {
-                name.len() >= ids.len()
-                    && name
-                        .iter()
-                        .rev()
-                        .zip(ids.iter().rev())
-                        .all(|(n, id)| *n == id.value)
-            })
+        self.around -= usize::from(self.inner.is_empty() && Self::is_around(expr));
+        if self.around == 0
+            && let Some(at) = self.find(expr)
         {
-            let table = |expr: &Expr| match expr {
-                Expr::CompoundIdentifier(ids) => ids.iter().rev().nth(1).map(|id| id.value.clone()),
-                _ => None,
-            };
-            let hidden = [table(expr), table(one)].into_iter().flatten();
-            let mut hidden = hidden.filter(|name| self.inner.iter().any(|i| i.contains(name)));
-            if hidden.next().is_none() {
+            let one = &self.keys[at].1;
+            let is_inner = |name: &str| self.inner.iter().any(|inner| inner.contains(name));
+            let hidden =
+                table_of(expr).is_some_and(is_inner) || table_of(one).is_some_and(is_inner);
+            if !hidden {
                 *expr = one.clone();
             }
         }
