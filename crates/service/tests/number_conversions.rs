@@ -148,3 +148,17 @@ fn a_double_in_a_variant_is_rounded_as_a_float() {
         assert_eq!(texts(&svc, &token, &sql), [number], "{value}");
     }
 }
+
+/// A double that doesn't fit its column fails as one with few digits does.
+#[test]
+fn a_double_in_a_variant_that_does_not_fit_a_column() {
+    let (svc, token) = session();
+    svc.execute(&token, "create table d.public.small (a number(5,2))")
+        .map_err(|e| e.error)
+        .unwrap();
+    for value in ["1000.1", "999.999", "-999.996", "1000.5"] {
+        let sql = format!("insert into d.public.small select to_variant({value}::float)");
+        let error = svc.execute(&token, &sql).err().map(|e| e.error.code);
+        assert_eq!(error.as_deref(), Some("100046"), "{value}");
+    }
+}

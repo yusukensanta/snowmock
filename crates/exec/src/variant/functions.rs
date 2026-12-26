@@ -447,7 +447,15 @@ fn exact(v: f64) -> String {
     }
     // No double has more than 1074 digits after the point.
     let text = format!("{v:.1100}");
-    text.trim_end_matches('0').trim_end_matches('.').to_string()
+    // Rounding looks at the first digit that is dropped only, and no scale
+    // keeps more than 37.
+    let end = text
+        .find('.')
+        .map_or(text.len(), |at| text.len().min(at + 39));
+    text[..end]
+        .trim_end_matches('0')
+        .trim_end_matches('.')
+        .to_string()
 }
 
 /// `100046`: a number that no `NUMBER` holds.
@@ -508,6 +516,15 @@ fn nanos(number: Number) -> Option<i64> {
 /// `100046`: whether `text`, rounded to `NUMBER(precision, scale)`, has too
 /// many digits.
 fn too_many_digits(text: &str, precision: u8, scale: u8) -> Option<SfError> {
+    // A double has more digits than a number literal can; rounding needs only
+    // the first one dropped.
+    let text = match text.split_once('.') {
+        Some((whole, fraction)) if whole.len() + fraction.len() > 38 => {
+            let keep = fraction.len().min(usize::from(scale) + 1);
+            &text[..whole.len() + 1 + keep]
+        }
+        _ => text,
+    };
     let Value::Number { unscaled, scale: s } = Value::numeric_literal(text)? else {
         return None;
     };
