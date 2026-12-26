@@ -2107,12 +2107,7 @@ impl CatalogExec<'_> {
         )];
         let stage = self.stage(&location, user, "INFER_SCHEMA")?;
         let format = self.format_of(Some(&OptionValue::Options(format)), &stage)?;
-        let FileFormat::Parquet(ParquetOptions {
-            binary_as_text,
-            logical_types,
-            ..
-        }) = file_format(&format)?
-        else {
+        let FileFormat::Parquet(options) = file_format(&format)? else {
             return Err(SfError::not_supported(
                 "INFER_SCHEMA for files that are not Parquet",
             ));
@@ -2123,7 +2118,7 @@ impl CatalogExec<'_> {
         let count = files.len();
         for (file, bytes) in &mut files {
             let name = stage.path(&file.file);
-            let logical = logical_types == Some(true);
+            let logical = options.logical();
             let schema = parquet_schema(std::mem::take(bytes), logical).ok_or_else(|| {
                 SfError::not_supported(format!(
                     "INFER_SCHEMA from a file that can't be read as Parquet ('{name}')"
@@ -2131,7 +2126,7 @@ impl CatalogExec<'_> {
             })?;
             for (order, field) in schema.fields().iter().enumerate() {
                 let ty =
-                    load::parquet_type(field.data_type(), binary_as_text).ok_or_else(|| {
+                    load::parquet_type(field.data_type()).ok_or_else(|| {
                         SfError::not_supported(format!(
                             "INFER_SCHEMA of the Parquet column '{}' of type {} ('{name}')",
                             field.name(),
@@ -4555,7 +4550,6 @@ pub(crate) mod tests {
 
         for options in [
             "MATCH_BY_COLUMN_NAME = SOMETIMES",
-            "FILE_FORMAT = (TYPE = PARQUET USE_LOGICAL_TYPE = FALSE) MATCH_BY_COLUMN_NAME = CASE_SENSITIVE",
             "FILE_FORMAT = (TYPE = PARQUET COMPRESSION = LZO) MATCH_BY_COLUMN_NAME = CASE_SENSITIVE",
             "FILE_FORMAT = (TYPE = PARQUET SKIP_HEADER = 1) MATCH_BY_COLUMN_NAME = CASE_SENSITIVE",
             "FILE_FORMAT = (TYPE = ORC) MATCH_BY_COLUMN_NAME = CASE_SENSITIVE",
@@ -5100,7 +5094,7 @@ pub(crate) mod tests {
             "alter session set date_input_format = 'YYYY-DD-MM' time_input_format = 'HH24.MI.SS' \
              timestamp_input_format = 'DD.MM.YYYY HH24:MI:SS'",
         );
-        let parquet = "FILE_FORMAT = (TYPE = PARQUET) FORCE = TRUE";
+        let parquet = "FILE_FORMAT = (TYPE = PARQUET USE_LOGICAL_TYPE = TRUE) FORCE = TRUE";
         let sources = [
             format!("@s/d.parquet {parquet} MATCH_BY_COLUMN_NAME = CASE_INSENSITIVE"),
             format!("(SELECT $1:D, $1:T, $1:N, $1:S FROM @s/d.parquet) {parquet}"),

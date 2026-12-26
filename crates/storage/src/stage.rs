@@ -24,7 +24,7 @@ use std::sync::Arc;
 use arrow::array::{RecordBatch, RecordBatchOptions};
 use arrow::datatypes::{DataType, Schema, SchemaRef};
 use parquet::arrow::arrow_reader::{ArrowReaderOptions, ParquetRecordBatchReaderBuilder};
-use parquet::basic::{ConvertedType, LogicalType, TimeUnit};
+use parquet::basic::{LogicalType, TimeUnit};
 
 use futures::TryStreamExt;
 use md5::{Digest, Md5};
@@ -345,14 +345,15 @@ impl StageStore {
     }
 }
 
-/// The rows of a staged Parquet file, as Arrow record batches. Without
-/// `logical_types` (`USE_LOGICAL_TYPE`), a timestamp that has only the older
-/// annotation, as Snowflake writes it, is the wall clock that it holds and not
-/// an instant (recorded 2026-12-26). `None` when the bytes are not a Parquet
-/// file.
+/// The rows of a staged Parquet file, as Arrow record batches, for columns
+/// that are loaded as they are. Without `logical_types` (`USE_LOGICAL_TYPE`),
+/// Snowflake knows only the older annotations (recorded 2026-12-26): a time or
+/// timestamp that has only the newer logical type is the number in the file,
+/// and a timestamp in UTC is the wall clock that it holds, not an instant.
+/// `None` when the bytes are not a Parquet file.
 #[must_use]
 pub fn read_parquet(bytes: Vec<u8>, logical_types: bool) -> Option<Vec<RecordBatch>> {
-    let builder = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(bytes)).ok()?;
+    let builder = as_written(bytes)?;
     let schema = typed_schema(&builder, logical_types);
     let batches = builder.build().ok()?.collect::<Result<Vec<_>, _>>().ok()?;
     batches
@@ -360,7 +361,14 @@ pub fn read_parquet(bytes: Vec<u8>, logical_types: bool) -> Option<Vec<RecordBat
         .map(|batch| {
             let columns = batch.columns().iter().zip(schema.fields());
             let columns = columns
-                .map(|(column, field)| arrow::compute::cast(column, field.data_type()))
+                .map(|(column, field)| match column.data_type() {
+                    // Arrow casts this only to a number of its own width.
+                    DataType::Time32(_) if *field.data_type() == DataType::Int64 => {
+                        let number = arrow::compute::cast(column, &DataType::Int32)?;
+                        arrow::compute::cast(&number, &DataType::Int64)
+                    }
+                    _ => arrow::compute::cast(column, field.data_type()),
+                })
                 .collect::<Result<Vec<_>, _>>()?;
             // Also for a file without columns, which has rows all the same.
             let rows = RecordBatchOptions::new().with_row_count(Some(batch.num_rows()));
@@ -370,29 +378,40 @@ pub fn read_parquet(bytes: Vec<u8>, logical_types: bool) -> Option<Vec<RecordBat
         .ok()
 }
 
+/// A reader of a file as the file itself describes its columns, without the
+/// Arrow types that its writer may have noted beside that.
+fn as_written(bytes: Vec<u8>) -> Option<ParquetRecordBatchReaderBuilder<bytes::Bytes>> {
+    let options = ArrowReaderOptions::new().with_skip_arrow_metadata(true);
+    let bytes = bytes::Bytes::from(bytes);
+    ParquetRecordBatchReaderBuilder::try_new_with_options(bytes, options).ok()
+}
+
+/// Whether a column is a time or timestamp that only readers of the newer
+/// logical types know: one that isn't in UTC, or in nanoseconds.
+fn only_logical(ty: Option<&LogicalType>) -> bool {
+    matches!(ty, Some(LogicalType::Time(time) | LogicalType::Timestamp(time))
+        if !time.is_adjusted_to_u_t_c || time.unit == TimeUnit::NANOS)
+}
+
 /// The Arrow schema of the file of `builder` as [`read_parquet`] reads it.
 fn typed_schema(
     builder: &ParquetRecordBatchReaderBuilder<bytes::Bytes>,
     logical_types: bool,
 ) -> SchemaRef {
     let schema = builder.schema();
+    if logical_types {
+        return schema.clone();
+    }
     let written = builder.parquet_schema().root_schema().get_fields();
     let fields = schema.fields().iter().zip(written).map(|(field, written)| {
-        let older = written.is_primitive()
-            && written.get_basic_info().logical_type_ref().is_none()
-            && matches!(
-                written.get_basic_info().converted_type(),
-                ConvertedType::TIMESTAMP_MILLIS | ConvertedType::TIMESTAMP_MICROS
-            );
-        match field.data_type() {
-            DataType::Timestamp(unit, Some(_)) if older && !logical_types => Arc::new(
-                field
-                    .as_ref()
-                    .clone()
-                    .with_data_type(DataType::Timestamp(*unit, None)),
-            ),
-            _ => field.clone(),
-        }
+        let number =
+            written.is_primitive() && only_logical(written.get_basic_info().logical_type_ref());
+        let ty = match field.data_type() {
+            _ if number => DataType::Int64,
+            DataType::Timestamp(unit, Some(_)) => DataType::Timestamp(*unit, None),
+            _ => return field.clone(),
+        };
+        Arc::new(field.as_ref().clone().with_data_type(ty))
     });
     Arc::new(Schema::new(fields.collect::<Vec<_>>()))
 }
@@ -405,13 +424,7 @@ fn typed_schema(
 /// `None` when the bytes are not a Parquet file.
 #[must_use]
 pub fn read_parquet_values(bytes: Vec<u8>) -> Option<(Vec<RecordBatch>, Vec<bool>)> {
-    let options = ArrowReaderOptions::new().with_skip_arrow_metadata(true);
-    let bytes = bytes::Bytes::from(bytes);
-    let reader = ParquetRecordBatchReaderBuilder::try_new_with_options(bytes, options).ok()?;
-    let only_logical = |ty: Option<&LogicalType>| {
-        matches!(ty, Some(LogicalType::Time(time) | LogicalType::Timestamp(time))
-            if !time.is_adjusted_to_u_t_c || time.unit == TimeUnit::NANOS)
-    };
+    let reader = as_written(bytes)?;
     let columns = reader.parquet_schema().columns().iter();
     let numbers = columns
         .map(|c| only_logical(c.logical_type_ref()))
@@ -425,8 +438,7 @@ pub fn read_parquet_values(bytes: Vec<u8>) -> Option<(Vec<RecordBatch>, Vec<bool
 /// file.
 #[must_use]
 pub fn parquet_schema(bytes: Vec<u8>, logical_types: bool) -> Option<SchemaRef> {
-    let builder = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(bytes)).ok()?;
-    Some(typed_schema(&builder, logical_types))
+    Some(typed_schema(&as_written(bytes)?, logical_types))
 }
 
 /// `batch` as the bytes of a Parquet file.

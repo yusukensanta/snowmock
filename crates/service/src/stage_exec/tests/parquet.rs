@@ -589,7 +589,8 @@ fn a_typed_column_takes_what_a_variant_would() {
         ("ts_utc", "date", "\"2026-12-25 06:07:08.123\"", "DATE"),
     ] {
         let want = format!("100071 Failed to cast variant value {value} to {to}");
-        assert_eq!(loaded(&f, column, ty, ""), want, "{column} into {ty}");
+        let got = loaded(&f, column, ty, "use_logical_type = true");
+        assert_eq!(got, want, "{column} into {ty}");
     }
 }
 
@@ -601,14 +602,14 @@ fn a_varchar_column_gets_the_text_of_the_value() {
         ("whole", "", "3"),
         ("f32", "", "0.1000000015"),
         ("dec", "", "12.5"),
-        ("ts_us", "", "2026-12-25 06:07:08.123"),
+        ("ts_us", "use_logical_type = true", "2026-12-25 06:07:08.123"),
         ("ts_utc", "", "2026-12-25 06:07:08.123"),
         (
             "ts_utc",
             "use_logical_type = true",
             "2026-12-24 22:07:08.123 -0800",
         ),
-        ("time_us", "", "01:02:03"),
+        ("time_us", "use_logical_type = true", "01:02:03"),
     ] {
         assert_eq!(
             loaded(&f, column, "varchar", options),
@@ -665,4 +666,80 @@ fn input_formats_do_not_change_a_converted_value() {
     assert_eq!(ntz, "2026-12-24 22:07:08.123");
     let ltz = loaded(&f, "ts_utc", "timestamp_ltz(3)", "use_logical_type = true");
     assert_eq!(ltz, "2026-12-24 22:07:08.123 -0800");
+}
+
+/// The names and types that `INFER_SCHEMA` lists for the file of [`types`].
+fn inferred(f: &Fixture, format: &str) -> Vec<String> {
+    let sql = format!(
+        "SELECT COLUMN_NAME, TYPE FROM TABLE(INFER_SCHEMA(LOCATION => '@p/types', \
+         FILE_FORMAT => '{format}'))"
+    );
+    f.texts(&sql).iter().map(|row| row.join(" ")).collect()
+}
+
+/// Recorded on 2026-12-25 and -26, with a file that pyarrow wrote.
+#[test]
+fn infer_schema_gives_the_types_that_snowflake_gives() {
+    let f = staged();
+    f.run("create file format plain type = parquet");
+    let expected = |time: &str, ts: &str, utc: &str, ns: &str| {
+        [
+            "u64 NUMBER(38, 0)".to_string(),
+            "f32 REAL".into(),
+            "whole REAL".into(),
+            "dec NUMBER(10, 2)".into(),
+            "s TEXT".into(),
+            "date DATE".into(),
+            format!("time_us {time}"),
+            format!("ts_us {ts}"),
+            format!("ts_utc {utc}"),
+            format!("ts_ns {ns}"),
+            "bin BINARY".into(),
+            "b BOOLEAN".into(),
+        ]
+    };
+    let number = "NUMBER(38, 0)";
+    assert_eq!(
+        inferred(&f, "plain"),
+        expected(number, number, "TIMESTAMP_NTZ", number)
+    );
+    let ntz = "TIMESTAMP_NTZ";
+    assert_eq!(
+        inferred(&f, "logical"),
+        expected("TIME", ntz, "TIMESTAMP_LTZ", ntz)
+    );
+}
+
+/// Without `USE_LOGICAL_TYPE` a time or timestamp of only the newer logical
+/// type is the file's number, and one in UTC is its wall clock (recorded
+/// 2026-12-26).
+#[test]
+fn without_logical_types_a_column_gets_what_the_file_says() {
+    let f = staged();
+    let micros = MICROS.to_string();
+    for column_type in ["number", "varchar"] {
+        assert_eq!(loaded(&f, "ts_us", column_type, ""), micros, "{column_type}");
+    }
+    assert_eq!(loaded(&f, "time_us", "varchar", ""), "3723500000");
+    assert_eq!(
+        loaded(&f, "time_us", "time", ""),
+        "100071 Failed to cast variant value 3723500000 to TIME"
+    );
+    assert_eq!(
+        loaded(&f, "ts_utc", "timestamp_ltz(3)", ""),
+        "2026-12-25 06:07:08.123 -0800"
+    );
+    let on = "use_logical_type = true";
+    assert_eq!(loaded(&f, "time_us", "time", on), "01:02:03");
+    assert_eq!(
+        loaded(&f, "ts_us", "timestamp_ntz(3)", on),
+        "2026-12-25 06:07:08.123"
+    );
+}
+
+#[test]
+fn a_boolean_is_one_or_zero_in_a_number_column() {
+    let f = staged();
+    assert_eq!(loaded(&f, "b", "number", ""), "1");
+    assert_eq!(loaded(&f, "b", "float", ""), "1");
 }
