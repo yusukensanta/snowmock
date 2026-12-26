@@ -276,6 +276,7 @@ macro_rules! recorded {
 }
 
 recorded! {
+    any_value_variant
     array_compact
     binary
     binary_functions
