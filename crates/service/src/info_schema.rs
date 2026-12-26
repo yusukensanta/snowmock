@@ -23,7 +23,7 @@ use crate::grant_exec::{role_grants, roles_of};
 const PUBLIC_ROLE: &str = "PUBLIC";
 
 /// Snowflake's error for a name in a query that is no table and no view.
-fn missing(name: &ObjName) -> SfError {
+pub(crate) fn missing(name: &ObjName) -> SfError {
     SfError::new(
         "002003",
         "42S02",

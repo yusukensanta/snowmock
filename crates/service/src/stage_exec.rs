@@ -8,6 +8,7 @@
 //! driver where to upload to or download from, and the transfer goes over
 //! HTTP through [`Service::stage_put`] and [`Service::stage_read`].
 
+mod binds;
 mod format_name;
 mod header;
 mod on_error;
@@ -2508,9 +2509,15 @@ pub(crate) fn transaction(
             txn.rollback(exec.store)?;
             done()
         }
+        // Unlike other DDL these don't end a transaction (recorded
+        // 2026-12-26). Drivers create a stage for large array binds, which may
+        // be in the middle of one.
+        Compiled::CreateObject { ty, .. } if matches!(ty.name, "STAGE" | "FILE FORMAT") => Ok(None),
         Compiled::CreateDatabase { .. }
         | Compiled::CreateSchema { .. }
         | Compiled::CreateTable { .. }
+        | Compiled::CreateTableAs { .. }
+        | Compiled::CreateTableLike { .. }
         | Compiled::CreateObject { .. }
         | Compiled::AlterTable { .. }
         | Compiled::AlterObject { .. }
@@ -2687,6 +2694,7 @@ impl Service {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 pub(crate) mod tests {
+    mod binds;
     mod parquet;
     mod query;
 

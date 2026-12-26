@@ -222,6 +222,16 @@ struct Scanner<'a> {
 }
 
 impl<'a> Scanner<'a> {
+    /// At the start of a statement.
+    fn new(text: &'a str) -> Self {
+        Self {
+            text,
+            pos: 0,
+            stored: false,
+            binds: 0,
+        }
+    }
+
     fn rest(&self) -> &'a str {
         &self.text[self.pos..]
     }
@@ -244,8 +254,9 @@ impl<'a> Scanner<'a> {
                 self.pos += c.len_utf8();
             } else if rest.starts_with("--") || rest.starts_with("//") {
                 self.pos += rest.find('\n').unwrap_or(rest.len());
-            } else if rest.starts_with("/*") {
-                self.pos += rest.find("*/").map_or(rest.len(), |end| end + 2);
+            } else if let Some(comment) = rest.strip_prefix("/*") {
+                // `/*/` opens a comment and doesn't close it.
+                self.pos += comment.find("*/").map_or(rest.len(), |end| end + 4);
             } else {
                 return;
             }
@@ -720,7 +731,8 @@ pub fn object_name(text: &str) -> SfResult<ObjName> {
     Ok(name)
 }
 
-/// A local path at the cursor: `file://...` up to whitespace, or in quotes.
+/// A local path at the cursor: `file://...` up to whitespace, or in quotes. A
+/// location in quotes can follow without a space, as the Node.js driver has it.
 fn file_url(s: &mut Scanner<'_>, statement: &str) -> SfResult<String> {
     s.skip();
     let url = if s.peek_char() == Some('\'') {
@@ -733,7 +745,11 @@ fn file_url(s: &mut Scanner<'_>, statement: &str) -> SfResult<String> {
         s.pos += end + 1;
         rest[..end].to_string()
     } else {
-        s.take_while(|c| !c.is_whitespace()).to_string()
+        let rest = s.rest();
+        let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        let end = rest[..end].find("'@").unwrap_or(end);
+        s.pos += end;
+        rest[..end].to_string()
     };
     if url.starts_with("file://") {
         Ok(url)
@@ -967,6 +983,12 @@ fn copy_item(s: &mut Scanner<'_>) -> SfResult<(CopyItem, bool)> {
             };
             if let Some(more) = more {
                 let expr = limits::unnamed_item(&text)?;
+                // `*` would stand for whatever snowmock has read of the files.
+                if limits::parse_expr(&expr).is_ok_and(|e| crate::star::is_in(&e)) {
+                    return Err(SfError::not_supported(
+                        "a * as the argument of a function in a COPY transformation",
+                    ));
+                }
                 return Ok((CopyItem { expr, reads, field }, more));
             }
             text.push_str(&s.text[start..s.pos]);
@@ -1109,15 +1131,21 @@ fn infer_schema(s: &mut Scanner<'_>) -> Option<Compiled> {
     }))
 }
 
+/// The first word of a statement in upper case, after any comments.
+pub(crate) fn first_word(sql: &str) -> Option<String> {
+    match Scanner::new(sql).next() {
+        Ok(Some(Tok::Word {
+            text,
+            quoted: false,
+        })) => Some(text.to_ascii_uppercase()),
+        _ => None,
+    }
+}
+
 /// Compiles a statement about staged files, or returns `None` when `sql` is
 /// not one.
 pub(crate) fn compile(sql: &str) -> Option<SfResult<Compiled>> {
-    let mut s = Scanner {
-        text: sql,
-        pos: 0,
-        stored: false,
-        binds: 0,
-    };
+    let mut s = Scanner::new(sql);
     let verb = match s.next() {
         Ok(Some(Tok::Word {
             text,
@@ -1192,6 +1220,15 @@ mod tests {
                     ("PARALLEL".into(), word("8")),
                     ("SOURCE_COMPRESSION".into(), word("gzip")),
                 ],
+            })
+        );
+        // What the Node.js driver sends for large array binds.
+        assert_eq!(
+            compiled("PUT file://1'@SYSTEM$BIND/a-b' overwrite=true"),
+            Compiled::Put(Put {
+                source: "file://1".into(),
+                location: PutLocation::Written(named(&["SYSTEM$BIND"], "a-b")),
+                options: vec![("OVERWRITE".into(), word("true"))],
             })
         );
         assert_eq!(
