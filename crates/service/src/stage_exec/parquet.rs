@@ -112,6 +112,7 @@ pub(super) fn value_rows(
         file,
         batches: &batches,
         numbers: &numbers,
+        zone: into.zone,
     };
     if let Some((_, records)) = into.fields.first_mut() {
         records.extend(rows.records(options.of_values()?, &|name| keys.has(name))?);
