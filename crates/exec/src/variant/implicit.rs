@@ -208,6 +208,7 @@ const TEXT: &[(&str, &[usize])] = &[
 
 /// Functions of numbers.
 const FLOAT: &[&str] = &[
+    "haversine",
     "abs",
     "acos",
     "acosh",

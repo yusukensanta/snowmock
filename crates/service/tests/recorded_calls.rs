@@ -358,3 +358,12 @@ fn bit_and_bucket_arguments_are_read_exactly() {
         );
     }
 }
+
+/// `HAVERSINE` reads a number in a `VARIANT`, as other functions of numbers do.
+#[test]
+fn a_distance_of_variants() {
+    let (svc, token) = session();
+    let sql = "select round(haversine(parse_json('0'), parse_json('0'), 0, 1), 3)::varchar";
+    let out = svc.execute(&token, sql).map_err(|e| e.error).unwrap();
+    assert_eq!(out.rows, [[Value::Text("111.195".into())]]);
+}

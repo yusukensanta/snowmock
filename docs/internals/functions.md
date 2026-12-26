@@ -68,7 +68,7 @@ References: [POSITION](https://docs.snowflake.com/en/sql-reference/functions/pos
 ## Differences
 
 - `LAG` and `LEAD` take `IGNORE NULLS` inside the parentheses too, a syntax error on Snowflake.
-- A Jaro similarity of exactly 0.7 gets nothing for its beginning; what Snowflake does there isn't recorded. `HAVERSINE` of a `VARIANT` is refused.
+- A Jaro similarity of exactly 0.7 gets nothing for its beginning; what Snowflake does there isn't recorded. The three functions of texts refuse a `TIMESTAMP_LTZ` and a `TIMESTAMP_TZ`.
 - `EQUAL_NULL` of a boolean and a number or a string is `SNOWMOCK-0001`, as `=` of them is; Snowflake compares them.
 - A date, time or timestamp compared with a number or boolean fails with `001038` in `EQUAL_NULL` as on Snowflake, but `=`, `IS NOT DISTINCT FROM` and `DECODE` answer `FALSE` for some of these, where Snowflake fails.
 - `s::INT > 1 AND SQUARE(n) > 1` runs if `n` excludes the rows with a bad `s`. Snowflake converts first and fails with `100038` (recorded 2026-12-26).

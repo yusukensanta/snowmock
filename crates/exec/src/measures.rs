@@ -1,6 +1,7 @@
 //! `UNICODE`, `RTRIMMED_LENGTH`, `JAROWINKLER_SIMILARITY` and `HAVERSINE`, as
 //! recorded on Snowflake 2026-12-26 (`recorded_calls/measures.txt`).
 
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 use arrow::array::{ArrayRef, AsArray, Decimal128Array, Float64Array};
@@ -87,19 +88,35 @@ fn failed(error: SfError) -> DataFusionError {
 /// The Jaro-Winkler similarity of `a` and `b` in percent, letters in any case,
 /// cut to a whole number.
 fn similarity(a: &str, b: &str) -> i128 {
-    let lower = |s: &str| s.chars().flat_map(char::to_lowercase).collect::<Vec<_>>();
+    // One character for one, so that a length stays what it was.
+    let lower = |s: &str| {
+        s.chars()
+            .map(|c| c.to_lowercase().next().unwrap_or(c))
+            .collect::<Vec<_>>()
+    };
     let (a, b) = (lower(a), lower(b));
     if a.is_empty() || b.is_empty() {
         return 0;
     }
     // How far apart two characters can be and still match.
     let window = (a.len().max(b.len()) / 2).saturating_sub(1);
+    // Where each character of `b` stands, first place first. A place that is too
+    // far back for one character of `a` is so for all that follow, so each is
+    // looked at once.
+    let mut places: HashMap<char, VecDeque<usize>> = HashMap::new();
+    for (j, c) in b.iter().enumerate() {
+        places.entry(*c).or_default().push_back(j);
+    }
     let mut taken = vec![false; b.len()];
     let mut of_a = Vec::new();
     for (i, c) in a.iter().enumerate() {
-        let end = (i + window + 1).min(b.len());
-        let found = (i.saturating_sub(window)..end).find(|&j| !taken[j] && b[j] == *c);
-        if let Some(j) = found {
+        let Some(places) = places.get_mut(c) else {
+            continue;
+        };
+        while places.front().is_some_and(|&j| j + window < i) {
+            places.pop_front();
+        }
+        if let Some(j) = places.pop_front_if(|j| *j <= i + window) {
             taken[j] = true;
             of_a.push(*c);
         }
@@ -169,6 +186,15 @@ impl ScalarUDFImpl for Measure {
         if expected != got {
             return Err(failed(args::arity(&name, expected, got)));
         }
+        // Their text isn't Snowflake's ([`args::text_type`]).
+        let zoned = |f: &FieldRef| {
+            matches!(f.data_type(), DataType::Timestamp(_, Some(_)))
+                || crate::timestamp_tz::is_timestamp_tz(f.data_type())
+        };
+        if self.kind != Kind::Haversine && args.arg_fields.iter().any(zoned) {
+            let what = format!("a TIMESTAMP_LTZ or TIMESTAMP_TZ as text in {name}");
+            return Err(failed(SfError::not_supported(what)));
+        }
         let taken = |f: &FieldRef| self.kind.reads(f.data_type()).is_some();
         if !args.arg_fields.iter().all(taken) {
             // Snowflake names the function that it is made of.
@@ -231,7 +257,14 @@ impl ScalarUDFImpl for Measure {
 
 #[cfg(test)]
 mod tests {
-    use super::haversine;
+    use super::{haversine, similarity};
+
+    #[test]
+    fn long_texts_are_compared_in_one_pass() {
+        let a = "a".repeat(1_000_000);
+        assert_eq!(similarity(&a, &a), 100);
+        assert_eq!(similarity(&a, &"b".repeat(1_000_000)), 0);
+    }
 
     /// Snowflake's values, to the last places that trigonometry agrees on.
     #[test]
