@@ -1,14 +1,13 @@
 //! Calls that the engine reads otherwise than Snowflake.
 
 use std::collections::HashSet;
-use std::ops::ControlFlow;
 use std::sync::LazyLock;
 
-use snowmock_core::{SfError, SfResult};
+use snowmock_core::SfError;
 use sqlparser::ast::{
     Expr, Function, FunctionArg, FunctionArgExpr, FunctionArgumentClause, FunctionArguments, Ident,
     NullTreatment, ObjectNamePart, Select, SelectItem, UnaryOperator, Value, WindowFrame,
-    WindowFrameBound, WindowFrameUnits, WindowType, visit_expressions,
+    WindowFrameBound, WindowFrameUnits, WindowType,
 };
 
 /// The function that a call becomes that Snowflake refuses for its name. The first
@@ -124,24 +123,6 @@ pub fn unknown_function(name: &str) -> SfError {
         "02000",
         format!("SQL compilation error:\nUnknown function {name}."),
     )
-}
-
-/// Fails if the default `expr` of a column calls a function that Snowflake doesn't
-/// have.
-pub(crate) fn check_default(expr: &Expr) -> SfResult<()> {
-    let found = visit_expressions(expr, |e| {
-        if let Expr::Function(function) = e
-            && let [ObjectNamePart::Identifier(id)] = function.name.0.as_slice()
-            && !is_function(&id.value.to_ascii_lowercase())
-        {
-            return ControlFlow::Break(unknown_function(&id.value));
-        }
-        ControlFlow::Continue(())
-    });
-    match found {
-        ControlFlow::Break(error) => Err(error),
-        ControlFlow::Continue(()) => Ok(()),
-    }
 }
 
 /// Makes a call that Snowflake refuses for its name one of [`UNKNOWN`]. The engine

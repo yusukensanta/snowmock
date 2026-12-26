@@ -130,6 +130,10 @@ struct Normalize<'a> {
     values_seen: usize,
     /// Whether the query reads staged files, so that `$1` is a column.
     staged: bool,
+    /// Whether a call can be one of a function that the user made (`calls.rs`).
+    calls: bool,
+    /// Whether the next call is that of a table function.
+    is_table: bool,
 }
 
 impl VisitorMut for Normalize<'_> {
@@ -179,6 +183,13 @@ impl VisitorMut for Normalize<'_> {
             flatten::joins(table_with_joins);
         }
         name_values_columns(factor, &mut self.values_seen);
+        self.is_table = matches!(
+            factor,
+            TableFactor::TableFunction {
+                expr: Expr::Function(_),
+                ..
+            }
+        );
         if let TableFactor::Derived {
             lateral: true,
             subquery,
@@ -228,7 +239,10 @@ impl VisitorMut for Normalize<'_> {
                 if let Some(crate::star::Star::Of(table)) = crate::star::of_object(f) {
                     canon_name(table);
                 }
-                functions::refuse_unknown(f);
+                let is_table = std::mem::take(&mut self.is_table);
+                if is_table || !self.calls || !crate::calls::mark(f) {
+                    functions::refuse_unknown(f);
+                }
                 functions::default_frame(f);
                 functions::outer_null_treatment(f);
             }
@@ -622,7 +636,7 @@ fn is_number(text: &str) -> bool {
 /// zeros or trailing zeros after the point, and the number of those digits
 /// after the point: `("71", 1)`, `("1500", 0)`. `None` unless `text` is a
 /// number of at most 38 digits.
-fn canonical_number(text: &str) -> Option<(String, usize)> {
+pub(crate) fn canonical_number(text: &str) -> Option<(String, usize)> {
     if !is_number(text) {
         return None;
     }
@@ -2139,6 +2153,8 @@ fn cast_expr(value: Option<sqlparser::ast::Value>, ty: &str) -> snowmock_core::S
             source: Source::new(&sql),
             values_seen: 0,
             staged: false,
+            calls: false,
+            is_table: false,
         },
     );
     Ok(expr)
@@ -2304,15 +2320,24 @@ impl SqlQuery {
                 source: Source::new(sql),
                 values_seen: 0,
                 staged,
+                calls: true,
+                is_table: false,
             },
         );
-        let mut ctes = CteNames(BTreeSet::new());
-        let _ = Visit::visit(&query, &mut ctes);
-        Self {
+        let mut query = Self {
             query: Box::new(query),
-            ctes: ctes.0,
+            ctes: BTreeSet::new(),
             short: Vec::new(),
-        }
+        };
+        query.note_ctes();
+        query
+    }
+
+    /// Notes the names that its `WITH` clauses define.
+    pub(crate) fn note_ctes(&mut self) {
+        let mut ctes = CteNames(std::mem::take(&mut self.ctes));
+        let _ = Visit::visit(&self.query, &mut ctes);
+        self.ctes = ctes.0;
     }
 
     /// Notes that the query has the alias on the right for the table on the
@@ -2475,6 +2500,7 @@ impl SqlQuery {
         budget: &Budget,
     ) -> Query {
         let mut query = self.query.clone();
+        crate::calls::unmark(&mut *query);
         let _ = VisitMut::visit(
             &mut *query,
             &mut QualifyWildcards {
@@ -2651,7 +2677,11 @@ impl SqlQuery {
     ) -> Option<String> {
         let quoted =
             |text: &str| Expr::value(sqlparser::ast::Value::SingleQuotedString(text.into()));
-        let SetExpr::Values(values) = self.query.body.as_ref() else {
+        if !self.is_values() {
+            return None;
+        }
+        let plain = self.without_calls();
+        let SetExpr::Values(values) = plain.query().body.as_ref() else {
             return None;
         };
         let rows: Vec<String> = values
@@ -2742,6 +2772,8 @@ pub(crate) fn engine_tree(text: &str) -> snowmock_core::SfResult<Expr> {
             source: None,
             values_seen: 0,
             staged: true,
+            calls: false,
+            is_table: false,
         },
     );
     Ok(expr)
@@ -2755,6 +2787,8 @@ pub(crate) fn engine_expr_of(mut expr: Expr) -> EngineExpr {
             source: None,
             values_seen: 0,
             staged: false,
+            calls: false,
+            is_table: false,
         },
     );
     EngineExpr(expr)

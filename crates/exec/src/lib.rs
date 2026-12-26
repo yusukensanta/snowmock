@@ -81,6 +81,7 @@ mod outer_refs;
 mod per_row;
 mod percentile;
 mod plan_widths;
+mod probe;
 mod random;
 mod recursive_types;
 mod regexp;
@@ -121,6 +122,7 @@ mod width_bucket;
 mod widths;
 mod zero_funcs;
 
+use std::collections::BTreeMap;
 use std::panic::AssertUnwindSafe;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
@@ -158,6 +160,7 @@ use tokio::runtime::Handle;
 pub use assign::{Refused, Target, refused};
 pub use held::{HeldColumn, HeldTable};
 pub use merge::{Merge, MergeAction, Merged};
+pub use probe::ArgumentTypes;
 pub use sequence::Sequences;
 pub use session_formats::{OWN_TEXT, SessionFormats, Texts};
 pub use table::ScanStats;
@@ -500,6 +503,42 @@ impl Engine {
             columns(df.schema().as_arrow(), &tables)
         };
         self.run(planning, plan, |columns| std::future::ready(Ok(columns)))
+    }
+
+    /// The types of the arguments of each call of [`snowmock_sql::PROBE`] in `sql`,
+    /// by the number of the call: `returns` has the type of each call's result. They
+    /// are those that the plan told, also if it failed; then its error is beside
+    /// them.
+    ///
+    /// # Errors
+    /// When there is no engine.
+    #[allow(clippy::type_complexity)] // two results of one plan
+    pub fn argument_types(
+        &self,
+        sql: &str,
+        tables: Vec<TableInput>,
+        time: impl Into<StatementTime>,
+        returns: &[SfType],
+        planning: Planning<impl FnOnce()>,
+    ) -> SfResult<(BTreeMap<usize, Vec<ArgumentTypes>>, Option<SfError>)> {
+        let (storage, sql, time) = (self.storage.clone(), sql.to_string(), time.into());
+        let sequences = self.sequences.clone();
+        let returns = returns
+            .iter()
+            .map(|ty| arrow_type(*ty))
+            .collect::<SfResult<_>>()?;
+        let plan = async move {
+            let counter = Arc::new(ScanCounter::default());
+            let mut ctx = context(&storage, &tables, &counter, &time)?;
+            sequence::register(&ctx, sequences);
+            let (probes, function, planner) = probe::Probes::new(returns);
+            ctx.register_udf(function);
+            ctx.register_expr_planner(planner)
+                .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
+            let failed = plan(&ctx, &sql, &time, &[]).await.err();
+            Ok((probes.found(), failed))
+        };
+        self.run(planning, plan, |found| std::future::ready(Ok(found)))
     }
 
     /// The columns that a view of the query `sql` has: as [`Self::describe_as`],

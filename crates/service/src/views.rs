@@ -102,6 +102,22 @@ pub(crate) struct Views<'a> {
     /// How many views were read so far: one for each view a query names,
     /// for each query worked through.
     pub count: usize,
+    /// How many functions' bodies the query is in.
+    pub depth: usize,
+}
+
+/// The full name that `written` has inside a view or a function of this database
+/// and schema.
+pub(crate) fn within([database, schema]: [&str; 2], written: &ObjName) -> Full {
+    match written.0.as_slice() {
+        [d, s, t] => [d.clone(), s.clone(), t.clone()],
+        [s, t] => [database.to_string(), s.clone(), t.clone()],
+        other => [
+            database.to_string(),
+            schema.to_string(),
+            other.last().cloned().unwrap_or_default(),
+        ],
+    }
 }
 
 impl Views<'_> {
@@ -189,19 +205,10 @@ impl Views<'_> {
             _ => return Err(SfError::internal("view without a schema")),
         };
         let definition = view_definition(view.definition.as_deref().unwrap_or_default())?;
-        let within = |written: &ObjName| -> Option<Full> {
-            Some(match written.0.as_slice() {
-                [d, s, t] => [d.clone(), s.clone(), t.clone()],
-                [s, t] => [database.clone(), s.clone(), t.clone()],
-                other => [
-                    database.clone(),
-                    schema.clone(),
-                    other.last().cloned().unwrap_or_default(),
-                ],
-            })
-        };
+        let full = |written: &ObjName| Some(within([&database, &schema], written));
+        let query = definition.query.with_function_names(&full, self.depth);
         Ok(ViewDefinition {
-            query: self.expand(&definition.query, &within, open)?,
+            query: self.expand(&query, &full, open)?,
             columns: definition.columns,
         })
     }

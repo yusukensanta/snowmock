@@ -23,6 +23,7 @@ mod aggregates;
 mod aliases;
 mod alter_actions;
 mod ambiguous;
+mod calls;
 mod cluster;
 mod comment;
 mod ctes;
@@ -72,6 +73,10 @@ use snowmock_catalog::{ColumnDef, CreateMode, TableKind};
 use snowmock_core::{SfError, SfResult, SfType, Value};
 use sqlparser::ast::Statement;
 
+pub use calls::{
+    CallValue, Filling, FunctionBody, FunctionCall, PROBE, constant_type_of, default_calls,
+    function_body, is_script, with_default_calls,
+};
 pub use cluster::{ClusterKey, KeyColumn, TableOptions};
 pub use ddl::duplicate_column;
 pub use default_value::EngineExpr;
@@ -1429,8 +1434,34 @@ mod tests {
         };
         let facts = properties
             .iter()
+            .filter(|(k, _)| *k != snowmock_catalog::routine::PARAMETERS)
             .filter_map(|(k, v)| Some(format!("{}={v}", k.strip_prefix("snowmock.")?)));
         (facts.collect(), comment)
+    }
+
+    #[test]
+    fn a_function_keeps_the_types_and_defaults_of_its_parameters() {
+        use snowmock_catalog::routine::{PARAMETERS, parameters};
+        let Compiled::CreateObject { properties, .. } = compiled(
+            "create function f(x number(10, 2), \"y z\" varchar(3) default 'it''s, \\\\ ok', v array default [1, (2)], \
+             d int not null default 1 + 1) returns int as 'x'",
+        ) else {
+            panic!("not generic")
+        };
+        let found = parameters(&properties[PARAMETERS]);
+        let found: Vec<_> = found
+            .iter()
+            .map(|p| (p.name.as_str(), p.ty.as_str(), p.default.as_deref()))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("X", "number(10, 2)", None),
+                ("y z", "varchar(3)", Some("'it''s, \\\\ ok'")),
+                ("V", "array", Some("[1, (2)]")),
+                ("D", "int", Some("1 + 1")),
+            ]
+        );
     }
 
     #[test]

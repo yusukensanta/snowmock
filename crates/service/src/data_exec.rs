@@ -254,6 +254,7 @@ impl CatalogExec<'_> {
                 store,
                 target,
                 count: 0,
+                depth: 0,
             };
             let expanded = reader.expand(query, &full, &mut Vec::new())?;
             // Those of the views; the statement's own are in it already.
@@ -270,7 +271,7 @@ impl CatalogExec<'_> {
     /// however often and under whatever names the query reads it. `target` is
     /// the table that the statement changes, if it is loaded already: the
     /// query reads that version of it, also as [`snowmock_sql::TARGET`].
-    fn prepare(
+    pub(crate) fn prepare(
         &self,
         query: &SqlQuery,
         action: &str,
@@ -288,6 +289,13 @@ impl CatalogExec<'_> {
             0
         };
         let query = expanded.as_ref().and_then(Expanded::query).unwrap_or(query);
+        let called = self.with_functions(query, depth, action, target)?;
+        let depth = if called.is_some() {
+            stack::STATEMENT
+        } else {
+            depth
+        };
+        let query = called.as_ref().and_then(Expanded::query).unwrap_or(query);
         let mut names: Vec<(ObjName, [String; 3])> = Vec::new();
         let mut inputs: Vec<TableInput> = Vec::new();
         for name in Self::catalog_tables(query) {
@@ -476,7 +484,7 @@ impl CatalogExec<'_> {
     /// How the engine is to run its SQL, which is all that is left of the statement by now:
     /// a large one is planned apart, and its turn ends when it takes long. `stack` is what
     /// it can need.
-    fn planning(&self, stack: usize) -> Planning<impl FnOnce()> {
+    pub(crate) fn planning(&self, stack: usize) -> Planning<impl FnOnce()> {
         if stack > stack::WORKER {
             self.take_turn();
         }
@@ -977,10 +985,17 @@ impl CatalogExec<'_> {
         last: bool,
     ) -> SfResult<(bool, Output)> {
         let mut positions = column_positions(target, columns)?;
-        let bound = self
+        let source = self
             .with_defaults(&bound, target, &positions)?
             .unwrap_or(bound);
-        let (mut sql, tables) = self.prepare(&bound, "INSERT", Some(input))?;
+        // A VALUES list is written out again below, so its calls are replaced here.
+        let called = if source.is_values() {
+            self.with_functions(&source, 0, "INSERT", Some(input))?
+        } else {
+            None
+        };
+        let bound = called.as_ref().and_then(Expanded::query).unwrap_or(&source);
+        let (mut sql, tables) = self.prepare(bound, "INSERT", Some(input))?;
         // The version that the source reads, if it reads the table.
         let read = (how.replace() && tables.iter().any(|t| t.name == input.name))
             .then(|| partition_paths(input));
@@ -994,13 +1009,26 @@ impl CatalogExec<'_> {
             .collect();
         // Snowflake converts each value of a VALUES list on its own.
         let name = written_table(input).table;
-        let rows = |as_text| bound.values_for_columns(&semi_structured, &name, as_text);
-        let mut typed = rows(true).map(|text_rows| {
-            let own = std::mem::replace(&mut sql, text_rows);
-            let semi = semi_structured.iter().any(Option::is_some);
-            rows(false).filter(|_| semi).unwrap_or(own)
-        });
-        drop(bound);
+        let depth = if called.is_some() {
+            stack::STATEMENT
+        } else {
+            0
+        };
+        let rows = |as_text| {
+            on_stack(depth, || {
+                bound.values_for_columns(&semi_structured, &name, as_text)
+            })
+        };
+        let mut typed = match rows(true)? {
+            Some(text_rows) => {
+                let own = std::mem::replace(&mut sql, text_rows);
+                let semi = semi_structured.iter().any(Option::is_some);
+                Some(rows(false)?.filter(|_| semi).unwrap_or(own))
+            }
+            None => None,
+        };
+        // They can be large.
+        drop((called, source));
         // Omitted columns with a DEFAULT get it, evaluated by the engine next to
         // the source rows.
         let defaults: Vec<(usize, String)> = target
