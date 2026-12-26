@@ -17,14 +17,20 @@
 //! `CONCAT` runs the registered function (the engine's, made to return NULL
 //! for a NULL argument by [`crate::strict_nulls`]) after the check. `||` has
 //! no engine function to wrap: it is planned as [`ConcatOperator`], which
-//! joins two strings the way the engine's operator does (NULL if either is
-//! NULL) and only when both are strings or NULL, so other operand types keep
+//! joins strings the way the engine's operator does (NULL if one is
+//! NULL) and only when they are strings or NULL, so other operand types keep
 //! the engine's behaviour.
+//!
+//! A chain `a || b || c` is one call with all its strings and not a call in a
+//! call: the engine writes out the arguments of a call to name its type, at
+//! each level again, so that planning a chain of nested ones took time with the
+//! third power of its length (#342). The result is the same, since `||` is
+//! associative and NULL if any string is.
 
 use std::sync::Arc;
 
 use arrow::array::{ArrayRef, AsArray, GenericStringArray, OffsetSizeTrait};
-use arrow::compute::kernels::concat_elements::concat_elements_utf8;
+use arrow::compute::kernels::concat_elements::concat_elements_utf8_many;
 use arrow::datatypes::DataType;
 use datafusion::common::{DFSchema, ScalarValue, internal_err};
 use datafusion::error::{DataFusionError, Result};
@@ -73,12 +79,20 @@ impl ExprPlanner for Planner {
         expr: RawBinaryExpr,
         schema: &DFSchema,
     ) -> Result<PlannerResult<RawBinaryExpr>> {
-        let text = |e: &Expr| e.get_type(schema).is_ok_and(|ty| is_text(&ty));
-        if expr.op != BinaryOperator::StringConcat || !text(&expr.left) || !text(&expr.right) {
+        if expr.op != BinaryOperator::StringConcat {
             return Ok(PlannerResult::Original(expr));
         }
+        let text = |e: &Expr| e.get_type(schema).is_ok_and(|ty| is_text(&ty));
+        let RawBinaryExpr { op, left, right } = expr;
+        let mut args = match left {
+            // It gives a string, so its type needn't be asked for.
+            Expr::ScalarFunction(f) if f.func.name() == OPERATOR && text(&right) => f.args,
+            left if text(&left) && text(&right) => vec![left],
+            left => return Ok(PlannerResult::Original(RawBinaryExpr { op, left, right })),
+        };
+        args.push(right);
         Ok(PlannerResult::Planned(Expr::ScalarFunction(
-            ScalarFunction::new_udf(self.operator.clone(), vec![expr.left, expr.right]),
+            ScalarFunction::new_udf(self.operator.clone(), args),
         )))
     }
 
@@ -183,7 +197,7 @@ impl ScalarUDFImpl for CheckedConcat {
     }
 }
 
-/// `snowmock_concat(l, r)`: `l || r` for two strings, NULL if either is.
+/// `snowmock_concat(a, b, …)`: `a || b || …` for strings, NULL if one is.
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct ConcatOperator {
     signature: Signature,
@@ -192,15 +206,15 @@ struct ConcatOperator {
 impl ConcatOperator {
     fn new() -> Self {
         Self {
-            signature: Signature::any(2, Volatility::Immutable),
+            signature: Signature::variadic_any(Volatility::Immutable),
         }
     }
 }
 
-/// `l || r` over two arrays of the same string type.
-fn join<O: OffsetSizeTrait>(l: &ArrayRef, r: &ArrayRef) -> Result<ArrayRef> {
-    let (l, r) = (l.as_string::<O>(), r.as_string::<O>());
-    let out: GenericStringArray<O> = concat_elements_utf8(l, r)?;
+/// `a || b || …` over arrays of the same string type.
+fn join<O: OffsetSizeTrait>(strings: &[ArrayRef]) -> Result<ArrayRef> {
+    let strings: Vec<_> = strings.iter().map(|a| a.as_string::<O>()).collect();
+    let out: GenericStringArray<O> = concat_elements_utf8_many(&strings)?;
     Ok(Arc::new(out))
 }
 
@@ -221,7 +235,7 @@ impl ScalarUDFImpl for ConcatOperator {
         })
     }
 
-    /// NULL when either operand may be, so that a column built from
+    /// NULL when one of the operands may be, so that a column built from
     /// `||` over `NOT NULL` ones is `NOT NULL` (#165).
     fn return_field_from_args(
         &self,
@@ -242,20 +256,26 @@ impl ScalarUDFImpl for ConcatOperator {
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         check_length(&args.args, args.number_rows)?;
-        let [l, r] = args.args.as_slice() else {
-            return internal_err!("snowmock_concat takes two arguments");
-        };
-        let is_scalar = matches!((l, r), (ColumnarValue::Scalar(_), ColumnarValue::Scalar(_)));
-        let ty = self.return_type(&[l.data_type(), r.data_type()])?;
-        let rows = args.number_rows;
-        let cast = |v: &ColumnarValue| -> Result<ArrayRef> {
-            Ok(arrow::compute::cast(&v.to_array(rows)?, &ty)?)
-        };
-        let (l, r) = (cast(l)?, cast(r)?);
+        if args.args.is_empty() {
+            return internal_err!("snowmock_concat takes arguments");
+        }
+        let is_scalar = args
+            .args
+            .iter()
+            .all(|a| matches!(a, ColumnarValue::Scalar(_)));
+        let types: Vec<_> = args.args.iter().map(ColumnarValue::data_type).collect();
+        let ty = self.return_type(&types)?;
+        // One row is enough for constants.
+        let rows = if is_scalar { 1 } else { args.number_rows };
+        let strings = args
+            .args
+            .iter()
+            .map(|v| Ok(arrow::compute::cast(&v.to_array(rows)?, &ty)?))
+            .collect::<Result<Vec<_>>>()?;
         let out = if ty == DataType::LargeUtf8 {
-            join::<i64>(&l, &r)?
+            join::<i64>(&strings)?
         } else {
-            join::<i32>(&l, &r)?
+            join::<i32>(&strings)?
         };
         Ok(if is_scalar {
             ColumnarValue::Scalar(ScalarValue::try_from_array(&out, 0)?)
@@ -295,12 +315,25 @@ mod tests {
             ("NULL || 'b'", Value::Null),
             ("NULL || NULL", Value::Null),
             ("'a' || 'b' || 'c'", text("abc")),
+            ("'a' || ('b' || 'c') || 'd'", text("abcd")),
+            ("'a' || 'b' || NULL || 'd'", Value::Null),
+            ("NULL || 'b' || 'c'", Value::Null),
+            ("1 || 'a' || 2 || 'b'", text("1a2b")),
             ("1 || 'a'", text("1a")),
             ("concat('a', 'b', 'c')", text("abc")),
             ("'é' || '😀'", text("é😀")),
         ] {
             assert_eq!(query(expr).unwrap(), want, "{expr}");
         }
+    }
+
+    #[test]
+    fn a_long_chain_is_one_call() {
+        // As nested calls this took minutes to plan (#342).
+        let n = 200;
+        let chain = vec!["coalesce('a'::varchar, '')"; n].join(" || '-' || ");
+        let want = vec!["a"; n].join("-");
+        assert_eq!(query(&chain).unwrap(), text(&want));
     }
 
     #[test]
