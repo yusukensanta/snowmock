@@ -76,7 +76,7 @@ References: [Context functions](https://docs.snowflake.com/en/sql-reference/func
   - The region and the organization are `SNOWMOCK`, and the account name is the account of the login, like `CURRENT_ACCOUNT()`.
   - `CURRENT_CLIENT` is the application id and version of the login; `CURRENT_IP_ADDRESS` is the address the client connected from. A session that did not come over the network has no client (NULL) and the address `127.0.0.1`.
   - `CURRENT_STATEMENT` is the statement without the blanks and comments before it.
-  - A transaction id is the time the transaction began, in nanoseconds with a precision of milliseconds. `LAST_TRANSACTION` is the last one committed or rolled back. As recorded, an `INSERT`, `UPDATE`, `DELETE`, `TRUNCATE` or `CREATE TABLE … AS SELECT` outside a transaction is one of its own, even when it changes no row or fails as it runs; a query and a `CREATE TABLE` are not; other DDL commits the open one. `MERGE` and `COPY INTO <table>` count too (not recorded).
+  - A transaction id is the time the transaction began, in nanoseconds with a precision of milliseconds. `LAST_TRANSACTION` is the last one committed or rolled back. As recorded, an `INSERT`, `UPDATE`, `DELETE`, `TRUNCATE` or `CREATE TABLE … AS SELECT` outside a transaction is one of its own, even when it changes no row or fails as it runs (one that fails to compile is none); a query and a `CREATE TABLE` are not; other DDL commits the open one. `MERGE` and `COPY INTO <table>` count too (not recorded).
   - `CURRENT_AVAILABLE_ROLES` is a JSON array of the roles granted to the user, the current role, the roles below them and `PUBLIC`, in name order (Snowflake's order is not by name).
   - `IS_ROLE_IN_SESSION('r')` asks the same of the current role and, with `USE SECONDARY ROLES ALL`, the user's roles. The name is read as an identifier: `'analyst'` finds `ANALYST`, `'"analyst"'` doesn't, and blanks are part of it.
   - `CURRENT_SCHEMAS` is the current schema and the database's `PUBLIC`, those that exist: `["DB.S", "DB.PUBLIC"]`.
@@ -87,7 +87,8 @@ References: [Context functions](https://docs.snowflake.com/en/sql-reference/func
 - A function that Snowflake reports nullable over `NOT NULL` arguments is NOT NULL here unless it is on the list above: `ZEROIFNULL` (not implemented), `PARSE_JSON`, `ARRAY_SIZE` (not implemented) and `CONTAINS` / `STARTSWITH` (not implemented; BOOLEAN results are reported nullable anyway). `PARSE_JSON` and the other semi-structured functions have no engine counterpart yet, so they need the same entry when they arrive (#152).
 - `IS_ROLE_IN_SESSION` takes only a string written in the statement: a column, a bind or another expression is refused, where Snowflake takes a text column. It does not work in a view or a `WHERE` clause, like the other context functions.
 - `CURRENT_SCHEMAS` with a quoted database or schema name is refused (`SNOWMOCK-0001`): the quoting is not recorded. `SEARCH_PATH` is not supported.
-- Not recorded: `CURRENT_CLIENT` and `CURRENT_STATEMENT` of a driver (recorded through the SQL API), and whether a statement that fails to compile counts for `LAST_TRANSACTION` (here it does when it failed after parsing).
+- Not recorded: `CURRENT_CLIENT` and `CURRENT_STATEMENT` of a driver (recorded through the SQL API), and the transactions of a session with `AUTOCOMMIT` off. There, any statement but `USE` and the like opens one here, `SHOW` and `PUT` too, and `TRUNCATE` ends it.
+- `CURRENT_TRANSACTION` still has an id after a `GRANT` or `REVOKE` in an open transaction, which they don't commit here.
 
 ## Try it
 

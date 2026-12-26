@@ -80,6 +80,13 @@ fn the_search_path() {
     check(&s, "select current_schemas()", r#"["D.PUBLIC"]"#);
     run(&s, "create schema s");
     check(&s, "select current_schemas()", r#"["D.S", "D.PUBLIC"]"#);
+    run(&s, "use schema information_schema");
+    check(
+        &s,
+        "select current_schemas()",
+        r#"["D.INFORMATION_SCHEMA", "D.PUBLIC"]"#,
+    );
+    run(&s, "use schema s");
     run(&s, "drop schema d.public");
     check(&s, "select current_schemas()", r#"["D.S"]"#);
 }
@@ -164,6 +171,16 @@ fn the_transactions_of_the_session() {
     assert!(row(&s, "insert into t values ('x')").is_err());
     assert_ne!(last(), before);
     before = last();
+    // One that doesn't compile is none.
+    for sql in [
+        "insert into nothing values (1)",
+        "insert into t values (1, 2)",
+        "update t set nothing = 1",
+        "create table t as select 1 as a",
+    ] {
+        assert!(row(&s, sql).is_err(), "{sql}");
+        assert_eq!(last(), before, "{sql}");
+    }
     for sql in ["create table v (a int)", "select * from t", "begin"] {
         run(&s, sql);
         assert_eq!(last(), before, "{sql}");

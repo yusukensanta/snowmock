@@ -963,17 +963,7 @@ impl Service {
         // the same kind as running the statement would.
         let kind = StatementKind::of(&compiled);
         let mut transfer = None;
-        // Changes of rows that no open transaction holds are one of their own.
-        let changes_rows = mode == Mode::Execute
-            && (matches!(
-                kind,
-                StatementKind::Insert
-                    | StatementKind::Update
-                    | StatementKind::Delete
-                    | StatementKind::Merge
-                    | StatementKind::Truncate
-                    | StatementKind::CopyInto
-            ) || matches!(compiled, Compiled::CreateTableAs { .. }));
+        let changes_rows = mode == Mode::Execute && changes_rows(kind, &compiled);
         let now = self.clock.now();
         let (columns, rows, scan) = match compiled {
             Compiled::ConstSelect(items) => {
@@ -1023,8 +1013,8 @@ impl Service {
                 } else {
                     grant_exec::run(&mut exec, other, around, mode, &session.account)
                 };
-                if changes_rows && !session.txn.is_open() {
-                    session.txn.passed(now);
+                if changes_rows {
+                    record_own_transaction(&session.txn, ran.as_ref().err(), now);
                 }
                 let (out, asked) = ran.map_err(with_id)?;
                 transfer = asked;
@@ -1046,6 +1036,29 @@ impl Service {
             autocommit: s.autocommit(),
             transfer,
         })
+    }
+}
+
+/// Whether a statement changes rows, which outside a transaction is one of
+/// its own.
+fn changes_rows(kind: StatementKind, compiled: &Compiled) -> bool {
+    matches!(
+        kind,
+        StatementKind::Insert
+            | StatementKind::Update
+            | StatementKind::Delete
+            | StatementKind::Merge
+            | StatementKind::Truncate
+            | StatementKind::CopyInto
+    ) || matches!(compiled, Compiled::CreateTableAs { .. })
+}
+
+/// Records that such a statement was a transaction, unless one is still open.
+/// As recorded, one that fails as it runs counts, and one that doesn't compile
+/// doesn't: the codes of the first begin `10`.
+fn record_own_transaction(txn: &txn::Transaction, failed: Option<&SfError>, now: Timestamp) {
+    if !txn.is_open() && failed.is_none_or(|e| e.code.starts_with("10")) {
+        txn.passed(now);
     }
 }
 

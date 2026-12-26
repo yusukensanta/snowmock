@@ -133,7 +133,8 @@ fn search_path(s: &Session, catalog: &dyn MetadataStore) -> SfResult<String> {
     }
     let mut found = Vec::new();
     for schema in schemas {
-        if catalog.schema(database, schema)?.is_none() {
+        // `INFORMATION_SCHEMA` is in every database, without being stored.
+        if schema != "INFORMATION_SCHEMA" && catalog.schema(database, schema)?.is_none() {
             continue;
         }
         // How Snowflake quotes a name that needs it here is not recorded.
