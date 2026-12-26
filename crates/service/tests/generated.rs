@@ -353,3 +353,72 @@ fn randstr_and_normal_give_snowflakes_values() {
         ),
     ]);
 }
+
+/// Recorded 2026-12-26.
+#[test]
+fn numbers_beyond_64_bits_are_refused() {
+    let (svc, token) = session();
+    let refused = "100038 Numeric value '9223372036854775808' is not recognized";
+    for sql in [
+        "select uniform(1, 10, 9223372036854775808) x",
+        "select randstr(5, 9223372036854775808) x",
+        "select randstr(9223372036854775808, 1) x",
+        "select normal(0, 1, 9223372036854775808) x",
+    ] {
+        assert_eq!(answer(&svc, &token, sql), refused, "{sql}");
+    }
+    let sql = "select uniform(0, 9999999999999999999, 1) x";
+    assert_eq!(types(&svc, &token, sql), "NUMBER(19,0)");
+}
+
+#[test]
+fn a_default_can_have_a_random_seed() {
+    let (svc, token) = session();
+    for (column, default) in [
+        ("varchar", "randstr(5, random())"),
+        ("int", "uniform(1, 10, random())"),
+        ("float", "normal(0, 1, random())"),
+        ("int", "uniform(1, 10, '1')"),
+    ] {
+        let run = |sql: &str| answer(&svc, &token, sql);
+        run(&format!(
+            "create or replace table e (id int, r {column} default {default})"
+        ));
+        assert_eq!(run("select count(*) from e"), "0", "{default}");
+        assert_eq!(run("insert into e (id) values (1)"), "1", "{default}");
+        assert_eq!(run("select id, r is null from e"), "1|F", "{default}");
+        assert_eq!(run("update e set id = 2"), "1|0", "{default}");
+    }
+}
+
+/// Snowflake's `SEQ4` counts every row there, recorded 2026-12-26.
+#[test]
+fn a_counter_in_a_branch_is_refused() {
+    const REFUSED: &str = "SNOWMOCK-0001 a SEQ1, SEQ2, SEQ4 or SEQ8 in a branch of a conditional is not supported by snowmock yet";
+    check(&[
+        (
+            "select case when seq4() % 2 = 0 then seq4() else -1 end x from table(generator(rowcount => 6))",
+            REFUSED,
+        ),
+        (
+            "select iff(seq4() % 2 = 0, seq4(), -1) x from table(generator(rowcount => 6))",
+            REFUSED,
+        ),
+        (
+            "select coalesce(null, seq4()) x from table(generator(rowcount => 6))",
+            REFUSED,
+        ),
+        (
+            "select case when seq4() % 2 = 0 then 'even' else 'odd' end x from table(generator(rowcount => 3))",
+            "even;odd;even",
+        ),
+        (
+            "select iff(seq4() % 2 = 0, 1, 0) x, coalesce(seq4(), 7) y from table(generator(rowcount => 3))",
+            "1|0;0|1;1|2",
+        ),
+        (
+            "select case when n % 2 = 0 then n else -1 end x from (select seq4() n from table(generator(rowcount => 4)))",
+            "0;-1;2;-1",
+        ),
+    ]);
+}

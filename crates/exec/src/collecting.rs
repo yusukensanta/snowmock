@@ -136,16 +136,7 @@ pub(crate) fn prepare(plan: LogicalPlan) -> Result<LogicalPlan> {
     plan.transform_up_with_subqueries(|node| {
         let node = map_named(node, |expr| expr.transform_up(outer_row_alone))?.data;
         let schema = input_schema(&node)?;
-        let node = map_named(node, |expr| {
-            expr.transform_up(|mut expr| {
-                let changed = match &mut expr {
-                    Expr::ScalarFunction(f) => seeded::prepare(f, &schema)?,
-                    _ => false,
-                };
-                Ok(Transformed::new_transformed(expr, changed))
-            })
-        })?
-        .data;
+        let node = map_named(node, |expr| seeded::prepared(expr, &schema))?.data;
         if !matches!(node, LogicalPlan::Aggregate(_) | LogicalPlan::Window(_)) {
             return Ok(Transformed::no(node));
         }

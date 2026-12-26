@@ -27,7 +27,8 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use arrow::array::{
     Array, ArrayRef, AsArray, Decimal128Array, Float64Array, Int64Array, StringBuilder,
 };
-use arrow::datatypes::{DataType, Decimal128Type, Field, FieldRef, Int64Type};
+use arrow::datatypes::{DataType, Decimal128Type, Field, FieldRef};
+use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{DFSchema, ScalarValue, internal_err};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::expr::{Cast, ScalarFunction};
@@ -42,7 +43,7 @@ use crate::variant::Kind;
 
 const CHARACTERS: &[u8; 62] = b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
 /// The longest `RANDSTR`.
-const LONGEST: i128 = 134_217_728;
+const LONGEST: i64 = 134_217_728;
 const SEED: &str = "snowmock_random_seed";
 
 fn sf(code: &str, sqlstate: &str, message: impl Into<String>) -> DataFusionError {
@@ -140,9 +141,61 @@ fn any_arguments(volatility: Volatility) -> Signature {
     Signature::one_of(any, volatility)
 }
 
+/// Fails for a `SEQn` that not every row reaches. On Snowflake it counts all rows,
+/// and the engine gives a branch only its own.
+fn no_counter_in_a_branch(expr: &Expr) -> Result<()> {
+    let counts = |e: &Expr| {
+        e.exists(|e| Ok(matches!(e, Expr::ScalarFunction(f) if Width::of(f.func.name()).is_some())))
+    };
+    let refuse = |branch: &Expr| {
+        if counts(branch)? {
+            return Err(DataFusionError::External(Box::new(SfError::not_supported(
+                "a SEQ1, SEQ2, SEQ4 or SEQ8 in a branch of a conditional",
+            ))));
+        }
+        Ok(())
+    };
+    expr.apply(|e| {
+        match e {
+            Expr::Case(case) => {
+                for (i, (when, then)) in case.when_then_expr.iter().enumerate() {
+                    if i > 0 {
+                        refuse(when)?;
+                    }
+                    refuse(then)?;
+                }
+                case.else_expr.as_deref().map_or(Ok(()), refuse)?;
+            }
+            Expr::ScalarFunction(f)
+                if matches!(
+                    f.func.name(),
+                    "coalesce" | "nvl" | "ifnull" | "nvl2" | "iff"
+                ) =>
+            {
+                f.args.iter().skip(1).try_for_each(refuse)?;
+            }
+            _ => {}
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })
+    .map(drop)
+}
+
+/// `expr` with each call of one of the functions in it prepared ([`prepare`]).
+pub(crate) fn prepared(expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
+    no_counter_in_a_branch(&expr)?;
+    expr.transform_up(|mut expr| {
+        let changed = match &mut expr {
+            Expr::ScalarFunction(f) => prepare(f, schema)?,
+            _ => false,
+        };
+        Ok(Transformed::new_transformed(expr, changed))
+    })
+}
+
 /// Checks the arguments of a call of one of the functions and converts them, and
 /// gives a `SEQn` a counter of its own. Whether that changed the call.
-pub(crate) fn prepare(f: &mut ScalarFunction, schema: &DFSchema) -> Result<bool> {
+fn prepare(f: &mut ScalarFunction, schema: &DFSchema) -> Result<bool> {
     if let Some(width) = Width::of(f.func.name()) {
         f.func = Arc::new(counter(width));
         if let Some(sign) = f.args.first_mut() {
@@ -290,13 +343,16 @@ struct Seeded {
     signature: Signature,
 }
 
+fn digits_of(number: u64) -> u8 {
+    let digits = number.checked_ilog10().unwrap_or(0) + 1;
+    u8::try_from(digits).unwrap_or(38)
+}
+
 /// The digits before the point and after it of an argument.
 fn digits(ty: &DataType, constant: Option<&ScalarValue>) -> (u8, u8) {
     match (ty, constant) {
-        (_, Some(ScalarValue::Int64(Some(n)))) => {
-            let digits = n.unsigned_abs().checked_ilog10().unwrap_or(0) + 1;
-            (u8::try_from(digits).unwrap_or(38), 0)
-        }
+        (_, Some(ScalarValue::Int64(Some(n)))) => (digits_of(n.unsigned_abs()), 0),
+        (_, Some(ScalarValue::UInt64(Some(n)))) => (digits_of(*n), 0),
         (DataType::Decimal128(p, s), _) => {
             let scale = s.unsigned_abs();
             (p.saturating_sub(scale), scale)
@@ -311,24 +367,20 @@ fn wholes(array: &ArrayRef) -> Result<Vec<Option<i128>>> {
     if array.data_type().is_null() {
         return Ok(vec![None; array.len()]);
     }
-    if array.data_type().is_integer() {
-        let array = arrow::compute::cast(array, &DataType::Int64)?;
-        let array = array.as_primitive::<Int64Type>().iter();
-        return Ok(array.map(|v| v.map(i128::from)).collect());
-    }
-    Ok(array.as_primitive::<Decimal128Type>().iter().collect())
+    let wide = arrow::compute::cast(array, &DataType::Decimal128(38, 0))?;
+    Ok(wide.as_primitive::<Decimal128Type>().iter().collect())
 }
 
-/// The seeds of the rows. One that has more than 64 bits fails.
-fn seeds(array: &ArrayRef) -> Result<Vec<Option<i64>>> {
-    let seed = |v: i128| {
+/// Each value of `array` as a whole number of 64 bits. One with more fails.
+fn longs(array: &ArrayRef) -> Result<Vec<Option<i64>>> {
+    let long = |v: i128| {
         i64::try_from(v).map_err(|_| {
             let message = format!("Numeric value '{v}' is not recognized");
             sf("100038", "22018", message)
         })
     };
     let all = wholes(array)?.into_iter();
-    all.map(|v| v.map(seed).transpose()).collect()
+    all.map(|v| v.map(long).transpose()).collect()
 }
 
 /// The constant `value` of a parameter.
@@ -359,7 +411,7 @@ fn uniform(args: &[ArrayRef], ty: &DataType) -> Result<ArrayRef> {
     let [low, high, seed] = args else {
         return internal_err!("UNIFORM takes three arguments");
     };
-    let seeds = seeds(seed)?.into_iter();
+    let seeds = longs(seed)?.into_iter();
     let order = |ordered: bool, low: String, high: String| {
         if ordered {
             return Ok(());
@@ -396,7 +448,9 @@ fn randstr(args: &[ArrayRef]) -> Result<ArrayRef> {
     };
     let mut out = StringBuilder::new();
     let mut text = String::new();
-    for (length, seed) in wholes(length)?.into_iter().zip(seeds(seed)?) {
+    // The bytes that a column of text can still have.
+    let mut left = i64::from(i32::MAX);
+    for (length, seed) in longs(length)?.into_iter().zip(longs(seed)?) {
         let length = length.ok_or_else(|| invalid("NULL", "length must not be NULL"))?;
         if length < 0 {
             return Err(invalid(&length.to_string(), "length must not be negative"));
@@ -409,6 +463,12 @@ fn randstr(args: &[ArrayRef]) -> Result<ArrayRef> {
             out.append_null();
             continue;
         };
+        left -= length;
+        if left < 0 {
+            return Err(DataFusionError::External(Box::new(SfError::not_supported(
+                "a RANDSTR of more than 2 GiB for one batch of rows",
+            ))));
+        }
         let mut numbers = Numbers::seeded(seed);
         text.clear();
         for _ in 0..length {
@@ -431,7 +491,7 @@ fn normal(args: &[ArrayRef]) -> Result<ArrayRef> {
         return Err(invalid(&shown, "stddev must not be negative"));
     }
     let value = |seed| mean + deviation * Numbers::seeded(seed).normal();
-    let values: Float64Array = seeds(seed)?.into_iter().map(|s| s.map(value)).collect();
+    let values: Float64Array = longs(seed)?.into_iter().map(|s| s.map(value)).collect();
     Ok(Arc::new(values))
 }
 
