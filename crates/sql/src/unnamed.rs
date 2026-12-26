@@ -164,7 +164,11 @@ impl VisitorMut for Hide<'_> {
                 columns: self.output(&query.body),
             };
             self.given.insert(id, given);
-        } else if self.numbers_twice(&query.body) {
+        } else if matches!(*query.body, SetExpr::SetOperation { .. })
+            || self.numbers_twice(&query.body)
+        {
+            // The engine calls the second `id` of a wildcard in a set operation
+            // `id_1` (#391).
             self.write_out(&mut query.body);
         }
         let planned = self.planned.pop().unwrap_or_default();
