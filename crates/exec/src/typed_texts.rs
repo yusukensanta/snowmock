@@ -1,0 +1,71 @@
+//! A string that the engine would read as a date or time by itself, written as a
+//! cast to the type it stands beside. The session's input formats
+//! ([`crate::as_text`]) and time zone ([`crate::ltz`]) then count for it as
+//! they do for any cast (recorded, #579):
+//!
+//! - a string of a tuple in `(a, b) IN ((…), …)`;
+//! - the default of `LAG` and `LEAD`.
+
+use arrow::datatypes::DataType;
+use datafusion::common::DFSchema;
+use datafusion::common::tree_node::{Transformed, TreeNode};
+use datafusion::error::Result;
+use datafusion::logical_expr::expr::Cast;
+use datafusion::logical_expr::{Expr, ExprSchemable, LogicalPlan};
+
+use crate::ltz::{input_schema, map_named};
+
+/// Casts `text` to the type of `beside`, if it is a string and that a date or
+/// time. Whether it did.
+fn typed(text: &mut Expr, beside: &Expr, schema: &DFSchema) -> Result<bool> {
+    let to = beside.get_type(schema)?;
+    let temporal = matches!(
+        to,
+        DataType::Date32 | DataType::Time64(_) | DataType::Timestamp(..)
+    );
+    if !temporal || !text.get_type(schema)?.is_string() {
+        return Ok(false);
+    }
+    *text = Expr::Cast(Cast::new(Box::new(std::mem::take(text)), to));
+    Ok(true)
+}
+
+/// The values of a tuple.
+fn tuple(expr: &mut Expr) -> Option<&mut Vec<Expr>> {
+    match expr {
+        Expr::ScalarFunction(f) if f.func.name() == "struct" => Some(&mut f.args),
+        _ => None,
+    }
+}
+
+fn expr(mut expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
+    let mut changed = false;
+    match &mut expr {
+        Expr::InList(list) => {
+            if let Some(values) = tuple(&mut list.expr) {
+                for item in &mut list.list {
+                    for (text, value) in tuple(item).into_iter().flatten().zip(values.iter()) {
+                        changed |= typed(text, value, schema)?;
+                    }
+                }
+            }
+        }
+        Expr::WindowFunction(w) if matches!(w.fun.name(), "lag" | "lead") => {
+            if let [value, _, default, ..] = w.params.args.as_mut_slice() {
+                changed = typed(default, value, schema)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(Transformed::new_transformed(expr, changed))
+}
+
+/// `plan` with those strings cast. It comes before [`crate::shift`], which
+/// plans a default that is no literal.
+pub(crate) fn rewrite(plan: LogicalPlan) -> Result<LogicalPlan> {
+    plan.transform_up_with_subqueries(|node| {
+        let schema = input_schema(&node)?;
+        map_named(node, |e| e.transform_up(|e| expr(e, &schema)))
+    })
+    .map(|t| t.data)
+}
