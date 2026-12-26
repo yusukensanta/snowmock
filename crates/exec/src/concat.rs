@@ -21,29 +21,34 @@
 //! NULL) and only when they are strings or NULL, so other operand types keep
 //! the engine's behaviour.
 //!
-//! A chain `a || b || c` is one call with all its strings and not a call in a
-//! call: the engine writes out the arguments of a call to name its type, at
-//! each level again, so that planning a chain of nested ones took time with the
-//! third power of its length (#342). The result is the same, since `||` is
-//! associative and NULL if any string is.
+//! A chain `a || b || c` is planned as a call in a call. To give one a type the
+//! engine writes out its arguments, at each level again, and the planners and the
+//! passes over a plan ask at each level too: their time grew with the third power
+//! of the chain's length (#342). So the planners don't ask for the type of a
+//! chain ([`is_chain`]), and [`joined`] makes one call with all its strings, once
+//! the engine has found what a `GROUP BY` has in the select list: that can be the
+//! beginning of a chain (`GROUP BY a || '-'` and `a || '-' || MAX(b)`).
 
+use std::fmt::Write as _;
 use std::sync::Arc;
 
 use arrow::array::{ArrayRef, AsArray, GenericStringArray, OffsetSizeTrait};
 use arrow::compute::kernels::concat_elements::concat_elements_utf8_many;
 use arrow::datatypes::DataType;
+use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::{DFSchema, ScalarValue, internal_err};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::expr::ScalarFunction;
 use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawBinaryExpr, RawScalarExpr};
 use datafusion::logical_expr::{
-    ColumnarValue, Expr, ExprSchemable, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature,
-    Volatility,
+    ColumnarValue, Expr, ExprSchemable, LogicalPlan, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl,
+    Signature, Volatility,
 };
 use datafusion::sql::sqlparser::ast::BinaryOperator;
 use snowmock_core::SfError;
 
 use crate::int_args::{MAX_STRING, lengths};
+use crate::ltz::map_named;
 
 /// The engine name of `||` between two strings.
 const OPERATOR: &str = "snowmock_concat";
@@ -51,13 +56,14 @@ const OPERATOR: &str = "snowmock_concat";
 /// How many characters of the result the error quotes.
 const QUOTED: usize = 200;
 
-/// Plans `||` and `CONCAT` with the length check.
+/// Plans `||` with the length check. It comes before the engine's planner of
+/// arrays, which asks for the types of both sides of a `||`.
 #[derive(Debug)]
-pub(crate) struct Planner {
+pub(crate) struct OperatorPlanner {
     operator: Arc<ScalarUDF>,
 }
 
-impl Planner {
+impl OperatorPlanner {
     pub(crate) fn new() -> Self {
         Self {
             operator: Arc::new(ScalarUDF::from(ConcatOperator::new())),
@@ -73,7 +79,7 @@ fn is_text(ty: &DataType) -> bool {
     )
 }
 
-impl ExprPlanner for Planner {
+impl ExprPlanner for OperatorPlanner {
     fn plan_binary_op(
         &self,
         expr: RawBinaryExpr,
@@ -84,18 +90,23 @@ impl ExprPlanner for Planner {
         }
         let text = |e: &Expr| e.get_type(schema).is_ok_and(|ty| is_text(&ty));
         let RawBinaryExpr { op, left, right } = expr;
-        let mut args = match left {
-            // It gives a string, so its type needn't be asked for.
-            Expr::ScalarFunction(f) if f.func.name() == OPERATOR && text(&right) => f.args,
-            left if text(&left) && text(&right) => vec![left],
-            left => return Ok(PlannerResult::Original(RawBinaryExpr { op, left, right })),
-        };
-        args.push(right);
+        // A chain before this one gives a string. Asking for its type takes time
+        // for all of it.
+        if !(is_chain(&left) || text(&left)) || !text(&right) {
+            return Ok(PlannerResult::Original(RawBinaryExpr { op, left, right }));
+        }
         Ok(PlannerResult::Planned(Expr::ScalarFunction(
-            ScalarFunction::new_udf(self.operator.clone(), args),
+            ScalarFunction::new_udf(self.operator.clone(), vec![left, right]),
         )))
     }
+}
 
+/// Plans `CONCAT` with the length check. It comes after the planner of
+/// [`crate::strict_nulls`].
+#[derive(Debug)]
+pub(crate) struct Planner;
+
+impl ExprPlanner for Planner {
     fn plan_scalar(
         &self,
         expr: RawScalarExpr,
@@ -108,6 +119,53 @@ impl ExprPlanner for Planner {
         Ok(PlannerResult::Planned(Expr::ScalarFunction(
             ScalarFunction::new_udf(Arc::new(udf), expr.args),
         )))
+    }
+}
+
+/// Whether `expr` is a planned `||`, which gives a string.
+pub(crate) fn is_chain(expr: &Expr) -> bool {
+    matches!(expr, Expr::ScalarFunction(f) if f.func.name() == OPERATOR)
+}
+
+/// The strings of a chain whose last call has `args`, in order: `a`, `b` and `c`
+/// for `(a || b) || c`.
+fn strings(mut args: &[Expr]) -> Vec<&Expr> {
+    let mut all = Vec::new();
+    while let [first, rest @ ..] = args {
+        all.extend(rest.iter().rev());
+        match first {
+            Expr::ScalarFunction(f) if f.func.name() == OPERATOR => args = &f.args,
+            _ => {
+                all.push(first);
+                break;
+            }
+        }
+    }
+    all.reverse();
+    all
+}
+
+/// `plan` with each chain of `||` as one call. The result is the same: `||` is
+/// associative, and NULL if one of the strings is. So is the name of the call, by
+/// which the nodes above know it. The name of a window function has its keys as
+/// they print, so that one is kept with an alias.
+pub(crate) fn joined(plan: LogicalPlan) -> Result<LogicalPlan> {
+    plan.transform_up_with_subqueries(|node| {
+        map_named(node, |e| e.transform_down(|e| Ok(one_call(e))))
+    })
+    .map(|t| t.data)
+}
+
+/// `expr`, if it is a chain, as one call.
+fn one_call(expr: Expr) -> Transformed<Expr> {
+    match expr {
+        Expr::ScalarFunction(f)
+            if f.func.name() == OPERATOR && f.args.first().is_some_and(is_chain) =>
+        {
+            let all = strings(&f.args).into_iter().cloned().collect();
+            Transformed::yes(Expr::ScalarFunction(ScalarFunction::new_udf(f.func, all)))
+        }
+        other => Transformed::no(other),
     }
 }
 
@@ -134,13 +192,10 @@ fn too_long(row: usize, strings: &[ArrayRef]) -> DataFusionError {
     )))
 }
 
-/// Fails if a row of `args` joined would be longer than the longest string.
-/// A row with a NULL argument is NULL and doesn't fail.
-fn check_length(args: &[ColumnarValue], rows: usize) -> Result<()> {
-    let strings = args
-        .iter()
-        .map(|a| a.to_array(rows))
-        .collect::<Result<Vec<_>>>()?;
+/// Fails if a row of `strings` joined would be longer than the longest string.
+/// A row with a NULL is NULL and doesn't fail, or with `in_order`, as `||` does
+/// one after the other, only if it isn't too long before the NULL.
+fn check_length(strings: &[ArrayRef], rows: usize, in_order: bool) -> Result<()> {
     let lens = strings
         .iter()
         .map(lengths)
@@ -150,12 +205,14 @@ fn check_length(args: &[ColumnarValue], rows: usize) -> Result<()> {
         return Ok(());
     }
     for row in 0..rows {
-        let total = lens
-            .iter()
-            .map(|l| l.get(row).copied().flatten())
-            .sum::<Option<usize>>();
+        let mut row_lens = lens.iter().map(|l| l.get(row).copied().flatten());
+        let total = if in_order {
+            Some(row_lens.map_while(|n| n).sum())
+        } else {
+            row_lens.try_fold(0_usize, |sum, n| Some(sum + n?))
+        };
         if total.is_some_and(|t| t > MAX_STRING as usize) {
-            return Err(too_long(row, &strings));
+            return Err(too_long(row, strings));
         }
     }
     Ok(())
@@ -192,7 +249,12 @@ impl ScalarUDFImpl for CheckedConcat {
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        check_length(&args.args, args.number_rows)?;
+        let strings = args
+            .args
+            .iter()
+            .map(|a| a.to_array(args.number_rows))
+            .collect::<Result<Vec<_>>>()?;
+        check_length(&strings, args.number_rows, false)?;
         self.inner.invoke_with_args(args)
     }
 }
@@ -213,7 +275,7 @@ impl ConcatOperator {
 
 /// `a || b || …` over arrays of the same string type.
 fn join<O: OffsetSizeTrait>(strings: &[ArrayRef]) -> Result<ArrayRef> {
-    let strings: Vec<_> = strings.iter().map(|a| a.as_string::<O>()).collect();
+    let strings: Vec<_> = strings.iter().map(AsArray::as_string::<O>).collect();
     let out: GenericStringArray<O> = concat_elements_utf8_many(&strings)?;
     Ok(Arc::new(out))
 }
@@ -233,6 +295,23 @@ impl ScalarUDFImpl for ConcatOperator {
         } else {
             DataType::Utf8
         })
+    }
+
+    /// The name of a call in a call, `snowmock_concat(snowmock_concat(a,b),c)`,
+    /// for one call with all strings too, so that [`joined`] keeps names. It is
+    /// written in one pass, where the default writes the name of each call into
+    /// the next one's.
+    fn schema_name(&self, args: &[Expr]) -> Result<String> {
+        let strings = strings(args);
+        let mut name = format!("{OPERATOR}(").repeat(strings.len().saturating_sub(1));
+        for (i, string) in strings.iter().enumerate() {
+            if i == 0 {
+                write!(name, "{}", string.schema_name())?;
+            } else {
+                write!(name, ",{})", string.schema_name())?;
+            }
+        }
+        Ok(name)
     }
 
     /// NULL when one of the operands may be, so that a column built from
@@ -255,7 +334,6 @@ impl ScalarUDFImpl for ConcatOperator {
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        check_length(&args.args, args.number_rows)?;
         if args.args.is_empty() {
             return internal_err!("snowmock_concat takes arguments");
         }
@@ -272,6 +350,7 @@ impl ScalarUDFImpl for ConcatOperator {
             .iter()
             .map(|v| Ok(arrow::compute::cast(&v.to_array(rows)?, &ty)?))
             .collect::<Result<Vec<_>>>()?;
+        check_length(&strings, rows, true)?;
         let out = if ty == DataType::LargeUtf8 {
             join::<i64>(&strings)?
         } else {
@@ -336,6 +415,68 @@ mod tests {
         assert_eq!(query(&chain).unwrap(), text(&want));
     }
 
+    fn rows(sql: &str) -> Vec<Vec<Value>> {
+        let engine = crate::Engine::new(snowmock_storage::PartitionStore::in_memory());
+        let sql = sql.replace(
+            "FROM t",
+            "FROM (SELECT 'a' AS a, 'b' AS b UNION ALL SELECT 'a', 'c' UNION ALL SELECT 'd', NULL) AS t",
+        );
+        let result = engine.query(&sql, vec![], T0);
+        result.unwrap_or_else(|e| panic!("{sql}: {e:?}")).rows
+    }
+
+    #[test]
+    fn a_group_by_has_the_beginning_of_a_chain() {
+        // The engine finds a key in the select list by its form, so a chain
+        // must have its beginning as a part when it does.
+        for sql in [
+            "SELECT a || '-' || max(b) AS k FROM t GROUP BY a || '-' ORDER BY k",
+            "SELECT (a || '-') || max(b) AS k FROM t GROUP BY (a || '-') ORDER BY k",
+            "SELECT a || '-' || max(b) AS k FROM t GROUP BY a || '-' ORDER BY a || '-' || max(b)",
+            "SELECT k || max(b) AS j FROM (SELECT a || '-' AS k, b FROM t) AS s GROUP BY k ORDER BY j",
+        ] {
+            assert_eq!(rows(sql), [[text("a-c")], [Value::Null]], "{sql}");
+        }
+        assert_eq!(
+            rows("SELECT a || '-' FROM t GROUP BY a || '-' HAVING a || '-' || max(b) = 'a-c'"),
+            [[text("a-")]]
+        );
+        assert_eq!(
+            rows(
+                "SELECT a || '-' || row_number() OVER (ORDER BY a || '-') AS k FROM t
+                 GROUP BY a || '-' ORDER BY k"
+            ),
+            [[text("a-1")], [text("d-2")]]
+        );
+        // The engine names a window function by its keys as they print.
+        assert_eq!(
+            rows(
+                "SELECT max(b) OVER (PARTITION BY a || '-' || a ORDER BY a || '-' || b) AS k
+                 FROM t ORDER BY k NULLS LAST"
+            ),
+            [[text("b")], [text("c")], [Value::Null]]
+        );
+    }
+
+    #[test]
+    fn a_subtotal_has_no_key_in_a_chain() {
+        // A subtotal's row has NULL for the key `a || '-'`, so for a chain that
+        // begins with it, though it has a value for `a`.
+        assert_eq!(
+            rows(
+                "SELECT a, a || '-', a || '-' || 'k' FROM t
+                 GROUP BY ROLLUP (a, a || '-') ORDER BY 1 NULLS LAST, 2 NULLS LAST"
+            ),
+            [
+                [text("a"), text("a-"), text("a-k")],
+                [text("a"), Value::Null, Value::Null],
+                [text("d"), text("d-"), text("d-k")],
+                [text("d"), Value::Null, Value::Null],
+                [Value::Null, Value::Null, Value::Null],
+            ]
+        );
+    }
+
     #[test]
     fn the_longest_string_is_allowed() {
         // Recorded on Snowflake (#202): 134217728 characters is the longest
@@ -392,6 +533,18 @@ mod tests {
         );
         assert_eq!(
             query(&format!("NULL || repeat('a', {n})")).unwrap(),
+            Value::Null
+        );
+    }
+
+    #[test]
+    fn a_chain_too_long_before_a_null_fails() {
+        // `a || b || c` is `(a || b) || c`, and its first part fails.
+        let n = MAX_STRING;
+        let e = query(&format!("repeat('a', {n}) || 'b' || NULL")).unwrap_err();
+        assert_eq!(e.code, "100078");
+        assert_eq!(
+            query(&format!("repeat('a', {n}) || NULL || 'b'")).unwrap(),
             Value::Null
         );
     }
