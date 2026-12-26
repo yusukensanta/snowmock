@@ -636,7 +636,7 @@ fn convert(target: Target, try_: bool, value: Expr, time_zone: &str) -> Expr {
     let value = match target {
         Target::Date | Target::Time | Target::Ntz => to(value),
         Target::Ltz => ltz::to_ltz(try_, time_zone).call(vec![value]),
-        Target::Tz => timestamp_tz::function().call(vec![value, lit(9_i64), lit(try_)]),
+        Target::Tz => timestamp_tz::function(time_zone).call(vec![value, lit(9_i64), lit(try_)]),
     };
     target.scaled(value, 9)
 }
@@ -1101,7 +1101,21 @@ impl Target {
                 offsets.push(None);
                 continue;
             };
-            // Without an offset, a `TIMESTAMP_TZ` is in UTC here (#221).
+            if (self, offset) == (Target::Tz, &None) {
+                // A wall clock in the session's zone.
+                match timestamp_tz::zoned_wall(*wall, tz, true) {
+                    Some((instant, offset)) => {
+                        nanos.push(Some(instant));
+                        offsets.push(Some(offset));
+                    }
+                    None if try_ => {
+                        nanos.push(None);
+                        offsets.push(None);
+                    }
+                    None => return Err(far()),
+                }
+                continue;
+            }
             let minutes = offset.unwrap_or(0);
             let value = match (self, offset) {
                 (Target::Date, _) => i64::try_from(wall.div_euclid(DAY)).ok(),
