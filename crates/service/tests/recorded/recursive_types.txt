@@ -1,0 +1,35 @@
+> with recursive r (n) as (select 1 union all select n + 1.4 from r where n < 4) select n from r order by n
+[{"N":1},{"N":2.4},{"N":3.8},{"N":5.2}]
+
+> with recursive r (n) as (select 1 union all select n + 1.5 from r where n < 4) select n from r order by n
+[{"N":1},{"N":2.5},{"N":4}]
+
+> with recursive r (n) as (select 1 union all select round(n + 1.25, 1) from r where n < 4) select n from r order by n
+[{"N":1},{"N":2.3},{"N":3.6},{"N":4.9}]
+
+> with recursive r (n, m) as (select 1, 1.5 union all select n + 1, m + 0.25 from r where n < 3) select n, m from r order by n
+[{"M":1.5,"N":1},{"M":1.75,"N":2},{"M":2,"N":3}]
+
+> with recursive r (n, k) as (select 100::number(3,0), 0 union all select n / 8, k + 1 from r where k < 2) select n from r order by k
+[{"N":100},{"N":12.5},{"N":1.5625}]
+
+> with recursive r (n, k) as (select 1::number(10,3), 0 union all select n + 0.00001, k + 1 from r where k < 2) select n from r order by k
+[{"N":1},{"N":1.00001},{"N":1.00002}]
+
+> with recursive r (n, k) as (select 1.5, 0 union all select n::float * 2, k + 1 from r where k < 2) select n from r order by k
+ERR
+snowmock: ERR SNOWMOCK-0001
+
+> with recursive r (n, k) as (select 1.5, 0 union all select 2.25::float, k + 1 from r where k < 1) select n from r order by k
+ERR
+snowmock: ERR SNOWMOCK-0001
+
+> with recursive r (n, k) as (select 1, 0 union all select 2.5::float, k + 1 from r where k < 1) select n from r order by k
+ERR
+snowmock: ERR SNOWMOCK-0001
+
+> with recursive r (n, k) as (select 1.5::float, 0 union all select 2.25::number(10,2), k + 1 from r where k < 1) select n from r order by k
+[{"N":1.500000000000000e+00},{"N":2.250000000000000e+00}]
+
+> with recursive r (s, k) as (select 'ab'::varchar(2), 0 union all select 'abcdef'::varchar(6), k + 1 from r where k < 1) select s from r order by k
+[{"S":"ab"},{"S":"abcdef"}]

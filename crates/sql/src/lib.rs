@@ -57,6 +57,7 @@ mod pivot;
 mod placeholder;
 mod print;
 mod query;
+mod recursion_types;
 mod results;
 mod schema_options;
 mod select;
@@ -113,6 +114,7 @@ pub use query::{
     BindLiteral, CAST_BINARY_LENGTH, CAST_VARCHAR_LENGTH, ColumnsOf, LIST_CELL, SqlQuery,
     VariableRef, column_name, engine_expr, string_constant,
 };
+pub use recursion_types::retype_recursion;
 pub use results::Results;
 pub use sequence::{
     NEXTVAL_FUNCTION, Relation, SequenceName, default_reference, engine_expr_with_sequences,

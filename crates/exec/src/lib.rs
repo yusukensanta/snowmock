@@ -93,6 +93,7 @@ mod percentile;
 mod plan_widths;
 mod probe;
 mod random;
+mod recursive_retry;
 mod recursive_types;
 mod regexp;
 mod regexp_syntax;
@@ -1225,6 +1226,9 @@ fn fill(ctx: &SessionContext, column: &ColumnSpec) -> Result<Option<ScalarValue>
     value.cast_to(&ty).map(Some).map_err(|e| engine_error(&e))
 }
 
+/// How many columns of recursive CTEs [`plan`] widens.
+const RECURSIVE_RETRIES: usize = 16;
+
 /// The engine's plan for `sql`, with Snowflake's lengths on its literals
 /// ([`literal`]).
 ///
@@ -1248,10 +1252,20 @@ async fn plan(
         .execution_props()
         .query_execution_start_time;
     let parse = async || {
-        let planned = match ctx.sql(sql).await {
+        let mut planned = match ctx.sql(sql).await {
             Err(e) => variant::plan_again(ctx, sql, e).await,
             planned => planned,
         };
+        let mut text = sql.to_string();
+        // Each try settles a column of a recursive CTE.
+        for _ in 0..RECURSIVE_RETRIES {
+            let Err(error) = &planned else { break };
+            let Some(next) = recursive_retry::rewritten(&text, error) else {
+                break;
+            };
+            planned = ctx.sql(&next).await;
+            text = next;
+        }
         let (state, plan) = planned?.into_parts();
         let (plan, lists) = list_cells::typed(plan, !columns.is_empty())?;
         Ok((state, plan, lists))
