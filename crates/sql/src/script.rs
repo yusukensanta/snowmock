@@ -118,11 +118,51 @@ pub struct Declaration {
     pub value: Option<Fragment>,
 }
 
+/// What a block declares.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Declared {
+    /// A variable.
+    Variable(Declaration),
+    /// An exception.
+    Exception(ExceptionDeclaration),
+}
+
+/// `<name> EXCEPTION [(<number>, '<message>')]`
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExceptionDeclaration {
+    /// Canonical name.
+    pub name: String,
+    /// Where it is declared.
+    pub place: Place,
+    /// Its `SQLCODE`.
+    pub number: i64,
+    /// Its `SQLERRM`.
+    pub message: Option<String>,
+}
+
+/// `WHEN <exception> [OR …] [EXIT | CONTINUE] THEN …`
+#[derive(Debug, Clone, PartialEq)]
+pub struct Handler {
+    /// The exceptions that it takes; none for `OTHER`, which takes all.
+    pub names: Vec<Reference>,
+    /// Whether the block goes on after the statement that failed.
+    pub goes_on: bool,
+    /// What it does.
+    pub steps: Vec<Step>,
+}
+
 /// One statement of a block.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Step {
-    /// `LET x [<type>] [:= <expression>]`
-    Let(Declaration),
+    /// `LET x [<type>] [:= <expression>]`, or an exception.
+    Let(Declared),
+    /// `RAISE [<exception>]`
+    Raise {
+        /// The exception; `None` for the one that a handler has.
+        name: Option<Reference>,
+        /// Where the statement is.
+        place: Place,
+    },
     /// `x := <expression>`
     Assign {
         /// The variable.
@@ -171,13 +211,15 @@ pub enum Step {
     },
 }
 
-/// `[DECLARE …] BEGIN … END`
+/// `[DECLARE …] BEGIN … [EXCEPTION …] END`
 #[derive(Debug, Clone, PartialEq)]
 pub struct Block {
-    /// The variables before the `BEGIN`.
-    pub declared: Vec<Declaration>,
+    /// What is before the `BEGIN`.
+    pub declared: Vec<Declared>,
     /// The statements.
     pub steps: Vec<Step>,
+    /// The handlers after `EXCEPTION`.
+    pub handlers: Vec<Handler>,
 }
 
 /// Whether `sql` is a block. `BEGIN` alone, or before `TRANSACTION`, `WORK` or
@@ -247,24 +289,9 @@ struct Reader<'a> {
 }
 
 /// The words that start a statement of the language which isn't here yet.
-const MISSING: [&str; 17] = [
-    "FOR",
-    "WHILE",
-    "REPEAT",
-    "LOOP",
-    "OPEN",
-    "FETCH",
-    "CLOSE",
-    "RAISE",
-    "BREAK",
-    "EXIT",
-    "CONTINUE",
-    "ITERATE",
-    "CANCEL",
-    "AWAIT",
-    "ASYNC",
-    "CALL",
-    "EXCEPTION",
+const MISSING: [&str; 15] = [
+    "FOR", "WHILE", "REPEAT", "LOOP", "OPEN", "FETCH", "CLOSE", "BREAK", "EXIT", "CONTINUE",
+    "ITERATE", "CANCEL", "AWAIT", "ASYNC", "CALL",
 ];
 
 /// The words that can stand right before a variable (`RETURN:x`), and are no name of a
@@ -465,7 +492,7 @@ impl<'a> Reader<'a> {
         if self.is(self.at, "DECLARE") {
             self.at += 1;
             while !self.is(self.at, "BEGIN") || self.is_token(self.at + 1, &Token::Assignment) {
-                declared.push(self.declaration()?);
+                declared.push(self.declared()?);
                 self.token(&Token::SemiColon)?;
             }
             if declared.is_empty() {
@@ -473,9 +500,119 @@ impl<'a> Reader<'a> {
             }
         }
         self.word("BEGIN")?;
-        let steps = self.steps(depth, &["END"])?;
+        let steps = self.steps(depth, &["EXCEPTION", "END"])?;
+        let mut handlers = Vec::new();
+        if self.is(self.at, "EXCEPTION") {
+            self.at += 1;
+            handlers = self.handlers(depth)?;
+        }
         self.word("END")?;
-        Ok(Block { declared, steps })
+        Ok(Block {
+            declared,
+            steps,
+            handlers,
+        })
+    }
+
+    fn handlers(&mut self, depth: usize) -> SfResult<Vec<Handler>> {
+        let mut handlers: Vec<Handler> = Vec::new();
+        let mut last = self.place(self.at);
+        loop {
+            if handlers
+                .last()
+                .is_some_and(|handler| handler.names.is_empty())
+                && self.is(self.at, "WHEN")
+            {
+                return Err(SfError::new(
+                    "092203",
+                    "P0000",
+                    format!(
+                        "SQL compilation error: error line {} at position {}\nThe OTHER handler must be the last handler",
+                        last.line, last.position
+                    ),
+                ));
+            }
+            last = self.place(self.at);
+            self.word("WHEN")?;
+            let mut names = Vec::new();
+            if self.is(self.at, "OTHER") {
+                self.at += 1;
+            } else {
+                loop {
+                    names.push(self.reference(self.at)?);
+                    self.at += 1;
+                    if !self.is(self.at, "OR") {
+                        break;
+                    }
+                    self.at += 1;
+                }
+            }
+            let goes_on = self.is(self.at, "CONTINUE");
+            if goes_on || self.is(self.at, "EXIT") {
+                self.at += 1;
+            }
+            self.word("THEN")?;
+            let steps = self.steps(depth + 1, &["WHEN", "END"])?;
+            handlers.push(Handler {
+                names,
+                goes_on,
+                steps,
+            });
+            if self.is(self.at, "END") {
+                return Ok(handlers);
+            }
+        }
+    }
+
+    /// `<name> EXCEPTION [(<number>, '<message>')]`, or a variable.
+    fn declared(&mut self) -> SfResult<Declared> {
+        let start = self.at;
+        if !self.is(start + 1, "EXCEPTION") {
+            return self.declaration().map(Declared::Variable);
+        }
+        let mut exception = ExceptionDeclaration {
+            name: self.name(start)?,
+            place: self.place(start),
+            number: -20_000,
+            message: None,
+        };
+        self.at = start + 2;
+        if self.is_token(self.at, &Token::LParen) {
+            self.at += 1;
+            let minus = self.is_token(self.at, &Token::Minus);
+            self.at += usize::from(minus);
+            let Some(Token::Number(number, _)) = self.tokens.get(self.at).map(|t| &t.token) else {
+                return Err(self.unexpected(self.at));
+            };
+            let Ok(number) = number.parse::<i64>() else {
+                return Err(self.unexpected(self.at));
+            };
+            let number = if minus { -number } else { number };
+            self.at += 1;
+            self.token(&Token::Comma)?;
+            exception.message = match self.tokens.get(self.at).map(|t| &t.token) {
+                Some(Token::SingleQuotedString(text)) => Some(text.clone()),
+                Some(Token::DollarQuotedString(text)) => Some(text.value.clone()),
+                _ => return Err(self.unexpected(self.at)),
+            };
+            self.at += 1;
+            self.token(&Token::RParen)?;
+            // The bounds don't belong to it, whatever the message says (recorded).
+            if !(-20_998..=-20_001).contains(&number) {
+                return Err(SfError::new(
+                    "092207",
+                    "P0000",
+                    format!(
+                        "SQL compilation error: error line {} at position {}\n Invalid error code '{}'. Must be between -20,999 and -20,000",
+                        exception.place.line,
+                        exception.place.position,
+                        grouped(number)
+                    ),
+                ));
+            }
+            exception.number = number;
+        }
+        Ok(Declared::Exception(exception))
     }
 
     /// `<name> [<type>] [{ := | DEFAULT } <expression>]`
@@ -485,11 +622,7 @@ impl<'a> Reader<'a> {
         let end = self.semicolon(start)?;
         let assigns = |at: usize| self.is_token(at, &Token::Assignment) || self.is(at, "DEFAULT");
         let value_at = self.find(start + 1, &assigns).min(end);
-        for (word, what) in [
-            ("CURSOR", "a cursor"),
-            ("RESULTSET", "a RESULTSET"),
-            ("EXCEPTION", "an exception"),
-        ] {
+        for (word, what) in [("CURSOR", "a cursor"), ("RESULTSET", "a RESULTSET")] {
             if self.is(start + 1, word) {
                 return Err(not_yet(what));
             }
@@ -552,7 +685,7 @@ impl<'a> Reader<'a> {
         }
         if self.is(start, "LET") {
             self.at += 1;
-            return self.declaration().map(Step::Let);
+            return self.declared().map(Step::Let);
         }
         if self.is(start, "RETURN") {
             let end = self.semicolon(start)?;
@@ -562,6 +695,18 @@ impl<'a> Reader<'a> {
             }
             let value = (end > start + 1).then(|| self.expression(start + 1, end));
             return Ok(Step::Return(value.transpose()?));
+        }
+        if self.is(start, "RAISE") {
+            let end = self.semicolon(start)?;
+            self.at = end;
+            if end > start + 2 {
+                return Err(self.unexpected(start + 2));
+            }
+            let name = (end > start + 1).then(|| self.reference(start + 1));
+            return Ok(Step::Raise {
+                name: name.transpose()?,
+                place: self.place(start),
+            });
         }
         if self.is(start, "NULL") {
             self.at += 1;
@@ -1013,6 +1158,19 @@ fn columns(sql: &str) -> Option<usize> {
     };
     let all = select.projection.iter().all(told);
     all.then_some(select.projection.len())
+}
+
+/// A number with a comma between each three digits.
+fn grouped(number: i64) -> String {
+    let digits = number.unsigned_abs().to_string();
+    let mut out = String::new();
+    for (at, digit) in digits.chars().enumerate() {
+        if at > 0 && (digits.len() - at).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    if number < 0 { format!("-{out}") } else { out }
 }
 
 /// Snowflake's error for a `?` in a block.

@@ -5,10 +5,13 @@
 //! goes the way that a client's does, with its own query id; an expression is a
 //! `SELECT` that leaves no trace in the session's history.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use snowmock_core::{SfError, SfResult, SfType, Value, stack};
-use snowmock_sql::script::{self, Block, Declaration, Fragment, Place, Reference, Step};
+use snowmock_sql::script::{
+    self, Block, Declaration, Declared, ExceptionDeclaration, Fragment, Handler, Place, Reference,
+    Step,
+};
 
 use crate::variables::{self, sql_literal};
 use crate::{Bind, Column, Mode, QueryError, QueryOutcome, Service, Session, StatementKind};
@@ -23,6 +26,15 @@ const TEXT: SfType = SfType::Varchar {
 const ROW_COUNT: &str = "SQLROWCOUNT";
 const FOUND: &str = "SQLFOUND";
 const NOT_FOUND: &str = "SQLNOTFOUND";
+
+/// The variables of a handler. The first is NULL elsewhere, and the others unknown.
+const CODE: &str = "SQLCODE";
+const MESSAGE: &str = "SQLERRM";
+const STATE: &str = "SQLSTATE";
+
+/// The names of the exceptions that errors raise.
+const STATEMENT_ERROR: &str = "STATEMENT_ERROR";
+const EXPRESSION_ERROR: &str = "EXPRESSION_ERROR";
 
 /// How many blocks can run inside each other, through `EXECUTE IMMEDIATE`.
 const DEEPEST: usize = 16;
@@ -63,13 +75,111 @@ enum Affected {
     Unknown,
 }
 
-/// The types of the variables, scope by scope.
-type Types = Vec<BTreeMap<String, SfType>>;
+/// What a block or a branch declares, while it is checked.
+#[derive(Default)]
+struct Names {
+    /// The types of the variables.
+    variables: BTreeMap<String, SfType>,
+    exceptions: BTreeSet<String>,
+    /// The variables that its handlers can't read, as a `LET` made them: reading one
+    /// is an internal error on Snowflake (recorded).
+    hidden: BTreeSet<String>,
+    /// Whether this is the scope of a block in whose handlers we are.
+    handles: bool,
+}
+
+type Types = Vec<Names>;
+
+/// What a block or a branch declared, while it runs.
+#[derive(Default)]
+struct Scope {
+    variables: BTreeMap<String, Variable>,
+    /// The exceptions, each with a number that no other has: two of one name in two
+    /// blocks are two.
+    exceptions: BTreeMap<String, (usize, ExceptionDeclaration)>,
+}
+
+/// What kind of exception an error is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Kind {
+    Statement,
+    Expression,
+    /// One that a block declares, with its number.
+    Own(String, usize),
+}
+
+/// An error that a handler can take.
+#[derive(Debug, Clone)]
+struct Raised {
+    kind: Kind,
+    place: Place,
+    code: String,
+    sqlstate: String,
+    message: Option<String>,
+    /// For an error in a handler of the block with this number of blocks around it:
+    /// neither it nor a block in it takes the error.
+    outside: Option<usize>,
+}
+
+/// Why a step ended without a result.
+enum Failed {
+    Raised(Box<Raised>),
+    /// Something that no handler takes: snowmock's own errors, which don't happen on
+    /// Snowflake.
+    Fatal(SfError),
+}
+
+type Ran<T> = Result<T, Failed>;
+
+impl From<SfError> for Failed {
+    fn from(error: SfError) -> Self {
+        Self::Fatal(error)
+    }
+}
+
+impl From<Failed> for SfError {
+    /// The error of a block that no handler took.
+    fn from(failed: Failed) -> Self {
+        let raised = match failed {
+            Failed::Fatal(error) => return error,
+            Failed::Raised(raised) => raised,
+        };
+        let kind = match &raised.kind {
+            Kind::Statement => STATEMENT_ERROR,
+            Kind::Expression => EXPRESSION_ERROR,
+            Kind::Own(name, _) => name,
+        };
+        let text = raised
+            .message
+            .map_or_else(String::new, |m| format!(" : {m}"));
+        SfError::new(
+            &raised.code,
+            &raised.sqlstate,
+            format!(
+                "Uncaught exception of type '{kind}' on line {} at position {}{text}",
+                raised.place.line, raised.place.position
+            ),
+        )
+    }
+}
+
+/// A block around the current step that has handlers.
+struct Around<'a> {
+    handlers: &'a [Handler],
+    /// How many scopes there are up to the block's own.
+    scopes: usize,
+}
 
 struct Run<'a> {
     service: &'a Service,
     session: &'a mut Session,
-    scopes: Vec<BTreeMap<String, Variable>>,
+    scopes: Vec<Scope>,
+    /// The blocks whose handlers are asked, the innermost last.
+    around: Vec<Around<'a>>,
+    /// What the handlers that run now have taken, the innermost last.
+    taken: Vec<Raised>,
+    /// How many exceptions were declared.
+    declared: usize,
     affected: Affected,
     /// Whether a transaction was open when the block started.
     inside: bool,
@@ -86,25 +196,37 @@ fn incomplete_transaction() -> SfError {
     )
 }
 
-/// An error that no handler took. One of snowmock's own stays as it is.
-fn uncaught(kind: &str, place: Place, mut error: SfError) -> SfError {
-    if !error.code.starts_with("SNOWMOCK") {
-        error.message = format!(
-            "Uncaught exception of type '{kind}' on line {} at position {} : {}",
-            place.line,
-            place.position,
-            snowmock_sql::written_names(&error.message)
-        );
+/// Whether `error` is about something that Snowflake has and snowmock doesn't.
+fn is_ours(error: &SfError) -> bool {
+    // The engine doesn't know which of the functions that it lacks Snowflake has.
+    let lacks = || {
+        let (_, name) = error.message.split_once("Unknown function ")?;
+        let name = name.trim_end_matches('.').to_ascii_lowercase();
+        Some(snowmock_sql::is_function(&name))
+    };
+    error.code.starts_with("SNOWMOCK") || error.code == "002139" && lacks() == Some(true)
+}
+
+fn raised(kind: Kind, place: Place, error: SfError) -> Failed {
+    if is_ours(&error) {
+        return Failed::Fatal(error);
     }
-    error
+    Failed::Raised(Box::new(Raised {
+        kind,
+        place,
+        code: error.code.clone(),
+        sqlstate: error.sqlstate.clone(),
+        message: Some(snowmock_sql::written_names(&error.message)),
+        outside: None,
+    }))
 }
 
-fn in_statement(place: Place) -> impl Fn(SfError) -> SfError {
-    move |error| uncaught("STATEMENT_ERROR", place, error)
+fn in_statement(place: Place) -> impl Fn(SfError) -> Failed {
+    move |error| raised(Kind::Statement, place, error)
 }
 
-fn in_expression(place: Place) -> impl Fn(SfError) -> SfError {
-    move |error| uncaught("EXPRESSION_ERROR", place, error)
+fn in_expression(place: Place) -> impl Fn(SfError) -> Failed {
+    move |error| raised(Kind::Expression, place, error)
 }
 
 fn at(code: &str, sqlstate: &str, place: Place, detail: &str) -> SfError {
@@ -198,7 +320,10 @@ impl Service {
         let mut run = Run {
             service: self,
             session,
-            scopes: vec![BTreeMap::new()],
+            scopes: Vec::new(),
+            around: Vec::new(),
+            taken: Vec::new(),
+            declared: 0,
             affected: Affected::Nothing,
             inside,
             opened: false,
@@ -211,7 +336,7 @@ impl Service {
         if mode == Mode::Describe {
             return Ok(nothing);
         }
-        let end = run.walk(&block);
+        let end = run.walk(&block).map_err(SfError::from);
         if run.opened && run.session.txn.is_open() {
             let store = std::sync::Arc::clone(&self.catalog);
             run.session.txn.rollback(store.as_ref())?;
@@ -232,18 +357,33 @@ impl Service {
 /// twice, and variables without a type.
 impl Run<'_> {
     fn check(&mut self, block: &mut Block, types: &mut Types) -> SfResult<()> {
-        types.push(BTreeMap::new());
+        types.push(Names::default());
         for declared in &mut block.declared {
             self.declare(declared, types)?;
         }
+        let own = types.last().map(|names| names.variables.clone());
         self.check_steps(&mut block.steps, types)?;
+        if let (Some(names), Some(own)) = (types.last_mut(), own) {
+            let all = std::mem::replace(&mut names.variables, own);
+            names.hidden = all.into_keys().collect();
+            names
+                .hidden
+                .retain(|name| !names.variables.contains_key(name));
+            names.handles = true;
+        }
+        for handler in &mut block.handlers {
+            for name in &handler.names {
+                exception(name, types)?;
+            }
+            self.check_branch(&mut handler.steps, types)?;
+        }
         types.pop();
         Ok(())
     }
 
     /// The steps of a branch have a scope of their own.
     fn check_branch(&mut self, steps: &mut [Step], types: &mut Types) -> SfResult<()> {
-        types.push(BTreeMap::new());
+        types.push(Names::default());
         self.check_steps(steps, types)?;
         types.pop();
         Ok(())
@@ -260,6 +400,16 @@ impl Run<'_> {
                 Step::Return(value) => {
                     if let Some(value) = value {
                         self.check_names(value, types)?;
+                    }
+                }
+                Step::Raise {
+                    name: Some(name), ..
+                } => exception(name, types)?,
+                Step::Raise { name: None, place } => {
+                    if !types.iter().any(|names| names.handles) {
+                        let detail =
+                            "RAISE without specifying exception only allowed inside a handler.";
+                        return Err(at("092204", "P0000", *place, detail));
                     }
                 }
                 Step::Nothing => {}
@@ -315,13 +465,28 @@ impl Run<'_> {
         Ok(())
     }
 
-    fn declare(&mut self, declared: &mut Declaration, types: &mut Types) -> SfResult<()> {
+    fn declare(&mut self, declared: &mut Declared, types: &mut Types) -> SfResult<()> {
+        let declared = match declared {
+            Declared::Variable(variable) => variable,
+            Declared::Exception(exception) => {
+                let name = &exception.name;
+                let taken = [STATEMENT_ERROR, EXPRESSION_ERROR, "OTHER"].contains(&name.as_str());
+                let new = types
+                    .last_mut()
+                    .is_some_and(|names| names.exceptions.insert(name.clone()));
+                return if taken || !new {
+                    Err(declared_twice(name, exception.place))
+                } else {
+                    Ok(())
+                };
+            }
+        };
         let twice = types
             .last()
-            .is_some_and(|scope| scope.contains_key(&declared.name));
-        if twice || [ROW_COUNT, FOUND, NOT_FOUND].contains(&declared.name.as_str()) {
-            let detail = format!(" Variable with name '{}' declared twice.", declared.name);
-            return Err(at("092210", "P0000", declared.place, &detail));
+            .is_some_and(|names| names.variables.contains_key(&declared.name));
+        let given = [ROW_COUNT, FOUND, NOT_FOUND, CODE, MESSAGE, STATE];
+        if twice || given.contains(&declared.name.as_str()) {
+            return Err(declared_twice(&declared.name, declared.place));
         }
         let ty = match (&declared.ty, &declared.value) {
             (Some(ty), value) => {
@@ -358,8 +523,8 @@ impl Run<'_> {
         };
         declared.is_inferred = declared.ty.is_none();
         declared.ty = Some(ty);
-        if let Some(scope) = types.last_mut() {
-            scope.insert(declared.name.clone(), ty);
+        if let Some(names) = types.last_mut() {
+            names.variables.insert(declared.name.clone(), ty);
         }
         Ok(())
     }
@@ -384,57 +549,214 @@ fn select(expression: &Fragment) -> String {
     format!("SELECT ({}\n)", expression.text)
 }
 
+fn declared_twice(name: &str, place: Place) -> SfError {
+    let detail = format!(" Variable with name '{name}' declared twice.");
+    at("092210", "P0000", place, &detail)
+}
+
 fn find(types: &Types, name: &str) -> Option<SfType> {
-    types
-        .iter()
-        .rev()
-        .find_map(|scope| scope.get(name))
-        .copied()
+    let mut scopes = types.iter().rev();
+    scopes.find_map(|names| names.variables.get(name)).copied()
 }
 
 fn type_of(name: &Reference, types: &Types) -> SfResult<SfType> {
-    if [ROW_COUNT, FOUND, NOT_FOUND].contains(&name.name.as_str()) {
-        return Ok(TEXT);
+    match name.name.as_str() {
+        ROW_COUNT | FOUND | NOT_FOUND => return Ok(TEXT),
+        CODE => return Ok(SfType::INTEGER),
+        MESSAGE | STATE if types.iter().any(|names| names.handles) => return Ok(TEXT),
+        _ => {}
     }
-    find(types, &name.name).ok_or_else(|| unknown(name))
+    for names in types.iter().rev() {
+        if let Some(ty) = names.variables.get(&name.name) {
+            return Ok(*ty);
+        }
+        if names.hidden.contains(&name.name) {
+            return Err(SfError::not_supported(format!(
+                "reading {}, which a LET of the block made, in a handler of it",
+                name.name
+            )));
+        }
+    }
+    Err(unknown(name))
 }
 
-impl Run<'_> {
-    fn walk(&mut self, block: &Block) -> SfResult<End> {
-        self.scopes.push(BTreeMap::new());
-        let mut end = Ok(End::Next);
-        for declared in &block.declared {
-            if let Err(error) = self.set_first(declared) {
-                end = Err(error);
-                break;
-            }
-        }
-        if end.is_ok() {
-            end = self.steps(&block.steps);
-        }
+/// Fails unless there is an exception of this name.
+fn exception(name: &Reference, types: &Types) -> SfResult<()> {
+    let is_known = [STATEMENT_ERROR, EXPRESSION_ERROR].contains(&name.name.as_str())
+        || types
+            .iter()
+            .any(|names| names.exceptions.contains(&name.name));
+    if is_known { Ok(()) } else { Err(unknown(name)) }
+}
+
+impl<'a> Run<'a> {
+    fn walk(&mut self, block: &'a Block) -> Ran<End> {
+        self.scopes.push(Scope::default());
+        let end = self.walk_in_scope(block);
         self.scopes.pop();
         end
     }
 
-    fn branch(&mut self, steps: &[Step]) -> SfResult<End> {
-        self.scopes.push(BTreeMap::new());
+    fn walk_in_scope(&mut self, block: &'a Block) -> Ran<End> {
+        // The block's own handlers aren't for these (recorded).
+        for declared in &block.declared {
+            match self.declare_now(declared) {
+                Err(Failed::Raised(raised)) => {
+                    if let End::Return(value) = self.go_on(raised)? {
+                        return Ok(End::Return(value));
+                    }
+                }
+                other => other?,
+            }
+        }
+        self.around.push(Around {
+            handlers: &block.handlers,
+            scopes: self.scopes.len(),
+        });
+        let end = self.steps(&block.steps);
+        self.around.pop();
+        let raised = match end {
+            Err(Failed::Raised(raised)) => raised,
+            other => return other,
+        };
+        let is_ours = raised.outside.is_none_or(|count| self.around.len() < count);
+        let scopes = self.scopes.len();
+        let handler = is_ours.then(|| self.handler(&block.handlers, scopes, &raised));
+        match handler.flatten() {
+            Some(handler) => self.handle(handler, *raised),
+            None => Err(Failed::Raised(raised)),
+        }
+    }
+
+    /// The first of `handlers` that takes `raised`. Its names are those of the first
+    /// `scopes` scopes.
+    fn handler(
+        &self,
+        handlers: &'a [Handler],
+        scopes: usize,
+        raised: &Raised,
+    ) -> Option<&'a Handler> {
+        handlers.iter().find(|handler| {
+            handler.names.is_empty()
+                || handler.names.iter().any(|name| match &raised.kind {
+                    Kind::Statement => name.name == STATEMENT_ERROR,
+                    Kind::Expression => name.name == EXPRESSION_ERROR,
+                    Kind::Own(_, number) => self
+                        .exception(&name.name, scopes)
+                        .is_some_and(|(own, _)| own == number),
+                })
+        })
+    }
+
+    fn exception(&self, name: &str, scopes: usize) -> Option<&(usize, ExceptionDeclaration)> {
+        let mut scopes = self.scopes.iter().take(scopes).rev();
+        scopes.find_map(|scope| scope.exceptions.get(name))
+    }
+
+    fn handle(&mut self, handler: &'a Handler, raised: Raised) -> Ran<End> {
+        self.taken.push(raised);
+        let end = self.branch(&handler.steps);
+        self.taken.pop();
+        end
+    }
+
+    /// Asks the blocks around a step that failed for a handler with `CONTINUE`: then
+    /// the step after it is next.
+    fn go_on(&mut self, raised: Box<Raised>) -> Ran<End> {
+        let count = raised.outside.unwrap_or(usize::MAX).min(self.around.len());
+        let found = (0..count).rev().find_map(|at| {
+            let around = &self.around[at];
+            self.handler(around.handlers, around.scopes, &raised)
+                .map(|handler| (at, handler))
+        });
+        let Some((at, handler)) = found.filter(|(_, handler)| handler.goes_on) else {
+            return Err(Failed::Raised(raised));
+        };
+        // The handler is in its block's scope, and none for what fails in itself.
+        let scopes = self.scopes.split_off(self.around[at].scopes);
+        let around = self.around.split_off(at);
+        let end = self.handle(handler, *raised);
+        self.scopes.extend(scopes);
+        self.around.extend(around);
+        end.map_err(|failed| match failed {
+            Failed::Raised(mut raised) => {
+                raised.outside = Some(raised.outside.map_or(at, |count| count.min(at)));
+                Failed::Raised(raised)
+            }
+            fatal @ Failed::Fatal(_) => fatal,
+        })
+    }
+
+    fn branch(&mut self, steps: &'a [Step]) -> Ran<End> {
+        self.scopes.push(Scope::default());
         let end = self.steps(steps);
         self.scopes.pop();
         end
     }
 
-    fn steps(&mut self, steps: &[Step]) -> SfResult<End> {
+    fn steps(&mut self, steps: &'a [Step]) -> Ran<End> {
         for step in steps {
-            if let End::Return(value) = self.step(step)? {
+            let end = match self.step(step) {
+                Err(Failed::Raised(raised)) => self.go_on(raised)?,
+                other => other?,
+            };
+            if let End::Return(value) = end {
                 return Ok(End::Return(value));
             }
         }
         Ok(End::Next)
     }
 
-    fn step(&mut self, step: &Step) -> SfResult<End> {
+    fn declare_now(&mut self, declared: &Declared) -> Ran<()> {
+        match declared {
+            Declared::Variable(variable) => self.set_first(variable),
+            Declared::Exception(exception) => {
+                self.declared += 1;
+                let numbered = (self.declared, exception.clone());
+                if let Some(scope) = self.scopes.last_mut() {
+                    scope.exceptions.insert(exception.name.clone(), numbered);
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn raise(&self, name: Option<&Reference>, place: Place) -> Failed {
+        let Some(name) = name else {
+            return match self.taken.last() {
+                Some(raised) => Failed::Raised(Box::new(Raised {
+                    outside: None,
+                    ..raised.clone()
+                })),
+                None => SfError::internal("RAISE outside a handler").into(),
+            };
+        };
+        let (kind, number, message) = match name.name.as_str() {
+            STATEMENT_ERROR => (Kind::Statement, -20_000, None),
+            EXPRESSION_ERROR => (Kind::Expression, -20_000, None),
+            own => match self.exception(own, self.scopes.len()) {
+                Some((id, exception)) => (
+                    Kind::Own(own.to_string(), *id),
+                    exception.number,
+                    exception.message.clone(),
+                ),
+                None => return unknown(name).into(),
+            },
+        };
+        Failed::Raised(Box::new(Raised {
+            kind,
+            place,
+            code: number.to_string(),
+            sqlstate: "P0001".to_string(),
+            message,
+            outside: None,
+        }))
+    }
+
+    fn step(&mut self, step: &'a Step) -> Ran<End> {
         match step {
-            Step::Let(declared) => self.set_first(declared)?,
+            Step::Let(declared) => self.declare_now(declared)?,
+            Step::Raise { name, place } => return Err(self.raise(name.as_ref(), *place)),
             Step::Assign { to, value } => {
                 let ty = self.variable(to)?.ty;
                 let failed = in_expression(value.place);
@@ -502,12 +824,16 @@ impl Run<'_> {
         self.value(&format!("SELECT ? = ({}\n)", value.text), &binds)
     }
 
-    fn returns(&mut self, value: &Fragment) -> SfResult<Returned> {
+    fn returns(&mut self, value: &Fragment) -> Ran<Returned> {
         let (value, ty) = match value.variable() {
             Some(name) if name.name == ROW_COUNT => match self.count()? {
                 Some(rows) => (whole(rows), SfType::INTEGER),
                 None => (Value::Null, TEXT),
             },
+            Some(name) if name.name == CODE => {
+                let code = variables::text(&self.variable(name)?.value);
+                (Value::opt_text(code), TEXT)
+            }
             Some(name) => {
                 let variable = self.variable(name)?;
                 variable.first.unwrap_or((variable.value, variable.ty))
@@ -524,26 +850,39 @@ impl Run<'_> {
     }
 
     /// Makes a variable and gives it its first value.
-    fn set_first(&mut self, declared: &Declaration) -> SfResult<()> {
+    fn set_first(&mut self, declared: &Declaration) -> Ran<()> {
         let Some(ty) = declared.ty else {
-            return Err(SfError::internal("a variable without a type"));
+            return Err(SfError::internal("a variable without a type").into());
         };
         let mut variable = Variable {
             ty,
             value: Value::Null,
             first: None,
         };
-        if let Some(value) = &declared.value {
-            let failed = in_expression(value.place);
-            let (first, own) = self.evaluated(&select(value), value).map_err(&failed)?;
-            if declared.is_inferred {
-                variable.first = Some((first.clone(), own));
-            }
-            variable.value = self.converted(first, own, ty).map_err(&failed)?;
-        }
+        let done = match &declared.value {
+            Some(value) => self.first_value(value, declared.is_inferred, &mut variable),
+            None => Ok(()),
+        };
+        // It is there, and NULL, also if its value failed: a handler can go on.
         if let Some(scope) = self.scopes.last_mut() {
-            scope.insert(declared.name.clone(), variable);
+            scope.variables.insert(declared.name.clone(), variable);
         }
+        done
+    }
+
+    fn first_value(
+        &mut self,
+        value: &Fragment,
+        is_inferred: bool,
+        variable: &mut Variable,
+    ) -> Ran<()> {
+        let failed = in_expression(value.place);
+        let (first, own) = self.evaluated(&select(value), value).map_err(&failed)?;
+        let converted = self
+            .converted(first.clone(), own, variable.ty)
+            .map_err(&failed)?;
+        variable.value = converted;
+        variable.first = is_inferred.then_some((first, own));
         Ok(())
     }
 
@@ -552,7 +891,7 @@ impl Run<'_> {
             .scopes
             .iter_mut()
             .rev()
-            .find_map(|scope| scope.get_mut(&to.name))
+            .find_map(|scope| scope.variables.get_mut(&to.name))
             .ok_or_else(|| unknown(to))?;
         variable.first = first.map(|ty| (value.clone(), ty));
         variable.value = value;
@@ -568,6 +907,15 @@ impl Run<'_> {
         let found = |yes: bool| Some(yes.to_string());
         // These are texts, whatever they look like (recorded).
         Ok(match name.name.as_str() {
+            CODE => Variable {
+                ty: SfType::INTEGER,
+                value: (self.taken.last())
+                    .and_then(|raised| raised.code.parse().ok())
+                    .map_or(Value::Null, whole),
+                first: None,
+            },
+            MESSAGE => text(self.taken.last().and_then(|raised| raised.message.clone())),
+            STATE => text(self.taken.last().map(|raised| raised.sqlstate.clone())),
             ROW_COUNT => text(self.count()?.map(|rows| rows.to_string())),
             FOUND => text(self.count()?.and_then(|rows| found(rows > 0))),
             NOT_FOUND => text(self.count()?.and_then(|rows| found(rows == 0))),
@@ -575,7 +923,7 @@ impl Run<'_> {
                 .scopes
                 .iter()
                 .rev()
-                .find_map(|scope| scope.get(other))
+                .find_map(|scope| scope.variables.get(other))
                 .ok_or_else(|| unknown(name))?
                 .clone(),
         })
@@ -707,7 +1055,7 @@ impl Run<'_> {
         Ok(self.value(&format!("SELECT CAST(? AS {to})"), &binds)?.0)
     }
 
-    fn execute(&mut self, text: &Fragment, using: &[Reference], place: Place) -> SfResult<()> {
+    fn execute(&mut self, text: &Fragment, using: &[Reference], place: Place) -> Ran<()> {
         let (value, _) = self
             .evaluated(&select(text), text)
             .map_err(in_expression(text.place))?;
@@ -722,9 +1070,9 @@ impl Run<'_> {
                 Value::Boolean(yes) => Some(yes.to_string()),
                 Value::TimestampNtz(nanos) => Some(snowmock_core::civil::timestamp_text(nanos)),
                 Value::TimestampLtz(_) | Value::TimestampTz { .. } => {
-                    return Err(SfError::not_supported(
+                    return Err(Failed::Fatal(SfError::not_supported(
                         "USING with a timestamp with a time zone",
-                    ));
+                    )));
                 }
                 value => variables::text(&value),
             };
@@ -734,7 +1082,7 @@ impl Run<'_> {
         Ok(())
     }
 
-    fn sql(&mut self, statement: &Fragment, into: &[Reference]) -> SfResult<()> {
+    fn sql(&mut self, statement: &Fragment, into: &[Reference]) -> Ran<()> {
         let failed = in_statement(statement.place);
         if script::is_view_of_variables(statement) {
             return Err(failed(SfError::new(
@@ -764,11 +1112,9 @@ impl Run<'_> {
             return Ok(());
         }
         if out.columns.len() != into.len() {
-            return Err(script::into_mismatch(
-                statement.place,
-                out.columns.len(),
-                into.len(),
-            ));
+            return Err(
+                script::into_mismatch(statement.place, out.columns.len(), into.len()).into(),
+            );
         }
         let count = out.rows.len();
         let mut rows = out.rows.into_iter();
@@ -820,8 +1166,11 @@ impl Run<'_> {
         let out = self
             .service
             .run_in(self.session, inner, binds, None, Mode::Execute)
-            .map_err(|failed| failed.error)?;
-        // DDL ends one too, and without autocommit the next statement opens another.
+            .map_err(|failed| failed.error);
+        // DDL ends one too, also if it fails, and without autocommit the next statement
+        // opens another.
+        self.opened &= self.session.txn.is_open();
+        let out = out?;
         self.opened = (self.opened || begins) && !ends && self.session.txn.is_open();
         self.affected = affected(inner, &out);
         Ok(out)
