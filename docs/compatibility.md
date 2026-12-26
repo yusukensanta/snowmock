@@ -37,7 +37,7 @@ How far each Snowflake command and function is supported is tracked in `registry
 
 - Any password is accepted. Only the default (password) authenticator works.
 - Session and master tokens never expire, and token renewal (`/session/token-request`) isn't implemented.
-- Binds are supported only for `FIXED`, `REAL`, `TEXT` and `BOOLEAN`; named binds are not. With the default threshold, large array binds are sent inline and never through a `SYSTEM$BIND` stage, which snowmock doesn't have. A client that sets its own `arrayBindingThreshold` (Node, for one) still tries the stage; the `PUT` fails and the driver falls back to inline binds (#91).
+- Binds are supported only for `FIXED`, `REAL`, `TEXT` and `BOOLEAN`; named binds are not. From 65280 cells on, as with Snowflake, drivers upload array binds to a temporary stage, and snowmock reads them from there; the Python connector and the Node.js, JDBC and Go drivers are tested with it. What Snowflake does with such a request isn't recorded ([sessions](internals/sessions.md)).
 - `CURRENT_VERSION()` returns snowmock's version.
 - A name can be written as `IDENTIFIER('db.schema.t')`, `IDENTIFIER(?)` or `IDENTIFIER($variable)` in any statement. A `TEMPORARY` stage or file format belongs to its session, hides a permanent one of its name and goes when the session ends ([stages](internals/stages.md)).
 - A `PUT` or a `GET` is answered as if the account were on Google Cloud Storage, with snowmock's own address as the endpoint, a fixed token and no encryption key; the driver then uploads to snowmock or downloads from it ([stages](internals/stages.md), [ADR 0011](adr/0011-stage-uploads-as-gcs.md)). The Python connector (5.4.0 and 4.8.1), the JDBC driver (4.4.2), the Go driver (2.4.1) and the Node.js driver (3.5.0) are tested with it. JDBC, Go and Python versions before 5 get a URL for each file instead of the endpoint, and report `UPLOADED` for a file that was already staged and stays as it is, where Python 5.4.0 reports `SKIPPED` (#480). `write_pandas` of those Python versions works, but not with `bulk_upload_chunks=True`. Uploads aren't authenticated.
@@ -74,7 +74,7 @@ How far each Snowflake command and function is supported is tracked in `registry
   - multi-table `INSERT`;
   - `CLONE`, materialized and recursive views, `CREATE TABLE … AS SELECT` with column types, and `COPY GRANTS`;
   - `TIMESTAMP_TZ` columns holding data;
-  - most `ALTER TABLE` actions;
+  - most `ALTER TABLE` actions, and `COMMENT ON DATABASE` or `SCHEMA` ([catalog](internals/catalog.md));
   - clauses after a table that the engine doesn't apply: Time Travel (`AT`, `BEFORE`), `CHANGES`, `SAMPLE` and `TABLESAMPLE`; and `CONNECT BY`. Until v0.14.13 they were ignored and the query read the whole current table (#354).
 - `COUNT(x.*)` is `SNOWMOCK-0001`. Snowflake counts the rows without a NULL in any column (recorded 2026-12-26); versions up to v0.14.13 counted all rows when `x` was a subquery.
 - `FOR UPDATE` fails with `000002` (`0A000`), as recorded on Snowflake. For the Time Travel clauses Snowflake has errors of its own, recorded for a table without history (`000707`, `000709`) and without change tracking (`091930`); snowmock answers `SNOWMOCK-0001` in every case.
