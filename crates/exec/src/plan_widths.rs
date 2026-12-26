@@ -19,11 +19,14 @@
 
 use std::sync::Arc;
 
+use arrow::datatypes::Field;
 use datafusion::common::tree_node::{Transformed, TreeNodeRecursion};
 use datafusion::common::{DFSchema, DFSchemaRef, JoinType, NullEquality};
 use datafusion::error::Result;
 use datafusion::logical_expr::expr::{Alias, WindowFunction};
-use datafusion::logical_expr::{Expr, Join, LogicalPlan, Union, Window, WindowFunctionDefinition};
+use datafusion::logical_expr::{
+    Cast, Expr, Join, LogicalPlan, Projection, Union, Window, WindowFunctionDefinition,
+};
 
 use crate::widths::{self, Rule, Width};
 use crate::{outer_refs, recursive_types, set_numbers};
@@ -81,6 +84,70 @@ pub(crate) fn widest(plan: LogicalPlan) -> Result<LogicalPlan> {
     .map(|t| t.data)
 }
 
+/// `plan` with the branches of its `UNION`s cast to the type of a time or
+/// timestamp column whose scale is known, and with that scale. The casts that
+/// the engine would add have none, so that such a branch (a `NULL`, a `DATE`)
+/// would count as `TIMESTAMP_NTZ(9)`.
+pub(crate) fn branches_cast(plan: LogicalPlan) -> Result<LogicalPlan> {
+    let tag = Arc::new(widths::tag_function());
+    plan.transform_up_with_subqueries(|node| {
+        let LogicalPlan::Union(Union { inputs, schema }) = node else {
+            return Ok(Transformed::no(node));
+        };
+        let scales: Vec<_> = schema
+            .fields()
+            .iter()
+            .enumerate()
+            .map(|(i, to)| {
+                let branches: Vec<_> = inputs
+                    .iter()
+                    .map(|p| p.schema().field(i).as_ref())
+                    .collect();
+                to.data_type()
+                    .is_temporal()
+                    .then(|| common(to, &branches))
+                    .flatten()
+                    .flatten()
+            })
+            .collect();
+        let inputs = inputs
+            .into_iter()
+            .map(|input| {
+                let mut cast = false;
+                let columns = input
+                    .schema()
+                    .iter()
+                    .zip(schema.fields().iter().zip(&scales))
+                    .map(|(from, (to, scale))| {
+                        let column = Expr::from(from);
+                        if from.1.data_type() == to.data_type() || scale.is_none() {
+                            return column;
+                        }
+                        cast = true;
+                        let (qualifier, field) = from;
+                        let column =
+                            Expr::Cast(Cast::new(Box::new(column), to.data_type().clone()));
+                        widths::tag(&tag, column, *scale)
+                            .alias_qualified(qualifier.cloned(), field.name())
+                    })
+                    .collect();
+                Ok(if cast {
+                    Arc::new(LogicalPlan::Projection(Projection::try_new(
+                        columns, input,
+                    )?))
+                } else {
+                    input
+                })
+            })
+            .collect::<Result<_>>()?;
+        Ok(Transformed::yes(LogicalPlan::Union(Union {
+            inputs,
+            schema,
+        })))
+    })
+    .map(|t| t.data)
+}
+
 /// Whether `node` is one this pass rewrites.
 fn touched(node: &LogicalPlan) -> bool {
     match node {
@@ -101,25 +168,40 @@ fn set_operation(join: &Join) -> bool {
         && join.on.len() == join.left.schema().fields().len()
 }
 
+/// The length or scale of `field`, a column of a set operation over `branches`;
+/// `None` if no branch records one. They all have the default one then, and
+/// recording it for the column alone would give the engine's plan of the node a
+/// schema its branches don't have.
+#[allow(clippy::option_option)]
+fn common(field: &Field, branches: &[&Field]) -> Option<Option<Width>> {
+    if branches.iter().all(|f| !widths::recorded(f)) {
+        return None;
+    }
+    // Text that becomes a time or timestamp has no scale of its own (recorded
+    // 2026-12-26): `t3 UNION ALL '01:02:05'` is `TIME(3)`.
+    let moment = field.data_type().is_temporal();
+    let width = |branch: &&Field| match Width::of_field(branch) {
+        Width::Text(_) if moment => Width::Null,
+        width => width,
+    };
+    let widths: Vec<_> = branches.iter().map(width).collect();
+    // Without a common width, no branch's length or scale stands.
+    Some(widths::widest(&widths, Rule::Union))
+}
+
 /// `schema` with column `i` as wide as the widest of `branches(i)`.
 fn widened<'a>(
     schema: &DFSchemaRef,
-    branches: impl Fn(usize) -> Vec<&'a arrow::datatypes::Field>,
+    branches: impl Fn(usize) -> Vec<&'a Field>,
 ) -> Result<DFSchemaRef> {
     let fields = schema
         .iter()
         .enumerate()
         .map(|(i, (qualifier, field))| {
             let branches = branches(i);
-            // Branches that record no length or scale have the default one.
-            // Recording it here alone would give the engine's plan of the
-            // node a schema its branches don't have.
-            let field = if branches.iter().all(|f| !widths::recorded(f)) {
-                field.as_ref().clone()
-            } else {
-                let widths: Vec<_> = branches.into_iter().map(Width::of_field).collect();
-                // Without a common width, no branch's length or scale stands.
-                widths::field_with(field, widths::widest(&widths, Rule::Union))
+            let field = match common(field, &branches) {
+                Some(width) => widths::field_with(field, width),
+                None => field.as_ref().clone(),
             };
             (qualifier.cloned(), Arc::new(field))
         })
