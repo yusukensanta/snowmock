@@ -1,16 +1,15 @@
 //! Which client sent a request, for the few answers that depend on it.
 //!
 //! Every client gets the same answers, with these exceptions for drivers that
-//! can't use what the others can:
+//! can't use what the others can (#480): the Python connector before 5, the
+//! JDBC driver and the Go driver.
 //!
-//! - **File transfers.** The Python connector before 5 (#480) and the JDBC
-//!   driver put `https://` before the `endPoint` of a `PUT` or `GET` answer
-//!   when it starts with `http://`. Without an access token they use a URL
-//!   for each file instead, as it is.
+//! - **File transfers.** They put `https://` before the `endPoint` of a `PUT`
+//!   or `GET` answer when it starts with `http://`. Without an access token
+//!   they use a URL for each file instead, as it is.
 //! - **Error codes.** A code that isn't a number makes the Python connector
-//!   before 5 raise `ValueError` and the Go driver return the error of its
-//!   conversion, so the message is lost. The JDBC driver shows it as 0.
-//!
+//!   raise `ValueError` and the Go driver return the error of its conversion,
+//!   so the message is lost. The JDBC driver shows it as 0.
 //! - **`AUTOCOMMIT`.** The JDBC driver can't log in without it among the
 //!   parameters of the answer. The others don't get it: with it, the Python
 //!   connector no longer commits an open transaction at the end of a `with`
@@ -31,17 +30,20 @@ use snowmock_core::SfError;
 /// number, so that the other drivers show the same.
 const NOT_A_NUMBER: &str = "000013";
 
-/// What the answers to a client depend on.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct Client {
-    /// Transfers files by a URL for each one, not by the endpoint.
-    pub(crate) presigned_urls: bool,
-    /// Reads error codes as numbers.
-    numeric_codes: bool,
-    /// The JDBC driver: reads the session's `AUTOCOMMIT` from the answers, and
-    /// asks for each upload with the file's whole name in the stage, which
-    /// can have directories (`uploadStream`).
-    pub(crate) jdbc: bool,
+/// The drivers whose answers differ.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Client {
+    /// The Python connector, in a version before 5.
+    OldPython,
+    /// The JDBC driver.
+    Jdbc,
+    /// The Go driver, which the Terraform provider uses too.
+    Go {
+        /// Paths have backslashes there, which are escapes elsewhere.
+        windows: bool,
+    },
+    /// Any other client.
+    Other,
 }
 
 impl Client {
@@ -49,22 +51,30 @@ impl Client {
         // `PythonConnector/4.8.1 (Linux-…) CPython/3.12.3`
         let (name, rest) = user_agent.split_once('/').unwrap_or_default();
         let major = rest.split('.').next().and_then(|m| m.parse::<u32>().ok());
-        let (presigned_urls, numeric_codes) = match (name, major) {
-            ("PythonConnector", Some(..5)) | ("JDBC", _) => (true, true),
-            ("Go", _) => (false, true),
-            _ => (false, false),
-        };
-        Self {
-            presigned_urls,
-            numeric_codes,
-            jdbc: name == "JDBC",
+        match (name, major) {
+            ("PythonConnector", Some(..5)) => Self::OldPython,
+            ("JDBC", _) => Self::Jdbc,
+            ("Go", _) => Self::Go {
+                windows: rest.contains("(windows-"),
+            },
+            _ => Self::Other,
         }
+    }
+
+    /// Whether it transfers files by a URL for each one, not by the endpoint.
+    pub(crate) fn presigned_urls(self) -> bool {
+        self != Self::Other
+    }
+
+    /// Whether it reads error codes as numbers.
+    fn numeric_codes(self) -> bool {
+        self != Self::Other
     }
 
     /// `err` in a form that this client can show: with a code that is a
     /// number if it needs one, and snowmock's own code in the message.
     pub(crate) fn readable(self, err: &SfError) -> SfError {
-        if !self.numeric_codes || err.code.parse::<u32>().is_ok() {
+        if !self.numeric_codes() || err.code.parse::<u32>().is_ok() {
             return err.clone();
         }
         SfError::new(
@@ -92,32 +102,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn drivers_get_what_they_can_use() {
-        for (user_agent, presigned_urls, numeric_codes) in [
+    fn drivers_are_known_by_their_user_agent() {
+        for (user_agent, client) in [
             (
                 "PythonConnector/4.8.1 (Linux-6.8-x86_64) CPython/3.12.3",
-                true,
-                true,
+                Client::OldPython,
             ),
-            ("PythonConnector/3.17.0", true, true),
-            ("PythonConnector/5.4.0 (Linux) CPython/3.12.3", false, false),
-            ("PythonConnector/10.0.0", false, false),
-            ("PythonConnector/", false, false),
-            ("JDBC/4.4.2 (Linux 6.8) JAVA/21.0.2", true, true),
-            ("Go/2.4.1 (linux-amd64)", false, true),
-            ("JavaScript/3.5.0 (linux-x64) NodeJS/22.0.0", false, false),
-            ("", false, false),
+            ("PythonConnector/3.17.0", Client::OldPython),
+            (
+                "PythonConnector/5.4.0 (Linux) CPython/3.12.3",
+                Client::Other,
+            ),
+            ("PythonConnector/10.0.0", Client::Other),
+            ("PythonConnector/", Client::Other),
+            ("JDBC/4.4.2 (Linux 6.8) JAVA/21.0.2", Client::Jdbc),
+            (
+                "Go/2.4.1 (linux-amd64) gc/go1.27.5",
+                Client::Go { windows: false },
+            ),
+            (
+                "Go/2.4.1 (windows-amd64) gc/go1.27.5",
+                Client::Go { windows: true },
+            ),
+            ("JavaScript/3.5.0 (linux-x64) NodeJS/22.0.0", Client::Other),
+            ("", Client::Other),
         ] {
-            let expected = Client {
-                presigned_urls,
-                numeric_codes,
-                jdbc: user_agent.starts_with("JDBC"),
-            };
-            assert_eq!(
-                Client::from_user_agent(user_agent),
-                expected,
-                "{user_agent}"
-            );
+            assert_eq!(Client::from_user_agent(user_agent), client, "{user_agent}");
         }
     }
 }
