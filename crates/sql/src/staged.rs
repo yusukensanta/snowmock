@@ -224,6 +224,19 @@ fn ambiguous(name: &str) -> SfError {
     )
 }
 
+/// The error for a field beyond [`MAX_FIELD`], whose name is `written` in full.
+fn no_such_field(field: Option<usize>, name: &str, written: &str, span: Span) -> SfError {
+    // Beyond 32 bits it is no field at all (recorded).
+    if field.is_none_or(|n| i32::try_from(n).is_err()) {
+        return invalid_identifier(written, span);
+    }
+    SfError::new(
+        "001431",
+        "42601",
+        format!("SQL compilation error:\ncolumn '{name}' does not exist"),
+    )
+}
+
 /// What the columns of a source are.
 enum Columns {
     /// Those of the staged files at this index of [`Resolver::found`].
@@ -270,6 +283,11 @@ impl Source {
     /// Whether it is a staged location itself.
     fn is_location(&self) -> bool {
         self.staged().is_some() && !self.stands_for
+    }
+
+    /// Whether `name` is a column that the query of a `MERGE` has of its own.
+    fn has_own(&self, name: &str) -> bool {
+        self.stands_for && name.starts_with(OWN) && name != MARKER
     }
 
     fn has(&self, name: &str) -> Has {
@@ -633,13 +651,7 @@ impl Resolver<'_> {
                 match source.has(&name.value) {
                     Has::Yes => source,
                     // A column of the MERGE's query.
-                    Has::No
-                        if source.stands_for
-                            && name.value.starts_with(OWN)
-                            && name.value != MARKER =>
-                    {
-                        return Ok(None);
-                    }
+                    Has::No if source.has_own(&name.value) => return Ok(None),
                     Has::No if source.staged().is_some() || field.is_some() => {
                         return Err(invalid_identifier(&written(), start));
                     }
@@ -676,20 +688,7 @@ impl Resolver<'_> {
             }
             let column = match &source.columns {
                 Columns::Staged(_) if field.is_some_and(|n| n > MAX_FIELD) => {
-                    // Beyond 32 bits it is no field at all (recorded).
-                    let is_field = field.is_some_and(|n| i32::try_from(n).is_ok());
-                    return Err(if is_field {
-                        SfError::new(
-                            "001431",
-                            "42601",
-                            format!(
-                                "SQL compilation error:\ncolumn '{}' does not exist",
-                                name.value
-                            ),
-                        )
-                    } else {
-                        invalid_identifier(&written(), start)
-                    });
+                    return Err(no_such_field(field, &name.value, &written(), start));
                 }
                 Columns::Staged(index) => {
                     let read = &mut self.found[*index];
