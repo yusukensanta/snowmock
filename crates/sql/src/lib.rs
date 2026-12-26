@@ -59,6 +59,7 @@ mod placeholder;
 mod print;
 mod query;
 mod results;
+mod sample;
 mod schema_options;
 mod select;
 mod sequence;

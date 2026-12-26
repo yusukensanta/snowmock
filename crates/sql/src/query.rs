@@ -2912,7 +2912,10 @@ impl SqlQuery {
     ) -> String {
         // Too many columns are an error only for `render_checked`.
         let budget = Budget::full();
-        let mut query = self.rendered(resolve, columns, &budget);
+        let mut sampled = self.clone();
+        // A sample that Snowflake refuses stays, and fails in the engine.
+        let _ = crate::sample::rewrite(&mut sampled.query, &self.ctes);
+        let mut query = sampled.rendered(resolve, columns, &budget);
         let _ = crate::unnamed::hide_inner_names(&mut query, columns, &budget);
         sql_text(query)
     }
@@ -2962,6 +2965,7 @@ impl SqlQuery {
         budget: &Budget,
     ) -> snowmock_core::SfResult<String> {
         let mut merged = self.clone();
+        crate::sample::rewrite(&mut merged.query, &self.ctes)?;
         crate::using::rewrite(&mut merged.query, self, resolve, columns, budget)?;
         let mut query = merged.rendered(resolve, columns, budget);
         budget.check()?;

@@ -50,6 +50,14 @@
   crate: snowmock-sql
   internals_note: docs/internals/pivot.md
 
+- id: sql.sample
+  kind: command
+  name: SAMPLE | TABLESAMPLE
+  docs: https://docs.snowflake.com/en/sql-reference/constructs/sample
+  level: L2
+  crate: snowmock-sql
+  internals_note: docs/internals/sample.md
+
 - id: sql.drop_database
   kind: command
   docs: https://docs.snowflake.com/en/sql-reference/sql/drop-database
