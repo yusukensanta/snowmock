@@ -3,10 +3,14 @@
 //! Types are matched on their SQL text, so every spelling Snowflake accepts maps
 //! to the same canonical type (`INT` and `NUMBER(38,0)`, `STRING` and `VARCHAR`).
 
+use std::ops::ControlFlow;
+
 use snowmock_core::types::{
-    DEFAULT_TIME_SCALE, MAX_BINARY_LENGTH, MAX_NUMBER_PRECISION, MAX_VARCHAR_LENGTH,
+    DEFAULT_TIME_SCALE, LONGEST_BINARY, LONGEST_VARCHAR, MAX_BINARY_LENGTH, MAX_NUMBER_PRECISION,
+    MAX_VARCHAR_LENGTH,
 };
 use snowmock_core::{SfError, SfResult, SfType};
+use sqlparser::ast::{Expr, Visit, visit_expressions};
 
 fn invalid(text: &str) -> SfError {
     SfError::new(
@@ -16,10 +20,69 @@ fn invalid(text: &str) -> SfError {
     )
 }
 
+/// `length` if it is between 1 and `longest`; otherwise the error `code`, which
+/// calls it `what` (recorded 2026-12-26). The place in the statement isn't known.
+fn bounded(length: u64, longest: u32, code: &str, what: &str) -> SfResult<u32> {
+    match u32::try_from(length) {
+        Ok(n) if (1..=longest).contains(&n) => Ok(n),
+        _ => Err(SfError::new(
+            code,
+            "42601",
+            format!(
+                "SQL compilation error: error line 0 at position 0\nInvalid {what} length: {}. \
+                 Must be between 1 and {}.",
+                grouped(length),
+                grouped(longest.into())
+            ),
+        )),
+    }
+}
+
+fn characters(length: u64) -> SfResult<u32> {
+    bounded(length, LONGEST_VARCHAR, "001810", "character")
+}
+
+fn binary(length: u64) -> SfResult<u32> {
+    bounded(length, LONGEST_BINARY, "001816", "binary")
+}
+
+/// `n` with commas between the thousands.
+fn grouped(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, digit) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out
+}
+
+/// Fails if a cast in `tree` is to a string or binary type of a length that
+/// there isn't.
+///
+/// # Errors
+/// `001810` for a string and `001816` for bytes.
+pub(crate) fn check_casts(tree: &impl Visit) -> SfResult<()> {
+    let checked = visit_expressions(tree, |expr| match expr {
+        Expr::Cast { data_type, .. } => match sf_type(&data_type.to_string()) {
+            Err(e) if matches!(&*e.code, "001810" | "001816") => ControlFlow::Break(e),
+            _ => ControlFlow::Continue(()),
+        },
+        _ => ControlFlow::Continue(()),
+    });
+    match checked {
+        ControlFlow::Break(e) => Err(e),
+        ControlFlow::Continue(()) => Ok(()),
+    }
+}
+
 /// Maps a data type as written (`sqlparser`'s `DataType` rendered to text).
 ///
 /// # Errors
-/// `SNOWMOCK-0001` for a type snowmock doesn't know.
+/// `002040` for a type snowmock doesn't know, and those of [`check_casts`] for
+/// a length that there isn't.
 pub fn sf_type(text: &str) -> SfResult<SfType> {
     let upper = text.trim().to_uppercase();
     // Time zone suffixes: `TIMESTAMP(3) WITH TIME ZONE` and friends.
@@ -36,18 +99,19 @@ pub fn sf_type(text: &str) -> SfResult<SfType> {
         Some((n, rest)) => (n.trim(), rest.trim_end_matches(')')),
         None => (core.trim(), ""),
     };
-    let nums: Vec<u32> = if args.is_empty() {
+    let nums: Vec<u64> = if args.is_empty() {
         Vec::new()
     } else {
         args.split(',')
-            .map(|a| a.trim().parse::<u32>().map_err(|_| invalid(text)))
+            .map(|a| a.trim().parse::<u64>().map_err(|_| invalid(text)))
             .collect::<SfResult<_>>()?
     };
     let small = |i: usize, default: u8| -> SfResult<u8> {
         nums.get(i)
             .map_or(Ok(default), |n| u8::try_from(*n).map_err(|_| invalid(text)))
     };
-    let length = |default: u32| nums.first().copied().unwrap_or(default);
+    let length = |default: u32| nums.first().map_or(Ok(default), |n| characters(*n));
+    let bytes = |default: u32| nums.first().map_or(Ok(default), |n| binary(*n));
     // Only for these types: the first number of the others can be above 255.
     let ts_scale = || small(0, DEFAULT_TIME_SCALE);
     let ty = match (name, tz) {
@@ -70,11 +134,11 @@ pub fn sf_type(text: &str) -> SfResult<SfType> {
             | "CHAR VARYING" | "NCHAR VARYING",
             None,
         ) => SfType::Varchar {
-            length: length(MAX_VARCHAR_LENGTH),
+            length: length(MAX_VARCHAR_LENGTH)?,
         },
-        ("CHAR" | "CHARACTER" | "NCHAR", None) => SfType::Varchar { length: length(1) },
+        ("CHAR" | "CHARACTER" | "NCHAR", None) => SfType::Varchar { length: length(1)? },
         ("BINARY" | "VARBINARY", None) => SfType::Binary {
-            length: length(MAX_BINARY_LENGTH),
+            length: bytes(MAX_BINARY_LENGTH)?,
         },
         ("BOOLEAN" | "BOOL", None) => SfType::Boolean,
         ("DATE", None) => SfType::Date,
@@ -121,6 +185,8 @@ mod tests {
             ("CHAR(1000)", "VARCHAR(1000)"),
             ("CHAR", "VARCHAR(1)"),
             ("BINARY(8388608)", "BINARY(8388608)"),
+            ("VARCHAR(134217728)", "VARCHAR(134217728)"),
+            ("BINARY(67108864)", "BINARY(67108864)"),
             ("BINARY", "BINARY(8388608)"),
             ("TIMESTAMP", "TIMESTAMP_NTZ(9)"),
             ("TIMESTAMP(3)", "TIMESTAMP_NTZ(3)"),
@@ -131,6 +197,44 @@ mod tests {
         ];
         for (input, expected) in cases {
             assert_eq!(sf_type(input).unwrap().to_string(), expected, "{input}");
+        }
+    }
+
+    /// Recorded 2026-12-26 (query 01c951ad-c805-af85-0006-11ba000f0376).
+    #[test]
+    fn a_length_has_limits() {
+        for (text, code, message) in [
+            (
+                "VARCHAR(134217729)",
+                "001810",
+                "Invalid character length: 134,217,729. Must be between 1 and 134,217,728.",
+            ),
+            (
+                "CHAR(4294967296)",
+                "001810",
+                "Invalid character length: 4,294,967,296. Must be between 1 and 134,217,728.",
+            ),
+            (
+                "VARCHAR(0)",
+                "001810",
+                "Invalid character length: 0. Must be between 1 and 134,217,728.",
+            ),
+            (
+                "BINARY(67108865)",
+                "001816",
+                "Invalid binary length: 67,108,865. Must be between 1 and 67,108,864.",
+            ),
+            (
+                "BINARY(0)",
+                "001816",
+                "Invalid binary length: 0. Must be between 1 and 67,108,864.",
+            ),
+        ] {
+            let e = sf_type(text).unwrap_err();
+            assert_eq!((&*e.code, &*e.sqlstate), (code, "42601"), "{text}");
+            assert!(e.message.ends_with(message), "{}", e.message);
+            let e = crate::compile(&format!("select (select 'a'::{text}) from t")).unwrap_err();
+            assert_eq!(e.code, code, "{text}");
         }
     }
 
