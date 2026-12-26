@@ -654,6 +654,17 @@ pub enum Compiled {
     /// `MERGE INTO t USING s ON ... WHEN ...`, `UPDATE t SET c = expr [, ...]
     /// [FROM ...] [WHERE ...]` and `DELETE FROM t [USING ...] [WHERE ...]`
     Merge(Box<Merge>),
+    /// `COMMENT [IF EXISTS] ON DATABASE | SCHEMA name IS '<text>'`
+    CommentContainer {
+        /// The database, or the schema (one or two parts).
+        name: ObjName,
+        /// Whether it is a schema.
+        schema: bool,
+        /// `IF EXISTS`.
+        if_exists: bool,
+        /// The comment.
+        comment: String,
+    },
     /// `TRUNCATE [TABLE] [IF EXISTS] t`
     Truncate {
         /// The table to empty.

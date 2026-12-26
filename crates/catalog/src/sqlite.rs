@@ -1057,6 +1057,21 @@ impl MetadataStore for SqliteStore {
         Ok(outcome.unwrap_or(Created::New))
     }
 
+    fn set_comment(&self, database: &str, schema: Option<&str>, comment: &str) -> SfResult<bool> {
+        let conn = self.conn()?;
+        let changed = match schema {
+            Some(schema) => conn.execute(
+                "UPDATE schemas SET comment = ?3 WHERE database = ?1 AND name = ?2",
+                params![database, schema, comment],
+            ),
+            None => conn.execute(
+                "UPDATE databases SET comment = ?2 WHERE name = ?1",
+                params![database, comment],
+            ),
+        };
+        Ok(changed.map_err(|e| sql_err(&e))? > 0)
+    }
+
     fn drop_schema(&self, database: &str, name: &str) -> SfResult<bool> {
         let mut conn = self.conn()?;
         let tx = conn.transaction().map_err(|e| sql_err(&e))?;

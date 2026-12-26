@@ -86,7 +86,7 @@ How far each Snowflake command and function is supported is tracked in `registry
   - multi-table `INSERT`;
   - `CLONE` of other objects than tables, schemas and databases, of a schema with anything but tables, views, sequences, file formats, functions, procedures and stages, `CLONE … AT | BEFORE`, and materialized and recursive views;
   - `TIMESTAMP_TZ` columns holding data;
-  - most `ALTER TABLE` actions, and `COMMENT ON DATABASE` or `SCHEMA` ([catalog](internals/catalog.md));
+  - most `ALTER TABLE` actions ([catalog](internals/catalog.md));
   - clauses after a table that the engine doesn't apply: Time Travel (`AT`, `BEFORE`), `CHANGES`, `SAMPLE` and `TABLESAMPLE`; and `CONNECT BY`. Until v0.14.13 they were ignored and the query read the whole current table (#354).
 - `COUNT(x.*)` is `SNOWMOCK-0001`. Snowflake counts the rows without a NULL in any column (recorded 2026-12-26); versions up to v0.14.13 counted all rows when `x` was a subquery.
 - `FOR UPDATE` fails with `000002` (`0A000`), as recorded on Snowflake. For the Time Travel clauses Snowflake has errors of its own, recorded for a table without history (`000707`, `000709`) and without change tracking (`091930`); snowmock answers `SNOWMOCK-0001` in every case.

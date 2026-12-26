@@ -305,6 +305,23 @@ impl MetadataStore for MemoryStore {
         Ok(outcome.unwrap_or(Created::New))
     }
 
+    fn set_comment(&self, database: &str, schema: Option<&str>, comment: &str) -> SfResult<bool> {
+        let mut dbs = self.lock()?;
+        let Some(db) = dbs.get_mut(database) else {
+            return Ok(false);
+        };
+        let own = match schema {
+            Some(schema) => {
+                let info = db.schemas.get_mut(schema).and_then(|s| s.info.as_mut());
+                let Some(info) = info else { return Ok(false) };
+                &mut info.comment
+            }
+            None => &mut db.info.comment,
+        };
+        *own = Some(comment.to_string());
+        Ok(true)
+    }
+
     fn drop_schema(&self, database: &str, name: &str) -> SfResult<bool> {
         let mut dbs = self.lock()?;
         let existed = dbs
