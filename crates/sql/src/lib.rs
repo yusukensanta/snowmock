@@ -34,6 +34,7 @@ mod ctes;
 mod ddl;
 mod ddl_text;
 mod default_value;
+mod describe_type;
 mod dml;
 mod dml_errors;
 mod double_dot;
@@ -268,6 +269,8 @@ pub enum ConstExpr {
     },
     /// `IS_ROLE_IN_SESSION('name')`.
     RoleInSession(String),
+    /// `SYSTEM$CANCEL_ALL_QUERIES(<session id>)`.
+    CancelAllQueries(u64),
     /// A bind variable, supplied with the request.
     Bind {
         /// 1-based position in the request's bindings.
@@ -886,7 +889,8 @@ pub enum Compiled {
 /// describe request reports it; 0 when there are none or it does not parse.
 #[must_use]
 pub fn bind_count(sql: &str) -> usize {
-    let Ok(sql) = stage::source::mark(sql) else {
+    let unscoped = lexical::without_scoped(sql);
+    let Ok(sql) = stage::source::mark(unscoped.as_deref().unwrap_or(sql)) else {
         return 0;
     };
     limits::parse(&sql).map_or(0, |statements| {
@@ -941,6 +945,8 @@ fn without_parser(sql: &str) -> Option<SfResult<Compiled>> {
 pub fn compile(sql: &str) -> SfResult<Compiled> {
     // Before anything reads the text: none of it runs when this refuses it.
     lexical::check(sql)?;
+    let unscoped = lexical::without_scoped(sql);
+    let sql = unscoped.as_deref().unwrap_or(sql);
     let typed = sql;
     // `database..name` for every reader that follows.
     let written = double_dot::written_out(sql);
@@ -954,6 +960,9 @@ pub fn compile(sql: &str) -> SfResult<Compiled> {
             (*transient, *comment) = (options.transient, options.comment);
         }
         return Ok(compiled);
+    }
+    if let Some(rest) = describe_type::take(sql) {
+        return compile(&rest?);
     }
     if let Some(compiled) = without_parser(sql) {
         return compiled;
@@ -1051,6 +1060,19 @@ fn insert_statement(insert: sqlparser::ast::Insert, sql: &str) -> SfResult<Compi
     let sqlparser::ast::TableObject::TableName(table) = &insert.table else {
         return Err(SfError::not_supported("INSERT INTO TABLE(<function>)"));
     };
+    // Clauses of other databases, which would be left out: in the order
+    // they are written in, so that the first one is reported.
+    let foreign: [(bool, &[&str]); 6] = [
+        (insert.or.is_some(), &["OR", "REPLACE"]),
+        (insert.partitioned.is_some(), &["PARTITION"]),
+        (insert.overriding.is_some(), &["OVERRIDING"]),
+        (insert.output.is_some(), &["OUTPUT"]),
+        (insert.on.is_some(), &["ON"]),
+        (insert.returning.is_some(), &["RETURNING"]),
+    ];
+    if let Some((_, words)) = foreign.into_iter().find(|(written, _)| *written) {
+        return Err(dml_errors::Tokens::of(sql).clause(words));
+    }
     // Only `INSERT [OVERWRITE] INTO <table>`, without the word TABLE.
     if !insert.into || insert.has_table_keyword {
         return Err(dml_errors::Tokens::of(sql).insert_target());
@@ -1126,6 +1148,62 @@ mod tests {
             Ok(other) => panic!("{sql}: not a constant select: {other:?}"),
             Err(e) => panic!("{sql}: {e}"),
         }
+    }
+
+    #[test]
+    fn a_temporary_routine_in_python_is_refused() {
+        for kind in ["function", "procedure"] {
+            let sql = format!(
+                "create temporary {kind} f(a int) returns int language python \
+                 runtime_version='3.13' handler='f' as $$def f(a): return a$$"
+            );
+            let error = compile(&sql).unwrap_err();
+            assert_eq!(error.code, "SNOWMOCK-0001", "{error}");
+            assert!(compile(&sql.replace("temporary ", "")).is_ok(), "{kind}");
+        }
+    }
+
+    #[test]
+    fn scoped_temporary_is_temporary() {
+        for (scoped, plain) in [
+            (
+                "create scoped temporary table t (a int)",
+                "create temporary table t (a int)",
+            ),
+            (
+                "create scoped temporary table t as select ? a",
+                "create        temporary table t as select ? a",
+            ),
+            (
+                "CREATE OR REPLACE SCOPED TEMP TABLE t AS SELECT 1 a",
+                "CREATE OR REPLACE        TEMP TABLE t AS SELECT 1 a",
+            ),
+            (
+                " /* q */ create SCOPED TEMPORARY     stage if not exists s",
+                " /* q */ create        TEMPORARY     stage if not exists s",
+            ),
+            (
+                "create scoped temporary file format if not exists f type = csv",
+                "create temporary file format if not exists f type = csv",
+            ),
+        ] {
+            assert_eq!(
+                format!("{:?}", compile(scoped).unwrap()),
+                format!("{:?}", compile(plain).unwrap()),
+                "{scoped}"
+            );
+        }
+        for sql in [
+            "create scoped table t (a int)",
+            "create scoped transient table t (a int)",
+            "create temporary scoped table t (a int)",
+            "create scoped temporary view v as select 1",
+        ] {
+            assert!(compile(sql).is_err(), "{sql}");
+        }
+        let sql = "create scoped temporary table t as select ? a";
+        assert_eq!(bind_count(sql), 1);
+        assert!(script::creates_table(sql));
     }
 
     #[test]

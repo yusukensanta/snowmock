@@ -125,6 +125,21 @@ impl Tokens {
         }
     }
 
+    /// `001003` for a clause that Snowflake doesn't have, at the first of the
+    /// `words` it can begin with. `OR` and `REPLACE` come right after `INSERT`,
+    /// `ON` before what it is about, and the others are looked for from the end,
+    /// past a column of their name.
+    pub(crate) fn clause(&self, words: &[&str]) -> SfError {
+        let at = words.iter().find_map(|word| match *word {
+            "OR" | "REPLACE" => self.find(word),
+            "ON" => (0..self.end()).find(|&n| {
+                self.is(n, "ON") && (self.is(n + 1, "CONFLICT") || self.is(n + 1, "DUPLICATE"))
+            }),
+            _ => self.rfind_outside(word),
+        });
+        self.unexpected(&[at.unwrap_or(self.end())])
+    }
+
     /// `001003` for an `INSERT` without `INTO`, or with `TABLE` after it.
     pub(crate) fn insert_target(&self) -> SfError {
         let at = 1 + usize::from(self.is(1, "OVERWRITE"));

@@ -15,7 +15,7 @@ use snowmock_sql::{ObjName, Results, SqlQuery};
 use uuid::Uuid;
 
 use crate::catalog_exec::CatalogExec;
-use crate::{Column, QueryError, QueryOutcome, Session};
+use crate::{Column, QueryError, QueryOutcome, QueryStatus, Session};
 
 /// The database and schema of the tables that hold a result, for the query
 /// that reads them. No statement can name them: a name has no such characters
@@ -126,6 +126,11 @@ impl Kept {
             return;
         };
         session.queries.push(id);
+        let failed = done.as_ref().err().map(|failed| failed.error.clone());
+        let statuses = session.statuses.lock();
+        statuses
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(id, failed);
         let (size, result) = match done {
             // The driver makes the result of a PUT or a GET.
             Ok(outcome) if outcome.transfer.is_some() => return,
@@ -145,6 +150,23 @@ impl Kept {
             result,
         };
         self.entries().add(id, entry, LIMITS.all);
+    }
+}
+
+impl Kept {
+    /// How a statement of `user` in any session ended, while it is kept.
+    pub(crate) fn status(&self, id: Uuid, user: &str, now: Timestamp) -> Option<QueryStatus> {
+        let entries = self.entries();
+        let entry = entries.by_id.get(&id);
+        let entry = entry.filter(|e| e.user == user && !is_over(e, now))?;
+        Some(match &entry.result {
+            Some(_) => QueryStatus::Succeeded,
+            None => QueryStatus::Failed(SfError::new(
+                "000711",
+                "02000",
+                format!("Query {id} has no result because it failed"),
+            )),
+        })
     }
 }
 
