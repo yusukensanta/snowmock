@@ -289,7 +289,6 @@ create or replace procedure h5() returns varchar language sql as 'begin select 1
 => ok
 begin select 2 as outside; let r varchar; call h5() into r; return (select max($1) from table(result_scan(:r))); end
 => [[1]] NUMBER(1,0)
-snowmock: ERR SNOWMOCK-0001 0A000 bind placeholder $1 is not supported by snowmock yet
 with w1 as procedure (a int) returns int language sql as 'begin return a * 3; end' call w1(4)
 => [[12]] NUMBER(38,0)
 snowmock: ERR 1003 42000 SQL compilation error:\nsyntax error: sql parser error: Expected: (, found: procedure at Line: 1, Column: 12
