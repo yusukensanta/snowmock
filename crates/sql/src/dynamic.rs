@@ -12,8 +12,10 @@ use snowmock_core::{SfError, SfResult, Value};
 use sqlparser::ast::{
     Cte, Distinct, Expr, ExprWithAlias, Ident, OrderByExpr, OrderByKind, PivotValueSource, Query,
     SetExpr, TableFactor, TableWithJoins, Visit, VisitMut, Visitor, VisitorMut, With,
+    visit_expressions,
 };
 
+use crate::calls::PROBE;
 use crate::ctes::Ctes;
 use crate::merge::is_volatile;
 use crate::pivot::{number, string_name, template};
@@ -29,6 +31,8 @@ pub struct PivotValues {
     pub query: SqlQuery,
     /// Whether it gives them in their order already. Else the caller sorts them.
     pub ordered: bool,
+    /// Whether it has a call of [`PROBE`], which can't run.
+    pub probes: bool,
 }
 
 /// `001145` for a subquery of a `PIVOT` with `count` columns.
@@ -310,11 +314,19 @@ impl SqlQuery {
                 "PIVOT over ANY or a subquery with random values or sequences",
             ));
         }
+        let probes = visit_expressions(&query, |e| match e {
+            Expr::Function(f) if matches!(f.name.0.as_slice(), [one] if one.to_string() == PROBE) => {
+                ControlFlow::Break(())
+            }
+            _ => ControlFlow::Continue(()),
+        })
+        .is_break();
         let mut values = self.clone();
         *values.query_mut() = query;
         Ok(Some(PivotValues {
             query: values,
             ordered,
+            probes,
         }))
     }
 

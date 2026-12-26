@@ -429,6 +429,14 @@ impl CatalogExec<'_> {
             let Some(values) = on_stack(depth, || current.pivot_values())?? else {
                 return Ok(filled);
             };
+            if values.probes {
+                // The types of a function's arguments are asked for, which the
+                // values don't change. What reads their columns is asked again.
+                filled = Some(on_stack(depth, || {
+                    current.with_pivot_values(&[Value::Null])
+                })??);
+                continue;
+            }
             let sql = self.engine_sql(&values.query, names, inputs, depth)?;
             let planning = self.planning(stack_for(&sql, inputs));
             let time = self.statement_time();

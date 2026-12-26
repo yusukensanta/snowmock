@@ -717,3 +717,20 @@ fn pivot_over_data_fails_as_on_snowflake() {
         );
     }
 }
+
+/// A function written in SQL in the source, and over a column that a value made.
+#[test]
+fn functions_beside_any() {
+    let s = session(&[
+        "create table f (id int, region varchar, amt int)",
+        "insert into f values (1, 'east', 10), (2, 'west', 20), (1, 'west', 5)",
+        "create function dbl(x int) returns int as 'x * 2'",
+    ]);
+    check(
+        &s,
+        "select id, dbl(\"'west'\") d from (select dbl(id) id, region, amt from f) \
+         pivot (sum(amt) for region in (any)) order by id",
+        "ID|D",
+        &["2 10", "4 40"],
+    );
+}
