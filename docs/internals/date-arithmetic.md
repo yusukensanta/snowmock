@@ -47,7 +47,7 @@ References: [DATEADD](https://docs.snowflake.com/en/sql-reference/functions/date
 - **`MONTHS_BETWEEN(a, b)`** is a `NUMBER(27,6)`: whole for the same day of two months or two last days, else with 31sts of a month for the days and the time of day between.
 - **`NEXT_DAY` and `PREVIOUS_DAY(x, day)`** are the `DATE` strictly after or before. The day is read by its first two letters, after blanks (`100059`).
 - **`DAYNAME` and `MONTHNAME`** are three letters, `VARCHAR(3)`.
-- **`TIME_SLICE(x, n, part [, 'START' | 'END'])`** is the start of the slice of `x`, or of the next one: `n` years, quarters, months, weeks, days, hours, minutes or seconds, counted from 1970-01-01, weeks from the first day of its week. It takes a `DATE` (without the parts of a time, `002152`) or a `TIMESTAMP_NTZ` alone, and `n` is a whole number above 0. Here `n`, the part and the bound are constants.
+- **`TIME_SLICE(x, n, part [, 'START' | 'END'])`** is the start of the slice of `x`, or of the next one: `n` years, quarters, months, weeks, days, hours, minutes or seconds, counted from 1970-01-01, weeks from the first day of its week. It takes a `DATE` (without the parts of a time, `002152`) or a `TIMESTAMP_NTZ` alone, and `n` is a whole number above 0.
 - **`DATE_FROM_PARTS`, `TIME_FROM_PARTS`, `TIMESTAMP_…_FROM_PARTS`** round each part, which may be past its range: month 13 is the next January, a day 0 the last of the month before. A time wraps at midnight. `TIMESTAMP_FROM_PARTS` is `_NTZ_`, which also takes a date and a time. `_TZ_` takes a time zone as its eighth argument (`100094` for an unknown one).
 
 ## How snowmock does it
@@ -62,7 +62,7 @@ A call with constants is computed while the statement is planned, `CURRENT_DATE(
 
 ## Differences
 
-- `LAST_DAY` with a part that isn't a constant fails with `SNOWMOCK-0001`. `TIMESTAMP_FROM_PARTS` is always `TIMESTAMP_NTZ`, whatever `TIMESTAMP_TYPE_MAPPING` says. A year past 9999 prints with a `+`, and a timestamp outside 1677 to 2262 from these functions fails with `SNOWMOCK-0001` (#228).
+- `LAST_DAY` with a part that isn't a constant fails with `SNOWMOCK-0001`. So does `TIME_SLICE` with a length, part or bound that isn't, a typed `NULL` included. `TIMESTAMP_FROM_PARTS` is always `TIMESTAMP_NTZ`, whatever `TIMESTAMP_TYPE_MAPPING` says. A year past 9999 prints with a `+`, and a timestamp outside 1677 to 2262 from these functions fails with `SNOWMOCK-0001` (#228).
 - A timestamp outside the range of nanoseconds (about 1677-09-21 to 2262-04-11), as a value or a result, fails with `SNOWMOCK-0001` (#228), and so does a `DATE` more than 5.8 million years away. `DATEDIFF` takes any `DATE`, such as `9999-12-31`, also beside a timestamp.
 - A `VARIANT` amount with too many digits is `100039` (#530).
 - In `002150` the expression is shown as the engine names it. Messages about the number of arguments name the function alone, and the place in `001044` is line 0.
