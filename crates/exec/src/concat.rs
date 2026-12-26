@@ -10,9 +10,11 @@
 //! ```
 //!
 //! The quoted text is the first 200 characters of the result, then `...`.
-//! The engine builds strings of up to 2 GB, so [`Planner`] plans each such
-//! call as a function that adds up each row's lengths before it builds the
-//! result. A row with a NULL argument gives NULL and doesn't fail.
+//! The engine builds strings of up to 2 GB, so [`OperatorPlanner`] and
+//! [`Planner`] plan each such call as a function that adds up each row's lengths
+//! before it builds the result. A row with a NULL argument gives NULL and doesn't
+//! fail, also when the strings of a chain before the NULL are too long together
+//! (recorded 2026-12-26).
 //!
 //! `CONCAT` runs the registered function (the engine's, made to return NULL
 //! for a NULL argument by [`crate::strict_nulls`]) after the check. `||` has
@@ -270,9 +272,8 @@ fn too_long(row: usize, strings: &[ArrayRef]) -> DataFusionError {
 }
 
 /// Fails if a row of `strings` joined would be longer than the longest string.
-/// A row with a NULL is NULL and doesn't fail, or with `in_order`, as `||` does
-/// one after the other, only if it isn't too long before the NULL.
-fn check_length(strings: &[ArrayRef], rows: usize, in_order: bool) -> Result<()> {
+/// A row with a NULL is NULL and doesn't fail.
+fn check_length(strings: &[ArrayRef], rows: usize) -> Result<()> {
     let lens = strings
         .iter()
         .map(lengths)
@@ -282,12 +283,10 @@ fn check_length(strings: &[ArrayRef], rows: usize, in_order: bool) -> Result<()>
         return Ok(());
     }
     for row in 0..rows {
-        let mut row_lens = lens.iter().map(|l| l.get(row).copied().flatten());
-        let total = if in_order {
-            Some(row_lens.map_while(|n| n).sum())
-        } else {
-            row_lens.try_fold(0_usize, |sum, n| Some(sum + n?))
-        };
+        let total = lens
+            .iter()
+            .map(|l| l.get(row).copied().flatten())
+            .sum::<Option<usize>>();
         if total.is_some_and(|t| t > MAX_STRING as usize) {
             return Err(too_long(row, strings));
         }
@@ -365,7 +364,7 @@ impl ScalarUDFImpl for Checked {
                 .iter()
                 .map(|a| a.to_array(args.number_rows))
                 .collect::<Result<Vec<_>>>()?;
-            check_length(&strings, args.number_rows, false)?;
+            check_length(&strings, args.number_rows)?;
         }
         self.inner.invoke_with_args(args)
     }
@@ -462,7 +461,7 @@ impl ScalarUDFImpl for ConcatOperator {
             .iter()
             .map(|v| Ok(arrow::compute::cast(&v.to_array(rows)?, &ty)?))
             .collect::<Result<Vec<_>>>()?;
-        check_length(&strings, rows, true)?;
+        check_length(&strings, rows)?;
         let out = if ty == DataType::LargeUtf8 {
             join::<i64>(&strings)?
         } else {
@@ -686,14 +685,14 @@ mod tests {
     }
 
     #[test]
-    fn a_chain_too_long_before_a_null_fails() {
-        // `a || b || c` is `(a || b) || c`, and its first part fails.
+    fn a_chain_too_long_before_a_null_is_null() {
+        // Recorded on Snowflake 2026-12-26: NULL for both, `100078` without one.
         let n = MAX_STRING;
-        let e = query(&format!("repeat('a', {n}) || 'b' || NULL")).unwrap_err();
+        for chain in ["'b' || NULL", "NULL || 'b'"] {
+            let chain = format!("repeat('a', {n}) || {chain}");
+            assert_eq!(query(&chain).unwrap(), Value::Null, "{chain}");
+        }
+        let e = query(&format!("repeat('a', {n}) || 'b' || 'c'")).unwrap_err();
         assert_eq!(e.code, "100078");
-        assert_eq!(
-            query(&format!("repeat('a', {n}) || NULL || 'b'")).unwrap(),
-            Value::Null
-        );
     }
 }
