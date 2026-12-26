@@ -7,8 +7,9 @@
 use std::collections::BTreeSet;
 use std::ops::ControlFlow;
 
+use crate::walk::Visit;
 use snowmock_core::{SfError, SfResult};
-use sqlparser::ast::{ObjectNamePart, Select, TableFactor, TableWithJoins, Visit, Visitor};
+use sqlparser::ast::{ObjectNamePart, Select, TableFactor, TableWithJoins, Visitor};
 
 use crate::names::{ObjName, canon};
 use crate::stage::source::is_staged;
