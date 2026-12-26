@@ -775,12 +775,8 @@ mod tests {
         assert_eq!(fails(&svc, &token, "select id from dup").code, "002028");
         assert_eq!(rows(&svc, &token, "select * from dup where 1 = 0").len(), 0);
         // What a subquery in FROM can't have, a view can't have either.
-        for sql in [
-            "select * from v sample (10)",
-            "select * from v at (offset => -10)",
-        ] {
-            assert_eq!(fails(&svc, &token, sql).code, "SNOWMOCK-0001", "{sql}");
-        }
+        let sql = "select * from v at (offset => -10)";
+        assert_eq!(fails(&svc, &token, sql).code, "SNOWMOCK-0001", "{sql}");
     }
 
     /// A view's query is stored as it was written: a string literal means

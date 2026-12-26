@@ -15,8 +15,8 @@ use std::ops::ControlFlow;
 
 use snowmock_core::{SfError, SfResult};
 use sqlparser::ast::{
-    Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Join, LockType, Query, Select,
-    TableFactor, TableVersion, Visit, Visitor,
+    Expr, FromTable, FunctionArg, FunctionArgExpr, FunctionArguments, Join, LockType, Query,
+    Select, Statement, TableFactor, TableVersion, Visit, Visitor,
 };
 
 /// Fails if `tree`, a statement or a query, holds a clause at any depth that the engine
@@ -53,8 +53,35 @@ fn global_join(joins: &[Join]) -> ControlFlow<SfError> {
     ControlFlow::Continue(())
 }
 
+/// Fails for a `SAMPLE` of the table that a statement changes, which would
+/// change all rows. Snowflake's grammar has none there.
+fn sampled_target(target: &TableFactor) -> ControlFlow<SfError> {
+    if crate::sample::is_in(target) {
+        return ControlFlow::Break(SfError::new(
+            "001003",
+            "42000",
+            "SQL compilation error:\nsyntax error unexpected 'sample'.",
+        ));
+    }
+    ControlFlow::Continue(())
+}
+
 impl Visitor for Ignored {
     type Break = SfError;
+
+    fn pre_visit_statement(&mut self, statement: &Statement) -> ControlFlow<SfError> {
+        match statement {
+            Statement::Update(update) => sampled_target(&update.table.relation),
+            Statement::Delete(delete) => {
+                let (FromTable::WithFromKeyword(from) | FromTable::WithoutKeyword(from)) =
+                    &delete.from;
+                from.iter()
+                    .try_for_each(|table| sampled_target(&table.relation))
+            }
+            Statement::Merge(merge) => sampled_target(&merge.table),
+            _ => ControlFlow::Continue(()),
+        }
+    }
 
     fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<SfError> {
         let Query {
@@ -188,7 +215,7 @@ impl Visitor for Ignored {
                 with_ordinality,
                 partitions,
                 json_path,
-                sample,
+                sample: _,
                 index_directives,
                 inheritance,
             } => {
@@ -200,9 +227,6 @@ impl Visitor for Ignored {
                         | TableVersion::TimestampAsOf(_)
                         | TableVersion::VersionAsOf(_) => "reading a table AS OF a version",
                     });
-                }
-                if sample.is_some() {
-                    return refuse("SAMPLE and TABLESAMPLE");
                 }
                 if !with_hints.is_empty() {
                     return refuse("WITH (<hint>) after a table");
@@ -223,16 +247,6 @@ impl Visitor for Ignored {
                     return refuse("ONLY before a table and * after it");
                 }
             }
-            TableFactor::Derived {
-                lateral: _,
-                subquery: _,
-                alias: _,
-                sample,
-            } => {
-                if sample.is_some() {
-                    return refuse("SAMPLE and TABLESAMPLE");
-                }
-            }
             TableFactor::Function {
                 // The engine reads its arguments against the outer query either way.
                 lateral: _,
@@ -249,8 +263,15 @@ impl Visitor for Ignored {
                 table_with_joins,
                 alias: _,
             } => global_join(&table_with_joins.joins)?,
-            // The engine plans every field of these, or refuses the whole factor.
-            TableFactor::TableFunction { .. }
+            // `sample.rs` writes the `SAMPLE` of a subquery into the query. The engine
+            // plans every field of the others, or refuses the whole factor.
+            TableFactor::Derived {
+                lateral: _,
+                subquery: _,
+                alias: _,
+                sample: _,
+            }
+            | TableFactor::TableFunction { .. }
             | TableFactor::UNNEST { .. }
             | TableFactor::JsonTable { .. }
             | TableFactor::OpenJsonTable { .. }
@@ -318,19 +339,6 @@ mod tests {
                 "select count(*) from t changes(information => default) at(offset => -1)",
                 "CHANGES",
             ),
-            ("select count(*) from t sample (0)", "SAMPLE"),
-            ("select count(*) from t tablesample (0)", "SAMPLE"),
-            ("select count(*) from t sample bernoulli (0)", "SAMPLE"),
-            ("select count(*) from t sample (1 rows)", "SAMPLE"),
-            ("select count(*) from t as x sample (0)", "SAMPLE"),
-            (
-                "select count(*) from (select * from t) sample (0)",
-                "SAMPLE",
-            ),
-            (
-                "select count(*) from t join u sample (0) on t.id = u.id",
-                "SAMPLE",
-            ),
             (
                 "select id from t start with id = 1 connect by id = prior id + 1",
                 "CONNECT BY",
@@ -347,23 +355,10 @@ mod tests {
             ("select id into x from t", "INTO"),
             ("select id from t with (nolock)", "hint"),
             ("select id from t for json auto", "FOR JSON"),
-            ("select count(*) from t natural join u sample (0)", "SAMPLE"),
-            ("select count(*) from (t sample (0))", "SAMPLE"),
-            // The query of a SET.
-            ("set n = (select count(*) from t sample (0))", "SAMPLE"),
             // In the source of an INSERT and below other statements too.
-            ("insert into u select id from t sample (0)", "SAMPLE"),
             (
                 "insert into u select id from t at(offset => -1)",
                 "Time Travel",
-            ),
-            (
-                "select 1 where exists (select 1 from t sample (0))",
-                "SAMPLE",
-            ),
-            (
-                "select id from t union all select id from u sample (0)",
-                "SAMPLE",
             ),
         ] {
             let (code, state, message) = error(sql);
@@ -373,6 +368,17 @@ mod tests {
                 "{sql}: {message}"
             );
             assert!(message.contains(clause), "{sql}: {message}");
+        }
+    }
+
+    #[test]
+    fn a_statement_cannot_sample_the_table_it_changes() {
+        for sql in [
+            "delete from t sample (0)",
+            "update t sample (0) set id = 1",
+            "merge into t sample (0) using u on t.id = u.id when matched then delete",
+        ] {
+            assert_eq!(error(sql).0, "001003", "{sql}");
         }
     }
 

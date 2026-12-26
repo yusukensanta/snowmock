@@ -459,12 +459,11 @@ impl VisitorMut for Expand<'_, '_> {
             && !*with_ordinality
             && partitions.is_empty()
             && json_path.is_none()
-            && sample.is_none()
             && index_directives.is_empty()
             && inheritance.is_none();
         if !plain {
             self.failure = Some(SfError::not_supported(format!(
-                "view '{name}' with SAMPLE, AT, BEFORE or arguments"
+                "view '{name}' with AT, BEFORE or arguments"
             )));
             return ControlFlow::Break(());
         }
@@ -504,11 +503,13 @@ impl VisitorMut for Expand<'_, '_> {
             let _ = VisitMut::visit(&mut *subquery, &mut RenameCtes { names: &names });
             self.ctes.extend(names.into_values());
         }
+        // A sample of the view is one of its query (`sample.rs`).
+        let sample = sample.take();
         *factor = TableFactor::Derived {
             lateral: false,
             subquery,
             alias: Some(alias),
-            sample: None,
+            sample,
         };
         ControlFlow::Continue(())
     }

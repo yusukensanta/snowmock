@@ -29,6 +29,9 @@ mod info_schema;
 #[allow(clippy::unwrap_used)]
 mod pivot_tests;
 mod results;
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod sample_tests;
 mod sequences;
 #[cfg(test)]
 mod session_format_tests;

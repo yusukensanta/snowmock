@@ -83,14 +83,15 @@ How far each Snowflake command and function is supported is tracked in `registry
   - `CLONE` of schemas, databases and other objects than tables, `CLONE … AT | BEFORE`, and materialized and recursive views;
   - `TIMESTAMP_TZ` columns holding data;
   - most `ALTER TABLE` actions, and `COMMENT ON DATABASE` or `SCHEMA` ([catalog](internals/catalog.md));
-  - clauses after a table that the engine doesn't apply: Time Travel (`AT`, `BEFORE`), `CHANGES`, `SAMPLE` and `TABLESAMPLE`; and `CONNECT BY`. Until v0.14.13 they were ignored and the query read the whole current table (#354).
+  - clauses after a table that the engine doesn't apply: Time Travel (`AT`, `BEFORE`), `CHANGES`; and `CONNECT BY`. Until v0.14.13 they were ignored and the query read the whole current table (#354).
 - `PIVOT` over a list of values, `ANY` or a subquery gives Snowflake's columns and names ([pivot](internals/pivot.md), recorded 2026-12-26). `ANY` and subqueries over floats, timestamps and semi-structured values, a few aggregates and values without an alias other than constants written as one literal are `SNOWMOCK-0001`. `DEFAULT ON NULL` over a `SUM` can have less precision. `UNPIVOT` works as recorded, but number literals of other widths don't fail it with `001090`.
+- `SAMPLE` and `TABLESAMPLE` give Snowflake's counts, ranges and errors, not its rows; `SYSTEM` and `BLOCK` sample rows like `BERNOULLI` ([sample](internals/sample.md), recorded 2026-12-26).
 - `COUNT(x.*)` is `SNOWMOCK-0001`. Snowflake counts the rows without a NULL in any column (recorded 2026-12-26); versions up to v0.14.13 counted all rows when `x` was a subquery.
 - `FOR UPDATE` fails with `000002` (`0A000`), as recorded on Snowflake. For the Time Travel clauses Snowflake has errors of its own, recorded for a table without history (`000707`, `000709`) and without change tracking (`091930`); snowmock answers `SNOWMOCK-0001` in every case.
 - A query reads a view as the view's query in its place, also in joins, subqueries, CTEs and other views, with the view's tables resolved in the view's own schema. Compared with a real account on 2026-12-26 ([views-and-ctas](internals/views-and-ctas.md)), what differs is:
   - `CREATE VIEW` doesn't check the query: a view over a missing table is created and fails when it is read (`002037`), where Snowflake rejects the `CREATE`. Reading a view gives the columns its query has now, where Snowflake fixes them at creation and then answers `002057`; `DESCRIBE`, `SHOW COLUMNS` and `INFORMATION_SCHEMA.COLUMNS` show those of the creation, as Snowflake does (#417).
   - A table and a view can share a name here, and the table is read; Snowflake refuses the second one (`001998`).
-  - A view that reads a sequence, a session variable or staged files fails, and `SAMPLE` on a view is refused. All of these work on Snowflake.
+  - A view that reads a sequence, a session variable or staged files fails. All of these work on Snowflake.
   - `CREATE TABLE … AS SELECT` with policies, tags, `CHANGE_TRACKING` and the collation settings are `SNOWMOCK-0001`, and so are those clauses on `CREATE TABLE … LIKE`. `LIKE` doesn't take a view as its source.
   - A CTAS that loses a race for its name leaves the files it wrote in the object store.
 - Context functions (`CURRENT_USER()`, …) work only in a plain `SELECT` that needs no table, not in a view or a `CREATE TABLE … AS SELECT`.
