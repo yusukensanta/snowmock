@@ -233,8 +233,19 @@ mod tests {
             let e = sf_type(text).unwrap_err();
             assert_eq!((&*e.code, &*e.sqlstate), (code, "42601"), "{text}");
             assert!(e.message.ends_with(message), "{}", e.message);
-            let e = crate::compile(&format!("select (select 'a'::{text}) from t")).unwrap_err();
-            assert_eq!(e.code, code, "{text}");
+            for sql in [
+                format!("select (select 'a'::{text}) from t"),
+                format!("set z = 'a'::{text}"),
+                format!("set (a, b) = (1, upper('q'::{text}))"),
+                format!("set z = (select 'a'::{text})"),
+                format!("copy into @s/y from (select x::{text} from t)"),
+                format!("copy into @s/y from (select x from t) partition by (x::{text})"),
+                format!("insert into t values ('a'::{text})"),
+                format!("alter table t add column a {text}"),
+            ] {
+                let e = crate::compile(&sql).map(drop).unwrap_err();
+                assert_eq!(e.code, code, "{sql}: {}", e.message);
+            }
         }
     }
 

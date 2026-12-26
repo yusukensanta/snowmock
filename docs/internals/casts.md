@@ -243,7 +243,7 @@ Recorded on a trial account (#109, 2026-12-14 and 2026-12-15):
 - `NULLIF(NULL, b)` over a binary value reports a binary type, where Snowflake reports `VARCHAR(0)`.
 - `LOWER('İ')` and other case mappings that grow a string can exceed the length reported for `LOWER`; Snowflake's result there is not recorded.
 - A string function's length (`text_lengths.rs`) is computed only where a projection returns the call or a query groups by it. Inside an aggregate's arguments (`MAX(UPPER(u))`), a `ROLLUP`, `CUBE` or `GROUPING SETS` key, a filter or a sort key the engine's type stands.
-- The error for a length that there isn't, such as `VARCHAR(0)` (`001810`, up to 134217728) or `BINARY(67108865)` (`001816`), has line 0 and position 0, where Snowflake has the place of the number (recorded 2026-12-26).
+- The error for a length that there isn't, such as `VARCHAR(0)` (`001810`, up to 134217728) or `BINARY(67108865)` (`001816`), has line 0 and position 0, where Snowflake has the place of the number (recorded 2026-12-26). A statement whose text is only stored, such as `CREATE VIEW` or `CREATE FUNCTION`, isn't checked.
 - A cast in `INSERT … VALUES` that fails its length check fails with `100078`; Snowflake rejects it at compile time with `002014` (`Invalid expression … in VALUES clause`).
 - `UPPER`, `LIKE`, `SPLIT_PART`, `POSITION`, `REGEXP_LIKE` and other functions that need a string refuse a `FLOAT`, a `TIME` or a timestamp, or fail to plan, where Snowflake reads its text (recorded 2026-12-25 for `UPPER`, `LIKE`, `SPLIT_PART` and `POSITION`). With `::VARCHAR` they work.
 - `INSERT … VALUES` of a `TIMESTAMP_NTZ` into a `TIME` column fails with `100108`; `INSERT … SELECT` works, as both do on Snowflake.
