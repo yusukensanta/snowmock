@@ -121,6 +121,12 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      # The test binaries need most of the runner's disk (#703). These
+      # toolchains of its image aren't used here.
+      - name: Make room on the disk
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          df -h /
       - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2
         with: { cache-save-if: "${{ github.ref == 'refs/heads/main' }}" }
       - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2

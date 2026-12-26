@@ -19,8 +19,11 @@ use crate::variables::{self, sql_literal};
 use crate::{Bind, Column, Mode, QueryError, QueryOutcome, Service, Session, StatementKind};
 use crate::{new_query_id, output_formats};
 
+mod function;
 mod procedure;
 mod simple;
+
+pub(crate) use function::{BlockFunctions, check as check_function, text as function_text};
 
 /// The type of a text without a length.
 const TEXT: SfType = SfType::Varchar {
