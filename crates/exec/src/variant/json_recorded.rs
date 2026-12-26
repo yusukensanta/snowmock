@@ -1,7 +1,7 @@
 //! What Snowflake's `CHECK_JSON`, `TO_JSON(TRY_PARSE_JSON(…))` and casts of a
 //! `FLOAT` gave (recorded 2026-12-25), as tests of [`super::json`].
 
-use super::json::{Broken, BrokenFile, Duplicates, Json, parse, read_values, records, records_all};
+use super::json::{Broken, Duplicates, Json, parse, read_values, records, records_all};
 use crate::as_text::float;
 
 /// A text and its value as `TO_JSON` writes it; `-` is SQL NULL.
@@ -402,9 +402,10 @@ fn a_file_has_values_one_after_another() {
             line,
             character,
         };
+        let found = records(text, Duplicates::Reject, false).unwrap_err();
         assert_eq!(
-            records(text, Duplicates::Reject, false).unwrap_err(),
-            BrokenFile { broken, row, start },
+            (found.broken, found.row, found.start),
+            (broken, row, start),
             "{text}"
         );
     }
