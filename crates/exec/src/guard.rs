@@ -1510,6 +1510,7 @@ pub(crate) fn own_class(expr: &Arc<dyn PhysicalExpr>, schema: &Schema) -> (Class
     (own, moved)
 }
 
+#[allow(clippy::too_many_lines)] // one table
 fn call_class(call: &ScalarFunctionExpr, schema: &Schema) -> Class {
     let name = call.name();
     let are = |of: fn(&DataType) -> bool| {

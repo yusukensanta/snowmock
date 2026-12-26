@@ -37,7 +37,7 @@ pub(crate) fn check(query: &Query) -> SfResult<()> {
     };
     if Visit::visit(query, &mut reads).is_break() {
         return Err(SfError::not_supported(
-            "a WITH query with RANDOM, UUID_STRING or a sequence that is read more than once",
+            "a WITH query with RANDOM, UUID_STRING, SAMPLE or a sequence that is read more than once",
         ));
     }
     Ok(())
