@@ -23,6 +23,7 @@ References: [Parameters](https://docs.snowflake.com/en/sql-reference/parameters)
   - `TIMEZONE` must be a tz database name spelled exactly: `UTC` and `EST` pass; `utc`, `JST` and `5` don't.
   - `QUERY_TAG` holds at most 2000 characters.
   - Numeric ranges (inclusive): `CLIENT_PREFETCH_THREADS` 1–10, `CLIENT_RESULT_CHUNK_SIZE` 16–160, `CLIENT_SESSION_KEEP_ALIVE_HEARTBEAT_FREQUENCY` 900–3600, `TWO_DIGIT_CENTURY_START` 1900–2100, `WEEK_START` 0–7, `WEEK_OF_YEAR_POLICY` 0–1, `STATEMENT_TIMEOUT_IN_SECONDS` 0–604800. `STATEMENT_QUEUED_TIMEOUT_IN_SECONDS` and `MAX_CONCURRENCY_LEVEL` must not be negative; their upper bounds are unverified.
+  - The `*_OUTPUT_FORMAT` parameters for dates, times and timestamps can't be `AUTO`, in any case (recorded 2026-12-25, #355).
   - `LOCK_TIMEOUT` and `ROWS_PER_RESULTSET` accept `-1`, and `JSON_INDENT` accepts `17`. Other parameters have no recorded rules, so any value of the right type passes.
   - A failure is `001008` (`invalid value [v] for parameter 'K'`, numbers echoed with grouping commas such as `[1,000]`). `STATEMENT_TIMEOUT_IN_SECONDS` fails with `001817` instead (`parameter value out of range: … Must be between 0 and 604,800.`). The SQLSTATE is `22023`, or `42601` for `001817`, in DDL, and `08001` at login.
 - **Login**: drivers may send parameters in the login request (`SESSION_PARAMETERS`). Snowflake sets each known one for the session, so `SHOW PARAMETERS` reports it at level `SESSION`. Recorded behaviour is in issue #95.
@@ -54,6 +55,7 @@ References: [Parameters](https://docs.snowflake.com/en/sql-reference/parameters)
   - Arrow timestamps have no scale. So the scale rides in the result field's metadata (`snowmock.scale`), which aliases and subqueries keep. It also keeps a table column of the same name and type from lending its declared type. The engine copies it through a cast too, so it counts only for a `TIMESTAMP_LTZ` or `TIME` result: `current_timestamp(3)::timestamp` is `TIMESTAMP_NTZ(9)`, as on Snowflake. A cast to `TIME` sets its own scale, so `current_time(3)::time` is `TIME(9)` ([casts](casts.md), #187).
   - `GETDATE()` and `SYSTIMESTAMP()` are `TIMESTAMP_LTZ(9)`. `SYSDATE()` is the UTC wall time as `TIMESTAMP_NTZ(9)`.
   - None of these three takes an argument (`000939`). Without parentheses they are column names (`000904`).
+- **Output formats**: the same `parameters` list has the session's effective `DATE_OUTPUT_FORMAT`, `TIME_OUTPUT_FORMAT` and `TIMESTAMP[_NTZ|_LTZ|_TZ]_OUTPUT_FORMAT`. Node's driver writes result columns with them, and Python's reads them. That Snowflake sends them is taken from the drivers' code, not recorded.
 - **`CURRENT_TIME`** and its alias `LOCALTIME` give the wall-clock time of day in the session's `TIMEZONE`, as a `TIME`. Both work with or without parentheses. Recorded in #147:
   - With `Asia/Tokyo` the time is 9 hours ahead of `SYSDATE()::time`. Zones whose offset is not whole hours follow it too (`Asia/Kathmandu` +05:45, `America/St_Johns` -03:30), and so does daylight saving time (`Pacific/Chatham` was +13:45 in December).
   - The result is `TIME(9)`, not nullable. The precision works like `CURRENT_TIMESTAMP`'s: `CURRENT_TIME(3)` is `TIME(3)` and the value keeps every digit (`TO_CHAR(CURRENT_TIME(0), …FF9)` shows milliseconds).
@@ -69,7 +71,7 @@ References: [Parameters](https://docs.snowflake.com/en/sql-reference/parameters)
 - **`AUTOCOMMIT` in answers** goes only to the JDBC driver. Snowflake sends it (noted with #255, without the raw answer or the client it was seen with). The Python connector commits at the end of a `with` block unless the server reported `AUTOCOMMIT` as on, so here `with connect(...)` commits what an explicit `BEGIN` opened. On Snowflake it may be rolled back.
   - [ ] To record: the `parameters` of a login answer, and the rows left after `BEGIN; INSERT` in a `with` block.
 - `ALTER ACCOUNT SET …` is not supported yet, so the account level always shows defaults.
-- Of the session's parameters, only `TIMEZONE`, `WEEK_START` and `WEEK_OF_YEAR_POLICY` ([weeks](weeks.md)) and `ERROR_ON_NONDETERMINISTIC_MERGE` and `ERROR_ON_NONDETERMINISTIC_UPDATE` ([merge](merge.md)) change behaviour. The others (`AUTOCOMMIT` and `QUERY_TAG` included) only change what `SHOW PARAMETERS` reports.
+- Of the session's parameters, only the `*_INPUT_FORMAT` and `*_OUTPUT_FORMAT` ones for dates, times and timestamps ([casts](casts.md)), `TIMEZONE`, `WEEK_START` and `WEEK_OF_YEAR_POLICY` ([weeks](weeks.md)) and `ERROR_ON_NONDETERMINISTIC_MERGE` and `ERROR_ON_NONDETERMINISTIC_UPDATE` ([merge](merge.md)) change behaviour. The others (`AUTOCOMMIT` and `QUERY_TAG` included) only change what `SHOW PARAMETERS` reports.
 - `ALTER SESSION` (#255):
   - Some parameters have rules on Snowflake that snowmock does not check, so it accepts any string: `BINARY_OUTPUT_FORMAT` (`002104`), `LOG_LEVEL` (`394007`), `TIMESTAMP_TYPE_MAPPING` and `S3_STAGE_VPCE_DNS_NAME` (`001008`). Login and DDL don't check them either.
   - Snowflake stores some odd values that snowmock rejects as syntax errors: `('x')` is stored as `TOK_CONSTANT_LIST`, `:1` as `:` and `x'41'` as written.
@@ -79,7 +81,6 @@ References: [Parameters](https://docs.snowflake.com/en/sql-reference/parameters)
   - Words other than `ON` and `SELECT` that Snowflake reserves are read as strings. A path written without quotes (`America/New_York`) is a syntax error on both, with fewer lines in snowmock's message.
   - `SHOW PARAMETERS IN SESSION` lists `MAX_CONCURRENCY_LEVEL`, which Snowflake doesn't list there (not new).
 - The `TIMEZONE` part is described under **Time zone** above. Recorded on Snowflake but not yet in snowmock:
-  - `NOW()` is accepted as `CURRENT_TIMESTAMP`; Snowflake has no `NOW` (`002139`).
   - A precision too large for 32 bits wraps around on Snowflake: `current_timestamp(4294967296)` is `TIMESTAMP_LTZ(0)`, and `99999999999999999999` is reported as `1,661,992,959`; `CURRENT_TIME` does the same (#147). snowmock rejects any whole number outside 0–9 with `001813` (`001815` for `CURRENT_TIME`) and shows its integer value (`10.0` shows as `10`); one beyond 38 digits fails with `001046`.
   - Error messages show the function name where Snowflake shows the call as written (`[GETDATE(3)]`, `[1 + 2]`), and line and position are 0.
   - A user's own `TIMEZONE` applies to their sessions. In snowmock the logged-in user is not a catalog object, so only the session's value and the default count.

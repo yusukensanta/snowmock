@@ -79,3 +79,9 @@ SELECT * FROM INFORMATION_SCHEMA.DATABASES;
 SELECT * FROM INFORMATION_SCHEMA.SEQUENCES;
 --@ volatile
 SELECT * FROM INFORMATION_SCHEMA.STAGES;
+
+-- case: information_schema.roles
+-- The rows name the account's roles and user: keep the columns and counts only.
+SELECT COUNT(*) FROM information_schema.enabled_roles WHERE role_name IN ('PUBLIC', CURRENT_ROLE());
+SELECT DISTINCT is_grantable FROM information_schema.applicable_roles;
+SELECT table_name, column_name, data_type, character_maximum_length, is_nullable FROM information_schema.columns WHERE table_name IN ('APPLICABLE_ROLES', 'ENABLED_ROLES') ORDER BY table_name, ordinal_position;

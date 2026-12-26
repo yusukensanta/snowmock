@@ -17,6 +17,7 @@
 //! runtimes. Callers in async code should call it from a blocking task.
 
 mod aggregates;
+mod args;
 mod arith;
 mod as_text;
 mod assign;
@@ -25,15 +26,20 @@ mod branches;
 mod by_row;
 mod byte_funcs;
 mod cast;
+mod chains;
 mod coerce;
 mod concat;
 mod convert_timezone;
 mod correlated;
+mod date_add;
+mod date_compare;
 mod date_part;
 mod date_trunc;
 mod decimal_step;
 mod decode;
 mod detect;
+mod domains;
+mod encodings;
 mod exact_statistics;
 mod format_funcs;
 mod formats;
@@ -45,9 +51,13 @@ mod hidden_aliases;
 mod iff;
 mod in_names;
 mod in_order;
+mod inside;
 mod int_args;
+mod interval;
 mod join_order;
+mod lateral_having;
 mod lazy;
+mod limits;
 mod list_cells;
 mod literal;
 pub mod load;
@@ -57,28 +67,37 @@ mod median;
 mod merge;
 mod missing_sorts;
 mod mixed_bytes;
+mod names;
 mod now;
 mod null_args;
 mod number_funcs;
 mod outer_refs;
 mod plan_widths;
+mod random;
 mod recursive_types;
+mod regexp;
+mod regexp_syntax;
 mod round_types;
 mod scalar_subqueries;
 mod sequence;
+mod session_formats;
 mod set_numbers;
 mod shift;
 mod sized;
 mod strict_nulls;
 mod sum;
 mod table;
+mod text_funcs;
 mod text_lengths;
+mod text_search;
 mod time_scale;
 mod timestamp_scale;
 mod timestamp_tz;
+mod ungrouped;
 mod unions;
 mod unique_keys;
 pub mod unload;
+mod value_windows;
 pub mod variant;
 mod week;
 mod widen;
@@ -89,7 +108,6 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use arrow::array::timezone::Tz;
 use arrow::array::{Array, ArrayRef, AsArray, RecordBatch, RecordBatchOptions, new_null_array};
 use arrow::compute::concat_batches;
 use arrow::datatypes::{
@@ -111,6 +129,7 @@ use datafusion::optimizer::OptimizerRule;
 use datafusion::optimizer::simplify_expressions::ExprSimplifier;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::prelude::{DataFrame, SessionConfig, SessionContext};
+use session_formats::Storing;
 use snowmock_catalog::PartitionMeta;
 use snowmock_core::stack::{self, on_statement_thread};
 use snowmock_core::{SfError, SfResult, SfType, Timestamp, Value};
@@ -121,6 +140,7 @@ pub use assign::{Refused, Target, refused};
 pub use held::{HeldColumn, HeldTable};
 pub use merge::{Merge, MergeAction, Merged};
 pub use sequence::Sequences;
+pub use session_formats::{OWN_TEXT, SessionFormats};
 pub use table::ScanStats;
 use table::{ScanCounter, SnowTable};
 
@@ -230,6 +250,8 @@ pub struct StatementTime {
     /// The session's `WEEK_OF_YEAR_POLICY`, 0 or 1. `WEEK` and `YEAROFWEEK`,
     /// as functions or parts, read it.
     pub week_of_year_policy: u8,
+    /// The session's `*_INPUT_FORMAT` and `*_OUTPUT_FORMAT`.
+    pub formats: SessionFormats,
 }
 
 impl From<Timestamp> for StatementTime {
@@ -240,6 +262,7 @@ impl From<Timestamp> for StatementTime {
             time_zone: "UTC".into(),
             week_start: 0,
             week_of_year_policy: 0,
+            formats: SessionFormats::default(),
         }
     }
 }
@@ -406,15 +429,19 @@ impl Engine {
             let counter = Arc::new(ScanCounter::default());
             let ctx = context(&storage, &tables, &counter, &time)?;
             sequence::register(&ctx, sequences);
-            let plan = Plan::new(&ctx, &sql, &time.time_zone, &[]).await?;
-            Ok((plan, tables, counter))
+            let plan = Plan::new(&ctx, &sql, &time, &[]).await?;
+            Ok((plan, tables, counter, time.formats))
         };
-        self.run(planning, plan, |(plan, tables, counter)| async move {
-            let (schema, batches) = plan.collect().await?;
-            let mut res = result(&schema, &batches, &tables)?;
-            res.scan = counter.stats();
-            Ok(res)
-        })
+        self.run(
+            planning,
+            plan,
+            |(plan, tables, counter, formats)| async move {
+                let (schema, batches) = plan.collect().await?;
+                let mut res = result(&schema, &batches, &tables, &formats)?;
+                res.scan = counter.stats();
+                Ok(res)
+            },
+        )
     }
 
     /// The result columns `sql` would have over `tables`, from planning alone:
@@ -449,7 +476,7 @@ impl Engine {
             let counter = Arc::new(ScanCounter::default());
             let ctx = context(&storage, &tables, &counter, &time)?;
             sequence::register(&ctx, sequences);
-            let df = plan(&ctx, &sql, &time.time_zone, &[]).await?;
+            let df = plan(&ctx, &sql, &time, &[]).await?;
             columns(df.schema().as_arrow(), &tables)
         };
         self.run(planning, plan, |columns| std::future::ready(Ok(columns)))
@@ -501,7 +528,7 @@ impl Engine {
                 .iter()
                 .map(|&i| target.columns[i].clone())
                 .collect();
-            let plan = Plan::new(&ctx, &sql, &time.time_zone, &written).await?;
+            let plan = Plan::new(&ctx, &sql, &time, &written).await?;
             Ok((plan, target, positions, time, counter))
         };
         self.run(planning, plan, |(plan, target, positions, time, counter)| async move {
@@ -526,8 +553,8 @@ impl Engine {
             let (schema, batches) = plan.collect().await?;
             let source = concat_batches(&schema, &batches)
                 .map_err(|e| SfError::internal(format!("concat: {e}")))?;
-            let zone = ltz::zone(&time.time_zone).map_err(|e| engine_error(&e))?;
-            let batch = shape(&target, &positions, &source, zone)?;
+            let storing = Storing::new(&time).map_err(|e| engine_error(&e))?;
+            let batch = shape(&target, &positions, &source, &storing)?;
             let rows = u64::try_from(batch.num_rows()).unwrap_or(u64::MAX);
             let partitions = storage.write(&batch).await?;
             Ok(Inserted {
@@ -573,7 +600,7 @@ impl Engine {
                 .iter()
                 .map(|&i| target.columns[i].clone())
                 .collect();
-            let plan = Plan::new(&ctx, &sql, &time.time_zone, &written).await?;
+            let plan = Plan::new(&ctx, &sql, &time, &written).await?;
             Ok((plan, target, positions, time))
         };
         self.run(
@@ -599,7 +626,7 @@ impl Engine {
                     .map_err(|e| engine_error(&e))?;
                 let batch = concat_batches(&schema, &batches)
                     .map_err(|e| SfError::internal(format!("concat: {e}")))?;
-                let zone = ltz::zone(&time.time_zone).map_err(|e| engine_error(&e))?;
+                let storing = Storing::new(&time).map_err(|e| engine_error(&e))?;
                 let value = |i: usize, start: usize, len: usize| {
                     let value = by_row.column(i, &batch.slice(start, len));
                     value.map_err(|e| engine_error(&e))
@@ -612,7 +639,7 @@ impl Engine {
                 for (i, column) in columns.into_iter().enumerate() {
                     let part = |start, len| value(i, start, len);
                     let rows = batch.num_rows();
-                    let refused = assign::refused_parts(column, &fields[i], rows, zone, &part)?;
+                    let refused = assign::refused_parts(column, &fields[i], rows, &storing, &part)?;
                     found.extend(refused.into_iter().map(|mut r| {
                         r.row = usize::try_from(numbers.value(r.row)).unwrap_or(usize::MAX);
                         (i, r)
@@ -731,8 +758,9 @@ fn optimizer_rules(time_zone: &str) -> Vec<Arc<dyn OptimizerRule + Send + Sync>>
     )));
     // Last, since `guard` replaces `push_down_filter` and would drop this one's wrapper.
     let mut rules = unique_keys::optimizer_rules(grand_totals::optimizer_rules(rules));
-    // Before the engine takes a `BETWEEN` apart.
+    // Before the engine takes a `BETWEEN` apart, or moves a condition before its guard.
     rules.insert(0, Arc::new(lazy::KeepBetween));
+    rules.insert(1, Arc::new(chains::KeepChains));
     // Each time before the engine computes constants, or `long` does.
     let read = Arc::new(ltz::ReadConstants::new(time_zone));
     let mut all: Vec<Arc<dyn OptimizerRule + Send + Sync>> = Vec::with_capacity(rules.len() + 1);
@@ -749,7 +777,7 @@ fn optimizer_rules(time_zone: &str) -> Vec<Arc<dyn OptimizerRule + Send + Sync>>
 /// asking the others.
 fn first_planners(time: &StatementTime, date_part: &ScalarUDF) -> Vec<Arc<dyn ExprPlanner>> {
     vec![
-        Arc::new(format_funcs::Planner::new(&time.time_zone)),
+        Arc::new(format_funcs::Planner::new(time)),
         Arc::new(date_trunc::Planner::new(&time.time_zone, time.week_start)),
         Arc::new(week::Planner),
         Arc::new(date_part::Planner),
@@ -782,11 +810,12 @@ fn context(
     let (variant_planner, arguments) = variant::planner();
     let mut planners = first_planners(time, &date_part);
     planners.insert(0, variant_planner);
+    planners.insert(0, Arc::new(interval::Planner::new(time)));
     let state = SessionStateBuilder::new()
         .with_config(parser_config().with_extension(arguments))
         .with_expr_planners(planners)
         .with_default_features()
-        .with_analyzer_rule(Arc::new(as_text::Rule))
+        .with_analyzer_rule(Arc::new(as_text::Rule::new(time)))
         .with_optimizer_rules(optimizer_rules(&time.time_zone))
         .with_physical_optimizer_rules(guard::physical_optimizer_rules())
         .with_statistics_registry(exact_statistics::registry())
@@ -812,9 +841,16 @@ fn context(
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
     ctx.register_expr_planner(Arc::new(convert_timezone::Planner::new()))
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
+    ctx.register_expr_planner(Arc::new(date_add::Planner::new(time)))
+        .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
+    ctx.register_expr_planner(Arc::new(encodings::Planner))
+        .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
+    ctx.register_expr_planner(Arc::new(text_funcs::Planner::new()))
+        .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
     ctx.register_relation_planner(Arc::new(unique_keys::Planner))
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
     register_aggregates(&mut ctx)?;
+    register_checked(&mut ctx)?;
     for f in now::functions(&time.time_zone)
         .into_iter()
         .chain(iff::functions())
@@ -832,6 +868,10 @@ fn context(
         ])
         .chain(branches::functions())
         .chain(format_funcs::functions())
+        .chain(date_add::functions())
+        .chain([interval::function()])
+        .chain(encodings::functions())
+        .chain(text_funcs::functions())
         .chain(ltz::functions(&time.time_zone))
         .chain(week::functions(time))
     {
@@ -845,6 +885,12 @@ fn context(
             .clone()
             .with_aliases(["truncate"]),
     );
+    ctx.register_udf(
+        datafusion::functions::string::chr()
+            .as_ref()
+            .clone()
+            .with_aliases(["char"]),
+    );
     // The engine's own `DATE_TRUNC` (and `datetrunc`) goes: it ignores
     // `WEEK_START` and gives other types than Snowflake's.
     ctx.deregister_udf("date_trunc");
@@ -852,6 +898,8 @@ fn context(
     strict_nulls::wrap_all(&ctx);
     byte_funcs::register(&ctx);
     null_args::wrap_all(&ctx);
+    // Last, as `position` is also an alias of the engine's `strpos`.
+    ctx.register_udf(null_args::wrap(Arc::new(text_search::position())));
     variant::register(&ctx);
     for table in tables {
         register(&ctx, table, storage, counter)?;
@@ -904,6 +952,29 @@ fn register_aggregates(ctx: &mut SessionContext) -> SfResult<()> {
     SessionContext::register_udaf(ctx, average::function());
     SessionContext::register_udaf(ctx, sum::function(sum::Use::Total));
     SessionContext::register_udaf(ctx, median::function());
+    Ok(())
+}
+
+/// Functions in place of the engine's that share their names and not their rules.
+fn register_checked(ctx: &mut SessionContext) -> SfResult<()> {
+    let planners: [Arc<dyn ExprPlanner>; 4] = [
+        Arc::new(names::Planner),
+        Arc::new(domains::Planner),
+        Arc::new(random::Planner),
+        Arc::new(value_windows::Planner),
+    ];
+    for planner in planners {
+        ctx.register_expr_planner(planner)
+            .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
+    }
+    for f in domains::functions().chain(regexp::functions()).chain([
+        text_search::ascii(),
+        random::function(),
+        names::function(),
+        concat::like_pattern_function(),
+    ]) {
+        SessionContext::register_udf(ctx, f);
+    }
     Ok(())
 }
 
@@ -983,7 +1054,7 @@ fn fill(ctx: &SessionContext, column: &ColumnSpec) -> Result<Option<ScalarValue>
 async fn plan(
     ctx: &SessionContext,
     sql: &str,
-    time_zone: &str,
+    time: &StatementTime,
     columns: &[ColumnSpec],
 ) -> SfResult<DataFrame> {
     let types = columns
@@ -1012,7 +1083,7 @@ async fn plan(
     }
     state.execution_props_mut().query_execution_start_time = start;
     let plan = scalar_subqueries::check(plan)
-        .and_then(|p| variant::rewrite(p, time_zone))
+        .and_then(|p| variant::rewrite(p, &time.time_zone))
         .and_then(shift::rewrite)
         .and_then(format_funcs::from_numbers)
         .and_then(format_funcs::with_scales)
@@ -1030,10 +1101,16 @@ async fn plan(
             }
             Ok(p)
         })
-        .and_then(|p| ltz::rewrite(p, time_zone, &types))
+        .and_then(|p| date_compare::rewrite(p, &time.time_zone))
+        .and_then(|p| ltz::rewrite(p, &as_text::Rule::new(time), &types))
         .and_then(format_funcs::with_fractions)
         .and_then(|p| as_text::exact_cells(p, columns, &types))
+        .and_then(|p| as_text::Rule::new(time).write_texts(p))
         .map_err(|e| engine_error(&e))?;
+    if sql.contains("random(") && random::is_seeded(&plan).map_err(|e| engine_error(&e))? {
+        let options = state.config_mut().options_mut();
+        options.execution.target_partitions = 1;
+    }
     Ok(DataFrame::new(state, plan))
 }
 
@@ -1048,10 +1125,10 @@ impl Plan {
     async fn new(
         ctx: &SessionContext,
         sql: &str,
-        time_zone: &str,
+        time: &StatementTime,
         columns: &[ColumnSpec],
     ) -> SfResult<Self> {
-        Self::of(plan(ctx, sql, time_zone, columns).await?).await
+        Self::of(plan(ctx, sql, time, columns).await?).await
     }
 
     async fn of(df: DataFrame) -> SfResult<Self> {
@@ -1150,14 +1227,7 @@ fn engine_error(e: &DataFusionError) -> SfError {
         return sf;
     }
     if let Some(rest) = text.split("No field named ").nth(1) {
-        let name = written_name(rest);
-        return SfError::new(
-            "000904",
-            "42000",
-            format!(
-                "SQL compilation error: error line 0 at position 0\ninvalid identifier '{name}'"
-            ),
-        );
+        return names::invalid_identifier(&written_name(rest));
     }
     if text.contains("Scalar subquery returned more than one row") {
         return SfError::new(
@@ -1176,13 +1246,16 @@ fn engine_error(e: &DataFusionError) -> SfError {
     if let Some(error) = predicate_error(&text) {
         return error;
     }
+    if let Some(error) = ungrouped::error(&text) {
+        return error;
+    }
     if text.contains("Invalid function") {
-        let name = text.split('\'').nth(1).unwrap_or("?").to_ascii_uppercase();
-        return SfError::new(
-            "002140",
-            "42601",
-            format!("SQL compilation error:\nUnknown function {name}"),
-        );
+        let name = text.split('\'').nth(1).unwrap_or("?");
+        return if name.contains('.') {
+            names::unknown_in_schema(name)
+        } else {
+            snowmock_sql::unknown_function(name)
+        };
     }
     SfError::not_supported(format!("this query in the engine ({text})"))
 }
@@ -1193,13 +1266,18 @@ fn result(
     schema: &SchemaRef,
     batches: &[RecordBatch],
     tables: &[TableInput],
+    formats: &SessionFormats,
 ) -> SfResult<QueryResult> {
     let columns = columns(schema, tables)?;
     let mut rows = Vec::new();
     for b in batches {
+        let values = b.columns().iter();
+        let values: Vec<_> = values
+            .map(|column| variant::printed_column(column, formats))
+            .collect::<SfResult<_>>()?;
         for i in 0..b.num_rows() {
             rows.push(
-                b.columns()
+                values
                     .iter()
                     .map(|col| value_at(col, i))
                     .collect::<SfResult<Vec<_>>>()?,
@@ -1215,8 +1293,8 @@ fn result(
 
 /// Each result column's name, Snowflake type and nullability. A column passed
 /// through from a table keeps its declared type (say `VARCHAR(20)`, which Arrow
-/// can't tell apart from other lengths); a computed one gets the type of its
-/// Arrow type. Names are Snowflake's, which may repeat
+/// can't tell apart from other lengths: its field's metadata has it,
+/// [`widths::declared`]); a computed one gets the type of its Arrow type. Names are Snowflake's, which may repeat
 /// ([`snowmock_sql::column_name`]).
 ///
 /// Nullability is the engine's: table fields carry the declared `NOT NULL`,
@@ -1235,7 +1313,7 @@ fn columns(schema: &Schema, tables: &[TableInput]) -> SfResult<Vec<ResultColumn>
             let declared = tables
                 .iter()
                 .flat_map(|t| &t.columns)
-                .filter(|_| !now::is_current_time(f) && !sized::is_sized(f))
+                .filter(|_| !has_width(f.data_type()))
                 .find(|c| c.name == name && arrow_type(c.ty).is_ok_and(|a| a == *f.data_type()))
                 .map(|c| c.ty);
             let ty = declared.map_or_else(
@@ -1249,6 +1327,18 @@ fn columns(schema: &Schema, tables: &[TableInput]) -> SfResult<Vec<ResultColumn>
             })
         })
         .collect()
+}
+
+/// Whether a type has a length or a scale that rides in its field's metadata. A
+/// table's column has it there, so a field without it is a computed one, whose
+/// type is not that of a column that happens to have its name.
+fn has_width(ty: &DataType) -> bool {
+    ty.is_string()
+        || ty.is_binary()
+        || matches!(
+            ty,
+            DataType::Null | DataType::Time32(_) | DataType::Time64(_) | DataType::Timestamp(_, _)
+        )
 }
 
 /// The Snowflake type of a computed (non-column) result.
@@ -1369,7 +1459,7 @@ fn shape(
     target: &Target,
     positions: &[usize],
     source: &RecordBatch,
-    zone: Tz,
+    storing: &Storing,
 ) -> SfResult<RecordBatch> {
     let schema = file_schema(&target.columns)?;
     let rows = source.num_rows();
@@ -1381,7 +1471,7 @@ fn shape(
     for (src_idx, &dst_idx) in positions.iter().enumerate() {
         let to = schema.field(dst_idx).data_type();
         let from = (source.schema_ref().field(src_idx), source.column(src_idx));
-        columns[dst_idx] = target.stored(dst_idx, to, from, false, zone)?;
+        columns[dst_idx] = target.stored(dst_idx, to, from, false, storing)?;
     }
     target.check_not_null(&columns)?;
     RecordBatch::try_new(schema, columns).map_err(|e| SfError::internal(format!("batch: {e}")))
@@ -1391,6 +1481,11 @@ fn shape(
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    /// A statement at the epoch, in UTC and with the default formats.
+    pub(crate) fn utc() -> StatementTime {
+        StatementTime::from(Timestamp::from_micros(0))
+    }
 
     pub(crate) fn empty_context() -> SessionContext {
         context(
@@ -1409,7 +1504,7 @@ mod tests {
         let ctx = empty_context();
         let sql = "select (select count(*) from (values ('2024-05-18')) y(s) \
                    where y.s::date in (x.d)) from (select current_date d) x";
-        let plan = plan(&ctx, sql, "UTC", &[]).await.unwrap();
+        let plan = plan(&ctx, sql, &crate::tests::utc(), &[]).await.unwrap();
         let plan = plan
             .into_optimized_plan()
             .unwrap()
@@ -1433,7 +1528,7 @@ mod tests {
                    (values (1, '2024-05-18'), (2, '2024-05-17')) v(id, d)) x where x.d >= '2024-05-01' and \
                    (select count(*) from (values ('d', '2024-05-18'), ('x', 'abc')) y(k, s) \
                     where y.k = 'd' and y.s::date = x.d) > 0";
-        let plan = plan(&ctx, sql, "UTC", &[]).await.unwrap();
+        let plan = plan(&ctx, sql, &crate::tests::utc(), &[]).await.unwrap();
         let logical = plan.clone().into_optimized_plan().unwrap();
         let logical = logical.display_indent().to_string();
         let physical = plan.create_physical_plan().await.unwrap();
@@ -1470,7 +1565,10 @@ mod tests {
             format!("select count(*) from {y}, {x} where y.s::date = x.d"),
         ] {
             let ctx = empty_context();
-            let (state, plan) = plan(&ctx, &sql, "UTC", &[]).await.unwrap().into_parts();
+            let (state, plan) = plan(&ctx, &sql, &crate::tests::utc(), &[])
+                .await
+                .unwrap()
+                .into_parts();
             let ours = state.optimize(&plan).unwrap().display_indent().to_string();
             let ctx = empty_context();
             let state = SessionStateBuilder::new_from_existing(ctx.state())
@@ -2528,7 +2626,7 @@ mod tests {
         assert!(engine.query(sql, vec![t.clone()], T0).is_ok());
         t.partitions = table(&old).partitions;
         let code = |sql: &str| engine.query(sql, vec![t.clone()], T0).unwrap_err().code;
-        assert_eq!(code(r#"SELECT "B" AS "B" FROM "DB"."S"."T""#), "002140");
+        assert_eq!(code(r#"SELECT "B" AS "B" FROM "DB"."S"."T""#), "002139");
         assert_eq!(code(r#"SELECT "C" AS "C" FROM "DB"."S"."T""#), "001003");
         // Columns the partition has don't need a fill.
         assert!(
@@ -2694,7 +2792,7 @@ mod tests {
         let err = engine
             .query(r#"SELECT no_such_fn(1) AS "X""#, vec![], T0)
             .unwrap_err();
-        assert_eq!(err.code, "002140");
+        assert_eq!(err.code, "002139");
     }
 
     /// Six rows in id order, two per partition: ids 1-2, 3-4 and 5-6.
@@ -3135,6 +3233,7 @@ mod tests {
             time_zone: zone.into(),
             week_start: 0,
             week_of_year_policy: 0,
+            formats: crate::SessionFormats::default(),
         }
     }
 

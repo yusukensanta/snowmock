@@ -375,6 +375,592 @@ fn staged_files_feed_statements_that_write() {
     check(&f, &[("select * from t", "1|one 2|two 3|three 4|four")]);
 }
 
+/// The files and the table that the statements which change it were recorded with.
+fn changed() -> Fixture {
+    let f = recorded();
+    f.run("create table u (id number, name varchar)");
+    f.put("PUT file:///u.csv @c/u", "u.csv", "1,one\n2,two\n5,five\n");
+    f.put(
+        "PUT file:///u.json @j/u",
+        "u.json",
+        "{\"id\":1,\"n\":\"jone\"}",
+    );
+    f
+}
+
+/// Runs each statement on the same rows: its counts and the table after it.
+fn check_changes(f: &Fixture, cases: &[(&str, &str, &str)]) {
+    for (sql, counts, expected) in cases {
+        f.run("truncate table u");
+        f.run("insert into u values (1, 'a'), (2, 'b'), (3, 'c')");
+        assert_eq!(rows(f, sql), *counts, "{sql}");
+        assert_eq!(rows(f, "select * from u"), *expected, "{sql}");
+    }
+}
+
+/// Recorded on 2026-12-26.
+#[test]
+fn a_merge_takes_its_rows_from_a_location() {
+    let on = |source: &str, then: &str| {
+        format!("merge into u t using {source} x on t.id = x.$1 when {then}")
+    };
+    let cases = [
+        (
+            on(
+                "@c/u",
+                "matched then update set name = x.$2 \
+                 when not matched then insert (id, name) values (x.$1, x.$2)",
+            ),
+            "1|2",
+            "1|one 2|two 3|c 5|five",
+        ),
+        (
+            on("@c/u (file_format => fc)", "matched then delete"),
+            "1",
+            "1|a 3|c",
+        ),
+        (
+            on("@c/u", "matched then update set name = metadata$filename"),
+            "2",
+            "1|u/u.csv 2|u/u.csv 3|c",
+        ),
+        (
+            on(
+                "@c/u",
+                "matched and x.$2 = 'two' then update set t.name = x.$2 || x.metadata$file_row_number",
+            ),
+            "1",
+            "1|a 2|two2 3|c",
+        ),
+        (
+            on("(@c/u)", "matched then update set name = x.$2"),
+            "2",
+            "1|one 2|two 3|c",
+        ),
+        (
+            on("@c/u", "not matched then insert values (x.$1, x.$2)"),
+            "1",
+            "1|a 2|b 3|c 5|five",
+        ),
+        (on("@c/nofile", "matched then delete"), "0", "1|a 2|b 3|c"),
+    ];
+    let mut cases: Vec<_> = cases.iter().map(|(s, c, e)| (s.as_str(), *c, *e)).collect();
+    cases.extend([
+        (
+            "merge into u t using @c/u on t.id = stage.$1 \
+             when matched then update set name = stage.$2",
+            "2",
+            "1|one 2|two 3|c",
+        ),
+        (
+            "merge into u t using @j/u x on t.id = x.$1:id::int \
+             when matched then update set name = x.$1:n",
+            "1",
+            "1|jone 2|b 3|c",
+        ),
+        (
+            "merge into u using @c/u x on u.id = x.$1 \
+             when matched then update set name = u.$2 || x.$2",
+            "2",
+            "1|aone 2|btwo 3|c",
+        ),
+    ]);
+    check_changes(&changed(), &cases);
+}
+
+/// A `MERGE` finds the same rows as the `DELETE` with its condition, wherever a
+/// name without a source stands.
+#[test]
+fn a_merge_reads_a_location_as_a_delete_does() {
+    let f = changed();
+    f.put("PUT file:///w.csv @c/w", "w.csv", "1,one,10\n2,two,20\n");
+    f.run("create table one (n number)");
+    f.run("insert into one values (1)");
+    f.run("create table r (id number, r varchar)");
+    f.run("insert into r values (1, 'r1')");
+    f.run("create table o (id number)");
+    let run = |table: &str, sql: &str| {
+        f.run(&format!("truncate table {table}"));
+        f.run(&format!("insert into {table} (id) values (1), (2)"));
+        if table == "u" {
+            f.run("update u set name = 'b'");
+        }
+        let done = f.svc.execute(&f.token, sql).map_err(|e| e.error.code);
+        done.map(|_| rows(&f, &format!("select id from {table}")))
+    };
+    let both = |table: &str, source: &str, condition: &str| {
+        let condition = format!("t.id = {source} and {condition}");
+        let from = if source.contains(':') { "@j/u" } else { "@c/w" };
+        let merged = run(
+            table,
+            &format!("merge into {table} t using {from} x on {condition} when matched then delete"),
+        );
+        let deleted = run(
+            table,
+            &format!("delete from {table} t using {from} x where {condition}"),
+        );
+        assert_eq!(merged, deleted, "{table}: {condition}");
+        merged
+    };
+    let left = |rows: &str| Ok(rows.to_string());
+    let some = "x.$3 > 0 and";
+    for (condition, expected) in [
+        ("exists (select 1 from one where $2 = '20')", "1 2"),
+        ("exists (select 1 from one where $2 = 'two')", "1"),
+        ("exists (select 1 from one where $3 is null)", "1 2"),
+        (
+            "exists (select 1 from one where metadata$filename = 'w/w.csv')",
+            "",
+        ),
+        ("exists (select 1 from @c/u/u.csv where $2 = 'one')", ""),
+        // A subquery beside a location doesn't see that one.
+        (
+            "exists (select 1 from @c/u y, (select n from one where $2 = '20') z)",
+            "1 2",
+        ),
+        (
+            "exists (select 1 from @c/u y join (select n from one where $2 = 'two') z on true)",
+            "1",
+        ),
+        (
+            "exists (with q as (select n from one where $2 = 'two') select 1 from @c/u y, q)",
+            "1",
+        ),
+    ] {
+        assert_eq!(
+            both("o", "x.$1", &format!("{some} {condition}")),
+            left(expected)
+        );
+    }
+    let error = |code: &str| Err(code.to_string());
+    // The target has a second column too.
+    let second = "exists (select 1 from one where $2 = 'b')";
+    assert_eq!(both("u", "x.$1", second), error("002028"));
+    let beside = "exists (select 1 from @c/u y, (select n from one where $2 = 'b') z)";
+    assert_eq!(both("u", "x.$1", beside), error("002028"));
+    // A column of the table in the subquery, and no field of the file.
+    let own = "t.id in (select id from r where $2 = 'r1')";
+    assert_eq!(both("u", "x.$1:id", own), left("2"));
+    let field = "x.$2 is null";
+    assert_eq!(both("u", "x.$1:id", field), error("002019"));
+    // In a clause too.
+    let clause =
+        "merge into u t using @c/w x on t.id = x.$1 when matched then update set name = $2";
+    assert_eq!(run("u", clause), error("002028"));
+    let clause =
+        "merge into u t using @c/w x on t.id = x.$1 when matched and $3 = '20' then delete";
+    assert_eq!(run("u", clause), left("1"));
+    // One that reads no field, and a name that is snowmock's own.
+    let clause = "merge into u t using @c/w x on t.id = 1 when matched then delete";
+    assert_eq!(run("u", clause), left("2"));
+    let clause = "merge into u t using @c/w x on x.\"__SNOWMOCK_FIELDS\" when matched then delete";
+    assert_eq!(run("u", clause), error("000904"));
+}
+
+/// Recorded on 2026-12-26, but refused here: the columns aren't listed.
+#[test]
+fn a_star_over_a_location_and_a_flatten_is_not_listed() {
+    let f = recorded();
+    f.put("PUT file:///w.csv @c/w", "w.csv", "1,one,10\n2,two,20\n");
+    f.run("create table o (oid number)");
+    f.run("create table one (n number)");
+    f.put(
+        "PUT file:///j.json @c/j",
+        "j.json",
+        "{\"id\":1,\"a\":[1,2]}\n{\"id\":2,\"a\":[3]}\n",
+    );
+    f.run("create file format jf type = json");
+    let refused = "SNOWMOCK-0001";
+    let flat = "@c/j (file_format => jf) z cross join lateral flatten(input => z.$1:a) f";
+    let flattened = [
+        // A `*` shows `$1` too: `$7` is THIS, not the location's.
+        format!("(select * from ({flat})) y where $7 is null"),
+        format!("(select * from ({flat})) y where $2 = 1"),
+        format!("(select * from (one cross join ({flat}))) y where $8 is null"),
+        format!("(select * from (({flat}) cross join one)) y where $7 is null"),
+        format!("(select * from {flat}) y where $7 is null"),
+    ];
+    for from in &flattened {
+        let on = format!("t.oid = x.$1 and x.$2 is not null and exists (select 1 from {from})");
+        for sql in [
+            format!("delete from o t using @c/w x where {on}"),
+            format!("merge into o t using @c/w x on {on} when matched then delete"),
+        ] {
+            assert_eq!(f.error(&sql).code, refused, "{sql}");
+        }
+    }
+}
+
+/// Tables, and a location for statements that read it outside a subquery.
+fn beside_a_location() -> Fixture {
+    let f = recorded();
+    f.put("PUT file:///w.csv @c/w", "w.csv", "1,one,10\n2,two,20\n");
+    f.run("create table o (oid number)");
+    f.run("create table r (id number, r varchar)");
+    f.run("insert into r values (1, 'r1')");
+    f.run("create table one (n number)");
+    f.run("insert into one values (1)");
+    f
+}
+
+/// What is left of `o` (1 and 2) after a `DELETE` and a `MERGE` whose subquery
+/// has each of these `FROM` clauses, or their error.
+fn check_left(f: &Fixture, cases: &[(&str, &str)]) {
+    for (from, left) in cases {
+        for with in ["", "with q as "] {
+            let exists = match (with, from.split_once(')')) {
+                ("", _) => format!("exists (select 1 from {from})"),
+                // The same subquery as a CTE.
+                (_, Some(_)) if from.starts_with("(select * from r) y") => {
+                    let condition = &from["(select * from r) y".len()..];
+                    format!("exists ({with}(select * from r) select 1 from q{condition})")
+                }
+                _ => continue,
+            };
+            let on = format!("t.oid = x.$1 and x.$2 is not null and {exists}");
+            for sql in [
+                format!("delete from o t using @c/w x where {on}"),
+                format!("merge into o t using @c/w x on {on} when matched then delete"),
+            ] {
+                f.run("truncate table o");
+                f.run("insert into o values (1), (2)");
+                let got = match f.svc.execute(&f.token, &sql) {
+                    Ok(_) => rows(f, "select * from o"),
+                    Err(e) => e.error.code,
+                };
+                assert_eq!(got, *left, "{sql}");
+            }
+        }
+    }
+}
+
+/// What is left of `o` (1 and 2) was recorded on 2026-12-26, or the error is
+/// snowmock's. An inner source that has the name comes before the location; one
+/// that doesn't is passed over, also when it has the location's name.
+#[test]
+fn a_name_in_a_subquery_is_of_the_nearest_source_that_has_it() {
+    let f = beside_a_location();
+    let refused = "SNOWMOCK-0001";
+    let cases = [
+        ("(select * from r) y where $2 = 'two'", "1 2"),
+        ("(select * from r) y where $2 = 'r1'", ""),
+        ("(select * from r) x where x.$2 = 'two'", "1 2"),
+        ("(select * from r) where $2 = 'r1'", ""),
+        ("(select * from r) where $2 = 'two'", "1 2"),
+        ("(select y.* from r y, one) z where $2 = 'two'", "1 2"),
+        (
+            "(select * from r union all select * from r) y where $2 = 'r1'",
+            "",
+        ),
+        (
+            "(select * from r union all select * from r) y where $2 = 'two'",
+            "1 2",
+        ),
+        ("(select * exclude id from r) y where $1 = 'r1'", ""),
+        ("(select * exclude id from r) y where $2 = 'two'", "1"),
+        (
+            "(select * from (select * from r)) y where $2 = 'two'",
+            "1 2",
+        ),
+        ("(r y join one z on true) where $3 = 1", "1 2"),
+        ("r y, one z where $2 = 'r1'", ""),
+        ("r y, one z where $2 = 'two'", "1 2"),
+        ("one where $3 = '20'", "1"),
+        ("one where $2 = 'two'", "1"),
+        ("r x where x.$2 = 'r1'", ""),
+        ("r x where x.$2 = 'two'", "1 2"),
+        ("r y where metadata$filename = 'w/w.csv'", ""),
+        ("r y where y.$3 = '20'", "000904"),
+        ("r x where x.nope = 1", "000904"),
+        ("(r y join one z on true) x where x.$2 = 'r1'", "000989"),
+        // Snowflake takes these from the location: 1 and nothing are left.
+        ("r x where x.$3 = '20'", refused),
+        ("r x where x.metadata$filename = 'w/w.csv'", refused),
+        ("(select * from (r y cross join one z)) q where $3 = 1", ""),
+        (
+            "(select * from (r y cross join one z)) q where $3 = '20'",
+            "1 2",
+        ),
+        (
+            "(select * from (r y cross join lateral flatten(input => array_construct(y.r)) f)) q \
+             where $6 = 0",
+            "",
+        ),
+        ("(values (1, 'r1')) y(a, b) where y.$2 = 'r1'", ""),
+        ("(select id, r from r) y(a, b) where b = 'r1'", ""),
+        (
+            "(select * from (select * from r) k(a, b)) y where $2 = 'r1'",
+            "",
+        ),
+        // Snowflake takes `$2` from the location: 1 is left.
+        ("(select id, r from r) y(a, b) where $2 = 'two'", refused),
+        ("(values (1, 'r1')) y(a, b) where $2 = 'two'", refused),
+        // The columns of these aren't listed.
+        (
+            "(select * rename id as i from r) y where $2 = 'two'",
+            refused,
+        ),
+        (
+            "(select * from r y join r z using (id)) y where $2 = 'two'",
+            refused,
+        ),
+    ];
+    check_left(&f, &cases);
+}
+
+/// Recorded on 2026-12-26: `BY NAME` adds the columns that only the right side has.
+#[test]
+fn a_name_can_be_a_column_that_by_name_adds() {
+    let f = beside_a_location();
+    let cases = [
+        (
+            "(select id from r union all by name select r from r) y where $2 = 'two'",
+            "1 2",
+        ),
+        (
+            "(select id from r union all by name select r from r) y where y.$2 = 'r1'",
+            "",
+        ),
+        (
+            "(select id from r union by name select r from r) y where $2 = 'r1'",
+            "",
+        ),
+        (
+            "(select id from r union all by name select r, id from r) y where $2 = 'r1'",
+            "",
+        ),
+        (
+            "(select id from r union all by name select * from r) y where $3 = '20'",
+            "1",
+        ),
+        (
+            "(with k as (select id from r union all by name select r from r) \
+             select * from k) y where $2 = 'two'",
+            "SNOWMOCK-0001",
+        ),
+    ];
+    check_left(&f, &cases);
+    // As a CTE, listed by the names alone.
+    let by_name = "with q as (select id from r union all by name select r from r)";
+    let sql = format!("{by_name} select x.$1, q.$2 from @c/w x, q where $2 = 'two'");
+    assert_eq!(f.error(&sql).code, "002028");
+    let sql = format!("{by_name} select x.$1, q.$2 from @c/w x, q where q.$2 = 'r1'");
+    assert_eq!(rows(&f, &sql), "1|r1 2|r1");
+}
+
+/// Recorded on 2026-12-26: a text computed from a location's fields is read as
+/// JSON, but not one that comes from a subquery.
+#[test]
+fn a_variant_column_reads_a_field_as_json() {
+    let f = recorded();
+    f.put("PUT file:///w.csv @c/w", "w.csv", "1,one,10\n");
+    f.put(
+        "PUT file:///w.json @j/w",
+        "w.json",
+        "{\"id\":1,\"n\":\"5\"}",
+    );
+    f.run("create table v (oid number, v variant)");
+    let csv = "from @c/w x where oid = x.$1";
+    let merge = "merge into v t using @c/w x on t.oid = x.$1 when";
+    let json = "merge into v t using @j/w x on t.oid = x.$1:id when matched then update set v =";
+    for (sql, expected) in [
+        (format!("update v set v = x.$3 {csv}"), "1|INTEGER|10"),
+        (format!("update v set v = $3 {csv}"), "1|INTEGER|10"),
+        (format!("update v set v = x.$2 {csv}"), "100069"),
+        (format!("update v set v = x.$2 || '1' {csv}"), "100069"),
+        (
+            format!("update v set v = x.metadata$file_row_number {csv}"),
+            "1|INTEGER|1",
+        ),
+        (
+            "update v set v = y.c from (select $1 a, $3 c from @c/w) y where oid = y.a".into(),
+            "002023",
+        ),
+        (
+            format!("{merge} matched then update set v = $3"),
+            "1|INTEGER|10",
+        ),
+        (
+            format!("{merge} matched then update set v = upper(x.$3)"),
+            "1|INTEGER|10",
+        ),
+        (format!("{json} x.$1"), "1|OBJECT|{\"id\":1,\"n\":\"5\"}"),
+        (format!("{json} x.$1:n"), "1|VARCHAR|\"5\""),
+        // Not with another column in it.
+        (
+            format!("update v set v = iff(x.$1 = '1', x.$3, x.$2) {csv}"),
+            "1|INTEGER|10",
+        ),
+        (
+            format!("update v set v = coalesce(x.$3, '1') {csv}"),
+            "1|INTEGER|10",
+        ),
+        (
+            format!("update v set v = iff(oid = 1, x.$3, x.$2) {csv}"),
+            "002023",
+        ),
+        (
+            "update v set v = iff(x.$1 = '1', x.$3, y.t) from @c/w x, (select '77' t) y \
+             where oid = x.$1"
+                .into(),
+            "002023",
+        ),
+        ("insert into v select $1, $3 from @c/w".into(), "002023"),
+    ] {
+        f.run("truncate table v");
+        f.run("insert into v (oid) values (1)");
+        let got = match f.svc.execute(&f.token, &sql) {
+            Ok(_) => rows(&f, "select oid, typeof(v), to_json(v) from v"),
+            Err(e) => e.error.code,
+        };
+        assert_eq!(got, expected, "{sql}");
+    }
+    f.run(&format!("{merge} matched then delete"));
+    f.run(&format!(
+        "{merge} not matched then insert values (x.$1, $3)"
+    ));
+    assert_eq!(rows(&f, "select oid, typeof(v) from v"), "1|INTEGER");
+}
+
+/// Recorded on 2026-12-26.
+#[test]
+fn an_update_and_a_delete_join_a_location() {
+    let one_two = "1|one 2|two 3|c";
+    check_changes(
+        &changed(),
+        &[
+            (
+                "update u set name = x.$2 from @c/u x where u.id = x.$1",
+                "2|0",
+                one_two,
+            ),
+            (
+                "update u t set name = x.$2 from @c/u (file_format => fc) x where t.id = x.$1",
+                "1|0",
+                "1|a 2|two 3|c",
+            ),
+            (
+                "update u set name = y.b from (select $1 a, $2 b from @c/u) y, @c/u x \
+                 where u.id = x.$1 and x.$1 = y.a",
+                "2|0",
+                one_two,
+            ),
+            (
+                "update u set name = x.$2 from @c/u x, @j/u k \
+                 where u.id = x.$1 and k.$1:id = x.$1",
+                "1|0",
+                "1|one 2|b 3|c",
+            ),
+            ("delete from u using @c/u x where u.id = x.$1", "2", "3|c"),
+            ("delete from u using @c/u where id = stage.$1", "2", "3|c"),
+            (
+                "delete from u t using @c/u (file_format => fc) x where t.id = x.$1",
+                "1",
+                "1|a 3|c",
+            ),
+            (
+                "delete from u using @c/u x where u.id = x.$9",
+                "0",
+                "1|a 2|b 3|c",
+            ),
+        ],
+    );
+}
+
+/// Recorded on 2026-12-26.
+#[test]
+fn a_change_from_a_location_finds_its_names_or_fails() {
+    let ambiguous = |name: &str| format!("ambiguous column name '{name}'");
+    check_errors(
+        &changed(),
+        &[
+            (
+                "merge into u t using @c/u x on t.id = $2 when matched then delete",
+                "002028",
+                "42601",
+                &ambiguous("$2"),
+            ),
+            (
+                "update u set name = $2 from @c/u where id = $1",
+                "002028",
+                "42601",
+                &ambiguous("$2"),
+            ),
+            (
+                "delete from u using @c/u where id = $1",
+                "002028",
+                "42601",
+                &ambiguous("$1"),
+            ),
+            (
+                "merge into u t using @c/u x on t.id = x.nope when matched then delete",
+                "000904",
+                "42000",
+                "invalid identifier 'X.NOPE'",
+            ),
+            (
+                "merge into u t using @c/u t on t.id = t.$1 when matched then delete",
+                "002027",
+                "42601",
+                "duplicate alias 'T'",
+            ),
+        ],
+    );
+}
+
+/// Recorded on 2026-12-26: the `*` shows nothing of a location.
+#[test]
+fn an_object_of_all_columns_has_none_of_a_location() {
+    let f = recorded();
+    let object = "select to_json(object_construct";
+    for (sql, expected) in [
+        ("(*)) from @c/a.csv", "{} {}"),
+        ("(*)), $1 from @c/a.csv", "{}|1 {}|2"),
+        ("(s.*)) from @c/a.csv s", "{} {}"),
+        (
+            "(*)), s.$2 from t, @c/a.csv s where id = 1",
+            r#"{"ID":1,"NAME":"tone"}|one {"ID":1,"NAME":"tone"}|two"#,
+        ),
+        (
+            "(*)) from (select $1, $2 from @c/a.csv)",
+            r#"{"$1":"1","$2":"one"} {"$1":"2","$2":"two"}"#,
+        ),
+    ] {
+        assert_eq!(rows(&f, &format!("{object}{sql}")), expected, "{sql}");
+    }
+    // In statements that change rows, the target's columns are left.
+    let f = {
+        let f = changed();
+        f.run("insert into u values (1, 'a')");
+        f
+    };
+    let matched = "on u.id = s.$1 when matched then update set name = to_json(object_construct";
+    for (sql, name) in [
+        (
+            "update u set name = to_json(object_construct(*)) from @c/u s where id = s.$1".into(),
+            r#"{"ID":1,"NAME":"a"}"#,
+        ),
+        (
+            format!("merge into u using @c/u s {matched}(*))"),
+            r#"{"ID":1,"NAME":"a"}"#,
+        ),
+        (format!("merge into u using @c/u s {matched}(s.*))"), "{}"),
+    ] {
+        f.run("update u set name = 'a'");
+        f.run(&sql);
+        assert_eq!(rows(&f, "select name from u"), name, "{sql}");
+    }
+    f.run(
+        "merge into u using @c/u s on u.id = s.$1 when not matched then \
+         insert values (s.$1, to_json(object_construct(*)))",
+    );
+    assert_eq!(rows(&f, "select * from u where id > 1"), "2|{} 5|{}");
+    let e = f.error("select object_construct(*) from t, t u, @c");
+    assert_eq!(e.code, "SNOWMOCK-0001");
+    let e = f.error("copy into t from (select $1, to_json(object_construct(*)) from @c/a.csv)");
+    assert_eq!(e.code, "SNOWMOCK-0001");
+}
+
 #[test]
 fn what_a_staged_location_does_not_have_fails() {
     let f = recorded();

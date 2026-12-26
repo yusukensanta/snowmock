@@ -231,7 +231,7 @@ fn casts_from_a_variant() {
         ("select array_construct(1)::int", "001007"),
         (
             r#"select parse_json('"00"')::binary = to_binary('00')"#,
-            "002140",
+            "T",
         ),
     ]);
 }
@@ -597,18 +597,10 @@ fn a_subquery_with_a_column_of_the_same_name() {
 
 #[test]
 fn groups_and_windows_count_and_refuse_as_elsewhere() {
-    check(&[
-        (
-            "select count(distinct value) over () from w, lateral flatten(parse_json('[1, 1e0, null]'))",
-            "1;1;1",
-        ),
-        // An aggregate that is refused without the group is refused with it.
-        ("select approx_distinct(j) from w", "SNOWMOCK-0001"),
-        (
-            "select approx_distinct(j) from w group by j",
-            "SNOWMOCK-0001",
-        ),
-    ]);
+    check(&[(
+        "select count(distinct value) over () from w, lateral flatten(parse_json('[1, 1e0, null]'))",
+        "1;1;1",
+    )]);
 }
 
 #[test]

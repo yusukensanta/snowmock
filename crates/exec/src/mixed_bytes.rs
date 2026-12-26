@@ -26,7 +26,7 @@ use crate::as_text::cell_type;
 use crate::ltz::input_schema;
 use crate::text_lengths::binary_length_of;
 use crate::widths::{self, Width};
-use crate::{now, sf_type_of, sized};
+use crate::{concat, now, sf_type_of, sized};
 
 /// Whether `plan` has a binary value anywhere. Most statements don't, and need
 /// no look at their types.
@@ -128,7 +128,7 @@ pub(crate) fn type_name(expr: &Expr, schema: &DFSchema) -> Result<String> {
 
 /// `expr` as Snowflake's errors show it, as far as the engine still knows how
 /// it was written.
-fn written(expr: &Expr) -> String {
+pub(crate) fn written(expr: &Expr) -> String {
     if let Some(values) = tuple(expr) {
         let values: Vec<_> = values.iter().map(written).collect();
         return format!("ROW({})", values.join(", "));
@@ -297,7 +297,10 @@ fn check_expr(expr: &Expr, schema: &DFSchema) -> Result<()> {
         Expr::BinaryExpr(b) if b.op.supports_propagation() || is_distinct(b.op) => {
             same_kind([b.left.as_ref(), b.right.as_ref()], schema)
         }
-        Expr::Like(l) => no_mix("LIKE", &[&l.expr, &l.pattern], schema),
+        Expr::Like(l) => {
+            let pattern = concat::written_pattern(&l.pattern);
+            no_mix("LIKE", &[&l.expr, pattern], schema)
+        }
         Expr::Between(b) => same_kind([b.expr.as_ref(), &b.low, &b.high], schema),
         Expr::InList(l) => same_kind(std::iter::once(l.expr.as_ref()).chain(&l.list), schema),
         Expr::InSubquery(q) => {

@@ -54,9 +54,11 @@ use crate::as_text;
 use crate::date_trunc::{civil_from_days, instant, local};
 use crate::detect;
 use crate::lazy;
-use crate::outer_refs;
+use crate::plan_widths;
+use crate::session_formats::OWN_TEXT;
 use crate::timestamp_tz::is_timestamp_tz;
 use crate::widths::{self, Width};
+use crate::{outer_refs, random};
 
 const DAY: i128 = 86_400_000_000_000;
 const SECOND: i128 = 1_000_000_000;
@@ -326,14 +328,14 @@ fn cell_text(ns: i64, to: &DataType, tz: Tz) -> Result<String> {
         nanos % SECOND
     );
     Ok(match to {
-        DataType::Date32 => date,
-        DataType::Time64(_) => time,
-        DataType::Timestamp(_, None) => format!("{date} {time}"),
+        DataType::Date32 => format!("{OWN_TEXT}{date}"),
+        DataType::Time64(_) => format!("{OWN_TEXT}{time}"),
+        DataType::Timestamp(_, None) => format!("{OWN_TEXT}{date} {time}"),
         // The instant itself, so a repeated hour keeps its pass.
         DataType::Timestamp(_, Some(_)) => {
             let utc =
                 arrow::temporal_conversions::timestamp_ns_to_datetime(ns).ok_or_else(overflow)?;
-            format!("{}Z", utc.format("%Y-%m-%dT%H:%M:%S%.9f"))
+            format!("{OWN_TEXT}{}Z", utc.format("%Y-%m-%dT%H:%M:%S%.9f"))
         }
         _ => format_ltz(wall, wall - i128::from(ns)),
     })
@@ -383,6 +385,19 @@ pub(crate) fn tried(func: &ScalarUDF, from: &DataType) -> Option<ScalarUDF> {
         _ => return None,
     };
     Some(udf(op, &ltz.time_zone))
+}
+
+/// The type and `TRY_CAST` flag of the cast that `func` is, if it is one of the
+/// casts here.
+pub(crate) fn cast_of(func: &ScalarUDF) -> Option<(DataType, bool)> {
+    let ltz = func.inner().downcast_ref::<Ltz>()?;
+    match &ltz.op {
+        Op::ToLtz => Some((ltz_type(), false)),
+        Op::TryToLtz => Some((ltz_type(), true)),
+        Op::Cast(to, try_) => Some((to.clone(), *try_)),
+        Op::Cell(to) if is_text(to) => Some((to.clone(), false)),
+        Op::Cell(_) | Op::Readable(..) => None,
+    }
 }
 
 impl ScalarUDFImpl for Ltz {
@@ -538,13 +553,14 @@ pub(crate) fn input_schema(node: &LogicalPlan) -> Result<DFSchema> {
 }
 
 /// `plan` with its casts between `TIMESTAMP_LTZ` and zoneless types made in
-/// `time_zone`, the implied ones included. `columns` are the types an
-/// `INSERT` writes a `VALUES` list's cells to; a query has none.
+/// the time zone of `session`, the implied ones included. `columns` are the
+/// types an `INSERT` writes a `VALUES` list's cells to; a query has none.
 pub(crate) fn rewrite(
     plan: LogicalPlan,
-    time_zone: &str,
+    session: &as_text::Rule,
     columns: &[DataType],
 ) -> Result<LogicalPlan> {
+    let time_zone = session.time_zone();
     // A statement without a `TIMESTAMP_LTZ` is left as it is.
     if !mentions_zoned(&plan)? {
         return Ok(plan);
@@ -556,7 +572,8 @@ pub(crate) fn rewrite(
     // below it have taken.
     let promoted = outer_refs::transform_up(marked, promote)?;
     // The engine adds its implied casts while it optimizes; add them now.
-    let coerced = TypeCoercion::new().analyze(promoted.data, &ConfigOptions::default())?;
+    let cast = plan_widths::branches_cast(promoted.data)?;
+    let coerced = TypeCoercion::new().analyze(cast, &ConfigOptions::default())?;
     let rewritten = coerced.transform_up_with_subqueries(|node| {
         let schema = input_schema(&node)?;
         let node = match node {
@@ -575,13 +592,14 @@ pub(crate) fn rewrite(
         return Ok(plan);
     }
     // Here the text read from a `TIMESTAMP_LTZ` must be readable before the
-    // engine folds it into a literal.
-    let read = rewritten
-        .data
+    // engine folds it into a literal. What the session has a format for is
+    // read in that.
+    let read = session
+        .read_texts(rewritten.data)?
         .transform_up_with_subqueries(|node| read_texts(node, time_zone, false))?;
     let read = read.data.transform_up_with_subqueries(positions_as_keys)?;
     // Coercion rebuilds a `UNION`'s columns, so give them their widths again.
-    crate::plan_widths::widest(read.data)
+    plan_widths::widest(read.data)
 }
 
 /// An aggregate's keys, those of a `ROLLUP`, `CUBE` or `GROUPING SETS` as they
@@ -687,7 +705,8 @@ impl QueryPlanner for ReadZulu {
             crate::long::balance(node)?
                 .transform_data(|node| read_texts(node, &self.time_zone, false))
         })?;
-        let bound = lazy::bind(read.data, session.execution_props())?;
+        let counted = random::count_apart(read.data)?;
+        let bound = lazy::bind(counted, session.execution_props())?;
         DefaultPhysicalPlanner::default()
             .create_physical_plan(&bound, session)
             .await
@@ -971,7 +990,7 @@ fn zoned_union(union: Union) -> Result<Transformed<LogicalPlan>> {
     if !stale && !union.inputs.iter().any(|input| lacks(input)) {
         return Ok(Transformed::no(LogicalPlan::Union(union)));
     }
-    // A `DATE` has no fraction digits, so the other branches' scale stands.
+    // A `DATE` or a string has no scale, so the other branches' stands.
     let tag = Arc::new(widths::tag_function());
     let inputs = union
         .inputs
@@ -988,7 +1007,7 @@ fn zoned_union(union: Union) -> Result<Transformed<LogicalPlan>> {
                     let column = Expr::Column(Column::new(qualifier.cloned(), f.name()));
                     if *z && needs_zone(f.data_type(), &ltz_type()) {
                         let mut cast = Expr::Cast(Cast::new(Box::new(column), ltz_type()));
-                        if *f.data_type() == DataType::Date32 {
+                        if *f.data_type() == DataType::Date32 || is_text(f.data_type()) {
                             cast = widths::tag(&tag, cast, Some(Width::Ltz(0)));
                         }
                         cast.alias_qualified(qualifier.cloned(), f.name())
@@ -1140,7 +1159,10 @@ mod tests {
             ),
             (ltz_type(), "1970-01-01T00:00:00.000000001Z"),
         ] {
-            assert_eq!(cell_text(1, &to, tz).unwrap(), want);
+            let text = cell_text(1, &to, tz).unwrap();
+            // Text that a column reads again is marked as snowmock's own.
+            assert_eq!(text.starts_with(OWN_TEXT), !to.is_string());
+            assert_eq!(text.trim_start_matches(OWN_TEXT), want);
         }
     }
 }

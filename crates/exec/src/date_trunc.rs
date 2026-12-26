@@ -133,7 +133,7 @@ impl Part {
     }
 
     /// The name [`Self::parse`] takes back, which the engine function gets.
-    fn canonical(self) -> &'static str {
+    pub(crate) fn canonical(self) -> &'static str {
         match self {
             Self::Year => "year",
             Self::Quarter => "quarter",
@@ -150,7 +150,7 @@ impl Part {
     }
 
     /// Nanoseconds in a part shorter than a day.
-    fn step(self) -> Option<i64> {
+    pub(crate) fn step(self) -> Option<i64> {
         Some(match self {
             Self::Hour => 3_600_000_000_000,
             Self::Minute => 60_000_000_000,
@@ -516,6 +516,7 @@ mod tests {
             time_zone: zone.into(),
             week_start,
             week_of_year_policy: 0,
+            formats: crate::SessionFormats::default(),
         }
     }
 

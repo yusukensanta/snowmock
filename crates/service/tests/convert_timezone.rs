@@ -159,6 +159,19 @@ fn over_tables() {
     ];
     assert_eq!(column("to_timestamp_ntz(z)", v), utc);
     assert_eq!(column("z::date", v), ["2024-01-01", "2024-07-01", "-", "-"]);
+    let view = format!("create view w as select id, z, z::timestamp_ntz n from {v}");
+    rows(&svc, &token, &view);
+    let utc = [
+        "2024-01-01 18:00:00.000 Z",
+        "2024-07-01 17:00:00.000 Z",
+        "-",
+        "-",
+    ];
+    assert_eq!(column("z", "w"), utc);
+    let table = "create table s as select id, to_timestamp_ntz(z) n from w";
+    rows(&svc, &token, table);
+    assert_eq!(column("n", "s"), column("n", "w"));
+    assert_eq!(column("n", "s")[0], "2024-01-01 18:00:00.000");
     // As dbt writes a snapshot's time. The test's clock is at 1970.
     for sql in [
         "select to_timestamp_ntz(convert_timezone('UTC', current_timestamp()))::varchar",
@@ -201,4 +214,15 @@ fn a_constant_call_skips_partitions() {
         assert_eq!(out.scan.unwrap().partitions_scanned, 1, "{value}");
         assert_eq!(rows(&svc, &token, &sql), ["2024-07-01 10:00:00.000"]);
     }
+}
+
+/// `TIMESTAMP_TZ_OUTPUT_FORMAT` says how the text looks, as for other types.
+#[test]
+fn text_follows_the_output_format() {
+    let (svc, token) = session();
+    let format = "alter session set timestamp_tz_output_format = 'YYYY/MM/DD HH24:MI TZH:TZM'";
+    rows(&svc, &token, format);
+    let sql =
+        "select convert_timezone('Asia/Tokyo', '2024-01-01 14:00:00'::timestamp_ltz)::varchar";
+    assert_eq!(rows(&svc, &token, sql), ["2024/01/02 07:00 +09:00"]);
 }

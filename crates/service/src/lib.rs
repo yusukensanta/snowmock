@@ -19,15 +19,21 @@ mod detect_tests;
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod format_tests;
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod function_tests;
 mod gate;
 mod grant_exec;
 mod info_schema;
 mod sequences;
+#[cfg(test)]
+mod session_format_tests;
 mod show_exec;
 mod stage_exec;
 mod temporary;
 mod txn;
 mod variables;
+mod views;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
@@ -160,6 +166,32 @@ pub(crate) fn week_start(parameters: &BTreeMap<String, String>) -> u8 {
         .unwrap_or(0)
 }
 
+/// The parameters that a response reports for drivers to write values with.
+const OUTPUT_FORMATS: [&str; 6] = [
+    "DATE_OUTPUT_FORMAT",
+    "TIME_OUTPUT_FORMAT",
+    "TIMESTAMP_OUTPUT_FORMAT",
+    "TIMESTAMP_NTZ_OUTPUT_FORMAT",
+    "TIMESTAMP_LTZ_OUTPUT_FORMAT",
+    "TIMESTAMP_TZ_OUTPUT_FORMAT",
+];
+
+/// The effective value of each of [`OUTPUT_FORMATS`].
+fn output_formats(parameters: &BTreeMap<String, String>) -> Vec<(&'static str, String)> {
+    let value = |name| snowmock_catalog::parameters::effective(parameters, name);
+    OUTPUT_FORMATS
+        .into_iter()
+        .map(|name| (name, value(name).unwrap_or_default()))
+        .collect()
+}
+
+/// The effective `*_INPUT_FORMAT` and `*_OUTPUT_FORMAT`.
+pub(crate) fn formats(parameters: &BTreeMap<String, String>) -> snowmock_exec::SessionFormats {
+    snowmock_exec::SessionFormats::new(|name| {
+        snowmock_catalog::parameters::effective(parameters, name).unwrap_or_default()
+    })
+}
+
 /// The effective `WEEK_OF_YEAR_POLICY`: 0 or 1, by default 0.
 pub(crate) fn week_of_year_policy(parameters: &BTreeMap<String, String>) -> u8 {
     snowmock_catalog::parameters::effective(parameters, "WEEK_OF_YEAR_POLICY")
@@ -183,6 +215,8 @@ pub struct LoginOutcome {
     /// The session's effective `TIMEZONE`, which drivers use to render
     /// `TIMESTAMP_LTZ` values.
     pub time_zone: String,
+    /// The session's effective `*_OUTPUT_FORMAT` parameters, by name.
+    pub output_formats: Vec<(&'static str, String)>,
     /// The session's effective `AUTOCOMMIT`, which drivers take over as their
     /// connection's.
     pub autocommit: bool,
@@ -286,7 +320,9 @@ impl StatementKind {
             },
             Compiled::Truncate { .. } => Self::Truncate,
             Compiled::CreateDatabase { .. } => Self::CreateDatabase,
-            Compiled::CreateTable { .. } => Self::CreateTable,
+            Compiled::CreateTable { .. }
+            | Compiled::CreateTableAs { .. }
+            | Compiled::CreateTableLike { .. } => Self::CreateTable,
             Compiled::CreateObject { ty, .. } if ty.name == "ROLE" => Self::CreateRole,
             Compiled::CreateObject { ty, .. } if ty.name == "VIEW" => Self::CreateView,
             Compiled::CreateSchema { .. } | Compiled::CreateObject { .. } => Self::CreateOther,
@@ -364,6 +400,8 @@ pub struct QueryOutcome {
     /// The session's effective `TIMEZONE`, which drivers use to render
     /// `TIMESTAMP_LTZ` values.
     pub time_zone: String,
+    /// The session's effective `*_OUTPUT_FORMAT` parameters, by name.
+    pub output_formats: Vec<(&'static str, String)>,
     /// The session's effective `AUTOCOMMIT`, which drivers take over as their
     /// connection's.
     pub autocommit: bool,
@@ -635,6 +673,7 @@ impl Service {
             user: session.user.clone(),
             context,
             time_zone: session.time_zone(),
+            output_formats: output_formats(&session.parameters),
             autocommit: session.autocommit(),
         };
         self.sessions
@@ -897,6 +936,7 @@ impl Service {
             bind_count,
             array_bind_supported,
             time_zone: s.time_zone(),
+            output_formats: output_formats(&s.parameters),
             autocommit: s.autocommit(),
             transfer,
         })
@@ -2172,6 +2212,7 @@ mod tests {
             ("set a = 'a\\\\'", "a\\"),
             ("set a = 'a\\\\''b'", "a\\'b"),
             ("set a = 'a\\\\$$b'", "a\\$$b"),
+            ("set a = 'a\\\\$'", "a\\$"),
         ] {
             run(&svc, &token, set);
             let out = run(&svc, &token, "select getvariable('A') || 'z', $a || 'z'");
@@ -3694,6 +3735,30 @@ mod tests {
     }
 
     #[test]
+    fn a_length_can_be_above_255() {
+        let svc = service();
+        let token = login(&svc).session_token;
+        let run = |sql: &str| svc.execute(&token, sql);
+        run("create database d").unwrap();
+        run("create table t (s varchar(256), c char(1000), b binary(300))").unwrap();
+        run("insert into t select repeat('x', 256), 'c', '41'").unwrap();
+        let e = run("insert into t (s) select repeat('x', 257)").unwrap_err();
+        assert_eq!(e.error.code, "100078");
+        let out = run("select s, c, b, s::varchar(256), b::binary(8388608) from t").unwrap();
+        let types: Vec<String> = out.columns.iter().map(|c| c.ty.to_string()).collect();
+        assert_eq!(
+            types,
+            [
+                "VARCHAR(256)",
+                "VARCHAR(1000)",
+                "BINARY(300)",
+                "VARCHAR(256)",
+                "BINARY(8388608)"
+            ]
+        );
+    }
+
+    #[test]
     fn string_and_binary_casts_keep_their_length() {
         // Recorded on Snowflake (#109).
         let svc = service();
@@ -4668,12 +4733,11 @@ mod tests {
         let out = run(
             &svc,
             &token,
-            "select current_timestamp(), now(), sysdate(), current_date()",
+            "select current_timestamp(), sysdate(), current_date()",
         );
         assert_eq!(
             out.rows,
             [vec![
-                ltz(later),
                 ltz(later),
                 Value::TimestampNtz(i128::from(later.as_micros()) * 1000),
                 day(later),
@@ -5794,7 +5858,7 @@ mod tests {
             ("split_part(u, ',', 1)", varchar(5)),
             ("split_part(s, ',', 2)", varchar(20)),
             ("regexp_replace(u, 'a', 'bb')", any),
-            ("regexp_replace(s, 'a', 'b', 'i')", any),
+            ("regexp_replace(s, 'a', 'b', 1, 0, 'i')", any),
             ("translate(u, 'a', 'b')", any),
             ("upper(reverse(u))", varchar(15)),
         ] {
@@ -8624,6 +8688,28 @@ mod tests {
             }
         );
         assert_eq!(scan("select count(*) from t").partitions_scanned, 3);
+        for (filter, scanned) in [
+            ("regexp_like(note, 'n[56]')", 3),
+            ("regexp_like(note, 'n5.*')", 1),
+            ("note rlike 'n1' or note = 'n6'", 2),
+            ("not regexp_like(note, 'n5')", 3),
+            ("ln(id) > 1 and id >= 5", 1),
+            ("position('n', note) = 1 and id < 3", 1),
+        ] {
+            let sql = format!("select id from t where {filter}");
+            assert_eq!(scan(&sql).partitions_scanned, scanned, "{filter}");
+        }
+        // A condition from a select list, also below a `NOT`.
+        for sql in [
+            "select id from (select id, id >= 5 and ln(id) > 1 b from t) where b",
+            "select id from (select id, id < 5 or ln(id) < 1 b from t) where not b",
+        ] {
+            assert_eq!(scan(sql).partitions_scanned, 1, "{sql}");
+        }
+        // A pattern that isn't valid fails, although no text starts like it.
+        let sql = "select id from t where regexp_like(note, 'qqq(')";
+        let failure = svc.execute(&token, sql).unwrap_err();
+        assert_eq!(failure.error.code, "100048");
         status(&svc, &token, "create table u (id int)");
         assert_eq!(
             scan("insert into u select id from t where id between 3 and 4").partitions_scanned,
@@ -9276,12 +9362,12 @@ mod tests {
                 ("date_trunc(year, d1)", "2026-01-01"),
                 ("date_part(year, d1)", "2026"),
                 ("extract(year from d1)", "2026"),
+                ("dateadd(day, 1, d1)", "2026-05-06"),
+                ("datediff(year, '2024-12-31', d1)", "2"),
             ] {
                 let sql = format!("select {call}::varchar {from}");
                 assert_eq!(sorted(&svc, &token, &sql), [want], "{sql}");
             }
-            let sql = format!("select dateadd(day, 1, d1) {from}");
-            assert_eq!(failure(&svc, &token, &sql).0, "002140", "{sql}");
         }
     }
 
@@ -9331,7 +9417,10 @@ mod tests {
             "create function f(x string) returns string as 'x'",
         );
         let fns = run(&svc, &token, "show functions");
-        assert_eq!(texts(&fns, "name"), ["F(NUMBER)", "F(VARCHAR)"]);
+        assert_eq!(
+            texts(&fns, "arguments"),
+            ["F(NUMBER) RETURN NUMBER", "F(VARCHAR) RETURN VARCHAR"]
+        );
         // Two overloads: the name alone is ambiguous, so it matches neither.
         assert_eq!(
             svc.execute(&token, "drop function f")
