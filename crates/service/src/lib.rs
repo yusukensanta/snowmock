@@ -33,6 +33,7 @@ mod stage_exec;
 mod temporary;
 mod txn;
 mod variables;
+mod views;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
@@ -319,7 +320,9 @@ impl StatementKind {
             },
             Compiled::Truncate { .. } => Self::Truncate,
             Compiled::CreateDatabase { .. } => Self::CreateDatabase,
-            Compiled::CreateTable { .. } => Self::CreateTable,
+            Compiled::CreateTable { .. }
+            | Compiled::CreateTableAs { .. }
+            | Compiled::CreateTableLike { .. } => Self::CreateTable,
             Compiled::CreateObject { ty, .. } if ty.name == "ROLE" => Self::CreateRole,
             Compiled::CreateObject { ty, .. } if ty.name == "VIEW" => Self::CreateView,
             Compiled::CreateSchema { .. } | Compiled::CreateObject { .. } => Self::CreateOther,
@@ -9414,7 +9417,10 @@ mod tests {
             "create function f(x string) returns string as 'x'",
         );
         let fns = run(&svc, &token, "show functions");
-        assert_eq!(texts(&fns, "name"), ["F(NUMBER)", "F(VARCHAR)"]);
+        assert_eq!(
+            texts(&fns, "arguments"),
+            ["F(NUMBER) RETURN NUMBER", "F(VARCHAR) RETURN VARCHAR"]
+        );
         // Two overloads: the name alone is ambiguous, so it matches neither.
         assert_eq!(
             svc.execute(&token, "drop function f")

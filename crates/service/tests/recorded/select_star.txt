@@ -65,7 +65,6 @@ column 'ID' does not exist
 > SELECT * REPLACE (MAX(id) AS id) FROM ~a1
 ERR 979 42601 SQL compilation error:
 [A1.X] is not a valid group by expression
-snowmock: ERR SNOWMOCK-0001
 
 > SELECT * ILIKE '%i%' FROM ~a1 ORDER BY id
 [{"ID":1},{"ID":2}]

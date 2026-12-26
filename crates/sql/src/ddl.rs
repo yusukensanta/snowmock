@@ -4,25 +4,32 @@ use snowmock_catalog::{ColumnDef, CreateMode, Identity, TableKind, sequence};
 use snowmock_core::{SfError, SfResult, SfType, Value};
 use sqlparser::ast::{
     AlterTable, AlterTableOperation, ColumnOption, CommentDef, ConstraintReferenceMatchKind,
-    CreateTable, CreateTableOptions, Expr, ForeignKeyConstraint, IdentityPropertyFormatKind,
-    IdentityPropertyKind, IdentityPropertyOrder, IndexColumn, ObjectName, ObjectType,
-    ReferentialAction, RenameTableNameKind, SchemaName, SqlOption, Statement, TableConstraint,
-    UnaryOperator,
+    CreateTable, CreateTableLikeKind, CreateTableOptions, Expr, ForeignKeyConstraint, Ident,
+    IdentityPropertyFormatKind, IdentityPropertyKind, IdentityPropertyOrder, IndexColumn,
+    ObjectName, ObjectType, Query, ReferentialAction, RenameTableNameKind, SchemaName, SelectItem,
+    SetExpr, SqlOption, Statement, TableConstraint, UnaryOperator,
 };
+use sqlparser::dialect::SnowflakeDialect;
+use sqlparser::tokenizer::{Token, Tokenizer};
 
 use crate::functions::check_default;
 use crate::names::{ObjName, canon, obj_name};
 use crate::print::sql_text;
 use crate::select::literal;
 use crate::types::sf_type;
-use crate::{Compiled, DropKind, NewConstraint, NewKey, TableChange, not_supported};
+use crate::{Compiled, DropKind, NewConstraint, NewKey, SqlQuery, TableChange, not_supported};
 
-fn mode(or_replace: bool, if_not_exists: bool) -> SfResult<CreateMode> {
+/// What a `CREATE` does with an object that exists.
+///
+/// # Errors
+/// `001004` for both clauses (recorded 2026-12-26 for a table, a view, a
+/// sequence and a stage).
+pub(crate) fn mode(or_replace: bool, if_not_exists: bool) -> SfResult<CreateMode> {
     match (or_replace, if_not_exists) {
         (true, true) => Err(SfError::new(
-            "001003",
-            "42000",
-            "SQL compilation error:\nOR REPLACE and IF NOT EXISTS cannot be used together.",
+            "001004",
+            "0A000",
+            "SQL compilation error:\noptions IF NOT EXISTS and OR REPLACE are incompatible.",
         )),
         (true, false) => Ok(CreateMode::Replace),
         (false, true) => Ok(CreateMode::IfNotExists),
@@ -149,6 +156,245 @@ fn column(def: &sqlparser::ast::ColumnDef) -> SfResult<ColumnDef> {
         ));
     }
     Ok(col)
+}
+
+fn table_kind(ct: &CreateTable) -> TableKind {
+    if ct.temporary {
+        TableKind::Temporary
+    } else if ct.transient {
+        TableKind::Transient
+    } else {
+        TableKind::Permanent
+    }
+}
+
+/// The clauses of a `CREATE TABLE ... AS` or `... LIKE` that would change the
+/// table and that snowmock doesn't model.
+fn reject_table_clauses(ct: &CreateTable, form: &str) -> SfResult<()> {
+    let clause = if ct.cluster_by.is_some() {
+        "CLUSTER BY"
+    } else if ct.with_row_access_policy.is_some() {
+        "ROW ACCESS POLICY"
+    } else if ct.with_aggregation_policy.is_some() {
+        "AGGREGATION POLICY"
+    } else if ct.with_tags.is_some() {
+        "TAG"
+    } else if !ct.constraints.is_empty() {
+        "a table constraint"
+    } else if ct.with_storage_lifecycle_policy.is_some() {
+        "STORAGE LIFECYCLE POLICY"
+    } else if ct.default_ddl_collation.is_some() {
+        "DEFAULT_DDL_COLLATION"
+    } else if ct.change_tracking.is_some() {
+        "CHANGE_TRACKING"
+    } else if ct.data_retention_time_in_days.is_some() {
+        "DATA_RETENTION_TIME_IN_DAYS"
+    } else if ct.max_data_extension_time_in_days.is_some() {
+        "MAX_DATA_EXTENSION_TIME_IN_DAYS"
+    } else if ct.enable_schema_evolution.is_some() {
+        "ENABLE_SCHEMA_EVOLUTION"
+    } else if ct.volatile {
+        "VOLATILE"
+    } else if ct.copy_grants {
+        // The grants on a replaced table are dropped with it.
+        "COPY GRANTS"
+    } else if has_other_options(ct) {
+        "table options other than COMMENT"
+    } else {
+        return Ok(());
+    };
+    Err(SfError::not_supported(format!(
+        "CREATE TABLE ... {form} with {clause}"
+    )))
+}
+
+/// Whether the table has an option that is not its `COMMENT`.
+fn has_other_options(ct: &CreateTable) -> bool {
+    match &ct.table_options {
+        CreateTableOptions::None => false,
+        CreateTableOptions::Plain(options) | CreateTableOptions::With(options) => options
+            .iter()
+            .any(|option| !matches!(option, SqlOption::Comment(_))),
+        CreateTableOptions::Options(_) | CreateTableOptions::TableProperties(_) => true,
+    }
+}
+
+/// Whether the SELECT list that names a query's columns has an item that is
+/// neither a column nor aliased. In a set operation, a subquery or a CTE such
+/// an item is fine: the column gets the name it has there.
+fn has_unnamed_item(body: &SetExpr) -> bool {
+    match body {
+        SetExpr::Select(select) => select.projection.iter().any(
+            |item| matches!(item, SelectItem::UnnamedExpr(e) if crate::query::column_ref(e).is_none()),
+        ),
+        SetExpr::Query(query) => has_unnamed_item(&query.body),
+        _ => false,
+    }
+}
+
+/// `sql` from its first word on, without the comments before it.
+fn after_comments(mut sql: &str) -> &str {
+    loop {
+        sql = sql.trim_start();
+        let rest = if sql.starts_with("--") || sql.starts_with("//") {
+            sql.split_once('\n')
+        } else if let Some(comment) = sql.strip_prefix("/*") {
+            comment.split_once("*/")
+        } else {
+            return sql;
+        };
+        let Some((_, rest)) = rest else { return "" };
+        sql = rest;
+    }
+}
+
+/// A `CREATE TABLE name (a, b) ... AS <query>` without its list of names, and
+/// the names, canonical. The parser reads a column only with a type, so the
+/// list is cut out before it parses. Blanks take its place in the text as it
+/// was written, so that every other part of the statement stays what and
+/// where it was. `None` for any other statement.
+///
+/// The list is the parenthesis right after the table's name, and nothing
+/// else: one further on belongs to a clause or to the query.
+pub(crate) fn without_ctas_names(sql: &str) -> Option<(String, Vec<String>)> {
+    // Most statements are no CREATE, and can be long.
+    let starts_with_create = after_comments(sql)
+        .get(..6)
+        .is_some_and(|word| word.eq_ignore_ascii_case("create"));
+    if !starts_with_create {
+        return None;
+    }
+    let tokens = Tokenizer::new(&SnowflakeDialect {}, sql)
+        .tokenize_with_location()
+        .ok()?;
+    let mut rest = tokens
+        .iter()
+        .filter(|t| !matches!(t.token, Token::Whitespace(_)))
+        .peekable();
+    let word = |token: &Token, expected: &str| matches!(token, Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(expected));
+    // `CREATE [OR REPLACE] [<modifier> ...] TABLE`: words only.
+    loop {
+        let token = &rest.next()?.token;
+        if word(token, "TABLE") {
+            break;
+        }
+        if !matches!(token, Token::Word(w) if w.quote_style.is_none()) {
+            return None;
+        }
+    }
+    // `[IF NOT EXISTS] <name>`, the name with one to three parts.
+    if rest.peek().is_some_and(|t| word(&t.token, "IF")) {
+        for expected in ["IF", "NOT", "EXISTS"] {
+            if !word(&rest.next()?.token, expected) {
+                return None;
+            }
+        }
+    }
+    loop {
+        if !matches!(rest.next()?.token, Token::Word(_)) {
+            return None;
+        }
+        if rest.peek().is_some_and(|t| t.token == Token::Period) {
+            rest.next();
+        } else {
+            break;
+        }
+    }
+    let open = rest.next()?;
+    if open.token != Token::LParen {
+        return None;
+    }
+    // Names and commas in turn, nothing else.
+    let mut names = Vec::new();
+    let mut expect_name = true;
+    let close = loop {
+        let token = rest.next()?;
+        match &token.token {
+            Token::Word(w) if expect_name => {
+                names.push(canon(&match w.quote_style {
+                    Some(quote) => Ident::with_quote(quote, w.value.clone()),
+                    None => Ident::new(w.value.clone()),
+                }));
+                expect_name = false;
+            }
+            Token::Comma if !expect_name => expect_name = true,
+            Token::RParen if !expect_name => break token,
+            _ => return None,
+        }
+    };
+    // A query must follow, after any clauses: without `AS` outside
+    // parentheses this is no CTAS, and the parser says what is wrong with it.
+    let mut depth = 0usize;
+    let has_query = rest.any(|t| {
+        match &t.token {
+            Token::LParen => depth += 1,
+            Token::RParen => depth = depth.saturating_sub(1),
+            token => return depth == 0 && word(token, "AS"),
+        }
+        false
+    });
+    if !has_query {
+        return None;
+    }
+    let from = crate::generic::offset(sql, open.span.start);
+    let to = crate::generic::offset(sql, close.span.end);
+    let list = sql.get(from..to)?;
+    // One blank for each character, and every line break kept: lines and
+    // columns after the list are those of the statement.
+    let blanks: String = list
+        .chars()
+        .map(|c| if c == '\n' { '\n' } else { ' ' })
+        .collect();
+    Some((format!("{}{blanks}{}", &sql[..from], &sql[to..]), names))
+}
+
+/// `CREATE TABLE name [(a, b)] AS <query>`. The column list may only rename
+/// (`names`, see [`without_ctas_names`]): a list with types would convert the
+/// query's columns.
+fn create_table_as(
+    ct: &CreateTable,
+    query: &Query,
+    sql: &str,
+    names: &[String],
+) -> SfResult<Compiled> {
+    reject_table_clauses(ct, "AS SELECT")?;
+    if !ct.columns.is_empty() {
+        return Err(SfError::not_supported(
+            "CREATE TABLE ... AS SELECT with column types or options",
+        ));
+    }
+    for (i, name) in names.iter().enumerate() {
+        if names[..i].contains(name) {
+            return Err(duplicate_column(name));
+        }
+    }
+    // Snowflake wants a name for every column (recorded 2026-12-26).
+    if names.is_empty() && has_unnamed_item(&query.body) {
+        return Err(SfError::new(
+            "002022",
+            "42601",
+            "SQL compilation error:\nMissing column specification",
+        ));
+    }
+    crate::select::reject_sign_stacks(query)?;
+    Ok(Compiled::CreateTableAs {
+        name: obj_name(&ct.name, 3)?,
+        mode: mode(ct.or_replace, ct.if_not_exists)?,
+        kind: table_kind(ct),
+        columns: names.to_vec(),
+        comment: table_comment(ct),
+        query: SqlQuery::new(query.clone(), sql),
+    })
+}
+
+/// `002025` / `42S21`: a table can't have two columns of one name.
+#[must_use]
+pub fn duplicate_column(name: &str) -> SfError {
+    SfError::new(
+        "002025",
+        "42S21",
+        format!("SQL compilation error:\nduplicate column name '{name}'"),
+    )
 }
 
 /// `002092`: a column has one default, and `AUTOINCREMENT` counts as one
@@ -310,9 +556,38 @@ fn inline_constraints(
     Ok(found)
 }
 
-fn create_table(ct: &CreateTable) -> SfResult<Compiled> {
-    if ct.query.is_some() || ct.like.is_some() || ct.clone.is_some() {
-        return Err(SfError::not_supported("CREATE TABLE ... AS / LIKE / CLONE"));
+fn create_table(ct: &CreateTable, sql: &str, names: &[String]) -> SfResult<Compiled> {
+    if ct.clone.is_some() {
+        return Err(SfError::not_supported("CREATE TABLE ... CLONE"));
+    }
+    if let Some(query) = &ct.query {
+        if ct.like.is_some() {
+            return Err(SfError::not_supported(
+                "CREATE TABLE ... LIKE ... AS SELECT",
+            ));
+        }
+        return create_table_as(ct, query, sql, names);
+    }
+    if let Some(like) = &ct.like {
+        let CreateTableLikeKind::Plain(like) = like else {
+            return Err(SfError::not_supported("CREATE TABLE name (LIKE ...)"));
+        };
+        if like.defaults.is_some() {
+            return Err(SfError::not_supported(
+                "CREATE TABLE ... LIKE ... INCLUDING | EXCLUDING DEFAULTS",
+            ));
+        }
+        if !ct.columns.is_empty() {
+            return Err(SfError::not_supported("CREATE TABLE ... LIKE with columns"));
+        }
+        reject_table_clauses(ct, "LIKE")?;
+        return Ok(Compiled::CreateTableLike {
+            name: obj_name(&ct.name, 3)?,
+            mode: mode(ct.or_replace, ct.if_not_exists)?,
+            kind: table_kind(ct),
+            comment: table_comment(ct),
+            source: obj_name(&like.name, 3)?,
+        });
     }
     // The grants on a replaced table are dropped with it (docs/internals/grants.md).
     if ct.copy_grants {
@@ -349,17 +624,10 @@ fn create_table(ct: &CreateTable) -> SfResult<Compiled> {
             }
         }
     }
-    let kind = if ct.temporary {
-        TableKind::Temporary
-    } else if ct.transient {
-        TableKind::Transient
-    } else {
-        TableKind::Permanent
-    };
     Ok(Compiled::CreateTable {
         name: obj_name(&ct.name, 3)?,
         mode: mode(ct.or_replace, ct.if_not_exists)?,
-        kind,
+        kind: table_kind(ct),
         columns,
         constraints,
         comment: table_comment(ct),
@@ -464,7 +732,13 @@ fn alter_table(alter: &AlterTable) -> SfResult<Compiled> {
 }
 
 /// Compiles the DDL statements snowmock supports, or returns `None` for others.
-pub(crate) fn compile(stmt: &Statement) -> Option<SfResult<Compiled>> {
+/// `sql` is the statement's text, which names the computed columns of a query,
+/// and `ctas_names` the column names that [`without_ctas_names`] took from it.
+pub(crate) fn compile(
+    stmt: &Statement,
+    sql: &str,
+    ctas_names: &[String],
+) -> Option<SfResult<Compiled>> {
     Some(match stmt {
         Statement::CreateDatabase {
             db_name,
@@ -498,7 +772,7 @@ pub(crate) fn compile(stmt: &Statement) -> Option<SfResult<Compiled>> {
                 mode,
             })
         }),
-        Statement::CreateTable(ct) => create_table(ct),
+        Statement::CreateTable(ct) => create_table(ct, sql, ctas_names),
         Statement::Drop {
             object_type,
             if_exists,
