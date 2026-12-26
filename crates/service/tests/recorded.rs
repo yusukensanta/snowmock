@@ -298,6 +298,7 @@ recorded! {
     insert_by_name
     insert_multi
     insert_overwrite_and_truncate
+    insert_values
     json_null
     lateral_further_in
     lateral_having

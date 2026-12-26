@@ -86,7 +86,7 @@ use std::collections::BTreeMap;
 use snowmock_catalog::object_types::ObjectType;
 use snowmock_catalog::{ColumnDef, CreateMode, TableKind};
 use snowmock_core::{SfError, SfResult, SfType, Value};
-use sqlparser::ast::Statement;
+use sqlparser::ast::{SetExpr, Statement};
 
 pub use calls::{
     CallValue, Filling, FunctionBody, FunctionCall, PROBE, TABLE_FUNCTION, constant_type_of,
@@ -1015,6 +1015,13 @@ fn insert_statement(insert: sqlparser::ast::Insert, sql: &str) -> SfResult<Compi
         return Err(SfError::not_supported("INSERT without VALUES or SELECT"));
     };
     let mut source = *source;
+    // Nothing follows the rows of a `VALUES`: the insert took only those, and
+    // dropped a `LIMIT` or an `ORDER BY` after them.
+    if matches!(source.body.as_ref(), SetExpr::Values(_))
+        && (source.order_by.is_some() || source.limit_clause.is_some() || source.fetch.is_some())
+    {
+        return Err(dml_errors::Tokens::of(sql).after_values());
+    }
     default_value::mark_values(&mut source);
     let source = SqlQuery::new(source, sql);
     let columns = insert
