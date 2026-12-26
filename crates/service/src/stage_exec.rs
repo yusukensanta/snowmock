@@ -2689,6 +2689,7 @@ pub(crate) fn transaction(
         | Compiled::CreateTable { .. }
         | Compiled::CreateTableAs { .. }
         | Compiled::CreateTableLike { .. }
+        | Compiled::CreateTableClone { .. }
         | Compiled::CreateObject { .. }
         | Compiled::AlterTable { .. }
         | Compiled::AlterObject { .. }

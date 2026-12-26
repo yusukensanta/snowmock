@@ -72,6 +72,7 @@ use snowmock_sql::{CAST_BINARY_LENGTH, CAST_VARCHAR_LENGTH};
 
 use crate::chains;
 use crate::domains;
+use crate::float_step;
 use crate::guarded_filter::GuardedFilter;
 use crate::in_order::InOrder;
 use crate::lazy::{self, BETWEEN, Lazy};
@@ -823,7 +824,11 @@ fn is_strict(name: &str) -> bool {
         || FUNCTIONS.iter().any(|f| f.0 == name)
 }
 
-const STRICT: [&str; 28] = [
+const STRICT: [&str; 32] = [
+    float_step::CEIL,
+    float_step::FLOOR,
+    float_step::CEIL_AT,
+    float_step::FLOOR_AT,
     "snowmock_compared_day",
     "snowmock_midnight",
     "snowmock_div0",
@@ -1238,8 +1243,12 @@ fn guard_first(filter: Filter) -> Result<Transformed<LogicalPlan>> {
 
 /// Functions that have a result for all arguments and that Snowflake evaluates
 /// where they are written.
-const PLAIN: [&str; 45] = [
+const PLAIN: [&str; 49] = [
     BETWEEN,
+    float_step::CEIL,
+    float_step::FLOOR,
+    float_step::CEIL_AT,
+    float_step::FLOOR_AT,
     chains::AND,
     chains::OR,
     chains::AND_IS_TRUE,

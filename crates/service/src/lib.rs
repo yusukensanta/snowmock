@@ -327,7 +327,8 @@ impl StatementKind {
             Compiled::CreateDatabase { .. } => Self::CreateDatabase,
             Compiled::CreateTable { .. }
             | Compiled::CreateTableAs { .. }
-            | Compiled::CreateTableLike { .. } => Self::CreateTable,
+            | Compiled::CreateTableLike { .. }
+            | Compiled::CreateTableClone { .. } => Self::CreateTable,
             Compiled::CreateObject { ty, .. } if ty.name == "ROLE" => Self::CreateRole,
             Compiled::CreateObject { ty, .. } if ty.name == "VIEW" => Self::CreateView,
             Compiled::CreateSchema { .. } | Compiled::CreateObject { .. } => Self::CreateOther,

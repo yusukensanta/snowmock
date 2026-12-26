@@ -1,0 +1,33 @@
+> with recursive r(id) as (select 1 union all select r.id+1 from r where r.id<3) select * from r
+[{"ID":1},{"ID":2},{"ID":3}]
+
+> with recursive r as (select 1 id union all select r.id+1 from r where r.id<3) select * from r
+[{"ID":1},{"ID":2},{"ID":3}]
+
+> with recursive r(id) as (select 1 union all select id+1 from r where r.id<3) select * from r
+[{"ID":1},{"ID":2},{"ID":3}]
+
+> with recursive r(id) as (select 1 union all select r.id+1 from r where id<3) select * from r
+[{"ID":1},{"ID":2},{"ID":3}]
+
+> with recursive r(id) as (select 1 union all select r.id+1 from r where r.id<3) select r.id from r order by r.id
+[{"ID":1},{"ID":2},{"ID":3}]
+
+> with recursive r(id) as (select 1 union all select q.id+r.id from (select 1 id) q join r on q.id <= r.id where r.id<3) select r.id from r order by r.id
+[{"ID":1},{"ID":2},{"ID":3}]
+
+> with recursive r(id) as (select 1 union all select r.id+1 from r as r where r.id<3), s as (select * from r) select s.id from s order by 1
+[{"ID":1},{"ID":2},{"ID":3}]
+
+> with recursive a(id, x) as (select 1, 1 union all select a.id+1, a.x*2 from a where a.id<3) select a.id, a.x, max(a.x) over (order by a.id) m from a order by a.id
+[{"ID":1,"M":1,"X":1},{"ID":2,"M":2,"X":2},{"ID":3,"M":4,"X":4}]
+
+> with recursive r(id) as (select 1 union all select r.id+1 from r q where q.id<3) select * from r
+ERR 904 42000 SQL compilation error: error line 1 at position 51
+invalid identifier 'R.ID'
+
+> CREATE TABLE ~r (id INT, v INT)
+ok
+
+> with recursive r(id) as (select 1 union all select ~r.id+1 from r join ~r on ~r.id = r.id where r.id<3) select * from r order by 1
+ERR SNOWMOCK-0001
