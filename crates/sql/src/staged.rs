@@ -30,7 +30,7 @@ use crate::query::{
 };
 use crate::stage::MAX_FIELD;
 use crate::stage::source::{StagedSource, is_staged, staged_source};
-use crate::staged_source::{MARKER, OWN, stands_for, with_fields};
+use crate::staged_source::{MARKER, OWN, is_location, stands_for, with_fields};
 use crate::star;
 use crate::unnamed::HIDDEN;
 
@@ -264,6 +264,9 @@ struct Source {
     /// The table's name, for a table without an alias.
     table: Option<ObjectName>,
     columns: Columns,
+    /// Whether a list after its alias, or after the name of its CTE, names the
+    /// columns.
+    renamed: bool,
     /// Whether it is a subquery that stands for staged files in a `MERGE`.
     stands_for: bool,
 }
@@ -309,6 +312,20 @@ impl Source {
         };
         if there { Has::Yes } else { Has::No }
     }
+
+    /// The same for a name without a qualifier. Such a `$n` isn't that of a
+    /// column which `y(a, b)` names: Snowflake looks for it in the other sources
+    /// (recorded 2026-12-26), and here it is refused.
+    fn has_bare(&self, name: &str) -> Has {
+        match (&self.columns, self.has(name)) {
+            (Columns::Known(names), Has::Yes)
+                if self.renamed && !names.iter().any(|c| c == name) =>
+            {
+                Has::Maybe
+            }
+            (_, has) => has,
+        }
+    }
 }
 
 /// The sources that a `SELECT` gives to the names in it.
@@ -331,6 +348,14 @@ impl Frame {
     }
 }
 
+/// The columns of a CTE.
+#[derive(Clone)]
+struct Listed {
+    names: Vec<String>,
+    /// Whether a list after the CTE's name names them.
+    renamed: bool,
+}
+
 /// What a query consists of.
 enum Body {
     Select(*const Select),
@@ -342,7 +367,7 @@ struct Resolver<'a> {
     sql: &'a SqlQuery,
     resolve: &'a dyn Fn(&ObjName) -> ObjName,
     columns: &'a ColumnsOf<'a>,
-    ctes: Ctes<Option<Vec<String>>>,
+    ctes: Ctes<Option<Listed>>,
     /// The `SELECT` that each query around the cursor consists of, whose
     /// names its `ORDER BY` can read.
     bodies: Vec<Body>,
@@ -371,10 +396,38 @@ fn factors<'a>(tables: &'a mut TableWithJoins, into: &mut Vec<&'a mut TableFacto
     }
 }
 
-/// The items of a `FROM`; a join in brackets is one.
+/// The items of a `FROM`, those of a join in brackets included, as [`factors`]
+/// finds them.
 fn relations(tables: &TableWithJoins) -> Vec<&TableFactor> {
     let joined = tables.joins.iter().map(|join| &join.relation);
-    std::iter::once(&tables.relation).chain(joined).collect()
+    let items = std::iter::once(&tables.relation).chain(joined);
+    items
+        .flat_map(|factor| match factor {
+            TableFactor::NestedJoin {
+                table_with_joins,
+                alias: None,
+            } => relations(table_with_joins),
+            _ => vec![factor],
+        })
+        .collect()
+}
+
+/// How many columns the `VALUES` that `factor` consists of has.
+fn width(factor: &TableFactor) -> Option<usize> {
+    let TableFactor::Derived { subquery, .. } = factor else {
+        return None;
+    };
+    match subquery.body.as_ref() {
+        SetExpr::Values(values) => Some(values.rows.first()?.len()),
+        _ => None,
+    }
+}
+
+/// The names in the list after an alias, when there is one for each of the
+/// source's columns, which are as many as `count`.
+fn renamed(alias: &TableAlias, count: Option<usize>) -> Option<Vec<String>> {
+    let names = alias.columns.iter().map(|c| c.name.value.clone());
+    (count? == alias.columns.len()).then(|| names.collect())
 }
 
 /// `names` without those that the `options` of a wildcard exclude; `None` for
@@ -507,7 +560,9 @@ impl Resolver<'_> {
 
     fn source(&mut self, factor: &mut TableFactor) -> SfResult<Source> {
         let at = std::ptr::from_ref(&*factor);
+        let width = width(factor);
         let mut table = None;
+        let mut is_renamed = false;
         let location = stands_for(factor);
         let is_subquery = location.is_some();
         let (alias, mut columns) = match factor {
@@ -527,7 +582,9 @@ impl Resolver<'_> {
                         table = Some(name.clone());
                     }
                     let known = if self.sql.is_cte(name) {
-                        self.ctes.get(written.last()).cloned().flatten()
+                        let cte = self.ctes.get(written.last()).cloned().flatten();
+                        is_renamed = cte.as_ref().is_some_and(|cte| cte.renamed);
+                        cte.map(|cte| cte.names)
                     } else {
                         (self.columns)(&(self.resolve)(&written).0)
                     };
@@ -579,7 +636,12 @@ impl Resolver<'_> {
                     "names for the columns of a staged location",
                 ));
             }
-            columns = Columns::Known(alias.columns.iter().map(|c| c.name.value.clone()).collect());
+            let count = match &columns {
+                Columns::Known(names) => Some(names.len()),
+                _ => width,
+            };
+            columns = renamed(alias, count).map_or(Columns::Unknown, Columns::Known);
+            is_renamed = true;
         }
         let name = alias.map(|a| a.name).or_else(|| {
             let last = table.as_ref()?.0.last()?.as_ident()?;
@@ -590,6 +652,7 @@ impl Resolver<'_> {
             name,
             table,
             columns,
+            renamed: is_renamed,
             stands_for: is_subquery,
         })
     }
@@ -646,10 +709,9 @@ impl Resolver<'_> {
         if merged.natural || merged.using {
             return None;
         }
-        let is_location = |factor: &TableFactor| matches!(factor, TableFactor::Table { name, .. } if is_staged(&ObjName(parts(name))));
-        // It shows a field of a location (see `wildcards`).
-        if sources.iter().any(|s| is_location(s)) && sources.iter().any(|s| flattened(s).is_some())
-        {
+        // It can show a field of a location (see `wildcards`).
+        let lateral = |s: &&TableFactor| matches!(s, TableFactor::Derived { lateral: true, .. });
+        if sources.iter().any(|s| is_location(s)) && sources.iter().any(lateral) {
             return None;
         }
         let Some(table) = table else {
@@ -657,9 +719,7 @@ impl Resolver<'_> {
             return Some(names.collect::<Option<Vec<_>>>()?.concat());
         };
         let mut named = sources.into_iter().filter(|source| {
-            let (TableFactor::Table { alias, .. }
-            | TableFactor::Derived { alias, .. }
-            | TableFactor::NestedJoin { alias, .. }) = source
+            let (TableFactor::Table { alias, .. } | TableFactor::Derived { alias, .. }) = source
             else {
                 return false;
             };
@@ -675,18 +735,13 @@ impl Resolver<'_> {
         }
     }
 
-    /// The names of the columns of one source.
+    /// The names of all columns of one source, in their order; `None` for every
+    /// source that isn't known completely.
     fn names_of(&self, factor: &TableFactor) -> Option<Vec<String>> {
-        let (TableFactor::Table { alias, .. }
-        | TableFactor::Derived { alias, .. }
-        | TableFactor::NestedJoin { alias, .. }) = factor
-        else {
+        let (TableFactor::Table { alias, .. } | TableFactor::Derived { alias, .. }) = factor else {
             return None;
         };
-        if let Some(alias) = alias.as_ref().filter(|a| !a.columns.is_empty()) {
-            return Some(alias.columns.iter().map(|c| c.name.value.clone()).collect());
-        }
-        match factor {
+        let names = match factor {
             TableFactor::Table { name, args, .. } => {
                 let written = ObjName(parts(name));
                 if is_staged(&written) {
@@ -694,29 +749,18 @@ impl Resolver<'_> {
                 } else if args.is_some() {
                     None
                 } else if self.sql.is_cte(name) {
-                    self.ctes.get(written.last()).cloned().flatten()
+                    let cte = self.ctes.get(written.last()).cloned().flatten();
+                    cte.map(|cte| cte.names)
                 } else {
                     (self.columns)(&(self.resolve)(&written).0)
                 }
             }
             TableFactor::Derived { subquery, .. } => self.listed_query(subquery),
-            TableFactor::NestedJoin {
-                table_with_joins, ..
-            } => {
-                let mut merged = Merged::default();
-                merged.read(table_with_joins);
-                if merged.natural || merged.using {
-                    return None;
-                }
-                let names = relations(table_with_joins).into_iter();
-                Some(
-                    names
-                        .map(|source| self.names_of(source))
-                        .collect::<Option<Vec<_>>>()?
-                        .concat(),
-                )
-            }
             _ => None,
+        };
+        match alias.as_ref().filter(|a| !a.columns.is_empty()) {
+            Some(alias) => renamed(alias, names.map(|n| n.len()).or(width(factor))),
+            None => names,
         }
     }
 
@@ -864,7 +908,11 @@ impl Resolver<'_> {
                     _ => return Ok(None),
                 }
             } else {
-                let having = |has| sources.iter().filter(move |s| s.has(&name.value) == has);
+                let having = |has| {
+                    sources
+                        .iter()
+                        .filter(move |s| s.has_bare(&name.value) == has)
+                };
                 match (having(Has::Yes).count(), having(Has::Maybe).count()) {
                     (0, 0) => continue,
                     // It may be the n-th column of this source, and the engine would
@@ -1150,12 +1198,15 @@ impl VisitorMut for Resolver<'_> {
 
     fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<SfError> {
         self.ctes.enter(query, |cte| {
-            if cte.alias.columns.is_empty() {
-                known_columns(&cte.query.body)
-            } else {
+            let renamed = !cte.alias.columns.is_empty();
+            let names = if renamed {
                 let names = cte.alias.columns.iter().map(|c| c.name.value.clone());
+                // As many as the query has, or the statement fails (001087).
                 Some(names.collect())
-            }
+            } else {
+                known_columns(&cte.query.body)
+            };
+            names.map(|names| Listed { names, renamed })
         });
         self.bodies.push(match query.body.as_ref() {
             SetExpr::Select(select) => Body::Select(std::ptr::from_ref(select.as_ref())),
@@ -1174,7 +1225,10 @@ impl VisitorMut for Resolver<'_> {
             && cte.alias.columns.is_empty()
             && cte.known.is_none()
         {
-            cte.known = listed;
+            cte.known = listed.map(|names| Listed {
+                names,
+                renamed: false,
+            });
         }
         ControlFlow::Continue(())
     }

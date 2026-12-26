@@ -194,50 +194,46 @@ pub(crate) fn names_of_locations(sources: &[TableWithJoins]) -> Vec<String> {
     names
 }
 
-/// Whether a new value is computed from a field of one of `locations`, outside
-/// subqueries. A `VARIANT` column reads such a text as JSON, like a constant
-/// (recorded 2026-12-26).
+/// Whether a new value is computed from fields of `locations`, and from no other
+/// column and no subquery. A `VARIANT` column reads such a text as JSON, like a
+/// constant; one other column in it, and it is an error (recorded 2026-12-26).
 pub(crate) fn reads_location(value: &Expr, locations: &[String]) -> bool {
     struct Reads<'a> {
         locations: &'a [String],
-        subqueries: usize,
+        any: bool,
     }
     impl Visitor for Reads<'_> {
         type Break = ();
 
         fn pre_visit_query(&mut self, _: &Query) -> ControlFlow<()> {
-            self.subqueries += 1;
-            ControlFlow::Continue(())
-        }
-
-        fn post_visit_query(&mut self, _: &Query) -> ControlFlow<()> {
-            self.subqueries -= 1;
-            ControlFlow::Continue(())
+            ControlFlow::Break(())
         }
 
         fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
             let special = |name: &str| number(name).is_some() || METADATA.contains(&name);
-            let reads = match expr {
+            let of_location = match expr {
                 Expr::CompoundIdentifier(ids) => {
                     matches!(ids.as_slice(), [q, name]
                         if self.locations.contains(&canon(q)) && special(&canon(name)))
                 }
                 Expr::Identifier(name) => special(&canon(name)),
-                Expr::Value(value) => {
-                    matches!(&value.value, Value::Placeholder(name) if number(name).is_some())
-                }
-                _ => false,
+                Expr::Value(value) => match &value.value {
+                    Value::Placeholder(name) => number(name).is_some(),
+                    _ => return ControlFlow::Continue(()),
+                },
+                _ => return ControlFlow::Continue(()),
             };
-            if reads && self.subqueries == 0 {
-                ControlFlow::Break(())
-            } else {
+            if of_location {
+                self.any = true;
                 ControlFlow::Continue(())
+            } else {
+                ControlFlow::Break(())
             }
         }
     }
     let mut reads = Reads {
         locations,
-        subqueries: 0,
+        any: false,
     };
-    !locations.is_empty() && value.visit(&mut reads).is_break()
+    !locations.is_empty() && value.visit(&mut reads).is_continue() && reads.any
 }

@@ -569,7 +569,31 @@ fn a_name_in_a_subquery_is_of_the_nearest_source_that_has_it() {
     f.run("insert into r values (1, 'r1')");
     f.run("create table one (n number)");
     f.run("insert into one values (1)");
+    f.put(
+        "PUT file:///j.json @c/j",
+        "j.json",
+        "{\"id\":1,\"a\":[1,2]}\n{\"id\":2,\"a\":[3]}\n",
+    );
+    f.run("create file format jf type = json");
     let refused = "SNOWMOCK-0001";
+    let flat = "@c/j (file_format => jf) z cross join lateral flatten(input => z.$1:a) f";
+    let flattened = [
+        // A `*` shows `$1` too: `$7` is THIS, not the location's.
+        format!("(select * from ({flat})) y where $7 is null"),
+        format!("(select * from ({flat})) y where $2 = 1"),
+        format!("(select * from (one cross join ({flat}))) y where $8 is null"),
+        format!("(select * from (({flat}) cross join one)) y where $7 is null"),
+        format!("(select * from {flat}) y where $7 is null"),
+    ];
+    for from in &flattened {
+        let on = format!("t.oid = x.$1 and x.$2 is not null and exists (select 1 from {from})");
+        for sql in [
+            format!("delete from o t using @c/w x where {on}"),
+            format!("merge into o t using @c/w x on {on} when matched then delete"),
+        ] {
+            assert_eq!(f.error(&sql).code, refused, "{sql}");
+        }
+    }
     for (from, left) in [
         ("(select * from r) y where $2 = 'two'", "1 2"),
         ("(select * from r) y where $2 = 'r1'", ""),
@@ -605,6 +629,25 @@ fn a_name_in_a_subquery_is_of_the_nearest_source_that_has_it() {
         // Snowflake takes these from the location: 1 and nothing are left.
         ("r x where x.$3 = '20'", refused),
         ("r x where x.metadata$filename = 'w/w.csv'", refused),
+        ("(select * from (r y cross join one z)) q where $3 = 1", ""),
+        (
+            "(select * from (r y cross join one z)) q where $3 = '20'",
+            "1 2",
+        ),
+        (
+            "(select * from (r y cross join lateral flatten(input => array_construct(y.r)) f)) q \
+             where $6 = 0",
+            "",
+        ),
+        ("(values (1, 'r1')) y(a, b) where y.$2 = 'r1'", ""),
+        ("(select id, r from r) y(a, b) where b = 'r1'", ""),
+        (
+            "(select * from (select * from r) k(a, b)) y where $2 = 'r1'",
+            "",
+        ),
+        // Snowflake takes `$2` from the location: 1 is left.
+        ("(select id, r from r) y(a, b) where $2 = 'two'", refused),
+        ("(values (1, 'r1')) y(a, b) where $2 = 'two'", refused),
         // The columns of these aren't listed.
         (
             "(select * rename id as i from r) y where $2 = 'two'",
@@ -680,6 +723,25 @@ fn a_variant_column_reads_a_field_as_json() {
         ),
         (format!("{json} x.$1"), "1|OBJECT|{\"id\":1,\"n\":\"5\"}"),
         (format!("{json} x.$1:n"), "1|VARCHAR|\"5\""),
+        // Not with another column in it.
+        (
+            format!("update v set v = iff(x.$1 = '1', x.$3, x.$2) {csv}"),
+            "1|INTEGER|10",
+        ),
+        (
+            format!("update v set v = coalesce(x.$3, '1') {csv}"),
+            "1|INTEGER|10",
+        ),
+        (
+            format!("update v set v = iff(oid = 1, x.$3, x.$2) {csv}"),
+            "002023",
+        ),
+        (
+            "update v set v = iff(x.$1 = '1', x.$3, y.t) from @c/w x, (select '77' t) y \
+             where oid = x.$1"
+                .into(),
+            "002023",
+        ),
         ("insert into v select $1, $3 from @c/w".into(), "002023"),
     ] {
         f.run("truncate table v");
