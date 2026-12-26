@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use snowmock_core::stack::on_stack;
 use snowmock_core::{SfError, SfResult, SfType, Timestamp, Value};
 use snowmock_exec::load;
-use snowmock_exec::{ColumnSpec, HeldColumn, TableInput};
+use snowmock_exec::{ColumnSpec, HeldColumn, TableInput, Texts};
 use snowmock_sql::stage::{OptionValue, is_staged};
 use snowmock_sql::{ObjName, STAGED_METADATA, SqlQuery, StagedRead};
 use snowmock_storage::stage::StageStore;
@@ -44,6 +44,26 @@ impl<'a> Staging<'a> {
 
 /// The database and schema of the tables that hold staged records.
 const HELD: [&str; 2] = ["SNOWMOCK", "STAGED"];
+
+/// What the texts are that an `INSERT` stores which reads `tables`, if one of
+/// them has the fields of a staged CSV file. The table of a `COPY` is none: the
+/// `COPY` knows what its files are.
+pub(crate) fn texts_of(tables: &[TableInput]) -> Option<Texts> {
+    let (mut csv, mut other) = (false, false);
+    for table in tables {
+        if table.name[..2] != HELD || table.name == super::RECORDS {
+            other = true;
+            continue;
+        }
+        // Without a field that is read, a file gives no text.
+        for field in table.columns.iter().filter(|c| c.name.starts_with('$')) {
+            let text = matches!(field.ty, SfType::Varchar { .. });
+            csv |= text;
+            other |= !text;
+        }
+    }
+    csv.then_some(if other { Texts::Mixed } else { Texts::Csv })
+}
 
 /// The name that Snowflake's errors have for the table of staged records
 /// (recorded 2026-12-25).
@@ -182,6 +202,8 @@ impl CatalogExec<'_> {
             fields: read.fields.iter().map(|n| (*n, Vec::new())).collect(),
             origins: Vec::new(),
             parquet: matches!(format, FileFormat::Parquet(_)),
+            loads: Vec::new(),
+            unseen: None,
             zone: &zone,
         };
         let mut digests: BTreeMap<std::rc::Rc<str>, String> = BTreeMap::new();

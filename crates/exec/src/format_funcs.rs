@@ -562,7 +562,7 @@ impl Planner {
             return epoch(target, try_, value, second.as_ref(), schema);
         }
         let Some(format) = second else {
-            return convert(target, try_, value, &ty, &self.time_zone);
+            return Ok(convert(target, try_, value, &self.time_zone));
         };
         let format = format_argument(target.function(), format, schema)?;
         let value = if ty.is_null() {
@@ -624,17 +624,7 @@ fn percent(format: &str) -> SfError {
 }
 
 /// The cast that a call with one argument is.
-fn convert(
-    target: Target,
-    try_: bool,
-    value: Expr,
-    from: &DataType,
-    time_zone: &str,
-) -> Result<Expr> {
-    if timestamp_tz::is_timestamp_tz(from) && target != Target::Tz {
-        let what = format!("{} over TIMESTAMP_TZ", target.function());
-        return Err(sf(SfError::not_supported(what)));
-    }
+fn convert(target: Target, try_: bool, value: Expr, time_zone: &str) -> Expr {
     let to = |value: Expr| {
         let (value, ty) = (Box::new(value), target.data_type());
         if try_ {
@@ -648,7 +638,7 @@ fn convert(
         Target::Ltz => ltz::to_ltz(try_, time_zone).call(vec![value]),
         Target::Tz => timestamp_tz::function().call(vec![value, lit(9_i64), lit(try_)]),
     };
-    Ok(target.scaled(value, 9))
+    target.scaled(value, 9)
 }
 
 /// The error for a `TRY_` function over a value that isn't text.
@@ -908,9 +898,8 @@ fn on_clock(nanos: i128, offset: i32, scale: u8) -> Written {
     }
 }
 
-/// A value in a `VARIANT` in `format`. `FF` has nine digits, as the value
-/// doesn't have the scale of the type that it came from.
-pub(crate) fn write_typed(value: &Typed, format: &str) -> SfResult<String> {
+/// `value` in `format`, where `FF` has `scale` digits.
+pub(crate) fn write_typed(value: &Typed, format: &str, scale: u8) -> SfResult<String> {
     if format.contains('%') {
         return Err(percent(format));
     }
@@ -925,7 +914,7 @@ pub(crate) fn write_typed(value: &Typed, format: &str) -> SfResult<String> {
         Typed::Tz(instant, offset) => (i128::from(*instant) + minutes(*offset), i32::from(*offset)),
         Typed::Binary(_) => return Ok(value.text()),
     };
-    Ok(Format::new(format).write(&on_clock(wall, offset, 9)))
+    Ok(Format::new(format).write(&on_clock(wall, offset, scale)))
 }
 
 /// The values of `array` to write, with wall clocks in `tz`.

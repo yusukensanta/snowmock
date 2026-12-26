@@ -1,0 +1,174 @@
+STARTSWITH('abc','ab') => ["true","true","true"] BOOLEAN
+STARTSWITH('abc','') => ["true","true","true"] BOOLEAN
+STARTSWITH('abc',null) => ["-","-","-"] BOOLEAN
+STARTSWITH(123,1) => ["true","true","true"] BOOLEAN
+STARTSWITH('abc','AB') => ["false","false","false"] BOOLEAN
+STARTSWITH(TO_BINARY('ABCD'),TO_BINARY('AB')) => ["true","true","true"] BOOLEAN
+STARTSWITH('2024-01-01'::DATE,'2024') => ["true","true","true"] BOOLEAN
+STARTSWITH(1.5::FLOAT,'1.') => ["true","true","true"] BOOLEAN
+STARTSWITH(true,'t') => ["true","true","true"] BOOLEAN
+STARTSWITH(PARSE_JSON('"abc"'),'a') => ["true","true","true"] BOOLEAN
+STARTSWITH(PARSE_JSON('null'),'') => ["-","-","-"] BOOLEAN
+STARTSWITH(PARSE_JSON('1'),'1') => ["true","true","true"] BOOLEAN
+ENDSWITH('abc','bc') => ["true","true","true"] BOOLEAN
+ENDSWITH('abc','') => ["true","true","true"] BOOLEAN
+ENDSWITH(null,'a') => ["-","-","-"] BOOLEAN
+ENDSWITH(TO_BINARY('ABCD'),TO_BINARY('CD')) => ["true","true","true"] BOOLEAN
+ENDSWITH(123,3) => ["true","true","true"] BOOLEAN
+ENDSWITH('é','é') => ["true","true","true"] BOOLEAN
+CONTAINS('abc','b') => ["true","true","true"] BOOLEAN
+CONTAINS(TO_BINARY('ABCD'),TO_BINARY('BC')) => ["false","false","false"] BOOLEAN
+CONTAINS(TO_BINARY('ABCD'),TO_BINARY('CD')) => ["true","true","true"] BOOLEAN
+CONTAINS(123,2) => ["true","true","true"] BOOLEAN
+CONTAINS('abc','') => ["true","true","true"] BOOLEAN
+CONTAINS(null,null) => ["-","-","-"] BOOLEAN
+CONTAINS(1.50,'50') => ["true","true","true"] BOOLEAN
+snowmock: ["false","false","false"] BOOLEAN
+CONTAINS(PARSE_JSON('null'),'null') => ["-","-","-"] BOOLEAN
+STARTSWITH(TO_BINARY('ABCD'),'AB') => ERR 1044 42P13 SQL compilation error: error line 1 at position N\nInvalid argument types for function 'STARTSWITH': (BINARY(67108864), VARCHAR(2))
+snowmock: ERR 1044 42P13 SQL compilation error: error line 1 at position N\nInvalid argument types for function 'STARTSWITH': (BINARY(8388608), VARCHAR(2))
+CONTAINS(TO_BINARY('ABCD'),'AB') => ERR 1044 42P13 SQL compilation error: error line 1 at position N\nInvalid argument types for function 'CONTAINS': (BINARY(67108864), VARCHAR(2))
+snowmock: ERR 1044 42P13 SQL compilation error: error line 1 at position N\nInvalid argument types for function 'CONTAINS': (BINARY(8388608), VARCHAR(2))
+STARTSWITH('abc') => ERR 938 22023 SQL compilation error: error line 1 at position N\nnot enough arguments for function [STARTSWITH('a')], expected 2, got 1
+CONTAINS('a') => ERR 938 22023 SQL compilation error: error line 1 at position N\nnot enough arguments for function [CONTAINS('a')], expected 2, got 1
+STARTSWITH('a','b','c') => ERR 939 22023 SQL compilation error: error line 1 at position N\ntoo many arguments for function [STARTSWITH('a')] expected 2, got 3
+EDITDISTANCE('kitten','sitting') => ["3","3","3"] NUMBER(9,0)
+EDITDISTANCE('kitten','sitting',2) => ["2","2","2"] NUMBER(9,0)
+EDITDISTANCE('kitten','sitting',3) => ["3","3","3"] NUMBER(9,0)
+EDITDISTANCE('kitten','sitting',0) => ["0","0","0"] NUMBER(9,0)
+EDITDISTANCE('kitten','sitting',-1) => ["0","0","0"] NUMBER(9,0)
+EDITDISTANCE('','abc') => ["3","3","3"] NUMBER(9,0)
+EDITDISTANCE(null,'abc') => ["-","-","-"] NUMBER(9,0)
+EDITDISTANCE('é','e') => ["1","1","1"] NUMBER(9,0)
+EDITDISTANCE(12,13) => ["1","1","1"] NUMBER(9,0)
+EDITDISTANCE('a','b',null) => ["-","-","-"] NUMBER(9,0)
+EDITDISTANCE('abcdef','uvwxyz',2) => ["2","2","2"] NUMBER(9,0)
+EDITDISTANCE('kitten','sitting',2.5) => ["3","3","3"] NUMBER(9,0)
+EDITDISTANCE('abc','abd','1.5') => ["1","1","1"] NUMBER(9,0)
+EDITDISTANCE('abc','xyz',2.4) => ["2","2","2"] NUMBER(9,0)
+EDITDISTANCE(PARSE_JSON('"ab"'),'ab') => ["0","0","0"] NUMBER(9,0)
+EDITDISTANCE('abc','abd',PARSE_JSON('1')) => ["1","1","1"] NUMBER(9,0)
+EDITDISTANCE('a') => ERR 938 22023 SQL compilation error: error line 1 at position N\nnot enough arguments for function [EDITDISTANCE('a')], expected 2, got 1
+EDITDISTANCE('a','b',1,2) => ERR 939 22023 SQL compilation error: error line 1 at position N\ntoo many arguments for function [EDITDISTANCE('a')] expected 3, got 4
+EDITDISTANCE(TO_BINARY('AB'),TO_BINARY('CD')) => ERR 1044 42P13 SQL compilation error: error line 1 at position N\nInvalid argument types for function 'EDITDISTANCE': (BINARY(67108864), BINARY(67108864))
+snowmock: ERR 1044 42P13 SQL compilation error: error line 1 at position N\nInvalid argument types for function 'EDITDISTANCE': (BINARY(8388608), BINARY(8388608))
+EDITDISTANCE('abc','xyz',99999999999999999999) => ERR 100038 22018 Numeric value '99999999999999999999' is not recognized
+REGEXP_SUBSTR('abcabd','ab.') => ["abc","abc","abc"] VARCHAR(6)
+REGEXP_SUBSTR('abcabd','ab.',2) => ["abd","abd","abd"] VARCHAR(6)
+REGEXP_SUBSTR('abcabd','ab.',1,2) => ["abd","abd","abd"] VARCHAR(6)
+REGEXP_SUBSTR('abcabd','ab.',1,3) => ["-","-","-"] VARCHAR(6)
+REGEXP_SUBSTR('abcabd','AB.',1,1,'i') => ["abc","abc","abc"] VARCHAR(6)
+REGEXP_SUBSTR('abcabd','a(b)(.)',1,1,'e') => ["b","b","b"] VARCHAR(7)
+REGEXP_SUBSTR('abcabd','a(b)(.)',1,1,'e',2) => ["c","c","c"] VARCHAR(7)
+REGEXP_SUBSTR('abcabd','a(b)(.)',1,1,'c',2) => ["c","c","c"] VARCHAR(7)
+REGEXP_SUBSTR('abcabd','a(b)(.)',1,1,'e',0) => ["abc","abc","abc"] VARCHAR(7)
+REGEXP_SUBSTR('abcabd','a(b)(.)',1,1,'e',3) => ["-","-","-"] VARCHAR(7)
+REGEXP_SUBSTR('abcabd','a(b)(.)',1,1,'c',0) => ["abc","abc","abc"] VARCHAR(7)
+REGEXP_SUBSTR('abcabd','a(b)(.)',1,1,'',1) => ["b","b","b"] VARCHAR(7)
+REGEXP_SUBSTR('abcabd','a(b)(.)',1,2,'e',2) => ["d","d","d"] VARCHAR(7)
+REGEXP_SUBSTR('abcabd','a(b)(.)',1,1,'e',null) => ["-","-","-"] VARCHAR(7)
+REGEXP_SUBSTR('abcabd','ab.',1,1,'e') => ["abc","abc","abc"] VARCHAR(6)
+REGEXP_SUBSTR('abcabd','ab.',1,1,'e',1) => ["-","-","-"] VARCHAR(6)
+REGEXP_SUBSTR('abcabd','x') => ["-","-","-"] VARCHAR(6)
+REGEXP_SUBSTR('abc','') => ["-","-","-"] VARCHAR(3)
+REGEXP_SUBSTR('abc','x*') => ["","",""] VARCHAR(3)
+REGEXP_SUBSTR('baaac','a*',1,2) => ["aaa","aaa","aaa"] VARCHAR(5)
+REGEXP_SUBSTR('baaac','a*',1,3) => ["","",""] VARCHAR(5)
+REGEXP_SUBSTR(null,'a') => ["-","-","-"] VARCHAR
+REGEXP_SUBSTR('a',null) => ["-","-","-"] VARCHAR
+REGEXP_SUBSTR('abc','b',10) => ["-","-","-"] VARCHAR(3)
+REGEXP_SUBSTR(12345,'3.') => ["34","34","34"] VARCHAR
+REGEXP_SUBSTR('ab','(a)(x)?b',1,1,'e',2) => ["","",""] VARCHAR(8)
+REGEXP_SUBSTR('éa','.a') => ["éa","éa","éa"] VARCHAR(2)
+REGEXP_SUBSTR('abc','b',1,1,'',1) => ["-","-","-"] VARCHAR(3)
+REGEXP_SUBSTR('abc','b',1.5) => ["b","b","b"] VARCHAR(3)
+REGEXP_SUBSTR('','x*') => ["","",""] VARCHAR(2)
+REGEXP_SUBSTR('abc','x*',4) => ["","",""] VARCHAR(3)
+REGEXP_SUBSTR('abc','x*',5) => ["-","-","-"] VARCHAR(3)
+REGEXP_SUBSTR('abc','b',1,2,'e',5) => ["-","-","-"] VARCHAR(3)
+REGEXP_SUBSTR('a','a',9223372036854775807) => ["-","-","-"] VARCHAR(1)
+REGEXP_SUBSTR('a','a',1,9223372036854775807) => ["-","-","-"] VARCHAR(1)
+REGEXP_SUBSTR('a','(a)',1,1,'e',9223372036854775807) => ["-","-","-"] VARCHAR(3)
+REGEXP_SUBSTR('abcabd','a(b)(.)',1,1,'e',-1) => ERR 100050 22023 Invalid parameter value: -1. Reason: Capture group must be non-negative
+REGEXP_SUBSTR('abc','b',0) => ERR 100050 22023 Invalid parameter value: 0. Reason: Position must be positive
+REGEXP_SUBSTR('abc','b',1,0) => ERR 100050 22023 Invalid parameter value: 0. Reason: Occurrence must be positive
+REGEXP_SUBSTR('abc','b',1,1,'z') => ERR 100050 22023 Invalid parameter value: z. Reason: Unknown parameter: 'z'
+REGEXP_SUBSTR('abc','(') => ERR 100048 2201B Invalid regular expression: '(', missing ): (
+REGEXP_SUBSTR('abc') => ERR 938 22023 SQL compilation error: error line 1 at position N\nnot enough arguments for function [REGEXP_SUBSTR('a')], expected 2, got 1
+REGEXP_SUBSTR('a','b',1,1,'e',1,2) => ERR 939 22023 SQL compilation error: error line 1 at position N\ntoo many arguments for function [REGEXP_SUBSTR('a')] expected 6, got 7
+REGEXP_SUBSTR_ALL('abcabd','ab.') => ["[\"abc\",\"abd\"]","[\"abc\",\"abd\"]","[\"abc\",\"abd\"]"] ARRAY[LOB]
+REGEXP_SUBSTR_ALL('abcabd','ab.',2) => ["[\"abd\"]","[\"abd\"]","[\"abd\"]"] ARRAY[LOB]
+REGEXP_SUBSTR_ALL('abcabd','ab.',1,2) => ["[\"abd\"]","[\"abd\"]","[\"abd\"]"] ARRAY[LOB]
+REGEXP_SUBSTR_ALL('abcabd','ab.',1,3) => ["[]","[]","[]"] ARRAY[LOB]
+REGEXP_SUBSTR_ALL('abcabd','a(b)(.)',1,1,'e') => ["[\"b\",\"b\"]","[\"b\",\"b\"]","[\"b\",\"b\"]"] ARRAY[LOB]
+REGEXP_SUBSTR_ALL('abcabd','a(b)(.)',1,1,'e',2) => ["[\"c\",\"d\"]","[\"c\",\"d\"]","[\"c\",\"d\"]"] ARRAY[LOB]
+REGEXP_SUBSTR_ALL('abcabd','a(b)(.)',1,1,'c',2) => ["[\"c\",\"d\"]","[\"c\",\"d\"]","[\"c\",\"d\"]"] ARRAY[LOB]
+REGEXP_SUBSTR_ALL('abc','x') => ["[]","[]","[]"] ARRAY[LOB]
+REGEXP_SUBSTR_ALL('aaa','a*') => ["[\"aaa\",\"\"]","[\"aaa\",\"\"]","[\"aaa\",\"\"]"] ARRAY[LOB]
+REGEXP_SUBSTR_ALL(null,'a') => ["-","-","-"] ARRAY[LOB]
+REGEXP_SUBSTR_ALL('abc','') => ["-","-","-"] ARRAY[LOB]
+REGEXP_SUBSTR_ALL('ab ab','(a)(x)?b',1,1,'e',2) => ["[\"\",\"\"]","[\"\",\"\"]","[\"\",\"\"]"] ARRAY[LOB]
+REGEXP_SUBSTR_ALL('abc','x*',4) => ["[\"\"]","[\"\"]","[\"\"]"] ARRAY[LOB]
+REGEXP_SUBSTR_ALL('abc','x*',5) => ["[]","[]","[]"] ARRAY[LOB]
+REGEXP_SUBSTR_ALL('abc','b',1,1,'e',1) => ["-","-","-"] ARRAY[LOB]
+REGEXP_SUBSTR_ALL('abc','b',1,1,'c',0) => ["[\"b\"]","[\"b\"]","[\"b\"]"] ARRAY[LOB]
+REGEXP_SUBSTR_ALL('abc','a(b)',1,1,'e',5) => ["-","-","-"] ARRAY[LOB]
+REGEXP_SUBSTR_ALL('','a') => ["[]","[]","[]"] ARRAY[LOB]
+REGEXP_SUBSTR_ALL('','a*') => ["[\"\"]","[\"\"]","[\"\"]"] ARRAY[LOB]
+REGEXP_SUBSTR_ALL('abc','x',1,1,'e',5) => ["-","-","-"] ARRAY[LOB]
+REGEXP_SUBSTR_ALL('abc','b',1,1,'e') => ["[\"b\"]","[\"b\"]","[\"b\"]"] ARRAY[LOB]
+REGEXP_SUBSTR_ALL('abc','x',1,1,'c',0) => ["[]","[]","[]"] ARRAY[LOB]
+REGEXP_SUBSTR_ALL(null,'a',0) => ["-","-","-"] ARRAY[LOB]
+snowmock: ERR 100050 22023 Invalid parameter value: 0. Reason: Position must be positive
+REGEXP_SUBSTR_ALL('abc','',1,1,'e',1) => ["-","-","-"] ARRAY[LOB]
+REGEXP_EXTRACT_ALL('abcabd','ab.') => ["[\"abc\",\"abd\"]","[\"abc\",\"abd\"]","[\"abc\",\"abd\"]"] ARRAY[LOB]
+REGEXP_SUBSTR_ALL('abc','b',0) => ERR 100050 22023 Invalid parameter value: 0. Reason: Position must be positive
+REGEXP_SUBSTR_ALL('abc','b',1,1,'e',-1) => ERR 100050 22023 Invalid parameter value: -1. Reason: Capture group must be non-negative
+REGEXP_SUBSTR_ALL('abc','(') => ERR 100048 2201B Invalid regular expression: '(', missing ): (
+REGEXP_INSTR('abcabd','a(b)(.)',1,1,0,'e') => ["2","2","2"] NUMBER(18,0)
+snowmock: ["2","2","2"] NUMBER(38,0)
+REGEXP_INSTR('abcabd','a(b)(.)',1,1,1,'e') => ["3","3","3"] NUMBER(18,0)
+snowmock: ["3","3","3"] NUMBER(38,0)
+REGEXP_INSTR('abcabd','a(b)(.)',1,1,1,'c',2) => ["4","4","4"] NUMBER(18,0)
+snowmock: ["4","4","4"] NUMBER(38,0)
+REGEXP_INSTR('abcabd','a(b)(.)',1,1,0,'',2) => ["3","3","3"] NUMBER(18,0)
+snowmock: ["3","3","3"] NUMBER(38,0)
+REGEXP_INSTR('abcabd','ab.',1,1,0,'e') => ["1","1","1"] NUMBER(18,0)
+snowmock: ["1","1","1"] NUMBER(38,0)
+REGEXP_INSTR('abcabd','a(b)(.)',1,1,0,'e',0) => ["1","1","1"] NUMBER(18,0)
+snowmock: ["1","1","1"] NUMBER(38,0)
+REGEXP_INSTR('abcabd','a(b)(.)',1,1,1,'',0) => ["4","4","4"] NUMBER(18,0)
+snowmock: ["4","4","4"] NUMBER(38,0)
+REGEXP_INSTR('abcabd','ab.',1,1,1,'c',2) => ["0","0","0"] NUMBER(18,0)
+snowmock: ["0","0","0"] NUMBER(38,0)
+REGEXP_INSTR('abcabd','ab.',1,1,0,'',1) => ["0","0","0"] NUMBER(18,0)
+snowmock: ["0","0","0"] NUMBER(38,0)
+REGEXP_INSTR('abcb','(b)(x)?',1,1,1,'e',2) => ["1","1","1"] NUMBER(18,0)
+snowmock: ["1","1","1"] NUMBER(38,0)
+REGEXP_INSTR('abcb','(b)(x)?',1,1,0,'e',2) => ["1","1","1"] NUMBER(18,0)
+snowmock: ["1","1","1"] NUMBER(38,0)
+REGEXP_INSTR('abcb','(b)(x)?',1,1,0,'e',3) => ["0","0","0"] NUMBER(18,0)
+snowmock: ["0","0","0"] NUMBER(38,0)
+REGEXP_INSTR('abcb','(b)(x)?',3,1,0,'e',2) => ["3","3","3"] NUMBER(18,0)
+snowmock: ["3","3","3"] NUMBER(38,0)
+REGEXP_INSTR('abcb','(b)(x)?',3,1,1,'e',2) => ["3","3","3"] NUMBER(18,0)
+snowmock: ["3","3","3"] NUMBER(38,0)
+REGEXP_INSTR('abcb','(b)(x)?',1,2,0,'e',2) => ["1","1","1"] NUMBER(18,0)
+snowmock: ["1","1","1"] NUMBER(38,0)
+REGEXP_INSTR('abcb','(b)(x)?',1,1,0,'',2) => ["1","1","1"] NUMBER(18,0)
+snowmock: ["1","1","1"] NUMBER(38,0)
+REGEXP_INSTR('abcb','(b)(x*)',1,1,0,'e',2) => ["3","3","3"] NUMBER(18,0)
+snowmock: ["3","3","3"] NUMBER(38,0)
+REGEXP_INSTR('aaabcb','(b)(x)?',1,2,1,'e',2) => ["1","1","1"] NUMBER(18,0)
+snowmock: ["1","1","1"] NUMBER(38,0)
+REGEXP_INSTR('abcb','(b)(x)?',1,3,0,'e',2) => ["0","0","0"] NUMBER(18,0)
+snowmock: ["0","0","0"] NUMBER(38,0)
+REGEXP_INSTR('abc','b',1,1,0,'e',0) => ["2","2","2"] NUMBER(18,0)
+snowmock: ["2","2","2"] NUMBER(38,0)
+REGEXP_INSTR('abcb','(b)(x)?',1,1,0,'e') => ["2","2","2"] NUMBER(18,0)
+snowmock: ["2","2","2"] NUMBER(38,0)
+REGEXP_INSTR('abcb','(x)?b',1,1,0,'e') => ["1","1","1"] NUMBER(18,0)
+snowmock: ["1","1","1"] NUMBER(38,0)
+REGEXP_INSTR('zzabcb','(x)?b',2,1,0,'e') => ["2","2","2"] NUMBER(18,0)
+snowmock: ["2","2","2"] NUMBER(38,0)
+REGEXP_INSTR('abcabd','a(b)(.)',1,1,0,'',-1) => ERR 100050 22023 Invalid parameter value: -1. Reason: Capture group mustbe non-negative

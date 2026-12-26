@@ -23,7 +23,9 @@ use std::fmt::Write as _;
 
 use snowmock_core::SfError;
 
-use super::typed::Typed;
+use arrow::array::timezone::Tz;
+
+use super::typed::{self, Typed};
 
 /// A number inside a `VARIANT`.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1076,6 +1078,19 @@ impl Json {
         let mut out = String::new();
         self.write(&mut out, None, false);
         out
+    }
+
+    /// Makes every `TIMESTAMP_LTZ` in the value one that is printed in `zone`,
+    /// the time zone of the session that reads it.
+    pub(super) fn show_in(&mut self, zone: Tz) {
+        match self {
+            Self::Typed(Typed::Ltz(at, offset)) => {
+                *offset = typed::offset(*at, zone).unwrap_or_default();
+            }
+            Self::Array(items) => items.iter_mut().for_each(|item| item.show_in(zone)),
+            Self::Object(pairs) => pairs.iter_mut().for_each(|(_, v)| v.show_in(zone)),
+            _ => {}
+        }
     }
 
     /// What a cast to `VARCHAR` gives, and what a function that takes a string

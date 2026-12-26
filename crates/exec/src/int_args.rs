@@ -146,6 +146,12 @@ fn integer_args(name: &str) -> Option<&'static [(usize, Range)]> {
             (6, Range::Any),
         ],
         "regexp_replace" => &[(3, Range::Position), (4, Range::OccurrenceOrAll)],
+        "regexp_substr" | "regexp_substr_all" => &[
+            (2, Range::Position),
+            (3, Range::Occurrence),
+            (5, Range::Any),
+        ],
+        "editdistance" => &[(2, Range::Int64)],
         "position" => &[(2, Range::Any)],
         "lpad" | "rpad" => &[(1, Range::Int32)],
         "round" | "trunc" => &[(1, Range::Scale)],
@@ -188,6 +194,12 @@ impl Planner {
                 Ok(udf.call(vec![arg]))
             })
             .collect()
+    }
+
+    /// `amount` rounded to a whole number of 64 bits, or else of 32.
+    pub(crate) fn whole(&self, amount: Expr, wide: bool) -> Result<Expr> {
+        let range = if wide { Range::Int64 } else { Range::Int32 };
+        Ok(self.wrap(vec![amount], &[(0, range)])?.remove(0))
     }
 
     /// For `INSERT(s, position, length, new)`: how many characters come before

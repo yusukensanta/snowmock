@@ -30,7 +30,7 @@ use arrow::array::{
 };
 use arrow::compute::kernels::cast_utils::string_to_datetime;
 use arrow::compute::{CastOptions, cast_with_options};
-use arrow::datatypes::{DataType, Field, FieldRef, TimeUnit, TimestampNanosecondType};
+use arrow::datatypes::{DataType, Field, FieldRef, Int16Type, TimeUnit, TimestampNanosecondType};
 use datafusion::catalog::Session;
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
@@ -56,6 +56,7 @@ use crate::detect;
 use crate::lazy;
 use crate::plan_widths;
 use crate::session_formats::OWN_TEXT;
+use crate::timestamp_tz::is_timestamp_tz;
 use crate::widths::{self, Width};
 use crate::{outer_refs, random};
 
@@ -99,7 +100,14 @@ fn is_text(ty: &DataType) -> bool {
 
 /// Whether a cast from `from` to `to` depends on the session zone.
 fn needs_zone(from: &DataType, to: &DataType) -> bool {
-    if zoned(from) {
+    if is_timestamp_tz(from) {
+        // The engine has no casts from one, though its zone isn't the session's.
+        is_text(to)
+            || matches!(
+                to,
+                DataType::Date32 | DataType::Time64(_) | DataType::Timestamp(..)
+            )
+    } else if zoned(from) {
         is_text(to)
             || matches!(
                 to,
@@ -143,6 +151,9 @@ pub(crate) fn convert(array: &ArrayRef, to: &DataType, tz: Tz, safe: bool) -> Re
             return Ok(cast_with_options(&as_text::to_text(array)?, to, &options)?);
         }
         return Ok(cast_with_options(array, to, &options)?);
+    }
+    if is_timestamp_tz(from) {
+        return from_tz(array, to, &options);
     }
     let ns_type = DataType::Timestamp(TimeUnit::Nanosecond, None);
     let ns = cast_with_options(array, &ns_type, &options)?;
@@ -214,6 +225,41 @@ pub(crate) fn convert(array: &ArrayRef, to: &DataType, tz: Tz, safe: bool) -> Re
             cast_with_options(&text, to, &options)?
         }
     })
+}
+
+/// A `TIMESTAMP_TZ` column as `to`: its wall clock, but the instant for a
+/// `TIMESTAMP_LTZ` (recorded, #221).
+fn from_tz(array: &ArrayRef, to: &DataType, options: &CastOptions) -> Result<ArrayRef> {
+    let parts = array.as_struct();
+    let instants = parts.column(0).as_primitive::<TimestampNanosecondType>();
+    let offsets = parts.column(1).as_primitive::<Int16Type>();
+    // A NULL struct's children are arbitrary.
+    let rows = (0..array.len()).map(|i| {
+        let valid = array.is_valid(i) && instants.is_valid(i) && offsets.is_valid(i);
+        valid.then(|| {
+            (
+                instants.value(i),
+                i128::from(offsets.value(i)) * 60 * SECOND,
+            )
+        })
+    });
+    if zoned(to) {
+        let out: TimestampNanosecondArray = rows.map(|row| row.map(|(at, _)| at)).collect();
+        return Ok(cast_with_options(&out.with_timezone("UTC"), to, options)?);
+    }
+    if is_text(to) {
+        let out: StringArray = rows
+            .map(|row| row.map(|(at, offset)| format_ltz(i128::from(at) + offset, offset)))
+            .collect();
+        return Ok(cast_with_options(&out, to, options)?);
+    }
+    let out = rows
+        .map(|row| {
+            row.map(|(at, offset)| i64::try_from(i128::from(at) + offset).map_err(|_| overflow()))
+                .transpose()
+        })
+        .collect::<Result<TimestampNanosecondArray>>()?;
+    Ok(cast_with_options(&out, to, options)?)
 }
 
 /// Whether the timestamp string names its offset, given its nanoseconds as
@@ -455,14 +501,17 @@ fn convert_instant(ns: &ArrayRef) -> ArrayRef {
 
 /// Each instant of `array` as text a column of type `to` reads.
 fn cells(array: &ArrayRef, to: &DataType, tz: Tz) -> Result<ArrayRef> {
-    let ns = cast_with_options(
-        array,
-        &ltz_type(),
-        &CastOptions {
-            safe: false,
-            ..CastOptions::default()
-        },
-    )?;
+    let options = CastOptions {
+        safe: false,
+        ..CastOptions::default()
+    };
+    let (ns, tz) = if is_timestamp_tz(array.data_type()) {
+        // Its wall clock, which is that of the same instant in UTC.
+        let wall = DataType::Timestamp(TimeUnit::Nanosecond, None);
+        (from_tz(array, &wall, &options)?, zone("UTC")?)
+    } else {
+        (cast_with_options(array, &ltz_type(), &options)?, tz)
+    };
     Ok(Arc::new(
         ns.as_primitive::<TimestampNanosecondType>()
             .iter()
@@ -471,8 +520,9 @@ fn cells(array: &ArrayRef, to: &DataType, tz: Tz) -> Result<ArrayRef> {
     ))
 }
 
-/// Whether any column or expression of `plan` is a zoned timestamp.
+/// Whether any column or expression of `plan` is a timestamp with a zone.
 fn mentions_zoned(plan: &LogicalPlan) -> Result<bool> {
+    let zoned = |ty: &DataType| zoned(ty) || is_timestamp_tz(ty);
     let mut found = false;
     plan.apply_with_subqueries(|node| {
         found |= node.schema().fields().iter().any(|f| zoned(f.data_type()));
@@ -977,7 +1027,9 @@ fn zoned_union(union: Union) -> Result<Transformed<LogicalPlan>> {
 }
 
 /// An `INSERT ... VALUES` casts each cell to text; a `TIMESTAMP_LTZ` one is
-/// written as its column reads it instead.
+/// written as its column reads it instead, and so is a `TIMESTAMP_TZ` one for a
+/// `DATE` or `TIME` column. The other timestamps don't take a `TIMESTAMP_TZ`: this
+/// fails, and the list with its own types then says so with `002023`.
 fn cells_to_text(
     mut values: Values,
     schema: &DFSchema,
@@ -992,7 +1044,17 @@ fn cells_to_text(
                 cell = alias.expr.as_mut();
             }
             let Expr::Cast(cast) = cell else { continue };
-            if is_text(cast.field.data_type()) && zoned(&cast.expr.get_type(schema)?) {
+            if !is_text(cast.field.data_type()) {
+                continue;
+            }
+            let from = cast.expr.get_type(schema)?;
+            let is_tz = is_timestamp_tz(&from);
+            if is_tz && matches!(to, DataType::Timestamp(..)) {
+                return Err(DataFusionError::External(Box::new(SfError::not_supported(
+                    "a TIMESTAMP_TZ in a column of another timestamp type",
+                ))));
+            }
+            if zoned(&from) || (is_tz && matches!(to, DataType::Date32 | DataType::Time64(_))) {
                 let value = std::mem::take(cast.expr.as_mut())
                     .transform_up(|e| rewrite_expr(e, schema, time_zone))?
                     .data;
@@ -1038,7 +1100,7 @@ fn rewrite_expr(expr: Expr, schema: &DFSchema, time_zone: &str) -> Result<Transf
                     .first()
                     .map(|a| a.get_type(schema))
                     .transpose()?
-                    .is_some_and(|t| zoned(&t)) =>
+                    .is_some_and(|t| zoned(&t) || is_timestamp_tz(&t)) =>
         {
             let value = f.args.remove(0);
             f.args.insert(0, call(DataType::Utf8, false, value));
@@ -1049,7 +1111,9 @@ fn rewrite_expr(expr: Expr, schema: &DFSchema, time_zone: &str) -> Result<Transf
         Expr::ScalarFunction(mut f)
             if matches!(f.func.name(), "to_date" | "to_time")
                 && f.args.len() == 1
-                && zoned(&f.args[0].get_type(schema)?) =>
+                && f.args[0]
+                    .get_type(schema)
+                    .map(|t| zoned(&t) || is_timestamp_tz(&t))? =>
         {
             let value = f.args.remove(0);
             let wall = DataType::Timestamp(TimeUnit::Nanosecond, None);

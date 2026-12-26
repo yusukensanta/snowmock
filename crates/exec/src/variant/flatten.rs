@@ -273,7 +273,11 @@ fn refused(what: &str) -> DataFusionError {
 }
 
 /// `001007`: an argument of a type that the parameter `name` doesn't take.
-fn wrong_type(ty: &DataType, constant: Option<&ScalarValue>, name: &str) -> DataFusionError {
+pub(super) fn wrong_type(
+    ty: &DataType,
+    constant: Option<&ScalarValue>,
+    name: &str,
+) -> DataFusionError {
     let shown = match constant {
         Some(ScalarValue::Int64(Some(n))) => {
             format!("NUMBER({},0)", n.unsigned_abs().to_string().len())
@@ -282,6 +286,7 @@ fn wrong_type(ty: &DataType, constant: Option<&ScalarValue>, name: &str) -> Data
             "VARCHAR({})",
             crate::literal::length(value).unwrap_or_default()
         ),
+        _ if ty.is_null() => "NULL".into(),
         _ => crate::sf_type_of(ty).map_or_else(|_| ty.to_string(), |t| t.to_string()),
     };
     sf(SfError::new(

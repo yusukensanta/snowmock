@@ -13,9 +13,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use snowmock_catalog::LoadedFile;
 use snowmock_core::{SfError, SfResult, SfType, Value};
-use snowmock_exec::{ColumnSpec, HeldColumn, OWN_TEXT, Refused, SessionFormats, load, refused};
+use snowmock_exec::{
+    ColumnSpec, HeldColumn, OWN_TEXT, Refused, SessionFormats, Texts, load, refused,
+};
+use snowmock_sql::Compiled;
 use snowmock_sql::stage::{CopyInto, OptionValue};
-use snowmock_sql::{Compiled, ObjName};
 use snowmock_storage::stage::StageStore;
 
 use super::{
@@ -576,7 +578,7 @@ impl CatalogExec<'_> {
         let held = self.held_records((job.plan, job.typed), &read.cells, read, true)?;
         let from = records_from(job.copy.alias.as_deref());
         let binds = self.binds;
-        let exec = self.with_held(binds, vec![held]);
+        let exec = self.with_held(binds, vec![held], read.texts());
         let texts = exec.text_items(job.plan, job.typed, &from)?;
         let mut items = inserted_items(job.plan, job.typed, (read.objects(), read.parquet), &texts);
         items.push(quoted(ROW));
@@ -584,14 +586,8 @@ impl CatalogExec<'_> {
         let Compiled::Query(query) = snowmock_sql::compile(&sql)? else {
             return Err(SfError::internal("the items of a COPY are no query"));
         };
-        let table = read.table;
-        let table = ObjName(vec![
-            table.database.clone(),
-            table.schema.clone(),
-            table.name.clone(),
-        ]);
         let columns: Vec<String> = read.columns.iter().map(|c| (*c).to_string()).collect();
-        exec.refused_by(&table, &columns, &query).map_err(|e| {
+        exec.refused_by(read.table, &columns, &query).map_err(|e| {
             // The numbers of the rows beside an aggregate.
             if e.code == "000979" {
                 return SfError::not_supported("ON_ERROR with an aggregate in the transformation");
@@ -619,7 +615,9 @@ impl CatalogExec<'_> {
             fill: None,
         };
         let values = &read.cells[index];
-        let mut found: Vec<(usize, SfError)> = refused(&spec, values, &self.statement_time())?
+        let mut time = self.statement_time();
+        time.formats = time.formats.for_texts(read.texts());
+        let mut found: Vec<(usize, SfError)> = refused(&spec, values, &time)?
             .into_iter()
             .map(|r| (r.row, r.error))
             .collect();
@@ -662,7 +660,7 @@ impl CatalogExec<'_> {
         picked: Picked,
         stages: &StageStore,
         mut into: Loading<'_>,
-    ) -> SfResult<Output> {
+    ) -> SfResult<Option<(Output, Vec<String>)>> {
         let mut done: Vec<(String, FileLoad)> = Vec::new();
         let mut loads: Vec<LoadedFile> = Vec::new();
         let mut keys: Vec<String> = Vec::new();
@@ -737,17 +735,11 @@ impl CatalogExec<'_> {
         let loaded = picked.loaded.into_iter();
         done.extend(loaded.map(|file| (file.shown, FileLoad::Repeated)));
 
-        let table = into.table;
-        let names = [&*table.database, &*table.schema, &*table.name];
-        if !into.origins.is_empty() {
-            self.insert_loaded(&names, job.copy, (job.plan, job.format, job.typed), into)?;
-        }
-        self.store
-            .record_loads((names[0], names[1], names[2]), loads)?;
-        for key in purged {
-            stages.remove(&key)?;
-        }
-        Ok(copy_output(done))
+        into.loads = loads;
+        let rows = !into.origins.is_empty();
+        let written =
+            self.insert_loaded(rows, job.copy, (job.plan, job.format, job.typed), into)?;
+        Ok(written.then(|| (copy_output(done), purged)))
     }
 
     /// `COPY` with a `VALIDATION_MODE`.
@@ -870,7 +862,9 @@ impl CatalogExec<'_> {
             return Err(SfError::internal("the rows of a COPY are no query"));
         };
         let binds = self.binds;
-        let mut out = self.with_held(binds, vec![held]).run_query(query)?;
+        let mut out = self
+            .with_held(binds, vec![held], Texts::Session)
+            .run_query(query)?;
         out.scan = None;
         Ok(out)
     }

@@ -55,7 +55,7 @@ use super::functions::{
 };
 use super::implicit::{self, As, comparison, read_variant, sides, with_binary};
 use super::object_agg::OBJECT_AGG;
-use super::{arrays, extreme, path};
+use super::{arrays, as_number, counting, extreme, gives_lists, path};
 use crate::ltz::{input_schema, map_named};
 use crate::timestamp_tz::is_timestamp_tz;
 use crate::{literal, mixed_bytes, sized};
@@ -73,7 +73,9 @@ fn ours(name: &str) -> bool {
         || path::NAMES.contains(&name)
         || construct::is_ours(name)
         || arrays::is_ours(name)
-        || name == super::flatten::FLATTEN
+        || as_number::is_ours(name)
+        || gives_lists(name)
+        || crate::regexp::gives_array(name)
         || matches!(name, compare::KEY | compare::COUNT_KEY)
         || matches!(name, extreme::GREATEST | extreme::LEAST)
         || implicit::is_marker(name)
@@ -95,7 +97,8 @@ fn takes_values(name: &str) -> bool {
         extreme::GREATEST,
         extreme::LEAST,
     ];
-    ours(name) && !implicit::is_marker(name) && !others.contains(&name)
+    let text = crate::regexp::gives_array(name);
+    ours(name) && !text && !implicit::is_marker(name) && !others.contains(&name)
 }
 
 /// Gives each `TIMESTAMP_LTZ` among `args` the time zone it is printed in. A
@@ -106,6 +109,27 @@ fn instants(args: &mut [Expr], schema: &DFSchema, zone: &str) -> Result<bool> {
     let mut changed = false;
     for arg in args {
         if matches!(arg.get_type(schema)?, DataType::Timestamp(..)) {
+            *arg = ltz_call(std::mem::take(arg), zone);
+            changed = true;
+        }
+    }
+    Ok(changed)
+}
+
+/// Whether `name` is a function that can make text of a value, which has a
+/// `TIMESTAMP_LTZ` in the time zone of the session.
+fn prints(name: &str) -> bool {
+    matches!(name, "to_json" | "parse_json" | "to_object" | "to_array")
+        || construct::is_ours(name)
+        || arrays::is_ours(name)
+}
+
+/// Gives each `TIMESTAMP_LTZ` inside the semi-structured values among `args` the
+/// time zone it is printed in.
+fn shown_in(args: &mut [Expr], schema: &DFSchema, zone: &str) -> Result<bool> {
+    let mut changed = false;
+    for arg in args {
+        if kind(arg, schema)?.is_some() {
             *arg = ltz_call(std::mem::take(arg), zone);
             changed = true;
         }
@@ -434,6 +458,7 @@ fn window(w: &mut WindowFunction, schema: &DFSchema, zone: &str) -> Result<bool>
     let mut changed = order_keys(&mut w.params.order_by, schema)?;
     if collects(w.fun.name()) {
         changed |= instants(&mut w.params.args, schema, zone)?;
+        changed |= shown_in(&mut w.params.args, schema, zone)?;
     }
     for key in &mut w.params.partition_by {
         changed |= keyed(key, schema)?;
@@ -482,12 +507,23 @@ fn resolve(mut expr: Expr, schema: &DFSchema, zone: &str) -> Result<Transformed<
                 implicit::conditional(&mut f.args.iter_mut().collect::<Vec<_>>(), schema)?;
                 changed |= before != f.args;
             }
-            if changed && let Some(Expr::ScalarFunction(inner)) = f.args.first_mut() {
-                set_zone(inner, zone);
+            if changed {
+                for arg in &mut f.args {
+                    *arg = zoned(std::mem::take(arg), zone)?;
+                }
             }
             changed |= set_zone(f, zone);
             if takes_values(f.func.name()) {
                 changed |= instants(&mut f.args, schema, zone)?;
+            }
+            let of_seq =
+                |e: &Expr| matches!(e, Expr::Literal(v, _) if v.try_as_str() == Some(Some("SEQ")));
+            if gives_lists(f.func.name()) && f.args.last().is_some_and(of_seq) {
+                f.func = Arc::new(counting(f.func.name()));
+                changed = true;
+            }
+            if prints(f.func.name()) {
+                changed |= shown_in(&mut f.args, schema, zone)?;
             }
             return Ok(Transformed::new_transformed(expr, changed));
         }
@@ -502,12 +538,13 @@ fn resolve(mut expr: Expr, schema: &DFSchema, zone: &str) -> Result<Transformed<
             }
             let mut changed = read_variant(&mut like.expr, As::Text, schema);
             changed |= read_variant(&mut like.pattern, As::Text, schema);
-            return Ok(Transformed::new_transformed(expr, changed));
+            return Ok(Transformed::new_transformed(zoned(expr, zone)?, changed));
         }
         Expr::AggregateFunction(f) => {
             let mut changed = order_keys(&mut f.params.order_by, schema)?;
             if collects(f.func.name()) {
                 changed |= instants(&mut f.params.args, schema, zone)?;
+                changed |= shown_in(&mut f.params.args, schema, zone)?;
             }
             let of = f
                 .params
@@ -759,7 +796,7 @@ fn cast_to(value: Expr, to: &DataType, length: Option<usize>, zone: &str) -> Res
     let Some(name) = target(to) else {
         return Err(refused("a set operation of a VARIANT and this type"));
     };
-    let text = scalar_call(value, name);
+    let text = zoned(scalar_call(value, name), zone)?;
     if to.is_string() {
         let length = length.and_then(|n| i64::try_from(n).ok());
         return Ok(match length {
@@ -767,7 +804,7 @@ fn cast_to(value: Expr, to: &DataType, length: Option<usize>, zone: &str) -> Res
             None => text,
         });
     }
-    zoned(Expr::Cast(Cast::new(Box::new(text), to.clone())), zone)
+    Ok(Expr::Cast(Cast::new(Box::new(text), to.clone())))
 }
 
 /// `union` with each column of one type where a `VARIANT` meets another.
@@ -1039,14 +1076,13 @@ fn check_expr(expr: &Expr, schema: &DFSchema) -> Result<()> {
         match e {
             Expr::Alias(_) | Expr::IsNull(_) | Expr::IsNotNull(_) => {}
             Expr::Literal(value, _) if value.is_null() => {}
-            // The six columns of a FLATTEN each evaluate its input: they must
-            // all see the same value.
+            // The columns of a FLATTEN or a split each evaluate its input: they
+            // must all see the same value.
             Expr::ScalarFunction(f)
-                if f.func.name() == super::flatten::FLATTEN
-                    && f.args.first().is_some_and(Expr::is_volatile) =>
+                if gives_lists(f.func.name()) && f.args.iter().any(Expr::is_volatile) =>
             {
                 return Err(refused(
-                    "FLATTEN of a value that changes each time it is read",
+                    "FLATTEN or SPLIT_TO_TABLE of a value that changes each time it is read",
                 ));
             }
             Expr::ScalarFunction(f) if ours(f.func.name()) || PASS.contains(&f.func.name()) => {}

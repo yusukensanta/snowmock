@@ -193,7 +193,7 @@ fn sf(e: SfError) -> DataFusionError {
 }
 
 /// `000938` or `000939`: a call with the wrong number of arguments.
-fn arity(name: &str, expected: usize, got: usize) -> SfError {
+pub(super) fn arity(name: &str, expected: usize, got: usize) -> SfError {
     let (code, what) = if got < expected {
         ("000938", "not enough")
     } else {
@@ -210,7 +210,7 @@ fn arity(name: &str, expected: usize, got: usize) -> SfError {
 }
 
 /// `001044`: a call with an argument of a type that the function doesn't take.
-pub(super) fn invalid_types(name: &str, args: &ReturnFieldArgs) -> SfError {
+pub(crate) fn invalid_types(name: &str, args: &ReturnFieldArgs) -> SfError {
     let types: Vec<String> = args
         .arg_fields
         .iter()
@@ -479,7 +479,7 @@ fn joined(items: Vec<Json>, separator: &str) -> SfResult<String> {
 }
 
 /// The parts of `text` between the characters of `delimiters`, none empty.
-fn tokens(text: &str, delimiters: &str) -> Vec<String> {
+pub(super) fn tokens(text: &str, delimiters: &str) -> Vec<String> {
     text.split(|c| delimiters.contains(c))
         .filter(|part| !part.is_empty())
         .map(str::to_string)

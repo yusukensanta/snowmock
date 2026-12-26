@@ -16,14 +16,17 @@ mod parquet;
 mod query;
 pub(crate) mod unload;
 
+pub(crate) use query::texts_of;
+
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
 use snowmock_catalog::object_types::{self, ObjectType};
-use snowmock_catalog::{CatalogObject, LoadedFile, ObjectKey, Table};
+use snowmock_catalog::{CatalogObject, LoadedFile, MetadataStore, ObjectKey, Table};
 use snowmock_core::{SfError, SfResult, SfType, Timestamp, Value, civil};
 use snowmock_exec::load::{self, Compression, CsvFormat, JsonFormat};
-use snowmock_exec::{ColumnSpec, HeldColumn, HeldTable, SessionFormats};
+use snowmock_exec::{ColumnSpec, HeldColumn, HeldTable, SessionFormats, Texts};
 use snowmock_sql::stage::resolve_staged_arguments;
 use snowmock_sql::stage::{
     CopyField, CopyInto, CopyItem, Get, InferSchema, List, OptionValue, Options, Put, PutLocation,
@@ -40,7 +43,8 @@ use self::on_error::{Failure, Job, OnError, Validation};
 use self::parquet::{ParquetOptions, not_parquet};
 pub(crate) use self::query::Staging;
 use crate::catalog_exec::{CatalogExec, Output};
-use crate::txn::Transaction;
+use crate::data_exec::CHANGE_ATTEMPTS;
+use crate::txn::{Transaction, Writes};
 use crate::variables::Variables;
 use crate::{Bind, Column, Mode, Service};
 
@@ -488,7 +492,7 @@ fn plan(
     copy: &CopyInto,
     options: &CopyOptions<'_>,
     format: &FileFormat,
-    columns: &[(&str, SfType)],
+    (columns, formats): (&[(&str, SfType)], &SessionFormats),
 ) -> SfResult<Plan> {
     let Some(items) = &copy.select else {
         return match (options.match_by, format) {
@@ -532,16 +536,23 @@ fn plan(
     items
         .iter()
         .zip(columns)
-        .map(|(item, (_, ty))| source(item, *ty, format))
+        .map(|(item, (_, ty))| source(item, *ty, format, formats))
         .collect::<SfResult<_>>()
         .map(Plan::Items)
 }
 
 /// The source that one item of a transformation names, for a column of type `ty`.
-fn source(item: &CopyItem, ty: SfType, format: &FileFormat) -> SfResult<Source> {
+fn source(
+    item: &CopyItem,
+    ty: SfType,
+    format: &FileFormat,
+    formats: &SessionFormats,
+) -> SfResult<Source> {
     // The value is converted when it is inserted into the column, so a cast
-    // to the column's own type changes nothing. Any other cast would.
+    // to the column's own type changes nothing. Any other cast would, and so
+    // does one that reads the text in a format that the column doesn't.
     let other_cast = |field: &CopyField| match &field.cast {
+        Some(_) if matches!(ty, SfType::Binary { .. }) && formats.reads_binary() => Ok(true),
         Some(cast) => snowmock_sql::type_of(cast).map(|t| t != ty),
         None => Ok(false),
     };
@@ -1116,6 +1127,39 @@ impl Origin {
     }
 }
 
+/// The files that a `COPY` reads because the table's load history didn't
+/// have them. Another `COPY` can load one while this one reads (#558).
+#[derive(Debug)]
+pub(crate) struct Unseen {
+    /// Each by the name and version that the history knows it by.
+    files: Vec<(String, String)>,
+    found: Cell<bool>,
+}
+
+impl Unseen {
+    /// Whether the history of `table` has one of them by now; then the
+    /// statement starts again. Call it while no other session can write.
+    pub(crate) fn look(
+        &self,
+        store: &dyn MetadataStore,
+        table: (&str, &str, &str),
+    ) -> SfResult<bool> {
+        if self.files.is_empty() {
+            return Ok(false);
+        }
+        let loaded = store.loads(table)?;
+        let loaded: BTreeSet<(&str, &str)> = loaded
+            .iter()
+            .map(|l| (l.file.as_str(), l.md5.as_str()))
+            .collect();
+        let has = |(file, md5): &(String, String)| loaded.contains(&(file.as_str(), md5.as_str()));
+        if self.files.iter().any(has) {
+            self.found.set(true);
+        }
+        Ok(self.found.get())
+    }
+}
+
 /// The rows that a `COPY` has read so far, for the target columns.
 struct Loading<'a> {
     table: &'a Table,
@@ -1132,6 +1176,10 @@ struct Loading<'a> {
     origins: Vec<Origin>,
     /// Whether the files are Parquet files.
     parquet: bool,
+    /// The files that the table has to remember with the rows.
+    loads: Vec<LoadedFile>,
+    /// For a `COPY` that writes: what must still be new when it does.
+    unseen: Option<&'a Unseen>,
     /// The time zone of the session.
     zone: &'a str,
 }
@@ -1179,6 +1227,15 @@ impl Loading<'_> {
         }
     }
 
+    /// What the values are that are text.
+    fn texts(&self) -> Texts {
+        if self.parquet || self.objects() {
+            Texts::Session
+        } else {
+            Texts::Csv
+        }
+    }
+
     /// Whether the records are objects, as in a JSON file.
     fn objects(&self) -> bool {
         self.origins.first().is_some_and(|o| o.line == 0)
@@ -1194,6 +1251,8 @@ impl Loading<'_> {
             fields: self.fields.iter().map(|(n, _)| (*n, Vec::new())).collect(),
             origins: Vec::new(),
             parquet: self.parquet,
+            loads: Vec::new(),
+            unseen: self.unseen,
             zone: self.zone,
         }
     }
@@ -1360,6 +1419,13 @@ fn inserted_items(
                     // Text becomes JSON here as well: also a constant.
                     Source::Expr(expr, _) if texts.contains(&i) => {
                         format!("PARSE_JSON({expr})::{to}")
+                    }
+                    // Text of a CSV file is read as bytes by the column, and
+                    // any other as in a cast (recorded 2026-12-26).
+                    Source::Expr(expr, reads)
+                        if matches!(ty, SfType::Binary { .. }) && !objects && !reads.is_empty() =>
+                    {
+                        format!("({expr})")
                     }
                     Source::Expr(expr, _) => format!("({expr})::{to}"),
                     Source::Element(_) if semi_structured(*ty) => format!("\"$c{i}\"::{to}"),
@@ -1948,7 +2014,7 @@ impl CatalogExec<'_> {
         copy: &CopyInto,
         options: &CopyOptions<'_>,
         stage: &Stage,
-        table: (&str, &str, &str),
+        table: &Table,
         stages: &StageStore,
     ) -> SfResult<Picked> {
         let mut picked = Picked::default();
@@ -1990,7 +2056,15 @@ impl CatalogExec<'_> {
             picked.files = selected;
             return Ok(picked);
         }
-        let loaded = self.store.loads(table)?;
+        // The history of the table that is written, which can have been renamed
+        // since an attempt before. A table that is gone has none.
+        let loaded = {
+            let _writes = Writes::hold()?;
+            match self.name_now(table)? {
+                Some([d, s, t]) => self.store.loads((&d, &s, &t))?,
+                None => Vec::new(),
+            }
+        };
         for file in selected {
             let (name, version) = stage.loaded_as(&file.file);
             if !loaded.iter().any(|l| l.file == name && l.md5 == version) {
@@ -2028,56 +2102,111 @@ impl CatalogExec<'_> {
             copy.columns.iter().map(String::as_str).collect()
         };
         let typed = typed_columns(&table, &columns)?;
-        let plan = plan(copy, &options, &format, &typed)?;
+        let formats = crate::formats(self.session_parameters);
+        let plan = plan(copy, &options, &format, (&typed, &formats))?;
         let job = Job {
             copy,
             format: &format,
             plan: &plan,
             stage: &stage,
             typed: &typed,
-            formats: crate::formats(self.session_parameters),
+            formats,
             purge: options.purge,
         };
         let tolerant = options.on_error != OnError::Abort || options.validation.is_some();
         if tolerant {
             Self::check_tolerant(&job, options.validation)?;
         }
-        let picked = self.copy_files(copy, &options, &stage, (&d, &s, &t), stages)?;
+        // Each attempt leaves out what the one before found loaded, so there are
+        // no more of them than files, unless the history is emptied meanwhile.
+        let mut attempts = None;
+        let mut made = 0;
+        while attempts.is_none_or(|most| made < most) {
+            made += 1;
+            let picked = self.copy_files(copy, &options, &stage, &table, stages)?;
+            attempts.get_or_insert(picked.files.len() + CHANGE_ATTEMPTS);
+            // `FORCE` loads a file whatever the history has, and a
+            // validation writes nothing.
+            let writes = !options.force && options.validation.is_none();
+            let new = picked.files.iter().filter(|_| writes);
+            let unseen = Unseen {
+                files: new.map(|f| stage.loaded_as(&f.file)).collect(),
+                found: Cell::new(false),
+            };
+            match self.copy_picked(&job, &options, (&table, &columns), picked, &unseen, stages) {
+                Ok(Some((output, purge))) => {
+                    for key in purge {
+                        stages.remove(&key)?;
+                    }
+                    return Ok(output);
+                }
+                Ok(None) => {}
+                // The other statement can have purged a file before this one
+                // read it.
+                Err(e) => {
+                    let look = |name: (&str, &str, &str)| unseen.look(self.store, name);
+                    if self.if_still_there(&table, look)? != Some(true) {
+                        return Err(e);
+                    }
+                }
+            }
+        }
+        Err(SfError::internal(format!(
+            "COPY: the load history of table '{d}.{s}.{t}' kept changing"
+        )))
+    }
+
+    /// One attempt of [`Self::copy`] to load the files in `picked`. Gives the
+    /// result and the keys of the files to purge; `None`, with nothing
+    /// written, when another statement loaded one of `unseen` meanwhile.
+    fn copy_picked(
+        &mut self,
+        job: &Job<'_>,
+        options: &CopyOptions<'_>,
+        (table, columns): (&Table, &[&str]),
+        picked: Picked,
+        unseen: &Unseen,
+        stages: &StageStore,
+    ) -> SfResult<Option<(Output, Vec<String>)>> {
+        let (copy, format, plan, typed) = (job.copy, job.format, job.plan, job.typed);
+        let stage = job.stage;
+        let tolerant = options.on_error != OnError::Abort || options.validation.is_some();
         let found = picked.files.len() + picked.loaded.len() + picked.missing.len();
         if found == 0 && options.validation.is_none() {
-            return Ok(Output::status("Copy executed with 0 files processed."));
+            let done = Output::status("Copy executed with 0 files processed.");
+            return Ok(Some((done, Vec::new())));
         }
+
+        #[cfg(test)]
+        crate::data_exec::replaced_tests::meanwhile(&format!("{}:picked", table.name));
 
         // Every file is read before anything is written: with ON_ERROR =
         // ABORT_STATEMENT one bad record means that nothing is loaded.
         let zone = crate::time_zone(self.session_parameters);
         let mut into = Loading {
-            table: &table,
-            columns: &columns,
+            table,
+            columns,
             listed: !copy.columns.is_empty(),
             cells: vec![Vec::new(); columns.len()],
-            fields: expression_fields(&plan, &format)
+            fields: expression_fields(plan, format)
                 .into_iter()
                 .map(|n| (n, Vec::new()))
                 .collect(),
             origins: Vec::new(),
             parquet: matches!(format, FileFormat::Parquet(_)),
+            loads: Vec::new(),
+            unseen: Some(unseen),
             zone: &zone,
         };
         if let Some(validation) = options.validation {
-            return self.validate(&job, validation, &picked, stages, into);
+            let rows = self.validate(job, validation, &picked, stages, into)?;
+            return Ok(Some((rows, Vec::new())));
         }
         if tolerant {
-            return self.copy_tolerant(&job, options.on_error, picked, stages, into);
+            return self.copy_tolerant(job, options.on_error, picked, stages, into);
         }
-        let done = read_files(&job, picked.files, stages, &mut into)?;
+        let done = read_files(job, picked.files, stages, &mut into)?;
 
-        if done
-            .iter()
-            .any(|(_, load)| matches!(load, FileLoad::Loaded { loaded, .. } if *loaded > 0))
-        {
-            self.insert_loaded(&[&d, &s, &t], copy, (&plan, &format, &typed), into)?;
-        }
         let loaded = done.iter().filter_map(|(file, load)| match load {
             FileLoad::Loaded { loaded, .. } => {
                 let (name, version) = stage.loaded_as(&file.file);
@@ -2090,26 +2219,43 @@ impl CatalogExec<'_> {
             }
             FileLoad::Checked(_) | FileLoad::Repeated => None,
         });
-        self.store.record_loads((&d, &s, &t), loaded.collect())?;
-        if options.purge {
-            for (file, _) in &done {
-                stages.remove(&file.file.key)?;
-            }
+        into.loads = loaded.collect();
+        let rows = into.loads.iter().any(|file| file.rows > 0);
+        if !self.insert_loaded(rows, copy, (plan, format, typed), into)? {
+            return Ok(None);
         }
+        let purge = done.iter().filter(|_| options.purge);
+        let purge = purge.map(|(file, _)| file.file.key.clone()).collect();
         let mut rows: Vec<_> = done.into_iter().map(|(f, load)| (f.shown, load)).collect();
         let loaded = picked.loaded.into_iter();
         rows.extend(loaded.map(|file| (file.shown, FileLoad::Repeated)));
-        Ok(copy_output(rows))
+        Ok(Some((copy_output(rows), purge)))
     }
 
-    /// Inserts what a `COPY` has read into `table`.
+    /// Inserts what a `COPY` has read into its table, if it has `rows`, and has
+    /// the table remember the files. False, and nothing is written, when
+    /// another statement loaded one of them meanwhile.
     fn insert_loaded(
         &mut self,
-        table: &[&str; 3],
+        rows: bool,
         copy: &CopyInto,
         (plan, format, typed): (&Plan, &FileFormat, &[(&str, SfType)]),
         mut into: Loading<'_>,
-    ) -> SfResult<()> {
+    ) -> SfResult<bool> {
+        let table = into.table;
+        let unseen = into.unseen;
+        let new = || !unseen.is_some_and(|u| u.found.get());
+        if !rows {
+            self.if_still_there(table, |name| {
+                if let Some(unseen) = unseen
+                    && unseen.look(self.store, name)?
+                {
+                    return Ok(());
+                }
+                self.store.record_loads(name, into.loads)
+            })?;
+            return Ok(new());
+        }
         let cells = std::mem::take(&mut into.cells);
         if as_text(plan, format, typed) {
             let binds: BTreeMap<usize, Bind> = cells
@@ -2117,7 +2263,8 @@ impl CatalogExec<'_> {
                 .enumerate()
                 .map(|(i, values)| (i + 1, Bind::array("TEXT", values)))
                 .collect();
-            self.insert_text(table, into.columns, &binds).map_err(|e| {
+            let loads = std::mem::take(&mut into.loads);
+            self.insert_text(&into, &binds, loads).map_err(|e| {
                 let cells: Vec<_> = binds.values().filter_map(|b| b.array.as_deref()).collect();
                 too_long(typed, into.located(&cells, e))
             })?;
@@ -2133,7 +2280,7 @@ impl CatalogExec<'_> {
                     too_long(typed, into.located(&cells, e))
                 })?;
         }
-        Ok(())
+        Ok(new())
     }
 
     /// Inserts rows of text, given by column as array binds, into `columns` of a table: the
@@ -2142,21 +2289,22 @@ impl CatalogExec<'_> {
     /// column that is not named gets its default.
     fn insert_text(
         &mut self,
-        table: &[&str; 3],
-        columns: &[&str],
+        into: &Loading<'_>,
         binds: &BTreeMap<usize, Bind>,
+        loads: Vec<LoadedFile>,
     ) -> SfResult<()> {
         let sql = format!(
             "INSERT INTO {} ({}) VALUES ({})",
-            table.map(quoted).join("."),
-            columns
+            full_name(into.table),
+            into.columns
                 .iter()
                 .map(|c| quoted(c))
                 .collect::<Vec<_>>()
                 .join(", "),
-            vec!["?"; columns.len()].join(", ")
+            vec!["?"; into.columns.len()].join(", ")
         );
-        self.insert_as(&sql, binds, Vec::new())
+        self.with_held(binds, Vec::new(), into.texts())
+            .run_insert_text(into.table, &sql, (loads, into.unseen))
     }
 
     /// Inserts the records that a `COPY` has read by a query over them, as an
@@ -2167,7 +2315,7 @@ impl CatalogExec<'_> {
     /// the value of target column `i`, where that is known already.
     fn insert_records(
         &mut self,
-        table: &[&str; 3],
+        table: &Table,
         alias: Option<&str>,
         plan: &Plan,
         columns: &[(&str, SfType)],
@@ -2177,12 +2325,12 @@ impl CatalogExec<'_> {
         let held = self.held_records((plan, columns), cells, read, false)?;
         let from = records_from(alias);
         let binds = self.binds;
-        let insert = self.with_held(binds, vec![held]);
+        let insert = self.with_held(binds, vec![held], read.texts());
         let texts = insert.text_items(plan, columns, &from)?;
         let items = inserted_items(plan, columns, (read.objects(), read.parquet), &texts);
         let sql = format!(
             "INSERT INTO {} ({}) SELECT {} FROM {}",
-            table.map(quoted).join("."),
+            full_name(table),
             columns
                 .iter()
                 .map(|(c, _)| quoted(c))
@@ -2191,7 +2339,7 @@ impl CatalogExec<'_> {
             items.join(", "),
             from
         );
-        insert.run_insert_text(&sql)
+        insert.run_insert_text(table, &sql, (read.loads.clone(), read.unseen))
     }
 
     /// The records that were read as a table for the engine. `numbered`: with
@@ -2327,21 +2475,13 @@ impl CatalogExec<'_> {
             .collect())
     }
 
-    /// Runs an `INSERT` that a `COPY` consists of, with the tables `held` for it.
-    fn insert_as(
-        &mut self,
-        sql: &str,
-        binds: &BTreeMap<usize, Bind>,
-        held: Vec<HeldTable>,
-    ) -> SfResult<()> {
-        self.with_held(binds, held).run_insert_text(sql)
-    }
-
     /// This statement's context with other binds and the tables `held`.
+    /// `texts`: what it stores.
     fn with_held<'b>(
         &'b mut self,
         binds: &'b BTreeMap<usize, Bind>,
         held: Vec<HeldTable>,
+        texts: Texts,
     ) -> CatalogExec<'b> {
         CatalogExec {
             store: self.store,
@@ -2350,6 +2490,7 @@ impl CatalogExec<'_> {
             binds,
             context: &mut *self.context,
             session_parameters: self.session_parameters,
+            texts,
             variables: self.variables,
             now: self.now,
             large: self.large,
@@ -2364,17 +2505,20 @@ impl CatalogExec<'_> {
         }
     }
 
-    fn run_insert_text(self, sql: &str) -> SfResult<()> {
+    /// Runs the `INSERT` into `table` that a `COPY` consists of.
+    fn run_insert_text(
+        self,
+        table: &Table,
+        sql: &str,
+        loads: (Vec<LoadedFile>, Option<&Unseen>),
+    ) -> SfResult<()> {
         let Compiled::Insert {
-            table,
-            columns,
-            source,
+            columns, source, ..
         } = snowmock_sql::compile(sql)?
         else {
             return Err(SfError::internal("COPY did not compile to an INSERT"));
         };
-        self.run_insert(&table, &columns, source)
-            .map(drop)
+        self.insert_copied(table, &columns, source, loads)
             .map_err(|mut e| {
                 // A COPY names the file and the column at the end instead (recorded).
                 if e.message.starts_with("DML operation to table ")
@@ -2385,6 +2529,13 @@ impl CatalogExec<'_> {
                 e
             })
     }
+}
+
+/// The full name of `table`, as a statement writes it.
+fn full_name(table: &Table) -> String {
+    [&table.database, &table.schema, &table.name]
+        .map(|n| quoted(n))
+        .join(".")
 }
 
 /// The statement with its `IDENTIFIER(...)` calls replaced by the names, and
@@ -3732,6 +3883,112 @@ pub(crate) mod tests {
             );
             assert!(e.message.contains(place), "{e:?}");
         }
+    }
+
+    /// Recorded 2026-12-26 (query 01c951d7-c805-aa50-0006-11ba000f24b6): the
+    /// file format says how a field of a CSV file is read as bytes, and the
+    /// session how any other text is.
+    #[test]
+    fn copy_reads_only_csv_fields_as_hexadecimal() {
+        let f = Fixture::new();
+        f.run("create table b (b binary)");
+        f.put("PUT file:///hex @s", "hex", "4142\n");
+        f.put("PUT file:///b64 @s", "b64", "QUJD\n");
+        f.put("PUT file:///jhex @s", "jhex", "{\"b\":\"4142\"}");
+        f.put("PUT file:///jb64 @s", "jb64", "{\"b\":\"QUJD\"}");
+        for (name, text) in [("phex", "4142"), ("pb64", "QUJD")] {
+            use arrow::array::{ArrayRef, RecordBatch, StringArray};
+            let column = Arc::new(StringArray::from(vec![text])) as ArrayRef;
+            let batch = RecordBatch::try_from_iter([("b", column)]).unwrap();
+            let bytes = snowmock_storage::stage::write_parquet(&batch).unwrap();
+            f.put_bytes(&format!("PUT file:///{name} @s"), name, bytes);
+        }
+        f.run("alter session set binary_input_format = 'BASE64'");
+        let check = |sql: &str, want: &str| {
+            f.run("delete from b");
+            let got = match f.run_bound(sql, &[]) {
+                Ok(_) => f.texts("select b::varchar from b").concat().concat(),
+                Err(e) => e.code,
+            };
+            assert_eq!(got, want, "{sql}");
+        };
+        let csv = "FILE_FORMAT = (TYPE = CSV) FORCE = TRUE";
+        for (item, hex, base64) in [
+            ("$1", "4142", "100115"),
+            ("$1::varchar", "4142", "100115"),
+            ("$1 || ''", "4142", "100115"),
+            ("nullif($1, '')", "4142", "100115"),
+            ("coalesce($2, '41')", "41", "41"),
+            ("'4142'", "E35E36", "E35E36"),
+            ("'QUJD'", "414243", "414243"),
+            ("$1::binary", "E35E36", "414243"),
+            ("x'4142'", "4142", "4142"),
+        ] {
+            for (file, want) in [("hex", hex), ("b64", base64)] {
+                let copy = format!("COPY INTO b FROM (SELECT {item} FROM @s/{file}) {csv}");
+                check(&copy, want);
+                let skipped = if want == "100115" { "" } else { want };
+                check(&format!("{copy} ON_ERROR = CONTINUE"), skipped);
+            }
+        }
+        check(&format!("COPY INTO b FROM @s/b64 {csv}"), "100115");
+        check("INSERT INTO b SELECT $1 FROM @s/b64", "100115");
+        check("INSERT INTO b SELECT $1::varchar FROM @s/hex", "4142");
+        for (kind, from) in [("JSON", "j"), ("PARQUET", "p")] {
+            let format = format!("FILE_FORMAT = (TYPE = {kind}) FORCE = TRUE");
+            for (file, want) in [("hex", "E35E36"), ("b64", "414243")] {
+                for source in [
+                    format!("@s/{from}{file} MATCH_BY_COLUMN_NAME = CASE_INSENSITIVE"),
+                    format!("(SELECT $1:b::varchar FROM @s/{from}{file})"),
+                    format!("(SELECT $1:b::binary FROM @s/{from}{file})"),
+                ] {
+                    check(&format!("COPY INTO b FROM {source} {format}"), want);
+                }
+            }
+        }
+        // A column that isn't text sends the others through a query.
+        f.run("create table w (b binary, v variant)");
+        let by_name = "MATCH_BY_COLUMN_NAME = CASE_INSENSITIVE FORCE = TRUE \
+                       FILE_FORMAT = (TYPE = PARQUET BINARY_AS_TEXT = FALSE)";
+        let wide = |file: &str| {
+            f.run("delete from w");
+            for on_error in ["", "ON_ERROR = CONTINUE"] {
+                f.run(&format!("COPY INTO w FROM @s/{file} {by_name} {on_error}"));
+            }
+            f.texts("select b::varchar from w").concat()
+        };
+        assert_eq!(wide("phex"), ["E35E36", "E35E36"]);
+        // It isn't known which table a text comes from.
+        f.run("create table texts (s varchar)");
+        f.run("insert into texts values ('QUJD')");
+        for sql in [
+            "INSERT INTO b SELECT s FROM texts WHERE s IN (SELECT $1 FROM @s/b64)",
+            "INSERT INTO b SELECT x.$1 FROM @s/hex x, texts",
+        ] {
+            check(sql, "SNOWMOCK-0001");
+        }
+        for (sql, want) in [
+            ("INSERT INTO b SELECT s FROM texts", "414243"),
+            (
+                "INSERT INTO b SELECT x.$1::binary FROM @s/b64 x, texts",
+                "414243",
+            ),
+            ("INSERT INTO b SELECT y.$1 FROM @s/b64 x, @s/hex y", "4142"),
+        ] {
+            check(sql, want);
+        }
+        // Bytes of a file are no text.
+        let bytes = Arc::new(arrow::array::BinaryArray::from(vec![&b"AB"[..]]));
+        let bytes = bytes as arrow::array::ArrayRef;
+        let batch = arrow::array::RecordBatch::try_from_iter([("b", bytes)]).unwrap();
+        let bytes = snowmock_storage::stage::write_parquet(&batch).unwrap();
+        f.put_bytes("PUT file:///bytes @s", "bytes", bytes);
+        check(
+            "COPY INTO b FROM @s/bytes MATCH_BY_COLUMN_NAME = CASE_INSENSITIVE \
+             FILE_FORMAT = (TYPE = PARQUET BINARY_AS_TEXT = FALSE)",
+            "4142",
+        );
+        assert_eq!(wide("bytes"), ["4142", "4142"]);
     }
 
     /// The conversions Snowflake 10.44 made of these texts on 2026-12-25.
