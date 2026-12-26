@@ -175,14 +175,10 @@ pub(super) fn value_rows(
         }
     }
     let name: std::rc::Rc<str> = file.into();
-    into.origins
-        .extend((1..).take(rows.rows()).map(|row| Origin {
-            file: name.clone(),
-            modified,
-            line: 0,
-            row,
-            next: super::on_error::FILE_END,
-            starts: Vec::new(),
-        }));
+    into.origins.extend(
+        (1..)
+            .take(rows.rows())
+            .map(|row| Origin::of_object(&name, modified, row)),
+    );
     Ok(u64::try_from(rows.rows()).unwrap_or(u64::MAX))
 }

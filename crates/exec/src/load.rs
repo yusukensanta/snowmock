@@ -29,8 +29,8 @@ use snowmock_core::{SfError, SfResult, SfType, civil};
 use crate::session_formats::{OWN_TEXT, SessionFormats};
 use crate::{format_funcs, ltz};
 
-pub use crate::variant::json::BrokenFile;
 use crate::variant::json::{self, Duplicates, Json};
+pub use crate::variant::json::{BrokenFile, Readable};
 
 /// How a staged file is compressed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -634,34 +634,48 @@ pub fn is_json_null(text: &str, nested: bool) -> bool {
     }
 }
 
+impl JsonFormat {
+    fn duplicates(self) -> Duplicates {
+        if self.allow_duplicate {
+            Duplicates::KeepLast
+        } else {
+            Duplicates::Reject
+        }
+    }
+
+    fn record(self, value: Json) -> JsonRecord {
+        JsonRecord(if self.strip_null_values {
+            without_nulls(value)
+        } else {
+            value
+        })
+    }
+}
+
 /// Splits the text of a JSON file into records: the values in it, one after
 /// another.
 ///
 /// # Errors
 /// [`BrokenFile`] for the first value that is not JSON.
 pub fn json(text: &str, format: JsonFormat) -> Result<Vec<JsonRecord>, BrokenFile> {
-    let duplicates = if format.allow_duplicate {
-        Duplicates::KeepLast
-    } else {
-        Duplicates::Reject
-    };
-    let mut records = Vec::new();
-    for value in json::records(text, duplicates)? {
-        match value {
-            Json::Array(items) if format.strip_outer_array => records.extend(items),
-            value => records.push(value),
-        }
+    let values = json::records(text, format.duplicates(), format.strip_outer_array)?;
+    Ok(values.into_iter().map(|v| format.record(v)).collect())
+}
+
+/// [`json`] for a `COPY` that goes on after an error.
+#[must_use]
+pub fn json_all(text: &str, format: JsonFormat) -> Readable<JsonRecord> {
+    let Readable {
+        values,
+        first,
+        broken,
+    } = json::records_all(text, format.duplicates(), format.strip_outer_array);
+    let values = values.into_iter().map(|(row, v)| (row, format.record(v)));
+    Readable {
+        values: values.collect(),
+        first,
+        broken,
     }
-    Ok(records
-        .into_iter()
-        .map(|value| {
-            JsonRecord(if format.strip_null_values {
-                without_nulls(value)
-            } else {
-                value
-            })
-        })
-        .collect())
 }
 
 /// The rows of a file whose records are objects (Parquet), by column.
@@ -697,13 +711,21 @@ impl Columns {
         let Some(first) = self.moments[at].first() else {
             return Ok(values.clone());
         };
-        if !matches!(to, SfType::Varchar { .. }) {
+        let reads = match to {
+            SfType::Varchar { .. } => false,
+            SfType::Date
+            | SfType::Time { .. }
+            | SfType::TimestampNtz { .. }
+            | SfType::TimestampLtz { .. }
+            | SfType::TimestampTz { .. } => formats.reads(),
+            _ => return Ok(values.clone()),
+        };
+        if reads {
             let own = |text: &String| format!("{OWN_TEXT}{text}");
-            return Ok(if formats.reads() {
-                values.iter().map(|v| v.as_ref().map(own)).collect()
-            } else {
-                values.clone()
-            });
+            return Ok(values.iter().map(|v| v.as_ref().map(own)).collect());
+        }
+        if !matches!(to, SfType::Varchar { .. }) {
+            return Ok(values.clone());
         }
         let name = &self.names[at];
         let (typed, in_utc) = one_type("", name, first)?;

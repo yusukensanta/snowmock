@@ -1,10 +1,11 @@
 //! A `COPY INTO <table>` that goes on after an error (`ON_ERROR`), or that
-//! only looks for errors (`VALIDATION_MODE`), for CSV files.
+//! only looks for errors (`VALIDATION_MODE`, for CSV files).
 //!
 //! Without them the first error ends the statement, so `stage_exec.rs` can
 //! leave the conversion of values to one `INSERT`. Here each file is checked
 //! before anything is written: the reader goes on after a record that it
-//! can't read, and the engine says which texts their columns don't take. What
+//! can't read, and the engine says which texts their columns don't take, or
+//! for which records the expressions of a transformation fail. What
 //! is left goes the same way as without errors. What counts as an error, the
 //! limits and the results are recorded (2026-12-25, `docs/internals/stages.md`).
 
@@ -12,15 +13,15 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use snowmock_catalog::LoadedFile;
 use snowmock_core::{SfError, SfResult, SfType, Value};
-use snowmock_exec::{ColumnSpec, HeldColumn, SessionFormats, load, refused};
-use snowmock_sql::Compiled;
+use snowmock_exec::{ColumnSpec, HeldColumn, OWN_TEXT, Refused, SessionFormats, load, refused};
 use snowmock_sql::stage::{CopyInto, OptionValue};
+use snowmock_sql::{Compiled, ObjName};
 use snowmock_storage::stage::StageStore;
 
 use super::{
-    FileFormat, FileLoad, Loading, Origin, Picked, Plan, RECORDS, Selected, Source, Stage, column,
-    column_text, copy_output, csv_rows, invalid, number, quoted, remote_file_not_found,
-    semi_structured, text,
+    FileFormat, FileLoad, Loading, Origin, Picked, Plan, RECORDS, ROW, Selected, Source, Stage,
+    column, column_text, copy_output, csv_rows, inserted_items, invalid, number, push_objects,
+    quoted, records_from, remote_file_not_found, semi_structured, text,
 };
 use crate::catalog_exec::{CatalogExec, Output};
 
@@ -117,7 +118,8 @@ pub(super) struct Failure {
     pub(super) file: String,
     /// The line.
     pub(super) line: u64,
-    /// The position in the line.
+    /// The position in the line; 0 for a record that is an object, whose
+    /// number `line` is then, and for a string that a line break ends.
     pub(super) character: usize,
     /// The record's number in the file.
     pub(super) row: u64,
@@ -125,7 +127,8 @@ pub(super) struct Failure {
     pub(super) row_line: u64,
     /// Where the next record starts, or a place after the file's end.
     pub(super) next: (u64, usize),
-    /// The column, as [`column_text`] names it.
+    /// The column, as [`column_text`] names it; empty for the value of an
+    /// object, for which Snowflake gives no place.
     pub(super) column: String,
 }
 
@@ -183,7 +186,7 @@ pub(super) struct Summary {
 }
 
 /// A line, the position in it, and the column.
-type Place = (u64, usize, String);
+type Place = (u64, Option<(usize, String)>);
 
 impl Summary {
     /// A file that isn't there.
@@ -218,9 +221,10 @@ impl Summary {
             error,
         ];
         row.extend(match place {
-            Some((line, character, column)) => {
+            Some((line, Some((character, column)))) => {
                 [number(line), number(count(character)), text(column)]
             }
+            Some((line, None)) => [number(line), Value::Null, Value::Null],
             None => [Value::Null, Value::Null, Value::Null],
         });
         row
@@ -268,7 +272,8 @@ struct Checked {
     parsed: u64,
     /// How many of them are bad.
     seen: u64,
-    /// What is wrong, in the file's order.
+    /// What is wrong, in the file's order; of the values of a JSON file that
+    /// can't be read only the first.
     failures: Vec<Failure>,
 }
 
@@ -291,13 +296,21 @@ fn append(to: &mut Loading<'_>, from: Loading<'_>, keep: impl Fn(usize) -> bool)
         let kept = from.into_iter().enumerate().filter(|(at, _)| keep(*at));
         to.extend(kept.map(|(_, value)| value));
     }
+    for ((_, to), (_, from)) in to.fields.iter_mut().zip(from.fields) {
+        let kept = from.into_iter().enumerate().filter(|(at, _)| keep(*at));
+        to.extend(kept.map(|(_, value)| value));
+    }
     let kept = from.origins.into_iter().enumerate();
     let kept = kept.filter(|(at, _)| keep(*at));
     to.origins.extend(kept.map(|(_, origin)| origin));
 }
 
-/// Whether `error`, which reading a file gave, is about its header.
-fn wrong_header(job: &Job<'_>, error: &SfError) -> bool {
+/// Whether `error`, which reading a file gave, is about its header, or says
+/// that it is no Parquet file.
+fn unreadable(job: &Job<'_>, error: &SfError) -> bool {
+    if error.code == "100152" {
+        return true;
+    }
     let codes = [super::header::HEADER_CODE, "100014", "100065", "100066"];
     matches!(job.plan, Plan::ByName { .. }) && codes.contains(&error.code.as_str())
 }
@@ -313,6 +326,19 @@ fn null_error() -> SfError {
 /// The failure of the value of a row for the target column at `index`.
 fn failure(read: &Loading<'_>, (row, index): (usize, usize), error: SfError) -> Failure {
     let origin: &Origin = &read.origins[row];
+    if origin.line == 0 {
+        // Snowflake gives the record's number as the line, and nothing else.
+        return Failure {
+            error,
+            file: origin.file.to_string(),
+            line: origin.row,
+            character: 0,
+            row: origin.row,
+            row_line: origin.row,
+            next: origin.next,
+            column: String::new(),
+        };
+    }
     // A NULL is wrong for the record, not at its place.
     let start = (error.code != "100072").then(|| origin.starts.get(index));
     let (line, character) = start.flatten().copied().unwrap_or((origin.line, 1));
@@ -325,6 +351,47 @@ fn failure(read: &Loading<'_>, (row, index): (usize, usize), error: SfError) -> 
         row_line: origin.line,
         next: origin.next,
         column: column_text(read.column(index)),
+    }
+}
+
+/// The error of a text from a Parquet file that doesn't convert to `ty`, as
+/// Snowflake has it for a VARIANT.
+fn as_variant(error: SfError, value: Option<&str>, ty: SfType) -> SfError {
+    let Some(value) = value.filter(|_| !matches!(&*error.code, "100072" | "100074")) else {
+        return error;
+    };
+    let value = value.trim_start_matches(OWN_TEXT);
+    let to = match ty {
+        SfType::Number { .. } => "FIXED".to_string(),
+        SfType::Float => "REAL".to_string(),
+        ty => {
+            let name = ty.to_string();
+            name.split('(').next().unwrap_or_default().to_string()
+        }
+    };
+    let shown = if value.parse::<f64>().is_ok() {
+        value.to_string()
+    } else {
+        format!("\"{value}\"")
+    };
+    let message = format!("Failed to cast variant value {shown} to {to}");
+    SfError::new("100071", "22000", message)
+}
+
+/// The failure of a value of a JSON file that isn't JSON.
+fn broken_object(job: &Job<'_>, file: &str, found: &load::BrokenFile) -> Failure {
+    let broken = &found.broken;
+    let message = format!("Error parsing JSON: {}", broken.reason);
+    let columns: Vec<&str> = job.typed.iter().map(|(name, _)| *name).collect();
+    Failure {
+        error: SfError::new("100069", "22P02", message),
+        file: file.to_string(),
+        line: broken.line,
+        character: broken.character,
+        row: found.row + 1,
+        row_line: found.start,
+        next: FILE_END,
+        column: super::broken_column(job.plan, &columns).to_string(),
     }
 }
 
@@ -356,11 +423,6 @@ impl CatalogExec<'_> {
                  VALIDATION_MODE because VALIDATION_MODE does not support COPY with transform.",
             ));
         }
-        let what = if validation.is_some() {
-            "VALIDATION_MODE"
-        } else {
-            "ON_ERROR other than ABORT_STATEMENT"
-        };
         if validation.is_some() && job.copy.select.is_some() {
             return Err(SfError::new(
                 "002352",
@@ -388,46 +450,102 @@ impl CatalogExec<'_> {
                 format!("SQL compilation error:\nduplicate column name '{twice}'"),
             ));
         }
-        if !matches!(job.format, FileFormat::Csv(_)) {
-            return Err(SfError::not_supported(format!(
-                "{what} for files other than CSV"
-            )));
-        }
-        let computed = |s: &Source| matches!(s, Source::Expr(..));
-        if matches!(job.plan, Plan::Items(sources) if sources.iter().any(computed)) {
-            return Err(SfError::not_supported(format!(
-                "{what} with a transformation that computes values"
-            )));
+        if validation.is_some() && !matches!(job.format, FileFormat::Csv(_)) {
+            return Err(SfError::not_supported(
+                "VALIDATION_MODE for files other than CSV",
+            ));
         }
         Ok(())
     }
 
     /// Reads `file` into `into`, which is empty, and looks for its errors.
     fn check_file(
-        &self,
+        &mut self,
         job: &Job<'_>,
         file: &Selected,
         stages: &StageStore,
         into: &mut Loading<'_>,
     ) -> SfResult<Checked> {
-        let FileFormat::Csv(csv) = job.format else {
-            return Err(SfError::internal("a CSV file"));
-        };
         let path = job.stage.path(&file.file);
-        let content = load::text(path, stages.read(&file.file.key)?, csv.compression)?;
-        let mut failures = Vec::new();
         let origin = (path, file.file.last_modified);
-        let parsed = csv_rows(origin, &content, csv, job.plan, into, &mut |failure| {
-            failures.push(failure);
-            Ok(())
-        })?;
+        let bytes = stages.read(&file.file.key)?;
+        let mut failures = Vec::new();
+        // The broken values of a JSON file, of which `failures` gets one.
+        let mut unread = 0;
+        let mut content = String::new();
         let mut by_row: BTreeMap<usize, Vec<Failure>> = BTreeMap::new();
-        for index in 0..into.columns.len() {
-            self.check_column(into, index, &mut by_row)?;
+        let parsed = match job.format {
+            FileFormat::Csv(csv) => {
+                content = load::text(path, bytes, csv.compression)?;
+                csv_rows(origin, &content, csv, job.plan, into, &mut |failure| {
+                    failures.push(failure);
+                    Ok(())
+                })?
+            }
+            FileFormat::Json(json) => {
+                let text = load::text(path, bytes, json.compression)?;
+                let read = load::json_all(&text, *json);
+                let records = read.values.iter().map(|(row, record)| (*row, record));
+                push_objects(origin, records, job.plan, into);
+                failures.extend(read.first.iter().map(|b| broken_object(job, path, b)));
+                unread = read.broken;
+                count(read.values.len()) + unread
+            }
+            FileFormat::Parquet(options) => {
+                let rows = super::parquet::copy_rows(
+                    origin,
+                    bytes,
+                    *options,
+                    (job.plan, job.typed),
+                    &job.formats,
+                    into,
+                )?;
+                // Columns that are only text come without them.
+                if into.origins.is_empty() {
+                    let name: std::rc::Rc<str> = path.into();
+                    let origins = (1..=rows).map(|row| Origin::of_object(&name, origin.1, row));
+                    into.origins.extend(origins);
+                }
+                rows
+            }
+        };
+        let texts = match job.format {
+            FileFormat::Csv(_) => {
+                let computed = |s: &Source| matches!(s, Source::Expr(..));
+                !matches!(job.plan, Plan::Items(sources) if sources.iter().any(computed))
+            }
+            FileFormat::Json(_) => false,
+            FileFormat::Parquet(_) => super::as_text(job.plan, job.format, job.typed),
+        };
+        if texts {
+            for index in 0..into.columns.len() {
+                self.check_column(into, index, &mut by_row)?;
+            }
+        } else if !into.origins.is_empty() {
+            for (index, mut refused) in self.refused_records(job, into)? {
+                // A field that is no JSON is told as without a transformation.
+                if refused.error.code == "100069"
+                    && let Plan::Items(sources) = job.plan
+                    && let Source::Field(_) = sources[index]
+                    && let Some(value) = &into.cells[index][refused.row]
+                {
+                    refused.error.message = format!("Error parsing JSON: {value}");
+                }
+                // Text of a Parquet file beside values.
+                let ty = job.typed[index].1;
+                if into.parquet
+                    && !semi_structured(ty)
+                    && let Some(value) = into.cells[index].get(refused.row)
+                {
+                    refused.error = as_variant(refused.error, value.as_deref(), ty);
+                }
+                let failure = failure(into, (refused.row, index), refused.error);
+                by_row.entry(refused.row).or_default().push(failure);
+            }
         }
         check_unnamed(into, &mut by_row);
         let bad: BTreeSet<usize> = by_row.keys().copied().collect();
-        let seen = count(failures.len() + bad.len());
+        let seen = unread.max(count(failures.len())) + count(bad.len());
         for mut found in by_row.into_values() {
             // The length of a string counts only in a record that is right
             // otherwise.
@@ -446,6 +564,39 @@ impl CatalogExec<'_> {
             parsed,
             seen,
             failures,
+        })
+    }
+
+    /// The values that the INSERT of these records would fail on.
+    fn refused_records(
+        &mut self,
+        job: &Job<'_>,
+        read: &Loading<'_>,
+    ) -> SfResult<Vec<(usize, Refused)>> {
+        let held = self.held_records((job.plan, job.typed), &read.cells, read, true)?;
+        let from = records_from(job.copy.alias.as_deref());
+        let binds = self.binds;
+        let exec = self.with_held(binds, vec![held]);
+        let texts = exec.text_items(job.plan, job.typed, &from)?;
+        let mut items = inserted_items(job.plan, job.typed, (read.objects(), read.parquet), &texts);
+        items.push(quoted(ROW));
+        let sql = format!("SELECT {} FROM {from}", items.join(", "));
+        let Compiled::Query(query) = snowmock_sql::compile(&sql)? else {
+            return Err(SfError::internal("the items of a COPY are no query"));
+        };
+        let table = read.table;
+        let table = ObjName(vec![
+            table.database.clone(),
+            table.schema.clone(),
+            table.name.clone(),
+        ]);
+        let columns: Vec<String> = read.columns.iter().map(|c| (*c).to_string()).collect();
+        exec.refused_by(&table, &columns, &query).map_err(|e| {
+            // The numbers of the rows beside an aggregate.
+            if e.code == "000979" {
+                return SfError::not_supported("ON_ERROR with an aggregate in the transformation");
+            }
+            e
         })
     }
 
@@ -491,6 +642,12 @@ impl CatalogExec<'_> {
             }
         }
         for (row, error) in found {
+            // The values of a Parquet file are VARIANT on Snowflake.
+            let error = if read.objects() {
+                as_variant(error, values[row].as_deref(), target.ty)
+            } else {
+                error
+            };
             let failure = failure(read, (row, index), error);
             by_row.entry(row).or_default().push(failure);
         }
@@ -518,11 +675,16 @@ impl CatalogExec<'_> {
             let mut read = into.empty();
             let checked = match self.check_file(job, &file, stages, &mut read) {
                 // Then the file can't be read at all.
-                Err(e) if wrong_header(job, &e) => {
+                Err(e) if unreadable(job, &e) => {
                     keys.push(file.file.key);
                     // One that ends in an enclosure has no text (recorded).
-                    let told = e.code == super::header::HEADER_CODE;
+                    let told = [super::header::HEADER_CODE, "100152"].contains(&&*e.code);
                     let error = if told { e.message } else { String::new() };
+                    // Nor the advice of a statement that ends (recorded).
+                    let error = match error.split_once("\n  Row 0 ") {
+                        Some((error, _)) => error.to_string(),
+                        None => error,
+                    };
                     let summary = Summary::unreadable(error);
                     done.push((file.shown, FileLoad::Checked(summary)));
                     continue;
@@ -534,7 +696,8 @@ impl CatalogExec<'_> {
             let failed = (checked.seen > 0 && good == 0)
                 || (on_error != OnError::Continue && checked.seen >= limit);
             let first = checked.failures.into_iter().next().map(|f| {
-                let place = (f.line, f.character, f.column);
+                let place = (!f.column.is_empty()).then_some((f.character, f.column));
+                let place = (f.line, place);
                 (f.error.message, Some(place))
             });
             let summary = Summary {
@@ -1158,15 +1321,257 @@ mod tests {
         assert_eq!(rows[0][1..6], ["LOADED", "3", "3", "3", "0"]);
         let rows = f.texts(&sql("'quote.csv'", all));
         assert_eq!(rows[0][9], "\"LT\"[\"$2\":2]");
-        // Not supported yet.
-        for sql in [
-            sql("'bad.csv'", "(a) FROM (SELECT $1 + 1 FROM @s/f/)"),
-            "COPY INTO lt FROM @s/f/ FILE_FORMAT = (TYPE = JSON) MATCH_BY_COLUMN_NAME = \
-             CASE_INSENSITIVE ON_ERROR = CONTINUE"
-                .to_string(),
+    }
+
+    #[test]
+    fn computed_values_are_checked_row_by_row() {
+        let f = fixture();
+        f.run("create table n (a int, b varchar(5), c int)");
+        let bad = |table: &str, items: &str, on_error: &str| {
+            let sql = format!(
+                "COPY INTO {table} FROM (SELECT {items} FROM @s/f/) FILES = ('bad.csv') {CSV} \
+                 ON_ERROR = {on_error} FORCE = TRUE"
+            );
+            f.texts(&sql)[0][1..].join("|")
+        };
+        let first = "Numeric value 'x' is not recognized|2|1|\"N\"[\"A\":1]";
+        assert_eq!(
+            bad("n", "$1::INT, $2, LENGTH($2)", "CONTINUE"),
+            format!("PARTIALLY_LOADED|5|3|5|2|{first}")
+        );
+        assert_eq!(
+            f.texts("select a, c from n order by a"),
+            [["11", "3"], ["14", "4"], ["15", "4"]]
+        );
+        let first = "Numeric value 'x' is not recognized|2|1|\"LT\"[\"A\":1]";
+        let dates = "$1::INT, $2, TO_DATE($3)";
+        assert_eq!(
+            bad("lt", dates, "CONTINUE"),
+            format!("PARTIALLY_LOADED|5|2|5|3|{first}")
+        );
+        assert_eq!(
+            bad("lt", dates, "SKIP_FILE"),
+            format!("LOAD_FAILED|5|0|1|3|{first}")
+        );
+        // What is used twice is computed once, below the rest.
+        f.run("truncate table n");
+        let twice = "$1::INT + 1, $2, ($1::INT + 1) * 2 + LENGTH($2)";
+        let first = "Numeric value 'x' is not recognized|2|1|\"N\"[\"A\":1]";
+        assert_eq!(
+            bad("n", twice, "CONTINUE"),
+            format!("PARTIALLY_LOADED|5|3|5|2|{first}")
+        );
+        assert_eq!(
+            f.texts("select a, c from n order by a"),
+            [["12", "27"], ["15", "34"], ["16", "36"]]
+        );
+        // A cast that finds a string too long isn't the column.
+        f.run("truncate table n");
+        let row = bad("n", "1, $2::VARCHAR(4), 1", "CONTINUE");
+        assert!(row.contains("|String 'toolongvalue' is"), "{row}");
+        // An aggregate has no rows to leave out.
+        let sql =
+            format!("COPY INTO lt (a) FROM (SELECT MAX($1) FROM @s/f/) {CSV} ON_ERROR = CONTINUE");
+        assert_eq!(f.error(&sql).code, "SNOWMOCK-0001");
+    }
+
+    #[test]
+    fn json_files_go_on_after_errors() {
+        let f = Fixture::new();
+        let by_name = "MATCH_BY_COLUMN_NAME = CASE_INSENSITIVE";
+        let cast = |value: &str, ty: &str| {
+            format!("Failed to cast variant value {value} to {ty}|1|NULL|NULL")
+        };
+        let nodate = "{\"a\":\"nodate\"}\n{\"a\":\"2026-01-01\"}";
+        for (content, columns, options, result) in [
+            (
+                "{\"a\":1}\n{bad}\n{\"a\":3}\n{\"a\":4}",
+                "v variant",
+                "",
+                "PARTIALLY_LOADED|4|3|4|1|Error parsing JSON: misplaced }|2|5|V".to_string(),
+            ),
+            (
+                "{\"a\":1} {\"a\":} {\"a\":3}\n{\"a\":4}",
+                "v variant",
+                "",
+                "PARTIALLY_LOADED|4|3|4|1|Error parsing JSON: misplaced }|1|14|V".into(),
+            ),
+            (
+                "{\"a\":7}\n{\"a\":8\n",
+                "v variant",
+                "",
+                "PARTIALLY_LOADED|2|1|2|1|Error parsing JSON: incomplete object value|3|1|V".into(),
+            ),
+            (
+                "[{\"a\":1},{\"a\":\"x\"},{\"a\":3}]",
+                "a int",
+                "STRIP",
+                "PARTIALLY_LOADED|3|2|3|1|Failed to cast variant value \"x\" to FIXED|2|NULL|NULL"
+                    .into(),
+            ),
+            (
+                "{\"a\":\"toolong\"}\n{\"a\":\"ok\"}",
+                "a varchar(3)",
+                by_name,
+                "PARTIALLY_LOADED|2|1|2|1|User character length limit (3) exceeded by string \
+                 'toolong'|1|NULL|NULL"
+                    .into(),
+            ),
+            (
+                nodate,
+                "a date",
+                by_name,
+                format!("PARTIALLY_LOADED|2|1|2|1|{}", cast("\"nodate\"", "DATE")),
+            ),
+            (
+                nodate,
+                "a boolean",
+                by_name,
+                format!("LOAD_FAILED|2|0|2|2|{}", cast("\"nodate\"", "BOOLEAN")),
+            ),
+            (
+                nodate,
+                "a float",
+                by_name,
+                format!("LOAD_FAILED|2|0|2|2|{}", cast("\"nodate\"", "REAL")),
+            ),
+            (
+                "{\"b\":1}\n{\"a\":null}\n{\"a\":2}",
+                "a int not null",
+                by_name,
+                "PARTIALLY_LOADED|3|1|3|2|NULL result in a non-nullable column|1|NULL|NULL".into(),
+            ),
+            (
+                "{\"a\":{\"k\":1}}\n{\"a\":12345}\n{\"a\":2}",
+                "a number(3,0)",
+                by_name,
+                format!("PARTIALLY_LOADED|3|1|3|2|{}", cast("{\"k\":1}", "FIXED")),
+            ),
         ] {
-            assert_eq!(f.error(&sql).code, "SNOWMOCK-0001", "{sql}");
+            f.run(&format!("create or replace table j ({columns})"));
+            f.put("PUT file:///x @s OVERWRITE = TRUE", "x.json", content);
+            let (options, strip) = match options {
+                "STRIP" => (by_name, "STRIP_OUTER_ARRAY = TRUE"),
+                options => (options, ""),
+            };
+            let rows = f.texts(&format!(
+                "COPY INTO j FROM @s FILE_FORMAT = (TYPE = JSON {strip}) {options} ON_ERROR = CONTINUE"
+            ));
+            assert_eq!(rows[0][1..].join("|"), result, "{content} {columns}");
         }
+    }
+
+    #[test]
+    fn broken_json_is_left_out() {
+        let f = Fixture::new();
+        // A string that a line break ends has its place at position 0, and
+        // what `null` is for a comma is a row.
+        f.run("create or replace table j (v variant)");
+        let copy =
+            "COPY INTO j FROM @s FORCE = TRUE FILE_FORMAT = (TYPE = JSON) ON_ERROR = CONTINUE";
+        f.put(
+            "PUT file:///x @s OVERWRITE = TRUE",
+            "x.json",
+            "\"x\n1,,{\"a\":4}",
+        );
+        assert_eq!(
+            f.texts(copy)[0][1..].join("|"),
+            "PARTIALLY_LOADED|4|3|4|1|Error parsing JSON: unterminated string|2|0|V"
+        );
+        assert_eq!(
+            f.texts("select to_json(v) from j"),
+            [["1"], ["null"], ["{\"a\":4}"]]
+        );
+        // What snowmock can't read is no error of the file, alone or not.
+        f.run("create or replace table j (t timestamp_ntz)");
+        for content in [
+            "{\"t\":99999999999999999}",
+            "{\"t\":1}\n{\"t\":99999999999999999}\n{\"t\":\"x\"}",
+        ] {
+            f.put("PUT file:///x @s OVERWRITE = TRUE", "x.json", content);
+            let e = f.error(&format!("{copy} MATCH_BY_COLUMN_NAME = CASE_INSENSITIVE"));
+            assert_eq!(e.code, "SNOWMOCK-0001", "{content}");
+        }
+        // With a transformation a broken value is in `$1`.
+        f.run("create or replace table j (a int, b int)");
+        f.put(
+            "PUT file:///x @s/t",
+            "x.json",
+            "{\"a\":\"x\",\"b\":1}\n{\"a\":9,\"b\":2}\n{\"a\":8",
+        );
+        let sql = "COPY INTO j FROM (SELECT $1:a::INT, $1:b::INT FROM @s/t) \
+                   FILE_FORMAT = (TYPE = JSON) FORCE = TRUE ON_ERROR = ";
+        let rows = f.texts(&format!("{sql}CONTINUE"));
+        assert_eq!(rows[0][1..6], ["PARTIALLY_LOADED", "3", "1", "3", "2"]);
+        assert_eq!(f.texts("select a, b from j"), [["9", "2"]]);
+        assert_eq!(
+            f.texts(&format!("{sql}SKIP_FILE"))[0][1..6],
+            ["LOAD_FAILED", "3", "0", "1", "2"]
+        );
+    }
+
+    #[test]
+    fn parquet_files_go_on_after_errors() {
+        let f = Fixture::new();
+        f.run("create table p (a varchar, b varchar, c varchar)");
+        f.run(
+            "insert into p values ('1', 'ab', '2026-01-01'), ('x', 'cd', '2026-01-01'), \
+             ('3', 'toolong', '2026-01-01'), ('4', 'ef', 'nodate'), ('5', 'gh', '2026-01-05')",
+        );
+        f.run("COPY INTO @s/x.parquet FROM p FILE_FORMAT = (TYPE = PARQUET) HEADER = TRUE SINGLE = TRUE");
+        f.run("create table q (a int, b varchar(3), c date)");
+        let first = "Failed to cast variant value \"x\" to FIXED|2|NULL|NULL";
+        let by_name = "@s FILE_FORMAT = (TYPE = PARQUET) MATCH_BY_COLUMN_NAME = CASE_INSENSITIVE";
+        let items = "(SELECT $1:A, $1:B, $1:C FROM @s) FILE_FORMAT = (TYPE = PARQUET)";
+        for (from, on_error, result) in [
+            (by_name, "CONTINUE", "PARTIALLY_LOADED|5|2|5|3"),
+            (by_name, "SKIP_FILE", "LOAD_FAILED|5|0|1|3"),
+            (items, "CONTINUE", "PARTIALLY_LOADED|5|2|5|3"),
+        ] {
+            f.run("truncate table q");
+            let rows = f.texts(&format!("COPY INTO q FROM {from} ON_ERROR = {on_error}"));
+            assert_eq!(
+                rows[0][1..].join("|"),
+                format!("{result}|{first}"),
+                "{from} {on_error}"
+            );
+        }
+        assert_eq!(f.texts("select a from q order by a"), [["1"], ["5"]]);
+        // Values of its records, alone and beside columns that are read as text.
+        f.run("create or replace table qv (a int, b variant)");
+        let items =
+            |items: &str| format!("(SELECT {items} FROM @s) FILE_FORMAT = (TYPE = PARQUET)");
+        for (from, result) in [
+            (by_name.to_string(), "PARTIALLY_LOADED|5|4|5|1"),
+            (items("$1:A, $1:B"), "PARTIALLY_LOADED|5|4|5|1"),
+            (items("$1:A::INT + 1, $1"), "PARTIALLY_LOADED|5|4|5|1"),
+        ] {
+            f.run("truncate table qv");
+            let rows = f.texts(&format!("COPY INTO qv FROM {from} ON_ERROR = CONTINUE"));
+            assert_eq!(
+                rows[0][1..].join("|"),
+                format!("{result}|{first}"),
+                "{from}"
+            );
+            assert_eq!(f.texts("select count(b) from qv"), [["4"]], "{from}");
+        }
+        f.run("create or replace table whole (v variant)");
+        let whole = "COPY INTO whole FROM @s FILE_FORMAT = (TYPE = PARQUET) ON_ERROR = SKIP_FILE";
+        assert_eq!(f.texts(whole)[0][1..6], ["LOADED", "5", "5", "1", "0"]);
+        assert_eq!(
+            f.texts("select v:A::varchar from whole where v:B = 'cd'"),
+            [["x"]]
+        );
+        f.put("PUT file:///x @s/no", "x.csv", "1,a\n");
+        let from = by_name.replace("@s", "@s/no");
+        let rows = f.texts(&format!("COPY INTO q FROM {from} ON_ERROR = CONTINUE"));
+        assert_eq!(rows[0][1..6], ["LOAD_FAILED", "0", "0", "1", "1"]);
+        assert!(rows[0][6].starts_with("Error parsing the parquet file: Invalid:"));
+        assert!(rows[0][6].ends_with("this is not a parquet file."));
+        let e = f.error(&format!(
+            "COPY INTO q FROM {by_name} VALIDATION_MODE = RETURN_ERRORS"
+        ));
+        assert_eq!(e.code, "002353");
     }
 
     #[test]
