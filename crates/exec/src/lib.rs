@@ -38,6 +38,7 @@ mod events;
 mod exact_statistics;
 mod format_funcs;
 mod formats;
+mod generator;
 mod grand_totals;
 mod guard;
 mod guarded_filter;
@@ -66,6 +67,7 @@ mod plan_widths;
 mod recursive_types;
 mod round_types;
 mod scalar_subqueries;
+mod seeded;
 mod sequence;
 mod set_numbers;
 mod shift;
@@ -812,6 +814,8 @@ fn context(
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
     ctx.register_expr_planner(Arc::new(branches::Planner::new()))
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
+    ctx.register_relation_planner(Arc::new(generator::Planner))
+        .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
     ctx.register_relation_planner(Arc::new(unique_keys::Planner))
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
     register_aggregates(&mut ctx)?;
@@ -820,6 +824,7 @@ fn context(
         .chain(iff::functions())
         .chain(lazy::functions())
         .chain(number_funcs::functions())
+        .chain(seeded::functions())
         .chain(sized::functions())
         .chain(widen::functions())
         .chain([
@@ -1040,6 +1045,10 @@ async fn plan(
         .and_then(format_funcs::with_fractions)
         .and_then(|p| as_text::exact_cells(p, columns, &types))
         .map_err(|e| engine_error(&e))?;
+    if seeded::counts_in(sql) {
+        let options = state.config_mut().options_mut();
+        options.execution.target_partitions = 1;
+    }
     Ok(DataFrame::new(state, plan))
 }
 

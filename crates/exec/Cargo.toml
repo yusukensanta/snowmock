@@ -17,6 +17,7 @@ datafusion.workspace = true
 arrow.workspace = true
 tokio.workspace = true
 async-trait.workspace = true
+parking_lot = "0.13" # the version of the engine, whose traits name its lock
 flate2 = "1.1.11"
 
 [lints]

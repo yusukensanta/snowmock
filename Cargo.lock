@@ -3105,6 +3105,7 @@ dependencies = [
  "async-trait",
  "datafusion",
  "flate2",
+ "parking_lot",
  "snowmock-catalog",
  "snowmock-core",
  "snowmock-sql",
