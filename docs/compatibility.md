@@ -188,7 +188,7 @@ These recorded behaviours are easy to get wrong, so each is listed here with the
   - A number literal takes the smallest type for its value: `1.50` is `NUMBER(2,1)`, `1e2` is `NUMBER(3,0)`.
   - `10 / 4` is `2.500000` (`NUMBER(8,6)`): division is never integer division, and it rounds half away from zero.
   - When the two scales differ, a sum has at least three digits before the point: `1.5 + 1` is `NUMBER(4,1)`. This isn't in the documentation.
-  - Division or modulo by zero fails with `100051`.
+  - Division or modulo by zero fails with `100051`. Up to v0.14.13 that of a `FLOAT` gave `inf` or `NaN`.
   - A recursive CTE's number column is `NUMBER(38,s)` at the anchor's scale (#163); a `UNION`, `INTERSECT` or `EXCEPT` number column holds every branch's type (`select 1 union all select 1.5` is `NUMBER(2,1)`, #165). A recursive CTE's string columns have the longest of the anchor's and the step's length, `VARCHAR(134217728)` when the step grows them, and its columns are `NOT NULL` unless a term's may be (#165). Known gaps: a recursive CTE's number column always widens to 38 digits, and its string length is a guess where the step's function has no length in the engine (see [arithmetic](internals/arithmetic.md)).
 - **`IFF`** (#150); see [conditional-expressions](internals/conditional-expressions.md):
   - Two numbers give the larger scale and the larger number of digits before the point (`IFF(c, 1, 1.5)` is `NUMBER(2,1)`); two strings the longer length; a string and a `NULL` give `VARCHAR(134217728)`.
