@@ -14,15 +14,15 @@ use std::ops::ControlFlow;
 
 use sqlparser::ast::{
     ExcludeSelectItem, Expr, Ident, IdentWithAlias, ObjectName, Query, RenameSelectItem, Select,
-    SelectItem, SelectItemQualifiedWildcardKind, SetExpr, SetQuantifier, TableAlias, TableFactor,
-    TableWithJoins, Visit, VisitMut, Visitor, WildcardAdditionalOptions,
+    SelectItem, SelectItemQualifiedWildcardKind, SetExpr, TableAlias, TableFactor, TableWithJoins,
+    Visit, VisitMut, Visitor, WildcardAdditionalOptions,
 };
 
 use snowmock_catalog::show::like_matches;
 
 use crate::default_value::EngineExpr;
 use crate::names::ObjName;
-use crate::query::call;
+use crate::query::{call, is_by_name};
 
 /// The engine function that hands out a sequence's values. Its arguments are
 /// the sequence's database, schema and name as string literals.
@@ -106,7 +106,7 @@ pub(crate) fn shorten<T: VisitMut>(node: &mut T, short: &dyn Fn(&ObjName) -> Opt
 }
 
 /// The engine's SQL for a call of [`NEXTVAL_FUNCTION`] with `names`: a
-/// sequence's three, or a table's three and a column's for the sequence of an
+/// sequence's three, or what says which column of which table it is, for an
 /// `AUTOINCREMENT` / `IDENTITY` column. The names are written as literals
 /// that the engine reads back unchanged, whatever characters they have.
 #[must_use]
@@ -159,7 +159,12 @@ fn renamed(has: bool, alias: Option<&TableAlias>) -> bool {
 
 /// The table functions that are known to have no column `NEXTVAL`. Another
 /// one, such as `RESULT_SCAN`, can have it.
-const WITHOUT_NEXTVAL: &[&str] = &["GENERATOR", "FLATTEN", "SPLIT_TO_TABLE"];
+const WITHOUT_NEXTVAL: &[&str] = &[
+    "GENERATOR",
+    "FLATTEN",
+    "SPLIT_TO_TABLE",
+    "STRTOK_SPLIT_TO_TABLE",
+];
 
 /// The canonical text of an identifier.
 fn canonical(id: &Ident) -> String {
@@ -233,12 +238,7 @@ impl Finder<'_> {
                     parts.push(left);
                     // The names are the first query's, or both's `BY NAME`
                     // (recorded 2026-12-25).
-                    if matches!(
-                        set_quantifier,
-                        SetQuantifier::ByName
-                            | SetQuantifier::AllByName
-                            | SetQuantifier::DistinctByName
-                    ) {
+                    if is_by_name(*set_quantifier) {
                         parts.push(right);
                     }
                     false

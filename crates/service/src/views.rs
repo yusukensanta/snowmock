@@ -96,6 +96,9 @@ impl Drop for Expanded {
 /// Puts views into queries.
 pub(crate) struct Views<'a> {
     pub store: &'a dyn MetadataStore,
+    /// The table that the statement changes. It is loaded already, so it stays
+    /// a table also when it has another name in the catalog by now.
+    pub target: Option<&'a Full>,
     /// How many views were read so far: one for each view a query names,
     /// for each query worked through.
     pub count: usize,
@@ -129,7 +132,7 @@ impl Views<'_> {
                 continue;
             }
             // A table and a view can have one name here; the table is read.
-            if self.store.table(database, schema, table)?.is_some() {
+            if self.target == Some(&name) || self.store.table(database, schema, table)?.is_some() {
                 continue;
             }
             let Some(view) = object(self.store, &name)? else {

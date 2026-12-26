@@ -21,7 +21,8 @@ use sqlparser::ast::{
 use sqlparser::tokenizer::Span;
 
 use crate::query::{
-    ColumnsOf, HIDDEN, canon_ident, column_name, column_ref, parts, refers_to, repeat_name,
+    ColumnsOf, HIDDEN, canon_ident, column_name, column_ref, is_by_name, parts, refers_to,
+    repeat_name,
 };
 
 /// `002028` when `query` names a column that a subquery, a CTE or its own
@@ -103,6 +104,18 @@ impl Columns {
             self.add(name, *repeated);
         }
         self.open |= other.open;
+    }
+
+    /// Adds the columns that only the right side of a set operation `BY NAME` has.
+    /// Neither side can have a name twice (recorded 2026-12-26).
+    fn join_by_name(&mut self, right: Self) -> SfResult<()> {
+        let mut names = self.names.iter().chain(&right.names);
+        if let Some((name, _)) = names.find(|(_, repeated)| **repeated) {
+            return Err(fail(name));
+        }
+        self.names.extend(right.names);
+        self.open |= right.open;
+        Ok(())
     }
 
     fn find(&self, name: &str) -> Found {
@@ -348,13 +361,21 @@ impl Check<'_> {
     ) -> SfResult<Columns> {
         let columns = match body {
             SetExpr::Select(select) => return self.select(select, order_by),
-            // The names are those of the left side.
-            SetExpr::SetOperation { left, right, .. } => {
-                let columns = self.body(left, None, None)?;
+            // The names are those of the left side, or of both.
+            SetExpr::SetOperation {
+                left,
+                right,
+                set_quantifier,
+                ..
+            } => {
+                let mut columns = self.body(left, None, None)?;
                 if let Some(alias) = recursive {
                     self.define(alias, &columns);
                 }
-                self.body(right, None, None)?;
+                let right = self.body(right, None, None)?;
+                if is_by_name(*set_quantifier) {
+                    columns.join_by_name(right)?;
+                }
                 columns
             }
             SetExpr::Query(query) => self.query(query, None)?,

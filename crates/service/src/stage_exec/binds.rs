@@ -50,6 +50,7 @@ impl Service {
             turn: Cell::new(None),
             held: RefCell::default(),
             staging: Some(Staging::new(&session.user, &self.stages, Mode::Execute)),
+            texts: snowmock_exec::Texts::Session,
         };
         let stage = exec.stage(&location, &session.user, "INSERT")?;
         let FileFormat::Csv(format) = file_format(&exec.format_of(None, &stage)?)? else {
