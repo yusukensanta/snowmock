@@ -39,8 +39,6 @@ invalid identifier 'B.ID'
 
 > SELECT a.x, o.s FROM ~g1 a, ~g2 b, LATERAL (SELECT * FROM (SELECT COUNT(*) s FROM ~g3 c WHERE c.id = a.id) q) o ORDER BY 1, 2
 [{"S":1,"X":10},{"S":1,"X":10},{"S":1,"X":20},{"S":1,"X":20},{"S":0,"X":70},{"S":0,"X":70}]
-snowmock: ERR 904 42000 SQL compilation error: error line 0 at position 0
-invalid identifier 'C.ID'
 
 > SELECT b.y, a.x, o.z FROM ~g1 a JOIN LATERAL (SELECT q.z FROM (SELECT * FROM ~g3 b WHERE b.id = a.id) q) o, ~g2 b ORDER BY 1, 2, 3
 [{"X":10,"Y":1,"Z":5},{"X":20,"Y":1,"Z":6},{"X":10,"Y":3,"Z":5},{"X":20,"Y":3,"Z":6}]
