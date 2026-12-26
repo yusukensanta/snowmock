@@ -529,8 +529,6 @@ def test_using_and_natural_joins_merge_the_key(cur):
         # Snowflake's own error for it, recorded in #354.
         ("select id from orders for update", 2, "Unsupported feature 'FOR UPDATE clause'."),
         # snowmock's code isn't a number, which the connector shows as 000013.
-        ("select count(*) from orders sample (0)", 13, "SAMPLE"),
-        ("select count(*) from orders sample (1 rows)", 13, "SAMPLE"),
         ("select count(*) from orders at(offset => -3600)", 13, "Time Travel"),
         ("select count(*) from orders before(statement => '01b1c1c1-0000-0000-0000-000000000000')", 13, "Time Travel"),
         ("select count(*) from orders changes(information => default) at(offset => -1)", 13, "CHANGES"),

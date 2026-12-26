@@ -159,6 +159,74 @@ pub(crate) fn literal(v: &Variable) -> SfResult<BindLiteral> {
     })
 }
 
+/// The literal for a value of type `ty`, a variable of a block. Texts have their own
+/// length; every other value has the type.
+pub(crate) fn typed_literal(ty: SfType, value: &Value) -> SfResult<BindLiteral> {
+    let now = Timestamp::from_micros(0);
+    let own = literal(&Variable {
+        value: value.clone(),
+        ty,
+        created_on: now,
+        updated_on: now,
+    })?;
+    Ok(match (own, ty, value) {
+        (_, SfType::Variant | SfType::Object | SfType::Array, Value::Text(text)) => {
+            BindLiteral::Json {
+                text: text.clone(),
+                ty: ty.to_string(),
+            }
+        }
+        (BindLiteral::Number(text), ..) => BindLiteral::Cast {
+            text: Some(text),
+            ty: ty.to_string(),
+        },
+        (BindLiteral::Null, ..) => BindLiteral::Cast {
+            text: None,
+            ty: ty.to_string(),
+        },
+        // A `BINARY` keeps the cast that reads its bytes alike in every session.
+        (BindLiteral::Cast { text, .. }, ty, _) if !matches!(ty, SfType::Binary { .. }) => {
+            BindLiteral::Cast {
+                text,
+                ty: ty.to_string(),
+            }
+        }
+        (own, ..) => own,
+    })
+}
+
+/// A value of type `ty` as SQL, for statements that take no binds. In one with a query
+/// a number has its type; elsewhere only a plain one can stand.
+pub(crate) fn sql_literal(value: &Value, ty: SfType, in_query: bool) -> SfResult<String> {
+    let quoted = |text: &str| format!("'{}'", text.replace('\\', "\\\\").replace('\'', "''"));
+    let own = |text: &str| format!("CAST('{}{text}' AS {ty})", snowmock_exec::OWN_TEXT);
+    Ok(match value {
+        Value::Null if in_query => format!("CAST(NULL AS {ty})"),
+        Value::Null => "NULL".to_string(),
+        Value::Boolean(yes) => yes.to_string().to_uppercase(),
+        Value::Text(text) if matches!(ty, SfType::Varchar { .. }) => quoted(text),
+        Value::Text(text) => format!("CAST(PARSE_JSON({}) AS {ty})", quoted(text)),
+        Value::Number { unscaled, scale } => {
+            let number = number_text(*unscaled, *scale);
+            if in_query {
+                format!("CAST({number} AS {ty})")
+            } else {
+                number
+            }
+        }
+        // No format of the session applies to these. Only the engine knows them.
+        Value::Date(days) if in_query => own(&civil::date_text(*days)),
+        Value::Time(nanos) if in_query => own(&civil::time_text(*nanos)),
+        Value::TimestampNtz(nanos) if in_query => own(&civil::timestamp_text(*nanos)),
+        Value::Float(f) if f.is_finite() => format!("CAST('{f:?}' AS FLOAT)"),
+        _ => {
+            return Err(SfError::not_supported(format!(
+                "a variable of type {ty} in this statement of a block"
+            )));
+        }
+    })
+}
+
 /// What `$name` or `GETVARIABLE('name')` stands for inside a query.
 pub(crate) fn reference(
     variables: &Variables,

@@ -33,6 +33,7 @@ mod cast_names;
 mod chains;
 mod coerce;
 mod collecting;
+mod comparisons;
 mod concat;
 mod convert_timezone;
 mod correlated;
@@ -905,6 +906,7 @@ fn first_planners(time: &StatementTime, date_part: &ScalarUDF) -> Vec<Arc<dyn Ex
         Arc::new(format_funcs::Planner::new(time)),
         Arc::new(to_boolean::Planner),
         Arc::new(bool_funcs::Planner),
+        Arc::new(comparisons::Planner),
         Arc::new(to_number::Planner),
         Arc::new(date_trunc::Planner::new(&time.time_zone, time.week_start)),
         Arc::new(week::Planner),
@@ -1281,6 +1283,7 @@ async fn plan(
         .and_then(as_text::byte_lengths)
         .and_then(|p| {
             // Before the next step, which can add the engine's implied casts.
+            comparisons::check(&p)?;
             if mixed_bytes::has_bytes(&p)? {
                 mixed_bytes::check(&p)?;
                 as_text::no_characters_as_bytes(&p)?;
@@ -4100,7 +4103,7 @@ mod tests {
                 ("coalesce(avg(y), 0)", "NUMBER(22,6)", "2022.666667"),
                 ("iff(true, avg(y), 0)", "NUMBER(22,6)", "2022.666667"),
                 ("abs(avg(y))", "NUMBER(22,6)", "2022.666667"),
-                ("avg(distinct y) - 1", "NUMBER(23,6)", "2021.500000"),
+                ("avg(distinct y) - 1", "NUMBER(20,3)", "2021.500"),
             ],
         );
     }
@@ -4477,6 +4480,36 @@ mod tests {
             .query("select round(1.234, cast(null as double))", vec![], T0)
             .unwrap();
         assert_eq!(res.rows[0][0], Value::Null);
+    }
+
+    /// `AVG(DISTINCT x)` has the type of a window `AVG`, cut (recorded
+    /// 2026-12-25 and 2026-12-26, #484).
+    #[test]
+    fn avg_distinct_has_three_more_places_cut() {
+        let engine = Engine::new(PartitionStore::in_memory());
+        let from = "from (select 0 x union all select 2 union all select 3 union all select 3)";
+        for (expr, ty, unscaled, scale) in [
+            ("avg(distinct x)", "NUMBER(38,3)", 1_666, 3),
+            ("avg(distinct -x)", "NUMBER(38,3)", -1_666, 3),
+            (
+                "avg(distinct cast(x as decimal(10,2)))",
+                "NUMBER(25,5)",
+                166_666,
+                5,
+            ),
+        ] {
+            let res = engine
+                .query(&format!("select {expr} {from}"), vec![], T0)
+                .unwrap_or_else(|e| panic!("{expr}: {e:?}"));
+            assert_eq!(res.columns[0].ty.to_string(), ty, "{expr}");
+            assert_eq!(res.rows[0][0], Value::Number { unscaled, scale }, "{expr}");
+        }
+        let sql = "select avg(distinct cast(1.5 as decimal(38,35)))";
+        let err = engine.query(sql, vec![], T0).unwrap_err();
+        assert_eq!(err.code, "100046", "{err:?}");
+        let sql = format!("select avg(distinct cast(x as decimal(38,37))) {from}");
+        let err = engine.query(&sql, vec![], T0).unwrap_err();
+        assert_eq!(err.code, "001814", "{err:?}");
     }
 
     /// `MEDIAN` reads every value, or fails as Snowflake does (recorded

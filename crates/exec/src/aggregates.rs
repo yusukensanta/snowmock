@@ -6,6 +6,8 @@
 //! the operand's precision and scale, an integer being `NUMBER(38,0)`:
 //!
 //! - `SUM` is `NUMBER(min(38, p+12), s)`: `NUMBER(10,2)` gives `NUMBER(22,2)`.
+//! - `AVG(DISTINCT x)` has the type of a window `AVG` over a whole partition,
+//!   `NUMBER(min(38, p+15), s+3)`, cut ([`crate::average`]).
 //! - `AVG` has scale `max(s, min(s+6, 12))`, the rule of a division, and
 //!   precision `min(38, p+18)`: `NUMBER(10,2)` gives `NUMBER(28,8)` and
 //!   `NUMBER(38,0)` gives `NUMBER(38,6)`. Only those two shapes were
@@ -37,6 +39,7 @@ use datafusion::logical_expr::{
 };
 
 use crate::arith::{MAX_PRECISION, divide};
+use crate::average::window_type;
 use crate::outer_refs;
 use crate::sum::{self, Use};
 
@@ -104,8 +107,9 @@ fn aggregate(expr: &Expr) -> Option<(&AggregateFunction, Kind)> {
 enum Out {
     /// The aggregate at this index of the new call list, as it is.
     Call(usize),
-    /// The sum and the count at these indexes, divided into this type.
-    Average(usize, usize, (u8, i8)),
+    /// The sum and the count at these indexes, divided into this type, and
+    /// whether the places past it are cut (`DISTINCT`) rather than rounded.
+    Average(usize, usize, (u8, i8), bool),
 }
 
 fn rewritten(agg: Aggregate) -> Result<LogicalPlan> {
@@ -141,12 +145,20 @@ fn rewritten(agg: Aggregate) -> Result<LogicalPlan> {
                 changed = true;
             }
             Kind::Avg => {
+                // `AVG(DISTINCT x)` has the type of a window over a whole
+                // partition, and is cut as that is (recorded on #484).
+                let distinct = f.params.distinct;
+                let result = if distinct {
+                    window_type(p, s)?
+                } else {
+                    avg_type(p, s)
+                };
                 // The engine's own average keeps only 4 more places than its
                 // argument, so take the sum (kept at the argument's scale,
                 // 38 digits) and the count and divide them exactly.
                 let mut sum = f.clone();
                 sum.params.args = vec![cast(arg.clone(), DataType::Decimal128(MAX_PRECISION, s))];
-                sum.func = Arc::new(sum::function(if avg_type(p, s).1 == s {
+                sum.func = Arc::new(sum::function(if result.1 == s {
                     Use::AverageAsWide
                 } else {
                     Use::Average
@@ -165,7 +177,7 @@ fn rewritten(agg: Aggregate) -> Result<LogicalPlan> {
                 calls.push(Expr::AggregateFunction(sum).alias(format!("$avg_sum{n}")));
                 calls.push(Expr::AggregateFunction(count).alias(format!("$avg_count{n}")));
                 let (sum, count) = (n, n + 1);
-                outs.push(Out::Average(sum, count, avg_type(p, s)));
+                outs.push(Out::Average(sum, count, result, distinct));
                 changed = true;
             }
         }
@@ -173,6 +185,12 @@ fn rewritten(agg: Aggregate) -> Result<LogicalPlan> {
     if !changed {
         return Ok(LogicalPlan::Aggregate(agg));
     }
+    restored(agg, calls, &outs)
+}
+
+/// `agg` with `calls` for its aggregates, under a projection that gives its
+/// columns back as `outs` says.
+fn restored(agg: Aggregate, calls: Vec<Expr>, outs: &[Out]) -> Result<LogicalPlan> {
     let old = agg.schema.clone();
     let groups = old.fields().len() - agg.aggr_expr.len();
     let new = Aggregate::try_new(agg.input, agg.group_expr, calls)?;
@@ -192,7 +210,7 @@ fn rewritten(agg: Aggregate) -> Result<LogicalPlan> {
     for (k, out) in outs.iter().enumerate() {
         let e = match out {
             Out::Call(j) => column(groups + j),
-            Out::Average(sum, count, (rp, rs)) => {
+            Out::Average(sum, count, (rp, rs), cut) => {
                 let count = column(groups + count);
                 let target = DataType::Decimal128(*rp, *rs);
                 // No rows (or only NULLs) average to NULL, not a division by zero.
@@ -204,6 +222,7 @@ fn rewritten(agg: Aggregate) -> Result<LogicalPlan> {
                     column(groups + sum),
                     count,
                     (*rp, u8::try_from(*rs).unwrap_or(0)),
+                    *cut,
                 ))?
             }
         };

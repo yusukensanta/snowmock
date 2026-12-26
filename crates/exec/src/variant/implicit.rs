@@ -149,6 +149,7 @@ const TEXT: &[(&str, &[usize])] = &[
     ("endswith", &[]),
     ("initcap", &[]),
     ("jarowinkler_similarity", &[]),
+    ("parse_url", &[1]),
     ("rtrimmed_length", &[]),
     ("unicode", &[]),
     ("left", &[1]),

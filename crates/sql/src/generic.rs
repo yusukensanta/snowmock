@@ -468,6 +468,7 @@ fn routine_details(mut c: Cursor<'_>) -> (BTreeMap<String, String>, Option<Strin
                     break;
                 };
                 put(routine::RETURNS, format!("TABLE {}", columns.named));
+                put(routine::COLUMNS, columns.parameters);
             }
             "RETURNS" => {
                 let mut ty = c.word_at(0).unwrap_or_default();

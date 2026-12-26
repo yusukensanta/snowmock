@@ -1,0 +1,5 @@
+> SELECT x FROM VALUES (1),(2),(3),(NULL) t(x) MINUS SELECT y FROM VALUES (2) u(y) UNION ALL SELECT 9 ORDER BY 1
+[{"X":1},{"X":3},{"X":9},{"X":null}]
+
+> SELECT x, y FROM VALUES (1,'a'),(1,'a'),(2,'b'),(NULL,NULL),(3,'c') t(x,y) MINUS SELECT a, b FROM VALUES (2,'b'),(NULL,NULL) u(a,b) INTERSECT SELECT c, d FROM VALUES (2,'b'),(NULL,NULL) v(c,d) ORDER BY 1
+[{"X":1,"Y":"a"},{"X":3,"Y":"c"}]

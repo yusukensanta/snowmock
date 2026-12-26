@@ -30,11 +30,12 @@ use snowmock_core::Ident as SfIdent;
 use snowmock_core::SfType;
 use snowmock_core::types::MAX_NUMBER_PRECISION;
 use sqlparser::ast::{
-    CaseWhen, CastKind, DataType, DateTimeField, ExactNumberInfo, ExcludeSelectItem, Expr,
+    CaseWhen, CastKind, DataType, DateTimeField, ExactNumberInfo, ExcludeSelectItem, Expr, Fetch,
     Function, FunctionArg, FunctionArgExpr, FunctionArgumentList, FunctionArguments, Ident,
-    JoinConstraint, JoinOperator, LambdaFunction, ObjectName, ObjectNamePart, OneOrManyWithParens,
-    Query, RenameSelectItem, Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr,
-    SetQuantifier, TableAlias, TableAliasColumnDef, TableFactor, TableWithJoins, TimezoneInfo,
+    JoinConstraint, JoinOperator, LambdaFunction, LimitClause, ObjectName, ObjectNamePart, Offset,
+    OffsetRows, OneOrManyWithParens, OrderByExpr, OrderByKind, Query, RenameSelectItem, Select,
+    SelectItem, SelectItemQualifiedWildcardKind, SetExpr, SetOperator, SetQuantifier, TableAlias,
+    TableAliasColumnDef, TableFactor, TableWithJoins, TimezoneInfo, Top, TopQuantity, Values,
     Visit, VisitMut, Visitor, VisitorMut, WildcardAdditionalOptions, WindowFrameBound, WindowSpec,
     WindowType, visit_relations,
 };
@@ -219,13 +220,22 @@ impl VisitorMut for Normalize<'_> {
                 for col in &mut cte.alias.columns {
                     canon_ident(&mut col.name);
                 }
+                // Snowflake refuses a limit in a recursive term.
+                if refers_to(&cte.query, &cte.alias.name) {
+                    keep_tops(&mut cte.query.body);
+                }
                 if with.recursive && refers_to(&cte.query, &cte.alias.name) {
                     widen_anchor(&mut cte.query.body, self.source.as_ref());
                     alias_itself(&mut cte.query.body, &cte.alias.name);
                 }
             }
         }
+        // Before a `TOP` makes a query of its branch, which has no columns to count.
+        order_by_all(query);
+        fetch_as_limit(query);
+        top_as_limit(query);
         drop_plus_in_limits(query);
+        minus_as_except(&mut query.body);
         alias_projection(&mut query.body, self.source.as_ref());
         ControlFlow::Continue(())
     }
@@ -235,6 +245,7 @@ impl VisitorMut for Normalize<'_> {
         for from in &mut select.from {
             canon_using(from);
             flatten::joins(from);
+            crate::calls::joins(from);
         }
         functions::refuse_row(select);
         ControlFlow::Continue(())
@@ -254,8 +265,12 @@ impl VisitorMut for Normalize<'_> {
         {
             canon_using(table_with_joins);
             flatten::joins(table_with_joins);
+            crate::calls::joins(table_with_joins);
         }
         name_values_columns(factor, &mut self.values_seen);
+        if self.calls {
+            crate::calls::mark_table(factor);
+        }
         self.is_table = matches!(
             factor,
             TableFactor::TableFunction {
@@ -263,6 +278,7 @@ impl VisitorMut for Normalize<'_> {
                 ..
             }
         );
+        read_texts_of_values(factor);
         if let TableFactor::Derived {
             lateral: true,
             subquery,
@@ -323,6 +339,9 @@ impl VisitorMut for Normalize<'_> {
                     canon_name(table);
                 }
                 let is_table = std::mem::take(&mut self.is_table);
+                if crate::calls::is_marked(f) {
+                    return ControlFlow::Continue(());
+                }
                 if is_table || !self.calls || !crate::calls::mark(f) {
                     functions::refuse_unknown(f);
                 }
@@ -371,6 +390,7 @@ impl VisitorMut for Normalize<'_> {
         array_unique_agg(expr);
         crate::aggregates::rewrite(expr);
         equal_null(expr);
+        ignore_nulls(expr);
         decode_case(expr);
         case_marker(expr);
         functions::regexp_operator(expr);
@@ -647,6 +667,68 @@ fn name_values_columns(factor: &mut TableFactor, seen: &mut usize) {
         columns,
         at: None,
     });
+}
+
+/// Casts each string of a column of a queried `VALUES` list to the date, time
+/// or timestamp that the column's casts name, as Snowflake reads it (recorded,
+/// #584). The engine refuses a list whose cells differ in type. An `INSERT`'s
+/// own list is left: its cells go to the table's column one by one, and such a
+/// cast could cut a time off a string.
+fn read_texts_of_values(factor: &mut TableFactor) {
+    use sqlparser::ast::Value;
+    let TableFactor::Derived { subquery, .. } = factor else {
+        return;
+    };
+    let SetExpr::Values(values) = subquery.body.as_mut() else {
+        return;
+    };
+    let width = values.rows.first().map_or(0, |row| row.len());
+    for at in 0..width {
+        let mut types = values.rows.iter().filter_map(|row| match row.get(at) {
+            Some(Expr::Cast { data_type, .. }) => Some(data_type),
+            _ => None,
+        });
+        let Some(first) = types.next() else {
+            continue;
+        };
+        // By its name: the parser has several variants for one type.
+        let name = first.to_string().to_ascii_uppercase();
+        let temporal = name.starts_with("DATE") || name.starts_with("TIME");
+        // Snowflake takes the column's type from all its cells, so another cell,
+        // such as a function call, could make it wider than the cast: a string
+        // read as the cast's type would lose its time (recorded, #584).
+        let read_by_it = |cell: &Expr| match cell {
+            Expr::Cast { data_type, .. } => data_type == first,
+            Expr::Value(value) => matches!(value.value, Value::SingleQuotedString(_) | Value::Null),
+            _ => false,
+        };
+        if !temporal
+            || !values
+                .rows
+                .iter()
+                .filter_map(|row| row.get(at))
+                .all(read_by_it)
+        {
+            continue;
+        }
+        let data_type = first.clone();
+        for row in &mut values.rows {
+            let Some(cell) = row.get_mut(at) else {
+                continue;
+            };
+            if let Expr::Value(value) = cell
+                && matches!(value.value, Value::SingleQuotedString(_))
+            {
+                let text = std::mem::replace(cell, Expr::value(Value::Null));
+                *cell = Expr::Cast {
+                    kind: CastKind::DoubleColon,
+                    expr: Box::new(text),
+                    data_type: data_type.clone(),
+                    format: None,
+                };
+            }
+        }
+    }
 }
 
 /// Whether the value of a cell can have no length or scale of its own.
@@ -1160,11 +1242,208 @@ fn semi_structured_cast(expr: &mut Expr) {
     *expr = call(function, vec![source]);
 }
 
+/// Writes `FETCH n` as the `LIMIT n` of its query, which the engine reads;
+/// `FETCH NULL` is no limit. A `FETCH` without a count (a syntax error on
+/// Snowflake), with anything but a number, or beside a `LIMIT` stays, and the
+/// engine refuses it.
+fn fetch_as_limit(query: &mut Query) {
+    use sqlparser::ast::Value;
+    let Some(Fetch {
+        quantity: Some(Expr::Value(count)),
+        percent: false,
+        with_ties: false,
+    }) = &query.fetch
+    else {
+        return;
+    };
+    let limit = match &count.value {
+        Value::Number(..) => Some(Expr::Value(count.clone())),
+        Value::Null => None,
+        _ => return,
+    };
+    let offset = match &query.limit_clause {
+        None => None,
+        Some(LimitClause::LimitOffset {
+            limit: None,
+            offset,
+            ..
+        }) => offset.clone(),
+        Some(_) => return,
+    };
+    query.fetch = None;
+    query.limit_clause = Some(LimitClause::LimitOffset {
+        limit,
+        offset: offset.map(|offset| Offset {
+            rows: OffsetRows::None,
+            ..offset
+        }),
+        limit_by: Vec::new(),
+    });
+}
+
+/// Writes `SELECT TOP n` as the `LIMIT n` of its query, which the engine reads.
+/// A branch of a set operation becomes a query of its own for it. A `TOP` with
+/// anything but a number stays, and so does one beside a `LIMIT` or a `FETCH`:
+/// the engine refuses them, as Snowflake does.
+fn top_as_limit(query: &mut Query) {
+    if let SetExpr::Select(select) = query.body.as_mut() {
+        if query.limit_clause.is_none()
+            && query.fetch.is_none()
+            && let Some(limit) = taken_top(select)
+        {
+            query.limit_clause = Some(LimitClause::LimitOffset {
+                limit: Some(limit),
+                offset: None,
+                limit_by: Vec::new(),
+            });
+        }
+        return;
+    }
+    branch_tops(&mut query.body);
+}
+
+/// [`top_as_limit`] for the branches of set operations in `body`.
+fn branch_tops(body: &mut SetExpr) {
+    let SetExpr::SetOperation { left, right, .. } = body else {
+        return;
+    };
+    for branch in [left, right] {
+        let SetExpr::Select(select) = branch.as_mut() else {
+            branch_tops(branch);
+            continue;
+        };
+        let Some(limit) = taken_top(select) else {
+            continue;
+        };
+        let body = std::mem::replace(branch.as_mut(), SetExpr::Values(no_rows()));
+        **branch = SetExpr::Query(Box::new(Query {
+            with: None,
+            body: Box::new(body),
+            order_by: None,
+            limit_clause: Some(LimitClause::LimitOffset {
+                limit: Some(limit),
+                offset: None,
+                limit_by: Vec::new(),
+            }),
+            fetch: None,
+            locks: Vec::new(),
+            for_clause: None,
+            settings: None,
+            format_clause: None,
+            pipe_operators: Vec::new(),
+        }));
+    }
+}
+
+/// Writes the `TOP`s of set operations in `body` so that [`top_as_limit`]
+/// leaves them, for the engine to refuse.
+fn keep_tops(body: &mut SetExpr) {
+    let SetExpr::SetOperation { left, right, .. } = body else {
+        return;
+    };
+    for branch in [left, right] {
+        let SetExpr::Select(select) = branch.as_mut() else {
+            keep_tops(branch);
+            continue;
+        };
+        if let Some(top) = &mut select.top
+            && let Some(TopQuantity::Constant(n)) = top.quantity
+        {
+            let number = sqlparser::ast::Value::Number(n.to_string(), false);
+            top.quantity = Some(TopQuantity::Expr(Expr::value(number)));
+        }
+    }
+}
+
+/// The number of a `TOP n`, which is taken out of `select`.
+fn taken_top(select: &mut Select) -> Option<Expr> {
+    let Some(Top {
+        quantity: Some(TopQuantity::Constant(n)),
+        percent: false,
+        with_ties: false,
+    }) = select.top
+    else {
+        return None;
+    };
+    select.top = None;
+    Some(Expr::value(sqlparser::ast::Value::Number(
+        n.to_string(),
+        false,
+    )))
+}
+
+/// A `VALUES` without rows, to stand where a body is moved from.
+fn no_rows() -> Values {
+    Values {
+        explicit_row: false,
+        value_keyword: false,
+        rows: Vec::new(),
+    }
+}
+
+/// Writes `MINUS` as `EXCEPT`, which is what it is, for the engine.
+fn minus_as_except(body: &mut SetExpr) {
+    if let SetExpr::SetOperation {
+        op, left, right, ..
+    } = body
+    {
+        if *op == SetOperator::Minus {
+            *op = SetOperator::Except;
+        }
+        minus_as_except(left);
+        minus_as_except(right);
+    }
+}
+
+/// `ORDER BY ALL` sorts by every column, in the order selected. The engine's
+/// parser reads `ALL` there as a name, so the columns are numbered here. With a
+/// `*` their number isn't known yet: the clause stays, and the engine fails.
+fn order_by_all(query: &mut Query) {
+    let Some(order_by) = &mut query.order_by else {
+        return;
+    };
+    let OrderByKind::All(options) = &order_by.kind else {
+        return;
+    };
+    let mut first = query.body.as_ref();
+    while let SetExpr::SetOperation {
+        left,
+        set_quantifier,
+        ..
+    } = first
+    {
+        // The result of `BY NAME` also has the columns that only a later branch
+        // names, which the first branch doesn't count.
+        if is_by_name(*set_quantifier) {
+            return;
+        }
+        first = left;
+    }
+    let SetExpr::Select(select) = first else {
+        return;
+    };
+    let named = |item: &SelectItem| {
+        matches!(
+            item,
+            SelectItem::UnnamedExpr(_) | SelectItem::ExprWithAlias { .. }
+        )
+    };
+    if !select.projection.iter().all(named) {
+        return;
+    }
+    let column = |position: usize| OrderByExpr {
+        expr: Expr::value(sqlparser::ast::Value::Number(position.to_string(), false)),
+        options: options.clone(),
+        with_fill: None,
+    };
+    order_by.kind = OrderByKind::Expressions((1..=select.projection.len()).map(column).collect());
+}
+
 /// A `+` before a `LIMIT` or `OFFSET` count is dropped before [`unary_plus`]
 /// sees it: the engine needs an integer there, and `snowmock_plus` gives a
 /// `DECIMAL`. (Snowflake itself rejects such a sign with a syntax error.)
 fn drop_plus_in_limits(query: &mut Query) {
-    use sqlparser::ast::{LimitClause, UnaryOperator};
+    use sqlparser::ast::UnaryOperator;
     fn strip(expr: &mut Expr) {
         while let Expr::UnaryOp {
             op: UnaryOperator::Plus,
@@ -1408,6 +1687,87 @@ fn is_long_conditional(expr: &Expr) -> bool {
         }
     });
     long.is_break()
+}
+
+/// The most arguments for which `GREATEST_IGNORE_NULLS` is written out, and the
+/// longest they can be together: the text grows with the square of their number,
+/// and with each level of calls inside calls.
+const MOST_IGNORING: usize = 16;
+const LONGEST_IGNORING: usize = 500;
+
+/// `GREATEST_IGNORE_NULLS(a, b, c)` as `GREATEST(COALESCE(a, b, c),
+/// COALESCE(b, c, a), COALESCE(c, a, b))`, and `LEAST_IGNORE_NULLS` with
+/// `LEAST`: each NULL gives way to the next value, so the result is that of the
+/// values there are, with the type and errors of `GREATEST`. A call that can't
+/// be written so stays, and is an unknown function: with no arguments, too many
+/// or too long ones, or with one that gives a new value each time it is read or
+/// is a `?`, whose copies would each take a value of their own.
+fn ignore_nulls(expr: &mut Expr) {
+    let Expr::Function(f) = expr else {
+        return;
+    };
+    let [ObjectNamePart::Identifier(name)] = f.name.0.as_slice() else {
+        return;
+    };
+    let engine = match name.value.to_ascii_lowercase().as_str() {
+        "greatest_ignore_nulls" => "GREATEST",
+        "least_ignore_nulls" => "LEAST",
+        _ => return,
+    };
+    if name.quote_style.is_some()
+        || f.over.is_some()
+        || f.filter.is_some()
+        || !f.within_group.is_empty()
+    {
+        return;
+    }
+    let FunctionArguments::List(list) = &f.args else {
+        return;
+    };
+    if !list.clauses.is_empty() || list.duplicate_treatment.is_some() {
+        return;
+    }
+    let values: Option<Vec<Expr>> = list
+        .args
+        .iter()
+        .map(|arg| match arg {
+            FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => Some(e.clone()),
+            _ => None,
+        })
+        .collect();
+    let Some(mut values) = values else {
+        return;
+    };
+    let count = values.len();
+    if count == 0 || count > MOST_IGNORING {
+        return;
+    }
+    if count == 1 {
+        *expr = call(engine, values);
+        return;
+    }
+    let length: usize = values.iter().map(|v| v.to_string().len()).sum();
+    let unrepeatable = |v: &Expr| has_new_values(v) || has_anonymous_bind(v);
+    if length > LONGEST_IGNORING || values.iter().any(unrepeatable) {
+        return;
+    }
+    let turns = (0..count).map(|_| {
+        let value = call("COALESCE", values.clone());
+        values.rotate_left(1);
+        value
+    });
+    *expr = call(engine, turns.collect());
+}
+
+/// Whether `expr` has a `?`, which takes its number from where it stands.
+fn has_anonymous_bind(expr: &Expr) -> bool {
+    let binds = sqlparser::ast::visit_expressions(expr, |e| match e {
+        Expr::Value(value) if matches!(&value.value, sqlparser::ast::Value::Placeholder(p) if p == "?") => {
+            ControlFlow::Break(())
+        }
+        _ => ControlFlow::Continue(()),
+    });
+    binds.is_break()
 }
 
 /// `EQUAL_NULL(a, b)` as `a <=> b`, the engine's `IS NOT DISTINCT FROM` that it
@@ -2255,6 +2615,13 @@ pub enum BindLiteral {
         /// The type to cast to.
         ty: String,
     },
+    /// A VARIANT, ARRAY or OBJECT, as its JSON.
+    Json {
+        /// The value as text.
+        text: String,
+        /// The type to cast to.
+        ty: String,
+    },
 }
 
 impl BindLiteral {
@@ -2274,6 +2641,7 @@ impl BindLiteral {
                 };
                 return cast_expr(text.map(literal), &ty);
             }
+            Self::Json { text, ty } => return json_expr(text, &ty),
         }))
     }
 }
@@ -2295,6 +2663,23 @@ pub(crate) fn string_literal(text: String) -> sqlparser::ast::Value {
         value: text,
         tag: (!tag.is_empty()).then_some(tag),
     })
+}
+
+/// `PARSE_JSON(<text>)` as a `ty`, with the text put in as a value.
+fn json_expr(text: String, ty: &str) -> snowmock_core::SfResult<Expr> {
+    let sql = format!("CAST(PARSE_JSON('') AS {ty})");
+    let mut expr = engine_expr_of(limits::parse_expr(&sql)?).0;
+    let mut literal = Some(string_literal(text));
+    let _ = sqlparser::ast::visit_expressions_mut(&mut expr, |e| {
+        if let Expr::Value(v) = e
+            && matches!(&v.value, sqlparser::ast::Value::SingleQuotedString(s) if s.is_empty())
+            && let Some(literal) = literal.take()
+        {
+            v.value = literal;
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    Ok(expr)
 }
 
 /// `CAST(<text> AS <ty>)`, normalised like any cast in a query. The text is
@@ -2467,6 +2852,9 @@ pub struct SqlQuery {
     pub(crate) ctes: BTreeSet<String>,
     /// Tables' names in the statement and what the query calls them instead.
     short: Vec<(ObjName, String)>,
+    /// The query, or a view put into it, has `$n`. Told before
+    /// normalisation, which writes it like a column named `"$n"`.
+    pub(crate) places: bool,
 }
 
 impl SqlQuery {
@@ -2476,7 +2864,8 @@ impl SqlQuery {
     pub fn new(mut query: Query, sql: &str) -> Self {
         flatten::number_binds(&mut query, sql);
         crate::cte_names::settle(&mut query);
-        let staged = crate::staged::reads(&query);
+        let places = crate::staged::has_places(&query);
+        let staged = places || crate::staged::reads(&query);
         let _ = VisitMut::visit(
             &mut query,
             &mut Normalize {
@@ -2491,6 +2880,7 @@ impl SqlQuery {
             query: Box::new(query),
             ctes: BTreeSet::new(),
             short: Vec::new(),
+            places,
         };
         query.note_ctes();
         query
@@ -2593,7 +2983,10 @@ impl SqlQuery {
     ) -> String {
         // Too many columns are an error only for `render_checked`.
         let budget = Budget::full();
-        let mut query = self.rendered(resolve, columns, &budget);
+        let mut sampled = self.clone();
+        // A sample that Snowflake refuses stays, and fails in the engine.
+        let _ = crate::sample::rewrite(&mut sampled.query, &self.ctes);
+        let mut query = sampled.rendered(resolve, columns, &budget);
         let _ = crate::unnamed::hide_inner_names(&mut query, columns, &budget);
         sql_text(query)
     }
@@ -2643,6 +3036,9 @@ impl SqlQuery {
         budget: &Budget,
     ) -> snowmock_core::SfResult<String> {
         let mut merged = self.clone();
+        crate::sample::rewrite(&mut merged.query, &self.ctes)?;
+        // A sample is a random choice by now.
+        crate::computed_once::check(&merged.query)?;
         crate::using::rewrite(&mut merged.query, self, resolve, columns, budget)?;
         let mut query = merged.rendered(resolve, columns, budget);
         budget.check()?;

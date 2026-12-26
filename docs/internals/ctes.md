@@ -25,8 +25,11 @@ The engine and the other passes take the nearest `WITH` query and have one names
 
 `snowmock-sql` (`query.rs`) finds a recursive CTE by its reading its own name under `WITH RECURSIVE`. The engine registers the rows of the previous step under that name in lower case, so it didn't find `r.id` under `R`. `alias_itself` therefore gives each reference to itself the CTE's name as an alias, unless one is written. The replayed statements are in `crates/service/tests/recorded/ctes.txt`.
 
+A `WITH` query is computed once: every place that reads it has the same values of `RANDOM()`, `UUID_STRING()`, `SEQ4()` and `seq.NEXTVAL`, also through other `WITH` queries (recorded 2026-12-26, #634). The engine plans the query in each place. `SEQn` counts the rows of its place and so gives the same there; for the others `computed_once.rs` refuses a statement that would compute such a query more than once. It runs when the statement is rendered, with sequences and SQL functions written out.
+
 ## Differences
 
+- A `WITH` query with `RANDOM()` or `RAND()` without a seed, `UUID_STRING()` without arguments, `ZIPF` or a sequence that is read more than once, also by a recursive step or by a `WITH` query that nothing reads, is not supported (`SNOWMOCK-0001`). Versions up to v0.14.13 gave other values in each place without an error. A view with such a value that a statement reads twice is not covered; what Snowflake does there isn't recorded.
 - Without the word `RECURSIVE`, a recursion with `UNION` instead of `UNION ALL` is refused (`SNOWMOCK-0001`); Snowflake refuses it with or without the word, and here it runs with it.
 - A recursion that reads itself from a subquery in its recursive part, `UNION ALL SELECT id + 1 FROM (SELECT * FROM a) q`, runs here; Snowflake fails with `001100` (recorded 2026-12-26).
 - A recursive CTE with a quoted name that isn't upper-case runs here; Snowflake fails with `001100`.

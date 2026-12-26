@@ -207,7 +207,6 @@ ERR 100058 22000 Value overflow in a SUM aggregate
 > SELECT AVG(DISTINCT f) x FROM ~big
 ERR 1814 22000 SQL compilation error: 
 Invalid intermediate datatype: NUMBER(41,40).
-snowmock: [{"X":9}]
 
 > SELECT COUNT(*) c, SUM(n) IS NULL z FROM ~big
 ERR 100058 22000 Value overflow in a SUM aggregate
