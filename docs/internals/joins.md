@@ -77,6 +77,16 @@ The engine notes which columns of a plan determine others, and leaves out what i
 
 A `HAVING` with `RANDOM()` keeps or drops whole groups (recorded 2026-12-25). The engine tested it for each row below the grouping, so counts and sums were too small; `grand_totals.rs` keeps volatile conditions above it (#336).
 
+### An alias of the SELECT list
+
+`SELECT id + 1 AS p, p * 2 AS q FROM t WHERE q > 4` works in Snowflake. The engine knows such an alias in `GROUP BY`, `HAVING`, `QUALIFY` and `ORDER BY`. For `WHERE`, the `ON` of a join and the later items of the list, `aliases.rs` in `snowmock-sql` writes the expression in the place of the alias (#544). The rules were recorded on 2026-12-26 and are replayed (`crates/service/tests/recorded/select_aliases.txt`):
+
+- A column of the `FROM` wins over an alias of its name, in every clause. In `SELECT id + 1 AS id, id * 10 AS q` the second `id` is the column.
+- An item sees the aliases before it, `WHERE` and `ON` see all. An alias that is given twice fails with `002028` where it is read.
+- A query inside sees none of them (`000904`). Its own aliases come before the columns of the query around it.
+- `day` in `DATE_TRUNC(day, x)` and the parameter of a lambda are no aliases.
+- An alias of an aggregate function is `000990` in `WHERE` and `002083` in `ON`; one of a window function is `002063` in both.
+
 ### A subquery in FROM without an alias
 
 The engine hides the tables of a subquery only behind an alias. Without one it read `a.id` above from the inner `a`. So `unnamed.rs` in `snowmock-sql` gives each such subquery an alias, U+001F and `q1`, `q2` and so on. This happens after the other rewriting, so none of that takes it for a written alias, and it is taken out of the engine's error messages. `(a JOIN b)` in parentheses is a join and keeps its names.
@@ -93,6 +103,8 @@ The engine can't move a correlated condition out through an alias that hides the
 - **Other codes than Snowflake's** (recorded 2026-12-24, #387). `SELECT b.* FROM (SELECT * FROM b)` fails with `000013`, on Snowflake with `002001` / `02000`.
 - **A `WITH` name used again** (recorded 2026-12-25). `WITH a AS (SELECT * FROM a) SELECT id FROM a` fails with `000013`, on Snowflake with `001100`, `'A' is an invalid Recursive CTE`. An inner `WITH` that reads and reuses the name of an outer one, `WITH w AS (SELECT 1 k) SELECT * FROM (WITH w AS (SELECT k + 1 k FROM w) SELECT k FROM w) p`, runs on Snowflake and fails here with `000013`.
 - **A set operation at the top level** whose left side repeats a name, `SELECT * FROM a, b UNION ALL SELECT * FROM a, b`, calls the second one `ID_1`; Snowflake calls both `ID` (recorded 2026-12-25).
+- **An alias of a function like `RANDOM()`, or of a sequence's next value,** can't be read in `WHERE`, `ON` or a later item (`SNOWMOCK-0001`). Snowflake computes it once for a row (recorded 2026-12-26), which an expression written twice doesn't.
+- **Over a source whose columns aren't known,** such as a table function other than `FLATTEN`, an alias isn't replaced and fails with `000904`. `HAVING` over an alias with `GROUP BY ALL` fails with `SNOWMOCK-0001`. A window function over the alias of another, and an aggregate over that of another, fail with `SNOWMOCK-0001` instead of `002062` and `002082` (recorded 2026-12-26).
 - **Two joined subqueries without an alias** work; Snowflake fails with `002027` (see above).
 - **A correlated condition below an alias that someone wrote** still fails with `000904` when the alias hides its column: `LATERAL (SELECT k FROM (SELECT MAX(y) k FROM b WHERE b.id = a.id) q)`. Without `q` it works.
 - **Some repeated names that a `LATERAL` reads** are still found without an error, where Snowflake fails with `002028` (recorded 2026-12-25): the key of a `USING` or `NATURAL` join before it, as in `a JOIN b USING (id), LATERAL (SELECT MAX(z) v FROM c WHERE z = id)`, and a name read one subquery further in, as in `LATERAL (SELECT v FROM (SELECT MAX(z) v FROM c WHERE z = id))`. A qualified key (`a.id`) works in both.

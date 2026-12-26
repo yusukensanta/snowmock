@@ -18,6 +18,7 @@
 //!
 //! Anything else is reported as not supported, with a Snowflake-style error.
 
+mod aliases;
 mod ambiguous;
 mod ctes;
 mod ddl;

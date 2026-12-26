@@ -252,6 +252,7 @@ recorded! {
     merge_results
     merge_sources_and_casts
     numbers
+    select_aliases
     select_star
     sums
     scalar_subqueries
