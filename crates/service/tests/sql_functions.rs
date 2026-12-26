@@ -235,6 +235,34 @@ fn an_argument_has_the_type_that_another_call_gives() {
     ]);
 }
 
+/// Recorded: the clauses after the SELECT list can name its items.
+#[test]
+fn an_alias_has_the_type_of_the_call_behind_it() {
+    let s = Session::new(&[
+        "create function tiny(a int) returns int as 'a / 1000'",
+        "create function two(x number(10,2)) returns number(10,2) as 'x'",
+    ]);
+    s.check(&[
+        ("select a from (select a, tiny(4 - a) z from t order by two(z) limit 1)", &["3"]),
+        ("select z::varchar from (select tiny(4 - a) z from t union all select tiny(9) order by two(z) limit 1)", &["0.001000"]),
+        ("select count(*) from (select tiny(4 - a) z, count(*) from t group by z having two(z) > 0)", &["3"]),
+        ("select a from (select a, tiny(4 - a) z from t qualify row_number() over (order by two(z)) = 1)", &["3"]),
+        ("select count(*) from (select tiny(a) z, count(*) from t group by z qualify row_number() over (partition by two(z) order by 1) = 1)", &["3"]),
+        ("select count(*) from (select two(z), count(*) from (select tiny(a) z from t) group by two(z))", &["3"]),
+        ("select tiny(4) as y, two(y)::varchar", &["Number { unscaled: 4000, scale: 6 }|0.004000"]),
+    ]);
+}
+
+/// The engine would count a value once for each row that the condition keeps.
+#[test]
+fn a_distinct_in_a_body_with_columns_is_refused() {
+    let s = Session::new(&[
+        "create function kinds(n int) returns int as 'select count(*) from (select distinct 1 as z from u where b > n)'",
+    ]);
+    s.check(&[("select kinds(1), kinds(500)", &["1|0"])]);
+    assert_eq!(s.fails("select a, kinds(a) from t").code, "SNOWMOCK-0001");
+}
+
 /// Each of these is one that Snowflake has or takes: only the call fails.
 #[test]
 fn a_function_that_only_snowmock_lacks_is_created() {

@@ -268,6 +268,17 @@ impl FunctionCall {
         same == other.name && self.function.args == other.function.args
     }
 
+    /// Whether an argument has a name in it, which can be a column.
+    fn has_names(&self) -> bool {
+        self.args.iter().any(|(_, arg)| {
+            visit_expressions(arg, |e| match e {
+                Expr::Identifier(_) | Expr::CompoundIdentifier(_) => ControlFlow::Break(()),
+                _ => ControlFlow::Continue(()),
+            })
+            .is_break()
+        })
+    }
+
     /// Whether no argument has a call of such a function, so that the types of the
     /// arguments can be told.
     #[must_use]
@@ -374,6 +385,13 @@ impl FunctionCall {
             args.push(Expr::Nested(Box::new(arg)));
         }
         let mut expr = body.expr()?;
+        if self.has_names() && has_distinct(&expr) {
+            return Err(SfError::not_supported(format!(
+                "a call of the function '{}' with columns as arguments, as its body has a DISTINCT in \
+                 a subquery",
+                self.written()
+            )));
+        }
         let mut read = vec![0_usize; args.len()];
         let _ = visit_expressions(&expr, |e| {
             if let Some(count) = argument(e).and_then(|at| read.get_mut(at)) {
@@ -412,6 +430,22 @@ impl FunctionCall {
         });
         Ok(CallValue(Expr::Nested(Box::new(no_ordinal(expr)?))))
     }
+}
+
+/// Whether a query in `body` is a `SELECT DISTINCT`. The engine compares the columns
+/// of a condition with an outer column too, and gives rows twice.
+fn has_distinct(body: &Expr) -> bool {
+    struct Distinct;
+    impl Visitor for Distinct {
+        type Break = ();
+        fn pre_visit_select(&mut self, select: &Select) -> ControlFlow<()> {
+            match select.distinct {
+                Some(_) => ControlFlow::Break(()),
+                None => ControlFlow::Continue(()),
+            }
+        }
+    }
+    Visit::visit(body, &mut Distinct).is_break()
 }
 
 /// A body that is a number alone as a cast to that number's type. As a key of a
@@ -1266,7 +1300,14 @@ struct Units {
     closed: Vec<usize>,
     with: Vec<Option<With>>,
     order_by: Vec<Option<OrderBy>>,
-    from: Vec<Vec<TableWithJoins>>,
+    selects: Vec<Clauses>,
+}
+
+/// The clauses of a SELECT that are looked at before or after its list.
+struct Clauses {
+    from: Vec<TableWithJoins>,
+    having: Option<Expr>,
+    qualify: Option<Expr>,
 }
 
 impl Units {
@@ -1319,7 +1360,7 @@ impl VisitorMut for Units {
     }
 
     fn post_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
-        // It can name what the items of the SELECT list compute.
+        // So can this, and only after both sides of a set operation.
         let mut order_by = self.order_by.pop().flatten();
         if let Some(order_by) = &mut order_by {
             self.part(order_by);
@@ -1334,12 +1375,30 @@ impl VisitorMut for Units {
         for table in &mut from {
             let _ = VisitMut::visit(table, self);
         }
-        self.from.push(from);
+        self.selects.push(Clauses {
+            from,
+            having: select.having.take(),
+            qualify: select.qualify.take(),
+        });
+        self.made += 1;
+        self.open.push(self.made);
         ControlFlow::Continue(())
     }
 
     fn post_visit_select(&mut self, select: &mut Select) -> ControlFlow<()> {
-        select.from = self.from.pop().unwrap_or_default();
+        self.closed.extend(self.open.pop());
+        // They can name what the items of the list compute.
+        if let Some(mut clauses) = self.selects.pop() {
+            for clause in [&mut clauses.having, &mut clauses.qualify]
+                .into_iter()
+                .flatten()
+            {
+                self.part(clause);
+            }
+            select.from = clauses.from;
+            select.having = clauses.having;
+            select.qualify = clauses.qualify;
+        }
         ControlFlow::Continue(())
     }
 
@@ -1370,8 +1429,9 @@ impl VisitorMut for Units {
 }
 
 impl SqlQuery {
-    /// The query with the number of its part in each call. A subquery in a `FROM`
-    /// and a CTE are parts of their own, and so is an `ORDER BY`. A part reads
+    /// The query with the number of its part in each call. A subquery in a `FROM`, a
+    /// CTE and the list of a SELECT are parts of their own, and so are `HAVING`,
+    /// `QUALIFY` and `ORDER BY`, which come after the list. A part reads
     /// columns that calls in parts with lower numbers compute, and no others.
     #[must_use]
     pub fn with_units(&self) -> Self {
@@ -1382,7 +1442,7 @@ impl SqlQuery {
             closed: Vec::new(),
             with: Vec::new(),
             order_by: Vec::new(),
-            from: Vec::new(),
+            selects: Vec::new(),
         };
         let _ = VisitMut::visit(out.query_mut(), &mut units);
         // In the order in which they ended.
