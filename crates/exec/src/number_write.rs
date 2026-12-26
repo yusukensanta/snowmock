@@ -133,7 +133,6 @@ impl Written {
         let text = plain(i128::try_from(rounded).ok()?, scale);
         let (whole, part) = text.split_once('.').unwrap_or((&text, ""));
         let whole = whole.trim_start_matches('0');
-        let overflow = whole.len() > most;
 
         let Body {
             digits: body,
