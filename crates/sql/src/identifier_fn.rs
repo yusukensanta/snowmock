@@ -1,7 +1,7 @@
 //! `IDENTIFIER(...)`: a name given as a string or a bind.
 //!
-//! Snowflake takes `IDENTIFIER('db.schema.t')` and `IDENTIFIER(?)` wherever
-//! an object's name can stand, so that a client can pass a name as a bind.
+//! Snowflake takes `IDENTIFIER('db.schema.t')`, `IDENTIFIER(?)` and
+//! `IDENTIFIER($variable)` wherever an object's name can stand, so that a client can pass a name as a bind.
 //! The connector's `write_pandas` names its stage and its table this way.
 //!
 //! The parsers know names only, so the call is replaced by the name in the
@@ -11,14 +11,47 @@
 
 use snowmock_core::{SfError, SfResult};
 
+use crate::placeholder::Placeholder;
 use crate::stage::object_name;
 
-/// A statement whose `IDENTIFIER` calls were replaced by the names.
+/// What the binds and session variables of a statement hold.
+#[derive(Clone, Copy)]
+pub struct Given<'a> {
+    /// The text of the bind at a position, counted from 1 over the `?` of the
+    /// whole statement; `None` when none was sent.
+    pub bind: &'a dyn Fn(usize) -> SfResult<Option<String>>,
+    /// The variable of a name; `None` when it isn't set, and `Some(None)` when
+    /// its value isn't a string.
+    pub variable: &'a dyn Fn(&str) -> Option<Option<String>>,
+}
+
+/// The placeholder `text` at the byte `at` of `sql`, for an error about it.
+pub(crate) fn placeholder(sql: &str, at: usize, text: &str) -> Placeholder {
+    let before = sql.get(..at).unwrap_or(sql);
+    let position = before.chars().rev().take_while(|c| *c != '\n').count();
+    Placeholder {
+        line: u64::try_from(before.matches('\n').count() + 1).unwrap_or(u64::MAX),
+        position: u64::try_from(position).unwrap_or(u64::MAX),
+        text: text.to_string(),
+    }
+}
+
+/// The name of the session variable at `at`, where its `$` is, in upper case,
+/// and the index after it.
+pub(crate) fn variable_name(sql: &str, at: usize) -> (String, usize) {
+    let rest = sql.get(at + 1..).unwrap_or_default();
+    let length = rest
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$'))
+        .unwrap_or(rest.len());
+    (rest[..length].to_ascii_uppercase(), at + 1 + length)
+}
+
+/// A statement in which names or strings stand for binds and variables.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Named {
-    /// The statement with names in place of the calls.
+    /// The statement with their values.
     pub sql: String,
-    /// The positions of the `?` placeholders that were names, in ascending
+    /// The positions of the `?` placeholders that were replaced, in ascending
     /// order. The other placeholders keep their order.
     pub binds: Vec<usize>,
 }
@@ -28,7 +61,7 @@ fn invalid(found: &str) -> SfError {
         "001003",
         "42000",
         format!(
-            "SQL compilation error:\nsyntax error: IDENTIFIER takes a string constant or a bind, found '{found}'"
+            "SQL compilation error:\nsyntax error: IDENTIFIER takes a string constant, a bind or a session variable, found '{found}'"
         ),
     )
 }
@@ -72,36 +105,41 @@ fn skip_whitespace(bytes: &[u8], mut i: usize) -> usize {
     i
 }
 
-/// The name that the argument of an `IDENTIFIER` call at `arg` gives, and the
+/// The quoted name that the argument of an `IDENTIFIER` call at `arg` gives, and the
 /// index after the argument. `position` is the placeholder's, if it is one.
-fn argument(
-    sql: &str,
-    arg: usize,
-    position: usize,
-    bind: &dyn Fn(usize) -> SfResult<Option<String>>,
-) -> SfResult<(String, usize)> {
+fn argument(sql: &str, arg: usize, position: usize, given: Given<'_>) -> SfResult<(String, usize)> {
     let bytes = sql.as_bytes();
     match bytes.get(arg) {
         Some(b'?') => {
-            let text = bind(position)?.ok_or_else(|| {
-                SfError::new(
-                    "002049",
-                    "42601",
-                    format!(
-                        "SQL compilation error: error line 1 at position {arg}\nBind variable ? not set."
-                    ),
-                )
-            })?;
-            Ok((text, arg + 1))
+            let text =
+                (given.bind)(position)?.ok_or_else(|| placeholder(sql, arg, "?").missing_bind())?;
+            Ok((quoted(&text)?, arg + 1))
         }
         Some(b'\'') => {
             let end = skip_quoted(bytes, arg, b'\'', false);
             let inner = sql.get(arg + 1..end.saturating_sub(1)).unwrap_or_default();
-            Ok((inner.replace("''", "'"), end))
+            Ok((quoted(&inner.replace("''", "'"))?, end))
         }
-        Some(b'$' | b':') => Err(SfError::not_supported(
-            "IDENTIFIER with a session variable or a numbered bind",
-        )),
+        Some(b'$') if bytes.get(arg + 1) != Some(&b'$') => {
+            let (name, end) = variable_name(sql, arg);
+            let value = (given.variable)(&name)
+                .ok_or_else(|| placeholder(sql, arg, "$").missing_variable(&name))?;
+            // One that holds no name, also none that is NULL or a number
+            // (recorded 2026-12-26).
+            let name = value.and_then(|text| quoted(&text).ok()).ok_or_else(|| {
+                let at = placeholder(sql, arg, "$");
+                SfError::new(
+                    "000904",
+                    "42000",
+                    format!(
+                        "SQL compilation error: error line {} at position {}\ninvalid identifier '${name}'",
+                        at.line, at.position
+                    ),
+                )
+            })?;
+            Ok((name, end))
+        }
+        Some(b':') => Err(SfError::not_supported("IDENTIFIER with a numbered bind")),
         _ => {
             let found: String = sql
                 .get(arg..)
@@ -114,18 +152,15 @@ fn argument(
     }
 }
 
-/// Replaces every `IDENTIFIER('<name>')` and `IDENTIFIER(?)` in `sql` by the
-/// name. `bind` gives the text of the bind at a position (counted from 1 over
-/// the `?` of the whole statement), or `None` when none was sent. Returns
-/// `None` when the statement has no such call.
+/// Replaces every `IDENTIFIER('<name>')`, `IDENTIFIER(?)` and
+/// `IDENTIFIER($variable)` in `sql` by the name. Returns `None` when the
+/// statement has no such call.
 ///
 /// # Errors
-/// `001003` when the argument is neither a string nor a bind, or is not an
-/// object name; `002049` when the bind is missing; what `bind` fails with.
-pub fn resolve_identifiers(
-    sql: &str,
-    bind: &dyn Fn(usize) -> SfResult<Option<String>>,
-) -> SfResult<Option<Named>> {
+/// `001003` when the argument is none of these, or is not an object name;
+/// `000904` when a variable holds none; `002049` and `002211` when the bind or
+/// the variable is missing; what `given.bind` fails with.
+pub fn resolve_identifiers(sql: &str, given: Given<'_>) -> SfResult<Option<Named>> {
     let bytes = sql.as_bytes();
     let (mut out, mut copied, mut i) = (String::new(), 0, 0);
     let (mut placeholders, mut consumed) = (0, Vec::new());
@@ -183,14 +218,14 @@ pub fn resolve_identifiers(
                     placeholders += 1;
                     consumed.push(placeholders);
                 }
-                let (name, after) = argument(sql, arg, placeholders, bind)?;
+                let (name, after) = argument(sql, arg, placeholders, given)?;
                 let close = skip_whitespace(bytes, after);
                 if bytes.get(close) != Some(&b')') {
                     let found: String = sql[after..].chars().take(20).collect();
                     return Err(invalid(found.trim()));
                 }
                 out.push_str(&sql[copied..start]);
-                out.push_str(&quoted(&name)?);
+                out.push_str(&name);
                 i = close + 1;
                 copied = i;
             }
@@ -218,7 +253,16 @@ mod tests {
     use super::*;
 
     fn resolve(sql: &str, binds: &[&str]) -> SfResult<Option<Named>> {
-        resolve_identifiers(sql, &|pos| Ok(binds.get(pos - 1).map(ToString::to_string)))
+        let given = Given {
+            bind: &|pos| Ok(binds.get(pos - 1).map(ToString::to_string)),
+            variable: &|name| match name {
+                "V" => Some(Some("db.\"t 1\"".to_string())),
+                "BAD" => Some(Some("not a name".to_string())),
+                "N" => Some(None),
+                _ => None,
+            },
+        };
+        resolve_identifiers(sql, given)
     }
 
     #[test]
@@ -291,6 +335,27 @@ mod tests {
         assert_eq!(named.binds, [2]);
     }
 
+    /// Recorded on Snowflake 10.44 on 2026-12-26.
+    #[test]
+    fn a_variable_can_hold_the_name() {
+        let named = resolve("select a from identifier( $v ) x where b = ?", &["1"])
+            .unwrap()
+            .unwrap();
+        assert_eq!(named.sql, "select a from \"DB\".\"t 1\" x where b = ?");
+        assert_eq!(named.binds, Vec::<usize>::new());
+        for (name, code, message) in [
+            ("n", "000904", "invalid identifier '$N'"),
+            ("bad", "000904", "invalid identifier '$BAD'"),
+            ("u", "002211", "Session variable '$U' does not exist"),
+        ] {
+            let e = resolve(&format!("SELECT COUNT(*) N FROM IDENTIFIER(${name})"), &[]);
+            let e = e.unwrap_err();
+            assert_eq!(e.code, code);
+            let expected = format!("SQL compilation error: error line 1 at position 34\n{message}");
+            assert_eq!(e.message, expected);
+        }
+    }
+
     #[test]
     fn only_a_name_can_come_out() {
         assert_eq!(
@@ -305,12 +370,6 @@ mod tests {
                 "{bind}"
             );
         }
-        assert_eq!(
-            resolve("select * from identifier($v)", &[])
-                .unwrap_err()
-                .code,
-            "SNOWMOCK-0001"
-        );
         assert_eq!(
             resolve("select :2 from identifier(?)", &["t", "x"])
                 .unwrap_err()

@@ -145,7 +145,7 @@ fn answer(sql: &str, out: &QueryOutcome) -> String {
 }
 
 /// An answer without the parts of a message that snowmock has nowhere yet:
-/// the position of an unknown name, the hint about the role's privileges, and
+/// the position of an unknown name or of a subquery, the hint about the role's privileges, and
 /// what the parser says about a statement it can't read.
 fn comparable(answer: &str) -> String {
     let answer = answer
@@ -156,6 +156,11 @@ fn comparable(answer: &str) -> String {
         && let Some((_, name)) = rest.split_once('\n')
     {
         return format!("ERR 904 42000 {name}");
+    }
+    if answer.starts_with("ERR 2031 ")
+        && let Some((text, _)) = answer.split_once(" at line ")
+    {
+        return text.into();
     }
     // Where the parser stops, and what it says.
     if answer.starts_with("ERR 1003 ") && answer.contains("sql parser error") {
@@ -248,6 +253,7 @@ recorded! {
     merge_sources_and_casts
     numbers
     select_star
+    scalar_subqueries
     unique_keys
     update
     update_casts

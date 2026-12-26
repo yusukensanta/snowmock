@@ -923,16 +923,16 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`ASINH`](https://docs.snowflake.com/en/sql-reference/functions/asinh) | Works |
 | [`AS_<object_type>`](https://docs.snowflake.com/en/sql-reference/functions/as) | Not supported |
 | [`AS_ARRAY`](https://docs.snowflake.com/en/sql-reference/functions/as_array) | Emulated |
-| [`AS_BINARY`](https://docs.snowflake.com/en/sql-reference/functions/as_binary) | Not supported |
+| [`AS_BINARY`](https://docs.snowflake.com/en/sql-reference/functions/as_binary) | Emulated |
 | [`AS_BOOLEAN`](https://docs.snowflake.com/en/sql-reference/functions/as_boolean) | Emulated |
 | [`AS_CHAR , AS_VARCHAR`](https://docs.snowflake.com/en/sql-reference/functions/as_char-varchar) | Emulated |
-| [`AS_DATE`](https://docs.snowflake.com/en/sql-reference/functions/as_date) | Not supported |
+| [`AS_DATE`](https://docs.snowflake.com/en/sql-reference/functions/as_date) | Emulated |
 | [`AS_DECIMAL , AS_NUMBER`](https://docs.snowflake.com/en/sql-reference/functions/as_decimal-number) | Not supported |
 | [`AS_DOUBLE , AS_REAL`](https://docs.snowflake.com/en/sql-reference/functions/as_double-real) | Emulated |
 | [`AS_INTEGER`](https://docs.snowflake.com/en/sql-reference/functions/as_integer) | Emulated |
 | [`AS_OBJECT`](https://docs.snowflake.com/en/sql-reference/functions/as_object) | Emulated |
-| [`AS_TIME`](https://docs.snowflake.com/en/sql-reference/functions/as_time) | Not supported |
-| [`AS_TIMESTAMP_`](https://docs.snowflake.com/en/sql-reference/functions/as_timestamp) | Not supported |
+| [`AS_TIME`](https://docs.snowflake.com/en/sql-reference/functions/as_time) | Emulated |
+| [`AS_TIMESTAMP_`](https://docs.snowflake.com/en/sql-reference/functions/as_timestamp) | Emulated |
 | [`ATAN`](https://docs.snowflake.com/en/sql-reference/functions/atan) | Works |
 | [`ATAN2`](https://docs.snowflake.com/en/sql-reference/functions/atan2) | Works |
 | [`ATANH`](https://docs.snowflake.com/en/sql-reference/functions/atanh) | Works |
@@ -1319,13 +1319,13 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`IS_APPLICATION_ROLE_ACTIVATED (SYS_CONTEXT function)`](https://docs.snowflake.com/en/sql-reference/functions/is_application_role_activated) | Not supported |
 | [`IS_APPLICATION_ROLE_IN_SESSION`](https://docs.snowflake.com/en/sql-reference/functions/is_application_role_in_session) | Not supported |
 | [`IS_ARRAY`](https://docs.snowflake.com/en/sql-reference/functions/is_array) | Emulated |
-| [`IS_BINARY`](https://docs.snowflake.com/en/sql-reference/functions/is_binary) | Not supported |
+| [`IS_BINARY`](https://docs.snowflake.com/en/sql-reference/functions/is_binary) | Emulated |
 | [`IS_BOOLEAN`](https://docs.snowflake.com/en/sql-reference/functions/is_boolean) | Emulated |
 | [`IS_CHAR , IS_VARCHAR`](https://docs.snowflake.com/en/sql-reference/functions/is_char-varchar) | Emulated |
 | [`IS_CONFIGURATION_SET (SYS_CONTEXT function)`](https://docs.snowflake.com/en/sql-reference/functions/is_configuration_set) | Not supported |
 | [`IS_DATABASE_ROLE_ACTIVATED (SYS_CONTEXT function)`](https://docs.snowflake.com/en/sql-reference/functions/is_database_role_activated) | Not supported |
 | [`IS_DATABASE_ROLE_IN_SESSION`](https://docs.snowflake.com/en/sql-reference/functions/is_database_role_in_session) | Not supported |
-| [`IS_DATE , IS_DATE_VALUE`](https://docs.snowflake.com/en/sql-reference/functions/is_date-value) | Not supported |
+| [`IS_DATE , IS_DATE_VALUE`](https://docs.snowflake.com/en/sql-reference/functions/is_date-value) | Emulated |
 | [`IS_DECIMAL`](https://docs.snowflake.com/en/sql-reference/functions/is_decimal) | Emulated |
 | [`IS_DOUBLE , IS_REAL`](https://docs.snowflake.com/en/sql-reference/functions/is_double-real) | Emulated |
 | [`IS_GRANTED_TO_INVOKER_ROLE`](https://docs.snowflake.com/en/sql-reference/functions/is_granted_to_invoker_role) | Not supported |
@@ -1340,8 +1340,8 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`IS_ORGANIZATION_USER_GROUP_IN_SESSION`](https://docs.snowflake.com/en/sql-reference/functions/is_organization_user_group_in_session) | Not supported |
 | [`IS_ROLE_ACTIVATED (SYS_CONTEXT function)`](https://docs.snowflake.com/en/sql-reference/functions/is_role_activated) | Not supported |
 | [`IS_ROLE_IN_SESSION`](https://docs.snowflake.com/en/sql-reference/functions/is_role_in_session) | Not supported |
-| [`IS_TIME`](https://docs.snowflake.com/en/sql-reference/functions/is_time) | Not supported |
-| [`IS_TIMESTAMP_`](https://docs.snowflake.com/en/sql-reference/functions/is_timestamp) | Not supported |
+| [`IS_TIME`](https://docs.snowflake.com/en/sql-reference/functions/is_time) | Emulated |
+| [`IS_TIMESTAMP_`](https://docs.snowflake.com/en/sql-reference/functions/is_timestamp) | Emulated |
 | [`IS_USER_IMPORTED (SYS_CONTEXT function)`](https://docs.snowflake.com/en/sql-reference/functions/is_user_imported) | Not supported |
 | [`JAROWINKLER_SIMILARITY`](https://docs.snowflake.com/en/sql-reference/functions/jarowinkler_similarity) | Not supported |
 | [`JSON_EXTRACT_PATH_TEXT`](https://docs.snowflake.com/en/sql-reference/functions/json_extract_path_text) | Emulated |

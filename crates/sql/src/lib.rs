@@ -59,7 +59,7 @@ use sqlparser::ast::Statement;
 
 pub use default_value::EngineExpr;
 pub use generic::ObjectAlter;
-pub use identifier_fn::{Named, resolve_identifiers};
+pub use identifier_fn::{Given, Named, resolve_identifiers};
 pub use limits::{is_large, stack_size};
 pub use marked::mark_arguments;
 pub use merge::{ByName, Merge, MergeClause, MergeStatement, ROW_NUMBER, TARGET};
