@@ -4585,7 +4585,7 @@ mod tests {
     #[test]
     fn greatest_and_least_have_the_number_that_holds_their_arguments() {
         let engine = Engine::new(PartitionStore::in_memory());
-        let from = "from (select cast(1 as int) i, cast(2.5 as decimal(5,2)) n, \
+        let from = "from (select cast(1 as decimal(38,0)) i, cast(2.5 as decimal(5,2)) n, \
                     cast(3.125 as decimal(10,3)) m)";
         for (expr, want) in [
             ("greatest(1, 2)", "NUMBER(1,0)"),
