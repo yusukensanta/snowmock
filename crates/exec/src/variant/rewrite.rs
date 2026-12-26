@@ -75,6 +75,7 @@ fn ours(name: &str) -> bool {
         || arrays::is_ours(name)
         || as_number::is_ours(name)
         || gives_lists(name)
+        || crate::regexp::gives_array(name)
         || matches!(name, compare::KEY | compare::COUNT_KEY)
         || matches!(name, extreme::GREATEST | extreme::LEAST)
         || implicit::is_marker(name)
@@ -96,7 +97,8 @@ fn takes_values(name: &str) -> bool {
         extreme::GREATEST,
         extreme::LEAST,
     ];
-    ours(name) && !implicit::is_marker(name) && !others.contains(&name)
+    let text = crate::regexp::gives_array(name);
+    ours(name) && !text && !implicit::is_marker(name) && !others.contains(&name)
 }
 
 /// Gives each `TIMESTAMP_LTZ` among `args` the time zone it is printed in. A
