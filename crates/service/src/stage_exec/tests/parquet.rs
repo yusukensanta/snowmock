@@ -266,7 +266,7 @@ fn dates_times_and_bytes_keep_their_types() {
             .unwrap(),
             [
                 Value::text(ts),
-                Value::text(&format!("{ts} -0800")),
+                Value::text(format!("{ts} -0800")),
                 Value::Boolean(true)
             ]
         );
