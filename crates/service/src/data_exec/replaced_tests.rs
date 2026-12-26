@@ -21,7 +21,7 @@ fn waiting_changes() -> MutexGuard<'static, BTreeMap<String, (usize, Change)>> {
 }
 
 /// Runs what another session does now, if a test has asked for it.
-pub(super) fn meanwhile(table: &str) {
+pub(crate) fn meanwhile(table: &str) {
     let mut waiting = waiting_changes();
     let change = match waiting.get_mut(table) {
         Some((0, _)) => waiting.remove(table),
@@ -33,7 +33,9 @@ pub(super) fn meanwhile(table: &str) {
     };
     drop(waiting);
     if let Some((_, change)) = change {
-        change();
+        // The engine's threads can't start another statement themselves.
+        let done = std::thread::spawn(change).join();
+        assert!(done.is_ok(), "the other session failed");
     }
 }
 
@@ -153,6 +155,94 @@ fn a_renamed_table_is_written_under_its_new_name() {
 }
 
 #[test]
+fn a_renamed_table_is_written_when_its_definition_changed_too() {
+    let f = Fixture::new();
+    // Before the engine takes the values of the column, and after it.
+    for looks in [0, 1] {
+        f.then("create table race_numbered (n number autoincrement, id number)");
+        f.then("insert into race_numbered (id) values (10)");
+        let change = [
+            "alter table race_numbered rename to race_counted",
+            "alter table race_counted add column more number",
+            "create table race_numbered (n number autoincrement, id number)",
+        ];
+        let sql = "insert into race_numbered (id) select 20";
+        race(&f, "RACE_NUMBERED", looks, &change, sql);
+        let rows = f.texts("select n::varchar, id::varchar from race_counted order by 1");
+        assert_eq!(rows, [["1", "10"], ["2", "20"]], "{looks}");
+        // The new table has its own values.
+        f.then("insert into race_numbered (id) values (30)");
+        let rows = f.texts("select n::varchar, id::varchar from race_numbered");
+        assert_eq!(rows, [["1", "30"]], "{looks}");
+        f.then("drop table race_numbered");
+        f.then("drop table race_counted");
+    }
+    // Dropped before the engine takes the values.
+    f.then("create table race_numbered (n number autoincrement, id number)");
+    let sql = "insert into race_numbered (id) values (1), (2)";
+    let row = race(&f, "RACE_NUMBERED", 0, &["drop table race_numbered"], sql);
+    assert_eq!(counts(&row), [2]);
+}
+
+#[test]
+fn a_statement_that_starts_again_reads_the_renamed_table() {
+    let f = fixture("RACE_BOTH");
+    for (sql, left) in [
+        (
+            "insert overwrite into race_both select id + 10 from race_both",
+            ["11", "12", "13"].as_slice(),
+        ),
+        (
+            "delete from race_both where id in (select max(id) from race_both)",
+            &["1", "2"],
+        ),
+    ] {
+        start(&f, "RACE_BOTH");
+        let change = [
+            "insert into race_both values (3)",
+            "alter table race_both rename to race_first",
+            "create table race_both (id number)",
+            "insert into race_both values (100)",
+        ];
+        race(&f, "RACE_BOTH", 0, &change, sql);
+        let rows: Vec<[&str; 1]> = left.iter().map(|id| [*id]).collect();
+        assert_eq!(ids(&f, "RACE_FIRST"), rows, "{sql}");
+        assert_eq!(ids(&f, "RACE_BOTH"), [["100"]], "{sql}");
+        f.then("drop table race_first");
+    }
+}
+
+#[test]
+fn a_table_that_a_temporary_one_hides_by_now_is_an_error() {
+    let f = fixture("RACE_HIDDEN");
+    f.then("create temporary table race_front (id number)");
+    let other = ["alter table race_hidden rename to race_front"];
+    wait(&f, "RACE_HIDDEN", 0, &other);
+    let error = f.error("insert into race_hidden values (3)");
+    assert_eq!(error.code, "SNOWMOCK-0001");
+    assert_eq!(ids(&f, "RACE_FRONT"), Vec::<Vec<String>>::new());
+    f.then("drop table race_front");
+    assert_eq!(ids(&f, "RACE_FRONT"), [["1"], ["2"]]);
+}
+
+#[test]
+fn truncate_leaves_a_new_table_alone() {
+    let f = fixture("RACE_TRUNCATED");
+    let change = [
+        "create or replace table race_truncated (id number)",
+        "insert into race_truncated values (100)",
+    ];
+    race(
+        &f,
+        "RACE_TRUNCATED",
+        0,
+        &change,
+        "truncate table race_truncated",
+    );
+    assert_eq!(ids(&f, "RACE_TRUNCATED"), [["100"]]);
+}
+
+#[test]
 fn a_statement_that_starts_again_does_not_take_another_table() {
     let f = fixture("RACE_AGAIN");
     for sql in [
@@ -199,7 +289,12 @@ fn copy_leaves_a_table_that_took_the_name_alone() {
     ] {
         let f = fixture("RACE_COPIED");
         f.put("put file:///tmp/r.csv @s", "r.csv", "5\n6\n");
-        let copy = format!("copy into race_copied from @s {options}");
+        let from = if looks == 0 {
+            "@s"
+        } else {
+            "(select $1 + 0 from @s)"
+        };
+        let copy = format!("copy into race_copied from {from} {options}");
         race(&f, "RACE_COPIED", looks, &[replace], &copy);
         assert_eq!(ids(&f, "RACE_COPIED"), Vec::<Vec<String>>::new(), "{looks}");
         // It has no load history either: the file is loaded.

@@ -304,7 +304,7 @@ impl CatalogExec<'_> {
             if replaced.unwrap_or(true) {
                 return Ok(done);
             }
-            match self.read_again(target, |name| self.table_input(name, action))? {
+            match self.read_again(target, &input.name, |name| self.table_input(name, action))? {
                 Some(now) => found = now,
                 None => return Ok(done),
             }

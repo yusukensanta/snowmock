@@ -55,16 +55,17 @@ Partitions are never edited, so these statements are copy-on-write: each writes 
 
 ## A table that changes its name while a statement runs
 
-A statement reads its table once and writes to that table, not to its name. Before it writes, it looks for the table by name and creation time, and no other session can change a table until it has written:
+A statement reads its table once and writes to that table, not to its name. Before it writes, it looks for the table by name and creation time, and until it has written no other session can create, drop, rename or write to a table:
 
 - The table was renamed: the rows go to it under its new name.
 - It was dropped or replaced, or its schema was: the statement succeeds with its usual counts and writes nothing. A new table of the name keeps its rows, and after a `COPY` it has no load history.
 
-This holds for `INSERT`, `INSERT OVERWRITE`, `UPDATE`, `DELETE`, `MERGE` and `COPY`.
+This holds for `INSERT`, `INSERT OVERWRITE`, `UPDATE`, `DELETE`, `MERGE`, `COPY` and `TRUNCATE`. The values of an `AUTOINCREMENT` column come from the same table, so a new table of the name starts with its own first value.
 
 ## Differences
 
 - What a statement writes to a table that was dropped or replaced meanwhile is lost. On Snowflake it is in the dropped table, and `UNDROP` shows it; snowmock has no `UNDROP TABLE`.
+- A statement fails with `SNOWMOCK-0001` and writes nothing when its table was renamed meanwhile to the name of a temporary table of the session.
 - Pruning uses min, max and NULL count only, and its numbers are in the server log rather than a query profile (see [pruning](pruning.md)). Metadata-only `COUNT(*)`/MIN/MAX and `GET_QUERY_OPERATOR_STATS` come next.
 - Partition files of dropped or replaced tables stay in the store; there's no garbage collection or Time Travel retention yet.
 - Each INSERT, UPDATE, DELETE, MERGE and TRUNCATE is its own version, written immediately, also inside a transaction, which only remembers how to undo it ([transactions](transactions.md)).

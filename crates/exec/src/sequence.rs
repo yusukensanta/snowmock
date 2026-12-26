@@ -62,6 +62,7 @@ pub(crate) fn register(ctx: &SessionContext, source: Option<Arc<dyn Sequences>>)
                     TypeSignature::Any(3),
                     TypeSignature::Any(4),
                     TypeSignature::Any(5),
+                    TypeSignature::Any(6),
                 ],
                 Volatility::Volatile,
             ),

@@ -9,7 +9,9 @@
 //! the engine writes the rows of the next version into new partitions, and the
 //! catalog swaps the table's list for them. `TRUNCATE` swaps it for an empty one.
 
-use snowmock_catalog::{ColumnStats, ObjectKey, PartitionMeta, Table, model::does_not_exist};
+use snowmock_catalog::{
+    ColumnStats, ObjectKey, PartitionMeta, Table, model::does_not_exist, sequence,
+};
 use snowmock_core::stack::{self, on_own_stack};
 use snowmock_core::{Ident, SfError, SfResult, SfType, Value};
 use snowmock_exec::{
@@ -26,7 +28,7 @@ use crate::{Bind, Column};
 
 mod merge;
 #[cfg(test)]
-mod replaced_tests;
+pub(crate) mod replaced_tests;
 
 /// Snowflake's error for a single-row subquery that returns several rows.
 fn single_row_error() -> SfError {
@@ -525,41 +527,46 @@ impl CatalogExec<'_> {
         columns: &[String],
         source: SqlQuery,
     ) -> SfResult<()> {
-        if let Some(found) = self.read_again(table, |name| self.insert_target(name))? {
+        let name = [&table.database, &table.schema, &table.name].map(Clone::clone);
+        if let Some(found) = self.read_again(table, &name, |name| self.insert_target(name))? {
             self.insert(found, columns, source, false)?;
         }
         Ok(())
     }
 
     /// Reads `table` anew for a statement that has read it before. `None` when
-    /// it is gone.
+    /// it is gone. For the engine it keeps `called`, the name that the
+    /// statement's text has, also when it was renamed.
     fn read_again(
         &self,
         table: &Table,
+        called: &[String; 3],
         read: impl FnOnce(&ObjName) -> SfResult<(Table, TableInput)>,
     ) -> SfResult<Option<(Table, TableInput)>> {
         self.if_still_there(table, |(d, s, t)| {
-            read(&ObjName([d, s, t].map(String::from).to_vec()))
+            let (table, mut input) = read(&ObjName([d, s, t].map(String::from).to_vec()))?;
+            input.name.clone_from(called);
+            Ok((table, input))
         })
     }
 
     /// The name that `table`, which the statement has read, has now. `None`
     /// when it is gone, also when another one has its name.
     fn name_now(&self, table: &Table) -> SfResult<Option<[String; 3]>> {
-        let same = |now: &Table| now.created_on == table.created_on;
-        let found = self
-            .store
-            .table(&table.database, &table.schema, &table.name)?
-            .filter(same);
-        let found =
-            match found {
-                // It can have been renamed.
-                None => self.store.tables(None, None)?.into_iter().find(|now| {
-                    same(now) && now.kind == table.kind && now.columns == table.columns
-                }),
-                found => found,
-            };
-        Ok(found.map(|t| [t.database, t.schema, t.name]))
+        let name = (&*table.database, &*table.schema, &*table.name);
+        if let Some(now) = sequence::table_now(self.store, name, table.created_on)? {
+            return Ok(Some([now.database, now.schema, now.name]));
+        }
+        // It can have got the name of a temporary table of this session.
+        for database in self.store.databases()? {
+            let hidden = self.store.hidden_tables(&database.name)?;
+            if hidden.iter().any(|(t, _)| t.created_on == table.created_on) {
+                return Err(SfError::not_supported(
+                    "writing to a table that was renamed to the name of a temporary table meanwhile",
+                ));
+            }
+        }
+        Ok(None)
     }
 
     /// Runs `write` for `table`, which the statement has read, by the name that
@@ -612,7 +619,7 @@ impl CatalogExec<'_> {
                 return Ok(done);
             }
             next.clone_from(&again);
-            match self.read_again(&found.0, |name| self.insert_target(name))? {
+            match self.read_again(&found.0, &found.1.name, |name| self.insert_target(name))? {
                 Some(now) => found = now,
                 None => return Ok(done),
             }
@@ -711,12 +718,17 @@ impl CatalogExec<'_> {
     /// which are the last column of `source`. For a `COPY`.
     pub(crate) fn refused_by(
         &self,
-        table: &ObjName,
+        table: &Table,
         columns: &[String],
         source: &SqlQuery,
     ) -> SfResult<Vec<(usize, Refused)>> {
-        let (target, input) = self.insert_target(table)?;
-        let positions = column_positions(&target, columns)?;
+        let positions = column_positions(table, columns)?;
+        // Nothing reads or writes the table.
+        let input = TableInput {
+            name: [&table.database, &table.schema, &table.name].map(Clone::clone),
+            columns: spec(table),
+            partitions: Vec::new(),
+        };
         let bound = self.bound(source)?;
         let (sql, tables) = self.prepare(&bound, "INSERT", Some(&input))?;
         let planning = self.planning(stack_for(&sql, &tables));
@@ -803,7 +815,7 @@ impl CatalogExec<'_> {
             ));
         }
         let (d, s, t) = self.resolve_table(table, "TRUNCATE TABLE")?;
-        if self.store.table(&d, &s, &t)?.is_none() {
+        let Some(found) = self.store.table(&d, &s, &t)? else {
             // IF EXISTS is about the table, not about its schema.
             let exists = if s == "INFORMATION_SCHEMA" {
                 self.store.database(&d)?.is_some()
@@ -818,11 +830,12 @@ impl CatalogExec<'_> {
             } else {
                 Err(no_such_table(table))
             };
-        }
-        self.store
-            .replace_partitions((&d, &s, &t), None, Vec::new())?;
-        self.store.clear_loads((&d, &s, &t))?;
-        self.store.touch_table((&d, &s, &t), self.now)?;
+        };
+        self.if_still_there(&found, |name| {
+            self.store.replace_partitions(name, None, Vec::new())?;
+            self.store.clear_loads(name)?;
+            self.store.touch_table(name, self.now)
+        })?;
         Ok(Output::status(crate::catalog_exec::SUCCESS))
     }
 }
