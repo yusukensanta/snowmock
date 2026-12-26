@@ -53,7 +53,7 @@ use crate::format_funcs::{self, Target};
 use crate::ltz::{self, input_schema, map_named};
 use crate::session_formats::{OWN_TEXT, SessionFormats};
 use crate::{
-    ColumnSpec, StatementTime, assign, detect, plan_widths, sf_type_of, timestamp_tz, variant,
+    ColumnSpec, StatementTime, assign, detect, plan_widths, sf_type_of, sized, timestamp_tz, variant,
 };
 
 const DAY: i128 = 86_400_000_000_000;
@@ -242,7 +242,11 @@ impl Rule {
 
     /// `value` as text in the session's format, if it has one for its type.
     fn written(&self, value: &Expr, schema: &DFSchema) -> Result<Option<Expr>> {
-        let format = self.formats.output(&value.get_type(schema)?);
+        let ty = value.get_type(schema)?;
+        if ty.is_binary() && self.formats.base64() {
+            return Ok(Some(sized::write_call(value.clone())));
+        }
+        let format = self.formats.output(&ty);
         format
             .map(|format| format_funcs::write_call(value.clone(), schema, &self.time_zone, format))
             .transpose()
@@ -330,7 +334,7 @@ impl Rule {
                 } else {
                     let mut call = f.clone();
                     let input = |target| self.formats.input(target).map(str::to_string);
-                    if variant::set_format(&mut call, input) {
+                    if variant::set_format(&mut call, input, self.formats.binary_input()) {
                         return Ok(Transformed::yes(Expr::ScalarFunction(call)));
                     }
                     if self.formats.writes()
@@ -341,6 +345,11 @@ impl Rule {
                     // These go on with a value that is converted already.
                     let first = match f.func.name() {
                         "snowmock_cast_varchar" => self.written(value, schema)?,
+                        "snowmock_cast_binary" if value.get_type(schema)?.is_string() => {
+                            let try_ = f.args.get(2) == Some(&lit(true));
+                            let encoding = self.formats.binary_input();
+                            encoding.map(|e| sized::read_call(value.clone(), e, try_))
+                        }
                         timestamp_tz::NAME => {
                             let try_ = f.args.get(2) == Some(&lit(true));
                             self.read(value, &timestamp_tz::struct_type(), try_, schema)?
@@ -586,9 +595,7 @@ fn hex_cells(
         }
         assign::check_type(column, ty).map_err(|e| DataFusionError::External(Box::new(e)))?;
         if from.is_binary() {
-            let hex = vec![std::mem::take(value), lit(i64::from(i32::MAX)), lit(false)];
-            let udf = Arc::new(crate::sized::varchar_cast());
-            *value = Expr::ScalarFunction(ScalarFunction::new_udf(udf, hex));
+            *value = sized::own_call(std::mem::take(value));
         }
     }
     Ok(bytes == Some(true))

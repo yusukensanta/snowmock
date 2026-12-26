@@ -24,8 +24,10 @@ use snowmock_storage::unload::write_parquet_files;
 
 use crate::as_text;
 use crate::load::decimal_text;
-use crate::ltz;
+use crate::session_formats::SessionFormats;
 use crate::variant::json::{self, Json};
+use crate::variant::typed::Typed;
+use crate::{format_funcs, ltz};
 
 /// How a CSV file is written.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -93,6 +95,8 @@ pub struct Unloading<'a> {
     pub max_file_size: u64,
     /// The session's `TIMEZONE`, for `TIMESTAMP_LTZ` values.
     pub time_zone: &'a str,
+    /// The session's formats.
+    pub formats: &'a SessionFormats,
 }
 
 /// A file that was written.
@@ -125,11 +129,58 @@ fn zoned_text(nanos: i128, offset: i128) -> String {
     ltz::format_ltz(nanos + offset, offset)
 }
 
-/// A value as text, in the session's default output formats; `None` is NULL.
+/// A date, time or timestamp in the session's output format for it, if that
+/// isn't the default. `FF` has the digits of the type's scale.
+fn formatted(
+    value: &Value,
+    ty: SfType,
+    time_zone: &str,
+    formats: &SessionFormats,
+) -> SfResult<Option<String>> {
+    let nanos = |n: i128| i64::try_from(n).map_err(|_| SfError::internal("a time out of range"));
+    let typed = match value {
+        Value::Date(days) => Typed::Date(*days),
+        Value::Time(at) => Typed::Time(*at),
+        Value::TimestampNtz(at) => Typed::Ntz(nanos(*at)?),
+        Value::TimestampLtz(at) => {
+            let seconds = ltz::offset_at(*at, time_zone)? / 1_000_000_000;
+            Typed::Ltz(nanos(*at)?, i32::try_from(seconds).unwrap_or(0))
+        }
+        Value::TimestampTz {
+            nanos: at,
+            offset_minutes,
+        } => Typed::Tz(nanos(*at)?, *offset_minutes),
+        _ => return Ok(None),
+    };
+    let scale = match ty {
+        SfType::Time { scale }
+        | SfType::TimestampNtz { scale }
+        | SfType::TimestampLtz { scale }
+        | SfType::TimestampTz { scale } => scale,
+        _ => 0,
+    };
+    formats
+        .output_typed(&typed)
+        .map(|format| format_funcs::write_typed(&typed, format, scale))
+        .transpose()
+}
+
+/// A value as text, in the session's output formats; `None` is NULL. Bytes are
+/// hexadecimal whatever `BINARY_OUTPUT_FORMAT` is, and a semi-structured value
+/// has its text already (recorded 2026-12-26).
 ///
 /// # Errors
-/// For a timestamp that the session's time zone has no wall clock for.
-pub fn text(value: &Value, ty: SfType, time_zone: &str) -> SfResult<Option<String>> {
+/// For a timestamp that the session's time zone has no wall clock for, and for
+/// a format that can't be written.
+pub fn text(
+    value: &Value,
+    ty: SfType,
+    time_zone: &str,
+    formats: &SessionFormats,
+) -> SfResult<Option<String>> {
+    if let Some(text) = formatted(value, ty, time_zone, formats)? {
+        return Ok(Some(text));
+    }
     Ok(Some(match value {
         Value::Null => return Ok(None),
         Value::Text(t) if is_semi_structured(ty) => semi_structured(t)?.compact(),
@@ -311,7 +362,7 @@ impl Unloading<'_> {
                         if i > 0 {
                             line.push(format.field_delimiter);
                         }
-                        let value = text(value, column.ty, self.time_zone)?;
+                        let value = text(value, column.ty, self.time_zone, self.formats)?;
                         format.field(value, column.ty, line)?;
                     }
                     Ok(())
@@ -328,7 +379,7 @@ impl Unloading<'_> {
                 self.text_files(rows, *gzip, &header, |row, line| {
                     // SQL NULL is an empty line.
                     let value = row.first().unwrap_or(&Value::Null);
-                    line.push_str(&text(value, *ty, self.time_zone)?.unwrap_or_default());
+                    line.push_str(&text(value, *ty, self.time_zone, self.formats)?.unwrap_or_default());
                     Ok(())
                 })
             }
@@ -537,6 +588,7 @@ mod tests {
             header,
             max_file_size,
             time_zone: UTC,
+            formats: &SessionFormats::default(),
         }
         .files(&rows)
     }
@@ -610,7 +662,7 @@ mod tests {
                 "[1,undefined]",
             ),
         ] {
-            let text = text(&value, ty, "America/Los_Angeles").unwrap();
+            let text = text(&value, ty, "America/Los_Angeles", &SessionFormats::default()).unwrap();
             assert_eq!(text.as_deref(), Some(expected));
         }
     }

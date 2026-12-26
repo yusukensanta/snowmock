@@ -7,8 +7,9 @@
 //!
 //! - A string longer than `n` characters fails with `100078`; a binary value
 //!   longer than `n` bytes with `100145`. `TRY_CAST` gives NULL instead.
-//! - A string cast to BINARY is read as hex (the default
-//!   `BINARY_INPUT_FORMAT`); one that isn't fails with `100115`. Snowflake
+//! - A string cast to BINARY is read as hex; one that isn't fails with
+//!   `100115`. With another `BINARY_INPUT_FORMAT` [`read_call`] has made hex
+//!   of it before. Snowflake
 //!   doesn't check its length, and neither does this.
 //!
 //! The length rides in the result field's metadata under [`LENGTH`], as a
@@ -18,17 +19,22 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::sync::Arc;
 
-use arrow::array::{Array, ArrayRef, AsArray, BinaryBuilder, StringBuilder};
+use arrow::array::{Array, ArrayRef, AsArray, BinaryBuilder, StringArray, StringBuilder};
 use arrow::datatypes::{DataType, Field, FieldRef};
+use base64::Engine as _;
+use base64::alphabet;
+use base64::engine::{GeneralPurpose, GeneralPurposeConfig};
 use datafusion::common::ScalarValue;
 use datafusion::common::internal_err;
 use datafusion::common::metadata::FieldMetadata;
 use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::{
-    ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature,
+    ColumnarValue, Expr, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature,
     Volatility,
 };
 use snowmock_core::{SfError, SfType};
+
+use crate::session_formats::OWN_TEXT;
 
 /// Result-field metadata key holding a sized cast's length.
 pub(crate) const LENGTH: &str = "snowmock.length";
@@ -172,8 +178,8 @@ impl ScalarUDFImpl for Sized {
     }
 }
 
-/// Text no longer than `length` characters. Bytes are written as hex (the
-/// default `BINARY_OUTPUT_FORMAT`); other types as [`crate::as_text`] does.
+/// Text no longer than `length` characters. Bytes are written as hex, unless
+/// [`write_call`] has written them; other types as [`crate::as_text`] does.
 fn varchar(array: &ArrayRef, length: usize, try_: bool) -> Result<ArrayRef> {
     let text: ArrayRef = if matches!(
         array.data_type(),
@@ -219,7 +225,7 @@ fn binary(array: &ArrayRef, length: usize, try_: bool) -> Result<ArrayRef> {
     ) {
         let text = arrow::compute::cast(array, &DataType::Utf8)?;
         for s in text.as_string::<i32>() {
-            match s.map(|s| (s, from_hex(s))) {
+            match s.map(|s| (s, from_hex(s.trim_start_matches(OWN_TEXT)))) {
                 None => out.append_null(),
                 Some((_, Some(bytes))) => out.append_value(bytes),
                 Some((_, None)) if try_ => out.append_null(),
@@ -261,6 +267,134 @@ fn binary(array: &ArrayRef, length: usize, try_: bool) -> Result<ArrayRef> {
 pub(crate) fn column_bytes(array: &ArrayRef, length: usize) -> Result<ArrayRef> {
     let bytes = binary(array, length, false)?;
     binary(&bytes, length, false)
+}
+
+/// How text stands for bytes other than as hexadecimal digits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum Encoding {
+    Base64,
+    Utf8,
+}
+
+/// Recorded 2026-12-26: white space is ignored, and so are bits that the last
+/// character has too many; the padding must be there.
+const BASE64: GeneralPurpose = GeneralPurpose::new(
+    &alphabet::STANDARD,
+    GeneralPurposeConfig::new().with_decode_allow_trailing_bits(true),
+);
+
+impl Encoding {
+    /// `text` as hexadecimal text that snowmock writes for itself
+    /// ([`OWN_TEXT`]), which `text` can be already. `None` if it is illegal.
+    pub(crate) fn hex(self, text: &str) -> Option<String> {
+        if text.starts_with(OWN_TEXT) {
+            return Some(text.to_string());
+        }
+        let bytes = match self {
+            Self::Base64 => {
+                let digits: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+                BASE64.decode(digits).ok()?
+            }
+            Self::Utf8 => text.as_bytes().to_vec(),
+        };
+        Some(format!("{OWN_TEXT}{}", to_hex(&bytes)))
+    }
+
+    /// The same for the values of a column. `100114` for an illegal one, or
+    /// NULL with `try_`.
+    pub(crate) fn hex_column(self, array: &ArrayRef, try_: bool) -> Result<ArrayRef> {
+        let texts = arrow::compute::cast(array, &DataType::Utf8)?;
+        let hex = texts.as_string::<i32>().iter().map(|text| {
+            let Some(text) = text else { return Ok(None) };
+            match self.hex(text) {
+                None if !try_ => Err(sf(SfError::new(
+                    "100114",
+                    "22000",
+                    format!("The following string is not a legal base64-encoded value: '{text}'"),
+                ))),
+                hex => Ok(hex),
+            }
+        });
+        Ok(Arc::new(hex.collect::<Result<StringArray>>()?))
+    }
+}
+
+/// `bytes` as Base64.
+pub(crate) fn base64(bytes: &[u8]) -> String {
+    BASE64.encode(bytes)
+}
+
+/// `text` as the hexadecimal text of the bytes that it is in `encoding`.
+pub(crate) fn read_call(text: Expr, encoding: Encoding, try_: bool) -> Expr {
+    recode(Recode::Read(encoding, try_), text)
+}
+
+/// `bytes` as Base64.
+pub(crate) fn write_call(bytes: Expr) -> Expr {
+    recode(Recode::Base64, bytes)
+}
+
+/// `bytes` as hexadecimal text that no format of the session is for.
+pub(crate) fn own_call(bytes: Expr) -> Expr {
+    recode(Recode::Own, bytes)
+}
+
+fn recode(what: Recode, value: Expr) -> Expr {
+    Arc::new(ScalarUDF::from(Recoded {
+        what,
+        signature: Signature::any(1, Volatility::Immutable),
+    }))
+    .call(vec![value])
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Recode {
+    /// Text to hexadecimal text; NULL for an illegal one if the flag is set.
+    Read(Encoding, bool),
+    /// Bytes to Base64.
+    Base64,
+    /// Bytes to snowmock's own hexadecimal text.
+    Own,
+}
+
+/// The engine function behind [`read_call`], [`write_call`] and [`own_call`].
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct Recoded {
+    what: Recode,
+    signature: Signature,
+}
+
+impl ScalarUDFImpl for Recoded {
+    fn name(&self) -> &'static str {
+        match self.what {
+            Recode::Read(..) => "snowmock_bytes_as_hex",
+            Recode::Base64 => "snowmock_base64",
+            Recode::Own => "snowmock_own_hex",
+        }
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        Ok(DataType::Utf8)
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let array = args.args[0].to_array(args.number_rows)?;
+        let written = |write: &dyn Fn(&[u8]) -> String| -> Result<ArrayRef> {
+            let bytes = arrow::compute::cast(&array, &DataType::Binary)?;
+            let texts = bytes.as_binary::<i32>().iter().map(|b| b.map(write));
+            Ok(Arc::new(texts.collect::<StringArray>()))
+        };
+        let out = match self.what {
+            Recode::Read(encoding, try_) => encoding.hex_column(&array, try_)?,
+            Recode::Base64 => written(&base64)?,
+            Recode::Own => written(&|b| format!("{OWN_TEXT}{}", to_hex(b)))?,
+        };
+        Ok(ColumnarValue::Array(out))
+    }
 }
 
 /// The bytes that hexadecimal text of either case stands for.

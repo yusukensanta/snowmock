@@ -2329,6 +2329,7 @@ impl CatalogExec<'_> {
             binds,
             context: &mut *self.context,
             session_parameters: self.session_parameters,
+            loading: true,
             variables: self.variables,
             now: self.now,
             large: self.large,
@@ -3658,6 +3659,25 @@ mod tests {
             );
             assert!(e.message.contains(place), "{e:?}");
         }
+    }
+
+    /// Recorded 2026-12-26 (query 01c95172-c805-afd5-0006-11ba000ed6a6): the
+    /// file format says how a field is read as bytes, and the session how a
+    /// cast is.
+    #[test]
+    fn copy_reads_binary_without_the_sessions_format() {
+        let f = Fixture::new();
+        f.run("create table b (x binary)");
+        f.run("alter session set binary_input_format = 'BASE64'");
+        f.put("PUT file:///a.csv @s", "a.csv", "QUJD\n");
+        let csv = "FILE_FORMAT = (TYPE = CSV)";
+        for from in ["@s/a.csv", "(SELECT $1 FROM @s/a.csv)"] {
+            assert_eq!(f.error(&format!("COPY INTO b FROM {from} {csv}")).code, "100115");
+            f.run(&format!("COPY INTO b FROM {from} {csv} ON_ERROR = CONTINUE"));
+        }
+        assert_eq!(f.texts("select count(*) from b"), [["0"]]);
+        f.run(&format!("COPY INTO b FROM (SELECT $1::binary FROM @s/a.csv) {csv} FORCE = TRUE"));
+        assert_eq!(f.texts("select x::varchar from b"), [["414243"]]);
     }
 
     /// The conversions Snowflake 10.44 made of these texts on 2026-12-25.

@@ -619,7 +619,9 @@ impl CatalogExec<'_> {
             fill: None,
         };
         let values = &read.cells[index];
-        let mut found: Vec<(usize, SfError)> = refused(&spec, values, &self.statement_time())?
+        let mut time = self.statement_time();
+        time.formats = time.formats.for_loading(true);
+        let mut found: Vec<(usize, SfError)> = refused(&spec, values, &time)?
             .into_iter()
             .map(|r| (r.row, r.error))
             .collect();

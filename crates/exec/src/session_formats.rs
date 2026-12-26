@@ -25,6 +25,7 @@ use arrow::datatypes::{DataType, Field};
 use datafusion::error::Result;
 
 use crate::format_funcs::{self, Target};
+use crate::sized::Encoding;
 use crate::variant::typed::Typed;
 use crate::{StatementTime, ltz, timestamp_tz};
 
@@ -43,6 +44,11 @@ pub struct SessionFormats {
     ntz_output: Option<String>,
     ltz_output: Option<String>,
     tz_output: Option<String>,
+    binary_input: Option<Encoding>,
+    binary_base64: bool,
+    /// Whether text goes from a file into the columns of a `COPY`. The file
+    /// format says how it is read as bytes there, and not the session.
+    loading: bool,
 }
 
 impl SessionFormats {
@@ -54,6 +60,7 @@ impl SessionFormats {
             let own = Some(value(name)).filter(|v| !v.is_empty());
             Some(own.unwrap_or_else(|| value("TIMESTAMP_OUTPUT_FORMAT"))).filter(|v| v != default)
         };
+        let binary = value("BINARY_INPUT_FORMAT").to_ascii_uppercase();
         Self {
             date_input: input("DATE_INPUT_FORMAT"),
             time_input: input("TIME_INPUT_FORMAT"),
@@ -69,7 +76,30 @@ impl SessionFormats {
                 "TIMESTAMP_TZ_OUTPUT_FORMAT",
                 "YYYY-MM-DD HH24:MI:SS.FF3 TZHTZM",
             ),
+            binary_input: match binary.as_str() {
+                "BASE64" => Some(Encoding::Base64),
+                "UTF-8" | "UTF8" => Some(Encoding::Utf8),
+                _ => None,
+            },
+            binary_base64: value("BINARY_OUTPUT_FORMAT").eq_ignore_ascii_case("base64"),
+            loading: false,
         }
+    }
+
+    /// These formats for storing the texts of a file ([`Self::loading`]).
+    #[must_use]
+    pub fn for_loading(self, loading: bool) -> Self {
+        Self { loading, ..self }
+    }
+
+    /// How text is read as bytes, if not as hexadecimal.
+    pub(crate) fn binary_input(&self) -> Option<Encoding> {
+        self.binary_input
+    }
+
+    /// Whether bytes are written as Base64 and not as hexadecimal.
+    pub(crate) fn base64(&self) -> bool {
+        self.binary_base64
     }
 
     /// These formats without those for writing.
@@ -78,6 +108,8 @@ impl SessionFormats {
             date_input: self.date_input.clone(),
             time_input: self.time_input.clone(),
             timestamp_input: self.timestamp_input.clone(),
+            binary_input: self.binary_input,
+            loading: self.loading,
             ..Self::default()
         }
     }
@@ -152,6 +184,11 @@ impl<'a> Storing<'a> {
     /// The session's formats.
     pub(crate) fn formats(&self) -> &SessionFormats {
         self.formats
+    }
+
+    /// As [`SessionFormats::binary_input`], for a value that is stored.
+    pub(crate) fn binary_input(&self) -> Option<Encoding> {
+        self.formats.binary_input.filter(|_| !self.formats.loading)
     }
 
     /// As [`SessionFormats::input`].

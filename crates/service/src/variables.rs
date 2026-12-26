@@ -155,7 +155,7 @@ pub(crate) fn literal(v: &Variable) -> SfResult<BindLiteral> {
                 "TIMESTAMP_TZ(9)",
             )
         }
-        Value::Binary(b) => cast(civil::hex_text(b), "BINARY"),
+        Value::Binary(b) => cast(own(civil::hex_text(b)), "BINARY"),
     })
 }
 

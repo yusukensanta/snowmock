@@ -354,7 +354,13 @@ impl Target {
         };
         if let SfType::Binary { length } = column.ty {
             let length = usize::try_from(length).unwrap_or(usize::MAX);
-            return sized::column_bytes(from, length)
+            let hex = match storing.binary_input() {
+                Some(encoding) if from.data_type().is_string() => encoding
+                    .hex_column(from, false)
+                    .map_err(|e| self.failed(column, engine_error(&e)))?,
+                _ => Arc::clone(from),
+            };
+            return sized::column_bytes(&hex, length)
                 .map_err(|e| self.failed(column, engine_error(&e)));
         }
         let cast = storing.convert(from, field, to).map_err(|e| {

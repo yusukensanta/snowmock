@@ -32,6 +32,7 @@ use snowmock_core::{SfError, SfResult, SfType, Value};
 use crate::detect;
 use crate::format_funcs::{self, Target};
 use crate::session_formats::{OWN_TEXT, Storing};
+use crate::sized::Encoding;
 use crate::timestamp_tz::is_timestamp_tz;
 
 use super::arrays::invalid_types;
@@ -158,12 +159,17 @@ pub(super) fn set_zone(f: &mut ScalarFunction, zone: &str) -> bool {
 pub(crate) fn set_format(
     f: &mut ScalarFunction,
     input: impl FnOnce(Target) -> Option<String>,
+    binary: Option<Encoding>,
 ) -> bool {
     if f.func.name() != SCALAR || f.args.len() != 3 {
         return false;
     }
-    let target = constant_text(f.args.get(1).and_then(Expr::as_literal)).and_then(temporal);
-    let Some(format) = target.and_then(input) else {
+    let target = constant_text(f.args.get(1).and_then(Expr::as_literal));
+    let format = match target {
+        Some("BINARY") => binary.map(|encoding| encoding_name(encoding).to_string()),
+        target => target.and_then(temporal).and_then(input),
+    };
+    let Some(format) = format else {
         return false;
     };
     f.args.push(lit(format));
@@ -176,6 +182,14 @@ pub(super) fn writes_text(name: &str, args: &[Expr]) -> bool {
         TO_JSON | PARSE_JSON => true,
         SCALAR => constant_text(args.get(1).and_then(Expr::as_literal)) == Some("VARCHAR"),
         _ => false,
+    }
+}
+
+/// An encoding as the format for a cast to `BINARY`.
+const fn encoding_name(encoding: Encoding) -> &'static str {
+    match encoding {
+        Encoding::Base64 => "BASE64",
+        Encoding::Utf8 => "UTF-8",
     }
 }
 
@@ -507,7 +521,10 @@ pub(super) fn read_as(
     ty: SfType,
     storing: &Storing,
 ) -> SfResult<ArrayRef> {
-    let format = temporal(target).and_then(|target| storing.input(target));
+    let format = match target {
+        "BINARY" => storing.binary_input().map(encoding_name),
+        target => temporal(target).and_then(|target| storing.input(target)),
+    };
     let texts = texts(from, |v| {
         let v = v.printed(storing.formats())?;
         let Some(text) = scalar(v, target, storing.zone(), format)? else {
@@ -543,6 +560,15 @@ fn scalar(value: Json, target: &str, zone: Tz, format: Option<&str>) -> SfResult
     {
         let read = format_funcs::own_text(target_kind, text, format);
         return read.map(Some).ok_or_else(|| failed_cast(&value, target));
+    }
+    if let (Json::String(text), "BINARY", Some(format)) = (&value, target, format) {
+        let encoding = if format == encoding_name(Encoding::Utf8) {
+            Encoding::Utf8
+        } else {
+            Encoding::Base64
+        };
+        let hex = encoding.hex(text);
+        return hex.map(Some).ok_or_else(|| failed_cast(&value, target));
     }
     if format.is_some() && matches!(value, Json::Typed(_) | Json::Number(_)) {
         // The format is for strings.

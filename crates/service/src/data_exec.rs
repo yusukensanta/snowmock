@@ -365,7 +365,7 @@ impl CatalogExec<'_> {
             time_zone: crate::time_zone(self.session_parameters),
             week_start: crate::week_start(self.session_parameters),
             week_of_year_policy: crate::week_of_year_policy(self.session_parameters),
-            formats: crate::formats(self.session_parameters),
+            formats: crate::formats(self.session_parameters).for_loading(self.loading),
         }
     }
 
