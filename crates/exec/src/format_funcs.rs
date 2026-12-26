@@ -898,9 +898,8 @@ fn on_clock(nanos: i128, offset: i32, scale: u8) -> Written {
     }
 }
 
-/// A value in a `VARIANT` in `format`. `FF` has nine digits, as the value
-/// doesn't have the scale of the type that it came from.
-pub(crate) fn write_typed(value: &Typed, format: &str) -> SfResult<String> {
+/// `value` in `format`, where `FF` has `scale` digits.
+pub(crate) fn write_typed(value: &Typed, format: &str, scale: u8) -> SfResult<String> {
     if format.contains('%') {
         return Err(percent(format));
     }
@@ -915,7 +914,7 @@ pub(crate) fn write_typed(value: &Typed, format: &str) -> SfResult<String> {
         Typed::Tz(instant, offset) => (i128::from(*instant) + minutes(*offset), i32::from(*offset)),
         Typed::Binary(_) => return Ok(value.text()),
     };
-    Ok(Format::new(format).write(&on_clock(wall, offset, 9)))
+    Ok(Format::new(format).write(&on_clock(wall, offset, scale)))
 }
 
 /// The values of `array` to write, with wall clocks in `tz`.

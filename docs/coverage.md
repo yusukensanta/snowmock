@@ -165,7 +165,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`ALTER STREAMLIT`](https://docs.snowflake.com/en/sql-reference/sql/alter-streamlit) | Stored only |
 | [`ALTER TABLE`](https://docs.snowflake.com/en/sql-reference/sql/alter-table) | Emulated |
 | [`ALTER TABLE (event tables)`](https://docs.snowflake.com/en/sql-reference/sql/alter-table-event-table) | Not supported |
-| [`ALTER TABLE ... ALTER COLUMN`](https://docs.snowflake.com/en/sql-reference/sql/alter-table-column) | Not supported |
+| [`ALTER TABLE ... ALTER COLUMN`](https://docs.snowflake.com/en/sql-reference/sql/alter-table-column) | Stored only |
 | [`ALTER TAG`](https://docs.snowflake.com/en/sql-reference/sql/alter-tag) | Stored only |
 | [`ALTER TASK`](https://docs.snowflake.com/en/sql-reference/sql/alter-task) | Stored only |
 | [`ALTER TASK GRAPH`](https://docs.snowflake.com/en/sql-reference/sql/alter-task-graph) | Stored only |
@@ -190,7 +190,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`BEGIN`](https://docs.snowflake.com/en/sql-reference/sql/begin) | Emulated |
 | [`CALL`](https://docs.snowflake.com/en/sql-reference/sql/call) | Not supported |
 | [`CALL (with anonymous procedure)`](https://docs.snowflake.com/en/sql-reference/sql/call-with) | Not supported |
-| [`COMMENT`](https://docs.snowflake.com/en/sql-reference/sql/comment) | Not supported |
+| [`COMMENT`](https://docs.snowflake.com/en/sql-reference/sql/comment) | Emulated |
 | [`COMMIT`](https://docs.snowflake.com/en/sql-reference/sql/commit) | Emulated |
 | [`COPY FILES`](https://docs.snowflake.com/en/sql-reference/sql/copy-files) | Not supported |
 | [`COPY INTO <location>`](https://docs.snowflake.com/en/sql-reference/sql/copy-into-location) | Emulated |
