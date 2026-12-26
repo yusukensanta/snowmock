@@ -83,7 +83,6 @@ This holds for `INSERT`, `INSERT OVERWRITE`, `UPDATE`, `DELETE`, `MERGE`, `COPY`
 - Outside a transaction `COMMIT` and `ROLLBACK` succeed and do nothing. Inside one, a `ROLLBACK` brings back what an `UPDATE`, a `DELETE` or an `INSERT OVERWRITE` changed, but not what a `TRUNCATE` removed.
 - An expression in a `VALUES` list that fails or that isn't simple is `002014` on Snowflake (`values (1 / 0)`, `values (repeat('x', 300))`). snowmock computes it, and reports what fails in it.
 - Unsupported so far, reported as `SNOWMOCK-0001`:
-  - `COPY INTO <table>` into a `TIMESTAMP_TZ` column (#221);
   - `* RENAME …` over anything but a plain table, a join with `USING` or `NATURAL` whose columns are known, or a wildcard that also has an `ILIKE` or `REPLACE` (#145);
   - Time Travel (`AT`, `BEFORE`) and `CHANGES`. Snowflake reads an old version or the changes; for a table without history it fails with `000707` or `000709`, and without change tracking with `091930` (recorded 2026-12-24, #354). snowmock refuses all of them, whatever the table.
 - `FOR UPDATE` fails with `000002` as on Snowflake (recorded, #354).

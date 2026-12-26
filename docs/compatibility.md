@@ -122,7 +122,6 @@ How far each Snowflake command and function is supported is tracked in `registry
   - in a `MERGE`: a window function in a value, an aggregate in the values of an `INSERT`, a random value or a sequence in a clause's condition, and with a `WHEN NOT MATCHED` clause a subquery in `ON` that depends on the source ([merge](internals/merge.md));
   - an aggregate in a condition or a value of `INSERT ALL` or `INSERT FIRST` ([multi-table insert](internals/multi-table-insert.md));
   - `CLONE … AT | BEFORE`, `CLONE` of a schema with anything but tables, views, sequences, file formats, functions, procedures and stages, and reading a recursive view (a materialized view is only stored: reading it is `002003`);
-  - `COPY INTO <table>` into a `TIMESTAMP_TZ` column (#221);
   - most `ALTER TABLE` actions ([catalog](internals/catalog.md));
   - clauses after a table that the engine doesn't apply: Time Travel (`AT`, `BEFORE`), `CHANGES`. Until v0.14.13 they were ignored and the query read the whole current table (#354).
 - `CLONE` of a file format or a sequence copies it. Views, functions and procedures can't be cloned (`001003`), nor internal stages (`000002`), as on Snowflake. Every other type is `SNOWMOCK-0001`, also external stages, streams and tasks, which Snowflake clones ([catalog](internals/catalog.md#create-file-format--clone-and-create-sequence--clone)). Versions up to v0.14.13 accepted some of these and copied nothing.
