@@ -104,6 +104,7 @@ mod sequence;
 mod session_formats;
 mod set_numbers;
 mod shift;
+mod sign;
 mod sized;
 mod stored;
 mod strict_nulls;
