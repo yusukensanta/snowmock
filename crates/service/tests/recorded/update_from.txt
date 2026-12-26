@@ -197,7 +197,6 @@ invalid identifier 'NOPE'
 > UPDATE ~u11 SET id = COUNT(*)
 ERR 979 42601 SQL compilation error:
 [PSEUDOCOLUMN(VOL_ID)] is not a valid group by expression
-snowmock: ERR SNOWMOCK-0001
 
 > SELECT * FROM ~u11 ORDER BY id
 [{"ID":1,"V":"a"},{"ID":2,"V":"b"}]

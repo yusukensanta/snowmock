@@ -14,7 +14,6 @@ use sqlparser::ast::{
 use sqlparser::dialect::SnowflakeDialect;
 use sqlparser::tokenizer::{Token, Tokenizer};
 
-use crate::functions::check_default;
 use crate::key_options::{Kind, Written};
 use crate::names::{ObjName, canon, obj_name};
 use crate::print::sql_text;
@@ -216,6 +215,11 @@ fn check_added_default(col: &ColumnDef, expr: &Expr) -> SfResult<()> {
             format!("SQL compilation error:\nInvalid column default expression [{expr}]"),
         )
     };
+    // Fails when the table is altered: only the catalog knows whether there is
+    // such a function.
+    if crate::calls::calls_others(expr) {
+        return Ok(());
+    }
     if matches!(col.ty, SfType::Binary { .. }) {
         return Err(SfError::new(
             "002260",
@@ -285,7 +289,6 @@ fn column(def: &sqlparser::ast::ColumnDef) -> SfResult<ColumnDef> {
                 return Err(two_defaults(&col));
             }
             ColumnOption::Default(expr) => {
-                check_default(expr)?;
                 col.default = Some(sql_text(expr.clone()));
             }
             ColumnOption::Unique(_) | ColumnOption::ForeignKey(_) => {}
@@ -1008,6 +1011,8 @@ pub(crate) fn compile(
             Ok(Compiled::CreateSchema {
                 name: self::schema_name(schema_name)?,
                 mode,
+                transient: false,
+                comment: None,
             })
         }),
         Statement::CreateTable(ct) => create_table(ct, sql, ctas_names, keys)

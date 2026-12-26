@@ -1,0 +1,268 @@
+> CREATE OR REPLACE TABLE ~src (id INT, name STRING, amt INT)
+ok
+
+> INSERT INTO ~src VALUES (1,'a',10),(2,'b',200),(3,'c',3000)
+[{"#rows inserted":3}]
+
+> CREATE OR REPLACE TABLE ~t1 (id INT, name STRING)
+ok
+
+> CREATE OR REPLACE TABLE ~t2 (id INT, amt INT DEFAULT 7, note STRING DEFAULT 'd')
+ok
+
+> INSERT ALL INTO ~t1 VALUES (id, name) INTO ~t2 (id) VALUES (id) SELECT id, name, amt FROM ~src
+[{"#rows inserted into T1":3,"#rows inserted into T2":3}]
+
+> INSERT ALL
+   WHEN amt > 100 THEN INTO ~t1 (id) VALUES (id) INTO ~t1 (id) VALUES (amt)
+   WHEN amt > 1000 THEN INTO ~t2 (id, amt, note) VALUES (id, DEFAULT, NULL)
+   ELSE INTO ~t2 (id) VALUES (id + 100)
+  SELECT * FROM ~src
+[{"#rows inserted into T1":4,"#rows inserted into T2":2}]
+
+> INSERT FIRST WHEN amt > 1000 THEN INTO ~t2 (id) VALUES (id) WHEN amt > 100 THEN INTO ~t1 (id) VALUES (id) SELECT * FROM ~src
+[{"#rows inserted into T1":1,"#rows inserted into T2":1}]
+
+> SELECT 'T1' t, id::STRING id, name v, NULL n FROM ~t1 UNION ALL SELECT 'T2', id::STRING, amt::STRING, note FROM ~t2 ORDER BY 1,2,3,4
+[{"ID":"1","N":null,"T":"T1","V":"a"},{"ID":"2","N":null,"T":"T1","V":"b"},{"ID":"2","N":null,"T":"T1","V":null},{"ID":"2","N":null,"T":"T1","V":null},{"ID":"200","N":null,"T":"T1","V":null},{"ID":"3","N":null,"T":"T1","V":"c"},{"ID":"3","N":null,"T":"T1","V":null},{"ID":"3000","N":null,"T":"T1","V":null},{"ID":"1","N":"d","T":"T2","V":"7"},{"ID":"101","N":"d","T":"T2","V":"7"},{"ID":"2","N":"d","T":"T2","V":"7"},{"ID":"3","N":"d","T":"T2","V":"7"},{"ID":"3","N":"d","T":"T2","V":"7"},{"ID":"3","N":null,"T":"T2","V":"7"}]
+
+> INSERT ALL WHEN amt > 100000 THEN INTO ~t1 (id) VALUES (id) ELSE INTO ~t2 (id) VALUES (id) SELECT * FROM ~src WHERE FALSE
+[{"#rows inserted into T1":0,"#rows inserted into T2":0}]
+
+> INSERT FIRST INTO ~t1 (id) VALUES (id) SELECT * FROM ~src
+ERR 1034 42601 SQL compilation error: error line 1 at position 7
+Unconditional multi-table insert must use INSERT ALL (not INSERT FIRST).
+
+> INSERT ALL ELSE INTO ~t1 (id) VALUES (1) SELECT 1
+ERR 1036 42601 SQL compilation error: error line 1 at position 11
+Invalid multi-table insert: must provide insert case prior to ELSE.
+
+> INSERT ALL INTO ~t1 (id) VALUES (1) WHEN TRUE THEN INTO ~t1 (id) VALUES (1) SELECT 1
+ERR 1033 42601 SQL compilation error: error line 1 at position 11
+Conditional multi-table insert must begin with a condition.
+
+> INSERT ALL INTO ~t1 INTO ~t2 SELECT id, name FROM ~src
+ERR 2020 21S01 SQL compilation error:
+Insert value list does not match column list expecting 3 but got 2
+
+> INSERT ALL INTO ~t1 (id) SELECT id, name FROM ~src
+ERR 2020 21S01 SQL compilation error:
+Insert value list does not match column list expecting 1 but got 2
+
+> INSERT ALL INTO ~t1 (id, name) VALUES (id) SELECT id, name FROM ~src
+ERR 2020 21S01 SQL compilation error:
+Insert value list does not match column list expecting 2 but got 1
+
+> INSERT ALL INTO ~t1 (id) VALUES (amt) SELECT id AS a, name FROM ~src
+ERR 904 42000 SQL compilation error: error line 1 at position 64
+invalid identifier 'AMT'
+
+> INSERT ALL INTO ~t1 (id) VALUES (q.id) SELECT q.id FROM ~src q
+ERR 904 42000 SQL compilation error: error line 1 at position 64
+invalid identifier 'Q.ID'
+
+> INSERT ALL WHEN amt = 1 THEN INTO ~t1 (id) VALUES (id) SELECT id FROM ~src
+ERR 904 42000 SQL compilation error: error line 1 at position 16
+invalid identifier 'AMT'
+
+> INSERT ALL INTO ~t1 VALUES (id, id) SELECT id, id FROM ~src
+ERR 2028 42601 SQL compilation error:
+ambiguous column name 'ID'
+
+> INSERT ALL WHEN x = 1 THEN INTO ~t1 (id) VALUES (1) SELECT 1 AS x, 2 AS x
+ERR 2028 42601 SQL compilation error:
+ambiguous column name 'X'
+
+> INSERT ALL INTO ~t1 (id, id) VALUES (id, id) SELECT id FROM ~src
+ERR 2025 42S21 SQL compilation error:
+duplicate column name 'ID'
+
+> INSERT ALL INTO ~t1 (z) VALUES (id) SELECT id FROM ~src
+ERR 904 42000 SQL compilation error: error line 1 at position 52
+invalid identifier 'Z'
+
+> INSERT ALL INTO ~nope VALUES (id) SELECT id FROM ~src
+ERR 2003 42S02 SQL compilation error:
+Table '~NOPE' does not exist or not authorized.
+
+> CREATE OR REPLACE TABLE ~k1 (k INT, v STRING)
+ok
+
+> CREATE OR REPLACE TABLE ~k2 (k INT, v STRING)
+ok
+
+> INSERT ALL INTO ~k1 SELECT id, id FROM ~src
+[{"#rows inserted":3}]
+
+> CREATE OR REPLACE TABLE ~k1 (k INT, v STRING)
+ok
+
+> CREATE OR REPLACE SEQUENCE ~s1
+ok
+
+> INSERT ALL INTO ~k1 VALUES (k, name) INTO ~k2 VALUES (k, name) SELECT ~s1.NEXTVAL AS k, name FROM ~src
+[{"#rows inserted into K1":3,"#rows inserted into K2":3}]
+
+> SELECT COUNT(*) c, COUNT(DISTINCT k1.k) d FROM ~k1 k1 JOIN ~k2 k2 ON k1.k = k2.k AND k1.v = k2.v
+[{"C":3,"D":3}]
+
+> INSERT ALL INTO ~k1 VALUES (~s1.NEXTVAL, name) INTO ~k2 VALUES (~s1.NEXTVAL, name) SELECT name FROM ~src
+[{"#rows inserted into K1":3,"#rows inserted into K2":3}]
+
+> SELECT COUNT(*) c, COUNT(DISTINCT k) d FROM (SELECT k FROM ~k1 UNION ALL SELECT k FROM ~k2)
+[{"C":12,"D":9}]
+
+> INSERT ALL INTO ~k1 VALUES (r, 'r') INTO ~k2 VALUES (r, 'r') SELECT UNIFORM(1, 1000000, RANDOM()) AS r FROM ~src
+[{"#rows inserted into K1":3,"#rows inserted into K2":3}]
+
+> SELECT COUNT(*) c FROM ~k1 k1 JOIN ~k2 k2 ON k1.k = k2.k AND k1.v = 'r' AND k2.v = 'r'
+[{"C":3}]
+
+> CREATE OR REPLACE TABLE ~n1 (k INT NOT NULL, v STRING)
+ok
+
+> CREATE OR REPLACE TABLE ~k1 (k INT, v STRING)
+ok
+
+> INSERT ALL INTO ~k1 VALUES (id, 'a') INTO ~n1 VALUES (NULL, 'b') SELECT id FROM ~src
+ERR 100072 22000 DML operation to table ~N1 failed on column K with error: NULL result in a non-nullable column
+
+> SELECT COUNT(*) c FROM ~k1
+[{"C":0}]
+
+> CREATE OR REPLACE TABLE ~txt (s STRING)
+ok
+
+> INSERT INTO ~txt VALUES ('1'),('x'),(NULL)
+[{"#rows inserted":3}]
+
+> INSERT ALL INTO ~k1 VALUES (s, s) SELECT s FROM ~txt
+ERR 100038 22018 DML operation to table ~K1 failed on column K with error: Numeric value 'x' is not recognized
+
+> INSERT ALL WHEN s = '1' THEN INTO ~k1 VALUES (s::INT, s) SELECT s FROM ~txt
+ERR 100038 22018 Numeric value 'x' is not recognized
+
+> INSERT ALL WHEN s = '1' THEN INTO ~k1 VALUES (s, s) SELECT s FROM ~txt
+[{"#rows inserted":1}]
+
+> INSERT FIRST WHEN s = 'x' THEN INTO ~k1 VALUES (0, s) WHEN s::INT = 1 THEN INTO ~k1 VALUES (1, s) SELECT s FROM ~txt
+[{"#rows inserted":2}]
+
+> INSERT ALL WHEN FALSE THEN INTO ~k1 VALUES (1/0, 'a') SELECT 1 AS k
+ERR 100051 22012 Division by zero
+
+> INSERT ALL WHEN k > 0 THEN INTO ~k1 VALUES (1/k, 'a') SELECT 0 AS k
+ERR 100051 22012 Division by zero
+
+> INSERT ALL WHEN k = 0 THEN INTO ~k1 VALUES (0, 'zero') WHEN 1/k > 0 THEN INTO ~k1 VALUES (1, 'pos') SELECT 0 AS k
+ERR 100051 22012 Division by zero
+
+> INSERT FIRST WHEN k = 0 THEN INTO ~k1 VALUES (0, 'zero') WHEN 1/k > 0 THEN INTO ~k1 VALUES (1, 'pos') SELECT 0 AS k
+[{"#rows inserted":1}]
+
+> CREATE OR REPLACE TABLE ~k1 (k INT, v STRING)
+ok
+
+> INSERT ALL WHEN 1 THEN INTO ~k1 VALUES (id, 'one') SELECT id FROM ~src
+ERR 1044 42P13 SQL compilation error: error line 0 at position -1
+Invalid argument types for function 'IFF': (NUMBER(1,0), NUMBER(1,0), NUMBER(1,0))
+snowmock: ERR 1044 42P13 SQL compilation error: error line 0 at position 0
+Invalid argument types for function 'IFF': (NUMBER(1,0), NUMBER(1,0), NUMBER(1,0))
+
+> INSERT ALL WHEN 'true' THEN INTO ~k1 VALUES (1, 'text') SELECT 1 AS x
+ERR 1044 42P13 SQL compilation error: error line 0 at position -1
+Invalid argument types for function 'IFF': (VARCHAR(4), NUMBER(1,0), NUMBER(1,0))
+snowmock: ERR 1044 42P13 SQL compilation error: error line 0 at position 0
+Invalid argument types for function 'IFF': (VARCHAR(4), NUMBER(1,0), NUMBER(1,0))
+
+> INSERT ALL WHEN x THEN INTO ~k1 VALUES (1, 'numcol') SELECT 1 AS x
+ERR 1044 42P13 SQL compilation error: error line 0 at position -1
+Invalid argument types for function 'IFF': (NUMBER(1,0), NUMBER(1,0), NUMBER(1,0))
+snowmock: ERR 1044 42P13 SQL compilation error: error line 0 at position 0
+Invalid argument types for function 'IFF': (NUMBER(38,0), NUMBER(1,0), NUMBER(1,0))
+
+> INSERT ALL WHEN NULL THEN INTO ~k1 VALUES (1, 'when') ELSE INTO ~k1 VALUES (1, 'else') SELECT 1 AS x
+[{"#rows inserted":1}]
+
+> INSERT ALL WHEN (SELECT 1) = 1 THEN INTO ~k1 VALUES (1, 'scalar') SELECT 1 AS x
+[{"#rows inserted":1}]
+
+> INSERT ALL WHEN EXISTS (SELECT 1 FROM ~src s WHERE s.id = x) THEN INTO ~k1 VALUES (1, 'exists') SELECT 1 AS x
+[{"#rows inserted":1}]
+
+> INSERT ALL INTO ~k1 VALUES ((SELECT MAX(amt) FROM ~src), 'valsub') SELECT id FROM ~src
+[{"#rows inserted":3}]
+
+> INSERT ALL INTO ~k1 VALUES (ROW_NUMBER() OVER (ORDER BY id), 'win') SELECT id FROM ~src
+[{"#rows inserted":3}]
+
+> INSERT ALL WHEN ROW_NUMBER() OVER (ORDER BY x) = 1 THEN INTO ~k1 VALUES (1, 'winwhen') SELECT 1 AS x
+[{"#rows inserted":1}]
+
+> INSERT ALL INTO ~k1 VALUES (MAX(id), 'agg') SELECT id FROM ~src
+ERR 979 42601 SQL compilation error:
+["values".ID] is not a valid group by expression
+snowmock: ERR SNOWMOCK-0001
+
+> INSERT ALL INTO ~k1 VALUES ("X+1", "'LIT'") SELECT 1 AS "X+1", 'lit'
+[{"#rows inserted":1}]
+
+> INSERT ALL INTO ~k1 VALUES ($1, $2) SELECT 5, 'dollar'
+[{"#rows inserted":1}]
+
+> INSERT ALL INTO ~k1 VALUES (x, 'cte') WITH c AS (SELECT 7 AS x) SELECT x FROM c
+[{"#rows inserted":1}]
+
+> INSERT ALL INTO ~k1 VALUES (x, 'union') SELECT 8 AS x UNION ALL SELECT 9 ORDER BY 1 LIMIT 1
+[{"#rows inserted":1}]
+
+> INSERT ALL INTO ~k1 (v, k) SELECT 'byorder' AS k, 12 AS v
+[{"#rows inserted":1}]
+
+> SELECT k, v, COUNT(*) c FROM ~k1 GROUP BY k, v ORDER BY v, k
+[{"C":1,"K":12,"V":"byorder"},{"C":1,"K":7,"V":"cte"},{"C":1,"K":5,"V":"dollar"},{"C":1,"K":1,"V":"else"},{"C":1,"K":1,"V":"exists"},{"C":1,"K":1,"V":"lit"},{"C":1,"K":1,"V":"scalar"},{"C":1,"K":8,"V":"union"},{"C":3,"K":3000,"V":"valsub"},{"C":1,"K":1,"V":"win"},{"C":1,"K":2,"V":"win"},{"C":1,"K":3,"V":"win"},{"C":1,"K":1,"V":"winwhen"}]
+
+> CREATE OR REPLACE TABLE ~k1 (k INT, v STRING)
+ok
+
+> CREATE OR REPLACE TABLE ~k2 (k INT, v STRING)
+ok
+
+> CREATE OR REPLACE VIEW ~vw AS SELECT * FROM ~k1
+ok
+
+> INSERT INTO ~k1 VALUES (10,'old'),(20,'old')
+[{"#rows inserted":2}]
+
+> INSERT INTO ~k2 VALUES (30,'old2')
+[{"#rows inserted":1}]
+
+> INSERT OVERWRITE ALL INTO ~k1 VALUES (k+1, 'n1') INTO ~k1 VALUES (k+2, 'n2') INTO ~k2 VALUES (k, v) SELECT k, v FROM ~k1
+[{"#rows inserted into K1":4,"#rows inserted into K2":2}]
+
+> SELECT k, v FROM ~k1 UNION ALL SELECT k, v FROM ~k2 ORDER BY 1, 2
+[{"K":10,"V":"old"},{"K":11,"V":"n1"},{"K":12,"V":"n2"},{"K":20,"V":"old"},{"K":21,"V":"n1"},{"K":22,"V":"n2"}]
+
+> INSERT OVERWRITE ALL WHEN FALSE THEN INTO ~k1 VALUES (1,'z') SELECT 1 AS x
+[{"#rows inserted":0}]
+
+> SELECT COUNT(*) c FROM ~k1
+[{"C":0}]
+
+> INSERT ALL INTO ~vw VALUES (1,'v') SELECT 1 AS x
+ERR 1759 42601 SQL compilation error:
+INSERT (MULTI-TABLE) statement's target must be a table
+
+> CREATE OR REPLACE TABLE ~j (v VARIANT)
+ok
+
+> INSERT ALL INTO ~j VALUES ('{"a":1}') SELECT 1
+[{"#rows inserted":1}]
+
+> INSERT ALL INTO ~j VALUES (c) SELECT '{"b":1}' AS c
+ERR 2023 22000 SQL compilation error:
+Expression type does not match column data type, expecting VARIANT but got VARCHAR(7) for column V
+
+> INSERT ALL INTO ~j SELECT '{"c":1}'
+ERR 2023 22000 SQL compilation error:
+Expression type does not match column data type, expecting VARIANT but got VARCHAR(7) for column V

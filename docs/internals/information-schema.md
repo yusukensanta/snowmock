@@ -9,7 +9,7 @@ Every database has a read-only schema named `INFORMATION_SCHEMA`, which Snowflak
 - **`TABLES`** has a row for each table *and* each view, also the views of `INFORMATION_SCHEMA` itself; the documentation suggests `WHERE table_schema != 'INFORMATION_SCHEMA'` to leave them out. Dropped tables are not shown.
 - **Two types for each column.** A query's result reports text as `VARCHAR(134217728)`, numbers as `NUMBER(38,0)` and times as `TIMESTAMP_LTZ(3)`, while `COLUMNS` and `DESCRIBE VIEW` say the same columns are declared `VARCHAR(16777216)`, `NUMBER(9,0)` and `TIMESTAMP_LTZ(9)`. Flags are `VARCHAR(3)` and not nullable in a result, and the columns of the SQL standard that are always NULL are `VARCHAR(0)`.
 - **The last change.** `LAST_ALTERED` of a table moves with every DDL *and* DML statement, also a `DELETE` that finds no row; `LAST_DDL` and `LAST_DDL_BY` only with DDL. dbt reads `LAST_ALTERED` for source freshness.
-- **`VIEW_DEFINITION`** is the whole `CREATE VIEW` statement as it was sent, for a secure view too (to its owner).
+- **`VIEW_DEFINITION`** is the `CREATE VIEW` statement as it was sent, without the view's `COMMENT = '…'` clause, for a secure view too (to its owner). `text` of `SHOW VIEWS` keeps the clause, rewritten as `comment = '…'` with the comment the view has now, and drops it after `UNSET COMMENT`. A rename writes the new name, without database and schema, into both.
 - **Privileges.** A view shows only the objects the current role may see.
 - **Cost.** The metadata is in the cloud services layer, but the query runs on a warehouse. A query that is not selective enough fails with `Information schema query returned too much data`. Results are not guaranteed to be consistent with DDL that runs at the same time.
 - **Columns.** Many columns come from the SQL standard and are documented as not applicable to Snowflake.
@@ -50,7 +50,7 @@ The columns that Snowflake documents as not applicable are NULL on both sides, o
 - A stage, a file format and a function are [generic objects](generic-objects.md), stored as written. The options that a file format doesn't set have the defaults of its type; `NULL_IF` is a JSON array.
 - What `FUNCTIONS` says about a function (argument names, return type, language, body, volatility, handler, …) is taken out of the text of its `CREATE FUNCTION` when it is read (`snowmock-sql`, `generic.rs`) and kept in properties of its own (`snowmock-catalog`, `routine.rs`). A return type of `VARCHAR` without a length is `VARCHAR(134217728)`.
 - `SCHEMATA` has a row for `INFORMATION_SCHEMA` without owner or times. `TABLES`, `VIEWS` and `COLUMNS` have rows for the views of the schema that snowmock answers, also without owner or times.
-- `IS_SECURE` follows `ALTER VIEW … SET SECURE` and `UNSET SECURE`, for functions too. `VIEW_DEFINITION` stays the text of the `CREATE`, as on Snowflake.
+- `IS_SECURE` follows `ALTER VIEW … SET SECURE` and `UNSET SECURE`, for functions too. `VIEW_DEFINITION` stays as it was. `CREATE VIEW` notes where the name and the `COMMENT` clause stand in its statement (`generic.rs`), and `view_text` in `typed.rs` writes both texts from that.
 - `SHOW VIEWS` has Snowflake's columns, and lists the views of `INFORMATION_SCHEMA` as Snowflake does (created in 1970, no owner). `DESCRIBE VIEW INFORMATION_SCHEMA.<view>` shows the declared columns.
 
 ## Differences
@@ -60,7 +60,7 @@ The columns that Snowflake documents as not applicable are NULL on both sides, o
 - **Only these views are listed** in `TABLES`, `VIEWS`, `COLUMNS` and `SHOW VIEWS`; Snowflake listed 65 on 2026-12-25. Snowflake has a `COMMENT` for each view and each of its columns; here it is NULL.
 - **Views without columns.** `COLUMNS` has the columns that a view got when it was created. A view whose query snowmock couldn't plan then, or one made before the columns were kept, has none ([views and CTAS](views-and-ctas.md)).
 - **Columns that are always NULL** are in the table above.
-- **`VIEW_DEFINITION` leaves nothing out.** Snowflake takes the `COMMENT = '…'` clause out of it, and writes a renamed view's new name into its text.
+- **The text of a view** (`VIEW_DEFINITION` and `text` of `SHOW VIEWS`) differs in cases that aren't recorded: a rename into another schema (here the bare new name), a comment with a line break or a backslash (here written with `\\` for a backslash), and `SET COMMENT` after `UNSET COMMENT` (here the clause is back). A view from v0.14.13 or earlier keeps its statement unchanged.
 - **File formats show an unquoted value in upper case** (`compression = gzip` is `GZIP`); Snowflake shows it as written. `SKIP_HEADER` is NULL when the stored value is no whole number; a file format's options are not checked when it is created ([generic objects](generic-objects.md)).
 - **`LAST_ALTERED` is when the statement started.** Rows of a long `INSERT` are visible only later than that, so a freshness check that ran in between sees no newer time for them. It never goes back. Right after a `CREATE` it is the same as `CREATED`; on Snowflake it is some 100 ms later. A rolled-back statement leaves its time behind; Snowflake's behaviour is not recorded.
 - **`SHOW SCHEMAS`** gives `INFORMATION_SCHEMA` the database's creation time. Snowflake gives the current time.

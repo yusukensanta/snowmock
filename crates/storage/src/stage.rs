@@ -253,14 +253,13 @@ impl StageStore {
                 .map_err(|e| stage_error("list", e))?;
             let mut files = Vec::with_capacity(found.len());
             for object in found {
-                let bytes = self
-                    .store
-                    .get(&object.location)
-                    .await
-                    .map_err(|e| stage_error("list", e))?
-                    .bytes()
-                    .await
-                    .map_err(|e| stage_error("list", e))?;
+                let found = match self.store.get(&object.location).await {
+                    Ok(found) => found,
+                    // Removed since it was listed.
+                    Err(object_store::Error::NotFound { .. }) => continue,
+                    Err(e) => return Err(stage_error("list", e)),
+                };
+                let bytes = found.bytes().await.map_err(|e| stage_error("list", e))?;
                 files.extend(from_sidecar(&String::from_utf8_lossy(&bytes)));
             }
             files.sort_by(|a, b| a.key.cmp(&b.key));
@@ -464,6 +463,31 @@ mod tests {
         for bad in ["", "a//b", "../x", "a/./b", "a/"] {
             assert!(store.put(bad, Vec::new(), None, at).is_err(), "{bad:?}");
         }
+    }
+
+    /// A `PURGE` or a `REMOVE` of another statement can take a file away
+    /// while this one lists it (#620).
+    #[test]
+    fn a_file_that_is_removed_while_the_files_are_listed_is_left_out() {
+        let store = StageStore::new(Arc::new(object_store::memory::InMemory::new()));
+        let put = |n: usize| {
+            let key = format!("s/f{n}.csv");
+            store
+                .put(&key, b"1".to_vec(), None, Timestamp::from_micros(0))
+                .unwrap();
+        };
+        (0..20).for_each(put);
+        std::thread::scope(|scope| {
+            let other = scope.spawn(|| {
+                for round in 0..2_000 {
+                    store.remove(&format!("s/f{}.csv", round % 20)).unwrap();
+                    put(round % 20);
+                }
+            });
+            while !other.is_finished() {
+                assert!(store.list("s").unwrap().len() <= 20);
+            }
+        });
     }
 
     #[test]

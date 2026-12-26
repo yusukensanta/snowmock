@@ -56,17 +56,21 @@ pub(crate) enum Op {
     Subtract,
     Multiply,
     Divide,
+    /// A division whose places past the result's are cut, not rounded, as
+    /// `AVG(DISTINCT x)` is.
+    DivideCut,
     /// `DIV0`: 0 for a divisor of 0.
     Div0,
     Modulo,
 }
 
 impl Op {
-    const ALL: [Op; 6] = [
+    const ALL: [Op; 7] = [
         Op::Add,
         Op::Subtract,
         Op::Multiply,
         Op::Divide,
+        Op::DivideCut,
         Op::Div0,
         Op::Modulo,
     ];
@@ -87,7 +91,7 @@ impl Op {
             Op::Add => "+",
             Op::Subtract => "-",
             Op::Multiply => "*",
-            Op::Divide => "/",
+            Op::Divide | Op::DivideCut => "/",
             Op::Div0 => "DIV0",
             Op::Modulo => "%",
         }
@@ -98,7 +102,7 @@ impl Op {
             Op::Add => Operator::Plus,
             Op::Subtract => Operator::Minus,
             Op::Multiply => Operator::Multiply,
-            Op::Divide | Op::Div0 => Operator::Divide,
+            Op::Divide | Op::DivideCut | Op::Div0 => Operator::Divide,
             Op::Modulo => Operator::Modulo,
         }
     }
@@ -109,6 +113,7 @@ impl Op {
             Op::Subtract => "snowmock_subtract",
             Op::Multiply => "snowmock_multiply",
             Op::Divide => "snowmock_divide",
+            Op::DivideCut => "snowmock_divide_cut",
             Op::Div0 => "snowmock_div0",
             Op::Modulo => "snowmock_modulo",
         }
@@ -139,7 +144,7 @@ fn result_type(op: Op, l: Option<Fixed>, r: Option<Fixed>) -> Fixed {
             (max(max(lead(l), lead(r)), floor) + 1, max(l.1, r.1))
         }
         Op::Multiply => (lead(l) + lead(r), min(l.1 + r.1, max(max(l.1, r.1), 12))),
-        Op::Divide | Op::Div0 => (lead(l) + r.1, max(l.1, min(l.1 + 6, 12))),
+        Op::Divide | Op::DivideCut | Op::Div0 => (lead(l) + r.1, max(l.1, min(l.1 + 6, 12))),
         Op::Modulo => (max(max(lead(l), lead(r)), 2), max(l.1, r.1)),
     };
     ((lead + scale).clamp(1, MAX_PRECISION), scale)
@@ -320,7 +325,7 @@ fn can_divide_by_zero(op: Op, left: &Expr, right: &Expr, schema: &DFSchema) -> b
         Expr::Literal(value, _) => !value.is_null() && !literal_is_zero(value) && is_finite(value),
         _ => false,
     };
-    matches!(op, Op::Divide | Op::Div0 | Op::Modulo)
+    matches!(op, Op::Divide | Op::DivideCut | Op::Div0 | Op::Modulo)
         && (is_float(left) || is_float(right))
         && is_number(left)
         && is_number(right)
@@ -642,9 +647,11 @@ fn convert_strings(op: Op, left: Expr, right: Expr, schema: &DFSchema) -> Result
     Ok(Converted::Operands(l, r, (lt, rt)))
 }
 
-/// `l / r` as `NUMBER(precision, scale)`, rounded half away from zero.
-pub(crate) fn divide(l: Expr, r: Expr, (precision, scale): Fixed) -> Expr {
-    let udf = Arc::new(ScalarUDF::from(Arith::new(Op::Divide)));
+/// `l / r` as `NUMBER(precision, scale)`, rounded half away from zero, or
+/// `cut`.
+pub(crate) fn divide(l: Expr, r: Expr, (precision, scale): Fixed, cut: bool) -> Expr {
+    let op = if cut { Op::DivideCut } else { Op::Divide };
+    let udf = Arc::new(ScalarUDF::from(Arith::new(op)));
     Expr::ScalarFunction(ScalarFunction::new_udf(
         udf,
         vec![l, r, lit(i64::from(precision)), lit(i64::from(scale))],
@@ -734,6 +741,14 @@ impl ScalarUDFImpl for Arith {
                 out.append_null();
             } else {
                 let v = compute(self.op, (l.value(i), ls), (r.value(i), rs), result.scale)
+                    .and_then(|v| {
+                        // The average of the largest values can pass its type.
+                        if self.op == Op::DivideCut && !fits(v, precision) {
+                            Err(Failure::Overflow)
+                        } else {
+                            Ok(v)
+                        }
+                    })
                     .map_err(|failure| {
                         sf(result.error(failure, self.op, (l.value(i), ls), (r.value(i), rs)))
                     })?;
@@ -810,6 +825,13 @@ fn pow10(n: u8) -> Option<i256> {
     i256::from_i128(10).checked_pow(u32::from(n))
 }
 
+/// Whether `v` has no more than `precision` digits.
+fn fits(v: i128, precision: u8) -> bool {
+    10_u128
+        .checked_pow(precision.into())
+        .is_none_or(|limit| v.unsigned_abs() < limit)
+}
+
 /// `n / d` rounded half away from zero.
 fn divide_rounded(n: i256, d: i256) -> Option<i256> {
     let (q, r) = n.checked_div_rem(d)?;
@@ -849,7 +871,7 @@ fn compute(op: Op, l: (i128, u8), r: (i128, u8), scale: u8) -> Result<i128, Fail
                 .and_then(pow10)
                 .and_then(|f| divide_rounded(p, f))
         }),
-        Op::Divide | Op::Div0 => {
+        Op::Divide | Op::DivideCut | Op::Div0 => {
             if b == i256::ZERO && op == Op::Div0 {
                 return Ok(0);
             }
@@ -860,7 +882,13 @@ fn compute(op: Op, l: (i128, u8), r: (i128, u8), scale: u8) -> Result<i128, Fail
                 .checked_sub(l.1)
                 .and_then(pow10)
                 .and_then(|f| a.checked_mul(f))
-                .and_then(|n| divide_rounded(n, b))
+                .and_then(|n| {
+                    if op == Op::DivideCut {
+                        n.checked_div(b)
+                    } else {
+                        divide_rounded(n, b)
+                    }
+                })
         }
     };
     exact.and_then(i256::to_i128).ok_or(Failure::Overflow)
@@ -875,7 +903,7 @@ fn approximate(op: Op, l: (i128, u8), r: (i128, u8)) -> f64 {
         Op::Add => a + b,
         Op::Subtract => a - b,
         Op::Multiply => a * b,
-        Op::Divide | Op::Div0 => a / b,
+        Op::Divide | Op::DivideCut | Op::Div0 => a / b,
         Op::Modulo => a % b,
     }
 }

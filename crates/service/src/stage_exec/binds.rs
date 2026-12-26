@@ -43,6 +43,7 @@ impl Service {
             engine: &self.engine,
             binds: &BTreeMap::new(),
             context: &mut session.context,
+            facts: crate::context::facts!(session),
             session_parameters: &session.parameters,
             variables: &session.variables,
             history: crate::history(&self.results, &session.queries, &session.user),

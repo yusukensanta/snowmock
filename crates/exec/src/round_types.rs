@@ -21,9 +21,9 @@
 //! scale it is a `FLOAT`. A `NULL` input or scale gives a `VARCHAR` `NULL`.
 //! A string that isn't a literal is read as `NUMBER(18,5)`, or as a `FLOAT`
 //! without a scale. A `FLOAT` input is left to the engine. A `FLOAT` scale
-//! that isn't a literal (`1::FLOAT`) is rounded to an integer by
-//! `int_args.rs`, which also casts the result to `FLOAT`; a literal such as
-//! `1.6e0` is a number and takes the path of a non-constant scale.
+//! (`1.5::FLOAT`), and a fraction over a `FLOAT` input, are real exponents,
+//! planned by `int_args.rs`; a literal such as `1.6e0` is a number and takes
+//! the path of a non-constant scale.
 
 use datafusion::arrow::datatypes::DataType;
 use datafusion::common::{DFSchema, ScalarValue};

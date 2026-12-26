@@ -13,10 +13,19 @@ Everything here was recorded on 2026-12-26. Documentation: [aggregate functions]
 - **`MODE(x)`** gives the most frequent value that isn't NULL. Of values that are there as often, it gave the one that came first.
 - **`PERCENTILE_DISC(p) WITHIN GROUP (ORDER BY x)`** gives a value that is there: the first, in order, up to which there are at least the share `p` of the values. `x` is a number, or a string that is read as one. `p` is a number literal (`001015`) from 0 to 1 (`100050`).
 - **`ARRAY_UNION_AGG(a)`** gives an array with each value as often as the array has it that has it most often. NULLs are left out, JSON `null` too. No arrays give an empty one.
-- **In a correlated subquery**, an outer row without a match has NULL for all of them, for `LISTAGG` too. Beside a `LATERAL` it has the value over no rows, an empty string for `LISTAGG`.
+- **In a correlated subquery**, an outer row without a match has NULL for all of them, for `LISTAGG` too. Beside a `LATERAL` it has the value over no rows: an empty string for `LISTAGG`, `[]` for `ARRAY_AGG` and `{}` for `OBJECT_AGG`. Snowflake also has those in the correlated subquery if the inner table has a single row (recorded 2026-12-26); snowmock has NULL there too.
 - **In a window** they work over whole partitions only. An `ORDER BY` in the `OVER`, or a frame that ends at a row, fails with `002303`; `ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING` is allowed. `COUNT_IF`, a sum, can also be cumulative.
 - **`RATIO_TO_REPORT(x) OVER (…)`** is `x / SUM(x) OVER (…)`, with the type of that division. It is NULL where the sum is 0. An `ORDER BY` in the window changes nothing.
 - **`CONDITIONAL_TRUE_EVENT(c)`** counts the rows up to this one, in the window's order, where `c` is true. **`CONDITIONAL_CHANGE_EVENT(v)`** counts those where `v` differs from the row before; where either is NULL, nothing has changed. Both are `NUMBER(18,0)`, and need an `ORDER BY` (`002061`) without a frame (`002303`).
+
+- **`APPROX_COUNT_DISTINCT`**, also `HLL`, counts the distinct rows of its arguments that hold no NULL, as a `NUMBER(18,0)` that is 0 over no rows.
+- **`APPROX_PERCENTILE(x, p)`** is a `FLOAT`, between two values as `PERCENTILE_CONT`. `p` is a constant from 0 to 1, or the call fails with `001046`.
+- **`APPROX_TOP_K(x[, k[, counters]])`** is an array of `[value, count]` pairs, the most frequent first, 1 unless `k` says more. `k` below 1 or above 100000 fails with `001046`.
+- **`BITAND_AGG`, `BITOR_AGG` and `BITXOR_AGG`**, also `BIT_AND_AGG` and so on, read numbers and strings as whole numbers, rounded; a boolean or a binary value fails with `001044`. The result has the digits of the argument before its point, 2 at least.
+- **`SKEW` and `KURTOSIS`** are of a sample, NULL for fewer than 3 and 4 values, and fail with `100051` if all values are equal. `SKEW` is a `FLOAT`; `KURTOSIS` of numbers is a `NUMBER(38,12)`, of anything else a `FLOAT`. For numbers Snowflake uses the variance as `VAR_SAMP` rounds it.
+- **`GROUPING_ID`** is another name for `GROUPING`.
+
+All of these were recorded on 2026-12-26 (#652).
 
 ## How snowmock does it
 
@@ -26,6 +35,13 @@ Everything here was recorded on 2026-12-26. Documentation: [aggregate functions]
 - `ARRAY_UNION_AGG` is in `variant/array_union.rs`, and the two events are window functions of their own in `events.rs`. `snowmock-sql` writes `RATIO_TO_REPORT` as the division.
 
 ## Differences
+
+- The `APPROX_…` functions and `HLL` are exact. Snowflake estimates for many values, and gives values that occur equally often in an order of its own.
+- `SKEW` and `KURTOSIS` can differ from Snowflake from the 12th digit on.
+- A `VARIANT` in `BITAND_AGG` and its like counts as a string from a column for the digits, so the result is a `NUMBER(13,0)`, on Snowflake `NUMBER(2,0)`.
+- `SKEW` and `KURTOSIS` of equal floats fail (`100051`). Snowflake fails for some and returns rounding noise for others (six times `0.7`: `0` and `8.8e16`).
+- `APPROX_PERCENTILE` of a NaN is `SNOWMOCK-0001`. Among infinities alone, snowmock gives the infinity where Snowflake can give NaN.
+- `SKEW` over a cumulative frame runs here; Snowflake refuses it. `HLL_ACCUMULATE` and the other functions of sketches aren't supported.
 
 - **Which row is first.** For equal keys in `MAX_BY`, for equal counts in `MODE`, and for a `LISTAGG` without `WITHIN GROUP`, the result depends on the order of the rows. Snowflake promises none, and neither does snowmock: a table with several partitions is read by several threads.
 - **Places in messages.** `002303` names the place of the function, not that of the `OVER`. `001044` and the errors of `COUNT_IF` have no place. A column is named as the statement writes it (`N`), where Snowflake adds the table (`AG.N`).

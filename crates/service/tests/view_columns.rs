@@ -144,7 +144,7 @@ fn show_columns_and_describe_keep_the_list_of_the_create() {
     assert_eq!(of_view(&svc, &token, "VX"), [] as [String; 0]);
 }
 
-/// A table of a view's name is what the name means: the view adds no rows, and
+/// A temporary table of a view's name is what the name means: the view adds no rows, and
 /// gets no columns from the table.
 #[test]
 fn a_table_of_the_name_of_a_view() {
@@ -160,14 +160,10 @@ fn a_table_of_the_name_of_a_view() {
     assert_eq!(of_view(&svc, &token, "T"), [] as [String; 0]);
     let described = rows(&svc, &token, "describe view t", &["name"]);
     assert_eq!(described, ["B"]);
-    svc.execute(&token, "create table vw (z int)").unwrap();
-    assert_eq!(of_view(&svc, &token, "VW"), ["Z|1|-|YES|NUMBER|NO|-"]);
-    let shown = rows(
-        &svc,
-        &token,
-        "show columns in schema d.public",
-        &["table_name", "column_name"],
-    );
-    let of_vw: Vec<&String> = shown.iter().filter(|row| row.starts_with("VW|")).collect();
-    assert_eq!(of_vw, ["VW|Z"]);
+    // Only a temporary table can have a view's name.
+    let error = svc
+        .execute(&token, "create table vw (z int)")
+        .unwrap_err()
+        .error;
+    assert_eq!(error.code, "001998");
 }

@@ -157,7 +157,7 @@ fn digits(value: i128) -> u8 {
 /// point. A string constant counts its own, a string from a column 13, those of
 /// a `NUMBER(18,5)`, and a `FLOAT` and a NULL none. In `BITOR` every argument
 /// that is no exact number counts 18.
-fn counted(ty: &DataType, constant: Option<&ScalarValue>, or: bool) -> u8 {
+pub(crate) fn counted(ty: &DataType, constant: Option<&ScalarValue>, or: bool) -> u8 {
     match ty {
         DataType::Decimal128(p, s) => p.saturating_sub(u8::try_from(*s).unwrap_or(0)),
         ty if ty.is_integer() => {

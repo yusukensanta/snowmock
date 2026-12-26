@@ -72,6 +72,7 @@ pub(crate) fn compile_query(query: &Query, sql: &str) -> SfResult<Compiled> {
     if query.with.is_some()
         || query.order_by.is_some()
         || query.limit_clause.is_some()
+        || query.fetch.is_some()
         || !is_constant_select_shape(select)
     {
         return Err(not_supported(query));
@@ -205,6 +206,12 @@ fn const_expr(expr: &Expr, positions: &mut Positions) -> SfResult<Option<ConstEx
             if name.value.eq_ignore_ascii_case("GETVARIABLE") {
                 return Ok(get_variable(&f.args));
             }
+            if name.value.eq_ignore_ascii_case("GET_DDL") {
+                return Ok(get_ddl(&f.args));
+            }
+            if name.value.eq_ignore_ascii_case("IS_ROLE_IN_SESSION") {
+                return Ok(string_argument(&f.args).map(ConstExpr::RoleInSession));
+            }
             if !takes_no_args {
                 return Ok(None);
             }
@@ -212,7 +219,9 @@ fn const_expr(expr: &Expr, positions: &mut Positions) -> SfResult<Option<ConstEx
         }
         // CURRENT_USER and friends may also appear without parentheses.
         Expr::Identifier(ident) if ident.quote_style.is_none() => {
-            ContextFunction::from_name(&ident.value).map(ConstExpr::Context)
+            ContextFunction::from_name(&ident.value)
+                .filter(|f| f.may_omit_parentheses())
+                .map(ConstExpr::Context)
         }
         _ => None,
     })
@@ -229,10 +238,44 @@ pub(crate) fn variable_name(placeholder: &str) -> Option<String> {
 
 /// `GETVARIABLE('name')`; `None` for any other argument.
 fn get_variable(args: &FunctionArguments) -> Option<ConstExpr> {
-    getvariable_name(args).map(ConstExpr::GetVariable)
+    string_argument(args).map(ConstExpr::GetVariable)
 }
 
-fn getvariable_name(args: &FunctionArguments) -> Option<String> {
+/// `GET_DDL` of literals; `None` for any other arguments.
+fn get_ddl(args: &FunctionArguments) -> Option<ConstExpr> {
+    let FunctionArguments::List(list) = args else {
+        return None;
+    };
+    let literals = list
+        .args
+        .iter()
+        .map(|arg| match arg {
+            FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Value(v))) => Some(&v.value),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let (object_type, name, full) = match literals.as_slice() {
+        [ty, name] => (ty, name, false),
+        [ty, name, AstValue::Boolean(full)] => (ty, name, *full),
+        _ => return None,
+    };
+    let AstValue::SingleQuotedString(object_type) = object_type else {
+        return None;
+    };
+    let name = match name {
+        AstValue::SingleQuotedString(name) => Some(name.clone()),
+        AstValue::Null => None,
+        _ => return None,
+    };
+    Some(ConstExpr::GetDdl {
+        object_type: object_type.clone(),
+        name,
+        full,
+    })
+}
+
+/// The argument of a call that has one, a string literal.
+fn string_argument(args: &FunctionArguments) -> Option<String> {
     let FunctionArguments::List(list) = args else {
         return None;
     };
@@ -251,7 +294,7 @@ pub(crate) fn getvariable_literal(f: &sqlparser::ast::Function) -> Option<String
         return None;
     };
     (id.quote_style.is_none() && id.value.eq_ignore_ascii_case("getvariable"))
-        .then(|| getvariable_name(&f.args))
+        .then(|| string_argument(&f.args))
         .flatten()
 }
 

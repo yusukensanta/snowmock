@@ -34,7 +34,12 @@ const HIDING_SUFFIX: &str = "\u{1e}__SNOWMOCK_ALIAS";
 #[must_use]
 pub fn written_names(message: &str) -> String {
     let mut text = message.replace(TABLE_SUFFIX, "");
-    for suffix in [KEY_SUFFIX, INNER_SUFFIX, HIDING_SUFFIX] {
+    for suffix in [
+        KEY_SUFFIX,
+        INNER_SUFFIX,
+        HIDING_SUFFIX,
+        crate::calls::BODY_SUFFIX,
+    ] {
         while let Some(at) = text.find(suffix) {
             let rest = &text[at + suffix.len()..];
             let digits = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_digit()).len();

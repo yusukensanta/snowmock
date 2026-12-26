@@ -32,6 +32,10 @@ pub const UPDATED_ON: &str = "snowmock.updated_on";
 pub const CHANGED_BY: &str = "snowmock.changed_by";
 /// The statement that created a view, as the client sent it.
 pub const TEXT: &str = "snowmock.text";
+/// Where the view's name is in [`TEXT`], as `start:end` in bytes.
+pub const TEXT_NAME: &str = "snowmock.text_name";
+/// Where the `COMMENT = '...'` clause is in [`TEXT`], with one blank behind it.
+pub const TEXT_COMMENT: &str = "snowmock.text_comment";
 
 /// The columns a view had when it was created, as JSON.
 const COLUMNS: &str = "snowmock.columns";
@@ -43,6 +47,69 @@ struct StoredViewColumn {
     ty: String,
     nullable: bool,
     comment: Option<String>,
+}
+
+fn span(properties: &BTreeMap<String, String>, key: &str) -> Option<(usize, usize)> {
+    let (start, end) = properties.get(key)?.split_once(':')?;
+    Some((start.parse().ok()?, end.parse().ok()?))
+}
+
+/// The statement that created `view`, as `SHOW VIEWS` has it, or as
+/// `INFORMATION_SCHEMA.VIEWS` does (`in_schema`): its `COMMENT` clause has the
+/// comment the view has now, and is left out of the latter (recorded
+/// 2026-12-26).
+#[must_use]
+pub fn view_text(view: &CatalogObject, in_schema: bool) -> Option<String> {
+    let text = view.properties.get(TEXT)?;
+    let Some((start, end)) = span(&view.properties, TEXT_COMMENT) else {
+        return Some(text.clone());
+    };
+    let (Some(before), Some(after)) = (text.get(..start), text.get(end..)) else {
+        return Some(text.clone());
+    };
+    let clause = match &view.comment {
+        Some(comment) if !in_schema => {
+            let comment = comment.replace('\\', r"\\").replace('\'', "''");
+            format!("comment = '{comment}' ")
+        }
+        _ => String::new(),
+    };
+    Some(format!("{before}{clause}{after}"))
+}
+
+/// Writes the new name of a renamed view into its text, without its database
+/// and schema, as Snowflake does.
+pub fn rename_view_text(properties: &mut BTreeMap<String, String>, name: &str) {
+    let (Some(text), Some((start, end))) = (properties.get(TEXT), span(properties, TEXT_NAME))
+    else {
+        return;
+    };
+    let (Some(before), Some(after)) = (text.get(..start), text.get(end..)) else {
+        return;
+    };
+    let plain = name.starts_with(|c: char| c.is_ascii_uppercase() || c == '_')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_' || c == '$');
+    let written = if plain {
+        name.to_string()
+    } else {
+        format!("\"{}\"", name.replace('"', "\"\""))
+    };
+    let text = format!("{before}{written}{after}");
+    let comment = span(properties, TEXT_COMMENT).map(|(from, to)| {
+        // The clause is behind the name.
+        let moved = |at: usize| at + written.len() + start - end;
+        format!("{}:{}", moved(from), moved(to))
+    });
+    properties.insert(TEXT.into(), text);
+    properties.insert(
+        TEXT_NAME.into(),
+        format!("{start}:{}", start + written.len()),
+    );
+    if let Some(comment) = comment {
+        properties.insert(TEXT_COMMENT.into(), comment);
+    }
 }
 
 /// Keeps `columns` as those of the view with `properties`.

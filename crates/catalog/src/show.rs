@@ -931,7 +931,7 @@ fn show_views(
         .map(|((database, schema, name), view)| {
             let view = view.as_ref();
             let created = view.map_or(Timestamp::from_micros(0), |v| v.created_on);
-            let text = view.and_then(|v| v.properties.get(typed::TEXT));
+            let text = view.and_then(|v| typed::view_text(v, false));
             let secure = view.is_some_and(information_schema::is_secure);
             vec![
                 Value::timestamp_ltz(created),
@@ -941,7 +941,7 @@ fn show_views(
                 Value::text(schema),
                 Value::text(view.map_or("", |v| &v.owner)),
                 Value::text(view.and_then(|v| v.comment.as_deref()).unwrap_or("")),
-                Value::text(text.map_or("", String::as_str)),
+                Value::text(text.unwrap_or_default()),
                 Value::text(if secure { "true" } else { "false" }),
                 Value::text("false"),
                 Value::text(if view.is_some() { "ROLE" } else { "" }),

@@ -12,7 +12,7 @@
 
 use std::sync::Arc;
 
-use arrow::array::{ArrayRef, AsArray, PrimitiveArray};
+use arrow::array::{ArrayRef, AsArray, Decimal128Array, PrimitiveArray};
 use arrow::compute::{try_binary, try_unary};
 use arrow::datatypes::{ArrowPrimitiveType, DataType, Float64Type, Int64Type};
 use datafusion::common::{DFSchema, plan_err};
@@ -141,6 +141,17 @@ impl Checked {
         Ok(Arc::new(result))
     }
 
+    fn factorials(&self, arg: &ArrayRef) -> Result<ArrayRef> {
+        let arg = arg.as_primitive::<Int64Type>();
+        let result: Decimal128Array = if self.tries {
+            arg.unary_opt(|x| factorial(x).ok())
+        } else {
+            try_unary(arg, |x| factorial(x).map_err(DataFusionError::into))?
+        };
+        let result = result.with_precision_and_scale(FACTORIAL_DIGITS, 0)?;
+        Ok(Arc::new(result))
+    }
+
     fn binary(
         &self,
         left: &ArrayRef,
@@ -219,16 +230,13 @@ fn modulo(left: f64, right: f64) -> Result<f64> {
     divided(right, value)
 }
 
-fn factorial(n: i64) -> Result<i64> {
+/// Digits of `FACTORIAL`'s result: 33! has 37.
+const FACTORIAL_DIGITS: u8 = 37;
+
+fn factorial(n: i64) -> Result<i128> {
     let reason = match n {
         ..0 => format!("Input of factorial function can't be negative. {n} is invalid."),
-        // The product fits 64 bits.
-        0..=20 => return Ok((1..=n).product()),
-        // Snowflake's result has up to 37 digits.
-        21..=33 => {
-            let call = format!("FACTORIAL({n})");
-            return Err(sf(SfError::not_supported(call)));
-        }
+        0..=33 => return Ok((1..=i128::from(n)).product()),
         _ => format!("{n} is too large for factorial function."),
     };
     let message = format!("Numeric value is out of range, error: {reason}");
@@ -262,13 +270,17 @@ impl ScalarUDFImpl for Checked {
         if types.len() != arity || !types.iter().all(known) {
             return plan_err!("{} of {types:?}", self.name().to_uppercase());
         }
-        let ty = self.return_type(types)?;
+        let ty = if self.op == Op::Factorial {
+            DataType::Int64
+        } else {
+            DataType::Float64
+        };
         Ok(vec![ty; arity])
     }
 
     fn return_type(&self, _: &[DataType]) -> Result<DataType> {
         Ok(if self.op == Op::Factorial {
-            DataType::Int64
+            DataType::Decimal128(FACTORIAL_DIGITS, 0)
         } else {
             DataType::Float64
         })
@@ -302,7 +314,7 @@ impl ScalarUDFImpl for Checked {
                     self.binary(&first, &call.args[1].to_array(rows)?, divide)
                 }
                 Op::Modulo => self.binary(&first, &call.args[1].to_array(rows)?, modulo),
-                Op::Factorial => self.unary::<Int64Type>(&first, factorial),
+                Op::Factorial => self.factorials(&first),
                 Op::Acos => function(|x| x.abs() <= 1.0, f64::acos, "acos"),
                 Op::Asin => function(|x| x.abs() <= 1.0, f64::asin, "asin"),
                 Op::Acosh => function(|x| x >= 1.0, f64::acosh, "acosh"),

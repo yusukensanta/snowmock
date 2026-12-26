@@ -20,11 +20,12 @@ use snowmock_core::{SfError, SfResult};
 use sqlparser::ast::{
     Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, ObjectName, ObjectNamePart,
     Query, Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, Statement, TableAlias,
-    TableAliasColumnDef, TableFactor, TableWithJoins, VisitMut, VisitorMut, visit_relations_mut,
+    TableAliasColumnDef, TableFactor, TableWithJoins, Value, VisitMut, VisitorMut,
+    visit_expressions, visit_relations_mut,
 };
 
 use crate::names::ObjName;
-use crate::query::{SqlQuery, parts};
+use crate::query::{SqlQuery, column_ref, parts};
 use crate::stage::source::mark;
 use crate::{generic, limits, select};
 
@@ -37,6 +38,11 @@ pub struct ViewDefinition {
     pub columns: Vec<String>,
     /// The query, with names as written in the definition.
     pub query: SqlQuery,
+    /// Whether the query has a bind placeholder, which a view can't have.
+    pub has_binds: bool,
+    /// Whether an item of the outermost `SELECT` list is an expression without
+    /// a name.
+    pub has_unnamed: bool,
 }
 
 /// The comments of the column list in a view's stored definition, one for each
@@ -76,7 +82,35 @@ pub fn view_definition(definition: &str) -> SfResult<ViewDefinition> {
     select::reject_sign_stacks(&query)?;
     Ok(ViewDefinition {
         columns,
+        has_binds: has_binds(&query),
+        has_unnamed: has_unnamed(&query),
         query: SqlQuery::new(*query, &text),
+    })
+}
+
+fn has_binds(query: &Query) -> bool {
+    visit_expressions(query, |e| match e {
+        Expr::Value(v)
+            if matches!(&v.value, Value::Placeholder(p)
+            if p == "?" || p.starts_with(':')) =>
+        {
+            ControlFlow::Break(())
+        }
+        _ => ControlFlow::Continue(()),
+    })
+    .is_break()
+}
+
+/// Recorded on Snowflake on 2026-12-26: only the `SELECT` that the view starts
+/// with counts, not one of a set operation, of a `WITH` or of a subquery.
+fn has_unnamed(query: &Query) -> bool {
+    let SetExpr::Select(select) = query.body.as_ref() else {
+        return false;
+    };
+    select.projection.iter().any(|item| {
+        matches!(item, SelectItem::UnnamedExpr(expr)
+            if column_ref(expr).is_none()
+                && !matches!(expr, Expr::Value(v) if matches!(v.value, Value::Placeholder(_))))
     })
 }
 
@@ -405,6 +439,8 @@ struct Expand<'a, 'v> {
     view: &'a dyn Fn(&ObjName) -> Option<&'v ViewDefinition>,
     /// The CTE names of the views that were put in: the new names they got.
     ctes: Vec<String>,
+    /// A view that was put in has `$n`.
+    places: bool,
     /// The views that get their whole name as an alias ([`Qualifiers`]).
     renamed: &'a BTreeSet<Vec<String>>,
     /// How many names were made up for them.
@@ -459,12 +495,11 @@ impl VisitorMut for Expand<'_, '_> {
             && !*with_ordinality
             && partitions.is_empty()
             && json_path.is_none()
-            && sample.is_none()
             && index_directives.is_empty()
             && inheritance.is_none();
         if !plain {
             self.failure = Some(SfError::not_supported(format!(
-                "view '{name}' with SAMPLE, AT, BEFORE or arguments"
+                "view '{name}' with AT, BEFORE or arguments"
             )));
             return ControlFlow::Break(());
         }
@@ -493,6 +528,7 @@ impl VisitorMut for Expand<'_, '_> {
         // The engine has one namespace for the `WITH` names of a statement
         // and of its subqueries, and a view's are its own: each gets a new
         // name for each place where the view is read.
+        self.places |= view.query.places;
         let mut subquery = view.query.query.clone();
         if !view.query.ctes.is_empty() {
             let names: BTreeMap<String, String> = view
@@ -504,11 +540,13 @@ impl VisitorMut for Expand<'_, '_> {
             let _ = VisitMut::visit(&mut *subquery, &mut RenameCtes { names: &names });
             self.ctes.extend(names.into_values());
         }
+        // A sample of the view is one of its query (`sample.rs`).
+        let sample = sample.take();
         *factor = TableFactor::Derived {
             lateral: false,
             subquery,
             alias: Some(alias),
-            sample: None,
+            sample,
         };
         ControlFlow::Continue(())
     }
@@ -572,6 +610,7 @@ impl SqlQuery {
             view,
             renamed: &renamed,
             ctes: Vec::new(),
+            places: false,
             made: 0,
             failure: None,
         };
@@ -580,6 +619,7 @@ impl SqlQuery {
             return Err(failure);
         }
         out.ctes.extend(expand.ctes);
+        out.places |= expand.places;
         limits::check(&mut out.query)?;
         Ok(out)
     }
@@ -665,7 +705,6 @@ mod tests {
             ("with tag (t = 'x') as select 1 a", "SNOWMOCK-0001"),
             ("as select $1 a from @s/f", "SNOWMOCK-0001"),
             // Clauses that the engine would drop (#354).
-            ("as select a from t sample (10)", "SNOWMOCK-0001"),
             ("as select a from t at(offset => -60)", "SNOWMOCK-0001"),
             ("as select a from t for update", "000002"),
         ] {
@@ -771,13 +810,5 @@ mod tests {
                 inner("VIEW_CTE_4", "VIEW_CTE_5")
             )
         );
-    }
-
-    #[test]
-    fn a_view_cannot_be_sampled() {
-        // `compile` refuses the clause for a table or a view alike (#354), before the
-        // view is looked up.
-        let err = compile("select a from v sample (10)").unwrap_err();
-        assert_eq!(err.code, "SNOWMOCK-0001", "{err}");
     }
 }

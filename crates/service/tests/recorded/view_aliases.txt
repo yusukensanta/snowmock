@@ -41,7 +41,6 @@ ok
 > CREATE OR REPLACE VIEW ~v3 AS SELECT id AS k, k AS j FROM ~v WHERE nope = 1
 ERR 904 42000 SQL compilation error: error line 1 at position 129
 invalid identifier 'NOPE'
-snowmock: ok
 
 > CREATE OR REPLACE VIEW ~v4 AS SELECT id AS k, x AS k2, k + k2 AS s FROM ~v WHERE s > 11
 ok

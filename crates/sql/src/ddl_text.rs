@@ -1,0 +1,218 @@
+//! Pieces of the text that `GET_DDL` writes, from what a statement stored.
+
+use sqlparser::ast::{
+    CastKind, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments, UnaryOperator, Value,
+};
+use sqlparser::dialect::SnowflakeDialect;
+use sqlparser::parser::Parser;
+use sqlparser::tokenizer::{Token, Tokenizer, Whitespace};
+
+/// What follows the `AS` of a `CREATE VIEW`, as written, with the `;` that
+/// ends it. `None` when the text has no such word.
+#[must_use]
+pub fn view_tail(statement: &str) -> Option<String> {
+    let dialect = SnowflakeDialect {};
+    let tokens = Tokenizer::new(&dialect, statement)
+        .tokenize_with_location()
+        .ok()?;
+    let mut depth = 0_usize;
+    let at = tokens.iter().find(|t| match &t.token {
+        Token::LParen => {
+            depth += 1;
+            false
+        }
+        Token::RParen => {
+            depth = depth.saturating_sub(1);
+            false
+        }
+        Token::Word(w) => {
+            depth == 0 && w.quote_style.is_none() && w.value.eq_ignore_ascii_case("AS")
+        }
+        _ => false,
+    })?;
+    let from = offset(statement, at.span.end.line, at.span.end.column)?;
+    let mut tail = statement.get(from..)?.trim_end().to_string();
+    let last = Tokenizer::new(&dialect, &tail).tokenize().ok();
+    match last.as_ref().and_then(|tokens| tokens.last()) {
+        Some(Token::SemiColon) => {}
+        Some(Token::Whitespace(Whitespace::SingleLineComment { .. })) => tail.push_str("\n;"),
+        _ => tail.push(';'),
+    }
+    Some(tail)
+}
+
+/// The `COMMENT = '…'` before the `AS` of a view's definition, which the
+/// catalog keeps with the query when it follows the column list.
+#[must_use]
+pub fn view_head_comment(definition: &str) -> Option<String> {
+    let tokens = Tokenizer::new(&SnowflakeDialect {}, definition)
+        .tokenize()
+        .ok()?;
+    let mut tokens = tokens.iter().filter(|t| !matches!(t, Token::Whitespace(_)));
+    let mut depth = 0_usize;
+    while let Some(token) = tokens.next() {
+        match token {
+            Token::LParen => depth += 1,
+            Token::RParen => depth = depth.saturating_sub(1),
+            Token::Word(w) if depth == 0 && w.value.eq_ignore_ascii_case("AS") => break,
+            Token::Word(w) if depth == 0 && w.value.eq_ignore_ascii_case("COMMENT") => {
+                if tokens.next() == Some(&Token::Eq)
+                    && let Some(Token::SingleQuotedString(text)) = tokens.next()
+                {
+                    return Some(text.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The byte where the character at `line` and `column` (from 1) is.
+fn offset(text: &str, line: u64, column: u64) -> Option<usize> {
+    let mut start = 0;
+    for _ in 1..line {
+        start += text.get(start..)?.find('\n')? + 1;
+    }
+    let rest = text.get(start..)?;
+    let column = usize::try_from(column.checked_sub(1)?).ok()?;
+    let within = rest.char_indices().nth(column).map_or(rest.len(), |c| c.0);
+    Some(start + within)
+}
+
+/// A column's `DEFAULT` as Snowflake writes it, for the forms that are
+/// recorded; any other expression stays as it was stored.
+#[must_use]
+pub fn ddl_default(stored: &str) -> String {
+    let dialect = SnowflakeDialect {};
+    let parsed = Parser::new(&dialect)
+        .try_with_sql(stored)
+        .and_then(|mut p| p.parse_expr());
+    parsed
+        .ok()
+        .and_then(|e| written(&e))
+        .unwrap_or_else(|| stored.to_string())
+}
+
+/// A string literal with the escapes that Snowflake writes: in a comment a
+/// line break and a tab too.
+#[must_use]
+pub fn quoted_comment(text: &str) -> String {
+    let text = text
+        .replace('\\', "\\\\")
+        .replace('\n', "\\n")
+        .replace('\t', "\\t");
+    format!("'{}'", text.replace('\'', "''"))
+}
+
+fn written(expr: &Expr) -> Option<String> {
+    Some(match expr {
+        Expr::Value(v) => match &v.value {
+            Value::Number(n, _) => number(n)?,
+            Value::SingleQuotedString(s) => {
+                format!("'{}'", s.replace('\\', "\\\\").replace('\'', "''"))
+            }
+            Value::Boolean(b) => b.to_string().to_uppercase(),
+            _ => return None,
+        },
+        // Brackets around the whole expression go.
+        Expr::Nested(inner) => written(inner)?,
+        Expr::UnaryOp {
+            op: UnaryOperator::Minus,
+            expr,
+        } => match expr.as_ref() {
+            Expr::Value(_) => format!("-{}", written(expr)?),
+            _ => return None,
+        },
+        Expr::UnaryOp {
+            op: UnaryOperator::Not,
+            expr,
+        } => format!("NOT({})", written(expr)?),
+        Expr::BinaryOp { left, op, right } => {
+            format!("{} {op} {}", operand(left)?, operand(right)?)
+        }
+        Expr::Function(f) => call(f)?,
+        Expr::Identifier(id) if id.quote_style.is_none() => {
+            let word = id.value.to_ascii_uppercase();
+            matches!(
+                word.as_str(),
+                "CURRENT_TIMESTAMP" | "CURRENT_DATE" | "CURRENT_TIME" | "CURRENT_USER"
+            )
+            .then(|| format!("{word}()"))?
+        }
+        Expr::CompoundIdentifier(parts) => {
+            let last = parts.last()?;
+            if !last.value.eq_ignore_ascii_case("nextval")
+                || parts.iter().any(|p| p.quote_style.is_some())
+            {
+                return None;
+            }
+            let parts: Vec<String> = parts.iter().map(|p| p.value.to_uppercase()).collect();
+            parts.join(".")
+        }
+        Expr::Cast {
+            kind: CastKind::Cast | CastKind::DoubleColon,
+            expr,
+            data_type,
+            ..
+        } => {
+            let ty = data_type.to_string().to_uppercase();
+            let inner = written(expr)?;
+            if ty == "VARCHAR" && inner.starts_with('\'') {
+                inner
+            } else {
+                format!("CAST({inner} AS {ty})")
+            }
+        }
+        _ => return None,
+    })
+}
+
+/// An operand of an operator: a call gets brackets, and brackets that were
+/// written stay.
+fn operand(expr: &Expr) -> Option<String> {
+    Some(match expr {
+        Expr::Nested(inner) => format!("({})", written(inner)?),
+        Expr::Function(_) => format!("({})", written(expr)?),
+        _ => written(expr)?,
+    })
+}
+
+/// A call of a function by its name, with plain arguments.
+fn call(f: &Function) -> Option<String> {
+    let name = f.name.to_string().to_ascii_uppercase();
+    // Snowflake writes these as other functions.
+    if matches!(name.as_str(), "IFF" | "DECODE") || name.starts_with("TO_") {
+        return None;
+    }
+    if f.over.is_some() || f.filter.is_some() || name.contains('"') {
+        return None;
+    }
+    let args = match &f.args {
+        FunctionArguments::None => Vec::new(),
+        FunctionArguments::List(list) if list.clauses.is_empty() => list
+            .args
+            .iter()
+            .map(|arg| match arg {
+                FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => written(e),
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>()?,
+        _ => return None,
+    };
+    Some(format!("{name}({})", args.join(", ")))
+}
+
+/// A number without leading zeros; one with an exponent when it is whole.
+fn number(n: &str) -> Option<String> {
+    if n.contains(['e', 'E']) {
+        let value: f64 = n.parse().ok()?;
+        return (value.fract() == 0.0 && value.abs() < 1e15).then(|| format!("{value:.0}"));
+    }
+    let trimmed = n.trim_start_matches('0');
+    Some(if trimmed.is_empty() || trimmed.starts_with('.') {
+        format!("0{trimmed}")
+    } else {
+        trimmed.to_string()
+    })
+}

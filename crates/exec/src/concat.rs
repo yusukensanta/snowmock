@@ -127,6 +127,11 @@ impl ExprPlanner for Planner {
         if !matches!(expr.func.name(), "concat" | REPLACE) {
             return Ok(PlannerResult::Original(expr));
         }
+        let mut expr = expr;
+        // Without a replacement, `REPLACE` removes what it finds.
+        if expr.func.name() == REPLACE && expr.args.len() == 2 {
+            expr.args.push(lit(""));
+        }
         let udf = ScalarUDF::from(Checked { inner: expr.func });
         Ok(PlannerResult::Planned(Expr::ScalarFunction(
             ScalarFunction::new_udf(Arc::new(udf), expr.args),

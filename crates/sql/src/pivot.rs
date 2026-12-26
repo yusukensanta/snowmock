@@ -1,5 +1,6 @@
 //! `PIVOT` over a list of values: a subquery of conditional aggregates, one per
-//! value, grouped by the other columns of the source.
+//! value, grouped by the other columns of the source. (`UNPIVOT` is in
+//! `unpivot.rs`.)
 //!
 //! `using.rs` knows the columns of a source, so it calls [`rewrite`] when it
 //! reaches a `PIVOT`. The names of the result's columns and the errors are those
@@ -11,10 +12,10 @@ use std::ops::ControlFlow;
 use snowmock_core::{SfError, SfResult};
 use sqlparser::ast::helpers::attached_token::AttachedToken;
 use sqlparser::ast::{
-    CaseWhen, CastKind, DataType, DuplicateTreatment, ExactNumberInfo, Expr, Function, FunctionArg,
-    FunctionArgExpr, FunctionArguments, GroupByExpr, Ident, ObjectName, PivotValueSource, Query,
-    SelectItem, SetExpr, TableAlias, TableFactor, TableWithJoins, UnaryOperator, Value, Visit,
-    Visitor,
+    CaseWhen, CastKind, DataType, DuplicateTreatment, ExactNumberInfo, Expr, ExprWithAlias,
+    Function, FunctionArg, FunctionArgExpr, FunctionArguments, GroupByExpr, Ident, ObjectName,
+    PivotValueSource, Query, SelectItem, SetExpr, TableAlias, TableFactor, TableWithJoins,
+    UnaryOperator, Value, Visit, Visitor,
 };
 use sqlparser::dialect::SnowflakeDialect;
 use sqlparser::parser::Parser;
@@ -102,8 +103,9 @@ pub(crate) fn rewrite(factor: &mut TableFactor, columns: &[String]) -> SfResult<
     else {
         return Err(SfError::internal("no PIVOT"));
     };
+    // The service puts the values in the place of `ANY` and of a subquery.
     let PivotValueSource::List(list) = value_source else {
-        return Err(SfError::not_supported("PIVOT over ANY or a subquery"));
+        return Err(SfError::not_supported("PIVOT over ANY or a subquery here"));
     };
     let [aggregate] = aggregate_functions.as_slice() else {
         return Err(SfError::not_supported("PIVOT with several aggregates"));
@@ -117,32 +119,36 @@ pub(crate) fn rewrite(factor: &mut TableFactor, columns: &[String]) -> SfResult<
     };
     let default = default_on_null.as_ref().map(constant_default).transpose()?;
 
+    let empty = list.is_empty();
     let mut group = columns.to_vec();
     group.retain(|column| *column != key_column && *column != aggregate.column);
-    let mut output = group_names(&group)?;
-    let mut values = Vec::new();
-    // A value can be named like a grouped column, but not like another value.
-    let mut names = BTreeSet::new();
-    for item in list.iter() {
-        let value = read_value(&item.expr, item.alias.as_ref(), aggregate.alias.as_ref())?;
-        if !names.insert(value.name.clone()) {
-            return Err(SfError::new(
-                "001085",
-                "42601",
-                format!(
-                    "SQL compilation error:\nThe column '{}' was specified multiple times for \
-                     'from'",
-                    value.name
-                ),
-            ));
-        }
-        values.push(value);
+    // Only `ANY` and a subquery can give no values.
+    if empty && group.is_empty() {
+        return Err(SfError::new(
+            "001146",
+            "42601",
+            "SQL compilation error: Invalid pivot subquery returns empty results with no GROUP BY \
+             columns specified.",
+        ));
     }
-
+    let mut output = group_names(&group)?;
+    let values = read_values(list, aggregate.alias.as_ref())?;
     output.extend(values.iter().map(|value| value.name.clone()));
     let mut alias = alias.clone().or_else(|| source_alias(table));
     if let Some(alias) = &mut alias {
-        rename(alias, &mut output)?;
+        canon_ident(&mut alias.name);
+        if alias.columns.len() > output.len() {
+            return Err(SfError::new(
+                "001087",
+                "42601",
+                format!(
+                    "SQL compilation error:\nMismatch between number of columns produced by '{}' \
+                     and the number of aliases specified.",
+                    alias.name.value
+                ),
+            ));
+        }
+        rename(alias, &mut output);
     }
     number_outputs(&mut output);
 
@@ -201,9 +207,32 @@ fn group_names(group: &[String]) -> SfResult<Vec<String>> {
         .collect()
 }
 
+/// The values of the list, each with the name of its column.
+fn read_values(list: &[ExprWithAlias], suffix: Option<&Ident>) -> SfResult<Vec<PivotValue>> {
+    let mut values = Vec::new();
+    // A value can be named like a grouped column, but not like another value.
+    let mut names = BTreeSet::new();
+    for item in list {
+        let value = read_value(&item.expr, item.alias.as_ref(), suffix)?;
+        if !names.insert(value.name.clone()) {
+            return Err(SfError::new(
+                "001085",
+                "42601",
+                format!(
+                    "SQL compilation error:\nThe column '{}' was specified multiple times for \
+                     'from'",
+                    value.name
+                ),
+            ));
+        }
+        values.push(value);
+    }
+    Ok(values)
+}
+
 /// Gives the repeats of a name other names for the engine, which [`column_name`]
 /// turns back.
-fn number_outputs(output: &mut [String]) {
+pub(crate) fn number_outputs(output: &mut [String]) {
     let mut seen: BTreeMap<String, usize> = BTreeMap::new();
     for name in output {
         let shown = column_name(name).to_string();
@@ -214,28 +243,15 @@ fn number_outputs(output: &mut [String]) {
 }
 
 /// Gives the first columns the names that `alias` lists, and takes them off it.
-fn rename(alias: &mut TableAlias, output: &mut [String]) -> SfResult<()> {
+pub(crate) fn rename(alias: &mut TableAlias, output: &mut [String]) {
     canon_ident(&mut alias.name);
-    let listed = std::mem::take(&mut alias.columns);
-    if listed.len() > output.len() {
-        return Err(SfError::new(
-            "001087",
-            "42601",
-            format!(
-                "SQL compilation error:\nMismatch between number of columns produced by '{}' and \
-                 the number of aliases specified.",
-                alias.name.value
-            ),
-        ));
-    }
-    for (name, mut column) in output.iter_mut().zip(listed) {
+    for (name, mut column) in output.iter_mut().zip(std::mem::take(&mut alias.columns)) {
         canon_ident(&mut column.name);
         *name = column.name.value;
     }
-    Ok(())
 }
 
-fn item(expr: Expr, name: &str) -> SelectItem {
+pub(crate) fn item(expr: Expr, name: &str) -> SelectItem {
     SelectItem::ExprWithAlias {
         expr,
         alias: quoted(name),
@@ -243,7 +259,7 @@ fn item(expr: Expr, name: &str) -> SelectItem {
 }
 
 /// A table factor to leave behind while the source moves.
-fn empty_table() -> TableFactor {
+pub(crate) fn empty_table() -> TableFactor {
     TableFactor::Table {
         name: ObjectName::from(Vec::<Ident>::new()),
         alias: None,
@@ -259,7 +275,7 @@ fn empty_table() -> TableFactor {
     }
 }
 
-fn template(sql: &str) -> SfResult<Query> {
+pub(crate) fn template(sql: &str) -> SfResult<Query> {
     let statements = Parser::parse_sql(&SnowflakeDialect {}, sql).ok();
     match statements.and_then(|mut statements| statements.pop()) {
         Some(sqlparser::ast::Statement::Query(query)) => Ok(*query),
@@ -268,7 +284,7 @@ fn template(sql: &str) -> SfResult<Query> {
 }
 
 /// The call in `SELECT <name>(1)`, to fill in.
-fn call_of(sql: &str) -> SfResult<Function> {
+pub(crate) fn call_of(sql: &str) -> SfResult<Function> {
     let query = template(sql)?;
     let SetExpr::Select(select) = *query.body else {
         return Err(SfError::internal("a template that is no SELECT"));
@@ -279,7 +295,7 @@ fn call_of(sql: &str) -> SfResult<Function> {
     }
 }
 
-fn set_arguments(function: &mut Function, args: Vec<Expr>) {
+pub(crate) fn set_arguments(function: &mut Function, args: Vec<Expr>) {
     if let FunctionArguments::List(list) = &mut function.args {
         list.args = args
             .into_iter()
@@ -433,6 +449,9 @@ fn read_value(expr: &Expr, alias: Option<&Ident>, suffix: Option<&Ident>) -> SfR
             "a value of a PIVOT that isn't a constant",
         ));
     }
+    // A value that was read from the data comes with how it is written.
+    let written_already = alias.filter(|alias| alias.quote_style == Some(crate::dynamic::WRITTEN));
+    let alias = alias.filter(|_| written_already.is_none());
     let name = if let Some(alias) = alias {
         let mut alias = alias.clone();
         canon_ident(&mut alias);
@@ -442,7 +461,8 @@ fn read_value(expr: &Expr, alias: Option<&Ident>, suffix: Option<&Ident>) -> SfR
         }
         name
     } else {
-        let Some(mut name) = written(expr) else {
+        let written = written_already.map(|alias| alias.value.clone());
+        let Some(mut name) = written.or_else(|| self::written(expr)) else {
             return Err(SfError::not_supported(
                 "a PIVOT value without an alias that isn't a string, a number, TRUE, FALSE or NULL",
             ));
@@ -469,10 +489,9 @@ fn read_value(expr: &Expr, alias: Option<&Ident>, suffix: Option<&Ident>) -> SfR
 fn written(expr: &Expr) -> Option<String> {
     match expr {
         Expr::Value(value) => match &value.value {
-            // Snowflake's writing of a backslash isn't known.
             Value::SingleQuotedString(s)
             | Value::DollarQuotedString(sqlparser::ast::DollarQuotedString { value: s, .. }) => {
-                (!s.contains('\\')).then(|| format!("'{}'", s.replace('\'', "''")))
+                Some(string_name(s))
             }
             Value::Number(digits, _) => number(digits),
             Value::Boolean(b) => Some(if *b { "TRUE" } else { "FALSE" }.to_string()),
@@ -502,8 +521,13 @@ fn written(expr: &Expr) -> Option<String> {
     }
 }
 
+/// A string as Snowflake writes it.
+pub(crate) fn string_name(text: &str) -> String {
+    format!("'{}'", text.replace('\\', "\\\\").replace('\'', "''"))
+}
+
 /// A number as Snowflake writes it: `1.50` is `1.5`, `1e2` is `100`.
-fn number(digits: &str) -> Option<String> {
+pub(crate) fn number(digits: &str) -> Option<String> {
     let (mantissa, exponent) = match digits.split_once(['e', 'E']) {
         Some((mantissa, exponent)) => (mantissa, exponent.parse::<i64>().ok()?),
         None => (digits, 0),
@@ -538,7 +562,7 @@ fn number(digits: &str) -> Option<String> {
 
 /// The alias of the result when the `PIVOT` has none: the name that reaches the
 /// source.
-fn source_alias(table: &TableFactor) -> Option<TableAlias> {
+pub(crate) fn source_alias(table: &TableFactor) -> Option<TableAlias> {
     match table {
         TableFactor::Table {
             alias: Some(alias), ..
@@ -550,7 +574,9 @@ fn source_alias(table: &TableFactor) -> Option<TableAlias> {
             let last = name.0.last().and_then(|part| part.as_ident());
             last.map(|id| crate::using::new_alias(&id.value))
         }
-        TableFactor::Pivot { table, .. } => source_alias(table),
+        TableFactor::Pivot { table, .. } | TableFactor::Unpivot { table, .. } => {
+            source_alias(table)
+        }
         _ => None,
     }
 }

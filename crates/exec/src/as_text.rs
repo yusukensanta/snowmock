@@ -53,8 +53,8 @@ use crate::format_funcs::{self, Target};
 use crate::ltz::{self, input_schema, map_named};
 use crate::session_formats::{OWN_TEXT, SessionFormats};
 use crate::{
-    ColumnSpec, StatementTime, assign, detect, plan_widths, sf_type_of, sized, timestamp_tz,
-    to_boolean, variant,
+    ColumnSpec, StatementTime, assign, detect, number_text, plan_widths, sf_type_of, sized,
+    timestamp_tz, to_boolean, variant,
 };
 
 const DAY: i128 = 86_400_000_000_000;
@@ -539,6 +539,27 @@ fn rewrite(expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
             }
             e => e,
         };
+        // The engine's cast reads fewer texts as a number, and rounds a `FLOAT`
+        // after multiplying it.
+        let e = match e {
+            Expr::Cast(mut c) => {
+                if let Some((p, s)) = float_number(&c.expr, c.field.data_type(), schema)? {
+                    let number = number_text::cast_of_float(*c.expr, p, s, false);
+                    return Ok(Transformed::yes(number));
+                }
+                number_source(&mut c.expr, c.field.data_type(), schema)?;
+                Expr::Cast(c)
+            }
+            Expr::TryCast(mut c) => {
+                if let Some((p, s)) = float_number(&c.expr, c.field.data_type(), schema)? {
+                    let number = number_text::cast_of_float(*c.expr, p, s, true);
+                    return Ok(Transformed::yes(number));
+                }
+                number_source(&mut c.expr, c.field.data_type(), schema)?;
+                Expr::TryCast(c)
+            }
+            e => e,
+        };
         let (value, to) = match e {
             Expr::Cast(c) if is_ours(&c.expr, c.field.data_type(), schema)? => (c.expr, c.field),
             Expr::TryCast(c) if is_ours(&c.expr, c.field.data_type(), schema)? => (c.expr, c.field),
@@ -551,6 +572,29 @@ fn rewrite(expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
             Expr::Cast(Cast::new(Box::new(text), to.data_type().clone()))
         }))
     })
+}
+
+/// The precision and scale of a cast of a `FLOAT` to a `NUMBER`.
+fn float_number(value: &Expr, to: &DataType, schema: &DFSchema) -> Result<Option<(u8, i8)>> {
+    Ok(match *to {
+        DataType::Decimal128(p, s) if value.get_type(schema)?.is_floating() => Some((p, s)),
+        _ => None,
+    })
+}
+
+/// Makes `value`, which is cast to `to`, one that the engine's cast to a number
+/// reads as Snowflake's does.
+fn number_source(value: &mut Box<Expr>, to: &DataType, schema: &DFSchema) -> Result<()> {
+    let float = to.is_floating();
+    if !float && !matches!(to, DataType::Decimal128(..)) {
+        return Ok(());
+    }
+    let from = value.get_type(schema)?;
+    if from.is_string() {
+        let text = std::mem::take(value.as_mut());
+        **value = number_text::cast_of_text(text, float);
+    }
+    Ok(())
 }
 
 fn says_boolean(value: &Expr, to: &DataType, schema: &DFSchema) -> Result<bool> {

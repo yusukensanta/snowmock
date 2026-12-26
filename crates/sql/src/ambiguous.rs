@@ -919,11 +919,12 @@ mod tests {
                  select id from a2",
                 "with recursive w as (select 1 as k, 2 as k union all select k, 1 from w) select 1 from w",
                 "with w(id, id) as (select * from a) select id from w",
+                // The one around counts, not the inner one of its name.
+                "with w as (select * from a, b) select id from (with w as (select id from a) select * from w)",
             ],
             &[
                 "select p.id, r.x from (with w as (select id from a) select id from w) p, \
                  (with w as (select * from a join b on a.id = b.id) select x from w) r",
-                "with w as (select * from a, b) select id from (with w as (select id from a) select * from w)",
                 "with w as (select id from a) select id from w, (with w as (select * from a, b) select x from w) r",
                 "with a as (select * from db.s.a, b) select id from db.s.a",
                 "with b as (select x as id from (select * from a, b) q) select id from b",

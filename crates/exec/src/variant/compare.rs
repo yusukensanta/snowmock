@@ -17,8 +17,8 @@
 //!   shorter first. Of two attributes with different names, the one whose name
 //!   is *later* comes first; with the same name, the values decide.
 //!
-//! `snowmock_variant_count_key` is the key for `COUNT(DISTINCT …)`, which
-//! leaves out JSON `null`.
+//! `snowmock_variant_count_key` is the key that `COUNT` counts, with `DISTINCT`
+//! or without: JSON `null` has none.
 
 use std::sync::Arc;
 
@@ -184,7 +184,7 @@ pub(super) fn key_call(value: Expr) -> Expr {
     Arc::new(function(false)).call(vec![value])
 }
 
-/// The key that `COUNT(DISTINCT …)` counts.
+/// The key that `COUNT` counts.
 pub(super) fn count_key_call(value: Expr) -> Expr {
     Arc::new(function(true)).call(vec![value])
 }

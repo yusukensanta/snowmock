@@ -54,6 +54,7 @@ use crate::as_text;
 use crate::date_trunc::{civil_from_days, instant, local};
 use crate::detect;
 use crate::lazy;
+use crate::number_text;
 use crate::plan_widths;
 use crate::session_formats::OWN_TEXT;
 use crate::timestamp_tz::is_timestamp_tz;
@@ -140,6 +141,11 @@ pub(crate) fn convert(array: &ArrayRef, to: &DataType, tz: Tz, safe: bool) -> Re
     } else {
         array
     };
+    let numbers = number_text::stored(array, to, safe)?;
+    if let Some(numbers) = numbers.as_ref().filter(|n| n.data_type() == to) {
+        return Ok(Arc::clone(numbers));
+    }
+    let array = numbers.as_ref().unwrap_or(array);
     let from = array.data_type();
     if !needs_zone(from, to) {
         // The engine casts a `FLOAT` to `BOOLEAN`, but not a `NUMBER`.

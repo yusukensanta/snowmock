@@ -1,0 +1,34 @@
+REPLACE('abab','a') => ["bb","bb","bb"] VARCHAR[LOB]
+REPLACE('abab','') => ["abab","abab","abab"] VARCHAR[LOB]
+REPLACE('abab',NULL) => ["-","-","-"] VARCHAR[LOB]
+REPLACE(NULL,'a') => ["-","-","-"] VARCHAR[LOB]
+REPLACE(12312,1) => ["232","232","232"] VARCHAR[LOB]
+snowmock: ERR SNOWMOCK-0001
+REPLACE(PARSE_JSON('"abab"'),'a') => ["bb","bb","bb"] VARCHAR[LOB]
+SPLIT_PART('a,b,c',',',0) => ["a","a","a"] VARCHAR(5)[LOB]
+SPLIT_PART('abc','',0) => ["abc","abc","abc"] VARCHAR(3)[LOB]
+SPLIT_PART('a,b',',','0') => ["a","a","a"] VARCHAR(3)[LOB]
+SPLIT_PART('a,b,c',',',-1) => ["c","c","c"] VARCHAR(5)[LOB]
+INITCAP('hello-world foo_bar','-') => ["Hello-World foo_bar","Hello-World foo_bar","Hello-World foo_bar"] VARCHAR(57)[LOB]
+INITCAP('hello-world foo_bar','') => ["Hello-world foo_bar","Hello-world foo_bar","Hello-world foo_bar"] VARCHAR(57)[LOB]
+INITCAP('HELLO world_x','_') => ["Hello world_X","Hello world_X","Hello world_X"] VARCHAR(39)[LOB]
+INITCAP('abc dEf',NULL) => ["-","-","-"] VARCHAR(21)[LOB]
+INITCAP('fooxbarXbaz','x') => ["FooxBarxbaz","FooxBarxbaz","FooxBarxbaz"] VARCHAR(33)[LOB]
+INITCAP('ab''cd ef','''') => ["Ab'Cd ef","Ab'Cd ef","Ab'Cd ef"] VARCHAR(24)[LOB]
+INITCAP('ab-cd',' ' || '-') => ["Ab-Cd","Ab-Cd","Ab-Cd"] VARCHAR(15)[LOB]
+INITCAP('a1b 2cd o''neil x.y,z!w?v;u:t"s^r#q_p') => ["A1b 2cd O'neil X.Y,Z!W?V;U:T\"S^R#Q_P","A1b 2cd O'neil X.Y,Z!W?V;U:T\"S^R#Q_P","A1b 2cd O'neil X.Y,Z!W?V;U:T\"S^R#Q_P"] VARCHAR(108)[LOB]
+INITCAP('a-o|n/m\\l~k@j$i(h)g[f]e{d}c<b>a&z*y+x=w%v`u	tab') => ["A-O|N/M\\L~K@J$I(H)G[F]E{D}C<B>A&Z*Y+X=w%V`u\u0009Tab","A-O|N/M\\L~K@J$I(H)G[F]E{D}C<B>A&Z*Y+X=w%V`u\u0009Tab","A-O|N/M\\L~K@J$I(H)G[F]E{D}C<B>A&Z*Y+X=w%V`u\u0009Tab"] VARCHAR(141)[LOB]
+INITCAP('a' || CHR(10) || 'b' || CHR(13) || 'c' || CHR(12) || 'd' || CHR(11) || 'e' || CHR(160) || 'f' || CHR(8212) || 'g') => ["A\nB\u000dC\u000cd\u000be f—g","A\nB\u000dC\u000cd\u000be f—g","A\nB\u000dC\u000cd\u000be f—g"] VARCHAR(39)[LOB]
+INITCAP('iPhone-XS mAX') => ["Iphone-Xs Max","Iphone-Xs Max","Iphone-Xs Max"] VARCHAR(39)[LOB]
+INITCAP('ǆemper ßtraße éCOLE') => ["Ǆemper SStraße École","Ǆemper SStraße École","Ǆemper SStraße École"] VARCHAR(57)[LOB]
+INITCAP(u) => ["Ab","-",""] VARCHAR(15)[LOB]
+INITCAP('ab cd',u) => ERR 1015 22023 SQL compilation error:\nargument 1 to function INITCAP needs to be constant, found 'K.U'
+FACTORIAL(0) => ["1","1","1"] NUMBER(37,0)
+FACTORIAL(5) => ["120","120","120"] NUMBER(37,0)
+FACTORIAL(21) => ["51090942171709440000","51090942171709440000","51090942171709440000"] NUMBER(37,0)
+FACTORIAL(33) => ["8683317618811886495518194401280000000","8683317618811886495518194401280000000","8683317618811886495518194401280000000"] NUMBER(37,0)
+FACTORIAL(2.5) => ["6","6","6"] NUMBER(37,0)
+FACTORIAL(NULL) => ["-","-","-"] NUMBER(37,0)
+FACTORIAL(34) => ERR 100045 22003 Numeric value is out of range, error: 34 is too large for factorial function.
+INITCAP(u) || '|' || REPLACE(u,'a') => ["Ab|b","-","|"] VARCHAR[LOB]
+SPLIT_PART(u,'',0) => ["ab","-",""] VARCHAR(5)[LOB]

@@ -16,16 +16,18 @@ use std::collections::BTreeMap;
 
 use datafusion::common::ScalarValue;
 use datafusion::common::metadata::FieldMetadata;
-use datafusion::common::tree_node::{Transformed, TreeNode};
+use datafusion::common::tree_node::Transformed;
 use datafusion::error::Result;
 use datafusion::logical_expr::expr::{Alias, ScalarFunction};
 use datafusion::logical_expr::{Aggregate, Expr, LogicalPlan, Projection};
 
-use crate::{sized, widen};
+use crate::{outer_refs, sized, widen};
 
-/// `plan` with each projected literal's length in its field metadata.
+/// `plan` with each projected literal's length in its field metadata, also in
+/// the subqueries of expressions: a set operation there records the widest
+/// length of its branches, and so needs theirs (#333).
 pub(crate) fn with_lengths(plan: LogicalPlan) -> Result<LogicalPlan> {
-    plan.transform_up(|node| {
+    outer_refs::transform_up(plan, |node| {
         Ok(Transformed::yes(match node {
             LogicalPlan::Projection(p) => LogicalPlan::Projection(Projection::try_new(
                 p.expr.into_iter().map(sized_literal).collect(),

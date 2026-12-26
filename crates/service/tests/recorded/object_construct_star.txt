@@ -1,0 +1,29 @@
+> CREATE OR REPLACE TABLE ~g1 (id INT, x INT)
+ok
+
+> CREATE OR REPLACE TABLE ~g2 (id INT, y INT)
+ok
+
+> INSERT INTO ~g1 VALUES (1, 10), (2, 20), (7, 70)
+[{"#rows inserted":3}]
+
+> INSERT INTO ~g2 VALUES (1, 1), (1, 2), (2, 3), (9, 9)
+[{"#rows inserted":4}]
+
+> SELECT TO_JSON(OBJECT_CONSTRUCT(*)) o FROM ~g1 a JOIN ~g2 b USING (id) ORDER BY 1
+[{"O":"{\"ID\":1,\"X\":10,\"Y\":1}"},{"O":"{\"ID\":1,\"X\":10,\"Y\":2}"},{"O":"{\"ID\":2,\"X\":20,\"Y\":3}"}]
+
+> SELECT TO_JSON(OBJECT_CONSTRUCT(*)) o, TO_JSON(OBJECT_CONSTRUCT_KEEP_NULL(*)) k FROM ~g1 a FULL JOIN ~g2 b USING (id) ORDER BY 1
+[{"K":"{\"ID\":1,\"X\":10,\"Y\":1}","O":"{\"ID\":1,\"X\":10,\"Y\":1}"},{"K":"{\"ID\":1,\"X\":10,\"Y\":2}","O":"{\"ID\":1,\"X\":10,\"Y\":2}"},{"K":"{\"ID\":2,\"X\":20,\"Y\":3}","O":"{\"ID\":2,\"X\":20,\"Y\":3}"},{"K":"{\"ID\":7,\"X\":70,\"Y\":null}","O":"{\"ID\":7,\"X\":70}"},{"K":"{\"ID\":9,\"X\":null,\"Y\":9}","O":"{\"ID\":9,\"Y\":9}"}]
+
+> SELECT TO_JSON(OBJECT_CONSTRUCT(*)) o FROM ~g1 a NATURAL JOIN ~g2 b ORDER BY 1
+[{"O":"{\"ID\":1,\"X\":10,\"Y\":1}"},{"O":"{\"ID\":1,\"X\":10,\"Y\":2}"},{"O":"{\"ID\":2,\"X\":20,\"Y\":3}"}]
+
+> SELECT TO_JSON(OBJECT_CONSTRUCT(* EXCLUDE id)) o, TO_JSON(OBJECT_CONSTRUCT(* EXCLUDE (id, x))) p, TO_JSON(OBJECT_CONSTRUCT(* ILIKE 'i%')) r FROM ~g1 WHERE x = 10
+[{"O":"{\"X\":10}","P":"{}","R":"{\"ID\":1}"}]
+
+> SELECT id, COUNT(*) n, TO_JSON(OBJECT_CONSTRUCT(*)) o FROM ~g1 GROUP BY id, x ORDER BY 1
+[{"ID":1,"N":1,"O":"{\"ID\":1,\"X\":10}"},{"ID":2,"N":1,"O":"{\"ID\":2,\"X\":20}"},{"ID":7,"N":1,"O":"{\"ID\":7,\"X\":70}"}]
+
+> SELECT TO_JSON(OBJECT_CONSTRUCT(* EXCLUDE y)) o, COUNT(*) n FROM ~g1 a JOIN ~g2 b USING (id) GROUP BY id, x ORDER BY 1
+[{"N":2,"O":"{\"ID\":1,\"X\":10}"},{"N":1,"O":"{\"ID\":2,\"X\":20}"}]

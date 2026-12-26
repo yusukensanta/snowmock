@@ -751,9 +751,9 @@ fn views(store: &dyn MetadataStore, database: &str) -> SfResult<Vec<Row>> {
     let mut rows: Named = Vec::new();
     for v in store.objects("VIEW", Some(database), None)? {
         let schema = v.key.schema.clone().unwrap_or_default();
-        let text = v.properties.get(crate::typed::TEXT).map(String::as_str);
+        let text = crate::typed::view_text(&v, true);
         let row = view_row(row(&schema, &v.key.name), &v)
-            .optional("VIEW_DEFINITION", text)
+            .optional("VIEW_DEFINITION", text.as_deref())
             .yes_no("IS_SECURE", is_secure(&v));
         rows.push(((schema, v.key.name), row));
     }

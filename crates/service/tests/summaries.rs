@@ -1,0 +1,255 @@
+//! `APPROX_COUNT_DISTINCT`, `HLL`, `APPROX_PERCENTILE`, `APPROX_TOP_K`, the
+//! `BIT…_AGG`s, `SKEW`, `KURTOSIS` and `GROUPING_ID` (#652), as recorded on
+//! Snowflake 2026-12-26.
+
+#![allow(clippy::unwrap_used)]
+
+use std::sync::Arc;
+
+use snowmock_core::{Timestamp, Value, VirtualClock};
+use snowmock_service::{Credentials, RequestedContext, Service};
+
+fn session() -> (Service, String) {
+    let svc = Service::new(Arc::new(VirtualClock::starting_at(Timestamp::from_micros(
+        0,
+    ))));
+    let credentials = Credentials {
+        account: Some("acme".into()),
+        user: Some("tester".into()),
+    };
+    let login = svc.login(&credentials, &RequestedContext::default());
+    let token = login.unwrap().session_token;
+    for sql in [
+        "create database d",
+        "use schema d.public",
+        "create table a (g int, i int, n number(10,2), f float, s varchar, v variant)",
+        "insert into a select column1, column2, column3, column4, column5, parse_json(column6) \
+         from values (1,1,1.5,1.5,'1','1'), (1,6,2.25,2,'6','6'), (1,6,-3,9,'x','\"a\"'), \
+         (2,null,null,null,null,null), (3,-5,10,1000,'2.5','true')",
+    ] {
+        assert!(svc.execute(&token, sql).is_ok(), "{sql}");
+    }
+    (svc, token)
+}
+
+/// The rows, their cells with `, ` between and `; ` between rows, or the error's code.
+fn answer(svc: &Service, token: &str, sql: &str) -> String {
+    match svc.execute(token, sql) {
+        Ok(out) => {
+            let cell = |v: &Value| match v {
+                Value::Null => "NULL".into(),
+                Value::Float(f) => f.to_string(),
+                Value::Text(text) => text.split_whitespace().collect(),
+                Value::Number { unscaled, scale: 0 } => unscaled.to_string(),
+                Value::Number { unscaled, scale } => format!("{unscaled}e-{scale}"),
+                other => format!("{other:?}"),
+            };
+            let row = |r: &Vec<Value>| r.iter().map(cell).collect::<Vec<_>>().join(", ");
+            out.rows.iter().map(row).collect::<Vec<_>>().join("; ")
+        }
+        Err(e) => format!("ERR {}", e.error.code),
+    }
+}
+
+fn check(cases: &[(&str, &str)]) {
+    let (svc, token) = session();
+    let mut wrong = String::new();
+    for (sql, expected) in cases {
+        let got = answer(&svc, &token, sql);
+        if got != *expected {
+            wrong = format!("{wrong}\n{sql}\n  expected {expected}\n  got      {got}");
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
+#[test]
+fn distinct_counts() {
+    check(&[
+        (
+            "select approx_count_distinct(i), approx_count_distinct(s), \
+             approx_count_distinct(i, g), hll(i), approx_count_distinct(distinct i) from a",
+            "3, 4, 3, 3, 3",
+        ),
+        (
+            "select approx_count_distinct(i), approx_count_distinct(v) from a group by g order \
+             by g",
+            "2, 3; 0, 0; 1, 1",
+        ),
+        ("select approx_count_distinct(i) from a where false", "0"),
+    ]);
+}
+
+#[test]
+fn bits() {
+    check(&[
+        (
+            "select bitand_agg(i), bitor_agg(i), bitxor_agg(i), bitor_agg(n), bitor_agg(f), \
+             bitxor_agg(distinct i) from a",
+            "0, -1, -6, -1, 1003, -4",
+        ),
+        (
+            "select bit_and_agg(i), bit_or_agg(i), bit_xor_agg(i) from a group by g order by g",
+            "0, 7, 1; NULL, NULL, NULL; -5, -5, -5",
+        ),
+        ("select bitor_agg(s) from a where g = 3", "3"),
+        ("select bitor_agg(s) from a", "ERR 100038"),
+        ("select bitor_agg(true)", "ERR 001044"),
+        ("select bitor_agg(1, 2)", "ERR 000939"),
+        ("select bitor_agg(i) from a where false", "NULL"),
+    ]);
+}
+
+#[test]
+fn shapes() {
+    check(&[
+        (
+            "select skew(x), kurtosis(x) from values (1), (2), (null) as t (x)",
+            "NULL, NULL",
+        ),
+        (
+            "select skew(x) from values (5), (5), (5), (5) as t (x)",
+            "ERR 100051",
+        ),
+        (
+            "select kurtosis(x) from values (5), (5), (5), (5) as t (x)",
+            "ERR 100051",
+        ),
+        ("select skew(true)", "ERR 001044"),
+    ]);
+}
+
+/// Recorded values; the last digits of a shape follow the order of the sums.
+#[test]
+fn shapes_of_numbers_and_strings() {
+    let (svc, token) = session();
+    let strings = "values ('1'), ('2'), ('4'), ('8') as t (x)";
+    let cases = [
+        (
+            "select skew(i), kurtosis(i), kurtosis(n) from a".to_owned(),
+            vec![
+                -1.007_682_238_104_552_3,
+                -0.498_809_914_904,
+                1.839_265_717_426,
+            ],
+        ),
+        (
+            format!("select skew(x), kurtosis(x) from {strings}"),
+            vec![1.137_624_366_958_257_5, 0.757_655_954_629_951_7],
+        ),
+    ];
+    for (sql, expected) in cases {
+        let row = &svc.execute(&token, &sql).unwrap().rows[0];
+        for (value, expected) in row.iter().zip(expected) {
+            #[allow(clippy::cast_precision_loss)]
+            let value = match value {
+                Value::Float(f) => *f,
+                Value::Number {
+                    unscaled,
+                    scale: 12,
+                } => *unscaled as f64 / 1e12,
+                other => panic!("{sql}: {other:?}"),
+            };
+            assert!((value - expected).abs() < 1e-11, "{sql}: {value}");
+        }
+    }
+}
+
+#[test]
+fn percentiles_and_top_values() {
+    check(&[
+        (
+            "select approx_percentile(i, 0.5), approx_percentile(i, 0.25), \
+             approx_percentile(n, 0.5), approx_percentile(f, 0.9), approx_percentile(i, 0) \
+             from a",
+            "3.5, -0.5, 1.875, 702.7000000000002, -5",
+        ),
+        (
+            "select approx_percentile(x, 0.5) from values ('1'), ('10'), ('9') as t (x)",
+            "9",
+        ),
+        ("select approx_percentile(1, 2)", "ERR 001046"),
+        ("select approx_percentile(1, null)", "ERR 001046"),
+        (
+            "select approx_percentile(1, x) from values (0.5) as t (x)",
+            "ERR 001046",
+        ),
+        (
+            "select approx_top_k(x), approx_top_k(x, 2) from values (1), (2), (2), (3), (3), (3), \
+             (null) as t (x)",
+            "[[3,3]], [[3,3],[2,2]]",
+        ),
+        (
+            "select approx_top_k(x, 3) from values (1.5), (1.50), (2), (null) as t (x)",
+            "[[1.5,2],[2,1]]",
+        ),
+        ("select approx_top_k(i, 3) from a where false", "[]"),
+        ("select approx_top_k(1, 0)", "ERR 001046"),
+        ("select approx_top_k(1, 100001)", "ERR 001046"),
+    ]);
+}
+
+#[test]
+fn grouping_ids() {
+    check(&[(
+        "select g, grouping_id(g), grouping_id(g, i), grouping_id(i, g) from a where g = 1 \
+         group by cube(g, i) order by 1, 2, 3, 4",
+        "1, 0, 0, 0; 1, 0, 0, 0; 1, 0, 1, 2; NULL, 1, 2, 1; NULL, 1, 2, 1; NULL, 1, 3, 3",
+    )]);
+}
+
+#[test]
+fn values_that_are_hard_for_floats() {
+    check(&[
+        (
+            "select skew(x) from values (0.7::float), (0.7), (0.7), (0.7), (0.7), (0.7) t(x)",
+            "ERR 100051",
+        ),
+        (
+            "select kurtosis(x) from values (0.7::float), (0.7), (0.7), (0.7), (0.7), (0.7) t(x)",
+            "ERR 100051",
+        ),
+        (
+            "select skew(x), kurtosis(x) from values (1e200::float), (-1e200), (3e200), (0) t(x)",
+            "NaN, NaN",
+        ),
+        (
+            "select approx_percentile(x, 0), approx_percentile(x, 0.5), approx_percentile(x, 1) \
+             from (select column1::float x from values ('1'), ('inf'))",
+            "1, inf, inf",
+        ),
+        (
+            "select approx_percentile(x, 0.5) from (select column1::float x from values ('nan'), \
+             ('1'))",
+            "ERR SNOWMOCK-0001",
+        ),
+        (
+            "select approx_count_distinct(x) from (select column1::float x from values ('0'), \
+             ('-0'), ('nan'), ('nan'))",
+            "2",
+        ),
+        (
+            "select approx_count_distinct(x) from (select column1::timestamp_tz x from values \
+             ('2024-01-01 00:00:00 +0000'), ('2024-01-01 01:00:00 +0100'))",
+            "1",
+        ),
+        ("select approx_percentile(i, true) from a", "ERR 001046"),
+        ("select approx_top_k(i, 2, -5) from a", "ERR 001046"),
+        ("select approx_top_k(i, 2, 'zz') from a", "ERR 001046"),
+    ]);
+}
+
+#[test]
+fn variant_arguments_are_read_as_numbers() {
+    check(&[
+        (
+            "select round(skew(x), 6), round(kurtosis(x), 6), approx_percentile(x, 0.5), \
+             bitor_agg(x) from (select to_variant(column1) x from values (1), (2), (3), (7))",
+            "1.443059, 2.234867, 2.5, 7",
+        ),
+        (
+            "select skew(x) from (select to_variant(column1) x from values ('a'), ('b'), ('c'))",
+            "ERR 100071",
+        ),
+    ]);
+}

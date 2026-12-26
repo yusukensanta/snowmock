@@ -1,4 +1,4 @@
-# PIVOT
+# PIVOT and UNPIVOT
 
 Recorded on Snowflake 2026-12-26 (#654).
 
@@ -15,18 +15,42 @@ Recorded on Snowflake 2026-12-26 (#654).
 - `DEFAULT ON NULL (x)` is used where the aggregate is `NULL`; `x` can't read a column (`001144`).
 - An alias after the clause can list new names for the first columns (`AS p (e, j)`); more names than columns is `001087`.
 - A function that is no aggregate fails with `001086`, an unknown column with `000904`.
+- `IN (ANY [ORDER BY <column>])` takes the values that the source holds, `NULL` too; `IN (<subquery>)` those of the subquery's one column (`001145`), each once. An ordered subquery has to be `SELECT DISTINCT` (`001150`), and `ANY` can only be ordered by a column name (`001149`). Without values and without other columns the statement fails with `001146`; with other columns the result has only those.
+- The values are read when the statement runs, also through a view: a view over `ANY` has other columns after the data changes.
+- Values from the data are named like literals: strings in quotes, with `'` and `\` doubled, numbers in their shortest form, `TRUE`, `NULL`, and dates as `'2024-01-01'`.
+
+[`UNPIVOT`](https://docs.snowflake.com/en/sql-reference/constructs/unpivot) turns columns into rows:
+
+- The result has the columns that aren't listed, then the name column and the value column. Each row of the source gives a row per listed column; without `INCLUDE NULLS` those with a `NULL` value are left out.
+- The name column is a `VARCHAR` of the column's name, or of its alias in the list (`b AS cee` gives `CEE`, `b AS "Bee"` gives `Bee`). A string as alias, a qualified column and an expression are syntax errors.
+- The listed columns have to be of one type, with the same precision and scale (`001090`). Strings of other lengths are one type; the value has the longest.
+- A new column named like any column of the source fails with `002025`.
+- A column listed twice gives its rows twice. Listing a name that the source has twice fails with `002028`.
+- `VARIANT`, `OBJECT`, `ARRAY` and `BINARY` columns work like others. Times and timestamps of different scales are different types.
+- An alias after the clause can rename the first columns; names beyond the columns are ignored.
 
 ## How snowmock does it
 
-`crates/sql/src/pivot.rs` replaces the clause with a subquery: the other columns, and per value the aggregate over `CASE WHEN <column> IS NOT DISTINCT FROM <value> THEN <argument> END`, with `GROUP BY` of the other columns. The columns of the source have to be known for that, so `using.rs`, which already follows them through subqueries, joins and `WITH` queries, calls it.
+For `ANY` and subqueries the service first runs a query for the values (`dynamic.rs`), which reads the `WITH` queries in scope, and puts them in as a list.
+
+`crates/sql/src/pivot.rs` then replaces the clause with a subquery: the other columns, and per value the aggregate over `CASE WHEN <column> IS NOT DISTINCT FROM <value> THEN <argument> END`, with `GROUP BY` of the other columns. The columns of the source have to be known for that, so `using.rs`, which already follows them through subqueries, joins and `WITH` queries, calls it.
+
+`unpivot.rs` joins the source with one row per listed column, holding its place and name, and `snowmock_unpivot` (`crates/exec/src/unpivot.rs`) picks the value of that column. The function checks the types while the query is planned.
 
 ## Differences
 
+- Without `ORDER BY`, the values of `ANY` and of a subquery come in ascending order with `NULL` last. Snowflake's order then isn't guaranteed.
+- Random values and sequences in the source or a `WITH` query it reads are refused with `ANY` and subqueries, whose values are read apart from the rows.
+- Describing a statement whose values depend on a bind that isn't given reads them with `NULL`: it can report fewer columns, or fail with `001146`.
+- A subquery of the `IN` list can't have a `WITH` of a name that a `WITH` around the `PIVOT` has.
+- A view over `ANY` or a subquery describes the columns that its data gave when it was described.
+- Number literals in a subquery that `UNPIVOT` reads are of one type here (`SELECT 1 a, 100 b`), where Snowflake gives each the precision of its digits and fails.
+- The rows of `UNPIVOT` can come in another order without an `ORDER BY`.
 - Not supported (`SNOWMOCK-0001`):
-  - `IN (ANY …)` and `IN (<subquery>)`;
+  - `IN (ANY …)` and `IN (<subquery>)` over floats, times, timestamps, binary and semi-structured values, `ANY` ordered by another column, and a subquery that is a `UNION` or another set operation (a syntax error on Snowflake for a `UNION`);
   - a source whose columns aren't known (a table function's);
   - `ANY_VALUE`, `HASH_AGG`, `LISTAGG`, `COUNT_IF` and other aggregates that would see the rows of other values, or that take more than one argument;
-  - a value that reads a column, and a value without an alias that isn't a string without a backslash, a number, `TRUE`, `FALSE` or `NULL` (Snowflake writes `1+3` as `1 + 3`);
+  - a value that reads a column, and a value without an alias that isn't a string, a number, `TRUE`, `FALSE` or `NULL` (Snowflake writes `1+3` as `1 + 3`);
   - several aggregates, `FOR (a, b)` and other forms that are syntax errors on Snowflake.
 - A `BOOLEAN` column can't be matched with strings (`IN ('true')`), which fails: the engine doesn't compare them, in a `WHERE` neither.
 - `COUNT` gives `NUMBER(38,0)`, as elsewhere here (Snowflake: `NUMBER(18,0)`).
@@ -38,4 +62,5 @@ Recorded on Snowflake 2026-12-26 (#654).
 create table s (emp int, month varchar, amount number(10,2));
 insert into s values (1, 'JAN', 10), (1, 'FEB', 20), (2, 'JAN', 5);
 select * from s pivot (sum(amount) for month in ('JAN', 'FEB') default on null (0));
+select * from (select 1 as id, 2 as a, 3 as b) unpivot (v for n in (a, b));
 ```

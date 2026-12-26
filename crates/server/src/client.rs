@@ -27,7 +27,9 @@
 
 use std::convert::Infallible;
 use std::future::{Future, ready};
+use std::net::SocketAddr;
 
+use axum::extract::ConnectInfo;
 use axum::extract::FromRequestParts;
 use axum::http::header::USER_AGENT;
 use axum::http::request::Parts;
@@ -110,6 +112,23 @@ impl Client {
             &err.sqlstate,
             format!("{}: {}", err.code, err.message),
         )
+    }
+}
+
+/// The address a request came from, when the server knows it.
+pub(crate) struct PeerAddress(pub(crate) Option<String>);
+
+impl<S: Sync> FromRequestParts<S> for PeerAddress {
+    type Rejection = Infallible;
+
+    fn from_request_parts(
+        parts: &mut Parts,
+        _: &S,
+    ) -> impl Future<Output = Result<Self, Infallible>> + Send {
+        let peer = parts.extensions.get::<ConnectInfo<SocketAddr>>();
+        ready(Ok(Self(
+            peer.map(|peer| peer.0.ip().to_canonical().to_string()),
+        )))
     }
 }
 
