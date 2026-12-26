@@ -99,6 +99,7 @@ mod time_scale;
 mod timestamp_scale;
 mod timestamp_tz;
 mod to_boolean;
+mod tz_compare;
 mod ungrouped;
 mod unions;
 mod unique_keys;
@@ -857,6 +858,7 @@ fn context(
     let mut planners = first_planners(time, &date_part);
     planners.insert(0, variant_planner);
     planners.insert(0, Arc::new(interval::Planner::new(time)));
+    planners.insert(0, Arc::new(tz_compare::Planner));
     let state = SessionStateBuilder::new()
         .with_config(parser_config().with_extension(arguments))
         .with_expr_planners(planners)
@@ -907,7 +909,7 @@ fn context(
         .chain([
             time_scale::function(),
             timestamp_scale::function(),
-            timestamp_tz::function(),
+            timestamp_tz::function(&time.time_zone),
             convert_timezone::function(),
             list_cells::function(),
             date_part,
@@ -1170,6 +1172,7 @@ async fn plan(
             }
             Ok(p)
         })
+        .and_then(tz_compare::rewrite)
         .and_then(|p| date_compare::rewrite(p, &time.time_zone))
         .and_then(|p| ltz::rewrite(p, &as_text::Rule::new(time), &types))
         .and_then(format_funcs::with_fractions)

@@ -275,7 +275,8 @@ fn semi(expr: &Expr, schema: &DFSchema) -> Option<Kind> {
 
 /// `value`, a `VARIANT`, cast to `TIMESTAMP_TZ`.
 pub(super) fn read_tz(value: Expr) -> Expr {
-    Arc::new(timestamp_tz::function()).call(vec![
+    // The rewrite gives the function the session's zone.
+    Arc::new(timestamp_tz::function("UTC")).call(vec![
         scalar_call(value, "TIMESTAMP_TZ"),
         lit(9i64),
         lit(false),
