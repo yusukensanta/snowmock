@@ -38,6 +38,21 @@ fn temporal(ty: &DataType) -> bool {
     )
 }
 
+/// Whether a part is bytes or semi-structured: Snowflake converts the whole row
+/// there, and its errors name it, so the list stays as it is.
+fn converts_rows(values: &[Expr], items: &[&[Expr]], schema: &DFSchema) -> Result<bool> {
+    let parts = values
+        .iter()
+        .chain(items.iter().flat_map(|item| item.iter()));
+    for part in parts {
+        let ty = part.get_type(schema)?;
+        if ty.is_binary() || ty.is_nested() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Whether the engine's comparison of whole tuples can differ from Snowflake's.
 fn differs(values: &[Expr], items: &[&[Expr]], schema: &DFSchema) -> Result<bool> {
     for (place, value) in values.iter().enumerate() {
@@ -90,6 +105,7 @@ fn written_out(expr: &Expr, schema: &DFSchema) -> Result<Option<Expr>> {
     if items.len().saturating_mul(values.len()) > MOST
         || items.iter().any(|item| item.len() != values.len())
         || values.iter().any(Expr::is_volatile)
+        || converts_rows(values, &items, schema)?
         || !differs(values, &items, schema)?
     {
         return Ok(None);
