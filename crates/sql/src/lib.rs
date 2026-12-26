@@ -43,6 +43,7 @@ mod show;
 mod source;
 pub mod stage;
 mod staged;
+mod staged_source;
 mod star;
 mod transaction;
 mod types;
