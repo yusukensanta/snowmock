@@ -1,0 +1,102 @@
+> CREATE TABLE ~r (id INT)
+ok
+
+> with r(id) as (select 1 union all select r.id + 1 from r where r.id < 3) select * from r order by 1
+[{"ID":1},{"ID":2},{"ID":3}]
+
+> with r as (select 1 id union all select r.id + 1 from r where r.id < 3) select * from r order by 1
+[{"ID":1},{"ID":2},{"ID":3}]
+
+> CREATE SEQUENCE ~q
+ok
+
+> with c as (select column1 x, ~q.nextval n from values (1),(2),(3)) select count_if(a.n = b.n) same from c a join c b on a.x = b.x
+[{"SAME":3}]
+snowmock: ERR SNOWMOCK-0001
+
+> with c as (select column1 x, random() r from values (1),(2),(3)) select count_if(a.r = b.r) same from c a join c b on a.x = b.x
+[{"SAME":3}]
+snowmock: ERR SNOWMOCK-0001
+
+> with c as (select column1 x, seq4() r from values (1),(2),(3)) select count_if(a.r = b.r) same from c a join c b on a.x = b.x
+[{"SAME":3}]
+
+> with c as (select column1 x, random() r from values (1),(2),(3)), d as (select * from c) select count_if(a.r = b.r) same from d a join d b on a.x = b.x
+[{"SAME":3}]
+snowmock: ERR SNOWMOCK-0001
+
+> with c as (select random() r), d as (select r from c), e as (select r from c) select d.r = e.r same from d, e
+[{"SAME":true}]
+snowmock: ERR SNOWMOCK-0001
+
+> with c as (select uuid_string() u) select a.u = b.u same from c a, c b
+[{"SAME":true}]
+snowmock: ERR SNOWMOCK-0001
+
+> with c as (select random() r) select count(distinct (select r from c where x.x is not null)) n from (select column1 x from values (1),(2),(3)) x
+[{"N":1}]
+snowmock: ERR 2031 42601 SQL compilation error:
+Unsupported subquery type cannot be evaluated
+
+> with c as (select random() r) select count(*) n from c
+[{"N":1}]
+
+> with c as (select random() r), n(k) as (select 1 union all select k + 1 from n, c where k < 3) select count(*) n from n
+[{"N":3}]
+snowmock: ERR SNOWMOCK-0001
+
+> CREATE FUNCTION ~f() returns number as 'random()'
+ok
+
+> with c as (select ~f() r) select a.r = b.r same from c a, c b
+[{"SAME":true}]
+snowmock: ERR SNOWMOCK-0001
+
+> with c as (select 1 x, getnextval.nextval n from table(getnextval(~q)) getnextval) select a.n = b.n same from c a, c b
+[{"SAME":true}]
+snowmock: ERR SNOWMOCK-0001
+
+> CREATE TABLE ~t (x INT, a FLOAT, b FLOAT)
+ok
+
+> insert into ~t with c as (select column1 x, random() r from values (1),(2),(3)) select a.x, a.r, b.r from c a join c b on a.x = b.x
+[{"#rows inserted":3}]
+snowmock: ERR SNOWMOCK-0001
+
+> CREATE TABLE ~u AS with c as (select column1 x, random() r from values (1),(2),(3)) select a.x from c a join c b on a.r = b.r
+ok
+snowmock: ERR SNOWMOCK-0001
+
+> delete from ~t where x in (with c as (select column1 x, random() r from values (1),(2),(3)) select a.x from c a join c b on a.r = b.r)
+[{"#rows deleted":0}]
+snowmock: ERR SNOWMOCK-0001
+
+> update ~t set a = 0 from (with c as (select column1 x, random() r from values (1),(2),(3)) select a.x from c a join c b on a.r = b.r) s where ~t.x = s.x
+[{"#rows updated":0,"#multi-joined rows updated":0}]
+snowmock: ERR SNOWMOCK-0001
+
+> merge into ~t using (with c as (select column1 x, random() r from values (1),(2),(3)) select a.x from c a join c b on a.r = b.r) s on ~t.x = s.x when matched then delete
+[{"#rows deleted":0}]
+snowmock: ERR SNOWMOCK-0001
+
+> CREATE VIEW ~v AS with c as (select column1 x, random() r from values (1),(2),(3)) select a.r = b.r s from c a join c b on a.x = b.x
+ok
+
+> select * from ~v
+[]
+snowmock: ERR SNOWMOCK-0001
+
+> with c as (select column1 x, random() r from values (1),(2),(3)) select count(*) n from c union all select count(*) from values (1) order by 1
+[{"N":1},{"N":3}]
+
+> with c as (select column1 id, random(42) r from values (1),(2),(3)) select count(*) n from c a join c b on a.id = b.id where a.r = b.r
+[{"N":3}]
+
+> with c as (select uuid_string('fe971b24-9572-4005-b22f-351e9c09274d','x') u) select a.u = b.u same from c a, c b
+[{"SAME":true}]
+
+> with c as (select random() r), u as (select r from c union all select 2) select count(*) n from u
+[{"N":2}]
+
+> with c as (select random() r), n(r, k) as (select r, 1 from c union all select r, k + 1 from n where k < 3) select count(distinct r) d, count(*) n from n
+[{"D":1,"N":3}]
