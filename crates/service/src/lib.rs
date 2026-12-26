@@ -371,7 +371,9 @@ impl StatementKind {
             {
                 Self::AlterTableDropColumn
             }
-            Compiled::AlterTable { .. } | Compiled::AlterObject { .. } => Self::AlterOther,
+            Compiled::AlterTable { .. }
+            | Compiled::AlterObject { .. }
+            | Compiled::CommentContainer { .. } => Self::AlterOther,
             Compiled::Drop { .. } | Compiled::DropObject { .. } => Self::Drop,
             Compiled::UndropObject { .. }
             | Compiled::UndropTable(_)

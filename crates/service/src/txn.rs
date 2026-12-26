@@ -454,6 +454,10 @@ impl MetadataStore for Recording<'_> {
         let _writes = Writes::hold()?;
         self.inner.create_schema(schema, mode)
     }
+    fn set_comment(&self, database: &str, schema: Option<&str>, comment: &str) -> SfResult<bool> {
+        self.inner.set_comment(database, schema, comment)
+    }
+
     fn drop_schema(&self, database: &str, name: &str) -> SfResult<bool> {
         let _writes = Writes::hold()?;
         self.inner.drop_schema(database, name)

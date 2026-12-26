@@ -91,7 +91,7 @@ How far each Snowflake command and function is supported is tracked in `registry
   - an aggregate in a condition or a value of `INSERT ALL` or `INSERT FIRST` ([multi-table insert](internals/multi-table-insert.md));
   - `CLONE` of other objects than tables, schemas and databases, of a schema with anything but tables, views, sequences, file formats, functions, procedures and stages, `CLONE … AT | BEFORE`, and materialized and recursive views;
   - `TIMESTAMP_TZ` columns holding data;
-  - most `ALTER TABLE` actions, and `COMMENT ON DATABASE` or `SCHEMA` ([catalog](internals/catalog.md));
+  - most `ALTER TABLE` actions ([catalog](internals/catalog.md));
   - clauses after a table that the engine doesn't apply: Time Travel (`AT`, `BEFORE`), `CHANGES`, `SAMPLE` and `TABLESAMPLE`; and `CONNECT BY`. Until v0.14.13 they were ignored and the query read the whole current table (#354).
 - `PIVOT` over a list of values gives Snowflake's columns and names ([pivot](internals/pivot.md), recorded 2026-12-26). `IN (ANY …)`, `IN (<subquery>)`, a few aggregates and values without an alias other than constants written as one literal are `SNOWMOCK-0001`. `DEFAULT ON NULL` over a `SUM` can have less precision. `UNPIVOT` works as recorded, but number literals of other widths don't fail it with `001090`.
 - `COUNT(x.*)` is `SNOWMOCK-0001`. Snowflake counts the rows without a NULL in any column (recorded 2026-12-26); versions up to v0.14.13 counted all rows when `x` was a subquery.

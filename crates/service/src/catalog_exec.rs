@@ -588,6 +588,12 @@ impl CatalogExec<'_> {
             Compiled::Merge(merge) => self.run_merge(&merge),
             Compiled::MultiInsert(insert) => self.run_multi_insert(&insert),
             Compiled::Truncate { table, if_exists } => self.run_truncate(&table, if_exists),
+            Compiled::CommentContainer {
+                name,
+                schema,
+                if_exists,
+                comment,
+            } => self.comment_container(&name, schema, if_exists, &comment),
             generic @ (Compiled::CreateObject { .. }
             | Compiled::AlterObject { .. }
             | Compiled::DropObject { .. }
@@ -1636,6 +1642,40 @@ impl CatalogExec<'_> {
             self.context.schema = Some(PUBLIC.to_string());
         }
         Ok(Self::created(created, "Database", name))
+    }
+
+    /// `COMMENT ON DATABASE | SCHEMA`. `IF EXISTS` is about the named object:
+    /// the database of a schema must exist (recorded 2026-12-26).
+    fn comment_container(
+        &self,
+        name: &ObjName,
+        schema: bool,
+        if_exists: bool,
+        comment: &str,
+    ) -> SfResult<Output> {
+        let (kind, full, database, schema) = if schema {
+            let (database, schema) = self.resolve_schema(name, "COMMENT")?;
+            self.require_database(&database)?;
+            if self.is_information_schema(&database, &schema)? {
+                return Err(no_privileges("schema", &schema));
+            }
+            let full = format!("{database}.{schema}");
+            ("Schema", full, database, Some(schema))
+        } else {
+            let database = name.last().to_string();
+            ("Database", database.clone(), database, None)
+        };
+        // As for other DDL: none of it writes back what it read before this.
+        let _alone = sequence::hold();
+        if self
+            .store
+            .set_comment(&database, schema.as_deref(), comment)?
+            || if_exists
+        {
+            Ok(Output::status(SUCCESS))
+        } else {
+            Err(does_not_exist(kind, &full))
+        }
     }
 
     fn create_schema(&mut self, name: &ObjName, mode: CreateMode) -> SfResult<Output> {
