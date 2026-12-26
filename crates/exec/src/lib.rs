@@ -29,6 +29,7 @@ mod cast;
 mod chains;
 mod coerce;
 mod concat;
+mod convert_timezone;
 mod correlated;
 mod date_add;
 mod date_compare;
@@ -875,6 +876,8 @@ fn context(
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
     ctx.register_expr_planner(Arc::new(branches::Planner::new()))
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
+    ctx.register_expr_planner(Arc::new(convert_timezone::Planner::new()))
+        .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
     ctx.register_expr_planner(Arc::new(date_add::Planner::new(time)))
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
     ctx.register_expr_planner(Arc::new(encodings::Planner))
@@ -896,6 +899,7 @@ fn context(
             time_scale::function(),
             timestamp_scale::function(),
             timestamp_tz::function(),
+            convert_timezone::function(),
             list_cells::function(),
             date_part,
         ])
