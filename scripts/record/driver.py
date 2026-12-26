@@ -219,7 +219,9 @@ def binds(rec: Recorder) -> None:
         column = kind[0].lower()
         for value in values:
             bind = (kind, value)
-            run("SELECT ?, TYPEOF(?::VARIANT), SYSTEM$TYPEOF(?)", bind, bind, bind)
+            # One at a time: an error of one would hide the others.
+            for expression in ("?", "TYPEOF(?::VARIANT)", "SYSTEM$TYPEOF(?)"):
+                run(f"SELECT {expression}", bind)
             run(f"INSERT INTO b (id, {column}) VALUES (1, ?)", bind)
             run(f"INSERT INTO b (id, {column}) SELECT 2, ?", bind)
     # Other types for a semi-structured column, and the other way around.
@@ -228,7 +230,9 @@ def binds(rec: Recorder) -> None:
         run("INSERT INTO b (id, v) SELECT 4, ?", bind)
         run("INSERT INTO b (id, v) SELECT 5, PARSE_JSON(?)", bind)
     run("INSERT INTO b (id) VALUES (?)", ("VARIANT", "6"))
-    run("SELECT ?:a, ?[0], ? = 1", ("VARIANT", '{"a": 1}'), ("ARRAY", "[5]"), ("VARIANT", "1"))
+    run("SELECT ?:a", ("VARIANT", '{"a": 1}'))
+    run("SELECT ?[0]", ("ARRAY", "[5]"))
+    run("SELECT ? = 1", ("VARIANT", "1"))
     run("SELECT COUNT(*) FROM b WHERE v = ?", ("VARIANT", "7"))
     rec.run("binds", "SELECT id, v, TYPEOF(v), o, a FROM b ORDER BY id, v::VARCHAR, o::VARCHAR, a::VARCHAR")
 
