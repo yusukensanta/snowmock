@@ -364,3 +364,58 @@ fn a_date_column_between_timestamps_with_a_zone_skips_partitions() {
         ["2020-01-01"]
     );
 }
+
+/// The same in a tuple `IN` and in the aggregates that keep values (recorded).
+#[test]
+fn a_timestamp_tz_counts_once_by_its_instant() {
+    let (svc, token) = session();
+    for sql in [
+        "create database d",
+        "create view v as select column1 id, column2::timestamp_tz t from values \
+         (1, '2020-01-01 10:00:00 +0000'), (2, '2020-01-01 09:00:00 +0000'), \
+         (3, '2020-01-01 02:00:00 -0800'), (4, '2020-01-01 09:00:00 +0000'), \
+         (5, '2020-01-01 11:00:00 +0100')",
+    ] {
+        rows(&svc, &token, sql);
+    }
+    let ids = "select listagg(id, ',') within group (order by id) from v where (t, 1)";
+    let one = "(select t, 1 from v where id = 1)";
+    for (sql, expected) in [
+        (format!("{ids} in {one}"), "1,3,5"),
+        (format!("{ids} not in {one}"), "2,4"),
+        (
+            "select array_size(array_agg(distinct t))::varchar from v".into(),
+            "2",
+        ),
+        (
+            "select array_size(array_unique_agg(t))::varchar from v".into(),
+            "2",
+        ),
+        (
+            "select array_size(array_agg(distinct t)) || ' ' || count(*) from v".into(),
+            "2 5",
+        ),
+        (
+            "select array_size(split(listagg(distinct t, ';'), ';'))::varchar from v".into(),
+            "2",
+        ),
+        (
+            "select array_size(split(listagg(distinct t, ';') within group (order by t), ';'))\
+             ::varchar from v group by id % 1"
+                .into(),
+            "2",
+        ),
+        (
+            "select listagg(id, ',') within group (order by t, id) from v".into(),
+            "2,4,1,3,5",
+        ),
+        (
+            "select listagg(c, ',') within group (order by id) from (select id, \
+             conditional_change_event(t) over (order by id) c from v)"
+                .into(),
+            "0,1,2,3,4",
+        ),
+    ] {
+        assert_eq!(rows(&svc, &token, &sql), [expected], "{sql}");
+    }
+}

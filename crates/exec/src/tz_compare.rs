@@ -33,6 +33,7 @@ use datafusion::logical_expr::{
 use crate::ltz::{input_schema, keys_as_positions, ltz_type, map_named, positions_as_keys};
 use crate::outer_refs;
 use crate::timestamp_tz::is_timestamp_tz;
+use crate::variant;
 
 fn is_tz(expr: &Expr, schema: &DFSchema) -> bool {
     expr.get_type(schema).is_ok_and(|t| is_timestamp_tz(&t))
@@ -80,9 +81,47 @@ fn sort_keys(keys: &mut [Sort], schema: &DFSchema) -> bool {
         .fold(false, |changed, k| key(&mut k.expr, schema) | changed)
 }
 
+/// `(a, b) IN (SELECT …)`: each pair of a value and the subquery's column.
+fn row_subquery(values: &mut [Expr], subquery: &mut Subquery, schema: &DFSchema) -> Result<bool> {
+    let plan = Arc::clone(&subquery.subquery);
+    let of = plan.schema().as_ref();
+    if values.len() != of.fields().len() {
+        return Ok(false);
+    }
+    let mut columns: Vec<Expr> = of
+        .iter()
+        .map(|(q, f)| Expr::Column(Column::new(q.cloned(), f.name())))
+        .collect();
+    let mut changed = false;
+    for ((value, column), (qualifier, field)) in values.iter_mut().zip(&mut columns).zip(of.iter())
+    {
+        let either = is_tz(value, schema) || is_tz(column, of);
+        if !either || !compares(value, schema) || !compares(column, of) {
+            continue;
+        }
+        key(value, schema);
+        if key(column, of) {
+            *column = std::mem::take(column).alias_qualified(qualifier.cloned(), field.name());
+        }
+        changed = true;
+    }
+    if changed {
+        subquery.subquery = Arc::new(LogicalPlan::Projection(Projection::try_new(
+            columns,
+            Arc::clone(&plan),
+        )?));
+    }
+    Ok(changed)
+}
+
 /// The same for the value of an `IN`, `ANY` or `ALL` and the column that its
 /// subquery gives.
 fn subquery(value: &mut Expr, subquery: &mut Subquery, schema: &DFSchema) -> Result<bool> {
+    if let Expr::ScalarFunction(row) = value
+        && row.func.name() == "struct"
+    {
+        return row_subquery(&mut row.args, subquery, schema);
+    }
     let plan = Arc::clone(&subquery.subquery);
     let mut columns = plan.schema().iter();
     let (Some((qualifier, field)), None) = (columns.next(), columns.next()) else {
@@ -200,6 +239,16 @@ fn compare(mut expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
                 for arg in &mut params.args {
                     changed |= key(arg, schema);
                 }
+            }
+            // The engine would group a lone `DISTINCT` by the value, offset and
+            // all, and hand the aggregate what is left.
+            if params.distinct
+                && a.func.name() == variant::ARRAY_AGG
+                && params.args.iter().any(|arg| is_tz(arg, schema))
+            {
+                params.distinct = false;
+                a.func = Arc::new(variant::array_agg_distinct());
+                changed = true;
             }
             changed
         }
