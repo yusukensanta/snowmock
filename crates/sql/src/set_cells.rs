@@ -16,11 +16,11 @@ use sqlparser::ast::VisitorMut;
 /// that stands for it.
 pub const SET_CELL: &str = "snowmock_set_cell";
 
-/// `sql`, a query as the engine reads it, with each column of each branch of
-/// its set operations in [`SET_CELL`]. `None` if there is none to mark, or the
+/// `sql`, a query as the engine reads it, with the columns at the places
+/// `columns` of each branch of its set operations in [`SET_CELL`]. `None` if there is none to mark, or the
 /// text isn't a query.
 #[must_use]
-pub fn mark_set_branches(sql: &str) -> Option<String> {
+pub fn mark_set_branches(sql: &str, columns: &[usize]) -> Option<String> {
     let mut statements = Parser::new(&SnowflakeDialect {})
         .with_recursion_limit(2500)
         .try_with_sql(sql)
@@ -30,7 +30,7 @@ pub fn mark_set_branches(sql: &str) -> Option<String> {
     let [statement] = statements.as_mut_slice() else {
         return None;
     };
-    let mut mark = Mark { marked: 0 };
+    let mut mark = Mark { marked: 0, columns };
     let _ = VisitMut::visit(statement, &mut mark);
     let Statement::Query(query) = statements.pop()? else {
         return None;
@@ -38,11 +38,13 @@ pub fn mark_set_branches(sql: &str) -> Option<String> {
     (mark.marked > 0).then(|| sql_text(query))
 }
 
-struct Mark {
+struct Mark<'a> {
     marked: u64,
+    /// The places of the columns to mark.
+    columns: &'a [usize],
 }
 
-impl Mark {
+impl Mark<'_> {
     /// Marks the columns of the SELECTs that are branches of `body`.
     fn branches(&mut self, body: &mut SetExpr) {
         match body {
@@ -52,8 +54,17 @@ impl Mark {
             }
             SetExpr::Query(query) => self.branches(&mut query.body),
             SetExpr::Select(select) => {
-                for item in &mut select.projection {
-                    self.item(item);
+                for (at, item) in select.projection.iter_mut().enumerate() {
+                    // Behind a `*` a column's place isn't that of its item.
+                    if matches!(
+                        item,
+                        SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..)
+                    ) {
+                        break;
+                    }
+                    if self.columns.contains(&at) {
+                        self.item(item);
+                    }
                 }
             }
             _ => {}
@@ -78,7 +89,7 @@ impl Mark {
     }
 }
 
-impl VisitorMut for Mark {
+impl VisitorMut for Mark<'_> {
     type Break = ();
 
     fn post_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {

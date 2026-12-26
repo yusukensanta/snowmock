@@ -150,6 +150,18 @@ fn a_float_beside_a_decimal() {
     ] {
         assert_eq!(floats(&sql), expected, "{sql}");
     }
+    // A grouped branch is a `FLOAT` too.
+    let sql = "select k + 1 from (select n k, count(*) c from (select 1.5 n) group by k \
+               union all select 1e-20::float, 1)";
+    assert_eq!(floats(sql), more);
+    // The other columns of such a statement are as they were.
+    let sql = "select v, s, a from (select to_variant(1) v, 'ab' s, 1.5 a \
+               union all select to_variant(2), 'abc', 1e-20::float)";
+    let out = svc.execute(&token, sql).ok().unwrap();
+    assert_eq!(out.columns[1].ty.to_string(), "VARCHAR(3)");
+    let sql = "select a + 1 from (select {'k': 1.5} o, 1.5 a \
+               union all select {'k': 2}, 1e-20::float)";
+    assert_eq!(floats(sql), more);
     run(&svc, &token, &format!("insert into t select a from {tiny}"));
     assert_eq!(floats("select f from t"), both);
     // A branch with a `*` isn't marked: the column stays a `NUMBER`, and a

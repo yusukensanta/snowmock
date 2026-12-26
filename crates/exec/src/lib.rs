@@ -1353,11 +1353,18 @@ async fn plan(
     // The text with the branches of its set operations marked, once it is known
     // to need that ([`set_cells`]).
     let mut marked: Option<String> = None;
+    // Whether the marked text couldn't be planned.
+    let mut unmarked = false;
     let (mut state, plan) = loop {
         let parsed = parse(marked.as_deref().unwrap_or(sql)).await;
         // Each time there are more of them, until all are known: a list is
         // planned before what reads it.
         if list_cells::learn(ctx).map_err(|e| engine_error(&e))? {
+            continue;
+        }
+        // A shape that the function doesn't go through stays as it was.
+        if parsed.is_err() && marked.take().is_some() {
+            unmarked = true;
             continue;
         }
         let (state, plan) = parsed.map_err(|e| engine_error(&e))?;
@@ -1369,10 +1376,13 @@ async fn plan(
             continue;
         }
         match &marked {
-            None if set_cells::mixes(&plan).map_err(|e| engine_error(&e))? => {
-                marked = snowmock_sql::mark_set_branches(sql);
-                if marked.is_some() {
-                    continue;
+            None if !unmarked => {
+                let columns = set_cells::mixes(&plan).map_err(|e| engine_error(&e))?;
+                if !columns.is_empty() {
+                    marked = snowmock_sql::mark_set_branches(sql, &columns);
+                    if marked.is_some() {
+                        continue;
+                    }
                 }
             }
             Some(_) if set_cells::learn(ctx, &plan).map_err(|e| engine_error(&e))? => continue,

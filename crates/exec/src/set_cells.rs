@@ -123,13 +123,16 @@ fn branches(node: &LogicalPlan) -> Vec<&LogicalPlan> {
     }
 }
 
-/// Whether a set operation of `plan` has a `FLOAT` and a decimal in one column.
-pub(crate) fn mixes(plan: &LogicalPlan) -> Result<bool> {
-    let mut found = false;
+/// The places of the columns of `plan`'s set operations that have a `FLOAT`
+/// and a decimal.
+pub(crate) fn mixes(plan: &LogicalPlan) -> Result<Vec<usize>> {
+    let mut found = Vec::new();
     plan.apply_with_subqueries(|node| {
-        found |= !mixed_columns(&branches(node)).is_empty();
+        found.extend(mixed_columns(&branches(node)));
         Ok(TreeNodeRecursion::Continue)
     })?;
+    found.sort_unstable();
+    found.dedup();
     Ok(found)
 }
 
@@ -173,10 +176,31 @@ pub(crate) fn learn(ctx: &SessionContext, plan: &LogicalPlan) -> Result<bool> {
 /// The numbers of the marked columns that column `i` of `plan` comes from.
 fn numbers_of(plan: &LogicalPlan, i: usize, numbers: &mut Vec<i64>) {
     match plan {
-        LogicalPlan::Projection(p) => {
-            if let Some((_, number)) = p.expr.get(i).and_then(marked) {
-                numbers.push(number);
+        LogicalPlan::Projection(p) => match p.expr.get(i) {
+            Some(expr) if marked(expr).is_some() => {
+                numbers.extend(marked(expr).map(|(_, number)| number));
             }
+            // A column of a grouped `SELECT` comes from below.
+            Some(expr) => {
+                let mut expr = expr;
+                while let Expr::Alias(alias) = expr {
+                    expr = alias.expr.as_ref();
+                }
+                if let Expr::Column(column) = expr
+                    && let Some(at) = p.input.schema().maybe_index_of_column(column)
+                {
+                    numbers_of(&p.input, at, numbers);
+                }
+            }
+            None => {}
+        },
+        LogicalPlan::Aggregate(a) => {
+            numbers.extend(
+                a.group_expr
+                    .get(i)
+                    .and_then(marked)
+                    .map(|(_, number)| number),
+            );
         }
         LogicalPlan::Union(_) | LogicalPlan::Join(_) => {
             for branch in branches(plan) {
