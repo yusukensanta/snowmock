@@ -1106,6 +1106,8 @@ struct Loading<'a> {
     origins: Vec<Origin>,
     /// Whether the files are Parquet files.
     parquet: bool,
+    /// The time zone of the session.
+    zone: &'a str,
 }
 
 /// How an error names a target column: by the table, the column's name, unless
@@ -1166,6 +1168,7 @@ impl Loading<'_> {
             fields: self.fields.iter().map(|(n, _)| (*n, Vec::new())).collect(),
             origins: Vec::new(),
             parquet: self.parquet,
+            zone: self.zone,
         }
     }
 
@@ -2025,6 +2028,7 @@ impl CatalogExec<'_> {
 
         // Every file is read before anything is written: with ON_ERROR =
         // ABORT_STATEMENT one bad record means that nothing is loaded.
+        let zone = crate::time_zone(self.session_parameters);
         let mut into = Loading {
             table: &table,
             columns: &columns,
@@ -2036,6 +2040,7 @@ impl CatalogExec<'_> {
                 .collect(),
             origins: Vec::new(),
             parquet: matches!(format, FileFormat::Parquet(_)),
+            zone: &zone,
         };
         if let Some(validation) = options.validation {
             return self.validate(&job, validation, &picked, stages, into);
