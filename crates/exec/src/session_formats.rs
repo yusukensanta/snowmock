@@ -92,6 +92,12 @@ impl SessionFormats {
         Self { loading, ..self }
     }
 
+    /// Whether a cast reads text as bytes in another way than as hexadecimal.
+    #[must_use]
+    pub fn reads_binary(&self) -> bool {
+        self.binary_input.is_some()
+    }
+
     /// How text is read as bytes, if not as hexadecimal.
     pub(crate) fn binary_input(&self) -> Option<Encoding> {
         self.binary_input

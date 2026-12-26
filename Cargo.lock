@@ -3103,6 +3103,7 @@ version = "0.14.13"
 dependencies = [
  "arrow",
  "async-trait",
+ "base64",
  "datafusion",
  "flate2",
  "snowmock-catalog",
@@ -3201,6 +3202,7 @@ dependencies = [
  "parquet",
  "snowmock-core",
  "tokio",
+ "tracing",
  "uuid",
 ]
 

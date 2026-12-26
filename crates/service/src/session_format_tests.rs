@@ -494,10 +494,8 @@ fn only_an_input_format_can_be_auto() {
     }
 }
 
-/// Recorded 2026-12-26 (queries 01c9516b-c805-aa50-0006-11ba000eb4d2 and
-/// 01c9516b-c805-aa50-0006-11ba000eb606).
-#[test]
-fn a_variant_follows_the_formats_where_it_becomes_text() {
+/// A session with a table `v` of values of each type in a `VARIANT`.
+fn typed_values() -> Session {
     let s = session();
     run(&s, "alter session set timezone = 'America/Los_Angeles'");
     run(
@@ -514,6 +512,14 @@ fn a_variant_follows_the_formats_where_it_becomes_text() {
          array_construct('2026-04-03'::date, '06:07:08.5'::time, \
          '2026-04-03 06:07:08.123456'::timestamp_ntz, x'00ff')",
     );
+    s
+}
+
+/// Recorded 2026-12-26 (queries 01c9516b-c805-aa50-0006-11ba000eb4d2 and
+/// 01c9516b-c805-aa50-0006-11ba000eb606).
+#[test]
+fn a_variant_follows_the_formats_where_it_becomes_text() {
+    let s = typed_values();
     let check = |cases: &[(&str, &str)]| {
         for (item, want) in cases {
             check_rows(&s, &format!("select {item} from v"), &[want]);
@@ -583,6 +589,17 @@ fn a_variant_follows_the_formats_where_it_becomes_text() {
         ("typeof(d)", "DATE"),
         ("typeof(array_construct(d)[0])", "DATE"),
     ]);
+}
+
+#[test]
+fn a_value_of_a_variant_is_stored_as_itself_in_any_format() {
+    let s = typed_values();
+    run(
+        &s,
+        "alter session set date_input_format = 'YYYY-DD-MM' date_output_format = 'DD/MM/YY' \
+         time_output_format = 'HH24-MI SS.FF' timestamp_ntz_output_format = 'YY SS.FF' \
+         timestamp_ltz_output_format = 'MM SS.FF TZHTZM'",
+    );
     run(&s, "create table w (d variant, a array)");
     run(&s, "insert into w select d, a from v");
     run(&s, "insert into w select d, a from v");
@@ -681,7 +698,7 @@ fn the_binary_formats_count_for_casts_and_stored_values() {
     run(&s, "insert into b select 'QUJD'");
     run(&s, "insert into b values (x'00ff')");
     run(&s, "insert into b select x'00ff'");
-    run(&s, "insert into b select 'QUI='::variant");
+    run(&s, "insert into b select 'QUI='::variant::binary");
     check_rows(
         &s,
         "select b::varchar from b",

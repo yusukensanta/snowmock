@@ -527,7 +527,10 @@ fn parquet_column<'a>(
         SfType::Varchar { .. } | SfType::Variant | SfType::Object | SfType::Array => Arc::new(
             values
                 .map(|v| match v {
-                    Value::Null | Value::Text(_) => text(v, ty, time_zone),
+                    Value::Null | Value::Text(_) => {
+                        // These have their text already.
+                        text(v, ty, time_zone, &SessionFormats::default())
+                    }
                     other => Err(wrong(other)),
                 })
                 .collect::<SfResult<StringArray>>()?,

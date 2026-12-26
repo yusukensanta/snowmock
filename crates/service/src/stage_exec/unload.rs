@@ -16,8 +16,7 @@ use snowmock_sql::stage::Unload;
 use super::{
     Bind, CatalogExec, CatalogObject, Column, Compiled, Mode, OptionValue, Options, Output,
     SfError, SfResult, SfType, Stage, StageStore, Transaction, Transfer, Value, bound, character,
-    column, csv_format, invalid, json_format, number, parameters, parquet_format, select, text,
-    transaction,
+    column, csv_format, invalid, json_format, number, parquet_format, select, text, transaction,
 };
 
 /// `MAX_FILE_SIZE` when the statement has none.
@@ -1464,27 +1463,19 @@ mod tests {
         let e = f.error("COPY INTO @s/p FROM names PARTITION BY (p)");
         assert!(e.2.contains("stage storage"), "{e:?}");
         assert_eq!(f.list("@s"), ["s/ok_0_0_0.csv"]);
-        // A file and a directory of one name can't both be there (#455).
+        // A file and a directory of one name are both there (#455).
         f.run("COPY INTO @s/x FROM t SINGLE = TRUE");
-        f.error("COPY INTO @s/x/ FROM t");
-        assert_eq!(f.list("@s"), ["s/ok_0_0_0.csv", "s/x"]);
+        f.run("COPY INTO @s/x/ FROM t");
+        let files = ["s/ok_0_0_0.csv", "s/x", "s/x/data_0_0_0.csv"];
+        assert_eq!(f.list("@s"), files);
 
-        // A file whose replacement can't be stored stays. The store writes
-        // `<name>#1` first, which is too long for a name of 254 bytes, so the
-        // file is put there by hand.
-        let long = "y".repeat(254);
-        let stage = "named/DB/PUBLIC/S/0";
-        for root in ["stages", "stage-meta"] {
-            let at = dir.join(root).join(stage);
-            let content = std::fs::read_to_string(at.join("x")).unwrap();
-            let content = content.replace(&format!("{stage}/x\n"), &format!("{stage}/{long}\n"));
-            std::fs::write(at.join(&long), content).unwrap();
-        }
-        let before = f.text("@s/yyy");
-        f.error(&format!(
-            "COPY INTO @s/{long} FROM (SELECT 9) SINGLE = TRUE OVERWRITE = TRUE"
-        ));
-        assert_eq!(f.text("@s/yyy"), before);
+        // A file whose replacement can't be stored stays: there is a file where
+        // the store writes new ones first.
+        let before = f.text("@s/ok");
+        std::fs::remove_dir_all(dir.join("stage-new")).unwrap();
+        std::fs::write(dir.join("stage-new"), "").unwrap();
+        f.error("COPY INTO @s/ok_0_0_0.csv FROM (SELECT 9) SINGLE = TRUE OVERWRITE = TRUE");
+        assert_eq!(f.text("@s/ok"), before);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

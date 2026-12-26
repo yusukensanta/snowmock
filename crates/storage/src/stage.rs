@@ -3,7 +3,9 @@
 //! In Snowflake an internal stage is a prefix in the account's own cloud
 //! bucket. A driver's `PUT` uploads a file there, and `COPY INTO <table>` reads
 //! it from there. snowmock keeps staged files in the same [`object_store`] as
-//! the micro-partitions, under `stages/`, exactly as they were uploaded.
+//! the micro-partitions, under `stages/`, with the bytes exactly as they were
+//! uploaded. The name of a file begins with `%-` there: `a/b.csv` is
+//! `a/%-b.csv`, so that a stage can have a file `a` beside it (#455).
 //!
 //! Next to each file, under `stage-meta/`, is what `LIST` reports and what the
 //! object store can't tell: the MD5 of the bytes and the time of the upload
@@ -31,6 +33,10 @@ use snowmock_core::{SfError, SfResult, Timestamp};
 
 const DATA: &str = "stages";
 const META: &str = "stage-meta";
+/// Where a file is written before it gets its name. One that was being written
+/// when snowmock was killed stays there: a start can't tell it from one that
+/// another server on the directory is writing.
+const NEW: &str = "stage-new";
 
 /// A staged file, without its bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,9 +64,9 @@ fn stage_error(context: &str, e: impl std::fmt::Display) -> SfError {
     SfError::internal(format!("stage storage: {context}: {e}"))
 }
 
-/// The object path of `key` under `root`. A key is made of segments that are
-/// not empty and not `.` or `..`, so that no key leaves its root.
-fn path(root: &str, key: &str) -> SfResult<ObjectPath> {
+/// The directory `key` under `root`. A key is made of segments that are not
+/// empty and not `.` or `..`, so that no key leaves its root.
+fn directory(root: &str, key: &str) -> SfResult<ObjectPath> {
     let bad = |s: &str| s.is_empty() || s == "." || s == ".." || s.contains(['\n', '\r']);
     if key.is_empty() || key.split('/').any(bad) {
         return Err(stage_error("invalid file key", key));
@@ -69,6 +75,59 @@ fn path(root: &str, key: &str) -> SfResult<ObjectPath> {
     Ok(ObjectPath::from_iter(
         std::iter::once(root).chain(key.split('/')),
     ))
+}
+
+/// What the name of a file begins with. A file system can't have a file and a
+/// directory of one name, and a stage can, so a file has a name that no
+/// directory has: in an encoded name, two hexadecimal digits follow a `%`.
+const FILE: &str = "%-";
+
+/// The object path of the file `key` under `root`.
+fn path(root: &str, key: &str) -> SfResult<ObjectPath> {
+    let plain = directory(root, key)?;
+    let (parent, name) = plain.as_ref().rsplit_once('/').unwrap_or_default();
+    ObjectPath::parse(format!("{parent}/{FILE}{name}")).map_err(|e| stage_error("file key", e))
+}
+
+/// Gives every file below the data directory `dir` its [`path`] that an older
+/// version of snowmock kept under its plain name. For a directory that is about
+/// to be opened. When the older version stored a file again after this one had,
+/// its file is the newer. What can't be renamed is left where it is, with a
+/// warning.
+///
+/// Not through the object store: that runs its calls on the server's async
+/// runtime, which this would block.
+pub(crate) fn adopt(dir: &std::path::Path) {
+    let warn = |path: &std::path::Path, e: &std::io::Error| {
+        tracing::warn!(path = %path.display(), error = %e, "can't move a staged file of an older version");
+    };
+    // The bytes go first: a file is there once its metadata is.
+    for root in [DATA, META] {
+        let mut directories = vec![dir.join(root)];
+        while let Some(directory) = directories.pop() {
+            let entries = std::fs::read_dir(&directory).and_then(Iterator::collect);
+            let entries: Vec<std::fs::DirEntry> = match entries {
+                Ok(entries) => entries,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    warn(&directory, &e);
+                    continue;
+                }
+            };
+            for entry in entries {
+                let (old, name) = (entry.path(), entry.file_name());
+                if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                    directories.push(old);
+                } else if !name.as_encoded_bytes().starts_with(FILE.as_bytes()) {
+                    let mut new = std::ffi::OsString::from(FILE);
+                    new.push(name);
+                    if let Err(e) = std::fs::rename(&old, directory.join(new)) {
+                        warn(&old, &e);
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn sidecar(file: &StagedFile) -> String {
@@ -98,6 +157,19 @@ impl StageStore {
         Self { store }
     }
 
+    /// Writes `bytes` elsewhere and then gives them their name. The object store
+    /// would do that itself, but with a longer name beside the final one, and so
+    /// not for every name that a file system can hold.
+    async fn write(&self, to: &ObjectPath, bytes: Vec<u8>) -> object_store::Result<()> {
+        let new = ObjectPath::from_iter([NEW, &uuid::Uuid::new_v4().to_string()]);
+        self.store.put(&new, PutPayload::from(bytes)).await?;
+        let renamed = self.store.rename(&new, to).await;
+        if renamed.is_err() {
+            let _ = self.store.delete(&new).await;
+        }
+        renamed
+    }
+
     /// Stores `bytes` as the file `key`, replacing any file with that key.
     ///
     /// # Errors
@@ -119,12 +191,10 @@ impl StageStore {
         let (data, meta) = (path(DATA, key)?, path(META, key)?);
         futures::executor::block_on(async {
             // The file is listed once its metadata is there, so the bytes go first.
-            self.store
-                .put(&data, PutPayload::from(bytes))
+            self.write(&data, bytes)
                 .await
                 .map_err(|e| stage_error("put", e))?;
-            self.store
-                .put(&meta, PutPayload::from(sidecar(&file).into_bytes()))
+            self.write(&meta, sidecar(&file).into_bytes())
                 .await
                 .map_err(|e| stage_error("put metadata", e))?;
             Ok(file)
@@ -173,7 +243,7 @@ impl StageStore {
     /// # Errors
     /// For an invalid root, or when the object store fails.
     pub fn list(&self, root: &str) -> SfResult<Vec<StagedFile>> {
-        let prefix = path(META, root)?;
+        let prefix = directory(META, root)?;
         futures::executor::block_on(async {
             let found: Vec<_> = self
                 .store
@@ -219,8 +289,7 @@ impl StageStore {
                     .rename(&data, &new_data)
                     .await
                     .map_err(|e| stage_error("rename", e))?;
-                self.store
-                    .put(&new_meta, PutPayload::from(sidecar(&file).into_bytes()))
+                self.write(&new_meta, sidecar(&file).into_bytes())
                     .await
                     .map_err(|e| stage_error("rename metadata", e))
             })?;
@@ -367,6 +436,26 @@ mod tests {
             at
         );
 
+        // A `/` is only a character of a key: `s1/dir` can be a file too.
+        assert_eq!(store.head("s1/dir").unwrap(), None);
+        store.remove("s1/dir").unwrap();
+        store.put("s1/dir", b"file".to_vec(), None, at).unwrap();
+        store
+            .put("s1/a.csv/b", b"below".to_vec(), None, at)
+            .unwrap();
+        assert_eq!(
+            keys("s1"),
+            ["s1/a.csv", "s1/a.csv/b", "s1/dir", "s1/dir/b.csv"]
+        );
+        assert_eq!(store.read("s1/dir").unwrap(), b"file");
+        assert_eq!(store.read("s1/dir/b.csv").unwrap(), b"x");
+        store.rename("s1", "s12").unwrap();
+        store.rename("s12", "s1").unwrap();
+        assert_eq!(store.read("s1/a.csv/b").unwrap(), b"below");
+        store.remove("s1/dir").unwrap();
+        store.remove("s1/a.csv/b").unwrap();
+        assert_eq!(keys("s1"), ["s1/a.csv", "s1/dir/b.csv"]);
+
         store.remove("s1/a.csv").unwrap();
         store.remove("s1/a.csv").unwrap();
         assert_eq!(keys("s1"), ["s1/dir/b.csv"]);
@@ -387,9 +476,93 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("snowmock-stage-{}", uuid::Uuid::new_v4()));
         check(&PartitionStore::local(&dir).unwrap().stages());
         assert_eq!(
-            std::fs::read(dir.join("stages/s1/dir/b.csv")).unwrap(),
+            std::fs::read(dir.join("stages/s1/dir/%-b.csv")).unwrap(),
             b"x"
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn files_of_an_older_version_are_found() {
+        let dir = std::env::temp_dir().join(format!("snowmock-stage-{}", uuid::Uuid::new_v4()));
+        let open = || PartitionStore::local(&dir).unwrap().stages();
+        let at = Timestamp::from_micros(42);
+        // The longest name that an older version could store.
+        let long = format!("s/{}", "y".repeat(253));
+        let keys = ["s/a", "s/b", "s/c d#%-e", "s/dir/x", &long];
+        for key in keys {
+            for root in [DATA, META] {
+                let file = dir.join(directory(root, key).unwrap().as_ref());
+                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                let content = if root == DATA {
+                    key.to_string()
+                } else {
+                    sidecar(&StagedFile {
+                        key: key.to_string(),
+                        size: 3,
+                        md5: String::new(),
+                        last_modified: at,
+                        digest: None,
+                    })
+                };
+                std::fs::write(file, content).unwrap();
+            }
+        }
+        // Bytes that never got their metadata.
+        std::fs::write(dir.join("stages/s/lost"), "x").unwrap();
+
+        let store = open();
+        let listed = |store: &StageStore| -> Vec<_> {
+            let files = store.list("s").unwrap();
+            files.into_iter().map(|f| f.key).collect()
+        };
+        assert_eq!(listed(&store), keys);
+        for key in keys {
+            assert_eq!(store.read(key).unwrap(), key.as_bytes());
+        }
+        assert_eq!(store.head("s/a/below").unwrap(), None);
+        for key in ["s/a/below", "s/lost/below"] {
+            store.put(key, b"y".to_vec(), None, at).unwrap();
+        }
+
+        // A name of any length can be replaced and get another stage.
+        store.put(&long, b"new".to_vec(), None, at).unwrap();
+        store.rename("s", "t").unwrap();
+        store.rename("t", "s").unwrap();
+        assert_eq!(store.read(&long).unwrap(), b"new");
+
+        // The older version stores a file again, and this one opens the store
+        // twice more.
+        for root in ["stages", "stage-meta"] {
+            let new = std::fs::read(dir.join(root).join("s/dir/%-x")).unwrap();
+            std::fs::write(dir.join(root).join("s/b"), new).unwrap();
+        }
+        open();
+        assert_eq!(open().read("s/b").unwrap(), b"s/dir/x");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The server opens its store on the async runtime.
+    #[tokio::test]
+    async fn many_files_of_an_older_version_are_moved() {
+        let dir = std::env::temp_dir().join(format!("snowmock-stage-{}", uuid::Uuid::new_v4()));
+        for root in [DATA, META] {
+            std::fs::create_dir_all(dir.join(root).join("s/%-odd")).unwrap();
+            for i in 0..500 {
+                std::fs::write(dir.join(root).join(format!("s/{i}")), "x").unwrap();
+            }
+            // One that can't be moved stays, and the others don't wait for it.
+            std::fs::write(dir.join(root).join("s/odd"), "x").unwrap();
+        }
+        // What another server may be writing.
+        std::fs::create_dir_all(dir.join(NEW)).unwrap();
+        std::fs::write(dir.join(NEW).join("upload"), "x").unwrap();
+        PartitionStore::local(&dir).unwrap();
+        for root in [DATA, META] {
+            assert!((0..500).all(|i| dir.join(root).join(format!("s/%-{i}")).is_file()));
+            assert!(dir.join(root).join("s/odd").is_file());
+        }
+        assert!(dir.join(NEW).join("upload").is_file());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
