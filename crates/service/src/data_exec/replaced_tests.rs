@@ -625,3 +625,87 @@ fn take_one_each_time(f: &Fixture, n: usize, last: usize) {
     };
     waiting_changes().insert("RACE_MANY:picked".into(), (0, Box::new(change)));
 }
+
+/// Has another session add a row every time a statement is about to write to
+/// `table`, as often as `left` says.
+fn add_at_each_write(f: &Fixture, table: &'static str, left: usize) {
+    let (other, next) = (f.other_session(), f.other_session());
+    let change = move || {
+        other.then(&format!("insert into {table} values (100)"));
+        // The statement reads the table again before its next write.
+        if left > 1 {
+            let again = move || add_at_each_write(&next, table, left - 1);
+            waiting_changes().insert(table.into(), (0, Box::new(again)));
+        }
+    };
+    waiting_changes().insert(table.into(), (0, Box::new(change)));
+}
+
+/// Rows that are added again and again don't make a statement fail (#573). It
+/// writes over what it read, and the rows added since stay as they are.
+#[test]
+fn a_statement_finishes_while_rows_are_added() {
+    for (sql, changed) in [
+        ("update race_busy set id = id + 10", ["11", "12"].as_slice()),
+        ("delete from race_busy where id < 100", &[]),
+        (
+            "insert overwrite into race_busy select id + 10 from race_busy where id < 100",
+            &["11", "12"],
+        ),
+    ] {
+        let f = fixture("RACE_BUSY");
+        add_at_each_write(&f, "RACE_BUSY", 4 * CHANGE_ATTEMPTS);
+        f.then(sql);
+        waiting_changes().remove("RACE_BUSY");
+        let rows = ids(&f, "RACE_BUSY");
+        // Those added before the last attempt are rows that it read, too.
+        let added = |row: &&Vec<String>| row[0] == "100" || row[0] == "110";
+        let first: Vec<&str> = rows.iter().filter(|r| !added(r)).map(|r| &*r[0]).collect();
+        assert_eq!(first, changed, "{sql}");
+        // The one added during the last attempt stays as it is.
+        assert!(rows.iter().any(|row| row[0] == "100"), "{sql}");
+    }
+}
+
+/// Sessions that change one table at once take their turns, as on Snowflake
+/// (recorded 2026-12-26).
+#[test]
+fn statements_that_change_one_table_wait_for_each_other() {
+    const SESSIONS: usize = 8;
+    const TIMES: usize = 25;
+    let f = fixture("RACE_QUEUE");
+    let threads: Vec<_> = (0..SESSIONS)
+        .map(|n| {
+            let other = f.other_session();
+            std::thread::spawn(move || {
+                let merge = "merge into race_queue t using (select 1 n) s on t.id >= 0 \
+                             when matched then update set id = t.id + 1";
+                let overwrite = "insert overwrite into race_queue select id + 1 from race_queue";
+                let update = "update race_queue set id = id + 1";
+                for _ in 0..TIMES {
+                    other.run([update, merge, overwrite][n % 3]);
+                }
+            })
+        })
+        .collect();
+    let failed = threads.into_iter().map(std::thread::JoinHandle::join);
+    assert_eq!(failed.filter(Result::is_err).count(), 0);
+    let added = SESSIONS * TIMES;
+    let expected = [1 + added, 2 + added].map(|id| vec![id.to_string()]);
+    assert_eq!(ids(&f, "RACE_QUEUE"), expected);
+}
+
+/// An overwrite empties the load history, so it must not keep rows that a
+/// `COPY` added meanwhile: their file would be loaded a second time.
+#[test]
+fn an_overwrite_keeps_no_rows_whose_load_it_would_forget() {
+    let f = fixture("RACE_FORGET");
+    f.put("put file:///tmp/r.csv @s", "r.csv", "5\n");
+    f.then("copy into race_forget from @s");
+    add_at_each_write(&f, "RACE_FORGET", 4 * CHANGE_ATTEMPTS);
+    let sql = "insert overwrite into race_forget select id from race_forget where id < 100";
+    assert_eq!(f.error(sql).code, "SNOWMOCK-0500");
+    waiting_changes().remove("RACE_FORGET");
+    let done = Value::text("Copy executed with 0 files processed.");
+    assert_eq!(f.then("copy into race_forget from @s").rows, [[done]]);
+}

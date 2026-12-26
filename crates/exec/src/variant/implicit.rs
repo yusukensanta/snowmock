@@ -112,6 +112,19 @@ fn is_temporal(t: &DataType) -> bool {
 const TEXT: &[(&str, &[usize])] = &[
     ("ascii", &[]),
     ("bit_length", &[]),
+    ("bit_and", &[]),
+    ("bit_or", &[]),
+    ("bit_xor", &[]),
+    ("bit_not", &[]),
+    ("bit_shiftleft", &[]),
+    ("bit_shiftright", &[]),
+    ("bitand", &[]),
+    ("bitor", &[]),
+    ("bitxor", &[]),
+    ("bitnot", &[]),
+    ("bitshiftleft", &[]),
+    ("bitshiftright", &[]),
+    ("width_bucket", &[]),
     ("btrim", &[]),
     ("character_length", &[]),
     ("char_length", &[]),
@@ -174,6 +187,7 @@ const TEXT: &[(&str, &[usize])] = &[
     ("translate", &[]),
     ("trim", &[]),
     ("upper", &[]),
+    ("uuid_string", &[]),
 ];
 
 /// Functions of numbers.
@@ -261,7 +275,8 @@ fn semi(expr: &Expr, schema: &DFSchema) -> Option<Kind> {
 
 /// `value`, a `VARIANT`, cast to `TIMESTAMP_TZ`.
 pub(super) fn read_tz(value: Expr) -> Expr {
-    Arc::new(timestamp_tz::function()).call(vec![
+    // The rewrite gives the function the session's zone.
+    Arc::new(timestamp_tz::function("UTC")).call(vec![
         scalar_call(value, "TIMESTAMP_TZ"),
         lit(9i64),
         lit(false),

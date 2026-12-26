@@ -181,6 +181,21 @@ pub struct Table {
     pub constraints: Vec<crate::constraint::Constraint>,
     /// The last changes; `None` for a table stored before they were kept.
     pub changed: Option<Changed>,
+    /// Settings that are shown and change nothing.
+    pub settings: TableSettings,
+}
+
+/// The settings of a table that snowmock keeps and shows and does nothing with.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TableSettings {
+    /// The clustering key as `SHOW TABLES` has it.
+    pub cluster_by: Option<String>,
+    /// The columns it reads, which can't be dropped.
+    pub cluster_columns: Vec<String>,
+    /// `SUSPEND RECLUSTER`.
+    pub recluster_suspended: bool,
+    /// `DATA_RETENTION_TIME_IN_DAYS`, when it was set.
+    pub retention_days: Option<u64>,
 }
 
 impl Table {
@@ -262,6 +277,7 @@ mod tests {
             ],
             constraints: Vec::new(),
             changed: None,
+            settings: crate::TableSettings::default(),
         };
         t.assign_column_ids();
         let ids = |t: &Table| t.columns.iter().map(|c| c.id).collect::<Vec<_>>();

@@ -113,14 +113,41 @@ snowmock: ERR SNOWMOCK-0001
 convert_timezone('UTC', '2024-01-01 14:00:00'::timestamp_ltz) || '' => 2024-01-01 22:00:00.000 Z VARCHAR(134217728)[LOB]
 snowmock: ERR SNOWMOCK-0001
 '2024-07-02 03:04:05'::timestamp_ntz::timestamp_tz => 2024-07-02 03:04:05.000 -0700 TIMESTAMP_TZ(9)[SB16]
-snowmock: 2024-07-02 03:04:05.000 Z TIMESTAMP_TZ(9)
 '2024-07-02 03:04:05'::timestamp_tz => 2024-07-02 03:04:05.000 -0700 TIMESTAMP_TZ(9)[SB16]
-snowmock: 2024-07-02 03:04:05.000 Z TIMESTAMP_TZ(9)
 '2024-07-02'::date::timestamp_tz => 2024-07-02 00:00:00.000 -0700 TIMESTAMP_TZ(9)[SB16]
-snowmock: 2024-07-02 00:00:00.000 Z TIMESTAMP_TZ(9)
 '2024-07-02 03:04:05'::timestamp_ltz::timestamp_tz => 2024-07-02 03:04:05.000 -0700 TIMESTAMP_TZ(9)[SB16]
-snowmock: 2024-07-02 10:04:05.000 Z TIMESTAMP_TZ(9)
 CONVERT_TIMEZONE('Mars/Olympus', NULL, '2024-01-01 14:00:00'::timestamp_ntz) => - TIMESTAMP_NTZ(9)[SB16]
 CONVERT_TIMEZONE(NULL, 'Mars/Olympus', '2024-01-01 14:00:00'::timestamp_ntz) => - TIMESTAMP_NTZ(9)[SB16]
 CONVERT_TIMEZONE('America/New_York', 'UTC', '2100-07-01 12:00:00'::timestamp_ntz) => 2100-07-01 16:00:00.000 TIMESTAMP_NTZ(9)[SB16]
 snowmock: 2100-07-01 17:00:00.000 TIMESTAMP_NTZ(9)
+'2024-03-10 02:30:00'::timestamp_tz => 2024-03-10 02:30:00.000 -0700 TIMESTAMP_TZ(9)[SB16]
+'2024-03-10 02:30:00'::timestamp_ntz::timestamp_tz => 2024-03-10 03:30:00.000 -0700 TIMESTAMP_TZ(9)[SB16]
+'2024-11-03 01:30:00'::timestamp_tz => 2024-11-03 01:30:00.000 -0700 TIMESTAMP_TZ(9)[SB16]
+'2024-11-03 01:30:00'::timestamp_ntz::timestamp_tz => 2024-11-03 01:30:00.000 -0700 TIMESTAMP_TZ(9)[SB16]
+'1800-01-01 00:00:00'::timestamp_tz => 1800-01-01 00:00:00.000 -0752 TIMESTAMP_TZ(9)[SB16]
+'9999-12-31'::date::timestamp_tz => 9999-12-31 00:00:00.000 -0800 TIMESTAMP_TZ(9)[SB16]
+snowmock: ERR SNOWMOCK-0001
+to_timestamp_tz('2024-07-02 03:04:05') => 2024-07-02 03:04:05.000 -0700 TIMESTAMP_TZ(9)[SB16]
+parse_json('"2024-07-02 03:04:05"')::timestamp_tz => 2024-07-02 03:04:05.000 -0700 TIMESTAMP_TZ(9)[SB16]
+try_to_timestamp_tz('2024-07-02 03:04:05', 'YYYY-MM-DD HH24:MI:SS') => 2024-07-02 03:04:05.000 -0700 TIMESTAMP_TZ(9)[SB16]
+'2024-07-02T03:04:05Z'::timestamp_tz => 2024-07-02 03:04:05.000 Z TIMESTAMP_TZ(9)[SB16]
+'2024-07-02 03:04:05'::timestamp_tz = '2024-07-02 10:04:05 +0000'::timestamp_tz => true BOOLEAN[SB1]
+'2024-03-10 02:30:00'::timestamp_tz = '2024-03-10 02:30:00'::timestamp_ntz => false BOOLEAN[SB1]
+'2020-01-01'::date < '2020-01-01 10:00:00 +0000'::timestamp_tz => true BOOLEAN[SB1]
+'2020-01-01'::date = '2020-01-01 08:00:00 +0000'::timestamp_tz => true BOOLEAN[SB1]
+'2020-01-01'::date = '2020-01-01 00:00:00 -08:00'::timestamp_tz => true BOOLEAN[SB1]
+'2020-01-01'::date = '2020-01-01 00:00:00 +05:00'::timestamp_tz => false BOOLEAN[SB1]
+'9999-12-31'::date > '2020-01-01 00:00:00 +00:00'::timestamp_tz => true BOOLEAN[SB1]
+'2020-01-01'::date between '2020-01-01 07:59:59 +0000'::timestamp_tz and '2020-01-01 08:00:01 +0000'::timestamp_tz => true BOOLEAN[SB1]
+'2020-01-01'::date in ('2020-01-01 08:00:00 +0000'::timestamp_tz, null) => true BOOLEAN[SB1]
+nullif('2020-01-01'::date, '2020-01-01 08:00:00 +0000'::timestamp_tz) => - DATE[SB4]
+snowmock: ERR SNOWMOCK-0001
+'2020-01-01 10:00:00'::timestamp_ntz = '2020-01-01 18:00:00 +0000'::timestamp_tz => true BOOLEAN[SB1]
+'2020-01-01 10:00:00'::timestamp_ltz = '2020-01-01 18:00:00 +0000'::timestamp_tz => true BOOLEAN[SB1]
+'2020-01-01 10:00:00' = '2020-01-01 18:00:00 +0000'::timestamp_tz => true BOOLEAN[SB1]
+'2020-01-01 18:00:00 +0000' = '2020-01-01 10:00:00 -0800'::timestamp_tz => true BOOLEAN[SB1]
+'2020-01-01 18:00:00 +0000'::timestamp_tz = '2020-01-01 10:00:00 -0800'::timestamp_tz => true BOOLEAN[SB1]
+'2020-01-01 18:00:00 +0000'::timestamp_tz < '2020-01-01 17:30:00 -0800'::timestamp_tz => true BOOLEAN[SB1]
+nullif('2020-01-01 02:00:00 -0800'::timestamp_tz, '2020-01-01 10:00:00 +0000'::timestamp_tz) => - TIMESTAMP_TZ(9)[SB16]
+decode('2020-01-01 02:00:00 -0800'::timestamp_tz, '2020-01-01 10:00:00 +0000'::timestamp_tz, true, false) => true BOOLEAN[SB1]
+case '2020-01-01 02:00:00 -0800'::timestamp_tz when '2020-01-01 10:00:00 +0000'::timestamp_tz then true else false end => true BOOLEAN[SB1]
