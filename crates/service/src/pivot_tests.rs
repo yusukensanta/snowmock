@@ -186,8 +186,7 @@ fn pivot_has_the_recorded_types() {
             &s,
             "select * from (select month, amount from s) pivot (count(amount) for month in ('JAN'))"
         ),
-        // As `COUNT` here, where Snowflake has `NUMBER(18,0)`.
-        [(number(38, 0), false)]
+        [(number(18, 0), false)]
     );
     assert_eq!(
         types(
@@ -197,8 +196,7 @@ fn pivot_has_the_recorded_types() {
                  default on null (1.234+1))"
             )
         ),
-        // `NUMBER(23,3)` on Snowflake: `COALESCE` over a `SUM` is narrower here.
-        [(number(38, 0), true), (number(21, 3), false)]
+        [(number(38, 0), true), (number(23, 3), false)]
     );
 }
 
