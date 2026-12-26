@@ -543,6 +543,8 @@ impl CatalogExec<'_> {
                 if_exists,
             } => self.drop(kind, &name, if_exists),
             Compiled::UndropTable(name) => self.undrop_table(&name),
+            Compiled::UndropSchema(name) => self.undrop_schema(&name),
+            Compiled::UndropDatabase(name) => self.undrop_database(name.last()),
             Compiled::AlterTable {
                 name,
                 if_exists,
@@ -1703,6 +1705,30 @@ impl CatalogExec<'_> {
         self.remake_keys(&full)?;
         Ok(Output::status(format!(
             "Table {name} successfully restored."
+        )))
+    }
+
+    /// `UNDROP SCHEMA`: the schema of this name that was dropped or replaced
+    /// last, with everything it had (recorded 2026-12-26). It does not become
+    /// the current one.
+    fn undrop_schema(&mut self, name: &ObjName) -> SfResult<Output> {
+        let (database, schema) = self.resolve_schema(name, "UNDROP SCHEMA")?;
+        let _alone = sequence::hold();
+        let _writes = crate::txn::Writes::hold()?;
+        self.require_database(&database)?;
+        self.store.undrop_schema(&database, &schema)?;
+        Ok(Output::status(format!(
+            "Schema {schema} successfully restored."
+        )))
+    }
+
+    /// `UNDROP DATABASE`, as `UNDROP SCHEMA`.
+    fn undrop_database(&mut self, name: &str) -> SfResult<Output> {
+        let _alone = sequence::hold();
+        let _writes = crate::txn::Writes::hold()?;
+        self.store.undrop_database(name)?;
+        Ok(Output::status(format!(
+            "Database {name} successfully restored."
         )))
     }
 

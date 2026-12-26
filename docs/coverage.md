@@ -582,6 +582,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`INSERT (multi-table)`](https://docs.snowflake.com/en/sql-reference/sql/insert-multi-table) | Not supported |
 | [`LIST`](https://docs.snowflake.com/en/sql-reference/sql/list) | Emulated |
 | [`MERGE`](https://docs.snowflake.com/en/sql-reference/sql/merge) | Emulated |
+| [`PIVOT`](https://docs.snowflake.com/en/sql-reference/constructs/pivot) | Emulated |
 | [`PUT`](https://docs.snowflake.com/en/sql-reference/sql/put) | Emulated |
 | [`REMOVE`](https://docs.snowflake.com/en/sql-reference/sql/remove) | Emulated |
 | [`REVOKE <privilege> ... FROM SHARE`](https://docs.snowflake.com/en/sql-reference/sql/revoke-privilege-share) | Not supported |
@@ -796,12 +797,12 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`UNDROP <object>`](https://docs.snowflake.com/en/sql-reference/sql/undrop) | Not supported |
 | [`UNDROP ACCOUNT`](https://docs.snowflake.com/en/sql-reference/sql/undrop-account) | Stored only |
 | [`UNDROP AGENT`](https://docs.snowflake.com/en/sql-reference/sql/undrop-agent) | Stored only |
-| [`UNDROP DATABASE`](https://docs.snowflake.com/en/sql-reference/sql/undrop-database) | Not supported |
+| [`UNDROP DATABASE`](https://docs.snowflake.com/en/sql-reference/sql/undrop-database) | Emulated |
 | [`UNDROP DYNAMIC TABLE`](https://docs.snowflake.com/en/sql-reference/sql/undrop-dynamic-table) | Stored only |
 | [`UNDROP EXTERNAL VOLUME`](https://docs.snowflake.com/en/sql-reference/sql/undrop-external-volume) | Stored only |
 | [`UNDROP ICEBERG TABLE`](https://docs.snowflake.com/en/sql-reference/sql/undrop-iceberg-table) | Stored only |
 | [`UNDROP NOTEBOOK`](https://docs.snowflake.com/en/sql-reference/sql/undrop-notebook) | Stored only |
-| [`UNDROP SCHEMA`](https://docs.snowflake.com/en/sql-reference/sql/undrop-schema) | Not supported |
+| [`UNDROP SCHEMA`](https://docs.snowflake.com/en/sql-reference/sql/undrop-schema) | Emulated |
 | [`UNDROP SNAPSHOT`](https://docs.snowflake.com/en/sql-reference/sql/undrop-snapshot) | Stored only |
 | [`UNDROP STAGE`](https://docs.snowflake.com/en/sql-reference/sql/undrop-stage) | Stored only |
 | [`UNDROP STREAMLIT`](https://docs.snowflake.com/en/sql-reference/sql/undrop-streamlit) | Stored only |

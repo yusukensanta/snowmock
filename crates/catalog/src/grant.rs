@@ -279,6 +279,22 @@ pub(crate) fn dropped_container(grants: &mut Vec<Grant>, database: &str, schema:
     grants.retain(|g| !inside(&g.on, database, schema));
 }
 
+/// [`dropped_container`] for one that can come back (`UNDROP`), and the grants
+/// that are gone with it.
+pub(crate) fn set_aside_container(
+    grants: &mut Vec<Grant>,
+    database: &str,
+    schema: Option<&str>,
+) -> Vec<Grant> {
+    let kept = grants
+        .iter()
+        .filter(|g| inside(&g.on, database, schema))
+        .cloned()
+        .collect();
+    dropped_container(grants, database, schema);
+    kept
+}
+
 /// An object that can come back (`UNDROP`) is dropped: [`dropped`], and the grants that
 /// were on it.
 pub(crate) fn set_aside(grants: &mut Vec<Grant>, key: &ObjectKey) -> Vec<Grant> {

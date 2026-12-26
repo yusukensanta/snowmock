@@ -26,6 +26,9 @@ mod function_tests;
 mod gate;
 mod grant_exec;
 mod info_schema;
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod pivot_tests;
 mod results;
 mod sequences;
 #[cfg(test)]
@@ -356,7 +359,10 @@ impl StatementKind {
             | Compiled::AlterObject { .. }
             | Compiled::CommentContainer { .. } => Self::AlterOther,
             Compiled::Drop { .. } | Compiled::DropObject { .. } => Self::Drop,
-            Compiled::UndropObject { .. } | Compiled::UndropTable(_) => Self::Undrop,
+            Compiled::UndropObject { .. }
+            | Compiled::UndropTable(_)
+            | Compiled::UndropSchema(_)
+            | Compiled::UndropDatabase(_) => Self::Undrop,
             Compiled::Use(_) => Self::Use,
             Compiled::ShowDatabases(_)
             | Compiled::ShowSchemas { .. }

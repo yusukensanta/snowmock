@@ -386,6 +386,14 @@ impl MetadataStore for Recording<'_> {
         let _writes = Writes::hold()?;
         self.inner.drop_database(name)
     }
+    fn undrop_database(&self, name: &str) -> SfResult<()> {
+        let _writes = Writes::hold()?;
+        self.inner.undrop_database(name)
+    }
+    fn undrop_schema(&self, database: &str, name: &str) -> SfResult<()> {
+        let _writes = Writes::hold()?;
+        self.inner.undrop_schema(database, name)
+    }
     fn database(&self, name: &str) -> SfResult<Option<Database>> {
         self.inner.database(name)
     }
