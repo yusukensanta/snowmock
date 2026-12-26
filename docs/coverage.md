@@ -805,7 +805,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`UNDROP SNAPSHOT`](https://docs.snowflake.com/en/sql-reference/sql/undrop-snapshot) | Stored only |
 | [`UNDROP STAGE`](https://docs.snowflake.com/en/sql-reference/sql/undrop-stage) | Stored only |
 | [`UNDROP STREAMLIT`](https://docs.snowflake.com/en/sql-reference/sql/undrop-streamlit) | Stored only |
-| [`UNDROP TABLE`](https://docs.snowflake.com/en/sql-reference/sql/undrop-table) | Not supported |
+| [`UNDROP TABLE`](https://docs.snowflake.com/en/sql-reference/sql/undrop-table) | Emulated |
 | [`UNDROP TAG`](https://docs.snowflake.com/en/sql-reference/sql/undrop-tag) | Stored only |
 | [`UNDROP TYPE`](https://docs.snowflake.com/en/sql-reference/sql/undrop-type) | Stored only |
 | [`UNDROP VARIABLE`](https://docs.snowflake.com/en/sql-reference/sql/undrop-variable) | Stored only |

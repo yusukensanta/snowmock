@@ -1111,6 +1111,13 @@ fn drop(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
 }
 
 fn undrop(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
+    if c.eat(&["TABLE"]) {
+        return Some((|| {
+            let name = name(c, 3)?;
+            end(c)?;
+            Ok(Compiled::UndropTable(name))
+        })());
+    }
     let ty = match type_after(c, Verb::Undrop)? {
         Ok(ty) => ty,
         Err(e) => return Some(Err(e)),

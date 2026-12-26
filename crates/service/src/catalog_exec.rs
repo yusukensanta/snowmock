@@ -542,6 +542,7 @@ impl CatalogExec<'_> {
                 name,
                 if_exists,
             } => self.drop(kind, &name, if_exists),
+            Compiled::UndropTable(name) => self.undrop_table(&name),
             Compiled::AlterTable {
                 name,
                 if_exists,
@@ -1625,7 +1626,7 @@ impl CatalogExec<'_> {
             }
             DropKind::Table => {
                 let (d, s, t) = self.resolve_table(name, "DROP TABLE")?;
-                (self.store.drop_table(&d, &s, &t)?, "Table")
+                (self.store.drop_table(&d, &s, &t, self.now)?, "Table")
             }
         };
         if kind == DropKind::Table && !existed && self.is_view(name, "DROP TABLE")? {
@@ -1639,6 +1640,52 @@ impl CatalogExec<'_> {
             ))),
             (false, false) => Err(does_not_exist(label, &name.to_string())),
         }
+    }
+
+    /// `UNDROP TABLE`: the table of this name that was dropped or replaced
+    /// last, with its rows. Its foreign keys do not come back, nor do those
+    /// that referred to it (recorded 2026-12-26).
+    fn undrop_table(&mut self, name: &ObjName) -> SfResult<Output> {
+        let (database, schema, name) = self.resolve_table(name, "UNDROP TABLE")?;
+        let _alone = sequence::hold();
+        let _writes = crate::txn::Writes::hold()?;
+        self.require_database(&database)?;
+        self.require_stored_schema(&database, &schema)?;
+        let full = [database, schema, name];
+        let [database, schema, name] = &full;
+        // A table or a view of the name is in the way.
+        if self.store.table(database, schema, name)?.is_some()
+            || crate::views::object(self.store, &full)?.is_some()
+        {
+            return Err(already_exists(name));
+        }
+        self.store.undrop_table(database, schema, name)?;
+        self.remake_keys(&full)?;
+        Ok(Output::status(format!(
+            "Table {name} successfully restored."
+        )))
+    }
+
+    /// Takes the foreign keys out of the restored table `name`, and makes its
+    /// keys anew: the foreign keys that referred to it mean the keys of before,
+    /// wherever their tables are, also behind a temporary one.
+    fn remake_keys(&self, name: &[String; 3]) -> SfResult<()> {
+        let [database, schema, table] = name;
+        let Some(mut restored) = self.store.table(database, schema, table)? else {
+            return Ok(());
+        };
+        restored.constraints = std::mem::take(&mut restored.constraints)
+            .into_iter()
+            .filter(Constraint::is_key)
+            .map(|c| {
+                // Later than before, also with a clock that stands still.
+                let made = self
+                    .now
+                    .max(Timestamp::from_micros(c.created_on().as_micros() + 1));
+                Constraint::new(c.name, c.kind, c.columns, made).described(c.rely, c.comment)
+            })
+            .collect();
+        self.store.update_table((database, schema, table), restored)
     }
 
     /// Checks `column`, which is about to be added to `table`, and gives it an
