@@ -799,6 +799,9 @@ impl CatalogExec<'_> {
         for column in &mut table.columns {
             self.bind_default(column)?;
         }
+        for column in &table.columns {
+            self.check_variant_default(table, column)?;
+        }
         // A foreign key can refer to a key of its own table that is
         // written after it (recorded 2026-12-25).
         constraints.sort_by_key(|new| matches!(new.kind, NewKey::Foreign { .. }));
@@ -1933,6 +1936,7 @@ impl CatalogExec<'_> {
         // already there (recorded 2026-12-25).
         self.no_functions(column)?;
         self.bind_default(column)?;
+        self.check_variant_default(table, column)?;
         let numbered = column.identity.is_some()
             || column
                 .default

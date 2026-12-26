@@ -776,7 +776,11 @@ impl ScalarUDFImpl for Function {
             Which::To(Kind::Variant) | Which::ToJson | Which::Ltz
         );
         let nullable = !keeps || args.arg_fields.iter().any(|f| f.is_nullable());
-        Ok(Arc::new(Field::new(self.name(), ty, nullable)))
+        let field = Field::new(self.name(), ty, nullable);
+        Ok(Arc::new(match self.which {
+            Which::ToJson => sized::longest(field),
+            _ => field,
+        }))
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
