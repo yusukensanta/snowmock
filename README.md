@@ -115,7 +115,7 @@ Warehouses, account roles, users, and grants of roles, privileges and ownership 
 | Snowflake CLI, other clients | Not tested |
 | Databases, schemas and tables, `SHOW`, `DESCRIBE` | Works, with gaps |
 | Sequences (`seq.NEXTVAL`) and `AUTOINCREMENT` / `IDENTITY` columns | Works; values are contiguous, which Snowflake doesn't promise; see the [sequences note](docs/internals/sequences.md) |
-| `INFORMATION_SCHEMA.TABLES`, `COLUMNS`, `SCHEMATA`, `VIEWS`, `DATABASES`, `SEQUENCES`, `STAGES`, `FILE_FORMATS`, `FUNCTIONS`, `PROCEDURES`, `TABLE_CONSTRAINTS`, `REFERENTIAL_CONSTRAINTS` and `INFORMATION_SCHEMA_CATALOG_NAME` | Can be queried in every database; other views are not yet there; see the [information schema note](docs/internals/information-schema.md) |
+| `INFORMATION_SCHEMA.TABLES`, `COLUMNS`, `SCHEMATA`, `VIEWS`, `DATABASES`, `SEQUENCES`, `STAGES`, `FILE_FORMATS`, `FUNCTIONS`, `PROCEDURES`, `TABLE_CONSTRAINTS`, `REFERENTIAL_CONSTRAINTS`, `APPLICABLE_ROLES`, `ENABLED_ROLES` and `INFORMATION_SCHEMA_CATALOG_NAME` | Can be queried in every database; other views are not yet there; see the [information schema note](docs/internals/information-schema.md) |
 | `INSERT` and `SELECT`: joins, CTEs, window functions, `QUALIFY` | Works, with gaps |
 | Number types, casts and arithmetic | Compared with a real Snowflake account; [known differences](docs/compatibility.md) are listed |
 | Warehouses, roles and users | Stored, but nothing runs on a warehouse and permissions are not checked |

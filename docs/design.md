@@ -176,7 +176,7 @@ Done when the scheduler tests pass on the virtual clock.
 
 ### M7 Monitoring (#26) 🟡
 
-- 🟡 `INFORMATION_SCHEMA`: `TABLES`, `COLUMNS`, `SCHEMATA`, `VIEWS`, `DATABASES`, `SEQUENCES`, `STAGES`, `FILE_FORMATS`, `FUNCTIONS`, `PROCEDURES`, `TABLE_CONSTRAINTS`, `REFERENTIAL_CONSTRAINTS` and `INFORMATION_SCHEMA_CATALOG_NAME` can be queried ([information-schema](internals/information-schema.md)); the other views and the table functions are missing
+- 🟡 `INFORMATION_SCHEMA`: `TABLES`, `COLUMNS`, `SCHEMATA`, `VIEWS`, `DATABASES`, `SEQUENCES`, `STAGES`, `FILE_FORMATS`, `FUNCTIONS`, `PROCEDURES`, `TABLE_CONSTRAINTS`, `REFERENTIAL_CONSTRAINTS`, `APPLICABLE_ROLES`, `ENABLED_ROLES` and `INFORMATION_SCHEMA_CATALOG_NAME` can be queried ([information-schema](internals/information-schema.md)); the other views and the table functions are missing
 - ⬜ Event log, `ACCOUNT_USAGE`
 - 🟡 Resource monitors, event tables and notification integrations are stored, and have no effect
 - ⬜ Traces, metrics and dashboards
