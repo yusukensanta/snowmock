@@ -256,3 +256,6 @@ ERR 100038 22018 Numeric value 'x' is not recognized
 
 > select iff(true, f, 'n/a') a, nvl(f, '') b, iff(true, true, 'x') c from (select 1.5::float f)
 [{"A":1.500000000000000e+00,"B":1.500000000000000e+00,"C":true}]
+
+> select nullif('2024-05-05 01:02:03.123456', n) a, nullif(s, n) b from (select '2024-01-02'::timestamp_ntz(6) n, '2024-05-05 01:02:03.123456'::varchar s)
+[{"A":"2024-05-05 01:02:03.123456","B":"2024-05-05 01:02:03.123456"}]
