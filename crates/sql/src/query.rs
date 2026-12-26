@@ -33,8 +33,8 @@ use sqlparser::ast::{
     CaseWhen, CastKind, DataType, DateTimeField, ExactNumberInfo, ExcludeSelectItem, Expr, Fetch,
     Function, FunctionArg, FunctionArgExpr, FunctionArgumentList, FunctionArguments, Ident,
     JoinConstraint, JoinOperator, LambdaFunction, LimitClause, ObjectName, ObjectNamePart, Offset,
-    OffsetRows, OneOrManyWithParens, OrderByExpr, OrderByKind, Query, RenameSelectItem, Select, SelectItem,
-    SelectItemQualifiedWildcardKind, SetExpr, SetOperator, SetQuantifier, TableAlias,
+    OffsetRows, OneOrManyWithParens, OrderByExpr, OrderByKind, Query, RenameSelectItem, Select,
+    SelectItem, SelectItemQualifiedWildcardKind, SetExpr, SetOperator, SetQuantifier, TableAlias,
     TableAliasColumnDef, TableFactor, TableWithJoins, TimezoneInfo, Top, TopQuantity, Values,
     Visit, VisitMut, Visitor, VisitorMut, WildcardAdditionalOptions, WindowFrameBound, WindowSpec,
     WindowType, visit_relations,
@@ -230,10 +230,11 @@ impl VisitorMut for Normalize<'_> {
                 }
             }
         }
+        // Before a `TOP` makes a query of its branch, which has no columns to count.
+        order_by_all(query);
         fetch_as_limit(query);
         top_as_limit(query);
         drop_plus_in_limits(query);
-        order_by_all(query);
         minus_as_except(&mut query.body);
         alias_projection(&mut query.body, self.source.as_ref());
         ControlFlow::Continue(())
