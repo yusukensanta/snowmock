@@ -60,6 +60,12 @@
       schedule: ['at any time'],
     },
     {
+      description: 'This project tests the last 4.x of the connector; 5.x has its own',
+      matchFileNames: ['clients/python/connector-4/**'],
+      matchPackageNames: ['snowflake-connector-python'],
+      allowedVersions: '<5',
+    },
+    {
       description: 'Tooling only: safe to merge when CI is green',
       matchUpdateTypes: ['patch', 'digest', 'pinDigest'],
       matchManagers: ['github-actions'],

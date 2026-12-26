@@ -16,6 +16,7 @@ use snowmock_service::Service;
 use tower_http::decompression::RequestDecompressionLayer;
 use tower_http::trace::TraceLayer;
 
+mod client;
 pub mod config;
 mod routes;
 mod storage;
