@@ -26,7 +26,7 @@
 //! A statement that names no semi-structured column and calls none of the
 //! functions is not looked at.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use arrow::datatypes::{DataType, Field};
@@ -38,9 +38,10 @@ use datafusion::logical_expr::expr::{
     Between, Cast, InList, InSubquery, ScalarFunction, Sort, WindowFunction,
 };
 use datafusion::logical_expr::{
-    Aggregate, BinaryExpr, Distinct, Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder,
+    Aggregate, BinaryExpr, Distinct, Expr, ExprSchemable, Join, LogicalPlan, LogicalPlanBuilder,
     Operator, Union, WindowFunctionDefinition,
 };
+use datafusion::prelude::lit;
 use snowmock_core::SfError;
 
 use super::Kind;
@@ -48,15 +49,15 @@ use super::cells::cells;
 use super::compare::{self, count_key_call, key_call};
 use super::construct::{self, ARRAY_AGG};
 use super::functions::{
-    CELL, LTZ, NAMES, SCALAR, is_binary, json_type, ltz_call, scalar_call, set_zone,
+    CELL, LTZ, NAMES, SCALAR, is_binary, json_type, ltz_call, scalar_call, set_zone, to_kind_call,
     to_variant_call,
 };
 use super::implicit::{self, As, comparison, read_variant, sides, with_binary};
 use super::object_agg::OBJECT_AGG;
 use super::{arrays, extreme, path};
 use crate::ltz::{input_schema, map_named};
-use crate::mixed_bytes;
 use crate::timestamp_tz::is_timestamp_tz;
+use crate::{literal, mixed_bytes, sized};
 
 /// Engine functions that hand a value on as it is: the INSERT's wrapper of a
 /// cell, and the marks of a length, a scale or nullability on a conditional.
@@ -466,6 +467,11 @@ fn resolve(mut expr: Expr, schema: &DFSchema, zone: &str) -> Result<Transformed<
         }
         Expr::ScalarFunction(f) => {
             let mut changed = unwrap_cast_function(f, schema)?;
+            if matches!(f.func.name(), "coalesce" | "nvl" | "ifnull") {
+                let before = f.args.clone();
+                implicit::one_type(&mut f.args.iter_mut().collect::<Vec<_>>(), schema)?;
+                changed |= before != f.args;
+            }
             if changed && let Some(Expr::ScalarFunction(inner)) = f.args.first_mut() {
                 set_zone(inner, zone);
             }
@@ -593,7 +599,8 @@ fn mixed(types: &[DataType]) -> Mixed {
     if !types.iter().any(is_variant) || types.iter().all(is_variant) {
         return Mixed::Same;
     }
-    if first.is_string() || *first == DataType::Boolean || is_time(first) {
+    let is_container = matches!(Kind::of(first), Some(Kind::Object | Kind::Array));
+    if first.is_string() || *first == DataType::Boolean || is_time(first) || is_container {
         return Mixed::First(first.clone());
     }
     let joins = |t: &DataType| json_type(t) && !t.is_string();
@@ -611,8 +618,37 @@ fn is_time(t: &DataType) -> bool {
         )
 }
 
-/// `value`, a `VARIANT`, cast to the engine type `to`.
-fn cast_to(value: Expr, to: &DataType, zone: &str) -> Result<Expr> {
+/// The length of the texts in a column of a set operation, if every branch
+/// that has texts says one.
+fn text_length(inputs: &[Arc<LogicalPlan>], index: usize) -> Result<Option<usize>> {
+    let mut longest = None;
+    for input in inputs {
+        let (expr, schema) = branch(input, index);
+        let (_, field) = expr.to_field(schema)?;
+        if !field.data_type().is_string() {
+            continue;
+        }
+        let length = match &expr {
+            Expr::Literal(value, _) => literal::length(value),
+            _ => field
+                .metadata()
+                .get(sized::LENGTH)
+                .and_then(|n| n.parse().ok()),
+        };
+        let Some(length) = length else {
+            return Ok(None);
+        };
+        longest = longest.max(Some(length));
+    }
+    Ok(longest)
+}
+
+/// `value`, a `VARIANT`, cast to the engine type `to`; a text of more than
+/// `length` characters fails.
+fn cast_to(value: Expr, to: &DataType, length: Option<usize>, zone: &str) -> Result<Expr> {
+    if let Some(kind) = Kind::of(to) {
+        return Ok(to_kind_call(value, kind));
+    }
     if is_timestamp_tz(to) {
         return zoned(implicit::read_tz(value), zone);
     }
@@ -621,7 +657,11 @@ fn cast_to(value: Expr, to: &DataType, zone: &str) -> Result<Expr> {
     };
     let text = scalar_call(value, name);
     if to.is_string() {
-        return Ok(text);
+        let length = length.and_then(|n| i64::try_from(n).ok());
+        return Ok(match length {
+            Some(n) => Arc::new(sized::varchar_cast()).call(vec![text, lit(n), lit(false)]),
+            None => text,
+        });
     }
     zoned(Expr::Cast(Cast::new(Box::new(text), to.clone())), zone)
 }
@@ -641,17 +681,20 @@ fn united(mut union: Union, zone: &str) -> Result<Transformed<LogicalPlan>> {
     if mixed.iter().all(|m| *m == Mixed::Same) {
         return Ok(Transformed::no(LogicalPlan::Union(union)));
     }
+    let lengths = (0..mixed.len())
+        .map(|i| text_length(&union.inputs, i))
+        .collect::<Result<Vec<_>>>()?;
     for input in &mut union.inputs {
         let exprs: Vec<Expr> = input
             .schema()
             .iter()
-            .zip(&mixed)
-            .map(|((qualifier, field), mixed)| {
+            .zip(mixed.iter().zip(&lengths))
+            .map(|((qualifier, field), (mixed, length))| {
                 let column = Expr::Column(Column::from((qualifier, field)));
                 let is_variant = Kind::of(field.data_type()) == Some(Kind::Variant);
                 let new = match mixed {
                     Mixed::Variant if !is_variant => to_variant_call(column),
-                    Mixed::First(to) if is_variant => cast_to(column, to, zone)?,
+                    Mixed::First(to) if is_variant => cast_to(column, to, *length, zone)?,
                     _ => return Ok(column),
                 };
                 Ok(new.alias_qualified(qualifier.cloned(), field.name()))
@@ -667,19 +710,51 @@ fn united(mut union: Union, zone: &str) -> Result<Transformed<LogicalPlan>> {
     )))
 }
 
-/// `001790` for a column of an `EXCEPT` or `INTERSECT`, which are joins to the
-/// engine, if Snowflake doesn't compare the two.
-fn same_columns(left: &Expr, right: &Expr, schema: &DFSchema) -> Result<()> {
-    let types = [left.get_type(schema)?, right.get_type(schema)?];
+/// An `EXCEPT` or `INTERSECT`, which are joins to the engine, with each pair of
+/// columns of one type as [`united`] makes them. `001790` if Snowflake doesn't
+/// compare the two.
+fn set_join(mut join: Join, schema: &DFSchema, zone: &str) -> Result<Transformed<Join>> {
     let is_variant = |t: &DataType| Kind::of(t) == Some(Kind::Variant);
-    let scalar = |t: &DataType| !t.is_null() && Kind::of(t).is_none();
-    if types.iter().any(is_variant) && types.iter().any(scalar) && mixed(&types) == Mixed::Same {
-        return Err(mixed_bytes::unlike_columns(
-            (left, schema),
-            (right, schema),
-        )?);
+    let mut wrapped = Vec::new();
+    let mut changed = false;
+    for (left, right) in &mut join.on {
+        let types = [left.get_type(schema)?, right.get_type(schema)?];
+        match mixed(&types) {
+            Mixed::First(to) if is_variant(&types[1]) => {
+                *right = cast_to(std::mem::take(right), &to, None, zone)?;
+                changed = true;
+            }
+            Mixed::Variant if !is_variant(&types[0]) => wrapped.push(left.clone()),
+            Mixed::Same
+                if types.iter().any(is_variant)
+                    && types.iter().any(|t| !t.is_null() && Kind::of(t).is_none()) =>
+            {
+                return Err(mixed_bytes::unlike_columns(
+                    (left, schema),
+                    (right, schema),
+                )?);
+            }
+            _ => {}
+        }
     }
-    Ok(())
+    // The rows of the first branch are the result, so its numbers become
+    // `VARIANT`s there.
+    if !wrapped.is_empty() {
+        let exprs = join.left.schema().iter().map(|(qualifier, field)| {
+            let column = Expr::Column(Column::from((qualifier, field)));
+            if wrapped.contains(&column) {
+                to_variant_call(column).alias_qualified(qualifier.cloned(), field.name())
+            } else {
+                column
+            }
+        });
+        let left = LogicalPlanBuilder::from(join.left.as_ref().clone())
+            .project(exprs.collect::<Vec<_>>())?
+            .build()?;
+        join.left = Arc::new(left);
+        changed = true;
+    }
+    Ok(Transformed::new_transformed(join, changed))
 }
 
 /// `node` with its keys (of an order, a group, a join) made of bytes where
@@ -717,13 +792,17 @@ fn with_keys(node: LogicalPlan, schema: &DFSchema, zone: &str) -> Result<Transfo
                 changed,
             ))
         }
-        LogicalPlan::Join(mut join) => {
-            let mut changed = false;
-            let is_set = join.null_equality == NullEquality::NullEqualsNull;
+        LogicalPlan::Join(join) => {
+            let (mut join, mut changed) = (join, false);
+            let sides_of_set;
+            let mut schema = schema;
+            if join.null_equality == NullEquality::NullEqualsNull {
+                let set = set_join(join, schema, zone)?;
+                (join, changed) = (set.data, set.transformed);
+                sides_of_set = join.left.schema().join(join.right.schema())?;
+                schema = &sides_of_set;
+            }
             for (left, right) in &mut join.on {
-                if is_set {
-                    same_columns(left, right, schema)?;
-                }
                 if let Some((l, r)) = sides(left, right, schema)? {
                     (*left, *right) = (zoned(l, zone)?, zoned(r, zone)?);
                     changed = true;
@@ -1018,6 +1097,85 @@ fn check_node(node: &LogicalPlan, schema: &DFSchema) -> Result<()> {
     Ok(())
 }
 
+/// The refusal for a column that is a number to the engine, which has planned
+/// what is done with it, and a `VARIANT` because of a later branch.
+fn number_first() -> DataFusionError {
+    refused(
+        "calculating with a column that starts as a number and is a VARIANT in a later branch \
+         of a UNION, EXCEPT or INTERSECT (write the first as x::VARIANT)",
+    )
+}
+
+/// The columns that a set operation has turned from numbers into
+/// `VARIANT`s, also the new names they get above it.
+type Retyped = HashSet<Column>;
+
+/// Fails for a cast of one of the columns to a number. The engine adds such
+/// casts to a `COALESCE` or a function of a number, and they would round.
+fn no_numbers(node: &LogicalPlan, retyped: &Retyped) -> Result<()> {
+    if retyped.is_empty() {
+        return Ok(());
+    }
+    let schema = input_schema(node)?;
+    let is_retyped = |e: &Expr| {
+        let Expr::Column(column) = e else {
+            return false;
+        };
+        let field = schema.qualified_field_from_column(column);
+        field.is_ok_and(|field| retyped.contains(&Column::from(field)))
+    };
+    node.apply_expressions(|expr| {
+        expr.apply(|e| match e {
+            Expr::Cast(c) if c.field.data_type().is_numeric() && is_retyped(&c.expr) => {
+                Err(number_first())
+            }
+            _ => Ok(TreeNodeRecursion::Continue),
+        })
+    })
+    .map(drop)
+}
+
+/// Adds the output columns of `node`, a set operation that was `before`, that
+/// have become `VARIANT`s, or the new names of such columns.
+fn note_retyped(before: &DFSchema, node: &LogicalPlan, retyped: &mut Retyped) {
+    let after = node.schema();
+    let changed = before
+        .fields()
+        .iter()
+        .zip(after.iter())
+        .filter(|(old, (_, new))| {
+            old.data_type().is_numeric() && Kind::of(new.data_type()) == Some(Kind::Variant)
+        });
+    retyped.extend(changed.map(|(_, new)| Column::from(new)));
+}
+
+/// [`rewrite`] for one node, whose inputs are done. `retyped` is what the nodes
+/// below it have found.
+fn rewrite_node(
+    node: LogicalPlan,
+    zone: &str,
+    retyped: &mut Retyped,
+) -> Result<Transformed<LogicalPlan>> {
+    no_numbers(&node, retyped)?;
+    let before = Arc::clone(node.schema());
+    let node = if retyped.is_empty() {
+        node
+    } else {
+        node.recompute_schema()?
+    };
+    let schema = input_schema(&node)?;
+    let node = map_named(node, |e| e.transform_up(|e| resolve(e, &schema, zone)))?
+        .transform_data(|node| with_keys(node, &schema, zone))?;
+    check_node(&node.data, &input_schema(&node.data)?)?;
+    let node = if node.transformed || !retyped.is_empty() {
+        node.map_data(LogicalPlan::recompute_schema)?
+    } else {
+        node
+    };
+    note_retyped(&before, &node.data, retyped);
+    Ok(node)
+}
+
 /// `plan` with its casts, comparisons and orders of semi-structured values made
 /// as Snowflake makes them, or the error for a use of one that snowmock can't
 /// answer yet. `zone` is the session's time zone.
@@ -1026,16 +1184,21 @@ pub(crate) fn rewrite(plan: LogicalPlan, zone: &str) -> Result<LogicalPlan> {
         return Ok(plan);
     }
     let plan = super::lateral::decorrelate(plan)?;
+    // Once a set operation has made a number column a `VARIANT`, the nodes above
+    // it have to learn that, though nothing in them changes.
+    let mut retyped = Retyped::new();
     let rewritten = plan.transform_up_with_subqueries(|node| {
-        let schema = input_schema(&node)?;
-        let node = map_named(node, |e| e.transform_up(|e| resolve(e, &schema, zone)))?
-            .transform_data(|node| with_keys(node, &schema, zone))?;
-        check_node(&node.data, &input_schema(&node.data)?)?;
-        if node.transformed {
-            node.map_data(LogicalPlan::recompute_schema)
-        } else {
-            Ok(node)
-        }
+        let planned_for_a_number = !retyped.is_empty();
+        rewrite_node(node, zone, &mut retyped).map_err(|e| {
+            // The engine's own errors, or one that names a function of snowmock's.
+            let internal =
+                !matches!(e, DataFusionError::External(_)) || e.to_string().contains("SNOWMOCK_");
+            if planned_for_a_number && internal {
+                number_first()
+            } else {
+                e
+            }
+        })
     })?;
     Ok(rewritten.data)
 }

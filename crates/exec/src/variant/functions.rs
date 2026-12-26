@@ -123,6 +123,11 @@ pub(super) fn ltz_call(value: Expr, zone: &str) -> Expr {
     call(Which::Ltz, vec![value, lit(zone)])
 }
 
+/// `value` as a value of `kind`.
+pub(super) fn to_kind_call(value: Expr, kind: Kind) -> Expr {
+    call(Which::To(kind), vec![value])
+}
+
 /// `value` as a `VARIANT`.
 pub(super) fn to_variant_call(value: Expr) -> Expr {
     call(Which::To(Kind::Variant), vec![value])

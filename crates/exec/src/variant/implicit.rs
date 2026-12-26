@@ -299,9 +299,22 @@ pub(super) fn read_variant(value: &mut Expr, how: As, schema: &DFSchema) -> bool
     is_variant
 }
 
+/// Makes the operands of `+` and the like numbers where one is a `VARIANT`.
+fn arithmetic(left: &mut Expr, right: &mut Expr, schema: &DFSchema) {
+    let of_left = read_variant(left, As::Float, schema);
+    let of_right = read_variant(right, As::Float, schema);
+    for (side, other) in [(left, of_right), (right, of_left)] {
+        let number = |t: DataType| t.is_numeric() || t.is_null() || is_text(&t);
+        if other && side.get_type(schema).is_ok_and(number) {
+            let inner = std::mem::replace(side, lit(ScalarValue::Null));
+            *side = cast(inner, DataType::Float64);
+        }
+    }
+}
+
 /// Makes `results`, of which one is what the expression returns, of one type.
 /// Those that Snowflake doesn't mix stay, and are refused later.
-fn one_type(results: &mut [&mut Expr], schema: &DFSchema) -> Result<()> {
+pub(super) fn one_type(results: &mut [&mut Expr], schema: &DFSchema) -> Result<()> {
     let kinds: Vec<Option<Kind>> = results.iter().map(|e| semi(e, schema)).collect();
     if !kinds.contains(&Some(Kind::Variant)) {
         return Ok(());
@@ -454,15 +467,7 @@ impl ExprPlanner for Planner {
             B::GtEq => Operator::GtEq,
             B::Spaceship => Operator::IsNotDistinctFrom,
             B::Plus | B::Minus | B::Multiply | B::Divide | B::Modulo => {
-                let left = read_variant(&mut expr.left, As::Float, schema);
-                let right = read_variant(&mut expr.right, As::Float, schema);
-                for (side, other) in [(&mut expr.left, right), (&mut expr.right, left)] {
-                    let number = |t: DataType| t.is_numeric() || t.is_null() || is_text(&t);
-                    if other && side.get_type(schema).is_ok_and(number) {
-                        let inner = std::mem::replace(side, lit(ScalarValue::Null));
-                        *side = cast(inner, DataType::Float64);
-                    }
-                }
+                arithmetic(&mut expr.left, &mut expr.right, schema);
                 return Ok(PlannerResult::Original(expr));
             }
             B::StringConcat => {

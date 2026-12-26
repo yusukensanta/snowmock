@@ -415,10 +415,7 @@ fn the_first_branch_of_a_set_operation_decides() {
         ),
         ("select v from ex except select n from ex", "\"50\""),
         ("select v from ex except select null", "\"50\""),
-        (
-            "select n from ex intersect select parse_json('1')",
-            "Number { unscaled: 1, scale: 0 }",
-        ),
+        ("select n from ex intersect select parse_json('1')", "1"),
     ]);
 }
 
@@ -491,4 +488,109 @@ fn a_variant_and_a_type_it_does_not_mix_with() {
     ] {
         assert_eq!(answer(&svc, &token, sql), want, "{sql}");
     }
+}
+
+#[test]
+fn what_is_above_a_set_operation_sees_its_variant() {
+    check(&[
+        (
+            "create table ex (o object, s varchar(2), n int, v variant)",
+            "Table EX successfully created.",
+        ),
+        (
+            "insert into ex select {'a':1}, '50', 1, parse_json('5')",
+            "Number { unscaled: 1, scale: 0 }",
+        ),
+        (
+            "select r from (select 10 r union all select parse_json('9')) order by r",
+            "9;10",
+        ),
+        (
+            "select max(r), min(r) from (select 10 r union all select parse_json('9'))",
+            "10|9",
+        ),
+        (
+            "select sum(r) from (select 10 r union all select parse_json('9'))",
+            "SNOWMOCK-0001 calculating with a column that starts as a number and is a VARIANT in a later branch of a UNION, EXCEPT or INTERSECT (write the first as x::VARIANT) is not supported by snowmock yet",
+        ),
+        (
+            "with q as (select 1 r union all select parse_json('1e0')) select r, count(*)::varchar from q group by r",
+            "1|2",
+        ),
+        (
+            "select count(*)::varchar from (select distinct r from (select 1 r union all select parse_json('1e0')))",
+            "1",
+        ),
+        (
+            "select coalesce(r, 0) from (select 10 r union all select parse_json('9')) where r = 10",
+            "SNOWMOCK-0001 calculating with a column that starts as a number and is a VARIANT in a later branch of a UNION, EXCEPT or INTERSECT (write the first as x::VARIANT) is not supported by snowmock yet",
+        ),
+        (
+            "select abs(q) from (select r q from (select 10 r union all select parse_json('9.5')))",
+            "SNOWMOCK-0001 calculating with a column that starts as a number and is a VARIANT in a later branch of a UNION, EXCEPT or INTERSECT (write the first as x::VARIANT) is not supported by snowmock yet",
+        ),
+        (
+            "select distinct a.r::int from (select '5'::variant r) a, (select 10 r union all select parse_json('9.5')) b",
+            "Number { unscaled: 5, scale: 0 }",
+        ),
+        (
+            "select nvl(r, 0) from (select 10 r union all select parse_json('null'))",
+            "SNOWMOCK-0001 calculating with a column that starts as a number and is a VARIANT in a later branch of a UNION, EXCEPT or INTERSECT (write the first as x::VARIANT) is not supported by snowmock yet",
+        ),
+        (
+            "select coalesce(r, 0), abs(r) from (select 10::variant r union all select parse_json('9.5')) order by r",
+            "9.5|Float(9.5);10|Float(10.0)",
+        ),
+        (
+            "select r + 1 from (select 10 r union all select parse_json('9')) where r = 10",
+            "SNOWMOCK-0001 calculating with a column that starts as a number and is a VARIANT in a later branch of a UNION, EXCEPT or INTERSECT (write the first as x::VARIANT) is not supported by snowmock yet",
+        ),
+        (
+            "select sum(r), max(r + 1) from (select parse_json('9') r union all select 10)",
+            "Float(19.0)|Float(11.0)",
+        ),
+        (
+            "select row_number() over (order by r)::varchar, r from (select 10 r union all select parse_json('9')) order by r",
+            "1|9;2|10",
+        ),
+        (
+            "select typeof(r), r from (select n r from ex intersect select parse_json('1'))",
+            "INTEGER|1",
+        ),
+        (
+            "select r from (select n r from ex except select parse_json('2')) where r = 1",
+            "1",
+        ),
+        ("select true except select parse_json('\"true\"')", ""),
+        ("select true intersect select parse_json('\"true\"')", "T"),
+        (
+            "select true except select parse_json('\"abc\"')",
+            "100071 Failed to cast variant value \"abc\" to BOOLEAN",
+        ),
+        (
+            "select s from ex union all select parse_json('[1]')",
+            "100078 String '[1]' is too long and would be truncated",
+        ),
+        (
+            "select 'a' r union all select parse_json('\"bcd\"')",
+            "100078 String 'bcd' is too long and would be truncated",
+        ),
+        (
+            "select to_json(r) from (select [1] r union all select parse_json('5')) order by 1",
+            "[1];[5]",
+        ),
+        ("select [5] r intersect select parse_json('5')", "[5]"),
+        (
+            "select to_json(r) from (select {'a':1} r union all select parse_json('{\"b\":2}')) order by 1",
+            "{\"a\":1};{\"b\":2}",
+        ),
+        (
+            "select {'a':1} r except select parse_json('5')",
+            "100071 Failed to cast variant value 5 to OBJECT",
+        ),
+        (
+            "select o from ex union all select v from ex",
+            "100071 Failed to cast variant value 5 to OBJECT",
+        ),
+    ]);
 }
