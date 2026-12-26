@@ -38,7 +38,7 @@ pub(crate) fn session_parameters(
             STAGE_ARRAY_BINDING_THRESHOLD,
         ),
     ];
-    if client.jdbc {
+    if client == Client::Jdbc {
         parameters.push(NameValue::new("AUTOCOMMIT", autocommit));
     }
     parameters
@@ -230,7 +230,7 @@ pub(crate) fn upload_response(
 ) -> UploadResponseData {
     let session = session_info(&out.context);
     let presigned_url = client
-        .presigned_urls
+        .presigned_urls()
         .then(|| upload_url(upload, base, client));
     UploadResponseData {
         command: "UPLOAD".to_string(),
@@ -282,14 +282,21 @@ fn upload_url(upload: &Upload, base: &str, client: Client) -> String {
     let source = upload.source.as_str();
     let drive = source.as_bytes().get(1) == Some(&b':');
     let local = drive || source.starts_with('/') || source.contains('\\');
-    let (dir, name) = if client.jdbc && !local {
+    // `uploadStream` of JDBC takes names with directories.
+    let (dir, name) = if client == Client::Jdbc && !local {
         ("", source)
     } else {
         source.rsplit_once(['/', '\\']).unwrap_or(("", source))
     };
-    if name.contains(['*', '?']) || (!dir.is_empty() && name.contains('[')) {
+    let one_file = if client == Client::Go {
+        after_pattern(name)
+    } else {
+        let pattern = name.contains(['*', '?']) || (!dir.is_empty() && name.contains('['));
+        (!pattern).then_some(name)
+    };
+    let Some(name) = one_file else {
         return format!("{base}/snowmock-needs-one-PUT-for-each-file-from-this-connector");
-    }
+    };
     let mut url = file_url(base, &upload.location, name);
     if !upload.overwrite {
         url.push_str(crate::storage::ONLY_NEW);
@@ -297,13 +304,42 @@ fn upload_url(upload: &Upload, base: &str, client: Client) -> String {
     url
 }
 
+/// The file's name in the `PUT` that the Go driver sends for one file, or
+/// `None` when that isn't clear.
+///
+/// It means to replace the pattern by the name, but cuts from the pattern's
+/// end only the characters that the name has too. So for `part_*.csv` it asks
+/// for `part_*part_0.csv.gz`. What it leaves always ends with the last
+/// wildcard, and the name begins with what the pattern begins with. Without
+/// such a name, the wildcard is a character of the file's own name. With `[`
+/// both can be possible: `*x[1]y1.csv.gz` is `y1.csv` or `x[1]y1.csv`.
+fn after_pattern(name: &str) -> Option<&str> {
+    let Some(first) = name.find(['*', '?', '[']) else {
+        return Some(name);
+    };
+    let after = |last: Option<usize>| {
+        let file = &name[last? + 1..];
+        (!file.is_empty() && file.starts_with(&name[..first])).then_some(file)
+    };
+    let star = name.rfind(['*', '?']);
+    let bracket = name.rfind(']').filter(|end| star < Some(*end));
+    match (
+        after(star),
+        after(bracket).filter(|file| !file.starts_with('.')),
+    ) {
+        (Some(_), Some(_)) => None,
+        (Some(file), None) | (None, Some(file)) => Some(file),
+        (None, None) => Some(name),
+    }
+}
+
 /// snowmock itself as the place of a stage's files, for a driver that
 /// reached it at `base`.
 fn stage_info(location: &str, base: &str, client: Client) -> StageInfo {
     // Not a secret: snowmock checks no credentials (SECURITY.md). With a
     // token such a driver would go to `end_point`, which it can't use.
-    let token =
-        (!client.presigned_urls).then(|| ("GCS_ACCESS_TOKEN".to_string(), "snowmock".to_string()));
+    let token = (!client.presigned_urls())
+        .then(|| ("GCS_ACCESS_TOKEN".to_string(), "snowmock".to_string()));
     StageInfo {
         location_type: "GCS".to_string(),
         location: location.to_string(),
@@ -330,7 +366,7 @@ pub(crate) fn download_response(
         local_location: download.target.clone(),
         parallel: download.parallel,
         stage_info: stage_info(&download.location, base, client),
-        presigned_urls: client.presigned_urls.then(|| {
+        presigned_urls: client.presigned_urls().then(|| {
             let files = download.files.iter();
             files
                 .map(|file| file_url(base, &download.location, file))
@@ -370,6 +406,29 @@ mod tests {
         ]
         .map(|(k, v)| (k.to_string(), v.to_string()));
         assert_eq!(texts, expected);
+    }
+
+    #[test]
+    fn go_s_names_are_found_after_the_pattern() {
+        for (sent, name) in [
+            ("a.csv.gz", "a.csv.gz"),
+            ("part_*part_0.csv.gz", "part_0.csv.gz"),
+            ("*a.csv.gz", "a.csv.gz"),
+            ("a?a1.csv.gz", "a1.csv.gz"),
+            ("a[12]a1.csv.gz", "a1.csv.gz"),
+            // A bracket or a wildcard in the file's own name.
+            ("a*a[1].csv.gz", "a[1].csv.gz"),
+            ("a[1].csv", "a[1].csv"),
+            ("a*b.csv.gz", "a*b.csv.gz"),
+            ("*a[1].csv.gz", "a[1].csv.gz"),
+            ("a*[12]ax1.csv.gz", "ax1.csv.gz"),
+            ("*", "*"),
+        ] {
+            assert_eq!(after_pattern(sent), Some(name), "{sent}");
+        }
+        for unclear in ["*[12]x1.csv.gz", "*x[1]y1.csv.gz", "a*a[12]aa1.csv.gz"] {
+            assert_eq!(after_pattern(unclear), None, "{unclear}");
+        }
     }
 
     #[test]
