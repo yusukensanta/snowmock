@@ -74,6 +74,15 @@ const fn unused(name: &'static str) -> ViewColumn {
     column(name, (chars(0), true), (SfType::TEXT, true))
 }
 
+pub(super) const APPLICABLE_ROLES: &[ViewColumn] = &[
+    name("GRANTEE"),
+    name("ROLE_NAME"),
+    name("ROLE_OWNER"),
+    column("IS_GRANTABLE", (chars(2), false), (chars(3), true)),
+];
+
+pub(super) const ENABLED_ROLES: &[ViewColumn] = &[name("ROLE_NAME"), name("ROLE_OWNER")];
+
 pub(super) const DATABASES: &[ViewColumn] = &[
     name("DATABASE_NAME"),
     name("DATABASE_OWNER"),

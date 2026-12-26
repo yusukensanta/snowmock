@@ -423,6 +423,7 @@ mod tests {
             time_zone: "America/Los_Angeles".into(),
             week_start,
             week_of_year_policy,
+            formats: crate::SessionFormats::default(),
         }
     }
 
