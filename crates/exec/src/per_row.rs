@@ -24,9 +24,15 @@ use snowmock_sql::PER_ROW;
 
 /// Registers the function in a statement's session.
 pub(crate) fn register(ctx: &SessionContext) {
-    ctx.register_udf(ScalarUDF::from(Marker {
+    ctx.register_udf(function());
+}
+
+/// The function that gives its argument and is volatile, so that the engine
+/// computes nothing from a constant in it before the rows are read.
+pub(crate) fn function() -> ScalarUDF {
+    ScalarUDF::from(Marker {
         signature: Signature::any(1, Volatility::Volatile),
-    }));
+    })
 }
 
 /// Gives its argument: it says where a value belongs.
