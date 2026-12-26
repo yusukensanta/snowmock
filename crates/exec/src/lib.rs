@@ -30,6 +30,7 @@ mod chains;
 mod coerce;
 mod concat;
 mod correlated;
+mod date_add;
 mod date_compare;
 mod date_part;
 mod date_trunc;
@@ -835,6 +836,8 @@ fn context(
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
     ctx.register_expr_planner(Arc::new(branches::Planner::new()))
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
+    ctx.register_expr_planner(Arc::new(date_add::Planner::new(time)))
+        .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
     ctx.register_expr_planner(Arc::new(encodings::Planner))
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
     ctx.register_expr_planner(Arc::new(text_funcs::Planner::new()))
@@ -859,6 +862,7 @@ fn context(
         ])
         .chain(branches::functions())
         .chain(format_funcs::functions())
+        .chain(date_add::functions())
         .chain(encodings::functions())
         .chain(text_funcs::functions())
         .chain(ltz::functions(&time.time_zone))
