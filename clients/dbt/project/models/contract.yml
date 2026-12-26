@@ -1,0 +1,8 @@
+version: 2
+models:
+  - name: contract
+    config: {contract: {enforced: true}}
+    constraints: [{type: primary_key, columns: [id]}]
+    columns:
+      - {name: id, data_type: integer, constraints: [{type: not_null}]}
+      - {name: name, data_type: varchar}
