@@ -282,10 +282,8 @@ fn copy_leaves_a_table_that_took_the_name_alone() {
     for (options, looks) in [
         ("", 0),
         ("", 1),
-        ("", 2),
         ("on_error = continue", 0),
         ("on_error = continue", 1),
-        ("on_error = continue", 2),
     ] {
         let f = fixture("RACE_COPIED");
         f.put("put file:///tmp/r.csv @s", "r.csv", "5\n6\n");

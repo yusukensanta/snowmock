@@ -10,7 +10,7 @@
 //! catalog swaps the table's list for them. `TRUNCATE` swaps it for an empty one.
 
 use snowmock_catalog::{
-    ColumnStats, ObjectKey, PartitionMeta, Table, model::does_not_exist, sequence,
+    ColumnStats, LoadedFile, ObjectKey, PartitionMeta, Table, model::does_not_exist, sequence,
 };
 use snowmock_core::stack::{self, on_own_stack};
 use snowmock_core::{Ident, SfError, SfResult, SfType, Value};
@@ -517,19 +517,26 @@ impl CatalogExec<'_> {
         columns: &[String],
         source: SqlQuery,
     ) -> SfResult<Output> {
-        self.insert(self.insert_target(table)?, columns, source, false)
+        self.insert(
+            self.insert_target(table)?,
+            columns,
+            source,
+            &Rows::Add(Vec::new()),
+        )
     }
 
-    /// The `INSERT` of a `COPY`, which has read `table` before its files.
+    /// The `INSERT` of a `COPY`, which has read `table` before its files. The
+    /// table remembers `loads`.
     pub(crate) fn insert_copied(
         &self,
         table: &Table,
         columns: &[String],
         source: SqlQuery,
+        loads: Vec<LoadedFile>,
     ) -> SfResult<()> {
         let name = [&table.database, &table.schema, &table.name].map(Clone::clone);
         if let Some(found) = self.read_again(table, &name, |name| self.insert_target(name))? {
-            self.insert(found, columns, source, false)?;
+            self.insert(found, columns, source, &Rows::Add(loads))?;
         }
         Ok(())
     }
@@ -587,7 +594,7 @@ impl CatalogExec<'_> {
     }
 
     /// `INSERT`: the engine writes the source's rows into new partitions,
-    /// which the catalog appends to the table. With `overwrite` they become
+    /// which the catalog appends to the table. With [`Rows::Replace`] they become
     /// the table's only ones instead, and its load history is emptied as by a
     /// `TRUNCATE`: the next version has the new rows alone. The source reads
     /// the version before it, and nothing changes when the engine can't write
@@ -601,7 +608,7 @@ impl CatalogExec<'_> {
         found: (Table, TableInput),
         columns: &[String],
         source: SqlQuery,
-        overwrite: bool,
+        how: &Rows,
     ) -> SfResult<Output> {
         column_positions(&found.0, columns)?;
         let bound = self.bound_rows(&source)?;
@@ -609,12 +616,12 @@ impl CatalogExec<'_> {
         // Here, and not only in `prepare`: a VALUES list is written out again below.
         let bound = self.with_sequences(&bound, None).unwrap_or(bound);
         // Only a source that reads a table can have to be read again.
-        let again = (overwrite && !bound.tables().is_empty()).then(|| bound.clone());
+        let again = (how.replace() && !bound.tables().is_empty()).then(|| bound.clone());
         let mut next = Some(bound);
         let mut found = found;
         for _ in 0..CHANGE_ATTEMPTS {
             let Some(bound) = next.take() else { break };
-            let (written, done) = self.write_rows(&found, columns, bound, overwrite)?;
+            let (written, done) = self.write_rows(&found, columns, bound, how)?;
             if written {
                 return Ok(done);
             }
@@ -637,7 +644,7 @@ impl CatalogExec<'_> {
         (target, input): &(Table, TableInput),
         columns: &[String],
         bound: SqlQuery,
-        overwrite: bool,
+        how: &Rows,
     ) -> SfResult<(bool, Output)> {
         let mut positions = column_positions(target, columns)?;
         let bound = self
@@ -645,7 +652,7 @@ impl CatalogExec<'_> {
             .unwrap_or(bound);
         let (mut sql, tables) = self.prepare(&bound, "INSERT", Some(input))?;
         // The version that the source reads, if it reads the table.
-        let read = (overwrite && tables.iter().any(|t| t.name == input.name))
+        let read = (how.replace() && tables.iter().any(|t| t.name == input.name))
             .then(|| partition_paths(input));
         let semi_structured: Vec<Option<(String, SfType)>> = positions
             .iter()
@@ -689,14 +696,20 @@ impl CatalogExec<'_> {
         let inserted = self.engine_insert(input, positions, (&sql, typed.as_deref()), tables)?;
         let parts = self.catalog_partitions(inserted.partitions);
         let written = self.if_still_there(target, |name| {
-            if overwrite {
-                let read = read.as_deref();
-                if !self.store.replace_partitions(name, read, parts)? {
-                    return Ok(false);
+            match how {
+                Rows::Replace => {
+                    let read = read.as_deref();
+                    if !self.store.replace_partitions(name, read, parts)? {
+                        return Ok(false);
+                    }
+                    self.store.clear_loads(name)?;
                 }
-                self.store.clear_loads(name)?;
-            } else {
-                self.store.add_partitions(name, parts)?;
+                Rows::Add(loads) => {
+                    self.store.add_partitions(name, parts)?;
+                    if !loads.is_empty() {
+                        self.store.record_loads(name, loads.clone())?;
+                    }
+                }
             }
             self.store.touch_table(name, self.now)?;
             Ok(true)
@@ -837,6 +850,21 @@ impl CatalogExec<'_> {
             self.store.touch_table(name, self.now)
         })?;
         Ok(Output::status(crate::catalog_exec::SUCCESS))
+    }
+}
+
+/// What an `INSERT` does with its rows.
+#[derive(Debug)]
+pub(crate) enum Rows {
+    /// Adds them, for a `COPY` with the files that they come from.
+    Add(Vec<LoadedFile>),
+    /// `OVERWRITE`: they take the place of the table's.
+    Replace,
+}
+
+impl Rows {
+    const fn replace(&self) -> bool {
+        matches!(self, Self::Replace)
     }
 }
 

@@ -174,6 +174,7 @@ impl CatalogExec<'_> {
             fields: read.fields.iter().map(|n| (*n, Vec::new())).collect(),
             origins: Vec::new(),
             parquet: matches!(format, FileFormat::Parquet(_)),
+            loads: Vec::new(),
         };
         let mut digests: BTreeMap<std::rc::Rc<str>, String> = BTreeMap::new();
         let files = Self::staged_files(read, &stage, &staging)?;

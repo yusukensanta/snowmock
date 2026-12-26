@@ -728,11 +728,9 @@ impl CatalogExec<'_> {
         let loaded = picked.loaded.into_iter();
         done.extend(loaded.map(|file| (file.shown, FileLoad::Repeated)));
 
-        let table = into.table;
-        if !into.origins.is_empty() {
-            self.insert_loaded(table, job.copy, (job.plan, job.format, job.typed), into)?;
-        }
-        self.if_still_there(table, |name| self.store.record_loads(name, loads))?;
+        into.loads = loads;
+        let rows = !into.origins.is_empty();
+        self.insert_loaded(rows, job.copy, (job.plan, job.format, job.typed), into)?;
         for key in purged {
             stages.remove(&key)?;
         }

@@ -2,7 +2,7 @@
 //!
 //! The query rewrite (`snowmock_sql`, `sequence.rs`) turns each reference to a
 //! sequence into `snowmock_nextval('<db>', '<schema>', '<name>')`, and the
-//! service writes the same call with a fourth name, a column's, where a row
+//! service writes the same call with a table's name, a column's and more, where a row
 //! needs the value of an `AUTOINCREMENT` / `IDENTITY` column. A sequence's
 //! state is metadata, which the engine doesn't have, so the function asks a
 //! [`Sequences`] that the service gave the engine: for every batch of rows it
@@ -39,9 +39,10 @@ const PRECISION: u8 = 19;
 /// Where sequences hand out their values.
 pub trait Sequences: Send + Sync + std::fmt::Debug {
     /// Takes `count` values: the first one and the step to the next. `name`
-    /// is a sequence (database, schema, name) or, with a fourth part, an
-    /// `AUTOINCREMENT` / `IDENTITY` column of a table. A fifth part says whose
-    /// temporary table it is.
+    /// is a sequence (database, schema, name) or an `AUTOINCREMENT` /
+    /// `IDENTITY` column: the table's three parts, the column and the table's
+    /// creation time in microseconds. A sixth part says whose temporary table
+    /// it is.
     ///
     /// # Errors
     /// When the sequence or column doesn't exist (any more) or has run out
@@ -104,7 +105,7 @@ impl ScalarUDFImpl for NextVal {
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let mut name = Vec::with_capacity(5);
+        let mut name = Vec::with_capacity(6);
         for arg in &args.args {
             let ColumnarValue::Scalar(part) = arg else {
                 return internal_err!("{NEXTVAL_FUNCTION} takes constant names");

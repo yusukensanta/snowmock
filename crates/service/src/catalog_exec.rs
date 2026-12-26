@@ -24,6 +24,7 @@ use snowmock_sql::{
     ShowScope, TableChange, UseTarget,
 };
 
+use crate::data_exec::Rows;
 use crate::gate::{Lane, Turn};
 use crate::info_schema::no_privileges;
 use crate::{Column, SessionContext};
@@ -316,7 +317,12 @@ impl CatalogExec<'_> {
                 table,
                 columns,
                 source,
-            } => self.insert(self.insert_target(&table)?, &columns, source, true),
+            } => self.insert(
+                self.insert_target(&table)?,
+                &columns,
+                source,
+                &Rows::Replace,
+            ),
             Compiled::Merge(merge) => self.run_merge(&merge),
             Compiled::Truncate { table, if_exists } => self.run_truncate(&table, if_exists),
             generic @ (Compiled::CreateObject { .. }

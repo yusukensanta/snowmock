@@ -1131,6 +1131,8 @@ struct Loading<'a> {
     origins: Vec<Origin>,
     /// Whether the files are Parquet files.
     parquet: bool,
+    /// The files that the table has to remember with the rows.
+    loads: Vec<LoadedFile>,
 }
 
 /// How an error names a target column: by the table, the column's name, unless
@@ -1191,6 +1193,7 @@ impl Loading<'_> {
             fields: self.fields.iter().map(|(n, _)| (*n, Vec::new())).collect(),
             origins: Vec::new(),
             parquet: self.parquet,
+            loads: Vec::new(),
         }
     }
 
@@ -2049,6 +2052,7 @@ impl CatalogExec<'_> {
                 .collect(),
             origins: Vec::new(),
             parquet: matches!(format, FileFormat::Parquet(_)),
+            loads: Vec::new(),
         };
         if let Some(validation) = options.validation {
             return self.validate(&job, validation, &picked, stages, into);
@@ -2058,12 +2062,6 @@ impl CatalogExec<'_> {
         }
         let done = read_files(&job, picked.files, stages, &mut into)?;
 
-        if done
-            .iter()
-            .any(|(_, load)| matches!(load, FileLoad::Loaded { loaded, .. } if *loaded > 0))
-        {
-            self.insert_loaded(&table, copy, (&plan, &format, &typed), into)?;
-        }
         let loaded = done.iter().filter_map(|(file, load)| match load {
             FileLoad::Loaded { loaded, .. } => {
                 let (name, version) = stage.loaded_as(&file.file);
@@ -2076,8 +2074,9 @@ impl CatalogExec<'_> {
             }
             FileLoad::Checked(_) | FileLoad::Repeated => None,
         });
-        let loaded = loaded.collect();
-        self.if_still_there(&table, |name| self.store.record_loads(name, loaded))?;
+        into.loads = loaded.collect();
+        let rows = into.loads.iter().any(|file| file.rows > 0);
+        self.insert_loaded(rows, copy, (&plan, &format, &typed), into)?;
         if options.purge {
             for (file, _) in &done {
                 stages.remove(&file.file.key)?;
@@ -2089,14 +2088,20 @@ impl CatalogExec<'_> {
         Ok(copy_output(rows))
     }
 
-    /// Inserts what a `COPY` has read into `table`.
+    /// Inserts what a `COPY` has read into its table, if it has `rows`, and has
+    /// the table remember the files.
     fn insert_loaded(
         &mut self,
-        table: &Table,
+        rows: bool,
         copy: &CopyInto,
         (plan, format, typed): (&Plan, &FileFormat, &[(&str, SfType)]),
         mut into: Loading<'_>,
     ) -> SfResult<()> {
+        let table = into.table;
+        if !rows {
+            self.if_still_there(table, |name| self.store.record_loads(name, into.loads))?;
+            return Ok(());
+        }
         let cells = std::mem::take(&mut into.cells);
         if as_text(plan, format, typed) {
             let binds: BTreeMap<usize, Bind> = cells
@@ -2104,10 +2109,12 @@ impl CatalogExec<'_> {
                 .enumerate()
                 .map(|(i, values)| (i + 1, Bind::array("TEXT", values)))
                 .collect();
-            self.insert_text(table, into.columns, &binds).map_err(|e| {
-                let cells: Vec<_> = binds.values().filter_map(|b| b.array.as_deref()).collect();
-                too_long(typed, into.located(&cells, e))
-            })?;
+            let loads = std::mem::take(&mut into.loads);
+            self.insert_text(table, into.columns, &binds, loads)
+                .map_err(|e| {
+                    let cells: Vec<_> = binds.values().filter_map(|b| b.array.as_deref()).collect();
+                    too_long(typed, into.located(&cells, e))
+                })?;
         } else {
             self.insert_records(table, copy.alias.as_deref(), plan, typed, &cells, &into)
                 .map_err(|e| {
@@ -2132,6 +2139,7 @@ impl CatalogExec<'_> {
         table: &Table,
         columns: &[&str],
         binds: &BTreeMap<usize, Bind>,
+        loads: Vec<LoadedFile>,
     ) -> SfResult<()> {
         let sql = format!(
             "INSERT INTO {} ({}) VALUES ({})",
@@ -2144,7 +2152,7 @@ impl CatalogExec<'_> {
             vec!["?"; columns.len()].join(", ")
         );
         self.with_held(binds, Vec::new())
-            .run_insert_text(table, &sql)
+            .run_insert_text(table, &sql, loads)
     }
 
     /// Inserts the records that a `COPY` has read by a query over them, as an
@@ -2179,7 +2187,7 @@ impl CatalogExec<'_> {
             items.join(", "),
             from
         );
-        insert.run_insert_text(table, &sql)
+        insert.run_insert_text(table, &sql, read.loads.clone())
     }
 
     /// The records that were read as a table for the engine. `numbered`: with
@@ -2343,14 +2351,14 @@ impl CatalogExec<'_> {
     }
 
     /// Runs the `INSERT` into `table` that a `COPY` consists of.
-    fn run_insert_text(self, table: &Table, sql: &str) -> SfResult<()> {
+    fn run_insert_text(self, table: &Table, sql: &str, loads: Vec<LoadedFile>) -> SfResult<()> {
         let Compiled::Insert {
             columns, source, ..
         } = snowmock_sql::compile(sql)?
         else {
             return Err(SfError::internal("COPY did not compile to an INSERT"));
         };
-        self.insert_copied(table, &columns, source)
+        self.insert_copied(table, &columns, source, loads)
             .map_err(|mut e| {
                 // A COPY names the file and the column at the end instead (recorded).
                 if e.message.starts_with("DML operation to table ")
